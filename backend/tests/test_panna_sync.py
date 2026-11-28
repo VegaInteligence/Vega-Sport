@@ -49,6 +49,8 @@ class DailyQueueTest(unittest.TestCase):
         self.assertFalse(queue.finish(first, "verified", "PROOF", t, run_id=99))
         self.assertTrue(queue.finish(second, "verified", "PROOF", t, run_id=99))
         self.assertFalse(queue.discovery_due(t))
+        self.assertEqual(self.db.execute("SELECT state,detail FROM panna_sync.sources WHERE source_key=%s",
+                                         (autosync.SOURCE,)).fetchone(), ("partial", "LINEUPS_PIN_MISSING"))
         self.assertEqual(self.db.execute("SELECT status,run_id FROM panna_sync.work WHERE id=%s",
                                        (second["id"],)).fetchone(), ("verified", 99))
 
@@ -66,7 +68,71 @@ class DailyQueueTest(unittest.TestCase):
                         "event": make("events_test.parquet", "b" * 64),
                         "unsupported": make("unknown.rds", "c" * 64)}, t.date(), t)
         states = dict(self.db.execute("SELECT handler,status FROM panna_sync.work"))
-        self.assertEqual(states, {"fixtures": "pending", "identity": "handler_pending",
+        self.assertEqual(states, {"fixtures": "pending", "identity": "dependency_pending",
                                  "actions": "dependency_pending", "unsupported": "handler_pending"})
         self.assertEqual(queue.claim(t)["handler"], "fixtures")
         self.assertIsNone(queue.claim(t))
+
+        queue.activate_dependencies(True, True)
+        identity = self.db.execute("SELECT status,reason FROM panna_sync.work WHERE handler='identity'").fetchone()
+        self.assertEqual(identity, ("dependency_pending", "LINEUPS_PIN_MISSING"))
+
+    def test_identity_and_actions_require_the_same_alias_generation(self):
+        import autosync
+
+        t = datetime(2026, 11, 28, 1, tzinfo=UTC)
+        queue = autosync.Queue(self.db)
+        def make(name, sha, asset_id, updated="2026-11-28T01:00:00Z"):
+            return {"origin": "github", "container": "opta-latest", "name": name,
+                    "sha256": sha * 64, "bytes": 31, "asset_id": asset_id,
+                    "updated_at": updated, "url": autosync.RELEASE_URL + name,
+                    "publication": {"status": "manifest_attested", "generation": "source-fixture-test", "sha256": "b"*64}}
+
+        fixture = make(autosync.ASSET, "a", 7)
+        event = make("events_test.parquet", "c", 9)
+        future_lineups = make("opta_lineups.parquet", "b", 8, "2026-11-29T01:00:00Z")
+        queue.discover({"fixture": fixture, "event": event, "lineups": future_lineups}, t.date(), t)
+        self.assertEqual(self.db.execute("SELECT reason FROM panna_sync.work WHERE handler='identity'").fetchone(),
+                         ("LINEUPS_PIN_CONTRADICTORY",))
+        selected = queue.claim(t)
+        self.assertEqual(selected["handler"], "fixtures")
+        self.assertTrue(queue.finish(selected, "verified", "PROOF", t, run_id=1))
+        queue.activate_dependencies(True, True)
+        self.assertIsNone(queue.claim(t))
+
+        contradictory = make("opta_lineups.parquet", "d", 19)
+        contradictory["publication"]["generation"] = "unrelated"
+        self.assertFalse(queue.discover({"fixture": fixture, "event": event, "lineups": contradictory}, t.date(), t))
+        missing = make("opta_lineups.parquet", "d", 19)
+        missing.pop("publication")
+        self.assertFalse(queue.discover({"fixture": fixture, "event": event, "lineups": missing}, t.date(), t))
+        self.assertEqual(self.db.execute("SELECT detail FROM panna_sync.sources WHERE source_key=%s",
+                                         (autosync.SOURCE,)).fetchone(), ("LINEUPS_PUBLICATION_NOT_VERIFIED",))
+        for alias in ("d", "e"):
+            lineups = make("opta_lineups.parquet", alias, 10 + ord(alias), "2026-11-27T02:00:00Z")
+            self.assertTrue(queue.discover({"fixture": fixture, "event": event, "lineups": lineups}, t.date(), t))
+        queue.activate_dependencies(True, True)
+        self.assertEqual(self.db.execute("SELECT DISTINCT status FROM panna_sync.work WHERE asset_name=%s AND handler='unsupported'",
+                                         (autosync.LINEUPS,)).fetchall(), [("handler_pending",)])
+        first = queue.claim(t)
+        self.assertEqual((first["handler"], first["alias_pin"]), ("identity", "d" * 64))
+        self.assertTrue(queue.finish(first, "verified", "PROOF", t, run_id=2))
+        queue.activate_dependencies(True, True)
+        actions = self.db.execute("SELECT alias_pin,status FROM panna_sync.work WHERE handler='actions'").fetchall()
+        self.assertEqual(dict(actions), {"": "dependency_pending", "d"*64: "pending", "e"*64: "dependency_pending"})
+
+        tomorrow = datetime(2026, 11, 29, 1, tzinfo=UTC)
+        self.assertTrue(queue.discovery_due(tomorrow))
+        assets = {"fixture": fixture, "event": event, "lineups": lineups}
+        self.assertTrue(queue.discover(assets, tomorrow.date(), tomorrow))
+        queue.activate_dependencies(True, True)
+        self.assertEqual(self.db.execute("SELECT status FROM panna_sync.work WHERE handler='identity' AND cutoff=%s",
+                                         (tomorrow.date(),)).fetchone(), ("handler_pending",))
+        corrected_fixture = make(autosync.ASSET, "f", 42, "2026-11-29T00:30:00Z")
+        assets["fixture"] = corrected_fixture
+        self.assertTrue(queue.discover(assets, tomorrow.date(), tomorrow))
+        queue.activate_dependencies(True, True)
+        self.assertEqual(dict(self.db.execute("SELECT fixture_pin,status FROM panna_sync.work WHERE handler='actions' AND cutoff=%s",
+                                              (tomorrow.date(),))), {"a"*64: "dependency_pending", "f"*64: "dependency_pending"})
+        self.assertEqual(self.db.execute("SELECT count(*) FROM panna_sync.work WHERE handler='identity' AND cutoff=%s",
+                                         (tomorrow.date(),)).fetchone(), (2,))

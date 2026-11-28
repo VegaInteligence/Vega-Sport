@@ -12,7 +12,7 @@ from urllib.parse import quote
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from panna import registry, sources
+from panna import all_sources, registry, sources
 from panna.db import Session
 from daily import (
     ASSET, GIB, PORT, Stop, aws, await_tunnel, bridge, cli, close, dsn_from_ssm, emit,
@@ -21,6 +21,7 @@ from daily import (
 
 SOURCE = "github:opta-latest"
 RELEASE_URL = f"https://github.com/{registry.REPO}/releases/download/{registry.RELEASE}/"
+LINEUPS = "opta_lineups.parquet"
 LEASE = timedelta(minutes=25)
 MAX_LOCAL = 8 * GIB
 DB_MAX = 90 * GIB
@@ -46,51 +47,64 @@ class Queue:
 
     def discover(self, assets, cutoff, now):
         fixture = next((entry for entry in assets.values() if entry["name"] == ASSET), None)
-        pin = fixture["sha256"] if fixture and trusted(fixture) else ""
+        lineups = next((entry for entry in assets.values() if entry["name"] == LINEUPS), None)
+        pin = fixture["sha256"] if fixture and trusted(fixture) and not manifest_conflict(fixture) else ""
+        issue = lineup_issue(fixture, lineups, cutoff) if pin else "FIXTURE_PIN_MISSING"
+        alias_pin = lineups["sha256"] if issue is None else ""
         with self.conn.transaction():
             for asset in assets.values():
                 name = asset["name"]
+                if name == "bus_manifest.json":
+                    continue
                 handler = "fixtures" if name == ASSET else (
                     "actions" if registry.EVENTS.matches(asset.get("container", ""), name) else "unsupported")
-                valid = trusted(asset)
-                state = "unavailable" if not valid else {
+                state = {
                     "fixtures": "pending", "actions": "dependency_pending", "unsupported": "handler_pending",
-                }[handler]
-                self.insert(asset, cutoff, now, handler, state, pin if handler == "actions" else "")
-                if handler == "fixtures" and valid:
-                    self.insert(asset, cutoff, now, "identity", "handler_pending")
+                }[handler] if trusted(asset) and not manifest_conflict(asset) else "unavailable"
+                if handler == "actions":
+                    action_issue = issue
+                    if action_issue is None and publication_key(asset) != publication_key(fixture):
+                        action_issue = "ACTION_PUBLICATION_NOT_VERIFIED"
+                    self.insert(asset, cutoff, now, handler, state, pin, alias_pin if action_issue is None else "",
+                                action_issue)
+                else:
+                    self.insert(asset, cutoff, now, handler, state)
+            if pin:
+                identity_asset = {**fixture, "lineups": lineups} if alias_pin else fixture
+                self.insert(identity_asset, cutoff, now, "identity", "handler_pending" if alias_pin else "dependency_pending",
+                            alias_pin=alias_pin, reason=issue)
             if not fixture:
-                self.insert({"name": ASSET}, cutoff, now, "fixtures", "unavailable")
+                self.insert({"name": ASSET}, cutoff, now, "fixtures", "unavailable", reason=issue)
             self.conn.execute(
                 """UPDATE panna_sync.sources SET last_inventory_at=%s,next_inventory_at=%s,state=%s,detail=%s
                    WHERE source_key=%s""",
-                (now, now + (timedelta(hours=22) if pin else timedelta(minutes=30)),
-                 "discovered" if pin else "partial", None if pin else "FIXTURE_PIN_MISSING", SOURCE),
+                (now, now + (timedelta(hours=22) if issue is None else timedelta(minutes=30)),
+                 "discovered" if issue is None else "partial", issue, SOURCE),
             )
-        return bool(pin)
+        return issue is None
 
-    def insert(self, asset, cutoff, now, handler, state, pin=""):
+    def insert(self, asset, cutoff, now, handler, state, pin="", alias_pin="", reason=None):
         self.conn.execute("""
-          INSERT INTO panna_sync.work(handler,asset_name,digest,cutoff,fixture_pin,asset,status,next_at)
-          VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
-          ON CONFLICT (handler,asset_name,digest,cutoff,fixture_pin) DO UPDATE
-          SET asset=excluded.asset,status=excluded.status,next_at=excluded.next_at,reason=NULL
+          INSERT INTO panna_sync.work(handler,asset_name,digest,cutoff,fixture_pin,alias_pin,asset,status,next_at,reason)
+          VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+          ON CONFLICT (handler,asset_name,digest,cutoff,fixture_pin,alias_pin) DO UPDATE
+          SET asset=excluded.asset,status=excluded.status,next_at=excluded.next_at,reason=excluded.reason
           WHERE panna_sync.work.status='unavailable' AND excluded.status<>'unavailable'
-        """, (handler, asset["name"], asset.get("sha256") or "", cutoff, pin, Jsonb(asset), state, now))
+        """, (handler, asset["name"], asset.get("sha256") or "", cutoff, pin, alias_pin, Jsonb(asset), state, now, reason))
 
     def activate_dependencies(self, identity_enabled, actions_enabled):
         if identity_enabled:
             self.conn.execute("""
-              UPDATE panna_sync.work i SET status='pending' WHERE i.handler='identity' AND i.status='handler_pending'
+              UPDATE panna_sync.work i SET status='pending' WHERE i.handler='identity' AND i.status='handler_pending' AND i.alias_pin<>''
                 AND EXISTS (SELECT 1 FROM panna_sync.work f WHERE f.handler='fixtures' AND f.status='verified'
                               AND (f.digest,f.cutoff)=(i.digest,i.cutoff))
             """)
         if actions_enabled:
             self.conn.execute("""
               UPDATE panna_sync.work a SET status='pending' WHERE a.handler='actions' AND a.status='dependency_pending'
-                AND a.fixture_pin<>'' AND EXISTS (
+                AND a.fixture_pin<>'' AND a.alias_pin<>'' AND EXISTS (
                   SELECT 1 FROM panna_sync.work i WHERE i.handler='identity' AND i.status='verified'
-                  AND (i.digest,i.cutoff)=(a.fixture_pin,a.cutoff))
+                  AND (i.digest,i.cutoff,i.alias_pin)=(a.fixture_pin,a.cutoff,a.alias_pin))
             """)
 
     def claim(self, now):
@@ -152,14 +166,55 @@ def trusted(asset):
     )
 
 
+def manifest_conflict(asset):
+    return (asset.get("publication") or {}).get("status") == "generation_conflict"
+
+
+def publication_key(asset):
+    publication = asset.get("publication") or {}
+    if (publication.get("status") == "manifest_attested" and publication.get("generation")
+            and re.fullmatch(r"[0-9a-f]{64}", publication.get("sha256") or "")):
+        return publication["generation"], publication["sha256"]
+    return None
+
+
+def lineup_issue(fixture, lineups, cutoff):
+    if lineups is None:
+        return "LINEUPS_PIN_MISSING"
+    if not trusted(lineups) or not trusted(fixture) or manifest_conflict(lineups) or manifest_conflict(fixture):
+        return "LINEUPS_PIN_CONTRADICTORY"
+    try:
+        dates = [datetime.strptime(asset["updated_at"], "%Y-%m-%dT%H:%M:%SZ").date()
+                 for asset in (fixture, lineups)]
+    except (TypeError, ValueError):
+        return "LINEUPS_PIN_CONTRADICTORY"
+    if max(dates) > cutoff or fixture["asset_id"] == lineups["asset_id"]:
+        return "LINEUPS_PIN_CONTRADICTORY"
+    lineup_publication = publication_key(lineups)
+    fixture_publication = publication_key(fixture)
+    if not lineup_publication or not fixture_publication:
+        return "LINEUPS_PUBLICATION_NOT_VERIFIED"
+    if lineup_publication != fixture_publication:
+        return "LINEUPS_PIN_CONTRADICTORY"
+    return None
+
+
 def clock():
     return datetime.now(UTC)
 
 
 def discover_live():
-    available = sources.list_release(registry.GITHUB_API, registry.REPO, registry.RELEASE,
-                                     os.environ.get("GITHUB_TOKEN"))
-    return {name: asset.to_plan() for name, asset in available.items()}
+    token = os.environ.get("GITHUB_TOKEN")
+    available = sources.list_release(registry.GITHUB_API, registry.REPO, registry.RELEASE, token)
+    try:
+        attestation = all_sources.attest_listing(registry.RELEASE, available, token=token)
+    except all_sources.DiscoveryError as error:
+        emit("publication_attestation_unavailable", code=error.code)
+        return {name: asset.to_plan() for name, asset in available.items()}
+    return {name: {**asset.to_plan(), "publication": {
+        "status": attestation.status_for(asset), "generation": attestation.generation,
+        "sha256": attestation.manifest_sha256,
+    }} for name, asset in available.items()}
 
 
 def materialize(job, scratch):
@@ -239,7 +294,30 @@ def run_product(job, scratch, endpoint, seconds, monitor):
 
 
 def identity_ready():
-    return os.environ.get("PANNA_IDENTITY_READY") == "true" and find_spec("panna.teams") is not None
+    return (os.environ.get("PANNA_IDENTITY_READY") == "true"
+            and find_spec("panna.teams") is not None and find_spec("panna.team_aliases") is not None)
+
+
+def identity_inputs(lease, scratch, monitor):
+    fixture = lease["asset"]
+    lineups = fixture.get("lineups")
+    issue = lineup_issue(fixture, lineups, lease["cutoff"])
+    if issue is not None or fixture["name"] != ASSET or lineups["name"] != LINEUPS:
+        raise Stop(issue or "LINEUPS_PIN_CONTRADICTORY")
+    if fixture["sha256"] != lease["digest"] or lineups["sha256"] != lease["alias_pin"]:
+        raise Stop("LINEUPS_PIN_CONTRADICTORY")
+    size = fixture["bytes"] + lineups["bytes"]
+    if size > MAX_LOCAL or shutil.disk_usage(scratch).free < size + 3 * GIB:
+        raise Stop("ASSET_CAPACITY")
+    manifests = scratch / "identity-inputs.json"
+    manifests.write_text(json.dumps({"assets": [fixture, lineups]}))
+    assets = sources.read_manifest(manifests)
+    paths = {}
+    for name in (ASSET, LINEUPS):
+        monitor()
+        paths[name], _ = sources.fetch(assets[name], scratch, MAX_LOCAL)
+    monitor()
+    return paths[ASSET], paths[LINEUPS], lineups["bytes"]
 
 
 def identity_load(writer, endpoint, fixture_run, lease):
@@ -287,7 +365,10 @@ def run_identity(lease, queue, scratch, endpoint, seconds, monitor):
     reviewer = f"panna:hosted:{lease['id']}"
     receipt = identity_receipt(writer, endpoint, load_id, reviewer, lease)
     if receipt is None:
-        cli(scratch, "run", ["--via", endpoint, "--load", str(load_id), "--reviewer", reviewer],
+        fixtures_path, lineups_path, lineups_bytes = identity_inputs(lease, scratch, monitor)
+        cli(scratch, "run", ["--via", endpoint, "--load", str(load_id), "--reviewer", reviewer,
+                             "--fixtures-path", str(fixtures_path), "--lineups-path", str(lineups_path),
+                             "--lineups-sha256", lease["alias_pin"], "--lineups-bytes", str(lineups_bytes)],
             writer, monitor, prefix=["teams"], hard_timeout=seconds, report_reason=True)
         receipt = identity_receipt(writer, endpoint, load_id, reviewer, lease)
     if receipt is None:
@@ -296,12 +377,18 @@ def run_identity(lease, queue, scratch, endpoint, seconds, monitor):
     expected = {"run": run_id, "load": load_id, "sha256": lease["digest"], "as_of": lease["cutoff"].isoformat(),
                 "rule": "opta-teams-v2", "reviewer": reviewer}
     groups = ("teams", "fixtures", "editions", "memberships", "writes")
+    aliases = proof.get("aliases") if isinstance(proof, dict) else None
+    expected_aliases = {"fixtures_sha256": lease["digest"], "lineups_sha256": lease["alias_pin"],
+                        "as_of": expected["as_of"]}
     if (matches_load is not True or not isinstance(proof, dict)
             or any(proof.get(field) != value for field, value in expected.items())
+            or not isinstance(aliases, dict) or not lease["alias_pin"]
+            or any(aliases.get(field) != value for field, value in expected_aliases.items())
             or any(not isinstance(proof.get(field), dict) for field in groups)):
         raise Stop("IDENTITY_RECEIPT_PENDING")
     emit("identity_snapshot_receipt", run_id=run_id, load_id=load_id, as_of=expected["as_of"],
-         sha256=expected["sha256"], full_backfill=False, **{field: proof[field] for field in groups})
+         sha256=expected["sha256"], lineup_sha256=lease["alias_pin"], full_backfill=False,
+         **{field: proof[field] for field in groups})
     return run_id, proof
 
 
@@ -326,6 +413,10 @@ def work(lease, queue, scratch, endpoint, deadline):
         code = error.args[0]
         state = {
             "ASSET_CAPACITY": "capacity_blocked",
+            "SCRATCH_CEILING": "capacity_blocked",
+            "LINEUPS_PIN_MISSING": "dependency_pending",
+            "LINEUPS_PIN_CONTRADICTORY": "dependency_pending",
+            "LINEUPS_PUBLICATION_NOT_VERIFIED": "dependency_pending",
             "FIXTURE_LOADER_FAILED": "retry",
             "ACTIONS_ROLE_NOT_READY": "dependency_pending",
             "IDENTITY_HANDLER_NOT_READY": "handler_pending",

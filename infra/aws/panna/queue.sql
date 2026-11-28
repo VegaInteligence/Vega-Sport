@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS panna_sync.work (
   digest text NOT NULL,
   cutoff date NOT NULL,
   fixture_pin text NOT NULL DEFAULT '',
+  alias_pin text NOT NULL DEFAULT '',
   asset jsonb NOT NULL,
   status text NOT NULL CHECK (status IN (
     'pending','leased','retry','verified','unavailable','capacity_blocked','handler_pending','dependency_pending'
@@ -23,8 +24,12 @@ CREATE TABLE IF NOT EXISTS panna_sync.work (
   next_at timestamptz NOT NULL,
   lease_until timestamptz,
   run_id bigint,
-  UNIQUE (handler, asset_name, digest, cutoff, fixture_pin)
+  CONSTRAINT panna_sync_generation UNIQUE (handler, asset_name, digest, cutoff, fixture_pin, alias_pin)
 );
+ALTER TABLE panna_sync.work ADD COLUMN IF NOT EXISTS alias_pin text NOT NULL DEFAULT '';
+ALTER TABLE panna_sync.work DROP CONSTRAINT IF EXISTS work_handler_asset_name_digest_cutoff_fixture_pin_key;
+CREATE UNIQUE INDEX IF NOT EXISTS panna_sync_generation
+  ON panna_sync.work (handler, asset_name, digest, cutoff, fixture_pin, alias_pin);
 ALTER TABLE panna_sync.work ADD COLUMN IF NOT EXISTS result jsonb;
 CREATE INDEX IF NOT EXISTS panna_sync_ready ON panna_sync.work (status, next_at, id);
 INSERT INTO panna_sync.sources(source_key)
