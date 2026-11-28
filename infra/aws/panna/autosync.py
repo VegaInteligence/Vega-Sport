@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
+import sys
 import time
 from urllib.parse import quote
 
@@ -16,10 +18,11 @@ from panna import all_sources, registry, sources
 from panna.db import Session
 from daily import (
     ASSET, GIB, PORT, Stop, aws, await_tunnel, bridge, cli, close, dsn_from_ssm, emit,
-    guard, open_tunnel, session_transcript,
+    guard, load_env, open_tunnel, session_transcript,
 )
 
 SOURCE = "github:opta-latest"
+CATALOG = "catalog:published"
 RELEASE_URL = f"https://github.com/{registry.REPO}/releases/download/{registry.RELEASE}/"
 LINEUPS = "opta_lineups.parquet"
 LEASE = timedelta(minutes=25)
@@ -44,6 +47,35 @@ class Queue:
                FROM panna_sync.sources WHERE source_key=%s""",
             (now, now.date(), SOURCE),
         ).fetchone()[0]
+
+    def catalog_due(self, now):
+        return self.conn.execute(
+            "SELECT next_inventory_at IS NULL OR next_inventory_at<=%s FROM panna_sync.sources WHERE source_key=%s",
+            (now, CATALOG),
+        ).fetchone()[0]
+
+    def record_catalog(self, inventory, now):
+        with self.conn.transaction(), self.conn.cursor() as cursor:
+            if inventory is not None:
+                cursor.executemany("""
+                  INSERT INTO panna_sync.catalog(source_key,digest,status,asset,first_seen,last_seen)
+                  VALUES (%s,%s,%s,%s,%s,%s)
+                  ON CONFLICT (source_key,digest) DO UPDATE
+                  SET status=excluded.status,asset=excluded.asset,last_seen=excluded.last_seen
+                """, [(row["source_key"], row["sha256"] or "", row["disposition"], Jsonb(row), now, now)
+                      for row in inventory["assets"]])
+                cursor.executemany("""
+                  INSERT INTO panna_sync.sources(source_key,last_inventory_at,state,detail)
+                  VALUES (%s,%s,'handler_pending','PUBLICATION_DISCOVERED_NO_HANDLER')
+                  ON CONFLICT (source_key) DO UPDATE SET last_inventory_at=excluded.last_inventory_at
+                """, [(f'{row["origin"]}:{row["container"]}', now) for row in inventory["channels"]
+                      if f'{row["origin"]}:{row["container"]}' != SOURCE])
+            cursor.execute("""
+              UPDATE panna_sync.sources SET last_inventory_at=%s,next_inventory_at=%s,state=%s,detail=%s
+              WHERE source_key=%s
+            """, (now, now + (timedelta(hours=22) if inventory is not None else timedelta(minutes=30)),
+                  "catalog_listed" if inventory is not None else "inventory_retry",
+                  None if inventory is not None else "CATALOG_LISTING_FAILED", CATALOG))
 
     def discover(self, assets, cutoff, now):
         fixture = next((entry for entry in assets.values() if entry["name"] == ASSET), None)
@@ -140,17 +172,19 @@ class Queue:
         state = self.conn.execute("SELECT state FROM panna_sync.sources WHERE source_key=%s", (SOURCE,)).fetchone()[0]
         counters = dict(self.conn.execute("SELECT status,count(*) FROM panna_sync.work GROUP BY status"))
         inventory_pending = self.conn.execute(
-            "SELECT count(*) FROM panna_sync.sources WHERE state<>'discovered'"
+            "SELECT count(*) FROM panna_sync.sources WHERE state NOT IN ('discovered','catalog_listed')"
         ).fetchone()[0]
-        emit("sync_queue", inventory=state, counters=counters, source_channels_open=inventory_pending, full_backfill=False)
+        catalog = dict(self.conn.execute("SELECT status,count(*) FROM panna_sync.catalog GROUP BY status"))
+        emit("sync_queue", inventory=state, counters=counters, catalog=catalog,
+             source_channels_open=inventory_pending, full_backfill=False)
 
     def idle_until(self, now):
         due = self.conn.execute("""
           SELECT least(min(s.next_inventory_at), min(w.next_at))
           FROM panna_sync.sources s
           LEFT JOIN panna_sync.work w ON w.status IN ('pending','retry','capacity_blocked')
-          WHERE s.source_key=%s
-        """, (SOURCE,)).fetchone()[0]
+          WHERE s.source_key IN (%s,%s)
+        """, (SOURCE, CATALOG)).fetchone()[0]
         leased = self.conn.execute("SELECT EXISTS(SELECT 1 FROM panna_sync.work WHERE status='leased')").fetchone()[0]
         midnight = datetime.combine(now.date() + timedelta(days=1), datetime.min.time(), tzinfo=UTC)
         return None if leased or not due or due <= now else min(due, midnight, now + timedelta(hours=2))
@@ -215,6 +249,24 @@ def discover_live():
         "status": attestation.status_for(asset), "generation": attestation.generation,
         "sha256": attestation.manifest_sha256,
     }} for name, asset in available.items()}
+
+
+def record_live_catalog(queue, now):
+    command = [sys.executable, "-c",
+               "import json, os; from panna.all_sources import discover_inventory; "
+               "print(json.dumps(discover_inventory(token=os.environ.get('GITHUB_TOKEN'))))"]
+    environment = load_env(None)
+    if token := os.environ.get("GITHUB_TOKEN"):
+        environment["GITHUB_TOKEN"] = token
+    try:
+        process = subprocess.run(command, env=environment, capture_output=True, text=True, check=True, timeout=90)
+        inventory = json.loads(process.stdout)
+    except (subprocess.SubprocessError, ValueError) as error:
+        emit("catalog_discovery_pending", code=type(error).__name__)
+        queue.record_catalog(None, now)
+        return
+    queue.record_catalog(inventory, now)
+    metric("PublishedCatalogListed", 1)
 
 
 def materialize(job, scratch):
@@ -493,6 +545,9 @@ def tick(scratch):
                 finally:
                     shutil.rmtree(unit)
             queue.heartbeat()
+            now = clock()
+            if time.monotonic() + 120 < deadline and queue.catalog_due(now):
+                record_live_catalog(queue, now)
             if os.environ.get("PANNA_IDLE_HINT") == "true":
                 now = clock()
                 until = queue.idle_until(now)

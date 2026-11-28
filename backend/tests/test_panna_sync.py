@@ -136,3 +136,30 @@ class DailyQueueTest(unittest.TestCase):
                                               (tomorrow.date(),))), {"a"*64: "dependency_pending", "f"*64: "dependency_pending"})
         self.assertEqual(self.db.execute("SELECT count(*) FROM panna_sync.work WHERE handler='identity' AND cutoff=%s",
                                          (tomorrow.date(),)).fetchone(), (2,))
+
+    def test_catalog_keeps_unhandled_channels_and_new_pins_open(self):
+        import autosync
+        from datetime import timedelta
+
+        t = datetime(2026, 11, 28, 1, tzinfo=UTC)
+        queue = autosync.Queue(self.db)
+        self.assertTrue(queue.catalog_due(t))
+        queue.record_catalog(None, t)
+        self.assertFalse(queue.catalog_due(t))
+        channel = {"origin": "r2", "container": "football", "generation": "r1"}
+        publication = {"source_key": "r2:football:players.rds", "sha256": "a"*64,
+                       "disposition": "scope_pending", "kind": "publication",
+                       "verification": "manifest_attested", "bytes": 42, "generation": "r1"}
+        now = t + timedelta(minutes=30)
+        self.assertTrue(queue.catalog_due(now))
+        queue.record_catalog({"channels": [channel, {"origin":"github","container":"opta-other"}],
+                              "assets": [publication]}, now)
+        queue.record_catalog({"channels": [channel], "assets": [publication]}, now)
+        queue.record_catalog({"channels": [channel], "assets": [{**publication, "sha256":"b"*64}]}, now)
+        self.assertFalse(queue.catalog_due(now))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM panna_sync.catalog").fetchone(), (2,))
+        self.assertEqual(self.db.execute("SELECT status FROM panna_sync.catalog ORDER BY digest").fetchall(),
+                         [("scope_pending",), ("scope_pending",)])
+        self.assertEqual(self.db.execute("SELECT state FROM panna_sync.sources WHERE source_key='r2:football'").fetchone(),
+                         ("handler_pending",))
+        self.assertIsNone(queue.claim(now))

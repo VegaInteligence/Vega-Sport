@@ -32,6 +32,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS panna_sync_generation
   ON panna_sync.work (handler, asset_name, digest, cutoff, fixture_pin, alias_pin);
 ALTER TABLE panna_sync.work ADD COLUMN IF NOT EXISTS result jsonb;
 CREATE INDEX IF NOT EXISTS panna_sync_ready ON panna_sync.work (status, next_at, id);
+CREATE TABLE IF NOT EXISTS panna_sync.catalog (
+  source_key text NOT NULL,
+  digest text NOT NULL,
+  status text NOT NULL,
+  asset jsonb NOT NULL,
+  first_seen timestamptz NOT NULL,
+  last_seen timestamptz NOT NULL,
+  PRIMARY KEY (source_key, digest)
+);
 INSERT INTO panna_sync.sources(source_key)
-VALUES ('github:opta-latest'), ('github:other-releases'), ('r2:catalog'), ('archives-and-native-formats')
+VALUES ('github:opta-latest'), ('github:other-releases'), ('r2:catalog'), ('archives-and-native-formats'), ('catalog:published')
 ON CONFLICT DO NOTHING;
