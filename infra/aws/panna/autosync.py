@@ -262,7 +262,8 @@ def identity_load(writer, endpoint, fixture_run, lease):
 def identity_receipt(writer, endpoint, load_id, reviewer, lease):
     with product_connection(writer, endpoint) as db:
         return db.execute("""
-          SELECT u.run_id,u.counts,u.writes FROM panna.identity_runs u
+          SELECT u.run_id,u.receipt,u.sha256=p.sha256 AND u.as_of=l.as_of AS matches_load
+          FROM panna.identity_runs u
           JOIN panna.loads l ON l.load_id=u.load_id
           JOIN panna.runs r ON r.run_id=l.run_id
           JOIN panna.receipts p ON p.receipt_id=l.receipt_id
@@ -272,7 +273,6 @@ def identity_receipt(writer, endpoint, load_id, reviewer, lease):
             AND l.extension='opta_fixtures_ext' AND coalesce(jsonb_typeof(r.plan->'scope'),'null')='null'
             AND s.name=%s AND s.origin='github' AND s.container='opta-latest'
             AND s.dataset='opta_fixtures' AND p.sha256=%s AND l.as_of=%s
-          ORDER BY u.run_id DESC LIMIT 1
         """, (load_id, reviewer, ASSET, bytes.fromhex(lease["digest"]), lease["cutoff"])).fetchone()
 
 
@@ -290,12 +290,19 @@ def run_identity(lease, queue, scratch, endpoint, seconds, monitor):
         cli(scratch, "run", ["--via", endpoint, "--load", str(load_id), "--reviewer", reviewer],
             writer, monitor, prefix=["teams"], hard_timeout=seconds, report_reason=True)
         receipt = identity_receipt(writer, endpoint, load_id, reviewer, lease)
-    if receipt is None or not isinstance(receipt[1], dict) or not isinstance(receipt[2], dict):
+    if receipt is None:
         raise Stop("IDENTITY_RECEIPT_PENDING")
-    run_id, counts, writes = receipt
-    emit("identity_snapshot_receipt", run_id=run_id, load_id=load_id, counts=counts, writes=writes,
-         as_of=lease["cutoff"].isoformat(), full_backfill=False)
-    return run_id, {"load_id": load_id, "counts": counts, "writes": writes}
+    run_id, proof, matches_load = receipt
+    expected = {"run": run_id, "load": load_id, "sha256": lease["digest"], "as_of": lease["cutoff"].isoformat(),
+                "rule": "opta-teams-v2", "reviewer": reviewer}
+    groups = ("teams", "fixtures", "editions", "memberships", "writes")
+    if (matches_load is not True or not isinstance(proof, dict)
+            or any(proof.get(field) != value for field, value in expected.items())
+            or any(not isinstance(proof.get(field), dict) for field in groups)):
+        raise Stop("IDENTITY_RECEIPT_PENDING")
+    emit("identity_snapshot_receipt", run_id=run_id, load_id=load_id, as_of=expected["as_of"],
+         sha256=expected["sha256"], full_backfill=False, **{field: proof[field] for field in groups})
+    return run_id, proof
 
 
 def work(lease, queue, scratch, endpoint, deadline):
