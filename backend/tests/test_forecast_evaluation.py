@@ -293,12 +293,12 @@ class ForecastEvaluationTest(unittest.TestCase):
 
 
     def test_e10_the_log_is_reviewed_by_the_open_matchday_restore(self):
-        # 185 adds a table that names a match (agg.match_forecast_log): the restore's review lists it.
+        # 187 adds a table that names a match (agg.match_forecast_log): the restore's review lists it.
         from vega import open_matchday_restore
 
-        self.assertIn("185_match_forecast_log.sql", open_matchday_restore.REVIEWED_SCHEMAS)
+        self.assertIn("187_match_forecast_log.sql", open_matchday_restore.REVIEWED_SCHEMAS)
         self.assertIn("agg.match_forecast_log", open_matchday_restore.ADDED_DEPENDENCIES)
-        self.assertIn("-- vega:online", (ROOT / "sql" / "185_match_forecast_log.sql").read_text())  # 89.1-i
+        self.assertIn("-- vega:online", (ROOT / "sql" / "187_match_forecast_log.sql").read_text())  # 89.1-i
 
 
     def test_e11_a_read_of_the_base_that_fails_is_exit_code_4_and_writes_nothing(self):

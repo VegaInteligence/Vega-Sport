@@ -1076,7 +1076,7 @@ def with_merges(strengths, merge):
     return out
 
 
-# The forecasts kept (185; FAILURE_MODES.md §89.1): of the season's forecasts just written, those whose match kicks off
+# The forecasts kept (187; FAILURE_MODES.md §89.1): of the season's forecasts just written, those whose match kicks off
 # after this writing and within the form's horizon (the pass's own: the matches whose forecast read the form), one row
 # per match. A match under way that the base still calls « to play » is forecast again but its row does not move; a
 # first writing keeps its time.

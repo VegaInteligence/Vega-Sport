@@ -35,6 +35,7 @@ from vega import sources  # noqa: E402
 from vega.sources import cups, open_matchday, snapshot  # noqa: E402
 from test_source_snapshots import EDITIONS, FIXTURES, FOLDER, NOW, PRELOAD, ROUND_RESULTS, league  # noqa: E402
 from prerequisites import required  # noqa: E402
+from template_base import fresh  # noqa: E402
 
 try:
     import psycopg
@@ -62,14 +63,10 @@ def blocked(observer, waiter_pid, timeout=5.0):
 class RolesBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from vega.store import connect_local, migrate
-
         target = urlparse(DSN)
         if target.hostname not in ("localhost", "127.0.0.1", "::1") or target.path != "/vega_v2_snapshot_roles_test":
             raise RuntimeError("dedicated local snapshot roles DB required")
-        cls.db = connect_local(DSN)
-        cls.db.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
-        migrate(cls.db)
+        cls.db = fresh(DSN)
 
     @classmethod
     def tearDownClass(cls):
@@ -282,7 +279,7 @@ class OpenMatchdayRolesTest(RolesBase):
         self.calc.execute("""INSERT INTO agg.match_forecasts(match_id, season_id, home_win, draw, away_win, home_goals, away_goals, likely_home,
                                                            likely_away, home_elo, away_elo, model_id)
                              SELECT id, season_id, .4, .3, .3, 1.5, 1.3, 1, 1, 1500, 1490, %s FROM core.matches WHERE id = %s""", (model, match))
-        # With it since 185 (FAILURE_MODES.md §89.1-j): the forecast kept before the kick-off, which stays once the match is played.
+        # With it since 187 (FAILURE_MODES.md §89.1-j): the forecast kept before the kick-off, which stays once the match is played.
         self.calc.execute("""INSERT INTO agg.match_forecast_log(match_id, season_id, home_win, draw, away_win, home_goals, away_goals, rho, home_elo,
                                                               away_elo, home_form, away_form, model_version, kickoff_at, first_computed_at, computed_at)
                              SELECT id, season_id, .4, .3, .3, 1.5, 1.3, 0, 1500, 1490, 0, 0, 'controlled', now() + interval '1 day', now(), now()

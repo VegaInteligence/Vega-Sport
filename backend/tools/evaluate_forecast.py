@@ -2,7 +2,7 @@
 
 Six commands, around one input schema and one report:
   evaluate_forecast.py from-log --write-input FILE
-      the forecasts kept before each kick-off (agg.match_forecast_log, 185) of the matches played since, read from
+      the forecasts kept before each kick-off (agg.match_forecast_log, 187) of the matches played since, read from
       the base named by VEGA_EVALUATE_DSN (the read role is enough): what was published;
   evaluate_forecast.py from-api --base URL --from YYYY-MM-DD --to YYYY-MM-DD --write-input FILE [--league ID=DIV ...]
       the played matches of the leagues asked (the seven of models.EUROPE_LEAGUES without --league) and each one's
@@ -425,7 +425,7 @@ def from_api(get, leagues, start, end, workers=1):
 
 # ----------------------------------------------------------------------------------------------------------- the base
 
-# The forecasts kept (185) of the matches played since, with what judges them (api.match_forecast_log).
+# The forecasts kept (187) of the matches played since, with what judges them (api.match_forecast_log).
 LOG_ROWS = """
 SELECT match_id AS match, kickoff_at AS kickoff, computed_at, competition, country_code AS country, home_name AS home, away_name AS away,
   home_score AS home_goals, away_score AS away_goals, home_win, draw, away_win, home_goals AS expected_home, away_goals AS expected_away, rho, model_version

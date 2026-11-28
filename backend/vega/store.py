@@ -31,6 +31,9 @@ FAMILY_TABLES = {
 # it writes "INT" for the Turkish second division (TFF 1. Lig, all clubs Turkish), which made
 # its matches read as international ones.
 COMPETITION_COUNTRIES = {"l_1BFfna": "TUR"}
+# The cells of core.matches each score phase of core.match_score_selections governs (186; backend/panna/FAILURE_MODES.md
+# section 8): a selected pair is written by its arbitration only, whatever this writer's row holds.
+GOVERNED_CELLS = {"half_time": ("home_score_ht", "away_score_ht")}
 
 ENTITY_TABLE = {
     "competition": "competitions",
@@ -478,7 +481,7 @@ class Store:
             )
         self._versions.clear()
 
-    def _scopes(self, mid, tables):
+    def _scopes(self, mid, tables, *, season_id):
         scopes = set()
         for table in tables:
             cols = self.columns[table]
@@ -490,9 +493,11 @@ class Store:
             scopes.update(
                 self.conn.execute(
                     sql.SQL(
-                        "SELECT DISTINCT " + select + " FROM core.{} WHERE match_id=%s"
+                        "SELECT DISTINCT "
+                        + select
+                        + " FROM core.{} WHERE season_id=%s AND match_id=%s"
                     ).format(sql.Identifier(table)),
-                    (mid,),
+                    (season_id, mid),
                 )
             )
         return scopes
@@ -620,6 +625,14 @@ class Store:
                         (mid,),
                     ).fetchone()
                     old_scopes = {(None, current[2]), (None, current[3])}
+                    # A phase whose pair another source's observation governs (core.match_score_selections, 186;
+                    # backend/panna/FAILURE_MODES.md section 8): its two cells are not this writer's to write, nor to
+                    # compare. Read under the match's lock, which the publication takes too.
+                    for (phase,) in self.conn.execute(
+                        "SELECT score_phase FROM core.match_score_selections WHERE match_id=%s", (mid,)
+                    ).fetchall():
+                        for column in GOVERNED_CELLS.get(phase, ()):
+                            row.pop(column, None)
                     moved = current[:2] != (competition_season_id, sid)
                     if moved:
                         # The provider names another edition (or /date had none and the
@@ -781,7 +794,7 @@ class Store:
             ).fetchone()
             changed = not prior or bytes(prior[0] or b"") != fingerprint
             if changed:
-                scopes = self._scopes(mid, tables) | {(None, home), (None, away)}
+                scopes = self._scopes(mid, tables, season_id=sid) | {(None, home), (None, away)}
                 for table in reversed(tables):
                     self.conn.execute(
                         sql.SQL(
@@ -814,7 +827,7 @@ class Store:
                     "UPDATE core.matches SET revision=revision+1,updated_at=now() WHERE id=%s",
                     (mid,),
                 )
-                self._dirty(mid, eid, scopes | self._scopes(mid, tables))
+                self._dirty(mid, eid, scopes | self._scopes(mid, tables, season_id=sid))
             self.conn.execute(
                 "INSERT INTO ops.family_state(match_id,family,fingerprint,status,last_success_at,last_attempt_at) VALUES(%s,%s,%s,%s,now(),now()) ON CONFLICT(match_id,family) DO UPDATE SET fingerprint=EXCLUDED.fingerprint,status=EXCLUDED.status,last_success_at=now(),last_attempt_at=now(),updated_at=now()",
                 (mid, family, fingerprint, batch.coverage),
