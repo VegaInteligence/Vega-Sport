@@ -126,6 +126,11 @@ REFS = {
 # 190 (GH #305 / VI-182) adds four indexes (agg.player_grade_editions, ops.provider_links, core.player_market_values)
 # and two read-only api views (api.player_replacement_ages, api.player_replacement_values); no table, no column of
 # core.matches or agg.power_runs.
+# 191 (GH #304 / #179 / #153) adds three partial indexes on core.matches, statement triggers marking non-archive/non-cup
+# editions in ops.dirty_editions, two precomputed edition tables (agg.edition_table_form, agg.club_season_directory —
+# keyed by (competition_season_id, team_id), no match_id column), four api views (api.season_finished_matches,
+# api.dirty_editions, api.edition_table_form, api.club_season_directory) and incremental refresh functions; no column of
+# core.matches or agg.power_runs and no new table naming a match.
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
@@ -137,7 +142,8 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "181_match_absences.sql", "182_data_versions.sql", "183_read_receipts.sql",
                     "184_retire_read_receipts.sql", "185_core_provider_opta.sql", "186_match_score_observations.sql",
                     "187_core_providers_fbref_understat.sql", "188_pannadata_native_tables.sql",
-                    "189_bdd_optimisations.sql", "190_player_replacement_performance.sql")
+                    "189_bdd_optimisations.sql", "190_player_replacement_performance.sql",
+                    "191_site_speed_optimisations.sql")
 
 
 class Refusal(RuntimeError):

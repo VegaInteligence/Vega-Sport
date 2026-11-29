@@ -1,4 +1,5 @@
 "use client";
+import "../team-pages.css";
 /* Club profile: identity rail and tabs, statistics ranked in a referential
  * the user chooses, comparison and similar clubs across every competition. */
 import React, { useCallback, useEffect, useMemo, useState } from "react";
@@ -24,6 +25,7 @@ import {
   rebase,
   useClubDossier,
   useClubSearch,
+  useClubStart,
   useEuropePool,
   useReferential,
   useSeasonCompetitions,
@@ -103,6 +105,7 @@ function useClubTab() {
 }
 
 export default function ClubScoutProfile({ clubId, backHref, club }) {
+  useClubStart(/^t_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(clubId || "") ? clubId : null);
   const state = useClubDossier(clubId);
   // The squad tab's absents are read beside the dossier: its card is there when the tab opens.
   useEffect(() => primeTeamAbsences(clubId), [clubId]);

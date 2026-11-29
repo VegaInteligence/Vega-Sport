@@ -9,24 +9,12 @@ import "../src/fonts.css";
 import "../src/theme.css";
 import "../src/styles.css";
 import "../src/analysis.css";
-import "../src/season-profile.css";
 import "../src/competition-selector.css";
-import "../src/openfootball-history.css";
 import "../src/research.css";
-import "../src/player-profile-redesign.css";
-import "../src/home.css";
 import "../src/phone.css";
-import "../src/match-pills.css";
 import "../src/navigation.css";
-import "../src/home-pills.css";
-import "../src/competitions-pills.css";
-import "../src/players-pills.css";
-import "../src/team-pages.css";
+import "../src/filter-bar.css";
 import "../src/skeletons.css";
-import "../src/calendar.css";
-import "../src/account.css";
-import "../src/onboarding.css";
-import "../src/legal.css";
 // Consent: the Vercel measurement waits for « Accepter » in Europe (src/services/consent.js).
 import Consent from "../src/components/Consent.jsx";
 import "../src/consent.css";
@@ -82,8 +70,9 @@ export default function RootLayout({ children }) {
     <html lang="fr" data-theme="dark" suppressHydrationWarning>
       <head>
         <script id="vega-home-scope" dangerouslySetInnerHTML={{ __html: homeBootstrapGuardScript }} />
-        {/* The reads go to the API's distribution: open that connection with the page. */}
+        {/* The reads go to the API's distribution: open both CORS (fetch) and no-CORS (images) connections. */}
         {apiOrigin && <link rel="preconnect" href={apiOrigin} crossOrigin="anonymous" />}
+        {apiOrigin && <link rel="preconnect" href={apiOrigin} />}
         <link
           rel="preload"
           href="/fonts/inter-latin.woff2"

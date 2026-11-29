@@ -1,4 +1,5 @@
 "use client";
+import "../player-profile-redesign.css";
 
 import React from "react";
 import BackLink from "../components/BackLink.jsx";

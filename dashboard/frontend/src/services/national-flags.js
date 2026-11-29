@@ -1,4 +1,4 @@
-import countries from "flag-icons/country.json" with { type: "json" };
+import { COUNTRY_CODES } from "./country-codes.js";
 import { normalizeText } from "../model.js";
 
 const key = (value) =>
@@ -20,16 +20,11 @@ const displays =
         new Intl.DisplayNames(["fr"], { type: "region" }),
       ]
     : [];
-for (const country of countries) {
-  if (
-    !country.iso &&
-    !["gb-eng", "gb-sct", "gb-wls", "gb-nir", "xk"].includes(country.code)
-  )
-    continue;
-  add(country.name, country.code);
-  if (/^[a-z]{2}$/.test(country.code)) {
+for (const [code, name] of COUNTRY_CODES) {
+  add(name, code);
+  if (/^[a-z]{2}$/.test(code)) {
     for (const display of displays)
-      add(display.of(country.code.toUpperCase()), country.code);
+      add(display.of(code.toUpperCase()), code);
   }
 }
 for (const [name, code] of Object.entries({

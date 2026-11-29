@@ -90,7 +90,10 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # O(1) version_totals counter, incremental refresh_editions, hot-table reloptions, fetch_log retention, archive pruning.
          "189_bdd_optimisations.sql",
          # GH #305 / VI-182: targeted replacement indexes and set-based age/value filter views (additive, -- vega:online).
-         "190_player_replacement_performance.sql"]
+         "190_player_replacement_performance.sql",
+         # GH #304 / #179 / #153: partial match indexes, dirty-edition match triggers, precomputed edition_table_form
+         # and club_season_directory tables/views, and lean season_finished_matches view.
+         "191_site_speed_optimisations.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603

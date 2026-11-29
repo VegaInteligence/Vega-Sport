@@ -1,6 +1,7 @@
 // The legal pages (/confidentialite, /conditions-utilisation, /conditions-generales-de-vente): a night banner with the title, « En bref », the
 // Sommaire and the numbered sections. The text lives in src/content/legal-*.jsx; this view only lays it out.
 // A server component: the whole page is in the server's HTML; only the Sommaire's marking runs in the browser.
+import "../legal.css";
 import Link from "next/link";
 import { ArrowRight } from "lucide-react";
 import AccountArt from "../components/AccountArt.jsx";

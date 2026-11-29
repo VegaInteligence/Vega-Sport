@@ -1,3 +1,5 @@
+import "../competitions-pills.css";
+import "../openfootball-history.css";
 import React, { useEffect, useMemo, useRef } from "react";
 import BackLink from "./BackLink.jsx";
 import Link from "next/link";

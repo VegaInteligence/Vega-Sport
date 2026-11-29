@@ -1,12 +1,14 @@
 "use client";
-import React, { useLayoutEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { prepareInitialPage } from "../services/initial-page.js";
 import PageLoader from "./PageLoader.jsx";
 import { useResourceBootstrap } from "../services/resource-bootstrap.js";
+import { isMeasurementGranted } from "../services/consent.js";
 
 /** Keep the shared navigation available while the first viewport is prepared. */
 export default function PageWorkspace({ className = "", loader, children }) {
   const main = useRef(null);
+  const marked = useRef(false);
   const [ready, setReady] = useState(false);
   const bootstrap = useResourceBootstrap();
   const serverHome = Boolean(
@@ -16,6 +18,23 @@ export default function PageWorkspace({ className = "", loader, children }) {
     () => prepareInitialPage(main.current, () => setReady(true)),
     [],
   );
+  useEffect(() => {
+    if (!ready || marked.current || typeof window === "undefined") return;
+    marked.current = true;
+    try {
+      performance.mark("vega:content");
+    } catch {}
+    if (
+      !isMeasurementGranted() ||
+      new URLSearchParams(window.location.search).get("acceptance") === "1"
+    )
+      return;
+    const ms = Math.round(performance.now());
+    const route = window.location.pathname || "/";
+    void import("@vercel/analytics")
+      .then(({ track }) => track("content_ready", { route, ms }))
+      .catch(() => {});
+  }, [ready]);
   return (
     <div className="page-presentation">
       {(!ready || serverHome) &&

@@ -1,4 +1,5 @@
 "use client";
+import "../competitions-pills.css";
 import { useSearchParams } from "next/navigation";
 import BackLink from "../components/BackLink.jsx";
 import Link from "next/link";
@@ -35,9 +36,12 @@ import {
 } from "../services/competition-selector.js";
 import {
   PREFERRED_COMPETITION_KEY,
-  VISITOR_COUNTRY_KEY,
   localeCountry,
 } from "../services/competition-standings.js";
+import {
+  fetchVisitorCountry,
+  readCachedVisitorCountry,
+} from "../services/visitor-country.js";
 import { writePreferredCompetition } from "../services/local-preferences.js";
 import { openingCompetition } from "../services/preference-effects.js";
 import useFavourites from "../hooks/useFavourites.js";
@@ -164,35 +168,27 @@ export default function CompetitionsPage() {
     country: null,
   });
   useEffect(() => {
-    let saved = null,
-      kept = null;
+    let saved = null;
     try {
       saved = window.localStorage.getItem(PREFERRED_COMPETITION_KEY);
-      kept = window.localStorage.getItem(VISITOR_COUNTRY_KEY);
     } catch {}
     if (saved) {
       setChoice({ ready: true, saved, country: null });
       return;
     }
+    const cached = readCachedVisitorCountry();
     // Shown at once: the country kept from an earlier visit, else the browser language's.
     setChoice({
       ready: true,
       saved: null,
       country:
-        kept || localeCountry(navigator.languages || [navigator.language]),
+        cached.country ||
+        localeCountry(navigator.languages || [navigator.language]),
     });
+    if (cached.country && cached.fresh) return undefined;
     // The hosting's country is kept for the next visit: what is shown now never changes.
     const controller = new AbortController();
-    fetch("/api/visitor-country", {
-      cache: "no-store",
-      signal: controller.signal,
-    })
-      .then((response) => (response.ok ? response.json() : null))
-      .then((body) => {
-        if (/^[A-Z]{2}$/.test(body?.country || ""))
-          window.localStorage.setItem(VISITOR_COUNTRY_KEY, body.country);
-      })
-      .catch(() => {});
+    fetchVisitorCountry({ signal: controller.signal });
     return () => controller.abort();
   }, []);
   // The archived catalogue corrects a few provider country codes even while

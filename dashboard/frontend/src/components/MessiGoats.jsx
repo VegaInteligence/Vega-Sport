@@ -1,4 +1,5 @@
 "use client";
+import "../season-profile.css";
 import React, { useEffect, useState } from "react";
 import { MESSI_ID } from "../services/player-honours.js";
 

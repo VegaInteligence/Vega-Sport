@@ -20,14 +20,14 @@ test("R36 the scoreboard has no top border, the status no box", () => {
 // The buttons as pills on the match page only (FAILURE_MODES.md § 72): every rule of match-pills.css is scoped to
 // `.match-detail` under `:root`, two classes above the site's rules, so the build's stylesheet order cannot undo it.
 const pills = await readFile(new URL("../dashboard/frontend/src/match-pills.css", import.meta.url), "utf8");
-const layout = await readFile(new URL("../dashboard/frontend/app/layout.jsx", import.meta.url), "utf8");
+const matchDetail = await readFile(new URL("../dashboard/frontend/src/components/MatchDetail.jsx", import.meta.url), "utf8");
 const selectors = (text) =>
   [...text.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/(?:^|})\s*([^{}@]+?)\s*\{/g)]
     .map((m) => m[1].replace(/\s+/g, " ").trim())
     .filter((sel) => sel && !/^(from|to|\d+%)$/.test(sel));
 
-test("R41 match-pills.css styles the match page only and is loaded by the layout", () => {
-  assert.match(layout, /import "\.\.\/src\/match-pills\.css";/);
+test("R41 match-pills.css styles the match page only and is loaded by MatchDetail", () => {
+  assert.match(matchDetail, /import "\.\.\/match-pills\.css";/);
   const rules = selectors(pills);
   assert.ok(rules.length > 30, "rules read: " + rules.length);
   for (const sel of rules) {

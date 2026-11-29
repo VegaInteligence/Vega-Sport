@@ -47,6 +47,7 @@ test("navigation measurement excludes only advertised same-origin Vercel POST te
       base,
     );
   assert.deepEqual([...telemetryURLs].sort(), [
+    base + "opaque-insights/event",
     base + "opaque-insights/view",
     base + "opaque-speed/vitals",
   ]);

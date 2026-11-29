@@ -3,6 +3,7 @@
 // Approved direction (29 Nov 2026): minimalist 540 px centered card on desktop, bottom sheet on mobile,
 // 4 fast steps (Bienvenue, Compétitions, Équipes [Clubs / Sélections], Joueurs), 4 thin progress bars,
 // single quiet « Passer » action, no country choice (automatic, editable in /compte#parametres).
+import "../onboarding.css";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ArrowRight, Check, CircleAlert, Search } from "lucide-react";
 import AccountArt from "./AccountArt.jsx";

@@ -66,6 +66,16 @@ export function writeConsent(measurement, now = new Date()) {
   return choice;
 }
 
+let measurementGranted = false;
+
+export function setMeasurementGranted(value) {
+  measurementGranted = Boolean(value);
+}
+
+export function isMeasurementGranted() {
+  return measurementGranted;
+}
+
 /** Shows the banner again with the current choice (the footer's « Cookies »). */
 export function openConsentSettings() {
   if (typeof window !== "undefined") window.dispatchEvent(new Event(CONSENT_OPEN_EVENT));

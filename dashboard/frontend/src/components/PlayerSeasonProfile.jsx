@@ -1,4 +1,6 @@
 "use client";
+import "../season-profile.css";
+import "../player-profile-redesign.css";
 
 import { CompetitionPicker } from "./CompetitionPicker.jsx";
 import { playerRecordResource } from "../services/player-prefetch.js";

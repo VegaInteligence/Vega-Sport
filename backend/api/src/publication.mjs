@@ -142,12 +142,12 @@ export async function editionsVersion(read, key, source, values, now, { extra = 
  * `v` (the version a first page gave) is no longer the version, and "unchanged" to
  * whoever holds the answer. Gives the answer's validator, and that response if any.
  */
-export function versionGate(req, params, version, { ttl = 30 } = {}) {
+export function versionGate(req, params, version, { ttl = 30, stale = null } = {}) {
   const pin = params.get("v");
   if (pin !== null && pin !== version) reject(409, "Les données ont été actualisées. Rechargez la première page.");
   const etag = `W/"versioned-${sha([new URL(req.url).pathname, [...params].sort(([a], [b]) => a.localeCompare(b)), version])}"`;
   const held = req.method === "HEAD" || matchesEtag(req.headers.get("if-none-match"), etag);
-  return { version, etag, unchanged: held ? send(req, null, 200, { etag, ttl }) : null };
+  return { version, etag, unchanged: held ? send(req, null, 200, { etag, ttl, stale }) : null };
 }
 
 /** `v` belongs to a read that names no publication, and is a version. */

@@ -41,7 +41,7 @@ function PlanImage({ plan }) {
   return (
     <a
       className="stadium-plan-image-link"
-      href={`/api/assets?url=${encodeURIComponent(plan.imageUrl)}`}
+      href={apiUrl(`/api/assets?url=${encodeURIComponent(plan.imageUrl)}`)}
       target="_blank"
       rel="noopener noreferrer"
       aria-label="Agrandir le plan des tribunes"

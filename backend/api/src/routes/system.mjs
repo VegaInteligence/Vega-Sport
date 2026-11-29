@@ -49,8 +49,9 @@ export const CAPABILITIES = {
   playerProfiles: true, // /api/read/players: detail=profile, v
   marketValues: true, // /api/player-market-values
   // The reads validated by their own version when they name no publication (v).
-  // /api/read/league, /api/read/club, /api/read/player, /api/clubs/europe/matches
-  versionedReads: { league: true, club: true, player: true, europeMatches: true },
+  // /api/read/league, /api/read/club, /api/read/player, /api/clubs/europe/matches,
+  // /api/read/home, /api/read/home-local, /api/read/clubs
+  versionedReads: { league: true, club: true, player: true, europeMatches: true, home: true, "home-local": true, clubs: true },
   playedLeague: true, // /api/read/league: played=1
   // Off: the site addresses a provider image's copy itself (resolved-media.js), and
   // with this on it adds media=1 to every compact read, a query each (media.mjs).

@@ -8,7 +8,7 @@ export default function NotFound() {
         <main className="route-error">
           <span className="eyebrow">404</span>
           <h1>Page introuvable</h1>
-          <Link className="button button-primary" href="/">
+          <Link className="button button-primary" href="/" prefetch={false}>
             Vue d’ensemble
           </Link>
           <NotFoundGameLoader />

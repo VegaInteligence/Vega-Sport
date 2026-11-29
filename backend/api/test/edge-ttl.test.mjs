@@ -75,7 +75,7 @@ test("GH145-d: the longest freshness the read API's helpers can say fits the def
   assert.ok(longest <= max, `a year said, the default policy keeps ${max} s at most`);
   // The home's windows (stale-while-revalidate, stale-if-error) beyond its freshness fit as well.
   const home = said.at(-1);
-  assert.deepEqual([home["s-maxage"], home["stale-while-revalidate"], home["stale-if-error"]], [60, 300, 86400]);
+  assert.deepEqual([home["s-maxage"], home["stale-while-revalidate"], home["stale-if-error"]], [60, 3600, 86400]);
   assert.ok(home["s-maxage"] + home["stale-if-error"] <= max, "the home's day of stale-if-error within the ceiling");
 });
 
@@ -97,7 +97,7 @@ test("GH145-e: the answers the section names fit the ceiling of their behaviour"
     ["/api/archives/details", "", 3600],
     ["/api/assets", "url=" + encodeURIComponent("https://img.example/t1.png"), 86400],
     ["/api/rankings/index", "", 60],
-    ["/api/read/home", "season=2025/2026&leagues=all", 60],
+    ["/api/read/home", "season=2025/2026&leagues=all", 300],
     ["/api/matches/m_aaaaa1", "", 60],
     ["/api/matches/m_aaaaa6", "", 15],
   ];

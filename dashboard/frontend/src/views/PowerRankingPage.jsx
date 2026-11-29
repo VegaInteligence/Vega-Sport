@@ -1,4 +1,5 @@
 "use client";
+import "../players-pills.css";
 import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
