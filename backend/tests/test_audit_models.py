@@ -445,7 +445,8 @@ def _xg_snapshot(db):
 
 
 # The calls a season's daily pass makes, in models.refresh_daily's order, among those the test records.
-PASS = ["refresh_players", "forecast", "inplay", "xg", "embedding", "breakout", "actions", "returns"]
+# Global models (inplay, returns) are hoisted out of per-season refresh_daily to run once per pass (#165).
+PASS = ["refresh_players", "forecast", "xg", "embedding", "breakout", "actions"]
 
 
 @unittest.skipUnless(DSN and psycopg, "requires disposable local models DB and psycopg")
@@ -520,9 +521,11 @@ class DailyPassXgRejectionTest(unittest.TestCase):
         return out.getvalue()
 
     def passes(self):
-        """Each season's recorded calls, from its ranking on."""
+        """Each season's recorded calls, from its ranking on (excluding hoisted global models)."""
         out, current = {}, None
         for label, season in self.calls:
+            if label in ("inplay", "returns"):
+                continue
             if label == "refresh_players":
                 current = season
                 out[current] = []
@@ -565,7 +568,7 @@ class DailyPassXgRejectionTest(unittest.TestCase):
 
         self.patch(actions, "refresh", broken)
         log = self.daily()
-        self.assertEqual(self.passes(), {2026: PASS[:7], 2025: PASS[:7]})
+        self.assertEqual(self.passes(), {2026: PASS[:6], 2025: PASS[:6]})
         self.assertEqual(self.listed(), [], "the steps after the failing one ran")
         for season in (2026, 2025):
             self.assert_rejected(log, season)
@@ -605,7 +608,7 @@ class DailyPassXgRejectionTest(unittest.TestCase):
 
         self.patch(xg, "fit", bug)
         log = self.daily()
-        self.assertEqual(self.passes(), {2026: PASS[:4], 2025: PASS[:4]})
+        self.assertEqual(self.passes(), {2026: PASS[:3], 2025: PASS[:3]})
         self.assertEqual(self.listed(), [])
         for season in (2026, 2025):
             self.assertRegex(log, rf"daily step=season {season} error=WORKER_VALUEERROR@test_audit_models\.py:\d+ retry_at=")
@@ -618,7 +621,7 @@ class DailyPassXgRejectionTest(unittest.TestCase):
 
         self.patch(xg, "BINS", "SELECT FROM WHERE")  # a syntax error from the database (42601)
         log = self.daily()
-        self.assertEqual(self.passes(), {2026: PASS[:4], 2025: PASS[:4]})
+        self.assertEqual(self.passes(), {2026: PASS[:3], 2025: PASS[:3]})
         self.assertEqual(self.listed(), [])
         for season in (2026, 2025):
             self.assertRegex(log, rf"daily step=season {season} error=DATABASE_42601 retry_at=")

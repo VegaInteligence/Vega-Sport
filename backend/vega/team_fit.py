@@ -22,6 +22,7 @@ the profile vectors (models.py). Method and edge cases: docs/calculs/05-joueurs/
 - Every value is placed among his role (MIN_PEERS players with it), else his line, else nowhere.
 """
 
+from bisect import bisect_left, bisect_right
 from math import isfinite
 
 MODEL_VERSION = "team-fit-v1"
@@ -48,6 +49,14 @@ def centile(peers, value):
     return round(100 * (below + ties / 2) / len(peers))
 
 
+def _centile_sorted(sorted_peers, value):
+    if not sorted_peers or not known(value):
+        return None
+    below = bisect_left(sorted_peers, value)
+    ties = bisect_right(sorted_peers, value) - below
+    return round(100 * (below + ties / 2) / len(sorted_peers))
+
+
 def cohort_centiles(rows):
     """Centiles of (role, value) rows: among the role when MIN_PEERS rows of it have a value,
     else among the line when it has MIN_PEERS, else None."""
@@ -56,13 +65,17 @@ def cohort_centiles(rows):
         if role in LINE and known(value):
             by_role.setdefault(role, []).append(value)
             by_line.setdefault(LINE[role], []).append(value)
+    for bucket in by_role.values():
+        bucket.sort()
+    for bucket in by_line.values():
+        bucket.sort()
     out = []
     for role, value in rows:
         if role not in LINE or not known(value):
             out.append(None)
             continue
         peers = by_role[role] if len(by_role[role]) >= MIN_PEERS else by_line[LINE[role]]
-        out.append(centile(peers, value) if len(peers) >= MIN_PEERS else None)
+        out.append(_centile_sorted(peers, value) if len(peers) >= MIN_PEERS else None)
     return out
 
 

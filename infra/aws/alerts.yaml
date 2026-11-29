@@ -395,6 +395,25 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
+  # GH168 (W12): p95 queue lag of score-lane jobs (now - run_after at claim), emitted via CloudWatch EMF.
+  ScoreLagAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: Worker
+    Properties:
+      AlarmName: vega-v2-worker-score-lag
+      AlarmDescription: Worker score-lane job lag p95 reached 300 s or more in 2 of the last 3 five-minute periods
+      Namespace: Vega/Worker
+      MetricName: JobLagSeconds
+      Dimensions: [{Name: Lane, Value: score}]
+      ExtendedStatistic: p95
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 300
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
   BackfillStopsRule:
     Type: AWS::Events::Rule
     Condition: Backfill
@@ -497,7 +516,7 @@ Resources:
           Storage: !GetAtt DatabaseLowStorageAlarm.Arn
           Cpu: !GetAtt DatabaseHighCpuAlarm.Arn
           Connections: !GetAtt DatabaseConnectionsAlarm.Arn
-          WorkerAlarms: !If [Worker, !Sub ',"${WorkerDownAlarm.Arn}","${WorkerRestartsAlarm.Arn}"', '']
+          WorkerAlarms: !If [Worker, !Sub ',"${WorkerDownAlarm.Arn}","${WorkerRestartsAlarm.Arn}","${ScoreLagAlarm.Arn}"', '']
           BackfillAlarms: !If [Backfill, !Sub ',"${BackfillDownAlarm.Arn}","${BackfillRestartsAlarm.Arn}"', '']
           LiveAlarms: !If [Live, !Sub ',"${LiveReadErrorsAlarm.Arn}"', '']
 Outputs:

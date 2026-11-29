@@ -13,6 +13,7 @@ copies) runs in the loop by default, and in a process of its own in the deployed
 import argparse
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
+import json
 import os
 import signal
 import subprocess
@@ -26,7 +27,7 @@ from . import calculator, media, models, planner, profiles, scope
 from .jobs import LeaseLost, ack, claim, fail
 from .normalize import NormalizedFamily, NormalizationError, normalize_family
 from .pilot import DETAILS, safe_code
-from .pitchapi import PitchClient, PitchError
+from .pitchapi import DbPacer, PitchClient, PitchError
 from .store import CONNECTION, Store, StoreError, connect_local, migrate
 
 DEFAULT_LANES = ("score", "details", "reference")
@@ -72,12 +73,45 @@ RECOMPUTE_PAST_AFTER = timedelta(hours=6)
 RETRY_DAILY_AFTER = timedelta(hours=1)
 
 
-# The side work on its own rhythm (side_loop): a daily pass every minute (it does
-# nothing when nothing is due), the image copies every five.
-SIDE_DAILY_EVERY = 60
+# The side work on its own rhythm (side_loop): a daily pass every 5 minutes (spaced up
+# to 10 minutes while ops.version_total() and UTC date are unchanged, #165), image copies every 5.
+SIDE_DAILY_EVERY = 300
+SIDE_IDLE_MAX = 600
+CALC_EVERY = 15
 # Seasons ranked again a pass because their ranking is of an older method or their level is to compute (Worker.daily).
 STALE_RANKINGS = 20
 SIDE_MEDIA_EVERY = 300
+
+
+def emit_metric(step, ms, *, outcome="ok", lane=None, lag_seconds=None, jobs_done=None):
+    """Log step duration and, when VEGA_EMF_METRICS=1, emit low-cardinality CloudWatch EMF (#168)."""
+    ms_int = max(0, int(round(ms)))
+    parts = [f"step={step}", f"ms={ms_int}", f"outcome={outcome}"]
+    if lane:
+        parts.append(f"lane={lane}")
+    if lag_seconds is not None:
+        parts.append(f"lag_s={lag_seconds:.1f}")
+    print(" ".join(parts), flush=True)
+    if os.environ.get("VEGA_EMF_METRICS") != "1":
+        return
+    step_dim = str(step).split()[0].replace(" ", "_")[:40]
+    metrics = [{"Name": "StepDuration", "Unit": "Milliseconds"}]
+    dims = [["Step"]]
+    payload = {"Step": step_dim, "StepDuration": ms_int, "Outcome": outcome}
+    if lane:
+        dims.append(["Lane"])
+        payload["Lane"] = str(lane)
+        if lag_seconds is not None:
+            metrics.append({"Name": "JobLagSeconds", "Unit": "Seconds"})
+            payload["JobLagSeconds"] = round(max(0.0, float(lag_seconds)), 3)
+        if jobs_done is not None:
+            metrics.append({"Name": "JobsDone", "Unit": "Count"})
+            payload["JobsDone"] = int(jobs_done)
+    payload["_aws"] = {
+        "Timestamp": int(time.time() * 1000),
+        "CloudWatchMetrics": [{"Namespace": "Vega/Worker", "Dimensions": dims, "Metrics": metrics}],
+    }
+    print(json.dumps(payload, separators=(",", ":")), flush=True)
 
 
 def _held(data, field):
@@ -293,18 +327,89 @@ class Worker:
         self._fetch_log_purged = None  # UTC day of the last ops.purge_old_fetch_log() (#178)
         self._archives = None  # UTC day of the last agg.refresh_archive_seasons()
         self._scoped = None  # UTC day of the last scope.purge()
+        self._archive_twins = None  # UTC day of the last archives.merge_twins() (independent of scope)
         self._award = None  # UTC day of the last award.due() (§60, 60x)
         self._award_due = set()  # the years it listed that are still to read again
         self._lineups = None  # UTC day of the last look at the line-up model (lineup.refresh)
         self._lineup_seen = {}  # matches whose line-ups gave no forecast: lineup.forecast_matches
         self._probable = None  # when our probable elevens were last computed (probable.refresh, §61)
         self._retry_at = {}  # step of the daily pass that failed -> when it is tried again
+        self._persisted_retry_at = {}  # persisted step name -> retry_at loaded from ops.daily_steps (#164)
         # SideProcess when the daily pass and the image copies run in a process of their own.
         self.side_process = None
+        # SideProcess of the dedicated aggregate calculator (--calc-work process, #159).
+        self.calc_process = None
+        self.calc_enabled = True
         # SideProcess of the Transfermarkt reader (--transfermarkt process), else None.
         self.reader_process = None
         self._events = []
         client._on_attempt = self._events.append
+        self._load_daily_steps()
+
+    def _load_daily_steps(self):
+        """Hydrate persisted daily watermarks and failure backoffs from ops.daily_steps (#164)."""
+        if not hasattr(self.conn, "execute"):
+            return
+        try:
+            rows = self.conn.execute(
+                "SELECT step, last_success_on, last_success_at, retry_at FROM ops.daily_steps"
+            ).fetchall()
+        except psycopg.Error:
+            return
+        date_attrs = {
+            "scope": "_scoped",
+            "archive twins": "_archive_twins",
+            "analyze": "_analyzed",
+            "fetch log purge": "_fetch_log_purged",
+            "archives": "_archives",
+            "lineups": "_lineups",
+            "award due": "_award",
+        }
+        for name, last_on, last_at, retry_at in rows:
+            if name in date_attrs and last_on is not None:
+                setattr(self, date_attrs[name], last_on)
+            elif name == "probable lineups" and last_at is not None:
+                self._probable = last_at
+            if retry_at is not None:
+                self._persisted_retry_at[name] = retry_at
+
+    def _persist_daily_step(self, name, *, success_at=None, retry_at=None, clear_retry=False):
+        if not hasattr(self.conn, "execute"):
+            return
+        try:
+            if success_at is not None:
+                self.conn.execute(
+                    """INSERT INTO ops.daily_steps(step, last_success_on, last_success_at, retry_at, updated_at)
+                       VALUES (%s, %s, %s, NULL, now())
+                       ON CONFLICT (step) DO UPDATE SET
+                         last_success_on = EXCLUDED.last_success_on,
+                         last_success_at = EXCLUDED.last_success_at,
+                         retry_at = NULL,
+                         updated_at = now()""",
+                    (name, success_at.date(), success_at),
+                )
+            elif clear_retry:
+                self.conn.execute(
+                    "UPDATE ops.daily_steps SET retry_at = NULL, updated_at = now() WHERE step = %s AND retry_at IS NOT NULL",
+                    (name,),
+                )
+            elif retry_at is not None:
+                self.conn.execute(
+                    """INSERT INTO ops.daily_steps(step, retry_at, updated_at)
+                       VALUES (%s, %s, now())
+                       ON CONFLICT (step) DO UPDATE SET retry_at = EXCLUDED.retry_at, updated_at = now()""",
+                    (name, retry_at),
+                )
+        except psycopg.Error:
+            pass
+
+    def _retry_deadline(self, step):
+        name = " ".join(str(part) for part in step)
+        in_ram = self._retry_at.get(step)
+        persisted = self._persisted_retry_at.get(name)
+        if in_ram is not None and persisted is not None:
+            return max(in_ram, persisted)
+        return in_ram if in_ram is not None else persisted
 
     # Transport -----------------------------------------------------------
 
@@ -375,6 +480,10 @@ class Worker:
         job = self.claim_next()
         if not job:
             return False
+        started = time.monotonic()
+        lag_seconds = None
+        if job.get("run_after") is not None:
+            lag_seconds = max(0.0, (self.clock() - job["run_after"]).total_seconds())
         family = job["family"]
         handler = {
             "calendar": self.calendar,
@@ -400,6 +509,14 @@ class Worker:
         if code not in ("ok", "LEASE_LOST"):
             self.failed(job, code)
             print(f"family={family} job={job['id']} error={code}" + (f" reason={reason}" if reason else ""), flush=True)
+        emit_metric(
+            f"job_{family}",
+            (time.monotonic() - started) * 1000,
+            outcome="ok" if code == "ok" else "error",
+            lane=job.get("lane"),
+            lag_seconds=lag_seconds,
+            jobs_done=1,
+        )
         return True
 
     def failed(self, job, code):
@@ -442,10 +559,15 @@ class Worker:
 
     def calculate(self, limit=500):
         """Season aggregates first, then the cohorts they changed (debounced)."""
+        started = time.monotonic()
         try:
             done = calculator.process_dirty(self.calc_conn, limit=limit)
-            return done + models.process_cohorts(self.calc_conn, min_age_seconds=self.cohort_delay)
+            total = done + models.process_cohorts(self.calc_conn, min_age_seconds=self.cohort_delay)
+            if total:
+                emit_metric("calculate", (time.monotonic() - started) * 1000, outcome="ok")
+            return total
         except Exception as error:
+            emit_metric("calculate", (time.monotonic() - started) * 1000, outcome="error")
             print(f"calculator error={error_code(error)}", flush=True)
             return 0
 
@@ -479,51 +601,67 @@ class Worker:
             print(f"match grades error={error_code(error)}", flush=True)
             return 0
 
-    def _daily_step(self, step, now, call):
+    def _daily_step(self, step, now, call, *, persist_success=False):
         """Run one step of the daily pass unless it failed less than RETRY_DAILY_AFTER ago;
         (True, its result), or (False, None) when it waited or failed."""
         name = " ".join(str(part) for part in step)
-        if now < self._retry_at.get(step, now):
+        deadline = self._retry_deadline(step)
+        if deadline is not None and now < deadline:
             return False, None
+        started = time.monotonic()
         try:
             result = call()
         except Exception as error:
-            self._retry_at[step] = now + RETRY_DAILY_AFTER
-            print(f"daily step={name} error={error_code(error)} retry_at={self._retry_at[step].isoformat(timespec='seconds')}", flush=True)
+            retry_at = now + RETRY_DAILY_AFTER
+            self._retry_at[step] = retry_at
+            self._persisted_retry_at[name] = retry_at
+            self._persist_daily_step(name, retry_at=retry_at)
+            emit_metric(str(step[0]).replace(" ", "_"), (time.monotonic() - started) * 1000, outcome="error")
+            print(f"daily step={name} error={error_code(error)} retry_at={retry_at.isoformat(timespec='seconds')}", flush=True)
             return False, None
         self._retry_at.pop(step, None)
+        self._persisted_retry_at.pop(name, None)
+        if persist_success:
+            self._persist_daily_step(name, success_at=now)
+        else:
+            self._persist_daily_step(name, clear_retry=True)
+        emit_metric(str(step[0]).replace(" ", "_"), (time.monotonic() - started) * 1000, outcome="ok")
         return True, result
 
-    def daily(self):
+    def daily(self, *, stop=None):
         """Levels, competition strength, squad profiles, similarities and power rankings
         (models.refresh_daily) for the seasons due_seasons() names, after the action values
         of the ranked seasons that lack them. Each step stands alone: one that fails is logged
         and waits RETRY_DAILY_AFTER, the others run."""
+        stop = stop or (lambda: False)
         now = self.clock()
         scalar = lambda sql: lambda: self.calc_conn.execute(sql).fetchone()[0]
         if self._scoped != now.date():
             # The competitions the user removed (scope.py): what was written of them before
             # goes, before this pass's levels and rankings are computed.
-            ok, removed = self._daily_step(("scope",), now, lambda: scope.purge(self.conn, self.calc_conn))
+            ok, removed = self._daily_step(("scope",), now, lambda: scope.purge(self.conn, self.calc_conn), persist_success=True)
             if ok:
                 self._scoped = now.date()
                 if removed:
                     print("scope purge " + " ".join(f"{k}={v}" for k, v in sorted(removed.items())), flush=True)
-            # The archive matches stored twice become one (archives.merge_twins), before the Elo reads them.
+        if self._archive_twins != now.date():
+            # The archive matches stored twice become one (archives.merge_twins), independent of scope.purge (#164).
             from . import archives
 
-            ok, merged = self._daily_step(("archive twins",), now, lambda: archives.merge_twins(self.conn))
-            if ok and merged:
-                print(f"archive twins merged={sum(merged.values())} seasons={len(merged)}", flush=True)
+            ok, merged = self._daily_step(("archive twins",), now, lambda: archives.merge_twins(self.conn), persist_success=True)
+            if ok:
+                self._archive_twins = now.date()
+                if merged:
+                    print(f"archive twins merged={sum(merged.values())} seasons={len(merged)}", flush=True)
         if self._analyzed != now.date():
             # Autovacuum analyses each partition, never the partitioned table itself (056).
-            ok, tables = self._daily_step(("analyze",), now, scalar("SELECT ops.analyze_partitioned()"))
+            ok, tables = self._daily_step(("analyze",), now, scalar("SELECT ops.analyze_partitioned()"), persist_success=True)
             if ok:
                 self._analyzed = now.date()
                 print(f"analyze partitioned tables={tables}", flush=True)
         if self._fetch_log_purged != now.date():
             # Drop monthly fetch_log partitions older than 3 months (#178).
-            ok, dropped = self._daily_step(("fetch log purge",), now, scalar("SELECT ops.purge_old_fetch_log(3)"))
+            ok, dropped = self._daily_step(("fetch log purge",), now, scalar("SELECT ops.purge_old_fetch_log(3)"), persist_success=True)
             if ok:
                 self._fetch_log_purged = now.date()
                 if dropped:
@@ -531,10 +669,12 @@ class Worker:
         if self._archives != now.date():
             # The archive index's counts per season (058): an import, or goals a collected
             # match brought to an archive match, show in the index at this pass.
-            ok, changed = self._daily_step(("archives",), now, scalar("SELECT agg.refresh_archive_seasons()"))
+            ok, changed = self._daily_step(("archives",), now, scalar("SELECT agg.refresh_archive_seasons()"), persist_success=True)
             if ok:
                 self._archives = now.date()
                 print(f"archive seasons changed={changed}", flush=True)
+        if stop():
+            return []
         # Our probable elevens of the club matches of the next 7 days (probable.py, §61): display only, nothing of the
         # forecast reads them. Every side in scope is computed again at most every probable.EVERY, before the seasons'
         # models, which can take the rest of the hour: the line-ups and the absence reads that came since are in.
@@ -542,7 +682,7 @@ class Worker:
 
         if self._probable is None or now >= self._probable + probable.EVERY:
             started = time.monotonic()
-            ok, counts = self._daily_step(("probable lineups",), now, lambda: probable.refresh(self.calc_conn, now))
+            ok, counts = self._daily_step(("probable lineups",), now, lambda: probable.refresh(self.calc_conn, now), persist_success=True)
             if ok:
                 self._probable = now
                 print(f"probable lineups matches={counts['matches']} sides={counts['sides']} deleted={counts['deleted']} "
@@ -551,8 +691,11 @@ class Worker:
         # A season whose models failed stays due: it waits like any failed step. The most
         # recent season first: a past season's ranking is the pass that takes the most memory,
         # and when the task is killed on it the season in progress must already be done.
-        seasons = sorted((season for season in due or [] if now >= self._retry_at.get(("season", season), now)), reverse=True)
-        if self.source_get is not None:
+        seasons = sorted(
+            (season for season in due or [] if (self._retry_deadline(("season", season)) or now) <= now),
+            reverse=True,
+        )
+        if self.source_get is not None and not stop():
             # Rankings and other sources first: the levels read the UEFA coefficients.
             from . import sources
             from .sources import uefa
@@ -566,6 +709,8 @@ class Worker:
                     uefa.reconcile_teams(self.conn)
 
             self._daily_step(("sources",), now, run_sources)
+        if stop():
+            return seasons
         # The action values of a season whose ranking exists and that has none of the present
         # version (actions.py): one statement, so such a season never becomes due for a whole
         # pass because of them (a past season's pass is its whole ranking again), and before
@@ -574,15 +719,17 @@ class Worker:
 
         _, waiting = self._daily_step(("actions",), now, lambda: actions.pending(self.calc_conn))
         for season in waiting or []:
+            if stop():
+                return seasons
             ok, counts = self._daily_step(("actions", season), now, lambda: actions.refresh(self.calc_conn, season))
             if ok:
                 print(f"action values season={season} players={counts[0]} placed={counts[1]}", flush=True)
         from . import lineup
 
-        if self._lineups != now.date():
+        if self._lineups != now.date() and not stop():
             # What a line-up is worth (lineup.py): looked at once a day, fitted when there is
             # no model yet or when the base has grown enough since the last fit.
-            ok, fitted = self._daily_step(("lineups",), now, lambda: lineup.refresh(self.calc_conn))
+            ok, fitted = self._daily_step(("lineups",), now, lambda: lineup.refresh(self.calc_conn), persist_success=True)
             if ok:
                 self._lineups = now.date()
                 if fitted is not None:
@@ -591,21 +738,34 @@ class Worker:
         # the year: the forecast of a match reads its two confirmed elevens against them.
         _, years = self._daily_step(("usual lineups",), now, lambda: lineup.usuals_due(self.calc_conn, now.date()))
         for year in years or []:
+            if stop():
+                return seasons
             ok, clubs = self._daily_step(("usual lineups", year), now, lambda: lineup.refresh_usuals(self.calc_conn, year))
             if ok:
                 print(f"usual lineups year={year} clubs={clubs}", flush=True)
         # A complementary source changed what the Elo reads (elo_due): due without a native season (§37, E04k).
         _, stale_elo = self._daily_step(("elo due",), now, lambda: elo_due(self.calc_conn))
-        if seasons or stale_elo:
+        if (seasons or stale_elo) and not stop():
             # The Elo covers every match in order: once for the pass, never once per season
             # (with ~140 archive seasons due at once it rewrote agg.team_elo 95 times).
             from . import power
 
             self._daily_step(("elo",), now, lambda: power.refresh_elo(self.calc_conn))
         for season in seasons:
-            ok, _ = self._daily_step(("season", season), now, lambda: models.refresh_daily(self.calc_conn, season, elo=False))
+            if stop():
+                return seasons
+            ok, _ = self._daily_step(("season", season), now, lambda: models.refresh_daily(self.calc_conn, season, elo=False, global_models=False))
             if ok:
                 print(f"daily models season={season} outcome=ok", flush=True)
+        if seasons and not stop():
+            # Global models (inplay, returns) run ONCE per pass rather than once per due season (#165).
+            from . import inplay, returns
+
+            self._daily_step(("inplay",), now, lambda: inplay.refresh(self.calc_conn))
+            if not stop():
+                self._daily_step(("returns",), now, lambda: returns.refresh(self.calc_conn, now.date()))
+        if stop():
+            return seasons
         # The leagues' matchweeks (rounds.py): a round that is over closes, with its Team of the
         # Round and the Player of the Season race, and the leagues' projections take it in.
         from . import forecast, rounds
@@ -613,6 +773,8 @@ class Worker:
         _, live = self._daily_step(("live seasons",), now, lambda: [s for (s,) in self.calc_conn.execute(
             "SELECT DISTINCT season_id FROM core.matches WHERE kickoff_at > %s - interval '21 days' AND kickoff_at <= %s ORDER BY 1", (now, now)).fetchall()])
         for season in live or []:
+            if stop():
+                return seasons
             ok, closed = self._daily_step(("rounds", season), now, lambda: rounds.refresh(self.calc_conn, season, now))
             if ok and closed:
                 print(f"rounds season={season} closed_editions={len(closed)}", flush=True)
@@ -628,6 +790,8 @@ class Worker:
 
         _, stale = self._daily_step(("stale rankings",), now, lambda: power.stale_rankings(self.calc_conn))
         for season in (stale or [])[:STALE_RANKINGS]:
+            if stop():
+                return seasons
             ok, players = self._daily_step(("ranking", season), now, lambda: power.refresh_players(self.calc_conn, season))
             if ok:
                 print(f"player ranking season={season} method={power.METHOD_VERSION} players={players}", flush=True)
@@ -636,11 +800,13 @@ class Worker:
         # they are. Asked once a UTC day (60x); a year whose reread failed is tried again after the wait that day.
         from . import award
 
-        if self._award != now.date():
-            ok, due = self._daily_step(("award due",), now, lambda: award.due(self.calc_conn))
+        if self._award != now.date() and not stop():
+            ok, due = self._daily_step(("award due",), now, lambda: award.due(self.calc_conn), persist_success=True)
             if ok:
                 self._award, self._award_due = now.date(), set(due)
         for season in sorted(self._award_due):
+            if stop():
+                return seasons
             ok, players = self._daily_step(("award", season), now, lambda: award.reread(self.calc_conn, season))
             if ok:
                 self._award_due.discard(season)
@@ -651,11 +817,15 @@ class Worker:
         """Copies of the images seen since the last pass (media.py)."""
         if self.media_io is None:
             return {}
+        started = time.monotonic()
         try:
             outcomes = media.mirror(self.conn, *self.media_io, self.clock(), limit=limit)
         except Exception as error:
+            emit_metric("mirror", (time.monotonic() - started) * 1000, outcome="error")
             print(f"media error={error_code(error)}", flush=True)
             return {}
+        if outcomes:
+            emit_metric("mirror", (time.monotonic() - started) * 1000, outcome="ok")
         for code, count in sorted(outcomes.items()):
             print(f"media outcome={code} count={count}", flush=True)
         return outcomes
@@ -697,22 +867,27 @@ class Worker:
             tick = time.monotonic()
             if tick - last_plan >= plan_every:
                 since_plan = 0
+                plan_started = time.monotonic()
                 try:
                     if self.backfill is None:
                         planner.plan(self.conn, self.clock())
                     else:
                         planner.plan_backfill(self.conn, self.clock(), **self.backfill)
+                    emit_metric("planner", (time.monotonic() - plan_started) * 1000, outcome="ok")
                 except Exception as error:
+                    emit_metric("planner", (time.monotonic() - plan_started) * 1000, outcome="error")
                     print(f"planner error={error_code(error)}", flush=True)
                 if self.backfill is None:
                     self.lineup_forecasts()
                     self.match_grades()
                 if self.reader_process is not None:
                     self.reader_process.tick()
+                if self.calc_process is not None:
+                    self.calc_process.tick()
                 if self.side_process is not None:
                     self.side_process.tick()
                 elif self.backfill is None:
-                    self.daily()
+                    self.daily(stop=stop)
                 self.publish()
                 # Counted from the end of the round: `plan_every` seconds of fetching between
                 # two rounds, however long a round lasts (rounds of 35 s counted from their
@@ -725,7 +900,7 @@ class Worker:
             done += worked
             self.done += worked
             since_plan += worked
-            if not worked or tick - last_calc >= calc_every:
+            if self.calc_enabled and self.calc_process is None and (not worked or tick - last_calc >= calc_every):
                 self.calculate()
                 last_calc = tick
             if max_jobs is not None and done >= max_jobs:
@@ -738,17 +913,26 @@ class Worker:
                         last_plan = float("-inf")
                         continue
                     break
-                time.sleep(idle_sleep)
-        self.calculate()
-        self.publish(force=True)
+                until_wake = time.monotonic() + idle_sleep
+                while time.monotonic() < until_wake and not stop():
+                    time.sleep(min(1.0, max(0.0, until_wake - time.monotonic())))
+        if not stop():
+            if self.calc_enabled and self.calc_process is None:
+                self.calculate()
+            self.publish(force=True)
+        elif done > 0:
+            self.publish(force=True)
         return done
 
     def publish(self, *, force=False):
+        started = time.monotonic()
         try:
             generation = publish(self.conn, self.clock(), force=force)
             if generation is not None:
+                emit_metric("publish", (time.monotonic() - started) * 1000, outcome="ok")
                 print(f"publication generation={generation}", flush=True)
         except Exception as error:
+            emit_metric("publish", (time.monotonic() - started) * 1000, outcome="error")
             print(f"publication error={error_code(error)}", flush=True)
         # The read API's data versions (182, FAILURE_MODES_OPTIMISATIONS.md GH137A): the committed writes' marks,
         # folded each round so that reading a version stays a few index lookups.
@@ -1062,6 +1246,21 @@ class SideProcess:
             self.process.wait()
 
 
+def _stop_children(children, *, wait=10):
+    """Terminate all active children in parallel and wait within one shared deadline (#169 M7)."""
+    live = [c for c in children if c is not None and c.process is not None and c.process.poll() is None]
+    for c in live:
+        c.process.terminate()
+    deadline = time.monotonic() + wait
+    for c in live:
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            c.process.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            c.process.kill()
+            c.process.wait()
+
+
 def prefer_as_oom_victim(path="/proc/self/oom_score_adj"):
     """Make this process the first the kernel kills when the task runs out of memory
     (Linux; a process may always raise its own score). False where it cannot be set."""
@@ -1073,20 +1272,63 @@ def prefer_as_oom_victim(path="/proc/self/oom_score_adj"):
         return False
 
 
-def side_loop(worker, *, stop, daily_every=SIDE_DAILY_EVERY, media_every=SIDE_MEDIA_EVERY, sleep=time.sleep, clock=time.monotonic):
+def _db_version_token(conn):
+    if not hasattr(conn, "execute"):
+        return None
+    try:
+        row = conn.execute("SELECT ops.version_total()").fetchone()
+        return row[0] if row else None
+    except psycopg.Error:
+        return None
+
+
+def side_loop(worker, *, stop, daily_every=SIDE_DAILY_EVERY, media_every=SIDE_MEDIA_EVERY, idle_max=SIDE_IDLE_MAX, sleep=time.sleep, clock=time.monotonic):
     """The side work of a worker, until `stop`: the daily pass and the image copies, each
-    on its rhythm. Ends with psycopg.OperationalError when the database is lost."""
+    on its rhythm. Skips unchanged idle checks up to `idle_max` when ops.version_total()
+    and UTC date have not moved (#165). Ends with psycopg.OperationalError when the DB is lost."""
     last_daily = last_media = float("-inf")
+    last_version = None
+    last_day = None
     while not stop():
         if worker.conn.closed or worker.calc_conn.closed:
             raise psycopg.OperationalError("connection lost")
         tick = clock()
-        if tick - last_daily >= daily_every:
-            worker.daily()
-            last_daily = clock()  # counted from the end, as the planning round
+        elapsed_daily = tick - last_daily
+        if elapsed_daily >= daily_every:
+            cur_version = _db_version_token(worker.conn)
+            cur_day = worker.clock().date() if hasattr(worker, "clock") else None
+            unchanged = (
+                cur_version is not None
+                and cur_version == last_version
+                and cur_day == last_day
+                and elapsed_daily < idle_max
+            )
+            if not unchanged:
+                try:
+                    worker.daily(stop=stop)
+                except TypeError:
+                    worker.daily()
+                last_daily = clock()  # counted from the end, as the planning round
+                last_version = cur_version
+                last_day = cur_day
         if tick - last_media >= media_every:
             worker.mirror()
             last_media = tick
+        sleep(1)
+
+
+def calc_loop(worker, *, stop, every=CALC_EVERY, sleep=time.sleep, clock=time.monotonic):
+    """Dedicated lightweight aggregate & cohort calculator process (#159)."""
+    last_calc = float("-inf")
+    while not stop():
+        if worker.calc_conn.closed:
+            raise psycopg.OperationalError("connection lost")
+        tick = clock()
+        if tick - last_calc >= every:
+            done = worker.calculate()
+            last_calc = clock()
+            if done:
+                continue
         sleep(1)
 
 
@@ -1218,6 +1460,12 @@ def main(argv=None):
         "or nothing else (only: what the child runs)",
     )
     parser.add_argument(
+        "--calc-work",
+        choices=("inline", "process", "only", "off"),
+        default="inline",
+        help="aggregate & cohort calculation (#159): inline, dedicated child process (process/only), or disabled (off, backfill)",
+    )
+    parser.add_argument(
         "--transfermarkt",
         choices=("off", "process", "only"),
         default="off",
@@ -1225,10 +1473,12 @@ def main(argv=None):
         "or nothing else (only: what the child runs)",
     )
     args = parser.parse_args(argv)
-    if args.transfermarkt != "off" and (args.lanes == "backfill" or args.until_idle or args.max_jobs is not None or args.report or args.side_work == "only"):
+    if args.transfermarkt != "off" and (args.lanes == "backfill" or args.until_idle or args.max_jobs is not None or args.report or args.side_work == "only" or args.calc_work == "only"):
         parser.error("--transfermarkt process/only is for the long-running worker")
-    if args.side_work != "inline" and (args.lanes == "backfill" or args.until_idle or args.max_jobs is not None or args.report):
+    if args.side_work != "inline" and (args.lanes == "backfill" or args.until_idle or args.max_jobs is not None or args.report or args.calc_work == "only"):
         parser.error("--side-work process/only is for the long-running worker")
+    if args.calc_work in ("process", "only") and (args.lanes == "backfill" or args.until_idle or args.max_jobs is not None or args.report):
+        parser.error("--calc-work process/only is for the long-running worker")
     if args.max_requests is not None and args.max_requests < 1:
         parser.error("--max-requests must be 1 or more")
     dsn, key = os.environ.get("V2_DATABASE_URL"), os.environ.get("PITCHAPI_API_KEY")
@@ -1237,9 +1487,9 @@ def main(argv=None):
         return 2
     calc_dsn = os.environ.get("V2_CALC_DATABASE_URL")
     bucket = os.environ.get("V2_MEDIA_BUCKET")
-    client = PitchClient(key, interval=args.interval, max_requests=args.max_requests)
     stopping = []
     signal.signal(signal.SIGTERM, lambda *_: stopping.append(True))
+    client = PitchClient(key, interval=args.interval, max_requests=args.max_requests, stop=lambda: bool(stopping))
     results, state = Counter(), {"done": 0, "migrate": args.migrate}
     started = time.monotonic()
     side = None
@@ -1248,6 +1498,14 @@ def main(argv=None):
         side = SideProcess([sys.executable, "-m", "vega.worker", "--side-work", "only", "--cohort-delay", str(args.cohort_delay)])
     elif args.side_work == "only":
         print(f"side work oom_victim={prefer_as_oom_victim()}", flush=True)
+    calc = None
+    if args.calc_work == "process":
+        # Lightweight 4th child process for calculate(): never OOM-prioritized and never blocked behind 1h daily() (#159).
+        calc = SideProcess(
+            [sys.executable, "-m", "vega.worker", "--calc-work", "only", "--cohort-delay", str(args.cohort_delay)],
+            retry_after=30,
+            name="calc",
+        )
     reader = None
     if args.transfermarkt == "process":
         # The reader waits a second or more between its requests and pauses for hours when it
@@ -1268,13 +1526,15 @@ def main(argv=None):
                 return
             if calc_dsn:
                 conns.append(connect(calc_dsn))
+            if args.side_work != "only" and args.calc_work != "only":
+                client._pacer = DbPacer(conns[0], bucket="pitchapi")
             worker = Worker(
                 Store(conns[0]),
                 client,
                 lanes=tuple(x for x in args.lanes.split(",") if x),
                 cohort_delay=args.cohort_delay,
                 calc_conn=conns[1] if calc_dsn else None,
-                source_get=None if args.lanes == "backfill" else __import__("vega.sources.http", fromlist=["json_getter"]).json_getter(),
+                source_get=None if args.lanes == "backfill" or args.calc_work == "only" else __import__("vega.sources.http", fromlist=["json_getter"]).json_getter(),
                 backfill=(
                     {"first_season": args.backfill_from, "last_season": args.backfill_to,
                      "competitions": args.backfill_competitions.split(",") if args.backfill_competitions else None}
@@ -1282,18 +1542,24 @@ def main(argv=None):
                     else None
                 ),
             )
-            if bucket and args.lanes != "backfill" and side is None:
+            if bucket and args.lanes != "backfill" and side is None and args.calc_work != "only":
                 worker.media_io = (media.downloader(), media.s3_writer(bucket))
             if args.side_work == "only":
                 side_loop(worker, stop=lambda: bool(stopping))
                 return
+            if args.calc_work == "only":
+                calc_loop(worker, stop=lambda: bool(stopping))
+                return
             worker.side_process = side
+            worker.calc_process = calc
+            worker.calc_enabled = args.calc_work != "off"
             worker.reader_process = reader
             left = None if args.max_jobs is None else args.max_jobs - state["done"]
             worker.run(max_jobs=left, until_idle=args.until_idle, stop=lambda: bool(stopping))
             if args.report:
                 report(worker, args.report, jobs=state["done"] + worker.done, seconds=time.monotonic() - started)
         finally:
+            client._pacer = None
             if worker is not None:
                 results.update(worker.results)
                 state["done"] += worker.done
@@ -1306,9 +1572,8 @@ def main(argv=None):
     try:
         ended = keep_running(session, stop=lambda: bool(stopping))
     finally:
-        for child in (side, reader):
-            if child is not None:
-                child.stop()
+        _stop_children((side, calc, reader), wait=10)
+        client.close()
     for (family, outcome), count in sorted(results.items()):
         print(f"family={family} outcome={outcome} count={count}", flush=True)
     print(f"jobs={state['done']}", flush=True)

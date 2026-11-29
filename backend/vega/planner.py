@@ -334,7 +334,7 @@ def after_summary(conn, match_id, *, kickoff_at, status, now, summary_changed=Fa
     Returns the new watch state. Caller owns the transaction (the same one as the ack,
     so the next summary job is not blocked by the active-target uniqueness).
     """
-    from .jobs import DETAIL_FAMILIES, after_finished
+    from .jobs import DETAIL_FAMILIES, after_finished, h2h_already_collected
 
     instant = _aware(now)
     row = conn.execute(
@@ -346,8 +346,11 @@ def after_summary(conn, match_id, *, kickoff_at, status, now, summary_changed=Fa
         if state == "final":
             new_state = "corrected"
             if summary_changed:
-                # The provider corrected the match: details are fetched once more.
+                # The provider corrected the match: details are fetched once more (skip already-collected h2h).
+                skip_h2h = h2h_already_collected(conn, match_id)
                 for family in DETAIL_FAMILIES:
+                    if skip_h2h and family == "h2h":
+                        continue
                     enqueue_or_revive(
                         conn,
                         "details",

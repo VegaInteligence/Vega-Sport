@@ -27,7 +27,27 @@ let out;
 if (command === "club") out = await fetchWikidataClub(args[0]);
 else if (command === "identity") out = await resolveClubIdentity(args[0], args[1]);
 else if (command === "stadium") out = await fetchWikidataStadium(args[0]);
-else if (command === "portraits") out = Object.fromEntries(await findCoachPortraitBatch(JSON.parse(args[0])));
+else if (command === "clubs") {
+  const batch = JSON.parse(args[0] || "[]");
+  if (!Array.isArray(batch)) process.exit(2);
+  out = [];
+  for (const item of batch) {
+    try {
+      const ref = item.uefa || item.qid || (await resolveClubIdentity(item.name, item.country));
+      const club = ref ? await fetchWikidataClub(ref) : null;
+      out.push({ team: item.team, club: club ?? null, error: false });
+    } catch {
+      out.push({ team: item.team, club: null, error: true });
+    }
+  }
+} else if (command === "stadiums") {
+  const qids = JSON.parse(args[0] || "[]");
+  if (!Array.isArray(qids)) process.exit(2);
+  out = [];
+  for (const qid of qids) {
+    out.push((await fetchWikidataStadium(qid)) ?? null);
+  }
+} else if (command === "portraits") out = Object.fromEntries(await findCoachPortraitBatch(JSON.parse(args[0])));
 else if (command === "plans") {
   const source = readFileSync(new URL("../../dashboard/frontend/src/services/stadium-plans.js", import.meta.url), "utf8");
   out = Object.fromEntries([...new Set(source.match(/\bQ[1-9]\d{0,11}(?=:)/g) || [])].map((id) => [id, stadiumPlans(id)]));

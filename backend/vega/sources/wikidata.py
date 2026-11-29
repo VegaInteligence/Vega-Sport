@@ -176,7 +176,7 @@ def save_stadium(conn, venue, stadium, now):
     return True
 
 
-def _clubs(conn, now):
+def _prepare_clubs(conn, now):
     rows = conn.execute(
         """SELECT t.id, t.name, t.country_code, u.provider_key, w.provider_key FROM core.teams t
            LEFT JOIN core.provider_ids u ON u.entity_type='team' AND u.entity_id=t.id AND u.provider='uefa' AND u.is_current
@@ -190,26 +190,49 @@ def _clubs(conn, now):
            ORDER BY t.wikidata_fetched_at NULLS FIRST, t.id LIMIT %s""",
         (now - CLUB_PERIOD, BATCH),
     ).fetchall()
-    written = unmatched = failed = 0
-    for team, name, country, uefa, qid in rows:
-        try:
-            ref = uefa or qid or bridge("identity", name, country)
-            club = bridge("club", ref) if ref else None
-        except SourceError:
-            # A club the reader fails on does not stop the others (one failure failed the
-            # whole pass); it is not marked as read, so the next pass tries it again.
-            failed += 1
-            continue
+    if not rows:
+        return {"total": 0, "items": [], "failed": 0}
+    items = []
+    failed = 0
+    if bridge is node_bridge:
+        payload = [
+            {"team": team, "name": name, "country": country, "uefa": uefa, "qid": qid}
+            for team, name, country, uefa, qid in rows
+        ]
+        answers = bridge("clubs", json.dumps(payload, ensure_ascii=False)) or []
+        for entry in answers:
+            if entry.get("error"):
+                failed += 1
+            else:
+                items.append((entry["team"], entry.get("club")))
+    else:
+        for team, name, country, uefa, qid in rows:
+            try:
+                ref = uefa or qid or bridge("identity", name, country)
+                club = bridge("club", ref) if ref else None
+            except SourceError:
+                # A club the reader fails on does not stop the others (one failure failed the
+                # whole pass); it is not marked as read, so the next pass tries it again.
+                failed += 1
+                continue
+            items.append((team, club))
+    return {"total": len(rows), "items": items, "failed": failed}
+
+
+def _clubs(conn, now, prepared=None):
+    data = prepared if prepared is not None else _prepare_clubs(conn, now)
+    written = unmatched = 0
+    for team, club in data["items"]:
         with conn.transaction():
             linked = save_club(conn, team, club, now)
         written += linked
         unmatched += not linked
-    if failed and failed == len(rows):
+    if data["failed"] and data["failed"] == data["total"]:
         raise SourceError("BRIDGE_FAILED")
     return written, unmatched
 
 
-def _stadiums(conn, now):
+def _prepare_stadiums(conn, now):
     rows = conn.execute(
         """SELECT v.id, w.provider_key FROM core.venues v
            JOIN core.provider_ids w ON w.entity_type='venue' AND w.entity_id=v.id AND w.provider='wikidata' AND w.is_current
@@ -217,9 +240,18 @@ def _stadiums(conn, now):
            ORDER BY v.wikidata_fetched_at NULLS FIRST, v.id LIMIT %s""",
         (now - STADIUM_PERIOD, BATCH),
     ).fetchall()
+    if not rows:
+        return []
+    if bridge is node_bridge:
+        answers = bridge("stadiums", json.dumps([qid for _, qid in rows], ensure_ascii=False)) or []
+        return [(venue, stadium) for (venue, _), stadium in zip(rows, answers)]
+    return [(venue, bridge("stadium", qid)) for venue, qid in rows]
+
+
+def _stadiums(conn, now, prepared=None):
+    items = prepared if prepared is not None else _prepare_stadiums(conn, now)
     written = unmatched = 0
-    for venue, qid in rows:
-        stadium = bridge("stadium", qid)
+    for venue, stadium in items:
         with conn.transaction():
             found = save_stadium(conn, venue, stadium, now)
         written += found
@@ -227,7 +259,7 @@ def _stadiums(conn, now):
     return written, unmatched
 
 
-def _portraits(conn, now):
+def _prepare_portraits(conn, now):
     rows = conn.execute(
         """SELECT c.id, c.name FROM core.coaches c
            WHERE c.photo_asset_id IS NULL AND length(c.name) BETWEEN 3 AND 100
@@ -237,8 +269,15 @@ def _portraits(conn, now):
         (LOOKUP_VERSION, now - PORTRAIT_PERIOD, BATCH),
     ).fetchall()
     if not rows:
-        return 0, 0
+        return [], {}
     found = bridge("portraits", json.dumps([name for _, name in rows], ensure_ascii=False)) or {}
+    return rows, found
+
+
+def _portraits(conn, now, prepared=None):
+    rows, found = prepared if prepared is not None else _prepare_portraits(conn, now)
+    if not rows:
+        return 0, 0
     written = 0
     with conn.transaction():
         for coach, name in rows:
@@ -253,10 +292,20 @@ def _portraits(conn, now):
     return written, len(rows) - written
 
 
-def run(conn, get, scope, now):
+def prepare(conn, get, scope, now):
+    """Fetch Wikidata/Commons payloads outside any DB transaction (#169 B6)."""
     if scope == "players":
-        return player_facts.run(conn, get, now)
-    handler = {"clubs": _clubs, "stadiums": _stadiums, "portraits": _portraits}.get(scope)
+        return player_facts.prepare(conn, get, now)
+    handler = {"clubs": _prepare_clubs, "stadiums": _prepare_stadiums, "portraits": _prepare_portraits}.get(scope)
     if handler is None:
         raise ValueError(scope)
     return handler(conn, now)
+
+
+def run(conn, get, scope, now, prepared=None):
+    if scope == "players":
+        return player_facts.run(conn, get, now, prepared=prepared)
+    handler = {"clubs": _clubs, "stadiums": _stadiums, "portraits": _portraits}.get(scope)
+    if handler is None:
+        raise ValueError(scope)
+    return handler(conn, now, prepared=prepared)

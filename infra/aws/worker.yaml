@@ -168,13 +168,14 @@ Resources:
         - Name: worker
           Image: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/vega-v2-worker:${ImageTag}'
           Essential: true
-          # The Transfermarkt reader (vega/transfermarkt.py) runs in a child process of this task.
-          Command: [--lanes, 'score,details,reference', --side-work, process, --transfermarkt, process]
+          # The daily pass, aggregate calculator (#159), and Transfermarkt reader each run in child processes.
+          Command: [--lanes, 'score,details,reference', --side-work, process, --calc-work, process, --transfermarkt, process]
           StopTimeout: 60
           ReadonlyRootFilesystem: true
           Environment:
             - {Name: V2_MEDIA_BUCKET, Value: !Ref MediaBucket}
             - {Name: V2_SECRETS_REVISION, Value: !Ref SecretsRevision}
+            - {Name: VEGA_EMF_METRICS, Value: '1'}
           Secrets:
             - {Name: V2_DATABASE_URL, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CollectUrlParameter}'}
             - {Name: V2_CALC_DATABASE_URL, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CalcUrlParameter}'}
@@ -206,10 +207,12 @@ Resources:
           # Runs as a service (BackfillService): ECS starts it again whenever it stops, and
           # a deploy replaces it with the new image. It waits when its lane is empty; the
           # service is set to 0 once history is collected (BackfillDesiredCount).
-          Command: [--lanes, backfill]
+          Command: [--lanes, backfill, --calc-work, off]
+          StopTimeout: 60
           ReadonlyRootFilesystem: true
           Environment:
             - {Name: V2_SECRETS_REVISION, Value: !Ref SecretsRevision}
+            - {Name: VEGA_EMF_METRICS, Value: '1'}
           Secrets:
             - {Name: V2_DATABASE_URL, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CollectUrlParameter}'}
             - {Name: V2_CALC_DATABASE_URL, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CalcUrlParameter}'}

@@ -295,6 +295,8 @@ class AlertsTest(unittest.TestCase):
                 "DBInstanceIdentifier": {one(r"^      DBInstanceIdentifier: (\S+)$", database, "instance")},
                 # GH204: the EventBridge rules of alerts.yaml itself.
                 "RuleName": set(re.findall(r"^      Name: (vega-v2-[a-z-]+-stops)$", self.alerts, re.M)),
+                # GH168: Worker EMF lane dimension.
+                "Lane": {"score"},
             }[key]
             self.assertIn(value, expected, key)
         filters = [b for kind, b in resources(self.alerts).values() if kind == "AWS::Logs::MetricFilter"]
@@ -468,14 +470,14 @@ class AlarmsOfGH204Test(unittest.TestCase):
                        "AWS/Events", "AWS/RDS", "AWS/CloudFront", "us-east-1", "alarms", "stats pct(ms, 95) by route"):
             self.assertIn(needle, body, needle)
         # GH204-f: conditional worker, backfill and live alarms are included in the Dashboard's Alarms widget when enabled.
-        for needle in ("WorkerDownAlarm.Arn", "WorkerRestartsAlarm.Arn", "BackfillDownAlarm.Arn",
-                       "BackfillRestartsAlarm.Arn", "LiveReadErrorsAlarm.Arn",
+        for needle in ("WorkerDownAlarm.Arn", "WorkerRestartsAlarm.Arn", "ScoreLagAlarm.Arn",
+                       "BackfillDownAlarm.Arn", "BackfillRestartsAlarm.Arn", "LiveReadErrorsAlarm.Arn",
                        "${WorkerAlarms}", "${BackfillAlarms}", "${LiveAlarms}"):
             self.assertIn(needle, body, needle)
         template_str = re.search(r"DashboardBody: !Sub\n\s+- \|\n((?: {10}.*\n)+)", body)[1]
         base = {k: f"arn:aws:cloudwatch:us-east-2:361769570630:alarm:{k}" for k in
                 ("Errors", "Throttles", "Copies", "Slow", "P95", "Five", "Route", "Refused", "Memory", "Storage", "Cpu", "Connections")}
-        for w in ("", ',"arn:w-down","arn:w-rest"'):
+        for w in ("", ',"arn:w-down","arn:w-rest","arn:w-lag"'):
             for b in ("", ',"arn:b-down","arn:b-rest"'):
                 for lv in ("", ',"arn:l-err"'):
                     rendered = template_str.replace("${AWS::Region}", "us-east-2")
@@ -483,7 +485,7 @@ class AlarmsOfGH204Test(unittest.TestCase):
                         rendered = rendered.replace("${" + k + "}", v)
                     doc = json.loads(rendered)
                     alarm_widget = next(wid for wid in doc["widgets"] if wid["type"] == "alarm")
-                    expected_len = 12 + (2 if w else 0) + (2 if b else 0) + (1 if lv else 0)
+                    expected_len = 12 + (3 if w else 0) + (2 if b else 0) + (1 if lv else 0)
                     self.assertEqual(len(alarm_widget["properties"]["alarms"]), expected_len)
 
     def test_GH204_c_the_deploy_watches_the_backfill_as_it_sets_it(self):

@@ -155,7 +155,7 @@ def claim(conn, lane, *, now=None, lease_seconds=120, family=None):
       SELECT id FROM ops.fetch_jobs WHERE lane=%s AND (%s::text IS NULL OR family::text=%s) AND ((state='pending' AND run_after<=%s) OR (state='leased' AND lease_until<=%s))
       ORDER BY priority DESC,run_after,id FOR UPDATE SKIP LOCKED LIMIT 1)
       UPDATE ops.fetch_jobs j SET state='leased',lease_token=%s,lease_until=%s,attempts=j.attempts+1,updated_at=%s
-      FROM candidate c WHERE j.id=c.id RETURNING j.id,j.lane,j.family,j.entity_type,j.entity_id,j.target_date,j.competition_season_id,j.global_key,j.attempts,j.lease_until,j.lease_token""",
+      FROM candidate c WHERE j.id=c.id RETURNING j.id,j.lane,j.family,j.entity_type,j.entity_id,j.target_date,j.competition_season_id,j.global_key,j.attempts,j.lease_until,j.lease_token,j.run_after""",
         (
             lane,
             family,
@@ -272,6 +272,16 @@ def enqueue_or_revive(conn, lane, family, **target):
     return row[0] if row else None
 
 
+def h2h_already_collected(conn, match_id):
+    """Whether pre-match h2h is already settled (ok or unavailable) for match_id (#169 B5)."""
+    return bool(
+        conn.execute(
+            "SELECT 1 FROM ops.family_state WHERE match_id=%s AND family='h2h' AND status IN ('ok','unavailable')",
+            (match_id,),
+        ).fetchone()
+    )
+
+
 def after_finished(conn, match_id, finished_at, *, detail_priority=0, correction_priority=0):
     """Enqueue match detail families immediately and a correction check at +24h.
 
@@ -279,6 +289,7 @@ def after_finished(conn, match_id, finished_at, *, detail_priority=0, correction
     so its active-target uniqueness does not suppress the correction job.
     """
     instant = _aware(finished_at)
+    skip_h2h = h2h_already_collected(conn, match_id)
     detail = [
         enqueue_or_revive(
             conn,
@@ -290,6 +301,7 @@ def after_finished(conn, match_id, finished_at, *, detail_priority=0, correction
             priority=detail_priority,
         )
         for family in DETAIL_FAMILIES
+        if not (skip_h2h and family == "h2h")
     ]
     correction = enqueue(
         conn,
