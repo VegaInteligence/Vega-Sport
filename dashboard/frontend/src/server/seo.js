@@ -41,7 +41,10 @@ function playerDescription(seo) {
   if (seo.club) parts.push(seo.club);
   if (seo.grade != null) parts.push(`Note Vega ${Math.round(seo.grade)}`);
   if (seo.matches != null) {
-    const stat = `${seo.matches} matchs, ${seo.goals ?? 0} buts, ${seo.assists ?? 0} passes décisives`;
+    const statParts = [`${seo.matches} matchs`];
+    if (seo.goals != null) statParts.push(`${seo.goals} buts`);
+    if (seo.assists != null) statParts.push(`${seo.assists} passes décisives`);
+    const stat = statParts.join(", ");
     parts.push(seo.season ? `${stat} en ${seo.season}` : stat);
   }
   return parts.length ? `${parts.join(" · ")}.` : SECTIONS.player.description;

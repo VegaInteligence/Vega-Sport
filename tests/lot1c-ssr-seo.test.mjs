@@ -589,3 +589,81 @@ test("LOT1C-11: season summaries count strictly finished matches and include fin
   assert.equal(cBoot.entityReady.seo.goalsFor, 3);
   assert.equal(cBoot.entityReady.seo.goalsAgainst, 0);
 });
+
+test("LOT1C-12: unobserved player stats stay null (matching seasonMetric) while observed 0 stays 0", async () => {
+  const { prepareEntityBootstrap } = await import("../dashboard/frontend/src/server/entity-bootstrap.js");
+  const { entityMetadata } = await import("../dashboard/frontend/src/server/seo.js");
+  const brandMark = await import("../dashboard/frontend/src/brand-mark.js");
+  const format = await import("../dashboard/frontend/src/services/format.js");
+  const ogMod = await compile("server/og-cards.jsx", {
+    "../brand-mark.js": brandMark,
+    "../services/format.js": format,
+  });
+  const walkText = (node) => {
+    if (node == null || typeof node === "boolean") return "";
+    if (typeof node === "string" || typeof node === "number") return String(node);
+    if (Array.isArray(node)) return node.map(walkText).join(" ");
+    if (typeof node.type === "function") return walkText(node.type(node.props));
+    return walkText(node.props?.children);
+  };
+  const prodManifest = { ...MANIFEST, capabilities: { ...MANIFEST.capabilities, resolvedMedia: false } };
+
+  // Case 1: finished appearance with goals=2, minutes=90, but assists/xg/xa unobserved (null/undefined)
+  const unobservedFetch = async (url) => {
+    if (url.startsWith("/api/dashboard/manifest")) return prodManifest;
+    if (url.startsWith("/api/read/player?")) {
+      return {
+        meta: { generation: "77" },
+        pagination: { page: 1, pages: 1, total: 1 },
+        data: {
+          competitions: [{ id: "l_3FJFUl", name: "Ligue 1", country: "FRA" }],
+          matches: [{ id: "m1", status: "finished", date: "2026-10-01", home: { id: "t1", score: 2 }, away: { id: "t2", score: 0 } }],
+          appearances: [
+            { id: "m1:p_2e0FPo", playerId: "p_2e0FPo", name: "No Xg Player", matchId: "m1", teamId: "t1", team: "PSG", minutes: 90, goals: 2, assists: null, xa: null },
+          ],
+        },
+      };
+    }
+    return null;
+  };
+  const uBoot = await prepareEntityBootstrap("player", new URLSearchParams("id=p_2e0FPo"), unobservedFetch, Date.parse("2026-11-29T12:00:00Z"));
+  assert.equal(uBoot.entityReady.seo.minutes, 90);
+  assert.equal(uBoot.entityReady.seo.goals, 2);
+  assert.equal(uBoot.entityReady.seo.assists, null, "unobserved assists must stay null, not 0");
+  assert.equal(uBoot.entityReady.seo.xg, null, "unobserved xg must stay null, not 0");
+  assert.equal(uBoot.entityReady.seo.xa, null, "unobserved xa must stay null, not 0");
+
+  const uMeta = entityMetadata("player", "p_2e0FPo", uBoot.entityReady);
+  assert.match(uMeta.description, /2 buts/, `description should keep observed goals: ${uMeta.description}`);
+  assert.doesNotMatch(uMeta.description, /0 passes/, `description must not fabricate 0 assists: ${uMeta.description}`);
+
+  const uOgText = walkText(ogMod.ogCard("player", uBoot.entityReady, {}));
+  assert.doesNotMatch(uOgText, /xG/, `OG card must omit xG when unobserved, got: ${uOgText}`);
+  assert.match(uOgText, /Passes décisives\s+—/, `OG card must display — for unobserved assists, got: ${uOgText}`);
+
+  // Case 2: explicitly observed 0 goals, 0 assists, 0 xg
+  const zeroFetch = async (url) => {
+    if (url.startsWith("/api/dashboard/manifest")) return prodManifest;
+    if (url.startsWith("/api/read/player?")) {
+      return {
+        meta: { generation: "77" },
+        pagination: { page: 1, pages: 1, total: 1 },
+        data: {
+          competitions: [{ id: "l_3FJFUl", name: "Ligue 1", country: "FRA" }],
+          matches: [{ id: "m1", status: "finished", date: "2026-10-01", home: { id: "t1", score: 0 }, away: { id: "t2", score: 0 } }],
+          appearances: [
+            { id: "m1:p_2e0FPo", playerId: "p_2e0FPo", name: "Zero Stat Player", matchId: "m1", teamId: "t1", team: "PSG", minutes: 90, goals: 0, assists: 0, xg: 0, xa: 0 },
+          ],
+        },
+      };
+    }
+    return null;
+  };
+  const zBoot = await prepareEntityBootstrap("player", new URLSearchParams("id=p_2e0FPo"), zeroFetch, Date.parse("2026-11-29T12:00:00Z"));
+  assert.equal(zBoot.entityReady.seo.goals, 0, "explicitly observed 0 goals must stay 0");
+  assert.equal(zBoot.entityReady.seo.assists, 0, "explicitly observed 0 assists must stay 0");
+  assert.equal(zBoot.entityReady.seo.xg, 0, "explicitly observed 0 xg must stay 0");
+  assert.equal(zBoot.entityReady.seo.xa, 0, "explicitly observed 0 xa must stay 0");
+  const zMeta = entityMetadata("player", "p_2e0FPo", zBoot.entityReady);
+  assert.match(zMeta.description, /0 buts, 0 passes décisives/, `description should keep explicitly observed zeros: ${zMeta.description}`);
+});

@@ -44,6 +44,19 @@ async function serverJson(path, { revalidate = 60, signal } = {}) {
 
 const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 const sum = (rows, key) => rows.reduce((t, r) => t + (num(r?.[key]) ?? 0), 0);
+const observedSum = (rows, key) => {
+  let total = 0;
+  let seen = 0;
+  for (const r of rows) {
+    const v = num(r?.[key]);
+    if (v != null) {
+      total += v;
+      seen += 1;
+    }
+  }
+  return seen > 0 ? total : null;
+};
+const roundInt = (v) => (v == null ? null : Math.round(v));
 const round1 = (v) => (v == null ? null : Math.round(v * 10) / 10);
 const quiet = (promise) => promise.catch(() => null);
 
@@ -96,11 +109,11 @@ function summarizePlayer(id, season, data, profile, power, { partial = false } =
     imageUrl: person.image_url || last?.imageUrl || null,
     season,
     matches: partial ? null : finished.length,
-    minutes: partial ? null : Math.round(sum(finished, "minutes")),
-    goals: partial ? null : Math.round(sum(finished, "goals")),
-    assists: partial ? null : Math.round(sum(finished, "assists")),
-    xg: partial ? null : round1(sum(finished, "xg")),
-    xa: partial ? null : round1(sum(finished, "xa")),
+    minutes: partial ? null : roundInt(observedSum(finished, "minutes")),
+    goals: partial ? null : roundInt(observedSum(finished, "goals")),
+    assists: partial ? null : roundInt(observedSum(finished, "assists")),
+    xg: partial ? null : round1(observedSum(finished, "xg")),
+    xa: partial ? null : round1(observedSum(finished, "xa")),
     grade,
     powerScore: num(p?.score) != null ? round1(p.score) : null,
     powerRank: p?.rank ?? null,
