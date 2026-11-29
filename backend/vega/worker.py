@@ -285,8 +285,9 @@ def publish(conn, now, *, force=False):
         # Fold append-only version deltas back into ops.version_totals without blocking concurrent writers (#175).
         conn.execute("SELECT ops.compact_version_totals()")
         # The editions the reads and the manifest list (agg.editions, 045), as of this generation.
-        # Full refresh on force or empty table; otherwise refresh only editions marked dirty since last publish (#175).
-        if force or not conn.execute("SELECT 1 FROM agg.editions LIMIT 1").fetchone():
+        # Full refresh on force or before the first publication (ops.publication is readable by vega_collect,
+        # unlike agg.editions); otherwise refresh only editions marked dirty since last publish (#175).
+        if force or not conn.execute("SELECT 1 FROM ops.publication WHERE generation > 0").fetchone():
             conn.execute("SELECT ops.refresh_editions()")
         else:
             dirty = [
