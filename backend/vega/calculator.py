@@ -431,36 +431,74 @@ def refresh_game_states(conn, cs, sid, teams=None):
         )
 
 
-def refresh_competition_season(conn, cs, *, players=None, teams=None):
-    """Recompute one competition-season; players/teams None means every one of them."""
-    sid = conn.execute(
-        "SELECT season_id FROM core.competition_seasons WHERE id=%s", (cs,)
-    ).fetchone()[0]
+def _refresh_competition_season_locked(conn, cs, sid, *, players=None, teams=None):
+    full = players is None and teams is None
     pairs = sorted(players or [])
     player_args = {
         "cs": cs, "sid": sid, "all": players is None,
         "players": [p for p, _ in pairs], "teams": [t for _, t in pairs],
     }
     team_args = {"cs": cs, "sid": sid, "all": teams is None, "teams": sorted(teams or [])}
-    with conn.transaction():
-        conn.execute("SELECT pg_advisory_xact_lock(92002, %s)", (cs,))
+    if full or pairs:
         # The blanks that are zeros (068): the edition's matches first, the sums read them.
-        conn.execute("SELECT agg.refresh_match_zeros(%s)", (cs,))
+        # In incremental mode, if edition-wide metric support flipped and mutated any previously
+        # existing match_zeros row, expand PLAYER_SQL to all players in the edition (while still
+        # skipping STANDINGS_SQL).
+        prev_zeros = (
+            conn.execute(
+                "SELECT match_id, md5(z::text) FROM agg.match_zeros z WHERE z.competition_season_id = %s AND z.season_id = %s",
+                (cs, sid),
+            ).fetchall()
+            if (not full and pairs)
+            else None
+        )
+        zeros_changed = conn.execute("SELECT agg.refresh_match_zeros(%s)", (cs,)).fetchone()[0]
+        if prev_zeros and zeros_changed:
+            after_zeros = dict(
+                conn.execute(
+                    "SELECT match_id, md5(z::text) FROM agg.match_zeros z WHERE z.competition_season_id = %s AND z.season_id = %s",
+                    (cs, sid),
+                ).fetchall()
+            )
+            if any(after_zeros.get(mid) != h for mid, h in prev_zeros):
+                player_args["all"] = True
         conn.execute(PLAYER_SQL, player_args)
         conn.execute(PLAYER_STALE_SQL, player_args)
+    if full or teams:
         conn.execute(TEAM_SQL, team_args)
         conn.execute(TEAM_STALE_SQL, team_args)
+    if full:
         conn.execute(STANDINGS_SQL, {"cs": cs})
         conn.execute(STANDINGS_STALE_SQL, {"cs": cs})
+    if full or teams:
         refresh_game_states(conn, cs, sid, None if teams is None else set(teams))
+    if full or pairs:
         # The peers of a performance (055): the edition's histogram follows its statistics.
         conn.execute("SELECT agg.refresh_performance_distribution(%s)", (cs,))
         # The player list (060): the edition's rows per player follow its appearances.
         conn.execute("SELECT agg.refresh_player_list(%s)", (cs,))
 
 
+def refresh_competition_season(conn, cs, *, players=None, teams=None, _locked=False):
+    """Recompute one competition-season; players/teams None means every one of them."""
+    sid = conn.execute(
+        "SELECT season_id FROM core.competition_seasons WHERE id=%s", (cs,)
+    ).fetchone()[0]
+    if _locked:
+        _refresh_competition_season_locked(conn, cs, sid, players=players, teams=teams)
+        return
+    with conn.transaction():
+        conn.execute("SELECT pg_advisory_xact_lock(92002, %s)", (cs,))
+        _refresh_competition_season_locked(conn, cs, sid, players=players, teams=teams)
+
+
 def process_dirty(conn, *, limit=500):
-    """Drain ops.dirty_scopes; returns the number of scopes processed."""
+    """Drain ops.dirty_scopes; returns the number of scopes processed.
+
+    Uses non-blocking pg_try_advisory_xact_lock(92002, cs) per edition so two concurrent
+    workers never serialize and recompute the same edition back-to-back while never blocking
+    Store._dirty() writes on ops.dirty_scopes (#159).
+    """
     claimed = conn.execute(
         """SELECT id, scope_kind, player_id, team_id, competition_season_id, revision
            FROM ops.dirty_scopes WHERE scope_kind IN ('player_season','team_season','competition_season')
@@ -478,14 +516,21 @@ def process_dirty(conn, *, limit=500):
             work["players"].add((player, team))
         else:
             work["teams"].add(team)
+    processed = 0
     for cs, work in sorted(by_edition.items()):
-        if work["full"]:
-            refresh_competition_season(conn, cs)
-        else:
-            refresh_competition_season(
-                conn, cs, players=work["players"], teams=work["teams"] | {t for _, t in work["players"]}
-            )
         with conn.transaction():
+            if not conn.execute("SELECT pg_try_advisory_xact_lock(92002, %s)", (cs,)).fetchone()[0]:
+                continue
+            if work["full"]:
+                refresh_competition_season(conn, cs, _locked=True)
+            else:
+                refresh_competition_season(
+                    conn,
+                    cs,
+                    players=work["players"],
+                    teams=work["teams"] | {t for _, t in work["players"]},
+                    _locked=True,
+                )
             # In the collector's order of marking (store.dirty_scope_order), never oldest first.
             for ident, kind, player, team, _, revision in sorted(
                 work["rows"], key=lambda row: dirty_scope_order(row[1], row[2], row[3])
@@ -508,4 +553,5 @@ def process_dirty(conn, *, limit=500):
                        DO UPDATE SET version=ops.resource_versions.version+1,published_at=now(),updated_at=now()""",
                     (kind, ident),
                 )
-    return len(claimed)
+            processed += len(work["rows"])
+    return processed

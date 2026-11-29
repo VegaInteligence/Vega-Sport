@@ -131,6 +131,9 @@ REFS = {
 # keyed by (competition_season_id, team_id), no match_id column), four api views (api.season_finished_matches,
 # api.dirty_editions, api.edition_table_form, api.club_season_directory) and incremental refresh functions; no column of
 # core.matches or agg.power_runs and no new table naming a match.
+# 192 (VAGUE2: #160, #162, #164, #169) adds ops.daily_steps, ops.rate_bucket + pacing functions, changes
+# ops.ensure_fetch_log_partition lock class to 92006, and adds agg.level_runs.prev_digest + agg.level_cells_digest;
+# no column of core.matches or agg.power_runs and no new table naming a match.
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
@@ -143,7 +146,7 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "184_retire_read_receipts.sql", "185_core_provider_opta.sql", "186_match_score_observations.sql",
                     "187_core_providers_fbref_understat.sql", "188_pannadata_native_tables.sql",
                     "189_bdd_optimisations.sql", "190_player_replacement_performance.sql",
-                    "191_site_speed_optimisations.sql")
+                    "191_site_speed_optimisations.sql", "192_worker_optimisations.sql")
 
 
 class Refusal(RuntimeError):

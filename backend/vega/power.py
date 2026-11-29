@@ -461,8 +461,10 @@ def world_ranking(rows, now, seasons=None):
                 "result_sum": sum(r[7] for r in own), "expected_sum": sum(r[6] for r in own),
                 "provisional": sum(r[3] > older for r in upto) < PROVISIONAL_MATCHES,
             })
+        elos = sorted(o["elo"] for o in listed)
+        n = len(elos)
         for r in listed:
-            r["rank"] = 1 + sum(o["elo"] > r["elo"] for o in listed)
+            r["rank"] = 1 + n - bisect_right(elos, r["elo"])
         out += sorted(listed, key=lambda r: (r["rank"], str(r["team"])))
     return out
 
@@ -1648,16 +1650,20 @@ def season_details(contributions, scored, *, lam=LAMBDA):
     for role in {r["role"] for r in scored.values()}:
         group = [p for p, r in scored.items() if r["role"] == role and r["eligible"]]
         for b in blocks_of(role):
-            values = [blocks[p]["totals"].get(b, 0.0) for p in group]
+            values = sorted(blocks[p]["totals"].get(b, 0.0) for p in group)
             for p in group:
-                blocks[p]["percentiles"][b] = percentile(values, blocks[p]["totals"].get(b, 0.0))
+                blocks[p]["percentiles"][b] = _percentile_sorted(values, blocks[p]["totals"].get(b, 0.0))
     return blocks, roles
 
 
+def _percentile_sorted(sorted_values, mine):
+    below = bisect_left(sorted_values, mine)
+    equal = bisect_right(sorted_values, mine) - below
+    return 100.0 * (below + 0.5 * equal) / len(sorted_values)
+
+
 def percentile(values, mine):
-    below = sum(1 for v in values if v < mine)
-    equal = sum(1 for v in values if v == mine)
-    return 100.0 * (below + 0.5 * equal) / len(values)
+    return _percentile_sorted(sorted(values), mine)
 
 
 def _spread(values):
@@ -1751,10 +1757,10 @@ def season_scores(contributions, *, eligibility=ELIGIBILITY, lam=LAMBDA, linked=
         scale = [r for r in pool if r["linked"]] or pool
         (mt, st), (mr, sr) = _spread([r["total"] for r in scale]), _spread([r["rate"] for r in scale])
         own_index = lambda r: TOTAL_WEIGHT * ((r["total"] - mt) / st if st > 1e-9 else 0.0) + RATE_WEIGHT * ((r["rate"] - mr) / sr if sr > 1e-9 else 0.0)
-        totals, rates = [r["total"] for r in group], [r["rate"] for r in group]
+        totals, rates = sorted(r["total"] for r in group), sorted(r["rate"] for r in group)
         for r in group:
-            r["total_percentile"] = percentile(totals, r["total"])
-            r["rate_percentile"] = percentile(rates, r["rate"])
+            r["total_percentile"] = _percentile_sorted(totals, r["total"])
+            r["rate_percentile"] = _percentile_sorted(rates, r["rate"])
             r["index"] = own_index(r)
             r["score"] = score_of(r["index"])
         # Below the bar: from the role's floor to the player's own index as his minutes reach the bar.

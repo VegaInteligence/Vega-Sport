@@ -5,11 +5,14 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import json
 import math
+import random
 import re
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+import urllib3
 
 BASE_URL = "https://api.pitchapi.dev/v1"
 # After a 429 a client keeps at least one second between calls, then returns to its own
@@ -72,20 +75,67 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _retry_delay(value):
+MAX_RETRY_AFTER = 30.0
+MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+
+
+def _default_jitter(base):
+    return base * (1.0 + random.uniform(0.0, 0.5))
+
+
+def _retry_delay(value, *, cap=MAX_RETRY_AFTER):
     if not value:
         return None
     try:
         number = float(value)
-        return max(0, number) if math.isfinite(number) else None
+        if not math.isfinite(number):
+            return None
+        delay = max(0.0, number)
     except (ValueError, TypeError):
         try:
             timestamp = parsedate_to_datetime(value)
             if timestamp.tzinfo is None:
                 timestamp = timestamp.replace(tzinfo=timezone.utc)
-            return max(0, (timestamp - datetime.now(timezone.utc)).total_seconds())
+            delay = max(0.0, (timestamp - datetime.now(timezone.utc)).total_seconds())
         except (ValueError, TypeError, OverflowError):
             return None
+    return min(delay, cap) if cap is not None else delay
+
+
+class DbPacer:
+    """Cross-process PitchAPI rate bucket backed by ops.rate_bucket (#162)."""
+
+    def __init__(self, conn, *, bucket="pitchapi", clock=None):
+        self.conn = conn
+        self.bucket = bucket
+        self.clock = clock
+
+    def acquire(self, interval_seconds):
+        interval_ms = max(50, round(float(interval_seconds) * 1000))
+        if self.clock is not None:
+            row = self.conn.execute(
+                "SELECT ops.acquire_rate_slot(%s, %s, %s)",
+                (self.bucket, interval_ms, self.clock()),
+            ).fetchone()
+        else:
+            row = self.conn.execute(
+                "SELECT ops.acquire_rate_slot(%s, %s)",
+                (self.bucket, interval_ms),
+            ).fetchone()
+        return float(row[0]) if row and row[0] is not None else 0.0
+
+    def slow(self, interval_seconds, for_seconds=RECOVER_AFTER):
+        interval_ms = max(50, round(float(interval_seconds) * 1000))
+        if self.clock is not None:
+            self.conn.execute(
+                "SELECT ops.slow_rate_bucket(%s, %s, %s, %s)",
+                (self.bucket, interval_ms, int(for_seconds), self.clock()),
+            )
+        else:
+            self.conn.execute(
+                "SELECT ops.slow_rate_bucket(%s, %s, %s)",
+                (self.bucket, interval_ms, int(for_seconds)),
+            )
 
 
 def _access_reason(value):
@@ -130,6 +180,11 @@ class PitchClient:
         monotonic=time.monotonic,
         on_attempt=None,
         max_requests=None,
+        pacer=None,
+        jitter=None,
+        stop=None,
+        max_retry_after=MAX_RETRY_AFTER,
+        max_response_bytes=MAX_RESPONSE_BYTES,
     ):
         if not isinstance(key, str) or not API_KEY.fullmatch(key):
             raise PitchError("INVALID_API_KEY")
@@ -154,15 +209,61 @@ class PitchClient:
         self._last = None
         self._own_interval, self._slowed_at = interval, None
         self._on_attempt = on_attempt
-        self._opener = build_opener(_NoRedirect())
+        self._pacer = pacer
+        self._jitter = jitter or _default_jitter
+        self._stop = stop
+        self._max_retry_after = max_retry_after
+        self._max_response_bytes = max_response_bytes
+        self._pool = urllib3.PoolManager(num_pools=4, maxsize=4, retries=False)
         self.requests = 0
 
+    def close(self):
+        self._pool.clear()
+
+    def _wait(self, seconds):
+        if self._stop and self._stop():
+            raise PitchError("STOPPED")
+        if seconds <= 0:
+            return
+        if self._stop and self._sleep is time.sleep:
+            until = self._clock() + seconds
+            while True:
+                if self._stop():
+                    raise PitchError("STOPPED")
+                rem = until - self._clock()
+                if rem <= 0:
+                    return
+                self._sleep(min(0.5, rem))
+        else:
+            self._sleep(seconds)
+
     def _request(self, request, timeout):
+        headers = {k: v for k, v in request.header_items()}
+        resp = None
+        fully_read = False
         try:
-            with self._opener.open(request, timeout=timeout) as response:
-                return response.status, response.headers, response.read()
-        except HTTPError as error:
-            return error.code, error.headers, error.read()
+            resp = self._pool.request(
+                "GET",
+                request.full_url,
+                headers=headers,
+                timeout=timeout,
+                redirect=False,
+                preload_content=False,
+            )
+            raw = resp.read(self._max_response_bytes + 1)
+            if len(raw) > self._max_response_bytes:
+                raise PitchError("RESPONSE_TOO_LARGE")
+            fully_read = True
+            return resp.status, resp.headers, raw
+        except urllib3.exceptions.HTTPError as error:
+            raise OSError(str(error)) from None
+        finally:
+            if resp is not None:
+                if not fully_read:
+                    resp.close()
+                    if getattr(resp, "_connection", None) is not None:
+                        resp._connection.close()
+                resp.release_conn()
 
     def fetch(self, endpoint, params=None):
         if not isinstance(endpoint, str) or not any(
@@ -193,12 +294,20 @@ class PitchClient:
             raise PitchError("INVALID_PARAMETER")
         url = BASE_URL + endpoint + ("?" + urlencode(params) if params else "")
         for attempt in range(self.retries + 1):
+            if self._stop and self._stop():
+                raise PitchError("STOPPED")
             if self._slowed_at is not None and self._clock() - self._slowed_at >= RECOVER_AFTER:
                 self.interval, self._slowed_at = self._own_interval, None
             if self.max_requests is not None and self.requests >= self.max_requests:
                 raise PitchError("REQUEST_BUDGET_EXHAUSTED")
-            if self._last is not None:
-                self._sleep(max(0, self.interval - (self._clock() - self._last)))
+            if self._pacer is not None and self.interval > 0:
+                wait = self._pacer.acquire(self.interval)
+                if wait > 0:
+                    self._wait(wait)
+            elif self._last is not None:
+                wait = max(0, self.interval - (self._clock() - self._last))
+                if wait > 0:
+                    self._wait(wait)
             self._last = self._clock()
             self.requests += 1
             started = self._clock()
@@ -232,7 +341,7 @@ class PitchClient:
             except (URLError, OSError, TimeoutError):
                 emit(None, "TRANSPORT_ERROR")
                 if attempt < self.retries:
-                    self._sleep(0.5 * 2**attempt)
+                    self._wait(self._jitter(0.5 * 2**attempt))
                     continue
                 raise PitchError("TRANSPORT_ERROR") from None
             request_id = headers.get("X-Request-ID") or headers.get("X-Request-Id")
@@ -303,14 +412,16 @@ class PitchClient:
             if status == 429:
                 self.interval = max(self.interval, 1.0)
                 self._slowed_at = self._clock()
+                if self._pacer is not None:
+                    self._pacer.slow(self.interval, RECOVER_AFTER)
             if 500 <= status <= 599:
                 safe_code = "HTTP_SERVER_ERROR"
             elif status == 403 and code not in known:
                 safe_code = "HTTP_ACCESS_DENIED"
             emit(status, safe_code, request_id)
             if (status == 429 or 500 <= status <= 599) and attempt < self.retries:
-                delay = _retry_delay(headers.get("Retry-After"))
-                self._sleep(max(0.5 * 2**attempt, delay or 0))
+                delay = _retry_delay(headers.get("Retry-After"), cap=self._max_retry_after)
+                self._wait(max(self._jitter(0.5 * 2**attempt), delay or 0))
                 continue
             if 500 <= status <= 599:
                 raise PitchError("HTTP_SERVER_ERROR", status, shape)

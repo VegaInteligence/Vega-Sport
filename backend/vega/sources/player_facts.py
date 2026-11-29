@@ -202,24 +202,35 @@ def save(conn, squad, found):
     return written, sum(player not in linked for player in squad)
 
 
-def run(conn, get, now):
-    written = unmatched = failed = 0
+def prepare(conn, get, now):
+    """Fetch Wikidata SPARQL player bindings outside any DB transaction (#169 B6)."""
     clubs = _due(conn, now)
+    fetched = []
+    failed_teams = []
     for team, qid in clubs:
         try:
             answer = get(ENDPOINT + quote(query(qid)), headers=AGENT)
             bindings = answer["results"]["bindings"]
         except SourceError:
-            # A club the service fails on (a time-out on a very large squad) is tried again
-            # tomorrow, and does not stop the others.
-            failed += 1
-            conn.execute("UPDATE core.teams SET wikidata_players_at=%s WHERE id=%s", (now - PERIOD + RETRY, team))
+            failed_teams.append(team)
             continue
+        fetched.append((team, bindings))
+    return {"total": len(clubs), "fetched": fetched, "failed_teams": failed_teams}
+
+
+def run(conn, get, now, prepared=None):
+    data = prepared if prepared is not None else prepare(conn, get, now)
+    written = unmatched = 0
+    for team in data["failed_teams"]:
+        # A club the service fails on (a time-out on a very large squad) is tried again
+        # tomorrow, and does not stop the others.
+        conn.execute("UPDATE core.teams SET wikidata_players_at=%s WHERE id=%s", (now - PERIOD + RETRY, team))
+    for team, bindings in data["fetched"]:
         with conn.transaction():
             done, left = save(conn, squad_of(conn, team), people(bindings))
             conn.execute("UPDATE core.teams SET wikidata_players_at=%s WHERE id=%s", (now, team))
         written += done
         unmatched += left
-    if failed and failed == len(clubs):
+    if data["failed_teams"] and len(data["failed_teams"]) == data["total"]:
         raise SourceError("TRANSPORT_ERROR")
     return written, unmatched

@@ -18,10 +18,10 @@ try:
 except ImportError:
     psycopg = None
 
-DSN = os.environ.get("VEGA_V2_TEST_DSN")
+DSN = os.environ.get("VEGA_V2_AGG_TEST_DSN") or os.environ.get("VEGA_V2_TEST_DSN")
 
 
-@required(DSN and psycopg, "requires a local test DB (VEGA_V2_TEST_DSN) and psycopg")
+@required(DSN and psycopg, "requires a local test DB (VEGA_V2_AGG_TEST_DSN / VEGA_V2_TEST_DSN) and psycopg")
 class ReplacementPerformanceMigrationTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -81,6 +81,8 @@ class ReplacementPerformanceMigrationTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        for schema in ("api", "ops", "agg", "core"):
+            cls.db.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
         cls.db.close()
 
     def test_gh305_f_indexes_views_grants_and_data_version_tracking(self):

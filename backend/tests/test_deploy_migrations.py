@@ -93,7 +93,10 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          "190_player_replacement_performance.sql",
          # GH #304 / #179 / #153: partial match indexes, dirty-edition match triggers, precomputed edition_table_form
          # and club_season_directory tables/views, and lean season_finished_matches view.
-         "191_site_speed_optimisations.sql"]
+         "191_site_speed_optimisations.sql",
+         # VAGUE2 (#160, #162, #164, #169): ops.daily_steps, ops.rate_bucket + slot functions, lock class 92006
+         # on ensure_fetch_log_partition, and agg.level_runs.prev_digest + agg.level_cells_digest.
+         "192_worker_optimisations.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603

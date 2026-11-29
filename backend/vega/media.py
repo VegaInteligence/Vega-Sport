@@ -12,9 +12,11 @@ import hashlib
 import re
 import struct
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 import urllib.error
 import urllib.request
+
+import urllib3
 
 # The known providers' paths, and UEFA's club logos in their exact form only (VI-27: a club's crest
 # from its own UEFA id, FAILURE_MODES.md §21). Read by Python and by PostgreSQL (`~`).
@@ -80,41 +82,70 @@ def _dimension(value):
 
 def downloader(*, timeout=20, commons_interval=0.3):
     """HTTPS GET of an allowed URL, at most MAX_BYTES, no redirect to another host;
-    Wikimedia requests are spaced as on main."""
+    reuses pooled TLS connections via urllib3 (#163); Wikimedia requests are spaced as on main."""
     last = {}
-
-    class SameHost(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            if (urlsplit(newurl).scheme != "https" or urlsplit(newurl).hostname != urlsplit(req.full_url).hostname
-                    or not allowed(newurl)):
-                raise MediaError("REDIRECT_REFUSED")
-            return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-    opener = urllib.request.build_opener(SameHost)
+    pool = urllib3.PoolManager(num_pools=8, maxsize=8, retries=False)
 
     def get(url):
         if not allowed(url):
             raise MediaError("SOURCE_NOT_ALLOWED")
         host = urlsplit(url).hostname
         if host == "upload.wikimedia.org":
-            time.sleep(max(0.0, commons_interval - (time.monotonic() - last.get(host, 0.0))))
+            wait = max(0.0, commons_interval - (time.monotonic() - last.get(host, 0.0)))
+            if wait > 0:
+                time.sleep(wait)
             last[host] = time.monotonic()
-        try:
-            with opener.open(urllib.request.Request(url, headers={"User-Agent": USER_AGENT}), timeout=timeout) as response:
-                body = response.read(MAX_BYTES + 1)
-        except urllib.error.HTTPError as error:
-            raise MediaError(f"HTTP_{error.code}") from None
-        except (urllib.error.URLError, TimeoutError, OSError):
-            raise MediaError("TRANSPORT_ERROR") from None
-        if len(body) > MAX_BYTES:
-            raise MediaError("TOO_LARGE")
-        return body
+        current = url
+        for _ in range(6):
+            resp = None
+            fully_read = False
+            try:
+                resp = pool.request(
+                    "GET",
+                    current,
+                    headers={"User-Agent": USER_AGENT},
+                    timeout=timeout,
+                    redirect=False,
+                    preload_content=False,
+                )
+                status = resp.status
+                location = resp.headers.get("Location")
+                if status in (301, 302, 303, 307, 308) and location:
+                    newurl = urljoin(current, location)
+                    if (
+                        urlsplit(newurl).scheme != "https"
+                        or urlsplit(newurl).hostname != urlsplit(current).hostname
+                        or not allowed(newurl)
+                    ):
+                        raise MediaError("REDIRECT_REFUSED")
+                    current = newurl
+                    continue
+                if status >= 400:
+                    raise MediaError(f"HTTP_{status}")
+                body = resp.read(MAX_BYTES + 1)
+                if len(body) > MAX_BYTES:
+                    raise MediaError("TOO_LARGE")
+                fully_read = True
+                return body
+            except MediaError:
+                raise
+            except (urllib3.exceptions.HTTPError, TimeoutError, OSError):
+                raise MediaError("TRANSPORT_ERROR") from None
+            finally:
+                if resp is not None:
+                    if not fully_read:
+                        resp.close()
+                        if getattr(resp, "_connection", None) is not None:
+                            resp._connection.close()
+                    resp.release_conn()
+        raise MediaError("REDIRECT_REFUSED")
 
+    get.pool = pool
     return get
 
 
 def s3_writer(bucket, client=None):
-    """put(key, body, content_type): idempotent, content-addressed, checked by MD5."""
+    """put(key, body, content_type): idempotent, content-addressed, checked by MD5 & SHA-256 (#169 B4)."""
     import base64
     import boto3
     from botocore.exceptions import ClientError
@@ -123,19 +154,36 @@ def s3_writer(bucket, client=None):
 
     def put(key, body, content_type):
         name = OBJECT_PREFIX + key
+        sha256_digest = hashlib.sha256(body).digest()
+        sha256_b64 = base64.b64encode(sha256_digest).decode("ascii")
         try:
-            s3.head_object(Bucket=bucket, Key=name)
-            # Already there: its bytes are read back, a HEAD does not prove them (FAILURE_MODES.md §22).
-            if hashlib.sha256(s3.get_object(Bucket=bucket, Key=name)["Body"].read()).digest() != hashlib.sha256(body).digest():
+            try:
+                head = s3.head_object(Bucket=bucket, Key=name, ChecksumMode="ENABLED") or {}
+            except TypeError:
+                head = s3.head_object(Bucket=bucket, Key=name) or {}
+            if head.get("ChecksumSHA256") is not None:
+                if head.get("ChecksumSHA256") != sha256_b64 or head.get("ContentLength") not in (None, len(body)):
+                    raise MediaError("STORAGE_CHECKSUM")
+                return False
+            # Pre-existing object without stored ChecksumSHA256: fall back to reading bytes back (§22).
+            if hashlib.sha256(s3.get_object(Bucket=bucket, Key=name)["Body"].read()).digest() != sha256_digest:
                 raise MediaError("STORAGE_CHECKSUM")
             return False
         except ClientError as error:
             if error.response.get("Error", {}).get("Code") not in ("404", "NoSuchKey", "NotFound"):
                 raise MediaError("STORAGE_ERROR") from None
+        except Exception as error:
+            if isinstance(error, MediaError):
+                raise
+            if "404" not in str(error) and "NotFound" not in str(error) and "NoSuchKey" not in str(error):
+                raise
         md5 = hashlib.md5(body).digest()
         result = s3.put_object(
             Bucket=bucket, Key=name, Body=body, ContentType=content_type,
-            ContentMD5=base64.b64encode(md5).decode(), CacheControl="public, max-age=31536000, immutable",
+            ContentMD5=base64.b64encode(md5).decode(),
+            ChecksumAlgorithm="SHA256",
+            ChecksumSHA256=sha256_b64,
+            CacheControl="public, max-age=31536000, immutable",
         )
         if result.get("ETag", "").strip('"') != md5.hex():
             raise MediaError("STORAGE_CHECKSUM")

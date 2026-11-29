@@ -10,6 +10,7 @@ their tables stay empty until a source or a validated model exists.
 Each published result carries the agg.calc_runs row that produced it.
 """
 
+from bisect import bisect_right
 from math import ceil
 import re
 
@@ -511,22 +512,25 @@ def _team_index(conn, c):
 
     teams = list(standing)
     indexed = [t for t in teams if rows[t][1] is not None]
+    indexed_vals = sorted(rows[t][1] for t in indexed)
+    table_vals = sorted(table_key(t) for t in teams)
+    xpts_vals = sorted(xpts_key(t) for t in teams)
+    n_idx, n_teams = len(indexed_vals), len(table_vals)
     conn.execute("DELETE FROM agg.team_index WHERE cohort_id=%s", (cohort,))
-    for team in teams:
-        phases, index = rows[team]
-        conn.execute(
-            """INSERT INTO agg.team_index(team_id, cohort_id, vega_index, vega_rank, position, xpts_position,
-                 attack, defence, control, pressing, set_pieces, finishing, calc_run_id)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-            (
+    with conn.cursor().copy(
+        """COPY agg.team_index(team_id, cohort_id, vega_index, vega_rank, position, xpts_position,
+             attack, defence, control, pressing, set_pieces, finishing, calc_run_id) FROM STDIN"""
+    ) as copy:
+        for team in teams:
+            phases, index = rows[team]
+            copy.write_row((
                 team, cohort, index,
-                1 + _better_count(indexed, team, lambda t: rows[t][1]) if index is not None else None,
-                1 + _better_count(teams, team, table_key),
-                1 + _better_count(teams, team, xpts_key) if standing[team][4] is not None else None,
+                1 + n_idx - bisect_right(indexed_vals, index) if index is not None else None,
+                1 + n_teams - bisect_right(table_vals, table_key(team)),
+                1 + n_teams - bisect_right(xpts_vals, xpts_key(team)) if standing[team][4] is not None else None,
                 phases["attack"], phases["defence"], phases["control"], phases["pressing"],
                 phases["set_pieces"], phases["finishing"], run,
-            ),
-        )
+            ))
     _publish(conn, run, "index", c["key"])
 
 
@@ -565,15 +569,19 @@ def _roles(conn, c):
                 best = (code, value)
         if best:
             primary[player] = best[0]
-    for code, by_player in scores.items():
-        values = list(by_player.values())
-        for player, value in by_player.items():
-            conn.execute(
-                """INSERT INTO agg.player_role_scores(player_id, season_id, cohort_id, role_code, score, rank, cohort_size, is_primary, calc_run_id)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (player, c["season"], cohort, code, half_up(value), 1 + sum(1 for v in values if v > value),
-                 len(values), primary.get(player) == code, run),
-            )
+    with conn.cursor().copy(
+        """COPY agg.player_role_scores(player_id, season_id, cohort_id, role_code, score, rank, cohort_size, is_primary, calc_run_id)
+           FROM STDIN"""
+    ) as copy:
+        for code, by_player in scores.items():
+            sorted_vals = sorted(by_player.values())
+            n = len(sorted_vals)
+            for player, value in by_player.items():
+                copy.write_row((
+                    player, c["season"], cohort, code, half_up(value),
+                    1 + n - bisect_right(sorted_vals, value),
+                    n, primary.get(player) == code, run,
+                ))
     _publish(conn, run, "roles", c["key"])
 
 
@@ -666,13 +674,13 @@ def refresh_levels(conn, season):
             (season,),
         ).fetchall()
         conn.execute("DELETE FROM agg.team_levels WHERE season_id=%s", (season,))
-        for team, country, kind, name, elo, change in rows:
-            if not _is_league(kind, name, country):
-                continue
-            conn.execute(
-                "INSERT INTO agg.team_levels(team_id, season_id, level, season_part, long_run_part, calc_run_id) VALUES (%s,%s,%s,%s,%s,%s)",
-                (team, season, elo, change, elo - change, run),
-            )
+        with conn.cursor().copy(
+            "COPY agg.team_levels(team_id, season_id, level, season_part, long_run_part, calc_run_id) FROM STDIN"
+        ) as copy:
+            for team, country, kind, name, elo, change in rows:
+                if not _is_league(kind, name, country):
+                    continue
+                copy.write_row((team, season, elo, change, elo - change, run))
         _publish(conn, run, "levels", f"season:{season}")
 
 
@@ -777,10 +785,11 @@ def process_cohorts(conn, *, limit=50, min_age_seconds=600, max_wait_seconds=COH
     return len(claimed)
 
 
-def refresh_daily(conn, season, *, elo=True):
+def refresh_daily(conn, season, *, elo=True, global_models=True):
     """Once a day per active season: levels, strength, squad profiles, similarity, and
     the club and player power rankings (power.py). The clubs' Elo runs over every match
     at once: a pass over several seasons computes it once first (elo=False here).
+    Global models (inplay, returns) run once per pass in worker.daily() via global_models=False (#165).
 
     A rejected xG fit (xg.FitFailed: nothing was written) does not stop the season's other
     models, which do not read the xG: it is logged at once, the pass goes on to its end,
@@ -790,13 +799,12 @@ def refresh_daily(conn, season, *, elo=True):
     from . import power
 
     if elo:
-        power.refresh_power(conn, season)
-    else:
-        power.refresh_players(conn, season)
-    # The first half of this season's calendar-year editions is the end of the award year
-    # before: that year's ranking follows when one of those matches has changed.
+        power.refresh_elo(conn)
+    # Compute S-1 BEFORE S when calendar-year matches of the previous award year changed (#160),
+    # so S reads S-1's fresh level cells and prior once instead of being immediately invalidated.
     if power.previous_year_changed(conn, season):
         power.refresh_players(conn, season - 1)
+    power.refresh_players(conn, season)
     refresh_levels(conn, season)
     refresh_strength(conn, season)
     refresh_squad_profiles(conn, season)
@@ -827,8 +835,9 @@ def refresh_daily(conn, season, *, elo=True):
     from . import embedding, forecast, inplay, xg
 
     forecast.refresh(conn, season)
-    # The same forecast carried through a match's minutes (inplay.py).
-    inplay.refresh(conn)
+    # The same forecast carried through a match's minutes (inplay.py); hoisted per pass when global_models=False.
+    if global_models:
+        inplay.refresh(conn)
     # Vega's own expected goals of the season's shots (xg.py). A rejected fit has written
     # nothing: the models below still run, and the rejection is raised once they have.
     rejected = None
@@ -851,12 +860,13 @@ def refresh_daily(conn, season, *, elo=True):
     from . import actions
 
     actions.refresh(conn, season)
-    # How playing time comes back after an absence, and who is coming back now (returns.py).
-    from datetime import datetime, timezone
+    if global_models:
+        # How playing time comes back after an absence, and who is coming back now (returns.py).
+        from datetime import datetime, timezone
 
-    from . import returns
+        from . import returns
 
-    returns.refresh(conn, datetime.now(timezone.utc).date())
+        returns.refresh(conn, datetime.now(timezone.utc).date())
     for (edition,) in editions:
         with conn.transaction():
             # The blanks that are zeros (068) first: the list's rows read them.
