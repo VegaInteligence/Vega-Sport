@@ -1,0 +1,591 @@
+/* Account onboarding popup (VI-178, GitHub #294; docs/COMPTES_SITE.md section 11).
+   Approved design (29 Nov 2026): minimalist 540 px centered card on desktop, bottom sheet on mobile,
+   Vega Garamond serif heading with .brand-dot, night pitch header on step 1, clean pill controls and
+   quiet tiles built exclusively on theme.css and account.css tokens. */
+
+.onb-veil {
+  position: fixed;
+  inset: 0;
+  z-index: 1300;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--backdrop);
+  backdrop-filter: blur(7px);
+  -webkit-backdrop-filter: blur(7px);
+  animation: onb-veil-in 0.2s ease both;
+}
+
+.onb-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: min(100%, 540px);
+  max-height: min(680px, calc(100dvh - 48px));
+  padding: 22px 26px;
+  overflow: hidden;
+  border-radius: 24px;
+  background: var(--surface-raised);
+  color: var(--ink);
+  box-shadow:
+    var(--shadow-overlay),
+    0 0 0 1px var(--border-strong);
+  outline: none;
+  animation: onb-card-in 0.3s cubic-bezier(0.2, 0.85, 0.25, 1) both;
+}
+
+.onb-grab {
+  display: none;
+}
+
+.onb-step {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+  animation: onb-step-in 0.18s ease both;
+}
+
+/* Step 1 night pitch hero band (always --vega-night and --vega-ivory in both themes). */
+.onb-hero {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  height: 116px;
+  margin: -22px -26px 24px;
+  padding: 20px 26px 16px;
+  overflow: hidden;
+  background: var(--vega-night);
+  color: var(--vega-ivory);
+  flex-shrink: 0;
+}
+
+.onb-hero-top {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.onb-hero-brand {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--vega-ivory);
+  font-size: 12px;
+  font-weight: 550;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  opacity: 0.84;
+}
+
+.onb-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 14px;
+  flex-shrink: 0;
+}
+
+.onb-progress {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  max-width: 132px;
+}
+
+.onb-progress-bar {
+  flex: 1;
+  height: 3px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--border-strong);
+  opacity: 0.4;
+  cursor: pointer;
+  transition:
+    background-color 0.2s ease,
+    opacity 0.2s ease;
+}
+
+.onb-progress-bar[data-state="done"] {
+  background: var(--ink-strong);
+  opacity: 0.55;
+}
+
+.onb-progress-bar[data-state="current"] {
+  background: var(--ink-strong);
+  opacity: 1;
+}
+
+.onb-progress-bar.is-night {
+  background: rgb(244 241 234 / 0.26);
+  opacity: 1;
+}
+
+.onb-progress-bar.is-night[data-state="current"] {
+  background: var(--vega-ivory);
+}
+
+.onb-skip {
+  padding: 4px 2px;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  opacity: 0.78;
+  transition: opacity 0.15s ease, color 0.15s ease;
+}
+
+.onb-skip:hover {
+  opacity: 1;
+  color: var(--ink-strong);
+}
+
+.onb-skip.is-night {
+  color: var(--vega-ivory);
+}
+
+.onb-skip.is-night:hover {
+  color: var(--vega-ivory);
+}
+
+.onb-title {
+  margin: 0;
+  color: var(--ink-strong);
+  font-family: var(--account-serif);
+  font-size: 38px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  line-height: 1.02;
+  flex-shrink: 0;
+}
+
+/* Step 1 editorial pillars: three quiet rows separated by hairline dividers. */
+.onb-pillars {
+  list-style: none;
+  margin: 22px 0 0;
+  padding: 0;
+  display: grid;
+}
+
+.onb-pillar {
+  display: flex;
+  align-items: baseline;
+  gap: 16px;
+  padding: 14px 0;
+  border-top: 1px solid var(--border);
+}
+
+.onb-pillar:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.onb-pillar:last-child {
+  padding-bottom: 0;
+}
+
+.onb-pillar-num {
+  flex-shrink: 0;
+  width: 20px;
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.onb-pillar-copy strong {
+  display: block;
+  color: var(--ink-strong);
+  font-size: 14.5px;
+  font-weight: 550;
+  line-height: 1.3;
+}
+
+.onb-pillar-copy p {
+  margin: 3px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+/* Steps 2–4 controls: segmented pill + clean search pill. */
+.onb-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 16px;
+  flex-shrink: 0;
+}
+
+.onb-segment {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+}
+
+.onb-segment button {
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.onb-segment button:hover {
+  color: var(--ink-strong);
+}
+
+.onb-segment button[aria-pressed="true"],
+.onb-segment button[aria-pressed="true"]:hover {
+  background: var(--account-cta);
+  color: var(--account-cta-ink);
+}
+
+.onb-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 160px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  color: var(--muted);
+  transition: box-shadow 0.15s ease;
+}
+
+.onb-search-wide {
+  flex: none;
+  height: 38px;
+  margin-top: 16px;
+  padding: 0 14px;
+}
+
+.onb-search:focus-within {
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.onb-card .onb-search input[type="search"],
+.onb-card .onb-search input[type="search"]:is(:hover, :focus, :focus-visible) {
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--ink-strong);
+  font: inherit;
+  font-size: 13.5px;
+  outline: none;
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+.onb-card .onb-search input[type="search"]::placeholder {
+  color: var(--muted-light);
+}
+
+/* Selection grid */
+.onb-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 14px;
+  padding-right: 2px;
+  max-height: 268px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.onb-tile {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 9px 11px;
+  border: 0;
+  border-radius: 14px;
+  background: var(--surface-subtle);
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 0.14s ease,
+    box-shadow 0.14s ease,
+    transform 0.1s ease;
+}
+
+.onb-tile:hover {
+  background: var(--surface-hover);
+}
+
+.onb-tile:active {
+  transform: scale(0.98);
+}
+
+.onb-tile[aria-pressed="true"] {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+
+.onb-tile-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.onb-tile-text strong {
+  overflow: hidden;
+  color: var(--ink-strong);
+  font-size: 13px;
+  font-weight: 550;
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.onb-tile-text small {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.onb-check {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--vega-night);
+}
+
+html[data-theme="light"] .onb-check {
+  color: var(--on-accent);
+}
+
+.onb-empty {
+  grid-column: 1 / -1;
+  margin: 0;
+  padding: 28px 12px;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+}
+
+/* Error notice */
+.onb-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0 0;
+  color: var(--danger);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+/* Footer actions */
+.onb-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 20px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.onb-back {
+  height: 40px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  color: var(--ink-strong);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.onb-back:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.onb-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  height: 44px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--account-cta);
+  color: var(--account-cta-ink);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 0.15s ease, transform 0.12s ease;
+}
+
+.onb-cta:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.onb-cta:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.onb-cta[data-busy],
+.onb-cta:disabled,
+.onb-back:disabled,
+.onb-skip:disabled {
+  opacity: 0.55;
+  cursor: progress;
+}
+
+.onb-card button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@keyframes onb-veil-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes onb-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.965);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes onb-sheet-in {
+  from {
+    opacity: 0;
+    transform: translateY(32px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes onb-step-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Mobile (<= 640 px): sleek bottom sheet, safe-area inset respected, zero horizontal overflow. */
+@media (max-width: 640px) {
+  .onb-veil {
+    align-items: flex-end;
+    padding: 0;
+  }
+
+  .onb-card {
+    width: 100%;
+    max-width: none;
+    max-height: 90dvh;
+    padding: 18px 20px calc(22px + env(safe-area-inset-bottom, 0px));
+    border-radius: 26px 26px 0 0;
+    animation-name: onb-sheet-in;
+  }
+
+  .onb-grab {
+    display: block;
+    width: 36px;
+    height: 4px;
+    margin: 0 auto 14px;
+    border-radius: 999px;
+    background: var(--border-strong);
+    flex-shrink: 0;
+  }
+
+  .onb-hero {
+    height: 108px;
+    margin: -18px -20px 20px;
+    padding: 18px 20px 14px;
+  }
+
+  .onb-title {
+    font-size: 32px;
+  }
+
+  .onb-grid {
+    grid-template-columns: minmax(0, 1fr);
+    max-height: 42dvh;
+  }
+
+  .onb-card[data-step="1"] .onb-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .onb-card .onb-search input[type="search"],
+  .onb-card .onb-search input[type="search"]:is(:hover, :focus, :focus-visible) {
+    font-size: 16px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .onb-veil,
+  .onb-card,
+  .onb-step {
+    animation: none;
+  }
+  .onb-tile:active,
+  .onb-cta:active {
+    transform: none;
+  }
+}

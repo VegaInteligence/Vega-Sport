@@ -6,9 +6,10 @@
  * message, retry } }.
  */
 
-/** The five routes: path under /api/account → methods. "" is /api/account itself. */
+/** The six routes: path under /api/account → methods. "" is /api/account itself. */
 export const ACCOUNT_ROUTES = Object.freeze({
   session: ["POST"],
+  onboarding: ["POST"],
   preferences: ["GET", "PUT"],
   export: ["GET"],
   "": ["DELETE"],

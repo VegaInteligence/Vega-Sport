@@ -56,10 +56,10 @@ test("D2: a document that fails its checks is refused by the store too, nothing 
   assert.deepEqual(await rowsOf(db, "d2"), NONE);
 });
 
-test("D3, D4: a session creates the account once, at level 1, and moves last_seen_on at most once a day", { skip }, async () => {
-  assert.deepEqual(await ok({ command: "session", accountId: "d3" }), { created: true, level: 1 });
+test("D3, D4, D15: a session creates the account once, at level 1, not onboarded, and moves last_seen_on at most once a day", { skip }, async () => {
+  assert.deepEqual(await ok({ command: "session", accountId: "d3" }), { created: true, level: 1, isOnboarded: false });
   assert.equal(await one("SELECT last_seen_on = current_date FROM account.accounts WHERE account_id = 'd3'"), true);
-  assert.deepEqual(await ok({ command: "session", accountId: "d3" }), { created: false, level: 1 });
+  assert.deepEqual(await ok({ command: "session", accountId: "d3" }), { created: false, level: 1, isOnboarded: false });
   await db.query("UPDATE account.accounts SET last_seen_on = current_date - 3 WHERE account_id = 'd3'");
   const xmin = await one("SELECT xmin::text FROM account.accounts WHERE account_id = 'd3'");
   await ok({ command: "session", accountId: "d3" });
@@ -69,7 +69,31 @@ test("D3, D4: a session creates the account once, at level 1, and moves last_see
   await ok({ command: "session", accountId: "d3" });
   assert.equal(await one("SELECT xmin::text FROM account.accounts WHERE account_id = 'd3'"), moved); // no write the same day
   await db.query("SELECT account.record_subscription('sub_d3', 'd3', 2::smallint, 'active', now() + interval '10 days', false, now())");
-  assert.deepEqual(await ok({ command: "session", accountId: "d3" }), { created: false, level: 2 });
+  assert.deepEqual(await ok({ command: "session", accountId: "d3" }), { created: false, level: 2, isOnboarded: false });
+  // Backfilled existing account (founder from 003) reports isOnboarded: true.
+  const founder = await ok({ command: "session", accountId: "38d9b62e-78fb-4343-aad5-0cbe338c5dc7" });
+  assert.deepEqual(founder, { created: false, level: 4, isOnboarded: true });
+});
+
+test("D16: completeOnboarding marks is_onboarded once, works before session, is idempotent, refuses erased or extra fields", { skip }, async () => {
+  await refusal({ command: "completeOnboarding", accountId: "d16", extra: true }, "INVALID_COMMAND");
+  await refusal({ command: "completeOnboarding", accountId: "bad id" }, "INVALID_COMMAND");
+  // Existing account created via session starts false, then completes.
+  assert.deepEqual(await ok({ command: "session", accountId: "d16" }), { created: true, level: 1, isOnboarded: false });
+  const first = await ok({ command: "completeOnboarding", accountId: "d16" });
+  assert.equal(first.isOnboarded, true);
+  assert.ok(!Number.isNaN(Date.parse(first.onboardedAt)));
+  const xmin = await one("SELECT xmin::text FROM account.accounts WHERE account_id = 'd16'");
+  // Repeating completeOnboarding writes nothing and preserves onboardedAt.
+  const second = await ok({ command: "completeOnboarding", accountId: "d16" });
+  assert.deepEqual(second, first);
+  assert.equal(await one("SELECT xmin::text FROM account.accounts WHERE account_id = 'd16'"), xmin);
+  assert.deepEqual(await ok({ command: "session", accountId: "d16" }), { created: false, level: 1, isOnboarded: true });
+  // Called before any session: creates the row already onboarded.
+  const direct = await ok({ command: "completeOnboarding", accountId: "d16-direct" });
+  assert.equal(direct.isOnboarded, true);
+  assert.ok(!Number.isNaN(Date.parse(direct.onboardedAt)));
+  assert.deepEqual(await ok({ command: "session", accountId: "d16-direct" }), { created: false, level: 1, isOnboarded: true });
 });
 
 test("D5: reading preferences never saved, or of an unknown account, is null and creates nothing", { skip }, async () => {
@@ -135,7 +159,7 @@ test("S16, D10: an erased account is refused by every command but the erasure, w
   await ok({ command: "putPreferences", accountId: "d10", preferences: contract() });
   assert.deepEqual(await ok({ command: "erase", accountId: "d10" }), { erased: true });
   assert.deepEqual(await rowsOf(db, "d10"), { ...NONE, erasures: 1 });
-  for (const command of ["session", "getPreferences", "export"]) await refusal({ command, accountId: "d10" }, "ACCOUNT_ERASED");
+  for (const command of ["session", "completeOnboarding", "getPreferences", "export"]) await refusal({ command, accountId: "d10" }, "ACCOUNT_ERASED");
   await refusal({ command: "putPreferences", accountId: "d10", preferences: contract() }, "ACCOUNT_ERASED");
   assert.deepEqual(await ok({ command: "erase", accountId: "d10" }), { erased: false });
   assert.deepEqual(await rowsOf(db, "d10"), { ...NONE, erasures: 1 });
@@ -161,8 +185,14 @@ test("export: every row the base holds for the account, nothing of another (X1, 
   assert.deepEqual(Object.keys(out), ["account", "preferences", "stripe"]);
   assert.equal(out.account.accountId, "xe");
   assert.equal(out.account.level, 1);
+  assert.equal(out.account.isOnboarded, false);
+  assert.equal(out.account.onboardedAt, null);
   assert.match(out.account.lastSeenOn, /^\d{4}-\d{2}-\d{2}$/);
   assert.ok(!Number.isNaN(Date.parse(out.account.createdAt)));
+  await ok({ command: "completeOnboarding", accountId: "xe" });
+  const onboardedExport = await ok({ command: "export", accountId: "xe" });
+  assert.equal(onboardedExport.account.isOnboarded, true);
+  assert.ok(!Number.isNaN(Date.parse(onboardedExport.account.onboardedAt)));
   assert.deepEqual(out.preferences.contract, contract());
   assert.equal(out.preferences.revision, 1);
   assert.ok(!Number.isNaN(Date.parse(out.preferences.updatedAt)));
@@ -201,7 +231,7 @@ test("D12: a failing store is StoreUnavailable through either transport; a refus
     await assert.rejects(createStoreClient(lambdaInvoker({ functionName: "f", send })).call("session", { accountId: "d12" }), StoreUnavailable);
   const sent = [];
   const lambda = createStoreClient(lambdaInvoker({ functionName: "vega-v2-account-store", send: async (input) => { sent.push(input); return { StatusCode: 200, Payload: Buffer.from(JSON.stringify(await store.handle(JSON.parse(Buffer.from(input.Payload).toString())))) }; } }));
-  assert.deepEqual(await lambda.call("session", { accountId: "d12" }), { created: true, level: 1 });
+  assert.deepEqual(await lambda.call("session", { accountId: "d12" }), { created: true, level: 1, isOnboarded: false });
   assert.equal(sent[0].FunctionName, "vega-v2-account-store");
   assert.equal(sent[0].InvocationType, "RequestResponse");
   await assert.rejects(lambda.call("session", { accountId: "a b" }), (e) => e instanceof StoreRefusal && e.code === "INVALID_COMMAND");

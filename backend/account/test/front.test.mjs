@@ -64,6 +64,8 @@ test("H3: a known path with another method is 405 with Allow", async () => {
   const { handler, auth } = setup();
   for (const [method, path, allow] of [
     ["GET", "/account/session", "POST, OPTIONS"],
+    ["GET", "/account/onboarding", "POST, OPTIONS"],
+    ["PUT", "/account/onboarding", "POST, OPTIONS"],
     ["POST", "/account/preferences", "GET, PUT, OPTIONS"],
     ["HEAD", "/account/preferences", "GET, PUT, OPTIONS"],
     ["POST", "/account/export", "GET, OPTIONS"],
@@ -218,7 +220,7 @@ test("H9: CORS answers only the listed origins; another origin is refused before
 
 test("H10: a preflight from an allowed origin, without session, never reaches the store", async () => {
   const { handler, calls } = setup();
-  for (const path of ["/account/session", "/account/preferences", "/account/export", "/account"]) {
+  for (const path of ["/account/session", "/account/onboarding", "/account/preferences", "/account/export", "/account"]) {
     const out = plain(await handler(event("OPTIONS", path, { headers: { Origin: "http://localhost:3000", "Access-Control-Request-Method": "PUT", "Access-Control-Request-Headers": "x-vega-session, content-type" } })));
     assert.equal(out.statusCode, 204, path);
     assert.equal(out.body, "");
@@ -247,17 +249,36 @@ test("H11, H12: every answer is no-store, JSON and nosniff", async () => {
   }
 });
 
-test("session: the pass carries the account's level, signed for 600 s", async () => {
-  const { handler, auth, calls, keyring } = setup({ answer: () => ({ ok: true, value: { created: true, level: 2 } }) });
+test("session: the pass carries the account's level and onboarding flag, signed for 600 s", async () => {
+  const { handler, auth, calls, keyring } = setup({ answer: () => ({ ok: true, value: { created: true, level: 2, isOnboarded: false } }) });
   const out = plain(await handler(event("POST", "/account/session", { headers: auth({ sub: "acc-7" }) })));
   assert.equal(out.statusCode, 200);
   const body = json(out);
-  assert.deepEqual(Object.keys(body).sort(), ["accountId", "created", "level", "pass", "passExpiresAt"]);
+  assert.deepEqual(Object.keys(body).sort(), ["accountId", "created", "isOnboarded", "level", "pass", "passExpiresAt"]);
   assert.equal(body.accountId, "acc-7");
   assert.equal(body.level, 2);
+  assert.equal(body.isOnboarded, false);
   assert.equal(body.passExpiresAt, NOW + 600);
   assert.deepEqual(verifyPass(body.pass, keyring, NOW), { ok: true, accountId: "acc-7", level: 2, expiresAt: NOW + 600 });
   assert.deepEqual(calls, [{ command: "session", accountId: "acc-7" }]);
+});
+
+test("H18: POST /account/onboarding completes onboarding behind the session and CORS guards", async () => {
+  const { handler, auth, calls } = setup({
+    answer: () => ({ ok: true, value: { isOnboarded: true, onboardedAt: "2026-11-29T01:00:00.000Z" } }),
+  });
+  const unauth = plain(await handler(event("POST", "/account/onboarding", { headers: { Origin: SITE } })));
+  assert.equal(unauth.statusCode, 401);
+  assert.equal(json(unauth).error.code, "SESSION_REQUIRED");
+  const badOrigin = plain(await handler(event("POST", "/account/onboarding", { headers: { ...auth(), Origin: "https://evil.example" } })));
+  assert.equal(badOrigin.statusCode, 403);
+  const withQuery = plain(await handler(event("POST", "/account/onboarding", { headers: auth(), query: "x=1" })));
+  assert.equal(withQuery.statusCode, 400);
+  assert.equal(calls.length, 0);
+  const out = plain(await handler(event("POST", "/account/onboarding", { headers: auth({ sub: "acc-onb" }) })));
+  assert.equal(out.statusCode, 200);
+  assert.deepEqual(json(out), { isOnboarded: true, onboardedAt: "2026-11-29T01:00:00.000Z" });
+  assert.deepEqual(calls, [{ command: "completeOnboarding", accountId: "acc-onb" }]);
 });
 
 test("H13: a failing store is 503 STORE_UNAVAILABLE without detail; a code fault is 500", async () => {
@@ -325,7 +346,7 @@ test("H15: without its configuration the front answers 503 NOT_CONFIGURED to eve
 test("H16: an erased account gets 410 on every route but DELETE", async () => {
   const neon = { deleteUser: async () => ({ ok: true }) };
   const { handler, auth } = setup({ neon, answer: (c) => (c.command === "erase" ? { ok: true, value: { erased: false } } : { ok: false, code: "ACCOUNT_ERASED", message: "erased" }) });
-  for (const [method, path, body] of [["POST", "/account/session"], ["GET", "/account/preferences"], ["PUT", "/account/preferences", contract()], ["GET", "/account/export"]]) {
+  for (const [method, path, body] of [["POST", "/account/session"], ["POST", "/account/onboarding"], ["GET", "/account/preferences"], ["PUT", "/account/preferences", contract()], ["GET", "/account/export"]]) {
     const out = plain(await handler(event(method, path, { headers: { ...auth(), "Content-Type": "application/json" }, ...(body && { body: JSON.stringify(body) }) })));
     assert.equal(out.statusCode, 410, `${method} ${path}`);
     assert.equal(json(out).error.code, "ACCOUNT_ERASED");

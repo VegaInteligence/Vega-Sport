@@ -1,5 +1,26 @@
 # WORKLOG — reprise des 24 critères ouverts de l’audit Vega-Sport (19–20 novembre 2026)
 
+## Onboarding à la création de compte (`is_onboarded` AWS + popup sur Vue d'ensemble) — VI-178 / GH294 (29 novembre 2026, branche `feat/vi-178-account-onboarding`)
+
+- **Objectif et décisions validées** ([GitHub #294](https://github.com/VegaInteligence/Vega-Sport/issues/294), [Linear VI-178](https://linear.app/vegainteligence/issue/VI-178/onboarding-a-la-creation-de-compte-is-onboarded-aws-popup-vue)) :
+  - Tout nouveau compte créé (toute méthode d'authentification — e-mail/mot de passe, Google OAuth, futurs fournisseurs — et tout niveau de compte) démarre avec `is_onboarded = false` dans AWS RDS (`account.accounts`) et affiche une popup d'onboarding en contexte au-dessus de la Vue d'ensemble (`/`) dès la redirection après inscription.
+  - Les comptes existants en base sont rétroactivement passés à `is_onboarded = true` lors de la migration (`004_onboarding.sql`).
+  - Choix du pays exclu de l'onboarding (reste automatique, modifiable dans `/compte#parametres`).
+  - Design validé sur maquette interactive (`onboarding-in-context.html`, validation utilisateur « ok je valide ») : carte centrée `540 px` (rayon `24 px`, voile flouté) sur bureau, bottom sheet (`26 px`) sur mobile, 4 étapes (**Bienvenue.** avec bandeau terrain de nuit `AccountArt` et 3 lignes éditoriales → **Vos compétitions.** → **Vos équipes.** Clubs/Sélections → **Vos joueurs.**), 4 barres fines de progression, un seul lien `Passer`, thèmes sombre et clair.
+- **Backend & RDS AWS** (`backend/account/FAILURE_MODES.md` : `S20`, `D15`, `D16`, `H18`, `X1`) :
+  - Migration immuable `backend/account/sql/004_onboarding.sql` : ajout `is_onboarded boolean NOT NULL DEFAULT false` et `onboarded_at timestamptz NULL` sur `account.accounts`, backfill `UPDATE` des comptes existants à `true, now()`, contrainte `CHECK (is_onboarded = (onboarded_at IS NOT NULL))`.
+  - `backend/account/src/store.mjs` & `front.mjs` : `POST /account/session` renvoie `isOnboarded` sans ajouter d'écriture sur les appels répétés du même jour (`D4`) ; nouvelle commande/route `POST /account/onboarding` idempotente (crée la ligne si appelée avant `session`, refuse `410` sur compte supprimé, n'écrit pas si déjà `true`) ; `GET /account/export` inclut `isOnboarded` et `onboardedAt`.
+- **Frontend & proxy** (`docs/COMPTES_SITE.md` section 11 : `B1`–`B10`) :
+  - Relais `dashboard/frontend/src/server/account-proxy.js` (`onboarding: ["POST"]`), client `account-sync.js` (`completeOnboarding()`), état `account-state.js` (`isOnboarded` + `completeOnboarding({ savePreferences, contract })` qui flush le contrat avant `POST /api/account/onboarding`).
+  - Logique pure `account-onboarding.js`, porte paresseuse `AccountOnboarding.jsx` (`React.lazy` : 0 JS chargé si déconnecté ou déjà onboardé), dialogue `AccountOnboardingDialog.jsx` (images exclusivement via `<Media>`, manifeste + `/api/rankings/power` + `/api/nations` + recherche `/api/search`), feuille `onboarding.css` (`z-index: 1300`, reset haute spécificité de l'input recherche).
+  - `preferences.onboardingComplete` (sélecteur de compétitions de la Vue d'ensemble) reste strictement séparé de `account.accounts.is_onboarded` ; `Passer` ne le modifie pas.
+- **Tests (écrits avant le code) & preuves E2E** :
+  - PostgreSQL 18.3 : `backend/account` **113/113** (`S20`, `D15`, `D16`, `H18`, `X10`), `test_account_migrations.py` **11/11**, `test_account_capacity.py` + `test_account_deploy.py` **25/25**, `test_ci_zones.py` **23/23**, packaging Lambdas `account-front` & `account-store` OK.
+  - Site : `tests/account-*.test.mjs` + `user-preferences` + `media-initials` **99/99** (Node 26), suite complète **1 143/1 146** (3 échecs préexistants hors périmètre : chemins `Coding%20Project` macOS + `preference-render-matches` R3), `next build` prod OK (745 ms).
+  - Playwright Chromium E2E (`tests/e2e/accounts/onboarding.e2e.mjs`) : **10/10** (`OB1`–`OB10`, bureau sombre/clair + mobile `390×844` sans débordement, persistance RDS et préservation des favoris préexistants vérifiées, 7 captures inspectées).
+  - Non exécutés localement : déploiement AWS (`004_onboarding.sql` + Lambdas), flux OAuth Google en réel, et suites E2E historiques `accounts.e2e.mjs` / `competitions-follow.e2e.mjs` (adaptées pour fermer `.onb-skip`, mais nécessitant `VEGA_FX`).
+- **Prochaine action** : pousser la branche, ouvrir la PR (avec `Fixes #294`), puis déployer AWS (`deploy.sh`) dès feu vert de l'utilisateur.
+
 ## Lecture paginée de la fiche club — GH138 (28 novembre 2026)
 
 - [Vega-Sport #138](https://github.com/VegaInteligence/Vega-Sport/issues/138) et [VI-78](https://linear.app/vegainteligence/issue/VI-78) sont suivis sur la branche codex/vega-sport-138-club-read-20261128. Sol coordonne le travail et l'intégration.

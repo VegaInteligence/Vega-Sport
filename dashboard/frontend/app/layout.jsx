@@ -25,6 +25,7 @@ import "../src/team-pages.css";
 import "../src/skeletons.css";
 import "../src/calendar.css";
 import "../src/account.css";
+import "../src/onboarding.css";
 import "../src/legal.css";
 // Consent: the Vercel measurement waits for « Accepter » in Europe (src/services/consent.js).
 import Consent from "../src/components/Consent.jsx";
