@@ -24,7 +24,7 @@ import traceback
 import psycopg
 
 from . import calculator, media, models, planner, profiles, scope
-from .jobs import LeaseLost, ack, claim, fail
+from .jobs import LeaseLost, ack, claim, fail, release
 from .normalize import NormalizedFamily, NormalizationError, normalize_family
 from .pilot import DETAILS, safe_code
 from .pitchapi import DbPacer, PitchClient, PitchError
@@ -506,6 +506,20 @@ class Worker:
         except Exception as error:  # a bug must not crash-loop on the same job
             code = "WORKER_" + type(error).__name__.upper()[:50]
         self.results[(family, code)] += 1
+        if code == "STOPPED":
+            try:
+                release(self.conn, job["id"], job["lease_token"], now=self.clock())
+            except psycopg.Error:
+                pass
+            emit_metric(
+                f"job_{family}",
+                (time.monotonic() - started) * 1000,
+                outcome="stopped",
+                lane=job.get("lane"),
+                lag_seconds=lag_seconds,
+                jobs_done=0,
+            )
+            return False
         if code not in ("ok", "LEASE_LOST"):
             self.failed(job, code)
             print(f"family={family} job={job['id']} error={code}" + (f" reason={reason}" if reason else ""), flush=True)
@@ -801,7 +815,7 @@ class Worker:
         from . import award
 
         if self._award != now.date() and not stop():
-            ok, due = self._daily_step(("award due",), now, lambda: award.due(self.calc_conn), persist_success=True)
+            ok, due = self._daily_step(("award due",), now, lambda: award.due(self.calc_conn), persist_success=False)
             if ok:
                 self._award, self._award_due = now.date(), set(due)
         for season in sorted(self._award_due):
@@ -811,6 +825,8 @@ class Worker:
             if ok:
                 self._award_due.discard(season)
                 print(f"award race season={season} version={award.AWARD_VERSION} players={players}", flush=True)
+        if self._award == now.date() and not self._award_due:
+            self._persist_daily_step("award due", success_at=now)
         return seasons
 
     def mirror(self, limit=200):

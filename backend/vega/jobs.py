@@ -181,6 +181,15 @@ def ack(conn, job_id, token, *, now=None):
         raise LeaseLost("lease lost")
 
 
+def release(conn, job_id, token, *, now=None):
+    """Return a leased job to pending without recording a failure (clean shutdown cancellation)."""
+    instant = _aware(now) if now is not None else datetime.now(timezone.utc)
+    conn.execute(
+        "UPDATE ops.fetch_jobs SET state='pending',lease_token=NULL,lease_until=NULL,attempts=GREATEST(attempts-1,0),updated_at=%s WHERE id=%s AND state='leased' AND lease_token=%s",
+        (instant, job_id, token),
+    )
+
+
 def fail(
     conn,
     job_id,

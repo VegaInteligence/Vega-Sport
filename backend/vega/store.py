@@ -456,7 +456,9 @@ class Store:
             hit, aid = self._cache_get("assets", url)
             if not hit:
                 # Bloat-free upsert (#161): DO NOTHING avoids heap UPDATE + dead tuples on conflict.
-                aid = self.conn.execute(
+                # If a concurrent uncommitted insert wins the conflict, the CTE's earlier snapshot
+                # returns 0 rows; a fresh-statement SELECT immediately sees the committed row.
+                row_aid = self.conn.execute(
                     """WITH ins AS (
                          INSERT INTO core.assets(kind,source_url) VALUES(%s,%s)
                          ON CONFLICT(source_url) DO NOTHING RETURNING id
@@ -466,7 +468,13 @@ class Store:
                        SELECT id FROM core.assets WHERE source_url=%s
                        LIMIT 1""",
                     (asset_kind, url, url),
-                ).fetchone()[0]
+                ).fetchone()
+                if row_aid is None:
+                    row_aid = self.conn.execute(
+                        "SELECT id FROM core.assets WHERE source_url=%s",
+                        (url,),
+                    ).fetchone()
+                aid = row_aid[0]
                 self._cache_set("assets", url, aid)
             row[col] = aid
         try:

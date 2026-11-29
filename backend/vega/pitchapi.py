@@ -240,6 +240,7 @@ class PitchClient:
     def _request(self, request, timeout):
         headers = {k: v for k, v in request.header_items()}
         resp = None
+        fully_read = False
         try:
             resp = self._pool.request(
                 "GET",
@@ -252,11 +253,16 @@ class PitchClient:
             raw = resp.read(self._max_response_bytes + 1)
             if len(raw) > self._max_response_bytes:
                 raise PitchError("RESPONSE_TOO_LARGE")
+            fully_read = True
             return resp.status, resp.headers, raw
         except urllib3.exceptions.HTTPError as error:
             raise OSError(str(error)) from None
         finally:
             if resp is not None:
+                if not fully_read:
+                    resp.close()
+                    if getattr(resp, "_connection", None) is not None:
+                        resp._connection.close()
                 resp.release_conn()
 
     def fetch(self, endpoint, params=None):

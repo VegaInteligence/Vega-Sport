@@ -441,7 +441,27 @@ def _refresh_competition_season_locked(conn, cs, sid, *, players=None, teams=Non
     team_args = {"cs": cs, "sid": sid, "all": teams is None, "teams": sorted(teams or [])}
     if full or pairs:
         # The blanks that are zeros (068): the edition's matches first, the sums read them.
-        conn.execute("SELECT agg.refresh_match_zeros(%s)", (cs,))
+        # In incremental mode, if edition-wide metric support flipped and mutated any previously
+        # existing match_zeros row, expand PLAYER_SQL to all players in the edition (while still
+        # skipping STANDINGS_SQL).
+        prev_zeros = (
+            conn.execute(
+                "SELECT match_id, md5(z::text) FROM agg.match_zeros z WHERE z.competition_season_id = %s AND z.season_id = %s",
+                (cs, sid),
+            ).fetchall()
+            if (not full and pairs)
+            else None
+        )
+        zeros_changed = conn.execute("SELECT agg.refresh_match_zeros(%s)", (cs,)).fetchone()[0]
+        if prev_zeros and zeros_changed:
+            after_zeros = dict(
+                conn.execute(
+                    "SELECT match_id, md5(z::text) FROM agg.match_zeros z WHERE z.competition_season_id = %s AND z.season_id = %s",
+                    (cs, sid),
+                ).fetchall()
+            )
+            if any(after_zeros.get(mid) != h for mid, h in prev_zeros):
+                player_args["all"] = True
         conn.execute(PLAYER_SQL, player_args)
         conn.execute(PLAYER_STALE_SQL, player_args)
     if full or teams:

@@ -60,6 +60,7 @@ def json_getter(*, interval=0.5, retries=3, timeout=30, sleep=time.sleep, clock=
         current = url
         for _ in range(MAX_REDIRECTS + 1):
             resp = None
+            fully_read = False
             try:
                 resp = pool.request(
                     "GET", current, headers=hdrs, timeout=timeout, redirect=False, preload_content=False
@@ -75,11 +76,17 @@ def json_getter(*, interval=0.5, retries=3, timeout=30, sleep=time.sleep, clock=
                 if status >= 400:
                     raise HTTPError(current, status, "http error", resp.headers, None)
                 body = resp.read(max_bytes + 1)
+                if len(body) <= max_bytes:
+                    fully_read = True
                 return body
             except urllib3.exceptions.HTTPError:
                 raise OSError("urllib3 transport error") from None
             finally:
                 if resp is not None:
+                    if not fully_read:
+                        resp.close()
+                        if getattr(resp, "_connection", None) is not None:
+                            resp._connection.close()
                     resp.release_conn()
         raise SourceError("TOO_MANY_REDIRECTS")
 

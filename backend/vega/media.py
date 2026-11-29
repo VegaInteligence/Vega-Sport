@@ -98,6 +98,7 @@ def downloader(*, timeout=20, commons_interval=0.3):
         current = url
         for _ in range(6):
             resp = None
+            fully_read = False
             try:
                 resp = pool.request(
                     "GET",
@@ -124,6 +125,7 @@ def downloader(*, timeout=20, commons_interval=0.3):
                 body = resp.read(MAX_BYTES + 1)
                 if len(body) > MAX_BYTES:
                     raise MediaError("TOO_LARGE")
+                fully_read = True
                 return body
             except MediaError:
                 raise
@@ -131,6 +133,10 @@ def downloader(*, timeout=20, commons_interval=0.3):
                 raise MediaError("TRANSPORT_ERROR") from None
             finally:
                 if resp is not None:
+                    if not fully_read:
+                        resp.close()
+                        if getattr(resp, "_connection", None) is not None:
+                            resp._connection.close()
                     resp.release_conn()
         raise MediaError("REDIRECT_REFUSED")
 

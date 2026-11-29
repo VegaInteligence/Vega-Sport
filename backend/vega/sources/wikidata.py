@@ -23,6 +23,7 @@ import subprocess
 from . import SourceError, player_facts
 
 BATCH = 20
+BRIDGE_CHUNK = 5
 CLUB_PERIOD = timedelta(days=7)
 STADIUM_PERIOD = timedelta(days=30)
 PORTRAIT_PERIOD = timedelta(days=30)
@@ -32,9 +33,9 @@ QID = re.compile(r"^https?://www\.wikidata\.org/entity/(Q[1-9]\d{0,11})$")
 PARTIAL = re.compile(r"^\d{4}(-\d{2}(-\d{2})?)?$")
 
 
-def node_bridge(command, *args):
+def node_bridge(command, *args, timeout=120):
     try:
-        done = subprocess.run(["node", str(BRIDGE), command, *args], capture_output=True, text=True, timeout=120)
+        done = subprocess.run(["node", str(BRIDGE), command, *args], capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         print(f"bridge command={command} error=timeout", flush=True)
         raise SourceError("BRIDGE_TIMEOUT") from None
@@ -195,16 +196,22 @@ def _prepare_clubs(conn, now):
     items = []
     failed = 0
     if bridge is node_bridge:
-        payload = [
-            {"team": team, "name": name, "country": country, "uefa": uefa, "qid": qid}
-            for team, name, country, uefa, qid in rows
-        ]
-        answers = bridge("clubs", json.dumps(payload, ensure_ascii=False)) or []
-        for entry in answers:
-            if entry.get("error"):
-                failed += 1
-            else:
-                items.append((entry["team"], entry.get("club")))
+        for i in range(0, len(rows), BRIDGE_CHUNK):
+            chunk = rows[i : i + BRIDGE_CHUNK]
+            payload = [
+                {"team": team, "name": name, "country": country, "uefa": uefa, "qid": qid}
+                for team, name, country, uefa, qid in chunk
+            ]
+            try:
+                answers = bridge("clubs", json.dumps(payload, ensure_ascii=False)) or []
+            except SourceError:
+                failed += len(chunk)
+                continue
+            for entry in answers:
+                if entry.get("error"):
+                    failed += 1
+                else:
+                    items.append((entry["team"], entry.get("club")))
     else:
         for team, name, country, uefa, qid in rows:
             try:
@@ -243,8 +250,19 @@ def _prepare_stadiums(conn, now):
     if not rows:
         return []
     if bridge is node_bridge:
-        answers = bridge("stadiums", json.dumps([qid for _, qid in rows], ensure_ascii=False)) or []
-        return [(venue, stadium) for (venue, _), stadium in zip(rows, answers)]
+        items = []
+        failed = 0
+        for i in range(0, len(rows), BRIDGE_CHUNK):
+            chunk = rows[i : i + BRIDGE_CHUNK]
+            try:
+                answers = bridge("stadiums", json.dumps([qid for _, qid in chunk], ensure_ascii=False)) or []
+            except SourceError:
+                failed += len(chunk)
+                continue
+            items.extend((venue, stadium) for (venue, _), stadium in zip(chunk, answers))
+        if failed and failed == len(rows):
+            raise SourceError("BRIDGE_FAILED")
+        return items
     return [(venue, bridge("stadium", qid)) for venue, qid in rows]
 
 

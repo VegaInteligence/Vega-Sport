@@ -50,6 +50,8 @@ class Vague2WorkerOptimisationsTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        for schema in ("api", "ops", "agg", "core"):
+            cls.db.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
         cls.db.close()
 
     def _fresh_db(self):
@@ -892,6 +894,407 @@ class Vague2WorkerOptimisationsTest(unittest.TestCase):
             ingestor.player = orig_ing_player
         self.assertEqual(first, 1)
         self.assertEqual(second, 0, f"unchanged/cached player must trigger 0 DB lookups on poll 2, got {second}")
+
+    def test_VAGUE2_13_stopped_shutdown_releases_job_and_preserves_watch(self):
+        from vega import jobs, worker
+        from vega.normalize import NormalizedFamily
+        from vega.pitchapi import PitchError
+        from vega.store import Store
+
+        self._fresh_db()
+        now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+        store = Store(self.db)
+        with self.db.transaction():
+            comp = store.entity("competition", "l_stp1", {"name": "Stop League"})
+            cs, _ = store.edition(comp, "2026/2027")
+            store.entity("team", "t_stp1", {"name": "Stop A"})
+            store.entity("team", "t_stp2", {"name": "Stop B"})
+        mid = store.save_matches(
+            NormalizedFamily(
+                rows={
+                    "core.matches": [
+                        {
+                            "id": "m_stp001",
+                            "home_team_id": "t_stp1",
+                            "away_team_id": "t_stp2",
+                            "status": "in_play",
+                            "match_date": "2026-11-29",
+                            "kickoff_at": now - timedelta(hours=2),
+                        }
+                    ]
+                }
+            ),
+            cs,
+            family="calendar",
+        )[0]
+        self.x(
+            "INSERT INTO ops.match_watch(match_id, state, next_check_at) VALUES(%s, 'waiting_final', %s)",
+            (mid, now),
+        )
+        jid = jobs.enqueue(self.db, "score", "summary", entity_type="match", entity_id=mid, run_after=now)
+
+        class StoppingAPI:
+            def fetch(self, endpoint, params=None):
+                raise PitchError("STOPPED")
+
+        w = worker.Worker(store, StoppingAPI(), lanes=("score",), clock=lambda: now)
+        worked = w.step()
+        self.assertFalse(worked, "STOPPED cancellation must return False so the loop exits cleanly")
+        state, attempts, err, token = self.x(
+            "SELECT state::text, attempts, last_error_code, lease_token FROM ops.fetch_jobs WHERE id=%s",
+            (jid,),
+        ).fetchone()
+        self.assertEqual(state, "pending", "STOPPED job must return to pending, never failed")
+        self.assertEqual(attempts, 0, "STOPPED cancellation must not consume an attempt")
+        self.assertIsNone(err)
+        self.assertIsNone(token)
+        failures = self.x("SELECT count(*) FROM ops.parse_failures WHERE entity_id=%s", (mid,)).fetchone()[0]
+        self.assertEqual(failures, 0, "STOPPED cancellation must not record a parse failure")
+        watch_state = self.x("SELECT state::text FROM ops.match_watch WHERE match_id=%s", (mid,)).fetchone()[0]
+        self.assertEqual(watch_state, "waiting_final", "STOPPED cancellation must not stop the match watch")
+
+    def test_VAGUE2_14_concurrent_asset_insert_retries_lookup(self):
+        import threading
+        from vega.store import Store
+
+        self._fresh_db()
+        url = "https://cdn.pitchapi.dev/players/p_concurrent_race.webp"
+        c1 = psycopg.connect(DSN, autocommit=False)
+        c2 = psycopg.connect(DSN, autocommit=True)
+        outcome = {}
+        try:
+            aid1 = c1.execute(
+                "INSERT INTO core.assets(kind, source_url) VALUES('photo', %s) RETURNING id",
+                (url,),
+            ).fetchone()[0]
+
+            def run_other():
+                try:
+                    st2 = Store(c2)
+                    with c2.transaction():
+                        outcome["pid"] = st2.entity("player", "p_race1", {"name": "Race Player", "image_url": url})
+                except BaseException as exc:
+                    outcome["err"] = exc
+
+            t = threading.Thread(target=run_other)
+            t.start()
+            time.sleep(0.15)
+            c1.commit()
+            t.join(timeout=10)
+            self.assertFalse(t.is_alive(), "concurrent asset lookup thread hung")
+            self.assertNotIn("err", outcome, f"concurrent asset insert failed: {outcome.get('err')!r}")
+            aid2 = c2.execute("SELECT photo_asset_id FROM core.players WHERE id=%s", (outcome["pid"],)).fetchone()[0]
+            self.assertEqual(aid2, aid1)
+        finally:
+            c1.close()
+            c2.close()
+
+    def test_VAGUE2_15_award_watermark_deferred_until_due_years_complete(self):
+        from vega import award, worker
+        from vega.store import Store
+
+        self._fresh_db()
+        now = [datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)]
+        due_calls = []
+        reread_calls = []
+        done_years = set()
+        fail_2026 = [True]
+
+        orig_due = award.due
+        orig_reread = award.reread
+
+        def fake_due(conn):
+            due_calls.append(now[0])
+            return [y for y in (2025, 2026) if y not in done_years]
+
+        def fake_reread(conn, season):
+            reread_calls.append((season, now[0]))
+            if season == 2026 and fail_2026[0]:
+                fail_2026[0] = False
+                raise RuntimeError("transient award failure")
+            done_years.add(season)
+            return 10
+
+        award.due = fake_due
+        award.reread = fake_reread
+        try:
+            # Mark all other daily steps as already done today so only award runs.
+            for step in ("scope", "archive twins", "analyze", "fetch log purge", "archives", "probable lineups", "lineups"):
+                self.x(
+                    "INSERT INTO ops.daily_steps(step, last_success_on, last_success_at) VALUES(%s, %s, %s)",
+                    (step, now[0].date(), now[0]),
+                )
+            w1 = worker.Worker(Store(self.db), types.SimpleNamespace(), clock=lambda: now[0])
+            with contextlib.redirect_stdout(io.StringIO()):
+                w1.daily()
+            self.assertEqual(len(due_calls), 1)
+            self.assertEqual([s for s, _ in reread_calls], [2025, 2026])
+            # 2026 failed -> "award due" must NOT be marked succeeded yet in ops.daily_steps.
+            persisted = self.x(
+                "SELECT last_success_on FROM ops.daily_steps WHERE step='award due'"
+            ).fetchone()
+            self.assertTrue(
+                persisted is None or persisted[0] != now[0].date(),
+                "award due watermark must not be persisted while pending award years remain",
+            )
+            # Simulate ECS restart 5 minutes later: due() re-runs, 2026 still waits for persisted retry_at.
+            now[0] += timedelta(minutes=5)
+            w2 = worker.Worker(Store(self.db), types.SimpleNamespace(), clock=lambda: now[0])
+            with contextlib.redirect_stdout(io.StringIO()):
+                w2.daily()
+            self.assertEqual(len(due_calls), 2, "restarted worker must reconstruct pending award years")
+            self.assertEqual([s for s, _ in reread_calls], [2025, 2026], "2026 retry must still be held back")
+            # Advance past RETRY_DAILY_AFTER -> 2026 succeeds and NOW persists "award due".
+            now[0] += worker.RETRY_DAILY_AFTER + timedelta(minutes=1)
+            with contextlib.redirect_stdout(io.StringIO()):
+                w2.daily()
+            self.assertEqual([s for s, _ in reread_calls], [2025, 2026, 2026])
+            persisted2 = self.x(
+                "SELECT last_success_on FROM ops.daily_steps WHERE step='award due'"
+            ).fetchone()
+            self.assertIsNotNone(persisted2)
+            self.assertEqual(persisted2[0], now[0].date())
+            # Restart after completion: w3 skips award.due() for the rest of the day.
+            now[0] += timedelta(minutes=5)
+            w3 = worker.Worker(Store(self.db), types.SimpleNamespace(), clock=lambda: now[0])
+            with contextlib.redirect_stdout(io.StringIO()):
+                w3.daily()
+            self.assertEqual(len(due_calls), 2, "completed award day must be skipped after restart")
+        finally:
+            award.due = orig_due
+            award.reread = orig_reread
+
+    def test_VAGUE2_16_edition_wide_zero_support_expands_player_refresh(self):
+        from vega import calculator
+        from vega.normalize import EntityRef, NormalizedFamily
+        from vega.store import Store
+
+        self._fresh_db()
+        store = Store(self.db)
+        with self.db.transaction():
+            comp = store.entity("competition", "l_zr1", {"name": "Zero League"})
+            cs, _ = store.edition(comp, "2026/2027")
+            for k, n in (("t_z1", "Z1"), ("t_z2", "Z2"), ("t_z3", "Z3"), ("t_z4", "Z4")):
+                store.entity("team", k, {"name": n})
+            for k, n in (("p_z1", "PZ1"), ("p_z2", "PZ2"), ("p_z3", "PZ3"), ("p_z4", "PZ4")):
+                store.entity("player", k, {"name": n})
+        m1, m2 = store.save_matches(
+            NormalizedFamily(
+                rows={
+                    "core.matches": [
+                        {
+                            "id": "m_zr01",
+                            "home_team_id": "t_z1",
+                            "away_team_id": "t_z2",
+                            "home_score": 1,
+                            "away_score": 0,
+                            "status": "finished",
+                            "match_date": "2026-10-01",
+                        },
+                        {
+                            "id": "m_zr02",
+                            "home_team_id": "t_z3",
+                            "away_team_id": "t_z4",
+                            "home_score": 2,
+                            "away_score": 1,
+                            "status": "finished",
+                            "match_date": "2026-10-02",
+                        },
+                    ]
+                }
+            ),
+            cs,
+            family="summary",
+        )
+        # Match 1 player_stats without big_chances_created (edition support = false).
+        store.save_family(
+            m1,
+            "player_stats",
+            NormalizedFamily(
+                rows={
+                    "core.player_match_stats": [
+                        {"team_id": "t_z1", "player_id": "p_z1", "minutes_played": 90, "touches": 50, "goals": 1},
+                        {"team_id": "t_z2", "player_id": "p_z2", "minutes_played": 90, "touches": 40, "goals": 0},
+                    ]
+                },
+                references=[EntityRef("player", "p_z1", fields={"name": "PZ1"}), EntityRef("player", "p_z2", fields={"name": "PZ2"})],
+            ),
+        )
+        calculator.process_dirty(self.db)
+        p1_id = store.resolve("player", "p_z1")
+        bcc_before = self.x(
+            "SELECT big_chances_created_sum FROM agg.player_season_stats WHERE player_id=%s AND competition_season_id=%s",
+            (p1_id, cs),
+        ).fetchone()[0]
+        self.assertIsNone(bcc_before)
+
+        # Match 2 (disjoint teams!) introduces big_chances_created via save_family (edition_wide=False).
+        store.save_family(
+            m2,
+            "player_stats",
+            NormalizedFamily(
+                rows={
+                    "core.player_match_stats": [
+                        {
+                            "team_id": "t_z3",
+                            "player_id": "p_z3",
+                            "minutes_played": 90,
+                            "touches": 55,
+                            "goals": 2,
+                            "big_chances_created": 1,
+                        },
+                        {"team_id": "t_z4", "player_id": "p_z4", "minutes_played": 90, "touches": 45, "goals": 1},
+                    ]
+                },
+                references=[EntityRef("player", "p_z3", fields={"name": "PZ3"}), EntityRef("player", "p_z4", fields={"name": "PZ4"})],
+            ),
+        )
+        calculator.process_dirty(self.db)
+        bcc_after, bcc_n = self.x(
+            "SELECT big_chances_created_sum, big_chances_created_n FROM agg.player_season_stats WHERE player_id=%s AND competition_season_id=%s",
+            (p1_id, cs),
+        ).fetchone()
+        self.assertEqual(bcc_after, 0, "edition-wide zero support flip must refresh earlier matches' players")
+        self.assertEqual(bcc_n, 1)
+
+    def test_VAGUE2_17_wikidata_chunks_preserve_partial_progress_on_timeout(self):
+        import subprocess
+        from vega.sources import wikidata
+        from vega.store import Store
+
+        self._fresh_db()
+        now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+        store = Store(self.db)
+        team_ids = []
+        with self.db.transaction():
+            comp = store.entity("competition", "l_wc1", {"name": "Chunk League"})
+            cs, _ = store.edition(comp, "2026/2027")
+            self.x("UPDATE core.competition_seasons SET is_current=true WHERE id=%s", (cs,))
+            for i in range(7):
+                tid = store.entity("team", f"t_wc{i:03d}", {"name": f"Chunk FC {i}", "country_code": "FRA"})
+                self.x("INSERT INTO core.team_seasons(team_id, competition_season_id) VALUES(%s, %s)", (tid, cs))
+                team_ids.append(tid)
+
+        chunk_sizes = []
+        orig_run = wikidata.subprocess.run
+
+        def fake_subprocess_run(cmd, **kw):
+            payload = json.loads(cmd[3])
+            chunk_sizes.append(len(payload))
+            if len(chunk_sizes) == 2:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=kw.get("timeout", 120))
+            out = [{"team": item["team"], "club": None} for item in payload]
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(out), stderr="")
+
+        wikidata.subprocess.run = fake_subprocess_run
+        try:
+            self.assertIs(wikidata.bridge, wikidata.node_bridge)
+            prepared = wikidata.prepare(self.db, None, "clubs", now)
+            with contextlib.redirect_stdout(io.StringIO()):
+                wikidata.run(self.db, None, "clubs", now, prepared=prepared)
+        finally:
+            wikidata.subprocess.run = orig_run
+
+        self.assertEqual(chunk_sizes, [5, 2], f"expected chunked node_bridge calls [5, 2], got {chunk_sizes}")
+        fetched = self.x("SELECT count(*) FROM core.teams WHERE wikidata_fetched_at IS NOT NULL").fetchone()[0]
+        self.assertEqual(fetched, 5, "completed chunk 1 (5 clubs) must be persisted despite chunk 2 timeout")
+
+    def test_VAGUE2_18_keepalive_pool_closes_unread_redirect_and_error_bodies(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from urllib.parse import urlparse as real_urlparse, urlsplit as real_urlsplit
+        from vega import media
+        from vega.sources import http as src_http
+
+        flaky_hits = [0]
+
+        class KeepAliveHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                return
+
+            def do_GET(self):
+                if self.path == "/redir":
+                    body = b"R" * 256
+                    self.send_response(302)
+                    self.send_header("Location", "/img")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    time.sleep(0.03)
+                    try:
+                        self.wfile.write(body)
+                    except OSError:
+                        pass
+                elif self.path == "/img":
+                    body = b"OKAY"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/flaky":
+                    flaky_hits[0] += 1
+                    if flaky_hits[0] == 1:
+                        body = b"E" * 256
+                        self.send_response(500)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.send_header("Connection", "keep-alive")
+                        self.end_headers()
+                        time.sleep(0.03)
+                        try:
+                            self.wfile.write(body)
+                        except OSError:
+                            pass
+                    else:
+                        body = b'{"ok":true}'
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.send_header("Connection", "keep-alive")
+                        self.end_headers()
+                        self.wfile.write(body)
+                elif self.path == "/big":
+                    body = b"B" * 4096
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(body)
+                    except OSError:
+                        pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        orig_allowed = media.allowed
+        orig_urlsplit = media.urlsplit
+        orig_urlparse = src_http.urlparse
+        try:
+            # Force scheme check to accept our local HTTP/1.1 keep-alive test server without altering pool URLs.
+            media.allowed = lambda u: True
+            media.urlsplit = lambda u: real_urlsplit(u)._replace(scheme="https")
+            src_http.urlparse = lambda u: real_urlparse(u)._replace(scheme="https")
+
+            dl = media.downloader(timeout=5)
+            # Single connection per host guarantees any unclosed response corrupts the very next request.
+            dl.pool.connection_pool_kw["maxsize"] = 1
+            self.assertEqual(dl(f"http://127.0.0.1:{port}/redir"), b"OKAY")
+
+            getter = src_http.json_getter(interval=0, retries=1, timeout=5, sleep=lambda _: None)
+            getter.pool.connection_pool_kw["maxsize"] = 1
+            self.assertEqual(getter(f"http://127.0.0.1:{port}/flaky"), {"ok": True})
+            with self.assertRaises(src_http.SourceError):
+                getter(f"http://127.0.0.1:{port}/big", as_bytes=True, max_bytes=128)
+            self.assertEqual(getter(f"http://127.0.0.1:{port}/img", as_bytes=True), b"OKAY")
+        finally:
+            media.allowed = orig_allowed
+            media.urlsplit = orig_urlsplit
+            src_http.urlparse = orig_urlparse
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":
