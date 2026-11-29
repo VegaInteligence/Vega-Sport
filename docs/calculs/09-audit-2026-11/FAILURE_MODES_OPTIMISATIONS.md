@@ -1767,5 +1767,6 @@ Approved visual mockup: `lot1c-ssr-seo-mockup.html` (explicit user validation «
 | LOT1C-8 | #130 (Codex P2) | Match `timeUtc` is already an ISO-8601 datetime (`2026-11-28T19:45:00Z`) | `entityJsonLd("match", ...).startDate` uses `seo.time` directly without double-prefixing `seo.date + "T"` |
 | LOT1C-9 | #128 (Codex P2) | Live API advertises `capabilities.resolvedMedia: false` | `optimisticQuery` omits `media=1`, so `exactQuery === optimisticQuery` succeeds in 1 RTT (1 `/api/read/{kind}` call, never discarding the optimistic read) |
 | LOT1C-10 | #128/#130 (Codex P2) | Player has both computed season z-score `grade` (`gradeZ: 0` → `50`) and `power.score` (`90`) | `entityReady.seo.grade` stays strictly `50` (minutes-weighted season note), while `entityReady.seo.powerScore` carries `90` separately |
+| LOT1C-11 | #128/#130 (Codex P2) | Unfinished (`in_play`) scored match or unknown-status appearance in player summary; finished fixture without detailed `matches` record or `in_play` match in club summary | `summarizePlayer` uses `finishedAppearances(payload, apps)` so only explicitly `finished` matches count toward season totals/grade; `summarizeClub` merges `payload.fixtures` and `payload.matches` by `id` and filters strictly to `status === "finished"` |
 
 

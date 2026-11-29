@@ -522,3 +522,70 @@ test("LOT1C-10: player season grade stays separate from power ranking score", as
   assert.equal(boot.entityReady.seo.grade, 50, "season grade from gradeZ=0 must be 50, not overwritten by power.score=90");
   assert.equal(boot.entityReady.seo.powerScore, 90, "powerScore must expose power.score separately");
 });
+
+test("LOT1C-11: season summaries count strictly finished matches and include finished fixtures without detail records", async () => {
+  const { prepareEntityBootstrap } = await import("../dashboard/frontend/src/server/entity-bootstrap.js");
+  const prodManifest = { ...MANIFEST, capabilities: { ...MANIFEST.capabilities, resolvedMedia: false } };
+
+  // Player: 1 finished (1 goal, gradeZ 0), 1 in_play with live score (2 goals, gradeZ 4), 1 missing match record (3 goals)
+  const playerFetch = async (url) => {
+    if (url.startsWith("/api/dashboard/manifest")) return prodManifest;
+    if (url.startsWith("/api/read/player?")) {
+      return {
+        meta: { generation: "77" },
+        pagination: { page: 1, pages: 1, total: 3 },
+        data: {
+          competitions: [{ id: "l_3FJFUl", name: "Ligue 1", country: "FRA" }],
+          fixtures: [
+            { id: "m_fin", status: "finished", date: "2026-10-01", home: { id: "t1", name: "PSG", score: 2 }, away: { id: "t2", name: "OL", score: 0 } },
+            { id: "m_live", status: "in_play", date: "2026-11-29", home: { id: "t1", name: "PSG", score: 2 }, away: { id: "t3", name: "OM", score: 1 } },
+          ],
+          matches: [
+            { id: "m_fin", status: "finished", date: "2026-10-01", home: { id: "t1", name: "PSG", score: 2 }, away: { id: "t2", name: "OL", score: 0 } },
+            { id: "m_live", status: "in_play", date: "2026-11-29", home: { id: "t1", name: "PSG", score: 2 }, away: { id: "t3", name: "OM", score: 1 } },
+          ],
+          appearances: [
+            { id: "m_fin:p_2e0FPo", playerId: "p_2e0FPo", name: "Strict Player", matchId: "m_fin", teamId: "t1", team: "PSG", minutes: 90, goals: 1, assists: 0, gradeZ: 0 },
+            { id: "m_live:p_2e0FPo", playerId: "p_2e0FPo", name: "Strict Player", matchId: "m_live", teamId: "t1", team: "PSG", minutes: 60, goals: 2, assists: 1, gradeZ: 4 },
+            { id: "m_unknown:p_2e0FPo", playerId: "p_2e0FPo", name: "Strict Player", matchId: "m_unknown", teamId: "t1", team: "PSG", minutes: 90, goals: 3, assists: 0, gradeZ: 4 },
+          ],
+        },
+      };
+    }
+    return null;
+  };
+  const pBoot = await prepareEntityBootstrap("player", new URLSearchParams("id=p_2e0FPo"), playerFetch, Date.parse("2026-11-29T12:00:00Z"));
+  assert.equal(pBoot.entityReady.seo.matches, 1, "must count only explicitly finished matches");
+  assert.equal(pBoot.entityReady.seo.goals, 1, "must exclude in_play and unknown-status goals");
+  assert.equal(pBoot.entityReady.seo.grade, 50, "must compute grade strictly from finished appearances");
+
+  // Club: 1 finished fixture NOT in matches (3-0), 1 in_play match in matches (1-0)
+  const clubFetch = async (url) => {
+    if (url.startsWith("/api/dashboard/manifest")) return prodManifest;
+    if (url.startsWith("/api/read/club?")) {
+      return {
+        meta: { generation: "77" },
+        pagination: { page: 1, pages: 1, total: 2 },
+        data: {
+          competitions: [{ id: "l_3FJFUl", name: "Ligue 1", country: "FRA" }],
+          teams: [{ id: "t_0tnX1I", name: "Paris SG", country: "FRA" }],
+          fixtures: [
+            { id: "m_fix_only", status: "finished", date: "2026-10-01", league: "Ligue 1", home: { id: "t_0tnX1I", name: "Paris SG", score: 3 }, away: { id: "t2", name: "OL", score: 0 } },
+            { id: "m_live", status: "in_play", date: "2026-11-29", league: "Ligue 1", home: { id: "t_0tnX1I", name: "Paris SG", score: 1 }, away: { id: "t3", name: "OM", score: 0 } },
+          ],
+          matches: [
+            { id: "m_live", status: "in_play", date: "2026-11-29", league: "Ligue 1", home: { id: "t_0tnX1I", name: "Paris SG", score: 1, xg: 0.9 }, away: { id: "t3", name: "OM", score: 0, xg: 0.2 } },
+          ],
+          appearances: [],
+        },
+      };
+    }
+    return null;
+  };
+  const cBoot = await prepareEntityBootstrap("club", new URLSearchParams("id=t_0tnX1I"), clubFetch, Date.parse("2026-11-29T12:00:00Z"));
+  assert.equal(cBoot.entityReady.seo.played, 1, "must count finished fixture absent from matches and exclude in_play");
+  assert.equal(cBoot.entityReady.seo.wins, 1);
+  assert.equal(cBoot.entityReady.seo.points, 3);
+  assert.equal(cBoot.entityReady.seo.goalsFor, 3);
+  assert.equal(cBoot.entityReady.seo.goalsAgainst, 0);
+});

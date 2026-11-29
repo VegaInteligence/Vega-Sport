@@ -6,6 +6,7 @@ import {
 } from "../services/compact-reads.js";
 import { actorReadKey, actorReadParams } from "../services/actor-reads.js";
 import { matchResourceKey } from "../services/match-resources.js";
+import { finishedAppearances } from "../services/season-player.js";
 import { API_ORIGIN } from "../api-origin.js";
 import { edgeKeyHeaders } from "./api-edge-key.js";
 import { currentSeason, gradeOf } from "./report-data.js";
@@ -61,10 +62,8 @@ function summarizePlayer(id, season, data, profile, power, { partial = false } =
   const apps = (payload.appearances || []).filter(
     (a) => a.playerId === id && (a.minutes ?? 0) > 0,
   );
-  const finished = apps.filter((a) => {
-    const m = matches.get(a.matchId);
-    return !m || m.status === "finished" || m.home?.score != null;
-  });
+  // Strict finished-only parity with PlayerSeasonProfile (`finishedAppearances`).
+  const finished = finishedAppearances(payload, apps);
   const graded = finished.filter((a) => num(a.gradeZ) != null && (a.minutes ?? 0) >= 20);
   const gradedMins = sum(graded, "minutes");
   const grade = partial
@@ -88,7 +87,6 @@ function summarizePlayer(id, season, data, profile, power, { partial = false } =
   const p = power?.player || null;
   const name = person.name || last?.name || null;
   if (!name) return null;
-  const statRows = finished.length ? finished : apps;
   return {
     name,
     club: last?.team || null,
@@ -97,35 +95,92 @@ function summarizePlayer(id, season, data, profile, power, { partial = false } =
     country: person.country_code || null,
     imageUrl: person.image_url || last?.imageUrl || null,
     season,
-    matches: partial ? null : finished.length || apps.length,
-    minutes: partial ? null : Math.round(sum(statRows, "minutes")),
-    goals: partial ? null : Math.round(sum(statRows, "goals")),
-    assists: partial ? null : Math.round(sum(statRows, "assists")),
-    xg: partial ? null : round1(sum(statRows, "xg")),
-    xa: partial ? null : round1(sum(statRows, "xa")),
+    matches: partial ? null : finished.length,
+    minutes: partial ? null : Math.round(sum(finished, "minutes")),
+    goals: partial ? null : Math.round(sum(finished, "goals")),
+    assists: partial ? null : Math.round(sum(finished, "assists")),
+    xg: partial ? null : round1(sum(finished, "xg")),
+    xa: partial ? null : round1(sum(finished, "xa")),
     grade,
     powerScore: num(p?.score) != null ? round1(p.score) : null,
     powerRank: p?.rank ?? null,
   };
 }
 
+function normalizeClubGame(record) {
+  if (!record || record.id == null) return null;
+  const home = record.home || record.home_team || {};
+  const away = record.away || record.away_team || {};
+  return {
+    id: record.id,
+    status: typeof record.status === "string" ? record.status : null,
+    league: typeof record.league === "string" ? record.league : record.league?.name || record.league_name || null,
+    home: {
+      id: home.id ?? null,
+      name: home.name ?? null,
+      imageUrl: home.imageUrl || home.image_url || null,
+      score: num(home.score ?? record.score_home),
+      xg: num(home.xg ?? record.xg_home),
+    },
+    away: {
+      id: away.id ?? null,
+      name: away.name ?? null,
+      imageUrl: away.imageUrl || away.image_url || null,
+      score: num(away.score ?? record.score_away),
+      xg: num(away.xg ?? record.xg_away),
+    },
+  };
+}
+
 function summarizeClub(id, season, data, powerList, { partial = false } = {}) {
   const payload = data || {};
   const team = (payload.teams || []).find((t) => t.id === id) || null;
-  const matches = (payload.matches || []).filter(
-    (m) =>
-      (m.home?.id === id || m.away?.id === id) &&
-      (m.status === "finished" || (num(m.home?.score) != null && num(m.away?.score) != null)),
+  // Merge finished fixtures (including those without detail_collected) and detailed matches by id.
+  const gamesById = new Map();
+  for (const raw of payload.fixtures || []) {
+    const g = normalizeClubGame(raw);
+    if (g) gamesById.set(g.id, g);
+  }
+  for (const raw of payload.matches || []) {
+    const g = normalizeClubGame(raw);
+    if (!g) continue;
+    const prev = gamesById.get(g.id);
+    gamesById.set(g.id, prev ? {
+      id: g.id,
+      status: g.status || prev.status,
+      league: g.league || prev.league,
+      home: {
+        id: g.home.id ?? prev.home.id,
+        name: g.home.name ?? prev.home.name,
+        imageUrl: g.home.imageUrl || prev.home.imageUrl,
+        score: g.home.score ?? prev.home.score,
+        xg: g.home.xg ?? prev.home.xg,
+      },
+      away: {
+        id: g.away.id ?? prev.away.id,
+        name: g.away.name ?? prev.away.name,
+        imageUrl: g.away.imageUrl || prev.away.imageUrl,
+        score: g.away.score ?? prev.away.score,
+        xg: g.away.xg ?? prev.away.xg,
+      },
+    } : g);
+  }
+  const allClubGames = [...gamesById.values()].filter(
+    (m) => m.home.id === id || m.away.id === id,
   );
+  const finishedGames = allClubGames.filter((m) => m.status === "finished");
   let wins = 0, draws = 0, losses = 0, goalsFor = 0, goalsAgainst = 0, xgFor = 0, xgAgainst = 0, xgMatches = 0;
   let fallbackName = null, fallbackImage = null, league = null;
-  for (const m of matches) {
-    const isHome = m.home?.id === id;
+  for (const m of allClubGames) {
+    const own = m.home.id === id ? m.home : m.away;
+    if (!fallbackName && own.name) fallbackName = own.name;
+    if (!fallbackImage && own.imageUrl) fallbackImage = own.imageUrl;
+  }
+  for (const m of finishedGames) {
+    const isHome = m.home.id === id;
     const own = isHome ? m.home : m.away;
     const opp = isHome ? m.away : m.home;
-    if (!fallbackName && own?.name) fallbackName = own.name;
-    if (!fallbackImage && own?.imageUrl) fallbackImage = own.imageUrl;
-    const sf = num(own?.score), sa = num(opp?.score);
+    const sf = own.score, sa = opp.score;
     if (sf != null && sa != null) {
       goalsFor += sf;
       goalsAgainst += sa;
@@ -133,7 +188,7 @@ function summarizeClub(id, season, data, powerList, { partial = false } = {}) {
       else if (sf === sa) draws += 1;
       else losses += 1;
     }
-    if (num(own?.xg) != null && num(opp?.xg) != null) {
+    if (own.xg != null && opp.xg != null) {
       xgFor += own.xg;
       xgAgainst += opp.xg;
       xgMatches += 1;
@@ -141,7 +196,7 @@ function summarizeClub(id, season, data, powerList, { partial = false } = {}) {
   }
   const comps = payload.competitions || [];
   const domestic = comps.find((c) => !["INT", "INT-2", "UEFA", "FIFA", "WORLD"].includes(c.country));
-  league = domestic?.name || comps[0]?.name || matches[0]?.league || null;
+  league = domestic?.name || comps[0]?.name || allClubGames[0]?.league || null;
   const name = team?.name || fallbackName;
   if (!name) return null;
   const rankRows = powerList?.rows || powerList?.rankings || powerList?.clubs || [];

@@ -35,7 +35,8 @@ node --test tests/*.test.mjs
   - `LOT1C-8` (P2, `seo.js`) : `SportsEvent.startDate` utilise `timeUtc` ISO directement sans double préfixe de date.
   - `LOT1C-9` (P2, `entity-bootstrap.js`) : omission de `media=1` dans la requête optimiste pour réutiliser le 1-RTT en production (`resolvedMedia: false`, 1 seul appel `/api/read/{kind}`).
   - `LOT1C-10` (P2, `entity-bootstrap.js` + `og-cards.jsx`) : séparation stricte de la `Note Vega` saisonnière (`grade` pondéré aux minutes) et de l'`Indice Vega` (`powerScore`).
-- Suite site complète (`node --test tests/*.test.mjs`, incluant inventaire sécurité `tests/api-edge-key.test.mjs`) : **1 167/1 167 PASS** (0 échec, 9,07 s)
+  - `LOT1C-11` (2 P2, `entity-bootstrap.js`) : parité stricte `finishedAppearances()` (exclusion des matchs `in_play` ou sans statut `finished` connu) et fusion `fixtures` + `matches` par `id` dans `summarizeClub()` pour inclure les rencontres terminées sans statistiques détaillées.
+- Suite site complète (`node --test tests/*.test.mjs`, incluant inventaire sécurité `tests/api-edge-key.test.mjs`) : **1 168/1 168 PASS**
 - Build Next.js production (`bun run build`) : **PASS** (3,0 s, 22/22 pages statiques, routes `/robots.txt`, `/sitemap.xml` `Revalidate: 1h`, `/api/og`, `/joueurs`, `/clubs`, `/matchs`)
 
 ### 2. Rendu SSR brut (HTML 1er octet, 1-RTT parallèle + Next Data Cache)
