@@ -874,6 +874,103 @@ class PannaTest(unittest.TestCase):
         self.assertEqual(self.upstream.downloads(), [])  # the plan's verified files in the scratch
         self.assertEqual(self.count("SELECT count(*) FROM panna_data.opta_events"), 20)
 
+    # --- GH278.C-a to d: Codex PR #281 review fixes (GH #296 / VI-179, written before the fixes) ---------------------
+    def test_GH278_C_a_removed_fixtures_are_excluded_from_persisted_index(self):
+        # Load full G1 fixtures: f-l1-1 is eligible, f-l1-d00 is deferred (40 deferred total in G1).
+        self.run_load("opta_fixtures.parquet")
+        self.assertIn("f-l1-1", dict(self.admin.execute("SELECT key, outcome FROM panna.scope WHERE dataset = 'opta_fixtures'").fetchall()))
+        self.assertEqual(self.last(self.cli("status"))["scope"]["opta_fixtures"]["deferred"], 40)
+        # Load a second full fixtures generation with f-l1-1 and f-l1-d00 removed.
+        release = release_g1()
+        reduced = [r for r in fixtures_g1() if r["match_id"] not in ("f-l1-1", "f-l1-d00")]
+        release["opta_fixtures.parquet"] = h.parquet_bytes(reduced, h.FIXTURE_SCHEMA)
+        self.upstream.serve(RELEASE, release)
+        done = self.run_load("opta_fixtures.parquet")
+        self.assertEqual(self.last(done)["status"], "complete")
+        # status excludes removed keys from scope counts and deferred counts.
+        status = self.last(self.cli("status"))
+        self.assertEqual(status["scope"]["opta_fixtures"]["deferred"], 39)
+        # Events-only prep and run must classify events of removed f-l1-1 as eligible_orphan, not eligible.
+        plan = Path(self.tmp.name) / "events-after-removal.json"
+        prep = self.cli("prep", "--as-of", AS_OF, "--release", RELEASE, "--asset", "events_Ligue_1.parquet", "--plan-out", str(plan))
+        prep_obj = next(line for line in self.lines(prep) if line.get("event") == "object")
+        self.assertGreater(prep_obj["outcomes"].get("eligible_orphan", 0), 0, prep_obj)
+        ev = self.run_load("events_Ligue_1.parquet")
+        self.assertEqual(self.last(ev)["status"], "complete")
+        ev_load = next(line for line in self.lines(ev) if line.get("event") == "load")
+        self.assertGreater(ev_load["outcomes"].get("eligible_orphan", 0), 0, ev_load)
+        # Scoped load must never mark unrelated keys removed.
+        scoped_plan = self.scoped_plan(reduced, h.FIXTURE_SCHEMA, "f-l1-2")
+        self.assertEqual(self.last(self.cli("run", "--plan", scoped_plan))["status"], "complete")
+        self.assertEqual(self.last(self.cli("status"))["scope"]["opta_fixtures"]["deferred"], 39)
+        # Reappearing fixture restores its active scope decision.
+        self.upstream.serve(RELEASE, release_g1())
+        restored = self.run_load("opta_fixtures.parquet")
+        self.assertEqual(self.last(restored)["status"], "complete")
+        self.assertEqual(self.last(self.cli("status"))["scope"]["opta_fixtures"]["deferred"], 40)
+
+    def test_GH278_C_b_fixtures_churn_guard_blocks_dependent_events_in_same_run(self):
+        self.run_load("opta_fixtures.parquet")
+        before_events = self.count("SELECT count(*) FROM panna_data.opta_events")
+        # Modify most eligible fixture rows so opta_fixtures trips CHURN_GUARD.
+        mutated = [dict(r, home_score="9" if r["home_score"] == "2" else "8") for r in fixtures_g1()]
+        release = release_g1()
+        release["opta_fixtures.parquet"] = h.parquet_bytes(mutated, h.FIXTURE_SCHEMA)
+        self.upstream.serve(RELEASE, release)
+        done = self.run_load("opta_fixtures.parquet", "events_World_Cup.parquet",
+                             extra=("--churn-limit", "0.2", "--churn-min-segments", "2"), expect=1)
+        lines = self.lines(done)
+        self.assertTrue(any(line.get("event") == "refused" and line.get("reason") == "CHURN_GUARD" for line in lines), lines)
+        self.assertTrue(any(line.get("event") == "error" and line.get("code") == "DEPENDENCY_MISSING"
+                            and line.get("name") == "events_World_Cup.parquet" for line in lines), lines)
+        self.assertEqual(self.last(done)["status"], "failed")
+        self.assertEqual(self.count("SELECT count(*) FROM panna_data.opta_events"), before_events)
+
+    def test_GH278_C_c_prepared_plan_preserves_scratch_ownership_and_evicts_downloads(self):
+        # 1. Remote release prepared into scratch -> run --plan evicts downloaded scratch files.
+        plan = Path(self.tmp.name) / "remote-plan.json"
+        self.cli("prep", "--as-of", AS_OF, "--release", RELEASE, "--asset", "opta_fixtures.parquet",
+                 "--asset", "events_World_Cup.parquet", "--plan-out", str(plan))
+        body = json.loads(plan.read_text())
+        self.assertTrue(all(a.get("owned") is True for a in body["assets"]), body["assets"])
+        self.assertEqual(len(list(self.scratch.glob("*.parquet"))), 2)
+        done = self.cli("run", "--plan", str(plan))
+        self.assertEqual(self.last(done)["status"], "complete")
+        self.assertEqual(list(self.scratch.glob("*.parquet")), [], "scratch files from prep must be evicted after run --plan")
+        # 2. Frozen manifest with local paths -> prep does not mark owned, run --plan never deletes them.
+        blobs = Path(self.tmp.name) / "local-blobs"
+        blobs.mkdir(exist_ok=True)
+        local_file = blobs / "fixtures.parquet"
+        raw = release_g1()["opta_fixtures.parquet"]
+        local_file.write_bytes(raw)
+        manifest = Path(self.tmp.name) / "local-manifest.json"
+        manifest.write_text(json.dumps({"assets": [{
+            "origin": "github", "container": RELEASE, "name": "opta_fixtures.parquet",
+            "sha256": h.sha256(raw), "bytes": len(raw), "path": str(local_file),
+        }]}))
+        local_plan = Path(self.tmp.name) / "local-plan.json"
+        self.cli("prep", "--as-of", AS_OF, "--manifest", str(manifest), "--plan-out", str(local_plan))
+        local_body = json.loads(local_plan.read_text())
+        self.assertFalse(local_body["assets"][0].get("owned"), local_body["assets"])
+        self.assertEqual(self.last(self.cli("run", "--plan", str(local_plan)))["status"], "complete")
+        self.assertTrue(local_file.exists(), "manifest local file must never be removed")
+
+    def test_GH278_C_d_retry_checks_staleness_under_loader_lock(self):
+        self.run_load("opta_fixtures.parquet")
+        self.run_load("events_Ligue_1.parquet", extra=("--chunk-rows", "10", "--max-seconds", "0"), expect=3)
+        self.run_load("events_Ligue_1.parquet")
+        # Hold the loader advisory lock: retry must acquire the lock BEFORE checking staleness -> exit 4 ALREADY_RUNNING,
+        # not exit 2 RETRY_STALE from an unlocked pre-check.
+        holder = psycopg.connect(panna_dsn(), autocommit=True)
+        self.addCleanup(holder.close)
+        self.assertTrue(holder.execute("SELECT pg_try_advisory_lock(hashtext('vega-panna-loader'))").fetchone()[0])
+        locked = self.cli("retry", expect=4)
+        self.assertEqual(self.last(locked)["status"], "already_running")
+        holder.close()
+        # Once unlocked, retry acquires the lock and refuses the stale run.
+        refused = self.cli("retry", expect=2)
+        self.assertEqual(self.last(refused)["reason"], "RETRY_STALE")
+
     # --- GH278-ai to al: privileges, output, verify, rollback -------------------------------------------------------------
     def test_GH278_ai_the_login_cannot_delete_alter_or_read_the_football_schemas(self):
         self.run_load("opta_fixtures.parquet")

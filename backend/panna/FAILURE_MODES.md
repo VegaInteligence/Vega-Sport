@@ -410,3 +410,15 @@ changed base segments (the coordinator's keywise comparison) and the 5,547 exten
 their entries. `verify` finds no mismatch. The 27 Nov object reloaded is refused `OLDER_GENERATION`. A replay writes
 nothing. `fixture_rows` equals the coordinator's oracle. The same sequence without the entries of moved keys
 (a mutation) fails the oracle's ordinals.
+
+## 10. Loader hardening from PR #281 Codex review (GH #296 / VI-179)
+
+Written on 29 Nov 2026 before the tests `GH278.C-*` of `backend/tests/test_panna.py` and before the fixes.
+
+| # | Situation | Expected |
+|---|---|---|
+| GH278.C-a | A full `opta_fixtures` generation removes a previously eligible or deferred fixture key; then an events-only `run`, `prep` and `status` run; then a scoped load runs; then a later full generation restores the key | `complete()` marks absent fixture keys in `panna.scope` with `reason = 'REMOVED'` (clearing `next_eligible_on`, no `DELETE` privilege or schema migration); `fixture_index()`, `prep` and `status` exclude `reason = 'REMOVED'` so events for the removed fixture are classified as orphans consistently with a combined run; scoped loads never remove other keys; reappearing keys restore their active decision |
+| GH278.C-b | A combined `opta_fixtures` + `opta_events` run where `opta_fixtures` trips `CHURN_GUARD` | `fixtures_failed` is set when `opta_fixtures` hits `CHURN_GUARD`; dependent `opta_events` assets in the same run fail with `DEPENDENCY_MISSING` (exit 1) and write nothing against the stale index |
+| GH278.C-c | `prep` downloads release assets into scratch vs reads a frozen manifest with local paths, followed by `run --plan` (and `--keep-scratch`) | Plan entries downloaded into scratch carry `owned: true` and are evicted from scratch by `run --plan` once loaded (kept with `--keep-scratch`); manifest-provided local files never carry `owned: true` and stay untouched on disk |
+| GH278.C-d | `retry` called while another session holds the `vega-panna-loader` advisory lock, even when a newer completed run already exists | `cmd_retry` acquires the loader lock before reading `panna.runs` for staleness and passes that locked session into `run_with()`, so it exits `4` (`ALREADY_RUNNING`) while the lock is held and refuses `RETRY_STALE` (exit 2) once the lock is free |
+

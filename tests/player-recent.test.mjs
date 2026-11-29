@@ -88,6 +88,22 @@ test("R37 a figure made of two parts is « – » when one part is unknown, neve
   assert.equal(tiles(defender)["Passes réussies"], "–");
   const midfielder = recentForm({ appearances: [row({ goals: 1, assists: null })] }, { playerId: "p_x", positionId: 66 });
   assert.equal(tiles(midfielder)["Buts · passes d."], "–");
+  // Mixed-null across multiple matches: a match missing one half of a ratio must not distort the paired sum.
+  const mixedForward = recentForm({
+    appearances: [
+      row({ matchId: "m_1", date: "2026-11-04", shots: 2, shotsOnTarget: 1 }),
+      row({ matchId: "m_2", date: "2026-11-03", shots: 3, shotsOnTarget: null }),
+    ],
+  }, { playerId: "p_x", positionId: 105 });
+  assert.equal(tiles(mixedForward)["Tirs cadrés"], "1 / 2");
+  const mixedDefender = recentForm({
+    appearances: [
+      row({ matchId: "m_1", date: "2026-11-04", duelsWon: 3, duelsLost: 1, passesAccurate: 20, passesAttempted: 25 }),
+      row({ matchId: "m_2", date: "2026-11-03", duelsWon: 5, duelsLost: null, passesAccurate: 30, passesAttempted: null }),
+    ],
+  }, { playerId: "p_x", positionId: 34 });
+  assert.equal(tiles(mixedDefender)["Duels gagnés"], "75 %");
+  assert.equal(tiles(mixedDefender)["Passes réussies"], "80 %");
 });
 
 test("R37 the read goes on to the next pages until five matches played, and stops there (Codex on #239)", async () => {

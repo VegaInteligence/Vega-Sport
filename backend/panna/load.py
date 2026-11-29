@@ -341,6 +341,8 @@ class Run:
             except Stop as stop:
                 if stop.reason == "CHURN_GUARD":
                     refused.append(stop.reason)
+                    if asset.dataset == "opta_fixtures":
+                        self.fixtures_failed = True
                     self.out.emit("refused", name=asset.name, reason=stop.reason, **stop.fields)
                     continue
                 self.finish("partial", stop.reason, **stop.fields)
@@ -469,7 +471,8 @@ class Run:
     def decide(self, dataset, indexed, asset):
         """{key id: Decision}, the key ids decided as orphans, the first sight of pending keys, the fixtures load."""
         stored_first = dict(self.session.read(lambda c: c.execute(
-            "SELECT key, first_seen_on FROM panna.scope WHERE dataset = %s AND state = 'pending'", (dataset.name,)).fetchall()))
+            "SELECT key, first_seen_on FROM panna.scope WHERE dataset = %s AND state = 'pending' AND reason <> 'REMOVED'",
+            (dataset.name,)).fetchall()))
         if dataset is registry.FIXTURES:
             by_key = scope.decide_fixtures(indexed.fixture_rows)
             return {k: by_key[key] for k, key in enumerate(indexed.keys)}, set(), stored_first, None
@@ -494,7 +497,8 @@ class Run:
         if found is None:
             raise Failure("DEPENDENCY_MISSING", needs="opta_fixtures")
         rows = self.session.read(lambda c: c.execute(
-            "SELECT key, state, reason, day, vega_season FROM panna.scope WHERE dataset = 'opta_fixtures'").fetchall())
+            "SELECT key, state, reason, day, vega_season FROM panna.scope WHERE dataset = 'opta_fixtures' AND reason <> 'REMOVED'"
+        ).fetchall())
         self.index = {key: scope.Decision(state, reason, day, season) for key, state, reason, day, season in rows}
         self.index_load, self.index_sha = found[0], bytes(found[1]).hex()
         return self.index, self.index_load, self.index_sha
@@ -780,6 +784,11 @@ class Run:
                                reason = excluded.reason, day = excluded.day, vega_season = excluded.vega_season,
                                next_eligible_on = excluded.next_eligible_on, decided_load_id = excluded.decided_load_id,
                                decided_as_of = excluded.decided_as_of""")
+            if dataset is registry.FIXTURES and scoped is None:
+                c.execute("""UPDATE panna.scope
+                             SET reason = 'REMOVED', next_eligible_on = NULL, decided_load_id = %s, decided_as_of = %s
+                             WHERE dataset = 'opta_fixtures' AND reason <> 'REMOVED' AND NOT (key = ANY(%s))""",
+                          (load, self.as_of, list(indexed.keys)))
             c.execute("UPDATE panna.loads SET status = 'complete', outcomes = %s, completed_at = now() WHERE load_id = %s",
                       (json.dumps(dict(counts)), load))
         self.session.unit(unit)
