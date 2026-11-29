@@ -565,6 +565,33 @@ CREATE TABLE core.understat_shots (
   PRIMARY KEY (season_id, match_id, shot_no)
 ) PARTITION BY LIST (season_id);
 
+-- Guard every unprotected match_id reference against tombstoned archive matches (141_archive_removal_guards.sql, §24).
+-- Using triggers instead of foreign keys keeps this migration strictly -- vega:online (zero locks on core.matches).
+DO $$
+DECLARE
+  t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY[
+    'ops.family_provenance',
+    'core.match_actions',
+    'core.opta_player_match_extra',
+    'core.opta_player_xmetrics',
+    'core.opta_shot_aggregates',
+    'core.opta_lineup_details',
+    'core.fbref_player_match_stats',
+    'core.fbref_shots',
+    'core.understat_match_stats',
+    'core.understat_player_match_stats',
+    'core.understat_shots'
+  ] LOOP
+    EXECUTE format(
+      'CREATE TRIGGER archive_removed_match_id BEFORE INSERT OR UPDATE OF match_id ON %s FOR EACH ROW '
+      'WHEN (NEW.match_id IS NOT NULL) EXECUTE FUNCTION ops.reject_removed_archive_reference(''match'', ''match_id'')',
+      t
+    );
+  END LOOP;
+END $$;
+
 -- Ensure partitions exist for any seasons already present in the database.
 DO $$
 DECLARE
