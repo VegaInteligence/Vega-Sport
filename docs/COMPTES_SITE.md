@@ -38,7 +38,7 @@ two booleans at build time.
 
 ## 2. The account route (`tests/account-proxy.test.mjs`)
 
-Forwarded, exactly: `POST /api/account/session`, `GET|PUT /api/account/preferences`, `GET /api/account/export`,
+Forwarding: `POST /api/account/session`, `POST /api/account/onboarding`, `GET|PUT /api/account/preferences`, `GET /api/account/export`,
 `DELETE /api/account` → the same path without `/api` on `ACCOUNT_API_ORIGIN`, header `X-Vega-Session: <Neon JWT>`.
 
 | # | What can go wrong | Expected outcome |
@@ -196,6 +196,23 @@ header entry opens a menu: who is signed in, « Mon compte » (`/compte`), « Pa
 | C6 | The menu cannot be opened or closed without a mouse, or traps the person. | The entry is a `button` with `aria-label="Mon compte"`, `aria-expanded`, `aria-controls` while open. A mouse opens it on hover and closes it 180 ms after leaving; a click on a hovered entry keeps it open; a tap toggles it. Keyboard focus (`:focus-visible`) opens it and Tab goes into its links; Escape closes it and puts the focus back on the button without opening it again; a pointer down outside and a change of page close it. Signed out, the entry stays the link « Se connecter » (no menu, no `aria-expanded`). Its width does not change (S10). |
 | C7 | « Se déconnecter » from the page or the menu loses the last changes. | Both go through the same `signOut` (O1 to O3): a failed last save is told (« Vos derniers changements n’ont pas pu être enregistrés sur le compte. ») with « Annuler » and « Se déconnecter quand même ». From `/compte` the person then lands on `/`. |
 | C8 | Deletion becomes one click, or export stops working. | Unchanged contracts: « Supprimer mon compte » asks to type « SUPPRIMER » before « Supprimer définitivement » is enabled, and its refusals read as O8; « Exporter mes données » downloads `vega-account-export.json`. Both only with the account API (W2). |
+
+## 11. Account onboarding (`tests/account-onboarding.test.mjs`, E2E `tests/e2e/accounts/onboarding.e2e.mjs`)
+
+Approved direction (29 Nov 2026, GitHub #294 / Linear VI-178): a calm popup card over the site (centered 540 px card on desktop, bottom sheet on mobile ≤ 640 px, dark and light themes) opened once for every newly created account regardless of authentication method (Email+Password, Google OAuth) or plan, controlled by `account.accounts.is_onboarded` on AWS RDS (independent of `preferences.onboarded` / `onboardingComplete`). Existing accounts are backfilled to `is_onboarded = true` by `004_onboarding.sql`. Four steps (*Bienvenue.*, *Vos compétitions.*, *Vos équipes : Clubs & Sélections.*, *Vos joueurs.*); no country selector (remains automatic, editable in `/compte#parametres`).
+
+| # | What can go wrong | Expected outcome |
+| --- | --- | --- |
+| B1 | The popup flashes for signed-out visitors, when accounts or sync are off, while `isOnboarded` is unknown, or on `/connexion`, `/compte` or static legal pages. | `shouldShowOnboarding({ pathname, status, isOnboarded, syncOn })` returns `true` only when `syncOn === true`, `status === "signed-in"`, `isOnboarded === false`, and `pathname` is not `/connexion`, `/compte` or a static legal page. The dialog component is lazy-loaded only when `true`. |
+| B2 | A new account signs up with Email+Password or Google OAuth and lands on Vue d’ensemble (or another content page). | `POST /api/account/session` returns `isOnboarded: false`; the popup opens in context over the page. |
+| B3 | An existing account created before `004_onboarding.sql` signs in. | `POST /api/account/session` returns `isOnboarded: true`; the popup never opens. |
+| B4 | Finishing (« Terminer ») drops favourites added before sign-up, duplicates entries, or leaves preferences unsaved on reload. | `mergeOnboardingEntries` appends selected clubs, nations and players to the active list (`Ma sélection`) deduplicated by `kind:id` without removing existing entries. Selected competitions update `favoriteLeagueIds` and `focus` only if the user interacted with the competitions step. The preferences adapter flushes `PUT /api/account/preferences` first, then `POST /api/account/onboarding` marks `is_onboarded = true`; reloading never opens the popup again. |
+| B5 | Skipping (« Passer » or `Escape`) overwrites preferences or traps the user on reload. | Does not touch local preferences or lists; calls `POST /api/account/onboarding`, closes on success, and never reappears on reload. |
+| B6 | `POST /api/account/onboarding` fails (5xx, network). | Popup stays open, shows a plain French error (`role="alert"`), preserves selections, and lets the user retry cleanly. |
+| B7 | Public suggestion or search endpoints fail or return empty. | The step degrades gracefully (manifest competitions remain selectable; teams/players show a quiet empty message), never throws and never blocks « Passer » or « Terminer ». |
+| B8 | A country picker sneaks into onboarding. | No country control is rendered (stays automatic, editable in `/compte#parametres`). |
+| B9 | Accessibility or mobile layout breaks. | `role="dialog"`, `aria-modal="true"`, focus enters the dialog, `Escape` triggers skip when idle, 4 thin progress indicators, single « Passer » control, centered 540 px card on desktop and bottom sheet on ≤ 640 px with zero horizontal overflow, dark and light themes, `prefers-reduced-motion` respected. |
+| B10 | `account.accounts.is_onboarded` interferes with `preferences.onboarded` (`onboardingComplete`). | Kept separate: skipping onboarding does not change `preferences.onboardingComplete`, and browser preference merges do not alter `account.accounts.is_onboarded`. |
 
 ## Not covered here
 

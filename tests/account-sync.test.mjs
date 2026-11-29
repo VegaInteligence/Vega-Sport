@@ -364,8 +364,10 @@ test("the client of /api/account: paths, methods, headers, errors", async () => 
     return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
   };
   const api = createAccountApi({ fetch });
-  answers.push([200, { accountId: "a", level: 1, pass: "x" }]);
+  answers.push([200, { accountId: "a", level: 1, isOnboarded: false, pass: "x" }]);
   assert.equal((await api.session()).level, 1);
+  answers.push([200, { isOnboarded: true, onboardedAt: "2026-11-29T01:00:00.000Z" }]);
+  assert.equal((await api.completeOnboarding()).isOnboarded, true);
   answers.push([200, { contract: null, revision: null }]);
   assert.deepEqual(await api.getPreferences(), { contract: null, revision: null });
   answers.push([200, { revision: 4 }]);
@@ -385,12 +387,12 @@ test("the client of /api/account: paths, methods, headers, errors", async () => 
   assert.equal(stale.revision, 9);
   assert.deepEqual(
     seen.map((s) => `${s.method} ${s.url}`),
-    ["POST /api/account/session", "GET /api/account/preferences", "PUT /api/account/preferences", "PUT /api/account/preferences", "GET /api/account/export", "DELETE /api/account", "PUT /api/account/preferences"],
+    ["POST /api/account/session", "POST /api/account/onboarding", "GET /api/account/preferences", "PUT /api/account/preferences", "PUT /api/account/preferences", "GET /api/account/export", "DELETE /api/account", "PUT /api/account/preferences"],
   );
   for (const s of seen.filter((s) => s.method !== "GET")) assert.equal(s.headers["content-type"], "application/json");
-  assert.equal(seen[2].headers["if-match"], "3");
-  assert.equal(seen[3].headers["if-match"], undefined);
-  assert.deepEqual(JSON.parse(seen[2].body), NOT_CHOSEN);
+  assert.equal(seen[3].headers["if-match"], "3");
+  assert.equal(seen[4].headers["if-match"], undefined);
+  assert.deepEqual(JSON.parse(seen[3].body), NOT_CHOSEN);
   // A network failure or a non-JSON answer is an AccountApiError of status 0 / the status, never a raw throw.
   const down = createAccountApi({ fetch: async () => { throw new TypeError("fetch failed"); } });
   const offline = await down.getPreferences().catch((e) => e);

@@ -165,6 +165,13 @@ async function signInForm(page, email, { create = false, password = PASSWORD, ne
   await page.locator('input[name="password"]').fill(password);
   await page.locator(".account-submit").click();
 }
+async function dismissOnboarding(page) {
+  const skip = page.locator(".onb-skip");
+  if (await skip.waitFor({ timeout: 5000 }).then(() => true).catch(() => false)) {
+    await skip.click();
+    await page.locator(".onb-card").waitFor({ state: "detached", timeout: 15000 });
+  }
+}
 const shot = async (page, file) => {
   await page.screenshot({ path: path.join(DIR, file) });
   return file;
@@ -333,6 +340,7 @@ try {
     await shot(A.page, "02-sign-up-form.png");
     await A.page.locator(".account-submit").click();
     await until(async () => new URL(A.page.url()).pathname === "/clubs", { timeout: 30000 });
+    await dismissOnboarding(A.page);
     record("S3", "sign-up brings the person back, signed in", "Mon compte", await entryLabel(A.page), (await until(async () => (await entryLabel(A.page)) === "Mon compte")) === true);
     const inWidth = (await A.page.locator(".account-entry").boundingBox())?.width;
     record("S10", "the header entry is 124 px wide signed out and signed in", [124, 124], [outWidth, inWidth], outWidth === 124 && inWidth === 124);
@@ -572,6 +580,7 @@ try {
       }, seed);
       await signInForm(L.page, owner, { create: true, next: `/clubs?id=${CLUB_A}` });
       await until(async () => (await entryLabel(L.page)) === "Mon compte", { timeout: 30000 });
+      await dismissOnboarding(L.page);
       const button = L.page.locator("button.account-entry-in");
       const expanded = () => button.getAttribute("aria-expanded");
 
@@ -746,6 +755,7 @@ try {
         }, CAPTURE_SEED);
         await signInForm(c.page, owner, { create: true, next: `/clubs?id=${CLUB_A}` });
         await until(async () => (await entryLabel(c.page)) === "Mon compte", { timeout: 30000 });
+        await dismissOnboarding(c.page);
         await c.page.waitForTimeout(2500);
         await capture(c.page, `en-tete-connecte-${suffix}.png`);
         await open(c.page, "/compte");

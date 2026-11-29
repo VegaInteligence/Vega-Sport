@@ -239,3 +239,30 @@ test("S19: the two founders hold level 4 from the migration", { skip }, async ()
     assert.equal(await one("SELECT account.level_of($1)", [id]), 4, id);
   assert.equal(await one("SELECT count(*)::int FROM account.grants WHERE level = 4"), 2);
 });
+
+test("S20: existing accounts are backfilled onboarded, new accounts start false, consistency is enforced", { skip }, async () => {
+  // Existing rows created before 004_onboarding.sql (the two founders from 003) are backfilled to true.
+  for (const id of ["38d9b62e-78fb-4343-aad5-0cbe338c5dc7", "ff4449b2-6e9d-4f12-a729-875eb6c5932f"]) {
+    const [row] = await rows("SELECT is_onboarded, onboarded_at FROM account.accounts WHERE account_id = $1", [id]);
+    assert.equal(row.is_onboarded, true, id);
+    assert.ok(row.onboarded_at instanceof Date, id);
+  }
+  // A newly created account defaults to false / null.
+  const id = await account("s20-new");
+  const [fresh] = await rows("SELECT is_onboarded, onboarded_at FROM account.accounts WHERE account_id = $1", [id]);
+  assert.equal(fresh.is_onboarded, false);
+  assert.equal(fresh.onboarded_at, null);
+  // Inconsistent states are refused by check constraint.
+  await refused("UPDATE account.accounts SET is_onboarded = true, onboarded_at = NULL WHERE account_id = $1", [id], CHECK);
+  await refused("UPDATE account.accounts SET is_onboarded = false, onboarded_at = now() WHERE account_id = $1", [id], CHECK);
+  // The account role can complete onboarding; other roles hold nothing.
+  await as("vega_account", async () => {
+    await db.query("UPDATE account.accounts SET is_onboarded = true, onboarded_at = now() WHERE account_id = $1", [id]);
+    const [done] = await rows("SELECT is_onboarded, onboarded_at FROM account.accounts WHERE account_id = $1", [id]);
+    assert.equal(done.is_onboarded, true);
+    assert.ok(done.onboarded_at instanceof Date);
+  });
+  for (const role of OTHERS) {
+    await as(role, () => refused("SELECT is_onboarded FROM account.accounts", [], DENIED));
+  }
+});
