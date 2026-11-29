@@ -169,6 +169,26 @@ test("GH202-f the services alone, as a worker-only Deploy checks them", async ()
   }
 });
 
+// GH202-g (VI-135 / GH #297): an api-only Deploy checks the served release alone without calling ECS.
+test("GH202-g the release alone, as an api-only Deploy checks it", async () => {
+  const aws = await fakeAws([healthy]);
+  const env = { PATH: `${aws.dir}:${process.env.PATH}` };
+  const okOrigin = await origin((u) => (u.pathname === "/api/health" ? json(200, { source: "AWS", status: "ok", revision: "7", release: RELEASE }) : null));
+  const pass = await verify(okOrigin, ["--release", RELEASE, ...QUICK], env);
+  assert.equal(pass.code, 0, pass.out);
+  assert.deepEqual(pass.out.trim().split("\n").map((line) => line.split(":")[0]), ["release"]);
+  assert.match(pass.out, /^release: 200 ok, 444444444444 served \(try 1 of 3\)$/m);
+  assert.equal(await aws.calls(), 0, "release-only check must not call aws ecs");
+  const staleOrigin = await origin((u) => (u.pathname === "/api/health" ? json(200, { source: "AWS", status: "ok", revision: "7", release: OLD }) : null));
+  const fail = await verify(staleOrigin, ["--release", RELEASE, ...QUICK], env);
+  assert.equal(fail.code, 1, fail.out);
+  assert.match(fail.out, /^release: FAILED after 3 tries: the distribution serves 333333333333, not 444444444444$/m);
+  assert.equal(await aws.calls(), 0);
+  // Origin without --release is still refused.
+  const noRelease = await verify(okOrigin, [...QUICK], env);
+  assert.equal(noRelease.code, 2, noRelease.out);
+});
+
 test("GH202-d nothing but /api/health asked: no read of the home or of its favourites; the list's arguments refused", async () => {
   const aws = await fakeAws([healthy]);
   const env = { PATH: `${aws.dir}:${process.env.PATH}` };

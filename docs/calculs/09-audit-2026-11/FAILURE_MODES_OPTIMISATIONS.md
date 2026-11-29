@@ -1635,3 +1635,41 @@ Chromium run.
 ### GH139-l — Refresh the chances from the current club summary
 
 On focus after the cache lifetime, the existing summary revalidates even when the publication is unchanged. The upcoming card takes a forecast field from that summary for the same club and season. An explicit null or a refreshed status other than not_started clears the chances. An upcoming fixture with a missing field keeps the dossier or its legacy fallback. Match order and the club's side still come from the dossier. The existing summary refresh supplies the new values in one read.
+
+## Audit of closed Optimisation issues (GH #297, VI-180; 29 Nov 2026)
+
+Written on 29 Nov 2026 before the tests and before the fixes, covering the five remaining gaps found in the audit of the 14 closed `Optimisation` issues on `e6ef23aa`.
+
+### VI-135 (GH #195) — Component deployment (`api`, `alerts`, `auto` beside `worker` and `all`)
+
+| # | Situation | Expected |
+|---|---|---|
+| VI135-i | `DEPLOY_COMPONENTS=api` after a full Deploy, on an API change (including `DeployGrants=2` and optional `WAF_MODE`) | packages and uploads the read API zip, deploys only `vega-v2-waf`, `vega-v2-api` and `vega-v2-edge-logs`, runs `verify-deploy.mjs` (release only, no `--services`), `smoke-public-reads.mjs` and `smoke-favourites.mjs`, updates `state.json` `deployed.api`, prints `done`; never touches database, secrets.sh, Docker/ECR, worker/backfill, live, alerts or account; refuses `IMPORT_ARCHIVES=true`, `WORKER_DESIRED_COUNT=0\|1`, `BACKFILL_DESIRED_COUNT`, missing `vega-v2-api`, inherited unfinished full-deploy state, or changed SQL migration files vs `state.json` `deployed.sql_sha` |
+| VI135-j | `DEPLOY_COMPONENTS=alerts` after a full Deploy | deploys only `vega-v2-alerts` and `vega-v2-alerts-edge`, preserving deployed `DesiredCount`, `BackfillDesiredCount`, `Account`, `Panna`, `WatchLive`, `ApiOrigin` and `DistributionId` from existing stacks; updates `state.json` `deployed.alerts`, prints `done`; never touches database, secrets.sh, Docker/ECR, worker/backfill, live, API/WAF/edge-logs, account or HTTP smokes; refuses `IMPORT_ARCHIVES=true`, `WAF_MODE`, `WORKER_DESIRED_COUNT=0\|1`, `BACKFILL_DESIRED_COUNT`, missing stacks, or inherited unfinished full-deploy state |
+| VI135-k | `DEPLOY_COMPONENTS=auto` after a full Deploy | classifies committed git diffs from per-component deployed commits in `state.json`: docs/tests-only -> no-op (`done`, no stack touched); API-only -> `api`; alerts-only -> `alerts`; worker-only -> `worker`; SQL migrations, shared Dockerfile+API files, templates, multi-component edits, missing history/state, or inherited unfinished state -> safe fallback to `all` |
+| GH202-g | `verify-deploy.mjs <origin> --release <sha>` without `--services` | checks `/api/health` release only, makes zero AWS calls; omitting both `--release` and `--services` exits 2 |
+
+### GH137 (VI-77) — `GET /api/matches/{id}/absences` validated by `api.data_version`
+
+| # | Situation | Expected |
+|---|---|---|
+| GH137A-ma | `GET /api/matches/{id}/absences` on a started match, then revalidated with `If-None-Match` on a fresh handler; on a match before kickoff; after an injury or match update | started check runs in JS against `kickoff_at` epoch ms (`now()` removed from SQL); 404 before kickoff emits no ETag; 200 emits `W/"profile-v2-<check>-<content>"`; revalidation returns `304` in 1 `api.data_version` statement (never running the 3 view queries); a committed change to `core.player_injuries` or `core.matches` invalidates the tag |
+
+### GH173 (VI-113) — Season partition pruning in `scope.purge` and `snapshot._guard_dependents`
+
+| # | Situation | Expected |
+|---|---|---|
+| GH173-b | `scope.purge` on a multi-season DB; `snapshot._guard_dependents` on a multi-season DB | `core.player_match_stats`, `core.lineup_players`, `core.team_match_stats` and `core.match_events` queries filter by `season_id = ANY(%s)` alongside `match_id = ANY(%s)`; `EXPLAIN (FORMAT JSON)` scans only the target match seasons' partitions |
+
+### GH138 (VI-78) — Club dossier 413 fallback fixture deduplication
+
+| # | Situation | Expected |
+|---|---|---|
+| GH138-e2 | Combined `include=appearances,shots` returns 413 `PAGE_TOO_LARGE` and falls back to separate `shots` and `appearances` reads | `dossier.data.fixtures` holds each fixture once (`length === unique ids`, not doubled) while preserving forecasts from both reads |
+
+### GH204 (VI-144) — Conditional alarms in the CloudWatch Dashboard
+
+| # | Situation | Expected |
+|---|---|---|
+| GH204-f | `infra/aws/alerts.yaml` rendered with any combination of `WatchWorker`, `WatchBackfill` and `WatchLive` | Dashboard `Alarms` widget includes `WorkerDownAlarm`+`WorkerRestartsAlarm` when `Worker` is true, `BackfillDownAlarm`+`BackfillRestartsAlarm` when `Backfill` is true, and `LiveReadErrorsAlarm` when `Live` is true, always producing valid JSON |
+

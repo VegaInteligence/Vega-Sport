@@ -131,6 +131,15 @@ def _guard_dependents(conn, provider, ids, stat_columns):
     statistics, a parent field no snapshot writes, or anything else naming the match but an ordinary forecast."""
     held = {}
     owned = ["core.provider_ids.entity_id", *LAPSING]
+    season_by_match = {}
+    for match, season_id, *values in conn.execute(
+            f"SELECT id, season_id, {', '.join(PARENT_FIELDS)} FROM core.matches WHERE id = ANY(%s) ORDER BY id", (ids,)).fetchall():
+        if season_id is not None:
+            season_by_match[match] = season_id
+        fields = [name for name, value in zip(PARENT_FIELDS, values) if value is not None]
+        if fields:
+            held.setdefault(match, ", ".join(f"core.matches.{name}" for name in fields))
+    seasons = sorted(set(season_by_match.values()))
     if stat_columns:
         # The match lock excludes late FK inserts. Existing statistic rows can be
         # enriched without taking that lock, so lock them before checking their fields.
@@ -139,26 +148,23 @@ def _guard_dependents(conn, provider, ids, stat_columns):
                 """SELECT s.match_id,jsonb_strip_nulls(to_jsonb(s)) -
                           (ARRAY['season_id','match_id','team_id','period','updated_at']::text[] ||
                            CASE WHEN s.period='all' THEN %s::text[] ELSE ARRAY['corners']::text[] END)
-                   FROM core.team_match_stats s WHERE s.match_id=ANY(%s)
-                   ORDER BY season_id,match_id,team_id,period FOR UPDATE NOWAIT""", (stat_columns, ids)).fetchall()
+                   FROM core.team_match_stats s WHERE s.season_id=ANY(%s) AND s.match_id=ANY(%s)
+                   ORDER BY season_id,match_id,team_id,period FOR UPDATE NOWAIT""", (stat_columns, seasons, ids)).fetchall()
         except LockNotAvailable as error:
             raise SourceError("SNAPSHOT_CHANGED", f"{provider}: match statistics are being enriched") from error
         for match, fields in stats:
             if fields:
                 held.setdefault(match, "other team statistics: " + ", ".join(sorted(fields)))
         owned.append("core.team_match_stats.match_id")
-    for match, *values in conn.execute(
-            f"SELECT id, {', '.join(PARENT_FIELDS)} FROM core.matches WHERE id = ANY(%s) ORDER BY id", (ids,)).fetchall():
-        fields = [name for name, value in zip(PARENT_FIELDS, values) if value is not None]
-        if fields:
-            held.setdefault(match, ", ".join(f"core.matches.{name}" for name in fields))
     for start in range(0, len(ids), 5000):
         batch = ids[start:start + 5000]
+        batch_seasons = sorted({season_by_match[m] for m in batch if m in season_by_match})
         for match, dependency in conn.execute(
             """SELECT d.match_id,d.dependency FROM ops.archive_match_dependents(%s::integer[]) d
                  WHERE d.dependency <> ALL(%s)
-               UNION ALL SELECT e.match_id,'core.match_events' FROM core.match_events e WHERE e.match_id=ANY(%s)
-               ORDER BY 1, 2""", (batch, owned, batch)).fetchall():
+               UNION ALL SELECT e.match_id,'core.match_events' FROM core.match_events e
+                 WHERE e.season_id=ANY(%s) AND e.match_id=ANY(%s)
+               ORDER BY 1, 2""", (batch, owned, batch_seasons, batch)).fetchall():
             held.setdefault(match, dependency)
     return held
 

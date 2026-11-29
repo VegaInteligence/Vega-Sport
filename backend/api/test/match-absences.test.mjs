@@ -75,7 +75,12 @@ test("79a: an unknown match and a match not started are 404, a parameter 400", {
   // is played, and the route answers (the page has switched at the kick-off).
   await owner.query("UPDATE core.matches SET kickoff_at = now() + interval '1 day', match_date = current_date + 1 WHERE id = 6");
   assert.equal((await get(`/api/matches/${ids.m6}/absences`)).response.status, 404);
-  await owner.query("UPDATE core.matches SET kickoff_at = now() - interval '1 hour', match_date = (now() - interval '1 hour')::date WHERE id = 6");
+  // Codex P2 on PR #300: NULL status with future or NULL kickoff_at must stay 404 (unknown status does not imply started).
+  await owner.query("UPDATE core.matches SET status = NULL, kickoff_at = now() + interval '1 day' WHERE id = 6");
+  assert.equal((await get(`/api/matches/${ids.m6}/absences`)).response.status, 404);
+  await owner.query("UPDATE core.matches SET status = NULL, kickoff_at = NULL WHERE id = 6");
+  assert.equal((await get(`/api/matches/${ids.m6}/absences`)).response.status, 404);
+  await owner.query("UPDATE core.matches SET status = 'not_started', kickoff_at = now() - interval '1 hour', match_date = (now() - interval '1 hour')::date WHERE id = 6");
   const live = await get(`/api/matches/${ids.m6}/absences`);
   assert.equal(live.response.status, 200);
   assert.equal(live.body.data.on, (await owner.query("SELECT (now() - interval '1 hour')::date::text AS d")).rows[0].d);
@@ -118,8 +123,41 @@ test("79b–79h: each side's absent players on the match day", { skip }, async (
   assert.ok(!body.data.away.absences.some((a) => a.player.name === "Ancien Douze"));
   // 79i: neither 110 (arrived on 20 Sep) nor 111 (at club 2 on 5 Sep) is shown.
   assert.deepEqual(body.data.away.absences.filter((a) => ["Recrue Dix", "Ailleurs Onze"].includes(a.player.name)), []);
-  assert.match(response.headers.get("etag"), /^W\/"profile-v1-/);
+  assert.match(response.headers.get("etag"), /^W\/"profile-v2-[a-f0-9]{16}-[a-f0-9]{64}"$/);
   assert.equal((await get(`/api/matches/${ids.m5}/absences`, { "if-none-match": response.headers.get("etag") })).response.status, 304);
+});
+
+test("GH137A-ma: match absences revalidates in one api.data_version statement and invalidates on injury update", { skip }, async () => {
+  const { createHandler } = await import("../src/handler.mjs");
+  const { context } = await import("./context.mjs");
+  const askFresh = async (path, headers = {}) => {
+    const statements = [];
+    const handle = createHandler({
+      read: (sql, ...rest) => (statements.push(sql), context.reader.read(sql, ...rest)),
+      mediaBase: "https://media.test/",
+      clock: () => context.now,
+      versions: { strict: true },
+    });
+    const res = await handle(new Request("https://api.test" + path, { headers }));
+    return { status: res.status, etag: res.headers.get("etag"), statements };
+  };
+  const path = `/api/matches/${ids.m5}/absences`;
+  const first = await askFresh(path);
+  assert.equal(first.status, 200);
+  assert.match(first.etag, /^W\/"profile-v2-[a-f0-9]{16}-[a-f0-9]{64}"$/);
+  const again = await askFresh(path, { "if-none-match": first.etag });
+  assert.equal(again.status, 304);
+  assert.equal(again.etag, first.etag);
+  assert.equal(again.statements.length, 1, `expected 1 version check, got ${again.statements.length}: ${again.statements.join(" | ")}`);
+  assert.match(again.statements[0], /api\.data_version\(/);
+  await owner.query("UPDATE core.player_injuries SET matches_missed = 3 WHERE player_id = 105 AND label = 'Hamstring injury'");
+  try {
+    const changed = await askFresh(path, { "if-none-match": first.etag });
+    assert.equal(changed.status, 200);
+    assert.notEqual(changed.etag, first.etag);
+  } finally {
+    await owner.query("UPDATE core.player_injuries SET matches_missed = 2 WHERE player_id = 105 AND label = 'Hamstring injury'");
+  }
 });
 
 test("79g: a club without its season's squad has the season before's", { skip }, async () => {
