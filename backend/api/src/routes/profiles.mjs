@@ -421,6 +421,7 @@ export function profileSpec(path, params) {
   if (INJURIES.test(path)) return profile(["api.player_injuries", "api.player_suspensions", "api.player_injury_reads", ID]);
   // Its own statement reads current_date (a member's injuries read 45 days ago at most).
   if (TEAM_ABSENCES.test(path)) return profile(["api.team_keys", "api.team_absence_players", "api.team_absences", ID], { clock: "day" });
+  if (MATCH_ABSENCES.test(path)) return profile(["api.fixtures", "api.match_absence_players", "api.match_absences", ID]);
   if (PARTNERS.test(path)) return profile(["api.player_pass_partners", SEASON, ID]);
   if (RETURN.test(path)) return profile(["api.player_returns", "api.return_curves", ID]);
   if (HALVES.test(path)) return profile(["api.player_half_coverage", "api.player_half_totals", SEASON, ID]);
@@ -554,21 +555,20 @@ function respond(req, data) {
   return send(req, { data }, 200, { etag, ttl: 300, maxBytes: 2 * 1024 * 1024 });
 }
 
-export function createProfileRoute(read, { versioned = createDataVersions(read) } = {}) {
+export function createProfileRoute(read, { versioned = createDataVersions(read), now = Date.now } = {}) {
   return async (req, path, params) => {
     const transfers = path.match(TRANSFERS);
     if (transfers) {
       validateParams(params, []);
       return respond(req, await transferHistory(read, transfers[1]));
     }
-    if (MATCH_ABSENCES.test(path)) return respond(req, await profileAnswer(read, path, params));
     const spec = profileSpec(path, params);
-    return spec ? versioned(req, params, spec, (guarded) => profileAnswer(guarded, path, params)) : null;
+    return spec ? versioned(req, params, spec, (guarded) => profileAnswer(guarded, path, params, now)) : null;
   };
 }
 
 /** The answer of a path of this route (its data), read with `read`. */
-async function profileAnswer(read, path, params) {
+async function profileAnswer(read, path, params, now = Date.now) {
   {
     const squad = path.match(SQUAD);
     if (squad) {
@@ -714,13 +714,16 @@ async function profileAnswer(read, path, params) {
       const [f] = await read(
         // Started: the base's status says so, or its kick-off has passed (the base keeps « not_started » while the
         // match is played; the live status lives elsewhere, and the page switches at the kick-off, § 79.1).
+        // Evaluated in JS against wall clock rather than SQL now() so api.data_version validates 304s in one query (GH137A-ma):
+        // before kick-off the route answers 404 (no ETag); once started it stays started unless core.matches changes.
         `SELECT f.match_id, f.home_team_id, f.away_team_id, coalesce(f.day, (f.kickoff_at AT TIME ZONE 'UTC')::date)::text AS day,
-           (f.status <> 'not_started' OR f.kickoff_at <= now()) IS TRUE AS started
+           f.status, (extract(epoch FROM f.kickoff_at) * 1000)::double precision AS kickoff_ms
          FROM api.fixtures f WHERE f.match_id=api.internal_id('match',$1)`,
         [matchAbsences[1]],
       );
+      const started = Boolean(f && (f.status !== "not_started" || (f.kickoff_ms != null && f.kickoff_ms <= now())));
       // Before the kick-off the card reads each team's absences of today (§ 59); an unknown match is 404 too.
-      if (!f || !f.started) reject(404, "Donnée indisponible.");
+      if (!started) reject(404, "Donnée indisponible.");
       const [squads, rows] = await Promise.all([
         read(
           `SELECT side, count(*)::int AS players, count(*) FILTER (WHERE is_read)::int AS read,

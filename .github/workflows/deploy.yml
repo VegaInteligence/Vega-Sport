@@ -7,12 +7,13 @@ name: Deploy
 on:
   workflow_dispatch:
     inputs:
-      # VI-135: all, the whole backend (the default, as before); worker, the worker and the backfill alone on the commit's
-      # image, when its migration files and the worker template are those deployed (infra/aws/README.md, Worker only).
+      # VI-135 (GH #195): all, the whole backend (the default); api, the read API, WAF and edge logs alone; worker,
+      # the worker and the backfill alone; alerts, the two alerts stacks alone; auto, deduced from git diff against
+      # the deployed commits recorded in state.json (falling back safely to all).
       components:
-        description: What to deploy (all, or the worker and the backfill alone)
+        description: What to deploy (all, api, worker, alerts, or auto)
         type: choice
-        options: ['all', 'worker']
+        options: ['all', 'api', 'worker', 'alerts', 'auto']
         default: 'all'
       # keep: the count a Deploy saved when it stopped the worker, else the stack's own (a worker stopped on purpose
       # stays so); 1 or 0 sets it (FAILURE_MODES_OPTIMISATIONS.md GH157-y).
@@ -43,6 +44,8 @@ jobs:
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: ${{ inputs.components == 'auto' && 0 || 1 }}
       - name: AWS session (vega-v2-deploy)
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
@@ -61,7 +64,7 @@ jobs:
           WORKER_DESIRED_COUNT: ${{ inputs.worker_desired_count }}
           IMPORT_ARCHIVES: ${{ inputs.import_archives }}
           ARCHIVE_SOURCES_BUCKET: ${{ vars.V2_ARCHIVE_SOURCES_BUCKET }}
-          PITCHAPI_API_KEY: ${{ inputs.components != 'worker' && secrets.PITCHAPI_API_KEY || '' }}
+          PITCHAPI_API_KEY: ${{ (inputs.components == 'all' || inputs.components == 'auto') && secrets.PITCHAPI_API_KEY || '' }}
           # The live provider's adapter (backend/vega/live/adapters.py); unset, the live ingestor stays off.
           LIVE_PROVIDER: ${{ vars.V2_LIVE_PROVIDER }}
           # gh's token (actions: read only), to ask whether the run holding the Deploy's state has ended.

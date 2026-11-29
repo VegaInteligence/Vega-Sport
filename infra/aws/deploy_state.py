@@ -94,6 +94,7 @@ def get(bucket):
 def shell(doc, etag, **extra):
     before = doc.get("before") or {}
     migrate = doc.get("migrate") or {}
+    deployed = doc.get("deployed") or {}
     values = {"STATE_ETAG": etag, "STATE_PHASE": doc["phase"], "STATE_OWNER": doc.get("owner") or "",
               "STATE_BEFORE_WORKER": before.get("worker", ""), "STATE_BEFORE_BACKFILL": before.get("backfill", ""),
               "STATE_BEFORE_IMAGE": before.get("image", ""), "STATE_BEFORE_DIGEST": before.get("digest", ""),
@@ -101,7 +102,10 @@ def shell(doc, etag, **extra):
               "STATE_MIGRATE_TOKEN": migrate.get("token", ""), "STATE_MIGRATE_PHASE": migrate.get("phase", ""),
               "STATE_MIGRATE_ARN": migrate.get("arn") or "", "STATE_MIGRATE_TASKDEF": migrate.get("taskdef", ""),
               "STATE_MIGRATE_COMMAND": migrate.get("command", ""), "STATE_MIGRATE_SG": migrate.get("sg", ""),
-              "STATE_MIGRATE_ASKED": migrate.get("asked", ""), "STATE_MIGRATE_SEEN": migrate.get("seen", ""), **extra}
+              "STATE_MIGRATE_ASKED": migrate.get("asked", ""), "STATE_MIGRATE_SEEN": migrate.get("seen", ""),
+              "STATE_DEPLOYED_ALL": deployed.get("all", ""), "STATE_DEPLOYED_API": deployed.get("api", ""),
+              "STATE_DEPLOYED_WORKER": deployed.get("worker", ""), "STATE_DEPLOYED_ALERTS": deployed.get("alerts", ""),
+              "STATE_DEPLOYED_SQL_SHA": deployed.get("sql_sha", ""), **extra}
     return "\n".join(f"{k}={shlex.quote(str(v))}" for k, v in values.items())
 
 
@@ -150,6 +154,8 @@ def update(bucket, owner, etag, changes, done=False, release=False):
             doc["migrate"] = {**(doc.get("migrate") or {}), key.split(".")[1]: int(value)}
         elif key == "migrate" and value in ("", "null"):
             doc["migrate"] = None
+        elif key in ("deployed.all", "deployed.api", "deployed.worker", "deployed.alerts", "deployed.sql_sha"):
+            doc["deployed"] = {**(doc.get("deployed") or {}), key.split(".")[1]: value}
         else:
             raise Refused(1, f"unknown change {change}")
     if done:

@@ -5,6 +5,7 @@
 //     --services vega-v2-worker=<count>@<task definition>,vega-v2-backfill=<count>@<task definition> \
 //     [--tries 24 --interval 5] [--service-tries 30 --service-interval 10]
 //   node infra/aws/verify-deploy.mjs --services …    # the services alone: a worker-only Deploy (VI-135)
+//   node infra/aws/verify-deploy.mjs https://<origin> --release <sha256>  # the release alone: an api-only Deploy (VI-135)
 //
 // - release: /api/health through the distribution (never kept there) until it answers 200, status ok and the release
 //   uploaded (the package's SHA-256), within the tries. Asked with the distribution only: a release without it is
@@ -42,7 +43,7 @@ export function parse(argv) {
     else if (["--interval", "--service-interval"].includes(flag) && /^\d{1,3}$/.test(value)) o[flag === "--interval" ? "interval" : "serviceInterval"] = Number(value);
     else return null;
   }
-  if (!o.services || Boolean(o.release) !== Boolean(o.base)) return null;
+  if ((!o.services && !o.release) || Boolean(o.release) !== Boolean(o.base)) return null;
   return o;
 }
 
@@ -128,11 +129,14 @@ export async function checkServices({ services, serviceTries: tries, serviceInte
 export async function main(argv) {
   const options = parse(argv);
   if (!options) {
-    console.error("usage: node infra/aws/verify-deploy.mjs [https://<distribution> --release <sha256>] --services <name>=<count>@<task definition>,… " +
+    console.error("usage: node infra/aws/verify-deploy.mjs [https://<distribution> --release <sha256>] [--services <name>=<count>@<task definition>,…] " +
       "[--tries N --interval S] [--service-tries N --service-interval S]");
     return 2;
   }
-  const results = [...(options.base ? [await checkRelease(options)] : []), await checkServices(options)];
+  const results = [
+    ...(options.base ? [await checkRelease(options)] : []),
+    ...(options.services ? [await checkServices(options)] : []),
+  ];
   return results.every(Boolean) ? 0 : 1;
 }
 

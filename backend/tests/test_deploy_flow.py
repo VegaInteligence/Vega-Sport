@@ -1472,7 +1472,7 @@ class DeployFlowTest(unittest.TestCase):
         workflow = (SOURCE / ".github/workflows/deploy.yml").read_text()
         block = re.search(r"\n      components:\n((?:        .*\n)+)", workflow)[1]
         self.assertIn("type: choice", block)
-        self.assertIn("options: ['all', 'worker']", block)
+        self.assertIn("options: ['all', 'api', 'worker', 'alerts', 'auto']", block)
         self.assertIn("default: 'all'", block)
         self.assertIn("DEPLOY_COMPONENTS: ${{ inputs.components }}", workflow)
         # The same production environment and the same queue as every Deploy.
@@ -1603,7 +1603,7 @@ class DeployFlowTest(unittest.TestCase):
         held["github"] = {"555-1": "in_progress"}
         cases = [
             # (name, world, environment, what the log says, what the refusal precedes: inputs, grants, state)
-            ("an unknown mode", base, {"DEPLOY_COMPONENTS": "api"}, "DEPLOY_COMPONENTS is all or worker", "inputs"),
+            ("an unknown mode", base, {"DEPLOY_COMPONENTS": "bogus"}, "DEPLOY_COMPONENTS is all, api, worker, alerts or auto", "inputs"),
             ("the archive import asked", base, {"IMPORT_ARCHIVES": "true"}, "IMPORT_ARCHIVES=true", "inputs"),
             ("a backfill count given", base, {"BACKFILL_DESIRED_COUNT": "1"}, "BACKFILL_DESIRED_COUNT", "inputs"),
             ("the roles stack before VI-135", changed(base, lambda s: s["stacks"]["vega-v2-deploy-roles"]["outputs"].update(DeployGrants="2")), {},
@@ -1851,7 +1851,7 @@ class DeployFlowTest(unittest.TestCase):
         legacy = self.repo.commit("legacy deploy without a component selector")
         self.repo.write("infra/aws/deploy.sh", current)
         self.repo.commit("deploy with a component selector")
-        for requested in ("worker", "invalid"):
+        for requested in ("api", "worker", "alerts", "auto", "invalid"):
             with self.subTest(components=requested):
                 run = self.deploy(self.production_state(), {
                     "IMAGE_TAG": legacy,
@@ -1863,6 +1863,155 @@ class DeployFlowTest(unittest.TestCase):
         all_mode = self.deploy(self.production_state(), {"IMAGE_TAG": legacy, "DEPLOY_COMPONENTS": "all"})
         self.assertEqual(all_mode.code, 0, all_mode.log)
         self.assertIn("legacy-deploy-executed", all_mode.out)
+
+    # --- VI-135 (GH #195 / GH #297): api, alerts and auto component modes (written before the implementation) --------
+
+    def assert_only_the_api(self, run):
+        aws = [c["argv"] for c in run.calls if c["tool"] == "aws"]
+        deployed = [a[a.index("--stack-name") + 1] for a in aws if a[:2] == ["cloudformation", "deploy"]]
+        self.assertEqual(deployed, ["vega-v2-waf", "vega-v2-api", "vega-v2-edge-logs"])
+        self.assertEqual([a for a in aws if a[:2] == ["cloudformation", "update-stack"]], [])
+        self.assertEqual(run.docker("build") + run.docker("push") + run.docker("pull"), [])
+        self.assertEqual(run.tasks(), [])
+        self.assertEqual([a[:2] for a in aws if a[:2] in (["ecs", "run-task"], ["ecs", "list-tasks"], ["ssm", "put-parameter"])], [])
+        nodes = [c["argv"][0] for c in run.calls if c["tool"] == "node"]
+        self.assertEqual(nodes, ["infra/aws/verify-deploy.mjs", "infra/aws/smoke-public-reads.mjs", "infra/aws/smoke-favourites.mjs"])
+        verify_argv = next(c["argv"] for c in run.calls if c["tool"] == "node" and c["argv"][0] == "infra/aws/verify-deploy.mjs")
+        self.assertIn("--release", verify_argv)
+        self.assertNotIn("--services", verify_argv)
+
+    def assert_only_the_alerts(self, run):
+        aws = [c["argv"] for c in run.calls if c["tool"] == "aws"]
+        deployed = [a[a.index("--stack-name") + 1] for a in aws if a[:2] == ["cloudformation", "deploy"]]
+        self.assertEqual(deployed, ["vega-v2-alerts", "vega-v2-alerts-edge"])
+        self.assertEqual([a for a in aws if a[:2] == ["cloudformation", "update-stack"]], [])
+        self.assertEqual(run.docker("build") + run.docker("push") + run.docker("pull"), [])
+        self.assertEqual(run.tasks(), [])
+        self.assertEqual([c for c in run.calls if c["tool"] in ("npm", "node")], [])
+        self.assertEqual([a[:2] for a in aws if a[:2] in (["s3", "cp"], ["ecs", "run-task"], ["ssm", "put-parameter"])], [])
+
+    def test_VI135_i_api_only_deploy_and_guards(self):
+        first = self.deployed()  # DeployGrants=2: api mode does not need ECR pull (DeployGrants 3)
+        self.repo.write("backend/api/src/routes/system.mjs", (self.repo.path / "backend/api/src/routes/system.mjs").read_text() + "\n// VI-135 api edit\n")
+        self.repo.commit("api-only edit")
+        run = self.deploy(first.state, {"DEPLOY_COMPONENTS": "api", "WAF_MODE": "Count", "PITCHAPI_API_KEY_FILE": str(self.tmp / "missing")})
+        self.assert_done(run)
+        self.assert_only_the_api(run)
+        self.assertEqual(run.state["services"], first.state["services"], "worker and backfill untouched")
+        self.assertEqual(run.deploy_state()["deployed"]["api"], self.repo.head)
+        self.assert_released(run)
+        # Refuses non-API inputs before any AWS call.
+        for label, extra in (("archives", {"IMPORT_ARCHIVES": "true"}), ("worker count", {"WORKER_DESIRED_COUNT": "0"}),
+                             ("backfill count", {"BACKFILL_DESIRED_COUNT": "1"})):
+            with self.subTest(refused_input=label):
+                bad = self.deploy(run.state, {"DEPLOY_COMPONENTS": "api", **extra})
+                self.assertNotEqual(bad.code, 0, bad.log)
+                self.assertEqual([c for c in bad.calls if c["tool"] == "aws"], [])
+        # Refuses on first install (missing vega-v2-api stack) and on inherited stopped state.
+        no_api = json.loads(json.dumps(run.state))
+        del no_api["stacks"]["vega-v2-api"]
+        bad_first = self.deploy(no_api, {"DEPLOY_COMPONENTS": "api"})
+        self.assertNotEqual(bad_first.code, 0, bad_first.log)
+        self.assertIn("vega-v2-api does not exist", bad_first.log)
+        self.assert_released(bad_first)
+        # Refuses when SQL migration files changed since the last full Deploy.
+        self.repo.write("backend/sql/199_api_only_guard.sql", "-- vega:online\nSELECT 1;\n")
+        self.repo.commit("add sql migration")
+        bad_sql = self.deploy(run.state, {"DEPLOY_COMPONENTS": "api"})
+        self.assertNotEqual(bad_sql.code, 0, bad_sql.log)
+        self.assertIn("migration files differ", bad_sql.log)
+        self.assertEqual(bad_sql.aws("cloudformation", "deploy"), [])
+        self.assert_released(bad_sql)
+
+    def test_VI135_j_alerts_only_deploy_preserves_stack_state_and_guards(self):
+        first = self.deployed(self.production_state(), {"WORKER_DESIRED_COUNT": "0", "BACKFILL_DESIRED_COUNT": "1", "LIVE_PROVIDER": "sportmonks"})
+        self.assertEqual(first.state["stacks"]["vega-v2-alerts"]["parameters"]["WatchWorker"], "false")
+        self.assertEqual(first.state["stacks"]["vega-v2-alerts"]["parameters"]["WatchBackfill"], "true")
+        self.assertEqual(first.state["stacks"]["vega-v2-alerts"]["parameters"]["WatchLive"], "true")
+        # Alerts-only deploy without WORKER_DESIRED_COUNT/BACKFILL_DESIRED_COUNT/LIVE_PROVIDER preserves all deployed flags!
+        run = self.deploy(first.state, {"DEPLOY_COMPONENTS": "alerts", "PITCHAPI_API_KEY_FILE": str(self.tmp / "missing")})
+        self.assert_done(run)
+        self.assert_only_the_alerts(run)
+        params = run.state["stacks"]["vega-v2-alerts"]["parameters"]
+        self.assertEqual((params["WatchWorker"], params["WatchBackfill"], params["WatchLive"]), ("false", "true", "true"))
+        self.assertEqual(run.state["stacks"]["vega-v2-alerts-edge"]["parameters"]["DistributionId"], "E2NNDNWK491L8W")
+        self.assertEqual(run.deploy_state()["deployed"]["alerts"], self.repo.head)
+        self.assert_released(run)
+        # Refuses non-alerts inputs before any AWS call.
+        for label, extra in (("waf", {"WAF_MODE": "Count"}), ("archives", {"IMPORT_ARCHIVES": "true"}),
+                             ("worker count", {"WORKER_DESIRED_COUNT": "1"}), ("backfill", {"BACKFILL_DESIRED_COUNT": "0"})):
+            with self.subTest(refused_input=label):
+                bad = self.deploy(run.state, {"DEPLOY_COMPONENTS": "alerts", **extra})
+                self.assertNotEqual(bad.code, 0, bad.log)
+                self.assertEqual([c for c in bad.calls if c["tool"] == "aws"], [])
+
+    def test_VI135_k_auto_component_selection_and_safe_fallback(self):
+        first = self.deployed(self.granted3(self.production_state()), {"DEPLOY_COMPONENTS": "all"})
+        self.assert_done(first)
+        state = first.state
+        with self.subTest("docs-only commit is a clean no-op"):
+            self.repo.write("infra/aws/README.md", (self.repo.path / "infra/aws/README.md").read_text() + "\n<!-- auto noop -->\n")
+            self.repo.commit("docs only")
+            noop = self.deploy(state, {"DEPLOY_COMPONENTS": "auto"})
+            self.assert_done(noop)
+            self.assertIn("no backend component changed", noop.out)
+            self.assertEqual(noop.aws("cloudformation", "deploy"), [])
+            self.assertEqual(noop.aws("cloudformation", "update-stack"), [])
+            self.assert_released(noop)
+            state = noop.state
+        with self.subTest("api-only commit selects api"):
+            self.repo.write("backend/api/src/routes/system.mjs", (self.repo.path / "backend/api/src/routes/system.mjs").read_text() + "\n// auto api\n")
+            self.repo.commit("auto api edit")
+            api_run = self.deploy(state, {"DEPLOY_COMPONENTS": "auto"})
+            self.assert_done(api_run)
+            self.assertIn("deploy: auto: selected api", api_run.out)
+            self.assert_only_the_api(api_run)
+            self.assert_released(api_run)
+            state = api_run.state
+        with self.subTest("alerts-only commit selects alerts"):
+            self.repo.write("infra/aws/alerts.yaml", (self.repo.path / "infra/aws/alerts.yaml").read_text() + "\n# auto alerts\n")
+            self.repo.commit("auto alerts edit")
+            alerts_run = self.deploy(state, {"DEPLOY_COMPONENTS": "auto"})
+            self.assert_done(alerts_run)
+            self.assertIn("deploy: auto: selected alerts", alerts_run.out)
+            self.assert_only_the_alerts(alerts_run)
+            self.assert_released(alerts_run)
+            state = alerts_run.state
+        with self.subTest("worker-only commit selects worker"):
+            self.worker_edit("auto worker edit")
+            worker_run = self.deploy(state, {"DEPLOY_COMPONENTS": "auto"})
+            self.assert_done(worker_run)
+            self.assertIn("deploy: auto: selected worker", worker_run.out)
+            self.assert_only_the_worker(worker_run, 1, 1)
+            self.assert_released(worker_run)
+            state = worker_run.state
+        with self.subTest("migration commit falls back safely to all"):
+            self.repo.write("backend/sql/198_auto_all.sql", "-- vega:online\nCREATE TABLE ops.auto_probe (id int);\n")
+            self.repo.commit("auto migration")
+            all_run = self.deploy(state, {"DEPLOY_COMPONENTS": "auto"})
+            self.assert_done(all_run)
+            self.assertIn("deploy: auto: selected all", all_run.out)
+            deployed = {a[a.index("--stack-name") + 1] for a in all_run.aws("cloudformation", "deploy")}
+            self.assertTrue({"vega-v2-database", "vega-v2-worker", "vega-v2-api", "vega-v2-alerts"} <= deployed)
+            self.assert_released(all_run)
+            state = all_run.state
+        with self.subTest("multi-component commit (api + alerts) falls back safely to all"):
+            self.repo.write("backend/api/src/routes/system.mjs", (self.repo.path / "backend/api/src/routes/system.mjs").read_text() + "\n// multi\n")
+            self.repo.write("infra/aws/alerts.yaml", (self.repo.path / "infra/aws/alerts.yaml").read_text() + "\n# multi\n")
+            self.repo.commit("api and alerts together")
+            multi_run = self.deploy(state, {"DEPLOY_COMPONENTS": "auto"})
+            self.assert_done(multi_run)
+            self.assertIn("deploy: auto: selected all", multi_run.out)
+            self.assert_released(multi_run)
+        with self.subTest("missing deployed state history falls back safely to all"):
+            fresh_state = json.loads(json.dumps(multi_run.state))
+            doc = json.loads(fresh_state["s3"]["buckets"][STATE_BUCKET][STATE_KEY]["body"])
+            doc.pop("deployed", None)
+            fresh_state["s3"]["buckets"][STATE_BUCKET][STATE_KEY]["body"] = json.dumps(doc)
+            fallback = self.deploy(fresh_state, {"DEPLOY_COMPONENTS": "auto"})
+            self.assert_done(fallback)
+            self.assertIn("deploy: auto: selected all", fallback.out)
+            self.assert_released(fallback)
 
 
 if __name__ == "__main__":

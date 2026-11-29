@@ -131,9 +131,15 @@ CI exercises more public readers through the real handler and the disposable Pos
 unrelated populations, and the paths, status codes and timings exercised by the shared contract tests. The origin
 probes cover a small sample after release. A direct Invoke does not flush PostgreSQL buffers.
 
-### Worker only (VI-135)
+### Targeted deploys: `api`, `worker`, `alerts`, `auto` (VI-135)
 
-Run `gh workflow run "Deploy" -f components=worker` to update the worker and the backfill in their shared CloudFormation stack. From a workstation, use `DEPLOY_COMPONENTS=worker AWS_PROFILE=statarena bash infra/aws/deploy.sh`. Worker mode uses the deployed worker and backfill counts. Full Deploy applies count changes together with the worker alarms. The `components` input defaults to `all`.
+The Deploy workflow's `components` choice (environment `DEPLOY_COMPONENTS`, default `all`) accepts five values:
+
+- `all`: the full backend Deploy above; records the deployed commits and SQL migration digest in `state.json`.
+- `api`: deploys only the read API (`vega-v2-waf`, `vega-v2-api`, `vega-v2-edge-logs`) and runs the read API checks (`verify-deploy.mjs --release`, `smoke-public-reads.mjs`, `smoke-favourites.mjs`), without building the worker image, touching ECS, or running migrations. Refuses first install, unfinished full-Deploy state, non-API inputs (`IMPORT_ARCHIVES`, `WORKER_DESIRED_COUNT`, `BACKFILL_DESIRED_COUNT`), or a commit whose SQL migration files differ from the last full Deploy. Accepts `WAF_MODE` and `DeployGrants` 2 or 3.
+- `worker`: updates the worker and the backfill in their shared CloudFormation stack (`vega-v2-worker`). From a workstation, use `DEPLOY_COMPONENTS=worker AWS_PROFILE=statarena bash infra/aws/deploy.sh`. Worker mode uses the deployed worker and backfill counts. Full Deploy applies count changes together with the worker alarms.
+- `alerts`: deploys only `vega-v2-alerts` and `vega-v2-alerts-edge`, preserving the deployed worker, backfill, live, account, and Panna switches from the existing stacks. Refuses first install, unfinished full-Deploy state, and non-alert inputs (`WAF_MODE`, `IMPORT_ARCHIVES`, `WORKER_DESIRED_COUNT`, `BACKFILL_DESIRED_COUNT`). Accepts `DeployGrants` 2 or 3.
+- `auto`: reads the per-component deployed commits from `state.json` and classifies the git diff (`infra/aws/deploy_components.py`). If only `api`, `worker`, or `alerts` changed, it runs that component alone; if no backend component changed, it exits cleanly without touching AWS; if migrations, shared infrastructure, multiple components, missing history, or an unfinished full Deploy are detected, it falls back safely to `all`.
 
 Worker mode needs the existing `vega-v2-worker` stack on the commit's worker template, a pinned `TaskImageTag`, and `DeployGrants` 3 (see [The Deploy's grants](#the-deploys-grants-owner-once-before-the-next-deploy)). It takes the shared Deploy lock and verifies the SSM versions for the secrets referenced by the services. The full Deploy handles first installation, template or migration changes, secret rotation, and the recovery of an interrupted migration.
 
@@ -141,8 +147,7 @@ The workflow builds or reuses the commit's immutable image. It compares the core
 
 The CloudFormation update uses the deployed template and sets `ImageTag`. The final check verifies the stack parameters and the two ECS deployments, including their counts and the primary task definitions. A run with the same image still checks ECS. If the API response is lost during an update, rerun the same commit to reconcile the CloudFormation result and verify the services.
 
-
-When specifying a commit from a workstation, select one that includes worker mode. Secret versions use UTC timestamps. A worker run also accepts a matching legacy digest from the current workstation time zone.
+When specifying a commit from a workstation, select one that includes the requested component mode. Secret versions use UTC timestamps. A worker run also accepts a matching legacy digest from the current workstation time zone.
 
 The shared ECR repository keeps twenty images. Periodic full deployments refresh the migration, archive, and live image references. Use full Deploy to refresh a pin whose image has expired.
 

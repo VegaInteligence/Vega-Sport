@@ -467,6 +467,24 @@ class AlarmsOfGH204Test(unittest.TestCase):
         for needle in ("AWS/Lambda", "Duration", "p95", "Vega/Api", "Responses5xx", "vega-v2-api-route-5xx", "AWS/ECS", "vega-v2-backfill",
                        "AWS/Events", "AWS/RDS", "AWS/CloudFront", "us-east-1", "alarms", "stats pct(ms, 95) by route"):
             self.assertIn(needle, body, needle)
+        # GH204-f: conditional worker, backfill and live alarms are included in the Dashboard's Alarms widget when enabled.
+        for needle in ("WorkerDownAlarm.Arn", "WorkerRestartsAlarm.Arn", "BackfillDownAlarm.Arn",
+                       "BackfillRestartsAlarm.Arn", "LiveReadErrorsAlarm.Arn",
+                       "${WorkerAlarms}", "${BackfillAlarms}", "${LiveAlarms}"):
+            self.assertIn(needle, body, needle)
+        template_str = re.search(r"DashboardBody: !Sub\n\s+- \|\n((?: {10}.*\n)+)", body)[1]
+        base = {k: f"arn:aws:cloudwatch:us-east-2:361769570630:alarm:{k}" for k in
+                ("Errors", "Throttles", "Copies", "Slow", "P95", "Five", "Route", "Refused", "Memory", "Storage", "Cpu", "Connections")}
+        for w in ("", ',"arn:w-down","arn:w-rest"'):
+            for b in ("", ',"arn:b-down","arn:b-rest"'):
+                for lv in ("", ',"arn:l-err"'):
+                    rendered = template_str.replace("${AWS::Region}", "us-east-2")
+                    for k, v in {**base, "WorkerAlarms": w, "BackfillAlarms": b, "LiveAlarms": lv}.items():
+                        rendered = rendered.replace("${" + k + "}", v)
+                    doc = json.loads(rendered)
+                    alarm_widget = next(wid for wid in doc["widgets"] if wid["type"] == "alarm")
+                    expected_len = 12 + (2 if w else 0) + (2 if b else 0) + (1 if lv else 0)
+                    self.assertEqual(len(alarm_widget["properties"]["alarms"]), expected_len)
 
     def test_GH204_c_the_deploy_watches_the_backfill_as_it_sets_it(self):
         self.assertIn('watch_backfill=true; [ "$BACKFILL" = 0 ] && watch_backfill=false', self.deploy)
