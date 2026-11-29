@@ -1,6 +1,7 @@
 "use client";
 // /compte (VI-38, docs/COMPTES_SITE.md section 10): the account and the site's settings on one page, « Lettre »
 // (AccountLetter). Signed out, it sends the person to /connexion and back here.
+import "../account.css";
 import Layout from "../components/Layout.jsx";
 import AccountLetter from "../components/AccountLetter.jsx";
 import { useAccountPage } from "../components/AccountParts.jsx";

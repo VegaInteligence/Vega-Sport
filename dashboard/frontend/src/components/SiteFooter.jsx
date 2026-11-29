@@ -46,12 +46,14 @@ export default function SiteFooter({ href = plainHref, path }) {
             <Link
               className="site-footer-home"
               href={href("/")}
+              prefetch={false}
               aria-label="Vega Sport, vue d’ensemble"
             >
               <StatarenaLogo
                 className="site-footer-logo"
                 width={105}
                 height={56}
+                loading="lazy"
               />
             </Link>
           </div>
@@ -71,6 +73,7 @@ export default function SiteFooter({ href = plainHref, path }) {
                     <li key={destination}>
                       <Link
                         href={target}
+                        prefetch={destination === "/" ? false : undefined}
                         aria-current={
                           !external &&
                           path?.replace(/\/$/, "") ===

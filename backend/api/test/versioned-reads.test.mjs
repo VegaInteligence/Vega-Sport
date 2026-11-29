@@ -33,7 +33,15 @@ test("the same answer as the publication's, with its version and its own validat
     assert.match(response.headers.get("cache-control"), /s-maxage=30\b/);
     assert.match(pinned.response.headers.get("cache-control"), new RegExp(`s-maxage=${ttl}\\b`));
   }
-  assert.deepEqual((await get("/api/dashboard/manifest")).body.capabilities.versionedReads, { league: true, club: true, player: true, europeMatches: true });
+  assert.deepEqual((await get("/api/dashboard/manifest")).body.capabilities.versionedReads, {
+    league: true,
+    club: true,
+    player: true,
+    europeMatches: true,
+    home: true,
+    "home-local": true,
+    clubs: true,
+  });
 });
 
 test("whoever holds the answer is told it is unchanged in one statement", { skip }, async () => {

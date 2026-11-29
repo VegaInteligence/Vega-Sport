@@ -1,14 +1,15 @@
 "use client";
+import "../calendar.css";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import React, { useState } from "react";
+import React, { lazy, Suspense, useState } from "react";
 import Layout from "../components/Layout.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { Card, Empty, Pager, AsyncState } from "../components/UI.jsx";
 import { MatchLink } from "../components/MatchLink.jsx";
-import MatchDetail from "../components/MatchDetail.jsx";
+const MatchDetail = lazy(() => import("../components/MatchDetail.jsx"));
 import MatchSkeleton from "../components/MatchSkeleton.jsx";
-import UpcomingMatches from "../components/UpcomingMatches.jsx";
+const UpcomingMatches = lazy(() => import("../components/UpcomingMatches.jsx"));
 import { useResource, json } from "../services/resources.js";
 import { loadRemoteMatch } from "../services/remote-match.js";
 import {
@@ -19,7 +20,9 @@ import { ResearchLists, useHasSaved } from "../components/ResearchUI.jsx";
 import useFavourites from "../hooks/useFavourites.js";
 import { favouritesFirstWithinDay, involvesFavourite, matchesLeague } from "../services/preference-effects.js";
 import usePreselect from "../hooks/usePreselect.js";
-import WorldCupArchiveMatch from "../components/WorldCupArchiveMatch.jsx";
+const WorldCupArchiveMatch = lazy(
+  () => import("../components/WorldCupArchiveMatch.jsx"),
+);
 import CalendarPage from "../components/CalendarPage.jsx";
 import CalendarSkeleton from "../components/CalendarSkeleton.jsx";
 function RemoteDetail({ id }) {
@@ -33,7 +36,11 @@ function RemoteDetail({ id }) {
     );
   return (
     <AsyncState resource={resource} loading={<MatchSkeleton />}>
-      {(match) => <MatchDetail key={match.id} match={match} />}
+      {(match) => (
+        <Suspense fallback={<MatchSkeleton />}>
+          <MatchDetail key={match.id} match={match} />
+        </Suspense>
+      )}
     </AsyncState>
   );
 }
@@ -110,16 +117,22 @@ export default function MatchesPage() {
       }
     >
       {archived ? (
-        <WorldCupArchiveMatch matchKey={archived} />
+        <Suspense fallback={<MatchSkeleton />}>
+          <WorldCupArchiveMatch matchKey={archived} />
+        </Suspense>
       ) : id ? (
         <>
           {selected ? (
-            <MatchDetail key={selected.id} match={selected} />
+            <Suspense fallback={<MatchSkeleton />}>
+              <MatchDetail key={selected.id} match={selected} />
+            </Suspense>
           ) : fixture ? (
-            <MatchDetail
-              key={fixture.id}
-              match={f.client.normalizedRemote(fixture)}
-            />
+            <Suspense fallback={<MatchSkeleton />}>
+              <MatchDetail
+                key={fixture.id}
+                match={f.client.normalizedRemote(fixture)}
+              />
+            </Suspense>
           ) : (
             <RemoteDetail id={id} />
           )}
@@ -127,7 +140,9 @@ export default function MatchesPage() {
       ) : saved ? (
         <ResearchLists kind="matches" />
       ) : upcoming ? (
-        <UpcomingMatches />
+        <Suspense fallback={null}>
+          <UpcomingMatches />
+        </Suspense>
       ) : (
         <Card title="Résultats">
           {results.slice((current - 1) * 30, current * 30).map((m) => (

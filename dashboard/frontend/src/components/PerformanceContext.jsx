@@ -1,3 +1,4 @@
+import "../season-profile.css";
 import React from "react";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { Media } from "./UI.jsx";

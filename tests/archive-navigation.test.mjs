@@ -355,6 +355,7 @@ async function archiveFixture({
     filename,
   })(
     (name) => {
+      if (name.endsWith(".css")) return {};
       if (!(name in stubs)) throw Error("Unexpected import " + name);
       return stubs[name];
     },

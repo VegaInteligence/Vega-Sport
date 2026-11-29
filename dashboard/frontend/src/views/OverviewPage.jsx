@@ -1,4 +1,6 @@
 "use client";
+import "../home.css";
+import "../home-pills.css";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -18,6 +20,12 @@ import {
 import {
   resolveHomeCountry,
 } from "../services/home-country.js";
+import { isExplicitPublication } from "../services/publication-change.js";
+import {
+  fetchVisitorCountry,
+  readCachedVisitorCountry,
+  writeCachedVisitorCountry,
+} from "../services/visitor-country.js";
 import {
   HOME_PRIORITY,
   localLeagues,
@@ -100,16 +108,21 @@ function useHomeCountry(f) {
   // undefined: not asked yet; null: asked, nothing detected.
   const [detected, setDetected] = useState(bootstrap?.visitorCountry);
   useEffect(() => {
+    if (bootstrap?.visitorCountry)
+      writeCachedVisitorCountry(bootstrap.visitorCountry);
+  }, [bootstrap?.visitorCountry]);
+  useEffect(() => {
     if (choice || detected !== undefined) return undefined;
-    const controller = new AbortController(),
-      timer = setTimeout(() => controller.abort(), 2500);
-    fetch("/api/visitor-country", { cache: "no-store", signal: controller.signal })
-      .then((response) => (response.ok ? response.json() : {}))
-      .then((body) => setDetected(body.country || null))
-      .catch(() => !controller.signal.aborted && setDetected(null))
-      .finally(() => clearTimeout(timer));
+    const cached = readCachedVisitorCountry();
+    if (cached.country && cached.fresh) {
+      setDetected(cached.country);
+      return undefined;
+    }
+    const controller = new AbortController();
+    fetchVisitorCountry({ signal: controller.signal }).then((country) => {
+      if (!controller.signal.aborted) setDetected(country);
+    });
     return () => {
-      clearTimeout(timer);
       controller.abort();
     };
   }, [choice, detected]);
@@ -349,10 +362,17 @@ function CompactOverview() {
         .sort()
         .slice(0, 100)
         .join(","),
+    generation = compactGeneration(f.manifest),
+    versionedHome =
+      !isExplicitPublication(generation) &&
+      f.manifest.capabilities?.versionedReads?.home === true,
+    versionedLocal =
+      !isExplicitPublication(generation) &&
+      f.manifest.capabilities?.versionedReads?.["home-local"] === true,
     common = {
       season: f.season,
       leagues: scopeKey,
-      generation: compactGeneration(f.manifest),
+      generation,
       archive: archived ? 1 : undefined,
     },
     favourites = { personalTeams: saved("clubs"), personalPlayers: saved("players") },
@@ -361,7 +381,7 @@ function CompactOverview() {
     // scope and cached as such; the favourites are a small personal read of their own.
     summary = useCompactRead(
       "home",
-      common,
+      versionedHome ? { ...common, versioned: 1 } : common,
       { clock: Math.floor(now / 300_000), refreshManifest: f.refreshManifest },
     ),
     personal = useCompactRead(
@@ -377,7 +397,12 @@ function CompactOverview() {
   // only. Its matches enter the existing cards (home-priority.js); no card of its own.
   const local = useCompactRead(
     "home-local",
-    { season: f.season, country, generation: compactGeneration(f.manifest) },
+    {
+      season: f.season,
+      country,
+      generation,
+      ...(versionedLocal ? { versioned: 1 } : {}),
+    },
     {
       enabled:
         Boolean(country) && !archived && supportsCompactRead(f.manifest, "home-local"),
@@ -638,6 +663,7 @@ function OverviewContent({
                 season: f.manifest.defaultSeason,
                 league: "",
               })}
+              prefetch={false}
             >
               Voir la saison en cours
             </Link>

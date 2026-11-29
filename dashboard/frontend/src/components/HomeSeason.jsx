@@ -333,7 +333,11 @@ export function NextMatches({ highlights, ranks, competitions, now }) {
                 : "Les 7 prochains jours"}
           </h2>
         </div>
-        <Link className="inline-link" href={f.href("/calendrier/")}>
+        <Link
+          className="inline-link"
+          href={f.href("/matchs/")}
+          prefetch={false}
+        >
           Calendrier <Icon name="arrow" />
         </Link>
       </div>

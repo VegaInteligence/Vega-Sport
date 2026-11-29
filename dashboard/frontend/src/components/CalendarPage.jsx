@@ -4,6 +4,7 @@
  * Compétition · search; the week's seven days in one strip, each with its number of matches; the chosen day's matches
  * on one 22 px card, by competition, results and matches to come together. The week is read by pages of 50
  * (services/calendar-week.js); choosing another day of it reads nothing. */
+import "../calendar.css";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import React, { useEffect, useMemo, useRef, useState } from "react";

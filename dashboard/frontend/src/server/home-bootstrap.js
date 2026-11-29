@@ -15,11 +15,12 @@ import {
 import { resolveHomeCountry } from "../services/home-country.js";
 
 const origin = process.env.NEXT_PUBLIC_API_ORIGIN || API_ORIGIN;
-async function serverJson(path) {
+const BOOTSTRAP_BUDGET_MS = 2000;
+async function serverJson(path, { revalidate = 60, signal } = {}) {
   const response = await fetch(origin + path, {
-    cache: "no-store",
+    next: { revalidate },
     headers: edgeKeyHeaders(),
-    signal: AbortSignal.timeout(7000),
+    signal: signal || AbortSignal.timeout(BOOTSTRAP_BUDGET_MS),
   });
   if (!response.ok)
     throw new Error(`Initial data unavailable (${response.status})`);
@@ -45,7 +46,11 @@ export async function prepareHomeBootstrap(
   const state = normalized.clientOnly
     ? normalizeHomeState(DEFAULT_HOME_STATE)
     : normalized;
-  const manifest = await fetchJson("/api/dashboard/manifest");
+  const budget = fetchJson === serverJson ? AbortSignal.timeout(BOOTSTRAP_BUDGET_MS) : undefined;
+  const manifest = await fetchJson("/api/dashboard/manifest", {
+    revalidate: 15,
+    signal: budget,
+  });
   const resources = { manifest };
   const visitorCountry = /^[A-Z]{2}$/.test(country || "") ? country : null;
   const result = {
@@ -88,11 +93,15 @@ export async function prepareHomeBootstrap(
           ? null
           : [...europeFocusIds(manifest)];
   const generation = compactGeneration(manifest);
+  const versionedHome = manifest.capabilities?.versionedReads?.home === true;
+  const versionedLocal =
+    manifest.capabilities?.versionedReads?.["home-local"] === true;
   const params = {
     season,
     leagues: compactScope(ids),
     generation,
     archive: archiveSeason(season, manifest.defaultSeason, now) ? 1 : undefined,
+    ...(versionedHome ? { versioned: 1 } : {}),
     // The common read takes no favourites: they have their own read, client side.
   };
   const media = manifest.capabilities.resolvedMedia ? { media: 1 } : {};
@@ -101,18 +110,42 @@ export async function prepareHomeBootstrap(
     result.homeCountry &&
     !params.archive &&
     manifest.capabilities.compactReads["home-local"] === true
-      ? { season, country: result.homeCountry, generation }
+      ? {
+          season,
+          country: result.homeCountry,
+          generation,
+          ...(versionedLocal ? { versioned: 1 } : {}),
+        }
       : null;
+  const httpQuery = (named, isVersioned) => {
+    const { versioned: _v, ...rest } = named;
+    return compactQuery({
+      ...rest,
+      ...(isVersioned ? { generation: undefined } : {}),
+      ...media,
+    });
+  };
   const [summary, local] = await Promise.all([
-    fetchJson(`/api/read/home?${compactQuery({ ...params, ...media })}`),
+    fetchJson(`/api/read/home?${httpQuery(params, versionedHome)}`, {
+      revalidate: 60,
+      signal: budget,
+    }),
     localParams
       ? fetchJson(
-          `/api/read/home-local?${compactQuery({ ...localParams, ...media })}`,
+          `/api/read/home-local?${httpQuery(localParams, versionedLocal)}`,
+          { revalidate: 60, signal: budget },
         ).catch(() => null)
       : null,
   ]);
-  if (!summary.data || String(summary.meta?.generation) !== String(generation))
-    return result;
+  const summaryValid = versionedHome
+    ? Boolean(summary?.data && summary.meta?.generation != null)
+    : Boolean(
+        summary?.data &&
+          String(summary.meta?.generation) === String(generation),
+      );
+  if (!summaryValid) return result;
+  if (versionedHome && generation && summary.meta)
+    summary.meta = { ...summary.meta, generation: String(generation) };
   resources[`compact-catalogue:${season}:home:${generation}`] = {
     meta: { retrievedAt: manifest.retrievedAt, storage: manifest.storage },
     competitions: compactCatalogue(manifest, season),
@@ -125,10 +158,18 @@ export async function prepareHomeBootstrap(
   resources[
     `compact:home:${compactQuery(params)}:${Math.floor(now / 300_000)}`
   ] = summary;
-  if (local?.data && String(local.meta?.generation) === String(generation))
+  const localValid = versionedLocal
+    ? Boolean(local?.data && local.meta?.generation != null)
+    : Boolean(
+        local?.data && String(local.meta?.generation) === String(generation),
+      );
+  if (localValid) {
+    if (versionedLocal && generation && local.meta)
+      local.meta = { ...local.meta, generation: String(generation) };
     resources[
       `compact:home-local:${compactQuery(localParams)}:${Math.floor(now / 300_000)}`
     ] = local;
+  }
   result.homeReady = true;
   result.media =
     summary.media || local?.media

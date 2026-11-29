@@ -85,6 +85,11 @@ test("competition page renders a result-derived league table and its limits", as
     "../hooks/ResearchContext.jsx": { useResearch: () => null },
     "../services/standings-zones.js": await import("../dashboard/frontend/src/services/standings-zones.js"),
     "../services/competition-standings.js": standings,
+    "../services/visitor-country.js": {
+      readCachedVisitorCountry: () => ({ country: null, fresh: false }),
+      fetchVisitorCountry: async () => null,
+      writeCachedVisitorCountry: () => {},
+    },
     "../services/competition-selector.js": selector,
     "../services/season-snapshot-fixtures.js": { seasonSnapshotFixtures: async (_f, scoped, c, s) => scoped.fixtures.get(c.id + ":" + s) },
     "../services/cup-catalog.js": cups,
@@ -115,7 +120,7 @@ test("competition page renders a result-derived league table and its limits", as
   const standingsCode = babel.transformSync(standingsSource, { presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename: standingsFile }).code;
   const standingsModule = { exports: {} };
   vm.runInThisContext("(function(require,module,exports){" + standingsCode + "\n})", { filename: standingsFile })(
-    (name) => { if (!(name in stubs)) throw Error("Unexpected import " + name); return stubs[name]; },
+    (name) => { if (name.endsWith(".css")) return {}; if (!(name in stubs)) throw Error("Unexpected import " + name); return stubs[name]; },
     standingsModule, standingsModule.exports,
   );
   stubs["../components/CompetitionStandings.jsx"] = { __esModule: true, default: standingsModule.exports.default };
@@ -126,6 +131,7 @@ test("competition page renders a result-derived league table and its limits", as
   const editionModule = { exports: {} };
   vm.runInThisContext("(function(require,module,exports){" + editionCode + "\n})", { filename: editionFile })(
     (name) => {
+      if (name.endsWith(".css")) return {};
       const key = name in stubs ? name : name.replace(/^\.\//, "../components/");
       if (!(key in stubs)) throw Error("Unexpected import " + name);
       return stubs[key];
@@ -138,7 +144,7 @@ test("competition page renders a result-derived league table and its limits", as
   const compiled = babel.transformSync(source, { presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename }).code;
   const mod = { exports: {} };
   const run = vm.runInThisContext("(function(require,module,exports){" + compiled + "\n})", { filename });
-  run((name) => { if (!(name in stubs)) throw Error("Unexpected import " + name); return stubs[name]; }, mod, mod.exports);
+  run((name) => { if (name.endsWith(".css")) return {}; if (!(name in stubs)) throw Error("Unexpected import " + name); return stubs[name]; }, mod, mod.exports);
   const html = renderToStaticMarkup(elem(mod.exports.default));
   assert.match(html, /Classement calculé à partir des résultats disponibles/);
   // § 82: no row of cards nor « Toutes les compétitions » page; the bar chooses (its lists), Archives beside it.
