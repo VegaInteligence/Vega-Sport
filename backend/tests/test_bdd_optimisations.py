@@ -122,11 +122,15 @@ class BddOptimisationsTest(unittest.TestCase):
         self.x("DELETE FROM ops.archive_removals WHERE kind = 'match' AND id = 888881")
 
     def test_GH175_version_totals_o1_counter_and_incremental_refresh_editions(self):
-        # Counter table exists and matches sum(version) across INSERT, UPDATE, DELETE.
+        # Counter table and lock-free ops.version_total() / compact_version_totals() match sum(version) across INSERT, UPDATE, DELETE.
         self.assertIsNotNone(self.x("SELECT to_regclass('ops.version_totals')").fetchone()[0])
+        self.assertIsNotNone(self.x("SELECT to_regclass('ops.version_deltas')").fetchone()[0])
+        self.assertIsNotNone(self.x("SELECT to_regprocedure('ops.version_total()')").fetchone()[0])
+        self.assertIsNotNone(self.x("SELECT to_regprocedure('ops.compact_version_totals()')").fetchone()[0])
+
         def check_equal():
             expected = self.x("SELECT coalesce(sum(version), 0)::bigint FROM ops.resource_versions").fetchone()[0]
-            actual = self.x("SELECT total FROM ops.version_totals WHERE id = 1").fetchone()[0]
+            actual = self.x("SELECT ops.version_total()").fetchone()[0]
             self.assertEqual(actual, expected)
 
         check_equal()
@@ -134,7 +138,12 @@ class BddOptimisationsTest(unittest.TestCase):
         check_equal()
         self.x("UPDATE ops.resource_versions SET version = version + 5 WHERE resource_kind = 'home' AND resource_id = 991")
         check_equal()
+        self.x("SELECT ops.compact_version_totals()")
+        self.assertEqual(self.x("SELECT count(*) FROM ops.version_deltas").fetchone()[0], 0)
+        check_equal()
         self.x("DELETE FROM ops.resource_versions WHERE resource_kind = 'home' AND resource_id = 991")
+        check_equal()
+        self.x("SELECT ops.compact_version_totals()")
         check_equal()
 
         # ops.refresh_editions(integer[]) exists alongside zero-arg ops.refresh_editions().
@@ -142,6 +151,98 @@ class BddOptimisationsTest(unittest.TestCase):
         self.assertIsNotNone(self.x("SELECT to_regprocedure('ops.refresh_editions()')").fetchone()[0])
         # Calling incremental refresh with empty array is a fast no-op.
         self.assertEqual(self.x("SELECT ops.refresh_editions(ARRAY[]::integer[])").fetchone()[0], 0)
+
+    def test_GH175_concurrent_resource_versions_no_deadlock_on_version_totals(self):
+        # Codex P1 on PR #302: concurrent writers updating ops.resource_versions rows in overlapping sets must not
+        # deadlock on a singleton ops.version_totals row lock.
+        self.x("INSERT INTO ops.resource_versions(resource_kind, resource_id, version) VALUES ('competition_season', 7701, 1), ('home', 7702, 1) ON CONFLICT DO NOTHING")
+        c1 = psycopg.connect(DSN, autocommit=False)
+        c2 = psycopg.connect(DSN, autocommit=False)
+        self.addCleanup(c1.close)
+        self.addCleanup(c2.close)
+        c1.execute("SET statement_timeout = '5s'")
+        c2.execute("SET statement_timeout = '5s'")
+        errors = []
+        c2_started = threading.Event()
+
+        def worker_c2():
+            try:
+                c2_started.set()
+                c2.execute("UPDATE ops.resource_versions SET version = version + 1 WHERE resource_kind = 'home' AND resource_id = 7702")
+                time.sleep(0.3)
+                c2.commit()
+            except BaseException as exc:
+                errors.append(exc)
+                c2.rollback()
+
+        try:
+            c1.execute("UPDATE ops.resource_versions SET version = version + 1 WHERE resource_kind = 'competition_season' AND resource_id = 7701")
+            t = threading.Thread(target=worker_c2)
+            t.start()
+            c2_started.wait(timeout=2.0)
+            time.sleep(0.15)
+            c1.execute("UPDATE ops.resource_versions SET version = version + 1 WHERE resource_kind = 'home' AND resource_id = 7702")
+            c1.commit()
+            t.join(timeout=6.0)
+            self.assertFalse(t.is_alive(), "concurrent writer hung")
+            self.assertEqual(errors, [], f"concurrent resource_versions writer failed: {errors}")
+        finally:
+            self.x("DELETE FROM ops.resource_versions WHERE (resource_kind = 'competition_season' AND resource_id = 7701) OR (resource_kind = 'home' AND resource_id = 7702)")
+
+    def test_GH175_full_refresh_drains_dirty_first_and_family_state_watermark_marks_dirty(self):
+        # Codex P2 #3 on PR #302: ops.refresh_editions must drain ops.dirty_editions BEFORE reading scoped_matches
+        # so concurrent dirty markers committed during a full refresh are never wiped afterward.
+        defn = self.x("SELECT pg_get_functiondef('ops.refresh_editions(integer[])'::regprocedure)").fetchone()[0]
+        del_pos = defn.find("DELETE FROM ops.dirty_editions")
+        cte_pos = defn.find("WITH scoped_matches AS")
+        self.assertGreater(del_pos, 0, "expected DELETE FROM ops.dirty_editions in ops.refresh_editions")
+        self.assertGreater(cte_pos, 0, "expected WITH scoped_matches AS in ops.refresh_editions")
+        self.assertLess(del_pos, cte_pos, "DELETE FROM ops.dirty_editions must execute before WITH scoped_matches AS")
+
+        # Codex P2 #4 on PR #302: advancing ops.family_state.last_success_at without bumping ops.resource_versions
+        # (unchanged-fingerprint fetch) must still mark the match's edition dirty so agg.editions.retrieved_at updates.
+        from vega.worker import publish
+
+        t0 = datetime(2026, 11, 29, 10, 0, 0, tzinfo=timezone.utc)
+        t1 = datetime(2026, 11, 29, 10, 10, 0, tzinfo=timezone.utc)
+        self.x("INSERT INTO core.seasons(id, label) VALUES (2025, '2025/2026') ON CONFLICT DO NOTHING")
+        self.x("INSERT INTO core.competitions(id, name, kind) VALUES (7710, 'Watermark League', 'league') ON CONFLICT DO NOTHING")
+        self.x("INSERT INTO core.competition_seasons(id, competition_id, season_id, native_label, is_current) VALUES (7710, 7710, 2025, '2025/2026', true) ON CONFLICT DO NOTHING")
+        self.x("INSERT INTO core.teams(id, name) VALUES (7711, 'WM Home'), (7712, 'WM Away') ON CONFLICT DO NOTHING")
+        self.x("INSERT INTO core.matches(id, competition_season_id, season_id, source, status, home_team_id, away_team_id, match_date) VALUES (77101, 7710, 2025, 'pitchapi', 'finished', 7711, 7712, DATE '2026-11-28') ON CONFLICT DO NOTHING")
+        self.x("INSERT INTO ops.family_state(match_id, family, status, last_success_at, last_attempt_at) VALUES (77101, 'summary', 'ok', %s, %s) ON CONFLICT (match_id, family) DO UPDATE SET last_success_at = EXCLUDED.last_success_at", (t0, t0))
+        self.x("INSERT INTO ops.resource_versions(resource_kind, resource_id, version) VALUES ('competition_season', 7710, 1) ON CONFLICT (resource_kind, resource_id) DO UPDATE SET version = ops.resource_versions.version + 1")
+        try:
+            publish(self.db, t0, force=True)
+            self.assertEqual(
+                self.x("SELECT retrieved_at FROM agg.editions WHERE competition_season_id = 7710").fetchone()[0],
+                t0,
+            )
+            self.assertEqual(self.x("SELECT count(*) FROM ops.dirty_editions WHERE competition_season_id = 7710").fetchone()[0], 0)
+
+            # Unchanged-fingerprint fetch: ONLY last_success_at advances, NO resource_versions bump for edition 7710.
+            self.x("UPDATE ops.family_state SET last_success_at = %s, last_attempt_at = %s WHERE match_id = 77101 AND family = 'summary'", (t1, t1))
+            self.assertEqual(
+                self.x("SELECT count(*) FROM ops.dirty_editions WHERE competition_season_id = 7710").fetchone()[0],
+                1,
+                "advancing ops.family_state.last_success_at must mark the edition dirty",
+            )
+            # Trigger an incremental publish via an unrelated resource bump.
+            self.x("INSERT INTO ops.resource_versions(resource_kind, resource_id, version) VALUES ('home', 7719, 1) ON CONFLICT (resource_kind, resource_id) DO UPDATE SET version = ops.resource_versions.version + 1")
+            publish(self.db, t1, force=False)
+            self.assertEqual(
+                self.x("SELECT retrieved_at FROM agg.editions WHERE competition_season_id = 7710").fetchone()[0],
+                t1,
+                "incremental publish must advance agg.editions.retrieved_at after watermark-only fetch",
+            )
+        finally:
+            self.x("DELETE FROM ops.resource_versions WHERE (resource_kind = 'home' AND resource_id = 7719) OR (resource_kind = 'competition_season' AND resource_id = 7710)")
+            self.x("DELETE FROM ops.family_state WHERE match_id = 77101")
+            self.x("DELETE FROM core.matches WHERE id = 77101")
+            self.x("DELETE FROM agg.editions WHERE competition_season_id = 7710")
+            self.x("DELETE FROM core.competition_seasons WHERE id = 7710")
+            self.x("DELETE FROM core.competitions WHERE id = 7710")
+            self.x("DELETE FROM core.teams WHERE id IN (7711, 7712)")
 
     def test_GH176_hot_table_reloptions_fetch_jobs_index_and_calculator_noop_skip(self):
         # Superseded fetch_jobs_pending index removed.
@@ -207,8 +308,36 @@ class BddOptimisationsTest(unittest.TestCase):
                 blocker.rollback()
 
     def test_GH184_archive_seasons_function_prunes_non_archive_match_events(self):
+        # Codex P1 on PR #302: agg.refresh_archive_seasons() must dynamically prune to actual archive seasons
+        # without dropping post-2020 archive goal counts (e.g. 2021/2022 competitions PitchAPI lacks).
         defn = self.x("SELECT pg_get_functiondef('agg.refresh_archive_seasons()'::regprocedure)").fetchone()[0]
-        self.assertIn("season_id <= 2020", defn)
+        self.assertNotIn("season_id <= 2020", defn, "must not hardcode a 2020 cutoff")
+        self.assertIn("archive_seasons", defn)
+        self.assertIn("m.season_id = e.season_id", defn)
+
+        from vega.store import Store
+        Store(self.db).season("2021/2022")
+        Store(self.db).season("2025/2026")
+        self.x("INSERT INTO core.competitions(id, name, kind) VALUES (7720, 'Post2020 Archive Cup', 'league') ON CONFLICT DO NOTHING")
+        self.x("INSERT INTO core.competition_seasons(id, competition_id, season_id, native_label, archive_key) VALUES (7721, 7720, 2021, '2021/2022', 'test_post2020') ON CONFLICT DO NOTHING")
+        self.x("INSERT INTO core.competition_seasons(id, competition_id, season_id, native_label) VALUES (7725, 7720, 2025, '2025/2026') ON CONFLICT DO NOTHING")
+        self.x("INSERT INTO core.teams(id, name) VALUES (7721, 'Arc Home'), (7722, 'Arc Away') ON CONFLICT DO NOTHING")
+        self.x("INSERT INTO core.matches(id, competition_season_id, season_id, source, status, home_team_id, away_team_id, home_score, away_score, match_date, archive_key) VALUES (77201, 7721, 2021, 'openfootball', 'finished', 7721, 7722, 2, 0, DATE '2021-09-10', 'r:test_post2020:1') ON CONFLICT DO NOTHING")
+        self.x("INSERT INTO core.matches(id, competition_season_id, season_id, source, status, home_team_id, away_team_id, home_score, away_score, match_date) VALUES (77205, 7725, 2025, 'pitchapi', 'finished', 7721, 7722, 1, 0, DATE '2025-09-10') ON CONFLICT DO NOTHING")
+        self.x("INSERT INTO core.match_events(season_id, match_id, seq, event_type, team_id, minute) VALUES (2021, 77201, 1, 'goal', 7721, 12), (2021, 77201, 2, 'goal', 7721, 55), (2025, 77205, 1, 'goal', 7721, 30)")
+        try:
+            self.x("SELECT agg.refresh_archive_seasons()")
+            row_2021 = self.x("SELECT goal_matches, goal_events FROM agg.archive_seasons WHERE season_id = 2021").fetchone()
+            self.assertEqual(row_2021, (1, 2), "post-2020 archive goal counts must be preserved")
+            row_2025 = self.x("SELECT 1 FROM agg.archive_seasons WHERE season_id = 2025").fetchone()
+            self.assertIsNone(row_2025, "non-archive PitchAPI season must not appear in agg.archive_seasons")
+        finally:
+            self.x("DELETE FROM core.match_events WHERE match_id IN (77201, 77205)")
+            self.x("DELETE FROM core.matches WHERE id IN (77201, 77205)")
+            self.x("DELETE FROM core.competition_seasons WHERE id IN (7721, 7725)")
+            self.x("DELETE FROM core.competitions WHERE id = 7720")
+            self.x("DELETE FROM core.teams WHERE id IN (7721, 7722)")
+            self.x("SELECT agg.refresh_archive_seasons()")
 
 
 if __name__ == "__main__":

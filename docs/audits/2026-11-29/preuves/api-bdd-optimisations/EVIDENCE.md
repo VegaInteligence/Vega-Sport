@@ -82,7 +82,7 @@ Mesurés sur un payload réaliste de 310 apparitions `/api/read/club?include=app
 
 ## Résultats des suites de tests
 
-- `test_bdd_optimisations` (8 tests rouges-avant-code) : **8/8 PASS**
+- `test_bdd_optimisations` (10 tests rouges-avant-code, incluant les 4 correctifs revue Codex : absence de deadlock concurrent `ops.version_deltas`, drainage `ops.dirty_editions` avant lecture, watermark `ops.family_state.last_success_at`, préservation des buts d'archives post-2020) : **10/10 PASS**
 - `test_archive_removal_guards` : **9/9 PASS**
 - `test_calculator` : **13/13 PASS**
 - `test_deploy_migrations` (avec `187`, `188`, `189`) : **6/6 PASS**

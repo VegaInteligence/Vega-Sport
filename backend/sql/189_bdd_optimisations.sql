@@ -7,11 +7,11 @@
 --    instead of per-row SECURITY DEFINER api.public_id().
 -- 3. #174 (B4): Replace row-level to_jsonb(NEW) archive removal triggers with set-based FOR EACH STATEMENT
 --    (REFERENCING NEW TABLE) triggers on non-partitioned tables; add empty-tombstone fast path for partitioned tables.
--- 4. #175 (B5): Maintain O(1) ops.version_totals counter via statement triggers on ops.resource_versions, and add
---    incremental ops.refresh_editions(only_editions integer[] DEFAULT NULL).
+-- 4. #175 (B5): Maintain lock-free O(1) ops.version_totals + ops.version_deltas counter via statement triggers on
+--    ops.resource_versions, track edition watermarks on ops.family_state, and add incremental ops.refresh_editions().
 -- 5. #176 (B6): Drop superseded ops.fetch_jobs_pending index; tune fillfactor and autovacuum on hot tables.
 -- 6. #178 (B8): Add ops.purge_old_fetch_log(retain_months integer DEFAULT 3) to drop old monthly partitions.
--- 7. #184 (F5): Prune non-archive core.match_events partitions (season_id <= 2020) in agg.refresh_archive_seasons().
+-- 7. #184 (F5): Dynamically prune non-archive core.match_events partitions in agg.refresh_archive_seasons().
 SET LOCAL lock_timeout = '3s';
 
 -- 1. Search trigram & prefix indexes (#177 B7) ------------------------------------------------------------------------
@@ -163,13 +163,20 @@ BEGIN
   END LOOP;
 END $$;
 
--- 4. O(1) version_totals counter & incremental ops.refresh_editions (#175 B5) -----------------------------------------
+-- 4. Lock-free O(1) version_totals counter & incremental ops.refresh_editions (#175 B5) -------------------------------
+-- Append-only ops.version_deltas avoids row-lock contention and deadlocks across concurrent ops.resource_versions
+-- writers; ops.compact_version_totals() folds committed deltas into ops.version_totals on publish.
 CREATE TABLE ops.version_totals (
   id smallint PRIMARY KEY CHECK (id = 1),
   total bigint NOT NULL DEFAULT 0
 );
 INSERT INTO ops.version_totals (id, total)
 SELECT 1, coalesce(sum(version), 0)::bigint FROM ops.resource_versions;
+
+CREATE TABLE ops.version_deltas (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  delta bigint NOT NULL
+) WITH (autovacuum_vacuum_scale_factor = 0.01, autovacuum_vacuum_cost_delay = 0);
 
 CREATE TABLE ops.dirty_editions (
   competition_season_id integer PRIMARY KEY
@@ -179,14 +186,44 @@ CREATE TRIGGER archive_removed_competition_season_id_ins AFTER INSERT ON ops.dir
 CREATE TRIGGER archive_removed_competition_season_id_upd AFTER UPDATE ON ops.dirty_editions
   REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION ops.reject_removed_archive_edition_stmt();
 
-REVOKE ALL ON ops.version_totals, ops.dirty_editions FROM PUBLIC;
-GRANT SELECT ON ops.version_totals TO vega_collect, vega_calc;
+REVOKE ALL ON ops.version_totals, ops.version_deltas, ops.dirty_editions FROM PUBLIC;
+GRANT SELECT ON ops.version_totals, ops.version_deltas TO vega_collect, vega_calc;
 GRANT SELECT, DELETE ON ops.dirty_editions TO vega_collect, vega_calc;
+
+CREATE FUNCTION ops.version_total() RETURNS bigint
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
+  SELECT (SELECT total FROM ops.version_totals WHERE id = 1)
+       + coalesce((SELECT sum(delta) FROM ops.version_deltas), 0)::bigint;
+$$;
+
+CREATE FUNCTION ops.compact_version_totals() RETURNS bigint
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE
+  new_total bigint;
+BEGIN
+  PERFORM pg_advisory_xact_lock(92005, 0);
+  WITH drained AS (
+    DELETE FROM ops.version_deltas RETURNING delta
+  )
+  UPDATE ops.version_totals
+  SET total = total + coalesce((SELECT sum(delta) FROM drained), 0)
+  WHERE id = 1
+  RETURNING total INTO new_total;
+  RETURN new_total;
+END $$;
+
+REVOKE ALL ON FUNCTION ops.version_total(), ops.compact_version_totals() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION ops.version_total(), ops.compact_version_totals() TO vega_collect, vega_calc;
 
 CREATE FUNCTION ops.version_totals_ins() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE
+  d bigint;
 BEGIN
-  UPDATE ops.version_totals SET total = total + (SELECT coalesce(sum(version), 0)::bigint FROM new_rows) WHERE id = 1;
+  SELECT coalesce(sum(version), 0)::bigint INTO d FROM new_rows;
+  IF d <> 0 THEN
+    INSERT INTO ops.version_deltas (delta) VALUES (d);
+  END IF;
   INSERT INTO ops.dirty_editions (competition_season_id)
   SELECT DISTINCT resource_id FROM new_rows WHERE resource_kind = 'competition_season'
   ON CONFLICT DO NOTHING;
@@ -195,11 +232,15 @@ END $$;
 
 CREATE FUNCTION ops.version_totals_upd() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE
+  d bigint;
 BEGIN
-  UPDATE ops.version_totals
-  SET total = total + (SELECT coalesce(sum(version), 0)::bigint FROM new_rows)
-                    - (SELECT coalesce(sum(version), 0)::bigint FROM old_rows)
-  WHERE id = 1;
+  SELECT (SELECT coalesce(sum(version), 0)::bigint FROM new_rows)
+       - (SELECT coalesce(sum(version), 0)::bigint FROM old_rows)
+  INTO d;
+  IF d <> 0 THEN
+    INSERT INTO ops.version_deltas (delta) VALUES (d);
+  END IF;
   INSERT INTO ops.dirty_editions (competition_season_id)
   SELECT DISTINCT resource_id FROM new_rows WHERE resource_kind = 'competition_season'
   ON CONFLICT DO NOTHING;
@@ -208,8 +249,13 @@ END $$;
 
 CREATE FUNCTION ops.version_totals_del() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE
+  d bigint;
 BEGIN
-  UPDATE ops.version_totals SET total = total - (SELECT coalesce(sum(version), 0)::bigint FROM old_rows) WHERE id = 1;
+  SELECT -coalesce(sum(version), 0)::bigint INTO d FROM old_rows;
+  IF d <> 0 THEN
+    INSERT INTO ops.version_deltas (delta) VALUES (d);
+  END IF;
   INSERT INTO ops.dirty_editions (competition_season_id)
   SELECT DISTINCT resource_id FROM old_rows WHERE resource_kind = 'competition_season'
   ON CONFLICT DO NOTHING;
@@ -219,12 +265,46 @@ END $$;
 CREATE FUNCTION ops.version_totals_trunc() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 BEGIN
+  PERFORM pg_advisory_xact_lock(92005, 0);
+  DELETE FROM ops.version_deltas;
   UPDATE ops.version_totals SET total = 0 WHERE id = 1;
   DELETE FROM ops.dirty_editions;
   RETURN NULL;
 END $$;
 
-REVOKE ALL ON FUNCTION ops.version_totals_ins(), ops.version_totals_upd(), ops.version_totals_del(), ops.version_totals_trunc() FROM PUBLIC;
+CREATE FUNCTION ops.family_state_dirty_editions_ins() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+  INSERT INTO ops.dirty_editions (competition_season_id)
+  SELECT DISTINCT m.competition_season_id
+  FROM new_rows n
+  JOIN core.matches m ON m.id = n.match_id
+  JOIN core.competition_seasons cs
+    ON cs.id = m.competition_season_id AND cs.archive_key IS NULL AND cs.cup_key IS NULL
+  WHERE n.last_success_at IS NOT NULL
+  ON CONFLICT DO NOTHING;
+  RETURN NULL;
+END $$;
+
+CREATE FUNCTION ops.family_state_dirty_editions_upd() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+  INSERT INTO ops.dirty_editions (competition_season_id)
+  SELECT DISTINCT m.competition_season_id
+  FROM new_rows n
+  JOIN old_rows o ON o.match_id = n.match_id AND o.family = n.family
+  JOIN core.matches m ON m.id = n.match_id
+  JOIN core.competition_seasons cs
+    ON cs.id = m.competition_season_id AND cs.archive_key IS NULL AND cs.cup_key IS NULL
+  WHERE n.last_success_at IS DISTINCT FROM o.last_success_at
+  ON CONFLICT DO NOTHING;
+  RETURN NULL;
+END $$;
+
+REVOKE ALL ON FUNCTION
+  ops.version_totals_ins(), ops.version_totals_upd(), ops.version_totals_del(), ops.version_totals_trunc(),
+  ops.family_state_dirty_editions_ins(), ops.family_state_dirty_editions_upd()
+FROM PUBLIC;
 
 CREATE TRIGGER resource_versions_totals_ins AFTER INSERT ON ops.resource_versions
   REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION ops.version_totals_ins();
@@ -235,7 +315,13 @@ CREATE TRIGGER resource_versions_totals_del AFTER DELETE ON ops.resource_version
 CREATE TRIGGER resource_versions_totals_trunc AFTER TRUNCATE ON ops.resource_versions
   FOR EACH STATEMENT EXECUTE FUNCTION ops.version_totals_trunc();
 
+CREATE TRIGGER family_state_dirty_editions_ins AFTER INSERT ON ops.family_state
+  REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION ops.family_state_dirty_editions_ins();
+CREATE TRIGGER family_state_dirty_editions_upd AFTER UPDATE ON ops.family_state
+  REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION ops.family_state_dirty_editions_upd();
+
 -- Incremental edition refresh: NULL refreshes all editions (full), a non-null array refreshes only those editions.
+-- Claims dirty markers BEFORE computing the refresh snapshot so concurrent commits after the drain are never lost.
 CREATE FUNCTION ops.refresh_editions(only_editions integer[]) RETURNS integer
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
@@ -243,6 +329,11 @@ DECLARE
 BEGIN
   IF only_editions IS NOT NULL AND cardinality(only_editions) = 0 THEN
     RETURN 0;
+  END IF;
+  IF only_editions IS NULL THEN
+    DELETE FROM ops.dirty_editions;
+  ELSE
+    DELETE FROM ops.dirty_editions WHERE competition_season_id = ANY(only_editions);
   END IF;
   WITH scoped_matches AS (
     SELECT m.id, m.competition_season_id, m.season_id, m.status, m.match_date
@@ -292,11 +383,6 @@ BEGIN
     RETURNING 1
   )
   SELECT (SELECT count(*) FROM gone) + (SELECT count(*) FROM written) INTO changed;
-  IF only_editions IS NULL THEN
-    DELETE FROM ops.dirty_editions;
-  ELSE
-    DELETE FROM ops.dirty_editions WHERE competition_season_id = ANY(only_editions);
-  END IF;
   RETURN changed;
 END
 $$;
@@ -356,13 +442,18 @@ END $$;
 REVOKE ALL ON FUNCTION ops.purge_old_fetch_log(integer) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION ops.purge_old_fetch_log(integer) TO vega_collect, vega_calc;
 
--- 7. Partition pruning in agg.refresh_archive_seasons() (#184 F5) -----------------------------------------------------
+-- 7. Dynamic partition pruning in agg.refresh_archive_seasons() (#184 F5) ---------------------------------------------
 CREATE OR REPLACE FUNCTION agg.refresh_archive_seasons() RETURNS integer
 LANGUAGE plpgsql SET search_path = pg_catalog AS $$
 DECLARE
   changed integer;
+  archive_seasons integer[];
 BEGIN
   PERFORM pg_advisory_xact_lock(92003, 0);
+  SELECT coalesce(array_agg(DISTINCT season_id), ARRAY[]::integer[])
+  INTO archive_seasons
+  FROM core.matches
+  WHERE archive_key IS NOT NULL;
   WITH r AS (
     SELECT m.season_id, count(DISTINCT cs.archive_key)::integer AS competitions, count(*)::integer AS matches,
       (count(*) FILTER (WHERE m.home_score IS NOT NULL AND m.away_score IS NOT NULL AND m.status::text <> 'canceled'))::integer AS results,
@@ -375,11 +466,11 @@ BEGIN
   ), g AS (
     SELECT m.season_id, count(DISTINCT cs.archive_key)::integer AS competitions, count(*)::integer AS matches,
       sum(e.goals)::integer AS events, sum(e.disagreements)::integer AS score_disagreements, max(m.match_date) AS latest
-    FROM (SELECT e.match_id, count(*) AS goals, count(*) FILTER (WHERE e.score_disagreement) AS disagreements
+    FROM (SELECT e.season_id, e.match_id, count(*) AS goals, count(*) FILTER (WHERE e.score_disagreement) AS disagreements
           FROM core.match_events e
-          WHERE e.event_type = 'goal' AND e.season_id <= 2020
-          GROUP BY e.match_id) e
-    JOIN core.matches m ON m.id = e.match_id AND m.archive_key IS NOT NULL
+          WHERE e.event_type = 'goal' AND e.season_id = ANY(archive_seasons)
+          GROUP BY e.season_id, e.match_id) e
+    JOIN core.matches m ON m.season_id = e.season_id AND m.id = e.match_id AND m.archive_key IS NOT NULL
     JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
     GROUP BY m.season_id
   ), fresh AS (

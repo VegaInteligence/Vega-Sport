@@ -243,11 +243,13 @@ def publish(conn, now, *, force=False):
     PUBLISH_EVERY (or now, with force): the generation is the sum of the resource versions
     at that moment, so it only grows. Returns the new generation, or None."""
     args = {"now": now, "force": force, "every": PUBLISH_EVERY}
-    totals = "(SELECT total FROM ops.version_totals WHERE id = 1) v"
+    totals = "(SELECT ops.version_total() AS total) v"
     due = "p.source_version <> v.total AND (%(force)s OR p.published_at <= %(now)s - %(every)s)"
     with conn.transaction():
         if conn.execute(f"SELECT 1 FROM ops.publication p, {totals} WHERE {due}", args).fetchone() is None:
             return None
+        # Fold append-only version deltas back into ops.version_totals without blocking concurrent writers (#175).
+        conn.execute("SELECT ops.compact_version_totals()")
         # The editions the reads and the manifest list (agg.editions, 045), as of this generation.
         # Full refresh on force or empty table; otherwise refresh only editions marked dirty since last publish (#175).
         if force or not conn.execute("SELECT 1 FROM agg.editions LIMIT 1").fetchone():
