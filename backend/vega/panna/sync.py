@@ -24,6 +24,7 @@ from .ingest import (
     load_squads,
     load_understat_asset,
     load_xmetrics,
+    read_players_bio_map,
 )
 
 
@@ -132,6 +133,22 @@ def run_sync(
         country_cache = {r[0] for r in conn.execute("SELECT code FROM core.countries")}
         season_cache = {r[0] for r in conn.execute("SELECT id FROM core.seasons")}
         bio_map: dict[str, dict] = {}
+        players_bio_asset = next((a for a in assets if classify_asset(a["release_tag"], a["name"]) == "opta_players"), None)
+
+        def _ensure_bio_map():
+            nonlocal bio_map
+            if bio_map or players_bio_asset is None:
+                return
+            p_path = None
+            p_del = False
+            try:
+                p_path, p_del = _materialize_ephemeral(players_bio_asset, scratch, token=token or os.environ.get("GITHUB_TOKEN"))
+                _, _, bio_map = read_players_bio_map(p_path)
+            except Exception as exc:
+                _log("bio_preload_warn", detail=str(exc)[:300])
+            finally:
+                if p_del and p_path is not None:
+                    p_path.unlink(missing_ok=True)
 
         processed = 0
         skipped = 0
@@ -171,6 +188,7 @@ def run_sync(
                 elif handler == "squads":
                     r_proc, r_writ = load_squads(conn, local_path, country_cache, season_cache)
                 elif handler == "opta_lineups":
+                    _ensure_bio_map()
                     r_proc, r_writ = load_lineups(conn, local_path, bio_map, country_cache)
                 elif handler == "opta_events":
                     r_proc, r_writ = load_events(conn, local_path)
@@ -179,6 +197,7 @@ def run_sync(
                 elif handler == "opta_shots":
                     r_proc, r_writ = load_shot_aggregates(conn, local_path)
                 elif handler == "opta_player_stats":
+                    _ensure_bio_map()
                     r_proc, r_writ = load_player_stats(conn, local_path, bio_map, country_cache)
                 elif handler == "opta_xmetrics_bymatch":
                     r_proc, r_writ = load_xmetrics(conn, local_path)

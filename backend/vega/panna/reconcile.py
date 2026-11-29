@@ -5,6 +5,8 @@ from datetime import date, timedelta
 import re
 import unicodedata
 
+from psycopg import sql
+
 from ..sources import normalize
 from ..sources.curated import CLUB_ALIASES
 from ..sources.identity import NATION_SPELLINGS, club_parts
@@ -79,8 +81,15 @@ def _names_compatible(name_a: str, name_b: str) -> bool:
     return False
 
 
+_ABBREV_NAME_RE = re.compile(r"^[A-Za-zÀ-ÖØ-öø-ÿ]\.\s+")
+
+
+def _is_abbreviated_player_name(name: str | None) -> bool:
+    return bool(_ABBREV_NAME_RE.match((name or "").strip()))
+
+
 def _player_names_compatible(name_a: str, name_b: str, *, same_shirt: bool = False) -> bool:
-    """Compare two player names within the same (match_id, team_id) context."""
+    """Compare two player names within the same (match_id, team_id) or DOB context (PN-36)."""
     na, nb = normalize(name_a), normalize(name_b)
     if not na or not nb:
         return False
@@ -91,13 +100,21 @@ def _player_names_compatible(name_a: str, name_b: str, *, same_shirt: bool = Fal
         return False
     # Surname (last token) match
     if ta[-1] == tb[-1]:
-        if same_shirt:
+        if same_shirt or len(ta) == 1 or len(tb) == 1 or ta[0][0] == tb[0][0]:
             return True
-        # First initial match (e.g. "O. Dembele" vs "Ousmane Dembele")
-        if ta[0][0] == tb[0][0]:
-            return True
-    # Brazilian/single-name subset (e.g. "Vitinha" vs "Vitinha Ferreira")
-    if same_shirt and (ta[0] == tb[0] or ta[-1] in tb or tb[-1] in ta):
+    # Multi-surname (e.g. "L. Díaz" vs "Luis Díaz Marulanda", "B. Fernandes" vs "Bruno Miguel Borges Fernandes")
+    if ta[0][0] == tb[0][0] and (
+        (len(ta[-1]) >= 3 and ta[-1] in tb) or (len(tb[-1]) >= 3 and tb[-1] in ta)
+    ):
+        return True
+    # Brazilian/single-name subset or nickname prefix when sharing the exact shirt number on the same match+team
+    if same_shirt and (
+        ta[0] == tb[0]
+        or ta[-1] in tb
+        or tb[-1] in ta
+        or (len(ta[0]) >= 4 and tb[0].startswith(ta[0]))
+        or (len(tb[0]) >= 4 and ta[0].startswith(tb[0]))
+    ):
         return True
     return False
 
@@ -1258,7 +1275,7 @@ def _mark_match_dirty(conn, match_id: int, edition_id: int, home_team_id: int | 
 
 
 def reconcile_players_from_bios(conn, bio_rows: list[dict], country_cache: set[str]) -> tuple[dict[str, int], dict]:
-    """Reconcile Opta players via already-linked IDs and strict (normalized_name, birth_date) matches; enrich bios."""
+    """Reconcile Opta players via already-linked IDs and (birth_date, compatible name) matches (PN-36); enrich bios."""
     apply_resolved_reviews(conn, "opta")
     linked = dict(
         conn.execute(
@@ -1267,15 +1284,15 @@ def reconcile_players_from_bios(conn, bio_rows: list[dict], country_cache: set[s
     )
     used_vega_ids = set(linked.values())
 
-    # Index existing unlinked Vega players that have a birth_date by (normalize(name), birth_date)
-    dob_index: dict[tuple[str, date], set[int]] = defaultdict(set)
+    # Index existing unlinked Vega players by birth_date alone so abbreviated Opta names match full PitchAPI names
+    dob_index: dict[date, list[tuple[int, str]]] = defaultdict(list)
     vega_players: dict[int, tuple[str | None, date | None, str | None, int | None]] = {}
     for pid, pname, dob, country, height in conn.execute(
         "SELECT id, name, birth_date, country_code, height_cm FROM core.players"
     ):
         vega_players[pid] = (pname, dob, country, height)
         if pid not in used_vega_ids and pname and dob:
-            dob_index[(normalize(pname), dob)].add(pid)
+            dob_index[dob].append((pid, pname))
 
     stats = {"enriched": 0, "linked_by_dob": 0, "ambiguous_dob": 0}
     for row in bio_rows:
@@ -1287,7 +1304,10 @@ def reconcile_players_from_bios(conn, bio_rows: list[dict], country_cache: set[s
 
         vega_pid = linked.get(opta_pid)
         if vega_pid is None and name and dob:
-            cands = [p for p in dob_index.get((normalize(name), dob), ()) if p not in used_vega_ids]
+            cands = [
+                p for p, vn in dob_index.get(dob, ())
+                if p not in used_vega_ids and _player_names_compatible(name, vn, same_shirt=False)
+            ]
             if len(cands) == 1:
                 vega_pid = cands[0]
                 conn.execute(
@@ -1314,7 +1334,11 @@ def reconcile_players_from_bios(conn, bio_rows: list[dict], country_cache: set[s
 
 def _enrich_player_bio(conn, vega_pid, name, dob, country, height, vega_players, country_cache):
     cur_name, cur_dob, cur_country, cur_height = vega_players.get(vega_pid, (None, None, None, None))
-    new_name = name or cur_name
+    # PN-36: Never replace a fuller non-abbreviated name (e.g. "Arda Güler") with an abbreviated initial name ("A. Güler").
+    if cur_name and name and _is_abbreviated_player_name(name) and not _is_abbreviated_player_name(cur_name):
+        new_name = cur_name
+    else:
+        new_name = name or cur_name
     new_dob = dob or cur_dob
     new_country = country or cur_country
     new_height = height or cur_height
@@ -1345,7 +1369,7 @@ def reconcile_players_for_appearances(
     *,
     state: dict | None = None,
 ) -> dict[str, int]:
-    """Resolve Opta player IDs appearing in lineups/stats using match+team+shirt corroboration, DOB, or batched creation."""
+    """Resolve Opta player IDs using global match+team+shirt/name corroboration, DOB+compatible name, or batched creation (PN-36)."""
     if state is None or "linked" not in state:
         apply_resolved_reviews(conn, "opta")
         linked = dict(
@@ -1354,14 +1378,14 @@ def reconcile_players_for_appearances(
             ).fetchall()
         )
         used_vega_ids = set(linked.values())
-        dob_index: dict[tuple[str, date], set[int]] = defaultdict(set)
+        dob_index: dict[date, list[tuple[int, str]]] = defaultdict(list)
         vega_players: dict[int, tuple[str | None, date | None, str | None, int | None]] = {}
         for pid, pname, dob, country, height in conn.execute(
             "SELECT id, name, birth_date, country_code, height_cm FROM core.players"
         ):
             vega_players[pid] = (pname, dob, country, height)
             if pid not in used_vega_ids and pname and dob:
-                dob_index[(normalize(pname), dob)].add(pid)
+                dob_index[dob].append((pid, pname))
         if state is not None:
             state["linked"] = linked
             state["used_vega_ids"] = used_vega_ids
@@ -1401,15 +1425,17 @@ def reconcile_players_for_appearances(
     touched_mids = sorted({a["vega_match_id"] for rows in by_opta_pid.values() for a in rows if a.get("vega_match_id")})
     match_lineups: dict[tuple[int, int], list[tuple[int, str, int | None]]] = defaultdict(list)
     if touched_mids:
-        for mid, tid, pid, pname, shirt in conn.execute(
-            """SELECT lp.match_id, lp.team_id, lp.player_id, p.name, lp.shirt_number
-               FROM core.lineup_players lp
-               JOIN core.players p ON p.id = lp.player_id
-               WHERE lp.match_id = ANY(%s)""",
-            (touched_mids,),
-        ):
-            if tid and pname:
-                match_lineups[(mid, tid)].append((pid, pname, shirt))
+        for i in range(0, len(touched_mids), 5000):
+            chunk = touched_mids[i : i + 5000]
+            for mid, tid, pid, pname, shirt in conn.execute(
+                """SELECT lp.match_id, lp.team_id, lp.player_id, p.name, lp.shirt_number
+                   FROM core.lineup_players lp
+                   JOIN core.players p ON p.id = lp.player_id
+                   WHERE lp.match_id = ANY(%s)""",
+                (chunk,),
+            ):
+                if tid and pname:
+                    match_lineups[(mid, tid)].append((pid, pname, shirt))
 
     new_links: list[tuple[str, int]] = []
     to_create: list[tuple[str, str | None, date | None, str | None, int | None]] = []
@@ -1425,11 +1451,15 @@ def reconcile_players_for_appearances(
         height = bio.get("height_cm") if bio else None
 
         # Stage 2: corroborate against existing PitchAPI lineups on shared (match_id, team_id)
+        # Deduplicate per (match_id, team_id) so one match votes at most once per candidate.
         votes: Counter = Counter()
+        shirt_only_votes: Counter = Counter()
+        seen_mt: set[tuple[int, int]] = set()
         for r in rows:
             mid, tid = r.get("vega_match_id"), r.get("vega_team_id")
-            if not mid or not tid:
+            if not mid or not tid or (mid, tid) in seen_mt:
                 continue
+            seen_mt.add((mid, tid))
             shirt = r.get("shirt_number")
             obs_name = r.get("player_name") or canonical_name or ""
             for vpid, vname, vshirt in match_lineups.get((mid, tid), ()):
@@ -1437,7 +1467,9 @@ def reconcile_players_for_appearances(
                     continue
                 same_shirt = shirt is not None and vshirt is not None and shirt == vshirt
                 if _player_names_compatible(obs_name, vname, same_shirt=same_shirt):
-                    votes[vpid] += 2 if same_shirt else 1
+                    votes[vpid] += 3 if same_shirt else 1
+                elif same_shirt:
+                    shirt_only_votes[vpid] += 1
 
         chosen = None
         if votes:
@@ -1450,10 +1482,18 @@ def reconcile_players_for_appearances(
                     [p for p, _ in top], "AMBIGUOUS_PLAYER_LINEUP",
                 )
                 continue
+        elif shirt_only_votes:
+            # Multi-match exact (match_id, team_id, shirt_number) consensus links nicknames (e.g. Koke <-> Jorge Resurrección)
+            top = shirt_only_votes.most_common(2)
+            if top[0][1] >= 2 and (len(top) == 1 or top[0][1] > top[1][1]):
+                chosen = top[0][0]
 
-        # Stage 3: global strict (normalized_name, dob) match
+        # Stage 3: global (birth_date, compatible name) match
         if chosen is None and canonical_name and dob:
-            dob_cands = [p for p in dob_index.get((normalize(canonical_name), dob), ()) if p not in used_vega_ids]
+            dob_cands = [
+                p for p, vn in dob_index.get(dob, ())
+                if p not in used_vega_ids and _player_names_compatible(canonical_name, vn, same_shirt=False)
+            ]
             if len(dob_cands) == 1:
                 chosen = dob_cands[0]
             elif len(dob_cands) > 1:
@@ -1510,3 +1550,514 @@ def reconcile_players_for_appearances(
             )
 
     return linked
+
+
+# ---------------------------------------------------------------------------
+# PN-37 / PN-40: Deterministic production repair of duplicate Opta players
+# ---------------------------------------------------------------------------
+
+def _load_player_fks(conn) -> list[tuple[str, str, str]]:
+    """Return (schema, table, column) for every non-partition FK referencing core.players."""
+    return [
+        (r[0], r[1], r[2])
+        for r in conn.execute(
+            """SELECT ns.nspname, cl.relname, a.attname
+               FROM pg_constraint c
+               JOIN pg_class cl ON cl.oid = c.conrelid
+               JOIN pg_namespace ns ON ns.oid = cl.relnamespace
+               JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+               WHERE c.confrelid = 'core.players'::regclass AND c.contype = 'f'
+                 AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.conrelid)
+               ORDER BY 1, 2, 3"""
+        ).fetchall()
+    ]
+
+
+def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> dict:
+    """Detect and merge Opta-only duplicate core.players rows into their canonical PitchAPI players (PN-37/PN-40)."""
+    # Step 1: Identify Opta-only players sharing (match_id, team_id) appearances with unlinked PitchAPI players.
+    lineup_votes: dict[int, Counter] = defaultdict(Counter)
+    lineup_shirt_votes: dict[int, Counter] = defaultdict(Counter)
+    player_names: dict[int, str] = {}
+
+    for dup_pid, dup_name, dup_shirt, canon_pid, canon_name, canon_shirt, cnt in conn.execute(
+        """WITH opta_only AS (
+             SELECT pi.entity_id AS pid, p.name
+             FROM core.provider_ids pi
+             JOIN core.players p ON p.id = pi.entity_id
+             WHERE pi.entity_type = 'player' AND pi.provider = 'opta' AND pi.is_current
+               AND NOT EXISTS (
+                 SELECT 1 FROM core.provider_ids pa
+                 WHERE pa.entity_type = 'player' AND pa.provider = 'pitchapi' AND pa.is_current AND pa.entity_id = pi.entity_id
+               )
+           ),
+           pitch_unlinked AS (
+             SELECT pi.entity_id AS pid, p.name
+             FROM core.provider_ids pi
+             JOIN core.players p ON p.id = pi.entity_id
+             WHERE pi.entity_type = 'player' AND pi.provider = 'pitchapi' AND pi.is_current
+               AND NOT EXISTS (
+                 SELECT 1 FROM core.provider_ids op
+                 WHERE op.entity_type = 'player' AND op.provider = 'opta' AND op.is_current AND op.entity_id = pi.entity_id
+               )
+           )
+           SELECT lp1.player_id, oo.name, lp1.shirt_number,
+                  lp2.player_id, pu.name, lp2.shirt_number,
+                  count(*)::int
+           FROM core.lineup_players lp1
+           JOIN opta_only oo ON oo.pid = lp1.player_id
+           JOIN core.lineup_players lp2
+             ON lp2.season_id = lp1.season_id AND lp2.match_id = lp1.match_id
+            AND lp2.team_id = lp1.team_id AND lp2.player_id <> lp1.player_id
+           JOIN pitch_unlinked pu ON pu.pid = lp2.player_id
+           WHERE lp1.season_id >= 2021
+           GROUP BY 1, 2, 3, 4, 5, 6"""
+    ).fetchall():
+        player_names[dup_pid] = dup_name or ""
+        player_names[canon_pid] = canon_name or ""
+        same_shirt = dup_shirt is not None and canon_shirt is not None and dup_shirt == canon_shirt
+        if _player_names_compatible(dup_name or "", canon_name or "", same_shirt=same_shirt):
+            lineup_votes[dup_pid][canon_pid] += (3 if same_shirt else 1) * cnt
+        elif same_shirt:
+            lineup_shirt_votes[dup_pid][canon_pid] += cnt
+
+    # Also check shared core.player_match_stats appearances (catches matches missing lineup_players)
+    for dup_pid, dup_name, canon_pid, canon_name, cnt in conn.execute(
+        """WITH opta_only AS (
+             SELECT pi.entity_id AS pid, p.name
+             FROM core.provider_ids pi
+             JOIN core.players p ON p.id = pi.entity_id
+             WHERE pi.entity_type = 'player' AND pi.provider = 'opta' AND pi.is_current
+               AND NOT EXISTS (
+                 SELECT 1 FROM core.provider_ids pa
+                 WHERE pa.entity_type = 'player' AND pa.provider = 'pitchapi' AND pa.is_current AND pa.entity_id = pi.entity_id
+               )
+           ),
+           pitch_unlinked AS (
+             SELECT pi.entity_id AS pid, p.name
+             FROM core.provider_ids pi
+             JOIN core.players p ON p.id = pi.entity_id
+             WHERE pi.entity_type = 'player' AND pi.provider = 'pitchapi' AND pi.is_current
+               AND NOT EXISTS (
+                 SELECT 1 FROM core.provider_ids op
+                 WHERE op.entity_type = 'player' AND op.provider = 'opta' AND op.is_current AND op.entity_id = pi.entity_id
+               )
+           )
+           SELECT s1.player_id, oo.name, s2.player_id, pu.name, count(*)::int
+           FROM core.player_match_stats s1
+           JOIN opta_only oo ON oo.pid = s1.player_id
+           JOIN core.player_match_stats s2
+             ON s2.season_id = s1.season_id AND s2.match_id = s1.match_id
+            AND s2.team_id = s1.team_id AND s2.player_id <> s1.player_id
+           JOIN pitch_unlinked pu ON pu.pid = s2.player_id
+           WHERE s1.season_id >= 2021 AND s1.minutes_played > 0 AND s2.minutes_played > 0
+           GROUP BY 1, 2, 3, 4"""
+    ).fetchall():
+        player_names[dup_pid] = dup_name or ""
+        player_names[canon_pid] = canon_name or ""
+        if _player_names_compatible(dup_name or "", canon_name or "", same_shirt=False):
+            lineup_votes[dup_pid][canon_pid] += cnt
+
+    # Resolve unambiguous 1:1 winners from lineup/stats corroboration (highest score wins if two dups target one canon)
+    scored_pairs: list[tuple[int, int, int, str]] = []  # (score, dup_pid, canon_pid, method)
+    for dup_pid in set(lineup_votes) | set(lineup_shirt_votes):
+        v = lineup_votes.get(dup_pid)
+        if v:
+            top = v.most_common(2)
+            if len(top) == 1 or top[0][1] > top[1][1]:
+                scored_pairs.append((top[0][1], dup_pid, top[0][0], "lineup"))
+                continue
+        sv = lineup_shirt_votes.get(dup_pid)
+        if sv:
+            top = sv.most_common(2)
+            if top[0][1] >= 2 and (len(top) == 1 or top[0][1] > top[1][1]):
+                scored_pairs.append((top[0][1], dup_pid, top[0][0], "shirt_consensus"))
+
+    scored_pairs.sort(key=lambda x: (-x[0], x[1], x[2]))
+    merge_map: dict[int, int] = {}
+    claimed_canon: set[int] = set()
+    by_lineup = 0
+    for _score, dup_pid, canon_pid, _method in scored_pairs:
+        if dup_pid in merge_map or canon_pid in claimed_canon:
+            continue
+        merge_map[dup_pid] = canon_pid
+        claimed_canon.add(canon_pid)
+        by_lineup += 1
+
+    # Step 2: Global DOB + compatible name for remaining Opta-only players (e.g. Opta-only cup players)
+    opta_dob: list[tuple[int, str, date]] = conn.execute(
+        """SELECT pi.entity_id, p.name, p.birth_date
+           FROM core.provider_ids pi
+           JOIN core.players p ON p.id = pi.entity_id
+           WHERE pi.entity_type = 'player' AND pi.provider = 'opta' AND pi.is_current
+             AND p.birth_date IS NOT NULL AND p.name IS NOT NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM core.provider_ids pa
+               WHERE pa.entity_type = 'player' AND pa.provider = 'pitchapi' AND pa.is_current AND pa.entity_id = pi.entity_id
+             )"""
+    ).fetchall()
+    pitch_by_dob: dict[date, list[tuple[int, str]]] = defaultdict(list)
+    for pid, pname, dob in conn.execute(
+        """SELECT pi.entity_id, p.name, p.birth_date
+           FROM core.provider_ids pi
+           JOIN core.players p ON p.id = pi.entity_id
+           WHERE pi.entity_type = 'player' AND pi.provider = 'pitchapi' AND pi.is_current
+             AND p.birth_date IS NOT NULL AND p.name IS NOT NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM core.provider_ids op
+               WHERE op.entity_type = 'player' AND op.provider = 'opta' AND op.is_current AND op.entity_id = pi.entity_id
+             )"""
+    ).fetchall():
+        if pid not in claimed_canon:
+            pitch_by_dob[dob].append((pid, pname))
+            player_names[pid] = pname
+
+    by_dob = 0
+    for dup_pid, dup_name, dob in opta_dob:
+        if dup_pid in merge_map:
+            continue
+        cands = [
+            cpid for cpid, cname in pitch_by_dob.get(dob, ())
+            if cpid not in claimed_canon and _player_names_compatible(dup_name, cname, same_shirt=False)
+        ]
+        if len(cands) == 1:
+            merge_map[dup_pid] = cands[0]
+            claimed_canon.add(cands[0])
+            player_names[dup_pid] = dup_name
+            by_dob += 1
+
+    # Step 2.5: Same (season_id, team_id) + compatible name + non-conflicting DOB (catches players who only met across different comps of the same club-season)
+    ts_votes: dict[int, Counter] = defaultdict(Counter)
+    for dup_pid, dup_name, dup_dob, dup_shirt, canon_pid, canon_name, canon_dob, canon_shirt, cnt in conn.execute(
+        """WITH opta_only AS (
+             SELECT pi.entity_id AS pid, p.name, p.birth_date
+             FROM core.provider_ids pi
+             JOIN core.players p ON p.id = pi.entity_id
+             WHERE pi.entity_type = 'player' AND pi.provider = 'opta' AND pi.is_current
+               AND NOT EXISTS (
+                 SELECT 1 FROM core.provider_ids pa
+                 WHERE pa.entity_type = 'player' AND pa.provider = 'pitchapi' AND pa.is_current AND pa.entity_id = pi.entity_id
+               )
+           ),
+           pitch_unlinked AS (
+             SELECT pi.entity_id AS pid, p.name, p.birth_date
+             FROM core.provider_ids pi
+             JOIN core.players p ON p.id = pi.entity_id
+             WHERE pi.entity_type = 'player' AND pi.provider = 'pitchapi' AND pi.is_current
+               AND NOT EXISTS (
+                 SELECT 1 FROM core.provider_ids op
+                 WHERE op.entity_type = 'player' AND op.provider = 'opta' AND op.is_current AND op.entity_id = pi.entity_id
+               )
+           ),
+           opta_ts AS (
+             SELECT DISTINCT lp.season_id, lp.team_id, lp.player_id, lp.shirt_number, oo.name, oo.birth_date
+             FROM core.lineup_players lp
+             JOIN opta_only oo ON oo.pid = lp.player_id
+             WHERE lp.season_id >= 2021 AND lp.team_id IS NOT NULL
+           ),
+           pitch_ts AS (
+             SELECT DISTINCT lp.season_id, lp.team_id, lp.player_id, lp.shirt_number, pu.name, pu.birth_date
+             FROM core.lineup_players lp
+             JOIN pitch_unlinked pu ON pu.pid = lp.player_id
+             WHERE lp.season_id >= 2021 AND lp.team_id IS NOT NULL
+           )
+           SELECT o.player_id, o.name, o.birth_date, o.shirt_number,
+                  p.player_id, p.name, p.birth_date, p.shirt_number,
+                  count(*)::int
+           FROM opta_ts o
+           JOIN pitch_ts p
+             ON p.season_id = o.season_id AND p.team_id = o.team_id AND p.player_id <> o.player_id
+           WHERE (o.birth_date IS NULL OR p.birth_date IS NULL OR o.birth_date = p.birth_date)
+           GROUP BY 1, 2, 3, 4, 5, 6, 7, 8"""
+    ).fetchall():
+        if dup_pid in merge_map or canon_pid in claimed_canon:
+            continue
+        same_shirt = dup_shirt is not None and canon_shirt is not None and dup_shirt == canon_shirt
+        if _player_names_compatible(dup_name or "", canon_name or "", same_shirt=same_shirt):
+            ts_votes[dup_pid][canon_pid] += (3 if same_shirt else 1) * cnt
+            player_names[dup_pid] = dup_name or ""
+            player_names[canon_pid] = canon_name or ""
+
+    by_team_season = 0
+    ts_scored = []
+    for dup_pid, v in ts_votes.items():
+        top = v.most_common(2)
+        if len(top) == 1 or top[0][1] > top[1][1]:
+            ts_scored.append((top[0][1], dup_pid, top[0][0]))
+    ts_scored.sort(key=lambda x: (-x[0], x[1], x[2]))
+    for _score, dup_pid, canon_pid in ts_scored:
+        if dup_pid in merge_map or canon_pid in claimed_canon:
+            continue
+        merge_map[dup_pid] = canon_pid
+        claimed_canon.add(canon_pid)
+        by_team_season += 1
+
+    # Count phantom bench rows in core.player_match_stats created by load_xmetrics (PN-39)
+    phantom_pms_found = conn.execute(
+        """SELECT count(*)::int FROM core.player_match_stats
+           WHERE minutes_played IS NULL AND touches IS NULL AND goals IS NULL
+             AND shots_on_target IS NULL AND accurate_passes IS NULL"""
+    ).fetchone()[0]
+
+    sample = [
+        {"dup_id": dp, "dup_name": player_names.get(dp), "canon_id": cp, "canon_name": player_names.get(cp)}
+        for dp, cp in list(merge_map.items())[:30]
+    ]
+    summary = {
+        "pairs_found": len(merge_map),
+        "by_lineup": by_lineup,
+        "by_dob": by_dob,
+        "by_team_season": by_team_season,
+        "merged": 0,
+        "phantom_pms_found": phantom_pms_found,
+        "phantom_pms_deleted": 0,
+        "agg_rows_deleted": 0,
+        "match_actions_repointed": 0,
+        "sample_pairs": sample,
+    }
+    if dry_run or (not merge_map and phantom_pms_found == 0):
+        return summary
+
+    # Discover all FKs referencing core.players across agg.*, core.*, ops.*
+    all_fks = _load_player_fks(conn)
+    agg_fks = [(s, t, c) for s, t, c in all_fks if s == "agg"]
+    handled_core = {
+        ("core", "lineup_players", "player_id"),
+        ("core", "player_match_stats", "player_id"),
+        ("core", "player_match_advanced", "player_id"),
+        ("core", "match_events", "player_id"),
+        ("core", "match_events", "related_player_id"),
+        ("core", "shots", "player_id"),
+        ("core", "shots", "keeper_id"),
+    }
+    other_core_ops_fks = [(s, t, c) for s, t, c in all_fks if s in ("core", "ops") and (s, t, c) not in handled_core]
+
+    pairs = sorted(merge_map.items())
+    dup_ids_all = [dp for dp, _ in pairs]
+    canon_ids_all = [cp for _, cp in pairs]
+
+    # Collect affected matches and editions BEFORE deleting duplicate rows
+    touched_matches: list[tuple[int, int, int]] = []
+    if dup_ids_all:
+        touched_matches = conn.execute(
+            """SELECT DISTINCT lp.season_id, lp.match_id, m.competition_season_id
+               FROM core.lineup_players lp
+               JOIN core.matches m ON m.id = lp.match_id AND m.season_id = lp.season_id
+               WHERE lp.player_id = ANY(%s)""",
+            (dup_ids_all,),
+        ).fetchall()
+
+    # Step 3: Clean agg.* tables using calc_conn (vega_calc) or conn (superuser) FIRST so FK deletes succeed cleanly
+    agg_target = calc_conn or conn
+    can_del_agg = agg_target.execute(
+        "SELECT has_table_privilege(current_user, 'agg.player_match_grades', 'DELETE')"
+    ).fetchone()[0]
+    if dup_ids_all and can_del_agg:
+        with agg_target.transaction():
+            for schema, tbl, col in agg_fks:
+                res = agg_target.execute(
+                    sql.SQL("DELETE FROM {}.{} WHERE {} = ANY(%s)").format(
+                        sql.Identifier(schema), sql.Identifier(tbl), sql.Identifier(col)
+                    ),
+                    (dup_ids_all,),
+                )
+                summary["agg_rows_deleted"] += res.rowcount or 0
+            # Clear arrival grade watermarks for affected recent matches so worker re-grades canonical players cleanly
+            recent_mids = sorted({(s, m) for s, m, _ in touched_matches if s >= 2025})
+            if recent_mids:
+                agg_target.execute(
+                    """DELETE FROM agg.match_grade_arrivals
+                       WHERE (season_id, match_id) IN (SELECT * FROM unnest(%s::smallint[], %s::integer[]))""",
+                    ([x[0] for x in recent_mids], [x[1] for x in recent_mids]),
+                )
+
+    # Step 4: Batch-repoint core.match_actions (119M rows, indexed by (player_id, season_id)) in chunks of 500
+    if pairs:
+        for i in range(0, len(pairs), 500):
+            chunk = pairs[i : i + 500]
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute("DROP TABLE IF EXISTS pg_temp._panna_ma_map")
+                    cur.execute("CREATE TEMP TABLE _panna_ma_map (dup_pid integer PRIMARY KEY, canon_pid integer NOT NULL) ON COMMIT DROP")
+                    with cur.copy("COPY pg_temp._panna_ma_map (dup_pid, canon_pid) FROM STDIN") as copy:
+                        for dp, cp in chunk:
+                            copy.write_row((dp, cp))
+                    cur.execute(
+                        """UPDATE core.match_actions a
+                           SET player_id = m.canon_pid
+                           FROM pg_temp._panna_ma_map m
+                           WHERE a.player_id = m.dup_pid"""
+                    )
+                    summary["match_actions_repointed"] += cur.rowcount or 0
+
+    # Step 5: Repoint all remaining core.* tables, provider_ids, entity_names, and delete duplicate core.players
+    if pairs:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute("DROP TABLE IF EXISTS pg_temp._panna_merge_map")
+                cur.execute("CREATE TEMP TABLE _panna_merge_map (dup_pid integer PRIMARY KEY, canon_pid integer NOT NULL) ON COMMIT DROP")
+                with cur.copy("COPY pg_temp._panna_merge_map (dup_pid, canon_pid) FROM STDIN") as copy:
+                    for dp, cp in pairs:
+                        copy.write_row((dp, cp))
+
+                # 5a. core.provider_ids: avoid UNIQUE(entity_type, entity_id, provider) collisions then rebind
+                cur.execute(
+                    """DELETE FROM core.provider_ids d
+                       USING pg_temp._panna_merge_map m
+                       WHERE d.entity_type = 'player' AND d.entity_id = m.dup_pid
+                         AND EXISTS (
+                           SELECT 1 FROM core.provider_ids c
+                           WHERE c.entity_type = 'player' AND c.provider = d.provider AND c.entity_id = m.canon_pid
+                         )"""
+                )
+                cur.execute(
+                    """UPDATE core.provider_ids p
+                       SET entity_id = m.canon_pid
+                       FROM pg_temp._panna_merge_map m
+                       WHERE p.entity_type = 'player' AND p.entity_id = m.dup_pid"""
+                )
+
+                # 5b. core.entity_names: keep distinct duplicate spellings as aliases on canon_pid
+                cur.execute(
+                    """INSERT INTO core.entity_names(entity_type, entity_id, name, normalized, kind, source)
+                       SELECT 'player'::core.entity_type, m.canon_pid, dp.name, lower(dp.name), 'source_spelling', 'opta'
+                       FROM pg_temp._panna_merge_map m
+                       JOIN core.players dp ON dp.id = m.dup_pid
+                       JOIN core.players cp ON cp.id = m.canon_pid
+                       WHERE dp.name IS NOT NULL AND dp.name <> coalesce(cp.name, '')
+                       ON CONFLICT DO NOTHING"""
+                )
+                cur.execute(
+                    """DELETE FROM core.entity_names e
+                       USING pg_temp._panna_merge_map m
+                       WHERE e.entity_type = 'player' AND e.entity_id = m.dup_pid"""
+                )
+
+                # 5c. PitchAPI-calibrated per-match tables: preserve canon_pid row on shared matches, move Opta-only matches
+                for tbl in ("lineup_players", "player_match_stats", "player_match_advanced"):
+                    cur.execute(
+                        sql.SQL(
+                            """DELETE FROM core.{t} d
+                               USING pg_temp._panna_merge_map m
+                               WHERE d.player_id = m.dup_pid
+                                 AND EXISTS (
+                                   SELECT 1 FROM core.{t} c
+                                   WHERE c.season_id = d.season_id AND c.match_id = d.match_id AND c.player_id = m.canon_pid
+                                 )"""
+                        ).format(t=sql.Identifier(tbl))
+                    )
+                    cur.execute(
+                        sql.SQL(
+                            """UPDATE core.{t} d
+                               SET player_id = m.canon_pid
+                               FROM pg_temp._panna_merge_map m
+                               WHERE d.player_id = m.dup_pid"""
+                        ).format(t=sql.Identifier(tbl))
+                    )
+
+                # 5d. Opta/FBref/Understat per-match tables: keep Opta/FBref/Understat data on canon_pid
+                for tbl in (
+                    "opta_player_match_extra",
+                    "opta_player_xmetrics",
+                    "opta_lineup_details",
+                    "opta_shot_aggregates",
+                    "fbref_player_match_stats",
+                    "understat_player_match_stats",
+                ):
+                    cur.execute(
+                        sql.SQL(
+                            """DELETE FROM core.{t} d
+                               USING pg_temp._panna_merge_map m
+                               WHERE d.season_id >= 2021 AND d.player_id = m.dup_pid
+                                 AND EXISTS (
+                                   SELECT 1 FROM core.{t} c
+                                   WHERE c.season_id = d.season_id AND c.match_id = d.match_id AND c.player_id = m.canon_pid
+                                 )"""
+                        ).format(t=sql.Identifier(tbl))
+                    )
+                    cur.execute(
+                        sql.SQL(
+                            """UPDATE core.{t} d
+                               SET player_id = m.canon_pid
+                               FROM pg_temp._panna_merge_map m
+                               WHERE d.season_id >= 2021 AND d.player_id = m.dup_pid"""
+                        ).format(t=sql.Identifier(tbl))
+                    )
+
+                # 5e. Events & shots tables (single pass each)
+                for tbl, col in (
+                    ("match_events", "player_id"),
+                    ("match_events", "related_player_id"),
+                    ("shots", "player_id"),
+                    ("shots", "keeper_id"),
+                    ("fbref_shots", "player_id"),
+                    ("understat_shots", "player_id"),
+                ):
+                    cur.execute(
+                        sql.SQL(
+                            """UPDATE core.{t} d
+                               SET {c} = m.canon_pid
+                               FROM pg_temp._panna_merge_map m
+                               WHERE d.season_id >= 2021 AND d.{c} = m.dup_pid"""
+                        ).format(t=sql.Identifier(tbl), c=sql.Identifier(col))
+                    )
+
+                # 5f. Any remaining core.* / ops.* FK tables (e.g. ops.dirty_scopes)
+                for schema, tbl, col in other_core_ops_fks:
+                    cur.execute(
+                        sql.SQL("DELETE FROM {}.{} d USING pg_temp._panna_merge_map m WHERE d.{} = m.dup_pid").format(
+                            sql.Identifier(schema), sql.Identifier(tbl), sql.Identifier(col)
+                        )
+                    )
+
+                # 5g. Enrich canonical bio where NULL (never touch image_url, position_id, or fuller name)
+                cur.execute(
+                    """UPDATE core.players c
+                       SET birth_date = coalesce(c.birth_date, d.birth_date),
+                           country_code = coalesce(c.country_code, d.country_code),
+                           height_cm = coalesce(c.height_cm, d.height_cm),
+                           updated_at = now()
+                       FROM pg_temp._panna_merge_map m
+                       JOIN core.players d ON d.id = m.dup_pid
+                       WHERE c.id = m.canon_pid"""
+                )
+
+                # 5h. Delete duplicate core.players rows
+                cur.execute(
+                    """DELETE FROM core.players p
+                       USING pg_temp._panna_merge_map m
+                       WHERE p.id = m.dup_pid"""
+                )
+                summary["merged"] = cur.rowcount or 0
+
+    # Step 6: Delete phantom bench rows in core.player_match_stats (PN-39) and bump resource versions / dirty scopes
+    with conn.transaction():
+        del_res = conn.execute(
+            """DELETE FROM core.player_match_stats
+               WHERE minutes_played IS NULL AND touches IS NULL AND goals IS NULL
+                 AND shots_on_target IS NULL AND accurate_passes IS NULL"""
+        )
+        summary["phantom_pms_deleted"] = del_res.rowcount or 0
+
+        dirty_editions = sorted({ed for s, _, ed in touched_matches if ed and s >= 2025})
+        dirty_mids = sorted({m for s, m, _ in touched_matches if s >= 2025})
+        ver_kinds = ["home"] + (["competition_season"] * len(dirty_editions)) + (["match"] * len(dirty_mids)) + (["player"] * len(canon_ids_all))
+        ver_ids = [1] + dirty_editions + dirty_mids + sorted(set(canon_ids_all))
+        if ver_ids:
+            conn.execute(
+                """INSERT INTO ops.resource_versions(resource_kind, resource_id)
+                   SELECT k::ops.resource_kind, i FROM unnest(%s::text[], %s::integer[]) AS t(k, i)
+                   ON CONFLICT (resource_kind, resource_id) DO UPDATE
+                   SET version = ops.resource_versions.version + 1, updated_at = now()""",
+                (ver_kinds, ver_ids),
+            )
+        if dirty_editions:
+            conn.execute(
+                """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
+                   SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e FROM unnest(%s::integer[]) AS e
+                   ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
+                   SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
+                (dirty_editions,),
+            )
+
+    return summary

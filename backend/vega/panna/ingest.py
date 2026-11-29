@@ -10,6 +10,8 @@ import pyarrow.parquet as pq
 
 from ..sources import normalize
 from .catalog import (
+    OPTA_GK_ZERO_COLS,
+    OPTA_OUTFIELD_ZERO_COLS,
     OPTA_PLAYER_STATS_HEADER,
     OPTA_POSITION_ID,
     OPTA_TO_PLAYER_STATS,
@@ -48,11 +50,21 @@ def _table_columns(conn, schema: str, table: str) -> list[str]:
     ]
 
 
-def _copy_upsert(conn, target_table: str, cols: list[str], rows: list[tuple], conflict_cols: list[str], *, coalesce_update: bool = False) -> int:
+def _copy_upsert(
+    conn,
+    target_table: str,
+    cols: list[str],
+    rows: list[tuple],
+    conflict_cols: list[str],
+    *,
+    coalesce_update: bool = False,
+    preserve_cols: set[str] | frozenset[str] | None = None,
+) -> int:
     """Fast bulk upsert using a transaction-local TEMP staging table and psycopg3 COPY."""
     if not rows:
         return 0
     stage = "_panna_stage"
+    preserve = preserve_cols or frozenset()
     col_ids = sql.SQL(", ").join(map(sql.Identifier, cols))
     conn.execute(sql.SQL("DROP TABLE IF EXISTS pg_temp.{}").format(sql.Identifier(stage)))
     conn.execute(
@@ -68,18 +80,23 @@ def _copy_upsert(conn, target_table: str, cols: list[str], rows: list[tuple], co
                 copy.write_row(r)
     update_cols = [c for c in cols if c not in conflict_cols]
     if update_cols:
-        if coalesce_update:
-            sets = sql.SQL(", ").join(
-                sql.SQL("{c} = coalesce(EXCLUDED.{c}, core.{t}.{c})").format(
-                    c=sql.Identifier(c), t=sql.Identifier(target_table)
+        exprs = []
+        for c in update_cols:
+            if c in preserve:
+                exprs.append(
+                    sql.SQL("{c} = coalesce(core.{t}.{c}, EXCLUDED.{c})").format(
+                        c=sql.Identifier(c), t=sql.Identifier(target_table)
+                    )
                 )
-                for c in update_cols
-            )
-        else:
-            sets = sql.SQL(", ").join(
-                sql.SQL("{c} = EXCLUDED.{c}").format(c=sql.Identifier(c)) for c in update_cols
-            )
-        action = sql.SQL("DO UPDATE SET {}").format(sets)
+            elif coalesce_update:
+                exprs.append(
+                    sql.SQL("{c} = coalesce(EXCLUDED.{c}, core.{t}.{c})").format(
+                        c=sql.Identifier(c), t=sql.Identifier(target_table)
+                    )
+                )
+            else:
+                exprs.append(sql.SQL("{c} = EXCLUDED.{c}").format(c=sql.Identifier(c)))
+        action = sql.SQL("DO UPDATE SET {}").format(sql.SQL(", ").join(exprs))
     else:
         action = sql.SQL("DO NOTHING")
     # Deduplicate within stage by conflict_cols (keep last) so Postgres ON CONFLICT never hits duplicate-in-command
@@ -249,7 +266,8 @@ def load_fixtures(conn, path: Path, country_cache: set[str], season_cache: set[i
     return total_rows, written, {"eligible_fixtures": len(eligible), "teams": team_stats, "matches": match_stats}
 
 
-def load_players_bio(conn, path: Path, country_cache: set[str]) -> tuple[int, int, dict[str, dict]]:
+def read_players_bio_map(path: Path) -> tuple[int, list[dict], dict[str, dict]]:
+    """Read opta_players.parquet into (total_rows, bio_rows, bio_map) without mutating RDS."""
     pf = pq.ParquetFile(path)
     bio_rows = []
     bio_map: dict[str, dict] = {}
@@ -258,6 +276,7 @@ def load_players_bio(conn, path: Path, country_cache: set[str]) -> tuple[int, in
         cols = batch.to_pydict()
         n = batch.num_rows
         total_rows += n
+        h_col = "height_cm" if "height_cm" in cols else ("height" if "height" in cols else None)
         for i in range(n):
             pid = safe_str(cols["player_id"][i])
             if not pid:
@@ -267,10 +286,15 @@ def load_players_bio(conn, path: Path, country_cache: set[str]) -> tuple[int, in
                 "player_name": safe_str(cols["player_name"][i]) if "player_name" in cols else None,
                 "dob": parse_date(cols["dob"][i]) if "dob" in cols else None,
                 "country_code": normalize_country_code(cols["nationality"][i]) if "nationality" in cols else None,
-                "height_cm": safe_smallint(cols["height_cm"][i]) if "height_cm" in cols else None,
+                "height_cm": safe_smallint(cols[h_col][i]) if h_col else None,
             }
             bio_rows.append(entry)
             bio_map[pid] = entry
+    return total_rows, bio_rows, bio_map
+
+
+def load_players_bio(conn, path: Path, country_cache: set[str]) -> tuple[int, int, dict[str, dict]]:
+    total_rows, bio_rows, bio_map = read_players_bio_map(path)
     with conn.transaction():
         _, stats = reconcile_players_from_bios(conn, bio_rows, country_cache)
     return total_rows, stats["enriched"] + stats["linked_by_dob"], bio_map
@@ -322,14 +346,99 @@ def load_squads(conn, path: Path, country_cache: set[str], season_cache: set[int
 # BLOC B: Lineups, Events, Shot Events, Shot Aggregates, Player Stats, xMetrics
 # ---------------------------------------------------------------------------
 
+def _reconcile_players_two_pass(
+    conn,
+    pf: pq.ParquetFile,
+    match_map: dict[str, tuple[int, int]],
+    team_map: dict[str, int],
+    bio_map: dict[str, dict],
+    country_cache: set[str],
+) -> dict[str, int]:
+    """Pass 1 global player reconciliation across ALL matches in a Parquet file before writing rows (PN-36).
+
+    Prevents batch-order duplication when a player appears first in an Opta-only cup match and later in shared PitchAPI league matches.
+    """
+    already_linked = _opta_player_map(conn)
+    pitch_mids = {
+        r[0]
+        for r in conn.execute(
+            """SELECT DISTINCT lp.match_id
+               FROM core.lineup_players lp
+               JOIN core.provider_ids pi
+                 ON pi.entity_type = 'player' AND pi.provider = 'pitchapi'
+                AND pi.is_current AND pi.entity_id = lp.player_id
+               WHERE lp.season_id >= 2021"""
+        )
+    }
+
+    avail = set(pf.schema_arrow.names)
+    scan_cols = [c for c in ("match_id", "team_id", "player_id", "player_name", "shirt_number") if c in avail]
+    unlinked_obs: dict[str, list[dict]] = defaultdict(list)
+    unlinked_fallback: dict[str, dict] = {}
+    linked_seen: set[str] = set()
+
+    for batch in pf.iter_batches(batch_size=BATCH_SIZE, columns=scan_cols):
+        cols = batch.to_pydict()
+        n = batch.num_rows
+        has_name = "player_name" in cols
+        has_shirt = "shirt_number" in cols
+        has_team = "team_id" in cols
+        for i in range(n):
+            omid = safe_str(cols["match_id"][i])
+            if not omid or omid not in match_map:
+                continue
+            opid = safe_str(cols["player_id"][i]) if "player_id" in cols else None
+            if not opid:
+                continue
+            if opid in already_linked:
+                linked_seen.add(opid)
+                continue
+            vtid = team_map.get(safe_str(cols["team_id"][i]) or "") if has_team else None
+            if not vtid:
+                continue
+            vmid, _sid = match_map[omid]
+            obs = {
+                "vega_match_id": vmid,
+                "vega_team_id": vtid,
+                "player_id": opid,
+                "player_name": safe_str(cols["player_name"][i]) if has_name else None,
+                "shirt_number": safe_smallint(cols["shirt_number"][i]) if has_shirt else None,
+            }
+            if vmid in pitch_mids:
+                bucket = unlinked_obs[opid]
+                if len(bucket) < 25:
+                    bucket.append(obs)
+            elif opid not in unlinked_fallback:
+                unlinked_fallback[opid] = obs
+
+    global_obs: list[dict] = []
+    for opid, rows in unlinked_obs.items():
+        global_obs.extend(rows)
+    for opid, obs in unlinked_fallback.items():
+        if opid not in unlinked_obs:
+            global_obs.append(obs)
+    # Include already-linked IDs that have bios so _enrich_player_bio can still fill missing bio fields once
+    if bio_map:
+        for opid in linked_seen:
+            if opid in bio_map:
+                global_obs.append({"player_id": opid})
+
+    if not global_obs:
+        return already_linked
+    with conn.transaction():
+        return reconcile_players_for_appearances(conn, global_obs, bio_map, country_cache)
+
+
 def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[str]) -> tuple[int, int]:
     match_map = _opta_match_map(conn)
     team_map = _opta_team_map(conn)
     pf = pq.ParquetFile(path)
+    # PN-36: Global Pass 1 reconciles all players across all competitions before writing any lineup row.
+    pmap = _reconcile_players_two_pass(conn, pf, match_map, team_map, bio_map, country_cache)
+
     total_rows = 0
     written = 0
     coach_cache: dict[str, int] = {}
-    player_state: dict = {}
 
     for batch in pf.iter_batches(batch_size=BATCH_SIZE):
         cols = batch.to_pydict()
@@ -370,7 +479,6 @@ def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[
             continue
 
         with conn.transaction():
-            pmap = reconcile_players_for_appearances(conn, obs, bio_map, country_cache, state=player_state)
             lineups_rows = {}
             lp_rows = []
             det_rows = []
@@ -401,11 +509,14 @@ def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[
                 ["season_id", "match_id", "team_id"],
                 coalesce_update=True,
             )
+            # PN-38: Preserve PitchAPI fine-grained tactical position_id (and pitch_x/pitch_y).
             _copy_upsert(
                 conn, "lineup_players",
                 ["season_id", "match_id", "team_id", "player_id", "is_starter", "shirt_number", "position_id", "is_captain", "lineup_order"],
                 lp_rows,
                 ["season_id", "match_id", "player_id"],
+                coalesce_update=True,
+                preserve_cols={"position_id"},
             )
             _copy_upsert(
                 conn, "opta_lineup_details",
@@ -680,19 +791,21 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
         "duels_won", "aerials", "aerials_won", "claims", "claims_won", "sweeper_actions", "launches",
     ]
 
+    # PN-36: Global Pass 1 reconciles all players across all competitions before writing any stat row.
+    pmap = _reconcile_players_two_pass(conn, pf, match_map, team_map, bio_map, country_cache)
+    pms_items = list(OPTA_TO_PLAYER_STATS.items())
+
     total_rows = 0
     written = 0
     # Accumulate team match stats across batches per (season_id, match_id, team_id)
     team_agg: dict[tuple[int, int, int], dict[str, int]] = {}
     team_formations: dict[tuple[int, int, int], str] = {}
-    player_state: dict = {}
 
     for batch in pf.iter_batches(batch_size=BATCH_SIZE):
         cols = batch.to_pydict()
         n = batch.num_rows
         total_rows += n
         eligible_idx = []
-        obs = []
         for i in range(n):
             omid = safe_str(cols["match_id"][i])
             if not omid or omid not in match_map:
@@ -703,18 +816,10 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
             if not opid or not vtid:
                 continue
             eligible_idx.append((i, vmid, sid, vtid, opid))
-            obs.append({
-                "vega_match_id": vmid,
-                "vega_team_id": vtid,
-                "player_id": opid,
-                "player_name": safe_str(cols["player_name"][i]) if "player_name" in cols else None,
-                "shirt_number": safe_smallint(cols["shirt_number"][i]) if "shirt_number" in cols else None,
-            })
         if not eligible_idx:
             continue
 
         with conn.transaction():
-            pmap = reconcile_players_for_appearances(conn, obs, bio_map, country_cache, state=player_state)
             pms_rows = []
             extra_rows = []
             adv_rows = []
@@ -728,22 +833,48 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
                 pos_id = OPTA_POSITION_ID.get((safe_str(cols["position"][i]) or "").lower()) if "position" in cols else None
                 g = lambda name: safe_smallint(cols[name][i]) if name in cols else None
 
-                mapped = [g(k) for k in OPTA_TO_PLAYER_STATS]
+                mins_played = g("minsPlayed")
+                touches = g("touches")
+                is_measured = bool(mins_played and mins_played > 0 and touches is not None)
+                is_gk = pos_id == 11
+
+                # PN-38: Fill Opta's sparse omitted NULL counting stats to 0 for active measured appearances
+                mapped = []
+                for opta_col, target_col in pms_items:
+                    val = g(opta_col)
+                    if val is None and is_measured:
+                        if target_col in OPTA_OUTFIELD_ZERO_COLS or (is_gk and target_col in OPTA_GK_ZERO_COLS):
+                            val = 0
+                    mapped.append(val)
+
                 total_cross = g("totalCross")
+                if total_cross is None and is_measured:
+                    total_cross = 0
                 aer_w, aer_l = g("aerialWon"), g("aerialLost")
-                aer_tot = (aer_w or 0) + (aer_l or 0) if (aer_w is not None or aer_l is not None) else None
+                if is_measured:
+                    aer_w_z, aer_l_z = aer_w or 0, aer_l or 0
+                    aer_tot = aer_w_z + aer_l_z
+                else:
+                    aer_tot = (aer_w or 0) + (aer_l or 0) if (aer_w is not None or aer_l is not None) else None
                 duel_w, duel_l = g("duelWon"), g("duelLost")
-                gduel_w = max(0, duel_w - (aer_w or 0)) if duel_w is not None else None
-                gduel_tot = max(0, (duel_w or 0) + (duel_l or 0) - (aer_tot or 0)) if (duel_w is not None or duel_l is not None) else None
+                if is_measured:
+                    gduel_w = max(0, (duel_w or 0) - (aer_w or 0))
+                    gduel_tot = max(0, (duel_w or 0) + (duel_l or 0) - (aer_tot or 0))
+                else:
+                    gduel_w = max(0, duel_w - (aer_w or 0)) if duel_w is not None else None
+                    gduel_tot = max(0, (duel_w or 0) + (duel_l or 0) - (aer_tot or 0)) if (duel_w is not None or duel_l is not None) else None
                 tkl, intr, clr, blk = g("totalTackle"), g("interception"), g("totalClearance"), g("outfielderBlock")
-                def_act = (tkl or 0) + (intr or 0) + (clr or 0) + (blk or 0) if any(x is not None for x in (tkl, intr, clr, blk)) else None
+                if is_measured:
+                    def_act = (tkl or 0) + (intr or 0) + (clr or 0) + (blk or 0)
+                else:
+                    def_act = (tkl or 0) + (intr or 0) + (clr or 0) + (blk or 0) if any(x is not None for x in (tkl, intr, clr, blk)) else None
 
                 pms_rows.append((sid, vmid, vtid, vpid, pos_id, *mapped, total_cross, aer_tot, gduel_w, gduel_tot, def_act))
                 if extra_pairs:
                     extra_rows.append((sid, vmid, vtid, vpid, *(g(sc) for sc, _ in extra_pairs)))
 
                 adv_rows.append((
-                    sid, vmid, vtid, vpid, g("minsPlayed"),
+                    sid, vmid, vtid, vpid, mins_played,
                     g("totalPass"), g("penAreaEntries"), g("totalAttAssist"), g("goalAssist"),
                     g("totalThroughBall"), total_cross, g("carries"), g("progressiveCarries"),
                     g("totalContest"), g("wonContest"), g("dispossessed"), g("secondGoalAssist"),
@@ -799,7 +930,13 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
                     if fm and tk not in team_formations:
                         team_formations[tk] = fm
 
-            _copy_upsert(conn, "player_match_stats", pms_target_cols, pms_rows, ["season_id", "match_id", "player_id"], coalesce_update=True)
+            # PN-38: Preserve PitchAPI fine-grained tactical position_id on existing rows
+            _copy_upsert(
+                conn, "player_match_stats", pms_target_cols, pms_rows,
+                ["season_id", "match_id", "player_id"],
+                coalesce_update=True,
+                preserve_cols={"position_id"},
+            )
             if extra_pairs and extra_rows:
                 _copy_upsert(
                     conn, "opta_player_match_extra",
@@ -921,13 +1058,47 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
                     xm_rows,
                     ["season_id", "match_id", "player_id"],
                 )
-                _copy_upsert(
-                    conn, "player_match_stats",
-                    ["season_id", "match_id", "team_id", "player_id", "xg", "npxg", "xgot", "xa", "goals_prevented", "xgot_faced"],
-                    pms_patch,
-                    ["season_id", "match_id", "player_id"],
-                    coalesce_update=True,
-                )
+                # PN-39: UPDATE ONLY existing played core.player_match_stats rows (never insert phantom bench rows,
+                # and preserve calibrated non-NULL PitchAPI xg/xa values).
+                with conn.cursor() as cur:
+                    cur.execute("DROP TABLE IF EXISTS pg_temp._panna_xm_pms")
+                    cur.execute(
+                        """CREATE TEMP TABLE _panna_xm_pms (
+                             season_id smallint NOT NULL,
+                             match_id integer NOT NULL,
+                             player_id integer NOT NULL,
+                             xg real,
+                             npxg real,
+                             xgot real,
+                             xa real,
+                             goals_prevented real,
+                             xgot_faced real
+                           ) ON COMMIT DROP"""
+                    )
+                    with cur.copy(
+                        "COPY pg_temp._panna_xm_pms (season_id, match_id, player_id, xg, npxg, xgot, xa, goals_prevented, xgot_faced) FROM STDIN"
+                    ) as copy:
+                        for sid_, vmid_, _vtid, vpid_, xg_, npxg_, xgot_, xa_, gsaa_, xgot_f_ in pms_patch:
+                            copy.write_row((sid_, vmid_, vpid_, xg_, npxg_, xgot_, xa_, gsaa_, xgot_f_))
+                    cur.execute(
+                        """UPDATE core.player_match_stats t
+                           SET xg = coalesce(t.xg, v.xg),
+                               npxg = coalesce(t.npxg, v.npxg),
+                               xgot = coalesce(t.xgot, v.xgot),
+                               xa = coalesce(t.xa, v.xa),
+                               goals_prevented = coalesce(t.goals_prevented, v.goals_prevented),
+                               xgot_faced = coalesce(t.xgot_faced, v.xgot_faced),
+                               updated_at = now()
+                           FROM (
+                             SELECT DISTINCT ON (season_id, match_id, player_id) *
+                             FROM pg_temp._panna_xm_pms
+                             ORDER BY season_id, match_id, player_id
+                           ) v
+                           WHERE t.season_id = v.season_id
+                             AND t.match_id = v.match_id
+                             AND t.player_id = v.player_id
+                             AND t.minutes_played > 0"""
+                    )
 
     if team_xg:
         tx_rows = [(sid, vmid, vtid, "all", v[0], v[1], v[2]) for (sid, vmid, vtid), v in team_xg.items()]
