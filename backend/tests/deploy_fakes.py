@@ -47,6 +47,7 @@ a tar (sql, account/sql and panna/sql, from the image's backend/ tree, as backen
 removes it (`containers`). `update-stack` of the worker stack gives its task definition outputs the services' new
 revisions, as `deploy` does; `faults["update-stack"]` "applied-lost" applies a change then loses the answer, once.
 """
+import atexit
 import fcntl
 import hashlib
 import io
@@ -54,24 +55,415 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
+import socket
+import socketserver
+import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
+import threading
 import time
 
 HERE = Path(__file__).resolve()
 NAMES = ("aws", "docker", "python3", "node", "npm", "gh")
 
 
+class _Hang(Exception):
+    """Raised after releasing locks when a fault asks the call to hang until killed or elapsed."""
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+
+
+_EXEC_LOCK = threading.Lock()
+_DAEMON_LOCK = threading.Lock()
+_DAEMON = None
+_SHIM_CACHE = None
+
+# Minimal POSIX C99 client shim: forwards aws/npm/gh and non-BuildKit docker calls over a Unix domain socket to the
+# in-process Python daemon (~0.4 ms/call vs ~50 ms Python interpreter startup x ~180 calls per deploy.sh run).
+# Calls that may exec real binaries (python3, node, docker build --target context, aws ecs run-task) exec Python directly.
+_SHIM_C = r'''
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+extern char **environ;
+
+static int write_all(int fd, const void *buf, size_t n) {
+    const unsigned char *p = (const unsigned char *)buf;
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        p += (size_t)w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+static int read_all(int fd, void *buf, size_t n) {
+    unsigned char *p = (unsigned char *)buf;
+    while (n > 0) {
+        ssize_t r = read(fd, p, n);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return -1;
+        p += (size_t)r;
+        n -= (size_t)r;
+    }
+    return 0;
+}
+
+static void exec_python(const char *tool, int argc, char **argv) {
+    char **nargv = (char **)malloc((size_t)(argc + 5) * sizeof(char *));
+    if (!nargv) _exit(127);
+    char code[1024];
+    snprintf(code, sizeof(code),
+             "import sys; sys.path.insert(0, '%s'); import deploy_fakes; deploy_fakes.cli('%s')",
+             FAKE_DIR, tool);
+    nargv[0] = (char *)FAKE_PYTHON;
+    nargv[1] = (char *)"-c";
+    nargv[2] = code;
+    for (int i = 1; i < argc; i++) nargv[2 + i] = argv[i];
+    nargv[2 + argc] = NULL;
+    execv(FAKE_PYTHON, nargv);
+    _exit(127);
+}
+
+int main(int argc, char **argv) {
+    const char *base = strrchr(argv[0], '/');
+    const char *tool = base ? base + 1 : argv[0];
+
+    /* Always delegate tools that exec real binaries or spawn long migrate subprocesses to Python. */
+    if (strcmp(tool, "python3") == 0 || strcmp(tool, "node") == 0) {
+        exec_python(tool, argc, argv);
+    }
+    if (strcmp(tool, "docker") == 0 && argc >= 2 && strcmp(argv[1], "build") == 0) {
+        for (int i = 2; i + 1 < argc; i++) {
+            if (strcmp(argv[i], "--target") == 0 && strcmp(argv[i + 1], "context") == 0) {
+                exec_python(tool, argc, argv);
+            }
+        }
+    }
+    if (strcmp(tool, "aws") == 0 && argc >= 3 && strcmp(argv[1], "ecs") == 0 && strcmp(argv[2], "run-task") == 0) {
+        exec_python(tool, argc, argv);
+    }
+
+    /* docker login drains stdin before taking any lock (piped from aws ecr get-login-password). */
+    if (strcmp(tool, "docker") == 0 && argc >= 2 && strcmp(argv[1], "login") == 0) {
+        char drain[4096];
+        while (read(0, drain, sizeof(drain)) > 0) {}
+    }
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) exec_python(tool, argc, argv);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(FAKE_SOCK) >= sizeof(addr.sun_path)) {
+        close(fd);
+        exec_python(tool, argc, argv);
+    }
+    strcpy(addr.sun_path, FAKE_SOCK);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        exec_python(tool, argc, argv);
+    }
+
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof(cwd))) strcpy(cwd, ".");
+
+    uint32_t envc = 0;
+    for (char **e = environ; e && *e; e++) envc++;
+
+    size_t cap = 16384;
+    unsigned char *buf = (unsigned char *)malloc(cap);
+    size_t len = 0;
+    if (!buf) _exit(127);
+
+    #define APPEND(ptr, sz) do { \
+        size_t _s = (sz); \
+        if (len + _s > cap) { \
+            while (len + _s > cap) cap *= 2; \
+            buf = (unsigned char *)realloc(buf, cap); \
+            if (!buf) _exit(127); \
+        } \
+        memcpy(buf + len, (ptr), _s); \
+        len += _s; \
+    } while (0)
+
+    #define APPEND_STR(s) do { \
+        uint32_t _n = (uint32_t)strlen(s); \
+        APPEND(&_n, 4); \
+        APPEND((s), _n); \
+    } while (0)
+
+    APPEND_STR(tool);
+    APPEND_STR(cwd);
+    uint32_t uargc = (uint32_t)(argc > 0 ? argc - 1 : 0);
+    APPEND(&uargc, 4);
+    for (int i = 1; i < argc; i++) APPEND_STR(argv[i]);
+    APPEND(&envc, 4);
+    for (uint32_t i = 0; i < envc; i++) APPEND_STR(environ[i]);
+
+    uint32_t total = (uint32_t)len;
+    if (write_all(fd, &total, 4) != 0 || write_all(fd, buf, len) != 0) {
+        free(buf);
+        close(fd);
+        exec_python(tool, argc, argv);
+    }
+    free(buf);
+
+    uint32_t hdr[3];
+    if (read_all(fd, hdr, sizeof(hdr)) != 0) {
+        close(fd);
+        _exit(125);
+    }
+    uint32_t exit_code = hdr[0], out_len = hdr[1], err_len = hdr[2];
+    if (out_len > 0) {
+        unsigned char *out = (unsigned char *)malloc(out_len);
+        if (!out || read_all(fd, out, out_len) != 0) _exit(125);
+        write_all(1, out, out_len);
+        free(out);
+    }
+    if (err_len > 0) {
+        unsigned char *err = (unsigned char *)malloc(err_len);
+        if (!err || read_all(fd, err, err_len) != 0) _exit(125);
+        write_all(2, err, err_len);
+        free(err);
+    }
+    close(fd);
+    return (int)exit_code;
+}
+'''
+
+
+def _peer_closed(sock, timeout=0.05):
+    try:
+        r, _, _ = select.select([sock], [], [], timeout)
+        if r:
+            data = sock.recv(1, socket.MSG_PEEK)
+            return data == b""
+    except OSError:
+        return True
+    return False
+
+
+class _BufStream:
+    """In-memory text+binary stream replacement for sys.stdout/sys.stderr inside the isolated daemon process."""
+
+    def __init__(self):
+        self.buffer = io.BytesIO()
+
+    def write(self, s):
+        if isinstance(s, str):
+            self.buffer.write(s.encode("utf-8", errors="surrogateescape"))
+        else:
+            self.buffer.write(s)
+        return len(s)
+
+    def flush(self):
+        pass
+
+    def getvalue(self):
+        return self.buffer.getvalue()
+
+
+class _DaemonHandler(socketserver.BaseRequestHandler):
+    def _recv_exact(self, n):
+        chunks = []
+        rem = n
+        while rem > 0:
+            chunk = self.request.recv(rem)
+            if not chunk:
+                return None
+            chunks.append(chunk)
+            rem -= len(chunk)
+        return b"".join(chunks)
+
+    def handle(self):
+        raw_len = self._recv_exact(4)
+        if not raw_len:
+            return
+        (total,) = struct.unpack("=I", raw_len)
+        payload = self._recv_exact(total)
+        if payload is None:
+            return
+        pos = 0
+
+        def read_str():
+            nonlocal pos
+            (n,) = struct.unpack_from("=I", payload, pos)
+            pos += 4
+            s = payload[pos:pos + n].decode("utf-8", errors="surrogateescape")
+            pos += n
+            return s
+
+        tool = read_str()
+        cwd = read_str()
+        (argc,) = struct.unpack_from("=I", payload, pos)
+        pos += 4
+        argv = [read_str() for _ in range(argc)]
+        (envc,) = struct.unpack_from("=I", payload, pos)
+        pos += 4
+        env = {}
+        for _ in range(envc):
+            entry = read_str()
+            k, sep, v = entry.partition("=")
+            if sep:
+                env[k] = v
+
+        # Handle pause_point outside _EXEC_LOCK so concurrent deploy.sh runs never block each other.
+        if tool == "aws" and "FAKE_STATE" in env:
+            pause_point(argv, env=env, conn=self.request)
+
+        out_stream = _BufStream()
+        err_stream = _BufStream()
+        exit_code = 0
+        hang_for = 0
+        with _EXEC_LOCK:
+            old_cwd = os.getcwd()
+            old_env = os.environ.copy()
+            old_out, old_err = sys.stdout, sys.stderr
+            try:
+                os.chdir(cwd)
+                os.environ.clear()
+                os.environ.update(env)
+                sys.stdout, sys.stderr = out_stream, err_stream
+                with open(os.environ["FAKE_STATE"] + ".lock", "a") as held:
+                    fcntl.flock(held, fcntl.LOCK_EX)
+                    {"aws": aws, "docker": docker, "python3": python3, "node": node, "npm": npm, "gh": gh}[tool](argv)
+            except _Hang as h:
+                hang_for = h.seconds
+            except SystemExit as e:
+                exit_code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+            except BaseException as e:
+                err_stream.write(f"deploy_fakes daemon error: {e!r}\n")
+                exit_code = 99
+            finally:
+                sys.stdout, sys.stderr = old_out, old_err
+                os.environ.clear()
+                os.environ.update(old_env)
+                try:
+                    os.chdir(old_cwd)
+                except OSError:
+                    pass
+
+        if hang_for > 0:
+            deadline = time.monotonic() + hang_for
+            while time.monotonic() < deadline:
+                if _peer_closed(self.request, 0.05):
+                    return
+
+        out_bytes = out_stream.getvalue()
+        err_bytes = err_stream.getvalue()
+        try:
+            self.request.sendall(struct.pack("=III", exit_code & 0xFFFFFFFF, len(out_bytes), len(err_bytes)) + out_bytes + err_bytes)
+        except OSError:
+            pass
+
+
+class _FakeServer(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def _serve(sock_path, parent_pid):
+    """Run the isolated Unix-socket fake CLI daemon in its own process until parent_pid exits."""
+    server = _FakeServer(sock_path, _DaemonHandler)
+
+    def _watch_parent():
+        while True:
+            time.sleep(0.5)
+            if os.getppid() != parent_pid:
+                os._exit(0)
+
+    threading.Thread(target=_watch_parent, daemon=True).start()
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+
+
+def _ensure_daemon(python):
+    global _DAEMON, _SHIM_CACHE
+    with _DAEMON_LOCK:
+        if _DAEMON is not None:
+            return _DAEMON, _SHIM_CACHE
+        tmp = Path(tempfile.mkdtemp(prefix="vdf-", dir="/tmp"))
+        sock_path = str(tmp / "s")
+        proc = subprocess.Popen(
+            [python, "-c",
+             f"import sys; sys.path.insert(0, {str(HERE.parent)!r}); import deploy_fakes; deploy_fakes._serve({sock_path!r}, {os.getpid()})"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not os.path.exists(sock_path):
+            if proc.poll() is not None:
+                break
+            time.sleep(0.02)
+
+        def _cleanup():
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            shutil.rmtree(tmp, ignore_errors=True)
+
+        atexit.register(_cleanup)
+        _DAEMON = sock_path
+        cc = shutil.which("cc")
+        if cc and os.path.exists(sock_path) and len(sock_path) < 100:
+            src = tmp / "shim.c"
+            exe = tmp / "shim"
+            src.write_text(_SHIM_C)
+            res = subprocess.run(
+                [cc, "-O2", f'-DFAKE_SOCK="{sock_path}"', f'-DFAKE_PYTHON="{python}"', f'-DFAKE_DIR="{HERE.parent}"',
+                 str(src), "-o", str(exe)],
+                capture_output=True, text=True,
+            )
+            if res.returncode == 0 and exe.is_file():
+                _SHIM_CACHE = exe
+        return _DAEMON, _SHIM_CACHE
+
+
 def install(bin_dir, python=sys.executable):
-    """bin/<name> for each tool, each running this file."""
+    """bin/<name> for each tool: compiled Unix-socket shim (if cc is available) with bytecode Python fallback."""
     bin_dir = Path(bin_dir)
     bin_dir.mkdir(parents=True, exist_ok=True)
+    _, shim = _ensure_daemon(python)
     for name in NAMES:
         path = bin_dir / name
-        path.write_text(f"#!{python}\nimport runpy\nrunpy.run_path({str(HERE)!r}, init_globals={{'TOOL': {name!r}}}, run_name='__main__')\n")
-        path.chmod(0o755)
+        if shim is not None and name not in ("python3", "node"):
+            if path.exists():
+                path.unlink()
+            try:
+                os.link(shim, path)
+            except OSError:
+                shutil.copy2(shim, path)
+        else:
+            path.write_text(
+                f"#!{python}\nimport sys\nsys.path.insert(0, {str(HERE.parent)!r})\n"
+                f"import deploy_fakes\ndeploy_fakes.cli({name!r})\n"
+            )
+            path.chmod(0o755)
     return bin_dir
 
 
@@ -187,26 +579,33 @@ def timeout(operation):
     sys.exit(255)
 
 
-def pause_point(argv):
+def pause_point(argv, env=None, conn=None):
     """`faults.pause` ({run, call: [service, op], stack?, when_stack?}): that run (FAKE_RUN, else GITHUB_RUN_ID), at that
     call (once `when_stack` exists, when given), waits as a suspended process would, before the call does anything, until
     the test creates <FAKE_STATE>.resume."""
-    world = load()
+    e = os.environ if env is None else env
+    world = json.loads(Path(e["FAKE_STATE"]).read_text())
     pause = world.get("faults", {}).get("pause")
-    if not pause or (os.environ.get("FAKE_RUN") or os.environ.get("GITHUB_RUN_ID")) != pause["run"]:
+    if not pause or (e.get("FAKE_RUN") or e.get("GITHUB_RUN_ID")) != pause["run"]:
         return
     words, opts = options(argv)
     if words[:2] != pause["call"] or (pause.get("stack") and value(opts, "stack-name") != pause["stack"]):
         return
     if pause.get("when_stack") and pause["when_stack"] not in world.get("stacks", {}):
         return
-    log("paused", argv)
-    resume = Path(os.environ["FAKE_STATE"] + ".resume")
+    with open(e["FAKE_LOG"], "a") as f:
+        f.write(json.dumps({"tool": "paused", "argv": argv}) + "\n")
+    resume = Path(e["FAKE_STATE"] + ".resume")
     for _ in range(6000):
         if resume.exists():
             break
-        time.sleep(0.05)
-    log("resumed", argv)
+        if conn is not None:
+            if _peer_closed(conn, 0.05):
+                return
+        else:
+            time.sleep(0.05)
+    with open(e["FAKE_LOG"], "a") as f:
+        f.write(json.dumps({"tool": "resumed", "argv": argv}) + "\n")
 
 
 # --- aws --------------------------------------------------------------------------------------------------------------
@@ -354,7 +753,7 @@ def aws(argv):
             hang = faults.get("hang_after_stop")
             if hang and name == "vega-v2-worker" and new.get("DesiredCount") == "0":
                 log("hang", [name], seconds=hang)
-                time.sleep(hang)
+                raise _Hang(hang)
             thief = faults.pop("steal_after_stop", None)
             if thief and name == "vega-v2-worker" and new.get("DesiredCount") == "0":
                 steal(state, thief)
@@ -842,8 +1241,8 @@ def gh(argv):
     print(status if "--jq" in argv and argv[argv.index("--jq") + 1:][:1] == [".status"] else json.dumps({"status": status}))
 
 
-if __name__ == "__main__":
-    tool = globals().get("TOOL") or os.path.basename(sys.argv[0])
+def cli(tool=None):
+    tool = tool or globals().get("TOOL") or os.path.basename(sys.argv[0])
     if tool == "aws":
         pause_point(sys.argv[1:])
     # A tool fed by another's output reads it before taking the lock (`aws ecr get-login-password | docker login`: the
@@ -852,6 +1251,13 @@ if __name__ == "__main__":
         sys.stdin.read()
     # One call at a time in one world (two Deploys may share it); a tool that hands over to a real program releases it
     # then (the lock's descriptor is not inherited).
-    with open(os.environ["FAKE_STATE"] + ".lock", "a") as held:
-        fcntl.flock(held, fcntl.LOCK_EX)
-        {"aws": aws, "docker": docker, "python3": python3, "node": node, "npm": npm, "gh": gh}[tool](sys.argv[1:])
+    try:
+        with open(os.environ["FAKE_STATE"] + ".lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            {"aws": aws, "docker": docker, "python3": python3, "node": node, "npm": npm, "gh": gh}[tool](sys.argv[1:])
+    except _Hang as h:
+        time.sleep(h.seconds)
+
+
+if __name__ == "__main__":
+    cli()

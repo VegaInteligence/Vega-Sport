@@ -1,5 +1,7 @@
 """Seed a disposable database for the Node API contract tests (synthetic data only)."""
 
+import datetime
+import hashlib
 import sys
 from pathlib import Path
 
@@ -12,8 +14,33 @@ from cup_samples import SAMPLES
 from vega.sources import cups, curated
 from vega import archives, power
 from vega.worker import publish
-from vega.store import Store
-from template_base import fresh
+from vega.store import Store, migrate
+from template_base import clone, fresh, migrations_key
+
+BACKEND = Path(__file__).resolve().parents[2]
+SEED_INPUTS = (
+    Path(__file__).resolve(),
+    BACKEND / "tests/archive_fixtures.py",
+    BACKEND / "tests/cup_samples.py",
+    BACKEND / "vega/sources/curated.py",
+    BACKEND / "vega/sources/cups.py",
+    BACKEND / "vega/power.py",
+    BACKEND / "vega/archives.py",
+    BACKEND / "vega/calculator.py",
+    BACKEND / "vega/worker.py",
+    BACKEND / "vega/store.py",
+)
+
+
+def seed_key():
+    """Cache key for the pre-seeded API template DB: migrations, seed/source bytes, and date (seed uses current_date)."""
+    h = hashlib.sha256()
+    h.update(migrations_key().encode() + b"\0")
+    h.update(datetime.date.today().isoformat().encode() + b"\0")
+    h.update(datetime.datetime.now(datetime.timezone.utc).date().isoformat().encode() + b"\0")
+    for p in SEED_INPUTS:
+        h.update(p.name.encode() + b"\0" + hashlib.sha256(p.read_bytes()).digest())
+    return h.hexdigest()[:16]
 
 TEAMS = {1: ("t_aaaaa1", "Olympique Été", "FRA"), 2: ("t_aaaaa2", "Racing Club", "FRA"), 3: ("t_aaaaa3", "Stade Nord", None), 4: ("t_aaaaa4", "Union Sud", "FRA")}
 # Players: (id, key, name, team); stats per match: (match, minutes, level, goals, xg, shots, passes ok/att, position, starter, saves, prevented),
@@ -39,8 +66,9 @@ MATCHES = [
 ]
 
 
-def main(dsn):
-    db = fresh(dsn)
+def build_seed(db):
+    if not db.execute("SELECT to_regclass('ops.schema_migrations')").fetchone()[0]:
+        migrate(db)
     with db.transaction():
         Store(db).season("2025/2026")
     x = db.execute
@@ -365,6 +393,10 @@ def main(dsn):
     # The seeded data is one publication (the worker publishes on its rhythm).
     published = db.execute("SELECT max(coalesce(published_at, updated_at)) FROM ops.resource_versions").fetchone()[0]
     publish(db, published, force=True)
+
+
+def main(dsn):
+    db = clone(dsn, "apiseed", seed_key(), build_seed)
     db.close()
 
 

@@ -301,6 +301,38 @@ class FreshTest(unittest.TestCase):
         self.assertEqual(self.template(), built, "the same database, not one built again")
         self.assertIsNone(second.execute("SELECT to_regclass('core.left_by_a_test')").fetchone()[0])
 
+    def test_F3_seeded_api_template_matches_fresh_seed_and_reuses_template(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("api_seed", HERE.parent / "api/test/seed.py")
+        api_seed = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(api_seed)
+        self.assertTrue(hasattr(api_seed, "seed_key"), "seed.py must expose seed_key() for template cloning")
+        self.assertTrue(hasattr(api_seed, "build_seed"), "seed.py must expose build_seed(db) for template cloning")
+        key = api_seed.seed_key()
+        self.assertRegex(key, r"^[0-9a-f]{16}$")
+        # Build directly on a freshly migrated DB, then compare against main(DSN) cloned from apiseed template.
+        direct = template_base.fresh(DSN)
+        api_seed.build_seed(direct)
+        expected_rows = fingerprint(direct)["rows"]
+        direct.close()
+        api_seed.main(DSN)
+        from vega.store import connect_local
+
+        with connect_local(DSN) as first:
+            first_rows = fingerprint(first)["rows"]
+            first.execute("DELETE FROM core.shots")
+        self.assertEqual(first_rows, expected_rows)
+        tpl = self.admin.execute("SELECT oid, datname FROM pg_database WHERE datname = %s",
+                                 (f"vega_v2_template_apiseed_{key}",)).fetchall()
+        self.assertEqual(len(tpl), 1, "seeded template database created once")
+        api_seed.main(DSN)
+        with connect_local(DSN) as second:
+            self.assertEqual(fingerprint(second)["rows"], expected_rows, "second seed restores deleted rows from template")
+        tpl_after = self.admin.execute("SELECT oid, datname FROM pg_database WHERE datname = %s",
+                                       (f"vega_v2_template_apiseed_{key}",)).fetchall()
+        self.assertEqual(tpl_after, tpl, "same template OID reused on second call")
+
 
 if __name__ == "__main__":
     unittest.main()

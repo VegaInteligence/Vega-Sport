@@ -1673,3 +1673,17 @@ Written on 29 Nov 2026 before the tests and before the fixes, covering the five 
 |---|---|---|
 | GH204-f | `infra/aws/alerts.yaml` rendered with any combination of `WatchWorker`, `WatchBackfill` and `WatchLive` | Dashboard `Alarms` widget includes `WorkerDownAlarm`+`WorkerRestartsAlarm` when `Worker` is true, `BackfillDownAlarm`+`BackfillRestartsAlarm` when `Backfill` is true, and `LiveReadErrorsAlarm` when `Live` is true, always producing valid JSON |
 
+## CI-OPT. Fast, focused, dead-code-free CI pipeline (GH #200, #205, #207, #208, #209; 29 Nov 2026)
+
+### CI-OPT.1 Failure modes and expected outcomes
+
+| # | Situation | Expected |
+|---|---|---|
+| CI-a | A render test passes a custom `react` stub to `compile()` (`tests/preference-render-matches.test.mjs`, R3 on dates after 2026-11-28) | `tests/support/render-component.mjs` returns `stubs.react` when provided instead of hardcoding real `React`, so pinned `useState` clocks work deterministically on any date |
+| CI-b | `backend/api/test/seed.py` runs across ~58 sequential API test files | First call builds a `vega_v2_template_apiseed_<key>` database (keyed on migrations, seed sources, fixtures, and UTC date because of `current_date`); subsequent calls clone it in ~0.1 s with relation-by-relation parity to fresh seeding and rebuild when any input or date changes |
+| CI-c | `backend/tests/deploy_fakes.py` is invoked ~180 times per `deploy.sh` run | `install()` starts a multi-threaded Unix-socket daemon (`ThreadingUnixStreamServer`) with a compiled C client shim (falling back to bytecode `import deploy_fakes` if `cc` is unavailable), handling concurrent `deploy.sh` runs (`pause_point`), stdin draining for `docker login`, `FAKE_STATE` file locking, and `execv` handoffs identically |
+| CI-d | `backend/ci/durations.py` splits Deploy suites | `UNIT_BY_METHOD` includes `test_deploy_flow`, `test_account_deploy`, and `test_panna_deploy` so large deploy test modules balance evenly across shards |
+| CI-e | `backend/ci/test_databases.py --suite api|deploy|python|all` | `api` creates only the 2 Node API DBs, `deploy` creates only `vega_v2_deploy_flow_test`, `python` creates the Python DBs, and default (`all`) keeps full backward compatibility |
+| CI-f | `backend/ci/changed_suites.py` classifies pure-UI files in `dashboard/frontend/src/services/` and pure-worker files in `backend/vega/` | Pure-UI services not copied by `backend/Dockerfile`, not imported (directly or transitively) by `backend/`/`infra/aws/`, and not named by any backend test trigger only `site`; backend-shared services (e.g., `format.js`, `wikidata-club.js`) still trigger all backend zones; pure-worker files (e.g., `backend/vega/worker.py`) do not trigger `site` unless named by a site test |
+| CI-g | `.github/workflows/ci.yml` triggers, setup steps, and guards | Dead `claude/v2-*` push trigger removed (#205); `pyarrow` (`backend/panna/requirements.txt`) installed only on `python-*`; `pg_stat_statements` preload/restart runs only on the `python-*` part containing `test_statement_statistics`; `npm ci --prefix backend/api` skipped on `deploy-*`; `shellcheck` runs in `infra` (#209); Lambda ZIP size budgets checked in `api-package` (#209); Docker Buildx GHA layer cache enabled in `image` (#200) |
+
