@@ -9,7 +9,7 @@ import sys
 import psycopg
 
 from ..store import CONNECTION
-from .reconcile import resolve_pending_team_reviews
+from .reconcile import repair_duplicate_players, resolve_pending_team_reviews
 from .sync import run_sync
 
 
@@ -24,13 +24,15 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Native PannaData (blocs A+B+C+D) sync into Vega RDS.")
     parser.add_argument(
         "--mode",
-        choices=("sync", "backfill", "identity", "dry-run", "status", "review", "resolve-reviews"),
+        choices=("sync", "backfill", "identity", "dry-run", "status", "review", "resolve-reviews", "repair-duplicate-players"),
         default="sync",
     )
     parser.add_argument("--database-url", default=None)
+    parser.add_argument("--calc-database-url", default=None)
     parser.add_argument("--scratch", default=None)
     parser.add_argument("--only", action="append", default=None, help="Restrict to specific release tags, handlers, or asset names")
     parser.add_argument("--force", action="store_true", help="Reprocess assets even if already marked ok")
+    parser.add_argument("--dry-run", action="store_true", help="Audit without writing (for repair-duplicate-players or sync)")
     args = parser.parse_args(argv)
 
     with psycopg.connect(_dsn(args.database_url), autocommit=True, **CONNECTION) as conn:
@@ -78,6 +80,16 @@ def main(argv=None) -> int:
             print(json.dumps(summary, indent=2, default=str))
             return 0
 
+        if args.mode == "repair-duplicate-players":
+            calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
+            if calc_url:
+                with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
+                    summary = repair_duplicate_players(conn, calc_conn=calc_conn, dry_run=args.dry_run)
+            else:
+                summary = repair_duplicate_players(conn, dry_run=args.dry_run)
+            print(json.dumps(summary, indent=2, default=str))
+            return 0
+
         only = set(args.only) if args.only else None
         if args.mode in ("identity", "dry-run"):
             only = {"opta_fixtures.parquet"}
@@ -86,7 +98,7 @@ def main(argv=None) -> int:
             scratch_dir=Path(args.scratch) if args.scratch else None,
             only=only,
             force=args.force or (args.mode == "backfill"),
-            dry_run=(args.mode == "dry-run"),
+            dry_run=args.dry_run or (args.mode == "dry-run"),
         )
         print(json.dumps(result, default=str))
         return 0 if result.get("errors", 0) == 0 else 1

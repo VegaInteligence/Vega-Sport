@@ -174,7 +174,7 @@ OPTA_TO_PLAYER_STATS = {
     "attPenMiss": "penalties_missed",
     "accuratePass": "accurate_passes",
     "totalPass": "accurate_passes_total",
-    "totalFinalThirdPasses": "passes_into_final_third",
+    # PN-38: Do NOT map totalFinalThirdPasses -> passes_into_final_third (passes *in* vs *into* final third).
     "totalAttAssist": "chances_created",
     "totalCross": "crosses",
     "accurateCross": "accurate_crosses",
@@ -213,6 +213,24 @@ OPTA_TO_PLAYER_STATS = {
     "goalsConceded": "goals_conceded",
     "penaltySave": "penalties_saved",
 }
+
+# PN-38: Counting columns that Opta omits as NULL in opta_player_stats.parquet when count == 0.
+# For played appearances (minutes_played > 0 and touches is not None), store 0 to match PitchAPI calibration.
+OPTA_OUTFIELD_ZERO_COLS = frozenset({
+    "goals", "assists", "own_goals", "total_shots", "shots_on_target", "shots_off_target",
+    "blocked_shots", "shots_woodwork", "big_chances_created", "big_chances_missed",
+    "penalties_won", "penalties_missed", "chances_created", "crosses", "accurate_crosses",
+    "accurate_crosses_total", "long_balls_accurate", "long_balls_total", "corners", "throw_ins",
+    "touches_opp_box", "dribbles_succeeded", "dribbles_total", "dispossessed", "offsides",
+    "was_fouled", "tackles", "last_man_tackles", "interceptions", "clearances",
+    "headed_clearances", "clearances_off_line", "shot_blocks", "recoveries", "dribbled_past",
+    "errors_led_to_goal", "penalties_conceded", "fouls", "duels_won", "duels_lost",
+    "aerials_won", "aerials_total", "ground_duels_won", "ground_duels_total", "defensive_actions",
+})
+OPTA_GK_ZERO_COLS = frozenset({
+    "saves", "saves_inside_box", "diving_saves", "high_claims", "punches",
+    "sweeper_actions", "goals_conceded", "penalties_saved",
+})
 
 OPTA_PLAYER_STATS_HEADER = frozenset({
     "match_id", "match_date", "match_description", "player_id", "player_name",
