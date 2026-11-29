@@ -155,7 +155,8 @@ test("GH137A-e: errors are never a 304, whatever is held", { skip }, async () =>
     for (const held of [null, "*", tag]) {
       const r = await fresh().ask(path, held ? { "if-none-match": held } : {});
       assert.equal(r.status, status, `${path} with ${held}`);
-      assert.equal(r.cache, "no-store", path);
+      if (status === 404) assert.match(r.cache, /public.*s-maxage=60\b/, path);
+      else assert.equal(r.cache, "no-store", path);
     }
 });
 
@@ -472,7 +473,9 @@ test("GH137A-y: a request its parameters already refuse is refused before any st
   for (const [path, status] of REFUSED)
     for (const read of [context.reader.read, down]) {
       const r = await fresh(read).ask(path);
-      assert.deepEqual([r.status, r.cache, r.statements.length], [status, "no-store", 0], `${path}${read === down ? " (base down)" : ""}`);
+      assert.deepEqual([r.status, r.statements.length], [status, 0], `${path}${read === down ? " (base down)" : ""}`);
+      if (status === 404) assert.match(r.cache, /public.*s-maxage=60\b/, `${path}${read === down ? " (base down)" : ""}`);
+      else assert.equal(r.cache, "no-store", `${path}${read === down ? " (base down)" : ""}`);
     }
 });
 

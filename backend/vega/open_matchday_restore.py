@@ -118,7 +118,12 @@ REFS = {
 # core.opta_shot_aggregates, core.opta_lineup_details, core.fbref_player_match_stats, core.fbref_shots,
 # core.understat_match_stats, core.understat_player_match_stats, core.understat_shots — all naming match_id integer and
 # registered in ADDED_DEPENDENCIES, checked for occupancy like the others; none holds rows for the 35 restored Open
-# Matchday matches); no column of core.matches or agg.power_runs. A later migration needs its own review here.
+# Matchday matches); no column of core.matches or agg.power_runs. 189 (PERF-API-BDD: #174, #175, #176, #177, #178,
+# #180, #184) adds search indexes, rewrites three api views, migrates non-partitioned archive removal triggers to
+# FOR EACH STATEMENT, adds ops.version_totals and ops.dirty_editions (no match_id column), ops.refresh_editions(integer[]),
+# ops.purge_old_fetch_log(integer), hot-table storage reloptions, and season_id <= 2020 pruning in
+# agg.refresh_archive_seasons(); no column of core.matches or agg.power_runs and no new table naming a match.
+# A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
                     "168_nation_world_ranking.sql", "169_player_level_measured.sql",
@@ -128,7 +133,8 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "178_match_grades_on_arrival.sql", "179_statement_statistics.sql", "180_matchday_rounds.sql",
                     "181_match_absences.sql", "182_data_versions.sql", "183_read_receipts.sql",
                     "184_retire_read_receipts.sql", "185_core_provider_opta.sql", "186_match_score_observations.sql",
-                    "187_core_providers_fbref_understat.sql", "188_pannadata_native_tables.sql")
+                    "187_core_providers_fbref_understat.sql", "188_pannadata_native_tables.sql",
+                    "189_bdd_optimisations.sql")
 
 
 class Refusal(RuntimeError):

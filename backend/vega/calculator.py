@@ -33,6 +33,20 @@ def _cast(kind):
     return "::real" if kind == "real" else "::integer"
 
 
+def _distinct_guard(alias, cols, chunk=40):
+    """Chunked IS DISTINCT FROM guard so no-op recalculations skip row updates (#176)."""
+    parts = []
+    for i in range(0, len(cols), chunk):
+        group = cols[i : i + chunk]
+        if len(group) == 1:
+            parts.append(f"{alias}.{group[0]} IS DISTINCT FROM EXCLUDED.{group[0]}")
+        else:
+            left = ", ".join(f"{alias}.{c}" for c in group)
+            right = ", ".join(f"EXCLUDED.{c}" for c in group)
+            parts.append(f"({left}) IS DISTINCT FROM ({right})")
+    return " OR ".join(parts)
+
+
 def _metric_aggregates(metric, alias, minutes, *, prefix=""):
     """SELECT items aggregating one metric over rows of `alias`."""
     col = f"{alias}.{metric.column}"
@@ -157,7 +171,7 @@ WITH scope AS (
 ), k AS (
   SELECT player_id, team_id FROM b UNION SELECT player_id, team_id FROM a
 )
-INSERT INTO agg.player_season_stats (player_id, team_id, competition_season_id, season_id, {", ".join(columns)})
+INSERT INTO agg.player_season_stats AS target (player_id, team_id, competition_season_id, season_id, {", ".join(columns)})
 SELECT k.player_id, k.team_id, %(cs)s, %(sid)s,
   coalesce(b.appearances, a.appearances, 0), coalesce(st.starts, 0), coalesce(b.minutes, a.minutes, 0),
   {", ".join(f"b.{c}" for c in b_cols)}, {", ".join(f"a.{c}" for c in a_cols)}
@@ -165,6 +179,7 @@ FROM k LEFT JOIN b USING (player_id, team_id) LEFT JOIN a USING (player_id, team
 LEFT JOIN st USING (player_id, team_id)
 ON CONFLICT (player_id, team_id, competition_season_id) DO UPDATE SET
   {", ".join(f"{c} = EXCLUDED.{c}" for c in columns)}, updated_at = now()
+WHERE {_distinct_guard("target", columns)}
 """
     # A row stays while one finished match of the edition still holds its statistics.
     stale = """
@@ -217,7 +232,7 @@ WITH side AS (
     AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL AND x.team_id IS NOT NULL
     AND (%(all)s OR x.team_id = ANY(%(teams)s::integer[]))
 )
-INSERT INTO agg.team_season_stats (team_id, competition_season_id, season_id, {", ".join(fixed)}, {", ".join(cols)})
+INSERT INTO agg.team_season_stats AS target (team_id, competition_season_id, season_id, {", ".join(fixed)}, {", ".join(cols)})
 SELECT side.team_id, %(cs)s, %(sid)s,
   count(*)::integer,
   count(*) FILTER (WHERE side.gf > side.ga)::integer,
@@ -254,6 +269,7 @@ CROSS JOIN LATERAL (SELECT CASE WHEN side.home THEN sc.own_goals_for_home ELSE s
 GROUP BY side.team_id
 ON CONFLICT (team_id, competition_season_id) DO UPDATE SET
   {", ".join(f"{c} = EXCLUDED.{c}" for c in [*fixed, *cols])}, updated_at = now()
+WHERE {_distinct_guard("target", [*fixed, *cols])}
 """
     stale = """
 DELETE FROM agg.team_season_stats t
@@ -285,12 +301,35 @@ WITH played AS (
     3 * count(*) FILTER (WHERE gf > ga) + count(*) FILTER (WHERE gf = ga) AS points
   FROM played GROUP BY stage, group_name, team_id
 )
-INSERT INTO agg.standings (competition_season_id, stage, group_name, team_id, position, played, won, drawn, lost, goals_for, goals_against, points)
+INSERT INTO agg.standings AS target (competition_season_id, stage, group_name, team_id, position, played, won, drawn, lost, goals_for, goals_against, points)
 SELECT %(cs)s, t.stage, t.group_name, t.team_id,
   row_number() OVER (PARTITION BY t.stage, t.group_name
                      ORDER BY t.points DESC, t.goals_for - t.goals_against DESC, t.goals_for DESC, tm.name, t.team_id),
   t.played, t.won, t.drawn, t.lost, t.goals_for, t.goals_against, t.points
 FROM totals t JOIN core.teams tm ON tm.id = t.team_id
+ON CONFLICT (competition_season_id, stage, group_name, team_id) DO UPDATE SET
+  position = EXCLUDED.position, played = EXCLUDED.played, won = EXCLUDED.won, drawn = EXCLUDED.drawn,
+  lost = EXCLUDED.lost, goals_for = EXCLUDED.goals_for, goals_against = EXCLUDED.goals_against,
+  points = EXCLUDED.points, updated_at = now()
+WHERE (target.position, target.played, target.won, target.drawn, target.lost, target.goals_for, target.goals_against, target.points)
+  IS DISTINCT FROM
+      (EXCLUDED.position, EXCLUDED.played, EXCLUDED.won, EXCLUDED.drawn, EXCLUDED.lost, EXCLUDED.goals_for, EXCLUDED.goals_against, EXCLUDED.points)
+"""
+
+STANDINGS_STALE_SQL = """
+DELETE FROM agg.standings s
+WHERE s.competition_season_id = %(cs)s
+  AND NOT EXISTS (
+    SELECT 1
+    FROM core.matches m
+    LEFT JOIN core.rounds r ON r.id = m.round_id
+    WHERE m.competition_season_id = %(cs)s AND m.status = 'finished'
+      AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL
+      AND coalesce(r.stage, 'regular') IN ('regular', 'group')
+      AND (CASE WHEN r.stage = 'group' THEN 'group' END) IS NOT DISTINCT FROM s.stage
+      AND m.group_name IS NOT DISTINCT FROM s.group_name
+      AND s.team_id IN (m.home_team_id, m.away_team_id)
+  )
 """
 
 GAME_STATE_GOALS_SQL = """
@@ -411,8 +450,8 @@ def refresh_competition_season(conn, cs, *, players=None, teams=None):
         conn.execute(PLAYER_STALE_SQL, player_args)
         conn.execute(TEAM_SQL, team_args)
         conn.execute(TEAM_STALE_SQL, team_args)
-        conn.execute("DELETE FROM agg.standings WHERE competition_season_id=%s", (cs,))
         conn.execute(STANDINGS_SQL, {"cs": cs})
+        conn.execute(STANDINGS_STALE_SQL, {"cs": cs})
         refresh_game_states(conn, cs, sid, None if teams is None else set(teams))
         # The peers of a performance (055): the edition's histogram follows its statistics.
         conn.execute("SELECT agg.refresh_performance_distribution(%s)", (cs,))

@@ -56,7 +56,7 @@ def build(output, kind="api"):
     with tempfile.TemporaryDirectory(prefix=f"vega-v2-{kind}-") as staging:
         stage = Path(staging)
         subprocess.run(
-            ["bun", "build", str(HERE / entry), "--target=node", "--format=esm", *flags, "--outfile=" + str(stage / "index.mjs")],
+            ["bun", "build", str(HERE / entry), "--target=node", "--format=esm", "--minify-syntax", "--minify-whitespace", *flags, "--outfile=" + str(stage / "index.mjs")],
             cwd=ROOT,
             check=True,
         )

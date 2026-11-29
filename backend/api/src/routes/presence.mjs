@@ -7,7 +7,7 @@
  * nothing is turned here.
  */
 import { reject, validateParams } from "../http.mjs";
-import { bindValue, checkReadGeneration, parseReadScope, publicationSql, readResponse, scopeWhere } from "../publication.mjs";
+import { bindValue, checkReadGeneration, idScopeWhere, parseReadScope, publicationSql, readResponse, resolveEditions } from "../publication.mjs";
 
 const PLAYER = /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/,
   MATCH = /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/;
@@ -26,11 +26,12 @@ export function createPresenceRoute(read) {
     if (matches.length > 200 || matches.some((id) => !MATCH.test(id))) reject(400, "La sélection accepte au plus 200 matchs natifs.");
     const params = new URLSearchParams(supplied);
     params.set("matches", matches.join(","));
+    const editions = await resolveEditions(read, scope);
     const values = [],
       publication = publicationSql(scope, values),
       requested = bindValue(values, matches),
       actor = bindValue(values, player),
-      appearanceScope = scopeWhere("a", scope, values),
+      appearanceScope = idScopeWhere("a", scope, editions, values),
       fence = params.has("generation") ? `AND (SELECT generation FROM publication)=${bindValue(values, params.get("generation"))}` : "";
     const [snapshot] = await read(
       `WITH publication AS MATERIALIZED (${publication}),

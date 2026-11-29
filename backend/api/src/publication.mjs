@@ -49,9 +49,26 @@ export function scopeWhere(alias, scope, values, { seasonId = false } = {}) {
 export const EDITIONS_SQL = `SELECT (SELECT k.season_id FROM api.season_keys k WHERE k.season=$1) AS season_id,
   coalesce((SELECT array_agg(e.competition_season_id ORDER BY e.competition_season_id) FROM api.edition_keys e
     WHERE e.season=$1 AND ($2::text[] IS NULL OR e.league_id=ANY($2::text[]))),'{}') AS ids`;
-export async function resolveEditions(read, scope) {
+const EDITIONS_CACHE = new WeakMap();
+const ID_CACHE_TTL_MS = 60_000;
+const ID_CACHE_MAX = 2000;
+export async function resolveEditions(read, scope, { now = Date.now } = {}) {
+  let cache = EDITIONS_CACHE.get(read);
+  if (!cache) {
+    cache = new Map();
+    EDITIONS_CACHE.set(read, cache);
+  }
+  const key = `${scope.season}|${scope.leagueIds === null ? "*" : scope.leagueIds.join(",")}`;
+  const ts = now();
+  const hit = cache.get(key);
+  if (hit && hit.expires > ts) return { seasonId: hit.value.seasonId, ids: [...hit.value.ids] };
   const [row] = await read(EDITIONS_SQL, [scope.season, scope.leagueIds]);
-  return { seasonId: row?.season_id ?? null, ids: (row?.ids || []).map(Number) };
+  const result = { seasonId: row?.season_id ?? null, ids: (row?.ids || []).map(Number) };
+  if (result.seasonId !== null) {
+    if (cache.size >= ID_CACHE_MAX) cache.delete(cache.keys().next().value);
+    cache.set(key, { value: { seasonId: result.seasonId, ids: [...result.ids] }, expires: ts + ID_CACHE_TTL_MS });
+  }
+  return result;
 }
 
 /** scopeWhere on resolved ids (resolveEditions): `alias` must expose `season_id` and

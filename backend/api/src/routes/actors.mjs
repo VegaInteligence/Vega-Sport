@@ -55,12 +55,30 @@ const clubFixture = (row) => (row.status === "not_started" ? { forecast: null, .
  * its editions (publication.mjs EDITIONS_SQL) and the actor's internal id. Bound, they
  * are constants for the planner: one season's partitions, and the indexes on the ids
  * (the same reads on labels took 93 s for a club on 10 November 2026). */
-export async function resolveActor(read, kind, scope, actor) {
+const ACTOR_CACHE = new WeakMap();
+const ACTOR_CACHE_TTL_MS = 60_000;
+const ACTOR_CACHE_MAX = 2000;
+export async function resolveActor(read, kind, scope, actor, { now = Date.now } = {}) {
+  let cache = ACTOR_CACHE.get(read);
+  if (!cache) {
+    cache = new Map();
+    ACTOR_CACHE.set(read, cache);
+  }
+  const key = `${kind}|${scope.season}|${scope.leagueIds === null ? "*" : scope.leagueIds.join(",")}|${actor ?? ""}`;
+  const ts = now();
+  const hit = cache.get(key);
+  if (hit && hit.expires > ts)
+    return { seasonId: hit.value.seasonId, ids: [...hit.value.ids], actorId: hit.value.actorId };
   const [row] = await read(
     `SELECT e.season_id,e.ids,${kind === "league" ? "NULL::int" : `api.internal_id('${kind === "player" ? "player" : "team"}',$3)`} AS actor FROM (${EDITIONS_SQL}) e`,
     kind === "league" ? [scope.season, scope.leagueIds] : [scope.season, scope.leagueIds, actor],
   );
-  return { seasonId: row?.season_id ?? null, ids: (row?.ids || []).map(Number), actorId: row?.actor ?? null };
+  const result = { seasonId: row?.season_id ?? null, ids: (row?.ids || []).map(Number), actorId: row?.actor ?? null };
+  if (result.seasonId !== null && (kind === "league" || result.actorId !== null)) {
+    if (cache.size >= ACTOR_CACHE_MAX) cache.delete(cache.keys().next().value);
+    cache.set(key, { value: { seasonId: result.seasonId, ids: [...result.ids], actorId: result.actorId }, expires: ts + ACTOR_CACHE_TTL_MS });
+  }
+  return result;
 }
 
 /** `played`: a league's finished matches only (the other kinds take no such filter). */
@@ -194,7 +212,7 @@ export function createActorRoute(read, { clock = Date.now } = {}) {
     const request = actorQuery(kind, scope, actor, includes, pagination, params.get("generation"), resolved, { played: played === "1" });
     const [snapshot] = await read(request.sql, request.values);
     checkReadGeneration(params, snapshot?.generation);
-    const appearances = (snapshot.appearances || []).map(appearanceRecord);
+    const appearances = (snapshot.appearances || []).map((a) => appearanceRecord(a, { omitNulls: true }));
     const ids = new Map();
     for (const a of appearances) ids.set(a.matchId, [...(ids.get(a.matchId) || []), a.id]);
     const matches = (snapshot.records || [])

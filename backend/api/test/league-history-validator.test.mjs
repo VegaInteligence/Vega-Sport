@@ -298,7 +298,8 @@ test("GH137-h GH137-m refused before any 304, and never kept by the edge", { ski
       [path("l_1Isor4", "2009/2010"), 404], [path("l_1Isor4", "2021/2022"), 404], [path("l_9xxxxx", "2015/2016"), 404]]) {
       const { response } = await get(p, { "if-none-match": held });
       assert.equal(response.status, status, `${p} ${held}`);
-      assert.equal(response.headers.get("cache-control"), "no-store", p);
+      if (status === 404) assert.match(response.headers.get("cache-control"), /public.*s-maxage=60\b/, p);
+      else assert.equal(response.headers.get("cache-control"), "no-store", p);
     }
     const head = await context.handle(new Request("https://api.test" + path("l_1Isor4", "2014/2015"), { method: "HEAD", headers: { "if-none-match": held } }));
     assert.equal(head.status, 404);

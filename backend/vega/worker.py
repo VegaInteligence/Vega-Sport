@@ -243,13 +243,24 @@ def publish(conn, now, *, force=False):
     PUBLISH_EVERY (or now, with force): the generation is the sum of the resource versions
     at that moment, so it only grows. Returns the new generation, or None."""
     args = {"now": now, "force": force, "every": PUBLISH_EVERY}
-    totals = "(SELECT coalesce(sum(version), 0)::bigint AS total FROM ops.resource_versions) v"
+    totals = "(SELECT total FROM ops.version_totals WHERE id = 1) v"
     due = "p.source_version <> v.total AND (%(force)s OR p.published_at <= %(now)s - %(every)s)"
     with conn.transaction():
         if conn.execute(f"SELECT 1 FROM ops.publication p, {totals} WHERE {due}", args).fetchone() is None:
             return None
         # The editions the reads and the manifest list (agg.editions, 045), as of this generation.
-        conn.execute("SELECT ops.refresh_editions()")
+        # Full refresh on force or empty table; otherwise refresh only editions marked dirty since last publish (#175).
+        if force or not conn.execute("SELECT 1 FROM agg.editions LIMIT 1").fetchone():
+            conn.execute("SELECT ops.refresh_editions()")
+        else:
+            dirty = [
+                r[0]
+                for r in conn.execute(
+                    "DELETE FROM ops.dirty_editions RETURNING competition_season_id"
+                ).fetchall()
+            ]
+            if dirty:
+                conn.execute("SELECT ops.refresh_editions(%s::integer[])", (dirty,))
         row = conn.execute(
             f"UPDATE ops.publication p SET generation = v.total, source_version = v.total, published_at = %(now)s FROM {totals} WHERE {due} RETURNING p.generation",
             args,
@@ -277,6 +288,7 @@ class Worker:
         self.results = Counter()
         self.done = 0  # jobs run since this worker started, across run() calls
         self._analyzed = None  # UTC day of the last ops.analyze_partitioned()
+        self._fetch_log_purged = None  # UTC day of the last ops.purge_old_fetch_log() (#178)
         self._archives = None  # UTC day of the last agg.refresh_archive_seasons()
         self._scoped = None  # UTC day of the last scope.purge()
         self._award = None  # UTC day of the last award.due() (§60, 60x)
@@ -507,6 +519,13 @@ class Worker:
             if ok:
                 self._analyzed = now.date()
                 print(f"analyze partitioned tables={tables}", flush=True)
+        if self._fetch_log_purged != now.date():
+            # Drop monthly fetch_log partitions older than 3 months (#178).
+            ok, dropped = self._daily_step(("fetch log purge",), now, scalar("SELECT ops.purge_old_fetch_log(3)"))
+            if ok:
+                self._fetch_log_purged = now.date()
+                if dropped:
+                    print(f"fetch log purge dropped={dropped}", flush=True)
         if self._archives != now.date():
             # The archive index's counts per season (058): an import, or goals a collected
             # match brought to an archive match, show in the index at this pass.

@@ -5,15 +5,16 @@
  */
 
 export class ApiError extends Error {
-  constructor(status, message, code) {
+  constructor(status, message, code, { ttl } = {}) {
     super(message);
     this.status = status;
     this.code = code;
+    this.ttl = ttl;
   }
 }
 
-export function reject(status, message, code) {
-  throw new ApiError(status, message, code);
+export function reject(status, message, code, options) {
+  throw new ApiError(status, message, code, options);
 }
 
 /** Unknown, repeated or oversized parameters are refused (legacy validateParams). */
@@ -31,7 +32,7 @@ export function cacheHeaders(ttl = 60, swr = 30, { immutable = false } = {}) {
   const shared = immutable ? 31536000 : ttl;
   const stale = !immutable && swr ? `, stale-while-revalidate=${swr}` : "";
   return {
-    "Cache-Control": `public, max-age=${browser}, s-maxage=${shared}${immutable ? ", immutable" : ", must-revalidate"}`,
+    "Cache-Control": `public, max-age=${browser}, s-maxage=${shared}${stale}${immutable ? ", immutable" : ", must-revalidate"}`,
     "CDN-Cache-Control": `public, s-maxage=${shared}${stale}`,
     "Vercel-CDN-Cache-Control": `public, s-maxage=${shared}${stale}`,
   };
@@ -78,13 +79,14 @@ export const tooLarge = (req) => send(req, { error: { code: "PAGE_TOO_LARGE", me
 
 /** `serialized`: the body, already its JSON. A 304 only for a tag the request holds (weak comparison) or '*'. */
 export function send(req, value, status = 200, { etag, ttl = 0, maxBytes = 0, headers = {}, stale = null, personal = false, serialized = null } = {}) {
-  const cached = status === 200 && (ttl > 0 || personal);
+  const cached = (status === 200 || status === 404) && (ttl > 0 || (status === 200 && personal));
+  const defaultSwr = status === 200 && ttl >= 15 ? Math.min(ttl * 5, 300) : 0;
   const h = {
     "Content-Type": "application/json; charset=utf-8",
     "X-Content-Type-Options": "nosniff",
     "X-Data-Source": "AWS",
     "X-Vega-Schema": "v2",
-    ...(!cached ? noStoreHeaders : personal ? privateHeaders : stale ? staleHeaders(ttl, stale) : cacheHeaders(ttl, 0)),
+    ...(!cached ? noStoreHeaders : personal ? privateHeaders : stale ? staleHeaders(ttl, stale) : cacheHeaders(ttl, defaultSwr)),
     ...headers,
   };
   if (etag && status === 200) {
@@ -111,6 +113,7 @@ const ERRORS = {
 export function errorResponse(req, error) {
   const status = error.status >= 400 && error.status <= 599 ? error.status : 503;
   const [code, retry] = ERRORS[status] || ["DATA_UNAVAILABLE", true];
+  const cacheOpt = status === 404 && error instanceof ApiError && !retry ? { ttl: error.ttl ?? 60 } : {};
   return send(
     req,
     {
@@ -124,5 +127,6 @@ export function errorResponse(req, error) {
       },
     },
     status,
+    cacheOpt,
   );
 }

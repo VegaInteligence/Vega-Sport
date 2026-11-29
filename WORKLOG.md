@@ -1,5 +1,23 @@
 # WORKLOG — reprise des 24 critères ouverts de l’audit Vega-Sport (19–20 novembre 2026)
 
+## Optimisations Backend, Read API & Structure BDD — GH #142, #143, #144, #146, #150, #151, #156, #174, #175, #176, #177, #178, #180, #183, #184 (29 novembre 2026, branche `perf/api-bdd-optimisations`)
+
+- **Objectif & périmètre** (Linear `VI-82`, `VI-83`, `VI-84`, `VI-86`, `VI-90`, `VI-91`, `VI-96`, `VI-114`–`VI-118`, `VI-120`, `VI-123`, `VI-124` ; zéro recouvrement avec les PRs `#286`, `#287`, `#290`, `#300`, `#301`) : accélérer la base PostgreSQL 18, le worker et l'API de lecture Lambda, et produire un audit complet de la structure BDD (`docs/audits/2026-11-29/bdd-structure-audit.md`).
+- **BDD & Worker (`backend/sql/189_bdd_optimisations.sql`, `store.py`, `calculator.py`, `worker.py`, `open_matchday_restore.py`, `search.mjs`, `presence.mjs`, `discipline.mjs`)** :
+  - `#177` : index GIN trigramme (`fastupdate = off`) sur `core.players(search_name)` et `core.teams(search_name)`, `text_pattern_ops` sur `core.teams(search_initials)`, retrait de 2 index inutilisés, et réécriture `UNION` dans `search.mjs` (**56,7× plus rapide** sur 20 000 joueurs : 1,983 ms → 0,035 ms).
+  - `#180` : réécriture de `api.competitions`, `api.team_countries` et `api.editions` avec `LEFT JOIN core.provider_ids` au lieu d'`api.public_id()` par ligne (**3,1× à 14,4× plus rapide**).
+  - `#174` : migration des triggers de garde d'archives sur tables non partitionnées vers `FOR EACH STATEMENT REFERENCING NEW TABLE` + court-circuit empty-tombstone (**3,64× plus rapide** sur un bulk insert de 50 000 lignes `agg.team_elo` avec 100 tombes : 1 572 ms → 432 ms).
+  - `#175` : compteur O(1) `ops.version_totals` + table `ops.dirty_editions` maintenus par triggers et rafraîchissement incrémental `ops.refresh_editions(integer[])` (**267× plus rapide** sur le total de 20 000 versions : 1,869 ms → 0,007 ms).
+  - `#176` : gardes `IS DISTINCT FROM` par blocs de 40 colonnes sur `PLAYER_SQL` (427 cols), `TEAM_SQL` (540 cols) et `STANDINGS_SQL` (`0` dead tuple sur recalcul identique), suppression de `ops.fetch_jobs_pending`, `fillfactor` + `autovacuum` sur les 9 tables chaudes.
+  - `#178`, `#183`, `#184` : purge quotidienne `ops.purge_old_fetch_log(3)` + mémoïsation mensuelle `_fetch_log_months` ; `SET LOCAL lock_timeout = '3s'` dans `store.migrate()` ; élagage `season_id <= 2020` dans `agg.refresh_archive_seasons()` et `idScopeWhere` dans `presence.mjs`/`discipline.mjs`.
+- **Read API & Transport (`http.mjs`, `live.mjs`, `publication.mjs`, `actors.mjs`, `performance.mjs`, `transport.mjs`, `package_api.py`)** :
+  - `#150` + `#143` : négociation RFC 9110 Brotli (qualité 5) / gzip et omission des clés `null` sur les apparitions d'acteurs (**−58,2 %** JSON brut, **−72,6 %** sur le fil combiné vs gzip plein).
+  - `#142` : cache borné 60 s (`WeakMap<read, Map>`, sans jamais cacher `null`) pour `resolveEditions` et `resolveActor` (**−50 %** de requêtes SQL sur les revalidations 304 `player-profiles` / `versioned-reads`).
+  - `#144` : mesure zéro-copie de l'enveloppe Lambda (sans `JSON.stringify(out)`) et `--minify-syntax --minify-whitespace` sur les 4 ZIP Lambda (**−8,9 %** sur `api` : 157 KB → 143 KB).
+  - `#146`, `#151`, `#156` : `stale-while-revalidate` par défaut sur les réponses publiques (`ttl >= 15`), cache court sur les 404 déterministes (`s-maxage=60` API, `s-maxage=30` live ; 400/401/405/409/413/5xx inchangés en `no-store`).
+- **Validation** (preuves : `docs/audits/2026-11-29/preuves/api-bdd-optimisations/EVIDENCE.md`) : tests rouges-avant-code `test_bdd_optimisations` **8/8**, `optimisations.test.mjs` **7/7** ; `test_archive_removal_guards` **9/9**, `test_calculator` **13/13**, `test_open_matchday_window` **16/16**, `test_roles` **5/5**, suite Python complète **1 316/1 321** (+ `open_matchday` & `roles` verts après fix, seuls 3 sous-tests `test_transfermarkt` à ~2 ms de dérive d'horloge VM Colima/macOS), `backend/account` **113/113**, `backend/api` **446/446**, build Next.js OK.
+- **Prochaine action** : pousser `perf/api-bdd-optimisations`, ouvrir la PR et vérifier la CI GitHub Actions complète.
+
 ## Refonte CI : pipeline plus rapide, routage fin et suppression du travail inutile — GH200, GH205, GH207, GH208, GH209 (29 novembre 2026, branche `ci/fast-clean-pipeline`)
 
 - **Objectif & périmètre** (Linear `VI-140`, `VI-145`, `VI-149` ; aucun recouvrement avec les PRs en cours `#286`, `#287`, `#290`, `#298`–`#300`) : accélérer les suites CI à la source, éliminer le déclencheur mort et le travail redondant, n'exécuter que les zones réellement impactées et restaurer la CI rouge sur `main`.
