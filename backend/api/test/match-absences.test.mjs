@@ -75,7 +75,12 @@ test("79a: an unknown match and a match not started are 404, a parameter 400", {
   // is played, and the route answers (the page has switched at the kick-off).
   await owner.query("UPDATE core.matches SET kickoff_at = now() + interval '1 day', match_date = current_date + 1 WHERE id = 6");
   assert.equal((await get(`/api/matches/${ids.m6}/absences`)).response.status, 404);
-  await owner.query("UPDATE core.matches SET kickoff_at = now() - interval '1 hour', match_date = (now() - interval '1 hour')::date WHERE id = 6");
+  // Codex P2 on PR #300: NULL status with future or NULL kickoff_at must stay 404 (unknown status does not imply started).
+  await owner.query("UPDATE core.matches SET status = NULL, kickoff_at = now() + interval '1 day' WHERE id = 6");
+  assert.equal((await get(`/api/matches/${ids.m6}/absences`)).response.status, 404);
+  await owner.query("UPDATE core.matches SET status = NULL, kickoff_at = NULL WHERE id = 6");
+  assert.equal((await get(`/api/matches/${ids.m6}/absences`)).response.status, 404);
+  await owner.query("UPDATE core.matches SET status = 'not_started', kickoff_at = now() - interval '1 hour', match_date = (now() - interval '1 hour')::date WHERE id = 6");
   const live = await get(`/api/matches/${ids.m6}/absences`);
   assert.equal(live.response.status, 200);
   assert.equal(live.body.data.on, (await owner.query("SELECT (now() - interval '1 hour')::date::text AS d")).rows[0].d);

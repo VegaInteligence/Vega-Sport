@@ -1479,6 +1479,8 @@ class DeployFlowTest(unittest.TestCase):
         self.assertRegex(workflow, r"\nconcurrency:\n  group: vega-v2-deploy\n  cancel-in-progress: false\n")
         self.assertIn("\n    environment: v2-production\n", workflow)
         self.assertIn("WORKER_DESIRED_COUNT: ${{ inputs.worker_desired_count }}", workflow)
+        # Codex P2 on PR #300: GitHub Actions treats numeric 0 as falsy, so fetch-depth must use string '0'.
+        self.assertIn("fetch-depth: ${{ inputs.components == 'auto' && '0' || '1' }}", workflow)
 
     def test_VI135_b_the_worker_alone_its_image_a_no_op_and_its_counts(self):
         """a full Deploy named so (all), the worker alone on the same commit (nothing built, read
@@ -1907,13 +1909,22 @@ class DeployFlowTest(unittest.TestCase):
                 bad = self.deploy(run.state, {"DEPLOY_COMPONENTS": "api", **extra})
                 self.assertNotEqual(bad.code, 0, bad.log)
                 self.assertEqual([c for c in bad.calls if c["tool"] == "aws"], [])
-        # Refuses on first install (missing vega-v2-api stack) and on inherited stopped state.
+        # Refuses on first install (missing vega-v2-api stack), missing deployed.sql_sha baseline (fail-closed), and SQL diff.
         no_api = json.loads(json.dumps(run.state))
         del no_api["stacks"]["vega-v2-api"]
         bad_first = self.deploy(no_api, {"DEPLOY_COMPONENTS": "api"})
         self.assertNotEqual(bad_first.code, 0, bad_first.log)
         self.assertIn("vega-v2-api does not exist", bad_first.log)
         self.assert_released(bad_first)
+        no_sql_sha = json.loads(json.dumps(run.state))
+        doc = json.loads(no_sql_sha["s3"]["buckets"][STATE_BUCKET][STATE_KEY]["body"])
+        doc.pop("deployed", None)
+        no_sql_sha["s3"]["buckets"][STATE_BUCKET][STATE_KEY]["body"] = json.dumps(doc)
+        bad_baseline = self.deploy(no_sql_sha, {"DEPLOY_COMPONENTS": "api"})
+        self.assertNotEqual(bad_baseline.code, 0, bad_baseline.log)
+        self.assertIn("no SQL migration digest", bad_baseline.log)
+        self.assertEqual(bad_baseline.aws("cloudformation", "deploy"), [])
+        self.assert_released(bad_baseline)
         # Refuses when SQL migration files changed since the last full Deploy.
         self.repo.write("backend/sql/199_api_only_guard.sql", "-- vega:online\nSELECT 1;\n")
         self.repo.commit("add sql migration")
@@ -2003,6 +2014,18 @@ class DeployFlowTest(unittest.TestCase):
             self.assert_done(multi_run)
             self.assertIn("deploy: auto: selected all", multi_run.out)
             self.assert_released(multi_run)
+        with self.subTest("live-stack files force full Deploy (Codex P2 on PR #300)"):
+            sys.path.insert(0, str(SOURCE / "infra/aws"))
+            import deploy_components
+            patterns = deploy_components.worker_patterns(SOURCE)
+            for live_path in (
+                "backend/api/src/live.mjs",
+                "backend/api/src/http.mjs",
+                "infra/aws/transport.mjs",
+                "backend/vega/live/ingestor.py",
+                "backend/vega/sources/normalize.py",
+            ):
+                self.assertEqual(deploy_components.classify_path(live_path, patterns), {"all"}, live_path)
         with self.subTest("missing deployed state history falls back safely to all"):
             fresh_state = json.loads(json.dumps(multi_run.state))
             doc = json.loads(fresh_state["s3"]["buckets"][STATE_BUCKET][STATE_KEY]["body"])

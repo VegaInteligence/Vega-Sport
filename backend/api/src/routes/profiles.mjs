@@ -721,7 +721,7 @@ async function profileAnswer(read, path, params, now = Date.now) {
          FROM api.fixtures f WHERE f.match_id=api.internal_id('match',$1)`,
         [matchAbsences[1]],
       );
-      const started = Boolean(f && (f.status !== "not_started" || (f.kickoff_ms != null && f.kickoff_ms <= now())));
+      const started = Boolean(f && ((f.status != null && f.status !== "not_started") || (f.kickoff_ms != null && f.kickoff_ms <= now())));
       // Before the kick-off the card reads each team's absences of today (§ 59); an unknown match is 404 too.
       if (!started) reject(404, "Donnée indisponible.");
       const [squads, rows] = await Promise.all([

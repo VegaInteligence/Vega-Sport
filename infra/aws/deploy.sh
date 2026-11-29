@@ -836,12 +836,14 @@ if [ "$COMPONENTS" = api ]; then
     echo "deploy: api only: the release bucket $RELEASES could not be read ($AWS_CODE): nothing is changed" >&2
     exit 1
   fi
-  if [ -n "$STATE_DEPLOYED_SQL_SHA" ]; then
-    cand_sql_sha=$(python3 infra/aws/deploy_components.py sql-digest)
-    if [ "$cand_sql_sha" != "$STATE_DEPLOYED_SQL_SHA" ]; then
-      echo "deploy: api only: the candidate's migration files differ from the last full Deploy (${STATE_DEPLOYED_SQL_SHA:0:12} vs ${cand_sql_sha:0:12}): run a full Deploy (components all); nothing is changed" >&2
-      exit 1
-    fi
+  if [ -z "$STATE_DEPLOYED_SQL_SHA" ]; then
+    echo "deploy: api only: the Deploy state records no SQL migration digest from a full Deploy: run a full Deploy (components all) first; nothing is changed" >&2
+    exit 1
+  fi
+  cand_sql_sha=$(python3 infra/aws/deploy_components.py sql-digest)
+  if [ "$cand_sql_sha" != "$STATE_DEPLOYED_SQL_SHA" ]; then
+    echo "deploy: api only: the candidate's migration files differ from the last full Deploy (${STATE_DEPLOYED_SQL_SHA:0:12} vs ${cand_sql_sha:0:12}): run a full Deploy (components all); nothing is changed" >&2
+    exit 1
   fi
   public_read_flags=()
 elif [ "$COMPONENTS" = alerts ]; then
