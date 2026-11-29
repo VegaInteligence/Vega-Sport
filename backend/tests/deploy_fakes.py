@@ -78,6 +78,10 @@ class _Hang(Exception):
         self.seconds = seconds
 
 
+class _ClientDisconnected(Exception):
+    """Raised when a paused daemon client closes its socket (e.g. killed by SIGKILL) before resuming."""
+
+
 _EXEC_LOCK = threading.Lock()
 _DAEMON_LOCK = threading.Lock()
 _DAEMON = None
@@ -328,7 +332,10 @@ class _DaemonHandler(socketserver.BaseRequestHandler):
 
         # Handle pause_point outside _EXEC_LOCK so concurrent deploy.sh runs never block each other.
         if tool == "aws" and "FAKE_STATE" in env:
-            pause_point(argv, env=env, conn=self.request)
+            try:
+                pause_point(argv, env=env, conn=self.request)
+            except _ClientDisconnected:
+                return
 
         out_stream = _BufStream()
         err_stream = _BufStream()
@@ -601,7 +608,7 @@ def pause_point(argv, env=None, conn=None):
             break
         if conn is not None:
             if _peer_closed(conn, 0.05):
-                return
+                raise _ClientDisconnected()
         else:
             time.sleep(0.05)
     with open(e["FAKE_LOG"], "a") as f:

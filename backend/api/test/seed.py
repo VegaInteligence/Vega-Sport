@@ -18,28 +18,46 @@ from vega.store import Store, migrate
 from template_base import clone, fresh, migrations_key
 
 BACKEND = Path(__file__).resolve().parents[2]
-SEED_INPUTS = (
+REPO_ROOT = BACKEND.parent
+SEED_INPUT_FILES = (
     Path(__file__).resolve(),
     BACKEND / "tests/archive_fixtures.py",
     BACKEND / "tests/cup_samples.py",
-    BACKEND / "vega/sources/curated.py",
-    BACKEND / "vega/sources/cups.py",
-    BACKEND / "vega/power.py",
-    BACKEND / "vega/archives.py",
-    BACKEND / "vega/calculator.py",
-    BACKEND / "vega/worker.py",
-    BACKEND / "vega/store.py",
+    BACKEND / "tests/template_base.py",
+)
+SEED_INPUT_DIRS = (
+    (BACKEND / "vega", (".py", ".mjs", ".js", ".json")),
+    (BACKEND / "archives", (".py", ".mjs", ".js", ".json")),
+    (BACKEND / "sources", (".py", ".mjs", ".js", ".json")),
+    (REPO_ROOT / "dashboard/shared", (".js", ".mjs", ".json")),
 )
 
 
+def _seed_input_files():
+    """All direct and transitive files that shape build_seed(), sorted by repo-relative POSIX path."""
+    found = {p.resolve() for p in SEED_INPUT_FILES if p.is_file()}
+    for folder, exts in SEED_INPUT_DIRS:
+        if not folder.is_dir():
+            continue
+        for child in folder.rglob("*"):
+            if not child.is_file() or child.suffix not in exts:
+                continue
+            if any(part in ("__pycache__", "node_modules") for part in child.parts):
+                continue
+            found.add(child.resolve())
+    return sorted(found, key=lambda p: p.relative_to(REPO_ROOT.resolve()).as_posix())
+
+
 def seed_key():
-    """Cache key for the pre-seeded API template DB: migrations, seed/source bytes, and date (seed uses current_date)."""
+    """Cache key for the pre-seeded API template DB: migrations, all direct/transitive seed inputs, and date (seed uses current_date)."""
     h = hashlib.sha256()
     h.update(migrations_key().encode() + b"\0")
     h.update(datetime.date.today().isoformat().encode() + b"\0")
     h.update(datetime.datetime.now(datetime.timezone.utc).date().isoformat().encode() + b"\0")
-    for p in SEED_INPUTS:
-        h.update(p.name.encode() + b"\0" + hashlib.sha256(p.read_bytes()).digest())
+    root = REPO_ROOT.resolve()
+    for p in _seed_input_files():
+        rel = p.relative_to(root).as_posix()
+        h.update(rel.encode() + b"\0" + hashlib.sha256(p.read_bytes()).digest())
     return h.hexdigest()[:16]
 
 TEAMS = {1: ("t_aaaaa1", "Olympique Été", "FRA"), 2: ("t_aaaaa2", "Racing Club", "FRA"), 3: ("t_aaaaa3", "Stade Nord", None), 4: ("t_aaaaa4", "Union Sud", "FRA")}

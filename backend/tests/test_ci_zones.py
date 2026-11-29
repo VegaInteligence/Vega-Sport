@@ -60,6 +60,11 @@ class ZonesTest(unittest.TestCase):
             with self.subTest(path):
                 self.assertEqual(needed(path), {"site"})
 
+    def test_a4_site_service_imported_by_embedded_python_test_runs_python(self):
+        # Codex P2 on PR #301: ServedHistoryTest in test_transfermarkt_history.py imports career-moves.js
+        # inside an embedded JS snippet; edits to career-moves.js must retain python suite coverage.
+        self.assertEqual(needed("dashboard/frontend/src/services/career-moves.js"), {"site", "python"})
+
     def test_b_the_read_api_runs_its_suites_the_python_ones_and_the_deploy_s(self):
         self.assertEqual(needed("backend/api/src/routes/home.mjs"), {"python", "deploy", "api", "package"})
 

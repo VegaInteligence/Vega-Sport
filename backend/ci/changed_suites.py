@@ -118,7 +118,14 @@ def literals(test):
                  and id(n) not in docstrings]
     else:
         return JS_NAMED.findall(JS_COMMENT.sub("", text))
-    return [s for s in found if len(s) < 300 and NAMED.fullmatch(s)]
+    matches = [s for s in found if len(s) < 300 and NAMED.fullmatch(s)]
+    for s in found:
+        if "import" in s:
+            for m in JS_IMPORT.finditer(s):
+                spec = m.group(1) or m.group(2)
+                if spec and NAMED.fullmatch(spec):
+                    matches.append(spec)
+    return matches
 
 
 @lru_cache(maxsize=None)

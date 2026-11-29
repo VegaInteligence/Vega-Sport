@@ -70,6 +70,38 @@ class KeyTest(unittest.TestCase):
         sql = HERE.parent / "sql"
         self.assertEqual(template_base.migrations_key(), template_base.migrations_key(sql))
 
+    def test_K2_seed_key_hashes_transitive_archive_and_shared_inputs(self):
+        # Codex P2 on PR #301: build_seed() calls archives.run() (edition.mjs, builders/*.py) and shared modules;
+        # seed_key() must hash all transitive seed inputs so edits cannot reuse a stale template DB.
+        from unittest import mock
+
+        seed_dir = str(HERE.parent / "api" / "test")
+        if seed_dir not in sys.path:
+            sys.path.insert(0, seed_dir)
+        import seed
+
+        read_paths = set()
+        orig = Path.read_bytes
+
+        def spy(p):
+            read_paths.add(p.resolve())
+            return orig(p)
+
+        with mock.patch.object(Path, "read_bytes", spy):
+            key = seed.seed_key()
+        self.assertRegex(key, r"^[0-9a-f]{16}$")
+        root = HERE.parents[1]
+        for expected in (
+            root / "backend/archives/edition.mjs",
+            root / "backend/tests/template_base.py",
+            root / "dashboard/shared/competition-scope.js",
+        ):
+            self.assertIn(expected.resolve(), read_paths, f"{expected} missing from seed_key() inputs")
+        self.assertTrue(
+            any((root / "backend/archives/builders") in p.parents for p in read_paths),
+            "backend/archives/builders/* missing from seed_key() inputs",
+        )
+
 
 @unittest.skipUnless(DSN, "requires dedicated local vega_v2_clone_test DB")
 class CloneTest(unittest.TestCase):

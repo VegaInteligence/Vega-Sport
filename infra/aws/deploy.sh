@@ -949,7 +949,8 @@ migrate_task() {
   local command=${1:-full} token taskdef sg seen
   settle_migrate
   busy_migrations
-  token="vm-$(date +%s)-$$"
+  MIGRATE_SEQ=$(( ${MIGRATE_SEQ:-0} + 1 ))
+  token="vm-$(date +%s)-${MIGRATE_SEQ}$$"
   taskdef=$(output vega-v2-worker MigrationTaskDefinition)
   sg=$(output vega-v2-database WorkerSecurityGroup)
   if [ -z "$taskdef" ] || [ "$taskdef" = None ]; then
