@@ -1189,6 +1189,91 @@ class PannaDataNativeE2ETest(unittest.TestCase):
                 2,
             )
 
+            # --- PN-33: CLI --mode status serializes PostgreSQL sum(bigint) (Decimal) cleanly ---
+            from contextlib import redirect_stdout
+            import io
+            import json
+            from vega.panna.__main__ import main as cli_main
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(["--mode", "status", "--database-url", DSN])
+            self.assertEqual(rc, 0)
+            status_payload = json.loads(buf.getvalue())
+            self.assertTrue(status_payload["sync_state"])
+            self.assertIsInstance(status_payload["sync_state"][0]["rows_written"], int)
+
+            # --- PN-34: Deterministic arbitration of pending team reviews + permanent ignore in reconcile_teams ---
+            from vega.panna.reconcile import resolve_pending_team_reviews, reconcile_teams
+            # Seed 4 ambiguous review cases covering every rule branch:
+            self.db.execute("INSERT INTO core.countries(code) VALUES ('SVN'), ('NED') ON CONFLICT DO NOTHING")
+            # 1) Curated D1 UEFA club (NK Maribor) with 2 candidates: PitchAPI-bound active id vs unlinked dup
+            t_maribor_pitch = self.db.execute("INSERT INTO core.teams(name, country_code) VALUES ('Maribor', 'SVN') RETURNING id").fetchone()[0]
+            t_maribor_dup = self.db.execute("INSERT INTO core.teams(name, country_code) VALUES ('NK Maribor', 'SVN') RETURNING id").fetchone()[0]
+            self.db.execute(
+                "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id) VALUES ('team','pitchapi','p_maribor',%s)",
+                (t_maribor_pitch,),
+            )
+            # 2) Curated CAF club (NEC FC) whose only candidate is European (NED) -> must CREATE, not cross-link!
+            t_nec_ned = self.db.execute("INSERT INTO core.teams(name, country_code) VALUES ('NEC Nijmegen', 'NED') RETURNING id").fetchone()[0]
+            # 3) Youth/Reserve Top-10 Euro club -> must CREATE
+            # 4) D4+ amateur cup club -> must IGNORE and remain ignored on next reconcile_teams()
+            for pkey, pname, cands, ctx in (
+                ("4px9dur1rd4l660rv3ro7m6l6", "NK Maribor", [t_maribor_pitch, t_maribor_dup], "comps=Conference_League,Slovenian_Liga; country=SVN"),
+                ("7wmoofgmdh15v3hakw2oocw7o", "NEC FC", [t_nec_ned], "comps=CAF_Confederation_Cup; country=?"),
+                ("opta_t_psg_u21", "Paris Saint-Germain U21", [seed["t_psg"], t_maribor_dup], "comps=Coupe_de_France; country=FRA"),
+                ("opta_t_d7_amateur", "Southall FC", [t_maribor_dup, t_nec_ned], "comps=FA_Cup; country=ENG"),
+            ):
+                self.db.execute(
+                    """INSERT INTO ops.identity_review(entity_type, provider, provider_key, provider_name, candidate_entity_ids, reason, context, status)
+                       VALUES ('team', 'opta', %s, %s, %s, 'AMBIGUOUS_TEAM_CANDIDATES', %s, 'pending')""",
+                    (pkey, pname, cands, ctx),
+                )
+
+            self.db.execute("SET ROLE vega_collect")
+            try:
+                arb = resolve_pending_team_reviews(self.db)
+                self.assertGreaterEqual(arb["linked"], 1)
+                self.assertGreaterEqual(arb["created"], 2)
+                self.assertGreaterEqual(arb["ignored"], 1)
+
+                # NK Maribor linked to PitchAPI candidate, NOT duplicate
+                maribor_linked = self.db.execute(
+                    "SELECT entity_id FROM core.provider_ids WHERE entity_type='team' AND provider='opta' AND provider_key='4px9dur1rd4l660rv3ro7m6l6'"
+                ).fetchone()
+                self.assertEqual(maribor_linked[0], t_maribor_pitch)
+
+                # NEC FC (CAF) created as new distinct club, NOT linked to Dutch NEC Nijmegen
+                nec_linked = self.db.execute(
+                    "SELECT entity_id FROM core.provider_ids WHERE entity_type='team' AND provider='opta' AND provider_key='7wmoofgmdh15v3hakw2oocw7o'"
+                ).fetchone()
+                self.assertIsNotNone(nec_linked)
+                self.assertNotEqual(nec_linked[0], t_nec_ned)
+
+                # PSG U21 created as distinct youth club
+                u21_linked = self.db.execute(
+                    "SELECT entity_id FROM core.provider_ids WHERE entity_type='team' AND provider='opta' AND provider_key='opta_t_psg_u21'"
+                ).fetchone()
+                self.assertIsNotNone(u21_linked)
+                self.assertNotEqual(u21_linked[0], seed["t_psg"])
+
+                # Southall FC ignored -> no provider_ids row AND stays skipped on subsequent reconcile_teams()
+                self.assertIsNone(
+                    self.db.execute(
+                        "SELECT entity_id FROM core.provider_ids WHERE entity_type='team' AND provider='opta' AND provider_key='opta_t_d7_amateur'"
+                    ).fetchone()
+                )
+                lmap, tstats = reconcile_teams(
+                    self.db,
+                    [{"competition": "FA_Cup", "match_date": date(2025, 11, 20), "home_score": 0, "away_score": 3,
+                      "home_team_id": "opta_t_d7_amateur", "away_team_id": "opta_t_ars",
+                      "home_team": "Southall FC", "away_team": "Arsenal"}],
+                    {"ENG", "FRA", "SVN", "NED"},
+                )
+                self.assertNotIn("opta_t_d7_amateur", lmap)
+                self.assertEqual(tstats["auto_created"], 0)
+            finally:
+                self.db.execute("RESET ROLE")
+
 
 if __name__ == "__main__":
     unittest.main()

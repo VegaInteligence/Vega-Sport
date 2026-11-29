@@ -1,4 +1,4 @@
-"""CLI entry point: python -m vega.panna [--mode sync|backfill|identity|dry-run|status|review]."""
+"""CLI entry point: python -m vega.panna [--mode sync|backfill|identity|dry-run|status|review|resolve-reviews]."""
 
 import argparse
 import json
@@ -9,6 +9,7 @@ import sys
 import psycopg
 
 from ..store import CONNECTION
+from .reconcile import resolve_pending_team_reviews
 from .sync import run_sync
 
 
@@ -21,7 +22,11 @@ def _dsn(arg: str | None) -> str:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Native PannaData (blocs A+B+C+D) sync into Vega RDS.")
-    parser.add_argument("--mode", choices=("sync", "backfill", "identity", "dry-run", "status", "review"), default="sync")
+    parser.add_argument(
+        "--mode",
+        choices=("sync", "backfill", "identity", "dry-run", "status", "review", "resolve-reviews"),
+        default="sync",
+    )
     parser.add_argument("--database-url", default=None)
     parser.add_argument("--scratch", default=None)
     parser.add_argument("--only", action="append", default=None, help="Restrict to specific release tags, handlers, or asset names")
@@ -35,15 +40,25 @@ def main(argv=None) -> int:
                    FROM ops.panna_sync_state GROUP BY 1, 2 ORDER BY 1, 2"""
             ).fetchall()
             pending_reviews = conn.execute(
-                "SELECT entity_type::text, provider::text, count(*) FROM ops.identity_review WHERE status='pending' GROUP BY 1, 2 ORDER BY 1, 2"
+                "SELECT entity_type::text, provider::text, status, count(*) FROM ops.identity_review GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"
             ).fetchall()
             print(json.dumps({
                 "sync_state": [
-                    {"release": r[0], "status": r[1], "assets": r[2], "rows_processed": r[3], "rows_written": r[4], "last_completed": str(r[5])}
+                    {
+                        "release": r[0],
+                        "status": r[1],
+                        "assets": int(r[2] or 0),
+                        "rows_processed": int(r[3] or 0),
+                        "rows_written": int(r[4] or 0),
+                        "last_completed": str(r[5]),
+                    }
                     for r in rows
                 ],
-                "pending_reviews": [{"entity_type": r[0], "provider": r[1], "count": r[2]} for r in pending_reviews],
-            }, indent=2))
+                "identity_reviews": [
+                    {"entity_type": r[0], "provider": r[1], "status": r[2], "count": int(r[3] or 0)}
+                    for r in pending_reviews
+                ],
+            }, indent=2, default=str))
             return 0
 
         if args.mode == "review":
@@ -55,7 +70,12 @@ def main(argv=None) -> int:
                 {"id": r[0], "entity_type": r[1], "provider": r[2], "provider_key": r[3],
                  "provider_name": r[4], "candidates": r[5], "reason": r[6], "context": r[7]}
                 for r in rows
-            ], indent=2))
+            ], indent=2, default=str))
+            return 0
+
+        if args.mode == "resolve-reviews":
+            summary = resolve_pending_team_reviews(conn)
+            print(json.dumps(summary, indent=2, default=str))
             return 0
 
         only = set(args.only) if args.only else None
