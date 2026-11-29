@@ -208,6 +208,8 @@ def decide(args):
         return "all", f"BACKFILL_DESIRED_COUNT={args.backfill_count} requires a full Deploy"
     if not args.deployed_all:
         return "all", "no baseline full-Deploy commit in state.json"
+    if args.deployed_all == "dirty":
+        return "all", "previous full Deploy did not finish"
 
     patterns = worker_patterns()
     all_diff = git_changed(args.git_dir, args.deployed_all, args.target)

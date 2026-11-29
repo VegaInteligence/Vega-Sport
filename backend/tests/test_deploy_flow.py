@@ -2024,11 +2024,23 @@ class DeployFlowTest(unittest.TestCase):
         with self.subTest("multi-component commit (api + alerts) falls back safely to all"):
             self.repo.write("backend/api/src/routes/system.mjs", (self.repo.path / "backend/api/src/routes/system.mjs").read_text() + "\n// multi\n")
             self.repo.write("infra/aws/alerts.yaml", (self.repo.path / "infra/aws/alerts.yaml").read_text() + "\n# multi\n")
-            self.repo.commit("api and alerts together")
+            commit_full = self.repo.commit("api and alerts together")
             multi_run = self.deploy(state, {"DEPLOY_COMPONENTS": "auto"})
             self.assert_done(multi_run)
             self.assertIn("deploy: auto: selected all", multi_run.out)
             self.assert_released(multi_run)
+        with self.subTest("failed full deploy reverted to prior commit is reconciled by auto (Codex P2 on PR #300)"):
+            self.repo.write("backend/api/src/routes/system.mjs", (self.repo.path / "backend/api/src/routes/system.mjs").read_text() + "\n// broken full\n")
+            self.repo.commit("broken full deploy")
+            failed_full = self.deploy(multi_run.state, {"DEPLOY_COMPONENTS": "all", "FAKE_NODE_FAIL": "infra/aws/verify-deploy.mjs"})
+            self.assertNotEqual(failed_full.code, 0, failed_full.log)
+            self.assert_released(failed_full)
+            self.repo.checkout(commit_full)
+            restored = self.deploy(failed_full.state, {"DEPLOY_COMPONENTS": "auto"})
+            self.assert_done(restored)
+            self.assertIn("deploy: auto: selected all", restored.out)
+            self.assertEqual(restored.deploy_state()["deployed"]["all"], commit_full)
+            self.assert_released(restored)
         with self.subTest("live-stack files force full Deploy (Codex P2 on PR #300)"):
             sys.path.insert(0, str(SOURCE / "infra/aws"))
             import deploy_components

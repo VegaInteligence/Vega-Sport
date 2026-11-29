@@ -913,6 +913,7 @@ fi
 # --- end of the Deploy's state ---
 
 echo "== 1. Database vega-football-db-postgres (about 10 minutes the first time)"
+set_state deployed.all=dirty deployed.sql_sha=dirty
 # Account=true once the account is on (its store's security group); unset, the stack keeps its value.
 database=(); [ "$ACCOUNT" = on ] && database=(--parameter-overrides Account=true)
 stack vega-v2-database database.yaml ${database[@]+"${database[@]}"}
