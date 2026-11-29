@@ -34,6 +34,14 @@ COMPETITION_COUNTRIES = {"l_1BFfna": "TUR"}
 # The cells of core.matches each score phase of core.match_score_selections governs (186; backend/panna/FAILURE_MODES.md
 # section 8): a selected pair is written by its arbitration only, whatever this writer's row holds.
 GOVERNED_CELLS = {"half_time": ("home_score_ht", "away_score_ht")}
+# Cells of core.matches governed by Opta once Opta owns a match's summary (GH278 native, PN-06):
+# PitchAPI never overwrites Opta's non-NULL values (nor resets source) and may only fill NULL cells.
+OPTA_MATCH_CELLS = (
+    "status", "match_date", "kickoff_at", "home_team_id", "away_team_id",
+    "home_score", "away_score", "home_score_ht", "away_score_ht",
+    "home_score_et", "away_score_et", "home_penalty_score", "away_penalty_score",
+    "venue_id", "referee_id", "attendance", "source",
+)
 
 ENTITY_TABLE = {
     "competition": "competitions",
@@ -216,6 +224,68 @@ class Store:
                 "SELECT c.relname FROM pg_partitioned_table p JOIN pg_class c ON c.oid=p.partrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='core'"
             )
         ]
+        self._has_provenance = bool(
+            conn.execute("SELECT to_regclass('ops.family_provenance')").fetchone()[0]
+        )
+
+    def _is_opta_entity(self, kind, ident):
+        if kind not in ("team", "player", "match") or not self._has_provenance:
+            return False
+        return bool(
+            self.conn.execute(
+                "SELECT 1 FROM core.provider_ids WHERE entity_type=%s AND entity_id=%s AND provider='opta' AND is_current",
+                (kind, ident),
+            ).fetchone()
+        )
+
+    def _family_owned_by_opta(self, mid, family):
+        if not self._has_provenance:
+            return False
+        return bool(
+            self.conn.execute(
+                "SELECT 1 FROM ops.family_provenance WHERE match_id=%s AND family=%s AND provider='opta'",
+                (mid, family),
+            ).fetchone()
+        )
+
+    def _match_opta_only_team(self, row):
+        """Attach PitchAPI to an unambiguous Opta-only team instead of creating a duplicate (PN-10)."""
+        if not self._has_provenance:
+            return None
+        name = row.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return None
+        from .sources import normalize
+        from .sources.identity import club_parts
+
+        norm = normalize(name)
+        core_name, forms = club_parts(name)
+        country = row.get("country_code")
+        national = row.get("is_national")
+        candidates = self.conn.execute(
+            """SELECT t.id, t.name, t.country_code, coalesce(t.is_national, false)
+               FROM core.teams t
+               JOIN core.provider_ids p ON p.entity_type='team' AND p.entity_id=t.id AND p.provider='opta' AND p.is_current
+               WHERE t.merged_into IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM core.provider_ids x WHERE x.entity_type='team' AND x.entity_id=t.id AND x.provider='pitchapi')"""
+        ).fetchall()
+        exact_hits, core_hits = set(), set()
+        for tid, tname, tcountry, tnat in candidates:
+            if national is not None and bool(national) != tnat:
+                continue
+            if not tnat and country and tcountry and country != tcountry:
+                continue
+            if normalize(tname) == norm:
+                exact_hits.add(tid)
+            else:
+                tcore, tforms = club_parts(tname)
+                if core_name and tcore == core_name and (not forms or not tforms or forms <= tforms or tforms <= forms):
+                    core_hits.add(tid)
+        if len(exact_hits) == 1:
+            return next(iter(exact_hits))
+        if not exact_hits and len(core_hits) == 1:
+            return next(iter(core_hits))
+        return None
 
     def resolve(self, kind, key):
         if key is None:
@@ -311,7 +381,17 @@ class Store:
             ident = self.resolve(kind, key)
         except StoreError:
             ident = None
-        changed = ident is None
+        linked_existing_opta = False
+        if ident is None and kind == "team":
+            matched = self._match_opta_only_team(row)
+            if matched is not None:
+                ident = matched
+                linked_existing_opta = True
+                self.conn.execute(
+                    "INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id) VALUES('team','pitchapi',%s,%s) ON CONFLICT DO NOTHING",
+                    (key, ident),
+                )
+        changed = ident is None or linked_existing_opta
         if ident is None:
             if kind == "player" and row.get("name") is None:
                 # An observed provider ID is a fact even if its profile is absent.
@@ -335,6 +415,26 @@ class Store:
             # Omitted metadata is preserved; explicit source null remains null except required name.
             if row.get("name", True) is None:
                 row.pop("name")
+            if kind in ("team", "player") and self._is_opta_entity(kind, ident):
+                # PN-09: Opta canonical name & populated fields prevail over PitchAPI; record PitchAPI spelling.
+                pitch_name = row.pop("name", None)
+                if isinstance(pitch_name, str) and pitch_name.strip():
+                    self.conn.execute(
+                        """INSERT INTO core.entity_names(entity_type, entity_id, name, normalized, kind, source)
+                           VALUES (%s, %s, %s, lower(%s), 'source_spelling', 'pitchapi') ON CONFLICT DO NOTHING""",
+                        (kind, ident, pitch_name.strip(), pitch_name.strip()),
+                    )
+                if row:
+                    existing_vals = self.conn.execute(
+                        sql.SQL("SELECT {} FROM core.{} WHERE id=%s").format(
+                            sql.SQL(",").join(map(sql.Identifier, row)),
+                            sql.Identifier(table),
+                        ),
+                        (ident,),
+                    ).fetchone()
+                    for col_name, existing_val in zip(list(row), existing_vals):
+                        if existing_val is not None:
+                            row.pop(col_name, None)
             current = (
                 self.conn.execute(
                     sql.SQL("SELECT {} FROM core.{} WHERE id=%s").format(
@@ -346,8 +446,8 @@ class Store:
                 if row
                 else ()
             )
-            changed = tuple(row.values()) != current
-            if changed:
+            changed = changed or (bool(row) and tuple(row.values()) != current)
+            if row and tuple(row.values()) != current:
                 self.conn.execute(
                     sql.SQL(
                         "UPDATE core.{} SET {},updated_at=now() WHERE id=%s"
@@ -621,7 +721,7 @@ class Store:
                 old_scopes = set()
                 if mid:
                     current = self.conn.execute(
-                        "SELECT competition_season_id,season_id,home_team_id,away_team_id FROM core.matches WHERE id=%s FOR UPDATE",
+                        "SELECT competition_season_id,season_id,home_team_id,away_team_id,source::text FROM core.matches WHERE id=%s FOR UPDATE",
                         (mid,),
                     ).fetchone()
                     old_scopes = {(None, current[2]), (None, current[3])}
@@ -633,6 +733,20 @@ class Store:
                     ).fetchall():
                         for column in GOVERNED_CELLS.get(phase, ()):
                             row.pop(column, None)
+                    # PN-06: once Opta governs a match's summary, PitchAPI never overwrites Opta's non-NULL cells.
+                    if current[4] == "opta" or self._family_owned_by_opta(mid, "summary"):
+                        row.pop("source", None)
+                        opta_cols = [c for c in OPTA_MATCH_CELLS if c != "source" and c in row]
+                        if opta_cols:
+                            existing = self.conn.execute(
+                                sql.SQL("SELECT {} FROM core.matches WHERE id=%s").format(
+                                    sql.SQL(",").join(map(sql.Identifier, opta_cols))
+                                ),
+                                (mid,),
+                            ).fetchone()
+                            for c, val in zip(opta_cols, existing):
+                                if val is not None:
+                                    row.pop(c, None)
                     moved = current[:2] != (competition_season_id, sid)
                     if moved:
                         # The provider names another edition (or /date had none and the
@@ -641,14 +755,17 @@ class Store:
                         self._move(mid, current[0], current[1], competition_season_id, sid)
                         self._dirty(mid, current[0], old_scopes)
                     cols = list(row)
-                    old = self.conn.execute(
-                        sql.SQL("SELECT {} FROM core.matches WHERE id=%s").format(
-                            sql.SQL(",").join(map(sql.Identifier, cols))
-                        ),
-                        (mid,),
-                    ).fetchone()
-                    changed = moved or tuple(row.values()) != old
-                    if changed:
+                    if cols:
+                        old = self.conn.execute(
+                            sql.SQL("SELECT {} FROM core.matches WHERE id=%s").format(
+                                sql.SQL(",").join(map(sql.Identifier, cols))
+                            ),
+                            (mid,),
+                        ).fetchone()
+                        changed = moved or tuple(row.values()) != old
+                    else:
+                        changed = moved
+                    if changed and cols:
                         self.conn.execute(
                             sql.SQL(
                                 "UPDATE core.matches SET {},revision=revision+1,updated_at=now() WHERE id=%s"
@@ -762,6 +879,13 @@ class Store:
                     (job_id, token, family, mid),
                 ).fetchone():
                     raise StoreError("LEASE_LOST")
+            # PN-07: Opta owns this family on this match -> keep Opta's rows intact and ack the lease cleanly.
+            if self._family_owned_by_opta(mid, family):
+                if lease:
+                    from .jobs import ack
+
+                    ack(self.conn, *lease)
+                return False
             key = self.conn.execute(
                 "SELECT provider_key FROM core.provider_ids WHERE entity_type='match' AND provider='pitchapi' AND entity_id=%s",
                 (mid,),

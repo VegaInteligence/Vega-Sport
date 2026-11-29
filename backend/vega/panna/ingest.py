@@ -1,0 +1,1452 @@
+"""Streaming Parquet -> PostgreSQL COPY loaders for PannaData blocs A, B, C, and D."""
+
+from collections import defaultdict
+from datetime import timedelta
+import json
+from pathlib import Path
+
+from psycopg import sql
+import pyarrow.parquet as pq
+
+from ..sources import normalize
+from .catalog import (
+    OPTA_PLAYER_STATS_HEADER,
+    OPTA_POSITION_ID,
+    OPTA_TO_PLAYER_STATS,
+    camel_to_snake,
+    normalize_country_code,
+    parse_date,
+    resolve_season_id,
+    safe_bigint,
+    safe_int,
+    safe_real,
+    safe_smallint,
+    safe_str,
+)
+from .reconcile import (
+    _names_compatible,
+    _player_names_compatible,
+    ensure_season,
+    reconcile_competitions,
+    reconcile_matches,
+    reconcile_players_for_appearances,
+    reconcile_players_from_bios,
+    reconcile_teams,
+)
+
+BATCH_SIZE = 50_000
+
+
+def _table_columns(conn, schema: str, table: str) -> list[str]:
+    return [
+        r[0]
+        for r in conn.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema=%s AND table_name=%s ORDER BY ordinal_position",
+            (schema, table),
+        )
+    ]
+
+
+def _copy_upsert(conn, target_table: str, cols: list[str], rows: list[tuple], conflict_cols: list[str], *, coalesce_update: bool = False) -> int:
+    """Fast bulk upsert using a transaction-local TEMP staging table and psycopg3 COPY."""
+    if not rows:
+        return 0
+    stage = "_panna_stage"
+    col_ids = sql.SQL(", ").join(map(sql.Identifier, cols))
+    conn.execute(sql.SQL("DROP TABLE IF EXISTS pg_temp.{}").format(sql.Identifier(stage)))
+    conn.execute(
+        sql.SQL("CREATE TEMP TABLE {} (LIKE core.{} INCLUDING DEFAULTS) ON COMMIT DROP").format(
+            sql.Identifier(stage), sql.Identifier(target_table)
+        )
+    )
+    with conn.cursor() as cur:
+        with cur.copy(
+            sql.SQL("COPY pg_temp.{} ({}) FROM STDIN").format(sql.Identifier(stage), col_ids)
+        ) as copy:
+            for r in rows:
+                copy.write_row(r)
+    update_cols = [c for c in cols if c not in conflict_cols]
+    if update_cols:
+        if coalesce_update:
+            sets = sql.SQL(", ").join(
+                sql.SQL("{c} = coalesce(EXCLUDED.{c}, core.{t}.{c})").format(
+                    c=sql.Identifier(c), t=sql.Identifier(target_table)
+                )
+                for c in update_cols
+            )
+        else:
+            sets = sql.SQL(", ").join(
+                sql.SQL("{c} = EXCLUDED.{c}").format(c=sql.Identifier(c)) for c in update_cols
+            )
+        action = sql.SQL("DO UPDATE SET {}").format(sets)
+    else:
+        action = sql.SQL("DO NOTHING")
+    # Deduplicate within stage by conflict_cols (keep last) so Postgres ON CONFLICT never hits duplicate-in-command
+    conflict_ids = sql.SQL(", ").join(map(sql.Identifier, conflict_cols))
+    conn.execute(
+        sql.SQL(
+            """INSERT INTO core.{t} ({cols})
+               SELECT DISTINCT ON ({ck}) {cols} FROM pg_temp.{s} ORDER BY {ck}
+               ON CONFLICT ({ck}) {action}"""
+        ).format(
+            t=sql.Identifier(target_table),
+            cols=col_ids,
+            ck=conflict_ids,
+            s=sql.Identifier(stage),
+            action=action,
+        )
+    )
+    return len(rows)
+
+
+def _opta_match_map(conn) -> dict[str, tuple[int, int]]:
+    return {
+        pkey: (mid, sid)
+        for pkey, mid, sid in conn.execute(
+            """SELECT p.provider_key, m.id, m.season_id
+               FROM core.provider_ids p
+               JOIN core.matches m ON m.id = p.entity_id
+               WHERE p.entity_type='match' AND p.provider='opta' AND p.is_current"""
+        )
+    }
+
+
+def _opta_team_map(conn) -> dict[str, int]:
+    return dict(
+        conn.execute(
+            "SELECT provider_key, entity_id FROM core.provider_ids WHERE entity_type='team' AND provider='opta' AND is_current"
+        ).fetchall()
+    )
+
+
+def _opta_player_map(conn) -> dict[str, int]:
+    return dict(
+        conn.execute(
+            "SELECT provider_key, entity_id FROM core.provider_ids WHERE entity_type='player' AND provider='opta' AND is_current"
+        ).fetchall()
+    )
+
+
+def _mark_family_opta(conn, match_season_pairs: set[tuple[int, int]], families: tuple[str, ...]):
+    if not match_season_pairs:
+        return
+    mids = sorted({m for m, _ in match_season_pairs})
+    for fam in families:
+        conn.execute(
+            sql.SQL("UPDATE core.match_coverage SET {} = 'ok', updated_at = now() WHERE match_id = ANY(%s)").format(
+                sql.Identifier(fam)
+            ),
+            (mids,),
+        )
+        conn.execute(
+            """INSERT INTO ops.family_provenance(match_id, family, provider, updated_at)
+               SELECT m, %s::ops.fetch_family, 'opta'::core.provider, now() FROM unnest(%s::integer[]) AS m
+               ON CONFLICT (match_id, family) DO UPDATE SET provider='opta', updated_at=now()""",
+            (fam, mids),
+        )
+
+
+def _bulk_delete_by_season_match(conn, table: str, pairs: list[tuple[int, int]]):
+    by_sid: dict[int, list[int]] = defaultdict(list)
+    for sid, vmid in pairs:
+        by_sid[sid].append(vmid)
+    for sid, mids in by_sid.items():
+        conn.execute(
+            sql.SQL("DELETE FROM core.{} WHERE season_id=%s AND match_id = ANY(%s)").format(sql.Identifier(table)),
+            (sid, mids),
+        )
+
+
+def _resolve_coach(conn, raw_official: str | None, cache: dict[str, int]) -> int | None:
+    if not raw_official:
+        return None
+    name = None
+    if raw_official.startswith("{") or raw_official.startswith("["):
+        try:
+            obj = json.loads(raw_official)
+            if isinstance(obj, dict):
+                name = safe_str(obj.get("name") or obj.get("matchName") or obj.get("firstName"))
+            elif isinstance(obj, list):
+                for item in obj:
+                    if isinstance(item, dict) and str(item.get("type", "")).lower() in ("manager", "coach", "head coach", ""):
+                        name = safe_str(item.get("name") or item.get("matchName"))
+                        if name:
+                            break
+        except ValueError:
+            name = None
+    else:
+        name = safe_str(raw_official)
+    if not name:
+        return None
+    key = normalize(name)
+    if key in cache:
+        return cache[key]
+    row = conn.execute("SELECT id FROM core.coaches WHERE lower(name)=lower(%s) LIMIT 1", (name,)).fetchone()
+    cid = row[0] if row else conn.execute("INSERT INTO core.coaches(name) VALUES (%s) RETURNING id", (name,)).fetchone()[0]
+    cache[key] = cid
+    return cid
+
+
+# ---------------------------------------------------------------------------
+# BLOC A: Fixtures, Players Bio, Squads
+# ---------------------------------------------------------------------------
+
+def load_fixtures(conn, path: Path, country_cache: set[str], season_cache: set[int], *, dry_run: bool = False) -> tuple[int, int, dict]:
+    pf = pq.ParquetFile(path)
+    eligible = []
+    total_rows = 0
+    for batch in pf.iter_batches(batch_size=BATCH_SIZE):
+        cols = batch.to_pydict()
+        n = batch.num_rows
+        total_rows += n
+        for i in range(n):
+            mid = safe_str(cols["match_id"][i])
+            if not mid:
+                continue
+            comp = safe_str(cols["competition"][i]) if "competition" in cols else None
+            season_raw = safe_str(cols["season"][i]) if "season" in cols else None
+            mday = parse_date(cols["match_date"][i]) if "match_date" in cols else None
+            sid = resolve_season_id(comp, season_raw, mday)
+            if sid is None:
+                continue
+            eligible.append({
+                "match_id": mid,
+                "season_id": sid,
+                "season_raw": season_raw,
+                "competition": comp,
+                "match_date": mday,
+                "match_status": safe_str(cols["match_status"][i]) if "match_status" in cols else None,
+                "home_team": safe_str(cols["home_team"][i]) if "home_team" in cols else None,
+                "away_team": safe_str(cols["away_team"][i]) if "away_team" in cols else None,
+                "home_team_id": safe_str(cols["home_team_id"][i]) if "home_team_id" in cols else None,
+                "away_team_id": safe_str(cols["away_team_id"][i]) if "away_team_id" in cols else None,
+                "home_score": safe_smallint(cols["home_score"][i]) if "home_score" in cols else None,
+                "away_score": safe_smallint(cols["away_score"][i]) if "away_score" in cols else None,
+                "home_score_ht": safe_smallint(cols["home_score_ht"][i]) if "home_score_ht" in cols else None,
+                "away_score_ht": safe_smallint(cols["away_score_ht"][i]) if "away_score_ht" in cols else None,
+                "venue_id": safe_str(cols["venue_id"][i]) if "venue_id" in cols else None,
+                "venue_name": safe_str(cols["venue_name"][i]) if "venue_name" in cols else None,
+                "venue_latitude": safe_real(cols["venue_latitude"][i]) if "venue_latitude" in cols else None,
+                "venue_longitude": safe_real(cols["venue_longitude"][i]) if "venue_longitude" in cols else None,
+                "venue_neutral": bool(cols["venue_neutral"][i]) if "venue_neutral" in cols and cols["venue_neutral"][i] is not None else False,
+                "referee_id": safe_str(cols["referee_id"][i]) if "referee_id" in cols else None,
+                "referee_name": safe_str(cols["referee_name"][i]) if "referee_name" in cols else None,
+                "attendance": safe_int(cols["attendance"][i], lo=0) if "attendance" in cols else None,
+            })
+
+    comp_codes = {fx["competition"] for fx in eligible if fx["competition"]}
+    if dry_run:
+        _, team_stats = reconcile_teams(conn, eligible, country_cache, dry_run=True)
+        return total_rows, 0, {"eligible_fixtures": len(eligible), "teams": team_stats}
+
+    with conn.transaction():
+        comp_map = reconcile_competitions(conn, comp_codes, country_cache)
+        team_map, team_stats = reconcile_teams(conn, eligible, country_cache, dry_run=False)
+        _, match_stats = reconcile_matches(conn, eligible, comp_map, team_map, season_cache)
+
+    written = match_stats["created"] + match_stats["updated"] + match_stats["matched_existing"]
+    return total_rows, written, {"eligible_fixtures": len(eligible), "teams": team_stats, "matches": match_stats}
+
+
+def load_players_bio(conn, path: Path, country_cache: set[str]) -> tuple[int, int, dict[str, dict]]:
+    pf = pq.ParquetFile(path)
+    bio_rows = []
+    bio_map: dict[str, dict] = {}
+    total_rows = 0
+    for batch in pf.iter_batches(batch_size=BATCH_SIZE):
+        cols = batch.to_pydict()
+        n = batch.num_rows
+        total_rows += n
+        for i in range(n):
+            pid = safe_str(cols["player_id"][i])
+            if not pid:
+                continue
+            entry = {
+                "player_id": pid,
+                "player_name": safe_str(cols["player_name"][i]) if "player_name" in cols else None,
+                "dob": parse_date(cols["dob"][i]) if "dob" in cols else None,
+                "country_code": normalize_country_code(cols["nationality"][i]) if "nationality" in cols else None,
+                "height_cm": safe_smallint(cols["height_cm"][i]) if "height_cm" in cols else None,
+            }
+            bio_rows.append(entry)
+            bio_map[pid] = entry
+    with conn.transaction():
+        _, stats = reconcile_players_from_bios(conn, bio_rows, country_cache)
+    return total_rows, stats["enriched"] + stats["linked_by_dob"], bio_map
+
+
+def load_squads(conn, path: Path, country_cache: set[str], season_cache: set[int]) -> tuple[int, int]:
+    pf = pq.ParquetFile(path)
+    team_map = _opta_team_map(conn)
+    comp_map = dict(
+        conn.execute("SELECT provider_key, entity_id FROM core.provider_ids WHERE entity_type='competition' AND provider='opta' AND is_current").fetchall()
+    )
+    total_rows = 0
+    pairs: set[tuple[int, int, int]] = set()
+    for batch in pf.iter_batches(batch_size=BATCH_SIZE):
+        cols = batch.to_pydict()
+        n = batch.num_rows
+        total_rows += n
+        for i in range(n):
+            league = safe_str(cols["league"][i]) if "league" in cols else None
+            season_raw = safe_str(cols["season"][i]) if "season" in cols else None
+            tid_raw = safe_str(cols["team_id"][i]) if "team_id" in cols else None
+            sid = resolve_season_id(league, season_raw)
+            if sid is None or not tid_raw or tid_raw not in team_map or league not in comp_map:
+                continue
+            pairs.add((team_map[tid_raw], comp_map[league], sid))
+    written = 0
+    if pairs:
+        with conn.transaction():
+            editions = {
+                (cid, sid): eid
+                for eid, cid, sid in conn.execute("SELECT id, competition_id, season_id FROM core.competition_seasons")
+            }
+            ts_pairs = []
+            for tid, cid, sid in sorted(pairs):
+                ensure_season(conn, sid, season_cache)
+                ed = editions.get((cid, sid))
+                if ed:
+                    ts_pairs.append((tid, ed))
+            if ts_pairs:
+                conn.execute(
+                    "INSERT INTO core.team_seasons(team_id, competition_season_id) SELECT * FROM unnest(%s::integer[], %s::integer[]) ON CONFLICT DO NOTHING",
+                    ([p[0] for p in ts_pairs], [p[1] for p in ts_pairs]),
+                )
+                written = len(ts_pairs)
+    return total_rows, written
+
+
+# ---------------------------------------------------------------------------
+# BLOC B: Lineups, Events, Shot Events, Shot Aggregates, Player Stats, xMetrics
+# ---------------------------------------------------------------------------
+
+def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[str]) -> tuple[int, int]:
+    match_map = _opta_match_map(conn)
+    team_map = _opta_team_map(conn)
+    pf = pq.ParquetFile(path)
+    total_rows = 0
+    written = 0
+    coach_cache: dict[str, int] = {}
+    player_state: dict = {}
+
+    for batch in pf.iter_batches(batch_size=BATCH_SIZE):
+        cols = batch.to_pydict()
+        n = batch.num_rows
+        total_rows += n
+        obs = []
+        for i in range(n):
+            omid = safe_str(cols["match_id"][i])
+            if not omid or omid not in match_map:
+                continue
+            vega_mid, sid = match_map[omid]
+            otid = safe_str(cols["team_id"][i]) if "team_id" in cols else None
+            vtid = team_map.get(otid) if otid else None
+            opid = safe_str(cols["player_id"][i]) if "player_id" in cols else None
+            if not opid or not vtid:
+                continue
+            obs.append({
+                "vega_match_id": vega_mid,
+                "season_id": sid,
+                "vega_team_id": vtid,
+                "player_id": opid,
+                "player_name": safe_str(cols["player_name"][i]) if "player_name" in cols else None,
+                "side": "away" if str(cols["team_position"][i] or "").strip().lower() == "away" else "home",
+                "position": safe_str(cols["position"][i]) if "position" in cols else None,
+                "position_side": safe_str(cols["position_side"][i]) if "position_side" in cols else None,
+                "sub_position": safe_str(cols["sub_position"][i]) if "sub_position" in cols else None,
+                "formation_place": safe_smallint(cols["formation_place"][i]) if "formation_place" in cols else None,
+                "shirt_number": safe_smallint(cols["shirt_number"][i]) if "shirt_number" in cols else None,
+                "is_starter": bool(cols["is_starter"][i]) if cols["is_starter"][i] is not None else False,
+                "minutes_played": safe_smallint(cols["minutes_played"][i]) if "minutes_played" in cols else None,
+                "sub_on_minute": safe_smallint(cols["sub_on_minute"][i]) if "sub_on_minute" in cols else None,
+                "sub_off_minute": safe_smallint(cols["sub_off_minute"][i]) if "sub_off_minute" in cols else None,
+                "captain": bool(cols["captain"][i]) if "captain" in cols and cols["captain"][i] is not None else False,
+                "team_average_age": safe_real(cols["team_average_age"][i]) if "team_average_age" in cols else None,
+                "team_official_json": safe_str(cols["team_official_json"][i]) if "team_official_json" in cols else None,
+            })
+        if not obs:
+            continue
+
+        with conn.transaction():
+            pmap = reconcile_players_for_appearances(conn, obs, bio_map, country_cache, state=player_state)
+            lineups_rows = {}
+            lp_rows = []
+            det_rows = []
+            touched = set()
+            for r in obs:
+                vpid = pmap.get(r["player_id"])
+                if not vpid:
+                    continue
+                key = (r["season_id"], r["vega_match_id"], r["vega_team_id"])
+                touched.add((r["vega_match_id"], r["season_id"]))
+                if key not in lineups_rows:
+                    coach_id = _resolve_coach(conn, r["team_official_json"], coach_cache)
+                    lineups_rows[key] = (r["season_id"], r["vega_match_id"], r["vega_team_id"], r["side"], True, coach_id)
+                pos_id = OPTA_POSITION_ID.get((r["position"] or "").lower())
+                lp_rows.append((
+                    r["season_id"], r["vega_match_id"], r["vega_team_id"], vpid,
+                    r["is_starter"], r["shirt_number"], pos_id, r["captain"], r["formation_place"],
+                ))
+                det_rows.append((
+                    r["season_id"], r["vega_match_id"], r["vega_team_id"], vpid,
+                    r["position"], r["position_side"], r["sub_position"], r["formation_place"],
+                    r["minutes_played"], r["sub_on_minute"], r["sub_off_minute"], r["team_average_age"],
+                ))
+            _copy_upsert(
+                conn, "lineups",
+                ["season_id", "match_id", "team_id", "side", "confirmed", "coach_id"],
+                list(lineups_rows.values()),
+                ["season_id", "match_id", "team_id"],
+                coalesce_update=True,
+            )
+            _copy_upsert(
+                conn, "lineup_players",
+                ["season_id", "match_id", "team_id", "player_id", "is_starter", "shirt_number", "position_id", "is_captain", "lineup_order"],
+                lp_rows,
+                ["season_id", "match_id", "player_id"],
+            )
+            _copy_upsert(
+                conn, "opta_lineup_details",
+                ["season_id", "match_id", "team_id", "player_id", "position", "position_side", "sub_position",
+                 "formation_place", "minutes_played", "sub_on_minute", "sub_off_minute", "team_average_age"],
+                det_rows,
+                ["season_id", "match_id", "player_id"],
+            )
+            _mark_family_opta(conn, touched, ("lineups",))
+            written += len(lp_rows)
+    return total_rows, written
+
+
+def _map_event_type(raw: str | None) -> tuple[str | None, bool, bool]:
+    s = (raw or "").strip().lower()
+    if "own" in s and "goal" in s:
+        return "goal", True, False
+    if "pen" in s and "goal" in s:
+        return "goal", False, True
+    if "goal" in s:
+        return "goal", False, False
+    if "sub" in s:
+        return "substitution", False, False
+    if "red" in s or "second yellow" in s:
+        return "red_card", False, False
+    if "yellow" in s:
+        return "yellow_card", False, False
+    return None, False, False
+
+
+def load_events(conn, path: Path) -> tuple[int, int]:
+    match_map = _opta_match_map(conn)
+    team_map = _opta_team_map(conn)
+    player_map = _opta_player_map(conn)
+    pf = pq.ParquetFile(path)
+    total_rows = 0
+    by_match: dict[tuple[int, int], list[tuple]] = defaultdict(list)
+
+    for batch in pf.iter_batches(batch_size=BATCH_SIZE):
+        cols = batch.to_pydict()
+        n = batch.num_rows
+        total_rows += n
+        for i in range(n):
+            omid = safe_str(cols["match_id"][i])
+            if not omid or omid not in match_map:
+                continue
+            vmid, sid = match_map[omid]
+            ev_type, is_og, is_pen = _map_event_type(safe_str(cols["event_type"][i]))
+            if not ev_type:
+                continue
+            minute = safe_smallint(cols["minute"][i])
+            second = safe_smallint(cols["second"][i]) or 0
+            vtid = team_map.get(safe_str(cols["team_id"][i]) or "")
+            if ev_type == "substitution":
+                pid = player_map.get(safe_str(cols["player_on_id"][i]) or "") if "player_on_id" in cols else None
+                rel = player_map.get(safe_str(cols["player_off_id"][i]) or "") if "player_off_id" in cols else None
+            else:
+                pid = player_map.get(safe_str(cols["player_id"][i]) or "")
+                rel = player_map.get(safe_str(cols["assist_player_id"][i]) or "") if "assist_player_id" in cols else None
+            period = "first_half" if (minute or 0) <= 45 else "second_half"
+            by_match[(sid, vmid)].append((minute or 0, second, vtid, ev_type, minute, period, pid, rel, is_og, is_pen))
+
+    written = 0
+    items = list(by_match.items())
+    for chunk_start in range(0, len(items), 1000):
+        chunk = items[chunk_start:chunk_start + 1000]
+        rows = []
+        touched = set()
+        with conn.transaction():
+            _bulk_delete_by_season_match(conn, "match_events", [k for k, _ in chunk])
+            for (sid, vmid), evs in chunk:
+                touched.add((vmid, sid))
+                evs.sort(key=lambda x: (x[0], x[1], x[3]))
+                for seq, (_, _, vtid, ev_type, minute, period, pid, rel, is_og, is_pen) in enumerate(evs, start=1):
+                    if seq > 32767:
+                        break
+                    rows.append((sid, vmid, vtid, seq, ev_type, minute, period, pid, rel, is_og, is_pen))
+            _copy_upsert(
+                conn, "match_events",
+                ["season_id", "match_id", "team_id", "seq", "event_type", "minute", "period",
+                 "player_id", "related_player_id", "is_own_goal", "is_penalty"],
+                rows,
+                ["season_id", "match_id", "seq"],
+            )
+            _mark_family_opta(conn, touched, ("events",))
+            written += len(rows)
+    return total_rows, written
+
+
+def _map_shot_outcome(is_goal: bool, type_id: int | None) -> str:
+    if is_goal or type_id == 16:
+        return "goal"
+    if type_id == 14:
+        return "post"
+    if type_id == 15:
+        return "saved"
+    return "miss"
+
+
+def _map_body_part(raw: str | None) -> str | None:
+    s = (raw or "").strip().lower().replace("_", "").replace(" ", "")
+    if not s:
+        return None
+    if "right" in s:
+        return "right_foot"
+    if "left" in s:
+        return "left_foot"
+    if "head" in s:
+        return "header"
+    return "other"
+
+
+def _map_situation(raw: str | None) -> str | None:
+    s = (raw or "").strip().lower().replace("_", "").replace(" ", "")
+    if not s:
+        return None
+    if "corner" in s:
+        return "from_corner"
+    if "pen" in s:
+        return "penalty"
+    if "fast" in s or "counter" in s:
+        return "fast_break"
+    if "throw" in s:
+        return "throw_in_set_piece"
+    if "free" in s:
+        return "free_kick"
+    if "set" in s:
+        return "set_piece"
+    return "regular_play"
+
+
+def load_shot_events(conn, path: Path) -> tuple[int, int]:
+    match_map = _opta_match_map(conn)
+    team_map = _opta_team_map(conn)
+    player_map = _opta_player_map(conn)
+    pf = pq.ParquetFile(path)
+    total_rows = 0
+    by_match: dict[tuple[int, int], list[tuple]] = defaultdict(list)
+
+    for batch in pf.iter_batches(batch_size=BATCH_SIZE):
+        cols = batch.to_pydict()
+        n = batch.num_rows
+        total_rows += n
+        for i in range(n):
+            omid = safe_str(cols["match_id"][i])
+            if not omid or omid not in match_map:
+                continue
+            vmid, sid = match_map[omid]
+            vtid = team_map.get(safe_str(cols["team_id"][i]) or "")
+            vpid = player_map.get(safe_str(cols["player_id"][i]) or "")
+            ev_id = safe_str(cols["event_id"][i]) if "event_id" in cols else None
+            minute = safe_smallint(cols["minute"][i])
+            second = safe_smallint(cols["second"][i]) or 0
+            x = safe_real(cols["x"][i])
+            y = safe_real(cols["y"][i])
+            xg = safe_real(cols["xg"][i]) if "xg" in cols else None
+            xgot = safe_real(cols["xgot"][i]) if "xgot" in cols else None
+            gy = safe_real(cols["goalmouth_y"][i]) if "goalmouth_y" in cols else None
+            gz = safe_real(cols["goalmouth_z"][i]) if "goalmouth_z" in cols else None
+            is_goal = bool(cols["is_goal"][i]) if "is_goal" in cols and cols["is_goal"][i] is not None else False
+            type_id = safe_smallint(cols["type_id"][i]) if "type_id" in cols else None
+            outcome = _map_shot_outcome(is_goal, type_id)
+            is_on_target = outcome in ("goal", "saved")
+            body_part = _map_body_part(safe_str(cols["body_part"][i])) if "body_part" in cols else None
+            situation = _map_situation(safe_str(cols["situation"][i])) if "situation" in cols else None
+            is_og = bool(cols["is_own_goal"][i]) if "is_own_goal" in cols and cols["is_own_goal"][i] is not None else False
+            is_blk = bool(cols["is_blocked"][i]) if "is_blocked" in cols and cols["is_blocked"][i] is not None else False
+            period = "first_half" if (minute or 0) <= 45 else "second_half"
+            by_match[(sid, vmid)].append((
+                minute or 0, second, ev_id, vtid, period, minute, vpid, x, y, xg, xgot,
+                is_on_target, gy, gz, outcome, situation, body_part, is_blk, is_og,
+            ))
+
+    written = 0
+    items = list(by_match.items())
+    for chunk_start in range(0, len(items), 1000):
+        chunk = items[chunk_start:chunk_start + 1000]
+        rows = []
+        touched = set()
+        with conn.transaction():
+            _bulk_delete_by_season_match(conn, "shots", [k for k, _ in chunk])
+            for (sid, vmid), shots in chunk:
+                touched.add((vmid, sid))
+                shots.sort(key=lambda s: (s[0], s[1], s[2] or ""))
+                for shot_no, s in enumerate(shots, start=1):
+                    if shot_no > 32767:
+                        break
+                    rows.append((sid, vmid, s[3], shot_no, s[2], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15], s[16], s[17], s[18]))
+            _copy_upsert(
+                conn, "shots",
+                ["season_id", "match_id", "team_id", "shot_no", "provider_shot_key", "period", "minute",
+                 "player_id", "x", "y", "xg", "xgot", "is_on_target", "goal_crossed_y", "goal_crossed_z",
+                 "outcome", "situation", "body_part", "is_blocked", "is_own_goal"],
+                rows,
+                ["season_id", "match_id", "shot_no"],
+            )
+            _mark_family_opta(conn, touched, ("shots",))
+            written += len(rows)
+    return total_rows, written
+
+
+def load_shot_aggregates(conn, path: Path) -> tuple[int, int]:
+    match_map = _opta_match_map(conn)
+    team_map = _opta_team_map(conn)
+    player_map = _opta_player_map(conn)
+    pf = pq.ParquetFile(path)
+    total_rows = 0
+    written = 0
+    stat_cols = [
+        "minutes_played", "total_shots", "shots_on_target", "shots_off_target", "shots_blocked",
+        "shots_inside_box", "shots_outside_box", "shots_box_centre", "shots_box_left", "shots_box_right",
+        "shots_right_foot", "shots_left_foot", "shots_header", "goals", "goals_inside_box",
+        "shots_open_play", "shots_corner", "shots_penalty", "big_chance_created", "big_chance_missed",
+        "big_chance_scored",
+    ]
+    for batch in pf.iter_batches(batch_size=BATCH_SIZE):
+        cols = batch.to_pydict()
+        n = batch.num_rows
+        total_rows += n
+        rows = []
+        for i in range(n):
+            omid = safe_str(cols["match_id"][i])
+            if not omid or omid not in match_map:
+                continue
+            vmid, sid = match_map[omid]
+            vpid = player_map.get(safe_str(cols["player_id"][i]) or "")
+            if not vpid:
+                continue
+            vtid = team_map.get(safe_str(cols["team_id"][i]) or "")
+            vals = [safe_smallint(cols[c][i]) if c in cols else None for c in stat_cols]
+            rows.append((sid, vmid, vtid, vpid, *vals))
+        if rows:
+            with conn.transaction():
+                written += _copy_upsert(
+                    conn, "opta_shot_aggregates",
+                    ["season_id", "match_id", "team_id", "player_id", *stat_cols],
+                    rows,
+                    ["season_id", "match_id", "player_id"],
+                )
+    return total_rows, written
+
+
+def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache: set[str]) -> tuple[int, int]:
+    match_map = _opta_match_map(conn)
+    team_map = _opta_team_map(conn)
+    extra_db_cols = set(_table_columns(conn, "core", "opta_player_match_extra")) - {
+        "season_id", "match_id", "team_id", "player_id", "updated_at",
+    }
+
+    pf = pq.ParquetFile(path)
+    src_cols = [f.name for f in pf.schema_arrow]
+    extra_pairs = []
+    for sc in src_cols:
+        if sc in OPTA_PLAYER_STATS_HEADER or sc in OPTA_TO_PLAYER_STATS:
+            continue
+        sn = camel_to_snake(sc)
+        if sn in extra_db_cols:
+            extra_pairs.append((sc, sn))
+    if "totalCrossNocorner" in src_cols and "total_cross_nocorner" in extra_db_cols:
+        extra_pairs.append(("totalCrossNocorner", "total_cross_nocorner"))
+
+    pms_target_cols = [
+        "season_id", "match_id", "team_id", "player_id", "position_id",
+        *OPTA_TO_PLAYER_STATS.values(),
+        "accurate_crosses_total", "aerials_total", "ground_duels_won", "ground_duels_total", "defensive_actions",
+    ]
+    adv_target_cols = [
+        "season_id", "match_id", "team_id", "player_id", "minutes_played",
+        "passes", "passes_into_box", "key_passes", "assists", "through_balls", "crosses",
+        "carries", "progressive_carries", "take_ons", "take_ons_won", "dispossessed",
+        "second_assists", "tackles", "interceptions", "blocks", "clearances",
+        "duels_won", "aerials", "aerials_won", "claims", "claims_won", "sweeper_actions", "launches",
+    ]
+
+    total_rows = 0
+    written = 0
+    # Accumulate team match stats across batches per (season_id, match_id, team_id)
+    team_agg: dict[tuple[int, int, int], dict[str, int]] = {}
+    team_formations: dict[tuple[int, int, int], str] = {}
+    player_state: dict = {}
+
+    for batch in pf.iter_batches(batch_size=BATCH_SIZE):
+        cols = batch.to_pydict()
+        n = batch.num_rows
+        total_rows += n
+        eligible_idx = []
+        obs = []
+        for i in range(n):
+            omid = safe_str(cols["match_id"][i])
+            if not omid or omid not in match_map:
+                continue
+            vmid, sid = match_map[omid]
+            vtid = team_map.get(safe_str(cols["team_id"][i]) or "") if "team_id" in cols else None
+            opid = safe_str(cols["player_id"][i]) if "player_id" in cols else None
+            if not opid or not vtid:
+                continue
+            eligible_idx.append((i, vmid, sid, vtid, opid))
+            obs.append({
+                "vega_match_id": vmid,
+                "vega_team_id": vtid,
+                "player_id": opid,
+                "player_name": safe_str(cols["player_name"][i]) if "player_name" in cols else None,
+                "shirt_number": safe_smallint(cols["shirt_number"][i]) if "shirt_number" in cols else None,
+            })
+        if not eligible_idx:
+            continue
+
+        with conn.transaction():
+            pmap = reconcile_players_for_appearances(conn, obs, bio_map, country_cache, state=player_state)
+            pms_rows = []
+            extra_rows = []
+            adv_rows = []
+            touched = set()
+
+            for i, vmid, sid, vtid, opid in eligible_idx:
+                vpid = pmap.get(opid)
+                if not vpid:
+                    continue
+                touched.add((vmid, sid))
+                pos_id = OPTA_POSITION_ID.get((safe_str(cols["position"][i]) or "").lower()) if "position" in cols else None
+                g = lambda name: safe_smallint(cols[name][i]) if name in cols else None
+
+                mapped = [g(k) for k in OPTA_TO_PLAYER_STATS]
+                total_cross = g("totalCross")
+                aer_w, aer_l = g("aerialWon"), g("aerialLost")
+                aer_tot = (aer_w or 0) + (aer_l or 0) if (aer_w is not None or aer_l is not None) else None
+                duel_w, duel_l = g("duelWon"), g("duelLost")
+                gduel_w = max(0, duel_w - (aer_w or 0)) if duel_w is not None else None
+                gduel_tot = max(0, (duel_w or 0) + (duel_l or 0) - (aer_tot or 0)) if (duel_w is not None or duel_l is not None) else None
+                tkl, intr, clr, blk = g("totalTackle"), g("interception"), g("totalClearance"), g("outfielderBlock")
+                def_act = (tkl or 0) + (intr or 0) + (clr or 0) + (blk or 0) if any(x is not None for x in (tkl, intr, clr, blk)) else None
+
+                pms_rows.append((sid, vmid, vtid, vpid, pos_id, *mapped, total_cross, aer_tot, gduel_w, gduel_tot, def_act))
+                if extra_pairs:
+                    extra_rows.append((sid, vmid, vtid, vpid, *(g(sc) for sc, _ in extra_pairs)))
+
+                adv_rows.append((
+                    sid, vmid, vtid, vpid, g("minsPlayed"),
+                    g("totalPass"), g("penAreaEntries"), g("totalAttAssist"), g("goalAssist"),
+                    g("totalThroughBall"), total_cross, g("carries"), g("progressiveCarries"),
+                    g("totalContest"), g("wonContest"), g("dispossessed"), g("secondGoalAssist"),
+                    tkl, intr, blk, clr, duel_w, aer_tot, aer_w,
+                    g("totalHighClaim"), g("goodHighClaim"), g("totalKeeperSweeper"), g("totalLaunches"),
+                ))
+
+                # Team-level totals
+                tk = (sid, vmid, vtid)
+                acc = team_agg.setdefault(tk, defaultdict(int))
+                for tcol, ocol in (
+                    ("total_shots", "totalScoringAtt"),
+                    ("shots_on_target", "ontargetScoringAtt"),
+                    ("shots_off_target", "shotOffTarget"),
+                    ("blocked_shots", "blockedScoringAtt"),
+                    ("shots_woodwork", "hitWoodwork"),
+                    ("shots_inside_box", "attemptsIbox"),
+                    ("shots_outside_box", "attemptsObox"),
+                    ("big_chances_missed", "bigChanceMissed"),
+                    ("passes", "totalPass"),
+                    ("accurate_passes", "accuratePass"),
+                    ("own_half_passes", "totalBackZonePass"),
+                    ("opposition_half_passes", "totalFwdZonePass"),
+                    ("long_balls_accurate", "accurateLongBalls"),
+                    ("accurate_crosses", "accurateCross"),
+                    ("touches_opp_box", "touchesInOppBox"),
+                    ("corners", "cornerTaken"),
+                    ("offsides", "totalOffside"),
+                    ("throw_ins", "totalThrows"),
+                    ("tackles", "totalTackle"),
+                    ("interceptions", "interception"),
+                    ("clearances", "totalClearance"),
+                    ("shot_blocks", "outfielderBlock"),
+                    ("keeper_saves", "saves"),
+                    ("duels_won", "duelWon"),
+                    ("aerials_won", "aerialWon"),
+                    ("dribbles_succeeded", "wonContest"),
+                    ("fouls", "fouls"),
+                    ("yellow_cards", "yellowCard"),
+                    ("red_cards", "redCard"),
+                    ("poss_won_att_3rd", "possWonAtt3rd"),
+                    ("poss_won_mid_3rd", "possWonMid3rd"),
+                    ("poss_won_def_3rd", "possWonDef3rd"),
+                    ("recoveries", "ballRecovery"),
+                    ("final_third_entries", "finalThirdEntries"),
+                    ("penalty_area_entries", "penAreaEntries"),
+                ):
+                    v = g(ocol)
+                    if v is not None:
+                        acc[tcol] += v
+                if "team_formation" in cols:
+                    fm = safe_str(cols["team_formation"][i])
+                    if fm and tk not in team_formations:
+                        team_formations[tk] = fm
+
+            _copy_upsert(conn, "player_match_stats", pms_target_cols, pms_rows, ["season_id", "match_id", "player_id"], coalesce_update=True)
+            if extra_pairs and extra_rows:
+                _copy_upsert(
+                    conn, "opta_player_match_extra",
+                    ["season_id", "match_id", "team_id", "player_id", *(sn for _, sn in extra_pairs)],
+                    extra_rows,
+                    ["season_id", "match_id", "player_id"],
+                )
+            _copy_upsert(conn, "player_match_advanced", adv_target_cols, adv_rows, ["season_id", "match_id", "player_id"], coalesce_update=True)
+            _mark_family_opta(conn, touched, ("player_stats", "advanced_players"))
+            written += len(pms_rows)
+
+    # Flush aggregated team_match_stats & lineup formations
+    if team_agg:
+        tms_cols = [
+            "season_id", "match_id", "team_id", "period",
+            "total_shots", "shots_on_target", "shots_off_target", "blocked_shots", "shots_woodwork",
+            "shots_inside_box", "shots_outside_box", "big_chances_missed", "passes", "accurate_passes",
+            "own_half_passes", "opposition_half_passes", "long_balls_accurate", "accurate_crosses",
+            "touches_opp_box", "corners", "offsides", "throw_ins", "tackles", "interceptions",
+            "clearances", "shot_blocks", "keeper_saves", "duels_won", "aerials_won", "dribbles_succeeded",
+            "fouls", "yellow_cards", "red_cards", "poss_won_att_3rd", "poss_won_mid_3rd",
+            "poss_won_def_3rd", "recoveries", "final_third_entries", "penalty_area_entries", "accurate_passes_pct",
+        ]
+        tms_rows = []
+        touched_teams = set()
+        for (sid, vmid, vtid), acc in team_agg.items():
+            touched_teams.add((vmid, sid))
+            p_tot, p_acc = acc.get("passes", 0), acc.get("accurate_passes", 0)
+            pct = (100.0 * p_acc / p_tot) if p_tot > 0 else None
+            row = [sid, vmid, vtid, "all"]
+            for c in tms_cols[4:-1]:
+                val = acc.get(c)
+                row.append(min(val, 32767) if val is not None else None)
+            row.append(pct)
+            tms_rows.append(tuple(row))
+        with conn.transaction():
+            _copy_upsert(conn, "team_match_stats", tms_cols, tms_rows, ["season_id", "match_id", "team_id", "period"], coalesce_update=True)
+            if team_formations:
+                f_items = list(team_formations.items())
+                conn.execute(
+                    """UPDATE core.lineups AS l
+                       SET formation = coalesce(v.fm, l.formation), updated_at = now()
+                       FROM unnest(%s::smallint[], %s::integer[], %s::integer[], %s::text[]) AS v(sid, mid, tid, fm)
+                       WHERE l.season_id = v.sid AND l.match_id = v.mid AND l.team_id = v.tid""",
+                    (
+                        [k[0] for k, _ in f_items],
+                        [k[1] for k, _ in f_items],
+                        [k[2] for k, _ in f_items],
+                        [fm for _, fm in f_items],
+                    ),
+                )
+            _mark_family_opta(conn, touched_teams, ("team_stats",))
+
+    return total_rows, written
+
+
+def load_xmetrics(conn, path: Path) -> tuple[int, int]:
+    match_map = _opta_match_map(conn)
+    team_map = _opta_team_map(conn)
+    player_map = _opta_player_map(conn)
+    pf = pq.ParquetFile(path)
+    xm_cols = [
+        ("minutes", safe_real), ("xg", safe_real), ("npxg", safe_real), ("xgot", safe_real), ("xa", safe_real),
+        ("ibox_xg", safe_real), ("obox_xg", safe_real), ("goals_minus_xg", safe_real), ("npg_minus_npxg", safe_real),
+        ("goals_minus_xgot", safe_real), ("placement_added", safe_real), ("xgot_placement", safe_real),
+        ("targeting", safe_real), ("gsaa", safe_real), ("gsaa_per90", safe_real), ("xgot_faced", safe_real),
+        ("goals_conceded", safe_smallint), ("passes_attempted", safe_smallint), ("passes_completed", safe_smallint),
+        ("sum_xpass", safe_real), ("xpass_overperformance", safe_real), ("xpass_avg", safe_real),
+        ("key_passes", safe_smallint), ("assists", safe_smallint), ("shots", safe_smallint),
+        ("shots_on_target", safe_smallint), ("goals", safe_smallint), ("penalty_goals", safe_smallint),
+        ("ibox_goals", safe_smallint), ("obox_goals", safe_smallint), ("chains_involved", safe_smallint),
+        ("chain_actions", safe_smallint), ("successful_chains", safe_smallint), ("chain_goals", safe_smallint),
+        ("chain_starts", safe_smallint), ("chain_xg", safe_real), ("aerial_woe", safe_real),
+        ("aerial_poss_woe", safe_real), ("takeon_woe", safe_real), ("tackle_poss_woe", safe_real),
+        ("containment_woe", safe_real),
+    ]
+    total_rows = 0
+    written = 0
+    team_xg: dict[tuple[int, int, int], list[float]] = {}
+
+    for batch in pf.iter_batches(batch_size=BATCH_SIZE):
+        cols = batch.to_pydict()
+        n = batch.num_rows
+        total_rows += n
+        xm_rows = []
+        pms_patch = []
+        for i in range(n):
+            omid = safe_str(cols["match_id"][i])
+            if not omid or omid not in match_map:
+                continue
+            vmid, sid = match_map[omid]
+            vpid = player_map.get(safe_str(cols["player_id"][i]) or "")
+            if not vpid:
+                continue
+            vtid = team_map.get(safe_str(cols["team_id"][i]) or "")
+            vals = [fn(cols[c][i]) if c in cols else None for c, fn in xm_cols]
+            xm_rows.append((sid, vmid, vtid, vpid, *vals))
+
+            xg = safe_real(cols["xg"][i]) if "xg" in cols else None
+            npxg = safe_real(cols["npxg"][i]) if "npxg" in cols else None
+            xgot = safe_real(cols["xgot"][i]) if "xgot" in cols else None
+            xa = safe_real(cols["xa"][i]) if "xa" in cols else None
+            gsaa = safe_real(cols["gsaa"][i]) if "gsaa" in cols else None
+            xgot_f = safe_real(cols["xgot_faced"][i]) if "xgot_faced" in cols else None
+            pms_patch.append((sid, vmid, vtid, vpid, xg, npxg, xgot, xa, gsaa, xgot_f))
+            if vtid:
+                acc = team_xg.setdefault((sid, vmid, vtid), [0.0, 0.0, 0.0])
+                if xg is not None:
+                    acc[0] += xg
+                if npxg is not None:
+                    acc[1] += npxg
+                if xgot is not None:
+                    acc[2] += xgot
+        if xm_rows:
+            with conn.transaction():
+                written += _copy_upsert(
+                    conn, "opta_player_xmetrics",
+                    ["season_id", "match_id", "team_id", "player_id", *(c for c, _ in xm_cols)],
+                    xm_rows,
+                    ["season_id", "match_id", "player_id"],
+                )
+                _copy_upsert(
+                    conn, "player_match_stats",
+                    ["season_id", "match_id", "team_id", "player_id", "xg", "npxg", "xgot", "xa", "goals_prevented", "xgot_faced"],
+                    pms_patch,
+                    ["season_id", "match_id", "player_id"],
+                    coalesce_update=True,
+                )
+
+    if team_xg:
+        tx_rows = [(sid, vmid, vtid, "all", v[0], v[1], v[2]) for (sid, vmid, vtid), v in team_xg.items()]
+        with conn.transaction():
+            _copy_upsert(
+                conn, "team_match_stats",
+                ["season_id", "match_id", "team_id", "period", "xg", "npxg", "xgot"],
+                tx_rows,
+                ["season_id", "match_id", "team_id", "period"],
+                coalesce_update=True,
+            )
+    return total_rows, written
+
+
+# ---------------------------------------------------------------------------
+# BLOC C: Full Opta Event-Stream Actions (events_<competition>.parquet)
+# ---------------------------------------------------------------------------
+
+def load_match_actions(conn, path: Path) -> tuple[int, int]:
+    match_map = _opta_match_map(conn)
+    team_map = _opta_team_map(conn)
+    player_map = _opta_player_map(conn)
+    pf = pq.ParquetFile(path)
+    total_rows = 0
+    written = 0
+    ordinals: dict[int, int] = defaultdict(int)
+    cleared_matches: set[tuple[int, int]] = set()
+
+    for batch in pf.iter_batches(batch_size=BATCH_SIZE):
+        cols = batch.to_pydict()
+        n = batch.num_rows
+        total_rows += n
+        rows = []
+        batch_matches: set[tuple[int, int]] = set()
+        for i in range(n):
+            omid = safe_str(cols["match_id"][i])
+            if not omid or omid not in match_map:
+                continue
+            vmid, sid = match_map[omid]
+            ord_no = ordinals[vmid]
+            ordinals[vmid] = ord_no + 1
+            batch_matches.add((sid, vmid))
+
+            otid = safe_str(cols["team_id"][i]) if "team_id" in cols else None
+            opid = safe_str(cols["player_id"][i]) if "player_id" in cols else None
+            vtid = team_map.get(otid) if otid else None
+            vpid = player_map.get(opid) if opid else None
+
+            # PN-22: strict exact integer coercion (handles double-encoded ints in EPL/Scottish)
+            ev_id = safe_bigint(cols["event_id"][i], strict_exact=True) if "event_id" in cols else None
+            type_code = safe_smallint(cols["type_id"][i], strict_exact=True) if "type_id" in cols else None
+            period_code = safe_smallint(cols["period_id"][i], strict_exact=True) if "period_id" in cols else None
+            minute = safe_smallint(cols["minute"][i], strict_exact=True) if "minute" in cols else None
+            second = safe_smallint(cols["second"][i], strict_exact=True) if "second" in cols else None
+            outcome_code = safe_smallint(cols["outcome"][i], strict_exact=True) if "outcome" in cols else None
+
+            rows.append((
+                ev_id, vmid, ord_no, vtid, vpid,
+                safe_real(cols["x"][i]) if "x" in cols else None,
+                safe_real(cols["y"][i]) if "y" in cols else None,
+                safe_real(cols["end_x"][i]) if "end_x" in cols else None,
+                safe_real(cols["end_y"][i]) if "end_y" in cols else None,
+                sid, type_code, period_code, minute, second, outcome_code,
+                safe_str(cols["qualifier_json"][i]) if "qualifier_json" in cols else None,
+                None if vtid else otid,
+                None if vpid else opid,
+            ))
+
+        if not rows:
+            continue
+
+        to_clear = batch_matches - cleared_matches
+        with conn.transaction():
+            if to_clear:
+                _bulk_delete_by_season_match(conn, "match_actions", sorted(to_clear))
+                cleared_matches.update(to_clear)
+            with conn.cursor() as cur:
+                with cur.copy(
+                    """COPY core.match_actions (
+                         event_id, match_id, ordinal, team_id, player_id, x, y, end_x, end_y,
+                         season_id, type_code, period_code, minute, second, outcome_code,
+                         qualifiers, source_team_key, source_player_key
+                       ) FROM STDIN"""
+                ) as copy:
+                    for r in rows:
+                        copy.write_row(r)
+            written += len(rows)
+
+    return total_rows, written
+
+
+# ---------------------------------------------------------------------------
+# BLOC D: Frozen Historical Sources (FBref & Understat, 2021 -> April 2026)
+# ---------------------------------------------------------------------------
+
+def _match_external_fixtures(conn, provider: str, rows: list[dict]) -> int:
+    """Match FBref/Understat metadata rows to existing Vega matches (season_id >= 2021) by date ± 1d + teams."""
+    existing_links = set(
+        r[0]
+        for r in conn.execute(
+            "SELECT provider_key FROM core.provider_ids WHERE entity_type='match' AND provider=%s",
+            (provider,),
+        )
+    )
+    team_names: dict[int, set[str]] = defaultdict(set)
+    for tid, name in conn.execute("SELECT id, name FROM core.teams WHERE merged_into IS NULL"):
+        team_names[tid].add(name)
+    for tid, name in conn.execute("SELECT entity_id, name FROM core.entity_names WHERE entity_type='team'"):
+        team_names[tid].add(name)
+
+    by_day: dict = defaultdict(list)
+    for mid, sid, mday, htid, atid in conn.execute(
+        "SELECT id, season_id, match_date, home_team_id, away_team_id FROM core.matches WHERE season_id >= 2021 AND match_date IS NOT NULL"
+    ):
+        if htid and atid:
+            by_day[mday].append((mid, sid, htid, atid))
+
+    linked_cnt = 0
+    match_links: list[tuple[str, int]] = []
+    team_links: dict[str, int] = {}
+    for r in rows:
+        ext_id = r["ext_id"]
+        if ext_id in existing_links:
+            continue
+        mday = r["match_date"]
+        hname, aname = r["home_team"], r["away_team"]
+        if not mday or not hname or not aname:
+            continue
+        hits = []
+        for delta in (0, -1, 1):
+            for mid, sid, htid, atid in by_day.get(mday + timedelta(days=delta), ()):
+                h_ok = any(_names_compatible(hname, n) for n in team_names.get(htid, ()))
+                a_ok = any(_names_compatible(aname, n) for n in team_names.get(atid, ()))
+                if h_ok and a_ok:
+                    hits.append((mid, htid, atid))
+        if len(hits) == 1:
+            mid, htid, atid = hits[0]
+            match_links.append((ext_id, mid))
+            if r.get("home_team_id"):
+                team_links[r["home_team_id"]] = htid
+            if r.get("away_team_id"):
+                team_links[r["away_team_id"]] = atid
+            existing_links.add(ext_id)
+            linked_cnt += 1
+    if match_links:
+        conn.execute(
+            """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+               SELECT 'match'::core.entity_type, %s::core.provider, k, i, true
+               FROM unnest(%s::text[], %s::integer[]) AS t(k, i)
+               ON CONFLICT DO NOTHING""",
+            (provider, [p[0] for p in match_links], [p[1] for p in match_links]),
+        )
+    if team_links:
+        t_items = list(team_links.items())
+        conn.execute(
+            """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+               SELECT 'team'::core.entity_type, %s::core.provider, k, i, true
+               FROM unnest(%s::text[], %s::integer[]) AS t(k, i)
+               ON CONFLICT DO NOTHING""",
+            (provider, [p[0] for p in t_items], [p[1] for p in t_items]),
+        )
+    return linked_cnt
+
+
+def _match_player_index(conn, match_ids: list[int]) -> dict[tuple[int, int], list[tuple[int, str, int | None]]]:
+    idx: dict[tuple[int, int], list[tuple[int, str, int | None]]] = defaultdict(list)
+    if not match_ids:
+        return idx
+    for mid, tid, pid, pname, shirt in conn.execute(
+        """SELECT lp.match_id, lp.team_id, lp.player_id, p.name, lp.shirt_number
+           FROM core.lineup_players lp
+           JOIN core.players p ON p.id = lp.player_id
+           WHERE lp.match_id = ANY(%s)""",
+        (match_ids,),
+    ):
+        if tid and pname:
+            idx[(mid, tid)].append((pid, pname, shirt))
+    return idx
+
+
+def _resolve_match_player(idx, vmid: int, vtid: int | None, pname: str | None, shirt: int | None = None) -> int | None:
+    if not vtid or not pname:
+        return None
+    cands = []
+    for pid, vname, vshirt in idx.get((vmid, vtid), ()):
+        same_shirt = shirt is not None and vshirt is not None and shirt == vshirt
+        if _player_names_compatible(pname, vname, same_shirt=same_shirt):
+            cands.append((2 if same_shirt else 1, pid))
+    if not cands:
+        return None
+    cands.sort(reverse=True)
+    if len(cands) == 1 or cands[0][0] > cands[1][0]:
+        return cands[0][1]
+    return None
+
+
+def _external_match_map(conn, provider: str) -> dict[str, tuple[int, int, int | None, int | None]]:
+    return {
+        pkey: (mid, sid, htid, atid)
+        for pkey, mid, sid, htid, atid in conn.execute(
+            """SELECT p.provider_key, m.id, m.season_id, m.home_team_id, m.away_team_id
+               FROM core.provider_ids p
+               JOIN core.matches m ON m.id = p.entity_id
+               WHERE p.entity_type='match' AND p.provider=%s AND p.is_current""",
+            (provider,),
+        )
+    }
+
+
+def load_fbref_asset(conn, asset_name: str, path: Path) -> tuple[int, int]:
+    pf = pq.ParquetFile(path)
+    total_rows = 0
+    written = 0
+
+    if asset_name == "metadata.parquet":
+        rows = []
+        for batch in pf.iter_batches(batch_size=BATCH_SIZE):
+            cols = batch.to_pydict()
+            n = batch.num_rows
+            total_rows += n
+            for i in range(n):
+                ext_id = safe_str(cols["fbref_id"][i])
+                mday = parse_date(cols["match_date"][i]) if "match_date" in cols else None
+                sid = resolve_season_id(safe_str(cols["league"][i]) if "league" in cols else None, safe_str(cols["season"][i]) if "season" in cols else None, mday)
+                if not ext_id or sid is None:
+                    continue
+                rows.append({
+                    "ext_id": ext_id,
+                    "match_date": mday,
+                    "home_team": safe_str(cols["home_team"][i]),
+                    "away_team": safe_str(cols["away_team"][i]),
+                    "home_team_id": safe_str(cols["home_team_id"][i]) if "home_team_id" in cols else None,
+                    "away_team_id": safe_str(cols["away_team_id"][i]) if "away_team_id" in cols else None,
+                })
+        with conn.transaction():
+            written = _match_external_fixtures(conn, "fbref", rows)
+        return total_rows, written
+
+    mmap = _external_match_map(conn, "fbref")
+    if not mmap:
+        return pf.metadata.num_rows, 0
+    pidx = _match_player_index(conn, [v[0] for v in mmap.values()])
+
+    if asset_name == "shots.parquet":
+        by_match: dict[tuple[int, int], list[tuple]] = defaultdict(list)
+        for batch in pf.iter_batches(batch_size=BATCH_SIZE):
+            cols = batch.to_pydict()
+            n = batch.num_rows
+            total_rows += n
+            for i in range(n):
+                fbid = safe_str(cols["fbref_id"][i])
+                if not fbid or fbid not in mmap:
+                    continue
+                vmid, sid, htid, atid = mmap[fbid]
+                pname = safe_str(cols["player"][i])
+                hp = _resolve_match_player(pidx, vmid, htid, pname)
+                if hp:
+                    vpid, vtid = hp, htid
+                else:
+                    ap = _resolve_match_player(pidx, vmid, atid, pname)
+                    vpid, vtid = (ap, atid) if ap else (None, None)
+                by_match[(sid, vmid)].append((
+                    vtid, vpid, fbid,
+                    safe_str(cols["minute"][i]) if "minute" in cols else None,
+                    safe_real(cols["x_g"][i]) if "x_g" in cols else None,
+                    safe_real(cols["p_sx_g"][i]) if "p_sx_g" in cols else None,
+                    safe_str(cols["outcome"][i]) if "outcome" in cols else None,
+                    safe_smallint(cols["distance"][i]) if "distance" in cols else None,
+                    safe_str(cols["body_part"][i]) if "body_part" in cols else None,
+                    safe_str(cols["notes"][i]) if "notes" in cols else None,
+                    safe_str(cols["player_2"][i]) if "player_2" in cols else None,
+                    safe_str(cols["event"][i]) if "event" in cols else None,
+                    safe_str(cols["player_3"][i]) if "player_3" in cols else None,
+                    safe_str(cols["event_2"][i]) if "event_2" in cols else None,
+                ))
+        items = list(by_match.items())
+        for chunk_start in range(0, len(items), 1000):
+            chunk = items[chunk_start:chunk_start + 1000]
+            rows = []
+            with conn.transaction():
+                _bulk_delete_by_season_match(conn, "fbref_shots", [k for k, _ in chunk])
+                for (sid, vmid), shots in chunk:
+                    for no, s in enumerate(shots, start=1):
+                        if no > 32767:
+                            break
+                        rows.append((sid, vmid, no, *s))
+                written += _copy_upsert(
+                    conn, "fbref_shots",
+                    ["season_id", "match_id", "shot_no", "team_id", "player_id", "fbref_match_key",
+                     "minute", "xg", "psxg", "outcome", "distance", "body_part", "notes",
+                     "sca1_player_name", "sca1_event", "sca2_player_name", "sca2_event"],
+                    rows,
+                    ["season_id", "match_id", "shot_no"],
+                )
+        return total_rows, written
+
+    # FBref player-match tables merged into core.fbref_player_match_stats
+    fb_maps = {
+        "summary.parquet": [
+            ("pos", "pos", safe_str), ("min", "minutes", safe_smallint), ("gls", "goals", safe_smallint),
+            ("ast", "assists", safe_smallint), ("sh", "shots", safe_smallint), ("so_t", "shots_on_target", safe_smallint),
+            ("touches", "touches", safe_smallint), ("x_g", "xg", safe_real), ("npx_g", "npxg", safe_real),
+            ("x_ag", "xag", safe_real), ("sca", "sca", safe_smallint), ("gca", "gca", safe_smallint),
+            ("cmp", "passes_cmp", safe_smallint), ("att", "passes_att", safe_smallint),
+            ("prg_p", "prg_p", safe_smallint), ("carries", "carries", safe_smallint), ("prg_c", "prg_c", safe_smallint),
+        ],
+        "passing.parquet": [
+            ("tot_dist", "tot_pass_dist", safe_int), ("prg_dist", "prg_pass_dist", safe_int),
+            ("cmp_2", "short_cmp", safe_smallint), ("att_2", "short_att", safe_smallint),
+            ("cmp_3", "medium_cmp", safe_smallint), ("att_3", "medium_att", safe_smallint),
+            ("cmp_4", "long_cmp", safe_smallint), ("att_4", "long_att", safe_smallint),
+            ("x_a", "xa", safe_real), ("kp", "key_passes", safe_smallint),
+            ("x1_3", "passes_into_final_third", safe_smallint), ("ppa", "passes_into_penalty_area", safe_smallint),
+            ("crs_pa", "crosses_into_penalty_area", safe_smallint), ("prg_p", "prg_p", safe_smallint),
+        ],
+        "defense.parquet": [
+            ("tkl", "tackles", safe_smallint), ("tkl_w", "tackles_won", safe_smallint),
+            ("def_3rd", "tackles_def_3rd", safe_smallint), ("mid_3rd", "tackles_mid_3rd", safe_smallint),
+            ("att_3rd", "tackles_att_3rd", safe_smallint), ("blocks", "blocks", safe_smallint),
+            ("sh", "blocked_shots", safe_smallint), ("pass", "blocked_passes", safe_smallint),
+            ("int", "interceptions", safe_smallint), ("clr", "clearances", safe_smallint), ("err", "errors", safe_smallint),
+        ],
+        "possession.parquet": [
+            ("touches", "touches", safe_smallint), ("att", "take_ons_att", safe_smallint),
+            ("succ", "take_ons_succ", safe_smallint), ("carries", "carries", safe_smallint),
+            ("tot_dist", "tot_carry_dist", safe_int), ("prg_dist", "prg_carry_dist", safe_int),
+            ("prg_c", "prg_c", safe_smallint), ("x1_3", "carries_into_final_third", safe_smallint),
+            ("cpa", "carries_into_penalty_area", safe_smallint), ("mis", "miscontrols", safe_smallint),
+            ("dis", "dispossessed", safe_smallint), ("rec", "passes_received", safe_smallint), ("prg_r", "prg_r", safe_smallint),
+        ],
+        "misc.parquet": [
+            ("recov", "ball_recoveries", safe_smallint), ("won", "aerials_won", safe_smallint), ("lost", "aerials_lost", safe_smallint),
+        ],
+        "keeper.parquet": [
+            ("so_ta", "gk_sota", safe_smallint), ("ga", "gk_ga", safe_smallint), ("saves", "gk_saves", safe_smallint),
+            ("p_sx_g", "gk_psxg", safe_real), ("opp", "gk_crosses_faced", safe_smallint),
+            ("stp", "gk_crosses_stopped", safe_smallint), ("number_opa", "gk_opa", safe_smallint),
+            ("avg_dist", "gk_avg_dist", safe_real),
+        ],
+    }
+    col_map = fb_maps.get(asset_name)
+    if not col_map:
+        return pf.metadata.num_rows, 0
+
+    for batch in pf.iter_batches(batch_size=BATCH_SIZE):
+        cols = batch.to_pydict()
+        n = batch.num_rows
+        total_rows += n
+        rows = []
+        for i in range(n):
+            fbid = safe_str(cols["fbref_id"][i])
+            if not fbid or fbid not in mmap:
+                continue
+            vmid, sid, htid, atid = mmap[fbid]
+            is_home = bool(cols["is_home"][i]) if "is_home" in cols and cols["is_home"][i] is not None else True
+            vtid = htid if is_home else atid
+            shirt = safe_smallint(cols["number"][i]) if "number" in cols else None
+            vpid = _resolve_match_player(pidx, vmid, vtid, safe_str(cols["player"][i]), shirt)
+            if not vpid:
+                continue
+            vals = [fn(cols[sc][i]) if sc in cols else None for sc, _, fn in col_map]
+            rows.append((sid, vmid, vtid, vpid, fbid, *vals))
+        if rows:
+            with conn.transaction():
+                written += _copy_upsert(
+                    conn, "fbref_player_match_stats",
+                    ["season_id", "match_id", "team_id", "player_id", "fbref_match_key", *(tc for _, tc, _ in col_map)],
+                    rows,
+                    ["season_id", "match_id", "player_id"],
+                    coalesce_update=True,
+                )
+    return total_rows, written
+
+
+def load_understat_asset(conn, asset_name: str, path: Path) -> tuple[int, int]:
+    pf = pq.ParquetFile(path)
+    total_rows = 0
+    written = 0
+
+    if asset_name == "understat_metadata.parquet":
+        meta_rows = []
+        stat_by_ext = {}
+        for batch in pf.iter_batches(batch_size=BATCH_SIZE):
+            cols = batch.to_pydict()
+            n = batch.num_rows
+            total_rows += n
+            for i in range(n):
+                usid = safe_str(cols["understat_id"][i])
+                mday = parse_date(cols["match_date"][i]) if "match_date" in cols else None
+                sid = resolve_season_id(safe_str(cols["league"][i]) if "league" in cols else None, safe_str(cols["season"][i]) if "season" in cols else None, mday)
+                if not usid or sid is None:
+                    continue
+                meta_rows.append({
+                    "ext_id": usid,
+                    "match_date": mday,
+                    "home_team": safe_str(cols["home_team"][i]),
+                    "away_team": safe_str(cols["away_team"][i]),
+                    "home_team_id": safe_str(cols["home_team_id"][i]) if "home_team_id" in cols else None,
+                    "away_team_id": safe_str(cols["away_team_id"][i]) if "away_team_id" in cols else None,
+                })
+                stat_by_ext[usid] = (
+                    safe_real(cols["home_xg"][i]) if "home_xg" in cols else None,
+                    safe_real(cols["away_xg"][i]) if "away_xg" in cols else None,
+                    safe_smallint(cols["home_shots"][i]) if "home_shots" in cols else None,
+                    safe_smallint(cols["away_shots"][i]) if "away_shots" in cols else None,
+                    safe_smallint(cols["home_shots_on_target"][i]) if "home_shots_on_target" in cols else None,
+                    safe_smallint(cols["away_shots_on_target"][i]) if "away_shots_on_target" in cols else None,
+                    safe_smallint(cols["home_deep"][i]) if "home_deep" in cols else None,
+                    safe_smallint(cols["away_deep"][i]) if "away_deep" in cols else None,
+                    safe_real(cols["home_ppda"][i]) if "home_ppda" in cols else None,
+                    safe_real(cols["away_ppda"][i]) if "away_ppda" in cols else None,
+                )
+        with conn.transaction():
+            _match_external_fixtures(conn, "understat", meta_rows)
+            mmap = _external_match_map(conn, "understat")
+            rows = [(sid, vmid, usid, *vals) for usid, vals in stat_by_ext.items() if usid in mmap for vmid, sid, _, _ in [mmap[usid]]]
+            written = _copy_upsert(
+                conn, "understat_match_stats",
+                ["season_id", "match_id", "understat_match_key", "home_xg", "away_xg", "home_shots", "away_shots",
+                 "home_shots_on_target", "away_shots_on_target", "home_deep", "away_deep", "home_ppda", "away_ppda"],
+                rows,
+                ["season_id", "match_id"],
+            )
+        return total_rows, written
+
+    mmap = _external_match_map(conn, "understat")
+    if not mmap:
+        return pf.metadata.num_rows, 0
+    pidx = _match_player_index(conn, [v[0] for v in mmap.values()])
+
+    if asset_name == "understat_roster.parquet":
+        for batch in pf.iter_batches(batch_size=BATCH_SIZE):
+            cols = batch.to_pydict()
+            n = batch.num_rows
+            total_rows += n
+            rows = []
+            for i in range(n):
+                usid = safe_str(cols["understat_id"][i])
+                if not usid or usid not in mmap:
+                    continue
+                vmid, sid, htid, atid = mmap[usid]
+                is_home = bool(cols["is_home"][i]) if "is_home" in cols and cols["is_home"][i] is not None else (safe_str(cols["h_a"][i]) == "h")
+                vtid = htid if is_home else atid
+                vpid = _resolve_match_player(pidx, vmid, vtid, safe_str(cols["player"][i]))
+                if not vpid:
+                    continue
+                rows.append((
+                    sid, vmid, vtid, vpid, usid,
+                    safe_str(cols["player_id"][i]) if "player_id" in cols else None,
+                    safe_str(cols["position"][i]) if "position" in cols else None,
+                    safe_smallint(cols["time"][i]) if "time" in cols else None,
+                    safe_smallint(cols["goals"][i]) if "goals" in cols else None,
+                    safe_smallint(cols["own_goals"][i]) if "own_goals" in cols else None,
+                    safe_smallint(cols["assists"][i]) if "assists" in cols else None,
+                    safe_smallint(cols["shots"][i]) if "shots" in cols else None,
+                    safe_smallint(cols["key_passes"][i]) if "key_passes" in cols else None,
+                    safe_real(cols["x_g"][i]) if "x_g" in cols else None,
+                    safe_real(cols["x_a"][i]) if "x_a" in cols else None,
+                    safe_real(cols["x_g_chain"][i]) if "x_g_chain" in cols else None,
+                    safe_real(cols["x_g_buildup"][i]) if "x_g_buildup" in cols else None,
+                    safe_smallint(cols["yellow_card"][i]) if "yellow_card" in cols else None,
+                    safe_smallint(cols["red_card"][i]) if "red_card" in cols else None,
+                ))
+            if rows:
+                with conn.transaction():
+                    written += _copy_upsert(
+                        conn, "understat_player_match_stats",
+                        ["season_id", "match_id", "team_id", "player_id", "understat_match_key", "understat_player_id",
+                         "position", "minutes", "goals", "own_goals", "assists", "shots", "key_passes",
+                         "xg", "xa", "xg_chain", "xg_buildup", "yellow_card", "red_card"],
+                        rows,
+                        ["season_id", "match_id", "player_id"],
+                    )
+        return total_rows, written
+
+    if asset_name == "understat_shots.parquet":
+        by_match: dict[tuple[int, int], list[tuple]] = defaultdict(list)
+        for batch in pf.iter_batches(batch_size=BATCH_SIZE):
+            cols = batch.to_pydict()
+            n = batch.num_rows
+            total_rows += n
+            for i in range(n):
+                usid = safe_str(cols["understat_id"][i])
+                if not usid or usid not in mmap:
+                    continue
+                vmid, sid, htid, atid = mmap[usid]
+                is_home = bool(cols["is_home"][i]) if "is_home" in cols and cols["is_home"][i] is not None else (safe_str(cols["h_a"][i]) == "h")
+                vtid = htid if is_home else atid
+                vpid = _resolve_match_player(pidx, vmid, vtid, safe_str(cols["player"][i]))
+                by_match[(sid, vmid)].append((
+                    vtid, vpid,
+                    safe_str(cols["id"][i]) if "id" in cols else None,
+                    safe_smallint(cols["minute"][i]) if "minute" in cols else None,
+                    safe_real(cols["x"][i]) if "x" in cols else None,
+                    safe_real(cols["y"][i]) if "y" in cols else None,
+                    safe_real(cols["x_g"][i]) if "x_g" in cols else None,
+                    safe_str(cols["result"][i]) if "result" in cols else None,
+                    safe_str(cols["situation"][i]) if "situation" in cols else None,
+                    safe_str(cols["shot_type"][i]) if "shot_type" in cols else None,
+                    safe_str(cols["last_action"][i]) if "last_action" in cols else None,
+                    safe_str(cols["player_assisted"][i]) if "player_assisted" in cols else None,
+                ))
+        items = list(by_match.items())
+        for chunk_start in range(0, len(items), 1000):
+            chunk = items[chunk_start:chunk_start + 1000]
+            rows = []
+            with conn.transaction():
+                _bulk_delete_by_season_match(conn, "understat_shots", [k for k, _ in chunk])
+                for (sid, vmid), shots in chunk:
+                    for no, s in enumerate(shots, start=1):
+                        if no > 32767:
+                            break
+                        rows.append((sid, vmid, no, *s))
+                written += _copy_upsert(
+                    conn, "understat_shots",
+                    ["season_id", "match_id", "shot_no", "team_id", "player_id", "understat_shot_id",
+                     "minute", "x", "y", "xg", "result", "situation", "shot_type", "last_action", "assist_player_name"],
+                    rows,
+                    ["season_id", "match_id", "shot_no"],
+                )
+        return total_rows, written
+
+    return 0, 0

@@ -123,7 +123,8 @@ class PannaDeployWiringTest(unittest.TestCase):
         self.assertIn("COPY backend/panna/sql panna/sql", DOCKERFILE)
         self.assertIn("!backend/panna/sql\n!backend/panna/sql/**\n", IGNORE)
         self.assertNotRegex(IGNORE, r"!backend/panna(/\*\*)?\n")
-        self.assertNotIn("pyarrow", (ROOT / "backend/requirements.txt").read_text())
+        # Native ECS Fargate sync (backend/vega/panna) streams Parquets ephemerally using pyarrow.
+        self.assertIn("pyarrow", (ROOT / "backend/requirements.txt").read_text())
         self.assertIn("pyarrow", (ROOT / "backend/panna/requirements.txt").read_text())
 
 

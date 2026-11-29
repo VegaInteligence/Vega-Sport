@@ -23,6 +23,7 @@ Il décrit le code tel qu'il est au 9 novembre 2026, et les corrections de l'aud
 - [Provenance des données](01-sources-et-conventions/01-provenance-des-donnees.md) — champs PitchAPI lus, correspondance des noms, voie Pro expérimentale.
 - [Valeurs absentes et fiabilité](01-sources-et-conventions/02-valeurs-absentes-et-fiabilite.md) — absent ≠ zéro, zéros suspects, couverture.
 - [Postes et groupes de comparaison](01-sources-et-conventions/03-postes-et-groupes.md) — du `positionId` au groupe G / D / M / O / F.
+- [PannaData et modèles recalculables](01-sources-et-conventions/04-pannadata-et-modeles-recalculables.md) — données Opta/FBref/Understat ingérées (blocs A–D) et inventaire complet des modèles dérivés Panna (bloc E) pour les recalculer ultérieurement depuis `core.*`.
 
 ### 2. Métriques « attendues »
 - [xG, xG hors penalty, xGOT](02-metriques-attendues/01-xg-npxg-xgot.md)
