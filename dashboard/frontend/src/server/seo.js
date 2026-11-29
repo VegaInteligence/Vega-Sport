@@ -191,13 +191,20 @@ export function entityJsonLd(kind, id, entityReady) {
     seo.homeScore != null && seo.awayScore != null
       ? `${seo.homeName} ${seo.homeScore}–${seo.awayScore} ${seo.awayName}`
       : `${seo.homeName} – ${seo.awayName}`;
+  const startDate = seo.time
+    ? seo.time.includes("T")
+      ? seo.time
+      : seo.date
+        ? `${seo.date}T${seo.time}`
+        : seo.time
+    : seo.date || null;
   return {
     "@context": "https://schema.org",
     "@type": "SportsEvent",
     name,
     sport: "Football",
     url,
-    ...(seo.date ? { startDate: seo.time ? `${seo.date}T${seo.time}` : seo.date } : {}),
+    ...(startDate ? { startDate } : {}),
     homeTeam: { "@type": "SportsTeam", name: seo.homeName, sport: "Football" },
     awayTeam: { "@type": "SportsTeam", name: seo.awayName, sport: "Football" },
     ...(seo.stadium

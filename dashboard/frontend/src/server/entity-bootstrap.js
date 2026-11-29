@@ -55,10 +55,10 @@ function httpActorQuery(actorParams, media) {
   });
 }
 
-function summarizePlayer(id, season, read, profile, power) {
-  const data = read?.data || {};
-  const matches = new Map((data.matches || []).map((m) => [m.id, m]));
-  const apps = (data.appearances || []).filter(
+function summarizePlayer(id, season, data, profile, power, { partial = false } = {}) {
+  const payload = data || {};
+  const matches = new Map((payload.matches || []).map((m) => [m.id, m]));
+  const apps = (payload.appearances || []).filter(
     (a) => a.playerId === id && (a.minutes ?? 0) > 0,
   );
   const finished = apps.filter((a) => {
@@ -67,15 +67,17 @@ function summarizePlayer(id, season, read, profile, power) {
   });
   const graded = finished.filter((a) => num(a.gradeZ) != null && (a.minutes ?? 0) >= 20);
   const gradedMins = sum(graded, "minutes");
-  const grade = gradedMins > 0
-    ? gradeOf(graded.reduce((t, a) => t + a.minutes * a.gradeZ, 0) / gradedMins)
-    : (() => {
-        const direct = finished.filter((a) => num(a.grade) != null && (a.minutes ?? 0) >= 20);
-        const mins = sum(direct, "minutes");
-        return mins > 0
-          ? round1(direct.reduce((t, a) => t + a.minutes * a.grade, 0) / mins)
-          : null;
-      })();
+  const grade = partial
+    ? null
+    : gradedMins > 0
+      ? gradeOf(graded.reduce((t, a) => t + a.minutes * a.gradeZ, 0) / gradedMins)
+      : (() => {
+          const direct = finished.filter((a) => num(a.grade) != null && (a.minutes ?? 0) >= 20);
+          const mins = sum(direct, "minutes");
+          return mins > 0
+            ? round1(direct.reduce((t, a) => t + a.minutes * a.grade, 0) / mins)
+            : null;
+        })();
   const sorted = [...apps].sort((a, b) =>
     String(matches.get(a.matchId)?.date || a.date || "").localeCompare(
       String(matches.get(b.matchId)?.date || b.date || ""),
@@ -86,6 +88,7 @@ function summarizePlayer(id, season, read, profile, power) {
   const p = power?.player || null;
   const name = person.name || last?.name || null;
   if (!name) return null;
+  const statRows = finished.length ? finished : apps;
   return {
     name,
     club: last?.team || null,
@@ -94,21 +97,22 @@ function summarizePlayer(id, season, read, profile, power) {
     country: person.country_code || null,
     imageUrl: person.image_url || last?.imageUrl || null,
     season,
-    matches: finished.length || apps.length,
-    minutes: Math.round(sum(finished.length ? finished : apps, "minutes")),
-    goals: Math.round(sum(finished.length ? finished : apps, "goals")),
-    assists: Math.round(sum(finished.length ? finished : apps, "assists")),
-    xg: round1(sum(finished.length ? finished : apps, "xg")),
-    xa: round1(sum(finished.length ? finished : apps, "xa")),
-    grade: num(p?.score) != null ? round1(p.score) : grade,
+    matches: partial ? null : finished.length || apps.length,
+    minutes: partial ? null : Math.round(sum(statRows, "minutes")),
+    goals: partial ? null : Math.round(sum(statRows, "goals")),
+    assists: partial ? null : Math.round(sum(statRows, "assists")),
+    xg: partial ? null : round1(sum(statRows, "xg")),
+    xa: partial ? null : round1(sum(statRows, "xa")),
+    grade,
+    powerScore: num(p?.score) != null ? round1(p.score) : null,
     powerRank: p?.rank ?? null,
   };
 }
 
-function summarizeClub(id, season, read, powerList) {
-  const data = read?.data || {};
-  const team = (data.teams || []).find((t) => t.id === id) || null;
-  const matches = (data.matches || []).filter(
+function summarizeClub(id, season, data, powerList, { partial = false } = {}) {
+  const payload = data || {};
+  const team = (payload.teams || []).find((t) => t.id === id) || null;
+  const matches = (payload.matches || []).filter(
     (m) =>
       (m.home?.id === id || m.away?.id === id) &&
       (m.status === "finished" || (num(m.home?.score) != null && num(m.away?.score) != null)),
@@ -135,7 +139,7 @@ function summarizeClub(id, season, read, powerList) {
       xgMatches += 1;
     }
   }
-  const comps = data.competitions || [];
+  const comps = payload.competitions || [];
   const domestic = comps.find((c) => !["INT", "INT-2", "UEFA", "FIFA", "WORLD"].includes(c.country));
   league = domestic?.name || comps[0]?.name || matches[0]?.league || null;
   const name = team?.name || fallbackName;
@@ -148,15 +152,15 @@ function summarizeClub(id, season, read, powerList) {
     country: team?.country || domestic?.country || null,
     imageUrl: team?.imageUrl || fallbackImage || null,
     season,
-    played: wins + draws + losses,
-    wins,
-    draws,
-    losses,
-    points: wins * 3 + draws,
-    goalsFor,
-    goalsAgainst,
-    xgFor: xgMatches ? Math.round((xgFor / xgMatches) * 100) / 100 : null,
-    xgAgainst: xgMatches ? Math.round((xgAgainst / xgMatches) * 100) / 100 : null,
+    played: partial ? null : wins + draws + losses,
+    wins: partial ? null : wins,
+    draws: partial ? null : draws,
+    losses: partial ? null : losses,
+    points: partial ? null : wins * 3 + draws,
+    goalsFor: partial ? null : goalsFor,
+    goalsAgainst: partial ? null : goalsAgainst,
+    xgFor: partial ? null : xgMatches ? Math.round((xgFor / xgMatches) * 100) / 100 : null,
+    xgAgainst: partial ? null : xgMatches ? Math.round((xgAgainst / xgMatches) * 100) / 100 : null,
     power: num(powerRow?.elo ?? powerRow?.score) != null ? Math.round(powerRow.elo ?? powerRow.score) : null,
     powerRank: powerRow?.rank ?? null,
   };
@@ -243,14 +247,14 @@ export async function prepareEntityBootstrap(
       };
     }
 
-    // 1-RTT parallel fetch for player & club: launch manifest + optimistic versioned compact read + enrichment together.
+    // 1-RTT parallel fetch for player & club: omit `media=1` to match production's `resolvedMedia: false`
+    // so the optimistic request is reused directly on the happy path without a second sequential round-trip.
     const optimisticQuery = compactQuery({
       season: optimisticSeason,
       [kind === "player" ? "player" : "team"]: id,
       leagues: "all",
       detail: "summary",
       limit: 100,
-      media: 1,
     });
     const manifestPromise = fetchJson("/api/dashboard/manifest", {
       revalidate: 15,
@@ -321,11 +325,41 @@ export async function prepareEntityBootstrap(
       versioned && generation && read.meta
         ? { ...read.meta, generation: String(generation) }
         : read.meta || {};
+    const totalPages = Math.max(1, Number(read.pagination?.pages ?? 1));
+    let pages = [read.data];
+    let mergedMedia = read.media ? { ...read.media } : null;
+    let complete = totalPages === 1 && !read.meta?.hasMore;
+
+    if (totalPages > 1 && totalPages <= 4) {
+      const rest = await Promise.all(
+        Array.from({ length: totalPages - 1 }, (_, index) => {
+          const nextParams = new URLSearchParams(exactQuery);
+          nextParams.set("page", String(index + 2));
+          if (read.meta?.version) nextParams.set("v", String(read.meta.version));
+          return quiet(
+            fetchJson(`/api/read/${kind}?${nextParams.toString()}`, {
+              revalidate: 60,
+              signal: budget,
+            }),
+          );
+        }),
+      );
+      if (rest.every((item) => item?.data)) {
+        pages = [read.data, ...rest.map((item) => item.data)];
+        for (const item of rest) {
+          if (item.media) mergedMedia = { ...(mergedMedia || {}), ...item.media };
+        }
+        complete = true;
+      }
+    }
+
     const resources = { manifest };
-    if (!read.meta?.hasMore) {
-      const merged = mergeActorPages({ pages: [read.data], meta }, manifest, season);
+    let summarySource = read.data;
+    if (complete) {
+      const merged = mergeActorPages({ pages, meta }, manifest, season);
       merged.meta.actorScope = "all";
       resources[actorReadKey(kind, actorParams)] = merged;
+      summarySource = merged;
     }
 
     if (kind === "player") {
@@ -339,7 +373,9 @@ export async function prepareEntityBootstrap(
                 { revalidate: 300, signal: budget },
               ),
             );
-      const seo = summarizePlayer(id, season, read, profile, power);
+      const seo = summarizePlayer(id, season, summarySource, profile, power, {
+        partial: !complete,
+      });
       if (!seo) return null;
       return {
         resources,
@@ -347,7 +383,7 @@ export async function prepareEntityBootstrap(
         now,
         createdAt: now,
         entityReady: { kind: "player", id, season, seo },
-        media: read.media || null,
+        media: mergedMedia,
       };
     }
 
@@ -361,7 +397,9 @@ export async function prepareEntityBootstrap(
               { revalidate: 300, signal: budget },
             ),
           );
-    const seo = summarizeClub(id, season, read, powerList);
+    const seo = summarizeClub(id, season, summarySource, powerList, {
+      partial: !complete,
+    });
     if (!seo) return null;
     return {
       resources,
@@ -369,7 +407,7 @@ export async function prepareEntityBootstrap(
       now,
       createdAt: now,
       entityReady: { kind: "club", id, season, seo },
-      media: read.media || null,
+      media: mergedMedia,
     };
   } catch {
     return null;

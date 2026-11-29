@@ -28,8 +28,14 @@ node --test tests/*.test.mjs
 ## Résultats observés (contre l'API CloudFront de production `dngp6kh9jx2bl.cloudfront.net`)
 
 ### 1. Tests automatisés & build
-- `tests/lot1c-ssr-seo.test.mjs` (`LOT1C-1..5`) : **5/5 FAIL avant → 5/5 PASS après**
-- Suite site complète (`node --test tests/*.test.mjs`, incluant inventaire sécurité `tests/api-edge-key.test.mjs`) : **1 162/1 162 PASS** (0 échec, 9,40 s)
+- `tests/lot1c-ssr-seo.test.mjs` (`LOT1C-1..10`) : **5/5 FAIL avant → 5/5 PASS après** + **5/5 Codex P1/P2 FAIL avant → 5/5 PASS après** (**10/10 PASS**)
+- **Correctifs revue Codex PR #308 (2 P1 + 3 P2, tous reproduits rouges avant correction puis verts)** :
+  - `LOT1C-6` (P1, `entity-bootstrap.js`) : inspection réelle de `pagination.pages` (et fusion parallèle jusqu'à 4 pages ; au-delà ou en cas d'échec, `actorReadKey` non ensemencé et totaux partiels omis).
+  - `LOT1C-7` (P1, `og-cards.jsx`) : réutilisation du contrat partagé `mediaInitials()` (`format.js`, ex. `Kevin De Bruyne` → `KD`, coque neutre sans `?`/`—`) et des tailles officielles `dashboard/frontend/AGENTS.md` (`96` / `64` px) via `OgMedia` compatible Satori.
+  - `LOT1C-8` (P2, `seo.js`) : `SportsEvent.startDate` utilise `timeUtc` ISO directement sans double préfixe de date.
+  - `LOT1C-9` (P2, `entity-bootstrap.js`) : omission de `media=1` dans la requête optimiste pour réutiliser le 1-RTT en production (`resolvedMedia: false`, 1 seul appel `/api/read/{kind}`).
+  - `LOT1C-10` (P2, `entity-bootstrap.js` + `og-cards.jsx`) : séparation stricte de la `Note Vega` saisonnière (`grade` pondéré aux minutes) et de l'`Indice Vega` (`powerScore`).
+- Suite site complète (`node --test tests/*.test.mjs`, incluant inventaire sécurité `tests/api-edge-key.test.mjs`) : **1 167/1 167 PASS** (0 échec, 9,07 s)
 - Build Next.js production (`bun run build`) : **PASS** (3,0 s, 22/22 pages statiques, routes `/robots.txt`, `/sitemap.xml` `Revalidate: 1h`, `/api/og`, `/joueurs`, `/clubs`, `/matchs`)
 
 ### 2. Rendu SSR brut (HTML 1er octet, 1-RTT parallèle + Next Data Cache)

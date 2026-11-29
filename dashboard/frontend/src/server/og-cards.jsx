@@ -4,6 +4,7 @@
  */
 import React from "react";
 import { BRAND_IVORY, WORDMARK } from "../brand-mark.js";
+import { mediaInitials } from "../services/format.js";
 
 export const WIDTH = 1200;
 export const HEIGHT = 630;
@@ -43,17 +44,17 @@ const formatRound = (round, league) => {
 
 const gradeColor = (g) => (g == null ? MUTED : g >= 70 ? ACCENT : g < 30 ? WARM : SOFT);
 
-const initials = (name) =>
-  String(name || "?")
-    .split(/\s+/)
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((w) => w[0])
-    .join("")
-    .toUpperCase();
-
-function Avatar({ src, images, size, round, name }) {
+/**
+ * Server-side Satori Media renderer following dashboard/frontend/AGENTS.md:
+ * - Official scale sizes only (64 / 96 px for OG headers)
+ * - `kind="player"` (round, cover, person initials) vs `kind="club"` (square, contain)
+ * - Shared `mediaInitials()` from `src/services/format.js`; neutral empty shell when no letter/digit.
+ * Client `Media` (`src/components/UI.jsx`) uses `"use client"` hooks and cannot run inside Satori.
+ */
+function OgMedia({ src, images, size, kind, name }) {
+  const person = kind === "player";
   const data = src && images?.[src];
+  const radius = person ? size / 2 : 16;
   if (data) {
     return (
       <img
@@ -63,21 +64,22 @@ function Avatar({ src, images, size, round, name }) {
         style={{
           width: size,
           height: size,
-          borderRadius: round ? size / 2 : 22,
-          objectFit: round ? "cover" : "contain",
+          borderRadius: radius,
+          objectFit: person ? "cover" : "contain",
           background: PANEL,
           border: `2px solid ${LINE}`,
         }}
       />
     );
   }
+  const letters = mediaInitials(name || "", { person });
   return (
     <div
       style={{
         display: "flex",
         width: size,
         height: size,
-        borderRadius: round ? size / 2 : 22,
+        borderRadius: radius,
         background: PANEL,
         border: `2px solid ${LINE}`,
         alignItems: "center",
@@ -87,7 +89,7 @@ function Avatar({ src, images, size, round, name }) {
         fontWeight: 700,
       }}
     >
-      {initials(name)}
+      {letters}
     </div>
   );
 }
@@ -205,10 +207,16 @@ export function ogCard(kind, entityReady, images = {}) {
 
   if (kind === "player") {
     const sub = [seo.position, seo.club, seo.league].filter(Boolean).join(" · ") || "Joueur";
+    const gradeSub =
+      seo.powerScore != null && seo.powerRank != null
+        ? `Indice ${fr(seo.powerScore, 0)} · #${seo.powerRank} Europe`
+        : seo.powerRank != null
+          ? `#${seo.powerRank} Europe`
+          : "Saison en cours";
     return (
       <Frame kicker={season ? `JOUEUR · ${season}` : "JOUEUR"}>
         <div style={{ display: "flex", alignItems: "center", gap: 28, marginTop: 8 }}>
-          <Avatar src={seo.imageUrl} images={images} size={118} round name={seo.name} />
+          <OgMedia src={seo.imageUrl} images={images} size={96} kind="player" name={seo.name} />
           <div style={{ display: "flex", flexDirection: "column", flex: 1 }}>
             <div style={{ display: "flex", fontSize: 54, fontWeight: 700, lineHeight: 1.08 }}>
               {seo.name || "Joueur"}
@@ -220,18 +228,18 @@ export function ogCard(kind, entityReady, images = {}) {
           <Tile
             label="Note Vega"
             value={seo.grade != null ? fr(seo.grade, 0) : "—"}
-            sub={seo.powerRank != null ? `#${seo.powerRank} Europe` : "Saison en cours"}
+            sub={gradeSub}
             color={gradeColor(seo.grade)}
           />
           <Tile
             label="Buts"
-            value={fr(seo.goals ?? 0, 0)}
-            sub={seo.xg != null ? `${fr(seo.xg, 1)} xG · ${seo.matches ?? 0} m.` : `${seo.matches ?? 0} matchs`}
+            value={seo.goals != null ? fr(seo.goals, 0) : "—"}
+            sub={seo.xg != null ? `${fr(seo.xg, 1)} xG · ${seo.matches ?? 0} m.` : seo.matches != null ? `${seo.matches} matchs` : "Saison"}
             color={INK}
           />
           <Tile
             label="Passes décisives"
-            value={fr(seo.assists ?? 0, 0)}
+            value={seo.assists != null ? fr(seo.assists, 0) : "—"}
             sub={seo.minutes ? `${fr(seo.minutes, 0)} min jouées` : "Saison"}
             color={WIN}
           />
@@ -247,7 +255,7 @@ export function ogCard(kind, entityReady, images = {}) {
     return (
       <Frame kicker={season ? `CLUB · ${season}` : "CLUB"}>
         <div style={{ display: "flex", alignItems: "center", gap: 28, marginTop: 8 }}>
-          <Avatar src={seo.imageUrl} images={images} size={118} round={false} name={seo.name} />
+          <OgMedia src={seo.imageUrl} images={images} size={96} kind="club" name={seo.name} />
           <div style={{ display: "flex", flexDirection: "column", flex: 1 }}>
             <div style={{ display: "flex", fontSize: 54, fontWeight: 700, lineHeight: 1.08 }}>
               {seo.name || "Club"}
@@ -297,7 +305,7 @@ export function ogCard(kind, entityReady, images = {}) {
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 18, flex: 1, minWidth: 0 }}>
-          <Avatar src={seo.homeImageUrl} images={images} size={84} round={false} name={seo.homeName} />
+          <OgMedia src={seo.homeImageUrl} images={images} size={64} kind="club" name={seo.homeName} />
           <div style={{ display: "flex", flexDirection: "column", flex: 1, minWidth: 0 }}>
             <div style={{ display: "flex", fontSize: teamFontSize(seo.homeName), fontWeight: 700, lineHeight: 1.12 }}>
               {seo.homeName || "Domicile"}
@@ -329,7 +337,7 @@ export function ogCard(kind, entityReady, images = {}) {
             </div>
             <div style={{ display: "flex", fontSize: 19, color: MUTED, marginTop: 6 }}>Extérieur</div>
           </div>
-          <Avatar src={seo.awayImageUrl} images={images} size={84} round={false} name={seo.awayName} />
+          <OgMedia src={seo.awayImageUrl} images={images} size={64} kind="club" name={seo.awayName} />
         </div>
       </div>
 

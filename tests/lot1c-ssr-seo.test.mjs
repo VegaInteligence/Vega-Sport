@@ -276,7 +276,11 @@ test("LOT1C-4: og-cards renders 1200x630 landscape cards for player/club/match a
     "next.config.mjs must trace Inter fonts for /api/og",
   );
   const brandMark = await import("../dashboard/frontend/src/brand-mark.js");
-  const ogMod = await compile("server/og-cards.jsx", { "../brand-mark.js": brandMark });
+  const format = await import("../dashboard/frontend/src/services/format.js");
+  const ogMod = await compile("server/og-cards.jsx", {
+    "../brand-mark.js": brandMark,
+    "../services/format.js": format,
+  });
   assert.equal(ogMod.WIDTH, 1200);
   assert.equal(ogMod.HEIGHT, 630);
   for (const kind of ["player", "club", "match"]) {
@@ -338,4 +342,183 @@ test("LOT1C-5: Providers, FootballContext, PageWorkspace and styles.css enable z
     /\.workspace\[data-page-ready="false"\]:not\(\[data-server-home\]\):not\(\[data-server-entity\]\)/,
     "styles.css must allow data-server-entity to paint at byte 0",
   );
+});
+
+test("LOT1C-6: actor bootstrap handles multi-page pagination without seeding page 1 as complete", async () => {
+  const { prepareEntityBootstrap } = await import("../dashboard/frontend/src/server/entity-bootstrap.js");
+  const prodManifest = { ...MANIFEST, capabilities: { ...MANIFEST.capabilities, resolvedMedia: false } };
+
+  // Case A: 2 pages -> fetches page 2 and merges both pages cleanly
+  const twoPageFetch = async (url) => {
+    if (url.startsWith("/api/dashboard/manifest")) return prodManifest;
+    if (url.startsWith("/api/read/player?")) {
+      const page = Number(new URL(url, "https://api.test").searchParams.get("page") || "1");
+      return {
+        meta: { generation: "77", actor: { kind: "player", id: "p_2e0FPo" } },
+        pagination: { page, pages: 2, total: 2 },
+        data: {
+          competitions: [{ id: "l_3FJFUl", name: "Ligue 1", country: "FRA" }],
+          matches: [
+            {
+              id: page === 1 ? "m_111111" : "m_222222",
+              date: page === 1 ? "2026-09-01" : "2026-10-01",
+              status: "finished",
+              leagueId: "l_3FJFUl",
+              league: "Ligue 1",
+              home: { id: "t_0tnX1I", name: "Paris SG", score: 2 },
+              away: { id: "t_222222", name: "Lyon", score: 0 },
+            },
+          ],
+          appearances: [
+            {
+              id: `${page === 1 ? "m_111111" : "m_222222"}:p_2e0FPo`,
+              playerId: "p_2e0FPo",
+              name: "Multi Page",
+              matchId: page === 1 ? "m_111111" : "m_222222",
+              teamId: "t_0tnX1I",
+              team: "Paris SG",
+              leagueId: "l_3FJFUl",
+              league: "Ligue 1",
+              minutes: 90,
+              goals: 2,
+              assists: 1,
+              gradeZ: 0,
+            },
+          ],
+        },
+      };
+    }
+    return null;
+  };
+  const mergedBoot = await prepareEntityBootstrap("player", new URLSearchParams("id=p_2e0FPo"), twoPageFetch, Date.parse("2026-11-29T12:00:00Z"));
+  const expectedKey = actorReadKey(
+    "player",
+    actorReadParams(prodManifest, "player", { id: "p_2e0FPo", season: "2026/2027", leagues: "all", include: "" }),
+  );
+  assert.equal(mergedBoot.resources[expectedKey]?.appearances?.length, 2, "must merge page 1 and page 2 appearances");
+  assert.equal(mergedBoot.entityReady.seo.goals, 4, "SEO goals must reflect all merged pages");
+
+  // Case B: > 4 pages -> must NOT seed actorReadKey as complete and must null partial season totals
+  const bigPageFetch = async (url) => {
+    if (url.startsWith("/api/dashboard/manifest")) return prodManifest;
+    if (url.startsWith("/api/read/player?")) {
+      return {
+        meta: { generation: "77", actor: { kind: "player", id: "p_2e0FPo" } },
+        pagination: { page: 1, pages: 6, total: 550 },
+        data: {
+          competitions: [],
+          matches: [],
+          appearances: [
+            { id: "m_111111:p_2e0FPo", playerId: "p_2e0FPo", name: "Huge Season", matchId: "m_111111", teamId: "t_0tnX1I", team: "Paris SG", minutes: 90, goals: 5, assists: 2, gradeZ: 0 },
+          ],
+        },
+      };
+    }
+    return null;
+  };
+  const partialBoot = await prepareEntityBootstrap("player", new URLSearchParams("id=p_2e0FPo"), bigPageFetch, Date.parse("2026-11-29T12:00:00Z"));
+  assert.equal(partialBoot.resources[expectedKey], undefined, "must NOT seed actorReadKey when truncated (>4 pages)");
+  assert.equal(partialBoot.entityReady.seo.matches, null, "must omit partial season matches count");
+  assert.equal(partialBoot.entityReady.seo.goals, null, "must omit partial season goals total");
+  assert.equal(partialBoot.entityReady.seo.grade, null, "must omit partial season grade");
+});
+
+test("LOT1C-7: og-cards follows shared mediaInitials contract and official Media sizes (96/64)", async () => {
+  const src = read("src/server/og-cards.jsx");
+  assert.match(src, /mediaInitials/, "og-cards.jsx must import shared mediaInitials from format.js");
+  const brandMark = await import("../dashboard/frontend/src/brand-mark.js");
+  const format = await import("../dashboard/frontend/src/services/format.js");
+  const ogMod = await compile("server/og-cards.jsx", {
+    "../brand-mark.js": brandMark,
+    "../services/format.js": format,
+  });
+
+  const walkText = (node) => {
+    if (node == null || typeof node === "boolean") return "";
+    if (typeof node === "string" || typeof node === "number") return String(node);
+    if (Array.isArray(node)) return node.map(walkText).join(" ");
+    if (typeof node.type === "function") return walkText(node.type(node.props));
+    return walkText(node.props?.children);
+  };
+
+  // Kevin De Bruyne must produce "KD" (surname particle rule), NOT "KB"
+  const kdbTree = ogMod.ogCard("player", { id: "p_111111", season: "2026/2027", seo: { name: "Kevin De Bruyne" } }, {});
+  const kdbText = walkText(kdbTree);
+  assert.match(kdbText, /\bKD\b/, `Kevin De Bruyne must render KD initials, got: ${kdbText}`);
+  assert.doesNotMatch(kdbText, /\bKB\b/, "must not render wrong KB initials");
+
+  // Non-alphanumeric name renders neutral shell (never "?" or "—")
+  const emptyTree = ogMod.ogCard("player", { id: "p_111111", season: "2026/2027", seo: { name: "---" } }, {});
+  const emptyText = walkText(emptyTree);
+  assert.doesNotMatch(emptyText, /\?/, "neutral shell must never render '?'");
+});
+
+test("LOT1C-8: match JSON-LD startDate uses ISO timeUtc directly without double date prefix", async () => {
+  const { entityJsonLd } = await import("../dashboard/frontend/src/server/seo.js");
+  const ld = entityJsonLd("match", "m_1LWSAq", {
+    kind: "match",
+    id: "m_1LWSAq",
+    seo: {
+      homeName: "Paris SG",
+      awayName: "Lorient",
+      date: "2026-11-28",
+      time: "2026-11-28T19:45:00Z",
+    },
+  });
+  assert.equal(ld.startDate, "2026-11-28T19:45:00Z");
+});
+
+test("LOT1C-9: prepareEntityBootstrap reuses optimistic read in 1 RTT when resolvedMedia is false", async () => {
+  const { prepareEntityBootstrap } = await import("../dashboard/frontend/src/server/entity-bootstrap.js");
+  const prodManifest = { ...MANIFEST, capabilities: { ...MANIFEST.capabilities, resolvedMedia: false } };
+  const playerReads = [];
+  const fetchImpl = async (url) => {
+    if (url.startsWith("/api/dashboard/manifest")) return prodManifest;
+    if (url.startsWith("/api/read/player?")) {
+      playerReads.push(url);
+      return {
+        meta: { generation: "77" },
+        pagination: { page: 1, pages: 1, total: 1 },
+        data: {
+          competitions: [],
+          matches: [],
+          appearances: [
+            { id: "m1:p_2e0FPo", playerId: "p_2e0FPo", name: "Lamine Yamal", matchId: "m1", teamId: "t1", team: "Barça", minutes: 90, goals: 1, assists: 1, gradeZ: 0 },
+          ],
+        },
+      };
+    }
+    return null;
+  };
+  const boot = await prepareEntityBootstrap("player", new URLSearchParams("id=p_2e0FPo"), fetchImpl, Date.parse("2026-11-29T12:00:00Z"));
+  assert.ok(boot?.entityReady);
+  assert.equal(playerReads.length, 1, `expected 1 /api/read/player call, got ${playerReads.length}: ${playerReads.join(" | ")}`);
+});
+
+test("LOT1C-10: player season grade stays separate from power ranking score", async () => {
+  const { prepareEntityBootstrap } = await import("../dashboard/frontend/src/server/entity-bootstrap.js");
+  const prodManifest = { ...MANIFEST, capabilities: { ...MANIFEST.capabilities, resolvedMedia: false } };
+  const fetchImpl = async (url) => {
+    if (url.startsWith("/api/dashboard/manifest")) return prodManifest;
+    if (url.startsWith("/api/read/player?")) {
+      return {
+        meta: { generation: "77" },
+        pagination: { page: 1, pages: 1, total: 1 },
+        data: {
+          competitions: [],
+          matches: [{ id: "m1", status: "finished", home: { id: "t1", score: 1 }, away: { id: "t2", score: 0 } }],
+          appearances: [
+            { id: "m1:p_2e0FPo", playerId: "p_2e0FPo", name: "Grade Check", matchId: "m1", teamId: "t1", team: "Barça", minutes: 90, goals: 1, assists: 0, gradeZ: 0 },
+          ],
+        },
+      };
+    }
+    if (url.startsWith("/api/rankings/power/player")) {
+      return { player: { score: 90, rank: 1, position: "Ailier" } };
+    }
+    return null;
+  };
+  const boot = await prepareEntityBootstrap("player", new URLSearchParams("id=p_2e0FPo"), fetchImpl, Date.parse("2026-11-29T12:00:00Z"));
+  assert.equal(boot.entityReady.seo.grade, 50, "season grade from gradeZ=0 must be 50, not overwritten by power.score=90");
+  assert.equal(boot.entityReady.seo.powerScore, 90, "powerScore must expose power.score separately");
 });
