@@ -156,6 +156,75 @@ _YOUTH_RESERVE_RE = re.compile(
     r"(?:\b(?:u-?19|u-?20|u-?21|u-?23|espoirs?|reserves?|castilla|jong|b|ii)\b)",
     re.IGNORECASE,
 )
+_WOMENS_NAME_RE = re.compile(r"(?:\b(?:women|ladies|wfc|fcw|femminile|f[eé]minines?|frauen)\b|\(w\))", re.IGNORECASE)
+_CONTINENTAL_INTL_PREFIXES = (
+    "UEFA_", "CAF_", "AFC_", "CONMEBOL_", "CONCACAF_", "Concacaf_", "Gulf_", "FIFA_", "Intl_",
+)
+_CONTINENTAL_INTL_EXACT = frozenset({
+    "UCL", "UEL", "Conference_League", "World_Cup", "Club_World_Cup", "Copa_America",
+    "Gold_Cup", "Asian_Cup", "Africa_Cup", "Arab_Cup",
+})
+_DOMESTIC_CUP_RE = re.compile(
+    r"(?:cup|coupe|copa|pokal|pokalen|beker|taca|kupa|coppa|supercopa|trophee|shield|trophy|cupa|cupen)",
+    re.IGNORECASE,
+)
+_WOMENS_COMP_RE = re.compile(
+    r"(?:^(?:WSL|NWSL|Liga_F|Arkema|Frauen_Bundesliga|Serie_A_Femminile)$|women|femmin|frauen|femin)",
+    re.IGNORECASE,
+)
+
+
+def _is_domestic_cup_comp(comp: str) -> bool:
+    if not comp or comp in _CONTINENTAL_INTL_EXACT or comp.startswith(_CONTINENTAL_INTL_PREFIXES):
+        return False
+    return bool(_DOMESTIC_CUP_RE.search(comp))
+
+
+def _is_domestic_cup_only(comps: set[str]) -> bool:
+    return bool(comps) and all(_is_domestic_cup_comp(c) for c in comps)
+
+
+def _is_womens_only(comps: set[str]) -> bool:
+    return bool(comps) and all(bool(_WOMENS_COMP_RE.search(c)) for c in comps)
+
+
+def _is_non_euro_comp(comps: set[str]) -> bool:
+    return bool(comps) and all(
+        c.startswith(("CAF_", "AFC_", "CONMEBOL_", "Concacaf_", "CONCACAF_", "Gulf_", "NZ_")) for c in comps
+    )
+
+
+def _is_youth_name(name: str | None) -> bool:
+    return bool(_YOUTH_RESERVE_RE.search(name or ""))
+
+
+def _record_ignored(
+    conn,
+    entity_type: str,
+    provider: str,
+    provider_key: str,
+    provider_name: str,
+    candidates: list[int],
+    reason: str,
+    context: str | None = None,
+):
+    conn.execute(
+        """INSERT INTO ops.identity_review
+             (entity_type, provider, provider_key, provider_name, context, candidate_entity_ids,
+              reason, status, resolved_by, resolved_at, updated_at)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, 'ignored', 'auto-rule-pn35', now(), now())
+           ON CONFLICT (entity_type, provider, provider_key) DO UPDATE
+           SET provider_name = EXCLUDED.provider_name,
+               context = EXCLUDED.context,
+               candidate_entity_ids = EXCLUDED.candidate_entity_ids,
+               reason = EXCLUDED.reason,
+               status = 'ignored',
+               resolved_by = 'auto-rule-pn35',
+               resolved_at = now(),
+               updated_at = now()
+           WHERE ops.identity_review.status = 'pending'""",
+        (entity_type, provider, provider_key, provider_name or provider_key, context, sorted(set(candidates)), reason),
+    )
 
 # Curated Opta team keys (PN-34): D1/D2/D3 + UEFA/CONMEBOL/AFC/CAF clubs quarantined due to pre-existing
 # duplicate archive/cup rows in core.teams. Linked to their best unused country-consistent PitchAPI candidate
@@ -524,13 +593,45 @@ def reconcile_teams(conn, fixtures: list[dict], country_cache: set[str], *, dry_
             if core:
                 core_to_teams[core].append((tid, forms))
 
-    # Load existing Vega matches (season >= 2021) indexed by date for schedule corroboration
+    # Load existing Vega matches (season >= 2021) indexed by date for schedule corroboration,
+    # plus active PitchAPI bindings and D1-D3 / continental team history for PN-35 future rules.
     vega_matches_by_day: dict[date, list[tuple[int, int, int | None, int | None]]] = defaultdict(list)
     for mday, htid, atid, hs, as_ in conn.execute(
         "SELECT match_date, home_team_id, away_team_id, home_score, away_score FROM core.matches WHERE season_id >= 2021 AND match_date IS NOT NULL"
     ):
         if htid and atid:
             vega_matches_by_day[mday].append((htid, atid, hs, as_))
+
+    pitch_bound = {
+        r[0]
+        for r in conn.execute(
+            "SELECT entity_id FROM core.provider_ids WHERE entity_type='team' AND provider='pitchapi' AND is_current"
+        )
+    }
+    tier3_team_ids = {
+        r[0]
+        for r in conn.execute(
+            """SELECT DISTINCT tid FROM (
+                 SELECT m.home_team_id AS tid FROM core.matches m
+                 JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
+                 JOIN core.competitions c ON c.id = cs.competition_id
+                 WHERE m.season_id >= 2021 AND m.home_team_id IS NOT NULL
+                   AND (c.kind::text <> 'cup' AND coalesce(c.tier, 99) <= 3 OR c.country_code IS NULL)
+                 UNION
+                 SELECT m.away_team_id AS tid FROM core.matches m
+                 JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
+                 JOIN core.competitions c ON c.id = cs.competition_id
+                 WHERE m.season_id >= 2021 AND m.away_team_id IS NOT NULL
+                   AND (c.kind::text <> 'cup' AND coalesce(c.tier, 99) <= 3 OR c.country_code IS NULL)
+               ) t"""
+        )
+    }
+    for opta_tid, vega_tid in linked.items():
+        if any(
+            not _is_domestic_cup_comp(c) and (competition_meta(c)[3] or 99) <= 3
+            for c in team_comps.get(opta_tid, ())
+        ):
+            tier3_team_ids.add(vega_tid)
 
     def _infer_team_traits(opta_tid: str, canonical_name: str) -> tuple[str | None, bool | None]:
         comps = team_comps[opta_tid]
@@ -556,7 +657,15 @@ def reconcile_teams(conn, fixtures: list[dict], country_cache: set[str], *, dry_
         country = next(iter(domestic_countries)) if len(domestic_countries) == 1 else None
         return country, is_nat
 
-    def _name_candidates(canonical_name: str, country: str | None, is_nat: bool | None) -> set[int]:
+    def _name_candidates(
+        canonical_name: str,
+        country: str | None,
+        is_nat: bool | None,
+        *,
+        is_youth: bool = False,
+        womens_only: bool = False,
+        non_euro_comp: bool = False,
+    ) -> set[int]:
         keys, core, forms = _name_keys(canonical_name)
         raw_hits = set()
         for k in keys:
@@ -574,10 +683,25 @@ def reconcile_teams(conn, fixtures: list[dict], country_cache: set[str], *, dry_
                 continue
             if not info["is_national"] and country and info["country"] and info["country"] != country:
                 continue
+            if non_euro_comp and info["country"] in _EUROPEAN_COUNTRIES:
+                continue
+            cand_is_youth = _is_youth_name(info["name"])
+            if is_youth != cand_is_youth:
+                continue
+            if womens_only and not _WOMENS_NAME_RE.search(info["name"] or ""):
+                # Never merge a women's league club into an unmarked men's team
+                continue
             filtered.add(tid)
         return filtered
 
-    def _schedule_votes(opta_tid: str, is_nat: bool | None) -> Counter:
+    def _schedule_votes(
+        opta_tid: str,
+        is_nat: bool | None,
+        *,
+        is_youth: bool = False,
+        womens_only: bool = False,
+        non_euro_comp: bool = False,
+    ) -> Counter:
         votes: Counter = Counter()
         for mday, is_home, opp_id, opp_name, hs, as_ in team_schedule[opta_tid]:
             opp_linked = linked.get(opp_id) if opp_id else None
@@ -589,7 +713,14 @@ def reconcile_teams(conn, fixtures: list[dict], country_cache: set[str], *, dry_
                     cand_self, cand_opp = (vm_h, vm_a) if is_home else (vm_a, vm_h)
                     if cand_self in used_vega_ids or cand_self not in vega_teams:
                         continue
-                    if is_nat is not None and vega_teams[cand_self]["is_national"] != is_nat:
+                    info = vega_teams[cand_self]
+                    if is_nat is not None and info["is_national"] != is_nat:
+                        continue
+                    if non_euro_comp and info["country"] in _EUROPEAN_COUNTRIES:
+                        continue
+                    if is_youth != _is_youth_name(info["name"]):
+                        continue
+                    if womens_only and not _WOMENS_NAME_RE.search(info["name"] or ""):
                         continue
                     opp_ok = False
                     if opp_linked is not None:
@@ -600,11 +731,43 @@ def reconcile_teams(conn, fixtures: list[dict], country_cache: set[str], *, dry_
                         votes[cand_self] += 1
         return votes
 
+    def _is_top10_tier3_youth(canonical_name: str, country: str | None) -> bool:
+        if country not in _TOP10_EURO_COUNTRIES or not _is_youth_name(canonical_name):
+            return False
+        parent_raw = _YOUTH_RESERVE_RE.sub("", canonical_name).strip(" -/()")
+        if not parent_raw:
+            return False
+        p_keys, p_core, _ = _name_keys(parent_raw)
+        parent_cands: set[int] = set()
+        for k in p_keys:
+            parent_cands.update(name_to_teams.get(k, ()))
+        if p_core:
+            parent_cands.update(tid for tid, _ in core_to_teams.get(p_core, ()))
+        return any(
+            tid in tier3_team_ids
+            and vega_teams.get(tid, {}).get("country") in (country, None)
+            and not _is_youth_name(vega_teams.get(tid, {}).get("name"))
+            for tid in parent_cands
+        )
+
     for opta_tid in unlinked:
         canonical_name = team_names[opta_tid].most_common(1)[0][0]
+        comps = team_comps[opta_tid]
         country, is_nat = _infer_team_traits(opta_tid, canonical_name)
-        cands = _name_candidates(canonical_name, country, is_nat)
-        votes = _schedule_votes(opta_tid, is_nat)
+        is_youth = _is_youth_name(canonical_name)
+        is_top10_youth = _is_top10_tier3_youth(canonical_name, country)
+        womens_only = _is_womens_only(comps)
+        non_euro_comp = _is_non_euro_comp(comps)
+        cup_only = _is_domestic_cup_only(comps)
+
+        cands = _name_candidates(
+            canonical_name, country, is_nat,
+            is_youth=is_youth, womens_only=womens_only, non_euro_comp=non_euro_comp,
+        )
+        votes = _schedule_votes(
+            opta_tid, is_nat,
+            is_youth=is_youth, womens_only=womens_only, non_euro_comp=non_euro_comp,
+        )
 
         chosen = None
         if votes:
@@ -615,6 +778,11 @@ def reconcile_teams(conn, fixtures: list[dict], country_cache: set[str], *, dry_
                 chosen = best_tid
         if chosen is None and len(cands) == 1:
             chosen = next(iter(cands))
+        if chosen is None and (len(cands) > 1 or len(votes) > 1):
+            all_cands_set = cands | set(votes.keys())
+            active_tier3 = [cid for cid in all_cands_set if cid in pitch_bound and cid in tier3_team_ids]
+            if len(active_tier3) == 1:
+                chosen = active_tier3[0]
 
         if chosen is not None:
             stats["newly_linked"] += 1
@@ -644,33 +812,51 @@ def reconcile_teams(conn, fixtures: list[dict], country_cache: set[str], *, dry_
                     (chosen, canonical_name, canonical_name),
                 )
         elif len(cands) > 1 or len(votes) > 1:
-            stats["ambiguous"] += 1
             all_cands = sorted(cands | set(votes.keys()))
-            if not dry_run:
-                ctx = f"comps={','.join(sorted(team_comps[opta_tid]))}; country={country or '?'}"
-                record_review(
-                    conn, "team", "opta", opta_tid, canonical_name, all_cands, "AMBIGUOUS_TEAM_CANDIDATES", context=ctx
-                )
+            ctx = f"comps={','.join(sorted(comps))}; country={country or '?'}"
+            if cup_only and not is_top10_youth and not (set(all_cands) & tier3_team_ids):
+                stats["ignored"] += 1
+                if not dry_run:
+                    _record_ignored(
+                        conn, "team", "opta", opta_tid, canonical_name, all_cands,
+                        "DOMESTIC_CUP_LOWER_DIV_IGNORED", context=ctx,
+                    )
+            else:
+                stats["ambiguous"] += 1
+                if not dry_run:
+                    record_review(
+                        conn, "team", "opta", opta_tid, canonical_name, all_cands,
+                        "AMBIGUOUS_TEAM_CANDIDATES", context=ctx,
+                    )
         else:
-            stats["auto_created"] += 1
-            if not dry_run:
-                ensure_country(conn, country, country_cache)
-                new_tid = conn.execute(
-                    "INSERT INTO core.teams(name, country_code, is_national) VALUES (%s, %s, %s) RETURNING id",
-                    (canonical_name, country, bool(is_nat) if is_nat is not None else False),
-                ).fetchone()[0]
-                conn.execute(
-                    """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
-                       VALUES ('team', 'opta', %s, %s, true) ON CONFLICT DO NOTHING""",
-                    (opta_tid, new_tid),
-                )
-                linked[opta_tid] = new_tid
-                used_vega_ids.add(new_tid)
-                vega_teams[new_tid] = {
-                    "name": canonical_name, "country": country,
-                    "is_national": bool(is_nat) if is_nat is not None else False,
-                    "all_names": {canonical_name},
-                }
+            if cup_only and not is_top10_youth and not womens_only:
+                stats["ignored"] += 1
+                if not dry_run:
+                    ctx = f"comps={','.join(sorted(comps))}; country={country or '?'}"
+                    _record_ignored(
+                        conn, "team", "opta", opta_tid, canonical_name, [],
+                        "DOMESTIC_CUP_LOWER_DIV_IGNORED", context=ctx,
+                    )
+            else:
+                stats["auto_created"] += 1
+                if not dry_run:
+                    ensure_country(conn, country, country_cache)
+                    new_tid = conn.execute(
+                        "INSERT INTO core.teams(name, country_code, is_national) VALUES (%s, %s, %s) RETURNING id",
+                        (canonical_name, country, bool(is_nat) if is_nat is not None else False),
+                    ).fetchone()[0]
+                    conn.execute(
+                        """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+                           VALUES ('team', 'opta', %s, %s, true) ON CONFLICT DO NOTHING""",
+                        (opta_tid, new_tid),
+                    )
+                    linked[opta_tid] = new_tid
+                    used_vega_ids.add(new_tid)
+                    vega_teams[new_tid] = {
+                        "name": canonical_name, "country": country,
+                        "is_national": bool(is_nat) if is_nat is not None else False,
+                        "all_names": {canonical_name},
+                    }
 
     return linked, stats
 

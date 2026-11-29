@@ -1271,6 +1271,51 @@ class PannaDataNativeE2ETest(unittest.TestCase):
                 )
                 self.assertNotIn("opta_t_d7_amateur", lmap)
                 self.assertEqual(tstats["auto_created"], 0)
+
+                # --- PN-35: Future sync automatic rules inside reconcile_teams ---
+                # 1) Brand-new D7 village club appearing ONLY in FA_Cup -> auto-ignored, NOT created in core.teams
+                # 2) Brand-new D7 reserve team (Little Village Reserves) -> parent NOT D1-D3 -> auto-ignored
+                # 3) Brand-new Top-10 Euro D1-D3 youth club (Arsenal U21) in FA_Cup -> auto-created (never merged into Arsenal)
+                # 4) Future WSL club (Arsenal in WSL) -> never merged into men's Arsenal, auto-created distinct club
+                # 5) Future ambiguous D6 club in Coupe_de_France with 2 non-D3 candidates -> auto-ignored
+                d6_a = self.db.execute("INSERT INTO core.teams(name, country_code) VALUES ('US Village', 'FRA') RETURNING id").fetchone()[0]
+                d6_b = self.db.execute("INSERT INTO core.teams(name, country_code) VALUES ('US Village FC', 'FRA') RETURNING id").fetchone()[0]
+                future_fixtures = [
+                    {"competition": "FA_Cup", "match_date": date(2026, 1, 10), "home_score": 0, "away_score": 4,
+                     "home_team_id": "opta_t_future_d7", "away_team_id": "opta_t_ars",
+                     "home_team": "Little Village Rovers", "away_team": "Arsenal"},
+                    {"competition": "FA_Cup", "match_date": date(2026, 1, 10), "home_score": 0, "away_score": 5,
+                     "home_team_id": "opta_t_future_d7_res", "away_team_id": "opta_t_ars",
+                     "home_team": "Little Village Reserves", "away_team": "Arsenal"},
+                    {"competition": "FA_Cup", "match_date": date(2026, 1, 11), "home_score": 2, "away_score": 1,
+                     "home_team_id": "opta_t_future_ars_u21", "away_team_id": "opta_t_che",
+                     "home_team": "Arsenal U21", "away_team": "Chelsea"},
+                    {"competition": "Coupe_de_France", "match_date": date(2026, 1, 12), "home_score": 0, "away_score": 5,
+                     "home_team_id": "opta_t_future_d6_ambig", "away_team_id": "opta_t_psg",
+                     "home_team": "US Village", "away_team": "Paris Saint-Germain"},
+                    {"competition": "WSL", "match_date": date(2026, 1, 13), "home_score": 3, "away_score": 0,
+                     "home_team_id": "opta_t_future_ars_wsl", "away_team_id": "opta_t_che",
+                     "home_team": "Arsenal", "away_team": "Chelsea"},
+                ]
+                lmap2, tstats2 = reconcile_teams(self.db, future_fixtures, {"ENG", "FRA", "SVN", "NED"})
+                # D7 village club, D7 reserve club & ambiguous D6 club must be ignored (not created, not pending)
+                self.assertNotIn("opta_t_future_d7", lmap2)
+                self.assertNotIn("opta_t_future_d7_res", lmap2)
+                self.assertNotIn("opta_t_future_d6_ambig", lmap2)
+                for ignored_pk in ("opta_t_future_d7", "opta_t_future_d7_res", "opta_t_future_d6_ambig"):
+                    st = self.db.execute(
+                        "SELECT status FROM ops.identity_review WHERE entity_type='team' AND provider='opta' AND provider_key=%s",
+                        (ignored_pk,),
+                    ).fetchone()
+                    self.assertEqual(st, ("ignored",), ignored_pk)
+                # Arsenal U21 & Arsenal WSL must both be auto-created as distinct clubs != men's Arsenal
+                self.assertIn("opta_t_future_ars_u21", lmap2)
+                self.assertNotEqual(lmap2["opta_t_future_ars_u21"], seed["t_ars"])
+                self.assertIn("opta_t_future_ars_wsl", lmap2)
+                self.assertNotEqual(lmap2["opta_t_future_ars_wsl"], seed["t_ars"])
+                self.assertNotEqual(lmap2["opta_t_future_ars_wsl"], lmap2["opta_t_future_ars_u21"])
+                self.assertGreaterEqual(d6_a, 1)
+                self.assertGreaterEqual(d6_b, 1)
             finally:
                 self.db.execute("RESET ROLE")
 
