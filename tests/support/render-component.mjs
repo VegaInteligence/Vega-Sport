@@ -28,7 +28,7 @@ export async function compile(file, stubs) {
   const mod = { exports: {} };
   vm.runInThisContext("(function(require,module,exports){" + code + "\n})", { filename })(
     (name) => {
-      if (name === "react") return React;
+      if (name === "react") return "react" in stubs ? stubs.react : React;
       if (!(name in stubs)) throw Error("Unexpected import " + name);
       return stubs[name];
     },

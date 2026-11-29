@@ -74,20 +74,45 @@ SUITES = {
 }
 
 
-def main(base):
+# Per-suite subsets of SUITES so each matrix runner only creates the databases it actually reads.
+API_KEYS = frozenset({"VEGA_V2_API_NODE_TEST_DSN", "VEGA_V2_ACCOUNT_TEST_DSN"})
+DEPLOY_KEYS = frozenset({"VEGA_V2_DEPLOY_FLOW_TEST_DSN"})
+PYTHON_KEYS = frozenset(SUITES) - API_KEYS - DEPLOY_KEYS
+
+
+def selected(suite="all"):
+    """The subset of SUITES needed by `suite` (`all`, `python`, `deploy`, `api`)."""
+    if suite == "all":
+        return dict(SUITES)
+    keys = {"api": API_KEYS, "deploy": DEPLOY_KEYS, "python": PYTHON_KEYS}.get(suite)
+    if keys is None:
+        raise SystemExit(f"unknown suite {suite!r}; expected all, python, deploy or api")
+    return {k: v for k, v in SUITES.items() if k in keys}
+
+
+def main(base, suite="all"):
     import psycopg
 
     target = urlparse(base)
     if target.hostname not in ("127.0.0.1", "localhost", "::1"):
         raise SystemExit("test databases are created on a local server only")
+    chosen = selected(suite)
     root = base.rstrip("/")
     with psycopg.connect(root + "/postgres", autocommit=True) as db:
-        for name in SUITES.values():
+        for name in chosen.values():
             db.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
             db.execute(f'CREATE DATABASE "{name}"')
-    for key, name in SUITES.items():
+    for key, name in chosen.items():
         print(f"{key}={root}/{name}")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    args = sys.argv[1:]
+    suite = "all"
+    if len(args) >= 2 and args[0] == "--suite":
+        suite, args = args[1], args[2:]
+    elif len(args) >= 3 and args[1] == "--suite":
+        suite, args = args[2], [args[0], *args[3:]]
+    if len(args) != 1:
+        raise SystemExit("usage: test_databases.py [--suite all|python|deploy|api] <postgres-base-url>")
+    main(args[0], suite)

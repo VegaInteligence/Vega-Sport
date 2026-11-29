@@ -48,18 +48,29 @@ class ZonesTest(unittest.TestCase):
 
     def test_a2_a_site_file_the_backend_imports_runs_the_backend_s_zones(self):
         backend = {"site", "python", "deploy", "api", "image", "package"}
-        for path in ("dashboard/frontend/src/services/match-tabs.js", "dashboard/shared/competition-scope.js",
-                     "dashboard/frontend/app/api/rapport/route.js", "dashboard/manifest/manifest.json",
-                     "dashboard/frontend/src/hooks/useSeason.js", "dashboard/package.json", "dashboard/bun.lock"):
+        for path in ("dashboard/frontend/src/services/format.js", "dashboard/frontend/src/services/wikidata-club.js",
+                     "dashboard/shared/competition-scope.js", "dashboard/frontend/app/api/rapport/route.js",
+                     "dashboard/manifest/manifest.json", "dashboard/package.json", "dashboard/bun.lock"):
             with self.subTest(path):
                 self.assertEqual(needed(path), backend)
 
+    def test_a3_pure_ui_services_and_hooks_run_only_the_site(self):
+        for path in ("dashboard/frontend/src/services/match-nav.js", "dashboard/frontend/src/services/home-upcoming.js",
+                     "dashboard/frontend/src/hooks/useSeason.js"):
+            with self.subTest(path):
+                self.assertEqual(needed(path), {"site"})
+
+    def test_a4_site_service_imported_by_embedded_python_test_runs_python(self):
+        # Codex P2 on PR #301: ServedHistoryTest in test_transfermarkt_history.py imports career-moves.js
+        # inside an embedded JS snippet; edits to career-moves.js must retain python suite coverage.
+        self.assertEqual(needed("dashboard/frontend/src/services/career-moves.js"), {"site", "python"})
+
     def test_b_the_read_api_runs_its_suites_the_python_ones_and_the_deploy_s(self):
-        self.assertEqual(needed("backend/api/src/routes/home.mjs"), {"site", "python", "deploy", "api", "image", "package"})
+        self.assertEqual(needed("backend/api/src/routes/home.mjs"), {"python", "deploy", "api", "package"})
 
     def test_c_the_api_s_own_tests_run_the_api_suites_only(self):
-        self.assertEqual(needed("backend/api/test/home-favourites.test.mjs"), {"site", "deploy", "api", "image", "package"})
-        self.assertEqual(needed("backend/account/test/schema.test.mjs") & {"python"}, set())
+        self.assertEqual(needed("backend/api/test/home-favourites.test.mjs"), {"api"})
+        self.assertEqual(needed("backend/account/test/schema.test.mjs"), {"api"})
 
     def test_c2_what_the_api_s_seed_imports_from_the_python_suites_runs_the_api_suites(self):
         seed = (ROOT / "backend/api/test/seed.py").read_text()
@@ -71,11 +82,13 @@ class ZonesTest(unittest.TestCase):
                 self.assertTrue({"python", "api"} <= needed(f"backend/tests/{name}.py"), needed(f"backend/tests/{name}.py"))
 
     def test_d_the_worker_runs_the_python_suites_not_the_api_s_nor_the_deploy_s(self):
-        self.assertEqual(needed("backend/vega/worker.py"), {"site", "python", "image"})
+        self.assertEqual(needed("backend/vega/worker.py"), {"python", "image"})
 
     def test_d2_a_backend_module_the_site_s_tests_import_runs_them(self):
         # Codex's review of #247: tests/cup-sources.test.mjs imports backend/sources/projections/open-cups.mjs.
-        self.assertIn("site", needed("backend/sources/projections/open-cups.mjs"))
+        for path in ("backend/sources/projections/open-cups.mjs", "backend/api/src/routes/nations.mjs", "backend/api/src/live.mjs"):
+            with self.subTest(path):
+                self.assertIn("site", needed(path))
 
     def test_e_the_sql_runs_every_suite(self):
         self.assertTrue({"python", "deploy", "api"} <= needed("backend/sql/180_matchdays.sql"))
@@ -172,7 +185,8 @@ class ZonesTest(unittest.TestCase):
                 # A method of test_deploy_flow, or a whole module elsewhere, is never split between two parts.
                 self.assertEqual(owner.setdefault(unit, name), name, unit)
         self.assertIn("test_deploy_flow.DeployFlowTest.test_GH157_x_runtask_refused_lost_unknown_missing_and_past_its_window", owner)
-        self.assertIn("test_account_deploy", owner)
+        self.assertTrue(any(u.startswith("test_account_deploy.") for u in owner), "test_account_deploy split by method")
+        self.assertTrue(any(u.startswith("test_panna_deploy.") for u in owner), "test_panna_deploy split by method")
 
     def test_i4_the_parts_are_balanced_by_measured_time_and_a_new_unit_weighs_the_median(self):
         self.assertEqual(python_suites.assign(["a", "b", "c", "d"], 2, {"a": 5, "b": 4, "c": 3, "d": 2}),
@@ -246,6 +260,30 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("run: python backend/ci/python_suites.py ${{ matrix.part }}", CI)
         self.assertEqual(set(json.loads(re.search(r'suites=(\[.*\])', changed_suites.outputs(set(changed_suites.ZONES))).group(1))),
                          set(changed_suites.SUITES))
+
+    def test_k_ci_yml_dead_triggers_conditional_setup_and_guards(self):
+        # #205: dead legacy branch pattern removed.
+        self.assertNotIn("claude/v2-", CI)
+        # Conditional heavy setup: pyarrow & pg_stat_statements only for python-*, npm ci skipped on deploy-*.
+        self.assertIn("backend/panna/requirements.txt", CI)
+        self.assertRegex(CI, r"startsWith\(matrix\.part,\s*'python-'\)")
+        self.assertIn("--suite", CI)
+        self.assertIn("test_statement_statistics", CI)
+        # #209: shellcheck and Lambda ZIP size budget.
+        self.assertIn("shellcheck", CI)
+        # #200: Docker Buildx GHA layer cache in image job.
+        self.assertIn("type=gha", CI)
+
+    def test_l_test_databases_supports_suite_filtering(self):
+        import test_databases
+        api_dbs = test_databases.selected("api")
+        deploy_dbs = test_databases.selected("deploy")
+        python_dbs = test_databases.selected("python")
+        all_dbs = test_databases.selected("all")
+        self.assertEqual(set(api_dbs), {"VEGA_V2_API_NODE_TEST_DSN", "VEGA_V2_ACCOUNT_TEST_DSN"})
+        self.assertEqual(set(deploy_dbs), {"VEGA_V2_DEPLOY_FLOW_TEST_DSN"})
+        self.assertEqual(set(api_dbs) | set(deploy_dbs) | set(python_dbs), set(all_dbs))
+        self.assertEqual(all_dbs, test_databases.SUITES)
 
 
 if __name__ == "__main__":

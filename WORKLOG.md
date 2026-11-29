@@ -1,5 +1,18 @@
 # WORKLOG — reprise des 24 critères ouverts de l’audit Vega-Sport (19–20 novembre 2026)
 
+## Refonte CI : pipeline plus rapide, routage fin et suppression du travail inutile — GH200, GH205, GH207, GH208, GH209 (29 novembre 2026, branche `ci/fast-clean-pipeline`)
+
+- **Objectif & périmètre** (Linear `VI-140`, `VI-145`, `VI-149` ; aucun recouvrement avec les PRs en cours `#286`, `#287`, `#290`, `#298`–`#300`) : accélérer les suites CI à la source, éliminer le déclencheur mort et le travail redondant, n'exécuter que les zones réellement impactées et restaurer la CI rouge sur `main`.
+- **Correctifs & optimisations** (`docs/calculs/09-audit-2026-11/FAILURE_MODES_OPTIMISATIONS.md`, `CI-a` à `CI-g`) :
+  - `tests/support/render-component.mjs` : respecte `stubs.react` avant de renvoyer le vrai `React` (répare `tests/preference-render-matches.test.mjs`, cassé sur `main` depuis le 29 nov.).
+  - `backend/api/test/seed.py` : modèle PostgreSQL pré-ensemencé (`vega_v2_template_apiseed_<clé>` hashant les migrations, les dates locale/UTC et les sources du seed) réutilisé sur les 58 fichiers de tests API (`test_F3` rouge avant, vert après).
+  - `backend/tests/deploy_fakes.py` : remplace `runpy.run_path` par un client POSIX C99 sur socket Unix (`cc -O2` avec repli bytecode) dialoguant avec un démon 1-processus isolé (`_serve`, `_BufStream`, watchdog PPID) — **2,7× plus rapide** sur `test_account_deploy` (245 s → 91 s) et `test_panna_deploy` (53 s → 20 s).
+  - `backend/tests/test_panna_s1.py` : modèle PostgreSQL cloné au niveau classe au lieu de ~30 `vega.migrate` (74 s → 59 s).
+  - `backend/ci/changed_suites.py`, `backend/ci/test_databases.py`, `backend/ci/durations.py`, `backend/ci/durations.json` : filtrage `--suite all|python|deploy|api`, partage par méthode sur `test_account_deploy` et `test_panna_deploy`, calcul dynamique des fichiers `dashboard/` importés par le backend (permettant à `src/services/` et `src/hooks/` purement UI de ne lancer que `site`), retrait du blanket `backend/` sur `site` et des tests API sur `deploy`/`package`.
+  - `.github/workflows/ci.yml` : suppression du déclencheur mort `claude/v2-*` (`#205`), `pyarrow` uniquement sur `python-*`, redémarrage `pg_stat_statements` uniquement sur la part contenant `test_statement_statistics`, retrait de `npm ci --prefix backend/api` sur `deploy-*`, cache Docker Buildx GHA (`#200`), `shellcheck -S error` sur `deploy.sh` / `secrets.sh` et budgets de taille ZIP Lambda (`#209`).
+- **Validation** (preuves : `docs/audits/2026-11-29/preuves/ci-overhaul/EVIDENCE.md`) : site **1 146/1 146** (9,4 s), build Next.js OK, API **439/439** (189,8 s), account **113/113** (1,9 s), Deploy complet **71/71** (870,4 s) + `test_deploy_state` **7/7** + `test_deploy_grants` **14/14**, `test_panna_s1` **23/23** (58,7 s), `test_template_base` **12/12**, `test_ci_zones` **26/26**, `test_statement_statistics` **15/15** ; GitHub Actions PR `#301` **14/14 checks verts en 5 min 12 s**.
+- **Prochaine action** : rebaser sur `main` (`#300`) et fusionner dès validation.
+
 ## Audit des 14 tickets Optimisation fermés — GH #297 / VI-180 (29 novembre 2026, branche `perf/optimisation-audit-fixes`)
 
 - [GitHub #297](https://github.com/VegaInteligence/Vega-Sport/issues/297) et [Linear VI-180](https://linear.app/vegainteligence/issue/VI-180). Audit complet des 14 issues `Optimisation` fermées : 9 correctement livrées (`#129`, `#139`, `#145`, `#149`, `#157`, `#158`, `#171`, `#194`, `#202`), 5 incomplètes ou présentant un écart corrigé ici (`docs/calculs/09-audit-2026-11/FAILURE_MODES_OPTIMISATIONS.md`, tests écrits et vus rouges avant correction) :

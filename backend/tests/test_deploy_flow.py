@@ -2075,5 +2075,52 @@ class DeployFlowTest(unittest.TestCase):
             self.assert_released(fallback)
 
 
+class DeployFakesDaemonTest(unittest.TestCase):
+    def test_paused_daemon_request_aborts_when_client_is_killed(self):
+        # Codex P2 on PR #301: when a paused client shim is SIGKILLed, the daemon must abort without
+        # logging "resumed" or executing aws(argv) and mutating shared FAKE_STATE.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            bin_dir = deploy_fakes.install(tmp / "bin")
+            state_path = tmp / "state.json"
+            log_path = tmp / "calls.log"
+            state = {
+                "account": ACCOUNT,
+                "region": "us-east-2",
+                "params": {},
+                "stacks": {},
+                "faults": {"pause": {"run": "killed-client", "call": ["ssm", "put-parameter"]}},
+            }
+            state_path.write_text(json.dumps(state))
+            env = {
+                **os.environ,
+                "FAKE_STATE": str(state_path),
+                "FAKE_LOG": str(log_path),
+                "FAKE_RUN": "killed-client",
+            }
+            proc = subprocess.Popen(
+                [str(bin_dir / "aws"), "ssm", "put-parameter", "--name", "/vega/v2/should-not-write", "--type", "String", "--value", "mutated"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if log_path.exists() and '"paused"' in log_path.read_text():
+                    break
+                time.sleep(0.02)
+            self.assertTrue(log_path.exists() and '"paused"' in log_path.read_text(), "client never reached pause_point")
+            proc.kill()
+            proc.wait(timeout=5)
+            proc.stdout.close()
+            proc.stderr.close()
+            # Give the daemon handler ample time to detect EOF and exit (or erroneously mutate state).
+            time.sleep(0.3)
+            after_state = json.loads(state_path.read_text())
+            entries = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
+            self.assertEqual(after_state["params"], {}, "killed paused client must not mutate FAKE_STATE")
+            self.assertEqual([e["tool"] for e in entries], ["paused"], f"expected only paused entry, got {entries}")
+
+
 if __name__ == "__main__":
     unittest.main()
