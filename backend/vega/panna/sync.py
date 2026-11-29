@@ -200,9 +200,14 @@ def run_sync(
             except Exception as exc:
                 errors += 1
                 err_code = type(exc).__name__.upper()[:60]
-                if not dry_run:
-                    _set_state(conn, asset, "error", error_code=err_code, error_detail=str(exc))
+                if not dry_run and not conn.closed:
+                    try:
+                        _set_state(conn, asset, "error", error_code=err_code, error_detail=str(exc))
+                    except Exception:
+                        pass
                 _log("asset_error", release=tag, asset=name, error_code=err_code, detail=str(exc)[:300])
+                if conn.closed:
+                    break
             finally:
                 if should_delete and local_path is not None:
                     local_path.unlink(missing_ok=True)
@@ -219,4 +224,8 @@ def run_sync(
         _log("sync_complete", **{k: v for k, v in summary.items() if k != "details"})
         return summary
     finally:
-        conn.execute("SELECT pg_advisory_unlock(hashtextextended('vega_v2_panna_sync', 0))")
+        if not conn.closed:
+            try:
+                conn.execute("SELECT pg_advisory_unlock(hashtextextended('vega_v2_panna_sync', 0))")
+            except Exception:
+                pass

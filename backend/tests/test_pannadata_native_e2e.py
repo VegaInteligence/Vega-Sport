@@ -370,6 +370,7 @@ def _build_fixture_catalog(root: Path) -> list[dict]:
         "possWonAtt3rd": [3.0, 1.0, 2.0, 2.0],
         "penAreaEntries": [6.0, 3.0, 5.0, 4.0],
         "bigChanceCreated": [2.0, 1.0, 1.0, 1.0],
+        "totalCrossNocorner": [3.0, 2.0, 4.0, 1.0],
         "yellowCard": [0.0, 1.0, 0.0, 0.0],
         "dob_raw": [None] * 4,
         "sub_position": [None] * 4,
