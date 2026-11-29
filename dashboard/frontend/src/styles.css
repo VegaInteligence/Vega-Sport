@@ -395,7 +395,7 @@ button:disabled {
 .page-presentation {
   position: relative;
 }
-.workspace[data-page-ready="false"]:not([data-server-home]) {
+.workspace[data-page-ready="false"]:not([data-server-home]):not([data-server-entity]) {
   opacity: 0;
   pointer-events: none;
 }

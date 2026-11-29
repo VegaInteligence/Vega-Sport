@@ -125,5 +125,10 @@ test("the key stays on the server", async () => {
     if (/api-edge-key\.js/.test(text)) importers.push(file.slice(site.length));
     if (/VEGA_API_EDGE_KEY/.test(text)) assert.equal(file.slice(site.length), "src/server/api-edge-key.js");
   }
-  assert.deepEqual(importers.sort(), ["src/server/home-bootstrap.js", "src/server/report-data.js"]);
+  assert.deepEqual(importers.sort(), [
+    "app/sitemap.js",
+    "src/server/entity-bootstrap.js",
+    "src/server/home-bootstrap.js",
+    "src/server/report-data.js",
+  ]);
 });

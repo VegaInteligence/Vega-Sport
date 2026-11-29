@@ -1,0 +1,341 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import nextConfig from "../dashboard/frontend/next.config.mjs";
+import { actorReadKey, actorReadParams } from "../dashboard/frontend/src/services/actor-reads.js";
+import { matchResourceKey } from "../dashboard/frontend/src/services/match-resources.js";
+import { compile } from "./support/render-component.mjs";
+
+const FRONTEND = path.resolve("dashboard/frontend");
+const read = (rel) => fs.readFileSync(path.join(FRONTEND, rel), "utf8");
+
+const MANIFEST = {
+  storage: "aws-relational",
+  publicationVersion: "77",
+  retrievedAt: "2026-11-29T12:00:00Z",
+  defaultSeason: "2026/2027",
+  capabilities: {
+    compactReads: { home: true, player: true, club: true, players: true, clubs: true },
+    versionedReads: { home: true, player: true, club: true, clubs: true },
+    actorSummary: true,
+    resolvedMedia: true,
+  },
+  competitions: [{ id: "l_3FJFUl", name: "Ligue 1", country: "FRA" }],
+  seasons: [{ id: "2026/2027", chunks: [] }],
+};
+
+test("LOT1C-1: prepareEntityBootstrap handles player/club/match, Vega-native IDs, cache keys, versioned reads, and fallbacks", async () => {
+  const { prepareEntityBootstrap, resolveEntityId } = await import(
+    "../dashboard/frontend/src/server/entity-bootstrap.js"
+  );
+
+  // Supports both PitchAPI 6-char IDs and Vega-native [ptm]_v\d{7} IDs
+  assert.equal(resolveEntityId("player", "p_2e0FPo"), "p_2e0FPo");
+  assert.equal(resolveEntityId("player", "p_v0000123"), "p_v0000123");
+  assert.equal(resolveEntityId("club", "t_0tnX1I"), "t_0tnX1I");
+  assert.equal(resolveEntityId("club", "t_v0000456"), "t_v0000456");
+  assert.equal(resolveEntityId("match", "m_8kQ2pL"), "m_8kQ2pL");
+  assert.equal(resolveEntityId("match", "m_v0000789"), "m_v0000789");
+  assert.equal(resolveEntityId("player", "t_0tnX1I"), null);
+  assert.equal(resolveEntityId("club", "bad"), null);
+
+  // Zero fetches when id is absent, invalid, or ?v= is explicit
+  let zeroCalls = 0;
+  const countFetch = async () => {
+    zeroCalls += 1;
+    return MANIFEST;
+  };
+  assert.equal(await prepareEntityBootstrap("player", new URLSearchParams(), countFetch), null);
+  assert.equal(await prepareEntityBootstrap("player", new URLSearchParams("id=bad"), countFetch), null);
+  assert.equal(await prepareEntityBootstrap("player", new URLSearchParams("id=p_2e0FPo&v=old"), countFetch), null);
+  assert.equal(zeroCalls, 0, "must perform 0 API calls when id missing/invalid or ?v= set");
+
+  // Player bootstrap: exact actorReadKey, omits generation= on HTTP when versioned, sets entityReady + seo
+  const playerCalls = [];
+  const playerFetch = async (url) => {
+    playerCalls.push(url);
+    if (url.startsWith("/api/dashboard/manifest")) return MANIFEST;
+    if (url.startsWith("/api/read/player?")) {
+      return {
+        meta: { generation: "75", actor: { kind: "player", id: "p_v0000123" }, complete: true },
+        media: { "asset-1": "https://cdn.test/p.png" },
+        data: {
+          competitions: [{ id: "l_3FJFUl", name: "Ligue 1", country: "FRA" }],
+          matches: [
+            {
+              id: "m_111111",
+              date: "2026-10-12",
+              status: "finished",
+              leagueId: "l_3FJFUl",
+              league: "Ligue 1",
+              home: { id: "t_0tnX1I", name: "Paris SG", score: 2 },
+              away: { id: "t_222222", name: "Lyon", score: 0 },
+            },
+          ],
+          appearances: [
+            {
+              id: "m_111111:p_v0000123",
+              playerId: "p_v0000123",
+              name: "Kylian Test",
+              matchId: "m_111111",
+              teamId: "t_0tnX1I",
+              team: "Paris SG",
+              leagueId: "l_3FJFUl",
+              league: "Ligue 1",
+              minutes: 90,
+              goals: 2,
+              assists: 1,
+              xg: 1.4,
+              xa: 0.5,
+              grade: 86,
+              gradeZ: 2.1,
+              position: "ATT",
+            },
+          ],
+        },
+      };
+    }
+    if (url.startsWith("/api/players/p_v0000123")) {
+      return { data: { name: "Kylian Test", image_url: "https://cdn.test/p.png", country_code: "FRA" } };
+    }
+    if (url.startsWith("/api/rankings/power/player")) {
+      return { player: { score: 86.2, rank: 2, position: "Attaquant" } };
+    }
+    return null;
+  };
+  const pBoot = await prepareEntityBootstrap("player", new URLSearchParams("id=p_v0000123"), playerFetch, 1700000000000);
+  assert.ok(pBoot && pBoot.entityReady, "player bootstrap must succeed");
+  assert.equal(pBoot.entityReady.kind, "player");
+  assert.equal(pBoot.entityReady.id, "p_v0000123");
+  assert.equal(pBoot.entityReady.seo.name, "Kylian Test");
+  assert.equal(pBoot.entityReady.seo.goals, 2);
+  assert.equal(pBoot.state.page, "/joueurs");
+  assert.equal(pBoot.state.season, "2026/2027");
+  const expectedPlayerKey = actorReadKey(
+    "player",
+    actorReadParams(MANIFEST, "player", { id: "p_v0000123", season: "2026/2027", leagues: "all", include: "" }),
+  );
+  assert.ok(pBoot.resources[expectedPlayerKey], `must seed exact FootballContext key: ${expectedPlayerKey}`);
+  assert.equal(pBoot.resources[expectedPlayerKey].meta.actorScope, "all");
+  const readUrl = playerCalls.find((u) => u.startsWith("/api/read/player?"));
+  assert.ok(readUrl && !readUrl.includes("generation="), `versioned player read must omit generation=: ${readUrl}`);
+
+  // Club bootstrap: exact actorReadKey + seo summary
+  const clubFetch = async (url) => {
+    if (url.startsWith("/api/dashboard/manifest")) return MANIFEST;
+    if (url.startsWith("/api/read/club?")) {
+      return {
+        meta: { generation: "77", actor: { kind: "club", id: "t_0tnX1I" }, complete: true },
+        data: {
+          competitions: [{ id: "l_3FJFUl", name: "Ligue 1", country: "FRA" }],
+          teams: [{ id: "t_0tnX1I", name: "Paris Saint-Germain", country: "FRA", imageUrl: "https://cdn.test/psg.png" }],
+          matches: [
+            {
+              id: "m_111111",
+              date: "2026-10-12",
+              status: "finished",
+              leagueId: "l_3FJFUl",
+              league: "Ligue 1",
+              home: { id: "t_0tnX1I", name: "Paris Saint-Germain", score: 3, xg: 2.4 },
+              away: { id: "t_222222", name: "Lyon", score: 1, xg: 0.9 },
+            },
+          ],
+          fixtures: [],
+          appearances: [],
+        },
+      };
+    }
+    if (url.startsWith("/api/rankings/power?")) {
+      return { rows: [{ teamId: "t_0tnX1I", elo: 1942, rank: 2 }] };
+    }
+    return null;
+  };
+  const cBoot = await prepareEntityBootstrap("club", new URLSearchParams("id=t_0tnX1I"), clubFetch, 1700000000000);
+  assert.equal(cBoot?.entityReady?.kind, "club");
+  assert.equal(cBoot.entityReady.seo.name, "Paris Saint-Germain");
+  assert.equal(cBoot.entityReady.seo.wins, 1);
+  assert.equal(cBoot.entityReady.seo.power, 1942);
+  const expectedClubKey = actorReadKey(
+    "club",
+    actorReadParams(MANIFEST, "club", { id: "t_0tnX1I", season: "2026/2027", leagues: "all", include: "" }),
+  );
+  assert.ok(cBoot.resources[expectedClubKey], `must seed exact club actorReadKey: ${expectedClubKey}`);
+
+  // Match bootstrap: exact matchResourceKey("summary", id)
+  const matchFetch = async (url) => {
+    if (url.startsWith("/api/dashboard/manifest")) return MANIFEST;
+    if (url.startsWith("/api/matches/m_8kQ2pL/summary")) {
+      return {
+        data: {
+          match: {
+            id: "m_8kQ2pL",
+            date: "2026-10-15",
+            status: "finished",
+            league: "Ligue des Champions",
+            round: "Quart de finale",
+            stadium: "Parc des Princes",
+            home: { id: "t_0tnX1I", name: "Paris SG", score: 3, xg: 2.41 },
+            away: { id: "t_2ihyjC", name: "Liverpool", score: 1, xg: 1.12 },
+          },
+        },
+      };
+    }
+    return null;
+  };
+  const mBoot = await prepareEntityBootstrap("match", new URLSearchParams("id=m_8kQ2pL"), matchFetch, 1700000000000);
+  assert.equal(mBoot?.entityReady?.kind, "match");
+  assert.equal(mBoot.entityReady.seo.homeName, "Paris SG");
+  assert.equal(mBoot.entityReady.seo.awayName, "Liverpool");
+  const expectedMatchKey = matchResourceKey(MANIFEST, "summary", "m_8kQ2pL");
+  assert.equal(mBoot.resources[expectedMatchKey]?.id, "m_8kQ2pL");
+
+  // Graceful null fallback when API fails
+  const failingFetch = async () => {
+    throw new Error("timeout");
+  };
+  assert.equal(await prepareEntityBootstrap("match", new URLSearchParams("id=m_8kQ2pL"), failingFetch), null);
+});
+
+test("LOT1C-2: entityMetadata, entityJsonLd, websiteJsonLd and safeJsonLd produce clean SEO & XSS-safe JSON-LD", async () => {
+  const { entityMetadata, entityJsonLd, websiteJsonLd, safeJsonLd } = await import(
+    "../dashboard/frontend/src/server/seo.js"
+  );
+
+  // Directory fallback without id
+  const dirMeta = entityMetadata("player", null, null);
+  assert.equal(dirMeta.title, "Joueurs");
+  assert.equal(dirMeta.alternates.canonical, "/joueurs");
+
+  // Player metadata with canonical stripped of ?season=&tab= and 1200x630 /api/og
+  const pMeta = entityMetadata("player", "p_2e0FPo", {
+    kind: "player",
+    id: "p_2e0FPo",
+    season: "2026/2027",
+    seo: { name: "Kylian Mbappé", club: "Real Madrid", position: "Attaquant", grade: 84, matches: 31, goals: 24, assists: 7 },
+  });
+  assert.match(pMeta.title, /Kylian Mbappé/);
+  assert.equal(pMeta.alternates.canonical, "/joueurs?id=p_2e0FPo");
+  assert.equal(pMeta.openGraph.images[0].width, 1200);
+  assert.equal(pMeta.openGraph.images[0].height, 630);
+  assert.match(pMeta.openGraph.images[0].url, /^\/api\/og\?kind=player&id=p_2e0FPo/);
+  assert.equal(pMeta.twitter.card, "summary_large_image");
+
+  // JSON-LD Person / SportsTeam / SportsEvent / WebSite + safe escaping
+  const person = entityJsonLd("player", "p_2e0FPo", {
+    kind: "player",
+    id: "p_2e0FPo",
+    seo: { name: "Kylian </script> Mbappé", club: "Real Madrid", position: "Attaquant" },
+  });
+  assert.equal(person["@type"], "Person");
+  assert.equal(person.memberOf["@type"], "SportsTeam");
+  assert.doesNotMatch(safeJsonLd(person), /<\/script>/);
+  assert.match(safeJsonLd(person), /\\u003c\/script>/);
+
+  const team = entityJsonLd("club", "t_0tnX1I", { kind: "club", id: "t_0tnX1I", seo: { name: "Paris SG", league: "Ligue 1" } });
+  assert.equal(team["@type"], "SportsTeam");
+  const event = entityJsonLd("match", "m_8kQ2pL", {
+    kind: "match",
+    id: "m_8kQ2pL",
+    seo: { homeName: "Paris SG", awayName: "Liverpool", date: "2026-10-15", stadium: "Parc des Princes" },
+  });
+  assert.equal(event["@type"], "SportsEvent");
+  assert.equal(websiteJsonLd()["@type"], "WebSite");
+});
+
+test("LOT1C-3: robots.js and sitemap.js cover public routes, block private/API paths, and append dynamic entities", async () => {
+  const robots = (await import("../dashboard/frontend/app/robots.js")).default;
+  const { buildSitemapEntries } = await import("../dashboard/frontend/src/server/seo.js");
+  assert.equal(fs.existsSync(path.join(FRONTEND, "app/sitemap.js")), true, "app/sitemap.js must exist");
+
+  const r = robots();
+  assert.equal(r.sitemap, "https://vegasport.vercel.app/sitemap.xml");
+  const disallow = Array.isArray(r.rules) ? r.rules[0].disallow : r.rules.disallow;
+  for (const blocked of ["/api/", "/compte", "/connexion", "/rapport", "/data/"]) {
+    assert.ok(disallow.includes(blocked), `robots must disallow ${blocked}`);
+  }
+
+  const entries = buildSitemapEntries({
+    clubs: [{ id: "t_0tnX1I" }],
+    players: [{ id: "p_2e0FPo" }],
+    now: new Date("2026-11-29T12:00:00Z"),
+  });
+  const urls = entries.map((e) => e.url);
+  assert.ok(urls.includes("https://vegasport.vercel.app/"), "sitemap must include home");
+  assert.ok(urls.includes("https://vegasport.vercel.app/joueurs"), "sitemap must include /joueurs");
+  assert.ok(urls.includes("https://vegasport.vercel.app/clubs?id=t_0tnX1I"), "sitemap must include dynamic clubs");
+  assert.ok(urls.includes("https://vegasport.vercel.app/joueurs?id=p_2e0FPo"), "sitemap must include dynamic players");
+  assert.ok(!urls.some((u) => u.includes("/calendrier") || u.includes("/rapport")), "sitemap must exclude /calendrier and /rapport");
+});
+
+test("LOT1C-4: og-cards renders 1200x630 landscape cards for player/club/match and next.config traces fonts for /api/og", async () => {
+  assert.equal(fs.existsSync(path.join(FRONTEND, "app/api/og/route.jsx")), true, "app/api/og/route.jsx must exist");
+  assert.deepEqual(
+    nextConfig.outputFileTracingIncludes?.["/api/og"],
+    ["./src/server/fonts/**"],
+    "next.config.mjs must trace Inter fonts for /api/og",
+  );
+  const brandMark = await import("../dashboard/frontend/src/brand-mark.js");
+  const ogMod = await compile("server/og-cards.jsx", { "../brand-mark.js": brandMark });
+  assert.equal(ogMod.WIDTH, 1200);
+  assert.equal(ogMod.HEIGHT, 630);
+  for (const kind of ["player", "club", "match"]) {
+    const el = ogMod.ogCard(
+      kind,
+      {
+        id: kind === "player" ? "p_2e0FPo" : kind === "club" ? "t_0tnX1I" : "m_8kQ2pL",
+        season: "2026/2027",
+        seo: {
+          name: "Test Entity",
+          club: "Test Club",
+          position: "Milieu",
+          league: "Ligue 1",
+          grade: 82,
+          matches: 20,
+          goals: 8,
+          assists: 6,
+          wins: 14,
+          draws: 4,
+          losses: 2,
+          points: 46,
+          power: 1910,
+          powerRank: 4,
+          homeName: "Paris SG",
+          awayName: "Liverpool",
+          homeScore: 3,
+          awayScore: 1,
+          homeXg: 2.4,
+          awayXg: 1.1,
+          status: "finished",
+        },
+      },
+      {},
+    );
+    assert.ok(el && (el.type === "div" || typeof el.type === "function"), `ogCard(${kind}) must return a valid React element`);
+    const root = typeof el.type === "function" ? el.type(el.props) : el;
+    assert.equal(root.type, "div");
+    assert.equal(root.props.style.width, 1200);
+    assert.equal(root.props.style.height, 630);
+  }
+});
+
+test("LOT1C-5: Providers, FootballContext, PageWorkspace and styles.css enable zero-skeleton SSR entity paint", () => {
+  const providers = read("app/providers.jsx");
+  assert.match(providers, /scoped\s*=\s*false/, "Providers must support scoped bootstrap for entity pages");
+  assert.match(providers, /\/joueurs/, "Providers must defer /joueurs wrapping to app/joueurs/page.jsx");
+  assert.match(providers, /\/clubs/, "Providers must defer /clubs wrapping to app/clubs/page.jsx");
+  assert.match(providers, /\/matchs/, "Providers must defer /matchs wrapping to app/matchs/page.jsx");
+
+  const ctx = read("src/hooks/FootballContext.jsx");
+  assert.match(ctx, /initialState\.page/, "FootballContext serverPageSeasons must seed initialState.page");
+
+  const ws = read("src/components/PageWorkspace.jsx");
+  assert.match(ws, /data-server-entity/, "PageWorkspace must set data-server-entity when bootstrap.entityReady is active");
+
+  const styles = read("src/styles.css");
+  assert.match(
+    styles,
+    /\.workspace\[data-page-ready="false"\]:not\(\[data-server-home\]\):not\(\[data-server-entity\]\)/,
+    "styles.css must allow data-server-entity to paint at byte 0",
+  );
+});

@@ -20,6 +20,13 @@ export default function PageWorkspace({ className = "", loader, children }) {
   const serverHome = Boolean(
     bootstrap?.homeReady && className.includes("home-page"),
   );
+  const serverEntity = Boolean(
+    bootstrap?.entityReady &&
+      (typeof window === "undefined" ||
+        new URLSearchParams(window.location.search).get("id") ===
+          bootstrap.entityReady.id),
+  );
+  const serverVisible = serverHome || serverEntity;
   useLayoutEffect(
     () => prepareInitialPage(main.current, () => setReady(true)),
     [],
@@ -49,7 +56,8 @@ export default function PageWorkspace({ className = "", loader, children }) {
   }, [ready]);
   return (
     <div className="page-presentation">
-      {(!ready || serverHome) &&
+      {!serverEntity &&
+        (!ready || serverHome) &&
         (loader && !serverHome ? (
           <div className="workspace page-skeleton-overlay">{loader}</div>
         ) : (
@@ -69,9 +77,10 @@ export default function PageWorkspace({ className = "", loader, children }) {
         tabIndex="-1"
         data-page-ready={ready}
         data-server-home={serverHome || undefined}
+        data-server-entity={serverEntity || undefined}
         aria-busy={!ready}
-        aria-hidden={(!ready && !serverHome) || undefined}
-        inert={!ready && !serverHome}
+        aria-hidden={(!ready && !serverVisible) || undefined}
+        inert={!ready && !serverVisible}
       >
         {children}
       </main>

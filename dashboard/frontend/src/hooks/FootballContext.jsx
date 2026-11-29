@@ -145,8 +145,11 @@ export function FootballProvider({ children, loadData = true, initialState }) {
     preferenceStore, initialState?.preferences || EMPTY_PREFERENCES,
   );
   const serverPageSeasons = useMemo(
-    () => initialState?.season ? { "/": initialState.season } : EMPTY_PAGE_SEASONS,
-    [initialState?.season],
+    () =>
+      initialState?.season
+        ? { [initialState.page || "/"]: initialState.season }
+        : EMPTY_PAGE_SEASONS,
+    [initialState?.page, initialState?.season],
   );
   const [pageSeasons, setPageSeasons, pageSeasonsLoaded] = useBrowserState(
     pageSeasonStore, serverPageSeasons,

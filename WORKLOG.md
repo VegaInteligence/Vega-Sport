@@ -1,5 +1,17 @@
 # WORKLOG — reprise des 24 critères ouverts de l’audit Vega-Sport (19–20 novembre 2026)
 
+## Lot 1C — SSR des fiches (`#128`) & SEO / Open Graph 1200×630 (`#130`) — GH #128 / VI-68, GH #130 / VI-70 (29 novembre 2026, branche `feat/lot1c-ssr-seo`)
+
+- **Objectif & validation maquette** ([GitHub #128](https://github.com/VegaInteligence/Vega-Sport/issues/128) / [VI-68](https://linear.app/vegainteligence/issue/VI-68), [GitHub #130](https://github.com/VegaInteligence/Vega-Sport/issues/130) / [VI-70](https://linear.app/vegainteligence/issue/VI-70)) : maquette interactive `lot1c-ssr-seo-mockup.html` validée explicitement par l'utilisateur (« je valide continue le taff ») avant implémentation.
+- **SSR 1re donnée (`#128`)** :
+  - `dashboard/frontend/src/server/entity-bootstrap.js` : bootstrap serveur **1-RTT en parallèle** (`Promise.all` lançant manifeste + lecture compacte versionnée optimiste + profil/Power Ranking dès `T=0`, budget `2,5 s`, Next Data Cache `revalidate: 15`/`60`/`300`, support IDs PitchAPI et natifs Vega `[ptm]_v\d{7}`, 0 requête sur annuaires sans `?id=`, repli `null` propre sur timeout/404).
+  - `app/{joueurs,clubs,matchs}/page.jsx` (`React.cache` partagé entre `generateMetadata` et le composant page), `app/providers.jsx` (`scoped`), `FootballContext.jsx` (`serverPageSeasons` par route), `PageWorkspace.jsx` (`data-server-entity`) et `styles.css` (peinture immédiate octet 0 sans overlay squelette, `CLS = 0`).
+- **SEO complet & Open Graph paysage (`#130`)** :
+  - `src/server/seo.js`, `app/robots.js`, `app/sitemap.js` (`revalidate: 3600`, **412 URLs** dynamiques : annuaires/légales + 200 clubs + 200 joueurs, hors `/calendrier` et `/rapport`), `alternates.canonical` sur toutes les sections + fiches réduites à `?id=…`, JSON-LD échappé XSS (`Person`, `SportsTeam`, `SportsEvent`, `WebSite`).
+  - `src/server/og-cards.jsx` + `app/api/og/route.jsx` + tracing polices `next.config.mjs` : cartes dédiées **`1200×630` paysage** (`s-maxage=3600, stale-while-revalidate=86400`), évitant le rognage du format portrait `1080×1350` de `/api/rapport/image`.
+- **Validation** (preuves : `docs/audits/2026-11-29/preuves/lot1c-ssr-seo/EVIDENCE.md`) : `tests/lot1c-ssr-seo.test.mjs` **5/5** (rouges avant → verts après), suite site **1 162/1 162**, build Next.js OK (3,0 s), E2E live contre CloudFront prod (TTFB chaud **30–35 ms**, `/sitemap.xml` 412 URLs, 3 PNG `/api/og` `1200×630` inspectés visuellement, Playwright Chromium bureau + mobile **6/6** avec 0 erreur console/hydratation et 0 débordement).
+- **Prochaine action** : pousser `feat/lot1c-ssr-seo`, ouvrir la PR fermant `#128` et `#130`, passer CI + Codex, fusionner, nettoyer, vérifier Vercel prod, puis enchaîner sur la Vague 2 (Worker & BDD).
+
 ## Vitesse perçue globale du site (Option A — Lots 1A & 1B) — GH #304 / VI-181, #127, #131–#136, #153, #154, #179 (29 novembre 2026, branche `perf/site-speed-max`)
 
 - **Objectif & coordination** ([GitHub #304](https://github.com/VegaInteligence/Vega-Sport/issues/304), [Linear VI-181](https://linear.app/vegainteligence/issue/VI-181), audit des 52 tickets `Optimisation` préalable + Vague 0 fermant `#197`, `#206`, `#147`, `#166`, `#201`) : pousser au maximum chaque levier de vitesse perçue (BDD, Read API, cache edge/SSR, splitting JS/CSS, préchargements, RUM) en une PR cohérente **sans aucun changement visuel/layout** (Lot 1C `#128` SSR fiches différé pour validation visuelle dédiée).
