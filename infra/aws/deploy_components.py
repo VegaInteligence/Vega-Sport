@@ -227,6 +227,10 @@ def decide(args):
         "alerts": args.deployed_alerts or args.deployed_all,
     }
     for comp, base in bases.items():
+        if base == "dirty":
+            needed.add(comp)
+            reasons.setdefault(comp, f"previous {comp} deploy did not finish")
+            continue
         diff = all_diff if base == args.deployed_all else git_changed(args.git_dir, base, args.target)
         if diff is None:
             return "all", f"git history unavailable for {comp} baseline"

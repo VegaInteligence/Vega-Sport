@@ -799,7 +799,7 @@ if [ "$COMPONENTS" = worker ]; then
     *) echo "deploy: worker only: the images' migration files could not be read (above). Check repository access and the pinned images. A full Deploy refreshes expired pins" >&2; exit 1 ;;
   esac
   echo "== W3. Update worker ($COUNT tasks) and backfill ($BACKFILL tasks) to image $IMAGE"
-  hold_state
+  set_state deployed.worker=dirty
   if ! previous_template ImageTag="$IMAGE"; then
     echo "deploy: worker only: the update of vega-v2-worker did not complete (${AWS_CODE:-its waiter}): its outcome is CloudFormation's (the stack may hold the candidate already); nothing else is changed and the run ends without done. The next Deploy awaits any operation on the stack before it changes anything; a worker-only Deploy of this commit then finds the update made, or makes it once" >&2
     exit 1
@@ -1046,7 +1046,7 @@ aws s3 cp "$zip" "s3://$RELEASES/$key" >/dev/null
 # us-east-1 only. Its mode is kept unless WAF_MODE names one; the site's server key
 # (/vega/v2/edge-key) takes the site's own reads out of the counts.
 echo "== 7b. Web ACL of the distribution (us-east-1, mode ${WAF_MODE:-kept})"
-hold_state
+if [ "$COMPONENTS" = api ]; then set_state deployed.api=dirty; else hold_state; fi
 edge=$(aws ssm get-parameter --name /vega/v2/edge-key --with-decryption --query Parameter.Value --output text)
 [ -n "${GITHUB_ACTIONS:-}" ] && echo "::add-mask::$edge"
 waf_mode=(); [ -n "${WAF_MODE:-}" ] && waf_mode=(Mode="$WAF_MODE")
@@ -1080,6 +1080,7 @@ if [ "$COMPONENTS" = all ] && [ "${IMPORT_ARCHIVES:-false}" = true ] && [ -n "$A
   run_task vega-v2-archives
 fi
 if [ "$COMPONENTS" = all ] || [ "$COMPONENTS" = alerts ]; then
+if [ "$COMPONENTS" = alerts ]; then set_state deployed.alerts=dirty; fi
 # --- Alerts (alerts.yaml here, alerts-edge.yaml in us-east-1; README, Alerts) ---
 # After the read API stack: the edge stack names its distribution. The addresses are never
 # in the repository: SSM /vega/v2/alert-email, set once by the account owner, one address

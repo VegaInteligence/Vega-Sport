@@ -1972,13 +1972,28 @@ class DeployFlowTest(unittest.TestCase):
             state = noop.state
         with self.subTest("api-only commit selects api"):
             self.repo.write("backend/api/src/routes/system.mjs", (self.repo.path / "backend/api/src/routes/system.mjs").read_text() + "\n// auto api\n")
-            self.repo.commit("auto api edit")
+            commit_a = self.repo.commit("auto api edit")
             api_run = self.deploy(state, {"DEPLOY_COMPONENTS": "auto"})
             self.assert_done(api_run)
             self.assertIn("deploy: auto: selected api", api_run.out)
             self.assert_only_the_api(api_run)
             self.assert_released(api_run)
             state = api_run.state
+        with self.subTest("failed partial deploy reverted to prior commit is reconciled by auto (Codex P2 on PR #300)"):
+            self.repo.write("backend/api/src/routes/system.mjs", (self.repo.path / "backend/api/src/routes/system.mjs").read_text() + "\n// broken api B\n")
+            self.repo.commit("broken api B")
+            failed_b = self.deploy(state, {"DEPLOY_COMPONENTS": "api", "FAKE_NODE_FAIL": "infra/aws/verify-deploy.mjs"})
+            self.assertNotEqual(failed_b.code, 0, failed_b.log)
+            self.assert_released(failed_b)
+            # Revert to commit A (same commit as before B): auto must NOT skip; it must redeploy api to restore A.
+            self.repo.checkout(commit_a)
+            reconciled = self.deploy(failed_b.state, {"DEPLOY_COMPONENTS": "auto"})
+            self.assert_done(reconciled)
+            self.assertIn("deploy: auto: selected api", reconciled.out)
+            self.assert_only_the_api(reconciled)
+            self.assertEqual(reconciled.deploy_state()["deployed"]["api"], commit_a)
+            self.assert_released(reconciled)
+            state = reconciled.state
         with self.subTest("alerts-only commit selects alerts"):
             self.repo.write("infra/aws/alerts.yaml", (self.repo.path / "infra/aws/alerts.yaml").read_text() + "\n# auto alerts\n")
             self.repo.commit("auto alerts edit")
