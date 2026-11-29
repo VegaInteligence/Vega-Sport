@@ -43,7 +43,10 @@ ENRICHMENT_COLUMNS = {"home_score_ht", "away_score_ht", "revision", "updated_at"
 ADDED_DEPENDENCIES = {"core.archive_match_attestations", "ops.archive_removals", "core.worldcup_matches", "core.footballdata_matches",
                       "agg.player_grade_exclusions", "core.team_side_corrections", "core.international_goals",
                       "agg.match_probable_lineups", "agg.match_probable_lineup_players", "agg.match_grade_arrivals",
-                      "core.match_score_selections"}
+                      "core.match_score_selections", "ops.family_provenance", "core.match_actions",
+                      "core.opta_player_match_extra", "core.opta_player_xmetrics", "core.opta_shot_aggregates",
+                      "core.opta_lineup_details", "core.fbref_player_match_stats", "core.fbref_shots",
+                      "core.understat_match_stats", "core.understat_player_match_stats", "core.understat_shots"}
 # The Fjelstul World Cup Database's own match keys (137_worldcup_database.sql): text keys of core.worldcup_matches, never
 # an id of core.matches.
 FJELSTUL_MATCH_KEYS = frozenset({"core.worldcup_matches", "core.worldcup_appearances", "core.worldcup_goals",
@@ -109,7 +112,13 @@ REFS = {
 # core.match_score_selections (match_id, integer, REFERENCES core.matches ON DELETE CASCADE), the pair another source's
 # observation governs, which names a match (ADDED_DEPENDENCIES, checked for occupancy like the others; S1 never selects
 # on a parent of Open Matchday, so none of the restored matches has a row there), and functions; no column of
-# core.matches or agg.power_runs. A later migration needs its own review here.
+# core.matches or agg.power_runs. 187 (GH278, VI-177) adds the enum values fbref and understat to core.provider: no
+# relation. 188 adds native PannaData sync/identity/provenance tables and partitioned per-match facts
+# (ops.family_provenance, core.match_actions, core.opta_player_match_extra, core.opta_player_xmetrics,
+# core.opta_shot_aggregates, core.opta_lineup_details, core.fbref_player_match_stats, core.fbref_shots,
+# core.understat_match_stats, core.understat_player_match_stats, core.understat_shots — all naming match_id integer and
+# registered in ADDED_DEPENDENCIES, checked for occupancy like the others; none holds rows for the 35 restored Open
+# Matchday matches); no column of core.matches or agg.power_runs. A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
                     "168_nation_world_ranking.sql", "169_player_level_measured.sql",
@@ -118,7 +127,8 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "175_player_award.sql", "176_match_probable_lineups.sql", "177_league_history_lean_reads.sql",
                     "178_match_grades_on_arrival.sql", "179_statement_statistics.sql", "180_matchday_rounds.sql",
                     "181_match_absences.sql", "182_data_versions.sql", "183_read_receipts.sql",
-                    "184_retire_read_receipts.sql", "185_core_provider_opta.sql", "186_match_score_observations.sql")
+                    "184_retire_read_receipts.sql", "185_core_provider_opta.sql", "186_match_score_observations.sql",
+                    "187_core_providers_fbref_understat.sql", "188_pannadata_native_tables.sql")
 
 
 class Refusal(RuntimeError):

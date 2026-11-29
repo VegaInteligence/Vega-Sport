@@ -1,0 +1,1117 @@
+"""Deterministic, zero-duplicate multi-provider reconciliation for competitions, teams, matches, and players."""
+
+from collections import Counter, defaultdict
+from datetime import date, timedelta
+import re
+import unicodedata
+
+from ..sources import normalize
+from ..sources.curated import CLUB_ALIASES
+from ..sources.identity import NATION_SPELLINGS, club_parts
+from .catalog import competition_meta, normalize_country_code, safe_int, safe_real, safe_smallint, safe_str
+
+# Bidirectional normalized alias lookup built from curated.CLUB_ALIASES + identity.NATION_SPELLINGS
+_ALIAS_GROUPS: dict[str, set[str]] = defaultdict(set)
+for _src, _dst in (*CLUB_ALIASES.items(), *NATION_SPELLINGS.items()):
+    _a, _b = normalize(_src), normalize(_dst)
+    if _a and _b:
+        _ALIAS_GROUPS[_a].add(_b)
+        _ALIAS_GROUPS[_b].add(_a)
+
+# Extra high-frequency Opta <-> PitchAPI aliases
+for _src, _dst in (
+    ("Paris Saint-Germain", "PSG"),
+    ("Paris Saint Germain", "PSG"),
+    ("AS Roma", "Roma"),
+    ("Inter Milan", "Internazionale"),
+    ("Inter", "Internazionale"),
+    ("AC Milan", "Milan"),
+    ("Bayern Munich", "FC Bayern München"),
+    ("Bayern München", "Bayern Munich"),
+    ("RB Leipzig", "RasenBallsport Leipzig"),
+    ("Atlético Madrid", "Atletico de Madrid"),
+    ("Atletico Madrid", "Atlético de Madrid"),
+    ("Tottenham Hotspur", "Tottenham"),
+    ("Wolverhampton Wanderers", "Wolves"),
+    ("Brighton & Hove Albion", "Brighton"),
+    ("Newcastle United", "Newcastle"),
+    ("West Ham United", "West Ham"),
+    ("Nottingham Forest", "Nottm Forest"),
+    ("Manchester United", "Man Utd"),
+    ("Manchester City", "Man City"),
+    ("Olympique de Marseille", "Marseille"),
+    ("Olympique Lyonnais", "Lyon"),
+    ("AS Monaco", "Monaco"),
+    ("LOSC Lille", "Lille"),
+    ("Stade Rennais", "Rennes"),
+    ("RC Lens", "Lens"),
+    ("OGC Nice", "Nice"),
+):
+    _a, _b = normalize(_src), normalize(_dst)
+    _ALIAS_GROUPS[_a].add(_b)
+    _ALIAS_GROUPS[_b].add(_a)
+
+
+def _name_tokens(name: str) -> list[str]:
+    folded = unicodedata.normalize("NFKD", name or "").encode("ascii", "ignore").decode().lower()
+    return [t for t in re.split(r"[^a-z0-9]+", folded) if t]
+
+
+def _name_keys(name: str) -> tuple[set[str], str, frozenset[str]]:
+    """Return (expanded normalized name keys including aliases, club_core, club_forms)."""
+    norm = normalize(name)
+    keys = {norm} if norm else set()
+    if norm in _ALIAS_GROUPS:
+        keys.update(_ALIAS_GROUPS[norm])
+    core, forms = club_parts(name)
+    if core in _ALIAS_GROUPS:
+        keys.update(_ALIAS_GROUPS[core])
+    return keys, core, forms
+
+
+def _names_compatible(name_a: str, name_b: str) -> bool:
+    keys_a, core_a, forms_a = _name_keys(name_a)
+    keys_b, core_b, forms_b = _name_keys(name_b)
+    if keys_a & keys_b:
+        return True
+    if core_a and core_a == core_b:
+        return not forms_a or not forms_b or forms_a <= forms_b or forms_b <= forms_a
+    return False
+
+
+def _player_names_compatible(name_a: str, name_b: str, *, same_shirt: bool = False) -> bool:
+    """Compare two player names within the same (match_id, team_id) context."""
+    na, nb = normalize(name_a), normalize(name_b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    ta, tb = _name_tokens(name_a), _name_tokens(name_b)
+    if not ta or not tb:
+        return False
+    # Surname (last token) match
+    if ta[-1] == tb[-1]:
+        if same_shirt:
+            return True
+        # First initial match (e.g. "O. Dembele" vs "Ousmane Dembele")
+        if ta[0][0] == tb[0][0]:
+            return True
+    # Brazilian/single-name subset (e.g. "Vitinha" vs "Vitinha Ferreira")
+    if same_shirt and (ta[0] == tb[0] or ta[-1] in tb or tb[-1] in ta):
+        return True
+    return False
+
+
+def ensure_country(conn, code: str | None, cache: set[str]):
+    if not code or code in cache:
+        return
+    conn.execute("INSERT INTO core.countries(code) VALUES (%s) ON CONFLICT DO NOTHING", (code,))
+    cache.add(code)
+
+
+def ensure_season(conn, season_id: int, cache: set[int]) -> int:
+    if season_id in cache:
+        return season_id
+    label = f"{season_id}/{season_id + 1}"
+    conn.execute("INSERT INTO core.seasons(id, label) VALUES (%s, %s) ON CONFLICT (id) DO NOTHING", (season_id, label))
+    conn.execute("SELECT core.ensure_season_partitions(%s)", (season_id,))
+    cache.add(season_id)
+    return season_id
+
+
+def record_review(
+    conn,
+    entity_type: str,
+    provider: str,
+    provider_key: str,
+    provider_name: str,
+    candidates: list[int],
+    reason: str,
+    context: str | None = None,
+):
+    conn.execute(
+        """INSERT INTO ops.identity_review
+             (entity_type, provider, provider_key, provider_name, context, candidate_entity_ids, reason, status, updated_at)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, 'pending', now())
+           ON CONFLICT (entity_type, provider, provider_key) DO UPDATE
+           SET provider_name = EXCLUDED.provider_name,
+               context = EXCLUDED.context,
+               candidate_entity_ids = EXCLUDED.candidate_entity_ids,
+               reason = EXCLUDED.reason,
+               updated_at = now()
+           WHERE ops.identity_review.status = 'pending'""",
+        (entity_type, provider, provider_key, provider_name or provider_key, context, sorted(set(candidates)), reason),
+    )
+
+
+def apply_resolved_reviews(conn, provider: str = "opta") -> int:
+    """Apply manually resolved ops.identity_review rows into core.provider_ids / core.*."""
+    rows = conn.execute(
+        """SELECT id, entity_type::text, provider_key, provider_name, status, resolved_entity_id
+           FROM ops.identity_review
+           WHERE provider = %s AND status IN ('linked', 'created')
+           ORDER BY id""",
+        (provider,),
+    ).fetchall()
+    applied = 0
+    for rid, etype, pkey, pname, status, target_id in rows:
+        existing = conn.execute(
+            "SELECT entity_id FROM core.provider_ids WHERE entity_type=%s AND provider=%s AND provider_key=%s",
+            (etype, provider, pkey),
+        ).fetchone()
+        if existing:
+            continue
+        if status == "linked" and target_id is not None:
+            conn.execute(
+                """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+                   VALUES (%s, %s, %s, %s, true) ON CONFLICT DO NOTHING""",
+                (etype, provider, pkey, target_id),
+            )
+            applied += 1
+        elif status == "created":
+            if target_id is None and etype == "team":
+                target_id = conn.execute(
+                    "INSERT INTO core.teams(name) VALUES (%s) RETURNING id", (pname,)
+                ).fetchone()[0]
+                conn.execute("UPDATE ops.identity_review SET resolved_entity_id=%s, updated_at=now() WHERE id=%s", (target_id, rid))
+            elif target_id is None and etype == "player":
+                target_id = conn.execute(
+                    "INSERT INTO core.players(name) VALUES (%s) RETURNING id", (pname,)
+                ).fetchone()[0]
+                conn.execute("UPDATE ops.identity_review SET resolved_entity_id=%s, updated_at=now() WHERE id=%s", (target_id, rid))
+            if target_id is not None:
+                conn.execute(
+                    """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+                       VALUES (%s, %s, %s, %s, true) ON CONFLICT DO NOTHING""",
+                    (etype, provider, pkey, target_id),
+                )
+                applied += 1
+    return applied
+
+
+def reconcile_competitions(conn, comp_codes: set[str], country_cache: set[str]) -> dict[str, int]:
+    """Map every Opta competition code to a single core.competitions.id."""
+    linked = dict(
+        conn.execute(
+            "SELECT provider_key, entity_id FROM core.provider_ids WHERE entity_type='competition' AND provider='opta' AND is_current"
+        ).fetchall()
+    )
+    missing = sorted(c for c in comp_codes if c and c not in linked)
+    if not missing:
+        return linked
+
+    existing = conn.execute(
+        "SELECT id, name, country_code, kind::text FROM core.competitions ORDER BY id"
+    ).fetchall()
+    extra_names = defaultdict(set)
+    for eid, name in conn.execute(
+        "SELECT entity_id, name FROM core.entity_names WHERE entity_type='competition'"
+    ):
+        extra_names[eid].add(normalize(name))
+
+    comp_index = []
+    for cid, cname, ccountry, ckind in existing:
+        names = {normalize(cname)} | extra_names.get(cid, set())
+        comp_index.append((cid, names, ccountry, ckind))
+
+    for code in missing:
+        name, country, kind, tier, cal_year, _is_nat, aliases = competition_meta(code)
+        target_names = {normalize(name), normalize(code.replace("_", " "))} | {normalize(a) for a in aliases}
+        hits = []
+        for cid, names, ccountry, ckind in comp_index:
+            if not (target_names & names):
+                continue
+            if country and ccountry and country != ccountry:
+                continue
+            hits.append(cid)
+        if len(hits) == 1:
+            cid = hits[0]
+        else:
+            ensure_country(conn, country, country_cache)
+            cid = conn.execute(
+                """INSERT INTO core.competitions(name, country_code, kind, tier, calendar_year)
+                   VALUES (%s, %s, %s, %s, %s) RETURNING id""",
+                (name, country, kind, tier, cal_year),
+            ).fetchone()[0]
+            comp_index.append((cid, target_names, country, kind))
+        conn.execute(
+            """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+               VALUES ('competition', 'opta', %s, %s, true) ON CONFLICT DO NOTHING""",
+            (code, cid),
+        )
+        linked[code] = cid
+    return linked
+
+
+def reconcile_teams(conn, fixtures: list[dict], country_cache: set[str], *, dry_run: bool = False) -> tuple[dict[str, int], dict]:
+    """Reconcile all Opta team IDs in `fixtures` against core.teams (zero blind duplicates)."""
+    apply_resolved_reviews(conn, "opta")
+
+    linked = dict(
+        conn.execute(
+            "SELECT provider_key, entity_id FROM core.provider_ids WHERE entity_type='team' AND provider='opta' AND is_current"
+        ).fetchall()
+    )
+    used_vega_ids = set(linked.values())
+
+    # Collect metadata & schedule observations per Opta team ID
+    team_names: dict[str, Counter] = defaultdict(Counter)
+    team_comps: dict[str, set[str]] = defaultdict(set)
+    team_schedule: dict[str, list[tuple]] = defaultdict(list)
+
+    for fx in fixtures:
+        comp = fx["competition"]
+        day = fx["match_date"]
+        hs, as_ = fx["home_score"], fx["away_score"]
+        hid, aid = fx["home_team_id"], fx["away_team_id"]
+        hname, aname = fx["home_team"], fx["away_team"]
+        if hid:
+            if hname:
+                team_names[hid][hname] += 1
+            if comp:
+                team_comps[hid].add(comp)
+            if day:
+                team_schedule[hid].append((day, True, aid, aname, hs, as_))
+        if aid:
+            if aname:
+                team_names[aid][aname] += 1
+            if comp:
+                team_comps[aid].add(comp)
+            if day:
+                team_schedule[aid].append((day, False, hid, hname, hs, as_))
+
+    stats = {"already_linked": 0, "newly_linked": 0, "auto_created": 0, "ambiguous": 0}
+    unlinked = []
+    for opta_tid in sorted(team_names):
+        if opta_tid in linked:
+            stats["already_linked"] += 1
+        else:
+            unlinked.append(opta_tid)
+
+    if not unlinked:
+        return linked, stats
+
+    # Load all active non-merged Vega teams + entity_names
+    vega_teams = {}
+    name_to_teams: dict[str, set[int]] = defaultdict(set)
+    core_to_teams: dict[str, list[tuple[int, frozenset[str]]]] = defaultdict(list)
+
+    for tid, tname, tcountry, tnat in conn.execute(
+        "SELECT id, name, country_code, coalesce(is_national, false) FROM core.teams WHERE merged_into IS NULL"
+    ):
+        vega_teams[tid] = {"name": tname, "country": tcountry, "is_national": tnat, "all_names": {tname}}
+        keys, core, forms = _name_keys(tname)
+        for k in keys:
+            name_to_teams[k].add(tid)
+        if core:
+            core_to_teams[core].append((tid, forms))
+
+    for tid, ename in conn.execute("SELECT entity_id, name FROM core.entity_names WHERE entity_type='team'"):
+        if tid in vega_teams:
+            vega_teams[tid]["all_names"].add(ename)
+            keys, core, forms = _name_keys(ename)
+            for k in keys:
+                name_to_teams[k].add(tid)
+            if core:
+                core_to_teams[core].append((tid, forms))
+
+    # Load existing Vega matches (season >= 2021) indexed by date for schedule corroboration
+    vega_matches_by_day: dict[date, list[tuple[int, int, int | None, int | None]]] = defaultdict(list)
+    for mday, htid, atid, hs, as_ in conn.execute(
+        "SELECT match_date, home_team_id, away_team_id, home_score, away_score FROM core.matches WHERE season_id >= 2021 AND match_date IS NOT NULL"
+    ):
+        if htid and atid:
+            vega_matches_by_day[mday].append((htid, atid, hs, as_))
+
+    def _infer_team_traits(opta_tid: str, canonical_name: str) -> tuple[str | None, bool | None]:
+        comps = team_comps[opta_tid]
+        domestic_countries = set()
+        strict_nat_comps = 0
+        club_comps = 0
+        for c in comps:
+            _, ccountry, ckind, _, _, cis_nat, _ = competition_meta(c)
+            if c == "Intl_Friendlies":
+                continue
+            if cis_nat or ckind == "international":
+                strict_nat_comps += 1
+            else:
+                club_comps += 1
+                if ccountry:
+                    domestic_countries.add(ccountry)
+        if club_comps > 0:
+            is_nat = False
+        elif strict_nat_comps > 0:
+            is_nat = True
+        else:
+            is_nat = None
+        country = next(iter(domestic_countries)) if len(domestic_countries) == 1 else None
+        return country, is_nat
+
+    def _name_candidates(canonical_name: str, country: str | None, is_nat: bool | None) -> set[int]:
+        keys, core, forms = _name_keys(canonical_name)
+        raw_hits = set()
+        for k in keys:
+            raw_hits.update(name_to_teams.get(k, ()))
+        if core:
+            for tid, tforms in core_to_teams.get(core, ()):
+                if not forms or not tforms or forms <= tforms or tforms <= forms:
+                    raw_hits.add(tid)
+        filtered = set()
+        for tid in raw_hits:
+            if tid in used_vega_ids:
+                continue
+            info = vega_teams[tid]
+            if is_nat is not None and info["is_national"] != is_nat:
+                continue
+            if not info["is_national"] and country and info["country"] and info["country"] != country:
+                continue
+            filtered.add(tid)
+        return filtered
+
+    def _schedule_votes(opta_tid: str, is_nat: bool | None) -> Counter:
+        votes: Counter = Counter()
+        for mday, is_home, opp_id, opp_name, hs, as_ in team_schedule[opta_tid]:
+            opp_linked = linked.get(opp_id) if opp_id else None
+            for delta in (0, -1, 1):
+                for vm_h, vm_a, vm_hs, vm_as in vega_matches_by_day.get(mday + timedelta(days=delta), ()):
+                    if hs is not None and as_ is not None and vm_hs is not None and vm_as is not None:
+                        if (hs, as_) != (vm_hs, vm_as):
+                            continue
+                    cand_self, cand_opp = (vm_h, vm_a) if is_home else (vm_a, vm_h)
+                    if cand_self in used_vega_ids or cand_self not in vega_teams:
+                        continue
+                    if is_nat is not None and vega_teams[cand_self]["is_national"] != is_nat:
+                        continue
+                    opp_ok = False
+                    if opp_linked is not None:
+                        opp_ok = cand_opp == opp_linked
+                    elif opp_name and cand_opp in vega_teams:
+                        opp_ok = any(_names_compatible(opp_name, vn) for vn in vega_teams[cand_opp]["all_names"])
+                    if opp_ok:
+                        votes[cand_self] += 1
+        return votes
+
+    for opta_tid in unlinked:
+        canonical_name = team_names[opta_tid].most_common(1)[0][0]
+        country, is_nat = _infer_team_traits(opta_tid, canonical_name)
+        cands = _name_candidates(canonical_name, country, is_nat)
+        votes = _schedule_votes(opta_tid, is_nat)
+
+        chosen = None
+        if votes:
+            top_votes = votes.most_common(2)
+            best_tid, best_cnt = top_votes[0]
+            second_cnt = top_votes[1][1] if len(top_votes) > 1 else 0
+            if best_cnt > second_cnt and (best_cnt >= 2 or best_tid in cands):
+                chosen = best_tid
+        if chosen is None and len(cands) == 1:
+            chosen = next(iter(cands))
+
+        if chosen is not None:
+            stats["newly_linked"] += 1
+            linked[opta_tid] = chosen
+            used_vega_ids.add(chosen)
+            if not dry_run:
+                conn.execute(
+                    """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+                       VALUES ('team', 'opta', %s, %s, true) ON CONFLICT DO NOTHING""",
+                    (opta_tid, chosen),
+                )
+                old_name = vega_teams[chosen]["name"]
+                if old_name and old_name != canonical_name:
+                    conn.execute(
+                        """INSERT INTO core.entity_names(entity_type, entity_id, name, normalized, kind, source)
+                           VALUES ('team', %s, %s, lower(%s), 'source_spelling', 'pitchapi') ON CONFLICT DO NOTHING""",
+                        (chosen, old_name, old_name),
+                    )
+                    conn.execute(
+                        "UPDATE core.teams SET name=%s, updated_at=now() WHERE id=%s",
+                        (canonical_name, chosen),
+                    )
+                    vega_teams[chosen]["name"] = canonical_name
+                conn.execute(
+                    """INSERT INTO core.entity_names(entity_type, entity_id, name, normalized, kind, source)
+                       VALUES ('team', %s, %s, lower(%s), 'official', 'opta') ON CONFLICT DO NOTHING""",
+                    (chosen, canonical_name, canonical_name),
+                )
+        elif len(cands) > 1 or len(votes) > 1:
+            stats["ambiguous"] += 1
+            all_cands = sorted(cands | set(votes.keys()))
+            if not dry_run:
+                ctx = f"comps={','.join(sorted(team_comps[opta_tid]))}; country={country or '?'}"
+                record_review(
+                    conn, "team", "opta", opta_tid, canonical_name, all_cands, "AMBIGUOUS_TEAM_CANDIDATES", context=ctx
+                )
+        else:
+            stats["auto_created"] += 1
+            if not dry_run:
+                ensure_country(conn, country, country_cache)
+                new_tid = conn.execute(
+                    "INSERT INTO core.teams(name, country_code, is_national) VALUES (%s, %s, %s) RETURNING id",
+                    (canonical_name, country, bool(is_nat) if is_nat is not None else False),
+                ).fetchone()[0]
+                conn.execute(
+                    """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+                       VALUES ('team', 'opta', %s, %s, true) ON CONFLICT DO NOTHING""",
+                    (opta_tid, new_tid),
+                )
+                linked[opta_tid] = new_tid
+                used_vega_ids.add(new_tid)
+                vega_teams[new_tid] = {
+                    "name": canonical_name, "country": country,
+                    "is_national": bool(is_nat) if is_nat is not None else False,
+                    "all_names": {canonical_name},
+                }
+
+    return linked, stats
+
+
+def _resolve_venue(conn, venue_id: str | None, venue_name: str | None, lat: float | None, lon: float | None, cache: dict[str, int]) -> int | None:
+    if not venue_name:
+        return None
+    key = venue_id or f"name:{normalize(venue_name)}"
+    if key in cache:
+        return cache[key]
+    found = conn.execute(
+        "SELECT entity_id FROM core.provider_ids WHERE entity_type='venue' AND provider='opta' AND provider_key=%s",
+        (key,),
+    ).fetchone()
+    if found:
+        cache[key] = found[0]
+        return found[0]
+    by_name = conn.execute("SELECT id FROM core.venues WHERE lower(name)=lower(%s) LIMIT 1", (venue_name,)).fetchone()
+    if by_name:
+        vid = by_name[0]
+        if lat is not None and lon is not None:
+            conn.execute(
+                "UPDATE core.venues SET latitude=coalesce(latitude,%s), longitude=coalesce(longitude,%s), updated_at=now() WHERE id=%s",
+                (lat, lon, vid),
+            )
+    else:
+        vid = conn.execute(
+            "INSERT INTO core.venues(name, latitude, longitude) VALUES (%s, %s, %s) RETURNING id",
+            (venue_name, lat, lon),
+        ).fetchone()[0]
+    conn.execute(
+        "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('venue','opta',%s,%s,true) ON CONFLICT DO NOTHING",
+        (key, vid),
+    )
+    cache[key] = vid
+    return vid
+
+
+def _resolve_referee(conn, ref_id: str | None, ref_name: str | None, cache: dict[str, int]) -> int | None:
+    if not ref_name:
+        return None
+    key = ref_id or f"name:{normalize(ref_name)}"
+    if key in cache:
+        return cache[key]
+    found = conn.execute(
+        "SELECT entity_id FROM core.provider_ids WHERE entity_type='referee' AND provider='opta' AND provider_key=%s",
+        (key,),
+    ).fetchone()
+    if found:
+        cache[key] = found[0]
+        return found[0]
+    by_name = conn.execute("SELECT id FROM core.referees WHERE lower(name)=lower(%s) LIMIT 1", (ref_name,)).fetchone()
+    if by_name:
+        rid = by_name[0]
+    else:
+        rid = conn.execute("INSERT INTO core.referees(name) VALUES (%s) RETURNING id", (ref_name,)).fetchone()[0]
+    conn.execute(
+        "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('referee','opta',%s,%s,true) ON CONFLICT DO NOTHING",
+        (key, rid),
+    )
+    cache[key] = rid
+    return rid
+
+
+def _map_status(raw: str | None) -> str:
+    s = (raw or "").strip().lower()
+    if s in ("played", "finished", "ft", "full time", "aet", "pen"):
+        return "finished"
+    if s in ("playing", "live", "in play", "in_play", "ht"):
+        return "in_play"
+    if s in ("postponed",):
+        return "postponed"
+    if s in ("cancelled", "canceled", "abandoned"):
+        return "canceled"
+    if s in ("suspended",):
+        return "suspended"
+    if s in ("awarded",):
+        return "awarded"
+    return "not_started"
+
+
+def reconcile_matches(
+    conn,
+    fixtures: list[dict],
+    comp_map: dict[str, int],
+    team_map: dict[str, int],
+    season_cache: set[int],
+) -> tuple[dict[str, tuple[int, int]], dict]:
+    """Reconcile eligible Opta fixtures into core.matches using bulk reads & batched writes."""
+    # Preload existing Opta-linked matches in ONE query (avoids N per-row SELECTs!)
+    linked: dict[str, tuple[int, int]] = {}
+    existing_rows: dict[int, tuple] = {}
+    for (
+        pkey, mid, sid, status, mday, hs, as_, hs_ht, as_ht, vid, rid, att, src, ed_id
+    ) in conn.execute(
+        """SELECT p.provider_key, m.id, m.season_id, m.status::text, m.match_date,
+                  m.home_score, m.away_score, m.home_score_ht, m.away_score_ht,
+                  m.venue_id, m.referee_id, m.attendance, m.source::text, m.competition_season_id
+           FROM core.provider_ids p
+           JOIN core.matches m ON m.id = p.entity_id
+           WHERE p.entity_type='match' AND p.provider='opta' AND p.is_current"""
+    ):
+        linked[pkey] = (mid, sid)
+        existing_rows[mid] = (status, mday, hs, as_, hs_ht, as_ht, vid, rid, att, src, ed_id, sid)
+
+    # Preload competition_seasons
+    editions = {
+        (cid, sid): eid
+        for eid, cid, sid in conn.execute("SELECT id, competition_id, season_id FROM core.competition_seasons")
+    }
+
+    # Preload all Vega matches (season >= 2021) for O(1) schedule lookup & comparison
+    by_teams: dict[tuple[int, int], list[tuple[int, int, date | None, int | None, int | None]]] = defaultdict(list)
+    for (
+        mid, sid, htid, atid, mday, hs, as_, status, hs_ht, as_ht, vid, rid, att, src, ed_id
+    ) in conn.execute(
+        """SELECT id, season_id, home_team_id, away_team_id, match_date, home_score, away_score,
+                  status::text, home_score_ht, away_score_ht, venue_id, referee_id, attendance,
+                  source::text, competition_season_id
+           FROM core.matches WHERE season_id >= 2021"""
+    ):
+        if htid and atid:
+            by_teams[(htid, atid)].append((mid, sid, mday, hs, as_))
+        if mid not in existing_rows:
+            existing_rows[mid] = (status, mday, hs, as_, hs_ht, as_ht, vid, rid, att, src, ed_id, sid)
+
+    # Preload existing Opta venues & referees in ONE query each
+    venue_cache: dict[str, int] = dict(
+        conn.execute(
+            "SELECT provider_key, entity_id FROM core.provider_ids WHERE entity_type='venue' AND provider='opta' AND is_current"
+        ).fetchall()
+    )
+    ref_cache: dict[str, int] = dict(
+        conn.execute(
+            "SELECT provider_key, entity_id FROM core.provider_ids WHERE entity_type='referee' AND provider='opta' AND is_current"
+        ).fetchall()
+    )
+
+    stats = {"matched_existing": 0, "created": 0, "skipped_quarantined_team": 0, "quarantined_match": 0, "updated": 0}
+    seen_opta_mids: set[str] = set()
+
+    new_links: list[tuple[str, int]] = []
+    updates: list[tuple] = []
+    inserts: list[tuple] = []
+    insert_opta_keys: list[tuple[str, int, int, int, int, date | None, int | None, int | None]] = []
+    coverage_pairs: set[tuple[int, int]] = set()
+    prov_mids: set[int] = set()
+    team_seasons_pairs: set[tuple[int, int]] = set()
+    dirty_matches: set[int] = set()
+    dirty_editions: set[int] = set()
+    dirty_team_editions: set[tuple[int, int]] = set()
+
+    for fx in fixtures:
+        opta_mid = fx["match_id"]
+        if opta_mid in seen_opta_mids:
+            continue
+        seen_opta_mids.add(opta_mid)
+        sid = fx["season_id"]
+        comp_id = comp_map.get(fx["competition"])
+        htid = team_map.get(fx["home_team_id"])
+        atid = team_map.get(fx["away_team_id"])
+        if not comp_id or not htid or not atid:
+            stats["skipped_quarantined_team"] += 1
+            continue
+        if htid == atid:
+            record_review(
+                conn, "match", "opta", opta_mid, f"{fx['home_team']} vs {fx['away_team']}",
+                [htid], "SELF_MATCH", context=f"date={fx['match_date']} comp={fx['competition']}"
+            )
+            stats["quarantined_match"] += 1
+            continue
+
+        ensure_season(conn, sid, season_cache)
+        ed_key = (comp_id, sid)
+        if ed_key not in editions:
+            ed_id = conn.execute(
+                """INSERT INTO core.competition_seasons(competition_id, season_id, native_label)
+                   VALUES (%s, %s, %s)
+                   ON CONFLICT (competition_id, season_id) DO UPDATE SET native_label = coalesce(core.competition_seasons.native_label, EXCLUDED.native_label)
+                   RETURNING id""",
+                (comp_id, sid, fx["season_raw"] or f"{sid}/{sid + 1}"),
+            ).fetchone()[0]
+            editions[ed_key] = ed_id
+        ed_id = editions[ed_key]
+
+        status = _map_status(fx["match_status"])
+        mday = fx["match_date"]
+        hs, as_ = fx["home_score"], fx["away_score"]
+        hs_ht, as_ht = fx["home_score_ht"], fx["away_score_ht"]
+        att = fx["attendance"]
+        vid = _resolve_venue(conn, fx.get("venue_id"), fx.get("venue_name"), fx.get("venue_latitude"), fx.get("venue_longitude"), venue_cache)
+        rid = _resolve_referee(conn, fx.get("referee_id"), fx.get("referee_name"), ref_cache)
+
+        vega_mid = None
+        if opta_mid in linked:
+            vega_mid, _ = linked[opta_mid]
+        else:
+            candidates = []
+            for mid, m_sid, em_day, em_hs, em_as in by_teams.get((htid, atid), ()):
+                if mday and em_day and abs((mday - em_day).days) <= 1:
+                    candidates.append((mid, m_sid))
+            if not candidates and fx.get("venue_neutral") and mday and hs is not None and as_ is not None:
+                for mid, m_sid, em_day, em_hs, em_as in by_teams.get((atid, htid), ()):
+                    if em_day and abs((mday - em_day).days) <= 1 and (em_hs, em_as) == (as_, hs):
+                        candidates.append((mid, m_sid))
+            if len(candidates) == 1:
+                vega_mid, existing_sid = candidates[0]
+                new_links.append((opta_mid, vega_mid))
+                linked[opta_mid] = (vega_mid, existing_sid)
+                stats["matched_existing"] += 1
+            elif len(candidates) > 1:
+                record_review(
+                    conn, "match", "opta", opta_mid, f"{fx['home_team']} vs {fx['away_team']}",
+                    [c[0] for c in candidates], "AMBIGUOUS_MATCH_CANDIDATES", context=f"date={mday}"
+                )
+                stats["quarantined_match"] += 1
+                continue
+
+        if vega_mid is not None:
+            cur = existing_rows[vega_mid]
+            new_vals = (
+                status,
+                mday or cur[1],
+                hs if hs is not None else cur[2],
+                as_ if as_ is not None else cur[3],
+                hs_ht if hs_ht is not None else cur[4],
+                as_ht if as_ht is not None else cur[5],
+                vid if vid is not None else cur[6],
+                rid if rid is not None else cur[7],
+                att if att is not None else cur[8],
+                "opta",
+            )
+            if new_vals != cur[:10]:
+                updates.append((*new_vals[:9], status, vega_mid))
+                existing_rows[vega_mid] = (*new_vals, cur[10], cur[11])
+                stats["updated"] += 1
+                dirty_matches.add(vega_mid)
+                dirty_editions.add(cur[10])
+                dirty_team_editions.add((cur[10], htid))
+                dirty_team_editions.add((cur[10], atid))
+            coverage_pairs.add((cur[11], vega_mid))
+            prov_mids.add(vega_mid)
+            team_seasons_pairs.add((htid, cur[10]))
+            team_seasons_pairs.add((atid, cur[10]))
+        else:
+            inserts.append((ed_id, sid, mday, status, htid, atid, hs, as_, hs_ht, as_ht, vid, rid, att, status))
+            insert_opta_keys.append((opta_mid, sid, ed_id, htid, atid, mday, hs, as_))
+
+    # Flush bulk updates, bulk inserts (via TEMP COPY -> INSERT RETURNING), and deduplicated metadata
+    with conn.cursor() as cur:
+        if new_links:
+            cur.executemany(
+                """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+                   VALUES ('match', 'opta', %s, %s, true) ON CONFLICT DO NOTHING""",
+                new_links,
+            )
+        if updates:
+            cur.executemany(
+                """UPDATE core.matches
+                   SET status=%s, match_date=%s, home_score=%s, away_score=%s,
+                       home_score_ht=%s, away_score_ht=%s, venue_id=%s, referee_id=%s,
+                       attendance=%s, source='opta',
+                       first_finished_at = CASE WHEN %s = 'finished' THEN coalesce(first_finished_at, now()) ELSE first_finished_at END,
+                       revision = revision + 1, updated_at = now()
+                   WHERE id=%s""",
+                updates,
+            )
+        if inserts:
+            cur.execute("DROP TABLE IF EXISTS pg_temp._panna_new_matches")
+            cur.execute(
+                """CREATE TEMP TABLE _panna_new_matches (
+                     idx integer PRIMARY KEY,
+                     competition_season_id integer NOT NULL,
+                     season_id smallint NOT NULL,
+                     match_date date,
+                     status core.match_status,
+                     home_team_id integer,
+                     away_team_id integer,
+                     home_score smallint,
+                     away_score smallint,
+                     home_score_ht smallint,
+                     away_score_ht smallint,
+                     venue_id integer,
+                     referee_id integer,
+                     attendance integer,
+                     is_fin boolean
+                   ) ON COMMIT DROP"""
+            )
+            with cur.copy(
+                """COPY pg_temp._panna_new_matches (
+                     idx, competition_season_id, season_id, match_date, status, home_team_id, away_team_id,
+                     home_score, away_score, home_score_ht, away_score_ht, venue_id, referee_id, attendance, is_fin
+                   ) FROM STDIN"""
+            ) as copy:
+                for idx, r in enumerate(inserts):
+                    copy.write_row((idx, *r[:13], r[13] == "finished"))
+            # Ordered INSERT with RETURNING gives 1:1 correspondence with insert_opta_keys!
+            cur.execute(
+                """INSERT INTO core.matches
+                     (competition_season_id, season_id, match_date, status, home_team_id, away_team_id,
+                      home_score, away_score, home_score_ht, away_score_ht, venue_id, referee_id, attendance,
+                      source, first_finished_at)
+                   SELECT competition_season_id, season_id, match_date, status, home_team_id, away_team_id,
+                          home_score, away_score, home_score_ht, away_score_ht, venue_id, referee_id, attendance,
+                          'opta', CASE WHEN is_fin THEN now() END
+                   FROM pg_temp._panna_new_matches ORDER BY idx
+                   RETURNING id"""
+            )
+            new_ids = [row[0] for row in cur.fetchall()]
+            created_links = []
+            for vega_mid, (opta_mid, sid, ed_id, htid, atid, mday, hs, as_) in zip(new_ids, insert_opta_keys):
+                created_links.append((opta_mid, vega_mid))
+                linked[opta_mid] = (vega_mid, sid)
+                by_teams[(htid, atid)].append((vega_mid, sid, mday, hs, as_))
+                coverage_pairs.add((sid, vega_mid))
+                prov_mids.add(vega_mid)
+                team_seasons_pairs.add((htid, ed_id))
+                team_seasons_pairs.add((atid, ed_id))
+                dirty_matches.add(vega_mid)
+                dirty_editions.add(ed_id)
+                dirty_team_editions.add((ed_id, htid))
+                dirty_team_editions.add((ed_id, atid))
+            cur.executemany(
+                """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+                   VALUES ('match', 'opta', %s, %s, true) ON CONFLICT DO NOTHING""",
+                created_links,
+            )
+            stats["created"] += len(new_ids)
+
+        if coverage_pairs:
+            cur.execute(
+                "INSERT INTO core.match_coverage(season_id, match_id) SELECT * FROM unnest(%s::smallint[], %s::integer[]) ON CONFLICT DO NOTHING",
+                ([p[0] for p in coverage_pairs], [p[1] for p in coverage_pairs]),
+            )
+        if prov_mids:
+            mids_list = sorted(prov_mids)
+            cur.execute(
+                """INSERT INTO ops.family_provenance(match_id, family, provider, updated_at)
+                   SELECT m, 'summary'::ops.fetch_family, 'opta'::core.provider, now() FROM unnest(%s::integer[]) AS m
+                   ON CONFLICT (match_id, family) DO UPDATE SET provider='opta', updated_at=now()""",
+                (mids_list,),
+            )
+        if team_seasons_pairs:
+            cur.execute(
+                "INSERT INTO core.team_seasons(team_id, competition_season_id) SELECT * FROM unnest(%s::integer[], %s::integer[]) ON CONFLICT DO NOTHING",
+                ([p[0] for p in team_seasons_pairs], [p[1] for p in team_seasons_pairs]),
+            )
+        if dirty_matches or dirty_editions:
+            ver_kinds = (["match"] * len(dirty_matches)) + (["competition_season"] * len(dirty_editions)) + ["home"]
+            ver_ids = sorted(dirty_matches) + sorted(dirty_editions) + [1]
+            cur.execute(
+                """INSERT INTO ops.resource_versions(resource_kind, resource_id)
+                   SELECT k::ops.resource_kind, i FROM unnest(%s::text[], %s::integer[]) AS t(k, i)
+                   ON CONFLICT (resource_kind, resource_id) DO UPDATE
+                   SET version = ops.resource_versions.version + 1, updated_at = now()""",
+                (ver_kinds, ver_ids),
+            )
+            if dirty_editions:
+                cur.execute(
+                    """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
+                       SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e FROM unnest(%s::integer[]) AS e
+                       ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
+                       SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
+                    (sorted(dirty_editions),),
+                )
+            if dirty_team_editions:
+                te_list = sorted(dirty_team_editions)
+                cur.execute(
+                    """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
+                       SELECT 'team_season'::ops.scope_kind, NULL::integer, t, e FROM unnest(%s::integer[], %s::integer[]) AS x(e, t)
+                       ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
+                       SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
+                    ([x[0] for x in te_list], [x[1] for x in te_list]),
+                )
+
+    return linked, stats
+
+
+def _mark_match_dirty(conn, match_id: int, edition_id: int, home_team_id: int | None, away_team_id: int | None):
+    for kind, rid in (("match", match_id), ("competition_season", edition_id), ("home", 1)):
+        conn.execute(
+            """INSERT INTO ops.resource_versions(resource_kind, resource_id)
+               VALUES (%s, %s)
+               ON CONFLICT (resource_kind, resource_id) DO UPDATE
+               SET version = ops.resource_versions.version + 1, updated_at = now()""",
+            (kind, rid),
+        )
+    scopes = [("competition_season", None, None)]
+    for tid in sorted(t for t in (home_team_id, away_team_id) if t):
+        scopes.append(("team_season", None, tid))
+    for skind, pid, tid in scopes:
+        conn.execute(
+            """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
+               VALUES (%s, %s, %s, %s)
+               ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
+               SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
+            (skind, pid, tid, edition_id),
+        )
+
+
+def reconcile_players_from_bios(conn, bio_rows: list[dict], country_cache: set[str]) -> tuple[dict[str, int], dict]:
+    """Reconcile Opta players via already-linked IDs and strict (normalized_name, birth_date) matches; enrich bios."""
+    apply_resolved_reviews(conn, "opta")
+    linked = dict(
+        conn.execute(
+            "SELECT provider_key, entity_id FROM core.provider_ids WHERE entity_type='player' AND provider='opta' AND is_current"
+        ).fetchall()
+    )
+    used_vega_ids = set(linked.values())
+
+    # Index existing unlinked Vega players that have a birth_date by (normalize(name), birth_date)
+    dob_index: dict[tuple[str, date], set[int]] = defaultdict(set)
+    vega_players: dict[int, tuple[str | None, date | None, str | None, int | None]] = {}
+    for pid, pname, dob, country, height in conn.execute(
+        "SELECT id, name, birth_date, country_code, height_cm FROM core.players"
+    ):
+        vega_players[pid] = (pname, dob, country, height)
+        if pid not in used_vega_ids and pname and dob:
+            dob_index[(normalize(pname), dob)].add(pid)
+
+    stats = {"enriched": 0, "linked_by_dob": 0, "ambiguous_dob": 0}
+    for row in bio_rows:
+        opta_pid = row["player_id"]
+        name = row["player_name"]
+        dob = row["dob"]
+        country = row["country_code"]
+        height = row["height_cm"]
+
+        vega_pid = linked.get(opta_pid)
+        if vega_pid is None and name and dob:
+            cands = [p for p in dob_index.get((normalize(name), dob), ()) if p not in used_vega_ids]
+            if len(cands) == 1:
+                vega_pid = cands[0]
+                conn.execute(
+                    """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+                       VALUES ('player', 'opta', %s, %s, true) ON CONFLICT DO NOTHING""",
+                    (opta_pid, vega_pid),
+                )
+                linked[opta_pid] = vega_pid
+                used_vega_ids.add(vega_pid)
+                stats["linked_by_dob"] += 1
+            elif len(cands) > 1:
+                record_review(
+                    conn, "player", "opta", opta_pid, name, cands, "AMBIGUOUS_PLAYER_DOB", context=f"dob={dob}"
+                )
+                stats["ambiguous_dob"] += 1
+                continue
+
+        if vega_pid is not None:
+            _enrich_player_bio(conn, vega_pid, name, dob, country, height, vega_players, country_cache)
+            stats["enriched"] += 1
+
+    return linked, stats
+
+
+def _enrich_player_bio(conn, vega_pid, name, dob, country, height, vega_players, country_cache):
+    cur_name, cur_dob, cur_country, cur_height = vega_players.get(vega_pid, (None, None, None, None))
+    new_name = name or cur_name
+    new_dob = dob or cur_dob
+    new_country = country or cur_country
+    new_height = height or cur_height
+    if (new_name, new_dob, new_country, new_height) == (cur_name, cur_dob, cur_country, cur_height):
+        return
+    if new_country:
+        ensure_country(conn, new_country, country_cache)
+    if cur_name and new_name and cur_name != new_name:
+        conn.execute(
+            """INSERT INTO core.entity_names(entity_type, entity_id, name, normalized, kind, source)
+               VALUES ('player', %s, %s, lower(%s), 'source_spelling', 'pitchapi') ON CONFLICT DO NOTHING""",
+            (vega_pid, cur_name, cur_name),
+        )
+    conn.execute(
+        """UPDATE core.players
+           SET name=%s, birth_date=%s, country_code=%s, height_cm=%s, updated_at=now()
+           WHERE id=%s""",
+        (new_name, new_dob, new_country, new_height, vega_pid),
+    )
+    vega_players[vega_pid] = (new_name, new_dob, new_country, new_height)
+
+
+def reconcile_players_for_appearances(
+    conn,
+    appearances: list[dict],
+    bio_map: dict[str, dict],
+    country_cache: set[str],
+    *,
+    state: dict | None = None,
+) -> dict[str, int]:
+    """Resolve Opta player IDs appearing in lineups/stats using match+team+shirt corroboration, DOB, or batched creation."""
+    if state is None or "linked" not in state:
+        apply_resolved_reviews(conn, "opta")
+        linked = dict(
+            conn.execute(
+                "SELECT provider_key, entity_id FROM core.provider_ids WHERE entity_type='player' AND provider='opta' AND is_current"
+            ).fetchall()
+        )
+        used_vega_ids = set(linked.values())
+        dob_index: dict[tuple[str, date], set[int]] = defaultdict(set)
+        vega_players: dict[int, tuple[str | None, date | None, str | None, int | None]] = {}
+        for pid, pname, dob, country, height in conn.execute(
+            "SELECT id, name, birth_date, country_code, height_cm FROM core.players"
+        ):
+            vega_players[pid] = (pname, dob, country, height)
+            if pid not in used_vega_ids and pname and dob:
+                dob_index[(normalize(pname), dob)].add(pid)
+        if state is not None:
+            state["linked"] = linked
+            state["used_vega_ids"] = used_vega_ids
+            state["dob_index"] = dob_index
+            state["vega_players"] = vega_players
+            state["enriched_pids"] = set()
+    else:
+        linked = state["linked"]
+        used_vega_ids = state["used_vega_ids"]
+        dob_index = state["dob_index"]
+        vega_players = state["vega_players"]
+    enriched_pids = state["enriched_pids"] if state is not None else set()
+
+    # Group appearances by unlinked Opta player_id
+    by_opta_pid: dict[str, list[dict]] = defaultdict(list)
+    all_pids = set()
+    for app in appearances:
+        opid = app["player_id"]
+        if not opid:
+            continue
+        all_pids.add(opid)
+        if opid not in linked:
+            by_opta_pid[opid].append(app)
+
+    # Enrich already-linked players once per sync if bios available
+    if bio_map:
+        for opid in all_pids:
+            if opid in linked and opid in bio_map and opid not in enriched_pids:
+                b = bio_map[opid]
+                _enrich_player_bio(conn, linked[opid], b["player_name"], b["dob"], b["country_code"], b["height_cm"], vega_players, country_cache)
+                enriched_pids.add(opid)
+
+    if not by_opta_pid:
+        return linked
+
+    # Fetch existing core.lineup_players on the matched Vega matches touched by unlinked players
+    touched_mids = sorted({a["vega_match_id"] for rows in by_opta_pid.values() for a in rows if a.get("vega_match_id")})
+    match_lineups: dict[tuple[int, int], list[tuple[int, str, int | None]]] = defaultdict(list)
+    if touched_mids:
+        for mid, tid, pid, pname, shirt in conn.execute(
+            """SELECT lp.match_id, lp.team_id, lp.player_id, p.name, lp.shirt_number
+               FROM core.lineup_players lp
+               JOIN core.players p ON p.id = lp.player_id
+               WHERE lp.match_id = ANY(%s)""",
+            (touched_mids,),
+        ):
+            if tid and pname:
+                match_lineups[(mid, tid)].append((pid, pname, shirt))
+
+    new_links: list[tuple[str, int]] = []
+    to_create: list[tuple[str, str | None, date | None, str | None, int | None]] = []
+
+    for opid in sorted(by_opta_pid):
+        rows = by_opta_pid[opid]
+        bio = bio_map.get(opid)
+        canonical_name = (bio["player_name"] if bio and bio.get("player_name") else None) or next(
+            (r["player_name"] for r in rows if r.get("player_name")), None
+        )
+        dob = bio.get("dob") if bio else None
+        country = bio.get("country_code") if bio else None
+        height = bio.get("height_cm") if bio else None
+
+        # Stage 2: corroborate against existing PitchAPI lineups on shared (match_id, team_id)
+        votes: Counter = Counter()
+        for r in rows:
+            mid, tid = r.get("vega_match_id"), r.get("vega_team_id")
+            if not mid or not tid:
+                continue
+            shirt = r.get("shirt_number")
+            obs_name = r.get("player_name") or canonical_name or ""
+            for vpid, vname, vshirt in match_lineups.get((mid, tid), ()):
+                if vpid in used_vega_ids:
+                    continue
+                same_shirt = shirt is not None and vshirt is not None and shirt == vshirt
+                if _player_names_compatible(obs_name, vname, same_shirt=same_shirt):
+                    votes[vpid] += 2 if same_shirt else 1
+
+        chosen = None
+        if votes:
+            top = votes.most_common(2)
+            if len(top) == 1 or top[0][1] > top[1][1]:
+                chosen = top[0][0]
+            else:
+                record_review(
+                    conn, "player", "opta", opid, canonical_name or opid,
+                    [p for p, _ in top], "AMBIGUOUS_PLAYER_LINEUP",
+                )
+                continue
+
+        # Stage 3: global strict (normalized_name, dob) match
+        if chosen is None and canonical_name and dob:
+            dob_cands = [p for p in dob_index.get((normalize(canonical_name), dob), ()) if p not in used_vega_ids]
+            if len(dob_cands) == 1:
+                chosen = dob_cands[0]
+            elif len(dob_cands) > 1:
+                record_review(conn, "player", "opta", opid, canonical_name, dob_cands, "AMBIGUOUS_PLAYER_DOB")
+                continue
+
+        if chosen is not None:
+            new_links.append((opid, chosen))
+            _enrich_player_bio(conn, chosen, canonical_name, dob, country, height, vega_players, country_cache)
+            linked[opid] = chosen
+            used_vega_ids.add(chosen)
+            enriched_pids.add(opid)
+        else:
+            # Stage 4: queue truly new Opta-only player for bulk TEMP COPY insert
+            ensure_country(conn, country, country_cache)
+            to_create.append((opid, canonical_name, dob, country, height))
+
+    with conn.cursor() as cur:
+        if to_create:
+            cur.execute("DROP TABLE IF EXISTS pg_temp._panna_new_players")
+            cur.execute(
+                """CREATE TEMP TABLE _panna_new_players (
+                     idx integer PRIMARY KEY,
+                     name text,
+                     birth_date date,
+                     country_code text,
+                     height_cm smallint
+                   ) ON COMMIT DROP"""
+            )
+            with cur.copy("COPY pg_temp._panna_new_players (idx, name, birth_date, country_code, height_cm) FROM STDIN") as copy:
+                for idx, (_opid, cname, dob, country, height) in enumerate(to_create):
+                    copy.write_row((idx, cname, dob, country, height))
+            cur.execute(
+                """INSERT INTO core.players(name, birth_date, country_code, height_cm)
+                   SELECT name, birth_date, country_code, height_cm
+                   FROM pg_temp._panna_new_players ORDER BY idx
+                   RETURNING id"""
+            )
+            new_pids = [row[0] for row in cur.fetchall()]
+            for new_pid, (opid, cname, dob, country, height) in zip(new_pids, to_create):
+                new_links.append((opid, new_pid))
+                linked[opid] = new_pid
+                used_vega_ids.add(new_pid)
+                vega_players[new_pid] = (cname, dob, country, height)
+                enriched_pids.add(opid)
+
+        if new_links:
+            cur.execute(
+                """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+                   SELECT 'player'::core.entity_type, 'opta'::core.provider, k, i, true
+                   FROM unnest(%s::text[], %s::integer[]) AS t(k, i)
+                   ON CONFLICT DO NOTHING""",
+                ([p[0] for p in new_links], [p[1] for p in new_links]),
+            )
+
+    return linked

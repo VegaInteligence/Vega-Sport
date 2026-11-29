@@ -1,0 +1,470 @@
+"""PannaData GitHub Releases catalog, season windowing (2021/22+), and column contracts."""
+
+from datetime import date, datetime, timezone
+import json
+import math
+import re
+import urllib.request
+
+from ..seasons import sporting_season
+
+REPO = "peteowen1/pannadata"
+GITHUB_API = "https://api.github.com"
+FIRST_SEASON = 2021
+FIRST_DAY = date(2021, 1, 1)
+
+# Releases & exact assets in scope for A + B + C + D (Bloc E models & R .rds binaries excluded).
+OPTA_CORE_ASSETS = (
+    "opta_fixtures.parquet",
+    "opta_players.parquet",
+    "squads.parquet",
+    "opta_lineups.parquet",
+    "opta_events.parquet",
+    "opta_shot_events.parquet",
+    "opta_shots.parquet",
+    "opta_player_stats.parquet",
+    "opta_xmetrics_bymatch.parquet",
+)
+OPTA_EVENTS_RE = re.compile(r"^events_[A-Za-z0-9_]+\.parquet$")
+FBREF_ASSETS = (
+    "metadata.parquet",
+    "summary.parquet",
+    "passing.parquet",
+    "passing_types.parquet",
+    "defense.parquet",
+    "possession.parquet",
+    "misc.parquet",
+    "keeper.parquet",
+    "shots.parquet",
+)
+UNDERSTAT_ASSETS = (
+    "understat_metadata.parquet",
+    "understat_roster.parquet",
+    "understat_shots.parquet",
+)
+
+# Opta competition code -> (canonical name, country ISO3 or None, kind, tier, calendar_year, is_national, known PitchAPI aliases)
+COMPETITIONS = {
+    # Big 5 European Leagues
+    "EPL": ("Premier League", "ENG", "league", 1, False, False, ("English Premier League", "Premier League")),
+    "La_Liga": ("La Liga", "ESP", "league", 1, False, False, ("LaLiga", "La Liga", "Primera División")),
+    "Bundesliga": ("Bundesliga", "GER", "league", 1, False, False, ("Bundesliga", "1. Bundesliga")),
+    "Serie_A": ("Serie A", "ITA", "league", 1, False, False, ("Serie A",)),
+    "Ligue_1": ("Ligue 1", "FRA", "league", 1, False, False, ("Ligue 1",)),
+    # Extended European Leagues
+    "Eredivisie": ("Eredivisie", "NED", "league", 1, False, False, ("Eredivisie",)),
+    "Primeira_Liga": ("Primeira Liga", "POR", "league", 1, False, False, ("Liga Portugal", "Primeira Liga")),
+    "Super_Lig": ("Süper Lig", "TUR", "league", 1, False, False, ("Super Lig", "Süper Lig", "Trendyol Süper Lig")),
+    "Championship": ("Championship", "ENG", "league", 2, False, False, ("Championship", "EFL Championship")),
+    "League_One": ("League One", "ENG", "league", 3, False, False, ("League One", "EFL League One")),
+    "League_Two": ("League Two", "ENG", "league", 4, False, False, ("League Two", "EFL League Two")),
+    "Scottish_Premiership": ("Scottish Premiership", "SCO", "league", 1, False, False, ("Premiership", "Scottish Premiership")),
+    "Belgian_First_Division": ("First Division A", "BEL", "league", 1, False, False, ("First Division A", "Jupiler Pro League", "Pro League", "Belgian First Division")),
+    "Swiss_Super_League": ("Super League", "SUI", "league", 1, False, False, ("Super League", "Swiss Super League")),
+    "Austrian_Bundesliga": ("Austrian Bundesliga", "AUT", "league", 1, False, False, ("Bundesliga", "Austrian Bundesliga")),
+    "Danish_Superliga": ("Superligaen", "DEN", "league", 1, False, False, ("Superligaen", "Superliga", "Danish Superliga")),
+    "Greek_Super_League": ("Super League Greece", "GRE", "league", 1, False, False, ("Super League", "Super League 1", "Greek Super League")),
+    "Croatian_HNL": ("HNL", "CRO", "league", 1, False, False, ("HNL", "SuperSport HNL", "1. HNL", "Croatian HNL")),
+    "Czech_Liga": ("Czech First League", "CZE", "league", 1, False, False, ("1. Liga", "Chance Liga", "Czech Liga")),
+    "Romanian_Liga_I": ("SuperLiga", "ROU", "league", 1, False, False, ("Liga I", "SuperLiga", "Romanian Liga I")),
+    "Serbian_Super_Liga": ("Super Liga", "SRB", "league", 1, False, False, ("Super Liga", "Serbian Super Liga")),
+    "Slovak_Liga": ("Nike Liga", "SVK", "league", 1, False, False, ("Super Liga", "Niké Liga", "Slovak Liga")),
+    "Slovenian_Liga": ("PrvaLiga", "SVN", "league", 1, False, False, ("PrvaLiga", "1. SNL", "Slovenian Liga")),
+    "NB_I": ("NB I", "HUN", "league", 1, False, False, ("NB I", "OTP Bank Liga")),
+    "Ekstraklasa": ("Ekstraklasa", "POL", "league", 1, False, False, ("Ekstraklasa",)),
+    "Ukrainian_Premier_League": ("Ukrainian Premier League", "UKR", "league", 1, False, False, ("Premier League", "Ukrainian Premier League")),
+    "Ligat_Haal": ("Ligat Ha'al", "ISR", "league", 1, False, False, ("Ligat Ha'al", "Israeli Premier League")),
+    "Allsvenskan": ("Allsvenskan", "SWE", "league", 1, True, False, ("Allsvenskan",)),
+    "Eliteserien": ("Eliteserien", "NOR", "league", 1, True, False, ("Eliteserien",)),
+    "Veikkausliiga": ("Veikkausliiga", "FIN", "league", 1, True, False, ("Veikkausliiga",)),
+    "Ligue_2": ("Ligue 2", "FRA", "league", 2, False, False, ("Ligue 2",)),
+    "2_Bundesliga": ("2. Bundesliga", "GER", "league", 2, False, False, ("2. Bundesliga",)),
+    "Segunda_Division": ("LaLiga 2", "ESP", "league", 2, False, False, ("LaLiga 2", "Segunda División")),
+    "Serie_B": ("Serie B", "ITA", "league", 2, False, False, ("Serie B",)),
+    # Americas & Rest of World
+    "MLS": ("MLS", "USA", "league", 1, True, False, ("MLS", "Major League Soccer")),
+    "Brazilian_Serie_A": ("Brasileirão Série A", "BRA", "league", 1, True, False, ("Serie A", "Série A", "Brasileirão")),
+    "Argentine_Liga_Profesional": ("Liga Profesional", "ARG", "league", 1, True, False, ("Liga Profesional", "Primera División")),
+    "Liga_MX": ("Liga MX", "MEX", "league", 1, False, False, ("Liga MX",)),
+    "Saudi_Pro_League": ("Saudi Pro League", "KSA", "league", 1, False, False, ("Saudi Pro League", "Pro League")),
+    "J1_League": ("J1 League", "JPN", "league", 1, True, False, ("J1 League",)),
+    "K_League_1": ("K League 1", "KOR", "league", 1, True, False, ("K League 1",)),
+    "A_League": ("A-League Men", "AUS", "league", 1, False, False, ("A-League", "A-League Men")),
+    "WSL": ("Women's Super League", "ENG", "league", 1, False, False, ("WSL", "Women's Super League")),
+    # European & Continental Club Cups
+    "UCL": ("UEFA Champions League", None, "cup", 1, False, False, ("Champions League", "UEFA Champions League")),
+    "UEL": ("UEFA Europa League", None, "cup", 2, False, False, ("Europa League", "UEFA Europa League")),
+    "Conference_League": ("UEFA Conference League", None, "cup", 3, False, False, ("Conference League", "UEFA Conference League", "UEFA Europa Conference League")),
+    "UEFA_Super_Cup": ("UEFA Super Cup", None, "cup", 1, False, False, ("UEFA Super Cup",)),
+    "Club_World_Cup": ("FIFA Club World Cup", None, "cup", 1, True, False, ("Club World Cup", "FIFA Club World Cup")),
+    "CONMEBOL_Libertadores": ("Copa Libertadores", None, "cup", 1, True, False, ("Copa Libertadores",)),
+    "CONMEBOL_Sudamericana": ("Copa Sudamericana", None, "cup", 2, True, False, ("Copa Sudamericana",)),
+    "Concacaf_Champions_Cup": ("CONCACAF Champions Cup", None, "cup", 1, True, False, ("CONCACAF Champions Cup", "CONCACAF Champions League")),
+    "CAF_CL": ("CAF Champions League", None, "cup", 1, True, False, ("CAF Champions League",)),
+    "AFC_Champions_League_Elite": ("AFC Champions League Elite", None, "cup", 1, False, False, ("AFC Champions League", "AFC Champions League Elite")),
+    # Domestic Cups
+    "FA_Cup": ("FA Cup", "ENG", "cup", 1, False, False, ("FA Cup",)),
+    "EFL_Cup": ("EFL Cup", "ENG", "cup", 2, False, False, ("EFL Cup", "Carabao Cup", "League Cup")),
+    "Copa_del_Rey": ("Copa del Rey", "ESP", "cup", 1, False, False, ("Copa del Rey",)),
+    "DFB_Pokal": ("DFB-Pokal", "GER", "cup", 1, False, False, ("DFB-Pokal", "DFB Pokal")),
+    "Coppa_Italia": ("Coppa Italia", "ITA", "cup", 1, False, False, ("Coppa Italia",)),
+    "Coupe_de_France": ("Coupe de France", "FRA", "cup", 1, False, False, ("Coupe de France",)),
+    # International Tournaments & Qualifiers
+    "World_Cup": ("World Cup", None, "international", 1, False, True, ("World Cup", "FIFA World Cup")),
+    "UEFA_Euros": ("UEFA Euro", None, "international", 1, False, True, ("UEFA Euro", "Euro", "European Championship")),
+    "UEFA_Nations_League": ("UEFA Nations League", None, "international", 1, False, True, ("UEFA Nations League", "Nations League")),
+    "Copa_America": ("Copa America", None, "international", 1, False, True, ("Copa America", "Copa América")),
+    "AFCON": ("Africa Cup of Nations", None, "international", 1, False, True, ("Africa Cup of Nations", "AFCON", "CAN")),
+    "AFC_Asian_Cup": ("Asian Cup", None, "international", 1, False, True, ("Asian Cup", "AFC Asian Cup")),
+    "CONCACAF_Gold_Cup": ("Gold Cup", None, "international", 1, False, True, ("Gold Cup", "CONCACAF Gold Cup")),
+    "Intl_Friendlies": ("International Friendlies", None, "international", 2, False, True, ("International Friendlies", "Friendlies")),
+    "UEFA_WC_Qualifiers": ("UEFA World Cup Qualifiers", None, "international", 1, False, True, ("World Cup Qualification UEFA",)),
+    "UEFA_Euro_Qualifiers": ("UEFA Euro Qualifiers", None, "international", 1, False, True, ("Euro Qualification",)),
+    "CONMEBOL_WC_Qualifiers": ("CONMEBOL World Cup Qualifiers", None, "international", 1, False, True, ("World Cup Qualification CONMEBOL",)),
+    "CAF_WC_Qualifiers": ("CAF World Cup Qualifiers", None, "international", 1, False, True, ("World Cup Qualification CAF",)),
+    "AFC_WC_Qualifiers": ("AFC World Cup Qualifiers", None, "international", 1, False, True, ("World Cup Qualification AFC",)),
+    "Concacaf_WC_Qualifiers": ("CONCACAF World Cup Qualifiers", None, "international", 1, False, True, ("World Cup Qualification CONCACAF",)),
+    "AFCON_Qualifiers": ("AFCON Qualifiers", None, "international", 1, False, True, ("Africa Cup of Nations Qualification",)),
+    "Asian_Cup_Qualifiers": ("Asian Cup Qualifiers", None, "international", 1, False, True, ("Asian Cup Qualification",)),
+}
+
+TOURNAMENT_NAMES = {
+    "World_Cup": "World Cup",
+    "UEFA_Euros": "UEFA Euro",
+    "Copa_America": "Copa America",
+    "CONCACAF_Gold_Cup": "Gold Cup",
+    "AFCON": "Africa Cup of Nations",
+    "AFC_Asian_Cup": "Asian Cup",
+    "Club_World_Cup": "Club World Cup",
+}
+DATED_COMPETITIONS = frozenset({
+    "AFCON_Qualifiers", "AFC_WC_Qualifiers", "Asian_Cup_Qualifiers", "CAF_WC_Qualifiers",
+    "CONMEBOL_WC_Qualifiers", "Concacaf_WC_Qualifiers", "UEFA_Euro_Qualifiers",
+    "UEFA_WC_Qualifiers", "Intl_Friendlies",
+})
+DATED_NAME_RE = re.compile(r"qualif|friendl", re.I)
+
+# FBref & Understat league code -> Opta competition code
+FBREF_LEAGUE_TO_OPTA = {
+    "ENG": "EPL", "ESP": "La_Liga", "GER": "Bundesliga", "ITA": "Serie_A", "FRA": "Ligue_1",
+    "UCL": "UCL", "UEL": "UEL", "UECL": "Conference_League", "FA_CUP": "FA_Cup", "EFL_CUP": "EFL_Cup",
+    "NED": "Eredivisie", "POR": "Primeira_Liga", "ENG2": "Championship", "BRA": "Brazilian_Serie_A",
+    "MEX": "Liga_MX", "USA": "MLS", "BEL": "Belgian_First_Division", "WC": "World_Cup", "EURO": "UEFA_Euros",
+}
+UNDERSTAT_LEAGUE_TO_OPTA = {
+    "EPL": "EPL", "ENG": "EPL", "La_Liga": "La_Liga", "La_liga": "La_Liga", "ESP": "La_Liga",
+    "Bundesliga": "Bundesliga", "GER": "Bundesliga", "Serie_A": "Serie_A", "ITA": "Serie_A",
+    "Ligue_1": "Ligue_1", "FRA": "Ligue_1", "RFPL": "Russian_Premier_League",
+}
+
+# Opta player_stats camelCase -> Vega core.player_match_stats columns
+OPTA_TO_PLAYER_STATS = {
+    "minsPlayed": "minutes_played",
+    "goals": "goals",
+    "goalAssist": "assists",
+    "ownGoals": "own_goals",
+    "totalScoringAtt": "total_shots",
+    "ontargetScoringAtt": "shots_on_target",
+    "shotOffTarget": "shots_off_target",
+    "blockedScoringAtt": "blocked_shots",
+    "hitWoodwork": "shots_woodwork",
+    "bigChanceCreated": "big_chances_created",
+    "bigChanceMissed": "big_chances_missed",
+    "penaltyWon": "penalties_won",
+    "attPenMiss": "penalties_missed",
+    "accuratePass": "accurate_passes",
+    "totalPass": "accurate_passes_total",
+    "totalFinalThirdPasses": "passes_into_final_third",
+    "totalAttAssist": "chances_created",
+    "totalCross": "crosses",
+    "accurateCross": "accurate_crosses",
+    "accurateLongBalls": "long_balls_accurate",
+    "totalLongBalls": "long_balls_total",
+    "cornerTaken": "corners",
+    "totalThrows": "throw_ins",
+    "touches": "touches",
+    "touchesInOppBox": "touches_opp_box",
+    "wonContest": "dribbles_succeeded",
+    "totalContest": "dribbles_total",
+    "dispossessed": "dispossessed",
+    "totalOffside": "offsides",
+    "wasFouled": "was_fouled",
+    "totalTackle": "tackles",
+    "lastManTackle": "last_man_tackles",
+    "interception": "interceptions",
+    "totalClearance": "clearances",
+    "headClearance": "headed_clearances",
+    "clearanceOffLine": "clearances_off_line",
+    "outfielderBlock": "shot_blocks",
+    "ballRecovery": "recoveries",
+    "challengeLost": "dribbled_past",
+    "errorLeadToGoal": "errors_led_to_goal",
+    "penaltyConceded": "penalties_conceded",
+    "fouls": "fouls",
+    "duelWon": "duels_won",
+    "duelLost": "duels_lost",
+    "aerialWon": "aerials_won",
+    "saves": "saves",
+    "savedIbox": "saves_inside_box",
+    "divingSave": "diving_saves",
+    "totalHighClaim": "high_claims",
+    "punches": "punches",
+    "accurateKeeperSweeper": "sweeper_actions",
+    "goalsConceded": "goals_conceded",
+    "penaltySave": "penalties_saved",
+}
+
+OPTA_PLAYER_STATS_HEADER = frozenset({
+    "match_id", "match_date", "match_description", "player_id", "player_name",
+    "first_name", "last_name", "shirt_number", "position", "position_side",
+    "formation_place", "formationPlace", "team_id", "team_name", "team_position",
+    "team_formation", "home_score", "away_score", "competition", "season",
+    "dob_raw", "sub_position", "captain", "known_name", "short_first_name", "short_last_name",
+})
+
+# Opta position slot -> Vega core.players / lineup_players position_id
+OPTA_POSITION_ID = {
+    "goalkeeper": 11,
+    "defender": 32,
+    "wing back": 35,
+    "defensive midfielder": 65,
+    "midfielder": 75,
+    "attacking midfielder": 85,
+    "striker": 105,
+    "forward": 105,
+}
+
+# Nationality text/ISO2 -> ISO3 (best-effort normalization for opta_players.nationality)
+COUNTRY_NAME_TO_ISO3 = {
+    "england": "ENG", "france": "FRA", "spain": "ESP", "germany": "GER", "italy": "ITA",
+    "portugal": "POR", "netherlands": "NED", "belgium": "BEL", "brazil": "BRA", "argentina": "ARG",
+    "scotland": "SCO", "wales": "WAL", "ireland": "IRL", "republic of ireland": "IRL",
+    "northern ireland": "NIR", "switzerland": "SUI", "austria": "AUT", "denmark": "DEN",
+    "sweden": "SWE", "norway": "NOR", "finland": "FIN", "poland": "POL", "croatia": "CRO",
+    "serbia": "SRB", "czech republic": "CZE", "czechia": "CZE", "turkey": "TUR", "turkiye": "TUR",
+    "greece": "GRE", "ukraine": "UKR", "romania": "ROU", "hungary": "HUN", "slovakia": "SVK",
+    "slovenia": "SVN", "bulgaria": "BUL", "iceland": "ISL", "israel": "ISR", "russia": "RUS",
+    "usa": "USA", "united states": "USA", "canada": "CAN", "mexico": "MEX", "colombia": "COL",
+    "uruguay": "URU", "chile": "CHL", "ecuador": "ECU", "peru": "PER", "paraguay": "PAR",
+    "venezuela": "VEN", "bolivia": "BOL", "japan": "JPN", "south korea": "KOR", "korea republic": "KOR",
+    "australia": "AUS", "saudi arabia": "KSA", "morocco": "MAR", "senegal": "SEN", "nigeria": "NGA",
+    "egypt": "EGY", "algeria": "ALG", "tunisia": "TUN", "cameroon": "CMR", "ghana": "GHA",
+    "ivory coast": "CIV", "cote d'ivoire": "CIV", "mali": "MLI", "guinea": "GUI", "south africa": "RSA",
+}
+
+
+def camel_to_snake(name: str) -> str:
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()
+
+
+def normalize_country_code(raw) -> str | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if not val:
+        return None
+    if len(val) == 3 and val.isalpha():
+        return val.upper()
+    return COUNTRY_NAME_TO_ISO3.get(val.lower())
+
+
+def parse_date(raw) -> date | None:
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    text = str(raw).strip()
+    if not text or text.lower() in ("nan", "nat", "none", "null"):
+        return None
+    text = text[:10]
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def safe_int(val, *, lo: int | None = None, hi: int | None = None, strict_exact: bool = False) -> int | None:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return int(val)
+    if isinstance(val, int):
+        out = val
+    elif isinstance(val, float):
+        if not math.isfinite(val):
+            return None
+        if strict_exact and not val.is_integer():
+            raise ValueError(f"LOSSY_INT_CONVERSION: {val}")
+        out = int(round(val))
+    else:
+        s = str(val).strip()
+        if not s or s.lower() in ("nan", "none", "null", "na", ""):
+            return None
+        try:
+            f = float(s)
+        except ValueError:
+            return None
+        if not math.isfinite(f):
+            return None
+        if strict_exact and not f.is_integer():
+            raise ValueError(f"LOSSY_INT_CONVERSION: {s}")
+        out = int(round(f))
+    if lo is not None and out < lo:
+        return None
+    if hi is not None and out > hi:
+        return None
+    return out
+
+
+def safe_smallint(val, *, strict_exact: bool = False) -> int | None:
+    return safe_int(val, lo=-32768, hi=32767, strict_exact=strict_exact)
+
+
+def safe_bigint(val, *, strict_exact: bool = False) -> int | None:
+    return safe_int(val, lo=-(1 << 63), hi=(1 << 63) - 1, strict_exact=strict_exact)
+
+
+def safe_real(val) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f):
+        return None
+    return f
+
+
+def safe_str(val) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, float) and not math.isfinite(val):
+        return None
+    s = str(val).strip()
+    if not s or s.lower() in ("nan", "none", "null", "na"):
+        return None
+    return s
+
+
+def competition_meta(code: str) -> tuple[str, str | None, str, int, bool, bool, tuple[str, ...]]:
+    """Return (name, country_code, kind, tier, calendar_year, is_national, aliases)."""
+    if code in COMPETITIONS:
+        return COMPETITIONS[code]
+    human = code.replace("_", " ").strip()
+    is_nat = bool(DATED_NAME_RE.search(code) or "world_cup" in code.lower() or "nations" in code.lower())
+    kind = "international" if is_nat else ("cup" if "cup" in code.lower() or "pokal" in code.lower() or "copa" in code.lower() or "coupe" in code.lower() or "trophee" in code.lower() else "league")
+    return (human, None, kind, 3, False, is_nat, (human,))
+
+
+def resolve_season_id(competition: str | None, season_raw: str | None, match_day: date | None = None) -> int | None:
+    """Resolve Vega season_id (starting year, e.g. 2021 for 2021/2022) or None if before 2021/2022."""
+    comp = (competition or "").strip()
+    raw = (str(season_raw or "")).strip()
+    if comp in DATED_COMPETITIONS or DATED_NAME_RE.search(comp):
+        if match_day is None:
+            return None
+        if match_day < FIRST_DAY:
+            return None
+        sid = match_day.year if match_day.month >= 7 else match_day.year - 1
+        return sid if sid >= FIRST_SEASON else None
+
+    # Normalize "2024-2025" -> "2024/2025", "2022 Qatar" -> "2022"
+    m_split = re.match(r"^([12]\d{3})[-/]([12]\d{3})$", raw)
+    if m_split:
+        y1, y2 = int(m_split.group(1)), int(m_split.group(2))
+        if y2 == y1 + 1:
+            return y1 if y1 >= FIRST_SEASON else None
+    m_year = re.match(r"^([12]\d{3})(?:\s.*)?$", raw)
+    if m_year:
+        y = m_year.group(1)
+        t_name = TOURNAMENT_NAMES.get(comp)
+        label = sporting_season(y, league_name=t_name)
+        if label:
+            sid = int(label.split("/")[0])
+            return sid if sid >= FIRST_SEASON else None
+
+    # Fallback on match_date when season label is malformed
+    if match_day is not None and match_day >= FIRST_DAY:
+        sid = match_day.year if match_day.month >= 7 else match_day.year - 1
+        return sid if sid >= FIRST_SEASON else None
+    return None
+
+
+def classify_asset(release_tag: str, name: str) -> str | None:
+    """Return handler key if asset belongs to A+B+C+D scope, else None (skip Bloc E / R binaries)."""
+    if release_tag == "opta-latest":
+        if name in OPTA_CORE_ASSETS:
+            return name.removesuffix(".parquet")
+        if OPTA_EVENTS_RE.fullmatch(name):
+            return "opta_match_actions"
+        return None
+    if release_tag == "fbref-latest" and name in FBREF_ASSETS:
+        return f"fbref_{name.removesuffix('.parquet')}"
+    if release_tag == "understat-latest" and name in UNDERSTAT_ASSETS:
+        return name.removesuffix(".parquet")
+    return None
+
+
+def asset_sort_key(asset: dict) -> tuple[int, str]:
+    """Deterministic processing order: fixtures -> players/squads -> lineups -> events/shots -> stats -> xmetrics -> actions -> fbref -> understat."""
+    tag = asset["release_tag"]
+    name = asset["name"]
+    order = {
+        ("opta-latest", "opta_fixtures.parquet"): 10,
+        ("opta-latest", "opta_players.parquet"): 20,
+        ("opta-latest", "squads.parquet"): 25,
+        ("opta-latest", "opta_lineups.parquet"): 30,
+        ("opta-latest", "opta_events.parquet"): 40,
+        ("opta-latest", "opta_shot_events.parquet"): 50,
+        ("opta-latest", "opta_shots.parquet"): 55,
+        ("opta-latest", "opta_player_stats.parquet"): 60,
+        ("opta-latest", "opta_xmetrics_bymatch.parquet"): 70,
+        ("fbref-latest", "metadata.parquet"): 200,
+        ("fbref-latest", "summary.parquet"): 210,
+        ("fbref-latest", "passing.parquet"): 220,
+        ("fbref-latest", "passing_types.parquet"): 225,
+        ("fbref-latest", "defense.parquet"): 230,
+        ("fbref-latest", "possession.parquet"): 240,
+        ("fbref-latest", "misc.parquet"): 250,
+        ("fbref-latest", "keeper.parquet"): 260,
+        ("fbref-latest", "shots.parquet"): 270,
+        ("understat-latest", "understat_metadata.parquet"): 300,
+        ("understat-latest", "understat_roster.parquet"): 310,
+        ("understat-latest", "understat_shots.parquet"): 320,
+    }
+    if (tag, name) in order:
+        return (order[(tag, name)], name)
+    if tag == "opta-latest" and OPTA_EVENTS_RE.fullmatch(name):
+        return (100, name)
+    return (999, name)
+
+
+def discover_github_assets(token: str | None = None, releases: tuple[str, ...] = ("opta-latest", "fbref-latest", "understat-latest")) -> list[dict]:
+    """Fetch release metadata from GitHub API and return A+B+C+D assets in dependency order."""
+    headers = {"User-Agent": "vega-sport-panna-sync", "Accept": "application/vnd.github+json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    found = []
+    for tag in releases:
+        url = f"{GITHUB_API}/repos/{REPO}/releases/tags/{tag}"
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            rel = json.loads(resp.read().decode("utf-8"))
+        for a in rel.get("assets", []):
+            name = a.get("name", "")
+            if classify_asset(tag, name) is None:
+                continue
+            digest = (a.get("digest") or "").removeprefix("sha256:") or None
+            found.append({
+                "release_tag": tag,
+                "name": name,
+                "size": int(a.get("size") or 0),
+                "updated_at": a.get("updated_at"),
+                "sha256": digest,
+                "url": a.get("browser_download_url"),
+            })
+    found.sort(key=asset_sort_key)
+    return found
