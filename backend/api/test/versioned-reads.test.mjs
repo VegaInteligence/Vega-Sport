@@ -120,10 +120,10 @@ test("a club's and a player's own reads: the publication's answer, validated by 
     assert.deepEqual(body.pagination, pinned.body.pagination, path);
     assert.match(body.meta.version, /^[a-f0-9]{16}$/);
     assert.match(response.headers.get("etag"), /^W\/"versioned-[a-f0-9]{64}"$/);
-    // Unchanged for whoever holds it: the actor's ids, then the version.
+    // Unchanged for whoever holds it: the version alone (actor ids cached for 60 s per #142).
     const again = await get(path, { "if-none-match": response.headers.get("etag") });
     assert.equal(again.response.status, 304, path);
-    assert.equal(queries(again.response), 2);
+    assert.equal(queries(again.response), 1);
   }
   // The pages after the first name the version the first gave.
   const first = (await get(club + "&include=appearances&limit=2")).body;
@@ -178,11 +178,11 @@ test("GH139-b–e: a club's validators follow its matches to come's forecasts, n
   const others = async () => Promise.all([club, league, player].map(async (path) => (await get(path)).body.meta.version));
   const start = await Promise.all(paths.map((path) => read(path))), kept = await others();
   assert.deepEqual(start.map((r) => r.forecast), Array(3).fill({ home: 0.5123, draw: 0.2501, away: 0.2376 }));
-  // GH139-d: nothing changed: a 304, in two statements for the versioned reads.
+  // GH139-d: nothing changed: a 304, in one statement for the versioned reads (actor ids cached per #142).
   for (const [i, path] of paths.entries()) {
     const again = await get(path, { "if-none-match": start[i].etag });
     assert.equal(again.response.status, 304, path);
-    if (i < 2) assert.equal(queries(again.response), 2, path);
+    if (i < 2) assert.equal(queries(again.response), 1, path);
   }
   await owner.query(`CREATE TEMP TABLE gh139 AS SELECT * FROM agg.match_forecasts WHERE ${M6}`);
   try {

@@ -144,6 +144,7 @@ def migrate(conn, *, vector=False):
     lock = "SELECT pg_advisory_xact_lock(hashtextextended('vega_v2_migrate',0))"
     table = "SELECT to_regclass('ops.schema_migrations')"
     with conn.transaction():
+        conn.execute("SET LOCAL lock_timeout = '3s'")
         conn.execute(lock)
         if not conn.execute(table).fetchone()[0]:
             if conn.execute(
@@ -164,6 +165,7 @@ def migrate(conn, *, vector=False):
     for name, source in sources:
         checksum = hashlib.sha256(source.encode()).digest()
         with conn.transaction():
+            conn.execute("SET LOCAL lock_timeout = '3s'")
             conn.execute(lock)
             applied = conn.execute(
                 "SELECT checksum FROM ops.schema_migrations WHERE version=%s", (name,)
@@ -182,6 +184,7 @@ def migrate(conn, *, vector=False):
     # that failed is made again by the next run. A run that applied nothing to an up-to-date map tracks nothing (and
     # needs no privilege of the owner).
     with conn.transaction():
+        conn.execute("SET LOCAL lock_timeout = '3s'")
         conn.execute(lock)
         if (conn.execute("SELECT to_regprocedure('ops.data_tracking_stale()')").fetchone()[0]
                 and conn.execute("SELECT ops.data_tracking_stale()").fetchone()[0]):
@@ -213,6 +216,7 @@ class Store:
     def __init__(self, conn):
         self.conn = conn
         self._versions = set()
+        self._fetch_log_months = set()
         self.columns = {}
         for table, col in conn.execute(
             "SELECT table_name,column_name FROM information_schema.columns WHERE table_schema='core'"
@@ -1001,21 +1005,41 @@ class Store:
         global_key=None,
     ):
         at = event["fetched_at"]
-        with self.conn.transaction():
-            self.conn.execute("SELECT ops.ensure_fetch_log_partition(%s)", (at,))
-            self.conn.execute(
-                "INSERT INTO ops.fetch_log(family,entity_type,entity_id,competition_season_id,target_date,global_key,http_status,error_code,request_id,duration_ms,fetched_at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                (
-                    family,
-                    entity_type,
-                    entity_id,
-                    competition_season_id,
-                    target_date,
-                    global_key,
-                    event["status"],
-                    event["error_code"],
-                    event["request_id"],
-                    event["duration_ms"],
-                    at,
-                ),
-            )
+        month = (
+            (at.astimezone(timezone.utc) if at.tzinfo else at).strftime("%Y%m")
+            if isinstance(at, datetime)
+            else None
+        )
+        insert_sql = (
+            "INSERT INTO ops.fetch_log(family,entity_type,entity_id,competition_season_id,target_date,"
+            "global_key,http_status,error_code,request_id,duration_ms,fetched_at) "
+            "VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
+        )
+        params = (
+            family,
+            entity_type,
+            entity_id,
+            competition_season_id,
+            target_date,
+            global_key,
+            event["status"],
+            event["error_code"],
+            event["request_id"],
+            event["duration_ms"],
+            at,
+        )
+        try:
+            with self.conn.transaction():
+                if month is None or month not in self._fetch_log_months:
+                    self.conn.execute("SELECT ops.ensure_fetch_log_partition(%s)", (at,))
+                self.conn.execute(insert_sql, params)
+            if month is not None:
+                self._fetch_log_months.add(month)
+        except psycopg.errors.CheckViolation:
+            if month is None or month not in self._fetch_log_months:
+                raise
+            self._fetch_log_months.discard(month)
+            with self.conn.transaction():
+                self.conn.execute("SELECT ops.ensure_fetch_log_partition(%s)", (at,))
+                self.conn.execute(insert_sql, params)
+            self._fetch_log_months.add(month)

@@ -85,7 +85,10 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # GH278 native: fbref and understat providers for frozen historical PannaData sources.
          "187_core_providers_fbref_understat.sql",
          # GH278 native: strictly typed PannaData A+B+C+D tables, sync state, identity review, family provenance.
-         "188_pannadata_native_tables.sql"]
+         "188_pannadata_native_tables.sql",
+         # PERF-API-BDD (#174, #175, #176, #177, #178, #180, #184): search indexes, view joins, stmt archive guards,
+         # O(1) version_totals counter, incremental refresh_editions, hot-table reloptions, fetch_log retention, archive pruning.
+         "189_bdd_optimisations.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603
