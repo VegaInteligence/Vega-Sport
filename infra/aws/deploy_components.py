@@ -33,7 +33,10 @@ FORCE_ALL_EXACT = {
     "backend/certs/rds-us-east-2.pem",
     "backend/api/src/live.mjs",
     "backend/api/src/http.mjs",
-    "backend/vega/sources/normalize.py",
+    "backend/vega/sources/__init__.py",
+    "backend/vega/store.py",
+    "backend/vega/normalize.py",
+    "backend/vega/seasons.py",
     "infra/aws/database.yaml",
     "infra/aws/worker.yaml",
     "infra/aws/live.yaml",
@@ -191,7 +194,7 @@ def git_changed(git_dir, base, target):
         check = subprocess.run(["git", "--git-dir", git_dir, "cat-file", "-e", f"{rev}^{{commit}}"], capture_output=True)
         if check.returncode != 0:
             return None
-    done = subprocess.run(["git", "--git-dir", git_dir, "diff", "--name-only", base, target], capture_output=True, text=True)
+    done = subprocess.run(["git", "--git-dir", git_dir, "diff", "--no-renames", "--name-only", base, target], capture_output=True, text=True)
     if done.returncode != 0:
         return None
     return [line.strip() for line in done.stdout.splitlines() if line.strip()]

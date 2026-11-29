@@ -2050,9 +2050,20 @@ class DeployFlowTest(unittest.TestCase):
                 "backend/api/src/http.mjs",
                 "infra/aws/transport.mjs",
                 "backend/vega/live/ingestor.py",
-                "backend/vega/sources/normalize.py",
+                "backend/vega/sources/__init__.py",
+                "backend/vega/store.py",
+                "backend/vega/normalize.py",
+                "backend/vega/seasons.py",
             ):
                 self.assertEqual(deploy_components.classify_path(live_path, patterns), {"all"}, live_path)
+            # Codex P2 on PR #300: renaming a deployed file into an excluded test directory must still include its source path.
+            self.repo.write("backend/api/src/_rename_probe.mjs", "export const probe = 1;\n")
+            c_before = self.repo.commit("add rename probe")
+            (self.repo.path / "backend/api/src/_rename_probe.mjs").rename(self.repo.path / "backend/api/test/_rename_probe.mjs")
+            c_after = self.repo.commit("move probe into tests")
+            changed_paths = deploy_components.git_changed(str(self.repo.path / ".git"), c_before, c_after)
+            self.assertIn("backend/api/src/_rename_probe.mjs", changed_paths)
+            self.repo.checkout(commit_full)
         with self.subTest("missing deployed state history falls back safely to all"):
             fresh_state = json.loads(json.dumps(multi_run.state))
             doc = json.loads(fresh_state["s3"]["buckets"][STATE_BUCKET][STATE_KEY]["body"])
