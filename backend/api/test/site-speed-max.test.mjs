@@ -100,6 +100,60 @@ test("SITE-SPEED-3: home SWR is 3600s, versionedReads advertises home/home-local
   assert.match(cc, /stale-while-revalidate=3600/);
 });
 
+test("SITE-SPEED-12: clean homeReadQuery computes live alphabetical rank after joining current team names", { skip }, async () => {
+  const { sql } = homeReadQuery(
+    { scope: { season: "2025/2026", leagueIds: ["l_3FJFUl"] }, archive: false },
+    new URLSearchParams({ season: "2025/2026", leagues: "l_3FJFUl" }),
+    context.now,
+    { seasonId: 2025, ids: [1] },
+  );
+  const cleanSection = sql.slice(sql.indexOf("clean_ranked AS"), sql.indexOf("league_sides AS"));
+  assert.match(cleanSection, /row_number\(\)\s+OVER\(/, "clean_ranked must compute rank from live joined e.name/e.team_id");
+
+  await withAdminDb((db) => db.query("SELECT ops.refresh_editions()"));
+  // Verify on live DB: update a tied team's name without marking ops.dirty_editions
+  const tied = await withAdminDb(async (db) => {
+    const { rows } = await db.query(
+      `SELECT f.competition_season_id, f.team_id, t.name, f.points, f.difference, f.goals_for, f.rank
+       FROM agg.edition_table_form f JOIN core.teams t ON t.id = f.team_id
+       WHERE f.competition_season_id = 1
+       ORDER BY f.points DESC, f.difference DESC, f.goals_for DESC, f.rank`,
+    );
+    return rows;
+  });
+  // Temporarily set two teams to identical points/gd/gf in agg.edition_table_form (clean edition) and flip name order
+  if (tied.length >= 2) {
+    const [a, b] = tied;
+    const origA = a.name;
+    const origB = b.name;
+    await withAdminDb(async (db) => {
+      await db.query(
+        `UPDATE agg.edition_table_form
+         SET points = 999, difference = 50, goals_for = 80
+         WHERE competition_season_id = 1 AND team_id IN ($1, $2)`,
+        [a.team_id, b.team_id],
+      );
+      await db.query("UPDATE core.teams SET name = 'ZZZ Tie Club' WHERE id = $1", [a.team_id]);
+      await db.query("UPDATE core.teams SET name = 'AAA Tie Club' WHERE id = $1", [b.team_id]);
+    });
+    try {
+      const res = await get("/api/read/home?season=2025/2026&leagues=l_3FJFUl");
+      assert.equal(res.response.status, 200);
+      const table = res.body.data.tables?.[0]?.rows || [];
+      const rowA = table.find((r) => r.name === "ZZZ Tie Club");
+      const rowB = table.find((r) => r.name === "AAA Tie Club");
+      assert.ok(rowA && rowB, "both renamed tied teams must appear in home table");
+      assert.ok(rowB.rank < rowA.rank, `AAA Tie Club (rank ${rowB.rank}) must rank ahead of ZZZ Tie Club (rank ${rowA.rank}) without dirtying edition`);
+    } finally {
+      await withAdminDb(async (db) => {
+        await db.query("UPDATE core.teams SET name = $1 WHERE id = $2", [origA, a.team_id]);
+        await db.query("UPDATE core.teams SET name = $1 WHERE id = $2", [origB, b.team_id]);
+        await db.query("SELECT ops.refresh_editions(ARRAY[1])");
+      });
+    }
+  }
+});
+
 test("SITE-SPEED-4: archive TTL is 3600s and search TTL is 240s", { skip }, async () => {
   const search = await get("/api/search?q=durand&season=2025/2026");
   assert.equal(search.response.status, 200);

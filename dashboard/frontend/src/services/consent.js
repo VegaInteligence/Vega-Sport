@@ -76,6 +76,16 @@ export function isMeasurementGranted() {
   return measurementGranted;
 }
 
+/**
+ * Duration (ms) for the `content_ready` RUM event: initial document load reports
+ * `performance.now()` from navigation start; subsequent SPA `PageWorkspace` mounts
+ * report elapsed time since that mount started so session age is never reported.
+ */
+export function measureContentReadyMs(nowMs, mountedAtMs, isInitial) {
+  const delta = isInitial ? nowMs : nowMs - mountedAtMs;
+  return Math.max(0, Math.round(Number.isFinite(delta) ? delta : 0));
+}
+
 /** Shows the banner again with the current choice (the footer's « Cookies »). */
 export function openConsentSettings() {
   if (typeof window !== "undefined") window.dispatchEvent(new Event(CONSENT_OPEN_EVENT));

@@ -87,15 +87,19 @@ Mesurés sur la base ensemencée `vega_v2_api_node_test` après migration `191_s
 
 ## Résultats des suites de tests
 
-- **Tests rouges-avant-code (`SITE-SPEED-1`..`9`)** :
+- **Tests rouges-avant-code (`SITE-SPEED-1`..`12`)** :
   - `backend/tests/test_site_speed_optimisations.py` : **2/2 FAIL avant → 2/2 PASS après**
-  - `backend/api/test/site-speed-max.test.mjs` : **4/4 FAIL avant → 4/4 PASS après**
-  - `tests/site-speed-max.test.mjs` : **6/6 FAIL avant → 6/6 PASS après**
+  - `backend/api/test/site-speed-max.test.mjs` : **4/4 FAIL avant → 4/4 PASS après** (+ `SITE-SPEED-12` Codex P2 : **FAIL avant → PASS après**, 5/5)
+  - `tests/site-speed-max.test.mjs` : **6/6 FAIL avant → 6/6 PASS après** (+ `SITE-SPEED-10` & `SITE-SPEED-11` Codex P2 : **2/2 FAIL avant → 2/2 PASS après**, 8/8)
+- **Correctifs revue Codex PR #307 (3 P2, 0 P0/P1, 0 alerte sécurité)** :
+  - `SITE-SPEED-10` (`PageWorkspace.jsx`, `consent.js`) : durée `content_ready` calculée relativement au montage de `PageWorkspace` lors des navigations SPA (jamais l'âge cumulatif de session).
+  - `SITE-SPEED-11` (`visitor-country.js`) : requête `/api/visitor-country` partagée par `WeakMap(fetcher)` isolée des signaux `AbortController` individuels (un démontage/Strict Mode d'un appelant n'annule plus les autres abonnés).
+  - `SITE-SPEED-12` (`home.mjs`) : calcul de `rank` via `row_number() OVER (...)` directement dans `clean_ranked` après jointure des identités courantes (`e.name`, `e.team_id`) sur les ~200 lignes précalculées, garantissant un départage alphabétique exact après renommage d'un club sans invalider toute l'édition.
 - **Suites Python critiques** (`test_site_speed_optimisations`, `test_bdd_optimisations`, `test_calculator`, `test_roles`, `test_archive_removal_guards`, `test_deploy_migrations`, `test_data_versions`, `test_open_matchday_window`, `test_ci_zones`) : **106/106 PASS** (36,86 s)
 - **Worker DB** (`backend/tests/test_worker.py`) : **48/48 PASS** (21,96 s)
 - **Cache CloudFront** (`backend/tests/test_api_cache_behaviors.py`) : **10/10 PASS**
-- **Read API complet** (`npm test --prefix backend/api`) : **455/455 PASS** (0 échec, 0 sauté, 191,69 s)
+- **Read API complet** (`npm test --prefix backend/api`) : **455/455 PASS** (0 échec, 0 sauté, 191,69 s) + **25/25 PASS** sur `site-speed-max` / `home` / `home-importance` après correctifs Codex P2
 - **Account API** (`npm test --prefix backend/account`, sans DSN compte local) : **82/82 PASS** (31 tests DB sautés localement, exécutés en CI)
-- **Site complet** (`node --test tests/*.test.mjs`) : **1 155/1 155 PASS** (0 échec, 8,95 s)
+- **Site complet** (`node --test tests/*.test.mjs`) : **1 157/1 157 PASS** (0 échec, 8,93 s)
 - **Build Next.js production** (`cd dashboard && bun run build`) : **PASS** (1,87 s, 20/20 pages statiques, route `/calendrier` supprimée)
 - **Packages Lambda** (`infra/aws/package_api.py`) : `api` **145 Ko**, `live` **4,8 Ko**, `account-front` **14 Ko**, `account-store` **36 Ko** — tous sous budget, 4/4 vérifications hors-ligne OK.

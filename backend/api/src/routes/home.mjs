@@ -201,7 +201,8 @@ dirty AS MATERIALIZED (
  SELECT competition_season_id FROM api.dirty_editions WHERE competition_season_id=ANY(${ids}::int[])
 ), clean_ranked AS (
  SELECT e.league_id,e.team_id,e.name,e.image_url,e.scheduled,e.played,e.points,e.goals_for,e.goals_against,
- e.clean_sheets,e.streak,e.results,e.cumulative,e.difference,e.form,e.rank
+ e.clean_sheets,e.streak,e.results,e.cumulative,e.difference,e.form,
+ row_number() OVER(PARTITION BY e.league_id ORDER BY e.points DESC,e.difference DESC,e.goals_for DESC,${normalizedSql("e.name")},e.name COLLATE "C",e.team_id)::int rank
  FROM api.edition_table_form e
  WHERE ${inScope("e")} AND NOT EXISTS(SELECT 1 FROM dirty d WHERE d.competition_season_id=e.competition_season_id)
  AND (e.league_id=ANY(${simpleLeagues}) OR e.league_id=ANY(${uefa}))${fence}

@@ -6,6 +6,7 @@ import nextConfig from "../dashboard/frontend/next.config.mjs";
 import { prepareHomeBootstrap } from "../dashboard/frontend/src/server/home-bootstrap.js";
 import { searchIdentities } from "../dashboard/frontend/src/services/global-search-client.js";
 import { acceptanceTelemetryURLs } from "../dashboard/frontend/src/services/navigation-acceptance.js";
+import { fetchVisitorCountry } from "../dashboard/frontend/src/services/visitor-country.js";
 
 const FRONTEND = path.resolve("dashboard/frontend");
 const read = (rel) => fs.readFileSync(path.join(FRONTEND, rel), "utf8");
@@ -122,4 +123,47 @@ test("SITE-SPEED-9: PageWorkspace marks vega:content and acceptanceTelemetryURLs
   const urls = acceptanceTelemetryURLs([{ dataset: { sdkn: "@vercel/analytics/next" } }], "https://vegasport.vercel.app/");
   assert.ok(urls.has("https://vegasport.vercel.app/_vercel/insights/view"));
   assert.ok(urls.has("https://vegasport.vercel.app/_vercel/insights/event"), "acceptanceTelemetryURLs must allow /_vercel/insights/event");
+});
+
+test("SITE-SPEED-10: PageWorkspace measures SPA navigation readiness relative to mount start, not session age", async () => {
+  const ws = read("src/components/PageWorkspace.jsx");
+  assert.match(ws, /measureContentReadyMs/, "PageWorkspace must compute relative SPA duration via measureContentReadyMs");
+  const { measureContentReadyMs } = await import("../dashboard/frontend/src/services/consent.js");
+  assert.equal(typeof measureContentReadyMs, "function", "measureContentReadyMs must be exported from consent.js");
+  assert.equal(measureContentReadyMs(1420.4, 100, true), 1420, "initial document load reports full performance.now()");
+  assert.equal(measureContentReadyMs(300180.6, 300020.2, false), 160, "SPA navigation subtracts mount start time");
+  assert.equal(measureContentReadyMs(50, 80, false), 0, "clamps negative clock deltas to 0");
+});
+
+test("SITE-SPEED-11: fetchVisitorCountry isolates caller abort signals from shared inflight request", async () => {
+  const origWindow = globalThis.window;
+  const store = new Map();
+  globalThis.window = {
+    localStorage: {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+    },
+  };
+  try {
+    let calls = 0;
+    let resolveFetch;
+    const fakeFetch = (_url, init) => {
+      calls += 1;
+      return new Promise((resolve, reject) => {
+        init?.signal?.addEventListener?.("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+        resolveFetch = () => resolve({ ok: true, json: async () => ({ country: "FR" }) });
+      });
+    };
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const p1 = fetchVisitorCountry({ signal: ac1.signal, fetcher: fakeFetch, timeoutMs: 2500 });
+    ac1.abort();
+    const p2 = fetchVisitorCountry({ signal: ac2.signal, fetcher: fakeFetch, timeoutMs: 2500 });
+    assert.equal(await p1, null, "aborted first caller resolves null immediately");
+    resolveFetch();
+    assert.equal(await p2, "FR", "second caller must still receive FR when first caller aborted");
+    assert.equal(calls, 1, "shared request must be fetched once without being cancelled by first caller");
+  } finally {
+    globalThis.window = origWindow;
+  }
 });
