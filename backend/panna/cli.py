@@ -185,9 +185,11 @@ def classify_one(entry, scratch, as_of, out, keys, session, digests, index):
     if dataset.depends and index.get("failed"):
         raise Failure("DEPENDENCY_MISSING", asset.name, needs=dataset.depends)
     try:
-        path, _ = sources.fetch(asset, scratch)
+        path, owned = sources.fetch(asset, scratch)
         entry["path"] = str(path)
         entry["sha256"] = asset.sha256
+        if owned:
+            entry["owned"] = True
         indexed = checked(dataset, path, asset.name)
     except (Failure, sources.SourceError):
         if dataset is registry.FIXTURES:
@@ -202,7 +204,8 @@ def classify_one(entry, scratch, as_of, out, keys, session, digests, index):
     else:
         if index["decided"] is None and session is not None and session.read(lambda c: c.execute(INDEX_LOAD).fetchone()):
             rows = session.read(lambda c: c.execute(
-                "SELECT key, state, reason, day, vega_season FROM panna.scope WHERE dataset = 'opta_fixtures'").fetchall())
+                "SELECT key, state, reason, day, vega_season FROM panna.scope WHERE dataset = 'opta_fixtures' AND reason <> 'REMOVED'"
+            ).fetchall())
             index["decided"] = {k: scope.Decision(s, r, d, v) for k, s, r, d, v in rows} or None
         if index["decided"] is None:
             raise Failure("DEPENDENCY_MISSING", asset.name, needs="opta_fixtures")
@@ -286,16 +289,17 @@ def cmd_prep(args, out):
     return 0
 
 
-def run_with(args, out, plan, token=None):
-    url = database_url(args)
-    try:
-        session = Session(url, via=args.via, out=out)
-    except AlreadyRunning:
-        out.emit("run_end", status="already_running", reason="ALREADY_RUNNING")
-        return 4
-    except psycopg.OperationalError as error:
-        out.emit("run_end", status="failed", reason="CONNECTION_FAILED", sqlstate=getattr(error, "sqlstate", None))
-        return 1
+def run_with(args, out, plan, token=None, session=None):
+    if session is None:
+        url = database_url(args)
+        try:
+            session = Session(url, via=args.via, out=out)
+        except AlreadyRunning:
+            out.emit("run_end", status="already_running", reason="ALREADY_RUNNING")
+            return 4
+        except psycopg.OperationalError as error:
+            out.emit("run_end", status="failed", reason="CONNECTION_FAILED", sqlstate=getattr(error, "sqlstate", None))
+            return 1
     bounds = bounds_of(args, plan.get("bounds"))
     plan["bounds"] = bounds
     try:
@@ -342,34 +346,44 @@ def cmd_run(args, out):
 
 def cmd_retry(args, out):
     """Resume a run that did not complete, with its plan and bounds; never one a later run has overtaken (GH278-av):
-    its remaining assets would become current over newer generations, with an older as-of."""
+    its remaining assets would become current over newer generations, with an older as-of. Acquires the loader lock
+    before reading staleness and keeps it across run_with so no run can complete in between (GH278.C-d)."""
     url = database_url(args)
-    session = Session(url, via=args.via, lock=False)
+    try:
+        session = Session(url, via=args.via, out=out)
+    except AlreadyRunning:
+        out.emit("run_end", status="already_running", reason="ALREADY_RUNNING")
+        return 4
+    except psycopg.OperationalError as error:
+        out.emit("run_end", status="failed", reason="CONNECTION_FAILED", sqlstate=getattr(error, "sqlstate", None))
+        return 1
+    handed_off = False
     try:
         query = "SELECT run_id, token, plan FROM panna.runs WHERE status <> 'complete'"
         found = session.read(lambda c: c.execute(
             query + (" AND run_id = %s" if args.run else "") + " ORDER BY run_id DESC LIMIT 1",
             (args.run,) if args.run else ()).fetchone())
-        if found is not None:
-            run_id, token, plan = found
-            streams = [(a["origin"], a["container"], a["name"]) for a in plan["assets"]]
-            later = session.read(lambda c: c.execute(
-                """SELECT max(run_id) FROM (
-                     SELECT run_id FROM panna.runs WHERE run_id > %s AND status = 'complete'
-                     UNION ALL
-                     SELECT l.run_id FROM panna.loads l JOIN panna.streams s ON s.stream_id = l.stream_id
-                     WHERE l.run_id > %s AND l.status = 'complete'
-                       AND (s.origin, s.container, s.name) IN (SELECT * FROM unnest(%s::text[], %s::text[], %s::text[]))) later""",
-                (run_id, run_id, [o for o, _, _ in streams], [c for _, c, _ in streams], [n for _, _, n in streams])).fetchone()[0])
+        if found is None:
+            out.emit("run_end", status="complete", reason="NOTHING_TO_RETRY")
+            return 0
+        run_id, token, plan = found
+        streams = [(a["origin"], a["container"], a["name"]) for a in plan["assets"]]
+        later = session.read(lambda c: c.execute(
+            """SELECT max(run_id) FROM (
+                 SELECT run_id FROM panna.runs WHERE run_id > %s AND status = 'complete'
+                 UNION ALL
+                 SELECT l.run_id FROM panna.loads l JOIN panna.streams s ON s.stream_id = l.stream_id
+                 WHERE l.run_id > %s AND l.status = 'complete'
+                   AND (s.origin, s.container, s.name) IN (SELECT * FROM unnest(%s::text[], %s::text[], %s::text[]))) later""",
+            (run_id, run_id, [o for o, _, _ in streams], [c for _, c, _ in streams], [n for _, _, n in streams])).fetchone()[0])
+        if later is not None and not args.force:
+            raise Refused("RETRY_STALE", run_id=run_id, later_run=later)
+        out.emit("retry", run_id=run_id, forced=bool(later is not None))
+        handed_off = True
+        return run_with(args, out, plan, token=str(token), session=session)
     finally:
-        session.close()
-    if found is None:
-        out.emit("run_end", status="complete", reason="NOTHING_TO_RETRY")
-        return 0
-    if later is not None and not args.force:
-        raise Refused("RETRY_STALE", run_id=run_id, later_run=later)
-    out.emit("retry", run_id=run_id, forced=bool(later is not None))
-    return run_with(args, out, plan, token=str(token))
+        if not handed_off:
+            session.close()
 
 
 def cmd_explain(args, out):
@@ -401,9 +415,9 @@ def cmd_status(args, out):
             "SELECT d.dataset, count(s.segment_id), coalesce(sum(s.rows), 0) FROM panna.datasets d "
             "LEFT JOIN panna.segments s USING (dataset) GROUP BY 1 ORDER BY 1").fetchall()}
         scope_counts = defaultdict(dict)
-        for d, o, n in c.execute("SELECT dataset, outcome, count(*) FROM panna.scope GROUP BY 1, 2 ORDER BY 1, 2").fetchall():
+        for d, o, n in c.execute("SELECT dataset, outcome, count(*) FROM panna.scope WHERE reason <> 'REMOVED' GROUP BY 1, 2 ORDER BY 1, 2").fetchall():
             scope_counts[d][o] = n
-        due = c.execute("SELECT min(next_eligible_on) FROM panna.scope WHERE outcome = 'deferred'").fetchone()[0]
+        due = c.execute("SELECT min(next_eligible_on) FROM panna.scope WHERE outcome = 'deferred' AND reason <> 'REMOVED'").fetchone()[0]
         runs = [{"run_id": r, "as_of": a.isoformat(), "status": s, "reason": why, "rows_written": w}
                 for r, a, s, why, w in c.execute(
                     "SELECT run_id, as_of, status, reason, rows_written FROM panna.runs ORDER BY run_id DESC LIMIT 5").fetchall()]

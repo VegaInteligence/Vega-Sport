@@ -1,5 +1,15 @@
 # WORKLOG — reprise des 24 critères ouverts de l’audit Vega-Sport (19–20 novembre 2026)
 
+## Audit hebdomadaire des revues Codex — GH278.C / GH #296 / VI-179 (29 novembre 2026, branche `fix/codex-weekly-review-fixes`)
+
+- [GitHub #296](https://github.com/VegaInteligence/Vega-Sport/issues/296) et [Linear VI-179](https://linear.app/vegainteligence/issue/VI-179). Audit complet des 96 PR fermées du 23 au 29 novembre 2026 : 46 fils `chatgpt-codex-connector` sur 15 PR, 0 faux positif, 0 alerte sécurité, 41/46 déjà corrigés sur `main`, 1/46 traité (`#281` fil 43 : résolu sur `opta_fixtures` via `#288` et documenté sur `opta_events`), 4/46 bugs encore ouverts sur `#281` (PannaData) et 1 résidu mineur sur `#239` (`player-recent.js`).
+- PannaData (`backend/panna/FAILURE_MODES.md` § 10, `GH278.C-a..d`, tests écrits et vus rouges avant correction) :
+  - `load.py` : `CHURN_GUARD` lève `self.fixtures_failed = True` afin de bloquer `opta_events` sur la même exécution ; une exécution complète et non filtrée d'`opta_fixtures` marque les matchs retirés de la source en `reason = 'REMOVED', next_eligible_on = NULL` (sans migration ni `DELETE`, sans conflit avec les migrations en cours de `#292`), filtrés dans `decide()`, `fixture_index()`, `classify_one()` et `cmd_status()`.
+  - `sources.py` & `cli.py` : `Asset.owned` (booléen) distingue un téléchargement fraîchement créé d'un fichier déjà présent dans le répertoire de préparation ; `classify_one` ne marque `owned = True` que pour les fichiers qu'elle a créés.
+  - `cli.py` (`cmd_retry`) : acquiert la `Session` verrouillée avant de vérifier la fraîcheur du `plan_id` et passe la session directement à `run_with(..., session=session)` pour éviter une course TOCTOU entre deux reprises concurrentes.
+- Frontend (`dashboard/frontend/src/services/player-recent.js`) : `paired()` rend `–` si l'un des deux membres d'une paire (`passesAccurate/passesAttempted`, `duelsWon/duelsLost`, `shotsOnTarget/shots`) manque sur un match sans jamais convertir `null`/`undefined` en `0`.
+- Tests locaux sur PostgreSQL 18.6 jetable : `test_panna` 55/55 OK (123,6 s), `test_panna_s1` 23/23 OK (95,5 s), `test_panna_infra` + `test_ci_zones` 29/29 OK, `tests/player-recent.test.mjs` + `tests/player-recent-render.test.mjs` 18/18 OK.
+
 ## Onboarding à la création de compte (`is_onboarded` AWS + popup sur Vue d'ensemble) — VI-178 / GH294 (29 novembre 2026, branche `feat/vi-178-account-onboarding`)
 
 - **Objectif et décisions validées** ([GitHub #294](https://github.com/VegaInteligence/Vega-Sport/issues/294), [Linear VI-178](https://linear.app/vegainteligence/issue/VI-178/onboarding-a-la-creation-de-compte-is-onboarded-aws-popup-vue)) :
