@@ -24,6 +24,7 @@ from .catalog import (
     safe_str,
 )
 from .reconcile import (
+    _name_keys,
     _names_compatible,
     _player_names_compatible,
     ensure_season,
@@ -657,14 +658,14 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
     pf = pq.ParquetFile(path)
     src_cols = [f.name for f in pf.schema_arrow]
     extra_pairs = []
+    seen_sn: set[str] = set()
     for sc in src_cols:
         if sc in OPTA_PLAYER_STATS_HEADER or sc in OPTA_TO_PLAYER_STATS:
             continue
         sn = camel_to_snake(sc)
-        if sn in extra_db_cols:
+        if sn in extra_db_cols and sn not in seen_sn:
             extra_pairs.append((sc, sn))
-    if "totalCrossNocorner" in src_cols and "total_cross_nocorner" in extra_db_cols:
-        extra_pairs.append(("totalCrossNocorner", "total_cross_nocorner"))
+            seen_sn.add(sn)
 
     pms_target_cols = [
         "season_id", "match_id", "team_id", "player_id", "position_id",
@@ -1023,7 +1024,11 @@ def load_match_actions(conn, path: Path) -> tuple[int, int]:
 # ---------------------------------------------------------------------------
 
 def _match_external_fixtures(conn, provider: str, rows: list[dict]) -> int:
-    """Match FBref/Understat metadata rows to existing Vega matches (season_id >= 2021) by date ± 1d + teams."""
+    """Match FBref/Understat metadata rows to existing Vega matches (season_id >= 2021) by date ± 1d + teams.
+
+    Reads and CPU matching execute outside any transaction (avoiding RDS idle_in_transaction_session_timeout);
+    only the bulk unnest INSERTs execute inside a short transaction.
+    """
     existing_links = set(
         r[0]
         for r in conn.execute(
@@ -1031,11 +1036,21 @@ def _match_external_fixtures(conn, provider: str, rows: list[dict]) -> int:
             (provider,),
         )
     )
-    team_names: dict[int, set[str]] = defaultdict(set)
+    team_keys: dict[int, set[str]] = defaultdict(set)
+    team_cores: dict[int, list[tuple[str, frozenset[str]]]] = defaultdict(list)
+
+    def _index_team(tid: int, name: str):
+        keys, core, forms = _name_keys(name)
+        team_keys[tid].update(keys)
+        if core:
+            team_cores[tid].append((core, forms))
+
     for tid, name in conn.execute("SELECT id, name FROM core.teams WHERE merged_into IS NULL"):
-        team_names[tid].add(name)
+        if name:
+            _index_team(tid, name)
     for tid, name in conn.execute("SELECT entity_id, name FROM core.entity_names WHERE entity_type='team'"):
-        team_names[tid].add(name)
+        if name:
+            _index_team(tid, name)
 
     by_day: dict = defaultdict(list)
     for mid, sid, mday, htid, atid in conn.execute(
@@ -1043,6 +1058,22 @@ def _match_external_fixtures(conn, provider: str, rows: list[dict]) -> int:
     ):
         if htid and atid:
             by_day[mday].append((mid, sid, htid, atid))
+
+    ext_key_cache: dict[str, tuple[set[str], str, frozenset[str]]] = {}
+
+    def _team_matches(ext_name: str, tid: int) -> bool:
+        parsed = ext_key_cache.get(ext_name)
+        if parsed is None:
+            parsed = _name_keys(ext_name)
+            ext_key_cache[ext_name] = parsed
+        ekeys, ecore, eforms = parsed
+        if ekeys and (ekeys & team_keys.get(tid, ())):
+            return True
+        if ecore:
+            for tcore, tforms in team_cores.get(tid, ()):
+                if ecore == tcore and (not eforms or not tforms or eforms <= tforms or tforms <= eforms):
+                    return True
+        return False
 
     linked_cnt = 0
     match_links: list[tuple[str, int]] = []
@@ -1058,9 +1089,7 @@ def _match_external_fixtures(conn, provider: str, rows: list[dict]) -> int:
         hits = []
         for delta in (0, -1, 1):
             for mid, sid, htid, atid in by_day.get(mday + timedelta(days=delta), ()):
-                h_ok = any(_names_compatible(hname, n) for n in team_names.get(htid, ()))
-                a_ok = any(_names_compatible(aname, n) for n in team_names.get(atid, ()))
-                if h_ok and a_ok:
+                if _team_matches(hname, htid) and _team_matches(aname, atid):
                     hits.append((mid, htid, atid))
         if len(hits) == 1:
             mid, htid, atid = hits[0]
@@ -1071,23 +1100,26 @@ def _match_external_fixtures(conn, provider: str, rows: list[dict]) -> int:
                 team_links[r["away_team_id"]] = atid
             existing_links.add(ext_id)
             linked_cnt += 1
-    if match_links:
-        conn.execute(
-            """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
-               SELECT 'match'::core.entity_type, %s::core.provider, k, i, true
-               FROM unnest(%s::text[], %s::integer[]) AS t(k, i)
-               ON CONFLICT DO NOTHING""",
-            (provider, [p[0] for p in match_links], [p[1] for p in match_links]),
-        )
-    if team_links:
-        t_items = list(team_links.items())
-        conn.execute(
-            """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
-               SELECT 'team'::core.entity_type, %s::core.provider, k, i, true
-               FROM unnest(%s::text[], %s::integer[]) AS t(k, i)
-               ON CONFLICT DO NOTHING""",
-            (provider, [p[0] for p in t_items], [p[1] for p in t_items]),
-        )
+
+    if match_links or team_links:
+        with conn.transaction():
+            if match_links:
+                conn.execute(
+                    """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+                       SELECT 'match'::core.entity_type, %s::core.provider, k, i, true
+                       FROM unnest(%s::text[], %s::integer[]) AS t(k, i)
+                       ON CONFLICT DO NOTHING""",
+                    (provider, [p[0] for p in match_links], [p[1] for p in match_links]),
+                )
+            if team_links:
+                t_items = list(team_links.items())
+                conn.execute(
+                    """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+                       SELECT 'team'::core.entity_type, %s::core.provider, k, i, true
+                       FROM unnest(%s::text[], %s::integer[]) AS t(k, i)
+                       ON CONFLICT DO NOTHING""",
+                    (provider, [p[0] for p in t_items], [p[1] for p in t_items]),
+                )
     return linked_cnt
 
 
@@ -1161,8 +1193,7 @@ def load_fbref_asset(conn, asset_name: str, path: Path) -> tuple[int, int]:
                     "home_team_id": safe_str(cols["home_team_id"][i]) if "home_team_id" in cols else None,
                     "away_team_id": safe_str(cols["away_team_id"][i]) if "away_team_id" in cols else None,
                 })
-        with conn.transaction():
-            written = _match_external_fixtures(conn, "fbref", rows)
+        written = _match_external_fixtures(conn, "fbref", rows)
         return total_rows, written
 
     mmap = _external_match_map(conn, "fbref")
@@ -1339,10 +1370,10 @@ def load_understat_asset(conn, asset_name: str, path: Path) -> tuple[int, int]:
                     safe_real(cols["home_ppda"][i]) if "home_ppda" in cols else None,
                     safe_real(cols["away_ppda"][i]) if "away_ppda" in cols else None,
                 )
+        _match_external_fixtures(conn, "understat", meta_rows)
+        mmap = _external_match_map(conn, "understat")
+        rows = [(sid, vmid, usid, *vals) for usid, vals in stat_by_ext.items() if usid in mmap for vmid, sid, _, _ in [mmap[usid]]]
         with conn.transaction():
-            _match_external_fixtures(conn, "understat", meta_rows)
-            mmap = _external_match_map(conn, "understat")
-            rows = [(sid, vmid, usid, *vals) for usid, vals in stat_by_ext.items() if usid in mmap for vmid, sid, _, _ in [mmap[usid]]]
             written = _copy_upsert(
                 conn, "understat_match_stats",
                 ["season_id", "match_id", "understat_match_key", "home_xg", "away_xg", "home_shots", "away_shots",
