@@ -6,7 +6,11 @@ import {
   HOME_STATE_COOKIE,
   decodeHomeState,
 } from "../src/services/home-bootstrap-preferences.js";
-export const metadata = { title: "Vue d’ensemble — Vega Intelligence" };
+import { safeJsonLd, websiteJsonLd } from "../src/server/seo.js";
+export const metadata = {
+  title: "Vue d’ensemble — Vega Intelligence",
+  alternates: { canonical: "/" },
+};
 export default async function HomePage({ searchParams }) {
   const values = await searchParams;
   const params = new URLSearchParams(
@@ -35,8 +39,14 @@ export default async function HomePage({ searchParams }) {
     // The ordinary client reader retains its visible retry/error behavior.
   }
   return (
-    <Providers home bootstrap={bootstrap}>
-      <Page />
-    </Providers>
+    <>
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: safeJsonLd(websiteJsonLd()) }}
+      />
+      <Providers home bootstrap={bootstrap}>
+        <Page />
+      </Providers>
+    </>
   );
 }

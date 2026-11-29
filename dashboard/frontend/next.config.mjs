@@ -56,8 +56,11 @@ const config = {
   devIndicators: false,
   outputFileTracingRoot: path.resolve(directory, "../.."),
   turbopack: { root: path.resolve(directory, "../..") },
-  // The report images read their fonts from disk (app/api/rapport/image).
-  outputFileTracingIncludes: { "/api/rapport/image": ["./src/server/fonts/**"] },
+  // The report and Open Graph images read their fonts from disk (app/api/rapport/image, app/api/og).
+  outputFileTracingIncludes: {
+    "/api/rapport/image": ["./src/server/fonts/**"],
+    "/api/og": ["./src/server/fonts/**"],
+  },
   outputFileTracingExcludes: {
     "/*": ["../../data/**/*", "../outputs/**/*", "../.env", "../.env.*"],
   },

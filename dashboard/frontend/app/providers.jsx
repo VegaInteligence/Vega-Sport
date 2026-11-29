@@ -9,11 +9,14 @@ import PreferencesSync from "../src/components/PreferencesSync.jsx";
 import AccountSync from "../src/components/AccountSync.jsx";
 import AccountOnboarding from "../src/components/AccountOnboarding.jsx";
 import { useBackMemory } from "../src/services/back-navigation.js";
-export default function Providers({ children, bootstrap, home = false }) {
+const SERVER_BOOTSTRAPPED_PATHS = new Set(["/", "/joueurs", "/clubs", "/matchs"]);
+
+export default function Providers({ children, bootstrap, home = false, scoped = false }) {
   const pathname = usePathname();
+  const normalized = (pathname || "/").replace(/\/$/, "") || "/";
   useBackMemory();
-  // The home server component supplies its own request-scoped initial data.
-  if (pathname === "/" && !home) return children;
+  // Server-bootstrapped routes supply their own request-scoped initial data from page.jsx.
+  if (SERVER_BOOTSTRAPPED_PATHS.has(normalized) && !home && !scoped) return children;
   // An unmatched URL renders the 404 page. The data providers show their
   // children only once a season has loaded, so they are left out there.
   if (!routeExists(pathname)) return children;
