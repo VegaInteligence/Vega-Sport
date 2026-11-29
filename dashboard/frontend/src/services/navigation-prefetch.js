@@ -40,7 +40,7 @@ export function actorIntent(href, currentHref, football) {
   const id = url.searchParams.get("id");
   if (
     !kind ||
-    !new RegExp(`^${kind === "player" ? "p" : "t"}_[A-Za-z0-9]{6}$`).test(
+    !new RegExp(`^${kind === "player" ? "p" : "t"}_(?:[A-Za-z0-9]{6}|v\\d{7})$`).test(
       id || "",
     ) ||
     !supportsCompactRead(football.manifest, kind)

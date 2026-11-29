@@ -123,6 +123,9 @@ REFS = {
 # FOR EACH STATEMENT, adds ops.version_totals and ops.dirty_editions (no match_id column), ops.refresh_editions(integer[]),
 # ops.purge_old_fetch_log(integer), hot-table storage reloptions, and season_id <= 2020 pruning in
 # agg.refresh_archive_seasons(); no column of core.matches or agg.power_runs and no new table naming a match.
+# 190 (GH #305 / VI-182) adds four indexes (agg.player_grade_editions, ops.provider_links, core.player_market_values)
+# and two read-only api views (api.player_replacement_ages, api.player_replacement_values); no table, no column of
+# core.matches or agg.power_runs.
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
@@ -134,7 +137,7 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "181_match_absences.sql", "182_data_versions.sql", "183_read_receipts.sql",
                     "184_retire_read_receipts.sql", "185_core_provider_opta.sql", "186_match_score_observations.sql",
                     "187_core_providers_fbref_understat.sql", "188_pannadata_native_tables.sql",
-                    "189_bdd_optimisations.sql")
+                    "189_bdd_optimisations.sql", "190_player_replacement_performance.sql")
 
 
 class Refusal(RuntimeError):

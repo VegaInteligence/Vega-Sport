@@ -168,7 +168,7 @@ export default function PlayersPage() {
   );
   const radarLeagues = subject?.rows.every(
     ({ leagueId }) =>
-      leagueId && (!f.compactMode || /^l_[A-Za-z0-9]{6}$/.test(leagueId)),
+      leagueId && (!f.compactMode || /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(leagueId)),
   )
     ? subject.leagueIds
     : undefined;

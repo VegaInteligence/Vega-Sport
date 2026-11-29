@@ -13,7 +13,7 @@ export async function loadPlayerCompetitionFixtures(
   competitionId,
   { client, signal, fetcher = fetch } = {},
 ) {
-  if (!/^l_[A-Za-z0-9]{6}$/.test(competitionId || "")) return [];
+  if (!/^l_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(competitionId || "")) return [];
   if (!supportsCompactRead(manifest, "club"))
     throw new Error("Rencontres d’équipe indisponibles.");
   const scopes = new Map();
@@ -87,7 +87,7 @@ export async function loadPlayerCompetitionFixtures(
         row.appearance ||
         row.match.status !== "finished" ||
         !client ||
-        !/^m_[A-Za-z0-9]{6}$/.test(row.match.id)
+        !/^m_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(row.match.id)
       )
         continue;
       try {
@@ -113,7 +113,7 @@ export async function loadPlayerCompetitionFixtures(
             (Array.isArray(list) ? list : [])
               .map((player) => player?.player_id)
               .filter(
-                (id) => typeof id === "string" && /^p_[A-Za-z0-9]{6}$/.test(id),
+                (id) => typeof id === "string" && /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(id),
               );
           const starters = valid(side.starters),
             subs = valid(side.subs);

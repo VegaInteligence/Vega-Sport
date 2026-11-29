@@ -12,6 +12,8 @@ export const bindValue = (values, value) => {
   return `$${values.length}`;
 };
 
+const LEAGUE = /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/;
+
 export function parseReadScope(params) {
   const season = params.get("season");
   if (!/^\d{4}(?:\/\d{4})?$/.test(season || "")) reject(400, "Saison invalide.");
@@ -20,12 +22,12 @@ export function parseReadScope(params) {
   if (raw === "none") leagueIds = [];
   else if (raw && raw !== "all") {
     const ids = raw.split(",");
-    if (ids.length > 200 || ids.some((id) => !/^l_[A-Za-z0-9]{6}$/.test(id))) reject(400, "Périmètre invalide.");
+    if (ids.length > 200 || ids.some((id) => !LEAGUE.test(id))) reject(400, "Périmètre invalide.");
     leagueIds = [...new Set(ids)].sort();
   }
   const league = params.get("league");
   if (league && league !== "all") {
-    if (!/^l_[A-Za-z0-9]{6}$/.test(league)) reject(400, "Compétition invalide.");
+    if (!LEAGUE.test(league)) reject(400, "Compétition invalide.");
     leagueIds = leagueIds === null || leagueIds.includes(league) ? [league] : [];
   }
   const generation = params.get("generation");

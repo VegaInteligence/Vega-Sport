@@ -71,7 +71,7 @@ function MatchResults({ rows, matches, label, season }) {
               ) : (
                 <div className="match-row">
                   <span className="match-date">{date(row.date)}</span>
-                  {/^m_[A-Za-z0-9]{6}$/.test(row.matchId) ? (
+                  {/^m_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(row.matchId) ? (
                     <Link
                       href={f.href("/matchs/", {
                         id: row.matchId,
@@ -165,7 +165,7 @@ export default function PlayerMatchesPage({ currentRows } = {}) {
     validCareer && params.get("playerView") === "overview";
   const selectedSeason = groupSeason(groupKey);
   const season = selectedSeason || params.get("season") || f.season;
-  const valid = /^p_[A-Za-z0-9]{6}$/.test(id);
+  const valid = /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(id);
   const history = useResource(
     playerHistoryKey(f.manifest, id, career ? undefined : season),
     ({ signal }) =>

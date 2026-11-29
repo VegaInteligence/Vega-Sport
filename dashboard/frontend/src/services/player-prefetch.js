@@ -39,7 +39,7 @@ export const playerRecordResource = (id) => [
   },
 ];
 
-const PLAYER = /^p_[A-Za-z0-9]{6}$/;
+const PLAYER = /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/;
 const quiet = (promise) => void Promise.resolve(promise).catch(() => {});
 // A read started here that fails before its blocks mount (market values a player has none of: 404) is their read's
 // failure, not read again, for the page's first readers (GH129-h); « Réessayer » reads again.

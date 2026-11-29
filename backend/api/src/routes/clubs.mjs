@@ -80,7 +80,7 @@ export function parseClubRead(params) {
   const country = params.get("country") || "all",
     competition = params.get("competition") || "all";
   if (!["all", "unknown"].includes(country) && !/^[A-Z][A-Z0-9-]{1,10}$/.test(country)) reject(400, "Pays invalide.");
-  if (competition !== "all" && !/^l_[A-Za-z0-9]{6}$/.test(competition)) reject(400, "Compétition invalide.");
+  if (competition !== "all" && !/^l_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(competition)) reject(400, "Compétition invalide.");
   if (params.has("analysis") && !["0", "1"].includes(params.get("analysis"))) reject(400, "Analyse invalide.");
   const analysis = params.get("analysis") === "1";
   const sort = params.get("sort") || "name",

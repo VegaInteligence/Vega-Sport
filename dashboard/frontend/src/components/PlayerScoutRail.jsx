@@ -151,7 +151,7 @@ export function usePlayerScoutData({ id, profile, record, season, team, playingT
       enabled:
         complete &&
         supportsCompactRead(f.manifest, "club") &&
-        /^t_[A-Za-z0-9]{6}$/.test(timeTeam?.id || ""),
+        /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(timeTeam?.id || ""),
       refreshManifest: f.refreshManifest,
     },
   );

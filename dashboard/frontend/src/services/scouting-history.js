@@ -67,7 +67,7 @@ export function clubDataTeam(
   )
     return null;
   const id = params.get("id");
-  return /^t_[A-Za-z0-9]{6}$/.test(id || "") ? id : null;
+  return /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(id || "") ? id : null;
 }
 
 export async function loadClubSeason(
@@ -110,7 +110,7 @@ export async function loadPlayerSeason(
   if (
     supportsCompactRead(manifest, "player") &&
     !routing &&
-    (competition === "all" || /^l_[A-Za-z0-9]{6}$/.test(competition))
+    (competition === "all" || /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(competition))
   ) {
     if (!manifest.seasons?.some((entry) => entry.id === season))
       return { season, data: null, profile: aggregateSeason([], id) };
@@ -219,7 +219,7 @@ export async function loadPlayerHistory(
   const directSeason =
     requestedSeason &&
     supportsCompactRead(manifest, "player") &&
-    (competition === "all" || /^l_[A-Za-z0-9]{6}$/.test(competition));
+    (competition === "all" || /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(competition));
   const index =
     routing ||
     (directSeason

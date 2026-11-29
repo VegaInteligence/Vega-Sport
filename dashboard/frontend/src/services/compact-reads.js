@@ -263,7 +263,7 @@ export async function readPlayerDiscipline(
   { signal, fetcher = fetch } = {},
 ) {
   const ids = [
-      ...new Set(matchIds.filter((id) => /^m_[A-Za-z0-9]{6}$/.test(id))),
+      ...new Set(matchIds.filter((id) => /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(id))),
     ].sort(),
     totals = { yellow: 0, directRed: 0, secondYellow: 0, covered: 0, total: 0 };
   let generation = compactGeneration(manifest);

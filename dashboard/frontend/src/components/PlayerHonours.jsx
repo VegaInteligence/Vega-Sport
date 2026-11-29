@@ -9,7 +9,7 @@ import scout from "./PlayerScout.module.css";
 import st from "./PlayerHonours.module.css";
 
 export function usePlayerHonours(id, name) {
-  const enabled = /^p_[A-Za-z0-9]{6}$/.test(id || "");
+  const enabled = /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(id || "");
   const result = useResource(...playerHonoursResource(id, name), enabled);
   return enabled ? result : { ...result, loading: false };
 }

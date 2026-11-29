@@ -88,7 +88,9 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          "188_pannadata_native_tables.sql",
          # PERF-API-BDD (#174, #175, #176, #177, #178, #180, #184): search indexes, view joins, stmt archive guards,
          # O(1) version_totals counter, incremental refresh_editions, hot-table reloptions, fetch_log retention, archive pruning.
-         "189_bdd_optimisations.sql"]
+         "189_bdd_optimisations.sql",
+         # GH #305 / VI-182: targeted replacement indexes and set-based age/value filter views (additive, -- vega:online).
+         "190_player_replacement_performance.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603
@@ -229,7 +231,8 @@ class DeploymentMigrationsTest(unittest.TestCase):
         # The reads of 154 and of the candidate, under the read role.
         for sql in ("SELECT count(*) FROM api.home_internationals('2026-10-05', '2026-10-11')", "SELECT count(*) FROM api.standings",
                     f"SELECT count(*) FROM api.nation_matches({NATIONS[0]})", "SELECT count(*) FROM api.player_grade_status",
-                    "SELECT count(*) FROM api.player_replacement_facts", "SELECT count(*) FROM api.player_profile_axes",
+                    "SELECT count(*) FROM api.player_replacement_facts", "SELECT count(*) FROM api.player_replacement_ages",
+                    "SELECT count(*) FROM api.player_replacement_values", "SELECT count(*) FROM api.player_profile_axes",
                     "SELECT count(*) FROM api.player_form_grades", "SELECT count(*) FROM api.team_finished_matches",
                     "SELECT count(*) FROM api.player_team_fit", "SELECT count(home_penalty_score) FROM api.match_strengths",
                     "SELECT count(*) FROM api.award_race", "SELECT count(*) FROM api.award_honours",

@@ -272,7 +272,7 @@ export default function ClubsPage() {
     id &&
     !hasLeagueFixtures &&
     fromStandings &&
-    /^l_[A-Za-z0-9]{6}$/.test(clubLeague),
+    /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(clubLeague),
   );
   const additional = useResource(
     `club-fixtures:${clubLeague}:${clubSeason}`,
@@ -304,7 +304,7 @@ export default function ClubsPage() {
   }, [found]);
   const selected =
     found ||
-    (!fromStandings && /^t_[A-Za-z0-9]{6}$/.test(id || "")
+    (!fromStandings && /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(id || "")
       ? lastClub?.id === id
         ? lastClub
         : { id }
@@ -366,7 +366,7 @@ export default function ClubsPage() {
     if (!remoteDirectory) setPaging({ key: pageKey, data: f.data, page: 1 });
   }, [pageKey, f.data, remoteDirectory]);
   // What the club is ranked against starts with the page (the profile renders first).
-  useClubStart(/^t_[A-Za-z0-9]{6}$/.test(id || "") ? id : null);
+  useClubStart(/^t_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(id || "") ? id : null);
   return (
     <Layout
       path="/clubs/"

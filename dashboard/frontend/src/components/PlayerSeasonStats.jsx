@@ -402,7 +402,7 @@ function PerformanceRows({
     entries?.length &&
     f.client &&
     f.statusKnown &&
-    /^l_[A-Za-z0-9]{6}$/.test(competition) &&
+    /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(competition) &&
     supportsCompactRead(f.manifest, "club"),
   );
   const fixtures = useResource(
@@ -455,7 +455,7 @@ function PerformanceRows({
   const nativeMatches = useMemo(() => {
     const ids = new Set(cardMatchIds);
     return matches.filter(
-      (match) => ids.has(match.id) && /^m_[A-Za-z0-9]{6}$/.test(match.id),
+      (match) => ids.has(match.id) && /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(match.id),
     );
   }, [matches, cardMatchIds]);
   const disciplineEnabled = Boolean(

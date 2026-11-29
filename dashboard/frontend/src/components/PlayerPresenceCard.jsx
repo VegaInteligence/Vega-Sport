@@ -24,7 +24,7 @@ export default function PlayerPresenceCard({ id, rows }) {
               (row) =>
                 row.playerId === id &&
                 (row.minutes == null || row.minutes > 0) &&
-                /^m_[A-Za-z0-9]{6}$/.test(row.matchId),
+                /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(row.matchId),
             )
             .map((row) => row.matchId),
         ),
