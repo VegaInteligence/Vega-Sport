@@ -8,7 +8,9 @@ import { routeSkeletonScript } from "../src/services/route-skeleton.js";
 import {
   LANG_COOKIE,
   LANG_HEADER,
+  LANG_SOURCE_HEADER,
   LANGUAGE_META,
+  normalizeLanguage,
   resolveLanguage,
 } from "../src/i18n/config.js";
 import { loadMessages, translate } from "../src/i18n/engine.js";
@@ -48,25 +50,35 @@ const shareImage = "/branding/vega/share-1200x630.jpg";
 async function requestLanguage() {
   try {
     const [cookieStore, headerStore] = await Promise.all([cookies(), headers()]);
-    const fromCookie = cookieStore.get(LANG_COOKIE)?.value || null;
-    const fromHeader = headerStore.get(LANG_HEADER) || null;
+    const fromCookie = normalizeLanguage(cookieStore.get(LANG_COOKIE)?.value);
+    const fromHeader = normalizeLanguage(headerStore.get(LANG_HEADER));
     const ipCountry =
       headerStore.get("x-vercel-ip-country") ||
       headerStore.get("cf-ipcountry") ||
       null;
     const acceptLanguage = headerStore.get("accept-language") || "";
-    return resolveLanguage({
+    const headerSource = headerStore.get(LANG_SOURCE_HEADER);
+    const source =
+      headerSource === "cookie" || headerSource === "ip" || headerSource === "default"
+        ? headerSource
+        : fromCookie
+          ? "cookie"
+          : ipCountry
+            ? "ip"
+            : "default";
+    const lang = resolveLanguage({
       cookieLanguage: fromCookie || fromHeader,
       ipCountry,
       acceptLanguage,
     });
+    return { lang, source };
   } catch {
-    return "fr";
+    return { lang: "fr", source: "default" };
   }
 }
 
 export async function generateMetadata() {
-  const lang = await requestLanguage();
+  const { lang } = await requestLanguage();
   const messages = await loadMessages(lang);
   const title = translate(messages, "meta.title");
   const description = translate(messages, "meta.description");
@@ -113,7 +125,7 @@ const apiOrigin = (() => {
   }
 })();
 export default async function RootLayout({ children }) {
-  const lang = await requestLanguage();
+  const { lang, source } = await requestLanguage();
   const initialMessages = await loadMessages(lang);
   return (
     <html lang={lang} data-theme="dark" suppressHydrationWarning>
@@ -157,7 +169,7 @@ export default async function RootLayout({ children }) {
         <script id="vega-theme" dangerouslySetInnerHTML={{ __html: themeScript }} />
       </head>
       <body>
-        <I18nProvider initialLang={lang} initialMessages={initialMessages}>
+        <I18nProvider initialLang={lang} initialSource={source} initialMessages={initialMessages}>
           <ThemeRecovery />
           <Consent />
           <Suspense fallback={<ShellFallback />}>

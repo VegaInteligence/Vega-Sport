@@ -32,25 +32,26 @@ PLAYWRIGHT_CORE=<path-to-playwright-core> \
 
 ### Tests unitaires (`node --test tests/*.test.mjs`)
 - **Attendu** : `I18N-1a`..`I18N-6` rouges avant code puis verts après implémentation ; 0 régression sur les 1 174 tests existants.
-- **Observé** : **1 181 / 1 181 PASS** (`0 fail`, `0 skipped`, `duration_ms: 9770.9`).
+- **Observé** : **1 181 / 1 181 PASS** (`0 fail`, `0 skipped`, `duration_ms: 9008.9`).
 
 ### Build Next.js 16 & budgets CI (`dashboard/frontend/.next/static/chunks/`)
-- **Build** : `✓ Compiled successfully in 930ms`, `✓ Generating static pages (22/22)`, `ƒ Proxy (Middleware)` actif.
+- **Build** : `✓ Compiled successfully in 600ms`, `✓ Generating static pages (22/22)`, `ƒ Proxy (Middleware)` actif.
 - **Budgets gzippés** :
 
 | Métrique | Observé | Budget CI | Statut |
 | --- | ---: | ---: | --- |
-| Total CSS gz | 124 861 o (121,9 KiB) | 163 840 o (160 KiB) | PASS |
+| Total CSS gz | 124 903 o (122,0 KiB) | 163 840 o (160 KiB) | PASS |
 | Max single CSS gz | 18 791 o (18,4 KiB) | 32 768 o (32 KiB) | PASS |
 | Max single JS chunk gz | 71 705 o (70,0 KiB) | 112 640 o (110 KiB) | PASS |
-| Total JS gz | 997 842 o (974,5 KiB) | 1 310 720 o (1 280 KiB) | PASS |
+| Total JS gz | 997 997 o (974,6 KiB) | 1 310 720 o (1 280 KiB) | PASS |
 
-### E2E Playwright (`tests/e2e/i18n.e2e.mjs`, 14 / 14 PASS)
+### E2E Playwright (`tests/e2e/i18n.e2e.mjs`, 15 / 15 PASS)
 
 | Check | Attendu | Observé | Statut |
 | --- | --- | --- | --- |
 | `E1-AR-es` | 1re visite `x-vercel-ip-country: AR` sans cookie → `<html lang="es">`, nav/footer espagnols, cookie `vega.lang=es` | `lang=es`, `cookie=es`, `Resumen` + `Información` + `Español`, `overflow=false` | PASS |
 | `E2-FR-cookie-beats-RU-IP` | Cookie `vega.lang=fr` + IP `RU` (`ru-RU`) → reste `<html lang="fr">`, cookie conservé `fr` | `lang=fr`, `cookie=fr`, `Vue d’ensemble` + `Informations` + `Français` | PASS |
+| `E2b-localStorage-restores-expired-cookie` | Cookie `vega.lang` absent/expiré, `statarena.language="fr"` en `localStorage` + IP `RU` → restaure `fr` sans erreur d’hydratation et réécrit `vega.lang=fr` | `lang=fr`, `cookie=fr`, `Vue d’ensemble` + `Informations` + `Français`, 0 `pageerror` | PASS |
 | `E3-JP-en-fallback` | 1re visite `x-vercel-ip-country: JP` (hors 8 langues) → `<html lang="en">`, cookie `vega.lang=en` | `lang=en`, `cookie=en`, `Overview` + `Information` + `English` | PASS |
 | `E4a-all-8-options-present` | 8 noms natifs + codes ISO dans le popover du footer | `fr`, `en`, `es`, `de`, `it`, `nl`, `pt` (`Português (Brasil)`), `ru` (`Русский`) | PASS |
 | `E4-switch-{en,es,de,it,nl,pt,ru}` | Bascule immédiate UI + `<html lang>` + cookie `vega.lang`, 0 débordement à `1365×900` | 7/7 langues basculées immédiatement, cookie persisté, `overflow=false` | PASS |

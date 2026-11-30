@@ -127,6 +127,39 @@ try {
     await context.close();
   }
 
+  // E2b: Visitor cookie expired/absent, localStorage holds statarena.language="fr", IP is RU -> restores FR & rewrites cookie
+  {
+    const context = await browser.newContext({
+      viewport: desktop,
+      extraHTTPHeaders: { "x-vercel-ip-country": "RU", "accept-language": "ru-RU,ru;q=0.9" },
+    });
+    await context.addInitScript(() => {
+      try {
+        window.localStorage.setItem("statarena.language", "fr");
+      } catch {}
+    });
+    const page = await context.newPage();
+    await attachErrorTracking(page, "E2b-storage-fallback");
+    await page.goto(`${base}/`, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector('[data-language-picker="footer"]', { timeout: 15000 });
+    await page.waitForFunction(() => document.documentElement.lang === "fr", null, { timeout: 10000 });
+    await page.waitForFunction(
+      (expectedHome) => document.querySelector(".main-nav")?.innerText.includes(expectedHome),
+      EXPECT.fr.home,
+      { timeout: 10000 },
+    );
+    await dismissConsentIfShown(page);
+    const state = await readShellState(page);
+    const ck = await cookieValue(context);
+    check(
+      "E2b-localStorage-restores-expired-cookie",
+      { lang: "fr", cookie: "fr", home: EXPECT.fr.home, info: EXPECT.fr.info, trigger: EXPECT.fr.native },
+      { lang: state.lang, cookie: ck, hasHome: state.nav.includes(EXPECT.fr.home), hasInfo: state.footer.includes(EXPECT.fr.info), trigger: state.trigger },
+      state.lang === "fr" && ck === "fr" && state.nav.includes(EXPECT.fr.home) && state.footer.includes(EXPECT.fr.info) && state.trigger.includes(EXPECT.fr.native),
+    );
+    await context.close();
+  }
+
   // E3: First visit from unmapped country JP (no cookie) -> English fallback + vega.lang=en cookie
   {
     const context = await browser.newContext({

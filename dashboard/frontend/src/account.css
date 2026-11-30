@@ -552,6 +552,9 @@
 .account-country .home-country-menu {
   min-width: 240px;
 }
+.account-language {
+  position: relative;
+}
 .account-language .lang-popover {
   min-width: 240px;
 }
@@ -724,6 +727,15 @@
   }
   .lettre-rows > div {
     grid-template-columns: 112px minmax(0, 1fr);
+  }
+  .account-language .lang-picker {
+    display: block;
+  }
+  .account-language .lang-popover {
+    left: auto;
+    right: 0;
+    min-width: 224px;
+    max-width: calc(100vw - 32px);
   }
   .account-form .account-actions {
     justify-content: flex-start;

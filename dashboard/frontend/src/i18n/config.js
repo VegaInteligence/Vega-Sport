@@ -15,6 +15,7 @@ export const UNMAPPED_IP_FALLBACK_LANGUAGE = "en";
 export const LANG_COOKIE = "vega.lang";
 export const LANG_STORAGE_KEY = "statarena.language";
 export const LANG_HEADER = "x-vega-lang";
+export const LANG_SOURCE_HEADER = "x-vega-lang-source";
 export const LANG_EVENT = "vega:language";
 
 export const LANGUAGE_META = Object.freeze({

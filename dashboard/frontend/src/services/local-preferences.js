@@ -129,15 +129,20 @@ function readCookieLanguage() {
   return null;
 }
 
-/** Persisted visitor language (cookie first so SSR & client agree, then localStorage), or null if none stored. */
-export function readLanguage() {
-  const fromCookie = readCookieLanguage();
-  if (fromCookie) return fromCookie;
+/** Visitor language persisted in localStorage (survives expired/cleared cookies), or null. */
+export function readStoredLanguage() {
   try {
     return normalizeLanguage(window.localStorage.getItem(LANG_STORAGE_KEY));
   } catch {
     return null;
   }
+}
+
+/** Persisted visitor language (cookie first so SSR & client agree, then localStorage), or null if none stored. */
+export function readLanguage() {
+  const fromCookie = readCookieLanguage();
+  if (fromCookie) return fromCookie;
+  return readStoredLanguage();
 }
 
 /** Persists the visitor's language in cookie + localStorage (kept across IP/country changes) and notifies listeners. */
