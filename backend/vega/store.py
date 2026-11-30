@@ -358,9 +358,16 @@ class Store:
             if is_womens != bool(_WOMENS_NAME_RE.search(tname or "")):
                 continue
             tkeys, tcore, tforms = _name_keys(tname)
-            if keys & tkeys:
+            # Never match a plain name ("Liverpool") to a differently prefixed club ("AFC Liverpool", "SC Wolves").
+            generic_forms = frozenset({"fc", "fk", "cf"})
+            forms_compatible = (
+                (not forms or forms <= (tforms | generic_forms))
+                and (not tforms or tforms <= (forms | generic_forms))
+                and (not forms or not tforms or forms <= tforms or tforms <= forms)
+            )
+            if keys & tkeys and forms_compatible:
                 exact_hits.add(tid)
-            elif core_name and tcore == core_name and (not forms or not tforms or forms <= tforms or tforms <= forms):
+            elif core_name and tcore == core_name and forms_compatible:
                 core_hits.add(tid)
         if len(exact_hits) == 1:
             return next(iter(exact_hits))
@@ -375,7 +382,12 @@ class Store:
         htid = row.get("home_team_id")
         atid = row.get("away_team_id")
         mday = row.get("match_date")
-        if not htid or not atid or not mday:
+        if isinstance(mday, str):
+            try:
+                mday = date.fromisoformat(mday[:10])
+            except ValueError:
+                return None
+        if not htid or not atid or not isinstance(mday, date):
             return None
         status = row.get("status")
         hs = row.get("home_score")
@@ -418,7 +430,10 @@ class Store:
             return None
 
         def _scores_compatible(em_hs, em_as):
-            return hs is None or as_ is None or em_hs is None or em_as is None or (hs, as_) == (em_hs, em_as)
+            return (
+                (hs is None or em_hs is None or hs == em_hs)
+                and (as_ is None or em_as is None or as_ == em_as)
+            )
 
         unplayed = {"not_started", "postponed", "suspended"}
         tier1 = [
@@ -441,7 +456,7 @@ class Store:
         tier3 = [
             mid for mid, em_day, em_hs, em_as, em_st in candidates
             if abs((mday - em_day).days) <= 21
-            and (status in unplayed or em_st in unplayed)
+            and status in unplayed and em_st in unplayed
             and _scores_compatible(em_hs, em_as)
         ]
         return tier3[0] if len(tier3) == 1 else None
@@ -970,13 +985,24 @@ class Store:
                 if mid is None:
                     matched_mid = self._match_opta_only_match(competition_season_id, sid, row)
                     if matched_mid is not None:
-                        mid = matched_mid
-                        linked_opta_match = True
-                        self.conn.execute(
-                            "INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id) VALUES('match','pitchapi',%s,%s) ON CONFLICT DO NOTHING",
-                            (key, mid),
-                        )
-                        self._cache_set("resolve", ("match", key), mid)
+                        # Lock the candidate Opta match and atomically claim its PitchAPI slot so concurrent keys cannot collide.
+                        locked = self.conn.execute(
+                            "SELECT id FROM core.matches WHERE id=%s FOR UPDATE",
+                            (matched_mid,),
+                        ).fetchone()
+                        if locked and not self.conn.execute(
+                            "SELECT 1 FROM core.provider_ids WHERE entity_type='match' AND provider='pitchapi' AND entity_id=%s",
+                            (matched_mid,),
+                        ).fetchone():
+                            claimed = self.conn.execute(
+                                "INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id) VALUES('match','pitchapi',%s,%s) ON CONFLICT DO NOTHING RETURNING entity_id",
+                                (key, matched_mid),
+                            ).fetchone()
+                            if claimed:
+                                mid = matched_mid
+                                linked_opta_match = True
+                                self._cache_set("resolve", ("match", key), mid)
+                                self._cache_set("opta", ("match", mid), True)
                 changed = True
                 old_scopes = set()
                 if mid:

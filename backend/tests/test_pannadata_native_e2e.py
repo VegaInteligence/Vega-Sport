@@ -2392,6 +2392,112 @@ class PannaDataNativeE2ETest(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT count(*) FROM agg.team_elo WHERE team_id=%s", (t_wol_dup,)).fetchone()[0], 0)
         self.assertEqual(self.db.execute("SELECT count(*) FROM agg.league_levels WHERE competition_id=%s", (c_laliga_dup,)).fetchone()[0], 0)
 
+        # --- Hardening regressions (Astra + Fable + Codex review findings) ---
+        from vega.panna.reconcile import _name_keys
+        # 1) SC Wolves / AFC Liverpool must NEVER leak aliases to Wolverhampton / Liverpool
+        self.assertNotIn("wolverhamptonwanderers", _name_keys("SC Wolves")[0])
+        self.assertNotIn("liverpoolfc", _name_keys("AFC Liverpool")[0])
+        # 2) repair_duplicate_entities(dry_run=False) as vega_collect WITHOUT calc_conn must fail fast!
+        with psycopg.connect(DSN, autocommit=True) as collect_only:
+            collect_only.execute("SET ROLE vega_collect")
+            try:
+                with self.assertRaisesRegex(RuntimeError, "CALC_CONN_REQUIRED_FOR_AGG_CLEANUP"):
+                    repair_duplicate_entities(collect_only, calc_conn=None, dry_run=False)
+            finally:
+                collect_only.execute("RESET ROLE")
+        # 3) Store._match_opta_only_match must NOT attach a new upcoming match to a finished match 18 days earlier!
+        with self.db.transaction():
+            m_fin_18d = self.db.execute(
+                """INSERT INTO core.matches(competition_season_id, season_id, match_date, status, home_team_id, away_team_id, home_score, away_score, source)
+                   VALUES (%s, 2025, '2026-01-01', 'finished', %s, %s, 2, 0, 'opta') RETURNING id""",
+                (seed["ed_epl"], t_liv, t_new),
+            ).fetchone()[0]
+            self.db.execute(
+                "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('match','opta','op_fin_18d',%s,true)",
+                (m_fin_18d,),
+            )
+        self.db.execute("SET ROLE vega_collect")
+        try:
+            store = Store(self.db)
+            future_18d = NormalizedFamily(
+                rows={"core.matches": [{
+                    "id": "m_pa_future_18d",
+                    "home_team_id": "t_liv_pa",
+                    "away_team_id": "t_new_pa",
+                    "match_date": date(2026, 1, 19),
+                    "status": "not_started",
+                }]},
+                references=[
+                    EntityRef("team", "t_liv_pa", {"name": "Liverpool"}),
+                    EntityRef("team", "t_new_pa", {"name": "Newcastle United"}),
+                ],
+            )
+            new_mids = store.save_matches(future_18d, seed["ed_epl"], family="summary")
+            self.assertNotEqual(new_mids[0], m_fin_18d)
+        finally:
+            self.db.execute("RESET ROLE")
+        # 4) Neutral-venue reversed orientation preserves canonical (B-A 1-2) score instead of flipping to (2-1)!
+        with self.db.transaction():
+            ed_ucl = seed["ed_ucl"]
+            m_neut = self.db.execute(
+                """INSERT INTO core.matches(competition_season_id, season_id, match_date, status, home_team_id, away_team_id, home_score, away_score, home_score_ht, away_score_ht, source)
+                   VALUES (%s, 2025, '2026-05-30', 'finished', %s, %s, 1, 2, 0, 1, 'pitchapi') RETURNING id""",
+                (ed_ucl, seed["t_ars"], t_liv),
+            ).fetchone()[0]
+            self.db.execute(
+                "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('match','pitchapi','m_neut_pa',%s,true)",
+                (m_neut,),
+            )
+        fx_neut = [{
+            "match_id": "op_neut_rev", "competition": "UCL", "season_id": 2025, "season_raw": "2025-2026",
+            "match_date": date(2026, 5, 30), "match_status": "Played",
+            "home_team_id": "zzz_liv_real", "home_team": "Liverpool FC",
+            "away_team_id": "zzz_ars_real", "away_team": "Arsenal FC",
+            "home_score": 2, "away_score": 1, "home_score_ht": 1, "away_score_ht": 0,
+            "attendance": 70000, "venue_neutral": True,
+        }]
+        self.db.execute("SET ROLE vega_collect")
+        try:
+            with self.db.transaction():
+                nm, _ = reconcile_matches(self.db, fx_neut, comp_map, team_map, {2025})
+            self.assertEqual(nm["op_neut_rev"][0], m_neut)
+            # Scores stay 1-2 (HT 0-1) in canonical B-A orientation, NOT flipped to 2-1!
+            self.assertEqual(
+                self.db.execute("SELECT home_score, away_score, home_score_ht, away_score_ht FROM core.matches WHERE id=%s", (m_neut,)).fetchone(),
+                (1, 2, 0, 1),
+            )
+            # Replay on already-linked reversed match ALSO keeps 1-2!
+            with self.db.transaction():
+                reconcile_matches(self.db, fx_neut, comp_map, team_map, {2025})
+            self.assertEqual(
+                self.db.execute("SELECT home_score, away_score, home_score_ht, away_score_ht FROM core.matches WHERE id=%s", (m_neut,)).fetchone(),
+                (1, 2, 0, 1),
+            )
+        finally:
+            self.db.execute("RESET ROLE")
+        # 5) Saudi_League + Saudi_Pro_League both map to ONE canonical KSA competition (0 duplicate created!)
+        with self.db.transaction():
+            self.db.execute("INSERT INTO core.countries(code, name_fr) VALUES ('KSA', 'Arabie saoudite') ON CONFLICT DO NOTHING")
+            c_ksa = self.db.execute(
+                "INSERT INTO core.competitions(name, country_code, kind, tier) VALUES ('Saudi Pro League', 'KSA', 'league', 1) RETURNING id"
+            ).fetchone()[0]
+            self.db.execute(
+                "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('competition','pitchapi','l_ksa_pa',%s,true)",
+                (c_ksa,),
+            )
+        self.db.execute("SET ROLE vega_collect")
+        try:
+            with self.db.transaction():
+                ksa_map = reconcile_competitions(self.db, {"Saudi_Pro_League", "Saudi_League"}, {"KSA"})
+            self.assertEqual(ksa_map["Saudi_Pro_League"], c_ksa)
+            self.assertEqual(ksa_map["Saudi_League"], c_ksa)
+            self.assertEqual(
+                self.db.execute("SELECT count(*) FROM core.competitions WHERE country_code='KSA'").fetchone()[0],
+                1,
+            )
+        finally:
+            self.db.execute("RESET ROLE")
+
 
 if __name__ == "__main__":
     unittest.main()
