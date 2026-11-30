@@ -10,6 +10,7 @@ import { useResearch } from "../hooks/ResearchContext.jsx";
 import { useResourceBootstrap } from "../services/resource-bootstrap.js";
 import { mirrorHomeState } from "../services/home-bootstrap-preferences.js";
 import { AsyncState, Empty } from "../components/UI.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 import HomeSkeleton from "../components/HomeSkeleton.jsx";
 import useCompactRead from "../hooks/useCompactRead.js";
 import {
@@ -340,6 +341,7 @@ export default function OverviewPage() {
 
 function CompactOverview() {
   const f = useFootball(),
+    { t } = useI18n(),
     research = useResearch(),
     params = useSearchParams(),
     now = useClock();
@@ -446,12 +448,12 @@ function CompactOverview() {
     return (
       <Layout
         path="/"
-        title="Vue d’ensemble"
+        title={t("nav.home")}
         hideHeading
         className="home-page"
         loader={<HomeSkeleton />}
       >
-        <h1 className="sr-only">Vue d’ensemble</h1>
+        <h1 className="sr-only">{t("nav.home")}</h1>
         <div className="home-toolbar">
           <div className="home-section-head" aria-hidden="true">
             {summary.loading && (
@@ -477,7 +479,7 @@ function CompactOverview() {
     <AsyncState
       resource={summary}
       loading={
-        <Layout path="/" title="Vue d’ensemble" hideHeading className="home-page">
+        <Layout path="/" title={t("nav.home")} hideHeading className="home-page">
           <HomeSkeleton />
         </Layout>
       }
@@ -604,6 +606,7 @@ function OverviewContent({
   country = null,
   countryLeagues = null,
 }) {
+  const { lang, t } = useI18n();
   // The visitor's favourites (every list; on the server, the home cookie's): effects 1, 2, 5.
   const research = useResearch();
   const favourites = useMemo(() => favouriteSets(research?.data.lists), [research?.data.lists]);
@@ -645,7 +648,7 @@ function OverviewContent({
     return (
       <Layout
         path="/"
-        title="Vue d’ensemble"
+        title={t("nav.home")}
         actions={
           <>
             <HomeSettings f={f} />
@@ -654,8 +657,8 @@ function OverviewContent({
       >
         <Empty>
           {archived
-            ? "Aucun match terminé pour cette sélection."
-            : "Aucun match terminé disponible cette semaine pour cette sélection."}{" "}
+            ? t("home.emptyArchived")
+            : t("home.emptyCurrent")}{" "}
           {f.season !== f.manifest.defaultSeason && (
             <Link
               className="inline-link"
@@ -665,7 +668,7 @@ function OverviewContent({
               })}
               prefetch={false}
             >
-              Voir la saison en cours
+              {t("home.viewCurrentSeason")}
             </Link>
           )}
         </Empty>
@@ -696,24 +699,24 @@ function OverviewContent({
   return (
     <Layout
       path="/"
-      title="Vue d’ensemble"
+      title={t("nav.home")}
       hideHeading
       className="home-page"
       loader={<HomeSkeleton />}
     >
-      <h1 className="sr-only">Vue d’ensemble</h1>
+      <h1 className="sr-only">{t("nav.home")}</h1>
       {/* The week's title and the season/competition filters share one row. */}
       <div className="home-toolbar">
         {matchWeek && (
           <div className="home-section-head">
             <h2>
               {archived
-                ? `Archives · ${f.season}`
+                ? t("home.archivesSeason", { season: f.season })
                 : matchWeek.latest
-                  ? "Dernière semaine jouée"
-                  : "Semaine en cours"}
+                  ? t("home.latestWeek")
+                  : t("home.currentWeek")}
               <span>
-                {weekPeriodLabel(matchWeek)}
+                {weekPeriodLabel(matchWeek, lang)}
               </span>
             </h2>
           </div>
@@ -724,12 +727,12 @@ function OverviewContent({
       </div>
       {!results.length && !internationals.length && !archived && (
         <p className="home-meta" role="status">
-          Aucun match terminé disponible pour cette semaine.
+          {t("home.noMatchesWeek")}
         </p>
       )}
       {results.length > 0 && !performances.length && (
         <p className="home-meta" role="status">
-          Aucune note éligible disponible pour cette période (60 min minimum).
+          {t("home.noEligibleGrade")}
         </p>
       )}
       <HomeTicker

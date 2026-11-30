@@ -7,7 +7,12 @@ import { card, cardImages, HEIGHT, WIDTH } from "../../../../src/server/report-c
 export const dynamic = "force-dynamic";
 
 const FONTS = [
-  ["inter-latin-400-normal", 400], ["inter-latin-700-normal", 700], ["inter-latin-ext-400-normal", 400], ["inter-latin-ext-700-normal", 700],
+  ["inter-latin-400-normal", 400],
+  ["inter-latin-700-normal", 700],
+  ["inter-latin-ext-400-normal", 400],
+  ["inter-latin-ext-700-normal", 700],
+  ["inter-cyrillic-400-normal", 400],
+  ["inter-cyrillic-700-normal", 700],
 ];
 let fonts;
 async function loadFonts() {

@@ -23,6 +23,7 @@ import {
   ordinal,
   relativeDay,
 } from "./HomeCommon.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 const RACE_COLORS = [
   "var(--home-c1)",
@@ -37,6 +38,7 @@ const P = { l: 26, r: 30, t: 12, b: 22 };
 
 /** Points after every matchday; hovering shows the table at that matchday. */
 function RaceChart({ table, focus, onFocus }) {
+  const { t } = useI18n();
   const [day, setDay] = useState(null);
   const container = useRef(null);
   const [width, setWidth] = useState(520);
@@ -82,7 +84,7 @@ function RaceChart({ table, focus, onFocus }) {
         className="home-race-chart"
         viewBox={`0 0 ${W} ${H}`}
         role="img"
-        aria-label={`Points cumulés du top ${teams.length} après ${table.played} journées`}
+        aria-label={t("home.titleRaceAria", { count: teams.length, played: table.played })}
         onPointerMove={move}
         onPointerLeave={() => setDay(null)}
       >
@@ -116,7 +118,7 @@ function RaceChart({ table, focus, onFocus }) {
               textAnchor="middle"
               className="home-axis"
             >
-              J{i}
+              {t("common.matchdayShort", { day: i })}
             </text>
           ))}
         {day && (
@@ -166,12 +168,12 @@ function RaceChart({ table, focus, onFocus }) {
       </svg>
       {standings && (
         <ChartTip x={(X(day) / W) * 100} y={(Y(standings[0].points) / H) * 100}>
-          <b>Journée {day}</b>
-          {standings.map(({ t, i, points: pts }) => (
-            <span className="home-tip-row" key={t.id}>
+          <b>{t("common.matchday", { day })}</b>
+          {standings.map(({ t: team, i, points: pts }) => (
+            <span className="home-tip-row" key={team.id}>
               <i style={{ background: RACE_COLORS[i] }} />
-              {t.name}
-              <b>{pts} pts</b>
+              {team.name}
+              <b>{pts} {t("common.pts")}</b>
             </span>
           ))}
         </ChartTip>
@@ -183,6 +185,7 @@ function RaceChart({ table, focus, onFocus }) {
 /** Points after every game for the top six of each followed league. */
 export function TitleRace({ tables, competitions, initial }) {
   const f = useFootball(),
+    { t } = useI18n(),
     [league, setLeague] = useState(initial),
     [focus, setFocus] = useState(null);
   const tabsScroll = useRef(null);
@@ -204,7 +207,7 @@ export function TitleRace({ tables, competitions, initial }) {
       scroller.removeEventListener("scroll", updateEdges);
     };
   }, [tables]);
-  const table = tables.find((t) => t.leagueId === league) || tables[0];
+  const table = tables.find((tbl) => tbl.leagueId === league) || tables[0];
   if (!table) return null;
   const leader = table.rows[0],
     second = table.rows[1];
@@ -212,28 +215,28 @@ export function TitleRace({ tables, competitions, initial }) {
     <article className="card home-race">
       <div className="home-card-head">
         <div>
-          <Kicker>Course au titre</Kicker>
-          <h2>Qui décroche en tête ?</h2>
+          <Kicker>{t("home.titleRaceKicker")}</Kicker>
+          <h2>{t("home.titleRaceHeading")}</h2>
         </div>
         <Link
           className="inline-link"
           href={f.href("/competitions/", { id: table.leagueId })}
         >
-          Classement complet <Icon name="arrow" />
+          {t("home.fullStandings")} <Icon name="arrow" />
         </Link>
       </div>
       {tables.length > 1 && (
-        <div className="home-tabs" role="group" aria-label="Championnat">
+        <div className="home-tabs" role="group" aria-label={t("home.leagueLabel")}>
           <div className="home-tabs-scroll" ref={tabsScroll}>
-            {tables.map((t) => {
-              const c = competitions.get(t.leagueId);
+            {tables.map((tbl) => {
+              const c = competitions.get(tbl.leagueId);
               return (
                 <button
-                  key={t.leagueId}
+                  key={tbl.leagueId}
                   type="button"
-                  aria-pressed={t.leagueId === table.leagueId}
+                  aria-pressed={tbl.leagueId === table.leagueId}
                   onClick={() => {
-                    setLeague(t.leagueId);
+                    setLeague(tbl.leagueId);
                     setFocus(null);
                   }}
                 >
@@ -242,7 +245,7 @@ export function TitleRace({ tables, competitions, initial }) {
                     url={c?.imageUrl}
                     className="crest home-crest-xs"
                   />
-                  {c?.name || t.leagueId}
+                  {c?.name || tbl.leagueId}
                 </button>
               );
             })}
@@ -257,33 +260,33 @@ export function TitleRace({ tables, competitions, initial }) {
           onFocus={setFocus}
         />
         <div className="home-race-legend">
-          {table.rows.slice(0, RACE_SIZE).map((t, i) => (
+          {table.rows.slice(0, RACE_SIZE).map((team, i) => (
             <Link
-              key={t.id}
-              className={`home-race-row${focus && focus !== t.id ? " is-dim" : ""}`}
-              href={f.href("/clubs/", { id: t.id })}
+              key={team.id}
+              className={`home-race-row${focus && focus !== team.id ? " is-dim" : ""}`}
+              href={f.href("/clubs/", { id: team.id })}
               prefetch={false}
-              onPointerEnter={() => setFocus(t.id)}
+              onPointerEnter={() => setFocus(team.id)}
               onPointerLeave={() => setFocus(null)}
-              onFocus={() => setFocus(t.id)}
+              onFocus={() => setFocus(team.id)}
               onBlur={() => setFocus(null)}
             >
               <i style={{ background: RACE_COLORS[i] }} />
-              <Media name={t.name} url={t.imageUrl} className="crest" />
+              <Media name={team.name} url={team.imageUrl} className="crest" />
               <span>
-                <strong>{t.name}</strong>
+                <strong>{team.name}</strong>
                 <small>
                   {i
-                    ? leader.points > t.points
-                      ? `−${leader.points - t.points} pts`
-                      : "À égalité"
+                    ? leader.points > team.points
+                      ? t("home.pointsBehind", { diff: leader.points - team.points })
+                      : t("home.levelOnPoints")
                     : second && leader.points > second.points
-                      ? `+${leader.points - second.points} pts d’avance`
-                      : "À égalité"}{" "}
-                  · <FormDots form={t.form} />
+                      ? t("home.pointsAhead", { diff: leader.points - second.points })
+                      : t("home.levelOnPoints")}{" "}
+                  · <FormDots form={team.form} />
                 </small>
               </span>
-              <b>{t.points}</b>
+              <b>{team.points}</b>
             </Link>
           ))}
         </div>
@@ -298,6 +301,7 @@ export function TitleRace({ tables, competitions, initial }) {
  */
 export function NextMatches({ highlights, ranks, competitions, now }) {
   const f = useFootball();
+  const { lang, t } = useI18n();
   if (!highlights.length) return null;
   const [main] = highlights,
     rest = highlights.slice(1, 5).sort(upcomingDayOrder);
@@ -313,7 +317,7 @@ export function NextMatches({ highlights, ranks, competitions, now }) {
           className="crest home-crest-md"
         />
         <strong>{team.name}</strong>
-        <small>{rank ? `${ordinal(rank.rank)} en championnat` : " "}</small>
+        <small>{rank ? t("home.inLeague", { rank: ordinal(rank.rank, lang) }) : " "}</small>
         <FormDots form={rank?.form} />
       </span>
     );
@@ -323,14 +327,14 @@ export function NextMatches({ highlights, ranks, competitions, now }) {
     <article className="card home-next">
       <div className="home-card-head">
         <div>
-          <Kicker>À l’affiche</Kicker>
+          <Kicker>{t("home.nextKicker")}</Kicker>
           {/* A favourite's next match may be up to 21 days ahead (international break). */}
           <h2>
             {main.billboard
-              ? "Les matchs du moment"
+              ? t("home.nextBillboard")
               : highlights.some((h) => h.time - now > 7 * 86_400_000)
-                ? "Les prochains matchs"
-                : "Les 7 prochains jours"}
+                ? t("home.nextUpcoming")
+                : t("home.next7Days")}
           </h2>
         </div>
         <Link
@@ -338,7 +342,7 @@ export function NextMatches({ highlights, ranks, competitions, now }) {
           href={f.href("/matchs/")}
           prefetch={false}
         >
-          Calendrier <Icon name="arrow" />
+          {t("nav.calendar")} <Icon name="arrow" />
         </Link>
       </div>
       <Link
@@ -355,7 +359,7 @@ export function NextMatches({ highlights, ranks, competitions, now }) {
             />
             {c.name}
           </span>
-          <b>{countdown(main.time, now)}</b>
+          <b>{countdown(main.time, now, t)}</b>
         </span>
         <span className="home-next-vs">
           {side(main.fixture.home_team)}
@@ -369,7 +373,7 @@ export function NextMatches({ highlights, ranks, competitions, now }) {
             <Link href={fixtureHref(f, fixture)} prefetch={false}>
               <span className="home-next-time">
                 <b>{kickoffFormatter.format(time)}</b>
-                {relativeDay(time, now)}
+                {relativeDay(time, now, lang, t)}
               </span>
               <span className="home-next-teams">
                 {[fixture.home_team, fixture.away_team].map((team, i) => (
@@ -387,7 +391,7 @@ export function NextMatches({ highlights, ranks, competitions, now }) {
                             competition(fixture).name,
                           )
                         : ranks.get(team.id)
-                          ? ordinal(ranks.get(team.id).rank)
+                          ? ordinal(ranks.get(team.id).rank, lang)
                           : ""}
                     </small>
                   </span>
@@ -403,15 +407,16 @@ export function NextMatches({ highlights, ranks, competitions, now }) {
 
 export function WinStreak({ streak, competitions, next, now }) {
   const f = useFootball();
+  const { lang, t } = useI18n();
   if (!streak) return null;
   const c = competitions.get(streak.leagueId);
   return (
     <article className="card home-trend home-streak">
-      <Kicker>En série</Kicker>
+      <Kicker>{t("home.streakKicker")}</Kicker>
       <div className="home-streak-head">
         <b>{streak.streak}</b>
         <span>
-          <strong>victoires d’affilée</strong>
+          <strong>{t("home.winsInARow")}</strong>
           <Link href={f.href("/clubs/", { id: streak.id })} prefetch={false}>
             <Media
               name={streak.name}
@@ -428,9 +433,12 @@ export function WinStreak({ streak, competitions, next, now }) {
         ))}
       </span>
       <p className="home-trend-lead">
-        {ordinal(streak.rank)}
-        {c?.name ? ` de ${c.name}` : ""} · {streak.points} pts en{" "}
-        {streak.played} matchs
+        {t("home.streakLead", {
+          rank: ordinal(streak.rank, lang),
+          comp: c?.name ? t("home.streakOfComp", { competition: c.name }) : "",
+          points: streak.points,
+          played: streak.played,
+        })}
       </p>
       {next && (
         <Link
@@ -439,9 +447,9 @@ export function WinStreak({ streak, competitions, next, now }) {
           prefetch={false}
         >
           <span>
-            <small>Prochain test</small>
+            <small>{t("home.nextTest")}</small>
             <small>
-              {relativeDay(next.time, now)} ·{" "}
+              {relativeDay(next.time, now, lang, t)} ·{" "}
               {kickoffFormatter.format(next.time)}
             </small>
           </span>
@@ -473,6 +481,7 @@ export function WinStreak({ streak, competitions, next, now }) {
 /** The meanest defence of the followed leagues. */
 export function BestDefence({ defence, contenders = [], competitions }) {
   const f = useFootball();
+  const { lang, t } = useI18n();
   // On a phone the card opens on the figure and the two rivals.
   const detail = usePhoneFold();
   if (!defence) return null;
@@ -480,10 +489,10 @@ export function BestDefence({ defence, contenders = [], competitions }) {
   return (
     <article
       className="card home-trend home-defence"
-      aria-label="Le mur"
+      aria-label={t("home.defenceKicker")}
       {...detail.fold}
     >
-      <Kicker>Le mur</Kicker>
+      <Kicker>{t("home.defenceKicker")}</Kicker>
       <Link
         className="home-defence-main"
         href={f.href("/clubs/", { id: defence.id })}
@@ -492,7 +501,7 @@ export function BestDefence({ defence, contenders = [], competitions }) {
         <div className="home-streak-head">
           <b>{number(defence.perGame, 2)}</b>
           <span>
-            <strong>but encaissé par match</strong>
+            <strong>{t("home.goalsConcededPerMatch")}</strong>
             <span className="home-meta">
               <Media
                 name={defence.name}
@@ -504,28 +513,28 @@ export function BestDefence({ defence, contenders = [], competitions }) {
           </span>
         </div>
       </Link>
-      <PhoneFoldToggle {...detail.toggle} label="Ses chiffres" />
+      <PhoneFoldToggle {...detail.toggle} label={t("home.itsStatsToggle")} />
       <dl className="home-defence-stats phone-fold-part">
         <div>
-          <dt>Matchs joués</dt>
+          <dt>{t("home.matchesPlayed")}</dt>
           <dd>{number(defence.played)}</dd>
         </div>
         <div>
-          <dt>Buts encaissés</dt>
+          <dt>{t("home.goalsConceded")}</dt>
           <dd>{number(defence.goalsAgainst)}</dd>
         </div>
         <div>
-          <dt>Matchs sans encaisser</dt>
+          <dt>{t("home.cleanSheets")}</dt>
           <dd>{number(defence.cleanSheets)}</dd>
         </div>
         <div>
-          <dt>Sans encaisser</dt>
+          <dt>{t("home.cleanSheetRate")}</dt>
           <dd>{number((100 * defence.cleanSheets) / defence.played)} %</dd>
         </div>
         <div>
-          <dt>Classement</dt>
+          <dt>{t("home.rankingLabel")}</dt>
           <dd>
-            {ordinal(defence.rank)}
+            {ordinal(defence.rank, lang)}
             {c?.name ? ` · ${shortCompetition(defence.leagueId, c.name)}` : ""}
           </dd>
         </div>
@@ -544,12 +553,12 @@ export function BestDefence({ defence, contenders = [], competitions }) {
                 <span>
                   <strong>{team.name}</strong>
                   <small>
-                    {team.goalsAgainst} buts · {team.played} matchs
+                    {t("home.defenceRivalMeta", { goals: team.goalsAgainst, played: team.played })}
                   </small>
                 </span>
                 <span className="home-defence-rate">
                   <b>{number(team.perGame, 2)}</b>
-                  <small>but/match</small>
+                  <small>{t("home.goalPerMatchShort")}</small>
                 </span>
               </Link>
             </li>
@@ -566,6 +575,7 @@ export function BestDefence({ defence, contenders = [], competitions }) {
  */
 export function BallonDorTeaser({ progress, ranking, raceOpen }) {
   const f = useFootball(),
+    { t } = useI18n(),
     share = Math.round(progress * 100),
     R = 26,
     C = 2 * Math.PI * R,
@@ -589,38 +599,31 @@ export function BallonDorTeaser({ progress, ranking, raceOpen }) {
         </svg>
         <span>
           <b>{share} %</b>
-          <small>de la saison jouée</small>
+          <small>{t("home.bdoSeasonPlayed")}</small>
         </span>
       </span>
       <span className="home-bdo-copy">
         <span className="home-chip home-chip-gold">
           <BallonDorIcon className="home-bdo-icon" />
-          {raceOpen
-            ? "Ballon d’Or Vega · la course est lancée"
-            : "Ballon d’Or Vega · après les quarts de finale"}
+          {raceOpen ? t("home.bdoChipOpen") : t("home.bdoChipClosed")}
         </span>
         <span className="home-bdo-title">
-          {top
-            ? "Le classement Vega de la saison"
-            : "Le classement n’est pas encore publié"}
+          {top ? t("home.bdoTitleOpen") : t("home.bdoTitleClosed")}
         </span>
         <span className="home-bdo-text">
-          Chaque joueur est comparé à ce qu’on attend à son poste, match par
-          match.{" "}
-          {raceOpen
-            ? "Les quarts de finale de la Ligue des champions sont joués : la course s’affiche ici dès que le classement est calculé."
-            : "La course s’affiche ici dès la fin des quarts de finale retour de la Ligue des champions."}
+          {t("home.bdoDescBase")}{" "}
+          {raceOpen ? t("home.bdoDescOpen") : t("home.bdoDescClosed")}
         </span>
       </span>
       <span className="home-bdo-peek">
         <AvatarGroup members={top || []} slots={3} size={28} />
         {top ? (
           <>
-            En tête du classement :{" "}
+            {t("home.bdoLeading")}{" "}
             <b>{top.map((p) => lastName(p.name)).join(", ")}</b>
           </>
         ) : (
-          "Podium à révéler"
+          t("home.bdoPodiumPending")
         )}
       </span>
       <Icon name="arrow" className="home-bdo-arrow" />
@@ -631,6 +634,7 @@ export function BallonDorTeaser({ progress, ranking, raceOpen }) {
 /** From the end of the Champions League quarter-finals, once the ranking exists: podium and top ten. */
 export function BallonDorRace({ ranking }) {
   const f = useFootball();
+  const { t } = useI18n();
   if (!ranking || ranking.length < 3) return null;
   const at = (rank) => ranking.find((e) => e.rank === rank);
   const podium = (p, rank) =>
@@ -656,13 +660,10 @@ export function BallonDorRace({ ranking }) {
       <div className="home-bdo-intro">
         <span className="home-chip home-chip-gold">
           <BallonDorIcon className="home-bdo-icon" />
-          La course est lancée
+          {t("home.bdoRaceChip")}
         </span>
-        <h2>La course au Ballon d’Or</h2>
-        <p>
-          Les quarts de finale de la Ligue des champions sont joués : place au
-          sprint final. Voici le classement Vega de la saison.
-        </p>
+        <h2>{t("home.bdoRaceTitle")}</h2>
+        <p>{t("home.bdoRaceDesc")}</p>
         <div className="home-podium">
           {podium(at(2), 2)}
           {podium(at(1), 1)}
@@ -673,9 +674,9 @@ export function BallonDorRace({ ranking }) {
         <div className="home-bdo-row is-head">
           <span>#</span>
           <span />
-          <span>Joueur</span>
-          <span>Poste</span>
-          <span>Score</span>
+          <span>{t("home.colPlayer")}</span>
+          <span>{t("home.colPosition")}</span>
+          <span>{t("home.colScore")}</span>
         </div>
         {ranking
           .filter((e) => e.rank >= 4 && e.rank <= 10)
@@ -705,7 +706,7 @@ export function BallonDorRace({ ranking }) {
             className="button button-primary"
             href={f.href("/classement-joueurs/")}
           >
-            Classement complet <Icon name="arrow" />
+            {t("home.fullStandings")} <Icon name="arrow" />
           </Link>
         </div>
       </div>

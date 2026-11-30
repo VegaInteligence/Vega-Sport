@@ -129,18 +129,39 @@ export function archiveSeason(season, defaultSeason, now) {
   );
 }
 
-const periodFormat = new Intl.DateTimeFormat("fr-FR", {
-  day: "numeric",
-  month: "short",
-  year: "numeric",
-  timeZone: "UTC",
-});
-export function weekPeriodLabel(period) {
+const periodFormatters = new Map();
+const PERIOD_LOCALES = {
+  fr: "fr-FR",
+  en: "en-GB",
+  es: "es-ES",
+  de: "de-DE",
+  it: "it-IT",
+  nl: "nl-NL",
+  pt: "pt-BR",
+  ru: "ru-RU",
+};
+function periodFormatFor(lang = "fr") {
+  const locale = PERIOD_LOCALES[lang] || "fr-FR";
+  let fmt = periodFormatters.get(locale);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(locale, {
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+      timeZone: "UTC",
+    });
+    periodFormatters.set(locale, fmt);
+  }
+  return fmt;
+}
+export function weekPeriodLabel(period, lang = "fr") {
   if (!period || !validDay(period.start) || !validDay(period.end)) return "";
-  return periodFormat.formatRange(
-    new Date(period.start + "T12:00:00Z"),
-    new Date(period.end + "T12:00:00Z"),
-  );
+  return periodFormatFor(lang)
+    .formatRange(
+      new Date(period.start + "T12:00:00Z"),
+      new Date(period.end + "T12:00:00Z"),
+    )
+    .replace(/[\u00a0\u2009\u202f]/g, " ");
 }
 
 export function inWindow(record, window) {

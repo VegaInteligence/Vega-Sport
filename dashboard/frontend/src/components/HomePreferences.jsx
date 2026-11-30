@@ -8,6 +8,8 @@ import {
   competitionLabel,
   orderedCompetitions,
 } from "../services/competition-selector.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { pluralKey } from "../i18n/engine.js";
 
 /**
  * The choice being made in a competitions picker (the home's settings panel, the account's window): the chosen ids,
@@ -53,13 +55,16 @@ export function applyCompetitionDraft(f, draft) {
 }
 
 /** « 3 sélectionnées », or « Toutes les compétitions » when nothing is chosen. */
-export const draftCount = (draft) =>
-  draft.selected.size
-    ? `${draft.selected.size} sélectionnée${draft.selected.size > 1 ? "s" : ""}`
-    : "Toutes les compétitions";
+export const draftCount = (draft, t) => {
+  const n = draft.selected.size;
+  if (!n) return t ? t("nav.allCompetitions") : "Toutes les compétitions";
+  if (t) return t(pluralKey("home.selected", n), { count: n });
+  return `${n} sélectionnée${n > 1 ? "s" : ""}`;
+};
 
 /** The competitions the home follows: every competition of the manifest, the ids in force and their name. */
 export function useHomeCompetitions(f) {
+  const { t } = useI18n();
   const competitions = useMemo(() => {
     const byId = new Map();
     for (const season of f.manifest.seasons || [])
@@ -91,18 +96,18 @@ export function useHomeCompetitions(f) {
     europe.every((c) => effectiveIds.includes(c.id));
   const label =
     ids.length && !effectiveIds.length
-      ? "Aucune compétition"
+      ? t("home.noCompetition")
       : isEurope && effectiveIds.length
-        ? "Top 7 Europe + UEFA"
+        ? t("home.top7Europe")
         : effectiveIds.length === 1
           ? competitionLabel(
               competitions.find((c) => c.id === effectiveIds[0]) || {
-                name: "1 compétition",
+                name: t("home.oneCompetition"),
               },
             )
           : effectiveIds.length
-            ? `${effectiveIds.length} compétitions`
-            : "Toutes les compétitions";
+            ? t("home.nCompetitions", { count: effectiveIds.length })
+            : t("nav.allCompetitions");
   const active = effectiveIds.length > 0 || ids.length > 0;
   return { competitions, ids, label, active };
 }

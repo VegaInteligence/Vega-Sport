@@ -130,3 +130,25 @@ export function formatRegionName(iso2, lang = activeLanguage) {
 export function languageMeta(lang = activeLanguage) {
   return LANGUAGE_META[normalizeLanguage(lang) || DEFAULT_LANGUAGE];
 }
+
+export function pluralKey(base, count) {
+  return count === 1 ? `${base}_one` : `${base}_other`;
+}
+
+/** Locale-aware ordinal (1er/2e, 1st/2nd/3rd/4th, 1º, 1., 1e, 1-е). */
+export function formatOrdinal(value, lang = activeLanguage) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "";
+  const code = normalizeLanguage(lang) || DEFAULT_LANGUAGE;
+  if (code === "fr") return n === 1 ? "1er" : `${n}e`;
+  if (code === "en") {
+    const mod100 = Math.abs(n) % 100;
+    if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
+    const mod10 = Math.abs(n) % 10;
+    return `${n}${mod10 === 1 ? "st" : mod10 === 2 ? "nd" : mod10 === 3 ? "rd" : "th"}`;
+  }
+  if (code === "de") return `${n}.`;
+  if (code === "nl") return `${n}e`;
+  if (code === "ru") return `${n}-е`;
+  return `${n}º`;
+}

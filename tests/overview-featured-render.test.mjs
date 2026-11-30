@@ -5,6 +5,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { defaultI18nStub } from "./support/render-component.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const requireLocal = createRequire(path.join(root, "dashboard/package.json"));
@@ -166,6 +167,7 @@ async function overview({
     "../services/home-insights.js": await src("services/home-insights.js"),
     "../services/home-upcoming.js": await src("services/home-upcoming.js"),
     "../services/home-country.js": await src("services/home-country.js"),
+    "../i18n/I18nProvider.jsx": defaultI18nStub,
     "../services/publication-change.js": { isExplicitPublication: () => false },
     "../services/visitor-country.js": {
       readCachedVisitorCountry: () => ({ country: null, fresh: false }),
