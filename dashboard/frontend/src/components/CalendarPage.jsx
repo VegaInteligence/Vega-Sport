@@ -43,6 +43,7 @@ import { ResearchLists } from "./ResearchUI.jsx";
 import { CalendarBodySkeleton } from "./CalendarSkeleton.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { formatOrdinal, pluralKey } from "../i18n/engine.js";
+import { localizeCountry } from "../i18n/countries.js";
 
 function useClock() {
   const [now, setNow] = useState(() => Date.now());
@@ -298,7 +299,7 @@ function DayCard({ entries, now, day }) {
               <Media name={competition.name} url={competition.imageUrl} className="crest calendar-group-logo" />
               <span className="calendar-group-name">{competition.name}</span>
               <span className="calendar-group-meta">
-                {competition.country}
+                {localizeCountry(competition.country, lang)}
                 {round && (
                   <>
                     {competition.country ? " · " : ""}

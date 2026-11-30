@@ -12,6 +12,8 @@ import {
 import { number } from "../services/format.js";
 import { Card, Empty, Modal } from "./UI.jsx";
 import Icon from "./Icon.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeMetricLabel } from "../i18n/domain.js";
 
 /**
  * True once the visitor has saved at least one record of this kind. A
@@ -149,45 +151,50 @@ export function ResearchTabs({
 }
 
 export function MetricInfo({ metric, observed, total }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const definition = SCOUT_METRICS[metric];
   if (!definition) return null;
+  const label = localizeMetricLabel(metric, t, definition.label);
   return (
     <>
       <button
         type="button"
         className="metric-info"
-        aria-label={`Définition de ${definition.label}`}
+        aria-label={t("research.definitionAria", { label })}
         onClick={() => setOpen(true)}
       >
         <Icon name="info" />
       </button>
       {open && (
-        <Modal title={definition.label} onClose={() => setOpen(false)}>
+        <Modal title={label} onClose={() => setOpen(false)}>
           <p>{definition.description}</p>
           <dl className="research-definition">
             <div>
-              <dt>Calcul</dt>
+              <dt>{t("research.calculation")}</dt>
               <dd>
                 {definition.ratio
-                  ? "Rapport des sommes observées"
-                  : "Total, moyenne ou valeur par 90 minutes observées"}
+                  ? t("research.calcRatio")
+                  : t("research.calcAggregate")}
               </dd>
             </div>
             {observed != null && (
               <div>
-                <dt>Couverture</dt>
+                <dt>{t("research.coverage")}</dt>
                 <dd>
-                  {number(observed)} / {number(total)} matchs
+                  {t("research.coverageMatches", {
+                    observed: number(observed),
+                    total: number(total),
+                  })}
                 </dd>
               </div>
             )}
             <div>
-              <dt>Centiles</dt>
+              <dt>{t("research.percentiles")}</dt>
               <dd>
                 {definition.rankable
-                  ? "Même poste, minimum de minutes et statistique renseignée pour tous les matchs joués. Les ex æquo partagent le rang médian."
-                  : "Non calculés : les valeurs absentes empêchent une distribution fiable."}
+                  ? t("research.percentilesRankable")
+                  : t("research.percentilesUnrankable")}
               </dd>
             </div>
           </dl>
@@ -198,30 +205,35 @@ export function MetricInfo({ metric, observed, total }) {
 }
 
 export function MetricPicker({
-  label = "Indicateurs",
+  label,
   value,
   onChange,
   includeMeta = false,
 }) {
+  const { t } = useI18n();
+  const resolvedLabel = label ?? t("research.indicators");
   const [open, setOpen] = useState(false);
   const all = [
     ...(includeMeta
       ? [
-          ["matches", { label: "Matchs" }],
-          ["minutes", { label: "Minutes moyennes" }],
-          ["grade", { label: "Note Vega" }],
+          ["matches", { label: t("ranking.matches") }],
+          ["minutes", { label: t("research.avgMinutes") }],
+          ["grade", { label: t("common.vegaGrade") }],
         ]
       : []),
-    ...Object.entries(SCOUT_METRICS),
+    ...Object.entries(SCOUT_METRICS).map(([key, def]) => [
+      key,
+      { ...def, label: localizeMetricLabel(key, t, def.label) },
+    ]),
   ];
   return (
     <>
       <button className="button button-secondary" onClick={() => setOpen(true)}>
         <Icon name="filters" />
-        {label}
+        {resolvedLabel}
       </button>
       {open && (
-        <Modal title={label} onClose={() => setOpen(false)}>
+        <Modal title={resolvedLabel} onClose={() => setOpen(false)}>
           <div className="research-checklist">
             {all.map(([key, definition]) => (
               <label key={key}>
@@ -255,6 +267,7 @@ export function BookmarkButton({
   season,
   compact = false,
 }) {
+  const { t } = useI18n();
   const research = useResearch();
   const selected = research.isFavorite(kind, id);
   return (
@@ -263,19 +276,23 @@ export function BookmarkButton({
       className={`research-bookmark${selected ? " is-saved" : ""}${compact ? " icon-button" : " button button-secondary"}`}
       disabled={!research.ready}
       aria-pressed={selected}
-      aria-label={`${selected ? "Retirer" : "Ajouter"} ${name} ${selected ? "des" : "aux"} favoris`}
+      aria-label={t(
+        selected ? "research.removeFavoriteAria" : "research.addFavoriteAria",
+        { name },
+      )}
       onClick={() =>
         research.toggleFavorite({ kind, id, name, imageUrl, season })
       }
     >
       <Icon name="bookmark" />
       {/* « Favoris », not « Enregistrer » (hugo, 27 Nov 2026, § 86). */}
-      {!compact && (selected ? "Dans vos favoris" : "Favoris")}
+      {!compact && (selected ? t("research.inFavorites") : t("research.favorites"))}
     </button>
   );
 }
 
 export function ComparePlayerButton({ profile, season, compact = false }) {
+  const { t } = useI18n();
   const research = useResearch();
   const f = useFootball(),
     entry = playerSelection(profile, f, season);
@@ -284,17 +301,21 @@ export function ComparePlayerButton({ profile, season, compact = false }) {
     <button
       className={compact ? "icon-button" : "button button-secondary"}
       aria-pressed={selected}
-      aria-label={`${selected ? "Retirer" : "Comparer"} ${profile.name} · ${season}`}
+      aria-label={t(
+        selected ? "research.removeCompareAria" : "research.addCompareAria",
+        { name: profile.name, season },
+      )}
       disabled={!research.ready}
       onClick={() => research.toggleComparison(entry)}
     >
       <Icon name="compare" />
-      {!compact && (selected ? "Dans la comparaison" : "Comparer")}
+      {!compact && (selected ? t("research.inComparison") : t("research.compare"))}
     </button>
   );
 }
 
 export function ResearchComparisonTray({ performanceComparison = false }) {
+  const { t } = useI18n();
   const r = useResearch(),
     f = useFootball();
   if (
@@ -308,7 +329,7 @@ export function ResearchComparisonTray({ performanceComparison = false }) {
   return (
     <aside
       className="compare-tray research-compare-tray"
-      aria-label="Comparaison de joueurs"
+      aria-label={t("research.compareTrayAria")}
     >
       <strong>{r.data.comparison.length}/4</strong>
       {r.data.comparison.map((item) => (
@@ -316,7 +337,10 @@ export function ResearchComparisonTray({ performanceComparison = false }) {
           {item.name}
           <small>{item.season}</small>
           <button
-            aria-label={`Retirer ${item.name} ${item.season} de la comparaison`}
+            aria-label={t("research.removeFromComparisonAria", {
+              name: item.name,
+              season: item.season,
+            })}
             onClick={() => r.toggleComparison(item)}
           >
             ×
@@ -328,7 +352,7 @@ export function ResearchComparisonTray({ performanceComparison = false }) {
         disabled={r.data.comparison.length < 2}
         onClick={() => r.setComparing(true)}
       >
-        Comparer
+        {t("research.compare")}
       </button>
       <button
         className="button button-ghost"
@@ -336,13 +360,14 @@ export function ResearchComparisonTray({ performanceComparison = false }) {
           r.update((previous) => ({ ...previous, comparison: [] }))
         }
       >
-        Vider
+        {t("research.clear")}
       </button>
     </aside>
   );
 }
 
 export function SavedViews() {
+  const { t } = useI18n();
   const r = useResearch();
   const [open, setOpen] = useState(false),
     [name, setName] = useState("");
@@ -350,10 +375,10 @@ export function SavedViews() {
     <>
       <button className="button button-secondary" onClick={() => setOpen(true)}>
         <Icon name="save" />
-        Recherches
+        {t("research.searches")}
       </button>
       {open && (
-        <Modal title="Recherches enregistrées" onClose={() => setOpen(false)}>
+        <Modal title={t("research.savedSearches")} onClose={() => setOpen(false)}>
           <form
             className="research-inline-form"
             onSubmit={(event) => {
@@ -373,15 +398,15 @@ export function SavedViews() {
             }}
           >
             <input
-              aria-label="Nom de la recherche"
-              placeholder="Nom de la recherche"
+              aria-label={t("research.searchName")}
+              placeholder={t("research.searchName")}
               maxLength={60}
               value={name}
               onChange={(e) => setName(e.target.value)}
               required
             />
             <button className="button button-primary">
-              Enregistrer cette vue
+              {t("research.saveView")}
             </button>
           </form>
           <ul className="research-saved-list">
@@ -403,7 +428,7 @@ export function SavedViews() {
                 </button>
                 <button
                   className="icon-button"
-                  aria-label={`Supprimer la recherche ${view.name}`}
+                  aria-label={t("research.deleteSearchAria", { name: view.name })}
                   onClick={() =>
                     r.update((previous) => ({
                       ...previous,
@@ -418,7 +443,7 @@ export function SavedViews() {
               </li>
             ))}
           </ul>
-          {!r.data.views.length && <Empty>Aucune recherche enregistrée.</Empty>}
+          {!r.data.views.length && <Empty>{t("research.noSavedSearches")}</Empty>}
         </Modal>
       )}
     </>
@@ -426,17 +451,26 @@ export function SavedViews() {
 }
 
 export function ResearchLists({ kind = "players" }) {
+  const { t } = useI18n();
   const r = useResearch(),
     f = useFootball();
   const [name, setName] = useState("");
   const entries = r.currentList.entries.filter((item) => item.kind === kind);
+  const emptyKey =
+    kind === "players"
+      ? "research.emptyPlayers"
+      : kind === "clubs"
+        ? "research.emptyClubs"
+        : kind === "nations"
+          ? "research.emptyNations"
+          : "research.emptyMatches";
   return (
-    <Card title="Mes listes">
+    <Card title={t("players.myLists")}>
       <div className="research-toolbar">
         <label>
-          Liste
+          {t("research.list")}
           <select
-            aria-label="Liste active"
+            aria-label={t("research.activeListAria")}
             value={r.data.activeList}
             onChange={(e) =>
               r.update((previous) => ({
@@ -472,14 +506,14 @@ export function ResearchLists({ kind = "players" }) {
           }}
         >
           <input
-            aria-label="Nom de la liste"
-            placeholder="Nouvelle liste"
+            aria-label={t("research.listNameAria")}
+            placeholder={t("research.newListPlaceholder")}
             maxLength={60}
             value={name}
             onChange={(e) => setName(e.target.value)}
             required
           />
-          <button className="button button-secondary">Créer une liste</button>
+          <button className="button button-secondary">{t("research.createList")}</button>
         </form>
         {r.data.lists.length > 1 && (
           <button
@@ -493,7 +527,7 @@ export function ResearchLists({ kind = "players" }) {
               }))
             }
           >
-            Supprimer cette liste
+            {t("research.deleteList")}
           </button>
         )}
       </div>
@@ -528,29 +562,20 @@ export function ResearchLists({ kind = "players" }) {
           ))}
         </ul>
       ) : (
-        <Empty>
-          Aucun{" "}
-          {kind === "players"
-            ? "joueur"
-            : kind === "clubs"
-              ? "club"
-              : kind === "nations"
-                ? "sélection"
-                : "match"}{" "}
-          dans cette liste.
-        </Empty>
+        <Empty>{t(emptyKey)}</Empty>
       )}
     </Card>
   );
 }
 
 export function ReportButton({ title, context, children }) {
+  const { locale, t } = useI18n();
   const [open, setOpen] = useState(false);
   return (
     <>
       <button className="button button-secondary" onClick={() => setOpen(true)}>
         <Icon name="eye" />
-        Rapport
+        {t("research.report")}
       </button>
       {open &&
         createPortal(
@@ -561,7 +586,7 @@ export function ReportButton({ title, context, children }) {
                   <strong>Vega</strong>
                   <p>{context}</p>
                   <small>
-                    {new Date().toLocaleDateString("fr-FR")} ·{" "}
+                    {new Date().toLocaleDateString(locale)} ·{" "}
                     {SCOUTING_VERSION}
                   </small>
                 </header>

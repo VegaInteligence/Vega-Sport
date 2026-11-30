@@ -5,6 +5,7 @@
 import React from "react";
 import { BRAND_IVORY, WORDMARK } from "../brand-mark.js";
 import { mediaInitials } from "../services/format.js";
+import { cardCopy, cardDate, cardFormat, cardNumber } from "../i18n/cards-server.js";
 
 export const WIDTH = 1200;
 export const HEIGHT = 630;
@@ -21,25 +22,11 @@ const WIN = "#3FB97A";
 
 const MARK_HEIGHT = 40;
 
-const fr = (value, digits = 0) =>
-  value == null || Number.isNaN(Number(value))
-    ? "—"
-    : Number(value).toLocaleString("fr-FR", {
-        minimumFractionDigits: digits,
-        maximumFractionDigits: digits,
-      });
-
-const MONTHS = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
-
-const formatDateFr = (iso) => {
-  if (!iso || !/^\d{4}-\d{2}-\d{2}/.test(iso)) return iso || "À venir";
-  const [y, m, d] = iso.slice(0, 10).split("-").map(Number);
-  return `${d} ${MONTHS[m - 1]} ${y}`;
-};
-
-const formatRound = (round, league) => {
-  if (!round) return league || "Match";
-  return /^\d+$/.test(String(round).trim()) ? `Journée ${String(round).trim()}` : String(round);
+const formatRound = (round, league, copy) => {
+  if (!round) return league || copy.matchFallback;
+  return /^\d+$/.test(String(round).trim())
+    ? cardFormat(copy.round, { round: String(round).trim() })
+    : String(round);
 };
 
 const gradeColor = (g) => (g == null ? MUTED : g >= 70 ? ACCENT : g < 30 ? WARM : SOFT);
@@ -201,46 +188,54 @@ export function ogCardImages(kind, entityReady) {
   return [seo.imageUrl].filter(Boolean);
 }
 
-export function ogCard(kind, entityReady, images = {}) {
+export function ogCard(kind, entityReady, images = {}, lang = "fr") {
   const seo = entityReady?.seo || {};
   const season = entityReady?.season || seo.season || "";
+  const copy = cardCopy(lang);
+  const num = (value, digits = 0) => cardNumber(value, digits, lang);
 
   if (kind === "player") {
-    const sub = [seo.position, seo.club, seo.league].filter(Boolean).join(" · ") || "Joueur";
+    const sub = [seo.position, seo.club, seo.league].filter(Boolean).join(" · ") || copy.playerFallback;
     const gradeSub =
       seo.powerScore != null && seo.powerRank != null
-        ? `Indice ${fr(seo.powerScore, 0)} · #${seo.powerRank} Europe`
+        ? cardFormat(copy.scoreIndex, { score: num(seo.powerScore, 0), rank: seo.powerRank })
         : seo.powerRank != null
-          ? `#${seo.powerRank} Europe`
-          : "Saison en cours";
+          ? cardFormat(copy.rankEurope, { rank: seo.powerRank })
+          : copy.currentSeason;
     return (
-      <Frame kicker={season ? `JOUEUR · ${season}` : "JOUEUR"}>
+      <Frame kicker={season ? `${copy.playerKicker} · ${season}` : copy.playerKicker}>
         <div style={{ display: "flex", alignItems: "center", gap: 28, marginTop: 8 }}>
           <OgMedia src={seo.imageUrl} images={images} size={96} kind="player" name={seo.name} />
           <div style={{ display: "flex", flexDirection: "column", flex: 1 }}>
             <div style={{ display: "flex", fontSize: 54, fontWeight: 700, lineHeight: 1.08 }}>
-              {seo.name || "Joueur"}
+              {seo.name || copy.playerFallback}
             </div>
             <div style={{ display: "flex", fontSize: 26, color: MUTED, marginTop: 8 }}>{sub}</div>
           </div>
         </div>
         <div style={{ display: "flex", gap: 22 }}>
           <Tile
-            label="Note Vega"
-            value={seo.grade != null ? fr(seo.grade, 0) : "—"}
+            label={copy.vegaGrade}
+            value={seo.grade != null ? num(seo.grade, 0) : "—"}
             sub={gradeSub}
             color={gradeColor(seo.grade)}
           />
           <Tile
-            label="Buts"
-            value={seo.goals != null ? fr(seo.goals, 0) : "—"}
-            sub={seo.xg != null ? `${fr(seo.xg, 1)} xG · ${seo.matches ?? 0} m.` : seo.matches != null ? `${seo.matches} matchs` : "Saison"}
+            label={copy.goals}
+            value={seo.goals != null ? num(seo.goals, 0) : "—"}
+            sub={
+              seo.xg != null
+                ? `${num(seo.xg, 1)} xG · ${cardFormat(copy.matchesShort, { count: seo.matches ?? 0 })}`
+                : seo.matches != null
+                  ? cardFormat(copy.matchesLong, { count: seo.matches })
+                  : copy.season
+            }
             color={INK}
           />
           <Tile
-            label="Passes décisives"
-            value={seo.assists != null ? fr(seo.assists, 0) : "—"}
-            sub={seo.minutes ? `${fr(seo.minutes, 0)} min jouées` : "Saison"}
+            label={copy.assists}
+            value={seo.assists != null ? num(seo.assists, 0) : "—"}
+            sub={seo.minutes ? cardFormat(copy.minPlayed, { count: num(seo.minutes, 0) }) : copy.season}
             color={WIN}
           />
         </div>
@@ -249,37 +244,41 @@ export function ogCard(kind, entityReady, images = {}) {
   }
 
   if (kind === "club") {
-    const sub = [seo.league, seo.country].filter(Boolean).join(" · ") || "Club";
+    const sub = [seo.league, seo.country].filter(Boolean).join(" · ") || copy.clubFallback;
     const record =
       seo.played != null ? `${seo.wins ?? 0}-${seo.draws ?? 0}-${seo.losses ?? 0}` : "—";
     return (
-      <Frame kicker={season ? `CLUB · ${season}` : "CLUB"}>
+      <Frame kicker={season ? `${copy.clubKicker} · ${season}` : copy.clubKicker}>
         <div style={{ display: "flex", alignItems: "center", gap: 28, marginTop: 8 }}>
           <OgMedia src={seo.imageUrl} images={images} size={96} kind="club" name={seo.name} />
           <div style={{ display: "flex", flexDirection: "column", flex: 1 }}>
             <div style={{ display: "flex", fontSize: 54, fontWeight: 700, lineHeight: 1.08 }}>
-              {seo.name || "Club"}
+              {seo.name || copy.clubFallback}
             </div>
             <div style={{ display: "flex", fontSize: 26, color: MUTED, marginTop: 8 }}>{sub}</div>
           </div>
         </div>
         <div style={{ display: "flex", gap: 22 }}>
           <Tile
-            label="Power Ranking"
-            value={seo.powerRank != null ? `#${seo.powerRank}` : seo.power != null ? fr(seo.power, 0) : "—"}
-            sub={seo.power != null ? `${fr(seo.power, 0)} Elo` : "Classement Vega"}
+            label={copy.powerRanking}
+            value={seo.powerRank != null ? `#${seo.powerRank}` : seo.power != null ? num(seo.power, 0) : "—"}
+            sub={seo.power != null ? `${num(seo.power, 0)} Elo` : copy.vegaRanking}
             color={ACCENT}
           />
           <Tile
-            label="Bilan V-N-D"
+            label={copy.recordWdl}
             value={record}
-            sub={seo.points != null ? `${seo.points} pts · ${seo.played ?? 0} m.` : "Saison"}
+            sub={
+              seo.points != null
+                ? `${seo.points} pts · ${cardFormat(copy.matchesShort, { count: seo.played ?? 0 })}`
+                : copy.season
+            }
             color={WIN}
           />
           <Tile
-            label="Buts pour / contre"
+            label={copy.goalsForAgainst}
             value={seo.goalsFor != null ? `${seo.goalsFor} / ${seo.goalsAgainst ?? 0}` : "—"}
-            sub={seo.xgFor != null ? `${fr(seo.xgFor, 2)} xG / m.` : "Toutes compétitions"}
+            sub={seo.xgFor != null ? `${num(seo.xgFor, 2)} xG / m.` : copy.allComps}
             color={INK}
           />
         </div>
@@ -289,9 +288,10 @@ export function ogCard(kind, entityReady, images = {}) {
 
   // match
   const hasScore = seo.homeScore != null && seo.awayScore != null;
-  const kicker = [seo.league?.toUpperCase(), seo.status === "finished" ? "TERMINÉ" : formatDateFr(seo.date)]
-    .filter(Boolean)
-    .join(" · ") || "MATCH";
+  const kicker =
+    [seo.league?.toUpperCase(), seo.status === "finished" ? copy.finished : cardDate(seo.date, lang)]
+      .filter(Boolean)
+      .join(" · ") || copy.matchKicker;
   const teamFontSize = (name) => (String(name || "").length > 17 ? 28 : 34);
   return (
     <Frame kicker={kicker}>
@@ -308,9 +308,9 @@ export function ogCard(kind, entityReady, images = {}) {
           <OgMedia src={seo.homeImageUrl} images={images} size={64} kind="club" name={seo.homeName} />
           <div style={{ display: "flex", flexDirection: "column", flex: 1, minWidth: 0 }}>
             <div style={{ display: "flex", fontSize: teamFontSize(seo.homeName), fontWeight: 700, lineHeight: 1.12 }}>
-              {seo.homeName || "Domicile"}
+              {seo.homeName || copy.home}
             </div>
-            <div style={{ display: "flex", fontSize: 19, color: MUTED, marginTop: 6 }}>Domicile</div>
+            <div style={{ display: "flex", fontSize: 19, color: MUTED, marginTop: 6 }}>{copy.home}</div>
           </div>
         </div>
 
@@ -333,9 +333,9 @@ export function ogCard(kind, entityReady, images = {}) {
         <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 18, flex: 1, minWidth: 0 }}>
           <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", flex: 1, minWidth: 0 }}>
             <div style={{ display: "flex", fontSize: teamFontSize(seo.awayName), fontWeight: 700, lineHeight: 1.12, textAlign: "right" }}>
-              {seo.awayName || "Extérieur"}
+              {seo.awayName || copy.away}
             </div>
-            <div style={{ display: "flex", fontSize: 19, color: MUTED, marginTop: 6 }}>Extérieur</div>
+            <div style={{ display: "flex", fontSize: 19, color: MUTED, marginTop: 6 }}>{copy.away}</div>
           </div>
           <OgMedia src={seo.awayImageUrl} images={images} size={64} kind="club" name={seo.awayName} />
         </div>
@@ -343,21 +343,21 @@ export function ogCard(kind, entityReady, images = {}) {
 
       <div style={{ display: "flex", gap: 22 }}>
         <Tile
-          label="Expected Goals (xG)"
-          value={seo.homeXg != null && seo.awayXg != null ? `${fr(seo.homeXg, 2)} – ${fr(seo.awayXg, 2)}` : "—"}
-          sub="Qualité des occasions"
+          label={copy.xgLabel}
+          value={seo.homeXg != null && seo.awayXg != null ? `${num(seo.homeXg, 2)} – ${num(seo.awayXg, 2)}` : "—"}
+          sub={copy.chanceQuality}
           color={ACCENT}
         />
         <Tile
-          label="Compétition"
-          value={formatRound(seo.round, seo.league)}
+          label={copy.competition}
+          value={formatRound(seo.round, seo.league, copy)}
           sub={seo.league || "Vega Intelligence"}
           color={INK}
         />
         <Tile
-          label="Lieu / Date"
-          value={formatDateFr(seo.date)}
-          sub={seo.stadium || "Analyse Vega"}
+          label={copy.venueDate}
+          value={cardDate(seo.date, lang)}
+          sub={seo.stadium || copy.vegaAnalysis}
           color={SOFT}
         />
       </div>

@@ -1,0 +1,401 @@
+// Server-only 8-language labels for Satori OG & report cards (#111 / VI-62).
+// Imported ONLY by server routes (/api/og, /api/rapport/image) and src/server/{og,report}-cards.jsx:
+// 0 bytes added to client JS chunks.
+import { DEFAULT_LANGUAGE, LANG_COOKIE, localeOf, normalizeLanguage } from "./config.js";
+
+const CARDS = Object.freeze({
+  fr: {
+    playerKicker: "JOUEUR",
+    clubKicker: "CLUB",
+    matchKicker: "MATCH",
+    playerFallback: "Joueur",
+    clubFallback: "Club",
+    matchFallback: "Match",
+    finished: "TERMINÉ",
+    upcoming: "À venir",
+    round: "Journée {round}",
+    home: "Domicile",
+    away: "Extérieur",
+    vegaGrade: "Note Vega",
+    scoreIndex: "Indice {score} · #{rank} Europe",
+    rankEurope: "#{rank} Europe",
+    currentSeason: "Saison en cours",
+    season: "Saison",
+    goals: "Buts",
+    assists: "Passes décisives",
+    matchesShort: "{count} m.",
+    matchesLong: "{count} matchs",
+    minPlayed: "{count} min jouées",
+    powerRanking: "Power Ranking",
+    vegaRanking: "Classement Vega",
+    recordWdl: "Bilan V-N-D",
+    goalsForAgainst: "Buts pour / contre",
+    allComps: "Toutes compétitions",
+    xgLabel: "Expected Goals (xG)",
+    chanceQuality: "Qualité des occasions",
+    competition: "Compétition",
+    venueDate: "Lieu / Date",
+    vegaAnalysis: "Analyse Vega",
+    dataAsOf: "{n}/6 · données au {date}",
+    reportTitles: {
+      player: ["Le joueur", "La saison en chiffres", "Profil par phase de jeu", "Match par match", "Valeur marchande", "Ses meilleurs matchs"],
+      club: ["Le club", "La forme", "xG pour et contre", "Les meilleurs joueurs", "La fin de saison", "À venir"],
+      match: ["Le match", "Les statistiques", "Probabilité de victoire", "Les meilleures notes", "Avant le match", "Le joueur du match"],
+    },
+    bestMatchGrade: "La meilleure note Vega du match",
+    noMatchGrades: "Pas de notes pour ce match.",
+  },
+  en: {
+    playerKicker: "PLAYER",
+    clubKicker: "CLUB",
+    matchKicker: "MATCH",
+    playerFallback: "Player",
+    clubFallback: "Club",
+    matchFallback: "Match",
+    finished: "FULL TIME",
+    upcoming: "Upcoming",
+    round: "Matchday {round}",
+    home: "Home",
+    away: "Away",
+    vegaGrade: "Vega Grade",
+    scoreIndex: "Score {score} · #{rank} Europe",
+    rankEurope: "#{rank} Europe",
+    currentSeason: "Current season",
+    season: "Season",
+    goals: "Goals",
+    assists: "Assists",
+    matchesShort: "{count} m.",
+    matchesLong: "{count} matches",
+    minPlayed: "{count} min played",
+    powerRanking: "Power Ranking",
+    vegaRanking: "Vega Ranking",
+    recordWdl: "W-D-L Record",
+    goalsForAgainst: "Goals For / Against",
+    allComps: "All competitions",
+    xgLabel: "Expected Goals (xG)",
+    chanceQuality: "Chance quality",
+    competition: "Competition",
+    venueDate: "Venue / Date",
+    vegaAnalysis: "Vega Analysis",
+    dataAsOf: "{n}/6 · data as of {date}",
+    reportTitles: {
+      player: ["The player", "Season in numbers", "Profile by phase of play", "Match by match", "Market value", "Best matches"],
+      club: ["The club", "Form", "xG for and against", "Top players", "End of season", "Upcoming"],
+      match: ["The match", "Statistics", "Win probability", "Top grades", "Pre-match", "Player of the match"],
+    },
+    bestMatchGrade: "Highest Vega grade of the match",
+    noMatchGrades: "No grades available for this match.",
+  },
+  es: {
+    playerKicker: "JUGADOR",
+    clubKicker: "CLUB",
+    matchKicker: "PARTIDO",
+    playerFallback: "Jugador",
+    clubFallback: "Club",
+    matchFallback: "Partido",
+    finished: "FINALIZADO",
+    upcoming: "Próximo",
+    round: "Jornada {round}",
+    home: "Local",
+    away: "Visitante",
+    vegaGrade: "Nota Vega",
+    scoreIndex: "Índice {score} · #{rank} Europa",
+    rankEurope: "#{rank} Europa",
+    currentSeason: "Temporada actual",
+    season: "Temporada",
+    goals: "Goles",
+    assists: "Asistencias",
+    matchesShort: "{count} p.",
+    matchesLong: "{count} partidos",
+    minPlayed: "{count} min jugados",
+    powerRanking: "Power Ranking",
+    vegaRanking: "Ranking Vega",
+    recordWdl: "Balance V-E-D",
+    goalsForAgainst: "Goles a favor / contra",
+    allComps: "Todas las competiciones",
+    xgLabel: "Goles esperados (xG)",
+    chanceQuality: "Calidad de ocasiones",
+    competition: "Competición",
+    venueDate: "Estadio / Fecha",
+    vegaAnalysis: "Análisis Vega",
+    dataAsOf: "{n}/6 · datos al {date}",
+    reportTitles: {
+      player: ["El jugador", "La temporada en cifras", "Perfil por fase de juego", "Partido a partido", "Valor de mercado", "Sus mejores partidos"],
+      club: ["El club", "La forma", "xG a favor y en contra", "Los mejores jugadores", "Final de temporada", "Próximos partidos"],
+      match: ["El partido", "Estadísticas", "Probabilidad de victoria", "Las mejores notas", "Antes del partido", "Jugador del partido"],
+    },
+    bestMatchGrade: "Mejor nota Vega del partido",
+    noMatchGrades: "No hay notas para este partido.",
+  },
+  de: {
+    playerKicker: "SPIELER",
+    clubKicker: "KLUB",
+    matchKicker: "SPIEL",
+    playerFallback: "Spieler",
+    clubFallback: "Klub",
+    matchFallback: "Spiel",
+    finished: "BEENDET",
+    upcoming: "Anstehend",
+    round: "Spieltag {round}",
+    home: "Heim",
+    away: "Auswärts",
+    vegaGrade: "Vega-Note",
+    scoreIndex: "Wert {score} · #{rank} Europa",
+    rankEurope: "#{rank} Europa",
+    currentSeason: "Laufende Saison",
+    season: "Saison",
+    goals: "Tore",
+    assists: "Vorlagen",
+    matchesShort: "{count} Sp.",
+    matchesLong: "{count} Spiele",
+    minPlayed: "{count} Min. gespielt",
+    powerRanking: "Power Ranking",
+    vegaRanking: "Vega-Ranking",
+    recordWdl: "Bilanz S-U-N",
+    goalsForAgainst: "Tore / Gegentore",
+    allComps: "Alle Wettbewerbe",
+    xgLabel: "Expected Goals (xG)",
+    chanceQuality: "Chancenqualität",
+    competition: "Wettbewerb",
+    venueDate: "Stadion / Datum",
+    vegaAnalysis: "Vega-Analyse",
+    dataAsOf: "{n}/6 · Stand {date}",
+    reportTitles: {
+      player: ["Der Spieler", "Die Saison in Zahlen", "Profil nach Spielphase", "Spiel für Spiel", "Marktwert", "Beste Spiele"],
+      club: ["Der Klub", "Die Form", "xG für und gegen", "Die besten Spieler", "Saisonendspurt", "Anstehend"],
+      match: ["Das Spiel", "Statistiken", "Siegwahrscheinlichkeit", "Die besten Noten", "Vor dem Spiel", "Spieler des Spiels"],
+    },
+    bestMatchGrade: "Beste Vega-Note des Spiels",
+    noMatchGrades: "Keine Noten für dieses Spiel.",
+  },
+  it: {
+    playerKicker: "GIOCATORE",
+    clubKicker: "CLUB",
+    matchKicker: "PARTITA",
+    playerFallback: "Giocatore",
+    clubFallback: "Club",
+    matchFallback: "Partita",
+    finished: "TERMINATA",
+    upcoming: "In programma",
+    round: "Giornata {round}",
+    home: "Casa",
+    away: "Trasferta",
+    vegaGrade: "Voto Vega",
+    scoreIndex: "Indice {score} · #{rank} Europa",
+    rankEurope: "#{rank} Europa",
+    currentSeason: "Stagione in corso",
+    season: "Stagione",
+    goals: "Gol",
+    assists: "Assist",
+    matchesShort: "{count} p.",
+    matchesLong: "{count} partite",
+    minPlayed: "{count} min giocati",
+    powerRanking: "Power Ranking",
+    vegaRanking: "Ranking Vega",
+    recordWdl: "Bilancio V-P-S",
+    goalsForAgainst: "Gol fatti / subiti",
+    allComps: "Tutte le competizioni",
+    xgLabel: "Gol attesi (xG)",
+    chanceQuality: "Qualità occasioni",
+    competition: "Competizione",
+    venueDate: "Stadio / Data",
+    vegaAnalysis: "Analisi Vega",
+    dataAsOf: "{n}/6 · dati al {date}",
+    reportTitles: {
+      player: ["Il giocatore", "La stagione in cifre", "Profilo per fase di gioco", "Partita per partita", "Valore di mercato", "Le migliori partite"],
+      club: ["Il club", "La forma", "xG a favore e contro", "I migliori giocatori", "Finale di stagione", "In programma"],
+      match: ["La partita", "Statistiche", "Probabilità di vittoria", "I voti migliori", "Prima della partita", "Migliore in campo"],
+    },
+    bestMatchGrade: "Miglior voto Vega della partita",
+    noMatchGrades: "Nessun voto per questa partita.",
+  },
+  nl: {
+    playerKicker: "SPELER",
+    clubKicker: "CLUB",
+    matchKicker: "WEDSTRIJD",
+    playerFallback: "Speler",
+    clubFallback: "Club",
+    matchFallback: "Wedstrijd",
+    finished: "AFGELOPEN",
+    upcoming: "Komend",
+    round: "Speelronde {round}",
+    home: "Thuis",
+    away: "Uit",
+    vegaGrade: "Vega-cijfer",
+    scoreIndex: "Score {score} · #{rank} Europa",
+    rankEurope: "#{rank} Europa",
+    currentSeason: "Huidig seizoen",
+    season: "Seizoen",
+    goals: "Doelpunten",
+    assists: "Assists",
+    matchesShort: "{count} w.",
+    matchesLong: "{count} wedstrijden",
+    minPlayed: "{count} min gespeeld",
+    powerRanking: "Power Ranking",
+    vegaRanking: "Vega-ranglijst",
+    recordWdl: "Balans W-G-V",
+    goalsForAgainst: "Doelpunten voor / tegen",
+    allComps: "Alle competities",
+    xgLabel: "Expected Goals (xG)",
+    chanceQuality: "Kanskwaliteit",
+    competition: "Competitie",
+    venueDate: "Stadion / Datum",
+    vegaAnalysis: "Vega-analyse",
+    dataAsOf: "{n}/6 · gegevens op {date}",
+    reportTitles: {
+      player: ["De speler", "Het seizoen in cijfers", "Profiel per spelfase", "Wedstrijd per wedstrijd", "Marktwaarde", "Beste wedstrijden"],
+      club: ["De club", "De vorm", "xG voor en tegen", "De beste spelers", "Seizoensslot", "Komend"],
+      match: ["De wedstrijd", "Statistieken", "Winstkans", "Hoogste cijfers", "Voor de wedstrijd", "Speler van de wedstrijd"],
+    },
+    bestMatchGrade: "Hoogste Vega-cijfer van de wedstrijd",
+    noMatchGrades: "Geen cijfers voor deze wedstrijd.",
+  },
+  pt: {
+    playerKicker: "JOGADOR",
+    clubKicker: "CLUBE",
+    matchKicker: "JOGO",
+    playerFallback: "Jogador",
+    clubFallback: "Clube",
+    matchFallback: "Jogo",
+    finished: "ENCERRADO",
+    upcoming: "Em breve",
+    round: "Rodada {round}",
+    home: "Casa",
+    away: "Fora",
+    vegaGrade: "Nota Vega",
+    scoreIndex: "Índice {score} · #{rank} Europa",
+    rankEurope: "#{rank} Europa",
+    currentSeason: "Temporada atual",
+    season: "Temporada",
+    goals: "Gols",
+    assists: "Assistências",
+    matchesShort: "{count} j.",
+    matchesLong: "{count} jogos",
+    minPlayed: "{count} min jogados",
+    powerRanking: "Power Ranking",
+    vegaRanking: "Ranking Vega",
+    recordWdl: "Campanha V-E-D",
+    goalsForAgainst: "Gols pró / contra",
+    allComps: "Todas as competições",
+    xgLabel: "Gols esperados (xG)",
+    chanceQuality: "Qualidade das chances",
+    competition: "Competição",
+    venueDate: "Estádio / Data",
+    vegaAnalysis: "Análise Vega",
+    dataAsOf: "{n}/6 · dados em {date}",
+    reportTitles: {
+      player: ["O jogador", "A temporada em números", "Perfil por fase de jogo", "Jogo a jogo", "Valor de mercado", "Melhores jogos"],
+      club: ["O clube", "A fase", "xG a favor e contra", "Melhores jogadores", "Reta final", "Próximos jogos"],
+      match: ["O jogo", "Estatísticas", "Probabilidade de vitória", "Maiores notas", "Pré-jogo", "Melhor em campo"],
+    },
+    bestMatchGrade: "Maior nota Vega do jogo",
+    noMatchGrades: "Sem notas para este jogo.",
+  },
+  ru: {
+    playerKicker: "ИГРОК",
+    clubKicker: "КЛУБ",
+    matchKicker: "МАТЧ",
+    playerFallback: "Игрок",
+    clubFallback: "Клуб",
+    matchFallback: "Матч",
+    finished: "ЗАВЕРШЁН",
+    upcoming: "Предстоит",
+    round: "{round}-й тур",
+    home: "Хозяева",
+    away: "Гости",
+    vegaGrade: "Оценка Vega",
+    scoreIndex: "Балл {score} · #{rank} Европа",
+    rankEurope: "#{rank} Европа",
+    currentSeason: "Текущий сезон",
+    season: "Сезон",
+    goals: "Голы",
+    assists: "Голевые передачи",
+    matchesShort: "{count} м.",
+    matchesLong: "{count} матчей",
+    minPlayed: "{count} мин на поле",
+    powerRanking: "Рейтинг силы",
+    vegaRanking: "Рейтинг Vega",
+    recordWdl: "Баланс В-Н-П",
+    goalsForAgainst: "Голы заб. / проп.",
+    allComps: "Все турниры",
+    xgLabel: "Ожидаемые голы (xG)",
+    chanceQuality: "Качество моментов",
+    competition: "Турнир",
+    venueDate: "Стадион / Дата",
+    vegaAnalysis: "Анализ Vega",
+    dataAsOf: "{n}/6 · данные на {date}",
+    reportTitles: {
+      player: ["Игрок", "Сезон в цифрах", "Профиль по фазам игры", "Матч за матчем", "Рыночная стоимость", "Лучшие матчи"],
+      club: ["Клуб", "Форма", "xG за и против", "Лучшие игроки", "Концовка сезона", "Ближайшие матчи"],
+      match: ["Матч", "Статистика", "Вероятность победы", "Лучшие оценки", "До матча", "Игрок матча"],
+    },
+    bestMatchGrade: "Лучшая оценка Vega в матче",
+    noMatchGrades: "Нет оценок для этого матча.",
+  },
+});
+
+export function cardCopy(lang = DEFAULT_LANGUAGE) {
+  const code = normalizeLanguage(lang) || DEFAULT_LANGUAGE;
+  return CARDS[code] || CARDS.fr;
+}
+
+export function cardFormat(template, vars = {}) {
+  return String(template || "").replace(/\{([a-zA-Z0-9_]+)\}/g, (match, key) =>
+    vars[key] == null ? match : String(vars[key]),
+  );
+}
+
+export function cardNumber(value, digits = 0, lang = DEFAULT_LANGUAGE) {
+  if (value == null || Number.isNaN(Number(value))) return "—";
+  return Number(value)
+    .toLocaleString(localeOf(lang), {
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
+    })
+    .replace(/[\u00a0\u2009\u202f]/g, " ");
+}
+
+export function cardDate(iso, lang = DEFAULT_LANGUAGE) {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}/.test(iso)) return iso || cardCopy(lang).upcoming;
+  return new Intl.DateTimeFormat(localeOf(lang), {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    timeZone: "UTC",
+  })
+    .format(new Date(`${iso.slice(0, 10)}T00:00:00Z`))
+    .replace(/[\u00a0\u2009\u202f]/g, " ");
+}
+
+export function requestCardLanguage(request) {
+  try {
+    const params = new URL(request.url).searchParams;
+    const fromQuery = normalizeLanguage(params.get("lang"));
+    if (fromQuery) return fromQuery;
+    const cookieHeader = request.headers?.get?.("cookie") || "";
+    const match = cookieHeader.match(new RegExp(`(?:^|;\\s*)${LANG_COOKIE.replace(".", "\\.")}=([^;]+)`));
+    const fromCookie = normalizeLanguage(match?.[1]);
+    if (fromCookie) return fromCookie;
+  } catch {}
+  return DEFAULT_LANGUAGE;
+}
+
+/**
+ * Shared CDN caching is safe ONLY when a valid explicit `?lang=` query parameter makes the
+ * response independent of cookies. Otherwise the response can depend on `vega.lang`, so it
+ * must stay private and vary on Cookie to prevent cross-language cache reuse.
+ */
+export function cardCacheHeaders(request) {
+  try {
+    const fromQuery = normalizeLanguage(new URL(request.url).searchParams.get("lang"));
+    if (fromQuery) {
+      return {
+        "Cache-Control": "public, s-maxage=3600, stale-while-revalidate=86400",
+      };
+    }
+  } catch {}
+  return {
+    "Cache-Control": "private, max-age=300",
+    Vary: "Cookie",
+  };
+}

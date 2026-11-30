@@ -7,6 +7,10 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_LANGUAGE, LANGUAGE_META, localeOf } from "../../dashboard/frontend/src/i18n/config.js";
 import * as i18nEngine from "../../dashboard/frontend/src/i18n/engine.js";
+import * as i18nCountries from "../../dashboard/frontend/src/i18n/countries.js";
+import * as i18nDomain from "../../dashboard/frontend/src/i18n/domain.js";
+import * as i18nCardsServer from "../../dashboard/frontend/src/i18n/cards-server.js";
+import * as i18nLegalServer from "../../dashboard/frontend/src/i18n/legal-server.js";
 import frMessages from "../../dashboard/frontend/src/i18n/messages/fr.js";
 
 export const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -58,6 +62,18 @@ export async function compile(file, stubs) {
       }
       if (name === "../i18n/engine.js" || name === "./i18n/engine.js") {
         return i18nEngine;
+      }
+      if (name === "../i18n/countries.js" || name === "./i18n/countries.js") {
+        return i18nCountries;
+      }
+      if (name === "../i18n/domain.js" || name === "./i18n/domain.js") {
+        return i18nDomain;
+      }
+      if (name === "../i18n/cards-server.js" || name === "./i18n/cards-server.js") {
+        return i18nCardsServer;
+      }
+      if (name === "../i18n/legal-server.js" || name === "./i18n/legal-server.js") {
+        return i18nLegalServer;
       }
       throw Error("Unexpected import " + name);
     },

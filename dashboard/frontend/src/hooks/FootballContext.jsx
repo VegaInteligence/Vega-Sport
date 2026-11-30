@@ -66,6 +66,7 @@ import {
   supportsCompactRead,
 } from "../services/compact-reads.js";
 import { directoryCSV } from "../services/player-directory.js";
+import { t as translateActive } from "../i18n/engine.js";
 import { enrichSeasonCompetitions } from "../services/competition-identity.js";
 import { clubDataTeam, loadClubSeason } from "../services/scouting-history.js";
 import { actorReadKey, actorReadParams } from "../services/actor-reads.js";
@@ -1108,12 +1109,12 @@ export function FootballProvider({ children, loadData = true, initialState }) {
           result = await readCompactPages("players", params),
           allPlayers = result.pages.flatMap((page) => page.players);
         download(
-          "statarena-joueurs.csv",
+          translateActive("csv.playersFilename"),
           directoryCSV(allPlayers, mode),
           "text/csv;charset=utf-8",
         );
       } catch (error) {
-        setNotice(`Export indisponible : ${error.message}`);
+        setNotice(translateActive("csv.exportUnavailable", { message: error.message }));
       }
       return;
     }
@@ -1139,7 +1140,7 @@ export function FootballProvider({ children, loadData = true, initialState }) {
       "goalsPrevented",
     ];
     download(
-      "statarena-performances.csv",
+      translateActive("csv.performancesFilename"),
       csvString(
         fields,
         selectedRows.map((r) =>

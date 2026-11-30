@@ -10,18 +10,20 @@ import {
 } from "../services/competition-selector.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { pluralKey } from "../i18n/engine.js";
+import { localizeCompetitionCountry } from "../i18n/countries.js";
 
 /**
  * The choice being made in a competitions picker (the home's settings panel, the account's window): the chosen ids,
  * the search, the competitions it leaves, and whether the choice is the Top 7 Europe + UEFA preset.
  */
 export function useCompetitionDraft(competitions, initialIds) {
+  const { lang } = useI18n();
   const [selected, setSelected] = useState(() => new Set(initialIds));
   const [query, setQuery] = useState("");
   const search = normalizeText(query).trim();
   const visible = competitions.filter((c) =>
     normalizeText(
-      [c.name, c.country, competitionCountryLabel(c)].filter(Boolean).join(" "),
+      [c.name, c.country, competitionCountryLabel(c), localizeCompetitionCountry(c, lang)].filter(Boolean).join(" "),
     ).includes(search),
   );
   const europe = competitions.filter(inEuropeFocus).map((c) => c.id);

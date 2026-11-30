@@ -14,6 +14,7 @@ import {
 import { competitionCountryLabel, competitionGroups } from "../services/competition-selector.js";
 import { competitionSearchText, normalizeCompetitionQuery } from "../services/cup-catalog.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeCompetitionCountry, localizeCountry } from "../i18n/countries.js";
 
 export const EUROPE_SCOPE = "europe";
 
@@ -32,7 +33,7 @@ export function CompetitionsPane({
   europePreset = "selection",
 }) {
   const f = useFootball();
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const resolvedAllLabel = allLabel === undefined ? t("ui.all") : allLabel;
   const detailedCompetitions = useMemo(() => {
     const catalog = f?.allCatalog || [];
@@ -115,7 +116,7 @@ export function CompetitionsPane({
             <strong>{competition.name}</strong>
             {competition.detail ? <small>{competition.detail}</small> :
               (competition.country || competition.country_code || competition.countryCode || competition.id.startsWith("l_")) && (
-                <small>{competitionCountryLabel(competition)}</small>
+                <small>{localizeCompetitionCountry(competition, lang)}</small>
               )}
           </button>
         ))}
@@ -254,7 +255,7 @@ export function CompetitionSwitcher({ lists, current, onPick, label, bare = true
 }
 
 function SwitcherPane({ lists, current, onPick }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const [list, setList] = useState(
     () => (lists.find((entry) => entry.competitions.some((competition) => competition.id === current?.id)) || lists[0]).key,
   );
@@ -266,7 +267,10 @@ function SwitcherPane({ lists, current, onPick }) {
   const found = search
     ? every.competitions.filter((competition) =>
         // Same search as the former directory: the other names too (Carabao Cup, Copa del Rey, Mondial), Codex on #262.
-        competitionSearchText(competition, competitionCountryLabel(competition)).includes(search),
+        competitionSearchText(
+          competition,
+          `${competitionCountryLabel(competition)} ${localizeCompetitionCountry(competition, lang)}`,
+        ).includes(search),
       )
     : null;
   const groups = !found && shown.grouped ? competitionGroups(shown.competitions) : null;
@@ -282,7 +286,7 @@ function SwitcherPane({ lists, current, onPick }) {
       {competition.id === current?.id && <Icon name="check" className="home-settings-check" />}
       <Media name={competition.name} url={competition.imageUrl} />
       <strong>{competition.name}</strong>
-      <small>{competition.detail || competitionCountryLabel(competition)}</small>
+      <small>{competition.detail || localizeCompetitionCountry(competition, lang)}</small>
     </button>
   );
   return (
@@ -318,14 +322,17 @@ function SwitcherPane({ lists, current, onPick }) {
       </div>
       {groups ? (
         <div className="home-settings-tiles competition-switcher-groups">
-          {groups.map((group) => (
-            <section key={group.key} className="competition-switcher-country" aria-label={group.label}>
-              <h3>{group.label}</h3>
-              <div className="competition-switcher-tiles" role="group" aria-label={group.label}>
-                {group.competitions.map(tile)}
-              </div>
-            </section>
-          ))}
+          {groups.map((group) => {
+            const label = localizeCountry(group.label, lang);
+            return (
+              <section key={group.key} className="competition-switcher-country" aria-label={label}>
+                <h3>{label}</h3>
+                <div className="competition-switcher-tiles" role="group" aria-label={label}>
+                  {group.competitions.map(tile)}
+                </div>
+              </section>
+            );
+          })}
         </div>
       ) : (
         <div className="home-settings-tiles" role="group" aria-label={t("nav.competitions")}>

@@ -5,6 +5,8 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { explain } from "../services/glossary.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { useGlossary } from "../i18n/glossary-client.js";
 
 const WIDTH = 260;
 
@@ -74,8 +76,11 @@ export function Hint({ text, label }) {
  * stays on the line of the name's last word, never alone on the next one.
  */
 export function Term({ children, label, hint }) {
+  const { lang } = useI18n();
+  const glossary = useGlossary(lang);
   const name = label ?? (typeof children === "string" ? children : "");
-  const text = hint ?? explain(name);
+  const displayLabel = typeof children === "string" ? children.trim() : name;
+  const text = hint ?? explain(name, glossary);
   if (!text) return <>{children}</>;
   if (typeof children === "string") {
     const at = children.trimEnd().lastIndexOf(" ");
@@ -84,7 +89,7 @@ export function Term({ children, label, hint }) {
         {at > 0 ? children.slice(0, at + 1) : ""}
         <span className="term-tail">
           {at > 0 ? children.slice(at + 1).trimEnd() : children.trimEnd()}
-          <Hint text={text} label={name} />
+          <Hint text={text} label={displayLabel} />
         </span>
       </>
     );
@@ -92,7 +97,7 @@ export function Term({ children, label, hint }) {
   return (
     <>
       {children}
-      <Hint text={text} label={name} />
+      <Hint text={text} label={displayLabel} />
     </>
   );
 }

@@ -11,6 +11,10 @@ import {
   ogCard,
   ogCardImages,
 } from "../../../src/server/og-cards.jsx";
+import {
+  cardCacheHeaders,
+  requestCardLanguage,
+} from "../../../src/i18n/cards-server.js";
 
 export const dynamic = "force-dynamic";
 
@@ -93,13 +97,12 @@ export async function GET(request) {
     const images = Object.fromEntries(
       urls.map((url, i) => [url, loaded[i]]).filter(([, data]) => data),
     );
-    return new ImageResponse(ogCard(kind, bootstrap.entityReady, images), {
+    const lang = requestCardLanguage(request);
+    return new ImageResponse(ogCard(kind, bootstrap.entityReady, images, lang), {
       width: WIDTH,
       height: HEIGHT,
       fonts: fontData,
-      headers: {
-        "Cache-Control": "public, s-maxage=3600, stale-while-revalidate=86400",
-      },
+      headers: cardCacheHeaders(request),
     });
   } catch (error) {
     console.error("og image failed", kind, id, error?.message);

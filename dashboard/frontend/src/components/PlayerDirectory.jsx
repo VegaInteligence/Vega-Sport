@@ -19,6 +19,7 @@ import {
   SavedViews,
 } from "./ResearchUI.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeMetricLabel } from "../i18n/domain.js";
 const LABEL_KEYS = {
   matches: "ranking.matches",
   minutes: "players.colAvgMin",
@@ -65,7 +66,7 @@ export default function PlayerDirectory({
   ];
   const fields = columns.map((key) => [
     key,
-    LABEL_KEYS[key] ? t(LABEL_KEYS[key]) : SCOUT_METRICS[key]?.label || key,
+    LABEL_KEYS[key] ? t(LABEL_KEYS[key]) : localizeMetricLabel(key, t, SCOUT_METRICS[key]?.label),
   ]);
   const total = pagination?.total ?? rows.length,
     pages = pagination?.pages ?? Math.max(1, Math.ceil(rows.length / 20)),
