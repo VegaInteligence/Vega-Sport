@@ -5,14 +5,16 @@ import Link from "next/link";
 import SiteHeader from "./SiteHeader.jsx";
 import SiteFooter from "./SiteFooter.jsx";
 import TabBar from "./TabBar.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 const plainHref = (page) => page;
 
 export default function LegalShell({ path, children }) {
+  const { t } = useI18n();
   return (
     <>
       <Link className="skip-link" href="#main">
-        Aller au contenu
+        {t("common.skipToContent")}
       </Link>
       <div className="app-shell">
         <SiteHeader path={path} href={plainHref} />

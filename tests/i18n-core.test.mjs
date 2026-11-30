@@ -37,6 +37,17 @@ import {
   weekTitle,
 } from "../dashboard/frontend/src/services/calendar-week.js";
 import { entityMetadata } from "../dashboard/frontend/src/server/seo.js";
+import {
+  localizeCountry,
+  localizeCompetitionCountry,
+} from "../dashboard/frontend/src/i18n/countries.js";
+import {
+  localizeMetricLabel,
+  localizeMetricPreset,
+  localizePositionBucket,
+} from "../dashboard/frontend/src/i18n/domain.js";
+import { SEASON_METRICS } from "../dashboard/frontend/src/services/season-player.js";
+import { explain, glossaryTerms } from "../dashboard/frontend/src/services/glossary.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -258,5 +269,70 @@ test("I18N-8: directory metadata and calendar-week date formatters localize acro
   ]) {
     const src = readFileSync(path.join(ROOT, rel), "utf8");
     assert.match(src, /export async function generateMetadata/, `${rel} must export localized generateMetadata`);
+  }
+});
+
+test("I18N-9: countries, SEASON_METRICS, presets, and position buckets localize cleanly across all 8 languages", async () => {
+  assert.equal(localizeCountry("Espagne", "fr"), "Espagne");
+  assert.equal(localizeCountry("ESP", "en"), "Spain");
+  assert.equal(localizeCountry("Espagne", "ru"), "Испания");
+  assert.equal(localizeCountry("ENG", "ru"), "Англия");
+  assert.equal(localizeCountry("Angleterre", "en"), "England");
+  assert.equal(localizeCountry("UEFA", "ru"), "Европа");
+  assert.equal(
+    localizeCompetitionCountry({ id: "l_laliga", name: "LaLiga", country: "ESP" }, "ru"),
+    "Испания",
+  );
+  assert.equal(
+    localizeCompetitionCountry({ id: "l_laliga", name: "LaLiga", country: "ESP" }, "fr"),
+    "Espagne",
+  );
+
+  for (const lang of SUPPORTED_LANGUAGES) {
+    const messages = await loadMessages(lang);
+    const t = (key, vars) => translate(messages, key, vars);
+    for (const [metricKey, def] of Object.entries(SEASON_METRICS)) {
+      const label = localizeMetricLabel(metricKey, t, def.label);
+      assert.ok(label && !label.startsWith("metrics."), `Missing metrics.${metricKey} in ${lang}`);
+      if (lang === "fr") assert.equal(label, def.label);
+    }
+    for (const preset of ["overview", "attack", "creation", "defence", "keeper"]) {
+      const label = localizeMetricPreset(preset, t);
+      assert.ok(label && !label.startsWith("metrics.preset."), `Missing metrics.preset.${preset} in ${lang}`);
+    }
+    for (const pos of ["Gardien", "Défenseur", "Milieu", "Milieu offensif", "Attaquant"]) {
+      const label = localizePositionBucket(pos, t);
+      assert.ok(label && !label.startsWith("metrics.position."), `Missing position bucket ${pos} in ${lang}`);
+      if (lang !== "fr") {
+        assert.notEqual(label, pos, `Position ${pos} should be translated in ${lang}`);
+      }
+    }
+  }
+});
+
+test("I18N-10: all 7 static glossary JSON files have 100% key parity, clean prose, and localized suffix handling", () => {
+  const canonicalKeys = glossaryTerms();
+  assert.ok(canonicalKeys.length >= 250);
+  for (const lang of SUPPORTED_LANGUAGES.filter((l) => l !== "fr")) {
+    const file = path.join(ROOT, `dashboard/frontend/public/i18n/glossary/${lang}.json`);
+    assert.ok(existsSync(file), `Missing glossary JSON: ${file}`);
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    assert.ok(parsed.terms && typeof parsed.terms === "object", `${lang} glossary missing terms`);
+    assert.ok(parsed.suffixes && typeof parsed.suffixes === "object", `${lang} glossary missing suffixes`);
+    for (const suffix of [" / match", " / 90 min", " /90"]) {
+      assert.ok(typeof parsed.suffixes[suffix] === "string" && parsed.suffixes[suffix].trim().length > 0, `${lang} missing suffix ${suffix}`);
+    }
+    const missing = canonicalKeys.filter((k) => !(k in parsed.terms));
+    const extra = Object.keys(parsed.terms).filter((k) => !canonicalKeys.includes(k));
+    assert.deepEqual(missing, [], `${lang} glossary missing keys`);
+    assert.deepEqual(extra, [], `${lang} glossary extra keys`);
+    for (const [k, text] of Object.entries(parsed.terms)) {
+      assert.ok(typeof text === "string" && text.trim().length > 0, `${lang} glossary empty value for ${k}`);
+      assert.ok(text.length <= 220, `${lang} glossary too long (${text.length}) for ${k}`);
+      assert.doesNotMatch(text, /[=×∑Σ]/, `${lang} glossary formula symbol in ${k}`);
+    }
+    const perMatch = explain("Tirs / match", parsed);
+    assert.ok(perMatch && perMatch.endsWith(parsed.suffixes[" / match"]), `${lang} suffix match failed: ${perMatch}`);
+    assert.notEqual(perMatch, explain("Tirs / match"), `${lang} must differ from French`);
   }
 });

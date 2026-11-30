@@ -17,6 +17,9 @@ import {
   loadSeason,
   readPages,
 } from "../dashboard/frontend/src/season_data.js";
+import * as i18nCountries from "../dashboard/frontend/src/i18n/countries.js";
+import * as i18nEngine from "../dashboard/frontend/src/i18n/engine.js";
+import { defaultI18nStub } from "./support/render-component.mjs";
 
 const manifest = {
   storage: "aws-relational",
@@ -502,6 +505,9 @@ test("navbar focus/typing selects the advertised read path and cancels its debou
           throw new Error("Unavailable");
         },
       },
+      "../i18n/I18nProvider.jsx": defaultI18nStub,
+      "../i18n/countries.js": i18nCountries,
+      "../i18n/engine.js": i18nEngine,
     };
     const mod = { exports: {} };
     runInNewContext("(function(require,module,exports){" + code + "\n})", {

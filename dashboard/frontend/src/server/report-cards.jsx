@@ -8,6 +8,7 @@ import React from "react";
 import { badgeOverflow, placeBadges } from "../services/curve-badges.js";
 import { REPORT_TITLES } from "../services/reports.js";
 import { BRAND_IVORY, WORDMARK } from "../brand-mark.js";
+import { cardCopy, cardDate, cardFormat, cardNumber } from "../i18n/cards-server.js";
 
 export const WIDTH = 1080, HEIGHT = 1350;
 const BG = "#06080C", PANEL = "#0F141C", LINE = "#1F2835", INK = "#F4F7FB", MUTED = "#8C97A8", SOFT = "#C9D3E0";
@@ -17,17 +18,12 @@ const MARK_HEIGHT = 58;
 
 export const TITLES = REPORT_TITLES;
 
-const MONTHS = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
-const fr = (value, digits = 0) =>
-  value == null || Number.isNaN(value) ? "—" : Number(value).toLocaleString("fr-FR", { minimumFractionDigits: digits, maximumFractionDigits: digits });
-const day = (iso) => {
-  if (!iso) return "";
-  const [y, m, d] = iso.slice(0, 10).split("-").map(Number);
-  return `${d} ${MONTHS[m - 1]} ${y}`;
-};
-const money = (eur) => (eur == null ? "—" : eur >= 1e6 ? `${fr(eur / 1e6, eur % 1e6 && eur < 1e7 ? 1 : 0)} M€` : `${fr(eur / 1e3, 0)} k€`);
+const fr = (value, digits = 0, lang = "fr") => cardNumber(value, digits, lang);
+const day = (iso, lang = "fr") => (iso ? cardDate(iso, lang) : "");
+const money = (eur, lang = "fr") =>
+  eur == null ? "—" : eur >= 1e6 ? `${fr(eur / 1e6, eur % 1e6 && eur < 1e7 ? 1 : 0, lang)} M€` : `${fr(eur / 1e3, 0, lang)} k€`;
 /** A probability in percent as shown: never 0 or 100 when it is not exactly so. */
-const chance = (x) => (x == null ? "—" : x > 0 && x < 0.5 ? "< 1 %" : x >= 99.5 && x < 100 ? "> 99 %" : `${fr(x, 0)} %`);
+const chance = (x, lang = "fr") => (x == null ? "—" : x > 0 && x < 0.5 ? "< 1 %" : x >= 99.5 && x < 100 ? "> 99 %" : `${fr(x, 0, lang)} %`);
 const gradeColor = (g) => (g == null ? MUTED : g >= 70 ? ACCENT : g < 30 ? WARM : SOFT);
 const resultColor = (r) => (r === "V" ? WIN : r === "D" ? LOSS : DRAW);
 const initials = (name) => (name || "?").split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join("").toUpperCase();
@@ -44,17 +40,18 @@ function Img({ src, images, size, round = true, name }) {
   );
 }
 
-function Pill({ value, size = 34 }) {
+function Pill({ value, size = 34, lang = "fr" }) {
   return (
     <div style={{ display: "flex", padding: `${Math.round(size / 4)}px ${Math.round(size / 2)}px`, borderRadius: 999, border: `2px solid ${gradeColor(value)}`,
       color: gradeColor(value), fontSize: size, fontWeight: 700 }}>
-      {value == null ? "—" : fr(value, 0)}
+      {value == null ? "—" : fr(value, 0, lang)}
     </div>
   );
 }
 
-function Frame({ report, n, children, subtitle }) {
-  const title = TITLES[report.kind][n - 1];
+function Frame({ report, n, children, subtitle, lang = "fr" }) {
+  const copy = cardCopy(lang);
+  const title = copy.reportTitles?.[report.kind]?.[n - 1] || TITLES[report.kind][n - 1];
   return (
     <div style={{ display: "flex", flexDirection: "column", width: WIDTH, height: HEIGHT, background: BG, color: INK, fontFamily: "Inter", padding: "60px 72px 48px" }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
@@ -73,7 +70,7 @@ function Frame({ report, n, children, subtitle }) {
       <div style={{ display: "flex", flexDirection: "column", flexGrow: 1, marginTop: 40 }}>{children}</div>
       <div style={{ display: "flex", justifyContent: "space-between", borderTop: `2px solid ${LINE}`, paddingTop: 22, fontSize: 22, color: MUTED }}>
         <div style={{ display: "flex" }}>vegasport.vercel.app</div>
-        <div style={{ display: "flex" }}>{`${n}/6 · données au ${day(report.generatedAt)}`}</div>
+        <div style={{ display: "flex" }}>{cardFormat(copy.dataAsOf, { n, date: day(report.generatedAt, lang) })}</div>
       </div>
     </div>
   );
@@ -129,11 +126,13 @@ function MatchRow({ left, middle, right, color }) {
 
 // Player -----------------------------------------------------------------------
 
-function playerCard(r, n, images) {
+function playerCard(r, n, images, lang = "fr") {
   const p = r.player, s = r.seasonStats, power = r.power;
+  const copy = cardCopy(lang);
+  const num = (v, d = 0) => fr(v, d, lang);
   if (n === 1)
     return (
-      <Frame report={r} n={n} subtitle={[p.team?.name, p.team?.league].filter(Boolean).join(" · ")}>
+      <Frame report={r} n={n} lang={lang} subtitle={[p.team?.name, p.team?.league].filter(Boolean).join(" · ")}>
         <div style={{ display: "flex", alignItems: "center" }}>
           <Img src={p.imageUrl} images={images} size={280} name={p.name} />
           <div style={{ display: "flex", flexDirection: "column", marginLeft: 48 }}>
@@ -147,7 +146,7 @@ function playerCard(r, n, images) {
         <div style={{ display: "flex", flexDirection: "column", marginTop: 56, padding: "36px 40px", background: PANEL, borderRadius: 28 }}>
           <div style={{ display: "flex", fontSize: 28, color: MUTED }}>Score Vega de la saison</div>
           <div style={{ display: "flex", alignItems: "flex-end", marginTop: 6 }}>
-            <div style={{ display: "flex", fontSize: 150, fontWeight: 700, color: ACCENT, lineHeight: 1 }}>{power?.score != null ? fr(power.score, 0) : "—"}</div>
+            <div style={{ display: "flex", fontSize: 150, fontWeight: 700, color: ACCENT, lineHeight: 1 }}>{power?.score != null ? num(power.score, 0) : "—"}</div>
             <div style={{ display: "flex", fontSize: 40, color: MUTED, marginLeft: 12, marginBottom: 18 }}>/100</div>
           </div>
           <div style={{ display: "flex", fontSize: 30, marginTop: 14 }}>
@@ -155,7 +154,7 @@ function playerCard(r, n, images) {
           </div>
         </div>
         <div style={{ display: "flex", justifyContent: "space-between", marginTop: 36 }}>
-          {[["Matchs", fr(s.matches)], ["Minutes", fr(s.minutes)], ["Buts", fr(s.totals.goals)], ["Passes déc.", fr(s.totals.assists)]].map(([label, value]) => (
+          {[["Matchs", num(s.matches)], ["Minutes", num(s.minutes)], [copy.goals, num(s.totals.goals)], [copy.assists, num(s.totals.assists)]].map(([label, value]) => (
             <div key={label} style={{ display: "flex", flexDirection: "column", alignItems: "center", width: 220 }}>
               <div style={{ display: "flex", fontSize: 56, fontWeight: 700 }}>{value}</div>
               <div style={{ display: "flex", fontSize: 24, color: MUTED }}>{label}</div>
@@ -166,22 +165,22 @@ function playerCard(r, n, images) {
     );
   if (n === 2)
     return (
-      <Frame report={r} n={n} subtitle={`${r.season} · toutes compétitions · ${fr(s.minutes)} minutes`}>
+      <Frame report={r} n={n} lang={lang} subtitle={`${r.season} · ${copy.allComps} · ${num(s.minutes)} min`}>
         <Tiles width={452} items={[
-          { label: "Buts", value: fr(s.totals.goals), sub: `${fr(s.per90.goals, 2)} par 90 min` },
-          { label: "Passes décisives", value: fr(s.totals.assists), sub: `${fr(s.per90.assists, 2)} par 90 min` },
-          { label: "xG", value: fr(s.totals.xg, 1), sub: `${fr(s.per90.xg, 2)} par 90 min` },
-          { label: "xA", value: fr(s.totals.xa, 1), sub: `${fr(s.per90.xa, 2)} par 90 min` },
-          { label: "Tirs (cadrés)", value: `${fr(s.totals.shots)} (${fr(s.totals.shotsOnTarget)})`, sub: `${fr(s.per90.shots, 1)} par 90 min` },
-          { label: "Note Vega de saison", value: s.grade == null ? "—" : fr(s.grade, 0), sub: `sur 100 · ${s.graded} matchs notés`, color: gradeColor(s.grade) },
+          { label: copy.goals, value: num(s.totals.goals), sub: `${num(s.per90.goals, 2)} / 90 min` },
+          { label: copy.assists, value: num(s.totals.assists), sub: `${num(s.per90.assists, 2)} / 90 min` },
+          { label: "xG", value: num(s.totals.xg, 1), sub: `${num(s.per90.xg, 2)} / 90 min` },
+          { label: "xA", value: num(s.totals.xa, 1), sub: `${num(s.per90.xa, 2)} / 90 min` },
+          { label: "Tirs (cadrés)", value: `${num(s.totals.shots)} (${num(s.totals.shotsOnTarget)})`, sub: `${num(s.per90.shots, 1)} / 90 min` },
+          { label: copy.vegaGrade, value: s.grade == null ? "—" : num(s.grade, 0), sub: `/100 · ${s.graded}`, color: gradeColor(s.grade) },
         ]} />
       </Frame>
     );
   if (n === 3)
     return (
-      <Frame report={r} n={n} subtitle={power ? `Centile parmi les ${fr(power.roleCount)} joueurs classés à son poste` : ""}>
+      <Frame report={r} n={n} lang={lang} subtitle={power ? `Centile parmi les ${num(power.roleCount)} joueurs classés à son poste` : ""}>
         {power?.blocks?.length ? power.blocks.map((b) => (
-          <HBar key={b.key} label={b.label} value={b.percentile} text={b.percentile == null ? "—" : `${fr(b.percentile, 0)}e centile`}
+          <HBar key={b.key} label={b.label} value={b.percentile} text={b.percentile == null ? "—" : `${num(b.percentile, 0)}e centile`}
             color={b.percentile >= 80 ? ACCENT : b.percentile < 30 ? WARM : SOFT} />
         )) : <Empty text="Profil indisponible pour cette saison." />}
       </Frame>
@@ -189,7 +188,7 @@ function playerCard(r, n, images) {
   if (n === 4) {
     const rows = r.last;
     return (
-      <Frame report={r} n={n} subtitle="Note Vega sur 100 de ses dix derniers matchs (50 = un match ordinaire à son poste)">
+      <Frame report={r} n={n} lang={lang} subtitle="Note Vega sur 100 de ses dix derniers matchs (50 = un match ordinaire à son poste)">
         {rows.length ? (
           <div style={{ display: "flex", flexDirection: "column" }}>
             {rows.map((a) => (
@@ -199,7 +198,7 @@ function playerCard(r, n, images) {
                 <div style={{ display: "flex", flexGrow: 1, flexBasis: 0, minWidth: 0, height: 34, background: PANEL, borderRadius: 10, marginRight: 16 }}>
                   <div style={{ display: "flex", width: `${Math.max(2, Math.round(a.grade ?? 0))}%`, height: 34, borderRadius: 10, background: gradeColor(a.grade) }} />
                 </div>
-                <div style={{ display: "flex", width: 80, flexShrink: 0, justifyContent: "flex-end", fontSize: 30, fontWeight: 700, color: gradeColor(a.grade) }}>{a.grade == null ? "—" : fr(a.grade, 0)}</div>
+                <div style={{ display: "flex", width: 80, flexShrink: 0, justifyContent: "flex-end", fontSize: 30, fontWeight: 700, color: gradeColor(a.grade) }}>{a.grade == null ? "—" : num(a.grade, 0)}</div>
               </div>
             ))}
           </div>
@@ -210,7 +209,7 @@ function playerCard(r, n, images) {
   if (n === 5) {
     const history = r.values.history;
     if (history.length < 2)
-      return <Frame report={r} n={n}><Empty text="Aucune estimation disponible." /></Frame>;
+      return <Frame report={r} n={n} lang={lang}><Empty text="Aucune estimation disponible." /></Frame>;
     // The clubs he joined float above the curve at the date of each transfer, as on the player
     // page: a badge of 52 px on a stem; the panel grows by what a stack of badges needs.
     const clubs = r.values.clubs || [], radius = 26, side = clubs.length ? radius + 6 : 10;
@@ -224,10 +223,10 @@ function playerCard(r, n, images) {
     const spots = loose.map((spot) => ({ x: spot.x, y: Math.max(radius + 4, spot.y + lift), footY: spot.footY + lift }));
     const path = history.map((v, i) => `${i ? "L" : "M"} ${x(times[i]).toFixed(1)} ${y(v.valueEur).toFixed(1)}`).join(" ");
     return (
-      <Frame report={r} n={n} subtitle={`${history.length} estimations depuis ${history[0].date.slice(0, 4)}`}>
+      <Frame report={r} n={n} lang={lang} subtitle={`${history.length} estimations depuis ${history[0].date.slice(0, 4)}`}>
         <div style={{ display: "flex", alignItems: "flex-end" }}>
-          <div style={{ display: "flex", fontSize: 110, fontWeight: 700, color: ACCENT }}>{money(r.values.current?.valueEur)}</div>
-          <div style={{ display: "flex", fontSize: 28, color: MUTED, marginLeft: 20, marginBottom: 22 }}>{`au ${day(r.values.current?.date)}`}</div>
+          <div style={{ display: "flex", fontSize: 110, fontWeight: 700, color: ACCENT }}>{money(r.values.current?.valueEur, lang)}</div>
+          <div style={{ display: "flex", fontSize: 28, color: MUTED, marginLeft: 20, marginBottom: 22 }}>{day(r.values.current?.date, lang)}</div>
         </div>
         <div style={{ display: "flex", position: "relative", width: w, height: h, marginTop: 30, background: PANEL, borderRadius: 24 }}>
           <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`}>
@@ -249,25 +248,25 @@ function playerCard(r, n, images) {
         </div>
         <div style={{ display: "flex", justifyContent: "space-between", fontSize: 24, color: MUTED, marginTop: 14 }}>
           <div style={{ display: "flex" }}>{history[0].date.slice(0, 4)}</div>
-          <div style={{ display: "flex" }}>{`maximum ${money(max)}`}</div>
+          <div style={{ display: "flex" }}>{`max ${money(max, lang)}`}</div>
           <div style={{ display: "flex" }}>{history.at(-1).date.slice(0, 4)}</div>
         </div>
       </Frame>
     );
   }
   return (
-    <Frame report={r} n={n} subtitle="Ses trois meilleures notes Vega de la saison">
+    <Frame report={r} n={n} lang={lang} subtitle="Ses trois meilleures notes Vega de la saison">
       {r.best.length ? r.best.map((a, i) => (
         <div key={a.matchId} style={{ display: "flex", alignItems: "center", padding: "30px 34px", background: PANEL, borderRadius: 26, marginBottom: 26 }}>
           <div style={{ display: "flex", fontSize: 64, fontWeight: 700, color: MUTED, width: 70 }}>{String(i + 1)}</div>
           <div style={{ display: "flex", flexDirection: "column", flexGrow: 1 }}>
             <div style={{ display: "flex", fontSize: 34, fontWeight: 700 }}>{`${a.home ? "contre" : "à"} ${a.opponent || "?"} · ${a.score || ""}`}</div>
-            <div style={{ display: "flex", fontSize: 24, color: MUTED, marginTop: 6 }}>{`${day(a.date)} · ${a.league || ""}`}</div>
+            <div style={{ display: "flex", fontSize: 24, color: MUTED, marginTop: 6 }}>{`${day(a.date, lang)} · ${a.league || ""}`}</div>
             <div style={{ display: "flex", fontSize: 26, color: SOFT, marginTop: 10 }}>
-              {`${a.goals} but${a.goals > 1 ? "s" : ""} · ${a.assists} passe${a.assists > 1 ? "s" : ""} déc. · ${fr(a.xg, 2)} xG · ${a.shots} tirs · ${a.minutes} min`}
+              {`${a.goals} but${a.goals > 1 ? "s" : ""} · ${a.assists} passe${a.assists > 1 ? "s" : ""} déc. · ${num(a.xg, 2)} xG · ${a.shots} tirs · ${a.minutes} min`}
             </div>
           </div>
-          <Pill value={a.grade} size={44} />
+          <Pill value={a.grade} size={44} lang={lang} />
         </div>
       )) : <Empty text="Aucun match noté cette saison." />}
     </Frame>
@@ -276,11 +275,13 @@ function playerCard(r, n, images) {
 
 // Club -------------------------------------------------------------------------
 
-function clubCard(r, n, images) {
+function clubCard(r, n, images, lang = "fr") {
   const c = r.club, rec = r.record;
+  const copy = cardCopy(lang);
+  const num = (v, d = 0) => fr(v, d, lang);
   if (n === 1)
     return (
-      <Frame report={r} n={n} subtitle={[c.league, r.season].filter(Boolean).join(" · ")}>
+      <Frame report={r} n={n} lang={lang} subtitle={[c.league, r.season].filter(Boolean).join(" · ")}>
         <div style={{ display: "flex", alignItems: "center" }}>
           <Img src={c.imageUrl} images={images} size={240} round={false} name={c.name} />
           <div style={{ display: "flex", flexDirection: "column", marginLeft: 48 }}>
@@ -293,15 +294,15 @@ function clubCard(r, n, images) {
         <div style={{ display: "flex", flexDirection: "column", marginTop: 56, padding: "36px 40px", background: PANEL, borderRadius: 28 }}>
           <div style={{ display: "flex", fontSize: 28, color: MUTED }}>Score Vega du club</div>
           <div style={{ display: "flex", alignItems: "flex-end", marginTop: 6 }}>
-            <div style={{ display: "flex", fontSize: 150, fontWeight: 700, color: ACCENT, lineHeight: 1 }}>{r.power?.score != null ? fr(r.power.score, 0) : "—"}</div>
+            <div style={{ display: "flex", fontSize: 150, fontWeight: 700, color: ACCENT, lineHeight: 1 }}>{r.power?.score != null ? num(r.power.score, 0) : "—"}</div>
             <div style={{ display: "flex", fontSize: 40, color: MUTED, marginLeft: 12, marginBottom: 18 }}>/100</div>
           </div>
           <div style={{ display: "flex", fontSize: 30, marginTop: 14 }}>
-            {r.power ? `${r.power.rank}${r.power.rank === 1 ? "er" : "e"} au Power Ranking · Elo ${fr(r.power.elo)} (${r.power.eloChange >= 0 ? "+" : ""}${fr(r.power.eloChange)} cette saison)` : "Hors des 200 premiers clubs"}
+            {r.power ? `${r.power.rank}${r.power.rank === 1 ? "er" : "e"} au ${copy.powerRanking} · Elo ${num(r.power.elo)} (${r.power.eloChange >= 0 ? "+" : ""}${num(r.power.eloChange)})` : "Hors des 200 premiers clubs"}
           </div>
         </div>
         <div style={{ display: "flex", justifyContent: "space-between", marginTop: 36 }}>
-          {[["Matchs", fr(rec.matches)], ["V-N-D", `${rec.wins}-${rec.draws}-${rec.losses}`], ["Buts", `${rec.goalsFor}-${rec.goalsAgainst}`], ["xG", `${fr(rec.xgFor, 0)}-${fr(rec.xgAgainst, 0)}`]].map(([label, value]) => (
+          {[["Matchs", num(rec.matches)], [copy.recordWdl, `${rec.wins}-${rec.draws}-${rec.losses}`], [copy.goals, `${rec.goalsFor}-${rec.goalsAgainst}`], ["xG", `${num(rec.xgFor, 0)}-${num(rec.xgAgainst, 0)}`]].map(([label, value]) => (
             <div key={label} style={{ display: "flex", flexDirection: "column", alignItems: "center", width: 220 }}>
               <div style={{ display: "flex", fontSize: 50, fontWeight: 700 }}>{value}</div>
               <div style={{ display: "flex", fontSize: 24, color: MUTED }}>{label}</div>
@@ -312,7 +313,7 @@ function clubCard(r, n, images) {
     );
   if (n === 2)
     return (
-      <Frame report={r} n={n} subtitle="Les dix derniers matchs, toutes compétitions">
+      <Frame report={r} n={n} lang={lang} subtitle={copy.allComps}>
         <div style={{ display: "flex", marginBottom: 26 }}>
           {r.form.map((m) => (
             <div key={m.id} style={{ display: "flex", width: 76, height: 76, marginRight: 14, borderRadius: 16, background: resultColor(m.result), alignItems: "center",
@@ -320,7 +321,7 @@ function clubCard(r, n, images) {
           ))}
         </div>
         {r.form.slice().reverse().slice(0, 8).map((m) => (
-          <MatchRow key={m.id} left={day(m.date)} middle={`${m.home ? "" : "@ "}${m.opponent.name || "?"}`} right={`${m.scored}-${m.conceded}`} color={resultColor(m.result)} />
+          <MatchRow key={m.id} left={day(m.date, lang)} middle={`${m.home ? "" : "@ "}${m.opponent.name || "?"}`} right={`${m.scored}-${m.conceded}`} color={resultColor(m.result)} />
         ))}
       </Frame>
     );
@@ -328,7 +329,7 @@ function clubCard(r, n, images) {
     const rows = r.form;
     const max = Math.max(1, ...rows.map((m) => Math.max(m.xgFor ?? 0, m.xgAgainst ?? 0)));
     return (
-      <Frame report={r} n={n} subtitle={`Saison : ${fr(rec.xgFor, 1)} xG pour, ${fr(rec.xgAgainst, 1)} contre · ${rec.goalsFor} buts marqués, ${rec.goalsAgainst} encaissés`}>
+      <Frame report={r} n={n} lang={lang} subtitle={`${copy.season} : ${num(rec.xgFor, 1)} xG / ${num(rec.xgAgainst, 1)} xG · ${rec.goalsFor} / ${rec.goalsAgainst}`}>
         {rows.map((m) => (
           <div key={m.id} style={{ display: "flex", alignItems: "center", marginBottom: 18 }}>
             <div style={{ display: "flex", width: 300, flexShrink: 0, fontSize: 24, overflow: "hidden", whiteSpace: "nowrap" }}>{`${m.home ? "" : "@ "}${m.opponent.name || "?"}`}</div>
@@ -336,7 +337,7 @@ function clubCard(r, n, images) {
               <div style={{ display: "flex", height: 18, width: `${Math.round(((m.xgFor ?? 0) / max) * 100)}%`, background: ACCENT, borderRadius: 9 }} />
               <div style={{ display: "flex", height: 18, width: `${Math.round(((m.xgAgainst ?? 0) / max) * 100)}%`, background: WARM, borderRadius: 9, marginTop: 6 }} />
             </div>
-            <div style={{ display: "flex", width: 150, flexShrink: 0, justifyContent: "flex-end", fontSize: 26, fontWeight: 700 }}>{`${fr(m.xgFor, 1)} – ${fr(m.xgAgainst, 1)}`}</div>
+            <div style={{ display: "flex", width: 150, flexShrink: 0, justifyContent: "flex-end", fontSize: 26, fontWeight: 700 }}>{`${num(m.xgFor, 1)} – ${num(m.xgAgainst, 1)}`}</div>
           </div>
         ))}
         <div style={{ display: "flex", fontSize: 24, color: MUTED, marginTop: 10 }}>
@@ -350,43 +351,43 @@ function clubCard(r, n, images) {
   }
   if (n === 4)
     return (
-      <Frame report={r} n={n} subtitle="Note Vega de saison avec le club (titulaires réguliers)">
+      <Frame report={r} n={n} lang={lang} subtitle={copy.vegaGrade}>
         {r.top.length ? r.top.map((p, i) => (
           <div key={p.id} style={{ display: "flex", alignItems: "center", padding: "20px 0", borderBottom: `2px solid ${LINE}` }}>
             <div style={{ display: "flex", width: 56, fontSize: 36, fontWeight: 700, color: MUTED }}>{String(i + 1)}</div>
             <Img src={p.imageUrl} images={images} size={96} name={p.name} />
             <div style={{ display: "flex", flexDirection: "column", flexGrow: 1, marginLeft: 26 }}>
               <div style={{ display: "flex", fontSize: 34, fontWeight: 700 }}>{p.name}</div>
-              <div style={{ display: "flex", fontSize: 24, color: MUTED, marginTop: 4 }}>{`${p.matches} matchs · ${fr(p.minutes)} min · ${p.goals} but${p.goals > 1 ? "s" : ""} · ${p.assists} passe${p.assists > 1 ? "s" : ""} déc.`}</div>
+              <div style={{ display: "flex", fontSize: 24, color: MUTED, marginTop: 4 }}>{`${cardFormat(copy.matchesLong, { count: p.matches })} · ${num(p.minutes)} min · ${p.goals} · ${p.assists}`}</div>
             </div>
-            <Pill value={p.grade} />
+            <Pill value={p.grade} lang={lang} />
           </div>
         )) : <Empty text="Pas encore assez de matchs notés." />}
       </Frame>
     );
   if (n === 5) {
     const o = r.outlook;
-    if (!o) return <Frame report={r} n={n}><Empty text="Pas de projection pour ce championnat." /></Frame>;
+    if (!o) return <Frame report={r} n={n} lang={lang}><Empty text="Pas de projection pour ce championnat." /></Frame>;
     return (
-      <Frame report={r} n={n} subtitle={`${c.league} · 1 000 fins de saison simulées après ${o.played} journées`}>
+      <Frame report={r} n={n} lang={lang} subtitle={`${c.league} · 1 000 fins de saison simulées après ${o.played} journées`}>
         <Tiles width={452} items={[
-          { label: "Points projetés", value: fr(o.projectedPoints, 0), sub: `${o.points} pts aujourd'hui, ${o.position}${o.position === 1 ? "er" : "e"}` },
-          { label: "Champion", value: chance(o.title), color: ACCENT },
-          { label: "Dans les 4 premiers", value: chance(o.top4) },
-          { label: "Relégation", value: chance(o.relegation), color: o.relegation >= 20 ? WARM : INK, sub: "les trois dernières places" },
+          { label: "Points projetés", value: num(o.projectedPoints, 0), sub: `${o.points} pts, #${o.position}` },
+          { label: "Champion", value: chance(o.title, lang), color: ACCENT },
+          { label: "Top 4", value: chance(o.top4, lang) },
+          { label: "Relégation", value: chance(o.relegation, lang), color: o.relegation >= 20 ? WARM : INK, sub: "les trois dernières places" },
         ]} />
       </Frame>
     );
   }
   return (
-    <Frame report={r} n={n} subtitle="Pronostics Vega des prochains matchs">
+    <Frame report={r} n={n} lang={lang} subtitle={copy.vegaAnalysis}>
       {r.upcoming.length ? r.upcoming.map((m) => (
         <div key={m.id} style={{ display: "flex", flexDirection: "column", padding: "28px 32px", background: PANEL, borderRadius: 24, marginBottom: 24 }}>
           <div style={{ display: "flex", alignItems: "center" }}>
             <Img src={m.opponentImageUrl} images={images} size={72} round={false} name={m.opponent} />
             <div style={{ display: "flex", flexDirection: "column", marginLeft: 22 }}>
-              <div style={{ display: "flex", fontSize: 34, fontWeight: 700 }}>{`${m.home ? "contre" : "à"} ${m.opponent || "?"}`}</div>
-              <div style={{ display: "flex", fontSize: 24, color: MUTED }}>{`${day(m.date)} · ${m.league || ""}`}</div>
+              <div style={{ display: "flex", fontSize: 34, fontWeight: 700 }}>{`${m.home ? "" : "@ "}${m.opponent || "?"}`}</div>
+              <div style={{ display: "flex", fontSize: 24, color: MUTED }}>{`${day(m.date, lang)} · ${m.league || ""}`}</div>
             </div>
           </div>
           {m.win != null ? (
@@ -406,8 +407,10 @@ function clubCard(r, n, images) {
 
 // Match ------------------------------------------------------------------------
 
-function matchCard(r, n, images) {
+function matchCard(r, n, images, lang = "fr") {
   const m = r.match;
+  const copy = cardCopy(lang);
+  const num = (v, d = 0) => fr(v, d, lang);
   const header = (
     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 34 }}>
       <div style={{ display: "flex", alignItems: "center" }}>
@@ -422,7 +425,7 @@ function matchCard(r, n, images) {
   );
   if (n === 1)
     return (
-      <Frame report={r} n={n} subtitle={[m.league, m.round ? `journée ${m.round}` : null, day(m.date)].filter(Boolean).join(" · ")}>
+      <Frame report={r} n={n} lang={lang} subtitle={[m.league, m.round ? cardFormat(copy.round, { round: m.round }) : null, day(m.date, lang)].filter(Boolean).join(" · ")}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 30 }}>
           {[m.home, m.away].map((side, i) => (
             <div key={i} style={{ display: "flex", flexDirection: "column", alignItems: "center", width: 330 }}>
@@ -435,18 +438,18 @@ function matchCard(r, n, images) {
           {m.home.score == null ? "–" : `${m.home.score} – ${m.away.score}`}
         </div>
         <div style={{ display: "flex", justifyContent: "center", fontSize: 32, color: MUTED, marginTop: 10 }}>
-          {r.xg ? `xG ${fr(r.xg.home, 2)} – ${fr(r.xg.away, 2)}` : ""}
+          {r.xg ? `xG ${num(r.xg.home, 2)} – ${num(r.xg.away, 2)}` : ""}
         </div>
-        <div style={{ display: "flex", justifyContent: "center", fontSize: 26, color: MUTED, marginTop: 30 }}>{[m.stadium, m.referee ? `arbitre ${m.referee}` : null].filter(Boolean).join(" · ")}</div>
+        <div style={{ display: "flex", justifyContent: "center", fontSize: 26, color: MUTED, marginTop: 30 }}>{[m.stadium, m.referee ? `${m.referee}` : null].filter(Boolean).join(" · ")}</div>
       </Frame>
     );
   if (n === 2)
     return (
-      <Frame report={r} n={n}>
+      <Frame report={r} n={n} lang={lang}>
         {header}
         {r.stats.length ? r.stats.slice(0, 9).map((s) => {
           const total = (s.home ?? 0) + (s.away ?? 0) || 1;
-          const text = (v) => (s.format === "decimal" ? fr(v, 2) : s.format === "percent" ? `${fr(v)} %` : fr(v));
+          const text = (v) => (s.format === "decimal" ? num(v, 2) : s.format === "percent" ? `${num(v)} %` : num(v));
           return (
             <div key={s.key} style={{ display: "flex", flexDirection: "column", marginBottom: 22 }}>
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: 30 }}>
@@ -466,7 +469,7 @@ function matchCard(r, n, images) {
     );
   if (n === 3) {
     const pts = r.timeline;
-    if (pts.length < 2) return <Frame report={r} n={n}><Empty text="Courbe indisponible pour ce match." /></Frame>;
+    if (pts.length < 2) return <Frame report={r} n={n} lang={lang}><Empty text="Courbe indisponible pour ce match." /></Frame>;
     const w = 936, h = 640, last = Math.max(...pts.map((p) => p.minute), 90);
     const x = (minute) => (minute / last) * w;
     const band = (from, to) => {
@@ -475,7 +478,7 @@ function matchCard(r, n, images) {
       return `M ${top.join(" L ")} L ${bottom.join(" L ")} Z`;
     };
     return (
-      <Frame report={r} n={n} subtitle="Chances de victoire de chaque équipe minute par minute, modèle en direct de Vega">
+      <Frame report={r} n={n} lang={lang} subtitle="Chances de victoire de chaque équipe minute par minute, modèle en direct de Vega">
         {header}
         <div style={{ display: "flex", background: PANEL, borderRadius: 20 }}>
           <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`}>
@@ -488,7 +491,7 @@ function matchCard(r, n, images) {
           </svg>
         </div>
         <div style={{ display: "flex", justifyContent: "space-between", fontSize: 24, color: MUTED, marginTop: 14 }}>
-          <div style={{ display: "flex" }}>{`Coup d'envoi : ${r.before?.home ?? "—"} % · nul ${r.before?.draw ?? "—"} % · ${r.before?.away ?? "—"} %`}</div>
+          <div style={{ display: "flex" }}>{`${r.before?.home ?? "—"} % · ${r.before?.draw ?? "—"} % · ${r.before?.away ?? "—"} %`}</div>
           <div style={{ display: "flex" }}>pointillés : les buts</div>
         </div>
       </Frame>
@@ -496,7 +499,7 @@ function matchCard(r, n, images) {
   }
   if (n === 4)
     return (
-      <Frame report={r} n={n} subtitle="Note Vega sur 100 : le match de chacun face à ce qu'on attend de son poste">
+      <Frame report={r} n={n} lang={lang} subtitle={copy.vegaGrade}>
         {[["home", m.home], ["away", m.away]].map(([side, team]) => (
           <div key={side} style={{ display: "flex", flexDirection: "column", marginBottom: 30 }}>
             <div style={{ display: "flex", alignItems: "center", marginBottom: 12 }}>
@@ -508,9 +511,9 @@ function matchCard(r, n, images) {
                 <Img src={p.imageUrl} images={images} size={72} name={p.name} />
                 <div style={{ display: "flex", flexDirection: "column", flexGrow: 1, marginLeft: 20 }}>
                   <div style={{ display: "flex", fontSize: 30, fontWeight: 700 }}>{p.name}</div>
-                  <div style={{ display: "flex", fontSize: 22, color: MUTED }}>{`${p.position || ""} · ${p.minutes} min${p.goals ? ` · ${p.goals} but${p.goals > 1 ? "s" : ""}` : ""}${p.assists ? ` · ${p.assists} passe${p.assists > 1 ? "s" : ""} déc.` : ""}`}</div>
+                  <div style={{ display: "flex", fontSize: 22, color: MUTED }}>{`${p.position || ""} · ${p.minutes} min${p.goals ? ` · ${p.goals}` : ""}${p.assists ? ` · ${p.assists}` : ""}`}</div>
                 </div>
-                <Pill value={p.grade} size={30} />
+                <Pill value={p.grade} size={30} lang={lang} />
               </div>
             ))}
           </div>
@@ -519,46 +522,46 @@ function matchCard(r, n, images) {
     );
   if (n === 5) {
     const b = r.before;
-    if (!b) return <Frame report={r} n={n}><Empty text="Pas de pronostic pour ce match." /></Frame>;
+    if (!b) return <Frame report={r} n={n} lang={lang}><Empty text="Pas de pronostic pour ce match." /></Frame>;
     const result = m.home.score == null ? null : m.home.score > m.away.score ? "home" : m.home.score < m.away.score ? "away" : "draw";
     return (
-      <Frame report={r} n={n} subtitle="Ce que donnait le modèle de Vega au coup d'envoi">
+      <Frame report={r} n={n} lang={lang} subtitle={copy.vegaAnalysis}>
         {header}
-        {[["home", `Victoire ${m.home.name}`, ACCENT], ["draw", "Match nul", SOFT], ["away", `Victoire ${m.away.name}`, WARM]].map(([key, label, color]) => (
-          <HBar key={key} label={`${label}${result === key ? " (résultat)" : ""}`} value={b[key]} text={`${b[key]} %`} color={color} />
+        {[["home", m.home.name, ACCENT], ["draw", "Nul", SOFT], ["away", m.away.name, WARM]].map(([key, label, color]) => (
+          <HBar key={key} label={`${label}${result === key ? " ✓" : ""}`} value={b[key]} text={`${b[key]} %`} color={color} />
         ))}
         <div style={{ display: "flex", flexDirection: "column", marginTop: 20, padding: "28px 32px", background: PANEL, borderRadius: 24 }}>
-          <div style={{ display: "flex", fontSize: 28, color: MUTED }}>Résultat</div>
-          <div style={{ display: "flex", fontSize: 48, fontWeight: 700, marginTop: 6 }}>{m.home.score == null ? "À jouer" : `${m.home.score} – ${m.away.score}`}</div>
-          {r.xg ? <div style={{ display: "flex", fontSize: 26, color: MUTED, marginTop: 6 }}>{`xG ${fr(r.xg.home, 2)} – ${fr(r.xg.away, 2)}`}</div> : null}
+          <div style={{ display: "flex", fontSize: 28, color: MUTED }}>{copy.matchFallback}</div>
+          <div style={{ display: "flex", fontSize: 48, fontWeight: 700, marginTop: 6 }}>{m.home.score == null ? copy.upcoming : `${m.home.score} – ${m.away.score}`}</div>
+          {r.xg ? <div style={{ display: "flex", fontSize: 26, color: MUTED, marginTop: 6 }}>{`xG ${num(r.xg.home, 2)} – ${num(r.xg.away, 2)}`}</div> : null}
         </div>
       </Frame>
     );
   }
   const p = r.playerOfMatch;
-  if (!p) return <Frame report={r} n={n}><Empty text="Pas de notes pour ce match." /></Frame>;
+  if (!p) return <Frame report={r} n={n} lang={lang}><Empty text={copy.noMatchGrades} /></Frame>;
   return (
-    <Frame report={r} n={n} subtitle="La meilleure note Vega du match">
+    <Frame report={r} n={n} lang={lang} subtitle={copy.bestMatchGrade}>
       <div style={{ display: "flex", flexDirection: "column", alignItems: "center", marginTop: 20 }}>
         <Img src={p.imageUrl} images={images} size={320} name={p.name} />
         <div style={{ display: "flex", fontSize: 60, fontWeight: 700, marginTop: 34 }}>{p.name}</div>
         <div style={{ display: "flex", fontSize: 30, color: SOFT, marginTop: 10 }}>{`${p.team} · ${p.position || ""}`}</div>
         <div style={{ display: "flex", alignItems: "flex-end", marginTop: 40 }}>
-          <div style={{ display: "flex", fontSize: 160, fontWeight: 700, color: gradeColor(p.grade), lineHeight: 1 }}>{fr(p.grade, 0)}</div>
+          <div style={{ display: "flex", fontSize: 160, fontWeight: 700, color: gradeColor(p.grade), lineHeight: 1 }}>{num(p.grade, 0)}</div>
           <div style={{ display: "flex", fontSize: 40, color: MUTED, marginLeft: 12, marginBottom: 20 }}>/100</div>
         </div>
         <div style={{ display: "flex", fontSize: 30, color: SOFT, marginTop: 24 }}>
-          {`${p.minutes} min · ${p.goals} but${p.goals > 1 ? "s" : ""} · ${p.assists} passe${p.assists > 1 ? "s" : ""} décisive${p.assists > 1 ? "s" : ""}`}
+          {`${p.minutes} min · ${p.goals} ${copy.goals.toLowerCase()} · ${p.assists} ${copy.assists.toLowerCase()}`}
         </div>
       </div>
     </Frame>
   );
 }
 
-export function card(report, n, images = {}) {
-  if (report.kind === "player") return playerCard(report, n, images);
-  if (report.kind === "club") return clubCard(report, n, images);
-  return matchCard(report, n, images);
+export function card(report, n, images = {}, lang = "fr") {
+  if (report.kind === "player") return playerCard(report, n, images, lang);
+  if (report.kind === "club") return clubCard(report, n, images, lang);
+  return matchCard(report, n, images, lang);
 }
 
 /** The image URLs a card draws (fetched beforehand by the route). */

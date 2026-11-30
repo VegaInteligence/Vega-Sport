@@ -10,6 +10,7 @@
 //  E5 Mobile 393x852: 44px touch targets for footer trigger & options, localized tabbar + footer on pt & ru, zero overflow.
 //  E6 Home body localization: desktop EN + switch to RU and mobile 393px RU render translated home cards with zero French leakage and zero overflow.
 //  E7 Directories & rankings localization (Lot B2): all 8 routes (/power-ranking, /classement-joueurs, /matchs, /competitions, /clubs, /joueurs, /nations, /archives) render in RU with localized titles, zero French chrome leakage, zero horizontal overflow, and screenshots.
+//  E8 Shared chrome, static JSON glossary tooltip (/i18n/glossary/ru.json), localized countries, GlobalSearch placeholder, and server-only legal pages (/confidentialite, /conditions-generales-de-vente) in RU.
 //  X1 Zero uncaught page errors and zero unexpected console errors.
 //
 // Run against a local production build (`next start`):
@@ -597,6 +598,181 @@ try {
       { routes: ROUTES.length, allRu: true, allLocalizedTitles: true, zeroLeakedFr: true, zeroOverflow: true },
       routeReports,
       routeReports.every((r) => r.ok),
+    );
+  }
+
+  // E8: Lot B3a shared chrome, static JSON glossary tooltip, localized countries, GlobalSearch & server-only legal pages in Russian
+  {
+    const baseUrl = new URL(base);
+    const context = await browser.newContext({ viewport: desktop });
+    await context.addCookies([{ name: "vega.lang", value: "ru", domain: baseUrl.hostname, path: "/" }]);
+    const page = await context.newPage();
+    await attachErrorTracking(page, "E8-shared-chrome-glossary-legal-ru");
+
+    const glossaryStatuses = [];
+    page.on("response", (res) => {
+      if (res.url().includes("/i18n/glossary/ru.json")) glossaryStatuses.push(res.status());
+    });
+
+    // 1. /joueurs: shared filter chrome, SCOUT_METRICS headers, PerformanceContext positions, ResearchUI
+    await page.goto(`${base}/joueurs`, { waitUntil: "load" });
+    await page.waitForSelector(".table-player, main .empty", { timeout: 25000 }).catch(() => {});
+    await dismissConsentIfShown(page);
+    await page
+      .waitForFunction(
+        () => {
+          const text = document.querySelector("main")?.innerText || "";
+          return text.includes("Расширенные фильтры") && text.includes("Голы");
+        },
+        null,
+        { timeout: 15000 },
+      )
+      .catch(() => {});
+    await page.evaluate(() => document.fonts.ready);
+    await page.waitForTimeout(250);
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.screenshot({ path: path.join(out, "e8-ru-players-full.png") });
+    const playersCheck = await page.evaluate(() => {
+      const main = document.querySelector("main")?.innerText || "";
+      const expected = ["Выходили на поле", "Расширенные фильтры", "Голы", "Голевые передачи", "Сохранённые виды"];
+      const matched = expected.filter((m) => main.includes(m));
+      const leakedFr = ["Attaquant", "Milieu", "Défenseur", "Gardien", "Filtres avancés", "Passes décisives"].filter(
+        (m) => main.includes(m),
+      );
+      return {
+        lang: document.documentElement.lang,
+        matched,
+        leakedFr,
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+
+    // 2. /power-ranking: click a glossary-backed .hint (Elo / Rang) and confirm Russian Cyrillic tooltip from /i18n/glossary/ru.json
+    await page.goto(`${base}/power-ranking`, { waitUntil: "load" });
+    await page.waitForSelector("main .data-table tbody tr, main .empty", { timeout: 25000 }).catch(() => {});
+    await dismissConsentIfShown(page);
+    await page.waitForFunction(() => Boolean(document.querySelector("th .hint")), null, { timeout: 15000 });
+    // Target the first table header .hint (Rang -> glossary-backed, NOT Score which uses explicit hint prop)
+    // Hover opens .hint-bubble cleanly (Hint toggles closed if click fires right after mouseenter+focus).
+    const firstHint = page.locator("thead th .hint").first();
+    await firstHint.scrollIntoViewIfNeeded();
+    await page.waitForTimeout(300);
+    await firstHint.hover();
+    await page.waitForSelector(".hint-bubble", { timeout: 10000 });
+    await page
+      .waitForFunction(
+        () => /[А-Яа-яЁё]{4,}/.test(document.querySelector(".hint-bubble")?.textContent || ""),
+        null,
+        { timeout: 10000 },
+      )
+      .catch(() => {});
+    const glossaryCheck = await page.evaluate(() => {
+      const bubble = document.querySelector(".hint-bubble")?.textContent?.trim() || "";
+      return {
+        bubble,
+        hasCyrillic: /[А-Яа-яЁё]{4,}/.test(bubble),
+        hasFrenchLeak: /classement|position|puissance/i.test(bubble),
+      };
+    });
+
+    // 3. /matchs: localized countries + GlobalSearch placeholder
+    await page.goto(`${base}/matchs`, { waitUntil: "load" });
+    await page.waitForSelector(".calendar-day-head, .calendar .empty", { timeout: 25000 }).catch(() => {});
+    await dismissConsentIfShown(page);
+    await page.evaluate(() => document.fonts.ready);
+    await page.waitForTimeout(250);
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.screenshot({ path: path.join(out, "e8-ru-calendar-countries.png") });
+    const calendarCheck = await page.evaluate(() => {
+      const metas = [...document.querySelectorAll(".calendar-group-meta")].map((el) => el.textContent?.trim() || "");
+      const metaText = metas.join(" | ");
+      const searchInput = document.querySelector('.global-search input[type="search"]');
+      const placeholder = searchInput?.getAttribute("placeholder") || "";
+      const leakedFr = ["Espagne", "Italie", "Portugal", "Angleterre", "Allemagne", "Pays-Bas", "France"].filter((m) =>
+        metaText.includes(m),
+      );
+      return {
+        metas,
+        hasCyrillicCountry: metas.length === 0 || /[А-Яа-яЁё]{4,}/.test(metaText),
+        placeholder,
+        placeholderOk: placeholder === "Поиск игрока, клуба, турнира…" || placeholder === "Найти игрока, клуб…",
+        leakedFr,
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+
+    // 4. Legal pages: /confidentialite and /conditions-generales-de-vente
+    const inspectLegal = async (routePath, expectedTitle, screenshotName = null) => {
+      await page.goto(`${base}${routePath}`, { waitUntil: "load" });
+      await page.waitForSelector(".legal-title", { timeout: 15000 });
+      await dismissConsentIfShown(page);
+      await page.evaluate(() => document.fonts.ready);
+      await page.waitForTimeout(200);
+      if (screenshotName) {
+        await page.evaluate(() => window.scrollTo(0, 0));
+        await page.screenshot({ path: path.join(out, screenshotName) });
+      }
+      return page.evaluate((titlePart) => {
+        const notice = document.querySelector("[data-legal-language-notice]")?.textContent?.trim() || "";
+        const factsTitle = document.querySelector("#legal-facts-title")?.textContent?.trim() || "";
+        const tocTitle = document.querySelector(".legal-toc-title")?.textContent?.trim() || "";
+        const h1 = document.querySelector(".legal-title")?.textContent?.trim() || "";
+        return {
+          lang: document.documentElement.lang,
+          title: document.title,
+          h1,
+          factsTitle,
+          tocTitle,
+          notice,
+          titleOk: document.title.includes(titlePart) && h1.includes(titlePart),
+          factsOk: factsTitle === "Кратко",
+          tocOk: tocTitle === "Содержание",
+          noticeOk: /[А-Яа-яЁё]{6,}/.test(notice),
+          overflow: document.documentElement.scrollWidth > window.innerWidth,
+        };
+      }, expectedTitle);
+    };
+
+    const privacyCheck = await inspectLegal("/confidentialite", "Конфиденциальность", "e8-ru-legal-privacy.png");
+    const saleCheck = await inspectLegal("/conditions-generales-de-vente", "Условия продажи");
+    await context.close();
+
+    const ok =
+      playersCheck.lang === "ru" &&
+      playersCheck.matched.length >= 4 &&
+      playersCheck.leakedFr.length === 0 &&
+      !playersCheck.overflow &&
+      glossaryStatuses.includes(200) &&
+      glossaryCheck.hasCyrillic &&
+      !glossaryCheck.hasFrenchLeak &&
+      calendarCheck.placeholderOk &&
+      calendarCheck.hasCyrillicCountry &&
+      calendarCheck.leakedFr.length === 0 &&
+      !calendarCheck.overflow &&
+      privacyCheck.lang === "ru" &&
+      privacyCheck.titleOk &&
+      privacyCheck.factsOk &&
+      privacyCheck.tocOk &&
+      privacyCheck.noticeOk &&
+      !privacyCheck.overflow &&
+      saleCheck.lang === "ru" &&
+      saleCheck.titleOk &&
+      saleCheck.factsOk &&
+      saleCheck.tocOk &&
+      saleCheck.noticeOk &&
+      !saleCheck.overflow;
+
+    check(
+      "E8-shared-chrome-glossary-legal-ru",
+      {
+        playersLocalized: true,
+        glossaryJson200AndCyrillic: true,
+        calendarCountriesAndSearchRu: true,
+        legalChromeFactsTocNoticeRu: true,
+        zeroOverflow: true,
+      },
+      { playersCheck, glossaryStatuses, glossaryCheck, calendarCheck, privacyCheck, saleCheck },
+      ok,
     );
   }
 

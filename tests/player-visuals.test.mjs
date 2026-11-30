@@ -9,6 +9,8 @@ import {
   observedMinutes,
   trendExtent,
 } from "../dashboard/frontend/src/services/trend-chart.js";
+import * as i18nDomain from "../dashboard/frontend/src/i18n/domain.js";
+import { defaultI18nStub } from "./support/render-component.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const requireLocal = createRequire(path.join(root, "dashboard/package.json"));
@@ -64,6 +66,8 @@ test("performance identities use the observed club and competition logos", async
       react: React,
       "../hooks/FootballContext.jsx": { useFootball: () => ({ data }) },
       "./UI.jsx": { Media: ({ url }) => h("img", { src: url, alt: "" }) },
+      "../i18n/I18nProvider.jsx": defaultI18nStub,
+      "../i18n/domain.js": i18nDomain,
     },
   );
   const html = renderToStaticMarkup(

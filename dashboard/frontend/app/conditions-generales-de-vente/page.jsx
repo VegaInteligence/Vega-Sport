@@ -3,9 +3,12 @@
 // Text: src/content/legal-sale.jsx.
 import LegalPage, { legalMetadata } from "../../src/views/LegalPage.jsx";
 import { sale } from "../../src/content/legal-sale.jsx";
+import { getServerLanguage } from "../../src/i18n/server.js";
 
-export const metadata = legalMetadata(sale);
+export async function generateMetadata() {
+  return legalMetadata(sale, await getServerLanguage());
+}
 
-export default function Page() {
-  return <LegalPage page={sale} />;
+export default async function Page() {
+  return <LegalPage page={sale} lang={await getServerLanguage()} />;
 }

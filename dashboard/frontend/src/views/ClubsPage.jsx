@@ -44,6 +44,7 @@ import {
 } from "../services/competition-selector.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { pluralKey } from "../i18n/engine.js";
+import { localizeCountry } from "../i18n/countries.js";
 const EMPTY_FIXTURES = [];
 // A viewport resize must not discard a server page and fetch it again at a
 // different size. Twenty-four cards fit both three- and four-column grids.
@@ -123,7 +124,7 @@ function ClubsViewSwitch({ saved = false, savedFirst = false, href }) {
 
 export default function ClubsPage() {
   const f = useFootball(),
-    { t } = useI18n(),
+    { lang, locale, t } = useI18n(),
     [query, setQuery] = useState(""),
     [country, setCountry] = useState("all"),
     [competitionId, setCompetitionId] = useState("all"),
@@ -226,9 +227,9 @@ export default function ClubsPage() {
           ? 1
           : b === "unknown"
             ? -1
-            : countryLabel(a).localeCompare(countryLabel(b), "fr"),
+            : localizeCountry(countryLabel(a), lang).localeCompare(localizeCountry(countryLabel(b), lang), locale),
       ),
-    [clubs, remoteDirectory, directory.value],
+    [clubs, remoteDirectory, directory.value, lang, locale],
   );
   const activeCountry = countries.includes(country) ? country : "all";
   // Effect 12: the directory's country filter starts on the visitor's country (not « Aucun pays »).
@@ -446,7 +447,7 @@ export default function ClubsPage() {
                     <option key={value} value={value}>
                       {value === "unknown"
                         ? t("clubs.unknownCountry")
-                        : countryLabel(value)}
+                        : localizeCountry(countryLabel(value), lang)}
                     </option>
                   ))}
                 </select>
@@ -539,7 +540,7 @@ export default function ClubsPage() {
                       <p>
                         {c.country === "unknown"
                           ? activeCompetition?.name || c.league
-                          : countryLabel(c.country) +
+                          : localizeCountry(countryLabel(c.country), lang) +
                             " · " +
                             (activeCompetition?.name || c.league)}
                       </p>
