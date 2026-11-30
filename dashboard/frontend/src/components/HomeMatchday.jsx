@@ -34,6 +34,7 @@ import {
   ordinal,
   shortDay,
 } from "./HomeCommon.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 /**
  * Opens the strip on its anchor (the first tick not finished): up to two ticks before it stay in view, or their day's
@@ -96,6 +97,7 @@ export function HomeTicker({
   now,
 }) {
   const f = useFootball();
+  const { lang, t } = useI18n();
   const ref = useRef(null);
   const { days, anchor, ahead } = scoreboardTicker(
     results,
@@ -117,19 +119,21 @@ export function HomeTicker({
     anchorTicker(nav);
   }, [anchor]);
   if (!days.length) return null;
-  const range = `${period ? weekPeriodLabel(period) : "de la semaine"}${period?.current === false ? " · archives" : ""}`;
+  const range = `${period ? weekPeriodLabel(period, lang) : t("home.tickerOfWeek")}${period?.current === false ? t("common.archivesSuffix") : ""}`;
   return (
     <>
       <nav
         ref={ref}
         className="home-ticker"
         aria-label={
-          ahead ? `Résultats et matchs à venir ${range}` : `Résultats ${range}`
+          ahead
+            ? t("home.tickerResultsAndUpcoming", { range })
+            : t("home.tickerResults", { range })
         }
       >
         {days.map(({ day, matches }) => (
           <React.Fragment key={day}>
-            <span className="home-ticker-day">{shortDay(day)}</span>
+            <span className="home-ticker-day">{shortDay(day, lang)}</span>
             {matches.map((m) =>
               m.tick ? (
                 <ComingTick
@@ -174,6 +178,7 @@ export function HomeTicker({
  * record has one (home, draw, away: a bar in the matches lists' colours, then the shares), else nothing.
  */
 function ComingTick({ match: m, competitions, f, anchor }) {
+  const { t } = useI18n();
   const { fixture } = m,
     live = m.tick === "live",
     home = fixture.home_team || {},
@@ -198,7 +203,7 @@ function ComingTick({ match: m, competitions, f, anchor }) {
             competition?.name || fixture.league?.name,
           )}
         </span>
-        <span>{live ? "En direct" : kickoffFormatter.format(m.time)}</span>
+        <span>{live ? t("common.live") : kickoffFormatter.format(m.time)}</span>
       </Link>
       {[home, away].map((team, i) => (
         <Link
@@ -221,8 +226,14 @@ function ComingTick({ match: m, competitions, f, anchor }) {
         prefetch={false}
         aria-label={
           odds
-            ? `Pronostic d’avant-match : ${home.name} ${odds.home} %, nul ${odds.draw} %, ${away.name} ${odds.away} %`
-            : `Voir ${home.name} – ${away.name}`
+            ? t("home.preMatchForecastAria", {
+                home: home.name,
+                homePct: odds.home,
+                drawPct: odds.draw,
+                away: away.name,
+                awayPct: odds.away,
+              })
+            : t("home.viewMatchAria", { home: home.name, away: away.name })
         }
       >
         {odds && (
@@ -251,13 +262,14 @@ function ComingTick({ match: m, competitions, f, anchor }) {
 /** A national teams' result: the flags, the French names, the tournament; no expected goals. */
 function NationalTick({ match: m }) {
   const f = useFootball();
+  const { t } = useI18n();
   return (
     <div className="home-tick">
       <div className="home-tick-top">
         <span title={internationalLabel(m.tournament)}>
           {internationalLabel(m.tournament)}
         </span>
-        <span>Terminé</span>
+        <span>{t("common.finished")}</span>
       </div>
       {[m.home, m.away].map((team, i) => {
         const other = i ? m.home : m.away,
@@ -290,6 +302,7 @@ function NationalTick({ match: m }) {
 }
 
 function ClubTick({ match: m, competitions, f }) {
+  const { t } = useI18n();
   const hx = Number.isFinite(m.home.xg) ? m.home.xg : null,
     ax = Number.isFinite(m.away.xg) ? m.away.xg : null,
     total = (hx || 0) + (ax || 0),
@@ -301,7 +314,7 @@ function ClubTick({ match: m, competitions, f }) {
         <span>
           {shortCompetition(leagueOf(m), competition?.name || m.league)}
         </span>
-        <span>Terminé</span>
+        <span>{t("common.finished")}</span>
       </Link>
       {[m.home, m.away].map((team, i) => {
         const other = i ? m.home : m.away;
@@ -326,7 +339,7 @@ function ClubTick({ match: m, competitions, f }) {
         className="home-tick-foot"
         href={href}
         prefetch={false}
-        aria-label={`Voir ${m.home.name} – ${m.away.name}`}
+        aria-label={t("home.viewMatchAria", { home: m.home.name, away: m.away.name })}
       >
         {total > 0 && (
           <>
@@ -345,11 +358,24 @@ function ClubTick({ match: m, competitions, f }) {
   );
 }
 
+function renderBoldToken(text, placeholder, boldValue) {
+  const parts = String(text).split(placeholder);
+  if (parts.length < 2) return text;
+  return (
+    <>
+      {parts[0]}
+      <b>{boldValue}</b>
+      {parts.slice(1).join(boldValue)}
+    </>
+  );
+}
+
 const W = 560,
   H = 215,
   P = { l: 30, r: 12, t: 18, b: 22 };
 /** Expected goals over the match; hovering follows the minute and the nearest shot. */
 function XgRace({ match, timeline, active, onActive }) {
+  const { t } = useI18n();
   const id = useId().replace(/:/g, "");
   const [hover, setHover] = useState(null);
   const { lines, total, goals, events, end } = timeline;
@@ -400,7 +426,12 @@ function XgRace({ match, timeline, active, onActive }) {
         className="home-xg-race"
         viewBox={`0 0 ${W} ${H}`}
         role="img"
-        aria-label={`xG cumulés : ${match.home.name} ${number(total.home, 2)}, ${match.away.name} ${number(total.away, 2)}`}
+        aria-label={t("home.cumXgAria", {
+          home: match.home.name,
+          homeXg: number(total.home, 2),
+          away: match.away.name,
+          awayXg: number(total.away, 2),
+        })}
         onPointerMove={move}
         onPointerLeave={() => {
           setHover(null);
@@ -530,7 +561,14 @@ function XgRace({ match, timeline, active, onActive }) {
           </span>
           {shown.shot && (
             <span className="home-tip-shot">
-              {goalOf(shown.shot) ? "But" : "Tir"} de <b>{shown.shot.player}</b>{" "}
+              {renderBoldToken(
+                t("home.shotBy", {
+                  kind: goalOf(shown.shot) ? t("common.goal") : t("common.shot"),
+                  player: "\u0000",
+                }),
+                "\u0000",
+                shown.shot.player,
+              )}{" "}
               · {number(shown.shot.xg, 2)} xG · {shown.shot.outcome}
             </span>
           )}
@@ -543,6 +581,7 @@ function XgRace({ match, timeline, active, onActive }) {
 /** Every shot on one pitch; hover for the shooter and the chance, click for his match card. */
 function ShotMap({ match, active, onActive }) {
   const f = useFootball();
+  const { t } = useI18n();
   const points = shotMapPoints(match);
   const shown = points.find((s) => s.id && s.id === active);
   return (
@@ -551,7 +590,7 @@ function ShotMap({ match, active, onActive }) {
         className="home-shot-map"
         viewBox="-1 -1 107 70"
         role="img"
-        aria-label={`Carte des ${points.length} tirs du match`}
+        aria-label={t("home.shotMapAria", { count: points.length })}
         onPointerLeave={() => onActive(null)}
       >
         <g className="home-pitch">
@@ -609,7 +648,7 @@ function ShotMap({ match, active, onActive }) {
             {shown.minute}′ · {number(shown.xg, 2)} xG
             {shown.body ? ` · ${shown.body}` : ""}
             {shown.height != null
-              ? ` · à ${number(shown.height, 1)} m de haut`
+              ? ` · ${t("home.shotHeight", { height: number(shown.height, 1) })}`
               : ""}
           </span>
           <span>
@@ -622,7 +661,7 @@ function ShotMap({ match, active, onActive }) {
   );
 }
 
-function StatBar({ label, home, away, format = (v) => number(v) }) {
+function StatBar({ label, term, home, away, format = (v) => number(v) }) {
   if (!Number.isFinite(home) || !Number.isFinite(away)) return null;
   const total = home + away || 1;
   return (
@@ -632,7 +671,7 @@ function StatBar({ label, home, away, format = (v) => number(v) }) {
         <i style={{ width: `${(home / total) * 100}%` }} />
       </span>
       <span>
-        <Term>{label}</Term>
+        <Term label={term}>{label}</Term>
       </span>
       <span className="home-stat-track is-away">
         <i style={{ width: `${(away / total) * 100}%` }} />
@@ -641,34 +680,43 @@ function StatBar({ label, home, away, format = (v) => number(v) }) {
     </div>
   );
 }
-function verdict(match) {
+function verdict(match, t) {
   const h = match.home,
     a = match.away;
   if (!Number.isFinite(h.xg) || !Number.isFinite(a.xg)) return null;
   const leader = h.xg > a.xg ? h : a,
     other = leader === h ? a : h,
     gap = Math.abs(h.xg - a.xg);
-  if (gap >= 1.2 && leader.score <= other.score)
-    return (
-      <>
-        <b>{leader.name}</b> a créé {number(leader.xg, 1)} xG contre{" "}
-        {number(other.xg, 1)}, mais{" "}
-        {leader.score === other.score ? "repart avec un nul" : "s’incline"}.
-      </>
+  if (gap >= 1.2 && leader.score <= other.score) {
+    const key =
+      leader.score === other.score
+        ? "home.verdictUpsetDraw"
+        : "home.verdictUpsetLoss";
+    return renderBoldToken(
+      t(key, {
+        leader: "\u0000",
+        leaderXg: number(leader.xg, 1),
+        otherXg: number(other.xg, 1),
+      }),
+      "\u0000",
+      leader.name,
     );
-  if (gap >= 1.2)
-    return (
-      <>
-        <b>{leader.name}</b> a dominé les occasions : {number(leader.xg, 1)} xG
-        contre {number(other.xg, 1)}.
-      </>
+  }
+  if (gap >= 1.2) {
+    return renderBoldToken(
+      t("home.verdictDominated", {
+        leader: "\u0000",
+        leaderXg: number(leader.xg, 1),
+        otherXg: number(other.xg, 1),
+      }),
+      "\u0000",
+      leader.name,
     );
-  return (
-    <>
-      Match équilibré dans les occasions : {number(h.xg, 1)} xG contre{" "}
-      {number(a.xg, 1)}.
-    </>
-  );
+  }
+  return t("home.verdictBalanced", {
+    homeXg: number(h.xg, 1),
+    awayXg: number(a.xg, 1),
+  });
 }
 
 /** The match of the week told by its data: score, expected goals over time, shots and key figures. */
@@ -680,6 +728,7 @@ export function MatchOfTheWeek({
   period,
 }) {
   const f = useFootball(),
+    { lang, t } = useI18n(),
     h = match.home,
     a = match.away;
   const [active, setActive] = useState(null);
@@ -733,20 +782,20 @@ export function MatchOfTheWeek({
           </button>
         </React.Fragment>
       ));
-  const team = (t, side) => {
-    const rank = rankOf(t);
+  const team = (club, side) => {
+    const rank = rankOf(club);
     return (
       <Link
         className={`home-match-side is-${side}`}
-        href={f.href("/clubs/", { id: t.id })}
+        href={f.href("/clubs/", { id: club.id })}
         prefetch={false}
       >
-        <Media name={t.name} url={t.imageUrl} className="crest home-crest-lg" />
+        <Media name={club.name} url={club.imageUrl} className="crest home-crest-lg" />
         <span>
-          <strong>{t.name}</strong>
+          <strong>{club.name}</strong>
           {rank && (
             <small>
-              {ordinal(rank.rank)}
+              {ordinal(rank.rank, lang)}
               {rank.form?.length ? (
                 <>
                   {" "}
@@ -760,12 +809,13 @@ export function MatchOfTheWeek({
     );
   };
   const hasShots = match.shots?.some((s) => Number.isFinite(s.xg));
-  const text = verdict(match);
+  const text = verdict(match, t);
   return (
     <article className="card home-motw" style={teamColours} {...detail.fold}>
       <div className="home-motw-top">
         <Kicker>
-          Le choc de la semaine{period?.current === false && " · archives"}
+          {t("home.motwKicker")}
+          {period?.current === false && t("common.archivesSuffix")}
         </Kicker>
         <span className="home-meta">
           <Media
@@ -773,7 +823,7 @@ export function MatchOfTheWeek({
             url={competition?.imageUrl}
             className="crest home-crest-xs"
           />
-          {competition?.name || match.league} · {shortDay(matchDay(match))}
+          {competition?.name || match.league} · {shortDay(matchDay(match), lang)}
         </span>
       </div>
       <div className="home-score">
@@ -781,7 +831,7 @@ export function MatchOfTheWeek({
         <Link
           className="home-score-value"
           href={matchHref(f, match)}
-          aria-label={`Score ${h.score} à ${a.score}, voir le match`}
+          aria-label={t("home.scoreAria", { home: h.score, away: a.score })}
         >
           {h.score}
           <i>–</i>
@@ -791,17 +841,17 @@ export function MatchOfTheWeek({
       </div>
       <div className="home-scorers">
         <span>{scorers("home")}</span>
-        <span className="home-scorers-status">Terminé</span>
+        <span className="home-scorers-status">{t("common.finished")}</span>
         <span>{scorers("away")}</span>
       </div>
       {text && <p className="home-verdict">{text}</p>}
-      <PhoneFoldToggle {...detail.toggle} label="Détail du match" />
+      <PhoneFoldToggle {...detail.toggle} label={t("home.matchDetailToggle")} />
       <div className="home-motw-content">
         <div className="home-motw-column phone-fold-part">
           {hasShots && (
             <figure>
               <figcaption>
-                <span>xG cumulés</span>
+                <span>{t("home.cumXg")}</span>
                 <span className="home-legend">
                   <span>
                     <i className="is-home" />
@@ -823,34 +873,43 @@ export function MatchOfTheWeek({
           )}
           <div className="home-stat-bars">
             <StatBar
-              label="Possession"
+              label={t("home.statPossession")}
+              term="Possession"
               home={h.possession}
               away={a.possession}
               format={(v) => `${number(v)} %`}
             />
-            <StatBar label="Tirs" home={h.shots} away={a.shots} />
             <StatBar
-              label="Cadrés"
+              label={t("home.statShots")}
+              term="Tirs"
+              home={h.shots}
+              away={a.shots}
+            />
+            <StatBar
+              label={t("home.statShotsOnTarget")}
+              term="Cadrés"
               home={h.shotsOnTarget}
               away={a.shotsOnTarget}
             />
             <StatBar
               label="xG"
+              term="xG"
               home={h.xg}
               away={a.xg}
               format={(v) => number(v, 2)}
             />
             {[
-              ["big_chance", "Grosses occasions"],
-              ["duel_won", "Duels gagnés"],
-              ["corners", "Corners"],
-              ["keeper_saves", "Arrêts"],
-            ].map(([key, label]) => {
+              ["big_chance", t("home.statBigChances"), "Grosses occasions"],
+              ["duel_won", t("home.statDuelsWon"), "Duels gagnés"],
+              ["corners", t("home.statCorners"), "Corners"],
+              ["keeper_saves", t("home.statSaves"), "Arrêts"],
+            ].map(([key, label, term]) => {
               const stat = match.stats?.find((s) => s.key === key);
               return stat ? (
                 <StatBar
                   key={key}
                   label={label}
+                  term={term}
                   home={stat.home}
                   away={stat.away}
                 />
@@ -862,10 +921,10 @@ export function MatchOfTheWeek({
           {hasShots && (
             <figure className="phone-fold-part">
               <figcaption>
-                <span>Carte des tirs</span>
+                <span>{t("home.shotMap")}</span>
                 <span className="home-legend">
-                  <span>● but</span>
-                  <span>○ tir · taille = xG</span>
+                  <span>{t("home.shotMapLegendGoal")}</span>
+                  <span>{t("home.shotMapLegendShot")}</span>
                 </span>
               </figcaption>
               <ShotMap match={match} active={active} onActive={setActive} />
@@ -884,7 +943,7 @@ export function MatchOfTheWeek({
                   className="player-avatar"
                 />
                 <span>
-                  <small>Meilleure note du match</small>
+                  <small>{t("home.bestMatchGrade")}</small>
                   <strong>{bestPlayer.name}</strong>
                   <span>{bestPlayer.team}</span>
                 </span>
@@ -892,7 +951,7 @@ export function MatchOfTheWeek({
               </button>
             )}
             <Link className="button button-primary" href={matchHref(f, match)}>
-              Analyse complète du match <Icon name="arrow" />
+              {t("home.fullMatchAnalysis")} <Icon name="arrow" />
             </Link>
           </div>
         </div>
@@ -903,6 +962,7 @@ export function MatchOfTheWeek({
 
 export function NumberOfTheWeek({ win, competition, period }) {
   const f = useFootball();
+  const { t } = useI18n();
   if (!win) return null;
   const m = win.match;
   return (
@@ -910,15 +970,18 @@ export function NumberOfTheWeek({ win, competition, period }) {
       <span className="home-number-value">{win.margin}</span>
       <span>
         <Kicker>
-          Le chiffre de la semaine{period?.current === false && " · archives"}
+          {t("home.numberKicker")}
+          {period?.current === false && t("common.archivesSuffix")}
         </Kicker>
         <span className="home-number-copy">
-          buts d’écart :{" "}
+          {t("home.numberGoalMargin")}{" "}
           <b>
             {m.home.name} {m.home.score}–{m.away.score} {m.away.name}
           </b>
-          {competition?.name ? ` en ${competition.name}` : ""}. Le plus large
-          score de la semaine.
+          {competition?.name
+            ? ` ${t("home.numberInCompetition", { competition: competition.name })}`
+            : ""}
+          . {t("home.numberLargestWin")}
         </span>
       </span>
     </Link>

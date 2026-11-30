@@ -8,6 +8,7 @@
 //     <html lang> updated, vega.lang cookie persisted across reload, Russian Cyrillic rendered with self-hosted font,
 //     zero horizontal overflow at desktop 1365x900.
 //  E5 Mobile 393x852: 44px touch targets for footer trigger & options, localized tabbar + footer on pt & ru, zero overflow.
+//  E6 Home body localization: desktop EN + switch to RU and mobile 393px RU render translated home cards with zero French leakage and zero overflow.
 //  X1 Zero uncaught page errors and zero unexpected console errors.
 //
 // Run against a local production build (`next start`):
@@ -85,7 +86,7 @@ try {
     });
     const page = await context.newPage();
     await attachErrorTracking(page, "E1-AR");
-    await page.goto(`${base}/`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${base}/`, { waitUntil: "load" });
     await page.waitForSelector('[data-language-picker="footer"]', { timeout: 15000 });
     await dismissConsentIfShown(page);
     const state = await readShellState(page);
@@ -111,7 +112,7 @@ try {
     await context.addCookies([{ name: "vega.lang", value: "fr", domain: baseUrl.hostname, path: "/" }]);
     const page = await context.newPage();
     await attachErrorTracking(page, "E2-FR-in-RU");
-    await page.goto(`${base}/`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${base}/`, { waitUntil: "load" });
     await page.waitForSelector('[data-language-picker="footer"]', { timeout: 15000 });
     await dismissConsentIfShown(page);
     const state = await readShellState(page);
@@ -140,7 +141,7 @@ try {
     });
     const page = await context.newPage();
     await attachErrorTracking(page, "E2b-storage-fallback");
-    await page.goto(`${base}/`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${base}/`, { waitUntil: "load" });
     await page.waitForSelector('[data-language-picker="footer"]', { timeout: 15000 });
     await page.waitForFunction(() => document.documentElement.lang === "fr", null, { timeout: 10000 });
     await page.waitForFunction(
@@ -168,7 +169,7 @@ try {
     });
     const page = await context.newPage();
     await attachErrorTracking(page, "E3-JP");
-    await page.goto(`${base}/`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${base}/`, { waitUntil: "load" });
     await page.waitForSelector('[data-language-picker="footer"]', { timeout: 15000 });
     await dismissConsentIfShown(page);
     const state = await readShellState(page);
@@ -193,7 +194,7 @@ try {
     page.on("response", (res) => {
       if (res.url().includes("/fonts/")) fontResponses.push({ url: res.url(), status: res.status() });
     });
-    await page.goto(`${base}/`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${base}/`, { waitUntil: "load" });
     await page.waitForSelector('[data-language-picker="footer"]', { timeout: 15000 });
     await dismissConsentIfShown(page);
 
@@ -241,7 +242,7 @@ try {
     await page.keyboard.press("Escape");
 
     // Reload and verify Russian persists + Cyrillic self-hosted font loaded
-    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.reload({ waitUntil: "load" });
     await page.waitForSelector('[data-language-picker="footer"]', { timeout: 15000 });
     await page.evaluate(() => document.fonts.ready);
     const reloaded = await readShellState(page);
@@ -265,7 +266,7 @@ try {
     const context = await browser.newContext({ viewport: mobile });
     const page = await context.newPage();
     await attachErrorTracking(page, "E5-mobile");
-    await page.goto(`${base}/`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${base}/`, { waitUntil: "load" });
     await page.waitForSelector('[data-language-picker="footer"]', { timeout: 15000 });
     await dismissConsentIfShown(page);
 
@@ -318,6 +319,149 @@ try {
         popoverInBounds,
     );
     await context.close();
+  }
+
+  // E6: Home page body localization (EN + RU desktop, RU mobile 393px) with zero French leakage
+  {
+    const FR_LEAK_MARKERS = [
+      "Le choc de la semaine",
+      "Joueur de la semaine",
+      "Ils ont aussi brillé",
+      "Le classement n’est pas encore publié",
+      "Course au titre",
+      "Dernière semaine jouée",
+      "Analyse complète du match",
+    ];
+    const EN_MARKERS = [
+      "Top 7 Europe + UEFA",
+      "Match of the week",
+      "Player of the week",
+      "Title race",
+      "Also shone",
+      "The ranking is not published yet",
+      "Latest matchweek",
+      "This week",
+      "In front of goal",
+      "Season top scorers",
+      "Full match analysis",
+    ];
+    const RU_MARKERS = [
+      "Топ-7 Европы + УЕФА",
+      "Матч недели",
+      "Игрок недели",
+      "Борьба за титул",
+      "Также отличились",
+      "Рейтинг ещё не опубликован",
+      "Последняя игровая неделя",
+      "Текущая неделя",
+      "Реализация",
+      "Бомбардиры сезона",
+      "Полный разбор матча",
+    ];
+    const inspectHomeBody = async (page, expectedMarkers) =>
+      page.evaluate(
+        ({ frMarkers, targetMarkers }) => {
+          const body = document.querySelector("main")?.innerText || document.body.innerText || "";
+          const leakedFr = frMarkers.filter((m) => body.includes(m));
+          const matched = targetMarkers.filter((m) => body.includes(m));
+          const overflow = document.documentElement.scrollWidth > window.innerWidth;
+          return {
+            lang: document.documentElement.lang,
+            title: document.title,
+            leakedFr,
+            matched,
+            overflow,
+            scrollWidth: document.documentElement.scrollWidth,
+            innerWidth: window.innerWidth,
+            hasBento: Boolean(document.querySelector(".home-bento")),
+          };
+        },
+        { frMarkers: FR_LEAK_MARKERS, targetMarkers: expectedMarkers },
+      );
+
+    // Desktop EN -> switch to RU
+    const context = await browser.newContext({
+      viewport: desktop,
+      extraHTTPHeaders: { "x-vercel-ip-country": "US" },
+    });
+    const page = await context.newPage();
+    await attachErrorTracking(page, "E6-home-body-desktop");
+    await page.goto(`${base}/`, { waitUntil: "load" });
+    await page.waitForSelector(".home-settings", { timeout: 20000 });
+    await page.waitForSelector(".home-bento, .empty", { timeout: 20000 });
+    await dismissConsentIfShown(page);
+
+    const enBody = await inspectHomeBody(page, EN_MARKERS);
+
+    const trigger = page.locator('[data-language-picker="footer"]');
+    await trigger.scrollIntoViewIfNeeded();
+    await trigger.click();
+    await page.locator('[data-lang-option="ru"]').click();
+    await page.waitForFunction(() => document.documentElement.lang === "ru", null, { timeout: 10000 });
+    await page.waitForFunction(
+      () => (document.querySelector("main")?.innerText || "").includes("Топ-7 Европы + УЕФА"),
+      null,
+      { timeout: 10000 },
+    );
+    await page.evaluate(() => document.fonts.ready);
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.waitForTimeout(150);
+
+    const ruBody = await inspectHomeBody(page, RU_MARKERS);
+    await page.screenshot({ path: path.join(out, "e6-ru-home-desktop.png") });
+    await context.close();
+
+    // Mobile 393px RU cookie
+    const baseUrl = new URL(base);
+    const mobileCtx = await browser.newContext({ viewport: mobile });
+    await mobileCtx.addCookies([{ name: "vega.lang", value: "ru", domain: baseUrl.hostname, path: "/" }]);
+    const mobilePage = await mobileCtx.newPage();
+    await attachErrorTracking(mobilePage, "E6-home-body-mobile");
+    await mobilePage.goto(`${base}/`, { waitUntil: "load" });
+    await mobilePage.waitForSelector(".home-settings", { timeout: 20000 });
+    await mobilePage.waitForSelector(".home-bento, .empty", { timeout: 20000 });
+    await dismissConsentIfShown(mobilePage);
+    await mobilePage.evaluate(() => document.fonts.ready);
+    await mobilePage.evaluate(() => window.scrollTo(0, 0));
+    await mobilePage.waitForTimeout(150);
+
+    const ruMobileBody = await inspectHomeBody(mobilePage, RU_MARKERS);
+    await mobilePage.screenshot({ path: path.join(out, "e6-ru-home-mobile-393.png") });
+    await mobileCtx.close();
+
+    check(
+      "E6-home-body-localized",
+      {
+        enLang: "en",
+        enMinMarkers: 3,
+        enLeakedFr: 0,
+        ruLang: "ru",
+        ruMinMarkers: 3,
+        ruLeakedFr: 0,
+        ruOverflow: false,
+        ruMobileLang: "ru",
+        ruMobileMinMarkers: 3,
+        ruMobileLeakedFr: 0,
+        ruMobileOverflow: false,
+      },
+      {
+        en: { lang: enBody.lang, title: enBody.title, matched: enBody.matched, leakedFr: enBody.leakedFr, overflow: enBody.overflow },
+        ruDesktop: { lang: ruBody.lang, title: ruBody.title, matched: ruBody.matched, leakedFr: ruBody.leakedFr, overflow: ruBody.overflow },
+        ruMobile: { lang: ruMobileBody.lang, title: ruMobileBody.title, matched: ruMobileBody.matched, leakedFr: ruMobileBody.leakedFr, overflow: ruMobileBody.overflow },
+      },
+      enBody.lang === "en" &&
+        enBody.matched.length >= 3 &&
+        enBody.leakedFr.length === 0 &&
+        !enBody.overflow &&
+        ruBody.lang === "ru" &&
+        ruBody.matched.length >= 3 &&
+        ruBody.leakedFr.length === 0 &&
+        !ruBody.overflow &&
+        ruMobileBody.lang === "ru" &&
+        ruMobileBody.matched.length >= 3 &&
+        ruMobileBody.leakedFr.length === 0 &&
+        !ruMobileBody.overflow,
+    );
   }
 
   check(

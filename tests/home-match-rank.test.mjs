@@ -7,6 +7,7 @@ import fs from "node:fs/promises";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { defaultI18nStub } from "./support/render-component.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(path.join(root, "dashboard/package.json"));
@@ -39,7 +40,12 @@ async function compile(file, stubs) {
 const reads = [];
 let answer = () => ({ loading: true });
 const fixtures = await src("services/fixtures.js");
-const homeCommon = await compile("components/HomeCommon.jsx", { "../services/fixtures.js": fixtures });
+const i18nEngine = await src("i18n/engine.js");
+const homeCommon = await compile("components/HomeCommon.jsx", {
+  "../services/fixtures.js": fixtures,
+  "../i18n/engine.js": i18nEngine,
+  "../i18n/I18nProvider.jsx": defaultI18nStub,
+});
 const { MatchOfTheWeek } = await compile("components/HomeMatchday.jsx", {
   "next/link": { __esModule: true, default: ({ href, children, prefetch, ...props }) => h("a", { href, ...props }, children) },
   "./Icon.jsx": { __esModule: true, default: () => null },
@@ -62,6 +68,7 @@ const { MatchOfTheWeek } = await compile("components/HomeMatchday.jsx", {
   "../services/fixtures.js": fixtures,
   "../services/home-insights.js": await src("services/home-insights.js"),
   "./HomeCommon.jsx": homeCommon,
+  "../i18n/I18nProvider.jsx": defaultI18nStub,
 });
 
 const team = (id, name) => ({ id, name, imageUrl: null, score: 1, xg: 1.2, shots: 10, shotsOnTarget: 4, possession: 50 });

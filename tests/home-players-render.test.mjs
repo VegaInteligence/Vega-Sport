@@ -8,6 +8,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { defaultI18nStub } from "./support/render-component.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const requireLocal = createRequire(path.join(root, "dashboard/package.json"));
@@ -47,6 +48,8 @@ async function load() {
     "../services/player-leaderboard.js": { playerLeaderboardHref: () => "/joueurs" },
     "../services/home-insights.js": await src("services/home-insights.js"),
     "../services/grades.js": await src("services/grades.js"),
+    "../i18n/I18nProvider.jsx": defaultI18nStub,
+    "../i18n/engine.js": await src("i18n/engine.js"),
   };
   const filename = path.join(root, "dashboard/frontend/src/components/HomePlayers.jsx");
   const compiled = babel.transformSync(await fs.readFile(filename, "utf8"), {

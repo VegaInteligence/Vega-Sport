@@ -19,6 +19,8 @@ const FONTS = [
   ["inter-latin-700-normal", 700],
   ["inter-latin-ext-400-normal", 400],
   ["inter-latin-ext-700-normal", 700],
+  ["inter-cyrillic-400-normal", 400],
+  ["inter-cyrillic-700-normal", 700],
 ];
 
 let fonts;

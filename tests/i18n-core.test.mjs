@@ -19,6 +19,7 @@ import {
   formatLocaleDate,
   formatLocaleNumber,
   formatLocalePercent,
+  formatOrdinal,
 } from "../dashboard/frontend/src/i18n/engine.js";
 import {
   toContract,
@@ -28,6 +29,7 @@ import {
 import { mergeFirstSignIn, mergeThreeWay } from "../dashboard/frontend/src/services/account-merge.js";
 import { EMPTY_RESEARCH } from "../dashboard/frontend/src/services/research-storage.js";
 import { canonicalPositionCode } from "../dashboard/frontend/src/services/advanced-filters.js";
+import { weekPeriodLabel } from "../dashboard/frontend/src/services/home-insights.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -182,4 +184,36 @@ test("I18N-6: Lot 0 position codes stabilize line matching independently of disp
   assert.equal(canonicalPositionCode("M"), "M");
   assert.equal(canonicalPositionCode("Attaquant"), "A");
   assert.equal(canonicalPositionCode("A"), "A");
+});
+
+test("I18N-7: formatOrdinal handles all 8 languages and Satori OG/report routes load Cyrillic fonts", () => {
+  assert.equal(formatOrdinal(1, "fr"), "1er");
+  assert.equal(formatOrdinal(2, "fr"), "2e");
+  assert.equal(formatOrdinal(1, "en"), "1st");
+  assert.equal(formatOrdinal(2, "en"), "2nd");
+  assert.equal(formatOrdinal(3, "en"), "3rd");
+  assert.equal(formatOrdinal(11, "en"), "11th");
+  assert.equal(formatOrdinal(21, "en"), "21st");
+  assert.equal(formatOrdinal(4, "es"), "4º");
+  assert.equal(formatOrdinal(4, "de"), "4.");
+  assert.equal(formatOrdinal(4, "it"), "4º");
+  assert.equal(formatOrdinal(4, "nl"), "4e");
+  assert.equal(formatOrdinal(4, "pt"), "4º");
+  assert.equal(formatOrdinal(4, "ru"), "4-е");
+  for (const lang of SUPPORTED_LANGUAGES) {
+    const label = weekPeriodLabel({ start: "2026-11-23", end: "2026-11-29" }, lang);
+    assert.ok(label.length > 0, `weekPeriodLabel(${lang}) must be non-empty`);
+    assert.ok(
+      !/[\u00a0\u2009\u202f]/.test(label),
+      `weekPeriodLabel(${lang}) must normalize ICU whitespace for SSR/client hydration parity: ${JSON.stringify(label)}`,
+    );
+  }
+  for (const rel of [
+    "dashboard/frontend/app/api/og/route.jsx",
+    "dashboard/frontend/app/api/rapport/image/route.jsx",
+  ]) {
+    const src = readFileSync(path.join(ROOT, rel), "utf8");
+    assert.match(src, /inter-cyrillic-400-normal/, `${rel} must load Cyrillic 400 WOFF`);
+    assert.match(src, /inter-cyrillic-700-normal/, `${rel} must load Cyrillic 700 WOFF`);
+  }
 });

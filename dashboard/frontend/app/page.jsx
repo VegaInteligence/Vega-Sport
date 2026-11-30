@@ -7,10 +7,29 @@ import {
   decodeHomeState,
 } from "../src/services/home-bootstrap-preferences.js";
 import { safeJsonLd, websiteJsonLd } from "../src/server/seo.js";
-export const metadata = {
-  title: "Vue d’ensemble — Vega Intelligence",
-  alternates: { canonical: "/" },
-};
+import { LANG_COOKIE, LANG_HEADER, resolveLanguage } from "../src/i18n/config.js";
+import { loadMessages, translate } from "../src/i18n/engine.js";
+
+export async function generateMetadata() {
+  try {
+    const [cookieStore, headerStore] = await Promise.all([cookies(), headers()]);
+    const lang = resolveLanguage({
+      cookieLanguage: cookieStore.get(LANG_COOKIE)?.value || headerStore.get(LANG_HEADER) || null,
+      ipCountry: headerStore.get("x-vercel-ip-country") || headerStore.get("cf-ipcountry") || null,
+      acceptLanguage: headerStore.get("accept-language") || "",
+    });
+    const messages = await loadMessages(lang);
+    return {
+      title: `${translate(messages, "nav.home")} — Vega Intelligence`,
+      alternates: { canonical: "/" },
+    };
+  } catch {
+    return {
+      title: "Vue d’ensemble — Vega Intelligence",
+      alternates: { canonical: "/" },
+    };
+  }
+}
 export default async function HomePage({ searchParams }) {
   const values = await searchParams;
   const params = new URLSearchParams(
