@@ -62,6 +62,19 @@ async function dismissConsentIfShown(page) {
   }
 }
 
+async function waitForShellReady(page) {
+  await page.waitForFunction(
+    () => {
+      if (document.querySelector("[data-page-loader]")) return false;
+      const pickers = document.querySelectorAll('[data-language-picker="footer"]');
+      const footers = document.querySelectorAll(".site-footer");
+      return pickers.length === 1 && footers.length === 1 && pickers[0].offsetParent !== null;
+    },
+    null,
+    { timeout: 20000 },
+  );
+}
+
 async function readShellState(page) {
   return page.evaluate(() => {
     const lang = document.documentElement.lang;
@@ -89,7 +102,7 @@ try {
     const page = await context.newPage();
     await attachErrorTracking(page, "E1-AR");
     await page.goto(`${base}/`, { waitUntil: "load" });
-    await page.waitForSelector('[data-language-picker="footer"]', { timeout: 15000 });
+    await waitForShellReady(page);
     await dismissConsentIfShown(page);
     const state = await readShellState(page);
     const ck = await cookieValue(context);
@@ -115,7 +128,7 @@ try {
     const page = await context.newPage();
     await attachErrorTracking(page, "E2-FR-in-RU");
     await page.goto(`${base}/`, { waitUntil: "load" });
-    await page.waitForSelector('[data-language-picker="footer"]', { timeout: 15000 });
+    await waitForShellReady(page);
     await dismissConsentIfShown(page);
     const state = await readShellState(page);
     const ck = await cookieValue(context);
@@ -144,7 +157,7 @@ try {
     const page = await context.newPage();
     await attachErrorTracking(page, "E2b-storage-fallback");
     await page.goto(`${base}/`, { waitUntil: "load" });
-    await page.waitForSelector('[data-language-picker="footer"]', { timeout: 15000 });
+    await waitForShellReady(page);
     await page.waitForFunction(() => document.documentElement.lang === "fr", null, { timeout: 10000 });
     await page.waitForFunction(
       (expectedHome) => document.querySelector(".main-nav")?.innerText.includes(expectedHome),
@@ -172,7 +185,7 @@ try {
     const page = await context.newPage();
     await attachErrorTracking(page, "E3-JP");
     await page.goto(`${base}/`, { waitUntil: "load" });
-    await page.waitForSelector('[data-language-picker="footer"]', { timeout: 15000 });
+    await waitForShellReady(page);
     await dismissConsentIfShown(page);
     const state = await readShellState(page);
     const ck = await cookieValue(context);
@@ -197,7 +210,7 @@ try {
       if (res.url().includes("/fonts/")) fontResponses.push({ url: res.url(), status: res.status() });
     });
     await page.goto(`${base}/`, { waitUntil: "load" });
-    await page.waitForSelector('[data-language-picker="footer"]', { timeout: 15000 });
+    await waitForShellReady(page);
     await dismissConsentIfShown(page);
 
     const trigger = page.locator('[data-language-picker="footer"]');
@@ -245,7 +258,7 @@ try {
 
     // Reload and verify Russian persists + Cyrillic self-hosted font loaded
     await page.reload({ waitUntil: "load" });
-    await page.waitForSelector('[data-language-picker="footer"]', { timeout: 15000 });
+    await waitForShellReady(page);
     await page.evaluate(() => document.fonts.ready);
     const reloaded = await readShellState(page);
     const fontCheck = await page.evaluate(() => {
@@ -269,7 +282,7 @@ try {
     const page = await context.newPage();
     await attachErrorTracking(page, "E5-mobile");
     await page.goto(`${base}/`, { waitUntil: "load" });
-    await page.waitForSelector('[data-language-picker="footer"]', { timeout: 15000 });
+    await waitForShellReady(page);
     await dismissConsentIfShown(page);
 
     const trigger = page.locator('[data-language-picker="footer"]');
@@ -733,9 +746,35 @@ try {
       }, expectedTitle);
     };
 
-    const privacyCheck = await inspectLegal("/confidentialite", "Конфиденциальность", "e8-ru-legal-privacy.png");
     const saleCheck = await inspectLegal("/conditions-generales-de-vente", "Условия продажи");
+    const privacyCheck = await inspectLegal("/confidentialite", "Конфиденциальность", "e8-ru-legal-privacy.png");
+    // Verify switching language in footer on a server-rendered legal page refreshes legal copy live (router.refresh)
+    const legalTrigger = page.locator('[data-language-picker="footer"]');
+    await legalTrigger.scrollIntoViewIfNeeded();
+    await legalTrigger.click();
+    await page.locator('[data-lang-option="en"]').click();
+    await page.waitForFunction(
+      () =>
+        (document.querySelector(".legal-title")?.textContent || "").includes("Privacy") &&
+        (document.querySelector("[data-legal-language-notice]")?.textContent || "").includes("English"),
+      null,
+      { timeout: 15000 },
+    );
+    const legalLiveSwitch = await page.evaluate(() => ({
+      lang: document.documentElement.lang,
+      h1: document.querySelector(".legal-title")?.textContent?.trim() || "",
+      factsTitle: document.querySelector("#legal-facts-title")?.textContent?.trim() || "",
+      tocTitle: document.querySelector(".legal-toc-title")?.textContent?.trim() || "",
+      notice: document.querySelector("[data-legal-language-notice]")?.textContent?.trim() || "",
+    }));
     await context.close();
+
+    const legalSwitchOk =
+      legalLiveSwitch.lang === "en" &&
+      legalLiveSwitch.h1.includes("Privacy") &&
+      legalLiveSwitch.factsTitle === "In brief" &&
+      legalLiveSwitch.tocTitle === "Contents" &&
+      legalLiveSwitch.notice.includes("English");
 
     const ok =
       playersCheck.lang === "ru" &&
@@ -755,6 +794,7 @@ try {
       privacyCheck.tocOk &&
       privacyCheck.noticeOk &&
       !privacyCheck.overflow &&
+      legalSwitchOk &&
       saleCheck.lang === "ru" &&
       saleCheck.titleOk &&
       saleCheck.factsOk &&
@@ -769,9 +809,10 @@ try {
         glossaryJson200AndCyrillic: true,
         calendarCountriesAndSearchRu: true,
         legalChromeFactsTocNoticeRu: true,
+        legalLiveSwitchRuToEn: true,
         zeroOverflow: true,
       },
-      { playersCheck, glossaryStatuses, glossaryCheck, calendarCheck, privacyCheck, saleCheck },
+      { playersCheck, glossaryStatuses, glossaryCheck, calendarCheck, privacyCheck, legalLiveSwitch, saleCheck },
       ok,
     );
   }

@@ -81,7 +81,7 @@ export default function LegalPage({ page: source, lang = DEFAULT_LANGUAGE }) {
     missingLegalFields().length > 0 ||
     (source.saleFields && missingSaleFields().length > 0);
   return (
-    <LegalShell path={page.path}>
+    <LegalShell path={page.path} lang={lang}>
       <article className="legal">
         <header className="legal-hero">
           <AccountArt className="legal-art" />

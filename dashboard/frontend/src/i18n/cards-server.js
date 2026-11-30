@@ -38,9 +38,9 @@ const CARDS = Object.freeze({
     vegaAnalysis: "Analyse Vega",
     dataAsOf: "{n}/6 · données au {date}",
     reportTitles: {
-      player: ["L’identité", "La saison", "Le profil", "La forme", "La trajectoire", "Les matchs clés"],
-      club: ["Le club", "Le style", "Le parcours", "Les hommes clés", "La fin de saison", "Les prochains matchs"],
-      match: ["L’affiche", "Le match en chiffres", "Le fil du match", "Les meilleurs joueurs", "Les occasions", "Homme du match"],
+      player: ["Le joueur", "La saison en chiffres", "Profil par phase de jeu", "Match par match", "Valeur marchande", "Ses meilleurs matchs"],
+      club: ["Le club", "La forme", "xG pour et contre", "Les meilleurs joueurs", "La fin de saison", "À venir"],
+      match: ["Le match", "Les statistiques", "Probabilité de victoire", "Les meilleures notes", "Avant le match", "Le joueur du match"],
     },
     bestMatchGrade: "La meilleure note Vega du match",
     noMatchGrades: "Pas de notes pour ce match.",
@@ -79,9 +79,9 @@ const CARDS = Object.freeze({
     vegaAnalysis: "Vega Analysis",
     dataAsOf: "{n}/6 · data as of {date}",
     reportTitles: {
-      player: ["Identity", "The season", "Profile", "Form", "Trajectory", "Key matches"],
-      club: ["The club", "Playing style", "Season path", "Key players", "Season projection", "Upcoming matches"],
-      match: ["Matchup", "Match in numbers", "Match flow", "Top performers", "Chances", "Player of the match"],
+      player: ["The player", "Season in numbers", "Profile by phase of play", "Match by match", "Market value", "Best matches"],
+      club: ["The club", "Form", "xG for and against", "Top players", "End of season", "Upcoming"],
+      match: ["The match", "Statistics", "Win probability", "Top grades", "Pre-match", "Player of the match"],
     },
     bestMatchGrade: "Highest Vega grade of the match",
     noMatchGrades: "No grades available for this match.",
@@ -120,9 +120,9 @@ const CARDS = Object.freeze({
     vegaAnalysis: "Análisis Vega",
     dataAsOf: "{n}/6 · datos al {date}",
     reportTitles: {
-      player: ["Identidad", "La temporada", "El perfil", "La forma", "La trayectoria", "Partidos clave"],
-      club: ["El club", "El estilo", "El recorrido", "Jugadores clave", "Final de temporada", "Próximos partidos"],
-      match: ["El duelo", "El partido en cifras", "Desarrollo del partido", "Mejores jugadores", "Las ocasiones", "Jugador del partido"],
+      player: ["El jugador", "La temporada en cifras", "Perfil por fase de juego", "Partido a partido", "Valor de mercado", "Sus mejores partidos"],
+      club: ["El club", "La forma", "xG a favor y en contra", "Los mejores jugadores", "Final de temporada", "Próximos partidos"],
+      match: ["El partido", "Estadísticas", "Probabilidad de victoria", "Las mejores notas", "Antes del partido", "Jugador del partido"],
     },
     bestMatchGrade: "Mejor nota Vega del partido",
     noMatchGrades: "No hay notas para este partido.",
@@ -161,9 +161,9 @@ const CARDS = Object.freeze({
     vegaAnalysis: "Vega-Analyse",
     dataAsOf: "{n}/6 · Stand {date}",
     reportTitles: {
-      player: ["Profil", "Die Saison", "Spielertyp", "Die Form", "Entwicklung", "Schlüsselspiele"],
-      club: ["Der Klub", "Spielstil", "Saisonverlauf", "Schlüsselspieler", "Saisonendspurt", "Nächste Spiele"],
-      match: ["Die Partie", "Spiel in Zahlen", "Spielverlauf", "Beste Spieler", "Die Chancen", "Spieler des Spiels"],
+      player: ["Der Spieler", "Die Saison in Zahlen", "Profil nach Spielphase", "Spiel für Spiel", "Marktwert", "Beste Spiele"],
+      club: ["Der Klub", "Die Form", "xG für und gegen", "Die besten Spieler", "Saisonendspurt", "Anstehend"],
+      match: ["Das Spiel", "Statistiken", "Siegwahrscheinlichkeit", "Die besten Noten", "Vor dem Spiel", "Spieler des Spiels"],
     },
     bestMatchGrade: "Beste Vega-Note des Spiels",
     noMatchGrades: "Keine Noten für dieses Spiel.",
@@ -202,9 +202,9 @@ const CARDS = Object.freeze({
     vegaAnalysis: "Analisi Vega",
     dataAsOf: "{n}/6 · dati al {date}",
     reportTitles: {
-      player: ["Identità", "La stagione", "Il profilo", "La forma", "La traiettoria", "Partite chiave"],
-      club: ["Il club", "Lo stile", "Il percorso", "Giocatori chiave", "Finale di stagione", "Prossime partite"],
-      match: ["La sfida", "La gara in cifre", "L’andamento", "Migliori in campo", "Le occasioni", "Migliore in campo"],
+      player: ["Il giocatore", "La stagione in cifre", "Profilo per fase di gioco", "Partita per partita", "Valore di mercato", "Le migliori partite"],
+      club: ["Il club", "La forma", "xG a favore e contro", "I migliori giocatori", "Finale di stagione", "In programma"],
+      match: ["La partita", "Statistiche", "Probabilità di vittoria", "I voti migliori", "Prima della partita", "Migliore in campo"],
     },
     bestMatchGrade: "Miglior voto Vega della partita",
     noMatchGrades: "Nessun voto per questa partita.",
@@ -243,9 +243,9 @@ const CARDS = Object.freeze({
     vegaAnalysis: "Vega-analyse",
     dataAsOf: "{n}/6 · gegevens op {date}",
     reportTitles: {
-      player: ["Profiel", "Het seizoen", "Speelstijl", "De vorm", "Ontwikkeling", "Sleutelwedstrijden"],
-      club: ["De club", "De stijl", "Het verloop", "Sleutelspelers", "Seizoensslot", "Komende duels"],
-      match: ["Het affiche", "Cijfers van het duel", "Wedstrijdverloop", "Beste spelers", "De kansen", "Speler van de wedstrijd"],
+      player: ["De speler", "Het seizoen in cijfers", "Profiel per spelfase", "Wedstrijd per wedstrijd", "Marktwaarde", "Beste wedstrijden"],
+      club: ["De club", "De vorm", "xG voor en tegen", "De beste spelers", "Seizoensslot", "Komend"],
+      match: ["De wedstrijd", "Statistieken", "Winstkans", "Hoogste cijfers", "Voor de wedstrijd", "Speler van de wedstrijd"],
     },
     bestMatchGrade: "Hoogste Vega-cijfer van de wedstrijd",
     noMatchGrades: "Geen cijfers voor deze wedstrijd.",
@@ -284,9 +284,9 @@ const CARDS = Object.freeze({
     vegaAnalysis: "Análise Vega",
     dataAsOf: "{n}/6 · dados em {date}",
     reportTitles: {
-      player: ["Identidade", "A temporada", "O perfil", "A fase", "A trajetória", "Jogos-chave"],
-      club: ["O clube", "O estilo", "A campanha", "Jogadores-chave", "Reta final", "Próximos jogos"],
-      match: ["O confronto", "O jogo em números", "O roteiro do jogo", "Destaques", "As chances", "Melhor em campo"],
+      player: ["O jogador", "A temporada em números", "Perfil por fase de jogo", "Jogo a jogo", "Valor de mercado", "Melhores jogos"],
+      club: ["O clube", "A fase", "xG a favor e contra", "Melhores jogadores", "Reta final", "Próximos jogos"],
+      match: ["O jogo", "Estatísticas", "Probabilidade de vitória", "Maiores notas", "Pré-jogo", "Melhor em campo"],
     },
     bestMatchGrade: "Maior nota Vega do jogo",
     noMatchGrades: "Sem notas para este jogo.",
@@ -325,9 +325,9 @@ const CARDS = Object.freeze({
     vegaAnalysis: "Анализ Vega",
     dataAsOf: "{n}/6 · данные на {date}",
     reportTitles: {
-      player: ["Профиль", "Сезон", "Игровой профиль", "Форма", "Траектория", "Ключевые матчи"],
-      club: ["Клуб", "Стиль игры", "Ход сезона", "Лидеры", "Концовка сезона", "Ближайшие матчи"],
-      match: ["Афиша", "Матч в цифрах", "Ход матча", "Лучшие игроки", "Моменты", "Игрок матча"],
+      player: ["Игрок", "Сезон в цифрах", "Профиль по фазам игры", "Матч за матчем", "Рыночная стоимость", "Лучшие матчи"],
+      club: ["Клуб", "Форма", "xG за и против", "Лучшие игроки", "Концовка сезона", "Ближайшие матчи"],
+      match: ["Матч", "Статистика", "Вероятность победы", "Лучшие оценки", "До матча", "Игрок матча"],
     },
     bestMatchGrade: "Лучшая оценка Vega в матче",
     noMatchGrades: "Нет оценок для этого матча.",
@@ -378,4 +378,24 @@ export function requestCardLanguage(request) {
     if (fromCookie) return fromCookie;
   } catch {}
   return DEFAULT_LANGUAGE;
+}
+
+/**
+ * Shared CDN caching is safe ONLY when a valid explicit `?lang=` query parameter makes the
+ * response independent of cookies. Otherwise the response can depend on `vega.lang`, so it
+ * must stay private and vary on Cookie to prevent cross-language cache reuse.
+ */
+export function cardCacheHeaders(request) {
+  try {
+    const fromQuery = normalizeLanguage(new URL(request.url).searchParams.get("lang"));
+    if (fromQuery) {
+      return {
+        "Cache-Control": "public, s-maxage=3600, stale-while-revalidate=86400",
+      };
+    }
+  } catch {}
+  return {
+    "Cache-Control": "private, max-age=300",
+    Vary: "Cookie",
+  };
 }

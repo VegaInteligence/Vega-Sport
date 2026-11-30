@@ -37,26 +37,32 @@ export async function loadGlossary(lang) {
 
 export function useGlossary(lang) {
   const code = normalizeLanguage(lang) || DEFAULT_LANGUAGE;
-  const [data, setData] = useState(() => getCachedGlossary(code));
+  const [entry, setEntry] = useState(() => ({
+    lang: code,
+    data: getCachedGlossary(code),
+  }));
 
   useEffect(() => {
     if (code === DEFAULT_LANGUAGE) {
-      setData(null);
+      setEntry({ lang: code, data: null });
       return undefined;
     }
     const existing = getCachedGlossary(code);
     if (existing) {
-      setData(existing);
+      setEntry({ lang: code, data: existing });
       return undefined;
     }
+    // Clear any prior language's dictionary immediately so slow or failed loads
+    // fall back cleanly to default copy instead of displaying a stale language.
+    setEntry({ lang: code, data: null });
     let alive = true;
     loadGlossary(code).then((loaded) => {
-      if (alive && loaded) setData(loaded);
+      if (alive) setEntry({ lang: code, data: loaded });
     });
     return () => {
       alive = false;
     };
   }, [code]);
 
-  return code === DEFAULT_LANGUAGE ? null : data;
+  return code === DEFAULT_LANGUAGE || entry.lang !== code ? null : entry.data;
 }
