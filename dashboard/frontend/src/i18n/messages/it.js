@@ -119,6 +119,7 @@ export default Object.freeze({
   "common.match_other": "{count} partite",
   "common.against": "contro {opponent}",
   "common.vegaGrade": "Voto Vega",
+  "common.skipToContent": "Vai al contenuto",
   "common.matchday": "Giornata {day}",
   "common.matchdayShort": "G{day}",
   "common.pts": "pt",

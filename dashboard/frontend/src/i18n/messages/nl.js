@@ -119,6 +119,7 @@ export default Object.freeze({
   "common.match_other": "{count} wedstrijden",
   "common.against": "tegen {opponent}",
   "common.vegaGrade": "Vega-cijfer",
+  "common.skipToContent": "Ga naar inhoud",
   "common.matchday": "Speelronde {day}",
   "common.matchdayShort": "SR {day}",
   "common.pts": "ptn",

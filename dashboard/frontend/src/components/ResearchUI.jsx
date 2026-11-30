@@ -218,7 +218,7 @@ export function MetricPicker({
       ? [
           ["matches", { label: t("ranking.matches") }],
           ["minutes", { label: t("research.avgMinutes") }],
-          ["grade", { label: t("home.colVegaGrade") }],
+          ["grade", { label: t("common.vegaGrade") }],
         ]
       : []),
     ...Object.entries(SCOUT_METRICS).map(([key, def]) => [

@@ -358,7 +358,7 @@ function clubCard(r, n, images, lang = "fr") {
             <Img src={p.imageUrl} images={images} size={96} name={p.name} />
             <div style={{ display: "flex", flexDirection: "column", flexGrow: 1, marginLeft: 26 }}>
               <div style={{ display: "flex", fontSize: 34, fontWeight: 700 }}>{p.name}</div>
-              <div style={{ display: "flex", fontSize: 24, color: MUTED, marginTop: 4 }}>{`${cardFormat(copy.matchesLong, { count: p.matches })} · ${num(p.minutes)} min · ${p.goals} · ${p.assists}`}</div>
+              <div style={{ display: "flex", fontSize: 24, color: MUTED, marginTop: 4 }}>{`${cardFormat(copy.matchesLong, { count: p.matches })} · ${num(p.minutes)} min · ${p.goals} ${copy.goals.toLowerCase()} · ${p.assists} ${copy.assists.toLowerCase()}`}</div>
             </div>
             <Pill value={p.grade} lang={lang} />
           </div>
@@ -511,7 +511,7 @@ function matchCard(r, n, images, lang = "fr") {
                 <Img src={p.imageUrl} images={images} size={72} name={p.name} />
                 <div style={{ display: "flex", flexDirection: "column", flexGrow: 1, marginLeft: 20 }}>
                   <div style={{ display: "flex", fontSize: 30, fontWeight: 700 }}>{p.name}</div>
-                  <div style={{ display: "flex", fontSize: 22, color: MUTED }}>{`${p.position || ""} · ${p.minutes} min${p.goals ? ` · ${p.goals}` : ""}${p.assists ? ` · ${p.assists}` : ""}`}</div>
+                  <div style={{ display: "flex", fontSize: 22, color: MUTED }}>{`${p.position || ""} · ${p.minutes} min${p.goals ? ` · ${p.goals} ${copy.goals.toLowerCase()}` : ""}${p.assists ? ` · ${p.assists} ${copy.assists.toLowerCase()}` : ""}`}</div>
                 </div>
                 <Pill value={p.grade} size={30} lang={lang} />
               </div>

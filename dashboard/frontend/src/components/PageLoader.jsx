@@ -55,7 +55,7 @@ export default function PageLoader({ overlay = false }) {
           </span>
         </button>
         <span role="status" className={styles.status}>
-          {t("common.loading")}
+          {t("ui.loading")}
         </span>
       </div>
     </div>

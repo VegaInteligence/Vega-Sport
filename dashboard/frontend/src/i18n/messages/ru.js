@@ -119,6 +119,7 @@ export default Object.freeze({
   "common.match_other": "{count} матчей",
   "common.against": "против {opponent}",
   "common.vegaGrade": "Оценка Vega",
+  "common.skipToContent": "Перейти к содержимому",
   "common.matchday": "Тур {day}",
   "common.matchdayShort": "Т{day}",
   "common.pts": "очк.",

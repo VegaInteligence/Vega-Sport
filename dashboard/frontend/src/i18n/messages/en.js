@@ -119,6 +119,7 @@ export default Object.freeze({
   "common.match_other": "{count} matches",
   "common.against": "vs {opponent}",
   "common.vegaGrade": "Vega Grade",
+  "common.skipToContent": "Skip to content",
   "common.matchday": "Matchday {day}",
   "common.matchdayShort": "MD{day}",
   "common.pts": "pts",
