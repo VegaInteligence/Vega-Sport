@@ -2153,9 +2153,9 @@ class PannaDataNativeE2ETest(unittest.TestCase):
             run_id = self.db.execute(
                 "INSERT INTO agg.power_runs(kind, season_id, method_version, status) VALUES ('elo', 2025, 'test-v1', 'published') RETURNING id"
             ).fetchone()[0]
-            # 1) Competitions: canonical LaLiga (PitchAPI) + duplicate LaLiga (Opta-only)
+            # 1) Competitions: canonical LaLiga (PitchAPI with kind=NULL as in prod!) + duplicate LaLiga (Opta-only kind='league')
             c_laliga_canon = self.db.execute(
-                "INSERT INTO core.competitions(name, country_code, kind, tier) VALUES ('LaLiga', 'ESP', 'league', 1) RETURNING id"
+                "INSERT INTO core.competitions(name, country_code, kind, tier) VALUES ('LaLiga', 'ESP', NULL, 1) RETURNING id"
             ).fetchone()[0]
             self.db.execute(
                 "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('competition','pitchapi','l_ll_canon',%s,true)",

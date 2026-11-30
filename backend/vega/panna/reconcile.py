@@ -724,14 +724,28 @@ def reconcile_teams(conn, fixtures: list[dict], country_cache: set[str], *, dry_
                  JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
                  JOIN core.competitions c ON c.id = cs.competition_id
                  WHERE m.season_id >= 2021 AND m.home_team_id IS NOT NULL
-                   AND (c.kind::text <> 'cup' AND coalesce(c.tier, 99) <= 3 OR c.country_code IS NULL)
+                   AND (
+                     (coalesce(c.kind::text, 'league') <> 'cup' AND coalesce(c.tier, 99) <= 3)
+                     OR c.country_code IS NULL
+                     OR EXISTS (
+                       SELECT 1 FROM core.provider_ids pc
+                       WHERE pc.entity_type = 'competition' AND pc.provider = 'pitchapi' AND pc.entity_id = c.id AND pc.is_current
+                     )
+                   )
                  UNION
                  SELECT coalesce(ta.merged_into, m.away_team_id) AS tid FROM core.matches m
                  LEFT JOIN core.teams ta ON ta.id = m.away_team_id
                  JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
                  JOIN core.competitions c ON c.id = cs.competition_id
                  WHERE m.season_id >= 2021 AND m.away_team_id IS NOT NULL
-                   AND (c.kind::text <> 'cup' AND coalesce(c.tier, 99) <= 3 OR c.country_code IS NULL)
+                   AND (
+                     (coalesce(c.kind::text, 'league') <> 'cup' AND coalesce(c.tier, 99) <= 3)
+                     OR c.country_code IS NULL
+                     OR EXISTS (
+                       SELECT 1 FROM core.provider_ids pc
+                       WHERE pc.entity_type = 'competition' AND pc.provider = 'pitchapi' AND pc.entity_id = c.id AND pc.is_current
+                     )
+                   )
                ) t"""
         )
     }
@@ -2853,7 +2867,11 @@ def repair_duplicate_entities(conn, *, calc_conn=None, dry_run: bool = False) ->
         for canon_cid, (cname, ccountry, ckind) in comp_meta_by_id.items():
             if canon_cid == dup_cid or canon_cid not in comp_pitch_keys or canon_cid in claimed_canon_comps:
                 continue
-            if dkind != ckind:
+            # PitchAPI competitions frequently have kind IS NULL (backend/vega/actions.py:21);
+            # only reject an explicit kind mismatch, or a league matching a cup-named competition.
+            if dkind and ckind and dkind != ckind:
+                continue
+            if dkind == "league" and ckind is None and _is_domestic_cup_comp(cname or ""):
                 continue
             if d_womens != bool(_WOMENS_COMP_RE.search(cname or "") or _WOMENS_NAME_RE.search(cname or "")):
                 continue
@@ -3135,13 +3153,27 @@ def repair_duplicate_entities(conn, *, calc_conn=None, dry_run: bool = False) ->
                  JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
                  JOIN core.competitions c ON c.id = cs.competition_id
                  WHERE m.season_id >= 2021 AND m.home_team_id IS NOT NULL
-                   AND (c.kind::text <> 'cup' AND coalesce(c.tier, 99) <= 3 OR c.country_code IS NULL)
+                   AND (
+                     (coalesce(c.kind::text, 'league') <> 'cup' AND coalesce(c.tier, 99) <= 3)
+                     OR c.country_code IS NULL
+                     OR EXISTS (
+                       SELECT 1 FROM core.provider_ids pc
+                       WHERE pc.entity_type = 'competition' AND pc.provider = 'pitchapi' AND pc.entity_id = c.id AND pc.is_current
+                     )
+                   )
                  UNION
                  SELECT m.away_team_id AS tid FROM core.matches m
                  JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
                  JOIN core.competitions c ON c.id = cs.competition_id
                  WHERE m.season_id >= 2021 AND m.away_team_id IS NOT NULL
-                   AND (c.kind::text <> 'cup' AND coalesce(c.tier, 99) <= 3 OR c.country_code IS NULL)
+                   AND (
+                     (coalesce(c.kind::text, 'league') <> 'cup' AND coalesce(c.tier, 99) <= 3)
+                     OR c.country_code IS NULL
+                     OR EXISTS (
+                       SELECT 1 FROM core.provider_ids pc
+                       WHERE pc.entity_type = 'competition' AND pc.provider = 'pitchapi' AND pc.entity_id = c.id AND pc.is_current
+                     )
+                   )
                ) t"""
         )
     }
@@ -3385,9 +3417,12 @@ def repair_duplicate_entities(conn, *, calc_conn=None, dry_run: bool = False) ->
                     cur.execute("SET LOCAL vega.allow_history_delete = 'on'")
 
                     if reclaim:
-                        # Isolate any genuine amateur Opta-only matches (>= 2021) on canon_tid onto a clean separate team row
+                        # Isolate any genuine amateur/women Opta-only matches (>= 2021) on canon_tid onto a clean separate team row
                         amateur_rows = cur.execute(
-                            """SELECT m.id, m.season_id FROM core.matches m
+                            """SELECT m.id, m.season_id, m.competition_season_id, c.name
+                               FROM core.matches m
+                               JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
+                               JOIN core.competitions c ON c.id = cs.competition_id
                                WHERE m.season_id >= 2021
                                  AND (m.home_team_id = %s OR m.away_team_id = %s)
                                  AND m.source = 'opta'
@@ -3399,19 +3434,42 @@ def repair_duplicate_entities(conn, *, calc_conn=None, dry_run: bool = False) ->
                         ).fetchall()
                         old_opta_key = team_opta_keys.get(canon_tid)
                         if amateur_rows and old_opta_key:
+                            am_comp_names = {r[3] or "" for r in amateur_rows}
+                            all_womens = bool(am_comp_names) and all(
+                                _WOMENS_COMP_RE.search(cn) or _WOMENS_NAME_RE.search(cn) for cn in am_comp_names
+                            )
+                            am_name = old_canon_name or f"Detached {old_opta_key}"
+                            if all_womens and not _WOMENS_NAME_RE.search(am_name):
+                                am_name = f"{am_name} Women"
                             amateur_tid = cur.execute(
                                 "INSERT INTO core.teams(name, country_code, is_national) VALUES (%s, %s, %s) RETURNING id",
-                                (old_canon_name or f"Detached {old_opta_key}", canon_info["country"], canon_info["is_national"]),
+                                (am_name, canon_info["country"], canon_info["is_national"]),
                             ).fetchone()[0]
                             cur.execute(
                                 "UPDATE core.provider_ids SET entity_id = %s, updated_at = now() WHERE entity_type = 'team' AND provider = 'opta' AND entity_id = %s AND is_current",
                                 (amateur_tid, canon_tid),
                             )
                             am_by_season: dict[int, list[int]] = defaultdict(list)
-                            for mid, sid in amateur_rows:
+                            am_editions: set[int] = set()
+                            for mid, sid, ed_id, _cname in amateur_rows:
                                 am_by_season[sid].append(mid)
                                 isolated_amateur_mids.append((sid, mid))
+                                if ed_id:
+                                    am_editions.add(ed_id)
                             _repoint_team_on_matches(cur, canon_tid, amateur_tid, am_by_season)
+                            for ed_id in sorted(am_editions):
+                                cur.execute(
+                                    "INSERT INTO core.team_seasons(team_id, competition_season_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                                    (amateur_tid, ed_id),
+                                )
+                                if not cur.execute(
+                                    "SELECT 1 FROM core.matches WHERE competition_season_id = %s AND %s IN (home_team_id, away_team_id) LIMIT 1",
+                                    (ed_id, canon_tid),
+                                ).fetchone():
+                                    cur.execute(
+                                        "DELETE FROM core.team_seasons WHERE team_id = %s AND competition_season_id = %s",
+                                        (canon_tid, ed_id),
+                                    )
                             summary["teams_amateur_isolated"] += 1
                         else:
                             cur.execute(
