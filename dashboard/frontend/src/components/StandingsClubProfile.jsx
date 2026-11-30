@@ -7,9 +7,9 @@ import BackLink from "./BackLink.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { cupWorkerSnapshot } from "../services/cup-worker-client.js";
 import { json, useResource } from "../services/resources.js";
-import { number } from "../services/format.js";
 import { AsyncState, Card, Empty, Media } from "./UI.jsx";
 import { Term } from "./Hint.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 export default function StandingsClubProfile({
   leagueId,
@@ -19,6 +19,7 @@ export default function StandingsClubProfile({
   cup,
 }) {
   const f = useFootball();
+  const { td, formatNumber } = useI18n();
   const result = useResource(
     `club-standing:${leagueId}:${season}:${cup}`,
     () => {
@@ -28,13 +29,13 @@ export default function StandingsClubProfile({
         : json(url);
     },
   );
-  const display = (value) => (value == null ? "—" : number(value));
+  const display = (value) => (value == null ? "—" : formatNumber(value));
   return (
     <>
       <BackLink
         className="inline-link competition-back"
         href={f.href("/competitions/", { id: leagueId })}
-        label="Retour à la compétition"
+        label={td("club.standings.back")}
       />
       <AsyncState resource={result}>
         {(standing) => {
@@ -53,7 +54,7 @@ export default function StandingsClubProfile({
                   <div>
                     <h2>{name}</h2>
                     <p>
-                      {[leagueName || "Compétition", season]
+                      {[leagueName || td("club.standings.compFallback"), season]
                         .filter(Boolean)
                         .join(" · ")}
                     </p>
@@ -62,44 +63,44 @@ export default function StandingsClubProfile({
               </div>
               <section className="club-section">
                 <div className="season-section-heading">
-                  <h3>Bilan au classement</h3>
+                  <h3>{td("club.standings.heading")}</h3>
                 </div>
                 {row ? (
                   <div
                     className="table-scroll"
                     role="region"
-                    aria-label="Bilan de l’équipe"
+                    aria-label={td("club.standings.regionAria")}
                     tabIndex={0}
                   >
                     <table className="data-table club-record-table">
                       <thead>
                         <tr>
                           <th>
-                            <Term>Position</Term>
+                            <Term label="Position">{td("club.standings.colPos")}</Term>
                           </th>
                           <th>
-                            <Term>Pts</Term>
+                            <Term label="Pts">{td("club.leagueTable.pts")}</Term>
                           </th>
                           <th>
-                            <Term>J</Term>
+                            <Term label="J">{td("club.standings.colPlayed")}</Term>
                           </th>
                           <th>
-                            <Term>V</Term>
+                            <Term label="V">{td("club.standings.colWon")}</Term>
                           </th>
                           <th>
-                            <Term>N</Term>
+                            <Term label="N">{td("club.standings.colDrawn")}</Term>
                           </th>
                           <th>
-                            <Term>D</Term>
+                            <Term label="D">{td("club.standings.colLost")}</Term>
                           </th>
                           <th>
-                            <Term>BP</Term>
+                            <Term label="BP">{td("club.standings.colGf")}</Term>
                           </th>
                           <th>
-                            <Term>BC</Term>
+                            <Term label="BC">{td("club.standings.colGa")}</Term>
                           </th>
                           <th>
-                            <Term>Diff.</Term>
+                            <Term label="Diff.">{td("club.leagueTable.diff")}</Term>
                           </th>
                         </tr>
                       </thead>
@@ -119,14 +120,9 @@ export default function StandingsClubProfile({
                     </table>
                   </div>
                 ) : (
-                  <Empty>
-                    Cette équipe ne figure plus dans le classement disponible.
-                  </Empty>
+                  <Empty>{td("club.standings.notInTable")}</Empty>
                 )}
-                <p className="club-note">
-                  Les statistiques détaillées de cette équipe ne sont pas
-                  disponibles pour cette saison.
-                </p>
+                <p className="club-note">{td("club.standings.noDetailedStats")}</p>
               </section>
             </Card>
           );

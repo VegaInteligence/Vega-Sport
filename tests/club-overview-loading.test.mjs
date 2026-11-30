@@ -5,6 +5,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { resolveI18nStub } from "./support/render-component.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url)),
   requireLocal = createRequire(path.join(root, "dashboard/package.json")),
@@ -60,8 +61,10 @@ test("club facts and ranking do not consume requests before their section approa
     filename,
   })(
     (name) => {
-      if (!(name in stubs)) throw Error("Unexpected import " + name);
-      return stubs[name];
+      if (name in stubs) return stubs[name];
+      const i18n = resolveI18nStub(name);
+      if (i18n) return i18n;
+      throw Error("Unexpected import " + name);
     },
     mod,
     mod.exports,
