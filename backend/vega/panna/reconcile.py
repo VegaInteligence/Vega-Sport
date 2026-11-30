@@ -1291,7 +1291,7 @@ def reconcile_players_from_bios(conn, bio_rows: list[dict], country_cache: set[s
     dob_index: dict[date, list[tuple[int, str]]] = defaultdict(list)
     vega_players: dict[int, tuple[str | None, date | None, str | None, int | None]] = {}
     for pid, pname, dob, country, height in conn.execute(
-        "SELECT id, name, birth_date, country_code, height_cm FROM core.players"
+        "SELECT id, name, birth_date, country_code, height_cm FROM core.players WHERE merged_into IS NULL"
     ):
         vega_players[pid] = (pname, dob, country, height)
         if pid not in used_vega_ids and pname and dob:
@@ -1384,7 +1384,7 @@ def reconcile_players_for_appearances(
         dob_index: dict[date, list[tuple[int, str]]] = defaultdict(list)
         vega_players: dict[int, tuple[str | None, date | None, str | None, int | None]] = {}
         for pid, pname, dob, country, height in conn.execute(
-            "SELECT id, name, birth_date, country_code, height_cm FROM core.players"
+            "SELECT id, name, birth_date, country_code, height_cm FROM core.players WHERE merged_into IS NULL"
         ):
             vega_players[pid] = (pname, dob, country, height)
             if pid not in used_vega_ids and pname and dob:
@@ -1587,7 +1587,7 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
         """WITH opta_only AS (
              SELECT pi.entity_id AS pid, p.name
              FROM core.provider_ids pi
-             JOIN core.players p ON p.id = pi.entity_id
+             JOIN core.players p ON p.id = pi.entity_id AND p.merged_into IS NULL
              WHERE pi.entity_type = 'player' AND pi.provider = 'opta' AND pi.is_current
                AND NOT EXISTS (
                  SELECT 1 FROM core.provider_ids pa
@@ -1597,7 +1597,7 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
            pitch_unlinked AS (
              SELECT pi.entity_id AS pid, p.name
              FROM core.provider_ids pi
-             JOIN core.players p ON p.id = pi.entity_id
+             JOIN core.players p ON p.id = pi.entity_id AND p.merged_into IS NULL
              WHERE pi.entity_type = 'player' AND pi.provider = 'pitchapi' AND pi.is_current
                AND NOT EXISTS (
                  SELECT 1 FROM core.provider_ids op
@@ -1629,7 +1629,7 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
         """WITH opta_only AS (
              SELECT pi.entity_id AS pid, p.name
              FROM core.provider_ids pi
-             JOIN core.players p ON p.id = pi.entity_id
+             JOIN core.players p ON p.id = pi.entity_id AND p.merged_into IS NULL
              WHERE pi.entity_type = 'player' AND pi.provider = 'opta' AND pi.is_current
                AND NOT EXISTS (
                  SELECT 1 FROM core.provider_ids pa
@@ -1639,7 +1639,7 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
            pitch_unlinked AS (
              SELECT pi.entity_id AS pid, p.name
              FROM core.provider_ids pi
-             JOIN core.players p ON p.id = pi.entity_id
+             JOIN core.players p ON p.id = pi.entity_id AND p.merged_into IS NULL
              WHERE pi.entity_type = 'player' AND pi.provider = 'pitchapi' AND pi.is_current
                AND NOT EXISTS (
                  SELECT 1 FROM core.provider_ids op
@@ -1691,7 +1691,7 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
     opta_dob: list[tuple[int, str, date]] = conn.execute(
         """SELECT pi.entity_id, p.name, p.birth_date
            FROM core.provider_ids pi
-           JOIN core.players p ON p.id = pi.entity_id
+           JOIN core.players p ON p.id = pi.entity_id AND p.merged_into IS NULL
            WHERE pi.entity_type = 'player' AND pi.provider = 'opta' AND pi.is_current
              AND p.birth_date IS NOT NULL AND p.name IS NOT NULL
              AND NOT EXISTS (
@@ -1703,7 +1703,7 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
     for pid, pname, dob in conn.execute(
         """SELECT pi.entity_id, p.name, p.birth_date
            FROM core.provider_ids pi
-           JOIN core.players p ON p.id = pi.entity_id
+           JOIN core.players p ON p.id = pi.entity_id AND p.merged_into IS NULL
            WHERE pi.entity_type = 'player' AND pi.provider = 'pitchapi' AND pi.is_current
              AND p.birth_date IS NOT NULL AND p.name IS NOT NULL
              AND NOT EXISTS (
@@ -1735,7 +1735,7 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
         """WITH opta_only AS (
              SELECT pi.entity_id AS pid, p.name, p.birth_date
              FROM core.provider_ids pi
-             JOIN core.players p ON p.id = pi.entity_id
+             JOIN core.players p ON p.id = pi.entity_id AND p.merged_into IS NULL
              WHERE pi.entity_type = 'player' AND pi.provider = 'opta' AND pi.is_current
                AND NOT EXISTS (
                  SELECT 1 FROM core.provider_ids pa
@@ -1745,7 +1745,7 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
            pitch_unlinked AS (
              SELECT pi.entity_id AS pid, p.name, p.birth_date
              FROM core.provider_ids pi
-             JOIN core.players p ON p.id = pi.entity_id
+             JOIN core.players p ON p.id = pi.entity_id AND p.merged_into IS NULL
              WHERE pi.entity_type = 'player' AND pi.provider = 'pitchapi' AND pi.is_current
                AND NOT EXISTS (
                  SELECT 1 FROM core.provider_ids op
@@ -1825,6 +1825,7 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
     all_fks = _load_player_fks(conn)
     agg_fks = [(s, t, c) for s, t, c in all_fks if s == "agg"]
     handled_core = {
+        ("core", "players", "merged_into"),
         ("core", "lineup_players", "player_id"),
         ("core", "player_match_stats", "player_id"),
         ("core", "player_match_advanced", "player_id"),
@@ -1839,7 +1840,7 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
     dup_ids_all = [dp for dp, _ in pairs]
     canon_ids_all = [cp for _, cp in pairs]
 
-    # Collect affected matches and editions BEFORE deleting duplicate rows
+    # Collect affected matches and editions BEFORE mutating duplicate rows
     touched_matches: list[tuple[int, int, int]] = []
     if dup_ids_all:
         touched_matches = conn.execute(
@@ -1853,33 +1854,7 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
     def _rlog(step: str, **kw):
         print(json.dumps({"event": "repair_progress", "step": step, **kw}, default=str), file=sys.stderr, flush=True)
 
-    # Step 3: Clean agg.* tables using calc_conn (vega_calc) or conn (superuser) FIRST so FK deletes succeed cleanly
-    agg_target = calc_conn or conn
-    can_del_agg = agg_target.execute(
-        "SELECT has_table_privilege(current_user, 'agg.player_match_grades', 'DELETE')"
-    ).fetchone()[0]
-    if dup_ids_all and can_del_agg:
-        t_s = time.monotonic()
-        with agg_target.transaction():
-            for schema, tbl, col in agg_fks:
-                res = agg_target.execute(
-                    sql.SQL("DELETE FROM {}.{} WHERE {} = ANY(%s)").format(
-                        sql.Identifier(schema), sql.Identifier(tbl), sql.Identifier(col)
-                    ),
-                    (dup_ids_all,),
-                )
-                summary["agg_rows_deleted"] += res.rowcount or 0
-            # Clear arrival grade watermarks for affected recent matches so worker re-grades canonical players cleanly
-            recent_mids = sorted({(s, m) for s, m, _ in touched_matches if s >= 2025})
-            if recent_mids:
-                agg_target.execute(
-                    """DELETE FROM agg.match_grade_arrivals
-                       WHERE (season_id, match_id) IN (SELECT * FROM unnest(%s::smallint[], %s::integer[]))""",
-                    ([x[0] for x in recent_mids], [x[1] for x in recent_mids]),
-                )
-        _rlog("step3_agg_done", deleted=summary["agg_rows_deleted"], seconds=round(time.monotonic() - t_s, 1))
-
-    # Step 4: Single-pass per season partition on core.match_actions (119M rows) with ALL pairs loaded + ANALYZE (46x faster)
+    # Step 3: Single-pass per season partition on core.match_actions (119M rows) using partial index (player_id IS NOT NULL)
     seasons_2021 = [r[0] for r in conn.execute("SELECT id FROM core.seasons WHERE id >= 2021 ORDER BY id").fetchall()]
     if pairs:
         for sid in seasons_2021:
@@ -1896,14 +1871,14 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
                         """UPDATE core.match_actions a
                            SET player_id = m.canon_pid
                            FROM pg_temp._panna_ma_map m
-                           WHERE a.season_id = %s AND a.player_id = m.dup_pid""",
+                           WHERE a.season_id = %s AND a.player_id IS NOT NULL AND a.player_id = m.dup_pid""",
                         (sid,),
                     )
                     n_upd = cur.rowcount or 0
                     summary["match_actions_repointed"] += n_upd
             _rlog("step4_match_actions_season", season_id=sid, repointed=n_upd, seconds=round(time.monotonic() - t_s, 1))
 
-    # Step 5: Repoint all remaining core.* tables, provider_ids, entity_names, and delete duplicate core.players
+    # Step 4: Repoint all remaining core.* tables, provider_ids, entity_names, and mark duplicate core.players merged_into
     if pairs:
         t_s = time.monotonic()
         with conn.transaction():
@@ -1916,6 +1891,7 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
                 cur.execute("ANALYZE pg_temp._panna_merge_map")
 
                 # 5a. core.provider_ids: avoid UNIQUE(entity_type, entity_id, provider) collisions then rebind
+                t_sub = time.monotonic()
                 cur.execute(
                     """DELETE FROM core.provider_ids d
                        USING pg_temp._panna_merge_map m
@@ -1931,8 +1907,10 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
                        FROM pg_temp._panna_merge_map m
                        WHERE p.entity_type = 'player' AND p.entity_id = m.dup_pid"""
                 )
+                _rlog("step5a_provider_ids", rebound=cur.rowcount or 0, seconds=round(time.monotonic() - t_sub, 1))
 
                 # 5b. core.entity_names: keep distinct duplicate spellings as aliases on canon_pid
+                t_sub = time.monotonic()
                 cur.execute(
                     """INSERT INTO core.entity_names(entity_type, entity_id, name, normalized, kind, source)
                        SELECT 'player'::core.entity_type, m.canon_pid, dp.name, lower(dp.name), 'source_spelling', 'opta'
@@ -1947,8 +1925,10 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
                        USING pg_temp._panna_merge_map m
                        WHERE e.entity_type = 'player' AND e.entity_id = m.dup_pid"""
                 )
+                _rlog("step5b_entity_names", seconds=round(time.monotonic() - t_sub, 1))
 
                 # 5c. PitchAPI-calibrated per-match tables: preserve canon_pid row on shared matches, move Opta-only matches
+                t_sub = time.monotonic()
                 for tbl in ("lineup_players", "player_match_stats", "player_match_advanced"):
                     cur.execute(
                         sql.SQL(
@@ -1969,8 +1949,10 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
                                WHERE d.player_id = m.dup_pid"""
                         ).format(t=sql.Identifier(tbl))
                     )
+                _rlog("step5c_pitch_tables", seconds=round(time.monotonic() - t_sub, 1))
 
                 # 5d. Opta/FBref/Understat per-match tables: keep Opta/FBref/Understat data on canon_pid
+                t_sub = time.monotonic()
                 for tbl in (
                     "opta_player_match_extra",
                     "opta_player_xmetrics",
@@ -1998,8 +1980,10 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
                                WHERE d.season_id >= 2021 AND d.player_id = m.dup_pid"""
                         ).format(t=sql.Identifier(tbl))
                     )
+                _rlog("step5d_opta_tables", seconds=round(time.monotonic() - t_sub, 1))
 
                 # 5e. Events & shots tables (single pass each)
+                t_sub = time.monotonic()
                 for tbl, col in (
                     ("match_events", "player_id"),
                     ("match_events", "related_player_id"),
@@ -2016,8 +2000,10 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
                                WHERE d.season_id >= 2021 AND d.{c} = m.dup_pid"""
                         ).format(t=sql.Identifier(tbl), c=sql.Identifier(col))
                     )
+                _rlog("step5e_events_shots", seconds=round(time.monotonic() - t_sub, 1))
 
                 # 5f. Any remaining core.* / ops.* FK tables (e.g. ops.dirty_scopes, Transfermarkt history on duplicates)
+                t_sub = time.monotonic()
                 cur.execute("SET LOCAL vega.allow_history_delete = 'on'")
                 for schema, tbl, col in other_core_ops_fks:
                     cur.execute(
@@ -2025,8 +2011,10 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
                             sql.Identifier(schema), sql.Identifier(tbl), sql.Identifier(col)
                         )
                     )
+                _rlog("step5f_other_fks", tables=len(other_core_ops_fks), seconds=round(time.monotonic() - t_sub, 1))
 
-                # 5g. Enrich canonical bio where NULL (never touch image_url, position_id, or fuller name)
+                # 5g. Enrich canonical bio where NULL (never touch photo_asset_id, position_id, or fuller name)
+                t_sub = time.monotonic()
                 cur.execute(
                     """UPDATE core.players c
                        SET birth_date = coalesce(c.birth_date, d.birth_date),
@@ -2037,17 +2025,27 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
                        JOIN core.players d ON d.id = m.dup_pid
                        WHERE c.id = m.canon_pid"""
                 )
+                _rlog("step5g_bio_enrich", seconds=round(time.monotonic() - t_sub, 1))
 
-                # 5h. Delete duplicate core.players rows
+                # 5h. Mark duplicate core.players rows merged_into canon_pid (193_player_merges.sql, mirroring 094 for teams; avoids 32 unindexed FK scans per deleted row)
+                t_sub = time.monotonic()
                 cur.execute(
-                    """DELETE FROM core.players p
-                       USING pg_temp._panna_merge_map m
+                    """UPDATE core.players p
+                       SET merged_into = m.canon_pid, updated_at = now()
+                       FROM pg_temp._panna_merge_map m
+                       WHERE p.merged_into = m.dup_pid"""
+                )
+                cur.execute(
+                    """UPDATE core.players p
+                       SET merged_into = m.canon_pid, updated_at = now()
+                       FROM pg_temp._panna_merge_map m
                        WHERE p.id = m.dup_pid"""
                 )
                 summary["merged"] = cur.rowcount or 0
+                _rlog("step5h_merged_into", merged=summary["merged"], seconds=round(time.monotonic() - t_sub, 1))
         _rlog("step5_core_done", merged=summary["merged"], seconds=round(time.monotonic() - t_s, 1))
 
-    # Step 6: Delete phantom bench rows in core.player_match_stats (PN-39) per season partition and bump versions / dirty scopes
+    # Step 5: Delete phantom bench rows in core.player_match_stats (PN-39) per season partition
     for sid in seasons_2021:
         t_s = time.monotonic()
         with conn.transaction():
@@ -2062,6 +2060,33 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
         if n_del:
             _rlog("step6_phantom_season", season_id=sid, deleted=n_del, seconds=round(time.monotonic() - t_s, 1))
 
+    # Step 6: Clean agg.* tables AFTER core.* commits (zero race condition with live vega-v2-worker; no downtime required)
+    agg_target = calc_conn or conn
+    can_del_agg = agg_target.execute(
+        "SELECT has_table_privilege(current_user, 'agg.player_match_grades', 'DELETE')"
+    ).fetchone()[0]
+    if dup_ids_all and can_del_agg:
+        t_s = time.monotonic()
+        with agg_target.transaction():
+            for schema, tbl, col in agg_fks:
+                res = agg_target.execute(
+                    sql.SQL("DELETE FROM {}.{} WHERE {} = ANY(%s)").format(
+                        sql.Identifier(schema), sql.Identifier(tbl), sql.Identifier(col)
+                    ),
+                    (dup_ids_all,),
+                )
+                summary["agg_rows_deleted"] += res.rowcount or 0
+            # Clear arrival grade watermarks for affected recent matches so worker re-grades canonical players cleanly
+            recent_mids = sorted({(s, m) for s, m, _ in touched_matches if s >= 2025})
+            if recent_mids:
+                agg_target.execute(
+                    """DELETE FROM agg.match_grade_arrivals
+                       WHERE (season_id, match_id) IN (SELECT * FROM unnest(%s::smallint[], %s::integer[]))""",
+                    ([x[0] for x in recent_mids], [x[1] for x in recent_mids]),
+                )
+        _rlog("step7_agg_done", deleted=summary["agg_rows_deleted"], seconds=round(time.monotonic() - t_s, 1))
+
+    # Step 7: Bump resource versions and dirty scopes so API caches invalidate and worker recalculates affected editions
     with conn.transaction():
         dirty_editions = sorted({ed for s, _, ed in touched_matches if ed and s >= 2025})
         dirty_mids = sorted({m for s, m, _ in touched_matches if s >= 2025})

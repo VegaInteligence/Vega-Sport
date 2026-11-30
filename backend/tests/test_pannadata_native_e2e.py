@@ -1659,9 +1659,57 @@ class PannaDataNativeE2ETest(unittest.TestCase):
                         ).fetchone()
                     )
 
-                # Duplicates deleted from core.players
-                self.assertIsNone(self.db.execute("SELECT id FROM core.players WHERE id=%s", (dup_vit,)).fetchone())
-                self.assertIsNone(self.db.execute("SELECT id FROM core.players WHERE id=%s", (dup_hak,)).fetchone())
+                # Duplicates marked merged_into canonical PitchAPI players (193_player_merges.sql, zero FK delete scan)
+                self.assertEqual(
+                    self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (dup_vit,)).fetchone(),
+                    (p_vit,),
+                )
+                self.assertEqual(
+                    self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (dup_hak,)).fetchone(),
+                    (p_hak,),
+                )
+                # Read API views exclude merged rows and api.internal_id follows merged_into (legacy p_v* URLs redirect!)
+                with psycopg.connect(DSN, autocommit=True) as read_db:
+                    read_db.execute("SET ROLE vega_read")
+                    dup_vit_pub = f"p_v{dup_vit:07d}"
+                    dup_hak_pub = f"p_v{dup_hak:07d}"
+                    self.assertEqual(
+                        read_db.execute("SELECT api.internal_id('player', %s)", (dup_vit_pub,)).fetchone(),
+                        (p_vit,),
+                    )
+                    self.assertEqual(
+                        read_db.execute("SELECT api.internal_id('player', %s)", (dup_hak_pub,)).fetchone(),
+                        (p_hak,),
+                    )
+                    self.assertEqual(
+                        read_db.execute("SELECT count(*) FROM api.player_keys WHERE player_id = ANY(%s)", ([dup_vit, dup_hak],)).fetchone()[0],
+                        0,
+                    )
+                    self.assertEqual(
+                        read_db.execute("SELECT count(*) FROM api.players WHERE player_id = ANY(%s)", ([dup_vit, dup_hak],)).fetchone()[0],
+                        0,
+                    )
+                    self.assertEqual(
+                        read_db.execute("SELECT count(*) FROM api.player_profiles WHERE player_id = ANY(%s)", ([dup_vit, dup_hak],)).fetchone()[0],
+                        0,
+                    )
+                    self.assertEqual(
+                        read_db.execute("SELECT count(*) FROM api.search WHERE entity_type='player' AND entity_id = ANY(%s)", ([dup_vit, dup_hak],)).fetchone()[0],
+                        0,
+                    )
+                    cov_players = read_db.execute("SELECT players FROM api.player_fact_coverage").fetchone()[0]
+                    active_players = self.db.execute("SELECT count(*) FROM core.players WHERE merged_into IS NULL").fetchone()[0]
+                    self.assertEqual(cov_players, active_players)
+
+                # Subsequent DOB bio reconciliation must ignore merged_into shells
+                from vega.panna.reconcile import reconcile_players_from_bios
+                linked_after, bio_stats = reconcile_players_from_bios(
+                    self.db,
+                    [{"player_id": "op_hak_new_test", "player_name": "A. Hakimi", "dob": date(1998, 11, 4), "country_code": "MAR", "height_cm": 181}],
+                    set(),
+                )
+                self.assertNotEqual(linked_after.get("op_hak_new_test"), dup_hak)
+                self.assertEqual(bio_stats["ambiguous_dob"], 0)
 
                 # Provider IDs rebound cleanly to canonical PitchAPI players
                 self.assertEqual(
