@@ -271,8 +271,17 @@ export default function CupCompetition({ competition, initialSeason, name = comp
   );
 }
 export function CupMatchList({ matches, status, query, page, onPage, nationalTeams = false, season, highlight = "", hrefForMatch }) {
-  const { td } = useI18n();
-  const rows = useMemo(() => filterCupMatches(matches, status, query, Date.now(), nationalTeams ? nationalTeamLabel : undefined), [matches, status, query, nationalTeams]);
+  const { td, lang } = useI18n();
+  const rows = useMemo(() => {
+    const teamLabel = nationalTeams
+      ? (name) => {
+          const french = nationalTeamLabel(name);
+          const localized = localizeCountry(french, lang);
+          return localized && localized !== french ? `${french} ${localized}` : french;
+        }
+      : undefined;
+    return filterCupMatches(matches, status, query, Date.now(), teamLabel);
+  }, [matches, status, query, nationalTeams, lang]);
   const pages = Math.max(1, Math.ceil(rows.length / 30)), current = Math.min(page, pages);
   return <>
     <div className="cup-match-list">{rows.slice((current - 1) * 30, current * 30).map((match) => <CupMatch key={match.key} match={match} nationalTeams={nationalTeams} season={season} highlight={highlight} hrefForMatch={hrefForMatch} />)}</div>
