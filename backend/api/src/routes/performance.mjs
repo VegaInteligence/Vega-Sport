@@ -57,9 +57,12 @@ const RECORD = [
 ];
 const camel = (k) => k.replace(/_([a-z])/g, (_, v) => v.toUpperCase());
 
-export function appearanceRecord(t) {
+export function appearanceRecord(t, { omitNulls = false } = {}) {
   const row = { id: t.appearance_id, playerId: t.player_key, teamId: t.team_key, matchId: t.match_key, leagueId: t.league_id };
-  for (const key of RECORD) row[camel(key)] = t[key] ?? null;
+  for (const key of RECORD) {
+    const value = t[key] ?? null;
+    if (!omitNulls || value !== null) row[camel(key)] = value;
+  }
   return { ...row, date: t.date, statsReliable: true, name: t.player_name, imageUrl: t.image_url, positionId: t.position_number };
 }
 

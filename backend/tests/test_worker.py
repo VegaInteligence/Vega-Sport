@@ -274,9 +274,14 @@ class SideProcessTest(unittest.TestCase):
         def sleep(seconds):
             now[0] += seconds
 
-        side_loop(worker, stop=lambda: now[0] > 300, sleep=sleep, clock=lambda: now[0])
-        # Five minutes: a daily pass each minute, the image copies at the start and the end.
+        side_loop(worker, stop=lambda: now[0] > 300, daily_every=60, sleep=sleep, clock=lambda: now[0])
+        # Five minutes at 60 s cadence: a daily pass each minute, image copies at start and end.
         self.assertEqual((calls.count("daily"), calls.count("mirror")), (6, 2))
+        calls.clear()
+        now[0] = 0.0
+        side_loop(worker, stop=lambda: now[0] > 300, sleep=sleep, clock=lambda: now[0])
+        # Default SIDE_DAILY_EVERY=300 s (#165): two daily passes in 300 s (0 s and 300 s).
+        self.assertEqual((calls.count("daily"), calls.count("mirror")), (2, 2))
         worker.calc_conn.closed = True
         with self.assertRaises(psycopg.OperationalError):
             side_loop(worker, stop=lambda: False, sleep=sleep, clock=lambda: now[0])
@@ -564,7 +569,7 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual(self.worker.daily(), [season])
         self.assertEqual((calls, elo()), ([(season,)] * 2, 2))
         # Once it works again it is no longer held back.
-        setattr(models, "refresh_daily", lambda conn, season, elo=True: None)
+        setattr(models, "refresh_daily", lambda conn, season, elo=True, global_models=True: None)
         self.now += RETRY_DAILY_AFTER
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.worker.daily(), [season])
@@ -981,7 +986,9 @@ class WorkerTest(unittest.TestCase):
         self.worker.lanes = ("score",)
         self.drain()
         self.assertEqual(self.watch("m_aaaaaa")[0], "corrected")
-        self.assertEqual(len(self.jobs("m_aaaaaa", state="pending")), len(DETAIL_FAMILIES))
+        # #168: pre-match h2h is already collected ('ok') and is not re-fetched on post-match score correction.
+        self.assertEqual(len(self.jobs("m_aaaaaa", state="pending")), len(DETAIL_FAMILIES) - 1)
+        self.assertEqual(self.jobs("m_aaaaaa", "h2h", "pending"), [])
         self.assertEqual(
             self.db.execute("SELECT away_score FROM core.matches WHERE id=%s", (self.mid("m_aaaaaa"),)).fetchone()[0],
             1,
@@ -1003,8 +1010,8 @@ class WorkerTest(unittest.TestCase):
         self.at(b_kick + timedelta(minutes=107))
         self.drain()
         self.assertEqual(self.watch("m_bbbbbb")[0], "final")
-        # lineups at kickoff, h2h before, two score checks, then the 12 families.
-        self.assertEqual(len(self.jobs("m_bbbbbb", state="done")), 1 + 1 + 2 + len(DETAIL_FAMILIES))
+        # lineups at kickoff, h2h before, two score checks, then the 11 remaining families (h2h already collected, #168).
+        self.assertEqual(len(self.jobs("m_bbbbbb", state="done")), 1 + 1 + 2 + (len(DETAIL_FAMILIES) - 1))
 
         # The run report carries measurements only, never names or other provider values.
         with tempfile.TemporaryDirectory() as folder:

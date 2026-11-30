@@ -114,20 +114,49 @@ class PannaS1Test(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.outputs = []
+        cls.tpl = "vega_v2_panna_s1_tpl"
+        target = urlparse(DSN)
+        cls.admin_dsn = target._replace(path="/postgres").geturl()
+        tpl_dsn = target._replace(path="/" + cls.tpl).geturl()
+        # Build one migrated core+panna template for this class (instead of spawning vega.migrate ~30 times).
+        tpl_db = fresh(tpl_dsn)
+        tpl_db.close()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("V2_")}
+        env.update(V2_MIGRATION_DATABASE_URL=tpl_dsn, V2_PANNA_PASSWORD=PASSWORD, PYTHONPATH=str(ROOT),
+                   PYTHONDONTWRITEBYTECODE="1")
+        done = subprocess.run([sys.executable, "-m", "vega.migrate"], cwd=ROOT, env=env,
+                              capture_output=True, text=True, timeout=600)
+        if done.returncode != 0:
+            raise AssertionError(f"panna template migrate exit {done.returncode}\n{done.stdout}\n{done.stderr}")
+
+    @classmethod
+    def clone_panna(cls, previous=None):
+        if previous is not None:
+            previous.close()
+        name = urlparse(DSN).path[1:]
+        with psycopg.connect(cls.admin_dsn, autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+            admin.execute(f'CREATE DATABASE "{name}" TEMPLATE "{cls.tpl}"')
+        return psycopg.connect(DSN, autocommit=True)
 
     @classmethod
     def tearDownClass(cls):
         if cls.db is not None:
+            # Drop the class template first so ROLLBACK.sql sees no lingering vega_panna grants elsewhere on this server.
+            with psycopg.connect(cls.admin_dsn, autocommit=True) as admin:
+                admin.execute(f'DROP DATABASE IF EXISTS "{cls.tpl}" WITH (FORCE)')
             # The documented rollback: the group's rights on core revoked first (GH278-al amended), else this base
             # would keep S1's grants and hold the server's login; the roles go unless another base grants to them.
             cls.db.execute((ROOT / "panna" / "ROLLBACK.sql").read_text())
             cls.db.close()
+        else:
+            with psycopg.connect(cls.admin_dsn, autocommit=True) as admin:
+                admin.execute(f'DROP DATABASE IF EXISTS "{cls.tpl}" WITH (FORCE)')
         cls.tmp.cleanup()
 
     def setUp(self):
-        type(self).db = fresh(DSN, self.db)
+        type(self).db = self.clone_panna(self.db)
         self.x = self.db.execute
-        self.migrate(PASSWORD)
         self.work = Path(tempfile.mkdtemp(dir=self.tmp.name))
         self.collect = psycopg.connect(DSN, autocommit=True)
         self.addCleanup(self.collect.close)
@@ -523,9 +552,8 @@ class PannaS1Test(unittest.TestCase):
         )
         for status, reason, source, parent in cases:
             with self.subTest(reason):
-                type(self).db = fresh(DSN, self.db)
+                type(self).db = self.clone_panna(self.db)
                 self.x = self.db.execute
-                self.migrate(PASSWORD)
                 self.collect.close()
                 self.collect = psycopg.connect(DSN, autocommit=True)
                 self.collect.execute("SET ROLE vega_collect")
@@ -580,9 +608,8 @@ class PannaS1Test(unittest.TestCase):
         )
         for decision, code, parent in cases:
             with self.subTest(code):
-                type(self).db = fresh(DSN, self.db)
+                type(self).db = self.clone_panna(self.db)
                 self.x = self.db.execute
-                self.migrate(PASSWORD)
                 self.collect.close()
                 self.collect = psycopg.connect(DSN, autocommit=True)
                 self.collect.execute("SET ROLE vega_collect")
@@ -599,9 +626,8 @@ class PannaS1Test(unittest.TestCase):
                 self.assertEqual(self.opta_link(), [])
                 self.assertIsNone(self.selection(mid))
         # Another match of the same two teams that day: ambiguous.
-        type(self).db = fresh(DSN, self.db)
+        type(self).db = self.clone_panna(self.db)
         self.x = self.db.execute
-        self.migrate(PASSWORD)
         self.collect.close()
         self.collect = psycopg.connect(DSN, autocommit=True)
         self.collect.execute("SET ROLE vega_collect")
@@ -1051,16 +1077,17 @@ class PannaS1Test(unittest.TestCase):
         self.assertEqual(self.count("SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'panna%'"), 0)
         for table in ("core.match_score_observations", "core.match_score_selections", "core.observation_batches"):
             self.assertIsNotNone(self.x("SELECT to_regclass(%s)", (table,)).fetchone()[0], table)
-        # The panna files up to 003 (H1), H1 rows loaded, then 004: H1's rows unchanged.
+        # The panna files up to 003 (H1) and 005 (the loader needs it, FAILURE_MODES.md section 9; it does not need 004),
+        # H1 rows loaded, then 004: H1's rows unchanged.
         copy = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "backend"
         shutil.copytree(ROOT / "vega", copy / "vega", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(ROOT / "sql", copy / "sql")
         shutil.copytree(ROOT / "account" / "sql", copy / "account" / "sql")
         (copy / "panna" / "sql").mkdir(parents=True)
-        for name in ("001_panna.sql", "002_panna_variants.sql", "003_panna_segment_index.sql"):
+        for name in ("001_panna.sql", "002_panna_variants.sql", "003_panna_segment_index.sql", "005_panna_fixture_extension.sql"):
             shutil.copy(ROOT / "panna" / "sql" / name, copy / "panna" / "sql" / name)
         self.migrate(PASSWORD, backend=copy)
-        self.assertEqual(self.count("SELECT count(*) FROM panna_admin.applied"), 3)
+        self.assertEqual(self.count("SELECT count(*) FROM panna_admin.applied"), 4)
         # The pilot on that base (the login, H1's tables, no 004): refused before anything is written.
         early = [opta_row()] + others(2, "no004")
         path, data = self.opta_file(early, "no004")
@@ -1079,7 +1106,7 @@ class PannaS1Test(unittest.TestCase):
         before = {t: self.x(f"SELECT md5(string_agg(t::text, '|' ORDER BY t::text)) FROM {t} t").fetchone()[0] for t in tables}
         self.assertGreater(self.count("SELECT count(*) FROM panna.segments"), 1)
         done = self.migrate(PASSWORD)
-        self.assertIn("panna applied=1 total=4", done.stdout)
+        self.assertIn("panna applied=1 total=5", done.stdout)
         after = {t: self.x(f"SELECT md5(string_agg(t::text, '|' ORDER BY t::text)) FROM {t} t").fetchone()[0] for t in tables}
         self.assertEqual(after, before)
 

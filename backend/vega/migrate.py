@@ -47,6 +47,10 @@ ACCOUNT_MARGIN = 2
 PANNA_CONNECTIONS = 4
 CONNECTION_LIMITS = {"collect": 6, "calc": 4, "read": 2 * 32 + READ_MARGIN, "account": 2 * 8 + ACCOUNT_MARGIN,
                      "panna": PANNA_CONNECTIONS}
+# Per-login work_mem (GH #181): set on the login role (vega_v2_*), never on group roles (which PostgreSQL ignores at login).
+# Calibrated from production RDS temporary-file logs (25-37 MB spills on calc, 10.8 MB on collect) while staying well under
+# db.t4g.medium's 4 GB RAM across concurrent read copies.
+ROLE_WORK_MEM = {"collect": "16MB", "calc": "32MB", "read": "8MB", "account": "8MB", "panna": "32MB"}
 ACCOUNT_SQL = Path(__file__).resolve().parents[1] / "account" / "sql"
 ACCOUNT_LOCK = "SELECT pg_advisory_xact_lock(hashtext('vega-account-migrations'))"
 PANNA_SQL = Path(__file__).resolve().parents[1] / "panna" / "sql"
@@ -224,6 +228,7 @@ def ensure_logins(conn, env):
         for role, login, _ in rows:
             conn.execute(sql.SQL("GRANT {} TO {}").format(sql.Identifier(f"vega_{role}"), sql.Identifier(login)))
             conn.execute(sql.SQL("ALTER ROLE {} CONNECTION LIMIT {}").format(sql.Identifier(login), sql.Literal(CONNECTION_LIMITS[role])))
+            conn.execute(sql.SQL("ALTER ROLE {} SET work_mem = {}").format(sql.Identifier(login), sql.Literal(ROLE_WORK_MEM[role])))
     return [login for _, login, _ in rows]
 
 

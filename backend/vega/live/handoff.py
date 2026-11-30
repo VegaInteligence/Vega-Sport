@@ -16,6 +16,7 @@ from .model import GOAL_TYPES
 
 KEEP_AFTER_CORE = timedelta(hours=24)
 KEEP_AT_MOST = timedelta(hours=72)
+SETTLED_STATUSES = frozenset(("abandoned", "postponed", "cancelled", "canceled", "suspended"))
 
 
 def core_view(conn, match_id):
@@ -37,18 +38,41 @@ def core_view(conn, match_id):
             (season, match_id),
         ).fetchall()
     return {
+        "status": status,
         "score": (home_score, away_score) if status == "finished" and home_score is not None and away_score is not None else None,
         "events": events == "ok",
         "stats": stats == "ok",
+        "events_status": events,
+        "stats_status": stats,
         "goals": goals,
     }
 
 
 def families(view):
-    """The families the site reads from core now (in FAMILIES order)."""
+    """The families the site reads from core now (in FAMILIES order; strictly 'ok' only)."""
     if view is None:
         return []
     return [f for f, ok in (("score", view["score"] is not None), ("events", view["events"]), ("stats", view["stats"])) if ok]
+
+
+def is_settled(view, state_status=None):
+    """Whether core handoff is complete enough to stop keeping the live ingestor alive (#170).
+
+    Separates display handoff (`families`, strictly 'ok' so frontend never switches to empty core)
+    from task completion (`core_complete_at`, accepting 'unavailable' families and abandoned matches).
+    """
+    if view is not None:
+        if view.get("status") in SETTLED_STATUSES:
+            return True
+        if (
+            view["score"] is not None
+            and view.get("events_status") in ("ok", "unavailable")
+            and view.get("stats_status") in ("ok", "unavailable")
+        ):
+            return True
+    if state_status in SETTLED_STATUSES and (view is None or view.get("status") in SETTLED_STATUSES):
+        return True
+    return False
 
 
 def discrepancies(state, events, view, public=None):

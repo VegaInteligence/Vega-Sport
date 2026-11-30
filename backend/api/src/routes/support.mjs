@@ -23,7 +23,7 @@ const SPEC = {
   "club-facts": { club: TEAM },
   "coach-portrait": { name: /^[^\u0000-\u001f\u007f]{1,200}$/ },
   stadium: { club: TEAM },
-  "player-honours": { id: /^p_[A-Za-z0-9]{6}$/ },
+  "player-honours": { id: /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/ },
 };
 
 function validate(p, spec) {

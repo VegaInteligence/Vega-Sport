@@ -17,7 +17,7 @@ const ANALYSIS_KEYS = [
 test("club directory: envelope, order, facets", { skip }, async () => {
   const { response, body } = await get(clubs);
   assert.equal(response.status, 200);
-  assert.match(response.headers.get("etag"), /^W\/"compact-v2-/);
+  assert.match(response.headers.get("etag"), /^W\/"versioned-[a-f0-9]{64}"$/);
   assert.deepEqual(Object.keys(body).sort(), ["data", "meta", "pagination"]);
   assert.deepEqual(body.data.clubs.map((c) => c.id), ["t_aaaaa1", "t_aaaaa2", "t_aaaaa3", "t_aaaaa4"]);
   assert.deepEqual(Object.keys(body.data.clubs[0]).sort(), DIRECTORY_KEYS);
@@ -37,7 +37,9 @@ test("club directory: envelope, order, facets", { skip }, async () => {
   // No team country: the domestic league's country.
   assert.equal(body.data.clubs[2].country, "FRA");
   assert.deepEqual(body.data.facets, { countries: ["FRA"], competitionIds: ["l_3FJFUl"] });
-  assert.deepEqual(body.meta, {
+  assert.match(body.meta.version, /^[a-f0-9]{16}$/);
+  const { version: _version, ...metaWithoutVersion } = body.meta;
+  assert.deepEqual(metaWithoutVersion, {
     generation: "7", publishedAt: "2025-09-20T11:00:00.000Z", sourceRetrievedAt: "2025-09-20T10:00:00.000Z",
     latestSourceRetrievedAt: "2025-09-20T10:00:00.000Z", startDate: "2025-09-01", endDate: "2025-09-06",
     partitionCount: 1, missingWatermarks: 0,

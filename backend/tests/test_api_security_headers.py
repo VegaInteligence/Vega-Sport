@@ -68,8 +68,8 @@ class ApiSecurityHeadersTest(unittest.TestCase):
 
     def test_the_reads_carry_the_policy(self):
         distribution = block("Distribution")
-        self.assertEqual(distribution.count("ResponseHeadersPolicyId: !Ref ViewerHeaders"), 4)
-        for pattern in ("live/config", r"live/\*", "api/league-history"):
+        self.assertEqual(distribution.count("ResponseHeadersPolicyId: !Ref ViewerHeaders"), 5)
+        for pattern in ("live/config", r"live/\*", "api/league-history", "api/read/home-favourites"):
             behavior = re.search(rf"- PathPattern: {pattern}\n((?:            .*\n)+)", distribution).group(1)
             self.assertIn("ResponseHeadersPolicyId: !Ref ViewerHeaders", behavior, pattern)
         default = re.search(r"DefaultCacheBehavior:\n((?:          .*\n)+)", distribution).group(1)

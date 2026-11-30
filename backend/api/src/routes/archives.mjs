@@ -104,7 +104,7 @@ export async function archiveRead(req, params, read) {
       reject(409, "Les archives ont été actualisées. Rechargez la première page.");
   };
   const etag = `W/"archive-v2-${hash([meta.version, [...params].sort(([a], [b]) => a.localeCompare(b))])}"`;
-  if (!matchKey && (req.method === "HEAD" || matchesEtag(req.headers.get("if-none-match"), etag))) return send(req, null, 200, { etag, ttl: 30 });
+  if (!matchKey && (req.method === "HEAD" || matchesEtag(req.headers.get("if-none-match"), etag))) return send(req, null, 200, { etag, ttl: 3600 });
   const [overview] = await read(
     `WITH m AS (SELECT * FROM api.archive_matches WHERE season=$1)
      SELECT (SELECT coalesce(json_agg(json_build_object('id',e.id,'name',e.name,'country',e.country,'emblem',e.edition_emblem_url,
@@ -136,7 +136,7 @@ export async function archiveRead(req, params, read) {
     const { hasGoals, goalCount, ...listing } = archiveListing(row.match);
     data.match = { ...listing, goals: row.goals.map((g) => goal(g, row.match)) };
     data.matches = [];
-    return send(req, { data, meta }, 200, { etag, ttl: 30, maxBytes: 512 * 1024 });
+    return send(req, { data, meta }, 200, { etag, ttl: 3600, maxBytes: 512 * 1024 });
   }
   const needle = normalizeText(q).trim();
   const filter = `m.season=$1 AND ($2='all' OR m.competition_id=$2) AND ($3='' OR position($3 IN ${norm("m.team1||' '||m.team2")})>0
@@ -153,7 +153,7 @@ export async function archiveRead(req, params, read) {
   await requireSameVersion();
   data.matches = rows.map(archiveListing);
   const pagination = { total, pages, page, limit: paging.limit, hasMore: page < pages, version: meta.version };
-  return send(req, { data, meta, pagination }, 200, { etag, ttl: 30, maxBytes: 512 * 1024 });
+  return send(req, { data, meta, pagination }, 200, { etag, ttl: 3600, maxBytes: 512 * 1024 });
 }
 
 const SOURCE_FIELDS = ["name", "url", "license", "revision"];

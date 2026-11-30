@@ -49,6 +49,12 @@ Parameters:
     Default: 'false'
     AllowedValues: ['true', 'false']
     Description: 'true: the migrate task applies backend/panna/sql and sets the login vega_v2_panna (<prefix>-panna)'
+  # Native PannaData ECS Fargate sync (GH278, backend/vega/panna): DISABLED until historical 2021+ backfill is verified.
+  PannaScheduleState:
+    Type: String
+    Default: DISABLED
+    AllowedValues: [DISABLED, ENABLED]
+    Description: 'ENABLED once the historical 2021+ PannaData backfill is verified; DISABLED until then'
 Conditions:
   HasAccount: !Equals [!Ref Account, 'true']
   HasPanna: !Equals [!Ref Panna, 'true']
@@ -76,13 +82,14 @@ Resources:
       Tags: [{Key: project, Value: vega-v2}]
   Logs:
     Type: AWS::Logs::LogGroup
-    Properties: {LogGroupName: /ecs/vega-v2-worker, RetentionInDays: 30}
+    Properties: {LogGroupName: /ecs/vega-v2-worker, RetentionInDays: 30, Tags: [{Key: project, Value: vega-v2}]}
   ExecutionRole:
     Type: AWS::IAM::Role
     Properties:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Tags: [{Key: project, Value: vega-v2}]
       ManagedPolicyArns: ['arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy']
       Policies:
         - PolicyName: Secrets
@@ -132,6 +139,7 @@ Resources:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Tags: [{Key: project, Value: vega-v2}]
       Policies:
         - PolicyName: MediaCopies
           PolicyDocument:
@@ -162,13 +170,14 @@ Resources:
         - Name: worker
           Image: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/vega-v2-worker:${ImageTag}'
           Essential: true
-          # The Transfermarkt reader (vega/transfermarkt.py) runs in a child process of this task.
-          Command: [--lanes, 'score,details,reference', --side-work, process, --transfermarkt, process]
+          # The daily pass, aggregate calculator (#159), and Transfermarkt reader each run in child processes.
+          Command: [--lanes, 'score,details,reference', --side-work, process, --calc-work, process, --transfermarkt, process]
           StopTimeout: 60
           ReadonlyRootFilesystem: true
           Environment:
             - {Name: V2_MEDIA_BUCKET, Value: !Ref MediaBucket}
             - {Name: V2_SECRETS_REVISION, Value: !Ref SecretsRevision}
+            - {Name: VEGA_EMF_METRICS, Value: '1'}
           Secrets:
             - {Name: V2_DATABASE_URL, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CollectUrlParameter}'}
             - {Name: V2_CALC_DATABASE_URL, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CalcUrlParameter}'}
@@ -180,6 +189,7 @@ Resources:
           LogConfiguration:
             LogDriver: awslogs
             Options: {awslogs-group: !Ref Logs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: worker}
+      Tags: [{Key: project, Value: vega-v2}]
   BackfillTask:
     Type: AWS::ECS::TaskDefinition
     Properties:
@@ -200,10 +210,12 @@ Resources:
           # Runs as a service (BackfillService): ECS starts it again whenever it stops, and
           # a deploy replaces it with the new image. It waits when its lane is empty; the
           # service is set to 0 once history is collected (BackfillDesiredCount).
-          Command: [--lanes, backfill]
+          Command: [--lanes, backfill, --calc-work, off]
+          StopTimeout: 60
           ReadonlyRootFilesystem: true
           Environment:
             - {Name: V2_SECRETS_REVISION, Value: !Ref SecretsRevision}
+            - {Name: VEGA_EMF_METRICS, Value: '1'}
           Secrets:
             - {Name: V2_DATABASE_URL, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CollectUrlParameter}'}
             - {Name: V2_CALC_DATABASE_URL, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CalcUrlParameter}'}
@@ -211,6 +223,7 @@ Resources:
           LogConfiguration:
             LogDriver: awslogs
             Options: {awslogs-group: !Ref Logs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: backfill}
+      Tags: [{Key: project, Value: vega-v2}]
   MigrationTask:
     Type: AWS::ECS::TaskDefinition
     Properties:
@@ -252,6 +265,7 @@ Resources:
           LogConfiguration:
             LogDriver: awslogs
             Options: {awslogs-group: !Ref Logs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: migrate}
+      Tags: [{Key: project, Value: vega-v2}]
   # One-off historical archive import (vega/archives.py): reads main's pinned archive
   # sources, read only, and writes the archive seasons as the collect role.
   ArchiveRole:
@@ -344,6 +358,73 @@ Resources:
           SecurityGroups: [!ImportValue vega-v2-worker-sg]
           Subnets: [subnet-0233a9567335f56ce, subnet-04c9af303f55d9718, subnet-0e72516f361932c15]
       Tags: [{Key: project, Value: vega-v2}]
+  # Native PannaData (blocs A+B+C+D) sync task: streams Parquets in ephemeral storage only (never persisted to S3/RDS)
+  # and writes directly into core.* over private VPC networking using vega_collect.
+  PannaSyncTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: vega-v2-panna-sync
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '1024'
+      Memory: '4096'
+      RuntimePlatform: {CpuArchitecture: ARM64, OperatingSystemFamily: LINUX}
+      EphemeralStorage: {SizeInGiB: 25}
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: panna-sync
+          Image: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/vega-v2-worker:${ImageTag}'
+          Essential: true
+          EntryPoint: [python, -m, vega.panna]
+          Command: [--mode, sync, --scratch, /tmp/panna-scratch]
+          Environment:
+            - {Name: V2_SECRETS_REVISION, Value: !Ref SecretsRevision}
+          Secrets:
+            - {Name: V2_DATABASE_URL, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CollectUrlParameter}'}
+            - {Name: V2_CALC_DATABASE_URL, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CalcUrlParameter}'}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref Logs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: panna-sync}
+      Tags: [{Key: project, Value: vega-v2}]
+  PannaScheduleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: events.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Policies:
+        - PolicyName: RunPannaSyncTask
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['ecs:RunTask']
+                Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/vega-v2-panna-sync:*'
+                Condition: {ArnEquals: {'ecs:cluster': !GetAtt Cluster.Arn}}
+              - Effect: Allow
+                Action: ['iam:PassRole']
+                Resource: [!GetAtt ExecutionRole.Arn, !GetAtt TaskRole.Arn]
+  PannaDailySchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: vega-v2-panna-daily
+      Description: Daily PannaData A+B+C+D sync into Vega RDS (16:00 UTC, after upstream build)
+      ScheduleExpression: cron(0 16 * * ? *)
+      State: !Ref PannaScheduleState
+      Targets:
+        - Id: vega-v2-panna-sync
+          Arn: !GetAtt Cluster.Arn
+          RoleArn: !GetAtt PannaScheduleRole.Arn
+          EcsParameters:
+            TaskDefinitionArn: !Ref PannaSyncTask
+            TaskCount: 1
+            LaunchType: FARGATE
+            NetworkConfiguration:
+              AwsVpcConfiguration:
+                AssignPublicIp: ENABLED
+                SecurityGroups: [!ImportValue vega-v2-worker-sg]
+                Subnets: [subnet-0233a9567335f56ce, subnet-04c9af303f55d9718, subnet-0e72516f361932c15]
 Outputs:
   RepositoryUri: {Value: !GetAtt Repository.RepositoryUri}
   Cluster: {Value: !Ref Cluster}
@@ -351,6 +432,7 @@ Outputs:
   # deployment against them (GH202).
   WorkerTaskDefinition: {Value: !Ref WorkerTask}
   BackfillTaskDefinition: {Value: !Ref BackfillTask}
+  PannaSyncTaskDefinition: {Value: !Ref PannaSyncTask}
   TemplateDigest: {Condition: HasTemplateDigest, Value: !Ref TemplateDigest}
   MigrationTaskDefinition: {Value: !Ref MigrationTask}
   ArchiveTaskDefinition: {Condition: HasArchiveSources, Value: !Ref ArchiveTask}

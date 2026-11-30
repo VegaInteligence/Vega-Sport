@@ -99,9 +99,9 @@ Ces matchs ne jugent rien de la justesse : elle se lira sur `agg.match_lineup_fo
 
 Seules les compositions confirmées sont lues : le « dernier onze » ou le onze « probable » du fournisseur ne déplace pas le pronostic.
 
-## Les pronostics gardés (migration 187, 28 novembre 2026)
+## Les pronostics gardés (migration 194, 28 novembre 2026)
 
-`forecast.refresh` vide `agg.match_forecasts` de la saison et y écrit les matchs encore à jouer : une fois un match joué, rien ne disait ce qui avait été annoncé pour lui. Depuis la migration 187, la même passe tient `agg.match_forecast_log`, une ligne par match : **le dernier pronostic écrit avant le coup d'envoi** (forme comprise, avant les compositions, qui gardent leur table), avec de quoi refaire sa grille de scores (les buts attendus des deux côtés, ρ), les deux forces, les deux formes, la version du modèle, l'heure de sa première et de sa dernière écriture et le coup d'envoi pour lequel il a été écrit.
+`forecast.refresh` vide `agg.match_forecasts` de la saison et y écrit les matchs encore à jouer : une fois un match joué, rien ne disait ce qui avait été annoncé pour lui. Depuis la migration 194, la même passe tient `agg.match_forecast_log`, une ligne par match : **le dernier pronostic écrit avant le coup d'envoi** (forme comprise, avant les compositions, qui gardent leur table), avec de quoi refaire sa grille de scores (les buts attendus des deux côtés, ρ), les deux forces, les deux formes, la version du modèle, l'heure de sa première et de sa dernière écriture et le coup d'envoi pour lequel il a été écrit.
 
 - Une ligne n'est écrite que si le match commence après l'écriture et dans les quatorze jours (l'horizon de la forme). Un match en cours, que la base dit encore « à jouer » jusqu'à la lecture du score, est pronostiqué de nouveau mais sa ligne ne bouge plus. Un match qui n'a qu'un jour, sans heure, est écrit pour la dernière fois la veille.
 - Une passe sans modèle laisse le journal tel quel ; un match supprimé emporte sa ligne, et une ligne ne retient pas un match que sa source retire.

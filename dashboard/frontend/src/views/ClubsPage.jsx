@@ -1,4 +1,5 @@
 "use client";
+import "../team-pages.css";
 import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 import React, {
@@ -34,13 +35,13 @@ import {
   compactScope,
   directoryScopeIds,
 } from "../services/compact-reads.js";
+import { isExplicitPublication } from "../services/publication-change.js";
 import { normalizeText, number } from "../services/format.js";
 import {
   countryLabel,
   competitionCountry,
   orderedCompetitions,
 } from "../services/competition-selector.js";
-import { useClubStart } from "../services/club-scout.js";
 const EMPTY_FIXTURES = [];
 // A viewport resize must not discard a server page and fetch it again at a
 // different size. Twenty-four cards fit both three- and four-column grids.
@@ -154,12 +155,17 @@ export default function ClubsPage() {
       competitionId,
       pageSize,
     ].join("|"),
+    generation = compactGeneration(f.manifest),
+    versionedClubs =
+      !isExplicitPublication(generation) &&
+      f.manifest.capabilities?.versionedReads?.clubs === true,
     directory = useCompactRead(
       "clubs",
       {
         season: f.season,
         leagues: compactScope(directoryScopeIds(f.manifest, f.season, f.focus)),
-        generation: compactGeneration(f.manifest),
+        generation,
+        ...(versionedClubs ? { versioned: 1 } : {}),
         q: remoteQuery,
         country: country === "all" ? undefined : country,
         competition: competitionId === "all" ? undefined : competitionId,
@@ -272,7 +278,7 @@ export default function ClubsPage() {
     id &&
     !hasLeagueFixtures &&
     fromStandings &&
-    /^l_[A-Za-z0-9]{6}$/.test(clubLeague),
+    /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(clubLeague),
   );
   const additional = useResource(
     `club-fixtures:${clubLeague}:${clubSeason}`,
@@ -304,7 +310,7 @@ export default function ClubsPage() {
   }, [found]);
   const selected =
     found ||
-    (!fromStandings && /^t_[A-Za-z0-9]{6}$/.test(id || "")
+    (!fromStandings && /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(id || "")
       ? lastClub?.id === id
         ? lastClub
         : { id }
@@ -365,8 +371,6 @@ export default function ClubsPage() {
   useEffect(() => {
     if (!remoteDirectory) setPaging({ key: pageKey, data: f.data, page: 1 });
   }, [pageKey, f.data, remoteDirectory]);
-  // What the club is ranked against starts with the page (the profile renders first).
-  useClubStart(/^t_[A-Za-z0-9]{6}$/.test(id || "") ? id : null);
   return (
     <Layout
       path="/clubs/"

@@ -53,7 +53,7 @@ README = (AWS / "README.md").read_text()
 # ("You can reserve up to the Unreserved account concurrency value minus 100").
 ACCOUNT_CONCURRENCY = 1000
 UNRESERVED_MINIMUM = 100
-CURRENT_MONTHLY_CEILING = 81
+CURRENT_MONTHLY_CEILING = 105
 
 
 def one(pattern, text, what):

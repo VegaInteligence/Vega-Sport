@@ -21,6 +21,7 @@ import { neonFromEnv } from "./neon.mjs";
 export const MAX_BODY = 4 * 1024 * 1024;
 const ROUTES = {
   "/account/session": { POST: "session" },
+  "/account/onboarding": { POST: "completeOnboarding" },
   "/account/preferences": { GET: "getPreferences", PUT: "putPreferences" },
   "/account/export": { GET: "export" },
   "/account": { DELETE: "erase" },
@@ -83,10 +84,11 @@ export function createFront({ verifier, origins, keyring, store, neon = null, cl
   /** The work of one route for a verified account: a reply. */
   const work = {
     async session(accountId) {
-      const { created, level } = await store.call("session", { accountId });
+      const { created, level, isOnboarded } = await store.call("session", { accountId });
       const now = clock();
-      return reply(200, { accountId, level, created, pass: signPass({ accountId, level, now }, keyring), passExpiresAt: now + DEFAULT_LIFETIME });
+      return reply(200, { accountId, level, created, isOnboarded, pass: signPass({ accountId, level, now }, keyring), passExpiresAt: now + DEFAULT_LIFETIME });
     },
+    completeOnboarding: async (accountId) => reply(200, await store.call("completeOnboarding", { accountId })),
     getPreferences: async (accountId) => reply(200, await store.call("getPreferences", { accountId })),
     putPreferences: async (accountId, { preferences, ifMatch }) => reply(200, await store.call("putPreferences", { accountId, preferences, ...(ifMatch !== undefined && { ifMatch }) })),
     async export(accountId) {

@@ -4,6 +4,7 @@
 // A screen of its own, without the site's header (docs/COMPTES_SITE.md S6 to S9): the night panel and the form.
 // Three more steps live here, in memory (section 8): the address confirmation, the forgotten password and the new
 // password, each through a six-digit code sent by e-mail.
+import "../account.css";
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -242,7 +243,7 @@ export default function SignInPage() {
     <main className="signin" id="main">
       <aside className="signin-brand">
         <AccountArt />
-        <Link className="signin-wordmark" href="/" aria-label="Vega Sport, vue d’ensemble">
+        <Link className="signin-wordmark" href="/" prefetch={false} aria-label="Vega Sport, vue d’ensemble">
           <img src="/branding/vega/logo-dark.svg" alt="" width="300" height="66" />
         </Link>
       </aside>

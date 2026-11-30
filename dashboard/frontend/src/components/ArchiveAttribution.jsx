@@ -1,3 +1,4 @@
+import "../openfootball-history.css";
 import React from "react";
 
 /** Coverage limits of the historical archives. */

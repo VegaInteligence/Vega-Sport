@@ -279,7 +279,7 @@ class OpenMatchdayRolesTest(RolesBase):
         self.calc.execute("""INSERT INTO agg.match_forecasts(match_id, season_id, home_win, draw, away_win, home_goals, away_goals, likely_home,
                                                            likely_away, home_elo, away_elo, model_id)
                              SELECT id, season_id, .4, .3, .3, 1.5, 1.3, 1, 1, 1500, 1490, %s FROM core.matches WHERE id = %s""", (model, match))
-        # With it since 187 (FAILURE_MODES.md §89.1-j): the forecast kept before the kick-off, which stays once the match is played.
+        # With it since 194 (FAILURE_MODES.md §89.1-j): the forecast kept before the kick-off, which stays once the match is played.
         self.calc.execute("""INSERT INTO agg.match_forecast_log(match_id, season_id, home_win, draw, away_win, home_goals, away_goals, rho, home_elo,
                                                               away_elo, home_form, away_form, model_version, kickoff_at, first_computed_at, computed_at)
                              SELECT id, season_id, .4, .3, .3, 1.5, 1.3, 0, 1500, 1490, 0, 0, 'controlled', now() + interval '1 day', now(), now()
@@ -416,6 +416,38 @@ class OpenMatchdayRolesTest(RolesBase):
         self.assertEqual(late, [True, "refused"])
         self.assertEqual(self.x("""SELECT count(*) FROM ops.resource_versions v WHERE v.resource_kind = 'match'
                                    AND NOT EXISTS (SELECT 1 FROM core.matches m WHERE m.id = v.resource_id)""").fetchone()[0], 0)
+
+    def test_GH173_b_guard_dependents_prunes_stats_and_events_by_season(self):
+        # Create a second season partition (2024/2025) alongside the fixture's season (2026/2027), then verify
+        # snapshot._guard_dependents filters both core.team_match_stats and core.match_events by season_id.
+        from vega.store import Store
+
+        Store(self.db).season("2024/2025")
+        captured = []
+        orig_execute = self.collect.execute
+
+        def spy(sql, params=None, *args, **kwargs):
+            text = str(sql)
+            if "core.team_match_stats" in text or "core.match_events" in text:
+                captured.append((text, params))
+            return orig_execute(sql, params, *args, **kwargs)
+
+        with self.collect.transaction(), patch.object(self.collect, "execute", side_effect=spy):
+            held = snapshot._guard_dependents(self.collect, "open-matchday", [self.fixture], ["xg"])
+        self.assertEqual(held, {})
+        self.assertEqual(len(captured), 2, captured)
+        for sql, params in captured:
+            self.assertIn("season_id", sql)
+            plan = self.db.execute("EXPLAIN (FORMAT JSON) " + sql, params).fetchone()[0][0]["Plan"]
+
+            def relations(node):
+                out = [node["Relation Name"]] if "Relation Name" in node else []
+                for child in node.get("Plans", []):
+                    out.extend(relations(child))
+                return out
+
+            scanned = set(relations(plan))
+            self.assertFalse(any("s2024" in r for r in scanned), f"unpruned 2024 partition in {scanned}")
 
 
 if __name__ == "__main__":

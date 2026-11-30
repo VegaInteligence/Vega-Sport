@@ -166,6 +166,12 @@ async function overview({
     "../services/home-insights.js": await src("services/home-insights.js"),
     "../services/home-upcoming.js": await src("services/home-upcoming.js"),
     "../services/home-country.js": await src("services/home-country.js"),
+    "../services/publication-change.js": { isExplicitPublication: () => false },
+    "../services/visitor-country.js": {
+      readCachedVisitorCountry: () => ({ country: null, fresh: false }),
+      fetchVisitorCountry: async () => null,
+      writeCachedVisitorCountry: () => {},
+    },
     "../services/home-priority.js": await src("services/home-priority.js"),
     "../services/preference-effects.js": await src("services/preference-effects.js"),
     "../../../shared/competition-scope.js": await import(
@@ -189,6 +195,7 @@ async function overview({
     { filename },
   )(
     (name) => {
+      if (name.endsWith(".css")) return {};
       if (!(name in stubs)) throw Error("Unexpected import " + name);
       return stubs[name];
     },

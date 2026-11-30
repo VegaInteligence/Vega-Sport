@@ -430,6 +430,8 @@ test("GH138-e: an oversized combined page reloads both complete reads", async ()
   assert.deepEqual(dossier.coverage, { played: 16, analysed: 16, empty: false });
   assert.deepEqual(ids(dossier.upcoming), earliestToCome(fixtures, 6));
   assert.equal(dossier.data.appearances.length, 16 * 16);
+  assert.equal(dossier.data.fixtures.length, 42, "GH138-e2: 413 fallback must deduplicate fixtures by id");
+  assert.equal(new Set(ids(dossier.data.fixtures)).size, dossier.data.fixtures.length);
 });
 
 // GH139-j: holds before GH139's change; it pins what « Prochains matchs » relies on (FAILURE_MODES_OPTIMISATIONS.md).

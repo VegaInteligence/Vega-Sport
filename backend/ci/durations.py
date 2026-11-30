@@ -17,7 +17,7 @@ import json
 import re
 import sys
 
-UNIT_BY_METHOD = ("test_deploy_flow",)
+UNIT_BY_METHOD = ("test_deploy_flow", "test_account_deploy", "test_panna_deploy")
 STAMP = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+)Z ?")
 TEST_ID = re.compile(r"\((test_\w+\.\w+\.\w+)\)")
 RESULT = re.compile(r"(?:^| \.\.\. )(?:ok|FAIL|ERROR|skipped\b.*|expected failure|unexpected success)$")

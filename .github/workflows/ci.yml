@@ -6,7 +6,7 @@ name: CI
 on:
   # No paths filter: every change is classified by « Changed zones » (a docs/ file a test reads must run it).
   push:
-    branches: [main, 'claude/v2-*']
+    branches: [main]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -99,21 +99,31 @@ jobs:
       - uses: actions/setup-node@v7
         with: {node-version: '24', package-manager-cache: false}
       - run: pip install -r backend/requirements.txt
-      # PannaData's loader (backend/panna) runs outside AWS with pyarrow, which the worker image does not hold; its
-      # end-to-end suite (test_panna.py) needs it, and under CI=true a missing prerequisite fails it.
-      - run: pip install -r backend/panna/requirements.txt
-      # The base preloads pg_stat_statements (database.yaml); the service's server does once restarted with it
-      # (backend/tests/test_statement_statistics.py, FAILURE_MODES_OPTIMISATIONS.md GH171).
+      # PannaData's loader (backend/panna) runs outside AWS with pyarrow, which only the python-* suites run
+      # (test_panna.py, test_panna_s1.py); api and deploy-* do not need pyarrow.
+      - name: PannaData dependencies
+        if: startsWith(matrix.part, 'python-')
+        run: pip install -r backend/panna/requirements.txt
+      # The base preloads pg_stat_statements (database.yaml); only the python-* part containing
+      # test_statement_statistics.py needs the service container restarted with it.
       - name: Preload pg_stat_statements as the base does
+        if: startsWith(matrix.part, 'python-')
         run: |
+          if ! python backend/ci/python_suites.py "${{ matrix.part }}" --list | grep -q '^test_statement_statistics\.'; then
+            echo "test_statement_statistics not in ${{ matrix.part }}; skipping postgres restart"
+            exit 0
+          fi
           python -c "import psycopg; c = psycopg.connect('postgresql://postgres:v2-ci-only@127.0.0.1:5432/postgres', autocommit=True); c.execute(\"ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements'\")"
           docker restart ${{ job.services.postgres.id }}
           for i in $(seq 1 60); do python -c "import psycopg, sys; c = psycopg.connect('postgresql://postgres:v2-ci-only@127.0.0.1:5432/postgres'); sys.exit(0 if 'pg_stat_statements' in c.execute('SHOW shared_preload_libraries').fetchone()[0] else 1)" && exit 0; sleep 2; done; exit 1
       - name: Disposable test databases
-        run: python backend/ci/test_databases.py postgresql://postgres:v2-ci-only@127.0.0.1:5432 >> "$GITHUB_ENV"
-      # Before the Python suites: their end-to-end tests read through the real API (pg). Under CI=true a missing
-      # prerequisite fails them instead of skipping them (backend/tests/prerequisites.py).
+        run: |
+          suite="${{ matrix.part }}"
+          suite="${suite%%-*}"
+          python backend/ci/test_databases.py --suite "$suite" postgresql://postgres:v2-ci-only@127.0.0.1:5432 >> "$GITHUB_ENV"
+      # Before the Python and API suites: Python E2E tests read through read_http.mjs (pg). Deploy suites fake npm.
       - name: Read API dependencies
+        if: matrix.part == 'api' || startsWith(matrix.part, 'python-')
         run: npm ci --prefix backend/api
       - name: Python suites
         if: matrix.part != 'api'
@@ -167,6 +177,32 @@ jobs:
         working-directory: dashboard
         env:
           NEXT_PUBLIC_API_ORIGIN: https://dngp6kh9jx2bl.cloudfront.net
+      - name: Next.js bundle size budgets
+        run: |
+          python3 - <<'PY'
+          import gzip
+          from pathlib import Path
+          import sys
+
+          chunks = Path("dashboard/frontend/.next/static/chunks")
+          css = [len(gzip.compress(p.read_bytes())) for p in sorted(chunks.rglob("*.css"))]
+          js = [len(gzip.compress(p.read_bytes())) for p in sorted(chunks.rglob("*.js"))]
+          if not css or not js:
+              sys.exit("Next.js chunks missing under dashboard/frontend/.next/static/chunks")
+          metrics = [
+              ("total CSS gz", sum(css), 160 * 1024),
+              ("max single CSS gz", max(css), 32 * 1024),
+              ("max single JS chunk gz", max(js), 110 * 1024),
+              ("total JS gz", sum(js), 1280 * 1024),
+          ]
+          failed = []
+          for label, actual, limit in metrics:
+              print(f"{label}: {actual} bytes (budget {limit} bytes)")
+              if actual > limit:
+                  failed.append(f"{label}: {actual} > {limit}")
+          if failed:
+              sys.exit("Next.js bundle budget exceeded:\n" + "\n".join(failed))
+          PY
   infra:
     name: Infrastructure templates
     needs: changes
@@ -187,8 +223,10 @@ jobs:
       - run: cfn-lint --regions us-east-1 -- infra/aws/edge-logs.yaml
       - name: Deploy state CLI with the runner system Python
         run: PYTHONPATH=backend:backend/tests /usr/bin/python3 -m unittest -v test_deploy_state
-      - name: Deployment scripts parse
-        run: bash -n infra/aws/deploy.sh && bash -n infra/aws/ci/secrets.sh
+      - name: Deployment scripts parse and lint
+        run: |
+          bash -n infra/aws/deploy.sh && bash -n infra/aws/ci/secrets.sh
+          shellcheck -S error infra/aws/deploy.sh infra/aws/ci/secrets.sh
   image:
     name: Worker image (linux/arm64)
     needs: changes
@@ -197,8 +235,17 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v3
       - name: Build
-        run: docker build --platform linux/arm64 -f backend/Dockerfile -t vega-worker:${{ github.sha }} .
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: backend/Dockerfile
+          platforms: linux/arm64
+          tags: vega-worker:${{ github.sha }}
+          load: true
+          cache-from: type=gha,scope=worker
+          cache-to: type=gha,scope=worker,mode=max
       - name: The image runs its tools
         run: |
           docker run --rm --entrypoint python vega-worker:${{ github.sha }} -c "import vega.worker, vega.archives, vega.migrate, vega.live.ingestor, boto3, botocore.auth"
@@ -229,5 +276,29 @@ jobs:
       - run: npm ci --prefix backend/account
       - run: python3 infra/aws/package_api.py "$RUNNER_TEMP/account" account-front
       - run: python3 infra/aws/package_api.py "$RUNNER_TEMP/account" account-store
+      - name: Lambda ZIP size budgets
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, sys
+          root = Path(os.environ["RUNNER_TEMP"])
+          budgets = [
+              ("api", root / "api", 512 * 1024),
+              ("live", root / "live", 128 * 1024),
+              ("account", root / "account", 256 * 1024),
+          ]
+          failed = []
+          for label, folder, limit in budgets:
+              zips = sorted(folder.glob("*.zip"))
+              if not zips:
+                  failed.append(f"{label}: no zip built")
+              for z in zips:
+                  size = z.stat().st_size
+                  print(f"{label} ({z.name}): {size} bytes (budget {limit} bytes)")
+                  if size > limit:
+                      failed.append(f"{label} {z.name}: {size} > {limit}")
+          if failed:
+              sys.exit("Lambda ZIP budget exceeded:\n" + "\n".join(failed))
+          PY
       - uses: actions/upload-artifact@v7
         with: {name: api-package, path: '${{ runner.temp }}/api/*.zip', retention-days: 14}

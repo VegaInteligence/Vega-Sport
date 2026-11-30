@@ -17,11 +17,12 @@
 # on (backend/account/DEPLOYMENT.md; its preflight runs first); then a check of the home's personal read through the
 # distribution (infra/aws/smoke-favourites.mjs).
 #
-# DEPLOY_COMPONENTS=worker (VI-135; all, or unset, is the whole Deploy above): the worker and the backfill alone, under the
-# same state and lock: the image built or reused, its migration files compared with those of the deployed images
-# (infra/aws/migration_manifest.py), one ImageTag update of the existing worker stack using its deployed template, then the stack and the services
-# checked. Nothing else: no migration, no secret read or rotated (their versions only), no other stack (infra/aws/README.md,
-# Worker only).
+# DEPLOY_COMPONENTS (VI-135; all, or unset, is the whole Deploy above):
+# - worker: the worker and the backfill alone, under the same state and lock (infra/aws/README.md);
+# - api: the read API alone (WAF, API stack, edge logs, release-only verification, origin and favourites smokes);
+# - alerts: the regional and edge alert stacks alone, preserving deployed worker/backfill/live/account/Panna flags;
+# - auto: classifies git changes since the per-component commits stored in state.json (infra/aws/deploy_components.py)
+#   and selects none, api, worker, alerts, or safely falls back to all.
 #
 # Environment: WORKER_DESIRED_COUNT (0, 1, or keep/unset: the count a Deploy saved when it stopped the services and could
 # not restore them, else the stack's, else 1 on a first install), BACKFILL_DESIRED_COUNT (unset: the count a Deploy saved
@@ -49,21 +50,29 @@ STATE_BUCKET="vega-v2-deploy-state-$ACCOUNT-$AWS_REGION"
 SUBNETS=subnet-0233a9567335f56ce,subnet-04c9af303f55d9718,subnet-0e72516f361932c15
 TAG=${IMAGE_TAG:-$(git rev-parse HEAD)}
 COMPONENTS=${DEPLOY_COMPONENTS:-all}
-case "$COMPONENTS" in all|worker) ;; *) echo "DEPLOY_COMPONENTS is all or worker" >&2; exit 1 ;; esac
+case "$COMPONENTS" in all|api|worker|alerts|auto) ;; *) echo "DEPLOY_COMPONENTS is all, api, worker, alerts or auto" >&2; exit 1 ;; esac
 # What is deployed is the commit $TAG and nothing else: the image, the two Lambda packages
 # and the templates are read from a clean export of that commit, never from the checkout.
 # (A checkout can be edited while the deploy runs, by hand or by a second session: the
 # change went out under a tag that does not hold it.) The export holds what the deploy
 # reads: backend, infra, and dashboard for the site's files the image and the read API share.
 if [ -z "${VEGA_V2_DEPLOY_EXPORT:-}" ]; then
+  git_dir=$(git rev-parse --absolute-git-dir 2>/dev/null || true)
   export_dir=$(mktemp -d)
   trap 'rm -rf "$export_dir"' EXIT
   git archive --format=tar "$TAG" backend infra dashboard | tar -xf - -C "$export_dir"
-  if [ "$COMPONENTS" = worker ] && ! grep -Fqx 'COMPONENTS=${DEPLOY_COMPONENTS:-all}' "$export_dir/infra/aws/deploy.sh"; then
-    echo "deploy: commit $TAG does not support worker mode" >&2
-    exit 1
+  if [ "$COMPONENTS" != all ]; then
+    if [ "$COMPONENTS" = worker ]; then
+      if ! grep -Fqx 'COMPONENTS=${DEPLOY_COMPONENTS:-all}' "$export_dir/infra/aws/deploy.sh"; then
+        echo "deploy: commit $TAG does not support worker mode" >&2
+        exit 1
+      fi
+    elif ! grep -Fq 'all|api|worker|alerts|auto' "$export_dir/infra/aws/deploy.sh"; then
+      echo "deploy: commit $TAG does not support $COMPONENTS mode" >&2
+      exit 1
+    fi
   fi
-  (cd "$export_dir" && IMAGE_TAG=$TAG VEGA_V2_DEPLOY_EXPORT=1 bash infra/aws/deploy.sh)
+  (cd "$export_dir" && IMAGE_TAG=$TAG VEGA_V2_DEPLOY_EXPORT=1 VEGA_V2_DEPLOY_GIT_DIR="$git_dir" bash infra/aws/deploy.sh)
   exit
 fi
 COUNT=${WORKER_DESIRED_COUNT:-keep}
@@ -71,15 +80,16 @@ case "$COUNT" in 0|1|keep) ;; *) echo "WORKER_DESIRED_COUNT is 0, 1 or keep" >&2
 MIGRATE_ROUNDS=${MIGRATE_WAIT_ROUNDS:-6}
 case "$MIGRATE_ROUNDS" in [1-9]|[1-9][0-9]) ;; *) echo "MIGRATE_WAIT_ROUNDS is 1 to 99" >&2; exit 1 ;; esac
 case "${BACKFILL_DESIRED_COUNT:-}" in ""|0|1) ;; *) echo "BACKFILL_DESIRED_COUNT is 0 or 1" >&2; exit 1 ;; esac
-# VI-135: what this run deploys: all (the default) or worker. A worker-only run refuses what it would not do rather than
-# leave it undone in silence.
-if [ "$COMPONENTS" = worker ]; then
+# VI-135: what this run deploys: all (the default), api, worker, alerts or auto. A partial run refuses what it would
+# not do rather than leave it undone in silence.
+if [ "$COMPONENTS" = worker ] || [ "$COMPONENTS" = api ] || [ "$COMPONENTS" = alerts ]; then
   asked=
   [ "${IMPORT_ARCHIVES:-false}" = true ] && asked+=" IMPORT_ARCHIVES=true (the archive import);"
   [ -n "${BACKFILL_DESIRED_COUNT:-}" ] && asked+=" BACKFILL_DESIRED_COUNT (the backfill keeps the stack's count);"
-  [ -n "${WAF_MODE:-}" ] && asked+=" WAF_MODE (the web ACL);"
+  [ "$COMPONENTS" != api ] && [ -n "${WAF_MODE:-}" ] && asked+=" WAF_MODE (the web ACL);"
+  [ "$COMPONENTS" != worker ] && [ "$COUNT" != keep ] && asked+=" WORKER_DESIRED_COUNT=$COUNT (the worker keeps the stack's count);"
   if [ -n "$asked" ]; then
-    echo "deploy: DEPLOY_COMPONENTS=worker deploys the worker and the backfill alone, and this run asks for more:$asked a full Deploy's (components all); nothing is changed" >&2
+    echo "deploy: DEPLOY_COMPONENTS=$COMPONENTS deploys only its own component, and this run asks for more:$asked a full Deploy's (components all); nothing is changed" >&2
     exit 1
   fi
 fi
@@ -91,7 +101,13 @@ API_COPIES=32
 # adapter (vega/live/adapters.py) and turns on the schedule that starts it.
 ARCHIVES=${ARCHIVE_SOURCES_BUCKET:-}
 role=(); [ -n "${CFN_ROLE:-}" ] && role=(--role-arn "$CFN_ROLE")
-if [ "$COMPONENTS" = all ] && [ -z "${PITCHAPI_API_KEY:-}" ] && [ -n "${PITCHAPI_API_KEY_FILE:-}" ]; then PITCHAPI_API_KEY=$(cat "$PITCHAPI_API_KEY_FILE"); export PITCHAPI_API_KEY; fi
+load_pitchapi_key() {
+  if [ -z "${PITCHAPI_API_KEY:-}" ] && [ -n "${PITCHAPI_API_KEY_FILE:-}" ]; then
+    PITCHAPI_API_KEY=$(cat "$PITCHAPI_API_KEY_FILE")
+    export PITCHAPI_API_KEY
+  fi
+}
+if [ "$COMPONENTS" = all ]; then load_pitchapi_key; fi
 [ "$(aws sts get-caller-identity --query Account --output text)" = "$ACCOUNT" ] || { echo "wrong AWS account" >&2; exit 1; }
 # The pinned archive sources live in the stack's own release bucket (data/sources/), next to
 # the function packages: nothing of the stack reads another bucket.
@@ -179,9 +195,9 @@ PREREQUISITES
   account_on=(Account=true)
   echo "account: on: every prerequisite is present; the account API is deployed at step 11 (stack vega-v2-account)"
 }
-# A worker-only run (VI-135) reads neither switch: the account API, PannaData's login and the worker stack's Account and
-# Panna stay as they are.
-if [ "$COMPONENTS" = all ]; then account_preflight; else echo "account, panna: not read (worker only: the account API, PannaData's login and the worker stack's Account and Panna are kept)"; fi
+# A partial run (VI-135) reads neither switch: the account API, PannaData's login and the worker stack's Account and
+# Panna stay as they are. An auto run defers them until it resolves to all.
+if [ "$COMPONENTS" = all ]; then account_preflight; elif [ "$COMPONENTS" != auto ]; then echo "account, panna: not read ($COMPONENTS only: the account API, PannaData's login and the worker stack's Account and Panna are kept)"; fi
 # --- end of the account preflight ---
 # --- PannaData's login (GH278, backend/panna/README.md) ---
 # One switch: SSM /vega/v2/panna-deploy (String), on or off, set by the owner. Absent, nothing of PannaData is touched.
@@ -213,13 +229,16 @@ if [ "$COMPONENTS" = all ]; then panna_preflight; fi
 # The roles of deploy-roles.yaml are the owner's (the workflow cannot update them): this Deploy needs their grants of
 # the deploy state, observability and the scoped invocation of the read API (steps 11b and 11c), version 2; a worker-only
 # run also pulls the worker's images (VI-135, ecr:GetDownloadUrlForLayer), version 3, which a full Deploy accepts too.
+DEPLOY_GRANTS=
 if [ "$COMPONENTS" = worker ]; then
   [ "$(output vega-v2-deploy-roles DeployGrants)" = 3 ] || {
     echo "deploy: stack vega-v2-deploy-roles: its output DeployGrants is not 3: a worker-only Deploy reads the migration files of the worker's images in the registry (docker pull: ecr:GetDownloadUrlForLayer); the owner updates the stack from the Mac with infra/aws/deploy-roles.yaml (infra/aws/README.md, The Deploy's grants); nothing is changed" >&2
     exit 1
   }
+  DEPLOY_GRANTS=3
 else
-  case "$(output vega-v2-deploy-roles DeployGrants)" in
+  DEPLOY_GRANTS=$(output vega-v2-deploy-roles DeployGrants)
+  case "$DEPLOY_GRANTS" in
     2|3) ;;
     *) echo "deploy: stack vega-v2-deploy-roles: its output DeployGrants is not 2 or 3: the owner updates it from the Mac with infra/aws/deploy-roles.yaml (infra/aws/README.md, One-time setup); nothing is changed" >&2
        exit 1 ;;
@@ -247,6 +266,7 @@ fi
 STATE=off STATE_ETAG= STATE_PHASE=idle STATE_OWNER= STATE_BEFORE_WORKER= STATE_BEFORE_BACKFILL= STATE_BEFORE_IMAGE= STATE_BEFORE_DIGEST=
 STATE_CHANGED=false STATE_UNSAFE=false STATE_TOOK_OVER= STATE_TOOK_OVER_AGE= STATE_HOLDER= STATE_HOLDER_PHASE= STATE_HOLDER_AGE= STATE_ABANDONED=
 STATE_MIGRATE_TOKEN= STATE_MIGRATE_PHASE= STATE_MIGRATE_ARN= STATE_MIGRATE_TASKDEF= STATE_MIGRATE_COMMAND= STATE_MIGRATE_SG= STATE_MIGRATE_ASKED= STATE_MIGRATE_SEEN=
+STATE_DEPLOYED_ALL= STATE_DEPLOYED_API= STATE_DEPLOYED_WORKER= STATE_DEPLOYED_ALERTS= STATE_DEPLOYED_SQL_SHA=
 TAKEOVER_PROOF= HOLDER_WHY=
 # Another run is known dead (FAILURE_MODES_OPTIMISATIONS.md GH157.3), never for its age and never on a word alone: a
 # GitHub run once GitHub says its attempt completed (a hosted runner's job is over, its machine gone); a workstation's run
@@ -596,11 +616,11 @@ on_exit() {
   fi
   exit "$code"
 }
-# A worker-only run's exit (VI-135): it never restores nor resets anything. What a full Deploy left in the state (services
+# A partial run's exit (VI-135): it never restores nor resets anything. What a full Deploy left in the state (services
 # it stopped and their saved counts, a candidate that may be on the stack, a migrate task not settled) is released as it
 # was found, for the next full Deploy; otherwise the state is released idle.
 inherited() { [ "$STATE_PHASE" = stopped ] || [ -n "$STATE_MIGRATE_TOKEN" ] || [ "$STATE_UNSAFE" = true ] || [ "$STATE_CHANGED" = true ]; }
-on_exit_worker() {
+on_exit_partial() {
   local code=$?
   trap - EXIT
   if [ "$code" != 0 ] && [ "$STATE" = on ]; then
@@ -608,38 +628,72 @@ on_exit_worker() {
   fi
   exit "$code"
 }
-if [ "$COMPONENTS" = worker ]; then trap on_exit_worker EXIT; else trap on_exit EXIT; fi
+if [ "$COMPONENTS" = all ]; then trap on_exit EXIT; else trap on_exit_partial EXIT; fi
 trap 'exit 130' INT TERM HUP
 take_state
-# A worker-only run starts only from a state no full Deploy left unfinished, before any operation is awaited or a migrate
+# VI-135: auto mode resolves to none, api, worker, alerts or safely falls back to all from committed git diffs against
+# the deployed commits recorded in state.json (infra/aws/deploy_components.py).
+if [ "$COMPONENTS" = auto ]; then
+  auto_flags=()
+  inherited && auto_flags=(--inherited)
+  auto_out=$(python3 infra/aws/deploy_components.py decide \
+    --git-dir "${VEGA_V2_DEPLOY_GIT_DIR:-}" --target "$TAG" \
+    --deployed-all "$STATE_DEPLOYED_ALL" --deployed-api "$STATE_DEPLOYED_API" \
+    --deployed-worker "$STATE_DEPLOYED_WORKER" --deployed-alerts "$STATE_DEPLOYED_ALERTS" \
+    --waf-mode "${WAF_MODE:-}" --worker-count "$COUNT" \
+    --backfill-count "${BACKFILL_DESIRED_COUNT:-}" --import-archives "${IMPORT_ARCHIVES:-false}" \
+    --deploy-grants "$DEPLOY_GRANTS" ${auto_flags[@]+"${auto_flags[@]}"})
+  eval "$auto_out"
+  if [ "$AUTO_COMPONENT" = none ]; then
+    echo "deploy: auto: no backend component changed ($AUTO_REASON); nothing to deploy"
+    release_state --done
+    echo "done"
+    exit 0
+  fi
+  COMPONENTS=$AUTO_COMPONENT
+  echo "deploy: auto: selected $COMPONENTS ($AUTO_REASON)"
+  if [ "$COMPONENTS" = all ]; then
+    load_pitchapi_key
+    account_preflight
+    panna_preflight
+    trap on_exit EXIT
+  fi
+fi
+# A partial run starts only from a state no full Deploy left unfinished, before any operation is awaited or a migrate
 # task settled (settle_migrate could replay one).
-if [ "$COMPONENTS" = worker ] && inherited; then
+if [ "$COMPONENTS" != all ] && inherited; then
   left=
   [ "$STATE_PHASE" = stopped ] && left+=" the worker and the backfill stopped by a full Deploy (saved: worker ${STATE_BEFORE_WORKER:-?}, backfill ${STATE_BEFORE_BACKFILL:-?}), which the next full Deploy starts once its migrations succeed;"
   [ -n "$STATE_MIGRATE_TOKEN" ] && left+=" the migrate task $STATE_MIGRATE_TOKEN, not settled, which the next full Deploy settles first;"
   { [ "$STATE_CHANGED" = true ] || [ "$STATE_UNSAFE" = true ]; } && left+=" a candidate that may be on the worker stack (changed $STATE_CHANGED, unsafe $STATE_UNSAFE);"
-  echo "deploy: worker only: the Deploy state holds what a full Deploy left:$left a worker-only run neither restores nor resets it: run the Deploy with components all; nothing is changed" >&2
+  echo "deploy: $COMPONENTS only: the Deploy state holds what a full Deploy left:$left a $COMPONENTS-only run neither restores nor resets it: run the Deploy with components all; nothing is changed" >&2
   exit 1
 fi
-# The worker stack as it is: absent (a first install), else its parameters; any other answer stops here. A stack in
-# REVIEW_IN_PROGRESS was never created (a first install's change set never executed).
-WORKER_STACK=
-if call cloudformation describe-stacks --stack-name vega-v2-worker --query 'Stacks[0].StackStatus' --output text; then
-  WORKER_STACK=$AWS_OUT
-  [ "$WORKER_STACK" = REVIEW_IN_PROGRESS ] && { echo "deploy: the stack vega-v2-worker is REVIEW_IN_PROGRESS (never created): a first install"; WORKER_STACK=; }
-elif ! { [ "$AWS_CODE" = ValidationError ] && [[ $AWS_ERROR == *"does not exist"* ]]; }; then
-  echo "deploy: the stack vega-v2-worker could not be read ($AWS_CODE): nothing is changed" >&2
-  exit 1
-fi
-# A worker-only run changes the worker stack alone: its operation in progress is the one it awaits.
-if [ "$COMPONENTS" = worker ]; then STACKS="vega-v2-worker:$AWS_REGION"; fi
-reconcile
 worker_param() {
   call cloudformation describe-stacks --stack-name vega-v2-worker --query "Stacks[0].Parameters[?ParameterKey=='$1'].ParameterValue" --output text ||
     { echo "deploy: the stack vega-v2-worker could not be read ($AWS_CODE): nothing is changed" >&2; exit 1; }
   [ "$AWS_OUT" = None ] && AWS_OUT=
   printf '%s' "$AWS_OUT"
 }
+# The worker stack as it is (when needed by all or worker): absent (a first install), else its parameters; any other
+# answer stops here. A stack in REVIEW_IN_PROGRESS was never created (a first install's change set never executed).
+WORKER_STACK=
+if [ "$COMPONENTS" = all ] || [ "$COMPONENTS" = worker ]; then
+  if call cloudformation describe-stacks --stack-name vega-v2-worker --query 'Stacks[0].StackStatus' --output text; then
+    WORKER_STACK=$AWS_OUT
+    [ "$WORKER_STACK" = REVIEW_IN_PROGRESS ] && { echo "deploy: the stack vega-v2-worker is REVIEW_IN_PROGRESS (never created): a first install"; WORKER_STACK=; }
+  elif ! { [ "$AWS_CODE" = ValidationError ] && [[ $AWS_ERROR == *"does not exist"* ]]; }; then
+    echo "deploy: the stack vega-v2-worker could not be read ($AWS_CODE): nothing is changed" >&2
+    exit 1
+  fi
+fi
+# A partial run changes its own stacks alone: their operations in progress are the ones it awaits.
+case "$COMPONENTS" in
+  worker) STACKS="vega-v2-worker:$AWS_REGION" ;;
+  api)    STACKS="vega-v2-waf:us-east-1 vega-v2-api:$AWS_REGION vega-v2-edge-logs:us-east-1" ;;
+  alerts) STACKS="vega-v2-alerts:$AWS_REGION vega-v2-alerts-edge:us-east-1" ;;
+esac
+reconcile
 CUR_IMAGE= CUR_COUNT=0 CUR_BACKFILL=0 CUR_SECRETS= CUR_DIGEST=
 if [ -n "$WORKER_STACK" ]; then
   call cloudformation describe-stacks --stack-name vega-v2-worker --query 'Stacks[0].Parameters[].ParameterKey' --output text ||
@@ -651,13 +705,15 @@ fi
 # The repository, and the release bucket beside it, as they are before any change (GH157-d, GH157-s): a first install
 # when neither the worker stack nor the repository exists; the bucket missing beside either is not one.
 REPO=
-if call ecr describe-repositories --repository-names vega-v2-worker --query 'repositories[0].repositoryName' --output text; then
-  REPO=present
-elif [ "$AWS_CODE" = RepositoryNotFoundException ]; then
-  REPO=absent
-else
-  echo "deploy: the repository vega-v2-worker could not be read ($AWS_CODE): nothing is stopped" >&2
-  exit 1
+if [ "$COMPONENTS" = all ] || [ "$COMPONENTS" = worker ]; then
+  if call ecr describe-repositories --repository-names vega-v2-worker --query 'repositories[0].repositoryName' --output text; then
+    REPO=present
+  elif [ "$AWS_CODE" = RepositoryNotFoundException ]; then
+    REPO=absent
+  else
+    echo "deploy: the repository vega-v2-worker could not be read ($AWS_CODE): nothing is stopped" >&2
+    exit 1
+  fi
 fi
 if [ "$COMPONENTS" = all ] && { [ -n "$WORKER_STACK" ] || [ "$REPO" = present ]; }; then
   if ! call s3api head-bucket --bucket "$RELEASES"; then
@@ -743,7 +799,7 @@ if [ "$COMPONENTS" = worker ]; then
     *) echo "deploy: worker only: the images' migration files could not be read (above). Check repository access and the pinned images. A full Deploy refreshes expired pins" >&2; exit 1 ;;
   esac
   echo "== W3. Update worker ($COUNT tasks) and backfill ($BACKFILL tasks) to image $IMAGE"
-  hold_state
+  set_state deployed.worker=dirty
   if ! previous_template ImageTag="$IMAGE"; then
     echo "deploy: worker only: the update of vega-v2-worker did not complete (${AWS_CODE:-its waiter}): its outcome is CloudFormation's (the stack may hold the candidate already); nothing else is changed and the run ends without done. The next Deploy awaits any operation on the stack before it changes anything; a worker-only Deploy of this commit then finds the update made, or makes it once" >&2
     exit 1
@@ -759,11 +815,73 @@ if [ "$COMPONENTS" = worker ]; then
   if [ -n "$failed" ]; then echo "worker stack: FAILED:$failed"; else echo "worker stack: ImageTag, TaskImageTag, DesiredCount, BackfillDesiredCount and TemplateDigest as deployed"; fi
   node infra/aws/verify-deploy.mjs --services "vega-v2-worker=$COUNT@$(output vega-v2-worker WorkerTaskDefinition),vega-v2-backfill=$BACKFILL@$(output vega-v2-worker BackfillTaskDefinition)" || failed+=" services"
   [ -z "$failed" ] || { echo "deploy: FAILED the checks above: the worker stack keeps what it was given; the run ends without done" >&2; exit 1; }
-  release_state --done
+  release_state --done deployed.worker="$TAG"
   echo "done"
   exit 0
 fi
 # --- end of the worker alone ---
+# --- VI-135: read API alone (DEPLOY_COMPONENTS=api) and alerts alone (DEPLOY_COMPONENTS=alerts) ---
+if [ "$COMPONENTS" = api ]; then
+  stack_status vega-v2-api "$AWS_REGION"
+  case "$STATUS" in
+    ""|REVIEW_IN_PROGRESS)
+      echo "deploy: api only: the stack vega-v2-api does not exist (a first install): a full Deploy creates it; nothing is changed" >&2
+      exit 1 ;;
+    CREATE_COMPLETE|UPDATE_COMPLETE|UPDATE_ROLLBACK_COMPLETE|IMPORT_COMPLETE|IMPORT_ROLLBACK_COMPLETE) ;;
+    *)
+      echo "deploy: api only: the stack vega-v2-api is $STATUS: CloudFormation cannot update it now; nothing is changed" >&2
+      exit 1 ;;
+  esac
+  if ! call s3api head-bucket --bucket "$RELEASES"; then
+    echo "deploy: api only: the release bucket $RELEASES could not be read ($AWS_CODE): nothing is changed" >&2
+    exit 1
+  fi
+  if [ -z "$STATE_DEPLOYED_SQL_SHA" ]; then
+    echo "deploy: api only: the Deploy state records no SQL migration digest from a full Deploy: run a full Deploy (components all) first; nothing is changed" >&2
+    exit 1
+  fi
+  cand_sql_sha=$(python3 infra/aws/deploy_components.py sql-digest)
+  if [ "$cand_sql_sha" != "$STATE_DEPLOYED_SQL_SHA" ]; then
+    echo "deploy: api only: the candidate's migration files differ from the last full Deploy (${STATE_DEPLOYED_SQL_SHA:0:12} vs ${cand_sql_sha:0:12}): run a full Deploy (components all); nothing is changed" >&2
+    exit 1
+  fi
+  public_read_flags=()
+elif [ "$COMPONENTS" = alerts ]; then
+  stack_status vega-v2-worker "$AWS_REGION"
+  case "$STATUS" in
+    ""|REVIEW_IN_PROGRESS)
+      echo "deploy: alerts only: the stack vega-v2-worker does not exist (a first install): a full Deploy creates it; nothing is changed" >&2
+      exit 1 ;;
+  esac
+  stack_status vega-v2-api "$AWS_REGION"
+  case "$STATUS" in
+    ""|REVIEW_IN_PROGRESS)
+      echo "deploy: alerts only: the stack vega-v2-api does not exist (a first install): a full Deploy creates it; nothing is changed" >&2
+      exit 1 ;;
+  esac
+  COUNT=$(worker_param DesiredCount)
+  BACKFILL=$(worker_param BackfillDesiredCount)
+  if ! [[ $COUNT =~ ^[01]$ && $BACKFILL =~ ^[01]$ ]]; then
+    echo "deploy: alerts only: the worker stack's counts are not 0 or 1 (DesiredCount '$COUNT', BackfillDesiredCount '$BACKFILL'); nothing is changed" >&2
+    exit 1
+  fi
+  account_param=$(worker_param Account)
+  [ "$account_param" = true ] && account_on=(Account=true)
+  panna_param=$(worker_param Panna)
+  [ -n "$panna_param" ] && panna_on=(Panna="$panna_param")
+  media=$(output vega-v2-api ApiOrigin)
+  dist_id=$(output vega-v2-api DistributionId)
+  if [ -z "$media" ] || [ "$media" = None ] || [ -z "$dist_id" ] || [ "$dist_id" = None ]; then
+    echo "deploy: alerts only: the stack vega-v2-api must export ApiOrigin and DistributionId; nothing is changed" >&2
+    exit 1
+  fi
+  if [ -z "${LIVE_PROVIDER:-}" ]; then
+    if call cloudformation describe-stacks --stack-name vega-v2-alerts --query "Stacks[0].Parameters[?ParameterKey=='WatchLive'].ParameterValue" --output text && [ "$AWS_OUT" = true ]; then
+      LIVE_PROVIDER=deployed
+    fi
+  fi
+fi
+if [ "$COMPONENTS" = all ]; then
 # A first install's target (GH157.3): saved as a stop's counts are, before anything is created; a failure afterwards
 # leaves it for the next run (keep). Never written over saved counts.
 if [ -z "$WORKER_STACK" ] && [ "$REPO" = absent ] && [ "$STATE_PHASE" != stopped ]; then
@@ -795,6 +913,7 @@ fi
 # --- end of the Deploy's state ---
 
 echo "== 1. Database vega-football-db-postgres (about 10 minutes the first time)"
+set_state deployed.all=dirty deployed.sql_sha=dirty
 # Account=true once the account is on (its store's security group); unset, the stack keeps its value.
 database=(); [ "$ACCOUNT" = on ] && database=(--parameter-overrides Account=true)
 stack vega-v2-database database.yaml ${database[@]+"${database[@]}"}
@@ -830,7 +949,8 @@ migrate_task() {
   local command=${1:-full} token taskdef sg seen
   settle_migrate
   busy_migrations
-  token="vm-$(date +%s)-$$"
+  MIGRATE_SEQ=$(( ${MIGRATE_SEQ:-0} + 1 ))
+  token="vm-$(date +%s)-${MIGRATE_SEQ}$$"
   taskdef=$(output vega-v2-worker MigrationTaskDefinition)
   sg=$(output vega-v2-database WorkerSecurityGroup)
   if [ -z "$taskdef" ] || [ "$taskdef" = None ]; then
@@ -911,10 +1031,28 @@ hold_state
 live_zip=$(python3 infra/aws/package_api.py "${RUNNER_TEMP:-$(mktemp -d)}/live-package" live | tail -1)
 live_key="releases/v2-live/$(basename "$live_zip")"
 aws s3 cp "$live_zip" "s3://$RELEASES/$live_key" >/dev/null
-# The browser key is renewed for 360 days on every deploy (AppSync allows 365 at most).
-expires=$(( ( $(date +%s) / 3600 ) * 3600 + 360 * 86400 ))
+# GH #198: reuse ApiKeyExpires while >= 300 days remain (AppSync allows 365 at most) and keep the existing
+# ImageTag while LIVE_PROVIDER is empty so an unchanged live stack resolves to an empty changeset.
+now_epoch=$(date +%s)
+live_expires=$(aws cloudformation describe-stacks --stack-name vega-v2-live \
+  --query "Stacks[0].Parameters[?ParameterKey=='ApiKeyExpires'].ParameterValue" --output text 2>/dev/null || true)
+if [[ "$live_expires" =~ ^[0-9]+$ ]] && [ "$live_expires" -ge $(( now_epoch + 300 * 86400 )) ]; then
+  expires=$live_expires
+else
+  expires=$(( ( now_epoch / 3600 ) * 3600 + 360 * 86400 ))
+fi
+live_image=$IMAGE
+if [ -z "${LIVE_PROVIDER:-}" ]; then
+  existing_live_image=$(aws cloudformation describe-stacks --stack-name vega-v2-live \
+    --query "Stacks[0].Parameters[?ParameterKey=='ImageTag'].ParameterValue" --output text 2>/dev/null || true)
+  if [ -n "$existing_live_image" ] && [ "$existing_live_image" != None ]; then
+    live_image=$existing_live_image
+  fi
+fi
 stack vega-v2-live live.yaml --capabilities CAPABILITY_IAM \
-  --parameter-overrides ImageTag="$IMAGE" ReleaseKey="$live_key" ApiKeyExpires="$expires" LiveProvider="${LIVE_PROVIDER:-}"
+  --parameter-overrides ImageTag="$live_image" ReleaseKey="$live_key" ApiKeyExpires="$expires" LiveProvider="${LIVE_PROVIDER:-}"
+fi
+if [ "$COMPONENTS" = all ] || [ "$COMPONENTS" = api ]; then
 echo "== 7. Read API package"
 hold_state
 npm ci --prefix backend/api >/dev/null
@@ -926,7 +1064,7 @@ aws s3 cp "$zip" "s3://$RELEASES/$key" >/dev/null
 # us-east-1 only. Its mode is kept unless WAF_MODE names one; the site's server key
 # (/vega/v2/edge-key) takes the site's own reads out of the counts.
 echo "== 7b. Web ACL of the distribution (us-east-1, mode ${WAF_MODE:-kept})"
-hold_state
+if [ "$COMPONENTS" = api ]; then set_state deployed.api=dirty; else hold_state; fi
 edge=$(aws ssm get-parameter --name /vega/v2/edge-key --with-decryption --query Parameter.Value --output text)
 [ -n "${GITHUB_ACTIONS:-}" ] && echo "::add-mask::$edge"
 waf_mode=(); [ -n "${WAF_MODE:-}" ] && waf_mode=(Mode="$WAF_MODE")
@@ -953,11 +1091,14 @@ echo "read API: $media"
 echo "== 8b. Access logs of the distribution (us-east-1, vega-v2-api-access, 14 days)"
 hold_state
 stack vega-v2-edge-logs edge-logs.yaml --region us-east-1 --parameter-overrides DistributionId="$(output vega-v2-api DistributionId)"
-if [ "${IMPORT_ARCHIVES:-false}" = true ] && [ -n "$ARCHIVES" ]; then
+fi
+if [ "$COMPONENTS" = all ] && [ "${IMPORT_ARCHIVES:-false}" = true ] && [ -n "$ARCHIVES" ]; then
   echo "== 9. Historical archives (runs for a while; logs /ecs/vega-v2-worker, prefix archives)"
   hold_state
   run_task vega-v2-archives
 fi
+if [ "$COMPONENTS" = all ] || [ "$COMPONENTS" = alerts ]; then
+if [ "$COMPONENTS" = alerts ]; then set_state deployed.alerts=dirty; fi
 # --- Alerts (alerts.yaml here, alerts-edge.yaml in us-east-1; README, Alerts) ---
 # After the read API stack: the edge stack names its distribution. The addresses are never
 # in the repository: SSM /vega/v2/alert-email, set once by the account owner, one address
@@ -987,10 +1128,16 @@ stack vega-v2-alerts alerts.yaml --parameter-overrides AlertEmail="$alert_email"
 stack vega-v2-alerts-edge alerts-edge.yaml --region us-east-1 --parameter-overrides AlertEmail="$alert_email" AlertEmail2="$alert_email2" \
   DistributionId="$(output vega-v2-api DistributionId)" ApiDomain="${media#https://}"
 # --- end of alerts ---
+fi
+if [ "$COMPONENTS" = alerts ]; then
+  release_state --done deployed.alerts="$TAG"
+  echo "done"
+  exit 0
+fi
 # --- Account API (VI-38): last, so that its failure leaves everything else deployed. It imports
 # the database's security group (step 1) and its store connects as the login the migrate task set
 # (step 5). Secrets reach the stack as NoEcho parameters, as the read API's URL does (step 8).
-if [ "$ACCOUNT" = on ]; then
+if [ "$COMPONENTS" = all ] && [ "$ACCOUNT" = on ]; then
   echo "== 11. Account API: front and store (stack vega-v2-account)"
   hold_state
   npm ci --prefix backend/account >/dev/null
@@ -1023,11 +1170,16 @@ fi
 # the worker and the backfill on the task definitions just deployed. Each check runs whatever the other answers; a
 # failure ends the run without "done" once step 12 has run too. Everything above stays deployed. The home's personal
 # read is step 12's alone.
-echo "== 11b. The deployment as served: the read API's release, /api/health, the worker and the backfill"
 release=${key#releases/v2-api/}; release=${release%.zip}
 failed_checks=
-node infra/aws/verify-deploy.mjs "$media" --release "$release" \
-  --services "vega-v2-worker=$COUNT@$(output vega-v2-worker WorkerTaskDefinition),vega-v2-backfill=$BACKFILL@$(output vega-v2-worker BackfillTaskDefinition)" || failed_checks=11b
+if [ "$COMPONENTS" = api ]; then
+  echo "== 11b. The deployment as served: the read API's release and /api/health"
+  node infra/aws/verify-deploy.mjs "$media" --release "$release" || failed_checks=11b
+else
+  echo "== 11b. The deployment as served: the read API's release, /api/health, the worker and the backfill"
+  node infra/aws/verify-deploy.mjs "$media" --release "$release" \
+    --services "vega-v2-worker=$COUNT@$(output vega-v2-worker WorkerTaskDefinition),vega-v2-backfill=$BACKFILL@$(output vega-v2-worker BackfillTaskDefinition)" || failed_checks=11b
+fi
 echo "== 11c. Public reads of the deployed Lambda (without CloudFront)"
 node infra/aws/smoke-public-reads.mjs --release "$release" ${public_read_flags[@]+"${public_read_flags[@]}"} || failed_checks="${failed_checks:+$failed_checks and }11c"
 # The home's personal read, as the site asks it, for a followed club, player and both, through the distribution
@@ -1036,5 +1188,10 @@ node infra/aws/smoke-public-reads.mjs --release "$release" ${public_read_flags[@
 echo "== 12. The home's personal read (a club, a player, both)"
 node infra/aws/smoke-favourites.mjs "$media" ${SMOKE_TEAM:+--team "$SMOKE_TEAM"} ${SMOKE_PLAYER:+--player "$SMOKE_PLAYER"}
 [ -z "$failed_checks" ] || { echo "deploy: FAILED the checks of step $failed_checks above: everything is deployed; the run ends without done" >&2; exit 1; }
-release_state --done
+if [ "$COMPONENTS" = api ]; then
+  release_state --done deployed.api="$TAG"
+else
+  sql_sha=$(python3 infra/aws/deploy_components.py sql-digest)
+  release_state --done deployed.all="$TAG" deployed.api="$TAG" deployed.worker="$TAG" deployed.alerts="$TAG" deployed.sql_sha="$sql_sha"
+fi
 echo "done"

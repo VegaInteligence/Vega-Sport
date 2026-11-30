@@ -43,18 +43,18 @@ export function normalizeHomeState(input) {
   };
   const favoriteLeagueIds = collect(
     p.favoriteLeagueIds,
-    /^l_[A-Za-z0-9]{6}$/,
+    /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/,
     200,
   );
   const personalTeams = collect(
     input.personalTeams,
-    /^t_[A-Za-z0-9]{6}$/,
+    /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/,
     100,
     true,
   );
   const personalPlayers = collect(
     input.personalPlayers,
-    /^p_[A-Za-z0-9]{6}$/,
+    /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/,
     100,
     true,
   );

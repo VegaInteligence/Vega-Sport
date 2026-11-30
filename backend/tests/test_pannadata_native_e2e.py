@@ -1,0 +1,1946 @@
+"""End-to-end tests for native PannaData (A+B+C+D) ingestion into Vega core.* (GH278 / VI-177).
+
+Covers failure modes PN-01 through PN-26 in backend/vega/panna/FAILURE_MODES.md.
+Written BEFORE migrations 187-188, store guards, reconciliation, and ingestion modules.
+
+Run against a disposable local PostgreSQL 18 database:
+  VEGA_V2_PANNADATA_E2E_DSN=postgresql://postgres:...@127.0.0.1:5432/vega_v2_pannadata_e2e \
+    PYTHONPATH=backend:backend/tests python3 -m unittest -v test_pannadata_native_e2e
+"""
+
+from datetime import date, datetime, timezone
+import hashlib
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from urllib.parse import urlparse
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+try:
+    import psycopg
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+except ImportError:
+    psycopg = None
+    pa = None
+    pq = None
+
+DSN = os.environ.get("VEGA_V2_PANNADATA_E2E_DSN")
+
+
+def _write_parquet(directory: Path, name: str, columns: dict, schema=None) -> Path:
+    path = directory / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if schema is not None:
+        table = pa.table(columns, schema=schema)
+    else:
+        table = pa.table(columns)
+    pq.write_table(table, path)
+    return path
+
+
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _asset_entry(tag: str, path: Path, updated_at: str = "2026-11-28T14:20:00Z") -> dict:
+    return {
+        "release_tag": tag,
+        "name": path.name,
+        "size": path.stat().st_size,
+        "updated_at": updated_at,
+        "sha256": _file_sha256(path),
+        "path": str(path),
+        "url": f"file://{path}",
+    }
+
+
+def _build_fixture_catalog(root: Path) -> list[dict]:
+    """Build realistic minimal Parquet files covering A+B+C+D and every edge case."""
+    assets = []
+    opta_dir = root / "opta-latest"
+    fbref_dir = root / "fbref-latest"
+    understat_dir = root / "understat-latest"
+
+    # --- A. opta_fixtures.parquet (27 columns) ---
+    # Matches:
+    # 1. m_opta_psg_roma: existing PitchAPI match (PSG vs Roma in UCL 2025-2026, PitchAPI had NULL HT score)
+    # 2. m_opta_ars_che: existing PitchAPI match (Arsenal vs Chelsea in EPL 2025-2026)
+    # 3. m_opta_old_2020: historical 2020-2021 match -> MUST BE EXCLUDED (PN-20)
+    # 4. m_opta_euro_2020: Euro 2020 played in 2021 -> sporting_season 2020/2021 -> EXCLUDED (PN-20)
+    # 5. m_opta_afcon_2021: AFCON 2021 played in Jan 2022 -> sporting_season 2021/2022 -> INCLUDED (PN-20)
+    # 6. m_opta_new_clubs: two brand-new Opta-only clubs in Ligue 1 2025-2026 -> auto-created (PN-13, PN-17)
+    # 7. m_opta_ambig: involves ambiguous club "Rangers" with no prior schedule proof & 2 candidates -> quarantined (PN-14)
+    # 8. m_opta_self: corrupted self-match where home_team_id == away_team_id -> quarantined (PN-15)
+    fixtures = _write_parquet(opta_dir, "opta_fixtures.parquet", {
+        "match_id": [
+            "opta_m_psg_roma",
+            "opta_m_ars_che",
+            "opta_m_old_2020",
+            "opta_m_euro_2020",
+            "opta_m_afcon_2021",
+            "opta_m_new_clubs",
+            "opta_m_ambig",
+            "opta_m_self",
+        ],
+        "match_date": [
+            "2025-11-25",
+            "2025-11-26",
+            "2021-05-01",
+            "2021-06-15",
+            "2022-01-14",
+            "2025-11-27",
+            "2025-11-27",
+            "2025-11-27",
+        ],
+        "match_status": ["Played", "Played", "Played", "Played", "Played", "Played", "Played", "Played"],
+        "home_team": [
+            "Paris Saint-Germain",
+            "Arsenal",
+            "Paris Saint-Germain",
+            "France",
+            "Senegal",
+            "FC Annecy",
+            "Rangers",
+            "Paris Saint-Germain",
+        ],
+        "away_team": [
+            "AS Roma",
+            "Chelsea",
+            "AS Roma",
+            "Germany",
+            "Guinea",
+            "USL Dunkerque",
+            "FC Annecy",
+            "Paris Saint-Germain",
+        ],
+        "home_team_id": [
+            "opta_t_psg",
+            "opta_t_ars",
+            "opta_t_psg",
+            "opta_t_fra",
+            "opta_t_sen",
+            "opta_t_annecy",
+            "opta_t_rangers_ambig",
+            "opta_t_psg",
+        ],
+        "away_team_id": [
+            "opta_t_roma",
+            "opta_t_che",
+            "opta_t_roma",
+            "opta_t_ger",
+            "opta_t_gui",
+            "opta_t_dunkerque",
+            "opta_t_annecy",
+            "opta_t_psg",
+        ],
+        "home_score": ["2", "3", "1", "1", "0", "1", "2", "1"],
+        "away_score": ["2", "1", "0", "0", "0", "0", "1", "1"],
+        "home_score_ht": ["1", "2", "0", "1", "0", "1", "1", "0"],
+        "away_score_ht": ["1", "0", "0", "0", "0", "0", "0", "0"],
+        "competition": [
+            "UCL",
+            "EPL",
+            "UCL",
+            "UEFA_Euros",
+            "AFCON",
+            "Ligue_1",
+            "Intl_Friendlies",
+            "Ligue_1",
+        ],
+        "season": [
+            "2025-2026",
+            "2025-2026",
+            "2020-2021",
+            "2020",
+            "2021",
+            "2025-2026",
+            "2025-2026",
+            "2025-2026",
+        ],
+        "venue_id": ["v1", "v2", "v1", "v3", "v4", "v5", "v6", "v1"],
+        "venue_name": [
+            "Parc des Princes",
+            "Emirates Stadium",
+            "Parc des Princes",
+            "Allianz Arena",
+            "Kouekong Stadium",
+            "Parc des Sports",
+            "Neutral Park",
+            "Parc des Princes",
+        ],
+        "venue_latitude": [48.8414, 51.5549, 48.8414, 48.2188, 5.47, 45.91, None, 48.8414],
+        "venue_longitude": [2.2530, -0.1084, 2.2530, 11.6247, 10.42, 6.12, None, 2.2530],
+        "venue_neutral": [False, False, False, True, True, False, True, False],
+        "local_date": ["2025-11-25", "2025-11-26", "2021-05-01", "2021-06-15", "2022-01-14", "2025-11-27", "2025-11-27", "2025-11-27"],
+        "local_time": ["21:00:00", "20:00:00", "21:00:00", "21:00:00", "14:00:00", "19:00:00", "18:00:00", "21:00:00"],
+        "match_week": ["5", "12", "10", "1", "2", "13", None, "14"],
+        "coverage_level": ["15", "15", "15", "15", "13", "15", "13", "15"],
+        "var": ["yes", "yes", "yes", "yes", "yes", "yes", None, "yes"],
+        "referee_id": ["ref_1", "ref_2", "ref_1", "ref_3", "ref_4", "ref_5", None, "ref_1"],
+        "referee_name": ["Clement Turpin", "Michael Oliver", "Clement Turpin", "Carlos del Cerro", "Bamlak Tessema", "Francois Letexier", None, "Clement Turpin"],
+        "attendance": [47926.0, 60260.0, 0.0, 14000.0, 5000.0, 12500.0, float("nan"), 47000.0],
+        "match_officials_json": [None, None, None, None, None, None, None, None],
+    })
+    assets.append(_asset_entry("opta-latest", fixtures))
+
+    # --- A. opta_players.parquet (14 columns) ---
+    players = _write_parquet(opta_dir, "opta_players.parquet", {
+        "player_id": ["opta_p_dembele", "opta_p_dybala", "opta_p_saka", "opta_p_new_fr", "opta_p_dob_match"],
+        "player_name": ["Ousmane Dembele", "Paulo Dybala", "Bukayo Saka", "Lucas Nouveau", "Vitinha Ferreira"],
+        "first_name": ["Ousmane", "Paulo", "Bukayo", "Lucas", "Vitor"],
+        "last_name": ["Dembele", "Dybala", "Saka", "Nouveau", "Ferreira"],
+        "dob": [date(1997, 5, 15), date(1993, 11, 15), date(2001, 9, 5), date(2003, 3, 10), date(2000, 2, 13)],
+        "dob_source": ["opta", "opta", "opta", "opta", "opta"],
+        "nationality": ["FRA", "ARG", "ENG", "FRA", "POR"],
+        "nationality_source": ["opta", "opta", "opta", "opta", "opta"],
+        "height_cm": [178.0, 177.0, 178.0, 182.0, 172.0],
+        "height_source": ["opta", "opta", "opta", "opta", "opta"],
+        "n_matches": [200, 250, 180, 40, 150],
+        "first_match_date": ["2021-08-15"] * 5,
+        "last_match_date": ["2025-11-27"] * 5,
+        "built_at": ["2026-11-28T14:18:30Z"] * 5,
+    })
+    assets.append(_asset_entry("opta-latest", players))
+
+    # --- A. squads.parquet (7 columns) ---
+    squads = _write_parquet(opta_dir, "squads.parquet", {
+        "player_id": ["opta_p_dembele", "opta_p_new_fr"],
+        "team": ["Paris Saint-Germain", "FC Annecy"],
+        "team_id": ["opta_t_psg", "opta_t_annecy"],
+        "league": ["Ligue_1", "Ligue_1"],
+        "position": ["Striker", "Midfielder"],
+        "season": ["2025-2026", "2025-2026"],
+        "build_id": ["b1", "b1"],
+    })
+    assets.append(_asset_entry("opta-latest", squads))
+
+    # --- B. opta_lineups.parquet (25 columns) ---
+    lineups = _write_parquet(opta_dir, "opta_lineups.parquet", {
+        "match_id": ["opta_m_psg_roma", "opta_m_psg_roma", "opta_m_ars_che", "opta_m_new_clubs", "opta_m_old_2020"],
+        "match_date": ["2025-11-25", "2025-11-25", "2025-11-26", "2025-11-27", "2021-05-01"],
+        "player_id": ["opta_p_dembele", "opta_p_dybala", "opta_p_saka", "opta_p_new_fr", "opta_p_dembele"],
+        "player_name": ["Ousmane Dembele", "Paulo Dybala", "Bukayo Saka", "Lucas Nouveau", "Ousmane Dembele"],
+        "team_id": ["opta_t_psg", "opta_t_roma", "opta_t_ars", "opta_t_annecy", "opta_t_psg"],
+        "team_name": ["Paris Saint-Germain", "AS Roma", "Arsenal", "FC Annecy", "Paris Saint-Germain"],
+        "team_position": ["home", "away", "home", "home", "home"],
+        "position": ["Striker", "Attacking Midfielder", "Striker", "Midfielder", "Striker"],
+        "position_side": ["Right", "Centre", "Right", "Centre", "Right"],
+        "formation_place": ["9", "10", "7", "8", "9"],
+        "shirt_number": [10.0, 21.0, 7.0, 8.0, 10.0],
+        "is_starter": [True, True, True, True, True],
+        "minutes_played": [90.0, 82.0, 90.0, 90.0, 90.0],
+        "sub_on_minute": [float("nan"), float("nan"), float("nan"), float("nan"), float("nan")],
+        "sub_off_minute": [float("nan"), 82.0, float("nan"), float("nan"), float("nan")],
+        "competition": ["UCL", "UCL", "EPL", "Ligue_1", "UCL"],
+        "season": ["2025-2026", "2025-2026", "2025-2026", "2025-2026", "2020-2021"],
+        "sub_position": [None, None, None, None, None],
+        "captain": [False, True, True, False, False],
+        "known_name": ["O. Dembele", "P. Dybala", "B. Saka", "L. Nouveau", "O. Dembele"],
+        "short_first_name": ["O.", "P.", "B.", "L.", "O."],
+        "short_last_name": ["Dembele", "Dybala", "Saka", "Nouveau", "Dembele"],
+        "team_average_age": [25.4, 27.1, 24.8, 23.5, 26.0],
+        "team_kit_json": [None] * 5,
+        "team_official_json": ['{"name":"Luis Enrique"}', '{"name":"Claudio Ranieri"}', '{"name":"Mikel Arteta"}', None, None],
+    })
+    assets.append(_asset_entry("opta-latest", lineups))
+
+    # --- B. opta_events.parquet (16 columns) ---
+    events = _write_parquet(opta_dir, "opta_events.parquet", {
+        "match_id": ["opta_m_psg_roma", "opta_m_psg_roma", "opta_m_ars_che"],
+        "event_type": ["goal", "yellow card", "goal"],
+        "minute": [23.0, 61.0, 15.0],
+        "second": [12.0, 4.0, 30.0],
+        "team_id": ["opta_t_psg", "opta_t_roma", "opta_t_ars"],
+        "player_id": ["opta_p_dembele", "opta_p_dybala", "opta_p_saka"],
+        "player_name": ["Ousmane Dembele", "Paulo Dybala", "Bukayo Saka"],
+        "player_on_id": [None, None, None],
+        "player_on_name": [None, None, None],
+        "player_off_id": [None, None, None],
+        "player_off_name": [None, None, None],
+        "assist_player_id": [None, None, None],
+        "assist_player_name": [None, None, None],
+        "competition": ["UCL", "UCL", "EPL"],
+        "season": ["2025-2026", "2025-2026", "2025-2026"],
+        "sub_reason": [None, None, None],
+    })
+    assets.append(_asset_entry("opta-latest", events))
+
+    # --- B. opta_shot_events.parquet (24 columns) ---
+    shot_events = _write_parquet(opta_dir, "opta_shot_events.parquet", {
+        "match_id": ["opta_m_psg_roma", "opta_m_psg_roma", "opta_m_ars_che"],
+        "event_id": [1001, 1002, 2001],
+        "player_id": ["opta_p_dembele", "opta_p_dybala", "opta_p_saka"],
+        "player_name": ["Ousmane Dembele", "Paulo Dybala", "Bukayo Saka"],
+        "team_id": ["opta_t_psg", "opta_t_roma", "opta_t_ars"],
+        "minute": [23.0, 41.0, 15.0],
+        "second": [12.0, 50.0, 30.0],
+        "x": [89.5, 84.0, 91.2],
+        "y": [48.2, 52.5, 44.1],
+        "outcome": [1.0, 1.0, 1.0],
+        "is_goal": [True, False, True],
+        "type_id": [16.0, 15.0, 16.0],
+        "body_part": ["LeftFoot", "LeftFoot", "RightFoot"],
+        "situation": ["OpenPlay", "FromCorner", "OpenPlay"],
+        "big_chance": [True, False, True],
+        "competition": ["UCL", "UCL", "EPL"],
+        "season": ["2025-2026", "2025-2026", "2025-2026"],
+        "xg": [0.42, 0.11, 0.35],
+        "goalmouth_y": [51.2, 49.0, 53.1],
+        "goalmouth_z": [12.5, 22.0, 8.4],
+        "xgot": [0.68, 0.19, 0.55],
+        "is_own_goal": [False, False, False],
+        "is_blocked": [False, False, False],
+        "thin_feed": [False, False, False],
+    })
+    assets.append(_asset_entry("opta-latest", shot_events))
+
+    # --- B. opta_shots.parquet (29 columns) ---
+    shots_agg = _write_parquet(opta_dir, "opta_shots.parquet", {
+        "match_id": ["opta_m_psg_roma", "opta_m_ars_che"],
+        "player_id": ["opta_p_dembele", "opta_p_saka"],
+        "player_name": ["Ousmane Dembele", "Bukayo Saka"],
+        "team_id": ["opta_t_psg", "opta_t_ars"],
+        "team_name": ["Paris Saint-Germain", "Arsenal"],
+        "position": ["Striker", "Striker"],
+        "minutes_played": [90, 90],
+        "total_shots": [4, 3],
+        "shots_on_target": [2, 2],
+        "shots_off_target": [1, 1],
+        "shots_blocked": [1, 0],
+        "shots_inside_box": [3, 2],
+        "shots_outside_box": [1, 1],
+        "shots_box_centre": [2, 1],
+        "shots_box_left": [0, 0],
+        "shots_box_right": [1, 1],
+        "shots_right_foot": [1, 2],
+        "shots_left_foot": [3, 1],
+        "shots_header": [0, 0],
+        "goals": [1, 1],
+        "goals_inside_box": [1, 1],
+        "shots_open_play": [4, 3],
+        "shots_corner": [0, 0],
+        "shots_penalty": [0, 0],
+        "big_chance_created": [2, 1],
+        "big_chance_missed": [1, 0],
+        "big_chance_scored": [1, 1],
+        "competition": ["UCL", "EPL"],
+        "season": ["2025-2026", "2025-2026"],
+    })
+    assets.append(_asset_entry("opta-latest", shots_agg))
+
+    # --- B. opta_player_stats.parquet (core + extra Opta columns) ---
+    player_stats = _write_parquet(opta_dir, "opta_player_stats.parquet", {
+        "match_id": ["opta_m_psg_roma", "opta_m_psg_roma", "opta_m_ars_che", "opta_m_new_clubs"],
+        "match_date": ["2025-11-25", "2025-11-25", "2025-11-26", "2025-11-27"],
+        "match_description": ["PSG vs Roma", "PSG vs Roma", "Arsenal vs Chelsea", "Annecy vs Dunkerque"],
+        "player_id": ["opta_p_dembele", "opta_p_dybala", "opta_p_saka", "opta_p_new_fr"],
+        "player_name": ["Ousmane Dembele", "Paulo Dybala", "Bukayo Saka", "Lucas Nouveau"],
+        "first_name": ["Ousmane", "Paulo", "Bukayo", "Lucas"],
+        "last_name": ["Dembele", "Dybala", "Saka", "Nouveau"],
+        "shirt_number": [10.0, 21.0, 7.0, 8.0],
+        "position": ["Striker", "Attacking Midfielder", "Striker", "Midfielder"],
+        "position_side": ["Right", "Centre", "Right", "Centre"],
+        "formation_place": ["9", "10", "7", "8"],
+        "team_id": ["opta_t_psg", "opta_t_roma", "opta_t_ars", "opta_t_annecy"],
+        "team_name": ["Paris Saint-Germain", "AS Roma", "Arsenal", "FC Annecy"],
+        "team_position": ["home", "away", "home", "home"],
+        "team_formation": ["433", "352", "433", "442"],
+        "home_score": [2.0, 2.0, 3.0, 1.0],
+        "away_score": [2.0, 2.0, 1.0, 0.0],
+        "competition": ["UCL", "UCL", "EPL", "Ligue_1"],
+        "season": ["2025-2026", "2025-2026", "2025-2026", "2025-2026"],
+        "minsPlayed": [90.0, 82.0, 90.0, 90.0],
+        "goals": [1.0, 0.0, 1.0, 1.0],
+        "goalAssist": [1.0, 1.0, 0.0, 0.0],
+        "totalScoringAtt": [4.0, 2.0, 3.0, 2.0],
+        "ontargetScoringAtt": [2.0, 1.0, 2.0, 1.0],
+        "accuratePass": [45.0, 38.0, 41.0, 52.0],
+        "totalPass": [52.0, 44.0, 48.0, 60.0],
+        "touches": [72.0, 61.0, 65.0, 74.0],
+        "touchesInOppBox": [9.0, 5.0, 8.0, 3.0],
+        "carries": [28.0, 19.0, 24.0, 31.0],
+        "progressiveCarries": [7.0, 4.0, 6.0, 5.0],
+        "possWonAtt3rd": [3.0, 1.0, 2.0, 2.0],
+        "penAreaEntries": [6.0, 3.0, 5.0, 4.0],
+        "bigChanceCreated": [2.0, 1.0, 1.0, 1.0],
+        "totalCrossNocorner": [3.0, 2.0, 4.0, 1.0],
+        "yellowCard": [0.0, 1.0, 0.0, 0.0],
+        "dob_raw": [None] * 4,
+        "sub_position": [None] * 4,
+        "captain": [False, True, True, False],
+        "known_name": ["O. Dembele", "P. Dybala", "B. Saka", "L. Nouveau"],
+        "short_first_name": ["O.", "P.", "B.", "L."],
+        "short_last_name": ["Dembele", "Dybala", "Saka", "Nouveau"],
+    })
+    assets.append(_asset_entry("opta-latest", player_stats))
+
+    # --- B. opta_xmetrics_bymatch.parquet ---
+    xmetrics = _write_parquet(opta_dir, "opta_xmetrics_bymatch.parquet", {
+        "player_id": ["opta_p_dembele", "opta_p_saka"],
+        "team_id": ["opta_t_psg", "opta_t_ars"],
+        "match_id": ["opta_m_psg_roma", "opta_m_ars_che"],
+        "player_name": ["Ousmane Dembele", "Bukayo Saka"],
+        "team_name": ["Paris Saint-Germain", "Arsenal"],
+        "competition": ["UCL", "EPL"],
+        "league": ["UCL", "EPL"],
+        "season": ["2025-2026", "2025-2026"],
+        "minutes": [90.0, 90.0],
+        "xg": [0.64, 0.51],
+        "npxg": [0.64, 0.51],
+        "xgot": [0.71, 0.58],
+        "xa": [0.33, 0.27],
+        "gsaa": [float("nan"), float("nan")],
+        "xgot_faced": [float("nan"), float("nan")],
+        "sum_xpass": [43.2, 39.8],
+        "xpass_overperformance": [1.8, 1.2],
+        "placement_added": [0.07, 0.07],
+        "chains_involved": [14, 12],
+        "chain_xg": [1.12, 0.94],
+        "aerial_woe": [0.05, -0.02],
+    })
+    assets.append(_asset_entry("opta-latest", xmetrics))
+
+    # --- C. events_UCL.parquet (int64) & events_EPL.parquet (double integer cols + NaN, PN-22) ---
+    events_ucl = _write_parquet(opta_dir, "events_UCL.parquet", {
+        "match_id": ["opta_m_psg_roma", "opta_m_psg_roma", "opta_m_old_2020"],
+        "event_id": [1001, 1002, 9999],
+        "type_id": [1, 16, 1],
+        "player_id": ["opta_p_dembele", "opta_p_dembele", "opta_p_dembele"],
+        "player_name": ["Ousmane Dembele", "Ousmane Dembele", "Ousmane Dembele"],
+        "team_id": ["opta_t_psg", "opta_t_psg", "opta_t_psg"],
+        "minute": [22, 23, 10],
+        "second": [55, 12, 5],
+        "x": [65.0, 89.5, 50.0],
+        "y": [40.0, 48.2, 50.0],
+        "end_x": [89.5, float("nan"), 60.0],
+        "end_y": [48.2, float("nan"), 50.0],
+        "outcome": [1, 1, 1],
+        "period_id": [1, 1, 1],
+        "qualifier_json": ['{"140":"89.5"}', '{"212":"1"}', "{}"],
+        "competition": ["UCL", "UCL", "UCL"],
+        "season": ["2025-2026", "2025-2026", "2020-2021"],
+    })
+    assets.append(_asset_entry("opta-latest", events_ucl))
+
+    events_epl_schema = pa.schema([
+        ("match_id", pa.string()),
+        ("event_id", pa.float64()),
+        ("type_id", pa.float64()),
+        ("player_id", pa.string()),
+        ("player_name", pa.string()),
+        ("team_id", pa.string()),
+        ("minute", pa.float64()),
+        ("second", pa.float64()),
+        ("x", pa.float64()),
+        ("y", pa.float64()),
+        ("end_x", pa.float64()),
+        ("end_y", pa.float64()),
+        ("outcome", pa.float64()),
+        ("period_id", pa.float64()),
+        ("qualifier_json", pa.string()),
+        ("competition", pa.string()),
+        ("season", pa.string()),
+    ])
+    events_epl = _write_parquet(opta_dir, "events_EPL.parquet", {
+        "match_id": ["opta_m_ars_che"],
+        "event_id": [2001.0],
+        "type_id": [16.0],
+        "player_id": ["opta_p_saka"],
+        "player_name": ["Bukayo Saka"],
+        "team_id": ["opta_t_ars"],
+        "minute": [15.0],
+        "second": [30.0],
+        "x": [91.2],
+        "y": [44.1],
+        "end_x": [float("nan")],
+        "end_y": [float("nan")],
+        "outcome": [1.0],
+        "period_id": [1.0],
+        "qualifier_json": ['{"15":"1"}'],
+        "competition": ["EPL"],
+        "season": ["2025-2026"],
+    }, schema=events_epl_schema)
+    assets.append(_asset_entry("opta-latest", events_epl))
+
+    # --- D. fbref-latest (frozen 2021-2026) ---
+    fb_meta = _write_parquet(fbref_dir, "metadata.parquet", {
+        "fbref_id": ["fb_ars_che", "fb_old_2020"],
+        "match_url": ["https://fbref.com/m/ars_che", "https://fbref.com/m/old"],
+        "match_date": ["2025-11-26", "2020-12-01"],
+        "home_team": ["Arsenal", "Arsenal"],
+        "away_team": ["Chelsea", "Chelsea"],
+        "home_score": [3.0, 1.0],
+        "away_score": [1.0, 0.0],
+        "home_team_id": ["fb_t_ars", "fb_t_ars"],
+        "away_team_id": ["fb_t_che", "fb_t_che"],
+        "league": ["ENG", "ENG"],
+        "season": ["2025-2026", "2020-2021"],
+    })
+    fb_summary = _write_parquet(fbref_dir, "summary.parquet", {
+        "fbref_id": ["fb_ars_che"],
+        "player": ["Bukayo Saka"],
+        "number": ["7"],
+        "pos": ["RW"],
+        "min": ["90"],
+        "gls": ["1"],
+        "ast": ["0"],
+        "sh": ["3"],
+        "so_t": ["2"],
+        "touches": ["65"],
+        "x_g": ["0.38"],
+        "npx_g": ["0.38"],
+        "x_ag": ["0.29"],
+        "sca": ["5"],
+        "gca": ["1"],
+        "cmp": ["41"],
+        "att": ["48"],
+        "prg_p": ["7"],
+        "carries": ["24"],
+        "prg_c": ["6"],
+        "team": ["Arsenal"],
+        "is_home": [True],
+        "league": ["ENG"],
+        "season": ["2025-2026"],
+    })
+    fb_passing = _write_parquet(fbref_dir, "passing.parquet", {
+        "fbref_id": ["fb_ars_che"],
+        "player": ["Bukayo Saka"],
+        "team": ["Arsenal"],
+        "is_home": [True],
+        "tot_dist": ["680"],
+        "prg_dist": ["215"],
+        "cmp_2": ["20"],
+        "att_2": ["22"],
+        "cmp_3": ["15"],
+        "att_3": ["18"],
+        "cmp_4": ["6"],
+        "att_4": ["8"],
+        "x_a": ["0.25"],
+        "kp": ["4"],
+        "x1_3": ["5"],
+        "ppa": ["3"],
+        "crs_pa": ["2"],
+        "prg_p": ["7"],
+        "league": ["ENG"],
+        "season": ["2025-2026"],
+    })
+    fb_shots = _write_parquet(fbref_dir, "shots.parquet", {
+        "fbref_id": ["fb_ars_che"],
+        "minute": ["15"],
+        "player": ["Bukayo Saka"],
+        "squad": ["Arsenal"],
+        "x_g": ["0.38"],
+        "p_sx_g": ["0.54"],
+        "outcome": ["Goal"],
+        "distance": ["12"],
+        "body_part": ["Right Foot"],
+        "notes": [None],
+        "player_2": ["Martin Odegaard"],
+        "event": ["Pass (Live)"],
+        "player_3": [None],
+        "event_2": [None],
+        "league": ["ENG"],
+        "season": ["2025-2026"],
+    })
+    for p in (fb_meta, fb_summary, fb_passing, fb_shots):
+        assets.append(_asset_entry("fbref-latest", p, updated_at="2026-04-18T08:00:00Z"))
+
+    # --- D. understat-latest (frozen 2021-2026) ---
+    us_meta = _write_parquet(understat_dir, "understat_metadata.parquet", {
+        "understat_id": ["us_ars_che"],
+        "match_url": ["https://understat.com/match/us_ars_che"],
+        "home_team": ["Arsenal"],
+        "away_team": ["Chelsea"],
+        "home_team_id": ["us_t_ars"],
+        "away_team_id": ["us_t_che"],
+        "home_score": [3],
+        "away_score": [1],
+        "home_xg": [2.41],
+        "away_xg": [0.89],
+        "match_date": ["2025-11-26"],
+        "league": ["EPL"],
+        "season": ["2025"],
+        "home_shots": [15],
+        "away_shots": [8],
+        "home_shots_on_target": [7],
+        "away_shots_on_target": [3],
+        "home_deep": [12],
+        "away_deep": [4],
+        "home_ppda": [7.8],
+        "away_ppda": [13.2],
+        "league_code": ["EPL"],
+        "season_input": ["2025"],
+    })
+    us_roster = _write_parquet(understat_dir, "understat_roster.parquet", {
+        "id": ["us_r_1"],
+        "understat_id": ["us_ars_che"],
+        "player_id": ["us_p_saka"],
+        "team_id": ["us_t_ars"],
+        "player": ["Bukayo Saka"],
+        "h_a": ["h"],
+        "is_home": [True],
+        "position": ["FWR"],
+        "time": ["90"],
+        "goals": ["1"],
+        "own_goals": ["0"],
+        "assists": ["0"],
+        "shots": ["3"],
+        "key_passes": ["4"],
+        "x_g": ["0.39"],
+        "x_a": ["0.28"],
+        "x_g_chain": ["1.15"],
+        "x_g_buildup": ["0.48"],
+        "yellow_card": ["0"],
+        "red_card": ["0"],
+        "league_code": ["EPL"],
+        "season_input": ["2025"],
+    })
+    us_shots = _write_parquet(understat_dir, "understat_shots.parquet", {
+        "id": ["us_s_1"],
+        "understat_id": ["us_ars_che"],
+        "match_id": ["us_ars_che"],
+        "player_id": ["us_p_saka"],
+        "player": ["Bukayo Saka"],
+        "h_a": ["h"],
+        "is_home": [True],
+        "minute": ["15"],
+        "result": ["Goal"],
+        "x": ["0.91"],
+        "y": ["0.44"],
+        "x_g": ["0.39"],
+        "situation": ["OpenPlay"],
+        "shot_type": ["RightFoot"],
+        "last_action": ["Pass"],
+        "player_assisted": ["Martin Odegaard"],
+        "season": ["2025"],
+        "league_code": ["EPL"],
+        "season_input": ["2025"],
+    })
+    for p in (us_meta, us_roster, us_shots):
+        assets.append(_asset_entry("understat-latest", p, updated_at="2026-04-18T08:01:00Z"))
+
+    return assets
+
+
+@unittest.skipUnless(
+    DSN and psycopg and pa,
+    "set VEGA_V2_PANNADATA_E2E_DSN to a disposable local PostgreSQL 18 database with psycopg + pyarrow",
+)
+class PannaDataNativeE2ETest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        target = urlparse(DSN)
+        if target.hostname not in ("localhost", "127.0.0.1", "::1") or not target.path.startswith("/vega_v2_"):
+            raise RuntimeError("Disposable local vega_v2_* database required")
+        cls.db = psycopg.connect(DSN, autocommit=True)
+        cls.db.execute("DROP SCHEMA IF EXISTS api, ops, agg, core CASCADE")
+        from vega.store import migrate
+        migrate(cls.db)
+
+    @classmethod
+    def tearDownClass(cls):
+        if hasattr(cls, "db"):
+            cls.db.execute("RESET ROLE")
+            cls.db.execute("DROP SCHEMA IF EXISTS api, ops, agg, core CASCADE")
+            cls.db.close()
+
+    def _reset_data(self):
+        self.db.execute("RESET ROLE")
+        self.db.execute("DROP SCHEMA IF EXISTS api, ops, agg, core CASCADE")
+        from vega.store import migrate
+        migrate(self.db)
+
+    def _seed_pitchapi_world(self):
+        """Seed PitchAPI competitions, teams, players, matches, and two homonymous Rangers clubs."""
+        from vega.store import Store
+
+        store = Store(self.db)
+        with self.db.transaction():
+            store.season("2025/2026")
+            store.season("2021/2022")
+            # Countries
+            for code, fr in (("FRA", "France"), ("ENG", "Angleterre"), ("ITA", "Italie"), ("SCO", "Écosse"), ("CHL", "Chili"), ("SEN", "Sénégal")):
+                self.db.execute("INSERT INTO core.countries(code, name_fr) VALUES (%s, %s) ON CONFLICT DO NOTHING", (code, fr))
+            # Competitions
+            c_ucl = store.entity("competition", "l_ucl001", {"name": "Champions League", "kind": "cup", "tier": 1})
+            c_epl = store.entity("competition", "l_epl001", {"name": "Premier League", "country_code": "ENG", "kind": "league", "tier": 1})
+            c_l1 = store.entity("competition", "l_lig101", {"name": "Ligue 1", "country_code": "FRA", "kind": "league", "tier": 1})
+            ed_ucl, _ = store.edition(c_ucl, "2025/2026")
+            ed_epl, _ = store.edition(c_epl, "2025/2026")
+            store.edition(c_l1, "2025/2026")
+
+            # Teams (note PitchAPI spellings differ slightly from Opta!)
+            t_psg = store.entity("team", "t_psg001", {"name": "PSG", "country_code": "FRA", "is_national": False})
+            t_roma = store.entity("team", "t_rom001", {"name": "Roma", "country_code": "ITA", "is_national": False})
+            t_ars = store.entity("team", "t_ars001", {"name": "Arsenal FC", "country_code": "ENG", "is_national": False})
+            t_che = store.entity("team", "t_che001", {"name": "Chelsea FC", "country_code": "ENG", "is_national": False})
+            # Two different clubs both named "Rangers" in different countries (for PN-14 ambiguity!)
+            t_rangers_sco = store.entity("team", "t_rng001", {"name": "Rangers", "country_code": "SCO", "is_national": False})
+            t_rangers_chl = store.entity("team", "t_rng002", {"name": "Rangers", "country_code": "CHL", "is_national": False})
+
+            # Players
+            p_dembele = store.entity("player", "p_dem001", {"name": "O. Dembélé", "shirt_number": 10})
+            p_dybala = store.entity("player", "p_dyb001", {"name": "P. Dybala", "shirt_number": 21})
+            p_saka = store.entity("player", "p_sak001", {"name": "Bukayo Saka", "shirt_number": 7})
+            # Player matched globally by DOB + name (not in PitchAPI match lineup)
+            p_vitinha = store.entity("player", "p_vit001", {"name": "Vitinha Ferreira", "birth_date": date(2000, 2, 13)})
+
+            # Existing PitchAPI matches (PSG-Roma has NULL HT score; Arsenal-Chelsea has final score)
+            m_psg_roma = self.db.execute(
+                """INSERT INTO core.matches(competition_season_id, season_id, match_date, status, home_team_id, away_team_id,
+                                            home_score, away_score, source)
+                   VALUES (%s, 2025, '2025-11-25', 'finished', %s, %s, 2, 2, 'pitchapi') RETURNING id""",
+                (ed_ucl, t_psg, t_roma),
+            ).fetchone()[0]
+            self.db.execute(
+                "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id) VALUES ('match','pitchapi','m_psg001',%s)",
+                (m_psg_roma,),
+            )
+            self.db.execute("INSERT INTO core.match_coverage(season_id, match_id) VALUES (2025, %s)", (m_psg_roma,))
+
+            m_ars_che = self.db.execute(
+                """INSERT INTO core.matches(competition_season_id, season_id, match_date, status, home_team_id, away_team_id,
+                                            home_score, away_score, source)
+                   VALUES (%s, 2025, '2025-11-26', 'finished', %s, %s, 3, 1, 'pitchapi') RETURNING id""",
+                (ed_epl, t_ars, t_che),
+            ).fetchone()[0]
+            self.db.execute(
+                "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id) VALUES ('match','pitchapi','m_ars001',%s)",
+                (m_ars_che,),
+            )
+            self.db.execute("INSERT INTO core.match_coverage(season_id, match_id) VALUES (2025, %s)", (m_ars_che,))
+
+            # Seed PitchAPI lineups on both matches so player matching can corroborate via match + team + shirt
+            for mid, team, player, shirt in (
+                (m_psg_roma, t_psg, p_dembele, 10),
+                (m_psg_roma, t_roma, p_dybala, 21),
+                (m_ars_che, t_ars, p_saka, 7),
+            ):
+                self.db.execute(
+                    "INSERT INTO core.lineups(season_id, match_id, team_id, side, confirmed) VALUES (2025, %s, %s, %s, true) ON CONFLICT DO NOTHING",
+                    (mid, team, "home" if team in (t_psg, t_ars) else "away"),
+                )
+                self.db.execute(
+                    "INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (2025, %s, %s, %s, true, %s)",
+                    (mid, team, player, shirt),
+                )
+
+            return {
+                "ed_ucl": ed_ucl,
+                "ed_epl": ed_epl,
+                "t_psg": t_psg,
+                "t_roma": t_roma,
+                "t_ars": t_ars,
+                "t_che": t_che,
+                "t_rangers_sco": t_rangers_sco,
+                "t_rangers_chl": t_rangers_chl,
+                "p_dembele": p_dembele,
+                "p_dybala": p_dybala,
+                "p_saka": p_saka,
+                "p_vitinha": p_vitinha,
+                "m_psg_roma": m_psg_roma,
+                "m_ars_che": m_ars_che,
+            }
+
+    def test_PN01_to_PN05_schema_partitions_and_roles(self):
+        self._reset_data()
+        # PN-01: enum values opta, fbref, understat present
+        enums = {
+            r[0]
+            for r in self.db.execute(
+                "SELECT e.enumlabel FROM pg_enum e JOIN pg_type t ON t.oid=e.enumtypid JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname='core' AND t.typname='provider'"
+            )
+        }
+        self.assertTrue({"opta", "fbref", "understat"} <= enums)
+
+        # PN-03: zero json/jsonb columns in any of the new 188 tables
+        new_tables = (
+            "panna_sync_state", "identity_review", "family_provenance",
+            "match_actions", "opta_player_match_extra", "opta_player_xmetrics",
+            "opta_shot_aggregates", "opta_lineup_details",
+            "fbref_player_match_stats", "fbref_shots",
+            "understat_match_stats", "understat_player_match_stats", "understat_shots",
+        )
+        bad_cols = self.db.execute(
+            "SELECT table_schema, table_name, column_name, data_type FROM information_schema.columns WHERE table_schema IN ('core','agg','ops') AND table_name = ANY(%s) AND data_type IN ('json','jsonb')",
+            (list(new_tables),),
+        ).fetchall()
+        self.assertEqual(bad_cols, [], f"Forbidden JSON/JSONB columns found: {bad_cols}")
+
+        # PN-04: new partitioned tables automatically get partitions via core.ensure_season_partitions
+        self.db.execute("SET ROLE vega_collect")
+        try:
+            with self.db.transaction():
+                self.db.execute("SELECT core.ensure_season_partitions(2028)")
+            parts = {
+                r[0]
+                for r in self.db.execute(
+                    "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='core' AND c.relname LIKE '%_s2028'"
+                )
+            }
+            for expected in (
+                "match_actions_s2028",
+                "opta_player_match_extra_s2028",
+                "opta_player_xmetrics_s2028",
+                "opta_shot_aggregates_s2028",
+                "opta_lineup_details_s2028",
+                "fbref_player_match_stats_s2028",
+                "fbref_shots_s2028",
+                "understat_match_stats_s2028",
+                "understat_player_match_stats_s2028",
+                "understat_shots_s2028",
+            ):
+                self.assertIn(expected, parts)
+        finally:
+            self.db.execute("RESET ROLE")
+
+        # PN-05: role isolation
+        self.db.execute("SET ROLE vega_calc")
+        try:
+            self.assertEqual(self.db.execute("SELECT count(*) FROM core.match_actions").fetchone()[0], 0)
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                with self.db.transaction():
+                    self.db.execute(
+                        "INSERT INTO ops.panna_sync_state(release_tag, asset_name) VALUES ('opta-latest','x.parquet')"
+                    )
+        finally:
+            self.db.execute("RESET ROLE")
+
+        self.db.execute("SET ROLE vega_read")
+        try:
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                with self.db.transaction():
+                    self.db.execute("SELECT 1 FROM core.match_actions")
+        finally:
+            self.db.execute("RESET ROLE")
+
+    def test_PN06_to_PN26_full_e2e_reconciliation_ingestion_guards_replay_and_resume(self):
+        self._reset_data()
+        seed = self._seed_pitchapi_world()
+
+        from vega.normalize import EntityRef, NormalizedFamily
+        from vega.panna.sync import run_sync
+        from vega.store import Store
+
+        with tempfile.TemporaryDirectory(prefix="vega-panna-e2e-") as tmp:
+            root = Path(tmp)
+            catalog = _build_fixture_catalog(root)
+
+            # Run full sync as vega_collect (the exact production role!)
+            self.db.execute("SET ROLE vega_collect")
+            try:
+                summary = run_sync(self.db, assets=catalog, scratch_dir=root / "scratch")
+            finally:
+                self.db.execute("RESET ROLE")
+
+            self.assertEqual(summary["errors"], 0, summary)
+
+            # --- PN-12: Existing clubs linked with ONE Vega ID, Opta canonical name promoted, PitchAPI spelling kept ---
+            psg_opta_id = self.db.execute(
+                "SELECT entity_id FROM core.provider_ids WHERE entity_type='team' AND provider='opta' AND provider_key='opta_t_psg'"
+            ).fetchone()
+            self.assertEqual(psg_opta_id, (seed["t_psg"],))
+            self.assertEqual(
+                self.db.execute("SELECT name FROM core.teams WHERE id=%s", (seed["t_psg"],)).fetchone()[0],
+                "Paris Saint-Germain",
+            )
+            self.assertTrue(
+                self.db.execute(
+                    "SELECT 1 FROM core.entity_names WHERE entity_type='team' AND entity_id=%s AND name='PSG' AND kind='source_spelling'",
+                    (seed["t_psg"],),
+                ).fetchone()
+            )
+            ars_opta_id = self.db.execute(
+                "SELECT entity_id FROM core.provider_ids WHERE entity_type='team' AND provider='opta' AND provider_key='opta_t_ars'"
+            ).fetchone()
+            self.assertEqual(ars_opta_id, (seed["t_ars"],))
+
+            # --- PN-13 & PN-17: Truly new Opta-only clubs & match created automatically ---
+            annecy_id = self.db.execute(
+                "SELECT entity_id FROM core.provider_ids WHERE entity_type='team' AND provider='opta' AND provider_key='opta_t_annecy'"
+            ).fetchone()
+            self.assertIsNotNone(annecy_id)
+            self.assertRegex(
+                self.db.execute("SELECT api.public_id('team', %s)", (annecy_id[0],)).fetchone()[0],
+                r"^t_v\d{7}$",
+            )
+            new_mid = self.db.execute(
+                "SELECT entity_id FROM core.provider_ids WHERE entity_type='match' AND provider='opta' AND provider_key='opta_m_new_clubs'"
+            ).fetchone()
+            self.assertIsNotNone(new_mid)
+
+            # --- PN-10: PitchAPI later discovers FC Annecy -> attaches to the SAME Vega team_id (no duplicate!) ---
+            self.db.execute("SET ROLE vega_collect")
+            try:
+                store = Store(self.db)
+                with self.db.transaction():
+                    pitch_annecy = store.entity("team", "t_ann001", {"name": "Annecy", "country_code": "FRA", "is_national": False})
+                self.assertEqual(pitch_annecy, annecy_id[0])
+                # Opta canonical name preserved even after PitchAPI links
+                self.assertEqual(
+                    self.db.execute("SELECT name FROM core.teams WHERE id=%s", (annecy_id[0],)).fetchone()[0],
+                    "FC Annecy",
+                )
+            finally:
+                self.db.execute("RESET ROLE")
+
+            # --- PN-14: Ambiguous Rangers quarantined, ZERO duplicate created ---
+            self.assertIsNone(
+                self.db.execute(
+                    "SELECT entity_id FROM core.provider_ids WHERE entity_type='team' AND provider='opta' AND provider_key='opta_t_rangers_ambig'"
+                ).fetchone()
+            )
+            ambig = self.db.execute(
+                "SELECT status, candidate_entity_ids FROM ops.identity_review WHERE entity_type='team' AND provider='opta' AND provider_key='opta_t_rangers_ambig'"
+            ).fetchone()
+            self.assertIsNotNone(ambig)
+            self.assertEqual(ambig[0], "pending")
+            self.assertEqual(set(ambig[1]), {seed["t_rangers_sco"], seed["t_rangers_chl"]})
+
+            # --- PN-15: Self-match refused & quarantined ---
+            self.assertIsNone(
+                self.db.execute(
+                    "SELECT entity_id FROM core.provider_ids WHERE entity_type='match' AND provider='opta' AND provider_key='opta_m_self'"
+                ).fetchone()
+            )
+            self.assertTrue(
+                self.db.execute(
+                    "SELECT 1 FROM ops.identity_review WHERE entity_type='match' AND provider='opta' AND provider_key='opta_m_self' AND status='pending'"
+                ).fetchone()
+            )
+
+            # --- PN-20: Windowing (2020-2021 & Euro 2020 excluded; AFCON 2021 included) ---
+            for excluded in ("opta_m_old_2020", "opta_m_euro_2020"):
+                self.assertIsNone(
+                    self.db.execute(
+                        "SELECT 1 FROM core.provider_ids WHERE entity_type='match' AND provider='opta' AND provider_key=%s",
+                        (excluded,),
+                    ).fetchone(),
+                    f"Historical match {excluded} must not be ingested",
+                )
+            afcon_mid = self.db.execute(
+                "SELECT entity_id FROM core.provider_ids WHERE entity_type='match' AND provider='opta' AND provider_key='opta_m_afcon_2021'"
+            ).fetchone()
+            self.assertIsNotNone(afcon_mid)
+            self.assertEqual(
+                self.db.execute("SELECT season_id FROM core.matches WHERE id=%s", (afcon_mid[0],)).fetchone()[0],
+                2021,
+            )
+
+            # --- PN-16: Existing PSG-Roma match enriched by Opta (HT score 1-1, attendance, source='opta') ---
+            psg_roma_opta = self.db.execute(
+                "SELECT entity_id FROM core.provider_ids WHERE entity_type='match' AND provider='opta' AND provider_key='opta_m_psg_roma'"
+            ).fetchone()
+            self.assertEqual(psg_roma_opta, (seed["m_psg_roma"],))
+            row = self.db.execute(
+                "SELECT home_score, away_score, home_score_ht, away_score_ht, attendance, source::text FROM core.matches WHERE id=%s",
+                (seed["m_psg_roma"],),
+            ).fetchone()
+            self.assertEqual(row, (2, 2, 1, 1, 47926, "opta"))
+
+            # --- PN-18 & PN-19: Players linked via match/shirt AND via DOB, enriched with bio, plus new Opta player ---
+            self.assertEqual(
+                self.db.execute(
+                    "SELECT entity_id FROM core.provider_ids WHERE entity_type='player' AND provider='opta' AND provider_key='opta_p_dembele'"
+                ).fetchone(),
+                (seed["p_dembele"],),
+            )
+            self.assertEqual(
+                self.db.execute(
+                    "SELECT birth_date, country_code, height_cm FROM core.players WHERE id=%s",
+                    (seed["p_dembele"],),
+                ).fetchone(),
+                (date(1997, 5, 15), "FRA", 178),
+            )
+            self.assertEqual(
+                self.db.execute(
+                    "SELECT entity_id FROM core.provider_ids WHERE entity_type='player' AND provider='opta' AND provider_key='opta_p_dob_match'"
+                ).fetchone(),
+                (seed["p_vitinha"],),
+            )
+            new_pid = self.db.execute(
+                "SELECT entity_id FROM core.provider_ids WHERE entity_type='player' AND provider='opta' AND provider_key='opta_p_new_fr'"
+            ).fetchone()
+            self.assertIsNotNone(new_pid)
+
+            # --- PN-21 & PN-22: All A+B+C tables populated accurately (including double-typed events_EPL & NaN -> NULL) ---
+            self.assertEqual(
+                self.db.execute("SELECT count(*) FROM core.shots WHERE season_id=2025 AND match_id=%s", (seed["m_psg_roma"],)).fetchone()[0],
+                2,
+            )
+            self.assertEqual(
+                self.db.execute("SELECT count(*) FROM core.match_events WHERE season_id=2025 AND match_id=%s", (seed["m_psg_roma"],)).fetchone()[0],
+                2,
+            )
+            pms = self.db.execute(
+                "SELECT goals, assists, accurate_passes, accurate_passes_total, xg, xgot, xa FROM core.player_match_stats WHERE season_id=2025 AND match_id=%s AND player_id=%s",
+                (seed["m_psg_roma"], seed["p_dembele"]),
+            ).fetchone()
+            self.assertEqual(pms[:4], (1, 1, 45, 52))
+            self.assertAlmostEqual(pms[4], 0.64, places=2)
+            self.assertAlmostEqual(pms[5], 0.71, places=2)
+            self.assertAlmostEqual(pms[6], 0.33, places=2)
+
+            # Extra Opta stats (poss_won_att3rd, pen_area_entries) stored in core.opta_player_match_extra
+            extra = self.db.execute(
+                "SELECT poss_won_att3rd, pen_area_entries FROM core.opta_player_match_extra WHERE season_id=2025 AND match_id=%s AND player_id=%s",
+                (seed["m_psg_roma"], seed["p_dembele"]),
+            ).fetchone()
+            self.assertEqual(extra, (3, 6))
+
+            # Team stats aggregated
+            tms = self.db.execute(
+                "SELECT total_shots, accurate_passes, passes FROM core.team_match_stats WHERE season_id=2025 AND match_id=%s AND team_id=%s AND period='all'",
+                (seed["m_psg_roma"], seed["t_psg"]),
+            ).fetchone()
+            self.assertEqual(tms, (4, 45, 52))
+
+            # Match actions (events_UCL + double-typed events_EPL, NaN -> SQL NULL, 2020-2021 excluded!)
+            self.assertEqual(
+                self.db.execute("SELECT count(*) FROM core.match_actions WHERE season_id=2025 AND match_id=%s", (seed["m_psg_roma"],)).fetchone()[0],
+                2,
+            )
+            epl_act = self.db.execute(
+                "SELECT event_id, type_code, minute, second, end_x, player_id FROM core.match_actions WHERE season_id=2025 AND match_id=%s",
+                (seed["m_ars_che"],),
+            ).fetchall()
+            self.assertEqual(epl_act, [(2001, 16, 15, 30, None, seed["p_saka"])])
+            self.assertEqual(
+                self.db.execute("SELECT count(*) FROM core.match_actions WHERE season_id < 2021").fetchone()[0],
+                0,
+            )
+
+            # --- PN-23: Frozen FBref & Understat attached to the SAME Vega match/team/player IDs ---
+            fb_row = self.db.execute(
+                "SELECT prg_p, carries, prg_c, sca, gca, tot_pass_dist FROM core.fbref_player_match_stats WHERE season_id=2025 AND match_id=%s AND player_id=%s",
+                (seed["m_ars_che"], seed["p_saka"]),
+            ).fetchone()
+            self.assertEqual(fb_row, (7, 24, 6, 5, 1, 680))
+            self.assertEqual(
+                self.db.execute("SELECT count(*) FROM core.fbref_shots WHERE season_id=2025 AND match_id=%s", (seed["m_ars_che"],)).fetchone()[0],
+                1,
+            )
+            us_m = self.db.execute(
+                "SELECT home_xg, away_xg, home_ppda FROM core.understat_match_stats WHERE season_id=2025 AND match_id=%s",
+                (seed["m_ars_che"],),
+            ).fetchone()
+            self.assertAlmostEqual(us_m[0], 2.41, places=2)
+            self.assertAlmostEqual(us_m[2], 7.8, places=2)
+            us_p = self.db.execute(
+                "SELECT xg_chain, xg_buildup FROM core.understat_player_match_stats WHERE season_id=2025 AND match_id=%s AND player_id=%s",
+                (seed["m_ars_che"], seed["p_saka"]),
+            ).fetchone()
+            self.assertAlmostEqual(us_p[0], 1.15, places=2)
+            self.assertAlmostEqual(us_p[1], 0.48, places=2)
+            self.assertEqual(
+                self.db.execute("SELECT count(*) FROM core.understat_shots WHERE season_id=2025 AND match_id=%s", (seed["m_ars_che"],)).fetchone()[0],
+                1,
+            )
+
+            # --- PN-06..09: PitchAPI Priority Guards (Opta > PitchAPI) ---
+            self.db.execute("SET ROLE vega_collect")
+            try:
+                store = Store(self.db)
+                # PN-06: PitchAPI attempts to overwrite PSG-Roma scores & HT scores -> Opta wins!
+                pitch_summary = NormalizedFamily(
+                    rows={"core.matches": [{
+                        "id": "m_psg001",
+                        "home_team_id": "t_psg001",
+                        "away_team_id": "t_rom001",
+                        "match_date": date(2025, 11, 25),
+                        "status": "finished",
+                        "home_score": 9,
+                        "away_score": 9,
+                        "home_score_ht": 0,
+                        "away_score_ht": 0,
+                        "note": "PitchAPI extra note filling NULL",
+                    }]},
+                    references=[
+                        EntityRef("team", "t_psg001", {"name": "PSG"}),
+                        EntityRef("team", "t_rom001", {"name": "Roma"}),
+                    ],
+                )
+                store.save_matches(pitch_summary, seed["ed_ucl"], family="summary")
+                after_guard = self.db.execute(
+                    "SELECT home_score, away_score, home_score_ht, away_score_ht, note, source::text FROM core.matches WHERE id=%s",
+                    (seed["m_psg_roma"],),
+                ).fetchone()
+                self.assertEqual(after_guard, (2, 2, 1, 1, "PitchAPI extra note filling NULL", "opta"))
+                # PN-09: PSG name still "Paris Saint-Germain"
+                self.assertEqual(
+                    self.db.execute("SELECT name FROM core.teams WHERE id=%s", (seed["t_psg"],)).fetchone()[0],
+                    "Paris Saint-Germain",
+                )
+
+                # PN-07: PitchAPI attempts to overwrite Opta-owned 'shots' with a leased job -> skipped, lease acked!
+                lease_token = uuid.uuid4()
+                job_id = self.db.execute(
+                    """INSERT INTO ops.fetch_jobs(lane, family, entity_type, entity_id, state, lease_until, lease_token)
+                       VALUES ('details', 'shots', 'match', %s, 'leased', now() + interval '5 minutes', %s) RETURNING id""",
+                    (seed["m_psg_roma"], lease_token),
+                ).fetchone()[0]
+                pitch_shots = NormalizedFamily(rows={"core.shots": [{"shot_no": 1, "team_id": "t_psg001", "minute": 1, "xg": 0.99}]})
+                changed = store.save_family(seed["m_psg_roma"], "shots", pitch_shots, lease=(job_id, lease_token))
+                self.assertFalse(changed)
+                # Opta's 2 shots remain intact!
+                self.assertEqual(
+                    self.db.execute("SELECT count(*) FROM core.shots WHERE season_id=2025 AND match_id=%s", (seed["m_psg_roma"],)).fetchone()[0],
+                    2,
+                )
+                # Lease is acknowledged ('done') so worker does not spin
+                self.assertEqual(
+                    self.db.execute("SELECT state::text FROM ops.fetch_jobs WHERE id=%s", (job_id,)).fetchone()[0],
+                    "done",
+                )
+
+                # PN-08: PitchAPI writes a non-Opta family ('momentum') on the same match -> succeeds!
+                pitch_mom = NormalizedFamily(rows={"core.match_momentum": [{"minute": 10.0, "value": 35.0}]})
+                changed_mom = store.save_family(seed["m_psg_roma"], "momentum", pitch_mom)
+                self.assertTrue(changed_mom)
+                self.assertEqual(
+                    self.db.execute("SELECT count(*) FROM core.match_momentum WHERE season_id=2025 AND match_id=%s", (seed["m_psg_roma"],)).fetchone()[0],
+                    1,
+                )
+            finally:
+                self.db.execute("RESET ROLE")
+
+            # --- PN-14 resolution: Resolve Rangers ambiguity -> next run applies link automatically ---
+            self.db.execute(
+                """UPDATE ops.identity_review SET status='linked', resolved_entity_id=%s, resolved_by='hugo', resolved_at=now()
+                   WHERE entity_type='team' AND provider='opta' AND provider_key='opta_t_rangers_ambig'""",
+                (seed["t_rangers_sco"],),
+            )
+            self.db.execute("SET ROLE vega_collect")
+            try:
+                res_summary = run_sync(self.db, assets=catalog, scratch_dir=root / "scratch", force=True)
+            finally:
+                self.db.execute("RESET ROLE")
+            self.assertEqual(res_summary["errors"], 0, res_summary)
+            self.assertEqual(
+                self.db.execute(
+                    "SELECT entity_id FROM core.provider_ids WHERE entity_type='team' AND provider='opta' AND provider_key='opta_t_rangers_ambig'"
+                ).fetchone(),
+                (seed["t_rangers_sco"],),
+            )
+            self.assertIsNotNone(
+                self.db.execute(
+                    "SELECT entity_id FROM core.provider_ids WHERE entity_type='match' AND provider='opta' AND provider_key='opta_m_ambig'"
+                ).fetchone()
+            )
+
+            # --- PN-24: Idempotent replay on unchanged assets skips everything (0 rows written, 0 revision bumps) ---
+            rev_before = self.db.execute("SELECT revision FROM core.matches WHERE id=%s", (seed["m_psg_roma"],)).fetchone()[0]
+            self.db.execute("SET ROLE vega_collect")
+            try:
+                replay = run_sync(self.db, assets=catalog, scratch_dir=root / "scratch")
+            finally:
+                self.db.execute("RESET ROLE")
+            self.assertEqual(replay["rows_written"], 0)
+            self.assertEqual(replay["assets_processed"], 0)
+            self.assertGreater(replay["assets_skipped"], 0)
+            self.assertEqual(
+                self.db.execute("SELECT revision FROM core.matches WHERE id=%s", (seed["m_psg_roma"],)).fetchone()[0],
+                rev_before,
+            )
+
+            # --- PN-25: Simulated interruption & resume via ops.panna_sync_state ---
+            self.db.execute("UPDATE ops.panna_sync_state SET status='running', checkpoint='partial' WHERE asset_name='events_EPL.parquet'")
+            self.db.execute("SET ROLE vega_collect")
+            try:
+                resumed = run_sync(self.db, assets=catalog, scratch_dir=root / "scratch")
+            finally:
+                self.db.execute("RESET ROLE")
+            self.assertEqual(resumed["assets_processed"], 1)
+            self.assertEqual(
+                self.db.execute("SELECT status FROM ops.panna_sync_state WHERE asset_name='events_EPL.parquet'").fetchone()[0],
+                "ok",
+            )
+            # Zero duplicate action rows after resume
+            self.assertEqual(
+                self.db.execute("SELECT count(*) FROM core.match_actions WHERE season_id=2025 AND match_id=%s", (seed["m_ars_che"],)).fetchone()[0],
+                1,
+            )
+
+            # --- PN-26: Corrupted Parquet fails cleanly without touching committed rows ---
+            bad_file = root / "opta-latest" / "events_Corrupt.parquet"
+            bad_file.write_bytes(b"NOT_A_VALID_PARQUET_FILE")
+            bad_catalog = list(catalog) + [_asset_entry("opta-latest", bad_file, updated_at="2026-11-29T01:00:00Z")]
+            self.db.execute("SET ROLE vega_collect")
+            try:
+                bad_run = run_sync(self.db, assets=bad_catalog, scratch_dir=root / "scratch")
+            finally:
+                self.db.execute("RESET ROLE")
+            self.assertEqual(bad_run["errors"], 1)
+            err_row = self.db.execute(
+                "SELECT status, error_code FROM ops.panna_sync_state WHERE asset_name='events_Corrupt.parquet'"
+            ).fetchone()
+            self.assertEqual(err_row[0], "error")
+            self.assertIsNotNone(err_row[1])
+            # Existing valid data untouched
+            self.assertEqual(
+                self.db.execute("SELECT count(*) FROM core.match_actions WHERE season_id=2025 AND match_id=%s", (seed["m_psg_roma"],)).fetchone()[0],
+                2,
+            )
+
+            # --- PN-33: CLI --mode status serializes PostgreSQL sum(bigint) (Decimal) cleanly ---
+            from contextlib import redirect_stdout
+            import io
+            import json
+            from vega.panna.__main__ import main as cli_main
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(["--mode", "status", "--database-url", DSN])
+            self.assertEqual(rc, 0)
+            status_payload = json.loads(buf.getvalue())
+            self.assertTrue(status_payload["sync_state"])
+            self.assertIsInstance(status_payload["sync_state"][0]["rows_written"], int)
+
+            # --- PN-34: Deterministic arbitration of pending team reviews + permanent ignore in reconcile_teams ---
+            from vega.panna.reconcile import resolve_pending_team_reviews, reconcile_teams
+            # Seed 4 ambiguous review cases covering every rule branch:
+            self.db.execute("INSERT INTO core.countries(code) VALUES ('SVN'), ('NED') ON CONFLICT DO NOTHING")
+            # 1) Curated D1 UEFA club (NK Maribor) with 2 candidates: PitchAPI-bound active id vs unlinked dup
+            t_maribor_pitch = self.db.execute("INSERT INTO core.teams(name, country_code) VALUES ('Maribor', 'SVN') RETURNING id").fetchone()[0]
+            t_maribor_dup = self.db.execute("INSERT INTO core.teams(name, country_code) VALUES ('NK Maribor', 'SVN') RETURNING id").fetchone()[0]
+            self.db.execute(
+                "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id) VALUES ('team','pitchapi','p_maribor',%s)",
+                (t_maribor_pitch,),
+            )
+            # 2) Curated CAF club (NEC FC) whose only candidate is European (NED) -> must CREATE, not cross-link!
+            t_nec_ned = self.db.execute("INSERT INTO core.teams(name, country_code) VALUES ('NEC Nijmegen', 'NED') RETURNING id").fetchone()[0]
+            # 3) Youth/Reserve Top-10 Euro club -> must CREATE
+            # 4) D4+ amateur cup club -> must IGNORE and remain ignored on next reconcile_teams()
+            for pkey, pname, cands, ctx in (
+                ("4px9dur1rd4l660rv3ro7m6l6", "NK Maribor", [t_maribor_pitch, t_maribor_dup], "comps=Conference_League,Slovenian_Liga; country=SVN"),
+                ("7wmoofgmdh15v3hakw2oocw7o", "NEC FC", [t_nec_ned], "comps=CAF_Confederation_Cup; country=?"),
+                ("opta_t_psg_u21", "Paris Saint-Germain U21", [seed["t_psg"], t_maribor_dup], "comps=Coupe_de_France; country=FRA"),
+                ("opta_t_d7_amateur", "Southall FC", [t_maribor_dup, t_nec_ned], "comps=FA_Cup; country=ENG"),
+            ):
+                self.db.execute(
+                    """INSERT INTO ops.identity_review(entity_type, provider, provider_key, provider_name, candidate_entity_ids, reason, context, status)
+                       VALUES ('team', 'opta', %s, %s, %s, 'AMBIGUOUS_TEAM_CANDIDATES', %s, 'pending')""",
+                    (pkey, pname, cands, ctx),
+                )
+
+            self.db.execute("SET ROLE vega_collect")
+            try:
+                arb = resolve_pending_team_reviews(self.db)
+                self.assertGreaterEqual(arb["linked"], 1)
+                self.assertGreaterEqual(arb["created"], 2)
+                self.assertGreaterEqual(arb["ignored"], 1)
+
+                # NK Maribor linked to PitchAPI candidate, NOT duplicate
+                maribor_linked = self.db.execute(
+                    "SELECT entity_id FROM core.provider_ids WHERE entity_type='team' AND provider='opta' AND provider_key='4px9dur1rd4l660rv3ro7m6l6'"
+                ).fetchone()
+                self.assertEqual(maribor_linked[0], t_maribor_pitch)
+
+                # NEC FC (CAF) created as new distinct club, NOT linked to Dutch NEC Nijmegen
+                nec_linked = self.db.execute(
+                    "SELECT entity_id FROM core.provider_ids WHERE entity_type='team' AND provider='opta' AND provider_key='7wmoofgmdh15v3hakw2oocw7o'"
+                ).fetchone()
+                self.assertIsNotNone(nec_linked)
+                self.assertNotEqual(nec_linked[0], t_nec_ned)
+
+                # PSG U21 created as distinct youth club
+                u21_linked = self.db.execute(
+                    "SELECT entity_id FROM core.provider_ids WHERE entity_type='team' AND provider='opta' AND provider_key='opta_t_psg_u21'"
+                ).fetchone()
+                self.assertIsNotNone(u21_linked)
+                self.assertNotEqual(u21_linked[0], seed["t_psg"])
+
+                # Southall FC ignored -> no provider_ids row AND stays skipped on subsequent reconcile_teams()
+                self.assertIsNone(
+                    self.db.execute(
+                        "SELECT entity_id FROM core.provider_ids WHERE entity_type='team' AND provider='opta' AND provider_key='opta_t_d7_amateur'"
+                    ).fetchone()
+                )
+                lmap, tstats = reconcile_teams(
+                    self.db,
+                    [{"competition": "FA_Cup", "match_date": date(2025, 11, 20), "home_score": 0, "away_score": 3,
+                      "home_team_id": "opta_t_d7_amateur", "away_team_id": "opta_t_ars",
+                      "home_team": "Southall FC", "away_team": "Arsenal"}],
+                    {"ENG", "FRA", "SVN", "NED"},
+                )
+                self.assertNotIn("opta_t_d7_amateur", lmap)
+                self.assertEqual(tstats["auto_created"], 0)
+
+                # --- PN-35: Future sync automatic rules inside reconcile_teams ---
+                # 1) Brand-new D7 village club appearing ONLY in FA_Cup -> auto-ignored, NOT created in core.teams
+                # 2) Brand-new D7 reserve team (Little Village Reserves) -> parent NOT D1-D3 -> auto-ignored
+                # 3) Brand-new Top-10 Euro D1-D3 youth club (Arsenal U21) in FA_Cup -> auto-created (never merged into Arsenal)
+                # 4) Future WSL club (Arsenal in WSL) -> never merged into men's Arsenal, auto-created distinct club
+                # 5) Future ambiguous D6 club in Coupe_de_France with 2 non-D3 candidates -> auto-ignored
+                d6_a = self.db.execute("INSERT INTO core.teams(name, country_code) VALUES ('US Village', 'FRA') RETURNING id").fetchone()[0]
+                d6_b = self.db.execute("INSERT INTO core.teams(name, country_code) VALUES ('US Village FC', 'FRA') RETURNING id").fetchone()[0]
+                future_fixtures = [
+                    {"competition": "FA_Cup", "match_date": date(2026, 1, 10), "home_score": 0, "away_score": 4,
+                     "home_team_id": "opta_t_future_d7", "away_team_id": "opta_t_ars",
+                     "home_team": "Little Village Rovers", "away_team": "Arsenal"},
+                    {"competition": "FA_Cup", "match_date": date(2026, 1, 10), "home_score": 0, "away_score": 5,
+                     "home_team_id": "opta_t_future_d7_res", "away_team_id": "opta_t_ars",
+                     "home_team": "Little Village Reserves", "away_team": "Arsenal"},
+                    {"competition": "FA_Cup", "match_date": date(2026, 1, 11), "home_score": 2, "away_score": 1,
+                     "home_team_id": "opta_t_future_ars_u21", "away_team_id": "opta_t_che",
+                     "home_team": "Arsenal U21", "away_team": "Chelsea"},
+                    {"competition": "Coupe_de_France", "match_date": date(2026, 1, 12), "home_score": 0, "away_score": 5,
+                     "home_team_id": "opta_t_future_d6_ambig", "away_team_id": "opta_t_psg",
+                     "home_team": "US Village", "away_team": "Paris Saint-Germain"},
+                    {"competition": "WSL", "match_date": date(2026, 1, 13), "home_score": 3, "away_score": 0,
+                     "home_team_id": "opta_t_future_ars_wsl", "away_team_id": "opta_t_che",
+                     "home_team": "Arsenal", "away_team": "Chelsea"},
+                ]
+                lmap2, tstats2 = reconcile_teams(self.db, future_fixtures, {"ENG", "FRA", "SVN", "NED"})
+                # D7 village club, D7 reserve club & ambiguous D6 club must be ignored (not created, not pending)
+                self.assertNotIn("opta_t_future_d7", lmap2)
+                self.assertNotIn("opta_t_future_d7_res", lmap2)
+                self.assertNotIn("opta_t_future_d6_ambig", lmap2)
+                for ignored_pk in ("opta_t_future_d7", "opta_t_future_d7_res", "opta_t_future_d6_ambig"):
+                    st = self.db.execute(
+                        "SELECT status FROM ops.identity_review WHERE entity_type='team' AND provider='opta' AND provider_key=%s",
+                        (ignored_pk,),
+                    ).fetchone()
+                    self.assertEqual(st, ("ignored",), ignored_pk)
+                # Arsenal U21 & Arsenal WSL must both be auto-created as distinct clubs != men's Arsenal
+                self.assertIn("opta_t_future_ars_u21", lmap2)
+                self.assertNotEqual(lmap2["opta_t_future_ars_u21"], seed["t_ars"])
+                self.assertIn("opta_t_future_ars_wsl", lmap2)
+                self.assertNotEqual(lmap2["opta_t_future_ars_wsl"], seed["t_ars"])
+                self.assertNotEqual(lmap2["opta_t_future_ars_wsl"], lmap2["opta_t_future_ars_u21"])
+                self.assertGreaterEqual(d6_a, 1)
+                self.assertGreaterEqual(d6_b, 1)
+            finally:
+                self.db.execute("RESET ROLE")
+
+    def test_PN36_to_PN40_player_dedup_metrics_and_repair(self):
+        """PN-36..PN-40: two-pass global player reconciliation, Opta metric calibration, xmetrics guard, and prod dedup repair."""
+        self._reset_data()
+        seed = self._seed_pitchapi_world()
+
+        from vega.panna import ingest as panna_ingest
+        from vega.panna.reconcile import repair_duplicate_players
+        from vega.panna.sync import run_sync
+        from vega.store import Store
+
+        store = Store(self.db)
+        with self.db.transaction():
+            # Seed 3 realistic PitchAPI players with photos, tactical position_id, and calibrated stats:
+            # 1) Vítinha (diacritic, photo, DOB, tactical slot 75)
+            p_vit = store.entity("player", "p_vit_pa", {
+                "name": "Vítinha", "country_code": "POR", "birth_date": date(2000, 2, 13),
+                "position_id": 75, "shirt_number": 17, "image_url": "https://cdn.pitchapi.dev/vitinha.webp",
+            })
+            # 2) Arda Güler (full name, photo, DOB, tactical slot 85) - will only appear in Opta-only cup match!
+            p_gul = store.entity("player", "p_gul_pa", {
+                "name": "Arda Güler", "country_code": "TUR", "birth_date": date(2005, 2, 25),
+                "position_id": 85, "shirt_number": 15, "image_url": "https://cdn.pitchapi.dev/guler.webp",
+            })
+            # 3) Jorge Resurrección (nickname "Koke" in Opta, NO DOB, tactical slot 65, shirt #6)
+            p_kok = store.entity("player", "p_kok_pa", {
+                "name": "Jorge Resurrección", "country_code": "ESP",
+                "position_id": 65, "shirt_number": 6, "image_url": "https://cdn.pitchapi.dev/koke.webp",
+            })
+            # 4) Achraf Hakimi (for PN-37 repair test)
+            p_hak = store.entity("player", "p_hak_pa", {
+                "name": "Achraf Hakimi", "country_code": "MAR", "birth_date": date(1998, 11, 4),
+                "position_id": 35, "shirt_number": 2, "image_url": "https://cdn.pitchapi.dev/hakimi.webp",
+            })
+
+            # Seed second PitchAPI league match (PSG vs Roma return leg) so Koke has >=2 shared shirt matches
+            m_lg1 = seed["m_psg_roma"]
+            m_lg2 = self.db.execute(
+                """INSERT INTO core.matches(competition_season_id, season_id, match_date, status, home_team_id, away_team_id,
+                                            home_score, away_score, source)
+                   VALUES (%s, 2025, '2025-12-02', 'finished', %s, %s, 3, 0, 'pitchapi') RETURNING id""",
+                (seed["ed_ucl"], seed["t_psg"], seed["t_roma"]),
+            ).fetchone()[0]
+            self.db.execute(
+                "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id) VALUES ('match','pitchapi','m_psg002',%s)",
+                (m_lg2,),
+            )
+            self.db.execute("INSERT INTO core.match_coverage(season_id, match_id) VALUES (2025, %s)", (m_lg2,))
+
+            # Seed PitchAPI lineups & calibrated stats on m_lg1 and m_lg2
+            for mid in (m_lg1, m_lg2):
+                self.db.execute(
+                    "INSERT INTO core.lineups(season_id, match_id, team_id, side, confirmed) VALUES (2025, %s, %s, 'home', true) ON CONFLICT DO NOTHING",
+                    (mid, seed["t_psg"]),
+                )
+                for pid, shirt, pos_id in ((p_vit, 17, 75), (p_kok, 6, 65)):
+                    self.db.execute(
+                        """INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number, position_id, pitch_x, pitch_y)
+                           VALUES (2025, %s, %s, %s, true, %s, %s, 0.52, 0.48) ON CONFLICT DO NOTHING""",
+                        (mid, seed["t_psg"], pid, shirt, pos_id),
+                    )
+            self.db.execute(
+                """INSERT INTO core.player_match_stats
+                     (season_id, match_id, team_id, player_id, position_id, minutes_played, touches,
+                      accurate_passes, accurate_passes_total, passes_into_final_third, tackles, clearances, xg, xa)
+                   VALUES (2025, %s, %s, %s, 75, 80, 133, 123, 130, 23, 0, 0, 0.04, 0.13)""",
+                (m_lg1, seed["t_psg"], p_vit),
+            )
+            self.db.execute(
+                """INSERT INTO core.player_match_advanced(season_id, match_id, team_id, player_id, minutes_played, progressive_passes, progressive_carries)
+                   VALUES (2025, %s, %s, %s, 80, 14, 7)""",
+                (m_lg1, seed["t_psg"], p_vit),
+            )
+
+        with tempfile.TemporaryDirectory(prefix="vega-pn36-") as td:
+            d = Path(td)
+            def _write_rows(fn: str, rows: list[dict]):
+                keys = list(rows[0].keys())
+                _write_parquet(d, fn, {k: [r.get(k) for r in rows] for k in keys})
+
+            # Fixtures: Opta-only cup match FIRST (2025-11-18 Coupe_de_France), then shared m_lg1 & m_lg2
+            _write_rows("opta_fixtures.parquet", [
+                {"match_id": "om_cup_only", "competition": "Coupe_de_France", "season": "2025-2026",
+                 "match_date": "2025-11-18", "match_status": "Played",
+                 "home_team_id": "ot_psg", "away_team_id": "ot_roma",
+                 "home_team": "Paris Saint-Germain", "away_team": "AS Roma",
+                 "home_score": 2, "away_score": 0, "home_score_ht": 1, "away_score_ht": 0,
+                 "venue_id": None, "venue_name": None, "venue_latitude": None, "venue_longitude": None,
+                 "venue_neutral": False, "referee_id": None, "referee_name": None, "attendance": None},
+                {"match_id": "om_lg1", "competition": "UCL", "season": "2025-2026",
+                 "match_date": "2025-11-25", "match_status": "Played",
+                 "home_team_id": "ot_psg", "away_team_id": "ot_roma",
+                 "home_team": "Paris Saint-Germain", "away_team": "AS Roma",
+                 "home_score": 2, "away_score": 2, "home_score_ht": 1, "away_score_ht": 1,
+                 "venue_id": None, "venue_name": None, "venue_latitude": None, "venue_longitude": None,
+                 "venue_neutral": False, "referee_id": None, "referee_name": None, "attendance": None},
+                {"match_id": "om_lg2", "competition": "UCL", "season": "2025-2026",
+                 "match_date": "2025-12-02", "match_status": "Played",
+                 "home_team_id": "ot_psg", "away_team_id": "ot_roma",
+                 "home_team": "Paris Saint-Germain", "away_team": "AS Roma",
+                 "home_score": 3, "away_score": 0, "home_score_ht": 2, "away_score_ht": 0,
+                 "venue_id": None, "venue_name": None, "venue_latitude": None, "venue_longitude": None,
+                 "venue_neutral": False, "referee_id": None, "referee_name": None, "attendance": None},
+            ])
+            # opta_players.parquet: Vitinha has NO DOB; Güler has DOB + abbreviated name "A. Güler"; Koke has NO DOB
+            _write_rows("opta_players.parquet", [
+                {"player_id": "op_vit", "player_name": "Vitinha", "dob": None, "nationality": "Portugal", "height": 172},
+                {"player_id": "op_gul", "player_name": "A. Güler", "dob": "2005-02-25", "nationality": "Turkey", "height": 175},
+                {"player_id": "op_kok", "player_name": "Koke", "dob": None, "nationality": "Spain", "height": 176},
+            ])
+            # opta_lineups.parquet: Opta-only cup rows FIRST (Batch 1), PitchAPI matches LATER (Batches 2-3)!
+            _write_rows("opta_lineups.parquet", [
+                {"match_id": "om_cup_only", "team_id": "ot_psg", "team_position": "home", "player_id": "op_vit",
+                 "player_name": "Vitinha", "position": "Midfielder", "position_side": "Centre", "sub_position": None,
+                 "formation_place": 8, "shirt_number": 17, "is_starter": True, "minutes_played": 90,
+                 "sub_on_minute": None, "sub_off_minute": None, "captain": False, "team_average_age": 25.0, "team_official_json": None},
+                {"match_id": "om_cup_only", "team_id": "ot_psg", "team_position": "home", "player_id": "op_gul",
+                 "player_name": "A. Güler", "position": "Midfielder", "position_side": "Right", "sub_position": None,
+                 "formation_place": 10, "shirt_number": 15, "is_starter": True, "minutes_played": 70,
+                 "sub_on_minute": None, "sub_off_minute": 70, "captain": False, "team_average_age": 25.0, "team_official_json": None},
+                {"match_id": "om_cup_only", "team_id": "ot_psg", "team_position": "home", "player_id": "op_kok",
+                 "player_name": "Koke", "position": "Midfielder", "position_side": "Centre", "sub_position": None,
+                 "formation_place": 6, "shirt_number": 6, "is_starter": True, "minutes_played": 90,
+                 "sub_on_minute": None, "sub_off_minute": None, "captain": True, "team_average_age": 25.0, "team_official_json": None},
+                # Later batches: shared PitchAPI matches
+                {"match_id": "om_lg1", "team_id": "ot_psg", "team_position": "home", "player_id": "op_vit",
+                 "player_name": "Vitinha", "position": "Midfielder", "position_side": "Centre", "sub_position": None,
+                 "formation_place": 8, "shirt_number": 17, "is_starter": True, "minutes_played": 80,
+                 "sub_on_minute": None, "sub_off_minute": 80, "captain": False, "team_average_age": 25.0, "team_official_json": None},
+                {"match_id": "om_lg1", "team_id": "ot_psg", "team_position": "home", "player_id": "op_kok",
+                 "player_name": "Koke", "position": "Midfielder", "position_side": "Centre", "sub_position": None,
+                 "formation_place": 6, "shirt_number": 6, "is_starter": True, "minutes_played": 90,
+                 "sub_on_minute": None, "sub_off_minute": None, "captain": True, "team_average_age": 25.0, "team_official_json": None},
+                {"match_id": "om_lg2", "team_id": "ot_psg", "team_position": "home", "player_id": "op_kok",
+                 "player_name": "Koke", "position": "Midfielder", "position_side": "Centre", "sub_position": None,
+                 "formation_place": 6, "shirt_number": 6, "is_starter": True, "minutes_played": 90,
+                 "sub_on_minute": None, "sub_off_minute": None, "captain": True, "team_average_age": 25.0, "team_official_json": None},
+            ])
+            # opta_player_stats.parquet: totalFinalThirdPasses=39 and sparse NULL tackles/clearances/goals/assists
+            _write_rows("opta_player_stats.parquet", [
+                {"match_id": "om_lg1", "team_id": "ot_psg", "player_id": "op_vit", "player_name": "Vitinha",
+                 "position": "Defender", "shirt_number": 17, "minsPlayed": 80, "touches": 133,
+                 "accuratePass": 123, "totalPass": 130, "totalFinalThirdPasses": 39,
+                 "totalTackle": None, "totalClearance": None, "interception": 1, "ballRecovery": 6,
+                 "goals": None, "goalAssist": None, "ontargetScoringAtt": None, "dispossessed": None,
+                 "totalScoringAtt": 2, "shotOffTarget": 2, "duelLost": 2, "fouls": 2},
+                {"match_id": "om_cup_only", "team_id": "ot_psg", "player_id": "op_vit", "player_name": "Vitinha",
+                 "position": "Midfielder", "shirt_number": 17, "minsPlayed": 90, "touches": 110,
+                 "accuratePass": 95, "totalPass": 102, "totalFinalThirdPasses": 31,
+                 "totalTackle": None, "totalClearance": None, "interception": 2, "ballRecovery": 5,
+                 "goals": None, "goalAssist": None, "ontargetScoringAtt": None, "dispossessed": None,
+                 "totalScoringAtt": 1, "shotOffTarget": 1, "duelLost": 1, "fouls": 1},
+                # PN-39: Unused bench sub (minsPlayed=None, touches=None) must NOT be inserted into player_match_stats!
+                {"match_id": "om_lg1", "team_id": "ot_psg", "player_id": "op_gul", "player_name": "A. Güler",
+                 "position": "Substitute", "shirt_number": 15, "minsPlayed": None, "touches": None,
+                 "accuratePass": None, "totalPass": None, "totalFinalThirdPasses": None,
+                 "totalTackle": None, "totalClearance": None, "interception": None, "ballRecovery": None,
+                 "goals": None, "goalAssist": None, "ontargetScoringAtt": None, "dispossessed": None,
+                 "totalScoringAtt": None, "shotOffTarget": None, "duelLost": None, "fouls": None},
+            ])
+            # opta_xmetrics_bymatch.parquet: includes bench player op_gul on om_lg1 (not in player_match_stats!)
+            _write_rows("opta_xmetrics_bymatch.parquet", [
+                {"match_id": "om_lg1", "team_id": "ot_psg", "player_id": "op_vit",
+                 "xg": 0.11, "npxg": 0.11, "xgot": 0.0, "xa": 0.19, "gsaa": None, "xgot_faced": None},
+                {"match_id": "om_cup_only", "team_id": "ot_psg", "player_id": "op_vit",
+                 "xg": 0.25, "npxg": 0.25, "xgot": 0.1, "xa": 0.08, "gsaa": None, "xgot_faced": None},
+                {"match_id": "om_lg1", "team_id": "ot_psg", "player_id": "op_gul",
+                 "xg": 0.0, "npxg": 0.0, "xgot": 0.0, "xa": 0.0, "gsaa": None, "xgot_faced": None},
+            ])
+
+            assets = [
+                {"release_tag": "opta-latest", "name": fn, "path": str(d / fn), "sha256": f"pn36_{fn}", "updated_at": "2026-11-29T14:26:00Z"}
+                for fn in ("opta_fixtures.parquet", "opta_players.parquet", "opta_lineups.parquet", "opta_player_stats.parquet", "opta_xmetrics_bymatch.parquet")
+            ]
+
+            self.db.execute("SET ROLE vega_collect")
+            try:
+                # Pre-mark opta_players.parquet as already 'ok' so sync.py skips it -> tests PN-36 bio_map preload!
+                with self.db.transaction():
+                    self.db.execute(
+                        """INSERT INTO ops.panna_sync_state(release_tag, asset_name, asset_sha256, status, completed_at)
+                           VALUES ('opta-latest', 'opta_players.parquet', 'pn36_opta_players.parquet', 'ok', now())"""
+                    )
+
+                old_bs = panna_ingest.BATCH_SIZE
+                panna_ingest.BATCH_SIZE = 2  # Force m_cup_only into Batch 1 BEFORE m_lg1 & m_lg2!
+                try:
+                    res = run_sync(self.db, assets=assets, scratch_dir=d / "scratch")
+                finally:
+                    panna_ingest.BATCH_SIZE = old_bs
+
+                self.assertEqual(res["errors"], 0, res)
+
+                # PN-36: Zero duplicate players created; all 3 Opta IDs linked to their canonical PitchAPI players!
+                pmap = dict(
+                    self.db.execute(
+                        "SELECT provider_key, entity_id FROM core.provider_ids WHERE entity_type='player' AND provider='opta' AND is_current"
+                    ).fetchall()
+                )
+                self.assertEqual(pmap.get("op_vit"), p_vit, "Vitinha must link across batches (no duplicate!)")
+                self.assertEqual(pmap.get("op_gul"), p_gul, "A. Güler must link via preloaded bio_map DOB + compatible name")
+                self.assertEqual(pmap.get("op_kok"), p_kok, "Koke must link via >=2 shared (match, team, shirt#6) consensus")
+
+                # PN-36: PitchAPI full name & photo preserved (not overwritten by abbreviated "A. Güler"!)
+                gul_name, gul_photo = self.db.execute("SELECT name, photo_asset_id FROM core.players WHERE id=%s", (p_gul,)).fetchone()
+                self.assertEqual(gul_name, "Arda Güler")
+                self.assertIsNotNone(gul_photo)
+
+                # PN-38: Tactical position_id preserved on lineup_players & player_match_stats (NOT overwritten with Defender=32!)
+                lp_pos, lp_x = self.db.execute(
+                    "SELECT position_id, pitch_x FROM core.lineup_players WHERE season_id=2025 AND match_id=%s AND player_id=%s",
+                    (m_lg1, p_vit),
+                ).fetchone()
+                self.assertEqual(lp_pos, 75)
+                self.assertAlmostEqual(lp_x, 0.52, places=2)
+
+                # PN-38: passes_into_final_third on m_lg1 stays PitchAPI's 23 (NOT 39!), and Opta-only m_cup has NULL (not 31) + real 0s!
+                lg1_row = self.db.execute(
+                    """SELECT position_id, passes_into_final_third, tackles, clearances, goals, assists, xg
+                       FROM core.player_match_stats WHERE season_id=2025 AND match_id=%s AND player_id=%s""",
+                    (m_lg1, p_vit),
+                ).fetchone()
+                self.assertEqual(lg1_row[:6], (75, 23, 0, 0, 0, 0))
+                self.assertAlmostEqual(lg1_row[6], 0.04, places=2)  # PN-39: PitchAPI xG preserved
+
+                m_cup = self.db.execute(
+                    "SELECT entity_id FROM core.provider_ids WHERE entity_type='match' AND provider='opta' AND provider_key='om_cup_only'"
+                ).fetchone()[0]
+                cup_row = self.db.execute(
+                    """SELECT passes_into_final_third, tackles, clearances, goals, assists, shots_on_target, dispossessed, xg
+                       FROM core.player_match_stats WHERE season_id=2025 AND match_id=%s AND player_id=%s""",
+                    (m_cup, p_vit),
+                ).fetchone()
+                self.assertIsNone(cup_row[0], "Opta totalFinalThirdPasses must NOT pollute passes_into_final_third")
+                self.assertEqual(cup_row[1:7], (0, 0, 0, 0, 0, 0), "Sparse Opta NULL counts must become 0 when mins>0 & touches not null")
+                self.assertAlmostEqual(cup_row[7], 0.25, places=2)  # PN-39: Opta xG fills NULL on Opta-only match
+
+                # PN-39 Codex #310: re-running load_xmetrics updates revised Opta xG on Opta-owned m_cup while keeping PitchAPI xG on m_lg1!
+                _write_rows("opta_xmetrics_bymatch.parquet", [
+                    {"match_id": "om_lg1", "team_id": "ot_psg", "player_id": "op_vit",
+                     "xg": 0.99, "npxg": 0.99, "xgot": 0.0, "xa": 0.55, "gsaa": None, "xgot_faced": None},
+                    {"match_id": "om_cup_only", "team_id": "ot_psg", "player_id": "op_vit",
+                     "xg": 0.33, "npxg": 0.33, "xgot": 0.14, "xa": 0.12, "gsaa": None, "xgot_faced": None},
+                ])
+                panna_ingest.load_xmetrics(self.db, d / "opta_xmetrics_bymatch.parquet")
+                self.assertAlmostEqual(
+                    self.db.execute("SELECT xg FROM core.player_match_stats WHERE season_id=2025 AND match_id=%s AND player_id=%s", (m_cup, p_vit)).fetchone()[0],
+                    0.33, places=2,
+                )
+                self.assertAlmostEqual(
+                    self.db.execute("SELECT xg FROM core.player_match_stats WHERE season_id=2025 AND match_id=%s AND player_id=%s", (m_lg1, p_vit)).fetchone()[0],
+                    0.04, places=2,
+                )
+
+                # PN-39: Bench player op_gul on m_lg1 must NOT have a phantom row in core.player_match_stats (but IS in opta_player_xmetrics)
+                self.assertIsNone(
+                    self.db.execute(
+                        "SELECT 1 FROM core.player_match_stats WHERE season_id=2025 AND match_id=%s AND player_id=%s",
+                        (m_lg1, p_gul),
+                    ).fetchone()
+                )
+                self.assertIsNotNone(
+                    self.db.execute(
+                        "SELECT 1 FROM core.opta_player_xmetrics WHERE season_id=2025 AND match_id=%s AND player_id=%s",
+                        (m_lg1, p_gul),
+                    ).fetchone()
+                )
+
+                # --- PN-37 & PN-40: Production duplicate player repair (--mode repair-duplicate-players) ---
+                # Simulate the exact broken prod state: duplicate p_v* rows for Vitinha (shared match) & Hakimi (DOB match)
+                with self.db.transaction():
+                    # Remove clean op_vit link to simulate broken duplicate state
+                    self.db.execute("DELETE FROM core.provider_ids WHERE entity_type='player' AND provider='opta' AND provider_key='op_vit'")
+                    dup_vit = self.db.execute("INSERT INTO core.players(name) VALUES ('Vitinha') RETURNING id").fetchone()[0]
+                    dup_hak = self.db.execute(
+                        "INSERT INTO core.players(name, birth_date, country_code) VALUES ('A. Hakimi', '1998-11-04', 'MAR') RETURNING id"
+                    ).fetchone()[0]
+                    self.db.execute(
+                        "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('player','opta','op_vit',%s,true), ('player','opta','op_hak',%s,true)",
+                        (dup_vit, dup_hak),
+                    )
+                    # Duplicate rows on shared match m_lg1 AND move m_cup rows to dup_vit + add match_actions, opta extra, agg grades
+                    self.db.execute(
+                        "INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (2025, %s, %s, %s, true, 17)",
+                        (m_lg1, seed["t_psg"], dup_vit),
+                    )
+                    self.db.execute(
+                        """INSERT INTO core.player_match_stats(season_id, match_id, team_id, player_id, minutes_played, touches, passes_into_final_third)
+                           VALUES (2025, %s, %s, %s, 80, 133, 39)""",
+                        (m_lg1, seed["t_psg"], dup_vit),
+                    )
+                    self.db.execute(
+                        "UPDATE core.lineup_players SET player_id=%s WHERE season_id=2025 AND match_id=%s AND player_id=%s",
+                        (dup_vit, m_cup, p_vit),
+                    )
+                    self.db.execute(
+                        "UPDATE core.player_match_stats SET player_id=%s WHERE season_id=2025 AND match_id=%s AND player_id=%s",
+                        (dup_vit, m_cup, p_vit),
+                    )
+                    self.db.execute(
+                        "INSERT INTO core.opta_player_match_extra(season_id, match_id, team_id, player_id, final_third_entries) VALUES (2025, %s, %s, %s, 23)",
+                        (m_lg1, seed["t_psg"], dup_vit),
+                    )
+                    self.db.execute(
+                        "INSERT INTO core.match_actions(season_id, match_id, team_id, player_id, ordinal, type_code, minute) VALUES (2025, %s, %s, %s, 1, 1, 12)",
+                        (m_lg1, seed["t_psg"], dup_vit),
+                    )
+                    # Transfermarkt rows on dup_vit: non-conflicting contract/transfer/market_value/fact_observation MUST be preserved on p_vit (Codex #314),
+                    # while a conflicting contract on the same (team_id, start_date) is cleanly deduplicated under vega.allow_history_delete.
+                    self.db.execute(
+                        """INSERT INTO core.player_contracts(player_id, team_id, start_date, end_date, source, as_of)
+                           VALUES (%s, %s, '2024-07-01', '2029-06-30', 'transfermarkt', '2026-11-29'),
+                                  (%s, %s, '2024-07-01', '2029-06-30', 'transfermarkt', '2026-11-29'),
+                                  (%s, %s, '2022-07-01', '2024-06-30', 'transfermarkt', '2026-11-29')""",
+                        (p_vit, seed["t_psg"], dup_vit, seed["t_psg"], dup_vit, seed["t_roma"]),
+                    )
+                    self.db.execute(
+                        """INSERT INTO core.player_market_values(player_id, valued_at, value_eur, source, as_of)
+                           VALUES (%s, '2025-06-01', 60000000, 'transfermarkt', '2026-11-29')""",
+                        (dup_vit,),
+                    )
+                    self.db.execute(
+                        """INSERT INTO core.player_transfers(player_id, transfer_date, from_team_id, to_team_id, kind, source, as_of, source_key)
+                           VALUES (%s, '2022-07-01', %s, %s, 'transfer', 'transfermarkt', '2026-11-29', 'tm_tr_vit_1')""",
+                        (dup_vit, seed["t_roma"], seed["t_psg"]),
+                    )
+                    self.db.execute(
+                        """INSERT INTO core.player_fact_observations(source, source_player_id, player_id, source_url, observed_on, club_name)
+                           VALUES ('transfermarkt_snapshot', 'tm_snap_vit', %s, 'https://tm/vit', '2026-11-29', 'PSG')""",
+                        (dup_vit,),
+                    )
+                    # Phantom bench row (minutes_played IS NULL)
+                    self.db.execute(
+                        "INSERT INTO core.player_match_stats(season_id, match_id, team_id, player_id, xg, xa) VALUES (2025, %s, %s, %s, 0.0, 0.0)",
+                        (m_lg1, seed["t_psg"], p_gul),
+                    )
+
+                # Seed stale agg.player_match_grades + agg.match_grade_arrivals as vega_calc to test exact 2-role separation!
+                with psycopg.connect(DSN, autocommit=True) as calc_db:
+                    calc_db.execute("SET ROLE vega_calc")
+                    with calc_db.transaction():
+                        run_id = calc_db.execute(
+                            """INSERT INTO agg.power_runs(kind, season_id, method_version, elo_initial, elo_k, elo_home_advantage,
+                                 regularisation_minutes, eligibility_minutes, total_weight, rate_weight, min_reference_matches, status)
+                               VALUES ('players', 2025, 'v9', 1500, 20, 60, 450, 900, 0.5, 0.5, 10, 'published') RETURNING id"""
+                        ).fetchone()[0]
+                        calc_db.execute(
+                            """INSERT INTO agg.player_match_grades(season_id, match_id, player_id, award_season, team_id, role, minutes, z, first_z, run_id)
+                               VALUES (2025, %s, %s, 2025, %s, 'central_midfielder', 80, 3.56, 3.56, %s)""",
+                            (m_lg1, dup_vit, seed["t_psg"], run_id),
+                        )
+                        calc_db.execute(
+                            """INSERT INTO agg.match_grade_arrivals(season_id, match_id, stats_at, run_id, players)
+                               VALUES (2025, %s, now(), %s, 22)""",
+                            (m_lg1, run_id),
+                        )
+
+                    # Dry run must detect both pairs + phantom row and mutate NOTHING
+                    dry_rep = repair_duplicate_players(self.db, calc_conn=calc_db, dry_run=True)
+                    self.assertEqual(dry_rep["pairs_found"], 2, dry_rep)
+                    self.assertEqual(dry_rep["merged"], 0)
+                    self.assertEqual(dry_rep["phantom_pms_found"], 1)
+                    self.assertIsNotNone(self.db.execute("SELECT id FROM core.players WHERE id=%s", (dup_vit,)).fetchone())
+
+                    # Real repair must merge both cleanly with 0 FK errors across vega_collect + vega_calc roles
+                    real_rep = repair_duplicate_players(self.db, calc_conn=calc_db, dry_run=False)
+                    self.assertEqual(real_rep["merged"], 2, real_rep)
+                    self.assertEqual(real_rep["phantom_pms_deleted"], 1)
+                    self.assertGreaterEqual(real_rep["agg_rows_deleted"], 1)
+                    # Stale agg grade & arrival watermark cleaned
+                    self.assertIsNone(
+                        calc_db.execute(
+                            "SELECT 1 FROM agg.player_match_grades WHERE season_id=2025 AND match_id=%s AND player_id=%s",
+                            (m_lg1, dup_vit),
+                        ).fetchone()
+                    )
+                    self.assertIsNone(
+                        calc_db.execute(
+                            "SELECT 1 FROM agg.match_grade_arrivals WHERE season_id=2025 AND match_id=%s",
+                            (m_lg1,),
+                        ).fetchone()
+                    )
+
+                # Duplicates marked merged_into canonical PitchAPI players (193_player_merges.sql, zero FK delete scan)
+                self.assertEqual(
+                    self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (dup_vit,)).fetchone(),
+                    (p_vit,),
+                )
+                self.assertEqual(
+                    self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (dup_hak,)).fetchone(),
+                    (p_hak,),
+                )
+                # Read API views exclude merged rows and api.internal_id follows merged_into (legacy p_v* URLs redirect!)
+                with psycopg.connect(DSN, autocommit=True) as read_db:
+                    read_db.execute("SET ROLE vega_read")
+                    dup_vit_pub = f"p_v{dup_vit:07d}"
+                    dup_hak_pub = f"p_v{dup_hak:07d}"
+                    self.assertEqual(
+                        read_db.execute("SELECT api.internal_id('player', %s)", (dup_vit_pub,)).fetchone(),
+                        (p_vit,),
+                    )
+                    self.assertEqual(
+                        read_db.execute("SELECT api.internal_id('player', %s)", (dup_hak_pub,)).fetchone(),
+                        (p_hak,),
+                    )
+                    self.assertEqual(
+                        read_db.execute("SELECT count(*) FROM api.player_keys WHERE player_id = ANY(%s)", ([dup_vit, dup_hak],)).fetchone()[0],
+                        0,
+                    )
+                    self.assertEqual(
+                        read_db.execute("SELECT count(*) FROM api.players WHERE player_id = ANY(%s)", ([dup_vit, dup_hak],)).fetchone()[0],
+                        0,
+                    )
+                    self.assertEqual(
+                        read_db.execute("SELECT count(*) FROM api.player_profiles WHERE player_id = ANY(%s)", ([dup_vit, dup_hak],)).fetchone()[0],
+                        0,
+                    )
+                    self.assertEqual(
+                        read_db.execute("SELECT count(*) FROM api.search WHERE entity_type='player' AND entity_id = ANY(%s)", ([dup_vit, dup_hak],)).fetchone()[0],
+                        0,
+                    )
+                    cov_players = read_db.execute("SELECT players FROM api.player_fact_coverage").fetchone()[0]
+                    active_players = self.db.execute("SELECT count(*) FROM core.players WHERE merged_into IS NULL").fetchone()[0]
+                    self.assertEqual(cov_players, active_players)
+
+                # Subsequent DOB bio reconciliation must ignore merged_into shells
+                from vega.panna.reconcile import reconcile_players_from_bios
+                linked_after, bio_stats = reconcile_players_from_bios(
+                    self.db,
+                    [{"player_id": "op_hak_new_test", "player_name": "A. Hakimi", "dob": date(1998, 11, 4), "country_code": "MAR", "height_cm": 181}],
+                    set(),
+                )
+                self.assertNotEqual(linked_after.get("op_hak_new_test"), dup_hak)
+                self.assertEqual(bio_stats["ambiguous_dob"], 0)
+
+                # Provider IDs rebound cleanly to canonical PitchAPI players
+                self.assertEqual(
+                    self.db.execute("SELECT entity_id FROM core.provider_ids WHERE entity_type='player' AND provider='opta' AND provider_key='op_vit'").fetchone(),
+                    (p_vit,),
+                )
+                self.assertEqual(
+                    self.db.execute("SELECT entity_id FROM core.provider_ids WHERE entity_type='player' AND provider='opta' AND provider_key='op_hak'").fetchone(),
+                    (p_hak,),
+                )
+                # Shared match m_lg1 has ONLY 1 Vitinha row (PitchAPI intact: passes_into_final_third=23), Opta extra & actions repointed!
+                self.assertEqual(
+                    self.db.execute("SELECT count(*) FROM core.lineup_players WHERE season_id=2025 AND match_id=%s AND shirt_number=17", (m_lg1,)).fetchone()[0],
+                    1,
+                )
+                self.assertEqual(
+                    self.db.execute("SELECT passes_into_final_third FROM core.player_match_stats WHERE season_id=2025 AND match_id=%s AND player_id=%s", (m_lg1, p_vit)).fetchone(),
+                    (23,),
+                )
+                self.assertEqual(
+                    self.db.execute("SELECT final_third_entries FROM core.opta_player_match_extra WHERE season_id=2025 AND match_id=%s AND player_id=%s", (m_lg1, p_vit)).fetchone(),
+                    (23,),
+                )
+                self.assertEqual(
+                    self.db.execute("SELECT player_id FROM core.match_actions WHERE season_id=2025 AND match_id=%s AND ordinal=1", (m_lg1,)).fetchone(),
+                    (p_vit,),
+                )
+                # Opta-only cup match moved to canonical p_vit!
+                self.assertIsNotNone(
+                    self.db.execute("SELECT 1 FROM core.lineup_players WHERE season_id=2025 AND match_id=%s AND player_id=%s", (m_cup, p_vit)).fetchone()
+                )
+                # Phantom bench row deleted!
+                self.assertIsNone(
+                    self.db.execute("SELECT 1 FROM core.player_match_stats WHERE season_id=2025 AND match_id=%s AND player_id=%s", (m_lg1, p_gul)).fetchone()
+                )
+                # Codex #314: Non-conflicting Transfermarkt history rows on dup_vit were repointed to canonical p_vit!
+                self.assertEqual(
+                    self.db.execute("SELECT count(*) FROM core.player_contracts WHERE player_id=%s", (p_vit,)).fetchone()[0],
+                    2,
+                )
+                self.assertEqual(
+                    self.db.execute("SELECT value_eur FROM core.player_market_values WHERE player_id=%s AND valued_at='2025-06-01'", (p_vit,)).fetchone(),
+                    (60000000,),
+                )
+                self.assertEqual(
+                    self.db.execute("SELECT source_key FROM core.player_transfers WHERE player_id=%s", (p_vit,)).fetchone(),
+                    ("tm_tr_vit_1",),
+                )
+                self.assertEqual(
+                    self.db.execute("SELECT source_player_id FROM core.player_fact_observations WHERE player_id=%s", (p_vit,)).fetchone(),
+                    ("tm_snap_vit",),
+                )
+
+                # Codex #315: Self-healing Step 7 agg.* cleanup even when pairs_found == 0!
+                with psycopg.connect(DSN, autocommit=True) as calc_db:
+                    calc_db.execute("SET ROLE vega_calc")
+                    with calc_db.transaction():
+                        calc_db.execute(
+                            """INSERT INTO agg.player_match_grades(season_id, match_id, player_id, award_season, team_id, role, minutes, z, first_z, run_id)
+                               VALUES (2025, %s, %s, 2025, %s, 'central_midfielder', 80, 2.10, 2.10, %s)""",
+                            (m_lg1, dup_vit, seed["t_psg"], run_id),
+                        )
+                        calc_db.execute(
+                            "INSERT INTO agg.match_grade_arrivals(season_id, match_id, stats_at, run_id, players) VALUES (2025, %s, now(), %s, 22)",
+                            (m_lg1, run_id),
+                        )
+                    heal_rep = repair_duplicate_players(self.db, calc_conn=calc_db, dry_run=False)
+                    self.assertEqual(heal_rep["merged"], 0)
+                    self.assertGreaterEqual(heal_rep["agg_rows_deleted"], 1)
+                    self.assertIsNone(
+                        calc_db.execute("SELECT 1 FROM agg.player_match_grades WHERE season_id=2025 AND match_id=%s AND player_id=%s", (m_lg1, dup_vit)).fetchone()
+                    )
+                    self.assertIsNone(
+                        calc_db.execute("SELECT 1 FROM agg.match_grade_arrivals WHERE season_id=2025 AND match_id=%s", (m_lg1,)).fetchone()
+                    )
+
+                # Homonym mis-link reclaim (e.g. Marquinhos / Bruno Fernandes): canon PitchAPI player already holds a
+                # wrong homonym Opta key from ANOTHER club (so zero opta_lineup_details on this season/team!), while
+                # dup Opta-only player shares (match_id, team_id, shirt_number > 0) with canon.
+                with self.db.transaction():
+                    self.db.execute(
+                        "UPDATE core.provider_ids SET provider_key='op_wrong_homonym' WHERE entity_type='player' AND provider='opta' AND entity_id=%s",
+                        (p_kok,),
+                    )
+                    self.db.execute(
+                        "DELETE FROM core.opta_lineup_details WHERE season_id=2025 AND team_id=%s AND player_id=%s",
+                        (seed["t_psg"], p_kok),
+                    )
+                    dup_kok = self.db.execute("INSERT INTO core.players(name) VALUES ('Koke') RETURNING id").fetchone()[0]
+                    self.db.execute(
+                        "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('player','opta','op_kok_real',%s,true)",
+                        (dup_kok,),
+                    )
+                    self.db.execute(
+                        "INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (2025, %s, %s, %s, true, 6)",
+                        (m_lg1, seed["t_psg"], dup_kok),
+                    )
+                reclaim_dry = repair_duplicate_players(self.db, dry_run=True)
+                self.assertEqual(reclaim_dry["pairs_found"], 1, reclaim_dry)
+                self.assertEqual(reclaim_dry["by_reclaim"], 1, reclaim_dry)
+                reclaim_real = repair_duplicate_players(self.db, dry_run=False)
+                self.assertEqual(reclaim_real["merged"], 1, reclaim_real)
+                self.assertEqual(
+                    self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (dup_kok,)).fetchone(),
+                    (p_kok,),
+                )
+                self.assertEqual(
+                    self.db.execute("SELECT provider_key FROM core.provider_ids WHERE entity_type='player' AND provider='opta' AND entity_id=%s AND is_current", (p_kok,)).fetchone(),
+                    ("op_kok_real",),
+                )
+                self.assertEqual(
+                    self.db.execute("SELECT count(*) FROM core.lineup_players WHERE season_id=2025 AND match_id=%s AND shirt_number=6", (m_lg1,)).fetchone()[0],
+                    1,
+                )
+                self.assertEqual(repair_duplicate_players(self.db, dry_run=True)["pairs_found"], 0)
+
+                # Step 2.6 negative guards: DOB conflict, positive shirt conflict, and canon ALREADY having opta_lineup_details on same (season, team) must NOT reclaim!
+                with self.db.transaction():
+                    dup_vit_dob_bad = self.db.execute(
+                        "INSERT INTO core.players(name, birth_date) VALUES ('Vitinha', '1995-01-01') RETURNING id"
+                    ).fetchone()[0]
+                    self.db.execute(
+                        "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('player','opta','op_vit_bad_dob',%s,true)",
+                        (dup_vit_dob_bad,),
+                    )
+                    self.db.execute(
+                        "INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (2025, %s, %s, %s, true, 17)",
+                        (m_lg1, seed["t_psg"], dup_vit_dob_bad),
+                    )
+                    # Same name but conflicting positive shirt (#99 vs #6) and canon already has opta_lineup_details on this team
+                    dup_kok_shirt_bad = self.db.execute("INSERT INTO core.players(name) VALUES ('Koke') RETURNING id").fetchone()[0]
+                    self.db.execute(
+                        "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('player','opta','op_kok_bad_shirt',%s,true)",
+                        (dup_kok_shirt_bad,),
+                    )
+                    self.db.execute(
+                        "INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (2025, %s, %s, %s, true, 99), (2025, %s, %s, %s, true, 99)",
+                        (m_lg1, seed["t_psg"], dup_kok_shirt_bad, m_lg2, seed["t_psg"], dup_kok_shirt_bad),
+                    )
+                self.assertEqual(repair_duplicate_players(self.db, dry_run=True)["pairs_found"], 0)
+
+                # Guard against shirt_number=0 false positives, single-initial collisions ("A. Tagybergen" vs "A. Marochkin"),
+                # and distinct full-first-name homonyms ("Abdulelah Al Khaibari" vs "Abdulmalik Al Khaibari")!
+                from vega.panna.reconcile import _player_names_compatible, unmerge_incompatible_merges
+                self.assertFalse(_player_names_compatible("A. Tagybergen", "A. Marochkin", same_shirt=True))
+                self.assertFalse(_player_names_compatible("M. Veselji", "M. García", same_shirt=True))
+                self.assertFalse(_player_names_compatible("Argishti Petrosyan", "Grenik Petrosyan", same_shirt=True))
+                self.assertFalse(_player_names_compatible("Abdulelah Al Khaibari", "Abdulmalik Al Khaibari", same_shirt=True))
+                self.assertTrue(_player_names_compatible("K. Mbappé", "Kylian Mbappé", same_shirt=False))
+                self.assertTrue(_player_names_compatible("Bruno Fernandes", "Bruno Miguel Borges Fernandes", same_shirt=False))
+                self.assertTrue(_player_names_compatible("Marquinhos", "Marquinhos", same_shirt=False))
+
+                with self.db.transaction():
+                    # Two unrelated players sharing shirt_number=0 on m_lg1 & m_lg2 must NEVER merge!
+                    p_kaz_canon = self.db.execute("INSERT INTO core.players(name) VALUES ('A. Marochkin') RETURNING id").fetchone()[0]
+                    p_kaz_other = self.db.execute("INSERT INTO core.players(name) VALUES ('A. Tagybergen') RETURNING id").fetchone()[0]
+                    self.db.execute(
+                        """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+                           VALUES ('player','pitchapi','p_kaz001',%s,true), ('player','opta','op_kaz001',%s,true),
+                                  ('player','opta','op_kaz002',%s,true)""",
+                        (p_kaz_canon, p_kaz_canon, p_kaz_other),
+                    )
+                    for mid_zero in (m_lg1, m_lg2):
+                        self.db.execute(
+                            "INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (2025, %s, %s, %s, true, 0), (2025, %s, %s, %s, true, 0)",
+                            (mid_zero, seed["t_psg"], p_kaz_canon, mid_zero, seed["t_psg"], p_kaz_other),
+                        )
+                self.assertEqual(repair_duplicate_players(self.db, dry_run=True)["pairs_found"], 0)
+
+                # Test unmerge_incompatible_merges safely rolls back bad merges while keeping valid merges (Vitinha, Hakimi, Koke)
+                with self.db.transaction():
+                    self.db.execute("UPDATE core.players SET merged_into=%s, updated_at=now() WHERE id=%s", (p_kaz_canon, p_kaz_other))
+                    self.db.execute(
+                        "INSERT INTO core.entity_names(entity_type, entity_id, name, normalized, kind, source) VALUES ('player', %s, 'A. Tagybergen', 'a. tagybergen', 'source_spelling', 'opta') ON CONFLICT DO NOTHING",
+                        (p_kaz_canon,),
+                    )
+                unm_dry = unmerge_incompatible_merges(self.db, since="2020-01-01T00:00:00Z", dry_run=True)
+                self.assertEqual(unm_dry["found"], 1, unm_dry)
+                self.assertEqual(unm_dry["unmerged"], 0)
+                unm_real = unmerge_incompatible_merges(self.db, since="2020-01-01T00:00:00Z", dry_run=False)
+                self.assertEqual(unm_real["unmerged"], 1, unm_real)
+                self.assertIsNone(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (p_kaz_other,)).fetchone()[0])
+                # Valid merges (dup_vit -> p_vit, dup_hak -> p_hak, dup_kok -> p_kok) remain intact!
+                self.assertEqual(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (dup_vit,)).fetchone(), (p_vit,))
+                self.assertEqual(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (dup_hak,)).fetchone(), (p_hak,))
+                self.assertEqual(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (dup_kok,)).fetchone(), (p_kok,))
+            finally:
+                self.db.execute("RESET ROLE")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -10,12 +10,43 @@ const config = {
   // Accounts (VI-38): two flags frozen into the bundle, never a setting's value (account-switch.js).
   env: buildFlags(),
   // « Données & méthode » was removed (VI-41): old links land on the home page.
+  // /calendrier redirects to /matchs at the edge (eliminates dynamic SSR hop).
   async redirects() {
-    return [{ source: "/methode", destination: "/", permanent: false }];
+    return [
+      { source: "/methode", destination: "/", permanent: false },
+      { source: "/calendrier", destination: "/matchs", permanent: false },
+    ];
   },
-  // Every response, pages, routes and static files alike (security-headers.mjs).
+  // Every response, pages, routes and static files alike (security-headers.mjs),
+  // plus long-lived Cache-Control for static public assets.
   async headers() {
-    return [{ source: "/:path*", headers: securityHeaders() }];
+    return [
+      { source: "/:path*", headers: securityHeaders() },
+      {
+        source: "/fonts/:path*",
+        headers: [
+          { key: "Cache-Control", value: "public, max-age=31536000, immutable" },
+        ],
+      },
+      {
+        source: "/trophies/:path*",
+        headers: [
+          {
+            key: "Cache-Control",
+            value: "public, max-age=2592000, stale-while-revalidate=86400",
+          },
+        ],
+      },
+      {
+        source: "/branding/vega/:path*",
+        headers: [
+          {
+            key: "Cache-Control",
+            value: "public, max-age=604800, stale-while-revalidate=86400",
+          },
+        ],
+      },
+    ];
   },
   reactStrictMode: true,
   // Reuse visited route segments within the existing four-minute publication
@@ -25,8 +56,11 @@ const config = {
   devIndicators: false,
   outputFileTracingRoot: path.resolve(directory, "../.."),
   turbopack: { root: path.resolve(directory, "../..") },
-  // The report images read their fonts from disk (app/api/rapport/image).
-  outputFileTracingIncludes: { "/api/rapport/image": ["./src/server/fonts/**"] },
+  // The report and Open Graph images read their fonts from disk (app/api/rapport/image, app/api/og).
+  outputFileTracingIncludes: {
+    "/api/rapport/image": ["./src/server/fonts/**"],
+    "/api/og": ["./src/server/fonts/**"],
+  },
   outputFileTracingExcludes: {
     "/*": ["../../data/**/*", "../outputs/**/*", "../.env", "../.env.*"],
   },

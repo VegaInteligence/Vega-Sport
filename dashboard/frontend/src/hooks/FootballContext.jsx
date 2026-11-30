@@ -145,8 +145,11 @@ export function FootballProvider({ children, loadData = true, initialState }) {
     preferenceStore, initialState?.preferences || EMPTY_PREFERENCES,
   );
   const serverPageSeasons = useMemo(
-    () => initialState?.season ? { "/": initialState.season } : EMPTY_PAGE_SEASONS,
-    [initialState?.season],
+    () =>
+      initialState?.season
+        ? { [initialState.page || "/"]: initialState.season }
+        : EMPTY_PAGE_SEASONS,
+    [initialState?.page, initialState?.season],
   );
   const [pageSeasons, setPageSeasons, pageSeasonsLoaded] = useBrowserState(
     pageSeasonStore, serverPageSeasons,
@@ -318,13 +321,13 @@ export function FootballProvider({ children, loadData = true, initialState }) {
   useEffect(() => {
     if (!actorId || !actorGeneration) return;
     const quiet = (start) => start().catch(() => {});
-    if (/^\/joueurs\/?$/.test(pathname) && /^p_[A-Za-z0-9]{6}$/.test(actorId))
+    if (/^\/joueurs\/?$/.test(pathname) && /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(actorId))
       quiet(() =>
         import("../components/PlayerSeasonProfile.jsx").then((profile) =>
           profile.preloadProfileParts?.(),
         ),
       );
-    if (clubDetail && /^t_[A-Za-z0-9]{6}$/.test(actorId)) {
+    if (clubDetail && /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(actorId)) {
       quiet(() => import("../components/ClubScoutProfile.jsx"));
       quiet(() =>
         import("../services/club-scout.js").then((scout) =>
@@ -454,7 +457,7 @@ export function FootballProvider({ children, loadData = true, initialState }) {
           : `season:${chosen}:${loadData ? `${dataFocus}:${leagueOnly ? versions.league : scopeVersion}:${leagueOnly ? filters.league : "all"}:full` : `catalog:${scopeVersion}`}`;
   const detailId =
     /^\/matchs\/?$/.test(pathname) &&
-    /^m_[A-Za-z0-9]{6}$/.test(initial.get("id") || "")
+    /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(initial.get("id") || "")
       ? initial.get("id")
       : null;
   // Reuse the scope that exists on entering this match. Later intent loads must not

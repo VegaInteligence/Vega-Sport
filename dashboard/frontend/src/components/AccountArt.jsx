@@ -1,5 +1,6 @@
 // The account screens' drawing (VI-38, docs/COMPTES_SITE.md S8): training pitches at night seen from above, as in
 // the presentation film behind the share image. Inline SVG, decorative, no request. Night and ivory in both themes.
+import "../account-art.css";
 import { useId } from "react";
 
 const W = 105, H = 68, GAP = 18, COLS = 4, ROWS = 6;

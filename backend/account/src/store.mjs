@@ -42,6 +42,7 @@ export function createPool(connectionString, { max = 1, timeoutMs = 5000, role =
 /** Fields each command requires, and may take, beyond `command` and `accountId`. */
 const COMMANDS = {
   session: { required: [], optional: [] },
+  completeOnboarding: { required: [], optional: [] },
   getPreferences: { required: [], optional: [] },
   putPreferences: { required: ["preferences"], optional: ["ifMatch"] },
   export: { required: [], optional: [] },
@@ -80,7 +81,12 @@ async function readDocument(client, id) {
 
 /** Everything the base holds for one account (X1), timestamps as ISO text. */
 async function exportOf(client, id) {
-  const account = (await client.query("SELECT account_id, created_at, last_seen_on, account.level_of(account_id) AS level FROM account.accounts WHERE account_id = $1", [id])).rows[0];
+  const account = (
+    await client.query(
+      "SELECT account_id, created_at, last_seen_on, is_onboarded, onboarded_at, account.level_of(account_id) AS level FROM account.accounts WHERE account_id = $1",
+      [id],
+    )
+  ).rows[0];
   const grant = (await client.query("SELECT level, reason, granted_at FROM account.grants WHERE account_id = $1", [id])).rows[0];
   const customer = (await client.query("SELECT customer_id, created_at FROM account.stripe_customers WHERE account_id = $1", [id])).rows[0];
   const subscriptions = (
@@ -95,6 +101,8 @@ async function exportOf(client, id) {
           accountId: account.account_id,
           createdAt: iso(account.created_at),
           lastSeenOn: account.last_seen_on,
+          isOnboarded: account.is_onboarded,
+          onboardedAt: iso(account.onboarded_at),
           level: account.level,
           // A level given by hand, outside Stripe (sql/003, S18), or null.
           grant: grant ? { level: grant.level, reason: grant.reason, grantedAt: iso(grant.granted_at) } : null,
@@ -152,8 +160,28 @@ export function createStore({ pool, hooks = {} }) {
         const created = (await client.query("INSERT INTO account.accounts (account_id) VALUES ($1) ON CONFLICT DO NOTHING", [id])).rowCount === 1;
         // One write a day at most: the day of the last sign-in, not its instant.
         if (!created) await client.query("UPDATE account.accounts SET last_seen_on = current_date WHERE account_id = $1 AND last_seen_on < current_date", [id]);
-        const level = (await client.query("SELECT account.level_of($1) AS level", [id])).rows[0].level;
-        return { created, level };
+        const row = (await client.query("SELECT is_onboarded, account.level_of(account_id) AS level FROM account.accounts WHERE account_id = $1", [id])).rows[0];
+        return { created, level: row.level, isOnboarded: row.is_onboarded };
+      }, { write: true }),
+    completeOnboarding: (id) =>
+      transaction(id, async (client) => {
+        const inserted = await client.query(
+          "INSERT INTO account.accounts (account_id, is_onboarded, onboarded_at) VALUES ($1, true, now()) ON CONFLICT DO NOTHING RETURNING is_onboarded, onboarded_at",
+          [id],
+        );
+        if (inserted.rowCount) {
+          const row = inserted.rows[0];
+          return { isOnboarded: row.is_onboarded, onboardedAt: iso(row.onboarded_at) };
+        }
+        // Idempotent: no row write when already onboarded (D16).
+        const updated = await client.query(
+          "UPDATE account.accounts SET is_onboarded = true, onboarded_at = coalesce(onboarded_at, now()) WHERE account_id = $1 AND NOT is_onboarded RETURNING is_onboarded, onboarded_at",
+          [id],
+        );
+        const row = updated.rowCount
+          ? updated.rows[0]
+          : (await client.query("SELECT is_onboarded, onboarded_at FROM account.accounts WHERE account_id = $1", [id])).rows[0];
+        return { isOnboarded: row.is_onboarded, onboardedAt: iso(row.onboarded_at) };
       }, { write: true }),
     getPreferences: (id) =>
       transaction(id, async (client) => {

@@ -802,7 +802,7 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(self.one("SELECT (SELECT count(*) FROM agg.match_forecasts), (SELECT count(*) FROM agg.season_projections)"), (0, 0))
 
     def test_zzzz_the_forecasts_published_are_kept(self):
-        # 187 (FAILURE_MODES.md §89.1): the last forecast written before a match's kick-off stays once it is played.
+        # 194 (FAILURE_MODES.md §89.1): the last forecast written before a match's kick-off stays once it is played.
         from vega import forecast
 
         sys.path.insert(0, str(ROOT / "tools"))

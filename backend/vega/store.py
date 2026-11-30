@@ -1,5 +1,6 @@
 """Transactional typed persistence into the PostgreSQL database."""
 
+import contextlib
 from datetime import date, datetime, timezone
 import hashlib
 import json
@@ -34,6 +35,14 @@ COMPETITION_COUNTRIES = {"l_1BFfna": "TUR"}
 # The cells of core.matches each score phase of core.match_score_selections governs (186; backend/panna/FAILURE_MODES.md
 # section 8): a selected pair is written by its arbitration only, whatever this writer's row holds.
 GOVERNED_CELLS = {"half_time": ("home_score_ht", "away_score_ht")}
+# Cells of core.matches governed by Opta once Opta owns a match's summary (GH278 native, PN-06):
+# PitchAPI never overwrites Opta's non-NULL values (nor resets source) and may only fill NULL cells.
+OPTA_MATCH_CELLS = (
+    "status", "match_date", "kickoff_at", "home_team_id", "away_team_id",
+    "home_score", "away_score", "home_score_ht", "away_score_ht",
+    "home_score_et", "away_score_et", "home_penalty_score", "away_penalty_score",
+    "venue_id", "referee_id", "attendance", "source",
+)
 
 ENTITY_TABLE = {
     "competition": "competitions",
@@ -136,6 +145,7 @@ def migrate(conn, *, vector=False):
     lock = "SELECT pg_advisory_xact_lock(hashtextextended('vega_v2_migrate',0))"
     table = "SELECT to_regclass('ops.schema_migrations')"
     with conn.transaction():
+        conn.execute("SET LOCAL lock_timeout = '3s'")
         conn.execute(lock)
         if not conn.execute(table).fetchone()[0]:
             if conn.execute(
@@ -156,6 +166,7 @@ def migrate(conn, *, vector=False):
     for name, source in sources:
         checksum = hashlib.sha256(source.encode()).digest()
         with conn.transaction():
+            conn.execute("SET LOCAL lock_timeout = '3s'")
             conn.execute(lock)
             applied = conn.execute(
                 "SELECT checksum FROM ops.schema_migrations WHERE version=%s", (name,)
@@ -174,6 +185,7 @@ def migrate(conn, *, vector=False):
     # that failed is made again by the next run. A run that applied nothing to an up-to-date map tracks nothing (and
     # needs no privilege of the owner).
     with conn.transaction():
+        conn.execute("SET LOCAL lock_timeout = '3s'")
         conn.execute(lock)
         if (conn.execute("SELECT to_regprocedure('ops.data_tracking_stale()')").fetchone()[0]
                 and conn.execute("SELECT ops.data_tracking_stale()").fetchone()[0]):
@@ -205,6 +217,8 @@ class Store:
     def __init__(self, conn):
         self.conn = conn
         self._versions = set()
+        self._fetch_log_months = set()
+        self._cache_stack = []
         self.columns = {}
         for table, col in conn.execute(
             "SELECT table_name,column_name FROM information_schema.columns WHERE table_schema='core'"
@@ -216,19 +230,152 @@ class Store:
                 "SELECT c.relname FROM pg_partitioned_table p JOIN pg_class c ON c.oid=p.partrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='core'"
             )
         ]
+        self._has_provenance = bool(
+            conn.execute("SELECT to_regclass('ops.family_provenance')").fetchone()[0]
+        )
 
-    def resolve(self, kind, key):
-        if key is None:
+    @contextlib.contextmanager
+    def _tx_cache(self):
+        """Savepoint-safe transaction-scoped cache frame (discarded on rollback, merged on commit)."""
+        frame = {"resolve": {}, "countries": set(), "assets": {}, "opta": {}}
+        self._cache_stack.append(frame)
+        try:
+            yield frame
+        except BaseException:
+            self._cache_stack.pop()
+            raise
+        else:
+            self._cache_stack.pop()
+            if self._cache_stack:
+                parent = self._cache_stack[-1]
+                parent["resolve"].update(frame["resolve"])
+                parent["countries"].update(frame["countries"])
+                parent["assets"].update(frame["assets"])
+                parent["opta"].update(frame["opta"])
+
+    def _cache_get(self, bucket, key):
+        for frame in reversed(self._cache_stack):
+            if key in frame[bucket]:
+                return True, frame[bucket][key]
+        return False, None
+
+    def _cache_set(self, bucket, key, value):
+        if self._cache_stack:
+            self._cache_stack[-1][bucket][key] = value
+
+    def _cache_has_country(self, code):
+        return any(code in frame["countries"] for frame in reversed(self._cache_stack))
+
+    def _cache_add_country(self, code):
+        if self._cache_stack:
+            self._cache_stack[-1]["countries"].add(code)
+
+    def _is_opta_entity(self, kind, ident):
+        if kind not in ("team", "player", "match") or not self._has_provenance:
+            return False
+        hit, val = self._cache_get("opta", (kind, ident))
+        if hit:
+            return val
+        val = bool(
+            self.conn.execute(
+                "SELECT 1 FROM core.provider_ids WHERE entity_type=%s AND entity_id=%s AND provider='opta' AND is_current",
+                (kind, ident),
+            ).fetchone()
+        )
+        self._cache_set("opta", (kind, ident), val)
+        return val
+
+    def _family_owned_by_opta(self, mid, family):
+        if not self._has_provenance:
+            return False
+        return bool(
+            self.conn.execute(
+                "SELECT 1 FROM ops.family_provenance WHERE match_id=%s AND family=%s AND provider='opta'",
+                (mid, family),
+            ).fetchone()
+        )
+
+    def _match_opta_only_team(self, row):
+        """Attach PitchAPI to an unambiguous Opta-only team instead of creating a duplicate (PN-10)."""
+        if not self._has_provenance:
             return None
+        name = row.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return None
+        from .sources import normalize
+        from .sources.identity import club_parts
+
+        norm = normalize(name)
+        core_name, forms = club_parts(name)
+        country = row.get("country_code")
+        national = row.get("is_national")
+        candidates = self.conn.execute(
+            """SELECT t.id, t.name, t.country_code, coalesce(t.is_national, false)
+               FROM core.teams t
+               JOIN core.provider_ids p ON p.entity_type='team' AND p.entity_id=t.id AND p.provider='opta' AND p.is_current
+               WHERE t.merged_into IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM core.provider_ids x WHERE x.entity_type='team' AND x.entity_id=t.id AND x.provider='pitchapi')"""
+        ).fetchall()
+        exact_hits, core_hits = set(), set()
+        for tid, tname, tcountry, tnat in candidates:
+            if national is not None and bool(national) != tnat:
+                continue
+            if not tnat and country and tcountry and country != tcountry:
+                continue
+            if normalize(tname) == norm:
+                exact_hits.add(tid)
+            else:
+                tcore, tforms = club_parts(tname)
+                if core_name and tcore == core_name and (not forms or not tforms or forms <= tforms or tforms <= forms):
+                    core_hits.add(tid)
+        if len(exact_hits) == 1:
+            return next(iter(exact_hits))
+        if not exact_hits and len(core_hits) == 1:
+            return next(iter(core_hits))
+        return None
+
+    def _resolve_entry(self, kind, key):
+        """Resolve a PitchAPI provider key and (when provenance exists) its Opta flag in one round-trip."""
+        if key is None:
+            return None, False
+        hit, cached = self._cache_get("resolve", (kind, key))
+        if hit:
+            if kind in ("team", "player", "match") and self._has_provenance:
+                opta_hit, is_opta = self._cache_get("opta", (kind, cached))
+                if not opta_hit:
+                    is_opta = self._is_opta_entity(kind, cached)
+                return cached, is_opta
+            return cached, False
         # Coaches, referees and venues have only a name at PitchAPI: that name is their
         # provider key, so homonyms can later be split by another source (Wikidata QID).
+        if kind in ("team", "player", "match") and self._has_provenance:
+            row = self.conn.execute(
+                """SELECT entity_id,
+                          EXISTS(SELECT 1 FROM core.provider_ids o
+                                 WHERE o.entity_type = core.provider_ids.entity_type
+                                   AND o.entity_id = core.provider_ids.entity_id
+                                   AND o.provider = 'opta' AND o.is_current)
+                   FROM core.provider_ids WHERE entity_type=%s AND provider='pitchapi' AND provider_key=%s""",
+                (kind, key),
+            ).fetchone()
+            if not row:
+                raise StoreError("UNRESOLVED_REFERENCE")
+            ident, is_opta = row[0], bool(row[1])
+            self._cache_set("resolve", (kind, key), ident)
+            self._cache_set("opta", (kind, ident), is_opta)
+            return ident, is_opta
         row = self.conn.execute(
             "SELECT entity_id FROM core.provider_ids WHERE entity_type=%s AND provider='pitchapi' AND provider_key=%s",
             (kind, key),
         ).fetchone()
         if not row:
             raise StoreError("UNRESOLVED_REFERENCE")
-        return row[0]
+        self._cache_set("resolve", (kind, key), row[0])
+        return row[0], False
+
+    def resolve(self, kind, key):
+        ident, _ = self._resolve_entry(kind, key)
+        return ident
 
     def has(self, kind, key):
         try:
@@ -292,26 +439,62 @@ class Store:
             if name in row:
                 row[name] = number(row[name], "smallint")
         if row.get("country_code"):
-            self.conn.execute(
-                "INSERT INTO core.countries(code) VALUES(%s) ON CONFLICT DO NOTHING",
-                (row["country_code"],),
-            )
+            cc = row["country_code"]
+            if not self._cache_has_country(cc):
+                self.conn.execute(
+                    "INSERT INTO core.countries(code) VALUES(%s) ON CONFLICT DO NOTHING",
+                    (cc,),
+                )
+                self._cache_add_country(cc)
         if fields.get("image_url") and kind in ("competition", "team", "player"):
             asset_kind, col = {
                 "competition": ("logo", "logo_asset_id"),
                 "team": ("crest", "crest_asset_id"),
                 "player": ("photo", "photo_asset_id"),
             }[kind]
-            aid = self.conn.execute(
-                "INSERT INTO core.assets(kind,source_url) VALUES(%s,%s) ON CONFLICT(source_url) DO UPDATE SET source_url=EXCLUDED.source_url RETURNING id",
-                (asset_kind, fields["image_url"]),
-            ).fetchone()[0]
+            url = fields["image_url"]
+            hit, aid = self._cache_get("assets", url)
+            if not hit:
+                # Bloat-free upsert (#161): DO NOTHING avoids heap UPDATE + dead tuples on conflict.
+                # If a concurrent uncommitted insert wins the conflict, the CTE's earlier snapshot
+                # returns 0 rows; a fresh-statement SELECT immediately sees the committed row.
+                row_aid = self.conn.execute(
+                    """WITH ins AS (
+                         INSERT INTO core.assets(kind,source_url) VALUES(%s,%s)
+                         ON CONFLICT(source_url) DO NOTHING RETURNING id
+                       )
+                       SELECT id FROM ins
+                       UNION ALL
+                       SELECT id FROM core.assets WHERE source_url=%s
+                       LIMIT 1""",
+                    (asset_kind, url, url),
+                ).fetchone()
+                if row_aid is None:
+                    row_aid = self.conn.execute(
+                        "SELECT id FROM core.assets WHERE source_url=%s",
+                        (url,),
+                    ).fetchone()
+                aid = row_aid[0]
+                self._cache_set("assets", url, aid)
             row[col] = aid
         try:
-            ident = self.resolve(kind, key)
+            ident, is_opta = self._resolve_entry(kind, key)
         except StoreError:
-            ident = None
-        changed = ident is None
+            ident, is_opta = None, False
+        linked_existing_opta = False
+        if ident is None and kind == "team":
+            matched = self._match_opta_only_team(row)
+            if matched is not None:
+                ident = matched
+                linked_existing_opta = True
+                is_opta = True
+                self._cache_set("opta", ("team", ident), True)
+                self.conn.execute(
+                    "INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id) VALUES('team','pitchapi',%s,%s) ON CONFLICT DO NOTHING",
+                    (key, ident),
+                )
+        was_new = ident is None or linked_existing_opta
+        changed = was_new
         if ident is None:
             if kind == "player" and row.get("name") is None:
                 # An observed provider ID is a fact even if its profile is absent.
@@ -331,34 +514,51 @@ class Store:
                 "INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id) VALUES(%s,'pitchapi',%s,%s)",
                 (kind, key, ident),
             )
+            self._cache_set("opta", (kind, ident), False)
         elif row:
             # Omitted metadata is preserved; explicit source null remains null except required name.
             if row.get("name", True) is None:
                 row.pop("name")
-            current = (
-                self.conn.execute(
+            is_opta = kind in ("team", "player") and is_opta
+            if is_opta:
+                # PN-09: Opta canonical name & populated fields prevail over PitchAPI; record PitchAPI spelling.
+                pitch_name = row.pop("name", None)
+                if isinstance(pitch_name, str) and pitch_name.strip():
+                    self.conn.execute(
+                        """INSERT INTO core.entity_names(entity_type, entity_id, name, normalized, kind, source)
+                           VALUES (%s, %s, %s, lower(%s), 'source_spelling', 'pitchapi') ON CONFLICT DO NOTHING""",
+                        (kind, ident, pitch_name.strip(), pitch_name.strip()),
+                    )
+            if row:
+                cols = list(row)
+                existing = self.conn.execute(
                     sql.SQL("SELECT {} FROM core.{} WHERE id=%s").format(
-                        sql.SQL(",").join(map(sql.Identifier, row)),
+                        sql.SQL(",").join(map(sql.Identifier, cols)),
                         sql.Identifier(table),
                     ),
                     (ident,),
                 ).fetchone()
-                if row
-                else ()
-            )
-            changed = tuple(row.values()) != current
-            if changed:
-                self.conn.execute(
-                    sql.SQL(
-                        "UPDATE core.{} SET {},updated_at=now() WHERE id=%s"
-                    ).format(
-                        sql.Identifier(table),
-                        sql.SQL(",").join(
-                            sql.SQL("{}=%s").format(sql.Identifier(k)) for k in row
+                updates = {}
+                for col_name, cur_val in zip(cols, existing):
+                    if is_opta and cur_val is not None:
+                        continue
+                    if row[col_name] != cur_val:
+                        updates[col_name] = row[col_name]
+                if updates:
+                    changed = True
+                    self.conn.execute(
+                        sql.SQL(
+                            "UPDATE core.{} SET {},updated_at=now() WHERE id=%s"
+                        ).format(
+                            sql.Identifier(table),
+                            sql.SQL(",").join(
+                                sql.SQL("{}=%s").format(sql.Identifier(k))
+                                for k in updates
+                            ),
                         ),
-                    ),
-                    [*row.values(), ident],
-                )
+                        [*updates.values(), ident],
+                    )
+        self._cache_set("resolve", (kind, key), ident)
         if changed and kind in ("team", "player", "competition"):
             if kind != "competition":
                 self._bump(kind, ident)
@@ -369,7 +569,7 @@ class Store:
                 ):
                     self._bump("competition_season", edition)
             self._bump("home", 1)
-        if kind in ("team", "player"):
+        if was_new and kind in ("team", "player"):
             from .profiles import queue_first_seen
 
             queue_first_seen(self.conn, kind, ident)
@@ -502,11 +702,11 @@ class Store:
             )
         return scopes
 
-    def _dirty(self, mid, edition, scopes):
+    def _dirty(self, mid, edition, scopes, *, edition_wide=True):
         self._bump("match", mid)
         self._bump("competition_season", edition)
         self._bump("home", 1)
-        targets = {("competition_season", None, None)}
+        targets = {("competition_season", None, None)} if edition_wide else set()
         for player, team in scopes:
             if team:
                 targets.add(("team_season", None, team))
@@ -528,7 +728,7 @@ class Store:
             )
 
     def save_references(self, batch, *, family="league"):
-        with self.conn.transaction():
+        with self.conn.transaction(), self._tx_cache():
             self._versions.clear()
             self._unknown(family, batch)
             self.references(batch)
@@ -556,7 +756,7 @@ class Store:
 
     def save_matches(self, batch, competition_season_id, *, family="summary"):
         """Catalogue/summary match anchors, with explicit season identity."""
-        with self.conn.transaction():
+        with self.conn.transaction(), self._tx_cache():
             self._versions.clear()
             self._unknown(family, batch)
             for source in sorted(
@@ -621,7 +821,7 @@ class Store:
                 old_scopes = set()
                 if mid:
                     current = self.conn.execute(
-                        "SELECT competition_season_id,season_id,home_team_id,away_team_id FROM core.matches WHERE id=%s FOR UPDATE",
+                        "SELECT competition_season_id,season_id,home_team_id,away_team_id,source::text FROM core.matches WHERE id=%s FOR UPDATE",
                         (mid,),
                     ).fetchone()
                     old_scopes = {(None, current[2]), (None, current[3])}
@@ -633,6 +833,20 @@ class Store:
                     ).fetchall():
                         for column in GOVERNED_CELLS.get(phase, ()):
                             row.pop(column, None)
+                    # PN-06: once Opta governs a match's summary, PitchAPI never overwrites Opta's non-NULL cells.
+                    if current[4] == "opta" or self._family_owned_by_opta(mid, "summary"):
+                        row.pop("source", None)
+                        opta_cols = [c for c in OPTA_MATCH_CELLS if c != "source" and c in row]
+                        if opta_cols:
+                            existing = self.conn.execute(
+                                sql.SQL("SELECT {} FROM core.matches WHERE id=%s").format(
+                                    sql.SQL(",").join(map(sql.Identifier, opta_cols))
+                                ),
+                                (mid,),
+                            ).fetchone()
+                            for c, val in zip(opta_cols, existing):
+                                if val is not None:
+                                    row.pop(c, None)
                     moved = current[:2] != (competition_season_id, sid)
                     if moved:
                         # The provider names another edition (or /date had none and the
@@ -641,14 +855,17 @@ class Store:
                         self._move(mid, current[0], current[1], competition_season_id, sid)
                         self._dirty(mid, current[0], old_scopes)
                     cols = list(row)
-                    old = self.conn.execute(
-                        sql.SQL("SELECT {} FROM core.matches WHERE id=%s").format(
-                            sql.SQL(",").join(map(sql.Identifier, cols))
-                        ),
-                        (mid,),
-                    ).fetchone()
-                    changed = moved or tuple(row.values()) != old
-                    if changed:
+                    if cols:
+                        old = self.conn.execute(
+                            sql.SQL("SELECT {} FROM core.matches WHERE id=%s").format(
+                                sql.SQL(",").join(map(sql.Identifier, cols))
+                            ),
+                            (mid,),
+                        ).fetchone()
+                        changed = moved or tuple(row.values()) != old
+                    else:
+                        changed = moved
+                    if changed and cols:
                         self.conn.execute(
                             sql.SQL(
                                 "UPDATE core.matches SET {},revision=revision+1,updated_at=now() WHERE id=%s"
@@ -675,6 +892,7 @@ class Store:
                         "INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id) VALUES('match','pitchapi',%s,%s)",
                         (key, mid),
                     )
+                    self._cache_set("resolve", ("match", key), mid)
                 if row.get("status") == "finished":
                     self.conn.execute(
                         "UPDATE core.matches SET first_finished_at=COALESCE(first_finished_at,now()) WHERE id=%s",
@@ -753,7 +971,7 @@ class Store:
         tables = FAMILY_TABLES[family]
         if set(batch.rows) - {"core." + t for t in tables}:
             raise StoreError("UNEXPECTED_FAMILY_TABLE")
-        with self.conn.transaction():
+        with self.conn.transaction(), self._tx_cache():
             self._versions.clear()
             if lease:
                 job_id, token = lease
@@ -762,6 +980,13 @@ class Store:
                     (job_id, token, family, mid),
                 ).fetchone():
                     raise StoreError("LEASE_LOST")
+            # PN-07: Opta owns this family on this match -> keep Opta's rows intact and ack the lease cleanly.
+            if self._family_owned_by_opta(mid, family):
+                if lease:
+                    from .jobs import ack
+
+                    ack(self.conn, *lease)
+                return False
             key = self.conn.execute(
                 "SELECT provider_key FROM core.provider_ids WHERE entity_type='match' AND provider='pitchapi' AND entity_id=%s",
                 (mid,),
@@ -803,20 +1028,25 @@ class Store:
                         (sid, mid),
                     )
                 for table in tables:
+                    grouped = {}
                     for item in batch.rows.get("core." + table, []):
                         row = self._row(item)
                         row.update(season_id=sid, match_id=mid)
                         if set(row) - self.columns[table]:
                             raise StoreError("UNKNOWN_COLUMN")
-                        cols = list(row)
-                        self.conn.execute(
-                            sql.SQL("INSERT INTO core.{} ({}) VALUES ({})").format(
-                                sql.Identifier(table),
-                                sql.SQL(",").join(map(sql.Identifier, cols)),
-                                sql.SQL(",").join(sql.Placeholder() for _ in cols),
-                            ),
-                            list(row.values()),
-                        )
+                        cols = tuple(row)
+                        grouped.setdefault(cols, []).append([row[c] for c in cols])
+                    if grouped:
+                        with self.conn.cursor() as cur:
+                            for cols, param_rows in grouped.items():
+                                cur.executemany(
+                                    sql.SQL("INSERT INTO core.{} ({}) VALUES ({})").format(
+                                        sql.Identifier(table),
+                                        sql.SQL(",").join(map(sql.Identifier, cols)),
+                                        sql.SQL(",").join(sql.Placeholder() for _ in cols),
+                                    ),
+                                    param_rows,
+                                )
                 self.conn.execute(
                     sql.SQL(
                         "UPDATE core.match_coverage SET {}=%s,updated_at=now() WHERE season_id=%s AND match_id=%s"
@@ -827,7 +1057,12 @@ class Store:
                     "UPDATE core.matches SET revision=revision+1,updated_at=now() WHERE id=%s",
                     (mid,),
                 )
-                self._dirty(mid, eid, scopes | self._scopes(mid, tables, season_id=sid))
+                self._dirty(
+                    mid,
+                    eid,
+                    scopes | self._scopes(mid, tables, season_id=sid),
+                    edition_wide=False,
+                )
             self.conn.execute(
                 "INSERT INTO ops.family_state(match_id,family,fingerprint,status,last_success_at,last_attempt_at) VALUES(%s,%s,%s,%s,now(),now()) ON CONFLICT(match_id,family) DO UPDATE SET fingerprint=EXCLUDED.fingerprint,status=EXCLUDED.status,last_success_at=now(),last_attempt_at=now(),updated_at=now()",
                 (mid, family, fingerprint, batch.coverage),
@@ -877,21 +1112,41 @@ class Store:
         global_key=None,
     ):
         at = event["fetched_at"]
-        with self.conn.transaction():
-            self.conn.execute("SELECT ops.ensure_fetch_log_partition(%s)", (at,))
-            self.conn.execute(
-                "INSERT INTO ops.fetch_log(family,entity_type,entity_id,competition_season_id,target_date,global_key,http_status,error_code,request_id,duration_ms,fetched_at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                (
-                    family,
-                    entity_type,
-                    entity_id,
-                    competition_season_id,
-                    target_date,
-                    global_key,
-                    event["status"],
-                    event["error_code"],
-                    event["request_id"],
-                    event["duration_ms"],
-                    at,
-                ),
-            )
+        month = (
+            (at.astimezone(timezone.utc) if at.tzinfo else at).strftime("%Y%m")
+            if isinstance(at, datetime)
+            else None
+        )
+        insert_sql = (
+            "INSERT INTO ops.fetch_log(family,entity_type,entity_id,competition_season_id,target_date,"
+            "global_key,http_status,error_code,request_id,duration_ms,fetched_at) "
+            "VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
+        )
+        params = (
+            family,
+            entity_type,
+            entity_id,
+            competition_season_id,
+            target_date,
+            global_key,
+            event["status"],
+            event["error_code"],
+            event["request_id"],
+            event["duration_ms"],
+            at,
+        )
+        try:
+            with self.conn.transaction():
+                if month is None or month not in self._fetch_log_months:
+                    self.conn.execute("SELECT ops.ensure_fetch_log_partition(%s)", (at,))
+                self.conn.execute(insert_sql, params)
+            if month is not None:
+                self._fetch_log_months.add(month)
+        except psycopg.errors.CheckViolation:
+            if month is None or month not in self._fetch_log_months:
+                raise
+            self._fetch_log_months.discard(month)
+            with self.conn.transaction():
+                self.conn.execute("SELECT ops.ensure_fetch_log_partition(%s)", (at,))
+                self.conn.execute(insert_sql, params)
+            self._fetch_log_months.add(month)

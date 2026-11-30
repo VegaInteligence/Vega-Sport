@@ -10,7 +10,7 @@ import {
 import { createResourceCache } from "./resource-cache.js";
 import { useResourceBootstrap } from "./resource-bootstrap.js";
 import { acceptMediaPayload } from "./media-registry.js";
-import { recordAcceptanceCacheRead } from "./navigation-acceptance.js";
+import { recordAcceptanceCacheRead } from "./acceptance-bridge.js";
 const cache = createResourceCache({ onRead: recordAcceptanceCacheRead });
 const unavailable = Object.freeze({ loading: true });
 export async function json(url, options) {

@@ -37,42 +37,47 @@ DEPLOY_MODULES = ("test_deploy_flow", "test_account_deploy", "test_deploy_grants
 
 EVERYTHING = (r"\.github/workflows/ci\.yml$", r"backend/ci/")
 
-# The site's own files: pages, components, views, texts, static files, stylesheets, its notes and the site's tests.
-# Nothing under them is imported by the backend's code, copied into the worker image or packaged with the read API (a
-# test that reads one by name, test_image_identity.py's MatchNav.jsx, is found through TESTS below). Every other file
-# of dashboard/ (src/services/, src/hooks/, shared/, app/api/, package.json, bun.lock...) needs the backend's zones
-# too: the read API imports src/services/ and shared/, its tests app/api/rapport/route.js.
+# The site's own files: pages, components, views, texts, static files, stylesheets, hooks, pure-UI services, its notes
+# and the site's tests. Any dashboard/ file copied into the worker image (backend/Dockerfile.dockerignore) or imported
+# directly/transitively by backend/ or infra/aws/ is discovered by shared_dashboard_files() below and still triggers
+# all backend zones (alongside shared/, app/api/, manifest/, package.json, bun.lock).
 SITE_ONLY = (
     r"dashboard/frontend/src/components/", r"dashboard/frontend/src/views/", r"dashboard/frontend/src/content/",
+    r"dashboard/frontend/src/hooks/", r"dashboard/frontend/src/services/",
     r"dashboard/frontend/app/(?!api/)", r"dashboard/frontend/public/", r"tests/", r"dashboard/.*\.css$",
 )
 SHARED_WITH_BACKEND = ("python", "deploy", "api", "image", "package")
 
 # Zone -> paths (regular expressions anchored at the start of the path) whose change needs it.
 ZONES = {
-    # The site's tests (tests/*.test.mjs) also import backend/sources/, backend/api/ and backend/tests/ fixtures: any
-    # backend file runs them (about a minute).
-    "site": (r"dashboard/", r"tests/", r"backend/"),
+    # Site tests also import backend/sources/ and read backend/tests/fixtures/; specific backend/api/src/ files
+    # imported by tests/*.test.mjs (nations.mjs, live.mjs) are detected automatically via named_by().
+    "site": (r"dashboard/", r"tests/", r"backend/sources/", r"backend/tests/fixtures/"),
     # The Python suites read through the real read API (read_http.mjs), apply the SQL and read the stacks' templates
     # and scripts (test_alerts, test_edge_logs...): any backend file but the Node suites' own tests, and infra/aws/.
     "python": (r"backend/(?!api/test/|account/test/)", r"infra/aws/"),
     # What deploy.sh runs or ships (infra/aws/*.py, the migrations, the API bundles, the image) and its tests.
     "deploy": (
-        r"infra/aws/", r"backend/sql/", r"backend/panna/sql/", r"backend/api/", r"backend/account/", r"backend/Dockerfile$",
-        r"backend/requirements\.txt$", r"backend/vega/migrate\.py$", r"\.github/workflows/deploy\.yml$",
+        r"infra/aws/", r"backend/sql/", r"backend/panna/sql/", r"backend/api/(?!test/)", r"backend/account/(?!test/)",
+        r"backend/Dockerfile", r"backend/requirements\.txt$", r"backend/vega/migrate\.py$",
+        r"\.github/workflows/deploy\.yml$",
         r"backend/tests/(" + "|".join(DEPLOY_MODULES) + r"|deploy_fakes|deploy_repo|prerequisites)\.py$",
         r"backend/tests/fixtures/",
     ),
     # The read API's and the account API's Node suites, the SQL they read, the Lambda entry points and transport they
     # import (infra/aws/*.mjs), the templates they check and the fixtures they share with the Python suites (read by
     # built paths too: match-families.test.mjs reads match_m_08LEIz/${name}), and the modules of the Python suites their
-    # seed imports (backend/api/test/seed.py: the template base every file is cloned from, the archive and cup samples).
+    # seed imports (backend/api/test/seed.py: the template base, the archive and cup samples).
     "api": (r"backend/api/", r"backend/account/", r"backend/sql/", r"infra/aws/[^/]+\.mjs$",
             r"infra/aws/(api|live|account|edge-logs)\.yaml$", r"backend/tests/fixtures/",
             r"backend/tests/(template_base|archive_fixtures|cup_samples)\.py$"),
     "infra": (r"infra/aws/", r"backend/tests/test_deploy_state\.py$"),
-    "image": (r"backend/",),
-    "package": (r"backend/api/", r"backend/account/", r"infra/aws/package_api\.py$", r"infra/aws/[^/]+\.mjs$"),
+    # Matches backend/Dockerfile.dockerignore: only inputs actually copied into the worker image rebuild it.
+    "image": (
+        r"backend/Dockerfile", r"backend/requirements\.txt$", r"backend/vega/", r"backend/sql/",
+        r"backend/account/sql/", r"backend/panna/sql/", r"backend/archives/", r"backend/sources/", r"backend/certs/",
+    ),
+    "package": (r"backend/api/(?!test/)", r"backend/account/(?!test/)", r"infra/aws/package_api\.py$", r"infra/aws/[^/]+\.mjs$"),
 }
 SUITES = ("python", "deploy", "api")
 # Each suite's entries in the « Suites » matrix, side by side on their own runner and PostgreSQL: python_suites.py
@@ -113,7 +118,14 @@ def literals(test):
                  and id(n) not in docstrings]
     else:
         return JS_NAMED.findall(JS_COMMENT.sub("", text))
-    return [s for s in found if len(s) < 300 and NAMED.fullmatch(s)]
+    matches = [s for s in found if len(s) < 300 and NAMED.fullmatch(s)]
+    for s in found:
+        if "import" in s:
+            for m in JS_IMPORT.finditer(s):
+                spec = m.group(1) or m.group(2)
+                if spec and NAMED.fullmatch(spec):
+                    matches.append(spec)
+    return matches
 
 
 @lru_cache(maxsize=None)
@@ -140,17 +152,99 @@ def note(path):
     return path.endswith(".md") or path.startswith("docs/")
 
 
+JS_IMPORT = re.compile(r"""(?:import|export)\s+(?:[^'"]*?\s+from\s+)?["']([^"']+)["']|import\(\s*["']([^"']+)["']\s*\)""")
+
+
+@lru_cache(maxsize=None)
+def shared_dashboard_files(root=ROOT):
+    """Exact dashboard/ files copied by backend/Dockerfile(.dockerignore) or imported (transitively) by backend/ or infra/aws/."""
+    base = Path(root).resolve()
+    shared = set()
+    queue = []
+
+    def add(rel):
+        rel = rel.lstrip("./")
+        if rel.startswith("dashboard/") and rel not in shared:
+            shared.add(rel)
+            p = base / rel
+            if p.is_file() and p.suffix in (".js", ".mjs", ".jsx"):
+                queue.append(p)
+
+    # 1. Worker image inputs from backend/Dockerfile.dockerignore (!dashboard/...)
+    ignore = base / "backend/Dockerfile.dockerignore"
+    if ignore.is_file():
+        for line in ignore.read_text(errors="ignore").splitlines():
+            line = line.strip()
+            if line.startswith("!dashboard/"):
+                entry = line[1:].rstrip("/")
+                if entry.endswith("/**"):
+                    folder = base / entry[:-3]
+                    if folder.is_dir():
+                        for child in folder.rglob("*"):
+                            if child.is_file():
+                                add(child.relative_to(base).as_posix())
+                else:
+                    add(entry)
+
+    # 2. Direct JS/ESM imports from backend/ and infra/aws/ into dashboard/
+    scan_roots = [base / "backend/api/src", base / "backend/sources", base / "backend/archives", base / "infra/aws"]
+    for scan in scan_roots:
+        if not scan.exists():
+            continue
+        for fp in scan.rglob("*"):
+            if not fp.is_file() or fp.suffix not in (".js", ".mjs"):
+                continue
+            text = JS_COMMENT.sub("", fp.read_text(errors="ignore"))
+            for m in JS_IMPORT.finditer(text):
+                spec = m.group(1) or m.group(2)
+                if not spec or not spec.startswith("."):
+                    continue
+                target = (fp.parent / spec).resolve()
+                try:
+                    rel = target.relative_to(base).as_posix()
+                except ValueError:
+                    continue
+                if rel.startswith("dashboard/"):
+                    add(rel)
+
+    # 3. Follow relative JS imports transitively within dashboard/
+    while queue:
+        fp = queue.pop()
+        text = JS_COMMENT.sub("", fp.read_text(errors="ignore"))
+        for m in JS_IMPORT.finditer(text):
+            spec = m.group(1) or m.group(2)
+            if not spec or not spec.startswith("."):
+                continue
+            target = (fp.parent / spec).resolve()
+            if not target.exists():
+                for ext in (".js", ".mjs", ".json"):
+                    if target.with_suffix(ext).is_file():
+                        target = target.with_suffix(ext)
+                        break
+            try:
+                rel = target.relative_to(base).as_posix()
+            except ValueError:
+                continue
+            if rel.startswith("dashboard/"):
+                add(rel)
+
+    return frozenset(shared)
+
+
 def zones(paths, full=False, root=ROOT):
     """The set of zones the changed paths need."""
     paths = [p.strip() for p in paths if p.strip()]
     if full or not paths or any(re.match(rule, p) for p in paths for rule in EVERYTHING):
         return set(ZONES)
+    shared_dash = shared_dashboard_files(root)
     needed = set()
     for path in paths:
         found = named_by(path, root)
         if not note(path):
             found |= {zone for zone, rules in ZONES.items() if any(re.match(rule, path) for rule in rules)}
-            if path.startswith("dashboard/") and not any(re.match(rule, path) for rule in SITE_ONLY):
+            if path.startswith("dashboard/") and (
+                path in shared_dash or not any(re.match(rule, path) for rule in SITE_ONLY)
+            ):
                 found |= set(SHARED_WITH_BACKEND)
             if not found:
                 return set(ZONES)

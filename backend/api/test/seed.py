@@ -1,5 +1,7 @@
 """Seed a disposable database for the Node API contract tests (synthetic data only)."""
 
+import datetime
+import hashlib
 import sys
 from pathlib import Path
 
@@ -12,8 +14,51 @@ from cup_samples import SAMPLES
 from vega.sources import cups, curated
 from vega import archives, power
 from vega.worker import publish
-from vega.store import Store
-from template_base import fresh
+from vega.store import Store, migrate
+from template_base import clone, fresh, migrations_key
+
+BACKEND = Path(__file__).resolve().parents[2]
+REPO_ROOT = BACKEND.parent
+SEED_INPUT_FILES = (
+    Path(__file__).resolve(),
+    BACKEND / "tests/archive_fixtures.py",
+    BACKEND / "tests/cup_samples.py",
+    BACKEND / "tests/template_base.py",
+)
+SEED_INPUT_DIRS = (
+    (BACKEND / "vega", (".py", ".mjs", ".js", ".json")),
+    (BACKEND / "archives", (".py", ".mjs", ".js", ".json")),
+    (BACKEND / "sources", (".py", ".mjs", ".js", ".json")),
+    (REPO_ROOT / "dashboard/shared", (".js", ".mjs", ".json")),
+)
+
+
+def _seed_input_files():
+    """All direct and transitive files that shape build_seed(), sorted by repo-relative POSIX path."""
+    found = {p.resolve() for p in SEED_INPUT_FILES if p.is_file()}
+    for folder, exts in SEED_INPUT_DIRS:
+        if not folder.is_dir():
+            continue
+        for child in folder.rglob("*"):
+            if not child.is_file() or child.suffix not in exts:
+                continue
+            if any(part in ("__pycache__", "node_modules") for part in child.parts):
+                continue
+            found.add(child.resolve())
+    return sorted(found, key=lambda p: p.relative_to(REPO_ROOT.resolve()).as_posix())
+
+
+def seed_key():
+    """Cache key for the pre-seeded API template DB: migrations, all direct/transitive seed inputs, and date (seed uses current_date)."""
+    h = hashlib.sha256()
+    h.update(migrations_key().encode() + b"\0")
+    h.update(datetime.date.today().isoformat().encode() + b"\0")
+    h.update(datetime.datetime.now(datetime.timezone.utc).date().isoformat().encode() + b"\0")
+    root = REPO_ROOT.resolve()
+    for p in _seed_input_files():
+        rel = p.relative_to(root).as_posix()
+        h.update(rel.encode() + b"\0" + hashlib.sha256(p.read_bytes()).digest())
+    return h.hexdigest()[:16]
 
 TEAMS = {1: ("t_aaaaa1", "Olympique Été", "FRA"), 2: ("t_aaaaa2", "Racing Club", "FRA"), 3: ("t_aaaaa3", "Stade Nord", None), 4: ("t_aaaaa4", "Union Sud", "FRA")}
 # Players: (id, key, name, team); stats per match: (match, minutes, level, goals, xg, shots, passes ok/att, position, starter, saves, prevented),
@@ -39,8 +84,9 @@ MATCHES = [
 ]
 
 
-def main(dsn):
-    db = fresh(dsn)
+def build_seed(db):
+    if not db.execute("SELECT to_regclass('ops.schema_migrations')").fetchone()[0]:
+        migrate(db)
     with db.transaction():
         Store(db).season("2025/2026")
     x = db.execute
@@ -365,6 +411,10 @@ def main(dsn):
     # The seeded data is one publication (the worker publishes on its rhythm).
     published = db.execute("SELECT max(coalesce(published_at, updated_at)) FROM ops.resource_versions").fetchone()[0]
     publish(db, published, force=True)
+
+
+def main(dsn):
+    db = clone(dsn, "apiseed", seed_key(), build_seed)
     db.close()
 
 

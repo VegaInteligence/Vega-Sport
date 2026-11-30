@@ -99,7 +99,11 @@ WITH alias_hits AS MATERIALIZED (
          2*length(p.search_name)+1) END AS fit
      FROM (SELECT x.term,x.pattern,(p.player_id,x.pattern) IN (SELECT player_id,pattern FROM alias_hits) AS alias
        FROM unnest($6::text[],$5::text[]) AS x(term,pattern) OFFSET 0) u OFFSET 0) t) r
-   WHERE p.search_name LIKE ANY($5::text[]) OR p.player_id IN (SELECT player_id FROM alias_hits)
+   WHERE p.player_id IN (
+     SELECT pk.player_id FROM api.player_keys pk WHERE pk.search_name LIKE ANY($5::text[])
+     UNION
+     SELECT player_id FROM alias_hits
+   )
    ORDER BY tier,missed,coverage DESC,prefixes DESC,label OFFSET 0) n
   WHERE CASE
    WHEN n.missing='{}' THEN (SELECT true FROM api.player_match_keys a
@@ -179,7 +183,7 @@ export function createSearchRoute(read) {
     const conditional = req.headers.get("if-none-match");
     if (req.method === "HEAD" || conditional) {
       const etag = searchTag(state.version, season, needle);
-      if (req.method === "HEAD" || matchesEtag(conditional, etag)) return send(req, null, 200, { etag, ttl: 30, maxBytes: 32 * 1024 });
+      if (req.method === "HEAD" || matchesEtag(conditional, etag)) return send(req, null, 200, { etag, ttl: 240, maxBytes: 32 * 1024 });
     }
     const escape = (value) => value.replace(/[\\%_]/g, "\\$&");
     const [row] = await read(searchSql, [
@@ -203,6 +207,6 @@ export function createSearchRoute(read) {
       generation: row.version,
       season,
     };
-    return send(req, body, 200, { etag: searchTag(row.version, season, needle), ttl: 30, maxBytes: 32 * 1024 });
+    return send(req, body, 200, { etag: searchTag(row.version, season, needle), ttl: 240, maxBytes: 32 * 1024 });
   };
 }

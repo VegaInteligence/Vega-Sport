@@ -31,8 +31,9 @@ class Asset:
     asset_id: int | None = None
     updated_at: str | None = None
     url: str | None = None
-    path: str | None = None  # a local file the run reads in place (never removed)
+    path: str | None = None  # a local file the run reads in place (never removed unless owned is True)
     dataset: str | None = None
+    owned: bool | None = None  # True for scratch files staged by `prep`, removed once loaded
 
     def to_plan(self):
         return {k: v for k, v in asdict(self).items() if v is not None}
@@ -155,7 +156,7 @@ def fetch(asset, scratch, ceiling=None):
         path = Path(asset.path)
         if path.stat().st_size != asset.bytes or file_digest(path) != asset.sha256:
             raise SourceError("DIGEST_MISMATCH", asset.name, "local file")
-        return path, False
+        return path, bool(asset.owned)
     scratch = Path(scratch)
     scratch.mkdir(parents=True, exist_ok=True)
     if len(asset.sha256 or "") != 64:

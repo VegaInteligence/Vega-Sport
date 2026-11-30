@@ -181,7 +181,7 @@ class Run:
             a = c["argv"]
             if c["tool"] not in ("aws", "docker", "python3", "node", "npm"):
                 continue  # the stand-ins' own records (what a task did, a status read, a wait, a state written), gh's reads
-            if c["tool"] == "python3" and a[:1] in (["infra/aws/image_identity.py"], ["infra/aws/deploy_state.py"], ["infra/aws/run_lock.py"]):
+            if c["tool"] == "python3" and a[:1] in (["infra/aws/image_identity.py"], ["infra/aws/deploy_state.py"], ["infra/aws/run_lock.py"], ["infra/aws/deploy_components.py"]):
                 continue  # the Deploy's own computations and its local lock: they change nothing (the state's writes are aws s3api calls)
             if c["tool"] == "docker":
                 if a[:1] == ["build"] and "--target" not in a:

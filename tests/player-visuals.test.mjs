@@ -35,6 +35,7 @@ async function component(file, stubs) {
     filename,
   })(
     (name) => {
+      if (name.endsWith(".css")) return {};
       if (!(name in stubs)) throw new Error("Unexpected import: " + name);
       return stubs[name];
     },

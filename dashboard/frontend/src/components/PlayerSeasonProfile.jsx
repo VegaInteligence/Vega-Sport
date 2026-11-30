@@ -1,4 +1,6 @@
 "use client";
+import "../season-profile.css";
+import "../player-profile-redesign.css";
 
 import { CompetitionPicker } from "./CompetitionPicker.jsx";
 import { playerRecordResource } from "../services/player-prefetch.js";
@@ -324,7 +326,7 @@ export default function PlayerSeasonProfile({
   }, [identityKey, knownIdentity]);
   const publishedProfile = useResource(
     ...playerRecordResource(id),
-    Boolean(f.client && /^p_[A-Za-z0-9]{6}$/.test(id)),
+    Boolean(f.client && /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(id)),
   );
   const record = publishedProfile.value;
   const storedIdentity = cachedResource(identityKey);
@@ -342,7 +344,7 @@ export default function PlayerSeasonProfile({
       !record?.name &&
       !storedIdentity?.name &&
       seasons.length &&
-      /^p_[A-Za-z0-9]{6}$/.test(id || ""),
+      /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(id || ""),
     ),
   );
   const summaryIdentity = relationalIdentity.value;

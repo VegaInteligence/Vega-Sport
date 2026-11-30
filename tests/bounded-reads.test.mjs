@@ -353,7 +353,7 @@ test("identity searches start at two characters, encode the query and forward ca
   assert.equal(calls.length, 1);
   const url = new URL(calls[0].url, "https://site.test");
   assert.equal(url.pathname, "/api/search");
-  assert.equal(url.searchParams.get("q"), "Mbappé & PSG");
+  assert.equal(url.searchParams.get("q"), "mbappe & psg");
   assert.equal(url.searchParams.get("season"), "2026/2027");
   assert.equal(calls[0].options.signal, signal);
   await assert.rejects(

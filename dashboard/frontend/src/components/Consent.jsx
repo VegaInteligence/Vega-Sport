@@ -13,6 +13,7 @@ import {
   CONSENT_REGION_PATH,
   PRIVACY_HREF,
   readConsent,
+  setMeasurementGranted,
   writeConsent,
 } from "../services/consent.js";
 
@@ -32,6 +33,7 @@ export default function Consent() {
 
   const settle = (measurement, chosen) => {
     granted = measurement;
+    setMeasurementGranted(measurement);
     setState({ phase: "settled", measurement, chosen });
   };
 

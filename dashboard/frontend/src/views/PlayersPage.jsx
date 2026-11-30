@@ -1,4 +1,5 @@
 "use client";
+import "../players-pills.css";
 import { Skeleton } from "../components/UI.jsx";
 import { useSearchParams } from "next/navigation";
 import React, {
@@ -16,7 +17,7 @@ const PlayerSeasonProfile = lazy(
 );
 import PlayerWorkspace from "../components/PlayerWorkspace.jsx";
 import PlayersSkeleton from "../components/PlayersSkeleton.jsx";
-import PlayerMatchesPage from "./PlayerMatchesPage.jsx";
+const PlayerMatchesPage = lazy(() => import("./PlayerMatchesPage.jsx"));
 import { ResearchComparisonTray } from "../components/ResearchUI.jsx";
 import useCompactRead from "../hooks/useCompactRead.js";
 import {
@@ -168,7 +169,7 @@ export default function PlayersPage() {
   );
   const radarLeagues = subject?.rows.every(
     ({ leagueId }) =>
-      leagueId && (!f.compactMode || /^l_[A-Za-z0-9]{6}$/.test(leagueId)),
+      leagueId && (!f.compactMode || /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(leagueId)),
   )
     ? subject.leagueIds
     : undefined;
@@ -304,7 +305,9 @@ export default function PlayersPage() {
   // Preserve old profile links while the dedicated route owns new match lists.
   if (id && profileView === "matches")
     return (
-      <PlayerMatchesPage currentRows={aggregateSeason(playerRows, id).rows} />
+      <Suspense fallback={<PlayersSkeleton player />}>
+        <PlayerMatchesPage currentRows={aggregateSeason(playerRows, id).rows} />
+      </Suspense>
     );
   return (
     <FootballContext.Provider value={displayContext}>

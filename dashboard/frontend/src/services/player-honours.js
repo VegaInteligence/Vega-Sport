@@ -22,7 +22,7 @@ export const playerHonoursResource = (id, name) => [
 
 /** The honours' read; `signal` ends its request with its last holder (GH129-j). */
 export async function loadPlayerHonours(id, _name, fetcher = fetch, { signal } = {}) {
-  if (!/^p_[A-Za-z0-9]{6}$/.test(id || ""))
+  if (!/^p_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(id || ""))
     return { groups: [], partial: true };
   const response = await publicApiFetch(
     apiUrl("/api/player-honours?id=" + encodeURIComponent(id)),

@@ -232,9 +232,12 @@ async function loadDossier(
       readActor({ ...base, include: "shots" }),
       readActor({ ...base, include: "appearances" }),
     ]);
+    const fixtures = new Map();
+    for (const f of [...(shots.fixtures || []), ...(apps.fixtures || [])])
+      if (f?.id) fixtures.set(f.id, { ...fixtures.get(f.id), ...f });
     data = {
       ...shots,
-      fixtures: [...shots.fixtures, ...apps.fixtures],
+      fixtures: [...fixtures.values()],
       appearances: apps.appearances,
     };
   }

@@ -9,6 +9,7 @@ import Link from "next/link";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import useCompactRead from "../hooks/useCompactRead.js";
 import { compactGeneration } from "../services/compact-reads.js";
+import { isExplicitPublication } from "../services/publication-change.js";
 import { buildCohorts } from "../services/scouting.js";
 import { MIN_SEASON_MINUTES } from "../services/season-player.js";
 import {
@@ -145,12 +146,17 @@ export default function PlayerProjection({ profile, profiles, team, ready }) {
     () => new Set(leagues.map((league) => league.id)),
     [leagues],
   );
+  const generation = compactGeneration(f.manifest);
+  const versionedClubs =
+    !isExplicitPublication(generation) &&
+    f.manifest.capabilities?.versionedReads?.clubs === true;
   const clubsRead = useCompactRead(
     "clubs",
     {
       season: f.season,
       leagues: [...leagueIds].sort().join(","),
-      generation: compactGeneration(f.manifest),
+      generation,
+      ...(versionedClubs ? { versioned: 1 } : {}),
       page: 1,
       limit: 100,
     },

@@ -347,26 +347,41 @@ async function replacements(read, id, params) {
     [id, season],
   );
   if (!reference) reject(404, "Donnée indisponible.");
+  const seasonKey = reference.season_key;
   // The gate: the closest in profile, filtered, less the replaced player's team-mates.
+  // Unfiltered requests read no replacement facts at all; filtered ones join only the requested
+  // set-based view(s) (api.player_replacement_ages / api.player_replacement_values, 190) after
+  // halving the candidate set by distance < median (GH305-d, GH305-e).
+  const gateParams = [seasonKey, reference.player_key, reference.fit_team ?? null];
+  const factJoins = [];
+  if (maxAge !== null) {
+    gateParams.push(maxAge);
+    factJoins.push(`JOIN api.player_replacement_ages a ON a.season_id=$1::smallint AND a.player_key=c.player_key AND a.age <= $${gateParams.length}::int`);
+  }
+  if (maxValue !== null) {
+    gateParams.push(maxValue);
+    factJoins.push(`JOIN api.player_replacement_values v ON v.season_id=$1::smallint AND v.player_key=c.player_key AND v.value_eur <= $${gateParams.length}::float8`);
+  }
   const gate = await read(
-    `WITH me AS (${ME}),
+    `WITH me AS (SELECT * FROM api.player_embedding_vectors WHERE season_id=$1::smallint AND player_key=$2::int),
           d AS (SELECT o.season_id, o.player_key, sqrt(${SQUARES}) AS distance FROM api.player_embedding_vectors o
                 JOIN me ON o.season_id=me.season_id AND o.women=me.women AND o.player_key<>me.player_key),
           m AS (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY distance) AS median, count(*)::int AS players FROM d),
-          f AS MATERIALIZED (
+          c AS MATERIALIZED (
             SELECT d.season_id, d.player_key, d.distance FROM d CROSS JOIN m
-            JOIN api.player_replacement_facts x ON x.season_id=d.season_id AND x.player_key=d.player_key
-            WHERE d.distance < m.median AND ($3::int IS NULL OR x.age <= $3) AND ($4::float8 IS NULL OR x.value_eur <= $4)
-              AND ($5::int IS NULL OR NOT EXISTS (SELECT 1 FROM api.player_team_fit t
-                                                   WHERE t.season_id=d.season_id AND t.player_key=d.player_key AND t.team_key=$5))),
+            WHERE d.distance < m.median
+              AND ($3::int IS NULL OR NOT EXISTS (SELECT 1 FROM api.player_team_fit t
+                                                   WHERE t.season_id=$1::smallint AND t.player_key=d.player_key AND t.team_key=$3::int))),
+          f AS MATERIALIZED (
+            SELECT c.season_id, c.player_key, c.distance FROM c
+            ${factJoins.join("\n            ")}),
           n AS (SELECT * FROM f ORDER BY distance, player_key LIMIT ${FIT_GATE})
      SELECT n.player_key, n.distance, m.median, m.players, (SELECT count(*)::int FROM f) AS matched
      FROM m LEFT JOIN n ON true ORDER BY n.distance, n.player_key`,
-    [id, season, maxAge, maxValue, reference.fit_team ?? null],
+    gateParams,
   );
   const [first] = gate;
   const candidates = gate.filter((r) => r.distance !== null);
-  const seasonKey = reference.season_key;
   const keys = [reference.player_key, ...candidates.map((r) => r.player_key)];
   const fits = new Map((await read(
     `SELECT f.*, api.public_id('team', f.team_key) AS team_id FROM api.player_team_fit f WHERE f.season_id=$1 AND f.player_key=ANY($2::int[])`,
@@ -421,6 +436,7 @@ export function profileSpec(path, params) {
   if (INJURIES.test(path)) return profile(["api.player_injuries", "api.player_suspensions", "api.player_injury_reads", ID]);
   // Its own statement reads current_date (a member's injuries read 45 days ago at most).
   if (TEAM_ABSENCES.test(path)) return profile(["api.team_keys", "api.team_absence_players", "api.team_absences", ID], { clock: "day" });
+  if (MATCH_ABSENCES.test(path)) return profile(["api.fixtures", "api.match_absence_players", "api.match_absences", ID]);
   if (PARTNERS.test(path)) return profile(["api.player_pass_partners", SEASON, ID]);
   if (RETURN.test(path)) return profile(["api.player_returns", "api.return_curves", ID]);
   if (HALVES.test(path)) return profile(["api.player_half_coverage", "api.player_half_totals", SEASON, ID]);
@@ -431,8 +447,8 @@ export function profileSpec(path, params) {
   if (CHANGES.test(path)) return profile(["api.team_change_matches", "api.team_substitute_matches", "api.player_identities", SEASON, ID]);
   if (CLUB_SIMILAR.test(path)) return profile(["api.team_style_centiles", "api.team_profiles", "api.team_season", PUBLIC, SEASON, ID]);
   if (SIMILAR.test(path) && REPLACEMENT_PARAMS.some((key) => params.has(key)))
-    return profile([...PEOPLE, "api.player_replacement_facts", "api.player_profile_axes", "api.player_team_fit", "api.team_style_centiles",
-      "api.team_identities", PUBLIC]);
+    return profile([...PEOPLE, "api.player_replacement_facts", "api.player_replacement_ages", "api.player_replacement_values",
+      "api.player_profile_axes", "api.player_team_fit", "api.team_style_centiles", "api.team_identities", PUBLIC]);
   if (SIMILAR.test(path)) return profile(PEOPLE);
   if (path === "/api/player-market-values") return profile(["api.player_market_values", ID]);
   if (path === "/api/players/facts-coverage") return profile(["api.player_fact_coverage"]);
@@ -554,21 +570,20 @@ function respond(req, data) {
   return send(req, { data }, 200, { etag, ttl: 300, maxBytes: 2 * 1024 * 1024 });
 }
 
-export function createProfileRoute(read, { versioned = createDataVersions(read) } = {}) {
+export function createProfileRoute(read, { versioned = createDataVersions(read), now = Date.now } = {}) {
   return async (req, path, params) => {
     const transfers = path.match(TRANSFERS);
     if (transfers) {
       validateParams(params, []);
       return respond(req, await transferHistory(read, transfers[1]));
     }
-    if (MATCH_ABSENCES.test(path)) return respond(req, await profileAnswer(read, path, params));
     const spec = profileSpec(path, params);
-    return spec ? versioned(req, params, spec, (guarded) => profileAnswer(guarded, path, params)) : null;
+    return spec ? versioned(req, params, spec, (guarded) => profileAnswer(guarded, path, params, now)) : null;
   };
 }
 
 /** The answer of a path of this route (its data), read with `read`. */
-async function profileAnswer(read, path, params) {
+async function profileAnswer(read, path, params, now = Date.now) {
   {
     const squad = path.match(SQUAD);
     if (squad) {
@@ -714,13 +729,16 @@ async function profileAnswer(read, path, params) {
       const [f] = await read(
         // Started: the base's status says so, or its kick-off has passed (the base keeps « not_started » while the
         // match is played; the live status lives elsewhere, and the page switches at the kick-off, § 79.1).
+        // Evaluated in JS against wall clock rather than SQL now() so api.data_version validates 304s in one query (GH137A-ma):
+        // before kick-off the route answers 404 (no ETag); once started it stays started unless core.matches changes.
         `SELECT f.match_id, f.home_team_id, f.away_team_id, coalesce(f.day, (f.kickoff_at AT TIME ZONE 'UTC')::date)::text AS day,
-           (f.status <> 'not_started' OR f.kickoff_at <= now()) IS TRUE AS started
+           f.status, (extract(epoch FROM f.kickoff_at) * 1000)::double precision AS kickoff_ms
          FROM api.fixtures f WHERE f.match_id=api.internal_id('match',$1)`,
         [matchAbsences[1]],
       );
+      const started = Boolean(f && ((f.status != null && f.status !== "not_started") || (f.kickoff_ms != null && f.kickoff_ms <= now())));
       // Before the kick-off the card reads each team's absences of today (§ 59); an unknown match is 404 too.
-      if (!f || !f.started) reject(404, "Donnée indisponible.");
+      if (!started) reject(404, "Donnée indisponible.");
       const [squads, rows] = await Promise.all([
         read(
           `SELECT side, count(*)::int AS players, count(*) FILTER (WHERE is_read)::int AS read,

@@ -161,7 +161,7 @@ class AccountMigrationsTest(unittest.TestCase):
 
     def test_m5_a_failing_file_is_not_recorded_and_runs_once_fixed(self):
         backend = copy_backend(self.tmp())
-        name = "003_half.sql"
+        name = "990_half.sql"
         self.addCleanup(self.db.execute, "DELETE FROM account_admin.applied WHERE name = %s", (name,))
         self.addCleanup(self.db.execute, "DROP TABLE IF EXISTS account.half")
         (backend / "account/sql" / name).write_text("CREATE TABLE account.half (id integer);\nSELECT 1 / 0;\n")
@@ -171,7 +171,7 @@ class AccountMigrationsTest(unittest.TestCase):
         self.assertIsNone(self.db.execute("SELECT to_regclass('account.half')").fetchone()[0])
         self.assertEqual(self.records_now(), self.records)
         (backend / "account/sql" / name).write_text("CREATE TABLE account.half (id integer);\n")
-        self.assertRegex(last_line(run(backend, SECOND)), r" account applied=1 total=4 logins=vega_v2_account$")
+        self.assertRegex(last_line(run(backend, SECOND)), rf" account applied=1 total={len(FILES) + 1} logins=vega_v2_account$")
         self.assertIsNotNone(self.db.execute("SELECT to_regclass('account.half')").fetchone()[0])
         self.assertEqual([n for n, *_ in self.records_now()], [p.name for p in FILES] + [name])
 
@@ -180,7 +180,7 @@ class AccountMigrationsTest(unittest.TestCase):
         from vega.store import connect_local
 
         directory = copy_backend(self.tmp()) / "account/sql"
-        name = "003_slow.sql"
+        name = "990_slow.sql"
         self.addCleanup(self.db.execute, "DELETE FROM account_admin.applied WHERE name = %s", (name,))
         self.addCleanup(self.db.execute, "DROP TABLE IF EXISTS account.slow")
         (directory / name).write_text("SELECT pg_sleep(1);\nCREATE TABLE account.slow (id integer);\n")

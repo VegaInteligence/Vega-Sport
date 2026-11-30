@@ -1,4 +1,5 @@
 "use client";
+import "../team-pages.css";
 /** /nations/: the national teams ranked by their Vega Elo; /nations/?id=: one nation's page. */
 import React from "react";
 import { useSearchParams } from "next/navigation";

@@ -130,7 +130,7 @@ export function parsePlayerRead(params) {
     to = params.get("to") || "";
   if ((from && !validDay(from)) || (to && !validDay(to)) || (from && to && from > to)) reject(400, "Période invalide.");
   const match = params.get("match") || "all";
-  if (match !== "all" && !/^m_[A-Za-z0-9]{6}$/.test(match)) reject(400, "Match invalide.");
+  if (match !== "all" && !/^m_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(match)) reject(400, "Match invalide.");
   const conditions = (params.get("stats") || "")
     .split(",")
     .filter(Boolean)

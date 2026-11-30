@@ -1,4 +1,7 @@
 "use client";
+import "../team-pages.css";
+import "../season-profile.css";
+import "../player-profile-redesign.css";
 import React from "react";
 import BackLink from "./BackLink.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
