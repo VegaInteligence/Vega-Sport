@@ -46,7 +46,8 @@ ADDED_DEPENDENCIES = {"core.archive_match_attestations", "ops.archive_removals",
                       "core.match_score_selections", "ops.family_provenance", "core.match_actions",
                       "core.opta_player_match_extra", "core.opta_player_xmetrics", "core.opta_shot_aggregates",
                       "core.opta_lineup_details", "core.fbref_player_match_stats", "core.fbref_shots",
-                      "core.understat_match_stats", "core.understat_player_match_stats", "core.understat_shots"}
+                      "core.understat_match_stats", "core.understat_player_match_stats", "core.understat_shots",
+                      "agg.match_forecast_log"}
 # The Fjelstul World Cup Database's own match keys (137_worldcup_database.sql): text keys of core.worldcup_matches, never
 # an id of core.matches.
 FJELSTUL_MATCH_KEYS = frozenset({"core.worldcup_matches", "core.worldcup_appearances", "core.worldcup_goals",
@@ -137,6 +138,11 @@ REFS = {
 # 193_player_merges.sql (GH #309) adds core.players.merged_into (mirroring 094/096 for teams) and filters merged rows
 # from player read views while resolving legacy public IDs in api.internal_id; no column of core.matches or
 # agg.power_runs and no new table naming a match.
+# 194 (§89) adds agg.match_forecast_log (match_id, integer, REFERENCES core.matches ON DELETE CASCADE), the last
+# forecast written before a match's kick-off, which names a match (ADDED_DEPENDENCIES, checked for occupancy like the
+# others; a row is written only for a match still to play within 14 days, from the day 194 is applied, so none of the
+# restored Open Matchday matches has one), and the view api.match_forecast_log; no column of core.matches or
+# agg.power_runs.
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
@@ -150,7 +156,7 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "187_core_providers_fbref_understat.sql", "188_pannadata_native_tables.sql",
                     "189_bdd_optimisations.sql", "190_player_replacement_performance.sql",
                     "191_site_speed_optimisations.sql", "192_worker_optimisations.sql",
-                    "193_player_merges.sql")
+                    "193_player_merges.sql", "194_match_forecast_log.sql")
 
 
 class Refusal(RuntimeError):
