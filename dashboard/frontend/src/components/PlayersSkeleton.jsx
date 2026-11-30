@@ -1,4 +1,6 @@
+"use client";
 import React from "react";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 const line = (width, height) => <span className="skeleton-line" aria-hidden="true" style={{ width, height }} />;
 const NAME_WIDTHS = ["46%", "38%", "52%", "34%", "44%", "40%", "50%", "36%"];
@@ -11,6 +13,8 @@ const NAME_WIDTHS = ["46%", "38%", "52%", "34%", "44%", "40%", "50%", "36%"];
  * Light on purpose: the site shell shows it before the page's code and data arrive.
  */
 export default function PlayersSkeleton({ player = false, label }) {
+  const { td } = useI18n();
+  const text = label ?? (player ? td("skeleton.player") : td("skeleton.players"));
   return (
     <div
       className={`players-skeleton players-skeleton--${player ? "player" : "directory"}`}
@@ -18,7 +22,7 @@ export default function PlayersSkeleton({ player = false, label }) {
       aria-busy="true"
       data-page-loading=""
     >
-      <span className="sr-only">{label || (player ? "Chargement du joueur…" : "Chargement des joueurs…")}</span>
+      <span className="sr-only">{text}</span>
       {player ? (
         <>
           <div className="players-skeleton-heading" aria-hidden="true">

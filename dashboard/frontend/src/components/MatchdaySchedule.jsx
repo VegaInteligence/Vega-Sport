@@ -8,10 +8,14 @@ import { json, useResource } from "../services/resources.js";
 import {
   defaultMatchday,
   matchdayGroups,
-  matchdaySummary,
   nearestUntried,
   withNextMatchday,
 } from "../services/competition-matchdays.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import {
+  localizeMatchdaySummary,
+  localizeRoundLabel,
+} from "../i18n/details-client.js";
 
 async function fetchRounds(client, competition, season, candidates) {
   const found = {};
@@ -53,6 +57,7 @@ export default function MatchdaySchedule({
   initialStatus = "finished",
 }) {
   const f = useFootball();
+  const { td, locale } = useI18n();
   const [selection, setSelection] = useState(null);
   const [page, setPage] = useState(1);
   const [extra, setExtra] = useState({});
@@ -156,53 +161,53 @@ export default function MatchdaySchedule({
   }
 
   if (!matches.length)
-    return <Empty>Aucune rencontre collectée pour cette saison.</Empty>;
+    return <Empty>{td("match.noFixturesSeason")}</Empty>;
   if (!selected)
-    return <Empty>Aucune rencontre collectée pour cette saison.</Empty>;
+    return <Empty>{td("match.noFixturesSeason")}</Empty>;
   // The matchday names answer after the fixtures. Until they do, the calendar would read as one
   // unnamed list (« Journée non renseignée »): the view keeps its loading state instead.
   if (competition.id && season && resource.loading && !resource.value)
     return (
-      <section className="matchday-schedule" aria-label="Matchs par journée">
+      <section className="matchday-schedule" aria-label={td("match.matchesByRoundAria")}>
         <Skeleton
           data-page-loading=""
-          label="Chargement des journées…"
+          label={td("match.loadingRounds")}
           kind="table"
           lines={9}
         />
       </section>
     );
   return (
-    <section className="matchday-schedule" aria-label="Matchs par journée">
+    <section className="matchday-schedule" aria-label={td("match.matchesByRoundAria")}>
       {resource.loading && (
-        <Skeleton label="Chargement des journées…" lines={2} />
+        <Skeleton label={td("match.loadingRounds")} lines={2} />
       )}
       {/* The chosen matchday on its own card, the next one on another (§ 83). */}
       <div className="matchday-current">
         <div className="matchday-toolbar">
           <div className="matchday-title">
             <h3 className="matchday-heading" aria-live="polite">
-              {selected.label}
+              {localizeRoundLabel(selected.label, td, locale)}
             </h3>
             <small className="matchday-summary">
-              {matchdaySummary(selected)}
+              {localizeMatchdaySummary(selected, td, locale)}
             </small>
           </div>
           <nav
             className="matchday-navigation"
-            aria-label="Navigation entre les journées"
+            aria-label={td("match.roundsNavAria")}
           >
             <button
               type="button"
               className="button button-secondary matchday-arrow"
-              aria-label="Journée précédente"
+              aria-label={td("match.prevRound")}
               disabled={position <= 0}
               onClick={() => choose(groups[position - 1].key)}
             >
               <Icon name="back" />
             </button>
             <label className="sr-only" htmlFor="matchday-choice">
-              Choisir une journée
+              {td("match.chooseRound")}
             </label>
             <select
               id="matchday-choice"
@@ -211,14 +216,14 @@ export default function MatchdaySchedule({
             >
               {groups.map((group) => (
                 <option key={group.key} value={group.key}>
-                  {group.label}
+                  {localizeRoundLabel(group.label, td, locale)}
                 </option>
               ))}
             </select>
             <button
               type="button"
               className="button button-secondary matchday-arrow"
-              aria-label="Journée suivante"
+              aria-label={td("match.nextRound")}
               disabled={position >= groups.length - 1}
               onClick={() => choose(groups[position + 1].key)}
             >
@@ -227,16 +232,13 @@ export default function MatchdaySchedule({
           </nav>
         </div>
         {selected.matches.some((match) => match.fixtureIdentityUncertain) && (
-          <p className="matchday-note">
-            Certaines rencontres apparaissent plusieurs fois dans les données ;
-            leur fiche et leur horaire restent à confirmer.
-          </p>
+          <p className="matchday-note">{td("match.uncertainIdentityNote")}</p>
         )}
         {selected.key === "unknown" && (
           <p className="matchday-note">
             {loadingMore
-              ? "Recherche des journées en cours…"
-              : "La journée de ces rencontres n’est pas précisée. Elles restent accessibles par date."}
+              ? td("match.searchingRounds")
+              : td("match.unknownRoundNote")}
           </p>
         )}
         {selected.matches
@@ -248,17 +250,17 @@ export default function MatchdaySchedule({
           page={current}
           total={pages}
           onChange={setPage}
-          label="Pagination des matchs de la journée"
+          label={td("match.roundPaginationAria")}
         />
       </div>
       {following && (
         <section className="matchday-next" aria-labelledby={nextHeading}>
           <div className="matchday-next-title">
             <h3 id={nextHeading} className="matchday-next-heading">
-              {following.label}
+              {localizeRoundLabel(following.label, td, locale)}
             </h3>
             <small className="matchday-summary">
-              {matchdaySummary(following)}
+              {localizeMatchdaySummary(following, td, locale)}
             </small>
           </div>
           {following.matches.map((match) => (
@@ -275,8 +277,8 @@ export default function MatchdaySchedule({
             disabled={loadingMore}
           >
             {loadingMore
-              ? "Recherche des journées…"
-              : "Rechercher d’autres journées"}
+              ? td("match.searchingMoreRounds")
+              : td("match.searchMoreRounds")}
           </button>
         )}
     </section>

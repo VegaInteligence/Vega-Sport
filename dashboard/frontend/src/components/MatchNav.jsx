@@ -24,18 +24,15 @@ import {
 import { number } from "../services/format.js";
 import { ClubCrest, Modal } from "./UI.jsx";
 import Icon from "./Icon.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { pluralKey } from "../i18n/engine.js";
+import {
+  formatClock,
+  formatLocalizedDate,
+  localizeRoundLabel,
+} from "../i18n/details-client.js";
 import s from "./MatchNav.module.css";
 
-const timeFormat = new Intl.DateTimeFormat("fr-FR", {
-  hour: "2-digit",
-  minute: "2-digit",
-  timeZone: "Europe/Paris",
-});
-const dayFormat = new Intl.DateTimeFormat("fr-FR", {
-  day: "numeric",
-  month: "short",
-  timeZone: "Europe/Paris",
-});
 const instant = (m) => {
   const value = Date.parse(m.timeUtc || m.date || "");
   return Number.isFinite(value) ? new Date(value) : null;
@@ -43,16 +40,26 @@ const instant = (m) => {
 const played = (m) =>
   m.status !== "not_started" && m.home.score != null && m.away.score != null;
 /** « 2 – 1 », or the kick-off time of a match to come. */
-const result = (m) =>
+const result = (m, locale) =>
   played(m)
     ? `${number(m.home.score)} – ${number(m.away.score)}`
     : instant(m) && m.timeUtc
-      ? timeFormat.format(instant(m))
+      ? formatClock(instant(m), locale)
       : "–";
-const day = (m) => (instant(m) ? dayFormat.format(instant(m)) : "");
-const short = (group) => (/^\d+$/.test(group.name) ? group.name : group.label);
-const describe = (m) =>
-  `${m.home.name} ${played(m) ? `${m.home.score}–${m.away.score}` : "contre"} ${m.away.name}${played(m) ? "" : `, ${day(m)} ${result(m)}`}`;
+const day = (m, locale) =>
+  instant(m)
+    ? formatLocalizedDate(instant(m), locale, {
+        day: "numeric",
+        month: "short",
+        timeZone: "Europe/Paris",
+      })
+    : "";
+const short = (group, td, locale) =>
+  /^\d+$/.test(group.name)
+    ? group.name
+    : localizeRoundLabel(group.label, td, locale);
+const describe = (m, td, locale) =>
+  `${m.home.name} ${played(m) ? `${m.home.score}–${m.away.score}` : td("match.vsWord")} ${m.away.name}${played(m) ? "" : `, ${day(m, locale)} ${result(m, locale)}`}`;
 
 function useMatchHref(league, season) {
   const f = useFootball();
@@ -68,6 +75,7 @@ function useMatchHref(league, season) {
 }
 
 function Step({ match, href, direction }) {
+  const { td, locale } = useI18n();
   const previous = direction === "previous";
   if (!match)
     return (
@@ -75,7 +83,7 @@ function Step({ match, href, direction }) {
         <Icon name={previous ? "back" : "arrow"} />
       </span>
     );
-  const label = `${previous ? "Match précédent" : "Match suivant"} : ${describe(match)}`;
+  const label = `${previous ? td("match.prevMatch") : td("match.nextMatch")} : ${describe(match, td, locale)}`;
   return (
     <Link
       className={s.step}
@@ -90,10 +98,13 @@ function Step({ match, href, direction }) {
 }
 
 /** A round's short name on a tile: « J14 » for a numbered round, else its label. */
-const roundTag = (group) =>
-  /^\d+$/.test(group.name) ? `J${group.name}` : group.label;
+const roundTag = (group, t, td, locale) =>
+  /^\d+$/.test(group.name)
+    ? t("common.matchdayShort", { day: group.name })
+    : localizeRoundLabel(group.label, td, locale);
 
 function Tile({ match, group, current, href }) {
+  const { t, td, locale } = useI18n();
   const score = played(match);
   return (
     <li>
@@ -102,13 +113,13 @@ function Tile({ match, group, current, href }) {
         href={href(match)}
         data-match-tile={match.id}
         aria-current={current ? "page" : undefined}
-        aria-label={describe(match)}
+        aria-label={describe(match, td, locale)}
         prefetch={false}
       >
         <small className={s.tileHead}>
-          {roundTag(group)} · {day(match)}
+          {roundTag(group, t, td, locale)} · {day(match, locale)}
           {!score && instant(match) && match.timeUtc
-            ? ` · ${result(match)}`
+            ? ` · ${result(match, locale)}`
             : ""}
         </small>
         {[match.home, match.away].map((side, i) => (
@@ -123,35 +134,30 @@ function Tile({ match, group, current, href }) {
   );
 }
 
-const longDay = new Intl.DateTimeFormat("fr-FR", {
-  weekday: "long",
-  day: "numeric",
-  month: "long",
-  timeZone: "Europe/Paris",
-});
 /** A match's score, its kick-off time, or « à venir » while its time is not set. */
-const middle = (m) =>
-  played(m) || (instant(m) && m.timeUtc) ? result(m) : "à venir";
+const middle = (m, td, locale) =>
+  played(m) || (instant(m) && m.timeUtc) ? result(m, locale) : td("match.upcomingLower");
 
 function Row({ match, current, href, onPick, showDay = false }) {
+  const { td, locale } = useI18n();
   return (
     <li>
       <Link
         className={s.row}
         href={href(match)}
         aria-current={current ? "page" : undefined}
-        aria-label={describe(match)}
+        aria-label={describe(match, td, locale)}
         prefetch={false}
         onClick={onPick}
         data-day={showDay || undefined}
       >
-        {showDay && <span className={s.rowDay}>{day(match)}</span>}
+        {showDay && <span className={s.rowDay}>{day(match, locale)}</span>}
         <span className={`${s.rowTeam} ${s.rowHome}`}>
           <span>{match.home.name}</span>
           <ClubCrest club={match.home} size={20} />
         </span>
         <strong className={played(match) ? s.score : s.kickoff}>
-          {middle(match)}
+          {middle(match, td, locale)}
         </strong>
         <span className={s.rowTeam}>
           <ClubCrest club={match.away} size={20} />
@@ -164,9 +170,17 @@ function Row({ match, current, href, onPick, showDay = false }) {
 
 /** A round's matches under the day they are played. */
 function Days({ matches, current, href, onPick }) {
+  const { td, locale } = useI18n();
   const days = [];
   for (const m of matches) {
-    const name = instant(m) ? longDay.format(instant(m)) : "Date à venir";
+    const name = instant(m)
+      ? formatLocalizedDate(instant(m), locale, {
+          weekday: "long",
+          day: "numeric",
+          month: "long",
+          timeZone: "Europe/Paris",
+        })
+      : td("match.dateTbd");
     if (days.at(-1)?.name !== name) days.push({ name, matches: [] });
     days.at(-1).matches.push(m);
   }
@@ -194,6 +208,7 @@ const complete = (g) => g.matches.every(played);
 const perRow = (n) => Math.ceil(n / Math.ceil(n / 19));
 
 function Picker({ title, logo, groups, current, currentGroup, href, onClose }) {
+  const { td, locale } = useI18n();
   const [selected, setSelected] = useState(currentGroup.key);
   const [query, setQuery] = useState("");
   const grid = useRef(null);
@@ -226,16 +241,19 @@ function Picker({ title, logo, groups, current, currentGroup, href, onClose }) {
   const span = (g) => {
     const first = g.matches[0],
       last = g.matches.at(-1);
-    return day(first) === day(last)
-      ? day(first)
-      : `${day(first)} – ${day(last)}`;
+    return day(first, locale) === day(last, locale)
+      ? day(first, locale)
+      : `${day(first, locale)} – ${day(last, locale)}`;
   };
   const state = (g) => {
     const n = g.matches.filter(played).length;
     if (n === g.matches.length)
-      return `${n} ${n > 1 ? "matchs joués" : "match joué"}`;
-    return n ? `${n} joués sur ${g.matches.length}` : "à venir";
+      return td(pluralKey("match.matchesPlayed", n), { count: n });
+    return n
+      ? td("match.playedOf", { played: n, total: g.matches.length })
+      : td("match.upcomingLower");
   };
+  const groupLabel = (g) => localizeRoundLabel(g.label, td, locale);
   return (
     <Modal
       title={title}
@@ -255,8 +273,8 @@ function Picker({ title, logo, groups, current, currentGroup, href, onClose }) {
           type="search"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="Rechercher une équipe"
-          aria-label="Rechercher une équipe"
+          placeholder={td("match.searchTeamPlaceholder")}
+          aria-label={td("match.searchTeamPlaceholder")}
           autoComplete="off"
         />
       </label>
@@ -266,7 +284,7 @@ function Picker({ title, logo, groups, current, currentGroup, href, onClose }) {
             ref={grid}
             className={s.rounds}
             role="group"
-            aria-label="Journées"
+            aria-label={td("match.matchdaysAria")}
             data-numbered={allNumbered || undefined}
             style={
               allNumbered
@@ -279,29 +297,32 @@ function Picker({ title, logo, groups, current, currentGroup, href, onClose }) {
               move(e.key === "ArrowLeft" ? -1 : 1, true);
             }}
           >
-            {groups.map((g) => (
-              <button
-                key={g.key}
-                type="button"
-                data-round={g.key}
-                className={s.round}
-                aria-pressed={g.key === group.key}
-                aria-label={g.label}
-                title={`${g.label} · ${span(g)}`}
-                data-state={
-                  complete(g)
-                    ? "played"
-                    : g.key === nextKey
-                      ? "next"
-                      : undefined
-                }
-                data-current={g.key === currentGroup.key || undefined}
-                tabIndex={g.key === group.key ? 0 : -1}
-                onClick={() => setSelected(g.key)}
-              >
-                {short(g)}
-              </button>
-            ))}
+            {groups.map((g) => {
+              const gLabel = groupLabel(g);
+              return (
+                <button
+                  key={g.key}
+                  type="button"
+                  data-round={g.key}
+                  className={s.round}
+                  aria-pressed={g.key === group.key}
+                  aria-label={gLabel}
+                  title={`${gLabel} · ${span(g)}`}
+                  data-state={
+                    complete(g)
+                      ? "played"
+                      : g.key === nextKey
+                        ? "next"
+                        : undefined
+                  }
+                  data-current={g.key === currentGroup.key || undefined}
+                  tabIndex={g.key === group.key ? 0 : -1}
+                  onClick={() => setSelected(g.key)}
+                >
+                  {short(g, td, locale)}
+                </button>
+              );
+            })}
           </div>
           {allNumbered && (
             <div className={s.progress} data-round-progress="">
@@ -309,14 +330,16 @@ function Picker({ title, logo, groups, current, currentGroup, href, onClose }) {
                 <b style={{ width: `${(done / groups.length) * 100}%` }} />
               </i>
               <span>
-                {done} {done > 1 ? "journées jouées" : "journée jouée"} sur{" "}
-                {groups.length}
+                {td(pluralKey("match.roundsPlayed", done), {
+                  done,
+                  total: groups.length,
+                })}
               </span>
             </div>
           )}
           <div className={s.groupHead}>
             <div>
-              <h3>{group.label}</h3>
+              <h3>{groupLabel(group)}</h3>
               <small>
                 {span(group)} · {state(group)}
               </small>
@@ -326,7 +349,7 @@ function Picker({ title, logo, groups, current, currentGroup, href, onClose }) {
               className={s.roundStep}
               onClick={() => move(-1)}
               disabled={at <= 0}
-              aria-label="Journée précédente"
+              aria-label={td("match.prevRound")}
             >
               <Icon name="back" />
             </button>
@@ -335,7 +358,7 @@ function Picker({ title, logo, groups, current, currentGroup, href, onClose }) {
               className={s.roundStep}
               onClick={() => move(1)}
               disabled={at >= groups.length - 1}
-              aria-label="Journée suivante"
+              aria-label={td("match.nextRound")}
             >
               <Icon name="arrow" />
             </button>
@@ -353,7 +376,7 @@ function Picker({ title, logo, groups, current, currentGroup, href, onClose }) {
           byRound.map(({ group: g, matches }) => (
             <section key={g.key} className={s.found}>
               <h3 className={s.foundHead}>
-                <span>{g.label}</span>
+                <span>{groupLabel(g)}</span>
                 <small>{span({ matches })}</small>
               </h3>
               <ul className={s.list}>
@@ -371,7 +394,7 @@ function Picker({ title, logo, groups, current, currentGroup, href, onClose }) {
             </section>
           ))
         ) : (
-          <p className={s.none}>Aucune équipe trouvée.</p>
+          <p className={s.none}>{td("match.noTeamFound")}</p>
         ))}
     </Modal>
   );
@@ -387,6 +410,7 @@ function windowOf(groups, id, around = 6) {
 }
 
 function Thread({ groups, position, current, href }) {
+  const { td } = useI18n();
   const strip = useRef(null);
   const tiles = useMemo(() => windowOf(groups, current), [groups, current]);
   // The current tile in the middle of the strip, without moving the page.
@@ -398,7 +422,7 @@ function Thread({ groups, position, current, href }) {
     box.scrollLeft = li.offsetLeft - (box.clientWidth - li.offsetWidth) / 2;
   }, [current, tiles]);
   return (
-    <nav className={s.thread} aria-label="Matchs de la compétition">
+    <nav className={s.thread} aria-label={td("match.competitionMatchesAria")}>
       <Step match={position.previous} href={href} direction="previous" />
       <ol ref={strip} className={s.strip} data-match-strip="">
         {tiles.map(({ match, group }) => (
@@ -419,6 +443,7 @@ function Thread({ groups, position, current, href }) {
 /** The head of the match page: `back` (the way back), `logo` (the competition's), `actions` (report, bookmark). */
 export default function MatchHead({ match, competition, back, logo, actions }) {
   const f = useFootball();
+  const { t, td, locale } = useI18n();
   const league = match.leagueId || competition?.id || "";
   const season = match.season || "";
   const resource = useResource(
@@ -434,7 +459,7 @@ export default function MatchHead({ match, competition, back, logo, actions }) {
   const href = useMatchHref(league, season);
   const [open, setOpen] = useState(false);
   useEffect(() => setOpen(false), [match.id]);
-  const name = match.league || competition?.name || "Compétition";
+  const name = match.league || competition?.name || t("ui.competition");
   const label = (
     <>
       {logo}
@@ -445,7 +470,7 @@ export default function MatchHead({ match, competition, back, logo, actions }) {
           <span className={s.centerDot} aria-hidden="true">
             ·
           </span>
-          <span>{position.group.label}</span>
+          <span>{localizeRoundLabel(position.group.label, td, locale)}</span>
           <Icon name="chevron" />
         </>
       )}

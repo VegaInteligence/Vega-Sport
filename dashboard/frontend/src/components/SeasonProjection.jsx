@@ -6,19 +6,22 @@ import { knockoutRows, projectionRows, share } from "../services/forecasts.js";
 import { ZONES, leaguePhaseZones, leagueZones, tableZones } from "../services/standings-zones.js";
 import { useEuropeanPlaces, ZoneLegend } from "./CompetitionStandings.jsx";
 import { Term } from "./Hint.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { formatOrdinal } from "../i18n/engine.js";
+import { localizeRoundLabel } from "../i18n/details-client.js";
 
 // A UEFA cup's columns (122): the league phase's three outcomes, then each knockout round.
 const PHASE = [
-  ["top8", "Top 8", null, "Part des simulations où le club finit dans les huit premiers de la phase de ligue", "ko"],
-  ["playoff", "Barrages", "9e–24e", "Part des simulations où le club finit entre la 9e et la 24e place", "po"],
-  ["out", "Éliminé", "25e–36e", "Part des simulations où le club finit au-delà de la 24e place", "out"],
+  ["top8", "Top 8", null, "comp.proj.top8Title", "ko"],
+  ["playoff", "Barrages", "comp.proj.playoffRange", "comp.proj.playoffTitle", "po"],
+  ["out", "Éliminé", "comp.proj.outRange", "comp.proj.outTitle", "out"],
 ];
 const ROUNDS = [
-  ["r16", "8es", "Part des simulations où le club joue les huitièmes de finale"],
-  ["qf", "Quarts", "Part des simulations où le club joue les quarts de finale"],
-  ["sf", "Demies", "Part des simulations où le club joue les demi-finales"],
-  ["final", "Finale", "Part des simulations où le club joue la finale"],
-  ["win", "Vainqueur", "Part des simulations où le club gagne la compétition"],
+  ["r16", "8es", "comp.round.r16Short", "comp.proj.r16Title"],
+  ["qf", "Quarts", "comp.round.qfShort", "comp.proj.qfTitle"],
+  ["sf", "Demies", "comp.round.sfShort", "comp.proj.sfTitle"],
+  ["final", "Finale", "comp.round.final", "comp.proj.finalTitle"],
+  ["win", "Vainqueur", "comp.round.winner", "comp.proj.winTitle"],
 ];
 
 /** A share as a cell shaded by its size. */
@@ -43,23 +46,24 @@ function Share({ value, tone }) {
 
 /** A domestic cup replayed from its round in play (124): each club's Elo and opponent, then its chance of each later round. */
 function KnockoutProjection({ projection }) {
+  const { t, td, locale } = useI18n();
   const { rows, current, rounds } = knockoutRows(projection);
   if (!rows.length || !current) return null;
   return (
     <div className="season-projection-view">
-      <div className="table-scroll standings-scroll" role="region" aria-label="Projection de la coupe" tabIndex={0}>
+      <div className="table-scroll standings-scroll" role="region" aria-label={td("comp.proj.cupAria")} tabIndex={0}>
         <table className="data-table standings-table season-projection">
-          <caption className="sr-only">Chances de chaque club à chaque tour de la coupe</caption>
+          <caption className="sr-only">{td("comp.proj.cupCaption")}</caption>
           <thead>
             <tr>
               <th scope="col">#</th>
-              <th scope="col"><Term>Équipe</Term></th>
-              <th scope="col" title="Force du club"><Term>Elo</Term></th>
-              <th scope="col" className="projection-group projection-opponent" data-first title="Adversaire tiré pour ce tour">{current.label}</th>
+              <th scope="col"><Term label="Équipe">{t("report.teamCol")}</Term></th>
+              <th scope="col" title={td("comp.proj.clubStrengthTitle")}><Term label="Elo">Elo</Term></th>
+              <th scope="col" className="projection-group projection-opponent" data-first title={td("comp.proj.drawnOpponentTitle")}>{localizeRoundLabel(current.label, td, locale)}</th>
               {rounds.map((round, i) => (
                 <th key={round.key} scope="col" className="projection-group" data-first={i === 0 || undefined}
-                  title={round.key === "win" ? "Part des simulations où le club gagne la coupe" : `Part des simulations où le club atteint ce tour`}>
-                  {round.label}
+                  title={round.key === "win" ? td("comp.proj.cupWinTitle") : td("comp.proj.cupReachTitle")}>
+                  {localizeRoundLabel(round.label, td, locale)}
                 </th>
               ))}
             </tr>
@@ -75,7 +79,7 @@ function KnockoutProjection({ projection }) {
                 </th>
                 <td>{row.elo == null ? "—" : number(row.elo)}</td>
                 <td className="projection-opponent" data-first>
-                  {row.opponent ? <>{row.opponent.name} <small>{row.opponent.home ? "dom." : "ext."}</small></> : "—"}
+                  {row.opponent ? <>{row.opponent.name} <small>{row.opponent.home ? td("match.homeShort").toLowerCase() : td("match.awayShort").toLowerCase()}</small></> : "—"}
                 </td>
                 {rounds.map((round, i) => (
                   <Heat key={round.key} value={row.stages[round.key]} tone="round" first={i === 0} />
@@ -86,8 +90,7 @@ function KnockoutProjection({ projection }) {
         </table>
       </div>
       <p className="standings-note">
-        Les tours restants sont rejoués {number(projection.model?.replays || 0)} fois d’après la force de chaque club (son Elo) ; le
-        tirage de chaque tour est fait au hasard, une prolongation vaut un tiers de match et les tirs au but sont à 50/50.
+        {td("comp.proj.cupNote", { replays: number(projection.model?.replays || 0) })}
       </p>
     </div>
   );
@@ -104,6 +107,7 @@ export default function SeasonProjection({ projection, competition, season }) {
 }
 
 function LeagueProjection({ projection, competition, season }) {
+  const { t, td, lang } = useI18n();
   const rows = projectionRows(projection);
   const places = useEuropeanPlaces(competition, season);
   if (!rows.length) return null;
@@ -116,47 +120,52 @@ function LeagueProjection({ projection, competition, season }) {
       });
   const relegation = !cup && rows.some((row) => row.bottomThree !== null);
   const coming = !cup && rows.some((row) => row.next);
-  const ordinal = (rank) => (rank === 1 ? "1er" : `${rank}e`);
+  const phaseLabel = (key, fallback) =>
+    key === "playoff" ? td("comp.round.playoffs") : key === "out" ? td("comp.proj.outLabel") : fallback;
+  const zoneTitle = (zoneKey) => {
+    if (!zoneKey) return undefined;
+    const trKey = `competitions.zone.${zoneKey}`;
+    const localized = t(trKey);
+    return localized !== trKey ? localized : ZONES[zoneKey]?.label;
+  };
   return (
     <div className="season-projection-view">
-      <div className="table-scroll standings-scroll" role="region" aria-label="Projection de fin de saison" tabIndex={0}>
+      <div className="table-scroll standings-scroll" role="region" aria-label={td("comp.proj.leagueAria")} tabIndex={0}>
         <table className="data-table standings-table season-projection">
-          <caption className="sr-only">Projection de fin de saison de chaque club</caption>
+          <caption className="sr-only">{td("comp.proj.leagueCaption")}</caption>
           <thead>
             <tr>
               <th scope="col">#</th>
-              <th scope="col"><Term>Équipe</Term></th>
-              <th scope="col" title="Points actuels"><Term>Pts</Term></th>
-              <th scope="col" title="Matchs joués"><Term>J</Term></th>
-              <th scope="col" title="Points en fin de saison, en moyenne des simulations"><Term>Pts projetés</Term></th>
+              <th scope="col"><Term label="Équipe">{t("report.teamCol")}</Term></th>
+              <th scope="col" title={td("comp.nations.currentPointsTitle")}><Term label="Pts">{t("competitions.colPts")}</Term></th>
+              <th scope="col" title={t("home.matchesPlayed")}><Term label="J">{t("competitions.colPlayed")}</Term></th>
+              <th scope="col" title={td("comp.proj.projectedPtsTitle")}><Term label="Pts projetés">{td("comp.proj.projectedPts")}</Term></th>
               {cup ? (
                 <>
-                  {PHASE.map(([key, label, range, title], i) => (
-                    <th key={key} scope="col" title={title} className="projection-group" data-first={i === 0 || undefined}>
-                      <Term>{label}</Term>
-                      {range && <small>{range}</small>}
+                  {PHASE.map(([key, canonical, rangeKey, titleKey], i) => (
+                    <th key={key} scope="col" title={td(titleKey)} className="projection-group" data-first={i === 0 || undefined}>
+                      <Term label={canonical}>{phaseLabel(key, canonical)}</Term>
+                      {rangeKey && <small>{td(rangeKey)}</small>}
                     </th>
                   ))}
-                  {ROUNDS.map(([key, label, title], i) => (
-                    <th key={key} scope="col" title={title} className="projection-group" data-first={i === 0 || undefined}>
-                      <Term>{label}</Term>
+                  {ROUNDS.map(([key, canonical, labelKey, titleKey], i) => (
+                    <th key={key} scope="col" title={td(titleKey)} className="projection-group" data-first={i === 0 || undefined}>
+                      <Term label={canonical}>{td(labelKey)}</Term>
                     </th>
                   ))}
                 </>
               ) : (
                 <>
-                  <th scope="col" title="Part des simulations où le club finit premier"><Term>Titre</Term></th>
-                  <th scope="col" title="Part des simulations où le club finit dans les quatre premiers"><Term>4 premiers</Term></th>
+                  <th scope="col" title={td("comp.proj.titleColTitle")}><Term label="Titre">{td("comp.proj.titleCol")}</Term></th>
+                  <th scope="col" title={td("comp.proj.top4Title")}><Term label="4 premiers">{td("match.preview.top4")}</Term></th>
                 </>
               )}
               {relegation && (
-                <th scope="col" title="Part des simulations où le club finit dans les trois derniers"><Term>3 derniers</Term></th>
+                <th scope="col" title={td("comp.proj.bottom3Title")}><Term label="3 derniers">{td("match.preview.bottom3")}</Term></th>
               )}
               {coming && (
-                <th
-                  scope="col"
-                >
-                  <Term>Adv. à venir</Term>
+                <th scope="col">
+                  <Term label="Adv. à venir">{td("comp.proj.nextOppCol")}</Term>
                 </th>
               )}
             </tr>
@@ -166,7 +175,7 @@ function LeagueProjection({ projection, competition, season }) {
               <tr
                 key={row.id}
                 data-zone={zones[index] || undefined}
-                title={zones[index] ? ZONES[zones[index]].label : undefined}
+                title={zoneTitle(zones[index])}
               >
                 <td>{index + 1}</td>
                 <th scope="row">
@@ -197,12 +206,16 @@ function LeagueProjection({ projection, competition, season }) {
                   <td
                     title={
                       row.next
-                        ? `${row.next.matches} matchs dont ${row.next.home} à domicile · ${number(row.next.expectedPoints, 1)} points attendus`
+                        ? td("comp.proj.nextOppTooltip", {
+                            matches: row.next.matches,
+                            home: row.next.home,
+                            xpts: number(row.next.expectedPoints, 1),
+                          })
                         : undefined
                     }
                   >
                     {row.next
-                      ? `${number(row.next.opponentLevel)}${row.next.rank ? ` (${ordinal(row.next.rank)})` : ""}`
+                      ? `${number(row.next.opponentLevel)}${row.next.rank ? ` (${formatOrdinal(row.next.rank, lang)})` : ""}`
                       : "—"}
                   </td>
                 )}
@@ -213,13 +226,9 @@ function LeagueProjection({ projection, competition, season }) {
       </div>
       <ZoneLegend zones={zones} places={places} />
       <p className="standings-note">
-        Les matchs restants sont rejoués {number(projection.model?.replays || 0)} fois d’après la force de chaque
-        club (son Elo), laquelle peut encore bouger d’ici la fin de saison. Une estimation, pas un pronostic
-        garanti ; elle ne connaît ni blessures ni mercato.
-        {cup &&
-          " Le tableau suit le tirage quand il est fait ; les matchs déjà joués restent tels quels, une prolongation vaut un tiers de match et les tirs au but sont à 50/50."}
-        {coming &&
-          " « Adv. à venir » : le niveau moyen des cinq prochains adversaires de championnat, et le rang de ce calendrier (1er pour le plus dur)."}
+        {td("comp.proj.leagueNote", { replays: number(projection.model?.replays || 0) })}
+        {cup && ` ${td("comp.proj.cupPhaseNote")}`}
+        {coming && ` ${td("comp.proj.comingNote")}`}
       </p>
     </div>
   );

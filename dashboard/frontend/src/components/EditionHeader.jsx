@@ -6,6 +6,7 @@
 import React, { createContext, useContext } from "react";
 import { Media } from "./UI.jsx";
 import SeasonSelect from "./SeasonSelect.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 /* The competition page (§ 82, piste B of https://claude.ai/artifact/8DpjahVVH1hHCaZ7oviEHW, hugo, 27 Nov 2026): the
  * head is the page's title, the competition's logo and name, with the home's bar on its right (Saison · Compétition ·
@@ -38,11 +39,13 @@ function PageHead({ imageUrl, name, editions, season, onSeason, label, bar, leag
   );
 }
 
-export default function EditionHeader({ imageUrl, name, editions, season, onSeason, label = "Édition", heading = false, children }) {
+export default function EditionHeader({ imageUrl, name, editions, season, onSeason, label, heading = false, children }) {
+  const { td } = useI18n();
+  const resolvedLabel = label ?? td("cup.editionLabel");
   const page = useEditionPage();
   if (page)
     return (
-      <PageHead imageUrl={imageUrl} name={name} editions={editions} season={season} onSeason={onSeason} label={label} bar={page.bar} league={page.league}>
+      <PageHead imageUrl={imageUrl} name={name} editions={editions} season={season} onSeason={onSeason} label={resolvedLabel} bar={page.bar} league={page.league}>
         {children}
       </PageHead>
     );
@@ -53,18 +56,18 @@ export default function EditionHeader({ imageUrl, name, editions, season, onSeas
       <Media url={imageUrl} className="crest edition-logo" initials={false} />
       <Name className="edition-name">{name}</Name>
       <div className="edition-stepper">
-        <button type="button" aria-label="Édition précédente" disabled={index < 0 || index >= editions.length - 1} onClick={() => onSeason(editions[index + 1].season)}>
+        <button type="button" aria-label={td("cup.prevEdition")} disabled={index < 0 || index >= editions.length - 1} onClick={() => onSeason(editions[index + 1].season)}>
           ‹
         </button>
         {/* `bare`: the season joins the stepper's own track, between the arrows (§ 85). */}
         <SeasonSelect
           bare
-          label={label}
+          label={resolvedLabel}
           value={season}
           seasons={editions.map((edition) => ({ value: edition.season, label: edition.label || edition.season }))}
           onChange={onSeason}
         />
-        <button type="button" aria-label="Édition suivante" disabled={index <= 0} onClick={() => onSeason(editions[index - 1].season)}>
+        <button type="button" aria-label={td("cup.nextEdition")} disabled={index <= 0} onClick={() => onSeason(editions[index - 1].season)}>
           ›
         </button>
       </div>
@@ -75,8 +78,9 @@ export default function EditionHeader({ imageUrl, name, editions, season, onSeas
 
 /** The team a page follows through an edition (it came from that team's page), and the way to stop following it. */
 export function FollowedTeam({ label, flag, onClear }) {
+  const { td } = useI18n();
   return (
-    <button type="button" className="edition-followed" onClick={onClear} aria-label={"Ne plus suivre " + label}>
+    <button type="button" className="edition-followed" onClick={onClear} aria-label={td("cup.unfollowTeamAria", { label })}>
       {flag}
       <span>{label}</span>
       <span aria-hidden="true">✕</span>

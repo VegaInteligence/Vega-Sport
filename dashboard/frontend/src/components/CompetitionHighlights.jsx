@@ -3,8 +3,7 @@ import Link from "next/link";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Card, Media } from "./UI.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
-import { date } from "../services/format.js";
-import { kickoffFormatter, validDay } from "../services/fixtures.js";
+import { validDay } from "../services/fixtures.js";
 import {
   competitionHighlights,
   highlightKickoff,
@@ -15,13 +14,18 @@ import {
 } from "../services/competition-highlights.js";
 import { leagueStrength, useLeagueLevels } from "../services/league-levels.js";
 import LeagueStrengthCard from "./LeagueStrengthCard.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { formatClock, formatLocalizedDate } from "../i18n/details-client.js";
 
 function HighlightMatch({ match, competition, season, upcoming }) {
   const f = useFootball();
+  const { td, locale } = useI18n();
   const kickoff = highlightKickoff(match);
   const dateValue = kickoff !== null ? new Date(kickoff).toISOString() : validDay(match.date) ? match.date : "";
-  const label = dateValue ? date(dateValue) : "Date à confirmer";
-  const hour = upcoming && kickoff !== null ? kickoffFormatter.format(new Date(kickoff)) : null;
+  const label = dateValue
+    ? formatLocalizedDate(dateValue, locale, { day: "numeric", month: "short", year: "numeric", timeZone: "Europe/Paris" })
+    : td("comp.highlights.dateTbd");
+  const hour = upcoming && kickoff !== null ? formatClock(kickoff, locale) : null;
   const home = highlightTeam(match, "home"), away = highlightTeam(match, "away");
   return (
     <Link
@@ -73,6 +77,7 @@ function rowHeight(row) {
 }
 
 export default function CompetitionHighlights({ matches, competition, season, onShowMatches }) {
+  const { t, td } = useI18n();
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 60000);
@@ -137,21 +142,21 @@ export default function CompetitionHighlights({ matches, competition, season, on
     return () => { observer?.disconnect(); window.removeEventListener("resize", update); };
   }, [competition.id, season, matches, upcoming.length, upcomingCount, upcomingLimit, Boolean(strength)]);
   return (
-    <aside ref={highlightsRef} className={"competition-highlights" + (strength ? " competition-highlights--level" : "")} aria-label="Matchs de la compétition">
+    <aside ref={highlightsRef} className={"competition-highlights" + (strength ? " competition-highlights--level" : "")} aria-label={td("match.competitionMatchesAria")}>
       <LeagueStrengthCard strength={strength} />
-      <Card title="Prochains matchs" className="competition-highlights-card competition-highlights-upcoming" action={
-        <button type="button" className="competition-highlights-more" onClick={() => onShowMatches("not_started")}>Voir tout</button>
+      <Card title={t("report.nextMatches")} className="competition-highlights-card competition-highlights-upcoming" action={
+        <button type="button" className="competition-highlights-more" onClick={() => onShowMatches("not_started")}>{td("comp.highlights.seeAll")}</button>
       }>
         {upcoming.length ? <>
-          {upcoming.some((match) => highlightKickoff(match) !== null) && <p className="competition-highlights-caption">Heures de Paris</p>}
+          {upcoming.some((match) => highlightKickoff(match) !== null) && <p className="competition-highlights-caption">{td("comp.highlights.parisHours")}</p>}
           {upcoming.map((match) => <HighlightMatch key={match.id} match={match} competition={competition} season={season} upcoming />)}
-        </> : <p className="competition-highlights-empty">Aucune rencontre à venir pour cette saison.</p>}
+        </> : <p className="competition-highlights-empty">{td("comp.highlights.noUpcoming")}</p>}
       </Card>
-      <Card title="Derniers résultats" className="competition-highlights-card competition-highlights-results" action={
-        <button type="button" className="competition-highlights-more" onClick={() => onShowMatches("finished")}>Voir tout</button>
+      <Card title={td("comp.highlights.recentResults")} className="competition-highlights-card competition-highlights-results" action={
+        <button type="button" className="competition-highlights-more" onClick={() => onShowMatches("finished")}>{td("comp.highlights.seeAll")}</button>
       }>
         {recent.length ? recent.map((match) => <HighlightMatch key={match.id} match={match} competition={competition} season={season} />)
-          : <p className="competition-highlights-empty">Aucun résultat disponible pour cette saison.</p>}
+          : <p className="competition-highlights-empty">{td("comp.highlights.noResults")}</p>}
       </Card>
     </aside>
   );

@@ -11,6 +11,12 @@ import { useFootball } from "../hooks/FootballContext.jsx";
 import useMatchSection from "../hooks/useMatchSection.js";
 import { playerRows, styleGroups } from "../services/match-tabs.js";
 import { number } from "../services/format.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { pluralKey } from "../i18n/engine.js";
+import {
+  localizeMatchGroupTitle,
+  localizeMatchStatLabel,
+} from "../i18n/details-client.js";
 import s from "./MatchTabs.module.css";
 import o from "./MatchPlayerOpen.module.css";
 
@@ -19,15 +25,16 @@ const HOME = "var(--home)", AWAY = "var(--away)";
 /* ------------------------------------------------------------- style */
 
 function Style({ match, teams }) {
+  const { t, td } = useI18n();
   const groups = styleGroups(teams, match);
   if (!groups) return null;
   return (
-    <Card title="Comment chaque équipe a joué" className={s.fillCard}>
-      <p className={s.muted}>Le meilleur des deux en plein. Chaque ligne a son « i ».</p>
+    <Card title={td("match.styleTitle")} className={s.fillCard}>
+      <p className={s.muted}>{td("match.styleNote")}</p>
       <div className={s.mirror}>
         {groups.map((group) => (
           <React.Fragment key={group.title}>
-            <p className={s.groupTitle}>{group.title}</p>
+            <p className={s.groupTitle}>{localizeMatchGroupTitle(group.title, t, td)}</p>
             {group.rows.map((row) => {
               const max = Math.max(Math.abs(row.home), Math.abs(row.away)) || 1;
               const homeBetter = row.lower ? row.home < row.away : row.home > row.away;
@@ -36,7 +43,11 @@ function Style({ match, teams }) {
                 <div className={s.mirrorRow} key={row.label}>
                   <b className={s.homeText} style={{ opacity: homeBetter ? 1 : 0.65 }}>{number(row.home, row.digits || 0)}{row.unit || ""}</b>
                   <span className={`${s.bar} ${s.barLeft}`}><i style={{ width: `${(Math.max(0, row.home) / max) * 100}%`, background: HOME, opacity: homeBetter ? 1 : 0.4 }} /></span>
-                  <span className={s.mirrorName}><Term hint={row.hint}>{row.label}</Term></span>
+                  <span className={s.mirrorName}>
+                    <Term label={row.label} hint={row.hint}>
+                      {localizeMatchStatLabel(row.label, t, td)}
+                    </Term>
+                  </span>
                   <span className={s.bar}><i style={{ width: `${(Math.max(0, row.away) / max) * 100}%`, background: AWAY, opacity: awayBetter ? 1 : 0.4 }} /></span>
                   <b className={s.awayText} style={{ opacity: awayBetter ? 1 : 0.65 }}>{number(row.away, row.digits || 0)}{row.unit || ""}</b>
                 </div>
@@ -52,6 +63,7 @@ function Style({ match, teams }) {
 /* ------------------------------------------------------- action values */
 
 function Values({ match, players, images, onPlayer }) {
+  const { td } = useI18n();
   const bubble = useHoverBubble({ width: 260 });
   const top = [...(players || [])]
     .filter((p) => p.possession_value?.vaep_total != null)
@@ -63,7 +75,7 @@ function Values({ match, players, images, onPlayer }) {
   return (
     <Card
       className={s.fillCard}
-      title={<Term label="Valeur des actions" hint="Ce que toutes ses actions ont changé aux chances de son équipe de marquer et d’encaisser.">Les actions qui ont pesé le plus</Term>}
+      title={<Term label="Valeur des actions" hint={td("match.actionValuesHint")}>{td("match.actionValuesTitle")}</Term>}
     >
       <div className={s.valueList}>
       {top.map((p) => {
@@ -71,11 +83,11 @@ function Values({ match, players, images, onPlayer }) {
         const detail = (
           <>
             <p className={s.bubbleHead}>{p.player.name}</p>
-            <div className={s.bubbleLine}><span>En attaque</span><b>{number(v.vaep_offensive, 2)}</b></div>
-            <div className={s.bubbleLine}><span>En défense</span><b>{number(v.vaep_defensive, 2)}</b></div>
-            <div className={s.bubbleLine}><span>Actions</span><b>{number(p.actions)}</b></div>
-            {p.creation?.sca != null && <div className={s.bubbleLine}><span>Actions menant à un tir</span><b>{number(p.creation.sca)}</b></div>}
-            {p.passing?.progressive_passes != null && <div className={s.bubbleLine}><span>Passes vers l’avant</span><b>{number(p.passing.progressive_passes)}</b></div>}
+            <div className={s.bubbleLine}><span>{td("match.inAttack")}</span><b>{number(v.vaep_offensive, 2)}</b></div>
+            <div className={s.bubbleLine}><span>{td("match.inDefence")}</span><b>{number(v.vaep_defensive, 2)}</b></div>
+            <div className={s.bubbleLine}><span>{td("match.actionsLabel")}</span><b>{number(p.actions)}</b></div>
+            {p.creation?.sca != null && <div className={s.bubbleLine}><span>{td("match.scaLabel")}</span><b>{number(p.creation.sca)}</b></div>}
+            {p.passing?.progressive_passes != null && <div className={s.bubbleLine}><span>{td("match.progPassesLabel")}</span><b>{number(p.passing.progressive_passes)}</b></div>}
           </>
         );
         return (
@@ -107,8 +119,8 @@ function Values({ match, players, images, onPlayer }) {
       })}
       </div>
       <div className={s.legend}>
-        <span><i className={s.dot} style={{ background: HOME }} /> en attaque</span>
-        <span><i className={s.dot} style={{ background: "var(--good, #34d399)" }} /> en défense</span>
+        <span><i className={s.dot} style={{ background: HOME }} /> {td("match.inAttackLower")}</span>
+        <span><i className={s.dot} style={{ background: "var(--good, #34d399)" }} /> {td("match.inDefenceLower")}</span>
       </div>
       {bubble.bubble}
     </Card>
@@ -197,6 +209,7 @@ function placeLabels(points) {
 }
 
 function Network({ network, side, links, onPlayer }) {
+  const { td } = useI18n();
   const [focus, setFocus] = useState(null);
   const [link, setLink] = useState(null);
   const bubble = useHoverBubble({ width: 240 });
@@ -226,9 +239,9 @@ function Network({ network, side, links, onPlayer }) {
     <div className={s.network}>
       <p className={s.networkHead}>
         <b>{network.team?.name}</b>
-        <span>{until ? `0–${clock(until)}` : "match entier"} · {number(total)} passes</span>
+        <span>{until ? `0–${clock(until)}` : td("match.fullMatchLower")} · {td("match.passesCount", { count: number(total) })}</span>
       </p>
-      <svg className={s.pitchSvg} viewBox={`0 0 ${NW} ${NH}`} style={{ maxWidth: NW }} role="img" aria-label={`Réseau de passes de ${network.team?.name || ""}`}>
+      <svg className={s.pitchSvg} viewBox={`0 0 ${NW} ${NH}`} style={{ maxWidth: NW }} role="img" aria-label={td("match.networkAria", { name: network.team?.name || "" })}>
         <PitchMarks />
         {shown.map((p) => {
           const a = at.get(p.a), b = at.get(p.b);
@@ -246,7 +259,7 @@ function Network({ network, side, links, onPlayer }) {
           const nameA = lastName(byId.get(p.a)?.player.name), nameB = lastName(byId.get(p.b)?.player.name);
           const detail = (
             <>
-              <p className={s.bubbleHead}>{nameA} ⇄ {nameB} · {number(p.passes)} passes</p>
+              <p className={s.bubbleHead}>{nameA} ⇄ {nameB} · {td("match.passesCount", { count: number(p.passes) })}</p>
               <div className={s.bubbleLine}><span>{nameA} → {nameB}</span><b>{number(p.ab)}</b></div>
               <div className={s.bubbleLine}><span>{nameB} → {nameA}</span><b>{number(p.ba)}</b></div>
             </>
@@ -255,7 +268,7 @@ function Network({ network, side, links, onPlayer }) {
           const hide = () => { setLink(null); bubble.hide(); };
           return (
             <line key={`hit:${key}`} x1={a.x} y1={a.y} x2={b.x} y2={b.y} className={`${o.link} ${link === key ? o.linkLit : ""}`}
-              tabIndex={0} aria-label={`${nameA} vers ${nameB} : ${p.ab} passes ; ${nameB} vers ${nameA} : ${p.ba} passes`}
+              tabIndex={0} aria-label={td("match.networkEdgeAria", { a: nameA, b: nameB, ab: p.ab, ba: p.ba })}
               onMouseEnter={show} onMouseLeave={hide} onFocus={show} onBlur={hide} />
           );
         })}
@@ -267,13 +280,13 @@ function Network({ network, side, links, onPlayer }) {
           const detail = (
             <>
               <p className={s.bubbleHead}>{n.player.name}</p>
-              <div className={s.bubbleLine}><span>Passes données</span><b>{number(n.passes)}</b></div>
-              <div className={s.bubbleLine}><span>Passes reçues</span><b>{number(n.passes_received)}</b></div>
-              <div className={s.bubbleLine}><span>Partenaire principal</span><b>{partner(n.player.id)}</b></div>
+              <div className={s.bubbleLine}><span>{td("match.passesGiven")}</span><b>{number(n.passes)}</b></div>
+              <div className={s.bubbleLine}><span>{td("match.passesReceived")}</span><b>{number(n.passes_received)}</b></div>
+              <div className={s.bubbleLine}><span>{td("match.mainPartner")}</span><b>{partner(n.player.id)}</b></div>
             </>
           );
           return (
-            <g key={n.player.id} tabIndex={0} role="button" aria-label={`${n.player.name} : ${number(n.passes)} passes données, ${number(n.passes_received)} reçues`}
+            <g key={n.player.id} tabIndex={0} role="button" aria-label={td("match.networkNodeAria", { name: n.player.name, given: number(n.passes), received: number(n.passes_received) })}
               className={`${s.node} ${o.node}`} opacity={lit ? 1 : 0.25}
               onClick={() => { bubble.hide(); onPlayer(n.player.id); }}
               onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); bubble.hide(); onPlayer(n.player.id); } }}
@@ -300,25 +313,26 @@ function Network({ network, side, links, onPlayer }) {
           </li>
         ))}
       </ol>
-      {unplaced.length > 0 && <p className={s.muted}>Sans position : {unplaced.map((n) => lastName(n.player.name)).join(", ")}</p>}
+      {unplaced.length > 0 && <p className={s.muted}>{td("match.unplacedPlayers", { names: unplaced.map((n) => lastName(n.player.name)).join(", ") })}</p>}
       {bubble.bubble}
     </div>
   );
 }
 
 function Networks({ match, networks, onPlayer }) {
+  const { t, td } = useI18n();
   const [links, setLinks] = useState("12");
   if (!networks?.length) return null;
   const sideOf = (n) => (n.team?.id === match.home.id ? "home" : "away");
   return (
     <Card
-      title={<Term label="Réseaux de passes" hint="Position moyenne de chaque joueur et passes échangées dans les deux sens, jusqu’au premier changement de chaque équipe. Chaque équipe attaque vers la droite.">Réseaux de passes</Term>}
+      title={<Term label="Réseaux de passes" hint={td("match.passNetworksHint")}>{td("match.passNetworksTitle")}</Term>}
       action={
         <Segments
-          label="Liens affichés"
+          label={td("match.linksShownAria")}
           value={links}
           onChange={setLinks}
-          items={[["6", "6 liens"], ["12", "12 liens"], ["all", "Tous"]]}
+          items={[["6", td("match.linksCount", { count: 6 })], ["12", td("match.linksCount", { count: 12 })], ["all", t("ui.allMasculine")]]}
         />
       }
     >
@@ -334,12 +348,14 @@ function Networks({ match, networks, onPlayer }) {
 /* ------------------------------------------------------------ zones */
 
 /** The 16 × 12 activity grid (heatmaps family, the side attacking to the right) on a bare pitch. */
-export function ZonePitch({ cells = [], side, hover, onCell, onLeave, label = "Zones d’activité", className = s.pitchSvg, children }) {
+export function ZonePitch({ cells = [], side, hover, onCell, onLeave, label, className = s.pitchSvg, children }) {
+  const { td } = useI18n();
+  const resolvedLabel = label || td("match.zonesTitle");
   const max = Math.max(1, ...cells.map((c) => c[2]));
   const cw = (NW - 20) / 16, ch = (NH - 20) / 12;
   const rgb = side === "home" ? "var(--home)" : "var(--away)";
   return (
-    <svg className={className} viewBox={`0 0 ${NW} ${NH}`} role="img" aria-label={label} onPointerLeave={onLeave}>
+    <svg className={className} viewBox={`0 0 ${NW} ${NH}`} role="img" aria-label={resolvedLabel} onPointerLeave={onLeave}>
       {cells.map(([x, y, value]) => (
         <rect
           key={`${x}:${y}`}
@@ -362,6 +378,7 @@ export function ZonePitch({ cells = [], side, hover, onCell, onLeave, label = "Z
 }
 
 function Zone({ map, side }) {
+  const { td } = useI18n();
   const bubble = useHoverBubble({ width: 200, follow: true });
   const [hover, setHover] = useState(null);
   const cells = map?.cells || [];
@@ -376,8 +393,8 @@ function Zone({ map, side }) {
         setHover(`${x}:${y}`);
         bubble.show(event.currentTarget, (
           <>
-            <p className={s.bubbleHead}>{number((100 * value) / total, 1)} % des actions</p>
-            <p className={s.bubbleNote}>{number(value)} action{value > 1 ? "s" : ""} dans cette zone</p>
+            <p className={s.bubbleHead}>{td("match.pctActions", { pct: number((100 * value) / total, 1) })}</p>
+            <p className={s.bubbleNote}>{td(pluralKey("match.actionsInZone", value), { count: number(value) })}</p>
           </>
         ), event);
       }}
@@ -388,6 +405,7 @@ function Zone({ map, side }) {
 }
 
 function Zones({ match, heat }) {
+  const { td } = useI18n();
   const [choice, setChoice] = useState({ home: "team", away: "team" });
   if (!heat?.teams?.length) return null;
   const pick = (side) => {
@@ -397,17 +415,17 @@ function Zones({ match, heat }) {
   };
   const options = (side) => (heat.players || []).filter((p) => p.side === side && p.actions > 0).sort((a, b) => b.actions - a.actions);
   return (
-    <Card title={<Term label="Zones d’activité" hint="Où l’équipe, ou un joueur, a touché le ballon pendant le match.">Zones d’activité</Term>}>
-      <p className={s.muted}>Chaque équipe attaque vers la droite. Choisissez un joueur, survolez une zone pour sa part des actions.</p>
+    <Card title={<Term label="Zones d’activité" hint={td("match.zonesHint")}>{td("match.zonesTitle")}</Term>}>
+      <p className={s.muted}>{td("match.zonesNote")}</p>
       <div className={s.grid2}>
         {["home", "away"].map((side) => (
           <div key={side}>
             <label className={s.zoneSelect}>
               <span className={side === "home" ? s.homeText : s.awayText}>{side === "home" ? match.home.name : match.away.name}</span>
-              <select value={choice[side]} onChange={(event) => setChoice((c) => ({ ...c, [side]: event.target.value }))} aria-label={`Zones de ${side === "home" ? match.home.name : match.away.name}`}>
-                <option value="team">Toute l’équipe</option>
+              <select value={choice[side]} onChange={(event) => setChoice((c) => ({ ...c, [side]: event.target.value }))} aria-label={td("match.zonesOfAria", { team: side === "home" ? match.home.name : match.away.name })}>
+                <option value="team">{td("match.wholeTeam")}</option>
                 {options(side).map((p) => (
-                  <option key={p.player.id} value={p.player.id}>{p.player.name} · {p.actions} actions</option>
+                  <option key={p.player.id} value={p.player.id}>{p.player.name} · {td("match.actionsCount", { count: p.actions })}</option>
                 ))}
               </select>
             </label>
@@ -423,6 +441,7 @@ function Zones({ match, heat }) {
 
 export default function MatchAnalyses({ match }) {
   const f = useFootball();
+  const { td } = useI18n();
   const advanced = useMatchSection(match, "advanced");
   const advancedPlayers = useMatchSection(match, "advanced/players");
   const network = useMatchSection(match, "advanced/network");
@@ -430,9 +449,9 @@ export default function MatchAnalyses({ match }) {
   const players = useMatchSection(match, "players");
   const images = useMemo(() => new Map(playerRows(players.data).map((r) => [r.id, r.imageUrl])), [players.data]);
   const loading = [advanced, advancedPlayers, network, heat].every((r) => r.loading && !r.data);
-  if (loading) return <Skeleton label="Chargement des analyses…" lines={5} />;
+  if (loading) return <Skeleton label={td("match.loadingAnalyses")} lines={5} />;
   const nothing = !advanced.data?.teams?.length && !advancedPlayers.data?.players?.length && !network.data?.networks?.length && !heat.data?.teams?.length;
-  if (nothing) return <Empty>Aucune analyse disponible pour ce match.</Empty>;
+  if (nothing) return <Empty>{td("match.noAnalysesAvailable")}</Empty>;
   const openPlayer = (id) => id && f.setPlayer(`${match.id}:${id}`);
   return (
     <div className={s.stack}>

@@ -1,4 +1,6 @@
+"use client";
 import React from "react";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 const line = (width, height) => (
   <span
@@ -61,11 +63,13 @@ export const TeamSkeletonTabs = ({ widths }) => (
  * rest still grey.
  */
 export default function ClubSkeleton({
-  label = "Chargement du club…",
+  label,
   head,
   after,
   live = false,
 }) {
+  const { td } = useI18n();
+  const text = label ?? td("skeleton.club");
   return (
     <div
       className="club-skeleton team-skeleton"
@@ -74,7 +78,7 @@ export default function ClubSkeleton({
       data-page-loading={live ? undefined : ""}
     >
       <span className="sr-only" role={live ? "status" : undefined}>
-        {label}
+        {text}
       </span>
       <TeamHeroSkeleton live={live} head={head} />
       <TeamSkeletonTabs widths={[128, 104, 118, 104, 156, 78, 112, 128]} />

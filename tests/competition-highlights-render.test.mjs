@@ -5,6 +5,7 @@ import fs from "node:fs/promises";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { resolveI18nStub } from "./support/render-component.mjs";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(path.join(root, "dashboard/package.json"));
 const React = require("react");
@@ -25,7 +26,7 @@ test("competition overview renders linked fixtures, results, scores and empty st
     const source = path.join(root, file);
     const code = babel.transformSync(await fs.readFile(source, "utf8"), { presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename: source }).code;
     const out = { exports: {} };
-    vm.runInThisContext("(function(require,module,exports){" + code + "\n})", { filename: source })((name) => { if (!(name in known)) throw Error("Unexpected import " + name); return known[name]; }, out, out.exports);
+    vm.runInThisContext("(function(require,module,exports){" + code + "\n})", { filename: source })((name) => { if (name in known) return known[name]; const i18n = resolveI18nStub(name); if (i18n) return i18n; throw Error("Unexpected import " + name); }, out, out.exports);
     return out.exports.default;
   };
   const stubs = {
@@ -49,7 +50,7 @@ test("competition overview renders linked fixtures, results, scores and empty st
   const filename = path.join(root, "dashboard/frontend/src/components/CompetitionHighlights.jsx");
   const compiled = babel.transformSync(await fs.readFile(filename, "utf8"), { presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename }).code;
   const mod = { exports: {} };
-  vm.runInThisContext("(function(require,module,exports){" + compiled + "\n})", { filename })((name) => { if (!(name in stubs)) throw Error("Unexpected import " + name); return stubs[name]; }, mod, mod.exports);
+  vm.runInThisContext("(function(require,module,exports){" + compiled + "\n})", { filename })((name) => { if (name in stubs) return stubs[name]; const i18n = resolveI18nStub(name); if (i18n) return i18n; throw Error("Unexpected import " + name); }, mod, mod.exports);
   const matches = [
     { id: "m_future", status: "not_started", date: "2099-01-03", time_utc: "2099-01-03T19:00:00Z", home_team: { name: "Paris" }, away_team: { name: "Lille" } },
     { id: "m_done", status: "finished", date: "2000-01-02", home_team: { name: "Lyon" }, away_team: { name: "Nice" }, score_home: 2, score_away: 1 },

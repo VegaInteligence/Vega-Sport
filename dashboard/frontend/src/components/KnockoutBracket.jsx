@@ -5,17 +5,27 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { Empty, Media } from "./UI.jsx";
-import { date } from "../services/format.js";
 import { normalizeText } from "../model.js";
 import { bracketSides, bracketTeamLabel, bracketWinner, buildKnockoutBracket } from "../services/knockout-bracket.js";
 import { bracketGroups, finalGroup } from "../services/cup-matches.js";
 import { nationalFlagCode, nationalTeamLabel, sameNationalTeam } from "../services/national-flags.js";
 import NationalFlag from "./NationalFlag.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeCountry } from "../i18n/countries.js";
+import { formatShortDate, localizeRoundLabel } from "../i18n/details-client.js";
 
-const SHORT = { round64: "32es", round32: "16es", round16: "8es", quarter: "Quarts", semi: "Demies", final: "Finale" };
+const SHORT_KEYS = {
+  round64: "comp.round.r64Short",
+  round32: "comp.round.r32Short",
+  round16: "comp.round.r16Short",
+  quarter: "comp.round.qfShort",
+  semi: "comp.round.sfShort",
+  final: "comp.round.final",
+};
 const teamKey = (name) => normalizeText(name).trim().replace(/\s+/g, " ");
 
 function MatchCard({ match, view }) {
+  const { t, td, lang, locale } = useI18n();
   const { hrefForMatch, nationalTeams, season, follows, hover, onHover } = view;
   const winner = bracketWinner(match);
   const href = match.id && hrefForMatch ? hrefForMatch(match.id, match.status) : null;
@@ -24,15 +34,15 @@ function MatchCard({ match, view }) {
     { name: match.home, image: match.homeImage },
     { name: match.away, image: match.awayImage },
   ];
-  const label = (name) => bracketTeamLabel(nationalTeams ? nationalTeamLabel(name) : name);
+  const label = (name) => bracketTeamLabel(nationalTeams ? localizeCountry(nationalTeamLabel(name), lang) : name);
   const canceled = match.status === "canceled";
-  const tag = canceled ? "Annulé" : match.penalties ? "t.a.b." : match.notes?.includes("après prolongation") ? "a.p." : null;
+  const tag = canceled ? t("calendar.canceled") : match.penalties ? td("match.pensAbbr") : match.notes?.includes("après prolongation") ? td("match.aetAbbr") : null;
   const followed = teams.some((team) => follows(team.name));
   const dimmed = hover && !teams.some((team) => teamKey(team.name) === hover);
   return (
     <Tag
       className={"knockout-match" + (href ? " knockout-match-link" : "") + (followed ? " knockout-followed" : "") + (dimmed ? " knockout-dimmed" : "")}
-      title={[match.date ? date(match.date) : "", canceled ? "Annulé" : match.penalties ? "tirs au but" : tag ? "après prolongation" : "", ...(match.notes?.includes("match rejoué") ? ["match rejoué"] : [])].filter(Boolean).join(" · ") || undefined}
+      title={[match.date ? formatShortDate(match.date, locale) : "", canceled ? t("calendar.canceled") : match.penalties ? td("cup.noteShootout") : tag ? td("cup.noteExtraTime") : "", ...(match.notes?.includes("match rejoué") ? [td("cup.noteReplay")] : [])].filter(Boolean).join(" · ") || undefined}
       {...(href ? { href, prefetch: false } : {})}
     >
       {tag && <span className="knockout-tag">{tag}</span>}
@@ -55,18 +65,18 @@ function MatchCard({ match, view }) {
             {match.score ? (
               <strong>{match.score[index]}</strong>
             ) : index === 0 && match.date && !canceled ? (
-              <span className="knockout-when">{date(match.date)}</span>
+              <span className="knockout-when">{formatShortDate(match.date, locale)}</span>
             ) : (
               <strong>–</strong>
             )}
-            {match.penalties && <small aria-label={match.penalties[index] + " tirs au but"}>({match.penalties[index]})</small>}
+            {match.penalties && <small aria-label={td("cup.penaltiesCountAria", { count: match.penalties[index] })}>({match.penalties[index]})</small>}
           </div>
         );
       })}
       {match.legs?.length > 0 && (
-        <div className="knockout-legs" aria-label="Scores des matchs aller et retour dans l’ordre des équipes affichées">
+        <div className="knockout-legs" aria-label={td("cup.legsAria")}>
           {match.legs.map((leg, index) => {
-            const text = (index === 0 ? "Aller" : "Retour") + (leg.score ? " " + leg.score.join("–") : " à venir");
+            const text = (index === 0 ? td("cup.firstLeg") : td("cup.secondLeg")) + (leg.score ? " " + leg.score.join("–") : " " + td("match.upcomingLower"));
             const legHref = leg.id && hrefForMatch ? hrefForMatch(leg.id, leg.status) : null;
             return legHref ? <Link key={leg.id} href={legHref} prefetch={false}>{text}</Link> : <span key={index}>{text}</span>;
           })}
@@ -77,6 +87,7 @@ function MatchCard({ match, view }) {
 }
 
 function Champion({ sides, view, trophy }) {
+  const { lang } = useI18n();
   if (!sides.champion) return null;
   const { nationalTeams, season } = view;
   const image = !sides.final ? null : teamKey(sides.final.home) === teamKey(sides.champion) ? sides.final.homeImage : sides.final.awayImage;
@@ -89,7 +100,7 @@ function Champion({ sides, view, trophy }) {
         ) : image ? (
           <Media name={sides.champion} url={image} className="knockout-crest" />
         ) : null}
-        {bracketTeamLabel(nationalTeams ? nationalTeamLabel(sides.champion) : sides.champion)}
+        {bracketTeamLabel(nationalTeams ? localizeCountry(nationalTeamLabel(sides.champion), lang) : sides.champion)}
       </b>
     </div>
   );
@@ -98,32 +109,38 @@ function Champion({ sides, view, trophy }) {
 /* A group the bracket starts from (1974's and 1978's second round, 1982's, 1930's groups) or ends with (1950's final
  * round): its table, with the established winner highlighted. */
 function GroupCard({ table, view }) {
+  const { t, td, lang, locale } = useI18n();
   const { nationalTeams, season, follows } = view;
   const leader = table.rows.find((row) => row.position === 1 && !row.tied);
   return (
     <div className={"knockout-match knockout-group" + (table.rows.some((row) => follows(row.name)) ? " knockout-followed" : "")}>
       <div className="knockout-group-name">
-        <span>{table.name}</span>
-        <span>Pts</span>
+        <span>{localizeRoundLabel(table.name, td, locale)}</span>
+        <span>{t("competitions.colPts")}</span>
       </div>
-      {table.rows.map((row) => (
-        <div key={row.name} className={"knockout-team" + (leader ? (row === leader ? " knockout-winner" : " knockout-loser") : "") + (follows(row.name) ? " knockout-own" : "")}>
-          {nationalTeams && nationalFlagCode(row.name, season) ? <NationalFlag name={row.name} season={season} /> : null}
-          <span className="knockout-team-name" title={nationalTeams ? nationalTeamLabel(row.name) : row.name}>{nationalTeams ? nationalTeamLabel(row.name) : row.name}</span>
-          <strong>{row.points ?? "—"}</strong>
-        </div>
-      ))}
+      {table.rows.map((row) => {
+        const displayName = nationalTeams ? localizeCountry(nationalTeamLabel(row.name), lang) : row.name;
+        return (
+          <div key={row.name} className={"knockout-team" + (leader ? (row === leader ? " knockout-winner" : " knockout-loser") : "") + (follows(row.name) ? " knockout-own" : "")}>
+            {nationalTeams && nationalFlagCode(row.name, season) ? <NationalFlag name={row.name} season={season} /> : null}
+            <span className="knockout-team-name" title={displayName}>{displayName}</span>
+            <strong>{row.points ?? "—"}</strong>
+          </div>
+        );
+      })}
     </div>
   );
 }
 
-const ThirdPlace = ({ match, view }) =>
-  match ? (
+const ThirdPlace = ({ match, view }) => {
+  const { td } = useI18n();
+  return match ? (
     <div className="knockout-third">
-      <small>3e place</small>
+      <small>{td("comp.round.thirdPlaceShort")}</small>
       <MatchCard match={match} view={view} />
     </div>
   ) : null;
+};
 
 /** The round a phone opens on: the first one still to be played, else the final. */
 function openRound(rounds) {
@@ -132,6 +149,7 @@ function openRound(rounds) {
 }
 
 export default function KnockoutBracket({ matches, hrefForMatch, nationalTeams = false, competition, season, highlight = "", trophy = null }) {
+  const { t, td, locale } = useI18n();
   const bracket = useMemo(() => buildKnockoutBracket(matches), [matches]);
   const early = bracket.rounds.length > 1 && bracket.rounds[0].key === "round64" ? bracket.rounds[0] : null;
   const rounds = early ? bracket.rounds.slice(1) : bracket.rounds;
@@ -159,9 +177,9 @@ export default function KnockoutBracket({ matches, hrefForMatch, nationalTeams =
     follows: (name) => Boolean(highlight) && (nationalTeams ? sameNationalTeam(name, highlight) : teamKey(name) === teamKey(highlight)),
   };
   if (!bracket.rounds.length && !bracket.preliminary && !bracket.thirdPlace.length) {
-    if (!last) return <Empty>Le tableau apparaîtra lorsque les matchs à élimination directe seront disponibles.</Empty>;
+    if (!last) return <Empty>{td("cup.bracketPending")}</Empty>;
     return (
-      <section className="knockout-section knockout-final-group" aria-label="Tableau éliminatoire">
+      <section className="knockout-section knockout-final-group" aria-label={td("cup.bracketAria")}>
         <Champion sides={{ champion: last.champion }} view={view} trophy={trophy} />
         <GroupCard table={last.table} view={view} />
       </section>
@@ -170,7 +188,7 @@ export default function KnockoutBracket({ matches, hrefForMatch, nationalTeams =
   const started = rounds.some((round) => round.matches.some((match) => match.status === "finished"));
   const legs = rounds.some((round) => round.matches.some((match) => match.legs?.length));
   // A phone's tabs: the groups the bracket starts from, then its rounds.
-  const tabs = [...(groups ? [{ key: "groups", label: groups.label === "Second tour" ? "2e tour" : "Groupes", tables: [...groups.left, ...groups.right] }] : []), ...rounds];
+  const tabs = [...(groups ? [{ key: "groups", label: groups.label === "Second tour" ? td("comp.round.secondRoundShort") : t("competitions.groupsTab"), tables: [...groups.left, ...groups.right] }] : []), ...rounds];
   const activeTab = tabs.find((tab) => tab.key === phoneRound) ?? tabs[openRound(rounds) + (groups ? 1 : 0)];
   // With groups before it, a round's ties are twice as tall: two groups lead to each tie of the first round.
   const depth = groups ? 1 : 0;
@@ -193,16 +211,16 @@ export default function KnockoutBracket({ matches, hrefForMatch, nationalTeams =
     </div>
   );
   return (
-    <section className={"knockout-section" + (legs ? " knockout-two-legged" : "") + (groups ? " knockout-with-groups" : "")} aria-label="Tableau éliminatoire">
+    <section className={"knockout-section" + (legs ? " knockout-two-legged" : "") + (groups ? " knockout-with-groups" : "")} aria-label={td("cup.bracketAria")}>
       {early && (
         <details className="knockout-early">
-          <summary>Trente-deuxièmes de finale · {early.matches.length} matchs</summary>
+          <summary>{td("cup.r64Summary", { count: early.matches.length })}</summary>
           <div className="knockout-list">{early.matches.map((match) => <MatchCard key={match.key} match={match} view={view} />)}</div>
         </details>
       )}
       {bracket.preliminary && (
         <details className="knockout-early" open={!started}>
-          <summary>{bracket.preliminary.label} · {bracket.preliminary.matches.length} confrontations</summary>
+          <summary>{td("cup.prelimSummary", { label: localizeRoundLabel(bracket.preliminary.label, td, locale), count: bracket.preliminary.matches.length })}</summary>
           <div className="knockout-list">{bracket.preliminary.matches.map((match) => <MatchCard key={match.key} match={match} view={view} />)}</div>
         </details>
       )}
@@ -210,11 +228,11 @@ export default function KnockoutBracket({ matches, hrefForMatch, nationalTeams =
         <>
           <div className="knockout-bracket" style={{ "--knockout-columns": sides.rounds.length * 2 + 1 + (groups ? 2 : 0), "--knockout-half": groups ? groups.left.length : sides.half }}>
             <div className="knockout-labels" aria-hidden="true">
-              {groups && <span>{groups.label}</span>}
-              {sides.rounds.map((round) => <span key={"left" + round.key}>{round.label}</span>)}
-              <span className="knockout-label-final">Finale</span>
-              {[...sides.rounds].reverse().map((round) => <span key={"right" + round.key}>{round.label}</span>)}
-              {groups && <span>{groups.label}</span>}
+              {groups && <span>{localizeRoundLabel(groups.label, td, locale)}</span>}
+              {sides.rounds.map((round) => <span key={"left" + round.key}>{localizeRoundLabel(round.label, td, locale)}</span>)}
+              <span className="knockout-label-final">{td("comp.round.final")}</span>
+              {[...sides.rounds].reverse().map((round) => <span key={"right" + round.key}>{localizeRoundLabel(round.label, td, locale)}</span>)}
+              {groups && <span>{localizeRoundLabel(groups.label, td, locale)}</span>}
             </div>
             <div className="knockout-grid" ref={grid}>
               {groups && groupColumn("left")}
@@ -229,10 +247,10 @@ export default function KnockoutBracket({ matches, hrefForMatch, nationalTeams =
             </div>
           </div>
           <div className="knockout-phone">
-            <div className="segmented-control knockout-rounds" aria-label="Tour du tableau">
+            <div className="segmented-control knockout-rounds" aria-label={td("cup.bracketRoundAria")}>
               {tabs.map((tab) => (
                 <button key={tab.key} type="button" aria-pressed={tab === activeTab} onClick={() => setPhoneRound(tab.key)}>
-                  {SHORT[tab.key] || tab.label}
+                  {SHORT_KEYS[tab.key] ? td(SHORT_KEYS[tab.key]) : localizeRoundLabel(tab.label, td, locale)}
                 </button>
               ))}
             </div>
@@ -251,13 +269,13 @@ export default function KnockoutBracket({ matches, hrefForMatch, nationalTeams =
         <div className="knockout-rows">
           {rounds.map((round) => (
             <section key={round.key}>
-              <h3>{round.label}</h3>
+              <h3>{localizeRoundLabel(round.label, td, locale)}</h3>
               <div className="knockout-list">{round.matches.map((match) => <MatchCard key={match.key} match={match} view={view} />)}</div>
             </section>
           ))}
           {bracket.thirdPlace.length > 0 && (
             <section>
-              <h3>Match pour la troisième place</h3>
+              <h3>{td("comp.round.thirdPlace")}</h3>
               <div className="knockout-list">{bracket.thirdPlace.map((match) => <MatchCard key={match.key} match={match} view={view} />)}</div>
             </section>
           )}

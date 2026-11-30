@@ -17,6 +17,8 @@ import {
   translate,
 } from "./engine.js";
 import frMessages from "./messages/fr.js";
+import detailsFr from "./details-fr.js";
+import { loadDetails, seedDetails, translateDetail } from "./details-client.js";
 import { applyLanguage, readStoredLanguage } from "../services/local-preferences.js";
 import { preferencesChanged } from "../services/user-preferences.js";
 
@@ -25,8 +27,10 @@ const fallbackContext = {
   locale: localeOf(DEFAULT_LANGUAGE),
   meta: LANGUAGE_META[DEFAULT_LANGUAGE],
   messages: frMessages,
+  details: detailsFr,
   loading: false,
   t: (key, vars) => translate(frMessages, key, vars),
+  td: (key, vars) => translateDetail(detailsFr, key, vars),
   setLanguage: async () => {},
   formatNumber: (value, options) => formatLocaleNumber(value, DEFAULT_LANGUAGE, options),
   formatPercent: (value, digits) => formatLocalePercent(value, DEFAULT_LANGUAGE, digits),
@@ -40,14 +44,18 @@ export function I18nProvider({
   initialLang = DEFAULT_LANGUAGE,
   initialSource = "default",
   initialMessages = frMessages,
+  initialDetails = detailsFr,
   children,
 }) {
   const safeInitial = normalizeLanguage(initialLang) || DEFAULT_LANGUAGE;
   const switchSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const [state, setState] = useState(() => {
-    setActiveLocale(safeInitial, initialMessages || frMessages);
-    return { lang: safeInitial, messages: initialMessages || frMessages, loading: false };
+    const msgs = initialMessages || frMessages;
+    const dets = initialDetails || detailsFr;
+    setActiveLocale(safeInitial, msgs);
+    seedDetails(safeInitial, dets);
+    return { lang: safeInitial, messages: msgs, details: dets, loading: false };
   });
 
   useEffect(() => {
@@ -62,12 +70,15 @@ export function I18nProvider({
     if (!normalized) return;
     const seq = ++switchSeqRef.current;
     setState((prev) => (prev.lang === normalized ? prev : { ...prev, loading: true }));
-    const messages = await loadMessages(normalized);
+    const [messages, details] = await Promise.all([
+      loadMessages(normalized),
+      loadDetails(normalized),
+    ]);
     if (!mountedRef.current || seq !== switchSeqRef.current) return;
     setActiveLocale(normalized, messages);
     if (persist) applyLanguage(normalized, { emit: false });
     else if (typeof document !== "undefined") document.documentElement.lang = normalized;
-    setState({ lang: normalized, messages, loading: false });
+    setState({ lang: normalized, messages, details, loading: false });
     if (notifySync) preferencesChanged();
   }, []);
 
@@ -134,8 +145,10 @@ export function I18nProvider({
       locale,
       meta: LANGUAGE_META[lang],
       messages: state.messages,
+      details: state.details,
       loading: state.loading,
       t: (key, vars) => translate(state.messages, key, vars),
+      td: (key, vars) => translateDetail(state.details, key, vars),
       setLanguage,
       formatNumber: (v, options) => formatLocaleNumber(v, lang, options),
       formatPercent: (v, digits) => formatLocalePercent(v, lang, digits),

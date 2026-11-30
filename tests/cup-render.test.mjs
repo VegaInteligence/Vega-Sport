@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { editionHeaderStub } from "./edition-stubs.mjs";
 import * as nationalFlags from "../dashboard/frontend/src/services/national-flags.js";
 import * as trophies from "../dashboard/frontend/src/services/trophy-art.js";
+import { resolveI18nStub } from "./support/render-component.mjs";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(path.join(root, "dashboard/package.json"));
 const React = require("react");
@@ -55,7 +56,7 @@ test("cup view identifies the edition and preserves penalty shootouts", async ()
   const filename = path.join(root, "dashboard/frontend/src/components/CupCompetition.jsx");
   const compiled = babel.transformSync(await fs.readFile(filename, "utf8"), { presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename }).code;
   const mod = { exports: {} };
-  vm.runInThisContext("(function(require,module,exports){" + compiled + "\n})", { filename })((name) => { if (!(name in stubs)) throw Error("Unexpected import " + name); return stubs[name]; }, mod, mod.exports);
+  vm.runInThisContext("(function(require,module,exports){" + compiled + "\n})", { filename })((name) => { if (name in stubs) return stubs[name]; const i18n = resolveI18nStub(name); if (i18n) return i18n; throw Error("Unexpected import " + name); }, mod, mod.exports);
   const html = renderToStaticMarkup(elem(mod.exports.default, { competition: { id: "open-cup:france-cup", name: "Coupe de France", country: "FRA", source: "openfootball", sourceKey: "france-cup", seasons: ["2024/2025"], defaultSeason: "2024/2025", coverage: "Archive 2024/2025" } }));
   assert.match(html, /Coupe de France/);
   assert.match(html, /Tableau/);

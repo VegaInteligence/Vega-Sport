@@ -3,9 +3,12 @@ import Icon from "./Icon.jsx";
 import { Term } from "./Hint.jsx";
 import { isNumber } from "../services/format.js";
 import { statPercentage, statValue } from "../services/match-data.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeMatchStatLabel } from "../i18n/details-client.js";
 /** Two-team comparison rows shared by the match overview and its context. */
 const SHARE_KEYS = new Set(["BallPossesion"]);
 export function StatRow({ match, stat: s }) {
+  const { t, td } = useI18n();
   const home = s.home ?? s.homeValue,
     away = s.away ?? s.awayValue;
   const valid =
@@ -42,9 +45,9 @@ export function StatRow({ match, stat: s }) {
   return (
     <div className={`stat-row${share ? " is-share" : ""}`}>
       <dt>
-        <Term>{s.label}</Term>
+        <Term label={s.label}>{localizeMatchStatLabel(s.label, t, td)}</Term>
         {s.reliable === false && (
-          <span title="Valeur signalée comme non fiable">
+          <span title={td("match.unreliableValue")}>
             <Icon name="info" />
           </span>
         )}

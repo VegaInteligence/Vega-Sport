@@ -117,8 +117,9 @@ test("MatchKpis lists the same shooters, without the shoot-out (§16.4)", async 
     presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename,
   }).code;
   const mod = { exports: {} };
+  const { resolveI18nStub } = await import("./support/render-component.mjs");
   vm.runInThisContext("(function(require,module,exports,process){" + code + "\n})", { filename })(
-    (name) => stubs[name] ?? real[name] ?? assert.fail(`unexpected import ${name}`), mod, mod.exports, process,
+    (name) => stubs[name] ?? real[name] ?? resolveI18nStub(name) ?? assert.fail(`unexpected import ${name}`), mod, mod.exports, process,
   );
   const match = {
     id: "m_000001", home: { id: "t_h", name: "Home" }, away: { id: "t_a", name: "Away" },

@@ -5,6 +5,8 @@ import { useFootball } from "../hooks/FootballContext.jsx";
 import { Media } from "./UI.jsx";
 import { gradeTone } from "../services/grades.js";
 import s from "./FormBars.module.css";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { formatLocalizedDate, localizeResultWord } from "../i18n/details-client.js";
 
 /* A player's recent form: one thin bar per rated match on a faint 0–100 rail, a curve over
    the bars' tops, the period's average as a dotted hairline, and under each bar the match
@@ -15,32 +17,33 @@ const TONES = ["neg-2", "neg-1", "mid", "pos-1", "pos-2"];
 /** The tone of the figure shown: 59.5 is displayed 60, so it takes the 60-and-over tone. */
 const toneOf = (grade) =>
   `var(--mq-${TONES[gradeTone(Math.round(grade)) - 1]})`;
-const RESULT = { V: "victoire", N: "nul", D: "défaite" };
+const resultLower = (code, t) =>
+  code === "V" ? t("common.win") : code === "N" ? t("common.draw") : code === "D" ? t("common.loss") : code;
 
-const day = (value, narrow) => {
+const day = (value, narrow, locale) => {
   if (!value) return "";
-  const date = new Date(`${String(value).slice(0, 10)}T12:00:00Z`);
-  return date.toLocaleDateString(
-    "fr-FR",
+  return formatLocalizedDate(
+    String(value).slice(0, 10),
+    locale,
     narrow
       ? { day: "2-digit", month: "2-digit", timeZone: "UTC" }
       : { day: "numeric", month: "short", timeZone: "UTC" },
   );
 };
-const versus = (item) => (item.home ? "vs" : "à");
+const versus = (item, td) => (item.home ? "vs" : td("chart.form.at"));
 const scoreText = (item) =>
   item.score ? `${item.score.for}–${item.score.against}` : "";
 /** What a screen reader hears for a column: who, how it ended, when, the grade. */
-function describe(item) {
+function describe(item, t, td, locale) {
   const parts = [
     item.opponent
-      ? `${versus(item)} ${item.opponent.name}`
-      : item.competition || "Match",
+      ? `${versus(item, td)} ${item.opponent.name}`
+      : item.competition || td("chart.form.match"),
   ];
   if (item.result && item.score)
-    parts.push(`${RESULT[item.result]} ${scoreText(item)}`);
-  if (item.date) parts.push(day(item.date));
-  parts.push(`note ${Math.round(item.grade)}`);
+    parts.push(`${resultLower(item.result, t)} ${scoreText(item)}`);
+  if (item.date) parts.push(day(item.date, false, locale));
+  parts.push(td("chart.form.gradeNum", { grade: Math.round(item.grade) }));
   return parts.join(", ");
 }
 
@@ -91,6 +94,7 @@ function curve(points) {
 
 export default function FormBars({ items, average, ariaLabel }) {
   const f = useFootball();
+  const { t, td, locale } = useI18n();
   const [ref, width] = useWidth(1000);
   const [active, setActive] = useState(null);
   const [tapped, setTapped] = useState(false);
@@ -233,7 +237,7 @@ export default function FormBars({ items, average, ariaLabel }) {
               className={s.column}
               style={{ paddingTop: height + 10 }}
               data-active={active === i ? "" : undefined}
-              aria-label={describe(item)}
+              aria-label={describe(item, t, td, locale)}
               onPointerDown={(event) => {
                 touch.current = event.pointerType === "touch";
               }}
@@ -270,7 +274,7 @@ export default function FormBars({ items, average, ariaLabel }) {
                     />
                   </span>
                   <span className={s.name}>
-                    <span>{versus(item)}</span> {item.opponent.name}
+                    <span>{versus(item, td)}</span> {item.opponent.name}
                   </span>
                 </>
               ) : (
@@ -285,7 +289,7 @@ export default function FormBars({ items, average, ariaLabel }) {
                   {scoreText(item)}
                 </span>
               )}
-              <span className={s.date}>{day(item.date, narrow)}</span>
+              <span className={s.date}>{day(item.date, narrow, locale)}</span>
             </Link>
           </li>
         ))}
@@ -305,7 +309,7 @@ export default function FormBars({ items, average, ariaLabel }) {
               <Media name={tip.opponent.name} url={tip.opponent.imageUrl} />
             )}
             {tip.opponent
-              ? `${versus(tip)} ${tip.opponent.name}`
+              ? `${versus(tip, td)} ${tip.opponent.name}`
               : tip.competition}
           </strong>
           <span>
@@ -317,9 +321,9 @@ export default function FormBars({ items, average, ariaLabel }) {
               .join(" · ")}
           </span>
           <span>
-            Buts / PD <b>{tip.goalsAssists}</b>
+            {td("chart.form.goalsAssists")} <b>{tip.goalsAssists}</b>
           </span>
-          <em>Voir le match →</em>
+          <em>{td("chart.form.viewMatch")}</em>
         </div>
       )}
       {picked && (
@@ -330,24 +334,24 @@ export default function FormBars({ items, average, ariaLabel }) {
           <div>
             <strong>
               {picked.opponent
-                ? `${versus(picked)} ${picked.opponent.name}`
+                ? `${versus(picked, td)} ${picked.opponent.name}`
                 : picked.competition}
             </strong>
             <span>
               {[
                 picked.result &&
                   picked.score &&
-                  `${RESULT[picked.result][0].toUpperCase()}${RESULT[picked.result].slice(1)} ${scoreText(picked)}`,
-                day(picked.date),
+                  `${localizeResultWord(picked.result, t)} ${scoreText(picked)}`,
+                day(picked.date, false, locale),
                 Number.isFinite(picked.minutes) && `${picked.minutes}′`,
-                `B/PD\u00a0${String(picked.goalsAssists).replaceAll(" ", "\u00a0")}`,
+                `${td("chart.form.gaShort")}\u00a0${String(picked.goalsAssists).replaceAll(" ", "\u00a0")}`,
               ]
                 .filter(Boolean)
                 .join(" · ")}
             </span>
           </div>
           <Link href={href(picked)} prefetch={false}>
-            Match →
+            {td("chart.form.match")} →
           </Link>
         </div>
       )}

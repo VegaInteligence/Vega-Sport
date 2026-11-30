@@ -1,4 +1,6 @@
+"use client";
 import React from "react";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 const line = (width, height, className = "") => (
   <span
@@ -35,7 +37,9 @@ function Team({ away = false }) {
  * matchday's strip between two round buttons, the score's head, the five figures on their 22 px card, the tabs and
  * the first cards. Finished or to come, the page keeps that frame; only the cards' words change.
  */
-export default function MatchSkeleton({ label = "Chargement du match…" }) {
+export default function MatchSkeleton({ label }) {
+  const { td } = useI18n();
+  const text = label ?? td("skeleton.match");
   return (
     <div
       className="match-skeleton"
@@ -43,7 +47,7 @@ export default function MatchSkeleton({ label = "Chargement du match…" }) {
       aria-busy="true"
       data-page-loading=""
     >
-      <span className="sr-only">{label}</span>
+      <span className="sr-only">{text}</span>
       <div className="match-skeleton-top" aria-hidden="true">
         <span className="match-skeleton-group">
           {pill("94px")}

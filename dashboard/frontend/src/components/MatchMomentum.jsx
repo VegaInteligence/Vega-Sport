@@ -8,6 +8,8 @@ import { Card } from "./UI.jsx";
 import { useHoverBubble } from "./HoverCard.jsx";
 import useBoxWidth from "../hooks/useBoxWidth.js";
 import { momentumPanels } from "../services/match-momentum.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizePeriodLabel } from "../i18n/details-client.js";
 import s from "./MatchMomentum.module.css";
 import t from "./MatchTabs.module.css";
 
@@ -15,10 +17,10 @@ const HOME = "var(--momentum-home)", AWAY = "var(--momentum-away)";
 const GAP = 40, PHONE = 600, ROW = 18, CHAR = 6.6;
 
 /** Goal labels in rows, so that two close goals never write over each other. */
-function goalRows(goals, x, width) {
+function goalRows(goals, x, width, ogSuffix = " (c.s.c.)") {
   const ends = [];
   return goals.map((g) => {
-    const text = `${g.label} ${g.player || ""}${g.ownGoal ? " (c.s.c.)" : ""} ${g.score.join("–")}`;
+    const text = `${g.label} ${g.player || ""}${g.ownGoal ? ogSuffix : ""} ${g.score.join("–")}`;
     const span = text.length * CHAR + 16;
     const gx = x(g.slot);
     const left = gx + span > width;
@@ -35,11 +37,13 @@ const slotX = (panel, width) => (minute) => (panel.points.findIndex((p) => p.min
 const laneOf = (placed) => (placed.length ? Math.max(...placed.map((g) => g.row)) * ROW + ROW + 8 : 8);
 
 function Panel({ match, panel, goals, width, phone, labels, at, onPick, onLeave, lane: shared }) {
+  const { t: tr, td } = useI18n();
   const clip = useId().replace(/:/g, "");
   const n = panel.points.length;
   const slot = width / n;
   const x = slotX(panel, width);
-  const placed = goalRows(goals, x, width);
+  const ogSuffix = ` ${td("match.ogDots")}`;
+  const placed = goalRows(goals, x, width, ogSuffix);
   const lane = shared ?? laneOf(placed);
   const plot = phone ? 150 : 200;
   const top = lane, mid = top + plot / 2, height = top + plot + 22;
@@ -53,10 +57,11 @@ function Panel({ match, panel, goals, width, phone, labels, at, onPick, onLeave,
     onPick(panel.points[i], event);
   };
   const share = panel.share;
+  const periodTitle = localizePeriodLabel(panel.period || panel.label, tr, td);
   return (
     <section data-panel className={s.panel} style={{ width }}>
       <header className={s.head}>
-        <span data-panel-title className={s.title}>{panel.label}</span>
+        <span data-panel-title className={s.title}>{periodTitle}</span>
         {share && (
           <span className={s.share}>
             <span data-share>
@@ -76,7 +81,7 @@ function Panel({ match, panel, goals, width, phone, labels, at, onPick, onLeave,
         style={{ width, height }}
         className={s.svg}
         role="img"
-        aria-label={`${panel.label} : pression offensive minute par minute`}
+        aria-label={td("match.momentumPanelAria", { period: periodTitle })}
         data-x0="0"
         data-slot={slot}
         data-top={top}
@@ -135,7 +140,7 @@ function Panel({ match, panel, goals, width, phone, labels, at, onPick, onLeave,
                 <line x1={g.gx} x2={g.gx} y1={cy + 6} y2={top + plot} stroke="var(--ink)" strokeOpacity="0.45" strokeDasharray="3 3" />
                 <circle cx={g.gx} cy={cy} r="5" fill={g.side === "home" ? HOME : AWAY} stroke="var(--surface)" strokeWidth="2" />
                 <text x={g.left ? g.gx - 10 : g.gx + 10} y={cy + 4} textAnchor={g.left ? "end" : "start"} className={s.goal}>
-                  <tspan className={s.goalHead}>{g.label} {g.player || ""}{g.ownGoal ? " (c.s.c.)" : ""}</tspan>
+                  <tspan className={s.goalHead}>{g.label} {g.player || ""}{g.ownGoal ? ogSuffix : ""}</tspan>
                   <tspan className={s.goalScore}> {g.score.join("–")}</tspan>
                 </text>
               </g>
@@ -152,6 +157,7 @@ function Panel({ match, panel, goals, width, phone, labels, at, onPick, onLeave,
 
 /** `bare`: the chart without its own card (a view of the Résumé's « Le match minute par minute »). */
 export default function MatchMomentum({ match, points, events, bare = false }) {
+  const { td } = useI18n();
   const data = momentumPanels(points, events, { homeId: match.home.id });
   const [ref, measured] = useBoxWidth(900);
   const [at, setAt] = useState(null);
@@ -163,12 +169,13 @@ export default function MatchMomentum({ match, points, events, bare = false }) {
   const free = measured - (phone ? 0 : GAP * (panels.length - 1));
   const widthOf = (p) => Math.floor(phone ? measured : (free * p.points.length) / slots);
   const side = (v) => (v > 0 ? match.home.name : match.away.name);
+  const ogSuffix = ` ${td("match.ogDots")}`;
   // Side by side, every panel keeps the same goal lane: their zero lines stay level.
   const lane = phone
     ? undefined
     : Math.max(...panels.map((p, i) => {
         const w = widthOf(p);
-        return laneOf(goalRows(goals.filter((g) => g.panel === i), slotX(p, w), w));
+        return laneOf(goalRows(goals.filter((g) => g.panel === i), slotX(p, w), w, ogSuffix));
       }));
   const pick = (point, event) => {
     setAt(point);
@@ -182,12 +189,12 @@ export default function MatchMomentum({ match, points, events, bare = false }) {
               <b>{Math.abs(point.value)} / 100</b>
             </>
           ) : (
-            <span>Équilibre</span>
+            <span>{td("match.balanced")}</span>
           )}
         </p>
         <p className={`${s.cardRow} ${s.cardMuted}`}>
-          <span>Moyenne 5 min</span>
-          <span>{Math.round(point.avg) ? `${side(point.avg)} ${Math.abs(Math.round(point.avg))}` : "Équilibre"}</span>
+          <span>{td("match.avg5min")}</span>
+          <span>{Math.round(point.avg) ? `${side(point.avg)} ${Math.abs(Math.round(point.avg))}` : td("match.balanced")}</span>
         </p>
       </div>
     ), event);
@@ -198,7 +205,7 @@ export default function MatchMomentum({ match, points, events, bare = false }) {
   };
   const Frame = bare ? React.Fragment : Card;
   return (
-    <Frame {...(bare ? {} : { title: "Qui a dominé, minute par minute" })}>
+    <Frame {...(bare ? {} : { title: td("match.momentumTitle") })}>
       <div ref={ref} data-chart="momentum" className={`${s.chart} ${phone ? s.stacked : ""}`.trim()}>
         {panels.map((panel, i) => (
           <Panel

@@ -6,6 +6,9 @@ import { Card, Grade, Media } from "./UI.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { number } from "../services/format.js";
 import { raceRowsThatFit, roundLabel, roundStar, teamLines, useLeagueRound, useLeagueRounds } from "../services/league-rounds.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { pluralKey } from "../i18n/engine.js";
+import { localizeRoundLabel } from "../i18n/details-client.js";
 
 // The race's rows on a phone, where the two cards stand one under the other.
 const STACKED_RACE_ROWS = 5;
@@ -28,14 +31,15 @@ function shortName(name = "") {
 
 /** The closed rounds of a league, latest first, to pick one from (nothing with a single one). */
 export function RoundSelect({ closed, value, onChange }) {
+  const { td, locale } = useI18n();
   if (closed.length < 2) return null;
   return (
     <div className="filter-field league-round-select">
       <div className="filter-input-wrap">
-        <select aria-label="Journée" value={value} onChange={(event) => onChange(event.target.value)}>
+        <select aria-label={td("comp.round.selectAria")} value={value} onChange={(event) => onChange(event.target.value)}>
           {closed.map((r) => (
             <option key={r.key} value={r.key}>
-              {roundLabel(r)}
+              {localizeRoundLabel(roundLabel(r), td, locale)}
             </option>
           ))}
         </select>
@@ -53,6 +57,7 @@ export function RoundSelect({ closed, value, onChange }) {
  */
 export default function LeagueRoundCards({ competition, season, onAllPlayers }) {
   const f = useFootball();
+  const { t, td, locale } = useI18n();
   const rounds = useLeagueRounds(competition, season);
   const [picked, setPicked] = useState("");
   const round = useLeagueRound(competition, season, picked || rounds.value?.latest || "");
@@ -81,24 +86,25 @@ export default function LeagueRoundCards({ competition, season, onAllPlayers }) 
   const body = round.value;
   const lines = teamLines(body?.team);
   const star = roundStar(body?.team);
+  const roundName = body ? localizeRoundLabel(roundLabel(body.round), td, locale) : "";
   return (
     <div className="league-round-cards">
       <Card
-        title="Joueur de la saison"
+        title={td("comp.round.porsTitle")}
         className="league-race"
         action={
           onAllPlayers && Number.isFinite(body?.raceTotal) && body.raceTotal > 0 && (
             <button type="button" className="competition-highlights-more" onClick={onAllPlayers}>
-              Tous les joueurs
+              {td("match.allPlayers")}
             </button>
           )
         }
       >
-        {(body ? `Après la ${roundLabel(body.round).toLowerCase()} · note Vega moyenne de ses matchs, resserrée vers 50 tant qu’il a peu joué` : undefined) && <p className="card-note">{body ? `Après la ${roundLabel(body.round).toLowerCase()} · note Vega moyenne de ses matchs, resserrée vers 50 tant qu’il a peu joué` : undefined}</p>}
+        {body && <p className="card-note">{td("comp.round.afterRoundNote", { round: roundName })}</p>}
         {round.loading || rounds.loading ? (
           <Skeleton />
         ) : !body?.race?.length ? (
-          <p className="standings-note">Pas encore assez de matchs joués pour départager les joueurs.</p>
+          <p className="standings-note">{td("comp.round.notEnoughMatches")}</p>
         ) : (
           <div className="league-race-fill" ref={fill}>
           <ol className="league-race-list">
@@ -110,11 +116,11 @@ export default function LeagueRoundCards({ competition, season, onAllPlayers }) 
                   <span>
                     <strong>{p.name}</strong>
                     <small>
-                      {p.team} · {number(p.matches)} matchs
+                      {p.team} · {t(pluralKey("common.match", p.matches), { count: number(p.matches) })}
                     </small>
                   </span>
                 </Link>
-                <Grade value={p.grade} title="Note Vega de la saison dans ce championnat, sur 100" />
+                <Grade value={p.grade} title={td("comp.round.seasonGradeTitle")} />
               </li>
             ))}
           </ol>
@@ -122,17 +128,17 @@ export default function LeagueRoundCards({ competition, season, onAllPlayers }) 
         )}
       </Card>
       <Card
-        title="Équipe de la journée"
+        title={td("comp.round.totrTitle")}
         className="league-team"
         action={<RoundSelect closed={closed} value={picked || rounds.value?.latest || ""} onChange={setPicked} />}
       >
-        {(body?.team ? `${body.team.formation} · les meilleures notes Vega de la journée, à partir de 60 minutes` : undefined) && <p className="card-note">{body?.team ? `${body.team.formation} · les meilleures notes Vega de la journée, à partir de 60 minutes` : undefined}</p>}
+        {body?.team && <p className="card-note">{td("comp.round.totrNote", { formation: body.team.formation })}</p>}
         {round.loading || rounds.loading ? (
           <Skeleton rows={4} />
         ) : !body?.team ? (
-          <p className="standings-note">Pas assez de matchs notés dans cette journée pour composer une équipe.</p>
+          <p className="standings-note">{td("comp.round.totrEmpty")}</p>
         ) : (
-          <div className="team-pitch" role="list" aria-label={`Équipe de la ${roundLabel(body.round).toLowerCase()}, ${body.team.formation}`}>
+          <div className="team-pitch" role="list" aria-label={td("comp.round.totrAria", { round: roundName, formation: body.team.formation })}>
             {lines.map((line, i) => (
               <div className="team-pitch-line" key={i}>
                 {line.map((p) => (
@@ -146,12 +152,12 @@ export default function LeagueRoundCards({ competition, season, onAllPlayers }) 
                   >
                     <span className="team-pitch-avatar">
                       {p.slot === star && (
-                        <span className="team-pitch-crown" role="img" aria-label="Joueur de la journée" title="Joueur de la journée">
+                        <span className="team-pitch-crown" role="img" aria-label={td("comp.round.potrLabel")} title={td("comp.round.potrLabel")}>
                           <Icon name="crown" />
                         </span>
                       )}
                       <Media name={p.name} url={p.imageUrl} className="player-avatar" />
-                      <Grade value={p.grade} title="Note Vega du match sur 100" />
+                      <Grade value={p.grade} title={td("comp.round.matchGradeTitle")} />
                     </span>
                     <span className="team-pitch-name">{shortName(p.name)}</span>
                   </Link>

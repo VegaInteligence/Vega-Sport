@@ -48,7 +48,7 @@ import MatchLive from "./MatchLive.jsx";
 import { liveRunning, liveShootout, liveStatus } from "../services/match-live.js";
 import { LINEUPS_WATCH, lineupsBeforeKickoff, teamStatsFlagged } from "../services/match-tabs.js";
 import { periodShort } from "./PlayerMetrics.jsx";
-import { number, date, isNumber } from "../services/format.js";
+import { number, isNumber } from "../services/format.js";
 import {
   groupedStats,
   periodStats,
@@ -69,22 +69,35 @@ import { parisDay, validDay } from "../services/fixtures.js";
 import { pagedMatchList } from "../services/season-version.js";
 import { BookmarkButton } from "./ResearchUI.jsx";
 import useCrestColours from "../hooks/useCrestColours.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { formatOrdinal, pluralKey } from "../i18n/engine.js";
+import {
+  formatClock,
+  formatShortDate,
+  localizeCountdown,
+  localizeLiveLabel,
+  localizeLiveStatus,
+  localizeMatchGroupTitle,
+  localizeMatchStatLabel,
+  localizePeriodLabel,
+} from "../i18n/details-client.js";
 // The match in five tabs (issue #221, FAILURE_MODES § 62): « Vue d’ensemble », « Tirs & xG » and
 // the momentum of « Analyses » make the Résumé, « Joueurs » joins « Compositions », « Classement »
 // joins « Avant-match ».
 const views = [
-  ["overview", "Résumé", "activity"],
-  ["lineups", "Compositions", "pitch"],
-  ["stats", "Statistiques", "filters"],
-  ["analyses", "Analyses", "target"],
+  ["overview", "match.tab.summary", "activity"],
+  ["lineups", "match.tab.lineups", "pitch"],
+  ["stats", "match.tab.stats", "filters"],
+  ["analyses", "match.tab.analysis", "target"],
   // The competition's table and its projection, a tab of their own again (FAILURE_MODES § 63).
-  ["standings", "Classement", "trophy"],
-  ["context", "Avant-match", "calendar"],
+  ["standings", "match.tab.standings", "trophy"],
+  ["context", "match.tab.preview", "calendar"],
 ];
 /** The former tabs' addresses open the tab that holds them now. */
 const FORMER_VIEWS = { shots: "overview", players: "lineups" };
 function MatchStatistics({ match }) {
   const f = useFootball(),
+    { t, td } = useI18n(),
     [period, setPeriod] = useState("All"),
     resource = useResource(
       matchResourceKey(
@@ -114,12 +127,12 @@ function MatchStatistics({ match }) {
       sections = groups.filter((g) => g.title !== "Possession");
     if (!sections.length && !possession)
       return (
-        <Card title="Statistiques équipes">
-          <Empty>Statistiques d’équipe indisponibles.</Empty>
+        <Card title={td("match.teamStatsTitle")}>
+          <Empty>{td("match.teamStatsEmpty")}</Empty>
         </Card>
       );
     return (
-      <section className="stats-board" aria-label="Statistiques des équipes">
+      <section className="stats-board" aria-label={td("match.teamStatsAria")}>
         <header className="stats-board-head">
           {[match.home, match.away].map((team, i) => (
             <span key={team.id} className={`stats-team ${i ? "away" : "home"}`}>
@@ -129,10 +142,13 @@ function MatchStatistics({ match }) {
           ))}
           {periods.length > 1 && (
             <Segments
-              label="Période des statistiques"
+              label={td("match.statsPeriodAria")}
               value={selected.period}
               onChange={setPeriod}
-              items={periods.map((p) => [p.period, periodShort(p.period)])}
+              items={periods.map((p) => [
+                p.period,
+                localizePeriodLabel(p.period, t, td) || periodShort(p.period),
+              ])}
             />
           )}
         </header>
@@ -144,7 +160,7 @@ function MatchStatistics({ match }) {
         <div className="stats-sections">
           {sections.map((group) => (
             <section className="stats-section" key={group.title}>
-              <h3>{group.title}</h3>
+              <h3>{localizeMatchGroupTitle(group.title, t, td)}</h3>
               <dl className="stat-rows">
                 {group.rows.map((s, i) => (
                   <StatRow key={`${s.key}:${i}`} match={match} stat={s} />
@@ -160,9 +176,9 @@ function MatchStatistics({ match }) {
     return (
       <>
         <p className="notice" role="status">
-          Périodes détaillées indisponibles.{" "}
+          {td("match.detailedPeriodsUnavailable")}{" "}
           <button className="inline-link" onClick={resource.retry}>
-            Réessayer
+            {t("errors.retry")}
           </button>
         </p>
         {display(null)}
@@ -171,12 +187,13 @@ function MatchStatistics({ match }) {
   return <AsyncState resource={resource}>{display}</AsyncState>;
 }
 // While the feed runs the match, its view comes first and opens the page.
-const liveView = ["live", "Direct", "activity"];
+const liveView = ["live", "match.tab.live", "activity"];
 // Before kick-off, only what exists before a match: its context first, then the (probable) line-ups and the table.
 const upcomingViews = ["context", "lineups", "standings"].map((key) => views.find(([k]) => k === key));
 // While it runs, the Direct view comes first; the Résumé keeps its charts, its shots and its grades.
 const runningViews = [liveView, ...views];
 function MatchViewTabs({ view, onChange, panelId, views }) {
+  const { td } = useI18n();
   const refs = useRef([]);
   useEffect(() => {
     const active = refs.current[views.findIndex(([key]) => key === view)];
@@ -205,9 +222,9 @@ function MatchViewTabs({ view, onChange, panelId, views }) {
     <div
       className="match-view-tabs"
       role="tablist"
-      aria-label="Analyse du match"
+      aria-label={td("match.tabsAria")}
     >
-      {views.map(([key, label, icon], i) => (
+      {views.map(([key, labelKey, icon], i) => (
         <button
           role="tab"
           id={`${panelId}-${key}`}
@@ -234,7 +251,7 @@ function MatchViewTabs({ view, onChange, panelId, views }) {
           }}
         >
           <Icon name={icon} />
-          {label}
+          {td(labelKey)}
         </button>
       ))}
     </div>
@@ -242,6 +259,7 @@ function MatchViewTabs({ view, onChange, panelId, views }) {
 }
 function MatchPlayer({ row, rank, grade }) {
   const f = useFootball();
+  const { t, td, lang } = useI18n();
   // A best grade opens his performance of the match; its dialog leads to his page.
   const props = {
     type: "button",
@@ -259,15 +277,15 @@ function MatchPlayer({ row, rank, grade }) {
         <strong className="player-name">{row.name}</strong>
         <span className="player-meta">
           {f.player === row.id && f.deferredPerformance?.loading ? (
-            <Skeleton kind="inline" label="Chargement de la performance…" />
+            <Skeleton kind="inline" label={td("match.loadingPerformance")} />
           ) : (
             row.team
           )}
           {isNumber(row.goals) && row.goals > 0
-            ? ` · ${number(row.goals)} but${row.goals > 1 ? "s" : ""}`
+            ? ` · ${t(pluralKey("common.goal", row.goals), { count: number(row.goals) })}`
             : ""}
           {isNumber(row.assists) && row.assists > 0
-            ? ` · ${number(row.assists)} PD`
+            ? ` · ${number(row.assists)} ${t("report.assistsShort")}`
             : ""}
         </span>
       </span>
@@ -275,7 +293,13 @@ function MatchPlayer({ row, rank, grade }) {
       {(grade?.grade ?? row.grade) != null && (
         <Grade
           value={grade?.grade ?? row.grade}
-          title={grade ? gradeTitle(grade) : undefined}
+          title={
+            grade
+              ? grade.rank != null
+                ? td("match.gradeRankTitle", { rank: formatOrdinal(grade.rank, lang) })
+                : gradeTitle(grade)
+              : undefined
+          }
         />
       )}
     </button>
@@ -348,25 +372,32 @@ export function liveTeamStats(live, match) {
     : null;
 }
 function LiveTimeline({ events, match }) {
+  const { t, td } = useI18n();
   // The scoreboard keeps the goals that stand and the dismissals; the Direct view has the rest.
   const shown = events.filter((e) => !e.cancelled && e.type !== "yellow_card" && e.period !== "penalties");
   if (!shown.length) return null;
   return (
-    <ol className="scoreboard-live-events" aria-label="Buts et expulsions">
+    <ol className="scoreboard-live-events" aria-label={td("match.liveEventsAria")}>
       {shown.map((e) => (
         <li
           key={e.seq}
           className={e.teamId === match.away.id ? "is-away" : "is-home"}
         >
           {e.type === "red_card" ? <i className="live-red" aria-hidden="true" /> : null}
-          <strong>{e.playerName || LIVE_EVENTS[e.type]}</strong>
+          <strong>{e.playerName || localizeLiveLabel(LIVE_EVENTS[e.type], t, td)}</strong>
           <span>
             {e.minute != null
               ? `${e.minute}${e.minuteAdded ? `+${e.minuteAdded}` : ""}’`
               : ""}
-            {e.type === "penalty_goal" ? " (pen.)" : e.type === "own_goal" ? " (csc)" : e.type === "missed_penalty" ? " (pen. manqué)" : ""}
+            {e.type === "penalty_goal"
+              ? ` ${td("match.penAbbr")}`
+              : e.type === "own_goal"
+                ? ` ${td("match.ogAbbr")}`
+                : e.type === "missed_penalty"
+                  ? ` ${td("match.missedPenAbbr")}`
+                  : ""}
           </span>
-          {e.type === "red_card" && <span className="sr-only">Carton rouge</span>}
+          {e.type === "red_card" && <span className="sr-only">{td("match.redCard")}</span>}
         </li>
       ))}
     </ol>
@@ -381,6 +412,7 @@ const teamHref = (f, match, team) =>
 
 export default function MatchDetail({ match }) {
   const f = useFootball(),
+    { t, td, lang, locale } = useI18n(),
     search = useSearchParams(),
     panelId = useId();
   const askedView = search.get("view");
@@ -429,38 +461,34 @@ export default function MatchDetail({ match }) {
     { match: match.id, count: 8 },
   );
   const competition = f.allCompetitions.find((c) => c.id === match.leagueId);
-  const homeName = match.home.name ?? "Équipe non renseignée";
-  const awayName = match.away.name ?? "Équipe non renseignée";
+  const homeName = match.home.name ?? td("match.teamUnknown");
+  const awayName = match.away.name ?? td("match.teamUnknown");
   const liveScore = running ? live.score : null;
   const liveEvents = liveScore ? liveTimeline(live) : [];
   const liveStats =
     live && live.status !== "scheduled" ? liveTeamStats(live, match) : null;
-  const liveState = liveStatus(live);
+  const liveState = localizeLiveStatus(liveStatus(live), t, td);
   const shootout = running ? liveShootout(live, match) : null;
   // How a finished match went past the 90th, from the read the chart shares (/api/forecasts/live):
   // the summary does not say it.
   const past = useMatchWinProbability(match.id, match.status === "finished" && !running);
   const afterNote = shootout
-    ? `Tirs au but ${shootout.score}`
+    ? `${td("match.shootoutTitle")} ${shootout.score}`
     : past?.penalties
-      ? `Tirs au but ${past.penalties[0]}–${past.penalties[1]}`
+      ? `${td("match.shootoutTitle")} ${past.penalties[0]}–${past.penalties[1]}`
       : past?.extraTime
-        ? "Après prolongation"
+        ? td("match.afterExtraTime")
         : null;
   const status = liveState
     ? liveState.label
     : match.status === "finished"
-      ? "Terminé"
+      ? t("common.finished")
       : upcoming
-        ? "À venir"
-        : "Score collecté";
+        ? t("calendar.upcoming")
+        : td("match.scoreCollected");
   const time =
     match.timeUtc && !Number.isNaN(Date.parse(match.timeUtc))
-      ? new Intl.DateTimeFormat("fr-FR", {
-          hour: "2-digit",
-          minute: "2-digit",
-          timeZone: "Europe/Paris",
-        }).format(new Date(match.timeUtc))
+      ? formatClock(match.timeUtc, locale)
       : null;
   const fromUpcoming =
     ["upcoming", "calendar"].includes(search.get("from")) || upcoming;
@@ -481,9 +509,9 @@ export default function MatchDetail({ match }) {
   const table = useCompetitionTable(match, upcoming);
   const standing = (team) => {
     const row = upcoming ? tableRow(table, team.id) : null;
-    return row ? ` · ${place(row.position)} · ${number(row.points)} pts` : "";
+    return row ? ` · ${formatOrdinal(row.position, lang) || place(row.position)} · ${number(row.points)} ${t("common.pts")}` : "";
   };
-  const left = upcoming ? countdown(match.timeUtc, now) : null;
+  const left = upcoming ? localizeCountdown(match.timeUtc, now, td) ?? countdown(match.timeUtc, now) : null;
   return (
     <div className="match-detail" style={teamColours}>
       <MatchNav
@@ -491,7 +519,7 @@ export default function MatchDetail({ match }) {
         competition={competition}
         back={
           calendarBack ? (
-            <BackLink href={calendarBack} className="match-head-back" prefix={<Icon name="back" />} label="Calendrier" />
+            <BackLink href={calendarBack} className="match-head-back" prefix={<Icon name="back" />} label={t("nav.calendar")} />
           ) : (
             <BackLink
               href={
@@ -507,7 +535,7 @@ export default function MatchDetail({ match }) {
               }
               className="match-head-back"
               prefix={<Icon name="back" />}
-              label={fromUpcoming ? "Matchs à venir" : "Résultats"}
+              label={fromUpcoming ? t("calendar.upcomingMatches") : t("calendar.results")}
             />
           )
         }
@@ -529,7 +557,7 @@ export default function MatchDetail({ match }) {
               className="button button-secondary match-report-link"
               href={f.href("/rapport/", { id: match.id })}
             >
-              Rapport du match
+              {td("match.reportLink")}
             </Link>
             <BookmarkButton
               kind="matches"
@@ -540,7 +568,7 @@ export default function MatchDetail({ match }) {
           </>
         }
       />
-      <section className="match-scoreboard" aria-label="Résumé du match">
+      <section className="match-scoreboard" aria-label={td("match.scoreboardAria")}>
         <h1 className="sr-only">
           {homeName} — {awayName}
         </h1>
@@ -553,7 +581,7 @@ export default function MatchDetail({ match }) {
             <div>
               <strong>{homeName}</strong>
               <span>
-                Domicile
+                {t("filters.venue.home")}
                 {match.home.formation ? ` · ${match.home.formation}` : ""}
                 {standing(match.home)}
               </span>
@@ -566,7 +594,7 @@ export default function MatchDetail({ match }) {
               <span />
               {status}
               {/* The date in the status line (§ 63.6): the scoreboard has no line above the teams. */}
-              {(match.timeUtc || match.date) && <> · {date(match.timeUtc || match.date)}</>}
+              {(match.timeUtc || match.date) && <> · {formatShortDate(match.timeUtc || match.date, locale)}</>}
               {time && !upcoming && <> · {time}</>}
             </span>
             <div
@@ -606,7 +634,7 @@ export default function MatchDetail({ match }) {
             <div>
               <strong>{awayName}</strong>
               <span>
-                Extérieur
+                {t("filters.venue.away")}
                 {match.away.formation ? ` · ${match.away.formation}` : ""}
                 {standing(match.away)}
               </span>
@@ -618,7 +646,7 @@ export default function MatchDetail({ match }) {
           <div className="match-kpis" data-live="">
             {liveStats.map((s) => (
               <div key={s.key}>
-                <span>{s.label}</span>
+                <span>{localizeMatchStatLabel(s.label, t, td)}</span>
                 <strong>
                   <b className="home-number">{s.home}</b>
                   <i>–</i>
@@ -639,7 +667,7 @@ export default function MatchDetail({ match }) {
       </section>
       {teamStatsFlagged(match) && (
         <p role="status" className="notice notice-warning">
-          Statistiques d’équipe signalées comme incohérentes.
+          {td("match.statsInconsistent")}
         </p>
       )}
       <MatchViewTabs
@@ -671,14 +699,14 @@ export default function MatchDetail({ match }) {
               <MatchShotMap match={match} />
             )}
             <Card
-              title="Meilleures notes"
+              title={td("match.bestGrades")}
               className="match-leaders-card"
               footer={
                 <button
                   className="inline-link"
                   onClick={() => selectView("lineups")}
                 >
-                  Tous les joueurs
+                  {td("match.allPlayers")}
                   <Icon name="arrow" />
                 </button>
               }
@@ -693,14 +721,14 @@ export default function MatchDetail({ match }) {
                   />
                 ))}
               </div>
-              {!leading.length && <Empty>Aucune note collectée.</Empty>}
+              {!leading.length && <Empty>{td("match.noGradesCollected")}</Empty>}
             </Card>
           </div>
         )}
         {view === "context" && (
           <Suspense
             fallback={
-              <Skeleton data-page-loading="" label="Chargement du contexte…" />
+              <Skeleton data-page-loading="" label={td("match.loadingContext")} />
             }
           >
             {/* Before the kick-off the preview (§ 81); from it, the absents are in « Compositions » (§ 79.7). */}
