@@ -8,6 +8,7 @@ import { usePathname } from "next/navigation";
 import { Analytics } from "@vercel/analytics/next";
 import { SpeedInsights } from "@vercel/speed-insights/next";
 import BrandAsterisk from "./BrandAsterisk.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 import {
   CONSENT_OPEN_EVENT,
   CONSENT_REGION_PATH,
@@ -24,6 +25,7 @@ let granted = false;
 const keepIfGranted = (event) => (granted ? event : null);
 
 export default function Consent() {
+  const { t } = useI18n();
   // pending: not known yet (nothing loads); ask: no valid choice where one is needed; settled: measurement on or off.
   const [state, setState] = useState({ phase: "pending", measurement: false, chosen: false });
   const [reopened, setReopened] = useState(false);
@@ -105,21 +107,21 @@ export default function Consent() {
             }}
           >
             <h2 id="consent-title" className="consent-title">
-              Mesure d’audience
+              {t("consent.title")}
               <BrandAsterisk className="consent-asterisk" />
             </h2>
             <p className="consent-text">
-              Vega Sport mesure l’audience et la vitesse des pages avec Vercel.{" "}
+              {t("consent.body")}{" "}
               <Link href={PRIVACY_HREF} prefetch={false}>
-                Confidentialité
+                {t("consent.privacy")}
               </Link>
             </p>
             <div className="consent-actions">
               <button type="button" className="consent-button" aria-pressed={pressed(true)} onClick={() => choose(true)}>
-                Accepter
+                {t("consent.accept")}
               </button>
               <button type="button" className="consent-button" aria-pressed={pressed(false)} onClick={() => choose(false)}>
-                Refuser
+                {t("consent.refuse")}
               </button>
             </div>
           </section>

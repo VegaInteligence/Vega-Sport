@@ -13,11 +13,13 @@ import { ACCOUNT_PATH, signInHref } from "../services/account-links.js";
 import { planLabel } from "../services/account-messages.js";
 import { accountInitial } from "../services/account-summary.js";
 import { applyTheme, readTheme } from "../services/local-preferences.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 /** The menu of the signed-in entry. Same rules as the header's menus (SiteNavigation.jsx): hover opens it for a
  *  mouse, a click or a tap toggles it, Escape and a click elsewhere close it. Keyboard focus opens it too, so Tab
  *  goes from the entry into its links. */
 function AccountMenu({ account, here }) {
+  const { t } = useI18n();
   const router = useRouter();
   const pathname = usePathname() || "/";
   const [open, setOpen] = useState(false);
@@ -106,7 +108,7 @@ function AccountMenu({ account, here }) {
         type="button"
         ref={button}
         className="account-entry account-entry-in"
-        aria-label="Mon compte"
+        aria-label={t("account.myAccount")}
         aria-expanded={open}
         aria-controls={open ? id : undefined}
         data-current={here ? "" : undefined}
@@ -115,7 +117,7 @@ function AccountMenu({ account, here }) {
         <span className="account-entry-monogram" aria-hidden="true">
           {accountInitial(account.user)}
         </span>
-        <span className="account-entry-label">Mon compte</span>
+        <span className="account-entry-label">{t("account.myAccount")}</span>
       </button>
       {open && (
         <div className="account-menu" id={id}>
@@ -123,14 +125,14 @@ function AccountMenu({ account, here }) {
             <span className="account-menu-address">{account.user.email}</span>
             <span className="account-menu-plan">{planLabel(account.level)}</span>
           </p>
-          <nav className="account-menu-links" aria-label="Mon compte">
+          <nav className="account-menu-links" aria-label={t("account.myAccount")}>
             <Link href={ACCOUNT_PATH} onClick={go("")}>
               <UserRound className="account-menu-icon" size={16} strokeWidth={1.7} aria-hidden="true" />
-              Mon compte
+              {t("account.myAccount")}
             </Link>
             <Link href={`${ACCOUNT_PATH}#parametres`} onClick={go("parametres")}>
               <Settings2 className="account-menu-icon" size={16} strokeWidth={1.7} aria-hidden="true" />
-              Paramètres
+              {t("account.settings")}
             </Link>
           </nav>
           {unsaved ? (
@@ -149,7 +151,7 @@ function AccountMenu({ account, here }) {
             <div className="account-menu-foot">
               <button className="account-menu-out" type="button" onClick={() => out(false)} disabled={leaving}>
                 <LogOut className="account-menu-icon" size={16} strokeWidth={1.7} aria-hidden="true" />
-                Se déconnecter
+                {t("account.signOut")}
               </button>
             </div>
           )}
@@ -160,6 +162,7 @@ function AccountMenu({ account, here }) {
 }
 
 export default function AccountEntry() {
+  const { t } = useI18n();
   const account = useAccount();
   const pathname = usePathname() || "/";
   // The query is read after mount: useSearchParams would need a Suspense boundary, and the shell's fallback
@@ -184,12 +187,12 @@ export default function AccountEntry() {
       <Link
         className="account-entry account-entry-out"
         href={signInHref(`${pathname}${query ? `?${query}` : ""}`)}
-        aria-label="Se connecter"
+        aria-label={t("account.signIn")}
         onPointerDown={readQuery}
         onFocus={readQuery}
       >
         <LogIn size={17} strokeWidth={1.7} aria-hidden="true" />
-        <span className="account-entry-label">Se connecter</span>
+        <span className="account-entry-label">{t("account.signIn")}</span>
       </Link>
     );
   }

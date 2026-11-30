@@ -1900,6 +1900,110 @@ th[aria-sort="descending"] .sort-indicator {
   color: var(--accent-dark);
 }
 
+/* Language switcher (#111 / VI-62): square-cornered popover in footer and /compte#parametres */
+.lang-picker {
+  position: relative;
+  display: inline-block;
+}
+.lang-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink-strong);
+  font: inherit;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+}
+.lang-trigger-footer {
+  font-size: var(--text-md);
+  font-weight: 500;
+}
+.lang-trigger-account {
+  gap: 8px;
+  padding-bottom: 4px;
+  font-size: inherit;
+}
+.lang-trigger:hover {
+  color: var(--accent-dark);
+}
+.lang-caret {
+  color: var(--muted);
+  transition: transform 0.15s ease;
+}
+.lang-trigger[aria-expanded="true"] .lang-caret {
+  transform: rotate(180deg);
+}
+.lang-popover {
+  position: absolute;
+  left: 0;
+  z-index: 50;
+  display: grid;
+  min-width: 224px;
+  max-width: calc(100vw - 32px);
+  padding: 6px 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface-raised, var(--surface));
+  box-shadow: var(--shadow-overlay);
+}
+.lang-popover-up {
+  bottom: calc(100% + 8px);
+}
+.lang-popover-down {
+  top: calc(100% + 6px);
+}
+.lang-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 8px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--text-md);
+  text-align: left;
+  cursor: pointer;
+}
+.lang-option:hover {
+  background: var(--surface-subtle, var(--surface-hover));
+  color: var(--ink-strong);
+}
+.lang-option[aria-checked="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-dark);
+  font-weight: 600;
+}
+.lang-code {
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  text-transform: uppercase;
+}
+.lang-option[aria-checked="true"] .lang-code {
+  color: var(--accent-dark);
+}
+@media (max-width: 640px) {
+  .lang-trigger-footer {
+    min-height: 44px;
+    font-size: 15px;
+  }
+  .lang-popover-up {
+    left: auto;
+    right: 0;
+  }
+  .lang-option {
+    min-height: 44px;
+    font-size: 15px;
+  }
+}
+
 /* Errors */
 .route-error {
   max-width: 640px;

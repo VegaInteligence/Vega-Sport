@@ -79,7 +79,12 @@ const EMPTY_COMPETITIONS = [];
  * followed result). Where the header has no room for a field (styles.css, 641
  * to 919px) the search is its icon and opens as a field only while engaged.
  */
-export default function GlobalSearch({ sheet = false, onClose }) {
+export default function GlobalSearch({
+  sheet = false,
+  onClose,
+  placeholder = "Rechercher un joueur, un club…",
+  ariaLabel = "Rechercher un joueur, un club ou une compétition",
+}) {
   const f = useContext(FootballContext),
     id = useId(),
     inputRef = useRef(null),
@@ -331,7 +336,7 @@ export default function GlobalSearch({ sheet = false, onClose }) {
           ref={inputRef}
           type="search"
           role="combobox"
-          aria-label="Rechercher un joueur, un club ou une compétition"
+          aria-label={ariaLabel}
           aria-expanded={show}
           aria-controls={listId}
           aria-autocomplete="list"
@@ -343,7 +348,7 @@ export default function GlobalSearch({ sheet = false, onClose }) {
           enterKeyHint="search"
           maxLength={100}
           spellCheck="false"
-          placeholder="Rechercher un joueur, un club…"
+          placeholder={placeholder}
           value={query}
           onFocus={() => {
             setArmed(true);

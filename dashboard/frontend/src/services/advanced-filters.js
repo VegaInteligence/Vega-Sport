@@ -114,18 +114,38 @@ export function countAdvanced(advanced = EMPTY_ADVANCED) {
   return advancedChips(advanced).length;
 }
 
-const lineOf = (row) => {
-  const line = positionOf(row)?.label;
-  return line === "Gardien"
-    ? "G"
-    : line === "Défenseur"
-      ? "D"
-      : line === "Milieu" || line === "Milieu offensif"
-        ? "M"
-        : line === "Attaquant"
-          ? "A"
-          : null;
-};
+/** Canonical 5-line code ("G" | "D" | "M" | "AM" | "A") independent of display language (#111 Lot 0). */
+export function canonicalPositionLine(value) {
+  const raw = typeof value === "object" && value !== null ? value.code || value.label : value;
+  if (typeof raw !== "string") return null;
+  switch (raw.trim()) {
+    case "G":
+    case "Gardien":
+      return "G";
+    case "D":
+    case "Défenseur":
+      return "D";
+    case "M":
+    case "Milieu":
+      return "M";
+    case "AM":
+    case "Milieu offensif":
+      return "AM";
+    case "A":
+    case "Attaquant":
+      return "A";
+    default:
+      return null;
+  }
+}
+
+/** Canonical 4-line filter code ("G" | "D" | "M" | "A"), collapsing "AM" into "M" (#111 Lot 0). */
+export function canonicalPositionCode(value) {
+  const line = canonicalPositionLine(value);
+  return line === "AM" ? "M" : line;
+}
+
+const lineOf = (row) => canonicalPositionCode(positionOf(row));
 /** Row predicate for the active filters, or null when none is active.
  *  `matches` maps a match id to the match (sides and score). */
 export function advancedTest(advanced, matches) {

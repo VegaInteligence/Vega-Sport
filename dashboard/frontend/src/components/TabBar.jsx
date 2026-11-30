@@ -5,7 +5,8 @@ import Link from "next/link";
 import Icon from "./Icon.jsx";
 import GlobalSearch from "./GlobalSearch.jsx";
 import { SECTIONS, currentSection } from "./navigation.js";
-import { NavIcon, PhoneSheet } from "./SiteNavigation.jsx";
+import { NavIcon, PhoneSheet, translateNavSection } from "./SiteNavigation.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 /**
  * The phone navigation: a bar floating above the bottom of the screen, the
@@ -17,6 +18,7 @@ import { NavIcon, PhoneSheet } from "./SiteNavigation.jsx";
  * over the page, which a touch beside it closes.
  */
 export default function TabBar({ path, href }) {
+  const { t } = useI18n();
   const [searching, setSearching] = useState(false);
   // The section whose pages are open in a sheet (VI-41).
   const [sheet, setSheet] = useState("");
@@ -47,7 +49,7 @@ export default function TabBar({ path, href }) {
   }, [searching]);
   return (
     <>
-      <nav className="tabbar" aria-label="Navigation principale">
+      <nav className="tabbar" aria-label={t("nav.mainNavAria")}>
         {SECTIONS.filter((item) => item.key !== "calendar").map((item, index) => [
           index === 2 && (
             <button
@@ -55,7 +57,7 @@ export default function TabBar({ path, href }) {
               ref={trigger}
               type="button"
               className="tabbar-item tabbar-search"
-              aria-label="Rechercher un joueur, un club ou une compétition"
+              aria-label={t("nav.searchAria")}
               aria-haspopup="dialog"
               aria-expanded={searching}
               // Rendered within the tap, so the field's focus opens the keyboard.
@@ -65,7 +67,7 @@ export default function TabBar({ path, href }) {
               }}
             >
               <Icon name="search" />
-              <span>Recherche</span>
+              <span>{t("nav.search")}</span>
             </button>
           ),
           item.items ? (
@@ -78,7 +80,7 @@ export default function TabBar({ path, href }) {
               onClick={() => setSheet((open) => (open === item.key ? "" : item.key))}
             >
               <NavIcon name={item.icon} size={21} />
-              <span>{item.label}</span>
+              <span>{translateNavSection(item, t)}</span>
             </button>
           ) : (
             <Link
@@ -89,7 +91,7 @@ export default function TabBar({ path, href }) {
               prefetch={item.path === "/" ? false : undefined}
             >
               <NavIcon name={item.icon} size={21} />
-              <span>{item.short || item.label}</span>
+              <span>{item.short ? t("nav.homeShort") : translateNavSection(item, t)}</span>
             </Link>
           ),
         ])}
@@ -105,12 +107,17 @@ export default function TabBar({ path, href }) {
           className="search-sheet"
           role="dialog"
           aria-modal="true"
-          aria-label="Recherche"
+          aria-label={t("nav.search")}
           onPointerDown={(event) => {
             if (event.target === event.currentTarget) closeSearch();
           }}
         >
-          <GlobalSearch sheet onClose={closeSearch} />
+          <GlobalSearch
+            sheet
+            onClose={closeSearch}
+            placeholder={t("nav.searchPlaceholder")}
+            ariaLabel={t("nav.searchAria")}
+          />
         </div>
       )}
     </>

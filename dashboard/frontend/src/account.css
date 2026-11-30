@@ -552,6 +552,12 @@
 .account-country .home-country-menu {
   min-width: 240px;
 }
+.account-language {
+  position: relative;
+}
+.account-language .lang-popover {
+  min-width: 240px;
+}
 
 /* One column: the title, then favourites, settings and security, read down the page. */
 .account-lettre {
@@ -721,6 +727,15 @@
   }
   .lettre-rows > div {
     grid-template-columns: 112px minmax(0, 1fr);
+  }
+  .account-language .lang-picker {
+    display: block;
+  }
+  .account-language .lang-popover {
+    left: auto;
+    right: 0;
+    min-width: 224px;
+    max-width: calc(100vw - 32px);
   }
   .account-form .account-actions {
     justify-content: flex-start;
