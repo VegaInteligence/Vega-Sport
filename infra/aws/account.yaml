@@ -41,17 +41,20 @@ Resources:
     Properties:
       LogGroupName: /aws/lambda/vega-v2-account-front
       RetentionInDays: 14
+      Tags: [{Key: project, Value: vega-v2}]
   StoreLogs:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: /aws/lambda/vega-v2-account-store
       RetentionInDays: 14
+      Tags: [{Key: project, Value: vega-v2}]
   StoreRole:
     Type: AWS::IAM::Role
     Properties:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Tags: [{Key: project, Value: vega-v2}]
       Policies:
         - PolicyName: Runtime
           PolicyDocument:
@@ -93,12 +96,15 @@ Resources:
         # database.yaml: AccountSG, egress 5432 to the database only, exported as vega-v2-account-sg.
         SecurityGroupIds: [!ImportValue vega-v2-account-sg]
         SubnetIds: [subnet-0233a9567335f56ce, subnet-04c9af303f55d9718, subnet-0e72516f361932c15]
+      LoggingConfig: {LogFormat: JSON, ApplicationLogLevel: INFO, SystemLogLevel: WARN}
+      Tags: [{Key: project, Value: vega-v2}]
   FrontRole:
     Type: AWS::IAM::Role
     Properties:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Tags: [{Key: project, Value: vega-v2}]
       Policies:
         - PolicyName: Runtime
           PolicyDocument:
@@ -138,6 +144,8 @@ Resources:
           VEGA_NEON_API_KEY: !Ref NeonApiKey
           VEGA_NEON_PROJECT_ID: !Ref NeonProjectId
           VEGA_NEON_BRANCH_ID: !Ref NeonBranchId
+      LoggingConfig: {LogFormat: JSON, ApplicationLogLevel: INFO, SystemLogLevel: WARN}
+      Tags: [{Key: project, Value: vega-v2}]
   # Public: the Neon session is the caller's proof. No CORS configuration here: the function
   # answers preflights and CORS itself, from SiteOrigins (FAILURE_MODES.md H9, H10).
   FrontUrl:

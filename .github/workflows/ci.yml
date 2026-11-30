@@ -177,6 +177,32 @@ jobs:
         working-directory: dashboard
         env:
           NEXT_PUBLIC_API_ORIGIN: https://dngp6kh9jx2bl.cloudfront.net
+      - name: Next.js bundle size budgets
+        run: |
+          python3 - <<'PY'
+          import gzip
+          from pathlib import Path
+          import sys
+
+          chunks = Path("dashboard/frontend/.next/static/chunks")
+          css = [len(gzip.compress(p.read_bytes())) for p in sorted(chunks.rglob("*.css"))]
+          js = [len(gzip.compress(p.read_bytes())) for p in sorted(chunks.rglob("*.js"))]
+          if not css or not js:
+              sys.exit("Next.js chunks missing under dashboard/frontend/.next/static/chunks")
+          metrics = [
+              ("total CSS gz", sum(css), 160 * 1024),
+              ("max single CSS gz", max(css), 32 * 1024),
+              ("max single JS chunk gz", max(js), 110 * 1024),
+              ("total JS gz", sum(js), 1280 * 1024),
+          ]
+          failed = []
+          for label, actual, limit in metrics:
+              print(f"{label}: {actual} bytes (budget {limit} bytes)")
+              if actual > limit:
+                  failed.append(f"{label}: {actual} > {limit}")
+          if failed:
+              sys.exit("Next.js bundle budget exceeded:\n" + "\n".join(failed))
+          PY
   infra:
     name: Infrastructure templates
     needs: changes

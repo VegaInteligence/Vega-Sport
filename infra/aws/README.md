@@ -76,7 +76,7 @@ A run is checked on what it deployed, not on its colour: its log ends with `done
 
 #### Spend alerts (`budget.yaml`, stack `vega-v2-budget`)
 
-The owner deploys it once with his own credentials (the workflow's roles have no billing permission, and `deploy.sh` never touches it): a monthly cost budget of $120 (the estimate below is $76–81) that mails at 50, 80 and 100 % of the actual spend and when the forecast passes 100 %, and Cost Anomaly Detection that mails once a day an anomaly of $10 or more. Budgets without actions and anomaly detection are free. The address is a parameter, never in the repository. The account allows one services anomaly monitor, and Cost Explorer may have created one already: list it first, and pass its ARN if there is one.
+The owner deploys it once with his own credentials (the workflow's roles have no billing permission, and `deploy.sh` never touches it): a monthly cost budget of $150 (the steady-state estimate below is $90–105, backfill off) that mails at 50, 80 and 100 % of the actual spend and when the forecast passes 100 %, and Cost Anomaly Detection that mails once a day an anomaly of $10 or more. Changing `MonthlyBudget` alone updates in place (only recipient changes require raising `Revision`). Budgets without actions and anomaly detection are free. The address is a parameter, never in the repository. The account allows one services anomaly monitor, and Cost Explorer may have created one already: list it first, and pass its ARN if there is one.
 
 ```sh
 aws ce get-anomaly-monitors --profile statarena --query "AnomalyMonitors[?MonitorDimension=='SERVICE'].MonitorArn" --output text
@@ -184,7 +184,7 @@ before using worker mode. Full mode accepts grants versions 2 and 3.
 
 The worker collects whatever fails around the collection: the planner, the calculator, the image copies and the daily pass log their error and the loop goes on (`planner error=…`, `calculator error=…`, `media error=…`, `daily step=<step> error=… retry_at=…`). A step of the daily pass that failed (`analyze`, `archives`, `due`, `sources`, `elo`, `season <id>`) is tried again an hour later, not at the next round. An error of ours shows as `WORKER_<CLASS>@<file>:<line>`, a database error as `DATABASE_<sqlstate>`.
 
-The deployed worker runs its side work in a child process (`--side-work process`): the daily pass (statistics of the partitioned tables, archive counts, sources, the Elo of every match, each due season's models) and the image copies. The collection never waits for it, and a child that ends, whatever ends it, is started again an hour later: `side process started pid=…`, `side process exit=<code> restart_in=3600` (a negative code is the signal that killed it; `-9` with the task at its memory limit is the kernel, which kills the child first: it logs `side work oom_victim=True` when it starts). The player ranking holds a season's appearances in memory: the worker task has 2 GB for it, the most a quarter vCPU takes. A season that does not fit shows as a child killed at each hourly attempt, with the collection untouched. Without the option (`--side-work inline`, the default: tests, the pilot, a local run) the side work runs in the loop, and no job is taken while a daily pass runs.
+The deployed worker runs its side work in a child process (`--side-work process`): the daily pass (statistics of the partitioned tables, archive counts, sources, the Elo of every match, each due season's models) and the image copies. The collection never waits for it, and a child that ends, whatever ends it, is started again an hour later: `side process started pid=…`, `side process exit=<code> restart_in=3600` (a negative code is the signal that killed it; `-9` with the task at its memory limit is the kernel, which kills the child first: it logs `side work oom_victim=True` when it starts). The player ranking holds a season's appearances in memory: the worker task has 4 GB / 0.5 vCPU for it (raised from 2 GB / 0.25 vCPU on 13 November 2026). A season that does not fit shows as a child killed at each hourly attempt, with the collection untouched. Without the option (`--side-work inline`, the default: tests, the pilot, a local run) the side work runs in the loop, and no job is taken while a daily pass runs.
 
 The backfill's planner keeps its lane short: each minute it adds at most 2,000 jobs (the most recent finished matches that lack a family), and none while the lane still holds 2,000 pending ones (`planner.plan_backfill`). The lane's size says nothing about what is left: `ops.collection_progress` does (expected, done, empty and failed per edition and family). Until 10 November 2026 the planner added 2,000 jobs a minute whatever the lane held: 949,000 jobs were queued, each claim sorted them all (0.4 s before every request) and each planning round read every match (up to 35 s a minute), so the task fetched about 1,200 jobs an hour instead of the 7,200 its pace allows. Migration 054 gives the claim an index in its own order (`fetch_jobs_claim`).
 
@@ -442,17 +442,22 @@ The base (`vega-football-db-postgres`) was filled from the sources themselves; t
 
 | Item | Approx. per month |
 |---|---|
-| RDS `db.t4g.medium` single-AZ | ~$47 |
-| gp3 20 GB, backups within the free allocation | ~$2.5 |
+| RDS `db.t4g.medium` single-AZ (`us-east-2a`, `subnet-0233a9567335f56ce`) | ~$47 |
+| gp3 120 GB (`MaxAllocatedStorage` 300 GB), automated backups (7 d) & Performance Insights (7 d free) | ~$14 |
 | Secrets Manager (managed master secret) | $0.40 |
 | Fargate ARM 0.5 vCPU / 4 GB, always on (the worker; 0.25 vCPU / 2 GB and ~$11 until 2026-11-13) | ~$22 |
 | Public IPv4 of the worker task | ~$3.6 |
-| ECR, CloudWatch Logs (30 days), Lambda, CloudFront, S3 image copies (a few GB) | usage-based, a few dollars |
+| AWS WAF (`vega-v2-waf` in `us-east-1`, Web ACL + rules) | ~$9.5 |
+| Route 53 external health check (`vega-v2-alerts-edge`) | ~$1.5–2.75 |
+| ECR (~150 MB arm64 image), CloudWatch Logs (JSON `SystemLogLevel: WARN`), Lambda, CloudFront, S3 | usage-based, ~$3–6 |
 | Live: DynamoDB on demand, AppSync Events, the live read function | nothing without a live provider; per match and viewer once one runs |
 | Live ingestor (Fargate ARM, like the worker) | ~$7 once started, 0 until a provider is chosen |
-| **Total** | **≈ $76–81** |
+| **Total (steady state, backfill off)** | **≈ $90–105** |
 
-The backfill task (1 vCPU / 2 GB) costs about $1 a day while it runs. No NAT gateway, load balancer, provisioned concurrency or reserved instance.
+Notes (GH #185–#189, #193):
+- The backfill service (`vega-v2-backfill`, 1 vCPU / 2 GB, ~$1/day + public IPv4 while running) stays at `BackfillDesiredCount=0` once history is collected; Fargate Spot supports ARM64 (since September 2024) for interruptible burst/backfill/scheduled tasks.
+- `db.t4g` instances run in Unlimited burst mode ($0.075/vCPU-h above baseline, watched by `vega-v2-db-cpu-credits` and `vega-v2-db-cpu-surplus`) and are **not eligible** for AWS Database Savings Plans: once launch sizing (`#186`, e.g. `db.t4g.medium`, `db.t4g.large`, or `db.m7g.large`) is settled, use a 1-year RDS Reserved Instance (`#189`, −30 to −40 %) for `t4g` or evaluate Compute Savings Plans for Fargate/Lambda.
+- No NAT gateway, load balancer, or provisioned concurrency. No orphaned `statarena-*` snapshots, ECR repos, or Lambda log groups remain.
 
 ## Rollback
 

@@ -183,6 +183,7 @@ Resources:
                 - !Ref 'AWS::NoValue'
           VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: vega-v2-all-per-ip}
       VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: vega-v2-api}
+      Tags: [{Key: project, Value: vega-v2}]
 Outputs:
   WebAclArn: {Value: !GetAtt WebAcl.Arn}
   Mode: {Value: !Ref Mode}

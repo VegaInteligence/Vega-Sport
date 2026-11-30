@@ -84,14 +84,15 @@ class EdgeLogsTemplateTest(unittest.TestCase):
         distribution = resource(self.api, "Distribution")
         behaviours = re.split(r"\n          - PathPattern: ", distribution.split("DefaultCacheBehavior:")[0])[1:]
         by_pattern = {b.split("\n", 1)[0]: b for b in behaviours}
-        # live/config: its own cache policy since GH145 (FAILURE_MODES_OPTIMISATIONS.md), the family function as live/*.
-        self.assertEqual(sorted(by_pattern), ["api/league-history", "api/ops/*", "data/*", "live/*", "live/config"])
-        for pattern in ("api/league-history", "api/ops/*", "live/*", "live/config"):
+        # live/config: its own cache policy since GH145; api/read/home-favourites: isolated Validators since GH #152.
+        self.assertEqual(sorted(by_pattern), ["api/league-history", "api/ops/*", "api/read/home-favourites", "data/*", "live/*", "live/config"])
+        for pattern in ("api/league-history", "api/ops/*", "api/read/home-favourites", "live/*", "live/config"):
             self.assertIn(association, by_pattern[pattern], pattern)
         self.assertNotIn("FunctionAssociations", by_pattern["data/*"])
         self.assertIn(association, distribution.split("DefaultCacheBehavior:")[1])
-        # Nothing else of the behaviours moved: their cache and origin request policies, as before.
-        self.assertIn("CachePolicyId: !Ref Cache\n          OriginRequestPolicyId: !Ref Validators", distribution)
+        # GH #152: Validators kept on private api/read/home-favourites, removed from public defaults so Miss populates cache.
+        self.assertIn("CachePolicyId: !Ref Cache\n            OriginRequestPolicyId: !Ref Validators", by_pattern["api/read/home-favourites"])
+        self.assertNotIn("OriginRequestPolicyId: !Ref Validators", distribution.split("DefaultCacheBehavior:")[1])
         self.assertIn("CachePolicyId: !Ref LeagueHistoryCache", by_pattern["api/league-history"])
         self.assertIn("CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6", by_pattern["data/*"])
 

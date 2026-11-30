@@ -1,0 +1,174 @@
+"""Vague 3 Infra, FinOps, Edge Cache, BDD Tuning & CI Budgets (FAILURE_MODES_OPTIMISATIONS.md VAGUE3-1..11)."""
+
+from pathlib import Path
+import re
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+AWS = ROOT / "infra/aws"
+CI = (ROOT / ".github/workflows/ci.yml").read_text()
+DEPLOY = (AWS / "deploy.sh").read_text()
+README = (AWS / "README.md").read_text()
+MIGRATE = (ROOT / "backend/vega/migrate.py").read_text()
+API_INDEX = (AWS / "api-index.mjs").read_text()
+
+
+def tpl(name):
+    return (AWS / name).read_text()
+
+
+def resource_block(text, name):
+    body = text.split("\nResources:\n", 1)[1].split("\nOutputs:\n", 1)[0]
+    lines = body.splitlines()
+    start = next((i for i, line in enumerate(lines) if line == f"  {name}:"), None)
+    assert start is not None, f"resource {name} not found"
+    out = []
+    for line in lines[start + 1 :]:
+        if re.match(r"^  [A-Za-z0-9]+:$", line):
+            break
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+
+class Vague3InfraOptimisationsTest(unittest.TestCase):
+    def test_VAGUE3_1_database_default_medium_and_launch_allowed_values(self):
+        db = tpl("database.yaml")
+        ic = re.search(r"\n  InstanceClass:\n((?:    .*\n)+)", db).group(1)
+        self.assertIn("Default: db.t4g.medium", ic)
+        for cls in ("db.t4g.medium", "db.t4g.large", "db.m7g.large", "db.r7g.large"):
+            self.assertIn(cls, ic, f"missing AllowedValues entry {cls}")
+        alloc = re.search(r"\n  AllocatedStorage:([^\n]+)", db).group(1)
+        max_alloc = re.search(r"\n  MaxAllocatedStorage:([^\n]+)", db).group(1)
+        self.assertGreaterEqual(int(re.search(r"MaxValue:\s*(\d+)", alloc).group(1)), 500)
+        self.assertGreaterEqual(int(re.search(r"MaxValue:\s*(\d+)", max_alloc).group(1)), 2000)
+
+    def test_VAGUE3_2_database_backup_and_maintenance_windows(self):
+        body = resource_block(tpl("database.yaml"), "Database")
+        self.assertIn("PreferredBackupWindow: '04:00-04:30'", body)
+        self.assertIn("PreferredMaintenanceWindow: 'tue:05:00-tue:05:30'", body)
+
+    def test_VAGUE3_3_database_ssd_params_and_migrate_login_work_mem(self):
+        params = resource_block(tpl("database.yaml"), "Parameters")
+        self.assertIn("random_page_cost: '1.1'", params)
+        self.assertIn("effective_io_concurrency: '200'", params)
+        from vega import migrate
+
+        self.assertEqual(
+            migrate.ROLE_WORK_MEM,
+            {"collect": "16MB", "calc": "32MB", "read": "8MB", "account": "8MB", "panna": "32MB"},
+        )
+        self.assertIn("ALTER ROLE {} SET work_mem = {}", MIGRATE)
+
+    def test_VAGUE3_4_rds_cpu_credit_and_surplus_alarms_and_dashboard(self):
+        alerts = tpl("alerts.yaml")
+        balance = resource_block(alerts, "DatabaseCpuCreditBalanceAlarm")
+        self.assertIn("AlarmName: vega-v2-db-cpu-credits", balance)
+        self.assertIn("MetricName: CPUCreditBalance", balance)
+        self.assertIn("Statistic: Minimum", balance)
+        self.assertIn("Threshold: 40", balance)
+        self.assertIn("ComparisonOperator: LessThanThreshold", balance)
+        self.assertIn("TreatMissingData: notBreaching", balance)
+        self.assertIn("AlarmActions: [!Ref Topic]", balance)
+        self.assertIn("OKActions: [!Ref Topic]", balance)
+
+        surplus = resource_block(alerts, "DatabaseCpuSurplusCreditsAlarm")
+        self.assertIn("AlarmName: vega-v2-db-cpu-surplus", surplus)
+        self.assertIn("MetricName: CPUSurplusCreditsCharged", surplus)
+        self.assertIn("Statistic: Sum", surplus)
+        self.assertIn("Threshold: 0", surplus)
+        self.assertIn("ComparisonOperator: GreaterThanThreshold", surplus)
+        self.assertIn("TreatMissingData: notBreaching", surplus)
+        self.assertIn("AlarmActions: [!Ref Topic]", surplus)
+        self.assertIn("OKActions: [!Ref Topic]", surplus)
+
+        dash = resource_block(alerts, "Dashboard")
+        self.assertIn("CPUCreditBalance", dash)
+        self.assertIn("DatabaseCpuCreditBalanceAlarm.Arn", dash)
+        self.assertIn("DatabaseCpuSurplusCreditsAlarm.Arn", dash)
+
+    def test_VAGUE3_5_validators_isolated_to_home_favourites_only(self):
+        api = tpl("api.yaml")
+        dist = resource_block(api, "Distribution")
+        default = dist.split("DefaultCacheBehavior:\n", 1)[1].split("CustomErrorResponses:\n", 1)[0]
+        self.assertNotIn("OriginRequestPolicyId: !Ref Validators", default)
+
+        behaviours = re.split(r"\n          - PathPattern: ", dist.split("DefaultCacheBehavior:\n", 1)[0])[1:]
+        by_pattern = {b.split("\n", 1)[0].strip(): b for b in behaviours}
+        self.assertIn("api/read/home-favourites", by_pattern)
+        fav = by_pattern["api/read/home-favourites"]
+        self.assertIn("CachePolicyId: !Ref Cache", fav)
+        self.assertIn("OriginRequestPolicyId: !Ref Validators", fav)
+        self.assertIn("ResponseHeadersPolicyId: !Ref ViewerHeaders", fav)
+        self.assertIn("EdgeFamily.FunctionMetadata.FunctionARN", fav)
+        self.assertNotIn("OriginRequestPolicyId: !Ref Validators", by_pattern["api/league-history"])
+
+    def test_VAGUE3_6_edge_family_canonicalizes_query_under_10kb(self):
+        api = tpl("api.yaml")
+        fn = resource_block(api, "EdgeFamily")
+        code = fn.split("FunctionCode: |\n", 1)[1]
+        raw = "\n".join(line[8:] for line in code.splitlines())
+        self.assertLess(len(raw.encode("utf-8")), 10240)
+        self.assertIn("querystring", raw)
+        self.assertIn(".sort()", raw)
+
+    def test_VAGUE3_7_lambda_json_logging_system_warn_gh204_compatible(self):
+        for fname, logical in (
+            ("api.yaml", "Backend"),
+            ("live.yaml", "Read"),
+            ("account.yaml", "Front"),
+            ("account.yaml", "Store"),
+        ):
+            body = resource_block(tpl(fname), logical)
+            self.assertIn("LoggingConfig:", body, f"{fname}:{logical}")
+            self.assertIn("LogFormat: JSON", body, f"{fname}:{logical}")
+            self.assertIn("ApplicationLogLevel: INFO", body, f"{fname}:{logical}")
+            self.assertIn("SystemLogLevel: WARN", body, f"{fname}:{logical}")
+        # GH204 safety: raw top-level JSON line written directly to stdout.
+        self.assertIn('process.stdout.write(line + "\\n")', API_INDEX)
+        # DatabaseRefusedFilter regex still matches JSON-wrapped console.error("read failed", "53300", "/api/read/home").
+        alerts = tpl("alerts.yaml")
+        flt = resource_block(alerts, "DatabaseRefusedFilter")
+        pat = re.search(r"FilterPattern: '%([^%]+)%'", flt).group(1).replace(r"\x20", " ").replace(r"\x22", '"')
+        json_line = '{"timestamp":"2026-11-30T08:00:00.000Z","level":"ERROR","message":"read failed 53300 /api/read/home"}'
+        self.assertRegex(json_line, pat)
+
+    def test_VAGUE3_8_cost_allocation_tags_and_untag_hygiene(self):
+        tag_targets = (
+            ("api.yaml", ("Logs", "RuntimeRole", "Backend", "Distribution")),
+            ("waf.yaml", ("WebAcl",)),
+            ("live.yaml", ("ReadLogs", "ReadRole", "Read", "IngestorLogs", "IngestorExecutionRole", "IngestorRole", "IngestorTask", "SchedulerRole")),
+            ("worker.yaml", ("Logs", "ExecutionRole", "TaskRole", "WorkerTask", "BackfillTask", "MigrationTask", "PannaSyncTask")),
+            ("account.yaml", ("FrontLogs", "StoreLogs", "StoreRole", "Store", "FrontRole", "Front")),
+        )
+        for fname, names in tag_targets:
+            text = tpl(fname)
+            for name in names:
+                body = resource_block(text, name)
+                self.assertIn("Key: project", body, f"{fname}:{name} missing project tag")
+                self.assertIn("Value: vega-v2", body, f"{fname}:{name} missing vega-v2 tag")
+        roles = tpl("deploy-roles.yaml")
+        self.assertIn("'iam:UntagRole'", roles)
+        self.assertIn("'ecs:UntagResource'", roles)
+
+    def test_VAGUE3_9_deploy_live_reuses_api_key_expiry_and_idle_image(self):
+        self.assertIn("Parameters[?ParameterKey=='ApiKeyExpires'].ParameterValue", DEPLOY)
+        self.assertIn("Parameters[?ParameterKey=='ImageTag'].ParameterValue", DEPLOY)
+        self.assertIn("300 * 86400", DEPLOY)
+
+    def test_VAGUE3_10_cost_docs_and_budget_default_updated(self):
+        budget = tpl("budget.yaml")
+        mb = re.search(r"\n  MonthlyBudget:\n((?:    .*\n)+)", budget).group(1)
+        self.assertIn("Default: 150", mb)
+        self.assertNotIn("≈ $76–81", README)
+        self.assertNotIn("the worker task has 2 GB for it", README)
+        self.assertIn("4 GB", README)
+        self.assertIn("Fargate Spot", README)
+        self.assertIn("Database Savings Plans", README)
+
+    def test_VAGUE3_11_ci_enforces_nextjs_bundle_budgets(self):
+        self.assertIn("Next.js bundle size budgets", CI)
+        self.assertIn(".next/static/chunks", CI)
+
+
+if __name__ == "__main__":
+    unittest.main()
