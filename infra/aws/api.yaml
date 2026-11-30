@@ -40,12 +40,14 @@ Resources:
     Properties:
       LogGroupName: /aws/lambda/vega-v2-api
       RetentionInDays: 14
+      Tags: [{Key: project, Value: vega-v2}]
   RuntimeRole:
     Type: AWS::IAM::Role
     Properties:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Tags: [{Key: project, Value: vega-v2}]
       Policies:
         - PolicyName: Runtime
           PolicyDocument:
@@ -88,6 +90,9 @@ Resources:
       VpcConfig:
         SecurityGroupIds: [!ImportValue vega-v2-api-sg]
         SubnetIds: [subnet-0233a9567335f56ce, subnet-04c9af303f55d9718, subnet-0e72516f361932c15]
+      # GH #192: JSON logs with SystemLogLevel WARN drop START/END/REPORT noise while keeping raw stdout JSON (GH204).
+      LoggingConfig: {LogFormat: JSON, ApplicationLogLevel: INFO, SystemLogLevel: WARN}
+      Tags: [{Key: project, Value: vega-v2}]
   Origin:
     Type: AWS::Lambda::Url
     Properties: {AuthType: AWS_IAM, TargetFunctionArn: !GetAtt Backend.Arn, InvokeMode: BUFFERED}
@@ -279,13 +284,37 @@ Resources:
           const name = named.join('.');
           return FAMILIES[name] === true ? name : 'other';
         }
+        const DROP_PARAM = /^(?:utm_|fbclid$|gclid$|mc_cid$|mc_eid$|_ga$|_gl$)/i;
+        function canonicalizeQuery(req) {
+          const qs = req.querystring;
+          if (!qs || req.uri.indexOf('/api/') !== 0 || req.uri.indexOf('/api/ops/') === 0) return;
+          const keys = Object.keys(qs);
+          if (keys.length === 0) return;
+          const kept = [];
+          for (let i = 0; i < keys.length; i++) {
+            if (!DROP_PARAM.test(keys[i])) kept.push(keys[i]);
+          }
+          kept.sort();
+          let changed = kept.length !== keys.length;
+          if (!changed) {
+            for (let i = 0; i < kept.length; i++) {
+              if (kept[i] !== keys[i]) { changed = true; break; }
+            }
+          }
+          if (!changed) return;
+          const next = {};
+          for (let i = 0; i < kept.length; i++) next[kept[i]] = qs[kept[i]];
+          req.querystring = next;
+        }
         function handler(event) {
           cf.logCustomData(family(event.request.uri));
+          canonicalizeQuery(event.request);
           return event.request;
         }
   Distribution:
     Type: AWS::CloudFront::Distribution
     Properties:
+      Tags: [{Key: project, Value: vega-v2}]
       DistributionConfig:
         Comment: Vega read API (Lambda origin) and image copies
         Enabled: true
@@ -362,7 +391,17 @@ Resources:
             Compress: true
             CachePolicyId: !Ref LeagueHistoryCache
             FunctionAssociations: [{EventType: viewer-request, FunctionARN: !GetAtt EdgeFamily.FunctionMetadata.FunctionARN}]
+            ResponseHeadersPolicyId: !Ref ViewerHeaders
+          # Personal home read (private, never shared in edge cache, GH #152) keeps Validators for 304 revalidation.
+          - PathPattern: api/read/home-favourites
+            TargetOriginId: api
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: !Ref Cache
             OriginRequestPolicyId: !Ref Validators
+            FunctionAssociations: [{EventType: viewer-request, FunctionARN: !GetAtt EdgeFamily.FunctionMetadata.FunctionARN}]
             ResponseHeadersPolicyId: !Ref ViewerHeaders
         DefaultCacheBehavior:
           TargetOriginId: api
@@ -371,7 +410,6 @@ Resources:
           CachedMethods: [GET, HEAD]
           Compress: true
           CachePolicyId: !Ref Cache
-          OriginRequestPolicyId: !Ref Validators
           ResponseHeadersPolicyId: !Ref ViewerHeaders
           FunctionAssociations: [{EventType: viewer-request, FunctionARN: !GetAtt EdgeFamily.FunctionMetadata.FunctionARN}]
         CustomErrorResponses:

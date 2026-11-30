@@ -62,8 +62,8 @@ Resources:
               - Sid: Ecs
                 Effect: Allow
                 Action: ['ecs:CreateCluster', 'ecs:DeleteCluster', 'ecs:DescribeClusters', 'ecs:UpdateClusterSettings', 'ecs:TagResource',
-                         'ecs:RegisterTaskDefinition', 'ecs:DeregisterTaskDefinition', 'ecs:DescribeTaskDefinition', 'ecs:CreateService',
-                         'ecs:UpdateService', 'ecs:DeleteService', 'ecs:DescribeServices', 'ecs:ListTagsForResource']
+                         'ecs:UntagResource', 'ecs:RegisterTaskDefinition', 'ecs:DeregisterTaskDefinition', 'ecs:DescribeTaskDefinition',
+                         'ecs:CreateService', 'ecs:UpdateService', 'ecs:DeleteService', 'ecs:DescribeServices', 'ecs:ListTagsForResource']
                 Resource: '*'
               - Sid: Logs
                 Effect: Allow
@@ -86,8 +86,8 @@ Resources:
               - Sid: Roles
                 Effect: Allow
                 Action: ['iam:CreateRole', 'iam:DeleteRole', 'iam:GetRole', 'iam:PassRole', 'iam:PutRolePolicy', 'iam:DeleteRolePolicy',
-                         'iam:GetRolePolicy', 'iam:AttachRolePolicy', 'iam:DetachRolePolicy', 'iam:TagRole', 'iam:UpdateAssumeRolePolicy',
-                         'iam:ListRolePolicies', 'iam:ListAttachedRolePolicies']
+                         'iam:GetRolePolicy', 'iam:AttachRolePolicy', 'iam:DetachRolePolicy', 'iam:TagRole', 'iam:UntagRole',
+                         'iam:UpdateAssumeRolePolicy', 'iam:ListRolePolicies', 'iam:ListAttachedRolePolicies']
                 Resource:
                   - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-worker-*'
                   - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/vega-v2-api-*'

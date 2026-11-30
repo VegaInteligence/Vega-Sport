@@ -144,11 +144,14 @@ class OriginDecidesTest(unittest.TestCase):
                 ("live/*", "!Ref LiveCache", "live"),
                 ("api/ops/*", CACHING_DISABLED, "api"),
                 ("api/league-history", "!Ref LeagueHistoryCache", "api"),
+                ("api/read/home-favourites", "!Ref Cache", "api"),
             ],
         )
         self.assertEqual((default["CachePolicyId"], default["TargetOriginId"]), ("!Ref Cache", "api"))
-        self.assertEqual(default["OriginRequestPolicyId"], "!Ref Validators")
-        self.assertEqual(TEMPLATE.count("CachePolicyId: !Ref Cache\n"), 1, "the default behaviour alone uses the default policy")
+        self.assertNotIn("OriginRequestPolicyId", default, "GH #152: public routes omit Validators so Miss populates edge cache")
+        fav = listed[[b["PathPattern"] for b in listed].index("api/read/home-favourites")]
+        self.assertEqual(fav["OriginRequestPolicyId"], "!Ref Validators")
+        self.assertEqual(TEMPLATE.count("CachePolicyId: !Ref Cache\n"), 2, "default + private home-favourites use Cache")
         self.assertEqual(TEMPLATE.count("CachePolicyId: !Ref LiveCache\n"), 1, "live/* alone uses the live policy")
         ops = listed[[b["PathPattern"] for b in listed].index("api/ops/*")]
         self.assertEqual(ops["OriginRequestPolicyId"], "!Ref OpsHeaders")

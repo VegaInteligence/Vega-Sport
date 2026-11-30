@@ -198,6 +198,36 @@ class RolesTest(unittest.TestCase):
         self.assertEqual(rows, [("vega_v2_collect", True, migrate.CONNECTION_LIMITS["collect"], "vega_collect"), ("vega_v2_read", True, migrate.CONNECTION_LIMITS["read"], "vega_read")])
         self.assertEqual(self.db.execute("SELECT count(*) FROM ops.schema_migrations").fetchone()[0], len(list((ROOT / "sql").glob("*.sql"))) - 2)
 
+    def test_migration_task_sets_login_work_mem(self):
+        from urllib.parse import urlsplit, urlunsplit
+        from vega import migrate
+
+        had_calc = bool(self.db.execute("SELECT 1 FROM pg_roles WHERE rolname = 'vega_v2_calc'").fetchone())
+        env = {
+            "V2_MIGRATION_DATABASE_URL": DSN,
+            "V2_COLLECT_PASSWORD": "pw-collect-1",
+            "V2_CALC_PASSWORD": "pw-calc-1",
+            "V2_READ_PASSWORD": "pw-read-1",
+        }
+        try:
+            self.assertEqual(migrate.main(env), 0)
+            configs = dict(
+                self.db.execute(
+                    """SELECT rolname, rolconfig FROM pg_roles
+                       WHERE rolname IN ('vega_v2_collect', 'vega_v2_calc', 'vega_v2_read') ORDER BY 1"""
+                ).fetchall()
+            )
+            self.assertIn("work_mem=16MB", configs["vega_v2_collect"] or [])
+            self.assertIn("work_mem=32MB", configs["vega_v2_calc"] or [])
+            self.assertIn("work_mem=8MB", configs["vega_v2_read"] or [])
+            target = urlsplit(DSN)
+            read_dsn = urlunsplit(target._replace(netloc=f"vega_v2_read:pw-read-1@{target.hostname}:{target.port}"))
+            with psycopg.connect(read_dsn, autocommit=True) as read_conn:
+                self.assertEqual(read_conn.execute("SHOW work_mem").fetchone()[0], "8MB")
+        finally:
+            if not had_calc:
+                self.db.execute("DROP ROLE IF EXISTS vega_v2_calc")
+
     def test_owner_url_from_the_rds_secret(self):
         from vega.migrate import owner_url
 

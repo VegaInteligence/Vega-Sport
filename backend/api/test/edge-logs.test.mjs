@@ -161,6 +161,26 @@ test("GH149-c: the request goes on as it came", () => {
   }
 });
 
+test("GH148: EdgeFamily canonicalizes query parameter order and strips tracking params on public /api/ routes", () => {
+  const unsorted = event("/api/read/home", {
+    query: { v: "abc", utm_source: "twitter", season: "2026/2027", fbclid: "fb1", leagues: "all", gclid: "g1", _ga: "ga1", _gl: "gl1", mc_cid: "c1", mc_eid: "e1" },
+  });
+  unsorted.request.querystring.tag = { value: "a", multiValue: [{ value: "a" }, { value: "b" }] };
+  const { result, logged } = family(unsorted);
+  assert.equal(logged, "read.home");
+  assert.deepEqual(Object.keys(result.querystring), ["leagues", "season", "tag", "v"]);
+  assert.equal(result.querystring.season.value, "2026/2027");
+  assert.equal(result.querystring.leagues.value, "all");
+  assert.deepEqual(result.querystring.tag.multiValue, [{ value: "a" }, { value: "b" }]);
+
+  // /api/ops/* must not have its query modified.
+  const ops = event("/api/ops/status", { query: { z: "1", a: "2", utm_source: "keep" } });
+  const opsCopy = structuredClone(ops.request.querystring);
+  family(ops);
+  assert.deepEqual(Object.keys(ops.request.querystring), Object.keys(opsCopy));
+  assert.deepEqual(ops.request.querystring, opsCopy);
+});
+
 // What the delivery writes for one request (edge-logs.yaml's fields, JSON; values as strings, as CloudFront writes them).
 const AT = Date.parse("2026-11-26T00:10:00Z");
 const record = (logged, behaviour, result, { status = 200, method = "GET", bytes = 1000, taken = 0.02, at = AT } = {}) => ({

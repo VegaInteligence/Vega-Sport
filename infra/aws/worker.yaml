@@ -82,13 +82,14 @@ Resources:
       Tags: [{Key: project, Value: vega-v2}]
   Logs:
     Type: AWS::Logs::LogGroup
-    Properties: {LogGroupName: /ecs/vega-v2-worker, RetentionInDays: 30}
+    Properties: {LogGroupName: /ecs/vega-v2-worker, RetentionInDays: 30, Tags: [{Key: project, Value: vega-v2}]}
   ExecutionRole:
     Type: AWS::IAM::Role
     Properties:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Tags: [{Key: project, Value: vega-v2}]
       ManagedPolicyArns: ['arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy']
       Policies:
         - PolicyName: Secrets
@@ -138,6 +139,7 @@ Resources:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Tags: [{Key: project, Value: vega-v2}]
       Policies:
         - PolicyName: MediaCopies
           PolicyDocument:
@@ -187,6 +189,7 @@ Resources:
           LogConfiguration:
             LogDriver: awslogs
             Options: {awslogs-group: !Ref Logs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: worker}
+      Tags: [{Key: project, Value: vega-v2}]
   BackfillTask:
     Type: AWS::ECS::TaskDefinition
     Properties:
@@ -220,6 +223,7 @@ Resources:
           LogConfiguration:
             LogDriver: awslogs
             Options: {awslogs-group: !Ref Logs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: backfill}
+      Tags: [{Key: project, Value: vega-v2}]
   MigrationTask:
     Type: AWS::ECS::TaskDefinition
     Properties:
@@ -261,6 +265,7 @@ Resources:
           LogConfiguration:
             LogDriver: awslogs
             Options: {awslogs-group: !Ref Logs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: migrate}
+      Tags: [{Key: project, Value: vega-v2}]
   # One-off historical archive import (vega/archives.py): reads main's pinned archive
   # sources, read only, and writes the archive seasons as the collect role.
   ArchiveRole:
@@ -381,6 +386,7 @@ Resources:
           LogConfiguration:
             LogDriver: awslogs
             Options: {awslogs-group: !Ref Logs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: panna-sync}
+      Tags: [{Key: project, Value: vega-v2}]
   PannaScheduleRole:
     Type: AWS::IAM::Role
     Properties:

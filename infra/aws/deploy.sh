@@ -1031,10 +1031,26 @@ hold_state
 live_zip=$(python3 infra/aws/package_api.py "${RUNNER_TEMP:-$(mktemp -d)}/live-package" live | tail -1)
 live_key="releases/v2-live/$(basename "$live_zip")"
 aws s3 cp "$live_zip" "s3://$RELEASES/$live_key" >/dev/null
-# The browser key is renewed for 360 days on every deploy (AppSync allows 365 at most).
-expires=$(( ( $(date +%s) / 3600 ) * 3600 + 360 * 86400 ))
+# GH #198: reuse ApiKeyExpires while >= 300 days remain (AppSync allows 365 at most) and keep the existing
+# ImageTag while LIVE_PROVIDER is empty so an unchanged live stack resolves to an empty changeset.
+now_epoch=$(date +%s)
+live_expires=$(aws cloudformation describe-stacks --stack-name vega-v2-live \
+  --query "Stacks[0].Parameters[?ParameterKey=='ApiKeyExpires'].ParameterValue" --output text 2>/dev/null || true)
+if [[ "$live_expires" =~ ^[0-9]+$ ]] && [ "$live_expires" -ge $(( now_epoch + 300 * 86400 )) ]; then
+  expires=$live_expires
+else
+  expires=$(( ( now_epoch / 3600 ) * 3600 + 360 * 86400 ))
+fi
+live_image=$IMAGE
+if [ -z "${LIVE_PROVIDER:-}" ]; then
+  existing_live_image=$(aws cloudformation describe-stacks --stack-name vega-v2-live \
+    --query "Stacks[0].Parameters[?ParameterKey=='ImageTag'].ParameterValue" --output text 2>/dev/null || true)
+  if [ -n "$existing_live_image" ] && [ "$existing_live_image" != None ]; then
+    live_image=$existing_live_image
+  fi
+fi
 stack vega-v2-live live.yaml --capabilities CAPABILITY_IAM \
-  --parameter-overrides ImageTag="$IMAGE" ReleaseKey="$live_key" ApiKeyExpires="$expires" LiveProvider="${LIVE_PROVIDER:-}"
+  --parameter-overrides ImageTag="$live_image" ReleaseKey="$live_key" ApiKeyExpires="$expires" LiveProvider="${LIVE_PROVIDER:-}"
 fi
 if [ "$COMPONENTS" = all ] || [ "$COMPONENTS" = api ]; then
 echo "== 7. Read API package"
