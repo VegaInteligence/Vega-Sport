@@ -28,6 +28,7 @@ test("R6 the Ballon d'Or marks the favourite players' places", async () => {
       "../hooks/useFavourites.js": favouritesHook([], players),
       "../services/format.js": { number: String },
       "../services/ballon-dor.js": { useBallonDorRanking: () => ranking, useBreakouts: () => [] },
+      "../services/power-ranking.js": { ROLE_LABEL: {} },
     });
     const html = renderToStaticMarkup(h(mod.default));
     return [...html.matchAll(/<li[^>]*data-followed="true"[^>]*aria-label="Rang (\d+)/g)].map((m) => Number(m[1]));

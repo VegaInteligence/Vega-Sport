@@ -5,6 +5,8 @@ import path from "node:path";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { defaultI18nStub } from "./support/render-component.mjs";
+import * as i18nEngine from "../dashboard/frontend/src/i18n/engine.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const requireLocal = createRequire(path.join(root, "dashboard/package.json"));
@@ -96,6 +98,8 @@ test("calendar and home preview render each Premier League with its own logo and
     // Favourites (#69, effect 3): none here.
     "../hooks/useFavourites.js": { __esModule: true, default: () => ({ clubs: new Set(), players: new Set(), order: { clubs: [], players: [] } }) },
     "../services/preference-effects.js": await import("../dashboard/frontend/src/services/preference-effects.js"),
+    "../i18n/I18nProvider.jsx": defaultI18nStub,
+    "../i18n/engine.js": i18nEngine,
   };
   const filename = path.join(
     root,

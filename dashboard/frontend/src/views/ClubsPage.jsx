@@ -42,6 +42,8 @@ import {
   competitionCountry,
   orderedCompetitions,
 } from "../services/competition-selector.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { pluralKey } from "../i18n/engine.js";
 const EMPTY_FIXTURES = [];
 // A viewport resize must not discard a server page and fetch it again at a
 // different size. Twenty-four cards fit both three- and four-column grids.
@@ -98,13 +100,14 @@ function useDirectoryCapacity(gridRef, anchorRef, active, scope) {
 }
 
 function ClubsViewSwitch({ saved = false, savedFirst = false, href }) {
+  const { t } = useI18n();
   const tabs = [
-    ["explore", "Explorer", !saved],
-    ["saved", "Mes clubs", saved],
+    ["explore", t("clubs.explore"), !saved],
+    ["saved", t("clubs.myClubs"), saved],
   ];
   if (savedFirst) tabs.reverse();
   return (
-    <nav className="matches-view-switch" aria-label="Vue des clubs">
+    <nav className="matches-view-switch" aria-label={t("clubs.viewAria")}>
       {tabs.map(([view, label, current]) => (
         <Link
           key={view}
@@ -120,6 +123,7 @@ function ClubsViewSwitch({ saved = false, savedFirst = false, href }) {
 
 export default function ClubsPage() {
   const f = useFootball(),
+    { t } = useI18n(),
     [query, setQuery] = useState(""),
     [country, setCountry] = useState("all"),
     [competitionId, setCompetitionId] = useState("all"),
@@ -374,7 +378,7 @@ export default function ClubsPage() {
   return (
     <Layout
       path="/clubs/"
-      title="Clubs"
+      title={t("nav.clubs")}
       hideHeading={Boolean(selected)}
       className={selected ? "team-page club-page" : ""}
       loader={id ? <ClubSkeleton /> : undefined}
@@ -383,7 +387,7 @@ export default function ClubsPage() {
         <>
           <FootballContext.Provider value={profileContext}>
             <Suspense
-              fallback={<ClubSkeleton label="Chargement du profil du club…" />}
+              fallback={<ClubSkeleton label={t("clubs.loadingProfile")} />}
             >
               <ClubScoutProfile
                 key={selected.id}
@@ -396,7 +400,7 @@ export default function ClubsPage() {
         </>
       ) : fromStandings ? (
         loadFixtures && additional.loading ? (
-          <Skeleton data-page-loading="" label="Chargement de l’équipe…" />
+          <Skeleton data-page-loading="" label={t("clubs.loadingTeam")} />
         ) : (
           <StandingsClubProfile
             leagueId={clubLeague}
@@ -419,36 +423,36 @@ export default function ClubsPage() {
             <div className="filter-input-wrap club-directory-search">
               <Icon name="search" />
               <input
-                placeholder="Rechercher un club…"
+                placeholder={t("clubs.searchPlaceholder")}
                 type="search"
-                aria-label="Rechercher un club"
+                aria-label={t("clubs.searchAria")}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
             </div>
             <div className="filter-rail">
               <label className="club-directory-select">
-                <span>Pays</span>
+                <span>{t("ranking.country")}</span>
                 <select
-                  aria-label="Pays des clubs"
+                  aria-label={t("clubs.countryAria")}
                   value={activeCountry}
                   onChange={(e) => {
                     setCountry(e.target.value);
                     setCompetitionId("all");
                   }}
                 >
-                  <option value="all">Tous les pays</option>
+                  <option value="all">{t("clubs.allCountries")}</option>
                   {countries.map((value) => (
                     <option key={value} value={value}>
                       {value === "unknown"
-                        ? "Pays non renseigné"
+                        ? t("clubs.unknownCountry")
                         : countryLabel(value)}
                     </option>
                   ))}
                 </select>
               </label>
               <CompetitionPicker
-                label="Compétition des clubs"
+                label={t("clubs.competitionAria")}
                 competitions={competitions}
                 value={activeCompetitionId}
                 onChange={setCompetitionId}
@@ -472,13 +476,11 @@ export default function ClubsPage() {
             aria-live="polite"
           >
             <span>
-              {remoteDirectory && search !== remoteQuery ? (
-                "Recherche…"
-              ) : (
-                <>
-                  {number(visibleTotal)} club{visibleTotal === 1 ? "" : "s"}
-                </>
-              )}
+              {remoteDirectory && search !== remoteQuery
+                ? t("ui.searching")
+                : t(pluralKey("clubs.clubCount", visibleTotal), {
+                    count: number(visibleTotal),
+                  })}
             </span>
             {(query ||
               activeCountry !== "all" ||
@@ -491,28 +493,28 @@ export default function ClubsPage() {
                   setCompetitionId("all");
                 }}
               >
-                <Icon name="reset" /> Réinitialiser
+                <Icon name="reset" /> {t("ui.reset")}
               </button>
             )}
           </div>
           {remoteDirectory && directory.loading && (
-            <Skeleton data-page-loading="" label="Chargement des clubs…" kind="table" lines={8} />
+            <Skeleton data-page-loading="" label={t("clubs.loadingClubs")} kind="table" lines={8} />
           )}
           {remoteDirectory && directory.error && (
             <p role="alert">
               {directory.error}{" "}
-              <button onClick={directory.retry}>Réessayer</button>
+              <button onClick={directory.retry}>{t("errors.retry")}</button>
             </p>
           )}
           {remoteDirectory && directory.refreshing && (
             <p role="status" className="notice">
-              Actualisation des clubs…
+              {t("clubs.refreshingClubs")}
             </p>
           )}
           {remoteDirectory && directory.refreshError && (
             <p role="status" className="notice notice-warning">
-              La dernière publication reste affichée.{" "}
-              <button onClick={directory.retry}>Réessayer</button>
+              {t("ui.lastPublicationShown")}{" "}
+              <button onClick={directory.retry}>{t("errors.retry")}</button>
             </p>
           )}
           <div
@@ -520,47 +522,49 @@ export default function ClubsPage() {
             ref={gridRef}
             style={{ minHeight: pages > 1 ? layout.height : undefined }}
           >
-            {shown.map((c) => (
-              <Link
-                className="competition-card"
-                key={c.id}
-                href={f.href("/clubs/", { id: c.id })}
-              >
-                <div className="competition-card-header">
-                  <Media name={c.name} url={c.imageUrl} />
-                  <div>
-                    <h2>{c.name}</h2>
-                    <p>
-                      {c.country === "unknown"
-                        ? activeCompetition?.name || c.league
-                        : countryLabel(c.country) +
-                          " · " +
-                          (activeCompetition?.name || c.league)}
-                    </p>
+            {shown.map((c) => {
+              const count = activeCompetition
+                ? c.competitionCounts[activeCompetitionId]
+                : c.count;
+              return (
+                <Link
+                  className="competition-card"
+                  key={c.id}
+                  href={f.href("/clubs/", { id: c.id })}
+                >
+                  <div className="competition-card-header">
+                    <Media name={c.name} url={c.imageUrl} />
+                    <div>
+                      <h2>{c.name}</h2>
+                      <p>
+                        {c.country === "unknown"
+                          ? activeCompetition?.name || c.league
+                          : countryLabel(c.country) +
+                            " · " +
+                            (activeCompetition?.name || c.league)}
+                      </p>
+                    </div>
                   </div>
-                </div>
-                <div className="directory-card-footer">
-                  <span>
-                    {number(
-                      activeCompetition
-                        ? c.competitionCounts[activeCompetitionId]
-                        : c.count,
-                    )}{" "}
-                    matchs
-                  </span>
-                  <Icon name="arrow" />
-                </div>
-              </Link>
-            ))}
+                  <div className="directory-card-footer">
+                    <span>
+                      {t(pluralKey("common.match", count), {
+                        count: number(count),
+                      })}
+                    </span>
+                    <Icon name="arrow" />
+                  </div>
+                </Link>
+              );
+            })}
           </div>
           {!visible.length &&
             !(remoteDirectory && (directory.loading || directory.error)) && (
-              <Empty>Aucun club pour ces filtres.</Empty>
+              <Empty>{t("clubs.emptyFiltered")}</Empty>
             )}
           <Pager
             page={current}
             total={pages}
-            label="Pagination des clubs"
+            label={t("clubs.paginationAria")}
             onChange={(page) =>
               setPaging({
                 key: remoteDirectory ? remoteKey : pageKey,

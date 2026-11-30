@@ -25,6 +25,7 @@ const WorldCupArchiveMatch = lazy(
 );
 import CalendarPage from "../components/CalendarPage.jsx";
 import CalendarSkeleton from "../components/CalendarSkeleton.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 function RemoteDetail({ id }) {
   const f = useFootball(),
     resource = useResource(
@@ -46,6 +47,7 @@ function RemoteDetail({ id }) {
 }
 export default function MatchesPage() {
   const f = useFootball(),
+    { t } = useI18n(),
     [page, setPage] = useState(1),
     search = useSearchParams(),
     // An archived World Cup match (its key in the Fjelstul World Cup Database): its own page.
@@ -75,14 +77,14 @@ export default function MatchesPage() {
   });
   if (calendar)
     return (
-      <Layout path="/matchs/" title="Calendrier" hideHeading className="calendar-page" loader={<CalendarSkeleton />}>
+      <Layout path="/matchs/" title={t("nav.calendar")} hideHeading className="calendar-page" loader={<CalendarSkeleton />}>
         <CalendarPage saved={saved} />
       </Layout>
     );
   return (
     <Layout
       path={archived ? "/competitions/" : "/matchs/"}
-      title="Calendrier"
+      title={t("nav.calendar")}
       filters={!id && !saved}
       filterKind={upcoming ? "fixtures" : "performances"}
       hideHeading={!!id}
@@ -90,12 +92,12 @@ export default function MatchesPage() {
       loader={id && !archived ? <MatchSkeleton /> : undefined}
       subnav={
         !id && (
-          <nav className="matches-view-switch" aria-label="Vue des matchs">
+          <nav className="matches-view-switch" aria-label={t("calendar.matchesViewAria")}>
             {[
-              ...(hasSaved ? [["saved", "Mes matchs"]] : []),
-              ["upcoming", "À venir"],
-              ["results", "Résultats"],
-              ...(hasSaved ? [] : [["saved", "Mes matchs"]]),
+              ...(hasSaved ? [["saved", t("calendar.myMatches")]] : []),
+              ["upcoming", t("calendar.upcoming")],
+              ["results", t("calendar.results")],
+              ...(hasSaved ? [] : [["saved", t("calendar.myMatches")]]),
             ].map(([tab, label]) => (
               <Link
                 key={tab}
@@ -144,12 +146,12 @@ export default function MatchesPage() {
           <UpcomingMatches />
         </Suspense>
       ) : (
-        <Card title="Résultats">
+        <Card title={t("calendar.results")}>
           {results.slice((current - 1) * 30, current * 30).map((m) => (
             <MatchLink key={m.id} match={m} week={search.get("week")} />
           ))}
           {!f.matches.length && (
-            <Empty>Aucun match pour cette recherche.</Empty>
+            <Empty>{t("calendar.noSearchMatches")}</Empty>
           )}
           <Pager page={current} total={pages} onChange={setPage} />
         </Card>

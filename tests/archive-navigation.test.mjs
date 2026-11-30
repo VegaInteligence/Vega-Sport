@@ -9,6 +9,7 @@ import * as catalog from "../dashboard/frontend/src/services/catalog-client.js";
 import * as archive from "../dashboard/frontend/src/services/archive.js";
 import * as format from "../dashboard/frontend/src/services/format.js";
 import * as selector from "../dashboard/frontend/src/services/competition-selector.js";
+import { defaultI18nStub } from "./support/render-component.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url)),
   requireLocal = createRequire(path.join(root, "dashboard/package.json")),
@@ -338,6 +339,7 @@ async function archiveFixture({
     },
     // § 82: the search pill's magnifier.
     "./Icon.jsx": { __esModule: true, default: ({ name }) => e("svg", { "data-icon": name }) },
+    "../i18n/I18nProvider.jsx": defaultI18nStub,
   };
   const filename = path.join(
       root,

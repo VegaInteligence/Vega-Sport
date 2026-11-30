@@ -30,6 +30,13 @@ import { mergeFirstSignIn, mergeThreeWay } from "../dashboard/frontend/src/servi
 import { EMPTY_RESEARCH } from "../dashboard/frontend/src/services/research-storage.js";
 import { canonicalPositionCode } from "../dashboard/frontend/src/services/advanced-filters.js";
 import { weekPeriodLabel } from "../dashboard/frontend/src/services/home-insights.js";
+import {
+  dayTitle,
+  dayInSentence,
+  shortWeekday,
+  weekTitle,
+} from "../dashboard/frontend/src/services/calendar-week.js";
+import { entityMetadata } from "../dashboard/frontend/src/server/seo.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -215,5 +222,41 @@ test("I18N-7: formatOrdinal handles all 8 languages and Satori OG/report routes 
     const src = readFileSync(path.join(ROOT, rel), "utf8");
     assert.match(src, /inter-cyrillic-400-normal/, `${rel} must load Cyrillic 400 WOFF`);
     assert.match(src, /inter-cyrillic-700-normal/, `${rel} must load Cyrillic 700 WOFF`);
+  }
+});
+
+test("I18N-8: directory metadata and calendar-week date formatters localize across all 8 languages without ICU thin-space drift", () => {
+  assert.equal(entityMetadata("player", null, null).title, "Joueurs");
+  assert.equal(entityMetadata("player", null, null, "en").title, "Players");
+  assert.equal(entityMetadata("player", null, null, "ru").title, "Игроки");
+  assert.equal(entityMetadata("club", null, null, "de").title, "Klubs");
+  assert.equal(entityMetadata("match", null, null, "ru").title, "Календарь");
+
+  for (const lang of SUPPORTED_LANGUAGES) {
+    const samples = [
+      dayTitle("2026-11-27", "2026-11-26", lang),
+      dayTitle("2026-11-26", "2026-11-26", lang),
+      dayInSentence("2026-12-02", lang),
+      shortWeekday("2026-11-27", lang),
+      weekTitle({ start: "2026-11-23", end: "2026-11-29" }, lang),
+    ];
+    for (const s of samples) {
+      assert.ok(s.length > 0, `calendar-week (${lang}) produced empty label`);
+      assert.ok(
+        !/[\u00a0\u2009\u202f]/.test(s),
+        `calendar-week (${lang}) must normalize ICU whitespace: ${JSON.stringify(s)}`,
+      );
+    }
+  }
+
+  for (const rel of [
+    "dashboard/frontend/app/competitions/page.jsx",
+    "dashboard/frontend/app/classement-joueurs/page.jsx",
+    "dashboard/frontend/app/power-ranking/page.jsx",
+    "dashboard/frontend/app/nations/page.jsx",
+    "dashboard/frontend/app/archives/page.jsx",
+  ]) {
+    const src = readFileSync(path.join(ROOT, rel), "utf8");
+    assert.match(src, /export async function generateMetadata/, `${rel} must export localized generateMetadata`);
   }
 });

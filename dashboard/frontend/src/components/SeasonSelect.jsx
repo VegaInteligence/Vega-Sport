@@ -2,6 +2,7 @@
 
 import { useLayoutEffect, useRef } from "react";
 import SettingsPicker from "./SettingsPicker.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 const seasonOption = (season) =>
   typeof season === "string" ? { value: season, label: season } : season;
@@ -31,7 +32,9 @@ export function seasonDecades(options) {
   return groups;
 }
 
-export function SeasonChoices({ options, value, onChange, label = "Saison" }) {
+export function SeasonChoices({ options, value, onChange, label }) {
+  const { t } = useI18n();
+  const resolvedLabel = label ?? t("home.seasonLabel");
   const list = useRef(null);
   const groups = seasonDecades(options);
   // Measured on the next frame: this effect runs before SettingsPicker's, which opens the dialog (showModal), so
@@ -67,7 +70,7 @@ export function SeasonChoices({ options, value, onChange, label = "Saison" }) {
   );
   if (!groups)
     return (
-      <div className="home-settings-seasons" role="group" aria-label={label}>
+      <div className="home-settings-seasons" role="group" aria-label={resolvedLabel}>
         {options.map(pill)}
       </div>
     );
@@ -77,17 +80,17 @@ export function SeasonChoices({ options, value, onChange, label = "Saison" }) {
       ref={list}
       className="home-settings-seasons is-grouped"
       role="group"
-      aria-label={label}
+      aria-label={resolvedLabel}
     >
       {all && <div className="home-settings-season-all">{pill(all)}</div>}
       {groups.map((group) => (
         <section
           key={group.decade}
           className="home-settings-decade"
-          aria-label={`Années ${group.decade}`}
+          aria-label={t("ui.decadesLabel", { decade: group.decade })}
         >
           <p className="home-settings-decade-title" aria-hidden="true">
-            Années {group.decade}
+            {t("ui.decadesLabel", { decade: group.decade })}
           </p>
           <div className="home-settings-decade-seasons">
             {group.options.map(pill)}
@@ -102,13 +105,15 @@ export default function SeasonSelect({
   value,
   seasons,
   onChange,
-  label = "Saison",
+  label,
   allLabel,
   className = "",
   disabled,
   controlId,
   bare = false,
 }) {
+  const { t } = useI18n();
+  const resolvedLabel = label ?? t("home.seasonLabel");
   const options = seasons.map(seasonOption);
   if (allLabel) options.unshift({ value: "all", label: allLabel });
   const selected = options.find((option) => option.value === value);
@@ -116,8 +121,8 @@ export default function SeasonSelect({
     <SettingsPicker
       pane="season"
       icon="calendar"
-      label={label}
-      text={selected?.label || value || label}
+      label={resolvedLabel}
+      text={selected?.label || value || resolvedLabel}
       className={className}
       disabled={disabled || !options.length}
       controlId={controlId}
@@ -128,7 +133,7 @@ export default function SeasonSelect({
         <SeasonChoices
           options={options}
           value={value}
-          label={label}
+          label={resolvedLabel}
           onChange={(next) => {
             if (next !== value) onChange(next);
             close();

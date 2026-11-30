@@ -41,6 +41,8 @@ import SeasonSelect from "./SeasonSelect.jsx";
 import { CompetitionPicker, EUROPE_SCOPE } from "./CompetitionPicker.jsx";
 import { ResearchLists } from "./ResearchUI.jsx";
 import { CalendarBodySkeleton } from "./CalendarSkeleton.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { formatOrdinal, pluralKey } from "../i18n/engine.js";
 
 function useClock() {
   const [now, setNow] = useState(() => Date.now());
@@ -59,6 +61,7 @@ function useClock() {
 /** The search of the bar: a round button that opens into a pill with its field and a cross. */
 function CalendarSearch() {
   const f = useFootball(),
+    { t } = useI18n(),
     external = f.filters.query;
   const [open, setOpen] = useState(Boolean(external));
   const [value, setValue] = useState(external);
@@ -84,7 +87,7 @@ function CalendarSearch() {
       <button
         type="button"
         className="home-settings-segment calendar-search"
-        aria-label="Rechercher un club ou une compétition"
+        aria-label={t("calendar.searchAria")}
         onClick={() => {
           setOpen(true);
           requestAnimationFrame(() => field.current?.focus());
@@ -99,8 +102,8 @@ function CalendarSearch() {
       <input
         ref={field}
         type="search"
-        aria-label="Filtrer par club ou compétition"
-        placeholder="Club, compétition…"
+        aria-label={t("calendar.filterAria")}
+        placeholder={t("calendar.searchPlaceholder")}
         autoComplete="off"
         spellCheck="false"
         maxLength={100}
@@ -123,7 +126,7 @@ function CalendarSearch() {
       <button
         type="button"
         className="calendar-search-clear"
-        aria-label="Effacer la recherche"
+        aria-label={t("calendar.clearSearch")}
         onMouseDown={(event) => event.preventDefault()}
         onClick={() => {
           setValue("");
@@ -140,12 +143,13 @@ function CalendarSearch() {
 /** Saison · Compétition · search, in one 40 px track (the archives' and the competition page's bar, § 82). */
 function CalendarBar() {
   const f = useFootball();
+  const { t } = useI18n();
   const competitions = useMemo(
     () => orderedCompetitions(f.allCompetitions || f.competitions),
     [f.allCompetitions, f.competitions],
   );
   return (
-    <div className="home-settings calendar-bar" role="group" aria-label="Réglages du calendrier">
+    <div className="home-settings calendar-bar" role="group" aria-label={t("calendar.settingsAria")}>
       <SeasonSelect
         bare
         controlId="season-filter"
@@ -183,13 +187,14 @@ function CalendarBar() {
   );
 }
 
-const OFF = {
-  postponed: "Reporté",
-  canceled: "Annulé",
-  abandoned: "Interrompu",
+const OFF_KEYS = {
+  postponed: "calendar.postponed",
+  canceled: "calendar.canceled",
+  abandoned: "calendar.abandoned",
 };
 function Row({ entry, now, day, favourite }) {
   const f = useFootball(),
+    { t } = useI18n(),
     { fixture, kickoff } = entry,
     state = fixtureState(fixture, kickoff, now);
   const home = fixture.home_team || {},
@@ -211,15 +216,16 @@ function Row({ entry, now, day, favourite }) {
           ? "home"
           : "away"
         : null;
-  const hour = kickoff === null ? "À confirmer" : kickoffFormatter.format(kickoff);
+  const hour = kickoff === null ? t("calendar.tbd") : kickoffFormatter.format(kickoff);
   const team = (side, info) => (
     <span
       className={`calendar-team is-${side}${winner === side ? " is-win" : ""}${scored && winner && winner !== side ? " is-lost" : ""}`}
     >
-      <span className="calendar-team-name">{info.name || "Équipe à confirmer"}</span>
-      <Media name={info.name || "Équipe"} url={info.image_url || info.imageUrl} className="crest calendar-crest" />
+      <span className="calendar-team-name">{info.name || t("calendar.teamTbd")}</span>
+      <Media name={info.name || t("calendar.team")} url={info.image_url || info.imageUrl} className="crest calendar-crest" />
     </span>
   );
+  const penText = penalties ? t("calendar.penalties", { home: ph, away: pa }) : undefined;
   return (
     <Link
       className={`calendar-row${favourite ? " is-favourite" : ""}`}
@@ -238,15 +244,15 @@ function Row({ entry, now, day, favourite }) {
       {state === "live" ? (
         <strong className="calendar-mid" data-state="live">
           <i aria-hidden="true" />
-          En direct
+          {t("common.live")}
         </strong>
       ) : scored ? (
-        <strong className="calendar-mid" data-state="over" title={penalties ? `Tirs au but ${ph} – ${pa}` : undefined}>
+        <strong className="calendar-mid" data-state="over" title={penText}>
           {`${sh} – ${sa}`}
         </strong>
       ) : state === "off" ? (
         <strong className="calendar-mid" data-state="off">
-          {OFF[fixture.status]}
+          {OFF_KEYS[fixture.status] ? t(OFF_KEYS[fixture.status]) : ""}
         </strong>
       ) : (
         <strong className="calendar-mid" data-state={state}>
@@ -256,7 +262,7 @@ function Row({ entry, now, day, favourite }) {
       {team("away", away)}
       {penalties && (
         <small className="calendar-note">
-          Tirs au but {ph} – {pa}
+          {penText}
         </small>
       )}
       {state === "upcoming" && <MatchForecastBar home={home.name} away={away.name} forecast={fixture.forecast} />}
@@ -266,6 +272,7 @@ function Row({ entry, now, day, favourite }) {
 
 function DayCard({ entries, now, day }) {
   const f = useFootball(),
+    { lang, t } = useI18n(),
     favouriteClubs = useFavourites().clubs;
   const index = useMemo(
     () => competitionIndex(f.competitions, f.data?.competitions, f.catalog),
@@ -278,8 +285,10 @@ function DayCard({ entries, now, day }) {
     favourite,
     name: (id) => index.get(id)?.name || id,
   });
+  const roundOrdinal = (r) =>
+    ["en", "es", "nl"].includes(lang) ? r : formatOrdinal(Number(r), lang);
   return (
-    <section className="calendar-card" aria-label={`Matchs du ${dayInSentence(day)}`}>
+    <section className="calendar-card" aria-label={t("calendar.matchesOfDayAria", { day: dayInSentence(day, lang) })}>
       {groups.map(({ id, entries: list }) => {
         const competition = fixtureCompetition(list[0].fixture, index),
           round = sharedRound(list);
@@ -293,8 +302,14 @@ function DayCard({ entries, now, day }) {
                 {round && (
                   <>
                     {competition.country ? " · " : ""}
-                    {round}
-                    <sup>e</sup> journée
+                    {lang === "fr" ? (
+                      <>
+                        {round}
+                        <sup>e</sup> journée
+                      </>
+                    ) : (
+                      t("calendar.roundLabel", { ordinal: roundOrdinal(round) })
+                    )}
                   </>
                 )}
               </span>
@@ -320,9 +335,12 @@ const Empty = ({ text, children }) => (
 
 export default function CalendarPage({ saved = false }) {
   const f = useFootball(),
+    { lang, t } = useI18n(),
     search = useSearchParams(),
     now = useClock(),
     today = parisDay(now);
+  const todayLabel = t("common.today");
+  const matchCount = (n) => t(pluralKey("common.match", n), { count: n });
   const bounds = seasonBounds(f.manifest, f.season);
   const place = calendarPlace({
     day: search.get("day"),
@@ -405,7 +423,7 @@ export default function CalendarPage({ saved = false }) {
       <div role="alert" className="notice notice-warning calendar-error">
         {resource.error}{" "}
         <button className="button button-secondary" onClick={resource.retry}>
-          Réessayer
+          {t("errors.retry")}
         </button>
       </div>
     );
@@ -414,16 +432,16 @@ export default function CalendarPage({ saved = false }) {
       <div role="alert" className="notice notice-warning calendar-error">
         {dayError}{" "}
         <button className="button button-secondary" onClick={dayResource.retry}>
-          Réessayer
+          {t("errors.retry")}
         </button>
       </div>
     );
   else if ((!read && unsettled) || dayUnsettled)
     body = (
       <p role="status" className="calendar-notice">
-        Les matchs de cette semaine se mettent à jour.{" "}
+        {t("calendar.weekUpdating")}{" "}
         <button type="button" className="calendar-pill" onClick={again}>
-          Actualiser
+          {t("ui.refresh")}
         </button>
       </p>
     );
@@ -435,10 +453,10 @@ export default function CalendarPage({ saved = false }) {
       // A week cut before its end is never declared empty: its days not read stay in the strip.
       weekEmpty = !target && read.complete;
     body = (
-      <Empty text={weekEmpty ? "Aucun match cette semaine." : `Aucun match le ${dayInSentence(day)}.`}>
+      <Empty text={weekEmpty ? t("calendar.noMatchesWeek") : t("calendar.noMatchesDay", { day: dayInSentence(day, lang) })}>
         {target ? (
           <Link className="calendar-pill is-filled" href={dayHref(target)} scroll={false}>
-            {dayTitle(target, today)}
+            {dayTitle(target, today, lang, todayLabel)}
             <Icon name="right" />
           </Link>
         ) : weekEmpty ? (
@@ -449,7 +467,7 @@ export default function CalendarPage({ saved = false }) {
             })}
             scroll={false}
           >
-            {bounds && week.start >= bounds.end ? "Semaine précédente" : "Semaine suivante"}
+            {bounds && week.start >= bounds.end ? t("calendar.prevWeek") : t("calendar.nextWeek")}
             <Icon name="right" />
           </Link>
         ) : null}
@@ -462,29 +480,29 @@ export default function CalendarPage({ saved = false }) {
     body = (
       <>
         <div className="calendar-day-head">
-          <h2>{dayTitle(day, today)}</h2>
+          <h2>{dayTitle(day, today, lang, todayLabel)}</h2>
           <span className="calendar-day-summary">
             {dayCut
               ? entries.length
-                ? `Au moins ${plural(entries.length, "match")}`
-                : "Liste incomplète"
-              : plural(entries.length, "match")}
-            {live ? ` · ${live} en direct` : ""}
-            {over && over < entries.length ? ` · ${plural(over, "terminé")}` : ""}
-            {" · heure de Paris"}
+                ? t("calendar.atLeastMatches", { matches: matchCount(entries.length) })
+                : t("calendar.incompleteList")
+              : matchCount(entries.length)}
+            {live ? ` · ${t("calendar.liveCount", { count: live })}` : ""}
+            {over && over < entries.length ? ` · ${t(pluralKey("calendar.finishedCount", over), { count: over })}` : ""}
+            {` · ${t("calendar.parisTime")}`}
           </span>
         </div>
         {unsettled && (
           <p role="status" className="calendar-notice">
-            Les matchs de cette semaine se mettent à jour.{" "}
+            {t("calendar.weekUpdating")}{" "}
             <button type="button" className="calendar-pill" onClick={again}>
-              Actualiser
+              {t("ui.refresh")}
             </button>
           </p>
         )}
         {dayCut && (
           <p role="status" className="calendar-notice">
-            Ce jour compte trop de matchs pour les montrer tous : choisissez une compétition ou cherchez un club.
+            {t("calendar.tooManyMatches")}
           </p>
         )}
         {entries.length > 0 && <DayCard entries={entries} now={now} day={day} />}
@@ -495,14 +513,14 @@ export default function CalendarPage({ saved = false }) {
   return (
     <div className="calendar" aria-busy={resource.loading || undefined}>
       <header className="calendar-head">
-        <h1 className="page-title">Calendrier</h1>
+        <h1 className="page-title">{t("nav.calendar")}</h1>
         <CalendarBar />
       </header>
       <div className="calendar-nav">
-        <div className="calendar-strip" role="group" aria-label={`Semaine du ${weekTitle(week)}`}>
+        <div className="calendar-strip" role="group" aria-label={t("calendar.weekOfAria", { week: weekTitle(week, lang) })}>
           <Link
             className="calendar-arrow"
-            aria-label="Semaine précédente"
+            aria-label={t("calendar.prevWeek")}
             href={href({ week: shiftDay(week.start, -7) })}
             scroll={false}
           >
@@ -512,17 +530,17 @@ export default function CalendarPage({ saved = false }) {
             {weekDays.map((d) => {
               const n = days?.get(d)?.length || 0,
                 known = Boolean(days) && coveredDay(d, read),
-                count = !known ? "" : n ? plural(n, "match") : "—";
+                count = !known ? "" : n ? matchCount(n) : "—";
               return (
                 <Link
                   key={d}
                   className={`calendar-day${d === today ? " is-today" : ""}${known && !n ? " is-empty" : ""}`}
                   aria-current={!saved && d === day ? "date" : undefined}
-                  aria-label={`${dayTitle(d, today)}${count && count !== "—" ? `, ${count}` : ""}`}
+                  aria-label={`${dayTitle(d, today, lang, todayLabel)}${count && count !== "—" ? `, ${count}` : ""}`}
                   href={dayHref(d)}
                   scroll={false}
                 >
-                  <span className="calendar-day-name">{d === today ? "Aujourd’hui" : shortWeekday(d)}</span>
+                  <span className="calendar-day-name">{d === today ? todayLabel : shortWeekday(d, lang)}</span>
                   <span className="calendar-day-number">{dayNumber(d)}</span>
                   <span className="calendar-day-count" data-short={known ? (n ? String(n) : "—") : ""}>
                     {count ||
@@ -534,7 +552,7 @@ export default function CalendarPage({ saved = false }) {
           </div>
           <Link
             className="calendar-arrow"
-            aria-label="Semaine suivante"
+            aria-label={t("calendar.nextWeek")}
             href={href({ week: shiftDay(week.start, 7) })}
             scroll={false}
           >
@@ -542,10 +560,10 @@ export default function CalendarPage({ saved = false }) {
           </Link>
         </div>
         <div className="calendar-side">
-          <span className="calendar-week">{weekTitle(week)}</span>
+          <span className="calendar-week">{weekTitle(week, lang)}</span>
           {currentWeek === false && (
             <Link className="calendar-pill" href={href({})} scroll={false}>
-              Aujourd’hui
+              {todayLabel}
             </Link>
           )}
           <Link
@@ -554,7 +572,7 @@ export default function CalendarPage({ saved = false }) {
             href={saved ? dayHref(day || week.start) : href({ tab: "saved", day: day || "" })}
             scroll={false}
           >
-            Mes matchs
+            {t("calendar.myMatches")}
           </Link>
         </div>
       </div>

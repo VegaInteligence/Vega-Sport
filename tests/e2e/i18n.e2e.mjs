@@ -9,6 +9,7 @@
 //     zero horizontal overflow at desktop 1365x900.
 //  E5 Mobile 393x852: 44px touch targets for footer trigger & options, localized tabbar + footer on pt & ru, zero overflow.
 //  E6 Home body localization: desktop EN + switch to RU and mobile 393px RU render translated home cards with zero French leakage and zero overflow.
+//  E7 Directories & rankings localization (Lot B2): all 8 routes (/power-ranking, /classement-joueurs, /matchs, /competitions, /clubs, /joueurs, /nations, /archives) render in RU with localized titles, zero French chrome leakage, zero horizontal overflow, and screenshots.
 //  X1 Zero uncaught page errors and zero unexpected console errors.
 //
 // Run against a local production build (`next start`):
@@ -461,6 +462,141 @@ try {
         ruMobileBody.matched.length >= 3 &&
         ruMobileBody.leakedFr.length === 0 &&
         !ruMobileBody.overflow,
+    );
+  }
+
+  // E7: Directories & rankings localization (Lot B2 — all 8 routes in RU)
+  {
+    const ROUTES = [
+      {
+        path: "/power-ranking",
+        titleIncludes: "Рейтинг силы",
+        readySelector: ".power-top3, .power-ranking-table tbody tr td.power-rank, .empty",
+        markers: ["Рейтинг игроков", "Игроки", "Клубы", "Центрфорвард"],
+        leakedFr: ["Classement des joueurs", "Classement des clubs", "Avant-centre", "Défenseur central", "Milieu défensif"],
+        screenshot: "e7-ru-power-ranking.png",
+      },
+      {
+        path: "/classement-joueurs",
+        titleIncludes: "Золотой мяч",
+        readySelector: ".podium-place, .rank-list .rank-row",
+        markers: ["Золотой мяч", "Места с 4-го по 30-е", "Как строится рейтинг"],
+        leakedFr: ["Ballon d’Or", "Rangs 4 à 30", "Comment le classement est construit", "Avant-centre", "Défenseur central"],
+      },
+      {
+        path: "/matchs",
+        titleIncludes: "Календарь",
+        readySelector: ".calendar-day-head, .calendar .empty",
+        markers: ["Календарь", "Мои матчи", "время Парижа", "На этой неделе матчей нет.", "Предстоящие", "Результаты"],
+        leakedFr: ["Mes matchs", "Aucun match cette semaine.", "Cette semaine", "heure de Paris"],
+        screenshot: "e7-ru-calendar.png",
+      },
+      {
+        path: "/competitions",
+        titleIncludes: "Турниры",
+        readySelector: "main table, .competition-card, .competitions-section, main .empty",
+        markers: ["Турниры", "Главные", "Чемпионат мира", "Другие лиги и кубки", "Таблица", "Матчи"],
+        leakedFr: ["Mes compétitions", "Autres ligues et coupes"],
+      },
+      {
+        path: "/clubs",
+        titleIncludes: "Клубы",
+        readySelector: ".club-card, .clubs-grid a, main .data-table tbody tr, main .empty",
+        markers: ["Клубы", "Обзор", "Мои клубы", "Все страны"],
+        leakedFr: ["Mes clubs", "Tous les pays"],
+      },
+      {
+        path: "/joueurs",
+        titleIncludes: "Игроки",
+        readySelector: ".table-player, main .empty",
+        markers: ["Игроки", "Показатели", "Замена", "Всего", "За 90 мин."],
+        leakedFr: ["Mes listes", "Par 90 min"],
+        screenshot: "e7-ru-players.png",
+      },
+      {
+        path: "/nations",
+        titleIncludes: "Сборные",
+        readySelector: "main .data-table tbody tr, main .empty",
+        markers: ["Сборные", "В рейтинге сезона", "Все сборные", "Динамика"],
+        leakedFr: ["Classées cette saison", "Toutes les sélections"],
+      },
+      {
+        path: "/archives",
+        titleIncludes: "Архив",
+        readySelector: ".archive-attribution, main table, main .empty",
+        markers: ["Архив", "Ограничения покрытия", "Покрытие зависит от турнира"],
+        leakedFr: ["Limites de couverture", "La couverture varie selon les compétitions"],
+      },
+    ];
+
+    const baseUrl = new URL(base);
+    const context = await browser.newContext({ viewport: desktop });
+    await context.addCookies([{ name: "vega.lang", value: "ru", domain: baseUrl.hostname, path: "/" }]);
+    const page = await context.newPage();
+    await attachErrorTracking(page, "E7-directories-ru");
+
+    const routeReports = [];
+    for (const route of ROUTES) {
+      await page.goto(`${base}${route.path}`, { waitUntil: "load" });
+      await page.waitForSelector("main", { timeout: 20000 });
+      await dismissConsentIfShown(page);
+      if (route.readySelector) {
+        await page.waitForSelector(route.readySelector, { timeout: 25000 }).catch(() => {});
+      }
+      // Wait for at least 2 expected Russian markers in <main> after data settles
+      await page
+        .waitForFunction(
+          (markers) => {
+            const text = document.querySelector("main")?.innerText || "";
+            return markers.filter((m) => text.includes(m)).length >= 2;
+          },
+          route.markers,
+          { timeout: 20000 },
+        )
+        .catch(() => {});
+      await page.evaluate(() => document.fonts.ready);
+      await page.waitForTimeout(300);
+
+      const inspected = await page.evaluate(
+        ({ markers, leakedFr }) => {
+          const text = document.querySelector("main")?.innerText || document.body.innerText || "";
+          const matched = markers.filter((m) => text.includes(m));
+          const leaked = leakedFr.filter((m) => text.includes(m));
+          const overflow = document.documentElement.scrollWidth > window.innerWidth;
+          return {
+            lang: document.documentElement.lang,
+            title: document.title,
+            matched,
+            leaked,
+            overflow,
+            scrollWidth: document.documentElement.scrollWidth,
+            innerWidth: window.innerWidth,
+          };
+        },
+        { markers: route.markers, leakedFr: route.leakedFr },
+      );
+
+      if (route.screenshot) {
+        await page.evaluate(() => window.scrollTo(0, 0));
+        await page.waitForTimeout(100);
+        await page.screenshot({ path: path.join(out, route.screenshot) });
+      }
+
+      const ok =
+        inspected.lang === "ru" &&
+        inspected.title.includes(route.titleIncludes) &&
+        inspected.matched.length >= 2 &&
+        inspected.leaked.length === 0 &&
+        !inspected.overflow;
+      routeReports.push({ path: route.path, ok, ...inspected });
+    }
+    await context.close();
+
+    check(
+      "E7-directories-and-rankings-localized",
+      { routes: ROUTES.length, allRu: true, allLocalizedTitles: true, zeroLeakedFr: true, zeroOverflow: true },
+      routeReports,
+      routeReports.every((r) => r.ok),
     );
   }
 

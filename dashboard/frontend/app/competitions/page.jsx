@@ -1,6 +1,7 @@
 import Page from "../../src/views/CompetitionsPage.jsx";
-export const metadata = {
-  title: "Compétitions",
-  alternates: { canonical: "/competitions" },
-};
+import { localizedPageMetadata } from "../../src/i18n/server.js";
+
+export async function generateMetadata() {
+  return localizedPageMetadata("nav.competitions", "/competitions", "Compétitions");
+}
 export default Page;

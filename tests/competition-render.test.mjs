@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import { editionHeaderStub } from "./edition-stubs.mjs";
 import * as nationalFlags from "../dashboard/frontend/src/services/national-flags.js";
 import * as trophies from "../dashboard/frontend/src/services/trophy-art.js";
+import * as i18nEngine from "../dashboard/frontend/src/i18n/engine.js";
+import { defaultI18nStub } from "./support/render-component.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "..");
 const localRequire = createRequire(path.join(root, "dashboard/package.json"));
@@ -115,6 +117,8 @@ test("competition page renders a result-derived league table and its limits", as
   stubs["../components/CompetitionPicker.jsx"] = { CompetitionSwitcher: ({ lists, current }) => elem("nav", { "data-switcher": current?.id }, lists.map((list) => elem("section", { key: list.key, "data-list": list.key }, elem("h2", null, list.label), list.competitions.map((c) => elem("h3", { key: c.id }, c.name))))) };
   stubs["../components/NationalFlag.jsx"] = { __esModule: true, default: () => null };
   stubs["../services/trophy-art.js"] = trophies;
+  stubs["../i18n/I18nProvider.jsx"] = defaultI18nStub;
+  stubs["../i18n/engine.js"] = i18nEngine;
   const standingsFile = path.join(root, "dashboard/frontend/src/components/CompetitionStandings.jsx");
   const standingsSource = await fs.readFile(standingsFile, "utf8");
   const standingsCode = babel.transformSync(standingsSource, { presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename: standingsFile }).code;

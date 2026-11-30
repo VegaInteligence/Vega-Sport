@@ -48,6 +48,7 @@ import {
 import { EMPTY_ADVANCED } from "../services/advanced-filters.js";
 import usePreselect from "../hooks/usePreselect.js";
 import { playersLeague } from "../services/preference-effects.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 const OTHER_PROFILE_VIEWS = [
   "stats",
@@ -65,6 +66,7 @@ const OTHER_PROFILE_VIEWS = [
 const DIRECTORY_COHORT_PAGES = 4;
 
 export default function PlayersPage() {
+  const { t } = useI18n();
   const params = useSearchParams();
   const profileView = params.get("playerView") || "overview";
   const directoryView = playerDirectoryView(params.get("playersView"));
@@ -313,7 +315,7 @@ export default function PlayersPage() {
     <FootballContext.Provider value={displayContext}>
       <Layout
         path="/joueurs/"
-        title="Joueurs"
+        title={t("nav.players")}
         filters={!id}
         hideHeading={Boolean(id)}
         filterKind="players"
@@ -322,12 +324,12 @@ export default function PlayersPage() {
         performanceComparison={Boolean(id)}
       >
         {id && !overview && cohortTab && needsCohort && cohort.loading && (
-          <Skeleton label="Chargement des comparaisons de saison…" lines={2} />
+          <Skeleton label={t("players.loadingComparisons")} lines={2} />
         )}
         {id && !overview && cohortTab && needsCohort && cohort.error && (
           <p role="alert" className="notice notice-warning">
-            Comparaisons indisponibles. {cohort.error}{" "}
-            <button onClick={cohort.retry}>Réessayer</button>
+            {t("players.comparisonsUnavailable")} {cohort.error}{" "}
+            <button onClick={cohort.retry}>{t("errors.retry")}</button>
           </p>
         )}
         {id && (
@@ -335,7 +337,7 @@ export default function PlayersPage() {
             fallback={
               <Skeleton
                 data-page-loading=""
-                label="Chargement du profil…"
+                label={t("players.loadingProfile")}
                 lines={2}
               />
             }

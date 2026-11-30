@@ -52,6 +52,7 @@ import {
 import { matchCarousel } from "../services/nation-carousel.js";
 import { scorerLine } from "../services/international-scorers.js";
 import { trophyArt } from "../services/trophy-art.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 import s from "./Nations.module.css";
 
 /** An axis date: « 9 juil. », or « juil. 24 » when the points span several years. */
@@ -100,6 +101,7 @@ function Record({ wins, draws, losses }) {
 
 export function NationIndex() {
   const f = useFootball();
+  const { t, formatDate } = useI18n();
   const nations = useNations(f.season);
   const research = useResearch();
   const saved = useMemo(
@@ -135,17 +137,17 @@ export function NationIndex() {
     return (
       <Skeleton
         data-page-loading=""
-        label="Chargement des nations…"
+        label={t("nations.loading")}
         lines={8}
       />
     );
   if (nations.error)
     return (
       <p role="alert" className="notice notice-warning">
-        Nations indisponibles. {String(nations.error.message || nations.error)}
+        {t("nations.unavailable")} {String(nations.error.message || nations.error)}
       </p>
     );
-  if (!data) return <Empty>Aucune sélection collectée.</Empty>;
+  if (!data) return <Empty>{t("nations.empty")}</Empty>;
   const ranked = scope === "ranked";
   return (
     <div className={s.page}>
@@ -155,17 +157,17 @@ export function NationIndex() {
           type="search"
           value={query}
           onChange={(event) => setQuery(event.target.value)}
-          placeholder="Rechercher une sélection"
-          aria-label="Rechercher une sélection"
+          placeholder={t("nations.searchPlaceholder")}
+          aria-label={t("nations.searchPlaceholder")}
         />
         <Segments
-          label="Sélections affichées"
+          label={t("nations.scopeAria")}
           value={scope}
           onChange={setScope}
           items={[
-            ["ranked", `Classées cette saison · ${data.ranked}`],
-            ["all", `Toutes les sélections · ${data.nations.length}`],
-            ["saved", `Mes sélections · ${saved.size}`],
+            ["ranked", t("nations.rankedSeason", { count: data.ranked })],
+            ["all", t("nations.allTeams", { count: data.nations.length })],
+            ["saved", t("nations.myTeams", { count: saved.size })],
           ]}
         />
       </div>
@@ -174,30 +176,30 @@ export function NationIndex() {
           <table className={`data-table ${s.table}`}>
             <thead>
               <tr>
-                {ranked && <th scope="col">Rang</th>}
-                <th scope="col">Sélection</th>
+                {ranked && <th scope="col">{t("ranking.rank")}</th>}
+                <th scope="col">{t("nations.colTeam")}</th>
                 <th scope="col">
-                  <Term>Elo Vega</Term>
+                  <Term label="Elo Vega">{t("nations.colElo")}</Term>
                 </th>
                 {ranked ? (
                   <>
                     <th scope="col">
-                      <Term hint="Variation de l’Elo depuis le début de la saison.">
-                        Évolution
+                      <Term hint={t("nations.colEvolutionHint")}>
+                        {t("nations.colEvolution")}
                       </Term>
                     </th>
-                    <th scope="col">Matchs</th>
-                    <th scope="col">Bilan V · N · D</th>
+                    <th scope="col">{t("ranking.matches")}</th>
+                    <th scope="col">{t("nations.colRecord")}</th>
                     <th scope="col">
-                      <Term hint="Points de résultat (1 la victoire, ½ le nul) moins ceux que l’Elo attendait avant chaque match.">
-                        Résultats − attendus
+                      <Term hint={t("nations.colResultsMinusExpectedHint")}>
+                        {t("nations.colResultsMinusExpected")}
                       </Term>
                     </th>
                   </>
                 ) : (
                   <>
-                    <th scope="col">Matchs</th>
-                    <th scope="col">Dernier match</th>
+                    <th scope="col">{t("ranking.matches")}</th>
+                    <th scope="col">{t("nations.colLastMatch")}</th>
                   </>
                 )}
               </tr>
@@ -244,9 +246,9 @@ export function NationIndex() {
                         <td>{number(n.matches)}</td>
                         <td>
                           {n.lastMatch
-                            ? new Date(
-                                `${n.lastMatch}T12:00:00Z`,
-                              ).toLocaleDateString("fr-FR")
+                            ? formatDate
+                              ? formatDate(n.lastMatch)
+                              : new Date(`${n.lastMatch}T12:00:00Z`).toLocaleDateString("fr-FR")
                             : "—"}
                         </td>
                       </>
@@ -258,8 +260,8 @@ export function NationIndex() {
                 <tr>
                   <td colSpan={7} className={s.muted}>
                     {scope === "saved" && !saved.size
-                      ? "Aucune sélection enregistrée."
-                      : "Aucune sélection ne correspond."}
+                      ? t("nations.emptySaved")
+                      : t("nations.emptyFiltered")}
                   </td>
                 </tr>
               )}

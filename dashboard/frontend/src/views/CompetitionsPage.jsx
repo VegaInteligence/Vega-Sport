@@ -50,6 +50,7 @@ import { preferencesChanged } from "../services/user-preferences.js";
 import CompetitionEdition from "../components/CompetitionEdition.jsx";
 import { CompetitionSwitcher } from "../components/CompetitionPicker.jsx";
 import { EditionPageProvider } from "../components/EditionHeader.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 export function SupplementalPanel({
   data: value,
   id = "",
@@ -57,15 +58,16 @@ export function SupplementalPanel({
   onId = () => {},
   onKind = () => {},
 }) {
+  const { t } = useI18n();
   const selected = value.competitions.find((c) => c.folder === id),
     rows = selected?.[kind] || [];
   return (
-    <Card title="Autres ligues et coupes">
-      <p>Saison 2026/2027 ou année 2026.</p>
+    <Card title={t("competitions.otherLeaguesCups")}>
+      <p>{t("competitions.supplementalNote")}</p>
       <label>
-        Compétition
+        {t("ui.competition")}
         <select value={id} onChange={(e) => onId(e.target.value)}>
-          <option value="">Choisir</option>
+          <option value="">{t("ui.choose")}</option>
           <CompetitionOptions
             competitions={value.competitions}
             valueKey="folder"
@@ -77,11 +79,11 @@ export function SupplementalPanel({
           <Segments
             value={kind}
             onChange={onKind}
-            label="Données complémentaires"
+            label={t("competitions.supplementalAria")}
             items={[
-              ["results", "Résultats"],
-              ["fixtures", "Calendrier"],
-              ["goals", "Buts"],
+              ["results", t("calendar.results")],
+              ["fixtures", t("nav.calendar")],
+              ["goals", t("home.goals")],
             ]}
           />
           <div className="table-scroll">
@@ -113,7 +115,7 @@ export function SupplementalPanel({
                 </tbody>
               </table>
             ) : (
-              <Empty>Aucune donnée.</Empty>
+              <Empty>{t("competitions.noData")}</Empty>
             )}
           </div>
         </>
@@ -152,6 +154,7 @@ function availableView(id, edition, view) {
 
 export default function CompetitionsPage() {
   const f = useFootball();
+  const { t } = useI18n();
   const research = useResearch(),
     favourites = useFavourites();
   const params = useSearchParams();
@@ -299,12 +302,12 @@ export default function CompetitionsPage() {
   const lists = [
     {
       key: "spotlight",
-      label: followsHome ? "Mes compétitions" : "À la une",
+      label: followsHome ? t("competitions.myCompetitions") : t("competitions.featured"),
       competitions: spotlight,
     },
     {
       key: "all",
-      label: "Toutes",
+      label: t("ui.all"),
       competitions: orderedCompetitions(expandedCatalog),
       grouped: true,
     },
@@ -421,7 +424,7 @@ export default function CompetitionsPage() {
         href={f.href("/archives/")}
       >
         <Icon name="archive" />
-        <span>Archives</span>
+        <span>{t("nav.archives")}</span>
       </Link>
     </>
   );
@@ -431,7 +434,7 @@ export default function CompetitionsPage() {
       hideHeading={Boolean(selected)}
       className="competitions-page"
       loader={<CompetitionSkeleton />}
-      title={followsHome ? "Mes compétitions" : "Compétitions"}
+      title={followsHome ? t("competitions.myCompetitions") : t("nav.competitions")}
     >
       <EditionPageProvider bar={bar} league={selected?.id}>
         {/* Only a cup with a page of its own: a featured cup is one of the bar's « À la une ». */}
@@ -439,7 +442,7 @@ export default function CompetitionsPage() {
           <BackLink
             className="inline-link cup-return"
             href={f.href("/competitions/")}
-            label="Compétitions"
+            label={t("nav.competitions")}
           />
         )}
         {selected ? (
@@ -451,7 +454,7 @@ export default function CompetitionsPage() {
               competition={selected}
               name={
                 selected.id === WORLD_CUP_ARCHIVE_ID
-                  ? "Coupe du monde"
+                  ? t("competitions.worldCup")
                   : selected.name
               }
               initialSeason={requestedEdition || openSeason}
@@ -480,12 +483,12 @@ export default function CompetitionsPage() {
               {bar}
             </div>
             <div className="notice" role="alert">
-              Les coupes nationales sont indisponibles.{" "}
+              {t("competitions.domesticCupsUnavailable")}{" "}
               <button
                 className="button button-secondary"
                 onClick={cupIndex.retry}
               >
-                Réessayer
+                {t("errors.retry")}
               </button>
             </div>
           </>
@@ -494,7 +497,7 @@ export default function CompetitionsPage() {
             <div className="home-settings edition-bar competition-fallback-bar">
               {bar}
             </div>
-            <Empty>Compétition inconnue ou indisponible.</Empty>
+            <Empty>{t("competitions.unknownOrUnavailable")}</Empty>
           </>
         )}
       </EditionPageProvider>
