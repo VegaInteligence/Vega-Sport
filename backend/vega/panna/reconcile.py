@@ -91,6 +91,24 @@ def _is_abbreviated_player_name(name: str | None) -> bool:
     return bool(_ABBREV_NAME_RE.match((name or "").strip()))
 
 
+def _valid_same_shirt(shirt_a: int | None, shirt_b: int | None) -> bool:
+    """Return True only for matching positive shirt numbers (0 means missing/unknown in qualifiers)."""
+    return bool(shirt_a is not None and shirt_b is not None and shirt_a > 0 and shirt_b > 0 and shirt_a == shirt_b)
+
+
+def _first_names_compatible(fa: str, fb: str) -> bool:
+    """True if first-name tokens match, one is an initial/abbreviation, or one is a prefix of the other."""
+    if fa == fb:
+        return True
+    if not fa or not fb or fa[0] != fb[0]:
+        return False
+    # Single-letter initial ("k" vs "kylian") or short abbreviation ("ed" vs "eduardo")
+    if len(fa) <= 2 or len(fb) <= 2:
+        return True
+    # Prefix match for shortened names (e.g. "alex" vs "alexandre", "mat" vs "matheus"), NOT distinct full names ("abdulelah" vs "abdulmalik")
+    return fa.startswith(fb) or fb.startswith(fa)
+
+
 def _player_names_compatible(name_a: str, name_b: str, *, same_shirt: bool = False) -> bool:
     """Compare two player names within the same (match_id, team_id) or DOB context (PN-36)."""
     na, nb = normalize(name_a), normalize(name_b)
@@ -101,22 +119,21 @@ def _player_names_compatible(name_a: str, name_b: str, *, same_shirt: bool = Fal
     ta, tb = _name_tokens(name_a), _name_tokens(name_b)
     if not ta or not tb:
         return False
-    # Surname (last token) match
+    # Surname (last token) match — require compatible first names whenever both sides have given names
     if ta[-1] == tb[-1]:
-        if same_shirt or len(ta) == 1 or len(tb) == 1 or ta[0][0] == tb[0][0]:
+        if len(ta) == 1 or len(tb) == 1 or _first_names_compatible(ta[0], tb[0]):
             return True
     # Multi-surname (e.g. "L. Díaz" vs "Luis Díaz Marulanda", "B. Fernandes" vs "Bruno Miguel Borges Fernandes")
-    if ta[0][0] == tb[0][0] and (
+    if _first_names_compatible(ta[0], tb[0]) and (
         (len(ta[-1]) >= 3 and ta[-1] in tb) or (len(tb[-1]) >= 3 and tb[-1] in ta)
     ):
         return True
-    # Brazilian/single-name subset or nickname prefix when sharing the exact shirt number on the same match+team
+    # Brazilian/single-name subset or nickname prefix when sharing a real positive shirt number on the same match+team
     if same_shirt and (
-        ta[0] == tb[0]
-        or ta[-1] in tb
-        or tb[-1] in ta
-        or (len(ta[0]) >= 4 and tb[0].startswith(ta[0]))
-        or (len(tb[0]) >= 4 and ta[0].startswith(tb[0]))
+        (len(ta[0]) >= 4 and ta[0] == tb[0])
+        or (len(ta[-1]) >= 3 and ta[-1] in tb and (len(ta) == 1 or len(tb) == 1 or _first_names_compatible(ta[0], tb[0])))
+        or (len(tb[-1]) >= 3 and tb[-1] in ta and (len(ta) == 1 or len(tb) == 1 or _first_names_compatible(ta[0], tb[0])))
+        or (len(ta[0]) >= 4 and len(tb[0]) >= 4 and (tb[0].startswith(ta[0]) or ta[0].startswith(tb[0])))
     ):
         return True
     return False
@@ -1468,7 +1485,7 @@ def reconcile_players_for_appearances(
             for vpid, vname, vshirt in match_lineups.get((mid, tid), ()):
                 if vpid in used_vega_ids:
                     continue
-                same_shirt = shirt is not None and vshirt is not None and shirt == vshirt
+                same_shirt = _valid_same_shirt(shirt, vshirt)
                 if _player_names_compatible(obs_name, vname, same_shirt=same_shirt):
                     votes[vpid] += 3 if same_shirt else 1
                 elif same_shirt:
@@ -1618,7 +1635,9 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
     ).fetchall():
         player_names[dup_pid] = dup_name or ""
         player_names[canon_pid] = canon_name or ""
-        same_shirt = dup_shirt is not None and canon_shirt is not None and dup_shirt == canon_shirt
+        if dup_shirt is not None and canon_shirt is not None and dup_shirt > 0 and canon_shirt > 0 and dup_shirt != canon_shirt:
+            continue
+        same_shirt = _valid_same_shirt(dup_shirt, canon_shirt)
         if _player_names_compatible(dup_name or "", canon_name or "", same_shirt=same_shirt):
             lineup_votes[dup_pid][canon_pid] += (3 if same_shirt else 1) * cnt
         elif same_shirt:
@@ -1775,7 +1794,7 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
     ).fetchall():
         if dup_pid in merge_map or canon_pid in claimed_canon:
             continue
-        same_shirt = dup_shirt is not None and canon_shirt is not None and dup_shirt == canon_shirt
+        same_shirt = _valid_same_shirt(dup_shirt, canon_shirt)
         if _player_names_compatible(dup_name or "", canon_name or "", same_shirt=same_shirt):
             ts_votes[dup_pid][canon_pid] += (3 if same_shirt else 1) * cnt
             player_names[dup_pid] = dup_name or ""
@@ -1796,15 +1815,16 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
         by_team_season += 1
 
     # Step 2.6: Reclaim homonym mis-links (e.g. Marquinhos, Bruno Fernandes) where an Opta-only duplicate shares an
-    # exact (match_id, team_id) lineup with a canonical PitchAPI player that already carries another 'opta' key.
-    # Require compatible name + (same_shirt OR >= 2 shared matches), OR >= 2 shared same-shirt matches (nicknames).
+    # exact (match_id, team_id) lineup with a canonical PitchAPI player that already carries another 'opta' key from
+    # a different club (zero core.opta_lineup_details rows for canon_pid on that season/team).
+    # Require compatible names, no birth_date conflict, no positive shirt conflict, and (positive same_shirt OR >= 2 shared matches).
     reclaim_votes: dict[int, Counter] = defaultdict(Counter)
-    reclaim_shirt_only: dict[int, Counter] = defaultdict(Counter)
     reclaim_shirt_ok: set[tuple[int, int]] = set()
+    reclaim_shirt_conflict: set[tuple[int, int]] = set()
     reclaim_cnt: dict[tuple[int, int], int] = defaultdict(int)
     for dup_pid, dup_name, dup_shirt, canon_pid, canon_name, canon_shirt, cnt in conn.execute(
         """WITH opta_only AS (
-             SELECT pi.entity_id AS pid, p.name
+             SELECT pi.entity_id AS pid, p.name, p.birth_date
              FROM core.provider_ids pi
              JOIN core.players p ON p.id = pi.entity_id AND p.merged_into IS NULL
              WHERE pi.entity_type = 'player' AND pi.provider = 'opta' AND pi.is_current
@@ -1814,7 +1834,7 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
                )
            ),
            pitch_linked AS (
-             SELECT pi.entity_id AS pid, p.name
+             SELECT pi.entity_id AS pid, p.name, p.birth_date
              FROM core.provider_ids pi
              JOIN core.players p ON p.id = pi.entity_id AND p.merged_into IS NULL
              WHERE pi.entity_type = 'player' AND pi.provider = 'pitchapi' AND pi.is_current
@@ -1833,11 +1853,19 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
             AND lp2.team_id = lp1.team_id AND lp2.player_id <> lp1.player_id
            JOIN pitch_linked pl ON pl.pid = lp2.player_id
            WHERE lp1.season_id >= 2021
+             AND (oo.birth_date IS NULL OR pl.birth_date IS NULL OR oo.birth_date = pl.birth_date)
+             AND NOT EXISTS (
+               SELECT 1 FROM core.opta_lineup_details old
+               WHERE old.season_id = lp1.season_id AND old.team_id = lp1.team_id AND old.player_id = lp2.player_id
+             )
            GROUP BY 1, 2, 3, 4, 5, 6"""
     ).fetchall():
         if dup_pid in merge_map or canon_pid in claimed_canon:
             continue
-        same_shirt = dup_shirt is not None and canon_shirt is not None and dup_shirt == canon_shirt
+        if dup_shirt is not None and canon_shirt is not None and dup_shirt > 0 and canon_shirt > 0 and dup_shirt != canon_shirt:
+            reclaim_shirt_conflict.add((dup_pid, canon_pid))
+            continue
+        same_shirt = _valid_same_shirt(dup_shirt, canon_shirt)
         if _player_names_compatible(dup_name or "", canon_name or "", same_shirt=same_shirt):
             reclaim_votes[dup_pid][canon_pid] += (3 if same_shirt else 1) * cnt
             reclaim_cnt[(dup_pid, canon_pid)] += cnt
@@ -1845,27 +1873,18 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
                 reclaim_shirt_ok.add((dup_pid, canon_pid))
             player_names[dup_pid] = dup_name or ""
             player_names[canon_pid] = canon_name or ""
-        elif same_shirt:
-            reclaim_shirt_only[dup_pid][canon_pid] += cnt
-            player_names[dup_pid] = dup_name or ""
-            player_names[canon_pid] = canon_name or ""
 
     by_reclaim = 0
     reclaim_dups: set[int] = set()
     rec_scored = []
-    for dup_pid in set(reclaim_votes) | set(reclaim_shirt_only):
-        v = reclaim_votes.get(dup_pid)
-        if v:
-            top = v.most_common(2)
-            cp = top[0][0]
-            if (len(top) == 1 or top[0][1] > top[1][1]) and ((dup_pid, cp) in reclaim_shirt_ok or reclaim_cnt[(dup_pid, cp)] >= 2):
-                rec_scored.append((top[0][1], dup_pid, cp))
-                continue
-        sv = reclaim_shirt_only.get(dup_pid)
-        if sv:
-            top = sv.most_common(2)
-            if top[0][1] >= 2 and (len(top) == 1 or top[0][1] > top[1][1]):
-                rec_scored.append((top[0][1], dup_pid, top[0][0]))
+    for dup_pid, v in reclaim_votes.items():
+        filtered = Counter({cp: sc for cp, sc in v.items() if (dup_pid, cp) not in reclaim_shirt_conflict})
+        if not filtered:
+            continue
+        top = filtered.most_common(2)
+        cp = top[0][0]
+        if (len(top) == 1 or top[0][1] > top[1][1]) and ((dup_pid, cp) in reclaim_shirt_ok or reclaim_cnt[(dup_pid, cp)] >= 2):
+            rec_scored.append((top[0][1], dup_pid, cp))
     rec_scored.sort(key=lambda x: (-x[0], x[1], x[2]))
     for _score, dup_pid, canon_pid in rec_scored:
         if dup_pid in merge_map or canon_pid in claimed_canon:
@@ -1899,7 +1918,13 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
         "match_actions_repointed": 0,
         "sample_pairs": sample,
     }
-    if dry_run or (not merge_map and phantom_pms_found == 0):
+    if dry_run:
+        return summary
+
+    merged_existing_ids = [
+        r[0] for r in conn.execute("SELECT id FROM core.players WHERE merged_into IS NOT NULL").fetchall()
+    ]
+    if not merge_map and phantom_pms_found == 0 and not merged_existing_ids:
         return summary
 
     # Discover all FKs referencing core.players across agg.*, core.*, ops.*
@@ -1921,15 +1946,18 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
     dup_ids_all = [dp for dp, _ in pairs]
     canon_ids_all = [cp for _, cp in pairs]
 
-    # Collect affected matches and editions BEFORE mutating duplicate rows
+    # Collect affected matches and editions BEFORE mutating duplicate rows (UNION of lineup_players + player_match_stats, Codex #315)
     touched_matches: list[tuple[int, int, int]] = []
     if dup_ids_all:
         touched_matches = conn.execute(
-            """SELECT DISTINCT lp.season_id, lp.match_id, m.competition_season_id
-               FROM core.lineup_players lp
-               JOIN core.matches m ON m.id = lp.match_id AND m.season_id = lp.season_id
-               WHERE lp.player_id = ANY(%s)""",
-            (dup_ids_all,),
+            """SELECT DISTINCT x.season_id, x.match_id, m.competition_season_id
+               FROM (
+                 SELECT season_id, match_id FROM core.lineup_players WHERE player_id = ANY(%s)
+                 UNION
+                 SELECT season_id, match_id FROM core.player_match_stats WHERE player_id = ANY(%s)
+               ) x
+               JOIN core.matches m ON m.id = x.match_id AND m.season_id = x.season_id""",
+            (dup_ids_all, dup_ids_all),
         ).fetchall()
 
     def _rlog(step: str, **kw):
@@ -2090,8 +2118,50 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
                     )
                 _rlog("step5e_events_shots", seconds=round(time.monotonic() - t_sub, 1))
 
-                # 5f. Any remaining core.* / ops.* FK tables (e.g. ops.dirty_scopes, Transfermarkt history on duplicates)
+                # 5f. Preserve non-conflicting Transfermarkt history onto canon_pid (Codex #314), then clean remaining conflicts & core/ops FKs
                 t_sub = time.monotonic()
+                cur.execute(
+                    """UPDATE core.player_contracts d
+                       SET player_id = m.canon_pid, updated_at = now()
+                       FROM pg_temp._panna_merge_map m
+                       WHERE d.player_id = m.dup_pid
+                         AND NOT EXISTS (
+                           SELECT 1 FROM core.player_contracts c
+                           WHERE c.player_id = m.canon_pid AND c.team_id = d.team_id AND c.start_date = d.start_date
+                         )"""
+                )
+                cur.execute(
+                    """UPDATE core.player_market_values d
+                       SET player_id = m.canon_pid, updated_at = now()
+                       FROM pg_temp._panna_merge_map m
+                       WHERE d.player_id = m.dup_pid
+                         AND NOT EXISTS (
+                           SELECT 1 FROM core.player_market_values c
+                           WHERE c.player_id = m.canon_pid AND c.valued_at = d.valued_at AND c.source = d.source
+                         )"""
+                )
+                cur.execute(
+                    """UPDATE core.player_transfers d
+                       SET player_id = m.canon_pid, updated_at = now()
+                       FROM pg_temp._panna_merge_map m
+                       WHERE d.player_id = m.dup_pid
+                         AND NOT (
+                           d.source = 'transfermarkt' AND d.source_key IS NOT NULL AND EXISTS (
+                             SELECT 1 FROM core.player_transfers c
+                             WHERE c.player_id = m.canon_pid AND c.source = 'transfermarkt' AND c.source_key = d.source_key
+                           )
+                         )"""
+                )
+                cur.execute(
+                    """UPDATE core.player_fact_observations d
+                       SET player_id = m.canon_pid
+                       FROM pg_temp._panna_merge_map m
+                       WHERE d.player_id = m.dup_pid
+                         AND NOT EXISTS (
+                           SELECT 1 FROM core.player_fact_observations c
+                           WHERE c.source = d.source AND c.player_id = m.canon_pid
+                         )"""
+                )
                 cur.execute("SET LOCAL vega.allow_history_delete = 'on'")
                 for schema, tbl, col in other_core_ops_fks:
                     cur.execute(
@@ -2148,7 +2218,8 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
         if n_del:
             _rlog("step6_phantom_season", season_id=sid, deleted=n_del, seconds=round(time.monotonic() - t_s, 1))
 
-    # Step 6: Clean agg.* tables AFTER core.* commits (zero race condition with live vega-v2-worker; no downtime required)
+    # Step 6: Self-healing agg.* cleanup AFTER core.* commits (runs for BOTH newly merged & any prior merged_into rows,
+    # even when pairs_found == 0, so crashed retries or concurrent arrival_grades writes are always purged; zero downtime).
     agg_target = calc_conn or conn
     has_agg_schema = agg_target.execute(
         "SELECT has_schema_privilege(current_user, 'agg', 'USAGE')"
@@ -2156,19 +2227,29 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
     can_del_agg = bool(has_agg_schema) and agg_target.execute(
         "SELECT has_table_privilege(current_user, 'agg.player_match_grades', 'DELETE')"
     ).fetchone()[0]
-    if dup_ids_all and can_del_agg:
+    agg_cleanup_ids = sorted(set(dup_ids_all) | set(merged_existing_ids))
+    if agg_cleanup_ids and can_del_agg:
         t_s = time.monotonic()
         with agg_target.transaction():
+            stale_arrival_mids = agg_target.execute(
+                """SELECT DISTINCT season_id, match_id
+                   FROM agg.player_match_grades
+                   WHERE season_id >= 2025 AND player_id = ANY(%s)""",
+                (agg_cleanup_ids,),
+            ).fetchall()
             for schema, tbl, col in agg_fks:
                 res = agg_target.execute(
                     sql.SQL("DELETE FROM {}.{} WHERE {} = ANY(%s)").format(
                         sql.Identifier(schema), sql.Identifier(tbl), sql.Identifier(col)
                     ),
-                    (dup_ids_all,),
+                    (agg_cleanup_ids,),
                 )
                 summary["agg_rows_deleted"] += res.rowcount or 0
             # Clear arrival grade watermarks for affected recent matches so worker re-grades canonical players cleanly
-            recent_mids = sorted({(s, m) for s, m, _ in touched_matches if s >= 2025})
+            recent_mids = sorted(
+                {(s, m) for s, m, _ in touched_matches if s >= 2025}
+                | {(int(s), int(m)) for s, m in stale_arrival_mids}
+            )
             if recent_mids:
                 agg_target.execute(
                     """DELETE FROM agg.match_grade_arrivals
@@ -2200,4 +2281,68 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
                 (dirty_editions,),
             )
 
+    return summary
+
+
+def unmerge_incompatible_merges(
+    conn,
+    *,
+    since: str = "2026-11-30T10:00:00Z",
+    dry_run: bool = False,
+) -> dict:
+    """Safely unmerge rows with incompatible names or conflicting birth_date merged after `since` (shirt_number=0 / Step 2.6 false positives)."""
+    rows = conn.execute(
+        """SELECT dp.id, dp.name, dp.birth_date, cp.id, cp.name, cp.birth_date
+           FROM core.players dp
+           JOIN core.players cp ON cp.id = dp.merged_into
+           WHERE dp.merged_into IS NOT NULL AND dp.updated_at >= %s::timestamptz
+           ORDER BY dp.id""",
+        (since,),
+    ).fetchall()
+    bad = [
+        (dp_id, dp_name, cp_id, cp_name)
+        for dp_id, dp_name, dp_dob, cp_id, cp_name, cp_dob in rows
+        if (not _player_names_compatible(dp_name or "", cp_name or "", same_shirt=False))
+        or (dp_dob is not None and cp_dob is not None and dp_dob != cp_dob)
+    ]
+    summary = {
+        "since": since,
+        "checked": len(rows),
+        "found": len(bad),
+        "unmerged": 0,
+        "opta_links_reset": 0,
+        "sample_pairs": [
+            {"dup_id": dp_id, "dup_name": dp_name, "canon_id": cp_id, "canon_name": cp_name}
+            for dp_id, dp_name, cp_id, cp_name in bad[:30]
+        ],
+    }
+    if dry_run or not bad:
+        return summary
+
+    bad_dup_ids = [r[0] for r in bad]
+    bad_canon_ids = sorted({r[2] for r in bad})
+    bad_aliases = [(r[2], r[1]) for r in bad if r[1]]
+    with conn.transaction():
+        with conn.cursor() as cur:
+            # 1. Restore merged_into = NULL on falsely merged rows
+            cur.execute(
+                "UPDATE core.players SET merged_into = NULL, updated_at = now() WHERE id = ANY(%s)",
+                (bad_dup_ids,),
+            )
+            summary["unmerged"] = cur.rowcount or 0
+            # 2. Remove erroneous opta source_spelling aliases added onto canon_pid
+            if bad_aliases:
+                cur.execute(
+                    """DELETE FROM core.entity_names e
+                       WHERE e.entity_type = 'player' AND e.kind = 'source_spelling' AND e.source = 'opta'
+                         AND (e.entity_id, e.name) IN (SELECT * FROM unnest(%s::integer[], %s::text[]))""",
+                    ([x[0] for x in bad_aliases], [x[1] for x in bad_aliases]),
+                )
+            # 3. Detach overwritten opta provider_id on affected canon_pids so next sync re-links both cleanly
+            cur.execute(
+                """DELETE FROM core.provider_ids
+                   WHERE entity_type = 'player' AND provider = 'opta' AND entity_id = ANY(%s)""",
+                (bad_canon_ids,),
+            )
+            summary["opta_links_reset"] = cur.rowcount or 0
     return summary

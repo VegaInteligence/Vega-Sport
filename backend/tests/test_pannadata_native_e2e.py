@@ -1548,6 +1548,23 @@ class PannaDataNativeE2ETest(unittest.TestCase):
                 self.assertEqual(cup_row[1:7], (0, 0, 0, 0, 0, 0), "Sparse Opta NULL counts must become 0 when mins>0 & touches not null")
                 self.assertAlmostEqual(cup_row[7], 0.25, places=2)  # PN-39: Opta xG fills NULL on Opta-only match
 
+                # PN-39 Codex #310: re-running load_xmetrics updates revised Opta xG on Opta-owned m_cup while keeping PitchAPI xG on m_lg1!
+                _write_rows("opta_xmetrics_bymatch.parquet", [
+                    {"match_id": "om_lg1", "team_id": "ot_psg", "player_id": "op_vit",
+                     "xg": 0.99, "npxg": 0.99, "xgot": 0.0, "xa": 0.55, "gsaa": None, "xgot_faced": None},
+                    {"match_id": "om_cup_only", "team_id": "ot_psg", "player_id": "op_vit",
+                     "xg": 0.33, "npxg": 0.33, "xgot": 0.14, "xa": 0.12, "gsaa": None, "xgot_faced": None},
+                ])
+                panna_ingest.load_xmetrics(self.db, d / "opta_xmetrics_bymatch.parquet")
+                self.assertAlmostEqual(
+                    self.db.execute("SELECT xg FROM core.player_match_stats WHERE season_id=2025 AND match_id=%s AND player_id=%s", (m_cup, p_vit)).fetchone()[0],
+                    0.33, places=2,
+                )
+                self.assertAlmostEqual(
+                    self.db.execute("SELECT xg FROM core.player_match_stats WHERE season_id=2025 AND match_id=%s AND player_id=%s", (m_lg1, p_vit)).fetchone()[0],
+                    0.04, places=2,
+                )
+
                 # PN-39: Bench player op_gul on m_lg1 must NOT have a phantom row in core.player_match_stats (but IS in opta_player_xmetrics)
                 self.assertIsNone(
                     self.db.execute(
@@ -1601,11 +1618,29 @@ class PannaDataNativeE2ETest(unittest.TestCase):
                         "INSERT INTO core.match_actions(season_id, match_id, team_id, player_id, ordinal, type_code, minute) VALUES (2025, %s, %s, %s, 1, 1, 12)",
                         (m_lg1, seed["t_psg"], dup_vit),
                     )
-                    # Transfermarkt contract row on dup_vit tests authorized vega.allow_history_delete in Step 5
+                    # Transfermarkt rows on dup_vit: non-conflicting contract/transfer/market_value/fact_observation MUST be preserved on p_vit (Codex #314),
+                    # while a conflicting contract on the same (team_id, start_date) is cleanly deduplicated under vega.allow_history_delete.
                     self.db.execute(
                         """INSERT INTO core.player_contracts(player_id, team_id, start_date, end_date, source, as_of)
-                           VALUES (%s, %s, '2024-07-01', '2029-06-30', 'transfermarkt', '2026-11-29')""",
-                        (dup_vit, seed["t_psg"]),
+                           VALUES (%s, %s, '2024-07-01', '2029-06-30', 'transfermarkt', '2026-11-29'),
+                                  (%s, %s, '2024-07-01', '2029-06-30', 'transfermarkt', '2026-11-29'),
+                                  (%s, %s, '2022-07-01', '2024-06-30', 'transfermarkt', '2026-11-29')""",
+                        (p_vit, seed["t_psg"], dup_vit, seed["t_psg"], dup_vit, seed["t_roma"]),
+                    )
+                    self.db.execute(
+                        """INSERT INTO core.player_market_values(player_id, valued_at, value_eur, source, as_of)
+                           VALUES (%s, '2025-06-01', 60000000, 'transfermarkt', '2026-11-29')""",
+                        (dup_vit,),
+                    )
+                    self.db.execute(
+                        """INSERT INTO core.player_transfers(player_id, transfer_date, from_team_id, to_team_id, kind, source, as_of, source_key)
+                           VALUES (%s, '2022-07-01', %s, %s, 'transfer', 'transfermarkt', '2026-11-29', 'tm_tr_vit_1')""",
+                        (dup_vit, seed["t_roma"], seed["t_psg"]),
+                    )
+                    self.db.execute(
+                        """INSERT INTO core.player_fact_observations(source, source_player_id, player_id, source_url, observed_on, club_name)
+                           VALUES ('transfermarkt_snapshot', 'tm_snap_vit', %s, 'https://tm/vit', '2026-11-29', 'PSG')""",
+                        (dup_vit,),
                     )
                     # Phantom bench row (minutes_played IS NULL)
                     self.db.execute(
@@ -1745,16 +1780,58 @@ class PannaDataNativeE2ETest(unittest.TestCase):
                 self.assertIsNone(
                     self.db.execute("SELECT 1 FROM core.player_match_stats WHERE season_id=2025 AND match_id=%s AND player_id=%s", (m_lg1, p_gul)).fetchone()
                 )
-                # Idempotent replay
-                replay_rep = repair_duplicate_players(self.db, dry_run=False)
-                self.assertEqual(replay_rep["merged"], 0)
+                # Codex #314: Non-conflicting Transfermarkt history rows on dup_vit were repointed to canonical p_vit!
+                self.assertEqual(
+                    self.db.execute("SELECT count(*) FROM core.player_contracts WHERE player_id=%s", (p_vit,)).fetchone()[0],
+                    2,
+                )
+                self.assertEqual(
+                    self.db.execute("SELECT value_eur FROM core.player_market_values WHERE player_id=%s AND valued_at='2025-06-01'", (p_vit,)).fetchone(),
+                    (60000000,),
+                )
+                self.assertEqual(
+                    self.db.execute("SELECT source_key FROM core.player_transfers WHERE player_id=%s", (p_vit,)).fetchone(),
+                    ("tm_tr_vit_1",),
+                )
+                self.assertEqual(
+                    self.db.execute("SELECT source_player_id FROM core.player_fact_observations WHERE player_id=%s", (p_vit,)).fetchone(),
+                    ("tm_snap_vit",),
+                )
+
+                # Codex #315: Self-healing Step 7 agg.* cleanup even when pairs_found == 0!
+                with psycopg.connect(DSN, autocommit=True) as calc_db:
+                    calc_db.execute("SET ROLE vega_calc")
+                    with calc_db.transaction():
+                        calc_db.execute(
+                            """INSERT INTO agg.player_match_grades(season_id, match_id, player_id, award_season, team_id, role, minutes, z, first_z, run_id)
+                               VALUES (2025, %s, %s, 2025, %s, 'central_midfielder', 80, 2.10, 2.10, %s)""",
+                            (m_lg1, dup_vit, seed["t_psg"], run_id),
+                        )
+                        calc_db.execute(
+                            "INSERT INTO agg.match_grade_arrivals(season_id, match_id, stats_at, run_id, players) VALUES (2025, %s, now(), %s, 22)",
+                            (m_lg1, run_id),
+                        )
+                    heal_rep = repair_duplicate_players(self.db, calc_conn=calc_db, dry_run=False)
+                    self.assertEqual(heal_rep["merged"], 0)
+                    self.assertGreaterEqual(heal_rep["agg_rows_deleted"], 1)
+                    self.assertIsNone(
+                        calc_db.execute("SELECT 1 FROM agg.player_match_grades WHERE season_id=2025 AND match_id=%s AND player_id=%s", (m_lg1, dup_vit)).fetchone()
+                    )
+                    self.assertIsNone(
+                        calc_db.execute("SELECT 1 FROM agg.match_grade_arrivals WHERE season_id=2025 AND match_id=%s", (m_lg1,)).fetchone()
+                    )
 
                 # Homonym mis-link reclaim (e.g. Marquinhos / Bruno Fernandes): canon PitchAPI player already holds a
-                # wrong homonym Opta key while dup Opta-only player shares (match_id, team_id, shirt_number) with canon.
+                # wrong homonym Opta key from ANOTHER club (so zero opta_lineup_details on this season/team!), while
+                # dup Opta-only player shares (match_id, team_id, shirt_number > 0) with canon.
                 with self.db.transaction():
                     self.db.execute(
                         "UPDATE core.provider_ids SET provider_key='op_wrong_homonym' WHERE entity_type='player' AND provider='opta' AND entity_id=%s",
                         (p_kok,),
+                    )
+                    self.db.execute(
+                        "DELETE FROM core.opta_lineup_details WHERE season_id=2025 AND team_id=%s AND player_id=%s",
+                        (seed["t_psg"], p_kok),
                     )
                     dup_kok = self.db.execute("INSERT INTO core.players(name) VALUES ('Koke') RETURNING id").fetchone()[0]
                     self.db.execute(
@@ -1783,6 +1860,77 @@ class PannaDataNativeE2ETest(unittest.TestCase):
                     1,
                 )
                 self.assertEqual(repair_duplicate_players(self.db, dry_run=True)["pairs_found"], 0)
+
+                # Step 2.6 negative guards: DOB conflict, positive shirt conflict, and canon ALREADY having opta_lineup_details on same (season, team) must NOT reclaim!
+                with self.db.transaction():
+                    dup_vit_dob_bad = self.db.execute(
+                        "INSERT INTO core.players(name, birth_date) VALUES ('Vitinha', '1995-01-01') RETURNING id"
+                    ).fetchone()[0]
+                    self.db.execute(
+                        "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('player','opta','op_vit_bad_dob',%s,true)",
+                        (dup_vit_dob_bad,),
+                    )
+                    self.db.execute(
+                        "INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (2025, %s, %s, %s, true, 17)",
+                        (m_lg1, seed["t_psg"], dup_vit_dob_bad),
+                    )
+                    # Same name but conflicting positive shirt (#99 vs #6) and canon already has opta_lineup_details on this team
+                    dup_kok_shirt_bad = self.db.execute("INSERT INTO core.players(name) VALUES ('Koke') RETURNING id").fetchone()[0]
+                    self.db.execute(
+                        "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('player','opta','op_kok_bad_shirt',%s,true)",
+                        (dup_kok_shirt_bad,),
+                    )
+                    self.db.execute(
+                        "INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (2025, %s, %s, %s, true, 99), (2025, %s, %s, %s, true, 99)",
+                        (m_lg1, seed["t_psg"], dup_kok_shirt_bad, m_lg2, seed["t_psg"], dup_kok_shirt_bad),
+                    )
+                self.assertEqual(repair_duplicate_players(self.db, dry_run=True)["pairs_found"], 0)
+
+                # Guard against shirt_number=0 false positives, single-initial collisions ("A. Tagybergen" vs "A. Marochkin"),
+                # and distinct full-first-name homonyms ("Abdulelah Al Khaibari" vs "Abdulmalik Al Khaibari")!
+                from vega.panna.reconcile import _player_names_compatible, unmerge_incompatible_merges
+                self.assertFalse(_player_names_compatible("A. Tagybergen", "A. Marochkin", same_shirt=True))
+                self.assertFalse(_player_names_compatible("M. Veselji", "M. García", same_shirt=True))
+                self.assertFalse(_player_names_compatible("Argishti Petrosyan", "Grenik Petrosyan", same_shirt=True))
+                self.assertFalse(_player_names_compatible("Abdulelah Al Khaibari", "Abdulmalik Al Khaibari", same_shirt=True))
+                self.assertTrue(_player_names_compatible("K. Mbappé", "Kylian Mbappé", same_shirt=False))
+                self.assertTrue(_player_names_compatible("Bruno Fernandes", "Bruno Miguel Borges Fernandes", same_shirt=False))
+                self.assertTrue(_player_names_compatible("Marquinhos", "Marquinhos", same_shirt=False))
+
+                with self.db.transaction():
+                    # Two unrelated players sharing shirt_number=0 on m_lg1 & m_lg2 must NEVER merge!
+                    p_kaz_canon = self.db.execute("INSERT INTO core.players(name) VALUES ('A. Marochkin') RETURNING id").fetchone()[0]
+                    p_kaz_other = self.db.execute("INSERT INTO core.players(name) VALUES ('A. Tagybergen') RETURNING id").fetchone()[0]
+                    self.db.execute(
+                        """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+                           VALUES ('player','pitchapi','p_kaz001',%s,true), ('player','opta','op_kaz001',%s,true),
+                                  ('player','opta','op_kaz002',%s,true)""",
+                        (p_kaz_canon, p_kaz_canon, p_kaz_other),
+                    )
+                    for mid_zero in (m_lg1, m_lg2):
+                        self.db.execute(
+                            "INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (2025, %s, %s, %s, true, 0), (2025, %s, %s, %s, true, 0)",
+                            (mid_zero, seed["t_psg"], p_kaz_canon, mid_zero, seed["t_psg"], p_kaz_other),
+                        )
+                self.assertEqual(repair_duplicate_players(self.db, dry_run=True)["pairs_found"], 0)
+
+                # Test unmerge_incompatible_merges safely rolls back bad merges while keeping valid merges (Vitinha, Hakimi, Koke)
+                with self.db.transaction():
+                    self.db.execute("UPDATE core.players SET merged_into=%s, updated_at=now() WHERE id=%s", (p_kaz_canon, p_kaz_other))
+                    self.db.execute(
+                        "INSERT INTO core.entity_names(entity_type, entity_id, name, normalized, kind, source) VALUES ('player', %s, 'A. Tagybergen', 'a. tagybergen', 'source_spelling', 'opta') ON CONFLICT DO NOTHING",
+                        (p_kaz_canon,),
+                    )
+                unm_dry = unmerge_incompatible_merges(self.db, since="2020-01-01T00:00:00Z", dry_run=True)
+                self.assertEqual(unm_dry["found"], 1, unm_dry)
+                self.assertEqual(unm_dry["unmerged"], 0)
+                unm_real = unmerge_incompatible_merges(self.db, since="2020-01-01T00:00:00Z", dry_run=False)
+                self.assertEqual(unm_real["unmerged"], 1, unm_real)
+                self.assertIsNone(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (p_kaz_other,)).fetchone()[0])
+                # Valid merges (dup_vit -> p_vit, dup_hak -> p_hak, dup_kok -> p_kok) remain intact!
+                self.assertEqual(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (dup_vit,)).fetchone(), (p_vit,))
+                self.assertEqual(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (dup_hak,)).fetchone(), (p_hak,))
+                self.assertEqual(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (dup_kok,)).fetchone(), (p_kok,))
             finally:
                 self.db.execute("RESET ROLE")
 

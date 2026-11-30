@@ -1080,19 +1080,31 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
                     ) as copy:
                         for sid_, vmid_, _vtid, vpid_, xg_, npxg_, xgot_, xa_, gsaa_, xgot_f_ in pms_patch:
                             copy.write_row((sid_, vmid_, vpid_, xg_, npxg_, xgot_, xa_, gsaa_, xgot_f_))
+                    # PN-39 + Codex #310: UPDATE ONLY existing played core.player_match_stats rows (never insert phantom bench rows).
+                    # Refresh revised Opta metrics on Opta-owned matches; preserve calibrated non-NULL PitchAPI metrics on PitchAPI matches.
                     cur.execute(
                         """UPDATE core.player_match_stats t
-                           SET xg = coalesce(t.xg, v.xg),
-                               npxg = coalesce(t.npxg, v.npxg),
-                               xgot = coalesce(t.xgot, v.xgot),
-                               xa = coalesce(t.xa, v.xa),
-                               goals_prevented = coalesce(t.goals_prevented, v.goals_prevented),
-                               xgot_faced = coalesce(t.xgot_faced, v.xgot_faced),
+                           SET xg = CASE WHEN v.opta_owned THEN coalesce(v.xg, t.xg) ELSE coalesce(t.xg, v.xg) END,
+                               npxg = CASE WHEN v.opta_owned THEN coalesce(v.npxg, t.npxg) ELSE coalesce(t.npxg, v.npxg) END,
+                               xgot = CASE WHEN v.opta_owned THEN coalesce(v.xgot, t.xgot) ELSE coalesce(t.xgot, v.xgot) END,
+                               xa = CASE WHEN v.opta_owned THEN coalesce(v.xa, t.xa) ELSE coalesce(t.xa, v.xa) END,
+                               goals_prevented = CASE WHEN v.opta_owned THEN coalesce(v.goals_prevented, t.goals_prevented) ELSE coalesce(t.goals_prevented, v.goals_prevented) END,
+                               xgot_faced = CASE WHEN v.opta_owned THEN coalesce(v.xgot_faced, t.xgot_faced) ELSE coalesce(t.xgot_faced, v.xgot_faced) END,
                                updated_at = now()
                            FROM (
-                             SELECT DISTINCT ON (season_id, match_id, player_id) *
-                             FROM pg_temp._panna_xm_pms
-                             ORDER BY season_id, match_id, player_id
+                             SELECT d.*,
+                                    (fp.provider = 'opta' AND NOT EXISTS (
+                                      SELECT 1 FROM core.provider_ids pa
+                                      WHERE pa.entity_type = 'match' AND pa.provider = 'pitchapi'
+                                        AND pa.is_current AND pa.entity_id = d.match_id
+                                    )) AS opta_owned
+                             FROM (
+                               SELECT DISTINCT ON (season_id, match_id, player_id) *
+                               FROM pg_temp._panna_xm_pms
+                               ORDER BY season_id, match_id, player_id
+                             ) d
+                             LEFT JOIN ops.family_provenance fp
+                               ON fp.match_id = d.match_id AND fp.family = 'player_stats'
                            ) v
                            WHERE t.season_id = v.season_id
                              AND t.match_id = v.match_id
