@@ -1795,6 +1795,86 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
         claimed_canon.add(canon_pid)
         by_team_season += 1
 
+    # Step 2.6: Reclaim homonym mis-links (e.g. Marquinhos, Bruno Fernandes) where an Opta-only duplicate shares an
+    # exact (match_id, team_id) lineup with a canonical PitchAPI player that already carries another 'opta' key.
+    # Require compatible name + (same_shirt OR >= 2 shared matches), OR >= 2 shared same-shirt matches (nicknames).
+    reclaim_votes: dict[int, Counter] = defaultdict(Counter)
+    reclaim_shirt_only: dict[int, Counter] = defaultdict(Counter)
+    reclaim_shirt_ok: set[tuple[int, int]] = set()
+    reclaim_cnt: dict[tuple[int, int], int] = defaultdict(int)
+    for dup_pid, dup_name, dup_shirt, canon_pid, canon_name, canon_shirt, cnt in conn.execute(
+        """WITH opta_only AS (
+             SELECT pi.entity_id AS pid, p.name
+             FROM core.provider_ids pi
+             JOIN core.players p ON p.id = pi.entity_id AND p.merged_into IS NULL
+             WHERE pi.entity_type = 'player' AND pi.provider = 'opta' AND pi.is_current
+               AND NOT EXISTS (
+                 SELECT 1 FROM core.provider_ids pa
+                 WHERE pa.entity_type = 'player' AND pa.provider = 'pitchapi' AND pa.is_current AND pa.entity_id = pi.entity_id
+               )
+           ),
+           pitch_linked AS (
+             SELECT pi.entity_id AS pid, p.name
+             FROM core.provider_ids pi
+             JOIN core.players p ON p.id = pi.entity_id AND p.merged_into IS NULL
+             WHERE pi.entity_type = 'player' AND pi.provider = 'pitchapi' AND pi.is_current
+               AND EXISTS (
+                 SELECT 1 FROM core.provider_ids op
+                 WHERE op.entity_type = 'player' AND op.provider = 'opta' AND op.is_current AND op.entity_id = pi.entity_id
+               )
+           )
+           SELECT lp1.player_id, oo.name, lp1.shirt_number,
+                  lp2.player_id, pl.name, lp2.shirt_number,
+                  count(*)::int
+           FROM core.lineup_players lp1
+           JOIN opta_only oo ON oo.pid = lp1.player_id
+           JOIN core.lineup_players lp2
+             ON lp2.season_id = lp1.season_id AND lp2.match_id = lp1.match_id
+            AND lp2.team_id = lp1.team_id AND lp2.player_id <> lp1.player_id
+           JOIN pitch_linked pl ON pl.pid = lp2.player_id
+           WHERE lp1.season_id >= 2021
+           GROUP BY 1, 2, 3, 4, 5, 6"""
+    ).fetchall():
+        if dup_pid in merge_map or canon_pid in claimed_canon:
+            continue
+        same_shirt = dup_shirt is not None and canon_shirt is not None and dup_shirt == canon_shirt
+        if _player_names_compatible(dup_name or "", canon_name or "", same_shirt=same_shirt):
+            reclaim_votes[dup_pid][canon_pid] += (3 if same_shirt else 1) * cnt
+            reclaim_cnt[(dup_pid, canon_pid)] += cnt
+            if same_shirt:
+                reclaim_shirt_ok.add((dup_pid, canon_pid))
+            player_names[dup_pid] = dup_name or ""
+            player_names[canon_pid] = canon_name or ""
+        elif same_shirt:
+            reclaim_shirt_only[dup_pid][canon_pid] += cnt
+            player_names[dup_pid] = dup_name or ""
+            player_names[canon_pid] = canon_name or ""
+
+    by_reclaim = 0
+    reclaim_dups: set[int] = set()
+    rec_scored = []
+    for dup_pid in set(reclaim_votes) | set(reclaim_shirt_only):
+        v = reclaim_votes.get(dup_pid)
+        if v:
+            top = v.most_common(2)
+            cp = top[0][0]
+            if (len(top) == 1 or top[0][1] > top[1][1]) and ((dup_pid, cp) in reclaim_shirt_ok or reclaim_cnt[(dup_pid, cp)] >= 2):
+                rec_scored.append((top[0][1], dup_pid, cp))
+                continue
+        sv = reclaim_shirt_only.get(dup_pid)
+        if sv:
+            top = sv.most_common(2)
+            if top[0][1] >= 2 and (len(top) == 1 or top[0][1] > top[1][1]):
+                rec_scored.append((top[0][1], dup_pid, top[0][0]))
+    rec_scored.sort(key=lambda x: (-x[0], x[1], x[2]))
+    for _score, dup_pid, canon_pid in rec_scored:
+        if dup_pid in merge_map or canon_pid in claimed_canon:
+            continue
+        merge_map[dup_pid] = canon_pid
+        claimed_canon.add(canon_pid)
+        reclaim_dups.add(dup_pid)
+        by_reclaim += 1
+
     # Count phantom bench rows in core.player_match_stats created by load_xmetrics (PN-39)
     phantom_pms_found = conn.execute(
         """SELECT count(*)::int FROM core.player_match_stats
@@ -1811,6 +1891,7 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
         "by_lineup": by_lineup,
         "by_dob": by_dob,
         "by_team_season": by_team_season,
+        "by_reclaim": by_reclaim,
         "merged": 0,
         "phantom_pms_found": phantom_pms_found,
         "phantom_pms_deleted": 0,
@@ -1884,14 +1965,21 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
         with conn.transaction():
             with conn.cursor() as cur:
                 cur.execute("DROP TABLE IF EXISTS pg_temp._panna_merge_map")
-                cur.execute("CREATE TEMP TABLE _panna_merge_map (dup_pid integer PRIMARY KEY, canon_pid integer NOT NULL) ON COMMIT DROP")
-                with cur.copy("COPY pg_temp._panna_merge_map (dup_pid, canon_pid) FROM STDIN") as copy:
+                cur.execute("CREATE TEMP TABLE _panna_merge_map (dup_pid integer PRIMARY KEY, canon_pid integer NOT NULL, reclaim_opta boolean NOT NULL DEFAULT false) ON COMMIT DROP")
+                with cur.copy("COPY pg_temp._panna_merge_map (dup_pid, canon_pid, reclaim_opta) FROM STDIN") as copy:
                     for dp, cp in pairs:
-                        copy.write_row((dp, cp))
+                        copy.write_row((dp, cp, dp in reclaim_dups))
                 cur.execute("ANALYZE pg_temp._panna_merge_map")
 
-                # 5a. core.provider_ids: avoid UNIQUE(entity_type, entity_id, provider) collisions then rebind
+                # 5a. core.provider_ids: for homonym reclaims drop canon_pid's stale Opta key so dup_pid's verified key takes over,
+                # then avoid remaining UNIQUE(entity_type, entity_id, provider) collisions and rebind
                 t_sub = time.monotonic()
+                cur.execute(
+                    """DELETE FROM core.provider_ids c
+                       USING pg_temp._panna_merge_map m
+                       WHERE m.reclaim_opta
+                         AND c.entity_type = 'player' AND c.provider = 'opta' AND c.entity_id = m.canon_pid"""
+                )
                 cur.execute(
                     """DELETE FROM core.provider_ids d
                        USING pg_temp._panna_merge_map m
@@ -2062,7 +2150,10 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
 
     # Step 6: Clean agg.* tables AFTER core.* commits (zero race condition with live vega-v2-worker; no downtime required)
     agg_target = calc_conn or conn
-    can_del_agg = agg_target.execute(
+    has_agg_schema = agg_target.execute(
+        "SELECT has_schema_privilege(current_user, 'agg', 'USAGE')"
+    ).fetchone()[0]
+    can_del_agg = bool(has_agg_schema) and agg_target.execute(
         "SELECT has_table_privilege(current_user, 'agg.player_match_grades', 'DELETE')"
     ).fetchone()[0]
     if dup_ids_all and can_del_agg:

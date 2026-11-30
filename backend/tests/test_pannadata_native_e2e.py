@@ -1748,6 +1748,41 @@ class PannaDataNativeE2ETest(unittest.TestCase):
                 # Idempotent replay
                 replay_rep = repair_duplicate_players(self.db, dry_run=False)
                 self.assertEqual(replay_rep["merged"], 0)
+
+                # Homonym mis-link reclaim (e.g. Marquinhos / Bruno Fernandes): canon PitchAPI player already holds a
+                # wrong homonym Opta key while dup Opta-only player shares (match_id, team_id, shirt_number) with canon.
+                with self.db.transaction():
+                    self.db.execute(
+                        "UPDATE core.provider_ids SET provider_key='op_wrong_homonym' WHERE entity_type='player' AND provider='opta' AND entity_id=%s",
+                        (p_kok,),
+                    )
+                    dup_kok = self.db.execute("INSERT INTO core.players(name) VALUES ('Koke') RETURNING id").fetchone()[0]
+                    self.db.execute(
+                        "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('player','opta','op_kok_real',%s,true)",
+                        (dup_kok,),
+                    )
+                    self.db.execute(
+                        "INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (2025, %s, %s, %s, true, 6)",
+                        (m_lg1, seed["t_psg"], dup_kok),
+                    )
+                reclaim_dry = repair_duplicate_players(self.db, dry_run=True)
+                self.assertEqual(reclaim_dry["pairs_found"], 1, reclaim_dry)
+                self.assertEqual(reclaim_dry["by_reclaim"], 1, reclaim_dry)
+                reclaim_real = repair_duplicate_players(self.db, dry_run=False)
+                self.assertEqual(reclaim_real["merged"], 1, reclaim_real)
+                self.assertEqual(
+                    self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (dup_kok,)).fetchone(),
+                    (p_kok,),
+                )
+                self.assertEqual(
+                    self.db.execute("SELECT provider_key FROM core.provider_ids WHERE entity_type='player' AND provider='opta' AND entity_id=%s AND is_current", (p_kok,)).fetchone(),
+                    ("op_kok_real",),
+                )
+                self.assertEqual(
+                    self.db.execute("SELECT count(*) FROM core.lineup_players WHERE season_id=2025 AND match_id=%s AND shirt_number=6", (m_lg1,)).fetchone()[0],
+                    1,
+                )
+                self.assertEqual(repair_duplicate_players(self.db, dry_run=True)["pairs_found"], 0)
             finally:
                 self.db.execute("RESET ROLE")
 
