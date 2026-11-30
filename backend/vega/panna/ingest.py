@@ -835,6 +835,9 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
 
                 mins_played = g("minsPlayed")
                 touches = g("touches")
+                # PN-39: Skip unused bench substitutes (minsPlayed NULL/0 and touches NULL); they belong only in lineup_players.
+                if (mins_played is None or mins_played <= 0) and touches is None:
+                    continue
                 is_measured = bool(mins_played and mins_played > 0 and touches is not None)
                 is_gk = pos_id == 11
 

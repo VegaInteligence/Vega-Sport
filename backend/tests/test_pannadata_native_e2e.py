@@ -1470,6 +1470,13 @@ class PannaDataNativeE2ETest(unittest.TestCase):
                  "totalTackle": None, "totalClearance": None, "interception": 2, "ballRecovery": 5,
                  "goals": None, "goalAssist": None, "ontargetScoringAtt": None, "dispossessed": None,
                  "totalScoringAtt": 1, "shotOffTarget": 1, "duelLost": 1, "fouls": 1},
+                # PN-39: Unused bench sub (minsPlayed=None, touches=None) must NOT be inserted into player_match_stats!
+                {"match_id": "om_lg1", "team_id": "ot_psg", "player_id": "op_gul", "player_name": "A. Güler",
+                 "position": "Substitute", "shirt_number": 15, "minsPlayed": None, "touches": None,
+                 "accuratePass": None, "totalPass": None, "totalFinalThirdPasses": None,
+                 "totalTackle": None, "totalClearance": None, "interception": None, "ballRecovery": None,
+                 "goals": None, "goalAssist": None, "ontargetScoringAtt": None, "dispossessed": None,
+                 "totalScoringAtt": None, "shotOffTarget": None, "duelLost": None, "fouls": None},
             ])
             # opta_xmetrics_bymatch.parquet: includes bench player op_gul on om_lg1 (not in player_match_stats!)
             _write_rows("opta_xmetrics_bymatch.parquet", [
