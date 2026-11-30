@@ -98,7 +98,7 @@ def run(conn, get, scope, now):
     if scope != f'transfermarkt:{VINTAGE.isoformat()}':
         raise SourceError('INVALID_SCOPE')
     rows = load()
-    players = conn.execute('SELECT id, name, short_name, birth_date FROM core.players').fetchall()
+    players = conn.execute('SELECT id, name, short_name, birth_date FROM core.players WHERE merged_into IS NULL').fetchall()
     existing = dict(conn.execute('SELECT source_player_id, player_id FROM core.player_fact_observations WHERE source=%s', (SOURCE,)).fetchall())
     # Limit the potentially large match scan to players whose names occur in the snapshot
     # and whose birth dates do not already establish an exact identity.
