@@ -17,6 +17,7 @@ import "../src/filter-bar.css";
 import "../src/skeletons.css";
 // Consent: the Vercel measurement waits for « Accepter » in Europe (src/services/consent.js).
 import Consent from "../src/components/Consent.jsx";
+import ThemeRecovery from "../src/components/ThemeRecovery.jsx";
 import "../src/consent.css";
 const siteUrl = "https://vegasport.vercel.app";
 // Raised with every new drawing of the icon, so no browser keeps the old one.
@@ -31,7 +32,7 @@ const themeColors = { dark: "#0E0F12", light: "#F6F8FB" };
 // as soon as its address or its colour has changed under it (at hydration, at every navigation):
 // the page then named favicon.svg, which follows the system's colours, and the dark theme's
 // colour beside the light one's, or in its place.
-const themeScript = `var t="dark",s=null,q=null;try{s=localStorage.getItem("statarena.theme")}catch{}try{q=window.matchMedia("(prefers-color-scheme: light)")}catch{}if(s==="light"||s==="dark")t=s;else if(q&&q.matches)t="light";try{document.documentElement.dataset.theme=t}catch{}try{window.__vegaSetFavicon=function(theme){var link=document.getElementById("vega-icon");if(!link){link=document.createElement("link");link.id="vega-icon";link.rel="icon";link.type="image/svg+xml";link.setAttribute("sizes","any");document.head.appendChild(link)}link.href="/branding/vega/icon-"+(theme==="light"?"light":"dark")+".svg?v=${faviconVersion}"};window.__vegaSetFavicon(t)}catch{}try{window.__vegaSetThemeColor=function(theme){var meta=document.getElementById("vega-theme-color")||document.createElement("meta");meta.id="vega-theme-color";meta.name="theme-color";meta.content=theme==="light"?"${themeColors.light}":"${themeColors.dark}";if(!meta.parentNode)document.head.appendChild(meta)};window.__vegaSetThemeColor(t)}catch{}try{q.addEventListener("change",function(){var c=null;try{c=localStorage.getItem("statarena.theme")}catch{}if(c==="light"||c==="dark")return;var n=q.matches?"light":"dark",r=document.documentElement;if(r.dataset.theme===n)return;r.dataset.theme=n;window.__vegaSetFavicon(n);window.__vegaSetThemeColor(n);window.dispatchEvent(new CustomEvent("vega:theme",{detail:n}))})}catch{}`;
+const themeScript = `var t="dark",s=null,q=null;try{s=localStorage.getItem("statarena.theme")}catch{}try{q=window.matchMedia("(prefers-color-scheme: light)")}catch{}if(s==="light"||s==="dark")t=s;else if(q&&q.matches)t="light";try{document.documentElement.dataset.theme=t}catch{}try{window.__vegaSetFavicon=function(theme){var link=document.getElementById("vega-icon");if(!link){link=document.createElement("link");link.id="vega-icon";link.rel="icon";link.type="image/svg+xml";link.setAttribute("sizes","any");document.head.appendChild(link)}link.href="/branding/vega/icon-"+(theme==="light"?"light":"dark")+".svg?v=${faviconVersion}"};window.__vegaSetFavicon(t)}catch{}try{window.__vegaSetThemeColor=function(theme){var meta=document.getElementById("vega-theme-color")||document.createElement("meta");meta.id="vega-theme-color";meta.name="theme-color";meta.content=theme==="light"?"${themeColors.light}":"${themeColors.dark}";if(!meta.parentNode)document.head.appendChild(meta)};window.__vegaSetThemeColor(t)}catch{}try{q.addEventListener("change",function(){var c=null;try{c=localStorage.getItem("statarena.theme")}catch{}if(c!=="light"&&c!=="dark"&&c!=="system")c=window.__vegaThemeChoice;if(c==="light"||c==="dark")return;var n=q.matches?"light":"dark",r=document.documentElement;if(r.dataset.theme===n)return;r.dataset.theme=n;window.__vegaSetFavicon(n);window.__vegaSetThemeColor(n);window.dispatchEvent(new CustomEvent("vega:theme",{detail:n}))})}catch{}`;
 // The share picture: the wordmark on a frame of the presentation film (public/branding/vega/).
 const shareImage = "/branding/vega/share-1200x630.jpg";
 const description = "Vega Intelligence : statistiques de football, analyses de matchs, joueurs et compétitions.";
@@ -99,6 +100,7 @@ export default function RootLayout({ children }) {
         <script id="vega-theme" dangerouslySetInnerHTML={{ __html: themeScript }} />
       </head>
       <body>
+        <ThemeRecovery />
         <Consent />
         <Suspense fallback={<ShellFallback />}>
           <Providers>{children}</Providers>
