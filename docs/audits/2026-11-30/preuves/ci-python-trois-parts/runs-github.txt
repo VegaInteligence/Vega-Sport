@@ -1,0 +1,13 @@
+# Durées des jobs « Suites » (secondes, du début à la fin du job), lues le 30 nov. 2026 par
+#   gh run view <run> --json jobs,createdAt,updatedAt,conclusion
+# wall : de la création du run à sa dernière mise à jour (attente d'un runner comprise).
+# Les six derniers runs complets de main, Python en deux parts :
+46433496304 main success  wall 392 s | max 381 s (python-1) | sum 1776 s | api=206  deploy-1=188  deploy-2=194  deploy-3=208  deploy-4=219  python-1=381  python-2=380
+46400636475 main success  wall 389 s | max 379 s (python-2) | sum 1740 s | api=215  deploy-1=173  deploy-2=195  deploy-3=170  deploy-4=247  python-1=361  python-2=379
+46393933328 main success  wall 306 s | max 293 s (python-2) | sum 1775 s | api=242  deploy-1=231  deploy-2=257  deploy-3=230  deploy-4=230  python-1=292  python-2=293
+46387458747 main success  wall 507 s | max 364 s (python-2) | sum 1861 s | api=239  deploy-1=178  deploy-2=261  deploy-3=228  deploy-4=237  python-1=354  python-2=364
+46386750546 main success  wall 421 s | max 410 s (python-1) | sum 1815 s | api=208  deploy-1=179  deploy-2=230  deploy-3=174  deploy-4=244  python-1=410  python-2=370
+46334083068 main success  wall 391 s | max 375 s (python-2) | sum 1735 s | api=225  deploy-1=161  deploy-2=237  deploy-3=219  deploy-4=179  python-1=339  python-2=375
+# Le second run de la PR 286 (28 nov., commit 8d0b11af13, fermée sans fusion) : Python en trois parts, Deploy en six.
+# Son échec est celui du test du site R3, corrigé depuis dans main.
+46166293087 PR286 failure  wall 354 s | max 341 s (api) | sum 2816 s | api=341  deploy-1=287  deploy-2=254  deploy-3=335  deploy-4=330  deploy-5=336  deploy-6=236  python-1=233  python-2=225  python-3=239

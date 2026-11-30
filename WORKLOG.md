@@ -16,6 +16,16 @@
 - **Validation** (preuves : `docs/audits/2026-11-29/preuves/vague2-worker-bdd/EVIDENCE.md`) : suite rouge-avant-code `test_vague2_worker_optimisations.py` **18/18** (`4,97 s`), enchaînement `test_gh305_replacement_perf → test_vague2_worker_optimisations → test_schema → test_calculator` **46/46**, suites pures/infra/alertes/médias **105/105**, suites BDD/worker/CI/Panna séquentielles sur PostgreSQL 18.7 **380/380**, `node --check bridge.mjs` OK, conteneur `vega-vague2-pg` détruit.
 - **Prochaine action** : pousser `perf/vague2-worker-bdd`, ouvrir la PR fermant les 10 issues, suivre CI GitHub Actions + revue Codex, puis attendre le feu vert utilisateur avant merge et déploiement AWS (`192` + `worker.yaml` + `alerts.yaml`).
 
+## CI : les suites Python en trois parts (30 novembre 2026, branche `ci/python-trois-parts`)
+
+- Demande (30 nov.) : refaire depuis main le passage du Python à trois parts, resté dans la PR #286 fermée sans fusion le 29 nov. après la fusion de #301 (qui a repris la répartition test par test du Deploy et accéléré ses outils simulés). Linear non consulté (règle de l'utilisateur pour ce dossier).
+- Constat : sur les six derniers runs complets de main, le job le plus lent est chaque fois une part Python (293 à 410 s ; Deploy 161 à 261 s, API 206 à 242 s). 672 s de tests Python à deux parts au run 46433496304, contre 362 s le 28 nov.
+- Fait : `changed_suites.PARTS` passe le Python de 2 à 3 parts ; `durations.json` refait sur les six journaux du run 46433496304 (224 s par part Python, 166 s par part du Deploy, aucune unité inconnue). `ci.yml` n'a pas à changer.
+- Tests d'abord : `test_ci_zones.py` g et i2 modifiés, 2 échecs avant, 27/27 après.
+- Vérifié en local (PostgreSQL 18.6 en UTC) : les trois parts passent, 1 368 tests joués une fois chacun, neuf sautés par les limites du poste. Preuves : `docs/audits/2026-11-30/preuves/ci-python-trois-parts/EVIDENCE.md`.
+- **Non vérifié** : les durées dans GitHub Actions (attendu : environ 4 min 30 s par part Python contre 6 min 20 s) ; les parts du Deploy, dont la répartition change avec les poids, ne sont pas rejouées en local (Docker absent ce jour-là).
+- Compromis : un job de plus par run complet. L'auteur de #301 avait écarté l'ajout de runners en fermant #286 ; l'utilisateur a demandé cette PR en le sachant.
+
 ## Lot 1C — SSR des fiches (`#128`) & SEO / Open Graph 1200×630 (`#130`) — GH #128 / VI-68, GH #130 / VI-70 (29 novembre 2026, branche `feat/lot1c-ssr-seo`)
 
 - **Objectif & validation maquette** ([GitHub #128](https://github.com/VegaInteligence/Vega-Sport/issues/128) / [VI-68](https://linear.app/vegainteligence/issue/VI-68), [GitHub #130](https://github.com/VegaInteligence/Vega-Sport/issues/130) / [VI-70](https://linear.app/vegainteligence/issue/VI-70)) : maquette interactive `lot1c-ssr-seo-mockup.html` validée explicitement par l'utilisateur (« je valide continue le taff ») avant implémentation.
