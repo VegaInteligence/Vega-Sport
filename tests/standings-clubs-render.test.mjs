@@ -5,6 +5,8 @@ import fs from "node:fs/promises";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { defaultI18nStub } from "./support/render-component.mjs";
+import * as i18nEngine from "../dashboard/frontend/src/i18n/engine.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(path.join(root, "dashboard/package.json"));
@@ -82,6 +84,8 @@ test("each standings team links to its matching profile or a source-backed fallb
       await import("../dashboard/frontend/src/services/standings-zones.js"),
     "../services/competition-standings.js":
       await import("../dashboard/frontend/src/services/competition-standings.js"),
+    "../i18n/I18nProvider.jsx": defaultI18nStub,
+    "../i18n/engine.js": i18nEngine,
   };
   const filename = path.join(
     root,

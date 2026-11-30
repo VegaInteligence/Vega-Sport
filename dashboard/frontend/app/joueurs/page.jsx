@@ -10,6 +10,7 @@ import {
   entityMetadata,
   safeJsonLd,
 } from "../../src/server/seo.js";
+import { getServerLanguage } from "../../src/i18n/server.js";
 
 const first = (value) => (Array.isArray(value) ? value[0] : value) || "";
 
@@ -22,12 +23,12 @@ const loadPlayerBootstrap = cache(async (id, season, v) => {
 });
 
 export async function generateMetadata({ searchParams }) {
-  const values = await searchParams;
+  const [values, lang] = await Promise.all([searchParams, getServerLanguage()]);
   const id = resolveEntityId("player", first(values?.id));
   const bootstrap = id
     ? await loadPlayerBootstrap(id, first(values?.season), first(values?.v))
     : null;
-  return entityMetadata("player", id, bootstrap?.entityReady || null);
+  return entityMetadata("player", id, bootstrap?.entityReady || null, lang);
 }
 
 export default async function PlayersRoute({ searchParams }) {

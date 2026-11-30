@@ -14,16 +14,35 @@ import {
   PLAYERS_PER_PAGE,
   PROVISIONAL_SHORT,
   RANKING_ROLES,
+  ROLE_LABEL,
   useClubRanking,
   useWholeRanking,
 } from "../services/power-ranking.js";
 import { Term } from "../components/Hint.jsx";
 import { powerRankingTarget } from "../services/preference-effects.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
-const TABS = [
-  ["players", "Joueurs"],
-  ["clubs", "Clubs"],
-];
+const ROLE_BY_LABEL = Object.fromEntries(
+  Object.entries(ROLE_LABEL).map(([id, label]) => [label, id]),
+);
+function roleLabelFor(id, fallback, t) {
+  if (!id) return t("ranking.allPositions");
+  const key = `ranking.role.${id}`;
+  const translated = t(key);
+  return translated === key ? fallback : translated;
+}
+function positionLabelFor(entry, t) {
+  const id = entry?.role || ROLE_BY_LABEL[entry?.position];
+  if (!id) return entry?.position || "";
+  const key = `ranking.position.${id}`;
+  const translated = t(key);
+  return translated === key ? entry?.position || "" : translated;
+}
+function provisionalLabelFor(reason, t) {
+  const key = `ranking.provisional.${reason}`;
+  const translated = t(key);
+  return translated === key ? PROVISIONAL_SHORT[reason] : translated;
+}
 
 /** The page's state lives in its URL, so a view can be shared. */
 function useUrlState(key, fallback, allowed) {
@@ -79,6 +98,7 @@ function TopThree({ rows, label, children }) {
 
 function PlayersTab({ season, role }) {
   const f = useFootball();
+  const { t } = useI18n();
   const [page, setPage] = useState(1);
   useEffect(() => setPage(1), [role]);
   const resource = useWholeRanking(season, { page, role });
@@ -90,11 +110,11 @@ function PlayersTab({ season, role }) {
   const head = (
     <thead>
       <tr>
-        <th scope="col"><Term>Rang</Term></th>
-        <th scope="col"><Term>Joueur</Term></th>
-        <th scope="col"><Term>Poste</Term></th>
-        <th scope="col"><Term>Club</Term></th>
-        <th scope="col" className="power-score-head"><Term hint="Score Vega sur 100 : ce qu’il apporte, corrigé du niveau où il joue. En début de saison, sa saison précédente compte encore un peu.">Score</Term></th>
+        <th scope="col"><Term label="Rang">{t("ranking.rank")}</Term></th>
+        <th scope="col"><Term label="Joueur">{t("home.colPlayer")}</Term></th>
+        <th scope="col"><Term label="Poste">{t("home.colPosition")}</Term></th>
+        <th scope="col"><Term label="Club">{t("ranking.club")}</Term></th>
+        <th scope="col" className="power-score-head"><Term hint={t("ranking.playerScoreHint")}>{t("home.colScore")}</Term></th>
       </tr>
     </thead>
   );
@@ -102,7 +122,7 @@ function PlayersTab({ season, role }) {
   return (
     <>
       {top && (
-        <TopThree rows={top} label="Les trois premiers">
+        <TopThree rows={top} label={t("ranking.topThreePlayersAria")}>
           {(r) => (
             <>
               <Link className="power-top3-who" href={f.href("/joueurs/", { id: r.playerId })} prefetch={false}>
@@ -111,11 +131,11 @@ function PlayersTab({ season, role }) {
                   <strong>{r.name}</strong>
                   <small>
                     {r.teamImageUrl && <Media name={r.team} url={r.teamImageUrl} />}
-                    {r.team || "—"} · {r.position}
+                    {r.team || "—"} · {positionLabelFor(r, t)}
                   </small>
                   {r.provisionalReason && (
-                    <em className="power-top3-provisional" title="Rang provisoire">
-                      {PROVISIONAL_SHORT[r.provisionalReason]}
+                    <em className="power-top3-provisional" title={t("ranking.provisionalRank")}>
+                      {provisionalLabelFor(r.provisionalReason, t)}
                     </em>
                   )}
                 </span>
@@ -125,11 +145,14 @@ function PlayersTab({ season, role }) {
           )}
         </TopThree>
       )}
-      <Card title="Classement des joueurs">
+      <Card title={t("ranking.playersTitle")}>
         <p className="card-note">
           {body
-            ? `${number(body.total)} joueurs classés${role ? " à ce poste" : ""} · un rang provisoire est marqué, avec sa raison`
-            : "Tous les joueurs qui ont joué cette saison, classés par leur score Vega"}
+            ? t("ranking.playersRankedCount", {
+                count: number(body.total),
+                roleSuffix: role ? t("ranking.atThisPosition") : "",
+              })
+            : t("ranking.playersFallbackNote")}
         </p>
         <div className="table-scroll">
           <table className="data-table power-ranking-table">
@@ -142,13 +165,13 @@ function PlayersTab({ season, role }) {
                   <td colSpan={5}>
                     {resource.error}{" "}
                     <button className="button button-secondary" onClick={resource.retry}>
-                      Réessayer
+                      {t("errors.retry")}
                     </button>
                   </td>
                 </tr>
               ) : !body?.rows?.length ? (
                 <tr>
-                  <td colSpan={5}>Aucun classement publié pour cette sélection.</td>
+                  <td colSpan={5}>{t("ranking.noSelectionRanking")}</td>
                 </tr>
               ) : (
                 tableRows.map((r) => (
@@ -159,11 +182,15 @@ function PlayersTab({ season, role }) {
                         <Media name={r.name} url={r.imageUrl} className="player-avatar" />
                         <span>
                           <strong>{r.name}</strong>
-                          {r.provisionalReason && <small title="Rang provisoire">{PROVISIONAL_SHORT[r.provisionalReason]}</small>}
+                          {r.provisionalReason && (
+                            <small title={t("ranking.provisionalRank")}>
+                              {provisionalLabelFor(r.provisionalReason, t)}
+                            </small>
+                          )}
                         </span>
                       </Link>
                     </td>
-                    <td className="power-muted">{r.position}</td>
+                    <td className="power-muted">{positionLabelFor(r, t)}</td>
                     <td className="power-club">
                       {r.teamId ? (
                         <Link href={f.href("/clubs/", { id: r.teamId })} prefetch={false}>
@@ -186,7 +213,7 @@ function PlayersTab({ season, role }) {
             </tbody>
           </table>
         </div>
-        <Pager page={page} total={pages} onChange={setPage} label="Pages du classement" />
+        <Pager page={page} total={pages} onChange={setPage} label={t("ranking.pagesAria")} />
       </Card>
     </>
   );
@@ -194,6 +221,7 @@ function PlayersTab({ season, role }) {
 
 function ClubsTab({ season }) {
   const f = useFootball();
+  const { t } = useI18n();
   const resource = useClubRanking(season);
   // Effect 12: the table opens at the visitor's country's first club (scrolled to it, nothing added); never
   // after the visitor scrolled, nor with an anchor in the address.
@@ -209,7 +237,7 @@ function ClubsTab({ season }) {
   return (
     <>
     {top && (
-      <TopThree rows={top} label="Les trois premiers clubs">
+      <TopThree rows={top} label={t("ranking.topThreeClubsAria")}>
         {(r) => (
           <>
             <Link className="power-top3-who" href={f.href("/clubs/", { id: r.teamId })} prefetch={false}>
@@ -221,27 +249,24 @@ function ClubsTab({ season }) {
                 </small>
               </span>
             </Link>
-            {r.score == null ? "—" : <Score value={r.score} digits={0} title="Score du club sur 100" />}
+            {r.score == null ? "—" : <Score value={r.score} digits={0} title={t("ranking.clubScoreTitle")} />}
           </>
         )}
       </TopThree>
     )}
-    <Card title="Classement des clubs">
-      <p className="card-note">
-        Force de chaque club, mesurée par son Elo sur tous ses matchs ; la variation porte sur la saison. Le score sur 100 est sa
-        chance de battre un club moyen des premières divisions mesurées sur terrain neutre, un nul comptant pour moitié.
-      </p>
+    <Card title={t("ranking.clubsTitle")}>
+      <p className="card-note">{t("ranking.clubsNote")}</p>
       <div className="table-scroll">
         <table className="data-table power-ranking-table">
           <thead>
             <tr>
-              <th scope="col"><Term>Rang</Term></th>
-              <th scope="col"><Term>Club</Term></th>
-              <th scope="col"><Term>Pays</Term></th>
-              <th scope="col"><Term hint="Force du club (Elo) ramenée sur 100.">Score</Term></th>
-              <th scope="col"><Term>Elo</Term></th>
-              <th scope="col"><Term>Variation</Term></th>
-              <th scope="col"><Term>Matchs</Term></th>
+              <th scope="col"><Term label="Rang">{t("ranking.rank")}</Term></th>
+              <th scope="col"><Term label="Club">{t("ranking.club")}</Term></th>
+              <th scope="col"><Term label="Pays">{t("ranking.country")}</Term></th>
+              <th scope="col"><Term hint={t("ranking.clubScoreHint")}>{t("home.colScore")}</Term></th>
+              <th scope="col"><Term label="Elo">Elo</Term></th>
+              <th scope="col"><Term label="Variation">{t("ranking.variation")}</Term></th>
+              <th scope="col"><Term label="Matchs">{t("ranking.matches")}</Term></th>
             </tr>
           </thead>
           <tbody>
@@ -249,7 +274,7 @@ function ClubsTab({ season }) {
               <SkeletonRows columns={7} />
             ) : !resource.value?.length ? (
               <tr>
-                <td colSpan={7}>{resource.error || "Aucun classement publié pour cette saison."}</td>
+                <td colSpan={7}>{resource.error || t("ranking.noSeasonRanking")}</td>
               </tr>
             ) : (
               (top ? resource.value.slice(3) : resource.value).map((r) => (
@@ -262,7 +287,7 @@ function ClubsTab({ season }) {
                     </Link>
                   </td>
                   <td>{r.country || "—"}</td>
-                  <td>{r.score == null ? "—" : <Score value={r.score} digits={0} title="Score du club sur 100" />}</td>
+                  <td>{r.score == null ? "—" : <Score value={r.score} digits={0} title={t("ranking.clubScoreTitle")} />}</td>
                   <td>{number(r.elo, 0)}</td>
                   <td>{r.eloChange == null ? "—" : `${r.eloChange > 0 ? "+" : ""}${number(r.eloChange, 0)}`}</td>
                   <td>{number(r.matches)}</td>
@@ -279,20 +304,26 @@ function ClubsTab({ season }) {
 
 export default function PowerRankingPage() {
   const f = useFootball(),
+    { t } = useI18n(),
     seasons = f.manifest?.seasons || [];
   const [tab, setTab] = useUrlState("tab", "players", ["players", "clubs"]);
   const [role, setRole] = useUrlState("role", "", RANKING_ROLES.map(([id]) => id));
-  const roleLabel = RANKING_ROLES.find(([id]) => id === role)?.[1] || "Tous les postes";
+  const roleEntry = RANKING_ROLES.find(([id]) => id === role);
+  const roleLabel = roleLabelFor(role, roleEntry?.[1], t);
+  const tabs = [
+    ["players", t("nav.players")],
+    ["clubs", t("nav.clubs")],
+  ];
   // The bar on the title's line (§ 87): the season, and the position for the players.
   const bar = (seasons.length > 1 || tab === "players") && (
     <div className="home-settings power-bar">
       {seasons.length > 1 && (
-        <SeasonSelect bare label="Saison" value={f.season} seasons={seasons.map((s) => s.id)} onChange={f.changeSeason} />
+        <SeasonSelect bare label={t("home.seasonLabel")} value={f.season} seasons={seasons.map((s) => s.id)} onChange={f.changeSeason} />
       )}
       {tab === "players" && (
-        <SettingsPicker pane="role" icon="players" label="Poste" text={roleLabel} value={role} bare>
+        <SettingsPicker pane="role" icon="players" label={t("home.colPosition")} text={roleLabel} value={role} bare>
           {(close) => (
-            <div className="home-settings-seasons" role="group" aria-label="Poste">
+            <div className="home-settings-seasons" role="group" aria-label={t("home.colPosition")}>
               {RANKING_ROLES.map(([id, label]) => (
                 <button
                   key={id || "all"}
@@ -304,7 +335,7 @@ export default function PowerRankingPage() {
                     close();
                   }}
                 >
-                  {label}
+                  {roleLabelFor(id, label, t)}
                 </button>
               ))}
             </div>
@@ -314,9 +345,9 @@ export default function PowerRankingPage() {
     </div>
   );
   return (
-    <Layout path="/power-ranking/" title="Power Ranking" className="power-ranking-page" actions={bar} loader={<RankingSkeleton kind="power" />}>
+    <Layout path="/power-ranking/" title={t("nav.powerRanking")} className="power-ranking-page" actions={bar} loader={<RankingSkeleton kind="power" />}>
       <div className="power-tabs">
-        <Segments label="Classement" value={tab} items={TABS} onChange={setTab} />
+        <Segments label={t("home.rankingLabel")} value={tab} items={tabs} onChange={setTab} />
       </div>
       {tab === "players" ? <PlayersTab season={f.season} role={role} /> : <ClubsTab season={f.season} />}
     </Layout>

@@ -42,6 +42,7 @@ import { nationalTeamLabel } from "../services/national-flags.js";
 import { trophyArt } from "../services/trophy-art.js";
 import { FEATURED_EUROPE_IDS } from "../services/competition-selector.js";
 import { seasonSnapshotFixtures } from "../services/season-snapshot-fixtures.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 /**
  * A collected competition's page. A cup's (`hasKnockout`) has the edition's head: the page that holds it may offer a
  * sister competition's editions in the same selector (`editions`, `onEdition`: the World Cup's archive), open a view
@@ -66,6 +67,7 @@ export default function CompetitionEdition({
 }) {
   const titled = useEditionPage();
   const f = useFootball();
+  const { t } = useI18n();
   // The five big leagues also offer their archived seasons, 2010/11–2020/21 (services/league-history.js).
   const seasons = withHistorySeasons(competition);
   const [season, setSeason] = useState(
@@ -243,22 +245,22 @@ export default function CompetitionEdition({
   }, [noRace]);
   const views = archived
     ? [
-        ["standings", "Classement"],
-        ["matches", "Matchs"],
-        ["players", "Joueurs"],
+        ["standings", t("competitions.standingsTab")],
+        ["matches", t("ranking.matches")],
+        ["players", t("nav.players")],
       ]
     : worldCup
       ? [
-          ["bracket", "Tableau"],
-          ["standings", "Groupes"],
-          ["matches", "Matchs"],
+          ["bracket", t("competitions.bracketTab")],
+          ["standings", t("competitions.groupsTab")],
+          ["matches", t("ranking.matches")],
         ]
       : [
-          ["standings", "Classement"],
-          ["matches", "Matchs"],
-          ...(hasKnockout ? [["bracket", "Tableau"]] : []),
-          ...(projection ? [["projection", "Projection"]] : []),
-          ...(hasRace ? [["players", "Joueurs"]] : []),
+          ["standings", t("competitions.standingsTab")],
+          ["matches", t("ranking.matches")],
+          ...(hasKnockout ? [["bracket", t("competitions.bracketTab")]] : []),
+          ...(projection ? [["projection", t("competitions.projectionTab")]] : []),
+          ...(hasRace ? [["players", t("nav.players")]] : []),
         ];
   // Every competition, league or cup, has the edition's head on one row (#61).
   const editionHead = !day;
@@ -278,7 +280,7 @@ export default function CompetitionEdition({
       imageUrl={imageUrl}
       name={competition.name}
       heading={heading}
-      label="Saison de compétition"
+      label={t("competitions.seasonAria")}
       season={String(season)}
       onSeason={pickSeason}
       editions={
@@ -300,7 +302,7 @@ export default function CompetitionEdition({
         <Segments
           value={view}
           onChange={changeView}
-          label="Vue de la compétition"
+          label={t("competitions.viewAria")}
           items={views}
         />
       )}
@@ -318,7 +320,7 @@ export default function CompetitionEdition({
         }
       >
         <Card
-          title={editionHead ? null : "Calendrier par date"}
+          title={editionHead ? null : t("competitions.calendarByDate")}
           className={
             "competition-detail" + (editionHead ? " edition-card" : "")
           }
@@ -349,7 +351,7 @@ export default function CompetitionEdition({
               season={seasonLabel(season)}
             />
           ) : supported && view === "projection" && !projectionState.settled ? (
-            <Skeleton label="Chargement de la projection…" lines={8} />
+            <Skeleton label={t("competitions.loadingProjection")} lines={8} />
           ) : supported && view === "projection" && projection ? (
             <SeasonProjection
               projection={projection}
@@ -405,20 +407,20 @@ export default function CompetitionEdition({
                             setStatus(v);
                             setPage(1);
                           }}
-                          label="Statut des rencontres"
+                          label={t("competitions.matchStatusAria")}
                           items={[
-                            ["finished", "Résultats"],
-                            ["not_started", "À venir"],
-                            ["all", "Tous"],
+                            ["finished", t("calendar.results")],
+                            ["not_started", t("calendar.upcoming")],
+                            ["all", t("ui.allMasculine")],
                           ]}
                         />
                         {!day && (
                           <p className="competition-matches-order">
                             {status === "finished"
-                              ? "Les résultats les plus récents en premier"
+                              ? t("competitions.orderRecentFirst")
                               : status === "not_started"
-                                ? "Les prochaines rencontres en premier"
-                                : "Résultats récents, puis rencontres à venir"}
+                                ? t("competitions.orderUpcomingFirst")
+                                : t("competitions.orderMixed")}
                           </p>
                         )}
                         {rows
@@ -429,8 +431,8 @@ export default function CompetitionEdition({
                         {!rows.length && (
                           <Empty>
                             {status === "finished"
-                              ? "Aucun match terminé disponible pour cette saison."
-                              : "Aucune rencontre collectée."}
+                              ? t("competitions.noFinishedSeason")
+                              : t("competitions.noMatchesCollected")}
                           </Empty>
                         )}
                         <Pager

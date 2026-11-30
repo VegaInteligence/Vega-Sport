@@ -7,16 +7,46 @@ const SECTIONS = {
   player: {
     path: "/joueurs",
     title: "Joueurs",
+    titles: {
+      fr: "Joueurs",
+      en: "Players",
+      es: "Jugadores",
+      de: "Spieler",
+      it: "Giocatori",
+      nl: "Spelers",
+      pt: "Jogadores",
+      ru: "Игроки",
+    },
     description: "Classements, notes Vega, profils et statistiques détaillées des joueurs de football.",
   },
   club: {
     path: "/clubs",
     title: "Clubs",
+    titles: {
+      fr: "Clubs",
+      en: "Clubs",
+      es: "Clubes",
+      de: "Klubs",
+      it: "Club",
+      nl: "Clubs",
+      pt: "Clubes",
+      ru: "Клубы",
+    },
     description: "Analyses, Power Ranking, style de jeu, effectifs et statistiques des clubs européens.",
   },
   match: {
     path: "/matchs",
     title: "Calendrier",
+    titles: {
+      fr: "Calendrier",
+      en: "Calendar",
+      es: "Calendario",
+      de: "Kalender",
+      it: "Calendario",
+      nl: "Kalender",
+      pt: "Calendário",
+      ru: "Календарь",
+    },
     description: "Calendrier, scores, expected goals (xG), probabilités et notes individuelles des matchs.",
   },
 };
@@ -78,23 +108,24 @@ function matchDescription(seo) {
   return `${parts.join(" · ")}.`;
 }
 
-export function entityMetadata(kind, id, entityReady) {
+export function entityMetadata(kind, id, entityReady, lang = "fr") {
   const section = SECTIONS[kind];
+  const localizedTitle = section.titles?.[lang] || section.title;
   if (!id || !entityReady?.seo) {
     const canonical = id ? `${section.path}?id=${encodeURIComponent(id)}` : section.path;
     return {
-      title: section.title,
+      title: localizedTitle,
       description: section.description,
       alternates: { canonical },
       openGraph: {
-        title: `${section.title} — Vega Intelligence`,
+        title: `${localizedTitle} — Vega Intelligence`,
         description: section.description,
         url: canonical,
         images: [{ url: SHARE_IMAGE, width: 1200, height: 630, alt: "Vega Intelligence" }],
       },
       twitter: {
         card: "summary_large_image",
-        title: `${section.title} — Vega Intelligence`,
+        title: `${localizedTitle} — Vega Intelligence`,
         description: section.description,
         images: [SHARE_IMAGE],
       },

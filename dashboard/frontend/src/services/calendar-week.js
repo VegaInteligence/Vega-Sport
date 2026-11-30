@@ -227,25 +227,83 @@ const SHORT_MONTHS = [
 ];
 const noon = (day) => new Date(`${day}T12:00:00Z`);
 const capital = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+const normalizeSpace = (text) => String(text).replace(/[\u00a0\u2009\u202f]/g, " ");
+
+const CAL_LOCALES = {
+  fr: "fr-FR",
+  en: "en-GB",
+  es: "es-ES",
+  de: "de-DE",
+  it: "it-IT",
+  nl: "nl-NL",
+  pt: "pt-BR",
+  ru: "ru-RU",
+};
+const TODAY_LABELS = {
+  fr: "Aujourd’hui",
+  en: "Today",
+  es: "Hoy",
+  de: "Heute",
+  it: "Oggi",
+  nl: "Vandaag",
+  pt: "Hoje",
+  ru: "Сегодня",
+};
+const calFmtCache = new Map();
+function calFmt(lang, key, options) {
+  const locale = CAL_LOCALES[lang] || "fr-FR";
+  const cacheKey = `${locale}:${key}`;
+  let fmt = calFmtCache.get(cacheKey);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(locale, { ...options, timeZone: "UTC" });
+    calFmtCache.set(cacheKey, fmt);
+  }
+  return fmt;
+}
 
 /** « Vendredi 27 novembre », « Aujourd’hui 27 novembre ». */
-export function dayTitle(day, today) {
+export function dayTitle(day, today, lang = "fr", todayLabel) {
   const d = noon(day);
-  return `${day === today ? "Aujourd’hui" : capital(WEEKDAYS[d.getUTCDay()])} ${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}`;
+  if (lang === "fr") {
+    return `${day === today ? todayLabel || "Aujourd’hui" : capital(WEEKDAYS[d.getUTCDay()])} ${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}`;
+  }
+  if (day === today) {
+    const dm = normalizeSpace(calFmt(lang, "dm", { day: "numeric", month: "long" }).format(d));
+    return `${todayLabel || TODAY_LABELS[lang] || "Today"} ${dm}`;
+  }
+  return capital(
+    normalizeSpace(
+      calFmt(lang, "wdm", { weekday: "long", day: "numeric", month: "long" }).format(d),
+    ),
+  );
 }
 /** « mercredi 2 décembre » (in a sentence). */
-export function dayInSentence(day) {
+export function dayInSentence(day, lang = "fr") {
   const d = noon(day);
-  return `${WEEKDAYS[d.getUTCDay()]} ${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}`;
+  if (lang === "fr") {
+    return `${WEEKDAYS[d.getUTCDay()]} ${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}`;
+  }
+  return normalizeSpace(
+    calFmt(lang, "wdm", { weekday: "long", day: "numeric", month: "long" }).format(d),
+  );
 }
-export const shortWeekday = (day) => SHORT[noon(day).getUTCDay()];
+export function shortWeekday(day, lang = "fr") {
+  const d = noon(day);
+  if (lang === "fr") return SHORT[d.getUTCDay()];
+  return normalizeSpace(calFmt(lang, "swd", { weekday: "short" }).format(d));
+}
 export const dayNumber = (day) => String(noon(day).getUTCDate());
 /** « 23 – 29 nov. 2026 », « 30 nov. – 6 déc. 2026 ». */
-export function weekTitle(week) {
+export function weekTitle(week, lang = "fr") {
   const a = noon(week.start),
     b = noon(week.end);
-  const first =
-    a.getUTCMonth() !== b.getUTCMonth() ? `${a.getUTCDate()} ${SHORT_MONTHS[a.getUTCMonth()]}` : `${a.getUTCDate()}`;
-  return `${first} – ${b.getUTCDate()} ${SHORT_MONTHS[b.getUTCMonth()]} ${b.getUTCFullYear()}`;
+  if (lang === "fr") {
+    const first =
+      a.getUTCMonth() !== b.getUTCMonth() ? `${a.getUTCDate()} ${SHORT_MONTHS[a.getUTCMonth()]}` : `${a.getUTCDate()}`;
+    return `${first} – ${b.getUTCDate()} ${SHORT_MONTHS[b.getUTCMonth()]} ${b.getUTCFullYear()}`;
+  }
+  return normalizeSpace(
+    calFmt(lang, "range", { day: "numeric", month: "short", year: "numeric" }).formatRange(a, b),
+  );
 }
 export const plural = (n, word) => `${n} ${word}${n > 1 ? "s" : ""}`;

@@ -20,6 +20,8 @@ import {
   upcomingFixtures,
   validDay,
 } from "../services/fixtures.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { pluralKey } from "../i18n/engine.js";
 
 const CHAMPIONS_LEAGUE_ID = "l_0bfbkO";
 function useClock() {
@@ -37,6 +39,7 @@ function useClock() {
 }
 function Fixture({ entry, week, compact, competitions }) {
   const f = useFootball(),
+    { t } = useI18n(),
     { fixture, kickoff, day } = entry,
     competition = fixtureCompetition(fixture, competitions);
   return (
@@ -71,8 +74,8 @@ function Fixture({ entry, week, compact, competitions }) {
       <span className="fixture-teams">
         {[fixture.home_team, fixture.away_team].map((team, i) => (
           <span className="fixture-team" key={i}>
-            <Media name={team?.name || "Équipe"} url={team?.image_url} />
-            <strong>{team?.name || "Équipe à confirmer"}</strong>
+            <Media name={team?.name || t("calendar.team")} url={team?.image_url} />
+            <strong>{team?.name || t("calendar.teamTbd")}</strong>
           </span>
         ))}
       </span>
@@ -81,7 +84,7 @@ function Fixture({ entry, week, compact, competitions }) {
           <span>{dayLabel(day, { weekday: "short", month: "short" })}</span>
         )}
         {kickoff === null ? (
-          <strong>Horaire à confirmer</strong>
+          <strong>{t("calendar.timeTbd")}</strong>
         ) : (
           <time dateTime={new Date(kickoff).toISOString()}>
             {kickoffFormatter.format(kickoff)}
@@ -98,6 +101,7 @@ export default function UpcomingMatches({
   nextPageAvailable = false,
 }) {
   const f = useFootball(),
+    { t } = useI18n(),
     search = useSearchParams(),
     now = useClock();
   const currentWeek = fixtureWeek(parisDay(now));
@@ -166,32 +170,32 @@ export default function UpcomingMatches({
   return (
     <section
       className={`upcoming-section${compact ? " upcoming-preview" : " weekly-calendar"}`}
-      aria-label={compact ? "À venir cette semaine" : "Matchs à venir"}
+      aria-label={compact ? t("calendar.upcomingThisWeek") : t("calendar.upcomingMatches")}
     >
       <div className="upcoming-heading">
         <div>
           <h2>
             {compact
-              ? "À venir cette semaine"
+              ? t("calendar.upcomingThisWeek")
               : `${dayLabel(week.start, { month: "short" })} — ${dayLabel(week.end, { month: "short", year: "numeric" })}`}
           </h2>
           <span className="upcoming-meta">
             <span>
-              {entries.length} match{entries.length === 1 ? "" : "s"}
-              {paginated ? " sur cette page" : ""}
+              {t(pluralKey("common.match", entries.length), { count: entries.length })}
+              {paginated ? t("calendar.onThisPage") : ""}
             </span>
-            <span>Heure de Paris</span>
+            <span>{t("calendar.parisTimeCap")}</span>
           </span>
         </div>
         {compact ? (
           <Link className="inline-link" href={calendarHref(week.start)}>
-            Tous les matchs à venir <Icon name="arrow" />
+            {t("calendar.allUpcoming")} <Icon name="arrow" />
           </Link>
         ) : (
-          <nav className="week-navigation" aria-label="Choisir la semaine">
+          <nav className="week-navigation" aria-label={t("calendar.chooseWeekAria")}>
             <Link
               className="button button-secondary week-arrow"
-              aria-label="Semaine précédente"
+              aria-label={t("calendar.prevWeek")}
               href={calendarHref(shiftDay(week.start, -7))}
             >
               <Icon name="back" />
@@ -201,11 +205,11 @@ export default function UpcomingMatches({
               aria-current={current ? "date" : undefined}
               href={calendarHref(currentWeek.start)}
             >
-              Cette semaine
+              {t("calendar.thisWeek")}
             </Link>
             <Link
               className="button button-secondary week-arrow"
-              aria-label="Semaine suivante"
+              aria-label={t("calendar.nextWeek")}
               href={calendarHref(shiftDay(week.start, 7))}
             >
               <Icon name="arrow" />
@@ -237,7 +241,7 @@ export default function UpcomingMatches({
                 <h3>
                   <span>
                     {day === parisDay(now)
-                      ? "Aujourd’hui"
+                      ? t("common.today")
                       : dayLabel(day, {
                           weekday: "long",
                           day: undefined,
@@ -267,15 +271,15 @@ export default function UpcomingMatches({
           <Icon name="calendar" />
           <p>
             {paginated
-              ? "Aucun match à venir sur cette page."
+              ? t("calendar.emptyPage")
               : f.season !== f.manifest.defaultSeason
-                ? "Aucun match à venir dans cette saison pour cette semaine."
+                ? t("calendar.emptySeasonWeek")
                 : compact && favoriteLeagueIds?.length
-                  ? "Aucun match à venir cette semaine pour vos compétitions et ces filtres."
-                  : "Aucun match à venir cette semaine pour ces filtres."}
+                  ? t("calendar.emptyScopedWeek")
+                  : t("calendar.emptyFilteredWeek")}
           </p>
           {paginated && nextPageAvailable && (
-            <p>Des rencontres peuvent se trouver sur la page suivante.</p>
+            <p>{t("calendar.moreOnNextPage")}</p>
           )}
           {f.season !== f.manifest.defaultSeason ? (
             <Link
@@ -288,14 +292,14 @@ export default function UpcomingMatches({
                 q: "",
               })}
             >
-              Saison en cours <Icon name="arrow" />
+              {t("calendar.currentSeason")} <Icon name="arrow" />
             </Link>
           ) : (
             <Link
               className="button button-secondary"
               href={calendarHref(shiftDay(week.start, 7))}
             >
-              Semaine suivante <Icon name="arrow" />
+              {t("calendar.nextWeek")} <Icon name="arrow" />
             </Link>
           )}
         </div>

@@ -1,6 +1,7 @@
 import Page from "../../src/views/PowerRankingPage.jsx";
-export const metadata = {
-  title: "Power Ranking",
-  alternates: { canonical: "/power-ranking" },
-};
+import { localizedPageMetadata } from "../../src/i18n/server.js";
+
+export async function generateMetadata() {
+  return localizedPageMetadata("nav.powerRanking", "/power-ranking", "Power Ranking");
+}
 export default Page;

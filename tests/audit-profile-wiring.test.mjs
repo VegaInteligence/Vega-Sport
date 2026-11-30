@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
+import { defaultI18nStub } from "./support/render-component.mjs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
@@ -219,6 +220,7 @@ const pageModule = load("views/PlayersPage.jsx", {
   "../components/UI.jsx": { Skeleton: record("Skeleton", Noop) },
   "../components/PlayerSeasonProfile.jsx": { __esModule: true, default: record("PlayerSeasonProfile", Noop) },
   "./PlayerMatchesPage.jsx": { __esModule: true, default: record("PlayerMatchesPage", Noop) },
+  "../i18n/I18nProvider.jsx": defaultI18nStub,
 });
 async function renderPage(statuses, view) {
   seen.length = 0;

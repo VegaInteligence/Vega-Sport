@@ -7,6 +7,8 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { createPublicApiTransport } from "../dashboard/frontend/src/services/public-api-fetch.js";
 import { apiUrl } from "../dashboard/frontend/src/data-url.js";
+import { defaultI18nStub } from "./support/render-component.mjs";
+import * as i18nEngine from "../dashboard/frontend/src/i18n/engine.js";
 
 const turn = () => new Promise((resolve) => setImmediate(resolve));
 const source =
@@ -124,6 +126,8 @@ async function imageComponent(
       await import("../dashboard/frontend/src/services/format.js"),
     "../services/grades.js":
       await import("../dashboard/frontend/src/services/grades.js"),
+    "../i18n/I18nProvider.jsx": defaultI18nStub,
+    "../i18n/engine.js": i18nEngine,
   };
   const code = babel.transformSync(await fs.readFile(filename, "utf8"), {
     presets: [[preset, { runtime: "classic" }]],
