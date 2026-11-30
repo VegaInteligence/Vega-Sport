@@ -295,18 +295,49 @@ class Store:
             ).fetchone()
         )
 
-    def _match_opta_only_team(self, row):
-        """Attach PitchAPI to an unambiguous Opta-only team instead of creating a duplicate (PN-10)."""
+    def _match_opta_only_competition(self, row):
+        """Attach PitchAPI to an unambiguous Opta-only competition instead of creating a duplicate (PN-41)."""
         if not self._has_provenance:
             return None
         name = row.get("name")
         if not isinstance(name, str) or not name.strip():
             return None
         from .sources import normalize
-        from .sources.identity import club_parts
 
         norm = normalize(name)
-        core_name, forms = club_parts(name)
+        country = row.get("country_code")
+        kind = row.get("kind")
+        candidates = self.conn.execute(
+            """SELECT c.id, c.name, c.country_code, c.kind::text
+               FROM core.competitions c
+               JOIN core.provider_ids p ON p.entity_type='competition' AND p.entity_id=c.id AND p.provider='opta' AND p.is_current
+               WHERE NOT EXISTS (SELECT 1 FROM core.provider_ids x WHERE x.entity_type='competition' AND x.entity_id=c.id AND x.provider='pitchapi')"""
+        ).fetchall()
+        hits = []
+        for cid, cname, ccountry, ckind in candidates:
+            if normalize(cname) != norm:
+                continue
+            if kind and ckind and kind != ckind:
+                continue
+            if country and ccountry and country != ccountry:
+                continue
+            if not country and ccountry and not ccountry.startswith("INT") and ccountry not in ("EUR", "WLD"):
+                continue
+            hits.append(cid)
+        return hits[0] if len(hits) == 1 else None
+
+    def _match_opta_only_team(self, row):
+        """Attach PitchAPI to an unambiguous Opta-only team instead of creating a duplicate (PN-10, PN-44)."""
+        if not self._has_provenance:
+            return None
+        name = row.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return None
+        from .panna.reconcile import _WOMENS_NAME_RE, _is_youth_name, _name_keys
+
+        keys, core_name, forms = _name_keys(name)
+        is_youth = _is_youth_name(name)
+        is_womens = bool(_WOMENS_NAME_RE.search(name))
         country = row.get("country_code")
         national = row.get("is_national")
         candidates = self.conn.execute(
@@ -322,20 +353,101 @@ class Store:
                 continue
             if not tnat and country and tcountry and country != tcountry:
                 continue
-            if normalize(tname) == norm:
+            if is_youth != _is_youth_name(tname):
+                continue
+            if is_womens != bool(_WOMENS_NAME_RE.search(tname or "")):
+                continue
+            tkeys, tcore, tforms = _name_keys(tname)
+            if keys & tkeys:
                 exact_hits.add(tid)
-            else:
-                tcore, tforms = club_parts(tname)
-                if core_name and tcore == core_name and (not forms or not tforms or forms <= tforms or tforms <= forms):
-                    core_hits.add(tid)
+            elif core_name and tcore == core_name and (not forms or not tforms or forms <= tforms or tforms <= forms):
+                core_hits.add(tid)
         if len(exact_hits) == 1:
             return next(iter(exact_hits))
         if not exact_hits and len(core_hits) == 1:
             return next(iter(core_hits))
         return None
 
+    def _match_opta_only_match(self, competition_season_id, sid, row):
+        """Attach PitchAPI to an unambiguous Opta-only match in the same edition instead of duplicating (PN-44)."""
+        if not self._has_provenance:
+            return None
+        htid = row.get("home_team_id")
+        atid = row.get("away_team_id")
+        mday = row.get("match_date")
+        if not htid or not atid or not mday:
+            return None
+        status = row.get("status")
+        hs = row.get("home_score")
+        as_ = row.get("away_score")
+        has_team_merge = "merged_into" in self.columns.get("teams", ())
+        if has_team_merge:
+            candidates = self.conn.execute(
+                """SELECT m.id, m.match_date, m.home_score, m.away_score, m.status::text
+                   FROM core.matches m
+                   JOIN core.provider_ids op
+                     ON op.entity_type='match' AND op.entity_id=m.id AND op.provider='opta' AND op.is_current
+                   LEFT JOIN core.teams th ON th.id = m.home_team_id
+                   LEFT JOIN core.teams ta ON ta.id = m.away_team_id
+                   WHERE m.competition_season_id = %s AND m.season_id = %s
+                     AND coalesce(th.merged_into, m.home_team_id) = %s
+                     AND coalesce(ta.merged_into, m.away_team_id) = %s
+                     AND m.match_date IS NOT NULL
+                     AND NOT EXISTS (
+                       SELECT 1 FROM core.provider_ids pa
+                       WHERE pa.entity_type='match' AND pa.entity_id=m.id AND pa.provider='pitchapi'
+                     )""",
+                (competition_season_id, sid, htid, atid),
+            ).fetchall()
+        else:
+            candidates = self.conn.execute(
+                """SELECT m.id, m.match_date, m.home_score, m.away_score, m.status::text
+                   FROM core.matches m
+                   JOIN core.provider_ids op
+                     ON op.entity_type='match' AND op.entity_id=m.id AND op.provider='opta' AND op.is_current
+                   WHERE m.competition_season_id = %s AND m.season_id = %s
+                     AND m.home_team_id = %s AND m.away_team_id = %s
+                     AND m.match_date IS NOT NULL
+                     AND NOT EXISTS (
+                       SELECT 1 FROM core.provider_ids pa
+                       WHERE pa.entity_type='match' AND pa.entity_id=m.id AND pa.provider='pitchapi'
+                     )""",
+                (competition_season_id, sid, htid, atid),
+            ).fetchall()
+        if not candidates:
+            return None
+
+        def _scores_compatible(em_hs, em_as):
+            return hs is None or as_ is None or em_hs is None or em_as is None or (hs, as_) == (em_hs, em_as)
+
+        unplayed = {"not_started", "postponed", "suspended"}
+        tier1 = [
+            mid for mid, em_day, em_hs, em_as, _em_st in candidates
+            if abs((mday - em_day).days) <= 2 and _scores_compatible(em_hs, em_as)
+        ]
+        if len(tier1) == 1:
+            return tier1[0]
+        if len(tier1) > 1:
+            return None
+        tier2 = [
+            mid for mid, em_day, em_hs, em_as, _em_st in candidates
+            if abs((mday - em_day).days) <= 14
+            and hs is not None and as_ is not None and (em_hs, em_as) == (hs, as_)
+        ]
+        if len(tier2) == 1:
+            return tier2[0]
+        if len(tier2) > 1:
+            return None
+        tier3 = [
+            mid for mid, em_day, em_hs, em_as, em_st in candidates
+            if abs((mday - em_day).days) <= 21
+            and (status in unplayed or em_st in unplayed)
+            and _scores_compatible(em_hs, em_as)
+        ]
+        return tier3[0] if len(tier3) == 1 else None
+
     def _resolve_entry(self, kind, key):
-        """Resolve a PitchAPI provider key and (when provenance exists) its Opta flag in one round-trip."""
+        """Resolve a PitchAPI provider key (following merged_into on teams/players) and its Opta flag."""
         if key is None:
             return None, False
         hit, cached = self._cache_get("resolve", (kind, key))
@@ -348,26 +460,54 @@ class Store:
             return cached, False
         # Coaches, referees and venues have only a name at PitchAPI: that name is their
         # provider key, so homonyms can later be split by another source (Wikidata QID).
+        table = ENTITY_TABLE.get(kind)
+        follow_merge = kind in ("team", "player") and "merged_into" in self.columns.get(table, ())
         if kind in ("team", "player", "match") and self._has_provenance:
-            row = self.conn.execute(
-                """SELECT entity_id,
-                          EXISTS(SELECT 1 FROM core.provider_ids o
-                                 WHERE o.entity_type = core.provider_ids.entity_type
-                                   AND o.entity_id = core.provider_ids.entity_id
-                                   AND o.provider = 'opta' AND o.is_current)
-                   FROM core.provider_ids WHERE entity_type=%s AND provider='pitchapi' AND provider_key=%s""",
-                (kind, key),
-            ).fetchone()
+            if follow_merge:
+                row = self.conn.execute(
+                    sql.SQL(
+                        """SELECT coalesce(e.merged_into, p.entity_id) AS resolved_id,
+                                  EXISTS(SELECT 1 FROM core.provider_ids o
+                                         WHERE o.entity_type = p.entity_type
+                                           AND o.entity_id = coalesce(e.merged_into, p.entity_id)
+                                           AND o.provider = 'opta' AND o.is_current)
+                           FROM core.provider_ids p
+                           LEFT JOIN core.{} e ON e.id = p.entity_id
+                           WHERE p.entity_type=%s AND p.provider='pitchapi' AND p.provider_key=%s"""
+                    ).format(sql.Identifier(table)),
+                    (kind, key),
+                ).fetchone()
+            else:
+                row = self.conn.execute(
+                    """SELECT entity_id,
+                              EXISTS(SELECT 1 FROM core.provider_ids o
+                                     WHERE o.entity_type = core.provider_ids.entity_type
+                                       AND o.entity_id = core.provider_ids.entity_id
+                                       AND o.provider = 'opta' AND o.is_current)
+                       FROM core.provider_ids WHERE entity_type=%s AND provider='pitchapi' AND provider_key=%s""",
+                    (kind, key),
+                ).fetchone()
             if not row:
                 raise StoreError("UNRESOLVED_REFERENCE")
             ident, is_opta = row[0], bool(row[1])
             self._cache_set("resolve", (kind, key), ident)
             self._cache_set("opta", (kind, ident), is_opta)
             return ident, is_opta
-        row = self.conn.execute(
-            "SELECT entity_id FROM core.provider_ids WHERE entity_type=%s AND provider='pitchapi' AND provider_key=%s",
-            (kind, key),
-        ).fetchone()
+        if follow_merge:
+            row = self.conn.execute(
+                sql.SQL(
+                    """SELECT coalesce(e.merged_into, p.entity_id)
+                       FROM core.provider_ids p
+                       LEFT JOIN core.{} e ON e.id = p.entity_id
+                       WHERE p.entity_type=%s AND p.provider='pitchapi' AND p.provider_key=%s"""
+                ).format(sql.Identifier(table)),
+                (kind, key),
+            ).fetchone()
+        else:
+            row = self.conn.execute(
+                "SELECT entity_id FROM core.provider_ids WHERE entity_type=%s AND provider='pitchapi' AND provider_key=%s",
+                (kind, key),
+            ).fetchone()
         if not row:
             raise StoreError("UNRESOLVED_REFERENCE")
         self._cache_set("resolve", (kind, key), row[0])
@@ -491,6 +631,15 @@ class Store:
                 self._cache_set("opta", ("team", ident), True)
                 self.conn.execute(
                     "INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id) VALUES('team','pitchapi',%s,%s) ON CONFLICT DO NOTHING",
+                    (key, ident),
+                )
+        elif ident is None and kind == "competition":
+            matched = self._match_opta_only_competition(row)
+            if matched is not None:
+                ident = matched
+                linked_existing_opta = True
+                self.conn.execute(
+                    "INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id) VALUES('competition','pitchapi',%s,%s) ON CONFLICT DO NOTHING",
                     (key, ident),
                 )
         was_new = ident is None or linked_existing_opta
@@ -817,6 +966,17 @@ class Store:
                     mid = self.resolve("match", key)
                 except StoreError:
                     mid = None
+                linked_opta_match = False
+                if mid is None:
+                    matched_mid = self._match_opta_only_match(competition_season_id, sid, row)
+                    if matched_mid is not None:
+                        mid = matched_mid
+                        linked_opta_match = True
+                        self.conn.execute(
+                            "INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id) VALUES('match','pitchapi',%s,%s) ON CONFLICT DO NOTHING",
+                            (key, mid),
+                        )
+                        self._cache_set("resolve", ("match", key), mid)
                 changed = True
                 old_scopes = set()
                 if mid:
@@ -862,9 +1022,9 @@ class Store:
                             ),
                             (mid,),
                         ).fetchone()
-                        changed = moved or tuple(row.values()) != old
+                        changed = linked_opta_match or moved or tuple(row.values()) != old
                     else:
-                        changed = moved
+                        changed = linked_opta_match or moved
                     if changed and cols:
                         self.conn.execute(
                             sql.SQL(
