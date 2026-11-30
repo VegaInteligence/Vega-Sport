@@ -7,6 +7,7 @@ export const THEME_KEY = "statarena.theme";
 export const THEME_EVENT = "vega:theme";
 
 const CHOICES = ["light", "dark", "system"];
+const THEME_COLORS = { dark: "#0E0F12", light: "#F6F8FB" };
 
 /** "light" | "dark" | "system" (follow the computer) chosen in the account's settings, else null: not chosen, the
  *  computer's theme is shown (app/layout.jsx; § 76.2). */
@@ -14,6 +15,16 @@ export function readTheme() {
   try {
     const saved = window.localStorage.getItem(THEME_KEY);
     return CHOICES.includes(saved) ? saved : null;
+  } catch {
+    return null;
+  }
+}
+
+/** In-memory choice kept on window so React document recreation preserves it even when storage is refused (#113). */
+function readMemoryTheme() {
+  try {
+    const remembered = window.__vegaThemeChoice;
+    return CHOICES.includes(remembered) ? remembered : null;
   } catch {
     return null;
   }
@@ -46,6 +57,10 @@ export function applyTheme(theme) {
       requestAnimationFrame(() => root.removeAttribute("data-theme-switching")),
     );
   }
+  // Remember in-memory before storage (which a browser may refuse) so document recreation keeps the choice (#113).
+  try {
+    window.__vegaThemeChoice = CHOICES.includes(theme) ? theme : null;
+  } catch {}
   // Before the storage, which a browser may refuse: the icon and the browser's colour follow
   // the theme shown. Both tags are the theme script's (app/layout.jsx), not React's.
   window.__vegaSetFavicon?.(next);
@@ -55,6 +70,26 @@ export function applyTheme(theme) {
     else localStorage.removeItem(THEME_KEY);
   } catch {}
   window.dispatchEvent(new CustomEvent(THEME_EVENT, { detail: next }));
+}
+
+/** Restores data-theme, link#vega-icon and meta#vega-theme-color if React recreated the document (#113).
+ *  Idempotent no-op when the attribute and both head tags already match the visitor's theme. */
+export function restoreTheme() {
+  if (typeof window === "undefined" || typeof document === "undefined") return "dark";
+  const next = shownTheme(readTheme() ?? readMemoryTheme());
+  const root = document.documentElement;
+  if (root.dataset.theme !== next) root.dataset.theme = next;
+  const icon = document.getElementById("vega-icon");
+  const iconHref = icon?.getAttribute?.("href") ?? icon?.href ?? "";
+  if (!icon || !iconHref.includes(`/icon-${next}.svg`)) {
+    window.__vegaSetFavicon?.(next);
+  }
+  const meta = document.getElementById("vega-theme-color");
+  const metaContent = (meta?.getAttribute?.("content") ?? meta?.content ?? "").trim().toUpperCase();
+  if (!meta || metaContent !== THEME_COLORS[next]) {
+    window.__vegaSetThemeColor?.(next);
+  }
+  return next;
 }
 
 export function readPreferredCompetition() {
