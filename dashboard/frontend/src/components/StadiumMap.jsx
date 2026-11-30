@@ -1,6 +1,7 @@
 "use client";
 import { Skeleton } from "./UI.jsx";
 import React, { useEffect, useRef, useState } from "react";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 let loader;
 function loadMapLibre() {
@@ -41,10 +42,12 @@ function loadMapLibre() {
 }
 
 export default function StadiumMap({ name, coordinates }) {
+  const { td } = useI18n();
   const container = useRef(null);
   const [status, setStatus] = useState("loading");
   const lat = coordinates.lat,
     lon = coordinates.lon;
+  const mapAria3d = td("stadium.map.aria3d", { name });
   useEffect(() => {
     let active = true,
       map,
@@ -115,9 +118,7 @@ export default function StadiumMap({ name, coordinates }) {
             new lib.Marker({ color: "#245d3b" })
               .setLngLat([lon, lat])
               .addTo(map);
-            map
-              .getCanvas()
-              .setAttribute("aria-label", `Carte 3D autour de ${name}`);
+            map.getCanvas().setAttribute("aria-label", mapAria3d);
             clearTimeout(timer);
             setStatus("ready");
           } catch {
@@ -137,27 +138,27 @@ export default function StadiumMap({ name, coordinates }) {
       clearTimeout(timer);
       map?.remove();
     };
-  }, [lat, lon, name]);
+  }, [lat, lon, mapAria3d]);
   return (
     <div className="stadium-map-wrap">
       <div
         ref={container}
         className="stadium-map"
         role="region"
-        aria-label={`Carte autour de ${name}`}
+        aria-label={td("stadium.map.aria", { name })}
       />
       {status === "loading" && (
-        <Skeleton label="Chargement de la carte 3D…" />
+        <Skeleton label={td("stadium.map.loading")} />
       )}
       {status === "error" && (
         <div className="stadium-map-state" role="status">
-          La carte 3D est momentanément indisponible.{" "}
+          {td("stadium.map.error")}{" "}
           <a
             href={`https://www.openstreetmap.org/?mlat=${lat}&mlon=${lon}#map=17/${lat}/${lon}`}
             target="_blank"
             rel="noopener noreferrer"
           >
-            Ouvrir la carte
+            {td("stadium.map.openMap")}
           </a>
         </div>
       )}

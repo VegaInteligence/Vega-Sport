@@ -983,6 +983,216 @@ try {
     );
   }
 
+  // E10: Club Detail + Nation Detail in Russian + SSR entity SEO (Lot B3b-2)
+  {
+    const context = await browser.newContext({ viewport: desktop });
+    await context.addCookies([{ name: "vega.lang", value: "ru", url: base }]);
+    const page = await context.newPage();
+    await attachErrorTracking(page, "E10-club-and-nation-details-ru");
+
+    // 1. Pick a real top-flight club with full match stats (from /competitions standings, fallback to /clubs 6-char PitchAPI ID)
+    await page.goto(`${base}/competitions`, { waitUntil: "load" });
+    await waitForShellReady(page);
+    await dismissConsentIfShown(page);
+    await page.waitForSelector('a[href*="/clubs"][href*="id=t_"]', { timeout: 25000 }).catch(() => {});
+    let clubHref = await page.evaluate(() => {
+      const links = [...document.querySelectorAll('a[href*="/clubs"][href*="id=t_"]')];
+      const sixChar = links.find((a) => /id=t_[A-Za-z0-9]{6}(?:&|$)/.test(a.getAttribute("href") || ""));
+      return (sixChar || links[0])?.getAttribute("href") || null;
+    });
+    if (!clubHref) {
+      await page.goto(`${base}/clubs`, { waitUntil: "load" });
+      await waitForShellReady(page);
+      await dismissConsentIfShown(page);
+      await page.waitForSelector('a[href*="/clubs"][href*="id=t_"]', { timeout: 25000 }).catch(() => {});
+      clubHref = await page.evaluate(() => {
+        const links = [...document.querySelectorAll('a[href*="/clubs"][href*="id=t_"]')];
+        const sixChar = links.find((a) => /id=t_[A-Za-z0-9]{6}(?:&|$)/.test(a.getAttribute("href") || ""));
+        return (sixChar || links[0])?.getAttribute("href") || null;
+      });
+    }
+
+    let clubCheck = { found: false };
+    let clubSeoCheck = { ok: false };
+    if (clubHref) {
+      const clubUrl = new URL(clubHref, base).toString();
+      const ssrRes = await page.request.get(clubUrl, { headers: { Cookie: "vega.lang=ru" } });
+      const ssrHtml = await ssrRes.text();
+      clubSeoCheck = {
+        status: ssrRes.status(),
+        hasOgLocaleRu: ssrHtml.includes('content="ru_RU"'),
+        ok: ssrRes.status() === 200 && ssrHtml.includes('content="ru_RU"'),
+      };
+
+      await page.goto(clubUrl, { waitUntil: "load" });
+      await waitForShellReady(page);
+      await dismissConsentIfShown(page);
+      await page.waitForSelector(".team-hero", { timeout: 35000 }).catch(() => {});
+      await page.waitForSelector("#club-profile-panel", { timeout: 35000 }).catch(() => {});
+      await page.evaluate(() => document.fonts.ready);
+      await page.waitForTimeout(800);
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.screenshot({ path: path.join(out, "e10-ru-club-detail.png") });
+      clubCheck = await page.evaluate(() => {
+        const main = document.querySelector("main")?.innerText || "";
+        const expectedRu = [
+          "Обзор",
+          "Статистика",
+          "Продвинутая статистика",
+          "Стиль игры",
+          "Матчи и тренды",
+          "Состав",
+          "Сравнение",
+          "Похожие клубы",
+          "Индекс Vega",
+          "Баланс",
+          "Голы",
+          "Форма",
+          "Профиль эффективности",
+          "Последние матчи",
+          "Ближайшие матчи",
+          "Отчёт",
+        ];
+        const forbiddenFr = [
+          "Vue d’ensemble",
+          "Statistiques",
+          "Stats avancées",
+          "Style de jeu",
+          "Matchs et tendances",
+          "Effectif",
+          "Comparaison",
+          "Clubs similaires",
+          "Indice Vega",
+          "Derniers matchs",
+          "Prochains matchs",
+          "Entraîneur",
+          "Le club en bref",
+          "Profil de performance",
+          "Résultats et attendus",
+          "Europe · niveau comparable",
+          "Top 7 Europe + UEFA",
+        ];
+        const frMonthMatch = main.match(/\b(?:janv\.|févr\.|avr\.|juil\.|août|nov\.|déc\.)/i);
+        return {
+          found: true,
+          url: location.href,
+          lang: document.documentElement.lang,
+          matched: expectedRu.filter((m) => main.includes(m)),
+          leakedFr: [...forbiddenFr.filter((m) => main.includes(m)), ...(frMonthMatch ? [frMonthMatch[0]] : [])],
+          overflow: document.documentElement.scrollWidth > window.innerWidth,
+        };
+      });
+    }
+
+    // 2. Pick a real national team from /nations
+    await page.goto(`${base}/nations`, { waitUntil: "load" });
+    await waitForShellReady(page);
+    await dismissConsentIfShown(page);
+    await page.waitForSelector('a[href*="/nations"][href*="id="]', { timeout: 25000 }).catch(() => {});
+    const nationIndexCheck = await page.evaluate(() => {
+      const links = [...document.querySelectorAll('a[href*="/nations"][href*="id="]')];
+      const names = links.slice(0, 10).map((a) => a.innerText?.trim() || "");
+      return {
+        href: links[0]?.getAttribute("href") || null,
+        sampleNames: names,
+        hasCyrillicNames: names.some((n) => /[А-Яа-яЁё]{4,}/.test(n)),
+      };
+    });
+
+    let nationCheck = { found: false };
+    let nationSeoCheck = { ok: false };
+    if (nationIndexCheck.href) {
+      const nationUrl = new URL(nationIndexCheck.href, base).toString();
+      const ssrRes = await page.request.get(nationUrl, { headers: { Cookie: "vega.lang=ru" } });
+      const ssrHtml = await ssrRes.text();
+      nationSeoCheck = {
+        status: ssrRes.status(),
+        hasOgLocaleRu: ssrHtml.includes('content="ru_RU"'),
+        ok: ssrRes.status() === 200 && ssrHtml.includes('content="ru_RU"'),
+      };
+
+      await page.goto(nationUrl, { waitUntil: "load" });
+      await waitForShellReady(page);
+      await dismissConsentIfShown(page);
+      await page.waitForSelector(".team-hero", { timeout: 25000 }).catch(() => {});
+      await page.waitForSelector("#nation-panel", { timeout: 25000 }).catch(() => {});
+      await page.evaluate(() => document.fonts.ready);
+      await page.waitForTimeout(800);
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.screenshot({ path: path.join(out, "e10-ru-nation-detail.png") });
+      nationCheck = await page.evaluate(() => {
+        const main = document.querySelector("main")?.innerText || "";
+        const expectedRu = [
+          "Национальная сборная",
+          "Рейтинг Vega",
+          "Vega Elo",
+          "Баланс",
+          "Голы",
+          "Форма",
+          "Обзор",
+          "Матчи",
+          "Игроки",
+          "Динамика Elo",
+          "Крупные турниры",
+          "Последние результаты",
+          "Ближайшие матчи",
+        ];
+        const forbiddenFr = [
+          "Sélection nationale",
+          "Classement Vega",
+          "Vue d’ensemble",
+          "Grands tournois",
+          "Derniers résultats",
+          "Prochains matchs",
+          "Évolution de l’Elo",
+          "Toutes les nations",
+          "Phase de groupes",
+          "Demi-finale",
+          "Quart de finale",
+        ];
+        const frMonthMatch = main.match(/\b(?:janv\.|févr\.|avr\.|juil\.|août|nov\.|déc\.)/i);
+        return {
+          found: true,
+          url: location.href,
+          lang: document.documentElement.lang,
+          matched: expectedRu.filter((m) => main.includes(m)),
+          leakedFr: [...forbiddenFr.filter((m) => main.includes(m)), ...(frMonthMatch ? [frMonthMatch[0]] : [])],
+          overflow: document.documentElement.scrollWidth > window.innerWidth,
+        };
+      });
+    }
+    await context.close();
+
+    const ok =
+      clubCheck.found &&
+      clubCheck.lang === "ru" &&
+      clubCheck.matched.length >= 6 &&
+      clubCheck.leakedFr.length === 0 &&
+      !clubCheck.overflow &&
+      clubSeoCheck.ok &&
+      nationIndexCheck.hasCyrillicNames &&
+      nationCheck.found &&
+      nationCheck.lang === "ru" &&
+      nationCheck.matched.length >= 5 &&
+      nationCheck.leakedFr.length === 0 &&
+      !nationCheck.overflow &&
+      nationSeoCheck.ok;
+
+    check(
+      "E10-club-and-nation-details-ru",
+      {
+        clubDetailRuZeroFrench: true,
+        clubSeoOgLocaleRu: true,
+        nationIndexCyrillicNames: true,
+        nationDetailRuZeroFrench: true,
+        nationSeoOgLocaleRu: true,
+        zeroOverflow: true,
+      },
+      { clubCheck, clubSeoCheck, nationIndexCheck, nationCheck, nationSeoCheck },
+      ok,
+    );
+  }
+
   check(
     "X1-zero-page-errors",
     { pageErrors: 0, consoleErrors: 0 },

@@ -23,6 +23,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { resolveI18nStub } from "./support/render-component.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const requireLocal = createRequire(path.join(root, "dashboard/package.json"));
@@ -49,8 +50,10 @@ async function load(file, stubs) {
   vm.runInThisContext("(function(require,module,exports){" + code + "\n})", { filename })(
     (name) => {
       if (name.endsWith(".css")) return css;
-      if (!(name in stubs)) throw Error(`unexpected import ${name} in ${file}`);
-      return stubs[name];
+      if (name in stubs) return stubs[name];
+      const i18n = resolveI18nStub(name);
+      if (i18n) return i18n;
+      throw Error(`unexpected import ${name} in ${file}`);
     },
     mod,
     mod.exports,
