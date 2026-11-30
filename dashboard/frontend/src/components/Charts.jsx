@@ -1,12 +1,11 @@
+"use client";
 import React from "react";
 import { isNumber, number } from "../services/format.js";
 import { Empty } from "./UI.jsx";
 import { useHoverBubble } from "./HoverCard.jsx";
-import t from "./MatchTabs.module.css";
-const compactFormat = new Intl.NumberFormat("fr-FR", {
-  maximumFractionDigits: 2,
-});
-const compact = (v) => (isNumber(v) ? compactFormat.format(v) : "—");
+import tStyles from "./MatchTabs.module.css";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { pluralKey } from "../i18n/engine.js";
 // A match page gives its teams their crests' colours (--chart-home / --chart-away, § 64).
 const colors = [
   "var(--chart-home, light-dark(#1d6fd6, #3b8eff))",
@@ -24,15 +23,14 @@ function ScatterPlotView({
   yLabel = "xA",
   onPlayer = () => {},
 }) {
+  const { t, td, formatNumber } = useI18n();
+  const compact = (v) =>
+    isNumber(v) ? formatNumber(v, { maximumFractionDigits: 2 }) : "—";
   const valid = appearances.filter(
     (r) => isNumber(r[xKey]) && isNumber(r[yKey]),
   );
   if (!valid.length)
-    return (
-      <Empty>
-        Graphique indisponible : aucune paire de mesures renseignée.
-      </Empty>
-    );
+    return <Empty>{td("chart.scatterUnavailable")}</Empty>;
   const shown =
       valid.length > 1200
         ? Array.from(
@@ -48,12 +46,10 @@ function ScatterPlotView({
         className="scatter-chart"
         viewBox="0 0 640 310"
         role="img"
-        aria-label={`${xLabel} et ${yLabel} par apparition`}
+        aria-label={td("chart.scatterAria", { x: xLabel, y: yLabel })}
       >
-        <title>{`${xLabel} et ${yLabel}`}</title>
-        <desc>
-          {valid.length} apparitions avec les deux mesures renseignées
-        </desc>
+        <title>{td("chart.scatterTitle", { x: xLabel, y: yLabel })}</title>
+        <desc>{td("chart.scatterDesc", { count: valid.length })}</desc>
         {y.ticks.map((v, i) => (
           <g key={i}>
             <line
@@ -94,7 +90,7 @@ function ScatterPlotView({
           fill="light-dark(#606062, #9e9ea0)"
           fontSize="11"
         >
-          {yLabel === "xA" ? "Passes décisives attendues · xA" : yLabel}
+          {yLabel === "xA" ? t("metrics.xa") : yLabel}
         </text>
         <text
           className="chart-axis"
@@ -104,7 +100,7 @@ function ScatterPlotView({
           fill="light-dark(#606062, #9e9ea0)"
           fontSize="11"
         >
-          {xLabel === "xG" ? "Buts attendus · xG" : xLabel}
+          {xLabel === "xG" ? t("metrics.xg") : xLabel}
         </text>
         {/* One delegated handler for all points; each point is named by its
             <title>, which is also its tooltip. */}
@@ -143,9 +139,11 @@ function ScatterPlotView({
         </g>
       </svg>
       <figcaption>
-        {number(valid.length)} avec les deux mesures · {shown.length} points
-        affichés · {number(appearances.length - valid.length)} apparitions sans
-        les deux mesures.
+        {td("chart.scatterCaption", {
+          valid: formatNumber(valid.length),
+          shown: formatNumber(shown.length),
+          missing: formatNumber(appearances.length - valid.length),
+        })}
       </figcaption>
     </figure>
   );
@@ -155,6 +153,7 @@ function ScatterPlotView({
 export const ScatterPlot = React.memo(ScatterPlotView);
 /** Lets the page paint first, then draws the plot in a background render. */
 export function DeferredScatterPlot(props) {
+  const { td } = useI18n();
   const ready = React.useDeferredValue(true, false);
   return ready ? (
     <ScatterPlot {...props} />
@@ -162,65 +161,69 @@ export function DeferredScatterPlot(props) {
     <div
       className="chart-pending"
       role="status"
-      aria-label="Graphique en cours de chargement"
+      aria-label={td("chart.loadingAria")}
     />
   );
 }
 const OUTCOMES = {
-  Goal: "But",
-  OwnGoal: "But contre son camp",
-  Miss: "Tir non cadré",
-  Post: "Poteau",
+  Goal: ["chart.shot.goal", "But"],
+  OwnGoal: ["chart.shot.ownGoal", "But contre son camp"],
+  Miss: ["chart.shot.miss", "Tir non cadré"],
+  Post: ["chart.shot.post", "Poteau"],
 };
 const BODY_PARTS = {
-  RightFoot: "Pied droit",
-  LeftFoot: "Pied gauche",
-  Header: "Tête",
-  OtherBodyParts: "Autre",
+  RightFoot: ["chart.body.rightFoot", "Pied droit"],
+  LeftFoot: ["chart.body.leftFoot", "Pied gauche"],
+  Header: ["chart.body.header", "Tête"],
+  OtherBodyParts: ["chart.body.other", "Autre"],
 };
 const SITUATIONS = {
-  RegularPlay: "Jeu placé",
-  FromCorner: "Corner",
-  SetPiece: "Coup de pied arrêté",
-  FastBreak: "Contre-attaque",
-  FreeKick: "Coup franc",
-  ThrowInSetPiece: "Touche",
-  Penalty: "Penalty",
-  IndividualPlay: "Action individuelle",
+  RegularPlay: ["chart.sit.regularPlay", "Jeu placé"],
+  FromCorner: ["chart.sit.corner", "Corner"],
+  SetPiece: ["chart.sit.setPiece", "Coup de pied arrêté"],
+  FastBreak: ["chart.sit.fastBreak", "Contre-attaque"],
+  FreeKick: ["chart.sit.freeKick", "Coup franc"],
+  ThrowInSetPiece: ["chart.sit.throwIn", "Touche"],
+  Penalty: ["chart.sit.penalty", "Penalty"],
+  IndividualPlay: ["chart.sit.individual", "Action individuelle"],
 };
+const resolvePair = (fn, pair) => (fn ? fn(pair[0]) : pair[1]);
 /** But, poteau, tir contré, cadré or non cadré, from the fields a shot row carries. */
-function shotOutcome(s) {
-  if (s.isOwnGoal) return OUTCOMES.OwnGoal;
-  if (s.isGoal) return OUTCOMES.Goal;
-  if (s.isBlocked) return "Tir contré";
-  if (OUTCOMES[s.type]) return OUTCOMES[s.type];
-  if (s.type === "AttemptSaved" || s.isOnTarget === true) return "Tir cadré";
-  if (s.isOnTarget === false) return "Tir non cadré";
-  return "Tir";
+function shotOutcome(s, td) {
+  if (s.isOwnGoal) return resolvePair(td, OUTCOMES.OwnGoal);
+  if (s.isGoal) return resolvePair(td, OUTCOMES.Goal);
+  if (s.isBlocked) return td ? td("chart.shot.blocked") : "Tir contré";
+  if (OUTCOMES[s.type]) return resolvePair(td, OUTCOMES[s.type]);
+  if (s.type === "AttemptSaved" || s.isOnTarget === true)
+    return td ? td("chart.shot.onTarget") : "Tir cadré";
+  if (s.isOnTarget === false) return resolvePair(td, OUTCOMES.Miss);
+  return td ? td("chart.shot.shot") : "Tir";
 }
 const shotMinute = (s) =>
   isNumber(s.minute)
     ? `${number(s.minute)}${isNumber(s.minuteAdded) && s.minuteAdded > 0 ? `+${number(s.minuteAdded)}` : ""}′`
     : "—";
-const xgText = (v) => (isNumber(v) ? number(v, 2) : "Non renseigné");
-export const shotText = (s) =>
-  `${s.playerName || "Joueur inconnu"} · ${shotMinute(s)} · ${shotOutcome(s)} · xG : ${xgText(s.xg)}`;
+const xgText = (v, t) =>
+  isNumber(v) ? number(v, 2) : t ? t("metrics.missing") : "Non renseigné";
+export const shotText = (s, t, td) =>
+  `${s.playerName || (td ? td("chart.unknownPlayer") : "Joueur inconnu")} · ${shotMinute(s)} · ${shotOutcome(s, td)} · xG : ${xgText(s.xg, t)}`;
 export const eventId = (match, s) =>
   s.playerId ? `${match.id}:${s.playerId}` : undefined;
 /** The bubble of a shot: who, when, for whom, its xG and how it ended. */
 export function ShotCard({ match, shot }) {
+  const { t, td } = useI18n();
   const home = shot.teamId === match.home.id;
   const team = home ? match.home : shot.teamId === match.away.id ? match.away : null;
   const rows = [
-    ["xG", xgText(shot.xg)],
-    ["Issue", shotOutcome(shot)],
-    BODY_PARTS[shot.bodyPart] && ["Surface", BODY_PARTS[shot.bodyPart]],
-    SITUATIONS[shot.situation] && ["Situation", SITUATIONS[shot.situation]],
+    ["xG", xgText(shot.xg, t)],
+    [td("chart.outcomeLabel"), shotOutcome(shot, td)],
+    BODY_PARTS[shot.bodyPart] && [td("chart.bodyPartLabel"), resolvePair(td, BODY_PARTS[shot.bodyPart])],
+    SITUATIONS[shot.situation] && [td("chart.situationLabel"), resolvePair(td, SITUATIONS[shot.situation])],
   ].filter(Boolean);
   return (
     <div data-shot-card>
-      <p className={t.bubbleHead}>{shot.playerName || "Joueur inconnu"}</p>
-      <p className={t.bubbleNote}>
+      <p className={tStyles.bubbleHead}>{shot.playerName || td("chart.unknownPlayer")}</p>
+      <p className={tStyles.bubbleNote}>
         {team && (
           <i
             className="legend-dot"
@@ -230,7 +233,7 @@ export function ShotCard({ match, shot }) {
         {[team?.name, shotMinute(shot)].filter(Boolean).join(" · ")}
       </p>
       {rows.map(([label, value]) => (
-        <p key={label} className={t.bubbleRow}>
+        <p key={label} className={tStyles.bubbleRow}>
           <span>{label}</span>
           <span />
           <b>{value}</b>
@@ -240,8 +243,9 @@ export function ShotCard({ match, shot }) {
   );
 }
 function Point({ match, shot, x, y, onPlayer, showGoalBall = false, bubble }) {
+  const { t, td } = useI18n();
   const id = eventId(match, shot);
-  const label = shotText(shot);
+  const label = shotText(shot, t, td);
   const teamColor = colors[shot.teamId === match.home.id ? 0 : 1];
   const ball = showGoalBall && shot.isGoal;
   const show = (event) =>
@@ -297,14 +301,16 @@ function Point({ match, shot, x, y, onPlayer, showGoalBall = false, bubble }) {
   );
 }
 export function ShotMap({ match, teamId = "all", onPlayer = () => {} }) {
+  const { td } = useI18n();
   const bubble = useHoverBubble({ width: 240 });
   if (match.coverage?.shots === false || !match.shots?.length)
-    return <Empty>Données de tirs indisponibles.</Empty>;
+    return <Empty>{td("match.shotsUnavailable")}</Empty>;
   const shots = match.shots.filter(
       (s) => teamId === "all" || s.teamId === teamId,
     ),
     located = shots.filter((s) => isNumber(s.x) && isNumber(s.y));
-  if (!located.length) return <Empty>Coordonnées de tirs indisponibles.</Empty>;
+  if (!located.length) return <Empty>{td("match.shotCoordsUnavailable")}</Empty>;
+  const mapLabel = td("chart.shotMapAria", { home: match.home.name, away: match.away.name });
   return (
     <figure className="chart-figure">
       <div className="chart-legend">
@@ -323,12 +329,10 @@ export function ShotMap({ match, teamId = "all", onPlayer = () => {} }) {
       <svg
         viewBox="0 0 660 443"
         role="img"
-        aria-label={`Carte des tirs · ${match.home.name} et ${match.away.name}`}
+        aria-label={mapLabel}
       >
-        <title>{`Carte des tirs · ${match.home.name} — ${match.away.name}`}</title>
-        <desc>
-          Buts en plein et autres tirs en contour.
-        </desc>
+        <title>{mapLabel}</title>
+        <desc>{td("chart.shotMapDesc")}</desc>
         <rect
           x="26"
           y="22"
@@ -365,8 +369,8 @@ export function ShotMap({ match, teamId = "all", onPlayer = () => {} }) {
       {(() => {
         // Only the gaps there are: a complete map says nothing under it.
         const gaps = [
-          [shots.filter((s) => !isNumber(s.xg)).length, "xG absent"],
-          [shots.length - located.length, "coordonnées absentes"],
+          [shots.filter((s) => !isNumber(s.xg)).length, td("chart.xgMissing")],
+          [shots.length - located.length, td("chart.coordsMissing")],
         ].filter(([n]) => n > 0);
         return gaps.length ? (
           <figcaption>{gaps.map(([n, label]) => `${n} ${label}`).join(" · ")}</figcaption>
@@ -408,6 +412,9 @@ export function XgTimeline({
   maxHeight,
   extraTime = false,
 }) {
+  const { td, formatNumber } = useI18n();
+  const compact = (v) =>
+    isNumber(v) ? formatNumber(v, { maximumFractionDigits: 2 }) : "—";
   const [box, boxWidth] = useBoxWidth();
   const bubble = useHoverBubble({ width: 240 });
   const width =
@@ -416,14 +423,14 @@ export function XgTimeline({
         : 640,
     plot = width - 70;
   if (match.coverage?.shots === false || !match.shots?.length)
-    return <Empty>Données de tirs indisponibles.</Empty>;
+    return <Empty>{td("match.shotsUnavailable")}</Empty>;
   const selected = match.shots.filter(
       (s) => teamId === "all" || s.teamId === teamId,
     ),
     valid = selected
       .filter((s) => isNumber(s.xg) && isNumber(s.minute) && !s.isOwnGoal)
       .sort((a, b) => a.minute - b.minute);
-  if (!valid.length) return <Empty>xG indisponibles.</Empty>;
+  if (!valid.length) return <Empty>{td("chart.xgUnavailable")}</Empty>;
   const sides = ["home", "away"].filter(
       (side) => teamId === "all" || match[side].id === teamId,
     ),
@@ -474,20 +481,22 @@ export function XgTimeline({
       (s) =>
         isNumber(match[s.side].xg) &&
         Math.abs(s.total - match[s.side].xg) > 0.02,
-    );
+    ),
+    timelineLabel = td("chart.xgTimelineAria", {
+      home: match.home.name,
+      away: match.away.name,
+    }),
+    excludedCount = selected.length - valid.length;
   return (
     <figure className="chart-figure" ref={box}>
       <svg
         className="xg-timeline"
         viewBox={`0 0 ${width} 280`}
         role="img"
-        aria-label={`xG cumulés · ${match.home.name} et ${match.away.name}`}
+        aria-label={timelineLabel}
       >
-        <title>{`xG cumulés · ${match.home.name} — ${match.away.name}`}</title>
-        <desc>
-          Somme des xG renseignés, hors buts contre son camp. Les ballons
-          indiquent les buts.
-        </desc>
+        <title>{timelineLabel}</title>
+        <desc>{td("chart.xgTimelineDesc")}</desc>
         {ticks.map((value) => (
           <g key={value}>
             <line
@@ -549,7 +558,7 @@ export function XgTimeline({
           fill="light-dark(#666668, #9a9a9c)"
           fontSize="10"
         >
-          xG cumulés · tirs
+          {td("chart.xgAxis")}
         </text>
         {series.map(({ side, events }, i) => (
           <g key={side}>
@@ -588,10 +597,9 @@ export function XgTimeline({
         ))}
       </div>
       <figcaption>
-        xG cumulés des tirs renseignés, hors CSC
-        {differs ? " · total distinct du xG d’équipe" : ""}.
-        {selected.length > valid.length && (
-          <> {selected.length - valid.length} événement exclu.</>
+        {td("chart.xgCaption", { differs: differs ? td("chart.xgDiffers") : "" })}
+        {excludedCount > 0 && (
+          <> {td(pluralKey("chart.eventsExcluded", excludedCount), { count: excludedCount })}</>
         )}
       </figcaption>
     </figure>

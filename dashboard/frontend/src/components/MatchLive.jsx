@@ -5,6 +5,8 @@ import { StatRows } from "./StatRows.jsx";
 import MatchWinProbability from "./MatchWinProbability.jsx";
 import useMatchSection from "../hooks/useMatchSection.js";
 import { liveFeed, liveShootout, liveStatRows, liveStatus } from "../services/match-live.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeLiveDetail, localizeLiveLabel, localizeLiveStatus } from "../i18n/details-client.js";
 import s from "./MatchLive.module.css";
 
 /** Player id → name, from the two line-ups: the feed names some players by id only. */
@@ -38,21 +40,24 @@ function EventIcon({ type, cancelled }) {
 }
 
 function FeedRow({ row }) {
+  const { t, td } = useI18n();
+  const label = localizeLiveLabel(row.label, t, td);
+  const detail = localizeLiveDetail(row.detail, td);
   if (row.marker)
     return (
       <li className={s.marker} data-marker={row.marker}>
-        <span>{row.label}</span>
+        <span>{label}</span>
         {row.score && <b>{row.score}</b>}
       </li>
     );
   const note = row.cancelled
-    ? `${row.label} · ${row.detail}`
+    ? `${label} · ${detail}`
     : row.goal
-      ? row.detail || (row.name ? "But" : null)
+      ? detail || (row.name ? t("common.goal") : null)
       : row.type === "substitution"
-        ? row.detail || (row.name ? row.label : null)
+        ? detail || (row.name ? label : null)
         : row.name
-          ? row.label
+          ? label
           : null;
   return (
     <li className={`${s.row} ${row.side === "away" ? s.away : s.home}${row.cancelled ? ` ${s.cancelled}` : ""}${row.goal && !row.cancelled ? ` ${s.goal}` : ""}`} data-event={row.type}>
@@ -61,7 +66,7 @@ function FeedRow({ row }) {
         <EventIcon type={row.type} cancelled={row.cancelled} />
         <span className={s.body}>
           <span className={s.what}>
-            <strong>{row.name || row.label}</strong>
+            <strong>{row.name || label}</strong>
             {row.score && <b className={s.score}>{row.score}</b>}
           </span>
           {note && <small>{note}</small>}
@@ -72,20 +77,21 @@ function FeedRow({ row }) {
 }
 
 function Shootout({ shootout, match }) {
+  const { td } = useI18n();
   const side = (key) => (
     <div>
       <span className={s.shootTeam}>{match[key].name}</span>
       <ol>
         {shootout[key].map((k) => (
           <li key={k.seq} className={k.scored ? s.scored : s.missedKick} title={k.name || undefined}>
-            <span className="sr-only">{`${k.name || "Tireur"} : ${k.scored ? "marqué" : "manqué"}`}</span>
+            <span className="sr-only">{`${k.name || td("match.taker")} : ${k.scored ? td("match.kickScored") : td("match.kickMissed")}`}</span>
           </li>
         ))}
       </ol>
     </div>
   );
   return (
-    <Card title="Tirs au but" action={<b className={s.shootScore}>{shootout.score}</b>}>
+    <Card title={td("match.shootoutTitle")} action={<b className={s.shootScore}>{shootout.score}</b>}>
       <div className={s.shootout}>
         {side("home")}
         {side("away")}
@@ -100,16 +106,17 @@ function Shootout({ shootout, match }) {
  * hooks/useLiveMatch.js (the page reads it once, for its scoreboard too).
  */
 export default function MatchLive({ match, live }) {
+  const { t, td } = useI18n();
   const names = useLineupNames(match);
   const feed = useMemo(() => liveFeed(live, match, names), [live, match, names]);
   const stats = liveStatRows(live, match);
   const shootout = liveShootout(live, match, names);
-  const status = liveStatus(live);
+  const status = localizeLiveStatus(liveStatus(live), t, td);
   if (!status) return null;
   return (
     <div className={s.live} data-live-view="">
       <Card
-        title="Fil du match"
+        title={td("match.liveFeedTitle")}
         className={s.feedCard}
         action={
           <span className={`${s.state} ${s[status.tone]}`}>
@@ -119,7 +126,7 @@ export default function MatchLive({ match, live }) {
           </span>
         }
       >
-        <ol className={s.feed} aria-live="polite" aria-label="Fil du match, du plus récent au plus ancien">
+        <ol className={s.feed} aria-live="polite" aria-label={td("match.liveFeedAria")}>
           {feed.map((row) => (
             <FeedRow key={row.marker || row.seq} row={row} />
           ))}
@@ -128,7 +135,7 @@ export default function MatchLive({ match, live }) {
       <div className={s.side}>
         {shootout && <Shootout shootout={shootout} match={match} />}
         <MatchWinProbability match={match} live={live} />
-        <Card title="Statistiques">{stats ? <StatRows match={match} stats={stats} /> : <Empty>Statistiques non reçues.</Empty>}</Card>
+        <Card title={td("match.tab.stats")}>{stats ? <StatRows match={match} stats={stats} /> : <Empty>{td("match.liveStatsEmpty")}</Empty>}</Card>
       </div>
     </div>
   );

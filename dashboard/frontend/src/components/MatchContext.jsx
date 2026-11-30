@@ -22,11 +22,20 @@ import {
   clubSummary,
   normalizedFixture,
 } from "../services/club-analysis.js";
-import { date, isNumber, number, seasonLabel } from "../services/format.js";
+import { isNumber, number, seasonLabel } from "../services/format.js";
 import { headToHeadNote } from "../services/head-to-head.js";
 import { AsyncState, Card, Empty, Media } from "./UI.jsx";
 import { MatchLink } from "./MatchLink.jsx";
 import { StatRows } from "./StatRows.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { pluralKey } from "../i18n/engine.js";
+import { localizePositionBucket } from "../i18n/domain.js";
+import {
+  formatShortDate,
+  localizeHeadToHeadNote,
+  localizeResultLetter,
+  localizeResultWord,
+} from "../i18n/details-client.js";
 
 async function contextData(f, match, { signal } = {}) {
   validateMatchPublication(f.manifest || f.client, match);
@@ -85,9 +94,9 @@ function restDays(club, match) {
     ? Math.floor((current - previous) / 86400000)
     : null;
 }
-const RESULT = { V: "Victoire", N: "Nul", D: "Défaite" };
 function TeamForm({ club, match, side }) {
   const f = useFootball();
+  const { t, td, lang, locale } = useI18n();
   const rest = restDays(club, match);
   return (
     <section className={`context-team context-team--${side}`}>
@@ -97,9 +106,9 @@ function TeamForm({ club, match, side }) {
           <strong>{club.name}</strong>
           <span>
             {club.matches
-              ? `${club.matches} matchs · ${club.wins}V ${club.draws}N ${club.losses}D`
-              : "Aucun résultat antérieur collecté"}
-            {isNumber(rest) && ` · ${rest} j de repos`}
+              ? `${t(pluralKey("common.match", club.matches), { count: club.matches })} · ${club.wins}${localizeResultLetter("V", lang)} ${club.draws}${localizeResultLetter("N", lang)} ${club.losses}${localizeResultLetter("D", lang)}`
+              : td("match.noPriorResults")}
+            {isNumber(rest) && ` · ${td("match.restDays", { days: rest })}`}
           </span>
         </div>
       </header>
@@ -117,11 +126,11 @@ function TeamForm({ club, match, side }) {
                     competition: form.match.leagueId,
                     sourceSeason: form.match.season,
                   })}
-                  title={`${RESULT[form.result]} · ${form.match.league || ""}`}
+                  title={`${localizeResultWord(form.result, t)} · ${form.match.league || ""}`}
                 >
-                  <span className="context-date">{date(form.match.date)}</span>
+                  <span className="context-date">{formatShortDate(form.match.date, locale)}</span>
                   <span className="context-venue">
-                    {form.side === "home" ? "Dom." : "Ext."}
+                    {form.side === "home" ? td("match.homeShort") : td("match.awayShort")}
                   </span>
                   <span className="context-opponent">
                     <Media name={opponent.name} url={opponent.imageUrl} />
@@ -191,6 +200,7 @@ export function seasonStatRows(home, away) {
 }
 function Content({ match, value }) {
   const f = useFootball();
+  const { t, td, locale } = useI18n();
   const home = clubSummary(value.data, match.home.id, { before: match }),
     away = clubSummary(value.data, match.away.id, { before: match });
   const h2h = value.fixtures
@@ -210,7 +220,7 @@ function Content({ match, value }) {
   for (const m of h2h)
     if (m.home.score === m.away.score) h2hRecord.draws++;
     else h2hRecord[m.home.score > m.away.score ? m.home.id : m.away.id]++;
-  const h2hNote = headToHeadNote(h2h, match.home, match.away);
+  const h2hNote = localizeHeadToHeadNote(headToHeadNote(h2h, match.home, match.away), td);
   const stats = seasonStatRows(home, away);
   const players = [home, away].map((club) =>
     clubSquad(value.data, club)
@@ -220,34 +230,31 @@ function Content({ match, value }) {
   return (
     <div className="match-context">
       <div className="research-context">
-        <strong>Avant le {date(match.timeUtc || match.date)}</strong>
-        <span>
-          Saison {value.season} · compétitions collectées · seuls les matchs
-          antérieurs au coup d’envoi
-        </span>
+        <strong>{td("match.beforeDate", { date: formatShortDate(match.timeUtc || match.date, locale) })}</strong>
+        <span>{td("match.contextBanner", { season: value.season })}</span>
       </div>
       <div className="match-overview-grid">
-        <Card title="Forme avant le match">
+        <Card title={td("match.formBefore")}>
           <div className="context-teams">
             <TeamForm club={home} match={match} side="home" />
             <TeamForm club={away} match={match} side="away" />
           </div>
         </Card>
-        <Card title="Repères de la saison">
+        <Card title={td("match.seasonBenchmarks")}>
           {home.matches || away.matches ? (
             <StatRows match={match} stats={stats} />
           ) : (
-            <Empty>Aucun match antérieur collecté pour ces équipes.</Empty>
+            <Empty>{td("match.noPriorMatches")}</Empty>
           )}
         </Card>
         {/* With no previous meeting the card goes and the players' card takes the whole row,
             one team per half (FAILURE_MODES § 70). */}
         {h2h.length > 0 && (
           <Card
-            title="Confrontations précédentes"
+            title={td("match.prevMeetings")}
             action={
               <span className="data-source-tag">
-                {match.home.name} {h2hRecord[match.home.id]} · Nuls{" "}
+                {match.home.name} {h2hRecord[match.home.id]} · {td("match.drawsPlural")}{" "}
                 {h2hRecord.draws} · {match.away.name} {h2hRecord[match.away.id]}
               </span>
             }
@@ -260,7 +267,7 @@ function Content({ match, value }) {
             </div>
           </Card>
         )}
-        <Card title="Joueurs les plus utilisés" className={h2h.length ? "" : "match-overview-wide"}>
+        <Card title={td("match.mostUsedPlayers")} className={h2h.length ? "" : "match-overview-wide"}>
           <div className="context-players">
             {[home, away].map((club, i) => (
               <section key={club.id}>
@@ -284,7 +291,7 @@ function Content({ match, value }) {
                           />
                           <span>
                             <strong>{player.name}</strong>
-                            <small>{player.role?.label || "Joueur"}</small>
+                            <small>{player.role?.label ? localizePositionBucket(player.role.label, t) : t("home.colPlayer")}</small>
                           </span>
                           <b>{number(player.minutes)} min</b>
                         </Link>
@@ -292,7 +299,7 @@ function Content({ match, value }) {
                     ))}
                   </ol>
                 ) : (
-                  <Empty>Aucune minute collectée avant le match.</Empty>
+                  <Empty>{td("match.noPriorMinutes")}</Empty>
                 )}
               </section>
             ))}
@@ -318,13 +325,12 @@ export function useMatchContext(match) {
   );
 }
 export default function MatchContext({ match }) {
+  const { td } = useI18n();
   const resource = useMatchContext(match);
   if (!match.leagueId || !match.season)
     return (
-      <Card title="Contexte">
-        <Empty>
-          La compétition ou la saison de ce match n’est pas renseignée.
-        </Empty>
+      <Card title={td("match.contextTitle")}>
+        <Empty>{td("match.missingCompSeason")}</Empty>
       </Card>
     );
   return (

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -335,4 +335,81 @@ test("I18N-10: all 7 static glossary JSON files have 100% key parity, clean pros
     assert.ok(perMatch && perMatch.endsWith(parsed.suffixes[" / match"]), `${lang} suffix match failed: ${perMatch}`);
     assert.notEqual(perMatch, explain("Tirs / match"), `${lang} must differ from French`);
   }
+});
+
+// Failure modes & expected outcomes for the zero-bloat detail i18n namespace (Lot B3b):
+//  D1 details-fr.js and all 7 public/i18n/details/{en,es,de,it,nl,pt,ru}.json files must exist,
+//     parse as flat string dictionaries, and share 100% identical key and {placeholder} sets.
+//  D2 loadServerDetails(lang) resolves French from details-fr.js and each non-FR language from
+//     public/i18n/details/<lang>.json; translateDetail() interpolates {vars} and falls back cleanly.
+//  D3 Zero missing static t("...") or td("...") keys across dashboard/frontend/{src,app}.
+//  D4 details-server.js must never be imported by any "use client" module (0 client JS bytes).
+test("I18N-11: zero-bloat detail i18n JSON packs have 100% parity, zero missing static keys, and strict server-only boundary", async () => {
+  const detailsFr = (await import("../dashboard/frontend/src/i18n/details-fr.js")).default;
+  const { loadServerDetails } = await import("../dashboard/frontend/src/i18n/details-server.js");
+  const { translateDetail } = await import("../dashboard/frontend/src/i18n/details-client.js");
+  const frMessages = (await import("../dashboard/frontend/src/i18n/messages/fr.js")).default;
+
+  const frKeys = Object.keys(detailsFr).sort();
+  assert.ok(frKeys.length > 0, "details-fr.js must contain detail keys");
+  const placeholders = (str) => [...String(str).matchAll(/\{([a-zA-Z0-9_]+)\}/g)].map((m) => m[1]).sort();
+
+  for (const lang of SUPPORTED_LANGUAGES) {
+    const loaded = await loadServerDetails(lang);
+    assert.ok(loaded && typeof loaded === "object", `loadServerDetails(${lang}) failed`);
+    if (lang === "fr") {
+      assert.deepEqual(Object.keys(loaded).sort(), frKeys);
+      continue;
+    }
+    const file = path.join(ROOT, `dashboard/frontend/public/i18n/details/${lang}.json`);
+    assert.ok(existsSync(file), `Missing detail JSON: ${file}`);
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    const keys = Object.keys(parsed).sort();
+    assert.deepEqual(keys, frKeys, `${lang} details JSON key mismatch vs details-fr.js`);
+    for (const k of frKeys) {
+      assert.ok(typeof parsed[k] === "string" && parsed[k].trim().length > 0, `${lang} details empty value for ${k}`);
+      assert.deepEqual(
+        placeholders(parsed[k]),
+        placeholders(detailsFr[k]),
+        `${lang} details placeholder mismatch for ${k}`,
+      );
+    }
+    assert.deepEqual(loaded, parsed, `loadServerDetails(${lang}) must match public/i18n/details/${lang}.json`);
+  }
+
+  // Fallback and interpolation contract
+  assert.equal(translateDetail({ "sample.x": "Hello {name}" }, "sample.x", { name: "Vega" }), "Hello Vega");
+  assert.equal(translateDetail({}, "nonexistent.key"), "nonexistent.key");
+
+  // Walk frontend sources for static t("...") / td("...") missing keys and server-only boundary
+  const walk = (dir) =>
+    readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) return entry.name === "messages" ? [] : walk(full);
+      return /\.(js|jsx|mjs)$/.test(entry.name) ? [full] : [];
+    });
+  const missingT = [];
+  const missingTd = [];
+  const badServerImports = [];
+  for (const file of [
+    ...walk(path.join(ROOT, "dashboard/frontend/src")),
+    ...walk(path.join(ROOT, "dashboard/frontend/app")),
+  ]) {
+    const src = readFileSync(file, "utf8");
+    const rel = path.relative(ROOT, file);
+    if (/^["']use client["']/.test(src.trimStart()) && /details-server/.test(src)) {
+      badServerImports.push(rel);
+    }
+    for (const m of src.matchAll(/\b(?:t|tr)\(\s*["']([a-zA-Z0-9_.-]+)["']/g)) {
+      const key = m[1];
+      if (key.includes(".") && !(key in frMessages)) missingT.push(`${rel}:${key}`);
+    }
+    for (const m of src.matchAll(/\btd\(\s*["']([a-zA-Z0-9_.-]+)["']/g)) {
+      const key = m[1];
+      if (key.includes(".") && !(key in detailsFr)) missingTd.push(`${rel}:${key}`);
+    }
+  }
+  assert.deepEqual(badServerImports, [], `Client files must not import details-server.js: ${badServerImports}`);
+  assert.deepEqual(missingT, [], `Missing static t() keys: ${missingT}`);
+  assert.deepEqual(missingTd, [], `Missing static td() keys: ${missingTd}`);
 });

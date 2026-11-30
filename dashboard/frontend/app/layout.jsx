@@ -14,6 +14,7 @@ import {
   resolveLanguage,
 } from "../src/i18n/config.js";
 import { loadMessages, translate } from "../src/i18n/engine.js";
+import { loadServerDetails } from "../src/i18n/details-server.js";
 import { I18nProvider } from "../src/i18n/I18nProvider.jsx";
 import "../src/brand-tokens.css";
 import "../src/fonts.css";
@@ -126,7 +127,10 @@ const apiOrigin = (() => {
 })();
 export default async function RootLayout({ children }) {
   const { lang, source } = await requestLanguage();
-  const initialMessages = await loadMessages(lang);
+  const [initialMessages, initialDetails] = await Promise.all([
+    loadMessages(lang),
+    loadServerDetails(lang),
+  ]);
   return (
     <html lang={lang} data-theme="dark" suppressHydrationWarning>
       <head>
@@ -169,7 +173,12 @@ export default async function RootLayout({ children }) {
         <script id="vega-theme" dangerouslySetInnerHTML={{ __html: themeScript }} />
       </head>
       <body>
-        <I18nProvider initialLang={lang} initialSource={source} initialMessages={initialMessages}>
+        <I18nProvider
+          initialLang={lang}
+          initialSource={source}
+          initialMessages={initialMessages}
+          initialDetails={initialDetails}
+        >
           <ThemeRecovery />
           <Consent />
           <Suspense fallback={<ShellFallback />}>

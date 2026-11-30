@@ -817,6 +817,172 @@ try {
     );
   }
 
+  // E9: Match detail + Competition detail sub-views in Russian + SSR entity SEO (Lot B3b-1)
+  {
+    const context = await browser.newContext({ viewport: desktop });
+    await context.addCookies([{ name: "vega.lang", value: "ru", url: base }]);
+    const page = await context.newPage();
+    await attachErrorTracking(page, "E9-match-and-competition-details-ru");
+
+    // 1. Find a real finished match detail URL from / (home MOTW / ticker) so we exercise full finished-match tabs & zero upcoming-odds 404
+    await page.goto(`${base}/`, { waitUntil: "load" });
+    await waitForShellReady(page);
+    await dismissConsentIfShown(page);
+    await page.waitForSelector('a[href*="/matchs"][href*="id="]', { timeout: 25000 }).catch(() => {});
+    let matchHref = await page.evaluate(() => {
+      const links = [...document.querySelectorAll('a[href*="/matchs"][href*="id="]')];
+      const motw = links.find((a) => /Полный разбор матча|Full match analysis/i.test(a.innerText || ""));
+      const finished = links.find((a) => /\d+\s*[–-]\s*\d+/.test(a.innerText || "") && !/tab=upcoming/.test(a.getAttribute("href") || ""));
+      return (motw || finished || links[0])?.getAttribute("href") || null;
+    });
+    if (!matchHref) {
+      await page.goto(`${base}/matchs`, { waitUntil: "load" });
+      await waitForShellReady(page);
+      await page.waitForSelector('a[href*="/matchs"][href*="id="]', { timeout: 25000 }).catch(() => {});
+      matchHref = await page.evaluate(() => {
+        const links = [...document.querySelectorAll('a[href*="/matchs"][href*="id="]')];
+        return links[0]?.getAttribute("href") || null;
+      });
+    }
+
+    let matchCheck = { found: false };
+    let seoCheck = { ok: false };
+    if (matchHref) {
+      const matchUrl = new URL(matchHref, base).toString();
+      const ssrRes = await page.request.get(matchUrl, { headers: { Cookie: "vega.lang=ru" } });
+      const ssrHtml = await ssrRes.text();
+      seoCheck = {
+        status: ssrRes.status(),
+        hasOgLocaleRu: ssrHtml.includes('content="ru_RU"'),
+        hasLangRuOg: !ssrHtml.includes("/api/og?") || ssrHtml.includes("lang=ru"),
+        ok: ssrRes.status() === 200 && ssrHtml.includes('content="ru_RU"'),
+      };
+
+      await page.goto(matchUrl, { waitUntil: "load" });
+      await waitForShellReady(page);
+      await dismissConsentIfShown(page);
+      await page
+        .waitForSelector(".match-detail-head, .match-hero, .match-tabs, .match-kpis, main .segmented, main .card", {
+          timeout: 25000,
+        })
+        .catch(() => {});
+      await page.evaluate(() => document.fonts.ready);
+      await page.waitForTimeout(800);
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.screenshot({ path: path.join(out, "e9-ru-match-detail.png") });
+      matchCheck = await page.evaluate(() => {
+        const main = document.querySelector("main")?.innerText || "";
+        const expectedRu = [
+          "Обзор",
+          "Статистика",
+          "Составы",
+          "События",
+          "Удары",
+          "Игроки",
+          "Таблица",
+          "Анализ",
+          "Превью",
+          "Прямой эфир",
+          "Лучшие оценки",
+          "Карта ударов",
+          "Ход матча по минутам",
+          "Статистика команд",
+          "Матч по модели",
+          "Ожидаемые голы",
+          "Форма перед матчем",
+        ];
+        const forbiddenFr = [
+          "Compositions",
+          "Statistiques",
+          "Avant-match",
+          "Meilleures notes",
+          "Carte des tirs",
+          "Le match minute par minute",
+          "Statistiques équipes",
+          "Forme avant le match",
+          "Repères de la saison",
+        ];
+        const frMonthMatch = main.match(/\b(?:janv\.|févr\.|avr\.|juil\.|août|nov\.|déc\.)/i);
+        return {
+          found: true,
+          url: location.href,
+          lang: document.documentElement.lang,
+          matched: expectedRu.filter((m) => main.includes(m)),
+          leakedFr: [...forbiddenFr.filter((m) => main.includes(m)), ...(frMonthMatch ? [frMonthMatch[0]] : [])],
+          overflow: document.documentElement.scrollWidth > window.innerWidth,
+        };
+      });
+    }
+
+    // 2. Competition detail sub-views (/competitions in RU)
+    await page.goto(`${base}/competitions`, { waitUntil: "load" });
+    await waitForShellReady(page);
+    await dismissConsentIfShown(page);
+    await page
+      .waitForSelector(".competition-highlights, .competition-standings, .competition-detail", { timeout: 25000 })
+      .catch(() => {});
+    await page.evaluate(() => document.fonts.ready);
+    await page.waitForTimeout(800);
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.screenshot({ path: path.join(out, "e9-ru-competition-detail.png") });
+    const compCheck = await page.evaluate(() => {
+      const main = document.querySelector("main")?.innerText || "";
+      const expectedRu = [
+        "Ближайшие матчи",
+        "Последние результаты",
+        "Уровень чемпионата",
+        "Таблица",
+        "Матчи",
+        "Прогноз",
+        "Игрок сезона",
+        "Сборная тура",
+        "Смотреть все",
+        "По парижскому времени",
+      ];
+      const forbiddenFr = [
+        "Prochains matchs",
+        "Derniers résultats",
+        "Niveau du championnat",
+        "Équipe de la journée",
+        "Joueur de la saison",
+        "Heures de Paris",
+        "Voir tout",
+        "Aucune rencontre à venir",
+      ];
+      return {
+        lang: document.documentElement.lang,
+        matched: expectedRu.filter((m) => main.includes(m)),
+        leakedFr: forbiddenFr.filter((m) => main.includes(m)),
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+      };
+    });
+    await context.close();
+
+    const ok =
+      matchCheck.found &&
+      matchCheck.lang === "ru" &&
+      matchCheck.matched.length >= 2 &&
+      matchCheck.leakedFr.length === 0 &&
+      !matchCheck.overflow &&
+      seoCheck.ok &&
+      compCheck.lang === "ru" &&
+      compCheck.matched.length >= 2 &&
+      compCheck.leakedFr.length === 0 &&
+      !compCheck.overflow;
+
+    check(
+      "E9-match-and-competition-details-ru",
+      {
+        matchDetailRuZeroFrench: true,
+        matchSeoOgLocaleRu: true,
+        competitionSubViewsRuZeroFrench: true,
+        zeroOverflow: true,
+      },
+      { matchCheck, seoCheck, compCheck },
+      ok,
+    );
+  }
+
   check(
     "X1-zero-page-errors",
     { pageErrors: 0, consoleErrors: 0 },

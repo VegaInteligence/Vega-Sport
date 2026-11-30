@@ -13,12 +13,19 @@ import { useFootball } from "../hooks/FootballContext.jsx";
 import { probabilityLines, useMatchWinProbability, withLive } from "../services/forecasts.js";
 import { momentumPanels } from "../services/match-momentum.js";
 import { isNumber } from "../services/format.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 export const FLOW_VIEWS = [
   ["probability", "Probabilité de victoire"],
   ["xg", "xG cumulés"],
   ["momentum", "Domination"],
 ];
+
+const FLOW_LABEL_KEYS = {
+  probability: "match.flowWinProb",
+  xg: "match.flowXg",
+  momentum: "match.flowMomentum",
+};
 
 /** Whether the summary's shots draw a cumulative xG: at least one shot with a minute and an xG. */
 export const hasXgLine = (match) =>
@@ -28,6 +35,7 @@ export const hasXgLine = (match) =>
 /** `live`: the feed's state while it runs the match (drawn by the probability view). */
 export default function MatchFlow({ match, live = null, extraTime = false }) {
   const f = useFootball();
+  const { td } = useI18n();
   const answer = useMatchWinProbability(match.id);
   const momentum = useMatchSection(match, "momentum");
   const events = useMatchSection(match, "events");
@@ -37,16 +45,16 @@ export default function MatchFlow({ match, live = null, extraTime = false }) {
     xg: hasXgLine(match),
     momentum: Boolean(momentumPanels(momentum.data?.points, events.data?.events, { homeId: match.home.id })),
   };
-  const offered = FLOW_VIEWS.filter(([key]) => has[key]);
+  const offered = FLOW_VIEWS.filter(([key]) => has[key]).map(([key]) => [key, td(FLOW_LABEL_KEYS[key])]);
   if (!offered.length) return null;
   const view = offered.some(([key]) => key === choice) ? choice : offered[0][0];
   return (
     <Card
-      title="Le match minute par minute"
+      title={td("match.flowTitle")}
       className="match-overview-wide match-flow-card"
       action={
         offered.length > 1 && (
-          <Segments label="Vue du graphique" value={view} onChange={setChoice} items={offered} />
+          <Segments label={td("match.flowAria")} value={view} onChange={setChoice} items={offered} />
         )
       }
     >

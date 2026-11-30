@@ -1,7 +1,7 @@
 import Link from "next/link";
 import React from "react";
 import { useFootball } from "../hooks/FootballContext.jsx";
-import { number, date } from "../services/format.js";
+import { number } from "../services/format.js";
 import {
   nationalFlagCode,
   nationalTeamName,
@@ -10,11 +10,9 @@ import Icon from "./Icon.jsx";
 import NationalFlag from "./NationalFlag.jsx";
 import { Media } from "./UI.jsx";
 import MatchForecastBar from "./MatchForecastBar.jsx";
-const kickoffFormatter = new Intl.DateTimeFormat("fr-FR", {
-  hour: "2-digit",
-  minute: "2-digit",
-  timeZone: "Europe/Paris",
-});
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { formatClock, formatShortDate } from "../i18n/details-client.js";
+import { localizeCountry } from "../i18n/countries.js";
 export function MatchLink({
   match,
   week,
@@ -23,6 +21,7 @@ export function MatchLink({
   nationalTeams = false,
 }) {
   const f = useFootball(),
+    { t, td, lang, locale } = useI18n(),
     m = match.home
       ? {
           ...match,
@@ -36,17 +35,20 @@ export function MatchLink({
   const kickoffValue = match.time_utc || match.timeUtc || m.timeUtc;
   const kickoffTime = kickoffValue ? Date.parse(kickoffValue) : NaN;
   const kickoff = Number.isFinite(kickoffTime)
-    ? kickoffFormatter.format(new Date(kickoffTime))
-    : "Horaire à confirmer";
+    ? formatClock(kickoffTime, locale)
+    : t("calendar.timeTbd");
   const linkable = Boolean(
     m.id &&
     !match.fixtureIdentityUncertain &&
     !String(m.id).startsWith("uefa:"),
   );
   const Tag = externalHref ? "a" : linkable ? Link : "div";
-  const teamName = (team) =>
-    (nationalTeams ? nationalTeamName(team?.name, m.season) : team?.name) ??
-    "Équipe non renseignée";
+  const teamName = (team) => {
+    if (!team?.name) return td("match.teamUnknown");
+    if (!nationalTeams) return team.name;
+    const named = nationalTeamName(team.name, m.season);
+    return localizeCountry(named, lang) || named;
+  };
   const teamLogo = (team) =>
     nationalTeams && nationalFlagCode(team?.name, m.season) ? (
       <NationalFlag name={team.name} season={m.season} />
@@ -80,7 +82,7 @@ export function MatchLink({
           : undefined)
       }
     >
-      <span className="match-date">{date(m.date)}</span>
+      <span className="match-date">{formatShortDate(m.date, locale)}</span>
       <span className="match-teams">
         <span className="team-name home-team">
           <span>{teamName(m.home)}</span>
@@ -90,7 +92,7 @@ export function MatchLink({
           {m.status === "not_started"
             ? showKickoff
               ? kickoff
-              : "À venir"
+              : t("calendar.upcoming")
             : `${number(m.home?.score)} – ${number(m.away?.score)}`}
         </strong>
         <span className="team-name">

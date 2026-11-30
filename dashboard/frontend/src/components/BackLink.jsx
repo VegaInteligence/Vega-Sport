@@ -3,6 +3,20 @@ import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import { goBack, previousPage } from "../services/back-navigation.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+
+const PAGE_TITLE_KEYS = Object.freeze({
+  "Vue d’ensemble": "nav.home",
+  "Compétitions": "nav.competitions",
+  Archives: "nav.archives",
+  Clubs: "nav.clubs",
+  Nations: "nav.nations",
+  Joueurs: "nav.players",
+  "Power Ranking": "nav.powerRanking",
+  Calendrier: "nav.calendar",
+  "Classement Ballon d’Or": "nav.playerRanking",
+  Rapport: "report.title",
+});
 
 /**
  * A « ← » button: back to the page the visitor came from in this tab, named
@@ -18,6 +32,7 @@ export default function BackLink({
   className,
   ...rest
 }) {
+  const { t } = useI18n();
   const pathname = usePathname();
   const search = useSearchParams().toString();
   const [previous, setPrevious] = useState(null);
@@ -55,10 +70,15 @@ export default function BackLink({
       onFallback();
     }
   };
+  const previousLabel = previous?.label
+    ? PAGE_TITLE_KEYS[previous.label]
+      ? t(PAGE_TITLE_KEYS[previous.label])
+      : previous.label
+    : null;
   const content = (
     <>
       {prefix}
-      {previous?.label || label}
+      {previousLabel || label}
     </>
   );
   if (!href)

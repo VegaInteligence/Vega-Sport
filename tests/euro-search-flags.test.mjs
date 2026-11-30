@@ -20,6 +20,7 @@ import { normalizeText } from "../dashboard/frontend/src/model.js";
 import { editionHeaderStub } from "./edition-stubs.mjs";
 import * as nationalFlags from "../dashboard/frontend/src/services/national-flags.js";
 import * as trophies from "../dashboard/frontend/src/services/trophy-art.js";
+import { resolveI18nStub } from "./support/render-component.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const requireLocal = createRequire(path.join(root, "dashboard/package.json"));
@@ -46,8 +47,10 @@ async function load(file, stubs) {
     filename,
   })(
     (name) => {
-      if (!(name in stubs)) throw new Error("Unexpected import: " + name);
-      return stubs[name];
+      if (name in stubs) return stubs[name];
+      const i18n = resolveI18nStub(name);
+      if (i18n) return i18n;
+      throw new Error("Unexpected import: " + name);
     },
     mod,
     mod.exports,

@@ -3,6 +3,7 @@ import React from "react";
 import { Card } from "./UI.jsx";
 import { oddsText, share, useMatchOdds } from "../services/forecasts.js";
 import { Term } from "./Hint.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 /**
  * A coming match's odds: each licensed bookmaker's full-time result prices (1 · N · 2), the
@@ -11,18 +12,19 @@ import { Term } from "./Hint.jsx";
  * message below.
  */
 export default function MatchOdds({ match }) {
+  const { td } = useI18n();
   const odds = useMatchOdds(match?.id);
   if (!odds?.bookmakers?.length) return null;
   const sides = ["home", "draw", "away"];
-  const label = { home: "1", draw: "N", away: "2" };
+  const label = { home: "1", draw: td("match.oddsDrawShort"), away: "2" };
   return (
-    <Card title="Cotes">
-      <p className="card-note">Résultat final · bookmakers agréés en France.</p>
+    <Card title={td("match.oddsTitle")}>
+      <p className="card-note">{td("match.oddsNote")}</p>
       <div className="table-scroll">
         <table className="data-table match-odds-table">
           <thead>
             <tr>
-              <th scope="col"><Term>Opérateur</Term></th>
+              <th scope="col"><Term label="Opérateur">{td("match.oddsOperator")}</Term></th>
               {sides.map((side) => (
                 <th key={side} scope="col">
                   {label[side]}
@@ -35,7 +37,7 @@ export default function MatchOdds({ match }) {
               <tr key={b.key}>
                 <th scope="row">{b.name}</th>
                 {sides.map((side) => (
-                  <td key={side} data-best={b[side] === odds.best[side] || undefined} title={`À l’ouverture : ${oddsText(b.opening[side])}`}>
+                  <td key={side} data-best={b[side] === odds.best[side] || undefined} title={td("match.oddsOpening", { value: oddsText(b.opening[side]) })}>
                     {oddsText(b[side])}
                   </td>
                 ))}
@@ -44,10 +46,10 @@ export default function MatchOdds({ match }) {
             {odds.vega && (
               <tr className="match-odds-vega">
                 <th scope="row">
-                  <Term>Vega (cote juste)</Term>
+                  <Term label="Vega (cote juste)">{td("match.oddsVegaFair")}</Term>
                 </th>
                 {sides.map((side) => (
-                  <td key={side} title={`Vega ${share(odds.vega[side])} · marché ${share(odds.market[side])}`}>
+                  <td key={side} title={td("match.oddsCompareTitle", { vega: share(odds.vega[side]), market: share(odds.market[side]) })}>
                     {oddsText(odds.vega.fair[side])}
                   </td>
                 ))}
@@ -57,13 +59,13 @@ export default function MatchOdds({ match }) {
         </table>
       </div>
       <p className="match-forecast-note">
-        Probabilités du marché, marge des opérateurs retirée : {share(odds.market.home)} · {share(odds.market.draw)} ·{" "}
-        {share(odds.market.away)}. En gras, la meilleure cote de chaque issue.
+        {td("match.oddsMarketNote", {
+          home: share(odds.market.home),
+          draw: share(odds.market.draw),
+          away: share(odds.market.away),
+        })}
       </p>
-      <p className="match-odds-warning">
-        Jouer comporte des risques : endettement, isolement, dépendance. Pour être aidé, appelez le 09 74 75 13 13
-        (appel non surtaxé). Interdit aux moins de 18 ans.
-      </p>
+      <p className="match-odds-warning">{td("match.oddsWarning")}</p>
     </Card>
   );
 }

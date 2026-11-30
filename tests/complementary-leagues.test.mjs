@@ -14,6 +14,7 @@ import { leagueTable } from "../dashboard/frontend/src/services/cup-matches.js";
 import { editionHeaderStub } from "./edition-stubs.mjs";
 import * as nationalFlags from "../dashboard/frontend/src/services/national-flags.js";
 import * as trophies from "../dashboard/frontend/src/services/trophy-art.js";
+import { resolveI18nStub } from "./support/render-component.mjs";
 
 const index = { meta: { source_generated_at_utc: "2026-11-17T00:00:00Z" }, competitions: [
   { folder: "ENG_5_national-league", name: "National League", country_code: "ENG", season: "2026/2027", tables: { results: { rows: 200 }, fixtures: { rows: 352 } } },
@@ -100,7 +101,7 @@ test("a league's page: its standings, its matches, its projection, no bracket", 
   const filename = path.join(root, "dashboard/frontend/src/components/CupCompetition.jsx");
   const compiled = babel.transformSync(await fs.readFile(filename, "utf8"), { presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename }).code;
   const mod = { exports: {} };
-  vm.runInThisContext("(function(require,module,exports){" + compiled + "\n})", { filename })((name) => { if (!(name in stubs)) throw Error("Unexpected import " + name); return stubs[name]; }, mod, mod.exports);
+  vm.runInThisContext("(function(require,module,exports){" + compiled + "\n})", { filename })((name) => { if (name in stubs) return stubs[name]; const i18n = resolveI18nStub(name); if (i18n) return i18n; throw Error("Unexpected import " + name); }, mod, mod.exports);
   const league = { id: "open-matchday:ENG_5_national-league", name: "National League", country: "ENG", source: "open-matchday", kind: "league", folder: "ENG_5_national-league",
     seasons: ["2026/2027"], defaultSeason: "2026/2027", tables: { results: { rows: 1 }, fixtures: { rows: 1 } } };
   const html = renderToStaticMarkup(elem(mod.exports.default, { competition: league }));

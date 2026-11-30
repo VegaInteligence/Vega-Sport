@@ -46,6 +46,15 @@ const config = {
           },
         ],
       },
+      {
+        source: "/i18n/:path*",
+        headers: [
+          {
+            key: "Cache-Control",
+            value: "public, max-age=86400, stale-while-revalidate=604800",
+          },
+        ],
+      },
     ];
   },
   reactStrictMode: true,
@@ -56,8 +65,10 @@ const config = {
   devIndicators: false,
   outputFileTracingRoot: path.resolve(directory, "../.."),
   turbopack: { root: path.resolve(directory, "../..") },
-  // The report and Open Graph images read their fonts from disk (app/api/rapport/image, app/api/og).
+  // The report and Open Graph images read their fonts from disk (app/api/rapport/image, app/api/og),
+  // and SSR RootLayout reads the active non-FR detail dictionary from public/i18n/details/.
   outputFileTracingIncludes: {
+    "/*": ["./public/i18n/details/**"],
     "/api/rapport/image": ["./src/server/fonts/**"],
     "/api/og": ["./src/server/fonts/**"],
   },

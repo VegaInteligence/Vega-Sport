@@ -7,6 +7,7 @@ import fs from "node:fs/promises";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { resolveI18nStub } from "./support/render-component.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(path.join(root, "dashboard/package.json"));
@@ -52,8 +53,10 @@ const code = babel.transformSync(await fs.readFile(filename, "utf8"), {
 }).code;
 const mod = { exports: {} };
 vm.runInThisContext("(function(require,module,exports){" + code + "\n})", { filename })((name) => {
-  if (!(name in stubs)) throw new Error("Unexpected import " + name);
-  return stubs[name];
+  if (name in stubs) return stubs[name];
+  const i18n = resolveI18nStub(name);
+  if (i18n) return i18n;
+  throw new Error("Unexpected import " + name);
 }, mod, mod.exports);
 const MatchContext = mod.exports.default;
 const match = { id: "m_aaaaa1", leagueId: "l_3FJFUl", season: "2026/2027", date: "2026-11-28", home: { id: "t_home01", name: "Lille" }, away: { id: "t_away01", name: "Lens" } };
