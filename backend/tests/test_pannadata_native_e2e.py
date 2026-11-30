@@ -1601,6 +1601,12 @@ class PannaDataNativeE2ETest(unittest.TestCase):
                         "INSERT INTO core.match_actions(season_id, match_id, team_id, player_id, ordinal, type_code, minute) VALUES (2025, %s, %s, %s, 1, 1, 12)",
                         (m_lg1, seed["t_psg"], dup_vit),
                     )
+                    # Transfermarkt contract row on dup_vit tests authorized vega.allow_history_delete in Step 5
+                    self.db.execute(
+                        """INSERT INTO core.player_contracts(player_id, team_id, start_date, end_date, source, as_of)
+                           VALUES (%s, %s, '2024-07-01', '2029-06-30', 'transfermarkt', '2026-11-29')""",
+                        (dup_vit, seed["t_psg"]),
+                    )
                     # Phantom bench row (minutes_played IS NULL)
                     self.db.execute(
                         "INSERT INTO core.player_match_stats(season_id, match_id, team_id, player_id, xg, xa) VALUES (2025, %s, %s, %s, 0.0, 0.0)",

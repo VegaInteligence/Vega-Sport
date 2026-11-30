@@ -2017,7 +2017,8 @@ def repair_duplicate_players(conn, *, calc_conn=None, dry_run: bool = False) -> 
                         ).format(t=sql.Identifier(tbl), c=sql.Identifier(col))
                     )
 
-                # 5f. Any remaining core.* / ops.* FK tables (e.g. ops.dirty_scopes)
+                # 5f. Any remaining core.* / ops.* FK tables (e.g. ops.dirty_scopes, Transfermarkt history on duplicates)
+                cur.execute("SET LOCAL vega.allow_history_delete = 'on'")
                 for schema, tbl, col in other_core_ops_fks:
                     cur.execute(
                         sql.SQL("DELETE FROM {}.{} d USING pg_temp._panna_merge_map m WHERE d.{} = m.dup_pid").format(
