@@ -148,15 +148,15 @@ export function PlayerOfTheWeek({
       <div className="home-potw-big">
         <div>
           <b>{number(p.grade, 0)}</b>
-          <span><Term>{t("home.potwMatchGrade")}</Term></span>
+          <span><Term label="Note Vega du match">{t("home.potwMatchGrade")}</Term></span>
         </div>
         <div>
           <b>{number(p.goals || 0)}</b>
-          <span><Term>{t("home.goals")}</Term></span>
+          <span><Term label="Buts">{t("home.goals")}</Term></span>
         </div>
         <div>
           <b>{number(p.assists || 0)}</b>
-          <span><Term>{t("home.assistsShort")}</Term></span>
+          <span><Term label="Passes déc.">{t("home.assistsShort")}</Term></span>
         </div>
       </div>
       <PhoneFoldToggle {...detail.toggle} label={t("home.potwStatsToggle")} />
@@ -166,29 +166,29 @@ export function PlayerOfTheWeek({
           <dd>{number(p.xg, 2)}</dd>
         </div>
         <div>
-          <dt><Term>{t("home.shotsOnTargetPair")}</Term></dt>
+          <dt><Term label="Tirs (cadrés)">{t("home.shotsOnTargetPair")}</Term></dt>
           <dd>
             {number(p.shots)} ({number(p.shotsOnTarget)})
           </dd>
         </div>
         <div>
-          <dt><Term>{t("home.chancesCreated")}</Term></dt>
+          <dt><Term label="Occasions créées">{t("home.chancesCreated")}</Term></dt>
           <dd>{number(p.chancesCreated)}</dd>
         </div>
         <div>
-          <dt><Term>{t("home.passesAccurate")}</Term></dt>
+          <dt><Term label="Passes réussies">{t("home.passesAccurate")}</Term></dt>
           <dd>{share(p.passesAccurate, p.passesAttempted)}</dd>
         </div>
         <div>
-          <dt><Term>{t("home.statDuelsWon")}</Term></dt>
+          <dt><Term label="Duels gagnés">{t("home.statDuelsWon")}</Term></dt>
           <dd>{duels ? `${number(p.duelsWon || 0)}/${number(duels)}` : "—"}</dd>
         </div>
         <div>
-          <dt><Term>{t("home.touches")}</Term></dt>
+          <dt><Term label="Touches">{t("home.touches")}</Term></dt>
           <dd>{number(p.touches)}</dd>
         </div>
         <div>
-          <dt><Term>{t("home.defensiveActions")}</Term></dt>
+          <dt><Term label="Actions défensives">{t("home.defensiveActions")}</Term></dt>
           <dd>{number(p.defensiveActions)}</dd>
         </div>
         <div>
