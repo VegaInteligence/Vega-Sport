@@ -12,6 +12,9 @@ Failure modes guarded here:
 - a path no rule knows, or an empty list, skips anything; notes nobody reads start a suite;
 - the parts of the Python and Deploy suites miss a test of the whole discovery, run one twice, leave one empty or
   drift apart (one part far longer than another: the 18 minutes of the Deploy's suites in one entry);
+- the Python suites grow and stay in two parts: 672 s of tests on 30 Nov 2026 (362 s two days before), python-1 and
+  python-2 the slowest jobs of main's six last runs (4 min 53 s to 6 min 50 s, the Deploy's and the API's parts
+  4 min 21 s at most);
 - a module that fails to import is counted in a part, or fails one part only, instead of failing every part;
 - ci.yml no longer feeds the zones and the parts to its jobs, or cancels main's run in progress (all eleven of main's
   runs cancelled on 26 Nov 2026, main never checked whole).
@@ -114,7 +117,7 @@ class ZonesTest(unittest.TestCase):
         self.assertEqual(needed(full=True), everything)
         self.assertEqual(changed_suites.outputs(everything),
                          'suites=["python","deploy","api"]\n'
-                         'parts=["python-1","python-2","deploy-1","deploy-2","deploy-3","deploy-4","api"]\nsite=true\ninfra=true\nimage=true\npackage=true')
+                         'parts=["python-1","python-2","python-3","deploy-1","deploy-2","deploy-3","deploy-4","api"]\nsite=true\ninfra=true\nimage=true\npackage=true')
         self.assertEqual(needed(), everything)
         self.assertEqual(needed("", " "), everything)
 
@@ -173,7 +176,7 @@ class ZonesTest(unittest.TestCase):
                 self.assertTrue(found, f"{name} runs nothing")
                 ran.update(found)
         self.assertEqual(ran, whole)
-        self.assertEqual(parts, ["python-1", "python-2", "deploy-1", "deploy-2", "deploy-3", "deploy-4", "api"])
+        self.assertEqual(parts, ["python-1", "python-2", "python-3", "deploy-1", "deploy-2", "deploy-3", "deploy-4", "api"])
 
     def test_i3_a_part_keeps_its_units_whole_and_in_discovery_order(self):
         order = {i: n for n, i in enumerate(t.id() for t in python_suites.discover())}
