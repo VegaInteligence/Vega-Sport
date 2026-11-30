@@ -9,7 +9,12 @@ import sys
 import psycopg
 
 from ..store import CONNECTION
-from .reconcile import repair_duplicate_players, resolve_pending_team_reviews, unmerge_incompatible_merges
+from .reconcile import (
+    repair_duplicate_entities,
+    repair_duplicate_players,
+    resolve_pending_team_reviews,
+    unmerge_incompatible_merges,
+)
 from .sync import run_sync
 
 
@@ -24,7 +29,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Native PannaData (blocs A+B+C+D) sync into Vega RDS.")
     parser.add_argument(
         "--mode",
-        choices=("sync", "backfill", "identity", "dry-run", "status", "review", "resolve-reviews", "repair-duplicate-players", "repair-incompatible-merges", "unmerge-false-positives"),
+        choices=("sync", "backfill", "identity", "dry-run", "status", "review", "resolve-reviews", "repair-duplicate-players", "repair-entities", "repair-incompatible-merges", "unmerge-false-positives"),
         default="sync",
     )
     parser.add_argument("--since", default="2026-11-30T10:00:00Z", help="ISO timestamp cutoff for unmerge-false-positives")
@@ -88,6 +93,16 @@ def main(argv=None) -> int:
                     summary = repair_duplicate_players(conn, calc_conn=calc_conn, dry_run=args.dry_run)
             else:
                 summary = repair_duplicate_players(conn, dry_run=args.dry_run)
+            print(json.dumps(summary, indent=2, default=str))
+            return 0
+
+        if args.mode == "repair-entities":
+            calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
+            if calc_url:
+                with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
+                    summary = repair_duplicate_entities(conn, calc_conn=calc_conn, dry_run=args.dry_run)
+            else:
+                summary = repair_duplicate_entities(conn, dry_run=args.dry_run)
             print(json.dumps(summary, indent=2, default=str))
             return 0
 
