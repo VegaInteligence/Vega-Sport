@@ -4,6 +4,8 @@
 // (the person's own content), the settings and the security in the site's text. No tab, no frame, no icon.
 import Link from "next/link";
 import { Media } from "./UI.jsx";
+import LanguagePicker from "./LanguagePicker.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 import { moreLabel } from "../services/account-page.js";
 import {
   CompetitionsChoice,
@@ -31,6 +33,7 @@ function Favourite({ entry, href }) {
 }
 
 export default function AccountLetter({ page }) {
+  const { t } = useI18n();
   const { f, groups, competitions } = page;
   // The header's menu: « Paramètres » is #parametres, « Mon compte » the top.
   useSectionHash(page.ready, (id) => {
@@ -42,7 +45,7 @@ export default function AccountLetter({ page }) {
     <div className="account account-lettre">
       <header className="account-hero lettre-head">
         <h1 className="lettre-title">
-          Mon compte
+          {t("account.title")}
           <span className="brand-dot" aria-hidden="true" />
         </h1>
         <p className="lettre-who">
@@ -55,7 +58,7 @@ export default function AccountLetter({ page }) {
       </header>
 
       <section id="favoris" className="lettre-section" aria-labelledby="lettre-favoris">
-        <h2 id="lettre-favoris">Favoris</h2>
+        <h2 id="lettre-favoris">{t("account.favourites")}</h2>
         {groups.map((group) => (
           <div className="lettre-group" key={group.kind}>
             <h3>{group.label}</h3>
@@ -73,23 +76,23 @@ export default function AccountLetter({ page }) {
         ))}
         {empty && (
           <p className="lettre-empty">
-            Aucun favori.{" "}
+            {t("account.noFavourites")}{" "}
             <Link className="account-link" href={f.href("/clubs/")}>
-              Clubs
+              {t("nav.clubs")}
             </Link>{" "}
             ·{" "}
             <Link className="account-link" href={f.href("/joueurs/")}>
-              Joueurs
+              {t("nav.players")}
             </Link>{" "}
             ·{" "}
             <Link className="account-link" href={f.href("/nations/")}>
-              Nations
+              {t("nav.nations")}
             </Link>
           </p>
         )}
         <div className="lettre-group">
           <h3>
-            Compétitions
+            {t("account.competitions")}
             <CompetitionsChoice page={page} />
           </h3>
           {competitions.length ? (
@@ -104,26 +107,28 @@ export default function AccountLetter({ page }) {
               ))}
             </ul>
           ) : (
-            <p className="lettre-quiet">Toutes les compétitions</p>
+            <p className="lettre-quiet">{t("account.allCompetitions")}</p>
           )}
         </div>
       </section>
 
       <section id="parametres" className="lettre-section" aria-labelledby="lettre-parametres">
-        <h2 id="lettre-parametres">Paramètres</h2>
+        <h2 id="lettre-parametres">{t("account.settings")}</h2>
         <dl className="lettre-rows">
           <div>
-            <dt>Thème</dt>
+            <dt>{t("account.theme")}</dt>
             <dd>
               <ThemeChoice page={page} />
             </dd>
           </div>
           <div>
-            <dt>Langue</dt>
-            <dd className="lettre-quiet">Français</dd>
+            <dt>{t("account.language")}</dt>
+            <dd className="account-language">
+              <LanguagePicker variant="account" id="account-language" />
+            </dd>
           </div>
           <div>
-            <dt>Pays</dt>
+            <dt>{t("account.country")}</dt>
             <dd>
               <CountryChoice page={page} />
             </dd>
@@ -132,7 +137,7 @@ export default function AccountLetter({ page }) {
       </section>
 
       <section id="securite" className="lettre-section" aria-labelledby="lettre-securite">
-        <h2 id="lettre-securite">Sécurité</h2>
+        <h2 id="lettre-securite">{t("account.security")}</h2>
         <div className="lettre-actions">
           {page.password && <PasswordAction />}
           {page.sync && (

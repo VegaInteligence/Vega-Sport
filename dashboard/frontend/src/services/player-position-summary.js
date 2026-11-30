@@ -1,14 +1,15 @@
 import { playerCareerObservations } from "./player-career.js";
 import { positionOf } from "./player-profile.js";
 import { aggregateSeason, seasonMetric } from "./season-player.js";
+import { canonicalPositionLine } from "./advanced-filters.js";
 
 // The documented formation lines are placed schematically on the pitch.
 const LINES = {
-  Gardien: { key: "G", shortLabel: "GAR", y: 90 },
-  Défenseur: { key: "D", shortLabel: "DÉF", y: 72 },
-  Milieu: { key: "M", shortLabel: "MIL", y: 51 },
-  "Milieu offensif": { key: "AM", shortLabel: "MO", y: 32 },
-  Attaquant: { key: "A", shortLabel: "ATT", y: 14 },
+  G: { key: "G", shortLabel: "GAR", y: 90 },
+  D: { key: "D", shortLabel: "DÉF", y: 72 },
+  M: { key: "M", shortLabel: "MIL", y: 51 },
+  AM: { key: "AM", shortLabel: "MO", y: 32 },
+  A: { key: "A", shortLabel: "ATT", y: 14 },
 };
 
 export function playerPositionSummary(history, id) {
@@ -20,8 +21,10 @@ export function playerPositionSummary(history, id) {
       row.minutes <= 0
     )
       continue;
-    const label = positionOf(row)?.label || "Poste inconnu";
-    const line = LINES[label] || { key: "unknown", shortLabel: "—", y: null };
+    const role = positionOf(row);
+    const label = role?.label || "Poste inconnu";
+    const lineCode = canonicalPositionLine(role);
+    const line = (lineCode && LINES[lineCode]) || { key: "unknown", shortLabel: "—", y: null };
     if (!groups.has(line.key))
       groups.set(line.key, { label, ...line, rows: [] });
     groups.get(line.key).rows.push(row);

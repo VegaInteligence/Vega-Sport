@@ -5,6 +5,7 @@ import Icon from "./Icon.jsx";
 import StatarenaLogo from "./StatarenaLogo.jsx";
 import GlobalSearch from "./GlobalSearch.jsx";
 import { HeaderMenus } from "./SiteNavigation.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 const bare = (value = "") => value.replace(/\/+$/, "") || "/";
 /** The calendar and the pages that belong to it (a match is one of them). */
 const CALENDAR = ["/matchs", "/calendrier"];
@@ -70,6 +71,7 @@ function useSearchRoom(header) {
 
 /* The pages are grouped under menus by use (VI-41, SiteNavigation). */
 export default function SiteHeader({ path, href }) {
+  const { t } = useI18n();
   const onCalendar = CALENDAR.includes(bare(path));
   const spinning = useRef(false);
   const header = useRef(null);
@@ -102,7 +104,7 @@ export default function SiteHeader({ path, href }) {
     <header className={room.className} style={room.style} ref={header}>
       <a
         className="brand"
-        aria-label="Vega Sport, vue d’ensemble"
+        aria-label={t("nav.brandAria")}
         href={href("/")}
         onClick={openHome}
       >
@@ -116,11 +118,14 @@ export default function SiteHeader({ path, href }) {
       </a>
       <HeaderMenus path={path} href={href} />
       <div className="topbar-actions">
-        <GlobalSearch />
+        <GlobalSearch
+          placeholder={t("nav.searchPlaceholder")}
+          ariaLabel={t("nav.searchAria")}
+        />
         {/* A phone's way to the calendar, which its tab bar leaves out (phone.css). */}
         <Link
           className="topbar-calendar"
-          aria-label="Calendrier"
+          aria-label={t("nav.calendar")}
           aria-current={onCalendar ? "page" : undefined}
           href={href("/matchs/")}
         >

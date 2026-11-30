@@ -18,6 +18,7 @@ import { menuCountries } from "../services/home-country.js";
 import { applyTheme, readTheme, THEME_EVENT } from "../services/local-preferences.js";
 import { currentContract, preferencesChanged } from "../services/user-preferences.js";
 import { orderedCompetitions } from "../services/competition-selector.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 export const CONFIRM = "SUPPRIMER";
 export const PAGES = { clubs: "/clubs/", nations: "/nations/", players: "/joueurs/" };
@@ -192,21 +193,23 @@ export function UnsavedNotice({ page }) {
 }
 
 export function SignOutButton({ page, className = "" }) {
+  const { t } = useI18n();
   return (
     <button className={`account-signout ${className}`.trim()} type="button" onClick={() => page.leave(false)} disabled={page.leaving}>
-      Se déconnecter
+      {t("account.signOut")}
     </button>
   );
 }
 
 /** The computer's, light or dark: three words, the chosen one marked (§ 76.2). */
 export function ThemeChoice({ page }) {
+  const { t } = useI18n();
   return (
-    <div className="account-choice" role="group" aria-label="Thème">
+    <div className="account-choice" role="group" aria-label={t("account.theme")}>
       {[
-        ["system", "Système"],
-        ["light", "Clair"],
-        ["dark", "Sombre"],
+        ["system", t("account.themeSystem")],
+        ["light", t("account.themeLight")],
+        ["dark", t("account.themeDark")],
       ].map(([key, text]) => (
         <button key={key} type="button" aria-pressed={page.theme === key} onClick={() => page.chooseTheme(key)}>
           {text}
@@ -236,17 +239,23 @@ export function CountryChoice({ page }) {
 }
 
 /** The home page's competitions' picker, opened from a plain word. */
-export function CompetitionsChoice({ page, children = "Modifier" }) {
+export function CompetitionsChoice({ page, children }) {
+  const { t } = useI18n();
   return (
     <FollowedCompetitionsPicker
       f={page.f}
-      trigger={{ className: "account-link", text: children, label: "Modifier les compétitions suivies" }}
+      trigger={{
+        className: "account-link",
+        text: children ?? t("account.edit"),
+        label: t("account.editCompetitionsAria"),
+      }}
     />
   );
 }
 
 /** « Changer le mot de passe » → the current one and a new one (Better Auth's changePassword, through /api/auth). */
 export function PasswordAction({ className = "" }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -277,7 +286,7 @@ export function PasswordAction({ className = "" }) {
     return (
       <div className={`account-action ${className}`.trim()}>
         <button className="account-link" type="button" onClick={() => (setOpen(true), setDone(false))}>
-          Changer le mot de passe
+          {t("account.changePassword")}
         </button>
         {done && (
           <span className="account-done" role="status">
@@ -315,6 +324,7 @@ export function PasswordAction({ className = "" }) {
 
 /** « Exporter mes données »: the account's JSON. */
 export function ExportAction({ className = "" }) {
+  const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   async function run() {
@@ -330,7 +340,7 @@ export function ExportAction({ className = "" }) {
   return (
     <div className={`account-action ${className}`.trim()}>
       <button className="account-link" type="button" onClick={run} disabled={busy}>
-        Exporter mes données
+        {t("account.exportData")}
       </button>
       {error && (
         <p className="account-error" role="alert">
@@ -343,6 +353,7 @@ export function ExportAction({ className = "" }) {
 
 /** « Supprimer mon compte », behind the typed « SUPPRIMER ». */
 export function DeleteAction({ page, className = "" }) {
+  const { t } = useI18n();
   const router = useRouter();
   const [open, setOpen] = useState(false);
   const [typed, setTyped] = useState("");
@@ -367,7 +378,7 @@ export function DeleteAction({ page, className = "" }) {
     return (
       <div className={`account-action ${className}`.trim()}>
         <button className="account-link account-link-danger" type="button" onClick={() => setOpen(true)}>
-          Supprimer mon compte
+          {t("account.deleteAccount")}
         </button>
       </div>
     );

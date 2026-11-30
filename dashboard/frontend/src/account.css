@@ -552,6 +552,9 @@
 .account-country .home-country-menu {
   min-width: 240px;
 }
+.account-language .lang-popover {
+  min-width: 240px;
+}
 
 /* One column: the title, then favourites, settings and security, read down the page. */
 .account-lettre {

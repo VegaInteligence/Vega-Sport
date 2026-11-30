@@ -23,6 +23,32 @@ import {
   currentSection,
   isCurrent,
 } from "./navigation.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+
+const SECTION_LABEL_KEYS = {
+  overview: "nav.home",
+  competitions: "nav.competitions",
+  teams: "nav.teams",
+  players: "nav.players",
+  calendar: "nav.calendar",
+};
+const ITEM_LABEL_KEYS = {
+  competitions: "nav.allCompetitions",
+  archives: "nav.archives",
+  clubs: "nav.clubs",
+  nations: "nav.nations",
+  players: "nav.allPlayers",
+  "power-ranking": "nav.powerRanking",
+  "player-ranking": "nav.playerRanking",
+};
+export function translateNavSection(section, t) {
+  const key = SECTION_LABEL_KEYS[section.key];
+  return key ? t(key) : section.label;
+}
+export function translateNavItem(item, t) {
+  const key = ITEM_LABEL_KEYS[item.key] || SECTION_LABEL_KEYS[item.key];
+  return key ? t(key) : item.label;
+}
 
 const ICONS = {
   home: House,
@@ -66,6 +92,7 @@ function useDismiss(open, close, path, ref) {
 }
 
 function MenuLink({ item, path, href, onPick, icon = true }) {
+  const { t } = useI18n();
   return (
     <Link
       className="nav-menu-item"
@@ -74,7 +101,7 @@ function MenuLink({ item, path, href, onPick, icon = true }) {
       onClick={onPick}
     >
       {icon && <NavIcon name={item.icon || SECTION_ICON[item.key]} />}
-      <span>{item.label}</span>
+      <span>{translateNavItem(item, t)}</span>
     </Link>
   );
 }
@@ -86,20 +113,24 @@ const SECTION_ICON = Object.fromEntries(
 
 /** The six leading leagues as tiles: the logo, the name (§ 76). */
 function LeagueTiles({ href, onPick }) {
+  const { t } = useI18n();
   return (
     <div className="nav-league-grid">
-      {SHORTCUTS.map((league) => (
-        <Link
-          key={league.id}
-          className="nav-menu-item nav-league"
-          data-league={league.id}
-          href={competitionHref(href, league.id)}
-          onClick={onPick}
-        >
-          <Media url={league.logo} name={league.label} kind="club" size={28} className="crest nav-league-logo" />
-          <span>{league.label}</span>
-        </Link>
-      ))}
+      {SHORTCUTS.map((league) => {
+        const label = league.id === "l_0bfbkO" ? t("nav.championsLeague") : league.label;
+        return (
+          <Link
+            key={league.id}
+            className="nav-menu-item nav-league"
+            data-league={league.id}
+            href={competitionHref(href, league.id)}
+            onClick={onPick}
+          >
+            <Media url={league.logo} name={label} kind="club" size={28} className="crest nav-league-logo" />
+            <span>{label}</span>
+          </Link>
+        );
+      })}
     </div>
   );
 }
@@ -107,17 +138,18 @@ function LeagueTiles({ href, onPick }) {
 /** A section's pages: for competitions the pages in pills beside the leagues in tiles, for the
  * others large tiles (piste 1 of the menus' mock-up, § 76). */
 function MenuPanel({ section, path, href, onPick }) {
+  const { t } = useI18n();
   if (section.key === "competitions")
     return (
       <div className="nav-menu-panel is-wide">
         <div className="nav-menu-list">
-          <p className="nav-menu-cap">Pages</p>
+          <p className="nav-menu-cap">{t("nav.pagesCap")}</p>
           {section.items.map((item) => (
             <MenuLink key={item.key} {...{ item, path, href, onPick }} />
           ))}
         </div>
         <div>
-          <p className="nav-menu-cap">Ligues</p>
+          <p className="nav-menu-cap">{t("nav.leaguesCap")}</p>
           <LeagueTiles href={href} onPick={onPick} />
         </div>
       </div>
@@ -133,7 +165,7 @@ function MenuPanel({ section, path, href, onPick }) {
           onClick={onPick}
         >
           <NavIcon name={item.icon || SECTION_ICON[item.key]} size={20} />
-          <span>{item.label}</span>
+          <span>{translateNavItem(item, t)}</span>
         </Link>
       ))}
     </div>
@@ -144,6 +176,7 @@ function MenuPanel({ section, path, href, onPick }) {
  * panel under the track holds the open section's menu, sliding from one section to the next
  * (piste B of the bar, piste 1 of its menus; § 76). */
 export function HeaderMenus({ path, href }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState("");
   const ref = useRef(null);
   const triggers = useRef({});
@@ -241,7 +274,7 @@ export function HeaderMenus({ path, href }) {
   return (
     <nav
       className={`main-nav${glide?.on ? " is-gliding" : ""}`}
-      aria-label="Navigation principale"
+      aria-label={t("nav.mainNavAria")}
       ref={ref}
       onPointerLeave={(event) => event.pointerType === "mouse" && setGlide((g) => g && { ...g, on: false })}
     >
@@ -272,7 +305,7 @@ export function HeaderMenus({ path, href }) {
               aria-controls="nav-panel"
             >
               <NavIcon name={section.icon} size={17} />
-              <span className="nav-label">{section.label}</span>
+              <span className="nav-label">{translateNavSection(section, t)}</span>
               <ChevronDown className="nav-caret" size={13} strokeWidth={2} aria-hidden="true" />
             </button>
           </div>
@@ -297,11 +330,11 @@ export function HeaderMenus({ path, href }) {
               {section.short ? (
                 // One of the two is shown (styles.css), and only that one is read out.
                 <>
-                  <span className="nav-long">{section.label}</span>
-                  <span className="nav-short">{section.short}</span>
+                  <span className="nav-long">{translateNavSection(section, t)}</span>
+                  <span className="nav-short">{t("nav.homeShort")}</span>
                 </>
               ) : (
-                section.label
+                translateNavSection(section, t)
               )}
             </span>
           </Link>
@@ -328,13 +361,14 @@ export function HeaderMenus({ path, href }) {
 
 /** Phones: a tab opens its section's pages in a sheet above the tab bar. */
 export function PhoneSheet({ section, path, href, onClose }) {
+  const { t } = useI18n();
   if (!section) return null;
   return (
     <div
       className="nav-sheet-layer"
       onPointerDown={(event) => event.target === event.currentTarget && onClose()}
     >
-      <div className="nav-sheet" role="dialog" aria-modal="true" aria-label={section.label}>
+      <div className="nav-sheet" role="dialog" aria-modal="true" aria-label={translateNavSection(section, t)}>
         {section.key === "competitions" && <LeagueTiles href={href} onPick={onClose} />}
         <div className={`nav-menu-list${section.key === "competitions" ? " nav-sheet-pages" : ""}`}>
           {(section.items || []).map((item) => (

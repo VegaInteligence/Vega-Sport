@@ -7,6 +7,7 @@ import {
 } from "../model.js";
 import {
   advancedTest,
+  canonicalPositionLine,
   EMPTY_ADVANCED,
   CONDITION_METRICS,
 } from "./advanced-filters.js";
@@ -50,12 +51,12 @@ export function playerDirectoryScope(rows, season, filters, matches) {
 
 export function playerAverage(profile, basis) {
   const position = {
-    Gardien: 11,
-    Défenseur: 31,
-    Milieu: 61,
-    "Milieu offensif": 81,
-    Attaquant: 91,
-  }[profile.role?.label];
+    G: 11,
+    D: 31,
+    M: 61,
+    AM: 81,
+    A: 91,
+  }[canonicalPositionLine(profile.role)];
   return {
     id: profile.id,
     playerId: profile.id,

@@ -11,7 +11,9 @@ import {
   toContract,
 } from "../services/user-preferences.js";
 import {
+  applyLanguage,
   applyTheme,
+  readLanguage,
   readPreferredCompetition,
   readTheme,
   writePreferredCompetition,
@@ -32,6 +34,7 @@ export default function PreferencesSync() {
           preferences: latest.current.f.preferences,
           research: latest.current.research.data,
           theme: readTheme(),
+          language: readLanguage(),
           competition: readPreferredCompetition(),
         }),
       // The account's contract, through the existing setters.
@@ -40,6 +43,7 @@ export default function PreferencesSync() {
         latest.current.f.savePreferences(next.preferences);
         latest.current.research.update(() => next.research);
         if (next.theme !== readTheme()) applyTheme(next.theme);
+        if (next.language && next.language !== readLanguage()) applyLanguage(next.language);
         writePreferredCompetition(next.competition);
       },
     });

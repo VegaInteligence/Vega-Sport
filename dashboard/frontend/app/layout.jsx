@@ -1,9 +1,18 @@
 import { Suspense } from "react";
+import { cookies, headers } from "next/headers";
 import Providers from "./providers.jsx";
 import ShellFallback from "./shell-fallback.jsx";
 import { homeBootstrapGuardScript } from "../src/services/home-bootstrap-preferences.js";
 import { apiUrl } from "../src/data-url.js";
 import { routeSkeletonScript } from "../src/services/route-skeleton.js";
+import {
+  LANG_COOKIE,
+  LANG_HEADER,
+  LANGUAGE_META,
+  resolveLanguage,
+} from "../src/i18n/config.js";
+import { loadMessages, translate } from "../src/i18n/engine.js";
+import { I18nProvider } from "../src/i18n/I18nProvider.jsx";
 import "../src/brand-tokens.css";
 import "../src/fonts.css";
 import "../src/theme.css";
@@ -35,21 +44,58 @@ const themeColors = { dark: "#0E0F12", light: "#F6F8FB" };
 const themeScript = `var t="dark",s=null,q=null;try{s=localStorage.getItem("statarena.theme")}catch{}try{q=window.matchMedia("(prefers-color-scheme: light)")}catch{}if(s==="light"||s==="dark")t=s;else if(q&&q.matches)t="light";try{document.documentElement.dataset.theme=t}catch{}try{window.__vegaSetFavicon=function(theme){var link=document.getElementById("vega-icon");if(!link){link=document.createElement("link");link.id="vega-icon";link.rel="icon";link.type="image/svg+xml";link.setAttribute("sizes","any");document.head.appendChild(link)}link.href="/branding/vega/icon-"+(theme==="light"?"light":"dark")+".svg?v=${faviconVersion}"};window.__vegaSetFavicon(t)}catch{}try{window.__vegaSetThemeColor=function(theme){var meta=document.getElementById("vega-theme-color")||document.createElement("meta");meta.id="vega-theme-color";meta.name="theme-color";meta.content=theme==="light"?"${themeColors.light}":"${themeColors.dark}";if(!meta.parentNode)document.head.appendChild(meta)};window.__vegaSetThemeColor(t)}catch{}try{q.addEventListener("change",function(){var c=null;try{c=localStorage.getItem("statarena.theme")}catch{}if(c!=="light"&&c!=="dark"&&c!=="system")c=window.__vegaThemeChoice;if(c==="light"||c==="dark")return;var n=q.matches?"light":"dark",r=document.documentElement;if(r.dataset.theme===n)return;r.dataset.theme=n;window.__vegaSetFavicon(n);window.__vegaSetThemeColor(n);window.dispatchEvent(new CustomEvent("vega:theme",{detail:n}))})}catch{}`;
 // The share picture: the wordmark on a frame of the presentation film (public/branding/vega/).
 const shareImage = "/branding/vega/share-1200x630.jpg";
-const description = "Vega Intelligence : statistiques de football, analyses de matchs, joueurs et compétitions.";
-export const metadata = {
-  metadataBase: new URL(siteUrl),
-  applicationName: "Vega Intelligence",
-  title: { default: "Vega Intelligence — Sports Analytics", template: "%s — Vega Intelligence" },
-  description,
-  manifest: "/site.webmanifest",
-  icons: {
-    apple: [{ url: "/api/vega-image?kind=icon&size=180", sizes: "180x180" }],
-  },
-  openGraph: { type: "website", locale: "fr_FR", siteName: "Vega Intelligence",
-    title: "Vega Intelligence — Sports Analytics", description,
-    images: [{ url: shareImage, width: 1200, height: 630, alt: "Vega Sport" }] },
-  twitter: { card: "summary_large_image", title: "Vega Intelligence", description, images: [shareImage] },
-};
+
+async function requestLanguage() {
+  try {
+    const [cookieStore, headerStore] = await Promise.all([cookies(), headers()]);
+    const fromCookie = cookieStore.get(LANG_COOKIE)?.value || null;
+    const fromHeader = headerStore.get(LANG_HEADER) || null;
+    const ipCountry =
+      headerStore.get("x-vercel-ip-country") ||
+      headerStore.get("cf-ipcountry") ||
+      null;
+    const acceptLanguage = headerStore.get("accept-language") || "";
+    return resolveLanguage({
+      cookieLanguage: fromCookie || fromHeader,
+      ipCountry,
+      acceptLanguage,
+    });
+  } catch {
+    return "fr";
+  }
+}
+
+export async function generateMetadata() {
+  const lang = await requestLanguage();
+  const messages = await loadMessages(lang);
+  const title = translate(messages, "meta.title");
+  const description = translate(messages, "meta.description");
+  const ogLocale = LANGUAGE_META[lang].ogLocale;
+  return {
+    metadataBase: new URL(siteUrl),
+    applicationName: "Vega Intelligence",
+    title: { default: title, template: "%s — Vega Intelligence" },
+    description,
+    manifest: "/site.webmanifest",
+    icons: {
+      apple: [{ url: "/api/vega-image?kind=icon&size=180", sizes: "180x180" }],
+    },
+    openGraph: {
+      type: "website",
+      locale: ogLocale,
+      siteName: "Vega Intelligence",
+      title,
+      description,
+      images: [{ url: shareImage, width: 1200, height: 630, alt: "Vega Sport" }],
+    },
+    twitter: {
+      card: "summary_large_image",
+      title: "Vega Intelligence",
+      description,
+      images: [shareImage],
+    },
+  };
+}
 // viewportFit "cover": the page reaches the screen's edges, and the shell keeps clear of
 // the notch and the home indicator with the safe-area insets (styles.css).
 // No themeColor here, nor in a page's own viewport: that tag is the theme script's (themeScript
@@ -66,9 +112,11 @@ const apiOrigin = (() => {
     return "";
   }
 })();
-export default function RootLayout({ children }) {
+export default async function RootLayout({ children }) {
+  const lang = await requestLanguage();
+  const initialMessages = await loadMessages(lang);
   return (
-    <html lang="fr" data-theme="dark" suppressHydrationWarning>
+    <html lang={lang} data-theme="dark" suppressHydrationWarning>
       <head>
         <script id="vega-home-scope" dangerouslySetInnerHTML={{ __html: homeBootstrapGuardScript }} />
         {/* The reads go to the API's distribution: open both CORS (fetch) and no-CORS (images) connections. */}
@@ -81,6 +129,15 @@ export default function RootLayout({ children }) {
           type="font/woff2"
           crossOrigin="anonymous"
         />
+        {lang === "ru" && (
+          <link
+            rel="preload"
+            href="/fonts/inter-cyrillic.woff2"
+            as="font"
+            type="font/woff2"
+            crossOrigin="anonymous"
+          />
+        )}
         {/* Item pages open on their skeleton, not the logo (services/route-skeleton.js). */}
         <script
           id="vega-route"
@@ -100,11 +157,13 @@ export default function RootLayout({ children }) {
         <script id="vega-theme" dangerouslySetInnerHTML={{ __html: themeScript }} />
       </head>
       <body>
-        <ThemeRecovery />
-        <Consent />
-        <Suspense fallback={<ShellFallback />}>
-          <Providers>{children}</Providers>
-        </Suspense>
+        <I18nProvider initialLang={lang} initialMessages={initialMessages}>
+          <ThemeRecovery />
+          <Consent />
+          <Suspense fallback={<ShellFallback />}>
+            <Providers>{children}</Providers>
+          </Suspense>
+        </I18nProvider>
       </body>
     </html>
   );

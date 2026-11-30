@@ -53,6 +53,7 @@
  */
 import { cleanResearch } from "./research-storage.js";
 import { HOME_PRIORITIES } from "./home-priority.js";
+import { normalizeLanguage } from "../i18n/config.js";
 
 export const CONTRACT_VERSION = 1;
 /** sessionStorage keys holding a visit's memory of the preferences (usePreselect.js): forgotten at sign-out. */
@@ -103,6 +104,7 @@ function canonical(value) {
     v: CONTRACT_VERSION,
     focus: c.focus === "all" ? "all" : "europe",
     theme: THEMES.includes(c.theme) ? c.theme : null,
+    language: normalizeLanguage(c.language),
     leagues: [...new Set(list(c.leagues).filter((id) => pick(id, LEAGUE)))].slice(0, LIMITS.leagues),
     country: pick(c.country, COUNTRY),
     homePriority: PRIORITIES.includes(c.homePriority) ? c.homePriority : null,
@@ -126,12 +128,13 @@ export function validateContract(value) {
 }
 
 /** The site's stores → the contract. Never throws: a damaged store gives its « not chosen » values. */
-export function toContract({ preferences, research: stored, theme, competition } = {}) {
+export function toContract({ preferences, research: stored, theme, language, competition } = {}) {
   const p = isObject(preferences) ? preferences : {};
   const r = isObject(stored) ? stored : {};
   return canonical({
     focus: p.focus,
     theme,
+    language,
     leagues: p.favoriteLeagueIds,
     country: p.homeCountry,
     homePriority: p.homePriority,
@@ -169,6 +172,7 @@ export function fromContract(contract) {
       settings: c.researchSettings,
     }),
     theme: c.theme,
+    ...(c.language !== null ? { language: c.language } : {}),
     competition: c.competition,
   };
 }

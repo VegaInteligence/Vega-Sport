@@ -1,23 +1,13 @@
 import { acceptedImageSource } from "./image-source.js";
 import { apiUrl } from "../data-url.js";
+import { formatLocaleDate } from "../i18n/engine.js";
 export {
   formatNumber as number,
   isNumber,
   normalizeText,
   seasonLabel,
 } from "../model.js";
-const dateFormatter = new Intl.DateTimeFormat("fr-FR", {
-  day: "numeric",
-  month: "short",
-  year: "numeric",
-  timeZone: "Europe/Paris",
-});
-export const date = (value) =>
-  value && !Number.isNaN(Date.parse(value))
-    ? dateFormatter.format(
-        new Date(value.includes("T") ? value : `${value}T12:00:00Z`),
-      )
-    : "—";
+export const date = (value, lang) => formatLocaleDate(value, lang);
 export function safeImageUrl(value) {
   return acceptedImageSource(value)
     ? apiUrl(`/api/assets?url=${encodeURIComponent(new URL(value).href)}`)
