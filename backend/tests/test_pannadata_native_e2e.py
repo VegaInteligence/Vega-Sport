@@ -1783,6 +1783,52 @@ class PannaDataNativeE2ETest(unittest.TestCase):
                     1,
                 )
                 self.assertEqual(repair_duplicate_players(self.db, dry_run=True)["pairs_found"], 0)
+
+                # Guard against shirt_number=0 false positives, single-initial collisions ("A. Tagybergen" vs "A. Marochkin"),
+                # and distinct full-first-name homonyms ("Abdulelah Al Khaibari" vs "Abdulmalik Al Khaibari")!
+                from vega.panna.reconcile import _player_names_compatible, unmerge_incompatible_merges
+                self.assertFalse(_player_names_compatible("A. Tagybergen", "A. Marochkin", same_shirt=True))
+                self.assertFalse(_player_names_compatible("M. Veselji", "M. García", same_shirt=True))
+                self.assertFalse(_player_names_compatible("Argishti Petrosyan", "Grenik Petrosyan", same_shirt=True))
+                self.assertFalse(_player_names_compatible("Abdulelah Al Khaibari", "Abdulmalik Al Khaibari", same_shirt=True))
+                self.assertTrue(_player_names_compatible("K. Mbappé", "Kylian Mbappé", same_shirt=False))
+                self.assertTrue(_player_names_compatible("Bruno Fernandes", "Bruno Miguel Borges Fernandes", same_shirt=False))
+                self.assertTrue(_player_names_compatible("Marquinhos", "Marquinhos", same_shirt=False))
+
+                with self.db.transaction():
+                    # Two unrelated players sharing shirt_number=0 on m_lg1 & m_lg2 must NEVER merge!
+                    p_kaz_canon = self.db.execute("INSERT INTO core.players(name) VALUES ('A. Marochkin') RETURNING id").fetchone()[0]
+                    p_kaz_other = self.db.execute("INSERT INTO core.players(name) VALUES ('A. Tagybergen') RETURNING id").fetchone()[0]
+                    self.db.execute(
+                        """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+                           VALUES ('player','pitchapi','p_kaz001',%s,true), ('player','opta','op_kaz001',%s,true),
+                                  ('player','opta','op_kaz002',%s,true)""",
+                        (p_kaz_canon, p_kaz_canon, p_kaz_other),
+                    )
+                    for mid_zero in (m_lg1, m_lg2):
+                        self.db.execute(
+                            "INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (2025, %s, %s, %s, true, 0), (2025, %s, %s, %s, true, 0)",
+                            (mid_zero, seed["t_psg"], p_kaz_canon, mid_zero, seed["t_psg"], p_kaz_other),
+                        )
+                self.assertEqual(repair_duplicate_players(self.db, dry_run=True)["pairs_found"], 0)
+
+                # Test unmerge_incompatible_merges safely rolls back bad merges while keeping valid merges (Vitinha, Hakimi, Koke)
+                with self.db.transaction():
+                    self.db.execute("UPDATE core.players SET merged_into=%s, updated_at=now() WHERE id=%s", (p_kaz_canon, p_kaz_other))
+                    self.db.execute(
+                        "INSERT INTO core.entity_names(entity_type, entity_id, name, normalized, kind, source) VALUES ('player', %s, 'A. Tagybergen', 'a. tagybergen', 'source_spelling', 'opta') ON CONFLICT DO NOTHING",
+                        (p_kaz_canon,),
+                    )
+                unm_dry = unmerge_incompatible_merges(self.db, since="2020-01-01T00:00:00Z", dry_run=True)
+                self.assertEqual(unm_dry["found"], 1, unm_dry)
+                self.assertEqual(unm_dry["unmerged"], 0)
+                unm_real = unmerge_incompatible_merges(self.db, since="2020-01-01T00:00:00Z", dry_run=False)
+                self.assertEqual(unm_real["unmerged"], 1, unm_real)
+                self.assertIsNone(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (p_kaz_other,)).fetchone()[0])
+                # Valid merges (dup_vit -> p_vit, dup_hak -> p_hak, dup_kok -> p_kok) remain intact!
+                self.assertEqual(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (dup_vit,)).fetchone(), (p_vit,))
+                self.assertEqual(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (dup_hak,)).fetchone(), (p_hak,))
+                self.assertEqual(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (dup_kok,)).fetchone(), (p_kok,))
             finally:
                 self.db.execute("RESET ROLE")
 

@@ -9,7 +9,7 @@ import sys
 import psycopg
 
 from ..store import CONNECTION
-from .reconcile import repair_duplicate_players, resolve_pending_team_reviews
+from .reconcile import repair_duplicate_players, resolve_pending_team_reviews, unmerge_incompatible_merges
 from .sync import run_sync
 
 
@@ -24,9 +24,10 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Native PannaData (blocs A+B+C+D) sync into Vega RDS.")
     parser.add_argument(
         "--mode",
-        choices=("sync", "backfill", "identity", "dry-run", "status", "review", "resolve-reviews", "repair-duplicate-players"),
+        choices=("sync", "backfill", "identity", "dry-run", "status", "review", "resolve-reviews", "repair-duplicate-players", "repair-incompatible-merges"),
         default="sync",
     )
+    parser.add_argument("--since", default="2026-11-30T10:00:00Z", help="ISO timestamp cutoff for repair-incompatible-merges")
     parser.add_argument("--database-url", default=None)
     parser.add_argument("--calc-database-url", default=None)
     parser.add_argument("--scratch", default=None)
@@ -87,6 +88,11 @@ def main(argv=None) -> int:
                     summary = repair_duplicate_players(conn, calc_conn=calc_conn, dry_run=args.dry_run)
             else:
                 summary = repair_duplicate_players(conn, dry_run=args.dry_run)
+            print(json.dumps(summary, indent=2, default=str))
+            return 0
+
+        if args.mode == "repair-incompatible-merges":
+            summary = unmerge_incompatible_merges(conn, since=args.since, dry_run=args.dry_run)
             print(json.dumps(summary, indent=2, default=str))
             return 0
 
