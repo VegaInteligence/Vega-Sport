@@ -59,10 +59,25 @@ for n in 1 2 3; do python backend/ci/python_suites.py python-$n --list; done | s
   conteneur PostgreSQL dont lire le journal. La CI les joue.
 - `test_ci_zones` : 27 sur 27.
 
+## Mesuré dans GitHub Actions
+
+Run 46458547678 de la PR 320 (commit `a38d109d05`, vert), à côté du dernier run de main (46433496304) ; durées de
+chaque job du début à la fin (`runs-github.txt`) :
+
+| Job | PR 320, trois parts Python | main, deux parts Python |
+| --- | --- | --- |
+| Parts Python | 288, 259 et 297 s | 381 et 380 s |
+| Parts du Deploy | 209 à 254 s | 188 à 219 s |
+| Part API | 249 s | 206 s |
+| Run complet | 311 s | 392 s |
+
+- Les tests Python durent 245, 221 et 242 s dans leurs parts (708 s en tout, 672 s au run de main), plus 38 à 55 s
+  de préparation par job.
+- Un seul run mesuré. L'attente était d'environ 270 s par part Python ; la plus lente en prend 297. Le run le plus
+  rapide de main ce jour-là (46393933328) avait ses parts Python à 292 et 293 s ; les cinq autres, à 339 à 410 s.
+- Coût : 2 006 s de jobs de suites sur ce run, contre 1 735 à 1 861 s sur les six derniers runs de main.
+
 ## Non vérifié
 
-- Les durées dans GitHub Actions : à lire au premier run de la PR. Attendu d'après le run 46433496304 : 224 s de
-  tests et une quarantaine de secondes de préparation par part Python, soit environ 4 min 30 s, contre 6 min 20 s.
-- Les quatre parts du Deploy ne sont pas rejouées en local (Docker absent) ; leurs poids changent, donc la
-  répartition de leurs tests aussi. `test_ci_zones` vérifie qu'elles jouent chaque test une fois ; la CI les joue.
-- Un job de plus par run complet (huit parts de suites au lieu de sept), avec son propre PostgreSQL.
+- Le gain sur plusieurs runs : une seule mesure à trois parts.
+- Les quatre parts du Deploy ne sont pas rejouées en local (Docker absent) ; la CI de la PR les a jouées, vertes.

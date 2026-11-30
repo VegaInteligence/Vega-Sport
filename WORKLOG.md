@@ -23,7 +23,8 @@
 - Fait : `changed_suites.PARTS` passe le Python de 2 à 3 parts ; `durations.json` refait sur les six journaux du run 46433496304 (224 s par part Python, 166 s par part du Deploy, aucune unité inconnue). `ci.yml` n'a pas à changer.
 - Tests d'abord : `test_ci_zones.py` g et i2 modifiés, 2 échecs avant, 27/27 après.
 - Vérifié en local (PostgreSQL 18.6 en UTC) : les trois parts passent, 1 368 tests joués une fois chacun, neuf sautés par les limites du poste. Preuves : `docs/audits/2026-11-30/preuves/ci-python-trois-parts/EVIDENCE.md`.
-- **Non vérifié** : les durées dans GitHub Actions (attendu : environ 4 min 30 s par part Python contre 6 min 20 s) ; les parts du Deploy, dont la répartition change avec les poids, ne sont pas rejouées en local (Docker absent ce jour-là).
+- Mesuré dans GitHub Actions (run 46458547678 de la PR #320, vert) : parts Python à 288, 259 et 297 s contre 381 et 380 s au dernier run de main ; run complet en 311 s contre 392 s. Un seul run ; le Python reste le job le plus lent, à moins d'une minute du Deploy (209 à 254 s) et de l'API (249 s). Coût : 2 006 s de jobs de suites contre 1 735 à 1 861 s.
+- **Non vérifié** : le gain sur plusieurs runs. Les parts du Deploy n'ont pas été rejouées en local (Docker absent ce jour-là) ; la CI de la PR les a jouées.
 - Compromis : un job de plus par run complet. L'auteur de #301 avait écarté l'ajout de runners en fermant #286 ; l'utilisateur a demandé cette PR en le sachant.
 
 ## Lot 1C — SSR des fiches (`#128`) & SEO / Open Graph 1200×630 (`#130`) — GH #128 / VI-68, GH #130 / VI-70 (29 novembre 2026, branche `feat/lot1c-ssr-seo`)

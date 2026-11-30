@@ -11,3 +11,5 @@
 # Le second run de la PR 286 (28 nov., commit 8d0b11af13, fermée sans fusion) : Python en trois parts, Deploy en six.
 # Son échec est celui du test du site R3, corrigé depuis dans main.
 46166293087 PR286 failure  wall 354 s | max 341 s (api) | sum 2816 s | api=341  deploy-1=287  deploy-2=254  deploy-3=335  deploy-4=330  deploy-5=336  deploy-6=236  python-1=233  python-2=225  python-3=239
+# Le premier run de la PR 320 (commit a38d109d05), Python en trois parts :
+46458547678 PR320 success  wall 311 s | max 297 s (python-3) | sum 2006 s | api=249  deploy-1=254  deploy-2=209  deploy-3=220  deploy-4=230  python-1=288  python-2=259  python-3=297
