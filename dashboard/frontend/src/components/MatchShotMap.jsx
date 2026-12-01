@@ -8,6 +8,7 @@ import { useHoverBubble } from "./HoverCard.jsx";
 import { ShotCard, eventId, shotText } from "./Charts.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { isNumber } from "../services/format.js";
+import { onPitch } from "../services/home-insights.js";
 import { SHOOTOUT, shotGoal, shotPeriods, shotsOf } from "../services/match-shots.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { localizePeriodLabel } from "../i18n/details-client.js";
@@ -102,8 +103,10 @@ function ShotPitch({ match, shots, onPlayer }) {
         <PitchLines />
         {order.map((s, i) => {
           const side = sideOf(match, s);
-          const x = side === "home" ? 105 - s.x : s.x;
-          const y = side === "home" ? 68 - s.y : s.y;
+          const [x, y] = onPitch(
+            side === "home" ? 105 - s.x : s.x,
+            side === "home" ? 68 - s.y : s.y,
+          );
           return (
             <Shot
               key={s.id || i}
