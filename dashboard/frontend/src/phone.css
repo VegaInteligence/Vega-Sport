@@ -54,14 +54,11 @@
   .filter-rail .filter-input-wrap,
   .filter-rail .competition-scope-button,
   .filter-rail .button,
-  .filter-rail .club-directory-select select,
   .home-toolbar-filters .filter-input-wrap,
-  .home-toolbar-filters .button,
-  .competition-detail-controls select,
-  .player-ranking-field select {
+  .home-toolbar-filters .button {
     height: 40px;
     min-height: 40px;
-    border-radius: 0;
+    border-radius: 999px;
   }
   .filter-rail .filter-field {
     flex: none;
@@ -84,16 +81,13 @@
   }
 
   /* A search field takes the same rounded shape, on its own row. */
-  .filter-search .filter-input-wrap,
-  .club-directory-search {
-    border-radius: 0;
+  .filter-search .filter-input-wrap {
+    border-radius: 999px;
   }
-  .filter-search .filter-input-wrap > .icon:first-child,
-  .club-directory-search > .icon:first-child {
+  .filter-search .filter-input-wrap > .icon:first-child {
     left: 14px;
   }
-  .filter-search .filter-input-wrap input:not([type="checkbox"]),
-  .club-directory-search input:not([type="checkbox"]) {
+  .filter-search .filter-input-wrap input:not([type="checkbox"]) {
     padding-left: 38px;
   }
 

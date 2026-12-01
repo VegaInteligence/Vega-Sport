@@ -387,16 +387,15 @@ a.rank-player:hover strong {
   position: relative;
   min-width: 0;
   height: var(--control-h);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius);
-  background: var(--surface);
-  transition:
-    border-color 0.15s,
-    box-shadow 0.15s;
+  border: 0;
+  border-radius: 999px;
+  background: var(--pill-quiet);
+  transition: background-color 0.16s ease;
 }
+.filter-input-wrap:hover,
 .filter-input-wrap:has(:focus-visible),
 button.filter-input-wrap:focus-visible {
-  background: var(--surface-hover);
+  background: var(--pill-quiet-hover);
 }
 :is(
     .filter-panel,

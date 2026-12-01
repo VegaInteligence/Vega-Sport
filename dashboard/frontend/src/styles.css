@@ -629,6 +629,9 @@ input[type="date"] {
   gap: 10px;
   margin-bottom: 10px;
 }
+.club-directory-toolbar .club-directory-search {
+  height: 40px;
+}
 .club-directory-summary {
   display: flex;
   align-items: center;

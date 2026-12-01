@@ -56,7 +56,7 @@ export function QueryField({ label, placeholder, bare = false }) {
   };
   const Wrap = bare ? React.Fragment : "div";
   return (
-    <Wrap {...(bare ? {} : { className: "filter-input-wrap" })}>
+    <Wrap {...(bare ? {} : { className: "home-settings-search" })}>
       <Icon name="search" />
       <input
         id="player-search"

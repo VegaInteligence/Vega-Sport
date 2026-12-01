@@ -422,7 +422,7 @@ export default function ClubsPage() {
         <>
           <ClubsViewSwitch savedFirst={hasSavedClubs} href={f.href} />
           <div className="clubs-toolbar club-directory-toolbar">
-            <div className="filter-input-wrap club-directory-search">
+            <label className="home-settings-search club-directory-search">
               <Icon name="search" />
               <input
                 placeholder={t("clubs.searchPlaceholder")}
@@ -431,7 +431,7 @@ export default function ClubsPage() {
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
-            </div>
+            </label>
             <div className="filter-rail">
               <SelectPill
                 className="club-directory-select"
