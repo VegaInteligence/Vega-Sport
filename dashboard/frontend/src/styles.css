@@ -787,35 +787,51 @@ input[type="date"] {
   border-top: 1px solid var(--border);
 }
 
-/* Segmented control: a track with one raised choice. */
+/* Segmented control: standard pill track with ivory active state (§ 90.3). */
 .segmented-control {
   display: inline-flex;
   flex-shrink: 0;
   max-width: 100%;
   gap: 2px;
-  padding: 2px;
+  padding: 3px;
   overflow-x: auto;
-  border-radius: var(--radius);
-  background: var(--surface-subtle);
+  border: 0;
+  border-radius: 999px;
+  background: var(--pill-track);
+  box-shadow: inset 0 0 0 1px var(--pill-quiet);
+  scrollbar-width: none;
+}
+.segmented-control::-webkit-scrollbar {
+  display: none;
 }
 .segmented-control button {
-  min-height: 26px;
-  padding: 0 10px;
-  border-radius: var(--radius-sm);
+  height: 30px;
+  min-height: 0;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  box-shadow: none;
   color: var(--muted);
-  font-size: var(--text-sm);
+  font-size: var(--pill-text, var(--text-sm));
   font-weight: 500;
   white-space: nowrap;
+  transition:
+    background-color 0.16s ease,
+    color 0.16s ease;
 }
 .segmented-control button:hover {
-  color: var(--ink);
+  background: var(--pill-quiet);
+  color: var(--ink-strong);
 }
 .segmented-control button[aria-pressed="true"] {
-  background: var(--segment-on);
-  color: var(--ink-strong);
-  box-shadow:
-    0 0 0 1px var(--border),
-    0 1px 2px rgb(0 0 0 / 0.12);
+  background: var(--pill-fill);
+  color: var(--pill-ink);
+  box-shadow: none;
+}
+.segmented-control button:focus-visible {
+  outline: 2px solid var(--pill-focus);
+  outline-offset: 2px;
 }
 
 /* Charts */
@@ -2391,10 +2407,11 @@ th[aria-sort="descending"] .sort-indicator {
     min-height: 44px;
   }
   .segmented-control {
-    padding: 0;
+    padding: 3px;
   }
   .segmented-control button {
-    min-height: 44px;
+    height: auto;
+    min-height: 36px;
     padding: 0 12px;
   }
   input[type="checkbox"] {

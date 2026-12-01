@@ -458,6 +458,30 @@ try {
     await context.close();
   }
 
+  // ---------- M1 (Phone 390 match tabs: no page-level sideways scroll) ----------
+  {
+    const { context, page } = await makeContext({ width: 390, height: 844 });
+    await run("M1", async () => {
+      await page.goto(new URL(featuredHref, base).href, { waitUntil: "load", timeout: 120000 });
+      await page.waitForSelector(".match-view-tabs", { timeout: 30000 });
+      await page.waitForTimeout(400);
+      const info = await page.evaluate(() => {
+        const tabs = document.querySelector(".match-view-tabs");
+        const cs = tabs ? getComputedStyle(tabs) : null;
+        return {
+          overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          tabsRadius: cs?.borderTopLeftRadius || null,
+          tabsOverflow: cs?.overflowX || null,
+          tabsWidth: tabs ? Math.round(tabs.getBoundingClientRect().width) : 0,
+        };
+      });
+      await page.screenshot({ path: join(out, "m1-match-390.png") });
+      check("M1", "390 px match page: .match-view-tabs pill track with 0 page-level sideways scroll", info,
+        info.overflowX <= 0 && isPill(info.tabsRadius) && info.tabsOverflow === "auto");
+    });
+    await context.close();
+  }
+
   check("X1", "zero page errors", errors, errors.length === 0);
 } finally {
   await browser.close();
