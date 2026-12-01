@@ -442,6 +442,20 @@ _ISO_TO_FIFA: dict[str, str] = {
     "SDN": "SDN", "TZA": "TAN", "TTO": "TRI", "VUT": "VAN",
 }
 _UK_HOME_NATIONS = frozenset({"GBR", "ENG", "SCO", "WAL", "NIR"})
+_KNOWN_COUNTRY_CODES = frozenset(
+    set(_ISO2_TO_FIFA.keys())
+    | set(_ISO2_TO_FIFA.values())
+    | set(_ISO_TO_FIFA.keys())
+    | set(_ISO_TO_FIFA.values())
+    | _UK_HOME_NATIONS
+)
+
+
+def is_known_country_code(code: str | None) -> bool:
+    """Return True strictly for known ISO2/ISO3/FIFA country codes (rejecting 'DFB', 'EFL', etc., R3-P1-2)."""
+    if not code:
+        return False
+    return str(code).strip().upper() in _KNOWN_COUNTRY_CODES
 
 
 def _canonical_country_code(code: str | None) -> str | None:
@@ -1875,7 +1889,12 @@ def claim_reep_link(
                                anchor_key = EXCLUDED.anchor_key,
                                status = 'active',
                                status_reason = NULL,
-                               lineup_verified = ops.reep_links.lineup_verified OR EXCLUDED.lineup_verified,
+                               lineup_verified = CASE
+                                 WHEN ops.reep_links.entity_id = EXCLUDED.entity_id
+                                  AND ops.reep_links.status = 'active'
+                                   THEN ops.reep_links.lineup_verified OR EXCLUDED.lineup_verified
+                                 ELSE EXCLUDED.lineup_verified
+                               END,
                                updated_at = now()
                            WHERE ops.reep_links.status <> 'quarantined'""",
                         (

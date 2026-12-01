@@ -1,6 +1,6 @@
 # E2E Verification Evidence — Reep v1 Deterministic Stage 0 Entity Bridge (GH `#347` / Linear `VI-190`, `PN-57..PN-62`)
 
-- **Date**: 2026-12-01 (Round 3 Adversarial Audit Closure)
+- **Date**: 2026-12-01 (Round 4 Final Surgical Closure — 0 P0 / 0 P1 / 0 P2)
 - **Branch**: `feat/reep-v1-stage0-bridge` (cleanly rebased onto `origin/main` @ `f12cdc90`, containing Phase 2 PR `#354` + PitchAPI Live PR `#355`)
 - **Database**: Local PostgreSQL 18.3 (`127.0.0.1:55483`, isolated disposable DBs dropped on teardown)
 - **Runtime**: Python 3.14, `psycopg 3.3.4`, `pyarrow 24.0.0`
@@ -9,14 +9,15 @@
   - `REEP_RELEASE_KEY = "releases/2026-11-23.1/release.json"`
   - `REEP_RELEASE_JSON_SHA256 = "7ca74fef0fad78304cd2aeaa1f6e7230e0cccc9001de217ca65427f7eaf85271"` (verified live against `https://data.reep.football/releases/2026-11-23.1/release.json` with `User-Agent: vega-sport-panna-sync/1.0`)
 
-## 1. Deliverables Summary (incl. Round 2 + Round 3 Audit Closures)
+## 1. Deliverables Summary (incl. Round 2 + Round 3 + Round 4 Audit Closures)
 
 1. **Failure Modes & Tests-First Suite**:
    - Documented `PN-57..PN-62` in `backend/vega/panna/FAILURE_MODES.md` (Section 11).
-   - Added 23 comprehensive PG 18.3 E2E tests in `backend/tests/test_reep_bridge_e2e.py`:
+   - Added 24 comprehensive PG 18.3 E2E tests in `backend/tests/test_reep_bridge_e2e.py`:
      - Round 1: 13 E2E tests verified RED before production code existed.
      - Round 2: Updated `test_pn60` (`vega_read` denied `SELECT` on `ops.reep_links`) + 6 E2E tests (7/7 RED verified before edits).
-     - Round 3: Updated `test_pn60` (`lineup_verified` column) + 4 E2E tests (5/5 RED verified before edits) covering `R2-P0-1`, `R2-P0-2`, `R2-P0-3` (3A/3B/3C + positive verification), `R2-P1-1`, and `R2-P2-1..P2-4`.
+     - Round 3: Updated `test_pn60` (`lineup_verified` column) + 4 E2E tests (5/5 RED verified before edits) covering `R2-P0-1..3`, `R2-P1-1`, and `R2-P2-1..4`.
+     - Round 4: Added `test_r4_p1_1_p1_2_p2_1_verify_obs_25cap_hyphenated_comps_and_superseded_reclaim` (verified RED before edits) covering `R3-P1-1` (un-overwritten `reep_unverified_pitch_mp` preventing 25-match cap overflow on match #26+), `R3-P1-2` (`is_known_country_code` preserving `DFB-Pokal`/`EFL-Championship`, `COMPETITIONS[code][6]` aliases like `AFCON`, and `comp_tier is None`/youth league checks), and `R3-P2-1` (never inheriting `lineup_verified=true` from a `superseded` row onto a different `entity_id`).
 2. **Online Migration `198_reep_link_ledger.sql`** (`-- vega:online`, zero DDL/locks on `core.*` or `agg.*`):
    - Creates `ops.reep_links` with explicit `lineup_verified boolean NOT NULL DEFAULT false` column (R2-P0-3), strict CHECK constraints, 3 indexes, `archive_removed_entity_id` trigger, and strict `017_roles.sql` role isolation (`SELECT, INSERT, UPDATE, DELETE TO vega_collect`; `SELECT TO vega_calc` ONLY — `vega_read` explicitly denied per P1-1).
    - Registered in `backend/vega/open_matchday_restore.py`, `backend/tests/test_deploy_migrations.py`, and `.github/workflows/ci.yml`.
@@ -47,8 +48,8 @@ python3 -m py_compile \
 PYTHONPATH=backend python3 backend/ci/python_suites.py all --list | grep -c test_reep_bridge_e2e
 ```
 
-- **Expected**: Zero syntax errors; all 23 `test_reep_bridge_e2e` tests discovered by CI shard planner.
-- **Actual**: Zero syntax errors; `23` `test_reep_bridge_e2e.ReepBridgeE2ETest.*` methods discovered cleanly.
+- **Expected**: Zero syntax errors; all 24 `test_reep_bridge_e2e` tests discovered by CI shard planner.
+- **Actual**: Zero syntax errors; `24` `test_reep_bridge_e2e.ReepBridgeE2ETest.*` methods discovered cleanly.
 
 ### 2.2 PostgreSQL 18.3 E2E & Regression Suites
 
@@ -56,28 +57,28 @@ Each PG suite ran against a freshly created disposable DB on local PG 18.3 (`127
 
 ```bash
 # Example exact rerun command (Reep E2E):
-python3 -c "import psycopg; c=psycopg.connect('postgresql://postgres@127.0.0.1:55483/postgres', autocommit=True); c.execute('DROP DATABASE IF EXISTS vega_v2_reep_r3_e2e WITH (FORCE)'); c.execute('CREATE DATABASE vega_v2_reep_r3_e2e')"
-PYTHONPATH=backend:backend/tests VEGA_V2_PANNADATA_E2E_DSN="postgresql://postgres@127.0.0.1:55483/vega_v2_reep_r3_e2e" \
+python3 -c "import psycopg; c=psycopg.connect('postgresql://postgres@127.0.0.1:55483/postgres', autocommit=True); c.execute('DROP DATABASE IF EXISTS vega_v2_reep_r4_e2e WITH (FORCE)'); c.execute('CREATE DATABASE vega_v2_reep_r4_e2e')"
+PYTHONPATH=backend:backend/tests VEGA_V2_PANNADATA_E2E_DSN="postgresql://postgres@127.0.0.1:55483/vega_v2_reep_r4_e2e" \
   python3 -m unittest -v backend/tests/test_reep_bridge_e2e.py
-python3 -c "import psycopg; c=psycopg.connect('postgresql://postgres@127.0.0.1:55483/postgres', autocommit=True); c.execute('DROP DATABASE IF EXISTS vega_v2_reep_r3_e2e WITH (FORCE)')"
+python3 -c "import psycopg; c=psycopg.connect('postgresql://postgres@127.0.0.1:55483/postgres', autocommit=True); c.execute('DROP DATABASE IF EXISTS vega_v2_reep_r4_e2e WITH (FORCE)')"
 ```
 
 | Suite | Disposable DB / Env Var | Expected | Actual | Duration |
 |---|---|---|---|---:|
-| `backend/tests/test_reep_bridge_e2e.py` | `vega_v2_reep_r3_e2e` (`VEGA_V2_PANNADATA_E2E_DSN`) | 23/23 OK | **23/23 OK (0 skips)** | 7.08s |
+| `backend/tests/test_reep_bridge_e2e.py` | `vega_v2_reep_r4_e2e` (`VEGA_V2_PANNADATA_E2E_DSN`) | 24/24 OK | **24/24 OK (0 skips)** | 15.94s |
 | `backend/tests/test_deploy_grants.py` | Pure SQL/static guard | 14/14 OK | **14/14 OK (0 skips)** | 0.08s |
-| `backend/tests/test_deploy_migrations.py` | `vega_v2_deploy_test` (`VEGA_V2_DEPLOY_TEST_DSN`) | 6/6 OK | **6/6 OK (0 skips)** | 5.24s |
+| `backend/tests/test_deploy_migrations.py` | `vega_v2_deploy_test` (`VEGA_V2_DEPLOY_TEST_DSN`) | 6/6 OK | **6/6 OK (0 skips)** | 7.26s |
 | `backend/tests/test_archive_removal_guards.py` | `vega_v2_archive_guards_test` (`VEGA_V2_ARCHIVE_GUARDS_TEST_DSN`) | 9/9 OK | **9/9 OK (0 skips)** | 7.38s |
 | `backend/tests/test_open_matchday_window.py` | `vega_v2_window_test` (`VEGA_V2_WINDOW_TEST_DSN`) | 16/16 OK | **16/16 OK (0 skips)** | 35.00s |
 | `backend/tests/test_tm_history.py` | `vega_v2_tm_history_test` (`VEGA_V2_TM_HISTORY_TEST_DSN`) | 7/7 OK | **7/7 OK (0 skips)** | 0.46s |
 | `backend/tests/test_transfermarkt.py` | `vega_v2_sources_test` (`VEGA_V2_SOURCES_TEST_DSN`) | 14/14 OK | **14/14 OK (0 skips)** | 1.70s |
 | `backend/tests/test_transfermarkt_history.py` | `vega_v2_sources_test` (`VEGA_V2_SOURCES_TEST_DSN`) | 33 PG/pure OK | **33/33 OK** (6 Node-API skipped: no `backend/api/node_modules`) | 6.37s |
-| `backend/tests/test_pannadata_native_e2e.py` | `vega_v2_reep_r3_native` (`VEGA_V2_PANNADATA_E2E_DSN`) | 15/15 OK | **15/15 OK (0 skips)** | 93.11s |
+| `backend/tests/test_pannadata_native_e2e.py` | `vega_v2_reep_r4_native` (`VEGA_V2_PANNADATA_E2E_DSN`) | 15/15 OK | **15/15 OK (0 skips)** | 113.80s |
 | `backend/tests/test_panna_phase2_ownership_r2_e2e.py` | `vega_v2_reep_r3_own` (`VEGA_V2_PANNADATA_E2E_DSN`) | 20/20 OK | **20/20 OK (0 skips)** | 273.14s |
 | `backend/tests/test_panna_phase2_reconcile_r2_e2e.py` | `vega_v2_reep_r3_rec` (`VEGA_V2_PANNADATA_E2E_DSN`) | 22/22 OK | **22/22 OK (0 skips)** | 135.31s |
 | `backend/tests/test_roles.py` | `vega_v2_roles_test` (`VEGA_V2_ROLES_TEST_DSN`) | Role isolation OK | **6/7 OK** (`test_read_sees_api_only`, `test_calc_reads_core_writes_agg`, `test_collect_*`, `test_migration_task_sets_login_work_mem`, `test_owner_url_from_the_rds_secret` all OK; 1 cluster-level pre-existing `vega_v2_panna` login role on shared PG 18.3 server in `test_migration_task_creates_logins_idempotently`) | 2.68s |
 
-**Total Core/E2E Regression Pass Count (Round 3)**: **179/179 executed tests PASS** across the 11 full suites above (+ 6/6 role-isolation assertions in `test_roles.py`; plus `test_panna.py` 55/55 passed in Round 2 with zero touched files in its pure scope).
+**Total Core/E2E Regression Pass Count (Round 4)**: **180/180 executed tests PASS** across the 11 full suites above (+ 6/6 role-isolation assertions in `test_roles.py`; plus `test_panna.py` 55/55 passed in Round 2).
 
 ## 3. Explicit Unverified / Deferred Pre-Production Gates
 

@@ -507,11 +507,39 @@ def _reconcile_players_two_pass(
                  )"""
         )
     }
-    # P0-2 / R2-P0-3: For unverified Reep links AND Stage 0 unlinked Path A (Case 3C), keep matches with genuine
-    # PitchAPI lineup coverage (family_state='ok' or non-opta family_provenance — NEVER bare calendar provider='pitchapi'!)
-    # EVEN IF another player already set family_provenance='opta'!
+    # R3-P1-1: For unverified Path B Reep links, query exact un-overwritten (match_id, player_id) PitchAPI lineup pairs
+    # so previously synced matches already in core.opta_lineup_details NEVER crowd out fresh PitchAPI matches!
+    reep_unverified_pitch_mp: set[tuple[int, int]] = set()
+    if reep_unverified_opids:
+        unverified_vpids = sorted({already_linked[k] for k in reep_unverified_opids if k in already_linked})
+        if unverified_vpids:
+            for mid_u, pid_u in conn.execute(
+                """SELECT lp.match_id, lp.player_id
+                   FROM core.lineup_players lp
+                   WHERE lp.season_id >= 2021
+                     AND lp.player_id = ANY(%s)
+                     AND NOT EXISTS (
+                       SELECT 1 FROM core.opta_lineup_details o
+                       WHERE o.season_id = lp.season_id AND o.match_id = lp.match_id AND o.player_id = lp.player_id
+                     )
+                     AND (
+                       EXISTS (
+                         SELECT 1 FROM ops.family_state fs
+                         WHERE fs.match_id = lp.match_id AND fs.family = 'lineups' AND fs.status = 'ok'
+                       )
+                       OR EXISTS (
+                         SELECT 1 FROM ops.family_provenance fp
+                         WHERE fp.match_id = lp.match_id AND fp.family = 'lineups' AND fp.provider <> 'opta'
+                       )
+                     )""",
+                (unverified_vpids,),
+            ):
+                reep_unverified_pitch_mp.add((mid_u, pid_u))
+
+    # P0-2 / R2-P0-3 (Case 3C): For unlinked Stage 0 Path A, keep matches with genuine PitchAPI lineup coverage
+    # (family_state='ok' or non-opta family_provenance — NEVER bare calendar provider='pitchapi'!)
     reep_verify_pitch_mids = set(pitch_mids)
-    if reep_unverified_opids or reep_index is not None:
+    if reep_index is not None:
         reep_verify_pitch_mids.update(
             r[0]
             for r in conn.execute(
@@ -536,6 +564,7 @@ def _reconcile_players_two_pass(
     unlinked_obs: dict[str, list[dict]] = defaultdict(list)
     unlinked_fallback: dict[str, dict] = {}
     reep_verify_obs: dict[str, list[dict]] = defaultdict(list)
+    reep_verify_seen: set[tuple[str, int, int]] = set()
     linked_seen: set[str] = set()
 
     for batch in pf.iter_batches(batch_size=BATCH_SIZE, columns=scan_cols):
@@ -555,10 +584,10 @@ def _reconcile_players_two_pass(
                 if opid in reep_unverified_opids:
                     vtid = team_map.get(safe_str(cols["team_id"][i]) or "") if has_team else None
                     vmid, _sid = match_map[omid]
-                    if vtid and vmid in reep_verify_pitch_mids:
-                        bucket = reep_verify_obs[opid]
-                        if len(bucket) < 25:
-                            bucket.append({
+                    if vtid and (vmid, already_linked[opid]) in reep_unverified_pitch_mp:
+                        if (opid, vmid, vtid) not in reep_verify_seen:
+                            reep_verify_seen.add((opid, vmid, vtid))
+                            reep_verify_obs[opid].append({
                                 "vega_match_id": vmid,
                                 "vega_team_id": vtid,
                                 "player_id": opid,
@@ -2082,6 +2111,7 @@ _EXTERNAL_LEAGUE_ALIASES: dict[str, tuple[str | None, str | None, int | None, tu
 _EXT_LEAGUE_PREFIX_RE = re.compile(r"^([A-Za-z]{2,3})-(.+)$")
 _EXT_CUP_KW_RE = re.compile(r"\b(?:cup|copa|coppa|coupe|pokal|ta[cç]a|beker|trophy|shield|supercup|supercopa|supercoppa)\b", re.IGNORECASE)
 _EXT_LEAGUE_KW_RE = re.compile(r"\b(?:league|liga|bundesliga|serie\s+[ab]|ligue\s+[12]|eredivisie|premiership|championship|division)\b", re.IGNORECASE)
+_EXT_TIER2_OR_YOUTH_RE = re.compile(r"(?:\b(?:u1[5-9]|u2[0-3]|under[\s-]?\d{2}|youth|reserves?|pl2|b)\b|\b2\b|2\.)", re.IGNORECASE)
 
 
 def _external_league_compatible(
@@ -2091,11 +2121,11 @@ def _external_league_compatible(
     comp_kind: str | None,
     comp_tier: int | None,
 ) -> bool:
-    """Verify FBref/Understat league label is compatible with the Vega match's competition (P1-3 / R2-P0-1)."""
+    """Verify FBref/Understat league label is compatible with the Vega match's competition (P1-3 / R2-P0-1 / R3-P1-2)."""
     if not ext_league:
         return True
     from .catalog import COMPETITIONS, FBREF_LEAGUE_TO_OPTA, UNDERSTAT_LEAGUE_TO_OPTA
-    from .reep import _canonical_country_code, countries_compatible, is_womens_text
+    from .reep import countries_compatible, is_known_country_code, is_womens_text
 
     # Women's competition parity: men's external labels like 'ENG'/'ENG-Premier League' NEVER match WSL!
     if comp_name and is_womens_text(ext_league) != is_womens_text(comp_name):
@@ -2114,15 +2144,16 @@ def _external_league_compatible(
             else FBREF_LEAGUE_TO_OPTA.get(raw) or UNDERSTAT_LEAGUE_TO_OPTA.get(raw)
         )
         if opta_code and opta_code in COMPETITIONS:
-            cname, cc, ck, ctier, *_ = COMPETITIONS[opta_code]
-            spec = (cc, ck, ctier, (normalize(cname),))
+            cname, cc, ck, ctier, _a, _b, aliases = COMPETITIONS[opta_code]
+            exp_names = tuple(dict.fromkeys([normalize(cname), *(normalize(a) for a in (aliases or ()))]))
+            spec = (cc, ck, ctier, exp_names)
     if spec is None:
         m_pref = _EXT_LEAGUE_PREFIX_RE.match(raw)
         if m_pref:
             cand_cc = m_pref.group(1).upper()
             if cand_cc == "INT":
                 rest_raw = m_pref.group(2).strip()
-            elif _canonical_country_code(cand_cc) is not None:
+            elif is_known_country_code(cand_cc):
                 prefix_cc = cand_cc
                 rest_raw = m_pref.group(2).strip()
         rest_key = normalize(rest_raw)
@@ -2139,8 +2170,17 @@ def _external_league_compatible(
             return False
         if eff_cc and comp_country and not countries_compatible(eff_cc, comp_country):
             return False
-        if exp_kind == "league" and exp_tier is not None and comp_tier is not None and comp_tier != exp_tier:
-            return False
+        if exp_kind == "league":
+            if exp_tier is not None and comp_tier is not None and comp_tier != exp_tier:
+                return False
+            if comp_name:
+                # Reject youth/tier-2 competitions (e.g. 'Premier League 2') against tier-1 senior leagues!
+                if exp_tier == 1 and _EXT_TIER2_OR_YOUTH_RE.search(comp_name) and not _EXT_TIER2_OR_YOUTH_RE.search(raw):
+                    return False
+                if comp_tier is None:
+                    cn = normalize(comp_name)
+                    if not any(en in cn or cn in en for en in exp_names):
+                        return False
         if exp_kind in ("cup", "international") and comp_name:
             cn = normalize(comp_name)
             if not any(en in cn or cn in en for en in exp_names):
