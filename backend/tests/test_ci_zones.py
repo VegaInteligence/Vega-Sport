@@ -387,6 +387,36 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("crazy-max/ghaction-github-runtime@", deploy_yml)
         self.assertIn("DEPLOY_BUILDX_CACHE: type=gha,scope=worker", deploy_yml)
 
+    def test_p_wave2_d10_and_conditional_deploy_setup(self):
+        # GH #203 (D10): CI bundles all 4 Lambdas + manifest.json into a single lambda-packages artifact.
+        self.assertIn("python3 infra/aws/package_api.py bundle", CI)
+        self.assertIn("--commit", CI)
+        self.assertIn("name: lambda-packages", CI)
+        # Deploy workflow keeps fetch-depth & setup-node, downloads & verifies lambda-packages with graceful fallback,
+        # skips setup-bun on hit, and skips buildx/github-runtime on api/alerts deploys (DEP-W2-2).
+        deploy_yml = (ROOT / ".github/workflows/deploy.yml").read_text()
+        self.assertIn("fetch-depth: ${{ (inputs.components == 'auto' || inputs.components == 'all') && '0' || '1' }}", deploy_yml)
+        self.assertIn("ref: ${{ github.sha }}", deploy_yml)
+        self.assertIn("actions/setup-node@v7", deploy_yml)
+        self.assertIn("name: lambda-packages", deploy_yml)
+        self.assertIn("actions/download-artifact@", deploy_yml)
+        self.assertIn("continue-on-error: true", deploy_yml)
+        self.assertIn("CI_RUN_ID: ${{ steps.ci_gate.outputs.ci_run_id }}", deploy_yml)
+        self.assertRegex(
+            deploy_yml,
+            r'"gh",\s*"api",\s*"--method",\s*"GET",\s*"--paginate",\s*"--slurp",\s*f"repos/\{repo\}/actions/runs/\{run_id\}/artifacts"',
+            "Codex P2: artifacts lookup with -F per_page=100 must specify --method GET",
+        )
+        self.assertIn("package_api.py verify", deploy_yml)
+        self.assertIn("--offline", deploy_yml)
+        self.assertIn("PREBUILT_PACKAGES_DIR:", deploy_yml)
+        self.assertRegex(deploy_yml, r"steps\.prebuilt\.outputs\.ready != 'true'")
+        self.assertRegex(deploy_yml, r"inputs\.components != 'api' && inputs\.components != 'alerts'")
+        # setup-node stays unconditional (needed by steps 11b/11c/12 smokes and offline artifact check).
+        node_block = re.search(r"- uses: actions/setup-node@v7\n((?:        .*\n)*)", deploy_yml)
+        self.assertIsNotNone(node_block)
+        self.assertNotIn("if:", node_block.group(0))
+
 
 if __name__ == "__main__":
     unittest.main()

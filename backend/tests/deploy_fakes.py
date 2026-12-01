@@ -1220,7 +1220,7 @@ def docker(argv):
 
 def python3(argv):
     log("python3", argv)
-    if argv[:1] == ["infra/aws/package_api.py"]:
+    if argv[:1] == ["infra/aws/package_api.py"] and argv[1:2] not in (["verify"], ["bundle"]):
         kind = argv[2] if len(argv) > 2 else "api"
         os.makedirs(argv[1], exist_ok=True)
         path = os.path.join(argv[1], hashlib.sha256(kind.encode()).hexdigest() + ".zip")

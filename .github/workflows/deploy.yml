@@ -29,7 +29,8 @@ on:
 permissions:
   contents: read
   id-token: write
-  # A Deploy whose state another run holds asks GitHub whether that run has ended (GH157.3): gh api …/attempts/<n>.
+  # A Deploy whose state another run holds asks GitHub whether that run has ended (GH157.3): gh api …/attempts/<n>,
+  # and looks up/downloads the matching green CI run's lambda-packages artifact (GH #203 / D10).
   actions: read
 concurrency:
   group: vega-v2-deploy
@@ -45,26 +46,154 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.sha }}
           fetch-depth: ${{ (inputs.components == 'auto' || inputs.components == 'all') && '0' || '1' }}
-      - uses: docker/setup-buildx-action@v3
+      # The commit goes on only once ci.yml's newest run for it on main (a push or a manual run) completed green;
+      # anything else stops the job here, before any AWS credential or Buildx setup (GH #196 / VI-136).
+      # Exports ci_run_id to GITHUB_OUTPUT so D10 (#203) reuses the same green CI run without a second runs query.
+      - name: Full CI green for this commit (infra/aws/ci/check_deploy_ci.py)
+        id: ci_gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 infra/aws/ci/check_deploy_ci.py
+      # Node 24 stays unconditional: needed by offline artifact verification and Steps 11b/11c/12 smokes (D10-6).
+      - uses: actions/setup-node@v7
+        with: {node-version: '24', package-manager-cache: false}
+      # GH #203 (D10): verify the green CI run from ci_gate still holds an unexpired lambda-packages artifact
+      # (explicit --method GET so -F per_page=100 is sent as a query parameter, never POST). Falls back cleanly if absent.
+      - name: Resolve CI lambda-packages run
+        id: ci_packages
+        if: inputs.components != 'worker' && inputs.components != 'alerts'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN_ID: ${{ steps.ci_gate.outputs.ci_run_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+
+          def emit(run_id=""):
+              out = os.environ.get("GITHUB_OUTPUT")
+              if out:
+                  with open(out, "a", encoding="utf-8") as f:
+                      f.write(f"run_id={run_id}\n")
+
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          sha = os.environ.get("GITHUB_SHA", "")
+          explicit = os.environ.get("CI_RUN_ID", "").strip()
+
+          def has_artifact(run_id):
+              try:
+                  res = subprocess.run(
+                      ["gh", "api", "--method", "GET", "--paginate", "--slurp",
+                       f"repos/{repo}/actions/runs/{run_id}/artifacts", "-F", "per_page=100"],
+                      capture_output=True, text=True, timeout=30,
+                  )
+              except (OSError, subprocess.SubprocessError):
+                  return False
+              if res.returncode != 0:
+                  return False
+              try:
+                  pages = json.loads(res.stdout)
+              except ValueError:
+                  return False
+              if not isinstance(pages, list):
+                  return False
+              artifacts = [a for page in pages if isinstance(page, dict) for a in (page.get("artifacts") or [])]
+              return any(isinstance(a, dict) and a.get("name") == "lambda-packages" and not a.get("expired") for a in artifacts)
+
+          if explicit:
+              if explicit.isdigit() and has_artifact(explicit):
+                  print(f"D10: using lambda-packages from CI run {explicit}")
+                  emit(explicit)
+              else:
+                  print(f"D10: CI run {explicit} has no unexpired lambda-packages artifact; will build locally")
+                  emit("")
+              sys.exit(0)
+
+          try:
+              res = subprocess.run(
+                  ["gh", "api", "--method", "GET", "--paginate", "--slurp",
+                   f"repos/{repo}/actions/workflows/ci.yml/runs",
+                   "-f", "branch=main", "-f", f"head_sha={sha}", "-F", "per_page=100"],
+                  capture_output=True, text=True, timeout=60,
+              )
+          except (OSError, subprocess.SubprocessError):
+              print("D10: could not query CI runs; will build locally")
+              emit("")
+              sys.exit(0)
+          if res.returncode != 0:
+              print("D10: could not query CI runs; will build locally")
+              emit("")
+              sys.exit(0)
+          try:
+              pages = json.loads(res.stdout)
+          except ValueError:
+              emit("")
+              sys.exit(0)
+          runs = [r for page in pages for r in (page.get("workflow_runs") or [])]
+          green = [
+              r for r in runs
+              if r.get("head_sha") == sha
+              and r.get("head_branch") == "main"
+              and r.get("event") in ("push", "workflow_dispatch")
+              and r.get("status") == "completed"
+              and r.get("conclusion") == "success"
+          ]
+          green.sort(key=lambda r: (r.get("run_number", 0), r.get("run_attempt", 0)), reverse=True)
+          for run in green:
+              rid = str(run.get("id", ""))
+              if rid.isdigit() and has_artifact(rid):
+                  print(f"D10: reusing lambda-packages from green CI run {rid} (#{run.get('run_number')})")
+                  emit(rid)
+                  sys.exit(0)
+          print(f"D10: no unexpired lambda-packages artifact found for {sha[:12]}; will build locally")
+          emit("")
+          PY
+      - name: Download CI lambda-packages
+        if: steps.ci_packages.outputs.run_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          name: lambda-packages
+          path: ${{ runner.temp }}/prebuilt-packages
+          run-id: ${{ steps.ci_packages.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify prebuilt CI packages
+        id: prebuilt
+        if: inputs.components != 'worker' && inputs.components != 'alerts'
+        run: |
+          if [ -n "${{ steps.ci_packages.outputs.run_id }}" ] && \
+             python3 infra/aws/package_api.py verify "$RUNNER_TEMP/prebuilt-packages" --commit "${{ github.sha }}" --offline; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "dir=$RUNNER_TEMP/prebuilt-packages" >> "$GITHUB_OUTPUT"
+          else
+            echo "D10: prebuilt CI packages unavailable or rejected; falling back to local build"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "dir=" >> "$GITHUB_OUTPUT"
+          fi
+      # Skip Docker Buildx + GHA cache runtime on api/alerts deploys that never build a worker image (DEP-W2-2).
+      - if: inputs.components != 'api' && inputs.components != 'alerts'
+        uses: docker/setup-buildx-action@v3
       # Expose ACTIONS_RESULTS_URL / ACTIONS_CACHE_URL & ACTIONS_RUNTIME_TOKEN for inline `docker buildx --cache-* type=gha` (DEP-5).
-      - uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
+      - if: inputs.components != 'api' && inputs.components != 'alerts'
+        uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
       - name: AWS session (vega-v2-deploy)
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           role-to-assume: arn:aws:iam::361769570630:role/vega-v2-deploy
           aws-region: us-east-2
           role-duration-seconds: 7200
-      - uses: oven-sh/setup-bun@v2
+      # Skip bun setup when verified CI lambda-packages are reused or on worker/alerts deploys (D10-6).
+      - if: inputs.components != 'worker' && inputs.components != 'alerts' && steps.prebuilt.outputs.ready != 'true'
+        uses: oven-sh/setup-bun@v2
         with: {bun-version: '1.4.4'}
-      - uses: actions/setup-node@v7
-        with: {node-version: '24', package-manager-cache: false}
       - name: Deploy (infra/aws/deploy.sh)
         env:
           CFN_ROLE: ${{ env.CFN_ROLE }}
           IMAGE_TAG: ${{ github.sha }}
           DEPLOY_COMPONENTS: ${{ inputs.components }}
           DEPLOY_BUILDX_CACHE: type=gha,scope=worker
+          PREBUILT_PACKAGES_DIR: ${{ steps.prebuilt.outputs.dir }}
           WORKER_DESIRED_COUNT: ${{ inputs.worker_desired_count }}
           IMPORT_ARCHIVES: ${{ inputs.import_archives }}
           ARCHIVE_SOURCES_BUCKET: ${{ vars.V2_ARCHIVE_SOURCES_BUCKET }}

@@ -255,6 +255,9 @@ def decide(args):
     if args.waf_mode:
         needed.add("api")
         reasons.setdefault("api", f"WAF_MODE={args.waf_mode}")
+    if args.waf_probes:
+        needed.add("api")
+        reasons.setdefault("api", f"WAF_PROBES={args.waf_probes}")
 
     if not needed:
         return "none", "only non-deployed files changed"
@@ -368,6 +371,7 @@ def main(argv):
     dec.add_argument("--deployed-worker", default="")
     dec.add_argument("--deployed-alerts", default="")
     dec.add_argument("--waf-mode", default="")
+    dec.add_argument("--waf-probes", default="")
     dec.add_argument("--worker-count", default="keep")
     dec.add_argument("--backfill-count", default="")
     dec.add_argument("--import-archives", default="false")

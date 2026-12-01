@@ -1361,11 +1361,13 @@ class DeployFlowTest(unittest.TestCase):
         club = {row["playerId"]: row["teamId"] for row in leaders}
         week = {"matchId": "m_week01", "date": "2026-11-24"}
         seen = []
+        seen_lock = threading.Lock()
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 url = urllib.parse.urlsplit(self.path)
-                seen.append(url.path)
+                with seen_lock:
+                    seen.append(url.path)
                 query = urllib.parse.parse_qs(url.query)
                 headers = {}
                 if url.path == "/api/health":
@@ -1421,7 +1423,12 @@ class DeployFlowTest(unittest.TestCase):
         printed = [l for l in lines[step + 5:] if re.match(r"^favourites (club|player|both|many) 200 ", l)]
         self.assertGreaterEqual(len(printed), 3, run.out)
         self.assertTrue(all(" checked: " in l for l in printed), printed)
-        self.assertEqual(seen, ["/api/health", "/api/dashboard/manifest", "/api/read/home", *["/api/read/home-favourites"] * len(printed)])
+        # Steps 11b (/api/health) and 12 (/api/dashboard/manifest -> /api/read/home -> home-favourites) run in parallel (DEP-W2-3).
+        self.assertEqual(seen.count("/api/health"), 1, seen)
+        self.assertEqual(
+            [p for p in seen if p != "/api/health"],
+            ["/api/dashboard/manifest", "/api/read/home", *["/api/read/home-favourites"] * len(printed)],
+        )
         self.assertEqual(lines[-1], "done")
 
     # --- VI-135: the worker alone (DEPLOY_COMPONENTS=worker; failure modes W1-W32 written before these tests) ----------
@@ -1883,7 +1890,7 @@ class DeployFlowTest(unittest.TestCase):
         self.assertEqual(run.tasks(), [])
         self.assertEqual([a[:2] for a in aws if a[:2] in (["ecs", "run-task"], ["ecs", "list-tasks"], ["ssm", "put-parameter"])], [])
         nodes = [c["argv"][0] for c in run.calls if c["tool"] == "node"]
-        self.assertEqual(nodes, ["infra/aws/verify-deploy.mjs", "infra/aws/smoke-public-reads.mjs", "infra/aws/smoke-favourites.mjs"])
+        self.assertEqual(sorted(nodes), sorted(["infra/aws/verify-deploy.mjs", "infra/aws/smoke-public-reads.mjs", "infra/aws/smoke-favourites.mjs"]))
         verify_argv = next(c["argv"] for c in run.calls if c["tool"] == "node" and c["argv"][0] == "infra/aws/verify-deploy.mjs")
         self.assertIn("--release", verify_argv)
         self.assertNotIn("--services", verify_argv)
@@ -2201,6 +2208,306 @@ class DeployFlowTest(unittest.TestCase):
         self.assertEqual(params["TemplateDigest"], newer_digest, "exit-4 downgrade must leave TemplateDigest untouched")
         self.assertEqual(params["ImageTag"], tpl_run.identity(), "exit-4 downgrade must leave ImageTag untouched")
         self.assert_released(downgrade)
+
+    def test_GH203_C7_wave2_prebuilt_packages_fallback_and_waf_probes(self):
+        """D10-2/3/4 & C7-2: deploy.sh preserves relative PREBUILT_PACKAGES_DIR across git archive re-exec,
+        reuses verified CI ZIPs (skipping npm ci & package_api build), falls back cleanly on commit mismatch or
+        tamper, and wires WAF_PROBES safely without ever setting Mode=Block."""
+        import zipfile
+        first = self.deployed(self.granted3(self.production_state()), {"DEPLOY_COMPONENTS": "all"})
+        self.assert_done(first)
+        target_sha = self.repo.head
+
+        def make_bundle(root, commit, tamper=None):
+            pkgs = {}
+            for kind, extra_files in (("api", ("rds-ca.pem",)), ("live", ()), ("account-front", ()), ("account-store", ("rds-ca.pem",))):
+                folder = root / kind
+                folder.mkdir(parents=True, exist_ok=True)
+                buf_path = folder / "tmp.zip"
+                with zipfile.ZipFile(buf_path, "w", compression=zipfile.ZIP_DEFLATED) as z:
+                    z.writestr("index.mjs", f"export async function handler() {{ return {{ statusCode: 404, ok: false, code: 'NOT_CONFIGURED' }}; }}\n// {kind}\n")
+                    for f in extra_files:
+                        z.writestr(f, "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n")
+                data = buf_path.read_bytes()
+                digest = hashlib.sha256(data).hexdigest()
+                final = folder / f"{digest}.zip"
+                buf_path.replace(final)
+                pkgs[kind] = {"filename": final.name, "path": f"{kind}/{final.name}", "sha256": digest, "size": len(data)}
+            (root / "manifest.json").write_text(json.dumps({"schema": 1, "commit": commit, "packages": pkgs}, indent=2))
+            if tamper:
+                p = root / pkgs[tamper]["path"]
+                p.write_bytes(p.read_bytes() + b"TAMPERED")
+            return pkgs
+
+        # 1. Valid prebuilt bundle passed via RELATIVE path inside repo parent (survives git archive re-exec D10-4).
+        rel_dir = Path("prebuilt-ok")
+        abs_dir = self.repo.path / rel_dir
+        pkgs = make_bundle(abs_dir, target_sha)
+        # Note: abs_dir is untracked so git archive does not export it; deploy.sh must canonicalize before cd $export_dir.
+        reused = self.deploy(first.state, {"DEPLOY_COMPONENTS": "api", "PREBUILT_PACKAGES_DIR": str(rel_dir), "WAF_PROBES": "off"})
+        self.assert_done(reused)
+        self.assertEqual([c for c in reused.calls if c["tool"] == "npm"], [], "D10: prebuilt api must skip npm ci")
+        build_calls = [c for c in reused.calls if c["tool"] == "python3" and c["argv"][:1] == ["infra/aws/package_api.py"] and c["argv"][1:2] != ["verify"]]
+        self.assertEqual(build_calls, [], "D10: prebuilt api must skip package_api.py build")
+        api_deploy = next(a for a in reused.aws("cloudformation", "deploy") if a[a.index("--stack-name") + 1] == "vega-v2-api")
+        self.assertIn(f"ReleaseKey=releases/v2-api/{pkgs['api']['filename']}", api_deploy)
+        waf_deploy = next(a for a in reused.aws("cloudformation", "deploy") if a[a.index("--stack-name") + 1] == "vega-v2-waf")
+        self.assertIn("ProbeRules=off", waf_deploy)
+        self.assertNotIn("Mode=Block", waf_deploy)
+        self.assert_released(reused)
+
+        # 2. Commit mismatch (D10-2) -> falls back to local npm ci + package_api.py build.
+        wrong_dir = self.tmp / "prebuilt-wrong-commit"
+        make_bundle(wrong_dir, "0" * 40)
+        mismatch = self.deploy(reused.state, {"DEPLOY_COMPONENTS": "api", "PREBUILT_PACKAGES_DIR": str(wrong_dir)})
+        self.assert_done(mismatch)
+        self.assertIn("building locally", mismatch.log)
+        self.assertTrue([c for c in mismatch.calls if c["tool"] == "npm"], "commit mismatch must fall back to npm ci")
+        self.assert_released(mismatch)
+
+        # 3. Tampered ZIP (D10-3) -> falls back to local npm ci + package_api.py build.
+        tampered_dir = self.tmp / "prebuilt-tampered"
+        make_bundle(tampered_dir, target_sha, tamper="api")
+        tampered = self.deploy(mismatch.state, {"DEPLOY_COMPONENTS": "api", "PREBUILT_PACKAGES_DIR": str(tampered_dir)})
+        self.assert_done(tampered)
+        self.assertIn("building locally", tampered.log)
+        self.assertTrue([c for c in tampered.calls if c["tool"] == "npm"], "tampered ZIP must fall back to npm ci")
+        self.assert_released(tampered)
+
+        # 4. WAF_PROBES validation and non-api partial refusal (C7-2).
+        bad_probes = self.deploy(tampered.state, {"DEPLOY_COMPONENTS": "api", "WAF_PROBES": "yes"})
+        self.assertNotEqual(bad_probes.code, 0)
+        self.assertIn("WAF_PROBES is auto, on or off", bad_probes.log)
+        worker_probes = self.deploy(tampered.state, {"DEPLOY_COMPONENTS": "worker", "WAF_PROBES": "off"})
+        self.assertNotEqual(worker_probes.code, 0)
+        self.assertIn("WAF_PROBES", worker_probes.log)
+
+
+class Wave2DeployPackageAndSsmTest(unittest.TestCase):
+    """Offline tests for D10 package_api.py bundle/verify & DEP-W2-1 ssm_versions boto3/parallel path."""
+
+    def test_GH203_package_api_verify_valid_offline_tamper_mismatch_and_traversal(self):
+        import zipfile
+        pkg_script = str(SOURCE / "infra/aws/package_api.py")
+        commit = "a" * 40
+        node = shutil.which("node")
+
+        def make_valid_dir(root):
+            handlers = {
+                "api": "export async function handler() { return { statusCode: 404 }; }\n",
+                "live": "export async function handler() { return { statusCode: 404 }; }\n",
+                "account-front": "export async function handler() { return { statusCode: 503, body: JSON.stringify({ error: { code: 'NOT_CONFIGURED' } }) }; }\n",
+                "account-store": "export async function handler() { return { ok: false, code: 'NOT_CONFIGURED' }; }\n",
+            }
+            extras = {"api": ("rds-ca.pem",), "live": (), "account-front": (), "account-store": ("rds-ca.pem",)}
+            pkgs = {}
+            for kind, code in handlers.items():
+                d = root / kind
+                d.mkdir(parents=True, exist_ok=True)
+                tmpz = d / "release.zip"
+                with zipfile.ZipFile(tmpz, "w", compression=zipfile.ZIP_DEFLATED) as z:
+                    z.writestr("index.mjs", code)
+                    for extra in extras[kind]:
+                        z.writestr(extra, "CERT\n")
+                raw = tmpz.read_bytes()
+                digest = hashlib.sha256(raw).hexdigest()
+                final = d / f"{digest}.zip"
+                tmpz.replace(final)
+                pkgs[kind] = {"filename": final.name, "path": f"{kind}/{final.name}", "sha256": digest, "size": len(raw)}
+            (root / "manifest.json").write_text(json.dumps({"schema": 1, "commit": commit, "packages": pkgs}, indent=2))
+            return pkgs
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "pkgs"
+            pkgs = make_valid_dir(root)
+            # Valid all-kinds + offline check.
+            cmd = [sys.executable, pkg_script, "verify", str(root), "--commit", commit] + (["--offline"] if node else [])
+            ok = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            # Single-kind verification prints exact resolved path.
+            one = subprocess.run([sys.executable, pkg_script, "verify", str(root), "--commit", commit, "--kind", "api"], capture_output=True, text=True)
+            self.assertEqual(one.returncode, 0, one.stderr)
+            self.assertEqual(Path(one.stdout.strip()).resolve(), (root / pkgs["api"]["path"]).resolve())
+            # Commit mismatch refused.
+            bad_commit = subprocess.run([sys.executable, pkg_script, "verify", str(root), "--commit", "b" * 40], capture_output=True, text=True)
+            self.assertNotEqual(bad_commit.returncode, 0)
+            self.assertIn("commit", bad_commit.stderr.lower())
+
+        # Path traversal refused.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "pkgs"
+            pkgs = make_valid_dir(root)
+            escape = Path(td) / pkgs["api"]["filename"]
+            shutil.copyfile(root / pkgs["api"]["path"], escape)
+            m = json.loads((root / "manifest.json").read_text())
+            m["packages"]["api"]["path"] = f"../{pkgs['api']['filename']}"
+            (root / "manifest.json").write_text(json.dumps(m))
+            bad = subprocess.run([sys.executable, pkg_script, "verify", str(root), "--commit", commit, "--kind", "api"], capture_output=True, text=True)
+            self.assertNotEqual(bad.returncode, 0)
+
+        # Missing required rds-ca.pem member refused.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "pkgs"
+            pkgs = make_valid_dir(root)
+            bad_zip = root / "api" / "tmp.zip"
+            with zipfile.ZipFile(bad_zip, "w", compression=zipfile.ZIP_DEFLATED) as z:
+                z.writestr("index.mjs", "export async function handler() { return { statusCode: 404 }; }\n")
+            raw = bad_zip.read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+            final = root / "api" / f"{digest}.zip"
+            bad_zip.replace(final)
+            m = json.loads((root / "manifest.json").read_text())
+            m["packages"]["api"] = {"filename": final.name, "path": f"api/{final.name}", "sha256": digest, "size": len(raw)}
+            (root / "manifest.json").write_text(json.dumps(m))
+            bad = subprocess.run([sys.executable, pkg_script, "verify", str(root), "--commit", commit, "--kind", "api"], capture_output=True, text=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("rds-ca.pem", bad.stderr)
+
+        # Failing offline check refused.
+        if node:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td) / "pkgs"
+                pkgs = make_valid_dir(root)
+                bad_zip = root / "live" / "tmp.zip"
+                with zipfile.ZipFile(bad_zip, "w", compression=zipfile.ZIP_DEFLATED) as z:
+                    z.writestr("index.mjs", "export async function handler() { return { statusCode: 200 }; }\n")
+                raw = bad_zip.read_bytes()
+                digest = hashlib.sha256(raw).hexdigest()
+                final = root / "live" / f"{digest}.zip"
+                bad_zip.replace(final)
+                m = json.loads((root / "manifest.json").read_text())
+                m["packages"]["live"] = {"filename": final.name, "path": f"live/{final.name}", "sha256": digest, "size": len(raw)}
+                (root / "manifest.json").write_text(json.dumps(m))
+                bad = subprocess.run([sys.executable, pkg_script, "verify", str(root), "--commit", commit, "--kind", "live", "--offline"], capture_output=True, text=True)
+                self.assertNotEqual(bad.returncode, 0)
+
+    def test_DEP_W2_1_ssm_versions_boto3_get_parameter_only_and_fallback(self):
+        """DEP-W2-1: deploy.sh ssm_versions() uses boto3 ssm.get_parameter() (NEVER get_parameters or
+        WithDecryption), matches AWS CLI ISO timestamp format under TZ=UTC, falls back to parallel aws CLI on
+        NoCredentialsError, and fails loudly on ClientError."""
+        deploy_text = (SOURCE / "infra/aws/deploy.sh").read_text()
+        self.assertIn("ssm_versions()", deploy_text)
+        self.assertNotIn("get_parameters", deploy_text, "DeployRole grants ssm:GetParameter only, never GetParameters")
+        # Extract ssm_versions + call + secrets_revision + sha256 from deploy.sh and execute against fake boto3 + fake aws.
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            fake_boto = td / "fake_boto"
+            fake_boto.mkdir()
+            calls_file = td / "boto_calls.json"
+            (fake_boto / "boto3.py").write_text(
+                "import datetime, json, os\n"
+                "from pathlib import Path\n"
+                "class _ClientError(Exception):\n"
+                "    def __init__(self, code): self.response = {'Error': {'Code': code, 'Message': code}}; super().__init__(code)\n"
+                "class _NoCreds(Exception): pass\n"
+                "class _Client:\n"
+                "    def get_parameter(self, **kwargs):\n"
+                "        log = Path(os.environ['BOTO_LOG'])\n"
+                "        entries = json.loads(log.read_text()) if log.exists() else []\n"
+                "        entries.append(kwargs)\n"
+                "        log.write_text(json.dumps(entries))\n"
+                "        mode = os.environ.get('BOTO_MODE', 'ok')\n"
+                "        if mode == 'nocreds': raise _NoCreds('no creds')\n"
+                "        if mode == 'denied': raise _ClientError('AccessDeniedException')\n"
+                "        dt = datetime.datetime(2026, 11, 9, 13, 19, 28, 216000, tzinfo=datetime.timezone.utc)\n"
+                "        return {'Parameter': {'Name': kwargs['Name'], 'Version': 3, 'LastModifiedDate': dt}}\n"
+                "    def get_parameters(self, **kwargs): raise AssertionError('FORBIDDEN get_parameters called')\n"
+                "class Session:\n"
+                "    def get_credentials(self):\n"
+                "        if os.environ.get('BOTO_MODE') == 'nocreds': return None\n"
+                "        return object()\n"
+                "    def client(self, svc, region_name=None):\n"
+                "        assert svc == 'ssm', svc\n"
+                "        return _Client()\n"
+                "def client(svc, region_name=None): return Session().client(svc, region_name=region_name)\n"
+            )
+            fake_bin = td / "bin"
+            fake_bin.mkdir()
+            aws_log = td / "aws_calls.log"
+            fake_aws = fake_bin / "aws"
+            fake_aws.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "with open(os.environ['AWS_LOG'], 'a') as f: f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                "print('3\\t2026-11-09T13:19:28.216000+00:00')\n"
+            )
+            fake_aws.chmod(0o755)
+            # Helper bash snippet sourcing deploy.sh helper block via VEGA_V2_SOURCE_HELPERS=1.
+            runner = (
+                f'set -euo pipefail; VEGA_V2_SOURCE_HELPERS=1 source "{SOURCE / "infra/aws/deploy.sh"}"; '
+                'TZ=UTC secrets_revision /vega/v2/a /vega/v2/b; printf "%s" "$SECRETS"'
+            )
+            base_env = {
+                "PATH": f"{fake_bin}:{Path(sys.executable).parent}:/usr/bin:/bin",
+                "PYTHONPATH": str(fake_boto),
+                "BOTO_LOG": str(calls_file),
+                "AWS_LOG": str(aws_log),
+                "AWS_REGION": "us-east-2",
+            }
+            expected_rev = hashlib.sha256(
+                b"/vega/v2/a 3\t2026-11-09T13:19:28.216000+00:00\n/vega/v2/b 3\t2026-11-09T13:19:28.216000+00:00\n"
+            ).hexdigest()
+            # 1. boto3 fast-path: calls get_parameter only, zero aws CLI spawns, exact digest parity.
+            r_ok = subprocess.run(["bash", "-c", runner], env={**base_env, "BOTO_MODE": "ok"}, capture_output=True, text=True)
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertEqual(r_ok.stdout, expected_rev)
+            self.assertEqual(json.loads(calls_file.read_text()), [{"Name": "/vega/v2/a"}, {"Name": "/vega/v2/b"}])
+            self.assertFalse(aws_log.exists(), "boto3 fast-path must not spawn aws CLI")
+            # 2. NoCredentialsError -> falls back cleanly to parallel aws ssm get-parameter with identical digest.
+            calls_file.unlink()
+            r_fb = subprocess.run(["bash", "-c", runner], env={**base_env, "BOTO_MODE": "nocreds"}, capture_output=True, text=True)
+            self.assertEqual(r_fb.returncode, 0, r_fb.stderr)
+            self.assertEqual(r_fb.stdout, expected_rev)
+            aws_lines = sorted(aws_log.read_text().splitlines())
+            self.assertEqual(len(aws_lines), 2, aws_lines)
+            self.assertTrue(all("ssm get-parameter" in line and "--with-decryption" not in line for line in aws_lines))
+            # 3. ClientError (AccessDeniedException) -> fails loudly, never silently falls back or succeeds.
+            r_err = subprocess.run(["bash", "-c", runner], env={**base_env, "BOTO_MODE": "denied"}, capture_output=True, text=True)
+            self.assertNotEqual(r_err.returncode, 0)
+            self.assertIn("AccessDeniedException", r_err.stderr)
+
+    def test_C7_5_auto_component_selection_includes_waf_probes(self):
+        """Codex P2 / C7-5: DEPLOY_COMPONENTS=auto must pass --waf-probes to deploy_components.py decide so
+        same-commit WAF_PROBES=off runs api (not none) and worker-only diff + WAF_PROBES=off runs all (not worker)."""
+        deploy_src = (SOURCE / "infra/aws/deploy.sh").read_text()
+        self.assertIn('--waf-probes "${WAF_PROBES:-}"', deploy_src)
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            g = ["git", "-c", "init.defaultBranch=main", "-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false"]
+            subprocess.run([*g, "init", "-q"], cwd=repo, check=True)
+            (repo / "backend/vega").mkdir(parents=True)
+            (repo / "backend/Dockerfile.dockerignore").write_text("*\n!backend/vega/**\n")
+            (repo / "backend/vega/sample_worker.py").write_text("# v1\n")
+            subprocess.run([*g, "add", "."], cwd=repo, check=True)
+            subprocess.run([*g, "commit", "-q", "-m", "base"], cwd=repo, check=True)
+            base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            git_dir = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            script = str(SOURCE / "infra/aws/deploy_components.py")
+            # 1. Same commit + --waf-probes off/on -> api (never none).
+            for probes in ("off", "on"):
+                same = subprocess.run(
+                    [sys.executable, script, "decide", "--git-dir", git_dir, "--target", base_sha,
+                     "--deployed-all", base_sha, "--deployed-api", base_sha, "--deployed-worker", base_sha,
+                     "--deployed-alerts", base_sha, "--waf-probes", probes, "--deploy-grants", "3"],
+                    cwd=repo, capture_output=True, text=True,
+                )
+                self.assertEqual(same.returncode, 0, same.stderr)
+                self.assertIn("AUTO_COMPONENT=api", same.stdout)
+                self.assertIn(f"WAF_PROBES={probes}", same.stdout)
+            # 2. Worker-only commit + --waf-probes off -> all (so both worker and WAF probes apply).
+            (repo / "backend/vega/sample_worker.py").write_text("# v2\n")
+            subprocess.run([*g, "add", "."], cwd=repo, check=True)
+            subprocess.run([*g, "commit", "-q", "-m", "worker edit"], cwd=repo, check=True)
+            worker_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            mixed = subprocess.run(
+                [sys.executable, script, "decide", "--git-dir", git_dir, "--target", worker_sha,
+                 "--deployed-all", base_sha, "--deployed-api", base_sha, "--deployed-worker", base_sha,
+                 "--deployed-alerts", base_sha, "--waf-probes", "off", "--deploy-grants", "3"],
+                cwd=repo, capture_output=True, text=True,
+            )
+            self.assertEqual(mixed.returncode, 0, mixed.stderr)
+            self.assertIn("AUTO_COMPONENT=all", mixed.stdout)
 
 
 class DeployFakesDaemonTest(unittest.TestCase):

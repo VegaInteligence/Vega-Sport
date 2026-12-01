@@ -275,7 +275,7 @@ TODAY = [
     ("wave", [LIVE_BRANCH, API_WAF_BRANCH]),
     API_DEPLOY,
     ("wave", WAVE2_BRANCHES),
-    *PROBES,
+    ("wave", [[p] for p in PROBES]),
 ]
 # A second Deploy of the same commit (GH340): Step 4 skipped (sql_sha and secrets unchanged), existing release ZIPs
 # skipped via s3api head-object, no build, no stop.
@@ -288,7 +288,7 @@ TODAY_AGAIN = [
     ]),
     API_DEPLOY,
     ("wave", WAVE2_BRANCHES),
-    *PROBES,
+    ("wave", [[p] for p in PROBES]),
 ]
 
 
@@ -504,16 +504,16 @@ class AccountDeployTest(unittest.TestCase):
         self.assertLess(index("vega-v2-database"), index("ssm put-parameter /vega/v2/password-account"))
         self.assertLess(index("ssm put-parameter /vega/v2/account-database-url"), index("vega-v2-worker"))
         self.assertLess(index("vega-v2-worker"), index("ecs run-task vega-v2-migrate"))
-        # The account is the last stack; the check of the home's personal read (GH220-s) follows it.
+        # The account is the last stack; the read-only verification probes (11b, 11c, 12) run in parallel after it.
         self.assertEqual(order[-4], "vega-v2-account")
-        self.assertEqual(order[-1], "node infra/aws/smoke-favourites.mjs https://d111111abcdef8.cloudfront.net")
+        self.assertIn("node infra/aws/smoke-favourites.mjs https://d111111abcdef8.cloudfront.net", order[-3:])
         for wave2_stack in ("vega-v2-edge-logs", "vega-v2-alerts", "vega-v2-alerts-edge"):
             self.assertLess(index(wave2_stack), index("vega-v2-account"))
         # The packages, built after `npm ci` of backend/account and uploaded under releases/v2-account/.
         front, store = (hashlib.sha256(k.encode()).hexdigest() for k in ("account-front", "account-store"))
         wave2_end = max(index(s) for s in ("vega-v2-edge-logs", "vega-v2-alerts", "vega-v2-alerts-edge"))
         tail = writes[wave2_end + 1:]
-        self.assertEqual(tail, [
+        assert_stages(self, tail, [
             ("npm", "ci --prefix backend/account"),
             ("python3", "infra/aws/package_api.py <tmp>/account-package account-front"),
             ("python3", "infra/aws/package_api.py <tmp>/account-package account-store"),
@@ -521,8 +521,8 @@ class AccountDeployTest(unittest.TestCase):
             ("s3 cp", f"s3://{RELEASES}/releases/v2-account/{store}.zip"),
             ("deploy", "vega-v2-account", "FrontReleaseKey", "StoreReleaseKey", "AccountDatabaseUrl", "NeonAuthUrl", "SiteOrigins", "PassKeys",
              "PassKeyCurrent", "NeonApiKey", "NeonProjectId", "NeonBranchId"),
-            # GH202 then GH220-s: the deployment as served, then the home's personal read, after the last stack.
-            *PROBES,
+            # GH202, GH257, GH220-s: read-only verification probes run in parallel after the last stack (DEP-W2-3).
+            ("wave", [[p] for p in PROBES]),
         ])
         given, argv = run.overrides("vega-v2-account")
         self.assertEqual(argv[argv.index("--capabilities") + 1], "CAPABILITY_IAM")
@@ -570,7 +570,7 @@ class AccountDeployTest(unittest.TestCase):
         self.assertEqual(run.code, 0, run.log)
         probes = [c["argv"] for c in run.calls if c["tool"] == "node" and c["argv"][:1] == ["infra/aws/smoke-favourites.mjs"]]
         self.assertEqual(probes, [["infra/aws/smoke-favourites.mjs", "https://d111111abcdef8.cloudfront.net"]])
-        self.assertEqual(run.writes()[-1], ("node", "infra/aws/smoke-favourites.mjs https://d111111abcdef8.cloudfront.net"))
+        self.assertIn(("node", "infra/aws/smoke-favourites.mjs https://d111111abcdef8.cloudfront.net"), run.writes()[-3:])
         self.assertEqual(run.out.splitlines()[-2:], ["== 12. The home's personal read (a club, a player, both)", "done"])
 
     def test_GH220_s_the_operator_s_pair_reaches_the_probe(self):
@@ -599,10 +599,11 @@ class AccountDeployTest(unittest.TestCase):
                 state = base_state()
                 state["stacks"]["vega-v2-api"]["outputs"]["ApiOrigin"] = origin
                 run = self.deploy(state, extra={"FAKE_NODE_REAL": NODE})
-                assert_stages(self, run.writes()[:-3], TODAY[:-3], "every stack above the check deployed")
-                self.assertTrue(run.writes()[-3][1].startswith(f"infra/aws/verify-deploy.mjs {origin} "), "GH202's checks, before step 12")
-                self.assertEqual(run.writes()[-2], PROBES[-2])
-                self.assertEqual(run.writes()[-1], ("node", f"infra/aws/smoke-favourites.mjs {origin}"))
+                assert_stages(self, run.writes()[:-3], TODAY[:-1], "every stack above the check deployed")
+                tail_probes = run.writes()[-3:]
+                self.assertTrue(any(w[1].startswith(f"infra/aws/verify-deploy.mjs {origin} ") for w in tail_probes), "GH202's checks ran in the smoke tail")
+                self.assertIn(PROBES[-2], tail_probes)
+                self.assertIn(("node", f"infra/aws/smoke-favourites.mjs {origin}"), tail_probes)
                 lines = run.out.splitlines()
                 step = lines.index("== 12. The home's personal read (a club, a player, both)")
                 if failure is None:
@@ -635,7 +636,7 @@ class AccountDeployTest(unittest.TestCase):
         failed = self.deploy(base_state(), extra={"FAKE_NODE_FAIL": "infra/aws/verify-deploy.mjs"})
         self.assertEqual(failed.code, 1, failed.log)
         self.assertNotIn("done", failed.out.splitlines())
-        self.assertEqual(failed.writes()[-1], ("node", "infra/aws/smoke-favourites.mjs https://d111111abcdef8.cloudfront.net"), "step 12 still ran")
+        self.assertIn(("node", "infra/aws/smoke-favourites.mjs https://d111111abcdef8.cloudfront.net"), failed.writes()[-3:], "step 12 still ran")
         self.assertIn("FAILED the checks of step 11b", failed.log)
         # No list of step 11b's own (the visitor's list is the probe's, PR #240): an earlier draft's settings reach nothing.
         mixed = self.deploy(base_state(), extra={"SMOKE_MIX_TEAMS": "t_aaaaa1,t_aaaaa2", "SMOKE_MIX_PLAYERS": "p_aaaab1"})
@@ -741,6 +742,154 @@ class AccountDeployTest(unittest.TestCase):
             and not (c["tool"] == "aws" and c["argv"][:2] == ["s3api", "put-object"])
         ]
         self.assertEqual(post_release_writes, [], f"orphaned Wave 1 subshell ran after lock release: {post_release_writes}")
+
+    def test_GH203_prebuilt_account_packages_reuse_and_partial_corrupt_fallback(self):
+        """D10-1 & D10-7: Step 11 reuses verified prebuilt account-front/account-store ZIPs (skipping npm ci
+        --prefix backend/account and package_api.py build) and falls back to building BOTH locally if either is tampered."""
+        import zipfile
+        tmp_pkg = Path(tempfile.mkdtemp(prefix="vega-account-prebuilt-"))
+        self.addCleanup(shutil.rmtree, tmp_pkg, True)
+
+        def build_bundle(root, tamper_store=False):
+            pkgs = {}
+            for kind, extra_files in (("api", ("rds-ca.pem",)), ("live", ()), ("account-front", ()), ("account-store", ("rds-ca.pem",))):
+                folder = root / kind
+                folder.mkdir(parents=True, exist_ok=True)
+                zpath = folder / "tmp.zip"
+                with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED) as z:
+                    z.writestr("index.mjs", f"export async function handler() {{ return {{ statusCode: 404, ok: false, code: 'NOT_CONFIGURED' }}; }}\n// {kind}\n")
+                    for f in extra_files:
+                        z.writestr(f, "CERT\n")
+                raw = zpath.read_bytes()
+                digest = hashlib.sha256(raw).hexdigest()
+                final = folder / f"{digest}.zip"
+                zpath.replace(final)
+                pkgs[kind] = {"filename": final.name, "path": f"{kind}/{final.name}", "sha256": digest, "size": len(raw)}
+            (root / "manifest.json").write_text(json.dumps({"schema": 1, "commit": TAG, "packages": pkgs}, indent=2))
+            if tamper_store:
+                p = root / pkgs["account-store"]["path"]
+                p.write_bytes(p.read_bytes() + b"CORRUPT")
+            return pkgs
+
+        # 1. All 4 valid -> skips BOTH backend/api and backend/account npm ci + package_api builds!
+        ok_dir = tmp_pkg / "ok"
+        pkgs = build_bundle(ok_dir, tamper_store=False)
+        run = self.deploy(prepared(base_state()), extra={"PREBUILT_PACKAGES_DIR": str(ok_dir)})
+        self.assertEqual(run.code, 0, run.log)
+        self.assertTrue(run.out.rstrip().endswith("done"), run.out)
+        self.assertEqual([c for c in run.calls if c["tool"] == "npm"], [], "valid prebuilt bundle must skip all npm ci")
+        given, _ = run.overrides("vega-v2-account")
+        self.assertEqual(given["FrontReleaseKey"], f"releases/v2-account/{pkgs['account-front']['filename']}")
+        self.assertEqual(given["StoreReleaseKey"], f"releases/v2-account/{pkgs['account-store']['filename']}")
+
+        # 2. account-store tampered (D10-7) -> falls back to building BOTH account-front and account-store locally!
+        bad_dir = tmp_pkg / "partial-corrupt"
+        build_bundle(bad_dir, tamper_store=True)
+        fb = self.deploy(prepared(base_state()), extra={"PREBUILT_PACKAGES_DIR": str(bad_dir)})
+        self.assertEqual(fb.code, 0, fb.log)
+        self.assertTrue(fb.out.rstrip().endswith("done"), fb.out)
+        npm_calls = [c["argv"] for c in fb.calls if c["tool"] == "npm"]
+        self.assertEqual(npm_calls, [["ci", "--prefix", "backend/account"]], "partial account corruption must rebuild account locally while api/live stay reused")
+        front_fb, store_fb = (hashlib.sha256(k.encode()).hexdigest() for k in ("account-front", "account-store"))
+        given_fb, _ = fb.overrides("vega-v2-account")
+        self.assertEqual(given_fb["FrontReleaseKey"], f"releases/v2-account/{front_fb}.zip")
+        self.assertEqual(given_fb["StoreReleaseKey"], f"releases/v2-account/{store_fb}.zip")
+
+    def test_DEP_W2_3_parallel_smokes_concurrent_and_sigterm_stops_before_lock_release(self):
+        """DEP-W2-3: Steps 11b, 11c, and 12 run concurrently with deterministic stdout order (11b -> 11c -> 12),
+        and SIGTERM during the parallel smoke tail stops/drains all smoke subshells BEFORE releasing state.json."""
+        import time
+        # Part A: Prove real concurrency — each of the 3 smoke probes sleeps 0.6s; parallel wall time < 1.3s (vs >= 1.8s serial).
+        tmp = Path(tempfile.mkdtemp(prefix="vega-smokes-par-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        bin_dir = deploy_fakes.install(tmp / "bin")
+        real_bin = tmp / "real_bin"
+        real_bin.mkdir()
+        orig_node = bin_dir / "node"
+        real_fake_node = real_bin / "node"
+        orig_node.rename(real_fake_node)
+        stamp_file = tmp / "smoke_stamps.log"
+        orig_node.write_text(
+            "#!/usr/bin/env bash\n"
+            f'"{sys.executable}" -c "import sys, time; open({str(stamp_file)!r}, \'a\').write(f\'start {{time.monotonic():.4f}} {{sys.argv[1]}}\\n\')" "$1"\n'
+            "sleep 0.6\n"
+            f'"{sys.executable}" -c "import sys, time; open({str(stamp_file)!r}, \'a\').write(f\'end {{time.monotonic():.4f}} {{sys.argv[1]}}\\n\')" "$1"\n'
+            f'exec "{real_fake_node}" "$@"\n'
+        )
+        orig_node.chmod(0o755)
+        state = {**base_state(), "images_dir": str(tmp / "images")}
+        (tmp / "state.json").write_text(json.dumps(state))
+        env = {
+            "PATH": f"{bin_dir}:{Path(sys.executable).parent}:/usr/bin:/bin", "HOME": str(tmp),
+            "FAKE_STATE": str(tmp / "state.json"), "FAKE_LOG": str(tmp / "calls.log"),
+            "FAKE_PYTHON_REAL": sys.executable, "VEGA_V2_DEPLOY_EXPORT": "1",
+            "IMAGE_TAG": TAG, "RUNNER_TEMP": str(tmp / "runner"),
+            "CFN_ROLE": f"arn:aws:iam::{ACCOUNT}:role/vega-v2-cloudformation", "WORKER_DESIRED_COUNT": "1",
+        }
+        done = subprocess.run(["bash", str(ROOT / "infra/aws/deploy.sh")], cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        stamps = [line.split() for line in stamp_file.read_text().splitlines()]
+        starts = [float(t) for kind, t, _ in stamps if kind == "start"]
+        ends = [float(t) for kind, t, _ in stamps if kind == "end"]
+        self.assertEqual((len(starts), len(ends)), (3, 3), stamps)
+        span = max(ends) - min(starts)
+        self.assertLess(span, 1.35, f"expected parallel smoke tail (< 1.35s for 3x0.6s), took {span:.2f}s: {stamps}")
+        # Deterministic stdout ordering preserved.
+        lines = done.stdout.splitlines()
+        i11b = lines.index(next(l for l in lines if l.startswith("== 11b.")))
+        i11c = lines.index(next(l for l in lines if l.startswith("== 11c.")))
+        i12 = lines.index("== 12. The home's personal read (a club, a player, both)")
+        self.assertTrue(i11b < i11c < i12 < lines.index("done"), (i11b, i11c, i12))
+
+        # Part B: SIGTERM during parallel smoke tail terminates smoke subshells BEFORE state lock release.
+        tmp2 = Path(tempfile.mkdtemp(prefix="vega-smokes-sigterm-"))
+        self.addCleanup(shutil.rmtree, tmp2, True)
+        bin_dir2 = deploy_fakes.install(tmp2 / "bin")
+        real_bin2 = tmp2 / "real_bin"
+        real_bin2.mkdir()
+        orig_node2 = bin_dir2 / "node"
+        real_fake_node2 = real_bin2 / "node"
+        orig_node2.rename(real_fake_node2)
+        marker = tmp2 / "smoke_started"
+        orig_node2.write_text(
+            "#!/usr/bin/env bash\n"
+            f'touch "{marker}"\n'
+            "sleep 1.5\n"
+            f'exec "{real_fake_node2}" "$@"\n'
+        )
+        orig_node2.chmod(0o755)
+        state2 = {**base_state(), "images_dir": str(tmp2 / "images")}
+        (tmp2 / "state.json").write_text(json.dumps(state2))
+        env2 = {
+            "PATH": f"{bin_dir2}:/usr/bin:/bin", "HOME": str(tmp2),
+            "FAKE_STATE": str(tmp2 / "state.json"), "FAKE_LOG": str(tmp2 / "calls.log"),
+            "FAKE_PYTHON_REAL": sys.executable, "VEGA_V2_DEPLOY_EXPORT": "1",
+            "IMAGE_TAG": TAG, "RUNNER_TEMP": str(tmp2 / "runner"),
+            "CFN_ROLE": f"arn:aws:iam::{ACCOUNT}:role/vega-v2-cloudformation", "WORKER_DESIRED_COUNT": "1",
+        }
+        proc = subprocess.Popen(["bash", str(ROOT / "infra/aws/deploy.sh")], cwd=ROOT, env=env2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline and not marker.exists():
+                self.assertIsNone(proc.poll(), "deploy.sh exited before reaching smoke tail")
+                time.sleep(0.05)
+            self.assertTrue(marker.exists(), "smoke tail never started")
+            proc.terminate()
+            out, err = proc.communicate(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertNotEqual(proc.returncode, 0)
+        time.sleep(2.0)
+        calls = [json.loads(line) for line in (tmp2 / "calls.log").read_text().splitlines() if line.strip()]
+        release_idx = max(
+            (i for i, c in enumerate(calls) if c["tool"] == "s3-body" and json.loads(c["body"]).get("owner") is None),
+            default=-1,
+        )
+        self.assertGreaterEqual(release_idx, 0, f"deploy state lock was never released:\n{out}\n{err}")
+        post_release_nodes = [c for c in calls[release_idx + 1:] if c["tool"] == "node"]
+        self.assertEqual(post_release_nodes, [], f"orphaned smoke subshell ran after lock release: {post_release_nodes}")
 
 
 if __name__ == "__main__":
