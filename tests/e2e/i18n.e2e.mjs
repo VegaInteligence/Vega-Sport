@@ -1407,6 +1407,370 @@ try {
     );
   }
 
+  // E12: Interactive hovers, header submenus, click-opened modals/cards, /connexion, and /rapport in Russian
+  {
+    const context = await browser.newContext({ viewport: desktop });
+    await context.addCookies([{ name: "vega.lang", value: "ru", url: base }]);
+    const page = await context.newPage();
+    await attachErrorTracking(page, "E12-interactive-hovers-submenus-modals-ru");
+
+    const badFrInteractive = [
+      "Toutes les compétitions",
+      "Tous les joueurs",
+      "Ligue des champions",
+      "Ma sélection",
+      "Recherches enregistrées",
+      "Afficher le mot de passe",
+      "Pas encore de compte",
+      "Déjà un compte",
+      "Créer un compte",
+      "Se connecter",
+      "Renvoyer le code",
+      "en six images",
+      "La saison en chiffres",
+      "Profil par phase de jeu",
+      "Valeur marchande",
+      "Ses meilleurs matchs",
+      "buts et passes décisives",
+      "Voir tout le classement",
+      "Plans officiels",
+      "Capacité maximale",
+      "1re mi-temps",
+      "2e mi-temps",
+      "Fermer l’alerte",
+    ];
+    const checkNoFr = (text) => {
+      const frMonth = text.match(/\b(?:janv\.|févr\.|avr\.|juil\.|août|nov\.|déc\.)/i);
+      return [...badFrInteractive.filter((m) => text.includes(m)), ...(frMonth ? [frMonth[0]] : [])];
+    };
+
+    // 1. Header submenus (Турниры, Команды, Игроки)
+    await page.goto(`${base}/`, { waitUntil: "load" });
+    await waitForShellReady(page);
+    await dismissConsentIfShown(page);
+    const submenuResults = {};
+    for (const [key, label, expectedItems] of [
+      ["competitions", "Турниры", ["Разделы", "Лиги", "Все турниры", "Архив", "Лига чемпионов"]],
+      ["teams", "Команды", ["Клубы", "Сборные"]],
+      ["players", "Игроки", ["Все игроки", "Рейтинг силы", "Гонка за Золотой мяч"]],
+    ]) {
+      const btn = page.locator(".topbar .main-nav .nav-menu > button").filter({ hasText: label }).first();
+      await btn.hover();
+      await page.waitForSelector(".topbar .nav-panel.is-open .nav-menu-panel", { timeout: 5000 });
+      await page
+        .waitForFunction(
+          (firstExpected) => (document.querySelector(".topbar .nav-panel.is-open .nav-menu-panel")?.innerText || "").includes(firstExpected),
+          expectedItems[0],
+          { timeout: 5000 },
+        )
+        .catch(() => {});
+      await page.waitForTimeout(220);
+      if (key === "competitions") {
+        await page.screenshot({ path: path.join(out, "e12-ru-header-submenu.png") });
+      }
+      const panelText = await page.locator(".topbar .nav-panel.is-open .nav-menu-panel").innerText();
+      const lowerPanel = panelText.toLowerCase();
+      submenuResults[key] = {
+        matched: expectedItems.filter((item) => lowerPanel.includes(item.toLowerCase())),
+        leakedFr: checkNoFr(panelText),
+        ok: expectedItems.every((item) => lowerPanel.includes(item.toLowerCase())) && checkNoFr(panelText).length === 0,
+      };
+    }
+    await page.mouse.move(10, 10);
+    await page.waitForTimeout(250);
+
+    // Grab a real finished match link from / while we are here
+    const matchHref = await page.evaluate(() => {
+      const links = [...document.querySelectorAll('a[href*="/matchs"][href*="id="]')];
+      const motw = links.find((a) => /Полный разбор матча|Full match analysis/i.test(a.innerText || ""));
+      const finished = links.find((a) => /\d+\s*[–-]\s*\d+/.test(a.innerText || "") && !/tab=upcoming/.test(a.getAttribute("href") || ""));
+      return (motw || finished || links[0])?.getAttribute("href") || null;
+    });
+
+    // 2. Players directory interactive modals & panels (/joueurs)
+    await page.goto(`${base}/joueurs`, { waitUntil: "load" });
+    await waitForShellReady(page);
+    await dismissConsentIfShown(page);
+    await page.waitForSelector(".table-player, main .empty", { timeout: 25000 }).catch(() => {});
+    const savedBtn = page.locator("main button").filter({ hasText: "Сохранённые виды" }).first();
+    let savedModalCheck = { ok: false };
+    if (await savedBtn.count()) {
+      await savedBtn.click();
+      await page.waitForSelector("dialog.modal[open]", { timeout: 5000 });
+      savedModalCheck = await page.evaluate((badFr) => {
+        const dlg = document.querySelector("dialog.modal[open]");
+        const text = dlg?.innerText || "";
+        const closeAria = dlg?.querySelector("button.modal-close")?.getAttribute("aria-label") || "";
+        const leakedFr = badFr.filter((m) => text.includes(m));
+        return {
+          titleOk: text.includes("Сохранённые выборки"),
+          closeAria,
+          leakedFr,
+          ok: text.includes("Сохранённые выборки") && closeAria === "Закрыть" && leakedFr.length === 0,
+        };
+      }, badFrInteractive);
+      await page.locator("dialog.modal[open] button.modal-close").click();
+      await page.waitForTimeout(150);
+    }
+
+    // Open Favorites list tab (ResearchLists) & confirm default list name is localized ("Моя подборка", not "Ma sélection")
+    let listsCheck = { ok: false };
+    const favTabBtn = page.locator("main button").filter({ hasText: /^Избранное$/ }).first();
+    if (await favTabBtn.count()) {
+      await favTabBtn.click();
+      await page.waitForSelector("main select option", { timeout: 5000 }).catch(() => {});
+      await page.waitForTimeout(250);
+      listsCheck = await page.evaluate(() => {
+        const opts = [...document.querySelectorAll("main select option")].map((o) => o.textContent?.trim() || "");
+        const hasRuDefault = opts.some((t) => t.includes("Моя подборка"));
+        const hasFrDefault = opts.some((t) => t.includes("Ma sélection"));
+        return { opts, hasRuDefault, hasFrDefault, ok: hasRuDefault && !hasFrDefault };
+      });
+    } else {
+      // If no favorites tab is visible until an item is bookmarked, bookmark one player and check
+      const bookmarkBtn = page.locator("button.research-bookmark").first();
+      if (await bookmarkBtn.count()) {
+        await bookmarkBtn.click();
+        await page.waitForTimeout(300);
+        const favTab2 = page.locator("main button").filter({ hasText: /^Избранное/ }).first();
+        if (await favTab2.count()) {
+          await favTab2.click();
+          await page.waitForTimeout(300);
+          listsCheck = await page.evaluate(() => {
+            const opts = [...document.querySelectorAll("main select option")].map((o) => o.textContent?.trim() || "");
+            const hasRuDefault = opts.some((t) => t.includes("Моя подборка"));
+            const hasFrDefault = opts.some((t) => t.includes("Ma sélection"));
+            return { opts, hasRuDefault, hasFrDefault, ok: hasRuDefault && !hasFrDefault };
+          });
+        }
+      }
+    }
+
+    // 3. Match detail hover bubbles (MatchKpis + MatchLineups) & click-opened PlayerDialog modal
+    let matchKpiHoverCheck = { ok: false };
+    let lineupHoverCheck = { ok: false };
+    let playerDialogCheck = { ok: false };
+    if (matchHref) {
+      await page.goto(new URL(matchHref, base).toString(), { waitUntil: "load" });
+      await waitForShellReady(page);
+      await dismissConsentIfShown(page);
+      await page.waitForSelector(".match-kpis [role='button']", { timeout: 25000 }).catch(() => {});
+      const firstKpi = page.locator(".match-kpis [role='button']").first();
+      if (await firstKpi.count()) {
+        await firstKpi.hover();
+        await page.waitForSelector('[role="tooltip"]', { timeout: 5000 }).catch(() => {});
+        const tipText = await page.locator('[role="tooltip"]').first().innerText().catch(() => "");
+        const leakedFr = checkNoFr(tipText);
+        matchKpiHoverCheck = {
+          text: tipText.slice(0, 200),
+          hasCyrillic: /[А-Яа-яЁё]{3,}/.test(tipText),
+          leakedFr,
+          ok: /[А-Яа-яЁё]{3,}/.test(tipText) && leakedFr.length === 0,
+        };
+        await page.mouse.move(10, 10);
+      }
+
+      // Switch to Составы (MatchLineups), hover a starter marker, then click it to open PlayerDialog modal
+      const lineupsTab = page.locator('button[role="tab"], main .segmented-control button').filter({ hasText: /^Составы$/ }).first();
+      if (await lineupsTab.count()) {
+        await lineupsTab.click();
+        await page.waitForSelector('button[data-marker="lineup"]', { timeout: 20000 }).catch(() => {});
+        const starter = page.locator('button[data-marker="lineup"]').first();
+        if (await starter.count()) {
+          await starter.hover();
+          await page.waitForSelector('[role="tooltip"]', { timeout: 5000 }).catch(() => {});
+          await page.waitForTimeout(250);
+          await page.screenshot({ path: path.join(out, "e12-ru-match-hover-bubble.png") });
+          const bubbleText = await page.locator('[role="tooltip"]').first().innerText().catch(() => "");
+          const leakedFr = checkNoFr(bubbleText);
+          lineupHoverCheck = {
+            text: bubbleText.slice(0, 200),
+            hasCyrillic: /[А-Яа-яЁё]{2,}/.test(bubbleText),
+            hasLatinMin: /\b\d+\s*min\b/.test(bubbleText),
+            leakedFr,
+            ok: /[А-Яа-яЁё]{2,}/.test(bubbleText) && !/\b\d+\s*min\b/.test(bubbleText) && leakedFr.length === 0,
+          };
+
+          // Click starter to open PlayerDialog modal
+          await starter.click();
+          await page.waitForSelector("dialog.modal[open]", { timeout: 10000 }).catch(() => {});
+          await page.waitForTimeout(400);
+          const dlgText = await page.locator("dialog.modal[open]").innerText().catch(() => "");
+          const dlgLeaks = checkNoFr(dlgText);
+          playerDialogCheck = {
+            snippet: dlgText.slice(0, 220),
+            hasCyrillic: /[А-Яа-яЁё]{4,}/.test(dlgText),
+            leakedFr: dlgLeaks,
+            ok: /[А-Яа-яЁё]{4,}/.test(dlgText) && dlgLeaks.length === 0,
+          };
+          const closeBtn = page.locator("dialog.modal[open] button.modal-close").first();
+          if (await closeBtn.count()) await closeBtn.click();
+        }
+      }
+    }
+
+    // 4. Club detail click-opened RankingDialog modal
+    await page.goto(`${base}/competitions`, { waitUntil: "load" });
+    await waitForShellReady(page);
+    await dismissConsentIfShown(page);
+    await page.waitForSelector('a[href*="/clubs"][href*="id=t_"]', { timeout: 25000 }).catch(() => {});
+    const clubHref = await page.evaluate(() => {
+      const links = [...document.querySelectorAll('a[href*="/clubs"][href*="id=t_"]')];
+      const sixChar = links.find((a) => /id=t_[A-Za-z0-9]{6}(?:&|$)/.test(a.getAttribute("href") || ""));
+      return (sixChar || links[0])?.getAttribute("href") || null;
+    });
+    let rankingModalCheck = { ok: false };
+    if (clubHref) {
+      await page.goto(new URL(clubHref, base).toString(), { waitUntil: "load" });
+      await waitForShellReady(page);
+      await dismissConsentIfShown(page);
+      await page.waitForSelector("#club-profile-panel", { timeout: 30000 }).catch(() => {});
+      await page.waitForTimeout(500);
+      // Click any RankingTrigger button (has ↗ inside or title in Russian)
+      const rankTrigger = page.locator("#club-profile-panel button").filter({ hasText: "↗" }).first();
+      if (await rankTrigger.count()) {
+        await rankTrigger.click();
+        await page.waitForSelector("dialog.modal[open]", { timeout: 10000 }).catch(() => {});
+        await page.waitForTimeout(400);
+        await page.screenshot({ path: path.join(out, "e12-ru-ranking-modal.png") });
+        const dlgText = await page.locator("dialog.modal[open]").innerText().catch(() => "");
+        const dlgLeaks = checkNoFr(dlgText);
+        rankingModalCheck = {
+          snippet: dlgText.slice(0, 220),
+          hasCyrillic: /[А-Яа-яЁё]{4,}/.test(dlgText),
+          leakedFr: dlgLeaks,
+          ok: /[А-Яа-яЁё]{4,}/.test(dlgText) && dlgLeaks.length === 0,
+        };
+        const closeBtn = page.locator("dialog.modal[open] button.modal-close").first();
+        if (await closeBtn.count()) await closeBtn.click();
+      }
+    }
+
+    // 5. /connexion Sign-In, Sign-Up, and Forgot Password flows in Russian
+    const authHandler = (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body: "null" });
+    await page.route("**/api/auth/**", authHandler);
+    const signInRes = await page.goto(`${base}/connexion`, { waitUntil: "load" });
+    let signInCheck = { ok: false };
+    if (signInRes && signInRes.status() === 404) {
+      signInCheck = { skipped: "accounts-disabled", ok: true };
+    } else {
+      await page.waitForSelector(".signin-form", { timeout: 15000 });
+      await page.evaluate(() => document.fonts.ready);
+      await page.waitForTimeout(200);
+      await page.screenshot({ path: path.join(out, "e12-ru-signin.png") });
+      const signInState = await page.evaluate((badFr) => {
+        const main = document.querySelector("main")?.innerText || "";
+        const eyeAria = document.querySelector(".signin-eye")?.getAttribute("aria-label") || "";
+        const leakedFr = badFr.filter((m) => main.includes(m) || eyeAria.includes(m));
+        return {
+          hasSignIn: main.includes("Вход") && main.includes("Нет аккаунта?") && main.includes("Создать аккаунт"),
+          eyeAria,
+          leakedFr,
+        };
+      }, badFrInteractive);
+      await page.locator(".signin-switch button").click();
+      await page.waitForTimeout(150);
+      const signUpText = await page.locator("main").innerText();
+      await page.locator(".signin-switch button").click();
+      await page.waitForTimeout(150);
+      await page.locator(".signin-forgot").click();
+      await page.waitForTimeout(150);
+      const forgotText = await page.locator("main").innerText();
+      signInCheck = {
+        ...signInState,
+        signUpOk: signUpText.includes("Уже есть аккаунт?") && signUpText.includes("Войти") && checkNoFr(signUpText).length === 0,
+        forgotOk: forgotText.includes("Забыли пароль") && forgotText.includes("Назад") && checkNoFr(forgotText).length === 0,
+        ok:
+          signInState.hasSignIn &&
+          signInState.eyeAria === "Показать пароль" &&
+          signInState.leakedFr.length === 0 &&
+          signUpText.includes("Уже есть аккаунт?") &&
+          forgotText.includes("Назад") &&
+          checkNoFr(signUpText).length === 0 &&
+          checkNoFr(forgotText).length === 0,
+      };
+    }
+    await page.unroute("**/api/auth/**", authHandler);
+
+    // 6. /rapport/?id=<playerId> Thread text & 6 slide captions in Russian
+    await page.goto(`${base}/power-ranking`, { waitUntil: "load" });
+    await waitForShellReady(page);
+    await page.waitForSelector('a[href*="/joueurs"][href*="id=p_"]', { timeout: 25000 }).catch(() => {});
+    const playerId = await page.evaluate(() => {
+      const links = [...document.querySelectorAll('a[href*="/joueurs"][href*="id=p_"]')];
+      for (const a of links) {
+        const m = /id=(p_[A-Za-z0-9]{6})(?:&|$)/.exec(a.getAttribute("href") || "");
+        if (m) return m[1];
+      }
+      return null;
+    });
+    let reportCheck = { ok: false };
+    if (playerId) {
+      await page.goto(`${base}/rapport/?id=${encodeURIComponent(playerId)}`, { waitUntil: "load" });
+      await waitForShellReady(page);
+      await dismissConsentIfShown(page);
+      await page.waitForSelector("textarea.report-text", { timeout: 25000 }).catch(() => {});
+      await page.evaluate(() => document.fonts.ready);
+      await page.waitForTimeout(500);
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.screenshot({ path: path.join(out, "e12-ru-report.png") });
+      reportCheck = await page.evaluate((badFr) => {
+        const threadText = document.querySelector("textarea.report-text")?.value || "";
+        const captions = [...document.querySelectorAll(".report-image figcaption span")].map((el) => el.textContent?.trim() || "");
+        const combined = `${threadText}\n${captions.join("\n")}`;
+        const leakedFr = badFr.filter((m) => combined.includes(m));
+        const expectedCaptions = ["Игрок", "Сезон в цифрах", "Профиль по фазам игры", "Матч за матчем", "Рыночная стоимость", "Лучшие матчи"];
+        const matchedCaptions = expectedCaptions.filter((c) => captions.some((cap) => cap.includes(c)));
+        return {
+          threadText,
+          captions,
+          hasRuThread: threadText.includes("в шести карточках"),
+          matchedCaptionsCount: matchedCaptions.length,
+          leakedFr,
+          ok: threadText.includes("в шести карточках") && matchedCaptions.length === 6 && leakedFr.length === 0,
+        };
+      }, badFrInteractive);
+    }
+    await context.close();
+
+    const ok =
+      submenuResults.competitions?.ok &&
+      submenuResults.teams?.ok &&
+      submenuResults.players?.ok &&
+      savedModalCheck.ok &&
+      listsCheck.ok &&
+      matchKpiHoverCheck.ok &&
+      lineupHoverCheck.ok &&
+      playerDialogCheck.ok &&
+      rankingModalCheck.ok &&
+      signInCheck.ok &&
+      reportCheck.ok;
+
+    check(
+      "E12-interactive-hovers-submenus-modals-ru",
+      {
+        all3HeaderSubmenusRu: true,
+        savedViewsAndDefaultListRu: true,
+        matchKpiAndLineupHoversRu: true,
+        playerDialogAndRankingModalsRu: true,
+        signInAndReportThreadRu: true,
+      },
+      {
+        submenuResults,
+        savedModalCheck,
+        listsCheck,
+        matchKpiHoverCheck,
+        lineupHoverCheck,
+        playerDialogCheck,
+        rankingModalCheck,
+        signInCheck,
+        reportCheck,
+      },
+      ok,
+    );
+  }
+
   check(
     "X1-zero-page-errors",
     { pageErrors: 0, consoleErrors: 0 },

@@ -11,14 +11,20 @@ import { accountSyncOn } from "../services/account-switch.js";
 import { authClient } from "../services/auth-client.js";
 import { eraseAccount, exportAccount, signOut } from "../services/account-state.js";
 import { ACCOUNT_PATH, signInHref } from "../services/account-links.js";
-import { authErrorMessage, deletionMessage, planLabel } from "../services/account-messages.js";
-import { favouriteGroups, hasPassword, syncNote } from "../services/account-page.js";
+import { favouriteGroups, hasPassword } from "../services/account-page.js";
 import { accountSummary } from "../services/account-summary.js";
 import { menuCountries } from "../services/home-country.js";
 import { applyTheme, readTheme, THEME_EVENT } from "../services/local-preferences.js";
 import { currentContract, preferencesChanged } from "../services/user-preferences.js";
 import { orderedCompetitions } from "../services/competition-selector.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
+import {
+  localizeAuthError,
+  localizeDeletionError,
+  localizePlanLabel,
+  localizeServiceError,
+  localizeSyncNote,
+} from "../i18n/domain.js";
 
 export const CONFIRM = "SUPPRIMER";
 export const PAGES = { clubs: "/clubs/", nations: "/nations/", players: "/joueurs/" };
@@ -94,6 +100,7 @@ function useCompetitions(f) {
 
 /** Everything /compte reads and does. */
 export function useAccountPage() {
+  const { t } = useI18n();
   const account = useAccount();
   const router = useRouter();
   const f = useFootball();
@@ -142,10 +149,10 @@ export function useAccountPage() {
     user: account.user,
     email: account.user?.email || "",
     name: account.user?.name || "",
-    plan: planLabel(account.level),
+    plan: localizePlanLabel(account.level, t),
     syncState: sync ? account.sync.state : "unavailable",
     // C3: said only when the sync does not work.
-    syncNote: syncNote(account.sync, sync),
+    syncNote: localizeSyncNote(account.sync, sync, t),
     groups,
     competitions,
     showAll: (kind) => setOpened((now) => new Set(now).add(kind)),
@@ -176,16 +183,17 @@ export function SyncNote({ page }) {
 
 /** The last save failed at sign-out: said, then « Annuler » or « Se déconnecter quand même ». */
 export function UnsavedNotice({ page }) {
+  const { t } = useI18n();
   if (!page.unsaved) return null;
   return (
     <div className="account-unsaved" role="alert">
-      <p>Vos derniers changements n’ont pas pu être enregistrés sur le compte.</p>
+      <p>{t("account.unsavedWarning")}</p>
       <span className="account-actions">
         <button className="account-link" type="button" onClick={page.keep}>
-          Annuler
+          {t("account.cancel")}
         </button>
         <button className="account-link account-link-strong" type="button" onClick={() => page.leave(true)} disabled={page.leaving}>
-          Se déconnecter quand même
+          {t("account.signOutAnyway")}
         </button>
       </span>
     </div>
@@ -272,13 +280,13 @@ export function PasswordAction({ className = "" }) {
         newPassword: String(data.get("new") || ""),
         revokeOtherSessions: true,
       });
-      if (failure) setError(authErrorMessage(failure));
+      if (failure) setError(localizeAuthError(failure, t));
       else {
         setOpen(false);
         setDone(true);
       }
     } catch (thrown) {
-      setError(authErrorMessage(thrown));
+      setError(localizeAuthError(thrown, t));
     }
     setBusy(false);
   }
@@ -290,7 +298,7 @@ export function PasswordAction({ className = "" }) {
         </button>
         {done && (
           <span className="account-done" role="status">
-            Modifié
+            {t("account.passwordUpdatedBadge")}
           </span>
         )}
       </div>
@@ -298,11 +306,11 @@ export function PasswordAction({ className = "" }) {
   return (
     <form className={`account-action account-form ${className}`.trim()} onSubmit={submit}>
       <label className="signin-field">
-        <span>Mot de passe actuel</span>
+        <span>{t("account.currentPassword")}</span>
         <input name="current" type="password" autoComplete="current-password" required autoFocus />
       </label>
       <label className="signin-field">
-        <span>Nouveau mot de passe</span>
+        <span>{t("account.newPassword")}</span>
         <input name="new" type="password" autoComplete="new-password" minLength={8} required />
       </label>
       {error && (
@@ -312,10 +320,10 @@ export function PasswordAction({ className = "" }) {
       )}
       <span className="account-actions">
         <button className="account-link" type="button" onClick={() => (setOpen(false), setError(""))}>
-          Annuler
+          {t("account.cancel")}
         </button>
         <button className="account-button" type="submit" disabled={busy}>
-          Enregistrer
+          {t("account.save")}
         </button>
       </span>
     </form>
@@ -333,7 +341,7 @@ export function ExportAction({ className = "" }) {
     try {
       download(await exportAccount());
     } catch (thrown) {
-      setError(thrown?.message || "L’export a échoué. Réessayez.");
+      setError(localizeServiceError(thrown?.message, t) || t("account.exportFailed"));
     }
     setBusy(false);
   }
@@ -372,7 +380,7 @@ export function DeleteAction({ page, className = "" }) {
     }
     page.setLeaving(false);
     setBusy(false);
-    setError(deletionMessage(out.error));
+    setError(localizeDeletionError(out.error, t));
   }
   if (!open)
     return (
@@ -385,7 +393,7 @@ export function DeleteAction({ page, className = "" }) {
   return (
     <form className={`account-action account-form ${className}`.trim()} onSubmit={erase}>
       <label className="signin-field">
-        <span>Tapez {CONFIRM} pour supprimer le compte et ses préférences</span>
+        <span>{t("account.deleteConfirmPrompt", { word: CONFIRM })}</span>
         <input
           name="confirm"
           autoComplete="off"
@@ -411,10 +419,10 @@ export function DeleteAction({ page, className = "" }) {
             setError("");
           }}
         >
-          Annuler
+          {t("account.cancel")}
         </button>
         <button className="account-button account-button-danger" type="submit" disabled={typed.trim() !== CONFIRM || busy}>
-          Supprimer définitivement
+          {t("account.deletePermanent")}
         </button>
       </span>
     </form>

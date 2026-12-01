@@ -1780,3 +1780,71 @@ export function localizeFacedSummary(answer, td, lang = DEFAULT_LANGUAGE, locale
     }),
   };
 }
+
+/** Localized caption for one of the 6 report slides (/rapport). */
+export function localizeReportSlideTitle(kind, index, td, fallback = "") {
+  if (!td || !kind) return fallback;
+  const key = `report.slide.${kind}.${index}`;
+  const value = td(key);
+  return value && value !== key ? value : fallback;
+}
+
+/** Localized X/social thread companion text matching `services/reports.js` `reportThread`. */
+export function localizeReportThread(report, td, lang = DEFAULT_LANGUAGE, locale = "fr-FR") {
+  if (!report || !td) return "";
+  const fmt = (value, digits = 0) => (value == null ? "—" : formatLocalizedNumber(value, digits, locale));
+  const parts = [];
+  if (report.kind === "player") {
+    const p = report.player;
+    const s = report.seasonStats;
+    const power = report.power;
+    const subject = `${p.name}${p.team ? ` (${p.team.name})` : ""}`;
+    parts.push(td("report.thread.inSixImages", { subject }));
+    if (power?.score != null) {
+      parts.push(
+        td("report.thread.playerPower", {
+          score: fmt(power.score, 0),
+          rank: formatOrdinal(power.rank, lang),
+        }),
+      );
+    }
+    const goalsCount = s.totals.goals ?? 0;
+    const assistsCount = s.totals.assists ?? 0;
+    parts.push(
+      td("report.thread.playerSeason", {
+        goals: td(pluralKey("report.thread.goals", goalsCount), { count: fmt(s.totals.goals, 0) }),
+        assists: td(pluralKey("report.thread.assists", assistsCount), { count: fmt(s.totals.assists, 0) }),
+        matches: fmt(s.matches, 0),
+      }),
+    );
+  } else if (report.kind === "club") {
+    const r = report.record;
+    const power = report.power;
+    const o = report.outlook;
+    parts.push(td("report.thread.inSixImages", { subject: report.club.name }));
+    if (power?.score != null) {
+      parts.push(
+        td("report.thread.clubPower", {
+          score: fmt(power.score, 0),
+          rank: formatOrdinal(power.rank, lang),
+        }),
+      );
+    }
+    parts.push(
+      td("report.thread.clubRecord", {
+        wins: td(pluralKey("report.thread.wins", r.wins), { count: fmt(r.wins, 0) }),
+        draws: td(pluralKey("report.thread.draws", r.draws), { count: fmt(r.draws, 0) }),
+        losses: td(pluralKey("report.thread.losses", r.losses), { count: fmt(r.losses, 0) }),
+      }),
+    );
+    if (o) parts.push(td("report.thread.titleChance", { pct: fmt(o.title, 0) }));
+  } else {
+    const m = report.match;
+    const best = report.playerOfMatch;
+    const subject = `${m.home.name} ${m.home.score ?? ""}–${m.away.score ?? ""} ${m.away.name}`;
+    parts.push(td("report.thread.inSixImages", { subject }));
+    if (report.xg) parts.push(`xG ${fmt(report.xg.home, 2)}–${fmt(report.xg.away, 2)}.`);
+    if (best) parts.push(td("report.thread.potm", { name: best.name, grade: fmt(best.grade, 0) }));
+  }
+  return `${parts.join(" ")}\nvegasport.vercel.app`;
+}

@@ -14,7 +14,6 @@ import { useAccount } from "../hooks/useAccount.js";
 import { authClient } from "../services/auth-client.js";
 import { expectSession, sessionChanged } from "../services/account-state.js";
 import { safeNext } from "../services/account-links.js";
-import { authErrorMessage, returnErrorMessage } from "../services/account-messages.js";
 import { googleReturn, returnError } from "../services/account-return.js";
 import {
   CODE_LENGTH,
@@ -26,6 +25,7 @@ import {
   requestPasswordReset,
 } from "../services/account-code.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeAuthError, localizeReturnError } from "../i18n/domain.js";
 
 const STEP_KEYS = {
   "sign-in": { title: "signin.titleSignIn", submit: "signin.submitSignIn" },
@@ -78,7 +78,7 @@ export default function SignInPage() {
   useEffect(() => {
     const returned = returnError(window.location.search);
     if (!returned.present) return;
-    setError(returnErrorMessage(returned.code));
+    setError(localizeReturnError(returned.code, t));
     setFromGoogle(true);
     // Through the router: a bare history.replaceState is overwritten by the router's own first commit.
     router.replace(`${window.location.pathname}${returned.search}`, { scroll: false });
@@ -118,7 +118,7 @@ export default function SignInPage() {
       if (out?.error) throw out.error;
       return out ?? {};
     } catch (failure) {
-      if (!refused?.(failure)) setError(authErrorMessage(failure));
+      if (!refused?.(failure)) setError(localizeAuthError(failure, t));
       setBusy(false);
       return null;
     }
@@ -181,7 +181,7 @@ export default function SignInPage() {
       const signedIn = await run((client) => client.signIn.email({ email: address, password: held }));
       if (signedIn && (await enter())) return undefined;
     }
-    return change("sign-in", { said: "Adresse confirmée. Connectez-vous." });
+    return change("sign-in", { said: t("signin.emailConfirmed") });
   }
 
   async function submitForgot() {
@@ -202,7 +202,7 @@ export default function SignInPage() {
     // R10: signed in at once with the new password.
     const signedIn = await run((client) => client.signIn.email({ email: address, password: fresh }));
     if (signedIn && (await enter())) return undefined;
-    return change("sign-in", { said: "Mot de passe modifié. Connectez-vous." });
+    return change("sign-in", { said: t("signin.passwordUpdated") });
   }
 
   /** R4: a refused code empties its field, which takes the focus; the message is the usual one. */
@@ -224,7 +224,7 @@ export default function SignInPage() {
     setBusy(false);
     setWait(RESEND_WAIT_SECONDS);
     if (first) return;
-    setNote("Nouveau code envoyé.");
+    setNote(t("signin.codeResent"));
     focus("code");
   }
 
@@ -306,7 +306,7 @@ export default function SignInPage() {
             )}
             {coded && (
               <label className="signin-field">
-                <span>Code reçu par e-mail</span>
+                <span>{t("signin.emailCode")}</span>
                 <span className="signin-code" data-filled={code.length}>
                   <input
                     type="text"
@@ -348,7 +348,7 @@ export default function SignInPage() {
                     className="signin-eye"
                     type="button"
                     aria-pressed={shown}
-                    aria-label="Afficher le mot de passe"
+                    aria-label={shown ? t("signin.hidePassword") : t("signin.showPassword")}
                     onClick={() => setShown((value) => !value)}
                   >
                     {shown ? <EyeOff size={17} strokeWidth={1.7} aria-hidden="true" /> : <Eye size={17} strokeWidth={1.7} aria-hidden="true" />}
@@ -380,20 +380,20 @@ export default function SignInPage() {
           </form>
           {entry ? (
             <p className="signin-switch">
-              <span>{signUp ? "Déjà un compte ?" : "Pas encore de compte ?"}</span>
+              <span>{signUp ? t("signin.alreadyHaveAccount") : t("signin.noAccountYet")}</span>
               <button type="button" onClick={() => change(signUp ? "sign-in" : "sign-up")}>
-                {signUp ? "Se connecter" : "Créer un compte"}
+                {signUp ? t("signin.signInAction") : t("signin.createAccountAction")}
               </button>
             </p>
           ) : (
             <p className="signin-steps">
               {coded && (
                 <button className="signin-resend" type="button" onClick={() => resend()} disabled={busy || wait > 0}>
-                  {wait > 0 ? `Renvoyer le code (${wait} s)` : "Renvoyer le code"}
+                  {wait > 0 ? t("signin.resendCodeWait", { seconds: wait }) : t("signin.resendCode")}
                 </button>
               )}
               <button className="signin-back" type="button" onClick={() => change("sign-in")}>
-                Retour
+                {t("signin.back")}
               </button>
             </p>
           )}
