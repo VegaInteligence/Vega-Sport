@@ -680,6 +680,68 @@ class AccountDeployTest(unittest.TestCase):
         for stack in ("vega-v2-database", "vega-v2-worker", "vega-v2-alerts"):
             self.assertEqual(run.state["stacks"][stack]["parameters"].get("Account"), "true", stack)
 
+    def test_GH340_sigterm_during_wave1_stops_subshells_before_releasing_lock(self):
+        """DEP-6 / Codex P2: SIGTERM while waiting for Wave 1 must terminate and drain background subshells
+        BEFORE on_exit releases the Deploy state lock so no orphaned subshell submits CFN updates afterwards."""
+        import time
+        tmp = Path(tempfile.mkdtemp(prefix="vega-wave-sigterm-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        bin_dir = deploy_fakes.install(tmp / "bin")
+        marker = tmp / "wave1_npm_started"
+        orig_npm = bin_dir / "npm"
+        real_bin = tmp / "real_bin"
+        real_bin.mkdir()
+        real_fake_npm = real_bin / "npm"
+        orig_npm.rename(real_fake_npm)
+        orig_npm.write_text(
+            "#!/usr/bin/env bash\n"
+            f'touch "{marker}"\n'
+            "sleep 1.5\n"
+            f'exec "{real_fake_npm}" "$@"\n'
+        )
+        orig_npm.chmod(0o755)
+        state = {**base_state(), "images_dir": str(tmp / "images")}
+        (tmp / "state.json").write_text(json.dumps(state))
+        env = {
+            "PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp),
+            "FAKE_STATE": str(tmp / "state.json"), "FAKE_LOG": str(tmp / "calls.log"),
+            "FAKE_PYTHON_REAL": sys.executable, "VEGA_V2_DEPLOY_EXPORT": "1",
+            "IMAGE_TAG": TAG, "RUNNER_TEMP": str(tmp / "runner"),
+            "CFN_ROLE": f"arn:aws:iam::{ACCOUNT}:role/vega-v2-cloudformation",
+            "WORKER_DESIRED_COUNT": "1",
+        }
+        proc = subprocess.Popen(
+            ["bash", str(ROOT / "infra/aws/deploy.sh")],
+            cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline and not marker.exists():
+                self.assertIsNone(proc.poll(), "deploy.sh exited before reaching Wave 1")
+                time.sleep(0.05)
+            self.assertTrue(marker.exists(), "Wave 1 npm never started")
+            proc.terminate()
+            out, err = proc.communicate(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertNotEqual(proc.returncode, 0)
+        # Wait past the 1.5s npm sleep so any orphaned Wave 1 subshell would proceed to package/WAF deploy.
+        time.sleep(2.0)
+        calls = [json.loads(line) for line in (tmp / "calls.log").read_text().splitlines() if line.strip()]
+        release_idx = max(
+            (i for i, c in enumerate(calls) if c["tool"] == "s3-body" and json.loads(c["body"]).get("owner") is None),
+            default=-1,
+        )
+        self.assertGreaterEqual(release_idx, 0, f"deploy state lock was never released:\n{out}\n{err}")
+        post_release_writes = [
+            c for c in calls[release_idx + 1:]
+            if c["tool"] in ("aws", "python3", "npm")
+            and not (c["tool"] == "aws" and c["argv"][:2] == ["s3api", "put-object"])
+        ]
+        self.assertEqual(post_release_writes, [], f"orphaned Wave 1 subshell ran after lock release: {post_release_writes}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -388,6 +388,8 @@ stack_status() {
 reconcile() {
   local rec_dir idx=0 pair name region pids=() names=() regions=() busy= failed=0 i rc
   rec_dir=$(mktemp -d)
+  BG_TMPDIR=$rec_dir
+  BG_PIDS=()
   # Pass 1: probe every stack in parallel and await any *_IN_PROGRESS operations concurrently.
   for pair in $STACKS; do
     name=${pair%%:*} region=${pair#*:}
@@ -408,6 +410,7 @@ reconcile() {
       done
     ) >"$rec_dir/p1-$idx.out" 2>"$rec_dir/p1-$idx.err" &
     pids+=("$!")
+    BG_PIDS+=("$!")
   done
   for i in "${!pids[@]}"; do
     rc=0; wait "${pids[$i]}" || rc=$?
@@ -415,7 +418,8 @@ reconcile() {
     [ -s "$rec_dir/p1-$((i + 1)).err" ] && cat "$rec_dir/p1-$((i + 1)).err" >&2
     [ "$rc" = 0 ] || failed=1
   done
-  if [ "$failed" != 0 ]; then rm -rf "$rec_dir"; exit 1; fi
+  BG_PIDS=()
+  if [ "$failed" != 0 ]; then rm -rf "$rec_dir"; BG_TMPDIR=; exit 1; fi
   # Pass 2: confirm in parallel that no stack remains *_IN_PROGRESS.
   pids=()
   for i in "${!names[@]}"; do
@@ -426,6 +430,7 @@ reconcile() {
       printf '%s' "$STATUS" >"$rec_dir/p2-$((i + 1)).status"
     ) >"$rec_dir/p2-$((i + 1)).out" 2>"$rec_dir/p2-$((i + 1)).err" &
     pids+=("$!")
+    BG_PIDS+=("$!")
   done
   for i in "${!pids[@]}"; do
     rc=0; wait "${pids[$i]}" || rc=$?
@@ -434,7 +439,9 @@ reconcile() {
     STATUS=$(cat "$rec_dir/p2-$((i + 1)).status")
     case "$STATUS" in REVIEW_IN_PROGRESS) ;; *_IN_PROGRESS) busy="$busy ${names[$i]} ($STATUS)" ;; esac
   done
+  BG_PIDS=()
   rm -rf "$rec_dir"
+  BG_TMPDIR=
   [ "$failed" = 0 ] || exit 1
   [ -z "$busy" ] || { echo "deploy: still in progress:$busy: nothing is changed" >&2; exit 1; }
   settle_migrate
@@ -670,12 +677,41 @@ restorable() {
   digest=$AWS_OUT
   [ "$image" = "$STATE_BEFORE_IMAGE" ] && [ "$digest" = "$STATE_BEFORE_DIGEST" ]
 }
+# Track parallel subshells (reconcile, Wave 1, Wave 2) and drain/terminate them BEFORE releasing the Deploy state lock (DEP-6).
+BG_PIDS=()
+BG_TMPDIR=
+kill_tree() {
+  local parent=$1 child
+  if command -v pgrep >/dev/null 2>&1; then
+    for child in $(pgrep -P "$parent" 2>/dev/null || true); do
+      kill_tree "$child"
+    done
+  fi
+  kill -TERM "$parent" 2>/dev/null || true
+}
+stop_bg_jobs() {
+  local pid
+  if [ ${#BG_PIDS[@]} -gt 0 ]; then
+    for pid in "${BG_PIDS[@]}"; do
+      kill_tree "$pid"
+    done
+    for pid in "${BG_PIDS[@]}"; do
+      wait "$pid" 2>/dev/null || true
+    done
+    BG_PIDS=()
+  fi
+  if [ -n "$BG_TMPDIR" ]; then
+    rm -rf "$BG_TMPDIR"
+    BG_TMPDIR=
+  fi
+}
 # On any failure: stopped services whose image and template are confirmed unchanged (restorable) are restored at once to
 # their saved counts, after the state is written again (still this run's); otherwise they stay stopped with those counts
 # and the next Deploy restores them once its own migrations succeed. Never an image started on a base it may not know.
 on_exit() {
   local code=$?
   trap - EXIT
+  stop_bg_jobs
   if [ "$code" != 0 ] && [ "$STATE" = on ]; then
     if [ "$STATE_PHASE" = stopped ] && restorable; then
       if still_ours; then
@@ -703,6 +739,7 @@ inherited() { [ "$STATE_PHASE" = stopped ] || [ -n "$STATE_MIGRATE_TOKEN" ] || [
 on_exit_partial() {
   local code=$?
   trap - EXIT
+  stop_bg_jobs
   if [ "$code" != 0 ] && [ "$STATE" = on ]; then
     if inherited; then release_state || true; else release_state --done || true; fi
   fi
@@ -1193,31 +1230,37 @@ if [ "$COMPONENTS" = all ] || [ "$COMPONENTS" = api ]; then
   edge=$(aws ssm get-parameter --name /vega/v2/edge-key --with-decryption --query Parameter.Value --output text)
   [ -n "${GITHUB_ACTIONS:-}" ] && echo "::add-mask::$edge"
   wave1_dir=$(mktemp -d)
+  BG_TMPDIR=$wave1_dir
   if [ "$COMPONENTS" = all ]; then
     # Wave 1: live stack runs in parallel with read API packaging + WAF (independent stacks; hold_state done in parent).
+    BG_PIDS=()
     (
       trap - EXIT INT TERM HUP
       deploy_live_stack
     ) >"$wave1_dir/live.out" 2>"$wave1_dir/live.err" &
     pid_live=$!
+    BG_PIDS+=("$pid_live")
     (
       trap - EXIT INT TERM HUP
       deploy_api_pkg_and_waf "$wave1_dir"
     ) >"$wave1_dir/apiwaf.out" 2>"$wave1_dir/apiwaf.err" &
     pid_apiwaf=$!
+    BG_PIDS+=("$pid_apiwaf")
     rc_live=0; wait "$pid_live" || rc_live=$?
     rc_apiwaf=0; wait "$pid_apiwaf" || rc_apiwaf=$?
+    BG_PIDS=()
     [ -s "$wave1_dir/live.out" ] && cat "$wave1_dir/live.out"
     [ -s "$wave1_dir/live.err" ] && cat "$wave1_dir/live.err" >&2
     [ -s "$wave1_dir/apiwaf.out" ] && cat "$wave1_dir/apiwaf.out"
     [ -s "$wave1_dir/apiwaf.err" ] && cat "$wave1_dir/apiwaf.err" >&2
-    if [ "$rc_live" != 0 ] || [ "$rc_apiwaf" != 0 ]; then rm -rf "$wave1_dir"; exit 1; fi
+    if [ "$rc_live" != 0 ] || [ "$rc_apiwaf" != 0 ]; then rm -rf "$wave1_dir"; BG_TMPDIR=; exit 1; fi
   else
     deploy_api_pkg_and_waf "$wave1_dir"
   fi
   key=$(cat "$wave1_dir/api_key")
   web_acl=$(cat "$wave1_dir/web_acl")
   rm -rf "$wave1_dir"
+  BG_TMPDIR=
   echo "== 8. Read API stack and distribution"
   hold_state
   url=$(aws ssm get-parameter --name /vega/v2/read-database-url --with-decryption --query Parameter.Value --output text)
@@ -1276,6 +1319,8 @@ watch_live=false; [ -n "${LIVE_PROVIDER:-}" ] && watch_live=true
 dist_id=$(output vega-v2-api DistributionId)
 # Wave 2: deploy independent post-API stacks in parallel (edge-logs + alerts + alerts-edge; hold_state done in parent).
 wave2_dir=$(mktemp -d)
+BG_TMPDIR=$wave2_dir
+BG_PIDS=()
 pid_edge_logs=
 if [ "${COMPONENTS:-}" = all ]; then
   (
@@ -1283,6 +1328,7 @@ if [ "${COMPONENTS:-}" = all ]; then
     deploy_edge_logs_stack
   ) >"$wave2_dir/edge-logs.out" 2>"$wave2_dir/edge-logs.err" &
   pid_edge_logs=$!
+  BG_PIDS+=("$pid_edge_logs")
 fi
 (
   trap - EXIT INT TERM HUP
@@ -1291,21 +1337,25 @@ stack vega-v2-alerts alerts.yaml --parameter-overrides AlertEmail="$alert_email"
   ${account_on[@]+"${account_on[@]}"} ${panna_on[@]+"${panna_on[@]}"}
 ) >"$wave2_dir/alerts.out" 2>"$wave2_dir/alerts.err" &
 pid_alerts=$!
+BG_PIDS+=("$pid_alerts")
 (
   trap - EXIT INT TERM HUP
 stack vega-v2-alerts-edge alerts-edge.yaml --region us-east-1 --parameter-overrides AlertEmail="$alert_email" AlertEmail2="$alert_email2" \
   DistributionId="$dist_id" ApiDomain="${media#https://}"
 ) >"$wave2_dir/alerts-edge.out" 2>"$wave2_dir/alerts-edge.err" &
 pid_alerts_edge=$!
+BG_PIDS+=("$pid_alerts_edge")
 rc_edge_logs=0 rc_alerts=0 rc_alerts_edge=0
 [ -n "$pid_edge_logs" ] && { wait "$pid_edge_logs" || rc_edge_logs=$?; }
 wait "$pid_alerts" || rc_alerts=$?
 wait "$pid_alerts_edge" || rc_alerts_edge=$?
+BG_PIDS=()
 for f in edge-logs alerts alerts-edge; do
   [ -s "$wave2_dir/$f.out" ] && cat "$wave2_dir/$f.out"
   [ -s "$wave2_dir/$f.err" ] && cat "$wave2_dir/$f.err" >&2
 done
 rm -rf "$wave2_dir"
+BG_TMPDIR=
 if [ "$rc_edge_logs" != 0 ] || [ "$rc_alerts" != 0 ] || [ "$rc_alerts_edge" != 0 ]; then exit 1; fi
 # --- end of alerts ---
 fi
