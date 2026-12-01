@@ -200,6 +200,11 @@ jobs:
           PITCHAPI_API_KEY: ${{ (inputs.components == 'all' || inputs.components == 'auto') && secrets.PITCHAPI_API_KEY || '' }}
           # The live provider's adapter (backend/vega/live/adapters.py); unset, the live ingestor stays off.
           LIVE_PROVIDER: ${{ vars.V2_LIVE_PROVIDER }}
+          LIVE_EXPOSURE: ${{ vars.V2_LIVE_EXPOSURE }}
+          LIVE_POLL_INTERVAL: ${{ vars.V2_LIVE_POLL_INTERVAL }}
+          LIVE_MAX_RPM: ${{ vars.V2_LIVE_MAX_RPM }}
+          LIVE_DAILY_BUDGET: ${{ vars.V2_LIVE_DAILY_BUDGET }}
+          LIVE_QUOTA_RESERVE: ${{ vars.V2_LIVE_QUOTA_RESERVE }}
           # gh's token (actions: read only), to ask whether the run holding the Deploy's state has ended.
           GH_TOKEN: ${{ github.token }}
           SMOKE_PUBLIC_SEASON: ${{ vars.V2_PUBLIC_SMOKE_SEASON }}

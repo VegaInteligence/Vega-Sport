@@ -61,6 +61,8 @@ class ApiCapacityTest(unittest.TestCase):
 
     def test_the_logins_fit_the_instance(self):
         self.assertEqual(set(migrate.CONNECTION_LIMITS), set(migrate.LOGINS))
+        # Option A (GH #348): worker(4) + backfill(1) + panna(1) + live(1) = peak 7; collect=10 leaves 3-slot headroom.
+        self.assertEqual(migrate.CONNECTION_LIMITS["collect"], 10)
         self.assertLessEqual(sum(migrate.CONNECTION_LIMITS.values()), 200)
 
     def test_a_sleeping_copy_gives_its_connection_back(self):

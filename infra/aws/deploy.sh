@@ -248,6 +248,27 @@ MIGRATE_ROUNDS=${MIGRATE_WAIT_ROUNDS:-6}
 case "$MIGRATE_ROUNDS" in [1-9]|[1-9][0-9]) ;; *) echo "MIGRATE_WAIT_ROUNDS is 1 to 99" >&2; exit 1 ;; esac
 case "${BACKFILL_DESIRED_COUNT:-}" in ""|0|1) ;; *) echo "BACKFILL_DESIRED_COUNT is 0 or 1" >&2; exit 1 ;; esac
 case "${WAF_PROBES:-}" in ""|auto|on|off) ;; *) echo "WAF_PROBES is auto, on or off" >&2; exit 1 ;; esac
+# GH348 (Astra P2-09, Fable P2-5): validate live parameters strictly as bounded whole numbers / allowed enums before any AWS call.
+case "${LIVE_PROVIDER:-}" in ""|pitchapi) ;; *) echo "LIVE_PROVIDER is empty or pitchapi" >&2; exit 1 ;; esac
+case "${LIVE_EXPOSURE:-}" in ""|off|public) ;; *) echo "LIVE_EXPOSURE is off or public" >&2; exit 1 ;; esac
+while read -r _live_num _live_min _live_max; do
+  _live_val=${!_live_num:-}
+  if [ -n "$_live_val" ]; then
+    if ! [[ "$_live_val" =~ ^(0|[1-9][0-9]{0,5})$ ]]; then
+      echo "deploy: $_live_num must be a whole integer between $_live_min and $_live_max (got '$_live_val'); nothing is changed" >&2
+      exit 1
+    fi
+    if [ "$_live_val" -lt "$_live_min" ] || [ "$_live_val" -gt "$_live_max" ]; then
+      echo "deploy: $_live_num must be between $_live_min and $_live_max (got '$_live_val'); nothing is changed" >&2
+      exit 1
+    fi
+  fi
+done <<'LIVE_BOUNDS'
+LIVE_POLL_INTERVAL 10 300
+LIVE_MAX_RPM 1 550
+LIVE_DAILY_BUDGET 0 15000
+LIVE_QUOTA_RESERVE 500 12000
+LIVE_BOUNDS
 # VI-135: what this run deploys: all (the default), api, worker, alerts or auto. A partial run refuses what it would
 # not do rather than leave it undone in silence.
 if [ "$COMPONENTS" = worker ] || [ "$COMPONENTS" = api ] || [ "$COMPONENTS" = alerts ]; then
@@ -861,8 +882,19 @@ on_exit_partial() {
 if [ "$COMPONENTS" = all ]; then trap on_exit EXIT; else trap on_exit_partial EXIT; fi
 trap 'exit 130' INT TERM HUP
 take_state
-# VI-135: auto mode resolves to none, api, worker, alerts or safely falls back to all from committed git diffs against
-# the deployed commits recorded in state.json (infra/aws/deploy_components.py).
+live_param() {
+  if call cloudformation describe-stacks --stack-name vega-v2-live --query "Stacks[0].Parameters[?ParameterKey=='$1'].ParameterValue" --output text; then
+    [ "$AWS_OUT" = None ] && AWS_OUT=
+    printf '%s' "$AWS_OUT"
+  elif [ "$AWS_CODE" = ValidationError ] && [[ $AWS_ERROR == *"does not exist"* ]]; then
+    printf ''
+  else
+    echo "deploy: the stack vega-v2-live could not be read ($AWS_CODE): nothing is changed" >&2
+    exit 1
+  fi
+}
+# VI-135: auto mode resolves to none, api, worker, alerts or safely falls back to all from committed git diffs and
+# bidirectional live-config digest stored in state.json (zero extra CloudFormation describe-stacks calls).
 if [ "$COMPONENTS" = auto ]; then
   auto_flags=()
   inherited && auto_flags=(--inherited)
@@ -870,8 +902,12 @@ if [ "$COMPONENTS" = auto ]; then
     --git-dir "${VEGA_V2_DEPLOY_GIT_DIR:-}" --target "$TAG" \
     --deployed-all "$STATE_DEPLOYED_ALL" --deployed-api "$STATE_DEPLOYED_API" \
     --deployed-worker "$STATE_DEPLOYED_WORKER" --deployed-alerts "$STATE_DEPLOYED_ALERTS" \
+    --deployed-live-sha "$STATE_DEPLOYED_LIVE_SHA" \
     --waf-mode "${WAF_MODE:-}" --waf-probes "${WAF_PROBES:-}" --worker-count "$COUNT" \
     --backfill-count "${BACKFILL_DESIRED_COUNT:-}" --import-archives "${IMPORT_ARCHIVES:-false}" \
+    --live-provider "${LIVE_PROVIDER:-}" --live-exposure "${LIVE_EXPOSURE:-}" \
+    --live-poll-interval "${LIVE_POLL_INTERVAL:-}" --live-max-rpm "${LIVE_MAX_RPM:-}" \
+    --live-daily-budget "${LIVE_DAILY_BUDGET:-}" --live-quota-reserve "${LIVE_QUOTA_RESERVE:-}" \
     --deploy-grants "$DEPLOY_GRANTS" ${auto_flags[@]+"${auto_flags[@]}"})
   eval "$auto_out"
   if [ "$AUTO_COMPONENT" = none ]; then
@@ -898,6 +934,27 @@ if [ "$COMPONENTS" != all ] && inherited; then
   { [ "$STATE_CHANGED" = true ] || [ "$STATE_UNSAFE" = true ]; } && left+=" a candidate that may be on the worker stack (changed $STATE_CHANGED, unsafe $STATE_UNSAFE);"
   echo "deploy: $COMPONENTS only: the Deploy state holds what a full Deploy left:$left a $COMPONENTS-only run neither restores nor resets it: run the Deploy with components all; nothing is changed" >&2
   exit 1
+fi
+# GH348 (Claude P2-5): refuse explicit partial deploys when live configuration env vars are provided
+# (including GitHub Actions clearing V2_LIVE_PROVIDER='') and differ from deployed.live_sha.
+# Workstation partial runs that leave all LIVE_* unset preserve deployed stack flags (VI-135-j).
+if [ "$COMPONENTS" != all ]; then
+  if [ -n "${LIVE_PROVIDER+x}" ] || [ -n "${LIVE_EXPOSURE+x}" ] || [ -n "${LIVE_POLL_INTERVAL+x}" ] || [ -n "${LIVE_MAX_RPM+x}" ] || [ -n "${LIVE_DAILY_BUDGET+x}" ] || [ -n "${LIVE_QUOTA_RESERVE+x}" ]; then
+    cand_live_sha=$(python3 infra/aws/deploy_components.py live-digest \
+      --live-provider "${LIVE_PROVIDER:-}" --live-exposure "${LIVE_EXPOSURE:-}" \
+      --live-poll-interval "${LIVE_POLL_INTERVAL:-}" --live-max-rpm "${LIVE_MAX_RPM:-}" \
+      --live-daily-budget "${LIVE_DAILY_BUDGET:-}" --live-quota-reserve "${LIVE_QUOTA_RESERVE:-}")
+    if [ "$STATE_DEPLOYED_LIVE_SHA" = dirty ]; then
+      echo "deploy: $COMPONENTS only: a previous live configuration deploy did not finish: run the Deploy with components all; nothing is changed" >&2
+      exit 1
+    elif [ -n "$STATE_DEPLOYED_LIVE_SHA" ] && [ "$cand_live_sha" != "$STATE_DEPLOYED_LIVE_SHA" ]; then
+      echo "deploy: $COMPONENTS only: live configuration differs from deployed.live_sha: run the Deploy with components all; nothing is changed" >&2
+      exit 1
+    elif [ -z "$STATE_DEPLOYED_LIVE_SHA" ] && { [ -n "${LIVE_PROVIDER:-}" ] || [ "${LIVE_EXPOSURE:-off}" != off ] || [ -n "${LIVE_POLL_INTERVAL:-}" ] || [ -n "${LIVE_MAX_RPM:-}" ] || [ -n "${LIVE_DAILY_BUDGET:-}" ] || [ -n "${LIVE_QUOTA_RESERVE:-}" ]; }; then
+      echo "deploy: $COMPONENTS only: live configuration parameters require a full Deploy (components all); nothing is changed" >&2
+      exit 1
+    fi
+  fi
 fi
 worker_param() {
   call cloudformation describe-stacks --stack-name vega-v2-worker --query "Stacks[0].Parameters[?ParameterKey=='$1'].ParameterValue" --output text ||
@@ -1109,8 +1166,11 @@ elif [ "$COMPONENTS" = alerts ]; then
     exit 1
   fi
   if [ -z "${LIVE_PROVIDER:-}" ]; then
-    if call cloudformation describe-stacks --stack-name vega-v2-alerts --query "Stacks[0].Parameters[?ParameterKey=='WatchLive'].ParameterValue" --output text && [ "$AWS_OUT" = true ]; then
-      LIVE_PROVIDER=deployed
+    if call cloudformation describe-stacks --stack-name vega-v2-alerts --query "Stacks[0].Parameters[?ParameterKey=='WatchLive'].ParameterValue" --output text; then
+      [ "$AWS_OUT" = true ] && LIVE_PROVIDER=deployed
+    elif ! { [ "$AWS_CODE" = ValidationError ] && [[ $AWS_ERROR == *"does not exist"* ]]; }; then
+      echo "deploy: alerts only: the stack vega-v2-alerts could not be read ($AWS_CODE): nothing is changed" >&2
+      exit 1
     fi
   fi
 fi
@@ -1149,7 +1209,7 @@ echo "== 1. Database vega-football-db-postgres (about 10 minutes the first time)
 PRIOR_SQL_SHA=$STATE_DEPLOYED_SQL_SHA
 PRIOR_LOGINS_SHA=$STATE_DEPLOYED_LOGINS_SHA
 PRIOR_DEPLOYED_ALL=$STATE_DEPLOYED_ALL
-set_state deployed.all=dirty deployed.sql_sha=dirty deployed.logins_sha=dirty
+set_state deployed.all=dirty deployed.sql_sha=dirty deployed.logins_sha=dirty deployed.live_sha=dirty
 # Account=true once the account is on (its store's security group); unset, the stack keeps its value.
 database=(); [ "$ACCOUNT" = on ] && database=(--parameter-overrides Account=true)
 stack vega-v2-database database.yaml ${database[@]+"${database[@]}"}
@@ -1269,30 +1329,292 @@ elif [ "$FRESH" = false ] && [ "$STATE_PHASE" = stopped ]; then
 elif [ "$FRESH" = false ]; then
   echo "the worker stack's template is not the candidate's (or not known): the worker and the backfill stop before its migrations"
 fi
-# W11 / #167: quiesce any standalone on-demand vega-v2-daily task before offline migrations run.
-# WorkerService is already at DesiredCount=0 so no new daily task can start; waits via DeployRole's
-# existing ecs:ListTasks + ecs:DescribeTasks grants (no ecs:StopTask).
-quiesce_daily_tasks() {
-  local pass arn found
-  for pass in 1 2 3; do
-    if ! call ecs list-tasks --cluster vega-v2 --family vega-v2-daily --desired-status RUNNING --query taskArns --output text; then
-      echo "deploy: the daily tasks could not be listed ($AWS_CODE): offline migrations aborted while daily work may still run" >&2
-      exit 1
+# Unified fail-closed ECS family drain (Astra P1-06, Claude R4 P1-2, W11/#167, GH348):
+# - Retains ARNs ever seen in RUNNING (`running_arns`) until explicitly verified lastStatus==STOPPED
+#   (MISSING on any running_arn ALWAYS fails closed!).
+# - Tracks ARNs seen ONLY in desiredStatus=STOPPED (`stopped_only_arns`), describes them in the SAME
+#   iteration even while other tasks run, drops each ARN once verified lastStatus==STOPPED, and treats
+#   MISSING as resolved ONLY for already-verified or aged-out stopped_only ARNs no longer returned by
+#   list-tasks STOPPED (while STILL failing closed on STOPPING or continuously-listed MISSING tasks!).
+# Uses only DeployRole's existing ecs:ListTasks + ecs:DescribeTasks grants (never ecs:StopTask).
+wait_ecs_family_stopped() {
+  local family=$1 wait_s=$2 poll_s=$3 label=$4 hold_flag=${5:-nohold}
+  local deadline now_s arn still_active active_list unresolved has_running
+  local running_arns=() stopped_only_arns=() verified_stopped_arns=() cur_stopped_arns=()
+  local to_describe=() aged_out_flags=() batch=() idx res_file active_file next_arr=() r_arn
+  deadline=$(( $(date +%s) + wait_s ))
+  while true; do
+    if ! call ecs list-tasks --cluster vega-v2 --family "$family" --desired-status RUNNING --query taskArns --output text; then
+      echo "deploy: the ${label}s could not be listed ($AWS_CODE): offline migrations aborted while ${label} work may still run" >&2
+      return 1
     fi
-    found=false
+    has_running=false
+    still_active=false
+    active_list=
     for arn in $AWS_OUT; do
-      [ "$arn" = None ] && continue
-      found=true
-      if [ "$pass" = 3 ]; then
-        echo "deploy: daily task $arn still active after waiting: offline migrations aborted" >&2
-        exit 1
-      fi
-      echo "deploy: a daily task runs ($arn): waiting for it to stop before offline migrations"
-      hold_state
-      wait_task "$arn" "$(date +%s)" || { echo "deploy: daily task $arn still runs after $MIGRATE_ROUNDS rounds of the waiter: offline migrations aborted" >&2; exit 1; }
+      [ -z "$arn" ] || [ "$arn" = None ] && continue
+      has_running=true
+      still_active=true
+      active_list+="${active_list:+ }$arn"
+      case " ${running_arns[*]+${running_arns[*]}} " in *" $arn "*) ;; *) running_arns+=("$arn") ;; esac
+      # If an ARN ever appears in RUNNING, remove it from stopped_only_arns & verified_stopped_arns.
+      next_arr=()
+      for r_arn in ${stopped_only_arns[@]+"${stopped_only_arns[@]}"}; do [ "$r_arn" != "$arn" ] && next_arr+=("$r_arn"); done
+      stopped_only_arns=(${next_arr[@]+"${next_arr[@]}"})
+      next_arr=()
+      for r_arn in ${verified_stopped_arns[@]+"${verified_stopped_arns[@]}"}; do [ "$r_arn" != "$arn" ] && next_arr+=("$r_arn"); done
+      verified_stopped_arns=(${next_arr[@]+"${next_arr[@]}"})
     done
-    [ "$found" = false ] && return 0
+    if ! call ecs list-tasks --cluster vega-v2 --family "$family" --desired-status STOPPED --query taskArns --output text; then
+      echo "deploy: the ${label}s could not be listed ($AWS_CODE): offline migrations aborted while ${label} work may still run" >&2
+      return 1
+    fi
+    cur_stopped_arns=()
+    for arn in $AWS_OUT; do
+      [ -z "$arn" ] || [ "$arn" = None ] && continue
+      cur_stopped_arns+=("$arn")
+      case " ${running_arns[*]+${running_arns[*]}} ${verified_stopped_arns[*]+${verified_stopped_arns[*]}} ${stopped_only_arns[*]+${stopped_only_arns[*]}} " in
+        *" $arn "*) ;;
+        *) stopped_only_arns+=("$arn") ;;
+      esac
+    done
+    # Build describe batch: ALWAYS inspect stopped_only_arns in the same iteration even while other tasks run!
+    # Inspect running_arns once has_running=false (all running tasks have moved out of desiredStatus=RUNNING).
+    to_describe=()
+    aged_out_flags=()
+    for arn in ${stopped_only_arns[@]+"${stopped_only_arns[@]}"}; do
+      to_describe+=("$arn")
+      case " ${cur_stopped_arns[*]+${cur_stopped_arns[*]}} " in
+        *" $arn "*) ;;
+        *) aged_out_flags+=(--aged-out "$arn") ;;
+      esac
+    done
+    if [ "$has_running" = false ]; then
+      for arn in ${running_arns[@]+"${running_arns[@]}"}; do
+        to_describe+=("$arn")
+      done
+    fi
+    for arn in ${verified_stopped_arns[@]+"${verified_stopped_arns[@]}"}; do
+      aged_out_flags+=(--aged-out "$arn")
+    done
+    if [ ${#to_describe[@]} -gt 0 ]; then
+      res_file=$(mktemp)
+      active_file=$(mktemp)
+      idx=0
+      while [ "$idx" -lt "${#to_describe[@]}" ]; do
+        batch=("${to_describe[@]:idx:100}")
+        idx=$((idx + 100))
+        if ! call ecs describe-tasks --cluster vega-v2 --tasks "${batch[@]}" --output json; then
+          rm -f "$res_file" "$active_file"
+          echo "deploy: could not verify ${label} status (aws ecs describe-tasks failed: $AWS_CODE)" >&2
+          return 1
+        fi
+        if [ -f infra/aws/deploy_components.py ]; then
+          if ! unresolved=$(python3 infra/aws/deploy_components.py check-ecs-stopped --resolved-file "$res_file" --active-file "$active_file" ${aged_out_flags[@]+"${aged_out_flags[@]}"} "${batch[@]}" <<<"$AWS_OUT"); then
+            still_active=true
+            active_list+="${active_list:+ }$unresolved"
+          fi
+        else
+          if ! unresolved=$(python3 -c '
+import json, sys
+
+args = sys.argv[1:]
+aged_out = set()
+resolved_file = ""
+active_file = ""
+expected = []
+i = 0
+while i < len(args):
+    if args[i] == "--aged-out" and i + 1 < len(args):
+        aged_out.add(args[i + 1]); i += 2
+    elif args[i] == "--resolved-file" and i + 1 < len(args):
+        resolved_file = args[i + 1]; i += 2
+    elif args[i] == "--active-file" and i + 1 < len(args):
+        active_file = args[i + 1]; i += 2
+    else:
+        expected.append(args[i]); i += 1
+try:
+    doc = json.loads(sys.stdin.read())
+except Exception as err:
+    print(f"INVALID_JSON({err})")
+    sys.exit(2)
+if not isinstance(doc, dict):
+    print("INVALID_PAYLOAD")
+    sys.exit(2)
+by_arn = {}
+for t in doc.get("tasks") or []:
+    if isinstance(t, dict) and t.get("taskArn"):
+        by_arn[t["taskArn"]] = t.get("lastStatus")
+fail_by_arn = {}
+extra_failures = []
+for f in doc.get("failures") or []:
+    if isinstance(f, dict):
+        f_arn = f.get("arn")
+        f_reason = f.get("reason") or "FAILURE"
+        if f_arn:
+            fail_by_arn[f_arn] = f_reason
+        else:
+            extra_failures.append(f"FAILURE:{f_reason}")
+bad = list(extra_failures)
+resolved = []
+active_seen = []
+for arn in expected:
+    if arn in by_arn and by_arn[arn] == "STOPPED":
+        resolved.append(arn)
+    elif arn in fail_by_arn:
+        if fail_by_arn[arn] == "MISSING" and arn in aged_out:
+            resolved.append(arn)
+        else:
+            bad.append(f"{arn}(FAILURE:{fail_by_arn[arn]})")
+    elif arn not in by_arn:
+        bad.append(f"{arn}(UNREPORTED)")
+    else:
+        active_seen.append(arn)
+        bad.append(f"{arn}({by_arn[arn]})")
+for f_arn, f_reason in fail_by_arn.items():
+    if f_arn not in expected:
+        if not (f_reason == "MISSING" and f_arn in aged_out):
+            bad.append(f"{f_arn}(FAILURE:{f_reason})")
+if resolved_file and resolved:
+    with open(resolved_file, "a", encoding="utf-8") as rf:
+        for arn in resolved:
+            rf.write(arn + "\n")
+if active_file and active_seen:
+    with open(active_file, "a", encoding="utf-8") as af:
+        for arn in active_seen:
+            af.write(arn + "\n")
+if bad:
+    print(" ".join(bad))
+    sys.exit(1)
+' --resolved-file "$res_file" --active-file "$active_file" ${aged_out_flags[@]+"${aged_out_flags[@]}"} "${batch[@]}" <<<"$AWS_OUT"); then
+            still_active=true
+            active_list+="${active_list:+ }$unresolved"
+          fi
+        fi
+      done
+      # R5 P2-3: promote any ARN observed with non-STOPPED lastStatus (e.g. STOPPING/DEPROVISIONING) into running_arns
+      # so it can NEVER be masked by --aged-out if it subsequently turns MISSING!
+      if [ -s "$active_file" ]; then
+        while IFS= read -r arn; do
+          [ -z "$arn" ] && continue
+          case " ${running_arns[*]+${running_arns[*]}} " in *" $arn "*) ;; *) running_arns+=("$arn") ;; esac
+          next_arr=()
+          for r_arn in ${stopped_only_arns[@]+"${stopped_only_arns[@]}"}; do [ "$r_arn" != "$arn" ] && next_arr+=("$r_arn"); done
+          stopped_only_arns=(${next_arr[@]+"${next_arr[@]}"})
+          next_arr=()
+          for r_arn in ${verified_stopped_arns[@]+"${verified_stopped_arns[@]}"}; do [ "$r_arn" != "$arn" ] && next_arr+=("$r_arn"); done
+          verified_stopped_arns=(${next_arr[@]+"${next_arr[@]}"})
+        done <"$active_file"
+      fi
+      # Immediately promote every verified STOPPED / aged-out stopped_only ARN so it is NEVER re-described again!
+      if [ -s "$res_file" ]; then
+        while IFS= read -r arn; do
+          [ -z "$arn" ] && continue
+          case " ${verified_stopped_arns[*]+${verified_stopped_arns[*]}} " in *" $arn "*) ;; *) verified_stopped_arns+=("$arn") ;; esac
+          next_arr=()
+          for r_arn in ${running_arns[@]+"${running_arns[@]}"}; do [ "$r_arn" != "$arn" ] && next_arr+=("$r_arn"); done
+          running_arns=(${next_arr[@]+"${next_arr[@]}"})
+          next_arr=()
+          for r_arn in ${stopped_only_arns[@]+"${stopped_only_arns[@]}"}; do [ "$r_arn" != "$arn" ] && next_arr+=("$r_arn"); done
+          stopped_only_arns=(${next_arr[@]+"${next_arr[@]}"})
+        done <"$res_file"
+      fi
+      rm -f "$res_file" "$active_file"
+    fi
+    if [ "$has_running" = false ] && [ "$still_active" = false ] && [ ${#running_arns[@]} -eq 0 ] && [ ${#stopped_only_arns[@]} -eq 0 ]; then
+      # If we verified any tasks, re-confirm no new RUNNING or unseen STOPPED task appeared while describing.
+      if [ ${#verified_stopped_arns[@]} -gt 0 ]; then
+        if ! call ecs list-tasks --cluster vega-v2 --family "$family" --desired-status RUNNING --query taskArns --output text; then
+          echo "deploy: the ${label}s could not be re-listed ($AWS_CODE): offline migrations aborted" >&2
+          return 1
+        fi
+        for arn in $AWS_OUT; do
+          [ -z "$arn" ] || [ "$arn" = None ] && continue
+          still_active=true
+          active_list+="${active_list:+ }$arn"
+          case " ${running_arns[*]+${running_arns[*]}} " in *" $arn "*) ;; *) running_arns+=("$arn") ;; esac
+        done
+        if [ "$still_active" = false ]; then
+          if ! call ecs list-tasks --cluster vega-v2 --family "$family" --desired-status STOPPED --query taskArns --output text; then
+            echo "deploy: the ${label}s could not be re-listed ($AWS_CODE): offline migrations aborted" >&2
+            return 1
+          fi
+          for arn in $AWS_OUT; do
+            [ -z "$arn" ] || [ "$arn" = None ] && continue
+            case " ${verified_stopped_arns[*]+${verified_stopped_arns[*]}} " in
+              *" $arn "*) ;;
+              *)
+                stopped_only_arns+=("$arn")
+                still_active=true
+                active_list+="${active_list:+ }$arn(NEW)"
+                ;;
+            esac
+          done
+        fi
+      fi
+      if [ "$still_active" = false ]; then
+        return 0
+      fi
+    fi
+    now_s=$(date +%s)
+    if [ "$now_s" -ge "$deadline" ]; then
+      echo "deploy: ${label}(s) still active or unverified after ${wait_s}s: $active_list" >&2
+      return 1
+    fi
+    if [ "$hold_flag" = hold ] && declare -F hold_state >/dev/null 2>&1; then
+      echo "deploy: waiting for ${label}(s) to stop before offline migrations: $active_list"
+      hold_state
+    fi
+    if [ "$poll_s" -gt 0 ]; then
+      sleep "$poll_s"
+    fi
   done
+}
+quiesce_daily_tasks() {
+  local wait_s poll_s
+  wait_s=${DAILY_STOP_WAIT_SECONDS:-$(( ${MIGRATE_ROUNDS:-6} * 600 ))}
+  poll_s=${DAILY_STOP_POLL_SECONDS:-5}
+  wait_ecs_family_stopped vega-v2-daily "$wait_s" "$poll_s" "daily task" hold || exit 1
+}
+disable_live_stack() {
+  local live_keys cur_provider params=() key
+  if ! call cloudformation describe-stacks --stack-name vega-v2-live --query 'Stacks[0].Parameters[].ParameterKey' --output text; then
+    if [ "$AWS_CODE" = ValidationError ] && [[ $AWS_ERROR == *"does not exist"* ]]; then
+      return 0
+    fi
+    echo "deploy: the stack vega-v2-live could not be read ($AWS_CODE): $AWS_ERROR" >&2
+    return 1
+  fi
+  live_keys=$AWS_OUT
+  [ -z "$live_keys" ] || [ "$live_keys" = None ] && return 0
+  cur_provider=$(live_param LiveProvider)
+  if [ -z "$cur_provider" ]; then
+    return 0
+  fi
+  echo "deploy: disabling vega-v2-live schedule before blocking migrations (was LiveProvider=$cur_provider)"
+  for key in $live_keys; do
+    if [ "$key" = LiveProvider ]; then
+      params+=("ParameterKey=LiveProvider,ParameterValue=")
+    elif [ "$key" = LiveExposure ]; then
+      params+=("ParameterKey=LiveExposure,ParameterValue=off")
+    else
+      params+=("ParameterKey=$key,UsePreviousValue=true")
+    fi
+  done
+  if call cloudformation update-stack ${role[@]+"${role[@]}"} --stack-name vega-v2-live --use-previous-template --capabilities CAPABILITY_IAM --parameters "${params[@]}"; then
+    aws cloudformation wait stack-update-complete --stack-name vega-v2-live
+  elif [ "$AWS_CODE" = ValidationError ] && [[ $AWS_ERROR == *"No updates are to be performed"* ]]; then
+    return 0
+  else
+    echo "deploy: the live stack could not be disabled ($AWS_CODE): $AWS_ERROR" >&2
+    return 1
+  fi
+}
+wait_live_ingestor_stopped() {
+  local wait_s poll_s
+  wait_s=${LIVE_STOP_WAIT_SECONDS:-120}
+  poll_s=${LIVE_STOP_POLL_SECONDS:-3}
+  wait_ecs_family_stopped vega-v2-live "$wait_s" "$poll_s" "live ingestor" nohold
 }
 if [ "$STOP" = true ]; then
   if [ "$FRESH" = false ] && [ "$STATE_PHASE" != stopped ]; then
@@ -1306,6 +1628,10 @@ if [ "$STOP" = true ]; then
   stack vega-v2-worker worker.yaml --capabilities CAPABILITY_IAM \
     --parameter-overrides ImageTag="$IMAGE" TaskImageTag="$IMAGE" DesiredCount=0 BackfillDesiredCount=0 "${worker[@]}"
   quiesce_daily_tasks
+  if [ "$FRESH" = false ]; then
+    disable_live_stack
+    wait_live_ingestor_stopped
+  fi
   set_state unsafe=true
   migrate_task
   [ "$MIGRATE_CODE" = 0 ] || { echo "deploy: the migrations failed (exit $MIGRATE_CODE)" >&2; exit 1; }
@@ -1319,7 +1645,7 @@ set_state phase=running before= changed=false unsafe=false
 fi
 deploy_live_stack() {
   local live_zip live_key now_epoch live_expires expires live_image existing_live_image
-  echo "== 6. Live: store, broadcast, full-state read, ingestor schedule (provider '${LIVE_PROVIDER:-}', $([ -n "${LIVE_PROVIDER:-}" ] && echo on || echo off))"
+  echo "== 6. Live: store, broadcast, full-state read, ingestor schedule (provider '${LIVE_PROVIDER:-}', exposure '${LIVE_EXPOSURE:-off}', $([ -n "${LIVE_PROVIDER:-}" ] && echo on || echo off))"
   if live_zip=$(prebuilt_package live); then
     echo "live package $(basename "$live_zip"): reused from CI artifact"
   else
@@ -1346,7 +1672,13 @@ deploy_live_stack() {
     fi
   fi
   stack vega-v2-live live.yaml --capabilities CAPABILITY_IAM \
-    --parameter-overrides ImageTag="$live_image" ReleaseKey="$live_key" ApiKeyExpires="$expires" LiveProvider="${LIVE_PROVIDER:-}"
+    --parameter-overrides ImageTag="$live_image" ReleaseKey="$live_key" ApiKeyExpires="$expires" \
+    LiveProvider="${LIVE_PROVIDER:-}" LiveExposure="${LIVE_EXPOSURE:-off}" \
+    LivePollInterval="${LIVE_POLL_INTERVAL:-15}" LiveMaxRpm="${LIVE_MAX_RPM:-50}" \
+    LiveDailyBudget="${LIVE_DAILY_BUDGET:-4000}" LiveQuotaReserve="${LIVE_QUOTA_RESERVE:-3000}"
+  if [ -z "${LIVE_PROVIDER:-}" ]; then
+    wait_live_ingestor_stopped
+  fi
 }
 deploy_api_pkg_and_waf() {
   local out_dir=$1 zip local_key waf_mode waf_probes local_acl
@@ -1610,6 +1942,10 @@ if [ "$COMPONENTS" = api ]; then
   release_state --done deployed.api="$TAG"
 else
   sql_sha=$(python3 infra/aws/deploy_components.py sql-digest)
-  release_state --done deployed.all="$TAG" deployed.api="$TAG" deployed.worker="$TAG" deployed.alerts="$TAG" deployed.sql_sha="$sql_sha" deployed.logins_sha="$LOGINS_SHA"
+  live_sha=$(python3 infra/aws/deploy_components.py live-digest \
+    --live-provider "${LIVE_PROVIDER:-}" --live-exposure "${LIVE_EXPOSURE:-}" \
+    --live-poll-interval "${LIVE_POLL_INTERVAL:-}" --live-max-rpm "${LIVE_MAX_RPM:-}" \
+    --live-daily-budget "${LIVE_DAILY_BUDGET:-}" --live-quota-reserve "${LIVE_QUOTA_RESERVE:-}")
+  release_state --done deployed.all="$TAG" deployed.api="$TAG" deployed.worker="$TAG" deployed.alerts="$TAG" deployed.sql_sha="$sql_sha" deployed.logins_sha="$LOGINS_SHA" deployed.live_sha="$live_sha"
 fi
 echo "done"

@@ -29,7 +29,7 @@ from .jobs import LeaseLost, ack, claim, fail, release
 from .normalize import NormalizedFamily, NormalizationError, normalize_family
 from .pilot import DETAILS, safe_code
 from .pitchapi import DbPacer, PitchClient, PitchError
-from .store import CONNECTION, Store, StoreError, connect_local, migrate
+from .store import CONNECTION, Store, StoreError, connect, connect_local, migrate
 
 DEFAULT_LANES = ("score", "details", "reference")
 LANE_ORDER = ("score", "details", "reference", "backfill")
@@ -58,6 +58,12 @@ RECONNECT_FOR = 1800
 
 def _now():
     return datetime.now(timezone.utc)
+
+
+def _seconds_until_utc_midnight(now):
+    utc_now = now.astimezone(timezone.utc)
+    next_midnight = datetime(utc_now.year, utc_now.month, utc_now.day, tzinfo=timezone.utc) + timedelta(days=1)
+    return max(60.0, (next_midnight - utc_now).total_seconds())
 
 
 # A season whose matches changed after its last daily models waits this long before the
@@ -370,6 +376,7 @@ class Worker:
         self._probable = None  # when our probable elevens were last computed (probable.refresh, §61)
         self._retry_at = {}  # step of the daily pass that failed -> when it is tried again
         self._persisted_retry_at = {}  # persisted step name -> retry_at loaded from ops.daily_steps (#164)
+        self._provider_paused_until = None  # process-wide pause after DAILY_QUOTA_EXCEEDED / SUBSCRIPTION_SUSPENDED
         self._deferred_rollups = deferred_rollups if deferred_rollups is not None else {}  # competition_season_id -> (first_seen, last_seen) monotonic timestamps (PERF-WRK-4)
         # SideProcess when the daily pass and the image copies run in a process of their own.
         self.side_process = None
@@ -511,8 +518,13 @@ class Worker:
     # Loop ----------------------------------------------------------------
 
     def claim_next(self):
+        now = self.clock()
+        if self._provider_paused_until is not None:
+            if now < self._provider_paused_until:
+                return None
+            self._provider_paused_until = None
         for lane in self.lanes:
-            job = claim(self.conn, lane, now=self.clock(), lease_seconds=LEASE_SECONDS)
+            job = claim(self.conn, lane, now=now, lease_seconds=LEASE_SECONDS)
             if job:
                 return job
         return None
@@ -536,6 +548,7 @@ class Worker:
             "summary": self.summary,
         }.get(family, self.details)
         reason = None
+        retry_after = None
         try:
             handler(job)
             code = "ok"
@@ -545,6 +558,7 @@ class Worker:
             code = safe_code(error)
             # Why the provider refused (pitchapi._access_reason: a category, never its text).
             reason = getattr(error, "access_reason", None)
+            retry_after = getattr(error, "retry_after", None)
         except Exception as error:  # a bug must not crash-loop on the same job
             code = "WORKER_" + type(error).__name__.upper()[:50]
         self.results[(family, code)] += 1
@@ -562,6 +576,51 @@ class Worker:
                 jobs_done=0,
             )
             return False
+        if code in ("DAILY_QUOTA_EXCEEDED", "SUBSCRIPTION_SUSPENDED"):
+            now = self.clock()
+            if code == "DAILY_QUOTA_EXCEEDED":
+                raw_delay = retry_after if (retry_after is not None and retry_after > 0) else _seconds_until_utc_midnight(now)
+                delay = min(86400.0, max(60.0, float(raw_delay)))
+                outcome_label = "deferred"
+            else:
+                delay = 900.0
+                outcome_label = "billing_error"
+            pause_until = now + timedelta(seconds=delay)
+            if self._provider_paused_until is None or pause_until > self._provider_paused_until:
+                self._provider_paused_until = pause_until
+            try:
+                released = release(
+                    self.conn,
+                    job["id"],
+                    job["lease_token"],
+                    now=now,
+                    run_after=pause_until,
+                    code=code,
+                )
+            except psycopg.Error:
+                released = None
+            if released is True:
+                reported_outcome = outcome_label
+                release_status = "ok"
+            elif released is False:
+                reported_outcome = "release_lease_lost"
+                release_status = "lease_lost"
+            else:
+                reported_outcome = "release_failed"
+                release_status = "failed"
+            print(
+                f"family={family} job={job['id']} provider_paused=true outcome={reported_outcome} release={release_status} error={code} retry_after={int(round(delay))}",
+                flush=True,
+            )
+            emit_metric(
+                f"job_{family}",
+                (time.monotonic() - started) * 1000,
+                outcome=reported_outcome,
+                lane=job.get("lane"),
+                lag_seconds=lag_seconds,
+                jobs_done=0,
+            )
+            return True
         if code not in ("ok", "LEASE_LOST"):
             self.failed(job, code)
             print(f"family={family} job={job['id']} error={code}" + (f" reason={reason}" if reason else ""), flush=True)
@@ -1324,23 +1383,6 @@ class Worker:
         )
         self.hydrate(batch)
         self.store.save_family(mid, family, batch, lease=(job["id"], job["lease_token"]), provider_key=key)
-
-
-def connect(dsn):
-    """Local DSN for development; a remote one only for a vega_v2 database over TLS."""
-    from urllib.parse import parse_qs, urlparse
-
-    parsed = urlparse(dsn)
-    if parsed.hostname in ("127.0.0.1", "localhost", "::1"):
-        return connect_local(dsn)
-    mode = parse_qs(parsed.query).get("sslmode", [""])[0]
-    if (
-        parsed.scheme not in ("postgres", "postgresql")
-        or not parsed.path.startswith("/vega_v2")
-        or mode not in ("require", "verify-ca", "verify-full")
-    ):
-        raise StoreError("TLS_VEGA_V2_DATABASE_REQUIRED")
-    return psycopg.connect(dsn, autocommit=True, **CONNECTION)
 
 
 class SideProcess:

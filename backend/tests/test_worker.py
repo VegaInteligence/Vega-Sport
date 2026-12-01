@@ -1238,6 +1238,115 @@ class WorkerTest(unittest.TestCase):
             self.worker.client.fetch("/matches/m_aaaaaa/lineups")
         self.assertEqual((refused.exception.code, refused.exception.status), ("PLAN_UPGRADE_REQUIRED", 403))
 
+    def test_PL19_daily_quota_and_subscription_suspended_defer_without_burning_attempts_or_watches(self):
+        start = self.now
+        kick = start - timedelta(hours=2)
+        self.calendar(match("m_quot01", kick, "in_play"))
+        self.at(start)
+        self.drain()
+        mid = self.mid("m_quot01")
+        self.db.execute("DELETE FROM ops.fetch_jobs")
+        enqueue(self.db, "score", "summary", entity_type="match", entity_id=mid, run_after=start)
+        watch_before = self.watch("m_quot01")[0]
+
+        # 1. 429 DAILY_QUOTA_EXCEEDED defers summary job to now + Retry-After without burning attempts or stopping watch.
+        def quota_exceeded(request, timeout):
+            return (
+                429,
+                {"Retry-After": "7200", "X-Quota-Limit": "15000", "X-Quota-Remaining": "0", "X-Quota-Reset": "7200"},
+                json.dumps({"error": {"code": "DAILY_QUOTA_EXCEEDED", "message": "daily quota exceeded"}}).encode(),
+            )
+
+        self.worker.client._transport = quota_exceeded
+        self.worker.lanes = ("score",)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(self.worker.step())
+        row = self.db.execute(
+            "SELECT state::text, attempts, run_after, last_error_code FROM ops.fetch_jobs WHERE family='summary' AND entity_id=%s",
+            (mid,),
+        ).fetchone()
+        self.assertEqual((row[0], row[1], row[3]), ("pending", 0, "DAILY_QUOTA_EXCEEDED"))
+        self.assertEqual(row[2], start + timedelta(seconds=7200))
+        self.assertEqual(self.watch("m_quot01")[0], watch_before)
+        self.assertIn("DAILY_QUOTA_EXCEEDED", out.getvalue())
+        self.assertEqual(out.getvalue().count("provider_paused=true"), 1, "emit exactly one provider_paused=true line per pause")
+        self.assertIn("release=ok", out.getvalue())
+
+        # 1b. planner.observe() MUST NOT shorten a provider-deferred run_after (P1-18).
+        planner.observe(self.db, mid, kickoff_at=kick, status="finished", now=start + timedelta(minutes=1))
+        row_after_obs = self.db.execute(
+            "SELECT run_after FROM ops.fetch_jobs WHERE family='summary' AND entity_id=%s", (mid,)
+        ).fetchone()
+        self.assertEqual(row_after_obs[0], start + timedelta(seconds=7200))
+
+        # 1c. Process-wide provider pause blocks claiming another due job until pause_until (Fable P2-5).
+        enqueue(self.db, "score", "calendar", target_date=start.date() + timedelta(days=5), run_after=start + timedelta(minutes=5))
+        self.now = start + timedelta(minutes=10)
+        self.assertIsNone(self.worker.claim_next(), "process-wide pause must block doomed claims until provider reset")
+        self.assertFalse(self.worker.step())
+        self.db.execute("DELETE FROM ops.fetch_jobs WHERE family='calendar'")
+
+        # 2. 403 SUBSCRIPTION_SUSPENDED defers by 15m without burning attempts or stopping watch, emitting billing log.
+        def suspended(request, timeout):
+            return 403, {}, json.dumps({"error": {"code": "SUBSCRIPTION_SUSPENDED", "message": "billing issue"}}).encode()
+
+        self.now = start + timedelta(seconds=7200)
+        self.worker.client._transport = suspended
+        out2 = io.StringIO()
+        with contextlib.redirect_stdout(out2):
+            self.assertTrue(self.worker.step())
+        row2 = self.db.execute(
+            "SELECT state::text, attempts, run_after, last_error_code FROM ops.fetch_jobs WHERE family='summary' AND entity_id=%s",
+            (mid,),
+        ).fetchone()
+        self.assertEqual((row2[0], row2[1], row2[3]), ("pending", 0, "SUBSCRIPTION_SUSPENDED"))
+        self.assertEqual(row2[2], self.now + timedelta(minutes=15))
+        self.assertEqual(self.watch("m_quot01")[0], watch_before)
+        self.assertIn("SUBSCRIPTION_SUSPENDED", out2.getvalue())
+        self.assertIn("billing_error", out2.getvalue())
+        self.assertEqual(out2.getvalue().count("provider_paused=true"), 1)
+
+        # 3. Huge or tiny Retry-After clamps cleanly to [60, 86400] without OverflowError (Fable P2-5).
+        self.now = row2[2]
+        self.worker.client._transport = lambda *_: (
+            429,
+            {"Retry-After": "9999999999999999"},
+            json.dumps({"error": {"code": "DAILY_QUOTA_EXCEEDED"}}).encode(),
+        )
+        self.assertTrue(self.worker.step())
+        row3 = self.db.execute(
+            "SELECT run_after FROM ops.fetch_jobs WHERE family='summary' AND entity_id=%s", (mid,)
+        ).fetchone()
+        self.assertEqual(row3[0], self.now + timedelta(seconds=86400))
+
+        self.now = row3[0]
+        self.worker.client._transport = lambda *_: (
+            429,
+            {"Retry-After": "5"},
+            json.dumps({"error": {"code": "DAILY_QUOTA_EXCEEDED"}}).encode(),
+        )
+        self.assertTrue(self.worker.step())
+        row4 = self.db.execute(
+            "SELECT run_after FROM ops.fetch_jobs WHERE family='summary' AND entity_id=%s", (mid,)
+        ).fetchone()
+        self.assertEqual(row4[0], self.now + timedelta(seconds=60))
+
+        # 4. If release() fails (lost lease token), worker logs release failure instead of claiming outcome=deferred (P1-18).
+        self.now = row4[0]
+        def steal_and_quota(request, timeout):
+            self.db.execute("UPDATE ops.fetch_jobs SET lease_token='00000000-0000-0000-0000-000000000001' WHERE family='summary' AND entity_id=%s", (mid,))
+            return 429, {"Retry-After": "300"}, json.dumps({"error": {"code": "DAILY_QUOTA_EXCEEDED"}}).encode()
+
+        self.worker.client._transport = steal_and_quota
+        out3 = io.StringIO()
+        with contextlib.redirect_stdout(out3):
+            self.assertTrue(self.worker.step())
+        self.assertIn("outcome=release_lease_lost", out3.getvalue())
+        self.assertNotIn("outcome=deferred", out3.getvalue())
+        self.assertEqual(out3.getvalue().count("provider_paused=true"), 1, "provider_paused=true MUST still fire when release loses lease")
+        self.assertIn("release=lease_lost", out3.getvalue())
+
     def test_date_matches_without_edition_and_new_statuses(self):
         # Real /date responses name the competition but not the edition.
         start = self.now
