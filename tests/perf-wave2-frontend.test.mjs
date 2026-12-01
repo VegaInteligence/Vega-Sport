@@ -1,7 +1,7 @@
 // Wave 2 Frontend & Server-Proxy Speed Optimizations tests.
 // Written BEFORE implementation from docs/audits/2026-12-01/perf-wave2-frontend-failure-modes.md:
 //  FM-W2.1..W2.3 Direct CloudFront CORS crest extraction, Chrome non-CORS warm-cache recovery, /api/crest fallback.
-//  FM-W2.4..W2.8 Bounded SHA-256 per-session Neon JWT cache, strict exp TTL, LRU cap, 401 evict+retry, sign-out/erasure eviction.
+//  FM-W2.4..W2.7 Zero-TTL read-only per-session Neon token singleflight (SHA-256 key, 0 ms retention, mutation bypass, detachment).
 //  FM-W2.9       Default vega.home.v1 cookie ISR routing & focus=europe canonicalization in proxy.js.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -303,7 +303,7 @@ test("FM-W2.3: falls back to same-origin /api/crest when direct Image and CORS f
 });
 
 // ============================================================================
-// Pillar 2 — Bounded Per-Session Neon JWT Cache (FM-W2.4..W2.8)
+// Pillar 2 — Zero-TTL Read-Only Per-Session Singleflight (FM-W2.4..W2.7)
 // ============================================================================
 
 test("FM-W2.4: sessionCookieKey hashes only Neon session cookies via SHA-256 and returns null when absent", async () => {
@@ -322,7 +322,7 @@ test("FM-W2.4: sessionCookieKey hashes only Neon session cookies via SHA-256 and
   assert.match(keyA1, /^[a-f0-9]{64}$/);
   assert.ok(!keyA1.includes(rawSecret));
   assert.equal(keyA1, keyA2, "unrelated cookie changes/order must preserve session key");
-  assert.notEqual(keyA1, keyB, "distinct users must never share a cache key");
+  assert.notEqual(keyA1, keyB, "distinct users must never share a flight key");
 
   // Chunked session cookies are included deterministically
   const chunk1 = sessionCookieKey("__Secure-neon-auth.session_token.0=p1; __Secure-neon-auth.session_token.1=p2");
@@ -340,243 +340,290 @@ test("FM-W2.4: sessionCookieKey hashes only Neon session cookies via SHA-256 and
   }
 });
 
-test("FM-W2.5: strict JWT exp decoding and TTL strictly bounded by min(exp - 30s, 300s)", async () => {
-  const { createSessionJwtCache, decodeJwtExpMs } = await import(
+test("FM-W2.5: zero post-settlement retention guarantees immediate cross-instance session revocation", async () => {
+  const { createSessionTokenCoalescer } = await import(
     "../dashboard/frontend/src/server/session-jwt-cache.js"
   );
-  let now = 1_700_000_000_000;
-  const cache = createSessionJwtCache({ now: () => now });
-  const cookie = "__Secure-neon-auth.session_token=tok_ttl";
-
-  for (const bad of [
-    "",
-    "not-a-jwt",
-    "a.b",
-    "a.b.c.d",
-    "a.!!!.c",
-    makeJwt({ sub: "user-1" }),
-    makeJwt({ sub: "user-1", exp: "9999999999" }),
-    makeJwt({ sub: "user-1", exp: 0 }),
-    makeJwt({ sub: "user-1", exp: -10 }),
-    "eyJhbGciOiJFZERTQSJ9.W10.c2ln",
-  ]) {
-    assert.equal(decodeJwtExpMs(bad), null, String(bad));
-    assert.equal(cache.set(cookie, bad), false, String(bad));
-  }
-  assert.equal(cache.size, 0);
-
-  // Already expired or within 30s skew -> never cached
-  const expPast = makeJwt({ sub: "u", exp: Math.floor(now / 1000) - 5 });
-  const expWithinSkew = makeJwt({ sub: "u", exp: Math.floor(now / 1000) + 30 });
-  assert.equal(cache.set(cookie, expPast), false);
-  assert.equal(cache.set(cookie, expWithinSkew), false);
-  assert.equal(cache.size, 0);
-
-  // Short-lived JWT (exp = now + 90s) -> cached until now + 60s (exp - 30s)
-  const shortJwt = makeJwt({ sub: "u", exp: Math.floor(now / 1000) + 90 });
-  assert.equal(cache.set(cookie, shortJwt), true);
-  now += 59_999;
-  assert.equal(cache.get(cookie), shortJwt);
-  now += 1;
-  assert.equal(cache.get(cookie), null, "must expire at exp - 30s");
-  assert.equal(cache.size, 0);
-
-  // Long-lived JWT (exp = now + 3600s) -> strictly capped at 300s
-  const longJwt = makeJwt({ sub: "u", exp: Math.floor(now / 1000) + 3600 });
-  assert.equal(cache.set(cookie, longJwt), true);
-  now += 299_999;
-  assert.equal(cache.get(cookie), longJwt);
-  now += 1;
-  assert.equal(cache.get(cookie), null, "must cap TTL at 300s");
-  assert.equal(cache.size, 0);
-});
-
-test("FM-W2.6: bounded LRU eviction keeps hot entries and enforces maxEntries ceiling", async () => {
-  const { createSessionJwtCache } = await import(
-    "../dashboard/frontend/src/server/session-jwt-cache.js"
-  );
-  const now = 1_700_000_000_000;
-  const cache = createSessionJwtCache({ maxEntries: 3, now: () => now });
-  const jwt = (sub) => makeJwt({ sub, exp: Math.floor(now / 1000) + 600 });
-  const c = (id) => `__Secure-neon-auth.session_token=${id}`;
-
-  cache.set(c("A"), jwt("A"));
-  cache.set(c("B"), jwt("B"));
-  cache.set(c("C"), jwt("C"));
-  assert.equal(cache.size, 3);
-
-  // Touch A so B becomes least recently used
-  assert.equal(cache.get(c("A")), jwt("A"));
-
-  cache.set(c("D"), jwt("D"));
-  assert.equal(cache.size, 3);
-  assert.equal(cache.get(c("B")), null, "LRU entry B must be evicted");
-  assert.equal(cache.get(c("A")), jwt("A"));
-  assert.equal(cache.get(c("C")), jwt("C"));
-  assert.equal(cache.get(c("D")), jwt("D"));
-});
-
-test("FM-W2.4 & FM-W2.7: handleAccountRequest caches per user, isolates sessions, and retries once on cached 401", async () => {
-  const { createSessionJwtCache } = await import(
-    "../dashboard/frontend/src/server/session-jwt-cache.js"
-  );
-  const now = 1_700_000_000_000;
-  const tokenCache = createSessionJwtCache({ now: () => now });
-  const cookieA = "__Secure-neon-auth.session_token=session-A";
-  const cookieB = "__Secure-neon-auth.session_token=session-B";
-  const jwtA1 = makeJwt({ sub: "user-A", v: 1, exp: Math.floor(now / 1000) + 600 });
-  const jwtA2 = makeJwt({ sub: "user-A", v: 2, exp: Math.floor(now / 1000) + 600 });
-  const jwtB1 = makeJwt({ sub: "user-B", v: 1, exp: Math.floor(now / 1000) + 600 });
+  const coalescer = createSessionTokenCoalescer();
+  const cookieA = "__Secure-neon-auth.session_token=cross-instance-user-A";
+  const validJwt = makeJwt({ sub: "user-A", exp: Math.floor(Date.now() / 1000) + 3600 });
 
   let tokenCalls = 0;
-  let nextToken = jwtA1;
-  const upstreamCalls = [];
-  let rejectToken = null;
+  let sessionRevokedOnAnotherInstance = false;
+  let upstreamCalls = 0;
 
-  const callProxy = (method, pathName, { cookie, body, ifMatch } = {}) => {
-    const headers = {};
-    if (method !== "GET") Object.assign(headers, SAME_ORIGIN);
-    if (cookie) headers.cookie = cookie;
-    if (ifMatch) headers["if-match"] = ifMatch;
-    return handleAccountRequest(new Request(`${SITE}${pathName}`, { method, headers, body }), {
+  const callGet = () =>
+    handleAccountRequest(
+      new Request(`${SITE}/api/account/preferences`, { method: "GET", headers: { cookie: cookieA } }),
+      {
+        features: { auth: true, sync: true },
+        upstream: UPSTREAM,
+        tokenCoalescer: coalescer,
+        getToken: async () => {
+          tokenCalls++;
+          return sessionRevokedOnAnotherInstance ? { error: "missing" } : { token: validJwt };
+        },
+        fetch: async () => {
+          upstreamCalls++;
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      },
+    );
+
+  // 1st sequential GET succeeds and immediately clears in-flight state (0 ms retention)
+  assert.equal((await callGet()).status, 200);
+  assert.equal(tokenCalls, 1);
+  assert.equal(upstreamCalls, 1);
+  assert.equal(coalescer.inflightSize, 0, "no JWT may remain stored after settlement");
+
+  // 2nd sequential GET MUST perform a fresh authoritative Neon Auth check (zero TTL cache!)
+  assert.equal((await callGet()).status, 200);
+  assert.equal(tokenCalls, 2, "sequential GET must never reuse a previously settled JWT");
+  assert.equal(upstreamCalls, 2);
+  assert.equal(coalescer.inflightSize, 0);
+
+  // Revocation on another serverless instance (no local evict() called!) takes effect immediately
+  sessionRevokedOnAnotherInstance = true;
+  const revoked = await callGet();
+  assert.equal(revoked.status, 401);
+  assert.equal((await revoked.json()).error.code, "SESSION_REQUIRED");
+  assert.equal(tokenCalls, 3);
+  assert.equal(upstreamCalls, 2, "revoked session must never reach AWS account-front");
+});
+
+test("FM-W2.6: mutations (POST/PUT/DELETE) always bypass singleflight coalescing even while a GET is in flight", async () => {
+  const { createSessionTokenCoalescer } = await import(
+    "../dashboard/frontend/src/server/session-jwt-cache.js"
+  );
+  const coalescer = createSessionTokenCoalescer();
+  const cookieA = "__Secure-neon-auth.session_token=mutation-bypass-user-A";
+  const jwtGet = makeJwt({ sub: "user-A", kind: "get", exp: Math.floor(Date.now() / 1000) + 600 });
+  const jwtMut = makeJwt({ sub: "user-A", kind: "mut", exp: Math.floor(Date.now() / 1000) + 600 });
+
+  let releaseGet;
+  const getGate = new Promise((r) => {
+    releaseGet = r;
+  });
+  let tokenCalls = 0;
+  const sentTokens = [];
+
+  const getReq = handleAccountRequest(
+    new Request(`${SITE}/api/account/preferences`, { method: "GET", headers: { cookie: cookieA } }),
+    {
       features: { auth: true, sync: true },
       upstream: UPSTREAM,
-      tokenCache,
+      tokenCoalescer: coalescer,
       getToken: async () => {
         tokenCalls++;
-        return { token: nextToken };
+        await getGate;
+        return { token: jwtGet };
       },
-      fetch: async (url, init) => {
-        const sent = new Headers(init.headers).get("x-vega-session");
-        upstreamCalls.push({
-          url,
-          method: init.method,
-          sent,
-          body: init.body,
-          ifMatch: new Headers(init.headers).get("if-match"),
-        });
-        if (rejectToken && sent === rejectToken) {
-          return new Response(
-            JSON.stringify({ ok: false, error: { code: "SESSION_REQUIRED", message: "expired", retry: false } }),
-            { status: 401, headers: { "content-type": "application/json" } },
-          );
-        }
+      fetch: async (_url, init) => {
+        sentTokens.push({ method: init.method, token: new Headers(init.headers).get("x-vega-session") });
         return new Response(JSON.stringify({ ok: true }), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
       },
-    });
-  };
-
-  // 1. Cold call for User A populates cache (1 getToken call)
-  assert.equal((await callProxy("GET", "/api/account/preferences", { cookie: cookieA })).status, 200);
-  assert.equal(tokenCalls, 1);
-
-  // 2. Second call for User A hits cache (still 1 getToken call!)
-  assert.equal((await callProxy("GET", "/api/account/preferences", { cookie: cookieA })).status, 200);
-  assert.equal(tokenCalls, 1);
-  assert.equal(upstreamCalls[1].sent, jwtA1);
-
-  // 3. Call for User B NEVER reuses User A's JWT
-  nextToken = jwtB1;
-  assert.equal((await callProxy("GET", "/api/account/preferences", { cookie: cookieB })).status, 200);
-  assert.equal(tokenCalls, 2);
-  assert.equal(upstreamCalls[2].sent, jwtB1);
-
-  // 4. Call with NO session cookie NEVER caches or reuses any cached JWT
-  nextToken = jwtA1;
-  assert.equal((await callProxy("GET", "/api/account/preferences")).status, 200);
-  assert.equal(tokenCalls, 3);
-  assert.equal((await callProxy("GET", "/api/account/preferences")).status, 200);
-  assert.equal(tokenCalls, 4);
-
-  // 5. Upstream 401 on cached jwtA1 triggers immediate eviction + 1 fresh retry preserving PUT body & If-Match
-  rejectToken = jwtA1;
-  nextToken = jwtA2;
-  const putBody = JSON.stringify({ v: 1, theme: "dark" });
-  const retried = await callProxy("PUT", "/api/account/preferences", {
-    cookie: cookieA,
-    body: putBody,
-    ifMatch: "7",
-  });
-  assert.equal(retried.status, 200);
-  assert.equal(tokenCalls, 5, "should fetch exactly 1 fresh token on cached 401");
-  const lastTwo = upstreamCalls.slice(-2);
-  assert.equal(lastTwo[0].sent, jwtA1);
-  assert.equal(lastTwo[1].sent, jwtA2);
-  assert.equal(lastTwo[1].body, putBody);
-  assert.equal(lastTwo[1].ifMatch, "7");
-
-  // 6. Subsequent call for User A hits refreshed jwtA2 cache (0 new getToken calls)
-  assert.equal((await callProxy("GET", "/api/account/preferences", { cookie: cookieA })).status, 200);
-  assert.equal(tokenCalls, 5);
-  assert.equal(upstreamCalls.at(-1).sent, jwtA2);
-
-  // 7. If BOTH cached token and fresh retry return 401, stop after 1 retry and do NOT cache rejected token
-  const jwtA3 = makeJwt({ sub: "user-A", v: 3, exp: Math.floor(now / 1000) + 600 });
-  const always401 = await handleAccountRequest(
-    new Request(`${SITE}/api/account/preferences`, { method: "GET", headers: { cookie: cookieA } }),
-    {
-      features: { auth: true, sync: true },
-      upstream: UPSTREAM,
-      tokenCache,
-      getToken: async () => {
-        tokenCalls++;
-        return { token: jwtA3 };
-      },
-      fetch: async () =>
-        new Response(
-          JSON.stringify({ ok: false, error: { code: "SESSION_REQUIRED", message: "revoked", retry: false } }),
-          { status: 401, headers: { "content-type": "application/json" } },
-        ),
     },
   );
-  assert.equal(always401.status, 401);
-  assert.equal(tokenCalls, 6, "must retry at most once");
-  assert.equal(tokenCache.get(cookieA), null, "rejected fresh token must not stay cached");
 
-  // 8. If fresh getToken during 401 retry reports missing session, return 401 SESSION_REQUIRED without 2nd upstream call
-  tokenCache.set(cookieA, jwtA2);
-  let retryUpstreamCount = 0;
-  const missingOnRetry = await handleAccountRequest(
-    new Request(`${SITE}/api/account/preferences`, { method: "GET", headers: { cookie: cookieA } }),
-    {
-      features: { auth: true, sync: true },
-      upstream: UPSTREAM,
-      tokenCache,
-      getToken: async () => ({ error: "missing" }),
-      fetch: async () => {
-        retryUpstreamCount++;
-        return new Response(
-          JSON.stringify({ ok: false, error: { code: "SESSION_REQUIRED", message: "expired", retry: false } }),
-          { status: 401, headers: { "content-type": "application/json" } },
-        );
+  // Wait a microtask so GET registers its in-flight entry
+  await Promise.resolve();
+  assert.equal(coalescer.inflightSize, 1);
+
+  // Concurrent POST and PUT with the EXACT SAME cookie must NOT join the in-flight GET
+  const runMutation = (method, pathname, body) =>
+    handleAccountRequest(
+      new Request(`${SITE}${pathname}`, {
+        method,
+        headers: { ...SAME_ORIGIN, cookie: cookieA },
+        body,
+      }),
+      {
+        features: { auth: true, sync: true },
+        upstream: UPSTREAM,
+        tokenCoalescer: coalescer,
+        getToken: async () => {
+          tokenCalls++;
+          return { token: jwtMut };
+        },
+        fetch: async (_url, init) => {
+          sentTokens.push({ method: init.method, token: new Headers(init.headers).get("x-vega-session") });
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
       },
-    },
+    );
+
+  const [postRes, putRes] = await Promise.all([
+    runMutation("POST", "/api/account/session", "{}"),
+    runMutation("PUT", "/api/account/preferences", JSON.stringify({ v: 1 })),
+  ]);
+  assert.equal(postRes.status, 200);
+  assert.equal(putRes.status, 200);
+  assert.equal(tokenCalls, 3, "in-flight GET + POST + PUT must make 3 independent getToken() calls");
+
+  releaseGet();
+  assert.equal((await getReq).status, 200);
+  assert.equal(coalescer.inflightSize, 0);
+  assert.deepEqual(
+    sentTokens.map((x) => `${x.method}:${x.token === jwtMut ? "mut" : "get"}`).sort(),
+    ["GET:get", "POST:mut", "PUT:mut"],
   );
-  assert.equal(missingOnRetry.status, 401);
-  assert.equal((await missingOnRetry.json()).error.code, "SESSION_REQUIRED");
-  assert.equal(retryUpstreamCount, 1, "must not call upstream again when fresh getToken reports missing");
 });
 
-test("FM-W2.8: erasure (DELETE /api/account), 410, sign-out auth routes, and concurrent in-flight races evict cleanly", async () => {
+test("FM-W2.7: concurrent same-session GETs coalesce onto 1 flight, isolate users/no-cookie, enforce cap, and detach on evict", async () => {
   const {
-    createSessionJwtCache,
+    createSessionTokenCoalescer,
     evictSessionForAuthRequest,
     shouldEvictAuthRequest,
   } = await import("../dashboard/frontend/src/server/session-jwt-cache.js");
-  const now = 1_700_000_000_000;
-  const tokenCache = createSessionJwtCache({ now: () => now });
-  const cookieA = "__Secure-neon-auth.session_token=erase-user-A";
-  const cookieB = "__Secure-neon-auth.session_token=other-user-B";
-  const jwtA = makeJwt({ sub: "A", exp: Math.floor(now / 1000) + 600 });
-  const jwtB = makeJwt({ sub: "B", exp: Math.floor(now / 1000) + 600 });
+  const coalescer = createSessionTokenCoalescer({ maxInflight: 2 });
+  const cookieA = "__Secure-neon-auth.session_token=flight-user-A";
+  const cookieB = "__Secure-neon-auth.session_token=flight-user-B";
+  const cookieC = "__Secure-neon-auth.session_token=flight-user-C";
+  const jwtA1 = makeJwt({ sub: "A", v: 1, exp: Math.floor(Date.now() / 1000) + 600 });
+  const jwtA2 = makeJwt({ sub: "A", v: 2, exp: Math.floor(Date.now() / 1000) + 600 });
+  const jwtB = makeJwt({ sub: "B", v: 1, exp: Math.floor(Date.now() / 1000) + 600 });
+  const jwtC = makeJwt({ sub: "C", v: 1, exp: Math.floor(Date.now() / 1000) + 600 });
 
-  tokenCache.set(cookieA, jwtA);
-  tokenCache.set(cookieB, jwtB);
+  // 1. Two concurrent GETs for User A share 1 Neon Auth call; User B & no-cookie stay strictly isolated
+  let callsA = 0;
+  let callsB = 0;
+  let callsNoCookie = 0;
+  let releaseAll;
+  const gate = new Promise((r) => {
+    releaseAll = r;
+  });
 
-  // DELETE /api/account evicts User A's cached JWT without affecting User B
+  const makeGet = (pathname, cookie, onToken) =>
+    handleAccountRequest(
+      new Request(`${SITE}${pathname}`, { method: "GET", headers: cookie ? { cookie } : {} }),
+      {
+        features: { auth: true, sync: true },
+        upstream: UPSTREAM,
+        tokenCoalescer: coalescer,
+        getToken: onToken,
+        fetch: async (_url, init) =>
+          new Response(JSON.stringify({ sent: new Headers(init.headers).get("x-vega-session") }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+      },
+    );
+
+  const pA1 = makeGet("/api/account/preferences", cookieA, async () => {
+    callsA++;
+    await gate;
+    return { token: jwtA1 };
+  });
+  const pA2 = makeGet("/api/account/export", cookieA, async () => {
+    callsA++;
+    return { token: jwtA1 };
+  });
+  const pB = makeGet("/api/account/preferences", cookieB, async () => {
+    callsB++;
+    await gate;
+    return { token: jwtB };
+  });
+  // 3rd distinct session exceeds maxInflight=2 -> bypasses cleanly without growing map past cap
+  const pC = makeGet("/api/account/preferences", cookieC, async () => {
+    await gate;
+    return { token: jwtC };
+  });
+  // No session cookie -> never coalesces
+  const pNone1 = makeGet("/api/account/preferences", null, async () => {
+    callsNoCookie++;
+    await gate;
+    return { token: jwtA1 };
+  });
+  const pNone2 = makeGet("/api/account/preferences", null, async () => {
+    callsNoCookie++;
+    await gate;
+    return { token: jwtA1 };
+  });
+
+  await Promise.resolve();
+  assert.equal(coalescer.inflightSize, 2, "inflight map must stay strictly bounded by maxInflight");
+
+  releaseAll();
+  const [rA1, rA2, rB, rC, rNone1, rNone2] = await Promise.all([pA1, pA2, pB, pC, pNone1, pNone2]);
+  assert.equal(callsA, 1, "concurrent same-session GETs must coalesce onto 1 getToken() call");
+  assert.equal(callsB, 1, "User B must never share User A's in-flight promise");
+  assert.equal(callsNoCookie, 2, "requests without session cookie must never coalesce");
+  assert.equal((await rA1.json()).sent, jwtA1);
+  assert.equal((await rA2.json()).sent, jwtA1);
+  assert.equal((await rB.json()).sent, jwtB);
+  assert.equal((await rC.json()).sent, jwtC);
+  assert.equal(rNone1.status, 200);
+  assert.equal(rNone2.status, 200);
+  assert.equal(coalescer.inflightSize, 0, "inflight map must be empty immediately after settlement");
+
+  // 2. Sign-out / DELETE / Set-Cookie eviction detaches active in-flight GET for that user only
+  let releaseFirst;
+  const firstGate = new Promise((r) => {
+    releaseFirst = r;
+  });
+  let secondGetCalls = 0;
+  const firstFlight = coalescer.resolve(cookieA, async () => {
+    await firstGate;
+    return { token: jwtA1 };
+  });
+  let releaseB;
+  const bGate = new Promise((r) => {
+    releaseB = r;
+  });
+  const bFlight = coalescer.resolve(cookieB, async () => {
+    await bGate;
+    return { token: jwtB };
+  });
+
+  // POST /api/auth/sign-out for User A detaches User A's active flight without touching User B
+  const signOutReq = new Request(`${SITE}/api/auth/sign-out`, {
+    method: "POST",
+    headers: { cookie: cookieA },
+  });
+  assert.equal(shouldEvictAuthRequest(signOutReq), true);
+  assert.equal(shouldEvictAuthRequest(new Request(`${SITE}/api/auth/get-session`, { method: "GET" })), false);
+  evictSessionForAuthRequest(signOutReq, null, coalescer);
+
+  // Subsequent GET for User A arriving before firstFlight finishes MUST NOT join the detached pre-sign-out flight
+  const secondFlight = coalescer.resolve(cookieA, async () => {
+    secondGetCalls++;
+    return { token: jwtA2 };
+  });
+  assert.equal((await secondFlight).token, jwtA2);
+  assert.equal(secondGetCalls, 1);
+
+  // Set-Cookie rotation also triggers eviction
+  const rotateRes = new Response(null, {
+    status: 200,
+    headers: { "set-cookie": "__Secure-neon-auth.session_token=; Path=/; Max-Age=0" },
+  });
+  assert.equal(
+    shouldEvictAuthRequest(
+      new Request(`${SITE}/api/auth/custom`, { method: "POST", headers: { cookie: cookieB } }),
+      rotateRes,
+    ),
+    true,
+  );
+
+  // DELETE /api/account also detaches active in-flight GET for that user
+  let releaseDelGet;
+  const delGetGate = new Promise((r) => {
+    releaseDelGet = r;
+  });
+  const preDeleteGet = coalescer.resolve(cookieA, async () => {
+    await delGetGate;
+    return { token: jwtA1 };
+  });
+  assert.equal(coalescer.inflightSize, 2); // cookieB + cookieA
   const delRes = await handleAccountRequest(
     new Request(`${SITE}/api/account`, {
       method: "DELETE",
@@ -585,10 +632,8 @@ test("FM-W2.8: erasure (DELETE /api/account), 410, sign-out auth routes, and con
     {
       features: { auth: true, sync: true },
       upstream: UPSTREAM,
-      tokenCache,
-      getToken: async () => {
-        throw new Error("should use cached token for the DELETE itself");
-      },
+      tokenCoalescer: coalescer,
+      getToken: async () => ({ token: jwtA2 }),
       fetch: async () =>
         new Response(JSON.stringify({ ok: true }), {
           status: 200,
@@ -597,212 +642,17 @@ test("FM-W2.8: erasure (DELETE /api/account), 410, sign-out auth routes, and con
     },
   );
   assert.equal(delRes.status, 200);
-  assert.equal(tokenCache.get(cookieA), null, "DELETE /api/account must evict User A cache");
-  assert.equal(tokenCache.get(cookieB), jwtB, "User B cache must remain untouched");
+  assert.equal(coalescer.inflightSize, 1, "DELETE /api/account must detach User A's flight while preserving User B's");
 
-  // Upstream 410 ACCOUNT_ERASED also evicts cached JWT
-  tokenCache.set(cookieA, jwtA);
-  const goneRes = await handleAccountRequest(
-    new Request(`${SITE}/api/account/preferences`, { method: "GET", headers: { cookie: cookieA } }),
-    {
-      features: { auth: true, sync: true },
-      upstream: UPSTREAM,
-      tokenCache,
-      getToken: async () => {
-        throw new Error("should use cached token before 410");
-      },
-      fetch: async () =>
-        new Response(
-          JSON.stringify({ ok: false, error: { code: "ACCOUNT_ERASED", message: "erased", retry: false } }),
-          { status: 410, headers: { "content-type": "application/json" } },
-        ),
-    },
-  );
-  assert.equal(goneRes.status, 410);
-  assert.equal(tokenCache.get(cookieA), null, "upstream 410 must evict cached JWT");
-
-  // Auth sign-out & Set-Cookie rotation eviction helpers
-  tokenCache.set(cookieA, jwtA);
-  const signOutReq = new Request(`${SITE}/api/auth/sign-out`, {
-    method: "POST",
-    headers: { cookie: cookieA },
-  });
-  assert.equal(shouldEvictAuthRequest(signOutReq), true);
-  assert.equal(shouldEvictAuthRequest(new Request(`${SITE}/api/auth/get-session`, { method: "GET" })), false);
-  evictSessionForAuthRequest(signOutReq, null, tokenCache);
-  assert.equal(tokenCache.get(cookieA), null, "POST /api/auth/sign-out must evict User A");
-  assert.equal(tokenCache.get(cookieB), jwtB);
-
-  // Any auth response clearing/rotating neon-auth.session_token via Set-Cookie also evicts
-  tokenCache.set(cookieA, jwtA);
-  const rotateRes = new Response(null, {
-    status: 200,
-    headers: { "set-cookie": "__Secure-neon-auth.session_token=; Path=/; Max-Age=0" },
-  });
-  evictSessionForAuthRequest(
-    new Request(`${SITE}/api/auth/custom-endpoint`, { method: "POST", headers: { cookie: cookieA } }),
-    rotateRes,
-    tokenCache,
-  );
-  assert.equal(tokenCache.get(cookieA), null);
-
-  // Concurrent cold requests from same session share 1 getToken() call
-  let sharedCalls = 0;
-  let releaseFetch;
-  const gate = new Promise((r) => {
-    releaseFetch = r;
-  });
-  const p1 = tokenCache.resolve(cookieA, async () => {
-    sharedCalls++;
-    await gate;
-    return { token: jwtA };
-  });
-  const p2 = tokenCache.resolve(cookieA, async () => {
-    sharedCalls++;
-    return { token: jwtA };
-  });
-  releaseFetch();
-  const [r1, r2] = await Promise.all([p1, p2]);
-  assert.equal(sharedCalls, 1, "same-session concurrent requests must share 1 Neon token fetch");
-  assert.equal(r1.token, jwtA);
-  assert.equal(r2.token, jwtA);
-
-  // Eviction while an in-flight token fetch is pending must NEVER resurrect the signed-out token
-  tokenCache.evict(cookieA);
-  let releaseRace;
-  const raceGate = new Promise((r) => {
-    releaseRace = r;
-  });
-  const pending = tokenCache.resolve(cookieA, async () => {
-    await raceGate;
-    return { token: jwtA };
-  });
-  tokenCache.evict(cookieA);
-  releaseRace();
-  await pending;
-  assert.equal(tokenCache.get(cookieA), null, "in-flight fetch started before eviction must not repopulate cache");
+  releaseFirst();
+  releaseB();
+  releaseDelGet();
+  await Promise.all([firstFlight, bFlight, preDeleteGet]);
+  assert.equal(coalescer.inflightSize, 0);
 
   // Verify app/api/auth/[...path]/route.js wires eviction
   const authRouteSrc = readFrontend("app/api/auth/[...path]/route.js");
   assert.match(authRouteSrc, /evictSessionForAuthRequest/);
-});
-
-test("FM-W2.8: concurrent evict/clear mid-401-retry never resurrects JWT while unrelated user eviction keeps commit intact", async () => {
-  const { createSessionJwtCache } = await import(
-    "../dashboard/frontend/src/server/session-jwt-cache.js"
-  );
-  const now = 1_700_000_000_000;
-  const tokenCache = createSessionJwtCache({ now: () => now });
-  const cookieA = "__Secure-neon-auth.session_token=race-401-user-A";
-  const cookieB = "__Secure-neon-auth.session_token=race-401-user-B";
-  const jwtOld = makeJwt({ sub: "A", v: 1, exp: Math.floor(now / 1000) + 600 });
-  const jwtFresh = makeJwt({ sub: "A", v: 2, exp: Math.floor(now / 1000) + 600 });
-  const jwtB = makeJwt({ sub: "B", v: 1, exp: Math.floor(now / 1000) + 600 });
-
-  // Case A: sign-out/evict fires while fresh getToken() is in flight during a 401 retry
-  tokenCache.set(cookieA, jwtOld);
-  tokenCache.set(cookieB, jwtB);
-  const resMidToken = await handleAccountRequest(
-    new Request(`${SITE}/api/account/preferences`, { method: "GET", headers: { cookie: cookieA } }),
-    {
-      features: { auth: true, sync: true },
-      upstream: UPSTREAM,
-      tokenCache,
-      getToken: async () => {
-        tokenCache.evict(cookieA); // concurrent sign-out / erasure mid-getToken
-        return { token: jwtFresh };
-      },
-      fetch: async (_url, init) => {
-        const sent = new Headers(init.headers).get("x-vega-session");
-        return new Response(JSON.stringify({ ok: sent === jwtFresh }), {
-          status: sent === jwtOld ? 401 : 200,
-          headers: { "content-type": "application/json" },
-        });
-      },
-    },
-  );
-  assert.equal(resMidToken.status, 200);
-  assert.equal(tokenCache.get(cookieA), null, "evict during 401-retry getToken must not resurrect JWT");
-  assert.equal(tokenCache.get(cookieB), jwtB);
-
-  // Case B: sign-out/evict fires while retry forwardUpstream() is in flight (after fresh getToken resolved)
-  tokenCache.set(cookieA, jwtOld);
-  const resMidUpstream = await handleAccountRequest(
-    new Request(`${SITE}/api/account/preferences`, { method: "GET", headers: { cookie: cookieA } }),
-    {
-      features: { auth: true, sync: true },
-      upstream: UPSTREAM,
-      tokenCache,
-      getToken: async () => ({ token: jwtFresh }),
-      fetch: async (_url, init) => {
-        const sent = new Headers(init.headers).get("x-vega-session");
-        if (sent === jwtOld) {
-          return new Response(JSON.stringify({ ok: false, error: { code: "SESSION_REQUIRED", message: "x", retry: false } }), {
-            status: 401,
-            headers: { "content-type": "application/json" },
-          });
-        }
-        // Concurrent sign-out arrives while AWS account-front processes the retry
-        tokenCache.evict(cookieA);
-        return new Response(JSON.stringify({ ok: true }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
-      },
-    },
-  );
-  assert.equal(resMidUpstream.status, 200);
-  assert.equal(tokenCache.get(cookieA), null, "evict during 401-retry upstream fetch must not resurrect JWT");
-
-  // Case C: cache.clear() mid-401-retry also prevents resurrection
-  tokenCache.set(cookieA, jwtOld);
-  const resMidClear = await handleAccountRequest(
-    new Request(`${SITE}/api/account/preferences`, { method: "GET", headers: { cookie: cookieA } }),
-    {
-      features: { auth: true, sync: true },
-      upstream: UPSTREAM,
-      tokenCache,
-      getToken: async () => {
-        tokenCache.clear();
-        return { token: jwtFresh };
-      },
-      fetch: async (_url, init) => {
-        const sent = new Headers(init.headers).get("x-vega-session");
-        return new Response(JSON.stringify({ ok: sent === jwtFresh }), {
-          status: sent === jwtOld ? 401 : 200,
-          headers: { "content-type": "application/json" },
-        });
-      },
-    },
-  );
-  assert.equal(resMidClear.status, 200);
-  assert.equal(tokenCache.get(cookieA), null, "clear() during 401-retry must not resurrect JWT");
-
-  // Case D: evicting an unrelated user B mid-401-retry does NOT block committing user A's refreshed JWT
-  tokenCache.set(cookieA, jwtOld);
-  tokenCache.set(cookieB, jwtB);
-  const resOtherUser = await handleAccountRequest(
-    new Request(`${SITE}/api/account/preferences`, { method: "GET", headers: { cookie: cookieA } }),
-    {
-      features: { auth: true, sync: true },
-      upstream: UPSTREAM,
-      tokenCache,
-      getToken: async () => {
-        tokenCache.evict(cookieB);
-        return { token: jwtFresh };
-      },
-      fetch: async (_url, init) => {
-        const sent = new Headers(init.headers).get("x-vega-session");
-        return new Response(JSON.stringify({ ok: sent === jwtFresh }), {
-          status: sent === jwtOld ? 401 : 200,
-          headers: { "content-type": "application/json" },
-        });
-      },
-    },
-  );
-  assert.equal(resOtherUser.status, 200);
-  assert.equal(tokenCache.get(cookieA), jwtFresh, "unrelated user eviction must not block user A commit");
-  assert.equal(tokenCache.get(cookieB), null);
 });
 
 // ============================================================================

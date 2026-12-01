@@ -6,7 +6,7 @@
  * message, retry } }.
  */
 
-import { sessionJwtCache } from "./session-jwt-cache.js";
+import { sessionTokenCoalescer } from "./session-jwt-cache.js";
 
 /** The six routes: path under /api/account → methods. "" is /api/account itself. */
 export const ACCOUNT_ROUTES = Object.freeze({
@@ -18,6 +18,7 @@ export const ACCOUNT_ROUTES = Object.freeze({
 });
 /** The account API's own bound on a PUT body. */
 export const MAX_BODY = 4 * 1024 * 1024;
+const READ_ONLY_METHODS = new Set(["GET", "HEAD"]);
 const WRITES = new Set(["POST", "PUT", "DELETE", "PATCH"]);
 const JSON_TYPE = /^application\/json\s*(;.*)?$/i;
 const REVISION = /^"?[1-9][0-9]{0,15}"?$/;
@@ -139,13 +140,20 @@ async function forwardUpstream({ upstream, decision, token, body, fetchImpl, tim
 
 /**
  * The whole exchange. `features`: accountFeatures(); `upstream`: the account API's origin; `getToken()`:
- * { token } | { error: "missing" | "unavailable" } (rejecting counts as unavailable); `tokenCache`: bounded
- * per-session JWT cache (defaults to `sessionJwtCache`, pass `null` to disable); `fetch`, `timeoutMs` for
- * tests.
+ * { token } | { error: "missing" | "unavailable" } (rejecting counts as unavailable); `tokenCoalescer`:
+ * zero-TTL singleflight coalescer for concurrent read-only GET/HEAD requests (defaults to
+ * `sessionTokenCoalescer`, pass `null` to disable); `fetch`, `timeoutMs` for tests.
  */
 export async function handleAccountRequest(
   request,
-  { features, upstream, getToken, fetch: fetchImpl = globalThis.fetch, timeoutMs = 8000, tokenCache = sessionJwtCache },
+  {
+    features,
+    upstream,
+    getToken,
+    fetch: fetchImpl = globalThis.fetch,
+    timeoutMs = 8000,
+    tokenCoalescer = sessionTokenCoalescer,
+  },
 ) {
   if (!features?.auth) return failure("NOT_FOUND");
   const decision = decideAccountRequest(request);
@@ -158,57 +166,27 @@ export async function handleAccountRequest(
   }
 
   const cookieHeader = request.headers.get("cookie");
-  const found = tokenCache
-    ? await tokenCache.resolve(cookieHeader, getToken)
-    : { ...(await fetchFreshToken(getToken)), fromCache: false };
+  const coalesce = READ_ONLY_METHODS.has(decision.method);
+  if (decision.method === "DELETE") tokenCoalescer?.evict(cookieHeader);
+
+  const found = tokenCoalescer
+    ? await tokenCoalescer.resolve(cookieHeader, getToken, { coalesce })
+    : await fetchFreshToken(getToken);
   if (typeof found?.token !== "string" || !found.token) {
     return failure(found?.error === "missing" ? "SESSION_REQUIRED" : "AUTH_UNAVAILABLE");
   }
 
-  let activeToken = found.token;
-  if (decision.method === "DELETE") tokenCache?.evict(cookieHeader);
-  let result = await forwardUpstream({ upstream, decision, token: activeToken, body, fetchImpl, timeoutMs });
-  if (result.error) {
-    if (decision.method === "DELETE") tokenCache?.evict(cookieHeader);
-    return result.error;
-  }
-
-  // Upstream 401 on a cached JWT: evict immediately and retry ONCE with a fresh Neon token,
-  // guarding the post-retry cache write against any concurrent sign-out/erasure eviction.
-  if (result.response.status === 401) {
-    tokenCache?.evict(cookieHeader);
-    if (found.fromCache) {
-      const guard = tokenCache?.watch?.(cookieHeader);
-      try {
-        const fresh = await fetchFreshToken(getToken);
-        if (typeof fresh?.token !== "string" || !fresh.token) {
-          return failure(fresh?.error === "missing" ? "SESSION_REQUIRED" : "AUTH_UNAVAILABLE");
-        }
-        activeToken = fresh.token;
-        result = await forwardUpstream({ upstream, decision, token: activeToken, body, fetchImpl, timeoutMs });
-        if (result.error) {
-          if (decision.method === "DELETE") tokenCache?.evict(cookieHeader);
-          return result.error;
-        }
-        if (
-          result.response.status !== 401 &&
-          result.response.status !== 410 &&
-          decision.method !== "DELETE"
-        ) {
-          if (guard) guard.commit(activeToken);
-          else tokenCache?.set(cookieHeader, activeToken);
-        } else {
-          tokenCache?.evict(cookieHeader);
-        }
-      } finally {
-        guard?.release?.();
-      }
-    }
-  }
-
-  if (decision.method === "DELETE" || result.response.status === 410) {
-    tokenCache?.evict(cookieHeader);
-  }
+  const result = await forwardUpstream({
+    upstream,
+    decision,
+    token: found.token,
+    body,
+    fetchImpl,
+    timeoutMs,
+  });
+  if (decision.method === "DELETE") tokenCoalescer?.evict(cookieHeader);
+  if (result.error) return result.error;
+  if (result.response.status === 410) tokenCoalescer?.evict(cookieHeader);
 
   const out = { ...BASE_HEADERS };
   for (const name of PASSED_HEADERS) {

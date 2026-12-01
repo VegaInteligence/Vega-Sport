@@ -3,7 +3,7 @@
 Written **before** tests and implementation per `AGENTS.md`. Covers the three zero-visual-change speed optimizations in `dashboard/frontend/**`:
 
 1. Direct CloudFront `/data/*` CORS crest colour extraction in `useCrestColours.js` (eliminating Vercel `cle1` `/api/crest/[...path]` proxy hops).
-2. Bounded in-memory per-session Neon JWT cache in `session-jwt-cache.js` / `account-proxy.js` / `neon-auth.js` / `app/api/auth/[...path]/route.js` (eliminating repeated external `auth.token()` RTTs to Neon Auth on `/api/account/*`).
+2. Zero-TTL, read-only per-session Neon Auth singleflight coalescing in `session-jwt-cache.js` / `account-proxy.js` / `neon-auth.js` / `app/api/auth/[...path]/route.js` (deduplicating concurrent same-session `GET`/`HEAD` `/api/account/*` token exchanges while preserving immediate cross-instance session revocation).
 3. Default-state `vega.home.v1` ISR routing in `proxy.js` (eliminating warm `/` and Header Logo `home-dynamic` `_rsc` / HTML misses for unpersonalized visitors).
 
 ---
@@ -39,58 +39,43 @@ CloudFront `/data/*` now serves `Access-Control-Allow-Origin: *` via the `MediaH
 
 ---
 
-## Pillar 2 — Bounded Per-Session Neon JWT Cache (`session-jwt-cache.js`, `account-proxy.js`, `neon-auth.js`, `app/api/auth/[...path]/route.js`)
+## Pillar 2 — Zero-TTL Read-Only Per-Session Neon Token Coalescing (`session-jwt-cache.js`, `account-proxy.js`, `neon-auth.js`, `app/api/auth/[...path]/route.js`)
 
-Currently every `/api/account/*` request calls `auth.token()` to Neon Auth before calling AWS `account-front`, paying an extra external RTT on every signed-in read/write (and two parallel RTTs on every page load when `POST /api/account/session` and `GET /api/account/preferences` fire concurrently).
+On Vercel serverless, auth revocation requests (`POST /api/auth/sign-out`, `DELETE /api/account`) and subsequent `/api/account/*` requests can hit different warm server instances, and `backend/account/src/session.mjs` verifies JWT signatures offline via JWKS without checking revocation. Because no shared KV/Redis store exists in this stack, any process-local post-response JWT TTL cache would keep authorizing a revoked session cookie on Instance A after sign-out/erasure on Instance B. Therefore `session-jwt-cache.js` performs **strictly zero-TTL in-flight coalescing (singleflight) for concurrent read-only (`GET`/`HEAD`) requests ONLY**, with 0 ms post-settlement retention and full mutation bypass.
 
 ### FM-W2.4 Strict Session Isolation & Key Hygiene (No Cross-User Contamination)
-- **Failure mode**: Storing raw session cookies in memory, keying by a shared/global key, or caching when the session cookie is absent could leak one user's JWT to another user or expose raw cookie material in memory dumps/logs.
+- **Failure mode**: Storing raw session cookies in memory, coalescing across distinct sessions, or coalescing when the session cookie is absent could leak one user's JWT to another user or expose raw cookie material in memory dumps/logs.
 - **Edge cases**:
-  - Two distinct users with different `__Secure-neon-auth.session_token` cookie values MUST NEVER share a cached JWT or an in-flight `getToken()` promise.
-  - Requests with no `Cookie` header, an empty `Cookie` header, an empty `__Secure-neon-auth.session_token=`, or only non-session cookies (`vega.lang=fr`, `vega.home.v1=...`, `__Secure-neon-auth.session_challenge=...`) MUST NEVER read from or write to the cache.
-  - Changing unrelated cookies (`vega.lang=fr` -> `vega.lang=en`) or reordering cookies while `__Secure-neon-auth.session_token` is unchanged preserves the same SHA-256 key.
-  - Cache keys are strictly 64-character hex SHA-256 digests of canonicalized Neon session-token cookies (`__Secure-neon-auth.session_token`, `neon-auth.session_token`, and any chunked `.0`/`.1` suffixes); raw cookie strings are never stored as keys.
+  - Two distinct users with different `__Secure-neon-auth.session_token` cookie values MUST NEVER share an in-flight `getToken()` promise.
+  - Requests with no `Cookie` header, an empty `Cookie` header, an empty `__Secure-neon-auth.session_token=`, or only non-session cookies (`vega.lang=fr`, `vega.home.v1=...`, `__Secure-neon-auth.session_challenge=...`) MUST NEVER coalesce.
+  - Changing unrelated cookies (`vega.lang=fr` -> `vega.lang=en`) or reordering cookies while `__Secure-neon-auth.session_token` is unchanged produces the same 64-char hex SHA-256 key.
+  - Keys are strictly 64-character hex SHA-256 digests of canonicalized Neon session-token cookies (`__Secure-neon-auth.session_token`, `neon-auth.session_token`, and any chunked `.0`/`.1` suffixes); raw cookie strings are never stored as keys.
   - Neither JWTs, raw cookies, nor cookie hashes are ever logged (`console.*`) or emitted in response headers/bodies/errors.
-- **Expected outcome**: 100% per-session isolation with SHA-256 keys, zero caching without a session cookie, and zero secret leakage.
+- **Expected outcome**: 100% per-session isolation with SHA-256 keys, zero coalescing without a session cookie, and zero secret leakage.
 
-### FM-W2.5 Strict JWT `exp` Decoding & Bounded TTL (`min(jwt.exp - 30s, 300s)`)
-- **Failure mode**: Caching a malformed token, a token without a numeric `exp`, an already-expired token, or caching beyond `min(jwt.exp - 30s, 300s)` causes stale/invalid tokens to be sent to AWS `account-front` or breaks existing tests that use minimal mock JWTs.
+### FM-W2.5 Immediate Cross-Instance Revocation (Strict Zero-TTL / 0 ms Post-Settlement Retention)
+- **Failure mode**: Retaining any JWT in process memory after its originating in-flight `auth.token()` call settles allows a replayed cookie on Instance A to bypass revocation executed on Instance B because `backend/account/src/session.mjs` validates JWTs offline via JWKS.
 - **Edge cases**:
-  - Malformed tokens (not 3 base64url segments, invalid JSON payload, array/primitive payload, missing `exp`, string `exp`, `NaN`/`Infinity`/`<= 0` `exp`) MUST NOT be cached (still forwarded upstream if returned by `getToken()`, preserving backward compatibility).
-  - Expired tokens (`exp * 1000 <= now`) or tokens expiring within the 30 s safety skew (`exp * 1000 - 30_000 <= now`) MUST NOT be cached; if an existing entry exists for that cookie hash, it is evicted.
-  - A token with `exp = now + 90s` expires from cache at `now + 60s` (`exp - 30s`); once `now >= expiresAt`, `get()` evicts and returns `null`.
-  - A long-lived token with `exp = now + 3600s` has its cache TTL capped at `now + 300s` (5 minutes max).
-  - `getToken()` errors (`{ error: "missing" }`, `{ error: "unavailable" }`, or rejected promises) are NEVER cached.
-- **Expected outcome**: Only structurally valid JWTs with `exp > now + 30s` are cached, strictly expiring at `min(exp - 30s, now + 300s)`.
+  - Two sequential `GET /api/account/preferences` requests with the exact same valid session cookie and long-lived JWT (`exp = now + 3600s`) MUST each call `getToken()` authoritatively (2 sequential requests -> 2 `getToken()` calls; `inflightSize === 0` immediately upon settlement).
+  - After sign-out or account erasure on any other server instance, the very next request with that cookie on this instance calls Neon Auth live and receives `401 SESSION_REQUIRED` immediately with zero replay window.
+  - Failed `getToken()` responses (`{ error: "missing" }`, `{ error: "unavailable" }`, or rejected promises) clean up `inflight` in `finally` and are never retained.
+- **Expected outcome**: Zero post-settlement JWT retention (0 ms TTL); revocation is 100% effective immediately across all serverless instances.
 
-### FM-W2.6 Bounded Memory Cap (LRU Eviction)
-- **Failure mode**: An unbounded in-memory `Map` in a warm Vercel serverless instance leaks memory as distinct sessions rotate over hours.
+### FM-W2.6 Mutation Bypass (Authoritative `getToken()` on Every Write)
+- **Failure mode**: Coalescing a write (`POST`, `PUT`, `PATCH`, `DELETE`) onto a concurrent `GET` flight (or onto another concurrent write) could weaken per-mutation session authorization or share a token obtained before a mid-flight revocation.
 - **Edge cases**:
-  - Cache enforces a strict `maxEntries` ceiling (default `256`, configurable in tests).
-  - Accessing an existing hot entry via `get()` promotes its LRU recency so the least-recently-used session is evicted when `size` would exceed `maxEntries`.
-- **Expected outcome**: `cache.size <= maxEntries` at all times; active sessions remain cached while least-recently-used entries are evicted deterministically.
+  - All non-`GET`/`HEAD` requests (`POST /api/account/session`, `POST /api/account/onboarding`, `PUT /api/account/preferences`, `DELETE /api/account`) MUST pass `coalesce: false`, bypassing `inflight` completely and calling `getToken()` directly even while a same-session `GET` is actively in flight.
+  - Concurrent mutations for the same session each execute their own authoritative `getToken()` call.
+- **Expected outcome**: Every account mutation always executes an independent live Neon Auth token check.
 
-### FM-W2.7 Upstream `401` Eviction + Single Fresh Retry & Non-Caching of Rejected Tokens
-- **Failure mode**: A cached JWT revoked mid-TTL (session signed out on another device, key rotation, clock drift) causes AWS `account-front` to return `401`. Without eviction + fresh retry, the user suffers a spurious session loss; with an unbounded retry loop, a genuinely expired session would hammer Neon Auth and AWS.
-- **Edge cases**:
-  - Cache HIT -> AWS `account-front` returns `401` -> cache entry is immediately evicted -> `getToken()` is called ONCE to fetch a fresh JWT -> upstream request (including `PUT` JSON body and `If-Match` header) is retried ONCE with the fresh JWT.
-  - If the retry succeeds (`200`), the fresh JWT is cached (subject to TTL rules) and the `200` response is returned transparently.
-  - If the fresh `getToken()` returns `{ error: "missing" }` -> returns `401 SESSION_REQUIRED` without calling upstream a second time; if `{ error: "unavailable" }` or throws -> returns `503 AUTH_UNAVAILABLE`.
-  - If the retry STILL returns `401` from AWS `account-front` -> the fresh token is NOT cached (evicted), no third attempt is made, and the `401` JSON response is returned cleanly.
-  - Cache MISS -> AWS `account-front` returns `401` -> immediately evicts any entry for that cookie and does NOT retry (the token was already freshly fetched).
-- **Expected outcome**: Stale cached JWTs recover transparently in at most 1 fresh Neon Auth retry; revoked sessions never loop and are never re-cached.
-
-### FM-W2.8 Immediate Eviction on Sign-Out, Account Erasure & In-Flight Race Safety
+### FM-W2.7 Concurrent Read Coalescing, Bounded In-Flight Cap & In-Flight Sign-Out/Erasure Detachment
 - **Failure mode**:
-  - After `DELETE /api/account` (account erasure) or `POST /api/auth/sign-out` (or revoke/delete-user auth routes, or any `/api/auth/*` response whose `Set-Cookie` modifies/expires `neon-auth.session_token`), a lingering cached JWT on the same warm Lambda could authorize a subsequent replay with the old cookie.
-  - Concurrent cold requests from the same session (`POST /api/account/session` + `GET /api/account/preferences`) either double-call `auth.token()` or, if an eviction runs while an in-flight `auth.token()` is pending, the settling promise could resurrect a signed-out JWT into the cache.
+  - Multiple concurrent `GET` requests from the same session (`GET /api/account/preferences` + `GET /api/account/export`) unnecessarily multiply Neon Auth RTTs; conversely, an unbounded `inflight` map under high concurrency could leak memory, or a read arriving right after `POST /api/auth/sign-out` / `DELETE /api/account` on the same instance could join a pre-revocation in-flight read promise.
 - **Edge cases**:
-  - `DELETE /api/account` always evicts the session's cached JWT (whether upstream returns `200`, `410 ACCOUNT_ERASED`, `502 IDENTITY_DELETE_FAILED`, or `409`).
-  - Any route receiving upstream `410` evicts the session's cached JWT.
-  - `app/api/auth/[...path]/route.js` evicts the request's session cookie both before and after `auth.handler()` for sign-out / logout / revoke-session(s) / delete-user paths, AND whenever `response.headers` emits a `Set-Cookie` referencing `neon-auth.session_token`.
-  - Two concurrent `/api/account/*` requests with the exact same session cookie share a single in-flight `getToken()` call; if `evict()` runs before that call settles, the stale in-flight result is flagged evicted and NEVER written into the cache.
-  - If `evict()` or `clear()` runs while a 401-retry's fresh `getToken()` OR its retry `forwardUpstream()` is in flight (e.g., concurrent `POST /api/auth/sign-out` or `DELETE /api/account`), the 401 retry MUST NOT resurrect the signed-out/erased JWT back into the cache even if AWS `account-front` verifies the JWT statelessly and returns `200`; meanwhile an unrelated user's eviction MUST NOT block committing this session's refreshed JWT.
-- **Expected outcome**: Sign-out and erasure leave zero cached JWT behind (even across concurrent races), while same-session parallel cold requests pay only 1 Neon Auth RTT.
+  - Two concurrent `GET` requests with the same session cookie coalesce onto **1** in-flight `getToken()` call, both receive the result, and `inflightSize` immediately returns to `0` on settlement.
+  - When `inflight.size >= maxInflight` (default `256`), new requests bypass coalescing cleanly and call `getToken()` directly without throwing or growing `inflight` past `maxInflight`.
+  - `DELETE /api/account`, upstream `410`, and `app/api/auth/[...path]/route.js` on sign-out / logout / revoke-session(s) / delete-user / `Set-Cookie` touching `neon-auth.session_token` immediately call `evict(cookieHeader)`, detaching any active in-flight entry for that session so any subsequent read starts a fresh authoritative `getToken()` check (while leaving other users' active flights untouched).
+- **Expected outcome**: Concurrent same-session reads coalesce cleanly under a bounded cap, detach immediately on same-instance sign-out/erasure, and retain zero tokens once settled.
 
 ---
 

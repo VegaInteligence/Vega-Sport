@@ -2,7 +2,7 @@
 // Read only by the route handlers app/api/auth and app/api/account: no layout or page reads a session.
 import { createNeonAuth } from "@neon/auth/next/server";
 import { accountFeatures, neonAuthUrl } from "../services/account-switch.js";
-export { evictSessionForAuthRequest, sessionJwtCache } from "./session-jwt-cache.js";
+export { evictSessionForAuthRequest, sessionTokenCoalescer } from "./session-jwt-cache.js";
 
 let instance = null;
 
