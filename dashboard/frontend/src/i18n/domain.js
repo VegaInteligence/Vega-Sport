@@ -34,6 +34,22 @@ const POSITION_BUCKET_KEYS = Object.freeze({
   centre_forward: "ranking.position.centre_forward",
 });
 
+const METRIC_DESCRIPTION_KEYS = Object.freeze({
+  duelRate: "research.metricDesc.duelRate",
+  passAccuracy: "research.metricDesc.passAccuracy",
+});
+
+/** Resolves a scouting metric's modal description by metric key (preserving ratio formulas and FR definitions). */
+export function localizeMetricDescription(metric, definition, t, glossary, lang = "fr", explainFn) {
+  const descKey = METRIC_DESCRIPTION_KEYS[metric];
+  if (descKey && t) {
+    const translated = t(descKey);
+    if (translated && translated !== descKey) return translated;
+  }
+  if (lang === "fr" && definition?.description) return definition.description;
+  return (explainFn ? explainFn(definition?.label, glossary) : "") || "";
+}
+
 /** Translates a SEASON_METRICS / SCOUT_METRICS key via `metrics.<key>`. */
 export function localizeMetricLabel(key, t, fallback) {
   if (!key) return fallback || "";

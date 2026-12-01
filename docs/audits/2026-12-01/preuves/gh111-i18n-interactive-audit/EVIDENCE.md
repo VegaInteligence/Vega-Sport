@@ -55,8 +55,8 @@ mkdir -p "$OUT_DIR"
 | --- | ---: | ---: | --- |
 | Total CSS | `122.52 KiB` | `<= 160 KiB` | PASS |
 | Max CSS chunk | `18.49 KiB` | `<= 32 KiB` | PASS |
-| Max JS chunk | `87.38 KiB` | `<= 110 KiB` | PASS |
-| Total JS | `1,061.01 KiB` | `<= 1,280 KiB` | PASS |
+| Max JS chunk | `87.56 KiB` | `<= 110 KiB` | PASS |
+| Total JS | `1,061.56 KiB` | `<= 1,280 KiB` | PASS |
 
 ### Suite Playwright réelle (`tests/e2e/i18n.e2e.mjs`)
 - **Résultat global** : **22 / 22 PASS**, `0` échec.

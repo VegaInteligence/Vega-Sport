@@ -1002,4 +1002,6 @@ export default Object.freeze({
   "errors.euroPoolUnavailable": "Grupo europeo no disponible.",
   "errors.accountServerUnreachable": "El servidor de cuentas no responde.",
   "ui.loadingSeason": "Cargando temporada…",
+  "research.metricDesc.passAccuracy": "100 × pases precisos / pases intentados sobre las mismas observaciones.",
+  "research.metricDesc.duelRate": "100 × duelos ganados / (duelos ganados + perdidos) sobre las mismas observaciones.",
 });

@@ -14,7 +14,7 @@ import { number } from "../services/format.js";
 import { Card, Empty, Modal } from "./UI.jsx";
 import Icon from "./Icon.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
-import { localizeMetricLabel } from "../i18n/domain.js";
+import { localizeMetricDescription, localizeMetricLabel } from "../i18n/domain.js";
 import { useGlossary } from "../i18n/glossary-client.js";
 
 /**
@@ -159,7 +159,7 @@ export function MetricInfo({ metric, observed, total }) {
   const definition = SCOUT_METRICS[metric];
   if (!definition) return null;
   const label = localizeMetricLabel(metric, t, definition.label);
-  const description = explain(definition.label, glossary) || (lang === "fr" ? definition.description : "");
+  const description = localizeMetricDescription(metric, definition, t, glossary, lang, explain);
   return (
     <>
       <button

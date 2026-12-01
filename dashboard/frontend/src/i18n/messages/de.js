@@ -1002,4 +1002,6 @@ export default Object.freeze({
   "errors.euroPoolUnavailable": "Europäischer Vergleichspool nicht verfügbar.",
   "errors.accountServerUnreachable": "Der Kontoserver antwortet nicht.",
   "ui.loadingSeason": "Saison wird geladen…",
+  "research.metricDesc.passAccuracy": "100 × angekommene Pässe / gespielte Pässe in denselben erfassten Spielen.",
+  "research.metricDesc.duelRate": "100 × gewonnene Zweikämpfe / (gewonnene + verlorene) in denselben erfassten Spielen.",
 });

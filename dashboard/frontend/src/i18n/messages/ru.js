@@ -1002,4 +1002,6 @@ export default Object.freeze({
   "errors.euroPoolUnavailable": "Европейская выборка недоступна.",
   "errors.accountServerUnreachable": "Сервер аккаунтов не отвечает.",
   "ui.loadingSeason": "Загрузка сезона…",
+  "research.metricDesc.passAccuracy": "100 × точные передачи / всего передач по тем же наблюдениям.",
+  "research.metricDesc.duelRate": "100 × выигранные единоборства / (выигранные + проигранные) по тем же наблюдениям.",
 });

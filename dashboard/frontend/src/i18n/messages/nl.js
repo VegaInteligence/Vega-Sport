@@ -1002,4 +1002,6 @@ export default Object.freeze({
   "errors.euroPoolUnavailable": "Europese groep niet beschikbaar.",
   "errors.accountServerUnreachable": "De accountserver reageert niet.",
   "ui.loadingSeason": "Seizoen laden…",
+  "research.metricDesc.passAccuracy": "100 × nauwkeurige passes / verstuurde passes over dezelfde waarnemingen.",
+  "research.metricDesc.duelRate": "100 × gewonnen duels / (gewonnen + verloren duels) over dezelfde waarnemingen.",
 });
