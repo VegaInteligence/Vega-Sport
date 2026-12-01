@@ -2093,9 +2093,19 @@ class DeployFlowTest(unittest.TestCase):
         self.assertEqual(same.aws("s3", "cp"), [], "existing deterministic ZIPs must skip s3 cp via head-object")
         self.assertGreaterEqual(len(same.aws("s3api", "head-object")), 2)
         self.assert_released(same)
-        # 2. BuildKit GHA cache flag invokes `docker buildx build` with cache-from/cache-to/--load then `docker push`.
+        # 2. BuildKit GHA cache flag invokes `docker buildx build` when runtime creds exist, and falls back to `docker build` without them (Codex P1).
+        self.worker_edit("GH340 buildx fallback without runtime creds")
+        no_creds = self.deploy(same.state, {"DEPLOY_BUILDX_CACHE": "type=gha,scope=worker"})
+        self.assert_done(no_creds)
+        self.assertEqual([c["argv"] for c in no_creds.calls if c["tool"] == "docker" and c["argv"][:2] == ["buildx", "build"]], [])
+        self.assertEqual(len(no_creds.built()), 1)
+        self.assert_released(no_creds)
         self.worker_edit("GH340 buildx cache probe")
-        cached = self.deploy(same.state, {"DEPLOY_BUILDX_CACHE": "type=gha,scope=worker"})
+        cached = self.deploy(no_creds.state, {
+            "DEPLOY_BUILDX_CACHE": "type=gha,scope=worker",
+            "ACTIONS_RUNTIME_TOKEN": "test-runtime-token",
+            "ACTIONS_RESULTS_URL": "https://results-receiver.actions.githubusercontent.com/",
+        })
         self.assert_done(cached)
         buildx_calls = [c["argv"] for c in cached.calls if c["tool"] == "docker" and c["argv"][:2] == ["buildx", "build"]]
         self.assertEqual(len(buildx_calls), 1, buildx_calls)

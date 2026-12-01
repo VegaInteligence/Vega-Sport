@@ -321,6 +321,12 @@ class WorkflowTest(unittest.TestCase):
         # Unknown shard is refused.
         bad = subprocess.run([sys.executable, str(ROOT / "backend/ci/api_suites.py"), "api-9"], capture_output=True, text=True)
         self.assertNotEqual(bad.returncode, 0)
+        # Wrong local DB must be refused BEFORE invoking seed.py (CI-3 / Codex P2).
+        import os
+        wrong_db_env = {**os.environ, "VEGA_V2_API_NODE_TEST_DSN": "postgresql://postgres:pw@127.0.0.1:5432/vega_v2_panna_test"}
+        wrong_db = subprocess.run([sys.executable, str(ROOT / "backend/ci/api_suites.py"), "api-1"], env=wrong_db_env, capture_output=True, text=True)
+        self.assertNotEqual(wrong_db.returncode, 0)
+        self.assertIn("dedicated local API test DB required", wrong_db.stderr)
 
     def test_n_test_databases_filters_per_part(self):
         import test_databases
@@ -375,6 +381,11 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("cache: 'npm'", CI)
         self.assertIn("--part", CI)
         self.assertRegex(CI, r"test_panna")
+        # Deploy workflow exposes GHA cache runtime credentials before inline docker buildx (DEP-5 / Codex P1).
+        deploy_yml = (ROOT / ".github/workflows/deploy.yml").read_text()
+        self.assertIn("docker/setup-buildx-action@v3", deploy_yml)
+        self.assertIn("crazy-max/ghaction-github-runtime@", deploy_yml)
+        self.assertIn("DEPLOY_BUILDX_CACHE: type=gha,scope=worker", deploy_yml)
 
 
 if __name__ == "__main__":

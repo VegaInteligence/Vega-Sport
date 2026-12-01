@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from changed_suites import PARTS  # noqa: E402
@@ -49,6 +50,13 @@ def part_files(name, start=API_TESTS, weights=None):
     return [p for p in found if where[f"api/{p.name}"] == int(number)]
 
 
+def validate_api_dsn(dsn):
+    """Enforce the same dedicated local API test DB boundary as context.mjs before invoking seed.py."""
+    target = urlparse(dsn)
+    if target.hostname not in {"localhost", "127.0.0.1", "::1"} or target.path != "/vega_v2_api_node_test":
+        raise ValueError(f"dedicated local API test DB required (got {target.hostname!r} {target.path!r})")
+
+
 def main(argv):
     if not argv or argv[0] not in names() or argv[1:] not in ([], ["--list"]):
         sys.exit("usage: api_suites.py " + "|".join(names()) + " [--list]")
@@ -61,6 +69,11 @@ def main(argv):
     env = dict(os.environ)
     dsn = env.get("VEGA_V2_API_NODE_TEST_DSN")
     if dsn:
+        try:
+            validate_api_dsn(dsn)
+        except ValueError as exc:
+            sys.stderr.write(f"api_suites: {exc}\n")
+            return 1
         prep = subprocess.run(
             [sys.executable, str(API_TESTS / "seed.py"), "--prepare", dsn],
             capture_output=True,

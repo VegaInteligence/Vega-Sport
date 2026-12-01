@@ -614,13 +614,21 @@ logins_revision() {
 # The worker's image $IMAGE in the registry (step 3, and a worker-only run's): reused when the registry holds it (no build,
 # no push), built and pushed when it answers ImageNotFoundException; any other answer stops the run with nothing stopped.
 # When DEPLOY_BUILDX_CACHE is set (e.g. type=gha,scope=worker in deploy.yml), uses BuildKit layer caching with safe
-# local fallback to `docker build`.
+# fallback to `docker build` when unset or when GHA cache runtime credentials are not exposed in the environment.
+use_buildx_cache() {
+  [ -n "${DEPLOY_BUILDX_CACHE:-}" ] || return 1
+  case "$DEPLOY_BUILDX_CACHE" in
+    *type=gha*)
+      [ -n "${ACTIONS_RUNTIME_TOKEN:-}" ] && { [ -n "${ACTIONS_RESULTS_URL:-}" ] || [ -n "${ACTIONS_CACHE_URL:-}" ]; } ;;
+    *) return 0 ;;
+  esac
+}
 push_image() {
   if call ecr describe-images --repository-name vega-v2-worker --image-ids imageTag="$IMAGE" --query 'imageDetails[0].imageDigest' --output text; then
     echo "worker image $IMAGE: in the registry, reused (no build, no push)"
   elif [ "$AWS_CODE" = ImageNotFoundException ]; then
     aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
-    if [ -n "${DEPLOY_BUILDX_CACHE:-}" ]; then
+    if use_buildx_cache; then
       docker buildx build --platform linux/arm64 -f backend/Dockerfile \
         --cache-from "$DEPLOY_BUILDX_CACHE" --cache-to "$DEPLOY_BUILDX_CACHE,mode=max" \
         --load -t "$REGISTRY/vega-v2-worker:$IMAGE" .
