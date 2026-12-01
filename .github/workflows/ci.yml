@@ -290,37 +290,11 @@ jobs:
             backend/api/package-lock.json
             backend/account/package-lock.json
       - run: npm ci --prefix backend/api
-      - run: python3 infra/aws/package_api.py "$RUNNER_TEMP/api"
-      # GET /live/matches/{id}: its own function, the runtime's AWS SDK left out of the bundle.
-      - run: python3 infra/aws/package_api.py "$RUNNER_TEMP/live" live
       # The account API's two functions (backend/account/FAILURE_MODES.md W13): each build runs its own offline check,
       # the front's 503 NOT_CONFIGURED and the store's NOT_CONFIGURED, on the bundled file.
       - run: npm ci --prefix backend/account
-      - run: python3 infra/aws/package_api.py "$RUNNER_TEMP/account" account-front
-      - run: python3 infra/aws/package_api.py "$RUNNER_TEMP/account" account-store
-      - name: Lambda ZIP size budgets
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import os, sys
-          root = Path(os.environ["RUNNER_TEMP"])
-          budgets = [
-              ("api", root / "api", 512 * 1024),
-              ("live", root / "live", 128 * 1024),
-              ("account", root / "account", 256 * 1024),
-          ]
-          failed = []
-          for label, folder, limit in budgets:
-              zips = sorted(folder.glob("*.zip"))
-              if not zips:
-                  failed.append(f"{label}: no zip built")
-              for z in zips:
-                  size = z.stat().st_size
-                  print(f"{label} ({z.name}): {size} bytes (budget {limit} bytes)")
-                  if size > limit:
-                      failed.append(f"{label} {z.name}: {size} > {limit}")
-          if failed:
-              sys.exit("Lambda ZIP budget exceeded:\n" + "\n".join(failed))
-          PY
+      # GH #203 (D10) & GH #209: build all 4 deterministic Lambda ZIPs, enforce size budgets, and write manifest.json.
+      - name: Lambda packages and ZIP size budgets
+        run: python3 infra/aws/package_api.py bundle "$RUNNER_TEMP/packages" --commit "${{ github.sha }}"
       - uses: actions/upload-artifact@v7
-        with: {name: api-package, path: '${{ runner.temp }}/api/*.zip', retention-days: 14}
+        with: {name: lambda-packages, path: '${{ runner.temp }}/packages/', retention-days: 14}

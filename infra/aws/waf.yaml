@@ -10,6 +10,13 @@ Parameters:
     Default: Count
     AllowedValues: [Count, Block]
     Description: 'Count: the rules only count the requests over their limit (metrics, samples). Block: those requests get a 429.'
+  ProbeRules:
+    Type: String
+    Default: auto
+    AllowedValues: [auto, on, off]
+    Description: >-
+      auto: include the two $1/mo counting probe rules (500 and 3000) in Mode=Count and omit them
+      in Mode=Block (GH #191). on: always include probes. off: omit probes.
   ApiLimit:
     Type: Number
     Default: 1500
@@ -51,6 +58,9 @@ Rules:
         AssertDescription: A web ACL of CloudFront scope is created in us-east-1 only.
 Conditions:
   Blocking: !Equals [!Ref Mode, Block]
+  IncludeProbes: !Or
+    - !Equals [!Ref ProbeRules, on]
+    - !And [!Equals [!Ref ProbeRules, auto], !Not [!Condition Blocking]]
   HasSiteKey: !Not [!Equals [!Ref SiteKey, '']]
   HasPreviousSiteKey: !And [!Condition HasSiteKey, !Not [!Equals [!Ref PreviousSiteKey, '']]]
 Resources:
@@ -66,57 +76,63 @@ Resources:
           ContentType: APPLICATION_JSON
           Content: '{"ok":false,"available":false,"error":{"code":"RATE_LIMITED","message":"Trop de requêtes. Réessayez dans un instant.","retry":true}}'
       # Rules in order: the two probes only ever count (they bracket ApiLimit, to choose
-      # it on a week of real traffic), then the two limits Mode sets. Each rule counts the
-      # requests of one address (the viewer's, as CloudFront sees it: never a header the
-      # viewer writes) over the last 5 minutes. SiteKeyExempt: the requests that carry the
-      # site's key are left out of every count, when a key is set.
+      # it on a week of real traffic; omitted automatically in Mode=Block or ProbeRules=off, GH #191),
+      # then the two limits Mode sets. Each rule counts the requests of one address (the viewer's,
+      # as CloudFront sees it: never a header the viewer writes) over the last 5 minutes.
+      # SiteKeyExempt: the requests that carry the site's key are left out of every count, when a key is set.
       Rules:
-        - Name: vega-v2-api-probe-500
-          Priority: 0
-          Action: {Count: {}}
-          Statement:
-            RateBasedStatement:
-              Limit: 500
-              EvaluationWindowSec: 300
-              AggregateKeyType: IP
-              ScopeDownStatement: !If
-                - HasSiteKey  # SiteKeyExempt
-                - AndStatement:
-                    Statements:
-                      - NotStatement: {Statement: {ByteMatchStatement: {FieldToMatch: {UriPath: {}}, PositionalConstraint: STARTS_WITH, SearchString: /data/, TextTransformations: [{Priority: 0, Type: NONE}]}}}
-                      - NotStatement:
-                          Statement: !If
-                            - HasPreviousSiteKey
-                            - OrStatement:
-                                Statements:
-                                  - ByteMatchStatement: {FieldToMatch: {SingleHeader: {Name: x-vega-edge-key}}, PositionalConstraint: EXACTLY, SearchString: !Ref SiteKey, TextTransformations: [{Priority: 0, Type: NONE}]}
-                                  - ByteMatchStatement: {FieldToMatch: {SingleHeader: {Name: x-vega-edge-key}}, PositionalConstraint: EXACTLY, SearchString: !Ref PreviousSiteKey, TextTransformations: [{Priority: 0, Type: NONE}]}
-                            - {ByteMatchStatement: {FieldToMatch: {SingleHeader: {Name: x-vega-edge-key}}, PositionalConstraint: EXACTLY, SearchString: !Ref SiteKey, TextTransformations: [{Priority: 0, Type: NONE}]}}
-                - NotStatement: {Statement: {ByteMatchStatement: {FieldToMatch: {UriPath: {}}, PositionalConstraint: STARTS_WITH, SearchString: /data/, TextTransformations: [{Priority: 0, Type: NONE}]}}}
-          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: vega-v2-api-probe-500}
-        - Name: vega-v2-api-probe-3000
-          Priority: 1
-          Action: {Count: {}}
-          Statement:
-            RateBasedStatement:
-              Limit: 3000
-              EvaluationWindowSec: 300
-              AggregateKeyType: IP
-              ScopeDownStatement: !If
-                - HasSiteKey  # SiteKeyExempt
-                - AndStatement:
-                    Statements:
-                      - NotStatement: {Statement: {ByteMatchStatement: {FieldToMatch: {UriPath: {}}, PositionalConstraint: STARTS_WITH, SearchString: /data/, TextTransformations: [{Priority: 0, Type: NONE}]}}}
-                      - NotStatement:
-                          Statement: !If
-                            - HasPreviousSiteKey
-                            - OrStatement:
-                                Statements:
-                                  - ByteMatchStatement: {FieldToMatch: {SingleHeader: {Name: x-vega-edge-key}}, PositionalConstraint: EXACTLY, SearchString: !Ref SiteKey, TextTransformations: [{Priority: 0, Type: NONE}]}
-                                  - ByteMatchStatement: {FieldToMatch: {SingleHeader: {Name: x-vega-edge-key}}, PositionalConstraint: EXACTLY, SearchString: !Ref PreviousSiteKey, TextTransformations: [{Priority: 0, Type: NONE}]}
-                            - {ByteMatchStatement: {FieldToMatch: {SingleHeader: {Name: x-vega-edge-key}}, PositionalConstraint: EXACTLY, SearchString: !Ref SiteKey, TextTransformations: [{Priority: 0, Type: NONE}]}}
-                - NotStatement: {Statement: {ByteMatchStatement: {FieldToMatch: {UriPath: {}}, PositionalConstraint: STARTS_WITH, SearchString: /data/, TextTransformations: [{Priority: 0, Type: NONE}]}}}
-          VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: vega-v2-api-probe-3000}
+        - !If
+          - IncludeProbes
+          - Name: vega-v2-api-probe-500
+            Priority: 0
+            Action: {Count: {}}
+            Statement:
+              RateBasedStatement:
+                Limit: 500
+                EvaluationWindowSec: 300
+                AggregateKeyType: IP
+                ScopeDownStatement: !If
+                  - HasSiteKey  # SiteKeyExempt
+                  - AndStatement:
+                      Statements:
+                        - NotStatement: {Statement: {ByteMatchStatement: {FieldToMatch: {UriPath: {}}, PositionalConstraint: STARTS_WITH, SearchString: /data/, TextTransformations: [{Priority: 0, Type: NONE}]}}}
+                        - NotStatement:
+                            Statement: !If
+                              - HasPreviousSiteKey
+                              - OrStatement:
+                                  Statements:
+                                    - ByteMatchStatement: {FieldToMatch: {SingleHeader: {Name: x-vega-edge-key}}, PositionalConstraint: EXACTLY, SearchString: !Ref SiteKey, TextTransformations: [{Priority: 0, Type: NONE}]}
+                                    - ByteMatchStatement: {FieldToMatch: {SingleHeader: {Name: x-vega-edge-key}}, PositionalConstraint: EXACTLY, SearchString: !Ref PreviousSiteKey, TextTransformations: [{Priority: 0, Type: NONE}]}
+                              - {ByteMatchStatement: {FieldToMatch: {SingleHeader: {Name: x-vega-edge-key}}, PositionalConstraint: EXACTLY, SearchString: !Ref SiteKey, TextTransformations: [{Priority: 0, Type: NONE}]}}
+                  - NotStatement: {Statement: {ByteMatchStatement: {FieldToMatch: {UriPath: {}}, PositionalConstraint: STARTS_WITH, SearchString: /data/, TextTransformations: [{Priority: 0, Type: NONE}]}}}
+            VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: vega-v2-api-probe-500}
+          - !Ref 'AWS::NoValue'
+        - !If
+          - IncludeProbes
+          - Name: vega-v2-api-probe-3000
+            Priority: 1
+            Action: {Count: {}}
+            Statement:
+              RateBasedStatement:
+                Limit: 3000
+                EvaluationWindowSec: 300
+                AggregateKeyType: IP
+                ScopeDownStatement: !If
+                  - HasSiteKey  # SiteKeyExempt
+                  - AndStatement:
+                      Statements:
+                        - NotStatement: {Statement: {ByteMatchStatement: {FieldToMatch: {UriPath: {}}, PositionalConstraint: STARTS_WITH, SearchString: /data/, TextTransformations: [{Priority: 0, Type: NONE}]}}}
+                        - NotStatement:
+                            Statement: !If
+                              - HasPreviousSiteKey
+                              - OrStatement:
+                                  Statements:
+                                    - ByteMatchStatement: {FieldToMatch: {SingleHeader: {Name: x-vega-edge-key}}, PositionalConstraint: EXACTLY, SearchString: !Ref SiteKey, TextTransformations: [{Priority: 0, Type: NONE}]}
+                                    - ByteMatchStatement: {FieldToMatch: {SingleHeader: {Name: x-vega-edge-key}}, PositionalConstraint: EXACTLY, SearchString: !Ref PreviousSiteKey, TextTransformations: [{Priority: 0, Type: NONE}]}
+                              - {ByteMatchStatement: {FieldToMatch: {SingleHeader: {Name: x-vega-edge-key}}, PositionalConstraint: EXACTLY, SearchString: !Ref SiteKey, TextTransformations: [{Priority: 0, Type: NONE}]}}
+                  - NotStatement: {Statement: {ByteMatchStatement: {FieldToMatch: {UriPath: {}}, PositionalConstraint: STARTS_WITH, SearchString: /data/, TextTransformations: [{Priority: 0, Type: NONE}]}}}
+            VisibilityConfig: {SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: vega-v2-api-probe-3000}
+          - !Ref 'AWS::NoValue'
         - Name: vega-v2-api-per-ip
           Priority: 2
           Action: !If
@@ -187,3 +203,4 @@ Resources:
 Outputs:
   WebAclArn: {Value: !GetAtt WebAcl.Arn}
   Mode: {Value: !Ref Mode}
+  ProbeRules: {Value: !If [IncludeProbes, on, off]}

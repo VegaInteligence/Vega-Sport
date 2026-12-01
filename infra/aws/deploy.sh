@@ -38,10 +38,169 @@
 # Deploy's state: s3://vega-v2-deploy-state-<account>-<region>/state.json, in the roles stack's bucket
 # (GH157.3); another run's is taken over only once that run is known dead (infra/aws/README.md, Takeover and first install).
 # VI-35: WAF_MODE (Count or Block; unset, the web ACL keeps its mode, Count the first time).
+# GH191 (C7): WAF_PROBES (auto, on or off; unset, the web ACL keeps its ProbeRules, auto the first time).
+# GH203 (D10): PREBUILT_PACKAGES_DIR (directory holding manifest.json and verified CI Lambda ZIPs; optional).
 # GH220: SMOKE_TEAM and SMOKE_PLAYER, both or neither (public ids t_… and p_…): the club and the player step 12 follows;
 # unset, it follows the home's player of the week and the team of his match (infra/aws/smoke-favourites.mjs).
 set -euo pipefail
 export AWS_REGION=${AWS_REGION:-us-east-2}
+# Pure helpers placed before execution so tests can source them cleanly (VEGA_V2_SOURCE_HELPERS=1).
+# Track parallel subshells (reconcile, SSM revisions, Wave 1, Wave 2, smoke tail) and drain/terminate them BEFORE releasing the Deploy state lock (DEP-6 / DEP-W2-3).
+BG_PIDS=()
+BG_TMPDIR=
+kill_tree() {
+  local parent=$1 child
+  if command -v pgrep >/dev/null 2>&1; then
+    for child in $(pgrep -P "$parent" 2>/dev/null || true); do
+      kill_tree "$child"
+    done
+  fi
+  kill -TERM "$parent" 2>/dev/null || true
+}
+stop_bg_jobs() {
+  local pid
+  if [ ${#BG_PIDS[@]} -gt 0 ]; then
+    for pid in "${BG_PIDS[@]}"; do
+      kill_tree "$pid"
+    done
+    for pid in "${BG_PIDS[@]}"; do
+      wait "$pid" 2>/dev/null || true
+    done
+    BG_PIDS=()
+  fi
+  if [ -n "$BG_TMPDIR" ]; then
+    rm -rf "$BG_TMPDIR"
+    BG_TMPDIR=
+  fi
+}
+# A call whose error matters (GH157): its output in AWS_OUT; failed, the error's code (the CLI's « An error occurred
+# (<Code>) ») in AWS_CODE and its message in AWS_ERROR. A refusal is never read as an absence.
+call() {
+  local err
+  err=$(mktemp)
+  if AWS_OUT=$(aws "$@" 2>"$err"); then AWS_CODE=; AWS_ERROR=; rm -f "$err"; return 0; fi
+  AWS_CODE=$(sed -n 's/.*An error occurred (\([A-Za-z0-9]*\)).*/\1/p' "$err" | head -n 1)
+  AWS_ERROR=$(tr '\n' ' ' <"$err" | cut -c1-300)
+  rm -f "$err"
+  [ -n "$AWS_CODE" ] || AWS_CODE=Unknown
+  return 1
+}
+sha256() { openssl dgst -sha256 -r "$@" | cut -d' ' -f1; }
+# Read SSM parameter metadata (Version + LastModifiedDate, never WithDecryption) for a list of names in argument order
+# (DEP-W2-1): single-session boto3 get_parameter() fast-path (single-parameter API only, matching DeployRole's
+# ssm:GetParameter grant) with seamless fallback to parallel CLI get-parameter subshells when FAKE_STATE is set,
+# boto3 is absent, or workstation credentials use `aws login`. Real SSM/IAM errors fail loudly.
+SSM_VERSIONS=
+ssm_versions() {
+  SSM_VERSIONS=
+  [ $# -gt 0 ] || return 0
+  local out code ssm_dir idx=0 name names=() pids=() i rc val err_code
+  if [ -z "${FAKE_STATE:-}" ] && command -v python3 >/dev/null 2>&1; then
+    code=0
+    out=$(python3 - "$@" <<'PY'
+import os, sys
+
+try:
+    import boto3
+except ImportError:
+    sys.exit(42)
+
+try:
+    session = boto3.Session()
+    if session.get_credentials() is None:
+        sys.exit(42)
+    client = session.client("ssm", region_name=os.environ.get("AWS_REGION") or None)
+except Exception as err:
+    if any(k in type(err).__name__ for k in ("Cred", "SSO", "Token")):
+        sys.exit(42)
+    print(f"deploy: could not initialize SSM client ({type(err).__name__}): {err}", file=sys.stderr)
+    sys.exit(1)
+
+lines = []
+for param_name in sys.argv[1:]:
+    try:
+        resp = client.get_parameter(Name=param_name)
+    except Exception as err:
+        resp_err = getattr(err, "response", None)
+        if isinstance(resp_err, dict) and isinstance(resp_err.get("Error"), dict):
+            err_code = resp_err["Error"].get("Code") or "Unknown"
+            print(f"deploy: the version of {param_name} could not be read ({err_code})", file=sys.stderr)
+            sys.exit(1)
+        if any(k in type(err).__name__ for k in ("Cred", "SSO", "Token")):
+            sys.exit(42)
+        print(f"deploy: the version of {param_name} could not be read ({type(err).__name__})", file=sys.stderr)
+        sys.exit(1)
+    p = resp["Parameter"]
+    ts = p["LastModifiedDate"].astimezone().isoformat()
+    lines.append(f"{param_name} {p['Version']}\t{ts}")
+
+sys.stdout.write("\n".join(lines) + "\n")
+PY
+    ) || code=$?
+    if [ "$code" = 0 ]; then
+      SSM_VERSIONS="$out"$'\n'
+      return 0
+    elif [ "$code" != 42 ]; then
+      exit 1
+    fi
+  fi
+  ssm_dir=$(mktemp -d)
+  BG_TMPDIR=$ssm_dir
+  BG_PIDS=()
+  for name in "$@"; do
+    idx=$((idx + 1))
+    names+=("$name")
+    (
+      trap - EXIT INT TERM HUP
+      if call ssm get-parameter --name "$name" --query '[Parameter.Version,Parameter.LastModifiedDate]' --output text; then
+        printf '%s' "$AWS_OUT" >"$ssm_dir/$idx.out"
+      else
+        printf '%s' "$AWS_CODE" >"$ssm_dir/$idx.code"
+        exit 1
+      fi
+    ) &
+    pids+=("$!")
+    BG_PIDS+=("$!")
+  done
+  local failed_name= failed_code=
+  for i in "${!pids[@]}"; do
+    rc=0; wait "${pids[$i]}" || rc=$?
+    if [ "$rc" != 0 ] && [ -z "$failed_name" ]; then
+      failed_name=${names[$i]}
+      failed_code=$(cat "$ssm_dir/$((i + 1)).code" 2>/dev/null || echo Unknown)
+    fi
+  done
+  BG_PIDS=()
+  if [ -n "$failed_name" ]; then
+    rm -rf "$ssm_dir"
+    BG_TMPDIR=
+    echo "deploy: the version of $failed_name could not be read ($failed_code)" >&2
+    exit 1
+  fi
+  for i in "${!names[@]}"; do
+    val=$(cat "$ssm_dir/$((i + 1)).out")
+    SSM_VERSIONS+="${names[$i]} $val"$'\n'
+  done
+  rm -rf "$ssm_dir"
+  BG_TMPDIR=
+}
+# What the services read from SSM, by version only (no value): a rotation gives another revision, which replaces their
+# tasks once so that they read it (step 2); a worker-only run compares it with the stack's (VI-135). ODDS: the optional
+# /vega/v2/odds-api-key (The Odds API, bookmakers' odds of the coming matches), created once.
+secrets_revision() {
+  ssm_versions "$@"
+  SECRETS=$(printf '%s' "$SSM_VERSIONS" | sha256)
+}
+# What ensure_logins() in migrate.py writes to PostgreSQL, by SSM metadata only (no value): a rotation of ANY
+# DB login password (including /vega/v2/password-read, which SecretsRevision does not cover) or a change in
+# Account/Panna login state changes LOGINS_SHA so Step 4 runs ensure_logins() instead of skipping (GH340 / DEP-2).
+logins_revision() {
+  local acc=$1 pan=$2
+  shift 2
+  ssm_versions "$@"
+  LOGINS_SHA=$(printf 'account=%s\npanna=%s\n%s' "$acc" "$pan" "$SSM_VERSIONS" | sha256)
+}
+[ "${VEGA_V2_SOURCE_HELPERS:-}" = 1 ] && return 0
 ACCOUNT=361769570630
 REGISTRY="$ACCOUNT.dkr.ecr.$AWS_REGION.amazonaws.com"
 RELEASES="vega-v2-releases-$ACCOUNT-$AWS_REGION"
@@ -58,6 +217,14 @@ case "$COMPONENTS" in all|api|worker|alerts|auto) ;; *) echo "DEPLOY_COMPONENTS 
 # reads: backend, infra, and dashboard for the site's files the image and the read API share.
 if [ -z "${VEGA_V2_DEPLOY_EXPORT:-}" ]; then
   git_dir=$(git rev-parse --absolute-git-dir 2>/dev/null || true)
+  prebuilt_abs=
+  if [ -n "${PREBUILT_PACKAGES_DIR:-}" ]; then
+    if [ -d "$PREBUILT_PACKAGES_DIR" ]; then
+      prebuilt_abs=$(cd "$PREBUILT_PACKAGES_DIR" && pwd)
+    else
+      prebuilt_abs=$PREBUILT_PACKAGES_DIR
+    fi
+  fi
   export_dir=$(mktemp -d)
   trap 'rm -rf "$export_dir"' EXIT
   git archive --format=tar "$TAG" backend infra dashboard | tar -xf - -C "$export_dir"
@@ -72,7 +239,7 @@ if [ -z "${VEGA_V2_DEPLOY_EXPORT:-}" ]; then
       exit 1
     fi
   fi
-  (cd "$export_dir" && IMAGE_TAG=$TAG VEGA_V2_DEPLOY_EXPORT=1 VEGA_V2_DEPLOY_GIT_DIR="$git_dir" bash infra/aws/deploy.sh)
+  (cd "$export_dir" && IMAGE_TAG=$TAG VEGA_V2_DEPLOY_EXPORT=1 VEGA_V2_DEPLOY_GIT_DIR="$git_dir" PREBUILT_PACKAGES_DIR="$prebuilt_abs" bash infra/aws/deploy.sh)
   exit
 fi
 COUNT=${WORKER_DESIRED_COUNT:-keep}
@@ -80,6 +247,7 @@ case "$COUNT" in 0|1|keep) ;; *) echo "WORKER_DESIRED_COUNT is 0, 1 or keep" >&2
 MIGRATE_ROUNDS=${MIGRATE_WAIT_ROUNDS:-6}
 case "$MIGRATE_ROUNDS" in [1-9]|[1-9][0-9]) ;; *) echo "MIGRATE_WAIT_ROUNDS is 1 to 99" >&2; exit 1 ;; esac
 case "${BACKFILL_DESIRED_COUNT:-}" in ""|0|1) ;; *) echo "BACKFILL_DESIRED_COUNT is 0 or 1" >&2; exit 1 ;; esac
+case "${WAF_PROBES:-}" in ""|auto|on|off) ;; *) echo "WAF_PROBES is auto, on or off" >&2; exit 1 ;; esac
 # VI-135: what this run deploys: all (the default), api, worker, alerts or auto. A partial run refuses what it would
 # not do rather than leave it undone in silence.
 if [ "$COMPONENTS" = worker ] || [ "$COMPONENTS" = api ] || [ "$COMPONENTS" = alerts ]; then
@@ -87,6 +255,7 @@ if [ "$COMPONENTS" = worker ] || [ "$COMPONENTS" = api ] || [ "$COMPONENTS" = al
   [ "${IMPORT_ARCHIVES:-false}" = true ] && asked+=" IMPORT_ARCHIVES=true (the archive import);"
   [ -n "${BACKFILL_DESIRED_COUNT:-}" ] && asked+=" BACKFILL_DESIRED_COUNT (the backfill keeps the stack's count);"
   [ "$COMPONENTS" != api ] && [ -n "${WAF_MODE:-}" ] && asked+=" WAF_MODE (the web ACL);"
+  [ "$COMPONENTS" != api ] && [ -n "${WAF_PROBES:-}" ] && asked+=" WAF_PROBES (the web ACL);"
   [ "$COMPONENTS" != worker ] && [ "$COUNT" != keep ] && asked+=" WORKER_DESIRED_COUNT=$COUNT (the worker keeps the stack's count);"
   if [ -n "$asked" ]; then
     echo "deploy: DEPLOY_COMPONENTS=$COMPONENTS deploys only its own component, and this run asks for more:$asked a full Deploy's (components all); nothing is changed" >&2
@@ -124,19 +293,17 @@ run_task() {
   echo "$task"
 }
 ssm_value() { aws ssm get-parameter --name "$1" ${2:+--with-decryption} --query Parameter.Value --output text 2>/dev/null || true; }
-# A call whose error matters (GH157): its output in AWS_OUT; failed, the error's code (the CLI's « An error occurred
-# (<Code>) ») in AWS_CODE and its message in AWS_ERROR. A refusal is never read as an absence.
-call() {
-  local err
-  err=$(mktemp)
-  if AWS_OUT=$(aws "$@" 2>"$err"); then AWS_CODE=; AWS_ERROR=; rm -f "$err"; return 0; fi
-  AWS_CODE=$(sed -n 's/.*An error occurred (\([A-Za-z0-9]*\)).*/\1/p' "$err" | head -n 1)
-  AWS_ERROR=$(tr '\n' ' ' <"$err" | cut -c1-300)
-  rm -f "$err"
-  [ -n "$AWS_CODE" ] || AWS_CODE=Unknown
+# GH203 (D10): verify and return a prebuilt CI Lambda package for $TAG when PREBUILT_PACKAGES_DIR is set.
+prebuilt_package() {
+  local kind=$1 path
+  [ -n "${PREBUILT_PACKAGES_DIR:-}" ] || return 1
+  if path=$(python3 infra/aws/package_api.py verify "$PREBUILT_PACKAGES_DIR" --commit "$TAG" --kind "$kind" 2>/dev/null); then
+    printf '%s\n' "$path"
+    return 0
+  fi
+  echo "deploy: prebuilt $kind package unavailable or mismatched for $TAG; building locally" >&2
   return 1
 }
-sha256() { openssl dgst -sha256 -r "$@" | cut -d' ' -f1; }
 
 # --- Account API (VI-38; backend/account/DEPLOYMENT.md, FAILURE_MODES.md section 10) ---
 # One switch: SSM /vega/v2/account-deploy (String), on or off, created last by the owner. Absent
@@ -592,32 +759,6 @@ previous_template() {
     return 1
   fi
 }
-# What the services read from SSM, by version only (no value): a rotation gives another revision, which replaces their
-# tasks once so that they read it (step 2); a worker-only run compares it with the stack's (VI-135). ODDS: the optional
-# /vega/v2/odds-api-key (The Odds API, bookmakers' odds of the coming matches), created once.
-secrets_revision() {
-  local name revision=
-  for name in "$@"; do
-    call ssm get-parameter --name "$name" --query '[Parameter.Version,Parameter.LastModifiedDate]' --output text ||
-      { echo "deploy: the version of $name could not be read ($AWS_CODE)" >&2; exit 1; }
-    revision+="$name $AWS_OUT"$'\n'
-  done
-  SECRETS=$(printf '%s' "$revision" | sha256)
-}
-# What ensure_logins() in migrate.py writes to PostgreSQL, by SSM metadata only (no value): a rotation of ANY
-# DB login password (including /vega/v2/password-read, which SecretsRevision does not cover) or a change in
-# Account/Panna login state changes LOGINS_SHA so Step 4 runs ensure_logins() instead of skipping (GH340 / DEP-2).
-logins_revision() {
-  local acc=$1 pan=$2 name revision
-  shift 2
-  revision="account=$acc"$'\n'"panna=$pan"$'\n'
-  for name in "$@"; do
-    call ssm get-parameter --name "$name" --query '[Parameter.Version,Parameter.LastModifiedDate]' --output text ||
-      { echo "deploy: the version of $name could not be read ($AWS_CODE)" >&2; exit 1; }
-    revision+="$name $AWS_OUT"$'\n'
-  done
-  LOGINS_SHA=$(printf '%s' "$revision" | sha256)
-}
 # The worker's image $IMAGE in the registry (step 3, and a worker-only run's): reused when the registry holds it (no build,
 # no push), built and pushed when it answers ImageNotFoundException; any other answer stops the run with nothing stopped.
 # When DEPLOY_BUILDX_CACHE is set (e.g. type=gha,scope=worker in deploy.yml), uses BuildKit layer caching with safe
@@ -676,34 +817,6 @@ restorable() {
   call cloudformation describe-stacks --stack-name vega-v2-worker --query "Stacks[0].Parameters[?ParameterKey=='TemplateDigest'].ParameterValue" --output text || return 1
   digest=$AWS_OUT
   [ "$image" = "$STATE_BEFORE_IMAGE" ] && [ "$digest" = "$STATE_BEFORE_DIGEST" ]
-}
-# Track parallel subshells (reconcile, Wave 1, Wave 2) and drain/terminate them BEFORE releasing the Deploy state lock (DEP-6).
-BG_PIDS=()
-BG_TMPDIR=
-kill_tree() {
-  local parent=$1 child
-  if command -v pgrep >/dev/null 2>&1; then
-    for child in $(pgrep -P "$parent" 2>/dev/null || true); do
-      kill_tree "$child"
-    done
-  fi
-  kill -TERM "$parent" 2>/dev/null || true
-}
-stop_bg_jobs() {
-  local pid
-  if [ ${#BG_PIDS[@]} -gt 0 ]; then
-    for pid in "${BG_PIDS[@]}"; do
-      kill_tree "$pid"
-    done
-    for pid in "${BG_PIDS[@]}"; do
-      wait "$pid" 2>/dev/null || true
-    done
-    BG_PIDS=()
-  fi
-  if [ -n "$BG_TMPDIR" ]; then
-    rm -rf "$BG_TMPDIR"
-    BG_TMPDIR=
-  fi
 }
 # On any failure: stopped services whose image and template are confirmed unchanged (restorable) are restored at once to
 # their saved counts, after the state is written again (still this run's); otherwise they stay stopped with those counts
@@ -1181,7 +1294,11 @@ fi
 deploy_live_stack() {
   local live_zip live_key now_epoch live_expires expires live_image existing_live_image
   echo "== 6. Live: store, broadcast, full-state read, ingestor schedule (provider '${LIVE_PROVIDER:-}', $([ -n "${LIVE_PROVIDER:-}" ] && echo on || echo off))"
-  live_zip=$(python3 infra/aws/package_api.py "${RUNNER_TEMP:-$(mktemp -d)}/live-package" live | tail -1)
+  if live_zip=$(prebuilt_package live); then
+    echo "live package $(basename "$live_zip"): reused from CI artifact"
+  else
+    live_zip=$(python3 infra/aws/package_api.py "${RUNNER_TEMP:-$(mktemp -d)}/live-package" live | tail -1)
+  fi
   live_key="releases/v2-live/$(basename "$live_zip")"
   upload_release "$live_zip" "$live_key"
   # GH #198: reuse ApiKeyExpires while >= 300 days remain (AppSync allows 365 at most) and keep the existing
@@ -1206,19 +1323,24 @@ deploy_live_stack() {
     --parameter-overrides ImageTag="$live_image" ReleaseKey="$live_key" ApiKeyExpires="$expires" LiveProvider="${LIVE_PROVIDER:-}"
 }
 deploy_api_pkg_and_waf() {
-  local out_dir=$1 zip local_key waf_mode local_acl
+  local out_dir=$1 zip local_key waf_mode waf_probes local_acl
   echo "== 7. Read API package"
-  npm ci --prefix backend/api >/dev/null
-  zip=$(python3 infra/aws/package_api.py "${RUNNER_TEMP:-$(mktemp -d)}/api-package" | tail -1)
+  if zip=$(prebuilt_package api); then
+    echo "read API package $(basename "$zip"): reused from CI artifact"
+  else
+    npm ci --prefix backend/api >/dev/null
+    zip=$(python3 infra/aws/package_api.py "${RUNNER_TEMP:-$(mktemp -d)}/api-package" | tail -1)
+  fi
   local_key="releases/v2-api/$(basename "$zip")"
   upload_release "$zip" "$local_key"
   # BEGIN VI-35 web ACL
   # The distribution's per-address limit (waf.yaml). A web ACL of CloudFront scope lives in
   # us-east-1 only. Its mode is kept unless WAF_MODE names one; the site's server key
   # (/vega/v2/edge-key) takes the site's own reads out of the counts.
-  echo "== 7b. Web ACL of the distribution (us-east-1, mode ${WAF_MODE:-kept})"
+  echo "== 7b. Web ACL of the distribution (us-east-1, mode ${WAF_MODE:-kept}, probes ${WAF_PROBES:-kept})"
   waf_mode=(); [ -n "${WAF_MODE:-}" ] && waf_mode=(Mode="$WAF_MODE")
-  stack vega-v2-waf waf.yaml --region us-east-1 --parameter-overrides SiteKey="$edge" ${waf_mode[@]+"${waf_mode[@]}"}
+  waf_probes=(); [ -n "${WAF_PROBES:-}" ] && waf_probes=(ProbeRules="$WAF_PROBES")
+  stack vega-v2-waf waf.yaml --region us-east-1 --parameter-overrides SiteKey="$edge" ${waf_mode[@]+"${waf_mode[@]}"} ${waf_probes[@]+"${waf_probes[@]}"}
   local_acl=$(aws cloudformation describe-stacks --region us-east-1 --stack-name vega-v2-waf \
     --query "Stacks[0].Outputs[?OutputKey=='WebAclArn'].OutputValue" --output text)
   # END VI-35 web ACL
@@ -1370,10 +1492,14 @@ fi
 if [ "$COMPONENTS" = all ] && [ "$ACCOUNT" = on ]; then
   echo "== 11. Account API: front and store (stack vega-v2-account)"
   hold_state
-  npm ci --prefix backend/account >/dev/null
-  account_dir="${RUNNER_TEMP:-$(mktemp -d)}/account-package"
-  front_zip=$(python3 infra/aws/package_api.py "$account_dir" account-front | tail -1)
-  store_zip=$(python3 infra/aws/package_api.py "$account_dir" account-store | tail -1)
+  if front_zip=$(prebuilt_package account-front) && store_zip=$(prebuilt_package account-store); then
+    echo "account packages $(basename "$front_zip"), $(basename "$store_zip"): reused from CI artifact"
+  else
+    npm ci --prefix backend/account >/dev/null
+    account_dir="${RUNNER_TEMP:-$(mktemp -d)}/account-package"
+    front_zip=$(python3 infra/aws/package_api.py "$account_dir" account-front | tail -1)
+    store_zip=$(python3 infra/aws/package_api.py "$account_dir" account-store | tail -1)
+  fi
   front_key="releases/v2-account/$(basename "$front_zip")"
   store_key="releases/v2-account/$(basename "$store_zip")"
   upload_release "$front_zip" "$front_key"
@@ -1396,28 +1522,64 @@ if [ "$COMPONENTS" = all ] && [ "$ACCOUNT" = on ]; then
   echo "account API: $(output vega-v2-account FrontUrl)"
 fi
 # --- end of the account API ---
-# The deployment as served (FAILURE_MODES_OPTIMISATIONS.md, GH202): the release the distribution serves and /api/health,
-# the worker and the backfill on the task definitions just deployed. Each check runs whatever the other answers; a
-# failure ends the run without "done" once step 12 has run too. Everything above stays deployed. The home's personal
-# read is step 12's alone.
+# The deployment as served (FAILURE_MODES_OPTIMISATIONS.md, GH202 / GH257 / GH220.3 / DEP-W2-3): run all three
+# read-only verification probes (11b verify-deploy, 11c smoke-public-reads, 12 smoke-favourites) concurrently,
+# replay their logs in deterministic 11b -> 11c -> 12 order, and report all failures before exiting without "done".
+# Tracked in BG_PIDS/BG_TMPDIR so stop_bg_jobs() drains them before lock release on SIGTERM/SIGHUP.
 release=${key#releases/v2-api/}; release=${release%.zip}
-failed_checks=
+services_arg=
+if [ "$COMPONENTS" != api ]; then
+  services_arg="vega-v2-worker=$COUNT@$(output vega-v2-worker WorkerTaskDefinition),vega-v2-backfill=$BACKFILL@$(output vega-v2-worker BackfillTaskDefinition)"
+fi
+smoke_dir=$(mktemp -d)
+BG_TMPDIR=$smoke_dir
+BG_PIDS=()
+(
+  trap - EXIT INT TERM HUP
+  if [ "$COMPONENTS" = api ]; then
+    node infra/aws/verify-deploy.mjs "$media" --release "$release"
+  else
+    node infra/aws/verify-deploy.mjs "$media" --release "$release" --services "$services_arg"
+  fi
+) >"$smoke_dir/11b.out" 2>"$smoke_dir/11b.err" &
+pid_11b=$!
+BG_PIDS+=("$pid_11b")
+(
+  trap - EXIT INT TERM HUP
+  node infra/aws/smoke-public-reads.mjs --release "$release" ${public_read_flags[@]+"${public_read_flags[@]}"}
+) >"$smoke_dir/11c.out" 2>"$smoke_dir/11c.err" &
+pid_11c=$!
+BG_PIDS+=("$pid_11c")
+(
+  trap - EXIT INT TERM HUP
+  node infra/aws/smoke-favourites.mjs "$media" ${SMOKE_TEAM:+--team "$SMOKE_TEAM"} ${SMOKE_PLAYER:+--player "$SMOKE_PLAYER"}
+) >"$smoke_dir/12.out" 2>"$smoke_dir/12.err" &
+pid_12=$!
+BG_PIDS+=("$pid_12")
+rc_11b=0; wait "$pid_11b" || rc_11b=$?
+rc_11c=0; wait "$pid_11c" || rc_11c=$?
+rc_12=0; wait "$pid_12" || rc_12=$?
+BG_PIDS=()
 if [ "$COMPONENTS" = api ]; then
   echo "== 11b. The deployment as served: the read API's release and /api/health"
-  node infra/aws/verify-deploy.mjs "$media" --release "$release" || failed_checks=11b
 else
   echo "== 11b. The deployment as served: the read API's release, /api/health, the worker and the backfill"
-  node infra/aws/verify-deploy.mjs "$media" --release "$release" \
-    --services "vega-v2-worker=$COUNT@$(output vega-v2-worker WorkerTaskDefinition),vega-v2-backfill=$BACKFILL@$(output vega-v2-worker BackfillTaskDefinition)" || failed_checks=11b
 fi
+[ -s "$smoke_dir/11b.out" ] && cat "$smoke_dir/11b.out"
+[ -s "$smoke_dir/11b.err" ] && cat "$smoke_dir/11b.err" >&2
 echo "== 11c. Public reads of the deployed Lambda (without CloudFront)"
-node infra/aws/smoke-public-reads.mjs --release "$release" ${public_read_flags[@]+"${public_read_flags[@]}"} || failed_checks="${failed_checks:+$failed_checks and }11c"
-# The home's personal read, as the site asks it, for a followed club, player and both, through the distribution
-# (FAILURE_MODES_OPTIMISATIONS.md, GH220.3): each answer 200, private, naming what it was asked to follow. Last, so that
-# a failure leaves everything above deployed; the run then ends here, without "done".
+[ -s "$smoke_dir/11c.out" ] && cat "$smoke_dir/11c.out"
+[ -s "$smoke_dir/11c.err" ] && cat "$smoke_dir/11c.err" >&2
 echo "== 12. The home's personal read (a club, a player, both)"
-node infra/aws/smoke-favourites.mjs "$media" ${SMOKE_TEAM:+--team "$SMOKE_TEAM"} ${SMOKE_PLAYER:+--player "$SMOKE_PLAYER"}
-[ -z "$failed_checks" ] || { echo "deploy: FAILED the checks of step $failed_checks above: everything is deployed; the run ends without done" >&2; exit 1; }
+[ -s "$smoke_dir/12.out" ] && cat "$smoke_dir/12.out"
+[ -s "$smoke_dir/12.err" ] && cat "$smoke_dir/12.err" >&2
+rm -rf "$smoke_dir"
+BG_TMPDIR=
+failed_checks=
+[ "$rc_11b" != 0 ] && failed_checks=11b
+[ "$rc_11c" != 0 ] && failed_checks="${failed_checks:+$failed_checks and }11c"
+[ -z "$failed_checks" ] || echo "deploy: FAILED the checks of step $failed_checks above: everything is deployed; the run ends without done" >&2
+if [ -n "$failed_checks" ] || [ "$rc_12" != 0 ]; then exit 1; fi
 if [ "$COMPONENTS" = api ]; then
   release_state --done deployed.api="$TAG"
 else
