@@ -38,17 +38,23 @@ async function index(params, read) {
   return { edition: Number(edition), matches: rows.map((r) => ({ key: r.key, date: day(r.date), home: r.home, away: r.away })) };
 }
 
+const WORLDCUP_MATCH_SQL = `SELECT h.*,
+  coalesce((SELECT json_agg(json_build_object('role', p.role, 'team_key', p.team_key, 'person', p.person, 'name', p.name, 'country', p.country, 'number', p.number, 'position', p.position, 'starter', p.starter))
+    FROM api.worldcup_match_people p WHERE p.key=h.key), '[]'::json) AS people,
+  coalesce((SELECT json_agg(json_build_object('kind', e.kind, 'team_key', e.team_key, 'person', e.person, 'name', e.name, 'minute', e.minute, 'stoppage', e.stoppage, 'event_key', e.event_key))
+    FROM api.worldcup_match_events e WHERE e.key=h.key), '[]'::json) AS events,
+  coalesce((SELECT json_agg(json_build_object('team_key', k.team_key, 'person', k.person, 'name', k.name, 'converted', k.converted) ORDER BY k.position)
+    FROM api.worldcup_match_kicks k WHERE k.key=h.key), '[]'::json) AS kicks,
+  (SELECT json_build_object('name', s.name, 'url', s.url, 'license', s.license)
+    FROM api.source_revisions s WHERE s.source=$2 LIMIT 1) AS credit
+FROM api.worldcup_match_heads h WHERE h.key = $1`;
+
 async function match(key, params, read) {
   validateParams(params, []);
   if (!KEY.test(key)) reject(400, "Paramètre invalide.");
-  const [head] = await read("SELECT * FROM api.worldcup_match_heads WHERE key = $1", [key]);
+  const [head] = await read(WORLDCUP_MATCH_SQL, [key, CREDIT]);
   if (!head) reject(404, "Ressource introuvable.");
-  const [people, events, kicks, [credit]] = await Promise.all([
-    read("SELECT role, team_key, person, name, country, number, position, starter FROM api.worldcup_match_people WHERE key = $1", [key]),
-    read("SELECT kind, team_key, person, name, minute, stoppage, event_key FROM api.worldcup_match_events WHERE key = $1", [key]),
-    read("SELECT team_key, person, name, converted FROM api.worldcup_match_kicks WHERE key = $1 ORDER BY position", [key]),
-    read("SELECT name, url, license FROM api.source_revisions WHERE source = $1", [CREDIT]),
-  ]);
+  const { people, events, kicks, credit } = head;
   const side = (team) => (team === head.home_team_key ? "home" : team === head.away_team_key ? "away" : null);
   const manager = (team) => people.find((p) => p.role === "manager" && p.team_key === team)?.name ?? null;
   const referee = people.find((p) => p.role === "referee");
