@@ -2320,6 +2320,25 @@ tenth can display different whole numbers. The note's colour uses the same value
 as its label and the existing colour thresholds. The player report's season
 history and the Team of the Round use separate data paths in the coverage audit.
 
+### Raw match-player stats validator (VI-27)
+
+A grade recalculation can change the raw player stats response without changing
+the match revision. Exercise the public GET and HEAD routes on PostgreSQL after
+committing a grade change. Keep the fixture revision constant throughout.
+
+| Situation | Expected |
+|---|---|
+| A conditional GET holds the tag of an older grade and the match revision is identical | 200 with the new precise grade and its current tag |
+| A conditional HEAD holds the tag of an older grade | 200 with the current tag and no body |
+| The client already holds the tag of the unchanged response | GET and HEAD return 304 with the same tag and freshness as the 200 |
+| A client holds the former tag derived from the match revision | 200 with the current tag on the first revalidation |
+| The raw stats family is missing | 404 even with a conditional request |
+
+The response keeps its original statistics and shape. This checks revalidation
+when a cache contacts the API. The existing freshness duration still applies.
+The shared data versions are per source table. A write for another match can
+require a fresh response at its next revalidation, as for the display family.
+
 ## 33. Transfermarkt refreshes keep what was accepted (VI-31, written before the tests)
 
 Batch of [VI-31](https://linear.app/vegainteligence/issue/VI-31), 18 Nov 2026, baseline `1b28961a88`

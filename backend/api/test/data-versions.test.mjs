@@ -43,6 +43,7 @@ const DSN = process.env.VEGA_V2_API_NODE_TEST_DSN;
 const NOW = Date.parse("2025-09-06T12:00:00Z");
 const V2 = /^W\/"([a-z][a-z-]*)-v2-([a-f0-9]{16})-([a-f0-9]{64})"$/;
 const sha = (value) => createHash("sha256").update(value).digest("hex");
+const MATCH_PLAYERS = "/api/matches/m_aaaaa1/players";
 let owner;
 before(async () => {
   if (skip) return;
@@ -62,7 +63,7 @@ function fresh(read = context.reader.read) {
     statements.length = 0;
     const response = await handle(new Request("https://api.test" + path, { headers, method }));
     heldTag(headers, response);
-    const text = response.status === 304 || method === "HEAD" ? "" : await response.text();
+    const text = await response.text();
     return { status: response.status, etag: response.headers.get("etag"), cache: response.headers.get("cache-control"), text, statements: [...statements] };
   };
   return { ask, served };
@@ -89,13 +90,13 @@ const ANSWERS = [
   "/api/players/p_aaaab1/partners?season=2025/2026", "/api/players/p_aaaab1/similar?season=2025/2026", "/api/players/p_aaaab2/return",
   "/api/players/p_aaaab1/halves?season=2025/2026", "/api/players/p_aaaab1/actions?season=2025/2026", "/api/players/p_aaaab1/style?season=2025/2026",
   "/api/teams/t_aaaaa1/age-profile?season=2025/2026", "/api/teams/t_aaaaa1/passing?season=2025/2026", "/api/teams/t_aaaaa1/substitutions?season=2025/2026",
-  "/api/nations?season=2025%2F2026", "/api/player-form?season=2025/2026", "/api/matches/m_aaaaa1/players/display",
+  "/api/nations?season=2025%2F2026", "/api/player-form?season=2025/2026", "/api/matches/m_aaaaa1/players/display", MATCH_PLAYERS,
 ];
 const ERRORS = [
   ["/api/rankings/power?kind=players&season=bad", 400], ["/api/rankings/power?season=2030/2031", 404], ["/api/players/p_zzzzzz", 404],
   ["/api/standings?competition=l_zzzzzz", 404], ["/api/matchdays?competition=l_3FJFUl", 400], ["/api/worldcup/matches?edition=1974", 404],
   ["/api/archives/details?match=r:nowhere:1", 404], ["/api/nations/t_zzzzzz?season=2025/2026", 404], ["/api/rankings/index?x=1", 400],
-  ["/api/league-history?competition=l_3FJFUl&season=2015/2016", 404], ["/api/matches/m_aaaaa6/players/display", 404],
+  ["/api/league-history?competition=l_3FJFUl&season=2015/2016", 404], ["/api/matches/m_aaaaa6/players/display", 404], ["/api/matches/m_aaaaa6/players", 404],
 ];
 
 test("GH137A-a, b: every answer of the manifest, then its tag: 304 in one statement, the version, on a fresh handler", { skip }, async () => {
@@ -376,6 +377,61 @@ test("GH137A-p: a match's display, 304 with its answer's freshness", { skip }, a
     assert.deepEqual([crossed.status, crossed.etag, crossed.cache], [200, live.etag, live.cache]);
   } finally {
     await owner.query("UPDATE core.matches SET status = 'finished' WHERE id = 1");
+  }
+});
+
+test("VI-27: raw match player stats revalidate after a grade-only change", { skip }, async (t) => {
+  const matchRevision = async () => {
+    const [row] = await context.reader.read("SELECT revision FROM api.fixtures WHERE match_id=1");
+    return row.revision;
+  };
+  const writeIndex = async (z) => {
+    const { rowCount } = await owner.query(
+      "UPDATE agg.player_match_grades SET z=$1::real WHERE season_id=2025 AND match_id=1 AND player_id=101",
+      [z],
+    );
+    assert.equal(rowCount, 1);
+  };
+  const grade = (answer) => JSON.parse(answer.text).data.find(({ player }) => player.id === "p_aaaab1").stats
+    .flatMap((group) => Object.values(group.stats)).find((stat) => stat.key === "vega_grade").stat.value;
+  const { rows: [{ z }] } = await owner.query(
+    "SELECT z FROM agg.player_match_grades WHERE season_id=2025 AND match_id=1 AND player_id=101",
+  );
+  const indexOf = (score) => 4 * Math.log10(score / (100 - score));
+
+  try {
+    await writeIndex(indexOf(48.49));
+    const revision = await matchRevision();
+    const before = await fresh().ask(MATCH_PLAYERS);
+    assert.equal(before.status, 200);
+    assert.ok(Math.abs(grade(before) - 48.49) < 1e-6);
+    await writeIndex(indexOf(48.51));
+    assert.equal(await matchRevision(), revision);
+
+    const after = await fresh().ask(MATCH_PLAYERS, { "if-none-match": before.etag });
+    t.diagnostic(JSON.stringify({
+      path: MATCH_PLAYERS, revision,
+      old: { grade: grade(before), tag: before.etag },
+      revised: { status: after.status, grade: after.text ? grade(after) : null, tag: after.etag },
+    }));
+    assert.equal(after.status, 200, "an older grade cannot validate against the unchanged match revision");
+    assert.ok(Math.abs(grade(after) - 48.51) < 1e-6);
+    assert.notEqual(after.etag, before.etag);
+    assert.equal(after.cache, before.cache);
+
+    const oldHead = await fresh().ask(MATCH_PLAYERS, { "if-none-match": before.etag }, "HEAD");
+    assert.deepEqual([oldHead.status, oldHead.etag, oldHead.cache, oldHead.text], [200, after.etag, after.cache, ""]);
+    for (const method of ["GET", "HEAD"]) {
+      const current = await fresh().ask(MATCH_PLAYERS, { "if-none-match": after.etag }, method);
+      assert.deepEqual([current.status, current.etag, current.cache, current.text], [304, after.etag, after.cache, ""], method);
+      assert.ok(versionOnly(current), method);
+    }
+
+    const formerTag = `W/"match-v1-${sha(`${MATCH_PLAYERS}||${revision}`)}"`;
+    const former = await fresh().ask(MATCH_PLAYERS, { "if-none-match": formerTag });
+    assert.deepEqual([former.status, former.etag, former.text], [200, after.etag, after.text]);
+  } finally {
+    await writeIndex(z);
   }
 });
 

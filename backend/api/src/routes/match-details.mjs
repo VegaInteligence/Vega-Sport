@@ -223,6 +223,19 @@ const LINEUPS_SPEC = {
     "api.match_lineup_player_rows", "api.player_identities"],
 };
 
+// A published grade can change while the raw match revision stays the same.
+const PLAYERS_SPEC = {
+  family: "match-players", data: true, ttl: [3600, 120, 15], maxBytes: 2 * 1024 * 1024,
+  reads: ["api.fixtures", "api.match_family_coverage", "api.internal_id", "api.match_player_stat_rows", "api.match_grades",
+    "api.match_lineup_player_rows"],
+};
+
+const VERSIONED_FAMILIES = {
+  "/lineups": LINEUPS_SPEC,
+  "/players": PLAYERS_SPEC,
+  "/players/display": DISPLAY_SPEC,
+};
+
 export function createMatchDetailRoute(read, { versioned = createDataVersions(read), clock = Date.now } = {}) {
   return async (req, path, params) => {
     const m = path.match(ROUTE);
@@ -232,8 +245,7 @@ export function createMatchDetailRoute(read, { versioned = createDataVersions(re
     if (suffix === "/lineups/probable") return probable(read, req, id, params);
     if (params.has("frame") && !/^(acting_ltr|home_ltr)$/.test(params.get("frame"))) reject(400, "Paramètre invalide.");
     if (params.has("v") && !/^[\w.-]{1,200}$/.test(params.get("v"))) reject(400, "Paramètre invalide.");
-    // Display statistics and photos can change independently of the raw match revision.
-    const spec = suffix === "/lineups" ? LINEUPS_SPEC : suffix === "/players/display" ? DISPLAY_SPEC : null;
+    const spec = VERSIONED_FAMILIES[suffix];
     if (spec)
       return versioned(req, params, spec, async (guarded) => {
         const [f] = await guarded(FIXTURE_SQL, [id]);
