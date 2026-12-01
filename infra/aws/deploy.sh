@@ -1329,15 +1329,19 @@ elif [ "$FRESH" = false ] && [ "$STATE_PHASE" = stopped ]; then
 elif [ "$FRESH" = false ]; then
   echo "the worker stack's template is not the candidate's (or not known): the worker and the backfill stop before its migrations"
 fi
-# Unified fail-closed ECS family drain (Astra P1-06, W11/#167, GH348): retains ALL observed ARNs across
-# BOTH desiredStatus=RUNNING and desiredStatus=STOPPED inventories, reconciles every observed ARN against
-# `aws ecs describe-tasks --output json` requiring `lastStatus == STOPPED` with ZERO `failures[]`, and
-# retries unresolved tasks until the deadline before aborting offline migrations. Uses only DeployRole's
-# existing ecs:ListTasks + ecs:DescribeTasks grants (never ecs:StopTask).
+# Unified fail-closed ECS family drain (Astra P1-06, Claude R4 P1-2, W11/#167, GH348):
+# - Retains ARNs ever seen in RUNNING (`running_arns`) until explicitly verified lastStatus==STOPPED
+#   (MISSING on any running_arn ALWAYS fails closed!).
+# - Tracks ARNs seen ONLY in desiredStatus=STOPPED (`stopped_only_arns`), describes them in the SAME
+#   iteration even while other tasks run, drops each ARN once verified lastStatus==STOPPED, and treats
+#   MISSING as resolved ONLY for already-verified or aged-out stopped_only ARNs no longer returned by
+#   list-tasks STOPPED (while STILL failing closed on STOPPING or continuously-listed MISSING tasks!).
+# Uses only DeployRole's existing ecs:ListTasks + ecs:DescribeTasks grants (never ecs:StopTask).
 wait_ecs_family_stopped() {
   local family=$1 wait_s=$2 poll_s=$3 label=$4 hold_flag=${5:-nohold}
-  local deadline now_s arn still_active active_list unresolved has_running new_observed
-  local observed_arns=() batch=() idx
+  local deadline now_s arn still_active active_list unresolved has_running
+  local running_arns=() stopped_only_arns=() verified_stopped_arns=() cur_stopped_arns=()
+  local to_describe=() aged_out_flags=() batch=() idx res_file next_arr=() r_arn
   deadline=$(( $(date +%s) + wait_s ))
   while true; do
     if ! call ecs list-tasks --cluster vega-v2 --family "$family" --desired-status RUNNING --query taskArns --output text; then
@@ -1352,30 +1356,60 @@ wait_ecs_family_stopped() {
       has_running=true
       still_active=true
       active_list+="${active_list:+ }$arn"
-      case " ${observed_arns[*]+${observed_arns[*]}} " in *" $arn "*) ;; *) observed_arns+=("$arn") ;; esac
+      case " ${running_arns[*]+${running_arns[*]}} " in *" $arn "*) ;; *) running_arns+=("$arn") ;; esac
+      # If an ARN ever appears in RUNNING, remove it from stopped_only_arns & verified_stopped_arns.
+      next_arr=()
+      for r_arn in ${stopped_only_arns[@]+"${stopped_only_arns[@]}"}; do [ "$r_arn" != "$arn" ] && next_arr+=("$r_arn"); done
+      stopped_only_arns=(${next_arr[@]+"${next_arr[@]}"})
+      next_arr=()
+      for r_arn in ${verified_stopped_arns[@]+"${verified_stopped_arns[@]}"}; do [ "$r_arn" != "$arn" ] && next_arr+=("$r_arn"); done
+      verified_stopped_arns=(${next_arr[@]+"${next_arr[@]}"})
     done
     if ! call ecs list-tasks --cluster vega-v2 --family "$family" --desired-status STOPPED --query taskArns --output text; then
       echo "deploy: the ${label}s could not be listed ($AWS_CODE): offline migrations aborted while ${label} work may still run" >&2
       return 1
     fi
+    cur_stopped_arns=()
     for arn in $AWS_OUT; do
       [ -z "$arn" ] || [ "$arn" = None ] && continue
-      case " ${observed_arns[*]+${observed_arns[*]}} " in *" $arn "*) ;; *) observed_arns+=("$arn") ;; esac
+      cur_stopped_arns+=("$arn")
+      case " ${running_arns[*]+${running_arns[*]}} ${verified_stopped_arns[*]+${verified_stopped_arns[*]}} ${stopped_only_arns[*]+${stopped_only_arns[*]}} " in
+        *" $arn "*) ;;
+        *) stopped_only_arns+=("$arn") ;;
+      esac
     done
-    if [ ${#observed_arns[@]} -eq 0 ]; then
-      return 0
-    fi
+    # Build describe batch: ALWAYS inspect stopped_only_arns in the same iteration even while other tasks run!
+    # Inspect running_arns once has_running=false (all running tasks have moved out of desiredStatus=RUNNING).
+    to_describe=()
+    aged_out_flags=()
+    for arn in ${stopped_only_arns[@]+"${stopped_only_arns[@]}"}; do
+      to_describe+=("$arn")
+      case " ${cur_stopped_arns[*]+${cur_stopped_arns[*]}} " in
+        *" $arn "*) ;;
+        *) aged_out_flags+=(--aged-out "$arn") ;;
+      esac
+    done
     if [ "$has_running" = false ]; then
+      for arn in ${running_arns[@]+"${running_arns[@]}"}; do
+        to_describe+=("$arn")
+      done
+    fi
+    for arn in ${verified_stopped_arns[@]+"${verified_stopped_arns[@]}"}; do
+      aged_out_flags+=(--aged-out "$arn")
+    done
+    if [ ${#to_describe[@]} -gt 0 ]; then
+      res_file=$(mktemp)
       idx=0
-      while [ "$idx" -lt "${#observed_arns[@]}" ]; do
-        batch=("${observed_arns[@]:idx:100}")
+      while [ "$idx" -lt "${#to_describe[@]}" ]; do
+        batch=("${to_describe[@]:idx:100}")
         idx=$((idx + 100))
         if ! call ecs describe-tasks --cluster vega-v2 --tasks "${batch[@]}" --output json; then
+          rm -f "$res_file"
           echo "deploy: could not verify ${label} status (aws ecs describe-tasks failed: $AWS_CODE)" >&2
           return 1
         fi
         if [ -f infra/aws/deploy_components.py ]; then
-          if ! unresolved=$(python3 infra/aws/deploy_components.py check-ecs-stopped "${batch[@]}" <<<"$AWS_OUT"); then
+          if ! unresolved=$(python3 infra/aws/deploy_components.py check-ecs-stopped --resolved-file "$res_file" ${aged_out_flags[@]+"${aged_out_flags[@]}"} "${batch[@]}" <<<"$AWS_OUT"); then
             still_active=true
             active_list+="${active_list:+ }$unresolved"
           fi
@@ -1383,7 +1417,18 @@ wait_ecs_family_stopped() {
           if ! unresolved=$(python3 -c '
 import json, sys
 
-expected = sys.argv[1:]
+args = sys.argv[1:]
+aged_out = set()
+resolved_file = ""
+expected = []
+i = 0
+while i < len(args):
+    if args[i] == "--aged-out" and i + 1 < len(args):
+        aged_out.add(args[i + 1]); i += 2
+    elif args[i] == "--resolved-file" and i + 1 < len(args):
+        resolved_file = args[i + 1]; i += 2
+    else:
+        expected.append(args[i]); i += 1
 try:
     doc = json.loads(sys.stdin.read())
 except Exception as err:
@@ -1407,27 +1452,54 @@ for f in doc.get("failures") or []:
         else:
             extra_failures.append(f"FAILURE:{f_reason}")
 bad = list(extra_failures)
+resolved = []
 for arn in expected:
-    if arn in fail_by_arn:
-        bad.append(f"{arn}(FAILURE:{fail_by_arn[arn]})")
+    if arn in by_arn and by_arn[arn] == "STOPPED":
+        resolved.append(arn)
+    elif arn in fail_by_arn:
+        if fail_by_arn[arn] == "MISSING" and arn in aged_out:
+            resolved.append(arn)
+        else:
+            bad.append(f"{arn}(FAILURE:{fail_by_arn[arn]})")
     elif arn not in by_arn:
         bad.append(f"{arn}(UNREPORTED)")
-    elif by_arn[arn] != "STOPPED":
+    else:
         bad.append(f"{arn}({by_arn[arn]})")
 for f_arn, f_reason in fail_by_arn.items():
     if f_arn not in expected:
-        bad.append(f"{f_arn}(FAILURE:{f_reason})")
+        if not (f_reason == "MISSING" and f_arn in aged_out):
+            bad.append(f"{f_arn}(FAILURE:{f_reason})")
+if resolved_file and resolved:
+    with open(resolved_file, "a", encoding="utf-8") as rf:
+        for arn in resolved:
+            rf.write(arn + "\n")
 if bad:
     print(" ".join(bad))
     sys.exit(1)
-' "${batch[@]}" <<<"$AWS_OUT"); then
+' --resolved-file "$res_file" ${aged_out_flags[@]+"${aged_out_flags[@]}"} "${batch[@]}" <<<"$AWS_OUT"); then
             still_active=true
             active_list+="${active_list:+ }$unresolved"
           fi
         fi
       done
-      # Re-confirm no new RUNNING or unseen STOPPED task appeared while describing observed tasks.
-      if [ "$still_active" = false ]; then
+      # Immediately promote every verified STOPPED / aged-out stopped_only ARN so it is NEVER re-described again!
+      if [ -s "$res_file" ]; then
+        while IFS= read -r arn; do
+          [ -z "$arn" ] && continue
+          case " ${verified_stopped_arns[*]+${verified_stopped_arns[*]}} " in *" $arn "*) ;; *) verified_stopped_arns+=("$arn") ;; esac
+          next_arr=()
+          for r_arn in ${running_arns[@]+"${running_arns[@]}"}; do [ "$r_arn" != "$arn" ] && next_arr+=("$r_arn"); done
+          running_arns=(${next_arr[@]+"${next_arr[@]}"})
+          next_arr=()
+          for r_arn in ${stopped_only_arns[@]+"${stopped_only_arns[@]}"}; do [ "$r_arn" != "$arn" ] && next_arr+=("$r_arn"); done
+          stopped_only_arns=(${next_arr[@]+"${next_arr[@]}"})
+        done <"$res_file"
+      fi
+      rm -f "$res_file"
+    fi
+    if [ "$has_running" = false ] && [ "$still_active" = false ] && [ ${#running_arns[@]} -eq 0 ] && [ ${#stopped_only_arns[@]} -eq 0 ]; then
+      # If we verified any tasks, re-confirm no new RUNNING or unseen STOPPED task appeared while describing.
+      if [ ${#verified_stopped_arns[@]} -gt 0 ]; then
         if ! call ecs list-tasks --cluster vega-v2 --family "$family" --desired-status RUNNING --query taskArns --output text; then
           echo "deploy: the ${label}s could not be re-listed ($AWS_CODE): offline migrations aborted" >&2
           return 1
@@ -1436,29 +1508,29 @@ if bad:
           [ -z "$arn" ] || [ "$arn" = None ] && continue
           still_active=true
           active_list+="${active_list:+ }$arn"
-          case " ${observed_arns[*]+${observed_arns[*]}} " in *" $arn "*) ;; *) observed_arns+=("$arn") ;; esac
+          case " ${running_arns[*]+${running_arns[*]}} " in *" $arn "*) ;; *) running_arns+=("$arn") ;; esac
         done
+        if [ "$still_active" = false ]; then
+          if ! call ecs list-tasks --cluster vega-v2 --family "$family" --desired-status STOPPED --query taskArns --output text; then
+            echo "deploy: the ${label}s could not be re-listed ($AWS_CODE): offline migrations aborted" >&2
+            return 1
+          fi
+          for arn in $AWS_OUT; do
+            [ -z "$arn" ] || [ "$arn" = None ] && continue
+            case " ${verified_stopped_arns[*]+${verified_stopped_arns[*]}} " in
+              *" $arn "*) ;;
+              *)
+                stopped_only_arns+=("$arn")
+                still_active=true
+                active_list+="${active_list:+ }$arn(NEW)"
+                ;;
+            esac
+          done
+        fi
       fi
       if [ "$still_active" = false ]; then
-        if ! call ecs list-tasks --cluster vega-v2 --family "$family" --desired-status STOPPED --query taskArns --output text; then
-          echo "deploy: the ${label}s could not be re-listed ($AWS_CODE): offline migrations aborted" >&2
-          return 1
-        fi
-        new_observed=false
-        for arn in $AWS_OUT; do
-          [ -z "$arn" ] || [ "$arn" = None ] && continue
-          case " ${observed_arns[*]+${observed_arns[*]}} " in *" $arn "*) ;; *)
-            observed_arns+=("$arn")
-            new_observed=true
-            still_active=true
-            active_list+="${active_list:+ }$arn(NEW)"
-            ;;
-          esac
-        done
+        return 0
       fi
-    fi
-    if [ "$still_active" = false ]; then
-      return 0
     fi
     now_s=$(date +%s)
     if [ "$now_s" -ge "$deadline" ]; then
@@ -1516,7 +1588,7 @@ disable_live_stack() {
 }
 wait_live_ingestor_stopped() {
   local wait_s poll_s
-  wait_s=${LIVE_STOP_WAIT_SECONDS:-45}
+  wait_s=${LIVE_STOP_WAIT_SECONDS:-120}
   poll_s=${LIVE_STOP_POLL_SECONDS:-3}
   wait_ecs_family_stopped vega-v2-live "$wait_s" "$poll_s" "live ingestor" nohold
 }

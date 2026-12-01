@@ -2727,6 +2727,63 @@ class DeployFakesDaemonTest(unittest.TestCase):
         )
         self.assertNotEqual(desc_err.returncode, 0, "AWS CLI error during describe-tasks must fail closed")
 
+        # 6. Claude R4 P1-2: Older STOPPED task T0 ages out (MISSING) while T1 runs then stops -> MUST return 0!
+        self.assertIn("LIVE_STOP_WAIT_SECONDS:-120", deploy_text, "Claude R4 P2-10: default live stop wait should be 120s")
+        p1_2_script = f"""set -euo pipefail
+{fn_body}
+ITER=0
+call() {{
+  if [ "$1 $2" = "ecs list-tasks" ]; then
+    case " $* " in
+      *" RUNNING "*) ITER=$((ITER+1)); [ $ITER -le 3 ] && AWS_OUT="arn:T1" || AWS_OUT="";;
+      *" STOPPED "*) [ $ITER -le 3 ] && AWS_OUT="arn:T0" || AWS_OUT="arn:T1";;
+    esac
+    AWS_CODE=
+    return 0
+  fi
+  AWS_OUT='{{"tasks":[{{"taskArn":"arn:T1","lastStatus":"STOPPED"}}],"failures":[{{"arn":"arn:T0","reason":"MISSING"}}]}}'
+  AWS_CODE=
+  return 0
+}}
+wait_ecs_family_stopped vega-v2-daily 4 0 "daily task" nohold
+"""
+        aged_out_ok = subprocess.run(
+            ["bash", "-c", p1_2_script],
+            capture_output=True,
+            text=True,
+            env={"PATH": f"{py_bin}:/usr/bin:/bin"},
+            timeout=15,
+        )
+        self.assertEqual(aged_out_ok.returncode, 0, f"Claude R4 P1-2: aged-out STOPPED task T0 while T1 stops must succeed: {aged_out_ok.stderr}")
+
+        # 7. Claude R4 P1-2: Task T1 ever seen in RUNNING turning MISSING MUST STILL fail closed (exit 1)!
+        running_missing_script = f"""set -euo pipefail
+{fn_body}
+ITER=0
+call() {{
+  if [ "$1 $2" = "ecs list-tasks" ]; then
+    case " $* " in
+      *" RUNNING "*) ITER=$((ITER+1)); [ $ITER -le 1 ] && AWS_OUT="arn:T1" || AWS_OUT="";;
+      *" STOPPED "*) AWS_OUT="";;
+    esac
+    AWS_CODE=
+    return 0
+  fi
+  AWS_OUT='{{"tasks":[],"failures":[{{"arn":"arn:T1","reason":"MISSING"}}]}}'
+  AWS_CODE=
+  return 0
+}}
+wait_ecs_family_stopped vega-v2-daily 1 0 "daily task" nohold
+"""
+        running_missing = subprocess.run(
+            ["bash", "-c", running_missing_script],
+            capture_output=True,
+            text=True,
+            env={"PATH": f"{py_bin}:/usr/bin:/bin"},
+            timeout=15,
+        )
+        self.assertNotEqual(running_missing.returncode, 0, "Claude R4 P1-2: task seen in RUNNING turning MISSING MUST fail closed")
+
     def test_alerts_only_preserves_watch_live_and_fails_closed_on_describe_error(self):
         # Astra P2-07: alerts-only deploy MUST fail closed if describe-stacks vega-v2-alerts errors (never silently WatchLive=false!).
         deploy_text = (SOURCE / "infra/aws/deploy.sh").read_text(encoding="utf-8")

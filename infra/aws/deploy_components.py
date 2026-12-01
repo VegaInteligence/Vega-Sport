@@ -445,6 +445,8 @@ def main(argv):
     mp.add_argument("--root", default=".")
     mp.add_argument("--vector", default="")
     chk = sub.add_parser("check-ecs-stopped")
+    chk.add_argument("--aged-out", action="append", default=[])
+    chk.add_argument("--resolved-file", default="")
     chk.add_argument("expected", nargs="*")
     args = parser.parse_args(argv)
     if args.command == "sql-digest":
@@ -464,6 +466,7 @@ def main(argv):
         if not isinstance(doc, dict):
             print("INVALID_PAYLOAD")
             return 2
+        aged_out = set(args.aged_out or [])
         by_arn = {}
         for t in doc.get("tasks") or []:
             if isinstance(t, dict) and t.get("taskArn"):
@@ -479,16 +482,27 @@ def main(argv):
                 else:
                     extra_failures.append(f"FAILURE:{f_reason}")
         bad = list(extra_failures)
+        resolved = []
         for arn in args.expected:
-            if arn in fail_by_arn:
-                bad.append(f"{arn}(FAILURE:{fail_by_arn[arn]})")
+            if arn in by_arn and by_arn[arn] == "STOPPED":
+                resolved.append(arn)
+            elif arn in fail_by_arn:
+                if fail_by_arn[arn] == "MISSING" and arn in aged_out:
+                    resolved.append(arn)
+                else:
+                    bad.append(f"{arn}(FAILURE:{fail_by_arn[arn]})")
             elif arn not in by_arn:
                 bad.append(f"{arn}(UNREPORTED)")
-            elif by_arn[arn] != "STOPPED":
+            else:
                 bad.append(f"{arn}({by_arn[arn]})")
         for f_arn, f_reason in fail_by_arn.items():
             if f_arn not in args.expected:
-                bad.append(f"{f_arn}(FAILURE:{f_reason})")
+                if not (f_reason == "MISSING" and f_arn in aged_out):
+                    bad.append(f"{f_arn}(FAILURE:{f_reason})")
+        if args.resolved_file and resolved:
+            with open(args.resolved_file, "a", encoding="utf-8") as rf:
+                for arn in resolved:
+                    rf.write(arn + "\n")
         if bad:
             print(" ".join(bad))
             return 1

@@ -1451,7 +1451,7 @@ class PitchApiLivePureContractTest(unittest.TestCase):
     def test_R2_P1_staging_tombstone_generation_throttle_guard_handoff_and_fallback_id(self):
         import boto3
         from botocore.exceptions import ClientError
-        from vega.live import handoff, link
+        from vega.live import handoff, ingestor as ing_mod, link
         from vega.live.broadcast import MemoryPublisher
         from vega.live.ingestor import Ingestor, ScheduleGuard
         from vega.live.store import DynamoStore, INGESTOR, LeaseLostError, MemoryStore
@@ -1612,7 +1612,7 @@ class PitchApiLivePureContractTest(unittest.TestCase):
         import psycopg
         from unittest.mock import patch
         from vega import store as core_store, worker as core_worker
-        from vega.live import handoff, ingestor as ing_mod
+        from vega.live import handoff, ingestor as ing_mod, ingestor as ing_mod
         from vega.live.adapters import LiveAdapter
         from vega.live.broadcast import MemoryPublisher
         from vega.live.ingestor import Ingestor, ScheduleGuard
@@ -2184,7 +2184,7 @@ class PitchApiLivePureContractTest(unittest.TestCase):
         import subprocess
         from botocore.exceptions import ClientError
         from unittest.mock import patch
-        from vega.live import handoff, ingestor as ing_mod
+        from vega.live import handoff, ingestor as ing_mod, ingestor as ing_mod
         from vega.live.adapters import LiveAdapter
         from vega.live.broadcast import MemoryPublisher
         from vega.live.ingestor import Ingestor, ScheduleGuard
@@ -2848,6 +2848,247 @@ console.log(JSON.stringify({ restStatus: res.status, restMatch: body.match, rest
         self.assertEqual(out_n["subScore"], {"home": 2, "away": 0}, f"existing subscriber on m_rotold must receive 2-0 score: {out_n}")
         self.assertEqual(out_n["subEvents"], 2)
 
+    def test_R5_P1_P2_remediation_contracts(self):
+        """Round 5 Claude Opus max P1/P2 reproducers (written BEFORE Round 5 production fixes per AGENTS.md)."""
+        from botocore.exceptions import ClientError
+        from unittest.mock import patch
+        from vega.live import handoff, ingestor as ing_mod
+        from vega.live.adapters import LiveAdapter
+        from vega.live.broadcast import MemoryPublisher
+        from vega.live.ingestor import Ingestor, MAX_LIVE_SPAN, HANDOFF_MAX_WAIT
+        from vega.live.model import Event, Fixture, Snapshot
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import INGESTOR, DynamoStore, MemoryStore
+        from vega.pitchapi import PitchClient
+
+        class StubAd(LiveAdapter):
+            name = "pitchapi"
+            provider = "pitchapi"
+            explicit_cancellations = False
+            def fixtures(self, start, end): return []
+            def poll(self, fixture): return None
+
+        # --- 1. Claude R4 P1-1: Healthy in-play median gap <= 2*poll_interval under 50x503 probes AND 50 upcoming fixtures! ---
+        def run_matchday_sim(*, n_unavail=0, n_upcoming=0):
+            t = {"now": KICKOFF + timedelta(minutes=10)}
+            st = MemoryStore()
+            def put_m(mk, mid, core, ko):
+                st.put_state({
+                    "match": mk, "match_id": mid, "provider": "pitchapi", "provider_match": mk,
+                    "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+                    "kickoff_at": _iso(ko), "status": "scheduled", "core_status": core,
+                    "revision": 0, "generation": 1, "next_seq": 1, "core_families": [],
+                    "expires_at": int((ko + timedelta(hours=72)).timestamp()),
+                })
+            for i in range(n_unavail):
+                put_m(f"m_u{i:05d}", 1000 + i, "not_started", KICKOFF)
+            for i in range(n_upcoming):
+                put_m(f"m_up{i:04d}", 3000 + i, "not_started", t["now"] + timedelta(minutes=30))
+            healthy = [f"m_h{i:05d}" for i in range(5)]
+            hits = {}
+            def tr(req, timeout):
+                k = req.full_url.split("/matches/")[1].split("/")[0]
+                hits.setdefault(k, []).append(t["now"])
+                if k not in healthy:
+                    return 503, {}, b'{"error":{"code":"LIVE_UNAVAILABLE"}}'
+                body = _snap_payload(k, status="started", live=True, stale=False, clock={"minute": 12}, score_home=1, score_away=0, fetched_at=t["now"])
+                return 200, {}, json.dumps({"data": body}).encode()
+            ad = PitchApiLiveAdapter(
+                client=PitchClient("pk_test_123456", interval=0, retries=0, transport=tr),
+                store=st, clock=lambda: t["now"], max_rpm=50, daily_budget=0, poll_interval=15, log=lambda _: None,
+            )
+            ing = Ingestor(None, ad, st, MemoryPublisher(), clock=lambda: t["now"], log=lambda _: None, owner="o-p11")
+            def run_until(end):
+                while t["now"] < end:
+                    ing.step()
+                    t["now"] += timedelta(seconds=ing.next_sleep_seconds(5.0))
+            run_until(t["now"] + timedelta(minutes=2))
+            disc = t["now"]
+            for i, hk in enumerate(healthy):
+                put_m(hk, 2000 + i, "in_play", KICKOFF)
+            ing._last_state_refresh = None
+            run_until(disc + timedelta(minutes=11))
+            ad.close()
+            gaps = sorted((b - a).total_seconds() for hk in healthy for a, b in zip(hits.get(hk, []), hits.get(hk, [])[1:]))
+            up_calls = sum(len(v) for k, v in hits.items() if k.startswith("m_up"))
+            return gaps, up_calls
+
+        gaps_503, _ = run_matchday_sim(n_unavail=50)
+        self.assertTrue(gaps_503, "healthy in-play matches must be polled repeatedly")
+        self.assertLessEqual(gaps_503[len(gaps_503) // 2], 30.0, f"Claude R4 P1-1: median gap under 50x503 must be <= 30s, got {gaps_503[len(gaps_503)//2]}s")
+        gaps_up, up_calls = run_matchday_sim(n_upcoming=50)
+        self.assertEqual(up_calls, 0, "30m-ahead upcoming fixtures must make 0 HTTP calls")
+        self.assertLessEqual(gaps_up[len(gaps_up) // 2], 20.0, f"Claude R4 P1-1: median gap under 50 upcoming must be <= 20s, got {gaps_up[len(gaps_up)//2]}s")
+
+        # --- 2. Claude R4 P2-1: Interrupted rotation destination MUST NOT rebuild from empty ledger; clean shutdown releases match leases! ---
+        st_rot = MemoryStore()
+        t_rot = KICKOFF + timedelta(minutes=30)
+        st_rot.put_state({
+            "match": "m_r5old1", "match_id": 501, "provider": "pitchapi", "provider_match": "m_r5old1",
+            "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "in_play", "home_score": 2, "away_score": 0,
+            "revision": 2, "generation": 10, "next_seq": 3, "core_families": [],
+            "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        })
+        st_rot.tables["events"][("m_r5old1", 1)] = {
+            "match": "m_r5old1", "seq": 1, "revision": 1, "generation": 10, "event_type": "goal",
+            "minute": 10, "team_id": "t_lyon01", "player_name": "G1", "is_cancelled": False,
+            "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        }
+        # Seed interrupted rotation destination m_r5new1 (staging=True, rotation_source=m_r5old1, NO backup key!)
+        st_rot.put_state({
+            "match": "m_r5new1", "match_id": 501, "provider": "pitchapi", "provider_match": "m_r5new1",
+            "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "in_play", "home_score": 2, "away_score": 0,
+            "revision": 0, "generation": 20, "staging": True, "rotation_source": "m_r5old1",
+            "rotation_source_gen": 10, "rotation_source_rev": 2, "next_seq": 3, "core_families": [],
+            "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        })
+        ing_rot = Ingestor(None, StubAd(), st_rot, MemoryPublisher(), clock=lambda: t_rot, owner="o-rot")
+        self.assertFalse(ing_rot._needs_polling(st_rot.get_state("m_r5new1"), t_rot), "Claude R4 P2-1: incomplete rotation destination must not be polled as standalone match")
+        ev_c, _ = ing_rot._committed_children(st_rot.get_state("m_r5new1"), t_rot)
+        self.assertEqual(len(ev_c), 1, "incomplete rotation destination must recover committed children from rotation_source")
+        self.assertEqual(ev_c[0]["player_name"], "G1")
+        # Clean shutdown releases per-match leases!
+        st_rot.lease("m_r5old1", "o-rot", (t_rot + timedelta(seconds=60)).timestamp(), t_rot.timestamp())
+        ing_rot._leased_matches.add("m_r5old1")
+        ing_rot.release_match_leases()
+        self.assertEqual(st_rot.get_state("m_r5old1")["lease_until"], 0, "release_match_leases must clear per-match lease_until")
+
+        # --- 3. Claude R4 P2-2: Staged row past span self-heals from backup without needing a 200 frame & polling is capped! ---
+        st_sh = MemoryStore()
+        t_sh = KICKOFF + timedelta(hours=5)
+        st_sh.put_state({
+            "match": "m_r5heal", "match_id": 502, "provider": "pitchapi", "provider_match": "m_r5heal",
+            "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "finished", "home_score": 1, "away_score": 0,
+            "live_finalized": True, "finished_at": _iso(KICKOFF + timedelta(hours=2)),
+            "revision": 3, "generation": 10, "staging": True, "staging_generation": 11,
+            "staging_backup_key": "backup#m_r5heal#10#11", "next_seq": 2, "core_families": [],
+            "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        })
+        st_sh.tables["events"][("backup#m_r5heal#10#11", 1)] = {
+            "match": "backup#m_r5heal#10#11", "seq": 1, "revision": 2, "generation": 10, "event_type": "goal",
+            "minute": 44, "team_id": "t_lyon01", "player_name": "Fin", "is_cancelled": False,
+            "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        }
+        http_sh = [0]
+        ad_sh = PitchApiLiveAdapter(
+            client=PitchClient("pk_test_123456", interval=0, retries=0, transport=lambda *_: (http_sh.__setitem__(0, http_sh[0] + 1) or (503, {}, b'{"error":{"code":"LIVE_UNAVAILABLE"}}'))),
+            store=st_sh, clock=lambda: t_sh, daily_budget=0,
+        )
+        # Staging polling MUST be capped past MAX_LIVE_SPAN + HANDOFF_MAX_WAIT!
+        self.assertIsNone(ad_sh.next_poll_at(st_sh.get_state("m_r5heal"), KICKOFF + MAX_LIVE_SPAN + HANDOFF_MAX_WAIT + timedelta(minutes=1)))
+        ing_sh = Ingestor(None, ad_sh, st_sh, MemoryPublisher(), clock=lambda: t_sh, owner="o-sh")
+        ing_sh.step()
+        ad_sh.close()
+        healed = st_sh.get_state("m_r5heal")
+        self.assertFalse(healed.get("staging"), "Claude R4 P2-2: finalized staged row must self-heal from backup without needing a 200 frame")
+        self.assertEqual(http_sh[0], 0, "self-heal from backup must not waste HTTP calls")
+        self.assertEqual([e["player_name"] for e in st_sh.events("m_r5heal") if e.get("generation") == healed["generation"]], ["Fin"])
+
+        # --- 4. Claude R4 P2-3: Fresh in-memory core_status survives poll reload over persisted not_started! ---
+        st_cs = MemoryStore()
+        t_cs = KICKOFF + timedelta(minutes=12)
+        st_cs.put_state({
+            "match": "m_r5cs01", "match_id": 503, "provider": "pitchapi", "provider_match": "m_r5cs01",
+            "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "scheduled", "core_status": "not_started",
+            "revision": 0, "generation": 1, "core_families": [],
+            "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        })
+        merged_cs = ing_mod._merge_state_cache(st_cs.get_state("m_r5cs01"), {"core_status": "in_play", "home_canon_id": 99})
+        self.assertEqual(merged_cs["core_status"], "in_play", "Claude R4 P2-3: fresher in-memory core_status must win over persisted not_started")
+        self.assertEqual(merged_cs["home_canon_id"], 99)
+
+        # --- 5. Claude R4 P2-4: reconcile_locked reads core score + goals in ONE single SQL statement on Postgres connections! ---
+        pg_sqls = []
+        class FakePgConn:
+            pgconn = object()
+            def transaction(self):
+                class T:
+                    def __enter__(self_t): return self_t
+                    def __exit__(self_t, *a): return False
+                return T()
+            def execute(self, sql, params=None):
+                pg_sqls.append(" ".join(sql.split()))
+                class R:
+                    def fetchone(self):
+                        return ("finished", 1, 0, "ok", "ok", 2026, 4, None, None, [[1, 10, 7]])
+                    def fetchall(self):
+                        return []
+                return R()
+        view_pg, *_ = handoff.reconcile_locked(
+            FakePgConn(), 504, "pitchapi",
+            {"match": "m_pg01", "revision": 1, "status": "finished", "home_score": 1, "away_score": 0, "forced_finish": True, "core_families": ["score", "events", "stats"]},
+            [], KICKOFF + timedelta(hours=2),
+        )
+        self.assertEqual(len(pg_sqls), 2, f"Claude R4 P2-4: Postgres reconcile_locked must run 1 advisory lock + 1 atomic SELECT (not 2 SELECTs), ran: {pg_sqls}")
+        self.assertIn("pg_advisory_xact_lock", pg_sqls[0])
+        self.assertIn("json_agg", pg_sqls[1])
+        self.assertEqual(view_pg["goals"], [(1, 10, 7)])
+
+        # --- 6. Claude R4 P2-5: 4 chained rotations flatten all prior aliases directly onto newest key (1 hop)! ---
+        st_ch = MemoryStore()
+        t_ch = KICKOFF + timedelta(minutes=20)
+        st_ch.put_state({
+            "match": "m_ch0001", "match_id": 505, "provider": "pitchapi", "provider_match": "m_ch0001",
+            "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "in_play", "home_score": 1, "away_score": 0,
+            "revision": 1, "generation": 1, "next_seq": 1, "core_families": [],
+            "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        })
+        st_ch.lease(INGESTOR, "o-ch", (t_ch + timedelta(seconds=120)).timestamp(), t_ch.timestamp())
+        ing_ch = Ingestor(None, StubAd(), st_ch, MemoryPublisher(), clock=lambda: t_ch, owner="o-ch")
+        ing_ch._has_ingestor_lease = True
+        keys_chain = ["m_ch0001", "m_ch0002", "m_ch0003", "m_ch0004", "m_ch0005"]
+        for old_k, new_k in zip(keys_chain, keys_chain[1:]):
+            self.assertTrue(ing_ch._migrate_rotated_partition(st_ch.get_state(old_k), new_k, t_ch, None))
+        for old_k in keys_chain[:-1]:
+            self.assertEqual(st_ch.get_state(old_k)["replaced_by"], "m_ch0005", f"Claude R4 P2-5: {old_k} must point directly in 1 hop to m_ch0005")
+
+        # --- 7. Claude R4 P2-6: Durable quota refusal leaves last_polled_at untouched (0 watermark stamped)! ---
+        st_qwm = MemoryStore()
+        t_qwm = KICKOFF
+        st_qwm.record_provider_embargo((t_qwm + timedelta(minutes=30)).timestamp(), remaining=0, reset_at=(t_qwm + timedelta(minutes=30)).timestamp(), now=t_qwm.timestamp())
+        wm_called = [0]
+        ad_qwm = PitchApiLiveAdapter(client=PitchClient("pk_test_123456", interval=0, retries=0, transport=lambda *_: (200, {}, b'{}')), store=st_qwm, clock=lambda: t_qwm, daily_budget=4000)
+        ad_qwm.poll_batch([({"match": "m_qwm001", "provider_match": "m_qwm001"}, Fixture("m_qwm001", KICKOFF, "H", "A"))], t_qwm, on_dispatch=lambda st, ts: (wm_called.__setitem__(0, wm_called[0] + 1) or True))
+        ad_qwm.close()
+        self.assertEqual(wm_called[0], 0, "Claude R4 P2-6: durable quota embargo must stop BEFORE stamping per-match watermark")
+
+        # --- 8. Claude R4 P2-7: Unexpected drain exception in close() STILL flushes _pending_embargo! ---
+        st_fl = MemoryStore()
+        t_fl = KICKOFF + timedelta(minutes=20)
+        ad_fl = PitchApiLiveAdapter(client=PitchClient("pk_test_123456", interval=0, retries=0, transport=lambda *_: (200, {}, b'{}')), store=st_fl, clock=lambda: t_fl, daily_budget=4000)
+        ad_fl._queue_pending_embargo((t_fl + timedelta(hours=1)).timestamp(), remaining=0, now=t_fl.timestamp())
+        # Inject an in-flight sentinel + exploding _drain_completed -> close() MUST still flush _pending_embargo!
+        ad_fl._inflight[ad_fl._pool.submit(lambda: None)] = ({}, Fixture("m_fl0001", KICKOFF, "H", "A"), 1)
+        ad_fl._drain_completed = lambda **kw: (_ for _ in ()).throw(RuntimeError("boom during drain"))
+        ad_fl.close(drain_timeout=0.5)
+        self.assertFalse(ad_fl.has_unpersisted_embargo, "Claude R4 P2-7: drain exception in close() must NOT skip _pending_embargo flush")
+        self.assertIsNotNone(st_fl.get_quota_account())
+
+        # --- 9. Claude R4 P2-8: DynamoStore.lease retries TransactionConflictException when retry_conflict=True (renewal) ---
+        attempts_l = [0]
+        class FlakyRenewDdb:
+            def update_item(self, **kwargs):
+                attempts_l[0] += 1
+                if attempts_l[0] == 1:
+                    raise ClientError({"Error": {"Code": "TransactionConflictException", "Message": "conflict"}}, "UpdateItem")
+                return {}
+        ds_l = DynamoStore({"state": "s", "events": "e", "stats": "st"}, client=FlakyRenewDdb())
+        self.assertTrue(ds_l.lease(INGESTOR, "o1", 2000, 1000, retry_conflict=True), "Claude R4 P2-8: renewal conflict must retry and succeed")
+        self.assertEqual(attempts_l[0], 2)
+
+        # --- 10. Claude R4 P2-9: backup_committed_children separates attempts by staging_gen! ---
+        st_bk = MemoryStore()
+        bk1 = st_bk.backup_committed_children("m_bk0001", 10, [{"match": "m_bk0001", "seq": 1, "generation": 10}], [], expires_at=9999999999, staging_gen=11)
+        bk2 = st_bk.backup_committed_children("m_bk0001", 10, [{"match": "m_bk0001", "seq": 1, "generation": 10}], [], expires_at=9999999999, staging_gen=12)
+        self.assertEqual(bk1, "backup#m_bk0001#10#11")
+        self.assertEqual(bk2, "backup#m_bk0001#10#12")
+        self.assertNotEqual(bk1, bk2)
+
 
 @unittest.skipUnless(DSN, "requires VEGA_V2_LIVE_TEST_DSN")
 class PitchApiLivePostgresE2ETest(unittest.TestCase):
@@ -3259,7 +3500,7 @@ class PitchApiLivePostgresE2ETest(unittest.TestCase):
         self.assertEqual(store.get_state("m_rec001")["revision"], rev_before_card_rm + 2, "card soft-removal must jump revision by +2 for gap-refetch")
 
     def test_PL24_PL25_PL26_discrepancy_durability_shootout_reschedule_weather_delay_and_forced_finish(self):
-        from vega.live import handoff
+        from vega.live import handoff, ingestor as ing_mod
         from vega.live.broadcast import MemoryPublisher
         from vega.live.ingestor import Ingestor
         from vega.live.pitchapi_adapter import PitchApiLiveAdapter

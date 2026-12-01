@@ -272,4 +272,8 @@ test("rotated key alias (replaced_by) resolves up to 3 hops, preserves requested
   assert.equal((await aliasHandler(new Request("https://api.test/live/matches/m_cyc001"))).status, 404);
   assert.equal((await aliasHandler(new Request("https://api.test/live/matches/m_exp001"))).status, 404);
   assert.equal((await aliasHandler(new Request("https://api.test/live/matches/m_stg001"))).status, 503);
+  // Claude R4 P2-5: invalid non-match replaced_by target (e.g. meta key "quota#account") MUST return 404!
+  aliasTables.state["quota#account"] = { match: "quota#account", provider_paused_until: later, expires_at: later };
+  aliasTables.state.m_bad001 = { match: "m_bad001", revision: 1, status: "in_play", replaced_by: "quota#account", expires_at: later };
+  assert.equal((await aliasHandler(new Request("https://api.test/live/matches/m_bad001"))).status, 404, "non-match replaced_by meta key must never be served");
 });

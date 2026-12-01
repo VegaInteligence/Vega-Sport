@@ -41,6 +41,7 @@ WATERMARK_FIELDS = frozenset((
     "last_fresh_at",
     "unconfirmed_fresh_since",
     "unresolved_score_drop",
+    "core_status",
 ))
 
 
@@ -298,11 +299,16 @@ class MemoryStore:
         now=None,
         state_revision=None,
         before_chunk=None,
+        staging_gen=None,
     ):
-        """Persist an immutable copy of committed-generation children under backup#<match>#<gen> before staged overwrites (Astra P1-01)."""
+        """Persist an immutable copy of committed-generation children under backup#<match>#<gen>[#<staging_gen>] (Astra P1-01, Claude R4 P2-9)."""
         if not committed_events and not committed_stats:
             return None
-        backup_key = f"{BACKUP_PREFIX}{match}#{int(committed_gen)}"
+        backup_key = (
+            f"{BACKUP_PREFIX}{match}#{int(committed_gen)}#{int(staging_gen)}"
+            if staging_gen is not None
+            else f"{BACKUP_PREFIX}{match}#{int(committed_gen)}"
+        )
         exp_int = int(expires_at)
         ev_copies = [{**e, "match": backup_key, "expires_at": exp_int} for e in committed_events]
         st_copies = [{**s, "match": backup_key, "expires_at": exp_int} for s in committed_stats]
@@ -439,7 +445,7 @@ class MemoryStore:
                         st_doc.pop(k, None)
             self.tables[STATE][state["match"]] = st_doc
 
-    def lease(self, match, owner, until, now):
+    def lease(self, match, owner, until, now, *, retry_conflict=False):
         """Take or renew the lease of a match (or of the ingestor); False if another holds it."""
         item = self.tables[STATE].get(match)
         if match != INGESTOR and item is None:
@@ -508,8 +514,8 @@ class MemoryStore:
         item["expires_at"] = int(now + 48 * 3600)
         return dict(item)
 
-    def consume_daily_quota(self, utc_day, budget, *, now, reserve=0):
-        # 1. Check account-wide monotonic embargo FIRST (survives UTC midnight & restarts!).
+    def can_consume_daily_quota(self, utc_day, budget, *, now, reserve=0):
+        """Read-only durable quota check (zero mutation / zero charge — Claude R4 P2-6)."""
         acct = self.tables[STATE].get(QUOTA_ACCOUNT_KEY)
         if acct is not None:
             paused_until = acct.get("provider_paused_until") or 0
@@ -522,6 +528,17 @@ class MemoryStore:
             reset_at = item.get("provider_reset_at") or 0
             if rem is not None and rem <= reserve and reset_at > now:
                 return False, dict(item)
+            if budget > 0 and item.get("live_calls", 0) >= budget:
+                return False, dict(item)
+        return True, dict(item) if item else {"match": key, "live_calls": 0}
+
+    def consume_daily_quota(self, utc_day, budget, *, now, reserve=0, skip_reads=False):
+        if not skip_reads:
+            allowed, item = self.can_consume_daily_quota(utc_day, budget, now=now, reserve=reserve)
+            if not allowed:
+                return False, item
+        key = f"{QUOTA_PREFIX}{utc_day}"
+        item = self.tables[STATE].get(key)
         if budget <= 0:
             return True, dict(item) if item else {"match": key, "live_calls": 0}
         if item is None:
@@ -761,13 +778,18 @@ class DynamoStore:
         now=None,
         state_revision=None,
         before_chunk=None,
+        staging_gen=None,
     ):
-        """Persist an immutable copy of committed-generation children under backup#<match>#<gen> before staged overwrites (Astra P1-01)."""
+        """Persist an immutable copy of committed-generation children under backup#<match>#<gen>[#<staging_gen>] (Astra P1-01, Claude R4 P2-9)."""
         from botocore.exceptions import ClientError
 
         if not committed_events and not committed_stats:
             return None
-        backup_key = f"{BACKUP_PREFIX}{match}#{int(committed_gen)}"
+        backup_key = (
+            f"{BACKUP_PREFIX}{match}#{int(committed_gen)}#{int(staging_gen)}"
+            if staging_gen is not None
+            else f"{BACKUP_PREFIX}{match}#{int(committed_gen)}"
+        )
         exp_int = int(expires_at)
         ev_copies = [{**e, "match": backup_key, "expires_at": exp_int} for e in committed_events]
         st_copies = [{**s, "match": backup_key, "expires_at": exp_int} for s in committed_stats]
@@ -920,7 +942,7 @@ class DynamoStore:
                     _classify_tx_cancel(error, lease_index=0 if has_fence else None, state_fence=True)
                 raise
 
-    def lease(self, match, owner, until, now):
+    def lease(self, match, owner, until, now, *, retry_conflict=False):
         from botocore.exceptions import ClientError
 
         cond = "attribute_not_exists(lease_owner) OR lease_owner = :o OR lease_until < :n"
@@ -934,13 +956,23 @@ class DynamoStore:
         if match != INGESTOR:
             args["ConditionExpression"] = f"attribute_exists(#m) AND ({cond})"
             args["ExpressionAttributeNames"] = {"#m": "match"}
-        try:
-            self.client.update_item(**args)
-            return True
-        except ClientError as error:
-            if error.response.get("Error", {}).get("Code") in ("ConditionalCheckFailedException", "TransactionConflictException"):
-                return False
-            raise
+        # Claude R4 P2-8: retry TransactionConflictException boundedly on renewals, while initial startup
+        # acquisition returns False immediately so duplicate scheduled tasks exit 0 cleanly!
+        attempts = 3 if retry_conflict else 1
+        for attempt in range(attempts):
+            try:
+                self.client.update_item(**args)
+                return True
+            except ClientError as error:
+                code = error.response.get("Error", {}).get("Code")
+                if code == "ConditionalCheckFailedException":
+                    return False
+                if code == "TransactionConflictException":
+                    if attempt + 1 < attempts:
+                        time.sleep(0.02 * (2 ** attempt))
+                        continue
+                    return False
+                raise
 
     def release_lease(self, match, owner):
         from botocore.exceptions import ClientError
@@ -1164,10 +1196,8 @@ class DynamoStore:
                 return self.get_quota_account() or {"match": QUOTA_ACCOUNT_KEY}
             raise
 
-    def consume_daily_quota(self, utc_day, budget, *, now, reserve=0):
-        from botocore.exceptions import ClientError
-
-        # 1. Account-wide embargo check FIRST (survives UTC midnight & restarts!).
+    def can_consume_daily_quota(self, utc_day, budget, *, now, reserve=0):
+        """Read-only durable quota check (zero mutation / zero charge — Claude R4 P2-6)."""
         acct = self.get_quota_account()
         if acct is not None:
             paused_until = acct.get("provider_paused_until") or 0
@@ -1179,6 +1209,19 @@ class DynamoStore:
             rem = existing.get("provider_remaining")
             reset_at = existing.get("provider_reset_at") or 0
             if rem is not None and rem <= reserve and reset_at > now:
+                return False, existing
+            if budget > 0 and existing.get("live_calls", 0) >= budget:
+                return False, existing
+        return True, existing or {"match": key, "live_calls": 0}
+
+    def consume_daily_quota(self, utc_day, budget, *, now, reserve=0, skip_reads=False):
+        from botocore.exceptions import ClientError
+
+        key = f"{QUOTA_PREFIX}{utc_day}"
+        existing = None
+        if not skip_reads:
+            allowed, existing = self.can_consume_daily_quota(utc_day, budget, now=now, reserve=reserve)
+            if not allowed:
                 return False, existing
         if budget <= 0:
             return True, existing or {"match": key, "live_calls": 0}

@@ -18,9 +18,9 @@ Each round:
    unresolved score drops, tombstone removal), merge team stats non-destructively,
    commit atomically, and broadcast strict public allowlist payloads on /live/match/{id}
    (gated on V2_LIVE_EXPOSURE == "public");
-4. hand over: read coherent REPEATABLE READ core state (throttled per settled match),
-   commit ops.live_discrepancies in PostgreSQL FIRST, then checkpoint DynamoDB state
-   and shorten TTL child-first without resurrecting tombstones.
+4. hand over: serialize per-match pg_advisory_xact_lock + single-statement atomic core read
+   (throttled per settled match), commit ops.live_discrepancies in PostgreSQL FIRST, then
+   checkpoint DynamoDB state and shorten TTL child-first without resurrecting tombstones.
 
     python -m vega.live --until-idle             # the provider named by V2_LIVE_PROVIDER
     python -m vega.live --replay feed.json --once  # a recorded feed, through the real circuit
@@ -178,13 +178,18 @@ def _public_stat(item):
     return {k: item.get(k) for k in PUBLIC_STAT_FIELDS if k in item and item.get(k) is not None}
 
 
+def _is_incomplete_rotation_dest(state):
+    """True when a rotation destination `m_new` was created in staging=True before its first commit (Claude R4 P2-1)."""
+    return bool(state.get("staging") is True and state.get("rotation_source") and not state.get("staging_backup_key"))
+
+
 def _merge_state_cache(loaded, cached):
-    """Merge newest-wins freshness watermarks & in-memory core metadata onto a store-loaded state."""
+    """Merge newest-wins freshness watermarks & fresher in-memory core metadata onto a store-loaded state (Claude R4 P2-3)."""
     if not cached:
         return dict(loaded)
     merged = dict(loaded)
     for k in _META_CACHE_KEYS:
-        if k not in merged and k in cached:
+        if cached.get(k) is not None:
             merged[k] = cached[k]
     for k in _WATERMARK_NEWEST_KEYS:
         c_val = cached.get(k)
@@ -350,6 +355,7 @@ class Ingestor:
         self._last_state_refresh = None
         self._last_track_at = None
         self._has_ingestor_lease = False
+        self._leased_matches = set()
         self.stop_reason = None
         if hasattr(self.adapter, "set_context"):
             self.adapter.set_context(conn=self.conn, store=self.store, clock=self.clock, log=self.log)
@@ -409,11 +415,40 @@ class Ingestor:
             out["prev_revision"] = prev_revision
         return out
 
+    def _lease_match(self, match, now=None, *, retry_conflict=True):
+        """Acquire or renew a per-match lease, retrying transient DynamoDB conflicts and tracking ownership for clean shutdown (Claude R4 P2-1 / P2-8)."""
+        ts = now or self.clock()
+        try:
+            ok = self.store.lease(match, self.owner, (ts + LEASE).timestamp(), ts.timestamp(), retry_conflict=retry_conflict)
+        except TypeError:
+            ok = self.store.lease(match, self.owner, (ts + LEASE).timestamp(), ts.timestamp())
+        if ok:
+            self._leased_matches.add(match)
+        return ok
+
+    def release_match_leases(self):
+        """Best-effort release of all per-match leases acquired by this owner on clean shutdown (Claude R4 P2-1)."""
+        for match in list(self._leased_matches):
+            try:
+                self.store.release_lease(match, self.owner)
+            except Exception:
+                pass
+        self._leased_matches.clear()
+
     def _renew_ingestor_lease(self, *, initial=False):
         fresh_now = self.clock()
         if not initial and self._last_lease_at is not None and (fresh_now - self._last_lease_at).total_seconds() < LEASE_RENEW_INTERVAL:
             return True
-        ok = self.store.lease(INGESTOR, self.owner, (fresh_now + LEASE).timestamp(), fresh_now.timestamp())
+        try:
+            ok = self.store.lease(
+                INGESTOR,
+                self.owner,
+                (fresh_now + LEASE).timestamp(),
+                fresh_now.timestamp(),
+                retry_conflict=not initial,
+            )
+        except TypeError:
+            ok = self.store.lease(INGESTOR, self.owner, (fresh_now + LEASE).timestamp(), fresh_now.timestamp())
         if not ok:
             self._has_ingestor_lease = False
             self._clear_caches()
@@ -463,11 +498,35 @@ class Ingestor:
 
         When state is interrupted in staging=True with a staging_backup_key, reads the immutable
         backup partition (remapping match back to state['match']) so overwritten staged keys NEVER
-        erase previously committed goals or stats (Astra P1-01, P1-02).
+        erase previously committed goals or stats (Astra P1-01, P1-02). When state is an incomplete
+        rotation destination (`staging=True`, `rotation_source` set, no `staging_backup_key`), reads
+        the rotation source's committed children at `rotation_source_gen` (Claude R4 P2-1).
         """
         match = state["match"]
         gen = int(state.get("generation", 0) or 0)
         now_ts = now.timestamp()
+        if _is_incomplete_rotation_dest(state):
+            src = state["rotation_source"]
+            src_gen = int(state.get("rotation_source_gen", 0) or 0)
+            src_state = self.store.get_state(src)
+            src_key = (
+                src_state.get("staging_backup_key")
+                if (src_state is not None and src_state.get("staging") is True and src_state.get("staging_backup_key"))
+                else src
+            )
+            raw_ev = self.store.events(src_key)
+            raw_st = self.store.stats(src_key)
+            ev = [
+                {**e, "match": match}
+                for e in raw_ev
+                if int(e.get("generation", 0) or 0) == src_gen and not e.get("removed") and e.get("expires_at", 0) > now_ts
+            ]
+            st = [
+                {**s, "match": match}
+                for s in raw_st
+                if int(s.get("generation", 0) or 0) == src_gen and not s.get("removed") and s.get("expires_at", 0) > now_ts
+            ]
+            return ev, st
         backup_key = state.get("staging_backup_key") if state.get("staging") is True else None
         if backup_key:
             raw_ev = self.store.events(backup_key)
@@ -623,7 +682,7 @@ class Ingestor:
                     return False
                 base_dest = staged_dest
 
-            if not self.store.lease(new_key, self.owner, (now + LEASE).timestamp(), now_ts):
+            if not self._lease_match(new_key, now):
                 return False
             reloaded_dest = self.store.get_state(new_key)
             if reloaded_dest is None:
@@ -692,7 +751,7 @@ class Ingestor:
                 self._stats_cache[new_key] = migrated_stats
 
         # Only AFTER m_new is committed (`staging=False`), acquire match lease on m_old and retire it as a resolvable alias!
-        if not self.store.lease(old_match, self.owner, (now + LEASE).timestamp(), now_ts):
+        if not self._lease_match(old_match, now):
             return False
         fresh_old = self.store.get_state(old_match) or dict(state)
         old_rev = int(fresh_old.get("revision", 0) or 0)
@@ -734,6 +793,39 @@ class Ingestor:
             return False
         self._states_cache[old_match] = dict(retired_old)
         self._states_cache[new_key] = dict(final_dest)
+        # Claude R4 P2-5: flatten all prior aliases in `rotation_aliases` directly onto `new_key` (1-hop resolution even after 4+ rotations!).
+        for prev_alias in aliases:
+            if not prev_alias or prev_alias in (old_match, new_key) or self._should_stop():
+                continue
+            try:
+                if not self._lease_match(prev_alias, now):
+                    continue
+                alias_state = self.store.get_state(prev_alias)
+                if alias_state is None or alias_state.get("expires_at", 0) <= now_ts:
+                    continue
+                if alias_state.get("replaced_by") == new_key and alias_state.get("expires_at") == final_dest["expires_at"]:
+                    continue
+                alias_rev = int(alias_state.get("revision", 0) or 0)
+                updated_alias = dict(alias_state)
+                updated_alias["lease_owner"] = self.owner
+                updated_alias["lease_until"] = (now + LEASE).timestamp()
+                updated_alias["revision"] = max(alias_rev + 1, dest_rev)
+                updated_alias["replaced_by"] = new_key
+                updated_alias["expires_at"] = final_dest["expires_at"]
+                updated_alias["children_expires_at"] = final_dest["expires_at"]
+                updated_alias["updated_at"] = _iso(now)
+                self.store.write_round(
+                    updated_alias,
+                    [],
+                    [],
+                    prev_state=alias_state,
+                    allow_clear_staging=True,
+                    before_chunk=self._guard_chunk,
+                    **self._fenced_kwargs(state=updated_alias, now=now, prev_revision=alias_rev),
+                )
+                self._states_cache[prev_alias] = dict(updated_alias)
+            except (MatchFenceError, _StopWriteError):
+                self._evict_match(prev_alias)
         if states is not None:
             if state in states:
                 states.remove(state)
@@ -751,7 +843,10 @@ class Ingestor:
             return
         active = [
             s for s in states
-            if s["expires_at"] > now.timestamp() and s.get("match_id") is not None and not s.get("replaced_by")
+            if s["expires_at"] > now.timestamp()
+            and s.get("match_id") is not None
+            and not s.get("replaced_by")
+            and not _is_incomplete_rotation_dest(s)
         ]
         if not active:
             return
@@ -845,7 +940,7 @@ class Ingestor:
                     changed = True
 
                 if changed and not candidate.get("staging") and not self._should_stop(now):
-                    if not self.store.lease(match, self.owner, (now + LEASE).timestamp(), now.timestamp()):
+                    if not self._lease_match(match, now):
                         continue
                     prev_rev = candidate.get("revision", 0)
                     candidate["lease_owner"] = self.owner
@@ -866,6 +961,16 @@ class Ingestor:
                         self.log(msg)
                     if new_expiry is not None and new_expiry != state.get("children_expires_at"):
                         self._propagate_expiry(state, new_expiry, now)
+                else:
+                    # Claude R4 P2-3: keep fresher core metadata in cache AND persist core_status transitions!
+                    self._states_cache[match] = dict(state)
+                    if (
+                        core_status is not None
+                        and core_status != prev_state_copy.get("core_status")
+                        and not state.get("staging")
+                        and not self._should_stop(now)
+                    ):
+                        self._persist_watermarks(state, {"core_status": core_status}, now)
             except MatchFenceError:
                 self._evict_match(match)
                 self.log(f"live provider={self.adapter.name} match={match} outcome=match_fence_deferred scope=refresh")
@@ -877,12 +982,8 @@ class Ingestor:
                 return MAX_LIVE_SPAN
         return MATCH_SPAN
 
-    def _needs_polling(self, state, now):
-        if state.get("core_complete_at") or state.get("key_retired") or state.get("out_of_scope") or state.get("replaced_by"):
-            return False
-        # Interrupted multi-chunk staged write MUST re-poll to complete cleanly (Claude P2-1 / P1-11).
-        if state.get("staging") is True:
-            return True
+    def _needs_normal_polling(self, state, now):
+        """True when a match would still be actively polled on its normal lifecycle (ignoring staging recovery)."""
         if state.get("live_finalized"):
             return False
         # Astra P1-08: unconfirmed non-explicit-cancellation abandoned rows remain pollable until fresh terminal or core settlement.
@@ -894,7 +995,110 @@ class Ingestor:
                 return False
             prov_since = _when(state.get("provisional_finished_since") or state.get("finished_at"))
             return prov_since is not None and now < prov_since + PROVISIONAL_FINISH_WAIT
-        return now < kickoff + self._effective_span(state, now)
+        return kickoff is None or now < kickoff + self._effective_span(state, now)
+
+    def _needs_polling(self, state, now):
+        if (
+            state.get("core_complete_at")
+            or state.get("key_retired")
+            or state.get("out_of_scope")
+            or state.get("replaced_by")
+            or _is_incomplete_rotation_dest(state)
+        ):
+            return False
+        # Interrupted multi-chunk staged write stays pollable up to MAX_LIVE_SPAN + HANDOFF_MAX_WAIT (Claude P2-1 / R4 P2-2).
+        if state.get("staging") is True:
+            kickoff = _when(state["kickoff_at"])
+            return kickoff is None or now < kickoff + MAX_LIVE_SPAN + HANDOFF_MAX_WAIT
+        return self._needs_normal_polling(state, now)
+
+    def _self_heal_staging(self, state, now):
+        """Commit previous committed state + immutable backup children into a fresh generation without waiting for a 200 frame (Claude R4 P2-2)."""
+        if self._should_stop(now):
+            return False
+        match = state["match"]
+        if not self._lease_match(match, now):
+            return False
+        loaded = self.store.get_state(match)
+        if loaded is None:
+            self._evict_match(match)
+            return False
+        fresh = _merge_state_cache(loaded, state)
+        if fresh.get("staging") is not True:
+            state.clear()
+            state.update(fresh)
+            self._states_cache[match] = dict(state)
+            return True
+        if _is_incomplete_rotation_dest(fresh):
+            return False
+        committed_events, committed_stats = self._committed_children(fresh, now)
+        prev_rev = int(fresh.get("revision", 0) or 0)
+        gen = int(fresh.get("generation", 0) or 0)
+        prev_stg = int(fresh.get("staging_generation", 0) or 0)
+        target_gen = max(gen, prev_stg) + 1
+        new_rev = prev_rev + 1
+        write_events = [
+            {**e, "match": match, "generation": target_gen, "revision": min(int(e.get("revision", new_rev) or new_rev), new_rev)}
+            for e in sorted(committed_events, key=lambda x: x["seq"])
+        ]
+        write_stats = [
+            {**s, "match": match, "generation": target_gen, "revision": min(int(s.get("revision", new_rev) or new_rev), new_rev)}
+            for s in sorted(committed_stats, key=lambda x: x["team_id"])
+        ]
+        candidate = dict(fresh)
+        candidate.update(
+            generation=target_gen,
+            revision=new_rev,
+            staging=False,
+            lease_owner=self.owner,
+            lease_until=(now + LEASE).timestamp(),
+            updated_at=_iso(now),
+        )
+        for k in ("staging_generation", "staging_manifest", "staging_chunks", "staging_completed_chunks", "staging_backup_key"):
+            candidate.pop(k, None)
+        if self._should_stop():
+            return False
+        try:
+            self.store.write_round(
+                candidate,
+                write_events,
+                write_stats,
+                prev_state=dict(fresh),
+                allow_clear_staging=True,
+                staging_backup_key=fresh.get("staging_backup_key") or "",
+                before_chunk=self._guard_chunk,
+                **self._fenced_kwargs(state=candidate, now=now, prev_revision=prev_rev),
+            )
+        except _StopWriteError:
+            self._evict_match(match)
+            return False
+        candidate.pop("staging", None)
+        state.clear()
+        state.update(candidate)
+        self._states_cache[match] = dict(state)
+        self._events_cache[match] = write_events
+        self._stats_cache[match] = write_stats
+        self.log(f"live provider={self.adapter.name} match={match} generation={target_gen} outcome=staging_self_healed")
+        return True
+
+    def _compute_workload(self, active_states, now):
+        """Return (active_in_play, probe_overhead, extra_kwargs, reserved_rpm) using adapter.workload_profile when available (Claude R4 P1-1)."""
+        prof_fn = getattr(self.adapter, "workload_profile", None)
+        if prof_fn is not None:
+            prof = prof_fn(active_states, now, needs_polling_fn=self._needs_polling)
+            extra = {"n_probes": prof["n_probes"], "reserved_rpm": prof["reserved_rpm"]}
+            return prof["active_in_play"], prof["probe_overhead"], extra, prof["reserved_rpm"]
+        active_in_play = sum(
+            1 for s in active_states
+            if s["status"] == "in_play"
+            and not s.get("core_complete_at")
+            and not s.get("key_retired")
+            and not s.get("out_of_scope")
+            and not s.get("live_finalized")
+            and not _is_incomplete_rotation_dest(s)
+        )
+        probe_overhead = sum(1 for s in active_states if s["status"] in ("scheduled", "half_time", "finished") and self._needs_polling(s, now))
+        return active_in_play, probe_overhead, {}, 0
 
     def step(self):
         """One round. Returns False when another ingestor holds the lease, stop is requested,
@@ -931,16 +1135,7 @@ class Ingestor:
         states = list(self._states_cache.values())
         busy = False
         active_states = [s for s in states if s["expires_at"] > now.timestamp() and not s.get("replaced_by")]
-        # Astra P2-06: exclude retired, out-of-scope, alias, and finalized rows from active_in_play!
-        active_in_play = sum(
-            1 for s in active_states
-            if s["status"] == "in_play"
-            and not s.get("core_complete_at")
-            and not s.get("key_retired")
-            and not s.get("out_of_scope")
-            and not s.get("live_finalized")
-        )
-        probe_overhead = sum(1 for s in active_states if s["status"] in ("scheduled", "half_time", "finished") and self._needs_polling(s, now))
+        active_in_play, probe_overhead, workload_extra, reserved_rpm = self._compute_workload(active_states, now)
 
         due_items = []
         for state in active_states:
@@ -949,6 +1144,22 @@ class Ingestor:
                 return False
             match = state["match"]
             try:
+                kickoff = _when(state["kickoff_at"])
+                # Claude R4 P2-1: never poll or hand over an incomplete rotation destination (`m_new` created in staging
+                # without backup before its lease); let `m_old` drive `_migrate_rotated_partition` to completion!
+                if _is_incomplete_rotation_dest(state):
+                    if kickoff is None or now < kickoff + MAX_LIVE_SPAN + HANDOFF_MAX_WAIT:
+                        busy = True
+                    continue
+
+                # Claude R4 P2-2: if a staged row is already past its normal polling window, self-heal from its immutable
+                # backup without wasting HTTP calls or waiting for a 200 frame!
+                if state.get("staging") is True and not self._needs_normal_polling(state, now):
+                    if not self._self_heal_staging(state, now) or state.get("staging") is True:
+                        if kickoff is None or now < kickoff + MAX_LIVE_SPAN + HANDOFF_MAX_WAIT:
+                            busy = True
+                        continue
+
                 # Retry any stranded child expiry propagation (e.g. crash after kickoff reschedule — P1-12 / Fable P1-1).
                 if (
                     not state.get("staging")
@@ -957,11 +1168,10 @@ class Ingestor:
                 ):
                     self._propagate_expiry(state, state["expires_at"], self.clock())
 
-                kickoff = _when(state["kickoff_at"])
                 if self._needs_polling(state, now):
                     busy = True
-                    if self._adapter_poll_due(state, now, active_in_play=active_in_play, probe_overhead=probe_overhead):
-                        if self.store.lease(match, self.owner, (self.clock() + LEASE).timestamp(), self.clock().timestamp()):
+                    if self._adapter_poll_due(state, now, active_in_play=active_in_play, probe_overhead=probe_overhead, **workload_extra):
+                        if self._lease_match(match, self.clock()):
                             loaded = self.store.get_state(match) or dict(state)
                             fresh_state = _merge_state_cache(loaded, state)
                             self._states_cache[match] = fresh_state
@@ -1007,9 +1217,9 @@ class Ingestor:
                 ordered = sorted(
                     due_items,
                     key=(
-                        (lambda s: prio_fn(s, now, active_in_play=active_in_play, probe_overhead=probe_overhead))
+                        (lambda s: prio_fn(s, now, active_in_play=active_in_play, probe_overhead=probe_overhead, **workload_extra))
                         if prio_fn is not None
-                        else (lambda s: (self._adapter_next_poll_at(s, now, active_in_play=active_in_play, probe_overhead=probe_overhead) or now, s["match"]))
+                        else (lambda s: (self._adapter_next_poll_at(s, now, active_in_play=active_in_play, probe_overhead=probe_overhead, **workload_extra) or now, s["match"]))
                     ),
                 )
                 pairs = [(st, self._fixture_of(st)) for st in ordered]
@@ -1018,7 +1228,16 @@ class Ingestor:
                     self._renew_ingestor_lease()
                     return not self._should_stop()
 
-                batch_results = self.adapter.poll_batch(pairs, now, on_wave=_on_wave, on_dispatch=self._mark_dispatched)
+                try:
+                    batch_results = self.adapter.poll_batch(
+                        pairs,
+                        now,
+                        on_wave=_on_wave,
+                        on_dispatch=self._mark_dispatched,
+                        reserved_rpm=reserved_rpm,
+                    )
+                except TypeError:
+                    batch_results = self.adapter.poll_batch(pairs, now, on_wave=_on_wave, on_dispatch=self._mark_dispatched)
                 for st, snap, err in batch_results:
                     self._renew_ingestor_lease()
                     if self._should_stop():
@@ -1116,7 +1335,7 @@ class Ingestor:
 
     def _force_finish(self, state, now):
         match = state["match"]
-        if not self.store.lease(match, self.owner, (now + LEASE).timestamp(), now.timestamp()):
+        if not self._lease_match(match, now):
             return
         prev_state_copy = dict(state)
         prev_rev = state.get("revision", 0)
@@ -1142,7 +1361,7 @@ class Ingestor:
 
     def _finalize_provisional(self, state, now):
         match = state["match"]
-        if not self.store.lease(match, self.owner, (now + LEASE).timestamp(), now.timestamp()):
+        if not self._lease_match(match, now):
             return
         prev_state_copy = dict(state)
         prev_rev = state.get("revision", 0)
@@ -1877,6 +2096,7 @@ class Ingestor:
             ]
             candidate["generation"] = target_gen
             # Before chunk 0 overwrites any (match, seq)/(match, team_id) key, persist an immutable backup copy of committed children!
+            # Claude R4 P2-9: separate backup partition per staging attempt via `staging_gen=target_gen`!
             if not was_staging and (committed_events or committed_stats) and needs_staging(candidate, write_events, write_stats, has_fence=bool(fenced)):
                 try:
                     backup_kwargs = {"owner": fenced["owner"], "now": fenced["now"]} if fenced else {}
@@ -1887,6 +2107,7 @@ class Ingestor:
                         committed_stats,
                         expires_at=state["expires_at"],
                         state_revision=prev_rev,
+                        staging_gen=target_gen,
                         before_chunk=self._guard_chunk,
                         **backup_kwargs,
                     ) or ""
@@ -1963,7 +2184,7 @@ class Ingestor:
         fenced = self._fenced_kwargs(state=state, now=now)
         if fenced:
             # Fable P1-1 / Astra P1-04: acquire the per-match lease and reload fresh generation/revision BEFORE fenced set_expiry!
-            if not self.store.lease(match, self.owner, (now + LEASE).timestamp(), now.timestamp()):
+            if not self._lease_match(match, now):
                 return False
             loaded = self.store.get_state(match)
             if loaded is None:
@@ -2052,7 +2273,7 @@ class Ingestor:
             return
 
         # Astra P1-10: acquire match lease & reload fresh live state/events BEFORE reading core or mutating SQL!
-        if not self.store.lease(match, self.owner, (now + LEASE).timestamp(), now.timestamp()):
+        if not self._lease_match(match, now):
             return
         loaded = self.store.get_state(match)
         if loaded is None:
@@ -2155,19 +2376,11 @@ class Ingestor:
             candidates.append(max(1.0, LEASE_RENEW_INTERVAL - (now - self._last_lease_at).total_seconds()))
         if self._last_track_at is not None:
             candidates.append(max(1.0, self.track_interval - (now - self._last_track_at).total_seconds()))
-        active = [s for s in self._states_cache.values() if s["expires_at"] > now.timestamp()]
-        active_in_play = sum(
-            1 for s in active
-            if s["status"] == "in_play"
-            and not s.get("core_complete_at")
-            and not s.get("key_retired")
-            and not s.get("out_of_scope")
-            and not s.get("live_finalized")
-        )
-        probe_overhead = sum(1 for s in active if s["status"] in ("scheduled", "half_time", "finished") and self._needs_polling(s, now))
+        active = [s for s in self._states_cache.values() if s["expires_at"] > now.timestamp() and not s.get("replaced_by")]
+        active_in_play, probe_overhead, workload_extra, _ = self._compute_workload(active, now)
         for s in active:
             if self._needs_polling(s, now):
-                due = self._adapter_next_poll_at(s, now, active_in_play=active_in_play, probe_overhead=probe_overhead)
+                due = self._adapter_next_poll_at(s, now, active_in_play=active_in_play, probe_overhead=probe_overhead, **workload_extra)
                 if due is not None:
                     candidates.append(max(1.0, (due - now).total_seconds()))
         return max(1.0, min(15.0, min(candidates)))
@@ -2343,7 +2556,11 @@ def main(
                 conn = None
                 # Keep lease alive during transient DB outage!
                 rn = _now()
-                if not store.lease(INGESTOR, owner, (rn + LEASE).timestamp(), rn.timestamp()):
+                try:
+                    renewed = store.lease(INGESTOR, owner, (rn + LEASE).timestamp(), rn.timestamp(), retry_conflict=True)
+                except TypeError:
+                    renewed = store.lease(INGESTOR, owner, (rn + LEASE).timestamp(), rn.timestamp())
+                if not renewed:
                     print(f"live owner={owner} outcome=lease_lost", flush=True)
                     exit_code = 0
                     break
@@ -2375,6 +2592,8 @@ def main(
         if getattr(adapter, "has_unpersisted_embargo", False):
             print(f"live owner={owner} outcome=quota_embargo_unpersisted", flush=True)
         else:
+            if ingestor is not None:
+                ingestor.release_match_leases()
             try:
                 store.release_lease(INGESTOR, owner)
             except Exception:

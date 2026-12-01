@@ -19,6 +19,7 @@
 import { ApiError, errorResponse, reject, send } from "./http.mjs";
 
 const MATCH = /^\/live\/matches\/(m_(?:[A-Za-z0-9]{6}|v\d{7,10}))$/;
+const MATCH_ID = /^m_(?:[A-Za-z0-9]{6}|v\d{7,10})$/;
 const FAMILIES = ["score", "events", "stats"];
 const STATS = ["possession_pct", "total_shots", "shots_on_target", "corners", "fouls"];
 const ATTEMPTS = 4;
@@ -73,6 +74,8 @@ export async function snapshot(read, id, now, { retryDelayMs = 20 } = {}) {
     const visited = new Set([targetId]);
     let hops = 0;
     while (state && live(state) && typeof state.replaced_by === "string" && state.replaced_by) {
+      // Claude R4 P2-5: validate alias target against match-ID syntax so meta keys (e.g. quota#account) are never read!
+      if (!MATCH_ID.test(state.replaced_by)) return null;
       if (hops >= MAX_ALIAS_HOPS || visited.has(state.replaced_by)) return null;
       visited.add(state.replaced_by);
       targetId = state.replaced_by;

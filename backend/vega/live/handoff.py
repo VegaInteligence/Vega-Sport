@@ -36,28 +36,56 @@ def _is_postgres_conn(conn):
 
 
 def _read_core_snapshot(conn, match_id):
-    row = conn.execute(
-        """SELECT m.status::text, m.home_score, m.away_score, mc.events::text, mc.team_stats::text,
-                  m.season_id, m.revision, m.home_penalty_score, m.away_penalty_score
-           FROM core.matches m
-           LEFT JOIN core.match_coverage mc ON mc.season_id = m.season_id AND mc.match_id = m.id
-           WHERE m.id = %s""",
-        (match_id,),
-    ).fetchone()
-    if row is None:
-        return None
-    status, home_score, away_score, events, stats, season, core_rev, home_pen, away_pen = row
-    goals = []
-    if events == "ok":
-        goals = conn.execute(
-            """SELECT e.team_id, e.minute, e.player_id
-               FROM core.match_events e
-               WHERE e.season_id = %s AND e.match_id = %s
-                 AND e.event_type = 'goal'
-                 AND (e.period IS NULL OR e.period <> 'penalties')
-               ORDER BY coalesce(e.minute, 999), coalesce(e.minute_added, 0), e.seq""",
-            (season, match_id),
-        ).fetchall()
+    if _is_postgres_conn(conn):
+        # Claude R4 P2-4: read match status/score/coverage AND ordered non-shootout goals in ONE single SQL statement
+        # so score and goals ALWAYS come from the exact same MVCC snapshot under READ COMMITTED after pg_advisory_xact_lock!
+        row = conn.execute(
+            """SELECT m.status::text, m.home_score, m.away_score, mc.events::text, mc.team_stats::text,
+                      m.season_id, m.revision, m.home_penalty_score, m.away_penalty_score,
+                      CASE WHEN mc.events::text = 'ok' THEN COALESCE(
+                        (SELECT json_agg(
+                                  json_build_array(e.team_id, e.minute, e.player_id)
+                                  ORDER BY coalesce(e.minute, 999), coalesce(e.minute_added, 0), e.seq
+                                )
+                         FROM core.match_events e
+                         WHERE e.season_id = m.season_id AND e.match_id = m.id
+                           AND e.event_type = 'goal'
+                           AND (e.period IS NULL OR e.period <> 'penalties')),
+                        '[]'::json
+                      ) ELSE '[]'::json END AS goals_json
+               FROM core.matches m
+               LEFT JOIN core.match_coverage mc ON mc.season_id = m.season_id AND mc.match_id = m.id
+               WHERE m.id = %s""",
+            (match_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        status, home_score, away_score, events, stats, season, core_rev, home_pen, away_pen, goals_json = row
+        raw_goals = json.loads(goals_json) if isinstance(goals_json, str) else (goals_json or [])
+        goals = [tuple(g) for g in raw_goals]
+    else:
+        row = conn.execute(
+            """SELECT m.status::text, m.home_score, m.away_score, mc.events::text, mc.team_stats::text,
+                      m.season_id, m.revision, m.home_penalty_score, m.away_penalty_score
+               FROM core.matches m
+               LEFT JOIN core.match_coverage mc ON mc.season_id = m.season_id AND mc.match_id = m.id
+               WHERE m.id = %s""",
+            (match_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        status, home_score, away_score, events, stats, season, core_rev, home_pen, away_pen = row
+        goals = []
+        if events == "ok":
+            goals = conn.execute(
+                """SELECT e.team_id, e.minute, e.player_id
+                   FROM core.match_events e
+                   WHERE e.season_id = %s AND e.match_id = %s
+                     AND e.event_type = 'goal'
+                     AND (e.period IS NULL OR e.period <> 'penalties')
+                   ORDER BY coalesce(e.minute, 999), coalesce(e.minute_added, 0), e.seq""",
+                (season, match_id),
+            ).fetchall()
     penalty_score = (home_pen, away_pen) if (home_pen is not None or away_pen is not None) else None
     return {
         "status": status,
