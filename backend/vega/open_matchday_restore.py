@@ -150,8 +150,8 @@ REFS = {
 # ops.scoped_data_version (preserving pg_partition_tree), sets fillfactor/autovacuum reloptions on bulk-rewritten
 # agg.* tables, rewrites hot api views and api.nation_list/api.nation_summary to join core.provider_ids instead of
 # api.public_id(), adds composite ranking/Elo indexes, eliminates double scans in api.player_appearances, and adds
-# ops.elo_input_watermark()/ops.drain_dirty_editions(); no column of core.matches or agg.power_runs and no new table
-# naming a match.
+# ops.elo_input_watermark()/ops.drain_dirty_editions()/ops.deferred_edition_rollups (FK to competition_seasons ON DELETE CASCADE);
+# no column of core.matches or agg.power_runs and no new table naming a match.
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",

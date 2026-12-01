@@ -619,7 +619,7 @@ class Worker:
             except psycopg.errors.UndefinedFunction:
                 drained = 0
             flushed = 0
-            if defer_rollups and self._deferred_rollups:
+            if defer_rollups:
                 flushed = calculator.flush_deferred_rollups(self.calc_conn, self._deferred_rollups, now=clock())
             total = done + drained + flushed + models.process_cohorts(self.calc_conn, min_age_seconds=self.cohort_delay)
             if total:
@@ -1448,10 +1448,9 @@ def calc_loop(worker, *, stop, every=CALC_EVERY, sleep=time.sleep, clock=time.mo
                     continue
             sleep(1)
     finally:
-        deferred = getattr(worker, "_deferred_rollups", None)
-        if deferred and hasattr(worker, "calc_conn") and not getattr(worker.calc_conn, "closed", True):
+        if hasattr(worker, "calc_conn") and not getattr(worker.calc_conn, "closed", True):
             try:
-                calculator.flush_deferred_rollups(worker.calc_conn, deferred, now=clock(), force=True)
+                calculator.flush_deferred_rollups(worker.calc_conn, getattr(worker, "_deferred_rollups", None), now=clock(), force=True)
             except Exception as error:
                 print(f"calculator flush error={error_code(error)}", flush=True)
 

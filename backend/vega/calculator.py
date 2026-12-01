@@ -503,24 +503,40 @@ def refresh_competition_season(conn, cs, *, players=None, teams=None, _locked=Fa
 
 def flush_deferred_rollups(
     conn,
-    deferred_rollups,
+    deferred_rollups=None,
     *,
     now=None,
     force=False,
     quiet_seconds=ROLLUP_QUIET_SECONDS,
     max_age_seconds=ROLLUP_MAX_AGE_SECONDS,
 ):
-    """Flush debounced whole-edition rollups once quiet or max-age windows elapse (or force=True)."""
-    if not deferred_rollups:
-        return 0
+    """Flush debounced whole-edition rollups once quiet or max-age windows elapse (or force=True).
+
+    Reads both the process-local tracker and the durable ops.deferred_edition_rollups table so
+    pending rollups survive OOM/SIGKILL restarts, and advances ops.resource_versions for each
+    flushed competition_season atomically so conditional profile reads never serve stale 304s.
+    """
     ts = time.monotonic() if now is None else now
-    due = []
-    for cs, stamp in sorted(deferred_rollups.items()):
-        first_seen, last_seen = stamp if isinstance(stamp, tuple) else (stamp, stamp)
-        if force or (ts - last_seen) >= quiet_seconds or (ts - first_seen) >= max_age_seconds:
-            due.append(cs)
+    due = set()
+    if deferred_rollups:
+        for cs, stamp in deferred_rollups.items():
+            first_seen, last_seen = stamp if isinstance(stamp, tuple) else (stamp, stamp)
+            if force or (ts - last_seen) >= quiet_seconds or (ts - first_seen) >= max_age_seconds:
+                due.add(cs)
+    if conn.execute("SELECT to_regclass('ops.deferred_edition_rollups')").fetchone()[0]:
+        for (cs,) in conn.execute(
+            """SELECT competition_season_id FROM ops.deferred_edition_rollups
+               WHERE %s
+                  OR last_queued_at <= now() - make_interval(secs => %s)
+                  OR first_queued_at <= now() - make_interval(secs => %s)
+               ORDER BY competition_season_id""",
+            (bool(force), float(quiet_seconds), float(max_age_seconds)),
+        ).fetchall():
+            due.add(cs)
+    if not due:
+        return 0
     flushed = 0
-    for cs in due:
+    for cs in sorted(due):
         with conn.transaction():
             if force:
                 conn.execute("SELECT pg_advisory_xact_lock(92002, %s)", (cs,))
@@ -528,7 +544,15 @@ def flush_deferred_rollups(
                 continue
             conn.execute("SELECT agg.refresh_performance_distribution(%s)", (cs,))
             conn.execute("SELECT agg.refresh_player_list(%s)", (cs,))
-        deferred_rollups.pop(cs, None)
+            conn.execute(
+                """INSERT INTO ops.resource_versions(resource_kind,resource_id,published_at)
+                   VALUES('competition_season',%s,now()) ON CONFLICT(resource_kind,resource_id)
+                   DO UPDATE SET version=ops.resource_versions.version+1,published_at=now(),updated_at=now()""",
+                (cs,),
+            )
+            conn.execute("DELETE FROM ops.deferred_edition_rollups WHERE competition_season_id = %s", (cs,))
+        if deferred_rollups is not None:
+            deferred_rollups.pop(cs, None)
         flushed += 1
     return flushed
 
@@ -566,6 +590,7 @@ def process_dirty(conn, *, limit=500, deferred_rollups=None, now=None):
                 continue
             if work["full"]:
                 refresh_competition_season(conn, cs, _locked=True, defer_rollups=False)
+                conn.execute("DELETE FROM ops.deferred_edition_rollups WHERE competition_season_id = %s", (cs,))
             else:
                 refresh_competition_season(
                     conn,
@@ -575,6 +600,14 @@ def process_dirty(conn, *, limit=500, deferred_rollups=None, now=None):
                     _locked=True,
                     defer_rollups=defer,
                 )
+                if defer:
+                    # Persist deferred edition marker transactionally BEFORE deleting ops.dirty_scopes (PERF-WRK-4).
+                    conn.execute(
+                        """INSERT INTO ops.deferred_edition_rollups(competition_season_id, first_queued_at, last_queued_at)
+                           VALUES (%s, now(), now())
+                           ON CONFLICT (competition_season_id) DO UPDATE SET last_queued_at = now()""",
+                        (cs,),
+                    )
             # In the collector's order of marking (store.dirty_scope_order), never oldest first.
             for ident, kind, player, team, _, revision in sorted(
                 work["rows"], key=lambda row: dirty_scope_order(row[1], row[2], row[3])

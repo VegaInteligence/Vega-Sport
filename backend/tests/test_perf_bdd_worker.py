@@ -453,17 +453,56 @@ class PerfBddWorkerDbTests(unittest.TestCase):
             self.assertIn(9511, deferred, "edition rollup should be queued in deferred_rollups")
             self.assertFalse(any("refresh_player_list" in q for q in sqls), "incremental pass must defer refresh_player_list")
             self.assertFalse(any("refresh_performance_distribution" in q for q in sqls))
+            # Codex P2 #2: deferred marker MUST be persisted durably in Postgres before dirty_scopes are cleared.
+            self.assertEqual(
+                self.x("SELECT count(*) FROM ops.deferred_edition_rollups WHERE competition_season_id = 9511").fetchone()[0],
+                1,
+                "deferred edition rollup must be persisted durably in ops.deferred_edition_rollups",
+            )
+            ver_before = self.x(
+                "SELECT version FROM ops.resource_versions WHERE resource_kind = 'competition_season' AND resource_id = 9511"
+            ).fetchone()[0]
 
             # Before quiet/max window expires: nothing flushed
             self.assertEqual(calculator.flush_deferred_rollups(self.db, deferred, now=110.0), 0)
             self.assertIn(9511, deferred)
 
-            # Once quiet window passes: flushed and player_list_editions populated
+            # Once quiet window passes: flushed, player_list_editions populated, durable marker cleared, AND edition version bumped (Codex P2 #1).
             self.assertEqual(calculator.flush_deferred_rollups(self.db, deferred, now=200.0), 1)
             self.assertNotIn(9511, deferred)
+            self.assertEqual(
+                self.x("SELECT count(*) FROM ops.deferred_edition_rollups WHERE competition_season_id = 9511").fetchone()[0],
+                0,
+            )
             self.assertEqual(self.x("SELECT count(*) FROM agg.player_list_editions WHERE competition_season_id = 9511").fetchone()[0], 1)
+            ver_after = self.x(
+                "SELECT version FROM ops.resource_versions WHERE resource_kind = 'competition_season' AND resource_id = 9511"
+            ).fetchone()[0]
+            self.assertGreater(ver_after, ver_before, "deferred rollup flush must advance competition_season version atomically")
+
+            # Simulate OOM/SIGKILL process restart (empty in-memory dict): replacement calculator recovers durable marker from Postgres!
+            self.x("INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id) VALUES ('player_season', 9511, 9511, 9511)")
+            self.assertEqual(calculator.process_dirty(self.db, deferred_rollups={}, now=300.0), 1)
+            self.x("UPDATE ops.deferred_edition_rollups SET first_queued_at = now() - interval '60 seconds', last_queued_at = now() - interval '60 seconds' WHERE competition_season_id = 9511")
+            ver_pre_restart = self.x(
+                "SELECT version FROM ops.resource_versions WHERE resource_kind = 'competition_season' AND resource_id = 9511"
+            ).fetchone()[0]
+            restarted_tracker = {}
+            with self.db.transaction():
+                self.x("SET LOCAL ROLE vega_calc")
+                self.assertEqual(calculator.flush_deferred_rollups(self.db, restarted_tracker), 1, "restarted process with empty dict must flush durable marker")
+            self.assertEqual(
+                self.x("SELECT count(*) FROM ops.deferred_edition_rollups WHERE competition_season_id = 9511").fetchone()[0],
+                0,
+            )
+            ver_post_restart = self.x(
+                "SELECT version FROM ops.resource_versions WHERE resource_kind = 'competition_season' AND resource_id = 9511"
+            ).fetchone()[0]
+            self.assertGreater(ver_post_restart, ver_pre_restart)
         finally:
             self.x("DELETE FROM ops.dirty_scopes WHERE competition_season_id = 9511")
+            if self.x("SELECT to_regclass('ops.deferred_edition_rollups')").fetchone()[0]:
+                self.x("DELETE FROM ops.deferred_edition_rollups WHERE competition_season_id = 9511")
             self.x("DELETE FROM agg.player_list_editions WHERE competition_season_id = 9511")
             self.x("DELETE FROM agg.player_list_teams WHERE competition_season_id = 9511")
             self.x("DELETE FROM agg.player_list_positions WHERE competition_season_id = 9511")

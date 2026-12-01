@@ -698,3 +698,13 @@ END
 $$;
 REVOKE ALL ON FUNCTION ops.drain_dirty_editions() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION ops.drain_dirty_editions() TO vega_collect, vega_calc;
+
+-- Durable marker for debounced edition rollups (PERF-WRK-4): persisted atomically inside process_dirty() before
+-- clearing ops.dirty_scopes so OOM/SIGKILL restarts never drop pending refresh_performance_distribution/player_list.
+CREATE TABLE ops.deferred_edition_rollups (
+  competition_season_id integer PRIMARY KEY REFERENCES core.competition_seasons(id) ON DELETE CASCADE,
+  first_queued_at timestamptz NOT NULL DEFAULT now(),
+  last_queued_at timestamptz NOT NULL DEFAULT now()
+);
+REVOKE ALL ON ops.deferred_edition_rollups FROM PUBLIC;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ops.deferred_edition_rollups TO vega_collect, vega_calc;
