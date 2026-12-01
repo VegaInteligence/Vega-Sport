@@ -13,7 +13,7 @@ Parameters:
   ProbeRules:
     Type: String
     Default: auto
-    AllowedValues: [auto, on, off]
+    AllowedValues: ['auto', 'on', 'off']
     Description: >-
       auto: include the two $1/mo counting probe rules (500 and 3000) in Mode=Count and omit them
       in Mode=Block (GH #191). on: always include probes. off: omit probes.
@@ -59,7 +59,7 @@ Rules:
 Conditions:
   Blocking: !Equals [!Ref Mode, Block]
   IncludeProbes: !Or
-    - !Equals [!Ref ProbeRules, on]
+    - !Equals [!Ref ProbeRules, 'on']
     - !And [!Equals [!Ref ProbeRules, auto], !Not [!Condition Blocking]]
   HasSiteKey: !Not [!Equals [!Ref SiteKey, '']]
   HasPreviousSiteKey: !And [!Condition HasSiteKey, !Not [!Equals [!Ref PreviousSiteKey, '']]]
@@ -203,4 +203,4 @@ Resources:
 Outputs:
   WebAclArn: {Value: !GetAtt WebAcl.Arn}
   Mode: {Value: !Ref Mode}
-  ProbeRules: {Value: !If [IncludeProbes, on, off]}
+  ProbeRules: {Value: !If [IncludeProbes, 'on', 'off']}
