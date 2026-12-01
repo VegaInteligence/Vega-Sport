@@ -6,6 +6,8 @@
  * message, retry } }.
  */
 
+import { sessionJwtCache } from "./session-jwt-cache.js";
+
 /** The six routes: path under /api/account → methods. "" is /api/account itself. */
 export const ACCOUNT_ROUTES = Object.freeze({
   session: ["POST"],
@@ -94,30 +96,16 @@ async function bodyOf(request) {
   return bytes.length > MAX_BODY ? null : new TextDecoder().decode(bytes);
 }
 
-/**
- * The whole exchange. `features`: accountFeatures(); `upstream`: the account API's origin; `getToken()`:
- * { token } | { error: "missing" | "unavailable" } (rejecting counts as unavailable); `fetch`, `timeoutMs` for
- * tests.
- */
-export async function handleAccountRequest(request, { features, upstream, getToken, fetch: fetchImpl = globalThis.fetch, timeoutMs = 8000 }) {
-  if (!features?.auth) return failure("NOT_FOUND");
-  const decision = decideAccountRequest(request);
-  if (decision.refuse) return decision.refuse;
-  if (!features.sync || !upstream) return failure("SYNC_UNAVAILABLE");
-  let body;
-  if (decision.withBody) {
-    body = await bodyOf(request);
-    if (body === null) return failure("BODY_TOO_LARGE");
-  }
-  let found;
+async function fetchFreshToken(getToken) {
   try {
-    found = await getToken();
+    return await getToken();
   } catch {
-    found = { error: "unavailable" };
+    return { error: "unavailable" };
   }
-  if (typeof found?.token !== "string" || !found.token) return failure(found?.error === "missing" ? "SESSION_REQUIRED" : "AUTH_UNAVAILABLE");
+}
 
-  const headers = { accept: "application/json", "x-vega-session": found.token };
+async function forwardUpstream({ upstream, decision, token, body, fetchImpl, timeoutMs }) {
+  const headers = { accept: "application/json", "x-vega-session": token };
   if (decision.withBody) headers["content-type"] = "application/json";
   if (decision.ifMatch !== undefined) headers["if-match"] = decision.ifMatch;
   const controller = new AbortController();
@@ -134,20 +122,98 @@ export async function handleAccountRequest(request, { features, upstream, getTok
     });
     text = await response.text();
   } catch {
-    return failure("ACCOUNT_UNREACHABLE");
+    return { error: failure("ACCOUNT_UNREACHABLE") };
   } finally {
     clearTimeout(timer);
   }
-  if (!/^application\/json/i.test(response.headers.get("content-type") ?? "")) return failure("ACCOUNT_UNREACHABLE");
+  if (!/^application\/json/i.test(response.headers.get("content-type") ?? "")) {
+    return { error: failure("ACCOUNT_UNREACHABLE") };
+  }
   try {
     JSON.parse(text);
   } catch {
-    return failure("ACCOUNT_UNREACHABLE");
+    return { error: failure("ACCOUNT_UNREACHABLE") };
   }
+  return { response, text };
+}
+
+/**
+ * The whole exchange. `features`: accountFeatures(); `upstream`: the account API's origin; `getToken()`:
+ * { token } | { error: "missing" | "unavailable" } (rejecting counts as unavailable); `tokenCache`: bounded
+ * per-session JWT cache (defaults to `sessionJwtCache`, pass `null` to disable); `fetch`, `timeoutMs` for
+ * tests.
+ */
+export async function handleAccountRequest(
+  request,
+  { features, upstream, getToken, fetch: fetchImpl = globalThis.fetch, timeoutMs = 8000, tokenCache = sessionJwtCache },
+) {
+  if (!features?.auth) return failure("NOT_FOUND");
+  const decision = decideAccountRequest(request);
+  if (decision.refuse) return decision.refuse;
+  if (!features.sync || !upstream) return failure("SYNC_UNAVAILABLE");
+  let body;
+  if (decision.withBody) {
+    body = await bodyOf(request);
+    if (body === null) return failure("BODY_TOO_LARGE");
+  }
+
+  const cookieHeader = request.headers.get("cookie");
+  const found = tokenCache
+    ? await tokenCache.resolve(cookieHeader, getToken)
+    : { ...(await fetchFreshToken(getToken)), fromCache: false };
+  if (typeof found?.token !== "string" || !found.token) {
+    return failure(found?.error === "missing" ? "SESSION_REQUIRED" : "AUTH_UNAVAILABLE");
+  }
+
+  let activeToken = found.token;
+  if (decision.method === "DELETE") tokenCache?.evict(cookieHeader);
+  let result = await forwardUpstream({ upstream, decision, token: activeToken, body, fetchImpl, timeoutMs });
+  if (result.error) {
+    if (decision.method === "DELETE") tokenCache?.evict(cookieHeader);
+    return result.error;
+  }
+
+  // Upstream 401 on a cached JWT: evict immediately and retry ONCE with a fresh Neon token,
+  // guarding the post-retry cache write against any concurrent sign-out/erasure eviction.
+  if (result.response.status === 401) {
+    tokenCache?.evict(cookieHeader);
+    if (found.fromCache) {
+      const guard = tokenCache?.watch?.(cookieHeader);
+      try {
+        const fresh = await fetchFreshToken(getToken);
+        if (typeof fresh?.token !== "string" || !fresh.token) {
+          return failure(fresh?.error === "missing" ? "SESSION_REQUIRED" : "AUTH_UNAVAILABLE");
+        }
+        activeToken = fresh.token;
+        result = await forwardUpstream({ upstream, decision, token: activeToken, body, fetchImpl, timeoutMs });
+        if (result.error) {
+          if (decision.method === "DELETE") tokenCache?.evict(cookieHeader);
+          return result.error;
+        }
+        if (
+          result.response.status !== 401 &&
+          result.response.status !== 410 &&
+          decision.method !== "DELETE"
+        ) {
+          if (guard) guard.commit(activeToken);
+          else tokenCache?.set(cookieHeader, activeToken);
+        } else {
+          tokenCache?.evict(cookieHeader);
+        }
+      } finally {
+        guard?.release?.();
+      }
+    }
+  }
+
+  if (decision.method === "DELETE" || result.response.status === 410) {
+    tokenCache?.evict(cookieHeader);
+  }
+
   const out = { ...BASE_HEADERS };
   for (const name of PASSED_HEADERS) {
-    const value = response.headers.get(name);
+    const value = result.response.headers.get(name);
     if (value) out[name] = value;
   }
-  return new Response(text, { status: response.status, headers: out });
+  return new Response(result.text, { status: result.response.status, headers: out });
 }
