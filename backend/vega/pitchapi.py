@@ -356,18 +356,27 @@ class PitchClient:
                 if self.max_requests is not None and self.requests >= self.max_requests:
                     raise PitchError("REQUEST_BUDGET_EXHAUSTED")
                 cur_interval = self.interval
-                if self._pacer is None and cur_interval > 0 and self._last is not None:
-                    wait_s = max(0.0, cur_interval - (self._clock() - self._last))
+                if self._pacer is None and cur_interval > 0:
+                    now_m = self._clock()
+                    if self._last is not None:
+                        next_slot = max(now_m, self._last + cur_interval)
+                        wait_s = next_slot - now_m
+                        self._last = next_slot
+                    else:
+                        self._last = now_m
             if self._pacer is not None and cur_interval > 0:
                 wait = self._pacer.acquire(cur_interval)
                 if wait > 0:
                     self._wait(wait)
             elif wait_s > 0:
                 self._wait(wait_s)
+            if self._stop and self._stop():
+                raise PitchError("STOPPED")
             with self._lock:
                 if self.max_requests is not None and self.requests >= self.max_requests:
                     raise PitchError("REQUEST_BUDGET_EXHAUSTED")
-                self._last = self._clock()
+                if self._pacer is not None or cur_interval <= 0:
+                    self._last = self._clock()
                 self.requests += 1
             started = self._clock()
 

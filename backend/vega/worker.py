@@ -29,7 +29,7 @@ from .jobs import LeaseLost, ack, claim, fail, release
 from .normalize import NormalizedFamily, NormalizationError, normalize_family
 from .pilot import DETAILS, safe_code
 from .pitchapi import DbPacer, PitchClient, PitchError
-from .store import CONNECTION, Store, StoreError, connect_local, migrate
+from .store import CONNECTION, Store, StoreError, connect, connect_local, migrate
 
 DEFAULT_LANES = ("score", "details", "reference")
 LANE_ORDER = ("score", "details", "reference", "backfill")
@@ -601,12 +601,15 @@ class Worker:
                 released = None
             if released is True:
                 reported_outcome = outcome_label
+                release_status = "ok"
             elif released is False:
                 reported_outcome = "release_lease_lost"
+                release_status = "lease_lost"
             else:
                 reported_outcome = "release_failed"
+                release_status = "failed"
             print(
-                f"family={family} job={job['id']} outcome={reported_outcome} error={code} retry_after={int(round(delay))}",
+                f"family={family} job={job['id']} provider_paused=true outcome={reported_outcome} release={release_status} error={code} retry_after={int(round(delay))}",
                 flush=True,
             )
             emit_metric(
@@ -1380,24 +1383,6 @@ class Worker:
         )
         self.hydrate(batch)
         self.store.save_family(mid, family, batch, lease=(job["id"], job["lease_token"]), provider_key=key)
-
-
-def connect(dsn, *, connect_timeout=None, options=None):
-    """Local DSN for development; a remote one only for a vega_v2 database over TLS."""
-    from urllib.parse import parse_qs, urlparse
-    from .store import _connection_kwargs
-
-    parsed = urlparse(dsn)
-    if parsed.hostname in ("127.0.0.1", "localhost", "::1"):
-        return connect_local(dsn, connect_timeout=connect_timeout, options=options)
-    mode = parse_qs(parsed.query).get("sslmode", [""])[0]
-    if (
-        parsed.scheme not in ("postgres", "postgresql")
-        or not parsed.path.startswith("/vega_v2")
-        or mode not in ("require", "verify-ca", "verify-full")
-    ):
-        raise StoreError("TLS_VEGA_V2_DATABASE_REQUIRED")
-    return psycopg.connect(dsn, autocommit=True, **_connection_kwargs(connect_timeout=connect_timeout, options=options))
 
 
 class SideProcess:

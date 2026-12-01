@@ -24,10 +24,10 @@ Parameters:
   ApiKeyExpires: {Type: Number, Description: 'Epoch seconds of the browser key expiry, 1 to 365 days ahead (deploy.sh renews it)'}
   CollectUrlParameter: {Type: String, Default: /vega/v2/collect-database-url}
   PitchApiKeyParameter: {Type: String, Default: /vega/v2/pitchapi-key}
-  LivePollInterval: {Type: Number, Default: 15, MinValue: 10, MaxValue: 300, Description: 'Base polling interval in seconds for in-play matches (minimum 10 s)'}
-  LiveMaxRpm: {Type: Number, Default: 50, MinValue: 1, MaxValue: 550, Description: 'Per-minute PitchAPI /live request cap (50 Free, up to 550 Pro/Data)'}
-  LiveDailyBudget: {Type: Number, Default: 4000, MinValue: 0, MaxValue: 15000, Description: 'Durable UTC-day PitchAPI /live call ceiling (0 = unlimited on Pro/Data)'}
-  LiveQuotaReserve: {Type: Number, Default: 3000, MinValue: 500, MaxValue: 12000, Description: 'Minimum remaining shared daily PitchAPI quota reserved for worker'}
+  LivePollInterval: {Type: String, Default: '15', AllowedPattern: '^(1[0-9]|[2-9][0-9]|[12][0-9]{2}|300)$', ConstraintDescription: 'Whole integer 10 to 300', Description: 'Base polling interval in seconds for in-play matches (minimum 10 s)'}
+  LiveMaxRpm: {Type: String, Default: '50', AllowedPattern: '^([1-9]|[1-9][0-9]|[1-4][0-9]{2}|5[0-4][0-9]|550)$', ConstraintDescription: 'Whole integer 1 to 550', Description: 'Per-minute PitchAPI /live request cap (50 Free, up to 550 Pro/Data)'}
+  LiveDailyBudget: {Type: String, Default: '4000', AllowedPattern: '^(0|[1-9][0-9]{0,3}|1[0-4][0-9]{3}|15000)$', ConstraintDescription: 'Whole integer 0 to 15000', Description: 'Durable UTC-day PitchAPI /live call ceiling (0 = unlimited on Pro/Data)'}
+  LiveQuotaReserve: {Type: String, Default: '3000', AllowedPattern: '^([5-9][0-9]{2}|[1-9][0-9]{3}|1[01][0-9]{3}|12000)$', ConstraintDescription: 'Whole integer 500 to 12000', Description: 'Minimum remaining shared daily PitchAPI quota reserved for worker'}
 Conditions:
   HasProvider: !Not [!Equals [!Ref LiveProvider, '']]
   IsPitchApi: !Equals [!Ref LiveProvider, 'pitchapi']

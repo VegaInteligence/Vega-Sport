@@ -2284,6 +2284,96 @@ class DeployFlowTest(unittest.TestCase):
         self.assertNotEqual(worker_probes.code, 0)
         self.assertIn("WAF_PROBES", worker_probes.log)
 
+    def test_GH348_live_blocking_migration_disables_drains_and_bidirectional_auto_routing(self):
+        """Fable P1-4, P1-5, P2-5 & Astra P1-01, P1-02, P1-10, P2-09:
+        1. Enabling LIVE_PROVIDER=pitchapi in auto mode routes to all; steady-state pitchapi on doc-only change routes to none!
+        2. Clearing LIVE_PROVIDER='' in auto mode (kill switch) routes to all and disables the schedule!
+        3. Blocking migration while vega-v2-live has LiveProvider=pitchapi disables the live schedule BEFORE draining and
+           migrating, aborts BEFORE migration if a live task is RUNNING OR STOPPING (desiredStatus=STOPPED, lastStatus=STOPPING),
+           and restores LiveProvider=pitchapi in Step 6 once lastStatus=STOPPED.
+        4. Fractional LIVE_MAX_RPM=12.5 AND out-of-range LIVE_POLL_INTERVAL=5 are rejected before any AWS write."""
+        first = self.deployed()
+        self.assert_done(first)
+        # 1. Fractional & out-of-range live integer parameters refused before any AWS write (Astra P2-09, Fable P2-5).
+        bad_num = self.deploy(first.state, {"LIVE_PROVIDER": "pitchapi", "LIVE_MAX_RPM": "12.5"})
+        self.assertNotEqual(bad_num.code, 0)
+        self.assertIn("LIVE_MAX_RPM", bad_num.log)
+        self.assertEqual([c for c in bad_num.calls if c["tool"] == "aws"], [], "invalid numeric param must fail before AWS calls")
+        for env_key, bad_val in (
+            ("LIVE_POLL_INTERVAL", "5"),
+            ("LIVE_POLL_INTERVAL", "301"),
+            ("LIVE_MAX_RPM", "0"),
+            ("LIVE_MAX_RPM", "551"),
+            ("LIVE_DAILY_BUDGET", "15001"),
+            ("LIVE_QUOTA_RESERVE", "499"),
+            ("LIVE_QUOTA_RESERVE", "12001"),
+        ):
+            bad_rng = self.deploy(first.state, {"LIVE_PROVIDER": "pitchapi", env_key: bad_val})
+            self.assertNotEqual(bad_rng.code, 0, f"{env_key}={bad_val} must be rejected")
+            self.assertIn(env_key, bad_rng.log)
+            self.assertEqual([c for c in bad_rng.calls if c["tool"] == "aws"], [], f"{env_key}={bad_val} must fail before AWS calls")
+
+        # 2. Auto mode enabling LIVE_PROVIDER=pitchapi routes to all.
+        enabled = self.deploy(first.state, {"DEPLOY_COMPONENTS": "auto", "LIVE_PROVIDER": "pitchapi", "LIVE_EXPOSURE": "off"})
+        self.assert_done(enabled)
+        self.assertIn("deploy: auto: selected all", enabled.out)
+        self.assertEqual(enabled.state["stacks"]["vega-v2-live"]["parameters"]["LiveProvider"], "pitchapi")
+        self.assert_released(enabled)
+
+        # 3. Steady-state LIVE_PROVIDER=pitchapi with doc-only commit -> auto selects none (NO permanent-all churn!).
+        self.repo.write("docs/gh348_noop.md", "noop\n")
+        self.repo.commit("GH348 doc-only commit with live enabled")
+        steady = self.deploy(enabled.state, {"DEPLOY_COMPONENTS": "auto", "LIVE_PROVIDER": "pitchapi", "LIVE_EXPOSURE": "off"})
+        self.assert_done(steady)
+        self.assertIn("deploy: auto: no backend component changed", steady.out)
+        self.assert_released(steady)
+
+        # 4. Blocking migration with LiveProvider=pitchapi while a live task is RUNNING -> disables schedule FIRST, then aborts BEFORE migrate_task!
+        self.repo.write("backend/sql/197_gh348_blocking.sql", "CREATE TABLE ops.gh348_blocking (id integer);\n")
+        self.repo.commit("GH348 blocking migration")
+        stuck_state = json.loads(json.dumps(steady.state))
+        stuck_state.setdefault("tasks", {})["arn:aws:ecs:us-east-2:111111111111:task/vega-v2/live-stuck"] = {
+            "family": "vega-v2-live",
+            "desiredStatus": "RUNNING",
+            "lastStatus": "RUNNING",
+            "exit": None,
+        }
+        aborted = self.deploy(
+            stuck_state,
+            {"LIVE_PROVIDER": "pitchapi", "LIVE_EXPOSURE": "off", "LIVE_STOP_WAIT_SECONDS": "1", "LIVE_STOP_POLL_SECONDS": "1"},
+        )
+        self.assertNotEqual(aborted.code, 0, aborted.log)
+        self.assertEqual(aborted.tasks(), [], "blocking migration MUST NOT run while live ingestor task is still running")
+        self.assertEqual(aborted.state["stacks"]["vega-v2-live"]["parameters"]["LiveProvider"], "", "live schedule must be disabled before draining")
+        self.assertIn("still", aborted.log)
+
+        # 4b. Astra P1-10: task with desiredStatus=STOPPED and lastStatus=STOPPING MUST ALSO block migration!
+        stopping_state = json.loads(json.dumps(aborted.state))
+        stopping_state["tasks"]["arn:aws:ecs:us-east-2:111111111111:task/vega-v2/live-stuck"]["desiredStatus"] = "STOPPED"
+        stopping_state["tasks"]["arn:aws:ecs:us-east-2:111111111111:task/vega-v2/live-stuck"]["lastStatus"] = "STOPPING"
+        aborted_stopping = self.deploy(
+            stopping_state,
+            {"LIVE_PROVIDER": "pitchapi", "LIVE_EXPOSURE": "off", "LIVE_STOP_WAIT_SECONDS": "1", "LIVE_STOP_POLL_SECONDS": "1"},
+        )
+        self.assertNotEqual(aborted_stopping.code, 0, aborted_stopping.log)
+        self.assertEqual(aborted_stopping.tasks(), [], "blocking migration MUST NOT run while live task is STOPPING")
+
+        # 5. Once live task reaches lastStatus=STOPPED, retry completes blocking migration and Step 6 restores LiveProvider=pitchapi!
+        clear_state = json.loads(json.dumps(aborted_stopping.state))
+        clear_state["tasks"]["arn:aws:ecs:us-east-2:111111111111:task/vega-v2/live-stuck"]["lastStatus"] = "STOPPED"
+        migrated = self.deploy(clear_state, {"LIVE_PROVIDER": "pitchapi", "LIVE_EXPOSURE": "off"})
+        self.assert_done(migrated)
+        self.assertEqual(migrated.tasks(), [([], 0)])
+        self.assertEqual(migrated.state["stacks"]["vega-v2-live"]["parameters"]["LiveProvider"], "pitchapi")
+        self.assert_released(migrated)
+
+        # 6. Clearing LIVE_PROVIDER='' in auto mode (same SHA!) routes to all (bidirectional kill switch!).
+        killed = self.deploy(migrated.state, {"DEPLOY_COMPONENTS": "auto", "LIVE_PROVIDER": "", "LIVE_EXPOSURE": "off"})
+        self.assert_done(killed)
+        self.assertIn("deploy: auto: selected all", killed.out)
+        self.assertEqual(killed.state["stacks"]["vega-v2-live"]["parameters"]["LiveProvider"], "")
+        self.assert_released(killed)
+
 
 class Wave2DeployPackageAndSsmTest(unittest.TestCase):
     """Offline tests for D10 package_api.py bundle/verify & DEP-W2-1 ssm_versions boto3/parallel path."""
@@ -2486,17 +2576,31 @@ class Wave2DeployPackageAndSsmTest(unittest.TestCase):
             base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
             git_dir = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
             script = str(SOURCE / "infra/aws/deploy_components.py")
+            default_live_sha = subprocess.run(
+                [sys.executable, script, "live-digest"],
+                cwd=repo, check=True, capture_output=True, text=True,
+            ).stdout.strip()
             # 1. Same commit + --waf-probes off/on -> api (never none).
             for probes in ("off", "on"):
                 same = subprocess.run(
                     [sys.executable, script, "decide", "--git-dir", git_dir, "--target", base_sha,
                      "--deployed-all", base_sha, "--deployed-api", base_sha, "--deployed-worker", base_sha,
-                     "--deployed-alerts", base_sha, "--waf-probes", probes, "--deploy-grants", "3"],
+                     "--deployed-alerts", base_sha, "--deployed-live-sha", default_live_sha,
+                     "--waf-probes", probes, "--deploy-grants", "3"],
                     cwd=repo, capture_output=True, text=True,
                 )
                 self.assertEqual(same.returncode, 0, same.stderr)
                 self.assertIn("AUTO_COMPONENT=api", same.stdout)
                 self.assertIn(f"WAF_PROBES={probes}", same.stdout)
+            # 1b. Missing --deployed-live-sha on a legacy baseline MUST force 'all' so a kill-switch clear is never skipped (Astra P2-01)!
+            missing_digest = subprocess.run(
+                [sys.executable, script, "decide", "--git-dir", git_dir, "--target", base_sha,
+                 "--deployed-all", base_sha, "--deployed-api", base_sha, "--deployed-worker", base_sha,
+                 "--deployed-alerts", base_sha, "--deployed-live-sha", "", "--deploy-grants", "3"],
+                cwd=repo, capture_output=True, text=True,
+            )
+            self.assertEqual(missing_digest.returncode, 0, missing_digest.stderr)
+            self.assertIn("AUTO_COMPONENT=all", missing_digest.stdout)
             # 2. Worker-only commit + --waf-probes off -> all (so both worker and WAF probes apply).
             (repo / "backend/vega/sample_worker.py").write_text("# v2\n")
             subprocess.run([*g, "add", "."], cwd=repo, check=True)
@@ -2505,80 +2609,17 @@ class Wave2DeployPackageAndSsmTest(unittest.TestCase):
             mixed = subprocess.run(
                 [sys.executable, script, "decide", "--git-dir", git_dir, "--target", worker_sha,
                  "--deployed-all", base_sha, "--deployed-api", base_sha, "--deployed-worker", base_sha,
-                 "--deployed-alerts", base_sha, "--waf-probes", "off", "--deploy-grants", "3"],
+                 "--deployed-alerts", base_sha, "--deployed-live-sha", default_live_sha,
+                 "--waf-probes", "off", "--deploy-grants", "3"],
                 cwd=repo, capture_output=True, text=True,
             )
             self.assertEqual(mixed.returncode, 0, mixed.stderr)
             self.assertIn("AUTO_COMPONENT=all", mixed.stdout)
 
-    def test_GH348_live_blocking_migration_disables_drains_and_bidirectional_auto_routing(self):
-        """Fable P1-4, P1-5 & Astra P1-01, P1-02, P2-09:
-        1. Enabling LIVE_PROVIDER=pitchapi in auto mode routes to all; steady-state pitchapi on doc-only change routes to none!
-        2. Clearing LIVE_PROVIDER='' in auto mode (kill switch) routes to all and disables the schedule!
-        3. Blocking migration while vega-v2-live has LiveProvider=pitchapi disables the live schedule BEFORE draining and
-           migrating, aborts BEFORE migration if a live task fails to stop, and restores LiveProvider=pitchapi in Step 6 once stopped.
-        4. Fractional LIVE_MAX_RPM=12.5 is rejected before any AWS write."""
-        first = self.deployed()
-        self.assert_done(first)
-        # 1. Fractional live integer parameter refused before any AWS write (Astra P2-09).
-        bad_num = self.deploy(first.state, {"LIVE_PROVIDER": "pitchapi", "LIVE_MAX_RPM": "12.5"})
-        self.assertNotEqual(bad_num.code, 0)
-        self.assertIn("LIVE_MAX_RPM", bad_num.log)
-        self.assertEqual([c for c in bad_num.calls if c["tool"] == "aws"], [], "invalid numeric param must fail before AWS calls")
-
-        # 2. Auto mode enabling LIVE_PROVIDER=pitchapi routes to all.
-        enabled = self.deploy(first.state, {"DEPLOY_COMPONENTS": "auto", "LIVE_PROVIDER": "pitchapi", "LIVE_EXPOSURE": "off"})
-        self.assert_done(enabled)
-        self.assertIn("deploy: auto: selected all", enabled.out)
-        self.assertEqual(enabled.state["stacks"]["vega-v2-live"]["parameters"]["LiveProvider"], "pitchapi")
-        self.assert_released(enabled)
-
-        # 3. Steady-state LIVE_PROVIDER=pitchapi with doc-only commit -> auto selects none (NO permanent-all churn!).
-        self.repo.write("docs/gh348_noop.md", "noop\n")
-        self.repo.commit("GH348 doc-only commit with live enabled")
-        steady = self.deploy(enabled.state, {"DEPLOY_COMPONENTS": "auto", "LIVE_PROVIDER": "pitchapi", "LIVE_EXPOSURE": "off"})
-        self.assert_done(steady)
-        self.assertIn("deploy: auto: no backend component changed", steady.out)
-        self.assert_released(steady)
-
-        # 4. Blocking migration with LiveProvider=pitchapi while a live task refuses to stop -> disables schedule FIRST, then aborts BEFORE migrate_task!
-        self.repo.write("backend/sql/196_gh348_blocking.sql", "CREATE TABLE ops.gh348_blocking (id integer);\n")
-        self.repo.commit("GH348 blocking migration")
-        stuck_state = json.loads(json.dumps(steady.state))
-        stuck_state.setdefault("tasks", {})["arn:aws:ecs:us-east-2:111111111111:task/vega-v2/live-stuck"] = {
-            "family": "vega-v2-live",
-            "lastStatus": "RUNNING",
-            "exit": None,
-        }
-        aborted = self.deploy(
-            stuck_state,
-            {"LIVE_PROVIDER": "pitchapi", "LIVE_EXPOSURE": "off", "LIVE_STOP_WAIT_SECONDS": "1", "LIVE_STOP_POLL_SECONDS": "1"},
-        )
-        self.assertNotEqual(aborted.code, 0, aborted.log)
-        self.assertEqual(aborted.tasks(), [], "blocking migration MUST NOT run while live ingestor task is still running")
-        self.assertEqual(aborted.state["stacks"]["vega-v2-live"]["parameters"]["LiveProvider"], "", "live schedule must be disabled before draining")
-        self.assertIn("still running", aborted.log)
-
-        # 5. Once live task stops, retry completes blocking migration and Step 6 restores LiveProvider=pitchapi!
-        clear_state = json.loads(json.dumps(aborted.state))
-        clear_state["tasks"]["arn:aws:ecs:us-east-2:111111111111:task/vega-v2/live-stuck"]["lastStatus"] = "STOPPED"
-        migrated = self.deploy(clear_state, {"LIVE_PROVIDER": "pitchapi", "LIVE_EXPOSURE": "off"})
-        self.assert_done(migrated)
-        self.assertEqual(migrated.tasks(), [([], 0)])
-        self.assertEqual(migrated.state["stacks"]["vega-v2-live"]["parameters"]["LiveProvider"], "pitchapi")
-        self.assert_released(migrated)
-
-        # 6. Clearing LIVE_PROVIDER='' in auto mode (same SHA!) routes to all (bidirectional kill switch!).
-        killed = self.deploy(migrated.state, {"DEPLOY_COMPONENTS": "auto", "LIVE_PROVIDER": "", "LIVE_EXPOSURE": "off"})
-        self.assert_done(killed)
-        self.assertIn("deploy: auto: selected all", killed.out)
-        self.assertEqual(killed.state["stacks"]["vega-v2-live"]["parameters"]["LiveProvider"], "")
-        self.assert_released(killed)
-
 
 class DeployFakesDaemonTest(unittest.TestCase):
     def test_wait_live_ingestor_stopped_fails_closed_on_timeout_and_cli_error(self):
-        # Committed test for wait_live_ingestor_stopped() extracted directly from infra/aws/deploy.sh (Fable P1-4, P2-11, Astra P1-01).
+        # Committed test for wait_live_ingestor_stopped() extracted directly from infra/aws/deploy.sh (Fable P1-4, P2-11, Astra P1-01, P1-10).
         deploy_text = (SOURCE / "infra/aws/deploy.sh").read_text(encoding="utf-8")
         m = re.search(r"(wait_live_ingestor_stopped\(\) \{.*?\n\})", deploy_text, re.S)
         self.assertIsNotNone(m, "wait_live_ingestor_stopped() missing from deploy.sh")
@@ -2594,16 +2635,41 @@ class DeployFakesDaemonTest(unittest.TestCase):
                 timeout=15,
             )
 
-        # 1. Empty / None -> exits 0.
+        # 1. Empty / None across RUNNING and STOPPED -> exits 0.
         ok = run_wait('echo "None"')
         self.assertEqual(ok.returncode, 0, ok.stderr)
-        # 2. Task stays running past deadline -> MUST fail closed (non-zero)!
-        timeout_res = run_wait('echo "arn:aws:ecs:us-east-2:123:task/vega-v2/active"')
+        # 2. Task stays RUNNING past deadline -> MUST fail closed (non-zero)!
+        timeout_res = run_wait(
+            'if [[ "$*" == *"list-tasks"* && "$*" == *"RUNNING"* ]]; then echo "arn:aws:ecs:us-east-2:123:task/vega-v2/active"; '
+            'elif [[ "$*" == *"list-tasks"* ]]; then echo "None"; '
+            'else echo "RUNNING"; fi'
+        )
         self.assertNotEqual(timeout_res.returncode, 0, "still-running live task past deadline must fail closed")
-        self.assertIn("still running", timeout_res.stderr)
-        # 3. AWS CLI error -> MUST fail closed (non-zero)!
+        # 3. Astra P1-10: RUNNING is empty, STOPPED lists a task whose lastStatus is STOPPING -> MUST fail closed!
+        stopping_res = run_wait(
+            'if [[ "$*" == *"list-tasks"* && "$*" == *"RUNNING"* ]]; then echo "None"; '
+            'elif [[ "$*" == *"list-tasks"* && "$*" == *"STOPPED"* ]]; then echo "arn:aws:ecs:us-east-2:123:task/vega-v2/stopping-arn"; '
+            'elif [[ "$*" == *"describe-tasks"* ]]; then echo "STOPPING"; '
+            'else return 99; fi'
+        )
+        self.assertNotEqual(stopping_res.returncode, 0, "STOPPING task (desiredStatus=STOPPED, lastStatus=STOPPING) MUST NOT pass drain check")
+        # 4. RUNNING is empty, STOPPED lists a task whose lastStatus is STOPPED -> exits 0!
+        stopped_ok = run_wait(
+            'if [[ "$*" == *"list-tasks"* && "$*" == *"RUNNING"* ]]; then echo "None"; '
+            'elif [[ "$*" == *"list-tasks"* && "$*" == *"STOPPED"* ]]; then echo "arn:aws:ecs:us-east-2:123:task/vega-v2/done-arn"; '
+            'elif [[ "$*" == *"describe-tasks"* ]]; then echo "STOPPED"; '
+            'else return 99; fi'
+        )
+        self.assertEqual(stopped_ok.returncode, 0, stopped_ok.stderr)
+        # 5. AWS CLI error on list-tasks or describe-tasks -> MUST fail closed (non-zero)!
         err_res = run_wait('echo "AccessDenied" >&2; return 255')
         self.assertNotEqual(err_res.returncode, 0, "AWS CLI error during list-tasks must fail closed")
+        desc_err = run_wait(
+            'if [[ "$*" == *"list-tasks"* && "$*" == *"RUNNING"* ]]; then echo "None"; '
+            'elif [[ "$*" == *"list-tasks"* ]]; then echo "arn:aws:ecs:us-east-2:123:task/vega-v2/t1"; '
+            'else echo "AccessDenied" >&2; return 255; fi'
+        )
+        self.assertNotEqual(desc_err.returncode, 0, "AWS CLI error during describe-tasks must fail closed")
 
     def test_paused_daemon_request_aborts_when_client_is_killed(self):
         # Codex P2 on PR #301: when a paused client shim is SIGKILLed, the daemon must abort without

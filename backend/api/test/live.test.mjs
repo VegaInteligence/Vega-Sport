@@ -66,9 +66,67 @@ test("one revision only: items newer than the state are read again, persistent r
     events: async () => tables.events.m_live01,
     stats: async () => tables.stats.m_live01,
   };
-  // First read: the state is at 5 but event 4 is already at 6, so it reads again and gets 6.
+  // First read: the state is at 5 but event 4 is already at 6, so it reads again and gets 6 (+ consistency re-read).
   const caught = await snapshot(racing, "m_live01", NOW / 1000, { retryDelayMs: 0 });
-  assert.deepEqual([reads, caught.state.revision, caught.events.map((e) => e.seq)], [2, 6, [1, 3, 4]]);
+  assert.deepEqual([reads, caught.state.revision, caught.events.map((e) => e.seq)], [3, 6, [1, 3, 4]]);
+  // Astra P1-02: generation switch race (parent gen 41 rev 9, child already gen 42) MUST retry & NEVER serve 200 with 0 events!
+  let genReads = 0;
+  const genSwitchOnce = {
+    state: async () => {
+      genReads++;
+      return genReads === 1
+        ? { ...tables.state.m_live01, generation: 41, revision: 9 }
+        : { ...tables.state.m_live01, generation: 42, revision: 10 };
+    },
+    events: async () => [
+      { match: "m_live01", seq: 1, revision: 10, generation: 42, event_type: "goal", minute: 55, team_id: "t_lyon01", is_cancelled: false, expires_at: later },
+    ],
+    stats: async () => [],
+  };
+  const genCaught = await snapshot(genSwitchOnce, "m_live01", NOW / 1000, { retryDelayMs: 0 });
+  assert.equal(genCaught.state.generation, 42);
+  assert.equal(genCaught.state.revision, 10);
+  assert.deepEqual(genCaught.events.map((e) => e.seq), [1]);
+  assert.equal(genReads, 3, "initial gen 41 read + retry gen 42 read + consistency confirmation re-read");
+  // Persistent generation race (parent stays gen 41 while child is gen 42 across 4 attempts) -> HTTP 503 no-store!
+  let persistGenReads = 0;
+  const genRaceHandler = createLiveHandler(
+    {
+      state: async () => { persistGenReads++; return { ...tables.state.m_live01, generation: 41, revision: 9 }; },
+      events: async () => [
+        { match: "m_live01", seq: 1, revision: 10, generation: 42, event_type: "goal", minute: 55, team_id: "t_lyon01", is_cancelled: false, expires_at: later },
+      ],
+      stats: async () => [],
+    },
+    { clock: () => NOW, config: PUBLIC_CONFIG, retryDelayMs: 0 },
+  );
+  const genRaced = await genRaceHandler(new Request("https://api.test/live/matches/m_live01"));
+  assert.equal(persistGenReads, 4);
+  assert.equal(genRaced.status, 503);
+  assert.equal(genRaced.headers.get("cache-control"), "no-store");
+  assert.equal(genRaced.headers.get("retry-after"), "1");
+  // Parent switches to staging/new gen AFTER children read -> confirmation re-read catches it and retries!
+  let midSwitchReads = 0;
+  const midSwitchHandler = createLiveHandler(
+    {
+      state: async () => {
+        midSwitchReads++;
+        if (midSwitchReads === 1) return { ...tables.state.m_live01, generation: 41, revision: 9 };
+        return { ...tables.state.m_live01, generation: 42, revision: 10 };
+      },
+      events: async () =>
+        midSwitchReads <= 1
+          ? []
+          : [{ match: "m_live01", seq: 1, revision: 10, generation: 42, event_type: "goal", minute: 55, team_id: "t_lyon01", is_cancelled: false, expires_at: later }],
+      stats: async () => [],
+    },
+    { clock: () => NOW, config: PUBLIC_CONFIG, retryDelayMs: 0 },
+  );
+  const midSwitchRes = await midSwitchHandler(new Request("https://api.test/live/matches/m_live01"));
+  assert.equal(midSwitchRes.status, 200);
+  const midSwitchBody = await midSwitchRes.json();
+  assert.equal(midSwitchBody.revision, 10);
+  assert.deepEqual(midSwitchBody.events.map((e) => e.seq), [1]);
   // A state that stays behind across all 4 attempts (including soft-removed expires_at: 0 at revision 6)
   // MUST fail closed with HTTP 503 Cache-Control: no-store Retry-After: 1 — never partial HTTP 200 (PL-16).
   const softRemoved = [

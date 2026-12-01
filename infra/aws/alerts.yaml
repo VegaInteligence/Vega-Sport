@@ -466,13 +466,13 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
-  # GH348 (Fable P2-5): alert immediately if the worker defers jobs on DAILY_QUOTA_EXCEEDED or SUBSCRIPTION_SUSPENDED.
+  # GH348 (Fable P2-5, Astra P2-04): alert exactly once per worker provider pause regardless of release outcome.
   WorkerProviderDeferralsFilter:
     Type: AWS::Logs::MetricFilter
     Condition: Worker
     Properties:
       LogGroupName: /ecs/vega-v2-worker
-      FilterPattern: '%outcome=deferred|outcome=billing_error%'
+      FilterPattern: '"provider_paused=true"'
       MetricTransformations:
         - {MetricNamespace: Vega/Worker, MetricName: WorkerProviderDeferrals, MetricValue: '1', DefaultValue: 0, Unit: Count}
   WorkerProviderDeferralsAlarm:
@@ -633,7 +633,7 @@ Resources:
     Condition: Live
     Properties:
       LogGroupName: /ecs/vega-v2-live
-      FilterPattern: '%outcome=auth_failed|outcome=daily_quota_exceeded|outcome=plan_upgrade_required\x20scope=global%'
+      FilterPattern: '%outcome=auth_failed|outcome=daily_quota_exceeded|outcome=plan_upgrade_required\x20scope=global|outcome=lease_lost|outcome=schedule_check_failed|outcome=schedule_metadata_failed|outcome=db_query_timeout%'
       MetricTransformations:
         - {MetricNamespace: Vega/Live, MetricName: LiveCriticalErrors, MetricValue: '1', DefaultValue: 0, Unit: Count}
   LiveCriticalErrorsAlarm:
@@ -641,7 +641,7 @@ Resources:
     Condition: Live
     Properties:
       AlarmName: vega-v2-live-critical-errors
-      AlarmDescription: vega-v2-live logged auth_failed, daily_quota_exceeded, or global plan_upgrade_required
+      AlarmDescription: vega-v2-live logged auth_failed, daily_quota_exceeded, global plan_upgrade_required, lease_lost, schedule guard failure, or db_query_timeout
       Namespace: Vega/Live
       MetricName: LiveCriticalErrors
       Statistic: Sum
@@ -661,6 +661,24 @@ Resources:
       AlarmDescription: EventBridge Scheduler recorded 2 or more TargetErrorCount in 30 minutes on the default schedule group (hosts vega-v2-live-ingestor)
       Namespace: AWS/Scheduler
       MetricName: TargetErrorCount
+      Dimensions: [{Name: ScheduleGroup, Value: default}]
+      Statistic: Sum
+      Period: 1800
+      EvaluationPeriods: 1
+      Threshold: 2
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  # GH348 (Astra P2-05): separate alarm on InvocationDroppedCount so drop-only failures alert without double-counting TargetErrorCount.
+  LiveSchedulerDroppedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: Live
+    Properties:
+      AlarmName: vega-v2-live-scheduler-dropped
+      AlarmDescription: EventBridge Scheduler recorded 2 or more InvocationDroppedCount in 30 minutes on the default schedule group (hosts vega-v2-live-ingestor)
+      Namespace: AWS/Scheduler
+      MetricName: InvocationDroppedCount
       Dimensions: [{Name: ScheduleGroup, Value: default}]
       Statistic: Sum
       Period: 1800
@@ -730,6 +748,6 @@ Resources:
           CpuSurplus: !GetAtt DatabaseCpuSurplusCreditsAlarm.Arn
           WorkerAlarms: !If [Worker, !Sub ',"${WorkerDownAlarm.Arn}","${WorkerRestartsAlarm.Arn}","${ScoreLagAlarm.Arn}","${WorkerProviderDeferralsAlarm.Arn}"', '']
           BackfillAlarms: !If [Backfill, !Sub ',"${BackfillDownAlarm.Arn}","${BackfillRestartsAlarm.Arn}"', '']
-          LiveAlarms: !If [Live, !Sub ',"${LiveReadErrorsAlarm.Arn}","${LiveIngestorLaunchStopsAlarm.Arn}","${LiveIngestorCrashStopsAlarm.Arn}","${LiveCriticalErrorsAlarm.Arn}","${LiveSchedulerErrorsAlarm.Arn}","${LiveStaleFeedAlarm.Arn}"', '']
+          LiveAlarms: !If [Live, !Sub ',"${LiveReadErrorsAlarm.Arn}","${LiveIngestorLaunchStopsAlarm.Arn}","${LiveIngestorCrashStopsAlarm.Arn}","${LiveCriticalErrorsAlarm.Arn}","${LiveSchedulerErrorsAlarm.Arn}","${LiveSchedulerDroppedAlarm.Arn}","${LiveStaleFeedAlarm.Arn}"', '']
 Outputs:
   TopicArn: {Value: !Ref Topic, Export: {Name: vega-v2-alerts-topic}}

@@ -248,16 +248,27 @@ MIGRATE_ROUNDS=${MIGRATE_WAIT_ROUNDS:-6}
 case "$MIGRATE_ROUNDS" in [1-9]|[1-9][0-9]) ;; *) echo "MIGRATE_WAIT_ROUNDS is 1 to 99" >&2; exit 1 ;; esac
 case "${BACKFILL_DESIRED_COUNT:-}" in ""|0|1) ;; *) echo "BACKFILL_DESIRED_COUNT is 0 or 1" >&2; exit 1 ;; esac
 case "${WAF_PROBES:-}" in ""|auto|on|off) ;; *) echo "WAF_PROBES is auto, on or off" >&2; exit 1 ;; esac
-# GH348 (Astra P2-09): validate live parameters strictly as whole numbers / allowed enums before any AWS call.
+# GH348 (Astra P2-09, Fable P2-5): validate live parameters strictly as bounded whole numbers / allowed enums before any AWS call.
 case "${LIVE_PROVIDER:-}" in ""|pitchapi) ;; *) echo "LIVE_PROVIDER is empty or pitchapi" >&2; exit 1 ;; esac
 case "${LIVE_EXPOSURE:-}" in ""|off|public) ;; *) echo "LIVE_EXPOSURE is off or public" >&2; exit 1 ;; esac
-for _live_num in LIVE_POLL_INTERVAL LIVE_MAX_RPM LIVE_DAILY_BUDGET LIVE_QUOTA_RESERVE; do
+while read -r _live_num _live_min _live_max; do
   _live_val=${!_live_num:-}
-  if [ -n "$_live_val" ] && ! [[ "$_live_val" =~ ^[0-9]+$ ]]; then
-    echo "deploy: $_live_num must be a whole integer (got '$_live_val'); nothing is changed" >&2
-    exit 1
+  if [ -n "$_live_val" ]; then
+    if ! [[ "$_live_val" =~ ^(0|[1-9][0-9]*)$ ]]; then
+      echo "deploy: $_live_num must be a whole integer (got '$_live_val'); nothing is changed" >&2
+      exit 1
+    fi
+    if [ "$_live_val" -lt "$_live_min" ] || [ "$_live_val" -gt "$_live_max" ]; then
+      echo "deploy: $_live_num must be between $_live_min and $_live_max (got '$_live_val'); nothing is changed" >&2
+      exit 1
+    fi
   fi
-done
+done <<'LIVE_BOUNDS'
+LIVE_POLL_INTERVAL 10 300
+LIVE_MAX_RPM 1 550
+LIVE_DAILY_BUDGET 0 15000
+LIVE_QUOTA_RESERVE 500 12000
+LIVE_BOUNDS
 # VI-135: what this run deploys: all (the default), api, worker, alerts or auto. A partial run refuses what it would
 # not do rather than leave it undone in silence.
 if [ "$COMPONENTS" = worker ] || [ "$COMPONENTS" = api ] || [ "$COMPONENTS" = alerts ]; then
@@ -1354,22 +1365,75 @@ disable_live_stack() {
   fi
 }
 wait_live_ingestor_stopped() {
-  local deadline now_s running poll_s wait_s
+  local deadline now_s running stopped poll_s wait_s arn status still_active active_list statuses
+  local all_arns=() batch=() idx
   wait_s=${LIVE_STOP_WAIT_SECONDS:-45}
   poll_s=${LIVE_STOP_POLL_SECONDS:-3}
   deadline=$(( $(date +%s) + wait_s ))
   while true; do
     if ! running=$(aws ecs list-tasks --cluster vega-v2 --family vega-v2-live --desired-status RUNNING \
       --query 'taskArns' --output text); then
-      echo "deploy: could not verify live ingestor tasks stopped (aws ecs list-tasks failed)" >&2
+      echo "deploy: could not verify live ingestor tasks stopped (aws ecs list-tasks RUNNING failed)" >&2
       return 1
     fi
-    if [ -z "$running" ] || [ "$running" = None ]; then
+    if ! stopped=$(aws ecs list-tasks --cluster vega-v2 --family vega-v2-live --desired-status STOPPED \
+      --query 'taskArns' --output text); then
+      echo "deploy: could not verify live ingestor tasks stopped (aws ecs list-tasks STOPPED failed)" >&2
+      return 1
+    fi
+    still_active=false
+    active_list=
+    all_arns=()
+    for arn in $running; do
+      [ -z "$arn" ] || [ "$arn" = None ] && continue
+      still_active=true
+      active_list+="${active_list:+ }$arn"
+      all_arns+=("$arn")
+    done
+    for arn in $stopped; do
+      [ -z "$arn" ] || [ "$arn" = None ] && continue
+      all_arns+=("$arn")
+    done
+    # Astra P1-10: tasks with desiredStatus=STOPPED can still have lastStatus=STOPPING/DEPROVISIONING!
+    # Inspect all listed live tasks with ecs:DescribeTasks and require lastStatus == STOPPED for every task.
+    if [ ${#all_arns[@]} -gt 0 ] && [ "$still_active" = false ]; then
+      idx=0
+      while [ "$idx" -lt "${#all_arns[@]}" ]; do
+        batch=("${all_arns[@]:idx:100}")
+        idx=$((idx + 100))
+        if ! statuses=$(aws ecs describe-tasks --cluster vega-v2 --tasks "${batch[@]}" \
+          --query 'tasks[].lastStatus' --output text); then
+          echo "deploy: could not verify live ingestor task status (aws ecs describe-tasks failed)" >&2
+          return 1
+        fi
+        for status in $statuses; do
+          [ -z "$status" ] || [ "$status" = None ] && continue
+          if [ "$status" != STOPPED ]; then
+            still_active=true
+            active_list+="${active_list:+ }${batch[*]}(${status})"
+          fi
+        done
+      done
+      # Re-confirm no new RUNNING task appeared while describing STOPPED tasks.
+      if [ "$still_active" = false ]; then
+        if ! running=$(aws ecs list-tasks --cluster vega-v2 --family vega-v2-live --desired-status RUNNING \
+          --query 'taskArns' --output text); then
+          echo "deploy: could not re-verify live ingestor tasks stopped (aws ecs list-tasks RUNNING failed)" >&2
+          return 1
+        fi
+        for arn in $running; do
+          [ -z "$arn" ] || [ "$arn" = None ] && continue
+          still_active=true
+          active_list+="${active_list:+ }$arn"
+        done
+      fi
+    fi
+    if [ "$still_active" = false ]; then
       return 0
     fi
     now_s=$(date +%s)
     if [ "$now_s" -ge "$deadline" ]; then
-      echo "deploy: live ingestor task(s) still running after ${wait_s}s: $running" >&2
+      echo "deploy: live ingestor task(s) still active after ${wait_s}s: $active_list" >&2
       return 1
     fi
     sleep "$poll_s"

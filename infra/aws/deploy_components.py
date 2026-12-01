@@ -236,10 +236,11 @@ def decide(args):
     deployed_live_sha = getattr(args, "deployed_live_sha", "")
     if deployed_live_sha == "dirty":
         return "all", "previous live configuration deploy did not finish"
+    has_explicit_deployed_live = any(getattr(args, dep_flag, None) is not None for _, dep_flag, _, _ in LIVE_DEFAULTS)
     if deployed_live_sha:
         if live_digest(args) != deployed_live_sha:
             return "all", "live configuration changed; requires a full Deploy"
-    else:
+    elif has_explicit_deployed_live:
         for flag, dep_flag, default_val, label in LIVE_DEFAULTS:
             raw_want = getattr(args, flag, "")
             want = raw_want if raw_want != "" else default_val
@@ -247,6 +248,9 @@ def decide(args):
             cur = default_val if (raw_cur is None or raw_cur == "") else raw_cur
             if want != cur:
                 return "all", f"{label} changed ({cur!r} -> {want!r}) requires a full Deploy"
+    else:
+        # Astra P2-01: missing deployed.live_sha baseline MUST reconcile once so a kill-switch clear is never skipped!
+        return "all", "no baseline live configuration digest in state.json"
     if not args.deployed_all:
         return "all", "no baseline full-Deploy commit in state.json"
     if args.deployed_all == "dirty":
@@ -426,12 +430,12 @@ def main(argv):
     dec.add_argument("--live-max-rpm", default="")
     dec.add_argument("--live-daily-budget", default="")
     dec.add_argument("--live-quota-reserve", default="")
-    dec.add_argument("--deployed-live-provider", default="")
-    dec.add_argument("--deployed-live-exposure", default="")
-    dec.add_argument("--deployed-live-poll-interval", default="")
-    dec.add_argument("--deployed-live-max-rpm", default="")
-    dec.add_argument("--deployed-live-daily-budget", default="")
-    dec.add_argument("--deployed-live-quota-reserve", default="")
+    dec.add_argument("--deployed-live-provider", default=None)
+    dec.add_argument("--deployed-live-exposure", default=None)
+    dec.add_argument("--deployed-live-poll-interval", default=None)
+    dec.add_argument("--deployed-live-max-rpm", default=None)
+    dec.add_argument("--deployed-live-daily-budget", default=None)
+    dec.add_argument("--deployed-live-quota-reserve", default=None)
     dec.add_argument("--inherited", action="store_true")
     mp = sub.add_parser("migrate-plan")
     mp.add_argument("--git-dir", default="")

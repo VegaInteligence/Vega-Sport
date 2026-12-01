@@ -1270,6 +1270,8 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(row[2], start + timedelta(seconds=7200))
         self.assertEqual(self.watch("m_quot01")[0], watch_before)
         self.assertIn("DAILY_QUOTA_EXCEEDED", out.getvalue())
+        self.assertEqual(out.getvalue().count("provider_paused=true"), 1, "emit exactly one provider_paused=true line per pause")
+        self.assertIn("release=ok", out.getvalue())
 
         # 1b. planner.observe() MUST NOT shorten a provider-deferred run_after (P1-18).
         planner.observe(self.db, mid, kickoff_at=kick, status="finished", now=start + timedelta(minutes=1))
@@ -1303,6 +1305,7 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(self.watch("m_quot01")[0], watch_before)
         self.assertIn("SUBSCRIPTION_SUSPENDED", out2.getvalue())
         self.assertIn("billing_error", out2.getvalue())
+        self.assertEqual(out2.getvalue().count("provider_paused=true"), 1)
 
         # 3. Huge or tiny Retry-After clamps cleanly to [60, 86400] without OverflowError (Fable P2-5).
         self.now = row2[2]
@@ -1341,6 +1344,8 @@ class WorkerTest(unittest.TestCase):
             self.assertTrue(self.worker.step())
         self.assertIn("outcome=release_lease_lost", out3.getvalue())
         self.assertNotIn("outcome=deferred", out3.getvalue())
+        self.assertEqual(out3.getvalue().count("provider_paused=true"), 1, "provider_paused=true MUST still fire when release loses lease")
+        self.assertIn("release=lease_lost", out3.getvalue())
 
     def test_date_matches_without_edition_and_new_statuses(self):
         # Real /date responses name the competition but not the edition.

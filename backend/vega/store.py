@@ -6,7 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import psycopg
 from psycopg import sql
@@ -129,13 +129,21 @@ CONNECTION = {
 }
 
 
-def _connection_kwargs(*, connect_timeout=None, options=None):
+def _connection_kwargs(dsn=None, *, connect_timeout=None, options=None):
     kwargs = dict(CONNECTION)
     if connect_timeout is not None:
         kwargs["connect_timeout"] = connect_timeout
+    option_parts = []
+    if dsn:
+        dsn_opts = parse_qs(urlparse(dsn).query).get("options", [])
+        option_parts.extend(part.strip() for part in dsn_opts if part and part.strip())
+    existing = kwargs.get("options")
+    if existing:
+        option_parts.append(existing.strip())
     if options:
-        existing = kwargs.get("options")
-        kwargs["options"] = f"{existing} {options}".strip() if existing else options
+        option_parts.append(options.strip())
+    if option_parts:
+        kwargs["options"] = " ".join(option_parts)
     return kwargs
 
 
@@ -148,7 +156,26 @@ def connect_local(dsn, *, connect_timeout=None, options=None):
         or parsed.query
     ):
         raise StoreError("LOCAL_V2_DATABASE_REQUIRED")
-    return psycopg.connect(dsn, autocommit=True, **_connection_kwargs(connect_timeout=connect_timeout, options=options))
+    return psycopg.connect(dsn, autocommit=True, **_connection_kwargs(dsn, connect_timeout=connect_timeout, options=options))
+
+
+def connect(dsn, *, connect_timeout=None, options=None):
+    """Local DSN for development; a remote one only for a vega_v2 database over TLS.
+
+    Lives in store.py (full-deploy routed by deploy_components.py) so both worker and live ingestor
+    stay aligned and preserve any DSN-level PostgreSQL options before applying caller overrides.
+    """
+    parsed = urlparse(dsn)
+    if parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+        return connect_local(dsn, connect_timeout=connect_timeout, options=options)
+    mode = parse_qs(parsed.query).get("sslmode", [""])[0]
+    if (
+        parsed.scheme not in ("postgres", "postgresql")
+        or not parsed.path.startswith("/vega_v2")
+        or mode not in ("require", "verify-ca", "verify-full")
+    ):
+        raise StoreError("TLS_VEGA_V2_DATABASE_REQUIRED")
+    return psycopg.connect(dsn, autocommit=True, **_connection_kwargs(dsn, connect_timeout=connect_timeout, options=options))
 
 
 def migrate(conn, *, vector=False):

@@ -178,9 +178,20 @@ class ConcurrencyTest(unittest.TestCase):
         live = TEMPLATES["live.yaml"]
         self.assertIn("AllowedValues: ['', 'pitchapi']", live)
         self.assertIn("AllowedValues: ['off', 'public']", live)
-        self.assertIn("MinValue: 10", live)
-        self.assertIn("MaxValue: 550", live)
-        self.assertIn("MaxValue: 15000", live)
+        for name, lo, hi in (
+            ("LivePollInterval", 10, 300),
+            ("LiveMaxRpm", 1, 550),
+            ("LiveDailyBudget", 0, 15000),
+            ("LiveQuotaReserve", 500, 12000),
+        ):
+            m = re.search(rf"  {name}:.*?AllowedPattern:\s*'([^']+)'", live)
+            self.assertIsNotNone(m, f"{name} must enforce whole-integer AllowedPattern")
+            rx = re.compile(m.group(1))
+            self.assertIsNotNone(rx.fullmatch(str(lo)), f"{name} must allow lower bound {lo}")
+            self.assertIsNotNone(rx.fullmatch(str(hi)), f"{name} must allow upper bound {hi}")
+            self.assertIsNone(rx.fullmatch(str(lo - 1)), f"{name} must reject below {lo}")
+            self.assertIsNone(rx.fullmatch(str(hi + 1)), f"{name} must reject above {hi}")
+            self.assertIsNone(rx.fullmatch(f"{lo}.5"), f"{name} must reject fractional values")
 
     def test_the_reservations_leave_the_account_its_unreserved_minimum(self):
         api_max = int(one(r"\n  ReservedConcurrency:\n    Type: Number\n    Default: \d+\n    MinValue: \d+\n    MaxValue: (\d+)\n",

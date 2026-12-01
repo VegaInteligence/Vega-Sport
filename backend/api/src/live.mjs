@@ -62,7 +62,7 @@ export function liveBody(state, events, stats) {
 
 const pause = (ms) => (ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve());
 
-/** One consistent snapshot: every event and statistic at or below the state's revision. */
+/** One consistent snapshot: every event and statistic at or below the state's revision in one generation. */
 export async function snapshot(read, id, now, { retryDelayMs = 20 } = {}) {
   const live = (item) => item.expires_at > now;
   for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
@@ -75,19 +75,33 @@ export async function snapshot(read, id, now, { retryDelayMs = 20 } = {}) {
     }
     const revision = state.revision ?? 0;
     const stateGen = state.generation ?? 0;
-    const sameGen = (item) => (item.generation ?? 0) === stateGen;
     const [rawEvents, rawStats] = await Promise.all([read.events(id), read.stats(id)]);
-    // Exclude prior-generation children (re-tracked expired matches) before comparing revisions,
-    // while checking newer revisions BEFORE filtering removed/expired tombstones within the current generation.
-    const events = rawEvents.filter(sameGen);
-    const stats = rawStats.filter(sameGen);
-    const newer = [...events, ...stats].some((item) => (item.revision ?? 0) > revision);
-    if (!newer) {
-      return {
-        state,
-        events: events.filter((item) => item.removed !== true && live(item)).sort((a, b) => a.seq - b.seq),
-        stats: stats.filter((item) => item.removed !== true && live(item)),
-      };
+    // Astra P1-02: any child carrying a NEWER generation signals an active generation switch or staged write.
+    const newerGen = [...rawEvents, ...rawStats].some((item) => (item.generation ?? 0) > stateGen);
+    if (!newerGen) {
+      const sameGen = (item) => (item.generation ?? 0) === stateGen;
+      // Exclude prior-generation children (re-tracked expired matches) before comparing revisions,
+      // while checking newer revisions BEFORE filtering removed/expired tombstones within the current generation.
+      const events = rawEvents.filter(sameGen);
+      const stats = rawStats.filter(sameGen);
+      const newerRev = [...events, ...stats].some((item) => (item.revision ?? 0) > revision);
+      if (!newerRev) {
+        // Re-read parent consistently AFTER reading children so a concurrent generation switch,
+        // revision bump, or staging transition cannot serve stale parent + empty/mixed children.
+        const confirm = await read.state(id);
+        if (!confirm || !live(confirm)) return null;
+        if (
+          confirm.staging !== true &&
+          (confirm.generation ?? 0) === stateGen &&
+          (confirm.revision ?? 0) === revision
+        ) {
+          return {
+            state: confirm,
+            events: events.filter((item) => item.removed !== true && live(item)).sort((a, b) => a.seq - b.seq),
+            stats: stats.filter((item) => item.removed !== true && live(item)),
+          };
+        }
+      }
     }
     if (attempt === ATTEMPTS) throw new LiveSnapshotRacingError();
     await pause(retryDelayMs);

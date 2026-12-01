@@ -16,7 +16,7 @@ from .model import GOAL_TYPES
 
 KEEP_AFTER_CORE = timedelta(hours=24)
 KEEP_AT_MOST = timedelta(hours=72)
-SETTLED_STATUSES = frozenset(("abandoned", "postponed", "cancelled", "canceled", "suspended", "awarded"))
+SETTLED_STATUSES = frozenset(("abandoned", "postponed", "cancelled", "canceled", "awarded"))
 
 
 def _read_core_snapshot(conn, match_id):

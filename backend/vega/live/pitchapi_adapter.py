@@ -13,12 +13,14 @@ Implements:
 """
 
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as wait_futures
 from datetime import datetime, timedelta, timezone
 import math
 import os
 import re
 import time
+
+import psycopg
 
 from .. import normalize as vega_normalize
 from .. import scope
@@ -57,7 +59,7 @@ WITH candidates AS (
   JOIN core.matches m ON m.id = w.match_id
   WHERE w.kickoff_at BETWEEN %(start)s AND %(end)s
     AND w.state IN ('scheduled', 'waiting_final')
-    AND m.status = 'in_play'
+    AND m.status IN ('in_play', 'suspended')
     AND m.home_team_id IS NOT NULL AND m.away_team_id IS NOT NULL
   UNION
   SELECT m.id, m.competition_season_id, m.kickoff_at, m.home_team_id, m.away_team_id, m.source, m.is_neutral
@@ -67,7 +69,7 @@ WITH candidates AS (
    AND m.kickoff_at BETWEEN %(start)s AND %(end)s
   WHERE cs.is_current = true
     AND cs.archive_key IS NULL AND cs.cup_key IS NULL
-    AND m.status = 'in_play'
+    AND m.status IN ('in_play', 'suspended')
     AND m.home_team_id IS NOT NULL AND m.away_team_id IS NOT NULL
 )
 SELECT c.id, pm.provider_key, c.kickoff_at,
@@ -319,7 +321,7 @@ def _parse_stat_value(target, raw, fmt):
     return int(num)
 
 
-def _event_period(minute, detail, raw_period=None):
+def _event_period(minute, detail, raw_period=None, added=None):
     if isinstance(detail, str) and _SHOOTOUT_DETAIL_RE.search(detail):
         return "penalties"
     if isinstance(raw_period, str) and raw_period.strip():
@@ -329,11 +331,23 @@ def _event_period(minute, detail, raw_period=None):
             return mapped
     if minute is None:
         return None
-    if minute > 90:
-        return "extra_time"
+    if added is not None:
+        if minute > 90:
+            return "extra_time"
+        if minute <= 45:
+            return "first_half"
+        return "second_half"
+    # Plain integer minute without explicit `period` or `added`: preserve None in ambiguous stoppage ranges
+    # (46..55 could be 45+N first-half stoppage; 91..105 could be 90+N second-half stoppage — Astra P2-11).
     if minute <= 45:
         return "first_half"
-    return "second_half"
+    if 46 <= minute <= 55:
+        return None
+    if minute <= 90:
+        return "second_half"
+    if 91 <= minute <= 105:
+        return None
+    return "extra_time"
 
 
 def normalize_live_snapshot(data, fixture, *, team_resolver=None, log=None, seen_unknown_periods=None):
@@ -464,10 +478,11 @@ def normalize_live_snapshot(data, fixture, *, team_resolver=None, log=None, seen
                 raise LiveError("INVALID_EVENT_TYPE")
             etype = raw_type.strip().lower()
             ev_min = _opt_int(item.get("minute"), 0, 300)
-            ev_added = _opt_int(item.get("added"), 1, 300)
+            raw_added = item.get("added") if item.get("added") is not None else item.get("added_time")
+            ev_added = _opt_int(raw_added, 1, 300)
             detail = item.get("detail") if isinstance(item.get("detail"), str) else ""
             ev_side = resolve_event_side(item.get("team_id"))
-            ev_period = _event_period(ev_min, detail, raw_period=item.get("period"))
+            ev_period = _event_period(ev_min, detail, raw_period=item.get("period"), added=ev_added)
             unclassified_penalty = False
 
             if etype == "substitution":
@@ -615,13 +630,12 @@ def normalize_live_snapshot(data, fixture, *, team_resolver=None, log=None, seen
     if away_stats:
         stats_list.append(TeamStats(side="away", values=away_stats))
 
-    raw_live = data.get("live")
-    if raw_live is not None and not isinstance(raw_live, bool):
+    if "live" not in data or not isinstance(data.get("live"), bool):
         raise LiveError("INVALID_LIVE_FLAG")
     raw_stale = data.get("stale")
     if raw_stale is not None and not isinstance(raw_stale, bool):
         raise LiveError("INVALID_STALE_FLAG")
-    is_live = raw_live if raw_live is not None else False
+    is_live = data["live"]
     is_stale = raw_stale if raw_stale is not None else False
     fetched_at = _when(data.get("fetched_at"))
     age_seconds = _opt_int(data.get("age_seconds"), 0, 10_000_000)
@@ -681,6 +695,8 @@ class PitchApiLiveAdapter(LiveAdapter):
         self._client = client
         self._owns_client = client is None
         self._pool = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="pitchapi-live")
+        self._inflight = {}  # future -> (state, fixture, round_id)
+        self._round_seq = 0
 
         # Scheduler, rate-limit, quota & circuit breaker state (main thread owned).
         self._dispatch_times = deque()
@@ -714,9 +730,19 @@ class PitchApiLiveAdapter(LiveAdapter):
             self.log = log
 
     def close(self):
-        self._pool.shutdown(wait=False)
+        for fut in list(self._inflight):
+            fut.cancel()
+        self._inflight.clear()
+        self._pool.shutdown(wait=False, cancel_futures=True)
         if self._owns_client and self._client is not None:
             self._client.close()
+
+    def _unwind_conn(self):
+        if self.conn is not None and not getattr(self.conn, "autocommit", True):
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
 
     def _get_client(self):
         if self._client is None:
@@ -738,7 +764,11 @@ class PitchApiLiveAdapter(LiveAdapter):
             return None
         if team_key in self._team_cache:
             return self._team_cache[team_key]
-        resolved = link._by_key(self.conn, "pitchapi", team_key, "team")
+        try:
+            resolved = link._by_key(self.conn, "pitchapi", team_key, "team")
+        except psycopg.errors.QueryCanceled:
+            self._unwind_conn()
+            raise
         if resolved is not None:
             self._team_cache[team_key] = resolved
         return resolved
@@ -979,7 +1009,20 @@ class PitchApiLiveAdapter(LiveAdapter):
                 paused_until=paused_until_ts,
             )
 
-    def _handle_fetch_error(self, fixture, error, now):
+    def _evaluate_plan_breaker(self, key, now):
+        cutoff = now - PLAN_BREAKER_WINDOW
+        self._plan_403_window = {mid: ts for mid, ts in self._plan_403_window.items() if ts > cutoff}
+        healthy_recently = (
+            self._last_current_season_ok_at is not None
+            and (now - self._last_current_season_ok_at) <= PLAN_HEALTHY_SUPPRESS_WINDOW
+        )
+        if len(self._plan_403_window) >= 3 and not healthy_recently:
+            self._plan_breaker_until = now + PLAN_BREAKER_TTL
+            self.log(f"live provider=pitchapi fixture={key} outcome=plan_upgrade_required scope=global matches={len(self._plan_403_window)}")
+        else:
+            self.log(f"live provider=pitchapi fixture={key} outcome=plan_upgrade_required scope=match")
+
+    def _handle_fetch_error(self, fixture, error, now, *, defer_plan_breaker=False):
         key = fixture.key
         code = error.code
         self._sync_quota_headers(getattr(error, "quota", None), now)
@@ -1021,21 +1064,13 @@ class PitchApiLiveAdapter(LiveAdapter):
 
         if code == "PLAN_UPGRADE_REQUIRED":
             self._match_skip_until[key] = now + SKIP_MATCH_TTL
-            # Prune expired entries outside sliding 15m observation window (P1-06 / Fable P1-3).
             cutoff = now - PLAN_BREAKER_WINDOW
             self._plan_403_window = {mid: ts for mid, ts in self._plan_403_window.items() if ts > cutoff}
             if fixture.is_current_season:
                 stable_id = fixture.match_id if fixture.match_id is not None else key
                 self._plan_403_window[stable_id] = now
-            healthy_recently = (
-                self._last_current_season_ok_at is not None
-                and (now - self._last_current_season_ok_at) <= PLAN_HEALTHY_SUPPRESS_WINDOW
-            )
-            if len(self._plan_403_window) >= 3 and not healthy_recently:
-                self._plan_breaker_until = now + PLAN_BREAKER_TTL
-                self.log(f"live provider=pitchapi fixture={key} outcome=plan_upgrade_required scope=global matches={len(self._plan_403_window)}")
-            else:
-                self.log(f"live provider=pitchapi fixture={key} outcome=plan_upgrade_required scope=match")
+            if not defer_plan_breaker:
+                self._evaluate_plan_breaker(key, now)
             return None
 
         if code == "RESOURCE_NOT_FOUND":
@@ -1066,7 +1101,14 @@ class PitchApiLiveAdapter(LiveAdapter):
             self.log(f"live provider=pitchapi fixture={key} outcome=poll_error code={code} backoff_s={int(round(delay))}")
         return None
 
-    def _process_fetch_result(self, fixture, result, now):
+    def _backoff_fixture_error(self, key, now):
+        prev = self._match_err_backoff.get(key)
+        delay = 30.0 if prev is None else min(120.0, prev * 2.0)
+        self._match_err_backoff[key] = delay
+        self._match_next_poll[key] = now + timedelta(seconds=delay)
+        return delay
+
+    def _process_fetch_result(self, fixture, result, now, *, normalize=True):
         self._consecutive_global_errors = 0
         self._match_503_backoff.pop(fixture.key, None)
         self._match_503_next_poll.pop(fixture.key, None)
@@ -1074,21 +1116,101 @@ class PitchApiLiveAdapter(LiveAdapter):
         self._match_next_poll.pop(fixture.key, None)
         stable_id = fixture.match_id if fixture.match_id is not None else fixture.key
         self._plan_403_window.pop(stable_id, None)
-        if fixture.is_current_season:
-            self._last_current_season_ok_at = now
         self._sync_quota_headers(result.quota, now)
-        return normalize_live_snapshot(
+        if not normalize:
+            if fixture.is_current_season and isinstance(result.data, dict) and result.data.get("match_id") == fixture.key:
+                self._last_current_season_ok_at = now
+                self._plan_breaker_until = None
+            return None
+        snap = normalize_live_snapshot(
             result.data,
             fixture,
             team_resolver=self._resolve_team,
             log=self.log,
             seen_unknown_periods=self._seen_unknown_periods,
         )
+        # Astra P1-08: successfully normalized current-season 200 clears any wave-ordered plan breaker
+        # while preserving independent quota and auth pauses!
+        if fixture.is_current_season:
+            self._last_current_season_ok_at = now
+            self._plan_breaker_until = None
+        return snap
 
-    def poll(self, fixture):
+    def _drain_completed(self, *, active_round_id=None, results=None, wait_timeout=0.0, deferred_plan_403=None):
+        """Drain completed futures from persistent `_inflight` (including timed-out prior-round futures).
+
+        ALWAYS processes quota headers, DAILY_QUOTA_EXCEEDED, RATE_LIMIT_EXCEEDED, AuthFailedError,
+        and wave-deferred PLAN_UPGRADE_REQUIRED evaluations even when the match snapshot has expired (Astra P1-05, P1-08).
+        """
+        if not self._inflight:
+            return 0
+        done, _ = wait_futures(list(self._inflight.keys()), timeout=wait_timeout, return_when=FIRST_COMPLETED)
+        if not done:
+            return 0
+        # Also include any other futures that are already done at this instant so a wave's 403+200 reconcile together!
+        for fut in list(self._inflight.keys()):
+            if fut.done():
+                done.add(fut)
+        local_plan_403 = [] if deferred_plan_403 is None else deferred_plan_403
+        auth_err = None
+        processed = 0
+        for fut in done:
+            entry = self._inflight.pop(fut, None)
+            if entry is None:
+                continue
+            processed += 1
+            state, fixture, rid = entry
+            done_now = self.clock()
+            is_current_round = active_round_id is not None and rid == active_round_id
+            try:
+                res = fut.result()
+            except PitchError as err:
+                try:
+                    self._handle_fetch_error(fixture, err, done_now, defer_plan_breaker=True)
+                    if err.code == "PLAN_UPGRADE_REQUIRED":
+                        local_plan_403.append((fixture.key, done_now))
+                except AuthFailedError as aerr:
+                    auth_err = auth_err or aerr
+                if is_current_round and results is not None:
+                    results.append((state, None, None))
+            except Exception as err:
+                if is_current_round and results is not None:
+                    results.append((state, None, err))
+            else:
+                try:
+                    snap = self._process_fetch_result(fixture, res, done_now, normalize=is_current_round)
+                    if is_current_round and results is not None:
+                        results.append((state, snap, None))
+                except psycopg.errors.QueryCanceled as err:
+                    # Astra P1-15: isolate per-fixture statement timeout so healthy siblings STILL commit!
+                    self._unwind_conn()
+                    delay = self._backoff_fixture_error(fixture.key, done_now)
+                    self.log(f"live provider=pitchapi fixture={fixture.key} outcome=db_query_timeout scope=normalize backoff_s={int(round(delay))}")
+                    if is_current_round and results is not None:
+                        results.append((state, None, err))
+                except (LiveError, ValueError, TypeError) as err:
+                    if is_current_round and results is not None:
+                        results.append((state, None, err))
+        # When draining standalone (no wave-level collector), evaluate deferred 403s right after all done 200s!
+        if deferred_plan_403 is None:
+            for key_403, ts_403 in local_plan_403:
+                self._evaluate_plan_breaker(key_403, ts_403)
+        if auth_err is not None:
+            raise auth_err
+        return processed
+
+    def drain_inflight(self):
+        """Non-blocking drain of any completed prior-round futures (processes control outcomes safely)."""
+        return self._drain_completed(active_round_id=None, results=None, wait_timeout=0.0)
+
+    def poll(self, fixture, *, on_dispatch=None):
         now = self.clock()
+        self.drain_inflight()
         if not self._admit_call(fixture.key, now):
             return None
+        if on_dispatch is not None:
+            if on_dispatch(now) is False:
+                return None
         client = self._get_client()
         try:
             result = client.fetch(f"/matches/{fixture.key}/live")
@@ -1096,73 +1218,94 @@ class PitchApiLiveAdapter(LiveAdapter):
             return self._handle_fetch_error(fixture, error, now)
         return self._process_fetch_result(fixture, result, now)
 
-    def poll_batch(self, items, now=None, *, on_wave=None):
-        """Poll due fixtures wave-by-wave using the bounded 4-worker HTTP pool.
+    def poll_batch(self, items, now=None, *, on_wave=None, on_dispatch=None):
+        """Poll due fixtures using the bounded 4-worker HTTP pool with cross-round `_inflight` tracking.
 
-        Admission, RPM accounting, durable quota charging, and `_match_last_poll` stamping happen
-        right before each wave is dispatched on a fresh clock — never pre-charged for undispatched
-        fixtures if a wave triggers 429/quota pause/schedule stop or exhausts ROUND_FETCH_BUDGET_SECONDS.
+        - Submits ONLY into genuinely free worker slots (`max_workers - len(_inflight)`), charging
+          RPM/daily quota and firing `on_dispatch(state, wave_now)` ONLY at actual dispatch (Astra P1-05, P1-06).
+        - Keeps timed-out futures in `_inflight` so control responses (DAILY_QUOTA_EXCEEDED, 429, 401,
+          X-Quota-*) are NEVER lost across round deadlines.
         """
+        self._round_seq += 1
+        round_id = self._round_seq
+        results = []
+        round_plan_403 = []
+        # Always drain any completed prior-round futures FIRST, even if items is empty!
+        self._drain_completed(active_round_id=round_id, results=results, wait_timeout=0.0, deferred_plan_403=round_plan_403)
+
         pending = deque(items)
         if not pending:
-            return []
+            for key_403, ts_403 in round_plan_403:
+                self._evaluate_plan_breaker(key_403, ts_403)
+            return results
         client = self._get_client()
         started = time.monotonic()
-        results = []
 
         def _fetch_one(key, req_timeout):
             return client.fetch(f"/matches/{key}/live", timeout=req_timeout)
 
-        while pending:
-            if self._stop and self._stop():
-                break
-            rem_budget = ROUND_FETCH_BUDGET_SECONDS - (time.monotonic() - started)
-            if rem_budget <= 0:
-                break
-            if on_wave is not None and on_wave() is False:
-                break
+        def _has_current_round_inflight():
+            return any(rid == round_id for _, _, rid in self._inflight.values())
 
-            wave_now = self.clock()
-            if self._global_pause_until(wave_now) is not None:
-                break
-
-            wave = []
-            while pending and len(wave) < self._max_workers:
+        try:
+            while pending or _has_current_round_inflight():
                 if self._stop and self._stop():
                     break
-                state, fixture = pending[0]
-                if not self._admit_call(fixture.key, wave_now):
-                    # RPM full or global quota/breaker tripped: leave undispatched fixtures due!
+                rem_budget = ROUND_FETCH_BUDGET_SECONDS - (time.monotonic() - started)
+                if rem_budget <= 0:
+                    if self._inflight:
+                        self.log(f"live provider=pitchapi outcome=round_fetch_budget_exceeded elapsed_s={int(time.monotonic() - started)}")
                     break
-                pending.popleft()
-                wave.append((state, fixture))
-            if not wave:
-                break
 
-            req_timeout = min(8.0, max(1.0, rem_budget))
-            future_map = {
-                self._pool.submit(_fetch_one, fixture.key, req_timeout): (state, fixture)
-                for state, fixture in wave
-            }
-            wave_deadline = max(0.1, ROUND_FETCH_BUDGET_SECONDS - (time.monotonic() - started))
-            try:
-                for future in as_completed(future_map, timeout=wave_deadline):
-                    state, fixture = future_map[future]
-                    done_now = self.clock()
-                    try:
-                        res = future.result()
-                    except PitchError as err:
-                        self._handle_fetch_error(fixture, err, done_now)
-                        results.append((state, None, None))
-                    except Exception as err:
-                        results.append((state, None, err))
+                # Drain anything that finished since last check.
+                self._drain_completed(active_round_id=round_id, results=results, wait_timeout=0.0, deferred_plan_403=round_plan_403)
+
+                # Submit new work ONLY into genuinely free worker slots!
+                if pending:
+                    if on_wave is not None and on_wave() is False:
+                        break
+                    wave_now = self.clock()
+                    if self._global_pause_until(wave_now) is None:
+                        inflight_keys = {fx.key for _, fx, _ in self._inflight.values()}
+                        free_slots = self._max_workers - len(self._inflight)
+                        req_timeout = min(8.0, max(1.0, rem_budget))
+                        while pending and free_slots > 0:
+                            if self._stop and self._stop():
+                                break
+                            state, fixture = pending[0]
+                            if fixture.key in inflight_keys:
+                                pending.popleft()
+                                continue
+                            if not self._admit_call(fixture.key, wave_now):
+                                # RPM full or global quota/breaker tripped: stop admitting new calls this round.
+                                pending.clear()
+                                break
+                            pending.popleft()
+                            if on_dispatch is not None:
+                                if on_dispatch(state, wave_now) is False:
+                                    continue
+                            fut = self._pool.submit(_fetch_one, fixture.key, req_timeout)
+                            self._inflight[fut] = (state, fixture, round_id)
+                            inflight_keys.add(fixture.key)
+                            free_slots -= 1
                     else:
-                        try:
-                            snap = self._process_fetch_result(fixture, res, done_now)
-                            results.append((state, snap, None))
-                        except (LiveError, ValueError, TypeError) as err:
-                            results.append((state, None, err))
-            except FuturesTimeoutError:
-                self.log(f"live provider=pitchapi outcome=round_fetch_budget_exceeded elapsed_s={int(time.monotonic() - started)}")
-                break
+                        pending.clear()
+
+                if not self._inflight:
+                    break
+                if not pending and not _has_current_round_inflight():
+                    break
+
+                wait_left = ROUND_FETCH_BUDGET_SECONDS - (time.monotonic() - started)
+                if wait_left <= 0:
+                    self.log(f"live provider=pitchapi outcome=round_fetch_budget_exceeded elapsed_s={int(time.monotonic() - started)}")
+                    break
+                drained = self._drain_completed(active_round_id=round_id, results=results, wait_timeout=wait_left, deferred_plan_403=round_plan_403)
+                if drained == 0:
+                    self.log(f"live provider=pitchapi outcome=round_fetch_budget_exceeded elapsed_s={int(time.monotonic() - started)}")
+                    break
+        finally:
+            # Astra P1-08: evaluate wave-level 403s ONCE after reconciling all completed responses in the round!
+            for key_403, ts_403 in round_plan_403:
+                self._evaluate_plan_breaker(key_403, ts_403)
         return results
