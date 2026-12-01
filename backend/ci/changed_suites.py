@@ -70,7 +70,7 @@ ZONES = {
     # seed imports (backend/api/test/seed.py: the template base, the archive and cup samples).
     "api": (r"backend/api/", r"backend/account/", r"backend/sql/", r"infra/aws/[^/]+\.mjs$",
             r"infra/aws/(api|live|account|edge-logs)\.yaml$", r"backend/tests/fixtures/",
-            r"backend/tests/(template_base|archive_fixtures|cup_samples)\.py$"),
+            r"backend/tests/(template_base|archive_fixtures|cup_samples|test_open_matchday)\.py$"),
     "infra": (r"infra/aws/", r"backend/tests/test_deploy_state\.py$"),
     # Matches backend/Dockerfile.dockerignore: only inputs actually copied into the worker image rebuild it.
     "image": (
@@ -81,11 +81,10 @@ ZONES = {
 }
 SUITES = ("python", "deploy", "api")
 # Each suite's entries in the « Suites » matrix, side by side on their own runner and PostgreSQL: python_suites.py
-# balances the Python and Deploy parts by measured time (durations.json, about 4 min 30 each on 26 Nov 2026 against
-# 18 min for the Deploy's suites in one entry); the Node suites share one base (--test-concurrency=1), about 5 min.
-# The Python suites in three parts since 30 Nov 2026: their 672 s of tests in two made python-1 and python-2 the
-# slowest jobs of every run (4 min 53 s to 6 min 50 s, the Deploy's and the API's parts 4 min 21 s at most).
-PARTS = {"python": 3, "deploy": 4, "api": 1}
+# balances the Python (4 parts, with test_panna / test_panna_s1 split by method) and Deploy (4 parts) suites by
+# measured time (durations.json); api_suites.py balances the Read API Node suites across 2 parts (api-1 also runs
+# the Account API suites).
+PARTS = {"python": 4, "deploy": 4, "api": 2}
 FLAGS = ("site", "infra", "image", "package")
 
 # Zone -> the tests whose sources name the files they read (globs from the repository's root).

@@ -476,7 +476,7 @@ class AlarmsOfGH204Test(unittest.TestCase):
             self.assertIn(needle, body, needle)
         template_str = re.search(r"DashboardBody: !Sub\n\s+- \|\n((?: {10}.*\n)+)", body)[1]
         base = {k: f"arn:aws:cloudwatch:us-east-2:361769570630:alarm:{k}" for k in
-                ("Errors", "Throttles", "Copies", "Slow", "P95", "Five", "Route", "Refused", "Memory", "Storage", "Cpu", "Connections", "CpuCredits", "CpuSurplus")}
+                ("Errors", "Throttles", "Copies", "Slow", "P95", "Five", "Route", "Refused", "Memory", "Swap", "Storage", "Cpu", "Connections", "CpuCredits", "CpuSurplus")}
         for w in ("", ',"arn:w-down","arn:w-rest","arn:w-lag"'):
             for b in ("", ',"arn:b-down","arn:b-rest"'):
                 for lv in ("", ',"arn:l-err"'):
@@ -485,8 +485,23 @@ class AlarmsOfGH204Test(unittest.TestCase):
                         rendered = rendered.replace("${" + k + "}", v)
                     doc = json.loads(rendered)
                     alarm_widget = next(wid for wid in doc["widgets"] if wid["type"] == "alarm")
-                    expected_len = 14 + (3 if w else 0) + (2 if b else 0) + (1 if lv else 0)
+                    expected_len = 15 + (3 if w else 0) + (2 if b else 0) + (1 if lv else 0)
                     self.assertEqual(len(alarm_widget["properties"]["alarms"]), expected_len)
+
+    def test_GH340_database_swap_usage_alarm_and_dashboard_metric(self):
+        alarm = alarm_named(self.alerts, "vega-v2-db-high-swap")
+        self.assertEqual(
+            (prop(alarm, "Namespace"), prop(alarm, "MetricName"), prop(alarm, "Statistic"),
+             prop(alarm, "Period"), prop(alarm, "EvaluationPeriods"), prop(alarm, "DatapointsToAlarm"),
+             prop(alarm, "Threshold"), prop(alarm, "ComparisonOperator"), prop(alarm, "TreatMissingData")),
+            ("AWS/RDS", "SwapUsage", "Average", "300", "3", "3", "268435456", "GreaterThanThreshold", "notBreaching"),
+        )
+        self.assertIn("{Name: DBInstanceIdentifier, Value: vega-football-db-postgres}", alarm)
+        self.assertEqual(prop(alarm, "AlarmActions"), "[!Ref Topic]")
+        self.assertEqual(prop(alarm, "OKActions"), "[!Ref Topic]")
+        dash = [b for kind, b in resources(self.alerts).values() if kind == "AWS::CloudWatch::Dashboard"][0]
+        self.assertIn("SwapUsage", dash)
+        self.assertIn("DatabaseHighSwapAlarm.Arn", dash)
 
     def test_GH204_c_the_deploy_watches_the_backfill_as_it_sets_it(self):
         self.assertIn('watch_backfill=true; [ "$BACKFILL" = 0 ] && watch_backfill=false', self.deploy)

@@ -172,6 +172,7 @@ class ConcurrencyTest(unittest.TestCase):
         copies = int(one(r"ReservedConcurrentExecutions: (\d+)\n", read, "live reserved concurrency"))
         self.assertGreaterEqual(copies, 1)
         self.assertLessEqual(copies, 20)
+        self.assertEqual(int(one(r"MemorySize: (\d+)\n", read, "live Read MemorySize")), 1024)
 
     def test_the_reservations_leave_the_account_its_unreserved_minimum(self):
         api_max = int(one(r"\n  ReservedConcurrency:\n    Type: Number\n    Default: \d+\n    MinValue: \d+\n    MaxValue: (\d+)\n",

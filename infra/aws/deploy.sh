@@ -266,7 +266,7 @@ fi
 STATE=off STATE_ETAG= STATE_PHASE=idle STATE_OWNER= STATE_BEFORE_WORKER= STATE_BEFORE_BACKFILL= STATE_BEFORE_IMAGE= STATE_BEFORE_DIGEST=
 STATE_CHANGED=false STATE_UNSAFE=false STATE_TOOK_OVER= STATE_TOOK_OVER_AGE= STATE_HOLDER= STATE_HOLDER_PHASE= STATE_HOLDER_AGE= STATE_ABANDONED=
 STATE_MIGRATE_TOKEN= STATE_MIGRATE_PHASE= STATE_MIGRATE_ARN= STATE_MIGRATE_TASKDEF= STATE_MIGRATE_COMMAND= STATE_MIGRATE_SG= STATE_MIGRATE_ASKED= STATE_MIGRATE_SEEN=
-STATE_DEPLOYED_ALL= STATE_DEPLOYED_API= STATE_DEPLOYED_WORKER= STATE_DEPLOYED_ALERTS= STATE_DEPLOYED_SQL_SHA=
+STATE_DEPLOYED_ALL= STATE_DEPLOYED_API= STATE_DEPLOYED_WORKER= STATE_DEPLOYED_ALERTS= STATE_DEPLOYED_SQL_SHA= STATE_DEPLOYED_LOGINS_SHA=
 TAKEOVER_PROOF= HOLDER_WHY=
 # Another run is known dead (FAILURE_MODES_OPTIMISATIONS.md GH157.3), never for its age and never on a word alone: a
 # GitHub run once GitHub says its attempt completed (a hosted runner's job is over, its machine gone); a workstation's run
@@ -386,25 +386,63 @@ stack_status() {
   fi
 }
 reconcile() {
-  local pair name region round busy=
+  local rec_dir idx=0 pair name region pids=() names=() regions=() busy= failed=0 i rc
+  rec_dir=$(mktemp -d)
+  BG_TMPDIR=$rec_dir
+  BG_PIDS=()
+  # Pass 1: probe every stack in parallel and await any *_IN_PROGRESS operations concurrently.
   for pair in $STACKS; do
     name=${pair%%:*} region=${pair#*:}
-    for round in $(seq 1 "${CLOSE_ROUNDS:-240}"); do
+    idx=$((idx + 1))
+    names+=("$name") regions+=("$region")
+    (
+      trap - EXIT INT TERM HUP
+      local round
+      for round in $(seq 1 "${CLOSE_ROUNDS:-240}"); do
+        stack_status "$name" "$region"
+        case "$STATUS" in
+          REVIEW_IN_PROGRESS) break ;;
+          *_IN_PROGRESS)
+            [ "$round" = 1 ] && echo "deploy: $name is $STATUS (an operation submitted before this run): its end is awaited before any change"
+            sleep "${CLOSE_PAUSE:-15}" ;;
+          *) break ;;
+        esac
+      done
+    ) >"$rec_dir/p1-$idx.out" 2>"$rec_dir/p1-$idx.err" &
+    pids+=("$!")
+    BG_PIDS+=("$!")
+  done
+  for i in "${!pids[@]}"; do
+    rc=0; wait "${pids[$i]}" || rc=$?
+    [ -s "$rec_dir/p1-$((i + 1)).out" ] && cat "$rec_dir/p1-$((i + 1)).out"
+    [ -s "$rec_dir/p1-$((i + 1)).err" ] && cat "$rec_dir/p1-$((i + 1)).err" >&2
+    [ "$rc" = 0 ] || failed=1
+  done
+  BG_PIDS=()
+  if [ "$failed" != 0 ]; then rm -rf "$rec_dir"; BG_TMPDIR=; exit 1; fi
+  # Pass 2: confirm in parallel that no stack remains *_IN_PROGRESS.
+  pids=()
+  for i in "${!names[@]}"; do
+    name=${names[$i]} region=${regions[$i]}
+    (
+      trap - EXIT INT TERM HUP
       stack_status "$name" "$region"
-      case "$STATUS" in
-        REVIEW_IN_PROGRESS) break ;;
-        *_IN_PROGRESS)
-          [ "$round" = 1 ] && echo "deploy: $name is $STATUS (an operation submitted before this run): its end is awaited before any change"
-          sleep "${CLOSE_PAUSE:-15}" ;;
-        *) break ;;
-      esac
-    done
+      printf '%s' "$STATUS" >"$rec_dir/p2-$((i + 1)).status"
+    ) >"$rec_dir/p2-$((i + 1)).out" 2>"$rec_dir/p2-$((i + 1)).err" &
+    pids+=("$!")
+    BG_PIDS+=("$!")
   done
-  for pair in $STACKS; do
-    name=${pair%%:*} region=${pair#*:}
-    stack_status "$name" "$region"
-    case "$STATUS" in REVIEW_IN_PROGRESS) ;; *_IN_PROGRESS) busy="$busy $name ($STATUS)" ;; esac
+  for i in "${!pids[@]}"; do
+    rc=0; wait "${pids[$i]}" || rc=$?
+    [ -s "$rec_dir/p2-$((i + 1)).err" ] && cat "$rec_dir/p2-$((i + 1)).err" >&2
+    if [ "$rc" != 0 ]; then failed=1; continue; fi
+    STATUS=$(cat "$rec_dir/p2-$((i + 1)).status")
+    case "$STATUS" in REVIEW_IN_PROGRESS) ;; *_IN_PROGRESS) busy="$busy ${names[$i]} ($STATUS)" ;; esac
   done
+  BG_PIDS=()
+  rm -rf "$rec_dir"
+  BG_TMPDIR=
+  [ "$failed" = 0 ] || exit 1
   [ -z "$busy" ] || { echo "deploy: still in progress:$busy: nothing is changed" >&2; exit 1; }
   settle_migrate
 }
@@ -531,6 +569,13 @@ settle_migrate() {
 # The worker stack with its deployed template: only the parameters given change (update-stack takes a template's
 # default for a parameter it is not given, so every other one is given with its previous value).
 WORKER_KEYS=
+worker_has_param() {
+  local key
+  for key in $WORKER_KEYS; do
+    [ "$key" = "$1" ] && return 0
+  done
+  return 1
+}
 previous_template() {
   local params=() key given
   for key in $WORKER_KEYS; do
@@ -559,18 +604,60 @@ secrets_revision() {
   done
   SECRETS=$(printf '%s' "$revision" | sha256)
 }
+# What ensure_logins() in migrate.py writes to PostgreSQL, by SSM metadata only (no value): a rotation of ANY
+# DB login password (including /vega/v2/password-read, which SecretsRevision does not cover) or a change in
+# Account/Panna login state changes LOGINS_SHA so Step 4 runs ensure_logins() instead of skipping (GH340 / DEP-2).
+logins_revision() {
+  local acc=$1 pan=$2 name revision
+  shift 2
+  revision="account=$acc"$'\n'"panna=$pan"$'\n'
+  for name in "$@"; do
+    call ssm get-parameter --name "$name" --query '[Parameter.Version,Parameter.LastModifiedDate]' --output text ||
+      { echo "deploy: the version of $name could not be read ($AWS_CODE)" >&2; exit 1; }
+    revision+="$name $AWS_OUT"$'\n'
+  done
+  LOGINS_SHA=$(printf '%s' "$revision" | sha256)
+}
 # The worker's image $IMAGE in the registry (step 3, and a worker-only run's): reused when the registry holds it (no build,
 # no push), built and pushed when it answers ImageNotFoundException; any other answer stops the run with nothing stopped.
+# When DEPLOY_BUILDX_CACHE is set (e.g. type=gha,scope=worker in deploy.yml), uses BuildKit layer caching with safe
+# fallback to `docker build` when unset or when GHA cache runtime credentials are not exposed in the environment.
+use_buildx_cache() {
+  [ -n "${DEPLOY_BUILDX_CACHE:-}" ] || return 1
+  case "$DEPLOY_BUILDX_CACHE" in
+    *type=gha*)
+      [ -n "${ACTIONS_RUNTIME_TOKEN:-}" ] && { [ -n "${ACTIONS_RESULTS_URL:-}" ] || [ -n "${ACTIONS_CACHE_URL:-}" ]; } ;;
+    *) return 0 ;;
+  esac
+}
 push_image() {
   if call ecr describe-images --repository-name vega-v2-worker --image-ids imageTag="$IMAGE" --query 'imageDetails[0].imageDigest' --output text; then
     echo "worker image $IMAGE: in the registry, reused (no build, no push)"
   elif [ "$AWS_CODE" = ImageNotFoundException ]; then
     aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
-    docker build --platform linux/arm64 -f backend/Dockerfile -t "$REGISTRY/vega-v2-worker:$IMAGE" .
+    if use_buildx_cache; then
+      docker buildx build --platform linux/arm64 -f backend/Dockerfile \
+        --cache-from "$DEPLOY_BUILDX_CACHE" --cache-to "$DEPLOY_BUILDX_CACHE,mode=max" \
+        --load -t "$REGISTRY/vega-v2-worker:$IMAGE" .
+    else
+      docker build --platform linux/arm64 -f backend/Dockerfile -t "$REGISTRY/vega-v2-worker:$IMAGE" .
+    fi
     docker push "$REGISTRY/vega-v2-worker:$IMAGE"
     echo "worker image $IMAGE: built and pushed"
   else
     echo "deploy: the image $IMAGE could not be looked up in the repository ($AWS_CODE): nothing is stopped" >&2
+    exit 1
+  fi
+}
+# Deterministic SHA-named release ZIP upload: skips `aws s3 cp` when S3 already holds the exact object.
+upload_release() {
+  local zip=$1 key=$2
+  if call s3api head-object --bucket "$RELEASES" --key "$key"; then
+    echo "release $key: already in s3://$RELEASES, skipped upload"
+  elif [ "$AWS_CODE" = 404 ] || [ "$AWS_CODE" = NotFound ] || [ "$AWS_CODE" = NoSuchKey ]; then
+    aws s3 cp "$zip" "s3://$RELEASES/$key" >/dev/null
+  else
+    echo "deploy: could not check s3://$RELEASES/$key ($AWS_CODE): nothing uploaded" >&2
     exit 1
   fi
 }
@@ -590,12 +677,41 @@ restorable() {
   digest=$AWS_OUT
   [ "$image" = "$STATE_BEFORE_IMAGE" ] && [ "$digest" = "$STATE_BEFORE_DIGEST" ]
 }
+# Track parallel subshells (reconcile, Wave 1, Wave 2) and drain/terminate them BEFORE releasing the Deploy state lock (DEP-6).
+BG_PIDS=()
+BG_TMPDIR=
+kill_tree() {
+  local parent=$1 child
+  if command -v pgrep >/dev/null 2>&1; then
+    for child in $(pgrep -P "$parent" 2>/dev/null || true); do
+      kill_tree "$child"
+    done
+  fi
+  kill -TERM "$parent" 2>/dev/null || true
+}
+stop_bg_jobs() {
+  local pid
+  if [ ${#BG_PIDS[@]} -gt 0 ]; then
+    for pid in "${BG_PIDS[@]}"; do
+      kill_tree "$pid"
+    done
+    for pid in "${BG_PIDS[@]}"; do
+      wait "$pid" 2>/dev/null || true
+    done
+    BG_PIDS=()
+  fi
+  if [ -n "$BG_TMPDIR" ]; then
+    rm -rf "$BG_TMPDIR"
+    BG_TMPDIR=
+  fi
+}
 # On any failure: stopped services whose image and template are confirmed unchanged (restorable) are restored at once to
 # their saved counts, after the state is written again (still this run's); otherwise they stay stopped with those counts
 # and the next Deploy restores them once its own migrations succeed. Never an image started on a base it may not know.
 on_exit() {
   local code=$?
   trap - EXIT
+  stop_bg_jobs
   if [ "$code" != 0 ] && [ "$STATE" = on ]; then
     if [ "$STATE_PHASE" = stopped ] && restorable; then
       if still_ours; then
@@ -623,6 +739,7 @@ inherited() { [ "$STATE_PHASE" = stopped ] || [ -n "$STATE_MIGRATE_TOKEN" ] || [
 on_exit_partial() {
   local code=$?
   trap - EXIT
+  stop_bg_jobs
   if [ "$code" != 0 ] && [ "$STATE" = on ]; then
     if inherited; then release_state || true; else release_state --done || true; fi
   fi
@@ -694,13 +811,16 @@ case "$COMPONENTS" in
   alerts) STACKS="vega-v2-alerts:$AWS_REGION vega-v2-alerts-edge:us-east-1" ;;
 esac
 reconcile
-CUR_IMAGE= CUR_COUNT=0 CUR_BACKFILL=0 CUR_SECRETS= CUR_DIGEST=
+CUR_IMAGE= CUR_COUNT=0 CUR_BACKFILL=0 CUR_SECRETS= CUR_DIGEST= CUR_TASK_IMAGE= CUR_ACCOUNT= CUR_PANNA=
 if [ -n "$WORKER_STACK" ]; then
   call cloudformation describe-stacks --stack-name vega-v2-worker --query 'Stacks[0].Parameters[].ParameterKey' --output text ||
     { echo "deploy: the stack vega-v2-worker could not be read ($AWS_CODE): nothing is changed" >&2; exit 1; }
   WORKER_KEYS=$AWS_OUT
   CUR_IMAGE=$(worker_param ImageTag) CUR_COUNT=$(worker_param DesiredCount) CUR_BACKFILL=$(worker_param BackfillDesiredCount)
   CUR_SECRETS=$(worker_param SecretsRevision) CUR_DIGEST=$(worker_param TemplateDigest)
+  if [ "$COMPONENTS" = all ]; then
+    CUR_TASK_IMAGE=$(worker_param TaskImageTag) CUR_ACCOUNT=$(worker_param Account) CUR_PANNA=$(worker_param Panna)
+  fi
 fi
 # The repository, and the release bucket beside it, as they are before any change (GH157-d, GH157-s): a first install
 # when neither the worker stack nor the repository exists; the bucket missing beside either is not one.
@@ -913,7 +1033,10 @@ fi
 # --- end of the Deploy's state ---
 
 echo "== 1. Database vega-football-db-postgres (about 10 minutes the first time)"
-set_state deployed.all=dirty deployed.sql_sha=dirty
+PRIOR_SQL_SHA=$STATE_DEPLOYED_SQL_SHA
+PRIOR_LOGINS_SHA=$STATE_DEPLOYED_LOGINS_SHA
+PRIOR_DEPLOYED_ALL=$STATE_DEPLOYED_ALL
+set_state deployed.all=dirty deployed.sql_sha=dirty deployed.logins_sha=dirty
 # Account=true once the account is on (its store's security group); unset, the stack keeps its value.
 database=(); [ "$ACCOUNT" = on ] && database=(--parameter-overrides Account=true)
 stack vega-v2-database database.yaml ${database[@]+"${database[@]}"}
@@ -922,6 +1045,14 @@ hold_state
 VEGA_ACCOUNT=$ACCOUNT VEGA_PANNA=$PANNA bash infra/aws/ci/secrets.sh
 ODDS=$(aws ssm get-parameter --name /vega/v2/odds-api-key --query Parameter.Name --output text 2>/dev/null || true)
 TZ=UTC secrets_revision /vega/v2/collect-database-url /vega/v2/calc-database-url /vega/v2/pitchapi-key ${ODDS:+"$ODDS"}
+desired_account=${CUR_ACCOUNT:-false}
+[ ${#account_on[@]} -gt 0 ] && desired_account=true
+desired_panna=${CUR_PANNA:-false}
+[ ${#panna_on[@]} -gt 0 ] && desired_panna=${panna_on[0]#Panna=}
+login_params=(/vega/v2/password-collect /vega/v2/password-calc /vega/v2/password-read)
+[ "$desired_account" = true ] && login_params+=(/vega/v2/password-account)
+[ "$desired_panna" = true ] && login_params+=(/vega/v2/password-panna)
+TZ=UTC logins_revision "$desired_account" "$desired_panna" "${login_params[@]}"
 DIGEST=$(sha256 infra/aws/worker.yaml)
 worker=(ArchiveSourcesBucket="$ARCHIVES" OddsApiKeyParameter="$ODDS" SecretsRevision="$SECRETS" TemplateDigest="$DIGEST" ${account_on[@]+"${account_on[@]}"} ${panna_on[@]+"${panna_on[@]}"})
 
@@ -982,38 +1113,58 @@ migrate_task() {
   echo "migration task${1:+ $1}: exit $MIGRATE_CODE"
 }
 STOP=true
-if [ "$FRESH" = false ] && [ "$STATE_PHASE" != stopped ] && [ -n "$CUR_DIGEST" ] && [ "$CUR_DIGEST" = "$DIGEST" ]; then
-  # The template is the candidate's: the one-off tasks take its image alone (the previous template, every other
-  # parameter's previous value: the services' task definitions do not change), and its migrations run while the worker
-  # and the backfill collect.
-  hold_state
-  previous_template TaskImageTag="$IMAGE" ${account_on[@]+"${account_on[@]}"} ${panna_on[@]+"${panna_on[@]}"}
-  migrate_task --online
-  case "$MIGRATE_CODE" in
-    0) STOP=false; echo "migrations applied while the worker and the backfill run" ;;
-    3) echo "a pending migration is not marked '-- vega:online': the worker and the backfill stop for it" ;;
-    4) echo "deploy: the base holds a migration this image does not know (an older commit than the base): nothing is stopped, nothing applied" >&2; exit 1 ;;
-    *) echo "deploy: the online migrations failed (exit $MIGRATE_CODE): the worker and the backfill were never stopped; a migration marked online keeps their code working" >&2; exit 1 ;;
-  esac
+CAND_SQL_SHA=$(python3 infra/aws/deploy_components.py sql-digest)
+can_online_template=false
+if [[ $CUR_DIGEST =~ ^[a-f0-9]{64}$ ]] && worker_has_param TaskImageTag \
+   && { [ ${#account_on[@]} -eq 0 ] || worker_has_param Account; } \
+   && { [ ${#panna_on[@]} -eq 0 ] || worker_has_param Panna; }; then
+  can_online_template=true
+fi
+if [ "$FRESH" = false ] && [ "$STATE_PHASE" != stopped ] && [ "$STATE_UNSAFE" = false ] && [ "$STATE_CHANGED" = false ] \
+   && [[ $CUR_DIGEST =~ ^[a-f0-9]{64}$ ]] \
+   && [[ $PRIOR_SQL_SHA =~ ^[a-f0-9]{64}$ ]] && [ "$CAND_SQL_SHA" = "$PRIOR_SQL_SHA" ] \
+   && [[ $PRIOR_LOGINS_SHA =~ ^[a-f0-9]{64}$ ]] && [ "$LOGINS_SHA" = "$PRIOR_LOGINS_SHA" ] \
+   && [ -n "$CUR_SECRETS" ] && [ "$SECRETS" = "$CUR_SECRETS" ] \
+   && [ "${CUR_ACCOUNT:-false}" = "$desired_account" ] && [ "${CUR_PANNA:-false}" = "$desired_panna" ] \
+   && [ -n "$CUR_TASK_IMAGE" ] && [ "$CUR_TASK_IMAGE" = "$CUR_IMAGE" ]; then
+  STOP=false
+  echo "migrations and logins skipped (sql_sha, logins_sha and secrets unchanged)"
+elif [ "$FRESH" = false ] && [ "$STATE_PHASE" != stopped ] && [ "$can_online_template" = true ]; then
+  MIGRATE_PLAN=unknown MIGRATE_PLAN_REASON=
+  mp_out=$(python3 infra/aws/deploy_components.py migrate-plan \
+    --git-dir "${VEGA_V2_DEPLOY_GIT_DIR:-}" --deployed-all "$PRIOR_DEPLOYED_ALL" --target "$TAG" \
+    --prior-sql-sha "$PRIOR_SQL_SHA" --vector "${V2_VECTOR:-}") && eval "$mp_out"
+  if [ "$MIGRATE_PLAN" = offline ]; then
+    echo "a pending migration is not marked '-- vega:online' ($MIGRATE_PLAN_REASON): the worker and the backfill stop for it"
+  else
+    # Keep the deployed template, TemplateDigest, and services untouched until online migrations succeed (GH157-g / DEP-8):
+    # only TaskImageTag (and already-present Account/Panna switches) change via --use-previous-template. If migrate --online
+    # exits 0, Step 5 applies candidate worker.yaml once with 0 stops; exit 4 leaves TemplateDigest/ImageTag untouched;
+    # exit 3 preserves accurate CUR_DIGEST for restorable().
+    hold_state
+    previous_template TaskImageTag="$IMAGE" ${account_on[@]+"${account_on[@]}"} ${panna_on[@]+"${panna_on[@]}"}
+    migrate_task --online
+    case "$MIGRATE_CODE" in
+      0) STOP=false; echo "migrations applied while the worker and the backfill run" ;;
+      3) echo "a pending migration is not marked '-- vega:online': the worker and the backfill stop for it" ;;
+      4) echo "deploy: the base holds a migration this image does not know (an older commit than the base): nothing is stopped, nothing applied" >&2; exit 1 ;;
+      *) echo "deploy: the online migrations failed (exit $MIGRATE_CODE): the worker and the backfill were never stopped; a migration marked online keeps their code working" >&2; exit 1 ;;
+    esac
+  fi
 elif [ "$FRESH" = false ] && [ "$STATE_PHASE" = stopped ]; then
   echo "the worker and the backfill were stopped by an earlier Deploy (saved: worker $STATE_BEFORE_WORKER, backfill $STATE_BEFORE_BACKFILL)"
 elif [ "$FRESH" = false ]; then
   echo "the worker stack's template is not the candidate's (or not known): the worker and the backfill stop before its migrations"
 fi
 if [ "$STOP" = true ]; then
-  if [ "$FRESH" = false ]; then
-    if [ "$STATE_PHASE" != stopped ]; then
-      set_state phase=stopped before.worker="${CUR_COUNT:-0}" before.backfill="${CUR_BACKFILL:-0}" before.image="$CUR_IMAGE" before.digest="$CUR_DIGEST" changed=false unsafe=false
-      echo "deploy: the counts saved (worker ${CUR_COUNT:-0}, backfill ${CUR_BACKFILL:-0}) before the worker and the backfill stop"
-    else
-      hold_state
-    fi
-    previous_template DesiredCount=0 BackfillDesiredCount=0
+  if [ "$FRESH" = false ] && [ "$STATE_PHASE" != stopped ]; then
+    # Save counts and mark changed=true before the merged stop + candidate template update (GH157.3).
+    # If CloudFormation fails and rolls back, restorable() confirms ImageTag and TemplateDigest unchanged.
+    set_state phase=stopped before.worker="${CUR_COUNT:-0}" before.backfill="${CUR_BACKFILL:-0}" before.image="$CUR_IMAGE" before.digest="$CUR_DIGEST" changed=true unsafe=false
+    echo "deploy: the counts saved (worker ${CUR_COUNT:-0}, backfill ${CUR_BACKFILL:-0}) before the worker and the backfill stop"
+  else
+    set_state changed=true
   fi
-  # The intent before the submission (GH157.3): changed before the candidate's template and image reach the stack,
-  # unsafe before the full migrate is asked for. Whatever the CLI answers next, the exit restores nothing it cannot
-  # confirm unchanged (restorable).
-  set_state changed=true
   stack vega-v2-worker worker.yaml --capabilities CAPABILITY_IAM \
     --parameter-overrides ImageTag="$IMAGE" TaskImageTag="$IMAGE" DesiredCount=0 BackfillDesiredCount=0 "${worker[@]}"
   set_state unsafe=true
@@ -1026,71 +1177,114 @@ hold_state
 stack vega-v2-worker worker.yaml --capabilities CAPABILITY_IAM \
   --parameter-overrides ImageTag="$IMAGE" TaskImageTag="$IMAGE" DesiredCount="$COUNT" BackfillDesiredCount="$BACKFILL" "${worker[@]}"
 set_state phase=running before= changed=false unsafe=false
-echo "== 6. Live: store, broadcast, full-state read, ingestor schedule (provider '${LIVE_PROVIDER:-}', $([ -n "${LIVE_PROVIDER:-}" ] && echo on || echo off))"
-hold_state
-live_zip=$(python3 infra/aws/package_api.py "${RUNNER_TEMP:-$(mktemp -d)}/live-package" live | tail -1)
-live_key="releases/v2-live/$(basename "$live_zip")"
-aws s3 cp "$live_zip" "s3://$RELEASES/$live_key" >/dev/null
-# GH #198: reuse ApiKeyExpires while >= 300 days remain (AppSync allows 365 at most) and keep the existing
-# ImageTag while LIVE_PROVIDER is empty so an unchanged live stack resolves to an empty changeset.
-now_epoch=$(date +%s)
-live_expires=$(aws cloudformation describe-stacks --stack-name vega-v2-live \
-  --query "Stacks[0].Parameters[?ParameterKey=='ApiKeyExpires'].ParameterValue" --output text 2>/dev/null || true)
-if [[ "$live_expires" =~ ^[0-9]+$ ]] && [ "$live_expires" -ge $(( now_epoch + 300 * 86400 )) ]; then
-  expires=$live_expires
-else
-  expires=$(( ( now_epoch / 3600 ) * 3600 + 360 * 86400 ))
 fi
-live_image=$IMAGE
-if [ -z "${LIVE_PROVIDER:-}" ]; then
-  existing_live_image=$(aws cloudformation describe-stacks --stack-name vega-v2-live \
-    --query "Stacks[0].Parameters[?ParameterKey=='ImageTag'].ParameterValue" --output text 2>/dev/null || true)
-  if [ -n "$existing_live_image" ] && [ "$existing_live_image" != None ]; then
-    live_image=$existing_live_image
+deploy_live_stack() {
+  local live_zip live_key now_epoch live_expires expires live_image existing_live_image
+  echo "== 6. Live: store, broadcast, full-state read, ingestor schedule (provider '${LIVE_PROVIDER:-}', $([ -n "${LIVE_PROVIDER:-}" ] && echo on || echo off))"
+  live_zip=$(python3 infra/aws/package_api.py "${RUNNER_TEMP:-$(mktemp -d)}/live-package" live | tail -1)
+  live_key="releases/v2-live/$(basename "$live_zip")"
+  upload_release "$live_zip" "$live_key"
+  # GH #198: reuse ApiKeyExpires while >= 300 days remain (AppSync allows 365 at most) and keep the existing
+  # ImageTag while LIVE_PROVIDER is empty so an unchanged live stack resolves to an empty changeset.
+  now_epoch=$(date +%s)
+  live_expires=$(aws cloudformation describe-stacks --stack-name vega-v2-live \
+    --query "Stacks[0].Parameters[?ParameterKey=='ApiKeyExpires'].ParameterValue" --output text 2>/dev/null || true)
+  if [[ "$live_expires" =~ ^[0-9]+$ ]] && [ "$live_expires" -ge $(( now_epoch + 300 * 86400 )) ]; then
+    expires=$live_expires
+  else
+    expires=$(( ( now_epoch / 3600 ) * 3600 + 360 * 86400 ))
   fi
-fi
-stack vega-v2-live live.yaml --capabilities CAPABILITY_IAM \
-  --parameter-overrides ImageTag="$live_image" ReleaseKey="$live_key" ApiKeyExpires="$expires" LiveProvider="${LIVE_PROVIDER:-}"
-fi
+  live_image=$IMAGE
+  if [ -z "${LIVE_PROVIDER:-}" ]; then
+    existing_live_image=$(aws cloudformation describe-stacks --stack-name vega-v2-live \
+      --query "Stacks[0].Parameters[?ParameterKey=='ImageTag'].ParameterValue" --output text 2>/dev/null || true)
+    if [ -n "$existing_live_image" ] && [ "$existing_live_image" != None ]; then
+      live_image=$existing_live_image
+    fi
+  fi
+  stack vega-v2-live live.yaml --capabilities CAPABILITY_IAM \
+    --parameter-overrides ImageTag="$live_image" ReleaseKey="$live_key" ApiKeyExpires="$expires" LiveProvider="${LIVE_PROVIDER:-}"
+}
+deploy_api_pkg_and_waf() {
+  local out_dir=$1 zip local_key waf_mode local_acl
+  echo "== 7. Read API package"
+  npm ci --prefix backend/api >/dev/null
+  zip=$(python3 infra/aws/package_api.py "${RUNNER_TEMP:-$(mktemp -d)}/api-package" | tail -1)
+  local_key="releases/v2-api/$(basename "$zip")"
+  upload_release "$zip" "$local_key"
+  # BEGIN VI-35 web ACL
+  # The distribution's per-address limit (waf.yaml). A web ACL of CloudFront scope lives in
+  # us-east-1 only. Its mode is kept unless WAF_MODE names one; the site's server key
+  # (/vega/v2/edge-key) takes the site's own reads out of the counts.
+  echo "== 7b. Web ACL of the distribution (us-east-1, mode ${WAF_MODE:-kept})"
+  waf_mode=(); [ -n "${WAF_MODE:-}" ] && waf_mode=(Mode="$WAF_MODE")
+  stack vega-v2-waf waf.yaml --region us-east-1 --parameter-overrides SiteKey="$edge" ${waf_mode[@]+"${waf_mode[@]}"}
+  local_acl=$(aws cloudformation describe-stacks --region us-east-1 --stack-name vega-v2-waf \
+    --query "Stacks[0].Outputs[?OutputKey=='WebAclArn'].OutputValue" --output text)
+  # END VI-35 web ACL
+  printf '%s' "$local_key" >"$out_dir/api_key"
+  printf '%s' "$local_acl" >"$out_dir/web_acl"
+}
 if [ "$COMPONENTS" = all ] || [ "$COMPONENTS" = api ]; then
-echo "== 7. Read API package"
-hold_state
-npm ci --prefix backend/api >/dev/null
-zip=$(python3 infra/aws/package_api.py "${RUNNER_TEMP:-$(mktemp -d)}/api-package" | tail -1)
-key="releases/v2-api/$(basename "$zip")"
-aws s3 cp "$zip" "s3://$RELEASES/$key" >/dev/null
-# BEGIN VI-35 web ACL
-# The distribution's per-address limit (waf.yaml). A web ACL of CloudFront scope lives in
-# us-east-1 only. Its mode is kept unless WAF_MODE names one; the site's server key
-# (/vega/v2/edge-key) takes the site's own reads out of the counts.
-echo "== 7b. Web ACL of the distribution (us-east-1, mode ${WAF_MODE:-kept})"
-if [ "$COMPONENTS" = api ]; then set_state deployed.api=dirty; else hold_state; fi
-edge=$(aws ssm get-parameter --name /vega/v2/edge-key --with-decryption --query Parameter.Value --output text)
-[ -n "${GITHUB_ACTIONS:-}" ] && echo "::add-mask::$edge"
-waf_mode=(); [ -n "${WAF_MODE:-}" ] && waf_mode=(Mode="$WAF_MODE")
-stack vega-v2-waf waf.yaml --region us-east-1 --parameter-overrides SiteKey="$edge" ${waf_mode[@]+"${waf_mode[@]}"}
-web_acl=$(aws cloudformation describe-stacks --region us-east-1 --stack-name vega-v2-waf \
-  --query "Stacks[0].Outputs[?OutputKey=='WebAclArn'].OutputValue" --output text)
-# END VI-35 web ACL
-echo "== 8. Read API stack and distribution"
-hold_state
-url=$(aws ssm get-parameter --name /vega/v2/read-database-url --with-decryption --query Parameter.Value --output text)
-[ -n "${GITHUB_ACTIONS:-}" ] && echo "::add-mask::$url"
-ops=$(aws ssm get-parameter --name /vega/v2/ops-key --with-decryption --query Parameter.Value --output text)
-[ -n "${GITHUB_ACTIONS:-}" ] && echo "::add-mask::$ops"
-media=$(output vega-v2-api ApiOrigin)
-api() { stack vega-v2-api api.yaml --capabilities CAPABILITY_IAM --parameter-overrides ReleaseKey="$key" ReadDatabaseUrl="$url" OpsKey="$ops" MediaBaseUrl="$1" ReservedConcurrency="$API_COPIES" WebAclArn="$web_acl"; }
-if [ -n "$media" ] && [ "$media" != None ]; then api "$media/"; else
-  api ""
+  if [ "$COMPONENTS" = api ]; then set_state deployed.api=dirty; else hold_state; fi
+  edge=$(aws ssm get-parameter --name /vega/v2/edge-key --with-decryption --query Parameter.Value --output text)
+  [ -n "${GITHUB_ACTIONS:-}" ] && echo "::add-mask::$edge"
+  wave1_dir=$(mktemp -d)
+  BG_TMPDIR=$wave1_dir
+  if [ "$COMPONENTS" = all ]; then
+    # Wave 1: live stack runs in parallel with read API packaging + WAF (independent stacks; hold_state done in parent).
+    BG_PIDS=()
+    (
+      trap - EXIT INT TERM HUP
+      deploy_live_stack
+    ) >"$wave1_dir/live.out" 2>"$wave1_dir/live.err" &
+    pid_live=$!
+    BG_PIDS+=("$pid_live")
+    (
+      trap - EXIT INT TERM HUP
+      deploy_api_pkg_and_waf "$wave1_dir"
+    ) >"$wave1_dir/apiwaf.out" 2>"$wave1_dir/apiwaf.err" &
+    pid_apiwaf=$!
+    BG_PIDS+=("$pid_apiwaf")
+    rc_live=0; wait "$pid_live" || rc_live=$?
+    rc_apiwaf=0; wait "$pid_apiwaf" || rc_apiwaf=$?
+    BG_PIDS=()
+    [ -s "$wave1_dir/live.out" ] && cat "$wave1_dir/live.out"
+    [ -s "$wave1_dir/live.err" ] && cat "$wave1_dir/live.err" >&2
+    [ -s "$wave1_dir/apiwaf.out" ] && cat "$wave1_dir/apiwaf.out"
+    [ -s "$wave1_dir/apiwaf.err" ] && cat "$wave1_dir/apiwaf.err" >&2
+    if [ "$rc_live" != 0 ] || [ "$rc_apiwaf" != 0 ]; then rm -rf "$wave1_dir"; BG_TMPDIR=; exit 1; fi
+  else
+    deploy_api_pkg_and_waf "$wave1_dir"
+  fi
+  key=$(cat "$wave1_dir/api_key")
+  web_acl=$(cat "$wave1_dir/web_acl")
+  rm -rf "$wave1_dir"
+  BG_TMPDIR=
+  echo "== 8. Read API stack and distribution"
+  hold_state
+  url=$(aws ssm get-parameter --name /vega/v2/read-database-url --with-decryption --query Parameter.Value --output text)
+  [ -n "${GITHUB_ACTIONS:-}" ] && echo "::add-mask::$url"
+  ops=$(aws ssm get-parameter --name /vega/v2/ops-key --with-decryption --query Parameter.Value --output text)
+  [ -n "${GITHUB_ACTIONS:-}" ] && echo "::add-mask::$ops"
   media=$(output vega-v2-api ApiOrigin)
-  api "$media/"  # the distribution's domain is known now: serve the media map
+  api() { stack vega-v2-api api.yaml --capabilities CAPABILITY_IAM --parameter-overrides ReleaseKey="$key" ReadDatabaseUrl="$url" OpsKey="$ops" MediaBaseUrl="$1" ReservedConcurrency="$API_COPIES" WebAclArn="$web_acl"; }
+  if [ -n "$media" ] && [ "$media" != None ]; then api "$media/"; else
+    api ""
+    media=$(output vega-v2-api ApiOrigin)
+    api "$media/"  # the distribution's domain is known now: serve the media map
+  fi
+  echo "read API: $media"
 fi
-echo "read API: $media"
-# GH149: the distribution's access logs (standard logging v2), set up in us-east-1 where CloudFront's delivery lives: each
-# record holds the request's family (api.yaml EdgeFamily), its result, times and size, nothing naming a visitor or a path.
-echo "== 8b. Access logs of the distribution (us-east-1, vega-v2-api-access, 14 days)"
-hold_state
-stack vega-v2-edge-logs edge-logs.yaml --region us-east-1 --parameter-overrides DistributionId="$(output vega-v2-api DistributionId)"
+deploy_edge_logs_stack() {
+  # GH149: the distribution's access logs (standard logging v2), set up in us-east-1 where CloudFront's delivery lives: each
+  # record holds the request's family (api.yaml EdgeFamily), its result, times and size, nothing naming a visitor or a path.
+  echo "== 8b. Access logs of the distribution (us-east-1, vega-v2-api-access, 14 days)"
+  stack vega-v2-edge-logs edge-logs.yaml --region us-east-1 --parameter-overrides DistributionId="$(output vega-v2-api DistributionId)"
+}
+if [ "$COMPONENTS" = api ]; then
+  hold_state
+  deploy_edge_logs_stack
 fi
 if [ "$COMPONENTS" = all ] && [ "${IMPORT_ARCHIVES:-false}" = true ] && [ -n "$ARCHIVES" ]; then
   echo "== 9. Historical archives (runs for a while; logs /ecs/vega-v2-worker, prefix archives)"
@@ -1104,7 +1298,6 @@ if [ "$COMPONENTS" = alerts ]; then set_state deployed.alerts=dirty; fi
 # in the repository: SSM /vega/v2/alert-email, set once by the account owner, one address
 # or two separated by a comma (two people run the service). Without it the topics have no
 # subscription and the deploy goes on.
-echo "== 10. Alerts: topic vega-v2-alerts and its alarms (here and in us-east-1)"
 hold_state
 alert_emails=$(aws ssm get-parameter --name /vega/v2/alert-email --with-decryption --query Parameter.Value --output text 2>/dev/null || true)
 [ "$alert_emails" = None ] && alert_emails=
@@ -1123,10 +1316,47 @@ fi
 watch_worker=true; [ "$COUNT" = 0 ] && watch_worker=false
 watch_backfill=true; [ "$BACKFILL" = 0 ] && watch_backfill=false
 watch_live=false; [ -n "${LIVE_PROVIDER:-}" ] && watch_live=true
+dist_id=$(output vega-v2-api DistributionId)
+# Wave 2: deploy independent post-API stacks in parallel (edge-logs + alerts + alerts-edge; hold_state done in parent).
+wave2_dir=$(mktemp -d)
+BG_TMPDIR=$wave2_dir
+BG_PIDS=()
+pid_edge_logs=
+if [ "${COMPONENTS:-}" = all ]; then
+  (
+    trap - EXIT INT TERM HUP
+    deploy_edge_logs_stack
+  ) >"$wave2_dir/edge-logs.out" 2>"$wave2_dir/edge-logs.err" &
+  pid_edge_logs=$!
+  BG_PIDS+=("$pid_edge_logs")
+fi
+(
+  trap - EXIT INT TERM HUP
+  echo "== 10. Alerts: topic vega-v2-alerts and its alarms (here and in us-east-1)"
 stack vega-v2-alerts alerts.yaml --parameter-overrides AlertEmail="$alert_email" AlertEmail2="$alert_email2" WatchWorker="$watch_worker" WatchBackfill="$watch_backfill" WatchLive="$watch_live" \
   ${account_on[@]+"${account_on[@]}"} ${panna_on[@]+"${panna_on[@]}"}
+) >"$wave2_dir/alerts.out" 2>"$wave2_dir/alerts.err" &
+pid_alerts=$!
+BG_PIDS+=("$pid_alerts")
+(
+  trap - EXIT INT TERM HUP
 stack vega-v2-alerts-edge alerts-edge.yaml --region us-east-1 --parameter-overrides AlertEmail="$alert_email" AlertEmail2="$alert_email2" \
-  DistributionId="$(output vega-v2-api DistributionId)" ApiDomain="${media#https://}"
+  DistributionId="$dist_id" ApiDomain="${media#https://}"
+) >"$wave2_dir/alerts-edge.out" 2>"$wave2_dir/alerts-edge.err" &
+pid_alerts_edge=$!
+BG_PIDS+=("$pid_alerts_edge")
+rc_edge_logs=0 rc_alerts=0 rc_alerts_edge=0
+[ -n "$pid_edge_logs" ] && { wait "$pid_edge_logs" || rc_edge_logs=$?; }
+wait "$pid_alerts" || rc_alerts=$?
+wait "$pid_alerts_edge" || rc_alerts_edge=$?
+BG_PIDS=()
+for f in edge-logs alerts alerts-edge; do
+  [ -s "$wave2_dir/$f.out" ] && cat "$wave2_dir/$f.out"
+  [ -s "$wave2_dir/$f.err" ] && cat "$wave2_dir/$f.err" >&2
+done
+rm -rf "$wave2_dir"
+BG_TMPDIR=
+if [ "$rc_edge_logs" != 0 ] || [ "$rc_alerts" != 0 ] || [ "$rc_alerts_edge" != 0 ]; then exit 1; fi
 # --- end of alerts ---
 fi
 if [ "$COMPONENTS" = alerts ]; then
@@ -1146,8 +1376,8 @@ if [ "$COMPONENTS" = all ] && [ "$ACCOUNT" = on ]; then
   store_zip=$(python3 infra/aws/package_api.py "$account_dir" account-store | tail -1)
   front_key="releases/v2-account/$(basename "$front_zip")"
   store_key="releases/v2-account/$(basename "$store_zip")"
-  aws s3 cp "$front_zip" "s3://$RELEASES/$front_key" >/dev/null
-  aws s3 cp "$store_zip" "s3://$RELEASES/$store_key" >/dev/null
+  upload_release "$front_zip" "$front_key"
+  upload_release "$store_zip" "$store_key"
   account_url=$(aws ssm get-parameter --name /vega/v2/account-database-url --with-decryption --query Parameter.Value --output text)
   [ -n "${GITHUB_ACTIONS:-}" ] && echo "::add-mask::$account_url"
   pass_key=$(aws ssm get-parameter --name /vega/v2/pass-key/k1 --with-decryption --query Parameter.Value --output text)
@@ -1192,6 +1422,6 @@ if [ "$COMPONENTS" = api ]; then
   release_state --done deployed.api="$TAG"
 else
   sql_sha=$(python3 infra/aws/deploy_components.py sql-digest)
-  release_state --done deployed.all="$TAG" deployed.api="$TAG" deployed.worker="$TAG" deployed.alerts="$TAG" deployed.sql_sha="$sql_sha"
+  release_state --done deployed.all="$TAG" deployed.api="$TAG" deployed.worker="$TAG" deployed.alerts="$TAG" deployed.sql_sha="$sql_sha" deployed.logins_sha="$LOGINS_SHA"
 fi
 echo "done"

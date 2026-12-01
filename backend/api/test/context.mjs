@@ -15,13 +15,48 @@ const DSN = process.env.VEGA_V2_API_NODE_TEST_DSN;
 export const skip = !DSN && "requires VEGA_V2_API_NODE_TEST_DSN (local vega_v2_api_node_test)";
 export const context = {};
 
+const API_ROOT = fileURLToPath(new URL("..", import.meta.url));
+const FAST_CLONE_SCRIPT = `
+const pg = require("pg");
+(async () => {
+  const adminUrl = new URL(process.argv[1]);
+  adminUrl.pathname = "/postgres";
+  const tpl = "vega_v2_template_apiseed_" + process.argv[2];
+  const client = new pg.Client({ connectionString: adminUrl.toString() });
+  await client.connect();
+  try {
+    const exists = await client.query("SELECT 1 FROM pg_database WHERE datname = $1", [tpl]);
+    if (exists.rowCount !== 1) process.exit(2);
+    await client.query('DROP DATABASE IF EXISTS "vega_v2_api_node_test" WITH (FORCE)');
+    await client.query('CREATE DATABASE "vega_v2_api_node_test" TEMPLATE "' + tpl + '"');
+  } finally {
+    await client.end();
+  }
+})().catch((err) => { console.error(err); process.exit(1); });
+`;
+
+function fastCloneFromTemplateSync(dsn, seedKey) {
+  if (!/^[a-f0-9]{16}$/.test(seedKey || "")) return false;
+  const cloned = spawnSync(process.execPath, ["-e", FAST_CLONE_SCRIPT, dsn, seedKey], {
+    cwd: API_ROOT,
+    encoding: "utf8",
+  });
+  return cloned.status === 0;
+}
+
+// Keep before() synchronous so it completes before any test file's own before(async () => ...)
+// hook starts (node:test runs sibling async before hooks concurrently). Every test file clones
+// its own clean DB from the pre-warmed template (100% isolation; ~0.2 s vs ~1.4 s Python spawn).
 before(() => {
   if (skip) return;
   const target = new URL(DSN);
   if (!["localhost", "127.0.0.1", "[::1]"].includes(target.hostname) || target.pathname !== "/vega_v2_api_node_test")
     throw new Error("dedicated local API test DB required");
-  const seed = spawnSync("python3", [fileURLToPath(new URL("./seed.py", import.meta.url)), DSN], { encoding: "utf8" });
-  assert.equal(seed.status, 0, seed.stderr);
+  const seedKey = process.env.VEGA_API_SEED_KEY || "";
+  if (!fastCloneFromTemplateSync(DSN, seedKey)) {
+    const seed = spawnSync("python3", [fileURLToPath(new URL("./seed.py", import.meta.url)), DSN], { encoding: "utf8" });
+    assert.equal(seed.status, 0, seed.stderr);
+  }
   // The production read role: api schema only.
   context.reader = createReader(DSN, { role: "vega_read" });
   // The home page reads "now": Saturday 6 September 2025, 14:00 in Paris (seed week).

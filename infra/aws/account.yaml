@@ -81,7 +81,7 @@ Resources:
       Runtime: nodejs24.x
       Architectures: [arm64]
       Handler: index.handler
-      MemorySize: 256
+      MemorySize: 1024
       Timeout: 10
       # One connection per copy: 8 copies, and the login's limit is 2 x 8 + 2 = 18 (two generations
       # of copies during a deploy, plus a diagnostic session; DEPLOYMENT.md, migrate.py).
@@ -126,7 +126,7 @@ Resources:
       Runtime: nodejs24.x
       Architectures: [arm64]
       Handler: index.handler
-      MemorySize: 256
+      MemorySize: 1024
       Timeout: 10
       # No connection of its own, but a public URL: the cap of the copies bounds abuse (a Function
       # URL takes no web ACL).

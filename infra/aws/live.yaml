@@ -97,7 +97,7 @@ Resources:
       Runtime: nodejs24.x
       Architectures: [arm64]
       Handler: index.handler
-      MemorySize: 256
+      MemorySize: 1024
       Timeout: 10
       # Always limited, as the read API (api.yaml): without it the function takes what the
       # account leaves (1000 less the API's 32). The distribution keeps each match's state

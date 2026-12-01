@@ -711,6 +711,14 @@ def aws(argv):
                 save(state)
                 log("applied-lost", [name])
                 timeout("cloudformation")
+            if name == "vega-v2-worker" and stack["parameters"].get("DesiredCount") == "0" and before_params.get("DesiredCount") != "0":
+                hang = faults.get("hang_after_stop")
+                if hang:
+                    log("hang", [name], seconds=hang)
+                    raise _Hang(hang)
+                thief = faults.pop("steal_after_stop", None)
+                if thief:
+                    steal(state, thief)
             return
         if op == "update-stack":
             refuse(f"cloudformation:UpdateStack:{name}", "UpdateStack")
@@ -1011,6 +1019,13 @@ def aws(argv):
     if (service, op) == ("s3", "cp"):
         if not os.path.isfile(words[2]):
             fail("FakeError", "PutObject", "no file " + words[2], 1)
+        dest = words[3] if len(words) > 3 else ""
+        if dest.startswith("s3://"):
+            bkt, _, obj_key = dest[5:].partition("/")
+            buckets = state["s3"]["buckets"]
+            if bkt in buckets and obj_key:
+                buckets[bkt][obj_key] = {"size": os.path.getsize(words[2])}
+                save(state)
         return
 
     if service == "s3api":
@@ -1020,6 +1035,12 @@ def aws(argv):
             refuse(f"s3:ListBucket:{bucket}", "HeadBucket")
             if bucket not in buckets:
                 fail("404", "HeadBucket", "Not Found")
+            print("{}")
+            return
+        if op == "head-object":
+            refuse(f"s3:GetObject:{key}", "HeadObject")
+            if bucket not in buckets or key not in buckets[bucket]:
+                fail("404", "HeadObject", "Not Found")
             print("{}")
             return
         if op == "put-object":
@@ -1108,7 +1129,7 @@ def docker(argv):
         (dest / "backend").mkdir(parents=True, exist_ok=True)
         (dest / "backend" / "context.txt").write_text(state.get("context", "a fixed context\n"))
         return
-    if argv[:1] == ["build"]:
+    if argv[:1] == ["build"] or argv[:2] == ["buildx", "build"]:
         if state.get("faults", {}).get("build_fail"):
             print("ERROR: failed to solve: process \"/bin/sh -c pip install\" did not complete successfully: exit code: 1", file=sys.stderr)
             sys.exit(1)

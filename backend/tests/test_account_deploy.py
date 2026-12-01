@@ -14,6 +14,7 @@ Evidence: one JSON file per Deploy run (the state given, the environment, the ex
 state after; the secrets in it are the run's own random ones) in VEGA_ACCOUNT_DEPLOY_EVIDENCE, or by default
 <tmp>/vega-account-deploy/<run>/. Rerun: PYTHONPATH=backend:backend/tests python3 -m unittest -v test_account_deploy
 """
+from collections import Counter
 import hashlib
 import http.server
 import json
@@ -184,7 +185,7 @@ class Run:
             if c["tool"] == "python3" and a[:1] in (["infra/aws/image_identity.py"], ["infra/aws/deploy_state.py"], ["infra/aws/run_lock.py"], ["infra/aws/deploy_components.py"]):
                 continue  # the Deploy's own computations and its local lock: they change nothing (the state's writes are aws s3api calls)
             if c["tool"] == "docker":
-                if a[:1] == ["build"] and "--target" not in a:
+                if (a[:1] == ["build"] or a[:2] == ["buildx", "build"]) and "--target" not in a:
                     out.append(("docker build", a[a.index("-t") + 1].rsplit(":", 1)[0]))
                 elif a[:1] == ["push"]:
                     out.append(("docker push", a[1].rsplit(":", 1)[0]))
@@ -233,31 +234,29 @@ class Run:
 
 
 # What a Deploy does while the account is off, from production as it is (no Deploy state, the worker stack's template not
-# known: FAILURE_MODES_OPTIMISATIONS.md GH157): the image built and pushed before anything stops; the counts saved, then
-# both services stopped by the previous template; the candidate's template and image at 0; the migrations; the services
-# started; then the rest as before (the edge logs since GH149). A second run of the same commit is online
-# (test_deploy_flow.py).
+# known: FAILURE_MODES_OPTIMISATIONS.md GH157, GH340): the image built and pushed before anything stops; counts saved,
+# then merged stop + candidate template/image at 0, migrations, services started; Wave 1 (live || api-pkg + waf),
+# read API, Wave 2 (edge-logs || alerts || alerts-edge), then verification probes.
 WORKER = ("ImageTag", "TaskImageTag", "DesiredCount", "BackfillDesiredCount", "ArchiveSourcesBucket", "OddsApiKeyParameter", "SecretsRevision",
           "TemplateDigest")
-TODAY = [
-    ("deploy", "vega-v2-database"),
-    ("docker build", f"{ACCOUNT}.dkr.ecr.us-east-2.amazonaws.com/vega-v2-worker"),
-    ("docker push", f"{ACCOUNT}.dkr.ecr.us-east-2.amazonaws.com/vega-v2-worker"),
-    ("update-stack", "vega-v2-worker", "DesiredCount", "BackfillDesiredCount"),
-    ("deploy", "vega-v2-worker", *WORKER),
-    ("ecs run-task", "vega-v2-migrate"),
-    ("deploy", "vega-v2-worker", *WORKER),
+LIVE_BRANCH = [
     ("python3", "infra/aws/package_api.py <tmp>/live-package live"),
     ("s3 cp", f"s3://{RELEASES}/releases/v2-live/{hashlib.sha256(b'live').hexdigest()}.zip"),
     ("deploy", "vega-v2-live", "ImageTag", "ReleaseKey", "ApiKeyExpires", "LiveProvider"),
+]
+API_WAF_BRANCH = [
     ("npm", "ci --prefix backend/api"),
     ("python3", "infra/aws/package_api.py <tmp>/api-package"),
     ("s3 cp", f"s3://{RELEASES}/releases/v2-api/{hashlib.sha256(b'api').hexdigest()}.zip"),
     ("deploy", "vega-v2-waf", "SiteKey"),
-    ("deploy", "vega-v2-api", "ReleaseKey", "ReadDatabaseUrl", "OpsKey", "MediaBaseUrl", "ReservedConcurrency", "WebAclArn"),
-    ("deploy", "vega-v2-edge-logs", "DistributionId"),
-    ("deploy", "vega-v2-alerts", "AlertEmail", "AlertEmail2", "WatchWorker", "WatchBackfill", "WatchLive"),
-    ("deploy", "vega-v2-alerts-edge", "AlertEmail", "AlertEmail2", "DistributionId", "ApiDomain"),
+]
+API_DEPLOY = ("deploy", "vega-v2-api", "ReleaseKey", "ReadDatabaseUrl", "OpsKey", "MediaBaseUrl", "ReservedConcurrency", "WebAclArn")
+WAVE2_BRANCHES = [
+    [("deploy", "vega-v2-edge-logs", "DistributionId")],
+    [("deploy", "vega-v2-alerts", "AlertEmail", "AlertEmail2", "WatchWorker", "WatchBackfill", "WatchLive")],
+    [("deploy", "vega-v2-alerts-edge", "AlertEmail", "AlertEmail2", "DistributionId", "ApiDomain")],
+]
+PROBES = [
     # GH202: the deployment as served (the release /api/health names, the services), before step 12.
     ("node", f"infra/aws/verify-deploy.mjs https://d111111abcdef8.cloudfront.net --release {hashlib.sha256(b'api').hexdigest()} "
              "--services vega-v2-worker=1@<task definition>,vega-v2-backfill=0@<task definition>"),
@@ -265,16 +264,53 @@ TODAY = [
     # FAILURE_MODES_OPTIMISATIONS.md, GH220-s: the check of the home's personal read, through the distribution, last.
     ("node", "infra/aws/smoke-favourites.mjs https://d111111abcdef8.cloudfront.net"),
 ]
-
-# A second Deploy of the same commit: online (GH157): the tasks' image by the previous template, the online migrate,
-# one final update that changes nothing of the services; no build, no stop.
+# Structured stages: sequential list of either a single write item or ("wave", [branch1, branch2, ...]).
+TODAY = [
+    ("deploy", "vega-v2-database"),
+    ("docker build", f"{ACCOUNT}.dkr.ecr.us-east-2.amazonaws.com/vega-v2-worker"),
+    ("docker push", f"{ACCOUNT}.dkr.ecr.us-east-2.amazonaws.com/vega-v2-worker"),
+    ("deploy", "vega-v2-worker", *WORKER),
+    ("ecs run-task", "vega-v2-migrate"),
+    ("deploy", "vega-v2-worker", *WORKER),
+    ("wave", [LIVE_BRANCH, API_WAF_BRANCH]),
+    API_DEPLOY,
+    ("wave", WAVE2_BRANCHES),
+    *PROBES,
+]
+# A second Deploy of the same commit (GH340): Step 4 skipped (sql_sha and secrets unchanged), existing release ZIPs
+# skipped via s3api head-object, no build, no stop.
 TODAY_AGAIN = [
     ("deploy", "vega-v2-database"),
-    ("update-stack", "vega-v2-worker", "TaskImageTag"),
-    ("ecs run-task", "vega-v2-migrate", "--online"),
     ("deploy", "vega-v2-worker", *WORKER),
-    *TODAY[TODAY.index(("python3", "infra/aws/package_api.py <tmp>/live-package live")):],
+    ("wave", [
+        [w for w in LIVE_BRANCH if w[0] != "s3 cp"],
+        [w for w in API_WAF_BRANCH if w[0] != "s3 cp"],
+    ]),
+    API_DEPLOY,
+    ("wave", WAVE2_BRANCHES),
+    *PROBES,
 ]
+
+
+def assert_stages(test, writes, stages, msg=None):
+    """Verify `writes` matches sequential `stages`, allowing interleaving across branches inside each ('wave', [...])."""
+    pos = 0
+    for stage in stages:
+        if isinstance(stage, tuple) and stage[0] == "wave":
+            branches = stage[1]
+            expected = [w for b in branches for w in b]
+            chunk = writes[pos:pos + len(expected)]
+            test.assertEqual(Counter(chunk), Counter(expected), msg or f"wave mismatch: {chunk!r} vs {expected!r}")
+            for branch in branches:
+                idx = -1
+                for item in branch:
+                    idx = chunk.index(item, idx + 1)
+            pos += len(expected)
+        else:
+            test.assertLess(pos, len(writes), msg or f"missing write {stage!r}")
+            test.assertEqual(writes[pos], stage, msg)
+            pos += 1
+    test.assertEqual(pos, len(writes), msg or f"unexpected trailing writes: {writes[pos:]!r}")
 
 @unittest.skipUnless(shutil.which("bash") and shutil.which("openssl"), "requires bash and openssl")
 class AccountDeployTest(unittest.TestCase):
@@ -306,7 +342,7 @@ class AccountDeployTest(unittest.TestCase):
 
     def assert_today(self, run, line, today=TODAY):
         self.assertEqual(run.code, 0, run.log)
-        self.assertEqual(run.writes(), today)
+        assert_stages(self, run.writes(), today)
         self.assertTrue(run.out.rstrip().endswith("done"), run.out)
         account_lines = [entry for entry in run.out.splitlines() if entry.startswith("account")]
         self.assertEqual(account_lines, [line])
@@ -471,10 +507,12 @@ class AccountDeployTest(unittest.TestCase):
         # The account is the last stack; the check of the home's personal read (GH220-s) follows it.
         self.assertEqual(order[-4], "vega-v2-account")
         self.assertEqual(order[-1], "node infra/aws/smoke-favourites.mjs https://d111111abcdef8.cloudfront.net")
-        self.assertLess(index("vega-v2-alerts-edge"), index("vega-v2-account"))
+        for wave2_stack in ("vega-v2-edge-logs", "vega-v2-alerts", "vega-v2-alerts-edge"):
+            self.assertLess(index(wave2_stack), index("vega-v2-account"))
         # The packages, built after `npm ci` of backend/account and uploaded under releases/v2-account/.
         front, store = (hashlib.sha256(k.encode()).hexdigest() for k in ("account-front", "account-store"))
-        tail = writes[order.index("vega-v2-alerts-edge") + 1:]
+        wave2_end = max(index(s) for s in ("vega-v2-edge-logs", "vega-v2-alerts", "vega-v2-alerts-edge"))
+        tail = writes[wave2_end + 1:]
         self.assertEqual(tail, [
             ("npm", "ci --prefix backend/account"),
             ("python3", "infra/aws/package_api.py <tmp>/account-package account-front"),
@@ -484,7 +522,7 @@ class AccountDeployTest(unittest.TestCase):
             ("deploy", "vega-v2-account", "FrontReleaseKey", "StoreReleaseKey", "AccountDatabaseUrl", "NeonAuthUrl", "SiteOrigins", "PassKeys",
              "PassKeyCurrent", "NeonApiKey", "NeonProjectId", "NeonBranchId"),
             # GH202 then GH220-s: the deployment as served, then the home's personal read, after the last stack.
-            *TODAY[-3:],
+            *PROBES,
         ])
         given, argv = run.overrides("vega-v2-account")
         self.assertEqual(argv[argv.index("--capabilities") + 1], "CAPABILITY_IAM")
@@ -561,9 +599,9 @@ class AccountDeployTest(unittest.TestCase):
                 state = base_state()
                 state["stacks"]["vega-v2-api"]["outputs"]["ApiOrigin"] = origin
                 run = self.deploy(state, extra={"FAKE_NODE_REAL": NODE})
-                self.assertEqual(run.writes()[:-3], TODAY[:-3], "every stack above the check deployed")
+                assert_stages(self, run.writes()[:-3], TODAY[:-3], "every stack above the check deployed")
                 self.assertTrue(run.writes()[-3][1].startswith(f"infra/aws/verify-deploy.mjs {origin} "), "GH202's checks, before step 12")
-                self.assertEqual(run.writes()[-2], TODAY[-2])
+                self.assertEqual(run.writes()[-2], PROBES[-2])
                 self.assertEqual(run.writes()[-1], ("node", f"infra/aws/smoke-favourites.mjs {origin}"))
                 lines = run.out.splitlines()
                 step = lines.index("== 12. The home's personal read (a club, a player, both)")
@@ -610,7 +648,7 @@ class AccountDeployTest(unittest.TestCase):
 
     def test_GH257_the_origin_check_and_favourites_run_even_if_one_fails(self):
         run = self.deploy(base_state(), extra={"FAKE_NODE_FAIL": "infra/aws/smoke-public-reads.mjs"})
-        self.assertEqual(run.writes(), TODAY)
+        assert_stages(self, run.writes(), TODAY)
         self.assertEqual(run.code, 1, run.log)
         self.assertIn("FAILED the checks of step 11c", run.log)
         self.assertNotIn("done", run.out.splitlines())
@@ -641,6 +679,68 @@ class AccountDeployTest(unittest.TestCase):
         # No Account override: each stack keeps its previous value (true), so nothing is removed.
         for stack in ("vega-v2-database", "vega-v2-worker", "vega-v2-alerts"):
             self.assertEqual(run.state["stacks"][stack]["parameters"].get("Account"), "true", stack)
+
+    def test_GH340_sigterm_during_wave1_stops_subshells_before_releasing_lock(self):
+        """DEP-6 / Codex P2: SIGTERM while waiting for Wave 1 must terminate and drain background subshells
+        BEFORE on_exit releases the Deploy state lock so no orphaned subshell submits CFN updates afterwards."""
+        import time
+        tmp = Path(tempfile.mkdtemp(prefix="vega-wave-sigterm-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        bin_dir = deploy_fakes.install(tmp / "bin")
+        marker = tmp / "wave1_npm_started"
+        orig_npm = bin_dir / "npm"
+        real_bin = tmp / "real_bin"
+        real_bin.mkdir()
+        real_fake_npm = real_bin / "npm"
+        orig_npm.rename(real_fake_npm)
+        orig_npm.write_text(
+            "#!/usr/bin/env bash\n"
+            f'touch "{marker}"\n'
+            "sleep 1.5\n"
+            f'exec "{real_fake_npm}" "$@"\n'
+        )
+        orig_npm.chmod(0o755)
+        state = {**base_state(), "images_dir": str(tmp / "images")}
+        (tmp / "state.json").write_text(json.dumps(state))
+        env = {
+            "PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp),
+            "FAKE_STATE": str(tmp / "state.json"), "FAKE_LOG": str(tmp / "calls.log"),
+            "FAKE_PYTHON_REAL": sys.executable, "VEGA_V2_DEPLOY_EXPORT": "1",
+            "IMAGE_TAG": TAG, "RUNNER_TEMP": str(tmp / "runner"),
+            "CFN_ROLE": f"arn:aws:iam::{ACCOUNT}:role/vega-v2-cloudformation",
+            "WORKER_DESIRED_COUNT": "1",
+        }
+        proc = subprocess.Popen(
+            ["bash", str(ROOT / "infra/aws/deploy.sh")],
+            cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline and not marker.exists():
+                self.assertIsNone(proc.poll(), "deploy.sh exited before reaching Wave 1")
+                time.sleep(0.05)
+            self.assertTrue(marker.exists(), "Wave 1 npm never started")
+            proc.terminate()
+            out, err = proc.communicate(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertNotEqual(proc.returncode, 0)
+        # Wait past the 1.5s npm sleep so any orphaned Wave 1 subshell would proceed to package/WAF deploy.
+        time.sleep(2.0)
+        calls = [json.loads(line) for line in (tmp / "calls.log").read_text().splitlines() if line.strip()]
+        release_idx = max(
+            (i for i, c in enumerate(calls) if c["tool"] == "s3-body" and json.loads(c["body"]).get("owner") is None),
+            default=-1,
+        )
+        self.assertGreaterEqual(release_idx, 0, f"deploy state lock was never released:\n{out}\n{err}")
+        post_release_writes = [
+            c for c in calls[release_idx + 1:]
+            if c["tool"] in ("aws", "python3", "npm")
+            and not (c["tool"] == "aws" and c["argv"][:2] == ["s3api", "put-object"])
+        ]
+        self.assertEqual(post_release_writes, [], f"orphaned Wave 1 subshell ran after lock release: {post_release_writes}")
 
 
 if __name__ == "__main__":

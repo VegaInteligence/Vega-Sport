@@ -75,6 +75,22 @@ class ApiSecurityHeadersTest(unittest.TestCase):
         default = re.search(r"DefaultCacheBehavior:\n((?:          .*\n)+)", distribution).group(1)
         self.assertIn("ResponseHeadersPolicyId: !Ref ViewerHeaders", default)
 
+    def test_media_assets_carry_cors_and_security_headers(self):
+        media = block("MediaHeaders")
+        self.assertIn("Name: vega-v2-media", media)
+        self.assertIn("ContentTypeOptions: {Override: true}", media)
+        self.assertIn("StrictTransportSecurity: {AccessControlMaxAgeSec: 63072000, IncludeSubdomains: true, Preload: false, Override: true}", media)
+        self.assertIn("FrameOptions: {FrameOption: DENY, Override: true}", media)
+        self.assertIn("ReferrerPolicy: {ReferrerPolicy: no-referrer, Override: true}", media)
+        self.assertIn("AccessControlAllowCredentials: false", media)
+        self.assertIn("AccessControlAllowOrigins: {Items: ['*']}", media)
+        self.assertIn("AccessControlAllowMethods: {Items: [GET, HEAD, OPTIONS]}", media)
+        self.assertIn("OriginOverride: true", media)
+        distribution = block("Distribution")
+        data = re.search(r"- PathPattern: data/\*\n((?:            .*\n)+)", distribution).group(1)
+        self.assertIn("ResponseHeadersPolicyId: !Ref MediaHeaders", data)
+        self.assertIn("AllowedMethods: [GET, HEAD, OPTIONS]", data)
+
 
 if __name__ == "__main__":
     unittest.main()
