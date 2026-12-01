@@ -47,7 +47,7 @@ test("whoever holds the answer is told it is unchanged, without working it out",
   assert.equal(again.response.headers.get("etag"), etag);
   // The version alone (the editions stay cached for 60 s per #142).
   assert.equal(queries(again.response), 1);
-  assert.match(again.response.headers.get("cache-control"), /s-maxage=30/);
+  assert.match(again.response.headers.get("cache-control"), /s-maxage=300/);
   // Another selection of the same scope is another answer.
   assert.equal((await get(profiles + "&group=O", { "if-none-match": etag })).response.status, 200);
 });

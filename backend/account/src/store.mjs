@@ -124,45 +124,107 @@ async function exportOf(client, id) {
   };
 }
 
+// Runs AFTER transaction() acquires pg_advisory_xact_lock(hashtextextended($1, 38)) in a preceding statement
+// so PostgreSQL READ COMMITTED takes a fresh post-lock snapshot (preventing concurrent erase() from being missed
+// by a pre-lock CTE snapshot, PERF-ACC-2).
+const SESSION_POST_LOCK_SQL = `WITH erased AS MATERIALIZED (
+  SELECT EXISTS (SELECT 1 FROM account.erasures e WHERE e.account_id = $1) AS is_erased
+),
+ins AS (
+  INSERT INTO account.accounts (account_id)
+  SELECT $1 FROM erased WHERE NOT is_erased
+  ON CONFLICT (account_id) DO NOTHING
+  RETURNING is_onboarded
+),
+upd AS (
+  UPDATE account.accounts a
+  SET last_seen_on = current_date
+  FROM erased e
+  WHERE NOT e.is_erased AND a.account_id = $1 AND a.last_seen_on < current_date
+  RETURNING a.is_onboarded
+),
+cur AS (
+  SELECT a.is_onboarded
+  FROM account.accounts a, erased e
+  WHERE NOT e.is_erased AND a.account_id = $1
+)
+SELECT e.is_erased,
+       EXISTS (SELECT 1 FROM ins) AS created,
+       coalesce((SELECT is_onboarded FROM ins), (SELECT is_onboarded FROM upd), (SELECT is_onboarded FROM cur)) AS is_onboarded,
+       CASE WHEN e.is_erased THEN NULL
+            WHEN EXISTS (SELECT 1 FROM ins) THEN 1::smallint
+            ELSE account.level_of($1)
+       END AS level
+FROM erased e`;
+
+const GET_PREFERENCES_SQL = `SELECT EXISTS (SELECT 1 FROM account.erasures WHERE account_id = $1) AS is_erased,
+       p.document, p.revision, p.updated_at
+FROM (SELECT $1::text AS account_id) q
+LEFT JOIN account.preferences p ON p.account_id = q.account_id`;
+
 /**
  * The store's handler. `pool`: from createPool. `hooks.beforeDocument`: a test's way to fail a
  * write halfway (D6); none in production.
  */
 export function createStore({ pool, hooks = {} }) {
-  /** Runs `work` in one transaction; a write locks the account, an erased account is refused. */
-  async function transaction(id, work, { write, allowErased = false }) {
-    const client = await pool.connect();
-    let failure = null;
-    try {
-      await client.query(write ? "BEGIN" : "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      if (write) await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 38))", [id]);
-      if (!allowErased && (await client.query("SELECT 1 FROM account.erasures WHERE account_id = $1", [id])).rowCount)
-        throw new Refusal("ACCOUNT_ERASED", "this account was erased");
-      const value = await work(client);
-      await client.query("COMMIT");
-      return { ok: true, value };
-    } catch (error) {
-      failure = error;
-      await client.query("ROLLBACK").catch(() => {});
-      if (error instanceof Refusal) return refuse(error.code, error.message, error.details);
-      if (error instanceof ContractError) return refuse(error.code, error.message);
-      // A string jsonb cannot hold, should one pass the document's check (C5).
-      if (error.code === "22P05") return refuse("CONTRACT_INVALID", "the preferences hold text the base cannot store");
-      throw error;
-    } finally {
-      client.release(failure && lost(failure) ? failure : undefined);
+  /** Runs a unit of work on a pooled client, retrying once only while the caller marks retryable (PERF-ACC-1). */
+  async function withRetry(fn, { canRetry = lost } = {}) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const client = await pool.connect();
+      let failure = null;
+      let retryable = true;
+      try {
+        return await fn(client, () => {
+          retryable = false;
+        });
+      } catch (error) {
+        failure = error;
+        if (retryable && attempt === 0 && canRetry(error)) continue;
+        throw error;
+      } finally {
+        client.release(failure && lost(failure) ? failure : undefined);
+      }
     }
   }
 
+  /** Runs `work` in one transaction; a write locks the account, an erased account is refused.
+   * Retries once ONLY if BEGIN itself fails on an idle/dead connection (57P05/ECONNRESET); never
+   * retries once BEGIN succeeds so a lost COMMIT can never turn a write into false 409 STALE. */
+  async function transaction(id, work, { write, allowErased = false }) {
+    return withRetry(async (client, stopRetry) => {
+      try {
+        await client.query(write ? "BEGIN" : "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+        stopRetry();
+        if (write) await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 38))", [id]);
+        if (!allowErased && (await client.query("SELECT 1 FROM account.erasures WHERE account_id = $1", [id])).rowCount)
+          throw new Refusal("ACCOUNT_ERASED", "this account was erased");
+        const value = await work(client);
+        await client.query("COMMIT");
+        return { ok: true, value };
+      } catch (error) {
+        if (!lost(error)) await client.query("ROLLBACK").catch(() => {});
+        if (error instanceof Refusal) return refuse(error.code, error.message, error.details);
+        if (error instanceof ContractError) return refuse(error.code, error.message);
+        // A string jsonb cannot hold, should one pass the document's check (C5).
+        if (error.code === "22P05") return refuse("CONTRACT_INVALID", "the preferences hold text the base cannot store");
+        throw error;
+      }
+    });
+  }
+
   const run = {
+    // Post-lock single-statement upsert + daily last_seen_on update + erasure/level check inside transaction()
+    // (PERF-ACC-2: 8 -> 4 SQL round-trips, BEGIN-only retry, fresh post-lock READ COMMITTED snapshot).
     session: (id) =>
-      transaction(id, async (client) => {
-        const created = (await client.query("INSERT INTO account.accounts (account_id) VALUES ($1) ON CONFLICT DO NOTHING", [id])).rowCount === 1;
-        // One write a day at most: the day of the last sign-in, not its instant.
-        if (!created) await client.query("UPDATE account.accounts SET last_seen_on = current_date WHERE account_id = $1 AND last_seen_on < current_date", [id]);
-        const row = (await client.query("SELECT is_onboarded, account.level_of(account_id) AS level FROM account.accounts WHERE account_id = $1", [id])).rows[0];
-        return { created, level: row.level, isOnboarded: row.is_onboarded };
-      }, { write: true }),
+      transaction(
+        id,
+        async (client) => {
+          const row = (await client.query(SESSION_POST_LOCK_SQL, [id])).rows[0];
+          if (row?.is_erased) throw new Refusal("ACCOUNT_ERASED", "this account was erased");
+          return { created: Boolean(row.created), level: Number(row.level), isOnboarded: Boolean(row.is_onboarded) };
+        },
+        { write: true, allowErased: true },
+      ),
     completeOnboarding: (id) =>
       transaction(id, async (client) => {
         const inserted = await client.query(
@@ -183,11 +245,16 @@ export function createStore({ pool, hooks = {} }) {
           : (await client.query("SELECT is_onboarded, onboarded_at FROM account.accounts WHERE account_id = $1", [id])).rows[0];
         return { isOnboarded: row.is_onboarded, onboardedAt: iso(row.onboarded_at) };
       }, { write: true }),
+    // Single read-only statement (PERF-ACC-2: 4 -> 1 SQL round-trip, no BEGIN/COMMIT overhead).
     getPreferences: (id) =>
-      transaction(id, async (client) => {
-        const held = await readDocument(client, id);
-        return { contract: held?.contract ?? null, revision: held?.revision ?? null };
-      }, { write: false }),
+      withRetry(async (client) => {
+        const row = (await client.query(GET_PREFERENCES_SQL, [id])).rows[0];
+        if (row?.is_erased) return refuse("ACCOUNT_ERASED", "this account was erased");
+        return {
+          ok: true,
+          value: row?.revision != null ? { contract: row.document, revision: Number(row.revision) } : { contract: null, revision: null },
+        };
+      }),
     putPreferences: (id, { preferences, ifMatch }) => {
       const text = checkContract(preferences);
       return transaction(id, async (client) => {

@@ -100,7 +100,7 @@ export function createSystemRoute(read) {
     if (!state) reject(503, "Publication indisponible.");
     const etag = manifestTag(req, state.version);
     if (req.method === "HEAD" || matchesEtag(req.headers.get("if-none-match"), etag))
-      return send(req, null, 200, { etag, ttl: 15 });
+      return send(req, null, 200, { etag, ttl: 60 });
     const [editions, competitions, countries] = await Promise.all([
       read(`SELECT season, league_id, start_date, end_date, match_count, finished_count, collected_count, team_count, retrieved_at
             FROM api.editions ORDER BY season DESC, league_id`),
@@ -148,7 +148,7 @@ export function createSystemRoute(read) {
         scouting: { version: 2, sourceDigest: state.version },
       },
       200,
-      { etag, ttl: 15 },
+      { etag, ttl: 60 },
     );
   };
 }

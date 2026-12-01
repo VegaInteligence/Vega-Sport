@@ -219,11 +219,16 @@ class RolesTest(unittest.TestCase):
             )
             self.assertIn("work_mem=16MB", configs["vega_v2_collect"] or [])
             self.assertIn("work_mem=32MB", configs["vega_v2_calc"] or [])
-            self.assertIn("work_mem=8MB", configs["vega_v2_read"] or [])
+            self.assertIn("work_mem=4MB", configs["vega_v2_read"] or [])
+            for login in ("vega_v2_collect", "vega_v2_calc", "vega_v2_read"):
+                self.assertIn("jit=off", configs[login] or [])
+                self.assertIn("max_parallel_workers_per_gather=0", configs[login] or [])
             target = urlsplit(DSN)
             read_dsn = urlunsplit(target._replace(netloc=f"vega_v2_read:pw-read-1@{target.hostname}:{target.port}"))
             with psycopg.connect(read_dsn, autocommit=True) as read_conn:
-                self.assertEqual(read_conn.execute("SHOW work_mem").fetchone()[0], "8MB")
+                self.assertEqual(read_conn.execute("SHOW work_mem").fetchone()[0], "4MB")
+                self.assertEqual(read_conn.execute("SHOW jit").fetchone()[0], "off")
+                self.assertEqual(read_conn.execute("SHOW max_parallel_workers_per_gather").fetchone()[0], "0")
         finally:
             if not had_calc:
                 self.db.execute("DROP ROLE IF EXISTS vega_v2_calc")

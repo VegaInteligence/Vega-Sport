@@ -114,6 +114,10 @@ CONNECTION = {
     "keepalives_interval": 10,
     "keepalives_count": 3,
     "tcp_user_timeout": 60000,  # ms a sent query may stay unacknowledged
+    # Disable psycopg v3 auto-prepared statements (default threshold=5): long-lived worker sessions
+    # run against 18 season-partitioned tables and otherwise retain cached plans/relcache in backend RAM
+    # indefinitely, driving swap usage on db.t4g.medium (GH #340 / PERF-BDD-1).
+    "prepare_threshold": None,
 }
 
 

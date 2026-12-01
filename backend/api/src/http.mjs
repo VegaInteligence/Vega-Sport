@@ -26,9 +26,19 @@ export function validateParams(params, allowed) {
     reject(400, "Paramètres invalides.");
 }
 
-/** Mutable responses retain browser revalidation; CDN freshness is explicit. */
-export function cacheHeaders(ttl = 60, swr = 30, { immutable = false } = {}) {
-  const browser = immutable ? 31536000 : 0;
+/** Public 200 responses grant a short browser TTL (30 s current >= 60 s, 300 s archived/stable >= 3600 s) while keeping
+ * live/in-play routes (< 60 s) and 404s at max-age=0 so errors and live scores never stick in browser caches (PERF-API-5). */
+function browserMaxAge(ttl, immutable, maxAge) {
+  if (immutable) return 31536000;
+  if (maxAge !== null && maxAge !== undefined) return maxAge;
+  if (ttl >= 3600) return 300;
+  if (ttl >= 60) return 30;
+  return 0;
+}
+
+/** Public responses carry explicit browser and CDN freshness. */
+export function cacheHeaders(ttl = 60, swr = 30, { immutable = false, maxAge = null } = {}) {
+  const browser = browserMaxAge(ttl, immutable, maxAge);
   const shared = immutable ? 31536000 : ttl;
   const stale = !immutable && swr ? `, stale-while-revalidate=${swr}` : "";
   return {
@@ -40,8 +50,9 @@ export function cacheHeaders(ttl = 60, swr = 30, { immutable = false } = {}) {
 
 /** A response CloudFront serves stale while it computes it again, and on an error
  * (doc "Accueil": a slightly old answer rather than an error). */
-export function staleHeaders(ttl, { revalidate, error }) {
-  const value = `public, max-age=0, s-maxage=${ttl}, stale-while-revalidate=${revalidate}, stale-if-error=${error}`;
+export function staleHeaders(ttl, { revalidate, error }, { maxAge = null } = {}) {
+  const browser = browserMaxAge(ttl, false, maxAge);
+  const value = `public, max-age=${browser}, s-maxage=${ttl}, stale-while-revalidate=${revalidate}, stale-if-error=${error}`;
   return { "Cache-Control": value, "CDN-Cache-Control": value, "Vercel-CDN-Cache-Control": value };
 }
 
@@ -80,13 +91,28 @@ export const tooLarge = (req) => send(req, { error: { code: "PAGE_TOO_LARGE", me
 /** `serialized`: the body, already its JSON. A 304 only for a tag the request holds (weak comparison) or '*'. */
 export function send(req, value, status = 200, { etag, ttl = 0, maxBytes = 0, headers = {}, stale = null, personal = false, serialized = null } = {}) {
   const cached = (status === 200 || status === 404) && (ttl > 0 || (status === 200 && personal));
-  const defaultSwr = status === 200 && ttl >= 15 ? Math.min(ttl * 5, 300) : 0;
+  // Raised SWR on non-live versioned routes (600 s current, up to 24 h archived) turns sync CloudFront RefreshHits
+  // into fast background revalidations, while live/in-play (< 60 s) stays short (<= 30 s) (PERF-API-5).
+  const defaultSwr =
+    status === 200 && ttl >= 15
+      ? ttl >= 3600
+        ? Math.min(ttl * 5, 86400)
+        : ttl >= 60
+          ? Math.min(ttl * 5, 600)
+          : Math.min(ttl * 2, 30)
+      : 0;
   const h = {
     "Content-Type": "application/json; charset=utf-8",
     "X-Content-Type-Options": "nosniff",
     "X-Data-Source": "AWS",
     "X-Vega-Schema": "v2",
-    ...(!cached ? noStoreHeaders : personal ? privateHeaders : stale ? staleHeaders(ttl, stale) : cacheHeaders(ttl, defaultSwr)),
+    ...(!cached
+      ? noStoreHeaders
+      : personal
+        ? privateHeaders
+        : stale
+          ? staleHeaders(ttl, stale, { maxAge: status === 200 ? null : 0 })
+          : cacheHeaders(ttl, defaultSwr, { maxAge: status === 200 ? null : 0 })),
     ...headers,
   };
   if (etag && status === 200) {

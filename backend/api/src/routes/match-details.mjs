@@ -26,6 +26,7 @@
 import { createHash } from "node:crypto";
 import { matchesEtag, reject, send, validateParams } from "../http.mjs";
 import { createDataVersions } from "../data-versions.mjs";
+import { finishedMatchTtl } from "./matches.mjs";
 import * as F from "../match-families.mjs";
 
 const ROUTE = /^\/api\/matches\/(m_(?:[A-Za-z0-9]{6}|v\d{7}))(\/(?:lineups\/probable|lineups|events|shots|stats|players|players\/(?:halves|display)|momentum|advanced|advanced\/players|advanced\/network|heatmaps|h2h))?$/;
@@ -209,7 +210,7 @@ async function probable(read, req, id, params) {
 const FIXTURE_SQL = `SELECT f.*,c.* FROM api.fixtures f LEFT JOIN api.match_family_coverage c ON c.season_id=f.season_id AND c.match_id=f.match_id
        WHERE f.match_id=api.internal_id('match',$1)`;
 export const DISPLAY_SPEC = {
-  family: "match-display", data: true, ttl: [60, 15], maxBytes: 2 * 1024 * 1024,
+  family: "match-display", data: true, ttl: [3600, 120, 15], maxBytes: 2 * 1024 * 1024,
   reads: ["api.fixtures", "api.match_family_coverage", "api.internal_id", "api.match_player_stat_rows", "api.match_grades",
     "api.match_lineup_player_rows", "api.player_appearances", "api.match_player_advanced_rows"],
   former: (content) => `W/"match-display-${content}"`,
@@ -217,12 +218,12 @@ export const DISPLAY_SPEC = {
 
 // A player's photo can be corrected independently of the match's revision.
 const LINEUPS_SPEC = {
-  family: "match-lineups", data: true, ttl: [60, 15], maxBytes: 2 * 1024 * 1024,
+  family: "match-lineups", data: true, ttl: [3600, 120, 15], maxBytes: 2 * 1024 * 1024,
   reads: ["api.fixtures", "api.match_family_coverage", "api.internal_id", "api.match_lineup_rows",
     "api.match_lineup_player_rows", "api.player_identities"],
 };
 
-export function createMatchDetailRoute(read, { versioned = createDataVersions(read) } = {}) {
+export function createMatchDetailRoute(read, { versioned = createDataVersions(read), clock = Date.now } = {}) {
   return async (req, path, params) => {
     const m = path.match(ROUTE);
     if (!m) return null;
@@ -238,14 +239,14 @@ export function createMatchDetailRoute(read, { versioned = createDataVersions(re
         const [f] = await guarded(FIXTURE_SQL, [id]);
         if (!f) reject(404, "Match introuvable.");
         if (f[FAMILY[suffix]] !== "ok") missing();
-        return { value: await body(guarded, f, suffix, params), ttl: f.status === "finished" ? 60 : 15 };
+        return { value: await body(guarded, f, suffix, params), ttl: finishedMatchTtl(f.status, f.kickoff_at, f.day, clock()) };
       });
     const [f] = await read(FIXTURE_SQL, [id]);
     if (!f) reject(404, "Match introuvable.");
     if (suffix && f[FAMILY[suffix]] !== "ok") missing();
     const url = new URL(req.url);
     const etag = `W/"match-v1-${createHash("sha256").update(`${url.pathname}|${params.get("frame") ?? ""}|${f.revision}`).digest("hex")}"`;
-    const ttl = f.status === "finished" ? 60 : 15;
+    const ttl = finishedMatchTtl(f.status, f.kickoff_at, f.day, clock());
     if (req.method === "HEAD" || matchesEtag(req.headers.get("if-none-match"), etag)) return send(req, null, 200, { etag, ttl });
     return send(req, { data: await body(read, f, suffix, params) }, 200, { etag, ttl, maxBytes: 2 * 1024 * 1024 });
   };

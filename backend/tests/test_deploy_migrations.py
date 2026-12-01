@@ -103,7 +103,10 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          "194_match_forecast_log.sql",
          # GH #330 / VI-185 (PN-47/PN-48): core.match_redirects, historical PitchAPI match keys in api.internal_id,
          # and merged_into filtering on api.search's core.entity_names branch.
-         "195_zero_duplicate_redirects.sql"]
+         "195_zero_duplicate_redirects.sql",
+         # GH #340 / VI-187 (PERF-BDD/WRK): tx-local GUC cache on archive removal guard, agg autovacuum/fillfactor,
+         # provider_ids joins in hot views & nation_summary, composite ranking/Elo indexes, single-pass player_appearances, worker helpers.
+         "196_perf_bdd_worker_api.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603
@@ -256,7 +259,8 @@ class DeploymentMigrationsTest(unittest.TestCase):
                     "SELECT count(*) FROM api.match_probable_lineups", "SELECT count(*) FROM api.match_probable_lineup_players",
                     "SELECT count(*) FROM api.match_absence_players", "SELECT count(*) FROM api.match_absences",
                     "SELECT count(*) FROM api.matchday_editions('l_v0009601', '2026')",
-                    "SELECT count(*) FROM api.matchday_rounds('l_v0009601', '2026')"):
+                    "SELECT count(*) FROM api.matchday_rounds('l_v0009601', '2026')",
+                    f"SELECT count(*) FROM api.nation_summary(2026::smallint, {NATIONS[0]})"):
             self.assertIsNotNone(self.read.execute(sql).fetchone()[0], sql)
         # GH137R-x: the receipts' read is gone with 184, the versions' read stays.
         self.assertEqual(self.read.execute("""SELECT to_regprocedure('api.read_receipt(text,text,text)') IS NULL,

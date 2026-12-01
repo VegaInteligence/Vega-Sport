@@ -87,9 +87,9 @@ test("GH146-a: public non-immutable cached answers carry stale-while-revalidate 
   });
   const manifest = await handle(new Request("https://api.test/api/dashboard/manifest", { method: "HEAD" }));
   assert.equal(manifest.status, 200);
-  // /api/dashboard/manifest has ttl=15 -> default stale-while-revalidate=75.
-  assert.match(manifest.headers.get("cache-control"), /stale-while-revalidate=75\b/);
-  assert.match(edgeCacheControl(manifest.headers.get("cache-control")), /stale-while-revalidate=75\b/);
+  // /api/dashboard/manifest has ttl=60 -> default stale-while-revalidate=300.
+  assert.match(manifest.headers.get("cache-control"), /stale-while-revalidate=300\b/);
+  assert.match(edgeCacheControl(manifest.headers.get("cache-control")), /stale-while-revalidate=300\b/);
 
   const now = Date.parse("2025-09-20T21:00:00Z");
   const live = createLiveHandler(

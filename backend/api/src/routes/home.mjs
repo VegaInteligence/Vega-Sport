@@ -50,6 +50,7 @@ import {
 } from "../publication.mjs";
 import { fixture, forecastOf } from "./matches.mjs";
 import { appearanceRecord } from "./performance.mjs";
+import { presentHome } from "../home-presentation.mjs";
 
 // The European club cups (a competition's nature, not an editorial choice).
 export const HOME_UEFA = EUROPE_FOCUS.slice(7).map(({ id }) => id);
@@ -515,23 +516,25 @@ export function createHomeReadRoute(read, clock = Date.now) {
     const filters = parseHomeRead(params),
       now = clock(),
       periodKey = Math.floor(now / 300_000);
+    const baseTtl = filters.archive ? 3600 : 120;
     const versioned = versionParam(params);
     const gate = versioned
-      ? versionGate(req, params, await scopeVersion(read, `home-v1:${filters.archive ? 1 : 0}:${periodKey}`, filters.scope, now), {
-          ttl: 60,
+      ? versionGate(req, params, await scopeVersion(read, `home-v2:${filters.archive ? 1 : 0}:${periodKey}`, filters.scope, now), {
+          ttl: baseTtl,
           stale: HOME_STALE,
         })
       : null;
     if (gate?.unchanged) return gate.unchanged;
-    const validated = versioned ? null : await readValidator(req, params, filters.scope, read, { periodKey, ttl: 60, stale: HOME_STALE });
+    const validated = versioned ? null : await readValidator(req, params, filters.scope, read, { periodKey, ttl: baseTtl, stale: HOME_STALE });
     if (validated) return validated;
     const { sql, values } = homeReadQuery(filters, params, now, await resolveEditions(read, filters.scope));
     const [snapshot] = await read(sql, values);
     checkReadGeneration(params, snapshot?.generation);
-    const data = homeReadRecord(snapshot);
-    if (data.period) data.period = { ...data.period, asOf: now };
+    const raw = homeReadRecord(snapshot);
+    if (raw.period) raw.period = { ...raw.period, asOf: now };
+    const data = presentHome(raw);
     const deltaSec = snapshot?.next_change ? Math.floor((Date.parse(snapshot.next_change) - now) / 1000) : 300;
-    const ttl = Math.max(60, Math.min(300, Number.isFinite(deltaSec) ? deltaSec : 300));
+    const ttl = filters.archive ? 3600 : Math.max(120, Math.min(300, Number.isFinite(deltaSec) ? deltaSec : 300));
     // A slightly old home rather than an error: served stale while computed again.
     return readResponse(req, params, snapshot, data, {
       periodKey,
@@ -743,8 +746,10 @@ export function parseHomeLocal(params) {
 }
 
 // The country's competitions of the season, the highest level first (a league before a cup at equal level).
+// Also returns e.season_id so createHomeLocalRoute skips a separate resolveEditions round-trip (PERF-API-3).
 export const LOCAL_COMPETITIONS_SQL = `/*vega:v2:home-local-competitions*/
-SELECT e.league_id id,e.league_name name,e.country,e.kind,e.competition_season_id,e.is_current,l.level
+SELECT e.league_id id,e.league_name name,e.country,e.kind,e.competition_season_id,
+  (SELECT k.season_id FROM api.season_keys k WHERE k.season=$1) season_id,e.is_current,l.level
 FROM api.editions e LEFT JOIN api.league_levels l ON l.competition_id=e.league_id
 WHERE e.season=$1 AND e.country=$2
 ORDER BY l.level DESC NULLS LAST,${normalizedSql("e.league_name")},e.league_id,e.is_current DESC,e.competition_season_id DESC`;
@@ -817,26 +822,31 @@ export function createHomeLocalRoute(read, clock = Date.now) {
     const filters = parseHomeLocal(params),
       now = clock(),
       periodKey = Math.floor(now / 300_000);
-    const { competitions, tableEdition } = localCompetitions(await read(LOCAL_COMPETITIONS_SQL, [filters.season, filters.country]));
+    const localRows = await read(LOCAL_COMPETITIONS_SQL, [filters.season, filters.country]);
+    const { competitions, tableEdition } = localCompetitions(localRows);
     // The scope: the country's competitions (none: an empty scope, still a publication to answer with).
     const scope = { season: filters.season, leagueIds: competitions.map((c) => c.id).sort() };
     const versioned = versionParam(params);
     const gate = versioned
       ? versionGate(req, params, await scopeVersion(read, `home-local-v1:${filters.country}:${periodKey}`, scope, now), {
-          ttl: 60,
+          ttl: 120,
           stale: HOME_STALE,
         })
       : null;
     if (gate?.unchanged) return gate.unchanged;
-    const validated = versioned ? null : await readValidator(req, params, scope, read, { periodKey, ttl: 60, stale: HOME_STALE });
+    const validated = versioned ? null : await readValidator(req, params, scope, read, { periodKey, ttl: 120, stale: HOME_STALE });
     if (validated) return validated;
-    const { sql, values } = homeLocalQuery({ scope }, params, now, await resolveEditions(read, scope), tableEdition);
+    const editions =
+      localRows.length && localRows[0].season_id != null
+        ? { seasonId: Number(localRows[0].season_id), ids: [...new Set(localRows.map((r) => Number(r.competition_season_id)))].sort((a, b) => a - b) }
+        : await resolveEditions(read, scope);
+    const { sql, values } = homeLocalQuery({ scope }, params, now, editions, tableEdition);
     const [snapshot] = await read(sql, values);
     checkReadGeneration(params, snapshot?.generation);
     return readResponse(req, params, snapshot, homeLocalRecord(snapshot, filters.country, competitions), {
       periodKey,
       maxBytes: 512 * 1024,
-      ttl: 60,
+      ttl: 120,
       stale: HOME_STALE,
       ...(gate && { version: gate.version, etag: gate.etag }),
     });

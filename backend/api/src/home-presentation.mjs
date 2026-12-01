@@ -35,14 +35,14 @@ const smallPlayerFields = fields(
 const potwFields = [
   ...smallPlayerFields,
   ...fields(
-    "duelsWon duelsLost xg shots shotsOnTarget chancesCreated passesAccurate passesAttempted touches defensiveActions minutes",
+    "teamId date duelsWon duelsLost xg shots shotsOnTarget chancesCreated passesAccurate passesAttempted touches defensiveActions minutes",
   ),
 ];
 const leaderFields = fields(
-  "playerId lastId name imageUrl team goals assists xg xa apps",
+  "playerId lastId name imageUrl team teamId goals assists xg xa apps",
 );
 const tableFields = fields("leagueId played");
-const tableRowFields = fields("id name imageUrl points form cumulative");
+const tableRowFields = fields("id rank name imageUrl points form cumulative");
 
 const match = (value, featured = false) => {
   if (value == null) return value;
@@ -166,5 +166,22 @@ export function compactHomePresentation(data) {
     return out;
   });
   apply("streakNext", upcoming);
+  return out;
+}
+
+/** The compact home cards (always applied on /api/read/home, PERF-API-4), plus what the choice
+ * of « Prochains matchs » reads (home-upcoming.js on the site): each offered match's editorial
+ * weight, its importance v2 (weight2, VI-48) and cup flag, and every club's rank. Idempotent. */
+export function presentHome(data) {
+  const out = compactHomePresentation(data);
+  if (!out || !data) return out;
+  if (Array.isArray(out.highlights))
+    out.highlights = out.highlights.map((h, i) => ({
+      ...h,
+      weight: data.highlights[i]?.weight,
+      weight2: data.highlights[i]?.weight2,
+      europe: data.highlights[i]?.europe,
+    }));
+  if (Array.isArray(data.ranks)) out.ranks = data.ranks.map(([id, v]) => [id, { rank: v?.rank, form: v?.form }]);
   return out;
 }

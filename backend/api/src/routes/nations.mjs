@@ -140,7 +140,7 @@ const put = (o, k, v) => (v === null || v === undefined ? o : ((o[k] = v), o));
 const NATIONS = ["api.nation_list", "api.season_keys", "api.power_clubs"];
 const nations = (reads) => ({ family: "nations", data: true, ttl: 300, maxBytes: 2 * 1024 * 1024, reads });
 export const NATIONS_SPEC = nations(NATIONS);
-export const NATION_SPEC = nations([...NATIONS, "api.internal_id", "api.nation_matches", "api.nation_elo", "api.nation_players", "api.international_goals"]);
+export const NATION_SPEC = nations(["api.nation_summary", "api.season_keys", "api.power_clubs", "api.internal_id", "api.nation_matches", "api.nation_elo", "api.nation_players", "api.international_goals"]);
 
 function seasonParam(params) {
   validateParams(params, ["season"]);
@@ -182,12 +182,6 @@ export function matchOf(r) {
   return out;
 }
 
-// The nations whose place in the season's world ranking is provisional (§51: fewer than 8 counted matches in four years).
-async function provisionalOf(read, season) {
-  const rows = await read(`SELECT team_key FROM api.power_clubs WHERE season_id=${SEASON_KEY} AND scope='nations' AND provisional`, [season]);
-  return new Set(rows.map((r) => r.team_key));
-}
-
 export function createNationRoute(read, { versioned = createDataVersions(read) } = {}) {
   return async (req, path, params) => {
     if (path === "/api/nations") return versioned(req, params, NATIONS_SPEC, (guarded) => nationAnswer(guarded, path, params));
@@ -200,35 +194,52 @@ async function nationAnswer(read, path, params) {
   {
     if (path === "/api/nations") {
       const season = seasonParam(params);
-      const [listed, flags] = await Promise.all([read(`SELECT * FROM api.nation_list(${SEASON_KEY})`, [season]), provisionalOf(read, season)]);
-      const rows = listed.filter((r) => !placeholderTeam(r.name)).map((r) => ({ ...r, provisional: flags.has(r.team_key) }));
+      // Single batched query joining api.nation_list with provisional flags from api.power_clubs (PERF-API-3).
+      const listed = await read(
+        `WITH sk AS MATERIALIZED (SELECT season_id FROM api.season_keys WHERE season=$1)
+         SELECT n.*, coalesce(p.provisional, false) AS provisional
+         FROM api.nation_list((SELECT season_id FROM sk)) n
+         LEFT JOIN api.power_clubs p
+           ON p.season_id=(SELECT season_id FROM sk) AND p.scope='nations' AND p.team_key=n.team_key`,
+        [season],
+      );
+      const rows = listed.filter((r) => !placeholderTeam(r.name));
       const nations = rows.map(nationOf).sort((a, b) => (a.ranking?.rank ?? Infinity) - (b.ranking?.rank ?? Infinity) || (b.elo ?? -Infinity) - (a.elo ?? -Infinity) || a.name.localeCompare(b.name));
       return { season, ranked: nations.filter((n) => n.ranking).length, nations };
     }
     const nation = path.match(NATION);
     if (!nation) return null;
     const season = seasonParam(params);
-    const [list, [key], flags] = await Promise.all([
-      read(`SELECT * FROM api.nation_list(${SEASON_KEY})`, [season]),
-      read("SELECT api.internal_id('team',$1) AS key", [nation[1]]),
-      provisionalOf(read, season),
-    ]);
-    const found = key?.key == null ? null : list.find((r) => r.team_key === key.key && !placeholderTeam(r.name));
-    const own = found && { ...found, provisional: flags.has(found.team_key) };
+    // Single-nation api.nation_summary + lateral batch eliminates full 200-nation scan and 7 serial queries (PERF-API-3).
+    const [snap] = await read(
+      `WITH sk AS MATERIALIZED (SELECT season_id FROM api.season_keys WHERE season=$1),
+       tk AS MATERIALIZED (SELECT api.internal_id('team',$2) AS key),
+       own AS MATERIALIZED (
+         SELECT * FROM api.nation_summary((SELECT season_id FROM sk), (SELECT key FROM tk))
+       )
+       SELECT
+         (SELECT to_jsonb(o) FROM own o) AS own,
+         coalesce((SELECT jsonb_agg(p.name) FROM api.power_clubs p
+           WHERE p.season_id=(SELECT season_id FROM sk) AND p.scope='nations' AND p.rank IS NOT NULL), '[]'::jsonb) AS ranked_names,
+         coalesce((SELECT jsonb_agg(to_jsonb(m) ORDER BY m.match_date DESC NULLS LAST)
+           FROM own o CROSS JOIN LATERAL api.nation_matches(o.team_key) m), '[]'::jsonb) AS matches,
+         coalesce((SELECT jsonb_agg(to_jsonb(e) - 'ordinality' ORDER BY e.ordinality)
+           FROM own o CROSS JOIN LATERAL api.nation_elo(o.team_key) WITH ORDINALITY e), '[]'::jsonb) AS elo,
+         coalesce((SELECT jsonb_agg(to_jsonb(p) - 'ordinality' ORDER BY p.ordinality)
+           FROM own o CROSS JOIN LATERAL api.nation_players(o.team_key) WITH ORDINALITY p), '[]'::jsonb) AS players,
+         coalesce((SELECT jsonb_agg(to_jsonb(g))
+           FROM own o JOIN api.international_goals g ON g.home_key=o.team_key OR g.away_key=o.team_key), '[]'::jsonb) AS goals`,
+      [season, nation[1]],
+    );
+    const own = snap?.own && !placeholderTeam(snap.own.name) ? snap.own : null;
     if (!own) reject(404, "Ressource introuvable.");
-    const [matchRows, eloRows, playerRows, goalRows] = await Promise.all([
-      read("SELECT * FROM api.nation_matches($1::integer) ORDER BY match_date DESC NULLS LAST", [own.team_key]),
-      read("SELECT * FROM api.nation_elo($1::integer)", [own.team_key]),
-      read("SELECT * FROM api.nation_players($1::integer)", [own.team_key]),
-      // The scorers of its International Results matches (§57), by the match's public id.
-      read("SELECT * FROM api.international_goals WHERE home_key = $1::integer OR away_key = $1::integer", [own.team_key]),
-    ]);
+    const matchRows = snap.matches || [], eloRows = snap.elo || [], playerRows = snap.players || [], goalRows = snap.goals || [];
     const scorers = scorersBy(goalRows, (r) => r.match_id);
     const matches = matchRows.map((r) => withScorers(matchOf(r), scorers.get(r.match_id)));
     const data = {
       ...nationOf(own),
       season,
-      ranked: list.filter((r) => r.rank != null && !placeholderTeam(r.name)).length,
+      ranked: (snap.ranked_names || []).filter((name) => !placeholderTeam(name)).length,
       record: seasonRecord(matches, own.team_id, season),
       elo: eloRows.map((r) => ({ date: r.match_date ? String(r.match_date).slice(0, 10) : null, elo: num(r.elo), result: num(r.result) })),
       matches,

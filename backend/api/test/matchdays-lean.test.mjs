@@ -170,7 +170,7 @@ test("GH137M-b HEAD and the validator", { skip }, async () => {
   const want = await legacy("l_3FJFUl", "2025/2026");
   const head = await served("l_3FJFUl", "2025/2026", {}, "HEAD");
   assert.deepEqual([head.status, head.etag, head.body], [200, want.etag, null]);
-  assert.match(head.cache, /^public, max-age=0, s-maxage=60/);
+  assert.match(head.cache, /^public, max-age=30, s-maxage=60/);
   assert.equal((await served("l_3FJFUl", "2025/2026", { "if-none-match": want.etag })).status, 304);
   assert.equal((await served("l_3FJFUl", "2025/2026", { "if-none-match": "*" })).status, 304);
   assert.equal((await served("l_3FJFUl", "2025/2026", { "if-none-match": want.etag }, "HEAD")).status, 304);

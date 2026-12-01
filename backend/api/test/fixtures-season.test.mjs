@@ -71,7 +71,7 @@ test("GH129-a the season in one read: the rows of the pages, in their order, and
   assert.equal(body.meta.generation, paged.generation);
   assert.equal(body.meta.count, 126);
   assert.equal(statements, 1);
-  assert.match(response.headers.get("cache-control"), /s-maxage=30/);
+  assert.match(response.headers.get("cache-control"), /s-maxage=120/);
   // An unknown league: an empty season, as /api/fixtures answers it.
   const unknown = await get("/api/fixtures/season?league=l_zzzzzz&season=2025%2F2026");
   assert.equal(unknown.response.status, 200);
@@ -143,7 +143,7 @@ test("GH129-l HEAD and conditional GETs of a season over the limit answer the GE
     const head = await ask(within, { method: "HEAD" });
     assert.equal(head.status, 200, `HEAD${pin}`);
     assert.equal(head.headers.get("etag"), own, `HEAD${pin}: the GET's validator`);
-    assert.match(head.headers.get("cache-control"), /s-maxage=30/);
+    assert.match(head.headers.get("cache-control"), /s-maxage=120/);
     assert.equal((await ask(within, { headers: { "If-None-Match": own } })).status, 304, `If-None-Match${pin}`);
     assert.equal((await ask(within, { headers: { "If-None-Match": "*" } })).status, 304, `If-None-Match: *${pin}`);
   }

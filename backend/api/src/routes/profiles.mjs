@@ -339,63 +339,79 @@ async function replacements(read, id, params) {
   const limit = boundedInt(params.get("limit"), 1, REPLACEMENT_LIMIT) ?? REPLACEMENT_DEFAULT;
   const maxAge = boundedInt(params.get("maxAge"), 15, 45);
   const maxValue = boundedInt(params.get("maxValue"), 1, 1e12);
-  const ME = `SELECT * FROM api.player_embedding_vectors
-              WHERE season_id=(SELECT k.season_id FROM api.season_keys k WHERE k.season=$2) AND player_key=api.internal_id('player',$1)`;
-  const [reference] = await read(
-    `WITH me AS (${ME}) SELECT ${PERSON}, me.season_id AS season_key, me.player_key, t.team_key AS fit_team
-     FROM me ${PERSON_JOINS("me")} LEFT JOIN LATERAL (${keyed("api.player_team_fit", "me")}) t ON true`,
-    [id, season],
-  );
-  if (!reference) reject(404, "Donnée indisponible.");
-  const seasonKey = reference.season_key;
-  // The gate: the closest in profile, filtered, less the replaced player's team-mates.
-  // Unfiltered requests read no replacement facts at all; filtered ones join only the requested
-  // set-based view(s) (api.player_replacement_ages / api.player_replacement_values, 190) after
-  // halving the candidate set by distance < median (GH305-d, GH305-e).
-  const gateParams = [seasonKey, reference.player_key, reference.fit_team ?? null];
+  // Batched snapshot: Query 1 computes the gate (unfiltered never touches replacement facts/ages/values, GH305-d/e)
+  // plus player_team_fit + team_identities (zero api.public_id) + styles; Query 2 loads PERSON_JOINS for reference
+  // and the top `limit` candidates together (PERF-API-3: 7 -> 3 total statements).
+  const queryParams = [id, season];
   const factJoins = [];
   if (maxAge !== null) {
-    gateParams.push(maxAge);
-    factJoins.push(`JOIN api.player_replacement_ages a ON a.season_id=$1::smallint AND a.player_key=c.player_key AND a.age <= $${gateParams.length}::int`);
+    queryParams.push(maxAge);
+    factJoins.push(`JOIN api.player_replacement_ages a ON a.season_id=c.season_id AND a.player_key=c.player_key AND a.age <= $${queryParams.length}::int`);
   }
   if (maxValue !== null) {
-    gateParams.push(maxValue);
-    factJoins.push(`JOIN api.player_replacement_values v ON v.season_id=$1::smallint AND v.player_key=c.player_key AND v.value_eur <= $${gateParams.length}::float8`);
+    queryParams.push(maxValue);
+    factJoins.push(`JOIN api.player_replacement_values v ON v.season_id=c.season_id AND v.player_key=c.player_key AND v.value_eur <= $${queryParams.length}::float8`);
   }
-  const gate = await read(
-    `WITH me AS (SELECT * FROM api.player_embedding_vectors WHERE season_id=$1::smallint AND player_key=$2::int),
-          d AS (SELECT o.season_id, o.player_key, sqrt(${SQUARES}) AS distance FROM api.player_embedding_vectors o
-                JOIN me ON o.season_id=me.season_id AND o.women=me.women AND o.player_key<>me.player_key),
-          m AS (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY distance) AS median, count(*)::int AS players FROM d),
-          c AS MATERIALIZED (
-            SELECT d.season_id, d.player_key, d.distance FROM d CROSS JOIN m
-            WHERE d.distance < m.median
-              AND ($3::int IS NULL OR NOT EXISTS (SELECT 1 FROM api.player_team_fit t
-                                                   WHERE t.season_id=$1::smallint AND t.player_key=d.player_key AND t.team_key=$3::int))),
-          f AS MATERIALIZED (
-            SELECT c.season_id, c.player_key, c.distance FROM c
-            ${factJoins.join("\n            ")}),
-          n AS (SELECT * FROM f ORDER BY distance, player_key LIMIT ${FIT_GATE})
-     SELECT n.player_key, n.distance, m.median, m.players, (SELECT count(*)::int FROM f) AS matched
-     FROM m LEFT JOIN n ON true ORDER BY n.distance, n.player_key`,
-    gateParams,
+  const [snap] = await read(
+    `WITH me AS MATERIALIZED (
+       SELECT * FROM api.player_embedding_vectors
+       WHERE season_id=(SELECT k.season_id FROM api.season_keys k WHERE k.season=$2) AND player_key=api.internal_id('player',$1)
+     ),
+     ref_fit AS MATERIALIZED (
+       SELECT me.season_id AS season_key, me.player_key, t.team_key AS fit_team
+       FROM me LEFT JOIN LATERAL (${keyed("api.player_team_fit", "me")}) t ON true
+     ),
+     d AS (
+       SELECT o.season_id, o.player_key, sqrt(${SQUARES}) AS distance FROM api.player_embedding_vectors o
+       JOIN me ON o.season_id=me.season_id AND o.women=me.women AND o.player_key<>me.player_key
+     ),
+     m AS MATERIALIZED (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY distance) AS median, count(*)::int AS players FROM d),
+     c AS MATERIALIZED (
+       SELECT d.season_id, d.player_key, d.distance FROM d CROSS JOIN m
+       WHERE d.distance < m.median
+         AND ((SELECT fit_team FROM ref_fit) IS NULL OR NOT EXISTS (
+           SELECT 1 FROM api.player_team_fit t
+           WHERE t.season_id=d.season_id AND t.player_key=d.player_key AND t.team_key=(SELECT fit_team FROM ref_fit)))
+     ),
+     f AS MATERIALIZED (
+       SELECT c.season_id, c.player_key, c.distance FROM c
+       ${factJoins.join("\n       ")}
+     ),
+     n AS MATERIALIZED (SELECT * FROM f ORDER BY distance, player_key LIMIT ${FIT_GATE}),
+     keys AS (SELECT player_key FROM me UNION ALL SELECT player_key FROM n),
+     fits_raw AS MATERIALIZED (
+       SELECT ft.*, ti.team_id, ti.name AS team_name
+       FROM api.player_team_fit ft
+       LEFT JOIN api.team_identities ti ON ti.team_key=ft.team_key
+       WHERE ft.season_id=(SELECT season_id FROM me)
+         AND ft.player_key=ANY(ARRAY(SELECT player_key FROM keys))
+     ),
+     styles_raw AS (
+       SELECT team_key, competition_season_id, metric_key, percentile, covered_matches, league_level
+       FROM api.team_style_centiles
+       WHERE season_id=(SELECT season_id FROM me)
+         AND team_key=ANY(ARRAY(SELECT DISTINCT team_key FROM fits_raw WHERE team_key IS NOT NULL))
+         AND NOT women
+     )
+     SELECT
+       (SELECT season_key FROM ref_fit) AS season_key,
+       (SELECT player_key FROM ref_fit) AS player_key,
+       (SELECT median FROM m) AS median,
+       (SELECT players FROM m) AS compared,
+       (SELECT count(*)::int FROM f) AS matched,
+       coalesce((SELECT jsonb_agg(jsonb_build_object('player_key', n.player_key, 'distance', n.distance) ORDER BY n.distance, n.player_key) FROM n), '[]'::jsonb) AS candidates,
+       coalesce((SELECT jsonb_agg(to_jsonb(fr)) FROM fits_raw fr), '[]'::jsonb) AS fits,
+       coalesce((SELECT jsonb_agg(to_jsonb(sr)) FROM styles_raw sr), '[]'::jsonb) AS styles`,
+    queryParams,
   );
-  const [first] = gate;
-  const candidates = gate.filter((r) => r.distance !== null);
-  const keys = [reference.player_key, ...candidates.map((r) => r.player_key)];
-  const fits = new Map((await read(
-    `SELECT f.*, api.public_id('team', f.team_key) AS team_id FROM api.player_team_fit f WHERE f.season_id=$1 AND f.player_key=ANY($2::int[])`,
-    [seasonKey, keys],
-  )).map((r) => [r.player_key, r]));
-  const teams = [...new Set([...fits.values()].map((r) => r.team_key))];
-  const styles = teams.length
-    ? clubStyles(await read(
-        `SELECT team_key, competition_season_id, metric_key, percentile, covered_matches, league_level
-         FROM api.team_style_centiles WHERE season_id=$1 AND team_key=ANY($2::int[]) AND NOT women`,
-        [seasonKey, teams],
-      ))
-    : new Map();
-  const refFit = fits.get(reference.player_key);
+  if (snap?.player_key == null) reject(404, "Donnée indisponible.");
+  const seasonKey = snap.season_key;
+  const refKey = snap.player_key;
+  const median = snap.median;
+  const candidates = (snap.candidates || []).map((r) => ({ ...r, median }));
+  const fits = new Map((snap.fits || []).map((r) => [r.player_key, r]));
+  const styles = (snap.styles || []).length ? clubStyles(snap.styles) : new Map();
+  const refFit = fits.get(refKey);
   const refStyle = refFit ? styles.get(refFit.team_key) : undefined;
   const ranked = candidates
     .map((r) => {
@@ -404,19 +420,18 @@ async function replacements(read, id, params) {
     })
     .sort((a, b) => b.exact - a.exact || a.r.distance - b.r.distance || a.r.player_key - b.r.player_key)
     .slice(0, limit);
-  const people = new Map((ranked.length ? await read(
+  const people = new Map((await read(
     `SELECT ${PERSON}, n.player_key FROM (SELECT $1::smallint AS season_id, k AS player_key FROM unnest($2::int[]) k) n ${PERSON_JOINS("n")}`,
-    [seasonKey, ranked.map((c) => c.r.player_key)],
-  ) : []).map((r) => [r.player_key, r]));
-  const teamNames = new Map((teams.length ? await read(
-    `SELECT team_key, name FROM api.team_identities WHERE team_key=ANY($1::int[])`, [teams],
-  ) : []).map((r) => [r.team_key, r.name]));
+    [seasonKey, [refKey, ...ranked.map((c) => c.r.player_key)]],
+  )).map((r) => [r.player_key, r]));
+  const reference = people.get(refKey);
+  if (!reference) reject(404, "Donnée indisponible.");
   const withContext = (row, fit) => {
-    const context = teamContext(fit, fit && styles.get(fit.team_key), fit && teamNames.get(fit.team_key));
+    const context = teamContext(fit, fit && styles.get(fit.team_key), fit?.team_name);
     return context ? { ...row, context } : row;
   };
   return {
-    id, season, compared: first?.players ?? 0, matched: first?.matched ?? 0,
+    id, season, compared: snap.compared ?? 0, matched: snap.matched ?? 0,
     reference: withContext(person(reference), refFit),
     similar: ranked.filter((c) => people.has(c.r.player_key)).map((c) =>
       withContext(put({ ...person(people.get(c.r.player_key)), similarity: c.similarity, fit: c.fit }, "levelGap", c.levelGap), c.row)),
@@ -448,7 +463,7 @@ export function profileSpec(path, params) {
   if (CLUB_SIMILAR.test(path)) return profile(["api.team_style_centiles", "api.team_profiles", "api.team_season", PUBLIC, SEASON, ID]);
   if (SIMILAR.test(path) && REPLACEMENT_PARAMS.some((key) => params.has(key)))
     return profile([...PEOPLE, "api.player_replacement_facts", "api.player_replacement_ages", "api.player_replacement_values",
-      "api.player_profile_axes", "api.player_team_fit", "api.team_style_centiles", "api.team_identities", PUBLIC]);
+      "api.player_profile_axes", "api.player_team_fit", "api.team_style_centiles", "api.team_identities"]);
   if (SIMILAR.test(path)) return profile(PEOPLE);
   if (path === "/api/player-market-values") return profile(["api.player_market_values", ID]);
   if (path === "/api/players/facts-coverage") return profile(["api.player_fact_coverage"]);

@@ -81,22 +81,28 @@ def _copy_upsert(
     update_cols = [c for c in cols if c not in conflict_cols]
     if update_cols:
         exprs = []
+        target_refs = []
+        value_refs = []
         for c in update_cols:
+            t_col = sql.SQL("core.{t}.{c}").format(t=sql.Identifier(target_table), c=sql.Identifier(c))
             if c in preserve:
-                exprs.append(
-                    sql.SQL("{c} = coalesce(core.{t}.{c}, EXCLUDED.{c})").format(
-                        c=sql.Identifier(c), t=sql.Identifier(target_table)
-                    )
+                v_expr = sql.SQL("coalesce(core.{t}.{c}, EXCLUDED.{c})").format(
+                    c=sql.Identifier(c), t=sql.Identifier(target_table)
                 )
             elif coalesce_update:
-                exprs.append(
-                    sql.SQL("{c} = coalesce(EXCLUDED.{c}, core.{t}.{c})").format(
-                        c=sql.Identifier(c), t=sql.Identifier(target_table)
-                    )
+                v_expr = sql.SQL("coalesce(EXCLUDED.{c}, core.{t}.{c})").format(
+                    c=sql.Identifier(c), t=sql.Identifier(target_table)
                 )
             else:
-                exprs.append(sql.SQL("{c} = EXCLUDED.{c}").format(c=sql.Identifier(c)))
-        action = sql.SQL("DO UPDATE SET {}").format(sql.SQL(", ").join(exprs))
+                v_expr = sql.SQL("EXCLUDED.{c}").format(c=sql.Identifier(c))
+            exprs.append(sql.SQL("{c} = {v}").format(c=sql.Identifier(c), v=v_expr))
+            target_refs.append(t_col)
+            value_refs.append(v_expr)
+        action = sql.SQL("DO UPDATE SET {sets} WHERE ({lhs}) IS DISTINCT FROM ({rhs})").format(
+            sets=sql.SQL(", ").join(exprs),
+            lhs=sql.SQL(", ").join(target_refs),
+            rhs=sql.SQL(", ").join(value_refs),
+        )
     else:
         action = sql.SQL("DO NOTHING")
     # Deduplicate within stage by conflict_cols (keep last) so Postgres ON CONFLICT never hits duplicate-in-command
