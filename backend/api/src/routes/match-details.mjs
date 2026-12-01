@@ -58,31 +58,70 @@ const APPEARANCE_STATS = {
 };
 const displayColumns = Object.entries(APPEARANCE_STATS).map(([key, column]) => `a.${column} AS ${key}`).join(",");
 const byPlayer = (rows) => new Map(rows.map((row) => [row.player_id, row]));
+const tsDate = (v) => (v == null ? null : v instanceof Date ? v : new Date(v));
 
-async function displayPlayerRows(read, f, rows) {
-  if (f.status !== "finished") return rows;
-  const at = [f.season_id, f.match_id];
-  const [appearances, carries] = await Promise.all([
-    read(`SELECT a.player_id,${displayColumns} FROM api.player_appearances a
-          WHERE a.season_id=$1 AND a.match_id=$2 AND a.minutes>0`, at),
-    f.advanced_players === "ok"
-      ? read(`SELECT player_id,take_ons,take_ons_won FROM api.match_player_advanced_rows ${where}`, at)
-      : [],
-  ]);
+const LINEUPS_BODY_SQL = `SELECT
+  coalesce((SELECT json_agg(row_to_json(t) ORDER BY t.side DESC) FROM api.match_lineup_rows t WHERE t.season_id=$1 AND t.match_id=$2), '[]'::json) AS teams,
+  coalesce((SELECT json_agg(row_to_json(p)) FROM (
+    SELECT l.*, pp.image_url FROM api.match_lineup_player_rows l
+    LEFT JOIN api.player_identities pp ON pp.player_key = api.internal_id('player', l.player_id)
+    WHERE l.season_id=$1 AND l.match_id=$2
+  ) p), '[]'::json) AS players`;
+
+const STATS_BODY_SQL = `SELECT
+  coalesce((SELECT json_agg(row_to_json(s)) FROM api.match_team_stat_rows s WHERE s.season_id=$1 AND s.match_id=$2), '[]'::json) AS stats,
+  coalesce((SELECT json_agg(row_to_json(p)) FROM api.match_team_pressing_rows p WHERE p.season_id=$1 AND p.match_id=$2), '[]'::json) AS pressing`;
+
+const PLAYERS_BODY_SQL = `SELECT
+  coalesce((SELECT json_agg(row_to_json(r)) FROM (
+    SELECT r.*, CASE WHEN g.minutes>=20 OR abs(g.match_index)>=1 THEN g.grade END AS grade
+    FROM api.match_player_stat_rows r LEFT JOIN api.match_grades g
+      ON g.edition_season=r.season_id AND g.match_key=r.match_id AND g.player_id=r.player_public_id
+    WHERE r.season_id=$1 AND r.match_id=$2
+  ) r), '[]'::json) AS rows,
+  coalesce((SELECT json_agg(json_build_object('player_id', l.player_id, 'is_starter', l.is_starter, 'lineup_order', l.lineup_order))
+    FROM api.match_lineup_player_rows l WHERE l.season_id=$1 AND l.match_id=$2), '[]'::json) AS lineup`;
+
+const PLAYERS_DISPLAY_FINISHED_SQL = `SELECT
+  coalesce((SELECT json_agg(row_to_json(r)) FROM (
+    SELECT r.*, CASE WHEN g.minutes>=20 OR abs(g.match_index)>=1 THEN g.grade END AS grade
+    FROM api.match_player_stat_rows r LEFT JOIN api.match_grades g
+      ON g.edition_season=r.season_id AND g.match_key=r.match_id AND g.player_id=r.player_public_id
+    WHERE r.season_id=$1 AND r.match_id=$2
+  ) r), '[]'::json) AS rows,
+  coalesce((SELECT json_agg(json_build_object('player_id', l.player_id, 'is_starter', l.is_starter, 'lineup_order', l.lineup_order))
+    FROM api.match_lineup_player_rows l WHERE l.season_id=$1 AND l.match_id=$2), '[]'::json) AS lineup,
+  coalesce((SELECT json_agg(row_to_json(a)) FROM (
+    SELECT a.player_id,${displayColumns} FROM api.player_appearances a
+    WHERE a.season_id=$1 AND a.match_id=$2 AND a.minutes>0
+  ) a), '[]'::json) AS appearances,
+  coalesce((SELECT json_agg(json_build_object('player_id', c.player_id, 'take_ons', c.take_ons, 'take_ons_won', c.take_ons_won))
+    FROM api.match_player_advanced_rows c WHERE $3::boolean AND c.season_id=$1 AND c.match_id=$2), '[]'::json) AS carries`;
+
+const HALVES_BODY_SQL = `SELECT
+  coalesce((SELECT json_agg(row_to_json(r)) FROM api.match_player_half_rows r WHERE r.season_id=$1 AND r.match_id=$2), '[]'::json) AS rows,
+  coalesce((SELECT json_agg(json_build_object('player_id', l.player_id, 'is_starter', l.is_starter, 'lineup_order', l.lineup_order))
+    FROM api.match_lineup_player_rows l WHERE l.season_id=$1 AND l.match_id=$2), '[]'::json) AS lineup`;
+
+const H2H_BODY_SQL = `SELECT h.*,
+  coalesce((SELECT json_agg(row_to_json(m) ORDER BY m.seq) FROM api.match_h2h_meeting_rows m WHERE m.season_id=$1 AND m.match_id=$2), '[]'::json) AS meetings
+FROM api.match_h2h_rows h WHERE h.season_id=$1 AND h.match_id=$2`;
+
+function mergeDisplayPlayerRows(rows, appearances, carries) {
   const published = byPlayer(appearances);
   const advanced = byPlayer(carries);
   return rows.map((row) => {
     if (!(row.minutes_played > 0)) return row;
     const display = { ...row };
-    const carries = advanced.get(row.player_id);
+    const carry = advanced.get(row.player_id);
     // Keep the base pair when published. Only complete a partial pair when both feeds
     // agree on the component already present.
-    if (Number.isInteger(carries?.take_ons_won) && Number.isInteger(carries.take_ons) &&
-        carries.take_ons_won >= 0 && carries.take_ons_won <= carries.take_ons &&
-        (row.dribbles_succeeded == null || row.dribbles_succeeded === carries.take_ons_won) &&
-        (row.dribbles_total == null || row.dribbles_total === carries.take_ons)) {
-      display.dribbles_succeeded ??= carries.take_ons_won;
-      display.dribbles_total ??= carries.take_ons;
+    if (Number.isInteger(carry?.take_ons_won) && Number.isInteger(carry.take_ons) &&
+        carry.take_ons_won >= 0 && carry.take_ons_won <= carry.take_ons &&
+        (row.dribbles_succeeded == null || row.dribbles_succeeded === carry.take_ons_won) &&
+        (row.dribbles_total == null || row.dribbles_total === carry.take_ons)) {
+      display.dribbles_succeeded ??= carry.take_ons_won;
+      display.dribbles_total ??= carry.take_ons;
     }
     for (const [key, value] of Object.entries(published.get(row.player_id) || {})) {
       if (key !== "player_id" && value != null) display[key] ??= value;
@@ -97,16 +136,8 @@ async function body(read, f, suffix, params) {
     case "":
       return F.matchBody(f);
     case "/lineups": {
-      const [teams, players] = await Promise.all([
-        read(`SELECT * FROM api.match_lineup_rows ${where} ORDER BY side DESC`, at),
-        // Each player's photo (FAILURE_MODES § 67): read with the line-up, statistics or not.
-        read(
-          `SELECT l.*, pp.image_url FROM api.match_lineup_player_rows l
-           LEFT JOIN api.player_identities pp ON pp.player_key = api.internal_id('player', l.player_id)
-           WHERE l.season_id=$1 AND l.match_id=$2`,
-          at,
-        ),
-      ]);
+      // Each player's photo (FAILURE_MODES § 67): read with the line-up in one batched statement.
+      const [{ teams, players }] = await read(LINEUPS_BODY_SQL, at);
       return F.lineupsBody(f, teams, players);
     }
     case "/events":
@@ -114,10 +145,7 @@ async function body(read, f, suffix, params) {
     case "/shots":
       return F.shotsBody(f.id, await read(`SELECT * FROM api.match_shot_rows ${where} ORDER BY shot_no`, at));
     case "/stats": {
-      const [stats, pressing] = await Promise.all([
-        read(`SELECT * FROM api.match_team_stat_rows ${where}`, at),
-        read(`SELECT * FROM api.match_team_pressing_rows ${where}`, at),
-      ]);
+      const [{ stats, pressing }] = await read(STATS_BODY_SQL, at);
       // A team's pressing and territory figures of a period (092), beside its other statistics.
       const rows = stats.map((r) => ({ ...r, ...pressing.find((p) => p.team_id === r.team_id && p.period_name === r.period_name) }));
       return {
@@ -129,21 +157,17 @@ async function body(read, f, suffix, params) {
     case "/players":
     case "/players/display":
     case "/players/halves": {
-      const [rows, lineup] = await Promise.all([
-        // The whole match's rows carry each player's Vega grade (the halves have none), shown by
-        // every reader's one rule: from 20 minutes, or below them when |z| >= 1 (performance.mjs
-        // SHOWN, rankings.mjs GRADE_MINUTES, api.player_appearances; FAILURE_MODES §38).
-        suffix !== "/players/halves"
-          ? read(`SELECT r.*,CASE WHEN g.minutes>=20 OR abs(g.match_index)>=1 THEN g.grade END AS grade
-             FROM api.match_player_stat_rows r LEFT JOIN api.match_grades g
-               ON g.edition_season=r.season_id AND g.match_key=r.match_id AND g.player_id=r.player_public_id
-             WHERE r.season_id=$1 AND r.match_id=$2`, at)
-          : read(`SELECT * FROM api.match_player_half_rows ${where}`, at),
-        read(`SELECT player_id,is_starter,lineup_order FROM api.match_lineup_player_rows ${where}`, at),
-      ]);
+      // The whole match's rows carry each player's Vega grade (the halves have none), shown by
+      // every reader's one rule: from 20 minutes, or below them when |z| >= 1 (performance.mjs
+      // SHOWN, rankings.mjs GRADE_MINUTES, api.player_appearances; FAILURE_MODES §38).
+      if (suffix === "/players/display" && f.status === "finished") {
+        const [{ rows, lineup, appearances, carries }] = await read(PLAYERS_DISPLAY_FINISHED_SQL, [...at, f.advanced_players === "ok"]);
+        return F.playersBody(mergeDisplayPlayerRows(rows, appearances, carries), F.playerOrder(f, lineup));
+      }
+      const [{ rows, lineup }] = await read(suffix === "/players/halves" ? HALVES_BODY_SQL : PLAYERS_BODY_SQL, at);
       const order = F.playerOrder(f, lineup);
       if (suffix === "/players/halves") return F.halvesBody(f.id, rows, order);
-      return F.playersBody(suffix === "/players/display" ? await displayPlayerRows(read, f, rows) : rows, order);
+      return F.playersBody(rows, order);
     }
     case "/momentum":
       return F.momentumBody(f.id, await read(`SELECT * FROM api.match_momentum_rows ${where} ORDER BY minute`, at));
@@ -162,11 +186,9 @@ async function body(read, f, suffix, params) {
     case "/heatmaps":
       return F.heatmapsBody(f.id, await read(`SELECT * FROM api.match_heatmap_rows ${where}`, at), params.get("frame") || "acting_ltr");
     case "/h2h": {
-      const [[h], meetings] = await Promise.all([
-        read(`SELECT * FROM api.match_h2h_rows ${where}`, at),
-        read(`SELECT * FROM api.match_h2h_meeting_rows ${where} ORDER BY seq`, at),
-      ]);
+      const [h] = await read(H2H_BODY_SQL, at);
       if (!h) missing();
+      const meetings = h.meetings.map((m) => ({ ...m, kickoff_at: tsDate(m.kickoff_at) }));
       return F.h2hBody(f, h, meetings);
     }
   }

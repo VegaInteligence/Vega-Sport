@@ -196,7 +196,7 @@ async function plansFromRequests(stage) {
       playerResults[family] = { data, pagination };
     }
     const selected = answer.statements.filter(({ sql }) => sqlOfInterest.test(sql));
-    assert.equal(selected.length, family === "substitutions" ? 2 : 1, family + " plan statements captured");
+    assert.equal(selected.length, 1, family + " plan statements captured");
     plans[family] = [];
     for (const statement of selected) {
       const result = { ...statement };
