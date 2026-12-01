@@ -1361,11 +1361,13 @@ class DeployFlowTest(unittest.TestCase):
         club = {row["playerId"]: row["teamId"] for row in leaders}
         week = {"matchId": "m_week01", "date": "2026-11-24"}
         seen = []
+        seen_lock = threading.Lock()
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 url = urllib.parse.urlsplit(self.path)
-                seen.append(url.path)
+                with seen_lock:
+                    seen.append(url.path)
                 query = urllib.parse.parse_qs(url.query)
                 headers = {}
                 if url.path == "/api/health":
@@ -1421,7 +1423,12 @@ class DeployFlowTest(unittest.TestCase):
         printed = [l for l in lines[step + 5:] if re.match(r"^favourites (club|player|both|many) 200 ", l)]
         self.assertGreaterEqual(len(printed), 3, run.out)
         self.assertTrue(all(" checked: " in l for l in printed), printed)
-        self.assertEqual(seen, ["/api/health", "/api/dashboard/manifest", "/api/read/home", *["/api/read/home-favourites"] * len(printed)])
+        # Steps 11b (/api/health) and 12 (/api/dashboard/manifest -> /api/read/home -> home-favourites) run in parallel (DEP-W2-3).
+        self.assertEqual(seen.count("/api/health"), 1, seen)
+        self.assertEqual(
+            [p for p in seen if p != "/api/health"],
+            ["/api/dashboard/manifest", "/api/read/home", *["/api/read/home-favourites"] * len(printed)],
+        )
         self.assertEqual(lines[-1], "done")
 
     # --- VI-135: the worker alone (DEPLOY_COMPONENTS=worker; failure modes W1-W32 written before these tests) ----------
