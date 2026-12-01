@@ -5,6 +5,8 @@
  * player (goals, cards, the minute he came on or went off, his Vega grade).
  */
 
+import { matchGradeForDisplay } from "./grades.js";
+
 const num = (value) => {
   const n = typeof value === "number" ? value : Number.parseFloat(String(value ?? "").replace(",", "."));
   return Number.isFinite(n) ? n : null;
@@ -146,7 +148,7 @@ export function lineupView(payload, events, rows, grades, images) {
       x: p.pitch_x, y: p.pitch_y, positionId: p.position_id ?? null,
       // The line-up's own photo (FAILURE_MODES § 67) is there before the statistics and the grades.
       imageUrl: row?.imageUrl || grade?.imageUrl || p.image_url || images?.get?.(p.player_id) || null,
-      grade: grade?.grade ?? row?.grade ?? null, minutes: row?.minutes ?? grade?.minutes ?? null,
+      grade: matchGradeForDisplay(grade, row?.grade), minutes: row?.minutes ?? grade?.minutes ?? null,
       goals: goals.get(p.player_id) || [], ownGoals: owns.get(p.player_id) || [], cards: cards.get(p.player_id) || [],
       off: off.get(p.player_id) || null, on: on.get(p.player_id) || null,
     };
@@ -290,6 +292,7 @@ export function boardRows(payload, events, grades) {
         ...r,
         imageUrl: r.imageUrl || g?.imageUrl || null,
         grade: g?.grade ?? r.grade,
+        displayGrade: matchGradeForDisplay(g, r.grade),
         on: on.get(r.id) ?? null,
         off: off.get(r.id) ?? null,
         // Each needs both its terms: the family leaves out what the source did not publish, and

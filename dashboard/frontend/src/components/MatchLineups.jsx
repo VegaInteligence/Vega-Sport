@@ -14,6 +14,7 @@ import { useHoverBubble } from "./HoverCard.jsx";
 import PlayerRecent from "./PlayerRecent.jsx";
 import { AbsenceGlyph, AbsentRows } from "./Absences.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
+import useMatchPlayerStats from "../hooks/useMatchPlayerStats.js";
 import useMatchSection from "../hooks/useMatchSection.js";
 import { useMatchGrades } from "../services/match-grades.js";
 import {
@@ -392,7 +393,7 @@ export default function MatchLineups({ match, before, now }) {
   const wanted = probableWanted(before, lineups.data);
   const probable = useMatchSection(match, "lineups/probable", settled.current && wanted);
   const events = useMatchSection(match, "events", !before);
-  const players = useMatchSection(match, "players", !before);
+  const players = useMatchPlayerStats(match, !before);
   const grades = useMatchGrades(match.id, !before);
   const standing = useStanding();
   const bubble = useHoverBubble({ width: before ? 300 : 280, interactive: before });

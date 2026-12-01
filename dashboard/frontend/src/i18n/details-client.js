@@ -4,6 +4,7 @@ import { DEFAULT_LANGUAGE, normalizeLanguage } from "./config.js";
 import { formatOrdinal, pluralKey } from "./engine.js";
 import { localizeCountry } from "./countries.js";
 import { localizeMetricLabel, localizePositionBucket } from "./domain.js";
+import { matchGradeForDisplay } from "../services/grades.js";
 import detailsFr from "./details-fr.js";
 
 const cache = new Map([["fr", detailsFr]]);
@@ -1844,7 +1845,7 @@ export function localizeReportThread(report, td, lang = DEFAULT_LANGUAGE, locale
     const subject = `${m.home.name} ${m.home.score ?? ""}–${m.away.score ?? ""} ${m.away.name}`;
     parts.push(td("report.thread.inSixImages", { subject }));
     if (report.xg) parts.push(`xG ${fmt(report.xg.home, 2)}–${fmt(report.xg.away, 2)}.`);
-    if (best) parts.push(td("report.thread.potm", { name: best.name, grade: fmt(best.grade, 0) }));
+    if (best) parts.push(td("report.thread.potm", { name: best.name, grade: fmt(matchGradeForDisplay(best), 0) }));
   }
   return `${parts.join(" ")}\nvegasport.vercel.app`;
 }

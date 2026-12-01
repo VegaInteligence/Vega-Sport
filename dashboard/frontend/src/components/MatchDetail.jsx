@@ -54,6 +54,7 @@ import {
   periodStats,
 } from "../services/match-data.js";
 import { useResource } from "../services/resources.js";
+import { matchGradeForDisplay } from "../services/grades.js";
 import {
   gradeTitle,
   leadingPlayers,
@@ -260,6 +261,7 @@ function MatchViewTabs({ view, onChange, panelId, views }) {
 function MatchPlayer({ row, rank, grade }) {
   const f = useFootball();
   const { t, td, lang } = useI18n();
+  const displayGrade = matchGradeForDisplay(grade, row.grade);
   // A best grade opens his performance of the match; its dialog leads to his page.
   const props = {
     type: "button",
@@ -290,9 +292,9 @@ function MatchPlayer({ row, rank, grade }) {
         </span>
       </span>
       <span className="match-player-minutes">{number(row.minutes)}′</span>
-      {(grade?.grade ?? row.grade) != null && (
+      {displayGrade != null && (
         <Grade
-          value={grade?.grade ?? row.grade}
+          value={displayGrade}
           title={
             grade
               ? grade.rank != null
