@@ -17,12 +17,14 @@ import argparse
 from fnmatch import fnmatchcase
 import hashlib
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
 
 SQL_ROOTS = ("backend/sql", "backend/account/sql", "backend/panna/sql")
 MIGRATE_ENTRY = "backend/vega/migrate.py"
+ONLINE_RE = re.compile(r"^-- vega:online[ \t]*$", re.M)
 
 # Files that always require a full Deploy (shared infrastructure, migrations, DB, live, account, deploy machinery).
 FORCE_ALL_EXACT = {
@@ -264,6 +266,63 @@ def decide(args):
     return "all", f"multiple components changed ({', '.join(sorted(needed))})"
 
 
+def migrate_plan(args):
+    """Static pre-check for pending SQL migrations between `deployed_all` and `target`.
+
+    Returns `(plan, reason)` where `plan` is `'offline'`, `'online'`, or `'unknown'`.
+    Fail-safe: returns `'unknown'` unless `deployed_all` is a strict ancestor of `target`,
+    `backend/vega/migrate.py` is unchanged, no existing SQL file was modified or deleted, and
+    only newly added SQL files exist under `backend/sql`. This guarantees rollback/downgrade
+    protection (exit 4) and checksum verification are never bypassed.
+    """
+    git_dir, base, target = args.git_dir, args.deployed_all, args.target
+    if not git_dir or not base or not target or base == "dirty":
+        return "unknown", "no clean deployed baseline or git directory"
+    for rev in (base, target):
+        check = subprocess.run(["git", "--git-dir", git_dir, "cat-file", "-e", f"{rev}^{{commit}}"], capture_output=True)
+        if check.returncode != 0:
+            return "unknown", f"git commit unavailable ({rev[:12]})"
+    anc = subprocess.run(["git", "--git-dir", git_dir, "merge-base", "--is-ancestor", base, target], capture_output=True)
+    if anc.returncode != 0:
+        return "unknown", "target does not descend from deployed baseline (possible rollback)"
+    diff = subprocess.run(
+        ["git", "--git-dir", git_dir, "diff", "--no-renames", "--name-status", base, target, "--", *SQL_ROOTS, MIGRATE_ENTRY],
+        capture_output=True,
+        text=True,
+    )
+    if diff.returncode != 0:
+        return "unknown", "git diff failed for migration files"
+    added_core = []
+    for line in diff.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t", 1)
+        if len(parts) != 2:
+            return "unknown", f"unexpected diff status ({line})"
+        status, rel = parts[0].strip(), parts[1].strip()
+        if rel == MIGRATE_ENTRY:
+            return "unknown", "backend/vega/migrate.py changed"
+        if status != "A":
+            return "unknown", f"existing migration changed ({status} {rel})"
+        if rel.startswith("backend/sql/") and rel.endswith(".sql"):
+            if args.vector != "1" and "vector_optional" in Path(rel).name:
+                continue
+            added_core.append(rel)
+    if not added_core:
+        return "unknown", "no new core SQL migrations in diff"
+    root = Path(args.root)
+    blocking = []
+    for rel in sorted(added_core):
+        p = root / rel
+        if not p.is_file():
+            return "unknown", f"missing exported migration ({rel})"
+        if not ONLINE_RE.search(p.read_text(encoding="utf-8")):
+            blocking.append(p.name)
+    if blocking:
+        return "offline", f"{len(blocking)} pending migration(s) without '-- vega:online': {', '.join(blocking)}"
+    return "online", f"{len(added_core)} pending migration(s) marked '-- vega:online'"
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -281,9 +340,20 @@ def main(argv):
     dec.add_argument("--import-archives", default="false")
     dec.add_argument("--deploy-grants", default="")
     dec.add_argument("--inherited", action="store_true")
+    mp = sub.add_parser("migrate-plan")
+    mp.add_argument("--git-dir", default="")
+    mp.add_argument("--deployed-all", default="")
+    mp.add_argument("--target", required=True)
+    mp.add_argument("--root", default=".")
+    mp.add_argument("--vector", default="")
     args = parser.parse_args(argv)
     if args.command == "sql-digest":
         print(sql_digest())
+        return 0
+    if args.command == "migrate-plan":
+        plan, reason = migrate_plan(args)
+        print(f"MIGRATE_PLAN={shlex.quote(plan)}")
+        print(f"MIGRATE_PLAN_REASON={shlex.quote(reason)}")
         return 0
     component, reason = decide(args)
     print(f"AUTO_COMPONENT={shlex.quote(component)}")

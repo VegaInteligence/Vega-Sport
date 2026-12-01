@@ -77,9 +77,9 @@ class ZonesTest(unittest.TestCase):
 
     def test_c2_what_the_api_s_seed_imports_from_the_python_suites_runs_the_api_suites(self):
         seed = (ROOT / "backend/api/test/seed.py").read_text()
-        imported = re.findall(r"^from (\w+) import", seed, re.M)
+        imported = re.findall(r"^[ \t]*from (\w+) import", seed, re.M)
         shared = [name for name in imported if (ROOT / "backend/tests" / f"{name}.py").exists()]
-        self.assertEqual(sorted(shared), ["archive_fixtures", "cup_samples", "template_base"])
+        self.assertEqual(sorted(shared), ["archive_fixtures", "cup_samples", "template_base", "test_open_matchday"])
         for name in shared:
             with self.subTest(name):
                 self.assertTrue({"python", "api"} <= needed(f"backend/tests/{name}.py"), needed(f"backend/tests/{name}.py"))
@@ -117,7 +117,7 @@ class ZonesTest(unittest.TestCase):
         self.assertEqual(needed(full=True), everything)
         self.assertEqual(changed_suites.outputs(everything),
                          'suites=["python","deploy","api"]\n'
-                         'parts=["python-1","python-2","python-3","deploy-1","deploy-2","deploy-3","deploy-4","api"]\nsite=true\ninfra=true\nimage=true\npackage=true')
+                         'parts=["python-1","python-2","python-3","python-4","deploy-1","deploy-2","deploy-3","deploy-4","api-1","api-2"]\nsite=true\ninfra=true\nimage=true\npackage=true')
         self.assertEqual(needed(), everything)
         self.assertEqual(needed("", " "), everything)
 
@@ -171,12 +171,12 @@ class ZonesTest(unittest.TestCase):
         parts = json.loads(re.search(r"parts=(\[.*\])", changed_suites.outputs(set(changed_suites.ZONES))).group(1))
         ran = Counter()
         for name in parts:
-            if name != "api":
+            if not name.startswith("api"):
                 found = ids(name)
                 self.assertTrue(found, f"{name} runs nothing")
                 ran.update(found)
         self.assertEqual(ran, whole)
-        self.assertEqual(parts, ["python-1", "python-2", "python-3", "deploy-1", "deploy-2", "deploy-3", "deploy-4", "api"])
+        self.assertEqual(parts, ["python-1", "python-2", "python-3", "python-4", "deploy-1", "deploy-2", "deploy-3", "deploy-4", "api-1", "api-2"])
 
     def test_i3_a_part_keeps_its_units_whole_and_in_discovery_order(self):
         order = {i: n for n, i in enumerate(t.id() for t in python_suites.discover())}
@@ -185,11 +185,13 @@ class ZonesTest(unittest.TestCase):
             found = [t.id() for t in python_suites.tests(python_suites.part(name))]
             self.assertEqual(found, sorted(found, key=order.get), name)
             for unit in {durations.unit(i) for i in found}:
-                # A method of test_deploy_flow, or a whole module elsewhere, is never split between two parts.
+                # A method of UNIT_BY_METHOD, or a whole module elsewhere, is never split between two parts.
                 self.assertEqual(owner.setdefault(unit, name), name, unit)
         self.assertIn("test_deploy_flow.DeployFlowTest.test_GH157_x_runtask_refused_lost_unknown_missing_and_past_its_window", owner)
         self.assertTrue(any(u.startswith("test_account_deploy.") for u in owner), "test_account_deploy split by method")
         self.assertTrue(any(u.startswith("test_panna_deploy.") for u in owner), "test_panna_deploy split by method")
+        self.assertTrue(any(u.startswith("test_panna.") for u in owner), "test_panna split by method")
+        self.assertTrue(any(u.startswith("test_panna_s1.") for u in owner), "test_panna_s1 split by method")
 
     def test_i4_the_parts_are_balanced_by_measured_time_and_a_new_unit_weighs_the_median(self):
         self.assertEqual(python_suites.assign(["a", "b", "c", "d"], 2, {"a": 5, "b": 4, "c": 3, "d": 2}),
@@ -287,6 +289,70 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(set(deploy_dbs), {"VEGA_V2_DEPLOY_FLOW_TEST_DSN"})
         self.assertEqual(set(api_dbs) | set(deploy_dbs) | set(python_dbs), set(all_dbs))
         self.assertEqual(all_dbs, test_databases.SUITES)
+
+    def test_m_api_sharding_coverage_balance_and_read_only_ordering(self):
+        import subprocess
+        import api_suites
+
+        all_files = api_suites.discover()
+        self.assertGreaterEqual(len(all_files), 60)
+        parts = [f"api-{i}" for i in range(1, changed_suites.PARTS["api"] + 1)]
+        self.assertEqual(parts, ["api-1", "api-2"])
+        seen = Counter()
+        for name in parts:
+            files = api_suites.part_files(name)
+            self.assertTrue(files, f"{name} runs nothing")
+            seen.update(files)
+            # Every allowlisted read-only file in the shard runs before any non-allowlisted file.
+            ro_flags = [f.name in api_suites.READ_ONLY_FILES for f in files]
+            self.assertEqual(ro_flags, sorted(ro_flags, reverse=True), f"{name}: read-only files must run first")
+        self.assertEqual(seen, Counter(all_files))
+        # Measured balance across api shards (< 1.25x mean).
+        weights = json.loads(python_suites.DURATIONS.read_text())
+        units = [f"api/{f.name}" for f in all_files]
+        known = [u for u in units if u in weights]
+        self.assertGreaterEqual(len(known), 0.8 * len(units), "durations.json missing API file timings")
+        loads = [0.0] * changed_suites.PARTS["api"]
+        default = statistics.median(weights[u] for u in known)
+        for u, idx in python_suites.assign(units, changed_suites.PARTS["api"], weights).items():
+            loads[idx - 1] += weights.get(u, default)
+        self.assertLess(max(loads), 1.25 * sum(loads) / len(loads), ("api", loads))
+        # Unknown shard is refused.
+        bad = subprocess.run([sys.executable, str(ROOT / "backend/ci/api_suites.py"), "api-9"], capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+
+    def test_n_test_databases_filters_per_part(self):
+        import test_databases
+
+        api1 = test_databases.selected("api", part="api-1")
+        api2 = test_databases.selected("api", part="api-2")
+        self.assertEqual(set(api1), {"VEGA_V2_API_NODE_TEST_DSN", "VEGA_V2_ACCOUNT_TEST_DSN"})
+        self.assertEqual(set(api2), {"VEGA_V2_API_NODE_TEST_DSN"})
+        py_union = set()
+        for i in range(1, changed_suites.PARTS["python"] + 1):
+            subset = test_databases.selected("python", part=f"python-{i}")
+            self.assertLess(len(subset), len(test_databases.PYTHON_KEYS), f"python-{i} should create only its own DBs")
+            py_union |= set(subset)
+        # Every referenced Python test DB is covered by at least one shard.
+        self.assertIn("VEGA_V2_PANNA_TEST_DSN", py_union)
+        self.assertIn("VEGA_V2_STORE_TEST_DSN", py_union)
+
+    def test_o_ci_yml_perf_optimisations(self):
+        # Sharded API parts accepted by Changed zones regex and unique artifact names.
+        self.assertIn("api-[0-9]+", CI)
+        self.assertIn("name: public-reads-evidence-${{ matrix.part }}", CI)
+        self.assertIn("python backend/ci/api_suites.py", CI)
+        self.assertIn("public-cold-reads", CI)
+        self.assertRegex(CI, r"matrix\.part == 'api-1'")
+        # PG18 tmpfs mount matches PGDATA (/var/lib/postgresql/18/docker) and tuning flags.
+        self.assertIn("--tmpfs /var/lib/postgresql:rw,size=2g", CI)
+        for setting in ("fsync = off", "synchronous_commit = off", "full_page_writes = off", "checkpoint_timeout = '1h'"):
+            self.assertIn(setting, CI)
+        # Pip & npm caching + conditional pyarrow install + per-part DB creation.
+        self.assertIn("cache: 'pip'", CI)
+        self.assertIn("cache: 'npm'", CI)
+        self.assertIn("--part", CI)
+        self.assertRegex(CI, r"test_panna")
 
 
 if __name__ == "__main__":

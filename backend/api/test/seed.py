@@ -9,12 +9,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
 import tempfile
 
-from archive_fixtures import make_sources
-from cup_samples import SAMPLES
-from vega.sources import cups, curated
-from vega import archives, power
-from vega.worker import publish
-from vega.store import Store, migrate
 from template_base import clone, fresh, migrations_key
 
 BACKEND = Path(__file__).resolve().parents[2]
@@ -24,6 +18,7 @@ SEED_INPUT_FILES = (
     BACKEND / "tests/archive_fixtures.py",
     BACKEND / "tests/cup_samples.py",
     BACKEND / "tests/template_base.py",
+    BACKEND / "tests/test_open_matchday.py",
 )
 SEED_INPUT_DIRS = (
     (BACKEND / "vega", (".py", ".mjs", ".js", ".json")),
@@ -85,6 +80,13 @@ MATCHES = [
 
 
 def build_seed(db):
+    from archive_fixtures import make_sources
+    from cup_samples import SAMPLES
+    from vega.sources import cups, curated
+    from vega import archives, power
+    from vega.worker import publish
+    from vega.store import Store, migrate
+
     if not db.execute("SELECT to_regclass('ops.schema_migrations')").fetchone()[0]:
         migrate(db)
     with db.transaction():
@@ -413,10 +415,16 @@ def build_seed(db):
     publish(db, published, force=True)
 
 
-def main(dsn):
-    db = clone(dsn, "apiseed", seed_key(), build_seed)
+def main(dsn, prepare=False):
+    key = seed_key()
+    db = clone(dsn, "apiseed", key, build_seed)
     db.close()
+    if prepare:
+        print(key)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    if len(sys.argv) == 3 and sys.argv[1] == "--prepare":
+        main(sys.argv[2], prepare=True)
+    else:
+        main(sys.argv[1])

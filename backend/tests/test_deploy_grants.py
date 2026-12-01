@@ -156,6 +156,11 @@ CALLS = {
     ("ssm", "put-parameter"): [(["ssm:PutParameter"], [parameter(n) for n in SECRETS[:5]])],
     # The release bucket's existence, before any change (GH157-s): ListBucket on it alone.
     ("s3api", "head-bucket"): [(["s3:ListBucket"], [f"arn:aws:s3:::{RELEASES}"])],
+    # Deterministic release ZIP check before upload (GH340): GetObject on release keys + ListBucket on release bucket.
+    ("s3api", "head-object"): [
+        (["s3:GetObject"], [f"arn:aws:s3:::{RELEASES}/releases/v2-{kind}/{'0' * 64}.zip" for kind in ("api", "live", "account")]),
+        (["s3:ListBucket"], [f"arn:aws:s3:::{RELEASES}"]),
+    ],
     ("s3", "cp"): [(["s3:PutObject"], [f"arn:aws:s3:::{RELEASES}/releases/v2-{kind}/{'0' * 64}.zip" for kind in ("api", "live", "account")])],
     # The Deploy's state: the roles stack's bucket, its one object (GH157.3).
     ("s3api", "put-object"): [(["s3:PutObject"], [STATE_OBJECT])],

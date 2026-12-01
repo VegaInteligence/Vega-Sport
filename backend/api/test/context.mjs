@@ -3,7 +3,8 @@
 import { before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync, unlinkSync } from "node:fs";
+import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createReader } from "../src/db.mjs";
 import { createHandler } from "../src/handler.mjs";
@@ -15,13 +16,95 @@ const DSN = process.env.VEGA_V2_API_NODE_TEST_DSN;
 export const skip = !DSN && "requires VEGA_V2_API_NODE_TEST_DSN (local vega_v2_api_node_test)";
 export const context = {};
 
+// Verified strictly read-only contract test files (read only via vega_read; zero DB writes).
+// Must stay in sync with READ_ONLY_FILES in backend/ci/api_suites.py. Every file not listed
+// here defaults to mutating: it invalidates VEGA_API_SEED_MARKER and gets a fresh DB clone.
+export const READ_ONLY_TESTS = new Set([
+  "actors.test.mjs",
+  "archives.test.mjs",
+  "cups.test.mjs",
+  "discipline.test.mjs",
+  "edge-ttl.test.mjs",
+  "europe.test.mjs",
+  "home.test.mjs",
+  "lineup.test.mjs",
+  "matches.test.mjs",
+  "nations.test.mjs",
+  "optimisations.test.mjs",
+  "partition.test.mjs",
+  "performance.test.mjs",
+  "players.test.mjs",
+  "presence.test.mjs",
+  "rankings.test.mjs",
+  "reference.test.mjs",
+  "site-routes.test.mjs",
+  "support.test.mjs",
+  "verify-deploy.test.mjs",
+]);
+
+const API_ROOT = fileURLToPath(new URL("..", import.meta.url));
+const FAST_CLONE_SCRIPT = `
+const pg = require("pg");
+(async () => {
+  const adminUrl = new URL(process.argv[1]);
+  adminUrl.pathname = "/postgres";
+  const tpl = "vega_v2_template_apiseed_" + process.argv[2];
+  const client = new pg.Client({ connectionString: adminUrl.toString() });
+  await client.connect();
+  try {
+    const exists = await client.query("SELECT 1 FROM pg_database WHERE datname = $1", [tpl]);
+    if (exists.rowCount !== 1) process.exit(2);
+    await client.query('DROP DATABASE IF EXISTS "vega_v2_api_node_test" WITH (FORCE)');
+    await client.query('CREATE DATABASE "vega_v2_api_node_test" TEMPLATE "' + tpl + '"');
+  } finally {
+    await client.end();
+  }
+})().catch((err) => { console.error(err); process.exit(1); });
+`;
+
+function markerClean(marker, seedKey) {
+  if (!marker || !seedKey) return false;
+  try {
+    return readFileSync(marker, "utf8").trim() === seedKey;
+  } catch {
+    return false;
+  }
+}
+
+function invalidateMarker(marker) {
+  if (!marker) return;
+  try {
+    unlinkSync(marker);
+  } catch {}
+}
+
+function fastCloneFromTemplateSync(dsn, seedKey) {
+  if (!/^[a-f0-9]{16}$/.test(seedKey || "")) return false;
+  const cloned = spawnSync(process.execPath, ["-e", FAST_CLONE_SCRIPT, dsn, seedKey], {
+    cwd: API_ROOT,
+    encoding: "utf8",
+  });
+  return cloned.status === 0;
+}
+
+// Keep before() synchronous so it completes before any test file's own before(async () => ...)
+// hook starts (node:test runs sibling async before hooks concurrently).
 before(() => {
   if (skip) return;
   const target = new URL(DSN);
   if (!["localhost", "127.0.0.1", "[::1]"].includes(target.hostname) || target.pathname !== "/vega_v2_api_node_test")
     throw new Error("dedicated local API test DB required");
-  const seed = spawnSync("python3", [fileURLToPath(new URL("./seed.py", import.meta.url)), DSN], { encoding: "utf8" });
-  assert.equal(seed.status, 0, seed.stderr);
+  const file = basename(process.argv[1] || "");
+  const seedKey = process.env.VEGA_API_SEED_KEY || "";
+  const marker = process.env.VEGA_API_SEED_MARKER || "";
+  const reuse = READ_ONLY_TESTS.has(file) && markerClean(marker, seedKey);
+  if (!reuse) {
+    invalidateMarker(marker);
+    if (!fastCloneFromTemplateSync(DSN, seedKey)) {
+      const seed = spawnSync("python3", [fileURLToPath(new URL("./seed.py", import.meta.url)), DSN], { encoding: "utf8" });
+      assert.equal(seed.status, 0, seed.stderr);
+    }
+  }
   // The production read role: api schema only.
   context.reader = createReader(DSN, { role: "vega_read" });
   // The home page reads "now": Saturday 6 September 2025, 14:00 in Paris (seed week).

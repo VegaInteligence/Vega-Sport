@@ -345,13 +345,14 @@ class DeployFlowTest(unittest.TestCase):
         self.assertEqual(run.state["stacks"]["vega-v2-live"]["parameters"]["ImageTag"], image)
         self.assert_released(run)
         self.assertEqual(run.state.get("resets", []), [], "update-stack reset a parameter it was not given")
-        # The same commit again: nothing built, nothing stopped, nothing replaced; the online migrate.
+        # The same commit again: nothing built, nothing stopped, nothing replaced; Step 4 skipped (sql_sha & secrets unchanged).
         again = self.deploy(run.state)
         self.assert_done(again)
         self.assertEqual(again.identity(), image)
         self.assertEqual(again.built(), [])
         self.assertEqual(again.docker("push"), [])
-        self.assertEqual(again.tasks(), [(["--online"], 0)])
+        self.assertEqual(again.tasks(), [])
+        self.assertIn("migrations and logins skipped", again.out)
         for name in ("worker", "backfill"):
             s = again.state["services"][name]
             self.assertEqual((s["stops"], s["starts"], s["replacements"]), (1, 1, 0), name)
@@ -447,12 +448,13 @@ class DeployFlowTest(unittest.TestCase):
         self.repo.commit("an unmarked migration")
         run = self.deploy(first.state)
         self.assert_done(run)
-        self.assertEqual(run.tasks(), [(["--online"], 3), ([], 0)])
+        # Static migrate-plan detects unmarked migration without running a wasted --online Fargate task.
+        self.assertEqual(run.tasks(), [([], 0)])
         self.assertIn("180_offline_probe.sql", self.applied())
-        # The counts saved before the services stopped; the stop by the previous template; the backfill restored.
+        # The counts saved before the merged stop+candidate CFN deploy; the backfill restored.
         saved = run.index(lambda c: c["tool"] == "s3-body" and json.loads(c["body"])["phase"] == "stopped")
         stop = next(i for i, kind, given in run.worker_changes() if given.get("DesiredCount") == "0")
-        self.assertEqual(next(kind for i, kind, given in run.worker_changes() if i == stop), "update-stack")
+        self.assertEqual(next(kind for i, kind, given in run.worker_changes() if i == stop), "deploy")
         self.assertIn("deploy: the counts saved (worker 1, backfill 1)", run.out)
         self.assertIsNotNone(saved, "the counts were never saved")
         self.assertLess(saved, stop)
@@ -492,7 +494,7 @@ class DeployFlowTest(unittest.TestCase):
         self.repo.commit("a migration that fails")
         failed = self.deploy(first.state)
         self.assertNotEqual(failed.code, 0)
-        self.assertEqual([exit for _, exit in failed.tasks()], [3, 1])
+        self.assertEqual([exit for _, exit in failed.tasks()], [1])
         self.assertIn("180_offline_probe.sql", self.applied())
         self.assertNotIn("181_breaks.sql", self.applied())
         worker = failed.state["services"]["worker"]
@@ -524,7 +526,7 @@ class DeployFlowTest(unittest.TestCase):
                 state = first.state
                 extra = {}
                 if fault == "no exit code":
-                    state["migrate"]["script"] = [3, None]
+                    state["migrate"]["script"] = [None]
                 else:
                     state["faults"]["migrate_running"] = {"full": 99}
                     extra = {"MIGRATE_WAIT_ROUNDS": "2"}
@@ -550,7 +552,8 @@ class DeployFlowTest(unittest.TestCase):
         self.assertNotIn("180_offline_probe.sql", self.applied())
         worker = run.state["services"]["worker"]
         self.assertEqual((worker["desired"], worker["image"]), (1, first.identity()))
-        self.assertEqual((worker["stops"], worker["starts"]), (first.state["services"]["worker"]["stops"] + 1, first.state["services"]["worker"]["starts"] + 1))
+        # Merged stop+candidate rolls back cleanly without stopping the services when CloudFormation rejects the change set.
+        self.assertEqual((worker["stops"], worker["starts"]), (first.state["services"]["worker"]["stops"], first.state["services"]["worker"]["starts"]))
         self.assertEqual(run.state["stacks"]["vega-v2-worker"]["parameters"]["BackfillDesiredCount"], "1")
         self.assertIn("restoring them", run.log)
         self.assert_released(run)
@@ -695,7 +698,7 @@ class DeployFlowTest(unittest.TestCase):
         self.assertEqual(self.changes_after(run, stolen), [], "no candidate template, no migrate, no restore")
         doc = run.deploy_state()
         self.assertEqual((doc["owner"], doc["phase"], doc["before"]["worker"], doc["before"]["backfill"]), ("gh-999-1", "stopped", 1, 1))
-        self.assertFalse(doc["changed"] or doc["unsafe"])
+        self.assertTrue(doc["changed"] and not doc["unsafe"])
         self.assertEqual((run.state["services"]["worker"]["desired"], run.state["services"]["backfill"]["desired"]), (0, 0))
         self.assertNotIn("181_offline_probe_p.sql", self.applied())
         # The second run known dead (its GitHub run completed): a third Deploy takes the state over and restores the counts.
@@ -903,7 +906,7 @@ class DeployFlowTest(unittest.TestCase):
         self.repo.commit("unmarked")
         with self.subTest("refused: no task, the intent cleared, the next run migrates"):
             state = json.loads(json.dumps(first.state))
-            state["faults"]["runtask"] = ["ok", "refused"]
+            state["faults"]["runtask"] = ["refused"]
             refused = self.deploy(state)
             self.assertNotEqual(refused.code, 0)
             self.assertIn("RunTask refused the migrate task (RESOURCE:MEMORY)", refused.log)
@@ -919,7 +922,7 @@ class DeployFlowTest(unittest.TestCase):
             self.repo.write("backend/sql/181_offline_probe_x.sql", "CREATE TABLE ops.offline_probe_x (id integer);\n")
             self.repo.commit("another unmarked migration")
             state = first2.state
-            state["faults"]["runtask"] = ["ok", "lost", "lost", "lost"]
+            state["faults"]["runtask"] = ["lost", "lost", "lost"]
             lost = self.deploy(state)
             self.assertNotEqual(lost.code, 0)
             doc = lost.deploy_state()
@@ -1055,7 +1058,7 @@ class DeployFlowTest(unittest.TestCase):
         self.assertEqual(worker["desired"], 0, "not started on the candidate before its migrations")
         self.assertEqual(lost.state["stacks"]["vega-v2-worker"]["parameters"]["ImageTag"], lost.identity(), "the candidate applied")
         self.assertNotIn("restoring them", lost.log)
-        self.assertEqual(self.migrate_tasks(lost)[-1]["argv"][2:], ["--online"], "the full migrate never ran")
+        self.assertEqual(self.migrate_tasks(lost), [], "no migrate task ran")
         doc = lost.deploy_state()
         self.assertEqual((doc["phase"], doc["changed"], doc["before"]["worker"]), ("stopped", True, 1))
         state = lost.state
@@ -1119,7 +1122,7 @@ class DeployFlowTest(unittest.TestCase):
         self.repo.commit("unmarked")
         with self.subTest("the first answer lost, the replays refused by IAM, the list empty"):
             state = first.state
-            state["faults"]["runtask"] = ["ok", "lost", "denied", "denied"]
+            state["faults"]["runtask"] = ["lost", "denied", "denied"]
             denied = self.deploy(state)
             self.assertNotEqual(denied.code, 0, denied.log)
             doc = denied.deploy_state()
@@ -1473,14 +1476,17 @@ class DeployFlowTest(unittest.TestCase):
         block = re.search(r"\n      components:\n((?:        .*\n)+)", workflow)[1]
         self.assertIn("type: choice", block)
         self.assertIn("options: ['all', 'api', 'worker', 'alerts', 'auto']", block)
-        self.assertIn("default: 'all'", block)
+        self.assertIn("default: 'auto'", block)
         self.assertIn("DEPLOY_COMPONENTS: ${{ inputs.components }}", workflow)
         # The same production environment and the same queue as every Deploy.
         self.assertRegex(workflow, r"\nconcurrency:\n  group: vega-v2-deploy\n  cancel-in-progress: false\n")
         self.assertIn("\n    environment: v2-production\n", workflow)
         self.assertIn("WORKER_DESIRED_COUNT: ${{ inputs.worker_desired_count }}", workflow)
         # Codex P2 on PR #300: GitHub Actions treats numeric 0 as falsy, so fetch-depth must use string '0'.
-        self.assertIn("fetch-depth: ${{ inputs.components == 'auto' && '0' || '1' }}", workflow)
+        self.assertIn("fetch-depth: ${{ (inputs.components == 'auto' || inputs.components == 'all') && '0' || '1' }}", workflow)
+        # BuildKit GHA layer cache wired into deploy workflow.
+        self.assertIn("docker/setup-buildx-action@v3", workflow)
+        self.assertIn("DEPLOY_BUILDX_CACHE: type=gha,scope=worker", workflow)
 
     def test_VI135_b_the_worker_alone_its_image_a_no_op_and_its_counts(self):
         """a full Deploy named so (all), the worker alone on the same commit (nothing built, read
@@ -1885,7 +1891,7 @@ class DeployFlowTest(unittest.TestCase):
     def assert_only_the_alerts(self, run):
         aws = [c["argv"] for c in run.calls if c["tool"] == "aws"]
         deployed = [a[a.index("--stack-name") + 1] for a in aws if a[:2] == ["cloudformation", "deploy"]]
-        self.assertEqual(deployed, ["vega-v2-alerts", "vega-v2-alerts-edge"])
+        self.assertEqual(sorted(deployed), ["vega-v2-alerts", "vega-v2-alerts-edge"])
         self.assertEqual([a for a in aws if a[:2] == ["cloudformation", "update-stack"]], [])
         self.assertEqual(run.docker("build") + run.docker("push") + run.docker("pull"), [])
         self.assertEqual(run.tasks(), [])
@@ -2073,6 +2079,56 @@ class DeployFlowTest(unittest.TestCase):
             self.assert_done(fallback)
             self.assertIn("deploy: auto: selected all", fallback.out)
             self.assert_released(fallback)
+
+    # --- GH340 / VI-187: Deploy pipeline speed optimisations (DEP-2..DEP-7) ---------------------------------------------
+
+    def test_GH340_step4_skip_static_offline_merge_buildx_and_s3_head(self):
+        first = self.deployed()
+        self.assert_done(first)
+        # 1. Re-deploying with unchanged sql_sha + SecretsRevision skips Step 4 AND skips redundant s3 cp uploads.
+        same = self.deploy(first.state)
+        self.assert_done(same)
+        self.assertEqual(same.tasks(), [], "unchanged sql_sha + secrets must skip Step 4 migrate task")
+        self.assertIn("migrations and logins skipped", same.out)
+        self.assertEqual(same.aws("s3", "cp"), [], "existing deterministic ZIPs must skip s3 cp via head-object")
+        self.assertGreaterEqual(len(same.aws("s3api", "head-object")), 2)
+        self.assert_released(same)
+        # 2. BuildKit GHA cache flag invokes `docker buildx build` with cache-from/cache-to/--load then `docker push`.
+        self.worker_edit("GH340 buildx cache probe")
+        cached = self.deploy(same.state, {"DEPLOY_BUILDX_CACHE": "type=gha,scope=worker"})
+        self.assert_done(cached)
+        buildx_calls = [c["argv"] for c in cached.calls if c["tool"] == "docker" and c["argv"][:2] == ["buildx", "build"]]
+        self.assertEqual(len(buildx_calls), 1, buildx_calls)
+        self.assertIn("--cache-from", buildx_calls[0])
+        self.assertIn("type=gha,scope=worker", buildx_calls[0])
+        self.assertIn("--cache-to", buildx_calls[0])
+        self.assertIn("type=gha,scope=worker,mode=max", buildx_calls[0])
+        self.assertIn("--load", buildx_calls[0])
+        self.assertEqual(len(cached.docker("push")), 1)
+        self.assertEqual(cached.tasks(), [], "non-SQL worker change still skips Step 4")
+        self.assert_released(cached)
+        # 3. Unmarked SQL migration: static migrate-plan skips --online Fargate task AND merges stop+candidate into 2 CFN updates.
+        self.repo.write("backend/sql/197_gh340_offline.sql", "CREATE TABLE ops.gh340_offline (id integer);\n")
+        self.repo.commit("GH340 static offline migration")
+        offline = self.deploy(cached.state)
+        self.assert_done(offline)
+        self.assertEqual(offline.tasks(), [([], 0)], "static migrate-plan must skip wasted --online Fargate task")
+        worker_ops = [(kind, given.get("DesiredCount")) for _, kind, given in offline.worker_changes()]
+        self.assertEqual(worker_ops, [("deploy", "0"), ("deploy", "1")], "offline stop+candidate merged into 2 CFN updates total")
+        self.assertIn("197_gh340_offline.sql", self.applied())
+        self.assert_released(offline)
+        # 4. Missing deployed baseline falls back safely to runtime --online exit 3 -> offline stop + migrate.
+        self.repo.write("backend/sql/198_gh340_offline_fallback.sql", "CREATE TABLE ops.gh340_offline_fb (id integer);\n")
+        self.repo.commit("GH340 fallback offline migration")
+        fb_state = json.loads(json.dumps(offline.state))
+        fb_doc = json.loads(fb_state["s3"]["buckets"][STATE_BUCKET][STATE_KEY]["body"])
+        fb_doc.setdefault("deployed", {})["all"] = ""
+        fb_state["s3"]["buckets"][STATE_BUCKET][STATE_KEY]["body"] = json.dumps(fb_doc)
+        fallback = self.deploy(fb_state)
+        self.assert_done(fallback)
+        self.assertEqual(fallback.tasks(), [(["--online"], 3), ([], 0)])
+        self.assertIn("198_gh340_offline_fallback.sql", self.applied())
+        self.assert_released(fallback)
 
 
 class DeployFakesDaemonTest(unittest.TestCase):

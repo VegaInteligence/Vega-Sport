@@ -61,7 +61,7 @@ jobs:
           fi
           echo "$zones"
           grep -qE '^suites=\[("(python|deploy|api)",?)*\]$' <<< "$zones"
-          grep -qE '^parts=\[("(python-[0-9]+|deploy-[0-9]+|api)",?)*\]$' <<< "$zones"
+          grep -qE '^parts=\[("(python-[0-9]+|deploy-[0-9]+|api-[0-9]+|api)",?)*\]$' <<< "$zones"
           for flag in site infra image package; do grep -qE "^$flag=(true|false)$" <<< "$zones"; done
           echo "$zones" >> "$GITHUB_OUTPUT"
   # One entry per part of the suites, side by side (changed_suites.PARTS): python-N (backend/tests but the Deploy's),
@@ -81,10 +81,12 @@ jobs:
     services:
       postgres:
         # The base's engine (database.yaml: PostgreSQL 18), with pgvector for the optional migration.
+        # PGDATA inside pgvector/pgvector:pg18 is /var/lib/postgresql/18/docker (under /var/lib/postgresql).
         image: pgvector/pgvector:pg18
         env: {POSTGRES_USER: postgres, POSTGRES_PASSWORD: v2-ci-only, POSTGRES_DB: postgres}
         ports: ['5432:5432']
         options: >-
+          --tmpfs /var/lib/postgresql:rw,size=2g
           --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       PYTHONPATH: backend
@@ -95,15 +97,33 @@ jobs:
         if: startsWith(matrix.part, 'deploy-')
         run: git fetch --no-tags --depth=1 origin e40148035927db988d854b0971856f1187fa09b4
       - uses: actions/setup-python@v7
-        with: {python-version: '3.14'}
+        with:
+          python-version: '3.14'
+          cache: 'pip'
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/panna/requirements.txt
       - uses: actions/setup-node@v7
-        with: {node-version: '24', package-manager-cache: false}
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: |
+            backend/api/package-lock.json
+            backend/account/package-lock.json
       - run: pip install -r backend/requirements.txt
-      # PannaData's loader (backend/panna) runs outside AWS with pyarrow, which only the python-* suites run
-      # (test_panna.py, test_panna_s1.py); api and deploy-* do not need pyarrow.
+      # PannaData's loader (backend/panna) runs outside AWS with pyarrow; only install on python-* shards running panna tests.
       - name: PannaData dependencies
         if: startsWith(matrix.part, 'python-')
-        run: pip install -r backend/panna/requirements.txt
+        run: |
+          if ! python backend/ci/python_suites.py "${{ matrix.part }}" --list | grep -qE '^test_panna(_s1|data_native_e2e)?\.'; then
+            echo "no panna tests in ${{ matrix.part }}; skipping backend/panna/requirements.txt"
+            exit 0
+          fi
+          pip install -r backend/panna/requirements.txt
+      # Ephemeral CI PostgreSQL speed flags (no durability needed on tmpfs; backend/panna/db.py sets synchronous_commit=on per session).
+      - name: Tune ephemeral PostgreSQL for CI speed
+        run: |
+          python -c "import psycopg; c = psycopg.connect('postgresql://postgres:v2-ci-only@127.0.0.1:5432/postgres', autocommit=True); [c.execute(s) for s in ('ALTER SYSTEM SET fsync = off', 'ALTER SYSTEM SET synchronous_commit = off', 'ALTER SYSTEM SET full_page_writes = off', \"ALTER SYSTEM SET checkpoint_timeout = '1h'\")]; c.execute('SELECT pg_reload_conf()')"
       # The base preloads pg_stat_statements (database.yaml); only the python-* part containing
       # test_statement_statistics.py needs the service container restarted with it.
       - name: Preload pg_stat_statements as the base does
@@ -120,40 +140,42 @@ jobs:
         run: |
           suite="${{ matrix.part }}"
           suite="${suite%%-*}"
-          python backend/ci/test_databases.py --suite "$suite" postgresql://postgres:v2-ci-only@127.0.0.1:5432 >> "$GITHUB_ENV"
+          python backend/ci/test_databases.py --suite "$suite" --part "${{ matrix.part }}" postgresql://postgres:v2-ci-only@127.0.0.1:5432 >> "$GITHUB_ENV"
       # Before the Python and API suites: Python E2E tests read through read_http.mjs (pg). Deploy suites fake npm.
       - name: Read API dependencies
-        if: matrix.part == 'api' || startsWith(matrix.part, 'python-')
+        if: startsWith(matrix.part, 'api-') || matrix.part == 'api' || startsWith(matrix.part, 'python-')
         run: npm ci --prefix backend/api
       - name: Python suites
-        if: matrix.part != 'api'
+        if: startsWith(matrix.part, 'python-') || startsWith(matrix.part, 'deploy-')
         env:
           # GH171-l reads the server's own log (docker logs) of the service container (FAILURE_MODES_OPTIMISATIONS.md).
           VEGA_V2_PG_CONTAINER: ${{ job.services.postgres.id }}
         run: python backend/ci/python_suites.py ${{ matrix.part }}
       - name: Read API suites
-        if: matrix.part == 'api'
+        if: startsWith(matrix.part, 'api-') || matrix.part == 'api'
         env:
           VEGA_COLD_READ_EVIDENCE: ${{ runner.temp }}/public-reads/cold-reads.json
           VEGA_PUBLIC_READ_COVERAGE: ${{ runner.temp }}/public-reads/contract-reads.jsonl
         run: |
           set -o pipefail
           mkdir -p "$RUNNER_TEMP/public-reads"
-          npm test --prefix backend/api 2>&1 | tee "$RUNNER_TEMP/public-reads/tests.log"
-          test -s "$VEGA_COLD_READ_EVIDENCE"
+          python backend/ci/api_suites.py "${{ matrix.part }}" 2>&1 | tee "$RUNNER_TEMP/public-reads/tests.log"
+          if python backend/ci/api_suites.py "${{ matrix.part }}" --list | grep -q 'public-cold-reads\.test\.mjs'; then
+            test -s "$VEGA_COLD_READ_EVIDENCE"
+          fi
           test -s "$VEGA_PUBLIC_READ_COVERAGE"
       - uses: actions/upload-artifact@v7
-        if: always() && matrix.part == 'api'
+        if: always() && (startsWith(matrix.part, 'api-') || matrix.part == 'api')
         with:
-          name: public-reads-evidence
+          name: public-reads-evidence-${{ matrix.part }}
           path: ${{ runner.temp }}/public-reads/
           retention-days: 14
       # The account tables are applied alone on their own database (backend/account/test/schema.test.mjs).
       - name: Account dependencies
-        if: matrix.part == 'api'
+        if: matrix.part == 'api-1' || matrix.part == 'api'
         run: npm ci --prefix backend/account
       - name: Account suites
-        if: matrix.part == 'api'
+        if: matrix.part == 'api-1' || matrix.part == 'api'
         run: npm test --prefix backend/account
   site:
     name: Site tests and build
@@ -266,7 +288,12 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with: {bun-version: '1.4.4'}
       - uses: actions/setup-node@v7
-        with: {node-version: '24', package-manager-cache: false}
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: |
+            backend/api/package-lock.json
+            backend/account/package-lock.json
       - run: npm ci --prefix backend/api
       - run: python3 infra/aws/package_api.py "$RUNNER_TEMP/api"
       # GET /live/matches/{id}: its own function, the runtime's AWS SDK left out of the bundle.

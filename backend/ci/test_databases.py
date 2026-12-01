@@ -7,8 +7,14 @@ Prints the suites' environment (KEY=value lines) for $GITHUB_ENV or a shell:
 Every suite refuses any database but its own local one, so this never touches a real base.
 """
 
+import re
 import sys
+from pathlib import Path
 from urllib.parse import urlparse
+
+HERE = Path(__file__).resolve().parent
+TESTS = HERE.parents[0] / "tests"
+DSN_RE = re.compile(r"\bVEGA_V2_[A-Z0-9_]+_DSN\b")
 
 # Environment variable -> database name; the single list of the test databases.
 SUITES = {
@@ -80,8 +86,35 @@ DEPLOY_KEYS = frozenset({"VEGA_V2_DEPLOY_FLOW_TEST_DSN"})
 PYTHON_KEYS = frozenset(SUITES) - API_KEYS - DEPLOY_KEYS
 
 
-def selected(suite="all"):
-    """The subset of SUITES needed by `suite` (`all`, `python`, `deploy`, `api`)."""
+def _python_part_keys(part):
+    """Return the subset of PYTHON_KEYS referenced by the test modules assigned to `part` (python-N)."""
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import python_suites
+
+    modules = {t.id().split(".", 1)[0] for t in python_suites.tests(python_suites.part(part))}
+    found = set()
+    for mod in modules:
+        path = TESTS / f"{mod}.py"
+        if not path.is_file():
+            # Fail safe: create every Python test DB if a discovered module cannot be inspected.
+            return PYTHON_KEYS
+        found.update(k for k in DSN_RE.findall(path.read_text(errors="ignore")) if k in PYTHON_KEYS)
+    return frozenset(found)
+
+
+def selected(suite="all", part=None):
+    """The subset of SUITES needed by `suite` (`all`, `python`, `deploy`, `api`) and optional matrix `part`."""
+    if part:
+        if part == "api-1" or part == "api":
+            return {k: v for k, v in SUITES.items() if k in API_KEYS}
+        if part.startswith("api-"):
+            return {"VEGA_V2_API_NODE_TEST_DSN": SUITES["VEGA_V2_API_NODE_TEST_DSN"]}
+        if part.startswith("deploy-"):
+            return {k: v for k, v in SUITES.items() if k in DEPLOY_KEYS}
+        if part.startswith("python-"):
+            keys = _python_part_keys(part)
+            return {k: v for k, v in SUITES.items() if k in keys}
     if suite == "all":
         return dict(SUITES)
     keys = {"api": API_KEYS, "deploy": DEPLOY_KEYS, "python": PYTHON_KEYS}.get(suite)
@@ -90,13 +123,13 @@ def selected(suite="all"):
     return {k: v for k, v in SUITES.items() if k in keys}
 
 
-def main(base, suite="all"):
+def main(base, suite="all", part=None):
     import psycopg
 
     target = urlparse(base)
     if target.hostname not in ("127.0.0.1", "localhost", "::1"):
         raise SystemExit("test databases are created on a local server only")
-    chosen = selected(suite)
+    chosen = selected(suite, part=part)
     root = base.rstrip("/")
     with psycopg.connect(root + "/postgres", autocommit=True) as db:
         for name in chosen.values():
@@ -108,11 +141,16 @@ def main(base, suite="all"):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    suite = "all"
-    if len(args) >= 2 and args[0] == "--suite":
-        suite, args = args[1], args[2:]
-    elif len(args) >= 3 and args[1] == "--suite":
-        suite, args = args[2], [args[0], *args[3:]]
-    if len(args) != 1:
-        raise SystemExit("usage: test_databases.py [--suite all|python|deploy|api] <postgres-base-url>")
-    main(args[0], suite)
+    suite, part, pos = "all", None, []
+    i = 0
+    while i < len(args):
+        if args[i] == "--suite" and i + 1 < len(args):
+            suite, i = args[i + 1], i + 2
+        elif args[i] == "--part" and i + 1 < len(args):
+            part, i = args[i + 1], i + 2
+        else:
+            pos.append(args[i])
+            i += 1
+    if len(pos) != 1:
+        raise SystemExit("usage: test_databases.py [--suite all|python|deploy|api] [--part <part>] <postgres-base-url>")
+    main(pos[0], suite, part=part)

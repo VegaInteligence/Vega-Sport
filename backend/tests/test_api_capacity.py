@@ -71,6 +71,10 @@ class ApiCapacityTest(unittest.TestCase):
         self.assertGreaterEqual(self.idle_ms, 30_000)
         self.assertLessEqual(self.idle_ms, 120_000)
 
+    def test_backend_memory_is_one_full_vcpu(self):
+        backend = one(r"\n  Backend:\n    Type: AWS::Lambda::Function\n((?:    [^\n]*\n)+)", TEMPLATE, "Backend function")
+        self.assertEqual(int(one(r"\n      MemorySize: (\d+)\n", backend, "Backend MemorySize")), 1769)
+
 
 if __name__ == "__main__":
     unittest.main()

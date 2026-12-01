@@ -72,9 +72,9 @@ Resources:
       Runtime: nodejs24.x
       Architectures: [arm64]
       Handler: index.handler
-      # The function's processor share follows its memory. It builds and compresses its
-      # answers itself (6.6 MB for a position group's players): twice the share of 512.
-      MemorySize: 1024
+      # The function's processor share follows its memory: 1769 MB gives 1 full vCPU on arm64
+      # for faster cold starts, JSON building, and Brotli compression (within Always-Free GB-s).
+      MemorySize: 1769
       Timeout: 25
       # Always limited: without it the account's limit (1000) is the function's, and the
       # login's connections ran out at the thirteenth copy (20 November 2026).
@@ -232,6 +232,24 @@ Resources:
           AccessControlExposeHeaders:
             Items: [ETag, Content-Length, Cache-Control, Age, X-Cache, X-Data-Source, Server-Timing, Retry-After, X-Amzn-ErrorType]
           OriginOverride: true
+  # Public image copies (data/*): CORS for direct browser reads (avoids /api/crest proxy) plus non-page security headers.
+  MediaHeaders:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: vega-v2-media
+        SecurityHeadersConfig:
+          ContentTypeOptions: {Override: true}
+          StrictTransportSecurity: {AccessControlMaxAgeSec: 63072000, IncludeSubdomains: true, Preload: false, Override: true}
+          FrameOptions: {FrameOption: DENY, Override: true}
+          ReferrerPolicy: {ReferrerPolicy: no-referrer, Override: true}
+          ContentSecurityPolicy: {ContentSecurityPolicy: "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'", Override: true}
+        CorsConfig:
+          AccessControlAllowCredentials: false
+          AccessControlAllowHeaders: {Items: ['*']}
+          AccessControlAllowMethods: {Items: [GET, HEAD, OPTIONS]}
+          AccessControlAllowOrigins: {Items: ['*']}
+          OriginOverride: true
   # The family of each request in the access logs (FAILURE_MODES_OPTIMISATIONS.md GH149; edge-logs.yaml): its route,
   # each identifier written id, else other. Never the path, an identifier, the query, a cookie or a header; the request
   # goes on unchanged (no cache key, header, path or origin changes). backend/api/test/edge-logs.test.mjs runs this code
@@ -343,16 +361,17 @@ Resources:
           - Id: live
             DomainName: !ImportValue vega-v2-live-read-domain
             OriginAccessControlId: !GetAtt OAC.Id
-            CustomOriginConfig: {OriginProtocolPolicy: https-only, OriginSSLProtocols: [TLSv1.2], OriginReadTimeout: 10}
-        # Image copies: immutable, content-addressed (managed CachingOptimized policy).
+            CustomOriginConfig: {OriginProtocolPolicy: https-only, OriginSSLProtocols: [TLSv1.2], OriginReadTimeout: 10, OriginKeepaliveTimeout: 60}
+        # Image copies: immutable, content-addressed (managed CachingOptimized policy) with public CORS (MediaHeaders).
         CacheBehaviors:
           - PathPattern: data/*
             TargetOriginId: media
             ViewerProtocolPolicy: redirect-to-https
-            AllowedMethods: [GET, HEAD]
+            AllowedMethods: [GET, HEAD, OPTIONS]
             CachedMethods: [GET, HEAD]
             Compress: false
             CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+            ResponseHeadersPolicyId: !Ref MediaHeaders
           # The live settings a minute (LiveConfigCache), listed before live/* (the first pattern that matches wins).
           - PathPattern: live/config
             TargetOriginId: live

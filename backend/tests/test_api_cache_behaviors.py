@@ -162,6 +162,27 @@ class OriginDecidesTest(unittest.TestCase):
         self.assertEqual({int(c) for c, _ in codes}, {400, 403, 404, 405, 500, 502, 503, 504})
         self.assertEqual({int(t) for _, t in codes}, {0})
 
+    def test_live_origin_keepalive_timeout_is_60(self):
+        distribution = block("Distribution")
+        live_origin = re.search(r"- Id: live\n((?:            .*\n)+)", distribution)
+        self.assertIsNotNone(live_origin, "live origin missing")
+        self.assertIn("OriginKeepaliveTimeout: 60", live_origin.group(1))
+
+    def test_transport_brotli_quality_is_4(self):
+        transport = (ROOT / "infra/aws/transport.mjs").read_text()
+        self.assertRegex(transport, r"\[zlibConstants\.BROTLI_PARAM_QUALITY\]:\s*4\b")
+
+    def test_worker_service_uses_zero_downtime_rolling_deploy(self):
+        worker = (ROOT / "infra/aws/worker.yaml").read_text()
+        service = re.search(r"\n  Service:\n((?:    .*\n|\n)+?)(?=  \S)", worker).group(1)
+        backfill = re.search(r"\n  BackfillService:\n((?:    .*\n|\n)+?)(?=  \S)", worker).group(1)
+        self.assertIn("MinimumHealthyPercent: 100", service)
+        self.assertIn("MaximumPercent: 200", service)
+        self.assertIn("DeploymentCircuitBreaker: {Enable: true, Rollback: true}", service)
+        # Backfill keeps single-task replace (0/100) to share provider pacing.
+        self.assertIn("MinimumHealthyPercent: 0", backfill)
+        self.assertIn("MaximumPercent: 100", backfill)
+
 
 if __name__ == "__main__":
     unittest.main()

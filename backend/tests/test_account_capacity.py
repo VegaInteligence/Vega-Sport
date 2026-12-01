@@ -52,6 +52,11 @@ class AccountCapacityTest(unittest.TestCase):
         self.assertEqual(sum(migrate.CONNECTION_LIMITS.values()), 100)
         self.assertLessEqual(sum(migrate.CONNECTION_LIMITS.values()), 200)
 
+    def test_front_and_store_memory_is_1024(self):
+        for name in ("Front", "Store"):
+            fn = one(rf"\n  {name}:\n    Type: AWS::Lambda::Function\n((?:    [^\n]*\n)+)", TEMPLATE, f"{name} function")
+            self.assertEqual(int(one(r"\n      MemorySize: (\d+)\n", fn, f"{name} MemorySize")), 1024)
+
 
 if __name__ == "__main__":
     unittest.main()
