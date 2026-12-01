@@ -27,7 +27,17 @@ const MATCH = /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/,
   LEAGUE = /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/,
   TEAM = /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/,
   SEASON = /^\d{4}(?:\/\d{4})?$/;
-const PAGE_TTL = 30;
+const PAGE_TTL = 120;
+const FINISHED_STABLE_MS = 48 * 3600 * 1000;
+
+/** Tiered freshness for a match response: finished >48h ago is effectively immutable (3600 s),
+ * recently finished is 120 s, and upcoming/in-play stays 15 s (PERF-API-5). */
+export function finishedMatchTtl(status, kickoffAt, day, now = Date.now()) {
+  if (status !== "finished") return 15;
+  const raw = kickoffAt ?? (day ? `${String(day).slice(0, 10)}T23:59:59Z` : null);
+  const ms = raw instanceof Date ? raw.getTime() : raw ? Date.parse(raw) : NaN;
+  return Number.isFinite(ms) && now - ms > FINISHED_STABLE_MS ? 3600 : 120;
+}
 const digest = (s) => createHash("sha256").update(s).digest("hex");
 const dateOk = (s) => /^\d{4}-\d{2}-\d{2}$/.test(s) && Number.isFinite(Date.parse(s)) && new Date(s).toISOString().slice(0, 10) === s;
 
@@ -373,31 +383,33 @@ export function summaryMatch(r) {
   };
 }
 
-export async function summary(req, mid, read) {
+export async function summary(req, mid, read, clock = Date.now) {
   if (req.method === "HEAD" || req.headers.has("if-none-match")) {
     const [m] = await read(
-      `SELECT g.version||':'||f.revision AS version,d.detail_collected FROM (${publication}) g,api.fixtures f
+      `SELECT g.version||':'||f.revision AS version,d.detail_collected,f.status,f.kickoff_at,f.day FROM (${publication}) g,api.fixtures f
        LEFT JOIN api.match_detail_state d ON d.season_id=f.season_id AND d.match_id=f.match_id
        WHERE f.match_id=api.internal_id('match',$1)`,
       [mid],
     );
     if (!m) reject(404, "Match introuvable.");
+    const ttl = m.detail_collected ? finishedMatchTtl(m.status, m.kickoff_at, m.day, clock()) : 0;
     if (req.method === "HEAD" || matchesEtag(req.headers.get("if-none-match"), tag(req, m.version)))
-      return send(req, null, 200, { etag: tag(req, m.version), ttl: m.detail_collected ? 15 : 0 });
+      return send(req, null, 200, { etag: tag(req, m.version), ttl });
   }
   const [r] = await read(summarySql, [mid]);
   if (!r) reject(404, "Match introuvable.");
   const { state, match } = summaryMatch(r);
   match.summaryVersion = 1;
   match.leadingPlayers = (r.leaders || []).map(camelRow);
+  const ttl = state === "ready" ? finishedMatchTtl(r.fixture.status, r.fixture.kickoff_at, r.fixture.day, clock()) : 0;
   return send(req, { data: { version: 1, state, match } }, 200, {
     etag: tag(req, r.version),
     maxBytes: 256 * 1024,
-    ttl: state === "ready" ? 15 : 0,
+    ttl,
   });
 }
 
-export function createMatchRoute(read) {
+export function createMatchRoute(read, { clock = Date.now } = {}) {
   return async (req, path, params) => {
     if (path === "/api/fixtures") return fixturePage(req, params, read);
     if (path === "/api/fixtures/season") return seasonFixtures(req, params, read);
@@ -405,7 +417,7 @@ export function createMatchRoute(read) {
     if (id) {
       if (!MATCH.test(id[1])) reject(404, "Match introuvable.");
       validateParams(params, []);
-      return summary(req, id[1], read);
+      return summary(req, id[1], read, clock);
     }
     return null;
   };

@@ -125,7 +125,24 @@ const READS = {
   "/api/rankings/club": ["api.club_links", "api.ranking_editions", "api.ranking_entries"],
   "/api/club-links": ["api.club_links"],
 };
-export const RANKING_SPECS = Object.fromEntries(Object.entries(READS).map(([path, reads]) => [path, { family: "catalog", reads, ttl: 60 }]));
+const LONG_RANKING_PATHS = new Set([
+  "/api/rankings/power",
+  "/api/rankings/power/player",
+  "/api/rankings/power/history",
+  "/api/rankings/level",
+  "/api/rankings/level/player",
+  "/api/rankings/award",
+  "/api/rankings/award/player",
+  "/api/rankings/leagues",
+  "/api/rankings/breakouts",
+  "/api/forecasts/season",
+]);
+export const RANKING_SPECS = Object.fromEntries(
+  Object.entries(READS).map(([path, reads]) => [
+    path,
+    { family: "catalog", reads, ttl: path === "/api/forecasts/live" ? 60 : LONG_RANKING_PATHS.has(path) ? 180 : 120 },
+  ]),
+);
 
 export const indexEdition = (e) => ({
   edition: e.edition,
@@ -254,10 +271,30 @@ export function provisionalReason(r) {
  * reference, 76 at 200 points above it, 91 at 400.
  */
 export const outOf100 = (elo, reference) => (elo == null || reference == null ? null : round(100 / (1 + 10 ** (-(elo - reference) / 400)), 1));
-const REFERENCE_LEVEL = `SELECT coalesce(
+export const REFERENCE_LEVEL_SQL = `SELECT coalesce(
     (SELECT avg(level) FROM api.league_levels WHERE universe = 'men' AND linked AND coalesce(tier, 1) = 1),
     (SELECT avg(level) FROM api.league_levels WHERE universe = 'men'))::float8 AS level`;
+const REFERENCE_LEVEL = REFERENCE_LEVEL_SQL;
 const referenceLevel = async (read) => (await read(REFERENCE_LEVEL))[0]?.level ?? null;
+
+export const formatClubPower = (r, reference) => ({
+  rank: r.rank, score: outOf100(r.elo, reference), elo: round(r.elo, 1), eloChange: round(r.elo_change, 1), matches: r.matches, ...clubSeason(r),
+});
+
+export const formatRoleEntry = (r) => ({
+  role: r.role, position: ROLE_LABEL[r.role] ?? r.role, matches: r.matches, minutes: r.minutes,
+  contribution: round(r.total, 2), rate: round(r.rate, 3),
+});
+
+export const formatPlayerPower = (r, roleRows = []) => ({
+  rank: r.rank, score: round(r.score, 1), index: round(r.index, 2), role: r.role, position: ROLE_LABEL[r.role] ?? r.role, roleRank: r.role_rank,
+  ownContribution: round(r.own_total, 2), clubLevel: round(r.level_total, 2), linked: r.linked !== false, topDivision: r.top_division !== false,
+  // A provisional rank: under the minutes bar, in a league whose level is still uncertain, in a
+  // club the base knows in no league, or known by his national team alone (provisionalReason).
+  eligible: r.eligible !== false, provisional: provisionalReason(r) !== null,
+  universe: r.universe ?? "men", inLeague: r.in_league ?? null, provisionalReason: provisionalReason(r),
+  blocks: blocksOf(r), roles: roleRows.map(formatRoleEntry),
+});
 
 export async function powerOf(read, kind, season, ids) {
   const out = new Map();
@@ -267,21 +304,11 @@ export async function powerOf(read, kind, season, ids) {
       read(`SELECT * FROM api.power_clubs WHERE season_id=${SEASON_KEY} AND scope='clubs' AND team_key=ANY(${keysOf("team")})`, [season, ids]),
       referenceLevel(read),
     ]);
-    for (const r of rows)
-      out.set(r.team_id, { rank: r.rank, score: outOf100(r.elo, reference), elo: round(r.elo, 1), eloChange: round(r.elo_change, 1), matches: r.matches, ...clubSeason(r) });
+    for (const r of rows) out.set(r.team_id, formatClubPower(r, reference));
   } else {
     const rows = await read(`SELECT * FROM api.power_players WHERE season_id=${SEASON_KEY} AND player_key=ANY(${keysOf("player")})`, [season, ids]);
     const roles = await rolesOf(read, season, rows.map((r) => r.player_id));
-    for (const r of rows)
-      out.set(r.player_id, {
-        rank: r.rank, score: round(r.score, 1), index: round(r.index, 2), role: r.role, position: ROLE_LABEL[r.role] ?? r.role, roleRank: r.role_rank,
-        ownContribution: round(r.own_total, 2), clubLevel: round(r.level_total, 2), linked: r.linked !== false, topDivision: r.top_division !== false,
-        // A provisional rank: under the minutes bar, in a league whose level is still uncertain, in a
-        // club the base knows in no league, or known by his national team alone (provisionalReason).
-        eligible: r.eligible !== false, provisional: provisionalReason(r) !== null,
-        universe: r.universe ?? "men", inLeague: r.in_league ?? null, provisionalReason: provisionalReason(r),
-        blocks: blocksOf(r), roles: roles.get(r.player_id) ?? [],
-      });
+    for (const r of rows) out.set(r.player_id, { ...formatPlayerPower(r), roles: roles.get(r.player_id) ?? [] });
   }
   return out;
 }
@@ -567,27 +594,61 @@ async function seasonProjection(read, params) {
   validateParams(params, ["competition", "season"]);
   const competition = params.get("competition"), season = params.get("season");
   if (!LEAGUE.test(competition || "") || !/^\d{4}\/\d{4}$/.test(season || "")) reject(400, "Paramètre invalide.");
-  const [edition] = await read("SELECT competition_season_id FROM api.edition_keys WHERE league_id=$1 AND season=$2 ORDER BY competition_season_id DESC LIMIT 1", [competition, season]);
-  if (!edition) reject(404, "Donnée indisponible.");
-  const [teams, places, fixtures, stageRows, opponentRows] = await Promise.all([
-    read("SELECT * FROM api.season_projections WHERE competition_season_id=$1 ORDER BY projected_points DESC, name", [edition.competition_season_id]),
-    read("SELECT team_key, place, probability FROM api.season_projection_places WHERE competition_season_id=$1", [edition.competition_season_id]),
-    read("SELECT * FROM api.schedule_forecasts WHERE competition_season_id=$1 ORDER BY kickoff_at NULLS LAST, match_key", [edition.competition_season_id]),
-    read("SELECT team_key, stage, probability FROM api.cup_stage_odds WHERE competition_season_id=$1", [edition.competition_season_id]),
-    read("SELECT team_key, day, opponent_id, opponent_name, opponent_image, home FROM api.cup_round_opponents WHERE competition_season_id=$1", [edition.competition_season_id]),
-  ]);
-  const stages = cupStages(stageRows);
+  // Batched into one SQL snapshot (PERF-API-3: 7-8 serial/parallel queries -> 1).
+  const [snap] = await read(
+    `WITH ed AS MATERIALIZED (
+       SELECT competition_season_id FROM api.edition_keys
+       WHERE league_id=$1 AND season=$2
+       ORDER BY competition_season_id DESC LIMIT 1
+     ),
+     teams AS MATERIALIZED (
+       SELECT t.* FROM api.season_projections t
+       WHERE t.competition_season_id=(SELECT competition_season_id FROM ed)
+       ORDER BY t.projected_points DESC, t.name
+     ),
+     stages AS MATERIALIZED (
+       SELECT s.team_key, s.stage, s.probability FROM api.cup_stage_odds s
+       WHERE s.competition_season_id=(SELECT competition_season_id FROM ed)
+     ),
+     fmt AS MATERIALIZED (
+       SELECT CASE
+         WHEN NOT EXISTS (SELECT 1 FROM stages) THEN NULL
+         WHEN EXISTS (SELECT 1 FROM stages WHERE stage IN ('top8','playoff','out') AND probability > 0) THEN 'league-phase'
+         WHEN EXISTS (SELECT 1 FROM stages WHERE stage IN ('first','second','third','fourth') AND probability > 0) THEN 'nations'
+         ELSE 'knockout'
+       END AS kind
+     )
+     SELECT
+       (SELECT competition_season_id FROM ed) AS competition_season_id,
+       coalesce((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.projected_points DESC, t.name) FROM teams t), '[]'::jsonb) AS teams,
+       coalesce((SELECT jsonb_agg(jsonb_build_object('team_key', p.team_key, 'place', p.place, 'probability', p.probability))
+         FROM api.season_projection_places p WHERE p.competition_season_id=(SELECT competition_season_id FROM ed)), '[]'::jsonb) AS places,
+       coalesce((SELECT jsonb_agg(to_jsonb(f) ORDER BY f.kickoff_at NULLS LAST, f.match_key)
+         FROM api.schedule_forecasts f WHERE f.competition_season_id=(SELECT competition_season_id FROM ed)), '[]'::jsonb) AS fixtures,
+       coalesce((SELECT jsonb_agg(to_jsonb(s)) FROM stages s), '[]'::jsonb) AS stages,
+       coalesce((SELECT jsonb_agg(jsonb_build_object('team_key', o.team_key, 'day', o.day, 'opponent_id', o.opponent_id,
+         'opponent_name', o.opponent_name, 'opponent_image', o.opponent_image, 'home', o.home))
+         FROM api.cup_round_opponents o
+         WHERE (SELECT kind FROM fmt)='knockout' AND o.competition_season_id=(SELECT competition_season_id FROM ed)), '[]'::jsonb) AS opponents,
+       coalesce((SELECT jsonb_agg(to_jsonb(l)) FROM (
+         SELECT DISTINCT ON (pc.team_key) pc.team_key, pc.elo
+         FROM api.power_clubs pc
+         WHERE (SELECT kind FROM fmt) IN ('knockout','nations')
+           AND pc.team_key=ANY(ARRAY(SELECT team_key FROM teams))
+         ORDER BY pc.team_key, pc.season_id DESC
+       ) l), '[]'::jsonb) AS levels,
+       coalesce((SELECT jsonb_agg(jsonb_build_object('team_key', g.team_key, 'group_name', g.group_name))
+         FROM api.cup_team_groups g
+         WHERE (SELECT kind FROM fmt)='nations' AND g.competition_season_id=(SELECT competition_season_id FROM ed)), '[]'::jsonb) AS groups`,
+    [competition, season],
+  );
+  if (!snap?.competition_season_id || !snap.teams?.length) reject(404, "Donnée indisponible.");
+  const teams = snap.teams, places = snap.places || [], fixtures = snap.fixtures || [];
+  const stages = cupStages(snap.stages || []);
   const format = cupFormat(stages);
-  const opponents = format === "knockout" ? roundOpponents(opponentRows) : new Map();
-  const ranked = format === "knockout" || format === "nations";
-  // A club's Elo, or a nation's (the scope of its own ranking).
-  const levels = ranked
-    ? levelsByTeam(await read("SELECT DISTINCT ON (team_key) team_key, elo FROM api.power_clubs WHERE team_key=ANY($1) ORDER BY team_key, season_id DESC", [teams.map((t) => t.team_key)]))
-    : new Map();
-  const groups = format === "nations"
-    ? groupsByTeam(await read("SELECT team_key, group_name FROM api.cup_team_groups WHERE competition_season_id=$1", [edition.competition_season_id]))
-    : new Map();
-  if (!teams.length) reject(404, "Donnée indisponible.");
+  const opponents = format === "knockout" ? roundOpponents(snap.opponents || []) : new Map();
+  const levels = format === "knockout" || format === "nations" ? levelsByTeam(snap.levels || []) : new Map();
+  const groups = format === "nations" ? groupsByTeam(snap.groups || []) : new Map();
   const next = comingMatches(fixtures);
   // One share per place, 0 for a place the club never reached.
   const shares = new Map(teams.map((team) => [team.team_key, Array(teams.length).fill(0)]));
@@ -758,12 +819,23 @@ async function powerRanking(read, params) {
     // in a provisional league, and the race keeps the others).
     const rows = await read(
       // By the year's own index (index_season): last season's prior plays no part in the award race (power-ranking-v8).
-      `SELECT * FROM api.power_players WHERE season_id=${SEASON_KEY} AND rank IS NOT NULL AND top_division AND eligible AND linked
-       ORDER BY coalesce(index_season, index) DESC NULLS LAST, rank, player_id LIMIT $2`,
+      // Orders by player_key to align with agg.player_power_award_race and inlines roles via LATERAL (PERF-API-3).
+      `SELECT p.*, coalesce(rl.roles, '[]'::jsonb) AS role_rows
+       FROM (
+         SELECT * FROM api.power_players
+         WHERE season_id=${SEASON_KEY} AND rank IS NOT NULL AND top_division AND eligible AND linked
+         ORDER BY coalesce(index_season, index) DESC NULLS LAST, rank, player_key
+         LIMIT $2
+       ) p
+       LEFT JOIN LATERAL (
+         SELECT jsonb_agg(to_jsonb(r) ORDER BY r.minutes DESC, r.role) AS roles
+         FROM api.power_player_roles r
+         WHERE r.season_id=p.season_id AND r.player_key=p.player_key
+       ) rl ON true
+       ORDER BY coalesce(p.index_season, p.index) DESC NULLS LAST, p.rank, p.player_key`,
       [season, limit],
     );
     if (!rows.length) reject(404, "Donnée indisponible.");
-    const roles = await rolesOf(read, season, rows.map((r) => r.player_id));
     return {
       season, kind, method: { version: rows[0].method_version, computedAt: iso(rows[0].computed_at) },
       rows: rows.map((r, i) => ({
@@ -774,16 +846,18 @@ async function powerRanking(read, params) {
         eligible: r.eligible !== false, measured: r.linked !== false, provisional: r.eligible === false || r.linked === false,
         contribution: round(r.total, 2), ownContribution: round(r.own_total, 2), clubLevel: round(r.level_total, 2), rate: round(r.rate, 3),
         contributionPercentile: round(r.total_percentile, 1), ratePercentile: round(r.rate_percentile, 1),
-        blocks: blocksOf(r), roles: roles.get(r.player_id) ?? [],
+        blocks: blocksOf(r), roles: (r.role_rows || []).map(formatRoleEntry),
       })),
     };
   }
-  const [rows, reference] = await Promise.all([
-    read(`SELECT *, count(*) OVER ()::integer AS total FROM api.power_clubs WHERE season_id=${SEASON_KEY} AND scope=$2
-          ORDER BY rank, team_id LIMIT $3 OFFSET $4`, [season, kind, limit, (page - 1) * limit]),
-    referenceLevel(read),
-  ]);
+  const rows = await read(
+    `SELECT c.*, count(*) OVER ()::integer AS total, (${REFERENCE_LEVEL}) AS reference_level
+     FROM api.power_clubs c WHERE c.season_id=${SEASON_KEY} AND c.scope=$2
+     ORDER BY c.rank, c.team_key LIMIT $3 OFFSET $4`,
+    [season, kind, limit, (page - 1) * limit],
+  );
   if (!rows.length) reject(404, "Donnée indisponible.");
+  const reference = rows[0].reference_level ?? null;
   return {
     season, kind, method: { version: rows[0].method_version, computedAt: iso(rows[0].computed_at) },
     ...(kind === "clubs" ? { reference: round(reference, 1) } : { page, limit, total: rows[0].total }),
@@ -814,13 +888,23 @@ async function wholeRanking(read, params, season, limit) {
   const page = Number(pageRaw);
   const where = `season_id=${SEASON_KEY} AND rank IS NOT NULL AND universe=$2${role ? " AND role=$5" : ""}`;
   const values = [season, universe, limit, (page - 1) * limit, ...(role ? [role] : [])];
-  const [rows, [count]] = await Promise.all([
-    read(`SELECT * FROM api.power_players WHERE ${where} ORDER BY ${role ? "role_rank" : "rank"}, player_id LIMIT $3 OFFSET $4`, values),
-    read(`SELECT count(*)::int AS total FROM api.power_players WHERE ${where.replace("$5", "$3")}`, [season, universe, ...(role ? [role] : [])]),
-  ]);
-  if (!count?.total) reject(404, "Donnée indisponible.");
+  // Single query with scalar count + indexed LIMIT/OFFSET (PERF-API-3 / PERF-BDD-5):
+  // unlike count(*) OVER (), PostgreSQL stops the 7-table view join at LIMIT rows using the composite rank index.
+  const rows = await read(
+    `SELECT p.*, (SELECT count(*)::int FROM api.power_players WHERE ${where}) AS total
+     FROM api.power_players p WHERE ${where}
+     ORDER BY ${role ? "p.role_rank" : "p.rank"}, p.player_key LIMIT $3 OFFSET $4`,
+    values,
+  );
+  let total = rows.length ? rows[0].total : 0;
+  if (!rows.length) {
+    if (page === 1) reject(404, "Donnée indisponible.");
+    const [count] = await read(`SELECT count(*)::int AS total FROM api.power_players WHERE ${where.replace("$5", "$3")}`, [season, universe, ...(role ? [role] : [])]);
+    total = count?.total || 0;
+    if (!total) reject(404, "Donnée indisponible.");
+  }
   return {
-    season, kind: "players", scope: "all", universe, role: role ?? null, page, limit, total: count.total,
+    season, kind: "players", scope: "all", universe, role: role ?? null, page, limit, total,
     method: rows.length ? { version: rows[0].method_version, computedAt: iso(rows[0].computed_at) } : null,
     rows: rows.map((r) => ({
       rank: r.rank, roleRank: r.role_rank, playerId: r.player_id, name: r.name, imageUrl: r.image_url ?? null, teamId: r.team_id ?? null,
@@ -854,15 +938,28 @@ async function levelRanking(read, params) {
   const limit = Number(limitRaw), page = Number(pageRaw);
   const where = `season_id=${SEASON_KEY} AND universe=$2${position ? " AND position=$3" : ""}`;
   const values = [season, universe, ...(position ? [position] : [])];
-  const [rows, [count]] = await Promise.all([
-    read(`SELECT * FROM api.player_levels WHERE ${where} ORDER BY rank, player_id LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
-      [...values, limit, (page - 1) * limit]),
-    read(`SELECT count(*)::int AS total, max(version) AS version, max(computed_at) AS computed_at FROM api.player_levels WHERE ${where}`, values),
-  ]);
-  if (!count?.total) reject(404, "Donnée indisponible.");
+  const rows = await read(
+    `SELECT p.*, (SELECT count(*)::int FROM api.player_levels WHERE ${where}) AS total
+     FROM api.player_levels p WHERE ${where}
+     ORDER BY p.rank, p.player_key LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
+    [...values, limit, (page - 1) * limit],
+  );
+  let total, version, computedAt;
+  if (rows.length) {
+    total = rows[0].total;
+    version = rows[0].version;
+    computedAt = iso(rows[0].computed_at);
+  } else {
+    if (page === 1) reject(404, "Donnée indisponible.");
+    const [count] = await read(`SELECT count(*)::int AS total, max(version) AS version, max(computed_at) AS computed_at FROM api.player_levels WHERE ${where}`, values);
+    if (!count?.total) reject(404, "Donnée indisponible.");
+    total = count.total;
+    version = count.version;
+    computedAt = iso(count.computed_at);
+  }
   return {
-    season, universe, position: position ?? null, page, limit, total: count.total,
-    method: { version: count.version, computedAt: iso(count.computed_at) },
+    season, universe, position: position ?? null, page, limit, total,
+    method: { version, computedAt },
     rows: rows.map((r) => ({
       rank: r.rank, positionRank: r.position_rank, playerId: r.player_id, name: r.name, imageUrl: r.image_url ?? null, teamId: r.team_id ?? null,
       team: r.team ?? null, teamImageUrl: r.team_image_url ?? null, position: POSITION_LABEL[r.position] ?? r.position, positionKey: r.position,
@@ -907,13 +1004,27 @@ async function awardRanking(read, params) {
     reject(400, "Paramètre invalide.");
   const limit = Number(limitRaw), page = Number(pageRaw);
   const where = `season_id=${SEASON_KEY} AND rank IS NOT NULL`;
-  const [rows, [count]] = await Promise.all([
-    read(`SELECT * FROM api.award_race WHERE ${where} ORDER BY rank, player_id LIMIT $2 OFFSET $3`, [season, limit, (page - 1) * limit]),
-    read(`SELECT count(*)::int AS total, max(version) AS version, max(computed_at) AS computed_at FROM api.award_race WHERE ${where}`, [season]),
-  ]);
-  if (!count?.total) reject(404, "Donnée indisponible.");
+  const rows = await read(
+    `SELECT p.*, (SELECT count(*)::int FROM api.award_race WHERE ${where}) AS total
+     FROM api.award_race p WHERE ${where}
+     ORDER BY p.rank, p.player_key LIMIT $2 OFFSET $3`,
+    [season, limit, (page - 1) * limit],
+  );
+  let total, version, computedAt;
+  if (rows.length) {
+    total = rows[0].total;
+    version = rows[0].version;
+    computedAt = iso(rows[0].computed_at);
+  } else {
+    if (page === 1) reject(404, "Donnée indisponible.");
+    const [count] = await read(`SELECT count(*)::int AS total, max(version) AS version, max(computed_at) AS computed_at FROM api.award_race WHERE ${where}`, [season]);
+    if (!count?.total) reject(404, "Donnée indisponible.");
+    total = count.total;
+    version = count.version;
+    computedAt = iso(count.computed_at);
+  }
   return {
-    season, page, limit, total: count.total, method: { version: count.version, computedAt: iso(count.computed_at) },
+    season, page, limit, total, method: { version, computedAt },
     rows: rows.map((r) => ({
       rank: r.rank, playerId: r.player_id, name: r.name, imageUrl: r.image_url ?? null, teamId: r.team_id ?? null, team: r.team ?? null,
       teamImageUrl: r.team_image_url ?? null, position: POSITION_LABEL[r.position] ?? r.position, score: round(r.score, 1),

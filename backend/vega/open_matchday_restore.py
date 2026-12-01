@@ -146,6 +146,12 @@ REFS = {
 # 195 (GH #330 / VI-185) adds core.match_redirects (old_match_id, match_id REFERENCES core.matches ON DELETE CASCADE,
 # both checked for occupancy in ADDED_DEPENDENCIES), updates api.internal_id('match', ...) for historical keys and
 # retired m_v* redirects, and filters merged entities on api.search; no column of core.matches or agg.power_runs.
+# 196 (GH #340 / VI-187) adds tx-local GUC caching to ops.reject_removed_archive_reference(), optimizes
+# ops.scoped_data_version (preserving pg_partition_tree), sets fillfactor/autovacuum reloptions on bulk-rewritten
+# agg.* tables, rewrites hot api views and api.nation_list/api.nation_summary to join core.provider_ids instead of
+# api.public_id(), adds composite ranking/Elo indexes, eliminates double scans in api.player_appearances, and adds
+# ops.elo_input_watermark()/ops.drain_dirty_editions(); no column of core.matches or agg.power_runs and no new table
+# naming a match.
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
@@ -159,7 +165,8 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "187_core_providers_fbref_understat.sql", "188_pannadata_native_tables.sql",
                     "189_bdd_optimisations.sql", "190_player_replacement_performance.sql",
                     "191_site_speed_optimisations.sql", "192_worker_optimisations.sql",
-                    "193_player_merges.sql", "194_match_forecast_log.sql", "195_zero_duplicate_redirects.sql")
+                    "193_player_merges.sql", "194_match_forecast_log.sql", "195_zero_duplicate_redirects.sql",
+                    "196_perf_bdd_worker_api.sql")
 
 
 class Refusal(RuntimeError):

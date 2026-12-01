@@ -16,7 +16,7 @@
  * (api.power_clubs: rank, Elo, Elo change, matches), or null.
  */
 import { reject, validateParams } from "../http.mjs";
-import { powerOf } from "./rankings.mjs";
+import { formatClubPower, REFERENCE_LEVEL_SQL } from "./rankings.mjs";
 import {
   bindValue,
   finiteSql,
@@ -262,7 +262,11 @@ ${optional},payload AS (${final})
 SELECT publication.*,(SELECT count(*)::int FROM filtered) total,
  coalesce((SELECT jsonb_agg(to_jsonb(p)-'result_order'-'internal_team_id' ORDER BY result_order) FROM payload p),'[]'::jsonb) clubs,
  coalesce((SELECT jsonb_agg(country ORDER BY country) FROM (SELECT DISTINCT country FROM clubs) c),'[]'::jsonb) countries,
- coalesce((SELECT jsonb_agg(league_id ORDER BY league_id) FROM (SELECT DISTINCT league_id FROM competition_counts) c),'[]'::jsonb) competition_ids
+ coalesce((SELECT jsonb_agg(league_id ORDER BY league_id) FROM (SELECT DISTINCT league_id FROM competition_counts) c),'[]'::jsonb) competition_ids,
+ coalesce((SELECT jsonb_agg(to_jsonb(pc)) FROM api.power_clubs pc
+   WHERE pc.season_id=${sid}::smallint AND pc.scope='clubs'
+     AND pc.team_key=ANY(ARRAY(SELECT internal_team_id FROM page))),'[]'::jsonb) power,
+ (${REFERENCE_LEVEL_SQL}) reference_level
 FROM publication`;
   return { sql, values };
 }
@@ -294,24 +298,32 @@ export function clubReadRecord(row, analysis) {
   };
 }
 
+const seasonTtl = (season, now) => {
+  const endYear = Number(String(season || "").slice(-4));
+  return Number.isFinite(endYear) && endYear > 0 && endYear < new Date(now).getUTCFullYear() ? 3600 : 120;
+};
+
 export function createClubReadRoute(read, clock = Date.now) {
   return async (req, path, params) => {
     if (path !== "/api/read/clubs") return null;
     if (!["GET", "HEAD"].includes(req.method)) reject(405, "Méthode non autorisée.");
     const filters = parseClubRead(params);
+    const now = clock();
+    const ttl = seasonTtl(filters.scope.season, now);
     const versioned = versionParam(params);
     const gate = versioned
-      ? versionGate(req, params, await scopeVersion(read, "clubs-v1", filters.scope, clock()), { ttl: 60 })
+      ? versionGate(req, params, await scopeVersion(read, "clubs-v1", filters.scope, now), { ttl })
       : null;
     if (gate?.unchanged) return gate.unchanged;
-    const validated = versioned ? null : await readValidator(req, params, filters.scope, read);
+    const validated = versioned ? null : await readValidator(req, params, filters.scope, read, { ttl });
     if (validated) return validated;
     const { sql, values } = clubReadQuery(filters, params, await resolveEditions(read, filters.scope));
     const [snapshot] = await read(sql, values);
     const total = Number(snapshot?.total || 0);
     const clubs = (snapshot?.clubs || []).map((row) => clubReadRecord(row, filters.analysis));
-    // Each club's power ranking of the season (its Elo strength, rankings.mjs).
-    const power = await powerOf(read, "clubs", filters.scope.season, clubs.map((c) => c.id));
+    // Each club's power ranking of the season (inlined from api.power_clubs, PERF-API-3).
+    const reference = snapshot?.reference_level ?? null;
+    const power = new Map((snapshot?.power || []).map((r) => [r.team_id, formatClubPower(r, reference)]));
     for (const c of clubs) c.power = power.get(c.id) ?? null;
     return readResponse(
       req,
@@ -324,7 +336,8 @@ export function createClubReadRoute(read, clock = Date.now) {
       {
         pagination: { page: filters.page, limit: filters.limit, total, pages: Math.max(1, Math.ceil(total / filters.limit)) },
         maxBytes: 1024 * 1024,
-        ...(gate && { ttl: 60, version: gate.version, etag: gate.etag }),
+        ttl,
+        ...(gate && { version: gate.version, etag: gate.etag }),
       },
     );
   };

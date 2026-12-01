@@ -359,7 +359,7 @@ test("GH137A-n: every base table PostgreSQL reads for a route is in its declared
 test("GH137A-p: a match's display, 304 with its answer's freshness", { skip }, async () => {
   const path = "/api/matches/m_aaaaa1/players/display";
   const finished = await fresh().ask(path);
-  assert.match(finished.cache, /s-maxage=60\b/);
+  assert.match(finished.cache, /s-maxage=3600\b/);
   const fast = await fresh().ask(path, { "if-none-match": finished.etag });
   assert.deepEqual([fast.status, fast.cache], [304, finished.cache]);
   assert.ok(versionOnly(fast));

@@ -430,7 +430,7 @@ class WorkerTest(unittest.TestCase):
             x("""INSERT INTO core.matches(id,competition_season_id,season_id,source,status,home_team_id,away_team_id,home_score,away_score,match_date,kickoff_at,updated_at)
                  VALUES (%s,%s,%s,'pitchapi','finished',900,901,1,0,%s,%s,%s)""", (edition, edition, s, played.date(), played, played))
             x("INSERT INTO agg.calc_runs(kind,model_version,cohort_definition,status,started_at,finished_at) VALUES ('levels','m',%s,'published',%s,%s)",
-              (f"season:{s}", noon - timedelta(hours=2), noon - timedelta(hours=2)))
+              (f"season:{s}", noon - RECOMPUTE_AFTER - timedelta(minutes=10), noon - RECOMPUTE_AFTER - timedelta(minutes=10)))
             x("INSERT INTO agg.power_runs(kind,season_id,method_version,status,linked_leagues) VALUES ('players',%s,%s,'published',0)", (s, METHOD_VERSION))
             # Its breakouts were looked for with that ranking (088): the season is not due for them either.
             x("INSERT INTO agg.breakout_runs(season_id,version,candidates,flagged) VALUES (%s,%s,0,0)", (s, BREAKOUT_VERSION))
@@ -448,7 +448,7 @@ class WorkerTest(unittest.TestCase):
         # The same when a league has joined the common scale since the ranking was computed
         # (the ranking read none on it; there is one now): the recent season follows, the old one does not.
         x("UPDATE agg.power_runs SET method_version=%s WHERE kind='players'", (METHOD_VERSION,))
-        x("UPDATE agg.calc_runs SET started_at=%(t)s, finished_at=%(t)s WHERE cohort_definition=%(c)s", {"t": noon - timedelta(hours=2), "c": f"season:{season}"})
+        x("UPDATE agg.calc_runs SET started_at=%(t)s, finished_at=%(t)s WHERE cohort_definition=%(c)s", {"t": noon - RECOMPUTE_AFTER - timedelta(minutes=10), "c": f"season:{season}"})
         self.assertEqual(due_seasons(self.db, noon), [])
         run = x("INSERT INTO agg.power_runs(kind,method_version,status) VALUES ('elo',%s,'published') RETURNING id", (METHOD_VERSION,)).fetchone()[0]
         x("INSERT INTO agg.league_levels(competition_id,entry_level,level,teams,links,linked,run_id) VALUES (900,1500,1500,2,12,true,%s)", (run,))

@@ -55,7 +55,7 @@ class Vague3InfraOptimisationsTest(unittest.TestCase):
 
         self.assertEqual(
             migrate.ROLE_WORK_MEM,
-            {"collect": "16MB", "calc": "32MB", "read": "8MB", "account": "8MB", "panna": "32MB"},
+            {"collect": "16MB", "calc": "32MB", "read": "4MB", "account": "4MB", "panna": "32MB"},
         )
         self.assertIn("ALTER ROLE {} SET work_mem = {}", MIGRATE)
 

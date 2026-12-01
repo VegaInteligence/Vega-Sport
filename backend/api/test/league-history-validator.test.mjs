@@ -74,7 +74,7 @@ test("GH137-a GH137-f unchanged: a 304 in one statement that returns no row of t
   assert.equal(again.headers.get("etag"), tag);
   assert.equal(statements.length, 1);
   assert.ok(statements[0] < 400, `the revalidation's statement returned ${statements[0]} bytes`);
-  assert.match(again.headers.get("cache-control"), /^public, max-age=0, s-maxage=3600/);
+  assert.match(again.headers.get("cache-control"), /^public, max-age=300, s-maxage=3600/);
 });
 
 test("GH137-f a stale tag: the corrected answer and its tag from one statement", { skip }, async () => {

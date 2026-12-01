@@ -5,6 +5,8 @@ reflected exactly. A dirty row is cleared only if its revision did not move whil
 scope was being computed; a newer correction therefore always triggers another pass.
 """
 
+import time
+
 from psycopg import sql
 
 from .club_indicators import PAIRED, paired_columns
@@ -431,7 +433,14 @@ def refresh_game_states(conn, cs, sid, teams=None):
         )
 
 
-def _refresh_competition_season_locked(conn, cs, sid, *, players=None, teams=None):
+# Whole-edition rollups (performance_distribution, player_list) are debounced during rapid
+# incremental match updates (PERF-WRK-4): flush once an edition has been quiet for
+# ROLLUP_QUIET_SECONDS or has waited ROLLUP_MAX_AGE_SECONDS since its first dirty pass.
+ROLLUP_QUIET_SECONDS = 30.0
+ROLLUP_MAX_AGE_SECONDS = 120.0
+
+
+def _refresh_competition_season_locked(conn, cs, sid, *, players=None, teams=None, defer_rollups=False):
     full = players is None and teams is None
     pairs = sorted(players or [])
     player_args = {
@@ -472,32 +481,65 @@ def _refresh_competition_season_locked(conn, cs, sid, *, players=None, teams=Non
         conn.execute(STANDINGS_STALE_SQL, {"cs": cs})
     if full or teams:
         refresh_game_states(conn, cs, sid, None if teams is None else set(teams))
-    if full or pairs:
+    if (full or pairs) and not defer_rollups:
         # The peers of a performance (055): the edition's histogram follows its statistics.
         conn.execute("SELECT agg.refresh_performance_distribution(%s)", (cs,))
         # The player list (060): the edition's rows per player follow its appearances.
         conn.execute("SELECT agg.refresh_player_list(%s)", (cs,))
 
 
-def refresh_competition_season(conn, cs, *, players=None, teams=None, _locked=False):
+def refresh_competition_season(conn, cs, *, players=None, teams=None, _locked=False, defer_rollups=False):
     """Recompute one competition-season; players/teams None means every one of them."""
     sid = conn.execute(
         "SELECT season_id FROM core.competition_seasons WHERE id=%s", (cs,)
     ).fetchone()[0]
     if _locked:
-        _refresh_competition_season_locked(conn, cs, sid, players=players, teams=teams)
+        _refresh_competition_season_locked(conn, cs, sid, players=players, teams=teams, defer_rollups=defer_rollups)
         return
     with conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(92002, %s)", (cs,))
-        _refresh_competition_season_locked(conn, cs, sid, players=players, teams=teams)
+        _refresh_competition_season_locked(conn, cs, sid, players=players, teams=teams, defer_rollups=defer_rollups)
 
 
-def process_dirty(conn, *, limit=500):
+def flush_deferred_rollups(
+    conn,
+    deferred_rollups,
+    *,
+    now=None,
+    force=False,
+    quiet_seconds=ROLLUP_QUIET_SECONDS,
+    max_age_seconds=ROLLUP_MAX_AGE_SECONDS,
+):
+    """Flush debounced whole-edition rollups once quiet or max-age windows elapse (or force=True)."""
+    if not deferred_rollups:
+        return 0
+    ts = time.monotonic() if now is None else now
+    due = []
+    for cs, stamp in sorted(deferred_rollups.items()):
+        first_seen, last_seen = stamp if isinstance(stamp, tuple) else (stamp, stamp)
+        if force or (ts - last_seen) >= quiet_seconds or (ts - first_seen) >= max_age_seconds:
+            due.append(cs)
+    flushed = 0
+    for cs in due:
+        with conn.transaction():
+            if force:
+                conn.execute("SELECT pg_advisory_xact_lock(92002, %s)", (cs,))
+            elif not conn.execute("SELECT pg_try_advisory_xact_lock(92002, %s)", (cs,)).fetchone()[0]:
+                continue
+            conn.execute("SELECT agg.refresh_performance_distribution(%s)", (cs,))
+            conn.execute("SELECT agg.refresh_player_list(%s)", (cs,))
+        deferred_rollups.pop(cs, None)
+        flushed += 1
+    return flushed
+
+
+def process_dirty(conn, *, limit=500, deferred_rollups=None, now=None):
     """Drain ops.dirty_scopes; returns the number of scopes processed.
 
     Uses non-blocking pg_try_advisory_xact_lock(92002, cs) per edition so two concurrent
     workers never serialize and recompute the same edition back-to-back while never blocking
-    Store._dirty() writes on ops.dirty_scopes (#159).
+    Store._dirty() writes on ops.dirty_scopes (#159). When `deferred_rollups` dict is passed,
+    incremental player passes defer whole-edition rollups to `flush_deferred_rollups()` (PERF-WRK-4).
     """
     claimed = conn.execute(
         """SELECT id, scope_kind, player_id, team_id, competition_season_id, revision
@@ -518,11 +560,12 @@ def process_dirty(conn, *, limit=500):
             work["teams"].add(team)
     processed = 0
     for cs, work in sorted(by_edition.items()):
+        defer = deferred_rollups is not None and not work["full"] and bool(work["players"])
         with conn.transaction():
             if not conn.execute("SELECT pg_try_advisory_xact_lock(92002, %s)", (cs,)).fetchone()[0]:
                 continue
             if work["full"]:
-                refresh_competition_season(conn, cs, _locked=True)
+                refresh_competition_season(conn, cs, _locked=True, defer_rollups=False)
             else:
                 refresh_competition_season(
                     conn,
@@ -530,6 +573,7 @@ def process_dirty(conn, *, limit=500):
                     players=work["players"],
                     teams=work["teams"] | {t for _, t in work["players"]},
                     _locked=True,
+                    defer_rollups=defer,
                 )
             # In the collector's order of marking (store.dirty_scope_order), never oldest first.
             for ident, kind, player, team, _, revision in sorted(
@@ -554,4 +598,12 @@ def process_dirty(conn, *, limit=500):
                     (kind, ident),
                 )
             processed += len(work["rows"])
+        if deferred_rollups is not None:
+            if defer:
+                ts = time.monotonic() if now is None else now
+                prev = deferred_rollups.get(cs)
+                first_seen = prev[0] if isinstance(prev, tuple) else (prev if prev is not None else ts)
+                deferred_rollups[cs] = (first_seen, ts)
+            elif work["full"]:
+                deferred_rollups.pop(cs, None)
     return processed

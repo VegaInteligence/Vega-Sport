@@ -47,10 +47,13 @@ ACCOUNT_MARGIN = 2
 PANNA_CONNECTIONS = 4
 CONNECTION_LIMITS = {"collect": 6, "calc": 4, "read": 2 * 32 + READ_MARGIN, "account": 2 * 8 + ACCOUNT_MARGIN,
                      "panna": PANNA_CONNECTIONS}
-# Per-login work_mem (GH #181): set on the login role (vega_v2_*), never on group roles (which PostgreSQL ignores at login).
-# Calibrated from production RDS temporary-file logs (25-37 MB spills on calc, 10.8 MB on collect) while staying well under
-# db.t4g.medium's 4 GB RAM across concurrent read copies.
-ROLE_WORK_MEM = {"collect": "16MB", "calc": "32MB", "read": "8MB", "account": "8MB", "panna": "32MB"}
+# Per-login work_mem (GH #181, updated in GH #340 / PERF-BDD-1): set on the login role (vega_v2_*),
+# never on group roles (which PostgreSQL ignores at login). Keeps Vague 3's spill-safe budgets for
+# single-writer worker roles (calc=32MB, collect=16MB, panna=32MB) while tightening high-concurrency
+# Lambda roles (read=4MB, account=4MB) and disabling JIT + parallel workers on all login roles to stop
+# LLVM/relcache RSS bloat & swap pressure on db.t4g.medium (4 GB RAM, 2 vCPU).
+ROLE_WORK_MEM = {"collect": "16MB", "calc": "32MB", "read": "4MB", "account": "4MB", "panna": "32MB"}
+ROLE_SESSION_DEFAULTS = (("jit", "off"), ("max_parallel_workers_per_gather", "0"))
 ACCOUNT_SQL = Path(__file__).resolve().parents[1] / "account" / "sql"
 ACCOUNT_LOCK = "SELECT pg_advisory_xact_lock(hashtext('vega-account-migrations'))"
 PANNA_SQL = Path(__file__).resolve().parents[1] / "panna" / "sql"
@@ -229,6 +232,8 @@ def ensure_logins(conn, env):
             conn.execute(sql.SQL("GRANT {} TO {}").format(sql.Identifier(f"vega_{role}"), sql.Identifier(login)))
             conn.execute(sql.SQL("ALTER ROLE {} CONNECTION LIMIT {}").format(sql.Identifier(login), sql.Literal(CONNECTION_LIMITS[role])))
             conn.execute(sql.SQL("ALTER ROLE {} SET work_mem = {}").format(sql.Identifier(login), sql.Literal(ROLE_WORK_MEM[role])))
+            for param, value in ROLE_SESSION_DEFAULTS:
+                conn.execute(sql.SQL("ALTER ROLE {} SET {} = {}").format(sql.Identifier(login), sql.Identifier(param), sql.Literal(value)))
     return [login for _, login, _ in rows]
 
 

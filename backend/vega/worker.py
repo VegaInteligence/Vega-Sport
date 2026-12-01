@@ -60,13 +60,13 @@ def _now():
 
 
 # A season whose matches changed after its last daily models waits this long before the
-# models run again (a backfill writes a season's matches for hours).
-RECOMPUTE_AFTER = timedelta(hours=1)
+# models run again (a backfill writes a season's matches for hours; raised to 6h in GH #340
+# PERF-WRK-1 to eliminate hourly full-history recomputes on db.t4g.medium).
+RECOMPUTE_AFTER = timedelta(hours=6)
 # The same for a season without a match in the last 30 days. A backfill writes a few hundred
 # matches an hour into such a season for days, and each pass is its whole player ranking
-# again: at RECOMPUTE_AFTER, two seasons being backfilled were each computed every hour
-# (13 November 2026).
-RECOMPUTE_PAST_AFTER = timedelta(hours=6)
+# again: at 1h, two seasons being backfilled were each computed every hour (13 November 2026).
+RECOMPUTE_PAST_AFTER = timedelta(hours=12)
 # A step of the daily pass that failed waits this long before it is tried again. Without
 # the wait a season whose models fail stays due, and every planning round runs the Elo of
 # every match again before failing at the same place.
@@ -235,6 +235,10 @@ _COMPLEMENTARY = """FROM core.matches m JOIN core.competition_seasons cs ON cs.i
                       AND m.home_team_id IS NOT NULL AND m.away_team_id IS NOT NULL AND m.match_date IS NOT NULL"""
 
 
+# Process-local cache of the last verified clean Elo orphan anti-join watermark, keyed by (dbname, run_id) (PERF-WRK-2).
+_ELO_CLEAN_WATERMARK = {}
+
+
 def elo_due(conn):
     """Whether the Elo is older than the population it would read now, apart from the native seasons (due_seasons,
     with their own waits): a complementary match (Open Matchday, the cup sources) written or changed after the last
@@ -244,24 +248,46 @@ def elo_due(conn):
     agg.nation_elo_runs, a run from before 168 having none; §51, §53: once after a change), or a run that read
     other national teams (power.NATION_SET against the run's count and md5, a run from before 170 having none; §55: a
     team flagged, unflagged or merged).
-    Without a run, any complementary match. FAILURE_MODES.md §37 (E04k)."""
+    Without a run, any complementary match. FAILURE_MODES.md §37 (E04k); PERF-WRK-2 skips the full anti-join when
+    ops.elo_input_watermark() has not moved since the last clean check for the same published run."""
     from . import power
 
-    return conn.execute(
+    row = conn.execute(
         f"""WITH run AS (SELECT id, started_at FROM agg.power_runs WHERE kind = 'elo' AND status = 'published'
                          ORDER BY id DESC LIMIT 1)
-            SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM run) THEN EXISTS (SELECT 1 {_COMPLEMENTARY})
-              ELSE EXISTS (SELECT 1 {_COMPLEMENTARY} AND m.updated_at > (SELECT started_at FROM run))
-                OR (SELECT n.version FROM agg.nation_elo_runs n WHERE n.run_id = (SELECT id FROM run)) IS DISTINCT FROM %s
-                OR (SELECT ROW(n.national_teams, n.national_teams_md5) FROM agg.nation_elo_runs n WHERE n.run_id = (SELECT id FROM run))
-                   IS DISTINCT FROM (SELECT ROW(p.count, p.md5) FROM ({power.NATION_SET}) p(count, md5))
-                OR EXISTS (SELECT 1 FROM agg.team_elo e WHERE e.run_id IS DISTINCT FROM (SELECT id FROM run))
-                OR EXISTS (SELECT 1 FROM agg.team_elo e WHERE NOT EXISTS (
-                     SELECT 1 FROM core.matches m JOIN core.competition_seasons cs ON cs.id = m.competition_season_id AND cs.archive_key IS NULL
-                     WHERE m.id = e.match_id AND m.season_id = e.season_id AND m.status = 'finished'
-                       AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL))
-              END""", (power.NATION_ELO_VERSION,)
+            SELECT (SELECT id FROM run),
+                   CASE WHEN NOT EXISTS (SELECT 1 FROM run) THEN EXISTS (SELECT 1 {_COMPLEMENTARY})
+                     ELSE EXISTS (SELECT 1 {_COMPLEMENTARY} AND m.updated_at > (SELECT started_at FROM run))
+                       OR (SELECT n.version FROM agg.nation_elo_runs n WHERE n.run_id = (SELECT id FROM run)) IS DISTINCT FROM %s
+                       OR (SELECT ROW(n.national_teams, n.national_teams_md5) FROM agg.nation_elo_runs n WHERE n.run_id = (SELECT id FROM run))
+                          IS DISTINCT FROM (SELECT ROW(p.count, p.md5) FROM ({power.NATION_SET}) p(count, md5))
+                       OR EXISTS (SELECT 1 FROM agg.team_elo e WHERE e.run_id <> (SELECT id FROM run) OR e.run_id IS NULL)
+                   END""",
+        (power.NATION_ELO_VERSION,),
+    ).fetchone()
+    run_id, fast_due = row[0], row[1]
+    if run_id is None or fast_due:
+        return bool(fast_due)
+    watermark = None
+    try:
+        wm_row = conn.execute("SELECT ops.elo_input_watermark()").fetchone()
+        watermark = wm_row[0] if wm_row else None
+    except psycopg.errors.UndefinedFunction:
+        watermark = None
+    cache_key = (getattr(getattr(conn, "info", None), "dbname", None), run_id)
+    if watermark is not None and _ELO_CLEAN_WATERMARK.get(cache_key) == watermark:
+        return False
+    orphan = conn.execute(
+        """SELECT EXISTS (SELECT 1 FROM agg.team_elo e WHERE NOT EXISTS (
+             SELECT 1 FROM core.matches m JOIN core.competition_seasons cs ON cs.id = m.competition_season_id AND cs.archive_key IS NULL
+             WHERE m.id = e.match_id AND m.season_id = e.season_id AND m.status = 'finished'
+               AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL))"""
     ).fetchone()[0]
+    if not orphan and watermark is not None:
+        if len(_ELO_CLEAN_WATERMARK) >= 64:
+            _ELO_CLEAN_WATERMARK.clear()
+        _ELO_CLEAN_WATERMARK[cache_key] = watermark
+    return bool(orphan)
 
 
 # Appearances a base must hold before a return curve is looked for (returns.py): below, no
@@ -336,6 +362,7 @@ class Worker:
         self._probable = None  # when our probable elevens were last computed (probable.refresh, §61)
         self._retry_at = {}  # step of the daily pass that failed -> when it is tried again
         self._persisted_retry_at = {}  # persisted step name -> retry_at loaded from ops.daily_steps (#164)
+        self._deferred_rollups = {}  # competition_season_id -> (first_seen, last_seen) monotonic timestamps (PERF-WRK-4)
         # SideProcess when the daily pass and the image copies run in a process of their own.
         self.side_process = None
         # SideProcess of the dedicated aggregate calculator (--calc-work process, #159).
@@ -572,12 +599,27 @@ class Worker:
     # ended the process; the task started again, ran the daily pass before its first job,
     # failed at the same place, and collected nothing for as long as the season stayed due.
 
-    def calculate(self, limit=500):
-        """Season aggregates first, then the cohorts they changed (debounced)."""
+    def calculate(self, limit=500, *, defer_rollups=False, clock=time.monotonic):
+        """Season aggregates first, then fast dirty-edition drains, then debounced cohorts."""
         started = time.monotonic()
         try:
-            done = calculator.process_dirty(self.calc_conn, limit=limit)
-            total = done + models.process_cohorts(self.calc_conn, min_age_seconds=self.cohort_delay)
+            now = clock()
+            done = calculator.process_dirty(
+                self.calc_conn,
+                limit=limit,
+                deferred_rollups=self._deferred_rollups if defer_rollups else None,
+                now=now,
+            )
+            drained = 0
+            try:
+                row = self.calc_conn.execute("SELECT ops.drain_dirty_editions()").fetchone()
+                drained = int(row[0] or 0) if row else 0
+            except psycopg.errors.UndefinedFunction:
+                drained = 0
+            flushed = 0
+            if defer_rollups and self._deferred_rollups:
+                flushed = calculator.flush_deferred_rollups(self.calc_conn, self._deferred_rollups, now=clock())
+            total = done + drained + flushed + models.process_cohorts(self.calc_conn, min_age_seconds=self.cohort_delay)
             if total:
                 emit_metric("calculate", (time.monotonic() - started) * 1000, outcome="ok")
             return total
@@ -1347,10 +1389,12 @@ def _db_version_token(conn):
         return None
 
 
-def side_loop(worker, *, stop, daily_every=SIDE_DAILY_EVERY, media_every=SIDE_MEDIA_EVERY, idle_max=SIDE_IDLE_MAX, sleep=time.sleep, clock=time.monotonic):
+def side_loop(worker, *, stop, daily_every=SIDE_DAILY_EVERY, media_every=SIDE_MEDIA_EVERY, idle_max=SIDE_IDLE_MAX, sleep=time.sleep, clock=time.monotonic, recycle=None):
     """The side work of a worker, until `stop`: the daily pass and the image copies, each
     on its rhythm. Skips unchanged idle checks up to `idle_max` when ops.version_total()
-    and UTC date have not moved (#165). Ends with psycopg.OperationalError when the DB is lost."""
+    and UTC date have not moved (#165). Calls optional `recycle()` after each daily pass so
+    long-lived side-work backends release heap/relcache memory on db.t4g.medium (PERF-WRK-5).
+    Ends with psycopg.OperationalError when the DB is lost."""
     last_daily = last_media = float("-inf")
     last_version = None
     last_day = None
@@ -1376,6 +1420,8 @@ def side_loop(worker, *, stop, daily_every=SIDE_DAILY_EVERY, media_every=SIDE_ME
                 last_daily = clock()  # counted from the end, as the planning round
                 last_version = cur_version
                 last_day = cur_day
+                if recycle is not None and not stop():
+                    recycle()
         if tick - last_media >= media_every:
             worker.mirror()
             last_media = tick
@@ -1383,18 +1429,29 @@ def side_loop(worker, *, stop, daily_every=SIDE_DAILY_EVERY, media_every=SIDE_ME
 
 
 def calc_loop(worker, *, stop, every=CALC_EVERY, sleep=time.sleep, clock=time.monotonic):
-    """Dedicated lightweight aggregate & cohort calculator process (#159)."""
+    """Dedicated lightweight aggregate & cohort calculator process (#159, PERF-WRK-3/4)."""
     last_calc = float("-inf")
-    while not stop():
-        if worker.calc_conn.closed:
-            raise psycopg.OperationalError("connection lost")
-        tick = clock()
-        if tick - last_calc >= every:
-            done = worker.calculate()
-            last_calc = clock()
-            if done:
-                continue
-        sleep(1)
+    try:
+        while not stop():
+            if worker.calc_conn.closed:
+                raise psycopg.OperationalError("connection lost")
+            tick = clock()
+            if tick - last_calc >= every:
+                try:
+                    done = worker.calculate(defer_rollups=True, clock=clock)
+                except TypeError:
+                    done = worker.calculate()
+                last_calc = clock()
+                if done:
+                    continue
+            sleep(1)
+    finally:
+        deferred = getattr(worker, "_deferred_rollups", None)
+        if deferred and hasattr(worker, "calc_conn") and not getattr(worker.calc_conn, "closed", True):
+            try:
+                calculator.flush_deferred_rollups(worker.calc_conn, deferred, now=clock(), force=True)
+            except Exception as error:
+                print(f"calculator flush error={error_code(error)}", flush=True)
 
 
 def keep_running(session, *, stop, sleep=time.sleep, clock=time.monotonic):
@@ -1578,7 +1635,8 @@ def main(argv=None):
         reader = SideProcess([sys.executable, "-m", "vega.worker", "--transfermarkt", "only"], retry_after=300, name="transfermarkt")
 
     def session():
-        conns = [connect(dsn)]
+        calc_only = args.calc_work == "only" and bool(calc_dsn)
+        conns = [connect(calc_dsn if calc_only else dsn)]
         worker = None
         try:
             if state["migrate"]:
@@ -1589,7 +1647,7 @@ def main(argv=None):
 
                 transfermarkt.run(conns[0], stop=lambda: bool(stopping))
                 return
-            if calc_dsn:
+            if calc_dsn and not calc_only:
                 conns.append(connect(calc_dsn))
             if args.side_work != "only" and args.calc_work != "only":
                 client._pacer = DbPacer(conns[0], bucket="pitchapi")
@@ -1598,7 +1656,7 @@ def main(argv=None):
                 client,
                 lanes=tuple(x for x in args.lanes.split(",") if x),
                 cohort_delay=args.cohort_delay,
-                calc_conn=conns[1] if calc_dsn else None,
+                calc_conn=conns[0] if calc_only else (conns[1] if calc_dsn else None),
                 source_get=None if args.lanes == "backfill" or args.calc_work == "only" else __import__("vega.sources.http", fromlist=["json_getter"]).json_getter(),
                 backfill=(
                     {"first_season": args.backfill_from, "last_season": args.backfill_to,
@@ -1610,7 +1668,21 @@ def main(argv=None):
             if bucket and args.lanes != "backfill" and side is None and args.calc_work != "only":
                 worker.media_io = (media.downloader(), media.s3_writer(bucket))
             if args.side_work == "only":
-                side_loop(worker, stop=lambda: bool(stopping))
+                def _recycle_side_conns():
+                    for old in list(conns):
+                        try:
+                            old.close()
+                        except psycopg.Error:
+                            pass
+                    conns.clear()
+                    conns.append(connect(dsn))
+                    if calc_dsn:
+                        conns.append(connect(calc_dsn))
+                    worker.store.conn = conns[0]
+                    worker.conn = conns[0]
+                    worker.calc_conn = conns[1] if calc_dsn else conns[0]
+
+                side_loop(worker, stop=lambda: bool(stopping), recycle=_recycle_side_conns)
                 return
             if args.calc_work == "only":
                 calc_loop(worker, stop=lambda: bool(stopping))
