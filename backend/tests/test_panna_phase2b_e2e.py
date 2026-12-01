@@ -155,6 +155,61 @@ class PannaPhase2bNameAndCompatUnitTest(unittest.TestCase):
         }
         self.assertIsNone(_anchor_bio_compat(rec_49067, "kh_petrovic", bios))
 
+    def test_round2_aet_helpers_and_plural_knockout_regex(self):
+        """Round 2 audit unit regressions: P1-2 (asymmetric/mononym/blank names), P1-3 (friendlies & pa_hht), P2-1 (plural regex)."""
+        from vega.panna.reconcile import (
+            _SAME_DAY_KNOCKOUT_ROUND_RE,
+            _aet_scores_compatible,
+            _is_aet_knockout_eligible,
+            _lineup_players_match_aet,
+        )
+
+        # P1-2: Asymmetric Opta full names vs PitchAPI short/mononym names must match in BOTH directions!
+        opta_rows = [
+            (1, 101, 1, "Alisson Ramses Becker"),
+            (1, 102, 10, "Neymar da Silva Santos Júnior"),
+            (1, 103, 20, "Vinícius José Paixão de Oliveira Júnior"),
+            (1, 104, 5, "Carlos Henrique Casimiro"),
+            (1, 105, 7, "Lucas Tolentino Coelho de Lima"),
+            (2, 201, 1, "Dominik Livaković"),
+            (2, 202, 10, "Luka Modrić"),
+            (2, 203, 8, "Mateo Kovačić"),
+            (2, 204, 11, "Marcelo Brozović"),
+            (2, 205, 4, "Ivan Perišić"),
+        ]
+        pa_rows = [
+            (1, 301, 1, "Alisson"),
+            (1, 302, 10, "Neymar"),
+            (1, 303, 20, "Vinícius Júnior"),
+            (1, 304, 5, "Casemiro"),
+            (1, 305, 7, "Lucas"),
+            (2, 401, 1, "D. Livaković"),
+            (2, 402, 10, "L. Modrić"),
+            (2, 403, 8, "M. Kovačić"),
+            (2, 404, 11, "M. Brozović"),
+            (2, 405, 4, "I. Perišić"),
+        ]
+        self.assertTrue(_lineup_players_match_aet(opta_rows, pa_rows, 1, 2))
+        self.assertTrue(_lineup_players_match_aet(pa_rows, opta_rows, 1, 2))
+
+        # P1-2: Blank/whitespace names MUST NEVER match on shirt number alone!
+        blank_rows = [(1, 500 + i, i, "") for i in range(1, 12)] + [(2, 600 + i, i, "   ") for i in range(1, 12)]
+        named_rows = [(1, 700 + i, i, f"Home Player {i}") for i in range(1, 12)] + [(2, 800 + i, i, f"Away Player {i}") for i in range(1, 12)]
+        self.assertFalse(_lineup_players_match_aet(blank_rows, named_rows, 1, 2))
+        self.assertFalse(_lineup_players_match_aet(named_rows, blank_rows, 1, 2))
+
+        # P1-3: International Friendlies are NEVER AET-eligible; PA HT > Opta 90-min is NEVER AET-compatible!
+        self.assertFalse(_is_aet_knockout_eligible(None, None, "international", "International Friendlies"))
+        self.assertFalse(_is_aet_knockout_eligible(None, None, "international", "Club Friendly"))
+        self.assertFalse(_aet_scores_compatible(3, 1, 2, 1, pa_hht=3, pa_aht=0))
+        self.assertFalse(_aet_scores_compatible(2, 3, 2, 1, pa_hht=1, pa_aht=2))
+
+        # P2-1: Plural knockout titles MUST be blocked by _SAME_DAY_KNOCKOUT_ROUND_RE while regular Clausura rounds pass!
+        for blocked_title in ("Clausura - Playoffs", "Playoffs", "Play-offs", "Quarter-Finals", "Semi-Finals", "Finals"):
+            self.assertIsNotNone(_SAME_DAY_KNOCKOUT_ROUND_RE.search(blocked_title), f"Expected blocked: {blocked_title!r}")
+        for allowed_title in ("Clausura - Round 9", "Apertura - Round 4", "9", "Torneo Betano - Round 10"):
+            self.assertIsNone(_SAME_DAY_KNOCKOUT_ROUND_RE.search(allowed_title), f"Expected allowed: {allowed_title!r}")
+
 
 @unittest.skipUnless(
     DSN and psycopg is not None and pa is not None and pq is not None,
@@ -1266,6 +1321,298 @@ class PannaPhase2bE2ETest(unittest.TestCase):
                     ("finished", 0, 5),
                 )
             finally:
+                self.db.execute("RESET ROLE")
+
+    # ------------------------------------------------------------------
+    # 5. Round 2 P0-1 + P1-1: PO_vs_PO Mode B veto & Pass 2 false-block fixes
+    # ------------------------------------------------------------------
+    def test_round2_p0_1_p1_1_po_vs_po_mode_b_and_pass2_false_block_e2e(self):
+        from vega.panna.ownership import repair_player_ownership
+
+        self._reset_data()
+        seed = self._seed_pitchapi_world()
+        ed = seed["ed_epl"]
+        pq_lu = self._empty_lu()
+        bios_rows = {
+            "player_id": [], "player_name": [], "first_name": [], "last_name": [],
+            "dob": [], "nationality": [], "height_cm": [],
+        }
+
+        def add_bio(okey, disp, fn, ln, dob_s, nat="ESP", h=180):
+            bios_rows["player_id"].append(okey)
+            bios_rows["player_name"].append(disp)
+            bios_rows["first_name"].append(fn)
+            bios_rows["last_name"].append(ln)
+            bios_rows["dob"].append(dob_s)
+            bios_rows["nationality"].append(nat)
+            bios_rows["height_cm"].append(h)
+
+        with self.db.transaction():
+            t_home = self._mk_team("R2 Home FC", "ESP", "ot_r2_h")
+            t_away = self._mk_team("R2 Away FC", "ESP", "ot_r2_a")
+            t_other = self._mk_team("R2 Other FC", "ESP", "ot_r2_o")
+
+            # --- P0-1 (REPRO 3A): Two distinct PO_vs_PO homonyms (both have pitch_keys!) ---
+            # c_pid has pm_kh=0 (played only Opta-only cup), d_pid plays 6 PitchAPI+Opta matches whose Opta rows contaminated c_pid!
+            p_po_c = self._mk_player("Carlos Silva", None, "POR", pitch_key="p_r2_cs_c", opta_key="ok_cs_kh")
+            p_po_d = self._mk_player("Carlos Silva", None, "POR", pitch_key="p_r2_cs_d", opta_key="ok_cs_kv")
+            add_bio("ok_cs_kh", "C. Silva", "Carlos", "Silva", None, "POR")
+            add_bio("ok_cs_kv", "C. Silva", "Carlos", "Silva", None, "POR")
+
+            # --- P1-1 (REPRO 3B-1): Abbreviated PA 'Á. Benítez' + valid TM/k_h 1996 (pm_kh=2) contaminated by Ariel 1999 (pm_kv=4) ---
+            p_ab_c = self._mk_player(
+                "Á. Benítez", date(1996, 1, 27), "PAR",
+                pitch_key="p_r2_ab_c", opta_key="ok_ab_kh",
+                tm_key="960127", tm_name="Ángel Benítez", tm_dob=date(1996, 1, 27),
+                pa_names=("Á. Benítez",),
+            )
+            p_ab_w = self._mk_player(
+                "Ariel Benítez", date(1999, 5, 5), "PAR",
+                pitch_key="p_r2_ab_w", opta_key="ok_ab_kv",
+            )
+            add_bio("ok_ab_kh", "Á. Benítez", "Ángel", "Benítez", "1996-01-27", "PAR")
+            add_bio("ok_ab_kv", "A. Benítez", "Ariel", "Benítez", "1999-05-05", "PAR")
+
+            # --- P1-1 (REPRO 3B-2): Full PA 'David López' + valid TM/k_h 1994 (pm_kh=2) contaminated by homonym 2003 (pm_kv=4) ---
+            p_dl_c = self._mk_player(
+                "David López", date(1994, 3, 10), "ESP",
+                pitch_key="p_r2_dl_c", opta_key="ok_dl_kh",
+                tm_key="940310", tm_name="David López", tm_dob=date(1994, 3, 10),
+                pa_names=("David López",),
+            )
+            p_dl_w = self._mk_player(
+                "David López", date(2003, 8, 20), "ESP",
+                pitch_key="p_r2_dl_w", opta_key="ok_dl_kv",
+            )
+            add_bio("ok_dl_kh", "David López", "David", "López", "1994-03-10", "ESP")
+            add_bio("ok_dl_kv", "David López", "David", "López", "2003-08-20", "ESP")
+
+            # Seed 6 PitchAPI+Opta matches (t_home vs t_away) with contaminated Opta rows
+            base_day = date(2025, 10, 1)
+            ab_contam_mids, dl_contam_mids = [], []
+            for k in range(6):
+                mid = self._mk_match(
+                    ed, 2025, base_day + timedelta(days=k * 3), t_home, t_away,
+                    pitch_key=f"m_r2_pa_{k}", opta_key=f"om_r2_pa_{k}",
+                )
+                self.db.execute(
+                    "INSERT INTO ops.family_provenance(match_id, family, provider) VALUES (%s, 'lineups', 'opta'), (%s, 'player_stats', 'opta') ON CONFLICT DO NOTHING",
+                    (mid, mid),
+                )
+                h_rows = []
+                # PO_vs_PO homonym: 6 shared slots on PitchAPI matches (pm_kh=0, pm_kv=6)
+                self._add_shared_slot(2025, mid, t_home, p_po_c, p_po_d, 4)
+                h_rows.append(("ok_cs_kv", "C. Silva", 4, True, 90))
+                if k < 4:
+                    self._add_shared_slot(2025, mid, t_home, p_ab_c, p_ab_w, 6)
+                    h_rows.append(("ok_ab_kv", "A. Benítez", 6, True, 90))
+                    ab_contam_mids.append(mid)
+                    self._add_shared_slot(2025, mid, t_home, p_dl_c, p_dl_w, 8)
+                    h_rows.append(("ok_dl_kv", "David López", 8, True, 90))
+                    dl_contam_mids.append(mid)
+                _emit_lineup_match(pq_lu, f"om_r2_pa_{k}", "ot_r2_h", "ot_r2_a", h_rows)
+
+            # Seed 2 clean PitchAPI+Opta matches on t_other for p_ab_c (pm_kh=2) & p_dl_c (pm_kh=2)
+            for k in range(2):
+                m_cln = self._mk_match(
+                    ed, 2025, date(2025, 11, 1) + timedelta(days=k * 3), t_other, t_away,
+                    pitch_key=f"m_r2_cln_{k}", opta_key=f"om_r2_cln_{k}",
+                )
+                self.db.execute("INSERT INTO core.lineups(season_id, match_id, team_id, side, confirmed) VALUES (2025,%s,%s,'home',true) ON CONFLICT DO NOTHING", (m_cln, t_other))
+                for pid, sh in ((p_ab_c, 6), (p_dl_c, 8)):
+                    self.db.execute("INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (2025,%s,%s,%s,true,%s)", (m_cln, t_other, pid, sh))
+                    self.db.execute("INSERT INTO core.opta_lineup_details(season_id, match_id, team_id, player_id, minutes_played) VALUES (2025,%s,%s,%s,90)", (m_cln, t_other, pid))
+                _emit_lineup_match(
+                    pq_lu, f"om_r2_cln_{k}", "ot_r2_o", "ot_r2_a",
+                    [("ok_ab_kh", "Á. Benítez", 6, True, 90), ("ok_dl_kh", "David López", 8, True, 90)],
+                )
+
+            # Seed 1 Opta-only cup match for p_po_c's valid ok_cs_kh (so pm_kh=0)
+            m_cup = self._mk_match(ed, 2025, date(2025, 11, 20), t_other, t_away, opta_key="om_r2_cup", source="opta")
+            self.db.execute("INSERT INTO core.lineups(season_id, match_id, team_id, side, confirmed) VALUES (2025,%s,%s,'home',true) ON CONFLICT DO NOTHING", (m_cup, t_other))
+            self.db.execute("INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (2025,%s,%s,%s,true,4)", (m_cup, t_other, p_po_c))
+            self.db.execute("INSERT INTO core.opta_lineup_details(season_id, match_id, team_id, player_id, minutes_played) VALUES (2025,%s,%s,%s,90)", (m_cup, t_other, p_po_c))
+            _emit_lineup_match(pq_lu, "om_r2_cup", "ot_r2_o", "ot_r2_a", [("ok_cs_kh", "C. Silva", 4, True, 90)])
+
+        with tempfile.TemporaryDirectory() as td, psycopg.connect(DSN, autocommit=True) as calc_conn:
+            calc_conn.execute("SET ROLE vega_calc")
+            p_pl = _write_parquet(Path(td), "opta_players.parquet", bios_rows)
+            p_lu = _write_parquet(Path(td), "opta_lineups.parquet", pq_lu)
+            self.db.execute("SET ROLE vega_collect")
+            try:
+                res = repair_player_ownership(
+                    self.db, opta_players_path=p_pl, opta_lineups_path=p_lu, calc_conn=calc_conn, dry_run=False,
+                )
+                self.assertEqual(res["status"], "ok", res)
+                # P0-1: PO_vs_PO homonyms MUST NOT be detached in Pass 1 OR merged in Pass 3!
+                self.assertEqual(res["hijacks_found"], 0, res)
+                self.assertEqual(res["hijacks_po_detached"], 0, res)
+                self.assertEqual(res["dual_pitchapi_merged"], 0, res)
+                # P1-1: Both 3B-1 (4 rows) and 3B-2 (4 rows) MUST be purged by Pass 2 (= 8 rows total)!
+                self.assertEqual(res["contaminated_rows_purged"], 8, res)
+
+                self.db.execute("RESET ROLE")
+                self.assertIsNone(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (p_po_c,)).fetchone()[0])
+                self.assertIsNone(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (p_po_d,)).fetchone()[0])
+                self.assertEqual(
+                    self.db.execute("SELECT provider_key FROM core.provider_ids WHERE entity_type='player' AND provider='opta' AND entity_id=%s AND is_current", (p_po_c,)).fetchone(),
+                    ("ok_cs_kh",),
+                )
+                self.assertEqual(self.db.execute("SELECT count(*) FROM core.lineup_players WHERE player_id=%s", (p_ab_c,)).fetchone()[0], 2)
+                self.assertEqual(self.db.execute("SELECT count(*) FROM core.lineup_players WHERE player_id=%s AND match_id = ANY(%s)", (p_ab_c, ab_contam_mids)).fetchone()[0], 0)
+                self.assertEqual(self.db.execute("SELECT count(*) FROM core.lineup_players WHERE player_id=%s", (p_dl_c,)).fetchone()[0], 2)
+                self.assertEqual(self.db.execute("SELECT count(*) FROM core.lineup_players WHERE player_id=%s AND match_id = ANY(%s)", (p_dl_c, dl_contam_mids)).fetchone()[0], 0)
+            finally:
+                self.db.execute("RESET ROLE")
+
+    # ------------------------------------------------------------------
+    # 6. Round 2 P1-2 + P1-3 + P2-1 + P2-2: CRO-BRA AET mononyms, Friendly/non-AET90 live guard, plural regex, 3c pitch key race
+    # ------------------------------------------------------------------
+    def test_round2_p1_2_p1_3_p2_1_p2_2_aet_crobra_friendly_nonaet_and_3c_lock_e2e(self):
+        from vega.panna import reconcile as rec_mod
+        from vega.panna.reconcile import reconcile_matches, repair_duplicate_entities
+
+        self._reset_data()
+        self._seed_pitchapi_world()
+        today = date.today()
+        with self.db.transaction():
+            for cc in ("ARG", "INT", "CRO", "BRA", "HUN"):
+                self.db.execute("INSERT INTO core.countries(code, name_fr) VALUES (%s, %s) ON CONFLICT DO NOTHING", (cc, cc))
+            for sid_s in (2022, 2025, 2026):
+                self.db.execute("INSERT INTO core.seasons(id, label) VALUES (%s, %s) ON CONFLICT DO NOTHING", (sid_s, f"{sid_s}/{sid_s + 1}"))
+                self.db.execute("SELECT core.ensure_season_partitions(%s::smallint)", (sid_s,))
+
+            # --- P2-1: Plural 'Clausura - Playoffs' vs 'Clausura - Round 9' (both stage='regular') MUST NOT merge! ---
+            c_arg = self.db.execute("INSERT INTO core.competitions(name, country_code, kind) VALUES ('Liga Profesional', 'ARG', 'league') RETURNING id").fetchone()[0]
+            ed_arg = self.db.execute("INSERT INTO core.competition_seasons(competition_id, season_id, native_label) VALUES (%s, 2026, '2026') RETURNING id", (c_arg,)).fetchone()[0]
+            r_cl_po = self.db.execute("INSERT INTO core.rounds(competition_season_id, name, stage) VALUES (%s, 'Clausura - Playoffs', 'regular') RETURNING id", (ed_arg,)).fetchone()[0]
+            r_cl_9 = self.db.execute("INSERT INTO core.rounds(competition_season_id, name, stage) VALUES (%s, 'Clausura - Round 9', 'regular') RETURNING id", (ed_arg,)).fetchone()[0]
+            t_arg1 = self._mk_team("Arg Club A", "ARG", "ot_r2_a1", pitch_key="t_r2_a1")
+            t_arg2 = self._mk_team("Arg Club B", "ARG", "ot_r2_a2", pitch_key="t_r2_a2")
+            m_pl1 = self._mk_match(ed_arg, 2026, date(2026, 11, 10), t_arg1, t_arg2, hs=1, as_=0, round_id=r_cl_po, pitch_key="m_pl1")
+            m_pl2 = self._mk_match(ed_arg, 2026, date(2026, 11, 10), t_arg1, t_arg2, hs=1, as_=0, round_id=r_cl_9, pitch_key="m_pl2")
+
+            # --- P1-2 (REPRO 3D-CROBRA): WC 2022 QF Croatia 1-1 Brazil (PA) vs 0-0 (Opta) w/ UNMERGED full Opta vs short/mononym PA names! ---
+            c_wc = self.db.execute("INSERT INTO core.competitions(name, country_code, kind) VALUES ('World Cup', 'INT', 'international') RETURNING id").fetchone()[0]
+            self.db.execute("INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('competition','opta','WC',%s,true)", (c_wc,))
+            ed_wc22 = self.db.execute("INSERT INTO core.competition_seasons(competition_id, season_id, native_label) VALUES (%s, 2022, '2022') RETURNING id", (c_wc,)).fetchone()[0]
+            r_wc_qf = self.db.execute("INSERT INTO core.rounds(competition_season_id, name, stage) VALUES (%s, '1/4', 'knockout') RETURNING id", (ed_wc22,)).fetchone()[0]
+            t_cro = self._mk_team("Croatia", "CRO", "ot_r2_cro", pitch_key="t_r2_cro")
+            t_bra = self._mk_team("Brazil", "BRA", "ot_r2_bra", pitch_key="t_r2_bra")
+            m_cb_pa = self._mk_match(ed_wc22, 2022, date(2022, 12, 9), t_cro, t_bra, hs=1, as_=1, round_id=r_wc_qf, pitch_key="m_cb_pa", source="pitchapi")
+            m_cb_op = self._mk_match(ed_wc22, 2022, date(2022, 12, 9), t_cro, t_bra, hs=0, as_=0, hs_ht=0, as_ht=0, opta_key="om_cb_op", source="opta")
+
+            cro_pairs = [
+                (1, "Dominik Livaković", "D. Livaković"),
+                (10, "Luka Modrić", "L. Modrić"),
+                (8, "Mateo Kovačić", "M. Kovačić"),
+                (11, "Marcelo Brozović", "M. Brozović"),
+                (4, "Ivan Perišić", "I. Perišić"),
+                (20, "Joško Gvardiol", "J. Gvardiol"),
+            ]
+            bra_pairs = [
+                (1, "Alisson Ramses Becker", "Alisson"),
+                (10, "Neymar da Silva Santos Júnior", "Neymar"),
+                (20, "Vinícius José Paixão de Oliveira Júnior", "Vinícius Júnior"),
+                (5, "Carlos Henrique Casimiro", "Casemiro"),
+                (3, "Thiago Emiliano da Silva", "Thiago Silva"),
+                (2, "Danilo Luiz da Silva", "Danilo"),
+            ]
+            for tid, side, pairs in ((t_cro, "home", cro_pairs), (t_bra, "away", bra_pairs)):
+                self.db.execute("INSERT INTO core.lineups(season_id, match_id, team_id, side, confirmed) VALUES (2022,%s,%s,%s,true)", (m_cb_pa, tid, side))
+                self.db.execute("INSERT INTO core.lineups(season_id, match_id, team_id, side, confirmed) VALUES (2022,%s,%s,%s,true)", (m_cb_op, tid, side))
+                for sh, op_name, pa_name in pairs:
+                    p_op = self._mk_player(op_name, None, None)
+                    p_pa = self._mk_player(pa_name, None, None)
+                    self.db.execute("INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (2022,%s,%s,%s,true,%s)", (m_cb_op, tid, p_op, sh))
+                    self.db.execute("INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (2022,%s,%s,%s,true,%s)", (m_cb_pa, tid, p_pa, sh))
+
+            # --- P1-3 (REPRO 3C-FRIENDLY): International Friendly (PA 2-1, already linked to Opta) receiving Opta 1-1 MUST update to 1-1 & NOT fabricate h90! ---
+            c_fri = self.db.execute("INSERT INTO core.competitions(name, country_code, kind) VALUES ('International Friendlies', 'INT', 'international') RETURNING id").fetchone()[0]
+            self.db.execute("INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('competition','opta','FRI',%s,true)", (c_fri,))
+            ed_fri = self.db.execute("INSERT INTO core.competition_seasons(competition_id, season_id, native_label) VALUES (%s, 2025, '2025') RETURNING id", (c_fri,)).fetchone()[0]
+            m_fri = self._mk_match(ed_fri, 2025, date(2025, 10, 10), t_cro, t_bra, hs=2, as_=1, pitch_key="m_fri_pa", opta_key="om_fri_live", source="pitchapi")
+
+            # --- P1-3 (REPRO 3C-NONAET90): Already-linked WC QF with explicit home_score_90=3, away_score_90=1 (NOT AET!) receiving Opta 2-1 MUST update to 2-1! ---
+            m_nonaet = self._mk_match(ed_wc22, 2022, date(2022, 12, 10), t_bra, t_cro, hs=3, as_=1, round_id=r_wc_qf, pitch_key="m_nonaet_pa", opta_key="om_nonaet_live", source="pitchapi")
+            self.db.execute("UPDATE core.matches SET home_score_90=3, away_score_90=1 WHERE id=%s", (m_nonaet,))
+
+            # --- P2-2: Stage 3c Opta ghost concurrently gaining a PitchAPI key before _execute_match_merges lock -> MUST skip! ---
+            c_cup = self.db.execute("INSERT INTO core.competitions(name, country_code, kind) VALUES ('R2 Cup', 'HUN', 'cup') RETURNING id").fetchone()[0]
+            ed_cup = self.db.execute("INSERT INTO core.competition_seasons(competition_id, season_id, native_label) VALUES (%s, 2026, '2026') RETURNING id", (c_cup,)).fetchone()[0]
+            t_c1 = self._mk_team("Cup R2 A", "HUN", "ot_r2_c1")
+            t_c2 = self._mk_team("Cup R2 B", "HUN", "ot_r2_c2")
+            m_3c_f = self._mk_match(ed_cup, 2026, today - timedelta(days=30), t_c1, t_c2, status="finished", hs=2, as_=0, opta_key="om_r2_3cf", source="opta")
+            m_3c_g = self._mk_match(ed_cup, 2026, today - timedelta(days=30), t_c1, t_c2, status="not_started", hs=None, as_=None, opta_key="om_r2_3cg", source="opta")
+
+        with psycopg.connect(DSN, autocommit=True) as calc_conn:
+            calc_conn.execute("SET ROLE vega_calc")
+            self.db.execute("SET ROLE vega_collect")
+            orig_exec = rec_mod._execute_match_merges
+            injected = {"done": False}
+
+            def _raced_exec(conn_arg, agg_arg, pairs, *args, **kwargs):
+                if not injected["done"] and any(d == m_3c_g and rule == "opta_vs_opta_superseded_ghost" for d, _c, _s, rule, _dr, _cr in pairs):
+                    injected["done"] = True
+                    with psycopg.connect(DSN, autocommit=True) as racer:
+                        racer.execute(
+                            "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('match','pitchapi','m_r2_race_pa',%s,true)",
+                            (m_3c_g,),
+                        )
+                return orig_exec(conn_arg, agg_arg, pairs, *args, **kwargs)
+
+            try:
+                rec_mod._execute_match_merges = _raced_exec
+                res = repair_duplicate_entities(self.db, calc_conn=calc_conn, dry_run=False)
+                # P2-1: plural 'Clausura - Playoffs' NOT merged!
+                self.assertEqual(res["pitch_dup_matches_merged"], 0, res)
+                # P1-2: CRO-BRA AET merged despite unmerged full Opta vs mononym/initial PA names!
+                self.assertEqual(res["matches_merged"], 1, res)
+                # P2-2: Stage 3c ghost that concurrently gained PitchAPI key was skipped under lock!
+                self.assertEqual(res["opta_vs_opta_matches_merged"], 0, res)
+
+                self.db.execute("RESET ROLE")
+                self.assertEqual(self.db.execute("SELECT count(*) FROM core.matches WHERE id = ANY(%s)", ([m_pl1, m_pl2],)).fetchone()[0], 2)
+                self.assertEqual(self.db.execute("SELECT count(*) FROM core.matches WHERE id=%s", (m_cb_op,)).fetchone()[0], 0)
+                self.assertEqual(
+                    self.db.execute("SELECT home_score, away_score, home_score_90, away_score_90 FROM core.matches WHERE id=%s", (m_cb_pa,)).fetchone(),
+                    (1, 1, 0, 0),
+                )
+                self.assertEqual(self.db.execute("SELECT count(*) FROM core.matches WHERE id=%s", (m_3c_g,)).fetchone()[0], 1)
+
+                # P1-3 live reconcile_matches checks (3C-FRIENDLY + 3C-NONAET90)
+                self.db.execute("SET ROLE vega_collect")
+                with self.db.transaction():
+                    reconcile_matches(
+                        self.db,
+                        [
+                            {
+                                "match_id": "om_fri_live", "season_id": 2025, "season_raw": "2025", "competition": "FRI",
+                                "match_date": date(2025, 10, 10), "match_status": "Played",
+                                "home_team": "Croatia", "away_team": "Brazil", "home_team_id": "ot_r2_cro", "away_team_id": "ot_r2_bra",
+                                "home_score": 1, "away_score": 1, "home_score_ht": 0, "away_score_ht": 1, "attendance": None,
+                            },
+                            {
+                                "match_id": "om_nonaet_live", "season_id": 2022, "season_raw": "2022", "competition": "WC",
+                                "match_date": date(2022, 12, 10), "match_status": "Played",
+                                "home_team": "Brazil", "away_team": "Croatia", "home_team_id": "ot_r2_bra", "away_team_id": "ot_r2_cro",
+                                "home_score": 2, "away_score": 1, "home_score_ht": 1, "away_score_ht": 0, "attendance": None,
+                            },
+                        ],
+                        {"FRI": c_fri, "WC": c_wc},
+                        {"ot_r2_cro": t_cro, "ot_r2_bra": t_bra},
+                        {2022, 2025},
+                    )
+                self.assertEqual(
+                    self.db.execute("SELECT home_score, away_score, home_score_90, away_score_90 FROM core.matches WHERE id=%s", (m_fri,)).fetchone(),
+                    (1, 1, None, None),
+                )
+                self.assertEqual(
+                    self.db.execute("SELECT home_score, away_score FROM core.matches WHERE id=%s", (m_nonaet,)).fetchone(),
+                    (2, 1),
+                )
+            finally:
+                rec_mod._execute_match_merges = orig_exec
                 self.db.execute("RESET ROLE")
 
 

@@ -422,7 +422,13 @@ def _pa_check_names(rec: dict) -> tuple[list[str], bool]:
     return (pa_multi if pa_multi else pa_list), False
 
 
-def _pa_name_matches_bio(rec: dict, okey: str, bio_by_okey: dict[str, dict]) -> bool:
+def _pa_name_matches_bio(
+    rec: dict,
+    okey: str,
+    bio_by_okey: dict[str, dict],
+    *,
+    require_full: bool = False,
+) -> bool:
     """True when the player's PitchAPI (or fallback core) name positively matches `okey`'s Opta bio."""
     bio = bio_by_okey.get(okey)
     if not bio:
@@ -435,7 +441,9 @@ def _pa_name_matches_bio(rec: dict, okey: str, bio_by_okey: dict[str, dict]) -> 
         bio_names = [n for n in (bio_full, bio_disp) if n]
     if not bio_names:
         return False
-    pa_check, _ = _pa_check_names(rec)
+    pa_check, pa_has_full = _pa_check_names(rec)
+    if require_full and not pa_has_full:
+        return False
     return bool(pa_check and any(_names_match_strict(pn, bn) for pn in pa_check for bn in bio_names))
 
 
@@ -2465,12 +2473,12 @@ def _repair_player_ownership_impl(
             bio_v_p = bio_by_okey.get(k_v_p) or {}
 
             # Mode B: PitchAPI-match overlap tie-breaker for exact homonyms / NULL-DOB subsets (e.g. 44136, 30362, 11072)
-            # Guard against splitting genuine same-person dual-Opta aliases whose k_h only appeared in Opta-only cups!
-            if ckh is not False and ckv is True and d_kv_ok and pm_kh_p == 0:
+            # PO_vs_O only (`not is_po_vs_po_p`): never detach a valid k_h on PO_vs_PO homonyms whose d_pid contaminated
+            # c_pid on PitchAPI matches; also guard against splitting same-person dual-Opta aliases in Opta-only cups!
+            if not is_po_vs_po_p and ckh is not False and ckv is True and pm_kh_p == 0:
                 if (pm_kv_p >= 3 and attested_kv_p == same_sh_p) or pm_kv_p >= 5:
                     same_person_dual_opta = (
-                        not is_po_vs_po_p
-                        and bio_h_p.get("dob") is not None
+                        bio_h_p.get("dob") is not None
                         and bio_v_p.get("dob") is not None
                         and abs((bio_h_p["dob"] - bio_v_p["dob"]).days) <= 1
                         and _names_match_strict(
@@ -2483,7 +2491,7 @@ def _repair_player_ownership_impl(
                         return "pitch_overlap_tiebreak"
 
             # Mode C: Both TM AND Opta k_h attached to a wrong older/younger homonym (e.g. 13713 Gonzalo García 1983 vs 2004),
-            # while PitchAPI name matches k_v AND >= 10 independent PitchAPI matches exclusively attest k_v (pm_kh == 0)!
+            # while full non-abbreviated PitchAPI name matches k_v AND >= 10 independent PitchAPI matches exclusively attest k_v!
             tm_dob_p = c_rec_p.get("tm_dob")
             bh_dob_p = bio_h_p.get("dob")
             bv_dob_p = bio_v_p.get("dob")
@@ -2492,7 +2500,7 @@ def _repair_player_ownership_impl(
                 and pm_kh_p == 0
                 and pm_kv_p >= 10
                 and attested_kv_p >= 10
-                and _pa_name_matches_bio(c_rec_p, k_v_p, bio_by_okey)
+                and _pa_name_matches_bio(c_rec_p, k_v_p, bio_by_okey, require_full=True)
                 and tm_dob_p is not None
                 and bv_dob_p is not None
                 and abs((tm_dob_p - bv_dob_p).days) > 730
@@ -2510,18 +2518,35 @@ def _repair_player_ownership_impl(
         ) -> bool:
             """Fail-closed Pass 2 safety belt (PN-65): NEVER purge Opta rows when independent PitchAPI-match overlap
             points to witness `wkey_p` (unhandled hijack or dual-Opta alias), unless `wkey_p` is bio-incompatible with
-            both the candidate's anchors AND PitchAPI spelling (true contamination like 48569 A. Talal or 63161 twins)."""
+            the candidate's anchors (true contamination like 48569 A. Talal, 63161 twins, or DOB-distinct homonyms)."""
             if pm_kv_p <= 0:
                 return False
+            bio_c_p = bio_by_okey.get(ckey_p) or {}
+            bio_w_p = bio_by_okey.get(wkey_p) or {}
+            # If candidate has positive PitchAPI overlap on k_h AND candidate's own DOB agrees with k_h (<=1d)
+            # while contradicting witness k_v (>1d), witness is a different person (true Pass 2 contamination).
+            cand_dob_p = cand_rec_p.get("tm_dob") or cand_rec_p.get("dob")
+            if (
+                pm_kh_p > 0
+                and cand_dob_p is not None
+                and bio_c_p.get("dob") is not None
+                and bio_w_p.get("dob") is not None
+                and abs((cand_dob_p - bio_c_p["dob"]).days) <= 1
+                and abs((cand_dob_p - bio_w_p["dob"]).days) > 1
+            ):
+                return False
             ckv = _anchor_bio_compat(cand_rec_p, wkey_p, bio_by_okey)
-            kv_bio_plausible = (ckv is not False) or _pa_name_matches_bio(cand_rec_p, wkey_p, bio_by_okey)
+            wrong_tm_homonym_shape = (
+                pm_kh_p == 0
+                and cand_rec_p.get("tm_dob") is not None
+                and _pa_name_matches_bio(cand_rec_p, wkey_p, bio_by_okey, require_full=True)
+            )
+            kv_bio_plausible = (ckv is not False) or wrong_tm_homonym_shape
             if not kv_bio_plausible:
                 return False
             if pm_kv_p > pm_kh_p or (pm_kv_p > 0 and pm_kh_p == 0):
                 return True
             if pm_kh_p > 0 and pm_kv_p > 0:
-                bio_c_p = bio_by_okey.get(ckey_p) or {}
-                bio_w_p = bio_by_okey.get(wkey_p) or {}
                 if (
                     _names_match_strict(
                         bio_c_p.get("full_name") or bio_c_p.get("player_name"),

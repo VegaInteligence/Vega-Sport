@@ -87,18 +87,28 @@ PYTHONPATH=backend:backend/tests python3 -m unittest -v test_panna_deploy test_p
 PYTHONPATH=backend:backend/tests python3 -m unittest -v test_normalize test_source_identity test_sources
 ```
 
-### 3.3 Actual Executed Results
+### 3.3 Actual Executed Results (Round 2 — Post-Audit Hardening)
 
 | Suite | Disposable DB / Mode | Executed | Passed | Failed | Skipped | Duration |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `test_panna_phase2b_e2e.py` | PG 18.3 (`vega_v2_p2b_green`, dropped) | 6 | **6** | 0 | **0** | 24.3s |
-| `test_panna_phase2_ownership_r2_e2e.py` | PG 18.3 (`vega_v2_p2b_own_r2`, dropped) | 20 | **20** | 0 | **0** | 268.9s |
-| `test_panna_phase2_reconcile_r2_e2e.py` | PG 18.3 (`vega_v2_p2b_rec_r2`, dropped) | 22 | **22** | 0 | **0** | 154.5s |
-| `test_pannadata_native_e2e.py` | PG 18.3 (`vega_v2_p2b_native`, dropped) | 15 | **15** | 0 | **0** | 99.1s |
-| `test_panna.py` | PG 18.3 (`vega_v2_p2b_panna`, dropped) | 55 | **55** | 0 | **0** | 127.5s |
+| `test_panna_phase2b_e2e.py` (incl. 3 Round 2 regression tests) | PG 18.3 (`vega_v2_p2b_r2green`, dropped) | 9 | **9** | 0 | **0** | 36.9s |
+| `test_panna_phase2_ownership_r2_e2e.py` | PG 18.3 (`vega_v2_p2b_r2_own`, dropped) | 20 | **20** | 0 | **0** | 255.4s |
+| `test_panna_phase2_reconcile_r2_e2e.py` | PG 18.3 (`vega_v2_p2b_r2_rec`, dropped) | 22 | **22** | 0 | **0** | 196.5s |
+| `test_pannadata_native_e2e.py` | PG 18.3 (`vega_v2_p2b_r2_nat`, dropped) | 15 | **15** | 0 | **0** | 92.7s |
+| `test_panna.py` (Round 1; `loader.py` untouched in Round 2) | PG 18.3 (`vega_v2_p2b_panna`, dropped) | 55 | **55** | 0 | **0** | 127.5s |
 | `test_panna_deploy`, `test_panna_fargate_infra`, `test_panna_infra` | Non-PG unit | 14 | **14** | 0 | **0** | <23s |
 | `test_normalize`, `test_source_identity`, `test_sources` (pure tests) | Non-PG unit | 49 | **49** | 0 | 32 (DB-only classes not given sources DSN) | 0.02s |
-| **Total Panna PG 18.3 + Panna non-PG** | — | **132** | **132** | **0** | **0** | — |
+| **Total Panna PG 18.3 + Panna non-PG** | — | **135** | **135** | **0** | **0** | — |
+
+### 3.4 Round 2 Audit Closures (`#117` — 1 P0, 3 P1, 2 P2; 3/3 RED -> 3/3 GREEN)
+
+Pre-fix RED run (`vega_v2_p2b_r2red`, dropped cleanly) reproduced every audit finding with **3/3 FAIL, 0 ERROR**:
+- **P0-1 (`ownership.py`)**: Gated Pass 1 Mode B (`pitch_overlap_tiebreak`) on `not is_po_vs_po_p` so two distinct `PO_vs_PO` homonyms where `d_pid`'s PitchAPI+Opta matches contaminated `c_pid` NEVER detach `c_pid`'s valid `k_h` or merge `d_pid -> c_pid` in Pass 3 (`hijacks_po_detached=0`, `dual_pitchapi_merged=0`).
+- **P1-1 (`ownership.py`)**: Added `require_full: bool = False` to `_pa_name_matches_bio` (enforced in Pass 1 Mode C & Pass 2 safety belt), limited the Pass 2 `ckv is False` override strictly to the `wrong_tm_homonym` shape (`pm_kh == 0 and tm_dob is not None and _pa_name_matches_bio(..., require_full=True)`), and explicitly cleared `_pass2_pitch_overlap_blocks` when `pm_kh > 0` and `cand_dob` agrees with `k_h.dob` while contradicting `k_v.dob`. Both `REPRO 3B-1` (abbreviated `'Á. Benítez'` 1996 vs `Ariel Benítez` 1999) and `REPRO 3B-2` (`David López` 1994 vs 2003) now purge all **8/8** contaminated rows cleanly.
+- **P1-2 (`reconcile.py`)**: Replaced asymmetric `_tokens_match_injective` + blank-name accept in `_lineup_players_match_aet` with non-empty check + symmetric `_player_names_compatible(a_name, b_name, same_shirt=True, allow_skeleton=True)`. Live PG 18.3 WC 2022 QF Croatia-Brazil (`REPRO 3D-CROBRA`, unmerged full Opta names vs mononyms/initials) now merges cleanly (`matches_merged=1`, `(1, 1, 0, 0)`), and blank-name shirts return `False`.
+- **P1-3 (`reconcile.py`)**: Rejected `"friendly"`/`"friendlies"` in `_is_aet_knockout_eligible`, rejected `pa_hht > opta_hs` / `pa_aht > opta_as` in `_aet_scores_compatible`, and gated `reconcile_matches` Pass 4 `preserve_aet_score` on `_aet_scores_compatible(...)`. Both `REPRO 3C-FRIENDLY` (`International Friendlies` `2-1` -> `1-1`, `h90/a90` stay `NULL`) and `REPRO 3C-NONAET90` (explicit `home_score_90=3, away_score_90=1` -> `2-1`) now update cleanly.
+- **P2-1 (`reconcile.py`)**: Added optional plural `s?` to `_SAME_DAY_KNOCKOUT_ROUND_RE` (`play[\s-]?offs?`, `quarter[\s-]?finals?`, `semi[\s-]?finals?`, `finals?`), blocking `'Clausura - Playoffs'` while still merging `'Clausura - Round 9'` vs `'9'`.
+- **P2-2 (`reconcile.py`)**: Added `if d_mid in loser_has_pitch_key: continue` inside Stage 3c `opta_vs_opta_superseded_ghost` locked verification under `FOR UPDATE`, verified via live concurrent PitchAPI-key insertion hook (`opta_vs_opta_matches_merged=0`).
 
 Key assertions verified in `test_panna_phase2b_e2e.py`:
 - **Ownership (`test_pn63_pn64_pn65_ownership_hijacks_aliases_and_pass2_safety_belt_e2e`)**:

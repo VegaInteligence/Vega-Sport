@@ -1491,7 +1491,7 @@ _PLAYOFF_ROUND_RE = re.compile(
 # so Liga Profesional regular-season duplicates 'Clausura - Round 9' vs '9' merge cleanly, while preserving
 # _PLAYOFF_ROUND_RE for Tier 5 & Stage 3a-2 Saudi!).
 _SAME_DAY_KNOCKOUT_ROUND_RE = re.compile(
-    r"\b(play[\s-]?off|championship\s+group|relegation\s+group|promotion|knockout|quarter[\s-]?final|semi[\s-]?final|final|1/16|1/8|1/4|1/2|round\s+of\s+\d+|group\s+[a-z0-9]|leg\s*[12]|liguilla)\b",
+    r"\b(play[\s-]?offs?|championship\s+group|relegation\s+group|promotion|knockout|quarter[\s-]?finals?|semi[\s-]?finals?|finals?|1/16|1/8|1/4|1/2|round\s+of\s+\d+|group\s+[a-z0-9]|leg\s*[12]|liguilla)\b",
     re.IGNORECASE,
 )
 
@@ -1512,6 +1512,9 @@ def _is_aet_knockout_eligible(
     comp_name: str | None,
 ) -> bool:
     """True when a fixture belongs to a knockout/playoff/final/cup/international context that can go to extra time (PN-67)."""
+    comp_low = (comp_name or "").lower()
+    if "friendly" in comp_low or "friendlies" in comp_low:
+        return False
     if round_stage is not None:
         if round_stage in _AET_KNOCKOUT_STAGES:
             return True
@@ -1566,6 +1569,8 @@ def _aet_scores_compatible(
         return False
     if (opta_hht is not None and opta_hht > opta_hs) or (opta_aht is not None and opta_aht > opta_as):
         return False
+    if (pa_hht is not None and pa_hht > opta_hs) or (pa_aht is not None and pa_aht > opta_as):
+        return False
     if (pa_h90 is not None and pa_h90 != opta_hs) or (pa_a90 is not None and pa_a90 != opta_as):
         return False
     if (opta_h90 is not None and opta_h90 != opta_hs) or (opta_a90 is not None and opta_a90 != opta_as):
@@ -1591,8 +1596,9 @@ def _lineup_players_match_aet(
 ) -> bool:
     """Corroborate cross-provider AET match equivalence via lineup overlap across BOTH teams (PN-67).
 
-    Matches by exact player_id first, then by exact positive shirt_number + compatible player name
-    so unmerged PitchAPI/Opta player profiles still corroborate the same match.
+    Matches by exact player_id first, then by exact positive shirt_number + symmetric compatible player name
+    (`_player_names_compatible(..., same_shirt=True, allow_skeleton=True)`, rejecting blank names)
+    so unmerged PitchAPI/Opta player profiles (including mononyms & initials) corroborate the same match.
     Requires >= 5 matches on EACH team (>= 10 total), or >= 3 each (>= 6 total) when HT scores match.
     """
     side_counts: list[int] = []
@@ -1614,14 +1620,12 @@ def _lineup_players_match_aet(
                 rem_a.append((a_pid, a_sh, a_name))
         if rem_a:
             for _a_pid, a_sh, a_name in rem_a:
-                if not a_sh or a_sh <= 0:
+                if not a_sh or a_sh <= 0 or not a_name:
                     continue
-                a_toks = _name_tokens(a_name or "")
                 for idx_b, (_b_pid, b_sh, b_name) in enumerate(b_side):
-                    if idx_b in used_b or b_sh != a_sh:
+                    if idx_b in used_b or b_sh != a_sh or not b_name:
                         continue
-                    b_toks = _name_tokens(b_name or "")
-                    if not a_toks or not b_toks or _tokens_match_injective(a_toks, b_toks):
+                    if _player_names_compatible(a_name, b_name, same_shirt=True, allow_skeleton=True):
                         matched += 1
                         used_b.add(idx_b)
                         break
@@ -2384,16 +2388,18 @@ def reconcile_matches(
             eff_source = cur[9] if preserve_source else "opta"
             # PN-67: Preserve PitchAPI 120-min post-ET score and fill home_score_90/away_score_90 when Opta carries 90-min score!
             preserve_aet_score = False
+            cur_rid, cur_h90, cur_a90, cur_het, cur_aet, cur_hpen, cur_apen = cur[14:21]
             if (
                 vega_mid in pitch_mids
                 and status == "finished"
                 and cur[0] == "finished"
-                and eff_hs is not None and eff_as is not None
-                and cur[2] is not None and cur[3] is not None
-                and cur[2] >= eff_hs and cur[3] >= eff_as
-                and (cur[2] + cur[3]) > (eff_hs + eff_as)
+                and _aet_scores_compatible(
+                    cur[2], cur[3], eff_hs, eff_as,
+                    pa_hht=cur[4], pa_aht=cur[5], opta_hht=eff_hs_ht, opta_aht=eff_as_ht,
+                    pa_h90=cur_h90, pa_a90=cur_a90, pa_het=cur_het, pa_aet=cur_aet,
+                    pa_hpen=cur_hpen, pa_apen=cur_apen,
+                )
             ):
-                cur_rid, cur_h90, cur_a90, cur_het, cur_aet, cur_hpen, cur_apen = cur[14:21]
                 if (
                     vega_mid in aet_linked_mids
                     or (cur_h90 == eff_hs and cur_a90 == eff_as)
@@ -6544,6 +6550,8 @@ def _execute_match_merges(
                             aborted_2a_editions.add(c_ed)
                         continue
                     if rule == "opta_vs_opta_superseded_ghost":
+                        if d_mid in loser_has_pitch_key:
+                            continue
                         if not (c_st == "finished" and c_hs is not None and c_as is not None):
                             continue
                         if (d_rec[9] is not None and d_rid is None) or (c_rec[9] is not None and c_rid is None):
