@@ -38,13 +38,8 @@
   color: var(--muted);
   font-size: var(--text-sm);
 }
-/* One height on the row: the ranking select and the actions as tall as the segments. */
+/* One height on the row: the table actions as tall as the segments. */
 @media (min-width: 641px) {
-  .player-directory-card .player-ranking-field select {
-    height: 30px;
-    min-height: 30px;
-    padding-block: 0;
-  }
   .player-directory-card .player-directory-actions .button {
     height: 30px;
     min-height: 30px;

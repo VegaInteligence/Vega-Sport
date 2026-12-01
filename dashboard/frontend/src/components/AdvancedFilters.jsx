@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useState } from "react";
 import Icon from "./Icon.jsx";
 import { Segments } from "./UI.jsx";
+import SelectPill from "./SelectPill.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import {
   CONDITION_METRICS,
@@ -189,32 +190,28 @@ export function AdvancedPanel({ id }) {
         </span>
         {advanced.conditions.map((condition, index) => (
           <div className="advanced-condition" key={index}>
-            <select
-              className="advanced-input"
-              aria-label={t("filters.statIndexAria", { index: index + 1 })}
+            <SelectPill
+              className="advanced-select-pill"
+              label={t("filters.statIndexAria", { index: index + 1 })}
               value={condition.key}
-              onChange={(e) =>
-                update((a) => ({
-                  conditions: a.conditions.map((c, i) =>
-                    i === index ? { ...c, key: e.target.value } : c,
-                  ),
-                }))
-              }
-            >
-              {CONDITION_METRICS.map(([key, label]) => (
-                <option
-                  key={key}
-                  value={key}
-                  disabled={key !== condition.key && used.has(key)}
-                >
-                  {key === "passAccuracy"
+              options={CONDITION_METRICS.map(([key, label]) => ({
+                value: key,
+                disabled: key !== condition.key && used.has(key),
+                label:
+                  key === "passAccuracy"
                     ? t("filters.passAccuracyPct")
                     : key === "xg" || key === "xa"
                       ? label
-                      : localizeMetricLabel(key, t, label)}
-                </option>
-              ))}
-            </select>
+                      : localizeMetricLabel(key, t, label),
+              }))}
+              onChange={(val) =>
+                update((a) => ({
+                  conditions: a.conditions.map((c, i) =>
+                    i === index ? { ...c, key: val } : c,
+                  ),
+                }))
+              }
+            />
             <span aria-hidden="true">≥</span>
             <NumberField
               className="advanced-input"

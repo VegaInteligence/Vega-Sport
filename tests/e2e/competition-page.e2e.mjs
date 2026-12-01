@@ -288,10 +288,12 @@ async function matchdays(page) {
   for (const start = Date.now(); Date.now() - start < 30000; ) {
     const now = await page.evaluate(() => {
       const select = document.querySelector("#matchday-choice");
-      const options = [...(select?.options || [])].map((o) => o.textContent.trim());
+      const count = Number(select?.dataset.optionCount || 0);
+      const label = select?.textContent.trim() || "";
       const main = document.querySelector("#main");
       return {
-        options,
+        count,
+        label,
         note: /n’est pas précisée|Recherche des journées en cours/.test(document.querySelector(".matchday-schedule")?.textContent || ""),
         ready: main?.getAttribute("data-page-ready") === "true" && !main.querySelector("[data-page-loading]"),
         loading: Boolean(main?.querySelector("[data-page-loading]")),
@@ -299,12 +301,12 @@ async function matchdays(page) {
     }).catch(() => null);
     if (now) {
       seen.samples++;
-      const unnamed = now.options.length === 1 && now.options[0] === "Journée non renseignée";
+      const unnamed = now.count === 1 && now.label === "Journée non renseignée";
       if (unnamed) seen.unnamedOnly++;
       if (now.note) seen.unnamedNote++;
       if (unnamed && now.ready) seen.readyWhileUnnamed++;
-      if (!now.options.length && now.loading) seen.loadingWhileWaiting++;
-      if (now.options.length > 1) break;
+      if (!now.count && now.loading) seen.loadingWhileWaiting++;
+      if (now.count > 1) break;
     }
     await page.waitForTimeout(50);
   }

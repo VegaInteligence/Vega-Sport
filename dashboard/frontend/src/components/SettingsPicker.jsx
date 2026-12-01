@@ -5,7 +5,7 @@ import Icon from "./Icon.jsx";
 
 // `bare`: the trigger joins a track its parent draws (the competition page's bar, § 82) instead of its own.
 // `display`: what the trigger shows when it differs from `text` (a shorter word on a phone); `text` stays its name.
-export default function SettingsPicker({ pane, icon, label, text, display, disabled, triggerClassName, controlId, value, className = "", bare = false, children }) {
+export default function SettingsPicker({ pane, icon, label, text, display, disabled, triggerClassName, controlId, value, optionCount, className = "", bare = false, children }) {
   const id = useId();
   const trigger = useRef(null);
   const dialog = useRef(null);
@@ -44,6 +44,7 @@ export default function SettingsPicker({ pane, icon, label, text, display, disab
       ref={trigger}
       id={controlId}
       data-value={value}
+      data-option-count={optionCount}
       className={triggerClassName || "home-settings-segment"}
       aria-label={triggerClassName ? label : `${label} : ${text}`}
       aria-haspopup="dialog"
@@ -52,7 +53,7 @@ export default function SettingsPicker({ pane, icon, label, text, display, disab
       disabled={disabled}
       onClick={() => setOpen(true)}
     >
-      {!triggerClassName && <Icon name={icon} />}
+      {!triggerClassName && icon && <Icon name={icon} />}
       <span>{display ?? text}</span>
       {!triggerClassName && <Icon name="chevron" className="home-settings-chevron" />}
     </button>

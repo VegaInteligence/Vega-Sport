@@ -18,6 +18,7 @@ import PlayerSearchResults from "./PlayerSearchResults.jsx";
 import { CompetitionPicker, EUROPE_SCOPE, FollowedCompetitionsPicker } from "./CompetitionPicker.jsx";
 import SeasonFilter from "./SeasonFilter.jsx";
 import SettingsPicker from "./SettingsPicker.jsx";
+import SelectPill from "./SelectPill.jsx";
 import { PLAYER_RANKINGS } from "../services/player-leaderboard.js";
 import {
   competitionLabel,
@@ -269,26 +270,19 @@ export function Filters({ kind = "performances", part = "all", advanced, panelId
           {players && (
             <div className="filter-field">
               <label htmlFor="minutes-filter">{t("filters.avgPlayTime")}</label>
-              <div className="filter-input-wrap">
-                <Icon name="timer" />
-                <select
-                  id="minutes-filter"
-                  value={f.filters.minutes}
-                  onChange={(e) =>
-                    f.setFilters((v) => ({
-                      ...v,
-                      minutes: Number(e.target.value),
-                    }))
-                  }
-                >
-                  {minutes.map(([value, label]) => (
-                    <option key={value} value={value}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
-                <Icon name="chevron" className="select-chevron" />
-              </div>
+              <SelectPill
+                controlId="minutes-filter"
+                icon="timer"
+                label={t("filters.avgPlayTime")}
+                value={f.filters.minutes}
+                options={minutes.map(([value, label]) => ({ value, label }))}
+                onChange={(val) =>
+                  f.setFilters((v) => ({
+                    ...v,
+                    minutes: Number(val),
+                  }))
+                }
+              />
             </div>
           )}
           {players && (

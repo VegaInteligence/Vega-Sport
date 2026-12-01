@@ -55,7 +55,8 @@ test("competition page renders a result-derived league table and its limits", as
     // The server render of a « ← » button (BackLink.jsx): its fixed link and label, or a button.
     "../components/BackLink.jsx": { __esModule: true, default: ({ href, label, prefix = "← ", onFallback, ...props }) => href ? elem("a", { href, ...props }, prefix, label) : elem("button", { type: "button", ...props }, prefix, label) },
     "../components/Icon.jsx": { __esModule: true, default: () => null },
-    "../components/CompetitionOptions.jsx": { __esModule: true, default: () => null },
+    "../components/CompetitionOptions.jsx": { __esModule: true, default: () => null, useCompetitionOptionGroups: () => [] },
+    "../components/SelectPill.jsx": { __esModule: true, default: ({ label, value }) => elem("button", { type: "button", "aria-label": label, "data-value": value }, value) },
     "../components/CompetitionSkeleton.jsx": { __esModule: true, default: ({ label = "Chargement de la compétition…" }) => elem("div", { "data-page-loading": "" }, label) },
     "../components/CupCompetition.jsx": { __esModule: true, default: ({ competition, initialSeason }) => elem("section", { "data-cup-id": competition.id, "data-edition": initialSeason }, competition.name) },
     "../components/NationsCompetition.jsx": { __esModule: true, default: ({ competition }) => elem("section", { "data-nations-id": competition.id }, competition.name) },

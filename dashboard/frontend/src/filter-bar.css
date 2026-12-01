@@ -164,6 +164,86 @@ html[data-theme="light"] {
 .home-settings-panel[data-pane="competitions"] {
   width: 640px;
 }
+.home-settings-panel[data-pane="select"] {
+  width: 320px;
+}
+.select-pill-pane {
+  display: grid;
+  gap: 10px;
+}
+.select-pill-list {
+  display: grid;
+  gap: 10px;
+  max-height: min(340px, 54dvh);
+  padding-right: 2px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.select-pill-group {
+  display: grid;
+  gap: 2px;
+}
+.select-pill-options {
+  display: grid;
+  gap: 4px;
+}
+.select-pill-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 14px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--pill-quiet-ink);
+  font: inherit;
+  font-size: var(--pill-text);
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 0.16s ease,
+    color 0.16s ease,
+    transform 0.12s ease;
+}
+.select-pill-option > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.select-pill-option:hover:not(:disabled) {
+  background: var(--pill-quiet);
+}
+.select-pill-option:active:not(:disabled) {
+  transform: scale(0.98);
+}
+.select-pill-option[aria-pressed="true"] {
+  background: var(--pill-fill);
+  color: var(--pill-ink);
+  font-weight: 600;
+}
+.select-pill-option:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+.select-pill-check {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+.select-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
 .home-settings-pane {
   padding: 16px;
 }
@@ -494,7 +574,8 @@ html[data-theme="light"]
   }
   /* A sheet from the bottom. Its height follows its pane as on a wide screen (its first frame included). */
   .home-settings-panel,
-  .home-settings-panel[data-pane="competitions"] {
+  .home-settings-panel[data-pane="competitions"],
+  .home-settings-panel[data-pane="select"] {
     position: fixed;
     top: auto;
     right: 0;
