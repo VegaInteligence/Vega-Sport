@@ -10,13 +10,29 @@
    latest when a family never arrives (reads filter on expires_at).
 """
 
+import contextlib
 from datetime import timedelta
+import hashlib
+import json
 
 from .model import GOAL_TYPES
 
 KEEP_AFTER_CORE = timedelta(hours=24)
 KEEP_AT_MOST = timedelta(hours=72)
 SETTLED_STATUSES = frozenset(("abandoned", "postponed", "cancelled", "canceled", "awarded"))
+HANDOFF_LOCK_NS = 92011
+
+
+def _tx_context(conn):
+    if hasattr(conn, "transaction"):
+        return conn.transaction()
+    if hasattr(conn, "__enter__") and hasattr(conn, "__exit__"):
+        return conn
+    return contextlib.nullcontext()
+
+
+def _is_postgres_conn(conn):
+    return getattr(conn, "pgconn", None) is not None
 
 
 def _read_core_snapshot(conn, match_id):
@@ -167,29 +183,96 @@ def discrepancies(state, events, view, public=None, *, log=None):
     return out
 
 
+def compute_check_key(state_revision, view, fams):
+    if view is None:
+        return None
+    sig_src = json.dumps(
+        {
+            "rev": state_revision,
+            "core_rev": view.get("core_revision"),
+            "status": view.get("status"),
+            "score": view.get("score"),
+            "pen": view.get("penalty_score"),
+            "fams": fams,
+            "goals": view.get("goals", []),
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return f"{state_revision}:{view.get('core_revision')}:{','.join(fams)}:{hashlib.sha256(sig_src).hexdigest()[:12]}"
+
+
+def _apply_discrepancies_tx(conn, match_id, provider, found, now):
+    fields = [field for field, _, _ in found]
+    for field, live, final in found:
+        conn.execute(
+            """INSERT INTO ops.live_discrepancies(match_id, provider, field, live_value, final_value, detected_at)
+               VALUES (%s,%s,%s,%s,%s,%s)
+               ON CONFLICT (match_id, provider, field) DO UPDATE SET live_value=EXCLUDED.live_value,
+                 final_value=EXCLUDED.final_value, detected_at=EXCLUDED.detected_at""",
+            (match_id, provider, field, live, final, now),
+        )
+    if fields:
+        conn.execute(
+            "DELETE FROM ops.live_discrepancies WHERE match_id = %s AND provider = %s AND NOT (field = ANY(%s::text[]))",
+            (match_id, provider, fields),
+        )
+    else:
+        conn.execute(
+            "DELETE FROM ops.live_discrepancies WHERE match_id = %s AND provider = %s",
+            (match_id, provider),
+        )
+
+
 def reconcile_discrepancies(conn, match_id, provider, found, now):
     """Atomically upsert current discrepancies and delete obsolete fields resolved by later core edits."""
     _require_idle_connection(conn)
-    fields = [field for field, _, _ in found]
-    with conn.transaction():
-        for field, live, final in found:
-            conn.execute(
-                """INSERT INTO ops.live_discrepancies(match_id, provider, field, live_value, final_value, detected_at)
-                   VALUES (%s,%s,%s,%s,%s,%s)
-                   ON CONFLICT (match_id, provider, field) DO UPDATE SET live_value=EXCLUDED.live_value,
-                     final_value=EXCLUDED.final_value, detected_at=EXCLUDED.detected_at""",
-                (match_id, provider, field, live, final, now),
-            )
-        if fields:
-            conn.execute(
-                "DELETE FROM ops.live_discrepancies WHERE match_id = %s AND provider = %s AND NOT (field = ANY(%s::text[]))",
-                (match_id, provider, fields),
-            )
-        else:
-            conn.execute(
-                "DELETE FROM ops.live_discrepancies WHERE match_id = %s AND provider = %s",
-                (match_id, provider),
-            )
+    with _tx_context(conn):
+        _apply_discrepancies_tx(conn, match_id, provider, found, now)
+
+
+def reconcile_locked(
+    conn,
+    match_id,
+    provider,
+    state,
+    events,
+    now,
+    *,
+    verify_owner=None,
+    public_resolver=None,
+    log=None,
+):
+    """Serialized per-match handoff reconciliation (Astra P1-10).
+
+    Acquires a per-match PostgreSQL advisory transaction lock (`pg_advisory_xact_lock`),
+    verifies live ownership BEFORE reading core, reads core + computes discrepancies from that
+    serialized view, re-verifies ownership IMMEDIATELY before mutating `ops.live_discrepancies`
+    (blocking superseded owners even when `found == []`), and commits atomically.
+    """
+    _require_idle_connection(conn)
+    with _tx_context(conn):
+        if _is_postgres_conn(conn):
+            conn.execute("SELECT pg_advisory_xact_lock(%s, %s)", (HANDOFF_LOCK_NS, int(match_id)))
+        if verify_owner is not None:
+            verify_owner()
+        view = _read_core_snapshot(conn, match_id)
+        fams = families(view)
+        settled = is_settled(view, state.get("status"))
+        should_complete = settled and not state.get("core_complete_at")
+        check_key = compute_check_key(state.get("revision", 0), view, fams)
+        need_discrepancy_check = (
+            view is not None
+            and check_key != state.get("discrepancy_checked_key")
+            and not state.get("forced_finish")
+            and (fams != state.get("core_families") or should_complete or state.get("discrepancy_checked_key") is not None)
+        )
+        if need_discrepancy_check:
+            public = public_resolver(conn, view) if public_resolver is not None else {}
+            found = discrepancies(state, events, view, public, log=log)
+            if verify_owner is not None:
+                verify_owner()
+            _apply_discrepancies_tx(conn, match_id, provider, found, now)
+        return view, fams, settled, should_complete, check_key, need_discrepancy_check
 
 
 def record(conn, match_id, provider, found, now):

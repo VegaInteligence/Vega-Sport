@@ -44,6 +44,7 @@ class Fixture:
     core_source: str | None = None
     is_neutral: bool = False
     is_current_season: bool = True
+    core_status: str | None = None
 
 
 @dataclass(frozen=True)

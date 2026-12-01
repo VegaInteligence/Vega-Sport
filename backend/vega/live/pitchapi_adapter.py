@@ -47,14 +47,14 @@ PROVISIONAL_FINISH_WAIT = timedelta(minutes=3)
 
 DISCOVERY_SQL = """
 WITH candidates AS (
-  SELECT m.id, m.competition_season_id, m.kickoff_at, m.home_team_id, m.away_team_id, m.source, m.is_neutral
+  SELECT m.id, m.competition_season_id, m.kickoff_at, m.home_team_id, m.away_team_id, m.source, m.is_neutral, m.status::text AS core_status
   FROM core.matches m
   WHERE m.status = 'not_started'
     AND m.kickoff_at BETWEEN %(start)s AND %(end)s
     AND m.home_team_id IS NOT NULL AND m.away_team_id IS NOT NULL
   UNION
   SELECT m.id, m.competition_season_id, coalesce(m.kickoff_at, w.kickoff_at) AS kickoff_at,
-         m.home_team_id, m.away_team_id, m.source, m.is_neutral
+         m.home_team_id, m.away_team_id, m.source, m.is_neutral, m.status::text AS core_status
   FROM ops.match_watch w
   JOIN core.matches m ON m.id = w.match_id
   WHERE w.kickoff_at BETWEEN %(start)s AND %(end)s
@@ -62,7 +62,7 @@ WITH candidates AS (
     AND m.status IN ('in_play', 'suspended')
     AND m.home_team_id IS NOT NULL AND m.away_team_id IS NOT NULL
   UNION
-  SELECT m.id, m.competition_season_id, m.kickoff_at, m.home_team_id, m.away_team_id, m.source, m.is_neutral
+  SELECT m.id, m.competition_season_id, m.kickoff_at, m.home_team_id, m.away_team_id, m.source, m.is_neutral, m.status::text AS core_status
   FROM core.competition_seasons cs
   JOIN core.matches m
     ON m.competition_season_id = cs.id
@@ -78,7 +78,8 @@ SELECT c.id, pm.provider_key, c.kickoff_at,
        coalesce(awt.merged_into, c.away_team_id) AS away_canon_id,
        hk.provider_key, ak.provider_key,
        c.source::text, coalesce(c.is_neutral, false),
-       coalesce(cs.is_current, false) AS is_current_season
+       coalesce(cs.is_current, false) AS is_current_season,
+       c.core_status
 FROM candidates c
 JOIN core.competition_seasons cs
   ON cs.id = c.competition_season_id
@@ -712,12 +713,65 @@ class PitchApiLiveAdapter(LiveAdapter):
         self._match_next_poll = {}
         self._match_503_next_poll = {}
         self._match_last_poll = {}
+        self._match_first_due = {}
         self._match_503_backoff = {}
         self._match_err_backoff = {}
         self._match_skip_until = {}
         self._team_cache = {}
         self._seen_unknown_periods = set()
+        self._closing = False
+        self._pending_embargo = None
         self.auth_failed = False
+
+    @property
+    def has_unpersisted_embargo(self):
+        return self._pending_embargo is not None
+
+    def _queue_pending_embargo(self, paused_until, *, remaining=None, limit=None, reset_at=None, now):
+        """Monotonically merge an account-wide quota embargo into memory so transient DynamoDB failures never drop it (Astra P1-03)."""
+        cur = self._pending_embargo
+        if cur is None:
+            self._pending_embargo = {
+                "paused_until": float(paused_until),
+                "remaining": remaining,
+                "limit": limit,
+                "reset_at": float(reset_at) if reset_at is not None else None,
+                "now": float(now),
+            }
+            return
+        cur["paused_until"] = max(cur["paused_until"], float(paused_until))
+        if remaining is not None:
+            cur["remaining"] = remaining if cur["remaining"] is None else min(cur["remaining"], remaining)
+        if limit is not None:
+            cur["limit"] = limit
+        if reset_at is not None:
+            cur["reset_at"] = float(reset_at) if cur["reset_at"] is None else max(cur["reset_at"], float(reset_at))
+        cur["now"] = max(cur["now"], float(now))
+
+    def _flush_pending_embargo(self, *, max_attempts=3, retry_sleep=0.05):
+        """Retry persisting any queued account-wide quota embargo onto DynamoDB quota#account."""
+        pending = self._pending_embargo
+        if pending is None:
+            return True
+        if self.store is None or not hasattr(self.store, "record_provider_embargo"):
+            self._pending_embargo = None
+            return True
+        for attempt in range(max_attempts):
+            try:
+                self.store.record_provider_embargo(
+                    pending["paused_until"],
+                    remaining=pending["remaining"],
+                    limit=pending["limit"],
+                    reset_at=pending["reset_at"],
+                    now=pending["now"],
+                )
+                self._pending_embargo = None
+                return True
+            except Exception as err:
+                self.log(f"live provider=pitchapi outcome=quota_embargo_write_error attempt={attempt + 1} error={type(err).__name__}")
+                if attempt + 1 < max_attempts and retry_sleep > 0:
+                    time.sleep(retry_sleep * (2 ** attempt))
+        return False
 
     def set_context(self, *, conn=None, store=None, clock=None, log=None):
         if conn is not None:
@@ -729,10 +783,34 @@ class PitchApiLiveAdapter(LiveAdapter):
         if log is not None:
             self.log = log
 
-    def close(self):
+    def close(self, drain_timeout=3.0):
+        """Stop new admissions, boundedly drain started in-flight futures for quota/auth outcomes, and flush pending embargoes (Astra P1-03)."""
+        self._closing = True
+        # 1. Cancel unstarted queued futures first; keep already-started futures to drain control responses.
+        for fut in list(self._inflight):
+            if fut.cancel():
+                self._inflight.pop(fut, None)
+        # 2. Boundedly drain already-started futures up to drain_timeout so late DAILY_QUOTA_EXCEEDED / 401 are captured.
+        deadline = time.monotonic() + max(0.0, float(drain_timeout))
+        while self._inflight:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            try:
+                self._drain_completed(active_round_id=None, results=None, wait_timeout=min(0.25, rem))
+            except AuthFailedError:
+                self.auth_failed = True
+        unfinished = len(self._inflight)
         for fut in list(self._inflight):
             fut.cancel()
         self._inflight.clear()
+        # 3. If started HTTP requests remained unfinished at shutdown deadline, record a conservative short reservation
+        #    so an immediate rollover cannot bypass an unobserved late quota refusal.
+        if unfinished > 0 and self.store is not None and hasattr(self.store, "record_provider_embargo"):
+            now_dt = self.clock()
+            self._queue_pending_embargo(now_dt.timestamp() + 10.0, now=now_dt.timestamp())
+        # 4. Flush any pending account-wide embargo with bounded retries before returning.
+        self._flush_pending_embargo(max_attempts=3)
         self._pool.shutdown(wait=False, cancel_futures=True)
         if self._owns_client and self._client is not None:
             self._client.close()
@@ -782,20 +860,22 @@ class PitchApiLiveAdapter(LiveAdapter):
             {"start": start, "end": end, "removed": list(scope.REMOVED)},
         ).fetchall()
         out = []
-        for (
-            match_id,
-            provider_key,
-            kickoff_at,
-            home_name,
-            away_name,
-            home_canon_id,
-            away_canon_id,
-            home_key,
-            away_key,
-            core_source,
-            is_neutral,
-            is_current_season,
-        ) in rows:
+        for row in rows:
+            (
+                match_id,
+                provider_key,
+                kickoff_at,
+                home_name,
+                away_name,
+                home_canon_id,
+                away_canon_id,
+                home_key,
+                away_key,
+                core_source,
+                is_neutral,
+                is_current_season,
+            ) = row[:12]
+            core_status = row[12] if len(row) > 12 else None
             eff_kickoff = _when(kickoff_at)
             if eff_kickoff is None:
                 self.log(f"live provider=pitchapi fixture={provider_key} match_id={match_id} outcome=skipped_null_kickoff")
@@ -818,6 +898,7 @@ class PitchApiLiveAdapter(LiveAdapter):
                     core_source=core_source,
                     is_neutral=bool(is_neutral),
                     is_current_season=bool(is_current_season),
+                    core_status=core_status,
                 )
             )
         return out
@@ -862,7 +943,9 @@ class PitchApiLiveAdapter(LiveAdapter):
     def _cadence_seconds(self, state, now, active_in_play=1, probe_overhead=0):
         status = state.get("status")
         kickoff = _when(state.get("kickoff_at"))
-        if status == "finished":
+        if state.get("staging") is True:
+            return max(MIN_POLL_FLOOR_SECONDS, min(30.0, self.base_poll_interval * self._adaptive_mult))
+        if status in ("finished", "abandoned"):
             return 30.0
         if status == "half_time":
             return 30.0
@@ -898,17 +981,22 @@ class PitchApiLiveAdapter(LiveAdapter):
         status = state.get("status")
         kickoff = _when(state.get("kickoff_at"))
         if (
-            status == "abandoned"
-            or state.get("core_complete_at")
-            or state.get("live_finalized")
+            state.get("core_complete_at")
             or state.get("key_retired")
             or state.get("out_of_scope")
+            or state.get("replaced_by")
         ):
             return None
-        if status == "finished":
-            prov_since = _when(state.get("provisional_finished_since") or state.get("finished_at"))
-            if prov_since is not None and now >= prov_since + PROVISIONAL_FINISH_WAIT:
+        # Claude P2-1: interrupted staging=True MUST remain pollable even after provisional window / live_finalized!
+        if state.get("staging") is not True:
+            if state.get("live_finalized"):
                 return None
+            if status == "abandoned" and self.explicit_cancellations:
+                return None
+            if status == "finished":
+                prov_since = _when(state.get("provisional_finished_since") or state.get("finished_at"))
+                if prov_since is not None and now >= prov_since + PROVISIONAL_FINISH_WAIT:
+                    return None
 
         global_wait = self._global_pause_until(now)
 
@@ -929,12 +1017,15 @@ class PitchApiLiveAdapter(LiveAdapter):
             self._match_503_next_poll.pop(key, None)
             if self._match_next_poll.get(key) is not None and self._match_next_poll[key] > now:
                 self._match_next_poll.pop(key, None)
-            due = now
+            due = self._match_first_due.setdefault(key, now)
         elif key in self._match_503_next_poll:
             # P2-06: LIVE_UNAVAILABLE backoff (15s..30s) serves directly as per-match cadence (not inflated to 60s).
             due = self._match_503_next_poll[key]
+        elif last_poll is None:
+            # Astra P1-09: preserve persistent first-due timestamp across rounds so newly discovered matches age fairly!
+            due = self._match_first_due.setdefault(key, now)
         else:
-            due = (last_poll + timedelta(seconds=cadence)) if last_poll is not None else now
+            due = last_poll + timedelta(seconds=cadence)
 
         # Restart-safe 10s floor ALWAYS applies.
         if last_poll is not None:
@@ -953,12 +1044,49 @@ class PitchApiLiveAdapter(LiveAdapter):
         due = self.next_poll_at(state, now, active_in_play=active_in_play, probe_overhead=probe_overhead)
         return due is not None and now >= due
 
-    def _admit_call(self, key, now):
-        """Main-thread admission check: global breakers, RPM bucket, durable DynamoDB quota & account embargo."""
+    def poll_priority(self, state, now, *, active_in_play=1, probe_overhead=0):
+        """Fair tiered priority key preventing unavailable 503 probes from starving healthy/core-in-play matches (Astra P1-09)."""
+        key = state.get("provider_match")
+        is_503 = key in self._match_503_backoff
+        last_poll = self._seed_last_poll(state)
+        kickoff = _when(state.get("kickoff_at"))
+        core_in_play = state.get("core_status") in ("in_play", "suspended")
+        live_in_play = state.get("status") in ("in_play", "half_time")
+        due = self.next_poll_at(state, now, active_in_play=active_in_play, probe_overhead=probe_overhead) or now
+        first_due = self._match_first_due.get(key) or kickoff or due
+        if state.get("staging") is True or (
+            last_poll is None
+            and not is_503
+            and (core_in_play or live_in_play or (kickoff is not None and now >= kickoff))
+        ):
+            tier = 0
+        elif (live_in_play or core_in_play) and not is_503:
+            tier = 1
+        elif not is_503:
+            tier = 2
+        else:
+            tier = 3
+        # Rotate fairly within EVERY tier by oldest last_poll (or persistent first_due for unpolled matches)!
+        age_key = last_poll if last_poll is not None else first_due
+        return (tier, age_key, due, state["match"])
+
+    def _can_admit_call(self, now):
+        """Read-only pre-admission check (zero quota/RPM side effects) run BEFORE on_dispatch (Astra P1-04 / Claude P2-3)."""
+        if self._closing:
+            return False
+        if self._pending_embargo is not None:
+            self._flush_pending_embargo(max_attempts=1, retry_sleep=0.0)
+            return False
         self._prune_dispatch_window(now)
         if self._global_pause_until(now) is not None:
             return False
         if len(self._dispatch_times) >= self.max_rpm:
+            return False
+        return True
+
+    def _admit_call(self, key, now):
+        """Main-thread admission debit: global breakers, RPM bucket, durable DynamoDB quota & account embargo."""
+        if not self._can_admit_call(now):
             return False
         if self.store is not None and hasattr(self.store, "consume_daily_quota"):
             utc_day = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
@@ -980,6 +1108,7 @@ class PitchApiLiveAdapter(LiveAdapter):
                 return False
         self._dispatch_times.append(now.timestamp())
         self._match_last_poll[key] = now
+        self._match_first_due.pop(key, None)
         return True
 
     def _sync_quota_headers(self, quota, now):
@@ -998,25 +1127,33 @@ class PitchApiLiveAdapter(LiveAdapter):
             if self._daily_paused_until is None or target > self._daily_paused_until:
                 self._daily_paused_until = target
             self.log(f"live provider=pitchapi outcome=quota_budget_paused remaining={remaining} reserve={self.quota_reserve} reset_s={int(round(wait))}")
+            # Astra P1-03: queue & flush monotonic account-wide embargo FIRST so transient DynamoDB failure is retried!
+            self._queue_pending_embargo(paused_until_ts, remaining=remaining, limit=limit, reset_at=reset_at, now=now.timestamp())
+            self._flush_pending_embargo(max_attempts=2, retry_sleep=0.02)
         if self.store is not None and hasattr(self.store, "record_provider_quota"):
             utc_day = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
-            self.store.record_provider_quota(
-                utc_day,
-                remaining=remaining,
-                reset_at=reset_at,
-                limit=limit,
-                now=now.timestamp(),
-                paused_until=paused_until_ts,
-            )
+            try:
+                self.store.record_provider_quota(
+                    utc_day,
+                    remaining=remaining,
+                    reset_at=reset_at,
+                    limit=limit,
+                    now=now.timestamp(),
+                    paused_until=None,
+                )
+            except Exception as err:
+                self.log(f"live provider=pitchapi outcome=quota_telemetry_write_error error={type(err).__name__}")
+
+    def _plan_healthy_recently(self, now):
+        return (
+            self._last_current_season_ok_at is not None
+            and (now - self._last_current_season_ok_at) <= PLAN_HEALTHY_SUPPRESS_WINDOW
+        )
 
     def _evaluate_plan_breaker(self, key, now):
         cutoff = now - PLAN_BREAKER_WINDOW
         self._plan_403_window = {mid: ts for mid, ts in self._plan_403_window.items() if ts > cutoff}
-        healthy_recently = (
-            self._last_current_season_ok_at is not None
-            and (now - self._last_current_season_ok_at) <= PLAN_HEALTHY_SUPPRESS_WINDOW
-        )
-        if len(self._plan_403_window) >= 3 and not healthy_recently:
+        if len(self._plan_403_window) >= 3 and not self._plan_healthy_recently(now):
             self._plan_breaker_until = now + PLAN_BREAKER_TTL
             self.log(f"live provider=pitchapi fixture={key} outcome=plan_upgrade_required scope=global matches={len(self._plan_403_window)}")
         else:
@@ -1039,13 +1176,13 @@ class PitchApiLiveAdapter(LiveAdapter):
             target = now + timedelta(seconds=reset_s)
             if self._daily_paused_until is None or target > self._daily_paused_until:
                 self._daily_paused_until = target
-            if self.store is not None and hasattr(self.store, "record_provider_embargo"):
-                self.store.record_provider_embargo(
-                    target.timestamp(),
-                    remaining=0,
-                    reset_at=target.timestamp(),
-                    now=now.timestamp(),
-                )
+            self._queue_pending_embargo(
+                target.timestamp(),
+                remaining=0,
+                reset_at=target.timestamp(),
+                now=now.timestamp(),
+            )
+            self._flush_pending_embargo(max_attempts=2, retry_sleep=0.02)
             self.log(f"live provider=pitchapi fixture={key} outcome=daily_quota_exceeded reset_s={int(round(reset_s))}")
             return None
 
@@ -1109,19 +1246,9 @@ class PitchApiLiveAdapter(LiveAdapter):
         return delay
 
     def _process_fetch_result(self, fixture, result, now, *, normalize=True):
-        self._consecutive_global_errors = 0
-        self._match_503_backoff.pop(fixture.key, None)
-        self._match_503_next_poll.pop(fixture.key, None)
-        self._match_err_backoff.pop(fixture.key, None)
-        self._match_next_poll.pop(fixture.key, None)
-        stable_id = fixture.match_id if fixture.match_id is not None else fixture.key
-        self._plan_403_window.pop(stable_id, None)
         self._sync_quota_headers(result.quota, now)
-        if not normalize:
-            if fixture.is_current_season and isinstance(result.data, dict) and result.data.get("match_id") == fixture.key:
-                self._last_current_season_ok_at = now
-                self._plan_breaker_until = None
-            return None
+        # Astra P2-01: ALWAYS validate full snapshot schema before clearing plan breaker or error state
+        # (even on stale-round drain where normalize=False, a malformed 200 MUST NOT clear an open breaker!).
         snap = normalize_live_snapshot(
             result.data,
             fixture,
@@ -1129,12 +1256,19 @@ class PitchApiLiveAdapter(LiveAdapter):
             log=self.log,
             seen_unknown_periods=self._seen_unknown_periods,
         )
-        # Astra P1-08: successfully normalized current-season 200 clears any wave-ordered plan breaker
+        self._consecutive_global_errors = 0
+        self._match_503_backoff.pop(fixture.key, None)
+        self._match_503_next_poll.pop(fixture.key, None)
+        self._match_err_backoff.pop(fixture.key, None)
+        self._match_next_poll.pop(fixture.key, None)
+        stable_id = fixture.match_id if fixture.match_id is not None else fixture.key
+        self._plan_403_window.pop(stable_id, None)
+        # Astra P1-08 / P2-01: valid normalized current-season 200 clears any wave-ordered plan breaker
         # while preserving independent quota and auth pauses!
         if fixture.is_current_season:
             self._last_current_season_ok_at = now
             self._plan_breaker_until = None
-        return snap
+        return snap if normalize else None
 
     def _drain_completed(self, *, active_round_id=None, results=None, wait_timeout=0.0, deferred_plan_403=None):
         """Drain completed futures from persistent `_inflight` (including timed-out prior-round futures).
@@ -1201,16 +1335,19 @@ class PitchApiLiveAdapter(LiveAdapter):
 
     def drain_inflight(self):
         """Non-blocking drain of any completed prior-round futures (processes control outcomes safely)."""
+        self._flush_pending_embargo(max_attempts=1, retry_sleep=0.0)
         return self._drain_completed(active_round_id=None, results=None, wait_timeout=0.0)
 
     def poll(self, fixture, *, on_dispatch=None):
         now = self.clock()
         self.drain_inflight()
-        if not self._admit_call(fixture.key, now):
+        if not self._can_admit_call(now):
             return None
         if on_dispatch is not None:
             if on_dispatch(now) is False:
                 return None
+        if not self._admit_call(fixture.key, now):
+            return None
         client = self._get_client()
         try:
             result = client.fetch(f"/matches/{fixture.key}/live")
@@ -1221,8 +1358,10 @@ class PitchApiLiveAdapter(LiveAdapter):
     def poll_batch(self, items, now=None, *, on_wave=None, on_dispatch=None):
         """Poll due fixtures using the bounded 4-worker HTTP pool with cross-round `_inflight` tracking.
 
-        - Submits ONLY into genuinely free worker slots (`max_workers - len(_inflight)`), charging
-          RPM/daily quota and firing `on_dispatch(state, wave_now)` ONLY at actual dispatch (Astra P1-05, P1-06).
+        - Submits ONLY into genuinely free worker slots (`max_workers - len(_inflight)`), checking read-only
+          admission & fenced `on_dispatch(state, wave_now)` BEFORE debiting RPM/durable quota (Astra P1-04 / Claude P2-3).
+        - Evaluates deferred current-season `PLAN_UPGRADE_REQUIRED` refusals at each wave boundary once 3+ distinct
+          refusals accumulate (Astra P2-01), stopping all-refusal waves after 1 bounded wave while keeping mixed waves closed.
         - Keeps timed-out futures in `_inflight` so control responses (DAILY_QUOTA_EXCEEDED, 429, 401,
           X-Quota-*) are NEVER lost across round deadlines.
         """
@@ -1230,6 +1369,7 @@ class PitchApiLiveAdapter(LiveAdapter):
         round_id = self._round_seq
         results = []
         round_plan_403 = []
+        self._flush_pending_embargo(max_attempts=1, retry_sleep=0.0)
         # Always drain any completed prior-round futures FIRST, even if items is empty!
         self._drain_completed(active_round_id=round_id, results=results, wait_timeout=0.0, deferred_plan_403=round_plan_403)
 
@@ -1249,7 +1389,7 @@ class PitchApiLiveAdapter(LiveAdapter):
 
         try:
             while pending or _has_current_round_inflight():
-                if self._stop and self._stop():
+                if self._closing or (self._stop and self._stop()):
                     break
                 rem_budget = ROUND_FETCH_BUDGET_SECONDS - (time.monotonic() - started)
                 if rem_budget <= 0:
@@ -1260,30 +1400,53 @@ class PitchApiLiveAdapter(LiveAdapter):
                 # Drain anything that finished since last check.
                 self._drain_completed(active_round_id=round_id, results=results, wait_timeout=0.0, deferred_plan_403=round_plan_403)
 
-                # Submit new work ONLY into genuinely free worker slots!
-                if pending:
+                # Astra P2-01: at every wave boundary (all in-flight futures resolved), evaluate deferred 403s
+                # BEFORE admitting the next wave! And if 3+ distinct current-season refusals accumulated mid-wave,
+                # wait for the remaining active wave futures to finish before admitting any next wave!
+                if not self._inflight and round_plan_403:
+                    for key_403, ts_403 in round_plan_403:
+                        self._evaluate_plan_breaker(key_403, ts_403)
+                    round_plan_403.clear()
+
+                wave_now = self.clock()
+                hold_for_plan_wave = (
+                    bool(round_plan_403)
+                    and len(self._plan_403_window) >= 3
+                    and not self._plan_healthy_recently(wave_now)
+                    and bool(self._inflight)
+                )
+
+                # Submit new work ONLY into genuinely free worker slots when not holding a plan-breaker wave!
+                if pending and not hold_for_plan_wave:
                     if on_wave is not None and on_wave() is False:
                         break
                     wave_now = self.clock()
-                    if self._global_pause_until(wave_now) is None:
+                    if self._can_admit_call(wave_now):
                         inflight_keys = {fx.key for _, fx, _ in self._inflight.values()}
                         free_slots = self._max_workers - len(self._inflight)
                         req_timeout = min(8.0, max(1.0, rem_budget))
                         while pending and free_slots > 0:
-                            if self._stop and self._stop():
+                            if self._closing or (self._stop and self._stop()):
+                                break
+                            if not self._can_admit_call(wave_now):
+                                pending.clear()
                                 break
                             state, fixture = pending[0]
                             if fixture.key in inflight_keys:
                                 pending.popleft()
                                 continue
-                            if not self._admit_call(fixture.key, wave_now):
-                                # RPM full or global quota/breaker tripped: stop admitting new calls this round.
-                                pending.clear()
-                                break
                             pending.popleft()
+                            # Astra P1-04 / Claude P2-3: check match dispatch fence BEFORE debiting RPM / durable quota!
                             if on_dispatch is not None:
                                 if on_dispatch(state, wave_now) is False:
+                                    if (self._stop and self._stop()) or (on_wave is not None and on_wave() is False):
+                                        pending.clear()
+                                        break
                                     continue
+                            if not self._admit_call(fixture.key, wave_now):
+                                # Durable quota / account embargo tripped: stop admitting new calls this round.
+                                pending.clear()
+                                break
                             fut = self._pool.submit(_fetch_one, fixture.key, req_timeout)
                             self._inflight[fut] = (state, fixture, round_id)
                             inflight_keys.add(fixture.key)
@@ -1305,7 +1468,7 @@ class PitchApiLiveAdapter(LiveAdapter):
                     self.log(f"live provider=pitchapi outcome=round_fetch_budget_exceeded elapsed_s={int(time.monotonic() - started)}")
                     break
         finally:
-            # Astra P1-08: evaluate wave-level 403s ONCE after reconciling all completed responses in the round!
+            # Astra P1-08: evaluate any remaining deferred 403s at end of round!
             for key_403, ts_403 in round_plan_403:
                 self._evaluate_plan_breaker(key_403, ts_403)
         return results

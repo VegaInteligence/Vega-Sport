@@ -258,6 +258,7 @@ class PitchClient:
             monotonic,
         )
         self._last = None
+        self._last_actual = None
         self._own_interval, self._slowed_at = interval, None
         self._on_attempt = on_attempt
         self._pacer = pacer
@@ -349,36 +350,60 @@ class PitchClient:
         for attempt in range(self.retries + 1):
             if self._stop and self._stop():
                 raise PitchError("STOPPED")
-            wait_s = 0.0
             with self._lock:
                 if self._slowed_at is not None and self._clock() - self._slowed_at >= RECOVER_AFTER:
                     self.interval, self._slowed_at = self._own_interval, None
                 if self.max_requests is not None and self.requests >= self.max_requests:
                     raise PitchError("REQUEST_BUDGET_EXHAUSTED")
                 cur_interval = self.interval
-                if self._pacer is None and cur_interval > 0:
+            if self._pacer is None and cur_interval > 0:
+                # Astra P2-02: recheck _last_actual under _lock after waking so a delayed waiter
+                # never collapses two physical request starts onto the same timestamp!
+                while True:
+                    if self._stop and self._stop():
+                        raise PitchError("STOPPED")
+                    with self._lock:
+                        if self._slowed_at is not None and self._clock() - self._slowed_at >= RECOVER_AFTER:
+                            self.interval, self._slowed_at = self._own_interval, None
+                        if self.max_requests is not None and self.requests >= self.max_requests:
+                            raise PitchError("REQUEST_BUDGET_EXHAUSTED")
+                        cur_interval = self.interval
+                        now_m = self._clock()
+                        if cur_interval <= 0 or self._last_actual is None or (now_m - self._last_actual) >= cur_interval:
+                            self._last_actual = now_m
+                            self._last = now_m
+                            self.requests += 1
+                            started = now_m
+                            break
+                        wait_s = max(0.0, (self._last_actual + cur_interval) - now_m)
+                    before_wait = now_m
+                    self._wait(wait_s)
+                    after_wait = self._clock()
+                    if after_wait <= before_wait:
+                        # Guard for unit-test doubles with a no-op sleep that does not advance clock().
+                        with self._lock:
+                            if self.max_requests is not None and self.requests >= self.max_requests:
+                                raise PitchError("REQUEST_BUDGET_EXHAUSTED")
+                            self._last_actual = max(after_wait, (self._last_actual or after_wait) + cur_interval)
+                            self._last = self._last_actual
+                            self.requests += 1
+                            started = after_wait
+                            break
+            else:
+                if self._pacer is not None and cur_interval > 0:
+                    wait = self._pacer.acquire(cur_interval)
+                    if wait > 0:
+                        self._wait(wait)
+                if self._stop and self._stop():
+                    raise PitchError("STOPPED")
+                with self._lock:
+                    if self.max_requests is not None and self.requests >= self.max_requests:
+                        raise PitchError("REQUEST_BUDGET_EXHAUSTED")
                     now_m = self._clock()
-                    if self._last is not None:
-                        next_slot = max(now_m, self._last + cur_interval)
-                        wait_s = next_slot - now_m
-                        self._last = next_slot
-                    else:
-                        self._last = now_m
-            if self._pacer is not None and cur_interval > 0:
-                wait = self._pacer.acquire(cur_interval)
-                if wait > 0:
-                    self._wait(wait)
-            elif wait_s > 0:
-                self._wait(wait_s)
-            if self._stop and self._stop():
-                raise PitchError("STOPPED")
-            with self._lock:
-                if self.max_requests is not None and self.requests >= self.max_requests:
-                    raise PitchError("REQUEST_BUDGET_EXHAUSTED")
-                if self._pacer is not None or cur_interval <= 0:
-                    self._last = self._clock()
-                self.requests += 1
-            started = self._clock()
+                    self._last = now_m
+                    self._last_actual = now_m
+                    self.requests += 1
+                started = now_m
 
             def emit(status, code=None, request_id=None):
                 if self._on_attempt:

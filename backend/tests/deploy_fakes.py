@@ -926,6 +926,25 @@ def aws(argv):
                     if a in tasks and not tasks[a].get("missing") and tasks[a].get("missing_rounds", 0) <= 0
                 ]
                 print("\t".join(statuses) if statuses else "None")
+            elif value(opts, "output") == "json" and not query:
+                found_tasks = []
+                failures = []
+                for a in opts.get("tasks", []):
+                    t = tasks.get(a)
+                    if t is not None and t.get("missing_rounds", 0) > 0:
+                        t["missing_rounds"] -= 1
+                        save(state)
+                        failures.append({"arn": a, "reason": "MISSING"})
+                    elif t is None or t.get("missing"):
+                        failures.append({"arn": a, "reason": "MISSING"})
+                    else:
+                        found_tasks.append({
+                            "taskArn": a,
+                            "lastStatus": t.get("lastStatus", "STOPPED"),
+                            "desiredStatus": t.get("desiredStatus", "STOPPED" if t.get("lastStatus", "STOPPED") == "STOPPED" else "RUNNING"),
+                            "containers": [{"exitCode": t["exit"]}] if t.get("exit") is not None else [],
+                        })
+                print(json.dumps({"tasks": found_tasks, "failures": failures}))
             else:
                 fail("FakeError", "DescribeTasks", "unknown query " + query, 99)
             return

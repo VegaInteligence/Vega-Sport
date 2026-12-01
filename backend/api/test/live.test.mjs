@@ -221,3 +221,55 @@ test("the score comes from core once PitchAPI has it: no longer provisional", as
   const { body } = await get("/live/matches/m_live01");
   assert.deepEqual([body.provisional, body.families], [false, { score: "core", events: "core", stats: "core" }]);
 });
+
+test("rotated key alias (replaced_by) resolves up to 3 hops, preserves requested match id, and guards cycles/expiry (Astra P2-08)", async () => {
+  const later = Math.floor(NOW / 1000) + 3600;
+  const aliasTables = {
+    state: {
+      m_old001: {
+        match: "m_old001", revision: 5, generation: 1, status: "in_play", key_retired: true,
+        live_finalized: true, replaced_by: "m_mid001", expires_at: later,
+      },
+      m_mid001: {
+        match: "m_mid001", revision: 6, generation: 2, status: "in_play", key_retired: true,
+        live_finalized: true, replaced_by: "m_new001", expires_at: later,
+      },
+      m_new001: {
+        match: "m_new001", revision: 7, generation: 3, status: "in_play", minute: 62, period: "second_half",
+        home_score: 2, away_score: 0, kickoff_at: "2026-04-12T18:45:00Z", home_team: "t_lyon01", away_team: "t_psg001",
+        core_families: [], expires_at: later,
+      },
+      m_cyc001: { match: "m_cyc001", revision: 1, status: "in_play", replaced_by: "m_cyc002", expires_at: later },
+      m_cyc002: { match: "m_cyc002", revision: 1, status: "in_play", replaced_by: "m_cyc001", expires_at: later },
+      m_exp001: { match: "m_exp001", revision: 1, status: "in_play", replaced_by: "m_exp002", expires_at: later },
+      m_exp002: { match: "m_exp002", revision: 2, status: "in_play", expires_at: Math.floor(NOW / 1000) - 60 },
+      m_stg001: { match: "m_stg001", revision: 1, status: "in_play", replaced_by: "m_stg002", expires_at: later },
+      m_stg002: { match: "m_stg002", revision: 2, status: "in_play", staging: true, expires_at: later },
+    },
+    events: {
+      m_new001: [
+        { match: "m_new001", seq: 1, revision: 2, generation: 3, event_type: "goal", minute: 10, team_id: "t_lyon01", is_cancelled: false, expires_at: later },
+        { match: "m_new001", seq: 2, revision: 7, generation: 3, event_type: "goal", minute: 61, team_id: "t_lyon01", is_cancelled: false, expires_at: later },
+      ],
+    },
+    stats: {
+      m_new001: [{ match: "m_new001", team_id: "t_lyon01", revision: 7, generation: 3, possession_pct: 58, expires_at: later }],
+    },
+  };
+  const aliasRead = {
+    state: async (id) => aliasTables.state[id] || null,
+    events: async (id) => aliasTables.events[id] || [],
+    stats: async (id) => aliasTables.stats[id] || [],
+  };
+  const aliasHandler = createLiveHandler(aliasRead, { clock: () => NOW, config: PUBLIC_CONFIG, retryDelayMs: 0 });
+  const r2hop = await aliasHandler(new Request("https://api.test/live/matches/m_old001"));
+  assert.equal(r2hop.status, 200);
+  const b2hop = await r2hop.json();
+  assert.equal(b2hop.match, "m_old001", "resolved alias MUST preserve caller match id for live-client.js compatibility");
+  assert.equal(b2hop.revision, 7);
+  assert.deepEqual(b2hop.score, { home: 2, away: 0 });
+  assert.deepEqual(b2hop.events.map((e) => [e.seq, e.revision]), [[1, 2], [2, 7]]);
+  assert.equal((await aliasHandler(new Request("https://api.test/live/matches/m_cyc001"))).status, 404);
+  assert.equal((await aliasHandler(new Request("https://api.test/live/matches/m_exp001"))).status, 404);
+  assert.equal((await aliasHandler(new Request("https://api.test/live/matches/m_stg001"))).status, 503);
+});

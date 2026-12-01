@@ -22,6 +22,7 @@ const MATCH = /^\/live\/matches\/(m_(?:[A-Za-z0-9]{6}|v\d{7,10}))$/;
 const FAMILIES = ["score", "events", "stats"];
 const STATS = ["possession_pct", "total_shots", "shots_on_target", "corners", "fouls"];
 const ATTEMPTS = 4;
+const MAX_ALIAS_HOPS = 3;
 const camel = (key) => key.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
 
 class LiveSnapshotRacingError extends ApiError {
@@ -62,11 +63,22 @@ export function liveBody(state, events, stats) {
 
 const pause = (ms) => (ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve());
 
-/** One consistent snapshot: every event and statistic at or below the state's revision in one generation. */
+/** One consistent snapshot: every event and statistic at or below the state's revision in one generation.
+ * Follows unexpired `replaced_by` rotation aliases (up to 3 hops, cycle-guarded) and preserves caller `id` (Astra P2-08). */
 export async function snapshot(read, id, now, { retryDelayMs = 20 } = {}) {
   const live = (item) => item.expires_at > now;
   for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
-    const state = await read.state(id);
+    let targetId = id;
+    let state = await read.state(targetId);
+    const visited = new Set([targetId]);
+    let hops = 0;
+    while (state && live(state) && typeof state.replaced_by === "string" && state.replaced_by) {
+      if (hops >= MAX_ALIAS_HOPS || visited.has(state.replaced_by)) return null;
+      visited.add(state.replaced_by);
+      targetId = state.replaced_by;
+      hops += 1;
+      state = await read.state(targetId);
+    }
     if (!state || !live(state)) return null;
     if (state.staging === true) {
       if (attempt === ATTEMPTS) throw new LiveSnapshotRacingError();
@@ -75,7 +87,7 @@ export async function snapshot(read, id, now, { retryDelayMs = 20 } = {}) {
     }
     const revision = state.revision ?? 0;
     const stateGen = state.generation ?? 0;
-    const [rawEvents, rawStats] = await Promise.all([read.events(id), read.stats(id)]);
+    const [rawEvents, rawStats] = await Promise.all([read.events(targetId), read.stats(targetId)]);
     // Astra P1-02: any child carrying a NEWER generation signals an active generation switch or staged write.
     const newerGen = [...rawEvents, ...rawStats].some((item) => (item.generation ?? 0) > stateGen);
     if (!newerGen) {
@@ -88,15 +100,16 @@ export async function snapshot(read, id, now, { retryDelayMs = 20 } = {}) {
       if (!newerRev) {
         // Re-read parent consistently AFTER reading children so a concurrent generation switch,
         // revision bump, or staging transition cannot serve stale parent + empty/mixed children.
-        const confirm = await read.state(id);
+        const confirm = await read.state(targetId);
         if (!confirm || !live(confirm)) return null;
         if (
           confirm.staging !== true &&
+          !confirm.replaced_by &&
           (confirm.generation ?? 0) === stateGen &&
           (confirm.revision ?? 0) === revision
         ) {
           return {
-            state: confirm,
+            state: targetId === id ? confirm : { ...confirm, match: id },
             events: events.filter((item) => item.removed !== true && live(item)).sort((a, b) => a.seq - b.seq),
             stats: stats.filter((item) => item.removed !== true && live(item)),
           };

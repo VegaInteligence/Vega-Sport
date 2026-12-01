@@ -444,12 +444,54 @@ def main(argv):
     mp.add_argument("--target", required=True)
     mp.add_argument("--root", default=".")
     mp.add_argument("--vector", default="")
+    chk = sub.add_parser("check-ecs-stopped")
+    chk.add_argument("expected", nargs="*")
     args = parser.parse_args(argv)
     if args.command == "sql-digest":
         print(sql_digest())
         return 0
     if args.command == "live-digest":
         print(live_digest(args))
+        return 0
+    if args.command == "check-ecs-stopped":
+        import json
+
+        try:
+            doc = json.loads(sys.stdin.read())
+        except Exception as err:
+            print(f"INVALID_JSON({err})")
+            return 2
+        if not isinstance(doc, dict):
+            print("INVALID_PAYLOAD")
+            return 2
+        by_arn = {}
+        for t in doc.get("tasks") or []:
+            if isinstance(t, dict) and t.get("taskArn"):
+                by_arn[t["taskArn"]] = t.get("lastStatus")
+        fail_by_arn = {}
+        extra_failures = []
+        for f in doc.get("failures") or []:
+            if isinstance(f, dict):
+                f_arn = f.get("arn")
+                f_reason = f.get("reason") or "FAILURE"
+                if f_arn:
+                    fail_by_arn[f_arn] = f_reason
+                else:
+                    extra_failures.append(f"FAILURE:{f_reason}")
+        bad = list(extra_failures)
+        for arn in args.expected:
+            if arn in fail_by_arn:
+                bad.append(f"{arn}(FAILURE:{fail_by_arn[arn]})")
+            elif arn not in by_arn:
+                bad.append(f"{arn}(UNREPORTED)")
+            elif by_arn[arn] != "STOPPED":
+                bad.append(f"{arn}({by_arn[arn]})")
+        for f_arn, f_reason in fail_by_arn.items():
+            if f_arn not in args.expected:
+                bad.append(f"{f_arn}(FAILURE:{f_reason})")
+        if bad:
+            print(" ".join(bad))
+            return 1
         return 0
     if args.command == "migrate-plan":
         plan, reason = migrate_plan(args)

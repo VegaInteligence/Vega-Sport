@@ -2302,11 +2302,15 @@ class DeployFlowTest(unittest.TestCase):
         for env_key, bad_val in (
             ("LIVE_POLL_INTERVAL", "5"),
             ("LIVE_POLL_INTERVAL", "301"),
+            ("LIVE_POLL_INTERVAL", "99999999999999999999"),
             ("LIVE_MAX_RPM", "0"),
             ("LIVE_MAX_RPM", "551"),
+            ("LIVE_MAX_RPM", "99999999999999999999"),
             ("LIVE_DAILY_BUDGET", "15001"),
+            ("LIVE_DAILY_BUDGET", "99999999999999999999"),
             ("LIVE_QUOTA_RESERVE", "499"),
             ("LIVE_QUOTA_RESERVE", "12001"),
+            ("LIVE_QUOTA_RESERVE", "99999999999999999999"),
         ):
             bad_rng = self.deploy(first.state, {"LIVE_PROVIDER": "pitchapi", env_key: bad_val})
             self.assertNotEqual(bad_rng.code, 0, f"{env_key}={bad_val} must be rejected")
@@ -2327,6 +2331,15 @@ class DeployFlowTest(unittest.TestCase):
         self.assert_done(steady)
         self.assertIn("deploy: auto: no backend component changed", steady.out)
         self.assert_released(steady)
+
+        # 3b. Claude P2-5: explicit partial deploys (worker/api/alerts) with cleared LIVE_PROVIDER='' (kill switch) MUST refuse!
+        granted_steady = self.granted3(steady.state)
+        for partial_comp in ("worker", "api", "alerts"):
+            refused_partial = self.deploy(granted_steady, {"DEPLOY_COMPONENTS": partial_comp, "LIVE_PROVIDER": "", "LIVE_EXPOSURE": "off"})
+            self.assertNotEqual(refused_partial.code, 0, f"explicit {partial_comp} deploy must refuse changed live digest")
+            self.assertIn("components all", refused_partial.log)
+            self.assertEqual(refused_partial.state["stacks"]["vega-v2-live"]["parameters"]["LiveProvider"], "pitchapi")
+            self.assert_released(refused_partial)
 
         # 4. Blocking migration with LiveProvider=pitchapi while a live task is RUNNING -> disables schedule FIRST, then aborts BEFORE migrate_task!
         self.repo.write("backend/sql/197_gh348_blocking.sql", "CREATE TABLE ops.gh348_blocking (id integer);\n")
@@ -2358,7 +2371,30 @@ class DeployFlowTest(unittest.TestCase):
         self.assertNotEqual(aborted_stopping.code, 0, aborted_stopping.log)
         self.assertEqual(aborted_stopping.tasks(), [], "blocking migration MUST NOT run while live task is STOPPING")
 
-        # 5. Once live task reaches lastStatus=STOPPED, retry completes blocking migration and Step 6 restores LiveProvider=pitchapi!
+        # 4c. Astra P1-06: daily task in desiredStatus=STOPPED, lastStatus=STOPPING MUST ALSO block offline migration!
+        daily_stopping_state = json.loads(json.dumps(aborted_stopping.state))
+        daily_stopping_state["tasks"]["arn:aws:ecs:us-east-2:111111111111:task/vega-v2/live-stuck"]["lastStatus"] = "STOPPED"
+        daily_stopping_state["tasks"]["arn:aws:ecs:us-east-2:111111111111:task/vega-v2/daily-stopping"] = {
+            "family": "vega-v2-daily",
+            "desiredStatus": "STOPPED",
+            "lastStatus": "STOPPING",
+            "exit": None,
+        }
+        aborted_daily = self.deploy(
+            daily_stopping_state,
+            {
+                "LIVE_PROVIDER": "pitchapi",
+                "LIVE_EXPOSURE": "off",
+                "LIVE_STOP_WAIT_SECONDS": "1",
+                "LIVE_STOP_POLL_SECONDS": "1",
+                "DAILY_STOP_WAIT_SECONDS": "1",
+                "DAILY_STOP_POLL_SECONDS": "1",
+            },
+        )
+        self.assertNotEqual(aborted_daily.code, 0, aborted_daily.log)
+        self.assertEqual(aborted_daily.tasks(), [], "blocking migration MUST NOT run while daily task is STOPPING")
+
+        # 5. Once live & daily tasks reach lastStatus=STOPPED, retry completes blocking migration and Step 6 restores LiveProvider=pitchapi!
         clear_state = json.loads(json.dumps(aborted_stopping.state))
         clear_state["tasks"]["arn:aws:ecs:us-east-2:111111111111:task/vega-v2/live-stuck"]["lastStatus"] = "STOPPED"
         migrated = self.deploy(clear_state, {"LIVE_PROVIDER": "pitchapi", "LIVE_EXPOSURE": "off"})
@@ -2619,11 +2655,15 @@ class Wave2DeployPackageAndSsmTest(unittest.TestCase):
 
 class DeployFakesDaemonTest(unittest.TestCase):
     def test_wait_live_ingestor_stopped_fails_closed_on_timeout_and_cli_error(self):
-        # Committed test for wait_live_ingestor_stopped() extracted directly from infra/aws/deploy.sh (Fable P1-4, P2-11, Astra P1-01, P1-10).
+        # Committed test for wait_ecs_family_stopped() + wait_live_ingestor_stopped() extracted directly from infra/aws/deploy.sh (Astra P1-06).
         deploy_text = (SOURCE / "infra/aws/deploy.sh").read_text(encoding="utf-8")
-        m = re.search(r"(wait_live_ingestor_stopped\(\) \{.*?\n\})", deploy_text, re.S)
-        self.assertIsNotNone(m, "wait_live_ingestor_stopped() missing from deploy.sh")
-        fn_body = m.group(1)
+        fns = []
+        for fn_name in ("call", "wait_ecs_family_stopped", "wait_live_ingestor_stopped"):
+            m = re.search(rf"(?m)^{fn_name}\(\) \{{.*?\n\}}", deploy_text, re.S)
+            self.assertIsNotNone(m, f"{fn_name}() missing from deploy.sh")
+            fns.append(m.group(0))
+        fn_body = "\n\n".join(fns)
+        py_bin = str(Path(sys.executable).parent)
 
         def run_wait(fake_aws_body):
             script = f"set -euo pipefail\naws() {{\n{fake_aws_body}\n}}\n{fn_body}\nwait_live_ingestor_stopped\n"
@@ -2631,7 +2671,7 @@ class DeployFakesDaemonTest(unittest.TestCase):
                 ["bash", "-c", script],
                 capture_output=True,
                 text=True,
-                env={"PATH": "/usr/bin:/bin", "LIVE_STOP_WAIT_SECONDS": "1", "LIVE_STOP_POLL_SECONDS": "1"},
+                env={"PATH": f"{py_bin}:/usr/bin:/bin", "LIVE_STOP_WAIT_SECONDS": "1", "LIVE_STOP_POLL_SECONDS": "1"},
                 timeout=15,
             )
 
@@ -2642,22 +2682,38 @@ class DeployFakesDaemonTest(unittest.TestCase):
         timeout_res = run_wait(
             'if [[ "$*" == *"list-tasks"* && "$*" == *"RUNNING"* ]]; then echo "arn:aws:ecs:us-east-2:123:task/vega-v2/active"; '
             'elif [[ "$*" == *"list-tasks"* ]]; then echo "None"; '
-            'else echo "RUNNING"; fi'
+            'else echo \'{"tasks":[{"taskArn":"arn:aws:ecs:us-east-2:123:task/vega-v2/active","lastStatus":"RUNNING"}],"failures":[]}\'; fi'
         )
         self.assertNotEqual(timeout_res.returncode, 0, "still-running live task past deadline must fail closed")
-        # 3. Astra P1-10: RUNNING is empty, STOPPED lists a task whose lastStatus is STOPPING -> MUST fail closed!
+        # 3. Astra P1-06: RUNNING empty, STOPPED lists a task whose lastStatus is STOPPING -> MUST fail closed!
         stopping_res = run_wait(
             'if [[ "$*" == *"list-tasks"* && "$*" == *"RUNNING"* ]]; then echo "None"; '
             'elif [[ "$*" == *"list-tasks"* && "$*" == *"STOPPED"* ]]; then echo "arn:aws:ecs:us-east-2:123:task/vega-v2/stopping-arn"; '
-            'elif [[ "$*" == *"describe-tasks"* ]]; then echo "STOPPING"; '
+            'elif [[ "$*" == *"describe-tasks"* ]]; then echo \'{"tasks":[{"taskArn":"arn:aws:ecs:us-east-2:123:task/vega-v2/stopping-arn","lastStatus":"STOPPING"}],"failures":[]}\'; '
             'else return 99; fi'
         )
         self.assertNotEqual(stopping_res.returncode, 0, "STOPPING task (desiredStatus=STOPPED, lastStatus=STOPPING) MUST NOT pass drain check")
-        # 4. RUNNING is empty, STOPPED lists a task whose lastStatus is STOPPED -> exits 0!
+        # 3b. Astra P1-06: describe-tasks returns empty tasks[] + per-ARN MISSING failure -> MUST fail closed!
+        missing_res = run_wait(
+            'if [[ "$*" == *"list-tasks"* && "$*" == *"RUNNING"* ]]; then echo "None"; '
+            'elif [[ "$*" == *"list-tasks"* && "$*" == *"STOPPED"* ]]; then echo "arn:aws:ecs:us-east-2:123:task/vega-v2/missing-arn"; '
+            'elif [[ "$*" == *"describe-tasks"* ]]; then echo \'{"tasks":[],"failures":[{"arn":"arn:aws:ecs:us-east-2:123:task/vega-v2/missing-arn","reason":"MISSING"}]}\'; '
+            'else return 99; fi'
+        )
+        self.assertNotEqual(missing_res.returncode, 0, "describe-tasks MISSING failure MUST abort drain")
+        # 3c. Astra P1-06: 2 ARNs listed, describe-tasks returns 1 STOPPED and 1 omitted/missing -> MUST fail closed!
+        partial_res = run_wait(
+            'if [[ "$*" == *"list-tasks"* && "$*" == *"RUNNING"* ]]; then echo "None"; '
+            'elif [[ "$*" == *"list-tasks"* && "$*" == *"STOPPED"* ]]; then echo "arn:aws:ecs:us-east-2:123:task/vega-v2/t1 arn:aws:ecs:us-east-2:123:task/vega-v2/t2"; '
+            'elif [[ "$*" == *"describe-tasks"* ]]; then echo \'{"tasks":[{"taskArn":"arn:aws:ecs:us-east-2:123:task/vega-v2/t1","lastStatus":"STOPPED"}],"failures":[{"arn":"arn:aws:ecs:us-east-2:123:task/vega-v2/t2","reason":"MISSING"}]}\'; '
+            'else return 99; fi'
+        )
+        self.assertNotEqual(partial_res.returncode, 0, "1-of-2 missing ARN in describe-tasks MUST abort drain")
+        # 4. RUNNING empty, STOPPED lists a task whose lastStatus is STOPPED and failures=[] -> exits 0!
         stopped_ok = run_wait(
             'if [[ "$*" == *"list-tasks"* && "$*" == *"RUNNING"* ]]; then echo "None"; '
             'elif [[ "$*" == *"list-tasks"* && "$*" == *"STOPPED"* ]]; then echo "arn:aws:ecs:us-east-2:123:task/vega-v2/done-arn"; '
-            'elif [[ "$*" == *"describe-tasks"* ]]; then echo "STOPPED"; '
+            'elif [[ "$*" == *"describe-tasks"* ]]; then echo \'{"tasks":[{"taskArn":"arn:aws:ecs:us-east-2:123:task/vega-v2/done-arn","lastStatus":"STOPPED"}],"failures":[]}\'; '
             'else return 99; fi'
         )
         self.assertEqual(stopped_ok.returncode, 0, stopped_ok.stderr)
@@ -2670,6 +2726,34 @@ class DeployFakesDaemonTest(unittest.TestCase):
             'else echo "AccessDenied" >&2; return 255; fi'
         )
         self.assertNotEqual(desc_err.returncode, 0, "AWS CLI error during describe-tasks must fail closed")
+
+    def test_alerts_only_preserves_watch_live_and_fails_closed_on_describe_error(self):
+        # Astra P2-07: alerts-only deploy MUST fail closed if describe-stacks vega-v2-alerts errors (never silently WatchLive=false!).
+        deploy_text = (SOURCE / "infra/aws/deploy.sh").read_text(encoding="utf-8")
+        m_call = re.search(r"(?m)^call\(\) \{.*?\n\}", deploy_text, re.S)
+        self.assertIsNotNone(m_call)
+        # Extract the alerts-only LIVE_PROVIDER preservation block inside `if [ "$COMPONENTS" = alerts ]; then ... fi`
+        m_block = re.search(r"  if \[ -z \"\$\{LIVE_PROVIDER:-\}\" \]; then\n(.*?)\n  fi\nfi\nif \[ \"\$COMPONENTS\" = all \]; then", deploy_text, re.S)
+        self.assertIsNotNone(m_block, "alerts-only WatchLive lookup block missing from deploy.sh")
+        block = "if [ -z \"${LIVE_PROVIDER:-}\" ]; then\n" + m_block.group(1) + "\nfi\n"
+        # 1. describe-stacks exits 255 (transient/access error) -> MUST exit non-zero (NEVER set WatchLive=false)!
+        fail_script = f"set -euo pipefail\n{m_call.group(0)}\naws() {{ echo 'Throttling' >&2; return 255; }}\nLIVE_PROVIDER=\n{block}echo \"LP=$LIVE_PROVIDER\"\n"
+        res_fail = subprocess.run(["bash", "-c", fail_script], capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(res_fail.returncode, 0, f"describe-stacks error must abort alerts-only deploy, got stdout={res_fail.stdout!r}")
+        # 2. describe-stacks returns true -> preserves LIVE_PROVIDER=deployed (WatchLive=true)!
+        ok_script = f"set -euo pipefail\n{m_call.group(0)}\naws() {{ echo 'true'; }}\nLIVE_PROVIDER=\n{block}echo \"LP=$LIVE_PROVIDER\"\n"
+        res_ok = subprocess.run(["bash", "-c", ok_script], capture_output=True, text=True, timeout=10)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertIn("LP=deployed", res_ok.stdout)
+        # 3. describe-stacks returns ValidationError does not exist -> allowed (first install, WatchLive=false)!
+        absent_script = (
+            f"set -euo pipefail\n{m_call.group(0)}\n"
+            "aws() { echo 'An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id vega-v2-alerts does not exist' >&2; return 255; }\n"
+            f"LIVE_PROVIDER=\n{block}echo \"LP=$LIVE_PROVIDER\"\n"
+        )
+        res_absent = subprocess.run(["bash", "-c", absent_script], capture_output=True, text=True, timeout=10)
+        self.assertEqual(res_absent.returncode, 0, res_absent.stderr)
+        self.assertIn("LP=", res_absent.stdout)
 
     def test_paused_daemon_request_aborts_when_client_is_killed(self):
         # Codex P2 on PR #301: when a paused client shim is SIGKILLed, the daemon must abort without

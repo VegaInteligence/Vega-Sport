@@ -2179,6 +2179,675 @@ class PitchApiLivePureContractTest(unittest.TestCase):
         self.assertEqual(by_name["C"], "first_half")
         self.assertEqual(by_name["D"], "second_half")
 
+    def test_R4_P1_P2_remediation_contracts(self):
+        """Round 4 Fable + Astra P1/P2 reproducers (written BEFORE Round 4 production fixes per AGENTS.md)."""
+        import subprocess
+        from botocore.exceptions import ClientError
+        from unittest.mock import patch
+        from vega.live import handoff, ingestor as ing_mod
+        from vega.live.adapters import LiveAdapter
+        from vega.live.broadcast import MemoryPublisher
+        from vega.live.ingestor import Ingestor, ScheduleGuard
+        from vega.live.model import Event, Fixture, LiveError, Snapshot, TeamStats
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import INGESTOR, DynamoStore, LeaseLostError, MatchFenceError, MemoryStore
+        from vega.pitchapi import PitchClient
+
+        class StubAd(LiveAdapter):
+            name = "pitchapi"
+            provider = "pitchapi"
+            explicit_cancellations = False
+            def fixtures(self, start, end): return []
+            def poll(self, fixture): return None
+
+        # --- 1. Astra P1-01: Interrupted staged write MUST NOT erase previously committed goal on events=[] recovery! ---
+        st_p1 = MemoryStore()
+        t_p1 = {"now": KICKOFF + timedelta(minutes=20)}
+        st_p1.put_state({
+            "match": "m_r4p101", "match_id": 101, "provider": "pitchapi", "provider_match": "m_r4p101",
+            "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "scheduled", "revision": 0, "generation": 71,
+            "core_families": [], "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        })
+        st_p1.lease(INGESTOR, "o-p1", (t_p1["now"] + timedelta(seconds=60)).timestamp(), t_p1["now"].timestamp())
+        ing_p1 = Ingestor(None, StubAd(), st_p1, MemoryPublisher(), clock=lambda: t_p1["now"], owner="o-p1")
+        ing_p1._has_ingestor_lease = True
+        # Commit 1 goal at 1-0 in generation 71.
+        ing_p1._apply_snapshot(
+            st_p1.get_state("m_r4p101"),
+            Snapshot(
+                status="in_play", minute=20, home_score=1, away_score=0, is_live=True, is_stale=False,
+                fetched_at=t_p1["now"],
+                events=(Event("raw:1", "goal", 20, "home", player_name="Lacazette"),),
+            ),
+            t_p1["now"],
+        )
+        self.assertEqual(st_p1.get_state("m_r4p101")["revision"], 1)
+        self.assertEqual(st_p1.get_state("m_r4p101")["generation"], 71)
+        self.assertEqual(len(st_p1.events("m_r4p101")), 1)
+        # Now submit that goal + 104 cards (multi-chunk) and interrupt chunk 2!
+        orig_wr = st_p1.write_round
+        orig_table_events = st_p1.tables["events"]
+        put_chunks = [0]
+        class FailChunk2Store(MemoryStore):
+            pass
+        # Wrap MemoryStore.write_round via monkeypatching a chunk hook: fail on second staging tx by intercepting _staging_parent
+        t_p1["now"] += timedelta(seconds=15)
+        big_events = [Event("raw:1", "goal", 20, "home", player_name="Lacazette")] + [
+            Event(f"raw:{i}", "yellow_card", 21, "home", player_name=f"Card{i}") for i in range(2, 106)
+        ]
+        # Intercept second transaction by failing lease check via before_chunk or table hook after chunk 0 commits.
+        tx_seen = [0]
+        orig_check = st_p1._check_ingestor_lease
+        def fail_second_staging_tx(owner, now_val):
+            orig_check(owner, now_val)
+            if st_p1.get_state("m_r4p101").get("staging") is True:
+                tx_seen[0] += 1
+                if tx_seen[0] >= 1:
+                    raise RuntimeError("simulated crash before chunk 2")
+        st_p1._check_ingestor_lease = fail_second_staging_tx
+        with self.assertRaisesRegex(RuntimeError, "simulated crash"):
+            ing_p1._apply_snapshot(
+                st_p1.get_state("m_r4p101"),
+                Snapshot(status="in_play", minute=21, home_score=1, away_score=0, is_live=True, is_stale=False, fetched_at=t_p1["now"], events=tuple(big_events)),
+                t_p1["now"],
+            )
+        st_p1._check_ingestor_lease = orig_check
+        self.assertTrue(st_p1.get_state("m_r4p101").get("staging"), "match must be staged after chunk-2 crash")
+        # Restart fresh ingestor after lease expiry (cold cache!) and recover with a newer partial events=[] frame at 1-0!
+        t_p1["now"] += timedelta(seconds=70)
+        self.assertTrue(st_p1.lease(INGESTOR, "o-p1-rec", (t_p1["now"] + timedelta(seconds=60)).timestamp(), t_p1["now"].timestamp()))
+        self.assertTrue(st_p1.lease("m_r4p101", "o-p1-rec", (t_p1["now"] + timedelta(seconds=60)).timestamp(), t_p1["now"].timestamp()))
+        ing_p1_rec = Ingestor(None, StubAd(), st_p1, MemoryPublisher(), clock=lambda: t_p1["now"], owner="o-p1-rec")
+        ing_p1_rec._has_ingestor_lease = True
+        ing_p1_rec._apply_snapshot(
+            st_p1.get_state("m_r4p101"),
+            Snapshot(status="in_play", minute=22, home_score=1, away_score=0, is_live=True, is_stale=False, fetched_at=t_p1["now"], events=()),
+            t_p1["now"],
+        )
+        rec_state = st_p1.get_state("m_r4p101")
+        self.assertFalse(rec_state.get("staging"))
+        self.assertEqual(rec_state["revision"], 2)
+        rec_evs = [e for e in st_p1.events("m_r4p101") if e.get("generation") == rec_state["generation"] and not e.get("removed")]
+        self.assertEqual(len(rec_evs), 1, f"Astra P1-01: previously committed 1-0 goal MUST survive interrupted staging + events=[] recovery, got {rec_evs}")
+        self.assertEqual(rec_evs[0]["event_type"], "goal")
+        self.assertEqual(rec_evs[0]["player_name"], "Lacazette")
+
+        # --- 1b. Claude P2-1: Interrupted staged write during provisional-finish window stays pollable! ---
+        ad_c1 = PitchApiLiveAdapter(client=PitchClient("pk_test_123456", interval=0, retries=0, transport=lambda *_: (200, {}, b'{}')), store=MemoryStore(), clock=lambda: t_p1["now"], daily_budget=0)
+        staged_fin = {
+            "match": "m_stgfin", "provider_match": "m_stgfin", "kickoff_at": _iso(KICKOFF),
+            "status": "finished", "provisional_finished_since": _iso(KICKOFF + timedelta(hours=2)),
+            "finished_at": _iso(KICKOFF + timedelta(hours=2)), "live_finalized": True, "staging": True,
+            "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        }
+        self.assertTrue(ad_c1.poll_due(staged_fin, KICKOFF + timedelta(hours=3)), "Claude P2-1: staging=True row must stay pollable even after provisional window / live_finalized")
+        ad_c1.close()
+
+        # --- 2. Astra P1-02: Rotated provider key recovers even when source row is staging=True! ---
+        st_p2 = MemoryStore()
+        t_p2 = {"now": KICKOFF + timedelta(minutes=25)}
+        st_p2.put_state({
+            "match": "m_r4old2", "match_id": 102, "provider": "pitchapi", "provider_match": "m_r4old2",
+            "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "in_play", "home_score": 1, "away_score": 0,
+            "revision": 1, "generation": 71, "staging": True, "staging_generation": 72,
+            "staging_backup_key": "backup#m_r4old2#71", "core_families": [],
+            "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        })
+        st_p2.tables["events"][("backup#m_r4old2#71", 1)] = {
+            "match": "backup#m_r4old2#71", "seq": 1, "revision": 1, "generation": 71, "event_type": "goal",
+            "minute": 12, "team_id": "t_lyon01", "player_name": "Hero", "is_cancelled": False,
+            "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        }
+        # Staged orphan at gen 72 under m_r4old2 MUST NOT leak into rotated m_r4new2!
+        st_p2.tables["events"][("m_r4old2", 1)] = {
+            "match": "m_r4old2", "seq": 1, "revision": 2, "generation": 72, "event_type": "goal",
+            "minute": 12, "team_id": "t_lyon01", "player_name": "Hero", "is_cancelled": False,
+            "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        }
+        st_p2.tables["events"][("m_r4old2", 2)] = {
+            "match": "m_r4old2", "seq": 2, "revision": 2, "generation": 72, "event_type": "red_card",
+            "minute": 24, "team_id": "t_psg001", "player_name": "Orphan", "is_cancelled": False,
+            "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        }
+        st_p2.lease(INGESTOR, "o-p2", (t_p2["now"] + timedelta(seconds=60)).timestamp(), t_p2["now"].timestamp())
+        polled_p2 = []
+        class RotStagedAd(PitchApiLiveAdapter):
+            def fixtures(self, start, end, conn=None):
+                return [Fixture("m_r4new2", KICKOFF, "H", "A", match_id=102, core_status="in_play")]
+            def refresh_tracked(self, conn, match_ids):
+                return {102: {"provider_key": "m_r4new2", "status": "in_play", "kickoff_at": KICKOFF, "home_canon_id": None, "away_canon_id": None, "core_source": "pitchapi", "is_neutral": False, "is_current_season": True, "eligible": True}}
+        def rot_p2_transport(req, timeout):
+            key = req.full_url.split("/matches/")[1].split("/")[0]
+            polled_p2.append(key)
+            if key == "m_r4old2":
+                return 503, {}, json.dumps({"error": {"code": "LIVE_UNAVAILABLE"}}).encode()
+            return 200, {}, json.dumps({"data": _snap_payload(key, status="started", live=True, clock={"minute": 26}, score_home=1, score_away=0, events=[{"type": "goal", "minute": 12, "team_id": "t_lyon01", "player": {"name": "Hero"}}], fetched_at=t_p2["now"])}).encode()
+        ad_p2 = RotStagedAd(client=PitchClient("pk_test_123456", interval=0, retries=0, transport=rot_p2_transport), store=st_p2, clock=lambda: t_p2["now"], daily_budget=0)
+        ing_p2 = Ingestor(object(), ad_p2, st_p2, MemoryPublisher(), clock=lambda: t_p2["now"], owner="o-p2")
+        ing_p2._has_ingestor_lease = True
+        ing_p2.step()
+        ad_p2.close()
+        self.assertIsNotNone(st_p2.get_state("m_r4new2"), "Astra P1-02: staged source must rotate to m_r4new2 instead of staying stranded")
+        self.assertFalse(st_p2.get_state("m_r4new2").get("staging"))
+        self.assertIn("m_r4new2", polled_p2, "new key must be polled")
+        self.assertNotIn("m_r4old2", polled_p2, "stranded old key must NOT be polled")
+        new2_evs = [e for e in st_p2.events("m_r4new2") if e.get("generation") == st_p2.get_state("m_r4new2")["generation"]]
+        self.assertEqual([e["event_type"] for e in new2_evs], ["goal"], "orphan red card from staged gen 72 must not migrate")
+
+        # --- 3. Astra P1-03: close() drains late DAILY_QUOTA_EXCEEDED AND retries failed quota#account write before rollover! ---
+        st_p3 = MemoryStore()
+        t_p3 = {"now": datetime(2026, 4, 12, 23, 55, 0, tzinfo=timezone.utc)}
+        gate_p3 = threading.Event()
+        entered_p3 = threading.Event()
+        def late_quota_transport(req, timeout):
+            entered_p3.set()
+            gate_p3.wait(timeout=3.0)
+            return 429, {"Retry-After": "7200"}, json.dumps({"error": {"code": "DAILY_QUOTA_EXCEEDED"}}).encode()
+        ad_p3 = PitchApiLiveAdapter(client=PitchClient("pk_test_123456", interval=0, retries=0, transport=late_quota_transport), store=st_p3, clock=lambda: t_p3["now"], daily_budget=4000, max_workers=1)
+        fx_p3 = Fixture("m_r4q001", KICKOFF, "H", "A")
+        st_row_p3 = {"match": "m_r4q001", "provider_match": "m_r4q001", "kickoff_at": _iso(KICKOFF), "status": "in_play"}
+        with patch("vega.live.pitchapi_adapter.ROUND_FETCH_BUDGET_SECONDS", 0.05):
+            ad_p3.poll_batch([(st_row_p3, fx_p3)], t_p3["now"])
+        self.assertTrue(entered_p3.wait(timeout=2.0))
+        gate_p3.set()
+        # Call close() IMMEDIATELY (no subsequent step/drain_inflight) -> MUST drain late DAILY_QUOTA_EXCEEDED and persist quota#account!
+        ad_p3.close()
+        acct_p3 = st_p3.get_quota_account()
+        self.assertIsNotNone(acct_p3, "Astra P1-03: close() must drain late DAILY_QUOTA_EXCEEDED onto quota#account")
+        self.assertGreaterEqual(acct_p3.get("provider_paused_until", 0), int((t_p3["now"] + timedelta(seconds=7200)).timestamp()))
+        # Part B: Throttle account embargo write at 23:55, restore store, then close() -> replacement at 00:01 MUST be refused!
+        st_p3b = MemoryStore()
+        t_p3b = {"now": datetime(2026, 4, 12, 23, 55, 0, tzinfo=timezone.utc)}
+        fail_embargo = [True]
+        orig_rec_emb = st_p3b.record_provider_embargo
+        def flaky_emb(*args, **kwargs):
+            if fail_embargo[0]:
+                raise RuntimeError("transient DynamoDB throttle")
+            return orig_rec_emb(*args, **kwargs)
+        st_p3b.record_provider_embargo = flaky_emb
+        ad_p3b = PitchApiLiveAdapter(
+            client=PitchClient("pk_test_123456", interval=0, retries=0, transport=lambda *_: (200, {"X-Quota-Remaining": "500", "X-Quota-Limit": "15000", "X-Quota-Reset": "600"}, json.dumps({"data": _snap_payload("m_r4q002", status="started", live=True, fetched_at=t_p3b["now"])}).encode())),
+            store=st_p3b, clock=lambda: t_p3b["now"], daily_budget=4000, quota_reserve=3000,
+        )
+        ad_p3b.poll(Fixture("m_r4q002", KICKOFF, "H", "A"))
+        self.assertTrue(ad_p3b.has_unpersisted_embargo, "failed embargo write must be retained for retry")
+        fail_embargo[0] = False  # DynamoDB recovers before task closes!
+        ad_p3b.close()
+        self.assertFalse(ad_p3b.has_unpersisted_embargo)
+        # Replacement starts at 00:01 next UTC day (before 00:05 reset!) -> MUST be refused!
+        t_p3b["now"] = datetime(2026, 4, 13, 0, 1, 0, tzinfo=timezone.utc)
+        rep_hits = [0]
+        ad_p3b_rep = PitchApiLiveAdapter(
+            client=PitchClient("pk_test_123456", interval=0, retries=0, transport=lambda *_: (rep_hits.__setitem__(0, rep_hits[0] + 1) or (200, {}, b'{}'))),
+            store=st_p3b, clock=lambda: t_p3b["now"], daily_budget=4000, quota_reserve=3000,
+        )
+        self.assertIsNone(ad_p3b_rep.poll(Fixture("m_r4q002", KICKOFF, "H", "A")))
+        self.assertEqual(rep_hits[0], 0, "Astra P1-03: replacement after midnight before 00:05 reset MUST be refused")
+        ad_p3b_rep.close()
+
+        # --- 4. Astra P1-04 / Claude P2-3: Rejected dispatch fence sends 0 HTTP and charges 0 durable quota / 0 RPM! ---
+        st_p4 = MemoryStore()
+        t_p4 = KICKOFF + timedelta(minutes=10)
+        st_p4.put_state({
+            "match": "m_r4p401", "match_id": 104, "provider": "pitchapi", "provider_match": "m_r4p401",
+            "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "in_play", "revision": 1, "generation": 1,
+            "lease_owner": "owner-B", "lease_until": (t_p4 + timedelta(seconds=60)).timestamp(),
+            "core_families": [], "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        })
+        st_p4.lease(INGESTOR, "owner-A", (t_p4 + timedelta(seconds=60)).timestamp(), t_p4.timestamp())
+        http_p4 = [0]
+        ad_p4 = PitchApiLiveAdapter(
+            client=PitchClient("pk_test_123456", interval=0, retries=0, transport=lambda *_: (http_p4.__setitem__(0, http_p4[0] + 1) or (200, {}, b'{}'))),
+            store=st_p4, clock=lambda: t_p4, daily_budget=4000,
+        )
+        ing_p4 = Ingestor(None, ad_p4, st_p4, MemoryPublisher(), clock=lambda: t_p4, owner="owner-A")
+        ing_p4._has_ingestor_lease = True
+        state_a = st_p4.get_state("m_r4p401")
+        # Owner A tries _mark_dispatched while owner-B owns the match lease -> touch_watermarks returns False!
+        self.assertFalse(ing_p4._mark_dispatched(state_a, t_p4), "Astra P1-04: rejected touch_watermarks MUST return False")
+        self.assertIsNone(st_p4.get_state("m_r4p401").get("last_polled_at"))
+        self.assertNotIn("m_r4p401", ing_p4._states_cache, "rejected state must be evicted from cache")
+        # Now run poll_batch with on_dispatch returning False -> 0 HTTP starts, 0 RPM slots, 0 durable live_calls!
+        items_p4 = [(state_a, Fixture("m_r4p401", KICKOFF, "H", "A"))] * 4
+        res_p4 = ad_p4.poll_batch(items_p4, t_p4, on_dispatch=lambda st, ts: False)
+        self.assertEqual(res_p4, [])
+        self.assertEqual(http_p4[0], 0, "vetoed dispatch MUST make 0 HTTP requests")
+        self.assertEqual(len(ad_p4._dispatch_times), 0, "vetoed dispatch MUST use 0 RPM slots")
+        q_p4 = st_p4.get_daily_quota(t_p4.strftime("%Y-%m-%d"))
+        self.assertEqual((q_p4 or {}).get("live_calls", 0), 0, "vetoed dispatch MUST charge 0 durable quota calls")
+        ad_p4.close()
+
+        # --- 5. Astra P1-05: Multi-transaction write checks 30s ScheduleGuard between chunks & aborts BEFORE final commit! ---
+        st_p5 = MemoryStore()
+        t_p5 = {"now": KICKOFF + timedelta(minutes=30)}
+        st_p5.put_state({
+            "match": "m_r4p501", "match_id": 105, "provider": "pitchapi", "provider_match": "m_r4p501",
+            "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "scheduled", "revision": 0, "generation": 1,
+            "core_families": [], "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        })
+        st_p5.lease(INGESTOR, "o-p5", (t_p5["now"] + timedelta(seconds=60)).timestamp(), t_p5["now"].timestamp())
+        sched_calls_p5 = []
+        class SlowDisablingSched:
+            def get_schedule(self, Name):
+                sched_calls_p5.append(t_p5["now"])
+                disabled = (t_p5["now"] - (KICKOFF + timedelta(minutes=30))).total_seconds() >= 1.0
+                return {"State": "DISABLED" if disabled else "ENABLED", "Target": {"EcsParameters": {"TaskDefinitionArn": "arn:aws:ecs:us-east-2:1:task-definition/vega-v2-live:1"}}}
+        guard_p5 = ScheduleGuard("vega-v2-live", client=SlowDisablingSched(), interval=30.0, initial_task_def_arn="arn:aws:ecs:us-east-2:1:task-definition/vega-v2-live:1", log=lambda _: None)
+        pub_p5 = MemoryPublisher()
+        ing_p5 = Ingestor(None, StubAd(), st_p5, pub_p5, clock=lambda: t_p5["now"], owner="o-p5", schedule_guard=guard_p5)
+        ing_p5._has_ingestor_lease = True
+        # Simulate 7s DynamoDB latency per chunk across 6 chunks (500 events -> 6 chunks * 7s = 42s > 30s guard!).
+        orig_check_p5 = st_p5._check_ingestor_lease
+        def slow_chunk_check(owner, now_val):
+            orig_check_p5(owner, now_val)
+            t_p5["now"] += timedelta(seconds=7)
+        st_p5._check_ingestor_lease = slow_chunk_check
+        events_500 = tuple(Event(f"raw:{i}", "yellow_card", 10, "home", player_name=f"P{i}") for i in range(1, 501))
+        ing_p5._apply_snapshot(
+            st_p5.get_state("m_r4p501"),
+            Snapshot(status="in_play", minute=30, home_score=0, away_score=0, is_live=True, is_stale=False, fetched_at=t_p5["now"], events=events_500),
+            t_p5["now"],
+        )
+        p5_after = st_p5.get_state("m_r4p501")
+        self.assertEqual(ing_p5.stop_reason, "schedule_disabled")
+        self.assertTrue(p5_after.get("staging"), "Astra P1-05: disabled mid-write MUST leave parent staging=True (never readable 200!)")
+        self.assertEqual(p5_after.get("revision"), 0, "final parent commit must NOT run past 30s kill-switch boundary")
+        self.assertEqual(pub_p5.sent, [])
+
+        # --- 6. Astra P1-07: Reinstated goal recovers when scoreboard restores 1 frame BEFORE the ledger! ---
+        st_p7 = MemoryStore()
+        t_p7 = KICKOFF + timedelta(minutes=30)
+        st_p7.put_state({
+            "match": "m_r4p701", "match_id": 107, "provider": "pitchapi", "provider_match": "m_r4p701",
+            "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "scheduled", "revision": 0, "generation": 1,
+            "core_families": [], "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        })
+        ing_p7 = Ingestor(None, StubAd(), st_p7, MemoryPublisher(), clock=lambda: t_p7, owner="o-p7")
+        ev_a = Event("raw:1", "goal", 10, "home", player_name="Alpha")
+        ev_b = Event("raw:2", "goal", 20, "home", player_name="Beta")
+        frames_p7 = [
+            (2, 0, (ev_a, ev_b)),  # 2-0 [A, B]
+            (1, 0, (ev_a,)),       # 1-0 [A] -> B cancelled
+            (2, 0, (ev_a,)),       # 2-0 [A] -> scoreboard recovers 1 frame before ledger!
+            (2, 0, (ev_a, ev_b)),  # 2-0 [A, B] -> B MUST be reinstated!
+            (2, 0, (ev_a, ev_b)),  # 2-0 [A, B] -> stable
+        ]
+        for idx_f, (hs, aw, evs_f) in enumerate(frames_p7):
+            ft = t_p7 + timedelta(seconds=15 * idx_f)
+            ing_p7._apply_snapshot(
+                st_p7.get_state("m_r4p701"),
+                Snapshot(status="in_play", minute=25 + idx_f, home_score=hs, away_score=aw, is_live=True, is_stale=False, fetched_at=ft, events=evs_f),
+                ft,
+            )
+        evs_p7 = {e["seq"]: e for e in st_p7.events("m_r4p701")}
+        self.assertEqual(len(evs_p7), 2, f"expected 2 seqs without duplicate seq 3, got {evs_p7}")
+        self.assertFalse(evs_p7[1]["is_cancelled"])
+        self.assertFalse(evs_p7[2]["is_cancelled"], "Astra P1-07: seq 2 (Beta) MUST reinstate once complete 2-0 ledger returns")
+
+        # --- 7. Astra P1-08: Stale postponed/cancelled/abandoned frame keeps match pollable for resumed 2-0! ---
+        for raw_term in ("postponed", "cancelled", "abandoned"):
+            st_p8 = MemoryStore()
+            t_p8 = {"now": KICKOFF + timedelta(minutes=25)}
+            st_p8.put_state({
+                "match": f"m_r4{raw_term[:4]}", "match_id": 108, "provider": "pitchapi", "provider_match": f"m_r4{raw_term[:4]}",
+                "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+                "kickoff_at": _iso(KICKOFF), "status": "scheduled", "revision": 0, "generation": 1,
+                "core_families": [], "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+            })
+            seq_p8 = iter([
+                _snap_payload(f"m_r4{raw_term[:4]}", status="started", live=True, stale=False, clock={"minute": 25}, score_home=1, score_away=0, fetched_at=t_p8["now"]),
+                _snap_payload(f"m_r4{raw_term[:4]}", status=raw_term, live=False, stale=True, clock={"minute": 25}, score_home=1, score_away=0, fetched_at=t_p8["now"] + timedelta(seconds=30)),
+                _snap_payload(f"m_r4{raw_term[:4]}", status="started", live=True, stale=False, clock={"minute": 35}, score_home=2, score_away=0, fetched_at=t_p8["now"] + timedelta(seconds=60)),
+            ])
+            calls_p8 = [0]
+            def tr_p8(req, timeout):
+                calls_p8[0] += 1
+                return 200, {}, json.dumps({"data": next(seq_p8)}).encode()
+            ad_p8 = PitchApiLiveAdapter(client=PitchClient("pk_test_123456", interval=0, retries=0, transport=tr_p8), store=st_p8, clock=lambda: t_p8["now"], daily_budget=0, poll_interval=10)
+            ing_p8 = Ingestor(None, ad_p8, st_p8, MemoryPublisher(), clock=lambda: t_p8["now"], owner="o-p8")
+            for step_i in range(3):
+                t_p8["now"] = KICKOFF + timedelta(minutes=25, seconds=step_i * 30)
+                ing_p8.step()
+            ad_p8.close()
+            fin_p8 = st_p8.get_state(f"m_r4{raw_term[:4]}")
+            self.assertEqual(calls_p8[0], 3, f"Astra P1-08: stale {raw_term} must NOT stop polling before resumed 2-0")
+            self.assertEqual((fin_p8["status"], fin_p8["home_score"], fin_p8["away_score"]), ("in_play", 2, 0))
+
+        # --- 8. Astra P1-09: 50 unavailable 503 probes MUST NOT starve 5 newly discovered core in_play matches! ---
+        st_p9 = MemoryStore()
+        t_p9 = {"now": KICKOFF + timedelta(minutes=10)}
+        for idx_u in range(50):
+            mk = f"m_u{idx_u:05d}"
+            st_p9.put_state({
+                "match": mk, "match_id": 1000 + idx_u, "provider": "pitchapi", "provider_match": mk,
+                "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+                "kickoff_at": _iso(KICKOFF), "status": "scheduled", "core_status": "not_started",
+                "revision": 0, "generation": 1, "core_families": [],
+                "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+            })
+        healthy_keys = [f"m_h{idx_h:05d}" for idx_h in range(5)]
+        for idx_h, hk in enumerate(healthy_keys):
+            st_p9.put_state({
+                "match": hk, "match_id": 2000 + idx_h, "provider": "pitchapi", "provider_match": hk,
+                "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+                "kickoff_at": _iso(KICKOFF), "status": "scheduled", "core_status": "in_play",
+                "revision": 0, "generation": 1, "core_families": [],
+                "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+            })
+        hits_p9 = {k: 0 for k in healthy_keys}
+        def tr_p9(req, timeout):
+            key = req.full_url.split("/matches/")[1].split("/")[0]
+            if key in hits_p9:
+                hits_p9[key] += 1
+                return 200, {}, json.dumps({"data": _snap_payload(key, status="started", live=True, clock={"minute": 12}, score_home=1, score_away=0, fetched_at=t_p9["now"])}).encode()
+            return 503, {}, json.dumps({"error": {"code": "LIVE_UNAVAILABLE"}}).encode()
+        ad_p9 = PitchApiLiveAdapter(client=PitchClient("pk_test_123456", interval=0, retries=0, transport=tr_p9), store=st_p9, clock=lambda: t_p9["now"], max_rpm=50, daily_budget=0, poll_interval=15)
+        # Prime the 50 unavailable probes so they are all overdue in 503 backoff BEFORE healthy matches compete!
+        for idx_u in range(50):
+            mk = f"m_u{idx_u:05d}"
+            ad_p9._match_503_backoff[mk] = 15.0
+            ad_p9._match_503_next_poll[mk] = t_p9["now"] - timedelta(seconds=5)
+            ad_p9._match_last_poll[mk] = t_p9["now"] - timedelta(seconds=20)
+        ing_p9 = Ingestor(None, ad_p9, st_p9, MemoryPublisher(), clock=lambda: t_p9["now"], owner="o-p9")
+        for r_i in range(4):
+            t_p9["now"] = KICKOFF + timedelta(minutes=10, seconds=r_i * 65)
+            ing_p9.step()
+        ad_p9.close()
+        for hk in healthy_keys:
+            self.assertGreater(hits_p9[hk], 0, f"Astra P1-09: healthy core in_play match {hk} was starved ({hits_p9})")
+            self.assertEqual(st_p9.get_state(hk)["status"], "in_play")
+
+        # --- 9. Astra P1-10: Superseded owner A CANNOT overwrite successor B's cleared SQL discrepancy! ---
+        st_p10 = MemoryStore()
+        t_p10 = KICKOFF + timedelta(hours=2)
+        st_p10.put_state({
+            "match": "m_r4p10", "match_id": 110, "provider": "pitchapi", "provider_match": "m_r4p10",
+            "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "finished", "live_finalized": True,
+            "home_score": 1, "away_score": 0, "revision": 1, "generation": 1,
+            "core_families": [], "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        })
+        st_p10.lease(INGESTOR, "owner-A", (t_p10 + timedelta(seconds=60)).timestamp(), t_p10.timestamp())
+        sql_rows = {}  # (match_id, provider, field) -> (live, final)
+        core_score = {"home": 2, "away": 0, "rev": 1}
+        interleaved_b = [False]
+        class InterleaveConn:
+            def transaction(self):
+                class T:
+                    def __enter__(self_t): return self_t
+                    def __exit__(self_t, *a): return False
+                return T()
+            def execute(self, sql, params=None):
+                s = " ".join(sql.split())
+                class R:
+                    def __init__(self, row=None, rows=None):
+                        self._row, self._rows = row, rows or []
+                    def fetchone(self): return self._row
+                    def fetchall(self): return self._rows
+                if "FROM core.matches" in s:
+                    res = R(row=("finished", core_score["home"], core_score["away"], "ok", "ok", 2026, core_score["rev"], None, None))
+                    # Simulate Owner A pausing right after reading core 2-0 while Core fixes to 1-0 and Owner B takes over!
+                    if not interleaved_b[0]:
+                        interleaved_b[0] = True
+                        core_score["home"] = 1
+                        core_score["rev"] = 2
+                        st_p10.lease(INGESTOR, "owner-B", (t_p10 + timedelta(seconds=120)).timestamp(), (t_p10 + timedelta(seconds=65)).timestamp())
+                        st_p10.lease("m_r4p10", "owner-B", (t_p10 + timedelta(seconds=120)).timestamp(), (t_p10 + timedelta(seconds=65)).timestamp())
+                        ing_b = Ingestor(self, StubAd(), st_p10, MemoryPublisher(), clock=lambda: t_p10 + timedelta(seconds=65), owner="owner-B")
+                        ing_b._has_ingestor_lease = True
+                        ing_b.hand_over(st_p10.get_state("m_r4p10"), t_p10 + timedelta(seconds=65))
+                    return res
+                if "FROM core.match_events" in s:
+                    return R(rows=[])
+                if s.startswith("INSERT INTO ops.live_discrepancies"):
+                    mid, prov, field, lv, fv, _ = params
+                    sql_rows[(mid, prov, field)] = (lv, fv)
+                    return R()
+                if s.startswith("DELETE FROM ops.live_discrepancies"):
+                    mid, prov = params[0], params[1]
+                    keep = set(params[2]) if len(params) > 2 else set()
+                    for k in list(sql_rows):
+                        if k[0] == mid and k[1] == prov and k[2] not in keep:
+                            del sql_rows[k]
+                    return R()
+                return R()
+        ing_a = Ingestor(InterleaveConn(), StubAd(), st_p10, MemoryPublisher(), clock=lambda: t_p10, owner="owner-A")
+        ing_a._has_ingestor_lease = True
+        with self.assertRaises((LeaseLostError, MatchFenceError)):
+            ing_a.hand_over(st_p10.get_state("m_r4p10"), t_p10)
+        self.assertEqual(sql_rows, {}, f"Astra P1-10: superseded owner A MUST NOT insert stale discrepancy ('1-0','2-0'), got {sql_rows}")
+
+        # --- 10. Claude P2-2: DynamoStore.lease() treats TransactionConflictException as False (duplicate task exits 0)! ---
+        class ConflictDdbClient:
+            def update_item(self, **kwargs):
+                raise ClientError({"Error": {"Code": "TransactionConflictException", "Message": "conflict"}}, "UpdateItem")
+        conflict_store = DynamoStore({"state": "s", "events": "e", "stats": "st"}, client=ConflictDdbClient())
+        self.assertFalse(conflict_store.lease(INGESTOR, "dup-owner", 1000, 900), "Claude P2-2: TransactionConflictException in lease() must return False")
+        rc_dup = ing_mod.main(
+            ["--once"],
+            env={
+                "V2_LIVE_PROVIDER": "pitchapi",
+                "V2_LIVE_STATE_TABLE": "s",
+                "V2_LIVE_EVENTS_TABLE": "e",
+                "V2_LIVE_STATS_TABLE": "st",
+            },
+            store_factory=lambda names: conflict_store,
+        )
+        self.assertEqual(rc_dup, 0, "duplicate scheduled task hitting TransactionConflictException must exit 0")
+
+        # --- 11. Astra P2-01: 40 current-season 403s stop after Wave 1 (4 calls), and malformed 200 does NOT clear open breaker! ---
+        st_p201 = MemoryStore()
+        t_p201 = KICKOFF + timedelta(minutes=15)
+        calls_p201 = [0]
+        def tr_40_403(req, timeout):
+            calls_p201[0] += 1
+            return 403, {}, json.dumps({"error": {"code": "PLAN_UPGRADE_REQUIRED"}}).encode()
+        ad_p201 = PitchApiLiveAdapter(client=PitchClient("pk_test_123456", interval=0, retries=0, transport=tr_40_403), store=st_p201, clock=lambda: t_p201, max_rpm=550, daily_budget=0, max_workers=4)
+        items_40 = [
+            ({"match": f"m_f{i:05d}", "provider_match": f"m_f{i:05d}"}, Fixture(f"m_f{i:05d}", KICKOFF, "H", "A", match_id=3000 + i, is_current_season=True))
+            for i in range(40)
+        ]
+        ad_p201.poll_batch(items_40, t_p201)
+        self.assertEqual(calls_p201[0], 4, f"Astra P2-01: 40 refusals must stop after 1 bounded wave (4 calls), made {calls_p201[0]}")
+        self.assertIsNotNone(ad_p201._plan_breaker_until)
+        # Malformed late 200 (missing status) MUST NOT clear open plan breaker even on normalize=False stale drain!
+        from types import SimpleNamespace
+        with self.assertRaises(LiveError):
+            ad_p201._process_fetch_result(Fixture("m_f00001", KICKOFF, "H", "A", match_id=3001, is_current_season=True), SimpleNamespace(data={"match_id": "m_f00001"}, quota=None), t_p201 + timedelta(seconds=5), normalize=False)
+        self.assertIsNotNone(ad_p201._plan_breaker_until, "malformed 200 without valid status MUST NOT clear plan breaker")
+        ad_p201.close()
+
+        # --- 12. Astra P2-02: Delayed PitchClient waiter rechecks actual start under lock (no simultaneous starts)! ---
+        real_starts = []
+        starts_lock = threading.Lock()
+        delay_once = [True]
+        orig_sleep = time.sleep
+        def delayed_wait(s):
+            extra = 0.05 if delay_once[0] else 0.0
+            if delay_once[0]:
+                delay_once[0] = False
+            orig_sleep(s + extra)
+        def rec_transport(req, timeout):
+            with starts_lock:
+                real_starts.append(time.monotonic())
+            return 200, {}, json.dumps({"data": {}}).encode()
+        pc_p202 = PitchClient("pk_test_123456", interval=0.04, retries=0, transport=rec_transport, sleep=delayed_wait)
+        def run_pc():
+            pc_p202.fetch("/matches/m_p20201/live")
+        t1 = threading.Thread(target=run_pc)
+        t2 = threading.Thread(target=run_pc)
+        t3 = threading.Thread(target=run_pc)
+        t1.start(); orig_sleep(0.005); t2.start(); orig_sleep(0.045); t3.start()
+        for th in (t1, t2, t3): th.join(timeout=5)
+        real_starts.sort()
+        self.assertEqual(len(real_starts), 3)
+        self.assertGreaterEqual(real_starts[1] - real_starts[0], 0.035, f"Astra P2-02: starts collapsed: {real_starts}")
+        self.assertGreaterEqual(real_starts[2] - real_starts[1], 0.035, f"Astra P2-02: delayed waiter collided: {real_starts}")
+
+        # --- 13. Astra P2-04: Core in_play match stuck scheduled on repeated 503 emits MaxFreshnessAgeSeconds EMF! ---
+        st_p204 = MemoryStore()
+        now_p204 = KICKOFF + timedelta(minutes=15)
+        st_p204.put_state({
+            "match": "m_r4p204", "match_id": 204, "provider": "pitchapi", "provider_match": "m_r4p204",
+            "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "scheduled", "core_status": "in_play",
+            "revision": 0, "generation": 1, "core_families": [],
+            "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        })
+        emf_p204 = []
+        with patch.dict(os.environ, {"VEGA_EMF_METRICS": "1"}):
+            ing_p204 = Ingestor(None, StubAd(), st_p204, MemoryPublisher(), clock=lambda: now_p204, log=emf_p204.append, owner="o-p204")
+            ing_p204.step()
+        docs_p204 = [json.loads(l) for l in emf_p204 if l.startswith("{") and "MaxFreshnessAgeSeconds" in l]
+        self.assertEqual(len(docs_p204), 1, f"Astra P2-04: core in_play match stuck scheduled on 503 must emit freshness EMF, got {emf_p204}")
+        self.assertGreaterEqual(docs_p204[0]["MaxFreshnessAgeSeconds"], 890)
+
+        # --- 14. Astra P2-05: Persisted next_seq high-water mark prevents seq recycling after TTL deletion + restart! ---
+        st_p205 = MemoryStore()
+        t_p205 = KICKOFF + timedelta(minutes=30)
+        st_p205.put_state({
+            "match": "m_r4p205", "match_id": 205, "provider": "pitchapi", "provider_match": "m_r4p205",
+            "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "scheduled", "revision": 0, "generation": 1,
+            "core_families": [], "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        })
+        ing_p205 = Ingestor(None, StubAd(), st_p205, MemoryPublisher(), clock=lambda: t_p205, owner="o-p205")
+        ev_g = Event("raw:1", "goal", 10, "home", player_name="G1")
+        ev_y = Event("raw:2", "yellow_card", 15, "away", player_name="Y1")
+        ing_p205._apply_snapshot(st_p205.get_state("m_r4p205"), Snapshot(status="in_play", minute=15, home_score=1, away_score=0, is_live=True, is_stale=False, fetched_at=t_p205, events=(ev_g, ev_y)), t_p205)
+        # Disappear yellow card across 2 distinct frames -> soft-removed seq 2!
+        for off in (15, 30):
+            ft = t_p205 + timedelta(seconds=off)
+            ing_p205._apply_snapshot(st_p205.get_state("m_r4p205"), Snapshot(status="in_play", minute=20, home_score=1, away_score=0, is_live=True, is_stale=False, fetched_at=ft, events=(ev_g,)), ft)
+        # Simulate DynamoDB TTL physically deleting seq 2 + ingestor restart!
+        st_p205.tables["events"].pop(("m_r4p205", 2), None)
+        ft3 = t_p205 + timedelta(seconds=45)
+        ing_p205_b = Ingestor(None, StubAd(), st_p205, MemoryPublisher(), clock=lambda: ft3, owner="o-p205-b")
+        ev_r = Event("raw:3", "red_card", 25, "away", player_name="R1")
+        ing_p205_b._apply_snapshot(st_p205.get_state("m_r4p205"), Snapshot(status="in_play", minute=25, home_score=1, away_score=0, is_live=True, is_stale=False, fetched_at=ft3, events=(ev_g, ev_r)), ft3)
+        red_evs = [e for e in st_p205.events("m_r4p205") if e["event_type"] == "red_card"]
+        self.assertEqual(len(red_evs), 1)
+        self.assertEqual(red_evs[0]["seq"], 3, f"Astra P2-05: new red card MUST get seq 3 (not recycled seq 2), got {red_evs[0]}")
+
+        # --- 15. Astra P2-06: AppSync broadcast and REST DynamoDB rows agree on EVERY child revision! ---
+        st_p206 = MemoryStore()
+        pub_p206 = MemoryPublisher()
+        t_p206 = KICKOFF + timedelta(minutes=20)
+        st_p206.put_state({
+            "match": "m_r4p206", "match_id": 206, "provider": "pitchapi", "provider_match": "m_r4p206",
+            "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "scheduled", "revision": 0, "generation": 1,
+            "core_families": [], "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        })
+        ing_p206 = Ingestor(None, StubAd(), st_p206, pub_p206, clock=lambda: t_p206, owner="o-p206")
+        ing_p206._apply_snapshot(
+            st_p206.get_state("m_r4p206"),
+            Snapshot(status="in_play", minute=10, home_score=1, away_score=0, is_live=True, is_stale=False, fetched_at=t_p206,
+                     events=(Event("raw:1", "goal", 10, "home", player_name="A"),),
+                     stats=(TeamStats("home", {"possession_pct": 55}),)),
+            t_p206,
+        )
+        t_p206_2 = t_p206 + timedelta(seconds=15)
+        ing_p206._apply_snapshot(
+            st_p206.get_state("m_r4p206"),
+            Snapshot(status="in_play", minute=20, home_score=2, away_score=0, is_live=True, is_stale=False, fetched_at=t_p206_2,
+                     events=(Event("raw:1", "goal", 10, "home", player_name="A"), Event("raw:2", "goal", 20, "home", player_name="B")),
+                     stats=(TeamStats("home", {"possession_pct": 60}),)),
+            t_p206_2,
+        )
+        # Verify published messages carry exact revision on every event & stat matching stored rows!
+        msg1, msg2 = pub_p206.sent[0][1][0], pub_p206.sent[1][1][0]
+        self.assertEqual(msg1["events"][0].get("revision"), 1, f"Astra P2-06: broadcast event 1 missing revision: {msg1}")
+        self.assertEqual(msg1["stats"][0].get("revision"), 1, f"Astra P2-06: broadcast stat 1 missing revision: {msg1}")
+        self.assertEqual(msg2["events"][0].get("revision"), 2, f"Astra P2-06: broadcast event 2 must be rev 2: {msg2}")
+        self.assertEqual(msg2["stats"][0].get("revision"), 2, f"Astra P2-06: broadcast stat 2 must be rev 2: {msg2}")
+        self.assertEqual([(e["seq"], e["revision"]) for e in st_p206.events("m_r4p206")], [(1, 1), (2, 2)])
+
+        # --- 16. Astra P2-08: Already-subscribed live-client.js reader on m_old001 receives next score on m_new001! ---
+        st_p208 = MemoryStore()
+        pub_p208 = MemoryPublisher()
+        t_p208 = {"now": KICKOFF + timedelta(minutes=20)}
+        st_p208.put_state({
+            "match": "m_rotold", "match_id": 208, "provider": "pitchapi", "provider_match": "m_rotold",
+            "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "scheduled", "revision": 0, "generation": 1,
+            "core_families": [], "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        })
+        st_p208.lease(INGESTOR, "o-p208", (t_p208["now"] + timedelta(seconds=120)).timestamp(), t_p208["now"].timestamp())
+        ing_p208 = Ingestor(None, StubAd(), st_p208, pub_p208, clock=lambda: t_p208["now"], owner="o-p208")
+        ing_p208._has_ingestor_lease = True
+        # Initial 1-0 on m_rotold (rev 1)
+        ing_p208._apply_snapshot(
+            st_p208.get_state("m_rotold"),
+            Snapshot(status="in_play", minute=20, home_score=1, away_score=0, is_live=True, is_stale=False, fetched_at=t_p208["now"],
+                     events=(Event("raw:1", "goal", 20, "home", player_name="One"),)),
+            t_p208["now"],
+        )
+        # Rotate m_rotold -> m_rotnew (rev 2)
+        t_p208["now"] += timedelta(seconds=15)
+        self.assertTrue(ing_p208._migrate_rotated_partition(st_p208.get_state("m_rotold"), "m_rotnew", t_p208["now"], None))
+        # Next goal 2-0 arrives on m_rotnew (rev 3)
+        t_p208["now"] += timedelta(seconds=15)
+        ing_p208._apply_snapshot(
+            st_p208.get_state("m_rotnew"),
+            Snapshot(status="in_play", minute=30, home_score=2, away_score=0, is_live=True, is_stale=False, fetched_at=t_p208["now"],
+                     events=(Event("raw:1", "goal", 20, "home", player_name="One"), Event("raw:2", "goal", 30, "home", player_name="Two"))),
+            t_p208["now"],
+        )
+        # Verify BOTH real Node live.mjs REST on m_rotold AND real live-client.js applyLive on m_rotold messages!
+        old_channel_msgs = [msg for ch, msgs in pub_p208.sent if ch == "/live/match/m-rotold" for msg in msgs]
+        node_payload = {
+            "nowMs": int(t_p208["now"].timestamp() * 1000),
+            "tables": {
+                "state": st_p208.tables["state"],
+                "events": {m: st_p208.events(m) for m in ("m_rotold", "m_rotnew")},
+                "stats": {m: st_p208.stats(m) for m in ("m_rotold", "m_rotnew")},
+            },
+            "oldMsgs": old_channel_msgs,
+        }
+        node_script = """
+import { createLiveHandler } from "./backend/api/src/live.mjs";
+import { applyLive, missing } from "./dashboard/frontend/src/services/live-client.js";
+const input = JSON.parse(process.argv[1]);
+const read = {
+  state: async (id) => input.tables.state[id] || null,
+  events: async (id) => input.tables.events[id] || [],
+  stats: async (id) => input.tables.stats[id] || [],
+};
+const handler = createLiveHandler(read, {
+  clock: () => input.nowMs,
+  config: { provider: "pitchapi", exposure: "public", http: "h", realtime: "r", key: "k" },
+  retryDelayMs: 0,
+});
+const res = await handler(new Request("https://api.test/live/matches/m_rotold"));
+const body = await res.json();
+// Start a subscriber at rev 1 (before rotation) and replay all messages delivered on /live/match/m-rotold after rev 1!
+let sub = { match: "m_rotold", revision: 1, status: "in_play", score: { home: 1, away: 0 }, events: [{ seq: 1, revision: 1, type: "goal" }], stats: [], families: { score: "live", events: "live", stats: "live" } };
+for (const msg of input.oldMsgs) {
+  if (msg.revision <= sub.revision) continue;
+  if (missing(sub, msg)) {
+    const r = await handler(new Request("https://api.test/live/matches/m_rotold"));
+    sub = await r.json();
+  } else {
+    sub = applyLive(sub, msg);
+  }
+}
+console.log(JSON.stringify({ restStatus: res.status, restMatch: body.match, restScore: body.score, subRev: sub.revision, subScore: sub.score, subEvents: sub.events.length }));
+"""
+        proc_n = subprocess.run(["node", "--input-type=module", "-e", node_script, json.dumps(node_payload)], cwd=REPO, capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc_n.returncode, 0, proc_n.stderr)
+        out_n = json.loads(proc_n.stdout)
+        self.assertEqual(out_n["restStatus"], 200, f"Astra P2-08: GET /live/matches/m_rotold must return 200 alias, got {out_n}")
+        self.assertEqual(out_n["restMatch"], "m_rotold")
+        self.assertEqual(out_n["restScore"], {"home": 2, "away": 0})
+        self.assertEqual(out_n["subScore"], {"home": 2, "away": 0}, f"existing subscriber on m_rotold must receive 2-0 score: {out_n}")
+        self.assertEqual(out_n["subEvents"], 2)
+
 
 @unittest.skipUnless(DSN, "requires VEGA_V2_LIVE_TEST_DSN")
 class PitchApiLivePostgresE2ETest(unittest.TestCase):
@@ -2420,7 +3089,11 @@ class PitchApiLivePostgresE2ETest(unittest.TestCase):
         self.assertIsNotNone(store.get_state("m_new001"), "rotated match must migrate to new public-ID partition m_new001")
         self.assertEqual(store.get_state("m_new001")["provider_match"], "m_new001")
         self.assertEqual(len(store.events("m_new001")), 1, "rotated match must carry prior live events")
-        self.assertLessEqual(store.get_state("m_old001")["expires_at"], now["t"].timestamp(), "old partition must expire after migration")
+        self.assertEqual(store.get_state("m_old001").get("replaced_by"), "m_new001", "old partition must become resolvable alias to m_new001")
+        self.assertTrue(store.get_state("m_old001").get("key_retired"))
+        self.assertTrue(store.get_state("m_old001").get("live_finalized"))
+        self.assertIsNotNone(store.get_state("m_old001").get("core_complete_at"))
+        self.assertEqual(store.get_state("m_old001")["expires_at"], store.get_state("m_new001")["expires_at"])
         self.assertIn("m_new001", polled_keys)
         # Temporary retirement -> restoration as m_new002 MUST resume polling (P1-14)!
         self.db.execute("UPDATE core.provider_ids SET is_current=false WHERE entity_type='match' AND entity_id=12")
@@ -2792,7 +3465,9 @@ class PitchApiLivePostgresE2ETest(unittest.TestCase):
         dest_evs = [e for e in store.events("m_rot01b") if e.get("generation") == done_dest["generation"]]
         self.assertEqual(len(dest_evs), 1, f"only committed source-gen goal should migrate, not prior-gen red card: {dest_evs}")
         self.assertEqual(dest_evs[0]["event_type"], "goal")
-        self.assertLessEqual(store.get_state("m_rot01a")["expires_at"], now["t"].timestamp())
+        self.assertEqual(store.get_state("m_rot01a")["expires_at"], done_dest["expires_at"])
+        self.assertTrue(store.get_state("m_rot01a").get("key_retired"))
+        self.assertIsNotNone(store.get_state("m_rot01a").get("core_complete_at"))
         self.assertEqual(store.get_state("m_rot01a").get("replaced_by"), "m_rot01b")
         self.assertTrue(any(ch == "/live/match/m-rot01a" and any(msg.get("replaced_by") == "m_rot01b" for msg in msgs) for ch, msgs in pub.sent))
 
