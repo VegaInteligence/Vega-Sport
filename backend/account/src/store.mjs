@@ -124,11 +124,11 @@ async function exportOf(client, id) {
   };
 }
 
-const SESSION_SQL = `WITH lock_row AS MATERIALIZED (
-  SELECT pg_advisory_xact_lock(hashtextextended($1, 38)) AS locked
-),
-erased AS MATERIALIZED (
-  SELECT EXISTS (SELECT 1 FROM lock_row, account.erasures e WHERE e.account_id = $1) AS is_erased
+// Runs AFTER transaction() acquires pg_advisory_xact_lock(hashtextextended($1, 38)) in a preceding statement
+// so PostgreSQL READ COMMITTED takes a fresh post-lock snapshot (preventing concurrent erase() from being missed
+// by a pre-lock CTE snapshot, PERF-ACC-2).
+const SESSION_POST_LOCK_SQL = `WITH erased AS MATERIALIZED (
+  SELECT EXISTS (SELECT 1 FROM account.erasures e WHERE e.account_id = $1) AS is_erased
 ),
 ins AS (
   INSERT INTO account.accounts (account_id)
@@ -213,21 +213,17 @@ export function createStore({ pool, hooks = {} }) {
   }
 
   const run = {
-    // Atomic single-statement upsert + daily last_seen_on update + level lookup (PERF-ACC-2: 7 -> 1 SQL round-trip).
-    // Retries only on 57P05 (server idle-timeout refusal BEFORE statement execution), never on post-send ECONNRESET.
+    // Post-lock single-statement upsert + daily last_seen_on update + erasure/level check inside transaction()
+    // (PERF-ACC-2: 8 -> 4 SQL round-trips, BEGIN-only retry, fresh post-lock READ COMMITTED snapshot).
     session: (id) =>
-      withRetry(
+      transaction(
+        id,
         async (client) => {
-          let row = (await client.query(SESSION_SQL, [id])).rows[0];
-          // Rare race where a concurrent first-session inserted the account while we waited on pg_advisory_xact_lock:
-          // re-run once on a fresh snapshot so is_onboarded/level reflect the committed row.
-          if (row && !row.is_erased && row.is_onboarded === null) {
-            row = (await client.query(SESSION_SQL, [id])).rows[0];
-          }
-          if (row?.is_erased) return refuse("ACCOUNT_ERASED", "this account was erased");
-          return { ok: true, value: { created: Boolean(row.created), level: Number(row.level), isOnboarded: Boolean(row.is_onboarded) } };
+          const row = (await client.query(SESSION_POST_LOCK_SQL, [id])).rows[0];
+          if (row?.is_erased) throw new Refusal("ACCOUNT_ERASED", "this account was erased");
+          return { created: Boolean(row.created), level: Number(row.level), isOnboarded: Boolean(row.is_onboarded) };
         },
-        { canRetry: (error) => error?.code === "57P05" },
+        { write: true, allowErased: true },
       ),
     completeOnboarding: (id) =>
       transaction(id, async (client) => {

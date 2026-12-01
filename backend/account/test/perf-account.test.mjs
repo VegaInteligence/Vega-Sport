@@ -102,7 +102,7 @@ test("PERF-ACC-1: store retries once on 57P05 idle timeout at BEGIN/read, never 
   assert.equal(writeConnects, 1, "write that dropped after BEGIN / during COMMIT must NEVER be retried");
 });
 
-test("PERF-ACC-2: session and getPreferences each execute in 1 SQL round-trip against PostgreSQL", { skip }, async () => {
+test("PERF-ACC-2: session executes in 1 post-lock CTE (<=4 SQL incl. BEGIN/lock/COMMIT), getPreferences in 1 SQL, and concurrent erase+session never resurrects erased GDPR account", { skip }, async () => {
   const queries = [];
   const tracedPool = {
     async connect() {
@@ -120,18 +120,18 @@ test("PERF-ACC-2: session and getPreferences each execute in 1 SQL round-trip ag
   };
   const store = createStore({ pool: tracedPool });
 
-  // First session creates account in 1 SQL statement.
+  // First session creates account with 1 post-lock work statement (<=4 total incl. BEGIN/lock/COMMIT; was 8).
   queries.length = 0;
   const first = await store.handle({ command: "session", accountId: "perf-1" });
   assert.deepEqual(first, { ok: true, value: { created: true, level: 1, isOnboarded: false } });
-  assert.equal(queries.length, 1, `session ran ${queries.length} SQL statements (expected 1): ${queries.join(" | ")}`);
+  assert.ok(queries.length <= 4, `session ran ${queries.length} SQL statements (expected <=4): ${queries.join(" | ")}`);
 
-  // Repeat session same day returns created:false in 1 SQL statement without rewriting xmin.
+  // Repeat session same day returns created:false without rewriting xmin.
   const xminBefore = (await db.query("SELECT xmin::text FROM account.accounts WHERE account_id = 'perf-1'")).rows[0].xmin;
   queries.length = 0;
   const second = await store.handle({ command: "session", accountId: "perf-1" });
   assert.deepEqual(second, { ok: true, value: { created: false, level: 1, isOnboarded: false } });
-  assert.equal(queries.length, 1);
+  assert.ok(queries.length <= 4);
   const xminAfter = (await db.query("SELECT xmin::text FROM account.accounts WHERE account_id = 'perf-1'")).rows[0].xmin;
   assert.equal(xminAfter, xminBefore, "same-day repeat session must not rewrite row");
 
@@ -141,14 +141,42 @@ test("PERF-ACC-2: session and getPreferences each execute in 1 SQL round-trip ag
   assert.deepEqual(emptyPrefs, { ok: true, value: { contract: null, revision: null } });
   assert.equal(queries.length, 1, `getPreferences ran ${queries.length} SQL statements (expected 1): ${queries.join(" | ")}`);
 
-  // Erased account still refused in 1 SQL statement by both session and getPreferences.
+  // Erased account still refused by both session and getPreferences.
   await store.handle({ command: "erase", accountId: "perf-1" });
   for (const command of ["session", "getPreferences"]) {
     queries.length = 0;
     const refused = await store.handle({ command, accountId: "perf-1" });
     assert.equal(refused.ok, false);
     assert.equal(refused.code, "ACCOUNT_ERASED");
-    assert.equal(queries.length, 1, `${command} on erased account ran ${queries.length} SQL statements (expected 1)`);
+    assert.ok(queries.length <= (command === "session" ? 4 : 1), `${command} on erased account ran ${queries.length} SQL statements`);
+  }
+
+  // Concurrent MVCC race: erase(id) holds advisory lock, deletes account & inserts erasure, then commits while
+  // session(id) waits on the lock -> session MUST observe the post-lock erasure and NEVER resurrect the account!
+  const raceId = "perf-gdpr-race";
+  await store.handle({ command: "session", accountId: raceId });
+  const eraserPool = createPool(DSN, { role: "vega_account" });
+  const eraser = await eraserPool.connect();
+  try {
+    await eraser.query("BEGIN");
+    await eraser.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 38))", [raceId]);
+    await eraser.query("DELETE FROM account.accounts WHERE account_id = $1", [raceId]);
+    await eraser.query("INSERT INTO account.erasures (account_id) VALUES ($1) ON CONFLICT DO NOTHING", [raceId]);
+
+    // Launch session(raceId) while erase holds the lock; wait briefly so session blocks on the lock.
+    const sessionPromise = store.handle({ command: "session", accountId: raceId });
+    await new Promise((r) => setTimeout(r, 80));
+    await eraser.query("COMMIT");
+
+    const raceRes = await sessionPromise;
+    assert.equal(raceRes.ok, false, `concurrent session must refuse erased account, got ${JSON.stringify(raceRes)}`);
+    assert.equal(raceRes.code, "ACCOUNT_ERASED");
+    const surviving = (await db.query("SELECT count(*)::int AS n FROM account.accounts WHERE account_id = $1", [raceId])).rows[0].n;
+    assert.equal(surviving, 0, "erased GDPR account must NEVER be resurrected in account.accounts");
+  } finally {
+    await eraser.query("ROLLBACK").catch(() => {});
+    eraser.release();
+    await eraserPool.end();
   }
 });
 

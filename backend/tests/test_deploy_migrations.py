@@ -104,8 +104,8 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # GH #330 / VI-185 (PN-47/PN-48): core.match_redirects, historical PitchAPI match keys in api.internal_id,
          # and merged_into filtering on api.search's core.entity_names branch.
          "195_zero_duplicate_redirects.sql",
-         # GH #340 / VI-187 (PERF-BDD/WRK): statement-level change triggers, agg autovacuum/fillfactor, provider_ids joins
-         # in hot views & nation_summary, composite ranking/Elo indexes, single-pass player_appearances, worker helpers.
+         # GH #340 / VI-187 (PERF-BDD/WRK): tx-local GUC cache on archive removal guard, agg autovacuum/fillfactor,
+         # provider_ids joins in hot views & nation_summary, composite ranking/Elo indexes, single-pass player_appearances, worker helpers.
          "196_perf_bdd_worker_api.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).

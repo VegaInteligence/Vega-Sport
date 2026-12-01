@@ -26,7 +26,7 @@ CREATE TRIGGER archive_removals_cache_reset
   FOR EACH STATEMENT EXECUTE FUNCTION ops.reset_archive_removals_cache();
 
 CREATE OR REPLACE FUNCTION ops.reject_removed_archive_reference()
-RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
   fields jsonb;
   wanted text := TG_ARGV[0];
@@ -673,12 +673,15 @@ REVOKE ALL ON FUNCTION ops.elo_input_watermark() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION ops.elo_input_watermark() TO vega_collect, vega_calc;
 
 -- Drains ops.dirty_editions into agg.editions / agg.edition_table_form / agg.club_season_directory without advancing
--- ops.publication.generation, so /api/read/home and /api/read/clubs stay on precomputed tables within 15-30s of writes.
+-- ops.publication.generation, serialized against publish() via advisory xact lock 92004 (non-blocking skip if busy).
 CREATE FUNCTION ops.drain_dirty_editions() RETURNS integer
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
   dirty integer[];
 BEGIN
+  IF NOT pg_try_advisory_xact_lock(92004) THEN
+    RETURN 0;
+  END IF;
   IF NOT EXISTS (SELECT 1 FROM ops.publication WHERE generation > 0) THEN
     RETURN 0;
   END IF;

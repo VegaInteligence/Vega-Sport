@@ -142,6 +142,63 @@ class PerfBackendStaticTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(opened, [env["V2_CALC_DATABASE_URL"]], "calc-work only must not open a collect connection")
 
+    def test_PERF_WRK_4_deferred_rollups_survive_reconnect_across_keep_running(self):
+        from vega import worker
+
+        seen_dicts = []
+        attempt = [0]
+
+        class FakeConn:
+            closed = False
+
+            def execute(self, *args, **kwargs):
+                class Cur:
+                    def fetchall(self):
+                        return []
+
+                    def fetchone(self):
+                        return (None,)
+
+                    def __iter__(self):
+                        return iter(())
+
+                return Cur()
+
+            def close(self):
+                self.closed = True
+
+        def fake_calc_loop(w, **kw):
+            attempt[0] += 1
+            seen_dicts.append(w._deferred_rollups)
+            if attempt[0] == 1:
+                w._deferred_rollups[42] = (100.0, 100.0)
+                w.calc_conn.closed = True
+                raise psycopg.OperationalError("connection lost")
+            # Second session after reconnect must still carry edition 42 pending!
+            self.assertIn(42, w._deferred_rollups, "deferred rollups must survive keep_running reconnect")
+            w._deferred_rollups.pop(42)
+
+        env = {
+            "V2_DATABASE_URL": "postgresql://vega_v2_collect:x@127.0.0.1:5432/vega_v2",
+            "V2_CALC_DATABASE_URL": "postgresql://vega_v2_calc:y@127.0.0.1:5432/vega_v2",
+            "PITCHAPI_API_KEY": "pk_test_" + "a" * 24,
+        }
+        ticks = [0.0]
+
+        def fake_clock():
+            ticks[0] += 1.0
+            return ticks[0]
+
+        with patch.dict(os.environ, env, clear=False), \
+             patch.object(worker, "connect", side_effect=lambda _: FakeConn()), \
+             patch.object(worker, "calc_loop", side_effect=fake_calc_loop), \
+             patch.object(worker.time, "sleep", side_effect=lambda _: None), \
+             patch.object(worker.time, "monotonic", side_effect=fake_clock):
+            rc = worker.main(["--calc-work", "only"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(attempt[0], 2)
+        self.assertIs(seen_dicts[0], seen_dicts[1], "keep_running reconnect must preserve pending_rollups dict")
+
 
 @required(psycopg is not None and _local_allowed(DSN), "requires local disposable PostgreSQL 18 DSN and psycopg")
 class PerfBddWorkerDbTests(unittest.TestCase):
@@ -164,9 +221,12 @@ class PerfBddWorkerDbTests(unittest.TestCase):
         ).fetchone()
         self.assertIsNotNone(trig, "ops.archive_removals must carry archive_removals_cache_reset trigger")
         self.assertIn("FOR EACH STATEMENT", trig[0])
-        src = self.x("SELECT prosrc FROM pg_proc WHERE oid = 'ops.reject_removed_archive_reference()'::regprocedure").fetchone()[0]
+        src, cfg = self.x(
+            "SELECT prosrc, proconfig FROM pg_proc WHERE oid = 'ops.reject_removed_archive_reference()'::regprocedure"
+        ).fetchone()
         self.assertIn("vega.archive_empty_", src)
         self.assertIn("vega.archive_ok_", src)
+        self.assertEqual(list(cfg or ()), ["search_path=pg_catalog"], "SECURITY DEFINER must pin search_path=pg_catalog without pg_temp")
 
         # Verify live tx-local GUC caching + immediate invalidation when a tombstone is added in the same transaction.
         with self.db.transaction(force_rollback=True):
@@ -318,11 +378,24 @@ class PerfBddWorkerDbTests(unittest.TestCase):
         )
         try:
             self.assertEqual(self.x("SELECT count(*) FROM ops.dirty_editions WHERE competition_season_id = 9501").fetchone()[0], 1)
+            # While publish() holds advisory lock 92004 on another session, drain_dirty_editions() skips non-blockingly.
+            with psycopg.connect(DSN, autocommit=True) as holder:
+                with holder.transaction():
+                    holder.execute("SELECT pg_advisory_xact_lock(92004)")
+                    with self.db.transaction():
+                        self.x("SET LOCAL ROLE vega_calc")
+                        skipped = self.x("SELECT ops.drain_dirty_editions()").fetchone()[0]
+                    self.assertEqual(skipped, 0, "drain_dirty_editions must return 0 without blocking while lock 92004 is held")
+            self.assertEqual(self.x("SELECT count(*) FROM ops.dirty_editions WHERE competition_season_id = 9501").fetchone()[0], 1)
+            # Once lock 92004 is released, drain_dirty_editions() drains cleanly.
             with self.db.transaction():
                 self.x("SET LOCAL ROLE vega_calc")
                 drained = self.x("SELECT ops.drain_dirty_editions()").fetchone()[0]
             self.assertGreaterEqual(drained, 1)
             self.assertEqual(self.x("SELECT count(*) FROM ops.dirty_editions WHERE competition_season_id = 9501").fetchone()[0], 0)
+            # publish() must acquire advisory lock 92004 to serialize with drain_dirty_editions().
+            publish_src = (ROOT / "vega" / "worker.py").read_text(encoding="utf-8")
+            self.assertIn("pg_advisory_xact_lock(92004)", publish_src)
             self.assertEqual(self.x("SELECT generation FROM ops.publication").fetchone()[0], 7, "draining dirty_editions must not bump generation")
             self.assertEqual(self.x("SELECT count(*) FROM agg.edition_table_form WHERE competition_season_id = 9501").fetchone()[0], 2)
         finally:

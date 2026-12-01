@@ -310,6 +310,8 @@ def publish(conn, now, *, force=False):
             return None
         # Fold append-only version deltas back into ops.version_totals without blocking concurrent writers (#175).
         conn.execute("SELECT ops.compact_version_totals()")
+        # Serialize ops.refresh_editions() against calc_loop's ops.drain_dirty_editions() (lock 92004, PERF-WRK-3).
+        conn.execute("SELECT pg_advisory_xact_lock(92004)")
         # The editions the reads and the manifest list (agg.editions, 045), as of this generation.
         # Full refresh on force or before the first publication (ops.publication is readable by vega_collect,
         # unlike agg.editions); otherwise refresh only editions marked dirty since last publish (#175).
@@ -332,7 +334,7 @@ def publish(conn, now, *, force=False):
 
 
 class Worker:
-    def __init__(self, store, client, *, lanes=DEFAULT_LANES, clock=_now, cohort_delay=600, calc_conn=None, backfill=None, source_get=None, media_io=None):
+    def __init__(self, store, client, *, lanes=DEFAULT_LANES, clock=_now, cohort_delay=600, calc_conn=None, backfill=None, source_get=None, media_io=None, deferred_rollups=None):
         unknown = set(lanes) - set(LANE_ORDER)
         if unknown or not lanes:
             raise ValueError("invalid lanes")
@@ -362,7 +364,7 @@ class Worker:
         self._probable = None  # when our probable elevens were last computed (probable.refresh, §61)
         self._retry_at = {}  # step of the daily pass that failed -> when it is tried again
         self._persisted_retry_at = {}  # persisted step name -> retry_at loaded from ops.daily_steps (#164)
-        self._deferred_rollups = {}  # competition_season_id -> (first_seen, last_seen) monotonic timestamps (PERF-WRK-4)
+        self._deferred_rollups = deferred_rollups if deferred_rollups is not None else {}  # competition_season_id -> (first_seen, last_seen) monotonic timestamps (PERF-WRK-4)
         # SideProcess when the daily pass and the image copies run in a process of their own.
         self.side_process = None
         # SideProcess of the dedicated aggregate calculator (--calc-work process, #159).
@@ -1612,7 +1614,7 @@ def main(argv=None):
     stopping = []
     signal.signal(signal.SIGTERM, lambda *_: stopping.append(True))
     client = PitchClient(key, interval=args.interval, max_requests=args.max_requests, stop=lambda: bool(stopping))
-    results, state = Counter(), {"done": 0, "migrate": args.migrate}
+    results, state = Counter(), {"done": 0, "migrate": args.migrate, "pending_rollups": {}}
     started = time.monotonic()
     side = None
     if args.side_work == "process":
@@ -1657,6 +1659,7 @@ def main(argv=None):
                 lanes=tuple(x for x in args.lanes.split(",") if x),
                 cohort_delay=args.cohort_delay,
                 calc_conn=conns[0] if calc_only else (conns[1] if calc_dsn else None),
+                deferred_rollups=state["pending_rollups"],
                 source_get=None if args.lanes == "backfill" or args.calc_work == "only" else __import__("vega.sources.http", fromlist=["json_getter"]).json_getter(),
                 backfill=(
                     {"first_season": args.backfill_from, "last_season": args.backfill_to,
