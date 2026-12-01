@@ -73,40 +73,30 @@ function useSearchRoom(header) {
 export default function SiteHeader({ path, href }) {
   const { t } = useI18n();
   const onCalendar = CALENDAR.includes(bare(path));
-  const spinning = useRef(false);
   const header = useRef(null);
   const room = useSearchRoom(header);
 
-  async function openHome(event) {
+  function spinBrand(event) {
     if (
       event.defaultPrevented || event.button !== 0 || event.metaKey ||
       event.ctrlKey || event.shiftKey || event.altKey
     ) return;
-    const link = event.currentTarget;
-    const mark = link.querySelector(".brand-mark");
+    const mark = event.currentTarget.querySelector(".brand-mark");
     if (!mark?.animate || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-
-    event.preventDefault();
-    if (spinning.current) return;
-    spinning.current = true;
-    const destination = link.href;
-    const sourcePath = window.location.pathname;
-    const turn = mark.animate(
+    mark.animate(
       [{ transform: "rotate(0deg)" }, { transform: "rotate(360deg)" }],
       { duration: 360, easing: "cubic-bezier(.24,.06,.35,1)" },
     );
-    await turn.finished.catch(() => {});
-    spinning.current = false;
-    if (window.location.pathname === sourcePath) window.location.assign(destination);
   }
 
   return (
     <header className={room.className} style={room.style} ref={header}>
-      <a
+      <Link
+        prefetch={false}
         className="brand"
         aria-label={t("nav.brandAria")}
         href={href("/")}
-        onClick={openHome}
+        onClick={spinBrand}
       >
         {/* The asterisk alone, at every width (the wordmark is the footer's). */}
         <StatarenaLogo
@@ -115,7 +105,7 @@ export default function SiteHeader({ path, href }) {
           width={25}
           height={28}
         />
-      </a>
+      </Link>
       <HeaderMenus path={path} href={href} />
       <div className="topbar-actions">
         <GlobalSearch
@@ -123,7 +113,7 @@ export default function SiteHeader({ path, href }) {
           ariaLabel={t("nav.searchAria")}
         />
         {/* A phone's way to the calendar, which its tab bar leaves out (phone.css). */}
-        <Link
+        <Link prefetch={false}
           className="topbar-calendar"
           aria-label={t("nav.calendar")}
           aria-current={onCalendar ? "page" : undefined}

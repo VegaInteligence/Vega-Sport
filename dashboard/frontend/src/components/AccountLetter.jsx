@@ -87,15 +87,15 @@ export default function AccountLetter({ page }) {
         {empty && (
           <p className="lettre-empty">
             {t("account.noFavourites")}{" "}
-            <Link className="account-link" href={f.href("/clubs/")}>
+            <Link prefetch={false} className="account-link" href={f.href("/clubs/")}>
               {t("nav.clubs")}
             </Link>{" "}
             ·{" "}
-            <Link className="account-link" href={f.href("/joueurs/")}>
+            <Link prefetch={false} className="account-link" href={f.href("/joueurs/")}>
               {t("nav.players")}
             </Link>{" "}
             ·{" "}
-            <Link className="account-link" href={f.href("/nations/")}>
+            <Link prefetch={false} className="account-link" href={f.href("/nations/")}>
               {t("nav.nations")}
             </Link>
           </p>

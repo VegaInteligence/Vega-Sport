@@ -84,7 +84,7 @@ export const sale = {
           </p>
           <p>
             Elles complètent les «{" "}
-            <Link href="/conditions-utilisation">Conditions d'utilisation</Link>{" "}
+            <Link prefetch={false} href="/conditions-utilisation">Conditions d'utilisation</Link>{" "}
             », qui s'appliquent à tout le site, avec ou sans abonnement. Pour
             un abonnement, ces CGV l'emportent en cas de contradiction.
           </p>
@@ -332,7 +332,7 @@ export const sale = {
           <p>
             L'éditeur peut résilier un abonnement en cas de manquement grave
             aux «{" "}
-            <Link href="/conditions-utilisation">Conditions d'utilisation</Link>{" "}
+            <Link prefetch={false} href="/conditions-utilisation">Conditions d'utilisation</Link>{" "}
             » (par exemple le partage d'un compte ou une fraude), après une
             mise en demeure par e-mail restée sans effet pendant 15 jours, sauf
             en cas de fraude. S'il arrête le service, il vous prévient au moins
@@ -424,7 +424,7 @@ export const sale = {
             statistiques, notes, probabilités et prévisions restent fournies à
             titre d'information et ne sont pas des conseils de paris, comme le
             disent les «{" "}
-            <Link href="/conditions-utilisation">Conditions d'utilisation</Link>{" "}
+            <Link prefetch={false} href="/conditions-utilisation">Conditions d'utilisation</Link>{" "}
             ».
           </p>
           <p>
@@ -449,7 +449,7 @@ export const sale = {
           <p>
             Les factures sont conservées dix ans, comme la loi l'impose. Vos
             autres données et vos droits sont décrits dans la page «{" "}
-            <Link href="/confidentialite">Confidentialité</Link> ».
+            <Link prefetch={false} href="/confidentialite">Confidentialité</Link> ».
           </p>
         </>
       ),

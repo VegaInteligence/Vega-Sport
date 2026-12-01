@@ -326,9 +326,10 @@ test("LOT1C-4: og-cards renders 1200x630 landscape cards for player/club/match a
 test("LOT1C-5: Providers, FootballContext, PageWorkspace and styles.css enable zero-skeleton SSR entity paint", () => {
   const providers = read("app/providers.jsx");
   assert.match(providers, /scoped\s*=\s*false/, "Providers must support scoped bootstrap for entity pages");
-  assert.match(providers, /\/joueurs/, "Providers must defer /joueurs wrapping to app/joueurs/page.jsx");
-  assert.match(providers, /\/clubs/, "Providers must defer /clubs wrapping to app/clubs/page.jsx");
-  assert.match(providers, /\/matchs/, "Providers must defer /matchs wrapping to app/matchs/page.jsx");
+  assert.match(providers, /\/joueurs/, "Providers must recognize /joueurs entity bootstrap");
+  assert.match(providers, /\/clubs/, "Providers must recognize /clubs entity bootstrap");
+  assert.match(providers, /\/matchs/, "Providers must recognize /matchs entity bootstrap");
+  assert.match(providers, /BootstrapSeed/, "Providers must seed entity bootstrap into persistent DataProviders");
 
   const ctx = read("src/hooks/FootballContext.jsx");
   assert.match(ctx, /initialState\.page/, "FootballContext serverPageSeasons must seed initialState.page");

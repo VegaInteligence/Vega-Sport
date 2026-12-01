@@ -256,7 +256,7 @@ export default function SignInPage() {
         </Link>
       </aside>
       <section className="signin-panel" aria-label={step.label}>
-        <Link className="signin-close" href={next} aria-label={t("signin.close")}>
+        <Link prefetch={false} className="signin-close" href={next} aria-label={t("signin.close")}>
           <X size={18} strokeWidth={1.7} aria-hidden="true" />
         </Link>
         <div className="signin-column" data-step={mode}>

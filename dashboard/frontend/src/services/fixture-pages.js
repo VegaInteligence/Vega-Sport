@@ -6,33 +6,42 @@ import { publicApiFetch } from "./public-api-fetch.js";
 import { createResourceCache } from "./resource-cache.js";
 import { parisDay, shiftDay } from "./fixtures.js";
 
-/** Overview cards need a few results and upcoming games, not a season calendar. */
+/** Overview cards need a few results and upcoming games, not a season calendar.
+ *  Past/archived seasons skip `status=upcoming` (no upcoming matches exist). */
 export async function competitionFixturePreview(
-  { league, season, generation, now = Date.now() },
+  { league, season, generation, now = Date.now(), archived = false },
   { signal, fetcher = fetch } = {},
 ) {
   const common = { league, season, limit: "30" };
   const read = (held) =>
-    Promise.all([
-      readFixturePage(
-        { ...common, status: "played", order: "desc" },
-        { signal, fetcher, generation: held },
-      ),
-      readFixturePage(
-        {
-          ...common,
-          status: "upcoming",
-          order: "asc",
-          from: shiftDay(parisDay(now), -1),
-        },
-        { signal, fetcher, generation: held },
-      ),
-    ]);
+    archived
+      ? Promise.all([
+          readFixturePage(
+            { ...common, status: "played", order: "desc" },
+            { signal, fetcher, generation: held },
+          ),
+        ])
+      : Promise.all([
+          readFixturePage(
+            { ...common, status: "played", order: "desc" },
+            { signal, fetcher, generation: held },
+          ),
+          readFixturePage(
+            {
+              ...common,
+              status: "upcoming",
+              order: "asc",
+              from: shiftDay(parisDay(now), -1),
+            },
+            { signal, fetcher, generation: held },
+          ),
+        ]);
   // Both first pages of one publication, the site's or a newer one (its manifest is then
   // re-read: readFixturePage). Pages of two publications are read again once.
   const same = (pages) =>
     pages.every((page) => page.pagination) &&
-    pages[0].pagination.generation === pages[1].pagination.generation;
+    (pages.length < 2 ||
+      pages[0].pagination.generation === pages[1].pagination.generation);
   let pages = await read(generation || null);
   if (!same(pages)) pages = await read(null);
   if (!same(pages)) {

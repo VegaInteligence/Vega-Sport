@@ -83,7 +83,7 @@ export default function SiteFooter({ href = plainHref, path }) {
                     <li key={destination}>
                       <Link
                         href={target}
-                        prefetch={destination === "/" ? false : undefined}
+                        prefetch={false}
                         aria-current={
                           !external &&
                           path?.replace(/\/$/, "") ===

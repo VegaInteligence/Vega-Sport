@@ -5,22 +5,80 @@ import {
 import { decodeTables } from "./packed_data.js";
 import { apiUrl } from "./data-url.js";
 const chunkCaches = new WeakMap();
-function cachedPart(key, fetcher, loader) {
+function abortError() {
+  return new DOMException("The operation was aborted.", "AbortError");
+}
+/**
+ * Ref-counted LRU cache for immutable season partitions.
+ * Supports caller AbortSignals without bypassing the cache: an individual caller aborting
+ * rejects only that caller while keeping the shared upstream fetch alive for other waiters,
+ * and aborts the shared upstream fetch only if all active callers abort.
+ */
+function cachedPart(key, fetcher, loader, signal) {
+  if (signal?.aborted) return Promise.reject(signal.reason || abortError());
   if (!chunkCaches.has(fetcher)) chunkCaches.set(fetcher, new Map());
   const cache = chunkCaches.get(fetcher);
-  if (cache.has(key)) {
-    const value = cache.get(key);
+  let entry = cache.get(key);
+  if (entry) {
     cache.delete(key);
-    cache.set(key, value);
-    return value;
+    cache.set(key, entry);
+  } else {
+    const controller = new AbortController();
+    entry = {
+      controller,
+      waiters: 0,
+      settled: false,
+      promise: null,
+    };
+    entry.promise = Promise.resolve()
+      .then(() => loader(controller.signal))
+      .then(
+        (value) => {
+          entry.settled = true;
+          return value;
+        },
+        (error) => {
+          entry.settled = true;
+          if (cache.get(key) === entry) cache.delete(key);
+          throw error;
+        },
+      );
+    cache.set(key, entry);
+    while (cache.size > 48) cache.delete(cache.keys().next().value);
   }
-  const promise = loader().catch((error) => {
-    cache.delete(key);
-    throw error;
+  if (!signal) return entry.promise;
+  if (entry.settled) return entry.promise;
+  entry.waiters += 1;
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const onAbort = () => {
+      if (done) return;
+      done = true;
+      entry.waiters -= 1;
+      if (!entry.settled && entry.waiters <= 0) {
+        if (cache.get(key) === entry) cache.delete(key);
+        entry.controller.abort();
+      }
+      reject(signal.reason || abortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    entry.promise.then(
+      (value) => {
+        if (done) return;
+        done = true;
+        entry.waiters -= 1;
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        if (done) return;
+        done = true;
+        entry.waiters -= 1;
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
   });
-  cache.set(key, promise);
-  while (cache.size > 48) cache.delete(cache.keys().next().value);
-  return promise;
 }
 /** Merge one complete partition per competition into a season. */
 export function mergeSeason(manifest, selected, parts) {
@@ -344,7 +402,7 @@ export async function loadSeason(
         manifest.capabilities?.versionedPartitions
           ? chunk.sourceDigest
           : null;
-      const load = () =>
+      const load = (partSignal) =>
         scheduled(
           async () =>
             mergePartition(
@@ -362,14 +420,13 @@ export async function loadSeason(
                     manifest.storage === "aws-relational"
                       ? chunk.sourceDigest
                       : undefined,
-                  signal,
+                  signal: partSignal,
                 },
               ),
             ),
-          signal,
+          partSignal,
         );
-      // A per-resource AbortSignal must not cancel another scope's cached part.
-      return chunk.sourceDigest && !signal
+      return chunk.sourceDigest
         ? cachedPart(
             JSON.stringify([
               selected,
@@ -379,8 +436,9 @@ export async function loadSeason(
             ]),
             fetcher,
             load,
+            signal,
           )
-        : load();
+        : load(signal);
     }),
   );
   signal?.throwIfAborted();

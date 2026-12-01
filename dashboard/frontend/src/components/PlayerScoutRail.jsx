@@ -324,7 +324,7 @@ export default function PlayerScoutRail({
             <div className={s.chips}>
               {nation &&
                 (nation.teamId ? (
-                  <Link className={`${s.chip} ${s.chipLink}`} href={f.href("/nations/", { id: nation.teamId })}>
+                  <Link prefetch={false} className={`${s.chip} ${s.chipLink}`} href={f.href("/nations/", { id: nation.teamId })}>
                     <NationalFlag name={nation.team} season={nation.season} />
                     {nationLabel}
                   </Link>
@@ -335,7 +335,7 @@ export default function PlayerScoutRail({
                   </span>
                 ))}
               {team && (
-                <Link className={`${s.chip} ${s.chipLink}`} href={f.href("/clubs/", { id: team.id })}>
+                <Link prefetch={false} className={`${s.chip} ${s.chipLink}`} href={f.href("/clubs/", { id: team.id })}>
                   {team.imageUrl && <Media name={team.name} url={team.imageUrl} />}
                   {team.name}
                 </Link>

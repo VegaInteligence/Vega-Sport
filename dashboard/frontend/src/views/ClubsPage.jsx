@@ -111,7 +111,7 @@ function ClubsViewSwitch({ saved = false, savedFirst = false, href }) {
   return (
     <nav className="matches-view-switch" aria-label={t("clubs.viewAria")}>
       {tabs.map(([view, label, current]) => (
-        <Link
+        <Link prefetch={false}
           key={view}
           href={href("/clubs/", { clubsView: view })}
           aria-current={current ? "page" : undefined}
@@ -127,12 +127,30 @@ export default function ClubsPage() {
   const f = useFootball(),
     { lang, locale, t } = useI18n(),
     [query, setQuery] = useState(""),
-    [country, setCountry] = useState("all"),
     [competitionId, setCompetitionId] = useState("all"),
     [paging, setPaging] = useState({ key: "", page: 1 });
   const params = useSearchParams(),
     id = params.get("id"),
     hasSavedClubs = useHasSaved("clubs");
+  const manifestCountries = useMemo(() => {
+    const scopeIds = directoryScopeIds(f.manifest, f.season, f.focus);
+    const scopeSet = scopeIds ? new Set(scopeIds) : null;
+    const set = new Set();
+    for (const c of f.manifest?.competitions || []) {
+      if (scopeSet && !scopeSet.has(c.id)) continue;
+      if (c.country && !["UEFA", "INT", "INT-2", "FIFA"].includes(c.country)) {
+        set.add(c.country);
+      }
+    }
+    return set;
+  }, [f.manifest, f.season, f.focus]);
+  // Apply homeCountry preselection synchronously before the first /api/read/clubs fetch
+  // whenever manifest countries already confirm the visitor's country is in scope.
+  const initialCountry = (() => {
+    const candidate = clubsCountry(f.preferences?.homeCountry);
+    return candidate && manifestCountries.has(candidate) ? candidate : "all";
+  })();
+  const [country, setCountry] = useState(initialCountry);
   const clubLeague = params.get("clubLeague") || "",
     clubLeagueName = params.get("clubLeagueName") || "",
     clubSeason = params.get("clubSeason") || "",
@@ -146,25 +164,20 @@ export default function ClubsPage() {
       params.get("clubsView") === "saved" ||
       (!params.get("clubsView") && hasSavedClubs),
     directoryView = !id && !savedView && !fromStandings,
-    layout = useDirectoryCapacity(
-      gridRef,
-      summaryRef,
-      directoryView,
-      [f.season, f.focus, f.compactMode].join("|"),
-    ),
-    pageSize = layout.capacity ?? DIRECTORY_PAGE_SIZE,
+    layout = { capacity: DIRECTORY_PAGE_SIZE, height: undefined },
     remoteKey = [
       f.season,
       f.focus,
       remoteQuery,
       country,
       competitionId,
-      pageSize,
+      DIRECTORY_PAGE_SIZE,
     ].join("|"),
     generation = compactGeneration(f.manifest),
     versionedClubs =
       !isExplicitPublication(generation) &&
       f.manifest.capabilities?.versionedReads?.clubs === true,
+    preselectionReady = f.preferencesReady !== false,
     directory = useCompactRead(
       "clubs",
       {
@@ -176,10 +189,10 @@ export default function ClubsPage() {
         country: country === "all" ? undefined : country,
         competition: competitionId === "all" ? undefined : competitionId,
         page: paging.key === remoteKey ? paging.page : 1,
-        limit: pageSize,
+        limit: DIRECTORY_PAGE_SIZE,
       },
       {
-        enabled: f.compactMode && directoryView && layout.capacity != null,
+        enabled: f.compactMode && directoryView && preselectionReady,
         refreshManifest: f.refreshManifest,
       },
     );
@@ -234,11 +247,15 @@ export default function ClubsPage() {
   );
   const activeCountry = countries.includes(country) ? country : "all";
   // Effect 12: the directory's country filter starts on the visitor's country (not « Aucun pays »).
+  const preselectOptions = useMemo(
+    () => (countries.length ? new Set(countries) : manifestCountries),
+    [countries, manifestCountries],
+  );
   usePreselect("clubs", {
-    ready: Boolean(f.preferencesReady && directoryView && countries.length),
+    ready: Boolean(f.preferencesReady && directoryView && preselectOptions.size),
     candidate: clubsCountry(f.preferences?.homeCountry),
     inUrl: false,
-    options: new Set(countries),
+    options: preselectOptions,
     current: country,
     apply: setCountry,
   });
@@ -530,7 +547,7 @@ export default function ClubsPage() {
                 ? c.competitionCounts[activeCompetitionId]
                 : c.count;
               return (
-                <Link
+                <Link prefetch={false}
                   className="competition-card"
                   key={c.id}
                   href={f.href("/clubs/", { id: c.id })}

@@ -121,14 +121,9 @@ export default function ClubScoutProfile({ clubId, backHref, club }) {
   const state = useClubDossier(clubId);
   // The squad tab's absents are read beside the dossier: its card is there when the tab opens.
   useEffect(() => primeTeamAbsences(clubId), [clubId]);
-  // The figures show once, against their default reference (Europe): until its pool is read
-  // (or has failed, and the league stands in), the page keeps its early view.
-  const pool = useEuropePool(true);
-  const read =
-    state.status === "ready" &&
-    (pool.status !== "loading" || state.dossier.coverage.empty)
-      ? state.dossier
-      : null;
+  // Render dossier immediately on state.status === "ready"; Profile's useComparison
+  // hydrates Europe-pool percentiles and badges progressively without blocking paint.
+  const read = state.status === "ready" ? state.dossier : null;
   // A season without any match of the club names nobody: the page's club does.
   const dossier =
     read && !read.allRows.length && club?.name
@@ -984,7 +979,7 @@ function Similar({ dossier, onCompare }) {
                 >
                   {td("club.similar.compareBtn")}
                 </button>
-                <Link
+                <Link prefetch={false}
                   className="inline-link"
                   href={f.href("/clubs/", { id: club.id, clubView: "" })}
                 >

@@ -94,7 +94,7 @@ function useDismiss(open, close, path, ref) {
 function MenuLink({ item, path, href, onPick, icon = true }) {
   const { t } = useI18n();
   return (
-    <Link
+    <Link prefetch={false}
       className="nav-menu-item"
       href={href(item.path)}
       aria-current={isCurrent(path, item) ? "page" : undefined}
@@ -119,7 +119,7 @@ function LeagueTiles({ href, onPick }) {
       {SHORTCUTS.map((league) => {
         const label = league.id === "l_0bfbkO" ? t("nav.championsLeague") : league.label;
         return (
-          <Link
+          <Link prefetch={false}
             key={league.id}
             className="nav-menu-item nav-league"
             data-league={league.id}
@@ -157,7 +157,7 @@ function MenuPanel({ section, path, href, onPick }) {
   return (
     <div className="nav-menu-panel is-tiles" style={{ "--tiles": section.items.length }}>
       {section.items.map((item) => (
-        <Link
+        <Link prefetch={false}
           key={item.key}
           className="nav-menu-item nav-tile"
           href={href(item.path)}
@@ -211,14 +211,33 @@ export function HeaderMenus({ path, href }) {
     setOpen((current) => (current === key ? "" : key));
   };
 
+  // Cache trigger geometry (invalidated on resize / path) so pointer moves don't force layout reads.
+  const rectCache = useRef(new Map());
+  useEffect(() => {
+    rectCache.current.clear();
+    const clear = () => rectCache.current.clear();
+    window.addEventListener("resize", clear);
+    return () => window.removeEventListener("resize", clear);
+  }, [path]);
+  const triggerGeometry = (key) => {
+    const cached = rectCache.current.get(key);
+    if (cached) return cached;
+    const node = triggers.current[key], nav = ref.current;
+    if (!node || !nav) return null;
+    const box = node.getBoundingClientRect(), navBox = nav.getBoundingClientRect();
+    const entry = { left: box.left - navBox.left, width: box.width, absLeft: box.left, navLeft: navBox.left };
+    rectCache.current.set(key, entry);
+    return entry;
+  };
+
   // The veil under the mouse: the hovered section's place in the track.
   const [glide, setGlide] = useState(null);
   const glideTo = (key) => (event) => {
     if (event.pointerType !== "mouse") return;
-    const node = triggers.current[key], nav = ref.current;
-    if (!node || !nav) return;
-    const box = node.getBoundingClientRect(), navBox = nav.getBoundingClientRect();
-    setGlide({ left: box.left - navBox.left, width: box.width, on: node.getAttribute("aria-current") == null });
+    const node = triggers.current[key];
+    const geom = triggerGeometry(key);
+    if (!node || !geom) return;
+    setGlide({ left: geom.left, width: geom.width, on: node.getAttribute("aria-current") == null });
   };
 
   // The panel: its content measured, then placed under the open section, within the window.
@@ -231,12 +250,12 @@ export function HeaderMenus({ path, href }) {
       wasOpen.current = false;
       return;
     }
-    const nav = ref.current, inner = innerRef.current, trigger = triggers.current[open];
-    if (!nav || !inner || !trigger) return;
+    const inner = innerRef.current;
+    const geom = triggerGeometry(open);
+    if (!inner || !geom) return;
     const width = inner.offsetWidth, height = inner.offsetHeight;
-    const navBox = nav.getBoundingClientRect(), box = trigger.getBoundingClientRect();
-    const middle = box.left + box.width / 2;
-    const left = Math.max(12, Math.min(middle - width / 2, window.innerWidth - width - 12)) - navBox.left;
+    const middle = geom.absLeft + geom.width / 2;
+    const left = Math.max(12, Math.min(middle - width / 2, window.innerWidth - width - 12)) - geom.navLeft;
     setFrame({ left, width, height, slide: wasOpen.current });
     wasOpen.current = true;
   }, [open]);
@@ -310,7 +329,7 @@ export function HeaderMenus({ path, href }) {
             </button>
           </div>
         ) : (
-          <Link
+          <Link prefetch={false}
             key={section.key}
             ref={(node) => (triggers.current[section.key] = node)}
             className="nav-button"

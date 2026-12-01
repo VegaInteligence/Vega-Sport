@@ -38,8 +38,8 @@ function Team({ away = false }) {
  * the first cards. Finished or to come, the page keeps that frame; only the cards' words change.
  */
 export default function MatchSkeleton({ label }) {
-  const { td } = useI18n();
-  const text = label ?? td("skeleton.match");
+  const { t } = useI18n();
+  const text = label ?? t("skeleton.match");
   return (
     <div
       className="match-skeleton"

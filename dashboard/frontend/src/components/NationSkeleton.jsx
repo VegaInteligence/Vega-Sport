@@ -18,8 +18,8 @@ const line = (width, height) => (
  * and data arrive, so it stays light.
  */
 export default function NationSkeleton({ label }) {
-  const { td } = useI18n();
-  const text = label ?? td("skeleton.nation");
+  const { t } = useI18n();
+  const text = label ?? t("skeleton.nation");
   return (
     <div
       className="club-skeleton team-skeleton"

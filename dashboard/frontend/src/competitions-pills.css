@@ -188,6 +188,10 @@ html[data-theme="dark"]
   display: grid;
   gap: 14px;
 }
+.competition-switcher-country {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
 .competition-switcher-country h3 {
   margin: 4px 0 8px 4px;
   color: var(--muted);

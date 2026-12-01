@@ -24,7 +24,7 @@ export default function HomeCountryMenu({
   id,
   auto = false,
 }) {
-  const { t, td, lang, locale } = useI18n();
+  const { t, lang, locale } = useI18n();
   const [open, setOpen] = useState(false),
     root = useRef(null),
     button = useRef(null),
@@ -40,7 +40,7 @@ export default function HomeCountryMenu({
       ? countryDisplay(country)
       : automatic
         ? t("account.countryAuto")
-        : td("shared.noCountry");
+        : t("shared.noCountry");
   const sortedCountries = useMemo(() => {
     const items = countries.map((c) => ({
       ...c,
@@ -87,7 +87,7 @@ export default function HomeCountryMenu({
         className="filter-input-wrap home-country-button"
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={td("shared.countryAria", { name })}
+        aria-label={t("shared.countryAria", { name })}
         onClick={() => setOpen((value) => !value)}
       >
         {country && <NationalFlag code={countryFlag(country)} name={name} />}
@@ -133,7 +133,7 @@ export default function HomeCountryMenu({
               className="nav-menu-item home-country-none"
               onClick={() => choose(HOME_COUNTRY_NONE)}
             >
-              <span>{td("shared.noCountry")}</span>
+              <span>{t("shared.noCountry")}</span>
             </button>
           </div>
         </div>

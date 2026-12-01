@@ -94,7 +94,7 @@ export default function BackLink({
       </button>
     );
   return (
-    <Link
+    <Link prefetch={false}
       href={href}
       className={className}
       onClick={onClick}

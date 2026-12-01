@@ -192,13 +192,15 @@ export default function PlayersPage() {
     cohort: true,
     limit: 100,
   });
+  const subjectGroup = subject?.role?.group;
   if (overview) {
     Object.assign(cohortParams, radarGroup);
-  } else if (id && profileView !== "compare") {
-    // Read every peer in the actor's complete position group, without sampling.
+  } else if (id) {
+    // Always scope player detail cohorts (including Comparaison) to the actor's
+    // position group: PlayerScoutCompare only ranks peers in cohorts.groups.get(group).
     Object.assign(
       cohortParams,
-      cohortGroupParams(f.manifest, subject?.role?.group),
+      cohortGroupParams(f.manifest, subjectGroup),
     );
   }
   const comparisonKey = `${id || "directory"}:${compactQuery(cohortParams)}`;
@@ -209,8 +211,8 @@ export default function PlayersPage() {
   const needsCohort =
     f.compactMode &&
     (id
-      ? // The rail's Vega index ranks the player on every tab.
-        [
+      ? Boolean(subjectGroup) &&
+        ([
           "similar",
           "compare",
           "advanced",
@@ -219,8 +221,8 @@ export default function PlayersPage() {
           "physical",
           "projection",
         ].includes(profileView) ||
-        (((overview && radarEligible) || profileView === "stats") &&
-          comparisonIntent === comparisonKey)
+          (((overview && radarEligible) || profileView === "stats") &&
+            comparisonIntent === comparisonKey))
       : false);
   // Tabs built on the cohort; elsewhere it only feeds the rail's Vega index.
   const cohortTab = ["similar", "compare", "advanced", "stats"].includes(

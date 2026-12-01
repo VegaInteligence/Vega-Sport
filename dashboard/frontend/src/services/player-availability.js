@@ -6,7 +6,8 @@
 import { useResource, json } from "./resources.js";
 import { absenceLabel } from "./injury-labels.js";
 
-const missing = (error) => (/\bHTTP 404\b/.test(error?.message || "") ? null : Promise.reject(error));
+const missing = (error) =>
+  error?.status === 404 || /\bHTTP 404\b/.test(error?.message || "") ? null : Promise.reject(error);
 const DAY = 86400000;
 const parse = (iso) => Date.parse(`${iso}T00:00:00Z`);
 

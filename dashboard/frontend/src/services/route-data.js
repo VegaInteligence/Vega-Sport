@@ -1,7 +1,19 @@
 import { pages } from "../../../shared/pages.js";
 import { accountsOn } from "./account-switch.js";
 
-const routePath = (pathname) => (pathname || "/").replace(/\/$/, "") || "/";
+/** Strips internal `/loc/<lang>` proxy rewrite prefixes back to the canonical public pathname. */
+export function publicPathname(pathname) {
+  let clean = (pathname || "/").replace(/\/+$/, "") || "/";
+  const locMatch = /^\/loc\/[a-z]{2}(\/.*)?$/.exec(clean);
+  if (locMatch) {
+    clean = locMatch[1] || "/";
+    if (clean === "/home-dynamic" || clean.startsWith("/home/")) return "/";
+    const entityMatch = /^(\/(?:joueurs|clubs|matchs))\/(?:e\/[^/]+|d)$/.exec(clean);
+    if (entityMatch) return entityMatch[1];
+  }
+  return clean;
+}
+const routePath = (pathname) => publicPathname(pathname);
 const pageRoutes = new Set([
   ...pages.map((page) => routePath(page.path)),
   "/joueurs/matchs",

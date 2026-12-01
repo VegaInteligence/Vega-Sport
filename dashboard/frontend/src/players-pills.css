@@ -530,6 +530,10 @@
   height: 32px;
   font-size: 16px;
 }
+:root .power-ranking-page .power-ranking-table tbody tr {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 52px;
+}
 :root .power-ranking-page .power-ranking-table td {
   height: 52px;
 }

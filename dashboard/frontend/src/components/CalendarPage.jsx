@@ -45,17 +45,17 @@ import { useI18n } from "../i18n/I18nProvider.jsx";
 import { formatOrdinal, pluralKey } from "../i18n/engine.js";
 import { localizeCountry } from "../i18n/countries.js";
 
-function useClock() {
+function useClock(active = true) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const update = () => setNow(Date.now());
-    const timer = window.setInterval(update, 30_000);
+    const timer = active ? window.setInterval(update, 30_000) : null;
     document.addEventListener("visibilitychange", update);
     return () => {
-      window.clearInterval(timer);
+      if (timer != null) window.clearInterval(timer);
       document.removeEventListener("visibilitychange", update);
     };
-  }, []);
+  }, [active]);
   return now;
 }
 
@@ -281,11 +281,15 @@ function DayCard({ entries, now, day }) {
   );
   const followed = useMemo(() => new Set(f.preferences?.favoriteLeagueIds || []), [f.preferences?.favoriteLeagueIds]);
   const favourite = (fixture) => involvesFavourite(fixture, favouriteClubs);
-  const groups = groupByCompetition(entries, {
-    followed,
-    favourite,
-    name: (id) => index.get(id)?.name || id,
-  });
+  const groups = useMemo(
+    () =>
+      groupByCompetition(entries, {
+        followed,
+        favourite: (fixture) => involvesFavourite(fixture, favouriteClubs),
+        name: (id) => index.get(id)?.name || id,
+      }),
+    [entries, followed, favouriteClubs, index],
+  );
   const roundOrdinal = (r) =>
     ["en", "es", "nl"].includes(lang) ? r : formatOrdinal(Number(r), lang);
   return (
@@ -337,12 +341,13 @@ const Empty = ({ text, children }) => (
 export default function CalendarPage({ saved = false }) {
   const f = useFootball(),
     { lang, t } = useI18n(),
-    search = useSearchParams(),
-    now = useClock(),
+    search = useSearchParams();
+  const [clockActive, setClockActive] = useState(false);
+  const now = useClock(clockActive),
     today = parisDay(now);
   const todayLabel = t("common.today");
   const matchCount = (n) => t(pluralKey("common.match", n), { count: n });
-  const bounds = seasonBounds(f.manifest, f.season);
+  const bounds = useMemo(() => seasonBounds(f.manifest, f.season), [f.manifest, f.season]);
   const place = calendarPlace({
     day: search.get("day"),
     week: search.get("week"),
@@ -361,8 +366,10 @@ export default function CalendarPage({ saved = false }) {
   const filters = weekFilters({ ...scope, range: week });
   const listKey = JSON.stringify(filters);
   const [attempt, setAttempt] = useState(0);
-  const resource = useResource(`calendar-week:${publication}:${listKey}:${attempt}`, ({ signal } = {}) =>
-    readWeek(filters, { signal }),
+  const resource = useResource(
+    `calendar-week:${publication}:${listKey}:${attempt}`,
+    ({ signal } = {}) => readWeek(filters, { signal }),
+    !saved,
   );
   // The week shown stays while the same week is read again (a new publication, « Actualiser »): no flash.
   const shown = useRef(null);
@@ -374,7 +381,7 @@ export default function CalendarPage({ saved = false }) {
   const read = fresh || kept;
   const unsettled = Boolean(resource.value?.publicationUnsettled);
   const days = useMemo(() => (read ? byDay(read.matches, week) : null), [read, week.start]);
-  const weekDays = Array.from({ length: 7 }, (_, i) => shiftDay(week.start, i));
+  const weekDays = useMemo(() => Array.from({ length: 7 }, (_, i) => shiftDay(week.start, i)), [week.start]);
   // The week's first day with matches when the address names none of it (a former `week=`, another season).
   const day =
     place.day && !place.pick
@@ -383,26 +390,42 @@ export default function CalendarPage({ saved = false }) {
         ? weekDays.find((d) => days.get(d)?.length) ||
           (place.day && weekDays.includes(place.day) ? place.day : week.start)
         : null;
-  // A week longer than its pages: the chosen day, beyond what they covered, read on its own.
-  const dayFilters =
-    read && day && !coveredDay(day, read) ? weekFilters({ ...scope, range: { start: day, end: day } }) : null;
+  // Selected-day fast path: read the selected day in 1 RTT in parallel with the full week so
+  // DayCard paints immediately while 7-day strip counts hydrate asynchronously. Also covers
+  // a week truncated before the selected day.
+  const needsSelectedDay =
+    !saved &&
+    Boolean(day) &&
+    ((!read && Boolean(place.day && !place.pick)) || (Boolean(read) && !coveredDay(day, read)));
+  const dayFilters = needsSelectedDay ? weekFilters({ ...scope, range: { start: day, end: day } }) : null;
   const dayResource = useResource(
     `calendar-day:${publication}:${JSON.stringify(dayFilters)}:${attempt}`,
     ({ signal } = {}) => readWeek(dayFilters, { signal, pages: DAY_PAGES }),
     Boolean(dayFilters),
   );
   const dayRead = dayFilters ? dayResource.value : null;
-  const dayError = dayFilters && dayResource.error && !dayRead ? dayResource.error : null;
-  const dayUnsettled = Boolean(dayRead?.publicationUnsettled);
+  const dayError = dayFilters && dayResource.error && !dayRead && (!read || !coveredDay(day, read)) ? dayResource.error : null;
+  const dayUnsettled = Boolean(dayRead?.publicationUnsettled && (!read || !coveredDay(day, read)));
   // The day itself longer than its pages: what was read is shown, said to be cut (never as the whole day).
   const dayCut = Boolean(dayRead && !dayRead.publicationUnsettled && !dayRead.complete);
-  const entries = dayFilters
-    ? dayRead && !dayRead.publicationUnsettled
-      ? byDay(dayRead.matches, { start: day, end: day }).get(day) || []
-      : null
-    : days && day
-      ? days.get(day) || []
-      : null;
+  const entries = useMemo(() => {
+    if (read && day && coveredDay(day, read) && days) return days.get(day) || [];
+    if (dayFilters && dayRead && !dayRead.publicationUnsettled && day) {
+      return byDay(dayRead.matches, { start: day, end: day }).get(day) || [];
+    }
+    return null;
+  }, [read, day, days, dayFilters, dayRead]);
+  const hasLiveWindow = useMemo(() => {
+    if (!entries?.length) return false;
+    return entries.some((entry) => {
+      const state = fixtureState(entry.fixture, entry.kickoff, now);
+      if (state === "live") return true;
+      return state === "upcoming" && entry.kickoff != null && entry.kickoff - now <= 30 * 60_000;
+    });
+  }, [entries, now]);
+  useEffect(() => {
+    setClockActive(hasLiveWindow);
+  }, [hasLiveWindow]);
   const again = () => {
     setAttempt((n) => n + 1);
     void Promise.resolve(f.refreshManifest?.()).catch(() => {});
@@ -446,22 +469,22 @@ export default function CalendarPage({ saved = false }) {
         </button>
       </p>
     );
-  else if (!read || !day || entries === null) body = <CalendarBodySkeleton />;
+  else if (!day || entries === null) body = <CalendarBodySkeleton />;
   else if (!entries.length && !dayCut) {
-    const later = weekDays.find((d) => d > day && days.get(d)?.length),
-      earlier = [...weekDays].reverse().find((d) => d < day && days.get(d)?.length),
+    const later = days ? weekDays.find((d) => d > day && days.get(d)?.length) : null,
+      earlier = days ? [...weekDays].reverse().find((d) => d < day && days.get(d)?.length) : null,
       target = later || earlier,
       // A week cut before its end is never declared empty: its days not read stay in the strip.
-      weekEmpty = !target && read.complete;
+      weekEmpty = Boolean(read) && !target && read.complete;
     body = (
       <Empty text={weekEmpty ? t("calendar.noMatchesWeek") : t("calendar.noMatchesDay", { day: dayInSentence(day, lang) })}>
         {target ? (
-          <Link className="calendar-pill is-filled" href={dayHref(target)} scroll={false}>
+          <Link prefetch={false} className="calendar-pill is-filled" href={dayHref(target)} scroll={false}>
             {dayTitle(target, today, lang, todayLabel)}
             <Icon name="right" />
           </Link>
         ) : weekEmpty ? (
-          <Link
+          <Link prefetch={false}
             className="calendar-pill is-filled"
             href={href({
               week: shiftDay(week.start, bounds && week.start >= bounds.end ? -7 : 7),
@@ -519,7 +542,7 @@ export default function CalendarPage({ saved = false }) {
       </header>
       <div className="calendar-nav">
         <div className="calendar-strip" role="group" aria-label={t("calendar.weekOfAria", { week: weekTitle(week, lang) })}>
-          <Link
+          <Link prefetch={false}
             className="calendar-arrow"
             aria-label={t("calendar.prevWeek")}
             href={href({ week: shiftDay(week.start, -7) })}
@@ -533,7 +556,7 @@ export default function CalendarPage({ saved = false }) {
                 known = Boolean(days) && coveredDay(d, read),
                 count = !known ? "" : n ? matchCount(n) : "—";
               return (
-                <Link
+                <Link prefetch={false}
                   key={d}
                   className={`calendar-day${d === today ? " is-today" : ""}${known && !n ? " is-empty" : ""}`}
                   aria-current={!saved && d === day ? "date" : undefined}
@@ -551,7 +574,7 @@ export default function CalendarPage({ saved = false }) {
               );
             })}
           </div>
-          <Link
+          <Link prefetch={false}
             className="calendar-arrow"
             aria-label={t("calendar.nextWeek")}
             href={href({ week: shiftDay(week.start, 7) })}
@@ -563,11 +586,11 @@ export default function CalendarPage({ saved = false }) {
         <div className="calendar-side">
           <span className="calendar-week">{weekTitle(week, lang)}</span>
           {currentWeek === false && (
-            <Link className="calendar-pill" href={href({})} scroll={false}>
+            <Link prefetch={false} className="calendar-pill" href={href({})} scroll={false}>
               {todayLabel}
             </Link>
           )}
-          <Link
+          <Link prefetch={false}
             className={`calendar-pill calendar-saved${saved ? " is-filled" : ""}`}
             aria-current={saved ? "page" : undefined}
             href={saved ? dayHref(day || week.start) : href({ tab: "saved", day: day || "" })}

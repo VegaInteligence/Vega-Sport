@@ -119,7 +119,7 @@ function TeamForm({ club, match, side }) {
               form.side === "home" ? form.match.away : form.match.home;
             return (
               <li key={form.match.id}>
-                <Link
+                <Link prefetch={false}
                   href={f.href("/matchs/", {
                     tab: "results",
                     id: form.match.id,
@@ -276,7 +276,7 @@ function Content({ match, value }) {
                   <ol>
                     {players[i].map((player) => (
                       <li key={player.id}>
-                        <Link
+                        <Link prefetch={false}
                           href={f.href("/joueurs/", {
                             id: player.id,
                             season: value.season,

@@ -6,7 +6,7 @@ import { useResource, json } from "./resources.js";
 import { timeline } from "../../../shared/inplay.js";
 
 const none = (error) =>
-  /\bHTTP 404\b/.test(error?.message || "") ? null : Promise.reject(error);
+  error?.status === 404 || /\bHTTP 404\b/.test(error?.message || "") ? null : Promise.reject(error);
 
 /** A league's projection, or null without one (a season over, a cup, a league too small). */
 export function useSeasonProjection(competitionId, season) {

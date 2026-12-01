@@ -250,7 +250,7 @@ function ResultStandings({
               >
                 <td>{index + 1}</td>
                 <th scope="row">
-                  <Link
+                  <Link prefetch={false}
                     className="standings-team"
                     href={clubHref(f, competition, season, false, row, row)}
                   >
@@ -415,7 +415,7 @@ function SportscoreTable({
                 >
                   <td>{display(row.position)}</td>
                   <th scope="row">
-                    <Link
+                    <Link prefetch={false}
                       className="standings-team"
                       href={clubHref(f, competition, season, cup, row, club)}
                     >

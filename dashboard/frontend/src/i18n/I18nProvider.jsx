@@ -17,8 +17,14 @@ import {
   translate,
 } from "./engine.js";
 import frMessages from "./messages/fr.js";
-import detailsFr from "./details-fr.js";
-import { loadDetails, seedDetails, translateDetail } from "./details-client.js";
+import {
+  getCachedDetails,
+  hasDetailsConsumer,
+  loadDetails,
+  seedDetails,
+  subscribeDetails,
+  translateDetailFrom,
+} from "./details-registry.js";
 import { applyLanguage, readStoredLanguage } from "../services/local-preferences.js";
 import { preferencesChanged } from "../services/user-preferences.js";
 
@@ -27,10 +33,10 @@ const fallbackContext = {
   locale: localeOf(DEFAULT_LANGUAGE),
   meta: LANGUAGE_META[DEFAULT_LANGUAGE],
   messages: frMessages,
-  details: detailsFr,
+  details: null,
   loading: false,
   t: (key, vars) => translate(frMessages, key, vars),
-  td: (key, vars) => translateDetail(detailsFr, key, vars),
+  td: (key, vars) => translateDetailFrom(getCachedDetails(DEFAULT_LANGUAGE), key, vars),
   setLanguage: async () => {},
   formatNumber: (value, options) => formatLocaleNumber(value, DEFAULT_LANGUAGE, options),
   formatPercent: (value, digits) => formatLocalePercent(value, DEFAULT_LANGUAGE, digits),
@@ -44,7 +50,7 @@ export function I18nProvider({
   initialLang = DEFAULT_LANGUAGE,
   initialSource = "default",
   initialMessages = frMessages,
-  initialDetails = detailsFr,
+  initialDetails = null,
   children,
 }) {
   const safeInitial = normalizeLanguage(initialLang) || DEFAULT_LANGUAGE;
@@ -52,10 +58,14 @@ export function I18nProvider({
   const mountedRef = useRef(true);
   const [state, setState] = useState(() => {
     const msgs = initialMessages || frMessages;
-    const dets = initialDetails || detailsFr;
     setActiveLocale(safeInitial, msgs);
-    seedDetails(safeInitial, dets);
-    return { lang: safeInitial, messages: msgs, details: dets, loading: false };
+    if (initialDetails) seedDetails(safeInitial, initialDetails);
+    return {
+      lang: safeInitial,
+      messages: msgs,
+      details: initialDetails || getCachedDetails(safeInitial),
+      loading: false,
+    };
   });
 
   useEffect(() => {
@@ -65,20 +75,39 @@ export function I18nProvider({
     };
   }, []);
 
+  // Re-sync when a detail route chunk registers detailsFr or seeds/loads non-FR details.
+  useEffect(() => {
+    const syncDetails = () => {
+      const next = getCachedDetails(state.lang);
+      if (next && next !== state.details) {
+        setState((prev) =>
+          prev.lang === state.lang && prev.details !== next
+            ? { ...prev, details: next }
+            : prev,
+        );
+      } else if (state.lang !== DEFAULT_LANGUAGE && hasDetailsConsumer() && !next) {
+        void loadDetails(state.lang);
+      }
+    };
+    syncDetails();
+    return subscribeDetails(syncDetails);
+  }, [state.lang, state.details]);
+
   const switchTo = useCallback(async (nextLang, { persist = true, notifySync = true } = {}) => {
     const normalized = normalizeLanguage(nextLang);
     if (!normalized) return;
     const seq = ++switchSeqRef.current;
     setState((prev) => (prev.lang === normalized ? prev : { ...prev, loading: true }));
+    const needDetails = hasDetailsConsumer();
     const [messages, details] = await Promise.all([
       loadMessages(normalized),
-      loadDetails(normalized),
+      needDetails ? loadDetails(normalized) : Promise.resolve(getCachedDetails(normalized)),
     ]);
     if (!mountedRef.current || seq !== switchSeqRef.current) return;
     setActiveLocale(normalized, messages);
     if (persist) applyLanguage(normalized, { emit: false });
     else if (typeof document !== "undefined") document.documentElement.lang = normalized;
-    setState({ lang: normalized, messages, details, loading: false });
+    setState({ lang: normalized, messages, details: details || getCachedDetails(normalized), loading: false });
     if (notifySync) preferencesChanged();
   }, []);
 
@@ -140,15 +169,16 @@ export function I18nProvider({
   const value = useMemo(() => {
     const lang = state.lang;
     const locale = localeOf(lang);
+    const activeDetails = state.details || getCachedDetails(lang);
     return {
       lang,
       locale,
       meta: LANGUAGE_META[lang],
       messages: state.messages,
-      details: state.details,
+      details: activeDetails,
       loading: state.loading,
       t: (key, vars) => translate(state.messages, key, vars),
-      td: (key, vars) => translateDetail(state.details, key, vars),
+      td: (key, vars) => translateDetailFrom(state.details || getCachedDetails(lang), key, vars),
       setLanguage,
       formatNumber: (v, options) => formatLocaleNumber(v, lang, options),
       formatPercent: (v, digits) => formatLocalePercent(v, lang, digits),

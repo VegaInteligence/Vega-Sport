@@ -164,7 +164,7 @@ export function ClubRoster({ clubId, appearances, href, season }) {
               </h3>
               <div className="club-roster">
                 {groups[key].map(({ row, role }) => (
-                  <Link
+                  <Link prefetch={false}
                     className="roster-player"
                     key={row.playerId}
                     href={href("/joueurs/", { id: row.playerId })}

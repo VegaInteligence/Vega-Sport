@@ -384,7 +384,7 @@ export function AlsoShone({ performances, matches, period }) {
           label={more.toggle.open ? t("common.seeLess") : t("home.seeAllNPlayers", { count: performances.length })}
         />
       )}
-      <Link className="inline-link home-trend-more" href={f.href("/joueurs/")}>
+      <Link prefetch={false} className="inline-link home-trend-more" href={f.href("/joueurs/")}>
         {t("nav.allPlayers")} <Icon name="arrow" />
       </Link>
     </article>
@@ -472,7 +472,7 @@ export function Finishing({ leaders, scopeIds, favourites = null }) {
           );
         })}
       </ol>
-      <Link
+      <Link prefetch={false}
         className="inline-link home-trend-more"
         href={playerLeaderboardHref(f, mode, scopeIds)}
       >
@@ -516,7 +516,7 @@ export function SeasonScorers({ leaders, scopeIds, favourites = null }) {
             data-player-id={p.playerId}
             data-followed={favourites?.has(p.playerId) || undefined}
           >
-            <Link href={f.href("/joueurs/", { id: p.playerId })}>
+            <Link prefetch={false} href={f.href("/joueurs/", { id: p.playerId })}>
               <span className="home-scorer-rank">{i + 1}</span>
               <Media
                 name={p.name}
@@ -536,7 +536,7 @@ export function SeasonScorers({ leaders, scopeIds, favourites = null }) {
           </li>
         ))}
       </ol>
-      <Link
+      <Link prefetch={false}
         className="inline-link home-trend-more"
         href={playerLeaderboardHref(f, mode, scopeIds)}
       >

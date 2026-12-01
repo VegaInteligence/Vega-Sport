@@ -68,8 +68,8 @@ export default function ClubSkeleton({
   after,
   live = false,
 }) {
-  const { td } = useI18n();
-  const text = label ?? td("skeleton.club");
+  const { t } = useI18n();
+  const text = label ?? t("skeleton.club");
   return (
     <div
       className="club-skeleton team-skeleton"

@@ -8,8 +8,8 @@ const line = (width, height, className = "") => (
 
 /** The day's part of the calendar while its week is read: the day's title, then one 22 px card of rows. */
 export function CalendarBodySkeleton({ label }) {
-  const { td } = useI18n();
-  const text = label ?? td("skeleton.matches");
+  const { t } = useI18n();
+  const text = label ?? t("skeleton.matches");
   return (
     <div className="calendar-skeleton calendar-skeleton-body" role="status" aria-busy="true" data-page-loading="">
       <span className="sr-only">{text}</span>
@@ -43,8 +43,8 @@ export function CalendarBodySkeleton({ label }) {
  * strip of the week's seven days between its arrows, then the day's card.
  */
 export default function CalendarSkeleton({ label }) {
-  const { td } = useI18n();
-  const text = label ?? td("skeleton.calendar");
+  const { t } = useI18n();
+  const text = label ?? t("skeleton.calendar");
   return (
     <div className="calendar-skeleton" role="status" aria-busy="true" data-page-loading="">
       <span className="sr-only">{text}</span>

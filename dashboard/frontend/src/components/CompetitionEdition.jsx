@@ -82,6 +82,15 @@ export default function CompetitionEdition({
   const supported = !day;
   const archived =
     !day && isHistorySeason(competition?.id, seasonLabel(season));
+  // Any past collected season (e.g. 2025/2026 when defaultSeason is 2026/2027) has no active
+  // season forecast, no upcoming fixtures, and no live round race.
+  const pastSeason =
+    archived ||
+    Boolean(
+      f.manifest?.defaultSeason &&
+        /^\d{4}\/\d{4}$/.test(seasonLabel(season)) &&
+        seasonLabel(season) < f.manifest.defaultSeason,
+    );
   const history = useLeagueHistory(
     archived ? competition?.id : null,
     seasonLabel(season),
@@ -162,13 +171,14 @@ export default function CompetitionEdition({
   const needsFullCalendar =
     !previewEnabled || view !== "standings" || fallbackScope === fixtureScope;
   const preview = useResource(
-    `competition-preview:${fixtureScope}:${compactGeneration(f.manifest)}:${parisDay(Date.now())}`,
+    `competition-preview:${fixtureScope}:${compactGeneration(f.manifest)}:${parisDay(Date.now())}:${pastSeason ? "past" : "cur"}`,
     ({ signal }) =>
       competitionFixturePreview(
         {
           league: competition.id,
           season,
           generation: compactGeneration(f.manifest),
+          archived: pastSeason,
         },
         { signal },
       ).catch((error) => {
@@ -220,7 +230,7 @@ export default function CompetitionEdition({
     !embedded && supported && view === "standings" && !archived;
   // The league replayed to its end, where the base projects it (a domestic league in progress).
   const projectionState = useSeasonProjectionState(
-    supported && !archived ? competition?.id : null,
+    supported && !pastSeason ? competition?.id : null,
     seasonLabel(season),
   );
   const projection = projectionState.value;
@@ -231,9 +241,9 @@ export default function CompetitionEdition({
   useEffect(() => {
     if (noProjection) setViewState(worldCup ? "bracket" : "standings");
   }, [noProjection]);
-  // A league with a closed round has the whole Player of the Season race (VI-44); a cup has no rounds.
+  // A league with a closed round has the whole Player of the Season race (VI-44); a cup or archived season has no rounds.
   const leagueRounds = useLeagueRounds(
-    supported && !hasKnockout && !archived ? competition?.id : null,
+    supported && !hasKnockout && !pastSeason ? competition?.id : null,
     seasonLabel(season),
   );
   const hasRace = Boolean(leagueRounds.value?.latest);

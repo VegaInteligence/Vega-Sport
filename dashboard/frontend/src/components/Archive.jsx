@@ -328,7 +328,7 @@ function SeasonArchive({
             ) : (
               <Card title={t("archives.matchNotFound")}>
                 <Empty>{t("archives.noArchivedGoals")}</Empty>
-                <Link className="inline-link" href={hrefWith({ m: null })}>
+                <Link prefetch={false} className="inline-link" href={hrefWith({ m: null })}>
                   ← {t("archives.backToArchives")}
                 </Link>
               </Card>

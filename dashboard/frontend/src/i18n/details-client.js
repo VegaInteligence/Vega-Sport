@@ -5,37 +5,20 @@ import { formatOrdinal, pluralKey } from "./engine.js";
 import { localizeCountry } from "./countries.js";
 import { localizeMetricLabel, localizePositionBucket } from "./domain.js";
 import detailsFr from "./details-fr.js";
+import {
+  loadDetails as loadRegisteredDetails,
+  registerFallbackDetails,
+  seedDetails as seedRegisteredDetails,
+} from "./details-registry.js";
 
-const cache = new Map([["fr", detailsFr]]);
-const inflight = new Map();
+registerFallbackDetails(detailsFr);
 
 export function seedDetails(lang, data) {
-  const code = normalizeLanguage(lang) || DEFAULT_LANGUAGE;
-  if (code === DEFAULT_LANGUAGE) return;
-  if (data && typeof data === "object") cache.set(code, data);
+  return seedRegisteredDetails(lang, data);
 }
 
 export async function loadDetails(lang) {
-  const code = normalizeLanguage(lang) || DEFAULT_LANGUAGE;
-  if (code === DEFAULT_LANGUAGE) return detailsFr;
-  if (cache.has(code)) return cache.get(code);
-  if (typeof fetch !== "function" || typeof window === "undefined") return detailsFr;
-  if (inflight.has(code)) return inflight.get(code);
-  const promise = fetch(`/i18n/details/${code}.json`, { credentials: "same-origin" })
-    .then((res) => (res.ok ? res.json() : null))
-    .then((data) => {
-      if (data && typeof data === "object") {
-        cache.set(code, data);
-        return data;
-      }
-      return detailsFr;
-    })
-    .catch(() => detailsFr)
-    .finally(() => {
-      inflight.delete(code);
-    });
-  inflight.set(code, promise);
-  return promise;
+  return loadRegisteredDetails(lang);
 }
 
 export function translateDetail(details, key, vars) {
@@ -49,9 +32,27 @@ export function translateDetail(details, key, vars) {
 export const normalizeSpaces = (value) =>
   String(value ?? "").replace(/[\u00a0\u2009\u202f]/g, " ");
 
+const numberFormatCache = new Map();
+function getNumberFormatter(locale, minDigits, maxDigits = minDigits) {
+  const key = `${locale}:${minDigits}:${maxDigits}`;
+  let fmt = numberFormatCache.get(key);
+  if (!fmt) {
+    fmt = new Intl.NumberFormat(locale, {
+      minimumFractionDigits: minDigits,
+      maximumFractionDigits: maxDigits,
+    });
+    numberFormatCache.set(key, fmt);
+  }
+  return fmt;
+}
+
+export function formatNumberCached(value, locale = "fr-FR", minDigits = 0, maxDigits = minDigits) {
+  return normalizeSpaces(getNumberFormatter(locale, minDigits, maxDigits).format(Number(value)));
+}
+
 const dateFormatCache = new Map();
 function getDateFormatter(locale, options) {
-  const key = `${locale}:${JSON.stringify(options)}`;
+  const key = `${locale}|${options?.year ?? ""}|${options?.month ?? ""}|${options?.day ?? ""}|${options?.weekday ?? ""}|${options?.hour ?? ""}|${options?.minute ?? ""}|${options?.timeZone ?? ""}`;
   let fmt = dateFormatCache.get(key);
   if (!fmt) {
     fmt = new Intl.DateTimeFormat(locale, options);
@@ -723,12 +724,7 @@ export function localizePartOf(matches, total, td) {
 export function formatClubMetric(metric, value, locale = "fr-FR", { total = false } = {}) {
   if (!metric || value == null || Number.isNaN(value)) return "—";
   const digits = total ? 0 : metric.digits;
-  const text = normalizeSpaces(
-    Number(value).toLocaleString(locale, {
-      minimumFractionDigits: digits,
-      maximumFractionDigits: digits,
-    }),
-  );
+  const text = formatNumberCached(value, locale, digits, digits);
   const sign = metric.signed && value > 0 ? "+" : "";
   if (!metric.unit) return `${sign}${text}`;
   const sep = locale.startsWith("fr") || metric.unit !== "%" ? " " : "";
@@ -737,13 +733,7 @@ export function formatClubMetric(metric, value, locale = "fr-FR", { total = fals
 
 export function formatEuros(value, locale = "fr-FR", td) {
   if (value == null || Number.isNaN(value)) return "—";
-  const fmt = (n, digits) =>
-    normalizeSpaces(
-      Number(n).toLocaleString(locale, {
-        minimumFractionDigits: digits,
-        maximumFractionDigits: digits,
-      }),
-    );
+  const fmt = (n, digits) => formatNumberCached(n, locale, digits, digits);
   if (value >= 1e9) {
     const num = fmt(value / 1e9, 2);
     return td ? td("club.eurBillion", { value: num }) : `${num} Md€`;
@@ -1098,12 +1088,7 @@ export function localizeRunStage(stage, td, lang = DEFAULT_LANGUAGE) {
 export function formatLocalizedNumber(value, decimals = 0, locale = "fr-FR", { signed = false, unit = "" } = {}) {
   if (value == null || Number.isNaN(Number(value))) return "—";
   const num = Number(value);
-  const text = normalizeSpaces(
-    num.toLocaleString(locale, {
-      minimumFractionDigits: decimals,
-      maximumFractionDigits: decimals,
-    }),
-  );
+  const text = formatNumberCached(num, locale, decimals, decimals);
   const sign = signed && num > 0 ? "+" : "";
   if (!unit) return `${sign}${text}`;
   const cleanUnit = unit.trim();

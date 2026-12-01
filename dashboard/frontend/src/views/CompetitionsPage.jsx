@@ -228,65 +228,77 @@ export default function CompetitionsPage() {
   const cupIndex = workerCupIndex.value?.competitions?.length
     ? workerCupIndex
     : legacyCupIndex;
-  const nativeCatalog = (f.allCatalog || f.catalog).map((c) => ({
-    ...c,
-    country: referenceCountries.get(c.id) || c.country,
-    seasons: mergeCompetitionSeasons(
-      c.seasons || [],
-      f.manifest.seasons.flatMap((s) =>
-        s.chunks
-          .filter((chunk) => chunk.leagueId === c.id)
-          .flatMap(
-            (chunk) =>
-              chunk.competitions?.find((item) => item.id === c.id)?.seasons ||
-              chunk.meta?.catalogSeasons ||
-              chunk.meta?.seasons ||
-              [],
+  const catalogSource = f.allCatalog || f.catalog;
+  const nativeCatalog = useMemo(
+    () =>
+      catalogSource.map((c) => ({
+        ...c,
+        country: referenceCountries.get(c.id) || c.country,
+        seasons: mergeCompetitionSeasons(
+          c.seasons || [],
+          f.manifest.seasons.flatMap((s) =>
+            s.chunks
+              .filter((chunk) => chunk.leagueId === c.id)
+              .flatMap(
+                (chunk) =>
+                  chunk.competitions?.find((item) => item.id === c.id)?.seasons ||
+                  chunk.meta?.catalogSeasons ||
+                  chunk.meta?.seasons ||
+                  [],
+              ),
           ),
+        ),
+      })),
+    [catalogSource, referenceCountries, f.manifest.seasons],
+  );
+  const expandedCatalog = useMemo(
+    () =>
+      mergeCupCatalog(
+        nativeCatalog,
+        cupIndex.value,
+        workerCupIndex.value?.native,
       ),
-    ),
-  }));
-  const expandedCatalog = mergeCupCatalog(
-    nativeCatalog,
-    cupIndex.value,
-    workerCupIndex.value?.native,
+    [nativeCatalog, cupIndex.value, workerCupIndex.value?.native],
   );
   // § 78: the competitions chosen in the home's bar are this page's row and where it opens, as on the home (the Top 7
   // focus keeps only its own). Nothing chosen, or exactly the Top 7 Europe + UEFA, and the page is as before.
-  const chosenLeagues = [];
-  for (const wanted of f.preferences?.favoriteLeagueIds || []) {
-    const competition = findCompetition(expandedCatalog, wanted);
-    if (
-      competition &&
-      !chosenLeagues.includes(competition) &&
-      (f.focus !== "europe" || inEuropeFocus(competition))
-    )
-      chosenLeagues.push(competition);
-  }
-  const featuredIds = [...FEATURED_LEAGUE_IDS, ...FEATURED_EUROPE_IDS];
-  const followsHome =
-    chosenLeagues.length > 0 &&
-    !(
-      chosenLeagues.length === featuredIds.length &&
-      chosenLeagues.every((c) => featuredIds.includes(c.id))
-    );
-  const catalog = followsHome
-    ? chosenLeagues
-    : f.focus === "europe"
-      ? expandedCatalog.filter(inEuropeFocus)
-      : expandedCatalog;
-  const spotlight = followsHome
-    ? [
-        ...orderedCompetitions(
-          chosenLeagues.filter((c) => !FEATURED_EUROPE_IDS.includes(c.id)),
-        ),
-        ...orderedFeatured(chosenLeagues, FEATURED_EUROPE_IDS),
-      ]
-    : [
-        ...orderedCompetitions(orderedFeatured(catalog, FEATURED_LEAGUE_IDS)),
-        // The three UEFA cups after the seven leagues, in their own order.
-        ...orderedFeatured(catalog, FEATURED_EUROPE_IDS),
-      ];
+  const { followsHome, catalog, spotlight } = useMemo(() => {
+    const chosenLeagues = [];
+    for (const wanted of f.preferences?.favoriteLeagueIds || []) {
+      const competition = findCompetition(expandedCatalog, wanted);
+      if (
+        competition &&
+        !chosenLeagues.includes(competition) &&
+        (f.focus !== "europe" || inEuropeFocus(competition))
+      )
+        chosenLeagues.push(competition);
+    }
+    const featuredIds = [...FEATURED_LEAGUE_IDS, ...FEATURED_EUROPE_IDS];
+    const nextFollowsHome =
+      chosenLeagues.length > 0 &&
+      !(
+        chosenLeagues.length === featuredIds.length &&
+        chosenLeagues.every((c) => featuredIds.includes(c.id))
+      );
+    const nextCatalog = nextFollowsHome
+      ? chosenLeagues
+      : f.focus === "europe"
+        ? expandedCatalog.filter(inEuropeFocus)
+        : expandedCatalog;
+    const nextSpotlight = nextFollowsHome
+      ? [
+          ...orderedCompetitions(
+            chosenLeagues.filter((c) => !FEATURED_EUROPE_IDS.includes(c.id)),
+          ),
+          ...orderedFeatured(chosenLeagues, FEATURED_EUROPE_IDS),
+        ]
+      : [
+          ...orderedCompetitions(orderedFeatured(nextCatalog, FEATURED_LEAGUE_IDS)),
+          // The three UEFA cups after the seven leagues, in their own order.
+          ...orderedFeatured(nextCatalog, FEATURED_EUROPE_IDS),
+        ];
+    return { followsHome: nextFollowsHome, catalog: nextCatalog, spotlight: nextSpotlight };
+  }, [expandedCatalog, f.preferences?.favoriteLeagueIds, f.focus]);
   // Effects 4 and 11: the saved competition, else the first favourite club's league, else the visitor's country's
   // (homeCountry, not « Aucun pays »), else the detected country / browser language, as before.
   const chosenId =
@@ -424,7 +436,7 @@ export default function CompetitionsPage() {
         current={selected}
         onPick={chooseCompetition}
       />
-      <Link
+      <Link prefetch={false}
         className="home-settings-segment edition-bar-link"
         href={f.href("/archives/")}
       >

@@ -261,11 +261,11 @@ test("I18N-8: directory metadata and calendar-week date formatters localize acro
   }
 
   for (const rel of [
-    "dashboard/frontend/app/competitions/page.jsx",
-    "dashboard/frontend/app/classement-joueurs/page.jsx",
-    "dashboard/frontend/app/power-ranking/page.jsx",
-    "dashboard/frontend/app/nations/page.jsx",
-    "dashboard/frontend/app/archives/page.jsx",
+    "dashboard/frontend/app/(locale)/loc/[lang]/competitions/page.jsx",
+    "dashboard/frontend/app/(locale)/loc/[lang]/classement-joueurs/page.jsx",
+    "dashboard/frontend/app/(locale)/loc/[lang]/power-ranking/page.jsx",
+    "dashboard/frontend/app/(locale)/loc/[lang]/nations/page.jsx",
+    "dashboard/frontend/app/(locale)/loc/[lang]/archives/page.jsx",
   ]) {
     const src = readFileSync(path.join(ROOT, rel), "utf8");
     assert.match(src, /export async function generateMetadata/, `${rel} must export localized generateMetadata`);

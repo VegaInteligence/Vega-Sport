@@ -99,7 +99,7 @@ export default function MatchesPage() {
               ["results", t("calendar.results")],
               ...(hasSaved ? [] : [["saved", t("calendar.myMatches")]]),
             ].map(([tab, label]) => (
-              <Link
+              <Link prefetch={false}
                 key={tab}
                 href={f.href("/matchs/", {
                   tab,

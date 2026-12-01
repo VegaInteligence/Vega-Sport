@@ -131,17 +131,29 @@ const pageSeasonStore = createBrowserStateStore({
     ));
   },
 });
-const seasonPage = (path) => path.replace(/\/$/, "") || "/";
+import { publicPathname } from "../services/route-data.js";
+const seasonPage = (path) => publicPathname(path);
 const metricBasis = (value) =>
   value === "per90" || value === "total" ? value : "perMatch";
+const FILTER_QUERY_KEYS = ["q", "league", "minutes", "basis", "ranking", "leagues"];
+const ADVANCED_QUERY_KEYS = ["pos", "role", "venue", "result", "gmin", "from", "to", "stats"];
 const Context = FootballContext;
 export const useFootball = () => useContext(Context);
-export function FootballProvider({ children, loadData = true, initialState }) {
+export function FootballProvider({
+  children,
+  loadData = true,
+  initialState,
+  passthroughWhileBootstrapping = false,
+}) {
   const initial = useSearchParams();
-  const pathname = usePathname() || "";
+  const pathname = publicPathname(usePathname());
   const currentPage = seasonPage(pathname);
   const playerDirectory = currentPage === "/joueurs" && !initial.get("id");
   const [matchFilter, setMatchFilter] = useState("all");
+  const [allowOuterManifest, setAllowOuterManifest] = useState(!passthroughWhileBootstrapping);
+  useEffect(() => {
+    if (!allowOuterManifest) setAllowOuterManifest(true);
+  }, [allowOuterManifest]);
   const [preferences, setPreferences, preferencesLoaded] = useBrowserState(
     preferenceStore, initialState?.preferences || EMPTY_PREFERENCES,
   );
@@ -165,28 +177,39 @@ export function FootballProvider({ children, loadData = true, initialState }) {
       : defaultPlayerScope
         ? "europe"
         : preferences.focus;
-  function savePreferences(values) {
-    setPreferences((previous) => ({ ...previous, ...values }));
-  }
+  const savePreferences = useCallback(
+    (values) => {
+      setPreferences((previous) => ({ ...previous, ...values }));
+    },
+    [setPreferences],
+  );
   const season = initial.get("season") || "";
   // Playing time and advanced filters belong to the players page: they stay
   // in the URL across pages but only narrow the data there.
   const playerScope = pathname.startsWith("/joueurs"),
     // The home page has no list filter: the navbar search navigates instead.
     homeScope = pathname === "/" || pathname === "";
-  const urlFilters = useMemo(
-    () => ({
-      query: initial.get("q") || "",
-      league: initial.get("league") || "all",
-      minutes: Number(initial.get("minutes") ?? 1),
-      basis: metricBasis(initial.get("basis")),
-      ranking: playerRankingKey(initial.get("ranking")),
-      leagues: playerLeagueIds(initial.get("leagues")),
+  // Isolate filter-relevant URL keys so local view/tab params (playerView, clubView, view, tab,
+  // forme, day, performanceCompetition, performanceSeason, etc.) never rebuild urlFilters.
+  const filterSearchKey = useMemo(() => {
+    const keys = playerScope
+      ? [...FILTER_QUERY_KEYS, ...ADVANCED_QUERY_KEYS]
+      : FILTER_QUERY_KEYS;
+    return keys.map((key) => `${key}=${initial.get(key) ?? ""}`).join("&");
+  }, [initial, playerScope]);
+  const urlFilters = useMemo(() => {
+    const scopedParams = new URLSearchParams(filterSearchKey);
+    return {
+      query: scopedParams.get("q") || "",
+      league: scopedParams.get("league") || "all",
+      minutes: Number(scopedParams.get("minutes") || 1),
+      basis: metricBasis(scopedParams.get("basis")),
+      ranking: playerRankingKey(scopedParams.get("ranking")),
+      leagues: playerLeagueIds(scopedParams.get("leagues")),
       match: matchFilter,
-      advanced: parseAdvanced(initial),
-    }),
-    [initial, matchFilter],
-  );
+      advanced: playerScope ? parseAdvanced(scopedParams) : EMPTY_ADVANCED,
+    };
+  }, [filterSearchKey, matchFilter, playerScope]);
   const filters = useMemo(() => {
     const scoped = playerScope
       ? urlFilters
@@ -232,8 +255,10 @@ export function FootballProvider({ children, loadData = true, initialState }) {
     [player, setPlayer] = useState(null),
     [comparing, setComparing] = useState(false),
     [notice, setNotice] = useState("");
-  const currentManifest = useResource("manifest", ({ signal } = {}) =>
-    json("/api/dashboard/manifest", { signal }),
+  const currentManifest = useResource(
+    "manifest",
+    ({ signal } = {}) => json("/api/dashboard/manifest", { signal }),
+    allowOuterManifest,
   );
   const requestedVersion = initial.get("v");
   const pinnedManifest = useResource(
@@ -243,7 +268,7 @@ export function FootballProvider({ children, loadData = true, initialState }) {
         `/api/dashboard/manifest?v=${encodeURIComponent(requestedVersion)}`,
         { signal },
       ),
-    Boolean(requestedVersion),
+    Boolean(requestedVersion) && allowOuterManifest,
   );
   const receivedManifest = requestedVersion ? pinnedManifest : currentManifest;
   // The pages read each league's entry with its competition (manifest-shape.js).
@@ -254,6 +279,7 @@ export function FootballProvider({ children, loadData = true, initialState }) {
         : receivedManifest,
     [receivedManifest],
   );
+  const isAwsRelational = manifest.value?.storage === "aws-relational";
   const readConnection = ({ signal } = {}) =>
     json("/api/status", { signal })
       .then((value) => value.configured === true)
@@ -261,9 +287,13 @@ export function FootballProvider({ children, loadData = true, initialState }) {
         if (error.name === "AbortError") throw error;
         return false;
       });
-  // Start connectivity beside the manifest. Creating a client for a new route
-  // must not add another status round trip before its own requests can start.
-  const connection = useResource("status:api", readConnection);
+  // When manifest.storage === "aws-relational", connectivity is already proven by the manifest
+  // itself: skip the /api/status waterfall gate and keep FootballDataClient stable.
+  const connection = useResource(
+    "status:api",
+    readConnection,
+    Boolean(manifest.value) && !isAwsRelational,
+  );
   const catalogueManifest = manifest.value;
   // Background refresh never unpins an explicitly requested representation.
   const refreshCurrentManifest = currentManifest.revalidate;
@@ -774,15 +804,13 @@ export function FootballProvider({ children, loadData = true, initialState }) {
     };
   }, [progressive, data, fullKey]);
   const clientManifest = displayedManifest;
-  const relationalConnection = data?.meta?.storage === "aws-relational";
-  const connectionValue = relationalConnection ? connection.value : undefined;
+  const relationalConnection =
+    isAwsRelational || data?.meta?.storage === "aws-relational";
+  const connectionValue = relationalConnection ? true : connection.value;
   const client = useMemo(
     () => {
       if (!data) return null;
       const next = new FootballDataClient({ data, manifest: clientManifest });
-      // Relational routes already own one shared connectivity resource. A
-      // newly mounted client needs its state, not a new status:<sequence> job
-      // whose loader only reads that same fresh value again.
       if (typeof connectionValue === "boolean") {
         next.configured = connectionValue;
         next.statusKnown = true;
@@ -796,15 +824,15 @@ export function FootballProvider({ children, loadData = true, initialState }) {
     async () => {
       client.configured = await primeResource("status:api", readConnection);
       client.statusKnown = true;
-      // The relational manifest already has the catalogue. Fetching all
-      // provider leagues again only delays competitions and match views.
       if (loadData && data.meta?.storage !== "aws-relational")
         await client.init();
       return client.configured;
     },
     Boolean(client) && !relationalConnection,
   );
-  const status = relationalConnection ? connection : clientStatus;
+  const status = relationalConnection
+    ? { value: true, loading: false }
+    : clientStatus;
   const seasonCompetitions = useMemo(() => {
     const season = catalogueManifest?.seasons.find(
       (item) => item.id === chosen,
@@ -954,7 +982,7 @@ export function FootballProvider({ children, loadData = true, initialState }) {
     return get;
   }, [performanceData]);
   useEffect(() => {
-    if (!loadData || !data || deferSeason) return;
+    if (!loadData || !data || deferSeason || (!player && !selectedPerformances.length)) return;
     // The performance card's peers: the read's finished appearances (VI-23 stage 7, §16.1).
     const cancelProfiles = warmProfiles(finishedReadAppearances(data)),
       idle =
@@ -976,7 +1004,7 @@ export function FootballProvider({ children, loadData = true, initialState }) {
       cancelProfiles();
       cancelIdle(handle);
     };
-  }, [data, loadData, appearanceIndex]);
+  }, [data, loadData, deferSeason, appearanceIndex, player, selectedPerformances.length]);
   function changeSeason(value) {
     updateQuery({
       season: value,
@@ -1165,6 +1193,8 @@ export function FootballProvider({ children, loadData = true, initialState }) {
       "text/csv;charset=utf-8",
     );
   }
+  const urlSeason = initial.get("season") || "";
+  const defaultSeason = manifest.value?.defaultSeason || "";
   useEffect(() => {
     if (!preferencesReady || !chosen) return;
     setPageSeasons((previous) =>
@@ -1172,75 +1202,128 @@ export function FootballProvider({ children, loadData = true, initialState }) {
         ? previous
         : { ...previous, [currentPage]: chosen },
     );
-    if (initial.get("season") !== chosen) updateQuery({ season: chosen });
-  }, [preferencesReady, chosen, initial, currentPage]);
-  const value = {
-    data,
-    compactMode,
-    compactKind,
-    actorScope,
-    pagedMatches,
-    refreshManifest,
-    refreshing: Boolean(refreshing),
-    refreshError,
-    focus,
-    changeFocus,
-    competitions,
-    catalog,
-    allCatalog,
-    allCompetitions: seasonCompetitions,
-    searchData,
-    searchDataKey,
-    preferences,
-    preferencesReady,
-    savePreferences,
-    manifest: displayedManifest,
-    season: chosen,
-    changeSeason,
-    filters,
-    setFilters,
-    rows,
-    get seasonPlayerScope() {
-      return seasonPlayerScope();
-    },
-    get matches() {
-      return matchList();
-    },
-    partial: progressive && Boolean(data),
-    client,
-    configured: status.value === true,
-    statusKnown: !status.loading,
-    href,
-    navigationHref,
-    comparison,
-    get comparisonRows() {
-      return selectedPerformances.map(
-        (row) => appearanceIndex().get(row.id) || row,
-      );
-    },
-    setComparison,
-    toggle,
-    performanceData,
-    compactPerformanceAvailable,
-    performanceSummary: compactPerformance ? performanceSummary : null,
-    deferredPerformance: compactPerformance
-      ? performanceSummary
-      : perfIntent
-        ? perf
-        : detailPlayer
-          ? { loading: false }
-          : null,
-    get byAppearance() {
-      return appearanceIndex();
-    },
-    player,
-    setPlayer,
-    comparing,
-    setComparing,
-    notice,
-    setNotice,
-    exportRows,
-  };
+    // Avoid mount replaceState storm when URL omits ?season= and chosen is already the default season.
+    if (urlSeason !== chosen && (urlSeason !== "" || chosen !== defaultSeason)) {
+      updateQuery({ season: chosen });
+    }
+  }, [preferencesReady, chosen, urlSeason, defaultSeason, currentPage]);
+  const value = useMemo(
+    () => ({
+      data,
+      compactMode,
+      compactKind,
+      actorScope,
+      pagedMatches,
+      refreshManifest,
+      refreshing: Boolean(refreshing),
+      refreshError,
+      focus,
+      changeFocus,
+      competitions,
+      catalog,
+      allCatalog,
+      allCompetitions: seasonCompetitions,
+      searchData,
+      searchDataKey,
+      preferences,
+      preferencesReady,
+      savePreferences,
+      manifest: displayedManifest,
+      season: chosen,
+      changeSeason,
+      filters,
+      setFilters,
+      rows,
+      get seasonPlayerScope() {
+        return seasonPlayerScope();
+      },
+      get matches() {
+        return matchList();
+      },
+      partial: progressive && Boolean(data),
+      client,
+      configured: status.value === true,
+      statusKnown: !status.loading,
+      href,
+      navigationHref,
+      comparison,
+      get comparisonRows() {
+        return selectedPerformances.map(
+          (row) => appearanceIndex().get(row.id) || row,
+        );
+      },
+      setComparison,
+      toggle,
+      performanceData,
+      compactPerformanceAvailable,
+      performanceSummary: compactPerformance ? performanceSummary : null,
+      deferredPerformance: compactPerformance
+        ? performanceSummary
+        : perfIntent
+          ? perf
+          : detailPlayer
+            ? { loading: false }
+            : null,
+      get byAppearance() {
+        return player || selectedPerformances.length ? appearanceIndex() : new Map();
+      },
+      player,
+      setPlayer,
+      comparing,
+      setComparing,
+      notice,
+      setNotice,
+      exportRows,
+    }),
+    // Memoized on meaningful state slices so local view/tab searchParams do not cascade full-tree renders.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      data,
+      compactMode,
+      compactKind,
+      actorScope,
+      pagedMatches,
+      refreshManifest,
+      refreshing,
+      refreshError,
+      focus,
+      competitions,
+      catalog,
+      allCatalog,
+      seasonCompetitions,
+      searchDataKey,
+      preferences,
+      preferencesReady,
+      savePreferences,
+      displayedManifest,
+      chosen,
+      filters,
+      rows,
+      seasonPlayerScope,
+      matchList,
+      progressive,
+      client,
+      status.value,
+      status.loading,
+      selectedPerformances,
+      appearanceIndex,
+      performanceData,
+      compactPerformanceAvailable,
+      compactPerformance,
+      performanceSummary,
+      perfIntent,
+      perf,
+      detailPlayer,
+      player,
+      comparing,
+      notice,
+      pageSeasons,
+      currentPage,
+    ],
+  );
+  if (passthroughWhileBootstrapping && !manifest.value && !manifest.error) {
+    return <Context.Provider value={value}>{children}</Context.Provider>;
+  }
   return (
     <Context.Provider value={value}>
       <AsyncState

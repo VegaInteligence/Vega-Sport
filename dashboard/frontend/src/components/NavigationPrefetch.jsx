@@ -1,5 +1,5 @@
 "use client";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import {
   actorIntent,
@@ -9,6 +9,8 @@ import {
 
 export default function NavigationPrefetch() {
   const football = useFootball();
+  const footballRef = useRef(football);
+  footballRef.current = football;
   useEffect(() => {
     const connection = navigator.connection;
     if (
@@ -34,7 +36,7 @@ export default function NavigationPrefetch() {
         (link.target && link.target !== "_self")
       )
         return null;
-      const intent = actorIntent(link.href, location.href, football);
+      const intent = actorIntent(link.href, location.href, footballRef.current);
       return intent && { link, intent };
     };
     const cancel = (link) => {
@@ -74,6 +76,6 @@ export default function NavigationPrefetch() {
       document.removeEventListener("focusin", enter);
       document.removeEventListener("focusout", leave);
     };
-  }, [football]);
+  }, []);
   return null;
 }

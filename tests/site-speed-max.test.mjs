@@ -72,7 +72,7 @@ test("SITE-SPEED-5 & SITE-SPEED-6: next.config caches public assets, redirects /
   assert.ok(!redirects.some((r) => r.source.startsWith("/api")), "must NEVER wildcard-redirect /api/* (breaks auth/account routes)");
   assert.equal(fs.existsSync(path.join(FRONTEND, "app/calendrier/page.jsx")), false, "dynamic app/calendrier/page.jsx must be deleted");
 
-  const layout = read("app/layout.jsx");
+  const layout = read("app/(locale)/loc/[lang]/layout.jsx");
   assert.match(layout, /<link\s+rel="preconnect"\s+href=\{apiOrigin\}\s*\/>/, "layout must include non-CORS preconnect for CloudFront images");
   const stadium = read("src/components/StadiumDialog.jsx");
   assert.doesNotMatch(stadium, /href=\{`\/api\/assets|href=\{"\/api\/assets/, "StadiumDialog must wrap /api/assets with apiUrl()");
@@ -100,7 +100,7 @@ test("SITE-SPEED-7: heavy route modules lazy-loaded, compact country codes, and 
 });
 
 test("SITE-SPEED-8: route-scoped CSS sheets removed from global app/layout.jsx", async () => {
-  const layout = read("app/layout.jsx");
+  const layout = read("app/(locale)/loc/[lang]/layout.jsx");
   for (const sheet of [
     "home.css",
     "competitions-pills.css",

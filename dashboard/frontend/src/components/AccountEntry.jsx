@@ -126,11 +126,11 @@ function AccountMenu({ account, here }) {
             <span className="account-menu-plan">{localizePlanLabel(account.level, t)}</span>
           </p>
           <nav className="account-menu-links" aria-label={t("account.myAccount")}>
-            <Link href={ACCOUNT_PATH} onClick={go("")}>
+            <Link prefetch={false} href={ACCOUNT_PATH} onClick={go("")}>
               <UserRound className="account-menu-icon" size={16} strokeWidth={1.7} aria-hidden="true" />
               {t("account.myAccount")}
             </Link>
-            <Link href={`${ACCOUNT_PATH}#parametres`} onClick={go("parametres")}>
+            <Link prefetch={false} href={`${ACCOUNT_PATH}#parametres`} onClick={go("parametres")}>
               <Settings2 className="account-menu-icon" size={16} strokeWidth={1.7} aria-hidden="true" />
               {t("account.settings")}
             </Link>
@@ -184,7 +184,7 @@ export default function AccountEntry() {
   if (account.status === "signed-out") {
     return (
       // The query may have changed since (a club opened on the same page): read again before the click.
-      <Link
+      <Link prefetch={false}
         className="account-entry account-entry-out"
         href={signInHref(`${pathname}${query ? `?${query}` : ""}`)}
         aria-label={t("account.signIn")}

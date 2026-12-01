@@ -7,7 +7,8 @@
 import { useResource, json } from "./resources.js";
 import { nationalTeamLabel } from "./national-flags.js";
 
-const missing = (error) => (/\bHTTP 404\b/.test(error?.message || "") ? null : Promise.reject(error));
+const missing = (error) =>
+  error?.status === 404 || /\bHTTP 404\b/.test(error?.message || "") ? null : Promise.reject(error);
 
 export function useNations(season) {
   return useResource(

@@ -1,13 +1,15 @@
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
 import Icon from "./Icon.jsx";
 import { pages } from "../../../shared/pages.js";
-import React, { useEffect, useId, useMemo, useRef, useState } from "react";
+import React, { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { useResearch } from "../hooks/ResearchContext.jsx";
 import { recordPreselectionChange } from "../hooks/usePreselect.js";
-import { PlayerDialog, Comparison } from "./PlayerDetails.jsx";
 import { AdvancedPanel, AdvancedToggle } from "./AdvancedFilters.jsx";
+const PlayerDialog = lazy(() => import("./PlayerDetails.jsx"));
+const Comparison = lazy(() =>
+  import("./PlayerDetails.jsx").then((mod) => ({ default: mod.Comparison })),
+);
 import { advancedChips, countAdvanced } from "../services/advanced-filters.js";
 import SiteHeader from "./SiteHeader.jsx";
 import SiteFooter from "./SiteFooter.jsx";
@@ -415,8 +417,6 @@ export default function Layout({
   const f = useFootball();
   const { t } = useI18n();
   const research = useResearch();
-  const params = useSearchParams();
-  const pageIdentity = `${path}:${params.get("id") || ""}:${params.get("m") || ""}`;
   // The players' directory (§ 87): its filters' bar on the title's line, the advanced panel under it, one state.
   const playersBar = filters && filterKind === "players",
     advanced = useState(() => countAdvanced(f.filters.advanced) > 0),
@@ -429,15 +429,24 @@ export default function Layout({
   ) : (
     actions
   );
+  const showComparison =
+    performanceComparison &&
+    (f.comparing || f.comparison.length > 0) &&
+    (!(
+      path === "/joueurs/" &&
+      research?.data.comparison.length &&
+      research.comparisonKind === "players"
+    ) ||
+      f.comparing);
   return (
     <>
       <NavigationPrefetch />
-      <Link className="skip-link" href="#main">
+      <Link prefetch={false} className="skip-link" href="#main">
         {t("common.skipToContent")}
       </Link>
       <div className="app-shell">
         <SiteHeader path={path} href={f.navigationHref || f.href} />
-        <PageWorkspace key={pageIdentity} className={className} loader={loader}>
+        <PageWorkspace key={path} className={className} loader={loader}>
           {!hideHeading && (
             <div className="page-heading">
               <div className="page-heading-copy">
@@ -483,14 +492,16 @@ export default function Layout({
         <SiteFooter href={f.navigationHref || f.href} path={path} />
         <TabBar path={path} href={f.navigationHref || f.href} />
       </div>
-      <PlayerDialog />
-      {performanceComparison &&
-        (!(
-          path === "/joueurs/" &&
-          research?.data.comparison.length &&
-          research.comparisonKind === "players"
-        ) ||
-          f.comparing) && <Comparison />}
+      {f.player && (
+        <Suspense fallback={null}>
+          <PlayerDialog />
+        </Suspense>
+      )}
+      {showComparison && (
+        <Suspense fallback={null}>
+          <Comparison />
+        </Suspense>
+      )}
     </>
   );
 }

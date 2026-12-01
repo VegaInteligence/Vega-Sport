@@ -117,7 +117,7 @@ function ClubDepth({ club, result, profile }) {
                   {row.self ? (
                     <strong>{row.name}</strong>
                   ) : (
-                    <Link
+                    <Link prefetch={false}
                       href={f.href("/joueurs/", {
                         id: row.id,
                         q: "",
