@@ -1,5 +1,6 @@
 "use client";
 import React, { useMemo, useState } from "react";
+import Icon from "./Icon.jsx";
 import { AsyncState, Card, Segments } from "./UI.jsx";
 import EditionHeader, { useEditionPage } from "./EditionHeader.jsx";
 import { CupMatchList } from "./CupCompetition.jsx";
@@ -98,7 +99,7 @@ export default function NationsCompetition({ competition }) {
     {!titled && head}
     <div className="nations-league-switch"><span>{td("comp.nations.leagueLabel")}</span><Segments label={td("comp.nations.leagueLabel")} value={league} onChange={chooseLeague} items={[["A", "A"], ["B", "B"], ["C", "C"], ["D", "D"]]} /></div>
     {shown === "matches" && <div className="cup-controls">
-      <><Segments label={t("calendar.matchesViewAria")} value={status} onChange={(next) => { setStatus(next); setPage(1); }} items={[["finished", t("calendar.results")], ["scheduled", t("calendar.upcoming")], ["all", t("ui.allMasculine")]]} /><input type="search" aria-label={t("nations.searchPlaceholder")} placeholder={td("comp.nations.searchPlaceholder")} value={query} onChange={(event) => { setQuery(event.target.value); setPage(1); }} /></>
+      <><Segments label={t("calendar.matchesViewAria")} value={status} onChange={(next) => { setStatus(next); setPage(1); }} items={[["finished", t("calendar.results")], ["scheduled", t("calendar.upcoming")], ["all", t("ui.allMasculine")]]} /><label className="home-settings-search"><Icon name="search" /><input type="search" aria-label={t("nations.searchPlaceholder")} placeholder={td("comp.nations.searchPlaceholder")} value={query} onChange={(event) => { setQuery(event.target.value); setPage(1); }} /></label></>
     </div>}
     {league !== "A" && <p className="cup-source">{td("comp.nations.otherLeaguesNote")}</p>}
     <AsyncState resource={resource}>{(value) => { const matches = league === "A" ? value.matches : value.matches.filter((match) => match.league === league); return shown === "projection" ? <Projection projection={projection} league={league} /> : shown === "standings" ? <Groups matches={matches} /> : shown === "matches" ? <CupMatchList matches={matches} status={status} query={query} page={page} onPage={setPage} nationalTeams season="2026/2027" /> : <KnockoutBracket matches={matches} nationalTeams season="2026/2027" />; }}</AsyncState>

@@ -224,32 +224,37 @@ async function run(id, fn) {
   });
 
   await run("H16", async () => {
-    const section = page.locator("section[aria-labelledby=home-also]");
+    const section = page.locator("article[aria-labelledby=home-also]");
     await section.scrollIntoViewIfNeeded();
     await page.waitForTimeout(300);
     const d = await section.evaluate((n) => {
-      const card = n.querySelector(".home-list-card"), cs = card && getComputedStyle(card);
+      const cs = getComputedStyle(n);
       const rows = [...n.querySelectorAll(".home-list-row")];
       const lefts = new Set(rows.map((r) => Math.round(r.getBoundingClientRect().left)));
-      const grades = [...n.querySelectorAll(".home-grade")].map((g) => ({ v: Number(g.textContent), radius: getComputedStyle(g).borderTopLeftRadius, bg: getComputedStyle(g).backgroundColor, high: g.hasAttribute("data-high") }));
+      const grades = [...n.querySelectorAll(".home-grade")].map((g) => ({ v: Number(g.textContent), radius: getComputedStyle(g).borderTopLeftRadius, bg: getComputedStyle(g).backgroundColor, color: getComputedStyle(g).color, high: g.hasAttribute("data-high") }));
       return {
-        cards: n.querySelectorAll(".home-list-card").length, rail: n.querySelectorAll(".home-rail, .home-rail-card").length,
-        radius: cs?.borderTopLeftRadius, border: cs?.borderTopWidth,
-        rows: rows.length, columns: lefts.size, rowBorder: rows.map((r) => getComputedStyle(r).borderTopWidth).find((w) => w !== "0px") || "0px",
+        isCard: n.classList.contains("card"),
+        listCards: n.querySelectorAll(".home-list-card").length, rail: n.querySelectorAll(".home-rail, .home-rail-card").length,
+        kicker: Boolean(n.querySelector(".home-kicker")),
+        radius: cs.borderTopLeftRadius, borderTop: cs.borderTopWidth, bg: cs.backgroundColor,
+        rows: rows.length, allLinks: rows.every((r) => r.tagName === "A" && /\/joueurs/.test(r.getAttribute("href") || "")),
+        columns: lefts.size,
         ranks: [...n.querySelectorAll(".home-list-rank")].map((r) => r.textContent).join(","),
         grades, zero: /(^|\D)0 but|(^|\D)0 passe/.test(n.textContent),
       };
     });
     await section.screenshot({ path: join(out, "h16-ils-ont-aussi-brille.png") });
-    const greenOk = d.grades.every((g) => g.high === Number(g.v) >= 70) && d.grades.filter((g) => g.high).every((g) => g.bg === "rgb(52, 211, 153)");
-    check("H16 « Ils ont aussi brillé »: one 22 px card, ranked list in two columns, grade pills, no zero", "1 card, 22 px, 0 border, 2 columns, pills",
+    const greenOk = d.grades.every((g) => g.high === Number(g.v) >= 70) && d.grades.filter((g) => g.high).every((g) => /46,\s*211,\s*154|52,\s*211,\s*153/.test(g.color + " " + g.bg));
+    check("H16 « Ils ont aussi brillé » (§ 90.3 Variant A): hairline card with kicker, 2-col player links, grade pills, no zero", "hairline card, kicker, 2 columns, links, pills",
       { ...d, grades: d.grades.map((g) => `${g.v}${g.high ? "+" : ""}`).join(" ") },
-      d.cards === 1 && d.rail === 0 && d.radius === "22px" && d.border === "0px" && d.rows >= 2 && d.columns === 2 && d.rowBorder === "0px" &&
-        d.ranks.startsWith("1,2") && d.grades.length === d.rows && d.grades.every((g) => round(g.radius)) && greenOk && !d.zero);
+      d.isCard && d.listCards === 0 && d.rail === 0 && d.kicker && d.radius === "0px" && d.borderTop === "1px" && d.bg === "rgba(0, 0, 0, 0)" &&
+        d.rows >= 2 && d.allLinks && d.columns === 2 && d.ranks.startsWith("1,2") && d.grades.length === d.rows &&
+        d.grades.every((g) => round(g.radius)) && greenOk && !d.zero);
   });
 
   await run("H12", async () => {
-    await page.locator("section[aria-labelledby=home-also] .home-list-row").first().click();
+    // § 90.3: « Ils ont aussi brillé » now links directly to the player page; « Devant le but » (Finishing) still opens the match performance window.
+    await page.locator(".home-finishing .home-dumbbells button").first().click();
     const dialog = page.locator("dialog[open]");
     await dialog.waitFor({ timeout: 8000 });
     await page.waitForTimeout(300);
@@ -331,7 +336,7 @@ async function run(id, fn) {
 
   await run("H17", async () => {
     await page.keyboard.press("Escape");
-    const section = page.locator("section[aria-labelledby=home-also]");
+    const section = page.locator("article[aria-labelledby=home-also]");
     await section.scrollIntoViewIfNeeded();
     const count = await section.locator(".home-list-row").count();
     const visible = () => section.locator(".home-list-row:visible").count();

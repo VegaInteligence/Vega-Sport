@@ -6,7 +6,8 @@ import Link from "next/link";
 import React, { useState, useEffect, useMemo } from "react";
 import Icon from "../components/Icon.jsx";
 import Layout from "../components/Layout.jsx";
-import CompetitionOptions from "../components/CompetitionOptions.jsx";
+import { useCompetitionOptionGroups } from "../components/CompetitionOptions.jsx";
+import SelectPill from "../components/SelectPill.jsx";
 import CompetitionSkeleton from "../components/CompetitionSkeleton.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { Card, Segments, Empty } from "../components/UI.jsx";
@@ -59,21 +60,25 @@ export function SupplementalPanel({
   onKind = () => {},
 }) {
   const { t } = useI18n();
+  const groups = useCompetitionOptionGroups(value.competitions, {
+    valueKey: "folder",
+  });
   const selected = value.competitions.find((c) => c.folder === id),
     rows = selected?.[kind] || [];
   return (
     <Card title={t("competitions.otherLeaguesCups")}>
       <p>{t("competitions.supplementalNote")}</p>
-      <label>
-        {t("ui.competition")}
-        <select value={id} onChange={(e) => onId(e.target.value)}>
-          <option value="">{t("ui.choose")}</option>
-          <CompetitionOptions
-            competitions={value.competitions}
-            valueKey="folder"
-          />
-        </select>
-      </label>
+      <div className="select-field">
+        <span>{t("ui.competition")}</span>
+        <SelectPill
+          label={t("ui.competition")}
+          value={id}
+          options={[{ value: "", label: t("ui.choose") }]}
+          groups={groups}
+          searchable
+          onChange={onId}
+        />
+      </div>
       {selected && (
         <>
           <Segments

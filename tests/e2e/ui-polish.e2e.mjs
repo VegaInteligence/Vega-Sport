@@ -230,7 +230,7 @@ try {
     await page.locator(".matches-view-switch").screenshot({ path: join(out, "p4-clubs-tabs-fr.png") });
 
     await page.goto(base + "/clubs?clubsView=saved", { waitUntil: "load", timeout: 120000 });
-    await page.waitForSelector(".research-toolbar", { timeout: 30000 });
+    await page.waitForSelector(".favorites-lists", { timeout: 30000 });
     const duplicateCardTitle = await page.evaluate(() =>
       [...document.querySelectorAll(".card-header .card-title")].map((e) => e.textContent.trim()),
     );

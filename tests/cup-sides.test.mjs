@@ -71,6 +71,7 @@ async function cupComponent(flags) {
   const NationalFlag = ({ name }) => { flags.push(name); return elem("b", { "data-flag": name }); };
   const stubs = {
     react: React,
+    "./Icon.jsx": { __esModule: true, default: () => null },
     "./UI.jsx": { Card: ({ children }) => elem("section", null, children), Media, Pager: () => null, Segments: () => null, AsyncState: () => null, Empty: ({ children }) => elem("p", null, children) },
     "./KnockoutBracket.jsx": { __esModule: true, default: () => null },
     "./NationalFlag.jsx": { __esModule: true, default: NationalFlag },

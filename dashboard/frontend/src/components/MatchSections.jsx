@@ -21,6 +21,7 @@ import { momentumSpells } from "../services/momentum.js";
 import { ShotMap, XgTimeline } from "./Charts.jsx";
 import { MatchLink } from "./MatchLink.jsx";
 import { Term } from "./Hint.jsx";
+import SelectPill from "./SelectPill.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { localizeLiveLabel } from "../i18n/details-client.js";
 const SECTION_LABEL_KEYS = {
@@ -164,20 +165,18 @@ export function TeamStats({ match, payload }) {
           {td("match.statsInconsistentCaution")}
         </p>
       )}
-      <label>
-        {t("filters.period")}
-        <select
-          aria-label={td("match.statsPeriodAria")}
+      <div className="select-field">
+        <span>{t("filters.period")}</span>
+        <SelectPill
+          label={td("match.statsPeriodAria")}
           value={period.period}
-          onChange={(e) => setSelected(e.target.value)}
-        >
-          {periods.map((p) => (
-            <option key={p.period} value={p.period}>
-              {periodLabel(p.period, t) || p.period}
-            </option>
-          ))}
-        </select>
-      </label>
+          options={periods.map((p) => ({
+            value: p.period,
+            label: periodLabel(p.period, t) || p.period,
+          }))}
+          onChange={setSelected}
+        />
+      </div>
       <StructuredData value={period.groups || period} />
     </>
   );
@@ -205,38 +204,34 @@ export function PlayerStats({
         </p>
       )}
       <div className="table-toolbar">
-        <label>
-          {t("home.colPlayer")}
-          <select
-            aria-label={td("match.statsPlayerAria")}
+        <div className="select-field">
+          <span>{t("home.colPlayer")}</span>
+          <SelectPill
+            label={td("match.statsPlayerAria")}
             value={row.player.id}
-            onChange={(e) => {
-              setSelected(e.target.value);
+            options={players.map((p) => ({
+              value: p.player.id,
+              label: p.player.name,
+            }))}
+            onChange={(val) => {
+              setSelected(val);
               setPeriod("");
             }}
-          >
-            {players.map((p) => (
-              <option key={p.player.id} value={p.player.id}>
-                {p.player.name}
-              </option>
-            ))}
-          </select>
-        </label>
+          />
+        </div>
         {periods.length > 0 && (
-          <label>
-            {t("filters.period")}
-            <select
-              aria-label={td("match.halfAria")}
+          <div className="select-field">
+            <span>{t("filters.period")}</span>
+            <SelectPill
+              label={td("match.halfAria")}
               value={chosen.period}
-              onChange={(e) => setPeriod(e.target.value)}
-            >
-              {periods.map((p) => (
-                <option key={p.period} value={p.period}>
-                  {periodLabel(p.period, t)}
-                </option>
-              ))}
-            </select>
-          </label>
+              options={periods.map((p) => ({
+                value: p.period,
+                label: periodLabel(p.period, t),
+              }))}
+              onChange={setPeriod}
+            />
+          </div>
         )}
       </div>
       <h3>{td("match.allMetricsTitle", { name: row.player.name })}</h3>
@@ -479,19 +474,18 @@ export function Heatmap({ match, payload, initialSelection = "" }) {
   return (
     <>
       <div className="table-toolbar">
-        <label>
-          {td("match.teamOrPlayer")}
-          <select
+        <div className="select-field">
+          <span>{td("match.teamOrPlayer")}</span>
+          <SelectPill
+            label={td("match.teamOrPlayer")}
             value={chosen.key}
-            onChange={(e) => setSelection(e.target.value)}
-          >
-            {entries.map((x) => (
-              <option key={x.key} value={x.key}>
-                {x.label}
-              </option>
-            ))}
-          </select>
-        </label>
+            options={entries.map((x) => ({
+              value: x.key,
+              label: x.label,
+            }))}
+            onChange={setSelection}
+          />
+        </div>
         <span>
           {td("match.actionsCount", { count: number(chosen.actions) })} ·{" "}
           {payload.grid?.frame === "home_ltr"
@@ -733,21 +727,19 @@ export function MatchSections({
       {showNavigation && (
         <div className="archive-select">
           <label htmlFor="match-data-section">{td("match.analysisLabel")}</label>
-          <select
-            id="match-data-section"
-            aria-label={td("match.tabsAria")}
+          <SelectPill
+            controlId="match-data-section"
+            label={td("match.tabsAria")}
             value={section}
-            onChange={(e) => {
-              setSection(e.target.value);
+            options={MATCH_ANALYSES.map(([key, label]) => ({
+              value: key,
+              label: sectionLabel(key, label),
+            }))}
+            onChange={(val) => {
+              setSection(val);
               setVersion(0);
             }}
-          >
-            {MATCH_ANALYSES.map(([key, label]) => (
-              <option key={key} value={key}>
-                {sectionLabel(key, label)}
-              </option>
-            ))}
-          </select>
+          />
           <span>{td("match.analysesCount", { count: MATCH_ANALYSES.length })}</span>
         </div>
       )}

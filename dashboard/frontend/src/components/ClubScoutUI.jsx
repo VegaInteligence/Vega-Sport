@@ -2015,7 +2015,7 @@ export function SearchMenu({
             role="dialog"
             aria-label={label || placeholder}
           >
-            <label className={s.menuSearch}>
+            <label className={`home-settings-search ${s.menuSearch}`}>
               <Icon name="search" />
               <input
                 ref={input}

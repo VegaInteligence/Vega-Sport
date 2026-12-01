@@ -14,6 +14,7 @@ import React, {
   useState,
 } from "react";
 import BackLink from "./BackLink.jsx";
+import Icon from "./Icon.jsx";
 import NationSkeleton from "./NationSkeleton.jsx";
 import Link from "next/link";
 import { Empty, Media, Segments, Skeleton } from "./UI.jsx";
@@ -167,14 +168,16 @@ export function NationIndex() {
   return (
     <div className={s.page}>
       <div className={s.bar}>
-        <input
-          className={s.search}
-          type="search"
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          placeholder={t("nations.searchPlaceholder")}
-          aria-label={t("nations.searchPlaceholder")}
-        />
+        <label className={`home-settings-search ${s.search}`}>
+          <Icon name="search" />
+          <input
+            type="search"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder={t("nations.searchPlaceholder")}
+            aria-label={t("nations.searchPlaceholder")}
+          />
+        </label>
         <Segments
           label={t("nations.scopeAria")}
           value={scope}

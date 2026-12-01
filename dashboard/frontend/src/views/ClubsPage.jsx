@@ -17,6 +17,7 @@ import Layout from "../components/Layout.jsx";
 import ClubSkeleton from "../components/ClubSkeleton.jsx";
 import { CompetitionPicker } from "../components/CompetitionPicker.jsx";
 import SeasonSelect from "../components/SeasonSelect.jsx";
+import SelectPill from "../components/SelectPill.jsx";
 import { FootballContext, useFootball } from "../hooks/FootballContext.jsx";
 import { Media, Pager, Empty, Skeleton } from "../components/UI.jsx";
 const ClubScoutProfile = lazy(
@@ -421,7 +422,7 @@ export default function ClubsPage() {
         <>
           <ClubsViewSwitch savedFirst={hasSavedClubs} href={f.href} />
           <div className="clubs-toolbar club-directory-toolbar">
-            <div className="filter-input-wrap club-directory-search">
+            <label className="home-settings-search club-directory-search">
               <Icon name="search" />
               <input
                 placeholder={t("clubs.searchPlaceholder")}
@@ -430,28 +431,29 @@ export default function ClubsPage() {
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
-            </div>
+            </label>
             <div className="filter-rail">
-              <label className="club-directory-select">
-                <span>{t("ranking.country")}</span>
-                <select
-                  aria-label={t("clubs.countryAria")}
-                  value={activeCountry}
-                  onChange={(e) => {
-                    setCountry(e.target.value);
-                    setCompetitionId("all");
-                  }}
-                >
-                  <option value="all">{t("clubs.allCountries")}</option>
-                  {countries.map((value) => (
-                    <option key={value} value={value}>
-                      {value === "unknown"
+              <SelectPill
+                className="club-directory-select"
+                icon="globe"
+                label={t("clubs.countryAria")}
+                value={activeCountry}
+                searchable
+                options={[
+                  { value: "all", label: t("clubs.allCountries") },
+                  ...countries.map((value) => ({
+                    value,
+                    label:
+                      value === "unknown"
                         ? t("clubs.unknownCountry")
-                        : localizeCountry(countryLabel(value), lang)}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                        : localizeCountry(countryLabel(value), lang),
+                  })),
+                ]}
+                onChange={(val) => {
+                  setCountry(val);
+                  setCompetitionId("all");
+                }}
+              />
               <CompetitionPicker
                 label={t("clubs.competitionAria")}
                 competitions={competitions}

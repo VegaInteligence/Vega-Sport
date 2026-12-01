@@ -33,14 +33,6 @@
 .search {
   flex: 0 1 300px;
   min-width: 0;
-  height: 2.25rem;
-  padding: 0 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface-subtle);
-  color: var(--ink);
-  font: inherit;
-  font-size: var(--text-sm);
 }
 .tableCard {
   padding: 6px 8px;

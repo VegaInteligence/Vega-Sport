@@ -119,13 +119,16 @@ check("P1 phone: no sideways scroll, Minutes hidden, crown shown", { cardOverflo
   cardOverflow <= 0 && viewOverflow <= 0 && tableOverflow <= 0 && gradeShown && !minutes && crownShown);
 await page.close();
 
-// The Euro's editions.
+// The Euro's editions (§ 90.3: SeasonSelect / SettingsPicker trigger opening its pill panel).
 page = await desktop.newPage();
 page.on("pageerror", (e) => consoleLog.push(`[desktop] pageerror ${e.message}`));
 await page.goto(`${base}/competitions/?id=open-cup:euro`, { waitUntil: "domcontentloaded", timeout: 120000 });
-const editionSelect = page.locator("select").filter({ has: page.locator('option[value="1960"]') });
-await editionSelect.first().waitFor({ state: "attached", timeout: 60000 }).catch(() => {});
-const editions = await editionSelect.first().locator("option").evaluateAll((o) => o.map((x) => x.value)).catch(() => []);
+const editionBtn = page.locator(".edition-bar .settings-picker button, .edition-stepper .settings-picker button").first();
+await editionBtn.waitFor({ state: "visible", timeout: 60000 }).catch(() => {});
+await editionBtn.click().catch(() => {});
+await page.locator("dialog[open] .home-settings-season").first().waitFor({ timeout: 15000 }).catch(() => {});
+const editions = await page.locator("dialog[open] .home-settings-season").evaluateAll((list) => list.map((b) => b.getAttribute("data-value"))).catch(() => []);
+await page.keyboard.press("Escape").catch(() => {});
 const expectedEditions = ["2028", "2024", "2020", "2016", "2012", "2008", "2004", "2000", "1996", "1992", "1988", "1984", "1980", "1976", "1972", "1968", "1964", "1960"];
 check("E1 the Euro's editions, 2028 … 1960", expectedEditions.length, editions, JSON.stringify(editions) === JSON.stringify(expectedEditions));
 await shot(page, "desktop-euro");

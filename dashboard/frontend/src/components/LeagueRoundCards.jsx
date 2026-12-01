@@ -2,6 +2,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import Icon from "./Icon.jsx";
+import SelectPill from "./SelectPill.jsx";
 import { Card, Grade, Media } from "./UI.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { number } from "../services/format.js";
@@ -35,16 +36,15 @@ export function RoundSelect({ closed, value, onChange }) {
   if (closed.length < 2) return null;
   return (
     <div className="filter-field league-round-select">
-      <div className="filter-input-wrap">
-        <select aria-label={td("comp.round.selectAria")} value={value} onChange={(event) => onChange(event.target.value)}>
-          {closed.map((r) => (
-            <option key={r.key} value={r.key}>
-              {localizeRoundLabel(roundLabel(r), td, locale)}
-            </option>
-          ))}
-        </select>
-        <Icon name="chevron" className="select-chevron" />
-      </div>
+      <SelectPill
+        label={td("comp.round.selectAria")}
+        value={value}
+        options={closed.map((r) => ({
+          value: r.key,
+          label: localizeRoundLabel(roundLabel(r), td, locale),
+        }))}
+        onChange={onChange}
+      />
     </div>
   );
 }
