@@ -306,13 +306,28 @@ try {
     await shot(A.page, "01-signed-out-favourite.png");
 
     // Sign-up from the header, back to the page.
-    const entryWidth = (await A.page.locator(".account-entry").boundingBox())?.width;
+    const measureEntry = (page) =>
+      page.evaluate(() => {
+        const el = document.querySelector(".account-entry");
+        const label = el?.querySelector(".account-entry-label");
+        if (!el || !label) return null;
+        const cs = getComputedStyle(el);
+        const pad =
+          (parseFloat(cs.paddingLeft) || 0) +
+          (parseFloat(cs.paddingRight) || 0) +
+          (parseFloat(cs.borderLeftWidth) || 0) +
+          (parseFloat(cs.borderRightWidth) || 0);
+        return {
+          width: Math.round(el.getBoundingClientRect().width * 10) / 10,
+          expected: Math.round((label.getBoundingClientRect().width + pad) * 10) / 10,
+        };
+      });
+    const outBox = await measureEntry(A.page);
     await A.page.locator(".account-entry").click();
     await until(async () => new URL(A.page.url()).pathname === "/connexion");
     const nextParam = new URL(A.page.url()).searchParams.get("next");
     record("O4", "the header link carries the page as ?next=", `/clubs?id=${CLUB_A}…`, nextParam, nextParam?.startsWith(`/clubs?id=${CLUB_A}`));
     // The screen of its own (docs/COMPTES_SITE.md, section 7).
-    const outWidth = entryWidth;
     const links = await A.page.evaluate(() => ({
       wordmark: document.querySelector(".signin-wordmark")?.getAttribute("href"),
       close: document.querySelector(".signin-close")?.getAttribute("href"),
@@ -342,8 +357,9 @@ try {
     await until(async () => new URL(A.page.url()).pathname === "/clubs", { timeout: 30000 });
     await dismissOnboarding(A.page);
     record("S3", "sign-up brings the person back, signed in", "Mon compte", await entryLabel(A.page), (await until(async () => (await entryLabel(A.page)) === "Mon compte")) === true);
-    const inWidth = (await A.page.locator(".account-entry").boundingBox())?.width;
-    record("S10", "the header entry is 124 px wide signed out and signed in", [124, 124], [outWidth, inWidth], outWidth === 124 && inWidth === 124);
+    const inBox = await measureEntry(A.page);
+    const hugs = (b) => Boolean(b) && Math.abs(b.width - b.expected) <= 2 && b.width < 124;
+    record("S10", "the header entry hugs its label signed out and signed in (§ 90)", "width ≈ label + padding (±2 px), < 124 px", { outBox, inBox }, hugs(outBox) && hugs(inBox));
     const id = await userId(email);
     const afterSignUp = await until(async () => {
       const clubs = await docClubs(id);
