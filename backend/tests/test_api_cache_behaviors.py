@@ -168,18 +168,18 @@ class OriginDecidesTest(unittest.TestCase):
         self.assertIsNotNone(live_origin, "live origin missing")
         self.assertIn("OriginKeepaliveTimeout: 60", live_origin.group(1))
 
-    def test_transport_brotli_quality_is_4(self):
+    def test_transport_brotli_quality_is_5(self):
         transport = (ROOT / "infra/aws/transport.mjs").read_text()
-        self.assertRegex(transport, r"\[zlibConstants\.BROTLI_PARAM_QUALITY\]:\s*4\b")
+        self.assertRegex(transport, r"\[zlibConstants\.BROTLI_PARAM_QUALITY\]:\s*5\b")
 
-    def test_worker_service_uses_zero_downtime_rolling_deploy(self):
+    def test_worker_service_keeps_single_task_replace_to_protect_db_connections(self):
         worker = (ROOT / "infra/aws/worker.yaml").read_text()
         service = re.search(r"\n  Service:\n((?:    .*\n|\n)+?)(?=  \S)", worker).group(1)
         backfill = re.search(r"\n  BackfillService:\n((?:    .*\n|\n)+?)(?=  \S)", worker).group(1)
-        self.assertIn("MinimumHealthyPercent: 100", service)
-        self.assertIn("MaximumPercent: 200", service)
+        # Overlap (100/200) would double collect/calc connections (8/6 vs 6/4 limit -> 53300) and Transfermarkt scrape rate.
+        self.assertIn("MinimumHealthyPercent: 0", service)
+        self.assertIn("MaximumPercent: 100", service)
         self.assertIn("DeploymentCircuitBreaker: {Enable: true, Rollback: true}", service)
-        # Backfill keeps single-task replace (0/100) to share provider pacing.
         self.assertIn("MinimumHealthyPercent: 0", backfill)
         self.assertIn("MaximumPercent: 100", backfill)
 

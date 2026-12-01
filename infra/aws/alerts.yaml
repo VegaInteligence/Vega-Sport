@@ -283,6 +283,23 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
+  DatabaseHighSwapAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: vega-v2-db-high-swap
+      AlarmDescription: Over 256 MB swap usage on vega-football-db-postgres for 15 minutes
+      Namespace: AWS/RDS
+      MetricName: SwapUsage
+      Dimensions: [{Name: DBInstanceIdentifier, Value: vega-football-db-postgres}]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 268435456
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
   DatabaseLowStorageAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
@@ -532,12 +549,12 @@ Resources:
            {"type":"metric","x":0,"y":12,"width":12,"height":6,"properties":{"title":"Worker and backfill: tasks running (CPU samples), abnormal stops","region":"${AWS::Region}","period":300,
             "metrics":[["AWS/ECS","CPUUtilization","ClusterName","vega-v2","ServiceName","vega-v2-worker",{"stat":"SampleCount"}],["...","vega-v2-backfill",{"stat":"SampleCount"}],
              ["AWS/Events","MatchedEvents","RuleName","vega-v2-worker-stops",{"stat":"Sum","yAxis":"right"}],["...","vega-v2-backfill-stops",{"stat":"Sum","yAxis":"right"}]]}},
-           {"type":"metric","x":12,"y":12,"width":12,"height":6,"properties":{"title":"Base: CPU, credits, connections, freeable memory","region":"${AWS::Region}","period":300,
-            "metrics":[["AWS/RDS","CPUUtilization","DBInstanceIdentifier","vega-football-db-postgres",{"stat":"Average"}],[".","CPUCreditBalance",".",".",{"stat":"Minimum","yAxis":"right"}],[".","DatabaseConnections",".",".",{"stat":"Maximum","yAxis":"right"}],[".","FreeableMemory",".",".",{"stat":"Minimum","yAxis":"right"}]]}},
+           {"type":"metric","x":12,"y":12,"width":12,"height":6,"properties":{"title":"Base: CPU, credits, connections, memory, swap","region":"${AWS::Region}","period":300,
+            "metrics":[["AWS/RDS","CPUUtilization","DBInstanceIdentifier","vega-football-db-postgres",{"stat":"Average"}],[".","CPUCreditBalance",".",".",{"stat":"Minimum","yAxis":"right"}],[".","DatabaseConnections",".",".",{"stat":"Maximum","yAxis":"right"}],[".","FreeableMemory",".",".",{"stat":"Minimum","yAxis":"right"}],[".","SwapUsage",".",".",{"stat":"Average","yAxis":"right"}]]}},
            {"type":"metric","x":0,"y":18,"width":12,"height":6,"properties":{"title":"Distribution (us-east-1): requests and 5xx rate","region":"us-east-1","period":300,
             "metrics":[[{"expression":"SEARCH('{AWS/CloudFront,DistributionId,Region} MetricName=\"Requests\"', 'Sum', 300)","id":"requests"}],
              [{"expression":"SEARCH('{AWS/CloudFront,DistributionId,Region} MetricName=\"5xxErrorRate\"', 'Average', 300)","id":"errors","yAxis":"right"}]]}},
-           {"type":"alarm","x":12,"y":18,"width":12,"height":6,"properties":{"title":"Alarms","alarms":["${Errors}","${Throttles}","${Copies}","${Slow}","${P95}","${Five}","${Route}","${Refused}","${Memory}","${Storage}","${Cpu}","${Connections}","${CpuCredits}","${CpuSurplus}"${WorkerAlarms}${BackfillAlarms}${LiveAlarms}]}}
+           {"type":"alarm","x":12,"y":18,"width":12,"height":6,"properties":{"title":"Alarms","alarms":["${Errors}","${Throttles}","${Copies}","${Slow}","${P95}","${Five}","${Route}","${Refused}","${Memory}","${Swap}","${Storage}","${Cpu}","${Connections}","${CpuCredits}","${CpuSurplus}"${WorkerAlarms}${BackfillAlarms}${LiveAlarms}]}}
           ]}
         - Errors: !GetAtt ApiErrorsAlarm.Arn
           Throttles: !GetAtt ApiThrottlesAlarm.Arn
@@ -548,6 +565,7 @@ Resources:
           Route: !GetAtt RouteErrorsAlarm.Arn
           Refused: !GetAtt DatabaseRefusedAlarm.Arn
           Memory: !GetAtt DatabaseLowMemoryAlarm.Arn
+          Swap: !GetAtt DatabaseHighSwapAlarm.Arn
           Storage: !GetAtt DatabaseLowStorageAlarm.Arn
           Cpu: !GetAtt DatabaseHighCpuAlarm.Arn
           Connections: !GetAtt DatabaseConnectionsAlarm.Arn

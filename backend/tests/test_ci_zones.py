@@ -269,11 +269,11 @@ class WorkflowTest(unittest.TestCase):
     def test_k_ci_yml_dead_triggers_conditional_setup_and_guards(self):
         # #205: dead legacy branch pattern removed.
         self.assertNotIn("claude/v2-", CI)
-        # Conditional heavy setup: pyarrow & pg_stat_statements only for python-*, npm ci skipped on deploy-*.
+        # Conditional heavy setup: pyarrow only for python-* shards running panna tests, npm ci skipped on deploy-*.
         self.assertIn("backend/panna/requirements.txt", CI)
         self.assertRegex(CI, r"startsWith\(matrix\.part,\s*'python-'\)")
         self.assertIn("--suite", CI)
-        self.assertIn("test_statement_statistics", CI)
+        self.assertIn("shared_preload_libraries=pg_stat_statements", CI)
         # #209: shellcheck and Lambda ZIP size budget.
         self.assertIn("shellcheck", CI)
         # #200: Docker Buildx GHA layer cache in image job.
@@ -290,7 +290,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(set(api_dbs) | set(deploy_dbs) | set(python_dbs), set(all_dbs))
         self.assertEqual(all_dbs, test_databases.SUITES)
 
-    def test_m_api_sharding_coverage_balance_and_read_only_ordering(self):
+    def test_m_api_sharding_coverage_balance_and_isolation(self):
         import subprocess
         import api_suites
 
@@ -303,10 +303,11 @@ class WorkflowTest(unittest.TestCase):
             files = api_suites.part_files(name)
             self.assertTrue(files, f"{name} runs nothing")
             seen.update(files)
-            # Every allowlisted read-only file in the shard runs before any non-allowlisted file.
-            ro_flags = [f.name in api_suites.READ_ONLY_FILES for f in files]
-            self.assertEqual(ro_flags, sorted(ro_flags, reverse=True), f"{name}: read-only files must run first")
         self.assertEqual(seen, Counter(all_files))
+        # 100% isolated per-file template cloning in context.mjs (no shared mutable DB marker).
+        ctx_src = (ROOT / "backend/api/test/context.mjs").read_text()
+        self.assertIn("VEGA_API_SEED_KEY", ctx_src)
+        self.assertNotIn("VEGA_API_SEED_MARKER", ctx_src)
         # Measured balance across api shards (< 1.25x mean).
         weights = json.loads(python_suites.DURATIONS.read_text())
         units = [f"api/{f.name}" for f in all_files]
@@ -340,14 +341,23 @@ class WorkflowTest(unittest.TestCase):
     def test_o_ci_yml_perf_optimisations(self):
         # Sharded API parts accepted by Changed zones regex and unique artifact names.
         self.assertIn("api-[0-9]+", CI)
+        self.assertIn("startsWith(matrix.part, 'api')", CI)
         self.assertIn("name: public-reads-evidence-${{ matrix.part }}", CI)
         self.assertIn("python backend/ci/api_suites.py", CI)
         self.assertIn("public-cold-reads", CI)
         self.assertRegex(CI, r"matrix\.part == 'api-1'")
-        # PG18 tmpfs mount matches PGDATA (/var/lib/postgresql/18/docker) and tuning flags.
+        # PG18 tmpfs mount with startup POSTGRES_INITDB_ARGS (no docker restart wiping tmpfs!).
         self.assertIn("--tmpfs /var/lib/postgresql:rw,size=2g", CI)
-        for setting in ("fsync = off", "synchronous_commit = off", "full_page_writes = off", "checkpoint_timeout = '1h'"):
-            self.assertIn(setting, CI)
+        self.assertIn("POSTGRES_INITDB_ARGS:", CI)
+        for flag in (
+            "-c shared_preload_libraries=pg_stat_statements",
+            "-c fsync=off",
+            "-c synchronous_commit=off",
+            "-c full_page_writes=off",
+            "-c checkpoint_timeout=1h",
+        ):
+            self.assertIn(flag, CI)
+        self.assertNotIn("docker restart", CI, "docker restart wipes --tmpfs and erases postgresql.auto.conf")
         # Pip & npm caching + conditional pyarrow install + per-part DB creation.
         self.assertIn("cache: 'pip'", CI)
         self.assertIn("cache: 'npm'", CI)

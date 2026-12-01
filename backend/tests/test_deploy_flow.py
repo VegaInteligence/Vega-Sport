@@ -2130,6 +2130,39 @@ class DeployFlowTest(unittest.TestCase):
         self.assertIn("198_gh340_offline_fallback.sql", self.applied())
         self.assert_released(fallback)
 
+    def test_GH340_read_password_rotation_and_online_worker_template_update(self):
+        """#30 directives (DEP-2 & DEP-8):
+        1. Rotating /vega/v2/password-read (not in SecretsRevision) invalidates deployed.logins_sha and runs Step 4.
+        2. Editing worker.yaml (changing TemplateDigest) on a post-GH157 stack stays online with 0 stops when no
+           offline SQL migration is pending (even alongside an -- vega:online migration)."""
+        first = self.deployed()
+        self.assert_done(first)
+        # 1. Rotate /vega/v2/password-read alone (SecretsRevision does NOT cover password-read).
+        state = json.loads(json.dumps(first.state))
+        new_read_pw = "readROTATED" + "z" * 29
+        state["params"]["/vega/v2/password-read"].update(Value=new_read_pw, Version=2)
+        rotated = self.deploy(state)
+        self.assert_done(rotated)
+        self.assertEqual(rotated.tasks(), [(["--online"], 0)], "password-read rotation must run Step 4 ensure_logins")
+        target = urlsplit(sibling(self.db_name))
+        with psycopg.connect(urlunsplit(target._replace(netloc=f"vega_v2_read:{new_read_pw}@{target.hostname}:{target.port}")), autocommit=True) as c:
+            self.assertEqual(c.execute("SELECT current_user").fetchone()[0], "vega_v2_read")
+        self.assert_released(rotated)
+        # 2. Edit worker.yaml (changes TemplateDigest) + add an online migration: 0 service stops!
+        self.repo.write("infra/aws/worker.yaml", (self.repo.path / "infra/aws/worker.yaml").read_text() + "\n# GH340 online template probe\n")
+        self.repo.write("backend/sql/199_gh340_online_tpl.sql", "-- vega:online\nCREATE TABLE ops.gh340_online_tpl (id integer);\n")
+        self.repo.commit("worker.yaml edit with online migration")
+        tpl_run = self.deploy(rotated.state)
+        self.assert_done(tpl_run)
+        self.assertEqual(tpl_run.tasks(), [(["--online"], 0)])
+        self.assertIn("199_gh340_online_tpl.sql", self.applied())
+        for name in ("worker", "backfill"):
+            s, b = tpl_run.state["services"][name], rotated.state["services"][name]
+            self.assertEqual(s["stops"], b["stops"], f"{name} must not stop on worker.yaml change without offline SQL")
+            self.assertEqual(s["desired"], 1, name)
+        self.assertEqual(tpl_run.state["stacks"]["vega-v2-worker"]["parameters"]["TemplateDigest"], sha(self.repo.path / "infra/aws/worker.yaml"))
+        self.assert_released(tpl_run)
+
 
 class DeployFakesDaemonTest(unittest.TestCase):
     def test_paused_daemon_request_aborts_when_client_is_killed(self):

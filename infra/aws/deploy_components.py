@@ -266,11 +266,38 @@ def decide(args):
     return "all", f"multiple components changed ({', '.join(sorted(needed))})"
 
 
+def git_sql_digest(git_dir, rev):
+    """Deterministic SHA-256 of all migration SQL files and backend/vega/migrate.py at git commit `rev`, or None."""
+    ls = subprocess.run(
+        ["git", "--git-dir", git_dir, "ls-tree", "-r", "--name-only", rev, "--", *SQL_ROOTS, MIGRATE_ENTRY],
+        capture_output=True,
+        text=True,
+    )
+    if ls.returncode != 0:
+        return None
+    files = sorted(
+        rel.strip()
+        for rel in ls.stdout.splitlines()
+        if rel.strip() == MIGRATE_ENTRY or rel.strip().endswith(".sql")
+    )
+    h = hashlib.sha256()
+    for rel in files:
+        blob = subprocess.run(["git", "--git-dir", git_dir, "show", f"{rev}:{rel}"], capture_output=True)
+        if blob.returncode != 0:
+            return None
+        h.update(rel.encode())
+        h.update(b"\0")
+        h.update(blob.stdout)
+        h.update(b"\0")
+    return h.hexdigest()
+
+
 def migrate_plan(args):
     """Static pre-check for pending SQL migrations between `deployed_all` and `target`.
 
     Returns `(plan, reason)` where `plan` is `'offline'`, `'online'`, or `'unknown'`.
     Fail-safe: returns `'unknown'` unless `deployed_all` is a strict ancestor of `target`,
+    `prior_sql_sha` (when supplied) matches the exact git tree SQL digest at `deployed_all`,
     `backend/vega/migrate.py` is unchanged, no existing SQL file was modified or deleted, and
     only newly added SQL files exist under `backend/sql`. This guarantees rollback/downgrade
     protection (exit 4) and checksum verification are never bypassed.
@@ -282,6 +309,12 @@ def migrate_plan(args):
         check = subprocess.run(["git", "--git-dir", git_dir, "cat-file", "-e", f"{rev}^{{commit}}"], capture_output=True)
         if check.returncode != 0:
             return "unknown", f"git commit unavailable ({rev[:12]})"
+    if args.prior_sql_sha:
+        if not re.fullmatch(r"[a-f0-9]{64}", args.prior_sql_sha):
+            return "unknown", "deployed sql_sha is dirty or malformed"
+        base_digest = git_sql_digest(git_dir, base)
+        if base_digest != args.prior_sql_sha:
+            return "unknown", "deployed sql_sha does not match git baseline tree"
     anc = subprocess.run(["git", "--git-dir", git_dir, "merge-base", "--is-ancestor", base, target], capture_output=True)
     if anc.returncode != 0:
         return "unknown", "target does not descend from deployed baseline (possible rollback)"
@@ -343,6 +376,7 @@ def main(argv):
     mp = sub.add_parser("migrate-plan")
     mp.add_argument("--git-dir", default="")
     mp.add_argument("--deployed-all", default="")
+    mp.add_argument("--prior-sql-sha", default="")
     mp.add_argument("--target", required=True)
     mp.add_argument("--root", default=".")
     mp.add_argument("--vector", default="")

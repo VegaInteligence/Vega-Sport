@@ -266,7 +266,7 @@ fi
 STATE=off STATE_ETAG= STATE_PHASE=idle STATE_OWNER= STATE_BEFORE_WORKER= STATE_BEFORE_BACKFILL= STATE_BEFORE_IMAGE= STATE_BEFORE_DIGEST=
 STATE_CHANGED=false STATE_UNSAFE=false STATE_TOOK_OVER= STATE_TOOK_OVER_AGE= STATE_HOLDER= STATE_HOLDER_PHASE= STATE_HOLDER_AGE= STATE_ABANDONED=
 STATE_MIGRATE_TOKEN= STATE_MIGRATE_PHASE= STATE_MIGRATE_ARN= STATE_MIGRATE_TASKDEF= STATE_MIGRATE_COMMAND= STATE_MIGRATE_SG= STATE_MIGRATE_ASKED= STATE_MIGRATE_SEEN=
-STATE_DEPLOYED_ALL= STATE_DEPLOYED_API= STATE_DEPLOYED_WORKER= STATE_DEPLOYED_ALERTS= STATE_DEPLOYED_SQL_SHA=
+STATE_DEPLOYED_ALL= STATE_DEPLOYED_API= STATE_DEPLOYED_WORKER= STATE_DEPLOYED_ALERTS= STATE_DEPLOYED_SQL_SHA= STATE_DEPLOYED_LOGINS_SHA=
 TAKEOVER_PROOF= HOLDER_WHY=
 # Another run is known dead (FAILURE_MODES_OPTIMISATIONS.md GH157.3), never for its age and never on a word alone: a
 # GitHub run once GitHub says its attempt completed (a hosted runner's job is over, its machine gone); a workstation's run
@@ -589,6 +589,20 @@ secrets_revision() {
     revision+="$name $AWS_OUT"$'\n'
   done
   SECRETS=$(printf '%s' "$revision" | sha256)
+}
+# What ensure_logins() in migrate.py writes to PostgreSQL, by SSM metadata only (no value): a rotation of ANY
+# DB login password (including /vega/v2/password-read, which SecretsRevision does not cover) or a change in
+# Account/Panna login state changes LOGINS_SHA so Step 4 runs ensure_logins() instead of skipping (GH340 / DEP-2).
+logins_revision() {
+  local acc=$1 pan=$2 name revision
+  shift 2
+  revision="account=$acc"$'\n'"panna=$pan"$'\n'
+  for name in "$@"; do
+    call ssm get-parameter --name "$name" --query '[Parameter.Version,Parameter.LastModifiedDate]' --output text ||
+      { echo "deploy: the version of $name could not be read ($AWS_CODE)" >&2; exit 1; }
+    revision+="$name $AWS_OUT"$'\n'
+  done
+  LOGINS_SHA=$(printf '%s' "$revision" | sha256)
 }
 # The worker's image $IMAGE in the registry (step 3, and a worker-only run's): reused when the registry holds it (no build,
 # no push), built and pushed when it answers ImageNotFoundException; any other answer stops the run with nothing stopped.
@@ -968,8 +982,9 @@ fi
 
 echo "== 1. Database vega-football-db-postgres (about 10 minutes the first time)"
 PRIOR_SQL_SHA=$STATE_DEPLOYED_SQL_SHA
+PRIOR_LOGINS_SHA=$STATE_DEPLOYED_LOGINS_SHA
 PRIOR_DEPLOYED_ALL=$STATE_DEPLOYED_ALL
-set_state deployed.all=dirty deployed.sql_sha=dirty
+set_state deployed.all=dirty deployed.sql_sha=dirty deployed.logins_sha=dirty
 # Account=true once the account is on (its store's security group); unset, the stack keeps its value.
 database=(); [ "$ACCOUNT" = on ] && database=(--parameter-overrides Account=true)
 stack vega-v2-database database.yaml ${database[@]+"${database[@]}"}
@@ -978,6 +993,14 @@ hold_state
 VEGA_ACCOUNT=$ACCOUNT VEGA_PANNA=$PANNA bash infra/aws/ci/secrets.sh
 ODDS=$(aws ssm get-parameter --name /vega/v2/odds-api-key --query Parameter.Name --output text 2>/dev/null || true)
 TZ=UTC secrets_revision /vega/v2/collect-database-url /vega/v2/calc-database-url /vega/v2/pitchapi-key ${ODDS:+"$ODDS"}
+desired_account=${CUR_ACCOUNT:-false}
+[ ${#account_on[@]} -gt 0 ] && desired_account=true
+desired_panna=${CUR_PANNA:-false}
+[ ${#panna_on[@]} -gt 0 ] && desired_panna=${panna_on[0]#Panna=}
+login_params=(/vega/v2/password-collect /vega/v2/password-calc /vega/v2/password-read)
+[ "$desired_account" = true ] && login_params+=(/vega/v2/password-account)
+[ "$desired_panna" = true ] && login_params+=(/vega/v2/password-panna)
+TZ=UTC logins_revision "$desired_account" "$desired_panna" "${login_params[@]}"
 DIGEST=$(sha256 infra/aws/worker.yaml)
 worker=(ArchiveSourcesBucket="$ARCHIVES" OddsApiKeyParameter="$ODDS" SecretsRevision="$SECRETS" TemplateDigest="$DIGEST" ${account_on[@]+"${account_on[@]}"} ${panna_on[@]+"${panna_on[@]}"})
 
@@ -1039,31 +1062,36 @@ migrate_task() {
 }
 STOP=true
 CAND_SQL_SHA=$(python3 infra/aws/deploy_components.py sql-digest)
-desired_account=${CUR_ACCOUNT:-false}
-[ ${#account_on[@]} -gt 0 ] && desired_account=true
-desired_panna=${CUR_PANNA:-false}
-[ ${#panna_on[@]} -gt 0 ] && desired_panna=${panna_on[0]#Panna=}
 if [ "$FRESH" = false ] && [ "$STATE_PHASE" != stopped ] && [ "$STATE_UNSAFE" = false ] && [ "$STATE_CHANGED" = false ] \
    && [ -n "$CUR_DIGEST" ] && [ "$CUR_DIGEST" = "$DIGEST" ] \
    && [[ $PRIOR_SQL_SHA =~ ^[a-f0-9]{64}$ ]] && [ "$CAND_SQL_SHA" = "$PRIOR_SQL_SHA" ] \
+   && [[ $PRIOR_LOGINS_SHA =~ ^[a-f0-9]{64}$ ]] && [ "$LOGINS_SHA" = "$PRIOR_LOGINS_SHA" ] \
    && [ -n "$CUR_SECRETS" ] && [ "$SECRETS" = "$CUR_SECRETS" ] \
    && [ "${CUR_ACCOUNT:-false}" = "$desired_account" ] && [ "${CUR_PANNA:-false}" = "$desired_panna" ] \
    && [ -n "$CUR_TASK_IMAGE" ] && [ "$CUR_TASK_IMAGE" = "$CUR_IMAGE" ]; then
   STOP=false
-  echo "migrations and logins skipped (sql_sha and secrets unchanged)"
-elif [ "$FRESH" = false ] && [ "$STATE_PHASE" != stopped ] && [ -n "$CUR_DIGEST" ] && [ "$CUR_DIGEST" = "$DIGEST" ]; then
+  echo "migrations and logins skipped (sql_sha, logins_sha and secrets unchanged)"
+elif [ "$FRESH" = false ] && [ "$STATE_PHASE" != stopped ] && [[ $CUR_DIGEST =~ ^[a-f0-9]{64}$ ]] && [ -n "$CUR_IMAGE" ]; then
   MIGRATE_PLAN=unknown MIGRATE_PLAN_REASON=
   mp_out=$(python3 infra/aws/deploy_components.py migrate-plan \
     --git-dir "${VEGA_V2_DEPLOY_GIT_DIR:-}" --deployed-all "$PRIOR_DEPLOYED_ALL" --target "$TAG" \
-    --vector "${V2_VECTOR:-}") && eval "$mp_out"
+    --prior-sql-sha "$PRIOR_SQL_SHA" --vector "${V2_VECTOR:-}") && eval "$mp_out"
   if [ "$MIGRATE_PLAN" = offline ]; then
     echo "a pending migration is not marked '-- vega:online' ($MIGRATE_PLAN_REASON): the worker and the backfill stop for it"
   else
-    # The template is the candidate's: the one-off tasks take its image alone (the previous template, every other
-    # parameter's previous value: the services' task definitions do not change), and its migrations run while the worker
-    # and the backfill collect.
     hold_state
-    previous_template TaskImageTag="$IMAGE" ${account_on[@]+"${account_on[@]}"} ${panna_on[@]+"${panna_on[@]}"}
+    if [ "$CUR_DIGEST" = "$DIGEST" ]; then
+      # The template is the candidate's: the one-off tasks take its image alone (the previous template, every other
+      # parameter's previous value: the services' task definitions do not change), and its migrations run while the worker
+      # and the backfill collect.
+      previous_template TaskImageTag="$IMAGE" ${account_on[@]+"${account_on[@]}"} ${panna_on[@]+"${panna_on[@]}"}
+    else
+      # Post-GH157 stack with a worker.yaml change (DEP-8): apply the new template online with TaskImageTag=$IMAGE while
+      # keeping the running services' ImageTag, SecretsRevision and counts untouched until online migrations succeed.
+      worker_online=(ArchiveSourcesBucket="$ARCHIVES" OddsApiKeyParameter="$ODDS" SecretsRevision="${CUR_SECRETS:-}" TemplateDigest="$DIGEST" ${account_on[@]+"${account_on[@]}"} ${panna_on[@]+"${panna_on[@]}"})
+      stack vega-v2-worker worker.yaml --capabilities CAPABILITY_IAM \
+        --parameter-overrides ImageTag="$CUR_IMAGE" TaskImageTag="$IMAGE" DesiredCount="$CUR_COUNT" BackfillDesiredCount="$CUR_BACKFILL" "${worker_online[@]}"
+    fi
     migrate_task --online
     case "$MIGRATE_CODE" in
       0) STOP=false; echo "migrations applied while the worker and the backfill run" ;;
@@ -1330,6 +1358,6 @@ if [ "$COMPONENTS" = api ]; then
   release_state --done deployed.api="$TAG"
 else
   sql_sha=$(python3 infra/aws/deploy_components.py sql-digest)
-  release_state --done deployed.all="$TAG" deployed.api="$TAG" deployed.worker="$TAG" deployed.alerts="$TAG" deployed.sql_sha="$sql_sha"
+  release_state --done deployed.all="$TAG" deployed.api="$TAG" deployed.worker="$TAG" deployed.alerts="$TAG" deployed.sql_sha="$sql_sha" deployed.logins_sha="$LOGINS_SHA"
 fi
 echo "done"

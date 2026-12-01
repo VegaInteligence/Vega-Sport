@@ -105,7 +105,8 @@ def shell(doc, etag, **extra):
               "STATE_MIGRATE_ASKED": migrate.get("asked", ""), "STATE_MIGRATE_SEEN": migrate.get("seen", ""),
               "STATE_DEPLOYED_ALL": deployed.get("all", ""), "STATE_DEPLOYED_API": deployed.get("api", ""),
               "STATE_DEPLOYED_WORKER": deployed.get("worker", ""), "STATE_DEPLOYED_ALERTS": deployed.get("alerts", ""),
-              "STATE_DEPLOYED_SQL_SHA": deployed.get("sql_sha", ""), **extra}
+              "STATE_DEPLOYED_SQL_SHA": deployed.get("sql_sha", ""),
+              "STATE_DEPLOYED_LOGINS_SHA": deployed.get("logins_sha", ""), **extra}
     return "\n".join(f"{k}={shlex.quote(str(v))}" for k, v in values.items())
 
 
@@ -154,7 +155,7 @@ def update(bucket, owner, etag, changes, done=False, release=False):
             doc["migrate"] = {**(doc.get("migrate") or {}), key.split(".")[1]: int(value)}
         elif key == "migrate" and value in ("", "null"):
             doc["migrate"] = None
-        elif key in ("deployed.all", "deployed.api", "deployed.worker", "deployed.alerts", "deployed.sql_sha"):
+        elif key in ("deployed.all", "deployed.api", "deployed.worker", "deployed.alerts", "deployed.sql_sha", "deployed.logins_sha"):
             doc["deployed"] = {**(doc.get("deployed") or {}), key.split(".")[1]: value}
         else:
             raise Refused(1, f"unknown change {change}")

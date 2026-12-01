@@ -82,8 +82,19 @@ jobs:
       postgres:
         # The base's engine (database.yaml: PostgreSQL 18), with pgvector for the optional migration.
         # PGDATA inside pgvector/pgvector:pg18 is /var/lib/postgresql/18/docker (under /var/lib/postgresql).
+        # Startup initdb flags preload pg_stat_statements without restarting the tmpfs container
+        # and tune ephemeral durability off (backend/panna/db.py sets synchronous_commit=on per session).
         image: pgvector/pgvector:pg18
-        env: {POSTGRES_USER: postgres, POSTGRES_PASSWORD: v2-ci-only, POSTGRES_DB: postgres}
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: v2-ci-only
+          POSTGRES_DB: postgres
+          POSTGRES_INITDB_ARGS: >-
+            -c shared_preload_libraries=pg_stat_statements
+            -c fsync=off
+            -c synchronous_commit=off
+            -c full_page_writes=off
+            -c checkpoint_timeout=1h
         ports: ['5432:5432']
         options: >-
           --tmpfs /var/lib/postgresql:rw,size=2g
@@ -120,22 +131,6 @@ jobs:
             exit 0
           fi
           pip install -r backend/panna/requirements.txt
-      # Ephemeral CI PostgreSQL speed flags (no durability needed on tmpfs; backend/panna/db.py sets synchronous_commit=on per session).
-      - name: Tune ephemeral PostgreSQL for CI speed
-        run: |
-          python -c "import psycopg; c = psycopg.connect('postgresql://postgres:v2-ci-only@127.0.0.1:5432/postgres', autocommit=True); [c.execute(s) for s in ('ALTER SYSTEM SET fsync = off', 'ALTER SYSTEM SET synchronous_commit = off', 'ALTER SYSTEM SET full_page_writes = off', \"ALTER SYSTEM SET checkpoint_timeout = '1h'\")]; c.execute('SELECT pg_reload_conf()')"
-      # The base preloads pg_stat_statements (database.yaml); only the python-* part containing
-      # test_statement_statistics.py needs the service container restarted with it.
-      - name: Preload pg_stat_statements as the base does
-        if: startsWith(matrix.part, 'python-')
-        run: |
-          if ! python backend/ci/python_suites.py "${{ matrix.part }}" --list | grep -q '^test_statement_statistics\.'; then
-            echo "test_statement_statistics not in ${{ matrix.part }}; skipping postgres restart"
-            exit 0
-          fi
-          python -c "import psycopg; c = psycopg.connect('postgresql://postgres:v2-ci-only@127.0.0.1:5432/postgres', autocommit=True); c.execute(\"ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements'\")"
-          docker restart ${{ job.services.postgres.id }}
-          for i in $(seq 1 60); do python -c "import psycopg, sys; c = psycopg.connect('postgresql://postgres:v2-ci-only@127.0.0.1:5432/postgres'); sys.exit(0 if 'pg_stat_statements' in c.execute('SHOW shared_preload_libraries').fetchone()[0] else 1)" && exit 0; sleep 2; done; exit 1
       - name: Disposable test databases
         run: |
           suite="${{ matrix.part }}"
@@ -143,7 +138,7 @@ jobs:
           python backend/ci/test_databases.py --suite "$suite" --part "${{ matrix.part }}" postgresql://postgres:v2-ci-only@127.0.0.1:5432 >> "$GITHUB_ENV"
       # Before the Python and API suites: Python E2E tests read through read_http.mjs (pg). Deploy suites fake npm.
       - name: Read API dependencies
-        if: startsWith(matrix.part, 'api-') || matrix.part == 'api' || startsWith(matrix.part, 'python-')
+        if: startsWith(matrix.part, 'api') || startsWith(matrix.part, 'python-')
         run: npm ci --prefix backend/api
       - name: Python suites
         if: startsWith(matrix.part, 'python-') || startsWith(matrix.part, 'deploy-')
@@ -152,7 +147,7 @@ jobs:
           VEGA_V2_PG_CONTAINER: ${{ job.services.postgres.id }}
         run: python backend/ci/python_suites.py ${{ matrix.part }}
       - name: Read API suites
-        if: startsWith(matrix.part, 'api-') || matrix.part == 'api'
+        if: startsWith(matrix.part, 'api')
         env:
           VEGA_COLD_READ_EVIDENCE: ${{ runner.temp }}/public-reads/cold-reads.json
           VEGA_PUBLIC_READ_COVERAGE: ${{ runner.temp }}/public-reads/contract-reads.jsonl
@@ -165,7 +160,7 @@ jobs:
           fi
           test -s "$VEGA_PUBLIC_READ_COVERAGE"
       - uses: actions/upload-artifact@v7
-        if: always() && (startsWith(matrix.part, 'api-') || matrix.part == 'api')
+        if: always() && startsWith(matrix.part, 'api')
         with:
           name: public-reads-evidence-${{ matrix.part }}
           path: ${{ runner.temp }}/public-reads/

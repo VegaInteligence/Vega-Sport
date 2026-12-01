@@ -571,7 +571,7 @@ class StatementStatisticsTest(unittest.TestCase):
         self.assertNotRegex(logs, r"log-group:/aws/rds/\*")
 
     def test_GH171_ci_preloads_the_module_as_the_base_does(self):
-        self.assertRegex(CI, r"ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements'")
+        self.assertRegex(CI, r"(?:ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements'|-c shared_preload_libraries=pg_stat_statements)")
 
     def test_GH171_l_ci_gives_the_server_s_container_to_the_python_suites(self):
         # Under CI=true a missing prerequisite fails (prerequisites.py): GH171-l reads the service container's log.

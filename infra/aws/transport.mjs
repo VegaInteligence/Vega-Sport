@@ -127,7 +127,7 @@ export const adapt = (route) => async (event) => {
   if (encoding === "br") {
     bytes = await compressBrotli(bytes, {
       params: {
-        [zlibConstants.BROTLI_PARAM_QUALITY]: 4,
+        [zlibConstants.BROTLI_PARAM_QUALITY]: 5,
         [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
         [zlibConstants.BROTLI_PARAM_SIZE_HINT]: bytes.length,
       },
