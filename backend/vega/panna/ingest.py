@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from datetime import timedelta
 import json
 from pathlib import Path
+import re
 
 from psycopg import sql
 import pyarrow.parquet as pq
@@ -506,9 +507,11 @@ def _reconcile_players_two_pass(
                  )"""
         )
     }
-    # P0-2: For unverified Reep links, keep PitchAPI-covered matches EVEN IF another player already set family_provenance='opta'!
+    # P0-2 / R2-P0-3: For unverified Reep links AND Stage 0 unlinked Path A (Case 3C), keep matches with genuine
+    # PitchAPI lineup coverage (family_state='ok' or non-opta family_provenance — NEVER bare calendar provider='pitchapi'!)
+    # EVEN IF another player already set family_provenance='opta'!
     reep_verify_pitch_mids = set(pitch_mids)
-    if reep_unverified_opids:
+    if reep_unverified_opids or reep_index is not None:
         reep_verify_pitch_mids.update(
             r[0]
             for r in conn.execute(
@@ -517,11 +520,6 @@ def _reconcile_players_two_pass(
                    WHERE lp.season_id >= 2021
                      AND (
                        EXISTS (
-                         SELECT 1 FROM core.provider_ids pm
-                         WHERE pm.entity_type = 'match' AND pm.provider = 'pitchapi'
-                           AND pm.entity_id = lp.match_id AND pm.is_current
-                       )
-                       OR EXISTS (
                          SELECT 1 FROM ops.family_state fs
                          WHERE fs.match_id = lp.match_id AND fs.family = 'lineups' AND fs.status = 'ok'
                        )
@@ -583,7 +581,7 @@ def _reconcile_players_two_pass(
                 "player_name": safe_str(cols["player_name"][i]) if has_name else None,
                 "shirt_number": safe_smallint(cols["shirt_number"][i]) if has_shirt else None,
             }
-            if vmid in pitch_mids:
+            if vmid in pitch_mids or (reep_index is not None and vmid in reep_verify_pitch_mids):
                 bucket = unlinked_obs[opid]
                 if len(bucket) < 25:
                     bucket.append(obs)
@@ -2026,50 +2024,64 @@ def load_match_actions(conn, path: Path, *, allow_retired_replay: bool = False) 
 # BLOC D: Frozen Historical Sources (FBref & Understat, 2021 -> April 2026)
 # ---------------------------------------------------------------------------
 
-_EXTERNAL_LEAGUE_ALIASES: dict[str, tuple[str | None, str | None, int | None, str]] = {
-    # code -> (expected_country, expected_kind, expected_tier, canonical_name)
-    "eng": ("ENG", "league", 1, "premier league"),
-    "epl": ("ENG", "league", 1, "premier league"),
-    "premierleague": ("ENG", "league", 1, "premier league"),
-    "eng2": ("ENG", "league", 2, "championship"),
-    "championship": ("ENG", "league", 2, "championship"),
-    "esp": ("ESP", "league", 1, "la liga"),
-    "laliga": ("ESP", "league", 1, "la liga"),
-    "esp2": ("ESP", "league", 2, "laliga 2"),
-    "ger": ("GER", "league", 1, "bundesliga"),
-    "deu": ("GER", "league", 1, "bundesliga"),
-    "bundesliga": ("GER", "league", 1, "bundesliga"),
-    "ger2": ("GER", "league", 2, "2 bundesliga"),
-    "ita": ("ITA", "league", 1, "serie a"),
-    "seriea": ("ITA", "league", 1, "serie a"),
-    "ita2": ("ITA", "league", 2, "serie b"),
-    "fra": ("FRA", "league", 1, "ligue 1"),
-    "ligue1": ("FRA", "league", 1, "ligue 1"),
-    "fra2": ("FRA", "league", 2, "ligue 2"),
-    "ned": ("NED", "league", 1, "eredivisie"),
-    "nld": ("NED", "league", 1, "eredivisie"),
-    "eredivisie": ("NED", "league", 1, "eredivisie"),
-    "por": ("POR", "league", 1, "primeira liga"),
-    "prt": ("POR", "league", 1, "primeira liga"),
-    "bel": ("BEL", "league", 1, "first division a"),
-    "sco": ("SCO", "league", 1, "scottish premiership"),
-    "usa": ("USA", "league", 1, "mls"),
-    "mls": ("USA", "league", 1, "mls"),
-    "bra": ("BRA", "league", 1, "serie a"),
-    "arg": ("ARG", "league", 1, "liga profesional"),
-    "mex": ("MEX", "league", 1, "liga mx"),
-    "rfpl": ("RUS", "league", 1, "russian premier league"),
-    "ucl": (None, "cup", 1, "champions league"),
-    "championsleague": (None, "cup", 1, "champions league"),
-    "uefachampionsleague": (None, "cup", 1, "champions league"),
-    "uel": (None, "cup", 2, "europa league"),
-    "europaleague": (None, "cup", 2, "europa league"),
-    "uefaeuropaleague": (None, "cup", 2, "europa league"),
-    "uecl": (None, "cup", 3, "conference league"),
-    "conferenceleague": (None, "cup", 3, "conference league"),
-    "facup": ("ENG", "cup", 1, "fa cup"),
-    "worldcup": (None, "international", 1, "world cup"),
+_EXTERNAL_LEAGUE_ALIASES: dict[str, tuple[str | None, str | None, int | None, tuple[str, ...]]] = {
+    # normalized code -> (expected_country, expected_kind, expected_tier, canonical_name_tokens)
+    "eng": ("ENG", "league", 1, ("premierleague",)),
+    "epl": ("ENG", "league", 1, ("premierleague",)),
+    "premierleague": ("ENG", "league", 1, ("premierleague",)),
+    "eng2": ("ENG", "league", 2, ("championship",)),
+    "championship": ("ENG", "league", 2, ("championship",)),
+    "esp": ("ESP", "league", 1, ("laliga",)),
+    "laliga": ("ESP", "league", 1, ("laliga",)),
+    "esp2": ("ESP", "league", 2, ("laliga2", "segunda")),
+    "ger": ("GER", "league", 1, ("bundesliga",)),
+    "deu": ("GER", "league", 1, ("bundesliga",)),
+    "bundesliga": ("GER", "league", 1, ("bundesliga",)),
+    "ger2": ("GER", "league", 2, ("2bundesliga",)),
+    "ita": ("ITA", "league", 1, ("seriea",)),
+    "seriea": ("ITA", "league", 1, ("seriea",)),
+    "ita2": ("ITA", "league", 2, ("serieb",)),
+    "fra": ("FRA", "league", 1, ("ligue1",)),
+    "ligue1": ("FRA", "league", 1, ("ligue1",)),
+    "fra2": ("FRA", "league", 2, ("ligue2",)),
+    "ned": ("NED", "league", 1, ("eredivisie",)),
+    "nld": ("NED", "league", 1, ("eredivisie",)),
+    "eredivisie": ("NED", "league", 1, ("eredivisie",)),
+    "por": ("POR", "league", 1, ("primeiraliga", "ligaportugal")),
+    "prt": ("POR", "league", 1, ("primeiraliga", "ligaportugal")),
+    "primeiraliga": ("POR", "league", 1, ("primeiraliga", "ligaportugal")),
+    "bel": ("BEL", "league", 1, ("firstdivisiona", "proleague", "jupiler")),
+    "sco": ("SCO", "league", 1, ("scottishpremiership", "premiership")),
+    "usa": ("USA", "league", 1, ("mls", "majorleaguesoccer")),
+    "mls": ("USA", "league", 1, ("mls", "majorleaguesoccer")),
+    "bra": ("BRA", "league", 1, ("seriea", "brasileir")),
+    "arg": ("ARG", "league", 1, ("ligaprofesional", "primeradivision")),
+    "mex": ("MEX", "league", 1, ("ligamx",)),
+    "rfpl": ("RUS", "league", 1, ("russianpremierleague", "premierliga")),
+    "ucl": (None, "cup", 1, ("championsleague",)),
+    "championsleague": (None, "cup", 1, ("championsleague",)),
+    "uefachampionsleague": (None, "cup", 1, ("championsleague",)),
+    "uel": (None, "cup", 2, ("europaleague",)),
+    "europaleague": (None, "cup", 2, ("europaleague",)),
+    "uefaeuropaleague": (None, "cup", 2, ("europaleague",)),
+    "uecl": (None, "cup", 3, ("conferenceleague",)),
+    "conferenceleague": (None, "cup", 3, ("conferenceleague",)),
+    "uefaconferenceleague": (None, "cup", 3, ("conferenceleague",)),
+    "facup": ("ENG", "cup", 1, ("facup",)),
+    "eflcup": ("ENG", "cup", 1, ("eflcup", "carabaocup", "leaguecup")),
+    "carabaocup": ("ENG", "cup", 1, ("eflcup", "carabaocup", "leaguecup")),
+    "leaguecup": ("ENG", "cup", 1, ("eflcup", "carabaocup", "leaguecup")),
+    "wc": (None, "international", 1, ("worldcup",)),
+    "worldcup": (None, "international", 1, ("worldcup",)),
+    "fifaworldcup": (None, "international", 1, ("worldcup",)),
+    "euro": (None, "international", 1, ("euro", "europeanchampionship")),
+    "uefaeuro": (None, "international", 1, ("euro", "europeanchampionship")),
+    "uefaeuros": (None, "international", 1, ("euro", "europeanchampionship")),
+    "europeanchampionship": (None, "international", 1, ("euro", "europeanchampionship")),
 }
+_EXT_LEAGUE_PREFIX_RE = re.compile(r"^([A-Za-z]{2,3})-(.+)$")
+_EXT_CUP_KW_RE = re.compile(r"\b(?:cup|copa|coppa|coupe|pokal|ta[cç]a|beker|trophy|shield|supercup|supercopa|supercoppa)\b", re.IGNORECASE)
+_EXT_LEAGUE_KW_RE = re.compile(r"\b(?:league|liga|bundesliga|serie\s+[ab]|ligue\s+[12]|eredivisie|premiership|championship|division)\b", re.IGNORECASE)
 
 
 def _external_league_compatible(
@@ -2079,35 +2091,77 @@ def _external_league_compatible(
     comp_kind: str | None,
     comp_tier: int | None,
 ) -> bool:
-    """Verify FBref/Understat league label is compatible with the Vega match's competition (P1-3)."""
+    """Verify FBref/Understat league label is compatible with the Vega match's competition (P1-3 / R2-P0-1)."""
     if not ext_league:
         return True
-    from .catalog import COMPETITIONS
-    from .reep import countries_compatible
+    from .catalog import COMPETITIONS, FBREF_LEAGUE_TO_OPTA, UNDERSTAT_LEAGUE_TO_OPTA
+    from .reep import _canonical_country_code, countries_compatible, is_womens_text
 
-    key = normalize(ext_league)
+    # Women's competition parity: men's external labels like 'ENG'/'ENG-Premier League' NEVER match WSL!
+    if comp_name and is_womens_text(ext_league) != is_womens_text(comp_name):
+        return False
+
+    raw = ext_league.strip()
+    key = normalize(raw)
+    prefix_cc: str | None = None
+    rest_raw = raw
+
+    # Check exact normalized aliases and known Opta/FBref/Understat codes FIRST before prefix stripping!
     spec = _EXTERNAL_LEAGUE_ALIASES.get(key)
-    if spec is None and ext_league in COMPETITIONS:
-        cname, cc, ck, ctier, *_ = COMPETITIONS[ext_league]
-        spec = (cc, ck, ctier, normalize(cname))
+    if spec is None:
+        opta_code = (
+            raw if raw in COMPETITIONS
+            else FBREF_LEAGUE_TO_OPTA.get(raw) or UNDERSTAT_LEAGUE_TO_OPTA.get(raw)
+        )
+        if opta_code and opta_code in COMPETITIONS:
+            cname, cc, ck, ctier, *_ = COMPETITIONS[opta_code]
+            spec = (cc, ck, ctier, (normalize(cname),))
+    if spec is None:
+        m_pref = _EXT_LEAGUE_PREFIX_RE.match(raw)
+        if m_pref:
+            cand_cc = m_pref.group(1).upper()
+            if cand_cc == "INT":
+                rest_raw = m_pref.group(2).strip()
+            elif _canonical_country_code(cand_cc) is not None:
+                prefix_cc = cand_cc
+                rest_raw = m_pref.group(2).strip()
+        rest_key = normalize(rest_raw)
+        if rest_key != key:
+            spec = _EXTERNAL_LEAGUE_ALIASES.get(rest_key)
+    else:
+        rest_key = key
+
     if spec is not None:
-        exp_cc, exp_kind, exp_tier, exp_name = spec
+        exp_cc, exp_kind, exp_tier, exp_names = spec
+        # Prefer explicit country prefix (e.g. 'BRA-Serie A' vs 'ITA-Serie A') when present
+        eff_cc = prefix_cc or exp_cc
         if exp_kind and comp_kind and comp_kind != exp_kind:
             return False
-        if exp_cc and comp_country and not countries_compatible(exp_cc, comp_country):
+        if eff_cc and comp_country and not countries_compatible(eff_cc, comp_country):
             return False
         if exp_kind == "league" and exp_tier is not None and comp_tier is not None and comp_tier != exp_tier:
             return False
         if exp_kind in ("cup", "international") and comp_name:
             cn = normalize(comp_name)
-            if exp_name not in cn and cn not in exp_name:
+            if not any(en in cn or cn in en for en in exp_names):
                 return False
         return True
-    # Unknown league label: if both present, avoid linking across obviously incompatible cup vs league
+
+    # Unknown league label: check explicit country prefix, cup-vs-league kind mismatch, and name overlap (never fail open!)
+    if prefix_cc and comp_country and not countries_compatible(prefix_cc, comp_country):
+        return False
+    is_cup_lbl = bool(_EXT_CUP_KW_RE.search(rest_raw))
+    is_league_lbl = bool(_EXT_LEAGUE_KW_RE.search(rest_raw)) and not is_cup_lbl
+    if is_cup_lbl and comp_kind == "league":
+        return False
+    if is_league_lbl and comp_kind == "cup":
+        return False
     if comp_name:
         cn = normalize(comp_name)
-        if key in cn or cn in key:
+        if rest_key and cn and (rest_key in cn or cn in rest_key or key in cn or cn in key):
             return True
+        if is_cup_lbl or is_league_lbl or prefix_cc:
+            return False
     return True
 
 
@@ -2601,7 +2655,9 @@ def load_fbref_asset(conn, asset_name: str, path: Path, *, reep_index=None) -> t
             opta_pmap = _opta_player_map(conn)
             matched_mids = sorted({mmap_fb[fbid][0] for fbid, _s, _c in captain_obs if fbid in mmap_fb and mmap_fb[fbid][0] not in pn55_mids})
             if matched_mids:
-                # Restrict captain verification strictly to independent non-Opta lineups (P0-3)!
+                # R2-P0-2: Gate on independent PitchAPI lineup coverage (ops.family_state='ok' or non-opta provenance),
+                # NOT excluding ops.family_provenance='opta' which load_lineups writes on PitchAPI matches during run_sync!
+                # Reep-created Opta player keys are separately blocked below via reep_created_players (PN-57 non-circularity).
                 captains = {
                     (r[0], r[1], r[2])
                     for r in conn.execute(
@@ -2612,10 +2668,6 @@ def load_fbref_asset(conn, asset_name: str, path: Path, *, reep_index=None) -> t
                            LEFT JOIN core.teams t ON t.id = lp.team_id
                            LEFT JOIN core.players p ON p.id = lp.player_id
                            WHERE lp.match_id = ANY(%s) AND lp.is_captain = true
-                             AND NOT EXISTS (
-                               SELECT 1 FROM ops.family_provenance fp
-                               WHERE fp.match_id = lp.match_id AND fp.family = 'lineups' AND fp.provider = 'opta'
-                             )
                              AND (
                                EXISTS (
                                  SELECT 1 FROM ops.family_state fs
@@ -2912,8 +2964,8 @@ def load_understat_asset(conn, asset_name: str, path: Path, *, reep_index=None) 
             if r[0] not in q_us_players
         }
         # Verified lineup presence per (vmid, vtid):
-        # - pitch_lineup_pids_by_mt: strictly independent non-Opta lineups (P0-3!)
-        # - lineup_pids_by_mt: full verified lineups for existing Understat links & non-Reep Opta anchors
+        # R2-P0-2: Gate pitch_lineup_pids_by_mt on independent PitchAPI lineup coverage (family_state='ok' or non-opta provenance),
+        # NOT excluding ops.family_provenance='opta' written by load_lineups during standard run_sync!
         pitch_lineup_pids_by_mt: dict[tuple[int, int], set[int]] = defaultdict(set)
         lineup_pids_by_mt: dict[tuple[int, int], set[int]] = defaultdict(set)
         for mid, tid, pid in conn.execute(
@@ -2924,10 +2976,6 @@ def load_understat_asset(conn, asset_name: str, path: Path, *, reep_index=None) 
                LEFT JOIN core.teams t ON t.id = lp.team_id
                LEFT JOIN core.players p ON p.id = lp.player_id
                WHERE lp.match_id = ANY(%s)
-                 AND NOT EXISTS (
-                   SELECT 1 FROM ops.family_provenance fp
-                   WHERE fp.match_id = lp.match_id AND fp.family = 'lineups' AND fp.provider = 'opta'
-                 )
                  AND (
                    EXISTS (
                      SELECT 1 FROM ops.family_state fs

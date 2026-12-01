@@ -382,12 +382,49 @@ _UNMARKED_RESERVES = frozenset(
         "jong fc utrecht",
     )
 )
+_SENIOR_ROMAN_ALLOWLIST = frozenset(
+    normalize(x)
+    for x in (
+        "willem ii",
+        "willem ii tilburg",
+    )
+)
 _WOMENS_SIGNAL_RE = re.compile(
     r"(?:\b(?:women'?s?|woman|ladies|wfc|fcw|femminile|f[eé]minines?|f[eé]minin|frauen|femenino|femenina|femenil|feminino|damer|damallsvenskan|kvindeliga|toppserien|vrouwen|wsl|nwsl|uwcl|wwc|liga[\s_]f|arkema|frauen[\s_-]bundesliga|serie[\s_]a[\s_]femminile)\b|\(w\))",
     re.IGNORECASE,
 )
 
-# ISO-3166-1 alpha-3 / alpha-2 <-> FIFA / Vega country code canonicalization (P2-7)
+# ISO-3166-1 alpha-2 / alpha-3 <-> FIFA / Vega country code canonicalization (P2-7 / R2-P2-2)
+_ISO2_TO_FIFA: dict[str, str] = {
+    "AD": "AND", "AE": "UAE", "AF": "AFG", "AL": "ALB", "AM": "ARM", "AO": "ANG",
+    "AR": "ARG", "AT": "AUT", "AU": "AUS", "AZ": "AZE", "BA": "BIH", "BE": "BEL",
+    "BF": "BFA", "BG": "BUL", "BH": "BHR", "BI": "BDI", "BJ": "BEN", "BO": "BOL",
+    "BR": "BRA", "BW": "BOT", "BY": "BLR", "CA": "CAN", "CD": "COD", "CF": "CTA",
+    "CG": "CGO", "CH": "SUI", "CI": "CIV", "CL": "CHI", "CM": "CMR", "CN": "CHN",
+    "CO": "COL", "CR": "CRC", "CU": "CUB", "CV": "CPV", "CY": "CYP", "CZ": "CZE",
+    "DE": "GER", "DK": "DEN", "DO": "DOM", "DZ": "ALG", "EC": "ECU", "EE": "EST",
+    "EG": "EGY", "ES": "ESP", "ET": "ETH", "FI": "FIN", "FJ": "FIJ", "FO": "FRO",
+    "FR": "FRA", "GA": "GAB", "GB": "GBR", "GE": "GEO", "GH": "GHA", "GI": "GIB",
+    "GM": "GAM", "GN": "GUI", "GQ": "EQG", "GR": "GRE", "GT": "GUA", "GW": "GNB",
+    "HK": "HKG", "HN": "HON", "HR": "CRO", "HT": "HAI", "HU": "HUN", "ID": "IDN",
+    "IE": "IRL", "IL": "ISR", "IN": "IND", "IQ": "IRQ", "IR": "IRN", "IS": "ISL",
+    "IT": "ITA", "JM": "JAM", "JO": "JOR", "JP": "JPN", "KE": "KEN", "KG": "KGZ",
+    "KH": "CAM", "KM": "COM", "KP": "PRK", "KR": "KOR", "KW": "KUW", "KZ": "KAZ",
+    "LB": "LBN", "LI": "LIE", "LK": "SRI", "LR": "LBR", "LS": "LES", "LT": "LTU",
+    "LU": "LUX", "LV": "LVA", "LY": "LBY", "MA": "MAR", "MD": "MDA", "ME": "MNE",
+    "MG": "MAD", "MK": "MKD", "ML": "MLI", "MM": "MYA", "MN": "MNG", "MR": "MTN",
+    "MT": "MLT", "MU": "MRI", "MW": "MWI", "MX": "MEX", "MY": "MAS", "MZ": "MOZ",
+    "NA": "NAM", "NE": "NIG", "NG": "NGA", "NI": "NCA", "NL": "NED", "NO": "NOR",
+    "NP": "NEP", "NZ": "NZL", "OM": "OMA", "PA": "PAN", "PE": "PER", "PH": "PHI",
+    "PK": "PAK", "PL": "POL", "PR": "PUR", "PS": "PLE", "PT": "POR", "PY": "PAR",
+    "QA": "QAT", "RO": "ROU", "RS": "SRB", "RU": "RUS", "RW": "RWA", "SA": "KSA",
+    "SB": "SOL", "SD": "SDN", "SE": "SWE", "SG": "SIN", "SI": "SLO", "SK": "SVK",
+    "SL": "SLE", "SM": "SMR", "SN": "SEN", "SO": "SOM", "SR": "SUR", "SV": "SLV",
+    "SY": "SYR", "TD": "CHA", "TG": "TOG", "TH": "THA", "TJ": "TJK", "TM": "TKM",
+    "TN": "TUN", "TR": "TUR", "TT": "TRI", "TW": "TPE", "TZ": "TAN", "UA": "UKR",
+    "UG": "UGA", "US": "USA", "UY": "URU", "UZ": "UZB", "VE": "VEN", "VN": "VIE",
+    "VU": "VAN", "XK": "KOS", "YE": "YEM", "ZA": "RSA", "ZM": "ZAM", "ZW": "ZIM",
+}
 _ISO_TO_FIFA: dict[str, str] = {
     "DEU": "GER", "NLD": "NED", "PRT": "POR", "CHE": "SUI", "HRV": "CRO",
     "DNK": "DEN", "GRC": "GRE", "SVN": "SLO", "BGR": "BUL", "ZAF": "RSA",
@@ -407,33 +444,36 @@ _ISO_TO_FIFA: dict[str, str] = {
 _UK_HOME_NATIONS = frozenset({"GBR", "ENG", "SCO", "WAL", "NIR"})
 
 
-def _canonical_country_group(code: str | None) -> frozenset[str] | None:
+def _canonical_country_code(code: str | None) -> str | None:
     if not code:
         return None
-    norm = normalize_country_code(code)
+    raw = str(code).strip().upper()
+    if not raw:
+        return None
+    if len(raw) == 2 and raw in _ISO2_TO_FIFA:
+        return _ISO2_TO_FIFA[raw]
+    norm = normalize_country_code(raw)
     if not norm:
         return None
-    canon = _ISO_TO_FIFA.get(norm, norm)
-    if canon in _UK_HOME_NATIONS:
-        return _UK_HOME_NATIONS
-    # Keep both FIFA and ISO3 equivalents in group where Vega may store either
-    equiv = {norm, canon}
-    for iso, fifa in _ISO_TO_FIFA.items():
-        if fifa == canon or iso == canon:
-            equiv.add(iso)
-            equiv.add(fifa)
-    return frozenset(equiv)
+    return _ISO_TO_FIFA.get(norm, norm)
 
 
 def countries_compatible(code_a: str | None, code_b: str | None) -> bool:
-    """ISO2/ISO3 <-> FIFA compatible country comparison (incl. GBR <-> ENG/SCO/WAL/NIR, P2-7)."""
+    """ISO2/ISO3 <-> FIFA compatible country comparison (GBR <-> UK home nations & ENG <-> WAL only, R2-P2-2)."""
     if not code_a or not code_b:
         return True
-    ga = _canonical_country_group(code_a)
-    gb = _canonical_country_group(code_b)
-    if not ga or not gb:
+    ca = _canonical_country_code(code_a)
+    cb = _canonical_country_code(code_b)
+    if not ca or not cb:
         return True
-    return bool(ga & gb)
+    if ca == cb:
+        return True
+    if (ca == "GBR" and cb in _UK_HOME_NATIONS) or (cb == "GBR" and ca in _UK_HOME_NATIONS):
+        return True
+    # Welsh clubs (Cardiff, Swansea, Wrexham, Newport) compete in the English league pyramid
+    if {ca, cb} == {"ENG", "WAL"}:
+        return True
+    return False
 
 
 def extract_team_age_band(name: str | None) -> str:
@@ -442,6 +482,8 @@ def extract_team_age_band(name: str | None) -> str:
     if not raw:
         return "senior"
     norm = normalize(raw)
+    if norm in _SENIOR_ROMAN_ALLOWLIST:
+        return "senior"
     m_age = _AGE_BAND_RE.search(raw)
     if m_age:
         return f"u{m_age.group(1)}"
@@ -492,7 +534,7 @@ def reep_gender_compatible(
     *,
     corroborated: bool,
 ) -> bool:
-    """Strict tri-state gender compatibility (PN-58): Reep None is 'unknown', NEVER defaulted to 'men'."""
+    """Strict tri-state gender compatibility for teams (PN-58): Reep None is 'unknown', NEVER defaulted to 'men'."""
     if reep_gender == "women":
         return opta_gender == "women" and vega_gender == "women"
     if reep_gender == "men":
@@ -504,6 +546,35 @@ def reep_gender_compatible(
         if opta_gender != vega_gender:
             return False
     return bool(corroborated)
+
+
+def reep_player_gender_compatible(
+    reep_gender: str | None,
+    opta_gender: str | None,
+    vega_gender: str | None,
+    *,
+    corroborated: bool,
+) -> tuple[bool, bool]:
+    """Tri-state player gender compatibility returning (compatible, is_hard_contradiction) (R2-P1-1).
+
+    core.players has no gender column, so a women's player seeded with 0 prior Vega matches has vega_gender=None;
+    reep_gender='women' + opta_gender='women' + vega_gender=None is valid (NOT a contradiction)!
+    Only explicit men-vs-women contradictions return is_hard_contradiction=True (for global_vetoed_pairs).
+    """
+    if opta_gender and vega_gender and opta_gender != vega_gender:
+        return False, True
+    if reep_gender == "women":
+        if opta_gender == "men" or vega_gender == "men":
+            return False, True
+        if opta_gender == "women" or vega_gender == "women":
+            return True, False
+        return bool(corroborated), False
+    if reep_gender == "men":
+        if opta_gender == "women" or vega_gender == "women":
+            return False, True
+        return True, False
+    # reep_gender is None (unknown)
+    return bool(corroborated), False
 
 
 def is_placeholder_dob(d: date | None) -> bool:
@@ -1444,56 +1515,57 @@ def load_quarantined_reep_keys(conn, entity_type: str, target_provider: str) -> 
 
 
 def load_unverified_reep_opta_players(conn) -> set[str]:
-    """Return active Stage 0 Reep Opta player keys that have NOT yet been verified on a PitchAPI lineup match (P0-2).
+    """Return active Stage 0 Reep Opta player keys that have NOT yet been explicitly PitchAPI-lineup verified (R2-P0-3).
 
-    An Opta-only cup match's core.opta_lineup_details row does NOT verify a bio-only/Path-B Reep link;
-    verification requires a shared PitchAPI-covered match where core.lineup_players AND core.opta_lineup_details
-    agree on (match_id, team_id, player_id) with zero positive shirt conflict!
-    """
-    verified_sql = """
-        EXISTS (
-          SELECT 1
-          FROM core.opta_lineup_details o
-          JOIN core.lineup_players lp
-            ON lp.season_id = o.season_id AND lp.match_id = o.match_id
-           AND lp.team_id = o.team_id AND lp.player_id = o.player_id
-          WHERE o.player_id = {eid_col}
-            AND (
-              EXISTS (
-                SELECT 1 FROM core.provider_ids pm
-                WHERE pm.entity_type = 'match' AND pm.provider = 'pitchapi'
-                  AND pm.entity_id = o.match_id AND pm.is_current
-              )
-              OR EXISTS (
-                SELECT 1 FROM ops.family_state fs
-                WHERE fs.match_id = o.match_id AND fs.family = 'lineups' AND fs.status = 'ok'
-              )
-              OR EXISTS (
-                SELECT 1 FROM ops.family_provenance fp
-                WHERE fp.match_id = o.match_id AND fp.family = 'lineups' AND fp.provider <> 'opta'
-              )
-            )
-        )
+    NEVER infers verification retrospectively from core.opta_lineup_details JOIN core.lineup_players (because
+    load_lineups writes BOTH tables!). Relies strictly on ops.reep_links.lineup_verified (and ops.provider_links.evidence <= 0),
+    which flips true ONLY when Path A or reconcile_players_for_appearances confirms same_team_shirt_checked >= 1 against
+    a pre-existing un-overwritten PitchAPI core.lineup_players row BEFORE load_lineups writes.
     """
     out: set[str] = set()
     if _has_reep_links_table(conn):
         for (okey,) in conn.execute(
-            f"""SELECT rl.target_key
-                FROM ops.reep_links rl
-                WHERE rl.entity_type = 'player' AND rl.target_provider = 'opta' AND rl.status = 'active'
-                  AND NOT {verified_sql.format(eid_col='rl.entity_id')}"""
+            """SELECT target_key
+               FROM ops.reep_links
+               WHERE entity_type = 'player' AND target_provider = 'opta'
+                 AND status = 'active' AND NOT lineup_verified"""
         ):
             out.add(okey)
     for (okey,) in conn.execute(
-        f"""SELECT pl.provider_key
-            FROM ops.provider_links pl
-            WHERE pl.entity_type = 'player' AND pl.provider = 'opta'
-              AND pl.rule = %s AND pl.quarantined_at IS NULL
-              AND NOT {verified_sql.format(eid_col='pl.entity_id')}""",
+        """SELECT pl.provider_key
+           FROM ops.provider_links pl
+           WHERE pl.entity_type = 'player' AND pl.provider = 'opta'
+             AND pl.rule = %s AND pl.quarantined_at IS NULL
+             AND coalesce(pl.evidence, 0) <= 0""",
         (RULE_REEP_BRIDGE,),
     ):
         out.add(okey)
     return out
+
+
+def mark_reep_player_lineup_verified(
+    conn,
+    opta_pid: str,
+    entity_id: int,
+    verified_matches: int = 1,
+) -> None:
+    """Explicitly mark a Stage 0 Reep Opta player link as PitchAPI-lineup verified (R2-P0-3)."""
+    if _has_reep_links_table(conn):
+        conn.execute(
+            """UPDATE ops.reep_links
+               SET lineup_verified = true, updated_at = now()
+               WHERE entity_type = 'player' AND target_provider = 'opta'
+                 AND target_key = %s AND entity_id = %s AND status = 'active'""",
+            (opta_pid, entity_id),
+        )
+    conn.execute(
+        """UPDATE ops.provider_links
+           SET evidence = GREATEST(coalesce(evidence, 0), %s)
+           WHERE entity_type = 'player' AND provider = 'opta'
+             AND provider_key = %s AND entity_id = %s
+             AND rule = %s AND quarantined_at IS NULL""",
+        (max(1, int(verified_matches)), opta_pid, entity_id, RULE_REEP_BRIDGE),
+    )
 
 
 @dataclass
@@ -1677,6 +1749,7 @@ def claim_reep_link(
     check_pn55_match: bool = False,
     check_pn55_team: bool = False,
     record_discrepancy_review: bool = True,
+    lineup_verified: bool = False,
 ) -> ClaimResult:
     """Atomically claim core.provider_ids with RETURNING under entity/match lock (PN-59).
 
@@ -1727,15 +1800,11 @@ def claim_reep_link(
                 ).fetchone()
                 if not m_row:
                     return ClaimResult(claimed=False, reason="merged_or_missing")
-                # P1-3: If match moved editions concurrently before FOR UPDATE, re-verify its locked live edition!
-                if m_row[2] != ed_id and m_row[2] is not None:
-                    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"fixture_ed:{m_row[2]}",))
-                    cs_row2 = conn.execute(
-                        "SELECT archive_key, cup_key FROM core.competition_seasons WHERE id = %s FOR SHARE",
-                        (m_row[2],),
-                    ).fetchone()
-                    if check_pn55_match and cs_row2 and (cs_row2[0] is not None or cs_row2[1] is not None):
-                        return ClaimResult(claimed=False, reason="archive_boundary_skip")
+                # R2-P2-1: If match moved editions concurrently before FOR UPDATE, NEVER acquire a second
+                # edition advisory lock / competition_seasons FOR SHARE while holding core.matches FOR UPDATE!
+                # Return cleanly so the savepoint releases core.matches FOR UPDATE without lock-order inversion.
+                if m_row[2] != ed_id:
+                    return ClaimResult(claimed=False, reason="edition_moved_retry")
                 if check_pn55_match:
                     if (
                         m_row[0] is not None
@@ -1793,8 +1862,8 @@ def claim_reep_link(
                         """INSERT INTO ops.reep_links
                              (entity_type, target_provider, target_key, entity_id, reep_id,
                               release_stamp, release_sha256, direction, anchor_tier,
-                              anchor_provider, anchor_key, status, updated_at)
-                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'active', now())
+                              anchor_provider, anchor_key, status, lineup_verified, updated_at)
+                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'active', %s, now())
                            ON CONFLICT (entity_type, target_provider, target_key) DO UPDATE
                            SET entity_id = EXCLUDED.entity_id,
                                reep_id = EXCLUDED.reep_id,
@@ -1806,12 +1875,13 @@ def claim_reep_link(
                                anchor_key = EXCLUDED.anchor_key,
                                status = 'active',
                                status_reason = NULL,
+                               lineup_verified = ops.reep_links.lineup_verified OR EXCLUDED.lineup_verified,
                                updated_at = now()
                            WHERE ops.reep_links.status <> 'quarantined'""",
                         (
                             entity_type, target_provider, target_key, claimed_eid, reep_id,
                             release_stamp, release_sha256, direction, anchor_tier,
-                            anchor_provider, anchor_key,
+                            anchor_provider, anchor_key, bool(lineup_verified),
                         ),
                     )
                 return ClaimResult(claimed=True, entity_id=claimed_eid, reason="claimed")
@@ -1850,6 +1920,9 @@ def claim_reep_link(
                 )
             return ClaimResult(claimed=False, entity_id=entity_id, reason="entity_already_has_provider")
     except psycopg.Error as exc:
+        # R2-P2-3: Never swallow a dead/broken DB connection as db_error!
+        if getattr(conn, "closed", False) or getattr(conn, "broken", False):
+            raise
         # Savepoint rolled back cleanly without aborting enclosing transaction (PN-60 / spec §3.4)
         return ClaimResult(claimed=False, reason=f"db_error:{type(exc).__name__}")
 

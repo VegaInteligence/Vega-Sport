@@ -247,7 +247,7 @@ class ReepBridgeE2ETest(unittest.TestCase):
                 "entity_type", "target_provider", "target_key", "entity_id",
                 "reep_id", "release_stamp", "release_sha256",
                 "direction", "anchor_tier", "anchor_provider", "anchor_key",
-                "status", "status_reason", "created_at", "updated_at",
+                "status", "status_reason", "lineup_verified", "created_at", "updated_at",
             ],
         )
 
@@ -3007,6 +3007,535 @@ class ReepBridgeE2ETest(unittest.TestCase):
             self.assertFalse(bad_res.claimed)
             # Enclosing transaction is STILL alive and usable!
             self.assertEqual(self.db.execute("SELECT 1").fetchone()[0], 1)
+
+    # ------------------------------------------------------------------
+    # 20. Round 3 R2-P0-1: _external_league_compatible cups/international,
+    #     <CC>-<League> prefixed FBref labels, and women's parity
+    # ------------------------------------------------------------------
+    def test_r3_p0_1_external_league_cups_prefixed_labels_and_womens_parity(self):
+        from vega.panna import reep
+        from vega.panna.ingest import _external_league_compatible, load_fbref_asset
+
+        # Unit matrix on real FBref/Understat codes & prefixed labels
+        self.assertTrue(_external_league_compatible("UCL", "UEFA Champions League", None, "cup", 1))
+        self.assertTrue(_external_league_compatible("UEL", "UEFA Europa League", None, "cup", 2))
+        self.assertTrue(_external_league_compatible("UECL", "UEFA Conference League", None, "cup", 3))
+        self.assertTrue(_external_league_compatible("FA_CUP", "FA Cup", "ENG", "cup", 1))
+        self.assertTrue(_external_league_compatible("EFL_CUP", "EFL Cup", "ENG", "cup", 1))
+        self.assertTrue(_external_league_compatible("World_Cup", "FIFA World Cup", None, "international", 1))
+        self.assertTrue(_external_league_compatible("WC", "FIFA World Cup", None, "international", 1))
+        self.assertTrue(_external_league_compatible("EURO", "UEFA European Championship", None, "international", 1))
+        self.assertTrue(_external_league_compatible("ENG-Premier League", "Premier League", "ENG", "league", 1))
+        self.assertTrue(_external_league_compatible("INT-Champions League", "UEFA Champions League", None, "cup", 1))
+        self.assertTrue(_external_league_compatible("BRA-Serie A", "Serie A", "BRA", "league", 1))
+        self.assertFalse(_external_league_compatible("BRA-Serie A", "Serie A", "ITA", "league", 1))
+        # Must reject cross-kind / women's mismatches!
+        self.assertFalse(_external_league_compatible("ENG-Premier League", "FA Cup", "ENG", "cup", 1))
+        self.assertFalse(_external_league_compatible("ENG", "Women's Super League", "ENG", "league", 1))
+        self.assertFalse(_external_league_compatible("ENG-Premier League", "Women's Super League", "ENG", "league", 1))
+
+        # Live PG 18.3 proof: load_fbref_asset bridges BOTH UCL and FA_CUP matches cleanly!
+        store = self._seed_countries_and_season("2025/2026")
+        with self.db.transaction():
+            c_ucl = store.entity("competition", "l_ucl20", {"name": "UEFA Champions League", "country_code": None, "kind": "cup", "tier": 1})
+            ed_ucl, _ = store.edition(c_ucl, "2025/2026")
+            c_fac = store.entity("competition", "l_fac20", {"name": "FA Cup", "country_code": "ENG", "kind": "cup", "tier": 1})
+            ed_fac, _ = store.edition(c_fac, "2025/2026")
+            t_h = store.entity("team", "t_h20", {"name": "Arsenal", "country_code": "ENG", "is_national": False})
+            t_a = store.entity("team", "t_a20", {"name": "Chelsea", "country_code": "ENG", "is_national": False})
+            m_ucl = self.db.execute(
+                """INSERT INTO core.matches(competition_season_id, season_id, match_date, status, home_team_id, away_team_id, home_score, away_score, source)
+                   VALUES (%s, 2025, '2025-11-04', 'finished', %s, %s, 2, 0, 'pitchapi') RETURNING id""",
+                (ed_ucl, t_h, t_a),
+            ).fetchone()[0]
+            m_fac = self.db.execute(
+                """INSERT INTO core.matches(competition_season_id, season_id, match_date, status, home_team_id, away_team_id, home_score, away_score, source)
+                   VALUES (%s, 2025, '2025-11-08', 'finished', %s, %s, 1, 1, 'pitchapi') RETURNING id""",
+                (ed_fac, t_h, t_a),
+            ).fetchone()[0]
+            self.db.execute(
+                """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+                   VALUES ('match','opta','optamucl0000000000000020',%s,true),
+                          ('match','opta','optamfac0000000000000020',%s,true)""",
+                (m_ucl, m_fac),
+            )
+
+        rdir, rel_sha = _build_reep_release_dir(
+            self.tmp / "reep_20",
+            entities=[
+                ("R_MUCL20", "match", "Arsenal vs Chelsea", None, None),
+                ("R_MFAC20", "match", "Arsenal vs Chelsea", None, None),
+            ],
+            bridges=[
+                ("R_MUCL20", "opta", "match", "optamucl0000000000000020", "match"),
+                ("R_MUCL20", "fbref", "match", "aa201111", "match"),
+                ("R_MFAC20", "opta", "match", "optamfac0000000000000020", "match"),
+                ("R_MFAC20", "fbref", "match", "aa202222", "match"),
+            ],
+        )
+        rf = reep.verify_and_prepare_reep_dir(reep_dir=rdir, expected_stamp="2026-11-23.1", expected_release_sha256=rel_sha)
+        idx = reep.build_reep_index(rf)
+
+        fb_meta = _write_parquet(self.tmp / "fb20", "metadata.parquet", {
+            "fbref_id": ["aa201111", "aa202222"],
+            "match_date": ["2025-11-04", "2025-11-08"],
+            "league": ["UCL", "FA_CUP"],
+            "season": ["2025-2026", "2025-2026"],
+            "home_team": ["Arsenal", "Arsenal"],
+            "away_team": ["Chelsea", "Chelsea"],
+            "home_score": [2, 1],
+            "away_score": [0, 1],
+        })
+        _tot, written = load_fbref_asset(self.db, "metadata.parquet", fb_meta, reep_index=idx)
+        self.assertEqual(written, 2)
+        linked = dict(
+            self.db.execute(
+                "SELECT provider_key, entity_id FROM core.provider_ids WHERE entity_type='match' AND provider='fbref' AND is_current"
+            ).fetchall()
+        )
+        self.assertEqual(linked.get("aa201111"), m_ucl)
+        self.assertEqual(linked.get("aa202222"), m_fac)
+
+    # ------------------------------------------------------------------
+    # 21. Round 3 R2-P0-2: Normal run_sync order (opta_lineups -> fbref -> understat)
+    #     bridges genuine PitchAPI+Opta captains & Understat rosters while STILL blocking Reep-created Opta keys!
+    # ------------------------------------------------------------------
+    def test_r3_p0_2_run_sync_opta_lineups_then_fbref_and_understat_bridges_cleanly(self):
+        from vega.panna import reep
+        from vega.panna.sync import run_sync
+
+        store = self._seed_countries_and_season("2025/2026")
+        with self.db.transaction():
+            c_epl = store.entity("competition", "l_epl21", {"name": "Premier League", "country_code": "ENG", "kind": "league", "tier": 1})
+            ed_epl, _ = store.edition(c_epl, "2025/2026")
+            t_h = store.entity("team", "t_h21", {"name": "Arsenal", "country_code": "ENG", "is_national": False})
+            t_a = store.entity("team", "t_a21", {"name": "Chelsea", "country_code": "ENG", "is_national": False})
+            p_real = store.entity("player", "p_ode21", {"name": "Martin Odegaard", "birth_date": date(1998, 12, 17)})
+            p_reep = store.entity("player", "p_rep21", {"name": "Declan Rice", "birth_date": date(1999, 1, 14)})
+            m1 = self.db.execute(
+                """INSERT INTO core.matches(competition_season_id, season_id, match_date, status, home_team_id, away_team_id, home_score, away_score, source)
+                   VALUES (%s, 2025, '2025-11-15', 'finished', %s, %s, 2, 0, 'pitchapi') RETURNING id""",
+                (ed_epl, t_h, t_a),
+            ).fetchone()[0]
+            self.db.execute(
+                """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+                   VALUES ('team','opta','optath000000000000000021',%s,true),
+                          ('team','opta','optata000000000000000021',%s,true),
+                          ('match','pitchapi','m_pa21',%s,true),
+                          ('match','opta','optam0000000000000000021',%s,true),
+                          ('player','opta','optapode0000000000000021',%s,true),
+                          ('player','opta','optaprep0000000000000021',%s,true)""",
+                (t_h, t_a, m1, m1, p_real, p_reep),
+            )
+            # p_reep's Opta key was created by Reep -> MUST NOT chain to Understat/FBref!
+            self.db.execute(
+                """INSERT INTO ops.reep_links
+                     (entity_type, target_provider, target_key, entity_id, reep_id, release_stamp,
+                      release_sha256, direction, anchor_tier, anchor_provider, anchor_key, status)
+                   VALUES ('player','opta','optaprep0000000000000021',%s,'R_REP21','2026-11-23.1',%s,'forward','tier0a','transfermarkt','357662','active')""",
+                (p_reep, "a" * 64),
+            )
+            self.db.execute(
+                """INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, is_captain, shirt_number)
+                   VALUES (2025, %s, %s, %s, true, true, 8),
+                          (2025, %s, %s, %s, true, false, 41)""",
+                (m1, t_h, p_real, m1, t_h, p_reep),
+            )
+            self.db.execute("INSERT INTO ops.family_state(match_id, family, status) VALUES (%s, 'lineups', 'ok')", (m1,))
+
+        rdir, rel_sha = _build_reep_release_dir(
+            self.tmp / "reep_21",
+            entities=[
+                ("R_M21", "match", "Arsenal vs Chelsea", None, None),
+                ("R_ODE21", "player", "Martin Odegaard", "men", "NOR"),
+                ("R_REP21", "player", "Declan Rice", "men", "ENG"),
+            ],
+            bridges=[
+                ("R_M21", "opta", "match", "optam0000000000000000021", "match"),
+                ("R_M21", "fbref", "match", "bb211111", "match"),
+                ("R_M21", "understat", "match", "99211", "match"),
+                ("R_ODE21", "opta", "person", "optapode0000000000000021", "player"),
+                ("R_ODE21", "fbref", "person", "0de21caf", "player"),
+                ("R_ODE21", "understat", "player", "2517", "player"),
+                ("R_REP21", "opta", "person", "optaprep0000000000000021", "player"),
+                ("R_REP21", "understat", "player", "5553", "player"),
+            ],
+        )
+
+        # Standard run_sync order: opta_lineups (sets family_provenance='opta'!) -> fbref metadata -> understat metadata + roster
+        opta_lu = _write_parquet(self.tmp / "sync21", "opta_lineups.parquet", {
+            "match_id": ["optam0000000000000000021", "optam0000000000000000021"],
+            "team_id": ["optath000000000000000021", "optath000000000000000021"],
+            "team_position": ["home", "home"],
+            "player_id": ["optapode0000000000000021", "optaprep0000000000000021"],
+            "player_name": ["Martin Odegaard", "Declan Rice"],
+            "shirt_number": [8, 41],
+            "is_starter": [True, True],
+            "captain": [True, False],
+            "minutes_played": [90, 90],
+        })
+        fb_meta = _write_parquet(self.tmp / "sync21", "metadata.parquet", {
+            "fbref_id": ["bb211111"],
+            "match_date": ["2025-11-15"],
+            "league": ["ENG"],
+            "season": ["2025-2026"],
+            "home_team": ["Arsenal"],
+            "away_team": ["Chelsea"],
+            "home_score": [2],
+            "away_score": [0],
+            "home_captain_id": ["0de21caf"],
+        })
+        us_meta = _write_parquet(self.tmp / "sync21", "understat_metadata.parquet", {
+            "understat_id": ["99211"],
+            "match_date": ["2025-11-15"],
+            "league": ["EPL"],
+            "season": ["2025-2026"],
+            "home_team": ["Arsenal"],
+            "away_team": ["Chelsea"],
+            "home_goals": [2],
+            "away_goals": [0],
+            "home_xg": [1.8],
+            "away_xg": [0.4],
+        })
+        us_roster = _write_parquet(self.tmp / "sync21", "understat_roster.parquet", {
+            "understat_id": ["99211", "99211"],
+            "is_home": [True, True],
+            "player_id": ["2517", "5553"],
+            "player": ["M. X", "D. Y"],  # deliberately non-matching initials so ONLY Stage 0 Reep links!
+            "minutes": [90, 90],
+            "goals": [1, 0],
+            "xg": [0.4, 0.1],
+        })
+
+        res = run_sync(
+            self.db,
+            assets=[
+                _asset_entry("opta-latest", opta_lu),
+                _asset_entry("fbref-latest", fb_meta),
+                _asset_entry("understat-latest", us_meta),
+                _asset_entry("understat-latest", us_roster),
+            ],
+            scratch_dir=self.tmp / "scratch21",
+            with_reep=True,
+            reep_dir=rdir,
+            reep_expected_stamp="2026-11-23.1",
+            reep_expected_sha256=rel_sha,
+            dry_run=False,
+        )
+
+        self.assertEqual(res["status"], "ok")
+        # Even though opta_lineups set ops.family_provenance='opta', genuine PitchAPI+Opta Odegaard MUST bridge on FBref AND Understat!
+        self.assertEqual(
+            self.db.execute("SELECT entity_id FROM core.provider_ids WHERE entity_type='player' AND provider='fbref' AND provider_key='0de21caf'").fetchone(),
+            (p_real,),
+        )
+        self.assertEqual(
+            self.db.execute("SELECT entity_id FROM core.provider_ids WHERE entity_type='player' AND provider='understat' AND provider_key='2517'").fetchone(),
+            (p_real,),
+        )
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM core.understat_player_match_stats WHERE match_id=%s AND player_id=%s", (m1, p_real)).fetchone()[0],
+            1,
+        )
+        # Reep-created Opta player key (Declan Rice) MUST STILL be blocked from chaining to Understat!
+        self.assertIsNone(
+            self.db.execute("SELECT 1 FROM core.provider_ids WHERE entity_type='player' AND provider='understat' AND provider_key='5553'").fetchone()
+        )
+
+    # ------------------------------------------------------------------
+    # 22. Round 3 R2-P0-3: Explicit lineup_verified column prevents self-verification
+    #     in 3A (calendar-only PitchAPI match), 3B (player absent from PitchAPI lineup),
+    #     and 3C (unlinked Stage 0 player on opta-touched PitchAPI match)
+    # ------------------------------------------------------------------
+    def test_r3_p0_3_explicit_lineup_verified_prevents_self_verification_3a_3b_3c(self):
+        from vega.panna import reep
+        from vega.panna.ingest import load_lineups
+        from vega.panna.reconcile import reconcile_players_for_appearances
+
+        store = self._seed_countries_and_season("2025/2026")
+        with self.db.transaction():
+            c_epl = store.entity("competition", "l_epl22", {"name": "Premier League", "country_code": "ENG", "kind": "league", "tier": 1})
+            ed_epl, _ = store.edition(c_epl, "2025/2026")
+            t_h = store.entity("team", "t_h22", {"name": "Arsenal", "country_code": "ENG", "is_national": False})
+            t_a = store.entity("team", "t_a22", {"name": "Chelsea", "country_code": "ENG", "is_national": False})
+            p_3a = store.entity("player", "p_3a22", {"name": "Declan Rice", "birth_date": date(1999, 1, 14)})
+            p_3b = store.entity("player", "p_3b22", {"name": "Ben White", "birth_date": date(1997, 10, 8)})
+            p_3c = store.entity("player", "p_3c22", {"name": "Gabriel Jesus", "birth_date": date(1997, 4, 3)})
+            p_ok = store.entity("player", "p_ok22", {"name": "Kai Havertz", "birth_date": date(1999, 6, 11)})
+            p_mate = store.entity("player", "p_mt22", {"name": "David Raya", "birth_date": date(1995, 9, 15)})
+
+            # m_cal: PitchAPI calendar match ONLY (has provider='pitchapi', NO family_state('lineups','ok')!)
+            m_cal = self.db.execute(
+                """INSERT INTO core.matches(competition_season_id, season_id, match_date, status, home_team_id, away_team_id, home_score, away_score, source)
+                   VALUES (%s, 2025, '2025-11-01', 'finished', %s, %s, 1, 0, 'pitchapi') RETURNING id""",
+                (ed_epl, t_h, t_a),
+            ).fetchone()[0]
+            # m_abs: PitchAPI match WITH family_state='ok', but ONLY p_mate is in PitchAPI lineup (p_3b is ABSENT!)
+            m_abs = self.db.execute(
+                """INSERT INTO core.matches(competition_season_id, season_id, match_date, status, home_team_id, away_team_id, home_score, away_score, source)
+                   VALUES (%s, 2025, '2025-11-08', 'finished', %s, %s, 2, 0, 'pitchapi') RETURNING id""",
+                (ed_epl, t_h, t_a),
+            ).fetchone()[0]
+            # m_real: Real PitchAPI match WITH family_state='ok' AND family_provenance='opta' (from p_mate already synced!)
+            m_real = self.db.execute(
+                """INSERT INTO core.matches(competition_season_id, season_id, match_date, status, home_team_id, away_team_id, home_score, away_score, source)
+                   VALUES (%s, 2025, '2025-11-15', 'finished', %s, %s, 3, 1, 'pitchapi') RETURNING id""",
+                (ed_epl, t_h, t_a),
+            ).fetchone()[0]
+            self.db.execute(
+                """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+                   VALUES ('team','opta','optath000000000000000022',%s,true),
+                          ('team','opta','optata000000000000000022',%s,true),
+                          ('match','pitchapi','m_cal22',%s,true),
+                          ('match','opta','optamcal0000000000000022',%s,true),
+                          ('match','pitchapi','m_abs22',%s,true),
+                          ('match','opta','optamabs0000000000000022',%s,true),
+                          ('match','pitchapi','m_real22',%s,true),
+                          ('match','opta','optamreal000000000000022',%s,true),
+                          ('player','transfermarkt','357662',%s,true),
+                          ('player','transfermarkt','335721',%s,true),
+                          ('player','transfermarkt','363205',%s,true),
+                          ('player','transfermarkt','309400',%s,true)""",
+                (t_h, t_a, m_cal, m_cal, m_abs, m_abs, m_real, m_real, p_3a, p_3b, p_3c, p_ok),
+            )
+            # Pre-seed Path B bio-only Reep links for p_3a, p_3b, and p_ok (lineup_verified=false, evidence=0)
+            for opk, pid, rid, tm in (
+                ("optap3a00000000000000022", p_3a, "R_3A22", "357662"),
+                ("optap3b00000000000000022", p_3b, "R_3B22", "335721"),
+                ("optapok00000000000000022", p_ok, "R_OK22", "309400"),
+            ):
+                self.db.execute(
+                    "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('player','opta',%s,%s,true)",
+                    (opk, pid),
+                )
+                self.db.execute(
+                    "INSERT INTO ops.provider_links(entity_type, provider, provider_key, entity_id, rule, evidence) VALUES ('player','opta',%s,%s,'reep_bridge',0)",
+                    (opk, pid),
+                )
+                self.db.execute(
+                    """INSERT INTO ops.reep_links
+                         (entity_type, target_provider, target_key, entity_id, reep_id, release_stamp,
+                          release_sha256, direction, anchor_tier, anchor_provider, anchor_key, status, lineup_verified)
+                       VALUES ('player','opta',%s,%s,%s,'2026-11-23.1',%s,'forward','tier0a','transfermarkt',%s,'active',false)""",
+                    (opk, pid, rid, "a" * 64, tm),
+                )
+            self.db.execute(
+                """INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number)
+                   VALUES (2025, %s, %s, %s, true, 22),
+                          (2025, %s, %s, %s, true, 22),
+                          (2025, %s, %s, %s, true, 41),
+                          (2025, %s, %s, %s, true, 4),
+                          (2025, %s, %s, %s, true, 9),
+                          (2025, %s, %s, %s, true, 29)""",
+                (m_abs, t_h, p_mate, m_real, t_h, p_mate, m_real, t_h, p_3a, m_real, t_h, p_3b, m_real, t_h, p_3c, m_real, t_h, p_ok),
+            )
+            self.db.execute(
+                "INSERT INTO ops.family_state(match_id, family, status) VALUES (%s, 'lineups', 'ok'), (%s, 'lineups', 'ok')",
+                (m_abs, m_real),
+            )
+            # Simulate another player (p_mate) ALREADY having synced m_real via load_lineups (setting family_provenance='opta'!)
+            self.db.execute(
+                "INSERT INTO core.opta_lineup_details(season_id, match_id, team_id, player_id, minutes_played) VALUES (2025, %s, %s, %s, 90)",
+                (m_real, t_h, p_mate),
+            )
+            self.db.execute(
+                "INSERT INTO ops.family_provenance(match_id, family, provider) VALUES (%s, 'lineups', 'opta')",
+                (m_real,),
+            )
+
+        rdir, rel_sha = _build_reep_release_dir(
+            self.tmp / "reep_22",
+            entities=[("R_3C22", "player", "Gabriel Jesus", "men", "BRA")],
+            bridges=[
+                ("R_3C22", "transfermarkt", "spieler", "363205", "player"),
+                ("R_3C22", "opta", "person", "optap3c00000000000000022", "player"),
+            ],
+        )
+        rf = reep.verify_and_prepare_reep_dir(reep_dir=rdir, expected_stamp="2026-11-23.1", expected_release_sha256=rel_sha)
+        idx = reep.build_reep_index(rf)
+
+        country_cache = {r[0] for r in self.db.execute("SELECT code FROM core.countries")}
+        bio_map = {
+            "optap3a00000000000000022": {"player_name": "Declan Rice", "full_name": "Declan Rice", "dob": date(1999, 1, 14), "country_code": "ENG", "height_cm": 188},
+            "optap3b00000000000000022": {"player_name": "Ben White", "full_name": "Ben White", "dob": date(1997, 10, 8), "country_code": "ENG", "height_cm": 186},
+            "optap3c00000000000000022": {"player_name": "Gabriel Jesus", "full_name": "Gabriel Jesus", "dob": date(1997, 4, 3), "country_code": "BRA", "height_cm": 175},
+            "optapok00000000000000022": {"player_name": "Kai Havertz", "full_name": "Kai Havertz", "dob": date(1999, 6, 11), "country_code": "GER", "height_cm": 193},
+        }
+
+        # Run 1: p_3a plays on calendar-only PitchAPI match m_cal; p_3b plays on m_abs where p_3b is ABSENT from PitchAPI lineup!
+        lu1 = _write_parquet(self.tmp / "lu22_1", "opta_lineups.parquet", {
+            "match_id": ["optamcal0000000000000022", "optamabs0000000000000022"],
+            "team_id": ["optath000000000000000022", "optath000000000000000022"],
+            "team_position": ["home", "home"],
+            "player_id": ["optap3a00000000000000022", "optap3b00000000000000022"],
+            "player_name": ["Declan Rice", "Ben White"],
+            "shirt_number": [41, 4],
+            "is_starter": [True, True],
+            "minutes_played": [90, 90],
+        })
+        load_lineups(self.db, lu1, bio_map, country_cache, reep_index=idx)
+
+        # NEITHER p_3a NOR p_3b may self-verify from Opta's own Run 1 write!
+        unv = reep.load_unverified_reep_opta_players(self.db)
+        self.assertIn("optap3a00000000000000022", unv)
+        self.assertIn("optap3b00000000000000022", unv)
+        self.assertIsNone(self.db.execute("SELECT height_cm FROM core.players WHERE id=%s", (p_3a,)).fetchone()[0])
+        self.assertIsNone(self.db.execute("SELECT height_cm FROM core.players WHERE id=%s", (p_3b,)).fetchone()[0])
+
+        # Run 2 on real PitchAPI match m_real (which ALREADY has family_provenance='opta' from p_mate!):
+        # - p_3a: Opta #99 vs PitchAPI #41 -> MUST quarantine!
+        # - p_3b: Opta #98 vs PitchAPI #4 -> MUST quarantine!
+        # - p_3c (unlinked!): Opta #17 vs PitchAPI #9 -> MUST enter Path A and quarantine (NOT Path B commit!)
+        # - p_ok: Opta #29 == PitchAPI #29 -> MUST flip lineup_verified=true and enrich height_cm=193!
+        lu2 = _write_parquet(self.tmp / "lu22_2", "opta_lineups.parquet", {
+            "match_id": ["optamreal000000000000022"] * 4,
+            "team_id": ["optath000000000000000022"] * 4,
+            "team_position": ["home"] * 4,
+            "player_id": [
+                "optap3a00000000000000022",
+                "optap3b00000000000000022",
+                "optap3c00000000000000022",
+                "optapok00000000000000022",
+            ],
+            "player_name": ["Declan Rice", "Ben White", "Gabriel Jesus", "Kai Havertz"],
+            "shirt_number": [99, 98, 17, 29],
+            "is_starter": [True, True, True, True],
+            "minutes_played": [90, 90, 90, 90],
+        })
+        load_lineups(self.db, lu2, bio_map, country_cache, reep_index=idx)
+
+        for opk, pid in (("optap3a00000000000000022", p_3a), ("optap3b00000000000000022", p_3b)):
+            st = self.db.execute(
+                "SELECT status, lineup_verified FROM ops.reep_links WHERE entity_type='player' AND target_provider='opta' AND target_key=%s",
+                (opk,),
+            ).fetchone()
+            self.assertEqual(st, ("quarantined", False))
+            self.assertIsNone(self.db.execute("SELECT height_cm FROM core.players WHERE id=%s", (pid,)).fetchone()[0])
+            self.assertEqual(
+                self.db.execute("SELECT count(*) FROM core.opta_lineup_details WHERE match_id=%s AND player_id=%s", (m_real, pid)).fetchone()[0],
+                0,
+            )
+        # 3C: unlinked p_3c MUST NOT link via Path B when m_real has contradicting PitchAPI shirt #9 vs #17!
+        self.assertIsNone(
+            self.db.execute("SELECT 1 FROM core.provider_ids WHERE entity_type='player' AND provider='opta' AND provider_key='optap3c00000000000000022' AND entity_id=%s", (p_3c,)).fetchone()
+        )
+        self.assertIsNotNone(
+            self.db.execute("SELECT 1 FROM ops.identity_review WHERE entity_type='player' AND provider='opta' AND provider_key='optap3c00000000000000022' AND reason='REEP_SHIRT_CONFLICT'").fetchone()
+        )
+        # Positive case: p_ok matched #29 == #29 -> lineup_verified flipped true + bio enriched!
+        self.assertEqual(
+            self.db.execute("SELECT status, lineup_verified FROM ops.reep_links WHERE entity_type='player' AND target_provider='opta' AND target_key='optapok00000000000000022'").fetchone(),
+            ("active", True),
+        )
+        self.assertNotIn("optapok00000000000000022", reep.load_unverified_reep_opta_players(self.db))
+        self.assertEqual(self.db.execute("SELECT height_cm FROM core.players WHERE id=%s", (p_ok,)).fetchone()[0], 193)
+
+    # ------------------------------------------------------------------
+    # 23. Round 3 R2-P1-1 & R2-P2-2/P2-3: Women's players with 0 prior Vega matches,
+    #     Willem II senior club, ISO2->FIFA + tight UK home nations, and closed-conn re-raise
+    # ------------------------------------------------------------------
+    def test_r3_p1_1_and_p2_womens_zero_prior_matches_willem_ii_countries_and_claim_safety(self):
+        from vega.panna import reep
+        from vega.panna.reconcile import reconcile_players_for_appearances
+
+        # R2-P2-2: Willem II + ISO2->FIFA + tight UK home nations
+        self.assertEqual(reep.extract_team_age_band("Willem II"), "senior")
+        self.assertEqual(reep.extract_team_age_band("Willem II Tilburg"), "senior")
+        self.assertFalse(reep.countries_compatible("DE", "FRA"))
+        self.assertTrue(reep.countries_compatible("DE", "GER"))
+        self.assertTrue(reep.countries_compatible("DE", "DEU"))
+        self.assertTrue(reep.countries_compatible("NL", "NED"))
+        self.assertTrue(reep.countries_compatible("GB", "ENG"))
+        self.assertTrue(reep.countries_compatible("GBR", "SCO"))
+        self.assertTrue(reep.countries_compatible("ENG", "WAL"))
+        self.assertFalse(reep.countries_compatible("ENG", "SCO"))
+        self.assertFalse(reep.countries_compatible("SCO", "WAL"))
+
+        # R2-P1-1: Women's player with 0 prior Vega matches (vega_gender=None) MUST link via Stage 0 Path B (zero duplicate!)
+        store = self._seed_countries_and_season("2025/2026")
+        with self.db.transaction():
+            c_wsl = store.entity("competition", "l_wsl23", {"name": "Women's Super League", "country_code": "ENG", "kind": "league", "tier": 1})
+            ed_wsl, _ = store.edition(c_wsl, "2025/2026")
+            c_epl = store.entity("competition", "l_epl23", {"name": "Premier League", "country_code": "ENG", "kind": "league", "tier": 1})
+            ed_epl, _ = store.edition(c_epl, "2025/2026")
+            t_w = store.entity("team", "t_w23", {"name": "Chelsea Women", "country_code": "ENG", "is_national": False})
+            t_wa = store.entity("team", "t_wa23", {"name": "Arsenal Women", "country_code": "ENG", "is_national": False})
+            t_m = store.entity("team", "t_m23", {"name": "Chelsea", "country_code": "ENG", "is_national": False})
+            t_ma = store.entity("team", "t_ma23", {"name": "Arsenal", "country_code": "ENG", "is_national": False})
+            # 0 prior matches for p_kerr and p_wrong_m -> vega_gender=None!
+            p_kerr = store.entity("player", "p_kerr23", {"name": "Sam Kerr", "birth_date": date(1993, 9, 10)})
+            p_wrong_w = store.entity("player", "p_ww23", {"name": "Lauren James", "birth_date": date(2001, 9, 29)})
+            self.db.execute(
+                """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+                   VALUES ('player','transfermarkt','555001',%s,true),
+                          ('player','transfermarkt','555002',%s,true)""",
+                (p_kerr, p_wrong_w),
+            )
+            m_wsl = self.db.execute(
+                """INSERT INTO core.matches(competition_season_id, season_id, match_date, status, home_team_id, away_team_id, home_score, away_score, source)
+                   VALUES (%s, 2025, '2025-11-16', 'finished', %s, %s, 2, 1, 'opta') RETURNING id""",
+                (ed_wsl, t_w, t_wa),
+            ).fetchone()[0]
+            m_epl = self.db.execute(
+                """INSERT INTO core.matches(competition_season_id, season_id, match_date, status, home_team_id, away_team_id, home_score, away_score, source)
+                   VALUES (%s, 2025, '2025-11-16', 'finished', %s, %s, 1, 1, 'opta') RETURNING id""",
+                (ed_epl, t_m, t_ma),
+            ).fetchone()[0]
+
+        rdir, rel_sha = _build_reep_release_dir(
+            self.tmp / "reep_23",
+            entities=[
+                ("R_KERR23", "player", "Sam Kerr", "women", "AUS"),
+                ("R_LJ23", "player", "Lauren James", "women", "ENG"),
+            ],
+            bridges=[
+                ("R_KERR23", "transfermarkt", "spieler", "555001", "player"),
+                ("R_KERR23", "opta", "person", "optapkerr000000000000023", "player"),
+                ("R_LJ23", "transfermarkt", "spieler", "555002", "player"),
+                ("R_LJ23", "opta", "person", "optaplj00000000000000023", "player"),
+            ],
+        )
+        rf = reep.verify_and_prepare_reep_dir(reep_dir=rdir, expected_stamp="2026-11-23.1", expected_release_sha256=rel_sha)
+        idx = reep.build_reep_index(rf)
+
+        country_cache = {r[0] for r in self.db.execute("SELECT code FROM core.countries")}
+        with self.db.transaction():
+            linked = reconcile_players_for_appearances(
+                self.db,
+                [
+                    {"player_id": "optapkerr000000000000023", "player_name": "Sam Kerr", "vega_match_id": m_wsl, "vega_team_id": t_w, "shirt_number": 20},
+                    # Women's Reep entity appearing on a men's EPL match MUST still be vetoed!
+                    {"player_id": "optaplj00000000000000023", "player_name": "Lauren James", "vega_match_id": m_epl, "vega_team_id": t_m, "shirt_number": 10},
+                ],
+                {
+                    "optapkerr000000000000023": {"player_name": "Sam Kerr", "full_name": "Sam Kerr", "dob": date(1993, 9, 10)},
+                    "optaplj00000000000000023": {"player_name": "Lauren James", "full_name": "Lauren James", "dob": date(2001, 9, 29)},
+                },
+                country_cache,
+                reep_index=idx,
+            )
+        self.assertEqual(linked.get("optapkerr000000000000023"), p_kerr)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM core.players WHERE name='Sam Kerr'").fetchone()[0], 1)
+        self.assertNotEqual(linked.get("optaplj00000000000000023"), p_wrong_w)
+
+        # R2-P2-3: claim_reep_link MUST re-raise on a closed DB connection (never swallow as db_error!)
+        closed_conn = psycopg.connect(DSN, autocommit=True)
+        closed_conn.close()
+        with self.assertRaises(psycopg.Error):
+            reep.claim_reep_link(
+                closed_conn,
+                entity_type="player",
+                target_provider="opta",
+                target_key="optapcls0000000000000023",
+                entity_id=p_kerr,
+                reep_id="R_KERR23",
+                release_stamp="2026-11-23.1",
+                release_sha256="a" * 64,
+                direction="forward",
+                anchor_tier="tier0a",
+                anchor_provider="transfermarkt",
+                anchor_key="555001",
+            )
 
 
 if __name__ == "__main__":

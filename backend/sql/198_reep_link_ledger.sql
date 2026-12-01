@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS ops.reep_links (
   anchor_key text NOT NULL,
   status text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'quarantined', 'superseded')),
   status_reason text CHECK (status_reason IS NULL OR status_reason ~ '^[a-z_]{1,40}$'),
+  lineup_verified boolean NOT NULL DEFAULT false,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (entity_type, target_provider, target_key)
