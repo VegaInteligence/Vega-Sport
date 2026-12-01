@@ -14,6 +14,7 @@ import { accountInitial } from "../services/account-summary.js";
 import { applyTheme, readTheme } from "../services/local-preferences.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { localizePlanLabel } from "../i18n/domain.js";
+import { publicPathname } from "../services/route-data.js";
 
 /** The menu of the signed-in entry. Same rules as the header's menus (SiteNavigation.jsx): hover opens it for a
  *  mouse, a click or a tap toggles it, Escape and a click elsewhere close it. Keyboard focus opens it too, so Tab
@@ -21,7 +22,7 @@ import { localizePlanLabel } from "../i18n/domain.js";
 function AccountMenu({ account, here }) {
   const { t } = useI18n();
   const router = useRouter();
-  const pathname = usePathname() || "/";
+  const pathname = publicPathname(usePathname());
   const [open, setOpen] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const [unsaved, setUnsaved] = useState(false);
@@ -164,7 +165,7 @@ function AccountMenu({ account, here }) {
 export default function AccountEntry() {
   const { t } = useI18n();
   const account = useAccount();
-  const pathname = usePathname() || "/";
+  const pathname = publicPathname(usePathname());
   // The query is read after mount: useSearchParams would need a Suspense boundary, and the shell's fallback
   // (app/shell-fallback.jsx) draws this header outside any.
   const [query, setQuery] = useState("");

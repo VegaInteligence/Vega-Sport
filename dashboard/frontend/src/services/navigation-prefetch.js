@@ -72,11 +72,17 @@ export function prefetchActor(
     cached = cachedResource,
     read = readCompactPages,
     merge = mergeActorPages,
+    signal: callerSignal,
   } = {},
 ) {
+  if (callerSignal?.aborted) return Promise.resolve();
   if (cached(intent.key) !== undefined) return Promise.resolve();
   return prime(intent.key, async ({ signal } = {}) => {
-    const result = await read(intent.kind, intent.params, { signal });
+    const activeSignal =
+      callerSignal && signal && typeof AbortSignal?.any === "function"
+        ? AbortSignal.any([callerSignal, signal])
+        : callerSignal || signal;
+    const result = await read(intent.kind, intent.params, { signal: activeSignal });
     if (
       String(result.meta?.generation || "") !== String(intent.params.generation)
     )
@@ -98,7 +104,7 @@ export function prefetchActor(
   });
 }
 
-/** Two retained jobs maximum; at most two unstarted intents may wait. */
+/** Bounded intent scheduler with per-job AbortController cancellation on hover leave or stop. */
 export function createIntentScheduler(
   start,
   { limit = 2, maxQueued = 2 } = {},
@@ -106,19 +112,23 @@ export function createIntentScheduler(
   let active = 0,
     stopped = false;
   const queued = new Map(),
-    running = new Set();
+    running = new Set(),
+    controllers = new Map();
   const pump = () => {
     while (!stopped && active < limit && queued.size) {
       const [key, item] = queued.entries().next().value;
       queued.delete(key);
       running.add(key);
+      const controller = new AbortController();
+      controllers.set(key, controller);
       active++;
       Promise.resolve()
-        .then(() => start(item))
+        .then(() => start(item, { signal: controller.signal }))
         .catch(() => {})
         .finally(() => {
           active--;
           running.delete(key);
+          if (controllers.get(key) === controller) controllers.delete(key);
           pump();
         });
     }
@@ -137,10 +147,17 @@ export function createIntentScheduler(
     },
     cancel(key) {
       queued.delete(key);
+      const controller = controllers.get(key);
+      if (controller) {
+        controllers.delete(key);
+        controller.abort();
+      }
     },
     stop() {
       stopped = true;
       queued.clear();
+      for (const controller of controllers.values()) controller.abort();
+      controllers.clear();
     },
     pending() {
       return { active, queued: queued.size };

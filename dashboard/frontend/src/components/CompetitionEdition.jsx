@@ -473,7 +473,7 @@ export default function CompetitionEdition({
             }}
           />
         )}
-        {showHighlights && !hasKnockout && (
+        {showHighlights && !hasKnockout && !pastSeason && (
           <LeagueRoundCards
             competition={competition?.id}
             season={seasonLabel(season)}

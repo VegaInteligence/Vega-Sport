@@ -97,9 +97,9 @@ function DataProviders({ children, pathname, bootstrap, persistent = false }) {
           passthroughWhileBootstrapping={deferToPageBootstrap}
         >
           <ResearchProvider initialState={bootstrap?.state}>
-            <PreferencesSync />
-            <AccountSync />
-            <AccountOnboarding />
+            {persistent && <PreferencesSync />}
+            {persistent && <AccountSync />}
+            {persistent && <AccountOnboarding />}
             {children}
           </ResearchProvider>
         </FootballProvider>

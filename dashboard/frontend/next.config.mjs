@@ -51,13 +51,16 @@ const config = {
         headers: [
           {
             key: "Cache-Control",
-            value: "public, max-age=31536000, immutable",
+            value: "public, max-age=86400, stale-while-revalidate=604800",
           },
         ],
       },
     ];
   },
   reactStrictMode: true,
+  // Pass the server's exact initURL into proxy.js so NextResponse.rewrite stays internal even
+  // when Next.js is bound to `--hostname 127.0.0.1` (where fetchHostname defaults to `localhost`).
+  skipProxyUrlNormalize: true,
   // Reuse visited route segments within the existing four-minute publication
   // revalidation window. Data caches and preference/generation fences still
   // own their freshness; this does not enable new route prefetch requests.

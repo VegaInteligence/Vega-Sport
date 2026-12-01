@@ -7,7 +7,6 @@ import React, {
   useState,
   useMemo,
   useEffect,
-  useLayoutEffect,
   useRef,
   lazy,
   Suspense,
@@ -50,56 +49,6 @@ const EMPTY_FIXTURES = [];
 // A viewport resize must not discard a server page and fetch it again at a
 // different size. Twenty-four cards fit both three- and four-column grids.
 const DIRECTORY_PAGE_SIZE = 24;
-
-// A page fills the viewport with whole rows of cards (never fewer than
-// DIRECTORY_PAGE_SIZE, so phones still scroll a full page). Measured from the
-// summary line above the grid, so loading notices between them do not change
-// the size and re-trigger the read.
-const CARD_HEIGHT = 66;
-function useDirectoryCapacity(gridRef, anchorRef, active, scope) {
-  const [layout, setLayout] = useState({ capacity: null, height: undefined });
-  useLayoutEffect(() => {
-    if (!active || !gridRef.current || !anchorRef.current) return;
-    const grid = gridRef.current,
-      anchor = anchorRef.current;
-    const measure = () => {
-      const style = getComputedStyle(grid);
-      const columns = Math.max(
-        1,
-        style.gridTemplateColumns.split(" ").filter(Boolean).length,
-      );
-      const gap = parseFloat(style.rowGap) || 0;
-      const height =
-        grid.firstElementChild?.getBoundingClientRect().height || CARD_HEIGHT;
-      const top =
-        anchor.getBoundingClientRect().bottom +
-        (parseFloat(getComputedStyle(anchor).marginBottom) || 0);
-      // Reserve the pager, its margin and a small bottom gutter.
-      const available = window.innerHeight - top - 64;
-      const rows = Math.max(
-        Math.ceil(DIRECTORY_PAGE_SIZE / columns),
-        Math.floor((available + gap) / (height + gap)),
-      );
-      const capacity = Math.min(100, columns * rows);
-      const shownRows = Math.ceil(capacity / columns);
-      const pageHeight = shownRows * height + (shownRows - 1) * gap;
-      setLayout((previous) =>
-        previous.capacity === capacity && previous.height === pageHeight
-          ? previous
-          : { capacity, height: pageHeight },
-      );
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(grid);
-    window.addEventListener("resize", measure);
-    return () => {
-      observer.disconnect();
-      window.removeEventListener("resize", measure);
-    };
-  }, [gridRef, anchorRef, active, scope]);
-  return layout;
-}
 
 function ClubsViewSwitch({ saved = false, savedFirst = false, href }) {
   const { t } = useI18n();
@@ -176,7 +125,7 @@ export default function ClubsPage() {
     generation = compactGeneration(f.manifest),
     versionedClubs =
       !isExplicitPublication(generation) &&
-      f.manifest.capabilities?.versionedReads?.clubs === true,
+      f.manifest?.capabilities?.versionedReads?.clubs === true,
     preselectionReady = f.preferencesReady !== false,
     directory = useCompactRead(
       "clubs",
@@ -213,7 +162,7 @@ export default function ClubsPage() {
             count: 0,
             competitionCounts: {},
             country:
-              f.manifest.clubCountries?.[t.id] ||
+              f.manifest?.clubCountries?.[t.id] ||
               (domestic ? leagueCountry : "unknown"),
           });
         if (domestic && map.get(t.id).country === "unknown")
@@ -225,7 +174,7 @@ export default function ClubsPage() {
     return [...map.values()]
       .sort((a, b) => a.name.localeCompare(b.name))
       .map((club) => ({ ...club, search: normalizeText(club.name) }));
-  }, [f.data, f.manifest.clubCountries]);
+  }, [f.data, f.manifest?.clubCountries]);
   const remoteDirectory = f.compactMode && !id,
     clubs = remoteDirectory ? directory.value?.data.clubs || [] : localClubs;
   const countries = useMemo(
@@ -285,8 +234,8 @@ export default function ClubsPage() {
   const localSelected = useMemo(
     () =>
       clubs.find((club) => club.id === id) ||
-      fixtureClub(f.data.fixtures, id, f.manifest.clubCountries, f.allCatalog),
-    [clubs, f.data.fixtures, f.manifest.clubCountries, f.allCatalog, id],
+      fixtureClub(f.data.fixtures, id, f.manifest?.clubCountries, f.allCatalog),
+    [clubs, f.data.fixtures, f.manifest?.clubCountries, f.allCatalog, id],
   );
   const hasLeagueFixtures = useMemo(
     () =>
@@ -321,7 +270,7 @@ export default function ClubsPage() {
   const extraFixtures = additional.value || EMPTY_FIXTURES;
   const found =
     localSelected ||
-    fixtureClub(extraFixtures, id, f.manifest.clubCountries, f.allCatalog);
+    fixtureClub(extraFixtures, id, f.manifest?.clubCountries, f.allCatalog);
   // A season where the club played no match keeps its page (its profile says the season is
   // empty), never the directory: named as it was in the season the visitor came from.
   const [lastClub, setLastClub] = useState(null);
@@ -368,7 +317,7 @@ export default function ClubsPage() {
             ),
       [clubs, search, activeCountry, activeCompetitionId, remoteDirectory],
     ),
-    capacity = pageSize,
+    capacity = DIRECTORY_PAGE_SIZE,
     pageKey = [
       f.season,
       f.focus,

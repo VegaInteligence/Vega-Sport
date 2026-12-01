@@ -27,6 +27,7 @@ function cachedPart(key, fetcher, loader, signal) {
     entry = {
       controller,
       waiters: 0,
+      unbounded: false,
       settled: false,
       promise: null,
     };
@@ -46,7 +47,10 @@ function cachedPart(key, fetcher, loader, signal) {
     cache.set(key, entry);
     while (cache.size > 48) cache.delete(cache.keys().next().value);
   }
-  if (!signal) return entry.promise;
+  if (!signal) {
+    entry.unbounded = true;
+    return entry.promise;
+  }
   if (entry.settled) return entry.promise;
   entry.waiters += 1;
   return new Promise((resolve, reject) => {
@@ -55,7 +59,7 @@ function cachedPart(key, fetcher, loader, signal) {
       if (done) return;
       done = true;
       entry.waiters -= 1;
-      if (!entry.settled && entry.waiters <= 0) {
+      if (!entry.settled && !entry.unbounded && entry.waiters <= 0) {
         if (cache.get(key) === entry) cache.delete(key);
         entry.controller.abort();
       }

@@ -2,6 +2,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   DEFAULT_LANGUAGE,
+  LANG_COOKIE,
   LANG_EVENT,
   LANGUAGE_META,
   localeOf,
@@ -46,6 +47,18 @@ const fallbackContext = {
 
 const I18nContext = createContext(fallbackContext);
 
+function hasValidLanguageCookie() {
+  if (typeof document === "undefined" || !document.cookie) return false;
+  const escaped = LANG_COOKIE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = document.cookie.match(new RegExp(`(?:^|;\\s*)${escaped}=([^;]+)`));
+  if (!match) return false;
+  try {
+    return Boolean(normalizeLanguage(decodeURIComponent(match[1])));
+  } catch {
+    return Boolean(normalizeLanguage(match[1]));
+  }
+}
+
 export function I18nProvider({
   initialLang = DEFAULT_LANGUAGE,
   initialSource = "default",
@@ -58,8 +71,8 @@ export function I18nProvider({
   const mountedRef = useRef(true);
   const [state, setState] = useState(() => {
     const msgs = initialMessages || frMessages;
-    setActiveLocale(safeInitial, msgs);
-    if (initialDetails) seedDetails(safeInitial, initialDetails);
+    if (typeof window !== "undefined") setActiveLocale(safeInitial, msgs);
+    if (initialDetails) seedDetails(safeInitial, initialDetails, { silent: true });
     return {
       lang: safeInitial,
       messages: msgs,
@@ -114,7 +127,7 @@ export function I18nProvider({
   // Reconcile stored visitor choice from localStorage when no vega.lang cookie accompanied the request
   // (e.g. cookie expired or cleared), deferred past SSR streaming & Suspense hydration to avoid mismatch.
   useEffect(() => {
-    if (initialSource === "cookie") return undefined;
+    if (initialSource === "cookie" || hasValidLanguageCookie()) return undefined;
     const stored = readStoredLanguage();
     if (!stored || stored === safeInitial) return undefined;
     let cancelled = false;

@@ -45,14 +45,15 @@ test("FM-1.2: root layout omits initialDetails and FR initialMessages; I18nProvi
   assert.doesNotMatch(provider, /from\s+["']\.\/details-client\.js["']/, "I18nProvider must not statically bundle details-client.js");
 });
 
-test("FM-1.3: /i18n/:path* has long immutable Cache-Control and consent region is cached client-side", async () => {
+test("FM-1.3 & FM-5.8: /i18n/:path* uses safe 24h+SWR Cache-Control (not 1y immutable) and consent region is cached client-side", async () => {
   const nextConfig = (await import("../dashboard/frontend/next.config.mjs")).default;
   const headerRules = await nextConfig.headers();
   const i18nRule = headerRules.find((rule) => rule.source === "/i18n/:path*");
   assert.ok(i18nRule, "next.config.mjs must configure headers for /i18n/:path*");
   const cc = i18nRule.headers.find((h) => h.key.toLowerCase() === "cache-control")?.value || "";
-  assert.match(cc, /max-age=31536000/, `Expected 1-year max-age on /i18n/:path*, got: ${cc}`);
-  assert.match(cc, /immutable/, `Expected immutable on /i18n/:path*, got: ${cc}`);
+  assert.match(cc, /max-age=86400/, `Expected 24h max-age on unhashed /i18n/:path*, got: ${cc}`);
+  assert.match(cc, /stale-while-revalidate=604800/, `Expected 7d SWR on /i18n/:path*, got: ${cc}`);
+  assert.doesNotMatch(cc, /\bimmutable\b/, `Unhashed /i18n/:path* must NOT be immutable, got: ${cc}`);
 
   const consentMod = await import("../dashboard/frontend/src/services/consent.js");
   assert.equal(typeof consentMod.readConsentRegion, "function", "consent.js must export readConsentRegion()");
@@ -272,4 +273,323 @@ test("FM-4.5: ClubsPage uses fixed CDN limit without layout gate, CompetitionEdi
   );
   assert.equal(urls.length, 1, `Archived competitionFixturePreview must skip status=upcoming, called: ${urls.join(", ")}`);
   assert.match(urls[0], /status=played/);
+});
+
+/* ----------------------------------------------------- Review Hardening 5.x */
+
+test("FM-5.1: ClubsPage has no dangling pageSize reference and renders cleanly in directory and club-detail modes", async () => {
+  const clubsSrc = read("src/views/ClubsPage.jsx");
+  assert.doesNotMatch(clubsSrc, /\bpageSize\b/, "ClubsPage must not reference removed pageSize variable");
+  assert.match(clubsSrc, /capacity\s*=\s*DIRECTORY_PAGE_SIZE/, "ClubsPage must bind capacity to DIRECTORY_PAGE_SIZE");
+
+  // Real React SSR render of ClubsPage in BOTH directory mode and entity (?id=t_41iFW3) mode.
+  const { React, compile, renderToStaticMarkup } = await import("./support/render-component.mjs");
+  let currentParams = new URLSearchParams();
+  const FootballContext = React.createContext(null);
+  const footballValue = {
+    season: "2026/2027",
+    seasons: ["2026/2027"],
+    focus: "europe",
+    compactMode: true,
+    preferences: { homeCountry: "FR" },
+    preferencesReady: true,
+    manifest: {
+      storage: "aws-relational",
+      publicationVersion: "1",
+      defaultSeason: "2026/2027",
+      capabilities: { compactReads: { clubs: true }, versionedReads: { clubs: true } },
+      competitions: [{ id: "l_3FJFUl", name: "Ligue 1", country: "FRA" }],
+      seasons: [{ id: "2026/2027", chunks: [] }],
+      clubCountries: { t_41iFW3: "FRA" },
+    },
+    data: {
+      competitions: [{ id: "l_3FJFUl", name: "Ligue 1", country: "FRA" }],
+      matches: [],
+      fixtures: [],
+    },
+    competitions: [{ id: "l_3FJFUl", name: "Ligue 1", country: "FRA" }],
+    catalog: [{ id: "l_3FJFUl", name: "Ligue 1", country: "FRA" }],
+    allCatalog: [{ id: "l_3FJFUl", name: "Ligue 1", country: "FRA" }],
+    seasonCompetitions: [{ id: "l_3FJFUl", name: "Ligue 1", country: "FRA" }],
+    href: (p) => p,
+    setSeason: () => {},
+    setFocus: () => {},
+    refreshManifest: () => {},
+  };
+  const noopComp = ({ children }) => React.createElement("div", null, children);
+  const esm = (val) => ({ __esModule: true, default: val });
+  const mod = await compile("views/ClubsPage.jsx", {
+    "next/navigation": { useSearchParams: () => currentParams },
+    "next/link": esm(({ children, href }) => React.createElement("a", { href }, children)),
+    "../components/Icon.jsx": esm(() => null),
+    "../components/Layout.jsx": esm(({ children, title }) => React.createElement("main", null, React.createElement("h1", null, title), children)),
+    "../components/ClubSkeleton.jsx": esm(() => React.createElement("div", { "data-skeleton": "club" })),
+    "../components/CompetitionPicker.jsx": { CompetitionPicker: () => null },
+    "../components/SeasonSelect.jsx": esm(() => null),
+    "../components/SelectPill.jsx": esm(() => null),
+    "../hooks/FootballContext.jsx": { FootballContext, useFootball: () => footballValue },
+    "../components/UI.jsx": { Media: () => null, Pager: () => null, Empty: noopComp, Skeleton: () => null },
+    "../components/ClubScoutProfile.jsx": esm(() => React.createElement("section", { "data-club-profile": "1" })),
+    "../components/StandingsClubProfile.jsx": esm(() => null),
+    "../components/ResearchUI.jsx": { ResearchLists: () => null, useHasSaved: () => false },
+    "../hooks/usePreselect.js": esm(() => {}),
+    "../services/preference-effects.js": { clubsCountry: (c) => (c === "FR" ? "FRA" : null) },
+    "../services/club-fixtures.js": { fixtureClub: () => null },
+    "../services/resources.js": { useResource: () => ({ value: null, loading: false, error: null }) },
+    "../hooks/useCompactRead.js": esm(() => ({
+      value: {
+        data: {
+          clubs: [{ id: "t_41iFW3", name: "Paris SG", league: "Ligue 1", country: "FRA", count: 10 }],
+          facets: { countries: ["FRA"], competitionIds: ["l_3FJFUl"] },
+        },
+        pagination: { page: 1, pages: 1, total: 1 },
+      },
+      loading: false,
+      error: null,
+    })),
+    "../hooks/useDebouncedValue.js": esm((v) => v),
+    "../services/compact-reads.js": {
+      compactGeneration: () => "1",
+      compactScope: () => "all",
+      directoryScopeIds: () => null,
+    },
+    "../services/publication-change.js": { isExplicitPublication: () => false },
+    "../services/format.js": { normalizeText: (s) => String(s || "").toLowerCase(), number: (n) => String(n) },
+    "../services/competition-selector.js": {
+      countryLabel: (c) => c,
+      competitionCountry: (c) => c.country,
+      orderedCompetitions: (list) => list,
+    },
+  });
+  const ClubsPage = mod.default;
+
+  // 1. Directory mode (/clubs)
+  currentParams = new URLSearchParams();
+  const dirHtml = renderToStaticMarkup(React.createElement(ClubsPage));
+  assert.match(dirHtml, /Paris SG/, "Directory mode must render clubs list cleanly");
+
+  // 2. Entity mode (/clubs?id=t_41iFW3)
+  currentParams = new URLSearchParams("id=t_41iFW3");
+  const detailHtml = renderToStaticMarkup(React.createElement(ClubsPage));
+  assert.ok(detailHtml.length > 0, "Club detail mode must render cleanly without ReferenceError");
+});
+
+test("FM-5.2: proxy.js excludes /data/*, preserves incoming 127.0.0.1 host on rewrite, and routes default-scope home/season-entity to ISR", async () => {
+  const proxySrc = read("proxy.js");
+  assert.match(proxySrc, /api\|data\|/, "proxy.js matcher must exclude /data/* API route handlers");
+  assert.match(proxySrc, /new URL\(request\.url\)/, "proxy.js must derive rewrite/redirect URLs from request.url so --hostname 127.0.0.1 stays internal");
+
+  const { compile } = await import("./support/render-component.mjs");
+  const i18nConfig = await import("../dashboard/frontend/src/i18n/config.js");
+  const homePrefs = await import("../dashboard/frontend/src/services/home-bootstrap-preferences.js");
+  const NextResponseMock = {
+    next: () => ({ headers: new Headers(), cookies: { set: () => {} } }),
+    redirect: (url, status = 307) => ({
+      status,
+      headers: new Headers({ location: String(url) }),
+      cookies: { set: () => {} },
+    }),
+    rewrite: (url) => ({
+      status: 200,
+      headers: new Headers({ "x-middleware-rewrite": String(url) }),
+      cookies: { set: () => {} },
+    }),
+  };
+  const { proxy, config } = await compile("../proxy.js", {
+    "next/server": { NextResponse: NextResponseMock },
+    "./src/i18n/config.js": i18nConfig,
+    "./src/services/home-bootstrap-preferences.js": homePrefs,
+  });
+
+  const matcherRe = new RegExp(`^${config.matcher[0]}$`);
+  assert.equal(matcherRe.test("/data/health"), false, "/data/health must NOT match proxy.js");
+  assert.equal(matcherRe.test("/matchs"), true, "/matchs must match proxy.js");
+
+  const makeReq = (rawUrl, { nextUrlHost = "localhost:3199", headers = {}, cookies = {} } = {}) => {
+    const nextUrl = new URL(rawUrl);
+    nextUrl.host = nextUrlHost;
+    nextUrl.clone = () => new URL(nextUrl.href);
+    return {
+      url: rawUrl,
+      nextUrl,
+      headers: new Headers(headers),
+      cookies: { get: (k) => (cookies[k] ? { value: cookies[k] } : undefined) },
+    };
+  };
+
+  // Repro of --hostname 127.0.0.1 where request.nextUrl.host is localhost:3199 while request.url is 127.0.0.1:3199
+  const res127 = proxy(makeReq("http://127.0.0.1:3199/matchs"));
+  const rewrite127 = res127.headers.get("x-middleware-rewrite");
+  assert.ok(rewrite127, "proxy must emit x-middleware-rewrite for /matchs");
+  assert.equal(new URL(rewrite127).host, "127.0.0.1:3199", `rewrite must keep incoming 127.0.0.1:3199 host, got ${rewrite127}`);
+  assert.equal(new URL(rewrite127).pathname, "/loc/fr/matchs");
+
+  // Header logo / nav default scope home link hits ISR home/[country] instead of home-dynamic
+  const resHomeScope = proxy(makeReq("http://127.0.0.1:3199/?season=2026%2F2027&focus=europe"));
+  const homeRewrite = new URL(resHomeScope.headers.get("x-middleware-rewrite")).pathname;
+  assert.match(homeRewrite, /^\/loc\/fr\/home\//, `default-scope home link should hit ISR home, got ${homeRewrite}`);
+
+  // Season-scoped entity link hits ISR e/[id] instead of dynamic /d
+  const resEntitySeason = proxy(makeReq("http://127.0.0.1:3199/joueurs?id=p_2e0FPo&season=2026%2F2027"));
+  const entityRewrite = new URL(resEntitySeason.headers.get("x-middleware-rewrite")).pathname;
+  assert.equal(entityRewrite, "/loc/fr/joueurs/e/p_2e0FPo~2026-2027");
+});
+
+test("FM-5.3: CompetitionEdition gates LeagueRoundCards on !pastSeason and LeagueRoundCards supports enabled flag", () => {
+  const compSrc = read("src/components/CompetitionEdition.jsx");
+  assert.match(
+    compSrc,
+    /!pastSeason[\s\S]{0,120}<LeagueRoundCards/,
+    "CompetitionEdition must skip LeagueRoundCards on archived pastSeason to prevent 404 bursts",
+  );
+  const cardsSrc = read("src/components/LeagueRoundCards.jsx");
+  assert.match(cardsSrc, /enabled\s*=\s*true/, "LeagueRoundCards must support an enabled guard");
+});
+
+test("FM-5.4: FootballContext percent-encodes filterSearchKey values so '&' in query is not truncated", () => {
+  const src = read("src/hooks/FootballContext.jsx");
+  const idx = src.indexOf("const filterSearchKey");
+  assert.notEqual(idx, -1);
+  const block = src.slice(idx, idx + 450);
+  assert.match(
+    block,
+    /new URLSearchParams\(\)|encodeURIComponent/,
+    "filterSearchKey must encode parameter values rather than raw `${key}=${value}` concatenation",
+  );
+});
+
+test("FM-5.5: DetailsSeed seeds silently during render and notifies listeners in useLayoutEffect", async () => {
+  const { seedDetails, subscribeDetails, notifyDetailsListeners, getCachedDetails } = await import(
+    "../dashboard/frontend/src/i18n/details-registry.js"
+  );
+  let calls = 0;
+  const unsub = subscribeDetails(() => {
+    calls += 1;
+  });
+  try {
+    const sample = { "test.key": "Hello" };
+    seedDetails("de", sample, { silent: true });
+    assert.equal(getCachedDetails("de"), sample);
+    assert.equal(calls, 0, "silent seedDetails must NOT trigger synchronous listener notifications during render");
+    notifyDetailsListeners();
+    assert.equal(calls, 1, "notifyDetailsListeners must notify subscribed listeners in effect");
+  } finally {
+    unsub();
+  }
+
+  const seedSrc = read("src/components/DetailsSeed.jsx");
+  assert.match(seedSrc, /silent:\s*true/, "DetailsSeed must call seedDetails with { silent: true } during render");
+  assert.match(seedSrc, /useLayoutEffect/, "DetailsSeed must flush listener notifications inside useLayoutEffect");
+});
+
+test("FM-5.6: season_data cachedPart keeps upstream fetch alive if an unbounded caller shares it with an aborting caller", async () => {
+  const src = read("src/season_data.js");
+  assert.match(src, /unbounded/, "cachedPart must track unbounded (!signal) callers so signaled aborts cannot cancel them");
+
+  const { loadSeason } = await import("../dashboard/frontend/src/season_data.js");
+  let upstreamAborted = false;
+  let resolveFetch;
+  const mockFetcher = async (_url, init) => {
+    init?.signal?.addEventListener("abort", () => {
+      upstreamAborted = true;
+    });
+    const body = await new Promise((resolve) => {
+      resolveFetch = resolve;
+    });
+    return new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  const manifest = {
+    storage: "aws-relational",
+    seasons: [
+      {
+        id: "2026/2027",
+        chunks: [{ leagueId: "l_1", sourceDigest: "digest-1", meta: { matchCount: 0, appearanceCount: 0 } }],
+      },
+    ],
+  };
+  const payload = {
+    meta: { generation: "digest-1" },
+    pagination: { generation: "digest-1", nextCursor: null },
+    data: {
+      competitions: [{ id: "l_1", name: "L1" }],
+      teams: [],
+      matches: [],
+      appearances: [],
+      fixtures: [],
+      metrics: [],
+    },
+  };
+
+  // Caller A: no AbortSignal (unbounded). Caller B: has AbortSignal and aborts before response resolves.
+  const callerA = loadSeason(manifest, "2026/2027", mockFetcher, new Set(["l_1"]));
+  const ctrlB = new AbortController();
+  const callerB = loadSeason(manifest, "2026/2027", mockFetcher, new Set(["l_1"]), {
+    signal: ctrlB.signal,
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  ctrlB.abort();
+  await assert.rejects(callerB, (err) => err?.name === "AbortError");
+  assert.equal(upstreamAborted, false, "Aborting signaled Caller B must NOT abort shared upstream fetch while unbounded Caller A awaits");
+  resolveFetch(payload);
+  const resA = await callerA;
+  assert.equal(resA.competitions[0].id, "l_1");
+});
+
+test("FM-5.7: AccountEntry, AccountOnboarding, Archive, BackLink, and Consent normalize usePathname via publicPathname", () => {
+  for (const rel of [
+    "src/components/AccountEntry.jsx",
+    "src/components/AccountOnboarding.jsx",
+    "src/components/Archive.jsx",
+    "src/components/BackLink.jsx",
+    "src/components/Consent.jsx",
+  ]) {
+    const src = read(rel);
+    assert.match(src, /publicPathname\s*\(\s*usePathname\s*\(\s*\)\s*\)/, `${rel} must normalize usePathname() via publicPathname()`);
+  }
+});
+
+test("FM-5.9: I18nProvider respects document.cookie vega.lang over stale localStorage and guards setActiveLocale to browser", () => {
+  const src = read("src/i18n/I18nProvider.jsx");
+  assert.match(
+    src,
+    /typeof\s+window\s*!==\s*["']undefined["'][\s\S]{0,60}setActiveLocale/,
+    "I18nProvider must guard initial setActiveLocale() behind typeof window !== 'undefined' to prevent SSR stream cross-contamination",
+  );
+  assert.match(
+    src,
+    /document\.cookie/,
+    "I18nProvider must check document.cookie for vega.lang= so initialSource='route' does not let stale localStorage override a valid cookie",
+  );
+});
+
+test("FM-5.10: app/providers.jsx mounts PreferencesSync, AccountSync, and AccountOnboarding ONLY when persistent === true", () => {
+  const src = read("app/providers.jsx");
+  assert.match(src, /persistent\s*&&\s*<PreferencesSync/, "PreferencesSync must mount only on persistent DataProviders");
+  assert.match(src, /persistent\s*&&\s*<AccountSync/, "AccountSync must mount only on persistent DataProviders");
+  assert.match(src, /persistent\s*&&\s*<AccountOnboarding/, "AccountOnboarding must mount only on persistent DataProviders");
+});
+
+test("FM-5.11: createIntentScheduler aborts cancelled hover prefetches and NavigationPrefetch bounds concurrency", async () => {
+  const { createIntentScheduler } = await import("../dashboard/frontend/src/services/navigation-prefetch.js");
+  let aborted = false;
+  let release;
+  const scheduler = createIntentScheduler((_item, { signal } = {}) => {
+    signal?.addEventListener("abort", () => {
+      aborted = true;
+    });
+    return new Promise((resolve) => {
+      release = resolve;
+    });
+  });
+  scheduler.add({ key: "player:1" });
+  await new Promise((r) => setImmediate(r));
+  scheduler.cancel("player:1");
+  assert.equal(aborted, true, "Cancelling an active hover prefetch must abort its AbortSignal");
+  release?.();
+
+  const navPrefetchSrc = read("src/components/NavigationPrefetch.jsx");
+  assert.match(navPrefetchSrc, /limit:\s*1/, "NavigationPrefetch should bound concurrent hover prefetch to 1");
 });

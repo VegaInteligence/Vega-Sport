@@ -195,7 +195,12 @@ export function FootballProvider({
     const keys = playerScope
       ? [...FILTER_QUERY_KEYS, ...ADVANCED_QUERY_KEYS]
       : FILTER_QUERY_KEYS;
-    return keys.map((key) => `${key}=${initial.get(key) ?? ""}`).join("&");
+    const out = new URLSearchParams();
+    for (const key of keys) {
+      const value = initial.get(key);
+      if (value != null) out.set(key, value);
+    }
+    return out.toString();
   }, [initial, playerScope]);
   const urlFilters = useMemo(() => {
     const scopedParams = new URLSearchParams(filterSearchKey);

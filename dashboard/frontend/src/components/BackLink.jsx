@@ -3,6 +3,7 @@ import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import { goBack, previousPage } from "../services/back-navigation.js";
+import { publicPathname } from "../services/route-data.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 
 const PAGE_TITLE_KEYS = Object.freeze({
@@ -33,7 +34,7 @@ export default function BackLink({
   ...rest
 }) {
   const { t } = useI18n();
-  const pathname = usePathname();
+  const pathname = publicPathname(usePathname());
   const search = useSearchParams().toString();
   const [previous, setPrevious] = useState(null);
   useEffect(() => {

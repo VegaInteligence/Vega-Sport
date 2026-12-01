@@ -29,14 +29,18 @@ export function hasDetailsConsumer() {
   return detailsActive || fallbackDetails !== null || cache.size > 0;
 }
 
+export function notifyDetailsListeners() {
+  notify();
+}
+
 /** Called synchronously at module load by details-client.js on detail chunks. */
-export function registerFallbackDetails(dict) {
+export function registerFallbackDetails(dict, { silent = false } = {}) {
   if (!dict || typeof dict !== "object") return;
   detailsActive = true;
   if (fallbackDetails === dict) return;
   fallbackDetails = dict;
   cache.set(DEFAULT_LANGUAGE, dict);
-  notify();
+  if (!silent) notify();
 }
 
 export function getCachedDetails(lang) {
@@ -45,17 +49,17 @@ export function getCachedDetails(lang) {
   return cache.get(code) || null;
 }
 
-export function seedDetails(lang, data) {
+export function seedDetails(lang, data, { silent = false } = {}) {
   const code = normalizeLanguage(lang) || DEFAULT_LANGUAGE;
   if (!data || typeof data !== "object") return;
   detailsActive = true;
   if (code === DEFAULT_LANGUAGE) {
-    registerFallbackDetails(data);
+    registerFallbackDetails(data, { silent });
     return;
   }
   if (cache.get(code) === data) return;
   cache.set(code, data);
-  notify();
+  if (!silent) notify();
 }
 
 export async function loadDetails(lang) {

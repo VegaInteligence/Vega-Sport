@@ -31,12 +31,20 @@ export async function generateMetadata({ params }) {
 }
 
 export default async function HomeStaticPage({ params }) {
-  const rawCountry = ((await params)?.country || "").toUpperCase();
-  const country = /^[A-Z]{2}$/.test(rawCountry) && !/^(XX|T1)$/.test(rawCountry) ? rawCountry : null;
+  const segment = decodeURIComponent((await params)?.country || "");
+  const [rawCountry = "", rawFocus = "", rawSeason = ""] = segment.split("~");
+  const upperCountry = rawCountry.toUpperCase();
+  const country =
+    /^[A-Z]{2}$/.test(upperCountry) && !/^(XX|T1)$/.test(upperCountry)
+      ? upperCountry
+      : null;
+  const search = new URLSearchParams();
+  if (rawFocus === "europe" || rawFocus === "all") search.set("focus", rawFocus);
+  if (/^\d{4}-\d{4}$/.test(rawSeason)) search.set("season", rawSeason.replace("-", "/"));
   let bootstrap = null;
   try {
     bootstrap = await prepareHomeBootstrap(
-      new URLSearchParams(),
+      search,
       null,
       undefined,
       undefined,

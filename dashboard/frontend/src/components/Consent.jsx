@@ -9,6 +9,7 @@ import { Analytics } from "@vercel/analytics/next";
 import { SpeedInsights } from "@vercel/speed-insights/next";
 import BrandAsterisk from "./BrandAsterisk.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
+import { publicPathname } from "../services/route-data.js";
 import {
   CONSENT_OPEN_EVENT,
   CONSENT_REGION_PATH,
@@ -32,7 +33,7 @@ export default function Consent() {
   const [state, setState] = useState({ phase: "pending", measurement: false, chosen: false });
   const [reopened, setReopened] = useState(false);
   const [dismissedOn, setDismissedOn] = useState(null);
-  const pathname = usePathname();
+  const pathname = publicPathname(usePathname());
   const card = useRef(null);
 
   const settle = (measurement, chosen) => {

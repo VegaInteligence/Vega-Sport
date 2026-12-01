@@ -39,25 +39,32 @@ function resolveInternalTarget(cleanPath, searchParams, { lang, country, hasHome
     return `${INTERNAL_PREFIX}/${lang}/not-found-page`;
   }
   if (cleanPath === "/") {
+    const rawFocus = (searchParams.get("focus") || "").trim();
+    const rawSeason = (searchParams.get("season") || "").trim();
+    const validFocus = !rawFocus || rawFocus === "europe" || rawFocus === "all";
+    const validSeason = !rawSeason || /^\d{4}\/\d{4}$/.test(rawSeason);
     const hasCustomScope =
       hasHomeCookie ||
-      Boolean(
-        searchParams.get("season") ||
-          searchParams.get("league") ||
-          searchParams.get("focus") ||
-          searchParams.get("v"),
-      );
+      Boolean(searchParams.get("league") || searchParams.get("v")) ||
+      !validFocus ||
+      !validSeason;
     if (hasCustomScope) return `${INTERNAL_PREFIX}/${lang}/home-dynamic`;
-    return `${INTERNAL_PREFIX}/${lang}/home/${country || "_"}`;
+    const countryPart = country || "_";
+    if (!rawFocus && !rawSeason) return `${INTERNAL_PREFIX}/${lang}/home/${countryPart}`;
+    const seasonPart = rawSeason ? rawSeason.replace("/", "-") : "_";
+    return `${INTERNAL_PREFIX}/${lang}/home/${countryPart}~${rawFocus || "_"}~${seasonPart}`;
   }
   const entityPattern = ENTITY_ID_PATTERNS[cleanPath];
   if (entityPattern) {
     const rawId = (searchParams.get("id") || "").trim();
     if (entityPattern.test(rawId)) {
-      const hasDynamicOverride = Boolean(searchParams.get("season") || searchParams.get("v"));
-      return hasDynamicOverride
-        ? `${INTERNAL_PREFIX}/${lang}${cleanPath}/d`
-        : `${INTERNAL_PREFIX}/${lang}${cleanPath}/e/${rawId}`;
+      const rawSeason = (searchParams.get("season") || "").trim();
+      const validSeason = !rawSeason || /^\d{4}\/\d{4}$/.test(rawSeason);
+      if (searchParams.get("v") || !validSeason) {
+        return `${INTERNAL_PREFIX}/${lang}${cleanPath}/d`;
+      }
+      const slug = rawSeason ? `${rawId}~${rawSeason.replace("/", "-")}` : rawId;
+      return `${INTERNAL_PREFIX}/${lang}${cleanPath}/e/${slug}`;
     }
     return `${INTERNAL_PREFIX}/${lang}${cleanPath}`;
   }
@@ -79,14 +86,22 @@ export function proxy(request) {
   // Never expose internal `/loc/<lang>/...` URLs externally.
   if (cleanPath === INTERNAL_PREFIX || cleanPath.startsWith(`${INTERNAL_PREFIX}/`)) {
     let stripped = cleanPath.replace(/^\/loc(?:\/[a-z]{2})?/, "") || "/";
-    const redirectUrl = request.nextUrl.clone();
+    const redirectUrl = request.url ? new URL(request.url) : request.nextUrl.clone();
     const entityMatch = stripped.match(/^\/(joueurs|clubs|matchs)\/e\/([^/]+)$/);
     if (entityMatch) {
       stripped = `/${entityMatch[1]}`;
-      redirectUrl.searchParams.set("id", entityMatch[2]);
+      const [rawId, rawSeason] = decodeURIComponent(entityMatch[2]).split("~");
+      redirectUrl.searchParams.set("id", rawId);
+      if (/^\d{4}-\d{4}$/.test(rawSeason || "")) {
+        redirectUrl.searchParams.set("season", rawSeason.replace("-", "/"));
+      }
     } else if (/^\/(joueurs|clubs|matchs)\/d$/.test(stripped)) {
       stripped = stripped.slice(0, -2);
-    } else if (/^\/home(?:\/[^/]+)?$/.test(stripped) || stripped === "/home-dynamic") {
+    } else if (
+      /^\/home(?:\/[^/]+)?$/.test(stripped) ||
+      stripped === "/home-dynamic" ||
+      stripped === "/not-found-page"
+    ) {
       stripped = "/";
     }
     redirectUrl.pathname = stripped;
@@ -120,7 +135,10 @@ export function proxy(request) {
     hasHomeCookie: Boolean(request.cookies.get(HOME_STATE_COOKIE)?.value),
   });
 
-  const rewriteUrl = request.nextUrl.clone();
+  // Preserve the exact incoming origin from request.url so Next.js treats this as an internal
+  // pathname rewrite even when bound to `--hostname 127.0.0.1` (where request.nextUrl.host may
+  // resolve to `localhost` and otherwise trigger an external proxy loop).
+  const rewriteUrl = request.url ? new URL(request.url) : request.nextUrl.clone();
   rewriteUrl.pathname = targetPath;
 
   const requestHeaders = new Headers(request.headers);
@@ -146,6 +164,6 @@ export function proxy(request) {
 
 export const config = {
   matcher: [
-    "/((?!api|_next/static|_next/image|fonts|i18n|branding|trophies|favicon\\.ico|apple-touch-icon\\.png|site\\.webmanifest|robots\\.txt|sitemap\\.xml).*)",
+    "/((?!api|data|_next/static|_next/image|fonts|i18n|branding|trophies|favicon\\.ico|apple-touch-icon\\.png|site\\.webmanifest|robots\\.txt|sitemap\\.xml).*)",
   ],
 };

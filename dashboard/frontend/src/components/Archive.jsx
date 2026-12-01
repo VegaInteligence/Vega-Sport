@@ -22,6 +22,7 @@ import {
 import { date } from "../services/format.js";
 import { useResource } from "../services/resources.js";
 import { orderedCompetitions } from "../services/competition-selector.js";
+import { publicPathname } from "../services/route-data.js";
 import { AsyncState, Card, Empty, Pager, Skeleton } from "./UI.jsx";
 import { CompetitionPicker } from "./CompetitionPicker.jsx";
 import SeasonSelect from "./SeasonSelect.jsx";
@@ -458,7 +459,7 @@ function SeasonList({
 export default function Archive() {
   const f = useFootball();
   const { t } = useI18n();
-  const pathname = usePathname();
+  const pathname = publicPathname(usePathname());
   const params = useSearchParams();
   const generation =
     f?.manifest?.publicationVersion ||

@@ -26,12 +26,12 @@ Written **before** tests and implementation per `AGENTS.md`. Covers all four opt
   - Switching language on a detail page must still fetch `/i18n/details/<lang>.json` and re-render `td()` strings cleanly.
 - **Expected outcome**: Root layout passes neither `initialDetails` nor FR `initialMessages`; `I18nProvider.jsx` has zero static import of `details-fr.js` or `details-client.js`; detail routes register `details-fr.js` via a lightweight client registry (`details-registry.js`) and seed non-FR SSR details only on entity detail pages. Root HTML drops by ~154–217 KB and root JS drops by ~200+ KB while passing `I18N-2` and `I18N-11`.
 
-### FM-1.3 Suboptimal `/i18n/*` Cache Headers & Repeated `/api/consent-region` Cold Calls
-- **Failure mode**: `/i18n/:path*` uses 1-day `max-age=86400` without `immutable`; `Consent.jsx` fetches `/api/consent-region` (`cache: "no-store"`) on every visit until the visitor accepts/refuses, hitting a cold serverless function repeatedly.
+### FM-1.3 Safe `/i18n/*` Cache Headers & Repeated `/api/consent-region` Cold Calls
+- **Failure mode**: `Consent.jsx` fetches `/api/consent-region` (`cache: "no-store"`) on every visit until the visitor accepts/refuses, hitting a cold serverless function repeatedly; unhashed `/i18n/:path*` JSON files must not be marked 1-year `immutable` or translation deploys stall for returning visitors.
 - **Edge cases**:
   - Storage unavailable (private browsing / Safari strict mode) must fall back gracefully to fetching `/api/consent-region`.
   - Cached region entry expires after TTL (24h) and still honors `readConsent()` choice immediately without touching network.
-- **Expected outcome**: `next.config.mjs` serves `/i18n/:path*` with long immutable `Cache-Control: public, max-age=31536000, immutable`; `consent.js` / `Consent.jsx` caches `/api/consent-region` in `sessionStorage`/`localStorage` with TTL so repeat page loads incur 0 network calls.
+- **Expected outcome**: `next.config.mjs` serves `/i18n/:path*` with `Cache-Control: public, max-age=86400, stale-while-revalidate=604800` (no `immutable`); `consent.js` / `Consent.jsx` caches `/api/consent-region` in `sessionStorage`/`localStorage` with TTL so repeat page loads incur 0 network calls.
 
 ### FM-1.4 `_rsc` Prefetch Flood on Viewport Links
 - **Failure mode**: Next.js `<Link>` defaults to automatic viewport prefetching (`prefetch="auto"`), firing 10–57 uncached `_rsc` requests on initial load and every filter change across nav, footer, tab bar, match cards, club cards, and player rows.
@@ -165,3 +165,61 @@ Written **before** tests and implementation per `AGENTS.md`. Covers all four opt
   - Archived past seasons skip `rounds`, `forecasts/season`, and `status=upcoming` calls.
   - `/api/players/{id}/return` 404 resolves cleanly to `null` with zero stuck `[aria-busy="true"]` skeletons.
   - `GlobalSearch` only enables `useNations` when `armed && normalizedQuery.length >= 2`.
+
+---
+
+## Review Verification Findings & Hardening (FM-5.x)
+
+### FM-5.1 `ClubsPage.jsx` Dangling `pageSize` Reference (`ReferenceError`)
+- **Failure mode**: Replacing viewport-dependent `pageSize` with fixed `DIRECTORY_PAGE_SIZE` in `ClubsPage.jsx` left `capacity = pageSize` dangling, throwing `ReferenceError: pageSize is not defined` (HTTP 500 on `/clubs?id=...` SSR and client crash on `/clubs`).
+- **Edge cases**: Both directory mode (`/clubs`) and entity mode (`/clubs?id=t_41iFW3`) must render cleanly without undefined references; dead `useDirectoryCapacity` helper removed.
+- **Expected outcome**: `capacity = DIRECTORY_PAGE_SIZE`, defensive optional chaining on `f.manifest`, and component render verification passes for both directory and club-entity modes.
+
+### FM-5.2 `proxy.js` `/data/*` Route Exclusion, `--hostname 127.0.0.1` Rewrite Host Mismatch & Default-Scope ISR Routing
+- **Failure mode**:
+  - `proxy.js` `matcher` omitted `data`, rewriting `/data/*` API route handlers (`app/data/[...path]/route.js`) to `/loc/<lang>/not-found-page` (HTTP 404).
+  - Under `next start --hostname 127.0.0.1` / `next dev --hostname 127.0.0.1`, `request.nextUrl.clone()` uses host `localhost` instead of the incoming `request.url` host `127.0.0.1`, causing Next.js `getRelativeURL(rewrite, initUrl)` to treat the rewrite as an external HTTP proxy request back into `proxy.js` → infinite `307` redirect loop.
+  - Header logo & nav links carrying default scope (`/?season=2026/2027&focus=europe`) or entity links carrying `?season=2026/2027` fell back to dynamic SSR (`home-dynamic` / `*/d`) instead of ISR.
+- **Edge cases**:
+  - `new URL(request.url)` preserves exact incoming host/port (`127.0.0.1`, `localhost`, production domain) so Next.js always resolves internal pathname rewrites without external proxying.
+  - Direct `/loc/*` requests with encoded scope/season segments redirect cleanly to public canonical URLs (`/` or `/<kind>?id=<id>&season=<YYYY/YYYY>`).
+  - Requests with `HOME_STATE_COOKIE`, `?league=`, `?v=`, or non-standard parameters still route to dynamic `home-dynamic` / `*/d`.
+- **Expected outcome**: `/data/*` bypasses `proxy.js`; `next start --hostname 127.0.0.1` returns `200` on all pages; standard season/focus home links and season-scoped entity links hit ISR cache (`s-maxage`).
+
+### FM-5.3 Archived Season `LeagueRoundCards` 404s (`CompetitionEdition.jsx` & `LeagueRoundCards.jsx`)
+- **Failure mode**: Switching `/competitions` to archived season `2025/2026` still mounted `<LeagueRoundCards>`, firing 4× `404` requests to `/api/rankings/rounds` and `/api/rankings/round`.
+- **Expected outcome**: `CompetitionEdition` skips `<LeagueRoundCards>` when `pastSeason` is true, and `LeagueRoundCards` supports an `enabled` guard so archived seasons emit 0 round-ranking 404s.
+
+### FM-5.4 Unencoded `filterSearchKey` Truncation (`FootballContext.jsx`)
+- **Failure mode**: Building `filterSearchKey` with raw string interpolation (`${key}=${initial.get(key) ?? ""}`) truncates query values containing `&` or `=` (e.g. `?q=A%26B` → `"A"`).
+- **Expected outcome**: `filterSearchKey` serializes via `URLSearchParams`, preserving `&`, `=`, `+`, and Unicode verbatim.
+
+### FM-5.5 Synchronous `DetailsSeed` Notification During Render (`DetailsSeed.jsx` & `details-registry.js`)
+- **Failure mode**: Calling `seedDetails()` → `notify()` synchronously during `DetailsSeed` render can trigger a React `setState`-in-render warning in `I18nProvider` during soft navigation to non-FR entity pages.
+- **Expected outcome**: `seedDetails(lang, data, { silent: true })` populates the cache synchronously without firing listeners, and `DetailsSeed` flushes `notifyDetailsListeners()` in `useLayoutEffect`.
+
+### FM-5.6 `cachedPart` Aborting Shared Request With an Unbounded Caller (`season_data.js`)
+- **Failure mode**: If caller A invokes `cachedPart` without an `AbortSignal` (`waiters` stays 0) and caller B invokes it with a `signal` that later aborts (`waiters` 1 → 0), `entry.controller.abort()` cancels caller A's fetch.
+- **Expected outcome**: `entry.unbounded = true` is set whenever a caller passes no `signal`, preventing upstream abort when a signaled co-waiter cancels.
+
+### FM-5.7 Defensive `publicPathname(usePathname())` Across All Components
+- **Failure mode**: Direct `usePathname()` calls in `AccountEntry`, `AccountOnboarding`, `Archive`, `BackLink`, and `Consent` could observe internal `/loc/<lang>/...` paths during static prerender.
+- **Expected outcome**: Every component calling `usePathname()` normalizes via `publicPathname(usePathname())`.
+
+### FM-5.8 Safe Cache-Control for Unhashed `/i18n/:path*` (`next.config.mjs`)
+- **Failure mode**: Unhashed `/i18n/details/<lang>.json` files configured with `max-age=31536000, immutable` would pin returning visitors to stale translations for 1 year after any i18n deploy.
+- **Expected outcome**: `/i18n/:path*` serves `public, max-age=86400, stale-while-revalidate=604800` (no `immutable`).
+
+### FM-5.9 Cookie Precedence over Stale `localStorage` & SSR Locale Isolation (`I18nProvider.jsx`)
+- **Failure mode**:
+  - Passing `initialSource="route"` from `/loc/[lang]/layout.jsx` caused `if (initialSource === "cookie") return` in `I18nProvider` never to match, letting stale `localStorage` override an explicit `vega.lang` cookie on cold load.
+  - Calling module-global `setActiveLocale()` unconditionally inside `useState` initializer during server rendering could cross-contaminate concurrent dynamic SSR streams (`/home-dynamic`, `/d`).
+- **Expected outcome**: `I18nProvider` inspects `document.cookie` for a valid `vega.lang=` cookie before reconciling `localStorage`, and guards `setActiveLocale()` behind `typeof window !== "undefined"`.
+
+### FM-5.10 Single-Mount Account/Preference Sync on Cold SSR (`app/providers.jsx`)
+- **Failure mode**: Mounting `<PreferencesSync />`, `<AccountSync />`, and `<AccountOnboarding />` inside both outer persistent `<DataProviders>` and `<BootstrapSeed>`'s cold-SSR inner `<DataProviders>` causes duplicate `/api/account/*` calls on cold loads of `/` and entity routes.
+- **Expected outcome**: `<PreferencesSync />`, `<AccountSync />`, and `<AccountOnboarding />` render ONLY when `persistent === true`.
+
+### FM-5.11 Bounded & Abortable Hover Actor Prefetch (`navigation-prefetch.js` & `NavigationPrefetch.jsx`)
+- **Failure mode**: Hovering quickly across player/club links can fire concurrent multi-page `readCompactPages` fetches that continue running even after the pointer leaves the link.
+- **Expected outcome**: `createIntentScheduler` passes per-job `AbortSignal` and aborts cancelled/stopped hover prefetches cleanly; `NavigationPrefetch` bounds concurrency (`limit: 1, maxQueued: 1`) and preserves active prefetches when the hovered link is actually clicked.
