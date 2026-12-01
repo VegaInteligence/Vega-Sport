@@ -6,6 +6,7 @@ import Layout from "../components/Layout.jsx";
 import { Card, Grade, Segments, Skeleton } from "../components/UI.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { number } from "../services/format.js";
+import { matchGradeForDisplay } from "../services/grades.js";
 import { useResource } from "../services/resources.js";
 import {
   reportImageUrl,
@@ -576,7 +577,7 @@ function MatchTechnical({ r }) {
             p.minutes,
             p.goals,
             p.assists,
-            p.grade == null ? "—" : <Grade value={p.grade} />,
+            p.grade == null ? "—" : <Grade value={matchGradeForDisplay(p)} />,
           ])}
         />
       </Card>

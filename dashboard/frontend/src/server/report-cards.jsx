@@ -7,6 +7,7 @@
 import React from "react";
 import { badgeOverflow, placeBadges } from "../services/curve-badges.js";
 import { REPORT_TITLES } from "../services/reports.js";
+import { matchGradeForDisplay } from "../services/grades.js";
 import { BRAND_IVORY, WORDMARK } from "../brand-mark.js";
 import {
   cardCopy,
@@ -559,7 +560,7 @@ function matchCard(r, n, images, lang = "fr") {
                     ].filter(Boolean).join(" · ")}
                   </div>
                 </div>
-                <Pill value={p.grade} size={30} lang={lang} />
+                <Pill value={matchGradeForDisplay(p)} size={30} lang={lang} />
               </div>
             ))}
           </div>
@@ -586,6 +587,7 @@ function matchCard(r, n, images, lang = "fr") {
   }
   const p = r.playerOfMatch;
   if (!p) return <Frame report={r} n={n} lang={lang}><Empty text={copy.noMatchGrades} /></Frame>;
+  const grade = matchGradeForDisplay(p);
   return (
     <Frame report={r} n={n} lang={lang} subtitle={copy.bestMatchGrade}>
       <div style={{ display: "flex", flexDirection: "column", alignItems: "center", marginTop: 20 }}>
@@ -593,7 +595,7 @@ function matchCard(r, n, images, lang = "fr") {
         <div style={{ display: "flex", fontSize: 60, fontWeight: 700, marginTop: 34 }}>{p.name}</div>
         <div style={{ display: "flex", fontSize: 30, color: SOFT, marginTop: 10 }}>{[p.team, cardPosition(p.position, lang)].filter(Boolean).join(" · ")}</div>
         <div style={{ display: "flex", alignItems: "flex-end", marginTop: 40 }}>
-          <div style={{ display: "flex", fontSize: 160, fontWeight: 700, color: gradeColor(p.grade), lineHeight: 1 }}>{num(p.grade, 0)}</div>
+          <div style={{ display: "flex", fontSize: 160, fontWeight: 700, color: gradeColor(grade), lineHeight: 1 }}>{num(grade, 0)}</div>
           <div style={{ display: "flex", fontSize: 40, color: MUTED, marginLeft: 12, marginBottom: 20 }}>/100</div>
         </div>
         <div style={{ display: "flex", fontSize: 30, color: SOFT, marginTop: 24 }}>

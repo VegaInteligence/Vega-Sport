@@ -1,6 +1,8 @@
 // The reports (/rapport): what the builders make of the API's reads, and the thread's text.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { localizeReportThread, translateDetail } from "../dashboard/frontend/src/i18n/details-client.js";
 import { buildClubReport, buildMatchReport, buildPlayerReport, currentSeason, gradeOf, loadReport, reportKind } from "../dashboard/frontend/src/server/report-data.js";
 import { reportImageUrl, reportSlug, reportThread } from "../dashboard/frontend/src/services/reports.js";
 
@@ -143,4 +145,22 @@ test("a match: its statistics read from the « All » period, the best grades an
   assert.equal(reportThread(r), "Valencia 0–3 Real Madrid en six images. xG 0,16–2,20. Joueur du match : Güler, 74/100.\nvegasport.vercel.app");
   assert.equal(reportSlug(r), "vega-valencia-real-madrid");
   assert.equal(reportImageUrl("m_aaaaa1", 3), "/api/rapport/image?id=m_aaaaa1&n=3");
+});
+
+test("the match report's share text rounds the same exact grade as its image", () => {
+  const match = {
+    kind: "match",
+    match: { home: { name: "Orenburg", score: 0 }, away: { name: "CSKA", score: 1 } },
+    playerOfMatch: { name: "Krugovoy", grade: 78.5, gradeExact: 78.47 },
+  };
+  const en = JSON.parse(readFileSync(new URL("../dashboard/frontend/public/i18n/details/en.json", import.meta.url), "utf8"));
+  const french = (key, vars) => translateDetail({}, key, vars);
+  const english = (key, vars) => translateDetail(en, key, vars);
+  assert.match(reportThread(match), /Krugovoy, 78\/100/);
+  assert.match(localizeReportThread(match, french), /Krugovoy, 78\/100/);
+  assert.match(localizeReportThread(match, english, "en", "en-US"), /Krugovoy, 78\/100/);
+
+  const old = { ...match, playerOfMatch: { name: "Krugovoy", grade: 78.5 } };
+  assert.match(reportThread(old), /Krugovoy, 79\/100/);
+  assert.match(localizeReportThread(old, french), /Krugovoy, 79\/100/);
 });

@@ -1,5 +1,13 @@
 # WORKLOG — reprise des 24 critères ouverts de l’audit Vega-Sport (19–20 novembre 2026)
 
+## VI-32 — Arrondi des notes de match (1er décembre 2026)
+
+- Romain a validé le rendu actuel avec une note stable au chargement du classement. Sol reprend [VI-32](https://linear.app/vegainteligence/issue/VI-32) sur `codex/vi-32-match-grade-precision-20261201`.
+- Sur Orenbourg–CSKA, le terrain recevait 35,4685 et le tableau 36,4742 dans le même chargement. Les deux vues partagent la lecture d’affichage des statistiques. La note exacte sert aussi aux notes du résumé, au rapport technique, aux cartes de match et à leur texte.
+- Le dixième public continue de déterminer le tri et les sélections. Une égalité au dixième peut donner deux entiers affichés distincts. Les seuils de couleur existants s’appliquent à la valeur qui s’affiche.
+- Validation locale. Build et 1 190 tests du site réussis. Cinq scénarios navigateur passent, dont l’ancien classement, et le repli sur la famille brute a été rejoué. Les cartes et le texte du rapport affichent le même entier. Revue des corrections avant intégration.
+- Les moyennes de forme, l’historique des notes du rapport joueur et l’équipe de la journée restent dans le suivi de couverture [VI-27](https://linear.app/vegainteligence/issue/VI-27).
+
 ## Interface : Mon compte, Carte des tirs, Joueur de la semaine, Favoris, homogénéité & puces Remplaçant — GH #332 / VI-186, #334 / VI-62 (1er décembre 2026, branche `fix/players-repl-value-chips`)
 
 - **Objectif & coordination** ([GitHub #332](https://github.com/VegaInteligence/Vega-Sport/issues/332) fermée, [Linear VI-186](https://linear.app/vegainteligence/issue/VI-186) `Done`, [Linear VI-62](https://linear.app/vegainteligence/issue/VI-62) `Done`, `repo:vega-sport` + `Web / UI`, worktree `/Users/lemonnierhugo/Agents/worktrees/vega-ui-favoris`) :

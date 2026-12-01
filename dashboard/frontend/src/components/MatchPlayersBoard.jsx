@@ -50,7 +50,7 @@ function Cell({ row, column, best }) {
     value == null ? (
       <small className={s.muted}>{t("metrics.missing")}</small>
     ) : column.key === "grade" ? (
-      <span className={`${s.grade} ${tone(value)}`}>{number(value, 0)}</span>
+      <span className={`${s.grade} ${tone(row.displayGrade)}`}>{number(row.displayGrade, 0)}</span>
     ) : (
       <>
         {number(value, column.digits || 0)}
@@ -87,7 +87,7 @@ export function MatchLeaders({ match }) {
               {teamName(motm.teamId)} · {number(motm.minutes)} min
             </small>
             <span className={s.motmLine}>
-              <strong className={`${s.big} ${s.good}`}>{number(motm.grade, 0)}</strong>
+              <strong className={`${s.big} ${s.good}`}>{number(motm.displayGrade, 0)}</strong>
               <small className={s.muted}>
                 {[
                   motm.goals > 0 && t(pluralKey("common.goal", motm.goals), { count: motm.goals }),

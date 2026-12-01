@@ -85,3 +85,32 @@ test("the two teams' play by phase, a row only where both have a value", () => {
   assert.equal(groups[1].rows[0].lower, true);
   assert.equal(styleGroups([], match), null);
 });
+
+test("the player table and line-ups display precise grades while preserving the table's sort", () => {
+  const below = 48.4903434662912;
+  const above = 48.5004176439616;
+  const payload = [
+    player("p_a", "t_h", [stat("minutes_played", 90), stat("vega_grade", below)]),
+    player("p_b", "t_h", [stat("minutes_played", 90), stat("vega_grade", above)]),
+    player("p_c", "t_h", [stat("minutes_played", 90), stat("vega_grade", below)]),
+    player("p_d", "t_h", [stat("minutes_played", 90), stat("vega_grade", 47.9)]),
+    player("p_e", "t_h", [stat("minutes_played", 90)]),
+    player("p_f", "t_h", [stat("minutes_played", 90)]),
+  ];
+  const ranking = new Map([
+    ["p_a", { grade: 48.5, gradeExact: below }],
+    ["p_b", { grade: 48.5, gradeExact: above }],
+    ["p_c", { grade: 48.5 }],
+    ["p_d", { grade: 48.5, gradeExact: 99 }],
+    ["p_e", { grade: 0, gradeExact: 0 }],
+  ]);
+  const board = sortRows(boardRows(payload, [], ranking), { key: "grade", direction: "desc" });
+  assert.deepEqual(board.map((row) => [row.id, row.grade, row.displayGrade]), [
+    ["p_a", 48.5, below], ["p_b", 48.5, above], ["p_c", 48.5, below],
+    ["p_d", 48.5, 48.5], ["p_e", 0, 0], ["p_f", null, null],
+  ]);
+
+  const lineups = { home: { starters: payload.map(({ player }) => ({ player_id: player.id, name: player.name })) } };
+  const display = lineupView(lineups, [], playerRows(payload), ranking);
+  assert.deepEqual(display.home.starters.map((row) => row.grade), [below, above, below, 48.5, 0, null]);
+});

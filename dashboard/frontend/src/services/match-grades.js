@@ -42,7 +42,7 @@ export function gradesOf(body) {
   for (const g of body?.grades || []) {
     if (g.grade == null) continue;
     out.set(g.playerId, {
-      grade: g.grade, rank: g.rank, name: g.name ?? null, imageUrl: g.imageUrl ?? null, team: g.team ?? null,
+      grade: g.grade, gradeExact: g.gradeExact, rank: g.rank, name: g.name ?? null, imageUrl: g.imageUrl ?? null, team: g.team ?? null,
       teamId: g.teamId ?? null, minutes: g.minutes, goals: g.goals ?? null, assists: g.assists ?? null,
     });
   }

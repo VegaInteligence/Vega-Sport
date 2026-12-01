@@ -2298,6 +2298,28 @@ the public report handler. The recorded football witness is replayed with the ca
 grades as inputs. The database fixture also models a new publication within the same
 tenth. Changes to the match tabs, images and share text are outside this transport step.
 
+### Display of the whole-number match grade
+
+| Situation | Expected |
+|---|---|
+| The match family supplies 36.4741562650442, then the ranking supplies 36.5 and the same exact value | The compositions and player table show 36 throughout, with the same ranking order |
+| The raw and display match families serve different observations before the ranking | The pitch and table read the same display family. A deployment without that family can still use the raw family |
+| An older ranking supplies just 36.5 while the same player's match family still supplies 36.4741562650442 | Use the match family's value if it rounds to the same tenth |
+| The exact field is invalid and the match family has no compatible value | Display the ranking's historical value |
+| The ranking has a measured zero or a missing grade | Zero remains visible. Precision alone adds no visible grade |
+| The match report displays a row with an exact grade | Use the same exact value in technical rows, image cards and the share text. Ranking, JSON and selection keep their existing contract |
+
+Replay Orenburg–CSKA with the ranking delayed in Chromium at desktop and iPhone
+sizes. Check the technical report based on the public report handler as well. A separate
+ranking value in the browser fixture confirms the response has reached the screen
+before checking the reference row. A synthetic score at the rounding boundary
+covers the match summary and shared report.
+
+The published tenth still drives sorting and selection. Two players tied at the
+tenth can display different whole numbers. The note's colour uses the same value
+as its label and the existing colour thresholds. The player report's season
+history and the Team of the Round use separate data paths in the coverage audit.
+
 ## 33. Transfermarkt refreshes keep what was accepted (VI-31, written before the tests)
 
 Batch of [VI-31](https://linear.app/vegainteligence/issue/VI-31), 18 Nov 2026, baseline `1b28961a88`

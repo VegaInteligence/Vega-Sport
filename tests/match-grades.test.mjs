@@ -67,3 +67,18 @@ test("a match's grades by player, the ones shown only, with their rank in the ma
   assert.equal(gradeTitle(grades.get("p_aaaab4")), "Note Vega du match sur 100 · 2e du match");
   assert.equal(gradesOf(null).size, 0);
 });
+
+test("a visible match ranking keeps precision beside the historical tenth and rank", () => {
+  const grades = gradesOf({ grades: [
+    { playerId: "p_aaaab1", grade: 48.5, gradeExact: 48.4903434662912, rank: 2 },
+    { playerId: "p_aaaab2", grade: 0, gradeExact: 0, rank: 3 },
+    { playerId: "p_aaaab3", grade: null, gradeExact: 50, rank: null },
+    { playerId: "p_aaaab4", grade: 64.5, rank: 1 },
+  ] });
+  assert.equal(grades.get("p_aaaab1").grade, 48.5);
+  assert.equal(grades.get("p_aaaab1").gradeExact, 48.4903434662912);
+  assert.equal(grades.get("p_aaaab1").rank, 2);
+  assert.equal(grades.get("p_aaaab2").gradeExact, 0);
+  assert.equal(grades.has("p_aaaab3"), false);
+  assert.equal(grades.get("p_aaaab4").gradeExact, undefined);
+});
