@@ -872,6 +872,9 @@ if [ "$COMPONENTS" = auto ]; then
     --deployed-worker "$STATE_DEPLOYED_WORKER" --deployed-alerts "$STATE_DEPLOYED_ALERTS" \
     --waf-mode "${WAF_MODE:-}" --waf-probes "${WAF_PROBES:-}" --worker-count "$COUNT" \
     --backfill-count "${BACKFILL_DESIRED_COUNT:-}" --import-archives "${IMPORT_ARCHIVES:-false}" \
+    --live-provider "${LIVE_PROVIDER:-}" --live-exposure "${LIVE_EXPOSURE:-}" \
+    --live-poll-interval "${LIVE_POLL_INTERVAL:-}" --live-max-rpm "${LIVE_MAX_RPM:-}" \
+    --live-daily-budget "${LIVE_DAILY_BUDGET:-}" --live-quota-reserve "${LIVE_QUOTA_RESERVE:-}" \
     --deploy-grants "$DEPLOY_GRANTS" ${auto_flags[@]+"${auto_flags[@]}"})
   eval "$auto_out"
   if [ "$AUTO_COMPONENT" = none ]; then
@@ -1294,6 +1297,25 @@ quiesce_daily_tasks() {
     [ "$found" = false ] && return 0
   done
 }
+wait_live_ingestor_stopped() {
+  local deadline now_s running poll_s wait_s
+  wait_s=${LIVE_STOP_WAIT_SECONDS:-45}
+  poll_s=${LIVE_STOP_POLL_SECONDS:-3}
+  deadline=$(( $(date +%s) + wait_s ))
+  while true; do
+    running=$(aws ecs list-tasks --cluster vega-v2 --family vega-v2-live --desired-status RUNNING \
+      --query 'taskArns' --output text 2>/dev/null || true)
+    if [ -z "$running" ] || [ "$running" = None ]; then
+      return 0
+    fi
+    now_s=$(date +%s)
+    if [ "$now_s" -ge "$deadline" ]; then
+      echo "deploy: live ingestor task(s) still running after ${wait_s}s: $running" >&2
+      return 0
+    fi
+    sleep "$poll_s"
+  done
+}
 if [ "$STOP" = true ]; then
   if [ "$FRESH" = false ] && [ "$STATE_PHASE" != stopped ]; then
     # Save counts and mark changed=true before the merged stop + candidate template update (GH157.3).
@@ -1306,6 +1328,9 @@ if [ "$STOP" = true ]; then
   stack vega-v2-worker worker.yaml --capabilities CAPABILITY_IAM \
     --parameter-overrides ImageTag="$IMAGE" TaskImageTag="$IMAGE" DesiredCount=0 BackfillDesiredCount=0 "${worker[@]}"
   quiesce_daily_tasks
+  if [ "$FRESH" = false ]; then
+    wait_live_ingestor_stopped
+  fi
   set_state unsafe=true
   migrate_task
   [ "$MIGRATE_CODE" = 0 ] || { echo "deploy: the migrations failed (exit $MIGRATE_CODE)" >&2; exit 1; }
@@ -1319,7 +1344,7 @@ set_state phase=running before= changed=false unsafe=false
 fi
 deploy_live_stack() {
   local live_zip live_key now_epoch live_expires expires live_image existing_live_image
-  echo "== 6. Live: store, broadcast, full-state read, ingestor schedule (provider '${LIVE_PROVIDER:-}', $([ -n "${LIVE_PROVIDER:-}" ] && echo on || echo off))"
+  echo "== 6. Live: store, broadcast, full-state read, ingestor schedule (provider '${LIVE_PROVIDER:-}', exposure '${LIVE_EXPOSURE:-off}', $([ -n "${LIVE_PROVIDER:-}" ] && echo on || echo off))"
   if live_zip=$(prebuilt_package live); then
     echo "live package $(basename "$live_zip"): reused from CI artifact"
   else
@@ -1346,7 +1371,13 @@ deploy_live_stack() {
     fi
   fi
   stack vega-v2-live live.yaml --capabilities CAPABILITY_IAM \
-    --parameter-overrides ImageTag="$live_image" ReleaseKey="$live_key" ApiKeyExpires="$expires" LiveProvider="${LIVE_PROVIDER:-}"
+    --parameter-overrides ImageTag="$live_image" ReleaseKey="$live_key" ApiKeyExpires="$expires" \
+    LiveProvider="${LIVE_PROVIDER:-}" LiveExposure="${LIVE_EXPOSURE:-off}" \
+    LivePollInterval="${LIVE_POLL_INTERVAL:-15}" LiveMaxRpm="${LIVE_MAX_RPM:-50}" \
+    LiveDailyBudget="${LIVE_DAILY_BUDGET:-4000}" LiveQuotaReserve="${LIVE_QUOTA_RESERVE:-3000}"
+  if [ -z "${LIVE_PROVIDER:-}" ]; then
+    wait_live_ingestor_stopped
+  fi
 }
 deploy_api_pkg_and_waf() {
   local out_dir=$1 zip local_key waf_mode waf_probes local_acl

@@ -242,7 +242,8 @@ WORKER = ("ImageTag", "TaskImageTag", "DesiredCount", "BackfillDesiredCount", "A
 LIVE_BRANCH = [
     ("python3", "infra/aws/package_api.py <tmp>/live-package live"),
     ("s3 cp", f"s3://{RELEASES}/releases/v2-live/{hashlib.sha256(b'live').hexdigest()}.zip"),
-    ("deploy", "vega-v2-live", "ImageTag", "ReleaseKey", "ApiKeyExpires", "LiveProvider"),
+    ("deploy", "vega-v2-live", "ImageTag", "ReleaseKey", "ApiKeyExpires", "LiveProvider", "LiveExposure",
+     "LivePollInterval", "LiveMaxRpm", "LiveDailyBudget", "LiveQuotaReserve"),
 ]
 API_WAF_BRANCH = [
     ("npm", "ci --prefix backend/api"),

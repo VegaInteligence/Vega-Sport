@@ -46,14 +46,23 @@ _ENDPOINTS = (
             "/advanced/players",
             "/advanced/network",
             "/heatmaps",
+            "/live",
         )
     ),
 )
-assert len(_ENDPOINTS) == 19
+assert len(_ENDPOINTS) == 20
 
 
 class PitchError(Exception):
-    def __init__(self, code, status=None, envelope_shape=None, access_reason=None):
+    def __init__(
+        self,
+        code,
+        status=None,
+        envelope_shape=None,
+        access_reason=None,
+        retry_after=None,
+        quota=None,
+    ):
         super().__init__(code)
         self.code, self.status, self.envelope_shape, self.access_reason = (
             code,
@@ -61,6 +70,8 @@ class PitchError(Exception):
             envelope_shape,
             access_reason,
         )
+        self.retry_after = retry_after
+        self.quota = quota
 
 
 @dataclass(frozen=True)
@@ -68,6 +79,7 @@ class PitchResult:
     data: object = None
     coverage: str = "ok"
     code: str | None = None
+    quota: dict | None = None
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -100,6 +112,41 @@ def _retry_delay(value, *, cap=MAX_RETRY_AFTER):
         except (ValueError, TypeError, OverflowError):
             return None
     return min(delay, cap) if cap is not None else delay
+
+
+def _header(headers, name):
+    if not headers:
+        return None
+    value = headers.get(name)
+    if value is not None:
+        return value
+    target = name.lower()
+    for key, val in headers.items():
+        if isinstance(key, str) and key.lower() == target:
+            return val
+    return None
+
+
+def _nonneg_int(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if re.fullmatch(r"\d+", text):
+            return int(text)
+    return None
+
+
+def _parse_quota_headers(headers):
+    """Parse X-Quota-Limit, X-Quota-Remaining, X-Quota-Reset (integer seconds until reset)."""
+    limit = _nonneg_int(_header(headers, "X-Quota-Limit"))
+    remaining = _nonneg_int(_header(headers, "X-Quota-Remaining"))
+    reset_seconds = _nonneg_int(_header(headers, "X-Quota-Reset"))
+    if limit is None and remaining is None and reset_seconds is None:
+        return None
+    return {"limit": limit, "remaining": remaining, "reset_seconds": reset_seconds}
 
 
 class DbPacer:
@@ -185,6 +232,7 @@ class PitchClient:
         stop=None,
         max_retry_after=MAX_RETRY_AFTER,
         max_response_bytes=MAX_RESPONSE_BYTES,
+        pool_maxsize=4,
     ):
         if not isinstance(key, str) or not API_KEY.fullmatch(key):
             raise PitchError("INVALID_API_KEY")
@@ -214,7 +262,7 @@ class PitchClient:
         self._stop = stop
         self._max_retry_after = max_retry_after
         self._max_response_bytes = max_response_bytes
-        self._pool = urllib3.PoolManager(num_pools=4, maxsize=4, retries=False)
+        self._pool = urllib3.PoolManager(num_pools=4, maxsize=max(4, int(pool_maxsize)), retries=False)
         self.requests = 0
 
     def close(self):
@@ -409,6 +457,21 @@ class PitchClient:
                     else None
                 )
             )
+            raw_retry_after = _retry_delay(_header(headers, "Retry-After"), cap=None)
+            quota = _parse_quota_headers(headers)
+            if status == 503 and code == "LIVE_UNAVAILABLE":
+                emit(status, "LIVE_UNAVAILABLE", request_id)
+                if attempt < self.retries:
+                    delay = _retry_delay(_header(headers, "Retry-After"), cap=self._max_retry_after)
+                    self._wait(max(self._jitter(0.5 * 2**attempt), delay or 0))
+                    continue
+                raise PitchError("LIVE_UNAVAILABLE", status, shape, retry_after=raw_retry_after, quota=quota)
+            if status == 429 and code == "DAILY_QUOTA_EXCEEDED":
+                emit(status, "DAILY_QUOTA_EXCEEDED", request_id)
+                raise PitchError("DAILY_QUOTA_EXCEEDED", status, shape, retry_after=raw_retry_after, quota=quota)
+            if status == 403 and code == "SUBSCRIPTION_SUSPENDED":
+                emit(status, "SUBSCRIPTION_SUSPENDED", request_id)
+                raise PitchError("SUBSCRIPTION_SUSPENDED", status, shape, retry_after=raw_retry_after, quota=quota)
             if status == 429:
                 self.interval = max(self.interval, 1.0)
                 self._slowed_at = self._clock()
@@ -420,11 +483,11 @@ class PitchClient:
                 safe_code = "HTTP_ACCESS_DENIED"
             emit(status, safe_code, request_id)
             if (status == 429 or 500 <= status <= 599) and attempt < self.retries:
-                delay = _retry_delay(headers.get("Retry-After"), cap=self._max_retry_after)
+                delay = _retry_delay(_header(headers, "Retry-After"), cap=self._max_retry_after)
                 self._wait(max(self._jitter(0.5 * 2**attempt), delay or 0))
                 continue
             if 500 <= status <= 599:
-                raise PitchError("HTTP_SERVER_ERROR", status, shape)
+                raise PitchError("HTTP_SERVER_ERROR", status, shape, retry_after=raw_retry_after, quota=quota)
             if status == 403 and code == "PLAN_UPGRADE_REQUIRED":
                 # "this league is on the Pro plan": the plan in use does not hold the league the
                 # entity belongs to. For a player seen in a match of ours (a profile of a league
@@ -432,23 +495,23 @@ class PitchClient:
                 # on 12 November 2026. For anything else the plan no longer covers what we
                 # collect, and that must show as an error.
                 if re.fullmatch(rf"/players/p_{_ID}", endpoint):
-                    return PitchResult(coverage="unavailable", code=code)
-                raise PitchError("PLAN_UPGRADE_REQUIRED", status, shape)
+                    return PitchResult(coverage="unavailable", code=code, quota=quota)
+                raise PitchError("PLAN_UPGRADE_REQUIRED", status, shape, retry_after=raw_retry_after, quota=quota)
             if status == 403 and code not in known:
                 raise PitchError(
-                    "HTTP_ACCESS_DENIED", status, shape, _access_reason(value)
+                    "HTTP_ACCESS_DENIED", status, shape, _access_reason(value), retry_after=raw_retry_after, quota=quota
                 )
             if value is None:
-                raise PitchError("INVALID_JSON", status, shape)
+                raise PitchError("INVALID_JSON", status, shape, retry_after=raw_retry_after, quota=quota)
             if not valid:
-                raise PitchError("INVALID_ENVELOPE", status, shape)
+                raise PitchError("INVALID_ENVELOPE", status, shape, retry_after=raw_retry_after, quota=quota)
             if 200 <= status < 300 and data_present:
-                return PitchResult(data=value["data"])
+                return PitchResult(data=value["data"], quota=quota)
             if status == 404 and code in (
                 "ANALYTICS_UNAVAILABLE",
                 "HALVES_UNAVAILABLE",
             ):
-                return PitchResult(coverage="unavailable", code=code)
+                return PitchResult(coverage="unavailable", code=code, quota=quota)
             raise PitchError(
                 (
                     code
@@ -462,5 +525,8 @@ class PitchClient:
                     else "PROVIDER_ERROR"
                 ),
                 status,
+                shape,
+                retry_after=raw_retry_after,
+                quota=quota,
             )
         raise PitchError("PROVIDER_ERROR")

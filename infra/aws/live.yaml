@@ -1,21 +1,37 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
-  Vega live (doc "Live"): the live store (DynamoDB, on demand, items expiring on
+  Vega live (doc "Live", GH #348): the live store (DynamoDB, on demand, items expiring on
   expires_at), the broadcast (AppSync Events, namespace live, channel /live/match/{id}:
   the ingestor publishes with IAM, browsers subscribe with a public key), the full-state
   read GET /live/matches/{id} (a function outside the private network, served at live/*
-  by the API's distribution with a 2 s cache, api.yaml), and the ingestor (one ECS task
-  that EventBridge Scheduler starts before the first kick-off and that stops itself
-  after the last match, off until a live provider is chosen). Live data never enters
-  core; only the differences with the final data go to ops.live_discrepancies.
+  by the API's distribution with a 2 s cache, api.yaml, gated by LiveExposure), and the
+  ingestor (one ECS task that EventBridge Scheduler starts every 15 minutes and that stops
+  itself when idle or when the schedule is disabled/updated). Live data never enters core;
+  only the differences with the final data go to ops.live_discrepancies.
 Parameters:
   ImageTag: {Type: String, AllowedPattern: '[a-f0-9]{12,64}', Description: Image of vega-v2-worker (the ingestor is vega.live).}
   ReleaseKey: {Type: String, AllowedPattern: 'releases/v2-live/[a-f0-9]{64}\.zip'}
-  LiveProvider: {Type: String, Default: '', AllowedPattern: '[a-z0-9_]{0,40}', Description: 'Adapter name in vega/live/adapters.py; empty: the schedule is off'}
+  LiveProvider:
+    Type: String
+    Default: ''
+    AllowedValues: ['', 'pitchapi']
+    Description: 'Adapter name in vega/live/adapters.py; empty: the schedule is off'
+  LiveExposure:
+    Type: String
+    Default: 'off'
+    AllowedValues: ['off', 'public']
+    Description: 'off: Stage 1A Shadow Mode (/live/config returns enabled=false and /live/matches/* returns 404); public: browser-visible live'
   ApiKeyExpires: {Type: Number, Description: 'Epoch seconds of the browser key expiry, 1 to 365 days ahead (deploy.sh renews it)'}
   CollectUrlParameter: {Type: String, Default: /vega/v2/collect-database-url}
+  PitchApiKeyParameter: {Type: String, Default: /vega/v2/pitchapi-key}
+  LivePollInterval: {Type: Number, Default: 15, MinValue: 10, MaxValue: 300, Description: 'Base polling interval in seconds for in-play matches (minimum 10 s)'}
+  LiveMaxRpm: {Type: Number, Default: 50, MinValue: 1, MaxValue: 550, Description: 'Per-minute PitchAPI /live request cap (50 Free, up to 550 Pro/Data)'}
+  LiveDailyBudget: {Type: Number, Default: 4000, MinValue: 0, MaxValue: 15000, Description: 'Durable UTC-day PitchAPI /live call ceiling (0 = unlimited on Pro/Data)'}
+  LiveQuotaReserve: {Type: Number, Default: 3000, MinValue: 500, MaxValue: 12000, Description: 'Minimum remaining shared daily PitchAPI quota reserved for worker'}
 Conditions:
   HasProvider: !Not [!Equals [!Ref LiveProvider, '']]
+  IsPitchApi: !Equals [!Ref LiveProvider, 'pitchapi']
+  IsExposed: !And [!Condition HasProvider, !Equals [!Ref LiveExposure, 'public']]
 Resources:
   StateTable:
     Type: AWS::DynamoDB::Table
@@ -112,12 +128,12 @@ Resources:
           V2_LIVE_STATE_TABLE: !Ref StateTable
           V2_LIVE_EVENTS_TABLE: !Ref EventsTable
           V2_LIVE_STATS_TABLE: !Ref StatsTable
-          # GET /live/config: the site reads these at run time; empty until a provider is
-          # chosen, so browsers subscribe to nothing while nothing is published.
-          V2_LIVE_PROVIDER: !Ref LiveProvider
-          V2_LIVE_EVENTS_HTTP: !If [HasProvider, !GetAtt EventsApi.Dns.Http, '']
-          V2_LIVE_EVENTS_REALTIME: !If [HasProvider, !GetAtt EventsApi.Dns.Realtime, '']
-          V2_LIVE_BROWSER_KEY: !If [HasProvider, !GetAtt BrowserKey.ApiKey, '']
+          # Stage 1A Shadow Mode gating: browser settings & reads are active ONLY when IsExposed (LiveProvider != '' AND LiveExposure == 'public').
+          V2_LIVE_EXPOSURE: !Ref LiveExposure
+          V2_LIVE_PROVIDER: !If [IsExposed, !Ref LiveProvider, '']
+          V2_LIVE_EVENTS_HTTP: !If [IsExposed, !GetAtt EventsApi.Dns.Http, '']
+          V2_LIVE_EVENTS_REALTIME: !If [IsExposed, !GetAtt EventsApi.Dns.Realtime, '']
+          V2_LIVE_BROWSER_KEY: !If [IsExposed, !GetAtt BrowserKey.ApiKey, '']
       LoggingConfig: {LogFormat: JSON, ApplicationLogLevel: INFO, SystemLogLevel: WARN}
       Tags: [{Key: project, Value: vega-v2}]
   ReadUrl:
@@ -141,8 +157,10 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: 'ssm:GetParameters'
-                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CollectUrlParameter}'
-  # The ingestor writes the live tables and publishes on the live namespace, nothing else.
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CollectUrlParameter}'
+                  - !If [IsPitchApi, !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${PitchApiKeyParameter}', !Ref 'AWS::NoValue']
+  # The ingestor writes the live tables, publishes on the live namespace, and reads its own schedule for Layer 1 self-stop.
   IngestorRole:
     Type: AWS::IAM::Role
     Properties:
@@ -156,11 +174,14 @@ Resources:
             Version: '2012-10-17'
             Statement:
               - Effect: Allow
-                Action: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem', 'dynamodb:Query', 'dynamodb:Scan']
+                Action: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem', 'dynamodb:DeleteItem', 'dynamodb:ConditionCheckItem', 'dynamodb:Query', 'dynamodb:Scan']
                 Resource: [!GetAtt StateTable.Arn, !GetAtt EventsTable.Arn, !GetAtt StatsTable.Arn]
               - Effect: Allow
                 Action: 'appsync:EventPublish'
                 Resource: !Sub '${EventsApi.ApiArn}/channelNamespace/live'
+              - Effect: Allow
+                Action: 'scheduler:GetSchedule'
+                Resource: !Sub 'arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/vega-v2-live-ingestor'
   IngestorTask:
     Type: AWS::ECS::TaskDefinition
     Properties:
@@ -177,7 +198,7 @@ Resources:
           Image: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/vega-v2-worker:${ImageTag}'
           Essential: true
           EntryPoint: [python, -m, vega.live]
-          # Stops by itself once no match is under way, upcoming or waiting for core.
+          # Stops by itself once no match is under way, upcoming or waiting for core (or when schedule disabled/updated).
           Command: [--until-idle]
           StopTimeout: 30
           ReadonlyRootFilesystem: true
@@ -187,9 +208,16 @@ Resources:
             - {Name: V2_LIVE_EVENTS_TABLE, Value: !Ref EventsTable}
             - {Name: V2_LIVE_STATS_TABLE, Value: !Ref StatsTable}
             - {Name: V2_LIVE_EVENTS_HTTP, Value: !GetAtt EventsApi.Dns.Http}
+            - {Name: V2_LIVE_POLL_INTERVAL, Value: !Sub '${LivePollInterval}'}
+            - {Name: V2_LIVE_MAX_RPM, Value: !Sub '${LiveMaxRpm}'}
+            - {Name: V2_LIVE_DAILY_BUDGET, Value: !Sub '${LiveDailyBudget}'}
+            - {Name: V2_LIVE_QUOTA_RESERVE, Value: !Sub '${LiveQuotaReserve}'}
+            - {Name: V2_LIVE_SCHEDULE_NAME, Value: vega-v2-live-ingestor}
+            - {Name: VEGA_EMF_METRICS, Value: '1'}
             - {Name: AWS_REGION, Value: !Ref 'AWS::Region'}
           Secrets:
             - {Name: V2_DATABASE_URL, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CollectUrlParameter}'}
+            - !If [IsPitchApi, {Name: PITCHAPI_API_KEY, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${PitchApiKeyParameter}'}, !Ref 'AWS::NoValue']
           LogConfiguration:
             LogDriver: awslogs
             Options: {awslogs-group: !Ref IngestorLogs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: live}
@@ -249,5 +277,5 @@ Outputs:
   ReadFunction: {Value: !Ref Read, Export: {Name: vega-v2-live-read-function}}
   EventsHttp: {Value: !GetAtt EventsApi.Dns.Http}
   EventsRealtime: {Value: !GetAtt EventsApi.Dns.Realtime}
-  # Public by design: it only lets a browser subscribe (GET /live/config gives it to the site once a provider is set).
+  # Public by design: it only lets a browser subscribe (GET /live/config gives it to the site once a provider is set and exposed).
   BrowserKey: {Value: !GetAtt BrowserKey.ApiKey}

@@ -44,6 +44,7 @@ const read = {
 // GET /live/config: the provider and the browsers' settings, given by the stack only when a
 // provider is chosen (live.yaml).
 const config = {
+  exposure: process.env.V2_LIVE_EXPOSURE || "off",
   provider: process.env.V2_LIVE_PROVIDER || "",
   http: process.env.V2_LIVE_EVENTS_HTTP || "",
   realtime: process.env.V2_LIVE_EVENTS_REALTIME || "",

@@ -174,6 +174,14 @@ class ConcurrencyTest(unittest.TestCase):
         self.assertLessEqual(copies, 20)
         self.assertEqual(int(one(r"MemorySize: (\d+)\n", read, "live Read MemorySize")), 1024)
 
+    def test_the_live_ingestor_parameters_are_bounded(self):
+        live = TEMPLATES["live.yaml"]
+        self.assertIn("AllowedValues: ['', 'pitchapi']", live)
+        self.assertIn("AllowedValues: ['off', 'public']", live)
+        self.assertIn("MinValue: 10", live)
+        self.assertIn("MaxValue: 550", live)
+        self.assertIn("MaxValue: 15000", live)
+
     def test_the_reservations_leave_the_account_its_unreserved_minimum(self):
         api_max = int(one(r"\n  ReservedConcurrency:\n    Type: Number\n    Default: \d+\n    MinValue: \d+\n    MaxValue: (\d+)\n",
                           TEMPLATES["api.yaml"], "API ReservedConcurrency maximum"))

@@ -36,6 +36,8 @@ FORCE_ALL_EXACT = {
     "backend/api/src/live.mjs",
     "backend/api/src/http.mjs",
     "backend/vega/sources/__init__.py",
+    "backend/vega/pitchapi.py",
+    "backend/vega/scope.py",
     "backend/vega/store.py",
     "backend/vega/normalize.py",
     "backend/vega/seasons.py",
@@ -211,6 +213,17 @@ def decide(args):
         return "all", f"WORKER_DESIRED_COUNT={args.worker_count} requires a full Deploy"
     if args.backfill_count:
         return "all", f"BACKFILL_DESIRED_COUNT={args.backfill_count} requires a full Deploy"
+    for flag, label in (
+        ("live_provider", "LIVE_PROVIDER"),
+        ("live_exposure", "LIVE_EXPOSURE"),
+        ("live_poll_interval", "LIVE_POLL_INTERVAL"),
+        ("live_max_rpm", "LIVE_MAX_RPM"),
+        ("live_daily_budget", "LIVE_DAILY_BUDGET"),
+        ("live_quota_reserve", "LIVE_QUOTA_RESERVE"),
+    ):
+        val = getattr(args, flag, "")
+        if val:
+            return "all", f"{label}={val} requires a full Deploy"
     if not args.deployed_all:
         return "all", "no baseline full-Deploy commit in state.json"
     if args.deployed_all == "dirty":
@@ -376,6 +389,12 @@ def main(argv):
     dec.add_argument("--backfill-count", default="")
     dec.add_argument("--import-archives", default="false")
     dec.add_argument("--deploy-grants", default="")
+    dec.add_argument("--live-provider", default="")
+    dec.add_argument("--live-exposure", default="")
+    dec.add_argument("--live-poll-interval", default="")
+    dec.add_argument("--live-max-rpm", default="")
+    dec.add_argument("--live-daily-budget", default="")
+    dec.add_argument("--live-quota-reserve", default="")
     dec.add_argument("--inherited", action="store_true")
     mp = sub.add_parser("migrate-plan")
     mp.add_argument("--git-dir", default="")

@@ -2063,6 +2063,8 @@ class DeployFlowTest(unittest.TestCase):
                 "backend/api/src/http.mjs",
                 "infra/aws/transport.mjs",
                 "backend/vega/live/ingestor.py",
+                "backend/vega/pitchapi.py",
+                "backend/vega/scope.py",
                 "backend/vega/sources/__init__.py",
                 "backend/vega/store.py",
                 "backend/vega/normalize.py",

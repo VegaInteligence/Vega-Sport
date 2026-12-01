@@ -1238,6 +1238,58 @@ class WorkerTest(unittest.TestCase):
             self.worker.client.fetch("/matches/m_aaaaaa/lineups")
         self.assertEqual((refused.exception.code, refused.exception.status), ("PLAN_UPGRADE_REQUIRED", 403))
 
+    def test_PL19_daily_quota_and_subscription_suspended_defer_without_burning_attempts_or_watches(self):
+        start = self.now
+        kick = start - timedelta(hours=2)
+        self.calendar(match("m_quot01", kick, "in_play"))
+        self.at(start)
+        self.drain()
+        mid = self.mid("m_quot01")
+        self.db.execute("DELETE FROM ops.fetch_jobs")
+        enqueue(self.db, "score", "summary", entity_type="match", entity_id=mid, run_after=start)
+        watch_before = self.watch("m_quot01")[0]
+
+        # 1. 429 DAILY_QUOTA_EXCEEDED defers summary job to now + Retry-After without burning attempts or stopping watch.
+        def quota_exceeded(request, timeout):
+            return (
+                429,
+                {"Retry-After": "7200", "X-Quota-Limit": "15000", "X-Quota-Remaining": "0", "X-Quota-Reset": "7200"},
+                json.dumps({"error": {"code": "DAILY_QUOTA_EXCEEDED", "message": "daily quota exceeded"}}).encode(),
+            )
+
+        self.worker.client._transport = quota_exceeded
+        self.worker.lanes = ("score",)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(self.worker.step())
+        row = self.db.execute(
+            "SELECT state::text, attempts, run_after, last_error_code FROM ops.fetch_jobs WHERE family='summary' AND entity_id=%s",
+            (mid,),
+        ).fetchone()
+        self.assertEqual((row[0], row[1], row[3]), ("pending", 0, None))
+        self.assertEqual(row[2], start + timedelta(seconds=7200))
+        self.assertEqual(self.watch("m_quot01")[0], watch_before)
+        self.assertIn("DAILY_QUOTA_EXCEEDED", out.getvalue())
+
+        # 2. 403 SUBSCRIPTION_SUSPENDED defers by 15m without burning attempts or stopping watch, emitting billing log.
+        def suspended(request, timeout):
+            return 403, {}, json.dumps({"error": {"code": "SUBSCRIPTION_SUSPENDED", "message": "billing issue"}}).encode()
+
+        self.now = start + timedelta(seconds=7200)
+        self.worker.client._transport = suspended
+        out2 = io.StringIO()
+        with contextlib.redirect_stdout(out2):
+            self.assertTrue(self.worker.step())
+        row2 = self.db.execute(
+            "SELECT state::text, attempts, run_after, last_error_code FROM ops.fetch_jobs WHERE family='summary' AND entity_id=%s",
+            (mid,),
+        ).fetchone()
+        self.assertEqual((row2[0], row2[1], row2[3]), ("pending", 0, None))
+        self.assertEqual(row2[2], self.now + timedelta(minutes=15))
+        self.assertEqual(self.watch("m_quot01")[0], watch_before)
+        self.assertIn("SUBSCRIPTION_SUSPENDED", out2.getvalue())
+        self.assertIn("billing_error", out2.getvalue())
+
     def test_date_matches_without_edition_and_new_statuses(self):
         # Real /date responses name the competition but not the edition.
         start = self.now

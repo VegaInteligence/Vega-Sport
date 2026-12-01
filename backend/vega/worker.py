@@ -60,6 +60,12 @@ def _now():
     return datetime.now(timezone.utc)
 
 
+def _seconds_until_utc_midnight(now):
+    utc_now = now.astimezone(timezone.utc)
+    next_midnight = datetime(utc_now.year, utc_now.month, utc_now.day, tzinfo=timezone.utc) + timedelta(days=1)
+    return max(60.0, (next_midnight - utc_now).total_seconds())
+
+
 # A season whose matches changed after its last daily models waits this long before the
 # models run again (a backfill writes a season's matches for hours; raised to 6h in GH #340
 # PERF-WRK-1 to eliminate hourly full-history recomputes on db.t4g.medium).
@@ -536,6 +542,7 @@ class Worker:
             "summary": self.summary,
         }.get(family, self.details)
         reason = None
+        retry_after = None
         try:
             handler(job)
             code = "ok"
@@ -545,6 +552,7 @@ class Worker:
             code = safe_code(error)
             # Why the provider refused (pitchapi._access_reason: a category, never its text).
             reason = getattr(error, "access_reason", None)
+            retry_after = getattr(error, "retry_after", None)
         except Exception as error:  # a bug must not crash-loop on the same job
             code = "WORKER_" + type(error).__name__.upper()[:50]
         self.results[(family, code)] += 1
@@ -562,6 +570,37 @@ class Worker:
                 jobs_done=0,
             )
             return False
+        if code in ("DAILY_QUOTA_EXCEEDED", "SUBSCRIPTION_SUSPENDED"):
+            now = self.clock()
+            if code == "DAILY_QUOTA_EXCEEDED":
+                delay = retry_after if (retry_after is not None and retry_after > 0) else _seconds_until_utc_midnight(now)
+                outcome_label = "deferred"
+            else:
+                delay = 900.0
+                outcome_label = "billing_error"
+            try:
+                release(
+                    self.conn,
+                    job["id"],
+                    job["lease_token"],
+                    now=now,
+                    run_after=now + timedelta(seconds=delay),
+                )
+            except psycopg.Error:
+                pass
+            print(
+                f"family={family} job={job['id']} outcome={outcome_label} error={code} retry_after={int(round(delay))}",
+                flush=True,
+            )
+            emit_metric(
+                f"job_{family}",
+                (time.monotonic() - started) * 1000,
+                outcome=outcome_label,
+                lane=job.get("lane"),
+                lag_seconds=lag_seconds,
+                jobs_done=0,
+            )
+            return True
         if code not in ("ok", "LEASE_LOST"):
             self.failed(job, code)
             print(f"family={family} job={job['id']} error={code}" + (f" reason={reason}" if reason else ""), flush=True)

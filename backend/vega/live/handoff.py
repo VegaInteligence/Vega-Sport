@@ -3,9 +3,9 @@
 1. At the whistle in the live feed the state turns `finished`: the site shows a
    provisional result.
 2. The site moves from live to core family by family (score, events, stats) as soon as
-   PitchAPI has each one: the live state carries the families core already has.
-3. On a difference between the live feed and PitchAPI (score, scorer), PitchAPI wins and
-   the difference goes to ops.live_discrepancies; the live data itself is not kept.
+   core has each one: the live state carries the families core already has.
+3. On a difference between the live feed and core (score, scorer), core wins and the
+   difference goes to ops.live_discrepancies; the live data itself is not kept.
 4. The live data is deleted 24 h after core is complete, and 72 h after the match at the
    latest when a family never arrives (reads filter on expires_at).
 """
@@ -16,27 +16,33 @@ from .model import GOAL_TYPES
 
 KEEP_AFTER_CORE = timedelta(hours=24)
 KEEP_AT_MOST = timedelta(hours=72)
-SETTLED_STATUSES = frozenset(("abandoned", "postponed", "cancelled", "canceled", "suspended"))
+SETTLED_STATUSES = frozenset(("abandoned", "postponed", "cancelled", "canceled", "suspended", "awarded"))
 
 
-def core_view(conn, match_id):
-    """What core has of the match: its final score, and whether events and team stats are
-    in, with its goals as (team id, minute, player id), internal ids."""
+def _read_core_snapshot(conn, match_id):
     row = conn.execute(
-        """SELECT m.status::text, m.home_score, m.away_score, mc.events::text, mc.team_stats::text, m.season_id
-           FROM core.matches m LEFT JOIN core.match_coverage mc ON mc.season_id = m.season_id AND mc.match_id = m.id WHERE m.id = %s""",
+        """SELECT m.status::text, m.home_score, m.away_score, mc.events::text, mc.team_stats::text,
+                  m.season_id, m.revision, m.home_penalty_score, m.away_penalty_score
+           FROM core.matches m
+           LEFT JOIN core.match_coverage mc ON mc.season_id = m.season_id AND mc.match_id = m.id
+           WHERE m.id = %s""",
         (match_id,),
     ).fetchone()
     if row is None:
         return None
-    status, home_score, away_score, events, stats, season = row
+    status, home_score, away_score, events, stats, season, core_rev, home_pen, away_pen = row
     goals = []
     if events == "ok":
         goals = conn.execute(
-            """SELECT e.team_id, e.minute, e.player_id FROM core.match_events e
-               WHERE e.season_id = %s AND e.match_id = %s AND e.event_type = 'goal' ORDER BY e.seq""",
+            """SELECT e.team_id, e.minute, e.player_id
+               FROM core.match_events e
+               WHERE e.season_id = %s AND e.match_id = %s
+                 AND e.event_type = 'goal'
+                 AND (e.period IS NULL OR e.period <> 'penalties')
+               ORDER BY e.seq""",
             (season, match_id),
         ).fetchall()
+    penalty_score = (home_pen, away_pen) if (home_pen is not None or away_pen is not None) else None
     return {
         "status": status,
         "score": (home_score, away_score) if status == "finished" and home_score is not None and away_score is not None else None,
@@ -45,7 +51,21 @@ def core_view(conn, match_id):
         "events_status": events,
         "stats_status": stats,
         "goals": goals,
+        "core_revision": core_rev,
+        "penalty_score": penalty_score,
     }
+
+
+def core_view(conn, match_id):
+    """Coherent REPEATABLE READ snapshot of core state for match_id: final score, coverage,
+    revision, penalty shootout score, and non-shootout goals as (team_id, minute, player_id)."""
+    info = getattr(conn, "info", None)
+    idle = info is not None and getattr(info, "transaction_status", None) == 0
+    if idle and hasattr(conn, "transaction"):
+        with conn.transaction():
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            return _read_core_snapshot(conn, match_id)
+    return _read_core_snapshot(conn, match_id)
 
 
 def families(view):
@@ -59,7 +79,7 @@ def is_settled(view, state_status=None):
     """Whether core handoff is complete enough to stop keeping the live ingestor alive (#170).
 
     Separates display handoff (`families`, strictly 'ok' so frontend never switches to empty core)
-    from task completion (`core_complete_at`, accepting 'unavailable' families and abandoned matches).
+    from task completion (`core_complete_at`, accepting 'unavailable' families and abandoned/awarded matches).
     """
     if view is not None:
         if view.get("status") in SETTLED_STATUSES:
@@ -75,20 +95,56 @@ def is_settled(view, state_status=None):
     return False
 
 
-def discrepancies(state, events, view, public=None):
-    """[(field, live value, final value)] where the live feed and core disagree. `events`
-    are the live items (cancelled goals left out); `public` maps core ids to public ids."""
+def _goal_sort_key(event):
+    minute = event.get("minute")
+    return (
+        minute if minute is not None else 999,
+        event.get("minute_added") or 0,
+        event.get("seq", 0),
+    )
+
+
+def discrepancies(state, events, view, public=None, *, log=None):
+    """[(field, live value, final value)] where the live feed and core disagree.
+
+    Cancelled goals and shootout kicks (`period == "penalties"`) are excluded; live goals are
+    sorted chronologically before comparison. Opta shootout rows stored under non-`penalties`
+    periods are guarded safely.
+    """
     public = public or {}
     out = []
     if view is None:
         return out
-    if view["score"] is not None and state.get("home_score") is not None:
+    if (
+        view["score"] is not None
+        and state.get("home_score") is not None
+        and state.get("away_score") is not None
+    ):
         live = f"{state['home_score']}-{state['away_score']}"
         final = f"{view['score'][0]}-{view['score'][1]}"
         if live != final:
             out.append(("score", live, final))
     if view["events"]:
-        live_goals = [e for e in events if e["event_type"] in GOAL_TYPES and not e.get("is_cancelled")]
+        # Opta shootout guard (panna/ingest.py assigns first_half/second_half to shootout kicks):
+        # if penalty_score is set and core goal rows exceed regulation/ET score sum, skip ambiguous goal comparison.
+        if (
+            view.get("penalty_score") is not None
+            and view.get("score") is not None
+            and len(view["goals"]) > (view["score"][0] + view["score"][1])
+        ):
+            if log:
+                log(f"live match={state.get('match')} outcome=goal_comparison_skipped_shootout_ambiguous")
+            return out
+        live_goals = sorted(
+            (
+                e
+                for e in events
+                if e.get("event_type") in GOAL_TYPES
+                and not e.get("is_cancelled")
+                and e.get("period") != "penalties"
+            ),
+            key=_goal_sort_key,
+        )
         if len(live_goals) != len(view["goals"]):
             out.append(("goals", str(len(live_goals)), str(len(view["goals"]))))
         else:
@@ -100,6 +156,30 @@ def discrepancies(state, events, view, public=None):
                 if live.get("player_id") and final_player and live["player_id"] != final_player:
                     out.append((f"goal:{n}:scorer", live["player_id"], final_player))
     return out
+
+
+def reconcile_discrepancies(conn, match_id, provider, found, now):
+    """Atomically upsert current discrepancies and delete obsolete fields resolved by later core edits."""
+    fields = [field for field, _, _ in found]
+    with conn.transaction():
+        for field, live, final in found:
+            conn.execute(
+                """INSERT INTO ops.live_discrepancies(match_id, provider, field, live_value, final_value, detected_at)
+                   VALUES (%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT (match_id, provider, field) DO UPDATE SET live_value=EXCLUDED.live_value,
+                     final_value=EXCLUDED.final_value, detected_at=EXCLUDED.detected_at""",
+                (match_id, provider, field, live, final, now),
+            )
+        if fields:
+            conn.execute(
+                "DELETE FROM ops.live_discrepancies WHERE match_id = %s AND provider = %s AND NOT (field = ANY(%s::text[]))",
+                (match_id, provider, fields),
+            )
+        else:
+            conn.execute(
+                "DELETE FROM ops.live_discrepancies WHERE match_id = %s AND provider = %s",
+                (match_id, provider),
+            )
 
 
 def record(conn, match_id, provider, found, now):
