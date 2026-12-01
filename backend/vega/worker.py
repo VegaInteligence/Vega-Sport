@@ -374,6 +374,8 @@ class Worker:
         # SideProcess when the daily pass and the image copies run in a process of their own.
         self.side_process = None
         self.side_enabled = True
+        # SideProcess for dedicated image mirroring under --side-work ecs (W11-11).
+        self.media_process = None
         # EcsDailyDispatcher when the heavy daily pass runs in an on-demand ECS task (--side-work ecs, #167).
         self.daily_dispatcher = None
         # SideProcess of the dedicated aggregate calculator (--calc-work process, #159).
@@ -966,6 +968,8 @@ class Worker:
                     self.reader_process.tick()
                 if self.calc_process is not None:
                     self.calc_process.tick()
+                if self.media_process is not None:
+                    self.media_process.tick()
                 if self.side_process is not None:
                     self.side_process.tick()
                 elif self.daily_dispatcher is not None:
@@ -978,7 +982,13 @@ class Worker:
                 # two rounds, however long a round lasts (rounds of 35 s counted from their
                 # start left the backfill 25 s a minute to fetch, 10 November 2026).
                 last_plan = time.monotonic()
-            if self.backfill is None and self.side_process is None and tick - last_media >= media_every:
+            if (
+                self.backfill is None
+                and self.side_process is None
+                and self.media_process is None
+                and self.daily_dispatcher is None
+                and tick - last_media >= media_every
+            ):
                 self.mirror()
                 last_media = tick
             worked = self.step()
@@ -1467,8 +1477,86 @@ def _read_daily_steps(conn):
     return {name: (last_on, last_at, retry_at) for name, last_on, last_at, retry_at in rows}
 
 
+def rounds_due(calc_conn, now, *, blocked=None):
+    """Read-only check mirroring rounds.refresh() across live seasons (W11-12).
+
+    Detects time-driven round closures (e.g. 6-hour grace expiry or 7-day hard cap) as well as
+    unseen played rounds, updated open rounds, and newly played late matches on closed rounds,
+    while honoring persisted ops.daily_steps backoff for `rounds <season>` and avoiding spin on
+    rounds whose match list shrank or on permanent 10-player legacy races.
+    """
+    from . import rounds
+
+    blocked = blocked or (lambda _name: False)
+    live = [
+        s
+        for (s,) in calc_conn.execute(
+            "SELECT DISTINCT season_id FROM core.matches WHERE kickoff_at > %s - interval '21 days' AND kickoff_at <= %s ORDER BY 1",
+            (now, now),
+        ).fetchall()
+    ]
+    due = []
+    for season in live:
+        if blocked(f"rounds {season}"):
+            continue
+        by_edition = rounds.season_rounds(calc_conn.execute(rounds.MATCHES, (season,)).fetchall())
+        if not by_edition:
+            continue
+        runs = rounds.ranked_at(calc_conn, season)
+        known = {
+            (e, k): (s, p, m, ex, lm, lb, ws, we)
+            for e, k, s, p, m, ex, lm, lb, ws, we in calc_conn.execute(
+                """SELECT competition_season_id, round_key, status, played, matches, excused,
+                          last_match_at, label, window_start, window_end
+                     FROM agg.league_rounds WHERE season_id = %s""",
+                (season,),
+            ).fetchall()
+        }
+        known_matches = {
+            (e, k): tuple(ids or ())
+            for e, k, ids in calc_conn.execute(
+                """SELECT m.competition_season_id, m.round_key, array_agg(m.match_id ORDER BY m.match_id)
+                     FROM agg.league_round_matches m
+                     JOIN agg.league_rounds r
+                       ON r.competition_season_id = m.competition_season_id AND r.round_key = m.round_key
+                    WHERE r.season_id = %s AND r.status = 'open'
+                    GROUP BY 1, 2""",
+                (season,),
+            ).fetchall()
+        }
+        needs_work = False
+        for edition, by_key in by_edition.items():
+            for key, (_round_id, label, matches) in by_key.items():
+                last_end = max((k for _, s, k in matches if s == "finished" and k), default=None)
+                ran = runs.get(rounds.award_season_of(last_end)) if last_end else None
+                state = rounds.round_state([(s, k) for _, s, k in matches], now, ran)
+                if state is None:
+                    continue
+                status, played, excused, end = state
+                kicks = [k for _, _, k in matches if k]
+                w_start, w_end = min(kicks), max(kicks)
+                last_match_at = end - rounds.MATCH_LENGTH
+                match_ids = sorted(m for m, _, _ in matches)
+                before = known.get((edition, key))
+                if before is not None and before[0] == "open" and status == "open":
+                    if (
+                        before == ("open", played, len(matches), excused, last_match_at, label, w_start, w_end)
+                        and set(match_ids).issubset(known_matches.get((edition, key), ()))
+                    ):
+                        continue
+                if before is not None and before[0] != "open" and played <= before[1]:
+                    continue
+                needs_work = True
+                break
+            if needs_work:
+                break
+        if needs_work:
+            due.append(season)
+    return due
+
+
 def daily_work_due(conn, calc_conn, now, *, check_sources=True):
-    """Lightweight SQL readiness probe for on-demand DailyTask dispatch (W11-3 / W11-4).
+    """Lightweight SQL readiness probe for on-demand DailyTask dispatch (W11-3 / W11-4 / W11-12).
 
     Returns a list of due heavy-work reasons, or [] when nothing heavy is due. Deliberately excludes
     lightweight `probable lineups` (which runs locally every 15m in WorkerTask) and respects persisted
@@ -1510,6 +1598,9 @@ def daily_work_due(conn, calc_conn, now, *, check_sources=True):
 
     if not blocked("elo") and elo_due(calc_conn):
         reasons.append("elo")
+
+    if rounds_due(calc_conn, now, blocked=blocked):
+        reasons.append("rounds")
 
     if any(not blocked(f"ranking {season}") for season in (power.stale_rankings(calc_conn) or [])[:STALE_RANKINGS]):
         reasons.append("stale_rankings")
@@ -1713,6 +1804,24 @@ def side_loop(worker, *, stop, daily_every=SIDE_DAILY_EVERY, media_every=SIDE_ME
         sleep(1)
 
 
+def media_loop(worker, *, stop, media_every=SIDE_MEDIA_EVERY, sleep=time.sleep, clock=time.monotonic):
+    """Dedicated lightweight image-mirroring loop for --side-work ecs (W11-11).
+
+    Keeps sequential HTTP downloads (up to 200 images × 20 s timeout) off the collector loop
+    without opening calc_conn or running heavy daily computation. Ends with
+    psycopg.OperationalError when the DB is lost.
+    """
+    last_media = float("-inf")
+    while not stop():
+        if worker.conn.closed:
+            raise psycopg.OperationalError("connection lost")
+        tick = clock()
+        if tick - last_media >= media_every:
+            worker.mirror()
+            last_media = clock()
+        sleep(1)
+
+
 def calc_loop(worker, *, stop, every=CALC_EVERY, sleep=time.sleep, clock=time.monotonic):
     """Dedicated lightweight aggregate & cohort calculator process (#159, PERF-WRK-3/4)."""
     last_calc = float("-inf")
@@ -1860,11 +1969,12 @@ def main(argv=None):
     parser.add_argument("--backfill-competitions", help="comma-separated PitchAPI league ids; default every league")
     parser.add_argument(
         "--side-work",
-        choices=("inline", "process", "only", "once", "ecs", "off"),
+        choices=("inline", "process", "only", "once", "ecs", "media", "off"),
         default="inline",
         help="the daily pass and the image copies: in the loop (inline), in a child process (process), "
         "only the side loop (only), one advisory-locked heavy daily pass then exit (once), "
-        "dispatch heavy daily pass to ECS on demand while keeping light work local (ecs), or disabled (off)",
+        "dispatch heavy daily pass to ECS on demand with media in a child process (ecs), "
+        "only the image mirroring loop (media), or disabled (off)",
     )
     parser.add_argument(
         "--calc-work",
@@ -1880,18 +1990,18 @@ def main(argv=None):
         "or nothing else (only: what the child runs)",
     )
     args = parser.parse_args(argv)
-    if args.transfermarkt != "off" and (args.lanes == "backfill" or args.until_idle or args.max_jobs is not None or args.report or args.side_work in ("only", "once") or args.calc_work == "only"):
+    if args.transfermarkt != "off" and (args.lanes == "backfill" or args.until_idle or args.max_jobs is not None or args.report or args.side_work in ("only", "once", "media") or args.calc_work == "only"):
         parser.error("--transfermarkt process/only is for the long-running worker")
-    if args.side_work in ("process", "only", "ecs") and (args.lanes == "backfill" or args.until_idle or args.max_jobs is not None or args.report or args.calc_work == "only"):
+    if args.side_work in ("process", "only", "ecs", "media") and (args.lanes == "backfill" or args.until_idle or args.max_jobs is not None or args.report or args.calc_work == "only"):
         parser.error(f"--side-work {args.side_work} is for the long-running worker")
     if args.side_work == "once" and (args.lanes == "backfill" or args.until_idle or args.max_jobs is not None or args.report or args.calc_work in ("process", "only") or args.transfermarkt != "off"):
         parser.error("--side-work once runs a single heavy daily pass alone")
-    if args.calc_work in ("process", "only") and (args.lanes == "backfill" or args.until_idle or args.max_jobs is not None or args.report or args.side_work in ("only", "once")):
+    if args.calc_work in ("process", "only") and (args.lanes == "backfill" or args.until_idle or args.max_jobs is not None or args.report or args.side_work in ("only", "once", "media")):
         parser.error("--calc-work process/only is for the long-running worker")
     if args.max_requests is not None and args.max_requests < 1:
         parser.error("--max-requests must be 1 or more")
     dsn, key = os.environ.get("V2_DATABASE_URL"), os.environ.get("PITCHAPI_API_KEY")
-    if not dsn or (args.side_work != "once" and not key):
+    if not dsn or (args.side_work not in ("once", "media") and not key):
         print("V2_DATABASE_URL and PITCHAPI_API_KEY are required", file=sys.stderr)
         return 2
     dispatcher = None
@@ -1927,10 +2037,14 @@ def main(argv=None):
     results, state = Counter(), {"done": 0, "migrate": args.migrate, "pending_rollups": {}}
     started = time.monotonic()
     side = None
+    media_proc = None
     if args.side_work == "process":
         # The child is this module again, with this process's environment (its connections are its own).
         side = SideProcess([sys.executable, "-m", "vega.worker", "--side-work", "only", "--cohort-delay", str(args.cohort_delay)])
-    elif args.side_work == "only":
+    elif args.side_work == "ecs" and bucket:
+        # Keep sequential HTTP image downloads off the collector thread (W11-11): dedicated lightweight child on 1 collect conn.
+        media_proc = SideProcess([sys.executable, "-m", "vega.worker", "--side-work", "media"], name="media")
+    elif args.side_work in ("only", "media"):
         print(f"side work oom_victim={prefer_as_oom_victim()}", flush=True)
     calc = None
     if args.calc_work == "process":
@@ -1948,6 +2062,7 @@ def main(argv=None):
 
     def session():
         calc_only = args.calc_work == "only" and bool(calc_dsn)
+        media_only = args.side_work == "media"
         conns = [connect(calc_dsn if calc_only else dsn)]
         worker = None
         daily_lock_held = False
@@ -1968,18 +2083,18 @@ def main(argv=None):
                     print("daily once skipped=locked", flush=True)
                     return
                 daily_lock_held = True
-            if calc_dsn and not calc_only:
+            if calc_dsn and not calc_only and not media_only:
                 conns.append(connect(calc_dsn))
-            if client is not None and args.side_work not in ("only", "once") and args.calc_work != "only":
+            if client is not None and args.side_work not in ("only", "once", "media") and args.calc_work != "only":
                 client._pacer = DbPacer(conns[0], bucket="pitchapi")
             worker = Worker(
                 Store(conns[0]),
                 client,
                 lanes=tuple(x for x in args.lanes.split(",") if x),
                 cohort_delay=args.cohort_delay,
-                calc_conn=conns[0] if calc_only else (conns[1] if calc_dsn else None),
+                calc_conn=conns[0] if (calc_only or media_only) else (conns[1] if calc_dsn else None),
                 deferred_rollups=state["pending_rollups"],
-                source_get=None if args.lanes == "backfill" or args.calc_work == "only" else __import__("vega.sources.http", fromlist=["json_getter"]).json_getter(),
+                source_get=None if args.lanes == "backfill" or args.calc_work == "only" or media_only else __import__("vega.sources.http", fromlist=["json_getter"]).json_getter(),
                 backfill=(
                     {"first_season": args.backfill_from, "last_season": args.backfill_to,
                      "competitions": args.backfill_competitions.split(",") if args.backfill_competitions else None}
@@ -1987,8 +2102,11 @@ def main(argv=None):
                     else None
                 ),
             )
-            if bucket and args.lanes != "backfill" and side is None and args.calc_work != "only" and args.side_work != "once":
+            if bucket and args.lanes != "backfill" and side is None and args.calc_work != "only" and args.side_work not in ("once", "ecs"):
                 worker.media_io = (media.downloader(), media.s3_writer(bucket))
+            if media_only:
+                media_loop(worker, stop=lambda: bool(stopping))
+                return
             if args.side_work == "once":
                 daily_lock_held = False  # run_daily_once owns releasing the lock in its finally block
                 run_daily_once(worker, stop=lambda: bool(stopping), lock_held=True)
@@ -2015,6 +2133,7 @@ def main(argv=None):
                 return
             worker.side_process = side
             worker.side_enabled = args.side_work != "off"
+            worker.media_process = media_proc
             worker.daily_dispatcher = dispatcher
             worker.calc_process = calc
             worker.calc_enabled = args.calc_work != "off"
@@ -2040,7 +2159,7 @@ def main(argv=None):
     try:
         ended = keep_running(session, stop=lambda: bool(stopping))
     finally:
-        _stop_children((side, calc, reader), wait=10)
+        _stop_children((side, media_proc, calc, reader), wait=10)
         if client is not None:
             client.close()
     for (family, outcome), count in sorted(results.items()):

@@ -1674,9 +1674,102 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual(worker_mod.daily_work_due(self.db, self.db, now, check_sources=False), [])
             self.assertIn("award due", worker_mod.daily_work_due(self.db, self.db, now + timedelta(minutes=35), check_sources=False))
 
+    def test_W11_daily_work_due_detects_time_driven_round_closure_and_respects_backoff(self):
+        from vega import rounds, worker as worker_mod
+
+        kickoff = datetime(2026, 11, 20, 18, 0, tzinfo=timezone.utc)
+        # Match end = 20:00 UTC; 6h grace expires at 2026-11-21 02:00 UTC.
+        ranked_at = kickoff + timedelta(hours=3)
+        before_grace = kickoff + timedelta(hours=5)   # 23:00 UTC: open
+        after_grace = kickoff + timedelta(hours=8, minutes=1)  # 02:01 UTC next day: eligible to close!
+
+        # Seed minimal league + season + round + finished match + published player ranking.
+        self.db.execute("INSERT INTO core.seasons(id, label) VALUES (2026, '2026/2027') ON CONFLICT DO NOTHING")
+        comp_id = self.db.execute(
+            "INSERT INTO core.competitions(name, kind) VALUES ('W11 Test League', 'league') RETURNING id"
+        ).fetchone()[0]
+        ed_id = self.db.execute(
+            "INSERT INTO core.competition_seasons(competition_id, season_id, native_label) VALUES (%s, 2026, '2026/2027') RETURNING id",
+            (comp_id,),
+        ).fetchone()[0]
+        t1 = self.db.execute("INSERT INTO core.teams(name) VALUES ('W11 Home') RETURNING id").fetchone()[0]
+        t2 = self.db.execute("INSERT INTO core.teams(name) VALUES ('W11 Away') RETURNING id").fetchone()[0]
+        round_id = self.db.execute(
+            "INSERT INTO core.rounds(competition_season_id, name, stage) VALUES (%s, 'J1', 'regular') RETURNING id",
+            (ed_id,),
+        ).fetchone()[0]
+        self.db.execute(
+            """INSERT INTO core.matches(competition_season_id, season_id, round_id, home_team_id, away_team_id,
+                                        match_date, kickoff_at, status, home_score, away_score, source)
+               VALUES (%s, 2026, %s, %s, %s, %s, %s, 'finished', 2, 1, 'pitchapi')""",
+            (ed_id, round_id, t1, t2, kickoff.date(), kickoff),
+        )
+        run_id = self.db.execute(
+            """INSERT INTO agg.power_runs(kind, season_id, method_version, status, started_at, finished_at)
+               VALUES ('players', 2026, 'v9.1', 'published', %s, %s) RETURNING id""",
+            (ranked_at, ranked_at),
+        ).fetchone()[0]
+        self.db.execute(
+            """INSERT INTO agg.league_levels(competition_id, entry_level, level, teams, links, linked, run_id)
+               VALUES (%s, 1500, 1500, 2, 1, true, %s)""",
+            (comp_id, run_id),
+        )
+
+        # Open the round at before_grace (before 6h grace period expires).
+        closed_early = rounds.refresh(self.db, 2026, before_grace)
+        self.assertEqual(closed_early, set())
+
+        # Mark all once-per-day steps + award due succeeded on BOTH days so ONLY rounds can be due;
+        # patch out unrelated due_seasons/elo/actions/usuals/stale_rankings so we isolate time-driven rounds.
+        from unittest.mock import patch
+
+        def mark_daily_done(at):
+            for step in (*worker_mod.DAILY_ONCE_STEPS, "award due"):
+                self.db.execute(
+                    """INSERT INTO ops.daily_steps(step, last_success_on, last_success_at, retry_at)
+                       VALUES (%s, %s, %s, NULL)
+                       ON CONFLICT (step) DO UPDATE SET last_success_on=EXCLUDED.last_success_on,
+                         last_success_at=EXCLUDED.last_success_at, retry_at=NULL""",
+                    (step, at.date(), at),
+                )
+
+        with patch.object(worker_mod, "due_seasons", return_value=[]), \
+             patch.object(worker_mod, "elo_due", return_value=False), \
+             patch("vega.actions.pending", return_value=[]), \
+             patch("vega.lineup.usuals_due", return_value=[]), \
+             patch("vega.power.stale_rankings", return_value=[]):
+            # 1. Before grace period: round is open & unchanged -> NOT due (no false launch).
+            mark_daily_done(before_grace)
+            self.assertEqual(worker_mod.daily_work_due(self.db, self.db, before_grace, check_sources=False), [])
+
+            # 2. Purely elapsed time past 6h grace (zero DB mutations!) -> rounds becomes due!
+            mark_daily_done(after_grace)
+            self.assertEqual(worker_mod.daily_work_due(self.db, self.db, after_grace, check_sources=False), ["rounds"])
+
+            # 3. Persisted retry_at backoff on "rounds 2026" suppresses spin-launches until expiry.
+            self.db.execute(
+                """INSERT INTO ops.daily_steps(step, retry_at) VALUES ('rounds 2026', %s)
+                   ON CONFLICT (step) DO UPDATE SET retry_at=EXCLUDED.retry_at""",
+                (after_grace + timedelta(minutes=30),),
+            )
+            self.assertEqual(worker_mod.daily_work_due(self.db, self.db, after_grace, check_sources=False), [])
+            self.assertEqual(
+                worker_mod.daily_work_due(self.db, self.db, after_grace + timedelta(minutes=35), check_sources=False),
+                ["rounds"],
+            )
+
+            # 4. Once rounds.refresh() closes the round, daily_work_due returns [] again (no spin).
+            self.db.execute("DELETE FROM ops.daily_steps WHERE step = 'rounds 2026'")
+            closed_after = rounds.refresh(self.db, 2026, after_grace)
+            self.assertEqual(closed_after, {ed_id})
+            self.assertEqual(
+                worker_mod.daily_work_due(self.db, self.db, after_grace + timedelta(minutes=5), check_sources=False),
+                [],
+            )
+
 
 class W11WorkerDispatchTest(unittest.TestCase):
-    """Unit tests for W11 (#167 / VI-107): --side-work once/ecs/off, EcsDailyDispatcher, GC & CLI."""
+    """Unit tests for W11 (#167 / VI-107): --side-work once/ecs/media/off, EcsDailyDispatcher, GC & CLI."""
 
     def test_W11_daily_work_due_matches_stale_rankings_slice_window(self):
         from unittest.mock import patch
@@ -1690,7 +1783,9 @@ class W11WorkerDispatchTest(unittest.TestCase):
 
         class FakeConn:
             def execute(self, sql, params=None):
-                return types.SimpleNamespace(fetchall=lambda: list(rows))
+                if "ops.daily_steps" in str(sql):
+                    return types.SimpleNamespace(fetchall=lambda: list(rows))
+                return types.SimpleNamespace(fetchall=lambda: [])
 
         conn = FakeConn()
         with patch.object(worker_mod, "due_seasons", return_value=[]), \
@@ -1720,6 +1815,11 @@ class W11WorkerDispatchTest(unittest.TestCase):
             ["--side-work", "ecs", "--lanes", "backfill"],
             ["--side-work", "ecs", "--until-idle"],
             ["--side-work", "ecs", "--calc-work", "only"],
+            ["--side-work", "media", "--lanes", "backfill"],
+            ["--side-work", "media", "--until-idle"],
+            ["--side-work", "media", "--calc-work", "process"],
+            ["--side-work", "media", "--calc-work", "only"],
+            ["--side-work", "media", "--transfermarkt", "process"],
         ):
             with self.subTest(argv=argv), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 worker_mod.main(argv)
@@ -1938,10 +2038,12 @@ class W11WorkerDispatchTest(unittest.TestCase):
 
         client = PitchClient("pk_test_synthetic", interval=0, retries=0, transport=lambda *a: (200, {}, b"{}"), sleep=lambda _: None)
 
-        # Case 1: daily_dispatcher set (--side-work ecs) -> runs probable_lineups + dispatcher.tick + mirror, never daily().
+        # Case 1: daily_dispatcher set (--side-work ecs) -> ticks media_process + probable_lineups + dispatcher.tick,
+        # NEVER runs daily() or synchronous mirror() on the collector thread (W11-11).
         events = []
         w = Worker(Store(DummyConn()), client, clock=lambda: datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc), source_get=None)
         w.daily_dispatcher = types.SimpleNamespace(tick=lambda wk: events.append("dispatch"))
+        w.media_process = types.SimpleNamespace(tick=lambda: events.append("media_proc"))
         loops = [0]
 
         def stop_after_one():
@@ -1958,7 +2060,8 @@ class W11WorkerDispatchTest(unittest.TestCase):
              patch.object(w, "step", return_value=0), \
              patch.object(w, "calculate"):
             w.run(stop=stop_after_one, idle_sleep=0)
-        self.assertEqual(events, ["probable", "dispatch", "mirror"])
+        self.assertEqual(events, ["media_proc", "probable", "dispatch"])
+        self.assertNotIn("mirror", events, "collector thread must never run synchronous mirror() in --side-work ecs mode")
 
         # Case 2: side_enabled=False (--side-work off) -> never calls daily().
         events.clear()
@@ -1980,6 +2083,126 @@ class W11WorkerDispatchTest(unittest.TestCase):
              patch.object(w2, "calculate"):
             w2.run(stop=stop_after_one_2, idle_sleep=0)
         self.assertEqual(events, [])
+
+    def test_W11_side_work_ecs_offloads_media_to_child_process_and_media_mode_loop(self):
+        from unittest.mock import patch
+        from vega import worker as worker_mod
+
+        class FakeCur:
+            def fetchone(self):
+                return (0,)
+
+            def fetchall(self):
+                return []
+
+            def __iter__(self):
+                return iter(())
+
+        class FakeConn:
+            closed = False
+
+            def execute(self, sql, params=None):
+                return FakeCur()
+
+            def close(self):
+                self.closed = True
+
+        # 1. --side-work ecs with V2_MEDIA_BUCKET spawns a dedicated SideProcess running --side-work media
+        #    and does NOT attach worker.media_io on the collector process.
+        spawned = []
+        captured_workers = []
+
+        class FakeSideProcess:
+            def __init__(self, command, **kw):
+                self.command = list(command)
+                self.kw = kw
+                self.process = None
+                spawned.append((self.command, self.kw))
+
+            def tick(self):
+                pass
+
+        env_ecs = {
+            "V2_DATABASE_URL": "postgresql://vega_v2_collect:x@127.0.0.1:5432/vega_v2",
+            "V2_CALC_DATABASE_URL": "postgresql://vega_v2_calc:y@127.0.0.1:5432/vega_v2",
+            "PITCHAPI_API_KEY": "pk_test_synthetic",
+            "V2_MEDIA_BUCKET": "vega-v2-media-test",
+            "VEGA_DAILY_CLUSTER": "vega-v2",
+            "VEGA_DAILY_TASK_DEFINITION": "arn:aws:ecs:us-east-2:123:task-definition/vega-v2-daily:1",
+            "VEGA_DAILY_SUBNETS": "subnet-1",
+            "VEGA_DAILY_SECURITY_GROUPS": "sg-1",
+        }
+
+        def fake_run(self_w, **kw):
+            captured_workers.append(self_w)
+            return 0
+
+        with patch.dict(os.environ, env_ecs, clear=True), \
+             patch.object(worker_mod, "connect", side_effect=lambda d: FakeConn()), \
+             patch.object(worker_mod, "SideProcess", FakeSideProcess), \
+             patch.object(worker_mod.Worker, "run", fake_run):
+            rc = worker_mod.main(["--side-work", "ecs"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(spawned), 1)
+        cmd, kw = spawned[0]
+        self.assertEqual(kw.get("name"), "media")
+        self.assertIn("--side-work", cmd)
+        self.assertEqual(cmd[cmd.index("--side-work") + 1], "media")
+        self.assertEqual(len(captured_workers), 1)
+        self.assertIsNone(captured_workers[0].media_io, "collector must not hold media_io in --side-work ecs mode")
+        self.assertIsNotNone(captured_workers[0].media_process, "collector must supervise media SideProcess")
+
+        # 2. --side-work media requires NO PITCHAPI_API_KEY, opens ONLY collect conn (0 calc conns),
+        #    sets prefer_as_oom_victim(), attaches media_io, and runs media_loop().
+        opened = []
+        loop_workers = []
+        oom_called = []
+        env_media = {
+            "V2_DATABASE_URL": "postgresql://vega_v2_collect:x@127.0.0.1:5432/vega_v2",
+            "V2_CALC_DATABASE_URL": "postgresql://vega_v2_calc:y@127.0.0.1:5432/vega_v2",
+            "V2_MEDIA_BUCKET": "vega-v2-media-test",
+        }
+        with patch.dict(os.environ, env_media, clear=True), \
+             patch.object(worker_mod, "connect", side_effect=lambda d: (opened.append(d), FakeConn())[1]), \
+             patch.object(worker_mod, "prefer_as_oom_victim", side_effect=lambda: (oom_called.append(True), True)[1]), \
+             patch.object(worker_mod.media, "downloader", return_value="dl"), \
+             patch.object(worker_mod.media, "s3_writer", return_value="s3"), \
+             patch.object(worker_mod, "media_loop", side_effect=lambda w, **kw: loop_workers.append(w)):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = worker_mod.main(["--side-work", "media"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(opened, [env_media["V2_DATABASE_URL"]], "--side-work media must NOT open calc_conn")
+        self.assertEqual(oom_called, [True])
+        self.assertEqual(len(loop_workers), 1)
+        self.assertEqual(loop_workers[0].media_io, ("dl", "s3"))
+
+        # 3. media_loop schedules mirror() every media_every seconds and raises OperationalError if DB drops.
+        now = [100.0]
+        mirrors = []
+        ticks = [0]
+
+        def fake_stop():
+            ticks[0] += 1
+            return ticks[0] > 4
+
+        fake_conn = FakeConn()
+        fake_w = types.SimpleNamespace(
+            conn=fake_conn,
+            mirror=lambda: mirrors.append(now[0]),
+        )
+        worker_mod.media_loop(
+            fake_w,
+            stop=fake_stop,
+            media_every=300,
+            sleep=lambda s: now.__setitem__(0, now[0] + 150.0),
+            clock=lambda: now[0],
+        )
+        self.assertEqual(mirrors, [100.0, 400.0])
+
+        fake_conn.closed = True
+        with self.assertRaises(psycopg.OperationalError):
+            worker_mod.media_loop(fake_w, stop=lambda: False, media_every=300, sleep=lambda _: None, clock=lambda: 0.0)
 
 
 if __name__ == "__main__":

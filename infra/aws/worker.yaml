@@ -233,8 +233,8 @@ Resources:
         - Name: worker
           Image: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/vega-v2-worker:${ImageTag}'
           Essential: true
-          # Heavy daily pass dispatches on demand to DailyTask (--side-work ecs); aggregate calculator (#159)
-          # and Transfermarkt reader run in child processes; light media mirror & probable lineups stay local.
+          # Heavy daily pass dispatches on demand to DailyTask (--side-work ecs); aggregate calculator (#159),
+          # media mirror (--side-work media), and Transfermarkt reader run in child processes; probable lineups stay local.
           Command: [--lanes, 'score,details,reference', --side-work, ecs, --calc-work, process, --transfermarkt, process]
           StopTimeout: 60
           ReadonlyRootFilesystem: true
