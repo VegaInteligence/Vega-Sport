@@ -596,7 +596,13 @@ last_finished AS (
  SELECT p.* FROM api.home_period(${instant},(SELECT kickoff FROM last_finished),${filters.archive},(SELECT latest_week_days FROM rules)) p
 ),
 followed_players AS MATERIALIZED (
- SELECT DISTINCT k player_key,api.internal_id('player',k) player_id FROM unnest(${players}) k
+ SELECT DISTINCT ON (player_id) player_key, player_id
+ FROM (
+  SELECT k AS player_key, api.internal_id('player', k) AS player_id
+  FROM unnest(${players}) k
+ ) r
+ WHERE player_id IS NOT NULL
+ ORDER BY player_id, (player_key = api.public_id('player', player_id)) DESC, player_key
 ), player_clubs AS MATERIALIZED (
  SELECT DISTINCT ON(y.player_id) y.player_key,a.team_id FROM followed_players y JOIN api.player_appearances a ON a.player_id=y.player_id
  WHERE ${followedRows} AND ${seasonPin("a")} AND a.minutes>0 AND a.team_id IS NOT NULL AND a.date IS NOT NULL AND a.team_is_national IS NOT TRUE
@@ -604,7 +610,8 @@ followed_players AS MATERIALIZED (
  ORDER BY y.player_id,a.date DESC,a.match_id DESC
 ), player_nations AS MATERIALIZED (
  SELECT DISTINCT ON(y.player_id) y.player_key,a.team_id FROM followed_players y JOIN api.player_appearances a ON a.player_id=y.player_id
- WHERE ${followedRows} AND ${recent("a", 3)} AND a.team_is_national AND a.minutes>0 AND a.date IS NOT NULL ORDER BY y.player_id,a.date DESC,a.match_id DESC
+ WHERE ${followedRows} AND ${recent("a", 3)} AND a.team_is_national AND a.minutes>0 AND a.date IS NOT NULL
+ ORDER BY y.player_id,a.date DESC,a.match_id DESC
 ), favourite_rows AS (
  SELECT api.internal_id('team',k) team_id,1 strength,'club' reason,NULL::text player_key FROM unnest(${teams}) k
  UNION ALL SELECT team_id,2,'player_club',player_key FROM player_clubs

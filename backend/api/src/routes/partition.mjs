@@ -51,14 +51,49 @@ async function scoutingRoutes(req, params, read) {
     teams = ids(params, "team", /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/);
   if (!players.length && !teams.length) reject(400, "Précisez les identifiants.");
   const [known] = await read(
-    `SELECT (SELECT generation::text FROM api.publication) AS version,
-       ARRAY(SELECT api.internal_id('player',k) FROM unnest($1::text[]) WITH ORDINALITY x(k,n) ORDER BY n) AS players,
-       ARRAY(SELECT api.internal_id('team',k) FROM unnest($2::text[]) WITH ORDINALITY x(k,n) ORDER BY n) AS teams`,
+    `WITH rp AS (
+       SELECT x.n, api.internal_id('player', x.k) AS id
+       FROM unnest($1::text[]) WITH ORDINALITY x(k, n)
+     ),
+     rt AS (
+       SELECT x.n, api.internal_id('team', x.k) AS id
+       FROM unnest($2::text[]) WITH ORDINALITY x(k, n)
+     )
+     SELECT (SELECT generation::text FROM api.publication) AS version,
+       coalesce((SELECT v.version FROM api.versions v WHERE v.resource_kind = 'home' AND v.resource_id = 1), 0)::text AS home_version,
+       ARRAY(SELECT rp.id FROM rp ORDER BY rp.n) AS players,
+       ARRAY(SELECT rt.id FROM rt ORDER BY rt.n) AS teams,
+       ARRAY(
+         SELECT coalesce(v.version, 0)::text
+         FROM rp
+         LEFT JOIN api.versions v ON v.resource_kind = 'player' AND v.resource_id = rp.id
+         ORDER BY rp.n
+       ) AS player_versions,
+       ARRAY(
+         SELECT coalesce(v.version, 0)::text
+         FROM rt
+         LEFT JOIN api.versions v ON v.resource_kind = 'team' AND v.resource_id = rt.id
+         ORDER BY rt.n
+       ) AS team_versions`,
     [players, teams],
   );
-  const etag = tag(req, known.version);
+  const etag = tag(
+    req,
+    `${known.version}:${known.home_version}:${known.players.map((v) => v ?? "").join(",")}:${known.player_versions.join(",")}:${known.teams.map((v) => v ?? "").join(",")}:${known.team_versions.join(",")}`,
+  );
   if (req.method === "HEAD" || matchesEtag(req.headers.get("if-none-match"), etag)) return send(req, null, 200, { etag, ttl: 30 });
-  const keyed = (publicIds, internal) => new Map(publicIds.map((id, i) => [internal[i], id]).filter(([key]) => key != null));
+  // Preserve ALL requested aliases that resolve to the same internal root (PN-52 fan-out).
+  const keyed = (publicIds, internal) => {
+    const out = new Map();
+    for (let i = 0; i < publicIds.length; i++) {
+      const key = internal[i];
+      if (key == null) continue;
+      const list = out.get(key);
+      if (list) list.push(publicIds[i]);
+      else out.set(key, [publicIds[i]]);
+    }
+    return out;
+  };
   const playerKeys = keyed(players, known.players),
     teamKeys = keyed(teams, known.teams);
   const [r] = await read(
@@ -71,8 +106,9 @@ async function scoutingRoutes(req, params, read) {
           UNION SELECT x.away_internal_id,x.season,x.league_id FROM api.fixtures x WHERE x.away_internal_id=ANY($2::int[])) r) teams`,
     [[...playerKeys.keys()], [...teamKeys.keys()]],
   );
-  // In the order of the requested ids, as the query ordered them before.
-  const routes = (rows, keys) => group([...keys].flatMap(([key, id]) => rows.filter((row) => row.key === key).map((row) => ({ ...row, id }))));
+  // In the order of the requested ids, fanning out to every alias that resolved to a root.
+  const routes = (rows, keys) =>
+    group([...keys].flatMap(([key, ids]) => ids.flatMap((id) => rows.filter((row) => row.key === key).map((row) => ({ ...row, id })))));
   return send(req, { routes: routes(r.players, playerKeys), clubRoutes: routes(r.teams, teamKeys) }, 200, { etag, ttl: 30 });
 }
 

@@ -152,6 +152,10 @@ REFS = {
 # api.public_id(), adds composite ranking/Elo indexes, eliminates double scans in api.player_appearances, and adds
 # ops.elo_input_watermark()/ops.drain_dirty_editions()/ops.deferred_edition_rollups (FK to competition_seasons ON DELETE CASCADE);
 # no column of core.matches or agg.power_runs and no new table naming a match.
+# 197 (GH #341 / VI-188) adds nullable opta_player_key text on core.opta_lineup_details (no new index; player index is
+# from 195), player-only marker table core.player_native_aliases(player_id REFERENCES core.players ON DELETE RESTRICT —
+# no column naming a match), and updates api.internal_id for historical PitchAPI player/team keys; no column of
+# core.matches or agg.power_runs.
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
@@ -166,7 +170,7 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "189_bdd_optimisations.sql", "190_player_replacement_performance.sql",
                     "191_site_speed_optimisations.sql", "192_worker_optimisations.sql",
                     "193_player_merges.sql", "194_match_forecast_log.sql", "195_zero_duplicate_redirects.sql",
-                    "196_perf_bdd_worker_api.sql")
+                    "196_perf_bdd_worker_api.sql", "197_phase2_player_ownership_and_redirects.sql")
 
 
 class Refusal(RuntimeError):
