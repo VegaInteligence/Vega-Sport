@@ -223,3 +223,15 @@ Written **before** tests and implementation per `AGENTS.md`. Covers all four opt
 ### FM-5.11 Bounded & Abortable Hover Actor Prefetch (`navigation-prefetch.js` & `NavigationPrefetch.jsx`)
 - **Failure mode**: Hovering quickly across player/club links can fire concurrent multi-page `readCompactPages` fetches that continue running even after the pointer leaves the link.
 - **Expected outcome**: `createIntentScheduler` passes per-job `AbortSignal` and aborts cancelled/stopped hover prefetches cleanly; `NavigationPrefetch` bounds concurrency (`limit: 1, maxQueued: 1`) and preserves active prefetches when the hovered link is actually clicked.
+
+### FM-5.12 Codex PR #342 Review Hardening (Iterator Materialization, Cleared Preselection, Lazy `byAppearance`, Calendar Wake-Up)
+- **Failure mode**:
+  1. `resources.js`: calling `cache.keys().filter(...)` directly on a `MapIterator` throws in browsers without ES2025 iterator helpers and yields an iterator with `length === undefined` elsewhere, preventing `compact-cohort:` eviction from running.
+  2. `ClubsPage.jsx`: initializing `country` synchronously from `homeCountry` ignores `sessionStorage`'s cleared preselection memory (`vega.preselect.v1`), re-applying a country filter the visitor deliberately cleared after soft-navigating away and back.
+  3. `FootballContext.jsx`: returning `new Map()` from `get byAppearance()` when `!player && !selectedPerformances.length` breaks `HomeCommon.jsx`'s `openPerformance()` first-click lookup on manifests without compact performance reads.
+  4. `CalendarPage.jsx`: disabling the 30 s `useClock` interval when `hasLiveWindow` is false freezes `now`, preventing upcoming matches more than 30 min away from transitioning into the live window as kickoff approaches.
+- **Expected outcome**:
+  1. Materialize `[...cache.keys()].filter(...)` so LRU eviction keeps at most 4 `compact-cohort:` entries across all JS runtimes.
+  2. Export `isPreselectCleared(key)` from `usePreselect.js` and consult it in `ClubsPage` before choosing `initialCountry`.
+  3. Keep `get byAppearance() { return appearanceIndex(); }` lazy (zero idle cost since `PlayerDialog` only mounts when `Boolean(f.player)` and idle warming remains gated).
+  4. Schedule a single `setTimeout` wake-up for `earliestKickoff - 30m` in `CalendarPage` `useClock` when `hasLiveWindow` is false.

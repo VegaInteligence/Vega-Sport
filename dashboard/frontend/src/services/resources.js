@@ -103,9 +103,9 @@ export function useResource(key, loader, enabled = true) {
             )
               cache.forget(old);
         if (key.startsWith("compact-cohort:")) {
-          const others = cache
-            .keys()
-            .filter((old) => old.startsWith("compact-cohort:") && old !== key);
+          const others = [...cache.keys()].filter(
+            (old) => old.startsWith("compact-cohort:") && old !== key,
+          );
           while (others.length >= COMPACT_COHORT_LIMIT) {
             cache.forget(others.shift());
           }

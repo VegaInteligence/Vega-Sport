@@ -332,7 +332,7 @@ test("FM-5.1: ClubsPage has no dangling pageSize reference and renders cleanly i
     "../components/ClubScoutProfile.jsx": esm(() => React.createElement("section", { "data-club-profile": "1" })),
     "../components/StandingsClubProfile.jsx": esm(() => null),
     "../components/ResearchUI.jsx": { ResearchLists: () => null, useHasSaved: () => false },
-    "../hooks/usePreselect.js": esm(() => {}),
+    "../hooks/usePreselect.js": { __esModule: true, default: () => {}, isPreselectCleared: () => false },
     "../services/preference-effects.js": { clubsCountry: (c) => (c === "FR" ? "FRA" : null) },
     "../services/club-fixtures.js": { fixtureClub: () => null },
     "../services/resources.js": { useResource: () => ({ value: null, loading: false, error: null }) },
@@ -592,4 +592,33 @@ test("FM-5.11: createIntentScheduler aborts cancelled hover prefetches and Navig
 
   const navPrefetchSrc = read("src/components/NavigationPrefetch.jsx");
   assert.match(navPrefetchSrc, /limit:\s*1/, "NavigationPrefetch should bound concurrent hover prefetch to 1");
+});
+
+test("FM-5.12: resources materializes cache.keys(), ClubsPage honors cleared preselect, FootballContext keeps lazy byAppearance, CalendarPage schedules clock wake-up", async () => {
+  // 1. resources.js must materialize MapIterator to array before .filter() / .length / .shift()
+  const resourcesSrc = read("src/services/resources.js");
+  assert.match(
+    resourcesSrc,
+    /\[\.\.\.cache\.keys\(\)\]\s*\.filter/,
+    "resources.js must materialize [...cache.keys()] into an array before calling .filter() / .length / .shift()",
+  );
+
+  // 2. ClubsPage must consult cleared preselection memory before applying initialCountry
+  const preselectSrc = read("src/hooks/usePreselect.js");
+  assert.match(preselectSrc, /export\s+function\s+isPreselectCleared/, "usePreselect.js must export isPreselectCleared(key)");
+  const clubsSrc = read("src/views/ClubsPage.jsx");
+  assert.match(clubsSrc, /isPreselectCleared\(\s*["']clubs["']\s*\)/, "ClubsPage must honor cleared preselection memory before initializing country");
+
+  // 3. FootballContext must preserve lazy appearanceIndex() lookup in byAppearance getter for first-click openPerformance()
+  const footballSrc = read("src/hooks/FootballContext.jsx");
+  assert.match(
+    footballSrc,
+    /get\s+byAppearance\(\)\s*\{\s*return\s+appearanceIndex\(\);?\s*\}/,
+    "byAppearance getter must return appearanceIndex() so first-click openPerformance() finds appearances on non-compact manifests",
+  );
+
+  // 4. CalendarPage must schedule a wake-up timeout for the next kickoff window boundary when idle
+  const calSrc = read("src/components/CalendarPage.jsx");
+  assert.match(calSrc, /wakeAt|nextWakeAt/, "CalendarPage useClock must accept a wake-up timestamp for upcoming kickoffs");
+  assert.match(calSrc, /setTimeout\(update,/, "CalendarPage useClock must schedule a setTimeout wake-up before disabling interval");
 });

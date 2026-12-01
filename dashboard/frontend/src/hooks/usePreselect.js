@@ -20,6 +20,10 @@ function write(memory) {
   } catch {}
 }
 
+export function isPreselectCleared(key) {
+  return read()[key]?.cleared === true;
+}
+
 export function recordPreselectionChange(key, current) {
   write(preselectMemory(read(), { key, current }));
 }

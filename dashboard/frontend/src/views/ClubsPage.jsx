@@ -24,7 +24,7 @@ const ClubScoutProfile = lazy(
 );
 import StandingsClubProfile from "../components/StandingsClubProfile.jsx";
 import { ResearchLists, useHasSaved } from "../components/ResearchUI.jsx";
-import usePreselect from "../hooks/usePreselect.js";
+import usePreselect, { isPreselectCleared } from "../hooks/usePreselect.js";
 import { clubsCountry } from "../services/preference-effects.js";
 import { fixtureClub } from "../services/club-fixtures.js";
 import { useResource } from "../services/resources.js";
@@ -94,8 +94,10 @@ export default function ClubsPage() {
     return set;
   }, [f.manifest, f.season, f.focus]);
   // Apply homeCountry preselection synchronously before the first /api/read/clubs fetch
-  // whenever manifest countries already confirm the visitor's country is in scope.
+  // whenever manifest countries already confirm the visitor's country is in scope, unless
+  // the visitor deliberately cleared preselection earlier in this session.
   const initialCountry = (() => {
+    if (isPreselectCleared("clubs")) return "all";
     const candidate = clubsCountry(f.preferences?.homeCountry);
     return candidate && manifestCountries.has(candidate) ? candidate : "all";
   })();

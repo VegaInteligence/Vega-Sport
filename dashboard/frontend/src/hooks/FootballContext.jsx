@@ -1270,7 +1270,7 @@ export function FootballProvider({
             ? { loading: false }
             : null,
       get byAppearance() {
-        return player || selectedPerformances.length ? appearanceIndex() : new Map();
+        return appearanceIndex();
       },
       player,
       setPlayer,

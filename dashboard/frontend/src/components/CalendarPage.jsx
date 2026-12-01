@@ -45,17 +45,23 @@ import { useI18n } from "../i18n/I18nProvider.jsx";
 import { formatOrdinal, pluralKey } from "../i18n/engine.js";
 import { localizeCountry } from "../i18n/countries.js";
 
-function useClock(active = true) {
+const LIVE_LEAD_MS = 30 * 60_000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+function useClock(active = true, wakeAt = null) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const update = () => setNow(Date.now());
     const timer = active ? window.setInterval(update, 30_000) : null;
+    const delay = !active && wakeAt != null ? Math.max(0, wakeAt - Date.now()) : null;
+    const wakeTimer =
+      delay != null && delay <= MAX_TIMEOUT_MS ? window.setTimeout(update, delay) : null;
     document.addEventListener("visibilitychange", update);
     return () => {
       if (timer != null) window.clearInterval(timer);
+      if (wakeTimer != null) window.clearTimeout(wakeTimer);
       document.removeEventListener("visibilitychange", update);
     };
-  }, [active]);
+  }, [active, wakeAt]);
   return now;
 }
 
@@ -343,7 +349,8 @@ export default function CalendarPage({ saved = false }) {
     { lang, t } = useI18n(),
     search = useSearchParams();
   const [clockActive, setClockActive] = useState(false);
-  const now = useClock(clockActive),
+  const [clockWakeAt, setClockWakeAt] = useState(null);
+  const now = useClock(clockActive, clockWakeAt),
     today = parisDay(now);
   const todayLabel = t("common.today");
   const matchCount = (n) => t(pluralKey("common.match", n), { count: n });
@@ -415,17 +422,26 @@ export default function CalendarPage({ saved = false }) {
     }
     return null;
   }, [read, day, days, dayFilters, dayRead]);
-  const hasLiveWindow = useMemo(() => {
-    if (!entries?.length) return false;
-    return entries.some((entry) => {
+  const { hasLiveWindow, nextWakeAt } = useMemo(() => {
+    if (!entries?.length) return { hasLiveWindow: false, nextWakeAt: null };
+    let earliestWake = null;
+    for (const entry of entries) {
       const state = fixtureState(entry.fixture, entry.kickoff, now);
-      if (state === "live") return true;
-      return state === "upcoming" && entry.kickoff != null && entry.kickoff - now <= 30 * 60_000;
-    });
+      if (state === "live") return { hasLiveWindow: true, nextWakeAt: null };
+      if (state === "upcoming" && entry.kickoff != null) {
+        if (entry.kickoff - now <= LIVE_LEAD_MS) {
+          return { hasLiveWindow: true, nextWakeAt: null };
+        }
+        const wake = entry.kickoff - LIVE_LEAD_MS;
+        if (earliestWake == null || wake < earliestWake) earliestWake = wake;
+      }
+    }
+    return { hasLiveWindow: false, nextWakeAt: earliestWake };
   }, [entries, now]);
   useEffect(() => {
     setClockActive(hasLiveWindow);
-  }, [hasLiveWindow]);
+    setClockWakeAt(nextWakeAt);
+  }, [hasLiveWindow, nextWakeAt]);
   const again = () => {
     setAttempt((n) => n + 1);
     void Promise.resolve(f.refreshManifest?.()).catch(() => {});
