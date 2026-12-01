@@ -1514,18 +1514,22 @@ try {
     }
 
     // Open Favorites list tab (ResearchLists) & confirm default list name is localized ("Моя подборка", not "Ma sélection")
+    const readFavLists = () =>
+      page.evaluate(() => {
+        const labels = [...document.querySelectorAll(".favorites-list-pill, .favorites-kicker, main select option")].map(
+          (el) => el.textContent?.trim() || "",
+        );
+        const hasRuDefault = labels.some((t) => t.includes("Моя подборка"));
+        const hasFrDefault = labels.some((t) => t.includes("Ma sélection"));
+        return { labels, hasRuDefault, hasFrDefault, ok: hasRuDefault && !hasFrDefault };
+      });
     let listsCheck = { ok: false };
     const favTabBtn = page.locator("main button").filter({ hasText: /^Избранное$/ }).first();
     if (await favTabBtn.count()) {
       await favTabBtn.click();
-      await page.waitForSelector("main select option", { timeout: 5000 }).catch(() => {});
+      await page.waitForSelector(".favorites-list-pill, main select option", { timeout: 5000 }).catch(() => {});
       await page.waitForTimeout(250);
-      listsCheck = await page.evaluate(() => {
-        const opts = [...document.querySelectorAll("main select option")].map((o) => o.textContent?.trim() || "");
-        const hasRuDefault = opts.some((t) => t.includes("Моя подборка"));
-        const hasFrDefault = opts.some((t) => t.includes("Ma sélection"));
-        return { opts, hasRuDefault, hasFrDefault, ok: hasRuDefault && !hasFrDefault };
-      });
+      listsCheck = await readFavLists();
     } else {
       // If no favorites tab is visible until an item is bookmarked, bookmark one player and check
       const bookmarkBtn = page.locator("button.research-bookmark").first();
@@ -1535,13 +1539,9 @@ try {
         const favTab2 = page.locator("main button").filter({ hasText: /^Избранное/ }).first();
         if (await favTab2.count()) {
           await favTab2.click();
+          await page.waitForSelector(".favorites-list-pill, main select option", { timeout: 5000 }).catch(() => {});
           await page.waitForTimeout(300);
-          listsCheck = await page.evaluate(() => {
-            const opts = [...document.querySelectorAll("main select option")].map((o) => o.textContent?.trim() || "");
-            const hasRuDefault = opts.some((t) => t.includes("Моя подборка"));
-            const hasFrDefault = opts.some((t) => t.includes("Ma sélection"));
-            return { opts, hasRuDefault, hasFrDefault, ok: hasRuDefault && !hasFrDefault };
-          });
+          listsCheck = await readFavLists();
         }
       }
     }

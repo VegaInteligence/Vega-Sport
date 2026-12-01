@@ -53,10 +53,10 @@ mkdir -p "$OUT_DIR"
 ### Build de production & budgets CI gzippés
 | Budget CI (gzip) | Mesuré | Plafond | Statut |
 | --- | ---: | ---: | --- |
-| Total CSS | `122.52 KiB` | `<= 160 KiB` | PASS |
-| Max CSS chunk | `18.49 KiB` | `<= 32 KiB` | PASS |
+| Total CSS | `124.28 KiB` | `<= 160 KiB` | PASS |
+| Max CSS chunk | `18.59 KiB` | `<= 32 KiB` | PASS |
 | Max JS chunk | `87.56 KiB` | `<= 110 KiB` | PASS |
-| Total JS | `1,061.56 KiB` | `<= 1,280 KiB` | PASS |
+| Total JS | `1,065.09 KiB` | `<= 1,280 KiB` | PASS |
 
 ### Suite Playwright réelle (`tests/e2e/i18n.e2e.mjs`)
 - **Résultat global** : **22 / 22 PASS**, `0` échec.

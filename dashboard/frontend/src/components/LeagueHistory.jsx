@@ -3,6 +3,7 @@ import Link from "next/link";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { AsyncState, Empty, Media } from "./UI.jsx";
 import { Term } from "./Hint.jsx";
+import SelectPill from "./SelectPill.jsx";
 import { ZoneLegend } from "./CompetitionStandings.jsx";
 import { ZONES } from "../services/standings-zones.js";
 import { number } from "../services/format.js";
@@ -97,10 +98,16 @@ function Matchdays({ groups }) {
         <h3 className="matchday-heading" aria-live="polite">{label}</h3>
         <nav className="matchday-navigation" aria-label={td("match.roundsNavAria")}>
           <button type="button" className="button button-secondary matchday-arrow" aria-label={td("match.prevRound")} disabled={index <= 0} onClick={() => setIndex(index - 1)}>←</button>
-          <label className="sr-only" htmlFor="matchday-choice">{td("match.chooseRound")}</label>
-          <select id="matchday-choice" value={String(index)} onChange={(e) => setIndex(Number(e.target.value))}>
-            {groups.map((g, i) => <option key={i} value={String(i)}>{localizeRoundLabel(matchdayLabel(g), td, locale)}</option>)}
-          </select>
+          <SelectPill
+            controlId="matchday-choice"
+            label={td("match.chooseRound")}
+            value={String(index)}
+            options={groups.map((g, i) => ({
+              value: String(i),
+              label: localizeRoundLabel(matchdayLabel(g), td, locale),
+            }))}
+            onChange={(val) => setIndex(Number(val))}
+          />
           <button type="button" className="button button-secondary matchday-arrow" aria-label={td("match.nextRound")} disabled={index >= groups.length - 1} onClick={() => setIndex(index + 1)}>→</button>
         </nav>
       </div>

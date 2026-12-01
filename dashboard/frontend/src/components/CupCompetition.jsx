@@ -1,6 +1,7 @@
 "use client";
 import React, { useMemo, useState } from "react";
 import Link from "next/link";
+import Icon from "./Icon.jsx";
 import { Card, Media, Pager, Segments, AsyncState, Empty, Skeleton } from "./UI.jsx";
 import { seasonLabel } from "../services/format.js";
 import { parisDay } from "../services/fixtures.js";
@@ -255,7 +256,7 @@ export default function CupCompetition({ competition, initialSeason, name = comp
       {!titled && head}
       {view === "matches" && <div className="cup-controls">
         <Segments label={t("calendar.matchesViewAria")} value={status} onChange={(next) => { setStatus(next); setPage(1); }} items={[["finished", t("calendar.results")], ["scheduled", t("calendar.upcoming")], ["all", t("ui.allMasculine")]]} />
-        <input type="search" aria-label={td("cup.searchTeamAria")} placeholder={td("cup.searchTeamPlaceholder")} value={query} onChange={(event) => { setQuery(event.target.value); setPage(1); }} />
+        <label className="home-settings-search"><Icon name="search" /><input type="search" aria-label={td("cup.searchTeamAria")} placeholder={td("cup.searchTeamPlaceholder")} value={query} onChange={(event) => { setQuery(event.target.value); setPage(1); }} /></label>
       </div>}
       {awaitingProjection ? <Skeleton label={t("competitions.loadingProjection")} lines={8} /> : showProjection ? <SeasonProjection projection={projection} competition={competition} season={season} /> : <>
       {tournament && view !== "matches" ? null : mode === "archive" ? <p className="cup-source">{td("cup.archiveSeason", { season })}</p> : mode === "openligadb" ? <p className="cup-source">{td("cup.resultsAndFixtures")}</p> : competition.source === "open-matchday" ? (competition.sourceDate && <p className="cup-source">{td("cup.dataFromDate", { date: formatShortDate(competition.sourceDate, locale) })}</p>) : <p className="cup-source">{competition.coverage || td("cup.resultsAndFixtures")}</p>}

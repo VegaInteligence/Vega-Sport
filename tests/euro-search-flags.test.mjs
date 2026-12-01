@@ -194,6 +194,7 @@ test("the Euro results list also displays flags for both national teams", async 
     "dashboard/frontend/src/components/CupCompetition.jsx",
     {
       react: React,
+      "./Icon.jsx": { __esModule: true, default: () => null },
       "./UI.jsx": {
         Card: () => null,
         Media: () => null,

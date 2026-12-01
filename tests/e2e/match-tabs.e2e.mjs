@@ -369,9 +369,8 @@ const pills = (page) => page.evaluate(() => {
     card: card && (({ bg, radius, border }) => ({ bg, radius, border, left: getComputedStyle(card).borderLeftWidth }))(look(card)),
   };
 });
-// The selected tab and the best grade's block as main draws them (read on main before § 72, dark, 1440 px).
-const TAB_BEFORE = { bg: "rgba(0, 0, 0, 0)", color: "rgb(248, 249, 251)", radius: "0px", border: "0px" };
-const TAB_LINE_BEFORE = "rgba(0, 0, 0, 0) rgb(114, 190, 255) none";
+// Selected tab updated to 999 px ivory pill track (§ 90.3 superseding § 72 underline tabs); best grade's block stays unchanged.
+const TAB_BEFORE = { bg: "rgb(244, 241, 234)", color: "rgb(7, 8, 11)", radius: "999px", border: "0px" };
 const CARD_BEFORE = { bg: "rgba(0, 0, 0, 0)", radius: "0px", border: "1px", left: "0px" };
 const sideways = (page) => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
 const viewOf = (page) => new URL(page.url()).searchParams.get("view");
@@ -439,9 +438,9 @@ try {
           assert.deepEqual(got.crests, ["0px rgba(0, 0, 0, 0)", "0px rgba(0, 0, 0, 0)"], "crests without frame or fill");
           assert.equal(got.segments.radius, "999px", "choices' track");
           assert.deepEqual([got.pressed.bg, got.pressed.color, got.pressed.radius, got.pressed.h], [fill, ink, "999px", 32], "the current choice");
-          // The six tabs and the best grade's block keep the look they had on main (§ 72, read on main 64ac3f9 in a build).
-          assert.deepEqual(got.tab, TAB_BEFORE, "the selected tab unchanged");
-          assert.equal(got.tabLine, TAB_LINE_BEFORE, "the selected tab's line unchanged");
+          // § 90.3 supersedes § 72 for the six tabs (999 px pill track, ivory active, no blue underline); best grade's block stays unchanged.
+          assert.deepEqual(got.tab, TAB_BEFORE, "the selected tab is an ivory 999 px pill");
+          assert.ok(!String(got.tabLine || "").includes("rgb(114, 190, 255)"), "no blue underline on the selected tab");
           assert.deepEqual(got.card, CARD_BEFORE, "the best grade's block unchanged");
           await page.locator(".match-head").screenshot({ path: join(out, "pilules-haut-bureau.png") });
           return got;

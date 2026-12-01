@@ -6,6 +6,7 @@
 import React, { useMemo, useState } from "react";
 import { Card, Empty, Media, Segments, Skeleton } from "./UI.jsx";
 import { Term } from "./Hint.jsx";
+import SelectPill from "./SelectPill.jsx";
 import { useHoverBubble } from "./HoverCard.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import useMatchSection from "../hooks/useMatchSection.js";
@@ -420,15 +421,21 @@ function Zones({ match, heat }) {
       <div className={s.grid2}>
         {["home", "away"].map((side) => (
           <div key={side}>
-            <label className={s.zoneSelect}>
+            <div className={s.zoneSelect}>
               <span className={side === "home" ? s.homeText : s.awayText}>{side === "home" ? match.home.name : match.away.name}</span>
-              <select value={choice[side]} onChange={(event) => setChoice((c) => ({ ...c, [side]: event.target.value }))} aria-label={td("match.zonesOfAria", { team: side === "home" ? match.home.name : match.away.name })}>
-                <option value="team">{td("match.wholeTeam")}</option>
-                {options(side).map((p) => (
-                  <option key={p.player.id} value={p.player.id}>{p.player.name} · {td("match.actionsCount", { count: p.actions })}</option>
-                ))}
-              </select>
-            </label>
+              <SelectPill
+                label={td("match.zonesOfAria", { team: side === "home" ? match.home.name : match.away.name })}
+                value={choice[side]}
+                options={[
+                  { value: "team", label: td("match.wholeTeam") },
+                  ...options(side).map((p) => ({
+                    value: p.player.id,
+                    label: `${p.player.name} · ${td("match.actionsCount", { count: p.actions })}`,
+                  })),
+                ]}
+                onChange={(val) => setChoice((c) => ({ ...c, [side]: val }))}
+              />
+            </div>
             <Zone map={pick(side)} side={side} />
           </div>
         ))}

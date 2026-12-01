@@ -68,6 +68,7 @@ test("an upcoming match shows its forecast in the list, a played one its score",
   const forecasts = await import("../dashboard/frontend/src/services/forecasts.js");
   const stubs = {
     react: React,
+    "./Icon.jsx": { __esModule: true, default: () => null },
     "./UI.jsx": { Card: ({ children }) => elem("section", null, children), Media: () => null, Pager: () => null, Segments: () => null, AsyncState: () => null, Empty: ({ children }) => elem("p", null, children) },
     "./KnockoutBracket.jsx": { __esModule: true, default: () => null },
     "./NationalFlag.jsx": { __esModule: true, default: () => null },
@@ -119,6 +120,7 @@ test("a complementary league's projection has its tab, as a league's", async () 
   let projection = { competition: "l_v0000099", season: "2026/2027", teams: [{ id: "t_1", name: "York City", points: 30, played: 15, projectedPoints: 80, places: [0.4, 0.3] }] };
   const stubs = {
     react: React,
+    "./Icon.jsx": { __esModule: true, default: () => null },
     "./UI.jsx": { Card: ({ children }) => elem("section", null, children), Media: () => null, Pager: () => null,
       Segments: ({ items }) => elem("div", null, items.map(([id, text]) => elem("button", { key: id }, text))), AsyncState: () => null, Empty: () => null },
     "./KnockoutBracket.jsx": { __esModule: true, default: () => null },

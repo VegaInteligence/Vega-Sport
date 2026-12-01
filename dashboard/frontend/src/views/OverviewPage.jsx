@@ -844,13 +844,21 @@ function OverviewContent({
             />
           </div>
         )}
+        {yourPlayers?.length > 0 && (
+          <div className="home-span-12">
+            <YourPlayers players={yourPlayers} period={matchWeek} now={now} />
+          </div>
+        )}
+        {others.length > 0 && (
+          <div className="home-span-12">
+            <AlsoShone
+              performances={others}
+              matches={matchIndex}
+              period={matchWeek}
+            />
+          </div>
+        )}
       </div>
-      <YourPlayers players={yourPlayers} period={matchWeek} now={now} />
-      <AlsoShone
-        performances={others}
-        matches={matchIndex}
-        period={matchWeek}
-      />
     </Layout>
   );
 }

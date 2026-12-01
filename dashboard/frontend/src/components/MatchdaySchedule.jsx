@@ -1,6 +1,7 @@
 "use client";
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import Icon from "./Icon.jsx";
+import SelectPill from "./SelectPill.jsx";
 import { Empty, Pager, Skeleton } from "./UI.jsx";
 import { MatchLink } from "./MatchLink.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
@@ -206,20 +207,16 @@ export default function MatchdaySchedule({
             >
               <Icon name="back" />
             </button>
-            <label className="sr-only" htmlFor="matchday-choice">
-              {td("match.chooseRound")}
-            </label>
-            <select
-              id="matchday-choice"
+            <SelectPill
+              controlId="matchday-choice"
+              label={td("match.chooseRound")}
               value={selected.key}
-              onChange={(event) => choose(event.target.value)}
-            >
-              {groups.map((group) => (
-                <option key={group.key} value={group.key}>
-                  {localizeRoundLabel(group.label, td, locale)}
-                </option>
-              ))}
-            </select>
+              options={groups.map((group) => ({
+                value: group.key,
+                label: localizeRoundLabel(group.label, td, locale),
+              }))}
+              onChange={choose}
+            />
             <button
               type="button"
               className="button button-secondary matchday-arrow"

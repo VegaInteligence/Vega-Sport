@@ -7,6 +7,7 @@ import { playerSelection } from "../services/research-storage.js";
 import { SCOUT_METRICS } from "../services/scouting.js";
 import { number } from "../services/format.js";
 import { Card, Empty, Media, Pager, Grade, Segments, Skeleton } from "./UI.jsx";
+import SelectPill from "./SelectPill.jsx";
 import { FORM_FILTERS, formFilter } from "../services/player-form.js";
 const PlayerFormTrends = lazy(() => import("./PlayerFormTrends.jsx"));
 import PerformanceContext from "./PerformanceContext.jsx";
@@ -87,21 +88,22 @@ export default function PlayerDirectory({
       <div className="player-directory-toolbar">
         <div className="filter-rail">
           {onRanking && (
-            <label className="player-ranking-field">
-              {t("home.rankingLabel")}
-              <select
-                id="player-ranking-filter"
+            <div className="player-ranking-field">
+              <span>{t("home.rankingLabel")}</span>
+              <SelectPill
+                controlId="player-ranking-filter"
+                label={t("home.rankingLabel")}
                 value={ranking}
-                onChange={(event) => onRanking(event.target.value)}
-              >
-                <option value="">{t("nav.allPlayers")}</option>
-                {Object.entries(PLAYER_RANKINGS).map(([key, value]) => (
-                  <option key={key} value={key}>
-                    {translatedKey(t, "players.ranking", key, value.label)}
-                  </option>
-                ))}
-              </select>
-            </label>
+                options={[
+                  { value: "", label: t("nav.allPlayers") },
+                  ...Object.entries(PLAYER_RANKINGS).map(([key, value]) => ({
+                    value: key,
+                    label: translatedKey(t, "players.ranking", key, value.label),
+                  })),
+                ]}
+                onChange={onRanking}
+              />
+            </div>
           )}
           <Segments
             label={t("players.basisAria")}

@@ -1,4 +1,5 @@
 "use client";
+import "../favorites.css";
 import React, { useId, useLayoutEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { createPortal } from "react-dom";
@@ -11,7 +12,7 @@ import {
   playerSelection,
 } from "../services/research-storage.js";
 import { number } from "../services/format.js";
-import { Card, Empty, Modal } from "./UI.jsx";
+import { Empty, Media, Modal } from "./UI.jsx";
 import Icon from "./Icon.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { localizeMetricDescription, localizeMetricLabel } from "../i18n/domain.js";
@@ -458,6 +459,7 @@ export function ResearchLists({ kind = "players" }) {
   const { t } = useI18n();
   const r = useResearch(),
     f = useFootball();
+  const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
   const entries = r.currentList.entries.filter((item) => item.kind === kind);
   const emptyKey =
@@ -468,107 +470,194 @@ export function ResearchLists({ kind = "players" }) {
         : kind === "nations"
           ? "research.emptyNations"
           : "research.emptyMatches";
+  const emptyCta =
+    kind === "clubs"
+      ? { href: f.href("/clubs/", { clubsView: "explore" }), label: t("clubs.explore") }
+      : kind === "players"
+        ? { href: f.href("/joueurs/", { playersView: "table" }), label: t("players.performancesTab") }
+        : null;
+  const route =
+    kind === "players"
+      ? "/joueurs/"
+      : kind === "clubs"
+        ? "/clubs/"
+        : kind === "nations"
+          ? "/nations/"
+          : "/matchs/";
+  const mediaKind = kind === "players" ? "player" : "club";
+  const displayListName = (list) =>
+    list.id === "main" && list.name === "Ma sélection"
+      ? t("research.defaultList")
+      : list.name;
+  const activeListName = displayListName(r.currentList);
   return (
-    <Card>
-      <div className="research-toolbar">
-        <label>
-          {t("research.list")}
-          <select
-            aria-label={t("research.activeListAria")}
-            value={r.data.activeList}
-            onChange={(e) =>
-              r.update((previous) => ({
-                ...previous,
-                activeList: e.target.value,
-              }))
-            }
-          >
-            {r.data.lists.map((list) => (
-              <option key={list.id} value={list.id}>
-                {list.id === "main" && list.name === "Ma sélection" ? t("research.defaultList") : list.name} (
-                {list.entries.filter((item) => item.kind === kind).length})
-              </option>
-            ))}
-          </select>
-        </label>
-        <form
-          className="research-inline-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (!name.trim()) return;
-            const list = {
-              id: `list-${Date.now()}`,
-              name: name.trim(),
-              entries: [],
-            };
-            r.update((previous) => ({
-              ...previous,
-              lists: [...previous.lists, list],
-              activeList: list.id,
-            }));
-            setName("");
-          }}
+    <section className="favorites-section" aria-label={t("research.favorites")}>
+      <div className="favorites-bar">
+        <div
+          className="favorites-lists"
+          role="group"
+          aria-label={t("research.activeListAria")}
         >
-          <input
-            aria-label={t("research.listNameAria")}
-            placeholder={t("research.newListPlaceholder")}
-            maxLength={60}
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            required
-          />
-          <button className="button button-secondary">{t("research.createList")}</button>
-        </form>
+          {r.data.lists.map((list) => {
+            const count = list.entries.filter((item) => item.kind === kind).length;
+            const active = list.id === r.data.activeList;
+            return (
+              <button
+                key={list.id}
+                type="button"
+                className="favorites-list-pill"
+                aria-pressed={active}
+                onClick={() =>
+                  r.update((previous) => ({
+                    ...previous,
+                    activeList: list.id,
+                  }))
+                }
+              >
+                <span>{displayListName(list)}</span>
+                <span className="favorites-list-count">{number(count)}</span>
+              </button>
+            );
+          })}
+          {creating ? (
+            <form
+              className="favorites-new-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (!name.trim()) return;
+                const list = {
+                  id: `list-${Date.now()}`,
+                  name: name.trim(),
+                  entries: [],
+                };
+                r.update((previous) => ({
+                  ...previous,
+                  lists: [...previous.lists, list],
+                  activeList: list.id,
+                }));
+                setName("");
+                setCreating(false);
+              }}
+            >
+              <input
+                autoFocus
+                aria-label={t("research.listNameAria")}
+                placeholder={t("research.newListPlaceholder")}
+                maxLength={60}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    setCreating(false);
+                    setName("");
+                  }
+                }}
+                required
+              />
+              <button type="submit" className="favorites-new-submit">
+                {t("research.createList")}
+              </button>
+              <button
+                type="button"
+                className="favorites-new-cancel"
+                aria-label={t("ui.close")}
+                onClick={() => {
+                  setCreating(false);
+                  setName("");
+                }}
+              >
+                <Icon name="close" />
+              </button>
+            </form>
+          ) : (
+            <button
+              type="button"
+              className="favorites-new-trigger"
+              onClick={() => setCreating(true)}
+            >
+              + {t("research.newListPlaceholder")}
+            </button>
+          )}
+        </div>
         {r.data.lists.length > 1 && (
           <button
-            className="button button-ghost"
+            type="button"
+            className="favorites-delete"
             onClick={() =>
-              r.update((previous) => ({
-                ...previous,
-                lists: previous.lists.filter(
+              r.update((previous) => {
+                const lists = previous.lists.filter(
                   (list) => list.id !== previous.activeList,
-                ),
-              }))
+                );
+                return {
+                  ...previous,
+                  lists,
+                  activeList: lists[0]?.id || previous.activeList,
+                };
+              })
             }
           >
             {t("research.deleteList")}
           </button>
         )}
       </div>
-      {entries.length ? (
-        <ul className="research-saved-list">
-          {entries.map((entry) => (
-            <li key={entry.id}>
-              <Link
-                href={f.href(
-                  kind === "players"
-                    ? "/joueurs/"
-                    : kind === "clubs"
-                      ? "/clubs/"
-                      : kind === "nations"
-                        ? "/nations/"
-                        : "/matchs/",
-                  {
+      <article className="favorites-card" aria-label={activeListName}>
+        <div className="favorites-card-head">
+          <span className="favorites-kicker">{activeListName}</span>
+        </div>
+        {entries.length ? (
+          <ol className="favorites-rows">
+            {entries.map((entry) => (
+              <li key={entry.id}>
+                <Link
+                  className="favorites-row-link"
+                  href={f.href(route, {
                     id: entry.id,
                     season: entry.season || f.season,
                     league: "all",
                     q: "",
                     gmin: "",
                     stats: "",
-                  },
-                )}
+                  })}
+                  prefetch={false}
+                >
+                  {kind !== "matches" && (
+                    <Media
+                      name={entry.name}
+                      url={entry.imageUrl}
+                      kind={mediaKind}
+                      size={32}
+                      className={
+                        kind === "players"
+                          ? "player-avatar favorites-media"
+                          : "crest favorites-media"
+                      }
+                    />
+                  )}
+                  <span className="favorites-row-copy">
+                    <strong>{entry.name}</strong>
+                    {entry.season && <small>{entry.season}</small>}
+                  </span>
+                </Link>
+                <BookmarkButton {...entry} compact />
+              </li>
+            ))}
+          </ol>
+        ) : (
+          <div className="favorites-empty">
+            <p>{t(emptyKey)}</p>
+            {emptyCta && (
+              <Link
+                className="favorites-empty-cta"
+                href={emptyCta.href}
+                prefetch={false}
               >
-                {entry.name}
-                <small>{entry.season}</small>
+                {emptyCta.label} <Icon name="arrow" />
               </Link>
-              <BookmarkButton {...entry} compact />
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <Empty>{t(emptyKey)}</Empty>
-      )}
-    </Card>
+            )}
+          </div>
+        )}
+      </article>
+    </section>
   );
 }
 
