@@ -3704,8 +3704,9 @@ class PannaDataNativeE2ETest(unittest.TestCase):
                 self.assertEqual(rep_k["unhijack_repaired"], 0, rep_k)
                 self.assertEqual(rep_k["by_alias_collapse"], 1, rep_k)
 
-                # Retired Opta match key in load_events does NOT wipe current-key minute=88 event!
-                from vega.panna.ingest import load_events
+                # Retired Opta match key in load_events does NOT wipe current-key minute=88 event,
+                # AND a file containing BOTH retired + current keys keeps ONLY the current-key stream (zero duplicate goals/shots)!
+                from vega.panna.ingest import load_events, load_shot_events
                 with tempfile.TemporaryDirectory() as td:
                     p_ev = Path(td) / "retired-events.parquet"
                     pq.write_table(
@@ -3713,9 +3714,108 @@ class PannaDataNativeE2ETest(unittest.TestCase):
                         p_ev,
                     )
                     self.assertEqual(load_events(self.db, p_ev), (1, 0))
+                    self.assertEqual(
+                        self.db.execute("SELECT minute FROM core.match_events WHERE season_id=2025 AND match_id=%s", (m_ret_ev,)).fetchall(),
+                        [(88,)],
+                    )
+                    p_mix = Path(td) / "mixed-events.parquet"
+                    pq.write_table(
+                        pa.table({
+                            "match_id": ["op_ev_ret", "op_ev_cur"],
+                            "minute": [55, 55],
+                            "second": [0, 0],
+                            "team_id": ["x", "x"],
+                            "event_type": ["Goal", "Goal"],
+                            "player_id": ["x", "x"],
+                        }),
+                        p_mix,
+                    )
+                    self.assertEqual(load_events(self.db, p_mix), (2, 1))
+                    self.assertEqual(
+                        self.db.execute("SELECT minute FROM core.match_events WHERE season_id=2025 AND match_id=%s", (m_ret_ev,)).fetchall(),
+                        [(55,)],
+                    )
+                    p_shots = Path(td) / "mixed-shots.parquet"
+                    pq.write_table(
+                        pa.table({
+                            "match_id": ["op_ev_ret", "op_ev_cur"],
+                            "minute": [60, 60],
+                            "second": [0, 0],
+                            "team_id": ["x", "x"],
+                            "player_id": ["x", "x"],
+                            "x": [88.0, 88.0],
+                            "y": [50.0, 50.0],
+                            "xg": [0.35, 0.35],
+                            "is_goal": [True, True],
+                        }),
+                        p_shots,
+                    )
+                    self.assertEqual(load_shot_events(self.db, p_shots), (2, 1))
+                    self.assertEqual(
+                        self.db.execute("SELECT count(*) FROM core.shots WHERE season_id=2025 AND match_id=%s", (m_ret_ev,)).fetchone()[0],
+                        1,
+                    )
+            finally:
+                self.db.execute("RESET ROLE")
+
+        # 6e) Stage 3a preserves all score phases (90/ET/penalties) from keyless archive onto PitchAPI winner
+        #     AND vetoes merging when BOTH duplicates carry retained agg.match_lineup_forecasts!
+        with self.db.transaction():
+            t_sp1 = self.db.execute("INSERT INTO core.teams(name, country_code) VALUES ('CupPen Home', 'ENG') RETURNING id").fetchone()[0]
+            t_sp2 = self.db.execute("INSERT INTO core.teams(name, country_code) VALUES ('CupPen Away', 'ENG') RETURNING id").fetchone()[0]
+            m_pen_w = self.db.execute(
+                "INSERT INTO core.matches(competition_season_id, season_id, match_date, status, home_team_id, away_team_id, home_score, away_score, source) VALUES (%s, 2025, '2026-04-28', 'finished', %s, %s, 2, 2, 'pitchapi') RETURNING id",
+                (seed["ed_epl"], t_sp1, t_sp2),
+            ).fetchone()[0]
+            self.db.execute(
+                "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('match','pitchapi','m_pen_w_50',%s,true)",
+                (m_pen_w,),
+            )
+            self.db.execute(
+                "INSERT INTO core.matches(competition_season_id, season_id, match_date, status, home_team_id, away_team_id, home_score, away_score, home_score_90, away_score_90, home_score_et, away_score_et, home_penalty_score, away_penalty_score, source) VALUES (%s, 2025, '2026-04-28', 'finished', %s, %s, 2, 2, 1, 1, 2, 2, 5, 4, 'pitchapi')",
+                (seed["ed_epl"], t_sp1, t_sp2),
+            )
+            t_lf1 = self.db.execute("INSERT INTO core.teams(name, country_code) VALUES ('LineupFc Home', 'ENG') RETURNING id").fetchone()[0]
+            t_lf2 = self.db.execute("INSERT INTO core.teams(name, country_code) VALUES ('LineupFc Away', 'ENG') RETURNING id").fetchone()[0]
+            m_lf_a = self.db.execute(
+                "INSERT INTO core.matches(competition_season_id, season_id, match_date, status, home_team_id, away_team_id, home_score, away_score, source) VALUES (%s, 2025, '2026-04-29', 'finished', %s, %s, 1, 0, 'pitchapi') RETURNING id",
+                (seed["ed_epl"], t_lf1, t_lf2),
+            ).fetchone()[0]
+            m_lf_b = self.db.execute(
+                "INSERT INTO core.matches(competition_season_id, season_id, match_date, status, home_team_id, away_team_id, home_score, away_score, source) VALUES (%s, 2025, '2026-04-29', 'finished', %s, %s, 1, 0, 'pitchapi') RETURNING id",
+                (seed["ed_epl"], t_lf1, t_lf2),
+            ).fetchone()[0]
+            self.db.execute(
+                "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('match','pitchapi','m_lf_a_50',%s,true), ('match','pitchapi','m_lf_b_50',%s,true)",
+                (m_lf_a, m_lf_b),
+            )
+
+        with psycopg.connect(DSN, autocommit=True) as calc_conn:
+            calc_conn.execute("SET ROLE vega_calc")
+            with calc_conn.transaction():
+                for lm in (m_lf_a, m_lf_b):
+                    calc_conn.execute(
+                        """INSERT INTO agg.match_lineup_forecasts(
+                             match_id, season_id, home_win, draw, away_win, home_goals, away_goals,
+                             likely_home, likely_away, home_elo, away_elo, home_deviation, away_deviation, elo_per_unit
+                           ) VALUES (%s, 2025, 0.5, 0.3, 0.2, 1.3, 0.8, 1, 0, 1600, 1500, 0.1, -0.1, 25.0)""",
+                        (lm,),
+                    )
+            self.db.execute("SET ROLE vega_collect")
+            try:
+                rep_sp = repair_duplicate_entities(self.db, calc_conn=calc_conn, dry_run=False)
+                self.assertEqual(rep_sp["pitch_dup_matches_merged"], 1, rep_sp)
                 self.assertEqual(
-                    self.db.execute("SELECT minute FROM core.match_events WHERE season_id=2025 AND match_id=%s", (m_ret_ev,)).fetchall(),
-                    [(88,)],
+                    self.db.execute(
+                        "SELECT home_score_90, away_score_90, home_score_et, away_score_et, home_penalty_score, away_penalty_score FROM core.matches WHERE id=%s",
+                        (m_pen_w,),
+                    ).fetchone(),
+                    (1, 1, 2, 2, 5, 4),
+                )
+                # Both matches with retained agg.match_lineup_forecasts survived intact!
+                self.assertEqual(
+                    calc_conn.execute("SELECT count(*) FROM agg.match_lineup_forecasts WHERE match_id = ANY(%s)", ([m_lf_a, m_lf_b],)).fetchone()[0],
+                    2,
                 )
             finally:
                 self.db.execute("RESET ROLE")

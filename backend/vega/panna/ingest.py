@@ -601,8 +601,8 @@ def load_events(conn, path: Path) -> tuple[int, int]:
     player_map = _opta_player_map(conn)
     pf = pq.ParquetFile(path)
     total_rows = 0
-    by_match: dict[tuple[int, int], list[tuple]] = defaultdict(list)
-    current_key_matches: set[tuple[int, int]] = set()
+    by_match_current: dict[tuple[int, int], list[tuple]] = defaultdict(list)
+    by_match_retired: dict[tuple[int, int], list[tuple]] = defaultdict(list)
 
     for batch in pf.iter_batches(batch_size=BATCH_SIZE):
         cols = batch.to_pydict()
@@ -616,8 +616,6 @@ def load_events(conn, path: Path) -> tuple[int, int]:
             ev_type, is_og, is_pen = _map_event_type(safe_str(cols["event_type"][i]))
             if not ev_type:
                 continue
-            if omid not in retired_match_keys:
-                current_key_matches.add((sid, vmid))
             minute = safe_smallint(cols["minute"][i])
             second = safe_smallint(cols["second"][i]) or 0
             vtid = team_map.get(safe_str(cols["team_id"][i]) or "")
@@ -628,10 +626,22 @@ def load_events(conn, path: Path) -> tuple[int, int]:
                 pid = player_map.get(safe_str(cols["player_id"][i]) or "")
                 rel = player_map.get(safe_str(cols["assist_player_id"][i]) or "") if "assist_player_id" in cols else None
             period = "first_half" if (minute or 0) <= 45 else "second_half"
-            by_match[(sid, vmid)].append((minute or 0, second, vtid, ev_type, minute, period, pid, rel, is_og, is_pen))
+            row_tup = (minute or 0, second, vtid, ev_type, minute, period, pid, rel, is_og, is_pen)
+            if omid not in retired_match_keys:
+                by_match_current[(sid, vmid)].append(row_tup)
+            else:
+                by_match_retired[(sid, vmid)].append(row_tup)
+
+    # Keep retired-key and current-key event streams strictly separated:
+    # if a match has current-key rows in this file, discard retired-key duplicates completely so goals are never double-counted.
+    current_key_matches = set(by_match_current.keys())
+    selected_by_match: dict[tuple[int, int], list[tuple]] = dict(by_match_current)
+    for k, evs in by_match_retired.items():
+        if k not in current_key_matches:
+            selected_by_match[k] = evs
 
     written = 0
-    items = list(by_match.items())
+    items = list(selected_by_match.items())
     for chunk_start in range(0, len(items), 1000):
         chunk = items[chunk_start:chunk_start + 1000]
         rows = []
@@ -725,8 +735,8 @@ def load_shot_events(conn, path: Path) -> tuple[int, int]:
     player_map = _opta_player_map(conn)
     pf = pq.ParquetFile(path)
     total_rows = 0
-    by_match: dict[tuple[int, int], list[tuple]] = defaultdict(list)
-    current_key_matches: set[tuple[int, int]] = set()
+    by_match_current: dict[tuple[int, int], list[tuple]] = defaultdict(list)
+    by_match_retired: dict[tuple[int, int], list[tuple]] = defaultdict(list)
 
     for batch in pf.iter_batches(batch_size=BATCH_SIZE):
         cols = batch.to_pydict()
@@ -737,8 +747,6 @@ def load_shot_events(conn, path: Path) -> tuple[int, int]:
             if not omid or omid not in match_map:
                 continue
             vmid, sid = match_map[omid]
-            if omid not in retired_match_keys:
-                current_key_matches.add((sid, vmid))
             vtid = team_map.get(safe_str(cols["team_id"][i]) or "")
             vpid = player_map.get(safe_str(cols["player_id"][i]) or "")
             ev_id = safe_str(cols["event_id"][i]) if "event_id" in cols else None
@@ -759,13 +767,24 @@ def load_shot_events(conn, path: Path) -> tuple[int, int]:
             is_og = bool(cols["is_own_goal"][i]) if "is_own_goal" in cols and cols["is_own_goal"][i] is not None else False
             is_blk = bool(cols["is_blocked"][i]) if "is_blocked" in cols and cols["is_blocked"][i] is not None else False
             period = "first_half" if (minute or 0) <= 45 else "second_half"
-            by_match[(sid, vmid)].append((
+            row_tup = (
                 minute or 0, second, ev_id, vtid, period, minute, vpid, x, y, xg, xgot,
                 is_on_target, gy, gz, outcome, situation, body_part, is_blk, is_og,
-            ))
+            )
+            if omid not in retired_match_keys:
+                by_match_current[(sid, vmid)].append(row_tup)
+            else:
+                by_match_retired[(sid, vmid)].append(row_tup)
+
+    # Keep retired-key and current-key shot streams strictly separated so shots/xG are never double-counted.
+    current_key_matches = set(by_match_current.keys())
+    selected_by_match: dict[tuple[int, int], list[tuple]] = dict(by_match_current)
+    for k, shots in by_match_retired.items():
+        if k not in current_key_matches:
+            selected_by_match[k] = shots
 
     written = 0
-    items = list(by_match.items())
+    items = list(selected_by_match.items())
     for chunk_start in range(0, len(items), 1000):
         chunk = items[chunk_start:chunk_start + 1000]
         rows = []

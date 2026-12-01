@@ -4621,7 +4621,9 @@ def _execute_match_merges(
                 for r in cur.execute(
                     """SELECT id, season_id, competition_season_id, match_date, kickoff_at,
                               status::text, home_team_id, away_team_id, home_score, away_score,
-                              home_score_ht, away_score_ht, round_id, leg
+                              home_score_ht, away_score_ht, round_id, leg,
+                              home_score_90, away_score_90, home_score_et, away_score_et,
+                              home_penalty_score, away_penalty_score
                        FROM core.matches
                        WHERE id = ANY(%s)
                        ORDER BY id
@@ -4656,13 +4658,19 @@ def _execute_match_merges(
                 ).fetchall()
             }
 
-            # Verify ALL pairs under lock BEFORE touching agg.match_forecast_log (kills stale_match_plan & forecast_rejected!)
+            # Verify ALL pairs under lock BEFORE touching agg.match_forecast_log / agg.match_lineup_forecasts!
             verified_pairs: list[tuple[int, int, int, str, tuple, tuple]] = []
             for d_mid, c_mid, sid, rule, d_rec, c_rec in match_merge_pairs:
                 if d_mid not in live_matches or c_mid not in live_matches or d_mid in locked_protected:
                     continue
-                d_sid, d_ed, d_day, _d_ko, d_st, d_ht, d_at, d_hs, d_as, d_hht, d_aht, d_rid, d_leg = live_matches[d_mid]
-                c_sid, c_ed, c_day, _c_ko, c_st, c_ht, c_at, c_hs, c_as, c_hht, c_aht, c_rid, c_leg = live_matches[c_mid]
+                (
+                    d_sid, d_ed, d_day, _d_ko, d_st, d_ht, d_at, d_hs, d_as,
+                    d_hht, d_aht, d_rid, d_leg, d_h90, d_a90, d_het, d_aet, d_hpen, d_apen,
+                ) = live_matches[d_mid]
+                (
+                    c_sid, c_ed, c_day, _c_ko, c_st, c_ht, c_at, c_hs, c_as,
+                    c_hht, c_aht, c_rid, c_leg, c_h90, c_a90, c_het, c_aet, c_hpen, c_apen,
+                ) = live_matches[c_mid]
                 if d_sid != c_sid:
                     continue
                 # Verify fixture identity has NOT changed since planning (Astra P0 stale_match_plan!)
@@ -4670,29 +4678,29 @@ def _execute_match_merges(
                     continue
                 if (c_sid, c_ed, c_ht, c_at, c_day) != (c_rec[1], c_rec[2], c_rec[4], c_rec[5], c_rec[3]):
                     continue
-                # Re-verify FT scores, HT scores, round_id, and leg consistency under lock (Astra P0 legs_and_halves!)
-                if d_hs is not None and c_hs is not None and d_hs != c_hs:
-                    continue
-                if d_as is not None and c_as is not None and d_as != c_as:
-                    continue
-                if d_hht is not None and c_hht is not None and d_hht != c_hht:
-                    continue
-                if d_aht is not None and c_aht is not None and d_aht != c_aht:
-                    continue
-                if d_rid is not None and c_rid is not None and d_rid != c_rid:
-                    continue
-                if d_leg is not None and c_leg is not None and d_leg != c_leg:
+                # Re-verify ALL score phases (FT, HT, 90, ET, penalties), round_id, and leg consistency under lock!
+                if any(
+                    a is not None and b is not None and a != b
+                    for a, b in (
+                        (d_hs, c_hs), (d_as, c_as),
+                        (d_hht, c_hht), (d_aht, c_aht),
+                        (d_h90, c_h90), (d_a90, c_a90),
+                        (d_het, c_het), (d_aet, c_aet),
+                        (d_hpen, c_hpen), (d_apen, c_apen),
+                        (d_rid, c_rid), (d_leg, c_leg),
+                    )
+                ):
                     continue
                 verified_pairs.append((d_mid, c_mid, sid, rule, d_rec, c_rec))
 
-            # Check published forecast logs on agg_target while holding FOR NO KEY UPDATE:
-            # If BOTH c_mid and d_mid carry distinct published pre-kickoff forecasts, skip deletion (NEVER discard a published forecast!);
-            # otherwise reparent d_mid's forecast onto c_mid ONLY for verified surviving merges (kills history & forecast_rejected!).
+            # Check BOTH retained forecast tables on agg_target while holding FOR NO KEY UPDATE:
+            # If BOTH c_mid and d_mid carry distinct retained forecasts (match_forecast_log OR match_lineup_forecasts),
+            # skip deletion so published evaluation evidence is NEVER dropped by ON DELETE CASCADE!
             final_pairs: list[tuple[int, int, int, str, tuple, tuple]] = []
             if verified_pairs:
+                ver_all_mids = sorted({m for d, c, _s, _r, _dr, _cr in verified_pairs for m in (d, c)})
                 forecast_mids: set[int] = set()
                 if "match_forecast_log" in agg_existing_tables:
-                    ver_all_mids = sorted({m for d, c, _s, _r, _dr, _cr in verified_pairs for m in (d, c)})
                     forecast_mids = {
                         r[0]
                         for r in agg_target.execute(
@@ -4700,12 +4708,27 @@ def _execute_match_merges(
                             (ver_all_mids,),
                         ).fetchall()
                     }
+                lineup_forecast_mids: set[tuple[int, int]] = set()
+                if "match_lineup_forecasts" in agg_existing_tables:
+                    lineup_forecast_mids = {
+                        (int(r[0]), int(r[1]))
+                        for r in agg_target.execute(
+                            "SELECT season_id, match_id FROM agg.match_lineup_forecasts WHERE match_id = ANY(%s)",
+                            (ver_all_mids,),
+                        ).fetchall()
+                    }
                 for item in verified_pairs:
-                    d_mid, c_mid = item[0], item[1]
+                    d_mid, c_mid, sid = item[0], item[1], item[2]
                     if d_mid in forecast_mids and c_mid in forecast_mids:
                         record_review(
                             conn, "match", "pitchapi", f"dual_forecast:{d_mid}", f"match {d_mid} -> {c_mid}",
                             [c_mid, d_mid], "DUAL_PUBLISHED_FORECAST_LOG",
+                        )
+                        continue
+                    if (sid, d_mid) in lineup_forecast_mids and (sid, c_mid) in lineup_forecast_mids:
+                        record_review(
+                            conn, "match", "pitchapi", f"dual_lineup_forecast:{d_mid}", f"match {d_mid} -> {c_mid}",
+                            [c_mid, d_mid], "DUAL_LINEUP_FORECAST",
                         )
                         continue
                     final_pairs.append(item)
@@ -4742,8 +4765,9 @@ def _execute_match_merges(
             local_touched_teams: set[int] = set()
 
             for d_mid, c_mid, sid, rule, d_rec, c_rec in final_pairs:
-                d_sid, _d_ed, d_day, _d_ko, d_st, _d_ht, _d_at, _d_hs, _d_as, _d_hht, _d_aht, _d_rid, _d_leg = live_matches[d_mid]
-                c_sid, c_ed, c_day, _c_ko, c_st, _c_ht, _c_at, _c_hs, _c_as, _c_hht, _c_aht, _c_rid, _c_leg = live_matches[c_mid]
+                d_st = live_matches[d_mid][4]
+                c_ed = live_matches[c_mid][1]
+                c_st = live_matches[c_mid][4]
 
                 live_dup_mids.append(d_mid)
                 live_dup_sid_mid.append((sid, d_mid))
@@ -4760,7 +4784,8 @@ def _execute_match_merges(
                 local_touched_teams.add(c_rec[4])
                 local_touched_teams.add(c_rec[5])
 
-                # 4. Enrich canonical core.matches row (respecting match_score_selections, clearing obsolete kickoff_at on day change,
+                # 4. Enrich canonical core.matches row (preserving ALL score phases: FT/HT/90/ET/penalties,
+                #    respecting match_score_selections, clearing obsolete kickoff_at on day change,
                 #    and promoting live replacement PitchAPI key ONLY when d_mid actually holds a current PitchAPI key!)
                 ht_governed = c_mid in locked_governed_ht
                 summary_moved = False
@@ -4784,6 +4809,12 @@ def _execute_match_merges(
                                away_score = coalesce(d.away_score, c.away_score),
                                home_score_ht = CASE WHEN %s THEN c.home_score_ht ELSE coalesce(d.home_score_ht, c.home_score_ht) END,
                                away_score_ht = CASE WHEN %s THEN c.away_score_ht ELSE coalesce(d.away_score_ht, c.away_score_ht) END,
+                               home_score_90 = coalesce(d.home_score_90, c.home_score_90),
+                               away_score_90 = coalesce(d.away_score_90, c.away_score_90),
+                               home_score_et = coalesce(d.home_score_et, c.home_score_et),
+                               away_score_et = coalesce(d.away_score_et, c.away_score_et),
+                               home_penalty_score = coalesce(d.home_penalty_score, c.home_penalty_score),
+                               away_penalty_score = coalesce(d.away_penalty_score, c.away_penalty_score),
                                venue_id = coalesce(d.venue_id, c.venue_id),
                                referee_id = coalesce(d.referee_id, c.referee_id),
                                round_id = coalesce(c.round_id, d.round_id),
@@ -4829,6 +4860,12 @@ def _execute_match_merges(
                                away_score = coalesce(c.away_score, d.away_score),
                                home_score_ht = CASE WHEN %s THEN c.home_score_ht ELSE coalesce(c.home_score_ht, d.home_score_ht) END,
                                away_score_ht = CASE WHEN %s THEN c.away_score_ht ELSE coalesce(c.away_score_ht, d.away_score_ht) END,
+                               home_score_90 = coalesce(c.home_score_90, d.home_score_90),
+                               away_score_90 = coalesce(c.away_score_90, d.away_score_90),
+                               home_score_et = coalesce(c.home_score_et, d.home_score_et),
+                               away_score_et = coalesce(c.away_score_et, d.away_score_et),
+                               home_penalty_score = coalesce(c.home_penalty_score, d.home_penalty_score),
+                               away_penalty_score = coalesce(c.away_penalty_score, d.away_penalty_score),
                                kickoff_at = CASE
                                  WHEN c.kickoff_at IS NOT NULL THEN c.kickoff_at
                                  WHEN d.match_date IS NOT DISTINCT FROM c.match_date THEN d.kickoff_at
@@ -6105,6 +6142,15 @@ def repair_duplicate_entities(conn, *, calc_conn=None, dry_run: bool = False) ->
             and (as1 is None or as2 is None or as1 == as2)
         )
 
+    def _all_score_phases_ok(r1, r2) -> bool:
+        return (
+            _match_scores_ok(r1[6], r1[7], r2[6], r2[7])
+            and _match_scores_ok(r1[11], r1[12], r2[11], r2[12])
+            and _match_scores_ok(r1[14], r1[15], r2[14], r2[15])
+            and _match_scores_ok(r1[16], r1[17], r2[16], r2[17])
+            and _match_scores_ok(r1[18], r1[19], r2[18], r2[19])
+        )
+
     def _load_match_snapshot():
         p_mids = {
             r[0]
@@ -6121,14 +6167,22 @@ def repair_duplicate_entities(conn, *, calc_conn=None, dry_run: bool = False) ->
         rows = conn.execute(
             """SELECT id, season_id, competition_season_id, match_date, home_team_id, away_team_id,
                       home_score, away_score, status::text, round_id, first_finished_at,
-                      home_score_ht, away_score_ht, leg
+                      home_score_ht, away_score_ht, leg,
+                      home_score_90, away_score_90, home_score_et, away_score_et,
+                      home_penalty_score, away_penalty_score
                FROM core.matches
                WHERE season_id >= 2021 AND home_team_id IS NOT NULL AND away_team_id IS NOT NULL AND match_date IS NOT NULL
                ORDER BY id"""
         ).fetchall()
         projected = [
-            (mid, sid, v_cs_map.get(ed_id, ed_id), mday, v_team_map.get(htid, htid), v_team_map.get(atid, atid), hs, as_, st, rid, fin_at, hs_ht, as_ht, leg)
-            for mid, sid, ed_id, mday, htid, atid, hs, as_, st, rid, fin_at, hs_ht, as_ht, leg in rows
+            (
+                mid, sid, v_cs_map.get(ed_id, ed_id), mday, v_team_map.get(htid, htid), v_team_map.get(atid, atid),
+                hs, as_, st, rid, fin_at, hs_ht, as_ht, leg, hs_90, as_90, hs_et, as_et, h_pen, a_pen,
+            )
+            for (
+                mid, sid, ed_id, mday, htid, atid, hs, as_, st, rid, fin_at,
+                hs_ht, as_ht, leg, hs_90, as_90, hs_et, as_et, h_pen, a_pen,
+            ) in rows
         ]
         return p_mids, o_mids, projected
 
@@ -6158,23 +6212,21 @@ def repair_duplicate_entities(conn, *, calc_conn=None, dry_run: bool = False) ->
             ri = grp[i]
             for j in range(i + 1, n):
                 rj = grp[j]
-                # Conflicting non-NULL round_id, leg, or half-time scores NEVER form an edge (Astra P0 legs_and_halves!)
+                # Conflicting non-NULL round_id, leg, or ANY score phase (FT/HT/90/ET/penalties) NEVER form an edge!
                 if ri[9] is not None and rj[9] is not None and ri[9] != rj[9]:
                     continue
                 if ri[13] is not None and rj[13] is not None and ri[13] != rj[13]:
                     continue
-                if not _match_scores_ok(ri[11], ri[12], rj[11], rj[12]):
+                if not _all_score_phases_ok(ri, rj):
                     continue
                 dd = abs((ri[3] - rj[3]).days)
                 rule = None
                 if dd == 0:
-                    if _match_scores_ok(ri[6], ri[7], rj[6], rj[7]):
-                        rule = "pitch_same_day"
+                    rule = "pitch_same_day"
                 elif dd <= 2:
-                    if _match_scores_ok(ri[6], ri[7], rj[6], rj[7]):
-                        both_fin = ri[8] == "finished" and rj[8] == "finished"
-                        if not both_fin or (ri[6] is not None and ri[7] is not None and (ri[6], ri[7]) == (rj[6], rj[7])):
-                            rule = "pitch_close_2d"
+                    both_fin = ri[8] == "finished" and rj[8] == "finished"
+                    if not both_fin or (ri[6] is not None and ri[7] is not None and (ri[6], ri[7]) == (rj[6], rj[7])):
+                        rule = "pitch_close_2d"
                 elif n == 2:
                     # Astra P0 #2 & Fable P0 #1: postponed replacement requires POSITIVE fixture identity:
                     # non-NULL equal round_id, replacement dated AFTER postponed row, and NOT finished before postponed date!
@@ -6215,14 +6267,11 @@ def repair_duplicate_entities(conn, *, calc_conn=None, dry_run: bool = False) ->
                 # Reject date chains spanning > 2 days
                 if (max(r[3] for r in comp_recs) - min(r[3] for r in comp_recs)).days > 2:
                     continue
-            # Astra P0 #2 & legs_and_halves: component-wide veto on ANY contradictory FT score, HT score, round_id, or leg!
+            # Astra P0 #2 & legs_and_halves: component-wide veto on ANY contradictory score phase, round_id, or leg!
             conflict_score = False
             for a_i in range(len(comp_recs)):
                 for b_i in range(a_i + 1, len(comp_recs)):
-                    if (
-                        not _match_scores_ok(comp_recs[a_i][6], comp_recs[a_i][7], comp_recs[b_i][6], comp_recs[b_i][7])
-                        or not _match_scores_ok(comp_recs[a_i][11], comp_recs[a_i][12], comp_recs[b_i][11], comp_recs[b_i][12])
-                    ):
+                    if not _all_score_phases_ok(comp_recs[a_i], comp_recs[b_i]):
                         conflict_score = True
                         break
                 if conflict_score:
@@ -6331,14 +6380,20 @@ def repair_duplicate_entities(conn, *, calc_conn=None, dry_run: bool = False) ->
     dual_linked_mids: set[int] = set()
 
     for rec in all_m_rows:
-        mid, sid, p_ed, mday, p_h, p_a, hs, as_, st, _rid, fin_at, hs_ht, as_ht, _leg = rec
+        (
+            mid, sid, p_ed, mday, p_h, p_a, hs, as_, st, _rid, fin_at,
+            hs_ht, as_ht, _leg, _h90, _a90, _het, _aet, _hpen, _apen,
+        ) = rec
         if mid in stage3a_dup_mids:
             continue
         by_mid_rec[mid] = rec
         all_by_teams[(sid, p_h, p_a)].append(rec)
         is_p = mid in pitch_mids_now
         is_o = mid in opta_mids_now
-        has_played_sig = bool(fin_at is not None or hs_ht is not None or as_ht is not None)
+        has_played_sig = bool(
+            fin_at is not None or hs_ht is not None or as_ht is not None
+            or _h90 is not None or _het is not None or _hpen is not None
+        )
         if is_p and p_ed is not None:
             pitch_all_by_ed[p_ed].append((mid, sid, p_h, p_a, mday, st, hs, as_, has_played_sig))
         if is_o and p_ed is not None:
@@ -6360,16 +6415,16 @@ def repair_duplicate_entities(conn, *, calc_conn=None, dry_run: bool = False) ->
     for pass_tier, pass_rule in ((1, "date_2d"), (2, "score_14d"), (3, "unplayed_21d")):
         per_dup_pass: dict[int, list[tuple[int, int, int, tuple, tuple]]] = defaultdict(list)
         for dup_rec in opta_only_matches:
-            d_mid, d_sid, d_ed, d_day, d_h, d_a, d_hs, d_as, d_st, _drid, _dfin, _dhht, _daht, _dleg = dup_rec
+            d_mid, d_sid, d_ed, d_day, d_h, d_a, d_hs, d_as, d_st, _drid, _dfin, _dhht, _daht, _dleg = dup_rec[:14]
             if d_mid in used_dup_mids or d_mid in protected_mids or d_mid in quarantined_s3b_dups or d_ed is None:
                 continue
             for c_rec in pitch_unlinked_by_teams.get((d_sid, d_h, d_a), ()):
-                c_mid, _c_sid, c_ed, c_day, _c_h, _c_a, c_hs, c_as, c_st, _crid, _cfin, _chht, _caht, _cleg = c_rec
+                c_mid, _c_sid, c_ed, c_day, _c_h, _c_a, c_hs, c_as, c_st, _crid, _cfin, _chht, _caht, _cleg = c_rec[:14]
                 if c_mid in used_canon_mids or d_ed != c_ed:
                     continue
                 if _dleg is not None and _cleg is not None and _dleg != _cleg:
                     continue
-                if not _match_scores_ok(_dhht, _daht, _chht, _caht):
+                if not _all_score_phases_ok(dup_rec, c_rec):
                     continue
                 dd = abs((d_day - c_day).days)
                 ok = False

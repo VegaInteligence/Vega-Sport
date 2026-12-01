@@ -11,6 +11,13 @@ CREATE TABLE IF NOT EXISTS core.match_redirects (
 );
 CREATE INDEX IF NOT EXISTS match_redirects_target ON core.match_redirects(match_id);
 
+-- Guard core.match_redirects.old_match_id against referencing a tombstoned archive removal (141_archive_removal_guards.sql).
+DROP TRIGGER IF EXISTS archive_removed_old_match_id ON core.match_redirects;
+CREATE TRIGGER archive_removed_old_match_id
+  BEFORE INSERT OR UPDATE OF old_match_id ON core.match_redirects
+  FOR EACH ROW WHEN (NEW.old_match_id IS NOT NULL)
+  EXECUTE FUNCTION ops.reject_removed_archive_reference('match', 'old_match_id');
+
 -- Player-leading index on core.opta_lineup_details so co-listing probes use Index Only Scan instead of partition Seq Scans.
 CREATE INDEX IF NOT EXISTS opta_lineup_details_player
   ON core.opta_lineup_details (player_id, season_id, match_id);

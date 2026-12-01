@@ -1034,21 +1034,42 @@ class Worker:
             NormalizedFamily(rows={"core.matches": self._defer_to_summary(rows)}), edition, family=family
         )
         today = now.date()
+        # PN-48: Always prefer the current PitchAPI key over a historical alias when multiple rows in a calendar
+        # resolve to the same canonical mid; if only an alias row appears for an unwatched match, initialize the
+        # watch from the canonical core.matches row rather than the stale alias payload.
+        row_keys = [row["id"] for row in rows if row.get("id") is not None]
+        is_current_by_key = (
+            dict(
+                self.conn.execute(
+                    "SELECT provider_key, is_current FROM core.provider_ids WHERE entity_type='match' AND provider='pitchapi' AND provider_key = ANY(%s)",
+                    (row_keys,),
+                ).fetchall()
+            )
+            if row_keys
+            else {}
+        )
+        ordered = sorted(
+            [(0 if is_current_by_key.get(row.get("id"), True) else 1, idx, mid, row) for idx, (mid, row) in enumerate(zip(ids, rows))],
+            key=lambda x: (x[0], x[1]),
+        )
         seen_mids = set()
-        for mid, row in zip(ids, rows):
+        for is_alias, _idx, mid, row in ordered:
             if mid is None or mid in seen_mids:
                 continue
-            # PN-48: Duplicate/historical alias keys resolve to canonical mid and NEVER overwrite an EXISTING ops.match_watch,
-            # but if the match has NO watch yet (e.g. a calendar containing only a scheduled replacement key), still open one!
-            cur_flag = self.conn.execute(
-                "SELECT is_current FROM core.provider_ids WHERE entity_type='match' AND provider='pitchapi' AND provider_key=%s",
-                (row["id"],),
-            ).fetchone()
             existing_watch = self.conn.execute("SELECT 1 FROM ops.match_watch WHERE match_id=%s", (mid,)).fetchone()
-            if cur_flag is not None and not cur_flag[0] and existing_watch is not None:
+            if is_alias and existing_watch is not None:
                 continue
             seen_mids.add(mid)
-            kickoff = row.get("kickoff_at")
+            if is_alias:
+                canon = self.conn.execute(
+                    "SELECT kickoff_at, status::text FROM core.matches WHERE id=%s",
+                    (mid,),
+                ).fetchone()
+                kickoff = canon[0] if canon is not None else row.get("kickoff_at")
+                status = canon[1] if canon is not None else row.get("status")
+            else:
+                kickoff = row.get("kickoff_at")
+                status = row.get("status")
             # Watches come from the J-1..J+7 date calendar. A season calendar only moves
             # an existing watch or opens one in that window; history is the backfill's job.
             if not (
@@ -1060,8 +1081,8 @@ class Worker:
             planner.observe(
                 self.conn,
                 mid,
-                kickoff_at=row.get("kickoff_at"),
-                status=row.get("status"),
+                kickoff_at=kickoff,
+                status=status,
                 now=now,
             )
 
