@@ -3,25 +3,30 @@ import React, { useMemo } from "react";
 import Link from "next/link";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { similarPlayers, SCOUT_METRICS } from "../services/scouting.js";
-import { number } from "../services/format.js";
 import { Empty, Media } from "./UI.jsx";
 import { BookmarkButton, ComparePlayerButton } from "./ResearchUI.jsx";
 import { PercentileBar } from "./PlayerScoutCharts.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeMetricLabel, localizePositionBucket } from "../i18n/domain.js";
+import { formatLocalizedNumber } from "../i18n/details-client.js";
 import scout from "./PlayerScout.module.css";
 export default function PlayerSimilarity({ profile, cohorts }) {
   const f = useFootball();
+  const { t, td, locale } = useI18n();
   const similar = useMemo(
     () => similarPlayers(profile, cohorts),
     [profile, cohorts],
   );
+  const roleLabel = profile.role?.label
+    ? localizePositionBucket(profile.role.label, t)
+    : td("player.posPitch.unknown");
   return similar.length ? (
     <>
       <div className={scout.sectionHead}>
         <div>
-          <h2 className={scout.similarTitle}>Profils similaires</h2>
+          <h2 className={scout.similarTitle}>{td("player.tab.similar")}</h2>
           <p className={scout.similarIntro}>
-            {profile.role?.label} · {cohorts.minMinutes} minutes minimum ·
-            proximité des centiles sur les indicateurs communs
+            {td("player.sim.sub", { role: roleLabel, min: cohorts.minMinutes })}
           </p>
         </div>
       </div>
@@ -53,30 +58,36 @@ export default function PlayerSimilarity({ profile, cohorts }) {
                 </Link>
                 <span
                   className={scout.similarScore}
-                  title="100 moins l’écart moyen des centiles, sur les indicateurs communs. Ce n’est pas une probabilité."
+                  title={td("player.sim.scoreTitle")}
                 >
-                  <b>{number(item.similarity, 1)}</b>
-                  <small>proximité / 100</small>
+                  <b>{formatLocalizedNumber(item.similarity, 1, locale)}</b>
+                  <small>{td("player.sim.proximity")}</small>
                 </span>
               </div>
               <PercentileBar value={score} />
               <div className={scout.similarMeta}>
                 <span>
-                  <b>{number(item.profile.minutes)}</b> min
+                  <b>{formatLocalizedNumber(item.profile.minutes, 0, locale)}</b>{" "}
+                  {td("player.games.colMin").toLowerCase()}
                 </span>
                 <span>
-                  <b>{item.parts.length}</b> indicateurs communs
+                  <b>{item.parts.length}</b> {td("player.sim.sharedMetrics")}
                 </span>
               </div>
               <div className={scout.tags}>
                 {item.parts.slice(0, 3).map((part) => (
-                  <span key={part.key}>{SCOUT_METRICS[part.key].label}</span>
+                  <span key={part.key}>
+                    {localizeMetricLabel(part.key, t, SCOUT_METRICS[part.key].label)}
+                  </span>
                 ))}
               </div>
               {gap && (
                 <p className={scout.gap}>
-                  Écart principal : {SCOUT_METRICS[gap.key].label} (
-                  {number(gap.target, 2)} contre {number(gap.other, 2)})
+                  {td("player.sim.mainGap", {
+                    label: localizeMetricLabel(gap.key, t, SCOUT_METRICS[gap.key].label),
+                    target: formatLocalizedNumber(gap.target, 2, locale),
+                    other: formatLocalizedNumber(gap.other, 2, locale),
+                  })}
                 </p>
               )}
               <div className="research-toolbar">
@@ -96,9 +107,6 @@ export default function PlayerSimilarity({ profile, cohorts }) {
       </div>
     </>
   ) : (
-    <Empty>
-      Pas assez de pairs ou de mesures comparables. Élargissez les compétitions
-      ou réduisez le minimum de minutes.
-    </Empty>
+    <Empty>{td("player.sim.empty")}</Empty>
   );
 }

@@ -2,14 +2,17 @@
 import React, { useId } from "react";
 import Link from "next/link";
 import { useFootball } from "../hooks/FootballContext.jsx";
-import { number } from "../services/format.js";
 import { partnerRows, usePassPartners } from "../services/pass-partners.js";
 import { Media } from "./UI.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { pluralKey } from "../i18n/engine.js";
+import { formatLocalizedNumber } from "../i18n/details-client.js";
 import s from "./PlayerScout.module.css";
 
 /** The team-mates a player exchanged the most passes with over the season. */
 export default function PlayerPassPartners({ id }) {
   const f = useFootball();
+  const { td, locale } = useI18n();
   const heading = useId();
   const rows = partnerRows(usePassPartners(f.season, id));
   if (!rows.length) return null;
@@ -17,8 +20,8 @@ export default function PlayerPassPartners({ id }) {
     <section className={s.card} aria-labelledby={heading}>
       <div className={s.cardHead}>
         <div>
-          <h3 id={heading}>Partenaires de passe</h3>
-          <p>Passes échangées dans les réseaux de passes, relevés jusqu’au premier changement de chaque match</p>
+          <h3 id={heading}>{td("player.partners.title")}</h3>
+          <p>{td("player.partners.sub")}</p>
         </div>
       </div>
       <ol className={s.partners}>
@@ -29,11 +32,14 @@ export default function PlayerPassPartners({ id }) {
               <span className={s.partnerText}>
                 <strong>{partner.name}</strong>
                 <small>
-                  {number(partner.given)} données · {number(partner.received)} reçues · {number(partner.matches)}{" "}
-                  {partner.matches === 1 ? "match" : "matchs"}
+                  {td(pluralKey("player.partners.detail", partner.matches), {
+                    given: formatLocalizedNumber(partner.given, 0, locale),
+                    received: formatLocalizedNumber(partner.received, 0, locale),
+                    matches: formatLocalizedNumber(partner.matches, 0, locale),
+                  })}
                 </small>
               </span>
-              <b>{number(partner.passes)}</b>
+              <b>{formatLocalizedNumber(partner.passes, 0, locale)}</b>
             </Link>
           </li>
         ))}

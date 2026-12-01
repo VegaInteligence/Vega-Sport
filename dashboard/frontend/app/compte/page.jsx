@@ -3,8 +3,12 @@
 import { notFound } from "next/navigation";
 import AccountPage from "../../src/views/AccountPage.jsx";
 import { accountFeatures } from "../../src/services/account-switch.js";
+import { localizedPageMetadata } from "../../src/i18n/server.js";
 
-export const metadata = { title: "Mon compte", robots: { index: false } };
+export async function generateMetadata() {
+  const meta = await localizedPageMetadata("account.title", "/compte", "Mon compte");
+  return { ...meta, robots: { index: false } };
+}
 
 export default function Page() {
   if (!accountFeatures().auth) notFound();

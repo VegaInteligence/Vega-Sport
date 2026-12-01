@@ -2,17 +2,21 @@
 import React from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { number } from "../services/format.js";
 import { overviewRadarValues } from "../services/player-overview-radar.js";
 import { playerCompetitionHref } from "../services/player-competition-navigation.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeMetricLabel } from "../i18n/domain.js";
+import { formatLocalizedNumber, localizePeerGroup } from "../i18n/details-client.js";
 import styles from "./PlayerOverviewRadar.module.css";
 
 const center = [210, 166];
 const plotRadius = 105;
 const labelRadius = 145;
 const known = Number.isFinite;
-const percentage = (value) => (known(value) ? `${value} %` : "—");
-const rate = (value) => (known(value) ? number(value, 2) : "—");
+const percentage = (value, locale) =>
+  known(value) ? formatLocalizedNumber(value, 0, locale, { unit: "%" }) : "—";
+const rate = (value, locale) =>
+  known(value) ? formatLocalizedNumber(value, 2, locale) : "—";
 
 function point(index, distance) {
   const angle = -Math.PI / 2 + (index * Math.PI) / 3;
@@ -22,7 +26,7 @@ function point(index, distance) {
   ];
 }
 
-function RadarSeries({ axes, field, className, name }) {
+function RadarSeries({ axes, field, className, name, td, locale }) {
   const points = axes.map((axis, index) => {
     if (!known(axis[field]) || !known(axis.maximum)) return null;
     const range = axis.maximum - axis.minimum;
@@ -49,7 +53,11 @@ function RadarSeries({ axes, field, className, name }) {
             )}
             <circle cx={x} cy={y} r={field === "mean" ? 2.8 : 3.5}>
               <title>
-                {name} · {axis.label} · {rate(axis[field])} par 90 min
+                {td("player.radar.pointTitle", {
+                  name,
+                  label: axis.label,
+                  rate: rate(axis[field], locale),
+                })}
               </title>
             </circle>
           </g>
@@ -59,17 +67,17 @@ function RadarSeries({ axes, field, className, name }) {
   );
 }
 
-function PercentileBars({ axes }) {
+function PercentileBars({ axes, td, locale }) {
   return (
     <section
       className={styles.percentiles}
-      aria-label="Percentiles par indicateur"
+      aria-label={td("player.radar.pctAria")}
     >
       <div className={styles.barHeading}>
-        <h4>Percentiles</h4>
+        <h4>{td("player.radar.percentiles")}</h4>
         <p>
-          <span className={styles.meanTick} aria-hidden="true" /> Rang de la
-          moyenne du poste
+          <span className={styles.meanTick} aria-hidden="true" />{" "}
+          {td("player.radar.meanTick")}
         </p>
       </div>
       <ul className={styles.bars}>
@@ -79,16 +87,25 @@ function PercentileBars({ axes }) {
               <div className={styles.barLabel}>
                 <span>{label}</span>
                 <small
-                  title={`Moyenne sur ${peers} joueurs entièrement renseignés`}
+                  title={td("player.radar.meanTitle", {
+                    peers: formatLocalizedNumber(peers, 0, locale),
+                  })}
                 >
-                  {rate(value)} · moy. {rate(mean)}
+                  {td("player.radar.valMean", {
+                    value: rate(value, locale),
+                    mean: rate(mean, locale),
+                  })}
                 </small>
-                <strong>{percentage(percentile)}</strong>
+                <strong>{percentage(percentile, locale)}</strong>
               </div>
               <div
                 className={styles.track}
                 role="img"
-                aria-label={`${label}. Percentile du joueur ${percentage(percentile)}. Rang de la moyenne ${percentage(meanPercentile)}.`}
+                aria-label={td("player.radar.barAria", {
+                  label,
+                  pct: percentage(percentile, locale),
+                  meanPct: percentage(meanPercentile, locale),
+                })}
               >
                 {known(percentile) && (
                   <span
@@ -100,7 +117,10 @@ function PercentileBars({ axes }) {
                   <span
                     className={styles.meanMarker}
                     style={{ left: `${meanPercentile}%` }}
-                    title={`Moyenne du poste · ${rate(mean)} par 90 min · percentile ${meanPercentile}`}
+                    title={td("player.radar.meanMarkerTitle", {
+                      mean: rate(mean, locale),
+                      pct: meanPercentile,
+                    })}
                   />
                 )}
               </div>
@@ -113,12 +133,14 @@ function PercentileBars({ axes }) {
 }
 
 export default function PlayerOverviewRadar({ profile, cohorts, comparison }) {
+  const { t, td, locale } = useI18n();
   const params = useSearchParams();
   const awaitingPeers = comparison && !comparison.value;
-  const axes = overviewRadarValues(profile, cohorts).map((axis) =>
-    awaitingPeers
+  const axes = overviewRadarValues(profile, cohorts).map((axis) => {
+    const localized = { ...axis, label: localizeMetricLabel(axis.key, t, axis.label) };
+    return awaitingPeers
       ? {
-          ...axis,
+          ...localized,
           mean: null,
           percentile: null,
           meanPercentile: null,
@@ -126,8 +148,8 @@ export default function PlayerOverviewRadar({ profile, cohorts, comparison }) {
           maximum: null,
           peers: 0,
         }
-      : axis,
-  );
+      : localized;
+  });
   const competitions = [
     ...new Map(
       profile.rows
@@ -145,12 +167,14 @@ export default function PlayerOverviewRadar({ profile, cohorts, comparison }) {
   const smallSamples = axes.filter(
     ({ mean, peers }) => known(mean) && peers < cohorts.minPeers,
   );
+  const peersLabel = localizePeerGroup(profile.role, td);
+  const playerWord = td("player.chart.player");
+  const posMeanWord = td("player.radar.posMean");
   return (
-    <section className={styles.radar} aria-label="Profil statistique">
-      <h3>Profil statistique</h3>
+    <section className={styles.radar} aria-label={td("player.overview.statProfile")}>
+      <h3>{td("player.overview.statProfile")}</h3>
       <p className={styles.intro}>
-        Par 90 minutes, comparé aux{" "}
-        {profile.role?.peers || "joueurs du même poste"}.
+        {td("player.radar.intro", { peers: peersLabel })}
         {competitions.length > 0 && (hasComparison || comparison) && (
           <strong className={styles.scope}>
             {competitions.map(([id, name], index) => (
@@ -170,24 +194,27 @@ export default function PlayerOverviewRadar({ profile, cohorts, comparison }) {
       </p>
       <div className={styles.legend}>
         <span>
-          <i className={styles.playerLine} aria-hidden="true" /> Joueur
+          <i className={styles.playerLine} aria-hidden="true" /> {playerWord}
         </span>
         <span>
-          <i className={styles.meanLine} aria-hidden="true" /> Moyenne du poste
+          <i className={styles.meanLine} aria-hidden="true" /> {posMeanWord}
         </span>
       </div>
       <svg
         className={styles.chart}
         viewBox="0 0 420 332"
         role="img"
-        aria-label="Radar du joueur et de la moyenne des joueurs du même poste"
+        aria-label={td("player.radar.svgAria")}
         aria-busy={Boolean(comparison?.loading)}
       >
         <desc>
           {axes
-            .map(
-              ({ label, value, mean }) =>
-                `${label} · Joueur ${rate(value)} · Moyenne ${rate(mean)}`,
+            .map(({ label, value, mean }) =>
+              td("player.radar.descItem", {
+                label,
+                value: rate(value, locale),
+                mean: rate(mean, locale),
+              }),
             )
             .join(". ")}
         </desc>
@@ -217,13 +244,17 @@ export default function PlayerOverviewRadar({ profile, cohorts, comparison }) {
           axes={axes}
           field="value"
           className={styles.playerSeries}
-          name="Joueur"
+          name={playerWord}
+          td={td}
+          locale={locale}
         />
         <RadarSeries
           axes={axes}
           field="mean"
           className={styles.meanSeries}
-          name="Moyenne du poste"
+          name={posMeanWord}
+          td={td}
+          locale={locale}
         />
         {axes.map(({ key, label }, index) => {
           const [x, y] = point(index, labelRadius);
@@ -246,37 +277,38 @@ export default function PlayerOverviewRadar({ profile, cohorts, comparison }) {
           );
         })}
       </svg>
-      <p className={styles.note}>Chaque axe a sa propre échelle.</p>
-      <PercentileBars axes={axes} />
+      <p className={styles.note}>{td("player.radar.ownScale")}</p>
+      <PercentileBars axes={axes} td={td} locale={locale} />
       {smallSamples.map(({ key, label, peers }) => (
         <p key={key} className={styles.note}>
-          {label} · moyenne sur {peers} joueurs renseignés. Percentile
-          indisponible.
+          {td("player.radar.smallSample", {
+            label,
+            peers: formatLocalizedNumber(peers, 0, locale),
+          })}
         </p>
       ))}
       {comparison?.loading ? (
         <p className={styles.note} role="status">
-          Calcul de la comparaison…
+          {td("player.radar.loading")}
         </p>
       ) : comparison?.error ? (
         <p className={styles.note} role="alert">
-          La comparaison n’a pas pu être chargée.{" "}
+          {td("player.radar.error")}{" "}
           <button
             type="button"
             className="inline-link"
             onClick={comparison.retry}
           >
-            Réessayer
+            {t("errors.retry")}
           </button>
         </p>
       ) : !hasComparison ? (
         <p className={styles.note}>
-          Données insuffisantes pour comparer le joueur à son poste dans ce
-          périmètre.
+          {td("player.radar.insufficient")}
         </p>
       ) : partial ? (
         <p className={styles.note}>
-          Un tiret indique une mesure ou un rang indisponible.
+          {td("player.radar.dashNote")}
         </p>
       ) : null}
     </section>

@@ -8,6 +8,8 @@ import { useFootball } from "../hooks/FootballContext.jsx";
 import { compactScope, directoryScopeIds } from "../services/compact-reads.js";
 import { usePlayerForm } from "../services/player-form.js";
 import { Empty, Grade, Media, Skeleton } from "./UI.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizePositionBucket } from "../i18n/domain.js";
 import r from "./PlayerReplacements.module.css";
 import s from "./PlayerFormTrends.module.css";
 
@@ -40,12 +42,13 @@ function Curve({ values, low, high, falling }) {
   );
 }
 
-const gap = (value, unit = "") =>
-  `${value > 0 ? "+" : value < 0 ? "−" : "±"}${Math.abs(value).toLocaleString("fr-FR", { maximumFractionDigits: 1 })}${unit}`;
+const gap = (value, unit = "", locale = "fr-FR") =>
+  `${value > 0 ? "+" : value < 0 ? "−" : "±"}${Math.abs(value).toLocaleString(locale, { maximumFractionDigits: 1 }).replace(/[\u00a0\u2009\u202f]/g, " ")}${unit}`;
 
 /** The list of one trend; Performances' « Forme » filter chooses it (PlayerDirectory). */
 export default function PlayerFormTrends({ trend = "up" }) {
   const f = useFootball();
+  const { t, td, locale } = useI18n();
   const leagues = compactScope(
     directoryScopeIds(f.manifest, f.season, f.focus, f.filters),
   );
@@ -57,31 +60,33 @@ export default function PlayerFormTrends({ trend = "up" }) {
     <div className={r.root}>
       {read.error ? (
         <div role="alert" className="notice notice-warning">
-          {String(read.error)} <button onClick={read.retry}>Réessayer</button>
+          {String(read.error)} <button onClick={read.retry}>{t("errors.retry")}</button>
         </div>
       ) : !data ? (
         <Skeleton
           data-page-loading=""
           kind="table"
           lines={8}
-          label="Chargement des tendances…"
+          label={td("player.form.loading")}
         />
       ) : !rows.length ? (
-        <Empty>Aucun joueur dans ces compétitions.</Empty>
+        <Empty>{td("player.form.empty")}</Empty>
       ) : (
         <div className={`${r.listCard} ${s.scroll}`}>
           <table className={`data-table ${s.table}`}>
             <thead>
               <tr>
-                <th>Joueur</th>
+                <th>{td("player.chart.player")}</th>
                 <th>
                   {minutes
-                    ? "Minutes · 10 derniers matchs"
-                    : "Note · 10 derniers matchs"}
+                    ? td("player.form.colMin10")
+                    : td("player.form.colGrade10")}
                 </th>
-                <th className={s.num}>{minutes ? "Avant" : "5 précédents"}</th>
-                <th className={s.num}>5 derniers</th>
-                <th className={s.num}>Écart</th>
+                <th className={s.num}>
+                  {minutes ? td("player.form.colBefore") : td("player.form.colPrev5")}
+                </th>
+                <th className={s.num}>{td("player.form.colLast5")}</th>
+                <th className={s.num}>{td("player.form.colDelta")}</th>
               </tr>
             </thead>
             <tbody>
@@ -102,7 +107,10 @@ export default function PlayerFormTrends({ trend = "up" }) {
                         <span>
                           <strong>{row.name}</strong>
                           <small>
-                            {[row.position, row.team?.name]
+                            {[
+                              row.position ? localizePositionBucket(row.position, t) : null,
+                              row.team?.name,
+                            ]
                               .filter(Boolean)
                               .join(" · ")}
                           </small>
@@ -137,7 +145,7 @@ export default function PlayerFormTrends({ trend = "up" }) {
                       <span
                         className={`${r.delta} ${delta > 0 ? r.good : r.bad}`}
                       >
-                        {gap(delta, minutes ? "′" : "")}
+                        {gap(delta, minutes ? "′" : "", locale)}
                       </span>
                     </td>
                   </tr>

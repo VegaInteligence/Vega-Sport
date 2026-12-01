@@ -1,5 +1,6 @@
 import React from "react";
-import { number } from "../services/format.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { formatLocalizedNumber } from "../i18n/details-client.js";
 
 export default function PlayerObservedValue({
   value,
@@ -7,13 +8,14 @@ export default function PlayerObservedValue({
   total,
   decimals = 0,
 }) {
+  const { td, locale } = useI18n();
   return (
     <>
-      {number(value, decimals)}
+      {formatLocalizedNumber(value, decimals, locale)}
       {count > 0 && count < total && (
         <span
           className="player-history-partial"
-          title={`${count} matchs renseignés sur ${total}`}
+          title={td("player.observed.partialTitle", { count, total })}
         >
           *
         </span>

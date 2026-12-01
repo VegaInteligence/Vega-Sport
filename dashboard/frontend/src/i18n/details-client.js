@@ -2,6 +2,8 @@
 // Fetches /i18n/details/<lang>.json on language switch (0 bytes in client JS chunks for non-FR locales).
 import { DEFAULT_LANGUAGE, normalizeLanguage } from "./config.js";
 import { formatOrdinal, pluralKey } from "./engine.js";
+import { localizeCountry } from "./countries.js";
+import { localizeMetricLabel, localizePositionBucket } from "./domain.js";
 import detailsFr from "./details-fr.js";
 
 const cache = new Map([["fr", detailsFr]]);
@@ -1089,4 +1091,692 @@ export function localizeRunStage(stage, td, lang = DEFAULT_LANGUAGE) {
   if (stage === "4e") return formatOrdinal(4, lang);
   if (RUN_STAGE_TD_KEYS[stage] && td) return td(RUN_STAGE_TD_KEYS[stage]);
   return stage;
+}
+
+/* --------------------------------------------------- Player Detail helpers */
+
+export function formatLocalizedNumber(value, decimals = 0, locale = "fr-FR", { signed = false, unit = "" } = {}) {
+  if (value == null || Number.isNaN(Number(value))) return "—";
+  const num = Number(value);
+  const text = normalizeSpaces(
+    num.toLocaleString(locale, {
+      minimumFractionDigits: decimals,
+      maximumFractionDigits: decimals,
+    }),
+  );
+  const sign = signed && num > 0 ? "+" : "";
+  if (!unit) return `${sign}${text}`;
+  const cleanUnit = unit.trim();
+  const sep = cleanUnit === "%" && !locale.startsWith("fr") ? "" : " ";
+  return `${sign}${text}${sep}${cleanUnit}`;
+}
+
+export function formatShortIsoDate(iso, locale = "fr-FR") {
+  if (!iso) return "—";
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso));
+  if (!m) return String(iso);
+  return formatLocalizedDate(
+    new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])),
+    locale,
+    { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" },
+  );
+}
+
+export function formatDayMonthIso(iso, locale = "fr-FR") {
+  if (!iso) return "";
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso));
+  if (!m) return String(iso);
+  return formatLocalizedDate(
+    new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])),
+    locale,
+    { day: "2-digit", month: "2-digit", timeZone: "UTC" },
+  );
+}
+
+export function formatMonthShort(monthIndex, locale = "fr-FR") {
+  return formatLocalizedDate(new Date(Date.UTC(2025, monthIndex, 1)), locale, {
+    month: "short",
+    timeZone: "UTC",
+  });
+}
+
+const PEER_GROUP_KEYS = Object.freeze({
+  G: "player.peers.G",
+  D: "player.peers.D",
+  M: "player.peers.M",
+  O: "player.peers.O",
+  F: "player.peers.F",
+  gardiens: "player.peers.G",
+  défenseurs: "player.peers.D",
+  milieux: "player.peers.M",
+  "milieux offensifs et attaquants": "player.peers.O",
+  "joueurs de champ": "player.peers.F",
+  "joueurs du même poste": "player.peers.default",
+  "joueurs du poste": "player.peers.default",
+});
+
+export function localizePeerGroup(roleOrPeers, td) {
+  if (!td) return typeof roleOrPeers === "string" ? roleOrPeers : roleOrPeers?.peers || "joueurs du même poste";
+  const raw = typeof roleOrPeers === "string" ? roleOrPeers : roleOrPeers?.group || roleOrPeers?.peers;
+  const key = PEER_GROUP_KEYS[raw] || PEER_GROUP_KEYS[String(raw || "").trim().toLowerCase()];
+  return key ? td(key) : td("player.peers.default");
+}
+
+const POS_CODE_KEYS = Object.freeze({
+  G: "player.posCode.G",
+  GAR: "player.posCode.G",
+  Gardien: "player.posCode.G",
+  D: "player.posCode.D",
+  DÉF: "player.posCode.D",
+  Défenseur: "player.posCode.D",
+  M: "player.posCode.M",
+  MIL: "player.posCode.M",
+  Milieu: "player.posCode.M",
+  AM: "player.posCode.AM",
+  MO: "player.posCode.AM",
+  "Milieu offensif": "player.posCode.AM",
+  A: "player.posCode.A",
+  ATT: "player.posCode.A",
+  Attaquant: "player.posCode.A",
+});
+
+export function localizePositionCode(codeOrLabel, td) {
+  if (!codeOrLabel || !td) return codeOrLabel || "";
+  const key = POS_CODE_KEYS[codeOrLabel];
+  return key ? td(key) : codeOrLabel;
+}
+
+const ROLE_PROFILE_KEYS = Object.freeze({
+  recovery: "player.role.recovery",
+  Récupération: "player.role.recovery",
+  defending: "player.role.defending",
+  "Défense de surface": "player.role.defending",
+  build: "player.role.build",
+  Construction: "player.role.build",
+  creation: "player.role.creation",
+  Création: "player.role.creation",
+  dribbling: "player.role.dribbling",
+  Percussion: "player.role.dribbling",
+  finishing: "player.role.finishing",
+  "Présence offensive": "player.role.finishing",
+  shotstopper: "player.role.shotstopper",
+  Arrêts: "player.role.shotstopper",
+});
+
+export function localizeRoleProfile(idOrLabel, td, fallback) {
+  if (!td) return fallback || idOrLabel || "";
+  const key = ROLE_PROFILE_KEYS[idOrLabel];
+  return key ? td(key) : fallback || idOrLabel || "";
+}
+
+const PLAYER_FAMILY_KEYS = Object.freeze({
+  keeper: "player.family.keeper",
+  Gardien: "player.family.keeper",
+  finishing: "player.family.finishing",
+  Finition: "player.family.finishing",
+  creation: "player.family.creation",
+  Création: "player.family.creation",
+  progression: "player.family.progression",
+  Progression: "player.family.progression",
+  passing: "player.family.passing",
+  Passe: "player.family.passing",
+  "Jeu de passes": "player.family.passingFull",
+  defending: "player.family.defending",
+  Défense: "player.family.defending",
+  defence: "player.family.defence",
+  "Défense & duels": "player.family.defence",
+  "Défense et duels": "player.family.defence",
+  security: "player.family.security",
+  "Sécurité de balle": "player.family.security",
+});
+
+export function localizePlayerFamily(idOrTitle, td, fallback) {
+  if (!td) return fallback || idOrTitle || "";
+  const key = PLAYER_FAMILY_KEYS[idOrTitle];
+  return key ? td(key) : fallback || idOrTitle || "";
+}
+
+const METRIC_SHORT_TD_KEYS = Object.freeze({
+  xg: "player.metricShort.xg",
+  xa: "player.metricShort.xa",
+  bigChancesCreated: "player.metricShort.bigChancesCreated",
+  passesFinalThird: "player.metricShort.passesFinalThird",
+  duelRate: "player.metricShort.duelRate",
+  touchesBox: "player.metricShort.touchesBox",
+});
+
+export function localizePlayerMetricShort(key, t, td, fallback) {
+  if (METRIC_SHORT_TD_KEYS[key] && td) return td(METRIC_SHORT_TD_KEYS[key]);
+  return t ? localizeMetricLabel(key, t, fallback) : fallback || key;
+}
+
+export function localizePlayerStyleTag(key, td, fallback) {
+  if (!key || !td) return fallback || "";
+  const msgKey = `player.styleTag.${key}`;
+  const value = td(msgKey);
+  return value && value !== msgKey ? value : fallback || "";
+}
+
+const FOOT_TD_KEYS = Object.freeze({
+  left: "player.bio.footLeft",
+  gauche: "player.bio.footLeft",
+  right: "player.bio.footRight",
+  droit: "player.bio.footRight",
+  both: "player.bio.footBoth",
+  "les deux": "player.bio.footBoth",
+});
+
+const BIO_LABEL_KEYS = Object.freeze({
+  Âge: "player.bio.age",
+  Taille: "player.bio.height",
+  "Pied fort": "player.bio.foot",
+  Nationalité: "player.bio.nationality",
+  "Fin de contrat": "player.bio.contract",
+  Poste: "player.bio.position",
+  Agent: "player.bio.agent",
+  Sélection: "player.bio.selection",
+  "Temps de jeu": "player.bio.playingTime",
+});
+
+function parseFrenchDmy(raw) {
+  const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(String(raw || "").trim());
+  return m ? `${m[3]}-${m[2]}-${m[1]}` : null;
+}
+
+export function localizeBioFact(item, td, t, lang = DEFAULT_LANGUAGE, locale = "fr-FR") {
+  if (!item || !td) return item;
+  const termLabel = item.termLabel || item.label;
+  const displayLabel = BIO_LABEL_KEYS[termLabel] ? td(BIO_LABEL_KEYS[termLabel]) : item.label;
+  let displayValue = item.value;
+  let displayNote = item.note;
+
+  if (termLabel === "Âge") {
+    const m = /^(\d+)\s+ans$/i.exec(String(item.value || "").trim());
+    if (m) displayValue = td("player.bio.ageYears", { age: m[1] });
+    const iso = parseFrenchDmy(item.note);
+    if (iso) displayNote = formatShortIsoDate(iso, locale);
+  } else if (termLabel === "Taille") {
+    const m = /^(\d+)[,.](\d+)\s*m$/i.exec(String(item.value || "").trim());
+    if (m) {
+      const meters = Number(`${m[1]}.${m[2]}`);
+      displayValue = `${formatLocalizedNumber(meters, 2, locale)} ${lang === "ru" ? "м" : "m"}`;
+    }
+  } else if (termLabel === "Pied fort") {
+    const footKey = FOOT_TD_KEYS[String(item.value || "").trim().toLowerCase()];
+    if (footKey) displayValue = td(footKey);
+  } else if (termLabel === "Nationalité") {
+    displayValue = localizeCountry(item.value, lang);
+  } else if (termLabel === "Poste" && t) {
+    displayValue = localizePositionBucket(item.value, t);
+  } else if (termLabel === "Fin de contrat") {
+    const isoVal = parseFrenchDmy(item.value);
+    if (isoVal) {
+      displayValue = formatShortIsoDate(isoVal, locale);
+    } else {
+      const seasonM = /^Saison\s+(.+)\s+(\d{4})$/.exec(String(item.value || "").trim());
+      if (seasonM) {
+        displayValue = td("player.bio.contractSeason", {
+          competition: seasonM[1],
+          season: seasonM[2],
+        });
+      }
+    }
+    if (typeof displayNote === "string") {
+      const obsM = /^(.+?)\s*·\s*Relevé du\s+(\d{2}\/\d{2}\/\d{4})$/.exec(displayNote);
+      if (obsM) {
+        const obsIso = parseFrenchDmy(obsM[2]);
+        displayNote = td("player.bio.contractObserved", {
+          club: obsM[1],
+          date: obsIso ? formatShortIsoDate(obsIso, locale) : obsM[2],
+        });
+      }
+    }
+  }
+
+  return { ...item, termLabel, displayLabel, displayValue, displayNote };
+}
+
+export function localizeContractSummary(contract, td, locale = "fr-FR") {
+  if (!contract?.summary || !td) return contract?.summary || "—";
+  const parts = String(contract.summary).split(" · ");
+  const out = parts.map((part) => {
+    const iso = parseFrenchDmy(part);
+    if (iso) return formatShortIsoDate(iso, locale);
+    const seasonM = /^Saison\s+(.+)\s+(\d{4})$/.exec(part.trim());
+    if (seasonM) {
+      return td("player.bio.contractSeason", {
+        competition: seasonM[1],
+        season: seasonM[2],
+      });
+    }
+    const obsM = /^Relevé du\s+(\d{2}\/\d{2}\/\d{4})$/.exec(part.trim());
+    if (obsM) {
+      const obsIso = parseFrenchDmy(obsM[1]);
+      return td("player.bio.contractObserved", {
+        club: "",
+        date: obsIso ? formatShortIsoDate(obsIso, locale) : obsM[1],
+      }).replace(/^\s*·\s*/, "");
+    }
+    return part;
+  });
+  return out.join(" · ");
+}
+
+const HONOUR_GROUP_KEYS = Object.freeze({
+  "distinctions individuelles": "player.honours.group.individual",
+  "en sélection": "player.honours.group.international",
+  sélection: "player.honours.group.international",
+  "en club": "player.honours.group.club",
+  club: "player.honours.group.club",
+  "coupes d’europe": "player.honours.group.europe",
+  "coupes d'europe": "player.honours.group.europe",
+});
+
+export function localizeHonourGroup(group, td) {
+  if (!group || !td) return group || "";
+  const key = HONOUR_GROUP_KEYS[String(group).trim().toLowerCase()];
+  return key ? td(key) : group;
+}
+
+const PARTICIPATION_STATUS_KEYS = Object.freeze({
+  played: "player.status.played",
+  bench: "player.status.bench",
+  absent: "player.status.absent",
+  present_zero: "player.status.present_zero",
+  substitute_unknown: "player.status.substitute_unknown",
+  minutes_unknown: "player.status.minutes_unknown",
+  participation_unknown: "player.status.participation_unknown",
+  upcoming: "player.status.upcoming",
+});
+
+export function localizeParticipationStatus(status, td, fallback) {
+  if (!status || !td) return fallback || status || "";
+  const key = PARTICIPATION_STATUS_KEYS[status];
+  return key ? td(key) : fallback || status;
+}
+
+const SHOT_OUTCOME_KEYS = Object.freeze({
+  But: "player.chart.shotGoal",
+  "Cadré sans but": "player.shots.outcomeTarget",
+  "Non cadré": "player.shots.outcomeMiss",
+  Bloqué: "player.shots.outcomeBlocked",
+  Poteau: "player.shots.outcomePost",
+  "Contre son camp": "player.shots.filterOwn",
+  "Résultat inconnu": "player.shots.filterUnknown",
+});
+
+export function localizeShotOutcome(outcome, td) {
+  if (!outcome || !td) return outcome || "";
+  const key = SHOT_OUTCOME_KEYS[outcome];
+  return key ? td(key) : outcome;
+}
+
+export function formatMarketAmount(euros, locale = "fr-FR", td) {
+  if (typeof euros !== "number" || !Number.isFinite(euros) || euros < 0) return "—";
+  if (euros < 1e3) {
+    return `${formatLocalizedNumber(euros, 0, locale)} €`;
+  }
+  return formatEuros(euros, locale, td);
+}
+
+export function localizeMarketValuation(history, record, locale = "fr-FR", td) {
+  const latest = history?.at(-1);
+  if (latest && Number.isFinite(latest.valueEur)) {
+    return {
+      amount: formatMarketAmount(latest.valueEur, locale, td),
+      updated: latest.date ? formatShortIsoDate(latest.date, locale) : null,
+    };
+  }
+  const rawVal = record?.market_value_eur ?? record?.market_value;
+  if (typeof rawVal === "number" && Number.isFinite(rawVal) && rawVal >= 0) {
+    const updatedIso = typeof record?.market_value_updated_at === "string"
+      ? record.market_value_updated_at.slice(0, 10)
+      : null;
+    return {
+      amount: formatMarketAmount(rawVal, locale, td),
+      updated: updatedIso && /^\d{4}-\d{2}-\d{2}$/.test(updatedIso) ? formatShortIsoDate(updatedIso, locale) : null,
+    };
+  }
+  return null;
+}
+
+const TRANSFER_KIND_KEYS = Object.freeze({
+  transfer: "player.transfer.transfer",
+  free: "player.transfer.free",
+  loan: "player.transfer.loan",
+  loan_return: "player.transfer.loan_return",
+  internal: "player.transfer.internal",
+  estimate: "player.transfer.estimate",
+});
+
+const TRANSFER_NOTE_KEYS = Object.freeze({
+  free: "player.transfer.freeShort",
+  loan: "player.transfer.loan",
+  loan_return: "player.transfer.loan_return",
+  internal: "player.transfer.internal",
+});
+
+export function localizeTransferTip(move, td, locale = "fr-FR") {
+  const kindLabel = TRANSFER_KIND_KEYS[move.kind]
+    ? td(TRANSFER_KIND_KEYS[move.kind])
+    : td("player.transfer.arrival");
+  return {
+    title: move.from ? `${move.from.name} → ${move.club.name}` : move.club.name,
+    rows: [
+      [kindLabel, formatShortIsoDate(move.date, locale)],
+      ...(move.feeEur ? [[td("player.transfer.fee"), formatMarketAmount(move.feeEur, locale, td)]] : []),
+    ],
+  };
+}
+
+export function localizeTransferNote(move, td, locale = "fr-FR") {
+  const detail = move.feeEur
+    ? formatMarketAmount(move.feeEur, locale, td)
+    : TRANSFER_NOTE_KEYS[move.kind]
+      ? td(TRANSFER_NOTE_KEYS[move.kind])
+      : null;
+  const datePart = move.date
+    ? formatLocalizedDate(new Date(`${String(move.date).slice(0, 10)}T00:00:00Z`), locale, {
+        month: "short",
+        year: "numeric",
+        timeZone: "UTC",
+      })
+    : null;
+  return [datePart, detail].filter(Boolean).join(" · ");
+}
+
+export function localizeVegaParts(power, td, locale = "fr-FR") {
+  const own = power?.ownContribution;
+  const club = power?.clubLevel;
+  if (!Number.isFinite(own) || !Number.isFinite(club) || !td) return null;
+  return td("player.vega.parts", {
+    own: formatLocalizedNumber(own, 1, locale),
+    club: formatLocalizedNumber(club, 1, locale),
+  });
+}
+
+export function localizeBreakoutSignal(breakout, td, locale = "fr-FR") {
+  if (!Number.isFinite(breakout?.percentile) || !Number.isFinite(breakout?.minutes) || !td) {
+    return null;
+  }
+  const ahead = Math.min(99, Math.round(breakout.percentile));
+  return td("player.vega.breakout", {
+    minutes: formatLocalizedNumber(breakout.minutes, 0, locale),
+    ahead,
+  });
+}
+
+const THIRD_CELLS_SHARE = [5, 6, 5];
+const shareList = (values) => {
+  const sum = values.reduce((acc, v) => acc + v, 0);
+  return sum ? values.map((v) => (100 * v) / sum) : values.map(() => null);
+};
+const dominantShare = (values) => {
+  const ranked = values.map((share, index) => ({ share, index })).sort((a, b) => b.share - a.share);
+  return ranked[0].share >= 45 && ranked[0].share - ranked[1].share >= 10 ? ranked[0].index : null;
+};
+
+export function localizeStyleReadings(styleValue, td, locale = "fr-FR") {
+  if (!styleValue || !td) return { lines: [], passes: null };
+  const lines = [];
+  const zones = styleValue.zones;
+  if (zones?.actions && zones.matches >= 5) {
+    const thirds = shareList(zones.thirds);
+    const sides = shareList(zones.sides);
+    const third = dominantShare(shareList(thirds.map((sh, i) => sh / THIRD_CELLS_SHARE[i])));
+    const side = dominantShare(sides);
+    const where = [
+      third == null ? null : td(`player.style.third${third}`),
+      side == null ? null : td(`player.style.side${side}`),
+    ].filter(Boolean);
+    lines.push({
+      key: "zones",
+      title: where.length ? td("player.style.mostlyWhere", { where: where.join(", ") }) : td("player.style.spreadPresence"),
+      text: td("player.style.zoneText", {
+        finalThird: formatLocalizedNumber(thirds[2], 0, locale),
+        right: formatLocalizedNumber(sides[0], 0, locale),
+        left: formatLocalizedNumber(sides[2], 0, locale),
+      }),
+    });
+  }
+  const shots = styleValue.shots;
+  if (shots && shots.shots >= 10) {
+    const feet = shots.rightFoot + shots.leftFoot;
+    const right = feet ? (100 * shots.rightFoot) / feet : null;
+    const header = (100 * shots.header) / shots.shots;
+    const footTitle =
+      right == null
+        ? td("player.style.footHeader")
+        : right >= 70
+          ? td("player.style.footRight")
+          : 100 - right >= 70
+            ? td("player.style.footLeft")
+            : td("player.style.footBoth");
+    const feetText =
+      right == null
+        ? null
+        : right >= 50
+          ? td("player.style.footRightFirst", {
+              first: formatLocalizedNumber(right, 0, locale),
+              second: formatLocalizedNumber(100 - right, 0, locale),
+            })
+          : td("player.style.footLeftFirst", {
+              first: formatLocalizedNumber(100 - right, 0, locale),
+              second: formatLocalizedNumber(right, 0, locale),
+            });
+    const parts = [
+      feetText,
+      td("player.style.headersPct", { pct: formatLocalizedNumber(header, 0, locale) }),
+    ].filter(Boolean);
+    lines.push({
+      key: "foot",
+      title: footTitle,
+      text: td("player.style.nonPenShots", {
+        text: parts.join(" · "),
+        count: formatLocalizedNumber(shots.shots, 0, locale),
+      }),
+    });
+    const inside = (100 * shots.insideBox) / shots.shots;
+    lines.push({
+      key: "box",
+      title: inside >= 80 ? td("player.style.boxClose") : inside <= 50 ? td("player.style.boxFar") : td("player.style.boxMixed"),
+      text: td("player.style.boxText", {
+        pct: formatLocalizedNumber(inside, 0, locale),
+        inside: formatLocalizedNumber(shots.insideBox, 0, locale),
+        total: formatLocalizedNumber(shots.shots, 0, locale),
+      }),
+    });
+  }
+  const p = styleValue.passes;
+  const passes = p
+    ? {
+        text: td("player.style.passText", { share: formatLocalizedNumber(p.share, 1, locale) }),
+        rank:
+          p.percentile == null
+            ? null
+            : p.percentile >= 50
+              ? td("player.style.passMore", {
+                  pct: formatLocalizedNumber(p.percentile, 0, locale),
+                  cohort: localizePeerGroup(p.cohort?.label, td),
+                  comp: p.competition,
+                })
+              : td("player.style.passLess", {
+                  pct: formatLocalizedNumber(100 - p.percentile, 0, locale),
+                  cohort: localizePeerGroup(p.cohort?.label, td),
+                  comp: p.competition,
+                }),
+        note: td("player.style.passNote", { count: formatLocalizedNumber(p.networks, 0, locale) }),
+      }
+    : null;
+  return { lines, passes };
+}
+
+const PHYSICAL_UNIT_KEYS = Object.freeze({
+  distance: "player.phys.unit.km90",
+  running: "player.phys.unit.m90",
+  sprinting: "player.phys.unit.m90",
+  sprints: "player.phys.unit.per90",
+  topSpeed: "player.phys.unit.topSpeed",
+});
+
+export function localizePhysicalRow(key, td, fallback) {
+  if (!key || !td) return fallback || { label: key, unit: "" };
+  const label = td(`player.phys.row.${key}`);
+  const unit = PHYSICAL_UNIT_KEYS[key] ? td(PHYSICAL_UNIT_KEYS[key]) : fallback?.unit || "";
+  return { label: label !== `player.phys.row.${key}` ? label : fallback?.label || key, unit };
+}
+
+const SPEED_ZONE_KEYS = Object.freeze({
+  Sprint: "player.phys.zoneSprint",
+  Course: "player.phys.zoneRun",
+  "Reste de la distance": "player.phys.zoneRest",
+});
+
+export function localizeSpeedZoneLabel(label, td) {
+  if (!label || !td) return label || "";
+  return SPEED_ZONE_KEYS[label] ? td(SPEED_ZONE_KEYS[label]) : label;
+}
+
+const RECENT_TILE_MAP = Object.freeze({
+  Arrêts: { ns: "t", key: "metrics.saves" },
+  "Buts encaissés": { ns: "t", key: "metrics.src.goalsConceded" },
+  "Buts évités": { ns: "t", key: "metrics.goalsPrevented" },
+  "Clean sheets": { ns: "td", key: "player.recent.tile.cleanSheets" },
+  "Duels gagnés": { ns: "t", key: "metrics.duelsWon" },
+  "Tacles + interc.": { ns: "td", key: "player.recent.tile.tacklesInt" },
+  Dégagements: { ns: "t", key: "metrics.clearances" },
+  "Passes réussies": { ns: "t", key: "metrics.passesAccurate" },
+  "Occasions créées": { ns: "t", key: "metrics.chancesCreated" },
+  Récupérations: { ns: "t", key: "metrics.recoveries" },
+  "Buts · passes d.": { ns: "td", key: "player.recent.tile.goalsAssists" },
+  Buts: { ns: "t", key: "metrics.goals" },
+  "Passes d.": { ns: "td", key: "player.recent.tile.assistsShort" },
+  "Tirs cadrés": { ns: "t", key: "metrics.shotsOnTarget" },
+});
+
+export function localizeRecentTileLabel(frLabel, td, t) {
+  const entry = RECENT_TILE_MAP[frLabel];
+  if (!entry) return frLabel;
+  if (entry.ns === "t" && t) return t(entry.key);
+  if (entry.ns === "td" && td) return td(entry.key);
+  return frLabel;
+}
+
+export function localizeSwapLine(answer, td, t, locale = "fr-FR") {
+  if (!answer?.out?.name || !answer.in?.name || !td) return null;
+  const line = {
+    key: answer.in.id,
+    title: td("player.swap.lineTitle", { inName: answer.in.name, outName: answer.out.name }),
+    club: answer.club?.name || null,
+  };
+  if (answer.reason === "goalkeeper") return { ...line, text: td("player.swap.reasonGk") };
+  if (answer.reason === "role") {
+    const inPos = (t ? localizePositionBucket(answer.inPosition, t) : answer.inPosition || "").toLowerCase();
+    const outPos = (t ? localizePositionBucket(answer.position, t) : answer.position || "").toLowerCase();
+    return {
+      ...line,
+      text: td("player.swap.reasonRole", {
+        inName: answer.in.name,
+        inPos,
+        outName: answer.out.name,
+        outPos,
+      }),
+    };
+  }
+  if (answer.reason === "minutes") return { ...line, text: td("player.swap.reasonMinutes") };
+  const estimate = answer.estimate;
+  const league = answer.club?.league;
+  if (!estimate || !league || !Number.isFinite(estimate.pointsPerMatch)) return null;
+  const fmtPts = (val, decimals) =>
+    td(Math.abs(val) < 2 ? "player.swap.pts_one" : "player.swap.pts_other", {
+      value: formatLocalizedNumber(val, decimals, locale, { signed: true }),
+    });
+  const season =
+    league.matches >= 2 && Number.isFinite(estimate.pointsPerSeason)
+      ? td("player.swap.seasonPart", {
+          pts: fmtPts(estimate.pointsPerSeason, 1),
+          matches: formatLocalizedNumber(league.matches, 0, locale),
+        })
+      : "";
+  return {
+    ...line,
+    estimate: true,
+    text: td("player.swap.estimateText", {
+      pts: fmtPts(estimate.pointsPerMatch, 2),
+      league: league.name,
+      season,
+    }),
+    detail: td("player.swap.detail", {
+      inRate: formatLocalizedNumber(answer.in.rate, 2, locale, { signed: true }),
+      outRate: formatLocalizedNumber(answer.out.rate, 2, locale, { signed: true }),
+      elo: formatLocalizedNumber(estimate.elo, 0, locale, { signed: true }),
+      club: answer.club.name,
+    }),
+  };
+}
+
+export function localizeReturnSummary(answer, td, t, locale = "fr-FR") {
+  const absence = answer?.absence;
+  if (!absence?.days || !answer.matchesBack || !td) return null;
+  const backDate = absence.returnedOn ? formatShortIsoDate(absence.returnedOn, locale) : null;
+  const ranks = [td("player.return.rank1"), td("player.return.rank2"), td("player.return.rank3")];
+  const curve = (answer.curve || [])
+    .filter((pt) => pt.match >= 1 && pt.match <= 3 && Number.isFinite(pt.share))
+    .sort((a, b) => a.match - b.match)
+    .map((pt) => td("player.return.curveItem", { pct: Math.round(pt.share * 100), rank: ranks[pt.match - 1] }));
+  return {
+    headline: td("player.return.headline", {
+      days: td(pluralKey("player.return.days", absence.days), {
+        count: formatLocalizedNumber(absence.days, 0, locale),
+      }),
+      missed: td(pluralKey("player.return.missed", absence.matchesMissed), {
+        count: formatLocalizedNumber(absence.matchesMissed, 0, locale),
+      }),
+      back: backDate ? td("player.return.backOn", { date: backDate }) : "",
+    }),
+    since: td("player.return.since", {
+      matches: t
+        ? t(pluralKey("common.match", answer.matchesBack), {
+            count: formatLocalizedNumber(answer.matchesBack, 0, locale),
+          })
+        : String(answer.matchesBack),
+      minutesBack: formatLocalizedNumber(answer.minutesBack, 0, locale),
+      usual: formatLocalizedNumber(answer.usualMinutes, 0, locale),
+    }),
+    base: curve.length ? td("player.return.base", { curve: curve.join(", ") }) : null,
+  };
+}
+
+export function localizeFacedSummary(answer, td, lang = DEFAULT_LANGUAGE, locale = "fr-FR") {
+  if (!answer || !(answer.shots > 0) || !Number.isFinite(answer.xgot) || !Number.isFinite(answer.prevented) || !td) {
+    return null;
+  }
+  const place =
+    answer.rank >= 1 && answer.keepers >= 1
+      ? td("player.faced.place", {
+          rank: formatOrdinal(answer.rank, lang),
+          keepers: formatLocalizedNumber(answer.keepers, 0, locale),
+          minShots: formatLocalizedNumber(answer.minShots, 0, locale),
+        })
+      : answer.minShots
+        ? td("player.faced.noPlace", { minShots: formatLocalizedNumber(answer.minShots, 0, locale) })
+        : "";
+  const shotsPart = td(pluralKey("player.faced.shots", answer.shots), {
+    count: formatLocalizedNumber(answer.shots, 0, locale),
+  });
+  const goalsPart = td(pluralKey("player.faced.goals", answer.goals), {
+    count: formatLocalizedNumber(answer.goals, 0, locale),
+  });
+  const preventedPart = td(Math.abs(answer.prevented) < 2 ? "player.faced.prevented_one" : "player.faced.prevented_other", {
+    value: formatLocalizedNumber(answer.prevented, 1, locale, { signed: true }),
+  });
+  return {
+    headline: `${shotsPart} · ${goalsPart}`,
+    reading: td("player.faced.reading", {
+      xgot: formatLocalizedNumber(answer.xgot, 1, locale),
+      prevented: preventedPart,
+      per100: formatLocalizedNumber(answer.per100, 1, locale, { signed: true }),
+      place,
+    }),
+  };
 }

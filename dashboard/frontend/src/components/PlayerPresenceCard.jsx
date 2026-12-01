@@ -10,10 +10,14 @@ import {
 } from "../services/compact-reads.js";
 import { number } from "../services/format.js";
 import { HeatmapPitch } from "./PlayerScoutCharts.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { pluralKey } from "../i18n/engine.js";
+import { formatLocalizedNumber } from "../i18n/details-client.js";
 import s from "./PlayerScout.module.css";
 
 export default function PlayerPresenceCard({ id, rows }) {
   const f = useFootball();
+  const { t, td, locale } = useI18n();
   const heading = useId();
   const matches = useMemo(
     () =>
@@ -58,9 +62,11 @@ export default function PlayerPresenceCard({ id, rows }) {
     <p className={s.note}>
       {data?.requested
         ? singleMatch
-          ? "Aucune carte exploitable pour ce match."
-          : `Aucune carte exploitable sur ${number(data.requested)} matchs examinés.`
-        : "Aucune carte disponible sur ce périmètre."}
+          ? td("player.presence.noneMatch")
+          : td("player.presence.noneChecked", {
+              count: formatLocalizedNumber(data.requested, 0, locale),
+            })
+        : td("player.presence.noneScope")}
     </p>
   );
   if (data?.cells?.length) {
@@ -72,30 +78,33 @@ export default function PlayerPresenceCard({ id, rows }) {
       <>
         <HeatmapPitch grid={grid} />
         <p className={s.note} style={{ marginTop: 12 }}>
-          {number(data.actions)}{" "}
-          {data.actions === 1 ? "action localisée" : "actions localisées"} ·{" "}
-          {number(data.covered)} sur {number(data.requested)}{" "}
-          {singleMatch ? "match couvert" : "matchs couverts"}
+          {td(pluralKey("player.presence.actions", data.actions), {
+            count: formatLocalizedNumber(data.actions, 0, locale),
+          })}{" "}
+          ·{" "}
+          {td(pluralKey("player.presence.covered", data.requested), {
+            covered: formatLocalizedNumber(data.covered, 0, locale),
+            requested: formatLocalizedNumber(data.requested, 0, locale),
+          })}
         </p>
       </>
     );
   } else if (ready && presence.error) {
     content = (
       <p className={s.note} role="alert">
-        Carte indisponible. <button onClick={presence.retry}>Réessayer</button>
+        {td("player.presence.unavailable")}{" "}
+        <button onClick={presence.retry}>{t("errors.retry")}</button>
       </p>
     );
   } else if (ready && !data) {
-    content = (
-      <Skeleton label="Chargement des zones de présence…" lines={2} />
-    );
+    content = <Skeleton label={td("player.presence.loading")} lines={2} />;
   }
   return (
     <section className={s.card} ref={ref} aria-labelledby={heading}>
       <div className={s.cardHead}>
         <div>
-          <h3 id={heading}>Zones de présence</h3>
-          <p>Actions localisées · attaque vers la droite</p>
+          <h3 id={heading}>{td("player.presence.title")}</h3>
+          <p>{td("player.presence.sub")}</p>
         </div>
       </div>
       {content}
