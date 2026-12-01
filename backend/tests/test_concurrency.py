@@ -44,13 +44,13 @@ class ConcurrentPublicationTest(unittest.TestCase):
         home = {"id": "t_111111", "name": "Home"}
         away = {"id": "t_222222", "name": "Away"}
         cls.mids = []
-        for key in ("m_111111", "m_222222"):
+        for key, match_day in (("m_111111", "2026-01-01"), ("m_222222", "2026-01-15")):
             match = {
                 "id": key,
                 "home_team": home,
                 "away_team": away,
                 "status": "finished",
-                "date": "2026-01-01",
+                "date": match_day,
                 "score_home": 1,
                 "score_away": 0,
             }

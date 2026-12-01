@@ -186,7 +186,7 @@ class Pilot:
                     if family == "summary":
                         self.store.save_matches(batch, self.edition)
                     else:
-                        self.store.save_family(mid, family, batch)
+                        self.store.save_family(mid, family, batch, provider_key=match["id"])
                     self.writes[family].append((time.perf_counter() - start) * 1000)
                     self.results[(family, result.coverage)] += 1
                 except (

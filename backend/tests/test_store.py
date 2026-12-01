@@ -252,7 +252,7 @@ class StoreTest(unittest.TestCase):
         )
         from vega.normalize import NormalizedFamily
 
-        other_match = dict(match, id="m_654321")
+        other_match = dict(match, id="m_654321", date="2026-02-01")
         other_id = self.store.save_matches(
             self.normalize("summary", other_match, match_id="m_654321"), edition
         )[0]

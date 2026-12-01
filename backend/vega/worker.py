@@ -973,7 +973,21 @@ class Worker:
                 NormalizedFamily(references=batch.references, unknown_paths=batch.unknown_paths),
                 family=family,
             )
-            for (competition, season), rows in sorted(groups.items(), key=lambda g: (str(g[0][0]), str(g[0][1]))):
+            # Sort groups by integer competition_season_id ascending (matching reconcile_matches & repair_duplicate_entities!)
+            # so multi-edition calendars NEVER invert fixture_ed advisory lock order against Opta ingestion (40P01).
+            ordered_groups = []
+            for (competition, season), rows in groups.items():
+                sort_ed = 10**9
+                try:
+                    with self.conn.transaction():
+                        ed_probe = self._edition_for(competition, season, rows)
+                    if ed_probe is not None:
+                        sort_ed = ed_probe
+                except StoreError:
+                    pass
+                ordered_groups.append((sort_ed, str(competition), str(season), competition, season, rows))
+            ordered_groups.sort(key=lambda g: (g[0], g[1], g[2]))
+            for _sort_ed, _sc, _ss, competition, season, rows in ordered_groups:
                 try:
                     with self.conn.transaction():
                         self._save_group(competition, season, rows, family, now)
@@ -1020,14 +1034,27 @@ class Worker:
             NormalizedFamily(rows={"core.matches": self._defer_to_summary(rows)}), edition, family=family
         )
         today = now.date()
+        seen_mids = set()
         for mid, row in zip(ids, rows):
+            if mid is None or mid in seen_mids:
+                continue
+            # PN-48: Duplicate/historical alias keys resolve to canonical mid and NEVER overwrite an EXISTING ops.match_watch,
+            # but if the match has NO watch yet (e.g. a calendar containing only a scheduled replacement key), still open one!
+            cur_flag = self.conn.execute(
+                "SELECT is_current FROM core.provider_ids WHERE entity_type='match' AND provider='pitchapi' AND provider_key=%s",
+                (row["id"],),
+            ).fetchone()
+            existing_watch = self.conn.execute("SELECT 1 FROM ops.match_watch WHERE match_id=%s", (mid,)).fetchone()
+            if cur_flag is not None and not cur_flag[0] and existing_watch is not None:
+                continue
+            seen_mids.add(mid)
             kickoff = row.get("kickoff_at")
             # Watches come from the J-1..J+7 date calendar. A season calendar only moves
             # an existing watch or opens one in that window; history is the backfill's job.
             if not (
                 family == "calendar"
                 or (kickoff is not None and -1 <= (kickoff.date() - today).days <= 7)
-                or self.conn.execute("SELECT 1 FROM ops.match_watch WHERE match_id=%s", (mid,)).fetchone()
+                or existing_watch is not None
             ):
                 continue
             planner.observe(
@@ -1197,7 +1224,7 @@ class Worker:
             else NormalizedFamily(coverage="unavailable")
         )
         self.hydrate(batch)
-        self.store.save_family(mid, family, batch, lease=(job["id"], job["lease_token"]))
+        self.store.save_family(mid, family, batch, lease=(job["id"], job["lease_token"]), provider_key=key)
 
 
 def connect(dsn):

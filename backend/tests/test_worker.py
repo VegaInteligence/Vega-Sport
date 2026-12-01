@@ -36,11 +36,11 @@ def iso(value):
     return value.isoformat().replace("+00:00", "Z")
 
 
-def match(key, kickoff, status, score=None, season="2025/2026"):
+def match(key, kickoff, status, score=None, season="2025/2026", home=HOME, away=AWAY):
     item = {
         "id": key,
-        "home_team": HOME,
-        "away_team": AWAY,
+        "home_team": home,
+        "away_team": away,
         "league": LIGUE1,
         "season": season,
         "status": status,
@@ -929,8 +929,8 @@ class WorkerTest(unittest.TestCase):
         a_kick, b_kick = start - timedelta(hours=3), start + timedelta(hours=30)
         self.calendar(
             match("m_aaaaaa", a_kick, "finished", (2, 0)),
-            match("m_bbbbbb", b_kick, "not_started"),
-            match("m_cccccc", start + timedelta(hours=2), "postponed"),
+            match("m_bbbbbb", b_kick, "not_started", home=AWAY, away=HOME),
+            match("m_cccccc", start + timedelta(days=4), "postponed"),
         )
         counts = self.at(start)
         self.assertEqual(counts["calendar"], 9)
@@ -951,7 +951,10 @@ class WorkerTest(unittest.TestCase):
         self.api.routes["/matches/m_bbbbbb/h2h"] = {"home_wins": 0, "draws": 1, "away_wins": 0, "total_matches": 1}
         self.api.routes["/leagues/l_aaaaaa/matches"] = {
             "league": {"id": "l_aaaaaa", "name": "Ligue 1"},
-            "matches": [match("m_aaaaaa", a_kick, "finished", (2, 0)), match("m_bbbbbb", b_kick, "not_started")],
+            "matches": [
+                match("m_aaaaaa", a_kick, "finished", (2, 0)),
+                match("m_bbbbbb", b_kick, "not_started", home=AWAY, away=HOME),
+            ],
         }
         counts = self.at(start)
         self.assertEqual((counts["summary"], counts["lineups"], counts["h2h"], counts["reference"]), (1, 1, 1, 2))
@@ -1079,8 +1082,11 @@ class WorkerTest(unittest.TestCase):
     def test_rescheduled_and_never_final_watches(self):
         start = self.now
         e_kick = start - timedelta(hours=1)
-        self.api.routes["/matches/m_eeeeee"] = match("m_eeeeee", e_kick, "in_play")
-        self.calendar(match("m_dddddd", start + timedelta(hours=5), "postponed"), match("m_eeeeee", e_kick, "in_play"))
+        self.api.routes["/matches/m_eeeeee"] = match("m_eeeeee", e_kick, "in_play", home=AWAY, away=HOME)
+        self.calendar(
+            match("m_dddddd", start + timedelta(hours=5), "postponed"),
+            match("m_eeeeee", e_kick, "in_play", home=AWAY, away=HOME),
+        )
         self.at(start)
         self.drain()
         self.assertEqual(self.watch("m_dddddd")[0], "stopped")
@@ -1095,7 +1101,7 @@ class WorkerTest(unittest.TestCase):
         # (a run started after 23:15 UTC): an hour past the same time next day, a day's
         # read is due whatever the hour this runs at.
         new_kick = start + timedelta(days=3)
-        self.calendar(match("m_eeeeee", e_kick, "in_play"))
+        self.calendar(match("m_eeeeee", e_kick, "in_play", home=AWAY, away=HOME))
         self.calendar(match("m_dddddd", new_kick, "not_started"), day=new_kick.date())
         self.at(start + timedelta(days=1, hours=1))
         self.drain()
@@ -1113,7 +1119,10 @@ class WorkerTest(unittest.TestCase):
     def test_a_match_left_not_started_after_its_kickoff_is_asked_again_once_a_day(self):
         start = self.now
         old = start - timedelta(days=10)
-        self.calendar(match("m_gggggg", start + timedelta(days=2), "not_started"), match("m_hhhhhh", start + timedelta(days=2), "not_started"))
+        self.calendar(
+            match("m_gggggg", start + timedelta(days=2), "not_started"),
+            match("m_hhhhhh", start + timedelta(days=2), "not_started", home=AWAY, away=HOME),
+        )
         self.at(start)
         self.drain()
         # Both were to be played ten days ago and nothing follows them (the base met them after their day).
@@ -1124,7 +1133,7 @@ class WorkerTest(unittest.TestCase):
         # The provider has given the first a new date and left the second where it was.
         moved = start + timedelta(days=15)
         self.api.routes["/matches/m_gggggg"] = match("m_gggggg", moved, "not_started")
-        self.api.routes["/matches/m_hhhhhh"] = match("m_hhhhhh", old, "not_started")
+        self.api.routes["/matches/m_hhhhhh"] = match("m_hhhhhh", old, "not_started", home=AWAY, away=HOME)
         self.calendar()
         self.worker.lanes = ("score",)
         self.assertEqual(self.at(start + timedelta(minutes=1))["overdue"], 2)
@@ -1235,7 +1244,7 @@ class WorkerTest(unittest.TestCase):
         self.api.routes["/leagues/" + LIGUE1["id"]] = dict(LIGUE1, seasons=["2024/2025", "2025/2026"])
         self.calendar(
             match("m_iiiiii", start + timedelta(hours=4), "not_started", season=None),
-            dict(match("m_jjjjjj", start - timedelta(hours=1), "in_play", season=None), status="abandoned"),
+            dict(match("m_jjjjjj", start - timedelta(hours=1), "in_play", season=None, home=AWAY, away=HOME), status="abandoned"),
         )
         self.at(start)
         self.worker.lanes = ("score",)
@@ -1549,7 +1558,10 @@ class WorkerTest(unittest.TestCase):
     def test_bad_match_does_not_block_the_day_and_jobs_are_pruned(self):
         start = self.now
         kick = start + timedelta(hours=6)
-        self.calendar(match("m_gggggg", kick, "not_started"), match("m_kkkkkk", kick, "not_started"))
+        self.calendar(
+            match("m_gggggg", kick, "not_started"),
+            match("m_kkkkkk", kick, "not_started", home=AWAY, away=HOME),
+        )
         self.at(start)
         self.drain()
         # G already has after-match facts, K only a forecast lineup.
@@ -1562,7 +1574,7 @@ class WorkerTest(unittest.TestCase):
         self.calendar(
             match("m_gggggg", kick, "not_started", season="2024/2025"),
             match("m_hhhhhh", kick, "not_started", season="2024/2025"),
-            match("m_kkkkkk", kick, "not_started", season="2024/2025"),
+            match("m_kkkkkk", kick, "not_started", season="2024/2025", home=AWAY, away=HOME),
         )
         self.at(start + timedelta(days=1))
         self.drain()
