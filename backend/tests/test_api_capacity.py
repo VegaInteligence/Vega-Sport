@@ -66,10 +66,11 @@ class ApiCapacityTest(unittest.TestCase):
     def test_a_sleeping_copy_gives_its_connection_back(self):
         pool_idle_ms = int(one(r"idleTimeoutMillis: ([\d_]+),", READER, "pool idle limit").replace("_", ""))
         # Sooner than the pool (which cannot close anything while the copy is frozen), and
-        # not so soon that a copy asked every few seconds reconnects each time.
+        # long enough (GH #140: 5 minutes) that warm copies do not reconnect between browsing bursts.
         self.assertLess(self.idle_ms, pool_idle_ms)
+        self.assertEqual(self.idle_ms, 300_000)
         self.assertGreaterEqual(self.idle_ms, 30_000)
-        self.assertLessEqual(self.idle_ms, 120_000)
+        self.assertLessEqual(self.idle_ms, 300_000)
 
     def test_backend_memory_is_one_full_vcpu(self):
         backend = one(r"\n  Backend:\n    Type: AWS::Lambda::Function\n((?:    [^\n]*\n)+)", TEMPLATE, "Backend function")

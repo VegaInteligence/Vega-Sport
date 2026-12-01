@@ -40,10 +40,10 @@ function fakePool(outcomes) {
 }
 const lost = (code, message = "read " + code) => Object.assign(new Error(message), { code });
 
-test("connections are kept five minutes and an idle one that closes ends nothing", () => {
+test("connections are kept six minutes in the pool and an idle one that closes ends nothing", () => {
   const { Pool, state } = fakePool([]);
   createReader("postgresql://reader@localhost/base", { Pool, role: "vega_read" });
-  assert.equal(state.options.idleTimeoutMillis, 300_000);
+  assert.equal(state.options.idleTimeoutMillis, 360_000);
   assert.equal(state.options.keepAlive, true);
   assert.equal(state.options.max, 4);
   assert.match(state.options.options, /default_transaction_read_only=on .*-c role=vega_read$/);

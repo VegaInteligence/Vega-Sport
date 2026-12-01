@@ -36,10 +36,10 @@ export function createReader(connectionString, { max = 4, timeoutMs = 8000, role
     connectionString,
     max,
     types,
-    // A connection is kept five minutes (pg closes an idle one after 10 s): the first
-    // statement after a pause opened a new one, 30 to 75 ms each time and for each
-    // statement run together (measured on 11 November 2026).
-    idleTimeoutMillis: 300_000,
+    // A connection is kept six minutes in the pool (strictly above api-index.mjs's 5 min
+    // idleSessionMs, GH #140, so PostgreSQL always reclaims frozen Lambda sessions first;
+    // pg defaults to 10 s which caused 30–75 ms reconnects after short pauses).
+    idleTimeoutMillis: 360_000,
     keepAlive: true,
     // RDS: TLS verified against the bundled regional CA, never disabled.
     ...(ca && { ssl: { ca, rejectUnauthorized: true } }),

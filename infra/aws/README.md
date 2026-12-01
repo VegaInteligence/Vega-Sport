@@ -195,8 +195,8 @@ The worker and the backfill share the provider key and its pace (one call every 
 Three numbers go together, and `backend/tests/test_api_capacity.py` fails when they part:
 
 - the function runs at most 32 copies at once (`ReservedConcurrency` in `api.yaml`, passed by `deploy.sh` as `API_COPIES`); a request beyond them is refused by Lambda (429) and the site asks again;
-- each copy keeps one connection (`api-index.mjs`, pool size 1), and asks the base to close its session after two minutes idle (`idle_session_timeout`): a copy that sleeps is frozen, so the pool's own idle limit never runs;
-- the login `vega_v2_read` allows 68 connections (`vega/migrate.py`): two generations of copies, since a deploy leaves the old ones beside the new ones for those two minutes, plus four.
+- each copy keeps one connection (`api-index.mjs`, pool size 1), and asks the base to close its session after five minutes idle (`idle_session_timeout`, GH #140): a copy that sleeps is frozen, so the pool's own idle limit (six minutes) never runs;
+- the login `vega_v2_read` allows 68 connections (`vega/migrate.py`): two generations of copies, since a deploy leaves the old ones beside the new ones for those five minutes, plus four.
 
 To let more copies run, change the three together, in that order of deploy steps (the migrations set the login before the API stack changes). The instance (db.t4g.medium) gives about 400 connections; its two processors are what the copies share. If the function is throttled (`Throttles` of `vega-v2-api` in CloudWatch) while the base's processors are idle, raise the numbers; if the base is the limit, the answer is fewer calls (longer cache) or RDS Proxy, not more copies.
 
