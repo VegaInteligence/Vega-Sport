@@ -130,21 +130,39 @@ export function PlayerOfTheWeek({
         </Kicker>
         <span className="home-chip">{shortDay(matchDay(match || p), lang)}</span>
       </div>
-      <button
-        type="button"
-        className="home-potw-id"
-        onClick={() => f.setPlayer(p.id)}
-      >
-        <Media
-          name={p.name}
-          url={p.imageUrl}
-          className="player-avatar home-avatar-xl"
-        />
-        <span>
-          <strong>{p.name}</strong>
-          <small>{p.team}</small>
-        </span>
-      </button>
+      {p.playerId ? (
+        <Link
+          className="home-potw-id"
+          href={f.href("/joueurs/", { id: p.playerId, q: "" })}
+          prefetch={false}
+        >
+          <Media
+            name={p.name}
+            url={p.imageUrl}
+            className="player-avatar home-avatar-xl"
+          />
+          <span>
+            <strong>{p.name}</strong>
+            <small>{p.team}</small>
+          </span>
+        </Link>
+      ) : (
+        <button
+          type="button"
+          className="home-potw-id"
+          onClick={() => f.setPlayer(p.id)}
+        >
+          <Media
+            name={p.name}
+            url={p.imageUrl}
+            className="player-avatar home-avatar-xl"
+          />
+          <span>
+            <strong>{p.name}</strong>
+            <small>{p.team}</small>
+          </span>
+        </button>
+      )}
       <div className="home-potw-big">
         <div>
           <b>{number(p.grade, 0)}</b>
