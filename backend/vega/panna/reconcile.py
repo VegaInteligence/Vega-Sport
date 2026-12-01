@@ -283,10 +283,13 @@ _EUROPEAN_COUNTRIES = frozenset({
     "SVK", "SVN", "SWE", "TUR", "UKR", "WAL",
 })
 _YOUTH_RESERVE_RE = re.compile(
-    r"(?:\b(?:u-?19|u-?20|u-?21|u-?23|espoirs?|reserves?|castilla|jong|b|ii)\b)",
+    r"(?:\b(?:u-?1[5-9]|u-?2[0-3]|espoirs?|reserves?|castilla|jong|b|ii|juvenil|primavera|next\s*gen)\b)",
     re.IGNORECASE,
 )
-_WOMENS_NAME_RE = re.compile(r"(?:\b(?:women|ladies|wfc|fcw|femminile|f[eé]minines?|frauen)\b|\(w\))", re.IGNORECASE)
+_WOMENS_NAME_RE = re.compile(
+    r"(?:\b(?:women'?s?|woman|ladies|wfc|fcw|femminile|f[eé]minines?|f[eé]minin|frauen|femenino|femenina|femenil|feminino|damer|vrouwen)\b|\(w\))",
+    re.IGNORECASE,
+)
 _CONTINENTAL_INTL_PREFIXES = (
     "UEFA_", "CAF_", "AFC_", "CONMEBOL_", "CONCACAF_", "Concacaf_", "Gulf_", "FIFA_", "Intl_",
 )
@@ -325,7 +328,9 @@ def _is_non_euro_comp(comps: set[str]) -> bool:
 
 
 def _is_youth_name(name: str | None) -> bool:
-    return bool(_YOUTH_RESERVE_RE.search(name or ""))
+    from .reep import extract_team_age_band
+
+    return extract_team_age_band(name) != "senior"
 
 
 def _record_ignored(
@@ -763,9 +768,12 @@ def reconcile_teams(
     reep_index=None,
 ) -> tuple[dict[str, int], dict]:
     """Reconcile all Opta team IDs in `fixtures` against core.teams (PN-35, PN-42, PN-58: Stage 0 + schedule-first & anti-hijack)."""
+    from .reep import is_womens_text, load_quarantined_reep_keys, team_age_band_from_names
+
     if not dry_run:
         apply_resolved_reviews(conn, "opta")
 
+    quarantined_reep_tids = load_quarantined_reep_keys(conn, "team", "opta")
     linked = dict(
         conn.execute(
             """SELECT p.provider_key, coalesce(t.merged_into, p.entity_id)
@@ -774,6 +782,8 @@ def reconcile_teams(
                WHERE p.entity_type='team' AND p.provider='opta' AND p.is_current"""
         ).fetchall()
     )
+    for q_tid in quarantined_reep_tids:
+        linked.pop(q_tid, None)
     ignored_keys = {
         r[0]
         for r in conn.execute(
@@ -811,7 +821,9 @@ def reconcile_teams(
     stats = {"already_linked": 0, "newly_linked": 0, "auto_created": 0, "ambiguous": 0, "ignored": 0}
     unlinked = []
     for opta_tid in sorted(team_names):
-        if opta_tid in linked:
+        if opta_tid in quarantined_reep_tids:
+            stats["ambiguous"] += 1
+        elif opta_tid in linked:
             stats["already_linked"] += 1
         elif opta_tid in ignored_keys:
             stats["ignored"] += 1
@@ -987,6 +999,7 @@ def reconcile_teams(
         is_youth: bool = False,
         womens_only: bool = False,
         non_euro_comp: bool = False,
+        age_band: str | None = None,
     ) -> Counter:
         votes: Counter = Counter()
         for mday, is_home, opp_id, opp_name, hs, as_ in team_schedule[opta_tid]:
@@ -1004,9 +1017,13 @@ def reconcile_teams(
                         continue
                     if non_euro_comp and info["country"] in _EUROPEAN_COUNTRIES:
                         continue
-                    if is_youth != _is_youth_name(info["name"]):
+                    cand_names = info.get("all_names") or {info["name"]}
+                    if age_band is not None:
+                        if team_age_band_from_names(cand_names) != age_band:
+                            continue
+                    elif is_youth != (team_age_band_from_names(cand_names) != "senior"):
                         continue
-                    if womens_only and not _WOMENS_NAME_RE.search(info["name"] or ""):
+                    if womens_only and not any(is_womens_text(n) for n in cand_names if n):
                         continue
                     opp_ok = False
                     if opp_linked is not None:
@@ -2327,7 +2344,7 @@ def _is_diminutive_first_name(nick_name: str, full_name: str) -> bool:
 
 def reconcile_players_from_bios(conn, bio_rows: list[dict], country_cache: set[str]) -> tuple[dict[str, int], dict]:
     """Reconcile Opta players via already-linked IDs (including historical aliases) and (birth_date, compatible name) matches (PN-36/PN-46/PN-61)."""
-    from .reep import RULE_REEP_BRIDGE, _has_reep_links_table, load_quarantined_reep_keys
+    from .reep import load_quarantined_reep_keys, load_unverified_reep_opta_players
 
     apply_resolved_reviews(conn, "opta")
     linked, used_vega_ids = _load_opta_player_links(conn)
@@ -2335,24 +2352,8 @@ def reconcile_players_from_bios(conn, bio_rows: list[dict], country_cache: set[s
     for q_opid in quarantined_reep_opids:
         linked.pop(q_opid, None)
 
-    # PN-61: Never mutate core.players for bio-only Stage 0 Reep links until after first verified opta_lineup_details!
-    unverified_reep_opids: set[str] = set()
-    if _has_reep_links_table(conn):
-        for (okey,) in conn.execute(
-            """SELECT rl.target_key
-               FROM ops.reep_links rl
-               WHERE rl.entity_type = 'player' AND rl.target_provider = 'opta' AND rl.status = 'active'
-                 AND NOT EXISTS (SELECT 1 FROM core.opta_lineup_details o WHERE o.player_id = rl.entity_id)"""
-        ):
-            unverified_reep_opids.add(okey)
-    for (okey,) in conn.execute(
-        """SELECT pl.provider_key
-           FROM ops.provider_links pl
-           WHERE pl.entity_type = 'player' AND pl.provider = 'opta' AND pl.rule = %s AND pl.quarantined_at IS NULL
-             AND NOT EXISTS (SELECT 1 FROM core.opta_lineup_details o WHERE o.player_id = pl.entity_id)""",
-        (RULE_REEP_BRIDGE,),
-    ):
-        unverified_reep_opids.add(okey)
+    # PN-61 / P0-2: Never mutate core.players for bio-only Stage 0 Reep links until verified on a PitchAPI lineup match!
+    unverified_reep_opids = load_unverified_reep_opta_players(conn)
 
     # Index existing unlinked Vega players by birth_date alone so abbreviated Opta names match full PitchAPI names
     dob_index: dict[date, list[tuple[int, str]]] = defaultdict(list)
@@ -2546,13 +2547,17 @@ def reconcile_players_for_appearances(
     reep_index=None,
 ) -> dict[str, int]:
     """Resolve Opta player IDs using Stage 0 Reep proposals, non-greedy mutual-best lineup corroboration, DOB veto, coverage check, claim-before-enrich, or batched creation (PN-36/PN-46/PN-58/PN-61)."""
+    from .ownership import _names_match_strict
     from .reep import (
         RULE_REEP_BRIDGE,
         _has_reep_links_table,
+        _player_full_names_contradict,
         claim_reep_link,
         infer_gender_signal,
         load_quarantined_reep_keys,
+        load_unverified_reep_opta_players,
         propose_forward_players,
+        reep_gender_compatible,
         validate_player_proposal_path_b,
     )
 
@@ -2619,6 +2624,7 @@ def reconcile_players_for_appearances(
         else:
             linked_apps_by_opid[opid].append(app)
 
+    reep_unverified_opids = load_unverified_reep_opta_players(conn)
     reep_unverified_skip_enrich: set[str] = set()
     if linked_apps_by_opid:
         linked_check_mids = sorted({
@@ -2638,13 +2644,28 @@ def reconcile_players_for_appearances(
                 ).fetchall()
             }
         if linked_check_mids and linked_vpids:
-            # Load PitchAPI/existing lineup appearances on checked matches for both shirt & opposing-team verification
+            # Load PitchAPI-covered lineup appearances ONLY (never Opta-only matches!) for shirt & side verification (P0-2)
             pitch_shirt_by_mtp: dict[tuple[int, int, int], int | None] = {}
             pitch_teams_by_mp: dict[tuple[int, int], set[int]] = defaultdict(set)
             for mid, tid, pid, sh in conn.execute(
-                """SELECT match_id, team_id, player_id, shirt_number
-                   FROM core.lineup_players
-                   WHERE match_id = ANY(%s) AND player_id = ANY(%s)""",
+                """SELECT lp.match_id, lp.team_id, lp.player_id, lp.shirt_number
+                   FROM core.lineup_players lp
+                   WHERE lp.match_id = ANY(%s) AND lp.player_id = ANY(%s)
+                     AND (
+                       EXISTS (
+                         SELECT 1 FROM core.provider_ids pm
+                         WHERE pm.entity_type = 'match' AND pm.provider = 'pitchapi'
+                           AND pm.entity_id = lp.match_id AND pm.is_current
+                       )
+                       OR EXISTS (
+                         SELECT 1 FROM ops.family_state fs
+                         WHERE fs.match_id = lp.match_id AND fs.family = 'lineups' AND fs.status = 'ok'
+                       )
+                       OR EXISTS (
+                         SELECT 1 FROM ops.family_provenance fp
+                         WHERE fp.match_id = lp.match_id AND fp.family = 'lineups' AND fp.provider <> 'opta'
+                       )
+                     )""",
                 (linked_check_mids, linked_vpids),
             ).fetchall():
                 if tid:
@@ -2655,9 +2676,11 @@ def reconcile_players_for_appearances(
             for opid, rows in linked_apps_by_opid.items():
                 vpid = linked[opid]
                 is_reep_link = opid in reep_active_opids
+                is_reep_unverified = opid in reep_unverified_opids
                 same_sh = 0
                 diff_sh = 0
                 same_team = 0
+                same_team_shirt_checked = 0
                 opp_team = 0
                 sample_detail = ""
                 for a in rows:
@@ -2669,23 +2692,31 @@ def reconcile_players_for_appearances(
                         if tid in pteams:
                             same_team += 1
                             psh = pitch_shirt_by_mtp.get((mid, tid, vpid))
-                            if sh and sh > 0 and psh and psh > 0:
+                            if psh is None or psh <= 0:
+                                # PitchAPI lineup had no positive shirt -> same_team verifies it
+                                same_team_shirt_checked += 1
+                            elif sh is not None and sh > 0:
                                 if psh == sh:
                                     same_sh += 1
+                                    same_team_shirt_checked += 1
                                 else:
                                     diff_sh += 1
                                     sample_detail = f"pitch_shirt={psh};opta_shirt={sh}"
                         else:
                             opp_team += 1
                             sample_detail = f"opposing_team={sorted(pteams)[0]};opta_team={tid}"
-                if (diff_sh > 0 and same_sh == 0) or (is_reep_link and opp_team > 0 and same_team == 0):
+                if is_reep_link and is_reep_unverified:
+                    # P0-2: Strict parity with Path A — ANY positive shirt or opposing-team conflict quarantines!
+                    if diff_sh > 0 or opp_team > 0:
+                        suspect_opids.append((opid, vpid, sample_detail))
+                    elif same_team_shirt_checked == 0:
+                        # Defer bio enrichment until actually verified with shirt check (not shirtless player_stats!)
+                        reep_unverified_skip_enrich.add(opid)
+                elif not is_reep_link and diff_sh > 0 and same_sh == 0:
                     suspect_opids.append((opid, vpid, sample_detail))
-                elif is_reep_link and vpid not in has_opta_hist and same_team == 0:
-                    # Bio-only Stage 0 Reep player with 0 verified lineups yet -> defer bio mutation!
-                    reep_unverified_skip_enrich.add(opid)
 
             for opid, vpid, detail in suspect_opids:
-                if vpid in has_opta_hist:
+                if opid not in reep_active_opids and vpid in has_opta_hist:
                     continue
                 b = bio_map.get(opid) or {}
                 cname = b.get("player_name") or next((r.get("player_name") for r in linked_apps_by_opid[opid] if r.get("player_name")), opid)
@@ -2727,7 +2758,7 @@ def reconcile_players_for_appearances(
                     )
         else:
             for opid in linked_apps_by_opid:
-                if opid in reep_active_opids and linked[opid] not in has_opta_hist:
+                if opid in reep_unverified_opids:
                     reep_unverified_skip_enrich.add(opid)
 
     # Enrich already-linked players once per sync if bios available (skip unverified bio-only Reep links!)
@@ -2834,18 +2865,22 @@ def reconcile_players_for_appearances(
                     continue
                 mt_obs_p[(mid, tid)] = (r.get("player_name") or canonical_name or "", r.get("shirt_number"))
 
-            # Enforce tri-state gender parity against Opta match competitions (PN-58)
+            # Enforce full tri-state gender parity (Opta comp vs Vega player vs Reep gender, P1-4)
             opta_comps_p = {match_comp_names[m] for m, _t in mt_obs_p if m in match_comp_names}
             opta_g_p = infer_gender_signal([canonical_name, bio_full_name], opta_comps_p)
-            if prop.reep_gender == "women" and opta_g_p == "men":
-                continue
-            if prop.reep_gender == "men" and opta_g_p == "women":
-                continue
-
             pitch_mts_p = [mt for mt in mt_obs_p if mt in match_lineups]
             path_a_verified = False
             commit_ok = False
             evidence_cnt = 1
+
+            # Always verify observed lineup name compatibility against prop.vega_names even when bio_map lacks opid (P1-4)!
+            obs_names_p = [n for n in ({bio_full_name, bio_name, *(r.get("player_name") for r in rows_p)} - {None, ""})]
+            if obs_names_p and prop.vega_names:
+                if any(_player_full_names_contradict(on, vn) for on in obs_names_p for vn in prop.vega_names):
+                    global_vetoed_pairs.add((opid, prop.vega_pid))
+                    continue
+                if not any(_names_match_strict(on, vn) for on in obs_names_p for vn in prop.vega_names):
+                    continue
 
             if pitch_mts_p:
                 # Path A (Shared PitchAPI Lineups Exist): require >= 1 shared (match, team), 0 shirt conflicts, 0 opposing-team co-appearances!
@@ -2884,6 +2919,12 @@ def reconcile_players_for_appearances(
                     commit_ok = True
                     path_a_verified = False
                     evidence_cnt = 1
+
+            if commit_ok and not reep_gender_compatible(
+                prop.reep_gender, opta_g_p, prop.vega_gender, corroborated=commit_ok,
+            ):
+                commit_ok = False
+                global_vetoed_pairs.add((opid, prop.vega_pid))
 
             if commit_ok:
                 claim = claim_reep_link(

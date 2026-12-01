@@ -27,6 +27,7 @@ import sys
 import time
 import urllib.request
 
+import psycopg
 from psycopg import sql
 import pyarrow.parquet as pq
 
@@ -172,6 +173,7 @@ class ReepEntitySlice:
     ext_to_rid: dict[str, dict[str, object]] = field(default_factory=lambda: defaultdict(dict))
     rid_to_ext: dict[str, dict[str, object]] = field(default_factory=lambda: defaultdict(dict))
     upstream_opta_overlap: dict[str, int] = field(default_factory=dict)
+    upstream_opta_union: int = 0
 
 
 @dataclass
@@ -293,6 +295,7 @@ class ReepPlayerProposal:
     tm_dob: date | None
     vega_names: list[str]
     reep_gender: str | None
+    vega_gender: str | None = None
 
 
 @dataclass
@@ -317,41 +320,120 @@ class ClaimResult:
 
 _AGE_BAND_RE = re.compile(r"\b(?:u|under|sub)[\s-]?(1[5-9]|2[0-3])\b", re.IGNORECASE)
 _JUVENIL_PRIMAVERA_RE = re.compile(r"\b(?:juvenil|primavera)\b", re.IGNORECASE)
-# Reserve / B / II (excluding abbreviated prefix like "B. Dortmund" or "B. Mönchengladbach")
-_RESERVE_B_RE = re.compile(r"(?<!\.)\b(?:b|ii)\b(?!\.)", re.IGNORECASE)
-_RESERVE_C_RE = re.compile(r"(?<!\.)\b(?:iii)\b(?!\.)|(?:\s+c$)", re.IGNORECASE)
+# Reserve / B / II / C / III suffixes: never match leading "B. Mönchengladbach", "B-93", or "Hapoel B'nei Sakhnin"!
+_RESERVE_B_RE = re.compile(
+    r"(?:\s+(?:b|ii)(?:\s+(?:fc|cf|sc|sd|cd|ud|rc|ac|as|sv|tsv|vfb|vfl|fk|sk|bk|if|ik))?\s*$|\(\s*(?:b|ii)\s*\))",
+    re.IGNORECASE,
+)
+_RESERVE_C_RE = re.compile(
+    r"(?:\s+(?:c|iii)(?:\s+(?:fc|cf|sc|sd|cd|ud))?\s*$|\(\s*(?:c|iii)\s*\))",
+    re.IGNORECASE,
+)
+# Only unambiguously reserve-exclusive keywords (NOT bare fortuna/futuro/sanse which hit Fortuna Düsseldorf/Sittard, Futuro Kings, UD Sanse!)
 _RESERVE_KW_RE = re.compile(
-    r"\b(?:reserves?|espoirs?|castilla|jong|next\s+gen|futuro|fortuna|mestalla|promesas|vetusta|fabril|mirandilla|sanse|youth|academy)\b",
+    r"(?:\b(?:reserves?|espoirs?|castilla|next\s*gen|mestalla|promesas|vetusta|fabril|mirandilla|ilicitano|youth|academy)\b|^\s*jong\s+)",
     re.IGNORECASE,
 )
-_UNMARKED_RESERVES = frozenset({
-    "bilbao athletic",
-    "celta fortuna",
-    "celta de vigo fortuna",
-    "juventus next gen",
-    "milan futuro",
-    "real madrid castilla",
-    "barcelona atletic",
-    "barca atletic",
-    "fc barcelona atletic",
-    "valencia mestalla",
-    "valencia cf mestalla",
-    "osasuna promesas",
-    "ca osasuna promesas",
-    "real oviedo vetusta",
-    "deportivo fabril",
-    "rc deportivo fabril",
-    "cadiz mirandilla",
-    "real sociedad sanse",
-    "sevilla atletico",
-    "betis deportivo",
-    "betis deportivo balompie",
-    "atletico madrileno",
-})
+_UNMARKED_RESERVES = frozenset(
+    normalize(x)
+    for x in (
+        "bilbao athletic",
+        "celta fortuna",
+        "rc celta fortuna",
+        "celta de vigo fortuna",
+        "juventus next gen",
+        "milan futuro",
+        "ac milan futuro",
+        "real madrid castilla",
+        "barcelona atletic",
+        "barca atletic",
+        "fc barcelona atletic",
+        "valencia mestalla",
+        "valencia cf mestalla",
+        "osasuna promesas",
+        "ca osasuna promesas",
+        "real oviedo vetusta",
+        "deportivo fabril",
+        "rc deportivo fabril",
+        "cadiz mirandilla",
+        "real sociedad sanse",
+        "sevilla atletico",
+        "betis deportivo",
+        "betis deportivo balompie",
+        "atletico madrileno",
+        "atletico malagueno",
+        "las palmas atletico",
+        "sporting atletico",
+        "real valladolid promesas",
+        "valladolid promesas",
+        "rayo cantabria",
+        "deportivo aragon",
+        "real zaragoza deportivo aragon",
+        "recreativo granada",
+        "elche ilicitano",
+        "real murcia imperial",
+        "murcia imperial",
+        "levante atletico",
+        "atletico levante",
+        "jong ajax",
+        "jong psv",
+        "jong az",
+        "jong utrecht",
+        "jong fc utrecht",
+    )
+)
 _WOMENS_SIGNAL_RE = re.compile(
-    r"(?:\b(?:women|woman|ladies|wfc|fcw|femminile|f[eé]minines?|f[eé]minin|frauen|femenino|feminino|damer|vrouwen|wsl|nwsl|liga[\s_]f|arkema|frauen[\s_-]bundesliga|serie[\s_]a[\s_]femminile)\b|\(w\))",
+    r"(?:\b(?:women'?s?|woman|ladies|wfc|fcw|femminile|f[eé]minines?|f[eé]minin|frauen|femenino|femenina|femenil|feminino|damer|damallsvenskan|kvindeliga|toppserien|vrouwen|wsl|nwsl|uwcl|wwc|liga[\s_]f|arkema|frauen[\s_-]bundesliga|serie[\s_]a[\s_]femminile)\b|\(w\))",
     re.IGNORECASE,
 )
+
+# ISO-3166-1 alpha-3 / alpha-2 <-> FIFA / Vega country code canonicalization (P2-7)
+_ISO_TO_FIFA: dict[str, str] = {
+    "DEU": "GER", "NLD": "NED", "PRT": "POR", "CHE": "SUI", "HRV": "CRO",
+    "DNK": "DEN", "GRC": "GRE", "SVN": "SLO", "BGR": "BUL", "ZAF": "RSA",
+    "ARE": "UAE", "SAU": "KSA", "DZA": "ALG", "AGO": "ANG", "CRI": "CRC",
+    "GTM": "GUA", "HND": "HON", "MYS": "MAS", "MRT": "MTN", "MUS": "MRI",
+    "NIC": "NCA", "OMN": "OMA", "PRY": "PAR", "PHL": "PHI", "PRI": "PUR",
+    "SGP": "SIN", "TWN": "TPE", "TGO": "TOG", "VNM": "VIE", "ZMB": "ZAM",
+    "ZWE": "ZIM", "URY": "URU", "IDN": "IDN", "LVA": "LVA", "SLV": "SLV",
+    "NGA": "NGA", "ROU": "ROU", "IRN": "IRN", "LBY": "LBY", "CHL": "CHI",
+    "TCD": "CHA", "BWA": "BOT", "BFA": "BFA", "KHM": "CAM", "CAF": "CTA",
+    "COD": "COD", "COG": "CGO", "GNQ": "EQG", "FJI": "FIJ", "GMB": "GAM",
+    "GIN": "GUI", "GNB": "GNB", "HTI": "HAI", "KWT": "KUW", "LBN": "LBN",
+    "LSO": "LES", "MDG": "MAD", "MWI": "MWI", "MNG": "MNG", "MMR": "MYA",
+    "NPL": "NEP", "NER": "NIG", "PSE": "PLE", "SLB": "SOL", "LKA": "SRI",
+    "SDN": "SDN", "TZA": "TAN", "TTO": "TRI", "VUT": "VAN",
+}
+_UK_HOME_NATIONS = frozenset({"GBR", "ENG", "SCO", "WAL", "NIR"})
+
+
+def _canonical_country_group(code: str | None) -> frozenset[str] | None:
+    if not code:
+        return None
+    norm = normalize_country_code(code)
+    if not norm:
+        return None
+    canon = _ISO_TO_FIFA.get(norm, norm)
+    if canon in _UK_HOME_NATIONS:
+        return _UK_HOME_NATIONS
+    # Keep both FIFA and ISO3 equivalents in group where Vega may store either
+    equiv = {norm, canon}
+    for iso, fifa in _ISO_TO_FIFA.items():
+        if fifa == canon or iso == canon:
+            equiv.add(iso)
+            equiv.add(fifa)
+    return frozenset(equiv)
+
+
+def countries_compatible(code_a: str | None, code_b: str | None) -> bool:
+    """ISO2/ISO3 <-> FIFA compatible country comparison (incl. GBR <-> ENG/SCO/WAL/NIR, P2-7)."""
+    if not code_a or not code_b:
+        return True
+    ga = _canonical_country_group(code_a)
+    gb = _canonical_country_group(code_b)
+    if not ga or not gb:
+        return True
+    return bool(ga & gb)
 
 
 def extract_team_age_band(name: str | None) -> str:
@@ -367,16 +449,17 @@ def extract_team_age_band(name: str | None) -> str:
         return "u19"
     if norm in _UNMARKED_RESERVES or _RESERVE_KW_RE.search(raw):
         return "reserve"
-    # Check trailing/standalone B / II / C / III tokens carefully (never match "B. Mönchengladbach" or "AC Milan")
+    # Check trailing/parenthesized C / III tokens carefully (never match "F C", "S C", "A C")
     if _RESERVE_C_RE.search(raw):
-        # Avoid matching club acronyms like "F C" or "S C"
         toks = re.findall(r"[a-z0-9]+", raw.casefold())
-        if toks and (toks[-1] == "iii" or (toks[-1] == "c" and len(toks) >= 2 and toks[-2] not in ("f", "s", "a", "r", "u", "v"))):
+        if toks and (
+            "iii" in toks[-2:]
+            or (toks[-1] == "c" and len(toks) >= 2 and toks[-2] not in ("f", "s", "a", "r", "u", "v"))
+            or (len(toks) >= 3 and toks[-2] == "c" and toks[-3] not in ("f", "s", "a", "r", "u", "v"))
+        ):
             return "reserve_c"
     if _RESERVE_B_RE.search(raw):
-        # Reject single-letter leading prefix "B. ..." already handled by (?!\.), also reject "B ..." at start if followed by city
-        if not re.match(r"^b\s+", raw, re.IGNORECASE):
-            return "reserve"
+        return "reserve"
     return "senior"
 
 
@@ -653,121 +736,125 @@ def verify_and_prepare_reep_dir(
             files=resolved,
         )
 
-    # Remote download path into ephemeral scratch_dir/reep
+    # Remote download path into ephemeral scratch_dir/reep (always cleaned on partial/error!)
     base_scratch = Path(scratch_dir) if scratch_dir else Path("/tmp/panna-scratch")
     target_dir = base_scratch / "reep"
     target_dir.mkdir(parents=True, exist_ok=True)
-    free_bytes = shutil.disk_usage(target_dir).free
-    if free_bytes < min_free_bytes:
-        raise ReepDiskSpaceError(
-            f"Insufficient free ephemeral disk space for Reep download ({free_bytes} < {min_free_bytes} bytes)"
-        )
-
-    deadline = time.monotonic() + float(deadline_seconds)
-    base = base_url.rstrip("/")
-
-    if latest:
-        latest_raw = _read_bounded_bytes(
-            f"{base}/releases/latest.json",
-            max_bytes=REEP_RELEASE_JSON_MAX_BYTES,
-            deadline=deadline,
-            fetcher=fetch_fn,
-            max_retries=max_retries,
-        )
-        try:
-            latest_doc = json.loads(latest_raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError) as exc:
-            raise ReepSchemaError(f"Invalid latest.json: {exc}") from exc
-        if not isinstance(latest_doc, dict) or latest_doc.get("schema") != "reep-public-selection/v1":
-            raise ReepSchemaError("Unexpected latest.json schema")
-        rel_ref = latest_doc.get("release") or {}
-        rel_key = str(rel_ref.get("key") or "")
-        rel_expected_sha = str(rel_ref.get("sha256") or "")
-        rel_expected_bytes = int(rel_ref.get("bytes") or 0)
-        if not rel_key or len(rel_expected_sha) != 64 or rel_expected_bytes <= 0:
-            raise ReepSchemaError("Malformed release pointer in latest.json")
-        rel_raw = _read_bounded_bytes(
-            f"{base}/{rel_key.lstrip('/')}",
-            max_bytes=min(rel_expected_bytes, REEP_RELEASE_JSON_MAX_BYTES),
-            deadline=deadline,
-            fetcher=fetch_fn,
-            max_retries=max_retries,
-        )
-        actual_rel_sha = hashlib.sha256(rel_raw).hexdigest()
-        if len(rel_raw) != rel_expected_bytes or actual_rel_sha != rel_expected_sha:
-            raise ReepIntegrityError("latest.json -> release.json hash/size mismatch")
-    else:
-        rel_key = f"releases/{expected_stamp}/release.json"
-        rel_raw = _read_bounded_bytes(
-            f"{base}/{rel_key}",
-            max_bytes=REEP_RELEASE_JSON_MAX_BYTES,
-            deadline=deadline,
-            fetcher=fetch_fn,
-            max_retries=max_retries,
-        )
-        actual_rel_sha = hashlib.sha256(rel_raw).hexdigest()
-        if actual_rel_sha != expected_release_sha256:
-            raise ReepIntegrityError(
-                f"Pinned release.json SHA-256 mismatch (got {actual_rel_sha}, expected {expected_release_sha256})"
+    try:
+        free_bytes = shutil.disk_usage(target_dir).free
+        if free_bytes < min_free_bytes:
+            raise ReepDiskSpaceError(
+                f"Insufficient free ephemeral disk space for Reep download ({free_bytes} < {min_free_bytes} bytes)"
             )
 
-    try:
-        rel_doc = json.loads(rel_raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
-        raise ReepSchemaError(f"Invalid release.json: {exc}") from exc
-    if not isinstance(rel_doc, dict) or rel_doc.get("schema") != "reep-public-release/v4":
-        raise ReepSchemaError("Unexpected release.json schema")
-    stamp = str(rel_doc.get("stamp") or "")
-    if not latest and stamp != expected_stamp:
-        raise ReepIntegrityError(f"Pinned stamp mismatch (got {stamp!r}, expected {expected_stamp!r})")
+        deadline = time.monotonic() + float(deadline_seconds)
+        base = base_url.rstrip("/")
 
-    files_meta = rel_doc.get("files")
-    if not isinstance(files_meta, dict):
-        raise ReepSchemaError("release.json missing files dict")
+        if latest:
+            latest_raw = _read_bounded_bytes(
+                f"{base}/releases/latest.json",
+                max_bytes=REEP_RELEASE_JSON_MAX_BYTES,
+                deadline=deadline,
+                fetcher=fetch_fn,
+                max_retries=max_retries,
+            )
+            try:
+                latest_doc = json.loads(latest_raw.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise ReepSchemaError(f"Invalid latest.json: {exc}") from exc
+            if not isinstance(latest_doc, dict) or latest_doc.get("schema") != "reep-public-selection/v1":
+                raise ReepSchemaError("Unexpected latest.json schema")
+            rel_ref = latest_doc.get("release") or {}
+            rel_key = str(rel_ref.get("key") or "")
+            rel_expected_sha = str(rel_ref.get("sha256") or "")
+            rel_expected_bytes = int(rel_ref.get("bytes") or 0)
+            if not rel_key or len(rel_expected_sha) != 64 or rel_expected_bytes <= 0:
+                raise ReepSchemaError("Malformed release pointer in latest.json")
+            rel_raw = _read_bounded_bytes(
+                f"{base}/{rel_key.lstrip('/')}",
+                max_bytes=min(rel_expected_bytes, REEP_RELEASE_JSON_MAX_BYTES),
+                deadline=deadline,
+                fetcher=fetch_fn,
+                max_retries=max_retries,
+            )
+            actual_rel_sha = hashlib.sha256(rel_raw).hexdigest()
+            if len(rel_raw) != rel_expected_bytes or actual_rel_sha != rel_expected_sha:
+                raise ReepIntegrityError("latest.json -> release.json hash/size mismatch")
+        else:
+            rel_key = f"releases/{expected_stamp}/release.json"
+            rel_raw = _read_bounded_bytes(
+                f"{base}/{rel_key}",
+                max_bytes=REEP_RELEASE_JSON_MAX_BYTES,
+                deadline=deadline,
+                fetcher=fetch_fn,
+                max_retries=max_retries,
+            )
+            actual_rel_sha = hashlib.sha256(rel_raw).hexdigest()
+            if actual_rel_sha != expected_release_sha256:
+                raise ReepIntegrityError(
+                    f"Pinned release.json SHA-256 mismatch (got {actual_rel_sha}, expected {expected_release_sha256})"
+                )
 
-    # Persist verified release.json atomically
-    rel_part = target_dir / "release.json.part"
-    try:
-        rel_part.write_bytes(rel_raw)
-        os.replace(rel_part, target_dir / "release.json")
-    finally:
-        rel_part.unlink(missing_ok=True)
+        try:
+            rel_doc = json.loads(rel_raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ReepSchemaError(f"Invalid release.json: {exc}") from exc
+        if not isinstance(rel_doc, dict) or rel_doc.get("schema") != "reep-public-release/v4":
+            raise ReepSchemaError("Unexpected release.json schema")
+        stamp = str(rel_doc.get("stamp") or "")
+        if not latest and stamp != expected_stamp:
+            raise ReepIntegrityError(f"Pinned stamp mismatch (got {stamp!r}, expected {expected_stamp!r})")
 
-    resolved = {}
-    for fname in REEP_REQUIRED_FILES:
-        entry = files_meta.get(fname)
-        if not isinstance(entry, dict) or not entry.get("key") or not entry.get("sha256") or not entry.get("bytes"):
-            raise ReepSchemaError(f"release.json missing metadata for {fname}")
-        dest = target_dir / fname
-        exp_sha = str(entry["sha256"])
-        exp_bytes = int(entry["bytes"])
-        # Reuse already-verified file in scratch if present
-        if dest.is_file():
-            cur_sha, cur_len = _sha256_file(dest)
-            if cur_len == exp_bytes and cur_sha == exp_sha:
-                resolved[fname] = dest
-                continue
-        file_url = f"{base}/{str(entry['key']).lstrip('/')}"
-        _download_verified_file(
-            file_url,
-            dest,
-            expected_bytes=exp_bytes,
-            expected_sha256=exp_sha,
-            deadline=deadline,
-            fetcher=fetch_fn,
-            max_retries=max_retries,
+        files_meta = rel_doc.get("files")
+        if not isinstance(files_meta, dict):
+            raise ReepSchemaError("release.json missing files dict")
+
+        # Persist verified release.json atomically
+        rel_part = target_dir / "release.json.part"
+        try:
+            rel_part.write_bytes(rel_raw)
+            os.replace(rel_part, target_dir / "release.json")
+        finally:
+            rel_part.unlink(missing_ok=True)
+
+        resolved = {}
+        for fname in REEP_REQUIRED_FILES:
+            entry = files_meta.get(fname)
+            if not isinstance(entry, dict) or not entry.get("key") or not entry.get("sha256") or not entry.get("bytes"):
+                raise ReepSchemaError(f"release.json missing metadata for {fname}")
+            dest = target_dir / fname
+            exp_sha = str(entry["sha256"])
+            exp_bytes = int(entry["bytes"])
+            # Reuse already-verified file in scratch if present
+            if dest.is_file():
+                cur_sha, cur_len = _sha256_file(dest)
+                if cur_len == exp_bytes and cur_sha == exp_sha:
+                    resolved[fname] = dest
+                    continue
+            file_url = f"{base}/{str(entry['key']).lstrip('/')}"
+            _download_verified_file(
+                file_url,
+                dest,
+                expected_bytes=exp_bytes,
+                expected_sha256=exp_sha,
+                deadline=deadline,
+                fetcher=fetch_fn,
+                max_retries=max_retries,
+            )
+            resolved[fname] = dest
+
+        return ReepReleaseFiles(
+            directory=target_dir,
+            stamp=stamp,
+            release_sha256=actual_rel_sha,
+            is_ephemeral=True,
+            verified_pin=(not latest and actual_rel_sha == expected_release_sha256 and stamp == expected_stamp),
+            latest_mode=latest,
+            files=resolved,
         )
-        resolved[fname] = dest
-
-    return ReepReleaseFiles(
-        directory=target_dir,
-        stamp=stamp,
-        release_sha256=actual_rel_sha,
-        is_ephemeral=True,
-        verified_pin=(not latest and actual_rel_sha == expected_release_sha256 and stamp == expected_stamp),
-        latest_mode=latest,
-        files=resolved,
-    )
+    except Exception:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -856,12 +943,13 @@ def _load_and_validate_redirects(
                 invalid_sources.add(s_src)
                 conflict_cnt += 1
 
-    # Resolve transitive chains and detect cycles
-    resolved_terminal: dict[str, str] = {}
+    # Resolve transitive chains and detect cycles (including chains terminating at a self-loop / conflicted target, P2-4)
+    resolved_chains: dict[str, list[str]] = {}
     cycle_cnt = 0
     for src in list(raw_map):
         if src in invalid_sources:
             continue
+        chain = [src]
         seen = {src}
         cur = raw_map[src]
         hops = 0
@@ -870,16 +958,20 @@ def _load_and_validate_redirects(
             if cur in invalid_sources or cur in seen or hops >= 32:
                 ok = False
                 break
+            chain.append(cur)
             seen.add(cur)
             cur = raw_map[cur]
             hops += 1
-        if not ok or cur in seen:
+        if not ok or cur in seen or cur in invalid_sources:
             invalid_sources.update(seen)
             cycle_cnt += 1
         else:
-            resolved_terminal[src] = cur
+            chain.append(cur)
+            resolved_chains[src] = chain
 
-    needed_ids = set(resolved_terminal.keys()) | set(resolved_terminal.values())
+    needed_ids: set[str] = set()
+    for ch in resolved_chains.values():
+        needed_ids.update(ch)
     ent_types: dict[str, str] = {}
     if needed_ids:
         pf_e = pq.ParquetFile(entities_path)
@@ -893,14 +985,15 @@ def _load_and_validate_redirects(
     valid_redirects: dict[str, tuple[str, str]] = {}
     dangling_cnt = 0
     cross_type_cnt = 0
-    for src, dst in resolved_terminal.items():
+    for src, chain in resolved_chains.items():
+        dst = chain[-1]
         dst_et = ent_types.get(dst)
         if dst_et is None:
             invalid_sources.add(src)
             dangling_cnt += 1
             continue
-        src_et = ent_types.get(src)
-        if src_et is not None and src_et != dst_et:
+        # Reject if ANY node along the redirect chain (source OR intermediate hop) has a different entity_type!
+        if any(ent_types.get(node) is not None and ent_types[node] != dst_et for node in chain[:-1]):
             invalid_sources.add(src)
             cross_type_cnt += 1
             continue
@@ -1048,16 +1141,20 @@ def build_reep_index(
                     _record_bijection(ext_to_rid["wikidata"], rid_to_ext["wikidata"], qid_s, rid_s)
                 del tbl, cols
 
-        # Compute upstream Reep intersection counts with opta before optional projection
+        # Compute upstream Reep intersection counts with opta (per-provider AND deduplicated union, P2-6) before projection
         opta_rids = rid_to_ext.get("opta", {})
         overlap_counts: dict[str, int] = {}
+        anchor_union_rids: set[str] = set()
+        anchor_union_provs = {"transfermarkt", "uefa", "fifa", "wikidata"}
         for prov, rmap in rid_to_ext.items():
             if prov == "opta":
                 overlap_counts["opta"] = sum(1 for v in rmap.values() if isinstance(v, str))
             else:
-                overlap_counts[prov] = sum(
-                    1 for r, v in rmap.items() if isinstance(v, str) and isinstance(opta_rids.get(r), str)
-                )
+                hits = [r for r, v in rmap.items() if isinstance(v, str) and isinstance(opta_rids.get(r), str)]
+                overlap_counts[prov] = len(hits)
+                if prov in anchor_union_provs:
+                    anchor_union_rids.update(hits)
+        upstream_union_cnt = len(anchor_union_rids)
 
         # Project onto candidate_keys if supplied (retaining _MULTI sentinels and full 2-way edges on touched rids!)
         if candidate_keys is not None and et in candidate_keys:
@@ -1092,6 +1189,7 @@ def build_reep_index(
                 ext_to_rid=proj_e2r,
                 rid_to_ext=proj_r2e,
                 upstream_opta_overlap=overlap_counts,
+                upstream_opta_union=upstream_union_cnt,
             )
             del ext_to_rid, rid_to_ext
             gc.collect()
@@ -1101,6 +1199,7 @@ def build_reep_index(
                 ext_to_rid=ext_to_rid,
                 rid_to_ext=rid_to_ext,
                 upstream_opta_overlap=overlap_counts,
+                upstream_opta_union=upstream_union_cnt,
             )
 
     # Pass 2: Stream entities.parquet strictly for surviving_reep_ids
@@ -1317,7 +1416,7 @@ def load_reep_created_keys(conn, entity_type: str) -> set[tuple[str, str]]:
 
 
 def load_quarantined_reep_keys(conn, entity_type: str, target_provider: str) -> set[str]:
-    """Return target_keys quarantined in ops.reep_links or ops.provider_links for (entity_type, target_provider)."""
+    """Return target_keys quarantined in ops.reep_links, ops.provider_links, OR pending REEP_% hard-veto reviews (P0-1)."""
     out: set[str] = {
         r[0]
         for r in conn.execute(
@@ -1333,6 +1432,67 @@ def load_quarantined_reep_keys(conn, entity_type: str, target_provider: str) -> 
             (entity_type, target_provider),
         ):
             out.add(k)
+    for (k,) in conn.execute(
+        """SELECT provider_key FROM ops.identity_review
+           WHERE entity_type = %s AND provider = %s AND status = 'pending'
+             AND reason LIKE 'REEP\\_%%' ESCAPE '\\'
+             AND reason <> 'REEP_STUB_MERGE_CANDIDATE'""",
+        (entity_type, target_provider),
+    ):
+        out.add(k)
+    return out
+
+
+def load_unverified_reep_opta_players(conn) -> set[str]:
+    """Return active Stage 0 Reep Opta player keys that have NOT yet been verified on a PitchAPI lineup match (P0-2).
+
+    An Opta-only cup match's core.opta_lineup_details row does NOT verify a bio-only/Path-B Reep link;
+    verification requires a shared PitchAPI-covered match where core.lineup_players AND core.opta_lineup_details
+    agree on (match_id, team_id, player_id) with zero positive shirt conflict!
+    """
+    verified_sql = """
+        EXISTS (
+          SELECT 1
+          FROM core.opta_lineup_details o
+          JOIN core.lineup_players lp
+            ON lp.season_id = o.season_id AND lp.match_id = o.match_id
+           AND lp.team_id = o.team_id AND lp.player_id = o.player_id
+          WHERE o.player_id = {eid_col}
+            AND (
+              EXISTS (
+                SELECT 1 FROM core.provider_ids pm
+                WHERE pm.entity_type = 'match' AND pm.provider = 'pitchapi'
+                  AND pm.entity_id = o.match_id AND pm.is_current
+              )
+              OR EXISTS (
+                SELECT 1 FROM ops.family_state fs
+                WHERE fs.match_id = o.match_id AND fs.family = 'lineups' AND fs.status = 'ok'
+              )
+              OR EXISTS (
+                SELECT 1 FROM ops.family_provenance fp
+                WHERE fp.match_id = o.match_id AND fp.family = 'lineups' AND fp.provider <> 'opta'
+              )
+            )
+        )
+    """
+    out: set[str] = set()
+    if _has_reep_links_table(conn):
+        for (okey,) in conn.execute(
+            f"""SELECT rl.target_key
+                FROM ops.reep_links rl
+                WHERE rl.entity_type = 'player' AND rl.target_provider = 'opta' AND rl.status = 'active'
+                  AND NOT {verified_sql.format(eid_col='rl.entity_id')}"""
+        ):
+            out.add(okey)
+    for (okey,) in conn.execute(
+        f"""SELECT pl.provider_key
+            FROM ops.provider_links pl
+            WHERE pl.entity_type = 'player' AND pl.provider = 'opta'
+              AND pl.rule = %s AND pl.quarantined_at IS NULL
+              AND NOT {verified_sql.format(eid_col='pl.entity_id')}""",
+        (RULE_REEP_BRIDGE,),
+    ):
+        out.add(okey)
     return out
 
 
@@ -1449,14 +1609,24 @@ def _entity_has_live_block(conn, entity_type: str, entity_id: int, target_provid
                  SELECT 1 FROM ops.identity_review r
                  WHERE r.entity_type = %s
                    AND (
-                     (r.status = 'pending' AND (%s = ANY(r.candidate_entity_ids) OR r.resolved_entity_id = %s OR (r.provider = %s AND r.provider_key = %s)))
+                     (r.status = 'pending' AND (
+                       %s = ANY(r.candidate_entity_ids)
+                       OR r.resolved_entity_id = %s
+                       OR (r.provider = %s AND r.provider_key = %s)
+                       OR EXISTS (
+                         SELECT 1 FROM core.provider_ids i
+                         WHERE i.entity_type = %s AND i.entity_id = %s
+                           AND i.provider = r.provider AND i.provider_key = r.provider_key
+                       )
+                     ))
                      OR (r.status = 'ignored' AND r.provider = %s AND r.provider_key = %s)
                    )
                )""",
             (
                 entity_type, entity_id, target_provider, target_key, entity_type, entity_id,
                 entity_type, entity_id, target_provider, target_key, entity_type, entity_id,
-                entity_type, entity_id, entity_id, target_provider, target_key, target_provider, target_key,
+                entity_type, entity_id, entity_id, target_provider, target_key, entity_type, entity_id,
+                target_provider, target_key,
             ),
         ).fetchone()[0]
     )
@@ -1515,160 +1685,173 @@ def claim_reep_link(
     """
     from .reconcile import record_review
 
-    with conn.transaction():
-        # 1. Lock target entity in Phase 2 lock order & re-verify active + PN-55 boundary
-        if entity_type == "player":
-            row = conn.execute(
-                "SELECT merged_into FROM core.players WHERE id = %s FOR UPDATE",
-                (entity_id,),
-            ).fetchone()
-            if not row or row[0] is not None:
-                return ClaimResult(claimed=False, reason="merged_or_missing")
-        elif entity_type == "team":
-            row = conn.execute(
-                "SELECT merged_into FROM core.teams WHERE id = %s FOR UPDATE",
-                (entity_id,),
-            ).fetchone()
-            if not row or row[0] is not None:
-                return ClaimResult(claimed=False, reason="merged_or_missing")
-            if check_pn55_team and is_team_pn55_protected_live(conn, entity_id):
-                return ClaimResult(claimed=False, reason="archive_boundary_skip")
-        elif entity_type == "match":
-            ed_row = conn.execute(
-                "SELECT competition_season_id FROM core.matches WHERE id = %s",
-                (entity_id,),
-            ).fetchone()
-            if not ed_row:
-                return ClaimResult(claimed=False, reason="merged_or_missing")
-            ed_id = ed_row[0]
-            # Phase 2 lock order: fixture_ed:{ed_id} -> competition_seasons FOR SHARE -> matches FOR UPDATE
-            if ed_id is not None:
-                conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"fixture_ed:{ed_id}",))
-                cs_row = conn.execute(
-                    "SELECT archive_key, cup_key FROM core.competition_seasons WHERE id = %s FOR SHARE",
-                    (ed_id,),
+    try:
+        with conn.transaction():
+            # 1. Lock target entity in Phase 2 lock order & re-verify active + PN-55 boundary
+            if entity_type == "player":
+                row = conn.execute(
+                    "SELECT merged_into FROM core.players WHERE id = %s FOR UPDATE",
+                    (entity_id,),
                 ).fetchone()
-                if check_pn55_match and cs_row and (cs_row[0] is not None or cs_row[1] is not None):
+                if not row or row[0] is not None:
+                    return ClaimResult(claimed=False, reason="merged_or_missing")
+            elif entity_type == "team":
+                row = conn.execute(
+                    "SELECT merged_into FROM core.teams WHERE id = %s FOR UPDATE",
+                    (entity_id,),
+                ).fetchone()
+                if not row or row[0] is not None:
+                    return ClaimResult(claimed=False, reason="merged_or_missing")
+                if check_pn55_team and is_team_pn55_protected_live(conn, entity_id):
                     return ClaimResult(claimed=False, reason="archive_boundary_skip")
-            m_row = conn.execute(
-                "SELECT archive_key, source::text FROM core.matches WHERE id = %s FOR UPDATE",
-                (entity_id,),
+            elif entity_type == "match":
+                ed_row = conn.execute(
+                    "SELECT competition_season_id FROM core.matches WHERE id = %s",
+                    (entity_id,),
+                ).fetchone()
+                if not ed_row:
+                    return ClaimResult(claimed=False, reason="merged_or_missing")
+                ed_id = ed_row[0]
+                # Phase 2 lock order: fixture_ed:{ed_id} -> competition_seasons FOR SHARE -> matches FOR UPDATE
+                if ed_id is not None:
+                    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"fixture_ed:{ed_id}",))
+                    cs_row = conn.execute(
+                        "SELECT archive_key, cup_key FROM core.competition_seasons WHERE id = %s FOR SHARE",
+                        (ed_id,),
+                    ).fetchone()
+                    if check_pn55_match and cs_row and (cs_row[0] is not None or cs_row[1] is not None):
+                        return ClaimResult(claimed=False, reason="archive_boundary_skip")
+                m_row = conn.execute(
+                    "SELECT archive_key, source::text, competition_season_id FROM core.matches WHERE id = %s FOR UPDATE",
+                    (entity_id,),
+                ).fetchone()
+                if not m_row:
+                    return ClaimResult(claimed=False, reason="merged_or_missing")
+                # P1-3: If match moved editions concurrently before FOR UPDATE, re-verify its locked live edition!
+                if m_row[2] != ed_id and m_row[2] is not None:
+                    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"fixture_ed:{m_row[2]}",))
+                    cs_row2 = conn.execute(
+                        "SELECT archive_key, cup_key FROM core.competition_seasons WHERE id = %s FOR SHARE",
+                        (m_row[2],),
+                    ).fetchone()
+                    if check_pn55_match and cs_row2 and (cs_row2[0] is not None or cs_row2[1] is not None):
+                        return ClaimResult(claimed=False, reason="archive_boundary_skip")
+                if check_pn55_match:
+                    if (
+                        m_row[0] is not None
+                        or m_row[1] == "open_matchday"
+                        or entity_id in _OMD_PROTECTED_IDS
+                        or bool(conn.execute("SELECT 1 FROM core.archive_match_attestations WHERE match_id = %s LIMIT 1", (entity_id,)).fetchone())
+                        or bool(conn.execute("SELECT 1 FROM core.team_side_corrections WHERE match_id = %s LIMIT 1", (entity_id,)).fetchone())
+                    ):
+                        return ClaimResult(claimed=False, reason="archive_boundary_skip")
+
+            # 2. Re-verify zero live quarantine/conflict/pending-review rows under lock
+            if _entity_has_live_block(conn, entity_type, entity_id, target_provider, target_key):
+                return ClaimResult(claimed=False, reason="quarantined_or_conflicted_entity")
+
+            # 3. Pre-check retired key (never reactivate is_current=false!)
+            existing_key = conn.execute(
+                """SELECT entity_id, is_current FROM core.provider_ids
+                   WHERE entity_type = %s AND provider = %s AND provider_key = %s""",
+                (entity_type, target_provider, target_key),
             ).fetchone()
-            if not m_row:
-                return ClaimResult(claimed=False, reason="merged_or_missing")
-            if check_pn55_match:
-                if (
-                    m_row[0] is not None
-                    or m_row[1] == "open_matchday"
-                    or entity_id in _OMD_PROTECTED_IDS
-                    or bool(conn.execute("SELECT 1 FROM core.archive_match_attestations WHERE match_id = %s LIMIT 1", (entity_id,)).fetchone())
-                    or bool(conn.execute("SELECT 1 FROM core.team_side_corrections WHERE match_id = %s LIMIT 1", (entity_id,)).fetchone())
-                ):
-                    return ClaimResult(claimed=False, reason="archive_boundary_skip")
+            if existing_key is not None:
+                ex_eid, ex_cur = existing_key
+                if not ex_cur:
+                    return ClaimResult(claimed=False, entity_id=ex_eid, reason="retired_key_conflict")
+                if ex_eid == entity_id:
+                    return ClaimResult(claimed=False, entity_id=entity_id, reason="already_claimed_same_entity")
+                if record_discrepancy_review:
+                    record_review(
+                        conn, entity_type, target_provider, target_key, entity_name or target_key,
+                        sorted({entity_id, ex_eid}), "REEP_KEY_OWNERSHIP_DISCREPANCY",
+                        context=f"reep_id={reep_id};proposed={entity_id};holder={ex_eid};anchor={anchor_provider}:{anchor_key}",
+                    )
+                return ClaimResult(claimed=False, entity_id=ex_eid, reason="ownership_discrepancy")
 
-        # 2. Re-verify zero live quarantine/conflict/pending-review rows under lock
-        if _entity_has_live_block(conn, entity_type, entity_id, target_provider, target_key):
-            return ClaimResult(claimed=False, reason="quarantined_or_conflicted_entity")
+            # 4. Atomic claim with RETURNING
+            claimed_row = conn.execute(
+                """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+                   VALUES (%s, %s, %s, %s, true)
+                   ON CONFLICT DO NOTHING
+                   RETURNING entity_id""",
+                (entity_type, target_provider, target_key, entity_id),
+            ).fetchone()
 
-        # 3. Pre-check retired key (never reactivate is_current=false!)
-        existing_key = conn.execute(
-            """SELECT entity_id, is_current FROM core.provider_ids
-               WHERE entity_type = %s AND provider = %s AND provider_key = %s""",
-            (entity_type, target_provider, target_key),
-        ).fetchone()
-        if existing_key is not None:
-            ex_eid, ex_cur = existing_key
-            if not ex_cur:
-                return ClaimResult(claimed=False, entity_id=ex_eid, reason="retired_key_conflict")
-            if ex_eid == entity_id:
-                return ClaimResult(claimed=False, entity_id=entity_id, reason="already_claimed_same_entity")
-            if record_discrepancy_review:
-                record_review(
-                    conn, entity_type, target_provider, target_key, entity_name or target_key,
-                    sorted({entity_id, ex_eid}), "REEP_KEY_OWNERSHIP_DISCREPANCY",
-                    context=f"reep_id={reep_id};proposed={entity_id};holder={ex_eid};anchor={anchor_provider}:{anchor_key}",
-                )
-            return ClaimResult(claimed=False, entity_id=ex_eid, reason="ownership_discrepancy")
-
-        # 4. Atomic claim with RETURNING
-        claimed_row = conn.execute(
-            """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
-               VALUES (%s, %s, %s, %s, true)
-               ON CONFLICT DO NOTHING
-               RETURNING entity_id""",
-            (entity_type, target_provider, target_key, entity_id),
-        ).fetchone()
-
-        if claimed_row is not None:
-            claimed_eid = int(claimed_row[0])
-            conn.execute(
-                """INSERT INTO ops.provider_links
-                     (entity_type, provider, provider_key, entity_id, rule, evidence)
-                   VALUES (%s, %s, %s, %s, %s, %s)
-                   ON CONFLICT (entity_type, provider, provider_key) DO NOTHING""",
-                (entity_type, target_provider, target_key, claimed_eid, RULE_REEP_BRIDGE, max(0, int(evidence))),
-            )
-            if _has_reep_links_table(conn):
+            if claimed_row is not None:
+                claimed_eid = int(claimed_row[0])
                 conn.execute(
-                    """INSERT INTO ops.reep_links
-                         (entity_type, target_provider, target_key, entity_id, reep_id,
-                          release_stamp, release_sha256, direction, anchor_tier,
-                          anchor_provider, anchor_key, status, updated_at)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'active', now())
-                       ON CONFLICT (entity_type, target_provider, target_key) DO UPDATE
-                       SET entity_id = EXCLUDED.entity_id,
-                           reep_id = EXCLUDED.reep_id,
-                           release_stamp = EXCLUDED.release_stamp,
-                           release_sha256 = EXCLUDED.release_sha256,
-                           direction = EXCLUDED.direction,
-                           anchor_tier = EXCLUDED.anchor_tier,
-                           anchor_provider = EXCLUDED.anchor_provider,
-                           anchor_key = EXCLUDED.anchor_key,
-                           status = 'active',
-                           status_reason = NULL,
-                           updated_at = now()
-                       WHERE ops.reep_links.status <> 'quarantined'""",
-                    (
-                        entity_type, target_provider, target_key, claimed_eid, reep_id,
-                        release_stamp, release_sha256, direction, anchor_tier,
-                        anchor_provider, anchor_key,
-                    ),
+                    """INSERT INTO ops.provider_links
+                         (entity_type, provider, provider_key, entity_id, rule, evidence)
+                       VALUES (%s, %s, %s, %s, %s, %s)
+                       ON CONFLICT (entity_type, provider, provider_key) DO NOTHING""",
+                    (entity_type, target_provider, target_key, claimed_eid, RULE_REEP_BRIDGE, max(0, int(evidence))),
                 )
-            return ClaimResult(claimed=True, entity_id=claimed_eid, reason="claimed")
+                if _has_reep_links_table(conn):
+                    conn.execute(
+                        """INSERT INTO ops.reep_links
+                             (entity_type, target_provider, target_key, entity_id, reep_id,
+                              release_stamp, release_sha256, direction, anchor_tier,
+                              anchor_provider, anchor_key, status, updated_at)
+                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'active', now())
+                           ON CONFLICT (entity_type, target_provider, target_key) DO UPDATE
+                           SET entity_id = EXCLUDED.entity_id,
+                               reep_id = EXCLUDED.reep_id,
+                               release_stamp = EXCLUDED.release_stamp,
+                               release_sha256 = EXCLUDED.release_sha256,
+                               direction = EXCLUDED.direction,
+                               anchor_tier = EXCLUDED.anchor_tier,
+                               anchor_provider = EXCLUDED.anchor_provider,
+                               anchor_key = EXCLUDED.anchor_key,
+                               status = 'active',
+                               status_reason = NULL,
+                               updated_at = now()
+                           WHERE ops.reep_links.status <> 'quarantined'""",
+                        (
+                            entity_type, target_provider, target_key, claimed_eid, reep_id,
+                            release_stamp, release_sha256, direction, anchor_tier,
+                            anchor_provider, anchor_key,
+                        ),
+                    )
+                return ClaimResult(claimed=True, entity_id=claimed_eid, reason="claimed")
 
-        # 5. Lost race -> inspect winner (NEVER write provenance or mutate caller maps!)
-        post_key = conn.execute(
-            """SELECT entity_id, is_current FROM core.provider_ids
-               WHERE entity_type = %s AND provider = %s AND provider_key = %s""",
-            (entity_type, target_provider, target_key),
-        ).fetchone()
-        if post_key is not None:
-            w_eid, w_cur = post_key
-            if not w_cur:
-                return ClaimResult(claimed=False, entity_id=w_eid, reason="retired_key_conflict")
-            if w_eid == entity_id:
-                return ClaimResult(claimed=False, entity_id=entity_id, reason="already_claimed_same_entity")
-            if record_discrepancy_review:
+            # 5. Lost race -> inspect winner (NEVER write provenance or mutate caller maps!)
+            post_key = conn.execute(
+                """SELECT entity_id, is_current FROM core.provider_ids
+                   WHERE entity_type = %s AND provider = %s AND provider_key = %s""",
+                (entity_type, target_provider, target_key),
+            ).fetchone()
+            if post_key is not None:
+                w_eid, w_cur = post_key
+                if not w_cur:
+                    return ClaimResult(claimed=False, entity_id=w_eid, reason="retired_key_conflict")
+                if w_eid == entity_id:
+                    return ClaimResult(claimed=False, entity_id=entity_id, reason="already_claimed_same_entity")
+                if record_discrepancy_review:
+                    record_review(
+                        conn, entity_type, target_provider, target_key, entity_name or target_key,
+                        sorted({entity_id, w_eid}), "REEP_KEY_OWNERSHIP_DISCREPANCY",
+                        context=f"reep_id={reep_id};proposed={entity_id};holder={w_eid};anchor={anchor_provider}:{anchor_key}",
+                    )
+                return ClaimResult(claimed=False, entity_id=w_eid, reason="ownership_discrepancy")
+
+            # Otherwise entity_id already acquired a different is_current=true key (008 provider_ids_current race)
+            cur_ent = conn.execute(
+                """SELECT provider_key FROM core.provider_ids
+                   WHERE entity_type = %s AND provider = %s AND entity_id = %s AND is_current""",
+                (entity_type, target_provider, entity_id),
+            ).fetchone()
+            if cur_ent is not None and record_discrepancy_review:
                 record_review(
                     conn, entity_type, target_provider, target_key, entity_name or target_key,
-                    sorted({entity_id, w_eid}), "REEP_KEY_OWNERSHIP_DISCREPANCY",
-                    context=f"reep_id={reep_id};proposed={entity_id};holder={w_eid};anchor={anchor_provider}:{anchor_key}",
+                    [entity_id], "REEP_KEY_OWNERSHIP_DISCREPANCY",
+                    context=f"reep_id={reep_id};entity={entity_id};existing_key={cur_ent[0]};anchor={anchor_provider}:{anchor_key}",
                 )
-            return ClaimResult(claimed=False, entity_id=w_eid, reason="ownership_discrepancy")
-
-        # Otherwise entity_id already acquired a different is_current=true key (008 provider_ids_current race)
-        cur_ent = conn.execute(
-            """SELECT provider_key FROM core.provider_ids
-               WHERE entity_type = %s AND provider = %s AND entity_id = %s AND is_current""",
-            (entity_type, target_provider, entity_id),
-        ).fetchone()
-        if cur_ent is not None and record_discrepancy_review:
-            record_review(
-                conn, entity_type, target_provider, target_key, entity_name or target_key,
-                [entity_id], "REEP_KEY_OWNERSHIP_DISCREPANCY",
-                context=f"reep_id={reep_id};entity={entity_id};existing_key={cur_ent[0]};anchor={anchor_provider}:{anchor_key}",
-            )
-        return ClaimResult(claimed=False, entity_id=entity_id, reason="entity_already_has_provider")
+            return ClaimResult(claimed=False, entity_id=entity_id, reason="entity_already_has_provider")
+    except psycopg.Error as exc:
+        # Savepoint rolled back cleanly without aborting enclosing transaction (PN-60 / spec §3.4)
+        return ClaimResult(claimed=False, reason=f"db_error:{type(exc).__name__}")
 
 
 # ---------------------------------------------------------------------------
@@ -1695,7 +1878,9 @@ def _evaluate_entity_anchors(
     all_rids: set[str] = set()
     support_anchors: list[tuple[str, str, str, str]] = []  # (tier, prov, key, rid)
     any_cardinality_skip = False
+    tier0a_cardinality_skip = False
     dissent_target_keys: set[str] = set()
+    sl = reep_index.slices.get(entity_type)
 
     for prov, key in anchors:
         if prov not in tier0a_providers and prov not in tier0b_providers:
@@ -1705,6 +1890,19 @@ def _evaluate_entity_anchors(
         rid, err = reep_index.resolve_reep_id(entity_type, prov, key)
         if err == "cardinality_skip":
             any_cardinality_skip = True
+            if not is_reep_derived:
+                if prov in tier0a_providers:
+                    tier0a_cardinality_skip = True
+                # P1-2: Even when rid->ext is _MULTI (split anchor), inspect raw ext->rid so it STILL participates in dissent!
+                if sl is not None:
+                    raw_rid = sl.ext_to_rid.get(prov, {}).get(key)
+                    if isinstance(raw_rid, str):
+                        meta_raw = reep_index.entities.get(raw_rid)
+                        if meta_raw is not None and meta_raw.entity_type == entity_type:
+                            all_rids.add(raw_rid)
+                            raw_tk = sl.rid_to_ext.get(target_provider, {}).get(raw_rid)
+                            if isinstance(raw_tk, str):
+                                dissent_target_keys.add(raw_tk)
             continue
         if rid is None:
             continue
@@ -1727,6 +1925,10 @@ def _evaluate_entity_anchors(
 
     if not support_anchors:
         return None, ("cardinality_skip" if any_cardinality_skip else "no_anchor"), []
+
+    # P1-2: Never let Tier 0b (Wikidata) proceed when ANY Tier 0a anchor on the entity hit cardinality_skip!
+    if tier0a_cardinality_skip and not any(t == "tier0a" for t, _p, _k, _r in support_anchors):
+        return None, "cardinality_skip", []
 
     # All anchors agree on one canonical reep_id; prefer Tier 0a over Tier 0b
     tier_order = {p: i for i, p in enumerate((*tier0a_providers, *tier0b_providers))}
@@ -1923,12 +2125,15 @@ def propose_forward_teams(
                 out.veto_counts["gender_or_age_band_veto"] += 1
                 continue
 
-            # 3. Domestic country_code exact parity when known
+            # 3. Domestic country_code exact parity when known (ISO2/ISO3 <-> FIFA canonicalized, P2-7)
             if not info["is_national"]:
-                if o_country and info.get("country") and o_country != info["country"]:
+                if not countries_compatible(o_country, info.get("country")):
                     out.veto_counts["gender_or_age_band_veto"] += 1
                     continue
-                if meta and meta.country and o_country and meta.country != o_country:
+                if meta and not countries_compatible(meta.country, o_country):
+                    out.veto_counts["gender_or_age_band_veto"] += 1
+                    continue
+                if meta and not countries_compatible(meta.country, info.get("country")):
                     out.veto_counts["gender_or_age_band_veto"] += 1
                     continue
 
@@ -1938,6 +2143,7 @@ def propose_forward_teams(
                 is_youth=(o_band != "senior"),
                 womens_only=(o_gender == "women"),
                 non_euro_comp=tr.get("non_euro_comp", False),
+                age_band=o_band,
             )
             has_contra = schedule_contradiction_fn(opta_tid, vtid)
             if has_contra:
@@ -1974,18 +2180,23 @@ def propose_forward_teams(
                 )
                 if is_stub:
                     pitch_cands = []
+                    stub_ref_names = [n for n in (o_name, *v_names) if n]
                     for ptid in pitch_bound:
                         if ptid == vtid or ptid in used_vega_ids or ptid not in vega_teams:
                             continue
                         pinfo = vega_teams[ptid]
                         if bool(pinfo["is_national"]) != bool(info["is_national"]):
                             continue
-                        if not pinfo["is_national"] and o_country and pinfo.get("country") and pinfo["country"] != o_country:
+                        if not pinfo["is_national"] and not countries_compatible(o_country, pinfo.get("country")):
                             continue
                         pnames = pinfo.get("all_names") or {pinfo.get("name")}
                         if team_age_band_from_names(pnames) != o_band:
                             continue
-                        if any(_names_compatible(o_name, pn) for pn in pnames if pn):
+                        # P2-3: Exclude women's PitchAPI teams when matching a men's UEFA/FIFA stub!
+                        pgender = infer_gender_signal(pnames, vega_team_comps.get(ptid, set()))
+                        if pgender == "women" and o_gender != "women":
+                            continue
+                        if any(_names_compatible(rn, pn) for rn in stub_ref_names for pn in pnames if pn):
                             pitch_cands.append(ptid)
                     if pitch_cands:
                         out.veto_counts["stub_merge_candidate"] += 1
@@ -2000,7 +2211,7 @@ def propose_forward_teams(
                     continue
 
             # 5. Tri-state gender veto
-            corroborated = sched_confirmed or (bool(o_country and info.get("country") == o_country) and any(_names_compatible(o_name, vn) for vn in v_names if vn))
+            corroborated = sched_confirmed or (bool(o_country and info.get("country") and countries_compatible(o_country, info.get("country"))) and any(_names_compatible(o_name, vn) for vn in v_names if vn))
             if not reep_gender_compatible(meta.gender if meta else None, o_gender, v_gender, corroborated=corroborated):
                 out.veto_counts["gender_or_age_band_veto"] += 1
                 continue
@@ -2017,9 +2228,15 @@ def propose_forward_teams(
                 schedule_votes=sched_cnt,
             )
         else:
-            # Audit-only mode without fixture traits: still check gender/age-band parity with Reep canonical_name
+            # Audit-only mode without fixture traits: enforce age-band, country, AND gender parity (P1-4)!
             r_band = extract_team_age_band(meta.canonical_name) if meta and meta.canonical_name else v_band
             if meta and meta.canonical_name and r_band != v_band:
+                out.veto_counts["gender_or_age_band_veto"] += 1
+                continue
+            if meta and not info["is_national"] and not countries_compatible(meta.country, info.get("country")):
+                out.veto_counts["gender_or_age_band_veto"] += 1
+                continue
+            if meta and ((meta.gender == "women" and v_gender == "men") or (meta.gender == "men" and v_gender == "women")):
                 out.veto_counts["gender_or_age_band_veto"] += 1
                 continue
             vetoes_ok_cnt += 1
@@ -2035,7 +2252,7 @@ def propose_forward_teams(
             )
 
     t_slice = reep_index.slices.get("team")
-    upstream = sum(v for k, v in (t_slice.upstream_opta_overlap if t_slice else {}).items() if k in ("transfermarkt", "uefa", "fifa", "wikidata"))
+    upstream = t_slice.upstream_opta_union if t_slice else 0
     out.funnel = {
         "upstream_reep_intersection": upstream,
         "vega_anchor_eligible": anchor_eligible_cnt,
@@ -2239,10 +2456,11 @@ def propose_forward_players(
             tm_dob=tm_dob,
             vega_names=v_names,
             reep_gender=reep_g,
+            vega_gender=v_gender,
         )
 
     p_slice = reep_index.slices.get("player")
-    upstream = sum(v for k, v in (p_slice.upstream_opta_overlap if p_slice else {}).items() if k in ("transfermarkt", "wikidata"))
+    upstream = p_slice.upstream_opta_union if p_slice else 0
     out.funnel = {
         "upstream_reep_intersection": upstream,
         "vega_anchor_eligible": anchor_eligible_cnt,
@@ -2642,7 +2860,7 @@ def _preview_reverse_transfermarkt(conn, reep_index: ReepIndex) -> dict:
         v_all = team_names.get(tid, set()) | ({tname} if tname else set())
         v_gender = infer_gender_signal(v_all, team_comps.get(tid, set()))
         if meta is not None:
-            if meta.country and tcountry and meta.country != tcountry:
+            if not countries_compatible(meta.country, tcountry):
                 vetoes["gender_or_age_band_veto"] += 1
                 continue
             if meta.gender == "women" and v_gender != "women":
@@ -2661,11 +2879,11 @@ def _preview_reverse_transfermarkt(conn, reep_index: ReepIndex) -> dict:
                 continue
             if pc_cc and tcountry:
                 norm_pc_cc = normalize_country_code(pc_cc) if pc_cc.isalpha() else None
-                if norm_pc_cc and norm_pc_cc != tcountry:
+                if norm_pc_cc and not countries_compatible(norm_pc_cc, tcountry):
                     vetoes["gender_or_age_band_veto"] += 1
                     continue
                 mapped_isos = tm_country_to_iso.get(pc_cc)
-                if mapped_isos and len(mapped_isos) == 1 and tcountry not in mapped_isos:
+                if mapped_isos and len(mapped_isos) == 1 and not any(countries_compatible(m_cc, tcountry) for m_cc in mapped_isos):
                     vetoes["gender_or_age_band_veto"] += 1
                     continue
             if pc_name and v_all:
@@ -2808,21 +3026,27 @@ def stage_reverse_transfermarkt_reads(
     ts = now or datetime.now(timezone.utc)
     plan = _preview_reverse_transfermarkt(conn, reep_index)
 
-    # Enforce true per-day cap across repeated same-day invocations (PN-61)
+    # Enforce true per-day cap across repeated same-day invocations INCLUDING reads completed today (P1-5)
     already_clubs = int(
         conn.execute(
             """SELECT count(*) FROM ops.transfermarkt_reads
-               WHERE kind = 'club' AND priority = 9 AND read_at IS NULL
-                 AND next_due_at >= date_trunc('day', %s::timestamptz)""",
-            (ts,),
+               WHERE kind = 'club' AND priority = 9
+                 AND (
+                   (read_at IS NULL AND next_due_at >= date_trunc('day', %s::timestamptz))
+                   OR read_at >= date_trunc('day', %s::timestamptz)
+                 )""",
+            (ts, ts),
         ).fetchone()[0]
     )
     already_players = int(
         conn.execute(
             """SELECT count(*) FROM ops.transfermarkt_reads
-               WHERE kind = 'profile' AND priority = 9 AND read_at IS NULL
-                 AND next_due_at >= date_trunc('day', %s::timestamptz)""",
-            (ts,),
+               WHERE kind = 'profile' AND priority = 9
+                 AND (
+                   (read_at IS NULL AND next_due_at >= date_trunc('day', %s::timestamptz))
+                   OR read_at >= date_trunc('day', %s::timestamptz)
+                 )""",
+            (ts, ts),
         ).fetchone()[0]
     )
     rem_clubs = max(0, int(max_clubs) - already_clubs)
@@ -2939,6 +3163,17 @@ def _find_stub_merge_candidates(conn, reep_index: ReepIndex) -> list[tuple[str, 
     _, pn55_teams = load_pn55_protected_matches_and_teams(conn)
     team_guard = _load_entity_guard_state(conn, "team")
 
+    team_comps: dict[int, set[str]] = defaultdict(set)
+    for tid_c, cname in conn.execute(
+        """SELECT DISTINCT coalesce(t.merged_into, ts.team_id), c.name
+           FROM core.team_seasons ts
+           JOIN core.competition_seasons cs ON cs.id = ts.competition_season_id
+           JOIN core.competitions c ON c.id = cs.competition_id
+           LEFT JOIN core.teams t ON t.id = ts.team_id"""
+    ):
+        if tid_c and cname:
+            team_comps[tid_c].add(cname)
+
     # Active Opta teams: opta_key -> (tid, is_national, name)
     opta_teams: dict[str, tuple[int, bool, str]] = {}
     for pk, tid, is_nat, tname in conn.execute(
@@ -2971,14 +3206,24 @@ def _find_stub_merge_candidates(conn, reep_index: ReepIndex) -> list[tuple[str, 
             continue
         if prov == "fifa" and not stub_nat:
             continue
+        s_band = extract_team_age_band(stub_name)
+        s_gender = infer_gender_signal([stub_name], team_comps.get(stub_tid, set()))
+        if s_gender == "women":
+            continue
+        if prov == "fifa" and s_band != "senior":
+            continue
         rid, opta_key, err = reep_index.resolve_1to1_detailed("team", prov, pkey, "opta")
         if err is not None or rid is None or opta_key is None:
             continue
         target = opta_teams.get(opta_key)
         if not target:
             continue
-        target_tid, target_nat, _target_name = target
-        if target_tid == stub_tid or target_tid in pn55_teams or target_nat != stub_nat:
+        target_tid, target_nat, target_name = target
+        if target_tid == stub_tid or target_tid in pn55_teams or target_tid in team_guard.blocked_entity_ids or target_nat != stub_nat:
+            continue
+        if extract_team_age_band(target_name) != s_band:
+            continue
+        if infer_gender_signal([target_name], team_comps.get(target_tid, set())) == "women":
             continue
         # Ensure target does not already hold this provider
         has_prov = conn.execute(

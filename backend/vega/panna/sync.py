@@ -77,12 +77,17 @@ def _asset_is_current(
     ).fetchone()
     if not row or row[0] != "ok":
         return False
-    # PN-62: Allow targeted replay of frozen FBref/Understat assets when a newer Reep pin unlocks previously skipped rows.
+    # PN-62 / P1-5: Allow targeted replay of frozen FBref/Understat assets when a newer Reep pin unlocks skipped rows.
+    # Parse exact token (avoiding substring prefix collisions like reep=2026-11-23.1 matching reep=2026-11-23.10!).
     if release_tag in ("fbref-latest", "understat-latest") and reep_stamp:
+        import re as _re
+
         ckpt = row[3] or ""
-        if replay_external and f"reep={reep_stamp}" not in ckpt:
+        m_reep = _re.search(r"(?:^|[:;])reep=([^:;]+)(?:$|[:;])", ckpt)
+        ckpt_stamp = m_reep.group(1) if m_reep else None
+        if replay_external and ckpt_stamp != reep_stamp:
             return False
-        if "reep=" in ckpt and f"reep={reep_stamp}" not in ckpt:
+        if ckpt_stamp is not None and ckpt_stamp != reep_stamp:
             return False
     if sha256 and row[1]:
         return row[1] == sha256
@@ -154,6 +159,7 @@ def run_sync(
     reep_index = None
     reep_projected = False
     opta_keys_added = False
+    ephemeral_scratch: Path | None = None
     try:
         if assets is None:
             assets = discover_github_assets(token=token or os.environ.get("GITHUB_TOKEN"))
@@ -166,7 +172,11 @@ def run_sync(
                 if a["name"] in only or a["release_tag"] in only or classify_asset(a["release_tag"], a["name"]) in only
             ]
 
-        scratch = Path(scratch_dir) if scratch_dir else Path(tempfile.mkdtemp(prefix="vega-panna-scratch-"))
+        if scratch_dir is not None:
+            scratch = Path(scratch_dir)
+        else:
+            scratch = Path(tempfile.mkdtemp(prefix="vega-panna-scratch-"))
+            ephemeral_scratch = scratch
         country_cache = {r[0] for r in conn.execute("SELECT code FROM core.countries")}
         season_cache = {r[0] for r in conn.execute("SELECT id FROM core.seasons")}
         bio_map: dict[str, dict] = {}
@@ -266,6 +276,7 @@ def run_sync(
                     r_proc, r_writ = 0, 0
                 elif handler == "opta_players":
                     r_proc, r_writ, bio_map = load_players_bio(conn, local_path, country_cache)
+                    opta_keys_added = True
                 elif handler == "squads":
                     r_proc, r_writ = load_squads(conn, local_path, country_cache, season_cache)
                 elif handler == "opta_lineups":
@@ -341,6 +352,8 @@ def run_sync(
     finally:
         if reep_files is not None and reep_files.is_ephemeral:
             shutil.rmtree(reep_files.directory, ignore_errors=True)
+        if ephemeral_scratch is not None:
+            shutil.rmtree(ephemeral_scratch, ignore_errors=True)
         if not conn.closed:
             try:
                 conn.execute("SELECT pg_advisory_unlock(hashtextextended('vega_v2_panna_sync', 0))")

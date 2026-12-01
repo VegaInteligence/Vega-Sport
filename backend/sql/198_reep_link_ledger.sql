@@ -36,4 +36,4 @@ CREATE TRIGGER archive_removed_entity_id
 
 REVOKE ALL ON ops.reep_links FROM PUBLIC;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ops.reep_links TO vega_collect;
-GRANT SELECT ON ops.reep_links TO vega_calc, vega_read;
+GRANT SELECT ON ops.reep_links TO vega_calc;
