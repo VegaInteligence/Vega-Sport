@@ -70,6 +70,7 @@ test("a league's page: its standings, its matches, its projection, no bracket", 
   let settled = true;
   const stubs = {
     react: React,
+    "./Icon.jsx": { __esModule: true, default: () => null },
     "./UI.jsx": { Card: ({ children }) => elem("section", null, children), Media: () => null, Pager: () => null,
       Segments: ({ items, value }) => elem("div", { "data-value": value }, items.map(([id, text]) => elem("button", { key: id }, text))),
       AsyncState: ({ resource, children }) => children(resource.value), Empty: ({ children }) => elem("p", null, children),

@@ -95,6 +95,11 @@ test("lineups open the site's player profile and do not offer a provider profile
     },
     "./Charts.jsx": { ShotMap: () => null, XgTimeline: () => null },
     "./MatchLink.jsx": { MatchLink: () => null },
+    "./SelectPill.jsx": {
+      __esModule: true,
+      default: ({ options = [] }) =>
+        e("div", null, options.map((o) => e("span", { key: o.value }, o.label))),
+    },
   };
   const { Lineups } = await loadComponent(
     "dashboard/frontend/src/components/MatchSections.jsx",
@@ -214,6 +219,11 @@ test("match data keeps its analyses and omits the raw provider match profile", a
     },
     "./Charts.jsx": { ShotMap: () => null, XgTimeline: () => null },
     "./MatchLink.jsx": { MatchLink: () => null },
+    "./SelectPill.jsx": {
+      __esModule: true,
+      default: ({ options = [] }) =>
+        e("div", null, options.map((o) => e("span", { key: o.value }, o.label))),
+    },
   };
   const { MatchSections } = await loadComponent(
     "dashboard/frontend/src/components/MatchSections.jsx",

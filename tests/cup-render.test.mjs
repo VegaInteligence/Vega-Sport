@@ -26,6 +26,7 @@ test("cup view identifies the edition and preserves penalty shootouts", async ()
   const Card = ({ title, children }) => elem("section", null, elem("h2", null, title), children);
   const stubs = {
     "react": React,
+    "./Icon.jsx": { __esModule: true, default: () => null },
     "./UI.jsx": { Card, Media: () => null, Pager: () => null, Segments: ({ items }) => elem("div", null, items.map(([id, text]) => elem("button", { key: id }, text))), AsyncState: ({ resource, children }) => children(resource.value), Empty: ({ children }) => elem("p", null, children) },
     "./KnockoutBracket.jsx": { __esModule: true, default: () => elem("div", null, "Tableau éliminatoire") },
     "./NationalFlag.jsx": { __esModule: true, default: () => null },

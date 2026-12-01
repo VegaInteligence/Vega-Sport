@@ -68,6 +68,7 @@ const render = (component, props) => renderToStaticMarkup(h(component, props));
 async function cupComponent(value = { matches: [] }) {
   const stubs = {
     react: React,
+    "./Icon.jsx": { __esModule: true, default: () => null },
     "./UI.jsx": { Card: ({ children }) => h("section", null, children), Media: () => null, Pager: () => null,
       Segments: ({ label, items }) => h("div", { "aria-label": label }, items.map(([id, text]) => h("button", { key: id, "data-view": id }, text))),
       AsyncState: ({ resource, children }) => children(resource.value), Empty: ({ children }) => h("p", null, children) },
