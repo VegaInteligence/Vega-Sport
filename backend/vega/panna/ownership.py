@@ -392,17 +392,10 @@ def _load_player_anchors(conn, pids: list[int]) -> dict[int, dict]:
 
 
 def _names_match_strict(name_a: str | None, name_b: str | None) -> bool:
-    """Strict order-independent player name compatibility (rejects distinct full first names like Mustapha/Mamadou, Aapo/Niilo, Abdulelah/Abdulmalik)."""
+    """Strict order-aware player name compatibility with 3-token East Asian cyclic rotations (PN-46 / PN-63)."""
     if not name_a or not name_b:
         return False
-    if _player_names_compatible(name_a, name_b, same_shirt=False, allow_skeleton=True):
-        return True
-    # Also support East-Asian family-first vs given-first ordering (e.g. 'Min-jae Kim' vs 'Kim Min-Jae', 'Young-woo Seol' vs 'Seol Young-Woo')
-    ta = _name_tokens(name_a)
-    tb = _name_tokens(name_b)
-    if len(ta) >= 2 and len(tb) >= 2 and sorted(ta) == sorted(tb):
-        return True
-    return False
+    return _player_names_compatible(name_a, name_b, same_shirt=False, allow_skeleton=True)
 
 
 def _reliable_full_names(names: list[str | None]) -> list[str]:
@@ -417,11 +410,41 @@ def _reliable_full_names(names: list[str | None]) -> list[str]:
     return out
 
 
+def _pa_check_names(rec: dict) -> tuple[list[str], bool]:
+    """Return (names_to_check, has_reliable_full_pa) excluding abbreviated initials when full names exist (PN-64)."""
+    pa_list = [n for n in (rec.get("pa_names") or []) if n]
+    if not pa_list and rec.get("pitch_keys") and rec.get("name"):
+        pa_list = [rec["name"]]
+    pa_full = [n for n in pa_list if len(_name_tokens(n)) >= 2 and not _is_abbreviated_player_name(n)]
+    if pa_full:
+        return pa_full, True
+    pa_multi = [n for n in pa_list if len(_name_tokens(n)) >= 2]
+    return (pa_multi if pa_multi else pa_list), False
+
+
+def _pa_name_matches_bio(rec: dict, okey: str, bio_by_okey: dict[str, dict]) -> bool:
+    """True when the player's PitchAPI (or fallback core) name positively matches `okey`'s Opta bio."""
+    bio = bio_by_okey.get(okey)
+    if not bio:
+        return False
+    bio_full = bio.get("full_name")
+    bio_disp = bio.get("player_name")
+    if bio_full and not _is_abbreviated_player_name(bio_full):
+        bio_names = [bio_full]
+    else:
+        bio_names = [n for n in (bio_full, bio_disp) if n]
+    if not bio_names:
+        return False
+    pa_check, _ = _pa_check_names(rec)
+    return bool(pa_check and any(_names_match_strict(pn, bn) for pn in pa_check for bn in bio_names))
+
+
 def _anchor_bio_compat(rec: dict, okey: str, bio_by_okey: dict[str, dict]) -> bool | None:
     """Check whether a player's non-Opta identity anchors (Transfermarkt + PitchAPI spelling) are compatible with an Opta bio.
 
-    Evaluates Transfermarkt and PitchAPI independently (Astra P1-1): a matching PitchAPI spelling NEVER masks a
-    contradictory Transfermarkt profile (returns None when independent sources disagree so merges defer).
+    Evaluates Transfermarkt and PitchAPI independently (Astra P1-1): a matching full PitchAPI spelling NEVER masks a
+    contradictory Transfermarkt profile (returns None when independent sources disagree so merges defer), while an
+    abbreviated PitchAPI initial compatible with Transfermarkt NEVER masks tm_ok=False (PN-64).
     Returns True (confirmed compatible), False (contradicts), or None (insufficient or ambiguous).
     """
     bio = bio_by_okey.get(okey)
@@ -451,11 +474,7 @@ def _anchor_bio_compat(rec: dict, okey: str, bio_by_okey: dict[str, dict]) -> bo
     )
 
     tm_name = rec.get("tm_name")
-    pa_list = [n for n in (rec.get("pa_names") or []) if n]
-    if not pa_list and rec.get("pitch_keys") and rec.get("name"):
-        pa_list = [rec["name"]]
-    pa_multi = [n for n in pa_list if len(_name_tokens(n)) >= 2]
-    pa_check = pa_multi if pa_multi else pa_list
+    pa_check, pa_has_full = _pa_check_names(rec)
 
     tm_ok: bool | None = (
         any(_names_match_strict(tm_name, bn) for bn in bio_names)
@@ -469,6 +488,15 @@ def _anchor_bio_compat(rec: dict, okey: str, bio_by_okey: dict[str, dict]) -> bo
     )
     if tm_ok is None and pa_ok is None:
         return None
+    # PN-64: If PitchAPI only has abbreviated/1-token spelling(s) that are all compatible with a full tm_name
+    # (e.g. PA='Á. Benítez' + TM='Ángel Benítez'), the abbreviated PA initial cannot mask tm_ok=False!
+    if tm_ok is False and pa_ok is True and not pa_has_full and tm_name:
+        if (
+            len(_name_tokens(tm_name)) >= 2
+            and not _is_abbreviated_player_name(tm_name)
+            and all(_names_match_strict(tm_name, pn) for pn in pa_check)
+        ):
+            return False
     # Contradictory independent sources (e.g. TM='Milan Novotny' vs PitchAPI='Tomas Soucek'): NEVER return True!
     if (tm_ok is True and pa_ok is False) or (tm_ok is False and pa_ok is True):
         return None
@@ -566,7 +594,13 @@ def _best_canonical_name(rec: dict, bio: dict | None) -> str | None:
     if rec.get("tm_name"):
         return _strip_invisible_chars(rec["tm_name"])
     if bio:
-        cand = bio.get("player_name") or bio.get("full_name")
+        disp = bio.get("player_name")
+        full = bio.get("full_name")
+        if disp and not _is_abbreviated_player_name(disp):
+            return _strip_invisible_chars(disp)
+        if full and not _is_abbreviated_player_name(full):
+            return _strip_invisible_chars(full)
+        cand = disp or full
         if cand:
             return _strip_invisible_chars(cand)
     return _strip_invisible_chars(rec.get("name")) if rec.get("name") else None
@@ -2344,6 +2378,164 @@ def _repair_player_ownership_impl(
             Path(opta_lineups_path), current_opta_matches, opta_teams, watched_okeys, return_starter_coverage=True,
         )
         okey_mids: dict[str, set[int]] = {ok: {vmid for (vmid, _vt) in apps} for ok, apps in okey_apps.items()}
+        # PN-65: Independent PitchAPI match membership (current pitchapi match key UNION PitchAPI lineups provenance,
+        # intentionally independent of Opta family_provenance overwrite during ingest.py dual-provider sync!).
+        pitch_mids_all: set[int] = {
+            int(r[0])
+            for r in conn.execute(
+                """SELECT entity_id FROM core.provider_ids
+                   WHERE entity_type = 'match' AND provider = 'pitchapi' AND is_current
+                   UNION
+                   SELECT match_id FROM ops.family_provenance
+                   WHERE family = 'lineups' AND provider = 'pitchapi'"""
+            ).fetchall()
+        }
+
+        def _load_player_pitch_slots(db, pids: list[int], pitch_mids_set: set[int]) -> dict[int, list[tuple[int, int, int]]]:
+            out: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
+            if not pids or not pitch_mids_set:
+                return out
+            for pid_r, mid_r, tid_r, sh_r in db.execute(
+                """SELECT player_id, match_id, team_id, shirt_number
+                   FROM core.lineup_players
+                   WHERE player_id = ANY(%s) AND shirt_number > 0 AND season_id >= 2021""",
+                (pids,),
+            ).fetchall():
+                if int(mid_r) in pitch_mids_set:
+                    out[int(pid_r)].append((int(mid_r), int(tid_r), int(sh_r)))
+            return out
+
+        def _count_pitch_match_overlap(
+            slots_p: list[tuple[int, int, int]],
+            k_h_c: str,
+            k_v_c: str,
+            *,
+            allowed_mids: set[int] | None = None,
+            live_match_map: dict[int, tuple[int | None, int | None, set[str]]] | None = None,
+        ) -> tuple[int, int]:
+            """Count distinct attested PitchAPI matches where a player's (mid, tid, sh) matches raw Opta k_h vs k_v."""
+            kh_a = okey_apps.get(k_h_c, {})
+            kv_a = okey_apps.get(k_v_c, {})
+            pm_kh_m: set[int] = set()
+            pm_kv_m: set[int] = set()
+            for mid_r, tid_r, sh_r in slots_p:
+                if mid_r not in attested_mids or sh_r <= 0:
+                    continue
+                if allowed_mids is not None and mid_r not in allowed_mids:
+                    continue
+                if live_match_map is not None:
+                    mi_l = live_match_map.get(mid_r)
+                    if mi_l is None or tid_r not in (mi_l[0], mi_l[1]):
+                        continue
+                else:
+                    pm_i = mid_to_planned_match.get(mid_r)
+                    if pm_i is None or tid_r not in (pm_i[1], pm_i[2]):
+                        continue
+                kh_m = kh_a.get((mid_r, tid_r))
+                kv_m = kv_a.get((mid_r, tid_r))
+                if kh_m is not None and kh_m != _CONFLICT_RAW_APP and kh_m[0] == sh_r:
+                    pm_kh_m.add(mid_r)
+                if kv_m is not None and kv_m != _CONFLICT_RAW_APP and kv_m[0] == sh_r:
+                    pm_kv_m.add(mid_r)
+            return len(pm_kh_m), len(pm_kv_m)
+
+        def _classify_pass1_hijack(
+            c_rec_p: dict,
+            d_rec_p: dict,
+            k_h_p: str,
+            k_v_p: str,
+            is_po_vs_po_p: bool,
+            same_sh_p: int,
+            attested_kv_p: int,
+            pm_kh_p: int,
+            pm_kv_p: int,
+        ) -> str | None:
+            """Classify a Pass 1 hijack candidate into anchor_contradiction, pitch_overlap_tiebreak, or wrong_tm_homonym (PN-65)."""
+            if attested_kv_p < 3:
+                return None
+            ckh = _anchor_bio_compat(c_rec_p, k_h_p, bio_by_okey)
+            ckv = _anchor_bio_compat(c_rec_p, k_v_p, bio_by_okey)
+            d_kv_ok = (not is_po_vs_po_p) or (_anchor_bio_compat(d_rec_p, k_v_p, bio_by_okey) is True)
+
+            # Mode A: Classic anchor contradiction (covers PN-63 patronymic fix + PN-64 abbreviated PA fix too)
+            if ckh is False and ckv is True and d_kv_ok:
+                return "anchor_contradiction"
+
+            bio_h_p = bio_by_okey.get(k_h_p) or {}
+            bio_v_p = bio_by_okey.get(k_v_p) or {}
+
+            # Mode B: PitchAPI-match overlap tie-breaker for exact homonyms / NULL-DOB subsets (e.g. 44136, 30362, 11072)
+            # Guard against splitting genuine same-person dual-Opta aliases whose k_h only appeared in Opta-only cups!
+            if ckh is not False and ckv is True and d_kv_ok and pm_kh_p == 0:
+                if (pm_kv_p >= 3 and attested_kv_p == same_sh_p) or pm_kv_p >= 5:
+                    same_person_dual_opta = (
+                        not is_po_vs_po_p
+                        and bio_h_p.get("dob") is not None
+                        and bio_v_p.get("dob") is not None
+                        and abs((bio_h_p["dob"] - bio_v_p["dob"]).days) <= 1
+                        and _names_match_strict(
+                            bio_h_p.get("full_name") or bio_h_p.get("player_name"),
+                            bio_v_p.get("full_name") or bio_v_p.get("player_name"),
+                        )
+                        and (min(k_h_p, k_v_p), max(k_h_p, k_v_p)) not in raw_colisted_okeys
+                    )
+                    if not same_person_dual_opta:
+                        return "pitch_overlap_tiebreak"
+
+            # Mode C: Both TM AND Opta k_h attached to a wrong older/younger homonym (e.g. 13713 Gonzalo García 1983 vs 2004),
+            # while PitchAPI name matches k_v AND >= 10 independent PitchAPI matches exclusively attest k_v (pm_kh == 0)!
+            tm_dob_p = c_rec_p.get("tm_dob")
+            bh_dob_p = bio_h_p.get("dob")
+            bv_dob_p = bio_v_p.get("dob")
+            if (
+                not is_po_vs_po_p
+                and pm_kh_p == 0
+                and pm_kv_p >= 10
+                and attested_kv_p >= 10
+                and _pa_name_matches_bio(c_rec_p, k_v_p, bio_by_okey)
+                and tm_dob_p is not None
+                and bv_dob_p is not None
+                and abs((tm_dob_p - bv_dob_p).days) > 730
+                and (bh_dob_p is None or abs((tm_dob_p - bh_dob_p).days) <= 1)
+            ):
+                return "wrong_tm_homonym"
+            return None
+
+        def _pass2_pitch_overlap_blocks(
+            cand_rec_p: dict,
+            ckey_p: str,
+            wkey_p: str,
+            pm_kh_p: int,
+            pm_kv_p: int,
+        ) -> bool:
+            """Fail-closed Pass 2 safety belt (PN-65): NEVER purge Opta rows when independent PitchAPI-match overlap
+            points to witness `wkey_p` (unhandled hijack or dual-Opta alias), unless `wkey_p` is bio-incompatible with
+            both the candidate's anchors AND PitchAPI spelling (true contamination like 48569 A. Talal or 63161 twins)."""
+            if pm_kv_p <= 0:
+                return False
+            ckv = _anchor_bio_compat(cand_rec_p, wkey_p, bio_by_okey)
+            kv_bio_plausible = (ckv is not False) or _pa_name_matches_bio(cand_rec_p, wkey_p, bio_by_okey)
+            if not kv_bio_plausible:
+                return False
+            if pm_kv_p > pm_kh_p or (pm_kv_p > 0 and pm_kh_p == 0):
+                return True
+            if pm_kh_p > 0 and pm_kv_p > 0:
+                bio_c_p = bio_by_okey.get(ckey_p) or {}
+                bio_w_p = bio_by_okey.get(wkey_p) or {}
+                if (
+                    _names_match_strict(
+                        bio_c_p.get("full_name") or bio_c_p.get("player_name"),
+                        bio_w_p.get("full_name") or bio_w_p.get("player_name"),
+                    )
+                    and not (
+                        bio_c_p.get("dob") is not None
+                        and bio_w_p.get("dob") is not None
+                        and abs((bio_c_p["dob"] - bio_w_p["dob"]).days) > 1
+                    )
+                ):
+                    return True
+            return False
+
         summary["attested_matches"] = len(attested_mids)
         _olog(
             "lineups_scanned",
@@ -2441,6 +2633,7 @@ def _repair_player_ownership_impl(
             and anchors[p1]["opta_key"] != anchors[p2]["opta_key"]
         ]
         shared_db_slots: dict[tuple[int, int], list[tuple[int, int, int, bool | None, bool | None]]] = defaultdict(list)
+        p1_pitch_slots: dict[int, list[tuple[int, int, int]]] = {}
         if p1_cand_pairs:
             p1_a = [a for a, _b in p1_cand_pairs]
             p1_b = [b for _a, b in p1_cand_pairs]
@@ -2454,6 +2647,8 @@ def _repair_player_ownership_impl(
                 (p1_a, p1_b),
             ).fetchall():
                 shared_db_slots[(pa, pb)].append((mid, tid, sh, sta, stb))
+            p1_pitch_pids = sorted({pid for a, b in p1_cand_pairs for pid in (a, b) if anchors[pid]["pitch_keys"]})
+            p1_pitch_slots = _load_player_pitch_slots(conn, p1_pitch_pids, pitch_mids_all)
 
         hijack_plans: list[dict] = []
         used_hijack_c: set[int] = set()
@@ -2477,15 +2672,7 @@ def _repair_player_ownership_impl(
                     continue
                 k_h = c_rec["opta_key"]
                 k_v = d_rec["opta_key"]
-                # Core proof: c_pid's non-Opta anchors CONTRADICT k_h AND POSITIVELY MATCH k_v!
-                if _anchor_bio_compat(c_rec, k_h, bio_by_okey) is not False:
-                    continue
-                if _anchor_bio_compat(c_rec, k_v, bio_by_okey) is not True:
-                    continue
                 is_po_vs_po = bool(d_rec["pitch_keys"])
-                # For PO_vs_PO: require d_rec's own anchors to POSITIVELY match k_v (is True, not just is not False!)
-                if is_po_vs_po and _anchor_bio_compat(d_rec, k_v, bio_by_okey) is not True:
-                    continue
                 # Intersect the EXACT DB shared-shirt (mid, tid, sh, slot) matches with k_v's attested parquet rows!
                 kv_apps = okey_apps.get(k_v, {})
                 kh_apps = okey_apps.get(k_h, {})
@@ -2514,12 +2701,21 @@ def _repair_player_ownership_impl(
                 attested_kv_exact = len(attested_kv_mids)
                 if attested_kv_exact < 3:
                     continue
+                pm_kh, pm_kv = _count_pitch_match_overlap(p1_pitch_slots.get(c_pid, []), k_h, k_v)
+                hijack_mode = _classify_pass1_hijack(
+                    c_rec, d_rec, k_h, k_v, is_po_vs_po, same_sh, attested_kv_exact, pm_kh, pm_kv,
+                )
+                if hijack_mode is None:
+                    continue
                 hijack_plans.append({
                     "c_pid": c_pid,
                     "d_pid": d_pid,
                     "k_h": k_h,
                     "k_v": k_v,
                     "is_po_vs_po": is_po_vs_po,
+                    "hijack_mode": hijack_mode,
+                    "pm_kh": pm_kh,
+                    "pm_kv": pm_kv,
                     "same_sh": same_sh,
                     "attested_kv": attested_kv_exact,
                     "c_name": c_rec["name"],
@@ -2692,6 +2888,7 @@ def _repair_player_ownership_impl(
                             with conn.cursor() as cur:
                                 # Consistent lock order: sorted core.matches FOR NO KEY UPDATE -> sorted core.players FOR NO KEY UPDATE!
                                 live_match_info: dict[int, tuple[int | None, int | None, set[str]]] = {}
+                                live_pitch_mids_p1: set[int] = set()
                                 if lock_mids:
                                     cur.execute("SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE", (lock_mids,))
                                     for m_id_l, h_id_l, a_id_l, om_key_l in cur.execute(
@@ -2708,6 +2905,15 @@ def _repair_player_ownership_impl(
                                             live_match_info[int(m_id_l)] = (h_id_l, a_id_l, {om_key_l})
                                         else:
                                             prev_mi[2].add(om_key_l)
+                                    for (pm_id_l,) in cur.execute(
+                                        """SELECT entity_id FROM core.provider_ids
+                                           WHERE entity_type = 'match' AND provider = 'pitchapi' AND is_current AND entity_id = ANY(%s)
+                                           UNION
+                                           SELECT match_id FROM ops.family_provenance
+                                           WHERE family = 'lineups' AND provider = 'pitchapi' AND match_id = ANY(%s)""",
+                                        (lock_mids, lock_mids),
+                                    ).fetchall():
+                                        live_pitch_mids_p1.add(int(pm_id_l))
                                 live = {
                                     r[0]: r[1]
                                     for r in cur.execute(
@@ -2735,17 +2941,14 @@ def _repair_player_ownership_impl(
                                         if (
                                             not lc_rec or not ld_rec or not lc_rec["pitch_keys"]
                                             or bool(ld_rec["pitch_keys"]) != bool(plan["is_po_vs_po"])
-                                            or _anchor_bio_compat(lc_rec, k_h, bio_by_okey) is not False
-                                            or _anchor_bio_compat(lc_rec, k_v, bio_by_okey) is not True
-                                            or (plan["is_po_vs_po"] and _anchor_bio_compat(ld_rec, k_v, bio_by_okey) is not True)
                                         ):
                                             outcome = "skip"
                                         else:
                                             c_rec = lc_rec
                                             d_rec = ld_rec
-                                            # Astra P0-1 + R5 P0-1: Re-verify live Opta match key binding & participating teams
-                                            # AND re-measure >= 3 distinct qualifying raw-attested (team_id, shirt_number, is_starter)
-                                            # agreements UNDER the match & player locks before rebinding either identity!
+                                            # Astra P0-1 + R5 P0-1 + PN-65: Re-verify live Opta match key binding, participating teams,
+                                            # >= 3 distinct qualifying raw-attested (team_id, shirt_number, is_starter) agreements,
+                                            # AND live PitchAPI-match overlap hijack classification UNDER the match & player locks!
                                             live_attested_lock_mids = {
                                                 int(mid_l)
                                                 for mid_l in lock_mids
@@ -2789,7 +2992,40 @@ def _repair_player_ownership_impl(
                                                 if lc_st != ld_st or kv_st != ld_st:
                                                     continue
                                                 live_attested_kv_mids.add(int(lm_id))
-                                            if len(live_attested_kv_mids) < 3:
+                                            live_c_pitch_slots = (
+                                                [
+                                                    (int(rm), int(rt), int(rsh))
+                                                    for rm, rt, rsh in cur.execute(
+                                                        """SELECT match_id, team_id, shirt_number
+                                                           FROM core.lineup_players
+                                                           WHERE player_id = %s AND shirt_number > 0 AND season_id >= 2021
+                                                             AND match_id = ANY(%s)""",
+                                                        (c_pid, lock_mids),
+                                                    ).fetchall()
+                                                    if int(rm) in live_pitch_mids_p1
+                                                ]
+                                                if lock_mids and live_pitch_mids_p1
+                                                else []
+                                            )
+                                            live_pm_kh, live_pm_kv = _count_pitch_match_overlap(
+                                                live_c_pitch_slots,
+                                                k_h,
+                                                k_v,
+                                                allowed_mids=live_attested_lock_mids,
+                                                live_match_map=live_match_info,
+                                            )
+                                            live_hijack_mode = _classify_pass1_hijack(
+                                                lc_rec,
+                                                ld_rec,
+                                                k_h,
+                                                k_v,
+                                                bool(plan["is_po_vs_po"]),
+                                                len(live_slots),
+                                                len(live_attested_kv_mids),
+                                                live_pm_kh,
+                                                live_pm_kv,
+                                            )
+                                            if len(live_attested_kv_mids) < 3 or live_hijack_mode != plan["hijack_mode"]:
                                                 outcome = "skip"
                                             else:
                                                 # Astra P0-2 + R5 P0-1: Rebuild BOTH players' current & historical Opta key sets and
@@ -2990,8 +3226,52 @@ def _repair_player_ownership_impl(
                                         (h_pid_tx, k_h),
                                     )
 
+                                    # 3b. PN-65 wrong_tm_homonym (e.g. 13713 Gonzalo García 1983 vs 2004): detach/move the wrong
+                                    #     homonym Transfermarkt link onto h_pid_tx, record identity_review, and restore c_pid DOB to k_v!
+                                    if plan["hijack_mode"] == "wrong_tm_homonym":
+                                        tm_keys_detach = list(c_rec.get("tm_keys") or [])
+                                        if tm_keys_detach:
+                                            h_has_tm = bool(
+                                                cur.execute(
+                                                    "SELECT EXISTS (SELECT 1 FROM core.provider_ids WHERE entity_type='player' AND provider='transfermarkt' AND entity_id=%s AND is_current)",
+                                                    (h_pid_tx,),
+                                                ).fetchone()[0]
+                                            )
+                                            bh_dob_w = bio_h.get("dob")
+                                            bh_names_w = [n for n in (bio_h.get("full_name"), bio_h.get("player_name")) if n]
+                                            tm_matches_h = (
+                                                (bh_dob_w is None or (c_rec.get("tm_dob") is not None and abs((c_rec["tm_dob"] - bh_dob_w).days) <= 1))
+                                                and (not c_rec.get("tm_name") or not bh_names_w or any(_names_match_strict(c_rec["tm_name"], bn) for bn in bh_names_w))
+                                            )
+                                            for tmk in tm_keys_detach:
+                                                set_cur_tm = bool(tm_matches_h and not h_has_tm)
+                                                cur.execute(
+                                                    """UPDATE core.provider_ids
+                                                       SET entity_id = %s, is_current = %s, updated_at = now()
+                                                       WHERE entity_type = 'player' AND provider = 'transfermarkt'
+                                                         AND provider_key = %s AND entity_id = %s""",
+                                                    (h_pid_tx, set_cur_tm, tmk, c_pid),
+                                                )
+                                                if set_cur_tm:
+                                                    h_has_tm = True
+                                            record_review(
+                                                cur, "player", "transfermarkt", f"wrong_homonym_tm:{c_pid}:{h_pid_tx}",
+                                                plan["c_name"] or str(c_pid), [c_pid, h_pid_tx], "WRONG_HOMONYM_TM_DETACHED",
+                                                context=f"k_h={k_h};k_v={k_v};tm_keys={','.join(tm_keys_detach)};tm_dob={c_rec.get('tm_dob')};kv_dob={bio_v.get('dob')}",
+                                            )
+                                        if bio_v.get("dob") is not None:
+                                            cur.execute(
+                                                "UPDATE core.players SET birth_date = %s, updated_at = now() WHERE id = %s",
+                                                (bio_v["dob"], c_pid),
+                                            )
+
                                     # 4. Restore victim c_pid name, clean foreign hijacker alias, restore double-anchored DOB
-                                    restored_name = _best_canonical_name(c_rec, bio_v)
+                                    c_rec_for_name = (
+                                        {**c_rec, "tm_name": None, "tm_dob": None}
+                                        if plan["hijack_mode"] == "wrong_tm_homonym"
+                                        else c_rec
+                                    )
+                                    restored_name = _best_canonical_name(c_rec_for_name, bio_v)
                                     if restored_name and restored_name != c_rec["name"]:
                                         cur.execute("UPDATE core.players SET name = %s, updated_at = now() WHERE id = %s", (restored_name, c_pid))
                                     for bad_alias in list(c_rec.get("opta_enames") or []):
@@ -3156,6 +3436,7 @@ def _repair_player_ownership_impl(
 
         # Free Pass 1 data structures not needed downstream
         shared_db_slots.clear()
+        p1_pitch_slots.clear()
         pair_rows.clear()
         anchors.clear()
 
@@ -3198,6 +3479,22 @@ def _repair_player_ownership_impl(
                 Path(opta_lineups_path), current_opta_matches, opta_teams, watched_okeys, return_starter_coverage=True,
             )
             okey_mids = {ok: {vmid for (vmid, _vt) in apps} for ok, apps in okey_apps.items()}
+        recheck_pitch_pids = sorted(pid for pid, rec in recheck_anchors.items() if rec.get("pitch_keys"))
+        recheck_pitch_slots = _load_player_pitch_slots(conn, recheck_pitch_pids, pitch_mids_all) if recheck_pitch_pids else {}
+        p2_plan_ov_cache: dict[tuple[int, str, str], tuple[int, int]] = {}
+
+        def _p2_plan_pitch_blocks(cand_pid: int, cand_rec: dict, ckey_c: str, wkey_c: str) -> bool:
+            if not cand_rec.get("pitch_keys"):
+                return False
+            c_slots = recheck_pitch_slots.get(cand_pid)
+            if not c_slots:
+                return False
+            ck = (cand_pid, ckey_c, wkey_c)
+            pm_ov = p2_plan_ov_cache.get(ck)
+            if pm_ov is None:
+                pm_ov = _count_pitch_match_overlap(c_slots, ckey_c, wkey_c)
+                p2_plan_ov_cache[ck] = pm_ov
+            return _pass2_pitch_overlap_blocks(cand_rec, ckey_c, wkey_c, pm_ov[0], pm_ov[1])
 
         def _player_absent_from_match(rec: dict, mid: int) -> bool:
             """True ONLY when NONE of the player's current OR historical Opta keys appear on ANY team of `mid`."""
@@ -3222,6 +3519,7 @@ def _repair_player_ownership_impl(
         stamp_by_pid: dict[int, tuple[str, set[tuple[int, int]]]] = {}
         affirmative_key_conflicts: dict[tuple[int, int], tuple[int, str, str]] = {}
         shirt_fixes_by_pid: dict[int, dict[tuple[int, int, int], tuple[int, int, int, str, str]]] = defaultdict(dict)
+        purged_witness_dobs_by_pid: dict[int, set[date]] = defaultdict(set)
 
         for sid, mid, tid, sh, p1, st1, okey1, p2, st2, okey2 in recheck_rows:
             if mid not in attested_mids:
@@ -3241,6 +3539,10 @@ def _repair_player_ownership_impl(
             p1_owns = app1 is not None and app1 != _CONFLICT_RAW_APP and app1[0] == sh
             p2_owns = app2 is not None and app2 != _CONFLICT_RAW_APP and app2[0] == sh
             if p1_owns and not p2_owns:
+                if dry_run and p2 in used_hijack_c:
+                    continue
+                if _p2_plan_pitch_blocks(p2, r2, k2, k1):
+                    continue
                 if _player_absent_from_match(r2, mid):
                     # Astra P0-2: Require complete starting XI coverage AND explicit starter status on BOTH witness & contaminated row!
                     # NEVER purge substitutes (is_starter=False, even on partial benches) or unknown status (is_starter=NULL)!
@@ -3258,6 +3560,10 @@ def _repair_player_ownership_impl(
                     if raw_sh2 is not None and raw_sh2 != sh and _anchor_bio_compat(r2, k2, bio_by_okey) is not False and not _has_bio_dob_conflict(r2, k2, bio_by_okey):
                         shirt_fixes_by_pid[p2][(sid, mid, tid)] = (sh, raw_sh2, p1, k2, k1)
             elif p2_owns and not p1_owns:
+                if dry_run and p1 in used_hijack_c:
+                    continue
+                if _p2_plan_pitch_blocks(p1, r1, k1, k2):
+                    continue
                 if _player_absent_from_match(r1, mid):
                     if st1 is not True or app2[1] is not True or (mid, tid) not in mt_complete_starters:
                         continue
@@ -3271,6 +3577,16 @@ def _repair_player_ownership_impl(
                     raw_sh1 = _player_raw_shirt_on_team(r1, mid, tid)
                     if raw_sh1 is not None and raw_sh1 != sh and _anchor_bio_compat(r1, k1, bio_by_okey) is not False and not _has_bio_dob_conflict(r1, k1, bio_by_okey):
                         shirt_fixes_by_pid[p1][(sid, mid, tid)] = (sh, raw_sh1, p2, k1, k2)
+
+        recheck_pitch_slots.clear()
+        p2_plan_ov_cache.clear()
+
+        if dry_run and purge_by_pid:
+            for cpid, entries in purge_by_pid.items():
+                for _wpid, wkey, _ckey, _tid, _sh in entries.values():
+                    w_dob = (bio_by_okey.get(wkey) or {}).get("dob")
+                    if w_dob is not None:
+                        purged_witness_dobs_by_pid[cpid].add(w_dob)
 
         summary["contaminated_players_found"] = len(purge_by_pid)
         summary["contaminated_rows_found"] = sum(len(v) for v in purge_by_pid.values())
@@ -3361,6 +3677,29 @@ def _repair_player_ownership_impl(
                                     if is_cur_p:
                                         live_opta_cur[int(eid_p)].add(pkey_p)
                                 live_c_anc = _load_player_anchors(cur, [cpid]).get(cpid)
+                                live_c_pitch_slots2: list[tuple[int, int, int]] = []
+                                if live_c_anc and live_c_anc.get("pitch_keys"):
+                                    live_c_pitch_slots2 = [
+                                        (int(rm), int(rt), int(rsh))
+                                        for rm, rt, rsh in cur.execute(
+                                            """SELECT lp.match_id, lp.team_id, lp.shirt_number
+                                               FROM core.lineup_players lp
+                                               WHERE lp.player_id = %s AND lp.shirt_number > 0 AND lp.season_id >= 2021
+                                                 AND (
+                                                   EXISTS (
+                                                     SELECT 1 FROM core.provider_ids pi
+                                                     WHERE pi.entity_type = 'match' AND pi.provider = 'pitchapi'
+                                                       AND pi.entity_id = lp.match_id AND pi.is_current
+                                                   )
+                                                   OR EXISTS (
+                                                     SELECT 1 FROM ops.family_provenance fp
+                                                     WHERE fp.match_id = lp.match_id AND fp.family = 'lineups' AND fp.provider = 'pitchapi'
+                                                   )
+                                                 )""",
+                                            (cpid,),
+                                        ).fetchall()
+                                    ]
+                                p2_live_ov_cache: dict[tuple[str, str], tuple[int, int]] = {}
 
                                 sids_all = [int(s) for s, _m in sid_mids]
                                 live_old_rows = {
@@ -3411,6 +3750,14 @@ def _repair_player_ownership_impl(
                                         or _has_bio_dob_conflict(live_c_anc, ckey, bio_by_okey)
                                     ):
                                         continue
+                                    if live_c_pitch_slots2:
+                                        ov_k2 = (ckey, wkey)
+                                        pm_ov2 = p2_live_ov_cache.get(ov_k2)
+                                        if pm_ov2 is None:
+                                            pm_ov2 = _count_pitch_match_overlap(live_c_pitch_slots2, ckey, wkey)
+                                            p2_live_ov_cache[ov_k2] = pm_ov2
+                                        if _pass2_pitch_overlap_blocks(live_c_anc, ckey, wkey, pm_ov2[0], pm_ov2[1]):
+                                            continue
                                     if any(ck not in watched_okeys for ck in c_live_keys):
                                         continue
                                     if any(m in okey_mids.get(ck, ()) for ck in c_live_keys):
@@ -3672,6 +4019,9 @@ def _repair_player_ownership_impl(
                         if mutated_tx:
                             for s_v, m_v, w_v, wk_v in verified_active_tx:
                                 verified_stamps_by_pid.setdefault(w_v, (wk_v, set()))[1].add((s_v, m_v))
+                                w_dob_v = (bio_by_okey.get(wk_v) or {}).get("dob")
+                                if w_dob_v is not None:
+                                    purged_witness_dobs_by_pid[cpid].add(w_dob_v)
                             summary["contaminated_rows_purged"] += purged_lp_tx
                             fact_changed_pids.update(eff_pids_tx)
                             fact_touched_mids.update(changed_mids_tx)
@@ -3752,6 +4102,29 @@ def _repair_player_ownership_impl(
                                 ).fetchall():
                                     live_cur_sh[int(eid_s)].add(pkey_s)
                                 live_c_anc_sh = _load_player_anchors(cur, [cpid]).get(cpid)
+                                live_c_pitch_slots_sh: list[tuple[int, int, int]] = []
+                                if live_c_anc_sh and live_c_anc_sh.get("pitch_keys"):
+                                    live_c_pitch_slots_sh = [
+                                        (int(rm), int(rt), int(rsh))
+                                        for rm, rt, rsh in cur.execute(
+                                            """SELECT lp.match_id, lp.team_id, lp.shirt_number
+                                               FROM core.lineup_players lp
+                                               WHERE lp.player_id = %s AND lp.shirt_number > 0 AND lp.season_id >= 2021
+                                                 AND (
+                                                   EXISTS (
+                                                     SELECT 1 FROM core.provider_ids pi
+                                                     WHERE pi.entity_type = 'match' AND pi.provider = 'pitchapi'
+                                                       AND pi.entity_id = lp.match_id AND pi.is_current
+                                                   )
+                                                   OR EXISTS (
+                                                     SELECT 1 FROM ops.family_provenance fp
+                                                     WHERE fp.match_id = lp.match_id AND fp.family = 'lineups' AND fp.provider = 'pitchapi'
+                                                   )
+                                                 )""",
+                                            (cpid,),
+                                        ).fetchall()
+                                    ]
+                                sh_live_ov_cache: dict[tuple[str, str], tuple[int, int]] = {}
                                 live_fam_prov, live_pitch = _load_match_family_provenance(cur, fix_mids)
                                 for (sid, mid, tid), (old_sh, new_sh, wpid, ckey_s, wkey_s) in sorted(fix_map.items()):
                                     if live_p.get(wpid) is not None:
@@ -3773,6 +4146,14 @@ def _repair_player_ownership_impl(
                                         or _has_bio_dob_conflict(live_c_anc_sh, ckey_s, bio_by_okey)
                                     ):
                                         continue
+                                    if live_c_pitch_slots_sh:
+                                        ov_ks = (ckey_s, wkey_s)
+                                        pm_ovs = sh_live_ov_cache.get(ov_ks)
+                                        if pm_ovs is None:
+                                            pm_ovs = _count_pitch_match_overlap(live_c_pitch_slots_sh, ckey_s, wkey_s)
+                                            sh_live_ov_cache[ov_ks] = pm_ovs
+                                        if _pass2_pitch_overlap_blocks(live_c_anc_sh, ckey_s, wkey_s, pm_ovs[0], pm_ovs[1]):
+                                            continue
                                     if not _is_opta_owned(mid, "lineups", live_fam_prov, live_pitch):
                                         continue
                                     w_still = cur.execute(
@@ -4316,6 +4697,8 @@ def _repair_player_ownership_impl(
             valid_g: dict[tuple[int, int], int] = {}
 
             for o_pid, po_pid, same_sh, measured_slots, slot_eq in g_rows:
+                if dry_run and (o_pid in used_hijack_d or po_pid in used_hijack_c):
+                    continue
                 ro, rpo = g_anchors.get(o_pid), g_anchors.get(po_pid)
                 if not ro or not rpo:
                     continue
@@ -4503,6 +4886,7 @@ def _repair_player_ownership_impl(
 
         # Free large Pass 1-4 caches BEFORE Pass 5 profile scan (4 GB Fargate RSS safety!)
         attested_mids.clear()
+        pitch_mids_all.clear()
         mt_has_sub.clear()
         mt_complete_starters.clear()
         okey_apps.clear()
@@ -4566,8 +4950,8 @@ def _repair_player_ownership_impl(
                     summary["status"] = "incomplete"
                     break
 
-        # 5b. Keyset-streamed stuck hijacked names + double-anchored DOBs (10,000 rows per chunk!)
-        def _eval_profile_row(pname, pdob, tm_name, tm_dob, okey, pa_names, opta_names):
+        # 5b. Keyset-streamed stuck hijacked names + double-anchored & witness-contaminated DOBs (10,000 rows per chunk!)
+        def _eval_profile_row(pid, pname, pdob, tm_name, tm_dob, okey, pa_names, opta_names):
             bio = bio_by_okey.get(okey) if okey else None
             bio_full = bio.get("full_name") if bio else None
             bio_disp = bio.get("player_name") if bio else None
@@ -4576,6 +4960,27 @@ def _repair_player_ownership_impl(
             dob_fix = None
             if tm_dob is not None and bio_dob is not None and tm_dob == bio_dob:
                 if pdob is not None and abs((pdob - tm_dob).days) > 1:
+                    dob_fix = (pdob, tm_dob)
+            elif (
+                bio_dob is None
+                and tm_dob is not None
+                and pdob is not None
+                and abs((pdob - tm_dob).days) > 1
+                and tm_name
+                and int(pid) in purged_witness_dobs_by_pid
+                and any(abs((pdob - wd).days) <= 1 for wd in purged_witness_dobs_by_pid[int(pid)])
+            ):
+                # PN-66 (1D_DOB_kv): k_h has NULL DOB, stored core birth_date matches a Pass 2 purged witness's DOB,
+                # and Transfermarkt name positively corroborates k_h without contradicting full PitchAPI spellings!
+                bio_names_d = (
+                    [bio_full]
+                    if (bio_full and not _is_abbreviated_player_name(bio_full))
+                    else [n for n in (bio_full, bio_disp) if n]
+                )
+                pa_full_d = _reliable_full_names(pa_names or [])
+                tm_matches_kh = bool(bio_names_d and any(_names_match_strict(tm_name, bn) for bn in bio_names_d))
+                pa_contradicts_tm = bool(pa_full_d and not any(_names_match_strict(tm_name, pn) for pn in pa_full_d))
+                if tm_matches_kh and not pa_contradicts_tm:
                     dob_fix = (pdob, tm_dob)
 
             name_fix = None
@@ -4632,7 +5037,7 @@ def _repair_player_ownership_impl(
                 break
             last_id = prof_rows[-1][0]
             for pid, pname, pdob, tm_name, tm_dob, okey, pa_names, opta_names in prof_rows:
-                nfix, dfix = _eval_profile_row(pname, pdob, tm_name, tm_dob, okey, pa_names, opta_names)
+                nfix, dfix = _eval_profile_row(pid, pname, pdob, tm_name, tm_dob, okey, pa_names, opta_names)
                 if dfix is not None:
                     dob_fixes.append((int(pid), dfix[0], dfix[1]))
                 if nfix is not None:
@@ -4687,7 +5092,7 @@ def _repair_player_ownership_impl(
                                 if not lrow or lrow[2] is not None:
                                     continue
                                 lpname, lpdob, _lm, ltm_name, ltm_dob, lokey, lpa_names, lopta_names = lrow
-                                live_nfix, live_dfix = _eval_profile_row(lpname, lpdob, ltm_name, ltm_dob, lokey, lpa_names, lopta_names)
+                                live_nfix, live_dfix = _eval_profile_row(pid, lpname, lpdob, ltm_name, ltm_dob, lokey, lpa_names, lopta_names)
                                 if pid in name_fix_map and live_nfix is not None:
                                     old_n, _planned_new_n = name_fix_map[pid]
                                     if lpname == old_n:
