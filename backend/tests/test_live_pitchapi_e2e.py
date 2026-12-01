@@ -3089,6 +3089,241 @@ console.log(JSON.stringify({ restStatus: res.status, restMatch: body.match, rest
         self.assertEqual(bk2, "backup#m_bk0001#10#12")
         self.assertNotEqual(bk1, bk2)
 
+    def test_R6_P1_P2_remediation_contracts(self):
+        """Round 6 Gemini 4 Neon adversarial audit P1/P2 reproducers (written BEFORE Round 6 fixes per AGENTS.md)."""
+        from botocore.exceptions import ClientError
+        from unittest.mock import patch
+        from vega.live import ingestor as ing_mod
+        from vega.live.adapters import LiveAdapter
+        from vega.live.broadcast import MemoryPublisher
+        from vega.live.ingestor import Ingestor
+        from vega.live.model import Fixture
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import INGESTOR, DynamoStore, MemoryStore
+        from vega.pitchapi import PitchClient
+
+        class StubAd(LiveAdapter):
+            name = "pitchapi"
+            provider = "pitchapi"
+            explicit_cancellations = False
+            def fixtures(self, start, end): return []
+            def poll(self, fixture): return None
+
+        # --- 1A. R5 P1-1A: 7 in_play (28/50 RPM) + 8th match hitting 1 post-kickoff 503 MUST recover (never permanently starved!) ---
+        t_1a = {"now": KICKOFF + timedelta(minutes=5)}
+        st_1a = MemoryStore()
+        for i in range(7):
+            mk = f"m_ip000{i}"
+            st_1a.put_state({
+                "match": mk, "match_id": 600 + i, "provider": "pitchapi", "provider_match": mk,
+                "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+                "kickoff_at": _iso(KICKOFF), "status": "in_play", "core_status": "in_play",
+                "revision": 1, "generation": 1, "next_seq": 1, "core_families": [],
+                "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+            })
+        m99_seen = [0]
+        def tr_1a(req, timeout):
+            k = req.full_url.split("/matches/")[1].split("/")[0]
+            if k == "m_ip0099":
+                m99_seen[0] += 1
+                if m99_seen[0] == 1:
+                    return 503, {}, b'{"error":{"code":"LIVE_UNAVAILABLE"}}'
+            body = _snap_payload(k, status="started", live=True, stale=False, clock={"minute": 10}, score_home=1, score_away=0, fetched_at=t_1a["now"])
+            return 200, {}, json.dumps({"data": body}).encode()
+        ad_1a = PitchApiLiveAdapter(
+            client=PitchClient("pk_test_123456", interval=0, retries=0, transport=tr_1a),
+            store=st_1a, clock=lambda: t_1a["now"], max_rpm=50, daily_budget=0, poll_interval=15, log=lambda _: None,
+        )
+        ing_1a = Ingestor(None, ad_1a, st_1a, MemoryPublisher(), clock=lambda: t_1a["now"], log=lambda _: None, owner="o-1a")
+        # Run 7 in_play matches for 60s so their 28/50 RPM window is already populated, then introduce 8th post-kickoff match!
+        warmup_end = t_1a["now"] + timedelta(seconds=60)
+        while t_1a["now"] < warmup_end:
+            ing_1a.step()
+            t_1a["now"] += timedelta(seconds=ing_1a.next_sleep_seconds(5.0))
+        st_1a.put_state({
+            "match": "m_ip0099", "match_id": 699, "provider": "pitchapi", "provider_match": "m_ip0099",
+            "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "scheduled", "core_status": "in_play",
+            "revision": 0, "generation": 1, "next_seq": 1, "core_families": [],
+            "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        })
+        ing_1a._last_state_refresh = None
+        end_1a = t_1a["now"] + timedelta(minutes=5)
+        while t_1a["now"] < end_1a:
+            ing_1a.step()
+            t_1a["now"] += timedelta(seconds=ing_1a.next_sleep_seconds(5.0))
+        ad_1a.close()
+        self.assertGreaterEqual(m99_seen[0], 2, f"R5 P1-1A: 8th match hitting 1 post-kickoff 503 must retry and recover, calls={m99_seen[0]}")
+        self.assertEqual(st_1a.get_state("m_ip0099")["status"], "in_play", "R5 P1-1A: recovered match must flip to in_play")
+        # Also verify saturated 20 in_play + 1 503 probe reserves at most max_rpm - 1 so recovery still gets >= 1 probe/min!
+        ad_sat = PitchApiLiveAdapter(client=PitchClient("pk_test_123456", interval=0, retries=0, transport=lambda *_: (200, {}, b"{}")), max_rpm=50, daily_budget=0, poll_interval=15, log=lambda _: None)
+        ad_sat._match_503_backoff["m_sat503"] = 15.0
+        sat_states = [
+            {"match": f"m_sat{i:03d}", "provider_match": f"m_sat{i:03d}", "kickoff_at": _iso(KICKOFF), "status": "in_play", "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp())}
+            for i in range(20)
+        ] + [
+            {"match": "m_sat503", "provider_match": "m_sat503", "kickoff_at": _iso(KICKOFF), "status": "scheduled", "core_status": "in_play", "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp())}
+        ]
+        prof_sat = ad_sat.workload_profile(sat_states, KICKOFF + timedelta(minutes=10))
+        ad_sat.close()
+        self.assertEqual(prof_sat["reserved_rpm"], 49, f"R5 P1-1A: saturated in_play with 503 probe must leave >=1 RPM for probe recovery, got {prof_sat}")
+
+        # --- 1B. R5 P1-1B: 5 in_play + 50 T-4m scheduled burst at 50 RPM MUST keep in_play median <= 20s (no 60s blackout!) ---
+        t_1b = {"now": KICKOFF + timedelta(minutes=10)}
+        st_1b = MemoryStore()
+        inplay_1b = [f"m_1bh{i:03d}" for i in range(5)]
+        for i, mk in enumerate(inplay_1b):
+            st_1b.put_state({
+                "match": mk, "match_id": 700 + i, "provider": "pitchapi", "provider_match": mk,
+                "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+                "kickoff_at": _iso(KICKOFF), "status": "in_play", "core_status": "in_play",
+                "revision": 1, "generation": 1, "next_seq": 1, "core_families": [],
+                "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+            })
+        for i in range(50):
+            mk = f"m_t4m{i:03d}"
+            st_1b.put_state({
+                "match": mk, "match_id": 800 + i, "provider": "pitchapi", "provider_match": mk,
+                "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+                "kickoff_at": _iso(t_1b["now"] + timedelta(minutes=4)), "status": "scheduled", "core_status": "not_started",
+                "revision": 0, "generation": 1, "next_seq": 1, "core_families": [],
+                "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+            })
+        hits_1b = {}
+        def tr_1b(req, timeout):
+            k = req.full_url.split("/matches/")[1].split("/")[0]
+            hits_1b.setdefault(k, []).append(t_1b["now"])
+            if k in inplay_1b:
+                body = _snap_payload(k, status="started", live=True, stale=False, clock={"minute": 15}, score_home=1, score_away=0, fetched_at=t_1b["now"])
+            else:
+                body = _snap_payload(k, status="not_started", live=False, stale=False, clock={}, score_home=None, score_away=None, fetched_at=t_1b["now"])
+            return 200, {}, json.dumps({"data": body}).encode()
+        ad_1b = PitchApiLiveAdapter(
+            client=PitchClient("pk_test_123456", interval=0, retries=0, transport=tr_1b),
+            store=st_1b, clock=lambda: t_1b["now"], max_rpm=50, daily_budget=0, poll_interval=15, log=lambda _: None,
+        )
+        ing_1b = Ingestor(None, ad_1b, st_1b, MemoryPublisher(), clock=lambda: t_1b["now"], log=lambda _: None, owner="o-1b")
+        end_1b = t_1b["now"] + timedelta(seconds=180)
+        while t_1b["now"] < end_1b:
+            ing_1b.step()
+            t_1b["now"] += timedelta(seconds=ing_1b.next_sleep_seconds(5.0))
+        ad_1b.close()
+        gaps_1b = sorted((b - a).total_seconds() for mk in inplay_1b for a, b in zip(hits_1b.get(mk, []), hits_1b.get(mk, [])[1:]))
+        self.assertTrue(gaps_1b)
+        self.assertLessEqual(gaps_1b[len(gaps_1b) // 2], 20.0, f"R5 P1-1B: 50 T-4m Tier-2 burst must not degrade in_play median > 20s, got {gaps_1b[len(gaps_1b)//2]}s (max={gaps_1b[-1]}s)")
+
+        # --- 2. R5 P1-2: 0-child rotated match crashing later in staging MUST remain pollable & self-healable! ---
+        st_12 = MemoryStore()
+        t_12 = KICKOFF + timedelta(hours=5)
+        st_12.put_state({
+            "match": "m_r6o010", "match_id": 610, "provider": "pitchapi", "provider_match": "m_r6o010",
+            "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "in_play", "replaced_by": "m_r6n011",
+            "key_retired": True, "live_finalized": True, "revision": 2, "generation": 1, "core_families": [],
+            "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        })
+        st_12.put_state({
+            "match": "m_r6n011", "match_id": 610, "provider": "pitchapi", "provider_match": "m_r6n011",
+            "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "in_play", "rotation_source": "m_r6o010",
+            "rotation_source_gen": 1, "revision": 2, "generation": 5, "staging": True, "staging_generation": 6,
+            "core_families": [], "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        })
+        st_12.lease(INGESTOR, "o-12", (t_12 + timedelta(seconds=120)).timestamp(), t_12.timestamp())
+        ing_12 = Ingestor(None, StubAd(), st_12, MemoryPublisher(), clock=lambda: t_12, owner="o-12")
+        ing_12._has_ingestor_lease = True
+        self.assertFalse(ing_mod._is_incomplete_rotation_dest(st_12.get_state("m_r6n011")), "R5 P1-2: committed rev>=1 rotated match without backup is NOT an incomplete rotation dest")
+        self.assertTrue(ing_12._needs_polling(st_12.get_state("m_r6n011"), t_12))
+        self.assertTrue(ing_12._self_heal_staging(st_12.get_state("m_r6n011"), t_12), "R5 P1-2: must self-heal instead of deadlocking 10.5h")
+        self.assertFalse(st_12.get_state("m_r6n011").get("staging"))
+        # Genuine incomplete rotation dest (rotation_pending=True, revision=0) MUST still be identified as incomplete AND excluded from EMF!
+        pending_dest = {
+            "match": "m_r6pnd1", "provider_match": "m_r6pnd1", "kickoff_at": _iso(KICKOFF),
+            "status": "in_play", "rotation_source": "m_r6o010", "rotation_pending": True,
+            "revision": 0, "generation": 5, "staging": True,
+            "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        }
+        self.assertTrue(ing_mod._is_incomplete_rotation_dest(pending_dest))
+        st_emf_r6 = MemoryStore()
+        st_emf_r6.put_state(pending_dest)
+        emf_logs_r6 = []
+        with patch.dict(os.environ, {"VEGA_EMF_METRICS": "1"}):
+            ing_emf_r6 = Ingestor(None, StubAd(), st_emf_r6, MemoryPublisher(), clock=lambda: KICKOFF + timedelta(minutes=20), log=emf_logs_r6.append, owner="o-emf-r6")
+            ing_emf_r6.step()
+        self.assertFalse(any("MaxFreshnessAgeSeconds" in l for l in emf_logs_r6), "R5 P2-4: incomplete rotation dest must be excluded from EMF")
+
+        # --- 3. R5 P2-1: _refresh_tracked() MUST persist core_status via touch_watermarks AND _merge_state_cache respects newer store rev! ---
+        st_cs = MemoryStore()
+        t_cs = KICKOFF + timedelta(minutes=10)
+        st_cs.put_state({
+            "match": "m_r6cs01", "match_id": 620, "provider": "pitchapi", "provider_match": "m_r6cs01",
+            "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "scheduled", "core_status": "not_started",
+            "revision": 0, "generation": 1, "core_families": [],
+            "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        })
+        class RefreshOnlyAd(StubAd):
+            def refresh_tracked(self, conn, ids):
+                return {620: {"provider_key": "m_r6cs01", "status": "in_play", "kickoff_at": KICKOFF, "home_canon_id": 1, "away_canon_id": 2, "core_source": "pitchapi", "is_neutral": False, "is_current_season": True, "eligible": True}}
+        ing_cs = Ingestor(object(), RefreshOnlyAd(), st_cs, MemoryPublisher(), clock=lambda: t_cs, owner="o-cs")
+        ing_cs._refresh_tracked(t_cs, [st_cs.get_state("m_r6cs01")])
+        self.assertEqual(st_cs.get_state("m_r6cs01")["core_status"], "in_play", "R5 P2-1: _refresh_tracked must persist core_status into store")
+        # Stale cache (rev 1) must NOT overwrite fresher store state (rev 2)!
+        merged_rev = ing_mod._merge_state_cache({"match": "m_x", "revision": 2, "core_status": "finished"}, {"match": "m_x", "revision": 1, "core_status": "in_play"})
+        self.assertEqual(merged_rev["core_status"], "finished", "R5 P2-1: stale cache rev 1 must not overwrite newer store rev 2")
+
+        # --- 4. R5 P2-2: Ingestor.step() Round 2 renewal passes retry_conflict=True while Round 1 keeps False! ---
+        lease_flags = []
+        class TrackingStore(MemoryStore):
+            def lease(self, match, owner, until, now, *, retry_conflict=False):
+                if match == INGESTOR:
+                    lease_flags.append(retry_conflict)
+                return super().lease(match, owner, until, now, retry_conflict=retry_conflict)
+        st_l2 = TrackingStore()
+        t_l2 = {"now": KICKOFF}
+        ing_l2 = Ingestor(None, StubAd(), st_l2, MemoryPublisher(), clock=lambda: t_l2["now"], owner="o-l2")
+        ing_l2.step()  # Round 1 startup acquisition: retry_conflict=False
+        t_l2["now"] += timedelta(seconds=25)
+        ing_l2.step()  # Round 2 renewal: retry_conflict=True!
+        self.assertEqual(lease_flags, [False, True], f"R5 P2-2: Round 1 must use retry_conflict=False and Round 2 renewal True, got {lease_flags}")
+
+        # --- 5. R5 P2-4: A-B-A retired key non-cycle, revision-qualified backup key, single durable quota precheck ---
+        st_aba = MemoryStore()
+        st_aba.lease(INGESTOR, "o-aba", (KICKOFF + timedelta(hours=1)).timestamp(), KICKOFF.timestamp())
+        st_aba.put_state({
+            "match": "m_aba001", "match_id": 630, "provider": "pitchapi", "provider_match": "m_aba001",
+            "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "in_play", "replaced_by": "m_aba002", "key_retired": True,
+            "revision": 2, "generation": 1, "core_families": [],
+            "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        })
+        st_aba.put_state({
+            "match": "m_aba002", "match_id": 630, "provider": "pitchapi", "provider_match": "m_aba002",
+            "home_name": "H", "away_name": "A", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "in_play", "rotation_aliases": ["m_aba001"],
+            "revision": 2, "generation": 2, "core_families": [],
+            "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        })
+        ing_aba = Ingestor(None, StubAd(), st_aba, MemoryPublisher(), clock=lambda: KICKOFF + timedelta(minutes=5), owner="o-aba")
+        ing_aba._has_ingestor_lease = True
+        self.assertFalse(ing_aba._migrate_rotated_partition(st_aba.get_state("m_aba002"), "m_aba001", KICKOFF + timedelta(minutes=5), None), "R5 P2-4: A-B-A rotation back to retired alias must refuse instead of forming a cycle")
+        # Backup key includes state_revision when supplied!
+        bk_rev = st_aba.backup_committed_children("m_aba002", 10, [{"match": "m_aba002", "seq": 1, "generation": 10}], [], expires_at=9999999999, state_revision=4, staging_gen=11)
+        self.assertEqual(bk_rev, "backup#m_aba002#10#11#4")
+        # poll_batch checks can_consume_daily_quota ONCE (not twice!) before fixture 0!
+        precheck_calls = [0]
+        class CountQuotaStore(MemoryStore):
+            def can_consume_daily_quota(self, *a, **kw):
+                precheck_calls[0] += 1
+                return super().can_consume_daily_quota(*a, **kw)
+        ad_qc = PitchApiLiveAdapter(
+            client=PitchClient("pk_test_123456", interval=0, retries=0, transport=lambda *_: (200, {}, json.dumps({"data": _snap_payload("m_qc0001", fetched_at=KICKOFF)}).encode())),
+            store=CountQuotaStore(), clock=lambda: KICKOFF, daily_budget=100, log=lambda _: None,
+        )
+        ad_qc.poll_batch([({"match": "m_qc0001", "provider_match": "m_qc0001", "status": "in_play"}, Fixture("m_qc0001", KICKOFF, "H", "A"))], KICKOFF)
+        ad_qc.close()
+        self.assertEqual(precheck_calls[0], 1, f"R5 P2-4: poll_batch must run can_consume_daily_quota once before fixture 0, ran {precheck_calls[0]}")
+
 
 @unittest.skipUnless(DSN, "requires VEGA_V2_LIVE_TEST_DSN")
 class PitchApiLivePostgresE2ETest(unittest.TestCase):

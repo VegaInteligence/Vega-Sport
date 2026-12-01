@@ -179,17 +179,24 @@ def _public_stat(item):
 
 
 def _is_incomplete_rotation_dest(state):
-    """True when a rotation destination `m_new` was created in staging=True before its first commit (Claude R4 P2-1)."""
-    return bool(state.get("staging") is True and state.get("rotation_source") and not state.get("staging_backup_key"))
+    """True when a rotation destination `m_new` was created in staging=True before its first commit (Claude R4 P2-1 / R5 P1-2)."""
+    return bool(
+        state.get("staging") is True
+        and state.get("rotation_source")
+        and not state.get("staging_backup_key")
+        and (state.get("rotation_pending") is True or int(state.get("revision", 0) or 0) == 0)
+    )
 
 
 def _merge_state_cache(loaded, cached):
-    """Merge newest-wins freshness watermarks & fresher in-memory core metadata onto a store-loaded state (Claude R4 P2-3)."""
+    """Merge newest-wins freshness watermarks & fresher in-memory core metadata onto a store-loaded state (Claude R4 P2-3 / R5 P2-1)."""
     if not cached:
         return dict(loaded)
     merged = dict(loaded)
+    loaded_rev = int(loaded.get("revision", 0) or 0)
+    cached_rev = int(cached.get("revision", 0) or 0)
     for k in _META_CACHE_KEYS:
-        if cached.get(k) is not None:
+        if cached.get(k) is not None and (merged.get(k) is None or loaded_rev <= cached_rev):
             merged[k] = cached[k]
     for k in _WATERMARK_NEWEST_KEYS:
         c_val = cached.get(k)
@@ -445,7 +452,7 @@ class Ingestor:
                 self.owner,
                 (fresh_now + LEASE).timestamp(),
                 fresh_now.timestamp(),
-                retry_conflict=not initial,
+                retry_conflict=self._has_ingestor_lease or (not initial),
             )
         except TypeError:
             ok = self.store.lease(INGESTOR, self.owner, (fresh_now + LEASE).timestamp(), fresh_now.timestamp())
@@ -648,7 +655,7 @@ class Ingestor:
                 else:
                     dest_already_committed = True
                     final_dest = dict(existing_new)
-            elif existing_new.get("match_id") == state.get("match_id") and existing_new.get("staging") is not True:
+            elif existing_new.get("match_id") == state.get("match_id") and existing_new.get("staging") is not True and not existing_new.get("replaced_by"):
                 dest_already_committed = True
                 final_dest = dict(existing_new)
             else:
@@ -665,6 +672,7 @@ class Ingestor:
                     generation=init_gen,
                     revision=0,
                     staging=True,
+                    rotation_pending=True,
                     next_seq=carry_next_seq,
                     rotation_source=old_match,
                     rotation_source_gen=source_gen,
@@ -728,7 +736,7 @@ class Ingestor:
                     updated_at=_iso(now),
                 )
                 for k in (
-                    "replaced_by", "staging_generation", "staging_manifest", "staging_chunks", "staging_completed_chunks", "staging_backup_key",
+                    "replaced_by", "rotation_pending", "staging_generation", "staging_manifest", "staging_chunks", "staging_completed_chunks", "staging_backup_key",
                 ):
                     final_dest.pop(k, None)
                 if self._should_stop():
@@ -774,7 +782,7 @@ class Ingestor:
                 int(fresh_old.get("staging_generation", 0) or 0),
             ) + 1
             retired_old["staging"] = False
-            for k in ("staging_generation", "staging_manifest", "staging_chunks", "staging_completed_chunks", "staging_backup_key"):
+            for k in ("rotation_pending", "staging_generation", "staging_manifest", "staging_chunks", "staging_completed_chunks", "staging_backup_key"):
                 retired_old.pop(k, None)
         if self._should_stop():
             return False
@@ -860,12 +868,10 @@ class Ingestor:
                 continue
             try:
                 prev_state_copy = dict(state)
-                # Hydrate core team/neutral/season/status metadata in memory.
+                # Hydrate non-core_status core metadata in memory; defer mutating state["core_status"]
+                # until _persist_watermarks / write_round so touch_watermarks sees the transition (R5 P2-1)!
                 for k in _META_CACHE_KEYS:
-                    if k == "core_status":
-                        if row.get("status") is not None:
-                            state["core_status"] = row["status"]
-                    elif row.get(k) is not None:
+                    if k != "core_status" and row.get(k) is not None:
                         state[k] = row[k]
                 new_key = row.get("provider_key")
                 core_status = row.get("status")
@@ -888,11 +894,15 @@ class Ingestor:
                 # 2. Mid-game key rotation onto a new public id (m_old -> m_new): migrate live partition
                 #    EVEN IF the source row was interrupted in staging=True (Astra P1-02)!
                 if new_key is not None and new_key != match:
+                    if core_status is not None:
+                        state["core_status"] = core_status
                     self._migrate_rotated_partition(state, new_key, now, states)
                     continue
 
                 # Compute proposed updates on a copy so a failed match lease NEVER mutates in-memory state (Fable P2-2)!
                 candidate = dict(state)
+                if core_status is not None:
+                    candidate["core_status"] = core_status
                 changed = False
                 logs_to_emit = []
 
@@ -962,8 +972,7 @@ class Ingestor:
                     if new_expiry is not None and new_expiry != state.get("children_expires_at"):
                         self._propagate_expiry(state, new_expiry, now)
                 else:
-                    # Claude R4 P2-3: keep fresher core metadata in cache AND persist core_status transitions!
-                    self._states_cache[match] = dict(state)
+                    # Claude R4 P2-3 / R5 P2-1: persist core_status transitions via touch_watermarks BEFORE mutating state!
                     if (
                         core_status is not None
                         and core_status != prev_state_copy.get("core_status")
@@ -971,6 +980,10 @@ class Ingestor:
                         and not self._should_stop(now)
                     ):
                         self._persist_watermarks(state, {"core_status": core_status}, now)
+                    else:
+                        if core_status is not None:
+                            state["core_status"] = core_status
+                        self._states_cache[match] = dict(state)
             except MatchFenceError:
                 self._evict_match(match)
                 self.log(f"live provider={self.adapter.name} match={match} outcome=match_fence_deferred scope=refresh")
@@ -1054,7 +1067,7 @@ class Ingestor:
             lease_until=(now + LEASE).timestamp(),
             updated_at=_iso(now),
         )
-        for k in ("staging_generation", "staging_manifest", "staging_chunks", "staging_completed_chunks", "staging_backup_key"):
+        for k in ("rotation_pending", "staging_generation", "staging_manifest", "staging_chunks", "staging_completed_chunks", "staging_backup_key"):
             candidate.pop(k, None)
         if self._should_stop():
             return False
@@ -1282,6 +1295,7 @@ class Ingestor:
                 and not s.get("out_of_scope")
                 and not s.get("live_finalized")
                 and not s.get("replaced_by")
+                and not _is_incomplete_rotation_dest(s)
             ):
                 is_live_in_play = s["status"] == "in_play"
                 kickoff_dt = _when(s.get("kickoff_at"))
@@ -2132,7 +2146,7 @@ class Ingestor:
         except _StopWriteError:
             self._evict_match(match)
             return
-        for k in ("staging", "staging_generation", "staging_manifest", "staging_chunks", "staging_completed_chunks", "staging_backup_key"):
+        for k in ("staging", "rotation_pending", "staging_generation", "staging_manifest", "staging_chunks", "staging_completed_chunks", "staging_backup_key"):
             candidate.pop(k, None)
         state.clear()
         state.update(candidate)

@@ -1341,7 +1341,7 @@ wait_ecs_family_stopped() {
   local family=$1 wait_s=$2 poll_s=$3 label=$4 hold_flag=${5:-nohold}
   local deadline now_s arn still_active active_list unresolved has_running
   local running_arns=() stopped_only_arns=() verified_stopped_arns=() cur_stopped_arns=()
-  local to_describe=() aged_out_flags=() batch=() idx res_file next_arr=() r_arn
+  local to_describe=() aged_out_flags=() batch=() idx res_file active_file next_arr=() r_arn
   deadline=$(( $(date +%s) + wait_s ))
   while true; do
     if ! call ecs list-tasks --cluster vega-v2 --family "$family" --desired-status RUNNING --query taskArns --output text; then
@@ -1399,17 +1399,18 @@ wait_ecs_family_stopped() {
     done
     if [ ${#to_describe[@]} -gt 0 ]; then
       res_file=$(mktemp)
+      active_file=$(mktemp)
       idx=0
       while [ "$idx" -lt "${#to_describe[@]}" ]; do
         batch=("${to_describe[@]:idx:100}")
         idx=$((idx + 100))
         if ! call ecs describe-tasks --cluster vega-v2 --tasks "${batch[@]}" --output json; then
-          rm -f "$res_file"
+          rm -f "$res_file" "$active_file"
           echo "deploy: could not verify ${label} status (aws ecs describe-tasks failed: $AWS_CODE)" >&2
           return 1
         fi
         if [ -f infra/aws/deploy_components.py ]; then
-          if ! unresolved=$(python3 infra/aws/deploy_components.py check-ecs-stopped --resolved-file "$res_file" ${aged_out_flags[@]+"${aged_out_flags[@]}"} "${batch[@]}" <<<"$AWS_OUT"); then
+          if ! unresolved=$(python3 infra/aws/deploy_components.py check-ecs-stopped --resolved-file "$res_file" --active-file "$active_file" ${aged_out_flags[@]+"${aged_out_flags[@]}"} "${batch[@]}" <<<"$AWS_OUT"); then
             still_active=true
             active_list+="${active_list:+ }$unresolved"
           fi
@@ -1420,6 +1421,7 @@ import json, sys
 args = sys.argv[1:]
 aged_out = set()
 resolved_file = ""
+active_file = ""
 expected = []
 i = 0
 while i < len(args):
@@ -1427,6 +1429,8 @@ while i < len(args):
         aged_out.add(args[i + 1]); i += 2
     elif args[i] == "--resolved-file" and i + 1 < len(args):
         resolved_file = args[i + 1]; i += 2
+    elif args[i] == "--active-file" and i + 1 < len(args):
+        active_file = args[i + 1]; i += 2
     else:
         expected.append(args[i]); i += 1
 try:
@@ -1453,6 +1457,7 @@ for f in doc.get("failures") or []:
             extra_failures.append(f"FAILURE:{f_reason}")
 bad = list(extra_failures)
 resolved = []
+active_seen = []
 for arn in expected:
     if arn in by_arn and by_arn[arn] == "STOPPED":
         resolved.append(arn)
@@ -1464,6 +1469,7 @@ for arn in expected:
     elif arn not in by_arn:
         bad.append(f"{arn}(UNREPORTED)")
     else:
+        active_seen.append(arn)
         bad.append(f"{arn}({by_arn[arn]})")
 for f_arn, f_reason in fail_by_arn.items():
     if f_arn not in expected:
@@ -1473,15 +1479,33 @@ if resolved_file and resolved:
     with open(resolved_file, "a", encoding="utf-8") as rf:
         for arn in resolved:
             rf.write(arn + "\n")
+if active_file and active_seen:
+    with open(active_file, "a", encoding="utf-8") as af:
+        for arn in active_seen:
+            af.write(arn + "\n")
 if bad:
     print(" ".join(bad))
     sys.exit(1)
-' --resolved-file "$res_file" ${aged_out_flags[@]+"${aged_out_flags[@]}"} "${batch[@]}" <<<"$AWS_OUT"); then
+' --resolved-file "$res_file" --active-file "$active_file" ${aged_out_flags[@]+"${aged_out_flags[@]}"} "${batch[@]}" <<<"$AWS_OUT"); then
             still_active=true
             active_list+="${active_list:+ }$unresolved"
           fi
         fi
       done
+      # R5 P2-3: promote any ARN observed with non-STOPPED lastStatus (e.g. STOPPING/DEPROVISIONING) into running_arns
+      # so it can NEVER be masked by --aged-out if it subsequently turns MISSING!
+      if [ -s "$active_file" ]; then
+        while IFS= read -r arn; do
+          [ -z "$arn" ] && continue
+          case " ${running_arns[*]+${running_arns[*]}} " in *" $arn "*) ;; *) running_arns+=("$arn") ;; esac
+          next_arr=()
+          for r_arn in ${stopped_only_arns[@]+"${stopped_only_arns[@]}"}; do [ "$r_arn" != "$arn" ] && next_arr+=("$r_arn"); done
+          stopped_only_arns=(${next_arr[@]+"${next_arr[@]}"})
+          next_arr=()
+          for r_arn in ${verified_stopped_arns[@]+"${verified_stopped_arns[@]}"}; do [ "$r_arn" != "$arn" ] && next_arr+=("$r_arn"); done
+          verified_stopped_arns=(${next_arr[@]+"${next_arr[@]}"})
+        done <"$active_file"
+      fi
       # Immediately promote every verified STOPPED / aged-out stopped_only ARN so it is NEVER re-described again!
       if [ -s "$res_file" ]; then
         while IFS= read -r arn; do
@@ -1495,7 +1519,7 @@ if bad:
           stopped_only_arns=(${next_arr[@]+"${next_arr[@]}"})
         done <"$res_file"
       fi
-      rm -f "$res_file"
+      rm -f "$res_file" "$active_file"
     fi
     if [ "$has_running" = false ] && [ "$still_active" = false ] && [ ${#running_arns[@]} -eq 0 ] && [ ${#stopped_only_arns[@]} -eq 0 ]; then
       # If we verified any tasks, re-confirm no new RUNNING or unseen STOPPED task appeared while describing.

@@ -301,14 +301,15 @@ class MemoryStore:
         before_chunk=None,
         staging_gen=None,
     ):
-        """Persist an immutable copy of committed-generation children under backup#<match>#<gen>[#<staging_gen>] (Astra P1-01, Claude R4 P2-9)."""
+        """Persist an immutable copy of committed-generation children under backup#<match>#<gen>[#<staging_gen>[#<state_revision>]] (Astra P1-01, Claude R4 P2-9, R5 P2-4)."""
         if not committed_events and not committed_stats:
             return None
-        backup_key = (
-            f"{BACKUP_PREFIX}{match}#{int(committed_gen)}#{int(staging_gen)}"
-            if staging_gen is not None
-            else f"{BACKUP_PREFIX}{match}#{int(committed_gen)}"
-        )
+        if staging_gen is not None and state_revision is not None:
+            backup_key = f"{BACKUP_PREFIX}{match}#{int(committed_gen)}#{int(staging_gen)}#{int(state_revision)}"
+        elif staging_gen is not None:
+            backup_key = f"{BACKUP_PREFIX}{match}#{int(committed_gen)}#{int(staging_gen)}"
+        else:
+            backup_key = f"{BACKUP_PREFIX}{match}#{int(committed_gen)}"
         exp_int = int(expires_at)
         ev_copies = [{**e, "match": backup_key, "expires_at": exp_int} for e in committed_events]
         st_copies = [{**s, "match": backup_key, "expires_at": exp_int} for s in committed_stats]
@@ -780,16 +781,17 @@ class DynamoStore:
         before_chunk=None,
         staging_gen=None,
     ):
-        """Persist an immutable copy of committed-generation children under backup#<match>#<gen>[#<staging_gen>] (Astra P1-01, Claude R4 P2-9)."""
+        """Persist an immutable copy of committed-generation children under backup#<match>#<gen>[#<staging_gen>[#<state_revision>]] (Astra P1-01, Claude R4 P2-9, R5 P2-4)."""
         from botocore.exceptions import ClientError
 
         if not committed_events and not committed_stats:
             return None
-        backup_key = (
-            f"{BACKUP_PREFIX}{match}#{int(committed_gen)}#{int(staging_gen)}"
-            if staging_gen is not None
-            else f"{BACKUP_PREFIX}{match}#{int(committed_gen)}"
-        )
+        if staging_gen is not None and state_revision is not None:
+            backup_key = f"{BACKUP_PREFIX}{match}#{int(committed_gen)}#{int(staging_gen)}#{int(state_revision)}"
+        elif staging_gen is not None:
+            backup_key = f"{BACKUP_PREFIX}{match}#{int(committed_gen)}#{int(staging_gen)}"
+        else:
+            backup_key = f"{BACKUP_PREFIX}{match}#{int(committed_gen)}"
         exp_int = int(expires_at)
         ev_copies = [{**e, "match": backup_key, "expires_at": exp_int} for e in committed_events]
         st_copies = [{**s, "match": backup_key, "expires_at": exp_int} for s in committed_stats]

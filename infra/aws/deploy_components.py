@@ -447,6 +447,7 @@ def main(argv):
     chk = sub.add_parser("check-ecs-stopped")
     chk.add_argument("--aged-out", action="append", default=[])
     chk.add_argument("--resolved-file", default="")
+    chk.add_argument("--active-file", default="")
     chk.add_argument("expected", nargs="*")
     args = parser.parse_args(argv)
     if args.command == "sql-digest":
@@ -483,6 +484,7 @@ def main(argv):
                     extra_failures.append(f"FAILURE:{f_reason}")
         bad = list(extra_failures)
         resolved = []
+        active_seen = []
         for arn in args.expected:
             if arn in by_arn and by_arn[arn] == "STOPPED":
                 resolved.append(arn)
@@ -494,6 +496,7 @@ def main(argv):
             elif arn not in by_arn:
                 bad.append(f"{arn}(UNREPORTED)")
             else:
+                active_seen.append(arn)
                 bad.append(f"{arn}({by_arn[arn]})")
         for f_arn, f_reason in fail_by_arn.items():
             if f_arn not in args.expected:
@@ -503,6 +506,10 @@ def main(argv):
             with open(args.resolved_file, "a", encoding="utf-8") as rf:
                 for arn in resolved:
                     rf.write(arn + "\n")
+        if args.active_file and active_seen:
+            with open(args.active_file, "a", encoding="utf-8") as af:
+                for arn in active_seen:
+                    af.write(arn + "\n")
         if bad:
             print(" ".join(bad))
             return 1
