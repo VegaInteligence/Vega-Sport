@@ -310,6 +310,7 @@
 /* ----------------------------------------------------------- stats avancées */
 .advanced {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   min-width: 0;
   margin-bottom: 28px;
@@ -330,10 +331,6 @@
   gap: 5px;
   color: var(--muted);
   font-size: var(--text-xs);
-}
-.control select {
-  min-height: 30px;
-  font-size: var(--text-sm);
 }
 .control strong {
   display: flex;

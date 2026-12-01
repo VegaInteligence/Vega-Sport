@@ -1,6 +1,7 @@
 "use client";
 import React, { useMemo, useState } from "react";
 import { Segments, Skeleton } from "./UI.jsx";
+import Icon from "./Icon.jsx";
 import { useCardFold } from "./PhoneFold.jsx";
 import {
   cohortTraits,
@@ -1439,13 +1440,16 @@ export function PlayerScoutCompare({ profile, cohorts, ready }) {
           ))}
           {columns.length < 3 && (
             <div className={s.slotSearch}>
-              <input
-                type="search"
-                aria-label={td("player.scompare.searchAria")}
-                placeholder={td("player.scompare.searchPlaceholder")}
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-              />
+              <label className="home-settings-search">
+                <Icon name="search" />
+                <input
+                  type="search"
+                  aria-label={td("player.scompare.searchAria")}
+                  placeholder={td("player.scompare.searchPlaceholder")}
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                />
+              </label>
               <div className={s.quickPicks}>
                 {(matches.length
                   ? matches
