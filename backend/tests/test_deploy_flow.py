@@ -2131,10 +2131,11 @@ class DeployFlowTest(unittest.TestCase):
         self.assert_released(fallback)
 
     def test_GH340_read_password_rotation_and_online_worker_template_update(self):
-        """#30 directives (DEP-2 & DEP-8):
+        """#30 & #41 directives (DEP-2 & DEP-8):
         1. Rotating /vega/v2/password-read (not in SecretsRevision) invalidates deployed.logins_sha and runs Step 4.
-        2. Editing worker.yaml (changing TemplateDigest) on a post-GH157 stack stays online with 0 stops when no
-           offline SQL migration is pending (even alongside an -- vega:online migration)."""
+        2. Pure worker.yaml edit (unchanged SQL/logins/secrets) skips Step 4 with 0 stops and 1 CFN deploy.
+        3. Editing worker.yaml + adding an -- vega:online migration stays online via previous_template + Step 5 (0 stops).
+        4. Rolling back to an older commit whose worker.yaml ALSO differs exits 4 with TemplateDigest & ImageTag untouched."""
         first = self.deployed()
         self.assert_done(first)
         # 1. Rotate /vega/v2/password-read alone (SecretsRevision does NOT cover password-read).
@@ -2148,20 +2149,48 @@ class DeployFlowTest(unittest.TestCase):
         with psycopg.connect(urlunsplit(target._replace(netloc=f"vega_v2_read:{new_read_pw}@{target.hostname}:{target.port}")), autocommit=True) as c:
             self.assertEqual(c.execute("SELECT current_user").fetchone()[0], "vega_v2_read")
         self.assert_released(rotated)
-        # 2. Edit worker.yaml (changes TemplateDigest) + add an online migration: 0 service stops!
+        # 2. Pure worker.yaml edit (no SQL/logins/secrets change): skips Step 4, 0 stops, 1 CFN update.
+        self.repo.write("infra/aws/worker.yaml", (self.repo.path / "infra/aws/worker.yaml").read_text() + "\n# GH340 pure template edit\n")
+        older_commit = self.repo.commit("pure worker.yaml edit")
+        pure_tpl = self.deploy(rotated.state)
+        self.assert_done(pure_tpl)
+        self.assertEqual(pure_tpl.tasks(), [], "pure worker.yaml edit must skip Step 4")
+        self.assertIn("migrations and logins skipped", pure_tpl.out)
+        self.assertEqual([kind for _, kind, _ in pure_tpl.worker_changes()], ["deploy"], "pure worker.yaml edit must update CFN once")
+        for name in ("worker", "backfill"):
+            s, b = pure_tpl.state["services"][name], rotated.state["services"][name]
+            self.assertEqual(s["stops"], b["stops"], f"{name} must not stop on pure worker.yaml edit")
+            self.assertEqual(s["desired"], 1, name)
+        self.assertEqual(pure_tpl.state["stacks"]["vega-v2-worker"]["parameters"]["TemplateDigest"], sha(self.repo.path / "infra/aws/worker.yaml"))
+        self.assert_released(pure_tpl)
+        # 3. Edit worker.yaml + add an online migration: previous_template for migrate --online, then 1 Step 5 deploy, 0 stops!
         self.repo.write("infra/aws/worker.yaml", (self.repo.path / "infra/aws/worker.yaml").read_text() + "\n# GH340 online template probe\n")
         self.repo.write("backend/sql/199_gh340_online_tpl.sql", "-- vega:online\nCREATE TABLE ops.gh340_online_tpl (id integer);\n")
         self.repo.commit("worker.yaml edit with online migration")
-        tpl_run = self.deploy(rotated.state)
+        tpl_run = self.deploy(pure_tpl.state)
         self.assert_done(tpl_run)
         self.assertEqual(tpl_run.tasks(), [(["--online"], 0)])
         self.assertIn("199_gh340_online_tpl.sql", self.applied())
+        self.assertEqual([kind for _, kind, _ in tpl_run.worker_changes()], ["update-stack", "deploy"])
         for name in ("worker", "backfill"):
-            s, b = tpl_run.state["services"][name], rotated.state["services"][name]
+            s, b = tpl_run.state["services"][name], pure_tpl.state["services"][name]
             self.assertEqual(s["stops"], b["stops"], f"{name} must not stop on worker.yaml change without offline SQL")
             self.assertEqual(s["desired"], 1, name)
-        self.assertEqual(tpl_run.state["stacks"]["vega-v2-worker"]["parameters"]["TemplateDigest"], sha(self.repo.path / "infra/aws/worker.yaml"))
+        newer_digest = sha(self.repo.path / "infra/aws/worker.yaml")
+        self.assertEqual(tpl_run.state["stacks"]["vega-v2-worker"]["parameters"]["TemplateDigest"], newer_digest)
         self.assert_released(tpl_run)
+        # 4. Rollback to older_commit (different worker.yaml AND missing 199_gh340_online_tpl.sql): exit 4, TemplateDigest & ImageTag untouched!
+        self.repo.checkout(older_commit)
+        downgrade = self.deploy(tpl_run.state)
+        self.assertNotEqual(downgrade.code, 0)
+        self.assertEqual(downgrade.tasks(), [(["--online"], 4)])
+        self.assertIn("the base holds a migration this image does not know", downgrade.log)
+        for name in ("worker", "backfill"):
+            self.assertEqual(downgrade.state["services"][name]["stops"], tpl_run.state["services"][name]["stops"], name)
+        params = downgrade.state["stacks"]["vega-v2-worker"]["parameters"]
+        self.assertEqual(params["TemplateDigest"], newer_digest, "exit-4 downgrade must leave TemplateDigest untouched")
+        self.assertEqual(params["ImageTag"], tpl_run.identity(), "exit-4 downgrade must leave ImageTag untouched")
+        self.assert_released(downgrade)
 
 
 class DeployFakesDaemonTest(unittest.TestCase):

@@ -88,8 +88,9 @@ PYTHON_KEYS = frozenset(SUITES) - API_KEYS - DEPLOY_KEYS
 
 def _python_part_keys(part):
     """Return the subset of PYTHON_KEYS referenced by the test modules assigned to `part` (python-N)."""
-    if str(HERE) not in sys.path:
-        sys.path.insert(0, str(HERE))
+    for path in (TESTS, HERE.parents[0], HERE):
+        if str(path) not in sys.path:
+            sys.path.insert(0, str(path))
     import python_suites
 
     modules = {t.id().split(".", 1)[0] for t in python_suites.tests(python_suites.part(part))}

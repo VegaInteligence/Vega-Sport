@@ -562,6 +562,13 @@ settle_migrate() {
 # The worker stack with its deployed template: only the parameters given change (update-stack takes a template's
 # default for a parameter it is not given, so every other one is given with its previous value).
 WORKER_KEYS=
+worker_has_param() {
+  local key
+  for key in $WORKER_KEYS; do
+    [ "$key" = "$1" ] && return 0
+  done
+  return 1
+}
 previous_template() {
   local params=() key given
   for key in $WORKER_KEYS; do
@@ -1062,8 +1069,14 @@ migrate_task() {
 }
 STOP=true
 CAND_SQL_SHA=$(python3 infra/aws/deploy_components.py sql-digest)
+can_online_template=false
+if [[ $CUR_DIGEST =~ ^[a-f0-9]{64}$ ]] && worker_has_param TaskImageTag \
+   && { [ ${#account_on[@]} -eq 0 ] || worker_has_param Account; } \
+   && { [ ${#panna_on[@]} -eq 0 ] || worker_has_param Panna; }; then
+  can_online_template=true
+fi
 if [ "$FRESH" = false ] && [ "$STATE_PHASE" != stopped ] && [ "$STATE_UNSAFE" = false ] && [ "$STATE_CHANGED" = false ] \
-   && [ -n "$CUR_DIGEST" ] && [ "$CUR_DIGEST" = "$DIGEST" ] \
+   && [[ $CUR_DIGEST =~ ^[a-f0-9]{64}$ ]] \
    && [[ $PRIOR_SQL_SHA =~ ^[a-f0-9]{64}$ ]] && [ "$CAND_SQL_SHA" = "$PRIOR_SQL_SHA" ] \
    && [[ $PRIOR_LOGINS_SHA =~ ^[a-f0-9]{64}$ ]] && [ "$LOGINS_SHA" = "$PRIOR_LOGINS_SHA" ] \
    && [ -n "$CUR_SECRETS" ] && [ "$SECRETS" = "$CUR_SECRETS" ] \
@@ -1071,7 +1084,7 @@ if [ "$FRESH" = false ] && [ "$STATE_PHASE" != stopped ] && [ "$STATE_UNSAFE" = 
    && [ -n "$CUR_TASK_IMAGE" ] && [ "$CUR_TASK_IMAGE" = "$CUR_IMAGE" ]; then
   STOP=false
   echo "migrations and logins skipped (sql_sha, logins_sha and secrets unchanged)"
-elif [ "$FRESH" = false ] && [ "$STATE_PHASE" != stopped ] && [[ $CUR_DIGEST =~ ^[a-f0-9]{64}$ ]] && [ -n "$CUR_IMAGE" ]; then
+elif [ "$FRESH" = false ] && [ "$STATE_PHASE" != stopped ] && [ "$can_online_template" = true ]; then
   MIGRATE_PLAN=unknown MIGRATE_PLAN_REASON=
   mp_out=$(python3 infra/aws/deploy_components.py migrate-plan \
     --git-dir "${VEGA_V2_DEPLOY_GIT_DIR:-}" --deployed-all "$PRIOR_DEPLOYED_ALL" --target "$TAG" \
@@ -1079,19 +1092,12 @@ elif [ "$FRESH" = false ] && [ "$STATE_PHASE" != stopped ] && [[ $CUR_DIGEST =~ 
   if [ "$MIGRATE_PLAN" = offline ]; then
     echo "a pending migration is not marked '-- vega:online' ($MIGRATE_PLAN_REASON): the worker and the backfill stop for it"
   else
+    # Keep the deployed template, TemplateDigest, and services untouched until online migrations succeed (GH157-g / DEP-8):
+    # only TaskImageTag (and already-present Account/Panna switches) change via --use-previous-template. If migrate --online
+    # exits 0, Step 5 applies candidate worker.yaml once with 0 stops; exit 4 leaves TemplateDigest/ImageTag untouched;
+    # exit 3 preserves accurate CUR_DIGEST for restorable().
     hold_state
-    if [ "$CUR_DIGEST" = "$DIGEST" ]; then
-      # The template is the candidate's: the one-off tasks take its image alone (the previous template, every other
-      # parameter's previous value: the services' task definitions do not change), and its migrations run while the worker
-      # and the backfill collect.
-      previous_template TaskImageTag="$IMAGE" ${account_on[@]+"${account_on[@]}"} ${panna_on[@]+"${panna_on[@]}"}
-    else
-      # Post-GH157 stack with a worker.yaml change (DEP-8): apply the new template online with TaskImageTag=$IMAGE while
-      # keeping the running services' ImageTag, SecretsRevision and counts untouched until online migrations succeed.
-      worker_online=(ArchiveSourcesBucket="$ARCHIVES" OddsApiKeyParameter="$ODDS" SecretsRevision="${CUR_SECRETS:-}" TemplateDigest="$DIGEST" ${account_on[@]+"${account_on[@]}"} ${panna_on[@]+"${panna_on[@]}"})
-      stack vega-v2-worker worker.yaml --capabilities CAPABILITY_IAM \
-        --parameter-overrides ImageTag="$CUR_IMAGE" TaskImageTag="$IMAGE" DesiredCount="$CUR_COUNT" BackfillDesiredCount="$CUR_BACKFILL" "${worker_online[@]}"
-    fi
+    previous_template TaskImageTag="$IMAGE" ${account_on[@]+"${account_on[@]}"} ${panna_on[@]+"${panna_on[@]}"}
     migrate_task --online
     case "$MIGRATE_CODE" in
       0) STOP=false; echo "migrations applied while the worker and the backfill run" ;;

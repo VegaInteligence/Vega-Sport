@@ -337,6 +337,18 @@ class WorkflowTest(unittest.TestCase):
         # Every referenced Python test DB is covered by at least one shard.
         self.assertIn("VEGA_V2_PANNA_TEST_DSN", py_union)
         self.assertIn("VEGA_V2_STORE_TEST_DSN", py_union)
+        # Standalone CLI/import without PYTHONPATH=backend must resolve python-* parts cleanly (CI-7).
+        import os
+        import subprocess
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        probe = subprocess.run(
+            [sys.executable, "-c",
+             f"import sys; sys.path.insert(0, {str(ROOT / 'backend/ci')!r}); "
+             "import test_databases; d = test_databases.selected('python', part='python-4'); "
+             "assert d and len(d) < len(test_databases.PYTHON_KEYS), d"],
+            cwd=ROOT, env=clean_env, capture_output=True, text=True,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
 
     def test_o_ci_yml_perf_optimisations(self):
         # Sharded API parts accepted by Changed zones regex and unique artifact names.
