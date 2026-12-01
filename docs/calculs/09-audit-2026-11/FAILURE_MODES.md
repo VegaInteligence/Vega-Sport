@@ -6510,3 +6510,25 @@ One input schema, `vega-forecast-evaluation-input/1`: matches with their result,
 - `backend/tests/test_models.py` (database, CI): `test_zzzz_the_forecasts_published_are_kept` for 89.1-a to 89.1-h. `backend/tests/test_snapshot_roles.py` (database, CI): 35p and 35r with a kept forecast on the fixture (89.1-f, 89.1-j).
 - `backend/tests/test_deploy_migrations.py` and `test_calculator.py`: 194 listed, one more read.
 - End to end, on real data: the public API and football-data.co.uk's files of 27 Nov 2026 through `from-api`, `add-odds` and `report`: the first run gave the figures measured above (0.980120 against 0.963097 on 3,081), the run after the review's corrections those without the line-up starts. Evidence: `~/Agents/scratch/vega-models-20261127/e2e-20261128/EVIDENCE.md`.
+
+## 90. Header account pill width, shot-map pitch bounds, player-of-the-week link and « Favoris » tabs (hugo, 1 Dec 2026; GitHub #332, VI-186; Phase A written before the tests)
+
+- **What was there.**
+  1. `.account-entry` fixed `width: 124px` at `>= 1024 px` so the header box stayed constant across states, leaving excess empty space around « Mon compte » (and failing to adapt across 8 languages).
+  2. `shotMapPoints` (`src/services/home-insights.js`) and `ShotPitch` (`src/components/MatchShotMap.jsx`) plotted raw provider coordinates without clamping to the `105 × 68 m` pitch; a slight coordinate overflow (e.g. `y = 72.2` flipped to `-4.2` on `m_36394c`) placed a shot circle outside the pitch over the caption.
+  3. `PlayerOfTheWeek` (`src/components/HomePlayers.jsx`) rendered `.home-potw-id` as a `<button>` calling `f.setPlayer(p.id)` (opening the match performance modal) instead of linking to the player's page `/joueurs/?id=<playerId>`.
+  4. The saved-entity tabs were inconsistently named « Mes clubs », « Mes listes » and « Mes sélections · N » instead of « Favoris » (and « Favoris · N »), and `ResearchLists` repeated `t("players.myLists")` as a Card title right below the tab.
+
+### 90.1 Failure modes and expected outcomes
+
+- **P1 (Header account pill width, 1440 px & responsive rounds).** From `1024 px` up, `.topbar .account-entry-in`, `.account-entry-out` and `.account-entry-pending` use `width: auto; padding: 0 14px` (40 px tall, 999 px radius), so the pill's width equals its label width + horizontal padding + border (±2 px), well below 124 px for « Se connecter » and « Mon compte ». While the session is pending (`.account-entry-pending`), the signed-out label is rendered with `visibility: hidden` so the pending box holds the signed-out width (`O6`, <= 0.5 px shift). Under `1024 px`, the existing rounds are untouched (`40 × 40 px` at 641–1023 px, `44 × 44 px` under 641 px). Signed-in is unverified in the default public-API harness when the dedicated PG16 auth stand-in is absent and must be recorded as such.
+- **P2 (Shot-map pitch clamping).** `onPitch(x, y)` clamps `x` to `[0, 105]` and `y` to `[0, 68]` after any home-side mirror in both `shotMapPoints` (including `end` coordinates) and `MatchShotMap` `ShotPitch`. Every plotted shot circle centre lies within the pitch rectangle (clamping the centre rather than insetting by the radius so a clamped shot sits on the touchline like any genuine edge shot without distorting in-bounds near-line shots); no shot is dropped and shot counts / xG totals are unchanged.
+- **P3 (Player of the week opens player page).** `.home-potw-id` renders as `<Link href={f.href("/joueurs/", { id: p.playerId, q: "" })} prefetch={false}>` (no underline, same layout; falls back to `<button>` only when `p.playerId` is absent). Clicking it navigates to `/joueurs/` with `id=<playerId>` and opens no modal.
+- **P4 (« Favoris » tabs across 8 languages, no duplicate Card title).** In all 8 message files (`fr`, `en`, `es`, `de`, `it`, `nl`, `pt`, `ru`), `clubs.myClubs` and `players.myLists` match that language's `research.favorites`, and `nations.myTeams` is `<research.favorites> · {count}`. `ResearchLists` renders its `<Card>` without `title`. On `/clubs`, `/joueurs` and `/nations`, the tab reads « Favoris » / « Favoris · N » in French (no « Mes clubs », « Mes listes », « Mes sélections ») and « Favourites » / « Favourites · N » in English.
+- **X1 (No page errors).** Zero uncaught page errors across every checked route and viewport.
+
+### 90.2 Tests (written before the code)
+
+- Unit: `tests/home-insights.test.mjs` — `onPitch` and `shotMapPoints` clamp out-of-pitch home shot `(87, 72.2)` to `(18, 0)` (and `end` points), leave in-bounds shots untouched, and preserve shot count and xG.
+- E2E: `tests/e2e/ui-polish.e2e.mjs` — P1, P2, P3, P4, X1 against `next start` built with `NEXT_PUBLIC_VEGA_ACCOUNTS=1`; updated assertions in `tests/e2e/header.e2e.mjs` (H2b), `tests/e2e/accounts/accounts.e2e.mjs` (S10), `tests/e2e/players-tabs.e2e.mjs` (T1), `tests/e2e/nation-page.e2e.mjs` (S2) and `tests/e2e/i18n.e2e.mjs`.
+

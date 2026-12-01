@@ -615,3 +615,34 @@ test("the week strip puts the national teams first, then the clubs, 8 a day over
     ["Amical", "LN UEFA", "LN CONCACAF", "Qualif. CAN", "Qualif. CM", "King's Cup"],
   );
 });
+
+// FAILURE_MODES § 90 (P2): shots whose raw coordinates overflow the 105×68 m pitch (e.g. y = 72.2 flipped to -4.2)
+// are clamped onto the pitch rectangle without dropping the shot or altering its xG.
+test("shotMapPoints and onPitch clamp out-of-pitch coordinates without dropping shots", async () => {
+  const { onPitch, shotMapPoints } = await import("../dashboard/frontend/src/services/home-insights.js");
+  assert.deepEqual(onPitch(18, -4.2), [18, 0]);
+  assert.deepEqual(onPitch(-3, 75), [0, 68]);
+  assert.deepEqual(onPitch(110, 34), [105, 34]);
+  assert.deepEqual(onPitch(40, 25), [40, 25]);
+  const match = {
+    home: { id: "t_home", name: "PSG" },
+    away: { id: "t_away", name: "Roma" },
+    shots: [
+      { id: "s1", teamId: "t_home", x: 87, y: 72.2, xg: 0.019, goalCrossedY: 71, minute: 22, playerName: "Ousmane Dembélé" },
+      { id: "s2", teamId: "t_home", x: 92, y: 34, xg: 0.35, isBlocked: true, blockedX: 98, blockedY: -2, minute: 41, playerName: "Player B" },
+      { id: "s3", teamId: "t_away", x: 95, y: 30, xg: 0.21, isGoal: true, goalCrossedY: 35, minute: 67, playerName: "Player C" },
+    ],
+  };
+  const points = shotMapPoints(match);
+  assert.equal(points.length, 3);
+  assert.equal(points[0].x, 18);
+  assert.equal(points[0].y, 0);
+  assert.deepEqual(points[0].end, [0, 0]);
+  assert.equal(points[0].xg, 0.019);
+  assert.equal(points[1].x, 13);
+  assert.equal(points[1].y, 34);
+  assert.deepEqual(points[1].end, [7, 68]);
+  assert.equal(points[2].x, 95);
+  assert.equal(points[2].y, 30);
+  assert.deepEqual(points[2].end, [105, 35]);
+});

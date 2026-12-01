@@ -465,7 +465,7 @@ export function ResearchLists({ kind = "players" }) {
           ? "research.emptyNations"
           : "research.emptyMatches";
   return (
-    <Card title={t("players.myLists")}>
+    <Card>
       <div className="research-toolbar">
         <label>
           {t("research.list")}

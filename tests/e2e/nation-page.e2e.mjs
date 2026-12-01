@@ -30,7 +30,7 @@
 //  O5 « Grands tournois » stays in the overview.
 //  S1 « Favoris » in the head (« Enregistrer » in the column before § 86); a click turns it to « Dans vos favoris » and stores the nation
 //     under kind « nations » (never « clubs »), keeping an already saved club.
-//  S2 /nations: « Mes sélections » beside the list's filters lists the saved nation only.
+//  S2 /nations: « Favoris » beside the list's filters lists the saved nation only (§ 90).
 //  S3 Phone: the save button is visible in the head.
 //  P1 Phone: the heading, three tabs and « Prochains matchs »; no sideways page scroll.
 //  X1 No page error in the console during the whole run.
@@ -320,12 +320,12 @@ run: try {
   await page.close();
   page = await open(ctx, listUrl());
   await page.locator("#main table").first().waitFor({ timeout: 60000 }).catch(() => {});
-  const mine = page.getByRole("button", { name: /^Mes sélections/ });
+  const mine = page.getByRole("button", { name: /^Favoris/ });
   const mineCount = await mine.count();
   if (mineCount) await mine.click();
   await page.waitForTimeout(300);
   const listed = await page.locator("#main tbody th").allInnerTexts().catch(() => []);
-  check("S2", `« Mes sélections » lists « ${NAME} » only`, `${mineCount} button(s) · ${listed.join(" | ")}`,
+  check("S2", `« Favoris » lists « ${NAME} » only`, `${mineCount} button(s) · ${listed.join(" | ")}`,
     mineCount === 1 && listed.length === 1 && listed[0].trim() === NAME);
   await shot(page, "list-saved-desktop", false);
   await page.close();

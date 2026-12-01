@@ -126,7 +126,18 @@ const header = (page) =>
       search: shown(field)
         ? { left: round(box(field).left), right: round(box(field).right), top: round(box(field).top), bottom: round(box(field).bottom), width: round(box(field).width), height: round(box(field).height), text: Number(getComputedStyle(input).opacity) > 0.5, name: input.getAttribute("aria-label"), hint: shown(hint), clear: shown(clear), focused: document.activeElement === input, value: input.value }
         : null,
-      account: account ? { width: round(box(account).width), label: Boolean(label && box(label).width > 20) } : null,
+      account: account
+        ? (() => {
+            const cs = getComputedStyle(account);
+            const pad =
+              (parseFloat(cs.paddingLeft) || 0) +
+              (parseFloat(cs.paddingRight) || 0) +
+              (parseFloat(cs.borderLeftWidth) || 0) +
+              (parseFloat(cs.borderRightWidth) || 0);
+            const lw = label ? box(label).width : 0;
+            return { width: round(box(account).width), label: Boolean(label && lw > 20), expected: round(lw + pad) };
+          })()
+        : null,
       // No theme button since § 76.2 (the theme is the computer's, or the account's setting).
       themeReached: !top.querySelector(".theme-toggle"),
       accountReached: account ? (() => { const b = box(account); return reaches(account, (b.left + b.right) / 2, (b.top + b.bottom) / 2); })() : null,
@@ -237,9 +248,9 @@ try {
   check("H2a", "from 920 px too the search is its icon (piste B, § 76)",
     fields.map((h) => `${h.width}: ${h.search?.width}`).join(", "),
     fields.every(closed));
-  check("H2b", "the account button shows its label from 1024 px, the icon alone under it",
-    sweep.map((h) => `${h.width}: ${h.account?.label ? "label" : "icon"} ${h.account?.width}`).join(", "),
-    sweep.every((h) => h.account && h.account.label === (h.width >= 1024) && (h.width >= 1024 ? h.account.width > 100 : Math.abs(h.account.width - 40) <= 1)));
+  check("H2b", "the account button hugs its label from 1024 px (§ 90), the icon alone under it",
+    sweep.map((h) => `${h.width}: ${h.account?.label ? "label" : "icon"} ${h.account?.width}/${h.account?.expected}`).join(", "),
+    sweep.every((h) => h.account && h.account.label === (h.width >= 1024) && (h.width >= 1024 ? Math.abs(h.account.width - h.account.expected) <= 2 && h.account.width < 124 : Math.abs(h.account.width - 40) <= 1)));
 
   const icons = sweep;
   check("H3", `from 641 px the search is its icon: a 40 px round (§ 76.2), no field text, no shortcut hint, named « ${SEARCH_NAME} »`,

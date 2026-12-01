@@ -701,6 +701,7 @@ html[data-theme="light"] {
   background: none;
   color: inherit;
   text-align: left;
+  text-decoration: none;
   cursor: pointer;
 }
 .home-potw-id .player-avatar {

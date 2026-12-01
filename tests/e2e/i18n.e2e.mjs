@@ -516,15 +516,15 @@ try {
         path: "/clubs",
         titleIncludes: "Клубы",
         readySelector: ".club-card, .clubs-grid a, main .data-table tbody tr, main .empty",
-        markers: ["Клубы", "Обзор", "Мои клубы", "Все страны"],
-        leakedFr: ["Mes clubs", "Tous les pays"],
+        markers: ["Клубы", "Обзор", "Избранное", "Все страны"],
+        leakedFr: ["Mes clubs", "Favoris", "Tous les pays"],
       },
       {
         path: "/joueurs",
         titleIncludes: "Игроки",
         readySelector: ".table-player, main .empty",
         markers: ["Игроки", "Показатели", "Замена", "Всего", "За 90 мин."],
-        leakedFr: ["Mes listes", "Par 90 min"],
+        leakedFr: ["Mes listes", "Favoris", "Par 90 min"],
         screenshot: "e7-ru-players.png",
       },
       {
@@ -532,7 +532,7 @@ try {
         titleIncludes: "Сборные",
         readySelector: "main .data-table tbody tr, main .empty",
         markers: ["Сборные", "В рейтинге сезона", "Все сборные", "Динамика"],
-        leakedFr: ["Classées cette saison", "Toutes les sélections"],
+        leakedFr: ["Classées cette saison", "Toutes les sélections", "Mes sélections", "Favoris"],
       },
       {
         path: "/archives",
