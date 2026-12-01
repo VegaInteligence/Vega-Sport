@@ -77,7 +77,7 @@ export default function PlayersPage() {
     }),
     [directoryPage, setDirectoryPage] = useState({ key: "", page: 1 }),
     [comparisonIntent, setComparisonIntent] = useState("");
-  const id = params.get("id");
+  const id = params.get("id") || f.entityId || null;
   // Effect 10: the league filter starts on the followed league when exactly one is followed.
   usePreselect("players", {
     ready: Boolean(f.preferencesReady && !id && f.competitions?.length),

@@ -10,7 +10,7 @@ let initialNavigationRecorded = false;
  * `<main inert>` behind image-decode or MutationObserver gates while existing `<Media>`
  * components fill in their shells smoothly.
  */
-export default function PageWorkspace({ className = "", children }) {
+export default function PageWorkspace({ className = "", loader, children }) {
   const main = useRef(null);
   const marked = useRef(false);
   const isInitialRef = useRef(!initialNavigationRecorded);
@@ -52,6 +52,11 @@ export default function PageWorkspace({ className = "", children }) {
   }, []);
   return (
     <div className="page-presentation">
+      {serverHome && loader && (
+        <div className="server-home-loader" aria-hidden="true">
+          {loader}
+        </div>
+      )}
       <main
         ref={main}
         id="main"

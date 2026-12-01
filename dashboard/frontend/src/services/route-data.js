@@ -13,6 +13,33 @@ export function publicPathname(pathname) {
   }
   return clean;
 }
+/** Extracts `{ id, season }` from an internal `/loc/<lang>/{joueurs,clubs,matchs}/e/<id>[~<season>]` segment. */
+export function routeEntitySegment(pathname) {
+  const clean = (pathname || "/").replace(/\/+$/, "") || "/";
+  const match = /^\/loc\/[a-z]{2}\/(?:joueurs|clubs|matchs)\/e\/([^/]+)$/.exec(clean);
+  if (!match) return null;
+  let decoded = match[1];
+  try {
+    decoded = decodeURIComponent(match[1]);
+  } catch {}
+  const [id = "", rawSeason = ""] = decoded.split("~");
+  const season = /^\d{4}-\d{4}$/.test(rawSeason) ? rawSeason.replace("-", "/") : "";
+  return id ? { id, season } : null;
+}
+/** Extracts `{ focus, season }` from an internal `/loc/<lang>/home/<country>[~<focus>~<season>]` segment. */
+export function routeHomeSegment(pathname) {
+  const clean = (pathname || "/").replace(/\/+$/, "") || "/";
+  const match = /^\/loc\/[a-z]{2}\/home\/([^/]+)$/.exec(clean);
+  if (!match) return null;
+  let decoded = match[1];
+  try {
+    decoded = decodeURIComponent(match[1]);
+  } catch {}
+  const [, rawFocus = "", rawSeason = ""] = decoded.split("~");
+  const focus = rawFocus === "europe" || rawFocus === "all" ? rawFocus : "";
+  const season = /^\d{4}-\d{4}$/.test(rawSeason) ? rawSeason.replace("-", "/") : "";
+  return { focus, season };
+}
 const routePath = (pathname) => publicPathname(pathname);
 const pageRoutes = new Set([
   ...pages.map((page) => routePath(page.path)),

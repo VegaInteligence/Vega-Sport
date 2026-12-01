@@ -131,7 +131,7 @@ const pageSeasonStore = createBrowserStateStore({
     ));
   },
 });
-import { publicPathname } from "../services/route-data.js";
+import { publicPathname, routeEntitySegment, routeHomeSegment } from "../services/route-data.js";
 const seasonPage = (path) => publicPathname(path);
 const metricBasis = (value) =>
   value === "per90" || value === "total" ? value : "perMatch";
@@ -146,9 +146,13 @@ export function FootballProvider({
   passthroughWhileBootstrapping = false,
 }) {
   const initial = useSearchParams();
-  const pathname = publicPathname(usePathname());
+  const rawPathname = usePathname();
+  const pathname = publicPathname(rawPathname);
+  const entitySeg = routeEntitySegment(rawPathname);
+  const homeSeg = routeHomeSegment(rawPathname);
+  const urlId = initial.get("id") || entitySeg?.id || null;
   const currentPage = seasonPage(pathname);
-  const playerDirectory = currentPage === "/joueurs" && !initial.get("id");
+  const playerDirectory = currentPage === "/joueurs" && !urlId;
   const [matchFilter, setMatchFilter] = useState("all");
   const [allowOuterManifest, setAllowOuterManifest] = useState(!passthroughWhileBootstrapping);
   useEffect(() => {
@@ -168,7 +172,7 @@ export function FootballProvider({
     pageSeasonStore, serverPageSeasons,
   );
   const preferencesReady = preferencesLoaded && pageSeasonsLoaded;
-  const requestedFocus = initial.get("focus");
+  const requestedFocus = initial.get("focus") || homeSeg?.focus || null;
   const defaultPlayerScope =
     playerDirectory && !initial.get("league") && !initial.get("leagues");
   const focus =
@@ -183,7 +187,7 @@ export function FootballProvider({
     },
     [setPreferences],
   );
-  const season = initial.get("season") || "";
+  const season = initial.get("season") || entitySeg?.season || homeSeg?.season || "";
   // Playing time and advanced filters belong to the players page: they stay
   // in the URL across pages but only narrow the data there.
   const playerScope = pathname.startsWith("/joueurs"),
@@ -333,7 +337,7 @@ export function FootballProvider({
   // A competition filter only narrows the download when the whole scope has
   // not been loaded yet (deep link). Once it has, the filter runs in memory:
   // no second download, no re-merge, no loading screen.
-  const actorId = initial.get("id");
+  const actorId = urlId;
   const clubDetail = pathname.startsWith("/clubs") && Boolean(actorId);
   const playerDetail = playerScope && Boolean(actorId);
   const clubTeam =
@@ -380,7 +384,7 @@ export function FootballProvider({
   const pagedMatches = pagedMatchList(
     manifest.value,
     pathname,
-    initial.get("id"),
+    urlId,
   );
   const compactKind = homeScope
       ? "home"
@@ -442,7 +446,7 @@ export function FootballProvider({
   // actual competition membership. A changed intent never inherits stale data.
   const dataIntent = JSON.stringify([
     pathname,
-    initial.get("id"),
+    urlId,
     requestedVersion,
     chosen,
     dataFocus,
@@ -475,7 +479,7 @@ export function FootballProvider({
       loadData &&
       dataFocus === "all" &&
       (pathname.startsWith("/clubs") || filters.league === "all") &&
-      !initial.get("id") &&
+      !urlId &&
       !loadedScopes.has(scopeKey),
     fullKey = `season:${chosen}:${dataFocus}:${scopeVersion}:all:full`;
   const seasonKey = compactMode
@@ -491,8 +495,8 @@ export function FootballProvider({
           : `season:${chosen}:${loadData ? `${dataFocus}:${leagueOnly ? versions.league : scopeVersion}:${leagueOnly ? filters.league : "all"}:full` : `catalog:${scopeVersion}`}`;
   const detailId =
     /^\/matchs\/?$/.test(pathname) &&
-    /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(initial.get("id") || "")
-      ? initial.get("id")
+    /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(urlId || "")
+      ? urlId
       : null;
   // Reuse the scope that exists on entering this match. Later intent loads must not
   // replace the rendered match, recreate its client, or discard the active tab.
@@ -605,7 +609,7 @@ export function FootballProvider({
     // keeps the page on screen (selectSeasonSnapshot).
     page: JSON.stringify([
       pathname,
-      initial.get("id"),
+      urlId,
       requestedVersion,
       dataFocus,
       clubTeam,
@@ -1213,6 +1217,7 @@ export function FootballProvider({
   const value = useMemo(
     () => ({
       data,
+      entityId: urlId,
       compactMode,
       compactKind,
       actorScope,
@@ -1322,6 +1327,7 @@ export function FootballProvider({
       notice,
       pageSeasons,
       currentPage,
+      urlId,
     ],
   );
   if (passthroughWhileBootstrapping && !manifest.value && !manifest.error) {

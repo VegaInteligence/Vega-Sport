@@ -79,7 +79,7 @@ export default function ClubsPage() {
     [competitionId, setCompetitionId] = useState("all"),
     [paging, setPaging] = useState({ key: "", page: 1 });
   const params = useSearchParams(),
-    id = params.get("id"),
+    id = params.get("id") || f.entityId || null,
     hasSavedClubs = useHasSaved("clubs");
   const manifestCountries = useMemo(() => {
     const scopeIds = directoryScopeIds(f.manifest, f.season, f.focus);

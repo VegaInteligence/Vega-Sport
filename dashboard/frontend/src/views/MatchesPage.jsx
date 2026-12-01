@@ -52,7 +52,7 @@ export default function MatchesPage() {
     search = useSearchParams(),
     // An archived World Cup match (its key in the Fjelstul World Cup Database): its own page.
     archived = search.get("cdm"),
-    id = search.get("id") || archived,
+    id = search.get("id") || archived || f.entityId || null,
     hasSaved = useHasSaved("matches"),
     tab = search.get("tab"),
     // The calendar (§ 88, the matches read by pages) opens on its day; « Mes matchs » only when asked for.

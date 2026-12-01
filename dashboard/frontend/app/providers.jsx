@@ -3,7 +3,7 @@ import React, { useLayoutEffect, useRef } from "react";
 import { usePathname, useSearchParams } from "next/navigation";
 import { FootballProvider, useFootball } from "../src/hooks/FootballContext.jsx";
 import { ResearchProvider } from "../src/hooks/ResearchContext.jsx";
-import { publicPathname, routeExists, routeNeedsSeason } from "../src/services/route-data.js";
+import { publicPathname, routeEntitySegment, routeExists, routeNeedsSeason } from "../src/services/route-data.js";
 import ResourceBootstrap from "../src/components/ResourceBootstrap.jsx";
 import { MediaProvider } from "../src/components/MediaContext.jsx";
 import PreferencesSync from "../src/components/PreferencesSync.jsx";
@@ -15,10 +15,15 @@ import LoadingPage from "../src/components/LoadingPage.jsx";
 
 const ENTITY_BOOTSTRAPPED_PATHS = new Set(["/joueurs", "/clubs", "/matchs"]);
 
-function routeHasServerBootstrap(pathname, params) {
-  const normalized = publicPathname(pathname);
+function routeHasServerBootstrap(rawPathname, params) {
+  const normalized = publicPathname(rawPathname);
   if (normalized === "/") return true;
-  if (ENTITY_BOOTSTRAPPED_PATHS.has(normalized) && Boolean(params?.get("id"))) return true;
+  if (
+    ENTITY_BOOTSTRAPPED_PATHS.has(normalized) &&
+    (Boolean(params?.get("id")) || Boolean(routeEntitySegment(rawPathname)?.id))
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -32,10 +37,11 @@ function routeHasServerBootstrap(pathname, params) {
  *   provides the initial request-scoped SSR context for zero-skeleton byte-0 paint.
  */
 export default function Providers({ children, bootstrap, home = false, scoped = false }) {
-  const pathname = publicPathname(usePathname());
+  const rawPathname = usePathname();
+  const pathname = publicPathname(rawPathname);
   if (home || scoped) {
     return (
-      <BootstrapSeed pathname={pathname} bootstrap={bootstrap}>
+      <BootstrapSeed rawPathname={rawPathname} pathname={pathname} bootstrap={bootstrap}>
         {children}
       </BootstrapSeed>
     );
@@ -43,13 +49,13 @@ export default function Providers({ children, bootstrap, home = false, scoped = 
   useBackMemory();
   if (!routeExists(pathname)) return children;
   return (
-    <DataProviders pathname={pathname} bootstrap={bootstrap} persistent>
+    <DataProviders rawPathname={rawPathname} pathname={pathname} bootstrap={bootstrap} persistent>
       {children}
     </DataProviders>
   );
 }
 
-function BootstrapSeed({ children, pathname, bootstrap }) {
+function BootstrapSeed({ children, rawPathname, pathname, bootstrap }) {
   const outer = useFootball();
   const seeded = Boolean(bootstrap?.resources?.manifest);
   // Freeze initial ownership across hydration so cold SSR `/` or entity pages never remount
@@ -67,7 +73,7 @@ function BootstrapSeed({ children, pathname, bootstrap }) {
 
   if (ownsInitialProvidersRef.current) {
     return (
-      <DataProviders pathname={pathname} bootstrap={bootstrap}>
+      <DataProviders rawPathname={rawPathname} pathname={pathname} bootstrap={bootstrap}>
         {children}
       </DataProviders>
     );
@@ -85,9 +91,9 @@ function BootstrapSeed({ children, pathname, bootstrap }) {
   return children;
 }
 
-function DataProviders({ children, pathname, bootstrap, persistent = false }) {
+function DataProviders({ children, rawPathname, pathname, bootstrap, persistent = false }) {
   const params = useSearchParams();
-  const deferToPageBootstrap = persistent && routeHasServerBootstrap(pathname, params);
+  const deferToPageBootstrap = persistent && routeHasServerBootstrap(rawPathname || pathname, params);
   return (
     <ResourceBootstrap bootstrap={bootstrap}>
       <MediaProvider media={bootstrap?.media}>

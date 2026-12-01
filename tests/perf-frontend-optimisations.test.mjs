@@ -727,3 +727,27 @@ test("FM-5.14: cancelling hover prefetch aborts unused reads but preserves share
   await prefetchPromise2;
   assert.equal(abortedWithoutConsumer, true, "Cancelling hover prefetch with no other consumer must abort upstream read");
 });
+
+test("FM-5.15: force-static ISR entity routes preserve entity identity from pathname and PageWorkspace retains server-home-loader for mismatch fallback", async () => {
+  const routeData = await import("../dashboard/frontend/src/services/route-data.js");
+  assert.equal(typeof routeData.routeEntitySegment, "function", "route-data.js must export routeEntitySegment()");
+  assert.equal(typeof routeData.routeHomeSegment, "function", "route-data.js must export routeHomeSegment()");
+  assert.deepEqual(routeData.routeEntitySegment("/loc/fr/joueurs/e/p_2e0FPo"), { id: "p_2e0FPo", season: "" });
+  assert.deepEqual(routeData.routeEntitySegment("/loc/en/clubs/e/t_41iFW3~2026-2027"), { id: "t_41iFW3", season: "2026/2027" });
+  assert.equal(routeData.routeEntitySegment("/loc/fr/joueurs"), null);
+  assert.deepEqual(routeData.routeHomeSegment("/loc/fr/home/FR~europe~2026-2027"), { focus: "europe", season: "2026/2027" });
+
+  const providersSrc = read("app/providers.jsx");
+  assert.match(providersSrc, /routeEntitySegment/, "app/providers.jsx must recognize ISR /e/[id] routes without relying on useSearchParams()");
+
+  const footballSrc = read("src/hooks/FootballContext.jsx");
+  assert.match(footballSrc, /routeEntitySegment/, "FootballContext must fall back to routeEntitySegment(rawPathname) when useSearchParams is empty on force-static SSR");
+  assert.match(footballSrc, /\bentityId\b/, "FootballContext must expose entityId for entity views");
+
+  for (const rel of ["src/views/PlayersPage.jsx", "src/views/ClubsPage.jsx", "src/views/MatchesPage.jsx"]) {
+    assert.match(read(rel), /f\.entityId/, `${rel} must fall back to f.entityId when searchParams is empty during force-static SSR`);
+  }
+
+  const workspaceSrc = read("src/components/PageWorkspace.jsx");
+  assert.match(workspaceSrc, /className="server-home-loader"/, "PageWorkspace must retain .server-home-loader outside <main> for data-home-bootstrap-mismatch");
+});
