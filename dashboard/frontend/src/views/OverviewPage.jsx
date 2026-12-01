@@ -84,18 +84,18 @@ import {
   weekResults,
 } from "../services/home-insights.js";
 
-function useClock() {
+function useClock(active = true) {
   const bootstrap = useResourceBootstrap();
   const [now, setNow] = useState(() => bootstrap?.now || Date.now());
   useEffect(() => {
     const update = () => setNow(Date.now());
-    const timer = window.setInterval(update, 60_000);
+    const timer = active ? window.setInterval(update, 60_000) : null;
     document.addEventListener("visibilitychange", update);
     return () => {
-      window.clearInterval(timer);
+      if (timer != null) window.clearInterval(timer);
       document.removeEventListener("visibilitychange", update);
     };
-  }, []);
+  }, [active]);
   return now;
 }
 
@@ -343,8 +343,11 @@ function CompactOverview() {
   const f = useFootball(),
     { t } = useI18n(),
     research = useResearch(),
-    params = useSearchParams(),
-    now = useClock();
+    params = useSearchParams();
+  const isArchivedSeason =
+    (f.manifest?.defaultSeason && f.season && f.season < f.manifest.defaultSeason) ||
+    Boolean(params.get("v"));
+  const now = useClock(!isArchivedSeason);
   const scope = homeScope(f, europeFocusIds(f.manifest)),
     scopeKey = compactScope(scope.ids ? [...scope.ids] : null),
     archived =
@@ -442,160 +445,152 @@ function CompactOverview() {
     if ((summary.value && !summary.loading) || summary.error)
       delete document.documentElement.dataset.homeBootstrapMismatch;
   }, [f.preferencesReady, research?.ready, f.preferences, f.season, scopeKey, summary.value, summary.loading, summary.error]);
-  // While the week is read (another season, other competitions): the home's own skeleton under its toolbar, which
-  // stays usable (§ 84).
-  if (summary.loading || summary.error)
+  // Keep a single <Layout> mounted across season/filter loading, error, and ready states
+  // so header, navigation, and HomeSettings never unmount on scope changes.
+  const renderReady = (value) => {
+    const data = value.data,
+      currentWeek = fixtureWeek(parisDay(now)),
+      validPeriod =
+        archived ||
+        data.period?.start === currentWeek.start ||
+        Boolean(data.period?.latest && data.period.end < currentWeek.start),
+      results = validPeriod ? data.results || [] : [],
+      ranks = new Map(data.ranks || []),
+      potw = validPeriod ? data.potw : null,
+      others = validPeriod ? data.others || [] : [],
+      competitions = competitionIndex(
+        f.allCompetitions,
+        f.competitions,
+        data.competitions || [],
+      ),
+      mine = personal.value?.data,
+      tickerLeagues = localLeagues(
+        country,
+        competitions.values(),
+        answered?.competitions,
+      ),
+      cardLeagues = localLeagues(
+        shownLocal?.country,
+        competitions.values(),
+        shownLocal?.competitions,
+      ),
+      localPool = localMatches({
+        billboard: data.billboard,
+        local: shownLocal,
+        window: data.billboardWindow,
+        scopeIds: scope.chosen ? scope.ids : null,
+        leagues: cardLeagues,
+      }),
+      highlights = chooseUpcoming({
+        editorial: data.highlights || [],
+        billboard: data.billboard,
+        favourites: mine?.favourites,
+        matches: mine?.upcoming,
+        rules: data.rules,
+        now,
+        local: localPool,
+        priority: HOME_PRIORITY,
+      }),
+      tickerUpcoming = archived
+        ? null
+        : { billboard: data.billboard, matches: mine?.upcoming, local: localPool, window: data.billboardWindow };
     return (
-      <Layout
-        path="/"
-        title={t("nav.home")}
-        hideHeading
-        className="home-page"
-        loader={<HomeSkeleton />}
-      >
-        <h1 className="sr-only">{t("nav.home")}</h1>
-        <div className="home-toolbar">
-          <div className="home-section-head" aria-hidden="true">
-            {summary.loading && (
-              <span
-                className="skeleton-line"
-                style={{ width: "min(250px, 60vw)", height: "1.2em" }}
-              />
-            )}
+      <OverviewContent
+        bare
+        f={f}
+        scope={scope}
+        scopeKey={scopeKey}
+        competitions={competitions}
+        archived={archived}
+        now={now}
+        country={country}
+        countryLeagues={tickerLeagues}
+        model={{
+          ...data,
+          matchWeek: validPeriod
+            ? data.period
+            : { ...currentWeek, current: true },
+          results,
+          internationals: validPeriod ? data.internationals || [] : [],
+          ranks,
+          featured: validPeriod ? data.featured : null,
+          bestOfFeatured: validPeriod ? data.bestOfFeatured : null,
+          potw,
+          others,
+          performances: [potw, ...others].filter(Boolean),
+          matchIndex: new Map(
+            [...results, ...(data.otherMatches || [])].map((match) => [
+              match.id,
+              match,
+            ]),
+          ),
+          win: validPeriod ? data.win : null,
+          tables: data.tables || [],
+          highlights,
+          tickerUpcoming,
+          yourPlayers: mine?.yourPlayers || [],
+          streakNext:
+            data.streakNext?.time >= now ? data.streakNext : null,
+          leaders: data.leaders || {
+            goals: [],
+            assists: [],
+            clinical: [],
+            wasteful: [],
+          },
+          defences: data.defences || [],
+          defence: data.defences?.[0],
+          progressValue: data.seasonProgress,
+          ranking: null,
+          raceOpen: Boolean(data.raceOpen),
+        }}
+      />
+    );
+  };
+  return (
+    <Layout
+      path="/"
+      title={t("nav.home")}
+      hideHeading
+      className="home-page"
+      loader={<HomeSkeleton />}
+    >
+      {summary.loading || summary.error ? (
+        <>
+          <h1 className="sr-only">{t("nav.home")}</h1>
+          <div className="home-toolbar">
+            <div className="home-section-head" aria-hidden="true">
+              {summary.loading && (
+                <span
+                  className="skeleton-line"
+                  style={{ width: "min(250px, 60vw)", height: "1.2em" }}
+                />
+              )}
+            </div>
+            <div className="home-toolbar-filters">
+              <HomeSettings f={f} />
+            </div>
           </div>
-          <div className="home-toolbar-filters">
-            <HomeSettings f={f} />
-          </div>
-        </div>
+          <AsyncState
+            resource={summary}
+            loading={<HomeSkeleton toolbar={false} />}
+          >
+            {() => null}
+          </AsyncState>
+        </>
+      ) : (
         <AsyncState
           resource={summary}
-          loading={<HomeSkeleton toolbar={false} />}
+          loading={<HomeSkeleton />}
         >
-          {() => null}
+          {renderReady}
         </AsyncState>
-      </Layout>
-    );
-  return (
-    <AsyncState
-      resource={summary}
-      loading={
-        <Layout path="/" title={t("nav.home")} hideHeading className="home-page">
-          <HomeSkeleton />
-        </Layout>
-      }
-    >
-      {(value) => {
-        const data = value.data,
-          currentWeek = fixtureWeek(parisDay(now)),
-          // The server keeps the latest played week while the current one has no result.
-          validPeriod =
-            archived ||
-            data.period?.start === currentWeek.start ||
-            Boolean(data.period?.latest && data.period.end < currentWeek.start),
-          results = validPeriod ? data.results || [] : [],
-          ranks = new Map(data.ranks || []),
-          potw = validPeriod ? data.potw : null,
-          others = validPeriod ? data.others || [] : [],
-          competitions = competitionIndex(
-            f.allCompetitions,
-            f.competitions,
-            data.competitions || [],
-          ),
-          mine = personal.value?.data,
-          // The country's competitions: the results strip's now, « À l'affiche »'s once its
-          // home-local read has answered (home-priority.js).
-          tickerLeagues = localLeagues(
-            country,
-            competitions.values(),
-            answered?.competitions,
-          ),
-          cardLeagues = localLeagues(
-            shownLocal?.country,
-            competitions.values(),
-            shownLocal?.competitions,
-          ),
-          // The country's candidates among the matches to come (home-priority.js).
-          local = localMatches({
-            billboard: data.billboard,
-            local: shownLocal,
-            window: data.billboardWindow,
-            scopeIds: scope.chosen ? scope.ids : null,
-            leagues: cardLeagues,
-          }),
-          // The five upcoming matches, chosen from the big matches, the favourites' and the
-          // country's (home-upcoming.js), under the priority fixed in home-priority.js.
-          highlights = chooseUpcoming({
-            editorial: data.highlights || [],
-            billboard: data.billboard,
-            favourites: mine?.favourites,
-            matches: mine?.upcoming,
-            rules: data.rules,
-            now,
-            local,
-            priority: HOME_PRIORITY,
-          }),
-          // The strip's matches in play and to come (home-insights.js, scoreboardTicker); none in the archives.
-          tickerUpcoming = archived
-            ? null
-            : { billboard: data.billboard, matches: mine?.upcoming, local, window: data.billboardWindow };
-        return (
-          <>
-            <OverviewContent
-              f={f}
-              scope={scope}
-              scopeKey={scopeKey}
-              competitions={competitions}
-              archived={archived}
-              now={now}
-              country={country}
-              countryLeagues={tickerLeagues}
-              model={{
-                ...data,
-                matchWeek: validPeriod
-                  ? data.period
-                  : { ...currentWeek, current: true },
-                results,
-                internationals: validPeriod ? data.internationals || [] : [],
-                ranks,
-                featured: validPeriod ? data.featured : null,
-                bestOfFeatured: validPeriod ? data.bestOfFeatured : null,
-                potw,
-                others,
-                performances: [potw, ...others].filter(Boolean),
-                matchIndex: new Map(
-                  [...results, ...(data.otherMatches || [])].map((match) => [
-                    match.id,
-                    match,
-                  ]),
-                ),
-                win: validPeriod ? data.win : null,
-                tables: data.tables || [],
-                highlights,
-                tickerUpcoming,
-                yourPlayers: mine?.yourPlayers || [],
-                streakNext:
-                  data.streakNext?.time >= now ? data.streakNext : null,
-                leaders: data.leaders || {
-                  goals: [],
-                  assists: [],
-                  clinical: [],
-                  wasteful: [],
-                },
-                defences: data.defences || [],
-                defence: data.defences?.[0],
-                progressValue: data.seasonProgress,
-                ranking: null,
-                raceOpen: Boolean(data.raceOpen),
-              }}
-            />
-          </>
-        );
-      }}
-    </AsyncState>
+      )}
+    </Layout>
   );
 }
 
 function OverviewContent({
+  bare = false,
   f,
   scope,
   scopeKey,
@@ -644,17 +639,17 @@ function OverviewContent({
     !tables.length &&
     !highlights.length &&
     !hasSeasonPlayers
-  )
-    return (
-      <Layout
-        path="/"
-        title={t("nav.home")}
-        actions={
-          <>
-            <HomeSettings f={f} />
-          </>
-        }
-      >
+  ) {
+    const emptyBody = (
+      <>
+        {bare && (
+          <div className="home-toolbar">
+            <h1 className="page-title">{t("nav.home")}</h1>
+            <div className="home-toolbar-filters">
+              <HomeSettings f={f} />
+            </div>
+          </div>
+        )}
         <Empty>
           {archived
             ? t("home.emptyArchived")
@@ -672,8 +667,20 @@ function OverviewContent({
             </Link>
           )}
         </Empty>
+      </>
+    );
+    return bare ? (
+      emptyBody
+    ) : (
+      <Layout
+        path="/"
+        title={t("nav.home")}
+        actions={<HomeSettings f={f} />}
+      >
+        {emptyBody}
       </Layout>
     );
+  }
   // « Course au titre » (effect 2): the first favourite club's league, else the country's, else Ligue 1.
   const initialTable = titleRaceOpening(tables, competitions, {
     favouriteClubs: favourites.order.clubs,
@@ -696,14 +703,8 @@ function OverviewContent({
         ? "home-span-6"
         : usual;
 
-  return (
-    <Layout
-      path="/"
-      title={t("nav.home")}
-      hideHeading
-      className="home-page"
-      loader={<HomeSkeleton />}
-    >
+  const content = (
+    <>
       <h1 className="sr-only">{t("nav.home")}</h1>
       {/* The week's title and the season/competition filters share one row. */}
       <div className="home-toolbar">
@@ -859,6 +860,19 @@ function OverviewContent({
           </div>
         )}
       </div>
+    </>
+  );
+  return bare ? (
+    content
+  ) : (
+    <Layout
+      path="/"
+      title={t("nav.home")}
+      hideHeading
+      className="home-page"
+      loader={<HomeSkeleton />}
+    >
+      {content}
     </Layout>
   );
 }

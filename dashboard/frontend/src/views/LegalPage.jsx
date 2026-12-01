@@ -99,7 +99,7 @@ export default function LegalPage({ page: source, lang = DEFAULT_LANGUAGE }) {
                 </time>
               </span>
               {page.siblings.map((sibling) => (
-                <Link
+                <Link prefetch={false}
                   key={sibling.path}
                   className="legal-sibling"
                   href={sibling.path}

@@ -10,10 +10,10 @@ import { useI18n } from "../i18n/I18nProvider.jsx";
 
 export default function AccountPage() {
   const page = useAccountPage();
-  const { t, td } = useI18n();
+  const { t } = useI18n();
   return (
     <Layout path="/compte" title={t("account.title")} hideHeading performanceComparison={false} className="account-page">
-      {!page.ready ? <Skeleton label={td("account.loading")} lines={4} /> : <AccountLetter page={page} />}
+      {!page.ready ? <Skeleton label={t("account.loading")} lines={4} /> : <AccountLetter page={page} />}
     </Layout>
   );
 }

@@ -13,13 +13,28 @@ import { acceptMediaPayload } from "./media-registry.js";
 import { recordAcceptanceCacheRead } from "./acceptance-bridge.js";
 const cache = createResourceCache({ onRead: recordAcceptanceCacheRead });
 const unavailable = Object.freeze({ loading: true });
+const COMPACT_COHORT_LIMIT = 4;
 export async function json(url, options) {
   const response = await publicApiFetch(apiUrl(url), options);
-  if (!response.ok)
-    throw new Error(`Données indisponibles (HTTP ${response.status})`);
+  if (!response.ok) {
+    const error = new Error(`Données indisponibles (HTTP ${response.status})`);
+    error.status = response.status;
+    throw error;
+  }
   const body = await response.json();
   acceptMediaPayload(url, body);
   return body;
+}
+/** Seeds a request's SSR bootstrap map into the shared client resource cache. */
+export function seedBootstrapResources(bootstrap) {
+  if (!bootstrap?.resources) return;
+  const updatedAt = bootstrap.createdAt || Date.now();
+  for (const [key, value] of Object.entries(bootstrap.resources)) {
+    if (value === undefined) continue;
+    cache.seed(key, value, { updatedAt });
+    if (key === "manifest") acceptMediaPayload("/api/dashboard/manifest", value);
+  }
+  if (bootstrap.media) acceptMediaPayload("/api/read/home", { media: bootstrap.media });
 }
 /** Returns an already-resolved resource without initiating a request. */
 export function cachedResource(key) {
@@ -29,6 +44,25 @@ export function cachedResource(key) {
  *  for the components that ask within that time (resource-cache.js). */
 export function primeResource(key, loader, { keepError = 0 } = {}) {
   return cache.load(key, loader, { retain: true, keepError });
+}
+/**
+ * Like `primeResource`, but binds the prefetch's ownership to `signal`: when `signal` aborts
+ * (e.g. hover leave or scheduler stop), only this prefetch's subscription is released so the
+ * cache aborts the in-flight read ONLY if no mounted consumer holds it, while preserving any
+ * shared read a destination page already subscribed to.
+ */
+export function primeHeldResource(key, loader, { signal, keepError = 0 } = {}) {
+  if (!signal) return primeResource(key, loader, { keepError });
+  if (signal.aborted) return Promise.resolve();
+  const release = cache.subscribe(key, () => {});
+  const onAbort = () => release();
+  signal.addEventListener("abort", onAbort, { once: true });
+  return cache
+    .load(key, loader, { retain: false, keepError })
+    .finally(() => {
+      signal.removeEventListener("abort", onAbort);
+      release();
+    });
 }
 /** Holds a resource for its caller (a page's navigation) until the returned release: a read nobody else holds is
  *  then cancelled (the cache's last leaver), one a component holds goes on. `keepError`: as primeResource. */
@@ -87,10 +121,14 @@ export function useResource(key, loader, enabled = true) {
               old !== key
             )
               cache.forget(old);
-        if (key.startsWith("compact-cohort:"))
-          for (const old of cache.keys())
-            if (old.startsWith("compact-cohort:") && old !== key)
-              cache.forget(old);
+        if (key.startsWith("compact-cohort:")) {
+          const others = [...cache.keys()].filter(
+            (old) => old.startsWith("compact-cohort:") && old !== key,
+          );
+          while (others.length >= COMPACT_COHORT_LIMIT) {
+            cache.forget(others.shift());
+          }
+        }
         committed = true;
         // The cache's immediate replay is kept. React compares its stable
         // snapshot with the one already rendered, so a warm subscription does

@@ -169,7 +169,7 @@ export function ClubHero({ dossier, segments }) {
             imageUrl={dossier.imageUrl}
             season={dossier.season}
           />
-          <Link
+          <Link prefetch={false}
             className="button button-secondary team-hero-report"
             href={f.href("/rapport/", { id: dossier.id })}
           >

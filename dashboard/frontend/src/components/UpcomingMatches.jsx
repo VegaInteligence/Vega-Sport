@@ -43,7 +43,7 @@ function Fixture({ entry, week, compact, competitions }) {
     { fixture, kickoff, day } = entry,
     competition = fixtureCompetition(fixture, competitions);
   return (
-    <Link
+    <Link prefetch={false}
       className={`fixture-link${compact ? " fixture-tile" : ""}`}
       href={f.href("/matchs/", {
         id: fixture.id,
@@ -188,26 +188,26 @@ export default function UpcomingMatches({
           </span>
         </div>
         {compact ? (
-          <Link className="inline-link" href={calendarHref(week.start)}>
+          <Link prefetch={false} className="inline-link" href={calendarHref(week.start)}>
             {t("calendar.allUpcoming")} <Icon name="arrow" />
           </Link>
         ) : (
           <nav className="week-navigation" aria-label={t("calendar.chooseWeekAria")}>
-            <Link
+            <Link prefetch={false}
               className="button button-secondary week-arrow"
               aria-label={t("calendar.prevWeek")}
               href={calendarHref(shiftDay(week.start, -7))}
             >
               <Icon name="back" />
             </Link>
-            <Link
+            <Link prefetch={false}
               className={`button ${current ? "button-primary" : "button-secondary"}`}
               aria-current={current ? "date" : undefined}
               href={calendarHref(currentWeek.start)}
             >
               {t("calendar.thisWeek")}
             </Link>
-            <Link
+            <Link prefetch={false}
               className="button button-secondary week-arrow"
               aria-label={t("calendar.nextWeek")}
               href={calendarHref(shiftDay(week.start, 7))}
@@ -282,7 +282,7 @@ export default function UpcomingMatches({
             <p>{t("calendar.moreOnNextPage")}</p>
           )}
           {f.season !== f.manifest.defaultSeason ? (
-            <Link
+            <Link prefetch={false}
               className="button button-secondary"
               href={f.href("/matchs/", {
                 tab: "upcoming",
@@ -295,7 +295,7 @@ export default function UpcomingMatches({
               {t("calendar.currentSeason")} <Icon name="arrow" />
             </Link>
           ) : (
-            <Link
+            <Link prefetch={false}
               className="button button-secondary"
               href={calendarHref(shiftDay(week.start, 7))}
             >

@@ -828,7 +828,7 @@ export function MatchOfTheWeek({
       </div>
       <div className="home-score">
         {team(h, "home")}
-        <Link
+        <Link prefetch={false}
           className="home-score-value"
           href={matchHref(f, match)}
           aria-label={t("home.scoreAria", { home: h.score, away: a.score })}
@@ -950,7 +950,7 @@ export function MatchOfTheWeek({
                 <b>{number(bestPlayer.grade, 0)}</b>
               </button>
             )}
-            <Link className="button button-primary" href={matchHref(f, match)}>
+            <Link prefetch={false} className="button button-primary" href={matchHref(f, match)}>
               {t("home.fullMatchAnalysis")} <Icon name="arrow" />
             </Link>
           </div>

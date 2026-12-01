@@ -265,6 +265,13 @@ html:has(.home-page) .modal-close:hover {
   }
 }
 
+/* Defer offscreen picker tile paint/layout inside scrollable dialogs (#340). */
+.home-settings-tile,
+.competition-switcher-country {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 64px;
+}
+
 /* ----------------------------------------------------------------- « Vos joueurs » and « Ils ont aussi brillé »
    FAILURE_MODES § 90.3 (Variant A, approved by Hugo): editorial hairline cards inside .home-bento,
    matching « Buteurs de la saison » and « Devant le but » — transparent bg, 1 px top border, internal

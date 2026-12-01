@@ -5,7 +5,7 @@ import {
   readCompactPages,
   supportsCompactRead,
 } from "./compact-reads.js";
-import { cachedResource, primeResource } from "./resources.js";
+import { cachedResource, primeHeldResource } from "./resources.js";
 
 /** Build the exact actor key used by FootballProvider for a destination. */
 export function actorIntent(href, currentHref, football) {
@@ -68,14 +68,16 @@ export function actorIntent(href, currentHref, football) {
 export function prefetchActor(
   intent,
   {
-    prime = primeResource,
+    prime = primeHeldResource,
     cached = cachedResource,
     read = readCompactPages,
     merge = mergeActorPages,
+    signal: callerSignal,
   } = {},
 ) {
+  if (callerSignal?.aborted) return Promise.resolve();
   if (cached(intent.key) !== undefined) return Promise.resolve();
-  return prime(intent.key, async ({ signal } = {}) => {
+  const load = async ({ signal } = {}) => {
     const result = await read(intent.kind, intent.params, { signal });
     if (
       String(result.meta?.generation || "") !== String(intent.params.generation)
@@ -95,10 +97,13 @@ export function prefetchActor(
     const data = merge(result, intent.manifest, intent.params.season);
     data.meta.actorScope = intent.params.leagues;
     return data;
-  });
+  };
+  return callerSignal
+    ? prime(intent.key, load, { signal: callerSignal })
+    : prime(intent.key, load);
 }
 
-/** Two retained jobs maximum; at most two unstarted intents may wait. */
+/** Bounded intent scheduler with per-job AbortController cancellation on hover leave or stop. */
 export function createIntentScheduler(
   start,
   { limit = 2, maxQueued = 2 } = {},
@@ -106,19 +111,23 @@ export function createIntentScheduler(
   let active = 0,
     stopped = false;
   const queued = new Map(),
-    running = new Set();
+    running = new Set(),
+    controllers = new Map();
   const pump = () => {
     while (!stopped && active < limit && queued.size) {
       const [key, item] = queued.entries().next().value;
       queued.delete(key);
       running.add(key);
+      const controller = new AbortController();
+      controllers.set(key, controller);
       active++;
       Promise.resolve()
-        .then(() => start(item))
+        .then(() => start(item, { signal: controller.signal }))
         .catch(() => {})
         .finally(() => {
           active--;
           running.delete(key);
+          if (controllers.get(key) === controller) controllers.delete(key);
           pump();
         });
     }
@@ -137,10 +146,17 @@ export function createIntentScheduler(
     },
     cancel(key) {
       queued.delete(key);
+      const controller = controllers.get(key);
+      if (controller) {
+        controllers.delete(key);
+        controller.abort();
+      }
     },
     stop() {
       stopped = true;
       queued.clear();
+      for (const controller of controllers.values()) controller.abort();
+      controllers.clear();
     },
     pending() {
       return { active, queued: queued.size };

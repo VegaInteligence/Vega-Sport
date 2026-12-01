@@ -233,7 +233,7 @@ export function NationIndex() {
                   <tr key={n.id}>
                     {ranked && <td>{r.rank}</td>}
                     <th scope="row">
-                      <Link
+                      <Link prefetch={false}
                         className={s.who}
                         href={f.href("/nations/", { id: n.id })}
                       >

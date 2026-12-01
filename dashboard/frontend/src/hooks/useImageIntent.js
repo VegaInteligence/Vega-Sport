@@ -1,6 +1,33 @@
 "use client";
 import { useCallback, useEffect, useState } from "react";
 
+// Shared pooled IntersectionObservers keyed by rootMargin to avoid creating
+// one observer per <Media> instance (50-200+ observers per page -> 1).
+const observerPool = new Map();
+const callbackMap = new WeakMap();
+
+function getSharedObserver(rootMargin) {
+  let observer = observerPool.get(rootMargin);
+  if (!observer) {
+    observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const cb = callbackMap.get(entry.target);
+          if (cb) {
+            callbackMap.delete(entry.target);
+            observer.unobserve(entry.target);
+            cb();
+          }
+        }
+      },
+      { rootMargin },
+    );
+    observerPool.set(rootMargin, observer);
+  }
+  return observer;
+}
+
 /** Prepare images one viewport ahead without starting optional data reads. */
 export default function useImageIntent(key, enabled = true) {
   const [node, setNode] = useState(null);
@@ -12,17 +39,15 @@ export default function useImageIntent(key, enabled = true) {
       setSeen(key);
       return;
     }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          setSeen(key);
-          observer.disconnect();
-        }
-      },
-      { rootMargin: `${window.innerHeight}px 0px` },
-    );
+    const margin = `${Math.max(400, Math.round((window.innerHeight || 800) / 100) * 100)}px 0px`;
+    const observer = getSharedObserver(margin);
+    const onVisible = () => setSeen(key);
+    callbackMap.set(node, onVisible);
     observer.observe(node);
-    return () => observer.disconnect();
+    return () => {
+      if (callbackMap.get(node) === onVisible) callbackMap.delete(node);
+      observer.unobserve(node);
+    };
   }, [node, key, enabled, seen]);
   return [ref, enabled && seen === key];
 }

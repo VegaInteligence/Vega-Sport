@@ -7,7 +7,6 @@ import React, {
   useState,
   useMemo,
   useEffect,
-  useLayoutEffect,
   useRef,
   lazy,
   Suspense,
@@ -25,7 +24,7 @@ const ClubScoutProfile = lazy(
 );
 import StandingsClubProfile from "../components/StandingsClubProfile.jsx";
 import { ResearchLists, useHasSaved } from "../components/ResearchUI.jsx";
-import usePreselect from "../hooks/usePreselect.js";
+import usePreselect, { isPreselectCleared } from "../hooks/usePreselect.js";
 import { clubsCountry } from "../services/preference-effects.js";
 import { fixtureClub } from "../services/club-fixtures.js";
 import { useResource } from "../services/resources.js";
@@ -51,56 +50,6 @@ const EMPTY_FIXTURES = [];
 // different size. Twenty-four cards fit both three- and four-column grids.
 const DIRECTORY_PAGE_SIZE = 24;
 
-// A page fills the viewport with whole rows of cards (never fewer than
-// DIRECTORY_PAGE_SIZE, so phones still scroll a full page). Measured from the
-// summary line above the grid, so loading notices between them do not change
-// the size and re-trigger the read.
-const CARD_HEIGHT = 66;
-function useDirectoryCapacity(gridRef, anchorRef, active, scope) {
-  const [layout, setLayout] = useState({ capacity: null, height: undefined });
-  useLayoutEffect(() => {
-    if (!active || !gridRef.current || !anchorRef.current) return;
-    const grid = gridRef.current,
-      anchor = anchorRef.current;
-    const measure = () => {
-      const style = getComputedStyle(grid);
-      const columns = Math.max(
-        1,
-        style.gridTemplateColumns.split(" ").filter(Boolean).length,
-      );
-      const gap = parseFloat(style.rowGap) || 0;
-      const height =
-        grid.firstElementChild?.getBoundingClientRect().height || CARD_HEIGHT;
-      const top =
-        anchor.getBoundingClientRect().bottom +
-        (parseFloat(getComputedStyle(anchor).marginBottom) || 0);
-      // Reserve the pager, its margin and a small bottom gutter.
-      const available = window.innerHeight - top - 64;
-      const rows = Math.max(
-        Math.ceil(DIRECTORY_PAGE_SIZE / columns),
-        Math.floor((available + gap) / (height + gap)),
-      );
-      const capacity = Math.min(100, columns * rows);
-      const shownRows = Math.ceil(capacity / columns);
-      const pageHeight = shownRows * height + (shownRows - 1) * gap;
-      setLayout((previous) =>
-        previous.capacity === capacity && previous.height === pageHeight
-          ? previous
-          : { capacity, height: pageHeight },
-      );
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(grid);
-    window.addEventListener("resize", measure);
-    return () => {
-      observer.disconnect();
-      window.removeEventListener("resize", measure);
-    };
-  }, [gridRef, anchorRef, active, scope]);
-  return layout;
-}
-
 function ClubsViewSwitch({ saved = false, savedFirst = false, href }) {
   const { t } = useI18n();
   const tabs = [
@@ -111,7 +60,7 @@ function ClubsViewSwitch({ saved = false, savedFirst = false, href }) {
   return (
     <nav className="matches-view-switch" aria-label={t("clubs.viewAria")}>
       {tabs.map(([view, label, current]) => (
-        <Link
+        <Link prefetch={false}
           key={view}
           href={href("/clubs/", { clubsView: view })}
           aria-current={current ? "page" : undefined}
@@ -127,12 +76,32 @@ export default function ClubsPage() {
   const f = useFootball(),
     { lang, locale, t } = useI18n(),
     [query, setQuery] = useState(""),
-    [country, setCountry] = useState("all"),
     [competitionId, setCompetitionId] = useState("all"),
     [paging, setPaging] = useState({ key: "", page: 1 });
   const params = useSearchParams(),
-    id = params.get("id"),
+    id = params.get("id") || f.entityId || null,
     hasSavedClubs = useHasSaved("clubs");
+  const manifestCountries = useMemo(() => {
+    const scopeIds = directoryScopeIds(f.manifest, f.season, f.focus);
+    const scopeSet = scopeIds ? new Set(scopeIds) : null;
+    const set = new Set();
+    for (const c of f.manifest?.competitions || []) {
+      if (scopeSet && !scopeSet.has(c.id)) continue;
+      if (c.country && !["UEFA", "INT", "INT-2", "FIFA"].includes(c.country)) {
+        set.add(c.country);
+      }
+    }
+    return set;
+  }, [f.manifest, f.season, f.focus]);
+  // Apply homeCountry preselection synchronously before the first /api/read/clubs fetch
+  // whenever manifest countries already confirm the visitor's country is in scope, unless
+  // the visitor deliberately cleared preselection earlier in this session.
+  const initialCountry = (() => {
+    if (isPreselectCleared("clubs")) return "all";
+    const candidate = clubsCountry(f.preferences?.homeCountry);
+    return candidate && manifestCountries.has(candidate) ? candidate : "all";
+  })();
+  const [country, setCountry] = useState(initialCountry);
   const clubLeague = params.get("clubLeague") || "",
     clubLeagueName = params.get("clubLeagueName") || "",
     clubSeason = params.get("clubSeason") || "",
@@ -146,25 +115,20 @@ export default function ClubsPage() {
       params.get("clubsView") === "saved" ||
       (!params.get("clubsView") && hasSavedClubs),
     directoryView = !id && !savedView && !fromStandings,
-    layout = useDirectoryCapacity(
-      gridRef,
-      summaryRef,
-      directoryView,
-      [f.season, f.focus, f.compactMode].join("|"),
-    ),
-    pageSize = layout.capacity ?? DIRECTORY_PAGE_SIZE,
+    layout = { capacity: DIRECTORY_PAGE_SIZE, height: undefined },
     remoteKey = [
       f.season,
       f.focus,
       remoteQuery,
       country,
       competitionId,
-      pageSize,
+      DIRECTORY_PAGE_SIZE,
     ].join("|"),
     generation = compactGeneration(f.manifest),
     versionedClubs =
       !isExplicitPublication(generation) &&
-      f.manifest.capabilities?.versionedReads?.clubs === true,
+      f.manifest?.capabilities?.versionedReads?.clubs === true,
+    preselectionReady = f.preferencesReady !== false,
     directory = useCompactRead(
       "clubs",
       {
@@ -176,10 +140,10 @@ export default function ClubsPage() {
         country: country === "all" ? undefined : country,
         competition: competitionId === "all" ? undefined : competitionId,
         page: paging.key === remoteKey ? paging.page : 1,
-        limit: pageSize,
+        limit: DIRECTORY_PAGE_SIZE,
       },
       {
-        enabled: f.compactMode && directoryView && layout.capacity != null,
+        enabled: f.compactMode && directoryView && preselectionReady,
         refreshManifest: f.refreshManifest,
       },
     );
@@ -200,7 +164,7 @@ export default function ClubsPage() {
             count: 0,
             competitionCounts: {},
             country:
-              f.manifest.clubCountries?.[t.id] ||
+              f.manifest?.clubCountries?.[t.id] ||
               (domestic ? leagueCountry : "unknown"),
           });
         if (domestic && map.get(t.id).country === "unknown")
@@ -212,7 +176,7 @@ export default function ClubsPage() {
     return [...map.values()]
       .sort((a, b) => a.name.localeCompare(b.name))
       .map((club) => ({ ...club, search: normalizeText(club.name) }));
-  }, [f.data, f.manifest.clubCountries]);
+  }, [f.data, f.manifest?.clubCountries]);
   const remoteDirectory = f.compactMode && !id,
     clubs = remoteDirectory ? directory.value?.data.clubs || [] : localClubs;
   const countries = useMemo(
@@ -234,11 +198,15 @@ export default function ClubsPage() {
   );
   const activeCountry = countries.includes(country) ? country : "all";
   // Effect 12: the directory's country filter starts on the visitor's country (not « Aucun pays »).
+  const preselectOptions = useMemo(
+    () => (countries.length ? new Set(countries) : manifestCountries),
+    [countries, manifestCountries],
+  );
   usePreselect("clubs", {
-    ready: Boolean(f.preferencesReady && directoryView && countries.length),
+    ready: Boolean(f.preferencesReady && directoryView && preselectOptions.size),
     candidate: clubsCountry(f.preferences?.homeCountry),
     inUrl: false,
-    options: new Set(countries),
+    options: preselectOptions,
     current: country,
     apply: setCountry,
   });
@@ -268,8 +236,8 @@ export default function ClubsPage() {
   const localSelected = useMemo(
     () =>
       clubs.find((club) => club.id === id) ||
-      fixtureClub(f.data.fixtures, id, f.manifest.clubCountries, f.allCatalog),
-    [clubs, f.data.fixtures, f.manifest.clubCountries, f.allCatalog, id],
+      fixtureClub(f.data.fixtures, id, f.manifest?.clubCountries, f.allCatalog),
+    [clubs, f.data.fixtures, f.manifest?.clubCountries, f.allCatalog, id],
   );
   const hasLeagueFixtures = useMemo(
     () =>
@@ -304,7 +272,7 @@ export default function ClubsPage() {
   const extraFixtures = additional.value || EMPTY_FIXTURES;
   const found =
     localSelected ||
-    fixtureClub(extraFixtures, id, f.manifest.clubCountries, f.allCatalog);
+    fixtureClub(extraFixtures, id, f.manifest?.clubCountries, f.allCatalog);
   // A season where the club played no match keeps its page (its profile says the season is
   // empty), never the directory: named as it was in the season the visitor came from.
   const [lastClub, setLastClub] = useState(null);
@@ -351,7 +319,7 @@ export default function ClubsPage() {
             ),
       [clubs, search, activeCountry, activeCompetitionId, remoteDirectory],
     ),
-    capacity = pageSize,
+    capacity = DIRECTORY_PAGE_SIZE,
     pageKey = [
       f.season,
       f.focus,
@@ -530,7 +498,7 @@ export default function ClubsPage() {
                 ? c.competitionCounts[activeCompetitionId]
                 : c.count;
               return (
-                <Link
+                <Link prefetch={false}
                   className="competition-card"
                   key={c.id}
                   href={f.href("/clubs/", { id: c.id })}

@@ -46,7 +46,7 @@ export default function PlayerNeighbours({ id }) {
             : player.context;
           return (
             <li key={player.id}>
-              <Link href={f.href("/joueurs/", { id: player.id, season: f.season, league: "", q: "" })}>
+              <Link prefetch={false} href={f.href("/joueurs/", { id: player.id, season: f.season, league: "", q: "" })}>
                 <Media name={player.name} url={player.imageUrl} className="player-avatar" />
                 <span className={s.partnerText}>
                   <strong>{player.name}</strong>

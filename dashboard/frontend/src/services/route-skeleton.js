@@ -20,7 +20,15 @@ export const ROUTE_SKELETONS = {
 
 /** The skeleton kind of a location, or "" when the route keeps the logo. */
 export function routeSkeleton(pathname, search = "") {
-  const route = ROUTE_SKELETONS[String(pathname || "").replace(/\/$/, "")];
+  let clean = String(pathname || "").replace(/\/+$/, "");
+  const locMatch = /^\/loc\/[a-z]{2}(\/.*)?$/.exec(clean);
+  if (locMatch) {
+    clean = locMatch[1] || "";
+    if (clean === "/home-dynamic" || clean.startsWith("/home/")) clean = "";
+    const entityMatch = /^(\/(?:joueurs|clubs|matchs))\/(?:e\/[^/]+|d)$/.exec(clean);
+    if (entityMatch) clean = entityMatch[1];
+  }
+  const route = ROUTE_SKELETONS[clean];
   if (!route) return "";
   const params = new URLSearchParams(search),
     hasId = params.has("id");

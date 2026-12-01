@@ -71,7 +71,7 @@ export function RankingDialog({ title, subtitle, note, rows, selfId, onClose }) 
       <ol className={s.list} ref={list}>
         {rows.map((row) => {
           const name = row.href ? (
-            <Link href={row.href} onClick={onClose}>
+            <Link prefetch={false} href={row.href} onClick={onClose}>
               {row.name}
             </Link>
           ) : (

@@ -20,13 +20,30 @@ export function useCompetitionDraft(competitions, initialIds) {
   const { lang } = useI18n();
   const [selected, setSelected] = useState(() => new Set(initialIds));
   const [query, setQuery] = useState("");
-  const search = normalizeText(query).trim();
-  const visible = competitions.filter((c) =>
-    normalizeText(
-      [c.name, c.country, competitionCountryLabel(c), localizeCompetitionCountry(c, lang)].filter(Boolean).join(" "),
-    ).includes(search),
+  const indexed = useMemo(
+    () =>
+      competitions.map((c) => ({
+        competition: c,
+        searchText: normalizeText(
+          [c.name, c.country, competitionCountryLabel(c), localizeCompetitionCountry(c, lang)]
+            .filter(Boolean)
+            .join(" "),
+        ),
+      })),
+    [competitions, lang],
   );
-  const europe = competitions.filter(inEuropeFocus).map((c) => c.id);
+  const search = normalizeText(query).trim();
+  const visible = useMemo(
+    () =>
+      search
+        ? indexed.filter((item) => item.searchText.includes(search)).map((item) => item.competition)
+        : competitions,
+    [indexed, competitions, search],
+  );
+  const europe = useMemo(
+    () => competitions.filter(inEuropeFocus).map((c) => c.id),
+    [competitions],
+  );
   const isEurope =
     selected.size === europe.length && europe.every((id) => selected.has(id));
   const toggle = (id) =>

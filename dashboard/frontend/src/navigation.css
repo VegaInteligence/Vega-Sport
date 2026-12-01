@@ -147,10 +147,7 @@ button.nav-button {
   .nav-panel.is-open.is-sliding {
     transition:
       opacity 0.18s ease,
-      transform 0.22s cubic-bezier(0.3, 0.7, 0.2, 1),
-      left 0.28s cubic-bezier(0.3, 0.7, 0.2, 1),
-      width 0.28s cubic-bezier(0.3, 0.7, 0.2, 1),
-      height 0.28s cubic-bezier(0.3, 0.7, 0.2, 1);
+      transform 0.22s cubic-bezier(0.3, 0.7, 0.2, 1);
   }
   .nav-panel-inner {
     position: absolute;

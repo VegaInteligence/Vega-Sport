@@ -12,8 +12,8 @@ const NAME_WIDTHS = ["46%", "38%", "52%", "34%", "44%", "40%", "50%", "36%"];
  * Light on purpose: the site shell shows it before the page's code and data arrive.
  */
 export default function RankingSkeleton({ kind = "ballon", label }) {
-  const { td } = useI18n();
-  const text = label ?? td("skeleton.ranking");
+  const { t } = useI18n();
+  const text = label ?? t("skeleton.ranking");
   const ballon = kind === "ballon";
   return (
     <div className={`ranking-skeleton ranking-skeleton--${kind}`} role="status" aria-busy="true" data-page-loading="">

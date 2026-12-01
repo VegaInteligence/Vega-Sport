@@ -55,12 +55,13 @@ export function RoundSelect({ closed, value, onChange }) {
  * without a closed round. « Tous les joueurs » opens the whole race (`onAllPlayers`, VI-44); the
  * Team of the Round's best grade wears the Player of the Round's crown.
  */
-export default function LeagueRoundCards({ competition, season, onAllPlayers }) {
+export default function LeagueRoundCards({ competition, season, onAllPlayers, enabled = true }) {
   const f = useFootball();
   const { t, td, locale } = useI18n();
-  const rounds = useLeagueRounds(competition, season);
+  const activeCompetition = enabled ? competition : null;
+  const rounds = useLeagueRounds(activeCompetition, season);
   const [picked, setPicked] = useState("");
-  const round = useLeagueRound(competition, season, picked || rounds.value?.latest || "");
+  const round = useLeagueRound(activeCompetition, season, picked || rounds.value?.latest || "");
   const closed = (rounds.value?.rounds || []).filter((r) => r.status !== "open").reverse();
   // Beside the Team of the Round the race fills its card: its list sits in what the card
   // leaves (it never sets the row's height) and shows the whole rows that fit there.

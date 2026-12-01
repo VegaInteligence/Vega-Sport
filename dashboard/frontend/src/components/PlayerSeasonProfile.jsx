@@ -731,7 +731,7 @@ export default function PlayerSeasonProfile({
         season={f.season}
       />
       <ComparePlayerButton profile={actionProfile} season={f.season} />
-      <Link className="button button-secondary" href={f.href("/rapport/", { id })}>
+      <Link prefetch={false} className="button button-secondary" href={f.href("/rapport/", { id })}>
         <Icon name="eye" />
         {t("research.report")}
       </Link>

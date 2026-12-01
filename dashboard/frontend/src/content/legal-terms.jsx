@@ -62,7 +62,7 @@ export const terms = {
           <p>
             En utilisant le site, vous acceptez ces conditions. La façon dont
             vos données sont traitées est décrite dans la page «{" "}
-            <Link href="/confidentialite">Confidentialité</Link> ».
+            <Link prefetch={false} href="/confidentialite">Confidentialité</Link> ».
           </p>
         </>
       ),
@@ -123,7 +123,7 @@ export const terms = {
           <p>
             Quand des abonnements payants seront ouverts, ils seront régis par
             les «{" "}
-            <Link href="/conditions-generales-de-vente">
+            <Link prefetch={false} href="/conditions-generales-de-vente">
               Conditions générales de vente
             </Link>{" "}
             », présentées et acceptées avant tout paiement.

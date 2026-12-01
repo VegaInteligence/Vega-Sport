@@ -88,7 +88,7 @@ export default function TabBar({ path, href }) {
               className="tabbar-item"
               aria-current={section === item.key ? "page" : undefined}
               href={href(item.path)}
-              prefetch={item.path === "/" ? false : undefined}
+              prefetch={false}
             >
               <NavIcon name={item.icon} size={21} />
               <span>{item.short ? t("nav.homeShort") : translateNavSection(item, t)}</span>

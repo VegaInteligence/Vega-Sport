@@ -23,7 +23,7 @@ export default function LegalShell({ path, lang, children }) {
 
   return (
     <>
-      <Link className="skip-link" href="#main">
+      <Link prefetch={false} className="skip-link" href="#main">
         {t("common.skipToContent")}
       </Link>
       <div className="app-shell">

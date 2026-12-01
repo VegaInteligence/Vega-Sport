@@ -28,8 +28,8 @@ import { localizePositionBucket } from "../i18n/domain.js";
 import {
   formatLocalizedNumber,
   formatMarketAmount,
+  formatNumberCached,
   localizeClubMetricShortLabel,
-  normalizeSpaces,
 } from "../i18n/details-client.js";
 import s from "./PlayerReplacements.module.css";
 
@@ -175,9 +175,7 @@ function Delta({ value, unit = "", better }) {
   return (
     <span className={`${s.delta} ${tone}`}>
       {sign}
-      {normalizeSpaces(
-        Math.abs(value).toLocaleString(locale, { maximumFractionDigits: 1 }),
-      )}
+      {formatNumberCached(Math.abs(value), locale, 0, 1)}
       {unit}
     </span>
   );
@@ -669,7 +667,7 @@ function Comparison({ reference, candidate, season, inline = false }) {
         </div>
       </dl>
       <div className={s.actions}>
-        <Link
+        <Link prefetch={false}
           className="button"
           href={f.href("/joueurs/", { id: candidate.id, q: "" })}
         >

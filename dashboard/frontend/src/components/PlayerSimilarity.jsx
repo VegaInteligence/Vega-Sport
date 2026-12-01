@@ -42,7 +42,7 @@ export default function PlayerSimilarity({ profile, cohorts }) {
                   url={item.profile.imageUrl}
                   className="player-avatar"
                 />
-                <Link
+                <Link prefetch={false}
                   className={scout.similarName}
                   href={f.href("/joueurs/", {
                     id: item.profile.id,

@@ -16,14 +16,22 @@ export default function SettingsPicker({ pane, icon, label, text, display, disab
     if (!open) return;
     const box = dialog.current;
     const button = trigger.current;
-    const overflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
+    // Only lock body scroll on mobile sheets (<= 640px); desktop popovers must not trigger
+    // full-document overflow reflow and scrollbar layout shift.
+    const isMobileSheet = window.matchMedia("(max-width: 640px)").matches;
+    const prevOverflow = isMobileSheet ? document.body.style.overflow : null;
+    if (isMobileSheet) document.body.style.overflow = "hidden";
     box.showModal();
     const position = () => {
+      // Batch all geometry reads before style writes to prevent forced reflow.
       const anchor = button.getBoundingClientRect();
       const { width, height } = box.getBoundingClientRect();
-      box.style.setProperty("--picker-left", `${Math.max(12, Math.min(anchor.left, window.innerWidth - width - 12))}px`);
-      box.style.setProperty("--picker-top", `${Math.max(12, Math.min(anchor.bottom + 10, window.innerHeight - height - 12))}px`);
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const left = Math.max(12, Math.min(anchor.left, vw - width - 12));
+      const top = Math.max(12, Math.min(anchor.bottom + 10, vh - height - 12));
+      box.style.setProperty("--picker-left", `${left}px`);
+      box.style.setProperty("--picker-top", `${top}px`);
     };
     position();
     const observer = new ResizeObserver(position);
@@ -33,7 +41,7 @@ export default function SettingsPicker({ pane, icon, label, text, display, disab
       observer.disconnect();
       window.removeEventListener("resize", position);
       box.close();
-      document.body.style.overflow = overflow;
+      if (isMobileSheet) document.body.style.overflow = prevOverflow;
       button.focus({ preventScroll: true });
     };
   }, [open]);

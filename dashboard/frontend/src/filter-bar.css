@@ -384,6 +384,8 @@ html[data-theme="light"] {
   scrollbar-width: thin;
 }
 .home-settings-tile {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 64px;
   position: relative;
   display: grid;
   justify-items: center;

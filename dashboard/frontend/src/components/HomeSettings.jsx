@@ -67,7 +67,7 @@ export default function HomeSettings({ f }) {
       document.removeEventListener("pointerdown", onPointer);
       document.removeEventListener("keydown", onKey);
     };
-  });
+  }, [open]);
 
   // The panel takes its pane's height, so moving from one setting to the other glides (home-pills.css).
   useLayoutEffect(() => {

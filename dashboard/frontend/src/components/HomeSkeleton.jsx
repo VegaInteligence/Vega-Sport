@@ -38,8 +38,8 @@ export default function HomeSkeleton({
   label,
   toolbar = true,
 }) {
-  const { td } = useI18n();
-  const text = label ?? td("skeleton.home");
+  const { t } = useI18n();
+  const text = label ?? t("skeleton.home");
   return (
     <div
       className="home-skeleton"

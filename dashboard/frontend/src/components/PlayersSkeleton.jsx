@@ -13,8 +13,8 @@ const NAME_WIDTHS = ["46%", "38%", "52%", "34%", "44%", "40%", "50%", "36%"];
  * Light on purpose: the site shell shows it before the page's code and data arrive.
  */
 export default function PlayersSkeleton({ player = false, label }) {
-  const { td } = useI18n();
-  const text = label ?? (player ? td("skeleton.player") : td("skeleton.players"));
+  const { t } = useI18n();
+  const text = label ?? (player ? t("skeleton.player") : t("skeleton.players"));
   return (
     <div
       className={`players-skeleton players-skeleton--${player ? "player" : "directory"}`}

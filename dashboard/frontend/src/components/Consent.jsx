@@ -9,13 +9,16 @@ import { Analytics } from "@vercel/analytics/next";
 import { SpeedInsights } from "@vercel/speed-insights/next";
 import BrandAsterisk from "./BrandAsterisk.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
+import { publicPathname } from "../services/route-data.js";
 import {
   CONSENT_OPEN_EVENT,
   CONSENT_REGION_PATH,
   PRIVACY_HREF,
   readConsent,
+  readConsentRegion,
   setMeasurementGranted,
   writeConsent,
+  writeConsentRegion,
 } from "../services/consent.js";
 
 export { default as ConsentSettingsLink } from "./ConsentSettingsLink.jsx";
@@ -30,7 +33,7 @@ export default function Consent() {
   const [state, setState] = useState({ phase: "pending", measurement: false, chosen: false });
   const [reopened, setReopened] = useState(false);
   const [dismissedOn, setDismissedOn] = useState(null);
-  const pathname = usePathname();
+  const pathname = publicPathname(usePathname());
   const card = useRef(null);
 
   const settle = (measurement, chosen) => {
@@ -42,11 +45,21 @@ export default function Consent() {
   useEffect(() => {
     const saved = readConsent();
     if (saved) return settle(saved.measurement, true);
+    const cachedRegion = readConsentRegion();
+    if (cachedRegion === "none") return settle(true, false);
+    if (cachedRegion === "required") {
+      setState({ phase: "ask", measurement: false, chosen: false });
+      return undefined;
+    }
     const controller = new AbortController();
     fetch(CONSENT_REGION_PATH, { cache: "no-store", signal: controller.signal })
       .then((response) => (response.ok ? response.json() : null))
       .then((body) => {
-        if (body?.consent === "none") settle(true, false);
+        const decision = body?.consent === "none" ? "none" : "required";
+        if (body?.consent === "none" || body?.consent === "required") {
+          writeConsentRegion(decision);
+        }
+        if (decision === "none") settle(true, false);
         else setState({ phase: "ask", measurement: false, chosen: false });
       })
       .catch(() => {

@@ -273,7 +273,7 @@ export function PlayerDialog() {
               : td("player.dialog.comparePlayer")}
           </button>
           <div className="performance-links">
-            <Link
+            <Link prefetch={false}
               className={`button ${onMatchPage(row.matchId) ? "button-primary" : "button-ghost"}`}
               href={f.href("/joueurs/", { id: row.playerId, q: "" })}
               onClick={close}
@@ -281,7 +281,7 @@ export function PlayerDialog() {
               {td("player.dialog.playerProfile")}
             </Link>
             {!onMatchPage(row.matchId) && (
-              <Link
+              <Link prefetch={false}
                 className="button button-primary"
                 href={f.href("/matchs/", { id: row.matchId })}
                 onClick={close}
@@ -468,3 +468,5 @@ export function Comparison() {
     </>
   );
 }
+
+export default PlayerDialog;

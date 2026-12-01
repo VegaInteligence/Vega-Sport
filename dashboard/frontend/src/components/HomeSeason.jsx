@@ -218,7 +218,7 @@ export function TitleRace({ tables, competitions, initial }) {
           <Kicker>{t("home.titleRaceKicker")}</Kicker>
           <h2>{t("home.titleRaceHeading")}</h2>
         </div>
-        <Link
+        <Link prefetch={false}
           className="inline-link"
           href={f.href("/competitions/", { id: table.leagueId })}
         >
@@ -581,7 +581,7 @@ export function BallonDorTeaser({ progress, ranking, raceOpen }) {
     C = 2 * Math.PI * R,
     top = ranking?.length ? ranking.slice(0, 3) : null;
   return (
-    <Link
+    <Link prefetch={false}
       className="card home-bdo-teaser"
       href={f.href("/classement-joueurs/")}
     >
@@ -639,7 +639,7 @@ export function BallonDorRace({ ranking }) {
   const at = (rank) => ranking.find((e) => e.rank === rank);
   const podium = (p, rank) =>
     p && (
-      <Link
+      <Link prefetch={false}
         className={`home-pod home-pod-${rank}`}
         href={f.href("/classement-joueurs/")}
       >
@@ -682,7 +682,7 @@ export function BallonDorRace({ ranking }) {
           .filter((e) => e.rank >= 4 && e.rank <= 10)
           .sort((a, b) => a.rank - b.rank)
           .map((p) => (
-            <Link
+            <Link prefetch={false}
               key={p.rank}
               className="home-bdo-row"
               href={f.href("/classement-joueurs/")}
@@ -702,7 +702,7 @@ export function BallonDorRace({ ranking }) {
             </Link>
           ))}
         <div className="home-bdo-actions">
-          <Link
+          <Link prefetch={false}
             className="button button-primary"
             href={f.href("/classement-joueurs/")}
           >

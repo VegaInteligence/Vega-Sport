@@ -230,7 +230,7 @@ export default function PlayerDirectory({
                       </span>
                     </td>
                     <td>
-                      <Link
+                      <Link prefetch={false}
                         className="table-player"
                         href={f.href("/joueurs/", { id: row.playerId, q: "" })}
                       >

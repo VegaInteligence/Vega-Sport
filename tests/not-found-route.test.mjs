@@ -7,18 +7,28 @@ import { STATIC_PAGES, routeExists } from "../dashboard/frontend/src/services/ro
 const app = fileURLToPath(
   new URL("../dashboard/frontend/app/", import.meta.url),
 );
-/** Every URL the app directory serves as a page (route groups carry no URL). */
-const pageRoutes = readdirSync(app, { recursive: true })
-  .map((file) => file.split(/[\\/]/))
-  .filter((parts) => parts.at(-1) === "page.jsx")
-  .map(
-    (parts) =>
-      "/" +
-      parts
-        .slice(0, -1)
-        .filter((part) => !/^\(.*\)$/.test(part))
-        .join("/"),
-  );
+/** Every public URL the app directory serves as a page (route groups and internal `loc/[lang]` prefixes stripped). */
+const pageRoutes = [
+  ...new Set(
+    readdirSync(app, { recursive: true })
+      .map((file) => file.split(/[\\/]/))
+      .filter((parts) => parts.at(-1) === "page.jsx")
+      .map((parts) => {
+        const clean = parts.slice(0, -1).filter((part) => !/^\(.*\)$/.test(part));
+        // Strip internal locale segment `loc/[lang]`.
+        const rel = clean[0] === "loc" && clean[1] === "[lang]" ? clean.slice(2) : clean;
+        if (rel.some((part) => part.startsWith("[...")) || rel[0] === "not-found-page") return null;
+        if (rel[0] === "home" || rel[0] === "home-dynamic") return "/";
+        // Entity ISR (`/e/[id]`) and dynamic override (`/d`) map to their public directory route.
+        const pub =
+          rel.length >= 2 && (rel[1] === "e" || rel[1] === "d")
+            ? [rel[0]]
+            : rel;
+        return "/" + pub.join("/");
+      })
+      .filter(Boolean),
+  ),
+];
 
 test("every page of the app directory keeps its data providers", (t) => {
   assert.ok(pageRoutes.includes("/") && pageRoutes.includes("/clubs"));

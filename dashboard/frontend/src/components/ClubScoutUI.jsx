@@ -1663,7 +1663,7 @@ export function SquadTable({ dossier, mark = null, limit = 30 }) {
             return (
               <tr key={player.id}>
                 <th scope="row">
-                  <Link
+                  <Link prefetch={false}
                     className={s.player}
                     href={f.href("/joueurs/", { id: player.id, q: "" })}
                   >
@@ -1722,7 +1722,7 @@ function ClubCell({ club, self, children }) {
   const f = useFootball();
   if (self || !club.id) return <span className={s.clubCell}>{children}</span>;
   return (
-    <Link
+    <Link prefetch={false}
       className={`${s.clubCell} ${s.clubLink}`}
       href={f.href("/clubs/", { id: club.id, clubView: "", clubScope: "", vs: "" })}
     >

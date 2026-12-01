@@ -20,7 +20,7 @@ export default function PlayerSearchResults() {
       <h2>{t("players.foundHeading")}</h2>
       <div className="player-search-list">
         {players.map((player) => (
-          <Link
+          <Link prefetch={false}
             key={player.id}
             className="player-search-result"
             href={f.href("/joueurs/", { id: player.id, q: "" })}

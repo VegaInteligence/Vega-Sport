@@ -191,8 +191,9 @@ export default function GlobalSearch({
     needle.length >= 2 &&
     (legacyCups.loading || (remote ? !ready || remoteResult.loading : legacySearch.loading));
   const searchError = remote ? currentRemote?.error : legacySearch.error;
-  // The national teams, read once the search is in use.
-  const nationList = useNations(armed ? f?.season : null);
+  // Defer /api/nations until the visitor actually types >= 2 chars so focusing the search bar
+  // does not fire an uncached nations request.
+  const nationList = useNations(armed && needle.length >= 2 ? f?.season : null);
   const nationResults = useMemo(
     () => matchNations(nationList.value?.nations, deferred, lang, t),
     [nationList.value, deferred, lang, t],

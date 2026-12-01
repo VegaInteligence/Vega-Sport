@@ -132,7 +132,7 @@ export function Lineups({ payload }) {
                         </span>
                         <span>{p.name}</span>
                         {p.player_id && (
-                          <Link
+                          <Link prefetch={false}
                             className="inline-link"
                             href={f.href("/joueurs/", { id: p.player_id })}
                             aria-label={td("match.viewPlayerProfileAria", { name: p.name })}

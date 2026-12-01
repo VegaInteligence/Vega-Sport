@@ -555,7 +555,7 @@ export default function MatchDetail({ match }) {
         }
         actions={
           <>
-            <Link
+            <Link prefetch={false}
               className="button button-secondary match-report-link"
               href={f.href("/rapport/", { id: match.id })}
             >
@@ -575,7 +575,7 @@ export default function MatchDetail({ match }) {
           {homeName} — {awayName}
         </h1>
         <div className="scoreboard-main">
-          <Link
+          <Link prefetch={false}
             className="scoreboard-team"
             href={teamHref(f, match, match.home)}
           >
@@ -628,7 +628,7 @@ export default function MatchDetail({ match }) {
               <span className="scoreboard-shootout">{afterNote}</span>
             )}
           </div>
-          <Link
+          <Link prefetch={false}
             className="scoreboard-team scoreboard-away"
             href={teamHref(f, match, match.away)}
           >

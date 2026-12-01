@@ -95,7 +95,7 @@ export default function PlayerFormTrends({ trend = "up" }) {
                 return (
                   <tr key={row.id} data-form-row={row.id} data-gap={delta}>
                     <td>
-                      <Link
+                      <Link prefetch={false}
                         className={r.who}
                         href={f.href("/joueurs/", { id: row.id, q: "" })}
                       >

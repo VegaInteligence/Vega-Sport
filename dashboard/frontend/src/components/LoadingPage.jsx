@@ -1,6 +1,4 @@
 import React, { useLayoutEffect } from "react";
-import { preload } from "react-dom";
-import { apiUrl } from "../data-url.js";
 import { usePathname } from "next/navigation";
 import { pages } from "../../../shared/pages.js";
 import SiteHeader from "./SiteHeader.jsx";
@@ -15,6 +13,7 @@ import NationSkeleton from "./NationSkeleton.jsx";
 import CalendarSkeleton from "./CalendarSkeleton.jsx";
 import PlayersSkeleton from "./PlayersSkeleton.jsx";
 import RankingSkeleton from "./RankingSkeleton.jsx";
+import { publicPathname } from "../services/route-data.js";
 import { routeSkeleton } from "../services/route-skeleton.js";
 /** One skeleton per kind of services/route-skeleton.js. */
 const SKELETONS = {
@@ -30,14 +29,7 @@ const SKELETONS = {
   player: <PlayersSkeleton player />,
 };
 export default function LoadingPage({ href }) {
-  const path = usePathname();
-  // The home server response already contains its manifest. Other routes still
-  // start this request while their client code is being downloaded.
-  if (path !== "/")
-    preload(apiUrl("/api/dashboard/manifest"), {
-      as: "fetch",
-      crossOrigin: "anonymous",
-    });
+  const path = publicPathname(usePathname());
   // The route's skeleton is rendered beside the logo; the flag shows one of them. A route with two shapes draws both
   // (the players and a player's page, § 87; a match and the calendar under /matchs, § 88): the flag keeps one.
   const kinds = [...new Set([routeSkeleton(path, "id"), routeSkeleton(path, "")])].filter((kind) => SKELETONS[kind]);

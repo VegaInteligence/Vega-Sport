@@ -21,8 +21,8 @@ export default function CompetitionSkeleton({
   label,
   detail = false,
 }) {
-  const { td } = useI18n();
-  const text = label ?? td("skeleton.competition");
+  const { t } = useI18n();
+  const text = label ?? t("skeleton.competition");
   return (
     <div
       className="competition-skeleton"

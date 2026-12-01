@@ -71,11 +71,15 @@ export function t(key, vars) {
 }
 
 const numberFormatters = new Map();
+function numberFormatKey(locale, options) {
+  if (!options) return locale;
+  return `${locale}|${options.style ?? ""}|${options.currency ?? ""}|${options.notation ?? ""}|${options.signDisplay ?? ""}|${options.useGrouping ?? ""}|${options.minimumFractionDigits ?? ""}|${options.maximumFractionDigits ?? ""}|${options.minimumIntegerDigits ?? ""}`;
+}
 export function formatLocaleNumber(value, lang = activeLanguage, options = {}) {
   const num = Number(value);
   if (!Number.isFinite(num)) return "—";
   const locale = localeOf(lang);
-  const key = `${locale}:${JSON.stringify(options)}`;
+  const key = numberFormatKey(locale, options);
   let fmt = numberFormatters.get(key);
   if (!fmt) {
     fmt = new Intl.NumberFormat(locale, options);
@@ -95,6 +99,10 @@ export function formatLocalePercent(value, lang = activeLanguage, digits = 1) {
 }
 
 const dateFormatters = new Map();
+function dateFormatKey(locale, options) {
+  if (!options) return locale;
+  return `${locale}|${options.year ?? ""}|${options.month ?? ""}|${options.day ?? ""}|${options.weekday ?? ""}|${options.hour ?? ""}|${options.minute ?? ""}|${options.timeZone ?? ""}`;
+}
 export function formatLocaleDate(
   value,
   lang = activeLanguage,
@@ -102,7 +110,7 @@ export function formatLocaleDate(
 ) {
   if (!value || Number.isNaN(Date.parse(value))) return "—";
   const locale = localeOf(lang);
-  const key = `${locale}:${JSON.stringify(options)}`;
+  const key = dateFormatKey(locale, options);
   let fmt = dateFormatters.get(key);
   if (!fmt) {
     fmt = new Intl.DateTimeFormat(locale, options);

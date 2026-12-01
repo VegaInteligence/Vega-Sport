@@ -339,6 +339,7 @@ async function archiveFixture({
     },
     // § 82: the search pill's magnifier.
     "./Icon.jsx": { __esModule: true, default: ({ name }) => e("svg", { "data-icon": name }) },
+    "../services/route-data.js": { publicPathname: (p) => (p || "/").replace(/^\/loc\/[a-z]{2}(?=\/|$)/, "") || "/" },
     "../i18n/I18nProvider.jsx": defaultI18nStub,
   };
   const filename = path.join(
