@@ -690,14 +690,21 @@ class Reader:
         return queued
 
     def _link(self, entity_type, key, entity, rule, evidence=0):
-        """Write a link unless the key or the entity already has one (links never move)."""
+        """Write a link unless the key or the entity already has one (links never move); atomic ON CONFLICT RETURNING."""
         taken = self.conn.execute(
             """SELECT 1 FROM core.provider_ids WHERE entity_type = %s AND provider = %s
                AND (provider_key = %s OR (entity_id = %s AND is_current))""", (entity_type, PROVIDER, key, entity)).fetchone()
         if taken:
             return False
-        self.conn.execute("INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id) VALUES (%s, %s, %s, %s)",
-                          (entity_type, PROVIDER, key, entity))
+        claimed = self.conn.execute(
+            """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id)
+               VALUES (%s, %s, %s, %s)
+               ON CONFLICT DO NOTHING
+               RETURNING entity_id""",
+            (entity_type, PROVIDER, key, entity),
+        ).fetchone()
+        if not claimed:
+            return False
         self.conn.execute(
             """INSERT INTO ops.provider_links(entity_type, provider, provider_key, entity_id, rule, evidence) VALUES (%s, %s, %s, %s, %s, %s)
                ON CONFLICT DO NOTHING""", (entity_type, PROVIDER, key, entity, rule, evidence))
@@ -758,8 +765,14 @@ class Reader:
         return written
 
     def attach_teams(self):
-        """The values and transfers read before their club was linked: our team set now."""
-        link = """FROM core.provider_ids i WHERE i.entity_type = 'team' AND i.provider = 'transfermarkt' AND i.is_current"""
+        """The values and transfers read before their club was linked: our team set now (excluding quarantined links by key or entity, PN-61)."""
+        link = """FROM core.provider_ids i
+                  WHERE i.entity_type = 'team' AND i.provider = 'transfermarkt' AND i.is_current
+                    AND NOT EXISTS (
+                      SELECT 1 FROM ops.provider_links d
+                      WHERE d.entity_type = 'team' AND d.provider = 'transfermarkt' AND d.quarantined_at IS NOT NULL
+                        AND (d.entity_id = i.entity_id OR d.provider_key = i.provider_key)
+                    )"""
         return sum(self.conn.execute(sql).rowcount for sql in (
             f"""UPDATE core.player_market_values v SET team_id = i.entity_id {link}
                 AND i.provider_key = v.provider_club AND v.source = 'transfermarkt' AND v.team_id IS NULL""",

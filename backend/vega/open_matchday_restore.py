@@ -47,7 +47,7 @@ ADDED_DEPENDENCIES = {"core.archive_match_attestations", "ops.archive_removals",
                       "core.opta_player_match_extra", "core.opta_player_xmetrics", "core.opta_shot_aggregates",
                       "core.opta_lineup_details", "core.fbref_player_match_stats", "core.fbref_shots",
                       "core.understat_match_stats", "core.understat_player_match_stats", "core.understat_shots",
-                      "agg.match_forecast_log", "core.match_redirects"}
+                      "agg.match_forecast_log", "core.match_redirects", "ops.reep_links"}
 # The Fjelstul World Cup Database's own match keys (137_worldcup_database.sql): text keys of core.worldcup_matches, never
 # an id of core.matches.
 FJELSTUL_MATCH_KEYS = frozenset({"core.worldcup_matches", "core.worldcup_appearances", "core.worldcup_goals",
@@ -156,6 +156,10 @@ REFS = {
 # from 195), player-only marker table core.player_native_aliases(player_id REFERENCES core.players ON DELETE RESTRICT —
 # no column naming a match), and updates api.internal_id for historical PitchAPI player/team keys; no column of
 # core.matches or agg.power_runs.
+# 198 (GH #347 / VI-190) adds online ledger ops.reep_links (entity_type, target_provider, target_key, entity_id —
+# polymorphic entity_id naming a match when entity_type = 'match', registered in ADDED_DEPENDENCIES and guarded by
+# archive_removed_entity_id trigger; PN-55 forbids writing any open_matchday/archive row there, so none of the 35
+# restored Open Matchday matches has a row); zero DDL on core.* and no column of core.matches or agg.power_runs.
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
@@ -170,7 +174,8 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "189_bdd_optimisations.sql", "190_player_replacement_performance.sql",
                     "191_site_speed_optimisations.sql", "192_worker_optimisations.sql",
                     "193_player_merges.sql", "194_match_forecast_log.sql", "195_zero_duplicate_redirects.sql",
-                    "196_perf_bdd_worker_api.sql", "197_phase2_player_ownership_and_redirects.sql")
+                    "196_perf_bdd_worker_api.sql", "197_phase2_player_ownership_and_redirects.sql",
+                    "198_reep_link_ledger.sql")
 
 
 class Refusal(RuntimeError):

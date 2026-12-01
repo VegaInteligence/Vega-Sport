@@ -1,9 +1,10 @@
-"""CLI entry point: python -m vega.panna [--mode sync|backfill|identity|dry-run|status|review|resolve-reviews]."""
+"""CLI entry point: python -m vega.panna [--mode sync|backfill|identity|dry-run|status|review|resolve-reviews|reep-audit|reep-bridge]."""
 
 import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 
 import psycopg
@@ -15,6 +16,13 @@ from .reconcile import (
     repair_player_ownership,
     resolve_pending_team_reviews,
     unmerge_incompatible_merges,
+)
+from .reep import (
+    build_reep_index,
+    collect_db_candidate_keys,
+    run_reep_audit,
+    run_reep_bridge,
+    verify_and_prepare_reep_dir,
 )
 from .sync import run_sync
 
@@ -67,7 +75,12 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Native PannaData (blocs A+B+C+D) sync into Vega RDS.")
     parser.add_argument(
         "--mode",
-        choices=("sync", "backfill", "identity", "dry-run", "status", "review", "resolve-reviews", "repair-duplicate-players", "repair-player-ownership", "repair-entities", "repair-incompatible-merges", "unmerge-false-positives"),
+        choices=(
+            "sync", "backfill", "identity", "dry-run", "status", "review", "resolve-reviews",
+            "repair-duplicate-players", "repair-player-ownership", "repair-entities",
+            "repair-incompatible-merges", "unmerge-false-positives",
+            "reep-audit", "reep-bridge",
+        ),
         default="sync",
     )
     parser.add_argument("--since", default="2026-11-30T10:00:00Z", help="ISO timestamp cutoff for unmerge-false-positives")
@@ -76,10 +89,21 @@ def main(argv=None) -> int:
     parser.add_argument("--scratch", default=None)
     parser.add_argument("--opta-fixtures", default=None, help="Optional path to opta_fixtures.parquet for repair-entities Stage 3c withdrawal checks")
     parser.add_argument("--opta-players", default=None, help="Optional path to opta_players.parquet for unmerge-false-positives / repair-incompatible-merges")
+    parser.add_argument("--reep-dir", default=None, help="Local directory holding verified Reep v1 parquet files and release.json")
+    parser.add_argument("--latest", action="store_true", help="Inspect unpinned upstream latest.json (ONLY valid with read-only --mode reep-audit)")
+    parser.add_argument("--with-reep", action="store_true", help="Enable Stage 0 Reep v1 deterministic bridge during sync/backfill/identity")
+    parser.add_argument("--replay-external", action="store_true", help="Replay frozen FBref/Understat assets when the pinned Reep release updates")
+    parser.add_argument("--no-reverse-tm", action="store_true", help="Skip Phase 2 staged reverse Transfermarkt queueing/promotion in --mode reep-bridge")
+    parser.add_argument("--tm-max-players", type=int, default=2000, help="Daily cap on priority-9 staged reverse TM player profile reads")
+    parser.add_argument("--tm-max-clubs", type=int, default=200, help="Daily cap on priority-9 staged reverse TM club reads")
     parser.add_argument("--only", action="append", default=None, help="Restrict to specific release tags, handlers, or asset names")
     parser.add_argument("--force", action="store_true", help="Reprocess assets even if already marked ok")
-    parser.add_argument("--dry-run", action="store_true", help="Audit without writing (for repair-duplicate-players or sync)")
+    parser.add_argument("--dry-run", action="store_true", help="Audit without writing (for repair-duplicate-players, reep-bridge, or sync)")
     args = parser.parse_args(argv)
+
+    if args.latest and args.mode != "reep-audit":
+        print("--latest is permitted ONLY with read-only --mode reep-audit (PN-60)", file=sys.stderr, flush=True)
+        return 1
 
     with psycopg.connect(_dsn(args.database_url), autocommit=True, **CONNECTION) as conn:
         if args.mode == "status":
@@ -219,6 +243,36 @@ def main(argv=None) -> int:
             print(json.dumps(summary, indent=2, default=str))
             return 0 if summary.get("status", "ok") == "ok" else 1
 
+        if args.mode in ("reep-audit", "reep-bridge"):
+            rf = None
+            try:
+                rf = verify_and_prepare_reep_dir(
+                    reep_dir=Path(args.reep_dir) if args.reep_dir else None,
+                    scratch_dir=Path(args.scratch) if args.scratch else None,
+                    latest=bool(args.latest and args.mode == "reep-audit"),
+                )
+                bridges_size = rf.files["bridges.parquet"].stat().st_size
+                cands = collect_db_candidate_keys(conn) if bridges_size > 20 * 1024 * 1024 else None
+                idx = build_reep_index(rf, candidate_keys=cands)
+                if args.mode == "reep-audit":
+                    report = run_reep_audit(conn, idx)
+                    print(json.dumps(report, indent=2, default=str))
+                    return 0
+                summary = run_reep_bridge(
+                    conn,
+                    idx,
+                    release_files=rf,
+                    dry_run=args.dry_run,
+                    reverse_tm=not args.no_reverse_tm,
+                    max_tm_players=args.tm_max_players,
+                    max_tm_clubs=args.tm_max_clubs,
+                )
+                print(json.dumps(summary, indent=2, default=str))
+                return 0 if summary.get("status", "ok") == "ok" else 1
+            finally:
+                if rf is not None and rf.is_ephemeral:
+                    shutil.rmtree(rf.directory, ignore_errors=True)
+
         only = set(args.only) if args.only else None
         if args.mode in ("identity", "dry-run"):
             only = {"opta_fixtures.parquet"}
@@ -228,6 +282,10 @@ def main(argv=None) -> int:
             only=only,
             force=args.force or (args.mode == "backfill"),
             dry_run=args.dry_run or (args.mode == "dry-run"),
+            with_reep=args.with_reep,
+            reep_dir=Path(args.reep_dir) if args.reep_dir else None,
+            replay_external=args.replay_external,
+            reep_reverse_tm=(args.with_reep and not args.no_reverse_tm),
         )
         print(json.dumps(result, default=str))
         return 0 if result.get("errors", 0) == 0 else 1
