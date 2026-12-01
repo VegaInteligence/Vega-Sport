@@ -1,5 +1,11 @@
 # WORKLOG — reprise des 24 critères ouverts de l’audit Vega-Sport (19–20 novembre 2026)
 
+## VI-27 — Fraîcheur des notes dans la route de secours (1er décembre 2026)
+
+- Romain demande de corriger `/api/matches/{id}/players` après VI-32. Lot suivi dans [VI-27](https://linear.app/vegainteligence/issue/VI-27) sur `codex/raw-match-player-grade-cache-20261201`. Sol porte le correctif, Terra vérifie les dépendances SQL et le déploiement, Astra conseille sur la revalidation.
+- Échec reproduit sur PostgreSQL 18.6. Une note recalculée de 48,49 à 48,51 avec la révision du match fixée à 1 donne 304 avec l’ancien ETag. La route de secours reprend la validation par versions de données. Le corps de réponse et la durée de fraîcheur restent ceux de la route brute.
+- Validation sur PostgreSQL 18.6. Échec avant le correctif, puis 36 tests ciblés réussis, dont le GET, le HEAD et l’ancien ETag. Suite complète API réussie avec 463 tests. Revue Fable complète. La CI de la PR et le déploiement ciblé de l’API suivent le backend déjà livré.
+
 ## VI-32 — Arrondi des notes de match (1er décembre 2026)
 
 - Romain a validé le rendu actuel avec une note stable au chargement du classement. Sol reprend [VI-32](https://linear.app/vegainteligence/issue/VI-32) sur `codex/vi-32-match-grade-precision-20261201`.
