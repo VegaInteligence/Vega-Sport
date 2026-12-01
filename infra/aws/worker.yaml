@@ -133,6 +133,17 @@ Resources:
       Tags: [{Key: project, Value: vega-v2}]
   # The only AWS API the code calls: the image copies (head, put; list so that a
   # missing key answers 404, not 403).
+  # Zero-permission task role for the on-demand heavy daily pass (GH #167 / W11): DailyTask reads/writes
+  # PostgreSQL and public HTTP sources only, never S3 or ECS (no recursive RunTask or circular PassRole).
+  DailyTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Tags: [{Key: project, Value: vega-v2}]
+  # What the worker task role calls: the image copies (head, put, list) and launching/listing the
+  # on-demand heavy daily task (GH #167 / W11) with least-privilege scoping.
   TaskRole:
     Type: AWS::IAM::Role
     Properties:
@@ -152,17 +163,69 @@ Resources:
                 Action: 's3:ListBucket'
                 Resource: !GetAtt MediaBucket.Arn
                 Condition: {StringLike: {'s3:prefix': 'data/sources/v2/images/*'}}
+        - PolicyName: DailyDispatch
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: 'ecs:RunTask'
+                Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/vega-v2-daily:*'
+                Condition: {ArnEquals: {'ecs:cluster': !GetAtt Cluster.Arn}}
+              - Effect: Allow
+                Action: 'ecs:ListTasks'
+                Resource: '*'
+                Condition: {ArnEquals: {'ecs:cluster': !GetAtt Cluster.Arn}}
+              - Effect: Allow
+                Action: 'iam:PassRole'
+                Resource:
+                  - !GetAtt ExecutionRole.Arn
+                  - !GetAtt DailyTaskRole.Arn
+                Condition: {StringEquals: {'iam:PassedToService': 'ecs-tasks.amazonaws.com'}}
+  # On-demand heavy daily pass (GH #167 / VI-107, W11): 1 vCPU / 4 GB ARM64 for ~2x faster season
+  # rankings and models, launched by WorkerTask only when heavy daily work is due and exiting cleanly
+  # once finished (zero idle 4 GB spend). Uses ImageTag so Step 4 online migrations never disturb it.
+  DailyTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: vega-v2-daily
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '1024'
+      Memory: '4096'
+      RuntimePlatform: {CpuArchitecture: ARM64, OperatingSystemFamily: LINUX}
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt DailyTaskRole.Arn
+      ContainerDefinitions:
+        - Name: daily
+          Image: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/vega-v2-worker:${ImageTag}'
+          Essential: true
+          Command: [--lanes, 'score,details,reference', --side-work, once, --calc-work, off, --transfermarkt, off]
+          StopTimeout: 60
+          ReadonlyRootFilesystem: true
+          Environment:
+            - {Name: V2_SECRETS_REVISION, Value: !Ref SecretsRevision}
+            - {Name: VEGA_EMF_METRICS, Value: '1'}
+          Secrets:
+            - {Name: V2_DATABASE_URL, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CollectUrlParameter}'}
+            - {Name: V2_CALC_DATABASE_URL, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CalcUrlParameter}'}
+            - !If
+              - HasOddsApi
+              - {Name: V2_ODDS_API_KEY, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${OddsApiKeyParameter}'}
+              - !Ref AWS::NoValue
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref Logs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: daily}
+      Tags: [{Key: project, Value: vega-v2}]
   WorkerTask:
     Type: AWS::ECS::TaskDefinition
     Properties:
       Family: vega-v2-worker
       RequiresCompatibilities: [FARGATE]
       NetworkMode: awsvpc
-      Cpu: '512'
-      # The collection and its side process. The daily pass holds a season's appearances in
-      # memory: the player ranking of a full season took the task to 100 % of 2 GB (the most
-      # a quarter vCPU takes), and the kernel killed the side process on 12 November 2026.
-      Memory: '4096'
+      # Right-sized always-on collector + incremental calc + Transfermarkt (GH #167 / W11): steady-state
+      # usage is ~365 MB; heavy daily models/rankings run on demand in DailyTask (1 vCPU / 4 GB).
+      Cpu: '256'
+      Memory: '1024'
       RuntimePlatform: {CpuArchitecture: ARM64, OperatingSystemFamily: LINUX}
       ExecutionRoleArn: !GetAtt ExecutionRole.Arn
       TaskRoleArn: !GetAtt TaskRole.Arn
@@ -170,14 +233,19 @@ Resources:
         - Name: worker
           Image: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/vega-v2-worker:${ImageTag}'
           Essential: true
-          # The daily pass, aggregate calculator (#159), and Transfermarkt reader each run in child processes.
-          Command: [--lanes, 'score,details,reference', --side-work, process, --calc-work, process, --transfermarkt, process]
+          # Heavy daily pass dispatches on demand to DailyTask (--side-work ecs); aggregate calculator (#159)
+          # and Transfermarkt reader run in child processes; light media mirror & probable lineups stay local.
+          Command: [--lanes, 'score,details,reference', --side-work, ecs, --calc-work, process, --transfermarkt, process]
           StopTimeout: 60
           ReadonlyRootFilesystem: true
           Environment:
             - {Name: V2_MEDIA_BUCKET, Value: !Ref MediaBucket}
             - {Name: V2_SECRETS_REVISION, Value: !Ref SecretsRevision}
             - {Name: VEGA_EMF_METRICS, Value: '1'}
+            - {Name: VEGA_DAILY_CLUSTER, Value: !Ref Cluster}
+            - {Name: VEGA_DAILY_TASK_DEFINITION, Value: !Ref DailyTask}
+            - {Name: VEGA_DAILY_SUBNETS, Value: 'subnet-0233a9567335f56ce,subnet-04c9af303f55d9718,subnet-0e72516f361932c15'}
+            - {Name: VEGA_DAILY_SECURITY_GROUPS, Value: !ImportValue vega-v2-worker-sg}
           Secrets:
             - {Name: V2_DATABASE_URL, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CollectUrlParameter}'}
             - {Name: V2_CALC_DATABASE_URL, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CalcUrlParameter}'}
@@ -431,6 +499,7 @@ Outputs:
   # The task definitions the services run (with their revision): the end of a Deploy checks each service's primary
   # deployment against them (GH202).
   WorkerTaskDefinition: {Value: !Ref WorkerTask}
+  DailyTaskDefinition: {Value: !Ref DailyTask}
   BackfillTaskDefinition: {Value: !Ref BackfillTask}
   PannaSyncTaskDefinition: {Value: !Ref PannaSyncTask}
   TemplateDigest: {Condition: HasTemplateDigest, Value: !Ref TemplateDigest}

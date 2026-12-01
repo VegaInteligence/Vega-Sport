@@ -137,7 +137,7 @@ class Vague3InfraOptimisationsTest(unittest.TestCase):
             ("api.yaml", ("Logs", "RuntimeRole", "Backend", "Distribution")),
             ("waf.yaml", ("WebAcl",)),
             ("live.yaml", ("ReadLogs", "ReadRole", "Read", "IngestorLogs", "IngestorExecutionRole", "IngestorRole", "IngestorTask", "SchedulerRole")),
-            ("worker.yaml", ("Logs", "ExecutionRole", "TaskRole", "WorkerTask", "BackfillTask", "MigrationTask", "PannaSyncTask")),
+            ("worker.yaml", ("Logs", "ExecutionRole", "TaskRole", "DailyTaskRole", "WorkerTask", "DailyTask", "BackfillTask", "MigrationTask", "PannaSyncTask")),
             ("account.yaml", ("FrontLogs", "StoreLogs", "StoreRole", "Store", "FrontRole", "Front")),
         )
         for fname, names in tag_targets:
@@ -149,6 +149,55 @@ class Vague3InfraOptimisationsTest(unittest.TestCase):
         roles = tpl("deploy-roles.yaml")
         self.assertIn("'iam:UntagRole'", roles)
         self.assertIn("'ecs:UntagResource'", roles)
+
+    def test_W11_worker_rightsized_and_ondemand_daily_task_least_privilege(self):
+        worker = tpl("worker.yaml")
+        wtask = resource_block(worker, "WorkerTask")
+        self.assertIn("Cpu: '256'", wtask)
+        self.assertIn("Memory: '1024'", wtask)
+        self.assertIn("--side-work, ecs", wtask)
+        for env_name in (
+            "VEGA_DAILY_CLUSTER",
+            "VEGA_DAILY_TASK_DEFINITION",
+            "VEGA_DAILY_SUBNETS",
+            "VEGA_DAILY_SECURITY_GROUPS",
+        ):
+            self.assertIn(f"Name: {env_name}", wtask)
+
+        dtask = resource_block(worker, "DailyTask")
+        self.assertIn("Family: vega-v2-daily", dtask)
+        self.assertIn("Cpu: '1024'", dtask)
+        self.assertIn("Memory: '4096'", dtask)
+        self.assertIn("CpuArchitecture: ARM64", dtask)
+        self.assertIn("--side-work, once", dtask)
+        self.assertIn("--calc-work, off", dtask)
+        self.assertIn("--transfermarkt, off", dtask)
+        self.assertIn("ReadonlyRootFilesystem: true", dtask)
+        self.assertIn("StopTimeout: 60", dtask)
+        self.assertIn("awslogs-stream-prefix: daily", dtask)
+        self.assertIn("TaskRoleArn: !GetAtt DailyTaskRole.Arn", dtask)
+        self.assertNotIn("PITCHAPI_API_KEY", dtask)
+        self.assertNotIn("V2_MEDIA_BUCKET", dtask)
+        self.assertNotIn("TaskImageTag", dtask)
+
+        drole = resource_block(worker, "DailyTaskRole")
+        self.assertIn("ecs-tasks.amazonaws.com", drole)
+        self.assertNotIn("Policies:", drole, "DailyTaskRole must hold zero IAM permissions")
+
+        trole = resource_block(worker, "TaskRole")
+        self.assertIn("PolicyName: DailyDispatch", trole)
+        self.assertIn("Action: 'ecs:RunTask'", trole)
+        self.assertIn("task-definition/vega-v2-daily:*", trole)
+        self.assertIn("Action: 'ecs:ListTasks'", trole)
+        self.assertIn("Action: 'iam:PassRole'", trole)
+        self.assertIn("!GetAtt ExecutionRole.Arn", trole)
+        self.assertIn("!GetAtt DailyTaskRole.Arn", trole)
+        self.assertIn("iam:PassedToService", trole)
+        self.assertNotIn("!GetAtt TaskRole.Arn", trole, "TaskRole must not self-reference (circular CFN dep)")
+
+        # Must not introduce FARGATE_SPOT (blocked by missing ecs:PutClusterCapacityProviders in deploy-roles.yaml).
+        self.assertNotIn("FARGATE_SPOT", worker)
+        self.assertIn("DailyTaskDefinition:", worker.split("\nOutputs:\n", 1)[1])
 
     def test_VAGUE3_9_deploy_live_reuses_api_key_expiry_and_idle_image(self):
         self.assertIn("Parameters[?ParameterKey=='ApiKeyExpires'].ParameterValue", DEPLOY)

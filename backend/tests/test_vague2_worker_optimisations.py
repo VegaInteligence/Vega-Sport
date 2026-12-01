@@ -103,6 +103,8 @@ class Vague2WorkerOptimisationsTest(unittest.TestCase):
 
         worker_yaml = (REPO / "infra/aws/worker.yaml").read_text(encoding="utf-8")
         self.assertIn("--calc-work", worker_yaml)
+        self.assertIn("--side-work, ecs", worker_yaml)
+        self.assertIn("--side-work, once", worker_yaml)
         self.assertIn("StopTimeout: 60", worker_yaml.split("BackfillTask:", 1)[1])
         self.assertTrue(hasattr(worker, "calc_loop"), "worker.calc_loop must exist for dedicated 4th calc process")
 
