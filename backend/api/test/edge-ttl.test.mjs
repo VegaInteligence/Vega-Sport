@@ -118,7 +118,7 @@ test("GH145-f: /live/config keeps its minute; a live match state keeps the bound
   const state = { match: "m_live01", revision: 1, status: "in_play", minute: 10, home_score: 1, away_score: 0, kickoff_at: "2025-09-20T20:50:00Z", expires_at: NOW / 1000 + 3600 };
   const live = adapt(createLiveHandler(
     { state: async (id) => (id === "m_live01" ? state : null), events: async () => [], stats: async () => [] },
-    { clock: () => NOW, config: { provider: "replay", http: "https://live.test/", realtime: "wss://live.test/", key: "k" } },
+    { clock: () => NOW, config: { provider: "replay", exposure: "public", http: "https://live.test/", realtime: "wss://live.test/", key: "k" } },
   ));
   const config = await live(event("GET", "/live/config"));
   const match = await live(event("GET", "/live/matches/m_live01"));

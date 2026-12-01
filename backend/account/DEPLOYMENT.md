@@ -83,7 +83,7 @@ anyone allowed `lambda:GetFunctionConfiguration` on it sees the values.
 4. **`backend/vega/migrate.py`**: `LOGINS` gains `account`, `CONNECTION_LIMITS["account"] = 2 × 8 +
    ACCOUNT_MARGIN (2) = 18`; the run of `backend/account/sql` (section 4) after `migrate()` and before
    `ensure_logins()`, only when `V2_ACCOUNT_PASSWORD` is set. Budget on db.t4g.medium (about 400):
-   collect 6 + calc 4 + read 68 + account 18 = 96. `backend/tests/test_account_capacity.py` reads
+   collect 10 + calc 4 + read 68 + account 18 = 100 (+ panna 4 = 104). `backend/tests/test_account_capacity.py` reads
    the 8 copies from `account.yaml`, `max: 1` and `idleSessionMs` from `lambda/store-index.mjs`.
 5. **`infra/aws/worker.yaml`**: parameter `Account`, condition `HasAccount`; under it the migrate
    task's secret `V2_ACCOUNT_PASSWORD` from `${PasswordParameterPrefix}-account` (the execution

@@ -38,6 +38,13 @@ class Fixture:
     away: str
     home_key: str | None = None
     away_key: str | None = None
+    match_id: int | None = None
+    home_canon_id: int | None = None
+    away_canon_id: int | None = None
+    core_source: str | None = None
+    is_neutral: bool = False
+    is_current_season: bool = True
+    core_status: str | None = None
 
 
 @dataclass(frozen=True)
@@ -61,6 +68,8 @@ class Event:
     related_player_key: str | None = None  # the assist, or the player coming off
     player_name: str | None = None
     is_cancelled: bool = False
+    # Internal-only normalizer hint: True only for an ambiguous penalty event (neither score nor missed/saved detail).
+    unclassified_penalty: bool = False
 
     def __post_init__(self):
         _check(isinstance(self.provider_event_id, str) and 0 < len(self.provider_event_id) <= 80, "event id")
@@ -68,6 +77,7 @@ class Event:
         _check(self.side is None or self.side in SIDES, "event side")
         _check(self.period is None or self.period in PERIODS, "event period")
         _check(isinstance(self.is_cancelled, bool), "event cancelled")
+        _check(isinstance(self.unclassified_penalty, bool), "event unclassified_penalty")
         _check(_number(self.minute) and _number(self.minute_added), "event minute")
 
 
@@ -95,15 +105,63 @@ class Snapshot:
     away_score: int | None = None
     events: tuple = ()
     stats: tuple = ()
+    is_live: bool = True
+    is_stale: bool = False
+    fetched_at: datetime | None = None
+    age_seconds: int | None = None
 
     def __post_init__(self):
         _check(self.status in STATUSES, "status")
         _check(self.period is None or self.period in PERIODS, "period")
         for value in (self.minute, self.minute_added, self.home_score, self.away_score):
             _check(_number(value), "state number")
+        _check(isinstance(self.is_live, bool), "snapshot is_live")
+        _check(isinstance(self.is_stale, bool), "snapshot is_stale")
+        _check(
+            self.fetched_at is None
+            or (isinstance(self.fetched_at, datetime) and self.fetched_at.tzinfo is not None),
+            "snapshot fetched_at",
+        )
+        _check(
+            self.age_seconds is None
+            or (isinstance(self.age_seconds, int) and not isinstance(self.age_seconds, bool) and self.age_seconds >= 0),
+            "snapshot age_seconds",
+        )
         _check(len({e.provider_event_id for e in self.events}) == len(self.events), "event id unique")
 
 
 def _check(ok, what):
     if not ok:
         raise LiveError(what)
+
+
+class LiveAdapter:
+    """Base interface for live feed adapters."""
+
+    name = "base"
+    provider = None
+    explicit_cancellations = True
+    auth_failed = False
+
+    def fixtures(self, start, end):
+        """The provider's matches kicking off between start and end ([Fixture])."""
+        raise NotImplementedError
+
+    def poll(self, fixture):
+        """The match as the provider sees it now (Snapshot)."""
+        raise NotImplementedError
+
+    def poll_due(self, state, now, **kwargs):
+        return True
+
+    def next_poll_at(self, state, now, **kwargs):
+        return now
+
+    def refresh_tracked(self, conn, match_ids):
+        return None
+
+    def set_context(self, **kwargs):
+        return None
+
+    def close(self):
+        return None

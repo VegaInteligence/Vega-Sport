@@ -36,6 +36,8 @@ FORCE_ALL_EXACT = {
     "backend/api/src/live.mjs",
     "backend/api/src/http.mjs",
     "backend/vega/sources/__init__.py",
+    "backend/vega/pitchapi.py",
+    "backend/vega/scope.py",
     "backend/vega/store.py",
     "backend/vega/normalize.py",
     "backend/vega/seasons.py",
@@ -202,6 +204,26 @@ def git_changed(git_dir, base, target):
     return [line.strip() for line in done.stdout.splitlines() if line.strip()]
 
 
+LIVE_DEFAULTS = (
+    ("live_provider", "deployed_live_provider", "", "LIVE_PROVIDER"),
+    ("live_exposure", "deployed_live_exposure", "off", "LIVE_EXPOSURE"),
+    ("live_poll_interval", "deployed_live_poll_interval", "15", "LIVE_POLL_INTERVAL"),
+    ("live_max_rpm", "deployed_live_max_rpm", "50", "LIVE_MAX_RPM"),
+    ("live_daily_budget", "deployed_live_daily_budget", "4000", "LIVE_DAILY_BUDGET"),
+    ("live_quota_reserve", "deployed_live_quota_reserve", "3000", "LIVE_QUOTA_RESERVE"),
+)
+
+
+def live_digest(args):
+    """Deterministic SHA-256 of effective desired live parameters (normalized with live.yaml defaults)."""
+    h = hashlib.sha256()
+    for flag, _, default_val, label in LIVE_DEFAULTS:
+        raw = getattr(args, flag, "")
+        val = raw if raw != "" else default_val
+        h.update(f"{label}={val}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
 def decide(args):
     if args.inherited:
         return "all", "unfinished full Deploy state must be reconciled first"
@@ -211,6 +233,24 @@ def decide(args):
         return "all", f"WORKER_DESIRED_COUNT={args.worker_count} requires a full Deploy"
     if args.backfill_count:
         return "all", f"BACKFILL_DESIRED_COUNT={args.backfill_count} requires a full Deploy"
+    deployed_live_sha = getattr(args, "deployed_live_sha", "")
+    if deployed_live_sha == "dirty":
+        return "all", "previous live configuration deploy did not finish"
+    has_explicit_deployed_live = any(getattr(args, dep_flag, None) is not None for _, dep_flag, _, _ in LIVE_DEFAULTS)
+    if deployed_live_sha:
+        if live_digest(args) != deployed_live_sha:
+            return "all", "live configuration changed; requires a full Deploy"
+    elif has_explicit_deployed_live:
+        for flag, dep_flag, default_val, label in LIVE_DEFAULTS:
+            raw_want = getattr(args, flag, "")
+            want = raw_want if raw_want != "" else default_val
+            raw_cur = getattr(args, dep_flag, None)
+            cur = default_val if (raw_cur is None or raw_cur == "") else raw_cur
+            if want != cur:
+                return "all", f"{label} changed ({cur!r} -> {want!r}) requires a full Deploy"
+    else:
+        # Astra P2-01: missing deployed.live_sha baseline MUST reconcile once so a kill-switch clear is never skipped!
+        return "all", "no baseline live configuration digest in state.json"
     if not args.deployed_all:
         return "all", "no baseline full-Deploy commit in state.json"
     if args.deployed_all == "dirty":
@@ -363,6 +403,13 @@ def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("sql-digest")
+    ld = sub.add_parser("live-digest")
+    ld.add_argument("--live-provider", default="")
+    ld.add_argument("--live-exposure", default="")
+    ld.add_argument("--live-poll-interval", default="")
+    ld.add_argument("--live-max-rpm", default="")
+    ld.add_argument("--live-daily-budget", default="")
+    ld.add_argument("--live-quota-reserve", default="")
     dec = sub.add_parser("decide")
     dec.add_argument("--git-dir", default="")
     dec.add_argument("--target", required=True)
@@ -370,12 +417,25 @@ def main(argv):
     dec.add_argument("--deployed-api", default="")
     dec.add_argument("--deployed-worker", default="")
     dec.add_argument("--deployed-alerts", default="")
+    dec.add_argument("--deployed-live-sha", default="")
     dec.add_argument("--waf-mode", default="")
     dec.add_argument("--waf-probes", default="")
     dec.add_argument("--worker-count", default="keep")
     dec.add_argument("--backfill-count", default="")
     dec.add_argument("--import-archives", default="false")
     dec.add_argument("--deploy-grants", default="")
+    dec.add_argument("--live-provider", default="")
+    dec.add_argument("--live-exposure", default="")
+    dec.add_argument("--live-poll-interval", default="")
+    dec.add_argument("--live-max-rpm", default="")
+    dec.add_argument("--live-daily-budget", default="")
+    dec.add_argument("--live-quota-reserve", default="")
+    dec.add_argument("--deployed-live-provider", default=None)
+    dec.add_argument("--deployed-live-exposure", default=None)
+    dec.add_argument("--deployed-live-poll-interval", default=None)
+    dec.add_argument("--deployed-live-max-rpm", default=None)
+    dec.add_argument("--deployed-live-daily-budget", default=None)
+    dec.add_argument("--deployed-live-quota-reserve", default=None)
     dec.add_argument("--inherited", action="store_true")
     mp = sub.add_parser("migrate-plan")
     mp.add_argument("--git-dir", default="")
@@ -384,9 +444,75 @@ def main(argv):
     mp.add_argument("--target", required=True)
     mp.add_argument("--root", default=".")
     mp.add_argument("--vector", default="")
+    chk = sub.add_parser("check-ecs-stopped")
+    chk.add_argument("--aged-out", action="append", default=[])
+    chk.add_argument("--resolved-file", default="")
+    chk.add_argument("--active-file", default="")
+    chk.add_argument("expected", nargs="*")
     args = parser.parse_args(argv)
     if args.command == "sql-digest":
         print(sql_digest())
+        return 0
+    if args.command == "live-digest":
+        print(live_digest(args))
+        return 0
+    if args.command == "check-ecs-stopped":
+        import json
+
+        try:
+            doc = json.loads(sys.stdin.read())
+        except Exception as err:
+            print(f"INVALID_JSON({err})")
+            return 2
+        if not isinstance(doc, dict):
+            print("INVALID_PAYLOAD")
+            return 2
+        aged_out = set(args.aged_out or [])
+        by_arn = {}
+        for t in doc.get("tasks") or []:
+            if isinstance(t, dict) and t.get("taskArn"):
+                by_arn[t["taskArn"]] = t.get("lastStatus")
+        fail_by_arn = {}
+        extra_failures = []
+        for f in doc.get("failures") or []:
+            if isinstance(f, dict):
+                f_arn = f.get("arn")
+                f_reason = f.get("reason") or "FAILURE"
+                if f_arn:
+                    fail_by_arn[f_arn] = f_reason
+                else:
+                    extra_failures.append(f"FAILURE:{f_reason}")
+        bad = list(extra_failures)
+        resolved = []
+        active_seen = []
+        for arn in args.expected:
+            if arn in by_arn and by_arn[arn] == "STOPPED":
+                resolved.append(arn)
+            elif arn in fail_by_arn:
+                if fail_by_arn[arn] == "MISSING" and arn in aged_out:
+                    resolved.append(arn)
+                else:
+                    bad.append(f"{arn}(FAILURE:{fail_by_arn[arn]})")
+            elif arn not in by_arn:
+                bad.append(f"{arn}(UNREPORTED)")
+            else:
+                active_seen.append(arn)
+                bad.append(f"{arn}({by_arn[arn]})")
+        for f_arn, f_reason in fail_by_arn.items():
+            if f_arn not in args.expected:
+                if not (f_reason == "MISSING" and f_arn in aged_out):
+                    bad.append(f"{f_arn}(FAILURE:{f_reason})")
+        if args.resolved_file and resolved:
+            with open(args.resolved_file, "a", encoding="utf-8") as rf:
+                for arn in resolved:
+                    rf.write(arn + "\n")
+        if args.active_file and active_seen:
+            with open(args.active_file, "a", encoding="utf-8") as af:
+                for arn in active_seen:
+                    af.write(arn + "\n")
+        if bad:
+            print(" ".join(bad))
+            return 1
         return 0
     if args.command == "migrate-plan":
         plan, reason = migrate_plan(args)

@@ -221,16 +221,16 @@ class Vague3InfraOptimisationsTest(unittest.TestCase):
         self.assertGreater(pos_unsafe, pos_quiesce, "quiesce_daily_tasks must finish before marking state unsafe=true")
         self.assertGreater(pos_migrate, pos_quiesce, "quiesce_daily_tasks must finish before migrate_task runs")
 
-        # Extract the real call(), wait_task(), and quiesce_daily_tasks() functions from infra/aws/deploy.sh
-        # and exercise them end-to-end against a fake `aws` shim in PATH.
+        # Extract the real call(), wait_ecs_family_stopped(), and quiesce_daily_tasks() functions from infra/aws/deploy.sh
+        # and exercise them end-to-end against a fake `aws` shim in PATH (including Astra P1-06 STOPPING & MISSING guards).
         def extract_fn(name):
             m = re.search(rf"(?m)^{name}\(\) \{{.*?\n\}}", DEPLOY, re.S)
             self.assertIsNotNone(m, f"{name}() must be defined in infra/aws/deploy.sh")
             return m.group(0)
 
-        harness_fns = "\n\n".join(extract_fn(n) for n in ("call", "wait_task", "quiesce_daily_tasks"))
+        harness_fns = "\n\n".join(extract_fn(n) for n in ("call", "wait_ecs_family_stopped", "quiesce_daily_tasks"))
 
-        def run_quiesce(fake_aws_py, *, migrate_rounds=2):
+        def run_quiesce(fake_aws_py, *, wait_s=2, poll_s=1):
             with tempfile.TemporaryDirectory() as tmp:
                 bin_dir = Path(tmp) / "bin"
                 bin_dir.mkdir()
@@ -240,9 +240,8 @@ class Vague3InfraOptimisationsTest(unittest.TestCase):
                 log_file = Path(tmp) / "calls.log"
                 state_file = Path(tmp) / "state.txt"
                 script = f"""set -euo pipefail
-MIGRATE_ROUNDS={migrate_rounds}
-MIGRATE_RETENTION=3600
-MIGRATE_REPLAY_PAUSE=0
+DAILY_STOP_WAIT_SECONDS={wait_s}
+DAILY_STOP_POLL_SECONDS={poll_s}
 hold_state() {{ echo "HOLD_STATE" >> "{log_file}"; }}
 {harness_fns}
 quiesce_daily_tasks
@@ -255,7 +254,7 @@ quiesce_daily_tasks
                 calls = log_file.read_text(encoding="utf-8").splitlines() if log_file.exists() else []
                 return proc, calls
 
-        # Case A: No active vega-v2-daily task -> single list-tasks call, exit 0, no hold_state/wait.
+        # Case A: No active vega-v2-daily task in RUNNING or STOPPED -> exit 0, no hold_state/describe.
         proc, calls = run_quiesce(
             """import os, sys
 with open(os.environ["FAKE_LOG"], "a") as f:
@@ -264,52 +263,83 @@ print("None")
 """
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(len(calls), 1)
-        self.assertIn("ecs list-tasks --cluster vega-v2 --family vega-v2-daily --desired-status RUNNING", calls[0])
+        self.assertNotIn("HOLD_STATE", calls)
+        self.assertTrue(any("ecs list-tasks --cluster vega-v2 --family vega-v2-daily --desired-status RUNNING" in c for c in calls))
+        self.assertTrue(any("ecs list-tasks --cluster vega-v2 --family vega-v2-daily --desired-status STOPPED" in c for c in calls))
 
-        # Case B: One running daily task stops on round 2 -> refreshes lock (hold_state), waits until STOPPED, re-lists empty.
+        # Case B: One running daily task transitions RUNNING -> STOPPING -> STOPPED -> refreshes lock & verifies JSON describe-tasks.
         proc, calls = run_quiesce(
-            """import os, sys
+            """import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
 with open(os.environ["FAKE_LOG"], "a") as f:
     f.write(" ".join(args) + "\\n")
 st = Path(os.environ["FAKE_STATE"])
 n = int(st.read_text()) if st.exists() else 0
+arn = "arn:aws:ecs:us-east-2:123:task/vega-v2/daily-1"
 if args[:2] == ["ecs", "list-tasks"]:
-    # First list returns running task; second list (after STOPPED) returns None.
-    print("arn:aws:ecs:us-east-2:123:task/vega-v2/daily-1" if n < 2 else "None")
-elif args[:3] == ["ecs", "wait", "tasks-stopped"]:
-    n += 1
-    st.write_text(str(n))
-    sys.exit(0 if n >= 2 else 255)
+    if "RUNNING" in args:
+        st.write_text(str(n + 1))
+        print(arn if n == 0 else "None")
+    else:
+        print("None" if n == 0 else arn)
 elif args[:2] == ["ecs", "describe-tasks"]:
-    print("STOPPED\\t0\\tNone" if n >= 2 else "RUNNING\\tNone\\tNone")
-"""
+    print(json.dumps({"tasks": [{"taskArn": arn, "lastStatus": "STOPPING" if n <= 2 else "STOPPED"}], "failures": []}))
+""",
+            wait_s=5,
+            poll_s=0,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("HOLD_STATE", calls)
-        self.assertEqual(sum(1 for c in calls if c.startswith("ecs list-tasks")), 2)
-        self.assertEqual(sum(1 for c in calls if c.startswith("ecs wait tasks-stopped")), 2)
-        self.assertIn("waiting for it to stop before offline migrations", proc.stdout)
+        self.assertTrue(any("ecs describe-tasks" in c and "--output json" in c for c in calls))
 
-        # Case C: Running daily task never stops within MIGRATE_ROUNDS -> fails non-zero before migrate_task.
+        # Case B2 (Astra P1-06): Daily task visible ONLY in --desired-status STOPPED with lastStatus=STOPPING -> MUST abort!
+        proc, _ = run_quiesce(
+            """import json, os, sys
+args = sys.argv[1:]
+arn = "arn:aws:ecs:us-east-2:123:task/vega-v2/daily-stopping"
+if args[:2] == ["ecs", "list-tasks"]:
+    print("None" if "RUNNING" in args else arn)
+elif args[:2] == ["ecs", "describe-tasks"]:
+    print(json.dumps({"tasks": [{"taskArn": arn, "lastStatus": "STOPPING"}], "failures": []}))
+""",
+            wait_s=1,
+            poll_s=1,
+        )
+        self.assertNotEqual(proc.returncode, 0, "daily task in desiredStatus=STOPPED, lastStatus=STOPPING must abort offline migration")
+
+        # Case B3 (Astra P1-06): describe-tasks reports MISSING failure for observed daily task -> MUST abort!
+        proc, _ = run_quiesce(
+            """import json, os, sys
+args = sys.argv[1:]
+arn = "arn:aws:ecs:us-east-2:123:task/vega-v2/daily-missing"
+if args[:2] == ["ecs", "list-tasks"]:
+    print("None" if "RUNNING" in args else arn)
+elif args[:2] == ["ecs", "describe-tasks"]:
+    print(json.dumps({"tasks": [], "failures": [{"arn": arn, "reason": "MISSING"}]}))
+""",
+            wait_s=1,
+            poll_s=1,
+        )
+        self.assertNotEqual(proc.returncode, 0, "describe-tasks MISSING failure must abort offline migration")
+
+        # Case C: Running daily task never stops before deadline -> fails non-zero before migrate_task.
         proc, calls = run_quiesce(
-            """import os, sys
+            """import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["FAKE_LOG"], "a") as f:
     f.write(" ".join(args) + "\\n")
+arn = "arn:aws:ecs:us-east-2:123:task/vega-v2/daily-stuck"
 if args[:2] == ["ecs", "list-tasks"]:
-    print("arn:aws:ecs:us-east-2:123:task/vega-v2/daily-stuck")
-elif args[:3] == ["ecs", "wait", "tasks-stopped"]:
-    sys.exit(255)
+    print(arn if "RUNNING" in args else "None")
 elif args[:2] == ["ecs", "describe-tasks"]:
-    print("RUNNING\\tNone\\tNone")
+    print(json.dumps({"tasks": [{"taskArn": arn, "lastStatus": "RUNNING"}], "failures": []}))
 """,
-            migrate_rounds=2,
+            wait_s=1,
+            poll_s=1,
         )
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("still runs after 2 rounds", proc.stderr)
+        self.assertIn("still", proc.stderr)
 
         # Case D: ecs list-tasks fails with AWS error -> fails loud before migrate_task.
         proc, _ = run_quiesce(

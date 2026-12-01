@@ -1,0 +1,1676 @@
+"""PitchAPI Live Data adapter (GET /v1/matches/{id}/live, GH #348 / VI-191).
+
+Implements:
+- Zero-HTTP 3-branch PostgreSQL discovery (upcoming PitchAPI + watched in_play + unwatched Opta in_play)
+  and tracked-match refresh by internal match_id (including competition eligibility & current-season flag);
+- Strict Draft-2020-12-tolerant LiveSnapshot normalizer (nullable $refs, neutral-venue/Opta reversal &
+  unverifiable-orientation guard, score-backed penalty classification with unclassified hint, two-tier
+  own-goal polarity guard, event-only period inference, identifiable-player dismissal dedup, per-field
+  team stats parsing with key type check, strict boolean live/stale checks, zero ratings);
+- Non-blocking wave-by-wave RPM scheduler, restart-safe 10s per-match floor, bounded 4-worker HTTP pool,
+  durable DynamoDB Free-tier UTC-day counter + account-wide monotonic embargo (`quota#account`), and
+  windowed current-season circuit breakers.
+"""
+
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as wait_futures
+from datetime import datetime, timedelta, timezone
+import math
+import os
+import re
+import time
+
+import psycopg
+
+from .. import normalize as vega_normalize
+from .. import scope
+from ..normalize import NormalizationError
+from ..pitchapi import PitchClient, PitchError
+from ..sources import normalize as normalize_name
+from . import link
+from .model import Event, Fixture, LiveAdapter, LiveError, Snapshot, TeamStats
+
+MIN_POLL_FLOOR_SECONDS = 10.0
+DEFAULT_POLL_INTERVAL = 15.0
+DEFAULT_MAX_RPM = 50
+DEFAULT_DAILY_BUDGET = 4000
+DEFAULT_QUOTA_RESERVE = 3000
+MAX_POOL_WORKERS = 4
+ROUND_FETCH_BUDGET_SECONDS = 20.0
+RECOVER_AFTER_429 = timedelta(minutes=10)
+SKIP_MATCH_TTL = timedelta(minutes=60)
+PLAN_BREAKER_WINDOW = timedelta(minutes=15)
+PLAN_BREAKER_TTL = timedelta(minutes=15)
+PLAN_HEALTHY_SUPPRESS_WINDOW = timedelta(seconds=60)
+ERROR_BREAKER_TTL = timedelta(seconds=60)
+PROVISIONAL_FINISH_WAIT = timedelta(minutes=3)
+MAX_STAGING_POLL_SPAN = timedelta(hours=10, minutes=30)
+
+
+def _is_incomplete_rotation_dest(state):
+    return bool(
+        state.get("staging") is True
+        and state.get("rotation_source")
+        and not state.get("staging_backup_key")
+        and (state.get("rotation_pending") is True or int(state.get("revision", 0) or 0) == 0)
+    )
+
+DISCOVERY_SQL = """
+WITH candidates AS (
+  SELECT m.id, m.competition_season_id, m.kickoff_at, m.home_team_id, m.away_team_id, m.source, m.is_neutral, m.status::text AS core_status
+  FROM core.matches m
+  WHERE m.status = 'not_started'
+    AND m.kickoff_at BETWEEN %(start)s AND %(end)s
+    AND m.home_team_id IS NOT NULL AND m.away_team_id IS NOT NULL
+  UNION
+  SELECT m.id, m.competition_season_id, coalesce(m.kickoff_at, w.kickoff_at) AS kickoff_at,
+         m.home_team_id, m.away_team_id, m.source, m.is_neutral, m.status::text AS core_status
+  FROM ops.match_watch w
+  JOIN core.matches m ON m.id = w.match_id
+  WHERE w.kickoff_at BETWEEN %(start)s AND %(end)s
+    AND w.state IN ('scheduled', 'waiting_final')
+    AND m.status IN ('in_play', 'suspended')
+    AND m.home_team_id IS NOT NULL AND m.away_team_id IS NOT NULL
+  UNION
+  SELECT m.id, m.competition_season_id, m.kickoff_at, m.home_team_id, m.away_team_id, m.source, m.is_neutral, m.status::text AS core_status
+  FROM core.competition_seasons cs
+  JOIN core.matches m
+    ON m.competition_season_id = cs.id
+   AND m.kickoff_at BETWEEN %(start)s AND %(end)s
+  WHERE cs.is_current = true
+    AND cs.archive_key IS NULL AND cs.cup_key IS NULL
+    AND m.status IN ('in_play', 'suspended')
+    AND m.home_team_id IS NOT NULL AND m.away_team_id IS NOT NULL
+)
+SELECT c.id, pm.provider_key, c.kickoff_at,
+       ht.name, awt.name,
+       coalesce(ht.merged_into, c.home_team_id) AS home_canon_id,
+       coalesce(awt.merged_into, c.away_team_id) AS away_canon_id,
+       hk.provider_key, ak.provider_key,
+       c.source::text, coalesce(c.is_neutral, false),
+       coalesce(cs.is_current, false) AS is_current_season,
+       c.core_status
+FROM candidates c
+JOIN core.competition_seasons cs
+  ON cs.id = c.competition_season_id
+ AND cs.archive_key IS NULL AND cs.cup_key IS NULL
+JOIN core.provider_ids pm
+  ON pm.entity_type = 'match' AND pm.provider = 'pitchapi'
+ AND pm.entity_id = c.id AND pm.is_current
+JOIN core.provider_ids pc
+  ON pc.entity_type = 'competition' AND pc.provider = 'pitchapi'
+ AND pc.entity_id = cs.competition_id AND pc.is_current
+JOIN core.teams ht ON ht.id = c.home_team_id
+JOIN core.teams awt ON awt.id = c.away_team_id
+LEFT JOIN core.provider_ids hk
+  ON hk.entity_type = 'team' AND hk.provider = 'pitchapi'
+ AND hk.entity_id = coalesce(ht.merged_into, c.home_team_id) AND hk.is_current
+LEFT JOIN core.provider_ids ak
+  ON ak.entity_type = 'team' AND ak.provider = 'pitchapi'
+ AND ak.entity_id = coalesce(awt.merged_into, c.away_team_id) AND ak.is_current
+WHERE NOT (pc.provider_key = ANY(%(removed)s::text[]))
+  AND c.kickoff_at IS NOT NULL
+ORDER BY c.kickoff_at, c.id
+"""
+
+REFRESH_TRACKED_SQL = """
+SELECT m.id,
+       pm.provider_key,
+       m.status::text,
+       m.kickoff_at,
+       coalesce(ht.merged_into, m.home_team_id) AS home_canon_id,
+       coalesce(awt.merged_into, m.away_team_id) AS away_canon_id,
+       m.source::text,
+       coalesce(m.is_neutral, false),
+       coalesce(cs.is_current, false) AS is_current_season,
+       (cs.archive_key IS NULL
+        AND cs.cup_key IS NULL
+        AND pc.provider_key IS NOT NULL
+        AND NOT (pc.provider_key = ANY(%(removed)s::text[]))) AS eligible
+FROM core.matches m
+LEFT JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
+LEFT JOIN core.provider_ids pc
+  ON pc.entity_type = 'competition' AND pc.provider = 'pitchapi'
+ AND pc.entity_id = cs.competition_id AND pc.is_current
+LEFT JOIN core.provider_ids pm
+  ON pm.entity_type = 'match' AND pm.provider = 'pitchapi'
+ AND pm.entity_id = m.id AND pm.is_current
+LEFT JOIN core.teams ht ON ht.id = m.home_team_id
+LEFT JOIN core.teams awt ON awt.id = m.away_team_id
+WHERE m.id = ANY(%(ids)s::int[])
+"""
+
+_HALF_TIME_MARKERS = frozenset(("HT", "HALF_TIME", "BREAK", "BT"))
+_ET_HALF_TIME_MARKERS = frozenset(("ET_HT", "HT_ET", "EXTRA_TIME_HT", "ET_BREAK"))
+_IN_PLAY_PERIODS = {
+    "1H": "first_half",
+    "FIRST_HALF": "first_half",
+    "1ST_HALF": "first_half",
+    "2H": "second_half",
+    "SECOND_HALF": "second_half",
+    "2ND_HALF": "second_half",
+    "ET": "extra_time",
+    "ET1": "extra_time",
+    "ET2": "extra_time",
+    "1ET": "extra_time",
+    "2ET": "extra_time",
+    "EXTRA_TIME": "extra_time",
+    "AET": "extra_time",
+    "PEN": "penalties",
+    "PENALTIES": "penalties",
+    "SHOOTOUT": "penalties",
+    "PK": "penalties",
+}
+_FINISHED_PERIODS = {
+    "FT": "second_half",
+    "FULL_TIME": "second_half",
+    "AET": "extra_time",
+    "ET": "extra_time",
+    "EXTRA_TIME": "extra_time",
+    "PEN": "penalties",
+    "PENALTIES": "penalties",
+    "SHOOTOUT": "penalties",
+    "PK": "penalties",
+}
+# Note: "suspended" is intentionally non-terminal (mapped to in_play with period=None so resumed matches keep polling).
+_ABANDONED_STATUSES = frozenset(("abandoned", "postponed", "canceled", "cancelled", "awarded"))
+_STAT_ALLOWLIST = {
+    "BallPossesion": "possession_pct",
+    "BallPossession": "possession_pct",
+    "possession_pct": "possession_pct",
+    "total_shots": "total_shots",
+    "ShotsOnTarget": "shots_on_target",
+    "shots_on_target": "shots_on_target",
+    "corners": "corners",
+    "fouls": "fouls",
+}
+_MISS_PENALTY_RE = re.compile(r"\b(missed|saved|penalty_missed|blocked)\b", re.IGNORECASE)
+_SHOOTOUT_DETAIL_RE = re.compile(r"\b(shootout|shoot-out|penalty_shootout|penalties)\b", re.IGNORECASE)
+
+
+class AuthFailedError(RuntimeError):
+    """Raised on 401 UNAUTHORIZED or 403 SUBSCRIPTION_SUSPENDED so the ingestor releases lease and exits non-zero."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _now_utc():
+    return datetime.now(timezone.utc)
+
+
+def _strict_int(value, name, *, lo=0):
+    if isinstance(value, bool):
+        raise ValueError(f"invalid {name}: {value!r}")
+    if isinstance(value, int):
+        num = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not re.fullmatch(r"\d+", text):
+            raise ValueError(f"invalid integer {name}: {value!r}")
+        num = int(text)
+    else:
+        raise ValueError(f"invalid integer {name}: {value!r}")
+    if num < lo:
+        raise ValueError(f"{name} must be >= {lo}, got {num}")
+    return num
+
+
+def _strict_poll_interval(value):
+    if isinstance(value, bool):
+        raise ValueError(f"invalid poll_interval: {value!r}")
+    if isinstance(value, (int, float)):
+        num = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not re.fullmatch(r"\d+", text):
+            raise ValueError(f"invalid integer poll_interval: {value!r}")
+        num = float(int(text))
+    else:
+        raise ValueError(f"invalid poll_interval: {value!r}")
+    if not math.isfinite(num) or num <= 0:
+        raise ValueError(f"invalid poll_interval: {value!r}")
+    return num
+
+
+def _when(value):
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _opt_int(value, lo=0, hi=300):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if lo <= value <= hi else None
+    if isinstance(value, str):
+        text = value.strip()
+        if re.fullmatch(r"\d+", text):
+            num = int(text)
+            return num if lo <= num <= hi else None
+    return None
+
+
+def _seconds_until_utc_midnight(now):
+    utc_now = now.astimezone(timezone.utc)
+    next_midnight = datetime(utc_now.year, utc_now.month, utc_now.day, tzinfo=timezone.utc) + timedelta(days=1)
+    return max(60.0, (next_midnight - utc_now).total_seconds())
+
+
+def _flip_side(side):
+    if side == "home":
+        return "away"
+    if side == "away":
+        return "home"
+    return side
+
+
+def _same_actor(a_key, a_name, b_key, b_name):
+    if a_key and b_key:
+        return a_key == b_key
+    a_norm = normalize_name(a_name) if a_name else ""
+    b_norm = normalize_name(b_name) if b_name else ""
+    return bool(a_norm and b_norm and a_norm == b_norm)
+
+
+def _extract_player_ref(obj):
+    if not isinstance(obj, dict):
+        return None, None
+    key = obj.get("player_id") or obj.get("id")
+    key = key.strip() if isinstance(key, str) and key.strip() else None
+    name = obj.get("name")
+    name = name.strip() if isinstance(name, str) and name.strip() else None
+    return key, name
+
+
+def _extract_squad(lineups, side):
+    if not isinstance(lineups, dict):
+        return set(), set()
+    block = lineups.get(side)
+    if not isinstance(block, dict):
+        return set(), set()
+    ids, names = set(), set()
+    for group in ("starters", "subs", "substitutes", "players"):
+        entries = block.get(group)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            key, name = _extract_player_ref(entry)
+            if key:
+                ids.add(key)
+            if name:
+                norm = normalize_name(name)
+                if norm:
+                    names.add(norm)
+    return ids, names
+
+
+def _parse_stat_value(target, raw, fmt):
+    val, _, pct = vega_normalize._display(raw, fmt)
+    chosen = pct if (target == "possession_pct" and pct is not None) else val
+    if chosen is None:
+        return None
+    num = float(chosen)
+    if not math.isfinite(num):
+        raise ValueError("non-finite stat")
+    if target == "possession_pct":
+        if not 0.0 <= num <= 100.0:
+            raise ValueError("possession out of bounds")
+        return int(num) if num.is_integer() else round(num, 2)
+    if not num.is_integer() or not 0 <= int(num) <= 500:
+        raise ValueError("count stat out of bounds")
+    return int(num)
+
+
+def _event_period(minute, detail, raw_period=None, added=None):
+    if isinstance(detail, str) and _SHOOTOUT_DETAIL_RE.search(detail):
+        return "penalties"
+    if isinstance(raw_period, str) and raw_period.strip():
+        token = re.sub(r"[\s-]+", "_", raw_period.strip().upper())
+        mapped = _IN_PLAY_PERIODS.get(token) or _FINISHED_PERIODS.get(token)
+        if mapped:
+            return mapped
+    if minute is None:
+        return None
+    if added is not None:
+        if minute > 90:
+            return "extra_time"
+        if minute <= 45:
+            return "first_half"
+        return "second_half"
+    # Plain integer minute without explicit `period` or `added`: preserve None in ambiguous stoppage ranges
+    # (46..55 could be 45+N first-half stoppage; 91..105 could be 90+N second-half stoppage — Astra P2-11).
+    if minute <= 45:
+        return "first_half"
+    if 46 <= minute <= 55:
+        return None
+    if minute <= 90:
+        return "second_half"
+    if 91 <= minute <= 105:
+        return None
+    return "extra_time"
+
+
+def normalize_live_snapshot(data, fixture, *, team_resolver=None, log=None, seen_unknown_periods=None):
+    """Validate and normalize one PitchAPI LiveSnapshot dict into a Vega model.Snapshot."""
+    if not isinstance(data, dict):
+        raise LiveError("INVALID_SNAPSHOT_ROOT")
+    if data.get("match_id") != fixture.key:
+        raise LiveError("MATCH_ID_MISMATCH")
+
+    # 1. Team-side validation & neutral-venue / Opta orientation check.
+    home_obj = data.get("home_team") if isinstance(data.get("home_team"), dict) else {}
+    away_obj = data.get("away_team") if isinstance(data.get("away_team"), dict) else {}
+    snap_home_key = home_obj.get("id") if isinstance(home_obj.get("id"), str) and home_obj.get("id").strip() else None
+    snap_away_key = away_obj.get("id") if isinstance(away_obj.get("id"), str) and away_obj.get("id").strip() else None
+
+    flipped = False
+    core_h, core_a = fixture.home_canon_id, fixture.away_canon_id
+    if team_resolver is not None and core_h is not None and core_a is not None:
+        snap_h = team_resolver(snap_home_key) if snap_home_key else None
+        snap_a = team_resolver(snap_away_key) if snap_away_key else None
+        if snap_h is None and snap_a is None and (fixture.is_neutral or fixture.core_source == "opta"):
+            raise LiveError("UNVERIFIABLE_NEUTRAL_ORIENTATION")
+        if snap_h is not None and snap_a is not None and snap_h == snap_a:
+            raise LiveError("TEAM_IDENTITY_MISMATCH")
+        if snap_h is not None and snap_h not in (core_h, core_a):
+            raise LiveError("TEAM_IDENTITY_MISMATCH")
+        if snap_a is not None and snap_a not in (core_h, core_a):
+            raise LiveError("TEAM_IDENTITY_MISMATCH")
+        if snap_h is not None and snap_a is not None:
+            if (snap_h, snap_a) == (core_a, core_h) and core_h != core_a:
+                if fixture.is_neutral or fixture.core_source == "opta":
+                    flipped = True
+                else:
+                    raise LiveError("TEAM_SIDES_SWAPPED")
+        elif snap_h == core_a or snap_a == core_h:
+            raise LiveError("TEAM_IDENTITY_MISMATCH")
+
+    # 2. Status & clock mapping.
+    raw_status = data.get("status")
+    if not isinstance(raw_status, str):
+        raise LiveError("INVALID_STATUS")
+    status_key = raw_status.strip().lower()
+    clock = data.get("clock") if isinstance(data.get("clock"), dict) else {}
+    minute = _opt_int(clock.get("minute"), 0, 300)
+    minute_added = _opt_int(clock.get("added"), 1, 300)
+    raw_period = clock.get("period")
+    period_token = (
+        re.sub(r"[\s-]+", "_", raw_period.strip().upper())
+        if isinstance(raw_period, str) and raw_period.strip()
+        else ""
+    )
+
+    if status_key == "not_started":
+        status, period = "scheduled", None
+    elif status_key == "suspended":
+        status, period = "in_play", None
+    elif status_key == "started":
+        if period_token in _HALF_TIME_MARKERS:
+            status = "half_time"
+            period = "extra_time" if (minute is not None and minute >= 90) else "first_half"
+        elif period_token in _ET_HALF_TIME_MARKERS:
+            status, period = "half_time", "extra_time"
+        else:
+            status = "in_play"
+            period = _IN_PLAY_PERIODS.get(period_token)
+            if period_token and period is None:
+                if seen_unknown_periods is None or period_token not in seen_unknown_periods:
+                    if seen_unknown_periods is not None:
+                        seen_unknown_periods.add(period_token)
+                    if log:
+                        log(f"live provider=pitchapi fixture={fixture.key} outcome=unknown_clock_period period={period_token}")
+    elif status_key == "finished":
+        status = "finished"
+        period = _FINISHED_PERIODS.get(period_token, _IN_PLAY_PERIODS.get(period_token))
+    elif status_key in _ABANDONED_STATUSES:
+        status, period = "abandoned", None
+    else:
+        raise LiveError("INVALID_STATUS")
+
+    # 3. Score (flipped coherently on neutral/Opta reversal).
+    home_score = _opt_int(data.get("score_home"), 0, 300)
+    away_score = _opt_int(data.get("score_away"), 0, 300)
+    if flipped:
+        home_score, away_score = away_score, home_score
+
+    # 4. Lineup squads (for own_goal Tier 1 beneficiary side guard).
+    raw_lineups = data.get("lineups") if isinstance(data.get("lineups"), dict) else None
+    if raw_lineups is not None and flipped:
+        lineups = {"home": raw_lineups.get("away"), "away": raw_lineups.get("home")}
+    else:
+        lineups = raw_lineups
+    home_squad_ids, home_squad_names = _extract_squad(lineups, "home")
+    away_squad_ids, away_squad_names = _extract_squad(lineups, "away")
+
+    def resolve_event_side(team_id_val):
+        if not isinstance(team_id_val, str) or not team_id_val.strip():
+            return None
+        tid = team_id_val.strip()
+        side = None
+        if snap_home_key and tid == snap_home_key:
+            side = "home"
+        elif snap_away_key and tid == snap_away_key:
+            side = "away"
+        elif team_resolver is not None and core_h is not None and core_a is not None:
+            resolved = team_resolver(tid)
+            if resolved == core_h:
+                return "home"
+            if resolved == core_a:
+                return "away"
+        elif fixture.home_key and tid == fixture.home_key:
+            return "home"
+        elif fixture.away_key and tid == fixture.away_key:
+            return "away"
+        return _flip_side(side) if flipped else side
+
+    # 5. Events (per-event fault boundary; zero ratings; penalty/own_goal/dismissal rules).
+    raw_events = data.get("events")
+    if not isinstance(raw_events, list):
+        raw_events = []
+    parsed_events = []
+    ambiguous_own_goals = []
+    for idx, item in enumerate(raw_events):
+        try:
+            if not isinstance(item, dict):
+                raise LiveError("INVALID_EVENT_OBJECT")
+            raw_type = item.get("type")
+            if not isinstance(raw_type, str):
+                raise LiveError("INVALID_EVENT_TYPE")
+            etype = raw_type.strip().lower()
+            ev_min = _opt_int(item.get("minute"), 0, 300)
+            raw_added = item.get("added") if item.get("added") is not None else item.get("added_time")
+            ev_added = _opt_int(raw_added, 1, 300)
+            detail = item.get("detail") if isinstance(item.get("detail"), str) else ""
+            ev_side = resolve_event_side(item.get("team_id"))
+            ev_period = _event_period(ev_min, detail, raw_period=item.get("period"), added=ev_added)
+            unclassified_penalty = False
+
+            if etype == "substitution":
+                p_key, p_name = _extract_player_ref(item.get("player_in"))
+                rel_key, _ = _extract_player_ref(item.get("player_out"))
+                mapped_type = "substitution"
+            else:
+                p_key, p_name = _extract_player_ref(item.get("player"))
+                rel_key, _ = _extract_player_ref(item.get("assist"))
+                if etype in ("goal", "own_goal", "missed_penalty", "yellow_card", "red_card", "var"):
+                    mapped_type = etype
+                elif etype == "second_yellow":
+                    mapped_type = "red_card"
+                elif etype == "penalty":
+                    has_score = item.get("score_home") is not None and item.get("score_away") is not None
+                    if has_score:
+                        mapped_type = "penalty_goal"
+                    elif _MISS_PENALTY_RE.search(detail):
+                        mapped_type = "missed_penalty"
+                    else:
+                        mapped_type = "missed_penalty"
+                        unclassified_penalty = True
+                        if log:
+                            log(f"live provider=pitchapi fixture={fixture.key} outcome=penalty_unclassified minute={ev_min}")
+                else:
+                    raise LiveError(f"UNKNOWN_EVENT_TYPE:{etype}")
+
+            # Own-goal Tier 1 beneficiary side check using lineups.
+            og_resolved = False
+            if mapped_type == "own_goal":
+                in_home = (p_key is not None and p_key in home_squad_ids) or (
+                    p_name is not None and normalize_name(p_name) in home_squad_names and normalize_name(p_name) not in away_squad_names
+                )
+                in_away = (p_key is not None and p_key in away_squad_ids) or (
+                    p_name is not None and normalize_name(p_name) in away_squad_names and normalize_name(p_name) not in home_squad_names
+                )
+                if in_home and not in_away:
+                    ev_side = "away"
+                    og_resolved = True
+                elif in_away and not in_home:
+                    ev_side = "home"
+                    og_resolved = True
+
+            record = {
+                "idx": idx,
+                "event_type": mapped_type,
+                "minute": ev_min,
+                "minute_added": ev_added,
+                "period": ev_period,
+                "side": ev_side,
+                "player_key": p_key,
+                "related_player_key": rel_key,
+                "player_name": p_name,
+                "unclassified_penalty": unclassified_penalty,
+            }
+            if mapped_type == "own_goal" and not og_resolved:
+                ambiguous_own_goals.append(record)
+            parsed_events.append(record)
+        except (LiveError, ValueError, TypeError) as err:
+            if log:
+                log(f"live provider=pitchapi fixture={fixture.key} outcome=event_skipped idx={idx} reason={err}")
+
+    # Own-goal Tier 2: only when strictly 1 ambiguous own goal exists and flipping uniquely satisfies (home_score, away_score).
+    if len(ambiguous_own_goals) == 1 and home_score is not None and away_score is not None:
+        og = ambiguous_own_goals[0]
+        if og["side"] in ("home", "away") and og["period"] != "penalties":
+            other_h = sum(1 for e in parsed_events if e is not og and e["event_type"] in ("goal", "own_goal", "penalty_goal") and e["period"] != "penalties" and e["side"] == "home")
+            other_a = sum(1 for e in parsed_events if e is not og and e["event_type"] in ("goal", "own_goal", "penalty_goal") and e["period"] != "penalties" and e["side"] == "away")
+            cur_pair = (other_h + (1 if og["side"] == "home" else 0), other_a + (1 if og["side"] == "away" else 0))
+            flip_side = _flip_side(og["side"])
+            flip_pair = (other_h + (1 if flip_side == "home" else 0), other_a + (1 if flip_side == "away" else 0))
+            target_pair = (home_score, away_score)
+            if flip_pair == target_pair and cur_pair != target_pair:
+                og["side"] = flip_side
+
+    # Identifiable-player dismissal dedup within snapshot (NEVER dedup two anonymous red cards!).
+    deduped = []
+    for rec in parsed_events:
+        if rec["event_type"] == "red_card":
+            has_actor = bool(rec["player_key"] or (rec["player_name"] and normalize_name(rec["player_name"])))
+            if has_actor:
+                dup = False
+                for prev in deduped:
+                    if prev["event_type"] != "red_card" or prev["side"] != rec["side"]:
+                        continue
+                    if _same_actor(prev["player_key"], prev["player_name"], rec["player_key"], rec["player_name"]):
+                        m1, m2 = prev["minute"], rec["minute"]
+                        if m1 is None or m2 is None or abs(m1 - m2) <= 5:
+                            dup = True
+                            break
+                if dup:
+                    continue
+        deduped.append(rec)
+
+    events_tuple = tuple(
+        Event(
+            provider_event_id=f"raw:{i}",
+            event_type=r["event_type"],
+            minute=r["minute"],
+            minute_added=r["minute_added"],
+            period=r["period"],
+            side=r["side"],
+            player_key=r["player_key"],
+            related_player_key=r["related_player_key"],
+            player_name=r["player_name"],
+            is_cancelled=False,
+            unclassified_penalty=r["unclassified_penalty"],
+        )
+        for i, r in enumerate(deduped, 1)
+    )
+
+    # 6. Team stats (allowlisted, per-field fault boundary, strict string key guard, flipped coherently, zero ratings).
+    raw_stats = data.get("stats")
+    if not isinstance(raw_stats, list):
+        raw_stats = []
+    home_stats, away_stats = {}, {}
+    for stat in raw_stats:
+        if not isinstance(stat, dict):
+            continue
+        raw_key = stat.get("key") or stat.get("name")
+        if not isinstance(raw_key, str):
+            if log:
+                log(f"live provider=pitchapi fixture={fixture.key} outcome=stat_skipped reason=non_string_key")
+            continue
+        target = _STAT_ALLOWLIST.get(raw_key)
+        if not target:
+            continue
+        fmt = stat.get("format") or stat.get("type")
+        if not isinstance(fmt, str) or fmt not in ("", "integer", "integerWithPercentage", "double", "distance"):
+            fmt = None
+        for side_key, bucket in (("home", away_stats if flipped else home_stats), ("away", home_stats if flipped else away_stats)):
+            if side_key not in stat or stat[side_key] is None:
+                continue
+            try:
+                parsed_val = _parse_stat_value(target, stat[side_key], fmt)
+                if parsed_val is not None:
+                    bucket[target] = parsed_val
+            except (NormalizationError, ValueError, TypeError) as err:
+                if log:
+                    log(f"live provider=pitchapi fixture={fixture.key} outcome=stat_skipped key={raw_key} side={side_key} reason={err}")
+
+    stats_list = []
+    if home_stats:
+        stats_list.append(TeamStats(side="home", values=home_stats))
+    if away_stats:
+        stats_list.append(TeamStats(side="away", values=away_stats))
+
+    if "live" not in data or not isinstance(data.get("live"), bool):
+        raise LiveError("INVALID_LIVE_FLAG")
+    raw_stale = data.get("stale")
+    if raw_stale is not None and not isinstance(raw_stale, bool):
+        raise LiveError("INVALID_STALE_FLAG")
+    is_live = data["live"]
+    is_stale = raw_stale if raw_stale is not None else False
+    fetched_at = _when(data.get("fetched_at"))
+    age_seconds = _opt_int(data.get("age_seconds"), 0, 10_000_000)
+
+    return Snapshot(
+        status=status,
+        minute=minute,
+        minute_added=minute_added,
+        period=period,
+        home_score=home_score,
+        away_score=away_score,
+        events=events_tuple,
+        stats=tuple(stats_list),
+        is_live=is_live,
+        is_stale=is_stale,
+        fetched_at=fetched_at,
+        age_seconds=age_seconds,
+    )
+
+
+class PitchApiLiveAdapter(LiveAdapter):
+    """PitchAPI HTTP polling adapter for GET /v1/matches/{id}/live."""
+
+    name = "pitchapi"
+    provider = "pitchapi"
+    explicit_cancellations = False
+
+    def __init__(
+        self,
+        *,
+        client=None,
+        conn=None,
+        store=None,
+        clock=_now_utc,
+        log=print,
+        poll_interval=None,
+        max_rpm=None,
+        daily_budget=None,
+        quota_reserve=None,
+        stop=None,
+        max_workers=MAX_POOL_WORKERS,
+    ):
+        self.conn = conn
+        self.store = store
+        self.clock = clock
+        self.log = log
+        self._stop = stop
+        raw_poll = poll_interval if poll_interval is not None else os.environ.get("V2_LIVE_POLL_INTERVAL", DEFAULT_POLL_INTERVAL)
+        raw_rpm = max_rpm if max_rpm is not None else os.environ.get("V2_LIVE_MAX_RPM", DEFAULT_MAX_RPM)
+        raw_budget = daily_budget if daily_budget is not None else os.environ.get("V2_LIVE_DAILY_BUDGET", DEFAULT_DAILY_BUDGET)
+        raw_reserve = quota_reserve if quota_reserve is not None else os.environ.get("V2_LIVE_QUOTA_RESERVE", DEFAULT_QUOTA_RESERVE)
+        self.base_poll_interval = _strict_poll_interval(raw_poll)
+        self.max_rpm = _strict_int(raw_rpm, "V2_LIVE_MAX_RPM", lo=1)
+        self.daily_budget = _strict_int(raw_budget, "V2_LIVE_DAILY_BUDGET", lo=0)
+        self.quota_reserve = _strict_int(raw_reserve, "V2_LIVE_QUOTA_RESERVE", lo=0)
+        self._max_workers = _strict_int(max_workers, "max_workers", lo=1)
+        self._client = client
+        self._owns_client = client is None
+        self._pool = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="pitchapi-live")
+        self._inflight = {}  # future -> (state, fixture, round_id)
+        self._round_seq = 0
+
+        # Scheduler, rate-limit, quota & circuit breaker state (main thread owned).
+        self._dispatch_times = deque()
+        self._non_priority_dispatch_times = deque()
+        self._embargo_until = None
+        self._adaptive_mult = 1.0
+        self._last_429_at = None
+        self._daily_paused_until = None
+        self._plan_breaker_until = None
+        self._plan_403_window = {}  # stable match id -> timestamp of 403
+        self._last_current_season_ok_at = None
+        self._error_breaker_until = None
+        self._consecutive_global_errors = 0
+        self._match_next_poll = {}
+        self._match_503_next_poll = {}
+        self._match_last_poll = {}
+        self._match_first_due = {}
+        self._match_503_backoff = {}
+        self._match_err_backoff = {}
+        self._match_skip_until = {}
+        self._team_cache = {}
+        self._seen_unknown_periods = set()
+        self._closing = False
+        self._pending_embargo = None
+        self.auth_failed = False
+
+    @property
+    def has_unpersisted_embargo(self):
+        return self._pending_embargo is not None
+
+    def _queue_pending_embargo(self, paused_until, *, remaining=None, limit=None, reset_at=None, now):
+        """Monotonically merge an account-wide quota embargo into memory so transient DynamoDB failures never drop it (Astra P1-03)."""
+        cur = self._pending_embargo
+        if cur is None:
+            self._pending_embargo = {
+                "paused_until": float(paused_until),
+                "remaining": remaining,
+                "limit": limit,
+                "reset_at": float(reset_at) if reset_at is not None else None,
+                "now": float(now),
+            }
+            return
+        cur["paused_until"] = max(cur["paused_until"], float(paused_until))
+        if remaining is not None:
+            cur["remaining"] = remaining if cur["remaining"] is None else min(cur["remaining"], remaining)
+        if limit is not None:
+            cur["limit"] = limit
+        if reset_at is not None:
+            cur["reset_at"] = float(reset_at) if cur["reset_at"] is None else max(cur["reset_at"], float(reset_at))
+        cur["now"] = max(cur["now"], float(now))
+
+    def _flush_pending_embargo(self, *, max_attempts=3, retry_sleep=0.05, max_wall_seconds=4.0):
+        """Retry persisting any queued account-wide quota embargo onto DynamoDB quota#account within a bounded wall-clock cap (Claude R4 P2-7)."""
+        pending = self._pending_embargo
+        if pending is None:
+            return True
+        if self.store is None or not hasattr(self.store, "record_provider_embargo"):
+            self._pending_embargo = None
+            return True
+        wall_deadline = (time.monotonic() + float(max_wall_seconds)) if max_wall_seconds is not None else None
+        for attempt in range(max_attempts):
+            if attempt > 0 and wall_deadline is not None and time.monotonic() >= wall_deadline:
+                break
+            try:
+                self.store.record_provider_embargo(
+                    pending["paused_until"],
+                    remaining=pending["remaining"],
+                    limit=pending["limit"],
+                    reset_at=pending["reset_at"],
+                    now=pending["now"],
+                )
+                self._pending_embargo = None
+                return True
+            except Exception as err:
+                self.log(f"live provider=pitchapi outcome=quota_embargo_write_error attempt={attempt + 1} error={type(err).__name__}")
+                if attempt + 1 < max_attempts and retry_sleep > 0:
+                    delay = retry_sleep * (2 ** attempt)
+                    if wall_deadline is not None:
+                        rem = wall_deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        delay = min(delay, rem)
+                    time.sleep(delay)
+        return False
+
+    def set_context(self, *, conn=None, store=None, clock=None, log=None):
+        if conn is not None:
+            self.conn = conn
+        if store is not None:
+            self.store = store
+        if clock is not None:
+            self.clock = clock
+        if log is not None:
+            self.log = log
+
+    def close(self, drain_timeout=3.0):
+        """Stop new admissions, boundedly drain started in-flight futures for quota/auth outcomes, and ALWAYS flush pending embargoes (Astra P1-03 / Claude R4 P2-7)."""
+        self._closing = True
+        # 1. Cancel unstarted queued futures first; keep already-started futures to drain control responses.
+        for fut in list(self._inflight):
+            if fut.cancel():
+                self._inflight.pop(fut, None)
+        try:
+            # 2. Boundedly drain already-started futures up to drain_timeout so late DAILY_QUOTA_EXCEEDED / 401 are captured.
+            deadline = time.monotonic() + max(0.0, float(drain_timeout))
+            while self._inflight:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                try:
+                    self._drain_completed(active_round_id=None, results=None, wait_timeout=min(0.25, rem))
+                except AuthFailedError:
+                    self.auth_failed = True
+                except Exception as err:
+                    self.log(f"live provider=pitchapi outcome=close_drain_error error={type(err).__name__}")
+                    break
+        finally:
+            unfinished = len(self._inflight)
+            for fut in list(self._inflight):
+                fut.cancel()
+            self._inflight.clear()
+            # 3. If started HTTP requests remained unfinished at shutdown deadline, record a conservative short reservation
+            #    so an immediate rollover cannot bypass an unobserved late quota refusal.
+            if unfinished > 0 and self.store is not None and hasattr(self.store, "record_provider_embargo"):
+                now_dt = self.clock()
+                self._queue_pending_embargo(now_dt.timestamp() + 10.0, now=now_dt.timestamp())
+            # 4. ALWAYS flush any pending account-wide embargo with bounded retries & wall-clock cap before returning.
+            self._flush_pending_embargo(max_attempts=3, max_wall_seconds=4.0)
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            if self._owns_client and self._client is not None:
+                self._client.close()
+
+    def _unwind_conn(self):
+        if self.conn is not None and not getattr(self.conn, "autocommit", True):
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+
+    def _get_client(self):
+        if self._client is None:
+            key = os.environ.get("PITCHAPI_API_KEY", "")
+            self._client = PitchClient(
+                key,
+                interval=0.0,
+                retries=0,
+                timeout=8,
+                pacer=None,
+                stop=self._stop,
+                pool_maxsize=max(8, self._max_workers * 2),
+            )
+            self._owns_client = True
+        return self._client
+
+    def _resolve_team(self, team_key):
+        if not team_key or self.conn is None:
+            return None
+        if team_key in self._team_cache:
+            return self._team_cache[team_key]
+        try:
+            resolved = link._by_key(self.conn, "pitchapi", team_key, "team")
+        except psycopg.errors.QueryCanceled:
+            self._unwind_conn()
+            raise
+        if resolved is not None:
+            self._team_cache[team_key] = resolved
+        return resolved
+
+    def fixtures(self, start, end, conn=None):
+        db = conn or self.conn
+        if db is None:
+            return []
+        rows = db.execute(
+            DISCOVERY_SQL,
+            {"start": start, "end": end, "removed": list(scope.REMOVED)},
+        ).fetchall()
+        out = []
+        for row in rows:
+            (
+                match_id,
+                provider_key,
+                kickoff_at,
+                home_name,
+                away_name,
+                home_canon_id,
+                away_canon_id,
+                home_key,
+                away_key,
+                core_source,
+                is_neutral,
+                is_current_season,
+            ) = row[:12]
+            core_status = row[12] if len(row) > 12 else None
+            eff_kickoff = _when(kickoff_at)
+            if eff_kickoff is None:
+                self.log(f"live provider=pitchapi fixture={provider_key} match_id={match_id} outcome=skipped_null_kickoff")
+                continue
+            if home_key and home_canon_id is not None:
+                self._team_cache[home_key] = home_canon_id
+            if away_key and away_canon_id is not None:
+                self._team_cache[away_key] = away_canon_id
+            out.append(
+                Fixture(
+                    key=provider_key,
+                    kickoff_at=eff_kickoff,
+                    home=home_name or "",
+                    away=away_name or "",
+                    home_key=home_key,
+                    away_key=away_key,
+                    match_id=match_id,
+                    home_canon_id=home_canon_id,
+                    away_canon_id=away_canon_id,
+                    core_source=core_source,
+                    is_neutral=bool(is_neutral),
+                    is_current_season=bool(is_current_season),
+                    core_status=core_status,
+                )
+            )
+        return out
+
+    def refresh_tracked(self, conn, match_ids):
+        if conn is None or not match_ids:
+            return {}
+        rows = conn.execute(
+            REFRESH_TRACKED_SQL,
+            {"ids": list(match_ids), "removed": list(scope.REMOVED)},
+        ).fetchall()
+        out = {}
+        for mid, pkey, status, kickoff_at, h_canon, a_canon, source, is_neutral, is_current_season, eligible in rows:
+            out[mid] = {
+                "provider_key": pkey,
+                "status": status,
+                "kickoff_at": _when(kickoff_at),
+                "home_canon_id": h_canon,
+                "away_canon_id": a_canon,
+                "core_source": source,
+                "is_neutral": bool(is_neutral),
+                "is_current_season": bool(is_current_season),
+                "eligible": bool(eligible),
+            }
+        return out
+
+    def _prune_dispatch_window(self, now):
+        cutoff = now.timestamp() - 60.0
+        while self._dispatch_times and self._dispatch_times[0] <= cutoff:
+            self._dispatch_times.popleft()
+        while self._non_priority_dispatch_times and self._non_priority_dispatch_times[0] <= cutoff:
+            self._non_priority_dispatch_times.popleft()
+        if self._last_429_at is not None and (now - self._last_429_at) >= RECOVER_AFTER_429:
+            self._adaptive_mult = 1.0
+            self._last_429_at = None
+
+    def _is_priority_state(self, state, key):
+        """True for Tier <= 1 (staging, active in_play/half_time, or non-503 core in_play/suspended)."""
+        if state.get("staging") is True:
+            return True
+        if key in self._match_503_backoff:
+            return False
+        return state.get("status") in ("in_play", "half_time") or state.get("core_status") in ("in_play", "suspended")
+
+    def _global_pause_until(self, now):
+        global_wait = None
+        for until in (self._embargo_until, self._daily_paused_until, self._plan_breaker_until, self._error_breaker_until):
+            if until is not None and until > now:
+                global_wait = until if (global_wait is None or until > global_wait) else global_wait
+        return global_wait
+
+    def workload_profile(self, states, now, *, needs_polling_fn=None):
+        """Compute true calls-per-minute overhead, Tier <= 1 reserved RPM, and 503 probe count (Claude R4 P1-1).
+
+        Excludes upcoming fixtures whose next poll is > 60 s ahead and excludes 503 probes from
+        `probe_overhead` so healthy in-play matches never slow down under matchday probe load.
+        """
+        now_ts = now.timestamp()
+        horizon = now + timedelta(seconds=60)
+        active_in_play = 0
+        core_in_play_pending = 0
+        probe_overhead_rpm = 0.0
+        tier1_non_inplay_rpm = 0.0
+        n_probes = 0
+        for s in states:
+            exp = s.get("expires_at")
+            if exp is not None and exp <= now_ts:
+                continue
+            if (
+                s.get("core_complete_at")
+                or s.get("key_retired")
+                or s.get("out_of_scope")
+                or s.get("replaced_by")
+                or _is_incomplete_rotation_dest(s)
+            ):
+                continue
+            if needs_polling_fn is not None and not needs_polling_fn(s, now):
+                continue
+            key = s.get("provider_match")
+            status = s.get("status")
+            kickoff = _when(s.get("kickoff_at"))
+            is_staging = s.get("staging") is True
+            if is_staging:
+                if kickoff is not None and now >= kickoff + MAX_STAGING_POLL_SPAN:
+                    continue
+            else:
+                if s.get("live_finalized"):
+                    continue
+                if status == "abandoned" and self.explicit_cancellations:
+                    continue
+                if status == "finished":
+                    prov_since = _when(s.get("provisional_finished_since") or s.get("finished_at"))
+                    if prov_since is not None and now >= prov_since + PROVISIONAL_FINISH_WAIT:
+                        continue
+            skip_until = self._match_skip_until.get(key)
+            if skip_until is not None and skip_until > horizon:
+                continue
+            last_poll = self._seed_last_poll(s)
+            kickoff_probe_reset = (
+                status == "scheduled"
+                and kickoff is not None
+                and now >= kickoff
+                and (last_poll is None or last_poll < kickoff)
+            )
+            is_503 = (key in self._match_503_backoff) and not is_staging and not kickoff_probe_reset
+            if is_503:
+                n_probes += 1
+                continue
+            core_in_play = s.get("core_status") in ("in_play", "suspended")
+            if is_staging:
+                stg_cad = max(MIN_POLL_FLOOR_SECONDS, min(30.0, self.base_poll_interval * self._adaptive_mult))
+                rate = 60.0 / stg_cad
+                probe_overhead_rpm += rate
+                tier1_non_inplay_rpm += rate
+            elif status == "in_play":
+                active_in_play += 1
+            elif status == "scheduled" and core_in_play and (kickoff is None or now >= kickoff):
+                core_in_play_pending += 1
+            else:
+                cad = self._cadence_seconds(s, now, active_in_play=1, probe_overhead=0)
+                if cad is None:
+                    due = (kickoff - timedelta(minutes=5)) if kickoff is not None else None
+                    if due is None or due > horizon:
+                        continue
+                    eff_cad = 60.0
+                else:
+                    due = (last_poll + timedelta(seconds=cad)) if last_poll is not None else now
+                    explicit_next = self._match_next_poll.get(key)
+                    if explicit_next is not None and explicit_next > due:
+                        due = explicit_next
+                    if due > horizon:
+                        continue
+                    eff_cad = max(MIN_POLL_FLOOR_SECONDS, float(cad))
+                rate = 60.0 / eff_cad
+                probe_overhead_rpm += rate
+                if status == "half_time" or core_in_play:
+                    tier1_non_inplay_rpm += rate
+        eff_in_play = active_in_play + core_in_play_pending
+        if n_probes > 0 and self.max_rpm > 1:
+            probe_overhead_rpm = max(probe_overhead_rpm, 1.0)
+        if eff_in_play > 0:
+            in_play_cad = self._cadence_seconds({"status": "in_play"}, now, active_in_play=eff_in_play, probe_overhead=probe_overhead_rpm)
+            in_play_rpm = eff_in_play * (60.0 / in_play_cad)
+        else:
+            in_play_rpm = 0.0
+        reserved_cap = (self.max_rpm - 1) if (n_probes > 0 and self.max_rpm > 1) else self.max_rpm
+        reserved_rpm = min(reserved_cap, math.ceil(in_play_rpm + tier1_non_inplay_rpm))
+        return {
+            "active_in_play": eff_in_play,
+            "probe_overhead": probe_overhead_rpm,
+            "reserved_rpm": reserved_rpm,
+            "n_probes": n_probes,
+        }
+
+    def _cadence_seconds(self, state, now, active_in_play=1, probe_overhead=0):
+        status = state.get("status")
+        kickoff = _when(state.get("kickoff_at"))
+        if state.get("staging") is True:
+            return max(MIN_POLL_FLOOR_SECONDS, min(30.0, self.base_poll_interval * self._adaptive_mult))
+        if status in ("finished", "abandoned"):
+            return 30.0
+        if status == "half_time":
+            return 30.0
+        if status == "scheduled":
+            if kickoff is None:
+                return 60.0
+            delta = (now - kickoff).total_seconds()
+            if delta < -300:
+                return None  # 0 calls before kickoff - 5m
+            if delta <= 900:
+                return 60.0
+            if delta <= 2700:
+                return 120.0
+            return 180.0
+        # in_play: adaptive RPM-safe interval respecting 10s floor and true calls/min probe overhead (Claude R4 P1-1).
+        bounded_overhead = min(float(max(0.0, probe_overhead)), self.max_rpm * 0.5)
+        avail_rpm = max(1.0, float(self.max_rpm) - bounded_overhead)
+        rpm_interval = math.ceil(max(1, active_in_play) * 60.0 / avail_rpm)
+        return max(MIN_POLL_FLOOR_SECONDS, self.base_poll_interval * self._adaptive_mult, float(rpm_interval))
+
+    def _seed_last_poll(self, state):
+        key = state.get("provider_match")
+        if not key:
+            return None
+        persisted = _when(state.get("last_polled_at"))
+        cached = self._match_last_poll.get(key)
+        if persisted is not None and (cached is None or persisted > cached):
+            self._match_last_poll[key] = persisted
+            return persisted
+        return cached
+
+    def next_poll_at(self, state, now, *, active_in_play=1, probe_overhead=0, n_probes=0, reserved_rpm=0):
+        key = state.get("provider_match")
+        status = state.get("status")
+        kickoff = _when(state.get("kickoff_at"))
+        if (
+            state.get("core_complete_at")
+            or state.get("key_retired")
+            or state.get("out_of_scope")
+            or state.get("replaced_by")
+            or _is_incomplete_rotation_dest(state)
+        ):
+            return None
+        # Claude P2-1 / R4 P2-2: interrupted staging=True stays pollable up to MAX_STAGING_POLL_SPAN.
+        if state.get("staging") is True:
+            if kickoff is not None and now >= kickoff + MAX_STAGING_POLL_SPAN:
+                return None
+        else:
+            if state.get("live_finalized"):
+                return None
+            if status == "abandoned" and self.explicit_cancellations:
+                return None
+            if status == "finished":
+                prov_since = _when(state.get("provisional_finished_since") or state.get("finished_at"))
+                if prov_since is not None and now >= prov_since + PROVISIONAL_FINISH_WAIT:
+                    return None
+
+        global_wait = self._global_pause_until(now)
+
+        # Per-match skip (403/404).
+        skip_until = self._match_skip_until.get(key)
+        if skip_until is not None and skip_until > now:
+            return max(skip_until, global_wait) if global_wait else skip_until
+
+        last_poll = self._seed_last_poll(state)
+        cadence = self._cadence_seconds(state, now, active_in_play=active_in_play, probe_overhead=probe_overhead)
+        if cadence is None:
+            # Scheduled before T-5m: next due is kickoff - 5m.
+            return kickoff - timedelta(minutes=5) if kickoff is not None else None
+
+        # Immediate probe at kickoff if last poll (or 503 backoff) was before kickoff!
+        if status == "scheduled" and kickoff is not None and now >= kickoff and (last_poll is None or last_poll < kickoff):
+            self._match_503_backoff.pop(key, None)
+            self._match_503_next_poll.pop(key, None)
+            if self._match_next_poll.get(key) is not None and self._match_next_poll[key] > now:
+                self._match_next_poll.pop(key, None)
+            due = self._match_first_due.setdefault(key, now)
+        elif key in self._match_503_next_poll:
+            # Claude R4 P1-1: pace combined 503 probes within leftover RPM `(max_rpm - reserved_rpm)` while keeping PL-20 15..30s floor!
+            due = self._match_503_next_poll[key]
+            if n_probes > 0:
+                probe_budget_rpm = max(1, self.max_rpm - max(0, int(reserved_rpm)))
+                paced_503 = max(self._match_503_backoff.get(key, 15.0), float(n_probes) * 60.0 / float(probe_budget_rpm))
+                if last_poll is not None:
+                    paced_due = last_poll + timedelta(seconds=paced_503)
+                    if paced_due > due:
+                        due = paced_due
+        elif last_poll is None:
+            # Astra P1-09: preserve persistent first-due timestamp across rounds so newly discovered matches age fairly!
+            due = self._match_first_due.setdefault(key, now)
+        else:
+            due = last_poll + timedelta(seconds=cadence)
+
+        # Restart-safe 10s floor ALWAYS applies.
+        if last_poll is not None:
+            floor_at = last_poll + timedelta(seconds=MIN_POLL_FLOOR_SECONDS)
+            if due < floor_at:
+                due = floor_at
+
+        explicit_next = self._match_next_poll.get(key)
+        if explicit_next is not None and explicit_next > due:
+            due = explicit_next
+        if global_wait is not None and global_wait > due:
+            due = global_wait
+        return due
+
+    def poll_due(self, state, now, *, active_in_play=1, probe_overhead=0, n_probes=0, reserved_rpm=0):
+        due = self.next_poll_at(
+            state,
+            now,
+            active_in_play=active_in_play,
+            probe_overhead=probe_overhead,
+            n_probes=n_probes,
+            reserved_rpm=reserved_rpm,
+        )
+        return due is not None and now >= due
+
+    def poll_priority(self, state, now, *, active_in_play=1, probe_overhead=0, n_probes=0, reserved_rpm=0):
+        """Fair tiered priority key preventing unavailable 503 probes from starving healthy/core-in-play matches (Astra P1-09)."""
+        key = state.get("provider_match")
+        is_503 = key in self._match_503_backoff
+        last_poll = self._seed_last_poll(state)
+        kickoff = _when(state.get("kickoff_at"))
+        core_in_play = state.get("core_status") in ("in_play", "suspended")
+        live_in_play = state.get("status") in ("in_play", "half_time")
+        due = self.next_poll_at(
+            state,
+            now,
+            active_in_play=active_in_play,
+            probe_overhead=probe_overhead,
+            n_probes=n_probes,
+            reserved_rpm=reserved_rpm,
+        ) or now
+        first_due = self._match_first_due.get(key) or kickoff or due
+        if state.get("staging") is True or (
+            last_poll is None
+            and not is_503
+            and (core_in_play or live_in_play or (kickoff is not None and now >= kickoff))
+        ):
+            tier = 0
+        elif (live_in_play or core_in_play) and not is_503:
+            tier = 1
+        elif not is_503:
+            tier = 2
+        else:
+            tier = 3
+        # Rotate fairly within EVERY tier by oldest last_poll (or persistent first_due for unpolled matches)!
+        age_key = last_poll if last_poll is not None else first_due
+        return (tier, age_key, due, state["match"])
+
+    def _apply_quota_refusal(self, utc_day, quota_item, now):
+        paused_ts = (quota_item or {}).get("provider_paused_until") or (quota_item or {}).get("provider_reset_at")
+        if paused_ts and paused_ts > now.timestamp():
+            target = datetime.fromtimestamp(paused_ts, tz=timezone.utc)
+        else:
+            target = now + timedelta(seconds=_seconds_until_utc_midnight(now))
+        if self._daily_paused_until is None or target > self._daily_paused_until:
+            self._daily_paused_until = target
+        self.log(f"live provider=pitchapi outcome=quota_budget_paused day={utc_day} calls={(quota_item or {}).get('live_calls')}")
+
+    def _can_admit_call(self, now, *, check_durable=False):
+        """Read-only pre-admission check (zero quota/RPM side effects) run BEFORE on_dispatch (Astra P1-04 / Claude R4 P2-6)."""
+        if self._closing:
+            return False
+        if self._pending_embargo is not None:
+            self._flush_pending_embargo(max_attempts=1, retry_sleep=0.0)
+            return False
+        self._prune_dispatch_window(now)
+        if self._global_pause_until(now) is not None:
+            return False
+        if len(self._dispatch_times) >= self.max_rpm:
+            return False
+        if check_durable and self.store is not None and hasattr(self.store, "can_consume_daily_quota"):
+            utc_day = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
+            allowed, quota_item = self.store.can_consume_daily_quota(
+                utc_day,
+                self.daily_budget,
+                now=now.timestamp(),
+                reserve=self.quota_reserve,
+            )
+            if not allowed:
+                self._apply_quota_refusal(utc_day, quota_item, now)
+                return False
+        return True
+
+    def _admit_call(self, key, now, *, skip_reads=False, priority=True):
+        """Main-thread admission debit: global breakers, RPM bucket, durable DynamoDB quota & account embargo."""
+        if not self._can_admit_call(now, check_durable=False):
+            return False
+        if self.store is not None and hasattr(self.store, "consume_daily_quota"):
+            utc_day = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
+            try:
+                allowed, quota_item = self.store.consume_daily_quota(
+                    utc_day,
+                    self.daily_budget,
+                    now=now.timestamp(),
+                    reserve=self.quota_reserve,
+                    skip_reads=skip_reads,
+                )
+            except TypeError:
+                allowed, quota_item = self.store.consume_daily_quota(
+                    utc_day,
+                    self.daily_budget,
+                    now=now.timestamp(),
+                    reserve=self.quota_reserve,
+                )
+            if not allowed:
+                self._apply_quota_refusal(utc_day, quota_item, now)
+                return False
+        ts = now.timestamp()
+        self._dispatch_times.append(ts)
+        if not priority:
+            self._non_priority_dispatch_times.append(ts)
+        self._match_last_poll[key] = now
+        self._match_first_due.pop(key, None)
+        return True
+
+    def _sync_quota_headers(self, quota, now):
+        if not isinstance(quota, dict):
+            return
+        remaining = quota.get("remaining")
+        reset_seconds = quota.get("reset_seconds")
+        limit = quota.get("limit")
+        clamped_reset = min(86400.0, float(reset_seconds)) if (reset_seconds is not None and reset_seconds > 0) else None
+        reset_at = (now.timestamp() + clamped_reset) if clamped_reset is not None else None
+        paused_until_ts = None
+        if remaining is not None and remaining <= self.quota_reserve:
+            wait = clamped_reset if clamped_reset is not None else _seconds_until_utc_midnight(now)
+            target = now + timedelta(seconds=wait)
+            paused_until_ts = target.timestamp()
+            if self._daily_paused_until is None or target > self._daily_paused_until:
+                self._daily_paused_until = target
+            self.log(f"live provider=pitchapi outcome=quota_budget_paused remaining={remaining} reserve={self.quota_reserve} reset_s={int(round(wait))}")
+            # Astra P1-03: queue & flush monotonic account-wide embargo FIRST so transient DynamoDB failure is retried!
+            self._queue_pending_embargo(paused_until_ts, remaining=remaining, limit=limit, reset_at=reset_at, now=now.timestamp())
+            self._flush_pending_embargo(max_attempts=2, retry_sleep=0.02)
+        if self.store is not None and hasattr(self.store, "record_provider_quota"):
+            utc_day = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
+            try:
+                self.store.record_provider_quota(
+                    utc_day,
+                    remaining=remaining,
+                    reset_at=reset_at,
+                    limit=limit,
+                    now=now.timestamp(),
+                    paused_until=None,
+                )
+            except Exception as err:
+                self.log(f"live provider=pitchapi outcome=quota_telemetry_write_error error={type(err).__name__}")
+
+    def _plan_healthy_recently(self, now):
+        return (
+            self._last_current_season_ok_at is not None
+            and (now - self._last_current_season_ok_at) <= PLAN_HEALTHY_SUPPRESS_WINDOW
+        )
+
+    def _evaluate_plan_breaker(self, key, now):
+        cutoff = now - PLAN_BREAKER_WINDOW
+        self._plan_403_window = {mid: ts for mid, ts in self._plan_403_window.items() if ts > cutoff}
+        if len(self._plan_403_window) >= 3 and not self._plan_healthy_recently(now):
+            self._plan_breaker_until = now + PLAN_BREAKER_TTL
+            self.log(f"live provider=pitchapi fixture={key} outcome=plan_upgrade_required scope=global matches={len(self._plan_403_window)}")
+        else:
+            self.log(f"live provider=pitchapi fixture={key} outcome=plan_upgrade_required scope=match")
+
+    def _handle_fetch_error(self, fixture, error, now, *, defer_plan_breaker=False):
+        key = fixture.key
+        code = error.code
+        self._sync_quota_headers(getattr(error, "quota", None), now)
+
+        if code in ("UNAUTHORIZED", "SUBSCRIPTION_SUSPENDED"):
+            self.auth_failed = True
+            self.log(f"live provider=pitchapi fixture={key} outcome=auth_failed code={code}")
+            raise AuthFailedError(code)
+
+        if code == "DAILY_QUOTA_EXCEEDED":
+            retry_after = getattr(error, "retry_after", None)
+            raw_s = float(retry_after) if (retry_after is not None and retry_after > 0) else _seconds_until_utc_midnight(now)
+            reset_s = min(86400.0, max(60.0, raw_s))
+            target = now + timedelta(seconds=reset_s)
+            if self._daily_paused_until is None or target > self._daily_paused_until:
+                self._daily_paused_until = target
+            self._queue_pending_embargo(
+                target.timestamp(),
+                remaining=0,
+                reset_at=target.timestamp(),
+                now=now.timestamp(),
+            )
+            self._flush_pending_embargo(max_attempts=2, retry_sleep=0.02)
+            self.log(f"live provider=pitchapi fixture={key} outcome=daily_quota_exceeded reset_s={int(round(reset_s))}")
+            return None
+
+        if code == "RATE_LIMIT_EXCEEDED":
+            raw_retry = getattr(error, "retry_after", None)
+            embargo = max(5.0, min(120.0, float(raw_retry) if raw_retry is not None else 15.0))
+            new_embargo = now + timedelta(seconds=embargo)
+            # Widen adaptive_mult at most ONCE per active embargo window (Fable P2-4)!
+            if self._embargo_until is None or now >= self._embargo_until:
+                self._adaptive_mult = min(4.0, self._adaptive_mult * 1.5)
+            if self._embargo_until is None or new_embargo > self._embargo_until:
+                self._embargo_until = new_embargo
+            self._last_429_at = now
+            self.log(f"live provider=pitchapi fixture={key} outcome=rate_limited embargo_s={int(round(embargo))}")
+            return None
+
+        if code == "PLAN_UPGRADE_REQUIRED":
+            self._match_skip_until[key] = now + SKIP_MATCH_TTL
+            cutoff = now - PLAN_BREAKER_WINDOW
+            self._plan_403_window = {mid: ts for mid, ts in self._plan_403_window.items() if ts > cutoff}
+            if fixture.is_current_season:
+                stable_id = fixture.match_id if fixture.match_id is not None else key
+                self._plan_403_window[stable_id] = now
+            if not defer_plan_breaker:
+                self._evaluate_plan_breaker(key, now)
+            return None
+
+        if code == "RESOURCE_NOT_FOUND":
+            self._match_skip_until[key] = now + SKIP_MATCH_TTL
+            self.log(f"live provider=pitchapi fixture={key} outcome=not_found")
+            return None
+
+        if code == "LIVE_UNAVAILABLE":
+            # NEVER increments global error breaker; per-match backoff capped at 30s and resets at kickoff!
+            prev = self._match_503_backoff.get(key, 10.0)
+            delay = min(30.0, prev * 1.5 if key in self._match_503_backoff else 15.0)
+            self._match_503_backoff[key] = delay
+            self._match_503_next_poll[key] = now + timedelta(seconds=delay)
+            self.log(f"live provider=pitchapi fixture={key} outcome=live_unavailable backoff_s={int(round(delay))}")
+            return None
+
+        # Generic 5xx / transport / envelope errors: 30s -> 60s -> 120s + global breaker after 5 consecutive errors.
+        prev = self._match_err_backoff.get(key)
+        delay = 30.0 if prev is None else min(120.0, prev * 2.0)
+        self._match_err_backoff[key] = delay
+        self._match_next_poll[key] = now + timedelta(seconds=delay)
+        self._consecutive_global_errors += 1
+        if self._consecutive_global_errors >= 5:
+            self._error_breaker_until = now + ERROR_BREAKER_TTL
+            self._consecutive_global_errors = 0
+            self.log(f"live provider=pitchapi fixture={key} outcome=error_breaker_opened code={code}")
+        else:
+            self.log(f"live provider=pitchapi fixture={key} outcome=poll_error code={code} backoff_s={int(round(delay))}")
+        return None
+
+    def _backoff_fixture_error(self, key, now):
+        prev = self._match_err_backoff.get(key)
+        delay = 30.0 if prev is None else min(120.0, prev * 2.0)
+        self._match_err_backoff[key] = delay
+        self._match_next_poll[key] = now + timedelta(seconds=delay)
+        return delay
+
+    def _process_fetch_result(self, fixture, result, now, *, normalize=True):
+        self._sync_quota_headers(result.quota, now)
+        # Astra P2-01: ALWAYS validate full snapshot schema before clearing plan breaker or error state
+        # (even on stale-round drain where normalize=False, a malformed 200 MUST NOT clear an open breaker!).
+        snap = normalize_live_snapshot(
+            result.data,
+            fixture,
+            team_resolver=self._resolve_team,
+            log=self.log,
+            seen_unknown_periods=self._seen_unknown_periods,
+        )
+        self._consecutive_global_errors = 0
+        self._match_503_backoff.pop(fixture.key, None)
+        self._match_503_next_poll.pop(fixture.key, None)
+        self._match_err_backoff.pop(fixture.key, None)
+        self._match_next_poll.pop(fixture.key, None)
+        stable_id = fixture.match_id if fixture.match_id is not None else fixture.key
+        self._plan_403_window.pop(stable_id, None)
+        # Astra P1-08 / P2-01: valid normalized current-season 200 clears any wave-ordered plan breaker
+        # while preserving independent quota and auth pauses!
+        if fixture.is_current_season:
+            self._last_current_season_ok_at = now
+            self._plan_breaker_until = None
+        return snap if normalize else None
+
+    def _drain_completed(self, *, active_round_id=None, results=None, wait_timeout=0.0, deferred_plan_403=None):
+        """Drain completed futures from persistent `_inflight` (including timed-out prior-round futures).
+
+        ALWAYS processes quota headers, DAILY_QUOTA_EXCEEDED, RATE_LIMIT_EXCEEDED, AuthFailedError,
+        and wave-deferred PLAN_UPGRADE_REQUIRED evaluations even when the match snapshot has expired (Astra P1-05, P1-08).
+        """
+        if not self._inflight:
+            return 0
+        done, _ = wait_futures(list(self._inflight.keys()), timeout=wait_timeout, return_when=FIRST_COMPLETED)
+        if not done:
+            return 0
+        # Also include any other futures that are already done at this instant so a wave's 403+200 reconcile together!
+        for fut in list(self._inflight.keys()):
+            if fut.done():
+                done.add(fut)
+        local_plan_403 = [] if deferred_plan_403 is None else deferred_plan_403
+        auth_err = None
+        processed = 0
+        for fut in done:
+            entry = self._inflight.pop(fut, None)
+            if entry is None:
+                continue
+            processed += 1
+            state, fixture, rid = entry
+            done_now = self.clock()
+            is_current_round = active_round_id is not None and rid == active_round_id
+            try:
+                res = fut.result()
+            except PitchError as err:
+                try:
+                    self._handle_fetch_error(fixture, err, done_now, defer_plan_breaker=True)
+                    if err.code == "PLAN_UPGRADE_REQUIRED":
+                        local_plan_403.append((fixture.key, done_now))
+                except AuthFailedError as aerr:
+                    auth_err = auth_err or aerr
+                if is_current_round and results is not None:
+                    results.append((state, None, None))
+            except Exception as err:
+                if is_current_round and results is not None:
+                    results.append((state, None, err))
+            else:
+                try:
+                    snap = self._process_fetch_result(fixture, res, done_now, normalize=is_current_round)
+                    if is_current_round and results is not None:
+                        results.append((state, snap, None))
+                except psycopg.errors.QueryCanceled as err:
+                    # Astra P1-15: isolate per-fixture statement timeout so healthy siblings STILL commit!
+                    self._unwind_conn()
+                    delay = self._backoff_fixture_error(fixture.key, done_now)
+                    self.log(f"live provider=pitchapi fixture={fixture.key} outcome=db_query_timeout scope=normalize backoff_s={int(round(delay))}")
+                    if is_current_round and results is not None:
+                        results.append((state, None, err))
+                except (LiveError, ValueError, TypeError) as err:
+                    if is_current_round and results is not None:
+                        results.append((state, None, err))
+        # When draining standalone (no wave-level collector), evaluate deferred 403s right after all done 200s!
+        if deferred_plan_403 is None:
+            for key_403, ts_403 in local_plan_403:
+                self._evaluate_plan_breaker(key_403, ts_403)
+        if auth_err is not None:
+            raise auth_err
+        return processed
+
+    def drain_inflight(self):
+        """Non-blocking drain of any completed prior-round futures (processes control outcomes safely)."""
+        self._flush_pending_embargo(max_attempts=1, retry_sleep=0.0)
+        return self._drain_completed(active_round_id=None, results=None, wait_timeout=0.0)
+
+    def poll(self, fixture, *, on_dispatch=None):
+        now = self.clock()
+        self.drain_inflight()
+        if not self._can_admit_call(now, check_durable=True):
+            return None
+        if on_dispatch is not None:
+            if on_dispatch(now) is False:
+                return None
+        skip_reads = self.store is not None and hasattr(self.store, "can_consume_daily_quota")
+        if not self._admit_call(fixture.key, now, skip_reads=skip_reads, priority=True):
+            return None
+        client = self._get_client()
+        try:
+            result = client.fetch(f"/matches/{fixture.key}/live")
+        except PitchError as error:
+            return self._handle_fetch_error(fixture, error, now)
+        return self._process_fetch_result(fixture, result, now)
+
+    def poll_batch(self, items, now=None, *, on_wave=None, on_dispatch=None, reserved_rpm=0):
+        """Poll due fixtures using the bounded 4-worker HTTP pool with cross-round `_inflight` tracking.
+
+        - Submits ONLY into genuinely free worker slots (`max_workers - len(_inflight)`), checking read-only
+          durable quota/RPM admission & dedicated non-priority (Tier >= 2) RPM cap (R5 P1-1 / R4 P2-6) BEFORE
+          `on_dispatch`, and checking fenced `on_dispatch(state, wave_now)` BEFORE debiting RPM/durable quota.
+        - Evaluates deferred current-season `PLAN_UPGRADE_REQUIRED` refusals at each wave boundary once 3+ distinct
+          refusals accumulate (Astra P2-01), stopping all-refusal waves after 1 bounded wave while keeping mixed waves closed.
+        - Keeps timed-out futures in `_inflight` so control responses (DAILY_QUOTA_EXCEEDED, 429, 401,
+          X-Quota-*) are NEVER lost across round deadlines.
+        """
+        self._round_seq += 1
+        round_id = self._round_seq
+        results = []
+        round_plan_403 = []
+        non_priority_cap = max(0, self.max_rpm - max(0, int(reserved_rpm)))
+        skip_reads = self.store is not None and hasattr(self.store, "can_consume_daily_quota")
+        self._flush_pending_embargo(max_attempts=1, retry_sleep=0.0)
+        # Always drain any completed prior-round futures FIRST, even if items is empty!
+        self._drain_completed(active_round_id=round_id, results=results, wait_timeout=0.0, deferred_plan_403=round_plan_403)
+
+        pending = deque(items)
+        if not pending:
+            for key_403, ts_403 in round_plan_403:
+                self._evaluate_plan_breaker(key_403, ts_403)
+            return results
+        client = self._get_client()
+        started = time.monotonic()
+
+        def _fetch_one(key, req_timeout):
+            return client.fetch(f"/matches/{key}/live", timeout=req_timeout)
+
+        def _has_current_round_inflight():
+            return any(rid == round_id for _, _, rid in self._inflight.values())
+
+        try:
+            while pending or _has_current_round_inflight():
+                if self._closing or (self._stop and self._stop()):
+                    break
+                rem_budget = ROUND_FETCH_BUDGET_SECONDS - (time.monotonic() - started)
+                if rem_budget <= 0:
+                    if self._inflight:
+                        self.log(f"live provider=pitchapi outcome=round_fetch_budget_exceeded elapsed_s={int(time.monotonic() - started)}")
+                    break
+
+                # Drain anything that finished since last check.
+                self._drain_completed(active_round_id=round_id, results=results, wait_timeout=0.0, deferred_plan_403=round_plan_403)
+
+                # Astra P2-01: at every wave boundary (all in-flight futures resolved), evaluate deferred 403s
+                # BEFORE admitting the next wave! And if 3+ distinct current-season refusals accumulated mid-wave,
+                # wait for the remaining active wave futures to finish before admitting any next wave!
+                if not self._inflight and round_plan_403:
+                    for key_403, ts_403 in round_plan_403:
+                        self._evaluate_plan_breaker(key_403, ts_403)
+                    round_plan_403.clear()
+
+                wave_now = self.clock()
+                hold_for_plan_wave = (
+                    bool(round_plan_403)
+                    and len(self._plan_403_window) >= 3
+                    and not self._plan_healthy_recently(wave_now)
+                    and bool(self._inflight)
+                )
+
+                # Submit new work ONLY into genuinely free worker slots when not holding a plan-breaker wave!
+                if pending and not hold_for_plan_wave:
+                    if on_wave is not None and on_wave() is False:
+                        break
+                    wave_now = self.clock()
+                    if self._can_admit_call(wave_now, check_durable=False):
+                        inflight_keys = {fx.key for _, fx, _ in self._inflight.values()}
+                        free_slots = self._max_workers - len(self._inflight)
+                        req_timeout = min(8.0, max(1.0, rem_budget))
+                        while pending and free_slots > 0:
+                            if self._closing or (self._stop and self._stop()):
+                                break
+                            state, fixture = pending[0]
+                            if fixture.key in inflight_keys:
+                                pending.popleft()
+                                continue
+                            # R5 P1-1: enforce dedicated non-priority (Tier >= 2) rolling 60s budget against
+                            # `max_rpm - reserved_rpm` so Tier <= 1 keeps its full reserve against T-5m bursts
+                            # AND Tier >= 2 uses all remaining spare capacity with zero starvation!
+                            is_priority = self._is_priority_state(state, fixture.key)
+                            self._prune_dispatch_window(wave_now)
+                            if not is_priority and reserved_rpm > 0 and len(self._non_priority_dispatch_times) >= non_priority_cap:
+                                pending.popleft()
+                                continue
+                            if not self._can_admit_call(wave_now, check_durable=True):
+                                pending.clear()
+                                break
+                            pending.popleft()
+                            # Astra P1-04 / Claude P2-3 / R4 P2-6: durable quota already pre-checked; verify match dispatch fence BEFORE debiting RPM / durable quota!
+                            if on_dispatch is not None:
+                                if on_dispatch(state, wave_now) is False:
+                                    if (self._stop and self._stop()) or (on_wave is not None and on_wave() is False):
+                                        pending.clear()
+                                        break
+                                    continue
+                            if not self._admit_call(fixture.key, wave_now, skip_reads=skip_reads, priority=is_priority):
+                                # Durable quota / account embargo tripped: stop admitting new calls this round.
+                                pending.clear()
+                                break
+                            fut = self._pool.submit(_fetch_one, fixture.key, req_timeout)
+                            self._inflight[fut] = (state, fixture, round_id)
+                            inflight_keys.add(fixture.key)
+                            free_slots -= 1
+                    else:
+                        pending.clear()
+
+                if not self._inflight:
+                    break
+                if not pending and not _has_current_round_inflight():
+                    break
+
+                wait_left = ROUND_FETCH_BUDGET_SECONDS - (time.monotonic() - started)
+                if wait_left <= 0:
+                    self.log(f"live provider=pitchapi outcome=round_fetch_budget_exceeded elapsed_s={int(time.monotonic() - started)}")
+                    break
+                drained = self._drain_completed(active_round_id=round_id, results=results, wait_timeout=wait_left, deferred_plan_403=round_plan_403)
+                if drained == 0:
+                    self.log(f"live provider=pitchapi outcome=round_fetch_budget_exceeded elapsed_s={int(time.monotonic() - started)}")
+                    break
+        finally:
+            # Astra P1-08: evaluate any remaining deferred 403s at end of round!
+            for key_403, ts_403 in round_plan_403:
+                self._evaluate_plan_breaker(key_403, ts_403)
+        return results

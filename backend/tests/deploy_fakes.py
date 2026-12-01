@@ -919,6 +919,32 @@ def aws(argv):
                 else:
                     stopped = task.get("lastStatus", "STOPPED") == "STOPPED"
                     print(f"{task.get('lastStatus', 'STOPPED')}\t{task['exit'] if stopped and task['exit'] is not None else 'None'}")
+            elif query == "tasks[].lastStatus":
+                statuses = [
+                    tasks[a].get("lastStatus", "STOPPED")
+                    for a in opts.get("tasks", [])
+                    if a in tasks and not tasks[a].get("missing") and tasks[a].get("missing_rounds", 0) <= 0
+                ]
+                print("\t".join(statuses) if statuses else "None")
+            elif value(opts, "output") == "json" and not query:
+                found_tasks = []
+                failures = []
+                for a in opts.get("tasks", []):
+                    t = tasks.get(a)
+                    if t is not None and t.get("missing_rounds", 0) > 0:
+                        t["missing_rounds"] -= 1
+                        save(state)
+                        failures.append({"arn": a, "reason": "MISSING"})
+                    elif t is None or t.get("missing"):
+                        failures.append({"arn": a, "reason": "MISSING"})
+                    else:
+                        found_tasks.append({
+                            "taskArn": a,
+                            "lastStatus": t.get("lastStatus", "STOPPED"),
+                            "desiredStatus": t.get("desiredStatus", "STOPPED" if t.get("lastStatus", "STOPPED") == "STOPPED" else "RUNNING"),
+                            "containers": [{"exitCode": t["exit"]}] if t.get("exit") is not None else [],
+                        })
+                print(json.dumps({"tasks": found_tasks, "failures": failures}))
             else:
                 fail("FakeError", "DescribeTasks", "unknown query " + query, 99)
             return
@@ -935,7 +961,7 @@ def aws(argv):
             found = [a for a, t in tasks.items() if not t.get("missing") and t.get("missing_rounds", 0) <= 0
                      and (not value(opts, "started-by") or t.get("startedBy") == value(opts, "started-by"))
                      and (not value(opts, "family") or t["family"] == value(opts, "family"))
-                     and (t.get("lastStatus", "STOPPED") == "STOPPED") == (wanted == "STOPPED")]
+                     and t.get("desiredStatus", "STOPPED" if t.get("lastStatus", "STOPPED") == "STOPPED" else "RUNNING") == wanted]
             print("\t".join(found) if found else "None")
             return
         if op == "describe-services" and value(opts, "output") == "json" and not query:

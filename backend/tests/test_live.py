@@ -79,6 +79,9 @@ class PureTest(unittest.TestCase):
         class Response:
             status = 200
 
+            def read(self):
+                return b'{"failed":[]}'
+
             def __enter__(self):
                 return self
 
@@ -190,8 +193,11 @@ class IngestorTest(unittest.TestCase):
         self.assertEqual(message["events"][0]["player_id"], "p_aaaaa1")  # the core player, through core.provider_ids
         self.assertEqual(message["events"][0]["team_id"], "t_lyon01")
         self.assertEqual(sorted(s["team_id"] for s in message["stats"]), ["t_lyon01", "t_psg001"])
-        at(75)  # revision 2: a goal and a card
-        self.assertEqual([e["provider_event_id"] for e in publisher.sent[-1][1][0]["events"]], ["e2", "e3"])
+        at(75)  # revision 2: a goal and a card (public broadcast allowlist: never leaks provider_event_id)
+        rev2_events = publisher.sent[-1][1][0]["events"]
+        self.assertEqual([(e["seq"], e["event_type"], e["minute"]) for e in rev2_events], [(2, "goal", 70), (3, "yellow_card", 40)])
+        self.assertTrue(all("provider_event_id" not in e for e in rev2_events))
+        self.assertEqual([e["provider_event_id"] for e in store.events("m_live01") if e["seq"] in (2, 3)], ["e2", "e3"])
         at(80)  # revision 3: VAR cancels e2 — the same event (seq 2), not a new one
         message = publisher.sent[-1][1][0]
         self.assertEqual((message["revision"], [(e["seq"], e["is_cancelled"]) for e in message["events"]]), (3, [(2, True)]))

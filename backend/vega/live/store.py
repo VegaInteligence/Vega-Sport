@@ -1,25 +1,76 @@
-"""The live store (doc "Store live": DynamoDB, on demand), never core.
+"""The live store (doc "Live", "Tables temporaires": typed attributes, the
+core ids once linked, a revision on everything).
 
 Three tables (doc "Tables temporaires"), typed attributes, a revision and expires_at
 (epoch seconds, DynamoDB's TTL attribute; reads filter on it, the deletion takes days):
 - state  (match): match_id (core id), status, minute, minute_added, period, home_score,
-  away_score, revision, updated_at, the core teams, the families core already has, and
-  the match's lease (lease_owner, lease_until);
-- events (match, seq): provider_event_id, revision, event_type, minute, minute_added,
-  team_id, player_id, related_player_id, player_name, is_cancelled, received_at;
+  away_score, revision, generation, updated_at, the core teams, the families core already
+  has, freshness timestamps (last_contact_at, last_fetched_at, last_fresh_at,
+  last_polled_at, unconfirmed_fresh_since), unresolved_score_drop, and the match's lease
+  (lease_owner, lease_until);
+- events (match, seq): provider_event_id, revision, generation, event_type, minute,
+  minute_added, team_id, player_id, related_player_id, player_name, is_cancelled,
+  removed, received_at;
 - team stats (match, team_id): possession_pct, total_shots, shots_on_target, corners,
-  fouls, revision.
+  fouls, revision, generation.
 `match` is the public core id the site and the routes know (m_…).
 
-A revision is written atomically: its events and statistics first, the state (which
-carries the revision) last, in one transaction. The full-state read (live.mjs) keeps a
-snapshot whose items are all at or below the state's revision, so it never mixes two.
+Every fenced write commits in a single TransactWriteItems transaction guarded by a
+ConditionCheck on `lease#ingestor` and `revision = :prev` on StateTable.
 """
 
 from decimal import Decimal
+import hashlib
+import json
+import time
 
 STATE, EVENTS, STATS = "state", "events", "stats"
 INGESTOR = "lease#ingestor"  # the single ingestor's own lease, in the state table
+QUOTA_PREFIX = "quota#utc#"  # durable UTC-day provider quota counters, in the state table
+QUOTA_ACCOUNT_KEY = "quota#account"  # account-wide monotonic embargo across UTC midnight & restarts
+BACKUP_PREFIX = "backup#"  # immutable committed-generation child backup partition during staged writes (Astra P1-01)
+MAX_TX_ITEMS = 100
+STAGE_CHUNK_SIZE = 90
+MAX_ITEM_BYTES = 380 * 1024
+MAX_TX_BYTES = int(3.5 * 1024 * 1024)
+WATERMARK_FIELDS = frozenset((
+    "last_polled_at",
+    "last_contact_at",
+    "last_live_contact_at",
+    "last_fetched_at",
+    "last_fresh_at",
+    "unconfirmed_fresh_since",
+    "unresolved_score_drop",
+    "core_status",
+))
+
+
+class LeaseLostError(RuntimeError):
+    """Raised strictly when a fenced write fails the global lease#ingestor ownership check."""
+
+
+class MatchFenceError(RuntimeError):
+    """Raised when a per-match lease owner, revision, or staging fence fails (non-fatal to the ingestor process)."""
+
+
+def _is_meta_key(key):
+    return (
+        key == INGESTOR
+        or key == QUOTA_ACCOUNT_KEY
+        or (isinstance(key, str) and (key.startswith(QUOTA_PREFIX) or key.startswith(BACKUP_PREFIX)))
+    )
+
+
+def _is_conflict_only_cancel(error):
+    """True when DynamoDB rejected a transaction strictly due to TransactionConflict (safe to retry boundedly)."""
+    code = error.response.get("Error", {}).get("Code")
+    if code == "TransactionConflictException":
+        return True
+    if code == "TransactionCanceledException":
+        reasons = error.response.get("CancellationReasons") or []
+        non_none = [r.get("Code") for r in reasons if r.get("Code") not in (None, "None")]
+        return bool(non_none) and all(c == "TransactionConflict" for c in non_none)
+    return False
 
 
 def _plain(value):
@@ -38,6 +89,141 @@ def _free(item, owner, now):
     return not item or item.get("lease_owner") in (None, owner) or item.get("lease_until", 0) < now
 
 
+def _item_bytes(item):
+    return len(json.dumps(item, default=str).encode("utf-8"))
+
+
+def _validate_round_items(state, events, stats):
+    seen_events = set()
+    for item in events:
+        key = (item["match"], item["seq"])
+        if key in seen_events:
+            raise ValueError(f"duplicate event key {key}")
+        seen_events.add(key)
+    seen_stats = set()
+    for item in stats:
+        key = (item["match"], item["team_id"])
+        if key in seen_stats:
+            raise ValueError(f"duplicate stat key {key}")
+        seen_stats.add(key)
+    total = 0
+    for item in (*events, *stats, state):
+        size = _item_bytes(item)
+        if size > MAX_ITEM_BYTES:
+            raise ValueError(f"item exceeds {MAX_ITEM_BYTES} bytes ({size})")
+        total += size
+    return total
+
+
+def _chunks(state, events, stats, *, has_fence):
+    """Split (events, stats) into transactions honoring BOTH <= MAX_TX_ITEMS and <= MAX_TX_BYTES."""
+    overhead_items = 2 if has_fence else 1
+    state_bytes = _item_bytes(state) + (512 if has_fence else 0)
+    ev_list = list(events)
+    st_list = list(stats)
+    ev_sizes = [_item_bytes(e) for e in ev_list]
+    st_sizes = [_item_bytes(s) for s in st_list]
+    total_items = len(ev_list) + len(st_list) + overhead_items
+    total_bytes = state_bytes + sum(ev_sizes) + sum(st_sizes)
+    if total_items <= MAX_TX_ITEMS and total_bytes <= MAX_TX_BYTES:
+        return [(ev_list, st_list, False)]
+
+    # Multi-chunk staged write: pack children respecting BOTH item count (<= STAGE_CHUNK_SIZE)
+    # and serialized byte budget (<= MAX_TX_BYTES), clearing staging=False ONLY on the final chunk.
+    max_children = min(STAGE_CHUNK_SIZE, MAX_TX_ITEMS - overhead_items)
+    combined = [("e", item, sz) for item, sz in zip(ev_list, ev_sizes)] + [
+        ("s", item, sz) for item, sz in zip(st_list, st_sizes)
+    ]
+    out = []
+    idx = 0
+    while idx < len(combined):
+        chunk_ev, chunk_st = [], []
+        chunk_bytes = state_bytes
+        while idx < len(combined) and (len(chunk_ev) + len(chunk_st)) < max_children:
+            kind, item, sz = combined[idx]
+            if (len(chunk_ev) + len(chunk_st)) > 0 and (chunk_bytes + sz) > MAX_TX_BYTES:
+                break
+            if (chunk_bytes + sz) > MAX_TX_BYTES:
+                raise ValueError(f"single transaction exceeds {MAX_TX_BYTES} bytes ({chunk_bytes + sz})")
+            if kind == "e":
+                chunk_ev.append(item)
+            else:
+                chunk_st.append(item)
+            chunk_bytes += sz
+            idx += 1
+        is_staging = idx < len(combined)
+        out.append((chunk_ev, chunk_st, is_staging))
+    if not out:
+        return [([], [], False)]
+    return out
+
+
+def needs_staging(state, events, stats, *, has_fence):
+    """Return True when writing (state, events, stats) requires multi-chunk staged transactions."""
+    return len(_chunks(state, events, stats, has_fence=has_fence)) > 1
+
+
+def _staging_manifest(events, stats):
+    """Deterministic manifest identifying every staged child key, generation, and revision."""
+    h = hashlib.sha256()
+    entries = sorted(
+        [("e", str(e["seq"]), int(e.get("generation", 0)), int(e.get("revision", 0))) for e in events]
+        + [("s", str(s["team_id"]), int(s.get("generation", 0)), int(s.get("revision", 0))) for s in stats]
+    )
+    for kind, key, gen, rev in entries:
+        h.update(f"{kind}:{key}:{gen}:{rev}\n".encode("utf-8"))
+    return h.hexdigest()[:32]
+
+
+def _staging_parent(state, prev_state, prev_revision, staging_gen, total_chunks, manifest, completed_chunks, staging_backup_key=None):
+    """Build intermediate staging StateTable item preserving OLD generation/revision/status/freshness/terminal flags."""
+    if prev_state is not None:
+        doc = dict(prev_state)
+    else:
+        safe_keys = (
+            "match", "match_id", "provider", "provider_match", "home_name", "away_name",
+            "home_key", "away_key", "home_team", "away_team", "home_canon_id", "away_canon_id",
+            "core_source", "is_neutral", "kickoff_at", "core_families", "expires_at",
+            "children_expires_at", "lease_owner", "lease_until", "generation", "next_seq",
+            "staging_backup_key",
+        )
+        doc = {k: state[k] for k in safe_keys if k in state}
+        doc.setdefault("status", "scheduled")
+    if prev_revision is not None:
+        doc["revision"] = prev_revision
+    elif "revision" not in doc:
+        doc["revision"] = 0
+    doc["staging"] = True
+    doc["staging_generation"] = int(staging_gen)
+    doc["staging_manifest"] = manifest
+    doc["staging_chunks"] = int(total_chunks)
+    doc["staging_completed_chunks"] = int(completed_chunks)
+    if staging_backup_key:
+        doc["staging_backup_key"] = staging_backup_key
+    return doc
+
+
+def _classify_tx_cancel(error, *, lease_index=0, cond_index=None, match_fence_index=None, state_fence=False):
+    """Inspect DynamoDB TransactionCanceledException CancellationReasons accurately.
+
+    - ConditionalCheckFailed on INGESTOR lease (`lease_index`) -> raises LeaseLostError (global exit 0).
+    - ConditionalCheckFailed on match state fence (`match_fence_index` or `state_fence`) -> raises MatchFenceError.
+    - ConditionalCheckFailed on expected conditional item (`cond_index`) -> returns 'condition_failed'.
+    - Throttling / TransactionConflict / other transient reasons -> RE-RAISES original ClientError!
+    """
+    reasons = error.response.get("CancellationReasons") or []
+    codes = [r.get("Code") for r in reasons]
+    if lease_index is not None and lease_index < len(codes) and codes[lease_index] == "ConditionalCheckFailed":
+        raise LeaseLostError("ingestor lease lost") from None
+    if match_fence_index is not None and match_fence_index < len(codes) and codes[match_fence_index] == "ConditionalCheckFailed":
+        raise MatchFenceError("match fence failed") from None
+    if cond_index is not None and cond_index < len(codes) and codes[cond_index] == "ConditionalCheckFailed":
+        return "condition_failed"
+    if state_fence and any(c == "ConditionalCheckFailed" for c in codes):
+        raise MatchFenceError("fenced state condition failed") from None
+    raise error
+
+
 class MemoryStore:
     """The same interface in memory (tests, dry runs)."""
 
@@ -49,10 +235,51 @@ class MemoryStore:
         return dict(item) if item else None
 
     def states(self):
-        return [dict(v) for k, v in self.tables[STATE].items() if k != INGESTOR]
+        return [dict(v) for k, v in self.tables[STATE].items() if not _is_meta_key(k)]
 
-    def put_state(self, item):
+    def _check_ingestor_lease(self, owner, now):
+        ing = self.tables[STATE].get(INGESTOR)
+        if not ing or ing.get("lease_owner") != owner or ing.get("lease_until", 0) < now:
+            raise LeaseLostError("ingestor lease lost")
+
+    def put_state(self, item, *, owner=None, now=None):
+        if owner is not None:
+            now_val = 0 if now is None else now
+            self._check_ingestor_lease(owner, now_val)
+            existing = self.tables[STATE].get(item["match"])
+            if existing is not None and existing.get("expires_at", 0) > now_val:
+                return False
         self.tables[STATE][item["match"]] = dict(item)
+        return True
+
+    def delete_scheduled_state(self, match, *, owner=None, revision=None, now=None):
+        if owner is not None:
+            self._check_ingestor_lease(owner, 0 if now is None else now)
+        existing = self.tables[STATE].get(match)
+        if existing is None or existing.get("status") != "scheduled":
+            return False
+        if revision is not None and existing.get("revision", 0) != revision:
+            return False
+        del self.tables[STATE][match]
+        return True
+
+    def touch_watermarks(self, match, fields, *, owner=None, now=None):
+        clean = {k: v for k, v in fields.items() if k in WATERMARK_FIELDS}
+        if not clean:
+            return True
+        if owner is not None:
+            self._check_ingestor_lease(owner, 0 if now is None else now)
+        existing = self.tables[STATE].get(match)
+        if existing is None:
+            return False
+        if owner is not None and existing.get("lease_owner") is not None and existing.get("lease_owner") != owner:
+            return False
+        for k, v in clean.items():
+            if v is None:
+                existing.pop(k, None)
+            else:
+                existing[k] = v
+        return True
 
     def events(self, match):
         return sorted((dict(v) for (m, _), v in self.tables[EVENTS].items() if m == match), key=lambda e: e["seq"])
@@ -60,16 +287,170 @@ class MemoryStore:
     def stats(self, match):
         return sorted((dict(v) for (m, _), v in self.tables[STATS].items() if m == match), key=lambda s: s["team_id"])
 
-    def write_round(self, state, events, stats):
-        for item in events:
-            self.tables[EVENTS][(item["match"], item["seq"])] = dict(item)
-        for item in stats:
-            self.tables[STATS][(item["match"], item["team_id"])] = dict(item)
-        self.put_state(state)
+    def backup_committed_children(
+        self,
+        match,
+        committed_gen,
+        committed_events,
+        committed_stats,
+        *,
+        expires_at,
+        owner=None,
+        now=None,
+        state_revision=None,
+        before_chunk=None,
+        staging_gen=None,
+    ):
+        """Persist an immutable copy of committed-generation children under backup#<match>#<gen>[#<staging_gen>[#<state_revision>]] (Astra P1-01, Claude R4 P2-9, R5 P2-4)."""
+        if not committed_events and not committed_stats:
+            return None
+        if staging_gen is not None and state_revision is not None:
+            backup_key = f"{BACKUP_PREFIX}{match}#{int(committed_gen)}#{int(staging_gen)}#{int(state_revision)}"
+        elif staging_gen is not None:
+            backup_key = f"{BACKUP_PREFIX}{match}#{int(committed_gen)}#{int(staging_gen)}"
+        else:
+            backup_key = f"{BACKUP_PREFIX}{match}#{int(committed_gen)}"
+        exp_int = int(expires_at)
+        ev_copies = [{**e, "match": backup_key, "expires_at": exp_int} for e in committed_events]
+        st_copies = [{**s, "match": backup_key, "expires_at": exp_int} for s in committed_stats]
+        combined = [("e", item, max(512, _item_bytes(item))) for item in ev_copies] + [
+            ("s", item, max(512, _item_bytes(item))) for item in st_copies
+        ]
+        batch_cap = MAX_TX_ITEMS - (2 if owner is not None else 0)
+        batches = []
+        cur_batch, cur_bytes = [], 4096
+        for kind, item, sz in combined:
+            if cur_batch and (len(cur_batch) >= batch_cap or cur_bytes + sz > MAX_TX_BYTES):
+                batches.append(cur_batch)
+                cur_batch, cur_bytes = [], 4096
+            cur_batch.append((kind, item))
+            cur_bytes += sz
+        if cur_batch:
+            batches.append(cur_batch)
 
-    def lease(self, match, owner, until, now):
+        for batch in batches:
+            chunk_now = 0 if now is None else now
+            if before_chunk is not None:
+                fresh_ts = before_chunk()
+                if fresh_ts is not None:
+                    chunk_now = fresh_ts
+            if owner is not None:
+                self._check_ingestor_lease(owner, chunk_now)
+                cur = self.tables[STATE].get(match)
+                if cur is None:
+                    raise MatchFenceError("match state missing during backup")
+                if state_revision is not None and cur.get("revision", 0) != state_revision:
+                    raise MatchFenceError("match revision mismatch during backup")
+                if cur.get("lease_owner") is not None and cur.get("lease_owner") != owner:
+                    raise MatchFenceError("match lease owner mismatch during backup")
+            for kind, item in batch:
+                if kind == "e":
+                    self.tables[EVENTS][(item["match"], item["seq"])] = dict(item)
+                else:
+                    self.tables[STATS][(item["match"], item["team_id"])] = dict(item)
+        return backup_key
+
+    def write_round(
+        self,
+        state,
+        events,
+        stats,
+        *,
+        owner=None,
+        prev_revision=None,
+        now=None,
+        prev_state=None,
+        allow_clear_staging=False,
+        staging_backup_key=None,
+        before_chunk=None,
+    ):
+        _validate_round_items(state, events, stats)
+        existing = self.tables[STATE].get(state["match"])
+        base_prev = dict(prev_state) if prev_state is not None else (dict(existing) if existing is not None else None)
+        was_staging = bool((base_prev or {}).get("staging"))
+        prev_staging_gen = (base_prev or {}).get("staging_generation")
+        if was_staging and allow_clear_staging and isinstance(prev_staging_gen, int):
+            if int(state.get("generation", 0)) <= prev_staging_gen:
+                raise ValueError("STAGING_RECOVERY_REQUIRES_NEW_GENERATION")
+
+        chunks = _chunks(state, events, stats, has_fence=owner is not None)
+        staged_mode = len(chunks) > 1
+        committed_gen = int((base_prev or {}).get("generation", state.get("generation", 0)) or 0)
+        prev_stg_int = int(prev_staging_gen) if isinstance(prev_staging_gen, int) else 0
+        eff_backup_key = staging_backup_key or (base_prev or {}).get("staging_backup_key")
+        if staged_mode:
+            req_gen = int(state.get("generation", 0) or 0)
+            staging_gen = req_gen if req_gen > max(committed_gen, prev_stg_int) else max(committed_gen, prev_stg_int, req_gen) + 1
+            staged_chunks = [
+                (
+                    [{**e, "generation": staging_gen} for e in ev_c],
+                    [{**s, "generation": staging_gen} for s in st_c],
+                    is_stg,
+                )
+                for ev_c, st_c, is_stg in chunks
+            ]
+            manifest = _staging_manifest(
+                [e for ev_c, _, _ in staged_chunks for e in ev_c],
+                [s for _, st_c, _ in staged_chunks for s in st_c],
+            )
+        else:
+            staging_gen = None
+            staged_chunks = chunks
+            manifest = None
+
+        for chunk_idx, (ev_chunk, st_chunk, is_staging) in enumerate(staged_chunks):
+            now_val = 0 if now is None else now
+            if before_chunk is not None:
+                fresh_ts = before_chunk()
+                if fresh_ts is not None:
+                    now_val = fresh_ts
+            cur = self.tables[STATE].get(state["match"])
+            if owner is not None:
+                self._check_ingestor_lease(owner, now_val)
+                if cur is None:
+                    raise MatchFenceError("match state missing")
+                if prev_revision is not None and cur.get("revision", 0) != prev_revision:
+                    raise MatchFenceError("match revision mismatch")
+                if cur.get("lease_owner") is not None and cur.get("lease_owner") != owner:
+                    raise MatchFenceError("match lease owner mismatch")
+                if chunk_idx == 0 and not events and not stats and not allow_clear_staging and not was_staging:
+                    if cur.get("staging") is True:
+                        raise MatchFenceError("match is currently staging")
+                if chunk_idx > 0:
+                    if (
+                        cur.get("staging") is not True
+                        or cur.get("staging_generation") != staging_gen
+                        or cur.get("staging_manifest") != manifest
+                        or cur.get("staging_completed_chunks") != chunk_idx
+                    ):
+                        raise MatchFenceError("staging manifest fence mismatch")
+            for item in ev_chunk:
+                self.tables[EVENTS][(item["match"], item["seq"])] = dict(item)
+            for item in st_chunk:
+                self.tables[STATS][(item["match"], item["team_id"])] = dict(item)
+            if is_staging:
+                st_doc = _staging_parent(
+                    state, base_prev, prev_revision, staging_gen, len(staged_chunks), manifest, chunk_idx + 1,
+                    staging_backup_key=eff_backup_key,
+                )
+            else:
+                st_doc = dict(state)
+                if staging_gen is not None:
+                    st_doc["generation"] = staging_gen
+                if was_staging and not events and not stats and not allow_clear_staging:
+                    # Block state-only writes (e.g. hand_over) from finalizing an interrupted staged write!
+                    st_doc["staging"] = True
+                elif staged_mode or "staging" in st_doc or was_staging:
+                    st_doc["staging"] = False
+                    for k in ("staging_generation", "staging_manifest", "staging_chunks", "staging_completed_chunks", "staging_backup_key"):
+                        st_doc.pop(k, None)
+            self.tables[STATE][state["match"]] = st_doc
+
+    def lease(self, match, owner, until, now, *, retry_conflict=False):
         """Take or renew the lease of a match (or of the ingestor); False if another holds it."""
         item = self.tables[STATE].get(match)
+        if match != INGESTOR and item is None:
+            return False
         if not _free(item, owner, now):
             return False
         if item is None:
@@ -77,11 +458,112 @@ class MemoryStore:
         item.update(lease_owner=owner, lease_until=until)
         return True
 
-    def set_expiry(self, match, expires_at):
-        for table in self.tables.values():
-            for key, item in table.items():
-                if (key if isinstance(key, str) else key[0]) == match:
-                    item["expires_at"] = expires_at
+    def release_lease(self, match, owner):
+        item = self.tables[STATE].get(match)
+        if item is not None and item.get("lease_owner") == owner:
+            item["lease_until"] = 0
+            return True
+        return False
+
+    def set_expiry(self, match, expires_at, *, owner=None, now=None, events=None, stats=None, state_revision=None, before_chunk=None):
+        now_val = 0 if now is None else now
+        if before_chunk is not None:
+            fresh_ts = before_chunk()
+            if fresh_ts is not None:
+                now_val = fresh_ts
+        if owner is not None:
+            self._check_ingestor_lease(owner, now_val)
+        st = self.tables[STATE].get(match)
+        if owner is not None:
+            if st is None:
+                raise MatchFenceError("match state missing during expiry propagation")
+            if state_revision is not None and st.get("revision", 0) != state_revision:
+                raise MatchFenceError("state revision changed during expiry propagation")
+            if st.get("lease_owner") is not None and st.get("lease_owner") != owner:
+                raise MatchFenceError("match lease owner mismatch")
+        # Child-first idempotent propagation, NEVER resurrecting removed=True tombstones!
+        for key, item in self.tables[EVENTS].items():
+            if key[0] == match and not item.get("removed"):
+                item["expires_at"] = expires_at
+        for key, item in self.tables[STATS].items():
+            if key[0] == match and not item.get("removed"):
+                item["expires_at"] = expires_at
+        if st is not None:
+            st["expires_at"] = expires_at
+            st["children_expires_at"] = expires_at
+
+    def get_daily_quota(self, utc_day):
+        return self.get_state(f"{QUOTA_PREFIX}{utc_day}")
+
+    def get_quota_account(self):
+        return self.get_state(QUOTA_ACCOUNT_KEY)
+
+    def record_provider_embargo(self, paused_until, *, remaining=None, limit=None, reset_at=None, now):
+        item = self.tables[STATE].setdefault(QUOTA_ACCOUNT_KEY, {"match": QUOTA_ACCOUNT_KEY})
+        if paused_until is not None:
+            cur = item.get("provider_paused_until") or 0
+            if int(paused_until) > cur:
+                item["provider_paused_until"] = int(paused_until)
+        if remaining is not None:
+            item["provider_remaining"] = int(remaining)
+        if reset_at is not None:
+            cur_rst = item.get("provider_reset_at") or 0
+            if int(reset_at) > cur_rst:
+                item["provider_reset_at"] = int(reset_at)
+        if limit is not None:
+            item["provider_limit"] = int(limit)
+        item["expires_at"] = int(now + 48 * 3600)
+        return dict(item)
+
+    def can_consume_daily_quota(self, utc_day, budget, *, now, reserve=0):
+        """Read-only durable quota check (zero mutation / zero charge — Claude R4 P2-6)."""
+        acct = self.tables[STATE].get(QUOTA_ACCOUNT_KEY)
+        if acct is not None:
+            paused_until = acct.get("provider_paused_until") or 0
+            if paused_until > now:
+                return False, dict(acct)
+        key = f"{QUOTA_PREFIX}{utc_day}"
+        item = self.tables[STATE].get(key)
+        if item is not None:
+            rem = item.get("provider_remaining")
+            reset_at = item.get("provider_reset_at") or 0
+            if rem is not None and rem <= reserve and reset_at > now:
+                return False, dict(item)
+            if budget > 0 and item.get("live_calls", 0) >= budget:
+                return False, dict(item)
+        return True, dict(item) if item else {"match": key, "live_calls": 0}
+
+    def consume_daily_quota(self, utc_day, budget, *, now, reserve=0, skip_reads=False):
+        if not skip_reads:
+            allowed, item = self.can_consume_daily_quota(utc_day, budget, now=now, reserve=reserve)
+            if not allowed:
+                return False, item
+        key = f"{QUOTA_PREFIX}{utc_day}"
+        item = self.tables[STATE].get(key)
+        if budget <= 0:
+            return True, dict(item) if item else {"match": key, "live_calls": 0}
+        if item is None:
+            item = self.tables[STATE][key] = {"match": key, "live_calls": 0, "expires_at": int(now + 48 * 3600)}
+        if item.get("live_calls", 0) >= budget:
+            return False, dict(item)
+        item["live_calls"] = item.get("live_calls", 0) + 1
+        item["expires_at"] = int(now + 48 * 3600)
+        return True, dict(item)
+
+    def record_provider_quota(self, utc_day, *, remaining, reset_at, limit=None, now, paused_until=None):
+        # Astra P1-07: durably establish monotonic account-wide embargo FIRST before UTC-day telemetry!
+        if paused_until is not None:
+            self.record_provider_embargo(paused_until, remaining=remaining, limit=limit, reset_at=reset_at, now=now)
+        key = f"{QUOTA_PREFIX}{utc_day}"
+        item = self.tables[STATE].setdefault(key, {"match": key, "live_calls": 0})
+        if remaining is not None:
+            item["provider_remaining"] = int(remaining)
+        if reset_at is not None:
+            item["provider_reset_at"] = int(reset_at)
+        if limit is not None:
+            item["provider_limit"] = int(limit)
+        item["expires_at"] = int(now + 48 * 3600)
+        return dict(item)
 
 
 class DynamoStore:
@@ -89,10 +571,14 @@ class DynamoStore:
 
     def __init__(self, names, client=None):
         import boto3
+        from botocore.config import Config
         from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 
         self.names = names  # {"state": table, "events": table, "stats": table}
-        self.client = client or boto3.client("dynamodb")
+        self.client = client or boto3.client(
+            "dynamodb",
+            config=Config(connect_timeout=3, read_timeout=5, retries={"max_attempts": 2}),
+        )
         self._to, self._from = TypeSerializer(), TypeDeserializer()
 
     def _item(self, item):
@@ -100,6 +586,29 @@ class DynamoStore:
 
     def _plain(self, item):
         return _plain({k: self._from.deserialize(v) for k, v in item.items()})
+
+    def _transact_write_with_retry(self, tx, *, max_attempts=3):
+        """Execute DynamoDB TransactWriteItems with bounded retry on conflict-only TransactionConflict errors (Claude P2-2)."""
+        from botocore.exceptions import ClientError
+
+        for attempt in range(max_attempts):
+            try:
+                return self.client.transact_write_items(TransactItems=tx)
+            except ClientError as error:
+                if _is_conflict_only_cancel(error) and attempt + 1 < max_attempts:
+                    time.sleep(0.02 * (2 ** attempt))
+                    continue
+                raise
+
+    def _ingestor_check(self, owner, now):
+        return {
+            "ConditionCheck": {
+                "TableName": self.names[STATE],
+                "Key": {"match": {"S": INGESTOR}},
+                "ConditionExpression": "lease_owner = :o AND lease_until >= :n",
+                "ExpressionAttributeValues": {":o": {"S": owner}, ":n": {"N": str(int(now))}},
+            }
+        }
 
     def _query(self, table, match):
         items, start = [], None
@@ -128,10 +637,129 @@ class DynamoStore:
             items += [self._plain(i) for i in page.get("Items", [])]
             start = page.get("LastEvaluatedKey")
             if not start:
-                return [i for i in items if i["match"] != INGESTOR]
+                return [i for i in items if not _is_meta_key(i.get("match"))]
 
-    def put_state(self, item):
-        self.client.put_item(TableName=self.names[STATE], Item=self._item(item))
+    def put_state(self, item, *, owner=None, now=None):
+        if owner is None:
+            self.client.put_item(TableName=self.names[STATE], Item=self._item(item))
+            return True
+        from botocore.exceptions import ClientError
+
+        now_int = int(0 if now is None else now)
+        tx = [
+            self._ingestor_check(owner, now_int),
+            {
+                "Put": {
+                    "TableName": self.names[STATE],
+                    "Item": self._item(item),
+                    "ConditionExpression": "attribute_not_exists(#m) OR expires_at <= :n",
+                    "ExpressionAttributeNames": {"#m": "match"},
+                    "ExpressionAttributeValues": {":n": {"N": str(now_int)}},
+                }
+            },
+        ]
+        try:
+            self._transact_write_with_retry(tx)
+            return True
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "TransactionCanceledException":
+                if _classify_tx_cancel(error, lease_index=0, cond_index=1) == "condition_failed":
+                    return False
+            raise
+
+    def delete_scheduled_state(self, match, *, owner=None, revision=None, now=None):
+        from botocore.exceptions import ClientError
+
+        cond = "#s = :sched"
+        names = {"#s": "status"}
+        vals = {":sched": {"S": "scheduled"}}
+        if revision is not None:
+            cond += " AND revision = :rev"
+            vals[":rev"] = {"N": str(int(revision))}
+        delete_op = {
+            "Delete": {
+                "TableName": self.names[STATE],
+                "Key": {"match": {"S": match}},
+                "ConditionExpression": cond,
+                "ExpressionAttributeNames": names,
+                "ExpressionAttributeValues": vals,
+            }
+        }
+        try:
+            if owner is not None:
+                tx = [self._ingestor_check(owner, 0 if now is None else now), delete_op]
+                self._transact_write_with_retry(tx)
+            else:
+                self.client.delete_item(
+                    TableName=self.names[STATE],
+                    Key={"match": {"S": match}},
+                    ConditionExpression=cond,
+                    ExpressionAttributeNames=names,
+                    ExpressionAttributeValues=vals,
+                )
+            return True
+        except ClientError as error:
+            code = error.response.get("Error", {}).get("Code")
+            if code == "TransactionCanceledException":
+                if _classify_tx_cancel(error, lease_index=0, cond_index=1) == "condition_failed":
+                    return False
+            if code == "ConditionalCheckFailedException":
+                return False
+            raise
+
+    def touch_watermarks(self, match, fields, *, owner=None, now=None):
+        """Fenced non-revision-bumping watermark update on StateTable."""
+        from botocore.exceptions import ClientError
+
+        clean = {k: v for k, v in fields.items() if k in WATERMARK_FIELDS}
+        if not clean:
+            return True
+        sets, removes = [], []
+        names = {"#m": "match"}
+        vals = {}
+        for idx, (k, v) in enumerate(sorted(clean.items())):
+            nk = f"#w{idx}"
+            names[nk] = k
+            if v is None:
+                removes.append(nk)
+            else:
+                vk = f":w{idx}"
+                sets.append(f"{nk} = {vk}")
+                vals[vk] = self._to.serialize(Decimal(str(v)) if isinstance(v, float) else v)
+        expr_parts = []
+        if sets:
+            expr_parts.append("SET " + ", ".join(sets))
+        if removes:
+            expr_parts.append("REMOVE " + ", ".join(removes))
+        update_expr = " ".join(expr_parts)
+        cond = "attribute_exists(#m)"
+        if owner is not None:
+            cond += " AND (attribute_not_exists(lease_owner) OR lease_owner = :o)"
+            vals[":o"] = {"S": owner}
+        update_op = {
+            "TableName": self.names[STATE],
+            "Key": {"match": {"S": match}},
+            "UpdateExpression": update_expr,
+            "ConditionExpression": cond,
+            "ExpressionAttributeNames": names,
+        }
+        if vals:
+            update_op["ExpressionAttributeValues"] = vals
+        try:
+            if owner is not None:
+                tx = [self._ingestor_check(owner, 0 if now is None else now), {"Update": update_op}]
+                self._transact_write_with_retry(tx)
+            else:
+                self.client.update_item(**update_op)
+            return True
+        except ClientError as error:
+            code = error.response.get("Error", {}).get("Code")
+            if code == "TransactionCanceledException":
+                if _classify_tx_cancel(error, lease_index=0, cond_index=1) == "condition_failed":
+                    return False
+            if code == "ConditionalCheckFailedException":
+                return False
+            raise
 
     def events(self, match):
         return sorted(self._query(EVENTS, match), key=lambda e: e["seq"])
@@ -139,34 +767,506 @@ class DynamoStore:
     def stats(self, match):
         return sorted(self._query(STATS, match), key=lambda s: s["team_id"])
 
-    def write_round(self, state, events, stats):
-        puts = [{"Put": {"TableName": self.names[EVENTS], "Item": self._item(e)}} for e in events]
-        puts += [{"Put": {"TableName": self.names[STATS], "Item": self._item(s)}} for s in stats]
-        puts.append({"Put": {"TableName": self.names[STATE], "Item": self._item(state)}})
-        # 100 items per transaction: a round larger than that lands in order, the state last.
-        for i in range(0, len(puts), 100):
-            self.client.transact_write_items(TransactItems=puts[i:i + 100])
-
-    def lease(self, match, owner, until, now):
+    def backup_committed_children(
+        self,
+        match,
+        committed_gen,
+        committed_events,
+        committed_stats,
+        *,
+        expires_at,
+        owner=None,
+        now=None,
+        state_revision=None,
+        before_chunk=None,
+        staging_gen=None,
+    ):
+        """Persist an immutable copy of committed-generation children under backup#<match>#<gen>[#<staging_gen>[#<state_revision>]] (Astra P1-01, Claude R4 P2-9, R5 P2-4)."""
         from botocore.exceptions import ClientError
 
-        try:
-            self.client.update_item(
-                TableName=self.names[STATE], Key={"match": {"S": match}},
-                UpdateExpression="SET lease_owner = :o, lease_until = :u",
-                ConditionExpression="attribute_not_exists(lease_owner) OR lease_owner = :o OR lease_until < :n",
-                ExpressionAttributeValues={":o": {"S": owner}, ":u": {"N": str(int(until))}, ":n": {"N": str(int(now))}},
+        if not committed_events and not committed_stats:
+            return None
+        if staging_gen is not None and state_revision is not None:
+            backup_key = f"{BACKUP_PREFIX}{match}#{int(committed_gen)}#{int(staging_gen)}#{int(state_revision)}"
+        elif staging_gen is not None:
+            backup_key = f"{BACKUP_PREFIX}{match}#{int(committed_gen)}#{int(staging_gen)}"
+        else:
+            backup_key = f"{BACKUP_PREFIX}{match}#{int(committed_gen)}"
+        exp_int = int(expires_at)
+        ev_copies = [{**e, "match": backup_key, "expires_at": exp_int} for e in committed_events]
+        st_copies = [{**s, "match": backup_key, "expires_at": exp_int} for s in committed_stats]
+        ops = [
+            ({"Put": {"TableName": self.names[EVENTS], "Item": self._item(item)}}, max(512, _item_bytes(item)))
+            for item in ev_copies
+        ] + [
+            ({"Put": {"TableName": self.names[STATS], "Item": self._item(item)}}, max(512, _item_bytes(item)))
+            for item in st_copies
+        ]
+        batch_cap = MAX_TX_ITEMS - (2 if owner is not None else 0)
+        batches = []
+        cur_batch, cur_bytes = [], 4096
+        for op, sz in ops:
+            if cur_batch and (len(cur_batch) >= batch_cap or cur_bytes + sz > MAX_TX_BYTES):
+                batches.append(cur_batch)
+                cur_batch, cur_bytes = [], 4096
+            cur_batch.append(op)
+            cur_bytes += sz
+        if cur_batch:
+            batches.append(cur_batch)
+
+        for batch in batches:
+            chunk_now = int(0 if now is None else now)
+            if before_chunk is not None:
+                fresh_ts = before_chunk()
+                if fresh_ts is not None:
+                    chunk_now = int(fresh_ts)
+            tx = []
+            if owner is not None:
+                tx.append(self._ingestor_check(owner, chunk_now))
+                tx.append(self._state_fence_check(match, owner, state_revision))
+            tx.extend(batch)
+            assert len(tx) <= MAX_TX_ITEMS
+            try:
+                self._transact_write_with_retry(tx)
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") == "TransactionCanceledException":
+                    _classify_tx_cancel(error, lease_index=0 if owner is not None else None, match_fence_index=1 if owner is not None else None)
+                raise
+        return backup_key
+
+    def write_round(
+        self,
+        state,
+        events,
+        stats,
+        *,
+        owner=None,
+        prev_revision=None,
+        now=None,
+        prev_state=None,
+        allow_clear_staging=False,
+        staging_backup_key=None,
+        before_chunk=None,
+    ):
+        from botocore.exceptions import ClientError
+
+        _validate_round_items(state, events, stats)
+        has_fence = owner is not None
+        now_int = int(0 if now is None else now)
+        was_staging = bool((prev_state or {}).get("staging"))
+        prev_staging_gen = (prev_state or {}).get("staging_generation")
+        if was_staging and allow_clear_staging and isinstance(prev_staging_gen, int):
+            if int(state.get("generation", 0)) <= prev_staging_gen:
+                raise ValueError("STAGING_RECOVERY_REQUIRES_NEW_GENERATION")
+
+        chunks = _chunks(state, events, stats, has_fence=has_fence)
+        staged_mode = len(chunks) > 1
+        committed_gen = int((prev_state or {}).get("generation", state.get("generation", 0)) or 0)
+        prev_stg_int = int(prev_staging_gen) if isinstance(prev_staging_gen, int) else 0
+        eff_backup_key = staging_backup_key or (prev_state or {}).get("staging_backup_key")
+        if staged_mode:
+            req_gen = int(state.get("generation", 0) or 0)
+            staging_gen = req_gen if req_gen > max(committed_gen, prev_stg_int) else max(committed_gen, prev_stg_int, req_gen) + 1
+            staged_chunks = [
+                (
+                    [{**e, "generation": staging_gen} for e in ev_c],
+                    [{**s, "generation": staging_gen} for s in st_c],
+                    is_stg,
+                )
+                for ev_c, st_c, is_stg in chunks
+            ]
+            manifest = _staging_manifest(
+                [e for ev_c, _, _ in staged_chunks for e in ev_c],
+                [s for _, st_c, _ in staged_chunks for s in st_c],
             )
-            return True
+        else:
+            staging_gen = None
+            staged_chunks = chunks
+            manifest = None
+
+        for chunk_idx, (ev_chunk, st_chunk, is_staging) in enumerate(staged_chunks):
+            chunk_now = now_int
+            if before_chunk is not None:
+                fresh_ts = before_chunk()
+                if fresh_ts is not None:
+                    chunk_now = int(fresh_ts)
+            tx = []
+            if has_fence:
+                tx.append(self._ingestor_check(owner, chunk_now))
+            tx += [{"Put": {"TableName": self.names[EVENTS], "Item": self._item(e)}} for e in ev_chunk]
+            tx += [{"Put": {"TableName": self.names[STATS], "Item": self._item(s)}} for s in st_chunk]
+            if is_staging:
+                st_doc = _staging_parent(
+                    state, prev_state, prev_revision, staging_gen, len(staged_chunks), manifest, chunk_idx + 1,
+                    staging_backup_key=eff_backup_key,
+                )
+            else:
+                st_doc = dict(state)
+                if staging_gen is not None:
+                    st_doc["generation"] = staging_gen
+                if was_staging and not events and not stats and not allow_clear_staging:
+                    st_doc["staging"] = True
+                elif staged_mode or "staging" in st_doc or was_staging:
+                    st_doc["staging"] = False
+                    for k in ("staging_generation", "staging_manifest", "staging_chunks", "staging_completed_chunks", "staging_backup_key"):
+                        st_doc.pop(k, None)
+            state_put = {"TableName": self.names[STATE], "Item": self._item(st_doc)}
+            if has_fence:
+                cond_parts = ["attribute_exists(#m)"]
+                attr_names = {"#m": "match"}
+                attr_vals = {}
+                if prev_revision is not None:
+                    cond_parts.append("revision = :prev")
+                    attr_vals[":prev"] = {"N": str(int(prev_revision))}
+                cond_parts.append("(attribute_not_exists(lease_owner) OR lease_owner = :o)")
+                attr_vals[":o"] = {"S": owner}
+                if chunk_idx == 0 and not events and not stats and not allow_clear_staging and not was_staging:
+                    cond_parts.append("(attribute_not_exists(staging) OR staging = :f)")
+                    attr_vals[":f"] = {"BOOL": False}
+                if chunk_idx > 0:
+                    # Verify every prior chunk of this exact staged manifest committed under the parent fence!
+                    cond_parts.append(
+                        "staging = :t AND staging_generation = :sg AND staging_manifest = :sm AND staging_completed_chunks = :prev_done"
+                    )
+                    attr_vals[":t"] = {"BOOL": True}
+                    attr_vals[":sg"] = {"N": str(int(staging_gen))}
+                    attr_vals[":sm"] = {"S": manifest}
+                    attr_vals[":prev_done"] = {"N": str(int(chunk_idx))}
+                state_put["ConditionExpression"] = " AND ".join(cond_parts)
+                state_put["ExpressionAttributeNames"] = attr_names
+                state_put["ExpressionAttributeValues"] = attr_vals
+            tx.append({"Put": state_put})
+            assert len(tx) <= MAX_TX_ITEMS
+            try:
+                self._transact_write_with_retry(tx)
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") == "TransactionCanceledException":
+                    _classify_tx_cancel(error, lease_index=0 if has_fence else None, state_fence=True)
+                raise
+
+    def lease(self, match, owner, until, now, *, retry_conflict=False):
+        from botocore.exceptions import ClientError
+
+        cond = "attribute_not_exists(lease_owner) OR lease_owner = :o OR lease_until < :n"
+        args = {
+            "TableName": self.names[STATE],
+            "Key": {"match": {"S": match}},
+            "UpdateExpression": "SET lease_owner = :o, lease_until = :u",
+            "ConditionExpression": cond,
+            "ExpressionAttributeValues": {":o": {"S": owner}, ":u": {"N": str(int(until))}, ":n": {"N": str(int(now))}},
+        }
+        if match != INGESTOR:
+            args["ConditionExpression"] = f"attribute_exists(#m) AND ({cond})"
+            args["ExpressionAttributeNames"] = {"#m": "match"}
+        # Claude R4 P2-8: retry TransactionConflictException boundedly on renewals, while initial startup
+        # acquisition returns False immediately so duplicate scheduled tasks exit 0 cleanly!
+        attempts = 3 if retry_conflict else 1
+        for attempt in range(attempts):
+            try:
+                self.client.update_item(**args)
+                return True
+            except ClientError as error:
+                code = error.response.get("Error", {}).get("Code")
+                if code == "ConditionalCheckFailedException":
+                    return False
+                if code == "TransactionConflictException":
+                    if attempt + 1 < attempts:
+                        time.sleep(0.02 * (2 ** attempt))
+                        continue
+                    return False
+                raise
+
+    def release_lease(self, match, owner):
+        from botocore.exceptions import ClientError
+
+        for attempt in range(3):
+            try:
+                self.client.update_item(
+                    TableName=self.names[STATE],
+                    Key={"match": {"S": match}},
+                    UpdateExpression="SET lease_until = :z",
+                    ConditionExpression="lease_owner = :o",
+                    ExpressionAttributeValues={":o": {"S": owner}, ":z": {"N": "0"}},
+                )
+                return True
+            except ClientError as error:
+                code = error.response.get("Error", {}).get("Code")
+                if code == "ConditionalCheckFailedException":
+                    return False
+                if code == "TransactionConflictException" and attempt < 2:
+                    time.sleep(0.02 * (2 ** attempt))
+                    continue
+                raise
+
+    def _state_fence_check(self, match, owner, state_revision):
+        cond_parts = ["attribute_exists(#m)", "(attribute_not_exists(lease_owner) OR lease_owner = :o)"]
+        vals = {":o": {"S": owner}}
+        if state_revision is not None:
+            cond_parts.append("revision = :rev")
+            vals[":rev"] = {"N": str(int(state_revision))}
+        return {
+            "ConditionCheck": {
+                "TableName": self.names[STATE],
+                "Key": {"match": {"S": match}},
+                "ConditionExpression": " AND ".join(cond_parts),
+                "ExpressionAttributeNames": {"#m": "match"},
+                "ExpressionAttributeValues": vals,
+            }
+        }
+
+    def set_expiry(self, match, expires_at, *, owner=None, now=None, events=None, stats=None, state_revision=None, before_chunk=None):
+        from botocore.exceptions import ClientError
+
+        exp_val = {"N": str(int(expires_at))}
+        now_int = int(0 if now is None else now)
+        ev_items = events if events is not None else self.events(match)
+        st_items = stats if stats is not None else self.stats(match)
+        # Skip removed=True tombstones so they are NEVER resurrected! Track full stored item bytes for DynamoDB's 4 MB tx cap (Astra P2-03).
+        child_entries = [
+            (
+                {
+                    "Update": {
+                        "TableName": self.names[EVENTS],
+                        "Key": {"match": {"S": match}, "seq": {"N": str(e["seq"])}},
+                        "UpdateExpression": "SET expires_at = :e",
+                        "ConditionExpression": "attribute_exists(#m) AND (attribute_not_exists(removed) OR removed = :f)",
+                        "ExpressionAttributeNames": {"#m": "match"},
+                        "ExpressionAttributeValues": {":e": exp_val, ":f": {"BOOL": False}},
+                    }
+                },
+                max(512, _item_bytes(e)),
+            )
+            for e in ev_items
+            if not e.get("removed")
+        ]
+        child_entries += [
+            (
+                {
+                    "Update": {
+                        "TableName": self.names[STATS],
+                        "Key": {"match": {"S": match}, "team_id": {"S": s["team_id"]}},
+                        "UpdateExpression": "SET expires_at = :e",
+                        "ConditionExpression": "attribute_exists(#m) AND (attribute_not_exists(removed) OR removed = :f)",
+                        "ExpressionAttributeNames": {"#m": "match"},
+                        "ExpressionAttributeValues": {":e": exp_val, ":f": {"BOOL": False}},
+                    }
+                },
+                max(512, _item_bytes(s)),
+            )
+            for s in st_items
+            if not s.get("removed")
+        ]
+        # 1. Update children FIRST, packed by BOTH item count AND aggregate stored item bytes, fenced on INGESTOR + StateTable.
+        if owner is not None:
+            batch_cap = MAX_TX_ITEMS - 2
+            fence_bytes = 4096
+            batches = []
+            cur_batch, cur_bytes = [], fence_bytes
+            for op, sz in child_entries:
+                if cur_batch and (len(cur_batch) >= batch_cap or cur_bytes + sz > MAX_TX_BYTES):
+                    batches.append(cur_batch)
+                    cur_batch, cur_bytes = [], fence_bytes
+                cur_batch.append(op)
+                cur_bytes += sz
+            if cur_batch:
+                batches.append(cur_batch)
+            for batch in batches:
+                chunk_now = now_int
+                if before_chunk is not None:
+                    fresh_ts = before_chunk()
+                    if fresh_ts is not None:
+                        chunk_now = int(fresh_ts)
+                fences = [self._ingestor_check(owner, chunk_now), self._state_fence_check(match, owner, state_revision)]
+                try:
+                    self._transact_write_with_retry(fences + batch)
+                except ClientError as error:
+                    if error.response.get("Error", {}).get("Code") != "TransactionCanceledException":
+                        raise
+                    reasons = error.response.get("CancellationReasons") or []
+                    codes = [r.get("Code") for r in reasons]
+                    if len(codes) >= 1 and codes[0] == "ConditionalCheckFailed":
+                        raise LeaseLostError("ingestor lease lost") from None
+                    if len(codes) >= 2 and codes[1] == "ConditionalCheckFailed":
+                        raise MatchFenceError("state fence failed during expiry propagation") from None
+                    if not any(c == "ConditionalCheckFailed" for c in codes[2:]):
+                        raise
+                    # A specific child disappeared or became removed: update remaining children one-by-one fenced.
+                    for single in batch:
+                        try:
+                            self._transact_write_with_retry(fences + [single])
+                        except ClientError as single_err:
+                            if single_err.response.get("Error", {}).get("Code") == "TransactionCanceledException":
+                                res = _classify_tx_cancel(single_err, lease_index=0, match_fence_index=1, cond_index=2)
+                                if res == "condition_failed":
+                                    continue
+                            raise
+        else:
+            for op, _ in child_entries:
+                u = op["Update"]
+                try:
+                    self.client.update_item(**u)
+                except ClientError as error:
+                    if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                        continue
+                    raise
+        # 2. Update StateTable LAST (marking children_expires_at = expires_at), fenced on INGESTOR + match owner/revision.
+        if owner is not None:
+            chunk_now = now_int
+            if before_chunk is not None:
+                fresh_ts = before_chunk()
+                if fresh_ts is not None:
+                    chunk_now = int(fresh_ts)
+            cond_parts = ["attribute_exists(#m)", "(attribute_not_exists(lease_owner) OR lease_owner = :o)"]
+            vals = {":e": exp_val, ":o": {"S": owner}}
+            if state_revision is not None:
+                cond_parts.append("revision = :rev")
+                vals[":rev"] = {"N": str(int(state_revision))}
+            tx = [
+                self._ingestor_check(owner, chunk_now),
+                {
+                    "Update": {
+                        "TableName": self.names[STATE],
+                        "Key": {"match": {"S": match}},
+                        "UpdateExpression": "SET expires_at = :e, children_expires_at = :e",
+                        "ConditionExpression": " AND ".join(cond_parts),
+                        "ExpressionAttributeNames": {"#m": "match"},
+                        "ExpressionAttributeValues": vals,
+                    }
+                },
+            ]
+            try:
+                self._transact_write_with_retry(tx)
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") == "TransactionCanceledException":
+                    _classify_tx_cancel(error, lease_index=0, match_fence_index=1)
+                raise
+        else:
+            try:
+                self.client.update_item(
+                    TableName=self.names[STATE],
+                    Key={"match": {"S": match}},
+                    UpdateExpression="SET expires_at = :e, children_expires_at = :e",
+                    ConditionExpression="attribute_exists(#m)",
+                    ExpressionAttributeNames={"#m": "match"},
+                    ExpressionAttributeValues={":e": exp_val},
+                )
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                    return
+                raise
+
+    def get_daily_quota(self, utc_day):
+        return self.get_state(f"{QUOTA_PREFIX}{utc_day}")
+
+    def get_quota_account(self):
+        return self.get_state(QUOTA_ACCOUNT_KEY)
+
+    def record_provider_embargo(self, paused_until, *, remaining=None, limit=None, reset_at=None, now):
+        """Monotonically advance account-wide provider_paused_until on quota#account (never loosens active embargo)."""
+        from botocore.exceptions import ClientError
+
+        sets = ["expires_at = :ttl"]
+        vals = {":ttl": {"N": str(int(now + 48 * 3600))}}
+        cond = None
+        if paused_until is not None:
+            sets.append("provider_paused_until = :until")
+            vals[":until"] = {"N": str(int(paused_until))}
+            cond = "attribute_not_exists(provider_paused_until) OR provider_paused_until < :until"
+        if remaining is not None:
+            sets.append("provider_remaining = :rem")
+            vals[":rem"] = {"N": str(int(remaining))}
+        if reset_at is not None:
+            sets.append("provider_reset_at = :rst")
+            vals[":rst"] = {"N": str(int(reset_at))}
+        if limit is not None:
+            sets.append("provider_limit = :lim")
+            vals[":lim"] = {"N": str(int(limit))}
+        args = {
+            "TableName": self.names[STATE],
+            "Key": {"match": {"S": QUOTA_ACCOUNT_KEY}},
+            "UpdateExpression": "SET " + ", ".join(sets),
+            "ExpressionAttributeValues": vals,
+            "ReturnValues": "ALL_NEW",
+        }
+        if cond is not None:
+            args["ConditionExpression"] = cond
+        try:
+            res = self.client.update_item(**args)
+            return self._plain(res.get("Attributes", {}))
         except ClientError as error:
             if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
-                return False
+                return self.get_quota_account() or {"match": QUOTA_ACCOUNT_KEY}
             raise
 
-    def set_expiry(self, match, expires_at):
-        keys = [(STATE, {"match": {"S": match}})]
-        keys += [(EVENTS, {"match": {"S": match}, "seq": {"N": str(e["seq"])}}) for e in self.events(match)]
-        keys += [(STATS, {"match": {"S": match}, "team_id": {"S": s["team_id"]}}) for s in self.stats(match)]
-        for table, key in keys:
-            self.client.update_item(TableName=self.names[table], Key=key, UpdateExpression="SET expires_at = :e",
-                                    ExpressionAttributeValues={":e": {"N": str(int(expires_at))}})
+    def can_consume_daily_quota(self, utc_day, budget, *, now, reserve=0):
+        """Read-only durable quota check (zero mutation / zero charge — Claude R4 P2-6)."""
+        acct = self.get_quota_account()
+        if acct is not None:
+            paused_until = acct.get("provider_paused_until") or 0
+            if paused_until > now:
+                return False, acct
+        key = f"{QUOTA_PREFIX}{utc_day}"
+        existing = self.get_state(key)
+        if existing is not None:
+            rem = existing.get("provider_remaining")
+            reset_at = existing.get("provider_reset_at") or 0
+            if rem is not None and rem <= reserve and reset_at > now:
+                return False, existing
+            if budget > 0 and existing.get("live_calls", 0) >= budget:
+                return False, existing
+        return True, existing or {"match": key, "live_calls": 0}
+
+    def consume_daily_quota(self, utc_day, budget, *, now, reserve=0, skip_reads=False):
+        from botocore.exceptions import ClientError
+
+        key = f"{QUOTA_PREFIX}{utc_day}"
+        existing = None
+        if not skip_reads:
+            allowed, existing = self.can_consume_daily_quota(utc_day, budget, now=now, reserve=reserve)
+            if not allowed:
+                return False, existing
+        if budget <= 0:
+            return True, existing or {"match": key, "live_calls": 0}
+        try:
+            res = self.client.update_item(
+                TableName=self.names[STATE],
+                Key={"match": {"S": key}},
+                UpdateExpression="ADD live_calls :one SET expires_at = :ttl",
+                ConditionExpression="attribute_not_exists(live_calls) OR live_calls < :budget",
+                ExpressionAttributeValues={
+                    ":one": {"N": "1"},
+                    ":budget": {"N": str(int(budget))},
+                    ":ttl": {"N": str(int(now + 48 * 3600))},
+                },
+                ReturnValues="ALL_NEW",
+            )
+            return True, self._plain(res.get("Attributes", {}))
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False, self.get_state(key) or {"match": key, "live_calls": budget}
+            raise
+
+    def record_provider_quota(self, utc_day, *, remaining, reset_at, limit=None, now, paused_until=None):
+        # Astra P1-07: durably establish monotonic account-wide embargo FIRST before UTC-day telemetry!
+        if paused_until is not None:
+            self.record_provider_embargo(paused_until, remaining=remaining, limit=limit, reset_at=reset_at, now=now)
+        key = f"{QUOTA_PREFIX}{utc_day}"
+        sets = ["expires_at = :ttl"]
+        vals = {":ttl": {"N": str(int(now + 48 * 3600))}}
+        if remaining is not None:
+            sets.append("provider_remaining = :rem")
+            vals[":rem"] = {"N": str(int(remaining))}
+        if reset_at is not None:
+            sets.append("provider_reset_at = :rst")
+            vals[":rst"] = {"N": str(int(reset_at))}
+        if limit is not None:
+            sets.append("provider_limit = :lim")
+            vals[":lim"] = {"N": str(int(limit))}
+        res = self.client.update_item(
+            TableName=self.names[STATE],
+            Key={"match": {"S": key}},
+            UpdateExpression="SET " + ", ".join(sets),
+            ExpressionAttributeValues=vals,
+            ReturnValues="ALL_NEW",
+        )
+        return self._plain(res.get("Attributes", {}))
