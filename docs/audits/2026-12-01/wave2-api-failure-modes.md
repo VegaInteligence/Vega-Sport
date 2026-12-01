@@ -1,7 +1,9 @@
-# Wave 2 Track A — Read API Multi-Query Batching Failure Modes & Verification Matrix
+# Wave 2 Track A — Read API Multi-Query Batching & Connection Instrumentation Failure Modes
 
 Branch: `perf/wave2-api-batching` (branched from `origin/main` @ `d3ba9ea1`)
-Scope: Collapse remaining sequential `Promise.all` and multi-round-trip reads on the Lambda `max: 1` PostgreSQL pool across `match-details.mjs`, `profiles.mjs`, `rankings.mjs`, `worldcup.mjs`, and `cups.mjs`, while leaving Draft PR `#287` files/routes (`db.mjs`, `handler.mjs`, `system.mjs`, `/advanced/network`, `/forecasts/live`, `test_alerts.py`) untouched.
+Scope:
+1. Collapse remaining sequential `Promise.all` and multi-round-trip reads on the Lambda `max: 1` PostgreSQL pool across `match-details.mjs`, `profiles.mjs`, `rankings.mjs`, `worldcup.mjs`, and `cups.mjs`.
+2. Adopt approved takeover of stale Draft PR `#287` (`#140` / `VI-80` Step 1 per-request DB opening/reopening instrumentation in `db.mjs`, `handler.mjs`, `test_alerts.py`; `#141` / `VI-81` batching of `/api/dashboard/manifest` in `system.mjs`, `/api/matches/{id}/advanced/network` in `match-details.mjs`, and `/api/forecasts/live` in `rankings.mjs`), preserving all PR `#344` & `d3ba9ea1` invariants (`ttl: 60` on `/api/dashboard/manifest`, `ttl: [3600, 120, 15]` on `DISPLAY_SPEC`/`LINEUPS_SPEC`/`PLAYERS_SPEC`, `idleSessionMs=120_000`).
 
 ## Query-Count Budgets (Including `api.data_version()` When Versioned)
 
@@ -33,6 +35,9 @@ Scope: Collapse remaining sequential `Promise.all` and multi-round-trip reads on
 | W2A-WC1 | `worldcup.mjs` | `GET /api/worldcup/matches/{key}` | 6 (`dv` + 5) | **2** (`dv` + 1) | Top-level `worldcup_match_heads` + `people`, `events`, `kicks`, `credit` |
 | W2A-CP1 | `cups.mjs` | `GET /api/cups/edition` & `/api/cup-snapshot?kind=edition` | 3–5 (`[dv]` + 3–4) | **1** (`/edition`) / **2** (`snapshot`) | Top-level `cup_editions` + gated `cup_table_rows`/`cup_matches`, `match_forecasts`, `international_goals` |
 | W2A-CP2 | `cups.mjs` | `GET /api/cup-index`, `/api/cup-table`, `/api/cup-snapshot?kind=native` | 3 (`dv` + 2) | **2** (`dv` + 1) | Removes remaining sequential second queries in `cups.mjs` |
+| GH141-SY1 | `system.mjs` | `GET /api/dashboard/manifest` (plain / stale ETag / HEAD or 304) | 4 / 4 / 1 | **1 / 2 / 1** | Single snapshot `MANIFEST_SQL`; HEAD/304 runs `PUBLICATION_SQL` only; **preserves `ttl: 60` from PR `#344`** |
+| GH141-MD7 | `match-details.mjs` | `GET /api/matches/{id}/advanced/network` | 4 (`f` + 3) | **2** (`f` + 1) | Single `NETWORK_SQL` + `float()` coercion for non-finite reals; HEAD/304/404 stay 1 SQL |
+| GH141-RK11 | `rankings.mjs` | `GET /api/forecasts/live` | 7 (`dv` + 6) | **2** (`dv` + 1) | Single `LIVE_SQL` (`LEFT JOIN LATERAL`); 304 stays 1 SQL, malformed 400 stays 0 SQL, unknown/ineligible skips body scans |
 
 ## Documented Failure Modes & Edge Cases
 
@@ -60,10 +65,18 @@ Scope: Collapse remaining sequential `Promise.all` and multi-round-trip reads on
    - *Risk*: Aggregating rows without preserving `ORDER BY` (especially `NULLS LAST`, `DESC`, tie-breakers like `length(source_key), source_key` on `/transfers`, `seq` on `/h2h`, `position` on `kicks`/`cup_table_rows`, `row_no, season_year DESC` on `ranking_season_points`) would alter output order and ETags.
    - *Mitigation & Expected Outcome*: Every `json_agg(... ORDER BY ...)` preserves the exact `ORDER BY` clause on typed columns before JSON serialization (e.g. `ORDER BY e.start_date DESC, e.label`, `ORDER BY t.transfer_date, length(t.source_key), t.source_key`).
 
-7. **FM-7: Preservation of `d3ba9ea1` (`PLAYERS_SPEC`) & PR `#287` Boundaries**
-   - *Risk*: Refactoring `match-details.mjs` or `rankings.mjs` could regress PR `#346` (`PLAYERS_SPEC` grade-only cache invalidation) or collide with Draft PR `#287` (`db.mjs`, `handler.mjs`, `system.mjs`, `/advanced/network`, `/forecasts/live`, `test_alerts.py`).
-   - *Mitigation & Expected Outcome*: `PLAYERS_SPEC` and `VERSIONED_FAMILIES` remain intact (verified by `data-versions.test.mjs` grade-only change test); `/advanced/network` and `/forecasts/live` remain untouched; `git diff --stat origin/main..HEAD` touches strictly owned paths.
+7. **FM-7: Preservation of `d3ba9ea1` (`PLAYERS_SPEC`) & PR `#344` TTL / `idleSessionMs` Invariants**
+   - *Risk*: Adopting Draft PR `#287` (authored Nov 28, before PR `#344` and `#346`) could accidentally regress `/api/dashboard/manifest` back from `ttl: 60` to `ttl: 15`, regress `DISPLAY_SPEC`/`PLAYERS_SPEC` TTLs from `[3600, 120, 15]` to `[60, 15]`, drop `PLAYERS_SPEC`, or alter `idleSessionMs=120_000`.
+   - *Mitigation & Expected Outcome*: Keep `ttl: 60` on BOTH the `HEAD`/304 fast-path and full 200 response of `/api/dashboard/manifest` (`optimisations.test.mjs` + `read-api.test.mjs`), preserve `PLAYERS_SPEC` / `VERSIONED_FAMILIES` (`d3ba9ea1`), leave `infra/aws/api-index.mjs` (`idleSessionMs: 120_000`) untouched, and leave `infra/aws/README.md`, `FAILURE_MODES_OPTIMISATIONS.md`, and `tests/preference-render-matches.test.mjs` untouched.
 
 8. **FM-8: `cups.mjs` `cupBody` format/kind gating**
    - *Risk*: `cupBody` serves 4 formats (`table-v1`, `matches-v1`, `rounds-v1`, `results-v1`) and 4 kinds (`open-cups`, `openligadb`, `nations-results`, `open-matchday`), where `international_goals` only applies to `nations-results` and `cup_table_rows` only applies to `table-v1`.
    - *Mitigation & Expected Outcome*: SQL subqueries gate `cup_table_rows` on `e.format = 'table-v1'`, `cup_matches` on `e.format <> 'table-v1'`, `match_forecasts` on unfinished rows only, and `international_goals` on `e.kind = 'nations-results'`, preserving exact body and `support-v1`/`catalog-v2` ETags across all formats and kinds.
+
+9. **FM-9 (GH140-a..l): Per-request PostgreSQL connection opening/reopening attribution (`#140` / `VI-80`)**
+   - *Risk*: Counting openings via `AsyncLocalStorage` on `pool.on("connect")` misattributes a queued request B's newly opened connection to request A when A's failure callback triggers B's checkout. Unhandled `client` `"error"` events on a checked-out planned connection can crash the process; a failing diagnostic callback or log writer could break responses; sensitive DB/query text could leak into JSON logs; CloudWatch alert filter patterns (`DatabaseRefused`, `Responses5xx`, Contributor Insights `GH204-b`) could stop matching.
+   - *Mitigation & Expected Outcome*: Mark newly opened clients in a `WeakMap` on `pool.on("connect")` (`first = openings++ === 0`), delete on `release`, and consume the mark in the checkout callback (`taken(client, opened)`) for both ordinary and planned statements (`db.mjs`). Attach `client.on("error", ...)` during checkout, wrap `opened?.(first)` in `try/catch`, wire `request.opened` in `handler.mjs` only when `log` is provided, and emit booleans/integers only (`connect`, `reconnect`, `dbOpens`, `dbReopens`) without leaking SQL/credentials/error text. Guard `test_alerts.py` `FilterPatternTest` on `(ROOT / "backend/api/node_modules/pg").is_dir()` (runs in CI `python-4` where `npm ci --prefix backend/api` runs; skips cleanly outside CI when `node_modules` is absent).
+
+10. **FM-10 (GH141-a..n): Manifest snapshot consistency, network non-finite reals, and live forecast `LATERAL` short-circuit (`#141` / `VI-81`)**
+    - *Risk*: (a) A publication advancing between `/api/dashboard/manifest` stale-ETag check and full snapshot read could mismatch ETag vs body (`GH141-d`), or JSON `retrieved_at` text could drift under non-UTC session timezones (`GH141-f`); (b) `/advanced/network` real columns (`NaN`/`±Infinity`) serialize as strings inside `json_agg` (`GH141-j`); (c) `/forecasts/live` batching could scan `forecast_models`/`inplay_models`/`match_lineup_forecasts`/`match_events`/`match_momentum` even for unknown/ineligible matches or scan multiple partitions (`GH141-m`).
+    - *Mitigation & Expected Outcome*: (a) Compute `manifestTag` from `MANIFEST_SQL`'s `state.version` and parse `retrieved_at::text` via `db.mjs` `timestamp()` (`pg.types.getTypeParser(1184, "text")`); (b) coerce network real columns via `db.mjs` `float()`; (c) filter `api.match_strengths` in `LIVE_SQL` `WHERE` before `LEFT JOIN LATERAL` so `EXPLAIN (ANALYZE, FORMAT JSON)` proves 0 loops on body relations for unknown/ineligible matches and 1 partition scan per partitioned table for eligible matches.
