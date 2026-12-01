@@ -207,6 +207,20 @@ class FilterPatternTest(unittest.TestCase):
         ):
             self.assertFalse(cw_matches(pattern, line), f"{pattern} counts {line!r}")
 
+    def test_GH348_worker_provider_deferrals_filter_matches_deferred_and_billing(self):
+        pattern = self.patterns.get("WorkerProviderDeferrals")
+        self.assertIsNotNone(pattern, "no WorkerProviderDeferrals metric filter")
+        for line in (
+            "family=summary job=42 outcome=deferred error=DAILY_QUOTA_EXCEEDED retry_after=7200",
+            "family=summary job=43 outcome=billing_error error=SUBSCRIPTION_SUSPENDED retry_after=900",
+        ):
+            self.assertTrue(cw_matches(pattern, line), f"{pattern} misses {line!r}")
+        for line in (
+            "family=summary job=44 outcome=ok",
+            "family=summary job=45 error=HTTP_SERVER_ERROR",
+        ):
+            self.assertFalse(cw_matches(pattern, line), f"{pattern} counts {line!r}")
+
 
     # --- GH204-b: the request line, a JSON line of its own, with its route ------------------------------------------------
 
@@ -304,6 +318,7 @@ class AlertsTest(unittest.TestCase):
         worker = text(AWS / "worker.yaml")
         live = text(AWS / "live.yaml")
         live_log_group = one(r"^    Properties: \{LogGroupName: (/ecs/vega-v2-live),", live, "live ingestor log group")
+        worker_log_group = one(r"^    Properties: \{LogGroupName: (/ecs/vega-v2-worker),", worker, "worker log group")
         database = text(AWS / "database.yaml")
         dims = re.findall(r"\{Name: (\w+), Value: ([^}]+)\}", self.alerts)
         for key, value in dims:
@@ -322,8 +337,8 @@ class AlertsTest(unittest.TestCase):
             }[key]
             self.assertIn(value, expected, key)
         filters = [b for kind, b in resources(self.alerts).values() if kind == "AWS::Logs::MetricFilter"]
-        self.assertEqual(len(filters), 3)
-        self.assertEqual({prop(block, "LogGroupName") for block in filters}, {log_group, live_log_group})
+        self.assertEqual(len(filters), 4)
+        self.assertEqual({prop(block, "LogGroupName") for block in filters}, {log_group, live_log_group, worker_log_group})
         self.assertIn("{Name: FunctionName, Value: " + function + "}", self.alerts)
 
     def test_the_address_stays_out_of_the_repository(self):
@@ -491,7 +506,7 @@ class AlarmsOfGH204Test(unittest.TestCase):
                        "AWS/Events", "AWS/RDS", "AWS/CloudFront", "us-east-1", "alarms", "stats pct(ms, 95) by route"):
             self.assertIn(needle, body, needle)
         # GH204-f + GH348: conditional worker, backfill and all 6 live alarms are included in the Dashboard's Alarms widget when enabled.
-        for needle in ("WorkerDownAlarm.Arn", "WorkerRestartsAlarm.Arn", "ScoreLagAlarm.Arn",
+        for needle in ("WorkerDownAlarm.Arn", "WorkerRestartsAlarm.Arn", "ScoreLagAlarm.Arn", "WorkerProviderDeferralsAlarm.Arn",
                        "BackfillDownAlarm.Arn", "BackfillRestartsAlarm.Arn",
                        "LiveReadErrorsAlarm.Arn", "LiveIngestorLaunchStopsAlarm.Arn", "LiveIngestorCrashStopsAlarm.Arn",
                        "LiveCriticalErrorsAlarm.Arn", "LiveSchedulerErrorsAlarm.Arn", "LiveStaleFeedAlarm.Arn",
@@ -501,7 +516,7 @@ class AlarmsOfGH204Test(unittest.TestCase):
         base = {k: f"arn:aws:cloudwatch:us-east-2:361769570630:alarm:{k}" for k in
                 ("Errors", "Throttles", "Copies", "Slow", "P95", "Five", "Route", "Refused", "Memory", "Swap", "Storage", "Cpu", "Connections", "CpuCredits", "CpuSurplus")}
         live_sub = ',"arn:l-read","arn:l-launch","arn:l-crash","arn:l-crit","arn:l-sched","arn:l-stale"'
-        for w in ("", ',"arn:w-down","arn:w-rest","arn:w-lag"'):
+        for w in ("", ',"arn:w-down","arn:w-rest","arn:w-lag","arn:w-defer"'):
             for b in ("", ',"arn:b-down","arn:b-rest"'):
                 for lv in ("", live_sub):
                     rendered = template_str.replace("${AWS::Region}", "us-east-2")
@@ -509,7 +524,7 @@ class AlarmsOfGH204Test(unittest.TestCase):
                         rendered = rendered.replace("${" + k + "}", v)
                     doc = json.loads(rendered)
                     alarm_widget = next(wid for wid in doc["widgets"] if wid["type"] == "alarm")
-                    expected_len = 15 + (3 if w else 0) + (2 if b else 0) + (6 if lv else 0)
+                    expected_len = 15 + (4 if w else 0) + (2 if b else 0) + (6 if lv else 0)
                     self.assertEqual(len(alarm_widget["properties"]["alarms"]), expected_len)
 
     def test_GH348_live_ingestor_alarms_split_launch_crash_scheduler_and_freshness(self):
@@ -535,8 +550,12 @@ class AlarmsOfGH204Test(unittest.TestCase):
         stale = alarm_named(self.alerts, "vega-v2-live-stale-feed")
         self.assertEqual((prop(stale, "Namespace"), prop(stale, "MetricName"), prop(stale, "Threshold")), ("Vega/Live", "MaxFreshnessAgeSeconds", "180"))
         sched = alarm_named(self.alerts, "vega-v2-live-scheduler-errors")
-        self.assertIn("TargetErrorCount", sched)
-        self.assertIn("InvocationDroppedCount", sched)
+        self.assertEqual((prop(sched, "Namespace"), prop(sched, "MetricName"), prop(sched, "Threshold")), ("AWS/Scheduler", "TargetErrorCount", "2"))
+        self.assertNotIn("InvocationDroppedCount", sched, "avoid double-counting single failed scheduler launch")
+        self.assertIn("default schedule group", prop(sched, "AlarmDescription").lower())
+        w_defer = alarm_named(self.alerts, "vega-v2-worker-provider-deferrals")
+        self.assertEqual((prop(w_defer, "Condition"), prop(w_defer, "Namespace"), prop(w_defer, "MetricName"), prop(w_defer, "Threshold")),
+                         ("Worker", "Vega/Worker", "WorkerProviderDeferrals", "1"))
 
     def test_GH340_database_swap_usage_alarm_and_dashboard_metric(self):
         alarm = alarm_named(self.alerts, "vega-v2-db-high-swap")

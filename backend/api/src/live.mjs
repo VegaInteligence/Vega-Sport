@@ -18,7 +18,7 @@
  */
 import { ApiError, errorResponse, reject, send } from "./http.mjs";
 
-const MATCH = /^\/live\/matches\/(m_(?:[A-Za-z0-9]{6}|v\d{7}))$/;
+const MATCH = /^\/live\/matches\/(m_(?:[A-Za-z0-9]{6}|v\d{7,10}))$/;
 const FAMILIES = ["score", "events", "stats"];
 const STATS = ["possession_pct", "total_shots", "shots_on_target", "corners", "fouls"];
 const ATTEMPTS = 4;
@@ -74,14 +74,19 @@ export async function snapshot(read, id, now, { retryDelayMs = 20 } = {}) {
       continue;
     }
     const revision = state.revision ?? 0;
-    const [events, stats] = await Promise.all([read.events(id), read.stats(id)]);
-    // Check newer revisions BEFORE filtering expired items so soft-removals (expires_at=0 at R+1) trigger retry.
+    const stateGen = state.generation ?? 0;
+    const sameGen = (item) => (item.generation ?? 0) === stateGen;
+    const [rawEvents, rawStats] = await Promise.all([read.events(id), read.stats(id)]);
+    // Exclude prior-generation children (re-tracked expired matches) before comparing revisions,
+    // while checking newer revisions BEFORE filtering removed/expired tombstones within the current generation.
+    const events = rawEvents.filter(sameGen);
+    const stats = rawStats.filter(sameGen);
     const newer = [...events, ...stats].some((item) => (item.revision ?? 0) > revision);
     if (!newer) {
       return {
         state,
-        events: events.filter(live).sort((a, b) => a.seq - b.seq),
-        stats: stats.filter(live),
+        events: events.filter((item) => item.removed !== true && live(item)).sort((a, b) => a.seq - b.seq),
+        stats: stats.filter((item) => item.removed !== true && live(item)),
       };
     }
     if (attempt === ATTEMPTS) throw new LiveSnapshotRacingError();
@@ -95,15 +100,13 @@ export async function snapshot(read, id, now, { retryDelayMs = 20 } = {}) {
  * while no live provider is chosen or Stage 1A Shadow Mode (`exposure !== "public"`) is active.
  * The provider is never named: no answer of the API names a source.
  */
-export function liveConfig({ provider = "", http = "", realtime = "", key = "", exposure } = {}) {
-  if (exposure !== undefined && exposure !== "public") return { enabled: false };
+export function liveConfig({ provider = "", http = "", realtime = "", key = "", exposure = "off" } = {}) {
+  if (exposure !== "public") return { enabled: false };
   return provider && http && realtime && key ? { enabled: true, http, realtime, key } : { enabled: false };
 }
 
 function isExposed(config = {}) {
-  if (config.exposure === undefined) return true;
-  if (config.exposure !== "public") return false;
-  return config.provider === undefined || Boolean(config.provider);
+  return config.exposure === "public" && Boolean(config.provider);
 }
 
 /** read: { state(id), events(id), stats(id) } over the live tables; clock in ms; config the

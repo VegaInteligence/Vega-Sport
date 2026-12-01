@@ -204,6 +204,26 @@ def git_changed(git_dir, base, target):
     return [line.strip() for line in done.stdout.splitlines() if line.strip()]
 
 
+LIVE_DEFAULTS = (
+    ("live_provider", "deployed_live_provider", "", "LIVE_PROVIDER"),
+    ("live_exposure", "deployed_live_exposure", "off", "LIVE_EXPOSURE"),
+    ("live_poll_interval", "deployed_live_poll_interval", "15", "LIVE_POLL_INTERVAL"),
+    ("live_max_rpm", "deployed_live_max_rpm", "50", "LIVE_MAX_RPM"),
+    ("live_daily_budget", "deployed_live_daily_budget", "4000", "LIVE_DAILY_BUDGET"),
+    ("live_quota_reserve", "deployed_live_quota_reserve", "3000", "LIVE_QUOTA_RESERVE"),
+)
+
+
+def live_digest(args):
+    """Deterministic SHA-256 of effective desired live parameters (normalized with live.yaml defaults)."""
+    h = hashlib.sha256()
+    for flag, _, default_val, label in LIVE_DEFAULTS:
+        raw = getattr(args, flag, "")
+        val = raw if raw != "" else default_val
+        h.update(f"{label}={val}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
 def decide(args):
     if args.inherited:
         return "all", "unfinished full Deploy state must be reconciled first"
@@ -213,17 +233,20 @@ def decide(args):
         return "all", f"WORKER_DESIRED_COUNT={args.worker_count} requires a full Deploy"
     if args.backfill_count:
         return "all", f"BACKFILL_DESIRED_COUNT={args.backfill_count} requires a full Deploy"
-    for flag, label in (
-        ("live_provider", "LIVE_PROVIDER"),
-        ("live_exposure", "LIVE_EXPOSURE"),
-        ("live_poll_interval", "LIVE_POLL_INTERVAL"),
-        ("live_max_rpm", "LIVE_MAX_RPM"),
-        ("live_daily_budget", "LIVE_DAILY_BUDGET"),
-        ("live_quota_reserve", "LIVE_QUOTA_RESERVE"),
-    ):
-        val = getattr(args, flag, "")
-        if val:
-            return "all", f"{label}={val} requires a full Deploy"
+    deployed_live_sha = getattr(args, "deployed_live_sha", "")
+    if deployed_live_sha == "dirty":
+        return "all", "previous live configuration deploy did not finish"
+    if deployed_live_sha:
+        if live_digest(args) != deployed_live_sha:
+            return "all", "live configuration changed; requires a full Deploy"
+    else:
+        for flag, dep_flag, default_val, label in LIVE_DEFAULTS:
+            raw_want = getattr(args, flag, "")
+            want = raw_want if raw_want != "" else default_val
+            raw_cur = getattr(args, dep_flag, None)
+            cur = default_val if (raw_cur is None or raw_cur == "") else raw_cur
+            if want != cur:
+                return "all", f"{label} changed ({cur!r} -> {want!r}) requires a full Deploy"
     if not args.deployed_all:
         return "all", "no baseline full-Deploy commit in state.json"
     if args.deployed_all == "dirty":
@@ -376,6 +399,13 @@ def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("sql-digest")
+    ld = sub.add_parser("live-digest")
+    ld.add_argument("--live-provider", default="")
+    ld.add_argument("--live-exposure", default="")
+    ld.add_argument("--live-poll-interval", default="")
+    ld.add_argument("--live-max-rpm", default="")
+    ld.add_argument("--live-daily-budget", default="")
+    ld.add_argument("--live-quota-reserve", default="")
     dec = sub.add_parser("decide")
     dec.add_argument("--git-dir", default="")
     dec.add_argument("--target", required=True)
@@ -383,6 +413,7 @@ def main(argv):
     dec.add_argument("--deployed-api", default="")
     dec.add_argument("--deployed-worker", default="")
     dec.add_argument("--deployed-alerts", default="")
+    dec.add_argument("--deployed-live-sha", default="")
     dec.add_argument("--waf-mode", default="")
     dec.add_argument("--waf-probes", default="")
     dec.add_argument("--worker-count", default="keep")
@@ -395,6 +426,12 @@ def main(argv):
     dec.add_argument("--live-max-rpm", default="")
     dec.add_argument("--live-daily-budget", default="")
     dec.add_argument("--live-quota-reserve", default="")
+    dec.add_argument("--deployed-live-provider", default="")
+    dec.add_argument("--deployed-live-exposure", default="")
+    dec.add_argument("--deployed-live-poll-interval", default="")
+    dec.add_argument("--deployed-live-max-rpm", default="")
+    dec.add_argument("--deployed-live-daily-budget", default="")
+    dec.add_argument("--deployed-live-quota-reserve", default="")
     dec.add_argument("--inherited", action="store_true")
     mp = sub.add_parser("migrate-plan")
     mp.add_argument("--git-dir", default="")
@@ -406,6 +443,9 @@ def main(argv):
     args = parser.parse_args(argv)
     if args.command == "sql-digest":
         print(sql_digest())
+        return 0
+    if args.command == "live-digest":
+        print(live_digest(args))
         return 0
     if args.command == "migrate-plan":
         plan, reason = migrate_plan(args)

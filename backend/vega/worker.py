@@ -376,6 +376,7 @@ class Worker:
         self._probable = None  # when our probable elevens were last computed (probable.refresh, §61)
         self._retry_at = {}  # step of the daily pass that failed -> when it is tried again
         self._persisted_retry_at = {}  # persisted step name -> retry_at loaded from ops.daily_steps (#164)
+        self._provider_paused_until = None  # process-wide pause after DAILY_QUOTA_EXCEEDED / SUBSCRIPTION_SUSPENDED
         self._deferred_rollups = deferred_rollups if deferred_rollups is not None else {}  # competition_season_id -> (first_seen, last_seen) monotonic timestamps (PERF-WRK-4)
         # SideProcess when the daily pass and the image copies run in a process of their own.
         self.side_process = None
@@ -517,8 +518,13 @@ class Worker:
     # Loop ----------------------------------------------------------------
 
     def claim_next(self):
+        now = self.clock()
+        if self._provider_paused_until is not None:
+            if now < self._provider_paused_until:
+                return None
+            self._provider_paused_until = None
         for lane in self.lanes:
-            job = claim(self.conn, lane, now=self.clock(), lease_seconds=LEASE_SECONDS)
+            job = claim(self.conn, lane, now=now, lease_seconds=LEASE_SECONDS)
             if job:
                 return job
         return None
@@ -573,29 +579,40 @@ class Worker:
         if code in ("DAILY_QUOTA_EXCEEDED", "SUBSCRIPTION_SUSPENDED"):
             now = self.clock()
             if code == "DAILY_QUOTA_EXCEEDED":
-                delay = retry_after if (retry_after is not None and retry_after > 0) else _seconds_until_utc_midnight(now)
+                raw_delay = retry_after if (retry_after is not None and retry_after > 0) else _seconds_until_utc_midnight(now)
+                delay = min(86400.0, max(60.0, float(raw_delay)))
                 outcome_label = "deferred"
             else:
                 delay = 900.0
                 outcome_label = "billing_error"
+            pause_until = now + timedelta(seconds=delay)
+            if self._provider_paused_until is None or pause_until > self._provider_paused_until:
+                self._provider_paused_until = pause_until
             try:
-                release(
+                released = release(
                     self.conn,
                     job["id"],
                     job["lease_token"],
                     now=now,
-                    run_after=now + timedelta(seconds=delay),
+                    run_after=pause_until,
+                    code=code,
                 )
             except psycopg.Error:
-                pass
+                released = None
+            if released is True:
+                reported_outcome = outcome_label
+            elif released is False:
+                reported_outcome = "release_lease_lost"
+            else:
+                reported_outcome = "release_failed"
             print(
-                f"family={family} job={job['id']} outcome={outcome_label} error={code} retry_after={int(round(delay))}",
+                f"family={family} job={job['id']} outcome={reported_outcome} error={code} retry_after={int(round(delay))}",
                 flush=True,
             )
             emit_metric(
                 f"job_{family}",
                 (time.monotonic() - started) * 1000,
-                outcome=outcome_label,
+                outcome=reported_outcome,
                 lane=job.get("lane"),
                 lag_seconds=lag_seconds,
                 jobs_done=0,
@@ -1365,13 +1382,14 @@ class Worker:
         self.store.save_family(mid, family, batch, lease=(job["id"], job["lease_token"]), provider_key=key)
 
 
-def connect(dsn):
+def connect(dsn, *, connect_timeout=None, options=None):
     """Local DSN for development; a remote one only for a vega_v2 database over TLS."""
     from urllib.parse import parse_qs, urlparse
+    from .store import _connection_kwargs
 
     parsed = urlparse(dsn)
     if parsed.hostname in ("127.0.0.1", "localhost", "::1"):
-        return connect_local(dsn)
+        return connect_local(dsn, connect_timeout=connect_timeout, options=options)
     mode = parse_qs(parsed.query).get("sslmode", [""])[0]
     if (
         parsed.scheme not in ("postgres", "postgresql")
@@ -1379,7 +1397,7 @@ def connect(dsn):
         or mode not in ("require", "verify-ca", "verify-full")
     ):
         raise StoreError("TLS_VEGA_V2_DATABASE_REQUIRED")
-    return psycopg.connect(dsn, autocommit=True, **CONNECTION)
+    return psycopg.connect(dsn, autocommit=True, **_connection_kwargs(connect_timeout=connect_timeout, options=options))
 
 
 class SideProcess:

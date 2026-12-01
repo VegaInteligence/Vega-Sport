@@ -1948,7 +1948,7 @@ class DeployFlowTest(unittest.TestCase):
         self.assert_released(bad_sql)
 
     def test_VI135_j_alerts_only_deploy_preserves_stack_state_and_guards(self):
-        first = self.deployed(self.production_state(), {"WORKER_DESIRED_COUNT": "0", "BACKFILL_DESIRED_COUNT": "1", "LIVE_PROVIDER": "sportmonks"})
+        first = self.deployed(self.production_state(), {"WORKER_DESIRED_COUNT": "0", "BACKFILL_DESIRED_COUNT": "1", "LIVE_PROVIDER": "pitchapi"})
         self.assertEqual(first.state["stacks"]["vega-v2-alerts"]["parameters"]["WatchWorker"], "false")
         self.assertEqual(first.state["stacks"]["vega-v2-alerts"]["parameters"]["WatchBackfill"], "true")
         self.assertEqual(first.state["stacks"]["vega-v2-alerts"]["parameters"]["WatchLive"], "true")
@@ -2511,8 +2511,100 @@ class Wave2DeployPackageAndSsmTest(unittest.TestCase):
             self.assertEqual(mixed.returncode, 0, mixed.stderr)
             self.assertIn("AUTO_COMPONENT=all", mixed.stdout)
 
+    def test_GH348_live_blocking_migration_disables_drains_and_bidirectional_auto_routing(self):
+        """Fable P1-4, P1-5 & Astra P1-01, P1-02, P2-09:
+        1. Enabling LIVE_PROVIDER=pitchapi in auto mode routes to all; steady-state pitchapi on doc-only change routes to none!
+        2. Clearing LIVE_PROVIDER='' in auto mode (kill switch) routes to all and disables the schedule!
+        3. Blocking migration while vega-v2-live has LiveProvider=pitchapi disables the live schedule BEFORE draining and
+           migrating, aborts BEFORE migration if a live task fails to stop, and restores LiveProvider=pitchapi in Step 6 once stopped.
+        4. Fractional LIVE_MAX_RPM=12.5 is rejected before any AWS write."""
+        first = self.deployed()
+        self.assert_done(first)
+        # 1. Fractional live integer parameter refused before any AWS write (Astra P2-09).
+        bad_num = self.deploy(first.state, {"LIVE_PROVIDER": "pitchapi", "LIVE_MAX_RPM": "12.5"})
+        self.assertNotEqual(bad_num.code, 0)
+        self.assertIn("LIVE_MAX_RPM", bad_num.log)
+        self.assertEqual([c for c in bad_num.calls if c["tool"] == "aws"], [], "invalid numeric param must fail before AWS calls")
+
+        # 2. Auto mode enabling LIVE_PROVIDER=pitchapi routes to all.
+        enabled = self.deploy(first.state, {"DEPLOY_COMPONENTS": "auto", "LIVE_PROVIDER": "pitchapi", "LIVE_EXPOSURE": "off"})
+        self.assert_done(enabled)
+        self.assertIn("deploy: auto: selected all", enabled.out)
+        self.assertEqual(enabled.state["stacks"]["vega-v2-live"]["parameters"]["LiveProvider"], "pitchapi")
+        self.assert_released(enabled)
+
+        # 3. Steady-state LIVE_PROVIDER=pitchapi with doc-only commit -> auto selects none (NO permanent-all churn!).
+        self.repo.write("docs/gh348_noop.md", "noop\n")
+        self.repo.commit("GH348 doc-only commit with live enabled")
+        steady = self.deploy(enabled.state, {"DEPLOY_COMPONENTS": "auto", "LIVE_PROVIDER": "pitchapi", "LIVE_EXPOSURE": "off"})
+        self.assert_done(steady)
+        self.assertIn("deploy: auto: no backend component changed", steady.out)
+        self.assert_released(steady)
+
+        # 4. Blocking migration with LiveProvider=pitchapi while a live task refuses to stop -> disables schedule FIRST, then aborts BEFORE migrate_task!
+        self.repo.write("backend/sql/196_gh348_blocking.sql", "CREATE TABLE ops.gh348_blocking (id integer);\n")
+        self.repo.commit("GH348 blocking migration")
+        stuck_state = json.loads(json.dumps(steady.state))
+        stuck_state.setdefault("tasks", {})["arn:aws:ecs:us-east-2:111111111111:task/vega-v2/live-stuck"] = {
+            "family": "vega-v2-live",
+            "lastStatus": "RUNNING",
+            "exit": None,
+        }
+        aborted = self.deploy(
+            stuck_state,
+            {"LIVE_PROVIDER": "pitchapi", "LIVE_EXPOSURE": "off", "LIVE_STOP_WAIT_SECONDS": "1", "LIVE_STOP_POLL_SECONDS": "1"},
+        )
+        self.assertNotEqual(aborted.code, 0, aborted.log)
+        self.assertEqual(aborted.tasks(), [], "blocking migration MUST NOT run while live ingestor task is still running")
+        self.assertEqual(aborted.state["stacks"]["vega-v2-live"]["parameters"]["LiveProvider"], "", "live schedule must be disabled before draining")
+        self.assertIn("still running", aborted.log)
+
+        # 5. Once live task stops, retry completes blocking migration and Step 6 restores LiveProvider=pitchapi!
+        clear_state = json.loads(json.dumps(aborted.state))
+        clear_state["tasks"]["arn:aws:ecs:us-east-2:111111111111:task/vega-v2/live-stuck"]["lastStatus"] = "STOPPED"
+        migrated = self.deploy(clear_state, {"LIVE_PROVIDER": "pitchapi", "LIVE_EXPOSURE": "off"})
+        self.assert_done(migrated)
+        self.assertEqual(migrated.tasks(), [([], 0)])
+        self.assertEqual(migrated.state["stacks"]["vega-v2-live"]["parameters"]["LiveProvider"], "pitchapi")
+        self.assert_released(migrated)
+
+        # 6. Clearing LIVE_PROVIDER='' in auto mode (same SHA!) routes to all (bidirectional kill switch!).
+        killed = self.deploy(migrated.state, {"DEPLOY_COMPONENTS": "auto", "LIVE_PROVIDER": "", "LIVE_EXPOSURE": "off"})
+        self.assert_done(killed)
+        self.assertIn("deploy: auto: selected all", killed.out)
+        self.assertEqual(killed.state["stacks"]["vega-v2-live"]["parameters"]["LiveProvider"], "")
+        self.assert_released(killed)
+
 
 class DeployFakesDaemonTest(unittest.TestCase):
+    def test_wait_live_ingestor_stopped_fails_closed_on_timeout_and_cli_error(self):
+        # Committed test for wait_live_ingestor_stopped() extracted directly from infra/aws/deploy.sh (Fable P1-4, P2-11, Astra P1-01).
+        deploy_text = (SOURCE / "infra/aws/deploy.sh").read_text(encoding="utf-8")
+        m = re.search(r"(wait_live_ingestor_stopped\(\) \{.*?\n\})", deploy_text, re.S)
+        self.assertIsNotNone(m, "wait_live_ingestor_stopped() missing from deploy.sh")
+        fn_body = m.group(1)
+
+        def run_wait(fake_aws_body):
+            script = f"set -euo pipefail\naws() {{\n{fake_aws_body}\n}}\n{fn_body}\nwait_live_ingestor_stopped\n"
+            return subprocess.run(
+                ["bash", "-c", script],
+                capture_output=True,
+                text=True,
+                env={"PATH": "/usr/bin:/bin", "LIVE_STOP_WAIT_SECONDS": "1", "LIVE_STOP_POLL_SECONDS": "1"},
+                timeout=15,
+            )
+
+        # 1. Empty / None -> exits 0.
+        ok = run_wait('echo "None"')
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        # 2. Task stays running past deadline -> MUST fail closed (non-zero)!
+        timeout_res = run_wait('echo "arn:aws:ecs:us-east-2:123:task/vega-v2/active"')
+        self.assertNotEqual(timeout_res.returncode, 0, "still-running live task past deadline must fail closed")
+        self.assertIn("still running", timeout_res.stderr)
+        # 3. AWS CLI error -> MUST fail closed (non-zero)!
+        err_res = run_wait('echo "AccessDenied" >&2; return 255')
+        self.assertNotEqual(err_res.returncode, 0, "AWS CLI error during list-tasks must fail closed")
+
     def test_paused_daemon_request_aborts_when_client_is_killed(self):
         # Codex P2 on PR #301: when a paused client shim is SIGKILLed, the daemon must abort without
         # logging "resumed" or executing aws(argv) and mutating shared FAKE_STATE.

@@ -129,7 +129,17 @@ CONNECTION = {
 }
 
 
-def connect_local(dsn):
+def _connection_kwargs(*, connect_timeout=None, options=None):
+    kwargs = dict(CONNECTION)
+    if connect_timeout is not None:
+        kwargs["connect_timeout"] = connect_timeout
+    if options:
+        existing = kwargs.get("options")
+        kwargs["options"] = f"{existing} {options}".strip() if existing else options
+    return kwargs
+
+
+def connect_local(dsn, *, connect_timeout=None, options=None):
     parsed = urlparse(dsn)
     if (
         parsed.scheme not in ("postgres", "postgresql")
@@ -138,7 +148,7 @@ def connect_local(dsn):
         or parsed.query
     ):
         raise StoreError("LOCAL_V2_DATABASE_REQUIRED")
-    return psycopg.connect(dsn, autocommit=True, **CONNECTION)
+    return psycopg.connect(dsn, autocommit=True, **_connection_kwargs(connect_timeout=connect_timeout, options=options))
 
 
 def migrate(conn, *, vector=False):

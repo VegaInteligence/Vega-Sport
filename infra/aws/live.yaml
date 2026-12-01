@@ -204,10 +204,11 @@ Resources:
           ReadonlyRootFilesystem: true
           Environment:
             - {Name: V2_LIVE_PROVIDER, Value: !Ref LiveProvider}
+            - {Name: V2_LIVE_EXPOSURE, Value: !Ref LiveExposure}
             - {Name: V2_LIVE_STATE_TABLE, Value: !Ref StateTable}
             - {Name: V2_LIVE_EVENTS_TABLE, Value: !Ref EventsTable}
             - {Name: V2_LIVE_STATS_TABLE, Value: !Ref StatsTable}
-            - {Name: V2_LIVE_EVENTS_HTTP, Value: !GetAtt EventsApi.Dns.Http}
+            - {Name: V2_LIVE_EVENTS_HTTP, Value: !If [IsExposed, !GetAtt EventsApi.Dns.Http, '']}
             - {Name: V2_LIVE_POLL_INTERVAL, Value: !Sub '${LivePollInterval}'}
             - {Name: V2_LIVE_MAX_RPM, Value: !Sub '${LiveMaxRpm}'}
             - {Name: V2_LIVE_DAILY_BUDGET, Value: !Sub '${LiveDailyBudget}'}

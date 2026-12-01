@@ -7,6 +7,7 @@ import json
 import math
 import random
 import re
+import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -88,6 +89,7 @@ class _NoRedirect(HTTPRedirectHandler):
 
 
 MAX_RETRY_AFTER = 30.0
+MAX_RAW_RETRY_AFTER = 86400.0
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 
 
@@ -111,7 +113,8 @@ def _retry_delay(value, *, cap=MAX_RETRY_AFTER):
             delay = max(0.0, (timestamp - datetime.now(timezone.utc)).total_seconds())
         except (ValueError, TypeError, OverflowError):
             return None
-    return min(delay, cap) if cap is not None else delay
+    limit = MAX_RAW_RETRY_AFTER if cap is None else cap
+    return min(delay, limit)
 
 
 def _header(headers, name):
@@ -263,6 +266,7 @@ class PitchClient:
         self._max_retry_after = max_retry_after
         self._max_response_bytes = max_response_bytes
         self._pool = urllib3.PoolManager(num_pools=4, maxsize=max(4, int(pool_maxsize)), retries=False)
+        self._lock = threading.Lock()
         self.requests = 0
 
     def close(self):
@@ -313,7 +317,7 @@ class PitchClient:
                         resp._connection.close()
                 resp.release_conn()
 
-    def fetch(self, endpoint, params=None):
+    def fetch(self, endpoint, params=None, *, timeout=None):
         if not isinstance(endpoint, str) or not any(
             re.fullmatch(pattern, endpoint) for pattern in _ENDPOINTS
         ):
@@ -341,23 +345,30 @@ class PitchClient:
         ):
             raise PitchError("INVALID_PARAMETER")
         url = BASE_URL + endpoint + ("?" + urlencode(params) if params else "")
+        req_timeout = self.timeout if timeout is None else timeout
         for attempt in range(self.retries + 1):
             if self._stop and self._stop():
                 raise PitchError("STOPPED")
-            if self._slowed_at is not None and self._clock() - self._slowed_at >= RECOVER_AFTER:
-                self.interval, self._slowed_at = self._own_interval, None
-            if self.max_requests is not None and self.requests >= self.max_requests:
-                raise PitchError("REQUEST_BUDGET_EXHAUSTED")
-            if self._pacer is not None and self.interval > 0:
-                wait = self._pacer.acquire(self.interval)
+            wait_s = 0.0
+            with self._lock:
+                if self._slowed_at is not None and self._clock() - self._slowed_at >= RECOVER_AFTER:
+                    self.interval, self._slowed_at = self._own_interval, None
+                if self.max_requests is not None and self.requests >= self.max_requests:
+                    raise PitchError("REQUEST_BUDGET_EXHAUSTED")
+                cur_interval = self.interval
+                if self._pacer is None and cur_interval > 0 and self._last is not None:
+                    wait_s = max(0.0, cur_interval - (self._clock() - self._last))
+            if self._pacer is not None and cur_interval > 0:
+                wait = self._pacer.acquire(cur_interval)
                 if wait > 0:
                     self._wait(wait)
-            elif self._last is not None:
-                wait = max(0, self.interval - (self._clock() - self._last))
-                if wait > 0:
-                    self._wait(wait)
-            self._last = self._clock()
-            self.requests += 1
+            elif wait_s > 0:
+                self._wait(wait_s)
+            with self._lock:
+                if self.max_requests is not None and self.requests >= self.max_requests:
+                    raise PitchError("REQUEST_BUDGET_EXHAUSTED")
+                self._last = self._clock()
+                self.requests += 1
             started = self._clock()
 
             def emit(status, code=None, request_id=None):
@@ -384,7 +395,7 @@ class PitchClient:
                             "User-Agent": "VegaSport-V2Pilot/1.0",
                         },
                     ),
-                    self.timeout,
+                    req_timeout,
                 )
             except (URLError, OSError, TimeoutError):
                 emit(None, "TRANSPORT_ERROR")
@@ -472,11 +483,13 @@ class PitchClient:
             if status == 403 and code == "SUBSCRIPTION_SUSPENDED":
                 emit(status, "SUBSCRIPTION_SUSPENDED", request_id)
                 raise PitchError("SUBSCRIPTION_SUSPENDED", status, shape, retry_after=raw_retry_after, quota=quota)
-            if status == 429:
-                self.interval = max(self.interval, 1.0)
-                self._slowed_at = self._clock()
+            if status == 429 and (self._own_interval > 0 or self._pacer is not None):
+                with self._lock:
+                    self.interval = max(self.interval, 1.0)
+                    self._slowed_at = self._clock()
+                    slowed_interval = self.interval
                 if self._pacer is not None:
-                    self._pacer.slow(self.interval, RECOVER_AFTER)
+                    self._pacer.slow(slowed_interval, RECOVER_AFTER)
             if 500 <= status <= 599:
                 safe_code = "HTTP_SERVER_ERROR"
             elif status == 403 and code not in known:

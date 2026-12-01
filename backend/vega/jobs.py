@@ -181,19 +181,34 @@ def ack(conn, job_id, token, *, now=None):
         raise LeaseLost("lease lost")
 
 
-def release(conn, job_id, token, *, now=None, run_after=None):
-    """Return a leased job to pending without recording a failure (clean shutdown or quota/billing deferral)."""
+def release(conn, job_id, token, *, now=None, run_after=None, code=None):
+    """Return a leased job to pending without recording a failure (clean shutdown or quota/billing deferral).
+
+    Returns True iff the leased row matching (job_id, token) was updated.
+    """
+    if code is not None and (not isinstance(code, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code)):
+        raise ValueError("invalid error code")
     instant = _aware(now) if now is not None else datetime.now(timezone.utc)
     if run_after is not None:
-        conn.execute(
-            "UPDATE ops.fetch_jobs SET state='pending',lease_token=NULL,lease_until=NULL,attempts=GREATEST(attempts-1,0),run_after=%s,updated_at=%s WHERE id=%s AND state='leased' AND lease_token=%s",
-            (_aware(run_after), instant, job_id, token),
-        )
-        return
-    conn.execute(
-        "UPDATE ops.fetch_jobs SET state='pending',lease_token=NULL,lease_until=NULL,attempts=GREATEST(attempts-1,0),updated_at=%s WHERE id=%s AND state='leased' AND lease_token=%s",
+        row = conn.execute(
+            """UPDATE ops.fetch_jobs
+               SET state='pending', lease_token=NULL, lease_until=NULL,
+                   attempts=GREATEST(attempts-1,0), run_after=%s,
+                   last_error_code=COALESCE(%s, last_error_code), updated_at=%s
+               WHERE id=%s AND state='leased' AND lease_token=%s
+               RETURNING id""",
+            (_aware(run_after), code, instant, job_id, token),
+        ).fetchone()
+        return row is not None
+    row = conn.execute(
+        """UPDATE ops.fetch_jobs
+           SET state='pending', lease_token=NULL, lease_until=NULL,
+               attempts=GREATEST(attempts-1,0), updated_at=%s
+           WHERE id=%s AND state='leased' AND lease_token=%s
+           RETURNING id""",
         (instant, job_id, token),
-    )
+    ).fetchone()
+    return row is not None
 
 
 def fail(

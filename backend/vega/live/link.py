@@ -13,8 +13,14 @@ from ..sources import normalize
 KICKOFF_TOLERANCE = timedelta(hours=3)
 
 
+def _format_fallback_id(prefix, ident):
+    """Canonical fallback public id when no current PitchAPI key exists (zero-padded to at least 7 digits;
+    never truncates >= 10^7 IDs, avoiding lpad collisions while matching api.public_id for all < 10^7 IDs)."""
+    return f"{prefix}_v{int(ident):07d}"
+
+
 def public_id(conn, kind, ident, prefix):
-    """The id the site knows: the current PitchAPI key, else Vega's own (identical to api.public_id).
+    """The id the site knows: the current PitchAPI key, else Vega's own (identical to api.public_id for < 10^7).
 
     Intentionally does NOT follow merged_into on match team columns so event.teamId === match.home.id
     stays aligned with api.fixtures (144_edition_artwork_reads.sql).
@@ -25,7 +31,7 @@ def public_id(conn, kind, ident, prefix):
         "SELECT provider_key FROM core.provider_ids WHERE entity_type=%s AND entity_id=%s AND provider='pitchapi' AND is_current",
         (kind, ident),
     ).fetchone()
-    return row[0] if row else f"{prefix}_v{ident:07d}"
+    return row[0] if row else _format_fallback_id(prefix, ident)
 
 
 def _spellings(conn, team):
@@ -147,7 +153,8 @@ def players_by_keys(conn, provider, keys):
         return {}
     rows = conn.execute(
         """SELECT pi.provider_key,
-                  coalesce(pub.provider_key, 'p_v' || lpad(coalesce(p.merged_into, pi.entity_id)::text, 7, '0')) AS pub_id,
+                  pub.provider_key,
+                  coalesce(p.merged_into, pi.entity_id) AS canon_id,
                   pi.is_current
            FROM core.provider_ids pi
            JOIN core.players p ON p.id = pi.entity_id
@@ -163,7 +170,7 @@ def players_by_keys(conn, provider, keys):
         (provider, clean),
     ).fetchall()
     resolved = {}
-    for provider_key, pub_id, _ in rows:
+    for provider_key, pub_key, canon_id, _ in rows:
         if provider_key not in resolved:
-            resolved[provider_key] = pub_id
+            resolved[provider_key] = pub_key if pub_key else _format_fallback_id("p", canon_id)
     return resolved

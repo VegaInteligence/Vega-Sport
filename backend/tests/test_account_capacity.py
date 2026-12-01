@@ -49,7 +49,8 @@ class AccountCapacityTest(unittest.TestCase):
     def test_the_five_logins_fit_the_instance(self):
         self.assertEqual(set(migrate.LOGINS), {"collect", "calc", "read", "account", "panna"})
         self.assertEqual(migrate.CONNECTION_LIMITS["panna"], 4)
-        self.assertEqual(sum(migrate.CONNECTION_LIMITS.values()), 100)
+        self.assertEqual(migrate.CONNECTION_LIMITS["collect"], 10)
+        self.assertEqual(sum(migrate.CONNECTION_LIMITS.values()), 104)
         self.assertLessEqual(sum(migrate.CONNECTION_LIMITS.values()), 200)
 
     def test_front_and_store_memory_is_1024(self):

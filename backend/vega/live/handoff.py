@@ -39,7 +39,7 @@ def _read_core_snapshot(conn, match_id):
                WHERE e.season_id = %s AND e.match_id = %s
                  AND e.event_type = 'goal'
                  AND (e.period IS NULL OR e.period <> 'penalties')
-               ORDER BY e.seq""",
+               ORDER BY coalesce(e.minute, 999), coalesce(e.minute_added, 0), e.seq""",
             (season, match_id),
         ).fetchall()
     penalty_score = (home_pen, away_pen) if (home_pen is not None or away_pen is not None) else None
@@ -56,9 +56,18 @@ def _read_core_snapshot(conn, match_id):
     }
 
 
+def _require_idle_connection(conn):
+    info = getattr(conn, "info", None)
+    if info is not None:
+        tx_status = getattr(info, "transaction_status", None)
+        if tx_status is not None and tx_status != 0:
+            raise RuntimeError("HANDOFF_REQUIRES_IDLE_CONNECTION")
+
+
 def core_view(conn, match_id):
     """Coherent REPEATABLE READ snapshot of core state for match_id: final score, coverage,
     revision, penalty shootout score, and non-shootout goals as (team_id, minute, player_id)."""
+    _require_idle_connection(conn)
     info = getattr(conn, "info", None)
     idle = info is not None and getattr(info, "transaction_status", None) == 0
     if idle and hasattr(conn, "transaction"):
@@ -160,6 +169,7 @@ def discrepancies(state, events, view, public=None, *, log=None):
 
 def reconcile_discrepancies(conn, match_id, provider, found, now):
     """Atomically upsert current discrepancies and delete obsolete fields resolved by later core edits."""
+    _require_idle_connection(conn)
     fields = [field for field, _, _ in found]
     with conn.transaction():
         for field, live, final in found:

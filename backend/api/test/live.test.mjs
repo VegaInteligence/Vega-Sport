@@ -30,7 +30,8 @@ const read = {
   events: async (id) => tables.events[id] ?? [],
   stats: async (id) => tables.stats[id] ?? [],
 };
-const handle = createLiveHandler(read, { clock: () => NOW });
+const PUBLIC_CONFIG = { provider: "replay", exposure: "public" };
+const handle = createLiveHandler(read, { clock: () => NOW, config: PUBLIC_CONFIG });
 const get = async (path, method = "GET") => {
   const response = await handle(new Request("https://api.test" + path, { method }));
   return { response, body: method === "HEAD" ? null : await response.json() };
@@ -80,12 +81,28 @@ test("one revision only: items newer than the state are read again, persistent r
     events: async () => softRemoved,
     stats: async () => tables.stats.m_live01,
   };
-  const racingHandler = createLiveHandler(behind, { clock: () => NOW, retryDelayMs: 0 });
+  const racingHandler = createLiveHandler(behind, { clock: () => NOW, config: PUBLIC_CONFIG, retryDelayMs: 0 });
   const raced = await racingHandler(new Request("https://api.test/live/matches/m_live01"));
   assert.equal(reads, 4);
   assert.equal(raced.status, 503);
   assert.equal(raced.headers.get("cache-control"), "no-store");
   assert.equal(raced.headers.get("retry-after"), "1");
+  // Removed tombstone at revision <= state.revision is excluded, while removed tombstone at revision > state.revision triggers 503.
+  const removedCurrent = {
+    state: async () => ({ ...tables.state.m_live01, revision: 6, generation: 2 }),
+    events: async () => [
+      { match: "m_live01", seq: 1, revision: 2, generation: 2, event_type: "goal", minute: 9, team_id: "t_lyon01", is_cancelled: false, expires_at: later },
+      { match: "m_live01", seq: 2, revision: 6, generation: 2, event_type: "yellow_card", minute: 40, team_id: "t_psg001", is_cancelled: false, removed: true, expires_at: later },
+      // Old-generation rev-9 leftover child MUST be ignored so re-tracked match at rev 0..6 never returns 503 (P1-13)!
+      { match: "m_live01", seq: 99, revision: 9, generation: 1, event_type: "goal", minute: 88, team_id: "t_psg001", is_cancelled: false, expires_at: NOW / 1000 - 10 },
+    ],
+    stats: async () => [{ match: "m_live01", team_id: "t_lyon01", revision: 4, generation: 2, possession_pct: 52, expires_at: later }],
+  };
+  const cleanGenHandler = createLiveHandler(removedCurrent, { clock: () => NOW, config: PUBLIC_CONFIG, retryDelayMs: 0 });
+  const cleanGenRes = await cleanGenHandler(new Request("https://api.test/live/matches/m_live01"));
+  assert.equal(cleanGenRes.status, 200);
+  const cleanGenBody = await cleanGenRes.json();
+  assert.deepEqual(cleanGenBody.events.map((e) => e.seq), [1], "removed tombstone and prior-generation items must be excluded");
   // Staging cold-start state also returns retryable 503 no-store across 4 attempts.
   let stageReads = 0;
   const stagingHandler = createLiveHandler(
@@ -94,7 +111,7 @@ test("one revision only: items newer than the state are read again, persistent r
       events: async () => [],
       stats: async () => [],
     },
-    { clock: () => NOW, retryDelayMs: 0 },
+    { clock: () => NOW, config: PUBLIC_CONFIG, retryDelayMs: 0 },
   );
   const staged = await stagingHandler(new Request("https://api.test/live/matches/m_live01"));
   assert.equal(stageReads, 4);
@@ -114,12 +131,18 @@ test("the live settings & exposure gating: shadow mode hides both /live/config a
   // The provider is never named (no answer names a source).
   const { provider, ...browser } = settings;
   assert.deepEqual(await answer.json(), { enabled: true, ...browser });
-  // Stage 1A Shadow Mode (exposure: "off") disables /live/config AND returns 404 on /live/matches/{id} (PL-27).
+  // Stage 1A Shadow Mode (exposure: "off") OR omitted exposure/provider fails closed on BOTH routes (PL-27 / P2-08).
   const shadow = createLiveHandler(read, { clock: () => NOW, config: { ...settings, exposure: "off" } });
   assert.deepEqual(await (await shadow(new Request("https://api.test/live/config"))).json(), { enabled: false });
   assert.equal((await shadow(new Request("https://api.test/live/matches/m_live01"))).status, 404);
+  const omittedExposure = createLiveHandler(read, { clock: () => NOW, config: settings });
+  assert.deepEqual(await (await omittedExposure(new Request("https://api.test/live/config"))).json(), { enabled: false });
+  assert.equal((await omittedExposure(new Request("https://api.test/live/matches/m_live01"))).status, 404);
+  const noProvider = createLiveHandler(read, { clock: () => NOW, config: { exposure: "public" } });
+  assert.equal((await noProvider(new Request("https://api.test/live/matches/m_live01"))).status, 404);
   // A provider without its settings is no provider: nothing to subscribe to.
-  assert.deepEqual(liveConfig({ ...settings, key: "" }), { enabled: false });
+  assert.deepEqual(liveConfig({ ...settings, exposure: "public", key: "" }), { enabled: false });
+  assert.deepEqual(liveConfig({ ...settings }), { enabled: false });
   assert.deepEqual(liveConfig({ ...settings, exposure: "off" }), { enabled: false });
   assert.equal((await get("/live/config?x=1")).response.status, 400);
   assert.equal((await get("/live/config", "POST")).response.status, 405);

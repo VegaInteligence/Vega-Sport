@@ -43,6 +43,7 @@ class Fixture:
     away_canon_id: int | None = None
     core_source: str | None = None
     is_neutral: bool = False
+    is_current_season: bool = True
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,8 @@ class Event:
     related_player_key: str | None = None  # the assist, or the player coming off
     player_name: str | None = None
     is_cancelled: bool = False
+    # Internal-only normalizer hint: True only for an ambiguous penalty event (neither score nor missed/saved detail).
+    unclassified_penalty: bool = False
 
     def __post_init__(self):
         _check(isinstance(self.provider_event_id, str) and 0 < len(self.provider_event_id) <= 80, "event id")
@@ -73,6 +76,7 @@ class Event:
         _check(self.side is None or self.side in SIDES, "event side")
         _check(self.period is None or self.period in PERIODS, "event period")
         _check(isinstance(self.is_cancelled, bool), "event cancelled")
+        _check(isinstance(self.unclassified_penalty, bool), "event unclassified_penalty")
         _check(_number(self.minute) and _number(self.minute_added), "event minute")
 
 

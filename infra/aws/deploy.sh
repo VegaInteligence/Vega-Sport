@@ -248,6 +248,16 @@ MIGRATE_ROUNDS=${MIGRATE_WAIT_ROUNDS:-6}
 case "$MIGRATE_ROUNDS" in [1-9]|[1-9][0-9]) ;; *) echo "MIGRATE_WAIT_ROUNDS is 1 to 99" >&2; exit 1 ;; esac
 case "${BACKFILL_DESIRED_COUNT:-}" in ""|0|1) ;; *) echo "BACKFILL_DESIRED_COUNT is 0 or 1" >&2; exit 1 ;; esac
 case "${WAF_PROBES:-}" in ""|auto|on|off) ;; *) echo "WAF_PROBES is auto, on or off" >&2; exit 1 ;; esac
+# GH348 (Astra P2-09): validate live parameters strictly as whole numbers / allowed enums before any AWS call.
+case "${LIVE_PROVIDER:-}" in ""|pitchapi) ;; *) echo "LIVE_PROVIDER is empty or pitchapi" >&2; exit 1 ;; esac
+case "${LIVE_EXPOSURE:-}" in ""|off|public) ;; *) echo "LIVE_EXPOSURE is off or public" >&2; exit 1 ;; esac
+for _live_num in LIVE_POLL_INTERVAL LIVE_MAX_RPM LIVE_DAILY_BUDGET LIVE_QUOTA_RESERVE; do
+  _live_val=${!_live_num:-}
+  if [ -n "$_live_val" ] && ! [[ "$_live_val" =~ ^[0-9]+$ ]]; then
+    echo "deploy: $_live_num must be a whole integer (got '$_live_val'); nothing is changed" >&2
+    exit 1
+  fi
+done
 # VI-135: what this run deploys: all (the default), api, worker, alerts or auto. A partial run refuses what it would
 # not do rather than leave it undone in silence.
 if [ "$COMPONENTS" = worker ] || [ "$COMPONENTS" = api ] || [ "$COMPONENTS" = alerts ]; then
@@ -861,8 +871,19 @@ on_exit_partial() {
 if [ "$COMPONENTS" = all ]; then trap on_exit EXIT; else trap on_exit_partial EXIT; fi
 trap 'exit 130' INT TERM HUP
 take_state
-# VI-135: auto mode resolves to none, api, worker, alerts or safely falls back to all from committed git diffs against
-# the deployed commits recorded in state.json (infra/aws/deploy_components.py).
+live_param() {
+  if call cloudformation describe-stacks --stack-name vega-v2-live --query "Stacks[0].Parameters[?ParameterKey=='$1'].ParameterValue" --output text; then
+    [ "$AWS_OUT" = None ] && AWS_OUT=
+    printf '%s' "$AWS_OUT"
+  elif [ "$AWS_CODE" = ValidationError ] && [[ $AWS_ERROR == *"does not exist"* ]]; then
+    printf ''
+  else
+    echo "deploy: the stack vega-v2-live could not be read ($AWS_CODE): nothing is changed" >&2
+    exit 1
+  fi
+}
+# VI-135: auto mode resolves to none, api, worker, alerts or safely falls back to all from committed git diffs and
+# bidirectional live-config digest stored in state.json (zero extra CloudFormation describe-stacks calls).
 if [ "$COMPONENTS" = auto ]; then
   auto_flags=()
   inherited && auto_flags=(--inherited)
@@ -870,6 +891,7 @@ if [ "$COMPONENTS" = auto ]; then
     --git-dir "${VEGA_V2_DEPLOY_GIT_DIR:-}" --target "$TAG" \
     --deployed-all "$STATE_DEPLOYED_ALL" --deployed-api "$STATE_DEPLOYED_API" \
     --deployed-worker "$STATE_DEPLOYED_WORKER" --deployed-alerts "$STATE_DEPLOYED_ALERTS" \
+    --deployed-live-sha "$STATE_DEPLOYED_LIVE_SHA" \
     --waf-mode "${WAF_MODE:-}" --waf-probes "${WAF_PROBES:-}" --worker-count "$COUNT" \
     --backfill-count "${BACKFILL_DESIRED_COUNT:-}" --import-archives "${IMPORT_ARCHIVES:-false}" \
     --live-provider "${LIVE_PROVIDER:-}" --live-exposure "${LIVE_EXPOSURE:-}" \
@@ -1152,7 +1174,7 @@ echo "== 1. Database vega-football-db-postgres (about 10 minutes the first time)
 PRIOR_SQL_SHA=$STATE_DEPLOYED_SQL_SHA
 PRIOR_LOGINS_SHA=$STATE_DEPLOYED_LOGINS_SHA
 PRIOR_DEPLOYED_ALL=$STATE_DEPLOYED_ALL
-set_state deployed.all=dirty deployed.sql_sha=dirty deployed.logins_sha=dirty
+set_state deployed.all=dirty deployed.sql_sha=dirty deployed.logins_sha=dirty deployed.live_sha=dirty
 # Account=true once the account is on (its store's security group); unset, the stack keeps its value.
 database=(); [ "$ACCOUNT" = on ] && database=(--parameter-overrides Account=true)
 stack vega-v2-database database.yaml ${database[@]+"${database[@]}"}
@@ -1297,21 +1319,58 @@ quiesce_daily_tasks() {
     [ "$found" = false ] && return 0
   done
 }
+disable_live_stack() {
+  local live_keys cur_provider params=() key
+  if ! call cloudformation describe-stacks --stack-name vega-v2-live --query 'Stacks[0].Parameters[].ParameterKey' --output text; then
+    if [ "$AWS_CODE" = ValidationError ] && [[ $AWS_ERROR == *"does not exist"* ]]; then
+      return 0
+    fi
+    echo "deploy: the stack vega-v2-live could not be read ($AWS_CODE): $AWS_ERROR" >&2
+    return 1
+  fi
+  live_keys=$AWS_OUT
+  [ -z "$live_keys" ] || [ "$live_keys" = None ] && return 0
+  cur_provider=$(live_param LiveProvider)
+  if [ -z "$cur_provider" ]; then
+    return 0
+  fi
+  echo "deploy: disabling vega-v2-live schedule before blocking migrations (was LiveProvider=$cur_provider)"
+  for key in $live_keys; do
+    if [ "$key" = LiveProvider ]; then
+      params+=("ParameterKey=LiveProvider,ParameterValue=")
+    elif [ "$key" = LiveExposure ]; then
+      params+=("ParameterKey=LiveExposure,ParameterValue=off")
+    else
+      params+=("ParameterKey=$key,UsePreviousValue=true")
+    fi
+  done
+  if call cloudformation update-stack ${role[@]+"${role[@]}"} --stack-name vega-v2-live --use-previous-template --capabilities CAPABILITY_IAM --parameters "${params[@]}"; then
+    aws cloudformation wait stack-update-complete --stack-name vega-v2-live
+  elif [ "$AWS_CODE" = ValidationError ] && [[ $AWS_ERROR == *"No updates are to be performed"* ]]; then
+    return 0
+  else
+    echo "deploy: the live stack could not be disabled ($AWS_CODE): $AWS_ERROR" >&2
+    return 1
+  fi
+}
 wait_live_ingestor_stopped() {
   local deadline now_s running poll_s wait_s
   wait_s=${LIVE_STOP_WAIT_SECONDS:-45}
   poll_s=${LIVE_STOP_POLL_SECONDS:-3}
   deadline=$(( $(date +%s) + wait_s ))
   while true; do
-    running=$(aws ecs list-tasks --cluster vega-v2 --family vega-v2-live --desired-status RUNNING \
-      --query 'taskArns' --output text 2>/dev/null || true)
+    if ! running=$(aws ecs list-tasks --cluster vega-v2 --family vega-v2-live --desired-status RUNNING \
+      --query 'taskArns' --output text); then
+      echo "deploy: could not verify live ingestor tasks stopped (aws ecs list-tasks failed)" >&2
+      return 1
+    fi
     if [ -z "$running" ] || [ "$running" = None ]; then
       return 0
     fi
     now_s=$(date +%s)
     if [ "$now_s" -ge "$deadline" ]; then
       echo "deploy: live ingestor task(s) still running after ${wait_s}s: $running" >&2
-      return 0
+      return 1
     fi
     sleep "$poll_s"
   done
@@ -1329,6 +1388,7 @@ if [ "$STOP" = true ]; then
     --parameter-overrides ImageTag="$IMAGE" TaskImageTag="$IMAGE" DesiredCount=0 BackfillDesiredCount=0 "${worker[@]}"
   quiesce_daily_tasks
   if [ "$FRESH" = false ]; then
+    disable_live_stack
     wait_live_ingestor_stopped
   fi
   set_state unsafe=true
@@ -1641,6 +1701,10 @@ if [ "$COMPONENTS" = api ]; then
   release_state --done deployed.api="$TAG"
 else
   sql_sha=$(python3 infra/aws/deploy_components.py sql-digest)
-  release_state --done deployed.all="$TAG" deployed.api="$TAG" deployed.worker="$TAG" deployed.alerts="$TAG" deployed.sql_sha="$sql_sha" deployed.logins_sha="$LOGINS_SHA"
+  live_sha=$(python3 infra/aws/deploy_components.py live-digest \
+    --live-provider "${LIVE_PROVIDER:-}" --live-exposure "${LIVE_EXPOSURE:-}" \
+    --live-poll-interval "${LIVE_POLL_INTERVAL:-}" --live-max-rpm "${LIVE_MAX_RPM:-}" \
+    --live-daily-budget "${LIVE_DAILY_BUDGET:-}" --live-quota-reserve "${LIVE_QUOTA_RESERVE:-}")
+  release_state --done deployed.all="$TAG" deployed.api="$TAG" deployed.worker="$TAG" deployed.alerts="$TAG" deployed.sql_sha="$sql_sha" deployed.logins_sha="$LOGINS_SHA" deployed.live_sha="$live_sha"
 fi
 echo "done"

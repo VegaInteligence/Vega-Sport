@@ -101,7 +101,7 @@ test("GH146-a: public non-immutable cached answers carry stale-while-revalidate 
       events: async () => [],
       stats: async () => [],
     },
-    { clock: () => now, config: {} },
+    { clock: () => now, config: { provider: "replay", exposure: "public" } },
   );
   // /live/config has ttl=60 -> stale-while-revalidate=300; /live/matches/* has ttl=2 -> no SWR.
   const cfg = await live(new Request("https://api.test/live/config"));
@@ -127,7 +127,7 @@ test("GH151-a & GH156-a: deterministic 404 is briefly cached (60s API, 30s live)
 
   const live = createLiveHandler(
     { state: async () => null, events: async () => [], stats: async () => [] },
-    { clock: () => Date.now(), config: {} },
+    { clock: () => Date.now(), config: { provider: "replay", exposure: "public" } },
   );
   const noLive = await live(new Request("https://api.test/live/matches/m_aaaaaa"));
   assert.equal(noLive.status, 404);

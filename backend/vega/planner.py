@@ -320,10 +320,18 @@ def observe(conn, match_id, *, kickoff_at, status, now):
         (match_id, next_at, new_state, status, kickoff_at, instant),
     )
     if next_at is not None:
-        # A moved kickoff moves the pending check too, instead of one wasted call.
+        # A moved kickoff moves the pending check too, instead of one wasted call, while preserving
+        # any provider-imposed quota/billing deferral floor (GH #348 / P1-18).
         conn.execute(
-            "UPDATE ops.fetch_jobs SET run_after=%s, updated_at=%s WHERE family='summary' AND entity_type='match' AND entity_id=%s AND state='pending'",
-            (next_at, instant, match_id),
+            """UPDATE ops.fetch_jobs
+               SET run_after = CASE
+                     WHEN last_error_code IN ('DAILY_QUOTA_EXCEEDED', 'SUBSCRIPTION_SUSPENDED')
+                     THEN GREATEST(run_after, %s)
+                     ELSE %s
+                   END,
+                   updated_at = %s
+               WHERE family='summary' AND entity_type='match' AND entity_id=%s AND state='pending'""",
+            (next_at, next_at, instant, match_id),
         )
     return new_state
 
