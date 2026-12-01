@@ -1,6 +1,7 @@
 "use client";
 import React, { useMemo, useState } from "react";
 import { Segments, Skeleton } from "./UI.jsx";
+import SelectPill from "./SelectPill.jsx";
 import { Hint } from "./Hint.jsx";
 import { explain } from "../services/glossary.js";
 import {
@@ -331,17 +332,19 @@ function Distribution({ sections, metrics }) {
             ]),
           ]}
         />
-        <label className={s.control} style={{ display: "flex", gap: 8 }}>
-          {td("player.adv.sort")}
-          <select
+        <div className={s.control} style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <span>{td("player.adv.sort")}</span>
+          <SelectPill
+            label={td("player.adv.sort")}
             value={sort}
-            onChange={(event) => setSort(event.target.value)}
-          >
-            <option value="family">{td("player.adv.sortFamily")}</option>
-            <option value="desc">{td("player.adv.sortDesc")}</option>
-            <option value="asc">{td("player.adv.sortAsc")}</option>
-          </select>
-        </label>
+            onChange={setSort}
+            options={[
+              { value: "family", label: td("player.adv.sortFamily") },
+              { value: "desc", label: td("player.adv.sortDesc") },
+              { value: "asc", label: td("player.adv.sortAsc") },
+            ]}
+          />
+        </div>
       </div>
       <section className={s.panel}>
         <div className={s.distRows}>
@@ -417,21 +420,20 @@ export default function PlayerAdvancedStats({
               : td("player.posPitch.unknown")}
           </strong>
         </div>
-        <label className={s.control}>
-          {td("player.cohort.minMinutes")}
-          <select
+        <div className={s.control}>
+          <span>{td("player.cohort.minMinutes")}</span>
+          <SelectPill
+            label={td("player.cohort.minMinutes")}
             value={minMinutes}
-            onChange={(event) => onMinMinutes(Number(event.target.value))}
-          >
-            {[...new Set([...MINUTES, minMinutes])]
+            onChange={(value) => onMinMinutes(Number(value))}
+            options={[...new Set([...MINUTES, minMinutes])]
               .sort((a, b) => a - b)
-              .map((value) => (
-                <option key={value} value={value}>
-                  {value} min
-                </option>
-              ))}
-          </select>
-        </label>
+              .map((value) => ({
+                value,
+                label: `${value} min`,
+              }))}
+          />
+        </div>
         <div className={s.control}>
           {td("player.adv.unit")}
           <Segments

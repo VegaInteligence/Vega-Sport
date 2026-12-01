@@ -20,6 +20,12 @@
 //               updates trigger text and club count.
 //  C5           Competition page round SelectPill (#matchday-choice) opens its panel and picking another round
 //               updates the displayed round.
+//  P1           Player profile advanced & compare views (/joueurs?id=...&playerView=advanced|compare):
+//               0 `main select`, >= 2 `.select-pill` triggers in advanced (Minutes minimum + Distribution Tri),
+//               choosing a SelectPill option updates trigger text, and >= 1 visible `main input[type="search"]`
+//               on compare passing the borderless 999 px pill / transparent input invariant.
+//  P2 (390 px)  Player advanced view: 0 px page-level sideways scroll on each sub-view
+//               (Synthèse du rôle, Télémétrie, Distribution complète).
 //  X1           Zero uncaught page errors.
 //
 //   node tests/e2e/ui-homogeneity.e2e.mjs <base url> <evidence dir>
@@ -455,6 +461,129 @@ try {
         optCount > 1 && chosenText !== beforeLabel && afterLabel === chosenText);
     });
 
+    await context.close();
+  }
+
+  // ---------- P1 (Player profile advanced selects & compare search) ----------
+  {
+    const { context, page } = await makeContext({ width: 1440, height: 900 });
+    await run("P1", async () => {
+      const playerId = "p_1aV8Nj";
+      await page.goto(`${base}/joueurs?id=${playerId}&playerView=advanced`, { waitUntil: "load", timeout: 120000 });
+      const advSection = page.locator('main section[aria-label="Statistiques avancées"]').first();
+      await advSection.waitFor({ state: "visible", timeout: 45000 });
+      await page.waitForFunction(() => {
+        const sec = document.querySelector('main section[aria-label="Statistiques avancées"]');
+        if (!sec) return false;
+        const text = sec.textContent || "";
+        return !/en cours de chargement/i.test(text);
+      }, { timeout: 45000 }).catch(() => {});
+      await page.waitForTimeout(400);
+
+      const distBtn = advSection.locator('.segmented-control button').filter({ hasText: /Distribution/i }).first();
+      const hasDistTab = await distBtn.isVisible().catch(() => false);
+      if (hasDistTab) {
+        await distBtn.click();
+        await page.waitForTimeout(300);
+      }
+
+      const advControls = await inspectRouteControls(page, `/joueurs?id=${playerId}&playerView=advanced`);
+      const advPills = await advSection.locator(".select-pill").count();
+
+      let pickerChanged = false;
+      let pickerTrace = null;
+      if (advPills >= 1) {
+        const trigger = advSection.locator(".select-pill").first();
+        const beforeText = (await trigger.innerText()).trim();
+        await trigger.click();
+        const dialog = page.locator("dialog[open]");
+        await dialog.waitFor({ state: "visible", timeout: 8000 });
+        const target = dialog.locator('.select-pill-option[aria-pressed="false"]').first();
+        const chosenText = (await target.innerText()).trim();
+        await target.click();
+        await page.waitForTimeout(300);
+        const afterText = (await trigger.innerText()).trim();
+        pickerChanged = chosenText !== beforeText && afterText === chosenText;
+        pickerTrace = { beforeText, chosenText, afterText };
+      }
+      await page.screenshot({ path: join(out, "p1-player-advanced-1440.png") });
+
+      await page.goto(`${base}/joueurs?id=${playerId}&playerView=compare`, { waitUntil: "load", timeout: 120000 });
+      await page.locator('main input[type="search"]').first().waitFor({ state: "visible", timeout: 45000 });
+      await page.waitForTimeout(400);
+      const cmpControls = await inspectRouteControls(page, `/joueurs?id=${playerId}&playerView=compare`);
+      const cmpVisibleSearches = await page.evaluate(() => {
+        return [...document.querySelectorAll('main input[type="search"]')].filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== "hidden";
+        }).length;
+      });
+      await page.screenshot({ path: join(out, "p1-player-compare-1440.png") });
+
+      const actual = {
+        playerId,
+        hasDistTab,
+        advSelects: advControls.selects,
+        advPills,
+        pickerChanged,
+        pickerTrace,
+        cmpSelects: cmpControls.selects,
+        cmpVisibleSearches,
+        cmpBadSearches: cmpControls.badSearches,
+      };
+      check(
+        "P1",
+        "Player advanced (0 select, >=2 SelectPill, option change works) & compare (>=1 search pill, 0 badSearches)",
+        actual,
+        hasDistTab &&
+          advControls.selects.length === 0 &&
+          advPills >= 2 &&
+          pickerChanged &&
+          cmpControls.selects.length === 0 &&
+          cmpVisibleSearches >= 1 &&
+          cmpControls.badSearches.length === 0,
+      );
+    });
+    await context.close();
+  }
+
+  // ---------- P2 (Phone 390 player advanced view: 0 px sideways scroll on every sub-view) ----------
+  {
+    const { context, page } = await makeContext({ width: 390, height: 844 });
+    await run("P2", async () => {
+      const playerId = "p_1aV8Nj";
+      await page.goto(`${base}/joueurs?id=${playerId}&playerView=advanced`, { waitUntil: "load", timeout: 120000 });
+      const advSection = page.locator('main section[aria-label="Statistiques avancées"]').first();
+      await advSection.waitFor({ state: "visible", timeout: 45000 });
+      await page.waitForFunction(() => {
+        const sec = document.querySelector('main section[aria-label="Statistiques avancées"]');
+        if (!sec) return false;
+        const text = sec.textContent || "";
+        return !/en cours de chargement/i.test(text);
+      }, { timeout: 45000 }).catch(() => {});
+      await page.waitForTimeout(400);
+
+      const subBtns = advSection.locator(".segmented-control button").filter({ hasText: /Synthèse|Télémétrie|Distribution/i });
+      const count = await subBtns.count();
+      const subViews = [];
+      for (let i = 0; i < count; i++) {
+        const btn = subBtns.nth(i);
+        const label = (await btn.innerText()).trim();
+        await btn.click();
+        await page.waitForTimeout(300);
+        const overflowX = await page.evaluate(
+          () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        );
+        subViews.push({ label, overflowX });
+      }
+      await page.screenshot({ path: join(out, "p2-player-advanced-390.png") });
+      check(
+        "P2",
+        "390 px player advanced view: >= 3 sub-views with 0 px page-level sideways scroll on each",
+        { count, subViews },
+        count >= 3 && subViews.every((v) => v.overflowX <= 0),
+      );
+    });
     await context.close();
   }
 
