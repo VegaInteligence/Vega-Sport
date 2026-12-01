@@ -3755,6 +3755,50 @@ class PannaDataNativeE2ETest(unittest.TestCase):
                         self.db.execute("SELECT count(*) FROM core.shots WHERE season_id=2025 AND match_id=%s", (m_ret_ev,)).fetchone()[0],
                         1,
                     )
+                    # load_match_actions: mixed current + retired stream keeps ONLY current (0 duplicate event_id),
+                    # AND replaying a retired-only action with NULL event_id is idempotent (0 duplicate NULL-ID rows)!
+                    from vega.panna.ingest import load_match_actions
+                    p_act_null = Path(td) / "retired-null-actions.parquet"
+                    pq.write_table(
+                        pa.table({
+                            "match_id": ["op_ev_ret"],
+                            "event_id": pa.array([None], type=pa.int64()),
+                            "type_id": [1],
+                            "period_id": [1],
+                            "minute": [12],
+                            "second": [5],
+                            "outcome": [1],
+                            "x": [42.5],
+                            "y": [51.25],
+                        }),
+                        p_act_null,
+                    )
+                    self.assertEqual(load_match_actions(self.db, p_act_null), (1, 1))
+                    self.assertEqual(load_match_actions(self.db, p_act_null), (1, 0))
+                    self.assertEqual(
+                        self.db.execute("SELECT count(*) FROM core.match_actions WHERE season_id=2025 AND match_id=%s", (m_ret_ev,)).fetchone()[0],
+                        1,
+                    )
+                    p_act_mix = Path(td) / "mixed-actions.parquet"
+                    pq.write_table(
+                        pa.table({
+                            "match_id": ["op_ev_ret", "op_ev_cur"],
+                            "event_id": [88001, 88001],
+                            "type_id": [1, 1],
+                            "period_id": [1, 1],
+                            "minute": [20, 20],
+                            "second": [0, 0],
+                            "outcome": [1, 1],
+                            "x": [50.0, 50.0],
+                            "y": [50.0, 50.0],
+                        }),
+                        p_act_mix,
+                    )
+                    self.assertEqual(load_match_actions(self.db, p_act_mix), (2, 1))
+                    self.assertEqual(
+                        self.db.execute("SELECT event_id FROM core.match_actions WHERE season_id=2025 AND match_id=%s", (m_ret_ev,)).fetchall(),
+                        [(88001,)],
+                    )
             finally:
                 self.db.execute("RESET ROLE")
 

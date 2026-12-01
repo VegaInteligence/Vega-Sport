@@ -1253,6 +1253,20 @@ def load_match_actions(conn, path: Path) -> tuple[int, int]:
     written = 0
     ordinals: dict[int, int] = defaultdict(int)
     cleared_matches: set[tuple[int, int]] = set()
+    current_key_matches_seen: set[tuple[int, int]] = set()
+
+    def _null_action_sig(team_id, player_id, type_code, period_code, minute, second, outcome_code, x, y):
+        return (
+            team_id,
+            player_id,
+            type_code,
+            period_code,
+            minute,
+            second,
+            outcome_code,
+            round(float(x), 4) if x is not None else None,
+            round(float(y), 4) if y is not None else None,
+        )
 
     for batch in pf.iter_batches(batch_size=BATCH_SIZE):
         cols = batch.to_pydict()
@@ -1273,6 +1287,7 @@ def load_match_actions(conn, path: Path) -> tuple[int, int]:
             batch_matches.add((sid, vmid))
             if not is_ret:
                 current_key_matches.add((sid, vmid))
+                current_key_matches_seen.add((sid, vmid))
 
             otid = safe_str(cols["team_id"][i]) if "team_id" in cols else None
             opid = safe_str(cols["player_id"][i]) if "player_id" in cols else None
@@ -1339,21 +1354,30 @@ def load_match_actions(conn, path: Path) -> tuple[int, int]:
                             if new_m in live_targets:
                                 remap[old_m] = new_m
 
-            # Any match receiving redirected OR retired-key rows MUST append distinct actions rather than wiping existing history!
+            # Any match receiving redirected OR retired-only rows MUST append distinct actions rather than wiping existing history!
+            # When a match ALREADY has current-key rows in this file, drop retired-key rows completely so streams never double-count.
             append_targets: set[tuple[int, int]] = set()
+            has_mixed_retired = False
             for r, is_ret in zip(rows, row_is_retired):
                 m = r[1]
                 sid_r = r[9]
                 if m in remap:
-                    append_targets.add((sid_r, remap[m]))
-                elif is_ret and m in live_mids and (sid_r, m) not in current_key_matches:
-                    append_targets.add((sid_r, m))
+                    if is_ret and (sid_r, remap[m]) in current_key_matches_seen:
+                        has_mixed_retired = True
+                    else:
+                        append_targets.add((sid_r, remap[m]))
+                elif is_ret and m in live_mids:
+                    if (sid_r, m) in current_key_matches_seen:
+                        has_mixed_retired = True
+                    else:
+                        append_targets.add((sid_r, m))
 
-            if missing_mids or append_targets:
+            if missing_mids or append_targets or has_mixed_retired:
                 # NEVER clear an append target (preserves existing canonical actions like event_id 90001!)
                 eff_clear = {(s, m) for s, m in to_clear if m in live_mids and (s, m) not in append_targets}
                 append_ord: dict[tuple[int, int], int] = {}
                 append_evids: dict[tuple[int, int], set[int]] = {}
+                append_null_sigs: dict[tuple[int, int], set[tuple]] = {}
                 for sid_t, mid_t in sorted(append_targets):
                     max_o = conn.execute(
                         "SELECT coalesce(max(ordinal), -1) FROM core.match_actions WHERE season_id = %s AND match_id = %s",
@@ -1367,6 +1391,15 @@ def load_match_actions(conn, path: Path) -> tuple[int, int]:
                             (sid_t, mid_t),
                         ).fetchall()
                     }
+                    append_null_sigs[(sid_t, mid_t)] = {
+                        _null_action_sig(*sig)
+                        for sig in conn.execute(
+                            """SELECT team_id, player_id, type_code, period_code, minute, second, outcome_code, x, y
+                               FROM core.match_actions
+                               WHERE season_id = %s AND match_id = %s AND event_id IS NULL""",
+                            (sid_t, mid_t),
+                        ).fetchall()
+                    }
                 eff_rows = []
                 for r, is_ret in zip(rows, row_is_retired):
                     m = r[1]
@@ -1374,21 +1407,35 @@ def load_match_actions(conn, path: Path) -> tuple[int, int]:
                     if m in remap:
                         nm = remap[m]
                         key_t = (sid_r, nm)
-                        if r[0] is not None and r[0] in append_evids[key_t]:
+                        if is_ret and key_t in current_key_matches_seen:
                             continue
                         if r[0] is not None:
+                            if r[0] in append_evids[key_t]:
+                                continue
                             append_evids[key_t].add(r[0])
+                        else:
+                            sig = _null_action_sig(r[3], r[4], r[10], r[11], r[12], r[13], r[14], r[5], r[6])
+                            if sig in append_null_sigs[key_t]:
+                                continue
+                            append_null_sigs[key_t].add(sig)
                         ord_no = append_ord[key_t]
                         append_ord[key_t] = ord_no + 1
                         ordinals[nm] = append_ord[key_t]
                         eff_rows.append((r[0], nm, ord_no, *r[3:]))
                     elif m in live_mids:
                         key_t = (sid_r, m)
+                        if is_ret and key_t in current_key_matches_seen:
+                            continue
                         if key_t in append_targets:
-                            if r[0] is not None and r[0] in append_evids[key_t]:
-                                continue
                             if r[0] is not None:
+                                if r[0] in append_evids[key_t]:
+                                    continue
                                 append_evids[key_t].add(r[0])
+                            else:
+                                sig = _null_action_sig(r[3], r[4], r[10], r[11], r[12], r[13], r[14], r[5], r[6])
+                                if sig in append_null_sigs[key_t]:
+                                    continue
+                                append_null_sigs[key_t].add(sig)
                             ord_no = append_ord[key_t]
                             append_ord[key_t] = ord_no + 1
                             ordinals[m] = append_ord[key_t]
