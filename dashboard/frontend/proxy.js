@@ -6,7 +6,10 @@ import {
   normalizeLanguage,
   resolveLanguage,
 } from "./src/i18n/config.js";
-import { HOME_STATE_COOKIE } from "./src/services/home-bootstrap-preferences.js";
+import {
+  HOME_STATE_COOKIE,
+  decodeHomeState,
+} from "./src/services/home-bootstrap-preferences.js";
 
 const INTERNAL_PREFIX = "/loc";
 const REDIRECT_PASSTHROUGH = new Set(["/calendrier", "/methode"]);
@@ -34,7 +37,27 @@ const ENTITY_ID_PATTERNS = {
   "/matchs": /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/,
 };
 
-function resolveInternalTarget(cleanPath, searchParams, { lang, country, hasHomeCookie }) {
+function parseDefaultHomeCookie(rawCookie) {
+  if (!rawCookie) return { custom: false, season: "" };
+  const decoded = decodeHomeState(rawCookie);
+  if (!decoded || decoded.clientOnly) return { custom: true, season: "" };
+  const p = decoded.preferences;
+  const hasPersonal =
+    decoded.personalTeams.length > 0 ||
+    decoded.personalPlayers.length > 0 ||
+    p.favoriteLeagueIds.length > 0 ||
+    p.homeCountry !== "" ||
+    p.defaultSeason !== "" ||
+    p.focus !== "europe" ||
+    p.onboardingComplete !== false;
+  if (hasPersonal) return { custom: true, season: "" };
+  if (decoded.season && !/^\d{4}\/\d{4}$/.test(decoded.season)) {
+    return { custom: true, season: "" };
+  }
+  return { custom: false, season: decoded.season };
+}
+
+function resolveInternalTarget(cleanPath, searchParams, { lang, country, homeCookie }) {
   if (!PUBLIC_ROUTES.has(cleanPath)) {
     return `${INTERNAL_PREFIX}/${lang}/not-found-page`;
   }
@@ -43,16 +66,19 @@ function resolveInternalTarget(cleanPath, searchParams, { lang, country, hasHome
     const rawSeason = (searchParams.get("season") || "").trim();
     const validFocus = !rawFocus || rawFocus === "europe" || rawFocus === "all";
     const validSeason = !rawSeason || /^\d{4}\/\d{4}$/.test(rawSeason);
+    const cookieHome = parseDefaultHomeCookie(homeCookie);
     const hasCustomScope =
-      hasHomeCookie ||
+      cookieHome.custom ||
       Boolean(searchParams.get("league") || searchParams.get("v")) ||
       !validFocus ||
       !validSeason;
     if (hasCustomScope) return `${INTERNAL_PREFIX}/${lang}/home-dynamic`;
     const countryPart = country || "_";
-    if (!rawFocus && !rawSeason) return `${INTERNAL_PREFIX}/${lang}/home/${countryPart}`;
-    const seasonPart = rawSeason ? rawSeason.replace("/", "-") : "_";
-    return `${INTERNAL_PREFIX}/${lang}/home/${countryPart}~${rawFocus || "_"}~${seasonPart}`;
+    const canonicalFocus = rawFocus === "europe" ? "" : rawFocus;
+    const effectiveSeason = rawSeason || cookieHome.season;
+    if (!canonicalFocus && !effectiveSeason) return `${INTERNAL_PREFIX}/${lang}/home/${countryPart}`;
+    const seasonPart = effectiveSeason ? effectiveSeason.replace("/", "-") : "_";
+    return `${INTERNAL_PREFIX}/${lang}/home/${countryPart}~${canonicalFocus || "_"}~${seasonPart}`;
   }
   const entityPattern = ENTITY_ID_PATTERNS[cleanPath];
   if (entityPattern) {
@@ -132,7 +158,7 @@ export function proxy(request) {
   const targetPath = resolveInternalTarget(cleanPath, request.nextUrl.searchParams, {
     lang,
     country: validIpCountry ? trimmedCountry : null,
-    hasHomeCookie: Boolean(request.cookies.get(HOME_STATE_COOKIE)?.value),
+    homeCookie: request.cookies.get(HOME_STATE_COOKIE)?.value || "",
   });
 
   // Preserve the exact incoming origin from request.url so Next.js treats this as an internal
