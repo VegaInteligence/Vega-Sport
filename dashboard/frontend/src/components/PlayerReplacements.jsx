@@ -723,7 +723,9 @@ export default function PlayerReplacements({ fallback }) {
     id === "all"
       ? td("player.repl.valAll")
       : td("player.repl.valMax", {
-          val: formatMarketAmount(Number(id), locale, td),
+          val: td("club.eurMillion", {
+            value: formatLocalizedNumber(Number(id) / 1e6, 0, locale),
+          }),
         }),
   ]);
   const sortItems = REPLACEMENT_SORTS.map(([id]) => [
