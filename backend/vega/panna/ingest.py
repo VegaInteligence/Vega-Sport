@@ -1,6 +1,6 @@
 """Streaming Parquet -> PostgreSQL COPY loaders for PannaData blocs A, B, C, and D."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import timedelta
 import json
 from pathlib import Path
@@ -200,6 +200,9 @@ def _opta_team_map(conn) -> dict[str, int]:
 
 
 def _opta_player_map(conn) -> dict[str, int]:
+    from .reep import load_quarantined_reep_keys
+
+    quarantined = load_quarantined_reep_keys(conn, "player", "opta")
     merged = dict(conn.execute("SELECT id, merged_into FROM core.players WHERE merged_into IS NOT NULL").fetchall())
     out: dict[str, int] = {}
     for pkey, pid in conn.execute(
@@ -208,6 +211,8 @@ def _opta_player_map(conn) -> dict[str, int]:
            WHERE entity_type='player' AND provider='opta'
            ORDER BY is_current DESC, updated_at DESC"""
     ):
+        if pkey in quarantined:
+            continue
         if pkey not in out:
             seen = set()
             while pid in merged and pid not in seen:
@@ -281,7 +286,15 @@ def _resolve_coach(conn, raw_official: str | None, cache: dict[str, int]) -> int
 # BLOC A: Fixtures, Players Bio, Squads
 # ---------------------------------------------------------------------------
 
-def load_fixtures(conn, path: Path, country_cache: set[str], season_cache: set[int], *, dry_run: bool = False) -> tuple[int, int, dict]:
+def load_fixtures(
+    conn,
+    path: Path,
+    country_cache: set[str],
+    season_cache: set[int],
+    *,
+    dry_run: bool = False,
+    reep_index=None,
+) -> tuple[int, int, dict]:
     pf = pq.ParquetFile(path)
     eligible = []
     total_rows = 0
@@ -326,7 +339,7 @@ def load_fixtures(conn, path: Path, country_cache: set[str], season_cache: set[i
 
     comp_codes = {fx["competition"] for fx in eligible if fx["competition"]}
     if dry_run:
-        _, team_stats = reconcile_teams(conn, eligible, country_cache, dry_run=True)
+        _, team_stats = reconcile_teams(conn, eligible, country_cache, dry_run=True, reep_index=reep_index)
         return total_rows, 0, {"eligible_fixtures": len(eligible), "teams": team_stats}
 
     # Commit competitions & teams first (no fixture locks held), then reconcile matches in bounded
@@ -334,7 +347,7 @@ def load_fixtures(conn, path: Path, country_cache: set[str], season_cache: set[i
     # always sees complete editions without exhausting max_locks_per_transaction.
     with conn.transaction():
         comp_map = reconcile_competitions(conn, comp_codes, country_cache)
-        team_map, team_stats = reconcile_teams(conn, eligible, country_cache, dry_run=False)
+        team_map, team_stats = reconcile_teams(conn, eligible, country_cache, dry_run=False, reep_index=reep_index)
 
     by_edition: dict[tuple[str | None, int], list[dict]] = defaultdict(list)
     for fx in eligible:
@@ -453,12 +466,44 @@ def _reconcile_players_two_pass(
     team_map: dict[str, int],
     bio_map: dict[str, dict],
     country_cache: set[str],
+    *,
+    reep_index=None,
 ) -> dict[str, int]:
-    """Pass 1 global player reconciliation across ALL matches in a Parquet file before writing rows (PN-36).
+    """Pass 1 global player reconciliation across ALL matches in a Parquet file before writing rows (PN-36/PN-61).
 
     Prevents batch-order duplication when a player appears first in an Opta-only cup match and later in shared PitchAPI league matches.
+    Also preserves full PitchAPI lineup observations for ops.reep_links bio-only players with 0 prior opta_lineup_details (PN-61).
     """
+    from .reep import RULE_REEP_BRIDGE, _has_reep_links_table, load_quarantined_reep_keys
+
     already_linked = _opta_player_map(conn)
+    quarantined_opids = load_quarantined_reep_keys(conn, "player", "opta")
+
+    # PN-61: Identify active Reep bio-only Opta player links with 0 prior core.opta_lineup_details so we NEVER strip
+    # their (vega_match_id, vega_team_id, shirt_number) observations before the first opta_lineup_details write!
+    reep_unverified_opids: set[str] = set()
+    if _has_reep_links_table(conn):
+        for (okey,) in conn.execute(
+            """SELECT rl.target_key
+               FROM ops.reep_links rl
+               WHERE rl.entity_type = 'player' AND rl.target_provider = 'opta' AND rl.status = 'active'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM core.opta_lineup_details o WHERE o.player_id = rl.entity_id
+                 )"""
+        ):
+            reep_unverified_opids.add(okey)
+    for (okey,) in conn.execute(
+        """SELECT pl.provider_key
+           FROM ops.provider_links pl
+           WHERE pl.entity_type = 'player' AND pl.provider = 'opta'
+             AND pl.rule = %s AND pl.quarantined_at IS NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM core.opta_lineup_details o WHERE o.player_id = pl.entity_id
+             )""",
+        (RULE_REEP_BRIDGE,),
+    ):
+        reep_unverified_opids.add(okey)
+
     pitch_mids = {
         r[0]
         for r in conn.execute(
@@ -479,6 +524,7 @@ def _reconcile_players_two_pass(
     scan_cols = [c for c in ("match_id", "team_id", "player_id", "player_name", "shirt_number") if c in avail]
     unlinked_obs: dict[str, list[dict]] = defaultdict(list)
     unlinked_fallback: dict[str, dict] = {}
+    reep_verify_obs: dict[str, list[dict]] = defaultdict(list)
     linked_seen: set[str] = set()
 
     for batch in pf.iter_batches(batch_size=BATCH_SIZE, columns=scan_cols):
@@ -492,10 +538,26 @@ def _reconcile_players_two_pass(
             if not omid or omid not in match_map:
                 continue
             opid = safe_str(cols["player_id"][i]) if "player_id" in cols else None
-            if not opid:
+            if not opid or opid in quarantined_opids:
                 continue
             if opid in already_linked:
-                linked_seen.add(opid)
+                if opid in reep_unverified_opids:
+                    vtid = team_map.get(safe_str(cols["team_id"][i]) or "") if has_team else None
+                    vmid, _sid = match_map[omid]
+                    if vtid and vmid in pitch_mids:
+                        bucket = reep_verify_obs[opid]
+                        if len(bucket) < 25:
+                            bucket.append({
+                                "vega_match_id": vmid,
+                                "vega_team_id": vtid,
+                                "player_id": opid,
+                                "player_name": safe_str(cols["player_name"][i]) if has_name else None,
+                                "shirt_number": safe_smallint(cols["shirt_number"][i]) if has_shirt else None,
+                            })
+                    else:
+                        linked_seen.add(opid)
+                else:
+                    linked_seen.add(opid)
                 continue
             vtid = team_map.get(safe_str(cols["team_id"][i]) or "") if has_team else None
             if not vtid:
@@ -521,24 +583,26 @@ def _reconcile_players_two_pass(
     for opid, obs in unlinked_fallback.items():
         if opid not in unlinked_obs:
             global_obs.append(obs)
+    for opid, rows in reep_verify_obs.items():
+        global_obs.extend(rows)
     # Include already-linked IDs that have bios so _enrich_player_bio can still fill missing bio fields once
     if bio_map:
         for opid in linked_seen:
-            if opid in bio_map:
+            if opid in bio_map and opid not in reep_verify_obs:
                 global_obs.append({"player_id": opid})
 
     if not global_obs:
         return already_linked
     with conn.transaction():
-        return reconcile_players_for_appearances(conn, global_obs, bio_map, country_cache)
+        return reconcile_players_for_appearances(conn, global_obs, bio_map, country_cache, reep_index=reep_index)
 
 
-def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[str]) -> tuple[int, int]:
+def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[str], *, reep_index=None) -> tuple[int, int]:
     match_map = _opta_effective_match_map(conn)
     team_map = _opta_team_map(conn)
     pf = pq.ParquetFile(path)
     # PN-36: Global Pass 1 reconciles all players across all competitions before writing any lineup row.
-    pmap = _reconcile_players_two_pass(conn, pf, match_map, team_map, bio_map, country_cache)
+    pmap = _reconcile_players_two_pass(conn, pf, match_map, team_map, bio_map, country_cache, reep_index=reep_index)
     # Zero-downtime deploy guard (Fable P2 #7): only write opta_player_key if Migration 197 has been applied!
     has_opta_player_key = bool(
         conn.execute(
@@ -1277,7 +1341,7 @@ def load_shot_aggregates(conn, path: Path) -> tuple[int, int]:
     return total_rows, written
 
 
-def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache: set[str]) -> tuple[int, int]:
+def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache: set[str], *, reep_index=None) -> tuple[int, int]:
     match_map = _opta_effective_match_map(conn)
     team_map = _opta_team_map(conn)
     extra_db_cols = set(_table_columns(conn, "core", "opta_player_match_extra")) - {
@@ -1310,7 +1374,7 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
     ]
 
     # PN-36: Global Pass 1 reconciles all players across all competitions before writing any stat row.
-    pmap = _reconcile_players_two_pass(conn, pf, match_map, team_map, bio_map, country_cache)
+    pmap = _reconcile_players_two_pass(conn, pf, match_map, team_map, bio_map, country_cache, reep_index=reep_index)
     pms_items = list(OPTA_TO_PLAYER_STATS.items())
 
     total_rows = 0
@@ -1949,19 +2013,30 @@ def load_match_actions(conn, path: Path, *, allow_retired_replay: bool = False) 
 # BLOC D: Frozen Historical Sources (FBref & Understat, 2021 -> April 2026)
 # ---------------------------------------------------------------------------
 
-def _match_external_fixtures(conn, provider: str, rows: list[dict]) -> int:
-    """Match FBref/Understat metadata rows to existing Vega matches (season_id >= 2021) by date ± 1d + teams.
+def _match_external_fixtures(conn, provider: str, rows: list[dict], *, reep_index=None) -> int:
+    """Match FBref/Understat metadata rows to existing Vega matches (season_id >= 2021) via Stage 0 Reep + date ± 1d + teams (PN-55/PN-59).
 
-    Reads and CPU matching execute outside any transaction (avoiding RDS idle_in_transaction_session_timeout);
-    only the bulk unnest INSERTs execute inside a short transaction.
+    Enforces exact PN-55 archive/cup/open_matchday boundary, two-way uniqueness, score compatibility,
+    non-overwriting team claims, and atomic claim-with-RETURNING under Phase 2 lock order.
     """
-    existing_links = set(
-        r[0]
-        for r in conn.execute(
-            "SELECT provider_key FROM core.provider_ids WHERE entity_type='match' AND provider=%s",
-            (provider,),
-        )
+    from .reep import (
+        claim_reep_link,
+        load_pn55_protected_matches_and_teams,
+        load_quarantined_reep_keys,
     )
+
+    pn55_mids, pn55_teams = load_pn55_protected_matches_and_teams(conn)
+
+    existing_links: set[str] = set()
+    used_vega_mids: set[int] = set()
+    for pkey, mid, is_cur in conn.execute(
+        "SELECT provider_key, entity_id, is_current FROM core.provider_ids WHERE entity_type='match' AND provider=%s",
+        (provider,),
+    ):
+        existing_links.add(pkey)
+        if is_cur:
+            used_vega_mids.add(mid)
+
     team_keys: dict[int, set[str]] = defaultdict(set)
     team_cores: dict[int, list[tuple[str, frozenset[str]]]] = defaultdict(list)
 
@@ -1978,16 +2053,35 @@ def _match_external_fixtures(conn, provider: str, rows: list[dict]) -> int:
         if name:
             _index_team(tid, name)
 
+    # Load active, PN-55-clean Vega matches (season >= 2021)
     by_day: dict = defaultdict(list)
-    for mid, sid, mday, htid, atid in conn.execute(
-        "SELECT id, season_id, match_date, home_team_id, away_team_id FROM core.matches WHERE season_id >= 2021 AND match_date IS NOT NULL"
+    vega_match_info: dict[int, tuple[int, int, object, int, int, int | None, int | None, str]] = {}
+    for mid, sid, ed_id, mday, htid, atid, hs, as_, st in conn.execute(
+        """SELECT m.id, m.season_id, m.competition_season_id, m.match_date,
+                  coalesce(th.merged_into, m.home_team_id),
+                  coalesce(ta.merged_into, m.away_team_id),
+                  m.home_score, m.away_score, m.status::text
+           FROM core.matches m
+           JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
+           LEFT JOIN core.teams th ON th.id = m.home_team_id
+           LEFT JOIN core.teams ta ON ta.id = m.away_team_id
+           WHERE m.season_id >= 2021
+             AND m.match_date IS NOT NULL
+             AND m.archive_key IS NULL
+             AND cs.archive_key IS NULL
+             AND cs.cup_key IS NULL
+             AND m.source <> 'open_matchday'::core.provider"""
     ):
-        if htid and atid:
-            by_day[mday].append((mid, sid, htid, atid))
+        if mid in pn55_mids or not htid or not atid:
+            continue
+        by_day[mday].append((mid, sid, ed_id, htid, atid, hs, as_, st))
+        vega_match_info[mid] = (sid, ed_id, mday, htid, atid, hs, as_, st)
 
     ext_key_cache: dict[str, tuple[set[str], str, frozenset[str]]] = {}
 
-    def _team_matches(ext_name: str, tid: int) -> bool:
+    def _team_matches(ext_name: str | None, tid: int) -> bool:
+        if not ext_name:
+            return False
         parsed = ext_key_cache.get(ext_name)
         if parsed is None:
             parsed = _name_keys(ext_name)
@@ -2001,9 +2095,132 @@ def _match_external_fixtures(conn, provider: str, rows: list[dict]) -> int:
                     return True
         return False
 
+    def _score_status_ok(r: dict, v_hs: int | None, v_as: int | None, v_st: str) -> bool:
+        if v_st == "canceled":
+            return False
+        ehs, eas = r.get("home_score"), r.get("away_score")
+        if ehs is not None and v_hs is not None and ehs != v_hs:
+            return False
+        if eas is not None and v_as is not None and eas != v_as:
+            return False
+        return True
+
     linked_cnt = 0
-    match_links: list[tuple[str, int]] = []
-    team_links: dict[str, int] = {}
+    team_claims: dict[str, set[int]] = defaultdict(set)
+    vega_team_claims: dict[int, set[str]] = defaultdict(set)
+    stage0_team_reep_meta: dict[str, tuple[str, str]] = {}  # ext_tid -> (reep_id, opta_tid)
+
+    # --- Stage 0 Reep Match & Team Resolution (PN-55/PN-59) ---
+    if reep_index is not None:
+        opta_m_map = {k: v[0] for k, v in _opta_effective_match_map(conn).items() if v[0] in vega_match_info}
+        q_opta_teams = load_quarantined_reep_keys(conn, "team", "opta")
+        opta_t_map = {k: v for k, v in _opta_team_map(conn).items() if k not in q_opta_teams and v not in pn55_teams}
+
+        # Map ext_id -> list of (vmid, htid, atid, reep_id, anchor_prov, anchor_key, row)
+        s0_by_ext: dict[str, list[tuple]] = defaultdict(list)
+        for r in rows:
+            ext_id = r["ext_id"]
+            if ext_id in existing_links:
+                continue
+            mday = r["match_date"]
+            if not mday:
+                continue
+            r_sid = r.get("season_id")
+            hname, aname = r.get("home_team"), r.get("away_team")
+
+            # Direct match bridge: ext_id -> reep(fbref|understat) -> opta:match -> active Vega match
+            direct = reep_index.resolve_1to1("match", provider, ext_id, "opta")
+            if direct is not None:
+                m_rid, opta_mid = direct
+                vmid = opta_m_map.get(opta_mid)
+                if vmid is not None and vmid not in used_vega_mids and vmid in vega_match_info:
+                    v_sid, _ed, v_day, v_htid, v_atid, v_hs, v_as, v_st = vega_match_info[vmid]
+                    if abs((mday - v_day).days) <= 1 and (r_sid is None or v_sid == r_sid) and _score_status_ok(r, v_hs, v_as, v_st):
+                        h_ok = _team_matches(hname, v_htid)
+                        a_ok = _team_matches(aname, v_atid)
+                        if provider == "understat":
+                            if not h_ok and r.get("home_team_id"):
+                                hr = reep_index.resolve_1to1("team", "understat", r["home_team_id"], "opta")
+                                if hr and opta_t_map.get(hr[1]) == v_htid:
+                                    h_ok = True
+                            if not a_ok and r.get("away_team_id"):
+                                ar = reep_index.resolve_1to1("team", "understat", r["away_team_id"], "opta")
+                                if ar and opta_t_map.get(ar[1]) == v_atid:
+                                    a_ok = True
+                        if h_ok and a_ok:
+                            s0_by_ext[ext_id].append((vmid, v_htid, v_atid, m_rid, "opta", opta_mid, r))
+                            continue
+
+            # Understat Path 2: understat:{home,away}_team_id -> reep -> opta:team -> exact (htid, atid, ±1d)
+            if provider == "understat" and r.get("home_team_id") and r.get("away_team_id"):
+                hr = reep_index.resolve_1to1("team", "understat", r["home_team_id"], "opta")
+                ar = reep_index.resolve_1to1("team", "understat", r["away_team_id"], "opta")
+                if hr and ar:
+                    v_h = opta_t_map.get(hr[1])
+                    v_a = opta_t_map.get(ar[1])
+                    if v_h and v_a and v_h != v_a:
+                        hits = []
+                        for delta in (0, -1, 1):
+                            for mid, v_sid, _ed, htid, atid, v_hs, v_as, v_st in by_day.get(mday + timedelta(days=delta), ()):
+                                if mid in used_vega_mids:
+                                    continue
+                                if htid == v_h and atid == v_a and (r_sid is None or v_sid == r_sid) and _score_status_ok(r, v_hs, v_as, v_st):
+                                    hits.append((mid, htid, atid, f"{hr[0]}:{ar[0]}", "opta", f"{hr[1]}:{ar[1]}", r))
+                        if len(hits) == 1:
+                            s0_by_ext[ext_id].append(hits[0])
+
+        # Enforce two-way uniqueness (1:1 external match <-> Vega match)
+        s0_by_vmid: dict[int, list[str]] = defaultdict(list)
+        unique_s0: dict[str, tuple] = {}
+        for ext_id, cands in s0_by_ext.items():
+            uniq_mids = {c[0] for c in cands}
+            if len(uniq_mids) == 1:
+                unique_s0[ext_id] = cands[0]
+                s0_by_vmid[cands[0][0]].append(ext_id)
+
+        for ext_id, cand in sorted(unique_s0.items()):
+            vmid, htid, atid, m_rid, aprob, akey, r = cand
+            if len(s0_by_vmid[vmid]) != 1 or vmid in used_vega_mids:
+                continue
+            claim = claim_reep_link(
+                conn,
+                entity_type="match",
+                target_provider=provider,
+                target_key=ext_id,
+                entity_id=vmid,
+                reep_id=m_rid,
+                release_stamp=reep_index.stamp,
+                release_sha256=reep_index.release_sha256,
+                direction="forward",
+                anchor_tier="tier0a",
+                anchor_provider=aprob,
+                anchor_key=akey,
+                entity_name=f"{r.get('home_team')} vs {r.get('away_team')}",
+                check_pn55_match=True,
+                record_discrepancy_review=False,
+            )
+            if claim.claimed:
+                existing_links.add(ext_id)
+                used_vega_mids.add(vmid)
+                linked_cnt += 1
+                if r.get("home_team_id"):
+                    team_claims[r["home_team_id"]].add(htid)
+                    vega_team_claims[htid].add(r["home_team_id"])
+                    if provider == "understat":
+                        hr = reep_index.resolve_1to1("team", "understat", r["home_team_id"], "opta")
+                        if hr and opta_t_map.get(hr[1]) == htid:
+                            stage0_team_reep_meta[r["home_team_id"]] = hr
+                if r.get("away_team_id"):
+                    team_claims[r["away_team_id"]].add(atid)
+                    vega_team_claims[atid].add(r["away_team_id"])
+                    if provider == "understat":
+                        ar = reep_index.resolve_1to1("team", "understat", r["away_team_id"], "opta")
+                        if ar and opta_t_map.get(ar[1]) == atid:
+                            stage0_team_reep_meta[r["away_team_id"]] = ar
+
+    # --- Fallback Heuristic Matcher (PN-55 filtered, score-checked, two-way unique!) ---
+    fb_by_ext: dict[str, tuple[int, int, int, dict]] = {}
+    fb_by_vmid: dict[int, list[str]] = defaultdict(list)
     for r in rows:
         ext_id = r["ext_id"]
         if ext_id in existing_links:
@@ -2012,40 +2229,111 @@ def _match_external_fixtures(conn, provider: str, rows: list[dict]) -> int:
         hname, aname = r["home_team"], r["away_team"]
         if not mday or not hname or not aname:
             continue
+        r_sid = r.get("season_id")
         hits = []
         for delta in (0, -1, 1):
-            for mid, sid, htid, atid in by_day.get(mday + timedelta(days=delta), ()):
-                if _team_matches(hname, htid) and _team_matches(aname, atid):
+            for mid, sid, _ed, htid, atid, v_hs, v_as, v_st in by_day.get(mday + timedelta(days=delta), ()):
+                if mid in used_vega_mids:
+                    continue
+                if r_sid is not None and sid != r_sid:
+                    continue
+                if _team_matches(hname, htid) and _team_matches(aname, atid) and _score_status_ok(r, v_hs, v_as, v_st):
                     hits.append((mid, htid, atid))
         if len(hits) == 1:
             mid, htid, atid = hits[0]
-            match_links.append((ext_id, mid))
-            if r.get("home_team_id"):
-                team_links[r["home_team_id"]] = htid
-            if r.get("away_team_id"):
-                team_links[r["away_team_id"]] = atid
-            existing_links.add(ext_id)
-            linked_cnt += 1
+            fb_by_ext[ext_id] = (mid, htid, atid, r)
+            fb_by_vmid[mid].append(ext_id)
 
-    if match_links or team_links:
+    match_links: list[tuple[str, int]] = []
+    for ext_id, (mid, htid, atid, r) in sorted(fb_by_ext.items()):
+        if len(fb_by_vmid[mid]) != 1 or mid in used_vega_mids:
+            continue
+        match_links.append((ext_id, mid))
+        used_vega_mids.add(mid)
+        existing_links.add(ext_id)
+        if r.get("home_team_id"):
+            team_claims[r["home_team_id"]].add(htid)
+            vega_team_claims[htid].add(r["home_team_id"])
+        if r.get("away_team_id"):
+            team_claims[r["away_team_id"]].add(atid)
+            vega_team_claims[atid].add(r["away_team_id"])
+
+    # Filter team_claims strictly to unambiguous 1:1 non-PN-55 bindings (NEVER silently overwrite team_links!)
+    reep_team_links: list[tuple[str, int, str, str]] = []
+    plain_team_links: list[tuple[str, int]] = []
+    for ext_tid, vtids in sorted(team_claims.items()):
+        if len(vtids) != 1:
+            continue
+        vtid = next(iter(vtids))
+        if len(vega_team_claims.get(vtid, ())) != 1 or vtid in pn55_teams:
+            continue
+        if reep_index is not None and ext_tid in stage0_team_reep_meta:
+            t_rid, opta_tid = stage0_team_reep_meta[ext_tid]
+            reep_team_links.append((ext_tid, vtid, t_rid, opta_tid))
+        else:
+            plain_team_links.append((ext_tid, vtid))
+
+    if match_links or plain_team_links:
+        from .reep import _OMD_PROTECTED_IDS
+
+        omd_ids = list(_OMD_PROTECTED_IDS)
         with conn.transaction():
             if match_links:
+                fb_eds = sorted({
+                    vega_match_info[mid][1]
+                    for _k, mid in match_links
+                    if mid in vega_match_info and vega_match_info[mid][1] is not None
+                })
+                for ed_id in fb_eds:
+                    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"fixture_ed:{ed_id}",))
+                if fb_eds:
+                    conn.execute("SELECT id FROM core.competition_seasons WHERE id = ANY(%s) ORDER BY id FOR SHARE", (fb_eds,))
+                res = conn.execute(
+                    """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+                       SELECT 'match'::core.entity_type, %s::core.provider, t.k, m.id, true
+                       FROM unnest(%s::text[], %s::integer[]) AS t(k, i)
+                       JOIN core.matches m ON m.id = t.i
+                       JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
+                       WHERE m.archive_key IS NULL
+                         AND cs.archive_key IS NULL
+                         AND cs.cup_key IS NULL
+                         AND m.source <> 'open_matchday'::core.provider
+                         AND NOT (m.id = ANY(%s))
+                         AND NOT EXISTS (SELECT 1 FROM core.archive_match_attestations a WHERE a.match_id = m.id)
+                         AND NOT EXISTS (SELECT 1 FROM core.team_side_corrections tc WHERE tc.match_id = m.id)
+                       ON CONFLICT DO NOTHING
+                       RETURNING provider_key""",
+                    (provider, [p[0] for p in match_links], [p[1] for p in match_links], omd_ids),
+                ).fetchall()
+                linked_cnt += len(res)
+            if plain_team_links:
                 conn.execute(
                     """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
-                       SELECT 'match'::core.entity_type, %s::core.provider, k, i, true
+                       SELECT 'team'::core.entity_type, %s::core.provider, t.k, tm.id, true
                        FROM unnest(%s::text[], %s::integer[]) AS t(k, i)
+                       JOIN core.teams tm ON tm.id = t.i AND tm.merged_into IS NULL
                        ON CONFLICT DO NOTHING""",
-                    (provider, [p[0] for p in match_links], [p[1] for p in match_links]),
+                    (provider, [p[0] for p in plain_team_links], [p[1] for p in plain_team_links]),
                 )
-            if team_links:
-                t_items = list(team_links.items())
-                conn.execute(
-                    """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
-                       SELECT 'team'::core.entity_type, %s::core.provider, k, i, true
-                       FROM unnest(%s::text[], %s::integer[]) AS t(k, i)
-                       ON CONFLICT DO NOTHING""",
-                    (provider, [p[0] for p in t_items], [p[1] for p in t_items]),
-                )
+
+    if reep_index is not None and reep_team_links:
+        for ext_tid, vtid, t_rid, opta_tid in reep_team_links:
+            claim_reep_link(
+                conn,
+                entity_type="team",
+                target_provider=provider,
+                target_key=ext_tid,
+                entity_id=vtid,
+                reep_id=t_rid,
+                release_stamp=reep_index.stamp,
+                release_sha256=reep_index.release_sha256,
+                direction="forward",
+                anchor_tier="tier0a",
+                anchor_provider="opta",
+                anchor_key=opta_tid,
+                check_pn55_team=True,
+                record_discrepancy_review=False,
+            )
     return linked_cnt
 
 
@@ -2065,11 +2353,21 @@ def _match_player_index(conn, match_ids: list[int]) -> dict[tuple[int, int], lis
     return idx
 
 
-def _resolve_match_player(idx, vmid: int, vtid: int | None, pname: str | None, shirt: int | None = None) -> int | None:
+def _resolve_match_player(
+    idx,
+    vmid: int,
+    vtid: int | None,
+    pname: str | None,
+    shirt: int | None = None,
+    *,
+    exclude_pids: set[int] | None = None,
+) -> int | None:
     if not vtid or not pname:
         return None
     cands = []
     for pid, vname, vshirt in idx.get((vmid, vtid), ()):
+        if exclude_pids and pid in exclude_pids:
+            continue
         same_shirt = shirt is not None and vshirt is not None and shirt == vshirt
         if _player_names_compatible(pname, vname, same_shirt=same_shirt):
             cands.append((2 if same_shirt else 1, pid))
@@ -2085,26 +2383,34 @@ def _external_match_map(conn, provider: str) -> dict[str, tuple[int, int, int | 
     return {
         pkey: (mid, sid, htid, atid)
         for pkey, mid, sid, htid, atid in conn.execute(
-            """SELECT p.provider_key, m.id, m.season_id, m.home_team_id, m.away_team_id
+            """SELECT p.provider_key, m.id, m.season_id,
+                      coalesce(th.merged_into, m.home_team_id),
+                      coalesce(ta.merged_into, m.away_team_id)
                FROM core.provider_ids p
                JOIN core.matches m ON m.id = p.entity_id
+               LEFT JOIN core.teams th ON th.id = m.home_team_id
+               LEFT JOIN core.teams ta ON ta.id = m.away_team_id
                WHERE p.entity_type='match' AND p.provider=%s AND p.is_current""",
             (provider,),
         )
     }
 
 
-def load_fbref_asset(conn, asset_name: str, path: Path) -> tuple[int, int]:
+def load_fbref_asset(conn, asset_name: str, path: Path, *, reep_index=None) -> tuple[int, int]:
     pf = pq.ParquetFile(path)
     total_rows = 0
     written = 0
 
     if asset_name == "metadata.parquet":
         rows = []
+        captain_obs: list[tuple[str, str, str]] = []  # (fbref_match_id, side, fbref_captain_id)
         for batch in pf.iter_batches(batch_size=BATCH_SIZE):
             cols = batch.to_pydict()
             n = batch.num_rows
             total_rows += n
+            has_hs = "home_score" in cols or "home_goals" in cols
+            hs_col = "home_score" if "home_score" in cols else ("home_goals" if "home_goals" in cols else None)
+            as_col = "away_score" if "away_score" in cols else ("away_goals" if "away_goals" in cols else None)
             for i in range(n):
                 ext_id = safe_str(cols["fbref_id"][i])
                 mday = parse_date(cols["match_date"][i]) if "match_date" in cols else None
@@ -2113,13 +2419,80 @@ def load_fbref_asset(conn, asset_name: str, path: Path) -> tuple[int, int]:
                     continue
                 rows.append({
                     "ext_id": ext_id,
+                    "season_id": sid,
                     "match_date": mday,
                     "home_team": safe_str(cols["home_team"][i]),
                     "away_team": safe_str(cols["away_team"][i]),
                     "home_team_id": safe_str(cols["home_team_id"][i]) if "home_team_id" in cols else None,
                     "away_team_id": safe_str(cols["away_team_id"][i]) if "away_team_id" in cols else None,
+                    "home_score": safe_smallint(cols[hs_col][i]) if (has_hs and hs_col) else None,
+                    "away_score": safe_smallint(cols[as_col][i]) if as_col else None,
                 })
-        written = _match_external_fixtures(conn, "fbref", rows)
+                if "home_captain_id" in cols:
+                    hcap = safe_str(cols["home_captain_id"][i])
+                    if hcap:
+                        captain_obs.append((ext_id, "home", hcap))
+                if "away_captain_id" in cols:
+                    acap = safe_str(cols["away_captain_id"][i])
+                    if acap:
+                        captain_obs.append((ext_id, "away", acap))
+        written = _match_external_fixtures(conn, "fbref", rows, reep_index=reep_index)
+
+        # Side-strict Stage 0 FBref captain linking (PN-61: captain + declared side ONLY, PN-55 protected!)
+        if reep_index is not None and captain_obs:
+            from .reep import claim_reep_link, load_pn55_protected_matches_and_teams
+
+            pn55_mids, _ = load_pn55_protected_matches_and_teams(conn)
+            mmap_fb = _external_match_map(conn, "fbref")
+            opta_pmap = _opta_player_map(conn)
+            matched_mids = sorted({mmap_fb[fbid][0] for fbid, _s, _c in captain_obs if fbid in mmap_fb and mmap_fb[fbid][0] not in pn55_mids})
+            if matched_mids:
+                captains = {
+                    (r[0], r[1], r[2])
+                    for r in conn.execute(
+                        """SELECT lp.match_id,
+                                  coalesce(t.merged_into, lp.team_id),
+                                  coalesce(p.merged_into, lp.player_id)
+                           FROM core.lineup_players lp
+                           LEFT JOIN core.teams t ON t.id = lp.team_id
+                           LEFT JOIN core.players p ON p.id = lp.player_id
+                           WHERE lp.match_id = ANY(%s) AND lp.is_captain = true""",
+                        (matched_mids,),
+                    )
+                }
+                seen_caps: set[str] = set()
+                for fbid, side, cap_id in captain_obs:
+                    if cap_id in seen_caps or fbid not in mmap_fb:
+                        continue
+                    vmid, _sid, htid, atid = mmap_fb[fbid]
+                    if vmid in pn55_mids:
+                        continue
+                    expected_tid = htid if side == "home" else atid
+                    if not expected_tid:
+                        continue
+                    resolved = reep_index.resolve_1to1("player", "fbref", cap_id, "opta")
+                    if not resolved:
+                        continue
+                    p_rid, opta_pid = resolved
+                    vpid = opta_pmap.get(opta_pid)
+                    if not vpid or (vmid, expected_tid, vpid) not in captains:
+                        continue
+                    seen_caps.add(cap_id)
+                    claim_reep_link(
+                        conn,
+                        entity_type="player",
+                        target_provider="fbref",
+                        target_key=cap_id,
+                        entity_id=vpid,
+                        reep_id=p_rid,
+                        release_stamp=reep_index.stamp,
+                        release_sha256=reep_index.release_sha256,
+                        direction="forward",
+                        anchor_tier="tier0a",
+                        anchor_provider="opta",
+                        anchor_key=opta_pid,
+                        record_discrepancy_review=False,
+                    )
         return total_rows, written
 
     mmap = _external_match_map(conn, "fbref")
@@ -2128,23 +2501,51 @@ def load_fbref_asset(conn, asset_name: str, path: Path) -> tuple[int, int]:
     pidx = _match_player_index(conn, [v[0] for v in mmap.values()])
 
     if asset_name == "shots.parquet":
+        team_names_by_id: dict[int, set[str]] = defaultdict(set)
+        all_tids = sorted({t for _m, _s, h, a in mmap.values() for t in (h, a) if t})
+        if all_tids:
+            for tid, nm in conn.execute("SELECT id, name FROM core.teams WHERE id = ANY(%s)", (all_tids,)):
+                if nm:
+                    team_names_by_id[tid].add(nm)
+            for tid, nm in conn.execute(
+                "SELECT entity_id, name FROM core.entity_names WHERE entity_type='team' AND entity_id = ANY(%s)",
+                (all_tids,),
+            ):
+                if nm:
+                    team_names_by_id[tid].add(nm)
+
         by_match: dict[tuple[int, int], list[tuple]] = defaultdict(list)
         for batch in pf.iter_batches(batch_size=BATCH_SIZE):
             cols = batch.to_pydict()
             n = batch.num_rows
             total_rows += n
+            team_col = "squad" if "squad" in cols else ("team" if "team" in cols else None)
             for i in range(n):
                 fbid = safe_str(cols["fbref_id"][i])
                 if not fbid or fbid not in mmap:
                     continue
                 vmid, sid, htid, atid = mmap[fbid]
                 pname = safe_str(cols["player"][i])
+                # PN-61: Check BOTH sides and require unambiguous resolution (NEVER blindly pick home ahead of away!)
                 hp = _resolve_match_player(pidx, vmid, htid, pname)
-                if hp:
+                ap = _resolve_match_player(pidx, vmid, atid, pname)
+                if hp and ap:
+                    # Disambiguate only if squad/team column unambiguously matches one side
+                    t_hint = safe_str(cols[team_col][i]) if team_col else None
+                    h_hint = bool(t_hint and htid and any(_names_compatible(t_hint, n_) for n_ in team_names_by_id.get(htid, ())))
+                    a_hint = bool(t_hint and atid and any(_names_compatible(t_hint, n_) for n_ in team_names_by_id.get(atid, ())))
+                    if h_hint and not a_hint:
+                        vpid, vtid = hp, htid
+                    elif a_hint and not h_hint:
+                        vpid, vtid = ap, atid
+                    else:
+                        vpid, vtid = None, None
+                elif hp:
                     vpid, vtid = hp, htid
+                elif ap:
+                    vpid, vtid = ap, atid
                 else:
-                    ap = _resolve_match_player(pidx, vmid, atid, pname)
-                    vpid, vtid = (ap, atid) if ap else (None, None)
+                    vpid, vtid = None, None
                 by_match[(sid, vmid)].append((
                     vtid, vpid, fbid,
                     safe_str(cols["minute"][i]) if "minute" in cols else None,
@@ -2258,7 +2659,7 @@ def load_fbref_asset(conn, asset_name: str, path: Path) -> tuple[int, int]:
     return total_rows, written
 
 
-def load_understat_asset(conn, asset_name: str, path: Path) -> tuple[int, int]:
+def load_understat_asset(conn, asset_name: str, path: Path, *, reep_index=None) -> tuple[int, int]:
     pf = pq.ParquetFile(path)
     total_rows = 0
     written = 0
@@ -2270,6 +2671,8 @@ def load_understat_asset(conn, asset_name: str, path: Path) -> tuple[int, int]:
             cols = batch.to_pydict()
             n = batch.num_rows
             total_rows += n
+            hs_col = "home_score" if "home_score" in cols else ("home_goals" if "home_goals" in cols else None)
+            as_col = "away_score" if "away_score" in cols else ("away_goals" if "away_goals" in cols else None)
             for i in range(n):
                 usid = safe_str(cols["understat_id"][i])
                 mday = parse_date(cols["match_date"][i]) if "match_date" in cols else None
@@ -2278,11 +2681,14 @@ def load_understat_asset(conn, asset_name: str, path: Path) -> tuple[int, int]:
                     continue
                 meta_rows.append({
                     "ext_id": usid,
+                    "season_id": sid,
                     "match_date": mday,
                     "home_team": safe_str(cols["home_team"][i]),
                     "away_team": safe_str(cols["away_team"][i]),
                     "home_team_id": safe_str(cols["home_team_id"][i]) if "home_team_id" in cols else None,
                     "away_team_id": safe_str(cols["away_team_id"][i]) if "away_team_id" in cols else None,
+                    "home_score": safe_smallint(cols[hs_col][i]) if hs_col else None,
+                    "away_score": safe_smallint(cols[as_col][i]) if as_col else None,
                 })
                 stat_by_ext[usid] = (
                     safe_real(cols["home_xg"][i]) if "home_xg" in cols else None,
@@ -2296,7 +2702,7 @@ def load_understat_asset(conn, asset_name: str, path: Path) -> tuple[int, int]:
                     safe_real(cols["home_ppda"][i]) if "home_ppda" in cols else None,
                     safe_real(cols["away_ppda"][i]) if "away_ppda" in cols else None,
                 )
-        _match_external_fixtures(conn, "understat", meta_rows)
+        _match_external_fixtures(conn, "understat", meta_rows, reep_index=reep_index)
         mmap = _external_match_map(conn, "understat")
         rows = [(sid, vmid, usid, *vals) for usid, vals in stat_by_ext.items() if usid in mmap for vmid, sid, _, _ in [mmap[usid]]]
         with conn.transaction():
@@ -2312,14 +2718,49 @@ def load_understat_asset(conn, asset_name: str, path: Path) -> tuple[int, int]:
     mmap = _external_match_map(conn, "understat")
     if not mmap:
         return pf.metadata.num_rows, 0
-    pidx = _match_player_index(conn, [v[0] for v in mmap.values()])
+    matched_mids = [v[0] for v in mmap.values()]
+    pidx = _match_player_index(conn, matched_mids)
 
     if asset_name == "understat_roster.parquet":
+        from .reep import claim_reep_link, load_reep_created_keys
+
+        opta_pmap = _opta_player_map(conn) if reep_index is not None else {}
+        reep_created_players = load_reep_created_keys(conn, "player") if reep_index is not None else set()
+        existing_us_pmap = {
+            r[0]: r[1]
+            for r in conn.execute(
+                """SELECT pi.provider_key, coalesce(p.merged_into, pi.entity_id)
+                   FROM core.provider_ids pi
+                   LEFT JOIN core.players p ON p.id = pi.entity_id
+                   WHERE pi.entity_type = 'player' AND pi.provider = 'understat' AND pi.is_current"""
+            )
+        }
+        # Verified lineup presence per (vmid, vtid): separate PitchAPI/canonical core.lineup_players vs opta_lineup_details
+        # so Reep-created Opta keys require independent core.lineup_players confirmation (PN-57 non-circularity!).
+        pitch_lineup_pids_by_mt: dict[tuple[int, int], set[int]] = defaultdict(set)
+        lineup_pids_by_mt: dict[tuple[int, int], set[int]] = defaultdict(set)
+        for (vmid, vtid), entries in pidx.items():
+            for pid, _nm, _sh in entries:
+                pitch_lineup_pids_by_mt[(vmid, vtid)].add(pid)
+                lineup_pids_by_mt[(vmid, vtid)].add(pid)
+        for mid, tid, pid in conn.execute(
+            "SELECT match_id, team_id, player_id FROM core.opta_lineup_details WHERE match_id = ANY(%s)",
+            (matched_mids,),
+        ):
+            if tid:
+                lineup_pids_by_mt[(mid, tid)].add(pid)
+
+        claimed_us_player_keys: set[str] = set(existing_us_pmap.keys())
+
         for batch in pf.iter_batches(batch_size=BATCH_SIZE):
             cols = batch.to_pydict()
             n = batch.num_rows
             total_rows += n
-            rows = []
+
+            # Group batch rows by (sid, vmid, vtid) for two-phase resolution:
+            # Phase 1: Stage 0 Reep / existing understat player_id (lineup-verified!)
+            # Phase 2: Non-greedy name fallback with bridged vega_pids REMOVED from the per-(vmid, vtid) pool (PN-61 / Fable P1 #6)!
+            grouped: dict[tuple[int, int, int], list[tuple[int, str, str | None, str | None]]] = defaultdict(list)
             for i in range(n):
                 usid = safe_str(cols["understat_id"][i])
                 if not usid or usid not in mmap:
@@ -2327,26 +2768,111 @@ def load_understat_asset(conn, asset_name: str, path: Path) -> tuple[int, int]:
                 vmid, sid, htid, atid = mmap[usid]
                 is_home = bool(cols["is_home"][i]) if "is_home" in cols and cols["is_home"][i] is not None else (safe_str(cols["h_a"][i]) == "h")
                 vtid = htid if is_home else atid
-                vpid = _resolve_match_player(pidx, vmid, vtid, safe_str(cols["player"][i]))
-                if not vpid:
+                if not vtid:
                     continue
-                rows.append((
-                    sid, vmid, vtid, vpid, usid,
-                    safe_str(cols["player_id"][i]) if "player_id" in cols else None,
-                    safe_str(cols["position"][i]) if "position" in cols else None,
-                    safe_smallint(cols["time"][i]) if "time" in cols else None,
-                    safe_smallint(cols["goals"][i]) if "goals" in cols else None,
-                    safe_smallint(cols["own_goals"][i]) if "own_goals" in cols else None,
-                    safe_smallint(cols["assists"][i]) if "assists" in cols else None,
-                    safe_smallint(cols["shots"][i]) if "shots" in cols else None,
-                    safe_smallint(cols["key_passes"][i]) if "key_passes" in cols else None,
-                    safe_real(cols["x_g"][i]) if "x_g" in cols else None,
-                    safe_real(cols["x_a"][i]) if "x_a" in cols else None,
-                    safe_real(cols["x_g_chain"][i]) if "x_g_chain" in cols else None,
-                    safe_real(cols["x_g_buildup"][i]) if "x_g_buildup" in cols else None,
-                    safe_smallint(cols["yellow_card"][i]) if "yellow_card" in cols else None,
-                    safe_smallint(cols["red_card"][i]) if "red_card" in cols else None,
-                ))
+                us_pid = safe_str(cols["player_id"][i]) if "player_id" in cols else None
+                pname = safe_str(cols["player"][i]) if "player" in cols else None
+                grouped[(sid, vmid, vtid)].append((i, usid, us_pid, pname))
+
+            rows = []
+            reep_player_claims: list[tuple[str, int, str, str, str | None]] = []
+
+            for (sid, vmid, vtid), items_mt in grouped.items():
+                valid_lineup = lineup_pids_by_mt.get((vmid, vtid), set())
+                pitch_lineup = pitch_lineup_pids_by_mt.get((vmid, vtid), set())
+                bridged_by_idx: dict[int, int] = {}
+                bridged_vpid_counts: Counter = Counter()
+                bridged_meta: dict[int, tuple[str, int, str, str, str | None]] = {}
+
+                # Phase 1: Deterministic existing understat key OR Reep Stage 0 bridge (lineup-verified!)
+                for idx_row, _usid, us_pid, pname in items_mt:
+                    if not us_pid:
+                        continue
+                    vpid = existing_us_pmap.get(us_pid)
+                    if vpid is not None and vpid in valid_lineup:
+                        bridged_by_idx[idx_row] = vpid
+                        bridged_vpid_counts[vpid] += 1
+                        continue
+                    if reep_index is not None:
+                        resolved = reep_index.resolve_1to1("player", "understat", us_pid, "opta")
+                        if resolved is not None:
+                            p_rid, opta_pid = resolved
+                            vpid = opta_pmap.get(opta_pid)
+                            needed_pool = pitch_lineup if ("opta", opta_pid) in reep_created_players else valid_lineup
+                            if vpid is not None and vpid in needed_pool:
+                                bridged_by_idx[idx_row] = vpid
+                                bridged_vpid_counts[vpid] += 1
+                                bridged_meta[idx_row] = (us_pid, vpid, p_rid, opta_pid, pname)
+
+                # Keep only 1:1 unique bridged vega_pids within (vmid, vtid) and exclude them from the name-fallback pool!
+                excluded_pool: set[int] = set()
+                resolved_by_idx: dict[int, int] = {}
+                for idx_row, vpid in bridged_by_idx.items():
+                    if bridged_vpid_counts[vpid] == 1:
+                        resolved_by_idx[idx_row] = vpid
+                        excluded_pool.add(vpid)
+                        meta = bridged_meta.get(idx_row)
+                        if meta is not None and meta[0] not in claimed_us_player_keys:
+                            reep_player_claims.append(meta)
+                            claimed_us_player_keys.add(meta[0])
+
+                # Phase 2: Non-greedy name fallback on unbridged rows with bridged vega_pids REMOVED from pool!
+                fb_resolved: dict[int, int] = {}
+                fb_counts: Counter = Counter()
+                for idx_row, _usid, _us_pid, pname in items_mt:
+                    if idx_row in resolved_by_idx:
+                        continue
+                    vpid = _resolve_match_player(pidx, vmid, vtid, pname, exclude_pids=excluded_pool)
+                    if vpid is not None:
+                        fb_resolved[idx_row] = vpid
+                        fb_counts[vpid] += 1
+                for idx_row, vpid in fb_resolved.items():
+                    if fb_counts[vpid] == 1:
+                        resolved_by_idx[idx_row] = vpid
+
+                for idx_row, usid, us_pid, _pname in items_mt:
+                    vpid = resolved_by_idx.get(idx_row)
+                    if not vpid:
+                        continue
+                    rows.append((
+                        sid, vmid, vtid, vpid, usid,
+                        us_pid,
+                        safe_str(cols["position"][idx_row]) if "position" in cols else None,
+                        safe_smallint(cols["time"][idx_row]) if "time" in cols else None,
+                        safe_smallint(cols["goals"][idx_row]) if "goals" in cols else None,
+                        safe_smallint(cols["own_goals"][idx_row]) if "own_goals" in cols else None,
+                        safe_smallint(cols["assists"][idx_row]) if "assists" in cols else None,
+                        safe_smallint(cols["shots"][idx_row]) if "shots" in cols else None,
+                        safe_smallint(cols["key_passes"][idx_row]) if "key_passes" in cols else None,
+                        safe_real(cols["x_g"][idx_row]) if "x_g" in cols else None,
+                        safe_real(cols["x_a"][idx_row]) if "x_a" in cols else None,
+                        safe_real(cols["x_g_chain"][idx_row]) if "x_g_chain" in cols else None,
+                        safe_real(cols["x_g_buildup"][idx_row]) if "x_g_buildup" in cols else None,
+                        safe_smallint(cols["yellow_card"][idx_row]) if "yellow_card" in cols else None,
+                        safe_smallint(cols["red_card"][idx_row]) if "red_card" in cols else None,
+                    ))
+
+            if reep_index is not None and reep_player_claims:
+                for us_pid, vpid, p_rid, opta_pid, pname in reep_player_claims:
+                    claim = claim_reep_link(
+                        conn,
+                        entity_type="player",
+                        target_provider="understat",
+                        target_key=us_pid,
+                        entity_id=vpid,
+                        reep_id=p_rid,
+                        release_stamp=reep_index.stamp,
+                        release_sha256=reep_index.release_sha256,
+                        direction="forward",
+                        anchor_tier="tier0a",
+                        anchor_provider="opta",
+                        anchor_key=opta_pid,
+                        entity_name=pname,
+                        record_discrepancy_review=False,
+                    )
+                    if claim.claimed:
+                        existing_us_pmap[us_pid] = vpid
+
             if rows:
                 with conn.transaction():
                     written += _copy_upsert(
@@ -2360,11 +2886,30 @@ def load_understat_asset(conn, asset_name: str, path: Path) -> tuple[int, int]:
         return total_rows, written
 
     if asset_name == "understat_shots.parquet":
+        # PN-61: Consume verified roster mapping from core.understat_player_match_stats FIRST!
+        roster_by_uspid: dict[tuple[int, int, str], int] = {}
+        roster_pids_with_uspid: dict[tuple[int, int], set[int]] = defaultdict(set)
+        roster_idx: dict[tuple[int, int], list[tuple[int, str, int | None]]] = defaultdict(list)
+        for mid, tid, pid, us_pid, pname in conn.execute(
+            """SELECT u.match_id, u.team_id, u.player_id, u.understat_player_id, p.name
+               FROM core.understat_player_match_stats u
+               JOIN core.players p ON p.id = u.player_id
+               WHERE u.match_id = ANY(%s)""",
+            (matched_mids,),
+        ):
+            if tid:
+                if us_pid:
+                    roster_by_uspid[(mid, tid, us_pid)] = pid
+                    roster_pids_with_uspid[(mid, tid)].add(pid)
+                if pname:
+                    roster_idx[(mid, tid)].append((pid, pname, None))
+
         by_match: dict[tuple[int, int], list[tuple]] = defaultdict(list)
         for batch in pf.iter_batches(batch_size=BATCH_SIZE):
             cols = batch.to_pydict()
             n = batch.num_rows
             total_rows += n
+            has_pid = "player_id" in cols
             for i in range(n):
                 usid = safe_str(cols["understat_id"][i])
                 if not usid or usid not in mmap:
@@ -2372,7 +2917,16 @@ def load_understat_asset(conn, asset_name: str, path: Path) -> tuple[int, int]:
                 vmid, sid, htid, atid = mmap[usid]
                 is_home = bool(cols["is_home"][i]) if "is_home" in cols and cols["is_home"][i] is not None else (safe_str(cols["h_a"][i]) == "h")
                 vtid = htid if is_home else atid
-                vpid = _resolve_match_player(pidx, vmid, vtid, safe_str(cols["player"][i]))
+                us_pid = safe_str(cols["player_id"][i]) if has_pid else None
+                pname = safe_str(cols["player"][i]) if "player" in cols else None
+                vpid = None
+                if vtid and us_pid:
+                    vpid = roster_by_uspid.get((vmid, vtid, us_pid))
+                excl_claimed = roster_pids_with_uspid.get((vmid, vtid)) if (us_pid and vtid) else None
+                if vpid is None and vtid and (vmid, vtid) in roster_idx:
+                    vpid = _resolve_match_player(roster_idx, vmid, vtid, pname, exclude_pids=excl_claimed)
+                if vpid is None:
+                    vpid = _resolve_match_player(pidx, vmid, vtid, pname, exclude_pids=excl_claimed)
                 by_match[(sid, vmid)].append((
                     vtid, vpid,
                     safe_str(cols["id"][i]) if "id" in cols else None,

@@ -195,10 +195,17 @@ def _replace(conn, rows, competitions):
 
 
 def _link(conn, competitions):
-    """Each row's player and club as the Transfermarkt process links them now (current links only); the rows of the
-    five leagues left without a player."""
+    """Each row's player and club as the Transfermarkt process links them now (current, non-quarantined links by key or entity, PN-61);
+    the rows of the five leagues left without a player."""
     for column, kind, key in (("player_id", "player", "player_key"), ("team_id", "team", "club_key")):
-        link = f"""p.entity_type = '{kind}' AND p.provider = 'transfermarkt' AND p.is_current AND p.provider_key = l.{key}"""
+        link = (
+            f"p.entity_type = '{kind}' AND p.provider = 'transfermarkt' AND p.is_current AND p.provider_key = l.{key} "
+            f"AND NOT EXISTS ("
+            f"  SELECT 1 FROM ops.provider_links d "
+            f"  WHERE d.entity_type = '{kind}' AND d.provider = 'transfermarkt' AND d.quarantined_at IS NOT NULL "
+            f"    AND (d.entity_id = p.entity_id OR d.provider_key = p.provider_key)"
+            f")"
+        )
         conn.execute(f"""UPDATE core.league_player_seasons l SET {column} = p.entity_id FROM core.provider_ids p
                          WHERE {link} AND l.{column} IS DISTINCT FROM p.entity_id""")
         conn.execute(f"""UPDATE core.league_player_seasons l SET {column} = NULL

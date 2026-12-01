@@ -26,6 +26,17 @@ from .ingest import (
     load_xmetrics,
     read_players_bio_map,
 )
+from .reep import (
+    REEP_RELEASE_JSON_SHA256,
+    REEP_RELEASE_STAMP,
+    build_reep_index,
+    collect_db_candidate_keys,
+    record_reep_attribution,
+    stage_reverse_transfermarkt_reads,
+    promote_staged_reverse_transfermarkt,
+    generate_stub_merge_reviews,
+    verify_and_prepare_reep_dir,
+)
 
 
 def _log(event: str, **fields):
@@ -50,13 +61,29 @@ def _materialize_ephemeral(asset: dict, scratch_dir: Path, token: str | None = N
     return tmp_path, True
 
 
-def _asset_is_current(conn, release_tag: str, name: str, sha256: str | None, updated_at: str | None) -> bool:
+def _asset_is_current(
+    conn,
+    release_tag: str,
+    name: str,
+    sha256: str | None,
+    updated_at: str | None,
+    *,
+    reep_stamp: str | None = None,
+    replay_external: bool = False,
+) -> bool:
     row = conn.execute(
-        "SELECT status, asset_sha256, asset_updated_at FROM ops.panna_sync_state WHERE release_tag=%s AND asset_name=%s",
+        "SELECT status, asset_sha256, asset_updated_at, checkpoint FROM ops.panna_sync_state WHERE release_tag=%s AND asset_name=%s",
         (release_tag, name),
     ).fetchone()
     if not row or row[0] != "ok":
         return False
+    # PN-62: Allow targeted replay of frozen FBref/Understat assets when a newer Reep pin unlocks previously skipped rows.
+    if release_tag in ("fbref-latest", "understat-latest") and reep_stamp:
+        ckpt = row[3] or ""
+        if replay_external and f"reep={reep_stamp}" not in ckpt:
+            return False
+        if "reep=" in ckpt and f"reep={reep_stamp}" not in ckpt:
+            return False
     if sha256 and row[1]:
         return row[1] == sha256
     if updated_at and row[2]:
@@ -109,6 +136,12 @@ def run_sync(
     only: set[str] | None = None,
     force: bool = False,
     dry_run: bool = False,
+    with_reep: bool = False,
+    reep_dir: Path | None = None,
+    reep_expected_stamp: str = REEP_RELEASE_STAMP,
+    reep_expected_sha256: str = REEP_RELEASE_JSON_SHA256,
+    replay_external: bool = False,
+    reep_reverse_tm: bool = False,
 ) -> dict:
     """Discover (or consume) A+B+C+D PannaData assets and sync them incrementally into core.*."""
     t0 = time.monotonic()
@@ -117,6 +150,10 @@ def run_sync(
     if not got_lock:
         return {"status": "locked", "assets_processed": 0, "assets_skipped": 0, "rows_written": 0, "errors": 0}
 
+    reep_files = None
+    reep_index = None
+    reep_projected = False
+    opta_keys_added = False
     try:
         if assets is None:
             assets = discover_github_assets(token=token or os.environ.get("GITHUB_TOKEN"))
@@ -134,6 +171,31 @@ def run_sync(
         season_cache = {r[0] for r in conn.execute("SELECT id FROM core.seasons")}
         bio_map: dict[str, dict] = {}
         players_bio_asset = next((a for a in assets if classify_asset(a["release_tag"], a["name"]) == "opta_players"), None)
+
+        # Stage 0 Reep preparation strictly OUTSIDE any DB transaction; fail-soft on any error (PN-60).
+        env_reep_dir = os.environ.get("VEGA_REEP_DIR")
+        eff_reep_dir = Path(reep_dir) if reep_dir is not None else (Path(env_reep_dir) if env_reep_dir else None)
+        use_reep = bool(with_reep or eff_reep_dir is not None or os.environ.get("VEGA_REEP_ENABLED") == "1")
+        if use_reep:
+            try:
+                reep_files = verify_and_prepare_reep_dir(
+                    reep_dir=eff_reep_dir,
+                    scratch_dir=scratch,
+                    expected_stamp=reep_expected_stamp,
+                    expected_release_sha256=reep_expected_sha256,
+                )
+                bridges_size = reep_files.files["bridges.parquet"].stat().st_size
+                if bridges_size > 20 * 1024 * 1024:
+                    cands = collect_db_candidate_keys(conn)
+                    reep_index = build_reep_index(reep_files, candidate_keys=cands)
+                    reep_projected = True
+                else:
+                    reep_index = build_reep_index(reep_files, candidate_keys=None)
+                if not dry_run:
+                    record_reep_attribution(conn, reep_files)
+            except Exception as exc:
+                _log("reep_load_warn", detail=str(exc)[:300])
+                reep_index = None
 
         def _ensure_bio_map():
             nonlocal bio_map
@@ -163,8 +225,15 @@ def run_sync(
             if handler is None:
                 continue
 
-            # Preload bio_map even if opta_players.parquet is already up-to-date? Only when needed by lineups/stats.
-            if not dry_run and not force and _asset_is_current(conn, tag, name, asset.get("sha256"), asset.get("updated_at")):
+            if not dry_run and not force and _asset_is_current(
+                conn,
+                tag,
+                name,
+                asset.get("sha256"),
+                asset.get("updated_at"),
+                reep_stamp=(reep_index.stamp if reep_index is not None else None),
+                replay_external=replay_external,
+            ):
                 skipped += 1
                 continue
 
@@ -178,9 +247,21 @@ def run_sync(
                 local_path, should_delete = _materialize_ephemeral(asset, scratch, token=token or os.environ.get("GITHUB_TOKEN"))
                 t_asset = time.monotonic()
 
+                # Refresh projected Reep index before external loaders if Opta handlers added new Opta keys
+                if reep_projected and opta_keys_added and reep_files is not None and tag in ("fbref-latest", "understat-latest"):
+                    try:
+                        cands = collect_db_candidate_keys(conn)
+                        reep_index = build_reep_index(reep_files, candidate_keys=cands)
+                        opta_keys_added = False
+                    except Exception as exc:
+                        _log("reep_refresh_warn", detail=str(exc)[:300])
+
                 if handler == "opta_fixtures":
-                    r_proc, r_writ, info = load_fixtures(conn, local_path, country_cache, season_cache, dry_run=dry_run)
+                    r_proc, r_writ, info = load_fixtures(
+                        conn, local_path, country_cache, season_cache, dry_run=dry_run, reep_index=reep_index,
+                    )
                     details[name] = info
+                    opta_keys_added = True
                 elif dry_run:
                     r_proc, r_writ = 0, 0
                 elif handler == "opta_players":
@@ -189,7 +270,8 @@ def run_sync(
                     r_proc, r_writ = load_squads(conn, local_path, country_cache, season_cache)
                 elif handler == "opta_lineups":
                     _ensure_bio_map()
-                    r_proc, r_writ = load_lineups(conn, local_path, bio_map, country_cache)
+                    r_proc, r_writ = load_lineups(conn, local_path, bio_map, country_cache, reep_index=reep_index)
+                    opta_keys_added = True
                 elif handler == "opta_events":
                     r_proc, r_writ = load_events(conn, local_path)
                 elif handler == "opta_shot_events":
@@ -198,20 +280,22 @@ def run_sync(
                     r_proc, r_writ = load_shot_aggregates(conn, local_path)
                 elif handler == "opta_player_stats":
                     _ensure_bio_map()
-                    r_proc, r_writ = load_player_stats(conn, local_path, bio_map, country_cache)
+                    r_proc, r_writ = load_player_stats(conn, local_path, bio_map, country_cache, reep_index=reep_index)
+                    opta_keys_added = True
                 elif handler == "opta_xmetrics_bymatch":
                     r_proc, r_writ = load_xmetrics(conn, local_path)
                 elif handler == "opta_match_actions":
                     r_proc, r_writ = load_match_actions(conn, local_path)
                 elif tag == "fbref-latest":
-                    r_proc, r_writ = load_fbref_asset(conn, name, local_path)
+                    r_proc, r_writ = load_fbref_asset(conn, name, local_path, reep_index=reep_index)
                 elif tag == "understat-latest":
-                    r_proc, r_writ = load_understat_asset(conn, name, local_path)
+                    r_proc, r_writ = load_understat_asset(conn, name, local_path, reep_index=reep_index)
                 else:
                     r_proc, r_writ = 0, 0
 
                 if not dry_run:
-                    _set_state(conn, asset, "ok", rows_processed=r_proc, rows_written=r_writ, checkpoint="complete")
+                    ckpt = f"complete:reep={reep_index.stamp}" if reep_index is not None else "complete"
+                    _set_state(conn, asset, "ok", rows_processed=r_proc, rows_written=r_writ, checkpoint=ckpt)
                 processed += 1
                 total_written += r_writ
                 _log("asset_done", release=tag, asset=name, rows_processed=r_proc, rows_written=r_writ, seconds=round(time.monotonic() - t_asset, 2))
@@ -231,6 +315,18 @@ def run_sync(
                 if should_delete and local_path is not None:
                     local_path.unlink(missing_ok=True)
 
+        if reep_index is not None and reep_reverse_tm and not dry_run and not conn.closed:
+            try:
+                if reep_projected and opta_keys_added and reep_files is not None:
+                    cands = collect_db_candidate_keys(conn)
+                    reep_index = build_reep_index(reep_files, candidate_keys=cands)
+                    opta_keys_added = False
+                details["reep_reverse_tm_staged"] = stage_reverse_transfermarkt_reads(conn, reep_index)
+                details["reep_reverse_tm_promoted"] = promote_staged_reverse_transfermarkt(conn, reep_index)
+                details["reep_stub_merge_reviews"] = generate_stub_merge_reviews(conn, reep_index)
+            except Exception as exc:
+                _log("reep_reverse_tm_warn", detail=str(exc)[:300])
+
         summary = {
             "status": "ok" if errors == 0 else "partial",
             "assets_processed": processed,
@@ -243,6 +339,8 @@ def run_sync(
         _log("sync_complete", **{k: v for k, v in summary.items() if k != "details"})
         return summary
     finally:
+        if reep_files is not None and reep_files.is_ephemeral:
+            shutil.rmtree(reep_files.directory, ignore_errors=True)
         if not conn.closed:
             try:
                 conn.execute("SELECT pg_advisory_unlock(hashtextextended('vega_v2_panna_sync', 0))")

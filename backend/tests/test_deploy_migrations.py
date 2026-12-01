@@ -109,7 +109,9 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          "196_perf_bdd_worker_api.sql",
          # GH #341 / VI-188 (PN-51/PN-52): opta_player_key ownership column on core.opta_lineup_details,
          # core.player_native_aliases, and historical PitchAPI player/team key resolution in api.internal_id.
-         "197_phase2_player_ownership_and_redirects.sql"]
+         "197_phase2_player_ownership_and_redirects.sql",
+         # GH #347 / VI-190 (PN-57..PN-62): online Reep v1 Stage 0 audit ledger ops.reep_links (zero locks on core.*).
+         "198_reep_link_ledger.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603
