@@ -13,6 +13,7 @@ copies) runs in the loop by default, and in a process of its own in the deployed
 import argparse
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
+import gc
 import json
 import os
 import signal
@@ -81,6 +82,11 @@ CALC_EVERY = 15
 # Seasons ranked again a pass because their ranking is of an older method or their level is to compute (Worker.daily).
 STALE_RANKINGS = 20
 SIDE_MEDIA_EVERY = 300
+# On-demand heavy daily pass (GH #167 / VI-107, W11): PostgreSQL session advisory lock preventing overlapping
+# DailyTask runs, exponential backoff for ECS dispatch errors, and once-per-UTC-day housekeeping step names.
+DAILY_LOCK_NAME = "vega_v2_daily_pass"
+DAILY_DISPATCH_BACKOFF = (60, 3600)
+DAILY_ONCE_STEPS = ("scope", "archive twins", "analyze", "fetch log purge", "archives", "lineups")
 
 
 def emit_metric(step, ms, *, outcome="ok", lane=None, lag_seconds=None, jobs_done=None):
@@ -367,13 +373,19 @@ class Worker:
         self._deferred_rollups = deferred_rollups if deferred_rollups is not None else {}  # competition_season_id -> (first_seen, last_seen) monotonic timestamps (PERF-WRK-4)
         # SideProcess when the daily pass and the image copies run in a process of their own.
         self.side_process = None
+        self.side_enabled = True
+        # SideProcess for dedicated image mirroring under --side-work ecs (W11-11).
+        self.media_process = None
+        # EcsDailyDispatcher when the heavy daily pass runs in an on-demand ECS task (--side-work ecs, #167).
+        self.daily_dispatcher = None
         # SideProcess of the dedicated aggregate calculator (--calc-work process, #159).
         self.calc_process = None
         self.calc_enabled = True
         # SideProcess of the Transfermarkt reader (--transfermarkt process), else None.
         self.reader_process = None
         self._events = []
-        client._on_attempt = self._events.append
+        if client is not None:
+            client._on_attempt = self._events.append
         self._load_daily_steps()
 
     def _load_daily_steps(self):
@@ -687,6 +699,22 @@ class Worker:
         emit_metric(str(step[0]).replace(" ", "_"), (time.monotonic() - started) * 1000, outcome="ok")
         return True, result
 
+    def probable_lineups(self, now=None):
+        """Lightweight probable elevens refresh (probable.EVERY = 15m, ~20 MB RAM): stays in the
+        always-on worker under --side-work ecs so DailyTask is not launched 96x/day (#167)."""
+        from . import probable
+
+        instant = now or self.clock()
+        if self._probable is None or instant >= self._probable + probable.EVERY:
+            started = time.monotonic()
+            ok, counts = self._daily_step(("probable lineups",), instant, lambda: probable.refresh(self.calc_conn, instant), persist_success=True)
+            if ok:
+                self._probable = instant
+                print(f"probable lineups matches={counts['matches']} sides={counts['sides']} deleted={counts['deleted']} "
+                      f"seconds={time.monotonic() - started:.1f}", flush=True)
+                return counts
+        return None
+
     def daily(self, *, stop=None):
         """Levels, competition strength, squad profiles, similarities and power rankings
         (models.refresh_daily) for the seasons due_seasons() names, after the action values
@@ -737,15 +765,7 @@ class Worker:
         # Our probable elevens of the club matches of the next 7 days (probable.py, §61): display only, nothing of the
         # forecast reads them. Every side in scope is computed again at most every probable.EVERY, before the seasons'
         # models, which can take the rest of the hour: the line-ups and the absence reads that came since are in.
-        from . import probable
-
-        if self._probable is None or now >= self._probable + probable.EVERY:
-            started = time.monotonic()
-            ok, counts = self._daily_step(("probable lineups",), now, lambda: probable.refresh(self.calc_conn, now), persist_success=True)
-            if ok:
-                self._probable = now
-                print(f"probable lineups matches={counts['matches']} sides={counts['sides']} deleted={counts['deleted']} "
-                      f"seconds={time.monotonic() - started:.1f}", flush=True)
+        self.probable_lineups(now)
         _, due = self._daily_step(("due",), now, lambda: due_seasons(self.calc_conn, now))
         # A season whose models failed stays due: it waits like any failed step. The most
         # recent season first: a past season's ranking is the pass that takes the most memory,
@@ -814,6 +834,7 @@ class Worker:
             if stop():
                 return seasons
             ok, _ = self._daily_step(("season", season), now, lambda: models.refresh_daily(self.calc_conn, season, elo=False, global_models=False))
+            gc.collect()
             if ok:
                 print(f"daily models season={season} outcome=ok", flush=True)
         if seasons and not stop():
@@ -852,6 +873,7 @@ class Worker:
             if stop():
                 return seasons
             ok, players = self._daily_step(("ranking", season), now, lambda: power.refresh_players(self.calc_conn, season))
+            gc.collect()
             if ok:
                 print(f"player ranking season={season} method={power.METHOD_VERSION} players={players}", flush=True)
         # Then the Ballon d'Or race on the level (award.py, §60): a year whose matches or events of the award
@@ -867,6 +889,7 @@ class Worker:
             if stop():
                 return seasons
             ok, players = self._daily_step(("award", season), now, lambda: award.reread(self.calc_conn, season))
+            gc.collect()
             if ok:
                 self._award_due.discard(season)
                 print(f"award race season={season} version={award.AWARD_VERSION} players={players}", flush=True)
@@ -945,16 +968,27 @@ class Worker:
                     self.reader_process.tick()
                 if self.calc_process is not None:
                     self.calc_process.tick()
+                if self.media_process is not None:
+                    self.media_process.tick()
                 if self.side_process is not None:
                     self.side_process.tick()
-                elif self.backfill is None:
+                elif self.daily_dispatcher is not None:
+                    self.probable_lineups()
+                    self.daily_dispatcher.tick(self)
+                elif self.side_enabled and self.backfill is None:
                     self.daily(stop=stop)
                 self.publish()
                 # Counted from the end of the round: `plan_every` seconds of fetching between
                 # two rounds, however long a round lasts (rounds of 35 s counted from their
                 # start left the backfill 25 s a minute to fetch, 10 November 2026).
                 last_plan = time.monotonic()
-            if self.backfill is None and self.side_process is None and tick - last_media >= media_every:
+            if (
+                self.backfill is None
+                and self.side_process is None
+                and self.media_process is None
+                and self.daily_dispatcher is None
+                and tick - last_media >= media_every
+            ):
                 self.mirror()
                 last_media = tick
             worked = self.step()
@@ -1391,6 +1425,346 @@ def _db_version_token(conn):
         return None
 
 
+def try_acquire_daily_lock(conn):
+    """Non-blocking PostgreSQL session advisory lock preventing overlapping DailyTask runs (W11-1)."""
+    row = conn.execute("SELECT pg_try_advisory_lock(hashtextextended(%s, 0))", (DAILY_LOCK_NAME,)).fetchone()
+    return bool(row and row[0])
+
+
+def release_daily_lock(conn):
+    """Release the session advisory lock acquired by try_acquire_daily_lock (safe if already closed)."""
+    if conn is None or getattr(conn, "closed", True):
+        return
+    try:
+        conn.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (DAILY_LOCK_NAME,))
+    except psycopg.Error:
+        pass
+
+
+def run_daily_once(worker, *, stop=None, lock_held=False):
+    """Execute one complete heavy daily pass guarded by a non-blocking PG advisory lock (#167 / W11)."""
+    stop = stop or (lambda: False)
+    started = time.monotonic()
+    acquired = lock_held or try_acquire_daily_lock(worker.conn)
+    if not acquired:
+        emit_metric("daily_once", (time.monotonic() - started) * 1000, outcome="skipped_locked")
+        print("daily once skipped=locked", flush=True)
+        return "skipped_locked"
+    try:
+        try:
+            worker.daily(stop=stop)
+        except TypeError:
+            worker.daily()
+        gc.collect()
+        if not stop():
+            worker.publish(force=True)
+        emit_metric("daily_once", (time.monotonic() - started) * 1000, outcome="ok")
+        return "ok"
+    finally:
+        release_daily_lock(worker.conn)
+
+
+def _read_daily_steps(conn):
+    """Read fresh ops.daily_steps watermarks and retry_at deadlines directly from PostgreSQL (W11-4)."""
+    if not hasattr(conn, "execute"):
+        return {}
+    try:
+        rows = conn.execute(
+            "SELECT step, last_success_on, last_success_at, retry_at FROM ops.daily_steps"
+        ).fetchall()
+    except psycopg.Error:
+        return {}
+    return {name: (last_on, last_at, retry_at) for name, last_on, last_at, retry_at in rows}
+
+
+def rounds_due(calc_conn, now, *, blocked=None):
+    """Read-only check mirroring rounds.refresh() across live seasons (W11-12).
+
+    Detects time-driven round closures (e.g. 6-hour grace expiry or 7-day hard cap) as well as
+    unseen played rounds, updated open rounds, and newly played late matches on closed rounds,
+    while honoring persisted ops.daily_steps backoff for `rounds <season>` and avoiding spin on
+    rounds whose match list shrank or on permanent 10-player legacy races.
+    """
+    from . import rounds
+
+    blocked = blocked or (lambda _name: False)
+    live = [
+        s
+        for (s,) in calc_conn.execute(
+            "SELECT DISTINCT season_id FROM core.matches WHERE kickoff_at > %s - interval '21 days' AND kickoff_at <= %s ORDER BY 1",
+            (now, now),
+        ).fetchall()
+    ]
+    due = []
+    for season in live:
+        if blocked(f"rounds {season}"):
+            continue
+        by_edition = rounds.season_rounds(calc_conn.execute(rounds.MATCHES, (season,)).fetchall())
+        if not by_edition:
+            continue
+        runs = rounds.ranked_at(calc_conn, season)
+        known = {
+            (e, k): (s, p, m, ex, lm, lb, ws, we)
+            for e, k, s, p, m, ex, lm, lb, ws, we in calc_conn.execute(
+                """SELECT competition_season_id, round_key, status, played, matches, excused,
+                          last_match_at, label, window_start, window_end
+                     FROM agg.league_rounds WHERE season_id = %s""",
+                (season,),
+            ).fetchall()
+        }
+        known_matches = {
+            (e, k): tuple(ids or ())
+            for e, k, ids in calc_conn.execute(
+                """SELECT m.competition_season_id, m.round_key, array_agg(m.match_id ORDER BY m.match_id)
+                     FROM agg.league_round_matches m
+                     JOIN agg.league_rounds r
+                       ON r.competition_season_id = m.competition_season_id AND r.round_key = m.round_key
+                    WHERE r.season_id = %s AND r.status = 'open'
+                    GROUP BY 1, 2""",
+                (season,),
+            ).fetchall()
+        }
+        needs_work = False
+        for edition, by_key in by_edition.items():
+            for key, (_round_id, label, matches) in by_key.items():
+                last_end = max((k for _, s, k in matches if s == "finished" and k), default=None)
+                ran = runs.get(rounds.award_season_of(last_end)) if last_end else None
+                state = rounds.round_state([(s, k) for _, s, k in matches], now, ran)
+                if state is None:
+                    continue
+                status, played, excused, end = state
+                kicks = [k for _, _, k in matches if k]
+                w_start, w_end = min(kicks), max(kicks)
+                last_match_at = end - rounds.MATCH_LENGTH
+                match_ids = sorted(m for m, _, _ in matches)
+                before = known.get((edition, key))
+                if before is not None and before[0] == "open" and status == "open":
+                    if (
+                        before == ("open", played, len(matches), excused, last_match_at, label, w_start, w_end)
+                        and set(match_ids).issubset(known_matches.get((edition, key), ()))
+                    ):
+                        continue
+                if before is not None and before[0] != "open" and played <= before[1]:
+                    continue
+                needs_work = True
+                break
+            if needs_work:
+                break
+        if needs_work:
+            due.append(season)
+    return due
+
+
+def daily_work_due(conn, calc_conn, now, *, check_sources=True):
+    """Lightweight SQL readiness probe for on-demand DailyTask dispatch (W11-3 / W11-4 / W11-12).
+
+    Returns a list of due heavy-work reasons, or [] when nothing heavy is due. Deliberately excludes
+    lightweight `probable lineups` (which runs locally every 15m in WorkerTask) and respects persisted
+    `ops.daily_steps.retry_at` and `ops.source_runs` backoff windows so failing steps never spin-launch.
+    """
+    steps = _read_daily_steps(conn)
+    today = now.date()
+
+    def blocked(name):
+        entry = steps.get(name)
+        return bool(entry and entry[2] is not None and now < entry[2])
+
+    reasons = []
+    for name in DAILY_ONCE_STEPS:
+        entry = steps.get(name)
+        last_on = entry[0] if entry else None
+        if last_on != today and not blocked(name):
+            reasons.append(name)
+
+    award_entry = steps.get("award due")
+    if (award_entry[0] if award_entry else None) != today and not blocked("award due"):
+        from . import award
+
+        due_awards = award.due(calc_conn)
+        if not due_awards or any(not blocked(f"award {season}") for season in due_awards):
+            reasons.append("award due")
+
+    due = due_seasons(calc_conn, now)
+    if any(not blocked(f"season {season}") for season in due):
+        reasons.append("due_seasons")
+
+    from . import actions, lineup, power
+
+    if any(not blocked(f"actions {season}") for season in actions.pending(calc_conn)):
+        reasons.append("actions")
+
+    if any(not blocked(f"usual lineups {year}") for year in lineup.usuals_due(calc_conn, today)):
+        reasons.append("usual_lineups")
+
+    if not blocked("elo") and elo_due(calc_conn):
+        reasons.append("elo")
+
+    if rounds_due(calc_conn, now, blocked=blocked):
+        reasons.append("rounds")
+
+    if any(not blocked(f"ranking {season}") for season in (power.stale_rankings(calc_conn) or [])[:STALE_RANKINGS]):
+        reasons.append("stale_rankings")
+
+    if check_sources and not blocked("sources"):
+        from . import sources
+
+        for name, adapter in sources.adapters().items():
+            if sources.due(conn, now, name, adapter):
+                reasons.append("sources")
+                break
+
+    return reasons
+
+
+class EcsDailyDispatcher:
+    """Periodic lightweight ECS launcher for the on-demand heavy DailyTask (--side-work ecs, #167 / W11).
+
+    Preserves the 5-minute check cadence (#165 idle-throttled up to 10 minutes), deduplicates against any
+    active task of the same family via ecs:ListTasks(desiredStatus="RUNNING"), applies exponential backoff on ECS
+    errors/capacity failures, and logs structured EMF metrics without interrupting collection.
+    """
+
+    def __init__(
+        self,
+        *,
+        cluster,
+        task_definition,
+        subnets,
+        security_groups,
+        daily_every=SIDE_DAILY_EVERY,
+        idle_max=SIDE_IDLE_MAX,
+        backoff=DAILY_DISPATCH_BACKOFF,
+        clock=time.monotonic,
+        ecs_client=None,
+        due_check=daily_work_due,
+        started_by="vega-daily",
+    ):
+        self.cluster = cluster
+        self.task_definition = task_definition
+        self.family = task_definition.rsplit("/", 1)[-1].split(":", 1)[0]
+        self.subnets = tuple(subnets)
+        self.security_groups = tuple(security_groups)
+        self.daily_every = daily_every
+        self.idle_max = idle_max
+        self._initial_backoff = backoff[0]
+        self._max_backoff = backoff[1]
+        self._backoff = backoff[0]
+        self._next_retry = float("-inf")
+        self._last_check = float("-inf")
+        self._last_version = None
+        self._last_day = None
+        self.clock = clock
+        self._client = ecs_client
+        self.due_check = due_check
+        self.started_by = started_by
+
+    def _ecs(self):
+        if self._client is None:
+            import boto3
+
+            self._client = boto3.client("ecs")
+        return self._client
+
+    def active_tasks(self):
+        """Return ARNs of active DailyTask runs in the cluster.
+
+        In AWS ECS, every RunTask starts with desiredStatus="RUNNING" (covering PROVISIONING, PENDING,
+        ACTIVATING, and RUNNING lastStatus values); ECS never sets desiredStatus to PENDING.
+        """
+        resp = self._ecs().list_tasks(cluster=self.cluster, family=self.family, desiredStatus="RUNNING")
+        return list(resp.get("taskArns") or [])
+
+    def tick(self, worker, *, force=False):
+        now_mono = self.clock()
+        retrying = self._next_retry != float("-inf")
+        if not force:
+            if retrying:
+                if now_mono < self._next_retry:
+                    return "backoff"
+                elapsed = float("inf")
+            else:
+                elapsed = now_mono - self._last_check
+                if elapsed < self.daily_every:
+                    return "throttled"
+        else:
+            elapsed = float("inf")
+
+        cur_version = _db_version_token(worker.conn)
+        cur_day = worker.clock().date() if hasattr(worker, "clock") else None
+        if (
+            not force
+            and not retrying
+            and cur_version is not None
+            and cur_version == self._last_version
+            and cur_day == self._last_day
+            and elapsed < self.idle_max
+        ):
+            return "throttled"
+
+        started = self.clock()
+        try:
+            reasons = self.due_check(
+                worker.conn,
+                worker.calc_conn,
+                worker.clock(),
+                check_sources=getattr(worker, "source_get", None) is not None,
+            )
+            self._last_check = self.clock()
+            self._last_version = cur_version
+            self._last_day = cur_day
+            if not reasons:
+                self._backoff = self._initial_backoff
+                self._next_retry = float("-inf")
+                return "idle"
+            active = self.active_tasks()
+            if active:
+                self._backoff = self._initial_backoff
+                self._next_retry = float("-inf")
+                emit_metric("daily_dispatch", (self.clock() - started) * 1000, outcome="already_running")
+                print(f"daily dispatch outcome=already_running family={self.family} tasks={len(active)}", flush=True)
+                return "already_running"
+            resp = self._ecs().run_task(
+                cluster=self.cluster,
+                taskDefinition=self.task_definition,
+                launchType="FARGATE",
+                count=1,
+                startedBy=self.started_by,
+                networkConfiguration={
+                    "awsvpcConfiguration": {
+                        "subnets": list(self.subnets),
+                        "securityGroups": list(self.security_groups),
+                        "assignPublicIp": "ENABLED",
+                    }
+                },
+            )
+            failures = resp.get("failures") or []
+            tasks = resp.get("tasks") or []
+            if failures or not tasks:
+                reason = (failures[0].get("reason") if failures and isinstance(failures[0], dict) else "NO_TASK") or "NO_TASK"
+                delay = self._backoff
+                self._next_retry = self.clock() + delay
+                self._backoff = min(delay * 2, self._max_backoff)
+                emit_metric("daily_dispatch", (self.clock() - started) * 1000, outcome="error")
+                print(f"daily dispatch outcome=error reason={reason} retry_in={int(delay)}", flush=True)
+                return "error"
+            self._backoff = self._initial_backoff
+            self._next_retry = float("-inf")
+            arn = tasks[0].get("taskArn", "?")
+            emit_metric("daily_dispatch", (self.clock() - started) * 1000, outcome="launched")
+            print(f"daily dispatch outcome=launched task={arn} reasons={','.join(reasons)}", flush=True)
+            return "launched"
+        except psycopg.OperationalError:
+            raise
+        except Exception as error:
+            delay = self._backoff
+            self._last_check = self.clock()
+            self._next_retry = self.clock() + delay
+            self._backoff = min(delay * 2, self._max_backoff)
+            emit_metric("daily_dispatch", (self.clock() - started) * 1000, outcome="error")
+            print(f"daily dispatch outcome=error error={error_code(error)} retry_in={int(delay)}", flush=True)
+            return "error"
+
+
 def side_loop(worker, *, stop, daily_every=SIDE_DAILY_EVERY, media_every=SIDE_MEDIA_EVERY, idle_max=SIDE_IDLE_MAX, sleep=time.sleep, clock=time.monotonic, recycle=None):
     """The side work of a worker, until `stop`: the daily pass and the image copies, each
     on its rhythm. Skips unchanged idle checks up to `idle_max` when ops.version_total()
@@ -1427,6 +1801,24 @@ def side_loop(worker, *, stop, daily_every=SIDE_DAILY_EVERY, media_every=SIDE_ME
         if tick - last_media >= media_every:
             worker.mirror()
             last_media = tick
+        sleep(1)
+
+
+def media_loop(worker, *, stop, media_every=SIDE_MEDIA_EVERY, sleep=time.sleep, clock=time.monotonic):
+    """Dedicated lightweight image-mirroring loop for --side-work ecs (W11-11).
+
+    Keeps sequential HTTP downloads (up to 200 images × 20 s timeout) off the collector loop
+    without opening calc_conn or running heavy daily computation. Ends with
+    psycopg.OperationalError when the DB is lost.
+    """
+    last_media = float("-inf")
+    while not stop():
+        if worker.conn.closed:
+            raise psycopg.OperationalError("connection lost")
+        tick = clock()
+        if tick - last_media >= media_every:
+            worker.mirror()
+            last_media = clock()
         sleep(1)
 
 
@@ -1577,10 +1969,12 @@ def main(argv=None):
     parser.add_argument("--backfill-competitions", help="comma-separated PitchAPI league ids; default every league")
     parser.add_argument(
         "--side-work",
-        choices=("inline", "process", "only"),
+        choices=("inline", "process", "only", "once", "ecs", "media", "off"),
         default="inline",
-        help="the daily pass and the image copies: in the loop (inline), in a child process this one starts and watches (process), "
-        "or nothing else (only: what the child runs)",
+        help="the daily pass and the image copies: in the loop (inline), in a child process (process), "
+        "only the side loop (only), one advisory-locked heavy daily pass then exit (once), "
+        "dispatch heavy daily pass to ECS on demand with media in a child process (ecs), "
+        "only the image mirroring loop (media), or disabled (off)",
     )
     parser.add_argument(
         "--calc-work",
@@ -1596,30 +1990,61 @@ def main(argv=None):
         "or nothing else (only: what the child runs)",
     )
     args = parser.parse_args(argv)
-    if args.transfermarkt != "off" and (args.lanes == "backfill" or args.until_idle or args.max_jobs is not None or args.report or args.side_work == "only" or args.calc_work == "only"):
+    if args.transfermarkt != "off" and (args.lanes == "backfill" or args.until_idle or args.max_jobs is not None or args.report or args.side_work in ("only", "once", "media") or args.calc_work == "only"):
         parser.error("--transfermarkt process/only is for the long-running worker")
-    if args.side_work != "inline" and (args.lanes == "backfill" or args.until_idle or args.max_jobs is not None or args.report or args.calc_work == "only"):
-        parser.error("--side-work process/only is for the long-running worker")
-    if args.calc_work in ("process", "only") and (args.lanes == "backfill" or args.until_idle or args.max_jobs is not None or args.report):
+    if args.side_work in ("process", "only", "ecs", "media") and (args.lanes == "backfill" or args.until_idle or args.max_jobs is not None or args.report or args.calc_work == "only"):
+        parser.error(f"--side-work {args.side_work} is for the long-running worker")
+    if args.side_work == "once" and (args.lanes == "backfill" or args.until_idle or args.max_jobs is not None or args.report or args.calc_work in ("process", "only") or args.transfermarkt != "off"):
+        parser.error("--side-work once runs a single heavy daily pass alone")
+    if args.calc_work in ("process", "only") and (args.lanes == "backfill" or args.until_idle or args.max_jobs is not None or args.report or args.side_work in ("only", "once", "media")):
         parser.error("--calc-work process/only is for the long-running worker")
     if args.max_requests is not None and args.max_requests < 1:
         parser.error("--max-requests must be 1 or more")
     dsn, key = os.environ.get("V2_DATABASE_URL"), os.environ.get("PITCHAPI_API_KEY")
-    if not dsn or not key:
+    if not dsn or (args.side_work not in ("once", "media") and not key):
         print("V2_DATABASE_URL and PITCHAPI_API_KEY are required", file=sys.stderr)
         return 2
+    dispatcher = None
+    if args.side_work == "ecs":
+        daily_cluster = (os.environ.get("VEGA_DAILY_CLUSTER") or "").strip()
+        daily_taskdef = (os.environ.get("VEGA_DAILY_TASK_DEFINITION") or "").strip()
+        daily_subnets = tuple(s.strip() for s in (os.environ.get("VEGA_DAILY_SUBNETS") or "").split(",") if s.strip())
+        daily_sgs = tuple(s.strip() for s in (os.environ.get("VEGA_DAILY_SECURITY_GROUPS") or "").split(",") if s.strip())
+        missing = [
+            name
+            for name, val in (
+                ("VEGA_DAILY_CLUSTER", daily_cluster),
+                ("VEGA_DAILY_TASK_DEFINITION", daily_taskdef),
+                ("VEGA_DAILY_SUBNETS", daily_subnets),
+                ("VEGA_DAILY_SECURITY_GROUPS", daily_sgs),
+            )
+            if not val
+        ]
+        if missing:
+            print(f"--side-work ecs requires {', '.join(missing)}", file=sys.stderr)
+            return 2
+        dispatcher = EcsDailyDispatcher(
+            cluster=daily_cluster,
+            task_definition=daily_taskdef,
+            subnets=daily_subnets,
+            security_groups=daily_sgs,
+        )
     calc_dsn = os.environ.get("V2_CALC_DATABASE_URL")
     bucket = os.environ.get("V2_MEDIA_BUCKET")
     stopping = []
     signal.signal(signal.SIGTERM, lambda *_: stopping.append(True))
-    client = PitchClient(key, interval=args.interval, max_requests=args.max_requests, stop=lambda: bool(stopping))
+    client = PitchClient(key, interval=args.interval, max_requests=args.max_requests, stop=lambda: bool(stopping)) if key else None
     results, state = Counter(), {"done": 0, "migrate": args.migrate, "pending_rollups": {}}
     started = time.monotonic()
     side = None
+    media_proc = None
     if args.side_work == "process":
         # The child is this module again, with this process's environment (its connections are its own).
         side = SideProcess([sys.executable, "-m", "vega.worker", "--side-work", "only", "--cohort-delay", str(args.cohort_delay)])
-    elif args.side_work == "only":
+    elif args.side_work == "ecs" and bucket:
+        # Keep sequential HTTP image downloads off the collector thread (W11-11): dedicated lightweight child on 1 collect conn.
+        media_proc = SideProcess([sys.executable, "-m", "vega.worker", "--side-work", "media"], name="media")
+    elif args.side_work in ("only", "media"):
         print(f"side work oom_victim={prefer_as_oom_victim()}", flush=True)
     calc = None
     if args.calc_work == "process":
@@ -1637,8 +2062,10 @@ def main(argv=None):
 
     def session():
         calc_only = args.calc_work == "only" and bool(calc_dsn)
+        media_only = args.side_work == "media"
         conns = [connect(calc_dsn if calc_only else dsn)]
         worker = None
+        daily_lock_held = False
         try:
             if state["migrate"]:
                 migrate(conns[0])
@@ -1648,18 +2075,26 @@ def main(argv=None):
 
                 transfermarkt.run(conns[0], stop=lambda: bool(stopping))
                 return
-            if calc_dsn and not calc_only:
+            if args.side_work == "once":
+                # Acquire the non-blocking advisory lock BEFORE opening calc_conn so duplicate DailyTasks
+                # never consume the tighter calc connection limit (4) (W11-1).
+                if not try_acquire_daily_lock(conns[0]):
+                    emit_metric("daily_once", 0, outcome="skipped_locked")
+                    print("daily once skipped=locked", flush=True)
+                    return
+                daily_lock_held = True
+            if calc_dsn and not calc_only and not media_only:
                 conns.append(connect(calc_dsn))
-            if args.side_work != "only" and args.calc_work != "only":
+            if client is not None and args.side_work not in ("only", "once", "media") and args.calc_work != "only":
                 client._pacer = DbPacer(conns[0], bucket="pitchapi")
             worker = Worker(
                 Store(conns[0]),
                 client,
                 lanes=tuple(x for x in args.lanes.split(",") if x),
                 cohort_delay=args.cohort_delay,
-                calc_conn=conns[0] if calc_only else (conns[1] if calc_dsn else None),
+                calc_conn=conns[0] if (calc_only or media_only) else (conns[1] if calc_dsn else None),
                 deferred_rollups=state["pending_rollups"],
-                source_get=None if args.lanes == "backfill" or args.calc_work == "only" else __import__("vega.sources.http", fromlist=["json_getter"]).json_getter(),
+                source_get=None if args.lanes == "backfill" or args.calc_work == "only" or media_only else __import__("vega.sources.http", fromlist=["json_getter"]).json_getter(),
                 backfill=(
                     {"first_season": args.backfill_from, "last_season": args.backfill_to,
                      "competitions": args.backfill_competitions.split(",") if args.backfill_competitions else None}
@@ -1667,8 +2102,15 @@ def main(argv=None):
                     else None
                 ),
             )
-            if bucket and args.lanes != "backfill" and side is None and args.calc_work != "only":
+            if bucket and args.lanes != "backfill" and side is None and args.calc_work != "only" and args.side_work not in ("once", "ecs"):
                 worker.media_io = (media.downloader(), media.s3_writer(bucket))
+            if media_only:
+                media_loop(worker, stop=lambda: bool(stopping))
+                return
+            if args.side_work == "once":
+                daily_lock_held = False  # run_daily_once owns releasing the lock in its finally block
+                run_daily_once(worker, stop=lambda: bool(stopping), lock_held=True)
+                return
             if args.side_work == "only":
                 def _recycle_side_conns():
                     for old in list(conns):
@@ -1690,6 +2132,9 @@ def main(argv=None):
                 calc_loop(worker, stop=lambda: bool(stopping))
                 return
             worker.side_process = side
+            worker.side_enabled = args.side_work != "off"
+            worker.media_process = media_proc
+            worker.daily_dispatcher = dispatcher
             worker.calc_process = calc
             worker.calc_enabled = args.calc_work != "off"
             worker.reader_process = reader
@@ -1698,7 +2143,10 @@ def main(argv=None):
             if args.report:
                 report(worker, args.report, jobs=state["done"] + worker.done, seconds=time.monotonic() - started)
         finally:
-            client._pacer = None
+            if daily_lock_held and conns:
+                release_daily_lock(conns[0])
+            if client is not None:
+                client._pacer = None
             if worker is not None:
                 results.update(worker.results)
                 state["done"] += worker.done
@@ -1711,8 +2159,9 @@ def main(argv=None):
     try:
         ended = keep_running(session, stop=lambda: bool(stopping))
     finally:
-        _stop_children((side, calc, reader), wait=10)
-        client.close()
+        _stop_children((side, media_proc, calc, reader), wait=10)
+        if client is not None:
+            client.close()
     for (family, outcome), count in sorted(results.items()):
         print(f"family={family} outcome={outcome} count={count}", flush=True)
     print(f"jobs={state['done']}", flush=True)

@@ -1156,6 +1156,31 @@ elif [ "$FRESH" = false ] && [ "$STATE_PHASE" = stopped ]; then
 elif [ "$FRESH" = false ]; then
   echo "the worker stack's template is not the candidate's (or not known): the worker and the backfill stop before its migrations"
 fi
+# W11 / #167: quiesce any standalone on-demand vega-v2-daily task before offline migrations run.
+# WorkerService is already at DesiredCount=0 so no new daily task can start; waits via DeployRole's
+# existing ecs:ListTasks + ecs:DescribeTasks grants (no ecs:StopTask).
+quiesce_daily_tasks() {
+  local pass arn found
+  for pass in 1 2 3; do
+    if ! call ecs list-tasks --cluster vega-v2 --family vega-v2-daily --desired-status RUNNING --query taskArns --output text; then
+      echo "deploy: the daily tasks could not be listed ($AWS_CODE): offline migrations aborted while daily work may still run" >&2
+      exit 1
+    fi
+    found=false
+    for arn in $AWS_OUT; do
+      [ "$arn" = None ] && continue
+      found=true
+      if [ "$pass" = 3 ]; then
+        echo "deploy: daily task $arn still active after waiting: offline migrations aborted" >&2
+        exit 1
+      fi
+      echo "deploy: a daily task runs ($arn): waiting for it to stop before offline migrations"
+      hold_state
+      wait_task "$arn" "$(date +%s)" || { echo "deploy: daily task $arn still runs after $MIGRATE_ROUNDS rounds of the waiter: offline migrations aborted" >&2; exit 1; }
+    done
+    [ "$found" = false ] && return 0
+  done
+}
 if [ "$STOP" = true ]; then
   if [ "$FRESH" = false ] && [ "$STATE_PHASE" != stopped ]; then
     # Save counts and mark changed=true before the merged stop + candidate template update (GH157.3).
@@ -1167,6 +1192,7 @@ if [ "$STOP" = true ]; then
   fi
   stack vega-v2-worker worker.yaml --capabilities CAPABILITY_IAM \
     --parameter-overrides ImageTag="$IMAGE" TaskImageTag="$IMAGE" DesiredCount=0 BackfillDesiredCount=0 "${worker[@]}"
+  quiesce_daily_tasks
   set_state unsafe=true
   migrate_task
   [ "$MIGRATE_CODE" = 0 ] || { echo "deploy: the migrations failed (exit $MIGRATE_CODE)" >&2; exit 1; }

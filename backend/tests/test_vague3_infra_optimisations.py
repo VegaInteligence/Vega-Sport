@@ -137,7 +137,7 @@ class Vague3InfraOptimisationsTest(unittest.TestCase):
             ("api.yaml", ("Logs", "RuntimeRole", "Backend", "Distribution")),
             ("waf.yaml", ("WebAcl",)),
             ("live.yaml", ("ReadLogs", "ReadRole", "Read", "IngestorLogs", "IngestorExecutionRole", "IngestorRole", "IngestorTask", "SchedulerRole")),
-            ("worker.yaml", ("Logs", "ExecutionRole", "TaskRole", "WorkerTask", "BackfillTask", "MigrationTask", "PannaSyncTask")),
+            ("worker.yaml", ("Logs", "ExecutionRole", "TaskRole", "DailyTaskRole", "WorkerTask", "DailyTask", "BackfillTask", "MigrationTask", "PannaSyncTask")),
             ("account.yaml", ("FrontLogs", "StoreLogs", "StoreRole", "Store", "FrontRole", "Front")),
         )
         for fname, names in tag_targets:
@@ -149,6 +149,177 @@ class Vague3InfraOptimisationsTest(unittest.TestCase):
         roles = tpl("deploy-roles.yaml")
         self.assertIn("'iam:UntagRole'", roles)
         self.assertIn("'ecs:UntagResource'", roles)
+
+    def test_W11_worker_rightsized_and_ondemand_daily_task_least_privilege(self):
+        worker = tpl("worker.yaml")
+        wtask = resource_block(worker, "WorkerTask")
+        self.assertIn("Cpu: '256'", wtask)
+        self.assertIn("Memory: '1024'", wtask)
+        self.assertIn("--side-work, ecs", wtask)
+        for env_name in (
+            "VEGA_DAILY_CLUSTER",
+            "VEGA_DAILY_TASK_DEFINITION",
+            "VEGA_DAILY_SUBNETS",
+            "VEGA_DAILY_SECURITY_GROUPS",
+        ):
+            self.assertIn(f"Name: {env_name}", wtask)
+
+        dtask = resource_block(worker, "DailyTask")
+        self.assertIn("Family: vega-v2-daily", dtask)
+        self.assertIn("Cpu: '1024'", dtask)
+        self.assertIn("Memory: '4096'", dtask)
+        self.assertIn("CpuArchitecture: ARM64", dtask)
+        self.assertIn("--side-work, once", dtask)
+        self.assertIn("--calc-work, off", dtask)
+        self.assertIn("--transfermarkt, off", dtask)
+        self.assertIn("ReadonlyRootFilesystem: true", dtask)
+        self.assertIn("StopTimeout: 60", dtask)
+        self.assertIn("awslogs-stream-prefix: daily", dtask)
+        self.assertIn("TaskRoleArn: !GetAtt DailyTaskRole.Arn", dtask)
+        self.assertNotIn("PITCHAPI_API_KEY", dtask)
+        self.assertNotIn("V2_MEDIA_BUCKET", dtask)
+        self.assertNotIn("TaskImageTag", dtask)
+
+        drole = resource_block(worker, "DailyTaskRole")
+        self.assertIn("ecs-tasks.amazonaws.com", drole)
+        self.assertNotIn("Policies:", drole, "DailyTaskRole must hold zero IAM permissions")
+
+        trole = resource_block(worker, "TaskRole")
+        self.assertIn("PolicyName: DailyDispatch", trole)
+        self.assertIn("Action: 'ecs:RunTask'", trole)
+        self.assertIn("task-definition/vega-v2-daily:*", trole)
+        self.assertIn("Action: 'ecs:ListTasks'", trole)
+        self.assertIn("Action: 'iam:PassRole'", trole)
+        self.assertIn("!GetAtt ExecutionRole.Arn", trole)
+        self.assertIn("!GetAtt DailyTaskRole.Arn", trole)
+        self.assertIn("iam:PassedToService", trole)
+        self.assertNotIn("!GetAtt TaskRole.Arn", trole, "TaskRole must not self-reference (circular CFN dep)")
+
+        # Must not introduce FARGATE_SPOT (blocked by missing ecs:PutClusterCapacityProviders in deploy-roles.yaml).
+        self.assertNotIn("FARGATE_SPOT", worker)
+        self.assertIn("DailyTaskDefinition:", worker.split("\nOutputs:\n", 1)[1])
+
+    def test_W11_deploy_sh_quiesces_daily_tasks_before_offline_migrations(self):
+        import os
+        import stat
+        import subprocess
+        import tempfile
+
+        # 1. Structural invariants in infra/aws/deploy.sh: quiesce_daily_tasks runs strictly after
+        #    DesiredCount=0 BackfillDesiredCount=0 and strictly before set_state unsafe=true / migrate_task,
+        #    and deploy.sh NEVER invokes ecs stop-task (DeployRole does not grant ecs:StopTask).
+        self.assertNotIn("ecs stop-task", DEPLOY)
+        stop_block_match = re.search(r'if \[ "\$STOP" = true \]; then\n(.*?)\nfi\n', DEPLOY, re.S)
+        self.assertIsNotNone(stop_block_match, "offline STOP block must exist in deploy.sh")
+        stop_block = stop_block_match.group(1)
+        pos_stop = stop_block.find("DesiredCount=0 BackfillDesiredCount=0")
+        pos_quiesce = stop_block.find("quiesce_daily_tasks")
+        pos_unsafe = stop_block.find("set_state unsafe=true")
+        pos_migrate = stop_block.find("migrate_task")
+        self.assertGreater(pos_stop, 0)
+        self.assertGreater(pos_quiesce, pos_stop, "quiesce_daily_tasks must run after stopping worker/backfill services")
+        self.assertGreater(pos_unsafe, pos_quiesce, "quiesce_daily_tasks must finish before marking state unsafe=true")
+        self.assertGreater(pos_migrate, pos_quiesce, "quiesce_daily_tasks must finish before migrate_task runs")
+
+        # Extract the real call(), wait_task(), and quiesce_daily_tasks() functions from infra/aws/deploy.sh
+        # and exercise them end-to-end against a fake `aws` shim in PATH.
+        def extract_fn(name):
+            m = re.search(rf"(?m)^{name}\(\) \{{.*?\n\}}", DEPLOY, re.S)
+            self.assertIsNotNone(m, f"{name}() must be defined in infra/aws/deploy.sh")
+            return m.group(0)
+
+        harness_fns = "\n\n".join(extract_fn(n) for n in ("call", "wait_task", "quiesce_daily_tasks"))
+
+        def run_quiesce(fake_aws_py, *, migrate_rounds=2):
+            with tempfile.TemporaryDirectory() as tmp:
+                bin_dir = Path(tmp) / "bin"
+                bin_dir.mkdir()
+                aws_bin = bin_dir / "aws"
+                aws_bin.write_text("#!/usr/bin/env python3\n" + fake_aws_py, encoding="utf-8")
+                aws_bin.chmod(aws_bin.stat().st_mode | stat.S_IXUSR)
+                log_file = Path(tmp) / "calls.log"
+                state_file = Path(tmp) / "state.txt"
+                script = f"""set -euo pipefail
+MIGRATE_ROUNDS={migrate_rounds}
+MIGRATE_RETENTION=3600
+MIGRATE_REPLAY_PAUSE=0
+hold_state() {{ echo "HOLD_STATE" >> "{log_file}"; }}
+{harness_fns}
+quiesce_daily_tasks
+"""
+                env = dict(os.environ)
+                env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+                env["FAKE_LOG"] = str(log_file)
+                env["FAKE_STATE"] = str(state_file)
+                proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=15)
+                calls = log_file.read_text(encoding="utf-8").splitlines() if log_file.exists() else []
+                return proc, calls
+
+        # Case A: No active vega-v2-daily task -> single list-tasks call, exit 0, no hold_state/wait.
+        proc, calls = run_quiesce(
+            """import os, sys
+with open(os.environ["FAKE_LOG"], "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\\n")
+print("None")
+"""
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("ecs list-tasks --cluster vega-v2 --family vega-v2-daily --desired-status RUNNING", calls[0])
+
+        # Case B: One running daily task stops on round 2 -> refreshes lock (hold_state), waits until STOPPED, re-lists empty.
+        proc, calls = run_quiesce(
+            """import os, sys
+from pathlib import Path
+args = sys.argv[1:]
+with open(os.environ["FAKE_LOG"], "a") as f:
+    f.write(" ".join(args) + "\\n")
+st = Path(os.environ["FAKE_STATE"])
+n = int(st.read_text()) if st.exists() else 0
+if args[:2] == ["ecs", "list-tasks"]:
+    # First list returns running task; second list (after STOPPED) returns None.
+    print("arn:aws:ecs:us-east-2:123:task/vega-v2/daily-1" if n < 2 else "None")
+elif args[:3] == ["ecs", "wait", "tasks-stopped"]:
+    n += 1
+    st.write_text(str(n))
+    sys.exit(0 if n >= 2 else 255)
+elif args[:2] == ["ecs", "describe-tasks"]:
+    print("STOPPED\\t0\\tNone" if n >= 2 else "RUNNING\\tNone\\tNone")
+"""
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("HOLD_STATE", calls)
+        self.assertEqual(sum(1 for c in calls if c.startswith("ecs list-tasks")), 2)
+        self.assertEqual(sum(1 for c in calls if c.startswith("ecs wait tasks-stopped")), 2)
+        self.assertIn("waiting for it to stop before offline migrations", proc.stdout)
+
+        # Case C: Running daily task never stops within MIGRATE_ROUNDS -> fails non-zero before migrate_task.
+        proc, calls = run_quiesce(
+            """import os, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_LOG"], "a") as f:
+    f.write(" ".join(args) + "\\n")
+if args[:2] == ["ecs", "list-tasks"]:
+    print("arn:aws:ecs:us-east-2:123:task/vega-v2/daily-stuck")
+elif args[:3] == ["ecs", "wait", "tasks-stopped"]:
+    sys.exit(255)
+elif args[:2] == ["ecs", "describe-tasks"]:
+    print("RUNNING\\tNone\\tNone")
+""",
+            migrate_rounds=2,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("still runs after 2 rounds", proc.stderr)
+
+        # Case D: ecs list-tasks fails with AWS error -> fails loud before migrate_task.
+        proc, _ = run_quiesce(
+            """import sys
+print("An error occurred (ThrottlingException) when calling the ListTasks operation: Rate exceeded", file=sys.stderr)
+sys.exit(254)
+"""
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("could not be listed", proc.stderr)
 
     def test_VAGUE3_9_deploy_live_reuses_api_key_expiry_and_idle_image(self):
         self.assertIn("Parameters[?ParameterKey=='ApiKeyExpires'].ParameterValue", DEPLOY)
