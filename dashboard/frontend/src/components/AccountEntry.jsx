@@ -196,5 +196,11 @@ export default function AccountEntry() {
       </Link>
     );
   }
-  return <span className="account-entry account-entry-pending" aria-hidden="true" />;
+  return (
+    <span className="account-entry account-entry-pending" aria-hidden="true">
+      <span className="account-entry-label" style={{ visibility: "hidden" }}>
+        {t("account.signIn")}
+      </span>
+    </span>
+  );
 }

@@ -179,9 +179,9 @@ button.nav-button {
     gap: 6px;
   }
 }
-/* The account (hugo, 26 Nov 2026, 15 h 14: no square, no icon): a pill at every width. Signed in, a filled pill
-   « Mon compte » like « Se connecter » (hugo, 15 h 50: « en blanc »), with no monogram; where the label does not fit
-   (under 1024 px) a round holding the initial alone. */
+/* The account (hugo, 26 Nov 2026, 15 h 14: no square, no icon; 1 Dec 2026, § 90: width hugs the label): a pill at
+   every width. From 1024 px up, the width follows the text across all 8 languages (« Mon compte » / « Se connecter »
+   with 14 px horizontal padding); under 1024 px, a round holding the initial or icon alone. */
 .topbar .account-entry {
   border-radius: 999px;
 }
@@ -190,10 +190,18 @@ button.nav-button {
     height: 40px;
   }
 }
+@media (min-width: 1024px) {
+  .topbar .account-entry-in,
+  .topbar .account-entry-in[data-current],
+  .topbar .account-entry-out,
+  .topbar .account-entry-pending {
+    width: auto;
+    padding: 0 14px;
+  }
+}
 .topbar .account-entry-in,
 .topbar .account-entry-in[data-current] {
   justify-content: center;
-  padding: 0 16px;
   border-color: transparent;
   background: var(--account-cta);
   color: var(--account-cta-ink);
@@ -544,15 +552,16 @@ html[data-theme="dark"]
   }
 }
 
-/* Header entry: one fixed size in every state, so nothing moves when the session arrives. */
+/* Header entry (hugo, 1 Dec 2026, § 90): width follows the label from 1024 px up — with 8 languages a fixed width no
+   longer fits; the pending slot renders the signed-out label hidden so the box still holds steady on load. */
 .account-entry {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
-  width: 124px;
+  width: auto;
   height: 34px;
-  padding: 0 10px;
+  padding: 0 14px;
   border: 1px solid transparent;
   border-radius: var(--radius);
   color: var(--ink);
