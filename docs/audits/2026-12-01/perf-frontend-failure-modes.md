@@ -235,3 +235,11 @@ Written **before** tests and implementation per `AGENTS.md`. Covers all four opt
   2. Export `isPreselectCleared(key)` from `usePreselect.js` and consult it in `ClubsPage` before choosing `initialCountry`.
   3. Keep `get byAppearance() { return appearanceIndex(); }` lazy (zero idle cost since `PlayerDialog` only mounts when `Boolean(f.player)` and idle warming remains gated).
   4. Schedule a single `setTimeout` wake-up for `earliestKickoff - 30m` in `CalendarPage` `useClock` when `hasLiveWindow` is false.
+
+### FM-5.13 Paris Midnight Calendar Wake-Up & Preserving Advanced URL Filters Across Routes
+- **Failure mode**:
+  1. `CalendarPage.jsx`: when no upcoming match exists on the selected day, `nextWakeAt` was `null`, so a tab left open past Paris midnight would keep stale `today = parisDay(now)` until a visibility change.
+  2. `FootballContext.jsx`: dropping `ADVANCED_QUERY_KEYS` from `urlFilters` outside `/joueurs` caused `href()` to drop `?pos=...&role=...&gmin=...` when navigating through another section and returning to `/joueurs`.
+- **Expected outcome**:
+  1. `CalendarPage` bounds `nextWakeAt` by `nextParisMidnightMs(now)` (DST-safe via `parisDay`) so the clock always wakes at Paris midnight.
+  2. `FootballContext` always parses `ADVANCED_QUERY_KEYS` into `urlFilters` (while `filters` continues applying `EMPTY_ADVANCED` outside `playerScope`), preserving URL round-trips across routes while still ignoring local view/tab params.

@@ -47,6 +47,18 @@ import { localizeCountry } from "../i18n/countries.js";
 
 const LIVE_LEAD_MS = 30 * 60_000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
+function nextParisMidnightMs(now) {
+  const cur = parisDay(now);
+  let lo = now;
+  let hi = now + 26 * 3_600_000;
+  while (parisDay(hi) === cur) hi += 3_600_000;
+  while (hi - lo > 1000) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (parisDay(mid) === cur) lo = mid;
+    else hi = mid;
+  }
+  return hi + 1000;
+}
 function useClock(active = true, wakeAt = null) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -423,8 +435,8 @@ export default function CalendarPage({ saved = false }) {
     return null;
   }, [read, day, days, dayFilters, dayRead]);
   const { hasLiveWindow, nextWakeAt } = useMemo(() => {
-    if (!entries?.length) return { hasLiveWindow: false, nextWakeAt: null };
-    let earliestWake = null;
+    let earliestWake = nextParisMidnightMs(now);
+    if (!entries?.length) return { hasLiveWindow: false, nextWakeAt: earliestWake };
     for (const entry of entries) {
       const state = fixtureState(entry.fixture, entry.kickoff, now);
       if (state === "live") return { hasLiveWindow: true, nextWakeAt: null };
@@ -433,7 +445,7 @@ export default function CalendarPage({ saved = false }) {
           return { hasLiveWindow: true, nextWakeAt: null };
         }
         const wake = entry.kickoff - LIVE_LEAD_MS;
-        if (earliestWake == null || wake < earliestWake) earliestWake = wake;
+        if (wake < earliestWake) earliestWake = wake;
       }
     }
     return { hasLiveWindow: false, nextWakeAt: earliestWake };

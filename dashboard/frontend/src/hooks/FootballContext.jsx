@@ -190,18 +190,16 @@ export function FootballProvider({
     // The home page has no list filter: the navbar search navigates instead.
     homeScope = pathname === "/" || pathname === "";
   // Isolate filter-relevant URL keys so local view/tab params (playerView, clubView, view, tab,
-  // forme, day, performanceCompetition, performanceSeason, etc.) never rebuild urlFilters.
+  // forme, day, performanceCompetition, performanceSeason, etc.) never rebuild urlFilters,
+  // while keeping ADVANCED_QUERY_KEYS preserved in urlFilters so href() carries them across routes.
   const filterSearchKey = useMemo(() => {
-    const keys = playerScope
-      ? [...FILTER_QUERY_KEYS, ...ADVANCED_QUERY_KEYS]
-      : FILTER_QUERY_KEYS;
     const out = new URLSearchParams();
-    for (const key of keys) {
+    for (const key of [...FILTER_QUERY_KEYS, ...ADVANCED_QUERY_KEYS]) {
       const value = initial.get(key);
       if (value != null) out.set(key, value);
     }
     return out.toString();
-  }, [initial, playerScope]);
+  }, [initial]);
   const urlFilters = useMemo(() => {
     const scopedParams = new URLSearchParams(filterSearchKey);
     return {
@@ -212,9 +210,9 @@ export function FootballProvider({
       ranking: playerRankingKey(scopedParams.get("ranking")),
       leagues: playerLeagueIds(scopedParams.get("leagues")),
       match: matchFilter,
-      advanced: playerScope ? parseAdvanced(scopedParams) : EMPTY_ADVANCED,
+      advanced: parseAdvanced(scopedParams),
     };
-  }, [filterSearchKey, matchFilter, playerScope]);
+  }, [filterSearchKey, matchFilter]);
   const filters = useMemo(() => {
     const scoped = playerScope
       ? urlFilters

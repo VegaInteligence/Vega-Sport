@@ -622,3 +622,19 @@ test("FM-5.12: resources materializes cache.keys(), ClubsPage honors cleared pre
   assert.match(calSrc, /wakeAt|nextWakeAt/, "CalendarPage useClock must accept a wake-up timestamp for upcoming kickoffs");
   assert.match(calSrc, /setTimeout\(update,/, "CalendarPage useClock must schedule a setTimeout wake-up before disabling interval");
 });
+
+test("FM-5.13: CalendarPage schedules Paris midnight wake-up and FootballContext preserves advanced URL filters across routes", () => {
+  const calSrc = read("src/components/CalendarPage.jsx");
+  assert.match(calSrc, /nextParisMidnightMs/, "CalendarPage must schedule a Paris midnight wake-up even when no match is upcoming");
+
+  const footballSrc = read("src/hooks/FootballContext.jsx");
+  const idx = footballSrc.indexOf("const filterSearchKey");
+  assert.notEqual(idx, -1);
+  const block = footballSrc.slice(idx, idx + 900);
+  assert.doesNotMatch(
+    block,
+    /playerScope\s*\?\s*parseAdvanced\(scopedParams\)\s*:\s*EMPTY_ADVANCED/,
+    "urlFilters must retain parseAdvanced(scopedParams) outside playerScope so href() carries advanced filters back to /joueurs",
+  );
+  assert.match(block, /advanced:\s*parseAdvanced\(scopedParams\)/, "urlFilters must always parse advanced query keys");
+});
