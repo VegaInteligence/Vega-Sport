@@ -2459,6 +2459,49 @@ class Wave2DeployPackageAndSsmTest(unittest.TestCase):
             self.assertNotEqual(r_err.returncode, 0)
             self.assertIn("AccessDeniedException", r_err.stderr)
 
+    def test_C7_5_auto_component_selection_includes_waf_probes(self):
+        """Codex P2 / C7-5: DEPLOY_COMPONENTS=auto must pass --waf-probes to deploy_components.py decide so
+        same-commit WAF_PROBES=off runs api (not none) and worker-only diff + WAF_PROBES=off runs all (not worker)."""
+        deploy_src = (SOURCE / "infra/aws/deploy.sh").read_text()
+        self.assertIn('--waf-probes "${WAF_PROBES:-}"', deploy_src)
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            g = ["git", "-c", "init.defaultBranch=main", "-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false"]
+            subprocess.run([*g, "init", "-q"], cwd=repo, check=True)
+            (repo / "backend/vega").mkdir(parents=True)
+            (repo / "backend/Dockerfile.dockerignore").write_text("*\n!backend/vega/**\n")
+            (repo / "backend/vega/sample_worker.py").write_text("# v1\n")
+            subprocess.run([*g, "add", "."], cwd=repo, check=True)
+            subprocess.run([*g, "commit", "-q", "-m", "base"], cwd=repo, check=True)
+            base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            git_dir = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            script = str(SOURCE / "infra/aws/deploy_components.py")
+            # 1. Same commit + --waf-probes off/on -> api (never none).
+            for probes in ("off", "on"):
+                same = subprocess.run(
+                    [sys.executable, script, "decide", "--git-dir", git_dir, "--target", base_sha,
+                     "--deployed-all", base_sha, "--deployed-api", base_sha, "--deployed-worker", base_sha,
+                     "--deployed-alerts", base_sha, "--waf-probes", probes, "--deploy-grants", "3"],
+                    cwd=repo, capture_output=True, text=True,
+                )
+                self.assertEqual(same.returncode, 0, same.stderr)
+                self.assertIn("AUTO_COMPONENT=api", same.stdout)
+                self.assertIn(f"WAF_PROBES={probes}", same.stdout)
+            # 2. Worker-only commit + --waf-probes off -> all (so both worker and WAF probes apply).
+            (repo / "backend/vega/sample_worker.py").write_text("# v2\n")
+            subprocess.run([*g, "add", "."], cwd=repo, check=True)
+            subprocess.run([*g, "commit", "-q", "-m", "worker edit"], cwd=repo, check=True)
+            worker_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            mixed = subprocess.run(
+                [sys.executable, script, "decide", "--git-dir", git_dir, "--target", worker_sha,
+                 "--deployed-all", base_sha, "--deployed-api", base_sha, "--deployed-worker", base_sha,
+                 "--deployed-alerts", base_sha, "--waf-probes", "off", "--deploy-grants", "3"],
+                cwd=repo, capture_output=True, text=True,
+            )
+            self.assertEqual(mixed.returncode, 0, mixed.stderr)
+            self.assertIn("AUTO_COMPONENT=all", mixed.stdout)
+
 
 class DeployFakesDaemonTest(unittest.TestCase):
     def test_paused_daemon_request_aborts_when_client_is_killed(self):

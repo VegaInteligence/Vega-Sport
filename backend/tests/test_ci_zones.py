@@ -401,7 +401,12 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("name: lambda-packages", deploy_yml)
         self.assertIn("actions/download-artifact@", deploy_yml)
         self.assertIn("continue-on-error: true", deploy_yml)
-        self.assertIn("CI_RUN_ID", deploy_yml)
+        self.assertIn("CI_RUN_ID: ${{ steps.ci_gate.outputs.ci_run_id }}", deploy_yml)
+        self.assertRegex(
+            deploy_yml,
+            r'"gh",\s*"api",\s*"--method",\s*"GET",\s*"--paginate",\s*"--slurp",\s*f"repos/\{repo\}/actions/runs/\{run_id\}/artifacts"',
+            "Codex P2: artifacts lookup with -F per_page=100 must specify --method GET",
+        )
         self.assertIn("package_api.py verify", deploy_yml)
         self.assertIn("--offline", deploy_yml)
         self.assertIn("PREBUILT_PACKAGES_DIR:", deploy_yml)

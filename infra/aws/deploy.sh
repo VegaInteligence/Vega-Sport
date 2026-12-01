@@ -870,7 +870,7 @@ if [ "$COMPONENTS" = auto ]; then
     --git-dir "${VEGA_V2_DEPLOY_GIT_DIR:-}" --target "$TAG" \
     --deployed-all "$STATE_DEPLOYED_ALL" --deployed-api "$STATE_DEPLOYED_API" \
     --deployed-worker "$STATE_DEPLOYED_WORKER" --deployed-alerts "$STATE_DEPLOYED_ALERTS" \
-    --waf-mode "${WAF_MODE:-}" --worker-count "$COUNT" \
+    --waf-mode "${WAF_MODE:-}" --waf-probes "${WAF_PROBES:-}" --worker-count "$COUNT" \
     --backfill-count "${BACKFILL_DESIRED_COUNT:-}" --import-archives "${IMPORT_ARCHIVES:-false}" \
     --deploy-grants "$DEPLOY_GRANTS" ${auto_flags[@]+"${auto_flags[@]}"})
   eval "$auto_out"

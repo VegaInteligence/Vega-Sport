@@ -218,7 +218,10 @@ An invalidation never reaches a browser's own copy. Most answers say `max-age=0`
 
 The function answers the revalidations of `/api/league-history` with the digest of its four reads, in one statement, without building the answer. The share of requests the distribution answers by itself is measured on its access logs (GH149, `edge-cache-report.mjs`), not set by these ceilings.
 
-The function logs one line per request it receives (`{"request":"read","path":…,"status":…,"ms":…,"db":…,"queries":…,"conditional":…}`, the path without its query). Reads the distribution answers by itself leave none: the lines are the calls that reached the function. In CloudWatch Logs Insights, on `/aws/lambda/vega-v2-api`:
+The function logs one JSON record per request it receives. `path` omits query parameters. Only requests that reach the
+function appear here. `connect` marks any successful connection opening. `reconnect` marks an opening after the pool's first.
+`dbOpens` and `dbReopens` count individual openings, including those on retries. The `db` duration includes connection
+setup, waiting and query execution. Run these queries in CloudWatch Logs Insights on `/aws/lambda/vega-v2-api`.
 
 ```
 filter request = "read" | stats count(*) as calls, sum(conditional) as revalidations, avg(ms), avg(db) by path | sort calls desc
@@ -232,6 +235,16 @@ filter request = "read"
 | stats count(*) as calls, sum(if(status >= 500 and status < 600, 1, 0)) as errors,
     sum(if(conditional = false and db > 3000, 1, 0)) as over_sql_budget, pct(db, 95) as p95_sql_ms by route
 | sort errors desc, over_sql_budget desc
+```
+
+After deploying GH140, run the following query over a busy and a quiet period. For each route, divide the number of
+successful requests with `reconnect=true` by all successful requests that ran SQL. A failed parallel read can log its
+response while a sibling is still waiting for a connection, so the query uses completed 2xx and 3xx responses.
+
+```
+filter request = "read" and ispresent(connect) and queries > 0 and status >= 200 and status < 400
+| stats count(*) as requests, sum(dbOpens) as opens, sum(dbReopens) as reopens by route, connect, reconnect
+| sort route asc
 ```
 
 <!-- BEGIN VI-35 web ACL -->
@@ -418,7 +431,7 @@ The private status page (repository VegaInteligence/Vega-Status, its own Vercel 
 |---|---|---|
 | `ci.yml` (CI) | every change to `backend`, `infra/aws`, the site or its tests; a pull request or a branch push runs only the jobs its files can break (`backend/ci/changed_suites.py`), main and a manual run run everything | every Python and API suite (seven parts side by side: python-1/2 and deploy-1..4 balanced by measured time, `backend/ci/durations.json`, and api) on a disposable PostgreSQL 18 with pgvector (the engine of `vega-football-db-postgres`), `cfn-lint` of the stacks, the worker image built natively on linux/arm64 and its tools started, the four deterministic Lambda packages (`api`, `live`, `account-front`, `account-store` uploaded as `lambda-packages` for Deploy reuse, GH #203), the site's tests and its build; no secret, no AWS access |
 | `pilot.yml` (Isolated pilot) | by hand only, from `main` | real PitchAPI data into a throwaway PostgreSQL 18: the pilot collection (1 to 306 matches, 1 by default; the four old regression fixtures on request), then 0 to 700 worker jobs on the real J−1..J+7 calendars and the other sources, at 0.5 s and within a budget of attempts per command; its own key `/vega/v2/pitchapi-pilot-key` (role `vega-v2-pilot`, never the worker's key); only measurements leave the runner |
-| `deploy.yml` (Deploy) | by hand, environment `v2-production` | downloads and verifies the commit's CI `lambda-packages` artifact when available (skipping Bun/`npm ci`, with local-build fallback), skips Docker Buildx for `api`/`alerts` deploys, and runs `deploy.sh` with the `vega-v2-deploy` role |
+| `deploy.yml` (Deploy) | by hand, environment `v2-production` | verifies `main` CI is green for the exact commit (`infra/aws/ci/check_deploy_ci.py`, GH #196) before assuming AWS credentials, reuses that run's `lambda-packages` artifact when available (skipping Bun/`npm ci`, with local-build fallback), skips Docker Buildx for `api`/`alerts` deploys, and runs `deploy.sh` with the `vega-v2-deploy` role |
 
 ## History: the move from the previous backend
 

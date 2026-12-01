@@ -48,17 +48,25 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: ${{ (inputs.components == 'auto' || inputs.components == 'all') && '0' || '1' }}
+      # The commit goes on only once ci.yml's newest run for it on main (a push or a manual run) completed green;
+      # anything else stops the job here, before any AWS credential or Buildx setup (GH #196 / VI-136).
+      # Exports ci_run_id to GITHUB_OUTPUT so D10 (#203) reuses the same green CI run without a second runs query.
+      - name: Full CI green for this commit (infra/aws/ci/check_deploy_ci.py)
+        id: ci_gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 infra/aws/ci/check_deploy_ci.py
       # Node 24 stays unconditional: needed by offline artifact verification and Steps 11b/11c/12 smokes (D10-6).
       - uses: actions/setup-node@v7
         with: {node-version: '24', package-manager-cache: false}
-      # GH #203 (D10): find the newest green main CI run for this exact commit that still holds an unexpired
-      # lambda-packages artifact (or accept an upstream CI_RUN_ID once GH #196 lands). Falls back cleanly if absent.
+      # GH #203 (D10): verify the green CI run from ci_gate still holds an unexpired lambda-packages artifact
+      # (explicit --method GET so -F per_page=100 is sent as a query parameter, never POST). Falls back cleanly if absent.
       - name: Resolve CI lambda-packages run
         id: ci_packages
         if: inputs.components != 'worker' && inputs.components != 'alerts'
         env:
           GH_TOKEN: ${{ github.token }}
-          CI_RUN_ID: ''
+          CI_RUN_ID: ${{ steps.ci_gate.outputs.ci_run_id }}
         run: |
           python3 - <<'PY'
           import json, os, subprocess, sys
@@ -76,7 +84,8 @@ jobs:
           def has_artifact(run_id):
               try:
                   res = subprocess.run(
-                      ["gh", "api", f"repos/{repo}/actions/runs/{run_id}/artifacts", "-F", "per_page=100"],
+                      ["gh", "api", "--method", "GET", "--paginate", "--slurp",
+                       f"repos/{repo}/actions/runs/{run_id}/artifacts", "-F", "per_page=100"],
                       capture_output=True, text=True, timeout=30,
                   )
               except (OSError, subprocess.SubprocessError):
@@ -84,10 +93,13 @@ jobs:
               if res.returncode != 0:
                   return False
               try:
-                  artifacts = json.loads(res.stdout).get("artifacts") or []
+                  pages = json.loads(res.stdout)
               except ValueError:
                   return False
-              return any(a.get("name") == "lambda-packages" and not a.get("expired") for a in artifacts)
+              if not isinstance(pages, list):
+                  return False
+              artifacts = [a for page in pages if isinstance(page, dict) for a in (page.get("artifacts") or [])]
+              return any(isinstance(a, dict) and a.get("name") == "lambda-packages" and not a.get("expired") for a in artifacts)
 
           if explicit:
               if explicit.isdigit() and has_artifact(explicit):
