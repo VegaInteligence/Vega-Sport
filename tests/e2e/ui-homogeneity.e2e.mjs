@@ -24,6 +24,8 @@
 //               0 `main select`, >= 2 `.select-pill` triggers in advanced (Minutes minimum + Distribution Tri),
 //               choosing a SelectPill option updates trigger text, and >= 1 visible `main input[type="search"]`
 //               on compare passing the borderless 999 px pill / transparent input invariant.
+//  P2 (390 px)  Player advanced view: 0 px page-level sideways scroll on each sub-view
+//               (Synthèse du rôle, Télémétrie, Distribution complète).
 //  X1           Zero uncaught page errors.
 //
 //   node tests/e2e/ui-homogeneity.e2e.mjs <base url> <evidence dir>
@@ -540,6 +542,46 @@ try {
           cmpControls.selects.length === 0 &&
           cmpVisibleSearches >= 1 &&
           cmpControls.badSearches.length === 0,
+      );
+    });
+    await context.close();
+  }
+
+  // ---------- P2 (Phone 390 player advanced view: 0 px sideways scroll on every sub-view) ----------
+  {
+    const { context, page } = await makeContext({ width: 390, height: 844 });
+    await run("P2", async () => {
+      const playerId = "p_1aV8Nj";
+      await page.goto(`${base}/joueurs?id=${playerId}&playerView=advanced`, { waitUntil: "load", timeout: 120000 });
+      const advSection = page.locator('main section[aria-label="Statistiques avancées"]').first();
+      await advSection.waitFor({ state: "visible", timeout: 45000 });
+      await page.waitForFunction(() => {
+        const sec = document.querySelector('main section[aria-label="Statistiques avancées"]');
+        if (!sec) return false;
+        const text = sec.textContent || "";
+        return !/en cours de chargement/i.test(text);
+      }, { timeout: 45000 }).catch(() => {});
+      await page.waitForTimeout(400);
+
+      const subBtns = advSection.locator(".segmented-control button").filter({ hasText: /Synthèse|Télémétrie|Distribution/i });
+      const count = await subBtns.count();
+      const subViews = [];
+      for (let i = 0; i < count; i++) {
+        const btn = subBtns.nth(i);
+        const label = (await btn.innerText()).trim();
+        await btn.click();
+        await page.waitForTimeout(300);
+        const overflowX = await page.evaluate(
+          () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        );
+        subViews.push({ label, overflowX });
+      }
+      await page.screenshot({ path: join(out, "p2-player-advanced-390.png") });
+      check(
+        "P2",
+        "390 px player advanced view: >= 3 sub-views with 0 px page-level sideways scroll on each",
+        { count, subViews },
+        count >= 3 && subViews.every((v) => v.overflowX <= 0),
       );
     });
     await context.close();
