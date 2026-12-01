@@ -686,9 +686,7 @@ export function FootballProvider({ children, loadData = true, initialState }) {
     };
   }, [manifest.value, chosen, dataFocus, filters, selectedMatch, initial]);
   const unavailablePerformance = () =>
-    new Error(
-      "Les performances de cette compétition ne sont pas disponibles pour cette saison.",
-    );
+    new Error(translateActive("errors.perfCompUnavailable"));
   const compactPerformanceAvailable = supportsCompactRead(
       manifest.value,
       "performance",
@@ -1080,7 +1078,7 @@ export function FootballProvider({ children, loadData = true, initialState }) {
         ? list.filter((x) => x !== id)
         : list.length < 3
           ? [...list, id]
-          : (setNotice("La comparaison est limitée à3 performances."), list),
+          : (setNotice(translateActive("errors.compareMax3")), list),
     );
   }
   async function exportRows(mode = "total", selectedRows) {
@@ -1260,7 +1258,7 @@ export function FootballProvider({ children, loadData = true, initialState }) {
                   {children}
                 </>
               ) : (
-                <Skeleton label="Chargement de la saison…" />
+                <Skeleton label={translateActive("ui.loadingSeason")} />
               )
             }
           </AsyncState>

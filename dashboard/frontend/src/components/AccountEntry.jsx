@@ -10,10 +10,10 @@ import { LogIn, LogOut, Settings2, UserRound } from "lucide-react";
 import { useAccount } from "../hooks/useAccount.js";
 import { refreshSession, signOut } from "../services/account-state.js";
 import { ACCOUNT_PATH, signInHref } from "../services/account-links.js";
-import { planLabel } from "../services/account-messages.js";
 import { accountInitial } from "../services/account-summary.js";
 import { applyTheme, readTheme } from "../services/local-preferences.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizePlanLabel } from "../i18n/domain.js";
 
 /** The menu of the signed-in entry. Same rules as the header's menus (SiteNavigation.jsx): hover opens it for a
  *  mouse, a click or a tap toggles it, Escape and a click elsewhere close it. Keyboard focus opens it too, so Tab
@@ -123,7 +123,7 @@ function AccountMenu({ account, here }) {
         <div className="account-menu" id={id}>
           <p className="account-menu-who">
             <span className="account-menu-address">{account.user.email}</span>
-            <span className="account-menu-plan">{planLabel(account.level)}</span>
+            <span className="account-menu-plan">{localizePlanLabel(account.level, t)}</span>
           </p>
           <nav className="account-menu-links" aria-label={t("account.myAccount")}>
             <Link href={ACCOUNT_PATH} onClick={go("")}>
@@ -137,13 +137,13 @@ function AccountMenu({ account, here }) {
           </nav>
           {unsaved ? (
             <div className="account-menu-unsaved" role="alert">
-              <p>Vos derniers changements n’ont pas pu être enregistrés sur le compte.</p>
+              <p>{t("account.unsavedWarning")}</p>
               <span className="account-actions">
                 <button className="account-link" type="button" onClick={() => setUnsaved(false)}>
-                  Annuler
+                  {t("account.cancel")}
                 </button>
                 <button className="account-link account-link-strong" type="button" onClick={() => out(true)} disabled={leaving}>
-                  Se déconnecter quand même
+                  {t("account.signOutAnyway")}
                 </button>
               </span>
             </div>

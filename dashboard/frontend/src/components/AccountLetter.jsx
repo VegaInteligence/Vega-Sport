@@ -6,7 +6,7 @@ import Link from "next/link";
 import { Media } from "./UI.jsx";
 import LanguagePicker from "./LanguagePicker.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
-import { moreLabel } from "../services/account-page.js";
+import { pluralKey } from "../i18n/engine.js";
 import {
   CompetitionsChoice,
   CountryChoice,
@@ -59,9 +59,18 @@ export default function AccountLetter({ page }) {
 
       <section id="favoris" className="lettre-section" aria-labelledby="lettre-favoris">
         <h2 id="lettre-favoris">{t("account.favourites")}</h2>
-        {groups.map((group) => (
+        {groups.map((group) => {
+          const groupTitle =
+            group.kind === "clubs"
+              ? t("nav.clubs")
+              : group.kind === "players"
+                ? t("nav.players")
+                : group.kind === "nations"
+                  ? t("nav.nations")
+                  : group.label;
+          return (
           <div className="lettre-group" key={group.kind}>
-            <h3>{group.label}</h3>
+            <h3>{groupTitle}</h3>
             <ul className="account-favourites lettre-names">
               {group.entries.map((entry) => (
                 <Favourite key={`${entry.kind}:${entry.id}`} entry={entry} href={f.href(PAGES[entry.kind], { id: entry.id })} />
@@ -69,11 +78,12 @@ export default function AccountLetter({ page }) {
             </ul>
             {group.more > 0 && (
               <button className="account-link lettre-more" type="button" onClick={() => page.showAll(group.kind)}>
-                {moreLabel(group.more)}
+                {t(pluralKey("account.showMore", group.more), { count: group.more })}
               </button>
             )}
           </div>
-        ))}
+          );
+        })}
         {empty && (
           <p className="lettre-empty">
             {t("account.noFavourites")}{" "}

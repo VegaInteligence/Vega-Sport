@@ -6,6 +6,7 @@ import { createPortal } from "react-dom";
 import { useResearch } from "../hooks/ResearchContext.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { SCOUT_METRICS, SCOUTING_VERSION } from "../services/scouting.js";
+import { explain } from "../services/glossary.js";
 import {
   comparisonKey,
   playerSelection,
@@ -14,7 +15,8 @@ import { number } from "../services/format.js";
 import { Empty, Media, Modal } from "./UI.jsx";
 import Icon from "./Icon.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
-import { localizeMetricLabel } from "../i18n/domain.js";
+import { localizeMetricDescription, localizeMetricLabel } from "../i18n/domain.js";
+import { useGlossary } from "../i18n/glossary-client.js";
 
 /**
  * True once the visitor has saved at least one record of this kind. A
@@ -152,11 +154,13 @@ export function ResearchTabs({
 }
 
 export function MetricInfo({ metric, observed, total }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const glossary = useGlossary(lang);
   const [open, setOpen] = useState(false);
   const definition = SCOUT_METRICS[metric];
   if (!definition) return null;
   const label = localizeMetricLabel(metric, t, definition.label);
+  const description = localizeMetricDescription(metric, definition, t, glossary, lang, explain);
   return (
     <>
       <button
@@ -169,7 +173,7 @@ export function MetricInfo({ metric, observed, total }) {
       </button>
       {open && (
         <Modal title={label} onClose={() => setOpen(false)}>
-          <p>{definition.description}</p>
+          {description && <p>{description}</p>}
           <dl className="research-definition">
             <div>
               <dt>{t("research.calculation")}</dt>
@@ -481,6 +485,11 @@ export function ResearchLists({ kind = "players" }) {
           ? "/nations/"
           : "/matchs/";
   const mediaKind = kind === "players" ? "player" : "club";
+  const displayListName = (list) =>
+    list.id === "main" && list.name === "Ma sélection"
+      ? t("research.defaultList")
+      : list.name;
+  const activeListName = displayListName(r.currentList);
   return (
     <section className="favorites-section" aria-label={t("research.favorites")}>
       <div className="favorites-bar">
@@ -505,7 +514,7 @@ export function ResearchLists({ kind = "players" }) {
                   }))
                 }
               >
-                <span>{list.name}</span>
+                <span>{displayListName(list)}</span>
                 <span className="favorites-list-count">{number(count)}</span>
               </button>
             );
@@ -591,9 +600,9 @@ export function ResearchLists({ kind = "players" }) {
           </button>
         )}
       </div>
-      <article className="favorites-card" aria-label={r.currentList.name}>
+      <article className="favorites-card" aria-label={activeListName}>
         <div className="favorites-card-head">
-          <span className="favorites-kicker">{r.currentList.name}</span>
+          <span className="favorites-kicker">{activeListName}</span>
         </div>
         {entries.length ? (
           <ol className="favorites-rows">

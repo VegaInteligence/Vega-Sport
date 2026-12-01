@@ -10,12 +10,12 @@ import { useResource } from "../services/resources.js";
 import {
   reportImageUrl,
   reportSlug,
-  reportThread,
   REPORT_TITLES,
 } from "../services/reports.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { formatOrdinal } from "../i18n/engine.js";
 import { localizeMetricLabel, localizePositionBucket } from "../i18n/domain.js";
+import { localizeReportSlideTitle, localizeReportThread } from "../i18n/details-client.js";
 
 /** The report of a player, a club or a match (/rapport/?id=…): six images for a thread on X,
  * and the technical version, every figure in full, to print. */
@@ -101,9 +101,9 @@ export default function ReportPage() {
 }
 
 function Thread({ report, season, lang }) {
-  const { t } = useI18n();
+  const { t, td, locale } = useI18n();
   const [copied, setCopied] = useState(false);
-  const text = reportThread(report);
+  const text = localizeReportThread(report, td, lang, locale);
   const urls = [1, 2, 3, 4, 5, 6].map((n) => {
     const base = reportImageUrl(report.id, n, season);
     return lang && lang !== "fr" ? `${base}&lang=${encodeURIComponent(lang)}` : base;
@@ -137,17 +137,19 @@ function Thread({ report, season, lang }) {
         </div>
       </Card>
       <div className="report-images">
-        {urls.map((url, i) => (
+        {urls.map((url, i) => {
+          const slideTitle = localizeReportSlideTitle(report.kind, i, td, REPORT_TITLES[report.kind][i]);
+          return (
           <figure key={url} className="report-image">
             <img
               src={url}
-              alt={t("report.imageAlt", { title: REPORT_TITLES[report.kind][i], index: i + 1 })}
+              alt={t("report.imageAlt", { title: slideTitle, index: i + 1 })}
               loading={i < 2 ? "eager" : "lazy"}
               width={1080}
               height={1350}
             />
             <figcaption>
-              <span>{`${i + 1}. ${REPORT_TITLES[report.kind][i]}`}</span>
+              <span>{`${i + 1}. ${slideTitle}`}</span>
               <a
                 className="inline-link"
                 href={url}
@@ -157,7 +159,8 @@ function Thread({ report, season, lang }) {
               </a>
             </figcaption>
           </figure>
-        ))}
+          );
+        })}
       </div>
     </>
   );
@@ -245,7 +248,7 @@ function PlayerTechnical({ r }) {
             [tr("ranking.club"), p.team ? `${p.team.name} (${p.team.league || ""})` : "—"],
             [tr("home.colPosition"), p.position ? localizePositionBucket(p.position, tr) : "—"],
             [tr("report.age"), p.age == null ? "—" : tr("report.ageYears", { age: p.age, birthDate: p.birthDate })],
-            [tr("report.height"), p.heightCm ? `${p.heightCm} cm` : "—"],
+            [tr("report.height"), p.heightCm ? `${p.heightCm} ${lang === "ru" ? "см" : "cm"}` : "—"],
             [tr("report.strongFoot"), footLabel],
             [tr("report.contract"), p.contractUntil || "—"],
             [

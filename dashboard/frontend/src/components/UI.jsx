@@ -6,6 +6,7 @@ import { useResolvedMedia } from "./MediaContext.jsx";
 import mediaStyles from "./Media.module.css";
 import React, { useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeServiceError } from "../i18n/domain.js";
 import { GRADE_HIGH } from "../services/grades.js";
 import {
   number,
@@ -288,7 +289,7 @@ export function AsyncState({ resource, children, loading }) {
     <div data-page-loading="">{loading || <Skeleton />}</div>
   ) : resource.error ? (
     <div role="alert" className="notice notice-warning">
-      {resource.error}{" "}
+      {localizeServiceError(resource.error, t)}{" "}
       <button className="button button-secondary" onClick={resource.retry}>
         {t("errors.retry")}
       </button>

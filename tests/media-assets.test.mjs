@@ -7,7 +7,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { createPublicApiTransport } from "../dashboard/frontend/src/services/public-api-fetch.js";
 import { apiUrl } from "../dashboard/frontend/src/data-url.js";
-import { defaultI18nStub } from "./support/render-component.mjs";
+import { defaultI18nStub, resolveI18nStub } from "./support/render-component.mjs";
 import * as i18nEngine from "../dashboard/frontend/src/i18n/engine.js";
 
 const turn = () => new Promise((resolve) => setImmediate(resolve));
@@ -141,8 +141,10 @@ async function imageComponent(
     filename,
   })(
     (name) => {
-      if (!(name in stubs)) throw new Error("Unexpected import " + name);
-      return stubs[name];
+      if (name in stubs) return stubs[name];
+      const i18n = resolveI18nStub(name);
+      if (i18n) return i18n;
+      throw new Error("Unexpected import " + name);
     },
     mod,
     mod.exports,

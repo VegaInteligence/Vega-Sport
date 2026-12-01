@@ -254,7 +254,7 @@ export function PlayerDialog() {
               <span className="pc-fixture-role">
                 {role}
                 {isNumber(row.minutes) && (
-                  <b>{formatLocalizedNumber(row.minutes, 0, locale)} min</b>
+                  <b>{formatLocalizedNumber(row.minutes, 0, locale)} {lang === "ru" ? "мин" : "min"}</b>
                 )}
               </span>
             </div>

@@ -19,11 +19,11 @@ import { useMatchGrades } from "../services/match-grades.js";
 import {
   LINEUPS_WATCH, lineupSides, lineupView, lineupsWatched, playerRows, probableImages, probableView, probableWanted,
 } from "../services/match-tabs.js";
-import { absenceDate } from "../services/team-absences.js";
 import { number } from "../services/format.js";
 import { GRADE_HIGH } from "../services/grades.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { pluralKey } from "../i18n/engine.js";
+import { formatShortIsoDate } from "../i18n/details-client.js";
 import s from "./MatchTabs.module.css";
 import o from "./MatchPlayerOpen.module.css";
 
@@ -41,11 +41,10 @@ const STATE_KEYS = {
   forecast: "match.lineupForecast",
   probable: "match.lineupProbable",
 };
-const shortDay = (iso) => absenceDate(iso, iso);
 function BasisLine({ basis }) {
-  const { td } = useI18n();
+  const { td, locale } = useI18n();
   if (!basis?.lineups) return null;
-  const span = basis.from && basis.to ? ` · ${shortDay(basis.from)} – ${shortDay(basis.to)}` : "";
+  const span = basis.from && basis.to ? ` · ${formatShortIsoDate(basis.from, locale)} – ${formatShortIsoDate(basis.to, locale)}` : "";
   return (
     <p className={s.bubbleNote}>
       {td("match.probableBasis", { count: basis.lineups, span })}
@@ -148,9 +147,9 @@ function ProbableLine({ p, basis }) {
 }
 
 function PlayerLine({ p, row }) {
-  const { t, td } = useI18n();
+  const { t, td, lang } = useI18n();
   const facts = [
-    p.minutes != null && `${number(p.minutes)} min`,
+    p.minutes != null && `${number(p.minutes)} ${lang === "ru" ? "мин" : "min"}`,
     p.goals.length && `${t(pluralKey("common.goal", p.goals.length), { count: p.goals.length })} (${p.goals.map((m) => `${m}′`).join(", ")})`,
     row?.assists > 0 && t(pluralKey("common.assistShort", row.assists), { count: row.assists }),
     row?.xg != null && `${number(row.xg, 2)} xG`,

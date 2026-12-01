@@ -5,7 +5,8 @@
 import React from "react";
 import { BRAND_IVORY, WORDMARK } from "../brand-mark.js";
 import { mediaInitials } from "../services/format.js";
-import { cardCopy, cardDate, cardFormat, cardNumber } from "../i18n/cards-server.js";
+import { cardCopy, cardDate, cardFormat, cardNumber, cardPosition } from "../i18n/cards-server.js";
+import { localizeCountry } from "../i18n/countries.js";
 
 export const WIDTH = 1200;
 export const HEIGHT = 630;
@@ -195,7 +196,7 @@ export function ogCard(kind, entityReady, images = {}, lang = "fr") {
   const num = (value, digits = 0) => cardNumber(value, digits, lang);
 
   if (kind === "player") {
-    const sub = [seo.position, seo.club, seo.league].filter(Boolean).join(" · ") || copy.playerFallback;
+    const sub = [cardPosition(seo.position, lang), seo.club, seo.league].filter(Boolean).join(" · ") || copy.playerFallback;
     const gradeSub =
       seo.powerScore != null && seo.powerRank != null
         ? cardFormat(copy.scoreIndex, { score: num(seo.powerScore, 0), rank: seo.powerRank })
@@ -244,7 +245,7 @@ export function ogCard(kind, entityReady, images = {}, lang = "fr") {
   }
 
   if (kind === "club") {
-    const sub = [seo.league, seo.country].filter(Boolean).join(" · ") || copy.clubFallback;
+    const sub = [seo.league, seo.country ? localizeCountry(seo.country, lang) : null].filter(Boolean).join(" · ") || copy.clubFallback;
     const record =
       seo.played != null ? `${seo.wins ?? 0}-${seo.draws ?? 0}-${seo.losses ?? 0}` : "—";
     return (

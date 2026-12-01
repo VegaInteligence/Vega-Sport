@@ -17,6 +17,7 @@ import {
   RESEARCH_KEY,
 } from "../services/research-storage.js";
 import { createBrowserStateStore, useBrowserState } from "../services/browser-state.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 const ComparisonDialog = lazy(
   () => import("../components/PlayerComparison.jsx"),
 );
@@ -29,6 +30,7 @@ const researchStore = createBrowserStateStore({
 });
 export const useResearch = () => useContext(Context);
 export function ResearchProvider({ children, initialState }) {
+  const { t } = useI18n();
   const serverData = useMemo(() => initialState ? {
     ...EMPTY_RESEARCH,
     lists: [{ id: "main", name: "Ma sélection", entries: [
@@ -42,9 +44,7 @@ export function ResearchProvider({ children, initialState }) {
   const [comparisonKind, setComparisonKind] = useState("players");
   const update = (action) => {
     if (!setData(action))
-      setMessage(
-        "La sauvegarde locale est indisponible. Vos recherches restent utilisables dans cet onglet.",
-      );
+      setMessage(t("research.storageUnavailable"));
   };
   const currentList =
     data.lists.find((list) => list.id === data.activeList) || data.lists[0];
@@ -76,7 +76,7 @@ export function ResearchProvider({ children, initialState }) {
     const key = comparisonKey(entry);
     const exists = data.comparison.some((item) => comparisonKey(item) === key);
     if (!exists && data.comparison.length >= 4) {
-      setMessage("La comparaison contient déjà quatre joueurs ou saisons.");
+      setMessage(t("research.compareMax4"));
       return;
     }
     setComparisonKind("players");
@@ -123,7 +123,7 @@ export function ResearchProvider({ children, initialState }) {
           {message}
           <button
             className="button button-ghost"
-            aria-label="Fermer l’alerte"
+            aria-label={t("research.closeAlert")}
             onClick={() => setMessage("")}
           >
             ×
@@ -133,7 +133,7 @@ export function ResearchProvider({ children, initialState }) {
       {comparing && (
         <Suspense
           fallback={
-            <Skeleton label="Chargement de la comparaison…" />
+            <Skeleton label={t("research.loadingComparison")} />
           }
         >
           <ComparisonDialog onClose={() => setComparing(false)} />
