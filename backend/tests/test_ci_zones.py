@@ -370,11 +370,11 @@ class WorkflowTest(unittest.TestCase):
         for flag in (
             "-c shared_preload_libraries=pg_stat_statements",
             "-c fsync=off",
-            "-c synchronous_commit=off",
             "-c full_page_writes=off",
             "-c checkpoint_timeout=1h",
         ):
             self.assertIn(flag, CI)
+        self.assertNotIn("synchronous_commit=off", CI, "synchronous_commit=off defers WAL flush and blocks immediate VACUUM visibility-map marking")
         self.assertNotIn("docker restart", CI, "docker restart wipes --tmpfs and erases postgresql.auto.conf")
         # Pip & npm caching + conditional pyarrow install + per-part DB creation.
         self.assertIn("cache: 'pip'", CI)

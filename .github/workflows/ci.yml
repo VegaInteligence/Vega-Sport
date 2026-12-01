@@ -82,8 +82,9 @@ jobs:
       postgres:
         # The base's engine (database.yaml: PostgreSQL 18), with pgvector for the optional migration.
         # PGDATA inside pgvector/pgvector:pg18 is /var/lib/postgresql/18/docker (under /var/lib/postgresql).
-        # Startup initdb flags preload pg_stat_statements without restarting the tmpfs container
-        # and tune ephemeral durability off (backend/panna/db.py sets synchronous_commit=on per session).
+        # Startup initdb flags preload pg_stat_statements without restarting the tmpfs container.
+        # Keep synchronous_commit=on (zero-fsync RAM write on tmpfs+fsync=off) so immediate VACUUM ANALYZE
+        # deterministically marks heap pages all-visible in the visibility map.
         image: pgvector/pgvector:pg18
         env:
           POSTGRES_USER: postgres
@@ -92,7 +93,6 @@ jobs:
           POSTGRES_INITDB_ARGS: >-
             -c shared_preload_libraries=pg_stat_statements
             -c fsync=off
-            -c synchronous_commit=off
             -c full_page_writes=off
             -c checkpoint_timeout=1h
         ports: ['5432:5432']
