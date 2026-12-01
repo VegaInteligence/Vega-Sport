@@ -100,7 +100,10 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # GH #309 (PN-37/PN-40): core.players.merged_into pointer (mirroring 094/096 for core.teams) and player views.
          "193_player_merges.sql",
          # §89: the forecasts kept once published (agg.match_forecast_log and its read; no other table changes).
-         "194_match_forecast_log.sql"]
+         "194_match_forecast_log.sql",
+         # GH #330 / VI-185 (PN-47/PN-48): core.match_redirects, historical PitchAPI match keys in api.internal_id,
+         # and merged_into filtering on api.search's core.entity_names branch.
+         "195_zero_duplicate_redirects.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603

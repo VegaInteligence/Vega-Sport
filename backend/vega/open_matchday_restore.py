@@ -47,7 +47,7 @@ ADDED_DEPENDENCIES = {"core.archive_match_attestations", "ops.archive_removals",
                       "core.opta_player_match_extra", "core.opta_player_xmetrics", "core.opta_shot_aggregates",
                       "core.opta_lineup_details", "core.fbref_player_match_stats", "core.fbref_shots",
                       "core.understat_match_stats", "core.understat_player_match_stats", "core.understat_shots",
-                      "agg.match_forecast_log"}
+                      "agg.match_forecast_log", "core.match_redirects"}
 # The Fjelstul World Cup Database's own match keys (137_worldcup_database.sql): text keys of core.worldcup_matches, never
 # an id of core.matches.
 FJELSTUL_MATCH_KEYS = frozenset({"core.worldcup_matches", "core.worldcup_appearances", "core.worldcup_goals",
@@ -143,6 +143,9 @@ REFS = {
 # others; a row is written only for a match still to play within 14 days, from the day 194 is applied, so none of the
 # restored Open Matchday matches has one), and the view api.match_forecast_log; no column of core.matches or
 # agg.power_runs.
+# 195 (GH #330 / VI-185) adds core.match_redirects (old_match_id, match_id REFERENCES core.matches ON DELETE CASCADE,
+# both checked for occupancy in ADDED_DEPENDENCIES), updates api.internal_id('match', ...) for historical keys and
+# retired m_v* redirects, and filters merged entities on api.search; no column of core.matches or agg.power_runs.
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
@@ -156,7 +159,7 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "187_core_providers_fbref_understat.sql", "188_pannadata_native_tables.sql",
                     "189_bdd_optimisations.sql", "190_player_replacement_performance.sql",
                     "191_site_speed_optimisations.sql", "192_worker_optimisations.sql",
-                    "193_player_merges.sql", "194_match_forecast_log.sql")
+                    "193_player_merges.sql", "194_match_forecast_log.sql", "195_zero_duplicate_redirects.sql")
 
 
 class Refusal(RuntimeError):

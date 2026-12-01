@@ -435,7 +435,7 @@ class Store:
                 and (as_ is None or em_as is None or as_ == em_as)
             )
 
-        unplayed = {"not_started", "postponed", "suspended"}
+        unplayed = {"not_started", "postponed"}
         tier1 = [
             mid for mid, em_day, em_hs, em_as, _em_st in candidates
             if abs((mday - em_day).days) <= 2 and _scores_compatible(em_hs, em_as)
@@ -460,6 +460,74 @@ class Store:
             and _scores_compatible(em_hs, em_as)
         ]
         return tier3[0] if len(tier3) == 1 else None
+
+    def _match_existing_pitchapi_match(self, competition_season_id, sid, row):
+        """Find an unambiguous existing PitchAPI match for the same fixture to prevent PitchAPI-vs-PitchAPI duplicates (PN-48)."""
+        htid = row.get("home_team_id")
+        atid = row.get("away_team_id")
+        mday = row.get("match_date")
+        if isinstance(mday, str):
+            try:
+                mday = date.fromisoformat(mday[:10])
+            except ValueError:
+                return None
+        if not htid or not atid or not isinstance(mday, date):
+            return None
+        status = row.get("status")
+        hs = row.get("home_score")
+        as_ = row.get("away_score")
+        has_team_merge = "merged_into" in self.columns.get("teams", ())
+        if has_team_merge:
+            candidates = self.conn.execute(
+                """SELECT m.id, m.match_date, m.home_score, m.away_score, m.status::text
+                   FROM core.matches m
+                   JOIN core.provider_ids pa
+                     ON pa.entity_type='match' AND pa.entity_id=m.id AND pa.provider='pitchapi' AND pa.is_current
+                   LEFT JOIN core.teams th ON th.id = m.home_team_id
+                   LEFT JOIN core.teams ta ON ta.id = m.away_team_id
+                   WHERE m.competition_season_id = %s AND m.season_id = %s
+                     AND coalesce(th.merged_into, m.home_team_id) = %s
+                     AND coalesce(ta.merged_into, m.away_team_id) = %s
+                     AND m.match_date IS NOT NULL""",
+                (competition_season_id, sid, htid, atid),
+            ).fetchall()
+        else:
+            candidates = self.conn.execute(
+                """SELECT m.id, m.match_date, m.home_score, m.away_score, m.status::text
+                   FROM core.matches m
+                   JOIN core.provider_ids pa
+                     ON pa.entity_type='match' AND pa.entity_id=m.id AND pa.provider='pitchapi' AND pa.is_current
+                   WHERE m.competition_season_id = %s AND m.season_id = %s
+                     AND m.home_team_id = %s AND m.away_team_id = %s
+                     AND m.match_date IS NOT NULL""",
+                (competition_season_id, sid, htid, atid),
+            ).fetchall()
+        if not candidates:
+            return None
+
+        def _scores_compatible(em_hs, em_as):
+            return (
+                (hs is None or em_hs is None or hs == em_hs)
+                and (as_ is None or em_as is None or as_ == em_as)
+            )
+
+        # Rule A: exact same day (unless both finished with conflicting scores)
+        same_day = [
+            (mid, em_st) for mid, em_day, em_hs, em_as, em_st in candidates
+            if mday == em_day and not (status == "finished" and em_st == "finished" and not _scores_compatible(em_hs, em_as))
+        ]
+        if len(same_day) == 1:
+            return same_day[0]
+        if len(same_day) > 1:
+            return None
+        # Rule B: ±2 days shift when scores are compatible and NOT both finished
+        close_2d = [
+            (mid, em_st) for mid, em_day, em_hs, em_as, em_st in candidates
+            if abs((mday - em_day).days) <= 2
+            and _scores_compatible(em_hs, em_as)
+            and not (status == "finished" and em_st == "finished")
+        ]
+        return close_2d[0] if len(close_2d) == 1 else None
 
     def _resolve_entry(self, kind, key):
         """Resolve a PitchAPI provider key (following merged_into on teams/players) and its Opta flag."""
@@ -923,6 +991,12 @@ class Store:
         with self.conn.transaction(), self._tx_cache():
             self._versions.clear()
             self._unknown(family, batch)
+            # PN-48: Acquire shared edition lock FIRST (BEFORE locking any core.matches row) to prevent
+            # AB/BA deadlocks against Opta reconcile_matches and repair_duplicate_entities!
+            self.conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                (f"fixture_ed:{competition_season_id}",),
+            )
             for source in sorted(
                 batch.rows.get("core.matches", []), key=lambda row: row["id"]
             ):
@@ -941,8 +1015,9 @@ class Store:
                 "SELECT cs.season_id,cs.competition_id,cs.native_label FROM core.competition_seasons cs WHERE cs.id=%s",
                 (competition_season_id,),
             ).fetchone()
-            ids = []
-            for source in batch.rows.get("core.matches", []):
+            raw_sources = list(batch.rows.get("core.matches", []))
+            prepared = []
+            for orig_idx, source in enumerate(raw_sources):
                 key = source["id"]
                 if (
                     source.get("provider_season") is not None
@@ -977,9 +1052,53 @@ class Store:
                     season_id=sid,
                     source="pitchapi",
                 )
-                try:
-                    mid = self.resolve("match", key)
-                except StoreError:
+                existing_key = self.conn.execute(
+                    "SELECT entity_id, is_current FROM core.provider_ids WHERE entity_type='match' AND provider='pitchapi' AND provider_key=%s",
+                    (key,),
+                ).fetchone()
+                prepared.append((orig_idx, key, row, source, existing_key))
+
+            # Deterministic same-batch ordering: existing current DB keys first, then smallest new key (order-independent!).
+            prepared.sort(key=lambda item: (0 if (item[4] and item[4][1]) else (1 if item[4] else 2), item[1], item[0]))
+            ids_out = [None] * len(raw_sources)
+            for orig_idx, key, row, source, _pre_existing in prepared:
+                key_row = self.conn.execute(
+                    "SELECT entity_id, is_current FROM core.provider_ids WHERE entity_type='match' AND provider='pitchapi' AND provider_key=%s",
+                    (key,),
+                ).fetchone()
+                if key_row is not None:
+                    mid = key_row[0]
+                    is_current_key = bool(key_row[1])
+                    if not is_current_key:
+                        # PN-48: Historical alias keys resolve cleanly without overwriting canonical match — EXCEPT
+                        # when the canonical match is stuck on postponed/not_started and this alias carries an
+                        # authoritative status progression (postponed -> active, or not_started -> in_play/finished)!
+                        incoming_status = row.get("status")
+                        promoted_alias = False
+                        if incoming_status in ("not_started", "in_play", "finished"):
+                            locked = self.conn.execute(
+                                "SELECT id, status::text FROM core.matches WHERE id=%s FOR UPDATE",
+                                (mid,),
+                            ).fetchone()
+                            if locked and (
+                                (locked[1] == "postponed" and incoming_status in ("not_started", "in_play", "finished"))
+                                or (locked[1] == "not_started" and incoming_status in ("in_play", "finished"))
+                                or (locked[1] == "in_play" and incoming_status == "finished")
+                            ):
+                                self.conn.execute(
+                                    "UPDATE core.provider_ids SET is_current=false, updated_at=now() WHERE entity_type='match' AND provider='pitchapi' AND entity_id=%s AND is_current",
+                                    (mid,),
+                                )
+                                self.conn.execute(
+                                    "UPDATE core.provider_ids SET is_current=true, updated_at=now() WHERE entity_type='match' AND provider='pitchapi' AND provider_key=%s AND entity_id=%s",
+                                    (key, mid),
+                                )
+                                promoted_alias = True
+                        if not promoted_alias:
+                            ids_out[orig_idx] = mid
+                            continue
+                    self._cache_set("resolve", ("match", key), mid)
+                else:
                     mid = None
                 linked_opta_match = False
                 if mid is None:
@@ -1003,6 +1122,45 @@ class Store:
                                 linked_opta_match = True
                                 self._cache_set("resolve", ("match", key), mid)
                                 self._cache_set("opta", ("match", mid), True)
+                if mid is None:
+                    pa_match = self._match_existing_pitchapi_match(competition_season_id, sid, row)
+                    if pa_match is not None:
+                        matched_mid, existing_status = pa_match
+                        # Lock parent match row first (honoring 151_snapshot_match_ownership.sql).
+                        locked = self.conn.execute(
+                            "SELECT id, status::text FROM core.matches WHERE id=%s FOR UPDATE",
+                            (matched_mid,),
+                        ).fetchone()
+                        if locked:
+                            cur_status = locked[1]
+                            incoming_status = row.get("status")
+                            should_promote = (
+                                (cur_status == "postponed" and incoming_status in ("not_started", "in_play", "finished"))
+                                or (cur_status == "not_started" and incoming_status in ("in_play", "finished"))
+                                or (cur_status == "in_play" and incoming_status == "finished")
+                            )
+                            if should_promote:
+                                # Separate statements honor partial unique index provider_ids_current (008).
+                                self.conn.execute(
+                                    "UPDATE core.provider_ids SET is_current=false, updated_at=now() WHERE entity_type='match' AND provider='pitchapi' AND entity_id=%s AND is_current",
+                                    (matched_mid,),
+                                )
+                                claimed = self.conn.execute(
+                                    "INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES('match','pitchapi',%s,%s,true) ON CONFLICT DO NOTHING RETURNING entity_id",
+                                    (key, matched_mid),
+                                ).fetchone()
+                                if not claimed:
+                                    raise StoreError("MATCH_KEY_CONFLICT")
+                                mid = matched_mid
+                                self._cache_set("resolve", ("match", key), mid)
+                            else:
+                                # Keep existing current key sticky; attach duplicate key as non-current alias (resolves, never overwrites).
+                                self.conn.execute(
+                                    "INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES('match','pitchapi',%s,%s,false) ON CONFLICT DO NOTHING",
+                                    (key, matched_mid),
+                                )
+                                ids_out[orig_idx] = matched_mid
+                                continue
                 changed = True
                 old_scopes = set()
                 if mid:
@@ -1112,9 +1270,9 @@ class Store:
                         "INSERT INTO ops.family_state(match_id,family,fingerprint,status,last_success_at,last_attempt_at) VALUES(%s,'summary',%s,'ok',now(),now()) ON CONFLICT(match_id,family) DO UPDATE SET fingerprint=EXCLUDED.fingerprint,status='ok',last_success_at=now(),last_attempt_at=now(),updated_at=now()",
                         (mid, fingerprint),
                     )
-                ids.append(mid)
+                ids_out[orig_idx] = mid
             self._flush_versions()
-            return ids
+            return ids_out
 
     PRE_MATCH_FAMILIES = ("lineups", "h2h")
 
@@ -1151,7 +1309,7 @@ class Store:
             (season, mid),
         )
 
-    def save_family(self, mid, family, batch, *, lease=None):
+    def save_family(self, mid, family, batch, *, lease=None, provider_key=None):
         if family not in FAMILY_TABLES or batch.coverage not in ("ok", "unavailable"):
             raise StoreError("INVALID_FAMILY")
         tables = FAMILY_TABLES[family]
@@ -1173,10 +1331,22 @@ class Store:
 
                     ack(self.conn, *lease)
                 return False
-            key = self.conn.execute(
-                "SELECT provider_key FROM core.provider_ids WHERE entity_type='match' AND provider='pitchapi' AND entity_id=%s",
+            key_row = self.conn.execute(
+                "SELECT provider_key FROM core.provider_ids WHERE entity_type='match' AND provider='pitchapi' AND entity_id=%s AND is_current",
                 (mid,),
-            ).fetchone()[0]
+            ).fetchone()
+            if key_row is None and provider_key is None:
+                key_row = self.conn.execute(
+                    "SELECT provider_key FROM core.provider_ids WHERE entity_type='match' AND provider='pitchapi' AND entity_id=%s ORDER BY is_current DESC, provider_key LIMIT 1",
+                    (mid,),
+                ).fetchone()
+            if key_row is None or (provider_key is not None and key_row[0] != provider_key):
+                if lease:
+                    from .jobs import ack
+
+                    ack(self.conn, *lease)
+                return False
+            key = key_row[0]
             self.conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
                 ("pitchapi:match:" + key,),
@@ -1185,6 +1355,18 @@ class Store:
                 "SELECT season_id,competition_season_id,home_team_id,away_team_id,status::text FROM core.matches WHERE id=%s FOR UPDATE",
                 (mid,),
             ).fetchone()
+            # Re-verify current PitchAPI key under parent match lock so a stale/demoted response never overwrites fresh details!
+            if provider_key is not None:
+                live_key = self.conn.execute(
+                    "SELECT provider_key FROM core.provider_ids WHERE entity_type='match' AND provider='pitchapi' AND entity_id=%s AND is_current",
+                    (mid,),
+                ).fetchone()
+                if live_key is None or live_key[0] != provider_key:
+                    if lease:
+                        from .jobs import ack
+
+                        ack(self.conn, *lease)
+                    return False
             if status == "finished" and not any(batch.rows.values()) and any(
                 self.conn.execute(
                     sql.SQL("SELECT EXISTS (SELECT 1 FROM core.{} WHERE season_id=%s AND match_id=%s)").format(sql.Identifier(table)),

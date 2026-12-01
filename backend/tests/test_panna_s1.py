@@ -635,7 +635,19 @@ class PannaS1Test(unittest.TestCase):
 
         self.store = Store(self.collect)
         mid, edition = self.pitch_parent()
-        twin, _ = self.pitch_parent(match="m_s1twin", events=False)
+        # Seed a legacy pre-existing twin row directly (Store.save_matches prevents PitchAPI twins under PN-48).
+        twin = self.x(
+            """INSERT INTO core.matches(competition_season_id, season_id, match_date, kickoff_at, status,
+                                        home_team_id, away_team_id, home_score, away_score, source)
+               SELECT competition_season_id, season_id, match_date, kickoff_at, status,
+                      home_team_id, away_team_id, home_score, away_score, source
+               FROM core.matches WHERE id = %s RETURNING id""",
+            (mid,),
+        ).fetchone()[0]
+        self.x(
+            "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('match', 'pitchapi', 'm_s1twin', %s, true)",
+            (twin,),
+        )
         rows = [opta_row()] + others(2)
         path, data = self.opta_file(rows)
         done = self.apply(self.scope(rows, data, mid, edition), self.frozen(path, data), expect=1)

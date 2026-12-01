@@ -117,32 +117,62 @@ def _copy_upsert(
     return len(rows)
 
 
+def _opta_match_map_with_status(conn) -> tuple[dict[str, tuple[int, int]], set[str]]:
+    out: dict[str, tuple[int, int]] = {}
+    retired: set[str] = set()
+    for pkey, mid, sid, is_cur in conn.execute(
+        """SELECT p.provider_key, m.id, m.season_id, p.is_current
+           FROM core.provider_ids p
+           JOIN core.matches m ON m.id = p.entity_id
+           WHERE p.entity_type='match' AND p.provider='opta'
+           ORDER BY p.is_current DESC, p.updated_at DESC"""
+    ):
+        if pkey not in out:
+            out[pkey] = (mid, sid)
+            if not is_cur:
+                retired.add(pkey)
+    return out, retired
+
+
 def _opta_match_map(conn) -> dict[str, tuple[int, int]]:
-    return {
-        pkey: (mid, sid)
-        for pkey, mid, sid in conn.execute(
-            """SELECT p.provider_key, m.id, m.season_id
-               FROM core.provider_ids p
-               JOIN core.matches m ON m.id = p.entity_id
-               WHERE p.entity_type='match' AND p.provider='opta' AND p.is_current"""
-        )
-    }
+    out, _retired = _opta_match_map_with_status(conn)
+    return out
 
 
 def _opta_team_map(conn) -> dict[str, int]:
-    return dict(
-        conn.execute(
-            "SELECT provider_key, entity_id FROM core.provider_ids WHERE entity_type='team' AND provider='opta' AND is_current"
-        ).fetchall()
-    )
+    merged = dict(conn.execute("SELECT id, merged_into FROM core.teams WHERE merged_into IS NOT NULL").fetchall())
+    out: dict[str, int] = {}
+    for pkey, tid in conn.execute(
+        """SELECT provider_key, entity_id
+           FROM core.provider_ids
+           WHERE entity_type='team' AND provider='opta'
+           ORDER BY is_current DESC, updated_at DESC"""
+    ):
+        if pkey not in out:
+            seen = set()
+            while tid in merged and tid not in seen:
+                seen.add(tid)
+                tid = merged[tid]
+            out[pkey] = tid
+    return out
 
 
 def _opta_player_map(conn) -> dict[str, int]:
-    return dict(
-        conn.execute(
-            "SELECT provider_key, entity_id FROM core.provider_ids WHERE entity_type='player' AND provider='opta' AND is_current"
-        ).fetchall()
-    )
+    merged = dict(conn.execute("SELECT id, merged_into FROM core.players WHERE merged_into IS NOT NULL").fetchall())
+    out: dict[str, int] = {}
+    for pkey, pid in conn.execute(
+        """SELECT provider_key, entity_id
+           FROM core.provider_ids
+           WHERE entity_type='player' AND provider='opta'
+           ORDER BY is_current DESC, updated_at DESC"""
+    ):
+        if pkey not in out:
+            seen = set()
+            while pid in merged and pid not in seen:
+                seen.add(pid)
+                pid = merged[pid]
+            out[pkey] = pid
+    return out
 
 
 def _mark_family_opta(conn, match_season_pairs: set[tuple[int, int]], families: tuple[str, ...]):
@@ -257,10 +287,28 @@ def load_fixtures(conn, path: Path, country_cache: set[str], season_cache: set[i
         _, team_stats = reconcile_teams(conn, eligible, country_cache, dry_run=True)
         return total_rows, 0, {"eligible_fixtures": len(eligible), "teams": team_stats}
 
+    # Commit competitions & teams first (no fixture locks held), then reconcile matches in bounded
+    # complete-edition chunks (<= 25 editions per transaction) so advisory locks stay tiny and Tier 5
+    # always sees complete editions without exhausting max_locks_per_transaction.
     with conn.transaction():
         comp_map = reconcile_competitions(conn, comp_codes, country_cache)
         team_map, team_stats = reconcile_teams(conn, eligible, country_cache, dry_run=False)
-        _, match_stats = reconcile_matches(conn, eligible, comp_map, team_map, season_cache)
+
+    by_edition: dict[tuple[str | None, int], list[dict]] = defaultdict(list)
+    for fx in eligible:
+        by_edition[(fx["competition"], fx["season_id"])].append(fx)
+    ed_keys = sorted(by_edition.keys(), key=lambda k: (k[0] or "", k[1]))
+
+    match_stats = {"matched_existing": 0, "created": 0, "skipped_quarantined_team": 0, "quarantined_match": 0, "updated": 0}
+    ed_chunk_size = 25
+    for start in range(0, len(ed_keys), ed_chunk_size):
+        chunk_fixtures: list[dict] = []
+        for ek in ed_keys[start : start + ed_chunk_size]:
+            chunk_fixtures.extend(by_edition[ek])
+        with conn.transaction():
+            _, chunk_stats = reconcile_matches(conn, chunk_fixtures, comp_map, team_map, season_cache)
+        for k in match_stats:
+            match_stats[k] += chunk_stats.get(k, 0)
 
     written = match_stats["created"] + match_stats["updated"] + match_stats["matched_existing"]
     return total_rows, written, {"eligible_fixtures": len(eligible), "teams": team_stats, "matches": match_stats}
@@ -548,12 +596,13 @@ def _map_event_type(raw: str | None) -> tuple[str | None, bool, bool]:
 
 
 def load_events(conn, path: Path) -> tuple[int, int]:
-    match_map = _opta_match_map(conn)
+    match_map, retired_match_keys = _opta_match_map_with_status(conn)
     team_map = _opta_team_map(conn)
     player_map = _opta_player_map(conn)
     pf = pq.ParquetFile(path)
     total_rows = 0
-    by_match: dict[tuple[int, int], list[tuple]] = defaultdict(list)
+    by_match_current: dict[tuple[int, int], list[tuple]] = defaultdict(list)
+    by_match_retired: dict[tuple[int, int], list[tuple]] = defaultdict(list)
 
     for batch in pf.iter_batches(batch_size=BATCH_SIZE):
         cols = batch.to_pydict()
@@ -577,32 +626,64 @@ def load_events(conn, path: Path) -> tuple[int, int]:
                 pid = player_map.get(safe_str(cols["player_id"][i]) or "")
                 rel = player_map.get(safe_str(cols["assist_player_id"][i]) or "") if "assist_player_id" in cols else None
             period = "first_half" if (minute or 0) <= 45 else "second_half"
-            by_match[(sid, vmid)].append((minute or 0, second, vtid, ev_type, minute, period, pid, rel, is_og, is_pen))
+            row_tup = (minute or 0, second, vtid, ev_type, minute, period, pid, rel, is_og, is_pen)
+            if omid not in retired_match_keys:
+                by_match_current[(sid, vmid)].append(row_tup)
+            else:
+                by_match_retired[(sid, vmid)].append(row_tup)
+
+    # Keep retired-key and current-key event streams strictly separated:
+    # if a match has current-key rows in this file, discard retired-key duplicates completely so goals are never double-counted.
+    current_key_matches = set(by_match_current.keys())
+    selected_by_match: dict[tuple[int, int], list[tuple]] = dict(by_match_current)
+    for k, evs in by_match_retired.items():
+        if k not in current_key_matches:
+            selected_by_match[k] = evs
 
     written = 0
-    items = list(by_match.items())
+    items = list(selected_by_match.items())
     for chunk_start in range(0, len(items), 1000):
         chunk = items[chunk_start:chunk_start + 1000]
         rows = []
         touched = set()
         with conn.transaction():
-            _bulk_delete_by_season_match(conn, "match_events", [k for k, _ in chunk])
+            # Retired (is_current=false) Opta keys MUST NOT erase existing current-key events on the canonical match!
+            to_replace = [k for k, _ in chunk if k in current_key_matches]
+            retired_only = [k for k, _ in chunk if k not in current_key_matches]
+            occupied_retired: set[tuple[int, int]] = set()
+            if retired_only:
+                occupied_retired = {
+                    (int(r[0]), int(r[1]))
+                    for r in conn.execute(
+                        """SELECT c.sid, c.mid
+                           FROM unnest(%s::smallint[], %s::integer[]) AS c(sid, mid)
+                           WHERE EXISTS (
+                             SELECT 1 FROM core.match_events e WHERE e.season_id = c.sid AND e.match_id = c.mid
+                           )""",
+                        ([k[0] for k in retired_only], [k[1] for k in retired_only]),
+                    ).fetchall()
+                }
+            if to_replace:
+                _bulk_delete_by_season_match(conn, "match_events", to_replace)
             for (sid, vmid), evs in chunk:
+                if (sid, vmid) in occupied_retired:
+                    continue
                 touched.add((vmid, sid))
                 evs.sort(key=lambda x: (x[0], x[1], x[3]))
                 for seq, (_, _, vtid, ev_type, minute, period, pid, rel, is_og, is_pen) in enumerate(evs, start=1):
                     if seq > 32767:
                         break
                     rows.append((sid, vmid, vtid, seq, ev_type, minute, period, pid, rel, is_og, is_pen))
-            _copy_upsert(
-                conn, "match_events",
-                ["season_id", "match_id", "team_id", "seq", "event_type", "minute", "period",
-                 "player_id", "related_player_id", "is_own_goal", "is_penalty"],
-                rows,
-                ["season_id", "match_id", "seq"],
-            )
-            _mark_family_opta(conn, touched, ("events",))
-            written += len(rows)
+            if rows:
+                _copy_upsert(
+                    conn, "match_events",
+                    ["season_id", "match_id", "team_id", "seq", "event_type", "minute", "period",
+                     "player_id", "related_player_id", "is_own_goal", "is_penalty"],
+                    rows,
+                    ["season_id", "match_id", "seq"],
+                )
+                _mark_family_opta(conn, touched, ("events",))
+                written += len(rows)
     return total_rows, written
 
 
@@ -649,12 +730,13 @@ def _map_situation(raw: str | None) -> str | None:
 
 
 def load_shot_events(conn, path: Path) -> tuple[int, int]:
-    match_map = _opta_match_map(conn)
+    match_map, retired_match_keys = _opta_match_map_with_status(conn)
     team_map = _opta_team_map(conn)
     player_map = _opta_player_map(conn)
     pf = pq.ParquetFile(path)
     total_rows = 0
-    by_match: dict[tuple[int, int], list[tuple]] = defaultdict(list)
+    by_match_current: dict[tuple[int, int], list[tuple]] = defaultdict(list)
+    by_match_retired: dict[tuple[int, int], list[tuple]] = defaultdict(list)
 
     for batch in pf.iter_batches(batch_size=BATCH_SIZE):
         cols = batch.to_pydict()
@@ -685,36 +767,66 @@ def load_shot_events(conn, path: Path) -> tuple[int, int]:
             is_og = bool(cols["is_own_goal"][i]) if "is_own_goal" in cols and cols["is_own_goal"][i] is not None else False
             is_blk = bool(cols["is_blocked"][i]) if "is_blocked" in cols and cols["is_blocked"][i] is not None else False
             period = "first_half" if (minute or 0) <= 45 else "second_half"
-            by_match[(sid, vmid)].append((
+            row_tup = (
                 minute or 0, second, ev_id, vtid, period, minute, vpid, x, y, xg, xgot,
                 is_on_target, gy, gz, outcome, situation, body_part, is_blk, is_og,
-            ))
+            )
+            if omid not in retired_match_keys:
+                by_match_current[(sid, vmid)].append(row_tup)
+            else:
+                by_match_retired[(sid, vmid)].append(row_tup)
+
+    # Keep retired-key and current-key shot streams strictly separated so shots/xG are never double-counted.
+    current_key_matches = set(by_match_current.keys())
+    selected_by_match: dict[tuple[int, int], list[tuple]] = dict(by_match_current)
+    for k, shots in by_match_retired.items():
+        if k not in current_key_matches:
+            selected_by_match[k] = shots
 
     written = 0
-    items = list(by_match.items())
+    items = list(selected_by_match.items())
     for chunk_start in range(0, len(items), 1000):
         chunk = items[chunk_start:chunk_start + 1000]
         rows = []
         touched = set()
         with conn.transaction():
-            _bulk_delete_by_season_match(conn, "shots", [k for k, _ in chunk])
+            to_replace = [k for k, _ in chunk if k in current_key_matches]
+            retired_only = [k for k, _ in chunk if k not in current_key_matches]
+            occupied_retired: set[tuple[int, int]] = set()
+            if retired_only:
+                occupied_retired = {
+                    (int(r[0]), int(r[1]))
+                    for r in conn.execute(
+                        """SELECT c.sid, c.mid
+                           FROM unnest(%s::smallint[], %s::integer[]) AS c(sid, mid)
+                           WHERE EXISTS (
+                             SELECT 1 FROM core.shots s WHERE s.season_id = c.sid AND s.match_id = c.mid
+                           )""",
+                        ([k[0] for k in retired_only], [k[1] for k in retired_only]),
+                    ).fetchall()
+                }
+            if to_replace:
+                _bulk_delete_by_season_match(conn, "shots", to_replace)
             for (sid, vmid), shots in chunk:
+                if (sid, vmid) in occupied_retired:
+                    continue
                 touched.add((vmid, sid))
                 shots.sort(key=lambda s: (s[0], s[1], s[2] or ""))
                 for shot_no, s in enumerate(shots, start=1):
                     if shot_no > 32767:
                         break
                     rows.append((sid, vmid, s[3], shot_no, s[2], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15], s[16], s[17], s[18]))
-            _copy_upsert(
-                conn, "shots",
-                ["season_id", "match_id", "team_id", "shot_no", "provider_shot_key", "period", "minute",
-                 "player_id", "x", "y", "xg", "xgot", "is_on_target", "goal_crossed_y", "goal_crossed_z",
-                 "outcome", "situation", "body_part", "is_blocked", "is_own_goal"],
-                rows,
-                ["season_id", "match_id", "shot_no"],
-            )
-            _mark_family_opta(conn, touched, ("shots",))
-            written += len(rows)
+            if rows:
+                _copy_upsert(
+                    conn, "shots",
+                    ["season_id", "match_id", "team_id", "shot_no", "provider_shot_key", "period", "minute",
+                     "player_id", "x", "y", "xg", "xgot", "is_on_target", "goal_crossed_y", "goal_crossed_z",
+                     "outcome", "situation", "body_part", "is_blocked", "is_own_goal"],
+                    rows,
+                    ["season_id", "match_id", "shot_no"],
+                )
+                _mark_family_opta(conn, touched, ("shots",))
+                written += len(rows)
     return total_rows, written
 
 
@@ -1133,7 +1245,7 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
 # ---------------------------------------------------------------------------
 
 def load_match_actions(conn, path: Path) -> tuple[int, int]:
-    match_map = _opta_match_map(conn)
+    match_map, retired_match_keys = _opta_match_map_with_status(conn)
     team_map = _opta_team_map(conn)
     player_map = _opta_player_map(conn)
     pf = pq.ParquetFile(path)
@@ -1141,21 +1253,41 @@ def load_match_actions(conn, path: Path) -> tuple[int, int]:
     written = 0
     ordinals: dict[int, int] = defaultdict(int)
     cleared_matches: set[tuple[int, int]] = set()
+    current_key_matches_seen: set[tuple[int, int]] = set()
+
+    def _null_action_sig(team_id, player_id, type_code, period_code, minute, second, outcome_code, x, y):
+        return (
+            team_id,
+            player_id,
+            type_code,
+            period_code,
+            minute,
+            second,
+            outcome_code,
+            round(float(x), 4) if x is not None else None,
+            round(float(y), 4) if y is not None else None,
+        )
 
     for batch in pf.iter_batches(batch_size=BATCH_SIZE):
         cols = batch.to_pydict()
         n = batch.num_rows
         total_rows += n
         rows = []
+        row_is_retired: list[bool] = []
         batch_matches: set[tuple[int, int]] = set()
+        current_key_matches: set[tuple[int, int]] = set()
         for i in range(n):
             omid = safe_str(cols["match_id"][i])
             if not omid or omid not in match_map:
                 continue
             vmid, sid = match_map[omid]
+            is_ret = omid in retired_match_keys
             ord_no = ordinals[vmid]
             ordinals[vmid] = ord_no + 1
             batch_matches.add((sid, vmid))
+            if not is_ret:
+                current_key_matches.add((sid, vmid))
+                current_key_matches_seen.add((sid, vmid))
 
             otid = safe_str(cols["team_id"][i]) if "team_id" in cols else None
             opid = safe_str(cols["player_id"][i]) if "player_id" in cols else None
@@ -1181,12 +1313,140 @@ def load_match_actions(conn, path: Path) -> tuple[int, int]:
                 None if vtid else otid,
                 None if vpid else opid,
             ))
+            row_is_retired.append(is_ret)
 
         if not rows:
             continue
 
-        to_clear = batch_matches - cleared_matches
+        to_clear = current_key_matches - cleared_matches
         with conn.transaction():
+            # Lock target matches FOR KEY SHARE in ascending ID order so concurrent match merges
+            # (which lock FOR NO KEY UPDATE/FOR UPDATE before deleting and inserting core.match_redirects) serialize cleanly!
+            batch_mids = sorted({m for _s, m in batch_matches})
+            live_mids = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR KEY SHARE",
+                    (batch_mids,),
+                ).fetchall()
+            }
+            missing_mids = [m for m in batch_mids if m not in live_mids]
+            remap: dict[int, int] = {}
+            if missing_mids:
+                has_redirects = conn.execute("SELECT to_regclass('core.match_redirects') IS NOT NULL").fetchone()[0]
+                if has_redirects:
+                    redir = dict(
+                        conn.execute(
+                            "SELECT old_match_id, match_id FROM core.match_redirects WHERE old_match_id = ANY(%s)",
+                            (missing_mids,),
+                        ).fetchall()
+                    )
+                    if redir:
+                        canon_targets = sorted(set(redir.values()))
+                        live_targets = {
+                            r[0]
+                            for r in conn.execute(
+                                "SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR KEY SHARE",
+                                (canon_targets,),
+                            ).fetchall()
+                        }
+                        for old_m, new_m in redir.items():
+                            if new_m in live_targets:
+                                remap[old_m] = new_m
+
+            # Any match receiving redirected OR retired-only rows MUST append distinct actions rather than wiping existing history!
+            # When a match ALREADY has current-key rows in this file, drop retired-key rows completely so streams never double-count.
+            append_targets: set[tuple[int, int]] = set()
+            has_mixed_retired = False
+            for r, is_ret in zip(rows, row_is_retired):
+                m = r[1]
+                sid_r = r[9]
+                if m in remap:
+                    if is_ret and (sid_r, remap[m]) in current_key_matches_seen:
+                        has_mixed_retired = True
+                    else:
+                        append_targets.add((sid_r, remap[m]))
+                elif is_ret and m in live_mids:
+                    if (sid_r, m) in current_key_matches_seen:
+                        has_mixed_retired = True
+                    else:
+                        append_targets.add((sid_r, m))
+
+            if missing_mids or append_targets or has_mixed_retired:
+                # NEVER clear an append target (preserves existing canonical actions like event_id 90001!)
+                eff_clear = {(s, m) for s, m in to_clear if m in live_mids and (s, m) not in append_targets}
+                append_ord: dict[tuple[int, int], int] = {}
+                append_evids: dict[tuple[int, int], set[int]] = {}
+                append_null_sigs: dict[tuple[int, int], set[tuple]] = {}
+                for sid_t, mid_t in sorted(append_targets):
+                    max_o = conn.execute(
+                        "SELECT coalesce(max(ordinal), -1) FROM core.match_actions WHERE season_id = %s AND match_id = %s",
+                        (sid_t, mid_t),
+                    ).fetchone()[0]
+                    append_ord[(sid_t, mid_t)] = max(ordinals[mid_t], max_o + 1)
+                    append_evids[(sid_t, mid_t)] = {
+                        ev[0]
+                        for ev in conn.execute(
+                            "SELECT event_id FROM core.match_actions WHERE season_id = %s AND match_id = %s AND event_id IS NOT NULL",
+                            (sid_t, mid_t),
+                        ).fetchall()
+                    }
+                    append_null_sigs[(sid_t, mid_t)] = {
+                        _null_action_sig(*sig)
+                        for sig in conn.execute(
+                            """SELECT team_id, player_id, type_code, period_code, minute, second, outcome_code, x, y
+                               FROM core.match_actions
+                               WHERE season_id = %s AND match_id = %s AND event_id IS NULL""",
+                            (sid_t, mid_t),
+                        ).fetchall()
+                    }
+                eff_rows = []
+                for r, is_ret in zip(rows, row_is_retired):
+                    m = r[1]
+                    sid_r = r[9]
+                    if m in remap:
+                        nm = remap[m]
+                        key_t = (sid_r, nm)
+                        if is_ret and key_t in current_key_matches_seen:
+                            continue
+                        if r[0] is not None:
+                            if r[0] in append_evids[key_t]:
+                                continue
+                            append_evids[key_t].add(r[0])
+                        else:
+                            sig = _null_action_sig(r[3], r[4], r[10], r[11], r[12], r[13], r[14], r[5], r[6])
+                            if sig in append_null_sigs[key_t]:
+                                continue
+                            append_null_sigs[key_t].add(sig)
+                        ord_no = append_ord[key_t]
+                        append_ord[key_t] = ord_no + 1
+                        ordinals[nm] = append_ord[key_t]
+                        eff_rows.append((r[0], nm, ord_no, *r[3:]))
+                    elif m in live_mids:
+                        key_t = (sid_r, m)
+                        if is_ret and key_t in current_key_matches_seen:
+                            continue
+                        if key_t in append_targets:
+                            if r[0] is not None:
+                                if r[0] in append_evids[key_t]:
+                                    continue
+                                append_evids[key_t].add(r[0])
+                            else:
+                                sig = _null_action_sig(r[3], r[4], r[10], r[11], r[12], r[13], r[14], r[5], r[6])
+                                if sig in append_null_sigs[key_t]:
+                                    continue
+                                append_null_sigs[key_t].add(sig)
+                            ord_no = append_ord[key_t]
+                            append_ord[key_t] = ord_no + 1
+                            ordinals[m] = append_ord[key_t]
+                            eff_rows.append((r[0], m, ord_no, *r[3:]))
+                        else:
+                            eff_rows.append(r)
+                rows = eff_rows
+                to_clear = eff_clear
+
+            if not rows:
+                continue
             if to_clear:
                 _bulk_delete_by_season_match(conn, "match_actions", sorted(to_clear))
                 cleared_matches.update(to_clear)

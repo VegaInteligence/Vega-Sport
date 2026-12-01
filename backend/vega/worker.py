@@ -973,7 +973,21 @@ class Worker:
                 NormalizedFamily(references=batch.references, unknown_paths=batch.unknown_paths),
                 family=family,
             )
-            for (competition, season), rows in sorted(groups.items(), key=lambda g: (str(g[0][0]), str(g[0][1]))):
+            # Sort groups by integer competition_season_id ascending (matching reconcile_matches & repair_duplicate_entities!)
+            # so multi-edition calendars NEVER invert fixture_ed advisory lock order against Opta ingestion (40P01).
+            ordered_groups = []
+            for (competition, season), rows in groups.items():
+                sort_ed = 10**9
+                try:
+                    with self.conn.transaction():
+                        ed_probe = self._edition_for(competition, season, rows)
+                    if ed_probe is not None:
+                        sort_ed = ed_probe
+                except StoreError:
+                    pass
+                ordered_groups.append((sort_ed, str(competition), str(season), competition, season, rows))
+            ordered_groups.sort(key=lambda g: (g[0], g[1], g[2]))
+            for _sort_ed, _sc, _ss, competition, season, rows in ordered_groups:
                 try:
                     with self.conn.transaction():
                         self._save_group(competition, season, rows, family, now)
@@ -1020,21 +1034,55 @@ class Worker:
             NormalizedFamily(rows={"core.matches": self._defer_to_summary(rows)}), edition, family=family
         )
         today = now.date()
-        for mid, row in zip(ids, rows):
-            kickoff = row.get("kickoff_at")
+        # PN-48: Always prefer the current PitchAPI key over a historical alias when multiple rows in a calendar
+        # resolve to the same canonical mid; if only an alias row appears for an unwatched match, initialize the
+        # watch from the canonical core.matches row rather than the stale alias payload.
+        row_keys = [row["id"] for row in rows if row.get("id") is not None]
+        is_current_by_key = (
+            dict(
+                self.conn.execute(
+                    "SELECT provider_key, is_current FROM core.provider_ids WHERE entity_type='match' AND provider='pitchapi' AND provider_key = ANY(%s)",
+                    (row_keys,),
+                ).fetchall()
+            )
+            if row_keys
+            else {}
+        )
+        ordered = sorted(
+            [(0 if is_current_by_key.get(row.get("id"), True) else 1, idx, mid, row) for idx, (mid, row) in enumerate(zip(ids, rows))],
+            key=lambda x: (x[0], x[1]),
+        )
+        seen_mids = set()
+        for is_alias, _idx, mid, row in ordered:
+            if mid is None or mid in seen_mids:
+                continue
+            existing_watch = self.conn.execute("SELECT 1 FROM ops.match_watch WHERE match_id=%s", (mid,)).fetchone()
+            if is_alias and existing_watch is not None:
+                continue
+            seen_mids.add(mid)
+            if is_alias:
+                canon = self.conn.execute(
+                    "SELECT kickoff_at, status::text FROM core.matches WHERE id=%s",
+                    (mid,),
+                ).fetchone()
+                kickoff = canon[0] if canon is not None else row.get("kickoff_at")
+                status = canon[1] if canon is not None else row.get("status")
+            else:
+                kickoff = row.get("kickoff_at")
+                status = row.get("status")
             # Watches come from the J-1..J+7 date calendar. A season calendar only moves
             # an existing watch or opens one in that window; history is the backfill's job.
             if not (
                 family == "calendar"
                 or (kickoff is not None and -1 <= (kickoff.date() - today).days <= 7)
-                or self.conn.execute("SELECT 1 FROM ops.match_watch WHERE match_id=%s", (mid,)).fetchone()
+                or existing_watch is not None
             ):
                 continue
             planner.observe(
                 self.conn,
                 mid,
-                kickoff_at=row.get("kickoff_at"),
-                status=row.get("status"),
+                kickoff_at=kickoff,
+                status=status,
                 now=now,
             )
 
@@ -1197,7 +1245,7 @@ class Worker:
             else NormalizedFamily(coverage="unavailable")
         )
         self.hydrate(batch)
-        self.store.save_family(mid, family, batch, lease=(job["id"], job["lease_token"]))
+        self.store.save_family(mid, family, batch, lease=(job["id"], job["lease_token"]), provider_key=key)
 
 
 def connect(dsn):
