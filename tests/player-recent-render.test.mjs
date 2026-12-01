@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { resolveI18nStub } from "./support/render-component.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(path.join(root, "dashboard/package.json"));
@@ -39,8 +40,10 @@ const code = babel.transformSync(await fs.readFile(filename, "utf8"), {
 }).code;
 const mod = { exports: {} };
 vm.runInThisContext("(function(require,module,exports){" + code + "\n})", { filename })((name) => {
-  if (!(name in stubs)) throw new Error("Unexpected import " + name);
-  return stubs[name];
+  if (name in stubs) return stubs[name];
+  const i18n = resolveI18nStub(name);
+  if (i18n) return i18n;
+  throw new Error("Unexpected import " + name);
 }, mod, mod.exports);
 const PlayerRecent = mod.exports.default;
 const text = (html) => html.replace(/<[^>]+>/g, " ").replace(/&#x27;/g, "'").replace(/\s+/g, " ").trim();

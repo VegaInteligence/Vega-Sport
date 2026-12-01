@@ -9,7 +9,6 @@ import Layout from "../components/Layout.jsx";
 import { MatchLink } from "../components/MatchLink.jsx";
 import { AsyncState, Empty } from "../components/UI.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
-import { date, number } from "../services/format.js";
 import { nationalTeamName } from "../services/national-flags.js";
 import { playerCareerGroups } from "../services/player-career.js";
 import { matchExternalUrl } from "../services/player-competition-matches.js";
@@ -24,6 +23,9 @@ import {
   loadPlayerHistory,
   playerHistoryKey,
 } from "../services/scouting-history.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeCountry } from "../i18n/countries.js";
+import { formatLocalizedNumber, formatShortIsoDate } from "../i18n/details-client.js";
 
 function groupSeason(key) {
   if (!key) return null;
@@ -42,16 +44,23 @@ function groupSeason(key) {
 
 function MatchResults({ rows, matches, label, season }) {
   const f = useFootball();
-  if (!rows.length) return <Empty>Aucun match joué dans ce périmètre.</Empty>;
+  const { td, locale } = useI18n();
+  if (!rows.length) return <Empty>{td("player.matchesPage.none")}</Empty>;
   const byId = new Map(matches.map((match) => [match.id, match]));
   return (
-    <section className="player-match-results" aria-label="Rencontres">
-      <h1 className="page-title">Matchs de {rows[0].name || "ce joueur"}</h1>
+    <section className="player-match-results" aria-label={td("player.tab.games")}>
+      <h1 className="page-title">
+        {td("player.matchesPage.heading", {
+          name: rows[0].name || td("player.matchSec.thisPlayer"),
+        })}
+      </h1>
       <p className="player-match-scope">
         {[
-          season && `Saison ${season}`,
+          season && td("player.overview.seasonAria", { season }),
           label,
-          `${number(rows.length)} matchs joués`,
+          td("player.matchesPage.playedCount", {
+            count: formatLocalizedNumber(rows.length, 0, locale),
+          }),
         ]
           .filter(Boolean)
           .join(" · ")}
@@ -71,7 +80,9 @@ function MatchResults({ rows, matches, label, season }) {
                 />
               ) : (
                 <div className="match-row">
-                  <span className="match-date">{date(row.date)}</span>
+                  <span className="match-date">
+                    {formatShortIsoDate(row.date, locale)}
+                  </span>
                   {/^m_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(row.matchId) ? (
                     <Link
                       href={f.href("/matchs/", {
@@ -82,10 +93,10 @@ function MatchResults({ rows, matches, label, season }) {
                       })}
                       prefetch={false}
                     >
-                      Fiche du match
+                      {td("player.matchesPage.matchPage")}
                     </Link>
                   ) : (
-                    "Rencontre indisponible"
+                    td("player.matchesPage.matchUnavail")
                   )}
                 </div>
               )}
@@ -98,6 +109,7 @@ function MatchResults({ rows, matches, label, season }) {
 }
 
 function HistoryMatches({ seasons, id, groupKey, competitionKey, season }) {
+  const { td, lang } = useI18n();
   const group = groupKey
     ? playerSeasonGroups(seasons, id, { log: true }).find(
         (item) => item.key === groupKey,
@@ -110,12 +122,12 @@ function HistoryMatches({ seasons, id, groupKey, competitionKey, season }) {
     (item) => item.season === (group?.season || season),
   );
   if (!entry || (groupKey && !group) || (competitionKey !== null && !detail))
-    return <Empty>Ce périmètre de matchs est indisponible.</Empty>;
+    return <Empty>{td("player.matchesPage.scopeUnavail")}</Empty>;
   const national = group?.competitions.some(({ competition }) =>
     isNationalTeamCompetition(competition.id),
   );
   const team = national
-    ? nationalTeamName(group.team.name, entry.season)
+    ? localizeCountry(nationalTeamName(group.team.name, entry.season), lang)
     : group?.team.name;
   return (
     <MatchResults
@@ -131,19 +143,20 @@ function HistoryMatches({ seasons, id, groupKey, competitionKey, season }) {
 }
 
 function CareerMatches({ seasons, id, group, matchKey }) {
+  const { td, lang } = useI18n();
   const entry = playerCareerGroups(seasons, id, { log: true })[group].find(
     (item) => item.key === matchKey,
   );
-  if (!entry) return <Empty>Ce périmètre de matchs est indisponible.</Empty>;
+  if (!entry) return <Empty>{td("player.matchesPage.scopeUnavail")}</Empty>;
   const name =
     group === "selections"
-      ? nationalTeamName(entry.name, entry.seasons[0])
+      ? localizeCountry(nationalTeamName(entry.name, entry.seasons[0]), lang)
       : entry.name;
   return (
     <MatchResults
       rows={entry.profile.rows}
       matches={seasons.flatMap(({ data }) => data?.matches || [])}
-      label={`${name} · Cumul des saisons disponibles`}
+      label={td("player.matchesPage.careerSum", { name })}
     />
   );
 }
@@ -151,6 +164,7 @@ function CareerMatches({ seasons, id, group, matchKey }) {
 export default function PlayerMatchesPage({ currentRows } = {}) {
   const params = useSearchParams();
   const f = useFootball();
+  const { td } = useI18n();
   const id = params.get("id") || "";
   const groupKey = params.get("matchGroup");
   const competitionKey = params.get("matchCompetition");
@@ -196,7 +210,7 @@ export default function PlayerMatchesPage({ currentRows } = {}) {
   return (
     <Layout
       path="/joueurs/"
-      title="Matchs du joueur"
+      title={td("player.matchesPage.title")}
       hideHeading
       performanceComparison={false}
     >
@@ -206,15 +220,15 @@ export default function PlayerMatchesPage({ currentRows } = {}) {
         label={
           valid
             ? returnToOverview
-              ? "Vue d’ensemble du joueur"
-              : "Statistiques du joueur"
-            : "Tous les joueurs"
+              ? td("player.matchesPage.backOverview")
+              : td("player.matchesPage.backStats")
+            : td("player.matchesPage.backAll")
         }
       />
       {!valid ? (
-        <Empty>Joueur indisponible.</Empty>
+        <Empty>{td("player.matchesPage.playerUnavail")}</Empty>
       ) : career && !validCareer ? (
-        <Empty>Ce périmètre de matchs est indisponible.</Empty>
+        <Empty>{td("player.matchesPage.scopeUnavail")}</Empty>
       ) : currentRows !== undefined ? (
         <MatchResults
           rows={currentRows}

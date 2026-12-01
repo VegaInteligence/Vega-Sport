@@ -7,7 +7,6 @@ import { playerCompetitionHref } from "../services/player-competition-navigation
 import { useFootball } from "../hooks/FootballContext.jsx";
 import useVisibleIntent from "../hooks/useVisibleIntent.js";
 import { currentPlayerSeason } from "../services/actor-reads.js";
-import { date, number } from "../services/format.js";
 import {
   nationalFlagCode,
   nationalTeamName,
@@ -30,21 +29,14 @@ import ObservedValue from "./PlayerObservedValue.jsx";
 import PlayerPositionPitch from "./PlayerPositionPitch.jsx";
 import { AsyncState, Media } from "./UI.jsx";
 import { Term } from "./Hint.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeCountry } from "../i18n/countries.js";
+import { formatLocalizedNumber, formatShortIsoDate } from "../i18n/details-client.js";
 
 const TABLES = [
-  ["clubs", "Performance par club", "Club", "Aucun match en club recensé."],
-  [
-    "competitions",
-    "Performance par compétition",
-    "Compétition",
-    "Aucune compétition recensée.",
-  ],
-  [
-    "selections",
-    "Carrière en sélection",
-    "Sélection",
-    "Aucun match en sélection recensé.",
-  ],
+  ["clubs", "player.career.byClub", "club.leagueTable.club", "player.career.noClub"],
+  ["competitions", "player.career.byComp", "club.standings.compFallback", "player.career.noComp"],
+  ["selections", "player.career.selections", "player.bio.selection", "player.career.noSelection"],
 ];
 
 function CareerTable({
@@ -56,6 +48,7 @@ function CareerTable({
   matchHref,
   competitionHref,
 }) {
+  const { t, td, lang, locale } = useI18n();
   const international = group === "selections";
   return (
     <section className="player-career-panel">
@@ -72,13 +65,13 @@ function CareerTable({
                   scope="col"
                   className="player-career-stat"
                 >
-                  <Term>MJ</Term>
+                  <Term label="MJ">{td("player.games.colMp")}</Term>
                 </th>
                 <th scope="col" className="player-career-stat">
-                  <Term>Buts</Term>
+                  <Term label="Buts">{t("home.goals")}</Term>
                 </th>
                 <th scope="col" className="player-career-stat">
-                  {international ? "1er match recensé" : "Passes déc."}
+                  {international ? td("player.career.firstRecorded") : t("home.assistsShort")}
                 </th>
               </tr>
             </thead>
@@ -87,7 +80,7 @@ function CareerTable({
                 const { key, name, imageUrl, profile, seasons } = entry;
                 const total = profile.matches + profile.unknownMinutes;
                 const display = international
-                  ? nationalTeamName(name, seasons[0])
+                  ? localizeCountry(nationalTeamName(name, seasons[0]), lang)
                   : name;
                 const detail = international
                   ? internationalCareerDetails(profile.rows)
@@ -131,11 +124,14 @@ function CareerTable({
                           className="player-career-shirt-numbers"
                           title={
                             detail.numberedMatches
-                              ? `Numéro renseigné sur ${detail.numberedMatches} des ${profile.matches} matchs joués`
+                              ? td("player.career.shirtNumbersTitle", {
+                                  numbered: detail.numberedMatches,
+                                  total: profile.matches,
+                                })
                               : undefined
                           }
                         >
-                          N° portés{" "}
+                          {td("player.career.shirtsWorn")}{" "}
                           {detail.shirtNumbers.length
                             ? detail.shirtNumbers.join(", ")
                             : "—"}
@@ -150,7 +146,10 @@ function CareerTable({
                       {profile.matches ? (
                         <Link
                           className="player-season-match-count"
-                          aria-label={`Voir les ${number(profile.matches)} matchs recensés pour ${display}`}
+                          aria-label={td("player.career.seeRecordedAria", {
+                            count: formatLocalizedNumber(profile.matches, 0, locale),
+                            name: display,
+                          })}
                           href={matchHref(group, key)}
                           prefetch={false}
                         >
@@ -165,7 +164,7 @@ function CareerTable({
                     </td>
                     {detail ? (
                       <td className="player-career-stat player-career-date">
-                        {date(detail.firstMatchDate)}
+                        {formatShortIsoDate(detail.firstMatchDate, locale)}
                       </td>
                     ) : (
                       <td className="player-career-stat">
@@ -192,6 +191,7 @@ export default function PlayerCareerStats({
   overview = false,
 }) {
   const f = useFootball();
+  const { td } = useI18n();
   const params = useSearchParams();
   const [sectionRef, visible] = useVisibleIntent(
     playerHistoryKey(f.manifest, id),
@@ -247,12 +247,12 @@ export default function PlayerCareerStats({
   return (
     <section
       className="player-career"
-      aria-label="Bilan de carrière"
+      aria-label={td("player.career.title")}
       ref={sectionRef}
     >
       <div className="player-career-heading">
-        <h3>Bilan de carrière</h3>
-        <p>Toutes les saisons collectées</p>
+        <h3>{td("player.career.title")}</h3>
+        <p>{td("player.career.sub")}</p>
       </div>
       <AsyncState resource={history}>
         {() => (
@@ -260,13 +260,13 @@ export default function PlayerCareerStats({
             <div
               className={`player-career-grid${overview ? " player-career-overview-grid" : ""}`}
             >
-              {TABLES.map(([group, title, entity, empty]) => (
+              {TABLES.map(([group, titleKey, entityKey, emptyKey]) => (
                 <CareerTable
                   key={group}
                   group={group}
-                  title={title}
-                  entity={entity}
-                  empty={empty}
+                  title={td(titleKey)}
+                  entity={td(entityKey)}
+                  empty={td(emptyKey)}
                   entries={groups[group]}
                   matchHref={matchHref}
                   competitionHref={(competitionId) =>
@@ -277,9 +277,8 @@ export default function PlayerCareerStats({
               {overview && <PlayerPositionPitch positions={positions} />}
             </div>
             <p className="player-history-footnote">
-              — Donnée indisponible. * Valeur partielle.
-              {groups.unknown.length > 0 &&
-                " Certaines équipes ont un type non renseigné."}
+              {td("player.seasonStats.footnote")}
+              {groups.unknown.length > 0 && td("player.career.unknownTypeNote")}
             </p>
           </>
         )}

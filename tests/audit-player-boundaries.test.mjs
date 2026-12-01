@@ -13,6 +13,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { resolveI18nStub } from "./support/render-component.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const requireLocal = createRequire(path.join(root, "dashboard/package.json"));
@@ -59,7 +60,7 @@ function load(file, stubs) {
     .code.replace(/\bimport\((["'][^"']+["'])\)/g, "Promise.resolve(require($1))");
   const mod = { exports: {} };
   vm.runInThisContext("(function(require,module,exports,process){" + code + "\n})", { filename })(
-    (name) => (name in stubs ? stubs[name] : name in real ? real[name] : name.endsWith(".css") ? css : anyModule()),
+    (name) => (name in stubs ? stubs[name] : name in real ? real[name] : resolveI18nStub(name) || (name.endsWith(".css") ? css : anyModule())),
     mod, mod.exports, process,
   );
   return mod.exports;

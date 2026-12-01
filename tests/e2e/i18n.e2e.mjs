@@ -51,7 +51,12 @@ const mobile = { width: 393, height: 852 };
 async function attachErrorTracking(page, label) {
   page.on("pageerror", (err) => pageErrors.push({ label, message: err.message }));
   page.on("console", (msg) => {
-    if (msg.type() === "error") consoleErrors.push({ label, text: msg.text() });
+    if (msg.type() !== "error") return;
+    const text = msg.text();
+    const url = msg.location()?.url || "";
+    // Optional player return-from-injury endpoint intentionally returns HTTP 404 when the player is not returning from an absence (player-return.js:42).
+    if (/Failed to load resource:.*404/.test(text) && /\/api\/players\/[^/]+\/return(?:\?|$)/.test(url)) return;
+    consoleErrors.push({ label, text, url });
   });
 }
 
@@ -1189,6 +1194,215 @@ try {
         zeroOverflow: true,
       },
       { clubCheck, clubSeoCheck, nationIndexCheck, nationCheck, nationSeoCheck },
+      ok,
+    );
+  }
+
+  // E11: Player Detail (Overview + secondary tabs) in Russian + SSR entity SEO (Lot B3b-3)
+  {
+    const context = await browser.newContext({ viewport: desktop });
+    await context.addCookies([{ name: "vega.lang", value: "ru", url: base }]);
+    const page = await context.newPage();
+    await attachErrorTracking(page, "E11-player-detail-ru");
+
+    // 1. Pick a real top-flight player from /power-ranking (fallback /joueurs)
+    await page.goto(`${base}/power-ranking`, { waitUntil: "load" });
+    await waitForShellReady(page);
+    await dismissConsentIfShown(page);
+    await page.waitForSelector('a[href*="/joueurs"][href*="id=p_"]', { timeout: 25000 }).catch(() => {});
+    let playerHref = await page.evaluate(() => {
+      const links = [...document.querySelectorAll('a[href*="/joueurs"][href*="id=p_"]')];
+      const sixChar = links.find((a) => /id=p_[A-Za-z0-9]{6}(?:&|$)/.test(a.getAttribute("href") || ""));
+      return (sixChar || links[0])?.getAttribute("href") || null;
+    });
+    if (!playerHref) {
+      await page.goto(`${base}/joueurs`, { waitUntil: "load" });
+      await waitForShellReady(page);
+      await dismissConsentIfShown(page);
+      await page.waitForSelector('a[href*="/joueurs"][href*="id=p_"]', { timeout: 25000 }).catch(() => {});
+      playerHref = await page.evaluate(() => {
+        const links = [...document.querySelectorAll('a[href*="/joueurs"][href*="id=p_"]')];
+        const sixChar = links.find((a) => /id=p_[A-Za-z0-9]{6}(?:&|$)/.test(a.getAttribute("href") || ""));
+        return (sixChar || links[0])?.getAttribute("href") || null;
+      });
+    }
+
+    const forbiddenFr = [
+      "Vue d’ensemble",
+      "Vue d'ensemble",
+      "Statistiques",
+      "Stats avancées",
+      "Valeur marchande",
+      "Indice Vega",
+      "Postes occupés",
+      "Disponibilité",
+      "Profil statistique",
+      "Forme récente",
+      "Points forts et faibles",
+      "Lecture du scout",
+      "Profil de jeu",
+      "Temps de jeu",
+      "Pied fort",
+      "Fin de contrat",
+      "Carrière et marché",
+      "Profils similaires",
+      "Europe · niveau comparable",
+      "Top 7 Europe + UEFA",
+    ];
+
+    let playerSeoCheck = { ok: false };
+    let overviewCheck = { found: false };
+    let tabCheck = { found: false };
+    let gamesCheck = { found: false };
+
+    if (playerHref) {
+      const playerUrl = new URL(playerHref, base).toString();
+      const ssrRes = await page.request.get(playerUrl, { headers: { Cookie: "vega.lang=ru" } });
+      const ssrHtml = await ssrRes.text();
+      playerSeoCheck = {
+        status: ssrRes.status(),
+        hasOgLocaleRu: ssrHtml.includes('content="ru_RU"'),
+        ok: ssrRes.status() === 200 && ssrHtml.includes('content="ru_RU"'),
+      };
+
+      await page.goto(playerUrl, { waitUntil: "load" });
+      await waitForShellReady(page);
+      await dismissConsentIfShown(page);
+      await page.waitForSelector("#player-profile-panel", { timeout: 35000 }).catch(() => {});
+      await page
+        .waitForFunction(
+          () => {
+            const text = document.querySelector("main")?.innerText || "";
+            return text.includes("Обзор") && text.includes("Карьера и рынок") && !text.includes("Загрузка данных сезона");
+          },
+          null,
+          { timeout: 35000 },
+        )
+        .catch(() => {});
+      await page.evaluate(() => document.fonts.ready);
+      await page.waitForTimeout(1000);
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.screenshot({ path: path.join(out, "e11-ru-player-detail.png") });
+
+      overviewCheck = await page.evaluate((badFr) => {
+        const main = document.querySelector("main")?.innerText || "";
+        const expectedRu = [
+          "Обзор",
+          "Продвинутая статистика",
+          "Физика",
+          "Сравнение",
+          "Похожие профили",
+          "Карьера и рынок",
+          "Прогноз",
+          "Матчи",
+          "Текущая форма",
+          "Резюме скаута",
+          "Отчёт",
+        ];
+        const frMonthMatch = main.match(/\b(?:janv\.|févr\.|avr\.|juil\.|août|nov\.|déc\.)/i);
+        return {
+          found: true,
+          url: location.href,
+          lang: document.documentElement.lang,
+          matched: expectedRu.filter((m) => main.includes(m)),
+          leakedFr: [...badFr.filter((m) => main.includes(m)), ...(frMonthMatch ? [frMonthMatch[0]] : [])],
+          overflow: document.documentElement.scrollWidth > window.innerWidth,
+        };
+      }, forbiddenFr);
+
+      // 2. Click secondary tab ("Статистика") and wait for full stats table + shot/action cards
+      const statsTab = page.locator('button[role="tab"]').filter({ hasText: /^Статистика$/ }).first();
+      if (await statsTab.count()) {
+        await statsTab.click();
+        await page
+          .waitForFunction(
+            () => {
+              const panel = document.querySelector("#player-profile-panel");
+              const text = panel?.innerText || "";
+              const hasRows = (panel?.querySelectorAll("table tbody tr")?.length || 0) >= 3;
+              return text.includes("Подробная статистика") && hasRows;
+            },
+            null,
+            { timeout: 25000 },
+          )
+          .catch(() => {});
+        await page.waitForTimeout(600);
+        await page.evaluate(() => window.scrollTo(0, 0));
+        await page.screenshot({ path: path.join(out, "e11-ru-player-detail-tab.png") });
+        tabCheck = await page.evaluate((badFr) => {
+          const main = document.querySelector("main")?.innerText || "";
+          const expectedRu = ["Подробная статистика", "Показатель", "Карта ударов", "Перцентиль по позиции", "Выборка"];
+          const frMonthMatch = main.match(/\b(?:janv\.|févr\.|avr\.|juil\.|août|nov\.|déc\.)/i);
+          return {
+            found: true,
+            tab: "stats",
+            lang: document.documentElement.lang,
+            matched: expectedRu.filter((m) => main.includes(m)),
+            leakedFr: [...badFr.filter((m) => main.includes(m)), ...(frMonthMatch ? [frMonthMatch[0]] : [])],
+            overflow: document.documentElement.scrollWidth > window.innerWidth,
+          };
+        }, forbiddenFr);
+      }
+
+      // 3. Also spot-check "Матчи" tab (uses loaded season rows, no optional 404 endpoints)
+      const gamesTab = page.locator('button[role="tab"]').filter({ hasText: /^Матчи$/ }).first();
+      if (await gamesTab.count()) {
+        await gamesTab.click();
+        await page
+          .waitForFunction(
+            () => {
+              const panel = document.querySelector("#player-profile-panel")?.innerText || "";
+              return panel.includes("По турнирам") || panel.includes("Оценки") || panel.includes("Матч");
+            },
+            null,
+            { timeout: 15000 },
+          )
+          .catch(() => {});
+        await page.waitForTimeout(400);
+        gamesCheck = await page.evaluate((badFr) => {
+          const main = document.querySelector("main")?.innerText || "";
+          const frMonthMatch = main.match(/\b(?:janv\.|févr\.|avr\.|juil\.|août|nov\.|déc\.)/i);
+          return {
+            found: true,
+            tab: "games",
+            lang: document.documentElement.lang,
+            hasCyrillic: /[А-Яа-яЁё]{4,}/.test(main),
+            leakedFr: [...badFr.filter((m) => main.includes(m)), ...(frMonthMatch ? [frMonthMatch[0]] : [])],
+            overflow: document.documentElement.scrollWidth > window.innerWidth,
+          };
+        }, forbiddenFr);
+      }
+    }
+    await context.close();
+
+    const ok =
+      playerSeoCheck.ok &&
+      overviewCheck.found &&
+      overviewCheck.lang === "ru" &&
+      overviewCheck.matched.length >= 6 &&
+      overviewCheck.leakedFr.length === 0 &&
+      !overviewCheck.overflow &&
+      tabCheck.found &&
+      tabCheck.lang === "ru" &&
+      tabCheck.matched.length >= 2 &&
+      tabCheck.leakedFr.length === 0 &&
+      !tabCheck.overflow &&
+      gamesCheck.found &&
+      gamesCheck.lang === "ru" &&
+      gamesCheck.hasCyrillic &&
+      gamesCheck.leakedFr.length === 0 &&
+      !gamesCheck.overflow;
+
+    check(
+      "E11-player-detail-ru",
+      {
+        playerSeoOgLocaleRu: true,
+        overviewRuZeroFrench: true,
+        statsTabRuZeroFrench: true,
+        gamesTabRuZeroFrench: true,
+        zeroOverflow: true,
+      },
+      { playerSeoCheck, overviewCheck, tabCheck, gamesCheck },
       ok,
     );
   }

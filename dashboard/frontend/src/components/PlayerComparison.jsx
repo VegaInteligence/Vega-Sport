@@ -38,6 +38,16 @@ import { COLORS } from "./ResearchCharts.jsx";
 import c from "./PlayerComparison.module.css";
 import { CompetitionPicker } from "./CompetitionPicker.jsx";
 import SeasonSelect from "./SeasonSelect.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import {
+  localizeMetricLabel,
+  localizeMetricPreset,
+  localizePositionBucket,
+} from "../i18n/domain.js";
+import {
+  formatLocalizedNumber,
+  localizePlayerMetricShort,
+} from "../i18n/details-client.js";
 
 export async function comparisonSamples(f, entries, { signal } = {}) {
   const routing = await playerRoutes(
@@ -162,11 +172,11 @@ export async function comparisonSamples(f, entries, { signal } = {}) {
   );
 }
 
-const BASES = [
-  ["perMatch", "Par match"],
-  ["per90", "Par 90"],
-  ["total", "Totaux"],
-  ["centiles", "Centiles"],
+const BASE_KEYS = [
+  ["perMatch", "player.cmp.basis.perMatch"],
+  ["per90", "player.cmp.basis.per90"],
+  ["total", "player.cmp.basis.total"],
+  ["centiles", "player.cmp.basis.centiles"],
 ];
 
 /** A player's card: who, which season and competitions, his matches, minutes and note. */
@@ -179,6 +189,7 @@ function PlayerCard({
   onChange,
   onRemove,
 }) {
+  const { t, td, locale } = useI18n();
   const profile = sample?.profile;
   return (
     <article
@@ -195,10 +206,13 @@ function PlayerCard({
         <span>
           <strong>
             {entry.name}
-            {entry.replaces && <span className={c.tag}>À remplacer</span>}
+            {entry.replaces && <span className={c.tag}>{td("player.cmp.toReplace")}</span>}
           </strong>
           <small>
-            {[profile?.role?.label, profile?.teams?.[0]]
+            {[
+              profile?.role?.label && localizePositionBucket(profile.role.label, t),
+              profile?.teams?.[0],
+            ]
               .filter(Boolean)
               .join(" · ")}
           </small>
@@ -206,40 +220,47 @@ function PlayerCard({
       </div>
       <button
         className={c.remove}
-        aria-label={`Retirer ${entry.name} ${entry.season} de la comparaison`}
+        aria-label={td("player.cmp.removeCardAria", {
+          name: entry.name,
+          season: entry.season,
+        })}
         onClick={onRemove}
       >
         ×
       </button>
       <div className={c.picks}>
         <SeasonSelect
-          label={`Saison de ${entry.name} ${index + 1}`}
+          label={td("player.cmp.seasonOf", { name: entry.name, index: index + 1 })}
           value={entry.season}
           seasons={seasons}
           onChange={(season) => onChange({ season, scope: DEFAULT_SAMPLE })}
         />
         <CompetitionPicker
-          label={`Compétition de ${entry.name} ${index + 1}`}
+          label={td("player.cmp.compOf", { name: entry.name, index: index + 1 })}
           value={entry.scope.league}
           competitions={competitions}
-          summary={entry.scope.leagues?.length > 1 ? `${entry.scope.leagues.length} compétitions` : undefined}
+          summary={
+            entry.scope.leagues?.length > 1
+              ? td("player.cmp.multiComps", { count: entry.scope.leagues.length })
+              : undefined
+          }
           onChange={(league) => onChange({ scope: { ...entry.scope, league, leagues: [] } })}
         />
       </div>
       <dl className={c.facts}>
         <div>
-          <dt>Matchs</dt>
-          <dd>{profile ? number(profileValue(profile, "matches"), 0) : "—"}</dd>
+          <dt>{td("player.tab.games")}</dt>
+          <dd>{profile ? formatLocalizedNumber(profileValue(profile, "matches"), 0, locale) : "—"}</dd>
         </div>
         <div>
-          <dt>Minutes</dt>
-          <dd>{profile ? number(profileValue(profile, "minutes"), 0) : "—"}</dd>
+          <dt>{t("report.minutes")}</dt>
+          <dd>{profile ? formatLocalizedNumber(profileValue(profile, "minutes"), 0, locale) : "—"}</dd>
         </div>
         <div>
-          <dt>Note</dt>
+          <dt>{td("player.cmp.gradeShort")}</dt>
           <dd>
             {profile && isNumber(profileValue(profile, "grade"))
-              ? number(profileValue(profile, "grade"), 0)
+              ? formatLocalizedNumber(profileValue(profile, "grade"), 0, locale)
               : "—"}
           </dd>
         </div>
@@ -257,6 +278,7 @@ function ComparisonRadar({
   active,
   onActive,
 }) {
+  const { t, td } = useI18n();
   const W = 460,
     H = 360,
     cx = 230,
@@ -281,7 +303,7 @@ function ComparisonRadar({
       <svg
         viewBox={`0 0 ${W} ${H}`}
         role="img"
-        aria-label="Profils en centiles au poste"
+        aria-label={td("player.cmp.radarAria")}
       >
         {[25, 50, 75, 100].map((k) => (
           <polygon key={k} className={c.grid} points={ring(k)} />
@@ -298,6 +320,13 @@ function ComparisonRadar({
         {keys.map((key, i) => {
           const [x, y] = at(i, 122);
           const on = active === key;
+          const fullLabel = localizeMetricLabel(key, t, SCOUT_METRICS[key].label);
+          const shortLabel = localizePlayerMetricShort(
+            key,
+            t,
+            td,
+            SCOUT_METRICS[key].short || fullLabel.split(" · ")[0],
+          );
           return (
             <g
               key={key}
@@ -305,15 +334,14 @@ function ComparisonRadar({
               tabIndex={0}
               role="button"
               aria-pressed={on}
-              aria-label={`${SCOUT_METRICS[key].label} : ${samples.map((sample, n) => `${sample.name} ${centiles[n][key] ?? "—"}`).join(", ")}`}
+              aria-label={`${fullLabel} : ${samples.map((sample, n) => `${sample.name} ${centiles[n][key] ?? "—"}`).join(", ")}`}
               data-radar-axis={key}
               onMouseEnter={() => onActive(key)}
               onFocus={() => onActive(key)}
               onClick={() => onActive(on ? null : key)}
             >
               <text x={x} y={y + 4} textAnchor="middle">
-                {SCOUT_METRICS[key].short ||
-                  SCOUT_METRICS[key].label.split(" · ")[0]}
+                {shortLabel}
               </text>
               {on && (
                 <text x={x} y={y + 19} textAnchor="middle">
@@ -345,6 +373,7 @@ function ComparisonContent({
   active,
   onActive,
 }) {
+  const { t, td, locale } = useI18n();
   const cohorts = useMemo(
     () => samples.map((item) => buildCohorts(item.profiles, minMinutes)),
     [samples, minMinutes],
@@ -380,15 +409,16 @@ function ComparisonContent({
     return { key, values, medians, best, max };
   });
   const leads = rows.filter((row) => row.best >= 0);
+  const basisLabel = td(`player.cmp.basis.${basis}`);
   const table = (
     <div className={c.tableWrap}>
       <table className={c.table}>
         <caption className="sr-only">
-          Comparaison des joueurs et de leurs saisons
+          {td("player.cmp.tableCaption")}
         </caption>
         <thead>
           <tr>
-            <th scope="col">Indicateur</th>
+            <th scope="col">{td("player.stats.colIndicator")}</th>
             {samples.map((item, i) => (
               <th scope="col" key={i}>
                 <span className={c.dot} style={{ "--c": COLORS[i % 4] }} />
@@ -406,7 +436,7 @@ function ComparisonContent({
               data-comparison-row={key}
             >
               <th scope="row">
-                {SCOUT_METRICS[key].label}
+                {localizeMetricLabel(key, t, SCOUT_METRICS[key].label)}
                 <MetricInfo metric={key} />
               </th>
               {samples.map((item, i) => {
@@ -427,21 +457,23 @@ function ComparisonContent({
                     >
                       <span className={c.value}>
                         <b>
-                          {number(v, digits)}
-                          {SCOUT_METRICS[key].unit && basis !== "centiles"
-                            ? ` ${SCOUT_METRICS[key].unit}`
-                            : ""}
+                          {formatLocalizedNumber(v, digits, locale, {
+                            unit:
+                              SCOUT_METRICS[key].unit && basis !== "centiles"
+                                ? SCOUT_METRICS[key].unit
+                                : "",
+                          })}
                         </b>
                         {delta !== null && (
                           <span className={delta >= 0 ? c.up : c.down}>
                             {delta >= 0 ? "+" : "−"}
-                            {number(Math.abs(delta), digits)}
+                            {formatLocalizedNumber(Math.abs(delta), digits, locale)}
                           </span>
                         )}
                         {result.count < item.profile.matches && (
                           <span
                             className={c.warn}
-                            title="Matchs avec la mesure"
+                            title={td("player.cmp.matchesWithMeasure")}
                           >
                             ⚠ {result.count}/{item.profile.matches}
                           </span>
@@ -455,7 +487,10 @@ function ComparisonContent({
                         }}
                         title={
                           withMedian
-                            ? `Médiane au poste : ${number(medians[i], digits)} · ${number(result.peers)} pairs`
+                            ? td("player.cmp.medianTooltip", {
+                                median: formatLocalizedNumber(medians[i], digits, locale),
+                                peers: formatLocalizedNumber(result.peers, 0, locale),
+                              })
                             : undefined
                         }
                       >
@@ -485,7 +520,7 @@ function ComparisonContent({
             onActive={onActive}
           />
           <div className={c.leads}>
-            <h3>Qui mène</h3>
+            <h3>{td("player.cmp.whoLeads")}</h3>
             {leads.map(({ key, values, best }) => {
               const second = values
                 .filter((v, i) => i !== best && isNumber(v))
@@ -499,14 +534,14 @@ function ComparisonContent({
                   onClick={() => onActive(active === key ? null : key)}
                   data-comparison-lead={key}
                 >
-                  <span>{SCOUT_METRICS[key].label}</span>
+                  <span>{localizeMetricLabel(key, t, SCOUT_METRICS[key].label)}</span>
                   <span className={c.who}>
                     <span className={c.dot} />
                     {samples[best].name}
                   </span>
                   <em>
                     {isNumber(second)
-                      ? `+${number(values[best] - second, digits)}`
+                      ? `+${formatLocalizedNumber(values[best] - second, digits, locale)}`
                       : ""}
                   </em>
                 </button>
@@ -518,8 +553,12 @@ function ComparisonContent({
       {table}
       <div className={c.footer}>
         <ReportButton
-          title="Comparaison de joueurs"
-          context={`${basis} · ${minMinutes} minutes minimum · ${samples.map((item) => item.season).join(" / ")}`}
+          title={td("player.cmp.reportTitle")}
+          context={td("player.cmp.reportCtx", {
+            basis: basisLabel,
+            min: minMinutes,
+            seasons: samples.map((item) => item.season).join(" / "),
+          })}
           data={samples.map((item, i) => ({
             id: item.id,
             name: item.name,
@@ -546,7 +585,8 @@ function ComparisonContent({
 
 export default function PlayerComparison({ onClose }) {
   const f = useFootball(),
-    r = useResearch();
+    r = useResearch(),
+    { t, td } = useI18n();
   const [basis, setBasis] = useState(f.filters.basis || "perMatch"),
     [withMedian, setWithMedian] = useState(true),
     [minMinutes, setMinMinutes] = useState(450),
@@ -575,19 +615,19 @@ export default function PlayerComparison({ onClose }) {
       .filter((id) => id !== "all")
       .map((id) => ({
         id,
-        name: "Compétition archivée",
+        name: td("player.cmp.archivedComp"),
         ...f.manifest.seasons
           .flatMap((s) => s.chunks.flatMap((chunk) => chunk.competitions || []))
           .find((item) => item.id === id),
       }));
   return (
     <Modal
-      title="Comparer les joueurs"
+      title={td("player.cmp.modalTitle")}
       onClose={onClose}
       className={`research-wide-dialog ${c.dialog}`}
     >
       {entries.length < 2 ? (
-        <Empty>Sélectionnez au moins deux joueurs ou saisons.</Empty>
+        <Empty>{td("player.cmp.selectAtLeastTwo")}</Empty>
       ) : (
         <div className={c.body}>
           <div className={c.cards}>
@@ -607,23 +647,23 @@ export default function PlayerComparison({ onClose }) {
           <div className={c.toolbar}>
             <div
               role="group"
-              aria-label="Valeurs de comparaison"
+              aria-label={td("player.cmp.valuesAria")}
               className="segmented-control"
             >
-              {BASES.map(([id, label]) => (
+              {BASE_KEYS.map(([id, key]) => (
                 <button
                   key={id}
                   type="button"
                   aria-pressed={basis === id}
                   onClick={() => setBasis(id)}
                 >
-                  {label}
+                  {td(key)}
                 </button>
               ))}
             </div>
             <div
               role="group"
-              aria-label="Modèle de comparaison"
+              aria-label={td("player.cmp.presetAria")}
               className="segmented-control"
             >
               {Object.entries(METRIC_PRESETS).map(([id, item]) => (
@@ -635,7 +675,7 @@ export default function PlayerComparison({ onClose }) {
                     r.setSettings({ comparisonMetrics: item.keys })
                   }
                 >
-                  {item.label}
+                  {localizeMetricPreset(id, t, item.label)}
                 </button>
               ))}
             </div>
@@ -646,13 +686,13 @@ export default function PlayerComparison({ onClose }) {
                 aria-pressed={withMedian}
                 onClick={() => setWithMedian((v) => !v)}
               >
-                Médiane au poste
+                {td("player.cmp.posMedianBtn")}
               </button>
               <label className={c.minutes}>
-                Minutes min.
+                {td("player.cmp.minShort")}
                 <input
                   type="number"
-                  aria-label="Minutes minimum des pairs"
+                  aria-label={td("player.cmp.minPeersAria")}
                   min="0"
                   max="9000"
                   step="90"
@@ -665,7 +705,7 @@ export default function PlayerComparison({ onClose }) {
                 />
               </label>
               <MetricPicker
-                label="Axes et indicateurs"
+                label={td("player.cmp.axesPicker")}
                 value={keys}
                 onChange={(comparisonMetrics) =>
                   r.setSettings({ comparisonMetrics })

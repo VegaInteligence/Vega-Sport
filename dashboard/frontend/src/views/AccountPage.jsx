@@ -6,12 +6,14 @@ import Layout from "../components/Layout.jsx";
 import AccountLetter from "../components/AccountLetter.jsx";
 import { useAccountPage } from "../components/AccountParts.jsx";
 import { Skeleton } from "../components/UI.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 export default function AccountPage() {
   const page = useAccountPage();
+  const { t, td } = useI18n();
   return (
-    <Layout path="/compte" title="Mon compte" hideHeading performanceComparison={false} className="account-page">
-      {!page.ready ? <Skeleton label="Chargement du compte…" lines={4} /> : <AccountLetter page={page} />}
+    <Layout path="/compte" title={t("account.title")} hideHeading performanceComparison={false} className="account-page">
+      {!page.ready ? <Skeleton label={td("account.loading")} lines={4} /> : <AccountLetter page={page} />}
     </Layout>
   );
 }

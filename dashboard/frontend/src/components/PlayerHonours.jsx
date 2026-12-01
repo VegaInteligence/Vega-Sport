@@ -5,6 +5,9 @@ import { useResource } from "../services/resources.js";
 import { playerHonoursResource } from "../services/player-honours.js";
 import { trophyArt } from "../services/trophy-art.js";
 import Icon from "./Icon.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { pluralKey } from "../i18n/engine.js";
+import { localizeHonourGroup } from "../i18n/details-client.js";
 import scout from "./PlayerScout.module.css";
 import st from "./PlayerHonours.module.css";
 
@@ -18,6 +21,7 @@ export function usePlayerHonours(id, name) {
  * seasons, number of titles), the first six then the rest on demand, and the
  * individual awards without art folded underneath. */
 export default function PlayerHonours({ name, result, limit = 6 }) {
+  const { td } = useI18n();
   const [all, setAll] = useState(false);
   const groups = result.value?.groups || [];
   const otherAwards = groups
@@ -34,7 +38,7 @@ export default function PlayerHonours({ name, result, limit = 6 }) {
   if (!trophies.length && !otherAwards.length) {
     if (result.loading)
       return (
-        <Skeleton data-page-loading="" className="player-trophy-loading" label="Chargement du palmarès…" />
+        <Skeleton data-page-loading="" className="player-trophy-loading" label={td("player.honours.loading")} />
       );
     return null;
   }
@@ -43,11 +47,13 @@ export default function PlayerHonours({ name, result, limit = 6 }) {
   return (
     <section
       className="player-trophy-shelf"
-      aria-label={name ? `Palmarès de ${name}` : "Palmarès"}
+      aria-label={name ? td("player.honours.ariaOf", { name }) : td("player.honours.title")}
     >
       <p className={scout.railTitle}>
-        <i className={scout.railName}>Palmarès</i>
-        {titles > 0 && <span>{titles} titre{titles > 1 ? "s" : ""}</span>}
+        <i className={scout.railName}>{td("player.honours.title")}</i>
+        {titles > 0 && (
+          <span>{td(pluralKey("player.honours.titles", titles), { count: titles })}</span>
+        )}
       </p>
       {shown.length > 0 && (
         <ul className={st.list}>
@@ -60,7 +66,14 @@ export default function PlayerHonours({ name, result, limit = 6 }) {
                   <Icon name="trophy" />
                 )}
               </span>
-              <span className={st.what}><b>{item.title}</b><small>{item.group}{item.years ? ` · ${item.years}` : ""}</small></span><em>{item.count > 1 ? `×${item.count}` : ""}</em>
+              <span className={st.what}>
+                <b>{item.title}</b>
+                <small>
+                  {localizeHonourGroup(item.group, td)}
+                  {item.years ? ` · ${item.years}` : ""}
+                </small>
+              </span>
+              <em>{item.count > 1 ? `×${item.count}` : ""}</em>
             </li>
           ))}
         </ul>
@@ -72,12 +85,12 @@ export default function PlayerHonours({ name, result, limit = 6 }) {
           aria-expanded={all}
           onClick={() => setAll((open) => !open)}
         >
-          {all ? "Réduire le palmarès" : `Tout le palmarès (${trophies.length})`}
+          {all ? td("player.honours.collapse") : td("player.honours.expand", { count: trophies.length })}
         </button>
       )}
       {otherAwards.length > 0 && (
         <details className={st.others} open={!trophies.length}>
-          <summary>Autres distinctions ({otherAwards.length})</summary>
+          <summary>{td("player.honours.otherAwards", { count: otherAwards.length })}</summary>
           <ul>
             {otherAwards.map((item, index) => (
               <li key={`${item.title}:${index}`}>
