@@ -778,24 +778,26 @@ class Store:
             )
             self._cache_set("opta", (kind, ident), False)
         elif row:
-            # PN-56p / Fable R4 P1-1: Lock the entity row FOR NO KEY UPDATE (compatible with FK FOR KEY SHARE
-            # from concurrent ranking COPYs, while still serializing against repair FOR NO KEY UPDATE / FOR UPDATE
-            # and merged_into updates!) and reverify live key authority + active root under the lock (Astra R3 P1-3).
+            # Omitted metadata is preserved; explicit source null remains null except required name.
+            if row.get("name", True) is None:
+                row.pop("name")
+            # PN-56p / Fable R4 P1-1 / VAGUE2-4: Lock the entity row FOR NO KEY UPDATE AND read merged_into +
+            # existing column values in ONE SELECT (compatible with FK FOR KEY SHARE from concurrent ranking COPYs,
+            # while still serializing against repair FOR NO KEY UPDATE / FOR UPDATE and merged_into updates!),
+            # then reverify live PitchAPI key authority + Opta ownership in ONE combined provider_ids SELECT!
             follow_merge = kind in ("team", "player") and "merged_into" in self.columns.get(table, ())
+            cols = list(row)
+            select_cols = [sql.Identifier("id")]
             if follow_merge:
-                locked_ent = self.conn.execute(
-                    sql.SQL("SELECT id, merged_into FROM core.{} WHERE id=%s FOR NO KEY UPDATE").format(
-                        sql.Identifier(table)
-                    ),
-                    (ident,),
-                ).fetchone()
-            else:
-                locked_ent = self.conn.execute(
-                    sql.SQL("SELECT id FROM core.{} WHERE id=%s FOR NO KEY UPDATE").format(
-                        sql.Identifier(table)
-                    ),
-                    (ident,),
-                ).fetchone()
+                select_cols.append(sql.Identifier("merged_into"))
+            select_cols.extend(map(sql.Identifier, cols))
+            locked_ent = self.conn.execute(
+                sql.SQL("SELECT {} FROM core.{} WHERE id=%s FOR NO KEY UPDATE").format(
+                    sql.SQL(",").join(select_cols),
+                    sql.Identifier(table),
+                ),
+                (ident,),
+            ).fetchone()
             if locked_ent is None:
                 self._cache_set("key_current", (kind, key), False)
                 return ident
@@ -804,10 +806,27 @@ class Store:
                 self._cache_set("resolve", (kind, key), resolved)
                 self._cache_set("key_current", (kind, key), False)
                 return resolved
-            live_key = self.conn.execute(
-                "SELECT entity_id, is_current FROM core.provider_ids WHERE entity_type=%s AND provider='pitchapi' AND provider_key=%s",
-                (kind, key),
-            ).fetchone()
+            existing_map = dict(zip(cols, locked_ent[2 if follow_merge else 1 :]))
+            check_opta = kind in ("team", "player") and self._has_provenance
+            if check_opta:
+                live_key = self.conn.execute(
+                    """SELECT p.entity_id,
+                              p.is_current,
+                              EXISTS(
+                                SELECT 1 FROM core.provider_ids o
+                                WHERE o.entity_type = p.entity_type
+                                  AND o.entity_id = p.entity_id
+                                  AND o.provider = 'opta' AND o.is_current
+                              )
+                       FROM core.provider_ids p
+                       WHERE p.entity_type=%s AND p.provider='pitchapi' AND p.provider_key=%s""",
+                    (kind, key),
+                ).fetchone()
+            else:
+                live_key = self.conn.execute(
+                    "SELECT p.entity_id, p.is_current, false FROM core.provider_ids p WHERE p.entity_type=%s AND p.provider='pitchapi' AND p.provider_key=%s",
+                    (kind, key),
+                ).fetchone()
             if live_key is None or live_key[0] != ident or not live_key[1]:
                 resolved = ident
                 resolved_cur = False
@@ -828,16 +847,8 @@ class Store:
                 self._cache_set("resolve", (kind, key), resolved)
                 self._cache_set("key_current", (kind, key), resolved_cur)
                 return resolved
-            # Omitted metadata is preserved; explicit source null remains null except required name.
-            if row.get("name", True) is None:
-                row.pop("name")
-            if kind in ("team", "player") and self._has_provenance:
-                is_opta = bool(
-                    self.conn.execute(
-                        "SELECT 1 FROM core.provider_ids WHERE entity_type=%s AND entity_id=%s AND provider='opta' AND is_current",
-                        (kind, ident),
-                    ).fetchone()
-                )
+            if check_opta:
+                is_opta = bool(live_key[2])
                 self._cache_set("opta", (kind, ident), is_opta)
             else:
                 is_opta = False
@@ -851,20 +862,13 @@ class Store:
                         (kind, ident, pitch_name.strip(), pitch_name.strip()),
                     )
             if row:
-                cols = list(row)
-                existing = self.conn.execute(
-                    sql.SQL("SELECT {} FROM core.{} WHERE id=%s").format(
-                        sql.SQL(",").join(map(sql.Identifier, cols)),
-                        sql.Identifier(table),
-                    ),
-                    (ident,),
-                ).fetchone()
                 updates = {}
-                for col_name, cur_val in zip(cols, existing):
+                for col_name, new_val in row.items():
+                    cur_val = existing_map[col_name]
                     if is_opta and cur_val is not None:
                         continue
-                    if row[col_name] != cur_val:
-                        updates[col_name] = row[col_name]
+                    if new_val != cur_val:
+                        updates[col_name] = new_val
                 if updates:
                     changed = True
                     self.conn.execute(
