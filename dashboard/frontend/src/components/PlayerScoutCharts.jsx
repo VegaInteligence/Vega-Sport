@@ -1,23 +1,28 @@
 "use client";
 import React, { useEffect, useId, useRef, useState } from "react";
 import { badgeOverflow, placeBadges } from "../services/curve-badges.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { formatOrdinal } from "../i18n/engine.js";
+import {
+  formatLocalizedNumber,
+  formatMonthShort,
+  formatShortIsoDate,
+} from "../i18n/details-client.js";
 import s from "./PlayerScoutCharts.module.css";
 
 export const chartTokens = s.root;
 
 /* ---------------------------------------------------------------- format */
 
-export function fmt(value, decimals = 0, { signed = false, unit = "" } = {}) {
-  if (value == null || Number.isNaN(value)) return "—";
-  const text = Number(value).toLocaleString("fr-FR", {
-    minimumFractionDigits: decimals,
-    maximumFractionDigits: decimals,
-  });
-  const sign = signed && value > 0 ? "+" : "";
-  return `${sign}${text}${unit ? (unit.startsWith("%") ? " %" : ` ${unit}`) : ""}`;
+export function fmt(
+  value,
+  decimals = 0,
+  { signed = false, unit = "", locale = "fr-FR" } = {},
+) {
+  return formatLocalizedNumber(value, decimals, locale, { signed, unit });
 }
 
-export const ordinal = (rank) => (rank === 1 ? "1er" : `${rank}e`);
+export const ordinal = (rank, lang = "fr") => formatOrdinal(rank, lang);
 
 /* ------------------------------------------------------------------ tone */
 
@@ -39,12 +44,11 @@ export function PercentileBadge({
   label,
   title,
 }) {
+  const { td } = useI18n();
   return (
     <span
       className={`${s.badge} ${toneClass(value)} ${className}`}
-      title={
-        title ?? `Centile ${value} : meilleur que ${value} % de la cohorte`
-      }
+      title={title ?? td("player.chart.badgeTitle", { value })}
     >
       {label ?? `${prefix}${value}`}
     </span>
@@ -60,7 +64,8 @@ export function PercentileBar({ value }) {
   );
 }
 
-export function ToneLegend({ label = "Centile" }) {
+export function ToneLegend({ label }) {
+  const { td } = useI18n();
   const steps = [
     [90, "≥ 80"],
     [70, "60–79"],
@@ -70,7 +75,7 @@ export function ToneLegend({ label = "Centile" }) {
   ];
   return (
     <div className={s.legend}>
-      <span>{label}</span>
+      <span>{label ?? td("player.chart.percentile")}</span>
       {steps.map(([value, text]) => (
         <span key={text} className={toneClass(value)}>
           <i className={s.swatch} />
@@ -239,6 +244,7 @@ const cap = (width) => ({ "--chart-cap": `${Math.round(width)}px` });
 
 export function PercentilePizza({ items, cohort, size = 560, grow = GROW }) {
   const t = useTip();
+  const { td, lang, locale } = useI18n();
   const [active, setActive] = useState(null);
   const c = size / 2,
     r0 = size * 0.065,
@@ -250,7 +256,7 @@ export function PercentilePizza({ items, cohort, size = 560, grow = GROW }) {
       <svg
         viewBox={`0 0 ${size} ${size}`}
         role="img"
-        aria-label="Centiles au poste par indicateur"
+        aria-label={td("player.chart.pizzaAria")}
       >
         {[25, 50, 75, 100].map((p) => (
           <circle
@@ -280,18 +286,22 @@ export function PercentilePizza({ items, cohort, size = 560, grow = GROW }) {
               title={item.label}
               rows={[
                 [
-                  "Valeur / 90",
+                  td("player.chart.valPer90"),
                   fmt(item.value, item.decimals, {
                     signed: item.signed,
                     unit: item.unit,
+                    locale,
                   }),
                 ],
-                ["Centile", ranked ? item.percentile : "non classé"],
+                [
+                  td("player.chart.percentile"),
+                  ranked ? item.percentile : td("player.chart.unrankedLower"),
+                ],
                 ...(item.rank
                   ? [
                       [
-                        "Rang",
-                        `${ordinal(item.rank)} / ${item.peers || cohort}`,
+                        td("player.chart.rank"),
+                        `${formatOrdinal(item.rank, lang)} / ${item.peers || cohort}`,
                       ],
                     ]
                   : []),
@@ -305,7 +315,14 @@ export function PercentilePizza({ items, cohort, size = 560, grow = GROW }) {
               {...tipHandlers(t, content, (on) =>
                 setActive(on ? item.key : null),
               )}
-              aria-label={`${item.label} : ${ranked ? `centile ${item.percentile}` : "non classé"}`}
+              aria-label={
+                ranked
+                  ? td("player.chart.pizzaItemAria", {
+                      label: item.label,
+                      value: item.percentile,
+                    })
+                  : td("player.chart.pizzaItemUnranked", { label: item.label })
+              }
               style={{ outline: "none" }}
             >
               <path
@@ -351,6 +368,7 @@ export function PercentilePizza({ items, cohort, size = 560, grow = GROW }) {
 
 export function RadarChart({ axes, series, size = 420, showValues = true }) {
   const t = useTip();
+  const { td } = useI18n();
   const [active, setActive] = useState(null);
   const c = size / 2,
     r = size * 0.32;
@@ -364,7 +382,7 @@ export function RadarChart({ axes, series, size = 420, showValues = true }) {
       <svg
         viewBox={`0 0 ${size} ${size}`}
         role="img"
-        aria-label="Profil par dimension"
+        aria-label={td("player.chart.radarAria")}
       >
         {[25, 50, 75, 100].map((p) => (
           <polygon
@@ -462,27 +480,28 @@ export function RadarChart({ axes, series, size = 420, showValues = true }) {
 
 export function DistributionStrip({ metric, showLabels = true }) {
   const t = useTip();
+  const { td, locale } = useI18n();
   const [p10, p25, p50, p75, p90] = metric.dist;
   const pad = (p90 - p10) * 0.14;
   const lo = Math.min(p10, metric.value) - pad,
     hi = Math.max(p90, metric.value) + pad;
   const pos = (v) => `${((v - lo) / (hi - lo)) * 100}%`;
-  const f = (v) => fmt(v, metric.decimals, { signed: metric.signed });
+  const f = (v) => fmt(v, metric.decimals, { signed: metric.signed, locale });
   // Keep the median label; drop an outer label that would collide with it.
   const room = (a, b) => Math.abs((a - b) / (hi - lo)) >= 0.3;
   const labels = [
     ...(room(p10, p50) ? [["P10", p10]] : []),
-    ["Méd.", p50],
+    [td("player.chart.medShort"), p50],
     ...(room(p90, p50) ? [["P90", p90]] : []),
   ];
   const content = (
     <TipBody
       title={metric.label}
       rows={[
-        ["Joueur", f(metric.value)],
+        [td("player.chart.player"), f(metric.value)],
         ["P90", f(p90)],
         ["P75", f(p75)],
-        ["Médiane", f(p50)],
+        [td("player.chart.median"), f(p50)],
         ["P25", f(p25)],
         ["P10", f(p10)],
       ]}
@@ -494,7 +513,11 @@ export function DistributionStrip({ metric, showLabels = true }) {
         <div
           className={s.stripTrack}
           {...tipHandlers(t, content)}
-          aria-label={`${metric.label} : ${f(metric.value)}, médiane ${f(p50)}`}
+          aria-label={td("player.chart.stripAria", {
+            label: metric.label,
+            value: f(metric.value),
+            median: f(p50),
+          })}
           style={{ outline: "none" }}
         >
           <div
@@ -550,14 +573,15 @@ function PitchLines() {
 }
 
 export function PositionsPitch({ positions, total }) {
-  const t = useTip();
+  const tip = useTip();
+  const { t, td, locale } = useI18n();
   const max = Math.max(...positions.map((p) => p.minutes));
   return (
-    <div className={s.chart} ref={t.ref} style={cap(600)}>
+    <div className={s.chart} ref={tip.ref} style={cap(600)}>
       <svg
         viewBox="0 0 105 68"
         role="img"
-        aria-label="Postes occupés, attaque vers la droite"
+        aria-label={td("player.chart.positionsPitchAria")}
       >
         <PitchLines />
         <text
@@ -567,7 +591,7 @@ export function PositionsPitch({ positions, total }) {
           fontSize="2.6"
           fill="var(--muted-light)"
         >
-          Sens du jeu →
+          {td("player.chart.direction")}
         </text>
         {positions.map((p) => {
           const x = (p.x / 100) * 105,
@@ -578,15 +602,18 @@ export function PositionsPitch({ positions, total }) {
             <TipBody
               title={p.label}
               rows={[
-                ["Minutes", fmt(p.minutes)],
-                ["Part du temps", `${share} %`],
+                [t("report.minutes"), formatLocalizedNumber(p.minutes, 0, locale)],
+                [
+                  td("player.chart.timeShare"),
+                  formatLocalizedNumber(share, 0, locale, { unit: "%" }),
+                ],
               ]}
             />
           );
           return (
             <g
               key={p.code}
-              {...tipHandlers(t, content)}
+              {...tipHandlers(tip, content)}
               style={{ outline: "none" }}
             >
               <circle
@@ -612,12 +639,13 @@ export function PositionsPitch({ positions, total }) {
           );
         })}
       </svg>
-      <Tip tip={t.tip} />
+      <Tip tip={tip.tip} />
     </div>
   );
 }
 
 export function HeatmapPitch({ grid }) {
+  const { td } = useI18n();
   const rows = grid.length,
     cols = grid[0].length;
   const max = Math.max(...grid.flat());
@@ -628,7 +656,7 @@ export function HeatmapPitch({ grid }) {
       <svg
         viewBox="0 0 105 68"
         role="img"
-        aria-label="Zones de présence, attaque vers la droite"
+        aria-label={td("player.chart.heatmapAria")}
       >
         <PitchLines />
         {grid.map((row, y) =>
@@ -653,15 +681,16 @@ export function HeatmapPitch({ grid }) {
 
 /* ------------------------------------------------------------- shot map */
 
-const SHOT_LABELS = {
-  goal: "But",
-  saved: "Arrêté",
-  off: "Non cadré",
-  blocked: "Contré",
+const SHOT_KEYS = {
+  goal: "player.chart.shotGoal",
+  saved: "player.chart.shotSaved",
+  off: "player.chart.shotOff",
+  blocked: "player.chart.shotBlocked",
 };
 
 export function ShotMap({ shots }) {
   const t = useTip();
+  const { td, locale } = useI18n();
   const line = {
     fill: "none",
     stroke: "var(--mq-pitch-line)",
@@ -672,7 +701,7 @@ export function ShotMap({ shots }) {
       <svg
         viewBox="0 0 68 40"
         role="img"
-        aria-label="Carte des tirs, taille selon les xG"
+        aria-label={td("player.chart.shotMapAria")}
       >
         <rect x="0" y="0" width="68" height="40" fill="var(--mq-pitch)" />
         <rect x="0.5" y="0.5" width="67" height="39" {...line} />
@@ -694,10 +723,10 @@ export function ShotMap({ shots }) {
             const goal = shot.outcome === "goal";
             const content = (
               <TipBody
-                title={SHOT_LABELS[shot.outcome]}
+                title={SHOT_KEYS[shot.outcome] ? td(SHOT_KEYS[shot.outcome]) : shot.outcome}
                 rows={[
-                  ["xG", fmt(shot.xg, 2)],
-                  ["Distance", `${shot.x} m`],
+                  ["xG", formatLocalizedNumber(shot.xg, 2, locale)],
+                  [td("player.chart.distance"), `${shot.x} m`],
                 ]}
               />
             );
@@ -730,32 +759,15 @@ export function ShotMap({ shots }) {
 
 /* ------------------------------------------------------ injury timeline */
 
-const MONTHS = [
-  "Juil",
-  "Août",
-  "Sep",
-  "Oct",
-  "Nov",
-  "Déc",
-  "Jan",
-  "Fév",
-  "Mar",
-  "Avr",
-  "Mai",
-  "Juin",
-];
+const SEASON_MONTH_INDEXES = [6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 4, 5];
 const day = 86400000;
 const parse = (value) => new Date(`${value}T00:00:00Z`).getTime();
-export const dateFr = (value) =>
-  new Date(`${value}T00:00:00Z`).toLocaleDateString("fr-FR", {
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-    timeZone: "UTC",
-  });
+export const dateFr = (value, locale = "fr-FR") =>
+  formatShortIsoDate(value, locale);
 
 export function InjuryTimeline({ seasons, injuries }) {
   const t = useTip();
+  const { td, locale } = useI18n();
   return (
     <div className={s.chart} ref={t.ref}>
       <div
@@ -775,9 +787,9 @@ export function InjuryTimeline({ seasons, injuries }) {
             fontSize: "var(--text-2xs)",
           }}
         >
-          {MONTHS.map((month) => (
-            <span key={month} style={{ textAlign: "center" }}>
-              {month}
+          {SEASON_MONTH_INDEXES.map((m) => (
+            <span key={m} style={{ textAlign: "center" }}>
+              {formatMonthShort(m, locale)}
             </span>
           ))}
         </div>
@@ -811,10 +823,12 @@ export function InjuryTimeline({ seasons, injuries }) {
                     <TipBody
                       title={item.label}
                       rows={[
-                        ["Du", dateFr(item.start)],
-                        ["Au", dateFr(item.end)],
-                        ["Durée", `${length} j`],
-                        ...(item.missed != null ? [["Matchs manqués", item.missed]] : []),
+                        [td("player.filter.from"), formatShortIsoDate(item.start, locale)],
+                        [td("player.filter.to"), formatShortIsoDate(item.end, locale)],
+                        [td("player.chart.duration"), td("player.tile.daysShort", { count: length })],
+                        ...(item.missed != null
+                          ? [[td("player.chart.missedMatches"), item.missed]]
+                          : []),
                       ]}
                     />
                   );
@@ -822,7 +836,10 @@ export function InjuryTimeline({ seasons, injuries }) {
                     <div
                       key={item.start}
                       {...tipHandlers(t, content)}
-                      aria-label={`${item.label}, ${length} jours`}
+                      aria-label={td("player.chart.injuryBarAria", {
+                        label: item.label,
+                        days: length,
+                      })}
                       style={{
                         position: "absolute",
                         top: 3,
@@ -890,20 +907,6 @@ function useScale(ref, width, wanted) {
 /* ---------------------------------------------------- calendar columns */
 
 const DAY_MS = 86_400_000;
-const MONTH_NAMES = [
-  "janv.",
-  "févr.",
-  "mars",
-  "avr.",
-  "mai",
-  "juin",
-  "juil.",
-  "août",
-  "sept.",
-  "oct.",
-  "nov.",
-  "déc.",
-];
 const dayOf = (iso) => Date.parse(`${String(iso).slice(0, 10)}T00:00:00Z`);
 const monthStart = (time, step = 0) => {
   const d = new Date(time);
@@ -925,6 +928,7 @@ export function CalendarColumns({
   ariaLabel,
 }) {
   const t = useTip();
+  const { td, locale } = useI18n();
   const [width, setWidth] = useState(0);
   const [active, setActive] = useState(null);
   useEffect(() => {
@@ -1037,7 +1041,7 @@ export function CalendarColumns({
               textAnchor="end"
               className={s.axisMuted}
             >
-              {`${windowDays} j`}
+              {td("player.tile.daysShort", { count: windowDays })}
             </text>
           </g>
         )}
@@ -1079,7 +1083,7 @@ export function CalendarColumns({
             y={height - 5}
             className={s.axisText}
           >
-            {MONTH_NAMES[new Date(label.at).getUTCMonth()]}
+            {formatMonthShort(new Date(label.at).getUTCMonth(), locale)}
           </text>
         ))}
         {gaps.map((gap) => (
@@ -1092,8 +1096,8 @@ export function CalendarColumns({
             className={s.axisMuted}
           >
             {gap.x1 - gap.x0 >= 128
-              ? `${gap.days} jours sans jouer`
-              : `${gap.days} j`}
+              ? td("player.chart.daysWithoutPlaying", { days: gap.days })
+              : td("player.tile.daysShort", { count: gap.days })}
           </text>
         ))}
         {active != null && (
@@ -1166,7 +1170,7 @@ export function LineChart({
   ticks,
   height = 200,
   width = 640,
-  format = (v) => fmt(v),
+  format,
   tip,
   reference,
   area = true,
@@ -1179,6 +1183,8 @@ export function LineChart({
   badges = [],
 }) {
   const t = useTip();
+  const { td, locale } = useI18n();
+  const formatVal = format || ((v) => formatLocalizedNumber(v, 0, locale));
   const scale = useScale(t.ref, width, badges.length > 0);
   const [active, setActive] = useState(null);
   // Room beside the axis for a badge on the first point.
@@ -1227,7 +1233,10 @@ export function LineChart({
     tip ? (
       tip(points[i], i)
     ) : (
-      <TipBody title={points[i].x} rows={[["Valeur", format(points[i].y)]]} />
+      <TipBody
+        title={points[i].x}
+        rows={[[td("player.chart.value"), formatVal(points[i].y)]]}
+      />
     );
   const pick = (event) => {
     const box = event.currentTarget.ownerSVGElement.getBoundingClientRect();
@@ -1263,7 +1272,7 @@ export function LineChart({
               textAnchor="end"
               className={s.axisText}
             >
-              {format(v)}
+              {formatVal(v)}
             </text>
           </g>
         ))}
@@ -1435,6 +1444,7 @@ export function LineChart({
 
 export function SegmentBar({ items, format }) {
   const t = useTip();
+  const { td, locale } = useI18n();
   const total = items.reduce((sum, item) => sum + item.value, 0);
   const shade = (i) =>
     `color-mix(in srgb, var(--accent) ${30 + (70 * i) / Math.max(1, items.length - 1)}%, var(--surface))`;
@@ -1450,8 +1460,11 @@ export function SegmentBar({ items, format }) {
               <TipBody
                 title={`${item.label} (${item.range})`}
                 rows={[
-                  ["Distance / 90", format(item.value)],
-                  ["Part", `${Math.round((item.value / total) * 100)} %`],
+                  [td("player.chart.distPer90"), format(item.value)],
+                  [
+                    td("player.chart.share"),
+                    formatLocalizedNumber(Math.round((item.value / total) * 100), 0, locale, { unit: "%" }),
+                  ],
                 ]}
               />,
             )}
@@ -1478,6 +1491,7 @@ export function SegmentBar({ items, format }) {
 /* ---------------------------------------------------------------- gauge */
 
 export function Gauge({ value, label, size = 180 }) {
+  const { td } = useI18n();
   const c = size / 2,
     r = size * 0.4;
   const a0 = Math.PI * 0.8,
@@ -1492,7 +1506,7 @@ export function Gauge({ value, label, size = 180 }) {
     <svg
       viewBox={`0 0 ${size} ${size * 0.86}`}
       role="img"
-      aria-label={`${label} : ${value} sur 100`}
+      aria-label={td("player.chart.gaugeAria", { label, value })}
       style={{ display: "block", width: "100%", height: "auto" }}
     >
       <path

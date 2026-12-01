@@ -1,7 +1,8 @@
-import { gzip } from "node:zlib";
+import { brotliCompress, constants as zlibConstants, gzip } from "node:zlib";
 import { promisify } from "node:util";
 
-const compress = promisify(gzip);
+const compressGzip = promisify(gzip);
+const compressBrotli = promisify(brotliCompress);
 const limit = 6 * 1024 * 1024;
 const cors = {
   "access-control-allow-origin": "*",
@@ -21,18 +22,22 @@ const fail = (statusCode, body, extra = {}) => ({
     ...extra,
   },
 });
-function supportsGzip(header) {
-  const weights = new Map(
-    (header || "")
-      .toLowerCase()
-      .split(",")
-      .map((s) => {
-        const [coding, ...params] = s.trim().split(/\s*;\s*/);
-        const q = params.find((p) => p.startsWith("q="));
-        return [coding, q === undefined ? 1 : Number(q.slice(2))];
-      }),
-  );
-  return (weights.get("gzip") ?? weights.get("*") ?? 0) > 0;
+function negotiateEncoding(header) {
+  if (!header) return null;
+  const weights = new Map();
+  for (const part of String(header).toLowerCase().split(",")) {
+    const [coding, ...params] = part.trim().split(/\s*;\s*/);
+    if (!coding) continue;
+    const qParam = params.find((p) => p.startsWith("q="));
+    const q = qParam === undefined ? 1 : Number(qParam.slice(2));
+    if (Number.isNaN(q) || q < 0) continue;
+    weights.set(coding, q);
+  }
+  const wildcard = weights.get("*") ?? 0;
+  const br = weights.has("br") ? weights.get("br") : wildcard;
+  const gz = weights.has("gzip") ? weights.get("gzip") : wildcard;
+  if (br <= 0 && gz <= 0) return null;
+  return br >= gz ? "br" : "gzip";
 }
 /**
  * What the distribution is told. A public answer may be served from the copy the
@@ -115,13 +120,24 @@ export const adapt = (route) => async (event) => {
       headers["content-type"] || "",
     ) && !headers["content-encoding"];
   let bytes = Buffer.from(await res.arrayBuffer());
-  if (
-    textual &&
-    bytes.length >= 1024 &&
-    supportsGzip(request.headers.get("accept-encoding"))
-  ) {
-    bytes = await compress(bytes, { level: 4 });
+  const encoding =
+    textual && bytes.length >= 1024
+      ? negotiateEncoding(request.headers.get("accept-encoding"))
+      : null;
+  if (encoding === "br") {
+    bytes = await compressBrotli(bytes, {
+      params: {
+        [zlibConstants.BROTLI_PARAM_QUALITY]: 5,
+        [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
+        [zlibConstants.BROTLI_PARAM_SIZE_HINT]: bytes.length,
+      },
+    });
+    headers["content-encoding"] = "br";
+  } else if (encoding === "gzip") {
+    bytes = await compressGzip(bytes, { level: 4 });
     headers["content-encoding"] = "gzip";
+  }
+  if (encoding) {
     headers["content-length"] = String(bytes.length);
     headers.vary = headers.vary
       ? headers.vary + ", Accept-Encoding"
@@ -133,7 +149,21 @@ export const adapt = (route) => async (event) => {
     return fail(502, "Response exceeds transport limit");
   out.isBase64Encoded = !textual || Boolean(headers["content-encoding"]);
   out.body = bytes.toString(out.isBase64Encoded ? "base64" : "utf8");
-  if (Buffer.byteLength(JSON.stringify(out)) > limit - 1024)
+  const maxEnvelope = limit - 1024;
+  const envelopeBase = Buffer.byteLength(
+    JSON.stringify({
+      statusCode: out.statusCode,
+      headers: out.headers,
+      body: "",
+      isBase64Encoded: out.isBase64Encoded,
+    }),
+  );
+  const bodyEncodedBytes = out.isBase64Encoded
+    ? out.body.length
+    : envelopeBase + out.body.length * 6 <= maxEnvelope
+      ? out.body.length * 6
+      : Buffer.byteLength(JSON.stringify(out.body)) - 2;
+  if (envelopeBase + bodyEncodedBytes > maxEnvelope)
     return fail(502, "Response exceeds transport limit");
   return out;
 };

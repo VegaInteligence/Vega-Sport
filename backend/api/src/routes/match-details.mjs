@@ -15,14 +15,19 @@
  *   heatmap players by side then actions (the source's ties are in no stated order);
  * - a substitute's pitch position is 0, as the source sends it;
  * - head-to-head meetings name the teams without their crests, as the source does;
- * - a family that was not collected, or that the source said was unavailable, is a 404.
+ * - a family that was not collected, or that the source said was unavailable, is a 404;
+ * - each line-up player carries `image_url`, his photo in the base or null, which the source
+ *   does not send (FAILURE_MODES § 67).
  *
  * GET /api/matches/{id}/lineups/probable — our probable eleven of each side of a match not started
  * (vega/probable.py, FAILURE_MODES §61), read from api.match_probable_lineups (176): a side not
  * computed is null; a match not `not_started`, or with no side computed, is a 404.
  */
 import { createHash } from "node:crypto";
+import { float } from "../db.mjs";
 import { matchesEtag, reject, send, validateParams } from "../http.mjs";
+import { createDataVersions } from "../data-versions.mjs";
+import { finishedMatchTtl } from "./matches.mjs";
 import * as F from "../match-families.mjs";
 
 const ROUTE = /^\/api\/matches\/(m_(?:[A-Za-z0-9]{6}|v\d{7}))(\/(?:lineups\/probable|lineups|events|shots|stats|players|players\/(?:halves|display)|momentum|advanced|advanced\/players|advanced\/network|heatmaps|h2h))?$/;
@@ -54,31 +59,82 @@ const APPEARANCE_STATS = {
 };
 const displayColumns = Object.entries(APPEARANCE_STATS).map(([key, column]) => `a.${column} AS ${key}`).join(",");
 const byPlayer = (rows) => new Map(rows.map((row) => [row.player_id, row]));
+const tsDate = (v) => (v == null ? null : v instanceof Date ? v : new Date(v));
 
-async function displayPlayerRows(read, f, rows) {
-  if (f.status !== "finished") return rows;
-  const at = [f.season_id, f.match_id];
-  const [appearances, carries] = await Promise.all([
-    read(`SELECT a.player_id,${displayColumns} FROM api.player_appearances a
-          WHERE a.season_id=$1 AND a.match_id=$2 AND a.minutes>0`, at),
-    f.advanced_players === "ok"
-      ? read(`SELECT player_id,take_ons,take_ons_won FROM api.match_player_advanced_rows ${where}`, at)
-      : [],
-  ]);
+const LINEUPS_BODY_SQL = `SELECT
+  coalesce((SELECT json_agg(row_to_json(t) ORDER BY t.side DESC) FROM api.match_lineup_rows t WHERE t.season_id=$1 AND t.match_id=$2), '[]'::json) AS teams,
+  coalesce((SELECT json_agg(row_to_json(p)) FROM (
+    SELECT l.*, pp.image_url FROM api.match_lineup_player_rows l
+    LEFT JOIN api.player_identities pp ON pp.player_key = api.internal_id('player', l.player_id)
+    WHERE l.season_id=$1 AND l.match_id=$2
+  ) p), '[]'::json) AS players`;
+
+const STATS_BODY_SQL = `SELECT
+  coalesce((SELECT json_agg(row_to_json(s)) FROM api.match_team_stat_rows s WHERE s.season_id=$1 AND s.match_id=$2), '[]'::json) AS stats,
+  coalesce((SELECT json_agg(row_to_json(p)) FROM api.match_team_pressing_rows p WHERE p.season_id=$1 AND p.match_id=$2), '[]'::json) AS pressing`;
+
+const PLAYERS_BODY_SQL = `SELECT
+  coalesce((SELECT json_agg(row_to_json(r)) FROM (
+    SELECT r.*, CASE WHEN g.minutes>=20 OR abs(g.match_index)>=1 THEN g.grade END AS grade
+    FROM api.match_player_stat_rows r LEFT JOIN api.match_grades g
+      ON g.edition_season=r.season_id AND g.match_key=r.match_id AND g.player_id=r.player_public_id
+    WHERE r.season_id=$1 AND r.match_id=$2
+  ) r), '[]'::json) AS rows,
+  coalesce((SELECT json_agg(json_build_object('player_id', l.player_id, 'is_starter', l.is_starter, 'lineup_order', l.lineup_order))
+    FROM api.match_lineup_player_rows l WHERE l.season_id=$1 AND l.match_id=$2), '[]'::json) AS lineup`;
+
+const PLAYERS_DISPLAY_FINISHED_SQL = `SELECT
+  coalesce((SELECT json_agg(row_to_json(r)) FROM (
+    SELECT r.*, CASE WHEN g.minutes>=20 OR abs(g.match_index)>=1 THEN g.grade END AS grade
+    FROM api.match_player_stat_rows r LEFT JOIN api.match_grades g
+      ON g.edition_season=r.season_id AND g.match_key=r.match_id AND g.player_id=r.player_public_id
+    WHERE r.season_id=$1 AND r.match_id=$2
+  ) r), '[]'::json) AS rows,
+  coalesce((SELECT json_agg(json_build_object('player_id', l.player_id, 'is_starter', l.is_starter, 'lineup_order', l.lineup_order))
+    FROM api.match_lineup_player_rows l WHERE l.season_id=$1 AND l.match_id=$2), '[]'::json) AS lineup,
+  coalesce((SELECT json_agg(row_to_json(a)) FROM (
+    SELECT a.player_id,${displayColumns} FROM api.player_appearances a
+    WHERE a.season_id=$1 AND a.match_id=$2 AND a.minutes>0
+  ) a), '[]'::json) AS appearances,
+  coalesce((SELECT json_agg(json_build_object('player_id', c.player_id, 'take_ons', c.take_ons, 'take_ons_won', c.take_ons_won))
+    FROM api.match_player_advanced_rows c WHERE $3::boolean AND c.season_id=$1 AND c.match_id=$2), '[]'::json) AS carries`;
+
+const HALVES_BODY_SQL = `SELECT
+  coalesce((SELECT json_agg(row_to_json(r)) FROM api.match_player_half_rows r WHERE r.season_id=$1 AND r.match_id=$2), '[]'::json) AS rows,
+  coalesce((SELECT json_agg(json_build_object('player_id', l.player_id, 'is_starter', l.is_starter, 'lineup_order', l.lineup_order))
+    FROM api.match_lineup_player_rows l WHERE l.season_id=$1 AND l.match_id=$2), '[]'::json) AS lineup`;
+
+const H2H_BODY_SQL = `SELECT h.*,
+  coalesce((SELECT json_agg(row_to_json(m) ORDER BY m.seq) FROM api.match_h2h_meeting_rows m WHERE m.season_id=$1 AND m.match_id=$2), '[]'::json) AS meetings
+FROM api.match_h2h_rows h WHERE h.season_id=$1 AND h.match_id=$2`;
+
+// A match's pass networks, its three families in one statement (GH141): each view's rows as
+// row_to_json gives them (the columns SELECT * gave), bound to the match's season and match as
+// the three statements were. Their reals are made the numbers the typed rows gave (`float`).
+const NETWORK_SQL = `SELECT
+  (SELECT coalesce(json_agg(t),'[]'::json) FROM api.match_network_rows t WHERE t.season_id=$1 AND t.match_id=$2) AS teams,
+  (SELECT coalesce(json_agg(n),'[]'::json) FROM api.match_network_node_rows n WHERE n.season_id=$1 AND n.match_id=$2) AS nodes,
+  (SELECT coalesce(json_agg(e),'[]'::json) FROM api.match_network_edge_rows e WHERE e.season_id=$1 AND e.match_id=$2) AS edges`;
+const reals = (names) => (row) => {
+  for (const name of names) row[name] = float(row[name]);
+  return row;
+};
+
+function mergeDisplayPlayerRows(rows, appearances, carries) {
   const published = byPlayer(appearances);
   const advanced = byPlayer(carries);
   return rows.map((row) => {
     if (!(row.minutes_played > 0)) return row;
     const display = { ...row };
-    const carries = advanced.get(row.player_id);
+    const carry = advanced.get(row.player_id);
     // Keep the base pair when published. Only complete a partial pair when both feeds
     // agree on the component already present.
-    if (Number.isInteger(carries?.take_ons_won) && Number.isInteger(carries.take_ons) &&
-        carries.take_ons_won >= 0 && carries.take_ons_won <= carries.take_ons &&
-        (row.dribbles_succeeded == null || row.dribbles_succeeded === carries.take_ons_won) &&
-        (row.dribbles_total == null || row.dribbles_total === carries.take_ons)) {
-      display.dribbles_succeeded ??= carries.take_ons_won;
-      display.dribbles_total ??= carries.take_ons;
+    if (Number.isInteger(carry?.take_ons_won) && Number.isInteger(carry.take_ons) &&
+        carry.take_ons_won >= 0 && carry.take_ons_won <= carry.take_ons &&
+        (row.dribbles_succeeded == null || row.dribbles_succeeded === carry.take_ons_won) &&
+        (row.dribbles_total == null || row.dribbles_total === carry.take_ons)) {
+      display.dribbles_succeeded ??= carry.take_ons_won;
+      display.dribbles_total ??= carry.take_ons;
     }
     for (const [key, value] of Object.entries(published.get(row.player_id) || {})) {
       if (key !== "player_id" && value != null) display[key] ??= value;
@@ -93,10 +149,8 @@ async function body(read, f, suffix, params) {
     case "":
       return F.matchBody(f);
     case "/lineups": {
-      const [teams, players] = await Promise.all([
-        read(`SELECT * FROM api.match_lineup_rows ${where} ORDER BY side DESC`, at),
-        read(`SELECT * FROM api.match_lineup_player_rows ${where}`, at),
-      ]);
+      // Each player's photo (FAILURE_MODES § 67): read with the line-up in one batched statement.
+      const [{ teams, players }] = await read(LINEUPS_BODY_SQL, at);
       return F.lineupsBody(f, teams, players);
     }
     case "/events":
@@ -104,10 +158,7 @@ async function body(read, f, suffix, params) {
     case "/shots":
       return F.shotsBody(f.id, await read(`SELECT * FROM api.match_shot_rows ${where} ORDER BY shot_no`, at));
     case "/stats": {
-      const [stats, pressing] = await Promise.all([
-        read(`SELECT * FROM api.match_team_stat_rows ${where}`, at),
-        read(`SELECT * FROM api.match_team_pressing_rows ${where}`, at),
-      ]);
+      const [{ stats, pressing }] = await read(STATS_BODY_SQL, at);
       // A team's pressing and territory figures of a period (092), beside its other statistics.
       const rows = stats.map((r) => ({ ...r, ...pressing.find((p) => p.team_id === r.team_id && p.period_name === r.period_name) }));
       return {
@@ -119,21 +170,17 @@ async function body(read, f, suffix, params) {
     case "/players":
     case "/players/display":
     case "/players/halves": {
-      const [rows, lineup] = await Promise.all([
-        // The whole match's rows carry each player's Vega grade (the halves have none), shown by
-        // every reader's one rule: from 20 minutes, or below them when |z| >= 1 (performance.mjs
-        // SHOWN, rankings.mjs GRADE_MINUTES, api.player_appearances; FAILURE_MODES §38).
-        suffix !== "/players/halves"
-          ? read(`SELECT r.*,CASE WHEN g.minutes>=20 OR abs(g.match_index)>=1 THEN g.grade END AS grade
-             FROM api.match_player_stat_rows r LEFT JOIN api.match_grades g
-               ON g.edition_season=r.season_id AND g.match_key=r.match_id AND g.player_id=r.player_public_id
-             WHERE r.season_id=$1 AND r.match_id=$2`, at)
-          : read(`SELECT * FROM api.match_player_half_rows ${where}`, at),
-        read(`SELECT player_id,is_starter,lineup_order FROM api.match_lineup_player_rows ${where}`, at),
-      ]);
+      // The whole match's rows carry each player's Vega grade (the halves have none), shown by
+      // every reader's one rule: from 20 minutes, or below them when |z| >= 1 (performance.mjs
+      // SHOWN, rankings.mjs GRADE_MINUTES, api.player_appearances; FAILURE_MODES §38).
+      if (suffix === "/players/display" && f.status === "finished") {
+        const [{ rows, lineup, appearances, carries }] = await read(PLAYERS_DISPLAY_FINISHED_SQL, [...at, f.advanced_players === "ok"]);
+        return F.playersBody(mergeDisplayPlayerRows(rows, appearances, carries), F.playerOrder(f, lineup));
+      }
+      const [{ rows, lineup }] = await read(suffix === "/players/halves" ? HALVES_BODY_SQL : PLAYERS_BODY_SQL, at);
       const order = F.playerOrder(f, lineup);
       if (suffix === "/players/halves") return F.halvesBody(f.id, rows, order);
-      return F.playersBody(suffix === "/players/display" ? await displayPlayerRows(read, f, rows) : rows, order);
+      return F.playersBody(rows, order);
     }
     case "/momentum":
       return F.momentumBody(f.id, await read(`SELECT * FROM api.match_momentum_rows ${where} ORDER BY minute`, at));
@@ -142,21 +189,20 @@ async function body(read, f, suffix, params) {
     case "/advanced/players":
       return F.advancedPlayersBody(f.id, await read(`SELECT * FROM api.match_player_advanced_rows ${where}`, at));
     case "/advanced/network": {
-      const [teams, nodes, edges] = await Promise.all([
-        read(`SELECT * FROM api.match_network_rows ${where}`, at),
-        read(`SELECT * FROM api.match_network_node_rows ${where}`, at),
-        read(`SELECT * FROM api.match_network_edge_rows ${where}`, at),
-      ]);
-      return F.networkBody(f, teams, nodes, edges);
+      const [{ teams, nodes, edges }] = await read(NETWORK_SQL, at);
+      return F.networkBody(
+        f,
+        teams.map(reals(["window_until_s", "centralization"])),
+        nodes.map(reals(["avg_x", "avg_y", "betweenness", "clustering"])),
+        edges,
+      );
     }
     case "/heatmaps":
       return F.heatmapsBody(f.id, await read(`SELECT * FROM api.match_heatmap_rows ${where}`, at), params.get("frame") || "acting_ltr");
     case "/h2h": {
-      const [[h], meetings] = await Promise.all([
-        read(`SELECT * FROM api.match_h2h_rows ${where}`, at),
-        read(`SELECT * FROM api.match_h2h_meeting_rows ${where} ORDER BY seq`, at),
-      ]);
+      const [h] = await read(H2H_BODY_SQL, at);
       if (!h) missing();
+      const meetings = h.meetings.map((m) => ({ ...m, kickoff_at: tsDate(m.kickoff_at) }));
       return F.h2hBody(f, h, meetings);
     }
   }
@@ -194,7 +240,39 @@ async function probable(read, req, id, params) {
   return send(req, { data: F.probableLineupsBody(f, sides, players) }, 200, { etag, ttl: 15 });
 }
 
-export function createMatchDetailRoute(read) {
+// GET /api/matches/{id}/players/display (FAILURE_MODES_OPTIMISATIONS.md GH137A): its published zeros change without a new
+// match revision, so it is validated by the data versions of what it reads; 60 s once the match is finished, 15 s before.
+// Its body ({ data }) and the content of its former tag (W/"match-display-<SHA-256 of data>") are unchanged.
+export const FIXTURE_SQL = `SELECT f.*,c.* FROM api.fixtures f LEFT JOIN api.match_family_coverage c ON c.season_id=f.season_id AND c.match_id=f.match_id
+       WHERE f.match_id=api.internal_id('match',$1)`;
+export const DISPLAY_SPEC = {
+  family: "match-display", data: true, ttl: [3600, 120, 15], maxBytes: 2 * 1024 * 1024,
+  reads: ["api.fixtures", "api.match_family_coverage", "api.internal_id", "api.match_player_stat_rows", "api.match_grades",
+    "api.match_lineup_player_rows", "api.player_appearances", "api.match_player_advanced_rows"],
+  former: (content) => `W/"match-display-${content}"`,
+};
+
+// A player's photo can be corrected independently of the match's revision.
+const LINEUPS_SPEC = {
+  family: "match-lineups", data: true, ttl: [3600, 120, 15], maxBytes: 2 * 1024 * 1024,
+  reads: ["api.fixtures", "api.match_family_coverage", "api.internal_id", "api.match_lineup_rows",
+    "api.match_lineup_player_rows", "api.player_identities"],
+};
+
+// A published grade can change while the raw match revision stays the same.
+const PLAYERS_SPEC = {
+  family: "match-players", data: true, ttl: [3600, 120, 15], maxBytes: 2 * 1024 * 1024,
+  reads: ["api.fixtures", "api.match_family_coverage", "api.internal_id", "api.match_player_stat_rows", "api.match_grades",
+    "api.match_lineup_player_rows"],
+};
+
+const VERSIONED_FAMILIES = {
+  "/lineups": LINEUPS_SPEC,
+  "/players": PLAYERS_SPEC,
+  "/players/display": DISPLAY_SPEC,
+};
+
+export function createMatchDetailRoute(read, { versioned = createDataVersions(read), clock = Date.now } = {}) {
   return async (req, path, params) => {
     const m = path.match(ROUTE);
     if (!m) return null;
@@ -203,24 +281,20 @@ export function createMatchDetailRoute(read) {
     if (suffix === "/lineups/probable") return probable(read, req, id, params);
     if (params.has("frame") && !/^(acting_ltr|home_ltr)$/.test(params.get("frame"))) reject(400, "Paramètre invalide.");
     if (params.has("v") && !/^[\w.-]{1,200}$/.test(params.get("v"))) reject(400, "Paramètre invalide.");
-    const [f] = await read(
-      `SELECT f.*,c.* FROM api.fixtures f LEFT JOIN api.match_family_coverage c ON c.season_id=f.season_id AND c.match_id=f.match_id
-       WHERE f.match_id=api.internal_id('match',$1)`,
-      [id],
-    );
+    const spec = VERSIONED_FAMILIES[suffix];
+    if (spec)
+      return versioned(req, params, spec, async (guarded) => {
+        const [f] = await guarded(FIXTURE_SQL, [id]);
+        if (!f) reject(404, "Match introuvable.");
+        if (f[FAMILY[suffix]] !== "ok") missing();
+        return { value: await body(guarded, f, suffix, params), ttl: finishedMatchTtl(f.status, f.kickoff_at, f.day, clock()) };
+      });
+    const [f] = await read(FIXTURE_SQL, [id]);
     if (!f) reject(404, "Match introuvable.");
     if (suffix && f[FAMILY[suffix]] !== "ok") missing();
-    // Published zeros can change after recalculation without a new raw match revision.
-    if (suffix === "/players/display") {
-      const data = await body(read, f, suffix, params);
-      const etag = `W/"match-display-${createHash("sha256").update(JSON.stringify(data)).digest("hex")}"`;
-      const ttl = f.status === "finished" ? 60 : 15;
-      if (req.method === "HEAD" || matchesEtag(req.headers.get("if-none-match"), etag)) return send(req, null, 200, { etag, ttl });
-      return send(req, { data }, 200, { etag, ttl, maxBytes: 2 * 1024 * 1024 });
-    }
     const url = new URL(req.url);
     const etag = `W/"match-v1-${createHash("sha256").update(`${url.pathname}|${params.get("frame") ?? ""}|${f.revision}`).digest("hex")}"`;
-    const ttl = f.status === "finished" ? 60 : 15;
+    const ttl = finishedMatchTtl(f.status, f.kickoff_at, f.day, clock());
     if (req.method === "HEAD" || matchesEtag(req.headers.get("if-none-match"), etag)) return send(req, null, 200, { etag, ttl });
     return send(req, { data: await body(read, f, suffix, params) }, 200, { etag, ttl, maxBytes: 2 * 1024 * 1024 });
   };

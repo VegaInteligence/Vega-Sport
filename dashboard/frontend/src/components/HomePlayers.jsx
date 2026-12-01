@@ -13,30 +13,57 @@ import { number } from "../services/format.js";
 import { Kicker, lastName, matchHref, relativeDay, shortDay } from "./HomeCommon.jsx";
 import { playerLeaderboardHref } from "../services/player-leaderboard.js";
 import { matchDay, weekPeriodLabel } from "../services/home-insights.js";
+import { GRADE_HIGH } from "../services/grades.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { pluralKey } from "../i18n/engine.js";
 
-const plural = (n, word) => `${number(n)} ${word}${n > 1 ? "s" : ""}`;
+const countLabel = (t, base, n) => t(pluralKey(base, n), { count: number(n) });
+/** Goals and assists as words, only those there are: « 1 but · 2 passes », « » for none. */
+const tally = (t, goals, assists) =>
+  [goals > 0 && countLabel(t, "common.goal", goals), assists > 0 && countLabel(t, "common.assist", assists)].filter(Boolean);
+const capitalized = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+/** A grade as a pill (FAILURE_MODES § 80): green from GRADE_HIGH, as in the lineups, judged on the number shown (a 69.6
+ * reads 70 and is green); « – » without one. */
+function GradePill({ grade }) {
+  const { t } = useI18n();
+  const known = Number.isFinite(grade);
+  return (
+    <span
+      className="home-grade"
+      data-high={known && Math.round(grade) >= GRADE_HIGH ? "" : undefined}
+      aria-label={known ? t("home.gradeAria", { grade: number(grade, 0) }) : t("home.noGradeThisWeek")}
+    >
+      {known ? number(grade, 0) : "–"}
+    </span>
+  );
+}
 const share = (a, b) =>
   Number.isFinite(a) && b > 0 ? `${number((a / b) * 100)} %` : "—";
 
 /** One of the recent grades as words: the date, the score, the grade. */
-function recentLabel(r) {
+function recentLabel(r, lang, t) {
   const m = r.match;
   const score = m ? `${m.home.name} ${m.home.score}–${m.away.score} ${m.away.name}` : r.team || "";
-  return `${shortDay(matchDay(r))} · ${score} · note ${number(r.grade, 0)} sur 100`;
+  return t("home.recentGradeAria", {
+    day: shortDay(matchDay(r), lang),
+    score,
+    grade: number(r.grade, 0),
+  });
 }
 
 /** The bubble over a recent grade: the match, its competition and the player's figures in it. */
 function RecentMatch({ row: r }) {
+  const { lang, t } = useI18n();
   const m = r.match;
   const facts = [
     r.minutes != null && `${number(r.minutes)}′`,
-    r.goals > 0 && plural(r.goals, "but"),
-    r.assists > 0 && `${plural(r.assists, "passe")} déc.`,
+    r.goals > 0 && countLabel(t, "common.goal", r.goals),
+    r.assists > 0 && countLabel(t, "common.assistShort", r.assists),
   ].filter(Boolean);
   return (
     <>
       <p className={tip.bubbleHead}>
-        {shortDay(matchDay(r))}
+        {shortDay(matchDay(r), lang)}
         {r.league ? ` · ${r.league}` : ""}
       </p>
       {m ? (
@@ -52,7 +79,7 @@ function RecentMatch({ row: r }) {
         r.team && <p className={tip.bubbleNote}>{r.team}</p>
       )}
       <div className={tip.bubbleLine}>
-        <span>Note Vega</span>
+        <span>{t("common.vegaGrade")}</span>
         <b>{number(r.grade, 0)}</b>
       </div>
       {facts.length > 0 && <p className={tip.bubbleNote}>{facts.join(" · ")}</p>}
@@ -69,6 +96,7 @@ export function PlayerOfTheWeek({
   period,
 }) {
   const f = useFootball(),
+    { lang, t } = useI18n(),
     p = performance;
   // On a phone the card opens on the three figures; the rest unfolds on demand.
   const detail = usePhoneFold();
@@ -98,79 +126,97 @@ export function PlayerOfTheWeek({
       </span>
       <div className="home-potw-top">
         <Kicker tone="green">
-          Joueur de la semaine{period?.current === false && " · archives"}
+          {t("home.potwKicker")}{period?.current === false && t("common.archivesSuffix")}
         </Kicker>
-        <span className="home-chip">{shortDay(matchDay(match || p))}</span>
+        <span className="home-chip">{shortDay(matchDay(match || p), lang)}</span>
       </div>
-      <button
-        type="button"
-        className="home-potw-id"
-        onClick={() => f.setPlayer(p.id)}
-      >
-        <Media
-          name={p.name}
-          url={p.imageUrl}
-          className="player-avatar home-avatar-xl"
-        />
-        <span>
-          <strong>{p.name}</strong>
-          <small>{p.team}</small>
-        </span>
-      </button>
+      {p.playerId ? (
+        <Link
+          className="home-potw-id"
+          href={f.href("/joueurs/", { id: p.playerId, q: "" })}
+          prefetch={false}
+        >
+          <Media
+            name={p.name}
+            url={p.imageUrl}
+            className="player-avatar home-avatar-xl"
+          />
+          <span>
+            <strong>{p.name}</strong>
+            <small>{p.team}</small>
+          </span>
+        </Link>
+      ) : (
+        <button
+          type="button"
+          className="home-potw-id"
+          onClick={() => f.setPlayer(p.id)}
+        >
+          <Media
+            name={p.name}
+            url={p.imageUrl}
+            className="player-avatar home-avatar-xl"
+          />
+          <span>
+            <strong>{p.name}</strong>
+            <small>{p.team}</small>
+          </span>
+        </button>
+      )}
       <div className="home-potw-big">
         <div>
           <b>{number(p.grade, 0)}</b>
-          <span><Term>Note Vega du match</Term></span>
+          <span><Term label="Note Vega du match">{t("home.potwMatchGrade")}</Term></span>
         </div>
         <div>
           <b>{number(p.goals || 0)}</b>
-          <span><Term>Buts</Term></span>
+          <span><Term label="Buts">{t("home.goals")}</Term></span>
         </div>
         <div>
           <b>{number(p.assists || 0)}</b>
-          <span><Term>Passes déc.</Term></span>
+          <span><Term label="Passes déc.">{t("home.assistsShort")}</Term></span>
         </div>
       </div>
-      <PhoneFoldToggle {...detail.toggle} label="Ses chiffres du match" />
+      <PhoneFoldToggle {...detail.toggle} label={t("home.potwStatsToggle")} />
       <dl className="home-potw-stats phone-fold-part">
         <div>
           <dt><Term>xG</Term></dt>
           <dd>{number(p.xg, 2)}</dd>
         </div>
         <div>
-          <dt><Term>Tirs (cadrés)</Term></dt>
+          <dt><Term label="Tirs (cadrés)">{t("home.shotsOnTargetPair")}</Term></dt>
           <dd>
             {number(p.shots)} ({number(p.shotsOnTarget)})
           </dd>
         </div>
         <div>
-          <dt><Term>Occasions créées</Term></dt>
+          <dt><Term label="Occasions créées">{t("home.chancesCreated")}</Term></dt>
           <dd>{number(p.chancesCreated)}</dd>
         </div>
         <div>
-          <dt><Term>Passes réussies</Term></dt>
+          <dt><Term label="Passes réussies">{t("home.passesAccurate")}</Term></dt>
           <dd>{share(p.passesAccurate, p.passesAttempted)}</dd>
         </div>
         <div>
-          <dt><Term>Duels gagnés</Term></dt>
+          <dt><Term label="Duels gagnés">{t("home.statDuelsWon")}</Term></dt>
           <dd>{duels ? `${number(p.duelsWon || 0)}/${number(duels)}` : "—"}</dd>
         </div>
         <div>
-          <dt><Term>Touches</Term></dt>
+          <dt><Term label="Touches">{t("home.touches")}</Term></dt>
           <dd>{number(p.touches)}</dd>
         </div>
         <div>
-          <dt><Term>Actions défensives</Term></dt>
+          <dt><Term label="Actions défensives">{t("home.defensiveActions")}</Term></dt>
           <dd>{number(p.defensiveActions)}</dd>
         </div>
         <div>
-          <dt><Term hint="Minutes jouées dans ce match.">Temps de jeu</Term></dt>
+          <dt><Term hint={t("home.minutesPlayedHint")}>{t("home.minutesPlayed")}</Term></dt>
           <dd>{number(p.minutes)}′</dd>
         </div>
       </dl>
       {form.length > 1 && (
         <div className="home-potw-form phone-fold-part">
-          <span className="home-potw-label">Ses derniers matchs</span>
+          <span className="home-potw-label">{t("home.recentMatches")}</span>
           <ol>
             {form.map((r) => {
               const body = (
@@ -192,7 +238,7 @@ export function PlayerOfTheWeek({
                 onFocus: show,
                 onMouseLeave: bubble.hide,
                 onBlur: bubble.hide,
-                "aria-label": recentLabel(r),
+                "aria-label": recentLabel(r, lang, t),
               };
               return (
                 <li key={r.id}>
@@ -219,14 +265,14 @@ export function PlayerOfTheWeek({
       )}
       {season && (
         <p className="home-potw-season phone-fold-part">
-          Sur la saison : <b>{plural(season.goals, "but")}</b>,{" "}
-          <b>{plural(season.assists, "passe")}</b>
+          {t("home.seasonSummaryPrefix")} <b>{countLabel(t, "common.goal", season.goals)}</b>,{" "}
+          <b>{countLabel(t, "common.assist", season.assists)}</b>
           {season.grade != null && (
             <>
-              , note Vega <b>{number(season.grade, 0)}</b>
+              , {t("home.seasonSummaryGrade")} <b>{number(season.grade, 0)}</b>
             </>
           )}{" "}
-          en {plural(season.apps, "match")}.
+          {t("home.seasonSummaryIn")} {countLabel(t, "common.match", season.apps)}.
         </p>
       )}
       {match && (
@@ -243,7 +289,7 @@ export function PlayerOfTheWeek({
             href={matchHref(f, match)}
             prefetch={false}
           >
-            Le match <Icon name="arrow" />
+            {t("home.theMatch")} <Icon name="arrow" />
           </Link>
         </div>
       )}
@@ -251,68 +297,104 @@ export function PlayerOfTheWeek({
   );
 }
 
+/** « Ils ont aussi brillé » (FAILURE_MODES § 90.3, Variant A): editorial hairline card inside
+ * the home bento matching « Buteurs de la saison » and « Devant le but »; 2-column ranked list
+ * linking directly to each player's page, 5 rows on a phone with a fold pill. */
 export function AlsoShone({ performances, matches, period }) {
   const f = useFootball();
+  const { lang, t } = useI18n();
+  const more = usePhoneFold();
   if (!performances.length) return null;
+  const folds = performances.length > 5;
+  const sub = `${
+    period
+      ? `${weekPeriodLabel(period, lang)}${period.current ? "" : t("common.archivesSuffix")}`
+      : t("home.alsoShoneDefaultSub")
+  } · ${t("home.min60")}`;
   return (
-    <section className="home-section" aria-labelledby="home-also">
-      <div className="home-section-head">
-        <h2 id="home-also">
-          Ils ont aussi brillé{" "}
-          <span>
-            {period
-              ? `${weekPeriodLabel(period)}${period.current ? "" : " · archives"}`
-              : "Meilleures notes de la semaine"}
-            {" · 60 min minimum"}
-          </span>
-        </h2>
-        <Link className="inline-link" href={f.href("/joueurs/")}>
-          Tous les joueurs <Icon name="arrow" />
-        </Link>
+    <article
+      className="card home-trend home-week-list"
+      aria-labelledby="home-also"
+      {...more.fold}
+    >
+      <div className="home-trend-head">
+        <Kicker tone="green">
+          <span id="home-also">{t("home.alsoShone")}</span>
+          <span className="home-kicker-meta">· {sub}</span>
+        </Kicker>
       </div>
-      <div className="home-rail">
-        {performances.map((p) => {
+      <ol className="home-list is-ranked">
+        {performances.map((p, i) => {
           const m = matches.get(p.matchId);
+          const facts = tally(t, p.goals || 0, p.assists || 0);
+          const body = (
+            <>
+              <span className="home-list-rank">{i + 1}</span>
+              <Media
+                name={p.name}
+                url={p.imageUrl}
+                kind="player"
+                size={32}
+                className="player-avatar home-list-avatar"
+              />
+              <span className="home-list-copy">
+                <span className="home-list-name">
+                  <strong>{p.name}</strong> <small>{p.team}</small>
+                </span>
+                <span className="home-list-line">
+                  {m && (
+                    <span>
+                      {m.home.name} <b>{m.home.score}–{m.away.score}</b> {m.away.name}
+                    </span>
+                  )}
+                  {facts.map((fact) => (
+                    <span key={fact}>{fact}</span>
+                  ))}
+                </span>
+              </span>
+              <GradePill grade={p.grade} />
+            </>
+          );
           return (
-            <button
-              type="button"
-              key={p.id}
-              className="card home-rail-card"
-              onClick={() => f.setPlayer(p.id)}
-            >
-              <span className="home-rail-top">
-                <Media
-                  name={p.name}
-                  url={p.imageUrl}
-                  className="player-avatar"
-                />
-                <b>{number(p.grade, 0)}</b>
-              </span>
-              <span>
-                <strong>{p.name}</strong>
-                <small>{p.team}</small>
-              </span>
-              <span className="home-rail-line">
-                <b>{number(p.goals || 0)}</b> but{p.goals > 1 ? "s" : ""} ·{" "}
-                <b>{number(p.assists || 0)}</b> passe{p.assists > 1 ? "s" : ""}
-                {m && (
-                  <>
-                    {" "}
-                    · {m.home.name} {m.home.score}–{m.away.score} {m.away.name}
-                  </>
-                )}
-              </span>
-            </button>
+            <li key={p.id} className={i >= 5 ? "phone-fold-part" : undefined}>
+              {p.playerId ? (
+                <Link
+                  className="home-list-row"
+                  href={f.href("/joueurs/", { id: p.playerId, q: "" })}
+                  prefetch={false}
+                >
+                  {body}
+                </Link>
+              ) : (
+                <button
+                  type="button"
+                  className="home-list-row"
+                  onClick={() => f.setPlayer(p.id)}
+                >
+                  {body}
+                </button>
+              )}
+            </li>
           );
         })}
-      </div>
-    </section>
+      </ol>
+      {folds && (
+        <PhoneFoldToggle
+          {...more.toggle}
+          label={more.toggle.open ? t("common.seeLess") : t("home.seeAllNPlayers", { count: performances.length })}
+        />
+      )}
+      <Link prefetch={false} className="inline-link home-trend-more" href={f.href("/joueurs/")}>
+        {t("nav.allPlayers")} <Icon name="arrow" />
+      </Link>
+    </article>
   );
 }
 
 /** Goals scored against expected goals: who finishes above or below their chances. */
 export function Finishing({ leaders, scopeIds, favourites = null }) {
   const f = useFootball(),
+    { t } = useI18n(),
     [mode, setMode] = useState("clinical");
   const list = leaders[mode];
   if (!leaders.clinical.length && !leaders.wasteful.length) return null;
@@ -320,27 +402,27 @@ export function Finishing({ leaders, scopeIds, favourites = null }) {
   return (
     <article
       className="card home-trend home-finishing"
-      aria-label="Devant le but"
+      aria-label={t("home.finishingKicker")}
     >
       <div className="home-trend-head">
-        <Kicker>Devant le but</Kicker>
+        <Kicker>{t("home.finishingKicker")}</Kicker>
         <Segments
-          label="Efficacité"
+          label={t("home.finishingEfficiency")}
           value={mode}
           items={[
-            ["clinical", "Efficaces"],
-            ["wasteful", "Maladroits"],
+            ["clinical", t("home.finishingClinical")],
+            ["wasteful", t("home.finishingWasteful")],
           ]}
           onChange={setMode}
         />
       </div>
       <h3>
         {mode === "clinical"
-          ? "Ils marquent plus que prévu"
-          : "Ils devraient avoir plus de buts"}
+          ? t("home.finishingClinicalTitle")
+          : t("home.finishingWastefulTitle")}
       </h3>
       <p className="home-trend-lead">
-        Buts marqués (●) comparés aux buts attendus (○ xG) sur la saison.
+        {t("home.finishingLead")}
       </p>
       <ol className="home-dumbbells">
         {list.map((p) => {
@@ -363,7 +445,7 @@ export function Finishing({ leaders, scopeIds, favourites = null }) {
                   <span className="home-dumbbell-name">
                     <strong>{p.name}</strong>{" "}
                     <small>
-                      {p.team} · {plural(p.goals, "but")}, {number(p.xg, 1)} xG
+                      {p.team} · {countLabel(t, "common.goal", p.goals)}, {number(p.xg, 1)} xG
                     </small>
                   </span>
                   <span className="home-dumbbell-track" aria-hidden="true">
@@ -390,38 +472,39 @@ export function Finishing({ leaders, scopeIds, favourites = null }) {
           );
         })}
       </ol>
-      <Link
+      <Link prefetch={false}
         className="inline-link home-trend-more"
         href={playerLeaderboardHref(f, mode, scopeIds)}
       >
-        Tous les joueurs <Icon name="arrow" />
+        {t("nav.allPlayers")} <Icon name="arrow" />
       </Link>
     </article>
   );
 }
 
-/** Season scorers and assist providers, switched like the finishing card. */
+/** Season scorers and assist providers, switched like the finishing card. A row opens
+ * the player's page, not his last match. */
 export function SeasonScorers({ leaders, scopeIds, favourites = null }) {
   const f = useFootball(),
+    { t } = useI18n(),
     [mode, setMode] = useState("goals");
   const list = leaders[mode] || [];
   if (!leaders.goals.length && !leaders.assists?.length) return null;
   const goals = mode === "goals";
+  const heading = goals ? t("home.seasonScorersTitle") : t("home.seasonAssistersTitle");
   return (
     <article
       className="card home-trend home-season-scorers"
-      aria-label={goals ? "Buteurs de la saison" : "Passeurs de la saison"}
+      aria-label={heading}
     >
       <div className="home-trend-head">
-        <Kicker>
-          {goals ? "Buteurs de la saison" : "Passeurs de la saison"}
-        </Kicker>
+        <Kicker>{heading}</Kicker>
         <Segments
-          label="Classement"
+          label={t("home.rankingLabel")}
           value={mode}
           items={[
-            ["goals", "Buteurs"],
-            ["assists", "Passeurs"],
+            ["goals", t("home.scorersTab")],
+            ["assists", t("home.assistersTab")],
           ]}
           onChange={setMode}
         />
@@ -433,7 +516,7 @@ export function SeasonScorers({ leaders, scopeIds, favourites = null }) {
             data-player-id={p.playerId}
             data-followed={favourites?.has(p.playerId) || undefined}
           >
-            <button type="button" onClick={() => f.setPlayer(p.lastId)}>
+            <Link prefetch={false} href={f.href("/joueurs/", { id: p.playerId })}>
               <span className="home-scorer-rank">{i + 1}</span>
               <Media
                 name={p.name}
@@ -445,70 +528,107 @@ export function SeasonScorers({ leaders, scopeIds, favourites = null }) {
                 <small>
                   {p.team} ·{" "}
                   {goals ? `${number(p.xg, 1)} xG` : `${number(p.xa, 1)} xA`} ·{" "}
-                  {plural(p.apps, "match")}
+                  {countLabel(t, "common.match", p.apps)}
                 </small>
               </span>
               <b>{number(goals ? p.goals : p.assists)}</b>
-            </button>
+            </Link>
           </li>
         ))}
       </ol>
-      <Link
+      <Link prefetch={false}
         className="inline-link home-trend-more"
         href={playerLeaderboardHref(f, mode, scopeIds)}
       >
-        Tous les joueurs <Icon name="arrow" />
+        {t("nav.allPlayers")} <Icon name="arrow" />
       </Link>
     </article>
   );
 }
 
-/** « Vos joueurs cette semaine »: each followed player's matches of the week and his
- * club's next match (design doc, Accueil et personnalisation, retenu). */
+/** « Vos joueurs cette semaine » (FAILURE_MODES § 90.3, Variant A): editorial hairline card
+ * inside the home bento listing each followed player's week and next club match. */
 export function YourPlayers({ players, period, now }) {
   const f = useFootball();
+  const { lang, t } = useI18n();
   if (!players?.length) return null;
   return (
-    <section className="home-section" aria-labelledby="home-yours">
-      <div className="home-section-head">
-        <h2 id="home-yours">
-          Vos joueurs cette semaine{" "}
-          {period && <span>{weekPeriodLabel(period)}</span>}
-        </h2>
+    <article
+      className="card home-trend home-week-list"
+      aria-labelledby="home-yours"
+    >
+      <div className="home-trend-head">
+        <Kicker>
+          <span id="home-yours">{t("home.yourPlayersTitle")}</span>
+          {period && (
+            <span className="home-kicker-meta">· {weekPeriodLabel(period, lang)}</span>
+          )}
+        </Kicker>
+        <Link
+          className="inline-link"
+          href={f.href("/joueurs/", { playersView: "lists" })}
+          prefetch={false}
+        >
+          {t("research.favorites")} <Icon name="arrow" />
+        </Link>
       </div>
-      <div className="home-rail">
-        {players.map((p) => (
-          <Link key={p.playerId} className="card home-rail-card" href={f.href("/joueurs/", { id: p.playerId })}>
-            <span className="home-rail-top">
-              <Media name={p.name} url={p.imageUrl} className="player-avatar" />
-              {p.matches.some((m) => Number.isFinite(m.grade)) && (
-                <b>{number(Math.max(...p.matches.filter((m) => Number.isFinite(m.grade)).map((m) => m.grade)), 0)}</b>
-              )}
-            </span>
-            <span>
-              <strong>{p.name}</strong>
-              <small>{p.team}</small>
-            </span>
-            {p.matches.length ? (
-              p.matches.map((m) => (
-                <span className="home-rail-line" key={m.matchId}>
-                  {shortDay(m.date)} · {m.opponent} {m.score?.[0] ?? "–"}–{m.score?.[1] ?? "–"} · {number(m.minutes || 0)}′
-                  {Number.isFinite(m.grade) && <> · <b>{number(m.grade, 0)}</b></>}
-                  {" · "}
-                  <b>{number(m.goals || 0)}</b> but{m.goals > 1 ? "s" : ""} · <b>{number(m.assists || 0)}</b> passe{m.assists > 1 ? "s" : ""}
+      <ol className="home-list">
+        {players.map((p) => {
+          const graded = p.matches.filter((m) => Number.isFinite(m.grade));
+          return (
+            <li key={p.playerId}>
+              <Link
+                className="home-list-row"
+                href={f.href("/joueurs/", { id: p.playerId })}
+                prefetch={false}
+              >
+                <Media
+                  name={p.name}
+                  url={p.imageUrl}
+                  kind="player"
+                  size={32}
+                  className="player-avatar home-list-avatar"
+                />
+                <span className="home-list-copy">
+                  <span className="home-list-name">
+                    <strong>{p.name}</strong> <small>{p.team}</small>
+                  </span>
+                  {p.matches.length ? (
+                    p.matches.map((m) => (
+                      <span className="home-list-line is-week" key={m.matchId}>
+                        <span className="home-list-group">
+                          <span>{shortDay(m.date, lang)}</span>
+                          <span className="home-list-opponent">{t("common.against", { opponent: m.opponent })}</span>
+                          <b className="home-list-score">
+                            {m.score?.[0] ?? "–"}–{m.score?.[1] ?? "–"}
+                          </b>
+                        </span>
+                        <span className="home-list-group">
+                          <span>{number(m.minutes || 0)}′</span>
+                          {tally(t, m.goals || 0, m.assists || 0).map((fact) => (
+                            <span key={fact}>{fact}</span>
+                          ))}
+                        </span>
+                      </span>
+                    ))
+                  ) : (
+                    <span className="home-list-line">{t("home.noMatchThisWeek")}</span>
+                  )}
+                  {p.next && p.next.time >= now && (
+                    <span className="home-list-line is-next">
+                      <Icon name="calendar" />
+                      <span>
+                        <b>{capitalized(relativeDay(p.next.time, now, lang, t))}</b> · {p.next.home.name} – {p.next.away.name}
+                      </span>
+                    </span>
+                  )}
                 </span>
-              ))
-            ) : (
-              <span className="home-rail-line">Pas de match cette semaine</span>
-            )}
-            {p.next && p.next.time >= now && (
-              <span className="home-rail-line">
-                Prochain match : {p.next.home.name} – {p.next.away.name} · {relativeDay(p.next.time, now)}
-              </span>
-            )}
-          </Link>
-        ))}
-      </div>
-    </section>
+                <GradePill grade={graded.length ? Math.max(...graded.map((m) => m.grade)) : null} />
+              </Link>
+            </li>
+          );
+        })}
+      </ol>
+    </article>
   );
 }

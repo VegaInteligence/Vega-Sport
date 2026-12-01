@@ -16,6 +16,12 @@ import {
   stageLabel,
   useWorldCupMatch,
 } from "../services/worldcup-matches.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeCountry } from "../i18n/countries.js";
+import {
+  formatLocalizedDate,
+  localizeRoundLabel,
+} from "../i18n/details-client.js";
 
 const LINE = {
   GK: "G",
@@ -35,65 +41,63 @@ const LINE = {
   LM: "M",
 };
 const line = (position) => (position ? LINE[position] || "A" : "");
-const NOTE = {
-  penalty: "sur penalty",
-  own_goal: "contre son camp",
-  second_yellow: "second avertissement",
-  red: "exclusion",
+const NOTE_KEYS = {
+  penalty: "match.wcm.onPenalty",
+  own_goal: "match.wcm.ownGoal",
+  second_yellow: "match.wcm.secondYellow",
+  red: "match.wcm.red",
 };
-const day = (value) =>
-  new Date(`${value}T12:00:00Z`).toLocaleDateString("fr-FR", {
-    day: "numeric",
-    month: "long",
-    year: "numeric",
-  });
 
 function Icon({ kind }) {
+  const { td } = useI18n();
   if (kind === "yellow" || kind === "red" || kind === "second_yellow")
     return (
       <i
         className={`wcm-card wcm-card-${kind}`}
-        aria-label={NOTE[kind] || "avertissement"}
+        aria-label={NOTE_KEYS[kind] ? td(NOTE_KEYS[kind]) : td("match.wcm.yellow")}
       />
     );
   if (kind === "off")
     return (
-      <i className="wcm-ico wcm-off" aria-label="sorti">
+      <i className="wcm-ico wcm-off" aria-label={td("match.wcm.subOff")}>
         ↓
       </i>
     );
   if (kind === "on" || kind === "change")
     return (
-      <i className="wcm-ico wcm-on" aria-label="entré">
+      <i className="wcm-ico wcm-on" aria-label={td("match.wcm.subOn")}>
         ↑
       </i>
     );
   return (
-    <i className="wcm-ico" aria-label={NOTE[kind] || "but"}>
+    <i className="wcm-ico" aria-label={NOTE_KEYS[kind] ? td(NOTE_KEYS[kind]) : td("match.legendGoal")}>
       ⚽
     </i>
   );
 }
 
 function Team({ name, edition, side }) {
+  const { lang } = useI18n();
+  const display = localizeCountry(nationalTeamLabel(name), lang);
   return (
     <span className={`wcm-team wcm-${side}`}>
       <NationalFlag name={name} season={String(edition)} className="wcm-flag" />
-      <span>{nationalTeamLabel(name)}</span>
+      <span>{display}</span>
     </span>
   );
 }
 
 function Thread({ match }) {
+  const { td } = useI18n();
   const lines = matchThread(match.events);
   if (!lines.length)
-    return <p className="wcm-empty">Aucun but dans ce match.</p>;
+    return <p className="wcm-empty">{td("match.wcm.noGoals")}</p>;
   return (
     <div className="wcm-thread">
       {lines.map((l, i) =>
         l.half ? (
           <div key={i} className="wcm-half">
-            Mi-temps
+            {td("match.live.halfTime")}
           </div>
         ) : (
           <div key={i} className="wcm-event">
@@ -106,8 +110,8 @@ function Thread({ match }) {
                       <b>{l.name}</b>
                       {l.kind === "change" ? (
                         <small> ↓ {l.off}</small>
-                      ) : NOTE[l.kind] ? (
-                        <small> {NOTE[l.kind]}</small>
+                      ) : NOTE_KEYS[l.kind] ? (
+                        <small> {td(NOTE_KEYS[l.kind])}</small>
                       ) : null}
                     </span>
                   </div>
@@ -135,6 +139,8 @@ function Thread({ match }) {
 }
 
 function Marks({ events, person }) {
+  const { td } = useI18n();
+  const ogLabel = td("match.ogDots").replace(/[()]/g, "");
   return (
     <span className="wcm-marks">
       {playerMarks(events, person).map((m, i) => (
@@ -142,7 +148,7 @@ function Marks({ events, person }) {
           <Icon kind={m.kind} />
           {m.kind === "yellow" || m.kind === "red" || m.kind === "second_yellow"
             ? null
-            : (m.kind === "own_goal" ? "c.s.c. " : "") + m.minute}
+            : (m.kind === "own_goal" ? `${ogLabel} ` : "") + m.minute}
         </span>
       ))}
     </span>
@@ -150,6 +156,7 @@ function Marks({ events, person }) {
 }
 
 function Lineup({ match, side }) {
+  const { td } = useI18n();
   const players = match.lineups[side];
   const row = (p) => (
     <div key={p.person} className="wcm-player">
@@ -166,7 +173,7 @@ function Lineup({ match, side }) {
         <Team name={match[side].name} edition={match.edition} side="left" />
       </h3>
       {players.filter((p) => p.starter).map(row)}
-      {bench.length > 0 && <h4>Entrés en jeu</h4>}
+      {bench.length > 0 && <h4>{td("match.enteredPlay")}</h4>}
       {bench.map(row)}
     </div>
   );
@@ -174,41 +181,49 @@ function Lineup({ match, side }) {
 
 export default function WorldCupArchiveMatch({ matchKey }) {
   const f = useFootball();
+  const { t, td, lang, locale } = useI18n();
   const resource = useWorldCupMatch(matchKey);
   const match = resource.value;
   if (resource.loading && !match)
     return (
-      <Skeleton data-page-loading="" label="Chargement du match…" lines={6} />
+      <Skeleton data-page-loading="" label={td("skeleton.match")} lines={6} />
     );
   if (resource.error || !match)
-    return <Empty>Ce match n’est pas disponible.</Empty>;
+    return <Empty>{td("match.wcm.unavailable")}</Empty>;
   const edition = String(match.edition);
   const back = f.href("/competitions/", {
     id: edition > "2018" ? WORLD_CUP_ID : WORLD_CUP_ARCHIVE_ID,
     edition,
     view: "tableau",
   });
-  const stage = stageLabel(match.stage, match.group);
+  const stage = localizeRoundLabel(stageLabel(match.stage, match.group), td, locale);
   const result = match.penalties
-    ? `Tirs au but ${match.penalties[0]}–${match.penalties[1]}`
+    ? `${td("match.shootoutTitle")} ${match.penalties[0]}–${match.penalties[1]}`
     : match.extraTime
-      ? "Après prolongation"
-      : "Terminé";
+      ? td("match.afterExtraTime")
+      : t("common.finished");
   const lineups = match.lineups.home.length + match.lineups.away.length > 0;
+  const formattedDay = formatLocalizedDate(match.date, locale, {
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+    timeZone: "UTC",
+  });
+  const wcTitle = td("match.wcm.worldCupEdition", { edition });
   return (
     <div className="wcm">
-      <nav className="wcm-crumb" aria-label="Fil d’Ariane">
-        <BackLink href={back} label={`Coupe du monde ${edition}`} />
+      <nav className="wcm-crumb" aria-label={td("match.wcm.breadcrumbAria")}>
+        <BackLink href={back} label={wcTitle} />
         <span aria-hidden="true">›</span>
         <span>{stage}</span>
       </nav>
       <section className="card wcm-head">
         <div className="wcm-head-top">
           <h1>
-            Coupe du monde {edition} · {stage}
+            {wcTitle} · {stage}
           </h1>
           <span>
-            {day(match.date)}
+            {formattedDay}
             {match.time ? ` · ${match.time}` : ""}
           </span>
         </div>
@@ -222,7 +237,7 @@ export default function WorldCupArchiveMatch({ matchKey }) {
                   className="wcm-big-flag"
                 />
                 <div>
-                  <strong>{nationalTeamLabel(match[side].name)}</strong>
+                  <strong>{localizeCountry(nationalTeamLabel(match[side].name), lang)}</strong>
                   {match[side].manager && <small>{match[side].manager}</small>}
                 </div>
               </div>
@@ -253,20 +268,20 @@ export default function WorldCupArchiveMatch({ matchKey }) {
         </div>
         <dl className="wcm-facts">
           <div>
-            <dt>Stade</dt>
+            <dt>{t("report.stadium")}</dt>
             <dd>
               {match.stadium.name}
               {match.stadium.city && <small>{match.stadium.city}</small>}
             </dd>
           </div>
           <div>
-            <dt>Arbitre</dt>
+            <dt>{t("report.referee")}</dt>
             <dd>
               {match.referee ? (
                 <>
                   {match.referee.name}
                   {match.referee.country && (
-                    <small>{nationalTeamLabel(match.referee.country)}</small>
+                    <small>{localizeCountry(nationalTeamLabel(match.referee.country), lang)}</small>
                   )}
                 </>
               ) : (
@@ -279,12 +294,12 @@ export default function WorldCupArchiveMatch({ matchKey }) {
       <div className={"wcm-grid" + (lineups ? "" : " wcm-grid-single")}>
         <div>
           <section className="card wcm-card-box">
-            <h2>Le fil du match</h2>
+            <h2>{td("match.wcm.threadTitle")}</h2>
             <Thread match={match} />
           </section>
           {match.kicks.length > 0 && (
             <section className="card wcm-card-box">
-              <h2>Tirs au but</h2>
+              <h2>{td("match.shootoutTitle")}</h2>
               <div className="wcm-kicks">
                 {["home", "away"].map((side) => (
                   <div key={side}>
@@ -301,7 +316,7 @@ export default function WorldCupArchiveMatch({ matchKey }) {
                         <div key={i} className="wcm-kick">
                           <i
                             className={k.converted ? "wcm-in" : "wcm-out"}
-                            aria-label={k.converted ? "réussi" : "manqué"}
+                            aria-label={k.converted ? td("match.wcm.convertedLower") : td("match.kickMissed")}
                           >
                             {k.converted ? "✓" : "✕"}
                           </i>
@@ -316,7 +331,7 @@ export default function WorldCupArchiveMatch({ matchKey }) {
         </div>
         {lineups && (
           <section className="card wcm-card-box">
-            <h2>Compositions</h2>
+            <h2>{td("match.tab.lineups")}</h2>
             <div className="wcm-lineups">
               <Lineup match={match} side="home" />
               <Lineup match={match} side="away" />
@@ -326,9 +341,9 @@ export default function WorldCupArchiveMatch({ matchKey }) {
       </div>
       {match.credit && (
         <p className="wcm-credit">
-          Détails du match :{" "}
+          {td("match.wcm.creditLead")}{" "}
           <a href={match.credit.url}>The Fjelstul World Cup Database</a>, © 2023
-          Joshua C. Fjelstul, Ph.D., sous licence{" "}
+          Joshua C. Fjelstul, Ph.D., {td("match.wcm.creditLicense")}{" "}
           <a href="https://creativecommons.org/licenses/by-sa/4.0/legalcode">
             CC-BY-SA 4.0
           </a>

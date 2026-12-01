@@ -77,24 +77,25 @@ async function visit(pathname, { preferences = {}, favourites = [], session = nu
 }
 const shot = (page, name, selector) =>
   (selector ? page.locator(selector).first().screenshot({ path: path.join(out, `${name}.png`) }) : page.screenshot({ path: path.join(out, `${name}.png`) })).catch(() => {});
-const spotlight = (page) => page.locator('.league-spotlight-item[aria-pressed="true"] strong').first().textContent({ timeout: 30000 }).catch(() => null);
+// § 82: the competition the page opens on is its title (the row of cards gave way to the bar).
+const spotlight = (page) => page.locator(".edition-head--page h1.edition-name").first().textContent({ timeout: 30000 }).then((t) => t.trim()).catch(() => null);
 
 // ---------- P4 / P11: the competition the page opens on ----------
 {
   let v = await visit("/competitions", { favourites: [{ kind: "clubs", id: frenchClub, name: "Club" }], visitorCountry: "GB", tag: "P4" });
   let name = await spotlight(v.page);
   check("P4 a French favourite club, detected GB, nothing saved → Ligue 1", "Ligue 1", name, name === "Ligue 1");
-  await shot(v.page, "04-competitions-favori", ".league-spotlight");
+  await shot(v.page, "04-competitions-favori", ".edition-head--page");
   await v.context.close();
   v = await visit("/competitions", { visitorCountry: "GB", tag: "P4-none" });
   name = await spotlight(v.page);
   check("P4 without favourite nor country, detected GB → Premier League (as before)", "Premier League", name, name === "Premier League");
-  await shot(v.page, "04-competitions-sans-favori", ".league-spotlight");
+  await shot(v.page, "04-competitions-sans-favori", ".edition-head--page");
   await v.context.close();
   v = await visit("/competitions", { preferences: { homeCountry: "FRA" }, visitorCountry: "GB", tag: "P11" });
   name = await spotlight(v.page);
   check("P11 homeCountry FRA, detected GB → Ligue 1", "Ligue 1", name, name === "Ligue 1");
-  await shot(v.page, "11-competitions-pays", ".league-spotlight");
+  await shot(v.page, "11-competitions-pays", ".edition-head--page");
   await v.context.close();
   v = await visit("/competitions", { preferences: { homeCountry: "none" }, visitorCountry: "GB", tag: "P11-none" });
   name = await spotlight(v.page);
@@ -110,12 +111,15 @@ const spotlight = (page) => page.locator('.league-spotlight-item[aria-pressed="t
 {
   const followed = ["l_4WFCIZ", "l_3FJFUl"];
   let v = await visit("/matchs", { preferences: { favoriteLeagueIds: followed }, tag: "P9" });
-  const state = async (page) => ({ control: await page.locator("#league-filter").inputValue().catch(() => null), url: new URL(page.url()).searchParams.get("league") });
+  const state = async (page) => ({ control: await page.locator("#league-filter").getAttribute("data-value").then((value) => value === "europe" ? "all" : value).catch(() => null), url: new URL(page.url()).searchParams.get("league") });
   let s = await state(v.page);
   check("P9 the league filter starts on the first followed league", { control: "l_4WFCIZ", url: "l_4WFCIZ" }, s, s.control === "l_4WFCIZ" && s.url === "l_4WFCIZ");
   await shot(v.page, "09-matchs-ligue-suivie", ".filter-panel");
   // Cleared: stays cleared for the visit, after a reload.
-  await v.page.locator("#league-filter").selectOption("all");
+  await v.page.locator("#league-filter").click();
+  const picker = v.page.locator(".settings-picker-panel");
+  await picker.getByRole("button", { name: "Toutes", exact: true }).click();
+  await picker.getByRole("button", { name: "Appliquer", exact: true }).click();
   await v.page.waitForTimeout(800);
   await v.page.goto(base + "/matchs", { waitUntil: "load" });
   await v.page.waitForTimeout(4000);
@@ -135,7 +139,7 @@ const spotlight = (page) => page.locator('.league-spotlight-item[aria-pressed="t
 
 // ---------- P10: the players' league filter ----------
 {
-  const state = async (page) => page.locator("#league-filter").inputValue().catch(() => null);
+  const state = async (page) => page.locator("#league-filter").getAttribute("data-value").then((value) => value === "europe" ? "all" : value).catch(() => null);
   let v = await visit("/joueurs", { preferences: { favoriteLeagueIds: ["l_3FJFUl"] }, tag: "P10" });
   let s = await state(v.page);
   check("P10 one followed league: the players' filter starts on it", "l_3FJFUl", s, s === "l_3FJFUl");

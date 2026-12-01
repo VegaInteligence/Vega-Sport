@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from vega import models
 from vega.models import half_up
+from template_base import fresh
 
 try:
     import psycopg
@@ -53,11 +54,9 @@ class ModelsTest(unittest.TestCase):
         if target.hostname not in ("localhost", "127.0.0.1", "::1") or target.path != "/vega_v2_models_test":
             raise RuntimeError("dedicated local models DB required")
         from vega.calculator import refresh_competition_season
-        from vega.store import Store, connect_local, migrate
+        from vega.store import Store
 
-        cls.db = connect_local(DSN)
-        cls.db.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
-        migrate(cls.db)
+        cls.db = fresh(DSN)
         with cls.db.transaction():
             Store(cls.db).season("2025/2026")
         cls.facts = cls.build()
@@ -95,6 +94,34 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(rounds.refresh(self.db, 2025), set())
         self.assertEqual(self.one("SELECT count(*) FROM agg.round_season_race WHERE competition_season_id = 1")[0], len(race))
         self.assertEqual(rounds.open_league_matches(self.db, 2025), set())
+
+    def test_a_race_kept_to_ten_before_vi44_gets_its_rest_once(self):
+        """FAILURE_MODES § 83: a round closed before VI-44 kept its race's first ten; the rest is appended once,
+        ranked from 11, the ten published players and their order untouched."""
+        from vega import rounds
+
+        rounds.refresh(self.db, 2025)
+        key = self.one("SELECT round_key FROM agg.league_rounds WHERE competition_season_id = 1")[0]
+        whole = [r[0] for r in rounds.race_after(self.db, 1, key, 2025)]
+        self.assertGreater(len(whole), rounds.LEGACY_RACE)
+        # The round as production holds it: ten rows, published with the second and the first the other way round.
+        with self.db.transaction():
+            self.db.execute("DELETE FROM agg.round_season_race WHERE competition_season_id = 1 AND rank > %s", (rounds.LEGACY_RACE,))
+            self.db.execute("UPDATE agg.round_season_race SET rank = 3 - rank + 100 WHERE competition_season_id = 1 AND rank IN (1, 2)")
+            self.db.execute("UPDATE agg.round_season_race SET rank = rank - 100 WHERE competition_season_id = 1 AND rank > 100")
+        published = [r[0] for r in self.db.execute(
+            "SELECT player_id FROM agg.round_season_race WHERE competition_season_id = 1 ORDER BY rank").fetchall()]
+        self.assertEqual(published, [whole[1], whole[0]] + whole[2:10])
+        added = rounds.complete_races(self.db, 2025)
+        self.assertEqual(added, {(1, key): len(whole) - rounds.LEGACY_RACE})
+        stored = self.db.execute("SELECT rank, player_id FROM agg.round_season_race WHERE competition_season_id = 1 ORDER BY rank").fetchall()
+        self.assertEqual([r[0] for r in stored], list(range(1, len(whole) + 1)))
+        self.assertEqual([r[1] for r in stored], published + whole[10:])
+        self.assertEqual(self.one("SELECT count(*) FROM api.round_season_race WHERE competition_season_id = 1")[0], len(whole))
+        # Once whole, nothing is added again; the daily pass (refresh) runs it and adds nothing either.
+        self.assertEqual(rounds.complete_races(self.db, 2025), {})
+        rounds.refresh(self.db, 2025)
+        self.assertEqual(self.one("SELECT count(*) FROM agg.round_season_race WHERE competition_season_id = 1")[0], len(whole))
 
     def test_power_rankings_of_clubs(self):
         rows = self.db.execute("SELECT team_id, elo, rank, matches, scope FROM agg.team_power WHERE season_id=2025 ORDER BY rank").fetchall()
@@ -774,6 +801,79 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(forecast.refresh(self.db, 2025), (0, 0))
         self.assertEqual(self.one("SELECT (SELECT count(*) FROM agg.match_forecasts), (SELECT count(*) FROM agg.season_projections)"), (0, 0))
 
+    def test_zzzz_the_forecasts_published_are_kept(self):
+        # 194 (FAILURE_MODES.md §89.1): the last forecast written before a match's kick-off stays once it is played.
+        from vega import forecast
+
+        sys.path.insert(0, str(ROOT / "tools"))
+        import evaluate_forecast
+
+        x = self.db.execute
+        x("""INSERT INTO core.matches(id,competition_season_id,season_id,source,status,home_team_id,away_team_id,kickoff_at)
+             VALUES (9110,1,2025,'pitchapi','not_started',1,2, now() + interval '2 days'),
+                    (9111,1,2025,'pitchapi','not_started',3,4, now() - interval '10 minutes'),
+                    (9112,1,2025,'pitchapi','not_started',5,6, now() + interval '60 days')""")
+        # A day without an hour: three days ahead, and today's (its kick-off is read as 00:00 UTC, already past).
+        x("""INSERT INTO core.matches(id,competition_season_id,season_id,source,status,home_team_id,away_team_id,match_date)
+             VALUES (9113,1,2025,'pitchapi','not_started',7,8, (now() AT TIME ZONE 'UTC')::date + 3),
+                    (9114,1,2025,'pitchapi','not_started',2,1, (now() AT TIME ZONE 'UTC')::date)""")
+        self.addCleanup(x, "DELETE FROM core.matches WHERE id BETWEEN 9110 AND 9114")
+        log = lambda: x("SELECT match_id FROM agg.match_forecast_log ORDER BY 1").fetchall()  # noqa: E731
+        row = lambda: self.one("SELECT first_computed_at, computed_at, home_win, draw, away_win FROM agg.match_forecast_log WHERE match_id = 9110")  # noqa: E731
+        minimum, forecast.MIN_FIT = forecast.MIN_FIT, 20
+        try:
+            forecast.refresh(self.db, 2025)
+            # The five are forecast as before; two are kept: 9111 is under way though the base still calls it « to
+            # play » and 9114's day has begun (89.1-a), 9112 is further ahead than the form's horizon (89.1-b).
+            self.assertTrue({9110, 9111, 9112, 9113, 9114} <= {m for (m,) in x("SELECT match_id FROM agg.match_forecasts").fetchall()})
+            self.assertEqual(log(), [(9110,), (9113,)])
+            self.assertEqual(self.one("""SELECT l.kickoff_at = m.match_date::timestamp AT TIME ZONE 'UTC'
+                                         FROM agg.match_forecast_log l JOIN core.matches m ON m.id = l.match_id WHERE l.match_id = 9113""")[0], True)
+            kept = self.one("""SELECT (l.home_win, l.draw, l.away_win, l.home_goals, l.away_goals, l.home_elo, l.away_elo, l.home_form, l.away_form)
+                                    = (f.home_win, f.draw, f.away_win, f.home_goals, f.away_goals, f.home_elo, f.away_elo, f.home_form, f.away_form),
+                                 l.model_version, l.rho = o.rho, l.kickoff_at = m.kickoff_at, l.first_computed_at = l.computed_at
+                               FROM agg.match_forecast_log l JOIN agg.match_forecasts f USING (match_id)
+                               JOIN agg.forecast_models o ON o.id = f.model_id JOIN core.matches m ON m.id = l.match_id
+                               WHERE l.match_id = 9110""")
+            self.assertEqual(kept, (True, forecast.MODEL_VERSION, True, True, True))
+            # 89.1-c: a second pass keeps one row and its first writing's time, and replaces the rest.
+            first = row()
+            x("UPDATE agg.match_forecast_log SET home_win = 0.123 WHERE match_id = 9110")  # what the next pass must replace
+            forecast.refresh(self.db, 2025)
+            again = row()
+            self.assertEqual(log(), [(9110,), (9113,)])
+            self.assertEqual(again[0], first[0])
+            self.assertGreater(again[1], first[1])
+            self.assertEqual(again[2:], first[2:])
+            # 89.1-h: the read, under the match's public id.
+            self.assertEqual(self.one("SELECT count(*), min(home_win + draw + away_win) > 0.999 FROM api.match_forecast_log WHERE match_key = 9110"), (1, True))
+            # 89.1-a: once the match has kicked off, a pass forecasts it again and its row does not move.
+            x("UPDATE core.matches SET kickoff_at = clock_timestamp() WHERE id = 9110")
+            forecast.refresh(self.db, 2025)
+            self.assertEqual(row(), again)
+            # 89.1-e: played, it is no longer forecast and its row stays; the evaluator's export reads it with its result.
+            x("UPDATE core.matches SET status = 'finished', home_score = 2, away_score = 1 WHERE id = 9110")
+            forecast.refresh(self.db, 2025)
+            self.assertEqual(row(), again)
+            self.assertEqual(self.one("SELECT count(*) FROM agg.match_forecasts WHERE match_id = 9110")[0], 0)
+            exported = evaluate_forecast.log_rows(self.db)
+            self.assertEqual([(r["home_goals"], r["away_goals"]) for r in exported], [(2, 1)])
+            self.assertAlmostEqual(exported[0]["home_win"], again[2], places=6)
+            self.assertEqual(len(evaluate_forecast.from_log(exported)["matches"]), 1)
+            # The backtest's export: the matches the model is fitted on, each with its day and its two strengths before it.
+            observed = evaluate_forecast.observed_rows(self.db)
+            self.assertGreaterEqual(len(observed), 56)
+            self.assertTrue({"match", "date", "competition", "elo_home", "elo_away", "neutral", "home_goals", "away_goals", "home", "away",
+                             "home_xg", "away_xg"} <= set(observed[0]))
+        finally:
+            forecast.MIN_FIT = minimum
+        # 89.1-d: a pass without a model empties the forecasts as before and leaves the log as it is.
+        self.assertEqual(forecast.refresh(self.db, 2025), (0, 0))
+        self.assertEqual(log(), [(9110,), (9113,)])
+        # 89.1-g: a match deleted takes its row with it.
+        x("DELETE FROM core.matches WHERE id BETWEEN 9110 AND 9114")
+        self.assertEqual(log(), [])
+
     def test_zzzzz_every_competition_s_matches_are_forecast(self):
         # Every competition has its predictions (the user, 17 Nov 2026): a complementary source's league (open-matchday's
         # National League) is projected like a league, and every match still to play between two rated teams is
@@ -816,7 +916,7 @@ class ModelsTest(unittest.TestCase):
             x("DELETE FROM core.matches WHERE id BETWEEN 9200 AND 9215")
 
     def test_zzzzz_every_league_match_counts_once_and_no_strength_gives_no_projection(self):
-        # FAILURE_MODES §62 (62r, 62s; #217), written before the code. A league's awarded match counts with its score, a
+        # FAILURE_MODES §91 (91r, 91s; #217), written before the code. A league's awarded match counts with its score, a
         # postponed match alone is still to play, the source's old copy of a played match and a canceled match are not;
         # a league one of whose clubs still to play has no Elo is not projected.
         from datetime import date, timedelta
@@ -851,7 +951,7 @@ class ModelsTest(unittest.TestCase):
                 self.assertGreater(projected[team][2], projected[team][1])
             for team in (1, 2, 5, 6):  # none left: the old copy and the canceled match are not replayed
                 self.assertEqual(projected[team][2], projected[team][1])
-            # 62s: no Elo for a club still to play, no projection of its league.
+            # 91s: no Elo for a club still to play, no projection of its league.
             self.assertEqual(self.one("SELECT count(*) FROM agg.season_projections WHERE competition_season_id = 62001")[0], 0)
             self.assertEqual(self.one("SELECT count(*) FROM agg.season_projection_places WHERE competition_season_id = 62001")[0], 0)
         finally:

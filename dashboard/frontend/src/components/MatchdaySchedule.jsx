@@ -1,6 +1,7 @@
 "use client";
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import Icon from "./Icon.jsx";
+import SelectPill from "./SelectPill.jsx";
 import { Empty, Pager, Skeleton } from "./UI.jsx";
 import { MatchLink } from "./MatchLink.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
@@ -11,6 +12,11 @@ import {
   nearestUntried,
   withNextMatchday,
 } from "../services/competition-matchdays.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import {
+  localizeMatchdaySummary,
+  localizeRoundLabel,
+} from "../i18n/details-client.js";
 
 async function fetchRounds(client, competition, season, candidates) {
   const found = {};
@@ -52,6 +58,7 @@ export default function MatchdaySchedule({
   initialStatus = "finished",
 }) {
   const f = useFootball();
+  const { td, locale } = useI18n();
   const [selection, setSelection] = useState(null);
   const [page, setPage] = useState(1);
   const [extra, setExtra] = useState({});
@@ -155,91 +162,104 @@ export default function MatchdaySchedule({
   }
 
   if (!matches.length)
-    return <Empty>Aucune rencontre collectée pour cette saison.</Empty>;
+    return <Empty>{td("match.noFixturesSeason")}</Empty>;
   if (!selected)
-    return <Empty>Aucune rencontre collectée pour cette saison.</Empty>;
+    return <Empty>{td("match.noFixturesSeason")}</Empty>;
   // The matchday names answer after the fixtures. Until they do, the calendar would read as one
   // unnamed list (« Journée non renseignée »): the view keeps its loading state instead.
   if (competition.id && season && resource.loading && !resource.value)
     return (
-      <section className="matchday-schedule" aria-label="Matchs par journée">
-        <Skeleton data-page-loading="" label="Chargement des journées…" kind="table" lines={9} />
+      <section className="matchday-schedule" aria-label={td("match.matchesByRoundAria")}>
+        <Skeleton
+          data-page-loading=""
+          label={td("match.loadingRounds")}
+          kind="table"
+          lines={9}
+        />
       </section>
     );
   return (
-    <section className="matchday-schedule" aria-label="Matchs par journée">
+    <section className="matchday-schedule" aria-label={td("match.matchesByRoundAria")}>
       {resource.loading && (
-        <Skeleton label="Chargement des journées…" lines={2} />
+        <Skeleton label={td("match.loadingRounds")} lines={2} />
       )}
-      <div className="matchday-toolbar">
-        <h3 className="matchday-heading" aria-live="polite">
-          {selected.label}
-        </h3>
-        <nav
-          className="matchday-navigation"
-          aria-label="Navigation entre les journées"
-        >
-          <button
-            type="button"
-            className="button button-secondary matchday-arrow"
-            aria-label="Journée précédente"
-            disabled={position <= 0}
-            onClick={() => choose(groups[position - 1].key)}
+      {/* The chosen matchday on its own card, the next one on another (§ 83). */}
+      <div className="matchday-current">
+        <div className="matchday-toolbar">
+          <div className="matchday-title">
+            <h3 className="matchday-heading" aria-live="polite">
+              {localizeRoundLabel(selected.label, td, locale)}
+            </h3>
+            <small className="matchday-summary">
+              {localizeMatchdaySummary(selected, td, locale)}
+            </small>
+          </div>
+          <nav
+            className="matchday-navigation"
+            aria-label={td("match.roundsNavAria")}
           >
-            <Icon name="back" />
-          </button>
-          <label className="sr-only" htmlFor="matchday-choice">
-            Choisir une journée
-          </label>
-          <select
-            id="matchday-choice"
-            value={selected.key}
-            onChange={(event) => choose(event.target.value)}
-          >
-            {groups.map((group) => (
-              <option key={group.key} value={group.key}>
-                {group.label}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            className="button button-secondary matchday-arrow"
-            aria-label="Journée suivante"
-            disabled={position >= groups.length - 1}
-            onClick={() => choose(groups[position + 1].key)}
-          >
-            <Icon name="arrow" />
-          </button>
-        </nav>
+            <button
+              type="button"
+              className="button button-secondary matchday-arrow"
+              aria-label={td("match.prevRound")}
+              disabled={position <= 0}
+              onClick={() => choose(groups[position - 1].key)}
+            >
+              <Icon name="back" />
+            </button>
+            <SelectPill
+              controlId="matchday-choice"
+              label={td("match.chooseRound")}
+              value={selected.key}
+              options={groups.map((group) => ({
+                value: group.key,
+                label: localizeRoundLabel(group.label, td, locale),
+              }))}
+              onChange={choose}
+            />
+            <button
+              type="button"
+              className="button button-secondary matchday-arrow"
+              aria-label={td("match.nextRound")}
+              disabled={position >= groups.length - 1}
+              onClick={() => choose(groups[position + 1].key)}
+            >
+              <Icon name="arrow" />
+            </button>
+          </nav>
+        </div>
+        {selected.matches.some((match) => match.fixtureIdentityUncertain) && (
+          <p className="matchday-note">{td("match.uncertainIdentityNote")}</p>
+        )}
+        {selected.key === "unknown" && (
+          <p className="matchday-note">
+            {loadingMore
+              ? td("match.searchingRounds")
+              : td("match.unknownRoundNote")}
+          </p>
+        )}
+        {selected.matches
+          .slice((current - 1) * 30, current * 30)
+          .map((match) => (
+            <MatchLink key={match.id} match={match} showKickoff />
+          ))}
+        <Pager
+          page={current}
+          total={pages}
+          onChange={setPage}
+          label={td("match.roundPaginationAria")}
+        />
       </div>
-      {selected.matches.some((match) => match.fixtureIdentityUncertain) && (
-        <p className="matchday-note">
-          Certaines rencontres apparaissent plusieurs fois dans les données ; leur
-          fiche et leur horaire restent à confirmer.
-        </p>
-      )}
-      {selected.key === "unknown" && (
-        <p className="matchday-note">
-          {loadingMore
-            ? "Recherche des journées en cours…"
-            : "La journée de ces rencontres n’est pas précisée. Elles restent accessibles par date."}
-        </p>
-      )}
-      {selected.matches.slice((current - 1) * 30, current * 30).map((match) => (
-        <MatchLink key={match.id} match={match} showKickoff />
-      ))}
-      <Pager
-        page={current}
-        total={pages}
-        onChange={setPage}
-        label="Pagination des matchs de la journée"
-      />
       {following && (
         <section className="matchday-next" aria-labelledby={nextHeading}>
-          <h3 id={nextHeading} className="matchday-next-heading">
-            {following.label}
-          </h3>
+          <div className="matchday-next-title">
+            <h3 id={nextHeading} className="matchday-next-heading">
+              {localizeRoundLabel(following.label, td, locale)}
+            </h3>
+            <small className="matchday-summary">
+              {localizeMatchdaySummary(following, td, locale)}
+            </small>
+          </div>
           {following.matches.map((match) => (
             <MatchLink key={match.id} match={match} showKickoff />
           ))}
@@ -254,8 +274,8 @@ export default function MatchdaySchedule({
             disabled={loadingMore}
           >
             {loadingMore
-              ? "Recherche des journées…"
-              : "Rechercher d’autres journées"}
+              ? td("match.searchingMoreRounds")
+              : td("match.searchMoreRounds")}
           </button>
         )}
     </section>

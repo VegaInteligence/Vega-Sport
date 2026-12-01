@@ -73,9 +73,24 @@
 //     Dark at load (B12a), after a navigation (B12b) and after the button (B12c) held before and
 //     must still hold; so must a page without scripts (B12i: dark, #0E0F12) and a browser that
 //     refuses the storage (B12j: #0E0F12 at load, #F6F8FB after the button).
+//  B13 (document recreation, issue #113) When React re-creates the whole document in the browser
+//     (clearContainerSparingly removes non-stylesheet links and metas from <head> and resets
+//     <html data-theme="dark"> without re-running #vega-theme), the page must still show the
+//     visitor's theme, its one themed icon and its one theme colour:
+//      - B13a: signed out, OS light, Next CSR error fallback (<html id="__next_error__">) ->
+//        light, icon-light.svg?v=5 alone, #F6F8FB alone;
+//      - B13b: signed out, OS dark, hydration bailout (#vega-route stripped) ->
+//        dark, icon-dark.svg?v=5 alone, #0E0F12 alone;
+//      - B13c: storage refused (getItem/setItem throw), OS light, Next CSR error fallback ->
+//        light, icon-light.svg?v=5 alone, #F6F8FB alone;
+//      - B13d: signed in with stored light theme (localStorage "statarena.theme" = "light",
+//        OS dark), hydration bailout (#vega-route stripped) -> light, icon-light.svg?v=5 alone,
+//        #F6F8FB alone.
+//     Every check also verifies that React really re-created the document (a sentinel meta tag
+//     added to <head> right after commit disappears via clearContainerSparingly).
 //  X1 No page error and no console error on the home page (desktop dark and light, phone,
 //     without scripts, storage refused) nor on the Matchs page reached from it.
-//     The loading page's console is recorded in the evidence, not judged here.
+//     The loading and document-recreation pages' console is recorded in the evidence, not judged here.
 //
 // Run against a local front (NEXT_PUBLIC_API_ORIGIN = the public API) or the public site:
 //   node tests/e2e/brand.e2e.mjs <base url> <evidence dir>
@@ -246,13 +261,13 @@ const { chromium } = playwright();
 const browser = await chromium.launch();
 const consoleLog = [], elsewhere = [];
 const watch = (page, name) => {
-  const log = name === "loading" ? elsewhere : consoleLog;
+  const log = name === "loading" || name.startsWith("recreate") ? elsewhere : consoleLog;
   page.on("pageerror", (e) => log.push(`${name} pageerror ${e.message.split("\n")[0]}`));
   page.on("console", (m) => { if (m.type() === "error") log.push(`${name} console ${m.text().slice(0, 200)}`); });
 };
-const open = async (options, name, theme) => {
-  const context = await browser.newContext({ locale: "fr-FR", ...options });
-  if (theme) await context.addInitScript((t) => { try { localStorage.setItem("statarena.theme", t); } catch {} }, theme);
+// Signed out the site's theme is the computer's (§ 76.2): the colour scheme is the theme, dark unless said.
+const open = async (options, name, theme = "dark") => {
+  const context = await browser.newContext({ locale: "fr-FR", colorScheme: theme, ...options });
   const page = await context.newPage();
   watch(page, name);
   return page;
@@ -379,10 +394,10 @@ try {
   const colourMovedDark = await colours(dark);
   check("B12b", `dark theme, after a navigation inside the site (home → Matchs, same document): still ${THEME_COLOUR.dark} alone`,
     `${readings(colourMovedDark)} — same document: ${stayedDark} — head rebuilt: ${rebuiltDark}`, stayedDark && rebuiltDark && only(colourMovedDark, themed("dark")));
-  await dark.locator(".theme-toggle").first().click();
+  await dark.emulateMedia({ colorScheme: "light" }); // the computer turns light (no theme button since § 76.2)
   await dark.waitForFunction(() => document.documentElement.dataset.theme === "light");
   const colourSwitchedLight = await colours(dark);
-  check("B12c", `after the theme button (dark → light): ${THEME_COLOUR.light} alone`, readings(colourSwitchedLight), only(colourSwitchedLight, themed("light")));
+  check("B12c", `after the computer turns light (dark → light): ${THEME_COLOUR.light} alone`, readings(colourSwitchedLight), only(colourSwitchedLight, themed("light")));
   const rebuiltLight = await follow(dark, ".topbar .brand", (url) => url.pathname === "/");
   const colourBackLight = await colours(dark);
   const stayedLight = await dark.evaluate(() => window.__sameDocument === true);
@@ -420,7 +435,7 @@ try {
   await refused.goto(base + "/", { waitUntil: "networkidle" });
   const iconRefused = await icons(refused);
   const colourRefused = await colours(refused);
-  await refused.locator(".theme-toggle").first().click();
+  await refused.emulateMedia({ colorScheme: "light" });
   await refused.waitForFunction(() => document.documentElement.dataset.theme === "light");
   const iconRefusedLight = await icons(refused);
   const colourRefusedLight = await colours(refused);
@@ -429,6 +444,85 @@ try {
   check("B12j", `storage refused: ${THEME_COLOUR.dark} alone at load, ${THEME_COLOUR.light} alone after the theme button`,
     `at load: ${readings(colourRefused)} — after the button: ${readings(colourRefusedLight)}`, only(colourRefused, themed("dark")) && only(colourRefusedLight, themed("light")));
   await refused.context().close();
+
+  // ---- B13: document recreation (clearContainerSparingly resets <html data-theme> and strips head tags)
+  const testRecreation = async (id, label, { fault, colorScheme, stored, refuseStorage, signedIn = false, expectedTheme }) => {
+    const page = await open(DESKTOP, `recreate-${id}`, colorScheme);
+    if (refuseStorage) {
+      await page.context().addInitScript(() => {
+        const refuse = () => { throw new DOMException("The operation is insecure.", "SecurityError"); };
+        Storage.prototype.getItem = refuse;
+        Storage.prototype.setItem = refuse;
+      });
+    } else if (stored) {
+      await page.context().addInitScript((value) => {
+        try { localStorage.setItem("statarena.theme", value); } catch {}
+      }, stored);
+    }
+    if (signedIn) {
+      await page.context().addInitScript(() => {
+        try { localStorage.setItem("vega.account.hint.v1", "1"); } catch {}
+      });
+      await page.route((url) => url.pathname === "/api/auth/get-session", (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ user: { id: "u1", email: "test@example.com" }, session: { id: "s1" } }),
+        }),
+      );
+      await page.route((url) => url.pathname === "/api/account/session", (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ account: { id: "u1", isOnboarded: true }, level: 0, isOnboarded: true }),
+        }),
+      );
+      await page.route((url) => url.pathname === "/api/account/preferences", (route) =>
+        route.fulfill({ status: 404, contentType: "application/json", body: "{}" }),
+      );
+    }
+    let faulted = 0;
+    await page.route((url) => url.pathname === "/", async (route) => {
+      if (route.request().resourceType() !== "document") return route.continue();
+      const response = await route.fetch();
+      const raw = await response.text();
+      // Induce either Next.js's CSR error fallback (<html id="__next_error__"> -> createRoot(document))
+      // or a root hydration mismatch (removing #vega-route -> React error #418), both of which run
+      // clearContainerSparingly(document) without re-running #vega-theme.
+      const body = fault === "next-error"
+        ? raw.replace(/<html\b/, () => { faulted++; return '<html id="__next_error__"'; })
+        : raw.replace(/<script id="vega-route">[\s\S]*?<\/script>/, () => { faulted++; return ""; });
+      await route.fulfill({ response, body });
+    });
+    await page.goto(base + "/", { waitUntil: "commit" });
+    await page.waitForFunction(() => Boolean(document.head && document.documentElement.dataset.theme));
+    // Place a non-stylesheet sentinel <meta> in <head> right after #vega-theme ran; React's
+    // clearContainerSparingly removes it only when the whole document is actually re-created.
+    await page.evaluate(() => {
+      const sentinel = document.createElement("meta");
+      sentinel.id = "vega-recreate-probe";
+      sentinel.name = "vega-recreate-probe";
+      sentinel.content = "server-html";
+      document.head.appendChild(sentinel);
+    });
+    const recreated = await page
+      .waitForFunction(() => !document.getElementById("vega-recreate-probe"), null, { timeout: 10000 })
+      .then(() => true, () => false);
+    await page.waitForSelector(".topbar .brand", { timeout: 10000 }).catch(() => {});
+    const seenIcons = await icons(page);
+    const seenColours = await colours(page);
+    check(
+      id,
+      `document recreated (${label}): recreated, ${themeIcon(expectedTheme)} alone, ${themed(expectedTheme)}`,
+      { fault, faulted, recreated, icons: readings(seenIcons), colours: readings(seenColours) },
+      faulted > 0 && recreated && only(seenIcons, themeIcon(expectedTheme)) && only(seenColours, themed(expectedTheme)),
+    );
+    await page.context().close();
+  };
+  await testRecreation("B13a", "signed out, OS light, next-error", { fault: "next-error", colorScheme: "light", stored: null, refuseStorage: false, expectedTheme: "light" });
+  await testRecreation("B13b", "signed out, OS dark, cut-route", { fault: "cut-route", colorScheme: "dark", stored: null, refuseStorage: false, expectedTheme: "dark" });
+  await testRecreation("B13c", "storage refused, OS light, next-error", { fault: "next-error", colorScheme: "light", stored: null, refuseStorage: true, expectedTheme: "light" });
+  await testRecreation("B13d", "signed in stored light on OS dark, cut-route", { fault: "cut-route", colorScheme: "dark", stored: "light", refuseStorage: false, signedIn: true, expectedTheme: "light" });
 
   // ---- B3: the drawings themselves
   for (const [file, fill] of [["logo-dark", "#F4F1EA"], ["logo-light", "#07080B"], ["symbol-dark", "#F4F1EA"], ["symbol-light", "#07080B"], ["icon-dark", "#F4F1EA"], ["icon-light", "#07080B"], ["favicon", "#F4F1EA"]]) {
@@ -450,12 +544,12 @@ try {
   const colourMoved = await colours(light);
   check("B12f", `light theme, after a navigation inside the site (home → Matchs, same document): still ${THEME_COLOUR.light} alone`,
     `${readings(colourMoved)} — same document: ${await sameDocument()} — head rebuilt: ${rebuilt}`, (await sameDocument()) && rebuilt && only(colourMoved, themed("light")));
-  await light.locator(".theme-toggle").first().click();
+  await light.emulateMedia({ colorScheme: "dark" });
   await light.waitForFunction(() => document.documentElement.dataset.theme === "dark");
   const switched = await icons(light);
-  check("B5m", `after the theme button (light → dark): ${themeIcon("dark")} alone`, readings(switched), only(switched, themeIcon("dark")));
+  check("B5m", `after the computer turns dark (light → dark): ${themeIcon("dark")} alone`, readings(switched), only(switched, themeIcon("dark")));
   const colourSwitched = await colours(light);
-  check("B12g", `after the theme button (light → dark): ${THEME_COLOUR.dark} alone`, readings(colourSwitched), only(colourSwitched, themed("dark")));
+  check("B12g", `after the computer turns dark (light → dark): ${THEME_COLOUR.dark} alone`, readings(colourSwitched), only(colourSwitched, themed("dark")));
   const rebuiltBack = await follow(light, ".topbar .brand", (url) => url.pathname === "/");
   const back = await icons(light);
   check("B5n", `after the button, then a navigation (Matchs → home, same document): still ${themeIcon("dark")} alone`,
@@ -536,7 +630,7 @@ try {
         observed: new Date().toISOString(),
         base,
         rerun: `node tests/e2e/brand.e2e.mjs ${base} ${out}`,
-        setup: "Chromium headless, fr-FR; desktop 1365×900 (dark, then light through localStorage statarena.theme), widths 1120, 1024, 768 and 700, phone 393×852 (touch, ×3). B5: every list of icons is read 5 times, 300 ms apart, after a navigation once the head's icon links are rebuilt (a new apple-touch-icon node, waited for 5 s at most; a navigation check fails when it is not seen); B5o runs with JavaScript off; B5p makes Storage.getItem and Storage.setItem throw. B12: every list of theme colours is read the same way, at the same moments, with the site's theme (html data-theme) and the body's computed background; B12c and B12d press the theme button on the dark page, then follow the home link; B12i and B12j use the pages of B5o and B5p. B9 holds every /api/ answer for 8 s. A local server needs ORION_API_ORIGIN (report images) and, for the header to carry the account button as in production, NEON_AUTH_BASE_URL=http://127.0.0.1:9 with any NEON_AUTH_COOKIE_SECRET of 32 characters.",
+        setup: "Chromium headless, fr-FR; desktop 1365×900 (dark, then light through the colour scheme: signed out the theme is the computer's, § 76.2), widths 1120, 1024, 768 and 700, phone 393×852 (touch, ×3). B5: every list of icons is read 5 times, 300 ms apart, after a navigation once the head's icon links are rebuilt (a new apple-touch-icon node, waited for 5 s at most; a navigation check fails when it is not seen); B5o runs with JavaScript off; B5p makes Storage.getItem and Storage.setItem throw. B12: every list of theme colours is read the same way, at the same moments, with the site's theme (html data-theme) and the body's computed background; B12c and B12d turn the computer light on the dark page, then follow the home link; B12i and B12j use the pages of B5o and B5p. B9 holds every /api/ answer for 8 s. A local server needs ORION_API_ORIGIN (report images) and, for the header to carry the account button as in production, NEON_AUTH_BASE_URL=http://127.0.0.1:9 with any NEON_AUTH_COOKIE_SECRET of 32 characters.",
         inputs: { home: "/", loading: "/joueurs/", report: REPORT, faviconVersion: VERSION, themeColour: THEME_COLOUR, ivory: IVORY, night: NIGHT },
         results,
         console: consoleLog,

@@ -6,10 +6,15 @@ import { useResource, json } from "./resources.js";
 import { timeline } from "../../../shared/inplay.js";
 
 const none = (error) =>
-  /\bHTTP 404\b/.test(error?.message || "") ? null : Promise.reject(error);
+  error?.status === 404 || /\bHTTP 404\b/.test(error?.message || "") ? null : Promise.reject(error);
 
 /** A league's projection, or null without one (a season over, a cup, a league too small). */
 export function useSeasonProjection(competitionId, season) {
+  return useSeasonProjectionState(competitionId, season).value;
+}
+
+/** The same, with `settled`: true once it is known whether the league has one (asked, answered or refused). */
+export function useSeasonProjectionState(competitionId, season) {
   const enabled = Boolean(competitionId && /^\d{4}\/\d{4}$/.test(season || ""));
   const resource = useResource(
     `season-projection:${competitionId || "none"}:${season || "none"}`,
@@ -17,7 +22,10 @@ export function useSeasonProjection(competitionId, season) {
       json("/api/forecasts/season?" + new URLSearchParams({ competition: competitionId, season })).catch(none),
     enabled,
   );
-  return enabled && !resource.error ? (resource.value ?? null) : null;
+  return {
+    value: enabled && !resource.error ? (resource.value ?? null) : null,
+    settled: !enabled || Boolean(resource.error) || !resource.loading,
+  };
 }
 
 /** A match's forecast, or null without one (a match played, a team without a strength). */
@@ -50,6 +58,13 @@ export function elevenWord(deviation) {
   return `${size >= ELEVEN_FAR ? "nettement " : ""}${deviation > 0 ? "plus fort" : "moins fort"} que son onze habituel`;
 }
 
+/** A side's eleven in a few words for the forecast card (§ 70), and its tone: same, up or down. */
+export function elevenTag(deviation) {
+  const words = elevenWord(deviation).replace("de son onze habituel", "de l'habituel").replace("que son onze habituel", "que l'habituel");
+  const size = Math.abs(deviation);
+  return { words, tone: !(size >= ELEVEN_NEAR) ? "same" : deviation > 0 ? "up" : "down" };
+}
+
 /**
  * What a match's card shows: the forecast that read the two confirmed line-ups when the
  * answer carries one (with what each eleven is against its club's usual one, and the
@@ -60,14 +75,22 @@ export function matchForecastReading(answer, home, away) {
   const read = answer.lineups?.forecast;
   // A match about to be played also reads each club's last ten matches (their chances, and what the results owe to something else).
   const recent = answer.form ? " et leurs dix derniers matchs (xG)" : "";
+  // What the model read, one chip each on the card (§ 70).
+  const sources = ["Force des deux équipes", ...(answer.form ? ["10 derniers matchs (xG)"] : [])];
   if (!read || !answer.lineups.home || !answer.lineups.away)
-    return { forecast: answer.forecast, lineups: false,
+    return { forecast: answer.forecast, lineups: false, sources, elevens: [], without: null,
       basis: `D’après la force des deux équipes avant le match${recent} ; le modèle ne connaît ni les compositions ni les absents.` };
   const before = answer.forecast;
   // A share and its sign are not split between two lines of the sentence.
   const whole = (value) => share(value).replace(/ /g, "\u00a0");
   return {
     forecast: read, lineups: true,
+    sources: [...sources, "Compositions confirmées"],
+    elevens: [
+      { side: "home", name: home, ...elevenTag(answer.lineups.home.deviation) },
+      { side: "away", name: away, ...elevenTag(answer.lineups.away.deviation) },
+    ],
+    without: before,
     basis: `D’après la force des deux équipes${answer.form ? ", leurs dix derniers matchs (xG)" : ""} et leurs compositions confirmées : le onze de ${home} est ${elevenWord(answer.lineups.home.deviation)}, celui de ${away} ${elevenWord(answer.lineups.away.deviation)}.`,
     before: `Sans les compositions : ${home} ${whole(before.home)} · nul ${whole(before.draw)} · ${away} ${whole(before.away)}.`,
   };

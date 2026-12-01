@@ -44,10 +44,18 @@ class AccountCapacityTest(unittest.TestCase):
         self.assertGreaterEqual(self.idle_ms, 30_000)
         self.assertLessEqual(self.idle_ms, 120_000)
 
-    def test_the_four_logins_fit_the_instance(self):
-        self.assertEqual(set(migrate.LOGINS), {"collect", "calc", "read", "account"})
-        self.assertEqual(sum(migrate.CONNECTION_LIMITS.values()), 96)
+    # The PannaData loader's login (backend/panna/FAILURE_MODES.md GH278-ah): 4 connections, one runner and its
+    # reconnections.
+    def test_the_five_logins_fit_the_instance(self):
+        self.assertEqual(set(migrate.LOGINS), {"collect", "calc", "read", "account", "panna"})
+        self.assertEqual(migrate.CONNECTION_LIMITS["panna"], 4)
+        self.assertEqual(sum(migrate.CONNECTION_LIMITS.values()), 100)
         self.assertLessEqual(sum(migrate.CONNECTION_LIMITS.values()), 200)
+
+    def test_front_and_store_memory_is_1024(self):
+        for name in ("Front", "Store"):
+            fn = one(rf"\n  {name}:\n    Type: AWS::Lambda::Function\n((?:    [^\n]*\n)+)", TEMPLATE, f"{name} function")
+            self.assertEqual(int(one(r"\n      MemorySize: (\d+)\n", fn, f"{name} MemorySize")), 1024)
 
 
 if __name__ == "__main__":

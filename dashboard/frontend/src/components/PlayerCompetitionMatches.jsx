@@ -3,7 +3,6 @@ import React, { useMemo, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useFootball } from "../hooks/FootballContext.jsx";
-import { date, number } from "../services/format.js";
 import { positionOf } from "../services/player-profile.js";
 import { isNationalTeamCompetition } from "../services/player-team-seasons.js";
 import {
@@ -17,12 +16,23 @@ import {
 import { Media, Segments } from "./UI.jsx";
 import NationalFlag from "./NationalFlag.jsx";
 import { playerCompetitionHref } from "../services/player-competition-navigation.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeCountry } from "../i18n/countries.js";
+import { localizePositionBucket } from "../i18n/domain.js";
+import {
+  formatLocalizedNumber,
+  formatShortIsoDate,
+  localizeParticipationStatus,
+} from "../i18n/details-client.js";
 import styles from "./PlayerCompetitionMatches.module.css";
 import { Term } from "./Hint.jsx";
 
 function Team({ team, national, season }) {
-  if (!team) return <span>Équipe inconnue</span>;
-  const name = national ? nationalTeamName(team.name, season) : team.name;
+  const { td, lang } = useI18n();
+  if (!team) return <span>{td("player.compMatches.unknownTeam")}</span>;
+  const name = national
+    ? localizeCountry(nationalTeamName(team.name, season), lang)
+    : team.name;
   return (
     <span className={styles.team}>
       {national && nationalFlagCode(team.name, season) ? (
@@ -34,18 +44,19 @@ function Team({ team, national, season }) {
       ) : team.imageUrl ? (
         <Media name={name} url={team.imageUrl} className={styles.crest} />
       ) : null}
-      <span>{name || "Équipe inconnue"}</span>
+      <span>{name || td("player.compMatches.unknownTeam")}</span>
     </span>
   );
 }
 function Score({ match, f }) {
+  const { td, locale } = useI18n();
   if (!match) return <span>—</span>;
   const home = match.home?.score ?? match.score_home;
   const away = match.away?.score ?? match.score_away;
   const value =
     match.status === "not_started" || match.finished === false
-      ? "À venir"
-      : `${number(home)} – ${number(away)}`;
+      ? td("player.compMatches.upcoming")
+      : `${formatLocalizedNumber(home, 0, locale)} – ${formatLocalizedNumber(away, 0, locale)}`;
   const external = matchExternalUrl(match);
   if (external)
     return (
@@ -53,7 +64,7 @@ function Score({ match, f }) {
         href={external}
         target="_blank"
         rel="noreferrer"
-        aria-label={`Voir le match, score ${value}`}
+        aria-label={td("player.compMatches.seeMatchScore", { score: value })}
       >
         {value}
       </a>
@@ -73,7 +84,7 @@ function Score({ match, f }) {
         sourceSeason: match.season || "",
         tab: "results",
       })}
-      aria-label={`Voir le match, score ${value}`}
+      aria-label={td("player.compMatches.seeMatchScore", { score: value })}
     >
       {value}
     </Link>
@@ -97,6 +108,7 @@ export default function PlayerCompetitionMatches({
   sections: suppliedSections,
 }) {
   const f = useFootball(),
+    { t, td, lang, locale } = useI18n(),
     params = useSearchParams(),
     [view, setView] = useState("compact");
   const sections = useMemo(
@@ -112,25 +124,25 @@ export default function PlayerCompetitionMatches({
     [groups, matches, suppliedSections],
   );
   if (!sections.length)
-    return <p>Aucun match disponible pour cette sélection.</p>;
+    return <p>{td("player.compMatches.empty")}</p>;
   return (
-    <section className={styles.matches} aria-label="Détail des performances">
+    <section className={styles.matches} aria-label={td("player.compMatches.aria")}>
       <div className={styles.controls}>
-        <h3>Matchs par compétition</h3>
+        <h3>{td("player.compMatches.title")}</h3>
         <Segments
-          label="Affichage des performances"
+          label={td("player.compMatches.viewAria")}
           value={view}
           onChange={setView}
           items={[
-            ["compact", "Compact"],
-            ["detailed", "Détaillé"],
+            ["compact", td("player.compMatches.compact")],
+            ["detailed", td("player.compMatches.detailed")],
           ]}
         />
       </div>
       {sections.map(({ group, entry, rows }) => {
         const national = isNationalTeamCompetition(entry.competition.id);
         const teamName = national
-          ? nationalTeamName(group.team.name, group.season)
+          ? localizeCountry(nationalTeamName(group.team.name, group.season), lang)
           : group.team.name;
         return (
           <section key={`${group.key}:${entry.key}`} className={styles.section}>
@@ -153,30 +165,37 @@ export default function PlayerCompetitionMatches({
             <div className={styles.scroll}>
               <table className={styles.table}>
                 <caption className="sr-only">
-                  Matchs de {teamName} en {entry.competition.name},{" "}
-                  {group.season}
+                  {td("player.compMatches.caption", {
+                    team: teamName,
+                    comp: entry.competition.name,
+                    season: group.season,
+                  })}
                 </caption>
                 <thead>
                   <tr>
-                    <th scope="col"><Term>Date</Term></th>
-                    <th scope="col"><Term>Domicile</Term></th>
-                    <th scope="col"><Term>Score</Term></th>
-                    <th scope="col"><Term>Extérieur</Term></th>
-                    {suppliedSections && <th scope="col"><Term>Participation</Term></th>}
-                    <th scope="col"><Term>Poste</Term></th>
-                    <th scope="col"><Term>Buts</Term></th>
-                    <th scope="col"><Term>Passes déc.</Term></th>
-                    <th scope="col"><Term>Min.</Term></th>
-                    {DISCIPLINE_COLUMNS.map(([key, color, label]) => (
+                    <th scope="col"><Term label="Date">{t("report.dateCol")}</Term></th>
+                    <th scope="col"><Term label="Domicile">{t("filters.venue.home")}</Term></th>
+                    <th scope="col"><Term label="Score">{t("report.scoreCol")}</Term></th>
+                    <th scope="col"><Term label="Extérieur">{t("filters.venue.away")}</Term></th>
+                    {suppliedSections && (
+                      <th scope="col">
+                        <Term label="Participation">{td("player.compMatches.colParticipation")}</Term>
+                      </th>
+                    )}
+                    <th scope="col"><Term label="Poste">{t("home.colPosition")}</Term></th>
+                    <th scope="col"><Term label="Buts">{t("home.goals")}</Term></th>
+                    <th scope="col"><Term label="Passes déc.">{t("home.assistsShort")}</Term></th>
+                    <th scope="col"><Term label="Min.">{td("player.games.colMin")}</Term></th>
+                    {DISCIPLINE_COLUMNS.map(([key, color]) => (
                       <th scope="col" key={key}>
-                        <CardHeading color={color} text={label} />
+                        <CardHeading color={color} text={td(`player.compMatches.${key}`)} />
                       </th>
                     ))}
                     {view === "detailed" && (
                       <>
                         <th scope="col"><Term>xG</Term></th>
                         <th scope="col"><Term>xA</Term></th>
-                        <th scope="col"><Term>Note Vega</Term></th>
+                        <th scope="col"><Term label="Note Vega">{t("common.vegaGrade")}</Term></th>
                       </>
                     )}
                   </tr>
@@ -185,9 +204,10 @@ export default function PlayerCompetitionMatches({
                   {rows.map(({ row, match, status, statusLabel }) => {
                     const matchId = row?.matchId || match?.id;
                     const cards = disciplineByMatch?.get(matchId);
+                    const pos = positionOf(row);
                     return (
                       <tr key={matchId} data-participation={status}>
-                        <td>{date(match?.date || row?.date)}</td>
+                        <td>{formatShortIsoDate(match?.date || row?.date, locale)}</td>
                         <td>
                           <Team
                             team={match?.home}
@@ -207,21 +227,21 @@ export default function PlayerCompetitionMatches({
                         </td>
                         {suppliedSections && (
                           <td className={styles.participation}>
-                            {statusLabel}
+                            {localizeParticipationStatus(status, td, statusLabel)}
                           </td>
                         )}
-                        <td>{positionOf(row)?.label || "—"}</td>
-                        <td>{number(row?.goals)}</td>
-                        <td>{number(row?.assists)}</td>
-                        <td>{number(row?.minutes)}</td>
+                        <td>{pos ? localizePositionBucket(pos.label, t) : "—"}</td>
+                        <td>{formatLocalizedNumber(row?.goals, 0, locale)}</td>
+                        <td>{formatLocalizedNumber(row?.assists, 0, locale)}</td>
+                        <td>{formatLocalizedNumber(row?.minutes, 0, locale)}</td>
                         {DISCIPLINE_COLUMNS.map(([key]) => (
-                          <td key={key}>{number(cards?.[key])}</td>
+                          <td key={key}>{formatLocalizedNumber(cards?.[key], 0, locale)}</td>
                         ))}
                         {view === "detailed" && (
                           <>
-                            <td>{number(row?.xg, 2)}</td>
-                            <td>{number(row?.xa, 2)}</td>
-                            <td>{number(row?.grade, 0)}</td>
+                            <td>{formatLocalizedNumber(row?.xg, 2, locale)}</td>
+                            <td>{formatLocalizedNumber(row?.xa, 2, locale)}</td>
+                            <td>{formatLocalizedNumber(row?.grade, 0, locale)}</td>
                           </>
                         )}
                       </tr>
@@ -230,7 +250,7 @@ export default function PlayerCompetitionMatches({
                 </tbody>
               </table>
             </div>
-            {!rows.length && <p>Aucune apparition détaillée disponible.</p>}
+            {!rows.length && <p>{td("player.compMatches.emptyRows")}</p>}
           </section>
         );
       })}

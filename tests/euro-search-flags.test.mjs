@@ -20,6 +20,7 @@ import { normalizeText } from "../dashboard/frontend/src/model.js";
 import { editionHeaderStub } from "./edition-stubs.mjs";
 import * as nationalFlags from "../dashboard/frontend/src/services/national-flags.js";
 import * as trophies from "../dashboard/frontend/src/services/trophy-art.js";
+import { resolveI18nStub } from "./support/render-component.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const requireLocal = createRequire(path.join(root, "dashboard/package.json"));
@@ -46,8 +47,10 @@ async function load(file, stubs) {
     filename,
   })(
     (name) => {
-      if (!(name in stubs)) throw new Error("Unexpected import: " + name);
-      return stubs[name];
+      if (name in stubs) return stubs[name];
+      const i18n = resolveI18nStub(name);
+      if (i18n) return i18n;
+      throw new Error("Unexpected import: " + name);
     },
     mod,
     mod.exports,
@@ -191,6 +194,7 @@ test("the Euro results list also displays flags for both national teams", async 
     "dashboard/frontend/src/components/CupCompetition.jsx",
     {
       react: React,
+      "./Icon.jsx": { __esModule: true, default: () => null },
       "./UI.jsx": {
         Card: () => null,
         Media: () => null,
@@ -220,7 +224,7 @@ test("the Euro results list also displays flags for both national teams", async 
       "../services/cup-worker-client.js": { cupWorkerSnapshot: () => {} },
       // The domestic cups' projection (124): none in these cups.
       "./SeasonProjection.jsx": { __esModule: true, default: () => null },
-      "../services/cup-projection.js": { useCupProjection: () => null },
+      "../services/cup-projection.js": { useCupProjection: () => null, useCupProjectionState: () => ({ value: null, settled: true }) },
       "./Hint.jsx": { Term: ({ children }) => children },
     "../services/forecasts.js": { share: (v) => `${Math.round(v * 100)} %` },
     "./MatchForecastBar.jsx": { __esModule: true, default: () => null },

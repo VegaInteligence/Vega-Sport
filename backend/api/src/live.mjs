@@ -94,7 +94,7 @@ export function createLiveHandler(read, { clock = () => Date.now(), config = {} 
       if (url.search) reject(400, "Paramètre invalide.");
       if (settings) return send(req, liveConfig(config), 200, { ttl: 60 });
       const snap = await snapshot(read, found[1], clock() / 1000);
-      if (!snap) reject(404, "Pas de direct pour ce match.");
+      if (!snap) reject(404, "Pas de direct pour ce match.", undefined, { ttl: 30 });
       return send(req, liveBody(snap.state, snap.events, snap.stats), 200, { ttl: 2 });
     } catch (error) {
       return errorResponse(req, error);

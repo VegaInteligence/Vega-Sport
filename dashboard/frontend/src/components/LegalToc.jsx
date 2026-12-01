@@ -3,8 +3,10 @@
 // names the section being read and opens the list. The section in view is marked while scrolling.
 import { useEffect, useState } from "react";
 import { ChevronDown } from "lucide-react";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 export default function LegalToc({ items }) {
+  const { t } = useI18n();
   const [active, setActive] = useState(items[0]?.id);
   const [open, setOpen] = useState(false);
 
@@ -58,13 +60,14 @@ export default function LegalToc({ items }) {
   }, [open]);
 
   const current = items.find((item) => item.id === active) || items[0];
+  const tocLabel = t("legal.toc");
   return (
     <nav
       className="legal-toc"
-      aria-label="Sommaire"
+      aria-label={tocLabel}
       data-open={open ? "true" : "false"}
     >
-      <h2 className="legal-toc-title">Sommaire</h2>
+      <h2 className="legal-toc-title">{tocLabel}</h2>
       <button
         type="button"
         className="legal-toc-toggle"
@@ -72,7 +75,7 @@ export default function LegalToc({ items }) {
         aria-controls="legal-toc-list"
         onClick={() => setOpen((value) => !value)}
       >
-        <span className="legal-toc-toggle-label">Sommaire</span>
+        <span className="legal-toc-toggle-label">{tocLabel}</span>
         <span className="legal-toc-toggle-current">
           <span className="legal-num">{current?.number}</span>
           <span className="legal-toc-toggle-title">{current?.title}</span>

@@ -15,7 +15,7 @@ const DSN = process.env.VEGA_V2_ACCOUNT_TEST_DSN;
 const skip = !DSN && "requires VEGA_V2_ACCOUNT_TEST_DSN (local vega_v2_account_test)";
 // Every file of sql/, in order: what a deployment applies (001 the tables, 002 the account API's additions).
 const MIGRATION = migrations().map((m) => m.sql).join("\n");
-const TABLES = ["accounts", "preferences", "stripe_customers", "subscriptions", "stripe_events", "erasures"];
+const TABLES = ["accounts", "preferences", "stripe_customers", "subscriptions", "stripe_events", "erasures", "grants"];
 const OTHERS = ["vega_read", "vega_collect", "vega_calc"];
 let db;
 
@@ -207,4 +207,62 @@ test("S16: an erasure outlives the account row, holds the id and the instant, an
   await refused("INSERT INTO account.erasures (account_id) VALUES ($1)", [id], UNIQUE);
   await refused("INSERT INTO account.erasures (account_id) VALUES ($1)", ["a b"], CHECK);
   for (const role of OTHERS) assert.equal(await one("SELECT has_table_privilege($1, 'account.erasures', 'SELECT')", [role]), false, role);
+});
+
+test("S18: a grant raises the level, survives no deletion, and the account role only reads it", { skip }, async () => {
+  const at = "2026-12-01T00:00:00Z";
+  const level = (id) => one("SELECT account.level_of($1, $2)", [id, at]);
+  const id = await account("s18");
+  await db.query("INSERT INTO account.grants (account_id, level, reason) VALUES ($1, 3, 'testeur')", [id]);
+  assert.equal(await level(id), 3);
+  await subscribe("sub_s18", id, 2, "active", "2099-01-01", "2026-11-23");
+  assert.equal(await level(id), 3); // the highest of the grant and the subscription
+  await db.query("UPDATE account.grants SET level = 4 WHERE account_id = $1", [id]);
+  assert.equal(await level(id), 4);
+  for (const bad of [0, 1, 5]) await refused("UPDATE account.grants SET level = $2 WHERE account_id = $1", [id, bad], CHECK);
+  await refused("INSERT INTO account.grants (account_id, level, reason) VALUES ($1, 2, 'twice')", [id], UNIQUE);
+  await refused("INSERT INTO account.grants (account_id, level, reason) VALUES ($1, 2, '')", [await account("s18-empty")], CHECK);
+  await as("vega_account", async () => {
+    assert.equal(await one("SELECT level FROM account.grants WHERE account_id = $1", [id]), 4);
+    await refused("UPDATE account.grants SET level = 4 WHERE account_id = $1", [id], DENIED);
+    await refused("INSERT INTO account.grants (account_id, level, reason) VALUES ('s18-other', 4, 'x')", [], DENIED);
+    await refused("DELETE FROM account.grants WHERE account_id = $1", [id], DENIED);
+    // The account's deletion still takes its grant with it.
+    await db.query("DELETE FROM account.accounts WHERE account_id = $1", [id]);
+  });
+  assert.equal(await one("SELECT count(*)::int FROM account.grants WHERE account_id = $1", [id]), 0);
+  assert.equal(await level(id), 0);
+});
+
+test("S19: the two founders hold level 4 from the migration", { skip }, async () => {
+  for (const id of ["38d9b62e-78fb-4343-aad5-0cbe338c5dc7", "ff4449b2-6e9d-4f12-a729-875eb6c5932f"])
+    assert.equal(await one("SELECT account.level_of($1)", [id]), 4, id);
+  assert.equal(await one("SELECT count(*)::int FROM account.grants WHERE level = 4"), 2);
+});
+
+test("S20: existing accounts are backfilled onboarded, new accounts start false, consistency is enforced", { skip }, async () => {
+  // Existing rows created before 004_onboarding.sql (the two founders from 003) are backfilled to true.
+  for (const id of ["38d9b62e-78fb-4343-aad5-0cbe338c5dc7", "ff4449b2-6e9d-4f12-a729-875eb6c5932f"]) {
+    const [row] = await rows("SELECT is_onboarded, onboarded_at FROM account.accounts WHERE account_id = $1", [id]);
+    assert.equal(row.is_onboarded, true, id);
+    assert.ok(row.onboarded_at instanceof Date, id);
+  }
+  // A newly created account defaults to false / null.
+  const id = await account("s20-new");
+  const [fresh] = await rows("SELECT is_onboarded, onboarded_at FROM account.accounts WHERE account_id = $1", [id]);
+  assert.equal(fresh.is_onboarded, false);
+  assert.equal(fresh.onboarded_at, null);
+  // Inconsistent states are refused by check constraint.
+  await refused("UPDATE account.accounts SET is_onboarded = true, onboarded_at = NULL WHERE account_id = $1", [id], CHECK);
+  await refused("UPDATE account.accounts SET is_onboarded = false, onboarded_at = now() WHERE account_id = $1", [id], CHECK);
+  // The account role can complete onboarding; other roles hold nothing.
+  await as("vega_account", async () => {
+    await db.query("UPDATE account.accounts SET is_onboarded = true, onboarded_at = now() WHERE account_id = $1", [id]);
+    const [done] = await rows("SELECT is_onboarded, onboarded_at FROM account.accounts WHERE account_id = $1", [id]);
+    assert.equal(done.is_onboarded, true);
+    assert.ok(done.onboarded_at instanceof Date);
+  });
+  for (const role of OTHERS) {
+    await as(role, () => refused("SELECT is_onboarded FROM account.accounts", [], DENIED));
+  }
 });

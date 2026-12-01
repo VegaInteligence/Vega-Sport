@@ -3,11 +3,20 @@ import { join } from "node:path";
 import { ImageResponse } from "next/og";
 import { loadReport } from "../../../../src/server/report-data.js";
 import { card, cardImages, HEIGHT, WIDTH } from "../../../../src/server/report-cards.jsx";
+import {
+  cardCacheHeaders,
+  requestCardLanguage,
+} from "../../../../src/i18n/cards-server.js";
 
 export const dynamic = "force-dynamic";
 
 const FONTS = [
-  ["inter-latin-400-normal", 400], ["inter-latin-700-normal", 700], ["inter-latin-ext-400-normal", 400], ["inter-latin-ext-700-normal", 700],
+  ["inter-latin-400-normal", 400],
+  ["inter-latin-700-normal", 700],
+  ["inter-latin-ext-400-normal", 400],
+  ["inter-latin-ext-700-normal", 700],
+  ["inter-cyrillic-400-normal", 400],
+  ["inter-cyrillic-700-normal", 700],
 ];
 let fonts;
 async function loadFonts() {
@@ -56,9 +65,10 @@ export async function GET(request) {
     const urls = [...new Set(cardImages(report, n).filter(Boolean))];
     const [loaded, fontData] = await Promise.all([Promise.all(urls.map(dataUrl)), loadFonts()]);
     const images = Object.fromEntries(urls.map((url, i) => [url, loaded[i]]).filter(([, data]) => data));
-    return new ImageResponse(card(report, n, images), {
+    const lang = requestCardLanguage(request);
+    return new ImageResponse(card(report, n, images, lang), {
       width: WIDTH, height: HEIGHT, fonts: fontData,
-      headers: { "Cache-Control": "public, s-maxage=3600, stale-while-revalidate=86400" },
+      headers: cardCacheHeaders(request),
     });
   } catch (error) {
     console.error("report image failed", params.get("id"), n, error?.message);

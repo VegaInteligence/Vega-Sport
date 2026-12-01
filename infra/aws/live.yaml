@@ -70,13 +70,14 @@ Resources:
       Expires: !Ref ApiKeyExpires
   ReadLogs:
     Type: AWS::Logs::LogGroup
-    Properties: {LogGroupName: /aws/lambda/vega-v2-live-read, RetentionInDays: 14}
+    Properties: {LogGroupName: /aws/lambda/vega-v2-live-read, RetentionInDays: 14, Tags: [{Key: project, Value: vega-v2}]}
   ReadRole:
     Type: AWS::IAM::Role
     Properties:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Tags: [{Key: project, Value: vega-v2}]
       Policies:
         - PolicyName: ReadLiveTables
           PolicyDocument:
@@ -96,7 +97,7 @@ Resources:
       Runtime: nodejs24.x
       Architectures: [arm64]
       Handler: index.handler
-      MemorySize: 256
+      MemorySize: 1024
       Timeout: 10
       # Always limited, as the read API (api.yaml): without it the function takes what the
       # account leaves (1000 less the API's 32). The distribution keeps each match's state
@@ -117,18 +118,21 @@ Resources:
           V2_LIVE_EVENTS_HTTP: !If [HasProvider, !GetAtt EventsApi.Dns.Http, '']
           V2_LIVE_EVENTS_REALTIME: !If [HasProvider, !GetAtt EventsApi.Dns.Realtime, '']
           V2_LIVE_BROWSER_KEY: !If [HasProvider, !GetAtt BrowserKey.ApiKey, '']
+      LoggingConfig: {LogFormat: JSON, ApplicationLogLevel: INFO, SystemLogLevel: WARN}
+      Tags: [{Key: project, Value: vega-v2}]
   ReadUrl:
     Type: AWS::Lambda::Url
     Properties: {AuthType: AWS_IAM, TargetFunctionArn: !GetAtt Read.Arn, InvokeMode: BUFFERED}
   IngestorLogs:
     Type: AWS::Logs::LogGroup
-    Properties: {LogGroupName: /ecs/vega-v2-live, RetentionInDays: 30}
+    Properties: {LogGroupName: /ecs/vega-v2-live, RetentionInDays: 30, Tags: [{Key: project, Value: vega-v2}]}
   IngestorExecutionRole:
     Type: AWS::IAM::Role
     Properties:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Tags: [{Key: project, Value: vega-v2}]
       ManagedPolicyArns: ['arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy']
       Policies:
         - PolicyName: DatabaseUrl
@@ -145,6 +149,7 @@ Resources:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Tags: [{Key: project, Value: vega-v2}]
       Policies:
         - PolicyName: LiveStoreAndBroadcast
           PolicyDocument:
@@ -188,6 +193,7 @@ Resources:
           LogConfiguration:
             LogDriver: awslogs
             Options: {awslogs-group: !Ref IngestorLogs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: live}
+      Tags: [{Key: project, Value: vega-v2}]
   # EventBridge Scheduler starts the ingestor every 15 minutes while a provider is set. A
   # start with no match within 30 minutes exits in seconds; the first one ahead of a
   # kick-off follows every match to the last whistle (doc "Briques": started before the
@@ -203,6 +209,7 @@ Resources:
             Principal: {Service: scheduler.amazonaws.com}
             Action: 'sts:AssumeRole'
             Condition: {StringEquals: {'aws:SourceAccount': !Ref 'AWS::AccountId'}}
+      Tags: [{Key: project, Value: vega-v2}]
       Policies:
         - PolicyName: RunIngestor
           PolicyDocument:

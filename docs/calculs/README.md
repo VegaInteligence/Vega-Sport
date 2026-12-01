@@ -23,6 +23,7 @@ Il décrit le code tel qu'il est au 9 novembre 2026, et les corrections de l'aud
 - [Provenance des données](01-sources-et-conventions/01-provenance-des-donnees.md) — champs PitchAPI lus, correspondance des noms, voie Pro expérimentale.
 - [Valeurs absentes et fiabilité](01-sources-et-conventions/02-valeurs-absentes-et-fiabilite.md) — absent ≠ zéro, zéros suspects, couverture.
 - [Postes et groupes de comparaison](01-sources-et-conventions/03-postes-et-groupes.md) — du `positionId` au groupe G / D / M / O / F.
+- [PannaData et modèles recalculables](01-sources-et-conventions/04-pannadata-et-modeles-recalculables.md) — données Opta/FBref/Understat ingérées (blocs A–D) et inventaire complet des modèles dérivés Panna (bloc E) pour les recalculer ultérieurement depuis `core.*`.
 
 ### 2. Métriques « attendues »
 - [xG, xG hors penalty, xGOT](02-metriques-attendues/01-xg-npxg-xgot.md)
@@ -98,6 +99,7 @@ Il décrit le code tel qu'il est au 9 novembre 2026, et les corrections de l'aud
 | Agrégats saison côté base | 025_player_season_rollups.sql (ancien backend, supprimé le 10 novembre 2026), [performance.mjs](../../backend/api/src/routes/performance.mjs), [calculator.py](../../backend/vega/calculator.py), migrations 128–131 |
 | Indicateurs club du serveur (version 2) | [club_indicators.py](../../backend/vega/club_indicators.py) |
 | Évaluation datée du xG de Vega | [evaluate_xg.py](../../backend/tools/evaluate_xg.py) |
+| Évaluation des pronostics de match (pronostics gardés, API, rejeu daté, cotes de clôture) | [evaluate_forecast.py](../../backend/tools/evaluate_forecast.py) |
 
 ## Audit du 16 novembre 2026
 

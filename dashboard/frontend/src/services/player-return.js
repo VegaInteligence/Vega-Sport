@@ -39,7 +39,11 @@ export function usePlayerReturn(id) {
     () =>
       json(`/api/players/${encodeURIComponent(id)}/return`)
         .then((body) => body.data || null)
-        .catch((error) => (/\bHTTP 404\b/.test(error?.message || "") ? null : Promise.reject(error))),
+        .catch((error) =>
+          error?.status === 404 || /\bHTTP 404\b/.test(error?.message || "")
+            ? null
+            : Promise.reject(error),
+        ),
     enabled,
   );
   if (!enabled || resource.error) return null;

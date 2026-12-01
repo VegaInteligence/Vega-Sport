@@ -48,6 +48,9 @@ PRIOR_MINUTES = 450
 SEASON_MATCH_MINUTES = 20
 RACE_SHARE = 0.5
 RACE_MATCHES = 3
+# Before VI-44 a closed round kept its race's first ten only (RACE_KEPT). A round still holding
+# exactly this many rows gets the rest of its race once (complete_races, FAILURE_MODES § 83).
+LEGACY_RACE = 10
 
 # Formations, by their roles (slot, accepted roles). The order breaks ties.
 SLOT_ROLES = {
@@ -264,8 +267,27 @@ def refresh(conn, season, now=None):
     now = now or datetime.now(timezone.utc)
     rounds = season_rounds(conn.execute(MATCHES, (season,)).fetchall())
     runs = ranked_at(conn, season)
-    known = {(e, k): (s, p) for e, k, s, p in conn.execute(
-        "SELECT competition_season_id, round_key, status, played FROM agg.league_rounds WHERE season_id = %s", (season,)).fetchall()}
+    known = {
+        (e, k): (s, p, m, ex, lm, lb, ws, we)
+        for e, k, s, p, m, ex, lm, lb, ws, we in conn.execute(
+            """SELECT competition_season_id, round_key, status, played, matches, excused,
+                      last_match_at, label, window_start, window_end
+                 FROM agg.league_rounds WHERE season_id = %s""",
+            (season,),
+        ).fetchall()
+    }
+    known_matches = {
+        (e, k): tuple(ids or ())
+        for e, k, ids in conn.execute(
+            """SELECT m.competition_season_id, m.round_key, array_agg(m.match_id ORDER BY m.match_id)
+                 FROM agg.league_round_matches m
+                 JOIN agg.league_rounds r
+                   ON r.competition_season_id = m.competition_season_id AND r.round_key = m.round_key
+                WHERE r.season_id = %s AND r.status = 'open'
+                GROUP BY 1, 2""",
+            (season,),
+        ).fetchall()
+    }
     closed_now = set()
     for edition, by_key in rounds.items():
         # In time order: a round's race snapshot reads the rounds closed before it.
@@ -278,7 +300,18 @@ def refresh(conn, season, now=None):
                 continue
             status, played, excused, end = state
             kicks = [k for _, _, k in matches if k]
+            w_start, w_end = min(kicks), max(kicks)
+            last_match_at = end - MATCH_LENGTH
+            match_ids = sorted(m for m, _, _ in matches)
             before = known.get((edition, key))
+            if before is not None and before[0] == "open" and status == "open":
+                if (
+                    before == ("open", played, len(matches), excused, last_match_at, label, w_start, w_end)
+                    and known_matches.get((edition, key), ()) == tuple(match_ids)
+                ):
+                    continue
+            if before is not None and before[0] != "open" and played <= before[1]:
+                continue
             with conn.transaction():
                 if before is None or before[0] == "open":
                     conn.execute(
@@ -287,15 +320,19 @@ def refresh(conn, season, now=None):
                            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s, CASE WHEN %s = 'closed' THEN now() END, 1)
                            ON CONFLICT (competition_season_id, round_key) DO UPDATE SET matches = EXCLUDED.matches, played = EXCLUDED.played,
                              excused = EXCLUDED.excused, last_match_at = EXCLUDED.last_match_at, status = EXCLUDED.status, closed_at = EXCLUDED.closed_at,
-                             label = EXCLUDED.label, window_start = EXCLUDED.window_start, window_end = EXCLUDED.window_end, updated_at = now()""",
-                        (edition, key, season, round_id, label, min(kicks), max(kicks), len(matches), played, excused, end - MATCH_LENGTH, status, status),
+                             label = EXCLUDED.label, window_start = EXCLUDED.window_start, window_end = EXCLUDED.window_end, updated_at = now()
+                           WHERE (r.matches, r.played, r.excused, r.last_match_at, r.status, r.closed_at, r.label, r.window_start, r.window_end)
+                              IS DISTINCT FROM
+                                 (EXCLUDED.matches, EXCLUDED.played, EXCLUDED.excused, EXCLUDED.last_match_at, EXCLUDED.status, EXCLUDED.closed_at, EXCLUDED.label, EXCLUDED.window_start, EXCLUDED.window_end)""",
+                        (edition, key, season, round_id, label, w_start, w_end, len(matches), played, excused, last_match_at, status, status),
                     )
                     # The round's matches, before its team and race read them.
-                    conn.execute(
-                        """INSERT INTO agg.league_round_matches(competition_season_id, round_key, match_id)
-                           SELECT %s, %s, unnest(%s::int[]) ON CONFLICT DO NOTHING""",
-                        (edition, key, [m for m, _, _ in matches]),
-                    )
+                    if before is None or known_matches.get((edition, key), ()) != tuple(match_ids):
+                        conn.execute(
+                            """INSERT INTO agg.league_round_matches(competition_season_id, round_key, match_id)
+                               SELECT %s, %s, unnest(%s::int[]) ON CONFLICT DO NOTHING""",
+                            (edition, key, match_ids),
+                        )
                     if status == "closed":
                         publish(conn, season, edition, key, [m for m, s, _ in matches if s == "finished"])
                         closed_now.add(edition)
@@ -303,16 +340,45 @@ def refresh(conn, season, now=None):
                     conn.execute(
                         """INSERT INTO agg.league_round_matches(competition_season_id, round_key, match_id)
                            SELECT %s, %s, unnest(%s::int[]) ON CONFLICT DO NOTHING""",
-                        (edition, key, [m for m, _, _ in matches]),
+                        (edition, key, match_ids),
                     )
 
                     # A late match of a closed round was played: the data takes it, the team stays.
                     conn.execute(
                         """UPDATE agg.league_rounds SET played = %s, status = 'amended', revision = revision + 1, last_match_at = greatest(last_match_at, %s),
                              updated_at = now() WHERE competition_season_id = %s AND round_key = %s""",
-                        (played, end - MATCH_LENGTH, edition, key),
+                        (played, last_match_at, edition, key),
                     )
+    complete_races(conn, season)
     return closed_now
+
+
+def complete_races(conn, season):
+    """The races a round closed before VI-44 kept to its first ten (LEGACY_RACE rows): the rest
+    of the race after that round is appended once, ranked from 11 on, the ten published players
+    and their order untouched (FAILURE_MODES § 83). A round whose whole race holds ten players
+    or fewer is read again and left as it is. Returns {(edition, round_key): rows added}."""
+    added = {}
+    for edition, key in conn.execute(
+        """SELECT r.competition_season_id, r.round_key FROM agg.league_rounds r
+           JOIN agg.round_season_race s ON s.competition_season_id = r.competition_season_id AND s.round_key = r.round_key
+           WHERE r.season_id = %s AND r.status <> 'open'
+           GROUP BY 1, 2 HAVING count(*) = %s AND max(s.rank) = %s ORDER BY 1, 2""",
+        (season, LEGACY_RACE, LEGACY_RACE),
+    ).fetchall():
+        kept = {p for (p,) in conn.execute(
+            "SELECT player_id FROM agg.round_season_race WHERE competition_season_id = %s AND round_key = %s", (edition, key)).fetchall()}
+        rest = [r for r in race_after(conn, edition, key, season) if r[0] not in kept]
+        if not rest:
+            continue
+        with conn.transaction():
+            with conn.cursor().copy(
+                "COPY agg.round_season_race(competition_season_id, round_key, rank, player_id, team_id, z, matches, minutes) FROM STDIN"
+            ) as copy:
+                for rank, (player, team, z, matches, minutes) in enumerate(rest, LEGACY_RACE + 1):
+                    copy.write_row((edition, key, rank, player, team, z, matches, minutes))
+        added[(edition, key)] = len(rest)
+    return added
 
 
 def publish(conn, season, edition, key, played):

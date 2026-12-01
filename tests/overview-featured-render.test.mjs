@@ -5,6 +5,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { defaultI18nStub } from "./support/render-component.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const requireLocal = createRequire(path.join(root, "dashboard/package.json"));
@@ -96,6 +97,10 @@ async function overview({
     },
     "../services/resource-bootstrap.js": { useResourceBootstrap: () => null },
     "../services/home-bootstrap-preferences.js": { mirrorHomeState: () => {} },
+    "../components/HomeSkeleton.jsx": {
+      __esModule: true,
+      default: () => h("div", { "data-page-loading": "" }, "Chargement de la synthèse…"),
+    },
     "../components/UI.jsx": {
       Empty: ({ children }) => h("div", { "data-empty": "" }, children),
       AsyncState: ({ resource, children, loading }) =>
@@ -118,11 +123,7 @@ async function overview({
     },
     "../services/compact-reads.js": await src("services/compact-reads.js"),
     "../services/fixtures.js": await src("services/fixtures.js"),
-    "../components/HomePreferences.jsx": {
-      __esModule: true,
-      default: () => null,
-    },
-    "../components/SeasonFilter.jsx": {
+    "../components/HomeSettings.jsx": {
       __esModule: true,
       default: () => null,
     },
@@ -166,6 +167,13 @@ async function overview({
     "../services/home-insights.js": await src("services/home-insights.js"),
     "../services/home-upcoming.js": await src("services/home-upcoming.js"),
     "../services/home-country.js": await src("services/home-country.js"),
+    "../i18n/I18nProvider.jsx": defaultI18nStub,
+    "../services/publication-change.js": { isExplicitPublication: () => false },
+    "../services/visitor-country.js": {
+      readCachedVisitorCountry: () => ({ country: null, fresh: false }),
+      fetchVisitorCountry: async () => null,
+      writeCachedVisitorCountry: () => {},
+    },
     "../services/home-priority.js": await src("services/home-priority.js"),
     "../services/preference-effects.js": await src("services/preference-effects.js"),
     "../../../shared/competition-scope.js": await import(
@@ -189,6 +197,7 @@ async function overview({
     { filename },
   )(
     (name) => {
+      if (name.endsWith(".css")) return {};
       if (!(name in stubs)) throw Error("Unexpected import " + name);
       return stubs[name];
     },
@@ -221,6 +230,9 @@ test("the home features the big match of the week within the followed competitio
   const rendered = await overview({ context: context() });
   assert.match(rendered, /data-motw="arsenal-match"/);
   assert.match(rendered, /Liverpool – Arsenal/);
+  // The week in progress says its dates only (hugo, 27 Nov 2026: « enleve · résultats provisoires »).
+  assert.match(rendered, /Semaine en cours/);
+  assert.doesNotMatch(rendered, /provisoires/);
   assert.match(
     rendered,
     /data-ticker="(braga,arsenal-match|arsenal-match,braga)"/,

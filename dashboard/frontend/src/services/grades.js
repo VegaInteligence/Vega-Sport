@@ -10,6 +10,19 @@ import { isNumber } from "./format.js";
 /** The grade of a normal score z: 100 / (1 + 10^(−z/4)). */
 export const gradeOf = (z) => 100 / (1 + 10 ** (-z / 4));
 
+const roundsToGrade = (value, grade) =>
+  isNumber(value) && value >= 0 && value <= 100 && Math.round(value * 10) / 10 === grade;
+
+/** Format the exact value of a visible match grade when it agrees with the published tenth.
+ * An older ranking can still use the same player's match-family value if they agree at that precision.
+ */
+export function matchGradeForDisplay(ranking, appearanceGrade = null) {
+  const grade = ranking?.grade;
+  if (grade == null) return appearanceGrade;
+  if (roundsToGrade(ranking.gradeExact, grade)) return ranking.gradeExact;
+  return roundsToGrade(appearanceGrade, grade) ? appearanceGrade : grade;
+}
+
 /** The matches a season grade reads: 20 minutes or more (vega/power.py, GRADE_SEASON_MINUTES). */
 export const GRADE_SEASON_MINUTES = 20;
 

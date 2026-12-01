@@ -105,15 +105,23 @@ async function step(name, expected, method, route, { body, origin = SITE, sub = 
 
 // What a second device holds: the same site, other choices (a null theme, no country, no list entry).
 const DEVICE_B = { ...contract(), theme: null, country: null, homePriority: "location", lists: [{ id: "main", name: "Sélection du téléphone", entries: [] }], activeList: "main", views: [], comparison: [] };
-const GONE = { accounts: 0, preferences: 0, stripe_customers: 0, subscriptions: 0, erasures: 1 };
+const GONE = { accounts: 0, preferences: 0, stripe_customers: 0, subscriptions: 0, grants: 0, erasures: 1 };
 
 test("X10: the whole path, from the first sign-in to nothing left", { skip }, async () => {
   try {
-    // 1. First sign-in: the account is created at level 1 and gets a pass.
-    const signIn = await step("sign in", { status: 200, created: true, level: 1 }, "POST", "/account/session");
+    // 1. First sign-in: the account is created at level 1, not yet onboarded, and gets a pass.
+    const signIn = await step("sign in", { status: 200, created: true, level: 1, isOnboarded: false }, "POST", "/account/session");
     assert.equal(signIn.body.created, true);
     assert.equal(signIn.body.level, 1);
+    assert.equal(signIn.body.isOnboarded, false);
     assert.deepEqual(verifyPass(signIn.body.pass, keyring, NOW), { ok: true, accountId: ACCOUNT, level: 1, expiresAt: NOW + 600 });
+
+    // 1b. Complete onboarding: idempotent, reflected by subsequent sessions.
+    const onboarded = await step("complete onboarding", { status: 200, isOnboarded: true }, "POST", "/account/onboarding");
+    assert.equal(onboarded.body.isOnboarded, true);
+    assert.ok(!Number.isNaN(Date.parse(onboarded.body.onboardedAt)));
+    const onboardedAgain = await step("complete onboarding again (idempotent)", { status: 200, isOnboarded: true }, "POST", "/account/onboarding");
+    assert.deepEqual(onboardedAgain.body, onboarded.body);
 
     // 2. Never saved: null, without revision.
     const empty = await step("read before any save", { status: 200, answer: { contract: null, revision: null } }, "GET", "/account/preferences");
@@ -130,7 +138,8 @@ test("X10: the whole path, from the first sign-in to nothing left", { skip }, as
 
     // 5. Device A saves again; device B, which read revision 1, is refused, then reads and writes.
     await step("device A saves again", { status: 200, answer: { revision: 2 } }, "PUT", "/account/preferences", { body: contract({ focus: "europe" }) });
-    await step("device B signs in", { status: 200, created: false }, "POST", "/account/session");
+    const signInB = await step("device B signs in", { status: 200, created: false, isOnboarded: true }, "POST", "/account/session");
+    assert.equal(signInB.body.isOnboarded, true);
     const stale = await step("device B writes over revision 1", { status: 409, code: "STALE", revision: 2 }, "PUT", "/account/preferences", { body: DEVICE_B, ifMatch: "1" });
     assert.equal(stale.body.error.code, "STALE");
     assert.equal(stale.body.revision, 2);
@@ -149,6 +158,9 @@ test("X10: the whole path, from the first sign-in to nothing left", { skip }, as
     assert.equal(x.v, 1);
     assert.equal(x.account.accountId, ACCOUNT);
     assert.equal(x.account.level, 1);
+    assert.equal(x.account.isOnboarded, true);
+    assert.equal(x.account.onboardedAt, onboarded.body.onboardedAt);
+    assert.equal(x.account.grant, null);
     assert.match(x.identity, /Neon/);
     assert.deepEqual(x.preferences.contract, DEVICE_B);
     assert.equal(x.preferences.revision, 3);
@@ -175,6 +187,7 @@ test("X10: the whole path, from the first sign-in to nothing left", { skip }, as
     const late = await step("device B saves after the deletion", { status: 410, code: "ACCOUNT_ERASED" }, "PUT", "/account/preferences", { body: DEVICE_B });
     assert.equal(late.body.error.code, "ACCOUNT_ERASED");
     await step("device B signs in after the deletion", { status: 410, code: "ACCOUNT_ERASED" }, "POST", "/account/session");
+    await step("device B completes onboarding after the deletion", { status: 410, code: "ACCOUNT_ERASED" }, "POST", "/account/onboarding");
     await step("export after the deletion", { status: 410, code: "ACCOUNT_ERASED" }, "GET", "/account/export");
     assert.deepEqual(await rowsOf(db, ACCOUNT), GONE);
 
@@ -192,5 +205,5 @@ test("X2: an account the base does not hold exports as empty", { skip }, async (
   assert.equal(out.body.account, null);
   assert.equal(out.body.preferences, null);
   assert.deepEqual(out.body.stripe, { customer: null, subscriptions: [] });
-  assert.deepEqual(await rowsOf(db, "never-signed-in"), { accounts: 0, preferences: 0, stripe_customers: 0, subscriptions: 0, erasures: 0 });
+  assert.deepEqual(await rowsOf(db, "never-signed-in"), { accounts: 0, preferences: 0, stripe_customers: 0, subscriptions: 0, grants: 0, erasures: 0 });
 });

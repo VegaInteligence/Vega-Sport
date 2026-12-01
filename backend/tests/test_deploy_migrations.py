@@ -61,7 +61,55 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # #105 (§60): the Ballon d'Or race on the Score Vega v9.1 beside the v8 race (three tables, two reads).
          "175_player_award.sql",
          # §61: our probable elevens before the provider's line-ups (two tables, two reads; display only).
-         "176_match_probable_lineups.sql"]
+         "176_match_probable_lineups.sql",
+         # GH137: /api/league-history's four reads made lighter (four functions redefined, the same rows; no table).
+         "177_league_history_lean_reads.sql",
+         # §69 (#236): a match graded as soon as its statistics arrive (the runs' contribution references, the arrivals).
+         "178_match_grades_on_arrival.sql",
+         # GH171 (#171): the statements' statistics of the base (the extension pg_stat_statements, ops.statement_stats).
+         "179_statement_statistics.sql",
+         # GH137M (#137): /api/matchdays read from the editions asked (a function, api.matchday_rounds; no table).
+         "180_matchday_rounds.sql",
+         # §79 (#252): a match's absent players on its day, for the card kept after the kick-off (two views; no table).
+         "181_match_absences.sql",
+         # GH137A (#137): the writers' data versions (five ops tables, functions, four triggers per table the api reads).
+         "182_data_versions.sql",
+         # GH137R (#137): scoped markers and content receipts prepared by the worker.
+         "183_read_receipts.sql",
+         # GH137R.3 (#137, #158): the receipts retired (183's triggers, tables and functions removed; 182 kept).
+         "184_retire_read_receipts.sql",
+         # GH278 S1 (#278): the provider value opta, alone in its file.
+         "185_core_provider_opta.sql",
+         # GH278 S1: score observations, their batches and the selected pair; three functions, no column of core.matches.
+         "186_match_score_observations.sql",
+         # GH278 native: fbref and understat providers for frozen historical PannaData sources.
+         "187_core_providers_fbref_understat.sql",
+         # GH278 native: strictly typed PannaData A+B+C+D tables, sync state, identity review, family provenance.
+         "188_pannadata_native_tables.sql",
+         # PERF-API-BDD (#174, #175, #176, #177, #178, #180, #184): search indexes, view joins, stmt archive guards,
+         # O(1) version_totals counter, incremental refresh_editions, hot-table reloptions, fetch_log retention, archive pruning.
+         "189_bdd_optimisations.sql",
+         # GH #305 / VI-182: targeted replacement indexes and set-based age/value filter views (additive, -- vega:online).
+         "190_player_replacement_performance.sql",
+         # GH #304 / #179 / #153: partial match indexes, dirty-edition match triggers, precomputed edition_table_form
+         # and club_season_directory tables/views, and lean season_finished_matches view.
+         "191_site_speed_optimisations.sql",
+         # VAGUE2 (#160, #162, #164, #169): ops.daily_steps, ops.rate_bucket + slot functions, lock class 92006
+         # on ensure_fetch_log_partition, and agg.level_runs.prev_digest + agg.level_cells_digest.
+         "192_worker_optimisations.sql",
+         # GH #309 (PN-37/PN-40): core.players.merged_into pointer (mirroring 094/096 for core.teams) and player views.
+         "193_player_merges.sql",
+         # §89: the forecasts kept once published (agg.match_forecast_log and its read; no other table changes).
+         "194_match_forecast_log.sql",
+         # GH #330 / VI-185 (PN-47/PN-48): core.match_redirects, historical PitchAPI match keys in api.internal_id,
+         # and merged_into filtering on api.search's core.entity_names branch.
+         "195_zero_duplicate_redirects.sql",
+         # GH #340 / VI-187 (PERF-BDD/WRK): tx-local GUC cache on archive removal guard, agg autovacuum/fillfactor,
+         # provider_ids joins in hot views & nation_summary, composite ranking/Elo indexes, single-pass player_appearances, worker helpers.
+         "196_perf_bdd_worker_api.sql",
+         # GH #341 / VI-188 (PN-51/PN-52): opta_player_key ownership column on core.opta_lineup_details,
+         # core.player_native_aliases, and historical PitchAPI player/team key resolution in api.internal_id.
+         "197_phase2_player_ownership_and_redirects.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603
@@ -186,22 +234,24 @@ class DeploymentMigrationsTest(unittest.TestCase):
     def reads(cls):
         return {(k, key): read_at for k, key, read_at in cls.db.execute("SELECT kind, provider_key, read_at FROM ops.transfermarkt_reads").fetchall()}
 
-    def test_48j_production_s_schema_then_the_five_migrations_once(self):
+    def test_48j_production_s_schema_then_the_reviewed_migrations_once(self):
         # Production's files: 160 of them (154 the last), as its migration task counted.
         self.assertEqual(self.production_files[-1], "154_home_internationals.sql")
         applied = [n for n in self.production_files if "vector_optional" not in n]  # V2_VECTOR is not set in production
         self.assertEqual(len(applied), 160)
         self.assertEqual(self.at_production, "migrations applied=160 total=160 logins=unchanged")
         self.assertEqual(self.merged_added, ADDED)
-        self.assertEqual(self.deployed, "migrations applied=21 total=181 logins=unchanged")
-        self.assertEqual(self.again, "migrations applied=0 total=181 logins=unchanged")
+        total = len(applied) + len(ADDED)
+        self.assertEqual(self.deployed, f"migrations applied={len(ADDED)} total={total} logins=unchanged")
+        self.assertEqual(self.again, f"migrations applied=0 total={total} logins=unchanged")
         self.assertEqual([v for v, *_ in self.migrations_after if v not in {w for w, *_ in self.migrations_before}], ADDED)
         self.assertEqual([r for r in self.migrations_after if r[0] < "155"], self.migrations_before)
         self.assertEqual(self.migrations_again, self.migrations_after)
         # The reads of 154 and of the candidate, under the read role.
         for sql in ("SELECT count(*) FROM api.home_internationals('2026-10-05', '2026-10-11')", "SELECT count(*) FROM api.standings",
                     f"SELECT count(*) FROM api.nation_matches({NATIONS[0]})", "SELECT count(*) FROM api.player_grade_status",
-                    "SELECT count(*) FROM api.player_replacement_facts", "SELECT count(*) FROM api.player_profile_axes",
+                    "SELECT count(*) FROM api.player_replacement_facts", "SELECT count(*) FROM api.player_replacement_ages",
+                    "SELECT count(*) FROM api.player_replacement_values", "SELECT count(*) FROM api.player_profile_axes",
                     "SELECT count(*) FROM api.player_form_grades", "SELECT count(*) FROM api.team_finished_matches",
                     "SELECT count(*) FROM api.player_team_fit", "SELECT count(home_penalty_score) FROM api.match_strengths",
                     "SELECT count(*) FROM api.award_race", "SELECT count(*) FROM api.award_honours",
@@ -209,8 +259,15 @@ class DeploymentMigrationsTest(unittest.TestCase):
                     "SELECT count(*) FROM api.home_importance_v2(2026::smallint, ARRAY[]::integer[])",
                     "SELECT count(*) FROM api.player_suspensions", "SELECT count(*) FROM api.player_suspension_reads",
                     "SELECT count(*) FROM api.team_absence_players", "SELECT count(*) FROM api.team_absences",
-                    "SELECT count(*) FROM api.match_probable_lineups", "SELECT count(*) FROM api.match_probable_lineup_players"):
+                    "SELECT count(*) FROM api.match_probable_lineups", "SELECT count(*) FROM api.match_probable_lineup_players",
+                    "SELECT count(*) FROM api.match_absence_players", "SELECT count(*) FROM api.match_absences",
+                    "SELECT count(*) FROM api.matchday_editions('l_v0009601', '2026')",
+                    "SELECT count(*) FROM api.matchday_rounds('l_v0009601', '2026')",
+                    f"SELECT count(*) FROM api.nation_summary(2026::smallint, {NATIONS[0]})"):
             self.assertIsNotNone(self.read.execute(sql).fetchone()[0], sql)
+        # GH137R-x: the receipts' read is gone with 184, the versions' read stays.
+        self.assertEqual(self.read.execute("""SELECT to_regprocedure('api.read_receipt(text,text,text)') IS NULL,
+                                              to_regprocedure('api.data_version(text[],text)') IS NOT NULL""").fetchone(), (True, True))
         friendly = self.read.execute("SELECT match_id, tournament, home_name, away_name FROM api.home_internationals('2026-10-05', '2026-10-11')").fetchall()
         self.assertEqual([r[1:] for r in friendly], [("Friendly", "Brazil", "Japan")])
 

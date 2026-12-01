@@ -1,4 +1,5 @@
 "use client";
+import "../players-pills.css";
 import { Skeleton } from "../components/UI.jsx";
 import { useSearchParams } from "next/navigation";
 import React, {
@@ -15,7 +16,8 @@ const PlayerSeasonProfile = lazy(
   () => import("../components/PlayerSeasonProfile.jsx"),
 );
 import PlayerWorkspace from "../components/PlayerWorkspace.jsx";
-import PlayerMatchesPage from "./PlayerMatchesPage.jsx";
+import PlayersSkeleton from "../components/PlayersSkeleton.jsx";
+const PlayerMatchesPage = lazy(() => import("./PlayerMatchesPage.jsx"));
 import { ResearchComparisonTray } from "../components/ResearchUI.jsx";
 import useCompactRead from "../hooks/useCompactRead.js";
 import {
@@ -46,6 +48,7 @@ import {
 import { EMPTY_ADVANCED } from "../services/advanced-filters.js";
 import usePreselect from "../hooks/usePreselect.js";
 import { playersLeague } from "../services/preference-effects.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 const OTHER_PROFILE_VIEWS = [
   "stats",
@@ -63,6 +66,7 @@ const OTHER_PROFILE_VIEWS = [
 const DIRECTORY_COHORT_PAGES = 4;
 
 export default function PlayersPage() {
+  const { t } = useI18n();
   const params = useSearchParams();
   const profileView = params.get("playerView") || "overview";
   const directoryView = playerDirectoryView(params.get("playersView"));
@@ -73,7 +77,7 @@ export default function PlayersPage() {
     }),
     [directoryPage, setDirectoryPage] = useState({ key: "", page: 1 }),
     [comparisonIntent, setComparisonIntent] = useState("");
-  const id = params.get("id");
+  const id = params.get("id") || f.entityId || null;
   // Effect 10: the league filter starts on the followed league when exactly one is followed.
   usePreselect("players", {
     ready: Boolean(f.preferencesReady && !id && f.competitions?.length),
@@ -167,7 +171,7 @@ export default function PlayersPage() {
   );
   const radarLeagues = subject?.rows.every(
     ({ leagueId }) =>
-      leagueId && (!f.compactMode || /^l_[A-Za-z0-9]{6}$/.test(leagueId)),
+      leagueId && (!f.compactMode || /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(leagueId)),
   )
     ? subject.leagueIds
     : undefined;
@@ -188,13 +192,15 @@ export default function PlayersPage() {
     cohort: true,
     limit: 100,
   });
+  const subjectGroup = subject?.role?.group;
   if (overview) {
     Object.assign(cohortParams, radarGroup);
-  } else if (id && profileView !== "compare") {
-    // Read every peer in the actor's complete position group, without sampling.
+  } else if (id) {
+    // Always scope player detail cohorts (including Comparaison) to the actor's
+    // position group: PlayerScoutCompare only ranks peers in cohorts.groups.get(group).
     Object.assign(
       cohortParams,
-      cohortGroupParams(f.manifest, subject?.role?.group),
+      cohortGroupParams(f.manifest, subjectGroup),
     );
   }
   const comparisonKey = `${id || "directory"}:${compactQuery(cohortParams)}`;
@@ -205,8 +211,8 @@ export default function PlayersPage() {
   const needsCohort =
     f.compactMode &&
     (id
-      ? // The rail's Vega index ranks the player on every tab.
-        [
+      ? Boolean(subjectGroup) &&
+        ([
           "similar",
           "compare",
           "advanced",
@@ -215,8 +221,8 @@ export default function PlayersPage() {
           "physical",
           "projection",
         ].includes(profileView) ||
-        (((overview && radarEligible) || profileView === "stats") &&
-          comparisonIntent === comparisonKey)
+          (((overview && radarEligible) || profileView === "stats") &&
+            comparisonIntent === comparisonKey))
       : false);
   // Tabs built on the cohort; elsewhere it only feeds the rail's Vega index.
   const cohortTab = ["similar", "compare", "advanced", "stats"].includes(
@@ -303,25 +309,29 @@ export default function PlayersPage() {
   // Preserve old profile links while the dedicated route owns new match lists.
   if (id && profileView === "matches")
     return (
-      <PlayerMatchesPage currentRows={aggregateSeason(playerRows, id).rows} />
+      <Suspense fallback={<PlayersSkeleton player />}>
+        <PlayerMatchesPage currentRows={aggregateSeason(playerRows, id).rows} />
+      </Suspense>
     );
   return (
     <FootballContext.Provider value={displayContext}>
       <Layout
         path="/joueurs/"
-        title="Joueurs"
+        title={t("nav.players")}
         filters={!id}
         hideHeading={Boolean(id)}
         filterKind="players"
+        className={id ? "players-page player-page" : "players-page"}
+        loader={<PlayersSkeleton player={Boolean(id)} />}
         performanceComparison={Boolean(id)}
       >
         {id && !overview && cohortTab && needsCohort && cohort.loading && (
-          <Skeleton label="Chargement des comparaisons de saison…" lines={2} />
+          <Skeleton label={t("players.loadingComparisons")} lines={2} />
         )}
         {id && !overview && cohortTab && needsCohort && cohort.error && (
           <p role="alert" className="notice notice-warning">
-            Comparaisons indisponibles. {cohort.error}{" "}
-            <button onClick={cohort.retry}>Réessayer</button>
+            {t("players.comparisonsUnavailable")} {cohort.error}{" "}
+            <button onClick={cohort.retry}>{t("errors.retry")}</button>
           </p>
         )}
         {id && (
@@ -329,7 +339,7 @@ export default function PlayersPage() {
             fallback={
               <Skeleton
                 data-page-loading=""
-                label="Chargement du profil…"
+                label={t("players.loadingProfile")}
                 lines={2}
               />
             }

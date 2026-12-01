@@ -5,6 +5,8 @@
  * player (goals, cards, the minute he came on or went off, his Vega grade).
  */
 
+import { matchGradeForDisplay } from "./grades.js";
+
 const num = (value) => {
   const n = typeof value === "number" ? value : Number.parseFloat(String(value ?? "").replace(",", "."));
   return Number.isFinite(n) ? n : null;
@@ -109,6 +111,17 @@ export function playerRows(payload) {
   });
 }
 
+/* ------------------------------------------------------------ coverage */
+
+/**
+ * « Statistiques incohérentes » only on team statistics that exist (FAILURE_MODES § 67): the read API's
+ * `teamStatsReliable` is false for every match whose team statistics are not read yet (before and during it) or
+ * that the provider does not have, which is not an inconsistency.
+ */
+export function teamStatsFlagged(match) {
+  return match?.coverage?.teamStatsReliable === false && (match.stats?.length ?? 0) > 0;
+}
+
 /* ------------------------------------------------------------- line-ups */
 
 /**
@@ -132,8 +145,10 @@ export function lineupView(payload, events, rows, grades, images) {
     const row = byId.get(p.player_id), grade = grades?.get?.(p.player_id);
     return {
       id: p.player_id || null, name: p.name, shirt: p.shirt_number || null, captain: Boolean(p.is_captain),
-      x: p.pitch_x, y: p.pitch_y, imageUrl: row?.imageUrl || grade?.imageUrl || images?.get?.(p.player_id) || null,
-      grade: grade?.grade ?? row?.grade ?? null, minutes: row?.minutes ?? grade?.minutes ?? null,
+      x: p.pitch_x, y: p.pitch_y, positionId: p.position_id ?? null,
+      // The line-up's own photo (FAILURE_MODES § 67) is there before the statistics and the grades.
+      imageUrl: row?.imageUrl || grade?.imageUrl || p.image_url || images?.get?.(p.player_id) || null,
+      grade: matchGradeForDisplay(grade, row?.grade), minutes: row?.minutes ?? grade?.minutes ?? null,
       goals: goals.get(p.player_id) || [], ownGoals: owns.get(p.player_id) || [], cards: cards.get(p.player_id) || [],
       off: off.get(p.player_id) || null, on: on.get(p.player_id) || null,
     };
@@ -155,11 +170,11 @@ export function lineupView(payload, events, rows, grades, images) {
 }
 
 // The methods whose `share` is a starter's starts in the basis / its elevens (« Titulaire N fois sur M »). probable-v2's
-// is a score, not a count (FAILURE_MODES §61.3): its markers carry no share.
+// and probable-v3's is a score, not a count (FAILURE_MODES §61.3, §61.4): their markers carry no share.
 const STARTS_SHARE = new Set(["probable-v1"]);
 
 /**
- * Our probable XI of each side (GET /api/matches/{id}/lineups/probable, methods probable-v1 and probable-v2):
+ * Our probable XI of each side (GET /api/matches/{id}/lineups/probable, methods probable-v1 to probable-v3):
  * { data: { match_id, method, computedAt, home|away: { formation, basis: { lineups, from, to },
  * starters: [{ player_id, name, shirt_number, position_id, pitch_x, pitch_y, share, replaces?,
  * image_url? }], absent: [{ player_id, name, kind, label, expectedReturn, matchesRemaining?,
@@ -183,7 +198,7 @@ export function probableView(payload) {
       state: "probable", formation: probable.formation || null, basis: probable.basis || null, coach: null,
       starters: (probable.starters || []).map((p) => ({
         id: p.player_id || null, name: p.name, shirt: p.shirt_number || null, captain: false,
-        x: p.pitch_x, y: p.pitch_y, imageUrl: p.image_url || null, grade: null, minutes: null,
+        x: p.pitch_x, y: p.pitch_y, positionId: p.position_id ?? null, imageUrl: p.image_url || null, grade: null, minutes: null,
         goals: [], ownGoals: [], cards: [], off: null, on: null, probable: true,
         share: counts && Number.isFinite(p.share) ? p.share : null,
         replaces: p.replaces ? { id: p.replaces.player_id || null, name: p.replaces.name, kind: kindOf.get(p.replaces.player_id) || null } : null,
@@ -277,6 +292,7 @@ export function boardRows(payload, events, grades) {
         ...r,
         imageUrl: r.imageUrl || g?.imageUrl || null,
         grade: g?.grade ?? r.grade,
+        displayGrade: matchGradeForDisplay(g, r.grade),
         on: on.get(r.id) ?? null,
         off: off.get(r.id) ?? null,
         // Each needs both its terms: the family leaves out what the source did not publish, and

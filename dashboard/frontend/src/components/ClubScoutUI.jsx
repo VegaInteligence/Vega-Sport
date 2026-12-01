@@ -14,36 +14,56 @@ import {
   METRICS,
   SITUATION_LABELS,
   STYLE_AXES,
-  formatMetric,
 } from "../services/club-scout.js";
 import {
   pairedPoints,
   pairedXg,
-  partOf,
   sumKnown,
 } from "../services/club-supported.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { useGlossary } from "../i18n/glossary-client.js";
+import { formatOrdinal, pluralKey } from "../i18n/engine.js";
+import { localizePositionBucket } from "../i18n/domain.js";
+import {
+  formatClubMetric,
+  formatLocalizedDate,
+  localizeClubMetricInfo,
+  localizeClubMetricLabel,
+  localizeClubPhase,
+  localizePartOf,
+  localizeResultLetter,
+  localizeShotSituation,
+  localizeSituationKey,
+  localizeStyleAxis,
+  normalizeSpaces,
+} from "../i18n/details-client.js";
 import s from "./ClubScout.module.css";
 
 export const clubStyles = s;
 
 /** What a club read in progress says to screen readers. */
-export function loadingLabel(state) {
+export function loadingLabel(state, td) {
   const p = state?.progress;
-  return p?.step === "league"
-    ? `Construction du référentiel${p.league ? ` · ${p.league}` : ""} · ${p.done} / ${p.total} clubs lus`
-    : "Lecture du club";
+  if (p?.step === "league") {
+    const league = p.league ? ` · ${p.league}` : "";
+    return td
+      ? td("club.loading.referential", { league, done: p.done, total: p.total })
+      : `Construction du référentiel${league} · ${p.done} / ${p.total} clubs lus`;
+  }
+  return td ? td("club.loading.club") : "Lecture du club";
 }
 
 export function ClubLoading({ state, compact = false, children }) {
+  const { td } = useI18n();
   if (state.status === "error")
     return (
       <div className={s.loading} role="alert">
-        <strong>Lecture impossible</strong>
+        <strong>{td("club.loading.failed")}</strong>
         <span>{state.error}</span>
         {children}
       </div>
     );
-  const label = loadingLabel(state);
+  const label = loadingLabel(state, td);
   return compact ? (
     <Skeleton label={label} lines={4} />
   ) : (
@@ -58,7 +78,8 @@ export function ClubLoading({ state, compact = false, children }) {
  * results may be known (`played`), but there is nothing to rank yet.
  */
 export function ClubEmptySeason({ dossier, played = 0, children }) {
-  const games = `${played} match${played > 1 ? "s" : ""} joué${played > 1 ? "s" : ""}`;
+  const { td } = useI18n();
+  const games = td(pluralKey("club.empty.gamesPlayed", played), { count: played });
   return (
     <div className={s.loading} role="status" data-empty-season="">
       <Crest club={dossier} />
@@ -68,12 +89,10 @@ export function ClubEmptySeason({ dossier, played = 0, children }) {
       </span>
       <span>
         {played
-          ? `Les résultats de cette saison sont connus (${games}), mais les statistiques de match ne sont pas disponibles pour l’instant.`
-          : "Aucun match joué cette saison."}
+          ? td("club.empty.resultsNoStats", { games })
+          : td("club.empty.noMatches")}
       </span>
-      {played > 0 && (
-        <span>La fiche se remplira dès qu’elles le seront.</span>
-      )}
+      {played > 0 && <span>{td("club.empty.willFill")}</span>}
       {children}
     </div>
   );
@@ -118,6 +137,7 @@ export const Crest = ({ club, className = "crest", label }) => (
 /** `fold`: on a phone the card shows closed, its heading alone (PhoneFold). */
 export function Card({
   title,
+  term,
   text,
   action,
   children,
@@ -133,7 +153,7 @@ export function Card({
           <div>
             {title && (
               <h3>
-                <Term>{title}</Term>
+                <Term label={term}>{title}</Term>
               </h3>
             )}
             {text && <p className={f.part || undefined}>{text}</p>}
@@ -152,10 +172,10 @@ export function Card({
 export function Kpis({ items }) {
   return (
     <div className={s.kpis}>
-      {items.map(([label, value, meta, tone]) => (
-        <div key={label}>
+      {items.map(([label, value, meta, tone, term]) => (
+        <div key={term || label}>
           <span>
-            <Term>{label}</Term>
+            <Term label={term}>{label}</Term>
           </span>
           <strong className={tone ? s[tone] : undefined}>{value}</strong>
           {meta && <small>{meta}</small>}
@@ -166,18 +186,16 @@ export function Kpis({ items }) {
 }
 
 export function FormStrip({ rows, limit = 5 }) {
+  const { td, lang, locale } = useI18n();
   return (
-    <span
-      className={s.form}
-      aria-label="Forme récente, du plus ancien au plus récent"
-    >
+    <span className={s.form} aria-label={td("club.formAria")}>
       {rows.slice(-limit).map((row) => (
         <span
           key={row.match.id}
           data-result={row.result}
-          title={`${dateShort(row.match.date)} · ${row.side === "home" ? "vs" : "à"} ${row.opponent.name} · ${row.gf}–${row.ga}`}
+          title={`${dateShort(row.match.date, locale)} · ${td(row.side === "home" ? "club.vsShort" : "club.atShort")} ${row.opponent.name} · ${row.gf}–${row.ga}`}
         >
-          {row.result}
+          {localizeResultLetter(row.result, lang)}
         </span>
       ))}
     </span>
@@ -186,31 +204,30 @@ export function FormStrip({ rows, limit = 5 }) {
 
 /** The « i » of a value: its own note, else the glossary's sentence for its name. */
 export function Info({ text, label }) {
-  return <Hint text={text || explain(label)} label={label} />;
+  const { lang } = useI18n();
+  const glossary = useGlossary(lang);
+  return <Hint text={text || explain(label, glossary)} label={label} />;
 }
 
-export const dateShort = (value) =>
+export const dateShort = (value, locale = "fr-FR") =>
   value
-    ? new Date(`${String(value).slice(0, 10)}T12:00:00Z`).toLocaleDateString(
-        "fr-FR",
-        {
-          day: "numeric",
-          month: "short",
-        },
-      )
+    ? formatLocalizedDate(value, locale, {
+        day: "numeric",
+        month: "short",
+        timeZone: "UTC",
+      })
     : "";
-export const fmtNum = (value, digits = 0, signed = false) =>
+export const fmtNum = (value, digits = 0, signed = false, locale = "fr-FR") =>
   value == null || Number.isNaN(value)
     ? "—"
-    : `${signed && value > 0 ? "+" : ""}${Number(value).toLocaleString(
-        "fr-FR",
-        {
+    : `${signed && value > 0 ? "+" : ""}${normalizeSpaces(
+        Number(value).toLocaleString(locale, {
           minimumFractionDigits: digits,
           maximumFractionDigits: digits,
-        },
+        }),
       )}`;
 /** "1er", "15e"; a dash when there is no rank. */
-export const ordinal = (n) => (n == null ? "—" : n === 1 ? "1er" : `${n}e`);
+export const ordinal = (n, lang = "fr") => (n == null ? "—" : formatOrdinal(n, lang));
 
 /* ------------------------------------------------------- metric table */
 
@@ -237,6 +254,7 @@ function NeutralBar({ value }) {
 
 /** Indicator, value, league median, rank and centile, one row per metric. */
 export function MetricTable({ dossier, keys, club = dossier.self, caption }) {
+  const { td, lang, locale } = useI18n();
   const total = dossier.clubs.length;
   return (
     <div className={s.tableScroll}>
@@ -244,11 +262,11 @@ export function MetricTable({ dossier, keys, club = dossier.self, caption }) {
         {caption && <caption className="sr-only">{caption}</caption>}
         <thead>
           <tr>
-            <th scope="col"><Term>Indicateur</Term></th>
+            <th scope="col"><Term label="Indicateur">{td("club.col.indicator")}</Term></th>
             <th scope="col">{club.name}</th>
-            <th scope="col"><Term>Médiane</Term></th>
-            <th scope="col"><Term>Rang</Term></th>
-            <th scope="col"><Term>Centile</Term></th>
+            <th scope="col"><Term label="Médiane">{td("club.col.median")}</Term></th>
+            <th scope="col"><Term label="Rang">{td("club.col.rank")}</Term></th>
+            <th scope="col"><Term label="Centile">{td("club.col.centile")}</Term></th>
           </tr>
         </thead>
         <tbody>
@@ -256,24 +274,26 @@ export function MetricTable({ dossier, keys, club = dossier.self, caption }) {
             const metric = METRICS[key],
               c = club.centiles?.[key],
               rank = club.ranks?.[key];
+            const label = localizeClubMetricLabel(key, td, metric.label);
+            const info = localizeClubMetricInfo(key, td, metric.info);
             return (
               <tr key={key}>
                 <th scope="row">
                   <RankingTrigger target={{ type: "metric", key }}>
-                    {metric.label}
+                    {label}
                     {metric.better === -1 ? " ↓" : ""}
                   </RankingTrigger>
-                  <Info text={metric.info} label={metric.label} />
+                  <Info text={info} label={metric.label} />
                 </th>
                 <td>
-                  {formatMetric(key, club.values[key], { total: metric.total })}
+                  {formatClubMetric(metric, club.values[key], locale, { total: metric.total })}
                 </td>
                 <td className={s.muted}>
-                  {formatMetric(key, dossier.stats[key]?.median, {
+                  {formatClubMetric(metric, dossier.stats[key]?.median, locale, {
                     total: metric.total,
                   })}
                 </td>
-                <td>{rank ? `${ordinal(rank)} / ${total}` : "—"}</td>
+                <td>{rank ? `${ordinal(rank, lang)} / ${total}` : "—"}</td>
                 <td>
                   {c == null ? (
                     "—"
@@ -305,6 +325,8 @@ export function PhaseBars({
   club = dossier.self,
   base = false,
 }) {
+  const { td, lang } = useI18n();
+  const glossary = useGlossary(lang);
   const total = dossier.clubs.length;
   return (
     <div className={s.phases}>
@@ -320,11 +342,13 @@ export function PhaseBars({
           <div className={s.phase} key={phase.key}>
             <span>
               <RankingTrigger target={{ type: "phase", key: phase.key, base }}>
-                {phase.label}
+                {localizeClubPhase(phase.key, td, phase.label)}
               </RankingTrigger>
-              <Hint text={explain(phase.label)} label={phase.label} />
+              <Hint text={explain(phase.label, glossary)} label={phase.label} />
               <small>
-                {rank ? `${ordinal(rank)} sur ${total}` : "non classé"}
+                {rank
+                  ? td("shared.rankOfTotal", { rank: ordinal(rank, lang), total })
+                  : td("club.unranked")}
               </small>
             </span>
             {value == null ? <span /> : <PercentileBar value={value} />}
@@ -343,6 +367,7 @@ export function PhaseBars({
  * left, what it concedes on the right, league median as a tick on each side.
  */
 export function MirrorBars({ dossier, rows, club = dossier.self }) {
+  const { td, locale } = useI18n();
   const values = dossier.clubs;
   return (
     <div className={s.mirror}>
@@ -350,7 +375,7 @@ export function MirrorBars({ dossier, rows, club = dossier.self }) {
         <span />
         <span>{club.name}</span>
         <span />
-        <span>Adversaires</span>
+        <span>{td("club.opponents")}</span>
         <span />
       </div>
       {rows.map(({ label, own, opp, digits = 1, unit = "" }) => {
@@ -367,7 +392,7 @@ export function MirrorBars({ dossier, rows, club = dossier.self }) {
         return (
           <div className={s.mirrorRow} key={label}>
             <span>
-              {fmtNum(ownValue, digits)}
+              {fmtNum(ownValue, digits, false, locale)}
               {unit}
             </span>
             <span className={s.mirrorTrack} data-side="own">
@@ -375,7 +400,7 @@ export function MirrorBars({ dossier, rows, club = dossier.self }) {
               {ownMedian != null && (
                 <b
                   style={{ right: pct(ownMedian) }}
-                  title="Médiane du championnat"
+                  title={td("club.leagueMedian")}
                 />
               )}
             </span>
@@ -385,20 +410,18 @@ export function MirrorBars({ dossier, rows, club = dossier.self }) {
               {oppMedian != null && (
                 <b
                   style={{ left: pct(oppMedian) }}
-                  title="Médiane du championnat"
+                  title={td("club.leagueMedian")}
                 />
               )}
             </span>
             <span>
-              {fmtNum(oppValue, digits)}
+              {fmtNum(oppValue, digits, false, locale)}
               {unit}
             </span>
           </div>
         );
       })}
-      <p className={s.note}>
-        Le trait vertical marque la médiane du championnat.
-      </p>
+      <p className={s.note}>{td("club.medianLineNote")}</p>
     </div>
   );
 }
@@ -412,14 +435,17 @@ export function LeaguePlot({
   y,
   invertY = false,
   invertX = false,
-  xLabel = METRICS[x].label,
-  yLabel = METRICS[y].label,
+  xLabel,
+  yLabel,
   quadrants = [],
   highlight = [],
   ratio,
   fill = false,
 }) {
+  const { td, locale } = useI18n();
   const [hover, setHover] = useState(null);
+  const resolvedXLabel = xLabel || localizeClubMetricLabel(x, td, METRICS[x].label);
+  const resolvedYLabel = yLabel || localizeClubMetricLabel(y, td, METRICS[y].label);
   const clubs = dossier.clubs.filter(
     (c) => c.values[x] != null && c.values[y] != null,
   );
@@ -505,7 +531,7 @@ export function LeaguePlot({
             color: "var(--muted)",
           }}
         >
-          {fmtNum(v, METRICS[x].digits)}
+          {fmtNum(v, METRICS[x].digits, false, locale)}
         </span>
       ))}
       {ticks(y0, y1).map((v) => (
@@ -520,7 +546,7 @@ export function LeaguePlot({
             color: "var(--muted)",
           }}
         >
-          {fmtNum(v, METRICS[y].digits)}
+          {fmtNum(v, METRICS[y].digits, false, locale)}
         </span>
       ))}
       <span
@@ -532,7 +558,7 @@ export function LeaguePlot({
           color: "var(--muted)",
         }}
       >
-        {xLabel} {invertX ? "←" : "→"}
+        {resolvedXLabel} {invertX ? "←" : "→"}
       </span>
       <span
         style={{
@@ -543,7 +569,7 @@ export function LeaguePlot({
           color: "var(--muted)",
         }}
       >
-        {invertY ? "↓" : "↑"} {yLabel}
+        {invertY ? "↓" : "↑"} {resolvedYLabel}
       </span>
       {quadrants.map(([text, corner]) => (
         <span
@@ -578,7 +604,7 @@ export function LeaguePlot({
           tabIndex={0}
           onFocus={() => setHover(club)}
           onBlur={() => setHover(null)}
-          aria-label={`${club.name} : ${formatMetric(x, club.values[x])}, ${formatMetric(y, club.values[y])}`}
+          aria-label={`${club.name} : ${formatClubMetric(METRICS[x], club.values[x], locale)}, ${formatClubMetric(METRICS[y], club.values[y], locale)}`}
         >
           <Crest club={club} />
         </span>
@@ -595,10 +621,12 @@ export function LeaguePlot({
             {hover.position}. {hover.name}
           </strong>
           <span>
-            {METRICS[x].label} <b>{formatMetric(x, hover.values[x])}</b>
+            {localizeClubMetricLabel(x, td, METRICS[x].label)}{" "}
+            <b>{formatClubMetric(METRICS[x], hover.values[x], locale)}</b>
           </span>
           <span>
-            {METRICS[y].label} <b>{formatMetric(y, hover.values[y])}</b>
+            {localizeClubMetricLabel(y, td, METRICS[y].label)}{" "}
+            <b>{formatClubMetric(METRICS[y], hover.values[y], locale)}</b>
           </span>
         </div>
       )}
@@ -647,8 +675,12 @@ export function StyleSpectrum({
 }
 
 function SpectrumRow({ axis, dossier, club, active, setActive }) {
+  const { td, locale } = useI18n();
   const [ref, width] = useBoxWidth(640);
+  const localizedAxis = localizeStyleAxis(axis, td);
   const metric = METRICS[axis.key];
+  const metricLabel = localizeClubMetricLabel(axis.key, td, metric.label);
+  const metricInfo = localizeClubMetricInfo(axis.key, td, metric.info);
   const value = club.values[axis.key];
   const others = dossier.clubs.filter((c) => c.id !== club.id && c.values[axis.key] != null);
   if (value == null || !others.length) return null;
@@ -674,7 +706,7 @@ function SpectrumRow({ axis, dossier, club, active, setActive }) {
   const centre = MEDIAN_ROOM + swarm / 2;
   const mark = (c, x, top, self) => {
     const on = active === c.id;
-    const text = formatMetric(axis.key, c.values[axis.key]);
+    const text = formatClubMetric(metric, c.values[axis.key], locale);
     return (
       <span
         key={c.id}
@@ -705,10 +737,10 @@ function SpectrumRow({ axis, dossier, club, active, setActive }) {
     <div className={s.spectrumRow} data-axis={axis.key} ref={ref}>
       <div className={s.spectrumTitle}>
         <strong>
-          {metric.label}
-          <Info text={metric.info} label={metric.label} />
+          {metricLabel}
+          <Info text={metricInfo} label={metric.label} />
         </strong>
-        <span data-self-value="">{formatMetric(axis.key, value)}</span>
+        <span data-self-value="">{formatClubMetric(metric, value, locale)}</span>
       </div>
       <div className={s.spectrumTrack} data-track="" style={{ height: MEDIAN_ROOM + swarm }}>
         {(axis.invert ? [...ticks].reverse() : ticks).map((t) => (
@@ -716,7 +748,7 @@ function SpectrumRow({ axis, dossier, club, active, setActive }) {
         ))}
         <span className={s.spectrumMedian} data-median={mid} style={{ left: x(mid), top: MEDIAN_ROOM }} />
         <span className={s.spectrumMedianLabel} data-median-label="" style={{ left: x(mid) }}>
-          médiane {formatMetric(axis.key, mid)}
+          {td("club.medianPrefix", { value: formatClubMetric(metric, mid, locale) })}
         </span>
         {marks.map(({ c, x: at, lane }) => mark(c, at, centre + lane * LANE))}
         {mark(club, x(value), centre, true)}
@@ -730,36 +762,37 @@ function SpectrumRow({ axis, dossier, club, active, setActive }) {
             style={i === list.length - 1 ? { right: 0 } : i === 0 ? { left: 0 } : { left: x(t) }}
             data-edge={i === 0 ? "start" : i === list.length - 1 ? "end" : undefined}
           >
-            {formatMetric(axis.key, t).replace(/,0(?=\D|$)/, "")}
+            {formatClubMetric(metric, t, locale).replace(/[,.]0(?=\D|$)/, "")}
           </span>
         ))}
       </div>
       <div className={s.spectrumEnds}>
-        <span>← {axis.low}</span>
-        <span>{axis.high} →</span>
+        <span>← {localizedAxis.low}</span>
+        <span>{localizedAxis.high} →</span>
       </div>
     </div>
   );
 }
 
 /** Plain-language tags derived from the style centiles. */
-export function styleTags(club) {
+export function styleTags(club, td) {
   const c = club.centiles || {},
     tags = [];
-  if (c.possession >= 75) tags.push("Possession dominante");
-  else if (c.possession <= 25) tags.push("Accepte de ne pas avoir le ballon");
-  if (c.fieldTilt >= 75) tags.push("Installé dans le camp adverse");
-  if (c.ppda >= 75) tags.push("Pressing haut et agressif");
-  else if (c.ppda <= 25) tags.push("Bloc qui attend l’adversaire");
-  if (c.directness >= 75) tags.push("Jeu direct, longs ballons");
-  else if (c.directness <= 25) tags.push("Relance courte");
-  if (c.crosses >= 75) tags.push("Beaucoup de centres");
-  if (c.setShare >= 75) tags.push("Dangereux sur coups de pied arrêtés");
-  if (c.xgPerShot >= 75) tags.push("Tirs de grande qualité");
-  if (c.xga >= 75) tags.push("Défense qui concède peu");
-  if (c.duels >= 75) tags.push("Gagne ses duels");
-  if (c.finishing >= 80) tags.push("Finition au-dessus des xG");
-  else if (c.finishing <= 20) tags.push("Finition en dessous des xG");
+  const label = (key, fr) => (td ? td(key) : fr);
+  if (c.possession >= 75) tags.push(label("club.tag.dominantPossession", "Possession dominante"));
+  else if (c.possession <= 25) tags.push(label("club.tag.withoutBall", "Accepte de ne pas avoir le ballon"));
+  if (c.fieldTilt >= 75) tags.push(label("club.tag.oppHalf", "Installé dans le camp adverse"));
+  if (c.ppda >= 75) tags.push(label("club.tag.highPress", "Pressing haut et agressif"));
+  else if (c.ppda <= 25) tags.push(label("club.tag.lowBlock", "Bloc qui attend l’adversaire"));
+  if (c.directness >= 75) tags.push(label("club.tag.directPlay", "Jeu direct, longs ballons"));
+  else if (c.directness <= 25) tags.push(label("club.tag.shortBuildup", "Relance courte"));
+  if (c.crosses >= 75) tags.push(label("club.tag.manyCrosses", "Beaucoup de centres"));
+  if (c.setShare >= 75) tags.push(label("club.tag.setPieceThreat", "Dangereux sur coups de pied arrêtés"));
+  if (c.xgPerShot >= 75) tags.push(label("club.tag.highShotQuality", "Tirs de grande qualité"));
+  if (c.xga >= 75) tags.push(label("club.tag.tightDefence", "Défense qui concède peu"));
+  if (c.duels >= 75) tags.push(label("club.tag.duelWinner", "Gagne ses duels"));
+  if (c.finishing >= 80) tags.push(label("club.tag.overperformingXg", "Finition au-dessus des xG"));
+  else if (c.finishing <= 20) tags.push(label("club.tag.underperformingXg", "Finition en dessous des xG"));
   return tags.slice(0, 6);
 }
 
@@ -784,14 +817,13 @@ export function useBoxWidth(fallback) {
 }
 
 const DAY_MS = 86_400_000;
-const MONTHS = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
 const dayOf = (iso) => Date.parse(`${String(iso).slice(0, 10)}T00:00:00Z`);
 const nextMonth = (time) => {
   const d = new Date(time);
   return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
 };
 /** A tick label: whole numbers bare, halves with their decimal. */
-const tickText = (v) => fmtNum(v, Number.isInteger(v) ? 0 : 1);
+const tickText = (v, locale = "fr-FR") => fmtNum(v, Number.isInteger(v) ? 0 : 1, false, locale);
 
 const bothXg = (row) => row.own?.xg != null && row.opp?.xg != null;
 const shortSeason = (season) => String(season).replace(/^20(\d\d)\/20(\d\d)$/, "$1/$2");
@@ -817,11 +849,13 @@ function rollingMeans(rows, lead, size) {
 }
 
 /** What the card says a mean is made of. */
-function meanLabel(mean, size, prevSeason) {
-  const prev = mean.fromPrev ? ` · dont ${mean.fromPrev} de ${prevSeason}` : "";
+function meanLabel(mean, size, prevSeason, td) {
+  const prev = mean.fromPrev
+    ? td("club.xg.fromPrevSuffix", { count: mean.fromPrev, season: prevSeason })
+    : "";
   return mean.n < size
-    ? `Moyenne sur ${mean.n} match${mean.n > 1 ? "s" : ""}${prev}`
-    : `Moyenne ${size} matchs${prev}`;
+    ? td(pluralKey("club.xg.meanOf", mean.n), { count: mean.n, prev })
+    : td("club.xg.meanWindow", { size, prev });
 }
 
 /**
@@ -833,10 +867,11 @@ function meanLabel(mean, size, prevSeason) {
  * until the first mean of `window` matches of the season alone.
  */
 export function XgTrend({ rows, previous, window = 5 }) {
+  const { td, locale } = useI18n();
   const [ref, width] = useBoxWidth(720);
   const [active, setActive] = useState(null);
   const usable = rows.filter(bothXg);
-  if (!usable.length) return <p className={s.muted}>xG non renseignés.</p>;
+  if (!usable.length) return <p className={s.muted}>{td("club.xg.notSpecified")}</p>;
   const FOR = "var(--accent)",
     AGAINST = "var(--mq-series-2)";
   const phone = width < 560;
@@ -875,6 +910,8 @@ export function XgTrend({ rows, previous, window = 5 }) {
   const y = (v) => m.t + (1 - v / top) * ih;
   const months = [];
   for (let t = nextMonth(t0); t < t1; t = nextMonth(t)) months.push(t);
+  const monthLabel = (t) =>
+    formatLocalizedDate(new Date(t), locale, { month: "short", timeZone: "UTC" });
   const known = usable.map((_, i) => i).filter((i) => meanFor[i] != null);
   const line = (values, from = 0, to = usable.length - 1) =>
     known
@@ -910,8 +947,8 @@ export function XgTrend({ rows, previous, window = 5 }) {
     meanFor[last] == null
       ? []
       : [
-          ["for", meanFor[last], FOR, "xG créés"],
-          ["against", meanAgainst[last], AGAINST, "xG concédés"],
+          ["for", meanFor[last], FOR, td("club.xg.for")],
+          ["against", meanAgainst[last], AGAINST, td("club.xg.against")],
         ];
   // Labels at the right end, kept apart when the two means meet.
   let labelY = ends.map(([, v]) => y(v));
@@ -934,20 +971,22 @@ export function XgTrend({ rows, previous, window = 5 }) {
       <div className={s.trendLegend} data-legend>
         <span>
           <i style={{ background: FOR }} />
-          xG créés, moyenne {window} matchs
+          {td("club.xg.forMean", { window })}
         </span>
         <span>
           <i style={{ background: AGAINST }} />
-          xG concédés, moyenne {window} matchs
+          {td("club.xg.againstMean", { window })}
         </span>
         <span>
           <i className={s.legendDot} />
-          Un match
+          {td("club.xg.oneMatch")}
         </span>
         {leadKind && (
           <span data-legend-lead={leadKind}>
             <i className={s.legendDash} />
-            {leadKind === "previous" ? `Avec la fin de ${shortSeason(prevSeason)}` : `Moins de ${window} matchs`}
+            {leadKind === "previous"
+              ? td("club.xg.withPrevSeason", { season: shortSeason(prevSeason) })
+              : td("club.xg.fewerMatches", { window })}
           </span>
         )}
       </div>
@@ -958,7 +997,7 @@ export function XgTrend({ rows, previous, window = 5 }) {
         height={height}
         viewBox={`0 0 ${width} ${height}`}
         role="img"
-        aria-label={`xG créés et concédés par match, moyennes sur ${window} matchs`}
+        aria-label={td("club.xg.chartAria", { window })}
         className={s.xgSvg}
         onPointerMove={pick}
         onPointerDown={pick}
@@ -975,7 +1014,7 @@ export function XgTrend({ rows, previous, window = 5 }) {
               strokeDasharray={v ? "2 3" : undefined}
             />
             <text data-tick="y" x={m.l - 8} y={y(v) + 4} textAnchor="end" className={s.axisText}>
-              {tickText(v)}
+              {tickText(v, locale)}
             </text>
           </g>
         ))}
@@ -983,13 +1022,13 @@ export function XgTrend({ rows, previous, window = 5 }) {
           <g key={t}>
             <line x1={x(t)} x2={x(t)} y1={m.t} y2={height - m.b} stroke="var(--grid)" strokeDasharray="2 3" />
             <text x={x(t) + 4} y={height - 8} className={s.axisText}>
-              {MONTHS[new Date(t).getUTCMonth()]}
+              {monthLabel(t)}
             </text>
           </g>
         ))}
         {(!months.length || x(months[0]) - m.l > 40) && (
           <text x={m.l + 2} y={height - 8} className={s.axisText}>
-            {MONTHS[new Date(t0).getUTCMonth()]}
+            {monthLabel(t0)}
           </text>
         )}
         {gaps.map((gap, i) => (
@@ -1042,7 +1081,7 @@ export function XgTrend({ rows, previous, window = 5 }) {
             {!phone && (
               <>
                 <text data-end={key} x={x(days[last]) + 12} y={labelY[k] - 1} className={s.endValue}>
-                  {fmtNum(v, 2)}
+                  {fmtNum(v, 2, false, locale)}
                 </text>
                 <text x={x(days[last]) + 12} y={labelY[k] + 13} className={s.axisText}>
                   {label}
@@ -1060,23 +1099,23 @@ export function XgTrend({ rows, previous, window = 5 }) {
           style={{ left: x(days[active]), top: height / 2 }}
         >
           <strong>
-            {dateShort(row.match.date)} · {row.side === "home" ? "vs" : "à"} {row.opponent.name} {row.gf}–{row.ga}
+            {dateShort(row.match.date, locale)} · {td(row.side === "home" ? "club.vsShort" : "club.atShort")} {row.opponent.name} {row.gf}–{row.ga}
           </strong>
           {row.match.league && <small className={s.tipNote}>{row.match.league}</small>}
           <span>
-            xG créés <b>{fmtNum(row.own.xg, 2)}</b>
+            {td("club.xg.for")} <b>{fmtNum(row.own.xg, 2, false, locale)}</b>
           </span>
           <span>
-            xG concédés <b>{fmtNum(row.opp.xg, 2)}</b>
+            {td("club.xg.against")} <b>{fmtNum(row.opp.xg, 2, false, locale)}</b>
           </span>
           {meanFor[active] != null && (
             <>
-              <small className={s.plotTipRule}>{meanLabel(means[active], window, prevSeason)}</small>
+              <small className={s.plotTipRule}>{meanLabel(means[active], window, prevSeason, td)}</small>
               <span>
-                Créés <b>{fmtNum(meanFor[active], 2)}</b>
+                {td("club.xg.forShort")} <b>{fmtNum(meanFor[active], 2, false, locale)}</b>
               </span>
               <span>
-                Concédés <b>{fmtNum(meanAgainst[active], 2)}</b>
+                {td("club.xg.againstShort")} <b>{fmtNum(meanAgainst[active], 2, false, locale)}</b>
               </span>
             </>
           )}
@@ -1090,22 +1129,23 @@ export function XgTrend({ rows, previous, window = 5 }) {
 /* --------------------------------------------------------- goal periods */
 
 export function GoalPeriods({ times }) {
+  const { td } = useI18n();
   const labels = ["0–15′", "16–30′", "31–45′", "46–60′", "61–75′", "76–90′+"];
   const max = Math.max(1, ...times.for, ...times.against);
   return (
     <>
       <div className={s.trendLegend}>
         <span>
-          <i style={{ background: "var(--accent)" }} /> Marqués
+          <i style={{ background: "var(--accent)" }} /> {td("club.goals.scored")}
         </span>
         <span>
-          <i style={{ background: "var(--mq-series-2)" }} /> Encaissés
+          <i style={{ background: "var(--mq-series-2)" }} /> {td("club.goals.conceded")}
         </span>
       </div>
       <div
         className={s.periods}
         role="table"
-        aria-label="Buts par tranche de quinze minutes"
+        aria-label={td("club.goals.periodsAria")}
       >
         {labels.map((label, i) => (
           <div className={s.period} key={label} role="row">
@@ -1127,17 +1167,23 @@ export function GoalPeriods({ times }) {
 /* ----------------------------------------------------------- game state */
 
 export function GameState({ states }) {
+  const { td, lang, locale } = useI18n();
   // No match of known chronology: the time in each state is unknown, not 0 %.
   const minutes = states.minutes;
   const total = minutes
     ? minutes.lead + minutes.level + minutes.behind || 1
     : null;
   const pct = (v) => (total ? (100 * v) / total : 0);
-  const share = (v) => (total ? `${fmtNum(pct(v))} %` : "—");
+  const pctSep = lang === "fr" ? " %" : "%";
+  const share = (v) => (total ? `${fmtNum(pct(v), 0, false, locale)}${pctSep}` : "—");
+  const wL = localizeResultLetter("V", lang);
+  const dL = localizeResultLetter("N", lang);
+  const lL = localizeResultLetter("D", lang);
   const line = (bucket) =>
     bucket.matches
-      ? `${bucket.w}V ${bucket.d}N ${bucket.l}D · ${fmtNum(bucket.points / bucket.matches, 2)} pt/m`
+      ? `${bucket.w}${wL} ${bucket.d}${dL} ${bucket.l}${lL} · ${fmtNum(bucket.points / bucket.matches, 2, false, locale)} ${td("club.state.ptsPerMatchShort")}`
       : "—";
+  const halfMatches = states.halfMatches ?? states.matches;
   return (
     <div className={s.stack}>
       <div>
@@ -1148,58 +1194,60 @@ export function GameState({ states }) {
         </div>
         <div className={s.stateLegend}>
           <span>
-            Mène <b>{share(minutes?.lead)}</b>
+            {td("club.state.leading")} <b>{share(minutes?.lead)}</b>
           </span>
           <span>
-            Égalité <b>{share(minutes?.level)}</b>
+            {td("club.state.level")} <b>{share(minutes?.level)}</b>
           </span>
           <span>
-            Mené <b>{share(minutes?.behind)}</b>
+            {td("club.state.behind")} <b>{share(minutes?.behind)}</b>
           </span>
-          <span>du temps de jeu</span>
+          <span>{td("club.state.ofPlayingTime")}</span>
         </div>
       </div>
       <dl className={s.facts}>
         <div>
-          <dt>Ouvre le score</dt>
+          <dt>{td("club.state.scoredFirst")}</dt>
           <dd>
-            {states.scoredFirst.matches} <small>matchs</small>
+            {states.scoredFirst.matches} <small>{td("club.state.matchesUnit")}</small>
           </dd>
           <small>{line(states.scoredFirst)}</small>
         </div>
         <div>
-          <dt>Encaisse le premier</dt>
+          <dt>{td("club.state.concededFirst")}</dt>
           <dd>
-            {states.concededFirst.matches} <small>matchs</small>
+            {states.concededFirst.matches} <small>{td("club.state.matchesUnit")}</small>
           </dd>
           <small>{line(states.concededFirst)}</small>
         </div>
         <div>
-          <dt>Points pris après avoir été mené</dt>
+          <dt>{td("club.state.pointsFromBehind")}</dt>
           <dd>{states.pointsFromBehind}</dd>
           <small>
-            {states.comebacks.length} match(s) renversé(s) ou accroché(s)
+            {td("club.state.comebacksNote", { count: states.comebacks.length })}
           </small>
         </div>
         <div>
-          <dt>Points perdus après avoir mené</dt>
+          <dt>{td("club.state.pointsDropped")}</dt>
           <dd>{states.pointsDropped}</dd>
-          <small>{states.collapses.length} avance(s) non conservée(s)</small>
+          <small>
+            {td("club.state.collapsesNote", { count: states.collapses.length })}
+          </small>
         </div>
-        {states.halves && (states.halfMatches ?? states.matches) > 0 && (
+        {states.halves && halfMatches > 0 && (
           <>
             {[
-              ["1re mi-temps", states.halves.first],
-              ["2e mi-temps", states.halves.second],
+              [td("club.state.firstHalf"), states.halves.first],
+              [td("club.state.secondHalf"), states.halves.second],
             ].map(([label, half]) => (
               <div key={label}>
                 <dt>{label}</dt>
                 <dd>
                   {half.gf - half.ga > 0 ? "+" : ""}
-                  {half.gf - half.ga} <small>de différence</small>
+                  {half.gf - half.ga} <small>{td("club.state.goalDiffUnit")}</small>
                 </dd>
                 <small>
-                  {half.gf} marqués · {half.ga} encaissés
+                  {td("club.state.scoredConceded", { gf: half.gf, ga: half.ga })}
                 </small>
               </div>
             ))}
@@ -1207,10 +1255,19 @@ export function GameState({ states }) {
         )}
       </dl>
       <p className={s.note}>
-        {states.matches} matchs dont la chronologie des buts est complète.
+        {td("club.state.chronoNote", { count: states.matches })}
         {states.halves &&
-          (states.halfMatches ?? states.matches) > 0 &&
-          ` Arrêtés à la pause, ${(states.halfMatches ?? states.matches) < states.matches ? `${states.halfMatches} d’entre eux` : "ils"} donneraient ${states.halves.halfTimePoints} points ; le club en a pris ${states.halves.points}.`}
+          halfMatches > 0 &&
+          (halfMatches < states.matches
+            ? td("club.state.halftimeClausePart", {
+                part: halfMatches,
+                htPts: states.halves.halfTimePoints,
+                pts: states.halves.points,
+              })
+            : td("club.state.halftimeClauseAll", {
+                htPts: states.halves.halfTimePoints,
+                pts: states.halves.points,
+              }))}
       </p>
     </div>
   );
@@ -1218,11 +1275,11 @@ export function GameState({ states }) {
 
 /* ------------------------------------------------------- shots, maps */
 
-const OUTCOME = {
-  goal: "But",
-  saved: "Arrêté",
-  off: "Non cadré",
-  blocked: "Contré",
+const OUTCOME_KEY = {
+  goal: "club.shots.outcome.goal",
+  saved: "club.shots.outcome.saved",
+  off: "club.shots.outcome.off",
+  blocked: "club.shots.outcome.blocked",
 };
 
 /** A shot's mark radius in pixels, by its xG: the same on every screen, so the key holds. */
@@ -1232,6 +1289,7 @@ const shotRadius = (xg) => 2 + Math.sqrt(Math.max(0, xg)) * 17;
  * side's colour, saved shots filled grey, the others hollow; size by xG; a dashed arc at the
  * shots' mean distance; the shot nearest the pointer gets its card. */
 function TeamShotMap({ side, title, shots, goalColor, depth }) {
+  const { td, locale } = useI18n();
   const [ref, measured] = useBoxWidth(560);
   const [active, setActive] = useState(null);
   const clip = useId();
@@ -1271,12 +1329,24 @@ function TeamShotMap({ side, title, shots, goalColor, depth }) {
   };
   const line = { fill: "none", stroke: "var(--mq-pitch-line)", strokeWidth: 1.25 };
   const figures = [
-    ["shots", "Tirs", String(shots.length)],
-    ["xg", "xG", fmtNum(total, 1)],
-    ["goals", "Buts", String(goals)],
-    ["diff", "Buts − xG", total == null ? "—" : fmtNum(goals - total, 1, true).replace("-", "−")],
-    ["perShot", "xG par tir", total == null || !shots.length ? "—" : fmtNum(total / shots.length, 2)],
-    ["distance", "Distance moy.", meanDist == null ? "—" : `${fmtNum(meanDist, 1)} m`],
+    ["shots", td("club.shots.fig.shots"), String(shots.length)],
+    ["xg", "xG", fmtNum(total, 1, false, locale)],
+    ["goals", td("club.shots.fig.goals"), String(goals)],
+    [
+      "diff",
+      td("club.shots.fig.diff"),
+      total == null ? "—" : fmtNum(goals - total, 1, true, locale).replace("-", "−"),
+    ],
+    [
+      "perShot",
+      td("club.shots.fig.perShot"),
+      total == null || !shots.length ? "—" : fmtNum(total / shots.length, 2, false, locale),
+    ],
+    [
+      "distance",
+      td("club.shots.fig.avgDist"),
+      meanDist == null ? "—" : `${fmtNum(meanDist, 1, false, locale)} m`,
+    ],
   ];
   const arcLabel = meanDist != null && meanDist < depth - 1;
   return (
@@ -1298,7 +1368,12 @@ function TeamShotMap({ side, title, shots, goalColor, depth }) {
           height={h}
           viewBox={`0 0 ${w} ${h}`}
           role="img"
-          aria-label={`${title} : ${shots.length} tirs, ${fmtNum(total, 1)} xG, ${goals} buts`}
+          aria-label={td("club.shots.aria", {
+            title,
+            shots: shots.length,
+            xg: fmtNum(total, 1, false, locale),
+            goals,
+          })}
           onPointerMove={pick}
           onPointerDown={pick}
           onPointerLeave={() => setActive(null)}
@@ -1326,7 +1401,7 @@ function TeamShotMap({ side, title, shots, goalColor, depth }) {
               y={top + meanDist * k * Math.sin(Math.PI * 0.08) + 4}
               className={s.axisText}
             >
-              {fmtNum(meanDist, 1)} m
+              {fmtNum(meanDist, 1, false, locale)} m
             </text>
           )}
           {drawn.map((shot) => {
@@ -1357,19 +1432,25 @@ function TeamShotMap({ side, title, shots, goalColor, depth }) {
               {active.minute != null ? ` · ${active.minute}′` : ""}
             </strong>
             <small className={s.tipNote}>
-              {[dateShort(active.date), active.opponent].filter(Boolean).join(" · ")}
+              {[dateShort(active.date, locale), active.opponent].filter(Boolean).join(" · ")}
             </small>
             <span>
-              Issue <b>{OUTCOME[active.outcome] || "—"}</b>
+              {td("chart.outcomeLabel")}{" "}
+              <b>{OUTCOME_KEY[active.outcome] ? td(OUTCOME_KEY[active.outcome]) : "—"}</b>
             </span>
             <span>
-              xG <b>{Number.isFinite(active.xg) ? fmtNum(active.xg, 2) : "indisponible"}</b>
+              xG{" "}
+              <b>
+                {Number.isFinite(active.xg)
+                  ? fmtNum(active.xg, 2, false, locale)
+                  : td("club.shots.unavailable")}
+              </b>
             </span>
             <span>
-              Situation <b>{active.situation}</b>
+              {td("chart.situationLabel")} <b>{localizeShotSituation(active.situation, td)}</b>
             </span>
             <span>
-              Distance <b>{fmtNum(dist(active), 1)} m</b>
+              {td("club.shots.distanceLabel")} <b>{fmtNum(dist(active), 1, false, locale)} m</b>
             </span>
           </div>
         )}
@@ -1378,42 +1459,41 @@ function TeamShotMap({ side, title, shots, goalColor, depth }) {
   );
 }
 
-export function ShotPair({
-  profile,
-  own = "Tirs du club",
-  against = "Tirs concédés",
-}) {
+export function ShotPair({ profile, own, against }) {
+  const { td, locale } = useI18n();
+  const ownTitle = own || td("club.shots.clubOwn");
+  const againstTitle = against || td("club.shots.conceded");
   // One depth for both halves, fitted to the farthest shot drawn: the two maps compare.
   const far = [...profile.mapFor, ...profile.mapAgainst].map((shot) => shot.x).filter((x) => x <= 40);
   const depth = Math.min(40, Math.max(28, Math.ceil(Math.max(0, ...far) + 2)));
   return (
     <div className={s.shotPair}>
       <div className={s.pitchPair}>
-        <TeamShotMap side="for" title={own} shots={profile.mapFor} goalColor="var(--accent)" depth={depth} />
-        <TeamShotMap side="against" title={against} shots={profile.mapAgainst} goalColor="var(--mq-series-2)" depth={depth} />
+        <TeamShotMap side="for" title={ownTitle} shots={profile.mapFor} goalColor="var(--accent)" depth={depth} />
+        <TeamShotMap side="against" title={againstTitle} shots={profile.mapAgainst} goalColor="var(--mq-series-2)" depth={depth} />
       </div>
       <div className={s.trendLegend}>
         <span>
-          <i className={s.legendDot} style={{ background: "var(--accent)" }} /> But marqué
+          <i className={s.legendDot} style={{ background: "var(--accent)" }} /> {td("club.shots.legendGoalFor")}
         </span>
         <span>
-          <i className={s.legendDot} style={{ background: "var(--mq-series-2)" }} /> But concédé
+          <i className={s.legendDot} style={{ background: "var(--mq-series-2)" }} /> {td("club.shots.legendGoalAgainst")}
         </span>
         <span>
-          <i className={s.legendDot} style={{ background: "color-mix(in srgb, var(--muted-light) 55%, transparent)" }} /> Cadré, arrêté
+          <i className={s.legendDot} style={{ background: "color-mix(in srgb, var(--muted-light) 55%, transparent)" }} /> {td("club.shots.legendSaved")}
         </span>
         <span>
-          <i className={s.legendRing} /> Non cadré ou contré
+          <i className={s.legendRing} /> {td("club.shots.legendOffBlocked")}
         </span>
         <span>
-          <i className={s.legendDash} /> Distance moyenne
+          <i className={s.legendDash} /> {td("club.shots.legendAvgDist")}
         </span>
         <span className={s.sizeKey}>
-          Taille selon les xG
+          {td("club.shots.legendSizeXg")}
           {[0.05, 0.2, 0.5].map((v) => (
             <span key={v}>
               <i style={{ width: 2 * shotRadius(v), height: 2 * shotRadius(v) }} />
-              {fmtNum(v, 2)}
+              {fmtNum(v, 2, false, locale)}
             </span>
           ))}
         </span>
@@ -1423,33 +1503,32 @@ export function ShotPair({
 }
 
 export function SituationTable({ profile }) {
+  const { td, locale } = useI18n();
   const keys = Object.keys(SITUATION_LABELS);
   return (
     <div className={s.tableScroll}>
       <table className={s.table}>
-        <caption className="sr-only">
-          Tirs, xG et buts par situation de jeu
-        </caption>
+        <caption className="sr-only">{td("club.sitTable.caption")}</caption>
         <thead>
           <tr>
-            <th scope="col"><Term>Situation</Term></th>
-            <th scope="col"><Term>Tirs pour</Term></th>
-            <th scope="col"><Term>xG pour</Term></th>
-            <th scope="col"><Term>Buts</Term></th>
-            <th scope="col"><Term>Tirs contre</Term></th>
-            <th scope="col"><Term>xG contre</Term></th>
-            <th scope="col"><Term>Encaissés</Term></th>
+            <th scope="col"><Term label="Situation">{td("chart.situationLabel")}</Term></th>
+            <th scope="col"><Term label="Tirs pour">{td("club.sitTable.shotsFor")}</Term></th>
+            <th scope="col"><Term label="xG pour">{td("club.sitTable.xgFor")}</Term></th>
+            <th scope="col"><Term label="Buts">{td("club.shots.fig.goals")}</Term></th>
+            <th scope="col"><Term label="Tirs contre">{td("club.sitTable.shotsAgainst")}</Term></th>
+            <th scope="col"><Term label="xG contre">{td("club.sitTable.xgAgainst")}</Term></th>
+            <th scope="col"><Term label="Encaissés">{td("club.sitTable.conceded")}</Term></th>
           </tr>
         </thead>
         <tbody>
           {keys.map((key) => (
             <tr key={key}>
-              <th scope="row">{SITUATION_LABELS[key]}</th>
+              <th scope="row">{localizeSituationKey(key, td, SITUATION_LABELS[key])}</th>
               <td>{profile.for[key].shots}</td>
-              <td>{fmtNum(profile.for[key].xg, 1)}</td>
+              <td>{fmtNum(profile.for[key].xg, 1, false, locale)}</td>
               <td>{profile.for[key].goals}</td>
               <td>{profile.against[key].shots}</td>
-              <td>{fmtNum(profile.against[key].xg, 1)}</td>
+              <td>{fmtNum(profile.against[key].xg, 1, false, locale)}</td>
               <td>{profile.against[key].goals}</td>
             </tr>
           ))}
@@ -1488,6 +1567,7 @@ export function MatchRowLink({ match, className, children }) {
 }
 
 export function MatchRows({ rows, limit = 99, competitionName = true }) {
+  const { td, lang, locale } = useI18n();
   const max = Math.max(
     1,
     ...rows.flatMap((row) => (row.own ? [row.own.xg, row.opp.xg] : [])),
@@ -1499,15 +1579,15 @@ export function MatchRows({ rows, limit = 99, competitionName = true }) {
         .slice(0, limit)
         .map((row) => (
           <MatchRowLink className={s.matchRow} key={row.match.id} match={row.match}>
-            <span className={s.matchDate}>{dateShort(row.match.date)}</span>
+            <span className={s.matchDate}>{dateShort(row.match.date, locale)}</span>
             <span className={s.form}>
-              <span data-result={row.result}>{row.result}</span>
+              <span data-result={row.result}>{localizeResultLetter(row.result, lang)}</span>
             </span>
             <span className={s.matchOpp}>
               <Crest club={row.opponent} />
               <span>
                 {row.opponent.name}{" "}
-                <small>{row.side === "home" ? "dom." : "ext."}</small>
+                <small>{td(row.side === "home" ? "club.homeAbbr" : "club.awayAbbr")}</small>
               </span>
             </span>
             <span className={s.matchScore}>
@@ -1516,8 +1596,8 @@ export function MatchRows({ rows, limit = 99, competitionName = true }) {
             <span
               title={
                 row.own
-                  ? `xG ${fmtNum(row.own.xg, 2)} – ${fmtNum(row.opp.xg, 2)}`
-                  : "xG non publiés"
+                  ? `xG ${fmtNum(row.own.xg, 2, false, locale)} – ${fmtNum(row.opp.xg, 2, false, locale)}`
+                  : td("club.xgUnpublished")
               }
             >
               {row.own ? (
@@ -1531,11 +1611,11 @@ export function MatchRows({ rows, limit = 99, competitionName = true }) {
                     </span>
                   </span>
                   <small className={s.muted} style={{ fontSize: 11 }}>
-                    xG {fmtNum(row.own.xg, 2)} – {fmtNum(row.opp.xg, 2)}
+                    xG {fmtNum(row.own.xg, 2, false, locale)} – {fmtNum(row.opp.xg, 2, false, locale)}
                   </small>
                 </>
               ) : (
-                <small className={s.muted}>xG non publiés</small>
+                <small className={s.muted}>{td("club.xgUnpublished")}</small>
               )}
             </span>
             <span className={s.matchComp}>
@@ -1552,27 +1632,27 @@ export function MatchRows({ rows, limit = 99, competitionName = true }) {
 /** `mark(playerId)`: what stands beside a player's name (the squad tab: his absence's mark), or nothing. */
 export function SquadTable({ dossier, mark = null, limit = 30 }) {
   const f = useFootball();
+  const { t, td, lang, locale } = useI18n();
   const possible = dossier.allRecord.matches * 90 || 1;
   const rows = dossier.squad.profiles
     .filter((p) => p.minutes > 0)
     .slice(0, limit);
+  const pctSep = lang === "fr" ? " %" : "%";
   return (
     <div className={s.tableScroll}>
       <table className={s.table}>
-        <caption className="sr-only">
-          Temps de jeu et contributions de l’effectif
-        </caption>
+        <caption className="sr-only">{td("club.squadTable.caption")}</caption>
         <thead>
           <tr>
-            <th scope="col"><Term>Joueur</Term></th>
-            <th scope="col"><Term>MJ</Term></th>
-            <th scope="col"><Term>Tit.</Term></th>
-            <th scope="col"><Term>Minutes</Term></th>
-            <th scope="col"><Term>Part du temps</Term></th>
-            <th scope="col"><Term>Buts</Term></th>
-            <th scope="col"><Term>PD</Term></th>
+            <th scope="col"><Term label="Joueur">{td("club.squadTable.player")}</Term></th>
+            <th scope="col"><Term label="MJ">{td("club.squadTable.mp")}</Term></th>
+            <th scope="col"><Term label="Tit.">{td("club.squadTable.starts")}</Term></th>
+            <th scope="col"><Term label="Minutes">{td("club.squadTable.minutes")}</Term></th>
+            <th scope="col"><Term label="Part du temps">{td("club.squadTable.timeShare")}</Term></th>
+            <th scope="col"><Term label="Buts">{td("club.shots.fig.goals")}</Term></th>
+            <th scope="col"><Term label="PD">{td("club.squadTable.assists")}</Term></th>
             <th scope="col"><Term>xG + xA</Term></th>
-            <th scope="col"><Term>Note Vega</Term></th>
+            <th scope="col"><Term label="Note Vega">{td("club.squadTable.vegaGrade")}</Term></th>
           </tr>
         </thead>
         <tbody>
@@ -1583,7 +1663,7 @@ export function SquadTable({ dossier, mark = null, limit = 30 }) {
             return (
               <tr key={player.id}>
                 <th scope="row">
-                  <Link
+                  <Link prefetch={false}
                     className={s.player}
                     href={f.href("/joueurs/", { id: player.id, q: "" })}
                   >
@@ -1599,30 +1679,33 @@ export function SquadTable({ dossier, mark = null, limit = 30 }) {
                         {mark?.(player.id)}
                       </strong>
                       <small>
-                        {player.role?.label || "Poste non renseigné"}
+                        {player.role?.label
+                          ? localizePositionBucket(player.role.label, t)
+                          : td("club.roleUnknown")}
                       </small>
                     </span>
                   </Link>
                 </th>
                 <td>{player.matches}</td>
                 <td>{player.knownStarts ? player.starts : "—"}</td>
-                <td>{fmtNum(player.minutes)}</td>
+                <td>{fmtNum(player.minutes, 0, false, locale)}</td>
                 <td>
                   <span className={s.share}>
                     <span>
                       <i style={{ width: `${Math.min(100, share)}%` }} />
                     </span>
-                    {fmtNum(share)} %
+                    {fmtNum(share, 0, false, locale)}
+                    {pctSep}
                   </span>
                 </td>
-                <td>{fmtNum(player.stats.goals?.sum ?? null)}</td>
-                <td>{fmtNum(player.stats.assists?.sum ?? null)}</td>
+                <td>{fmtNum(player.stats.goals?.sum ?? null, 0, false, locale)}</td>
+                <td>{fmtNum(player.stats.assists?.sum ?? null, 0, false, locale)}</td>
                 <td>
                   {xg == null && xa == null
                     ? "—"
-                    : fmtNum((xg || 0) + (xa || 0), 1)}
+                    : fmtNum((xg || 0) + (xa || 0), 1, false, locale)}
                 </td>
-                <td>{fmtNum(player.grade, 0)}</td>
+                <td>{fmtNum(player.grade, 0, false, locale)}</td>
               </tr>
             );
           })}
@@ -1639,7 +1722,7 @@ function ClubCell({ club, self, children }) {
   const f = useFootball();
   if (self || !club.id) return <span className={s.clubCell}>{children}</span>;
   return (
-    <Link
+    <Link prefetch={false}
       className={`${s.clubCell} ${s.clubLink}`}
       href={f.href("/clubs/", { id: club.id, clubView: "", clubScope: "", vs: "" })}
     >
@@ -1649,6 +1732,7 @@ function ClubCell({ club, self, children }) {
 }
 
 export function LeagueTable({ dossier, sort = "points", compact = false }) {
+  const { td, locale } = useI18n();
   const rows = [...dossier.clubs].sort((a, b) =>
     sort === "xpts" ? a.xptsPosition - b.xptsPosition : a.position - b.position,
   );
@@ -1658,37 +1742,40 @@ export function LeagueTable({ dossier, sort = "points", compact = false }) {
   return (
     <div className={s.tableScroll}>
       <table className={s.table}>
-        <caption className="sr-only">
-          Classement réel et classement aux points attendus
-        </caption>
+        <caption className="sr-only">{td("club.leagueTable.caption")}</caption>
         <thead>
           <tr>
             <th scope="col">
-              {sort === "xpts" ? <Term label="Rang aux xPts">Rang aux xPts · club</Term> : "Club"}
+              {sort === "xpts" ? (
+                <Term label="Rang aux xPts">{td("club.leagueTable.xptsRankClub")}</Term>
+              ) : (
+                td("club.leagueTable.club")
+              )}
             </th>
             <th scope="col">
               {sort === "xpts" ? (
-                <Term>Réel</Term>
+                <Term label="Réel">{td("club.leagueTable.actual")}</Term>
               ) : (
-                <Term hint="Rang aux points attendus : le classement si chaque match s'était joué selon ses occasions.">xPts</Term>
+                <Term hint={td("club.leagueTable.xptsRankHint")}>xPts</Term>
               )}
             </th>
-            <th scope="col"><Term>MJ</Term></th>
-            <th scope="col"><Term>Pts</Term></th>
+            <th scope="col"><Term label="MJ">{td("club.squadTable.mp")}</Term></th>
+            <th scope="col"><Term label="Pts">{td("club.leagueTable.pts")}</Term></th>
             <th scope="col"><Term>xPts</Term></th>
-            <th scope="col"><Term>Écart</Term></th>
-            {!compact && <th scope="col"><Term>Diff.</Term></th>}
-            {!compact && <th scope="col"><Term label="Diff. xG / match">Diff. xG</Term></th>}
+            <th scope="col"><Term label="Écart">{td("club.leagueTable.gap")}</Term></th>
+            {!compact && <th scope="col"><Term label="Diff.">{td("club.leagueTable.diff")}</Term></th>}
+            {!compact && <th scope="col"><Term label="Diff. xG / match">{td("club.leagueTable.diffXg")}</Term></th>}
           </tr>
         </thead>
         <tbody>
           {rows.map((club, i) => {
             const paired = pairedPoints(club),
               xg = pairedXg(club);
-            const part = partOf(paired.matches, club.record.matches);
+            const part = localizePartOf(paired.matches, club.record.matches, td);
             const partTitle = part
-              ? `Sur ${part} : xG manquants sur les autres`
+              ? td("club.leagueTable.partMissingXg", { part })
               : undefined;
+            const xgPart = localizePartOf(xg.matches, club.record.matches, td);
             return (
               <tr key={club.id} data-self={club.id === dossier.id}>
                 <th scope="row">
@@ -1712,8 +1799,8 @@ export function LeagueTable({ dossier, sort = "points", compact = false }) {
                       }
                       title={
                         club.position < club.xptsPosition
-                          ? "Mieux classé que ses points attendus"
-                          : "Moins bien classé que ses points attendus"
+                          ? td("club.leagueTable.betterThanXpts")
+                          : td("club.leagueTable.worseThanXpts")
                       }
                     >
                       {" "}
@@ -1723,22 +1810,16 @@ export function LeagueTable({ dossier, sort = "points", compact = false }) {
                 </td>
                 <td>{club.record.matches}</td>
                 <td>{club.record.points}</td>
-                <td title={partTitle}>{fmtNum(paired.expected, 1)}</td>
+                <td title={partTitle}>{fmtNum(paired.expected, 1, false, locale)}</td>
                 <td className={tone(paired.delta)} title={partTitle}>
-                  {fmtNum(paired.delta, 1, true)}
+                  {fmtNum(paired.delta, 1, true, locale)}
                 </td>
                 {!compact && (
-                  <td>{fmtNum(club.record.gf - club.record.ga, 0, true)}</td>
+                  <td>{fmtNum(club.record.gf - club.record.ga, 0, true, locale)}</td>
                 )}
                 {!compact && (
-                  <td
-                    title={
-                      partOf(xg.matches, club.record.matches)
-                        ? `Sur ${partOf(xg.matches, club.record.matches)}`
-                        : undefined
-                    }
-                  >
-                    {fmtNum(xg.delta, 1, true)}
+                  <td title={xgPart ? td("club.leagueTable.partOn", { part: xgPart }) : undefined}>
+                    {fmtNum(xg.delta, 1, true, locale)}
                   </td>
                 )}
               </tr>
@@ -1762,6 +1843,7 @@ export const mixedReferential = (dossier) => {
  * per match (comparable everywhere), with its positions in its own league.
  */
 export function ExpectedGapTable({ dossier }) {
+  const { td, lang, locale } = useI18n();
   // Per match on the matches whose xPts is known; unknown without one (club-supported.js).
   const per = (club, key) => {
     const paired = pairedPoints(club);
@@ -1776,21 +1858,18 @@ export function ExpectedGapTable({ dossier }) {
   return (
     <div className={s.tableScroll}>
       <table className={s.table}>
-        <caption className="sr-only">
-          Écart aux points attendus par match, et classements dans chaque
-          championnat
-        </caption>
+        <caption className="sr-only">{td("club.gapTable.caption")}</caption>
         <thead>
           <tr>
-            <th scope="col"><Term>Club</Term></th>
+            <th scope="col"><Term label="Club">{td("club.leagueTable.club")}</Term></th>
             <th scope="col">
-              <Term>Champ. réel · xPts</Term>
+              <Term label="Champ. réel · xPts">{td("club.gapTable.leagueRealXpts")}</Term>
             </th>
-            <th scope="col"><Term>MJ</Term></th>
-            <th scope="col"><Term>Pts / m</Term></th>
-            <th scope="col"><Term>xPts / m</Term></th>
+            <th scope="col"><Term label="MJ">{td("club.squadTable.mp")}</Term></th>
+            <th scope="col"><Term label="Pts / m">{td("club.gapTable.ptsPerM")}</Term></th>
+            <th scope="col"><Term label="xPts / m">{td("club.gapTable.xptsPerM")}</Term></th>
             <th scope="col">
-              <Term>Écart / m</Term>
+              <Term label="Écart / m">{td("club.gapTable.gapPerM")}</Term>
             </th>
           </tr>
         </thead>
@@ -1816,18 +1895,18 @@ export function ExpectedGapTable({ dossier }) {
                 </th>
                 <td className={s.muted}>
                   {club.leaguePosition
-                    ? `${ordinal(club.leaguePosition)} · ${ordinal(club.leagueXptsPosition)}`
+                    ? `${ordinal(club.leaguePosition, lang)} · ${ordinal(club.leagueXptsPosition, lang)}`
                     : "—"}
                 </td>
                 <td>{club.record.matches}</td>
-                <td>{fmtNum(per(club, "actual"), 2)}</td>
-                <td>{fmtNum(per(club, "expected"), 2)}</td>
+                <td>{fmtNum(per(club, "actual"), 2, false, locale)}</td>
+                <td>{fmtNum(per(club, "expected"), 2, false, locale)}</td>
                 <td
                   className={
                     g > 0 ? s.up : g < 0 ? s.down : undefined
                   }
                 >
-                  {fmtNum(g, 2, true)}
+                  {fmtNum(g, 2, true, locale)}
                 </td>
               </tr>
             );
@@ -1851,13 +1930,15 @@ export function SearchMenu({
   button,
   placeholder,
   suggestions = [],
-  suggestionsLabel = "Suggestions",
+  suggestionsLabel,
   search,
   minLength = 2,
   itemKey = (item) => item.id,
   renderItem,
   onSelect,
 }) {
+  const { td } = useI18n();
+  const resolvedSuggestionsLabel = suggestionsLabel || td("club.search.suggestions");
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [found, setFound] = useState({
@@ -1898,7 +1979,7 @@ export function SearchMenu({
           setFound({
             items: [],
             loading: false,
-            error: error?.message || "Recherche impossible.",
+            error: error?.message || td("club.search.error"),
           });
       }
     }, 200);
@@ -1934,7 +2015,7 @@ export function SearchMenu({
             role="dialog"
             aria-label={label || placeholder}
           >
-            <label className={s.menuSearch}>
+            <label className={`home-settings-search ${s.menuSearch}`}>
               <Icon name="search" />
               <input
                 ref={input}
@@ -1966,14 +2047,14 @@ export function SearchMenu({
             </label>
             <p className={s.menuHint}>
               {!typed
-                ? suggestionsLabel
+                ? resolvedSuggestionsLabel
                 : found.loading
-                  ? "Recherche…"
+                  ? td("club.search.searching")
                   : found.error
                     ? found.error
                     : items.length
-                      ? `${items.length} résultat${items.length > 1 ? "s" : ""}`
-                      : "Aucun résultat"}
+                      ? td(pluralKey("club.search.results", items.length), { count: items.length })
+                      : td("club.search.noResults")}
             </p>
             <ul className={s.menuList} id={listId} role="listbox">
               {items.map((item, i) => (

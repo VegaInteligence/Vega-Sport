@@ -15,7 +15,7 @@
  * {
  *   "v": 1,                          // CONTRACT_VERSION; any other value is refused
  *   "focus": "all",                  // "europe" | "all"                         not chosen: "europe"
- *   "theme": "light",                // "light" | "dark" | null                  not chosen: null (dark is shown)
+ *   "theme": "light",                // "light" | "dark" | "system" | null       not chosen: null (the computer's is shown)
  *   "leagues": ["l_3FJFUl"],         // chosen competitions, /^l_[A-Za-z0-9]+$/, in order, at most 200
  *                                    //                                          not chosen: []
  *   "country": "FRA",                // three capitals | "none" | null           not chosen: null (detection applies)
@@ -53,6 +53,7 @@
  */
 import { cleanResearch } from "./research-storage.js";
 import { HOME_PRIORITIES } from "./home-priority.js";
+import { normalizeLanguage } from "../i18n/config.js";
 
 export const CONTRACT_VERSION = 1;
 /** sessionStorage keys holding a visit's memory of the preferences (usePreselect.js): forgotten at sign-out. */
@@ -75,7 +76,7 @@ const LEAGUE = /^l_[A-Za-z0-9]+$/;
 const COUNTRY = /^(?:[A-Z]{3}|none)$/;
 const SEASON = /^\d{4}\/\d{4}$/;
 const COMPETITION = /^[A-Za-z0-9_-]{1,80}$/;
-const THEMES = ["light", "dark"];
+const THEMES = ["light", "dark", "system"];
 const PRIORITIES = Object.values(HOME_PRIORITIES);
 const pick = (value, pattern) => (typeof value === "string" && pattern.test(value) ? value : null);
 const list = (value) => (Array.isArray(value) ? value : []);
@@ -103,6 +104,7 @@ function canonical(value) {
     v: CONTRACT_VERSION,
     focus: c.focus === "all" ? "all" : "europe",
     theme: THEMES.includes(c.theme) ? c.theme : null,
+    language: normalizeLanguage(c.language),
     leagues: [...new Set(list(c.leagues).filter((id) => pick(id, LEAGUE)))].slice(0, LIMITS.leagues),
     country: pick(c.country, COUNTRY),
     homePriority: PRIORITIES.includes(c.homePriority) ? c.homePriority : null,
@@ -126,12 +128,13 @@ export function validateContract(value) {
 }
 
 /** The site's stores → the contract. Never throws: a damaged store gives its « not chosen » values. */
-export function toContract({ preferences, research: stored, theme, competition } = {}) {
+export function toContract({ preferences, research: stored, theme, language, competition } = {}) {
   const p = isObject(preferences) ? preferences : {};
   const r = isObject(stored) ? stored : {};
   return canonical({
     focus: p.focus,
     theme,
+    language,
     leagues: p.favoriteLeagueIds,
     country: p.homeCountry,
     homePriority: p.homePriority,
@@ -169,6 +172,7 @@ export function fromContract(contract) {
       settings: c.researchSettings,
     }),
     theme: c.theme,
+    ...(c.language !== null ? { language: c.language } : {}),
     competition: c.competition,
   };
 }

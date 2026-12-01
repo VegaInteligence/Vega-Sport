@@ -54,7 +54,7 @@ export async function loadDisciplineByMatch(
   const native = [
     ...new Map(
       matches
-        .filter((match) => /^m_[A-Za-z0-9]{6}$/.test(match?.id || ""))
+        .filter((match) => /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(match?.id || ""))
         .map((match) => [match.id, match]),
     ).values(),
   ];

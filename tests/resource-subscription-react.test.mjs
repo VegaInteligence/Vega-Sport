@@ -115,7 +115,7 @@ async function withHook(run, { strict = false } = {}) {
     "./media-registry.js": {
       acceptMediaPayload: (...args) => accepted.push(args),
     },
-    "./navigation-acceptance.js": {
+    "./acceptance-bridge.js": {
       recordAcceptanceCacheRead: (kind) => reads.push(kind),
     },
     "./resource-cache.js": {

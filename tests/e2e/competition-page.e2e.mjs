@@ -3,7 +3,7 @@
 // Written before the code, from the product review of 23 Nov 2026.
 //
 // Failure modes and expected outcomes:
-//  H1 League (Ligue 1) and featured cup (Champions League): the page title is « Compétitions à la une ».
+//  H1 League (Ligue 1) and featured cup (Champions League): the page title is the competition, one h1 (§ 82).
 //  H2 Neither has a « ← … » line between the row of competitions and the edition's header: the
 //     competition's card follows the row directly, the same for both (desktop and phone).
 //  S1 While the page loads (every API response delayed), the competition skeleton is shown and the
@@ -95,7 +95,8 @@ async function open(ctx, url, tag) {
 const ready = (page, timeout = 60000) => page.waitForFunction(() => document.querySelector("#main")?.getAttribute("data-page-ready") === "true" && !document.querySelector("#main [data-page-loading]"), null, { timeout, polling: 50 });
 const overflow = (page) => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
 const shot = (page, name, fullPage = false) => page.screenshot({ path: path.join(out, `${name}.png`), fullPage });
-const selectedSpotlight = (page) => page.locator('.league-spotlight-item[aria-pressed="true"] strong').first().textContent().catch(() => null);
+// § 82: the competition shown is the page's title.
+const selectedSpotlight = (page) => page.locator(".edition-head--page h1.edition-name").first().textContent().then((t) => t.trim()).catch(() => null);
 
 // Warm the dev server's routes so timings measure the page, not compilation.
 {
@@ -112,17 +113,19 @@ for (const kind of ["desktop", "phone"]) {
     const page = await open(ctx, address({ id }), kind);
     await ready(page);
     const state = await page.evaluate(() => {
-      const spotlight = document.querySelector(".league-spotlight");
+      // § 82: one header, the competition's: its h1 is the page's only title, the content right under it.
+      const head = document.querySelector(".edition-head--page");
       return {
         title: document.querySelector("#main h1")?.textContent.trim(),
+        titles: document.querySelectorAll("#main h1").length,
         returnLine: document.querySelectorAll("#main .cup-return").length,
-        afterRow: spotlight?.nextElementSibling?.className || null,
+        afterRow: head?.nextElementSibling?.className || head?.parentElement?.nextElementSibling?.className || null,
         edition: document.querySelector(".edition-head .edition-name")?.textContent.trim(),
       };
     });
-    if (kind === "desktop") check(`H1 title (${name})`, "Compétitions à la une", state.title, state.title === "Compétitions à la une");
-    check(`H2 no return line, card after the row (${name}, ${kind})`, { returnLine: 0, afterRow: "competition-detail-layout…" }, state,
-      state.returnLine === 0 && /^competition-detail-layout/.test(state.afterRow || "") && Boolean(state.edition));
+    if (kind === "desktop") check(`H1 title (${name})`, "the competition, one h1", state, state.titles === 1 && state.title === state.edition);
+    check(`H2 no return line, content after the head (${name}, ${kind})`, { returnLine: 0, afterRow: "competition-detail-layout… or the cup's card" }, state,
+      state.returnLine === 0 && /competition-detail-layout|cup-detail/.test(state.afterRow || "") && Boolean(state.edition));
     await shot(page, `header-${name}-${kind}`);
     await page.close();
   }
@@ -184,7 +187,7 @@ for (const kind of ["desktop", "phone"]) {
   await ctx.unroute("**/api/visitor-country");
   await ctx.route("**/api/visitor-country", (route) => route.fulfill({ status: 200, contentType: "application/json", body: '{"country":null}' }));
   const next = await open(ctx, address(), "next visit");
-  await next.locator('.league-spotlight-item[aria-pressed="true"]').first().waitFor({ timeout: 60000 }).catch(() => {});
+  await next.locator(".edition-head--page h1.edition-name").first().waitFor({ timeout: 60000 }).catch(() => {});
   const chosen = await selectedSpotlight(next);
   check("F3 next visit: the kept country chooses LaLiga", "LaLiga", chosen, chosen === "LaLiga");
   await next.close();
@@ -199,24 +202,32 @@ for (const kind of ["desktop", "phone"]) {
   await ctx.close();
 }
 
-// M1 … M6 — the matchday and the next one.
+// M1 … M6 — the matchday and the next one (§ 90.3: #matchday-choice is now a SelectPill trigger opening a dialog).
 async function matchdays(page) {
-  return page.evaluate(() => {
-    const select = document.querySelector("#matchday-choice");
-    const options = [...(select?.options || [])].map((o) => o.textContent.trim());
+  await page.locator("#matchday-choice").click();
+  await page.locator("dialog[open] .select-pill-option").first().waitFor({ timeout: 8000 });
+  const picker = await page.evaluate(() => {
+    const opts = [...document.querySelectorAll("dialog[open] .select-pill-option")];
+    const options = opts.map((o) => o.textContent.trim());
+    const index = opts.findIndex((o) => o.getAttribute("aria-pressed") === "true");
+    return { index, options };
+  });
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(100);
+  return page.evaluate(({ index, options }) => {
     const next = document.querySelectorAll(".matchday-schedule .matchday-next");
     const nextHeading = next[0]?.querySelector("h3, h4");
     return {
-      index: select?.selectedIndex ?? -1, options: options.length,
-      current: options[select?.selectedIndex ?? -1] || null,
+      index, options: options.length,
+      current: options[index] || null,
       // The unlabelled rest of the calendar is never shown as « the next matchday ».
-      expectedNext: [options[(select?.selectedIndex ?? -1) + 1]].find((label) => label && label !== "Journée non renseignée") || null,
+      expectedNext: [options[index + 1]].find((label) => label && label !== "Journée non renseignée") || null,
       nextBlocks: next.length, nextHeading: nextHeading?.textContent.trim() || null,
       nextHeadingVisible: Boolean(nextHeading && nextHeading.getBoundingClientRect().height > 0 && getComputedStyle(nextHeading).display !== "none"),
       currentRows: document.querySelectorAll(".matchday-schedule > .match-row, .matchday-schedule .matchday-current .match-row").length,
       nextRows: next[0]?.querySelectorAll(".match-row").length || 0,
     };
-  });
+  }, picker);
 }
 {
   const ctx = await context("desktop", { country: { value: null } });
@@ -235,7 +246,8 @@ async function matchdays(page) {
   s = await matchdays(page);
   check("M2 the arrow moves one matchday", { index: before + 1, nextHeading: s.expectedNext }, s,
     s.index === before + 1 && (s.expectedNext ? s.nextHeading === s.expectedNext : s.nextBlocks === 0));
-  await page.locator("#matchday-choice").selectOption({ index: s.options - 1 });
+  await page.locator("#matchday-choice").click();
+  await page.locator("dialog[open] .select-pill-option").last().click();
   await page.waitForTimeout(300);
   s = await matchdays(page);
   check("M3 last matchday: one block", { nextBlocks: 0 }, s, s.index === s.options - 1 && s.nextBlocks === 0);
@@ -276,10 +288,12 @@ async function matchdays(page) {
   for (const start = Date.now(); Date.now() - start < 30000; ) {
     const now = await page.evaluate(() => {
       const select = document.querySelector("#matchday-choice");
-      const options = [...(select?.options || [])].map((o) => o.textContent.trim());
+      const count = Number(select?.dataset.optionCount || 0);
+      const label = select?.textContent.trim() || "";
       const main = document.querySelector("#main");
       return {
-        options,
+        count,
+        label,
         note: /n’est pas précisée|Recherche des journées en cours/.test(document.querySelector(".matchday-schedule")?.textContent || ""),
         ready: main?.getAttribute("data-page-ready") === "true" && !main.querySelector("[data-page-loading]"),
         loading: Boolean(main?.querySelector("[data-page-loading]")),
@@ -287,12 +301,12 @@ async function matchdays(page) {
     }).catch(() => null);
     if (now) {
       seen.samples++;
-      const unnamed = now.options.length === 1 && now.options[0] === "Journée non renseignée";
+      const unnamed = now.count === 1 && now.label === "Journée non renseignée";
       if (unnamed) seen.unnamedOnly++;
       if (now.note) seen.unnamedNote++;
       if (unnamed && now.ready) seen.readyWhileUnnamed++;
-      if (!now.options.length && now.loading) seen.loadingWhileWaiting++;
-      if (now.options.length > 1) break;
+      if (!now.count && now.loading) seen.loadingWhileWaiting++;
+      if (now.count > 1) break;
     }
     await page.waitForTimeout(50);
   }

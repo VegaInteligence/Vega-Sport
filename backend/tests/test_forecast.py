@@ -446,8 +446,8 @@ class ForecastTest(unittest.TestCase):
 
 
 class SeasonReplayTest(unittest.TestCase):
-    """FAILURE_MODES §62 (#217): each match once, draws of its own for each match, the forecast's law.
-    Written before the code; the tolerances are §62.2's."""
+    """FAILURE_MODES §91 (#217): each match once, draws of its own for each match, the forecast's law.
+    Written before the code; the tolerances are §91.2's."""
 
     @staticmethod
     def row(match, home, away, status, hs=None, as_=None, edition=1, regular=True, domestic=True):
@@ -460,7 +460,7 @@ class SeasonReplayTest(unittest.TestCase):
         self.assertEqual(set(counts), set(self.COUNTS))
         return tuple(counts[key] for key in self.COUNTS)
 
-    def test_62a_each_regular_match_is_played_to_play_superseded_or_canceled(self):
+    def test_91a_each_regular_match_is_played_to_play_superseded_or_canceled(self):
         row = self.row
         rows = [row(1, 1, 2, "finished", 2, 1), row(2, 3, 4, "finished", 1, 0), row(3, 5, 6, "finished", 0, 0), row(4, 11, 12, "finished", 1, 1),
                 row(5, 7, 8, "awarded", 3, 0),  # an awarded match counts with its score
@@ -483,7 +483,7 @@ class SeasonReplayTest(unittest.TestCase):
         self.assertEqual(counts, (5, 8, 3, 1, 0))
         self.assertEqual(sum(counts), len(rows))  # each match once
 
-    def test_62b_a_canceled_match_of_an_open_round_is_not_to_play(self):
+    def test_91b_a_canceled_match_of_an_open_round_is_not_to_play(self):
         row = self.row
         rows = [row(1, 1, 2, "finished", 1, 0), row(2, 3, 4, "awarded", 3, 0), row(3, 6, 5, "canceled"), row(4, 7, 8, "postponed"),
                 row(5, 5, 6, "finished", 2, 2)]
@@ -493,21 +493,21 @@ class SeasonReplayTest(unittest.TestCase):
         self.assertEqual((table[1], table[3], table[5]), ((0, 0, 0, 0), (0, 0, 0, 0), (1, 2, 2, 1)))
         self.assertEqual(self.ledger(rows, held=held), (1, 3, 0, 1, 0))
 
-    def test_62c_a_pairing_met_twice_keeps_its_limit(self):
+    def test_91c_a_pairing_met_twice_keeps_its_limit(self):
         row = self.row
         rows = [row(1, 1, 2, "postponed"), row(2, 1, 2, "not_started")] + [row(3 + k, h, h + 1, "finished", 1, 0) for k, h in enumerate((3, 5, 7))]
         _, fixtures = forecast.league_state(rows)[1]
         self.assertEqual(fixtures, [(1, 2)])
         self.assertEqual(self.ledger(rows), (3, 1, 1, 0, 0))
 
-    def test_62d_a_knockout_round_and_an_international_edition_are_no_league(self):
+    def test_91d_a_knockout_round_and_an_international_edition_are_no_league(self):
         row = self.row
         rows = [row(k, h, h + 1, "finished", 1, 0) for k, h in enumerate((1, 3, 5, 7))] + [row(10, 2, 3, "not_started")]
         rows += [row(20, 1, 2, "postponed", regular=False), row(21, 1, 2, "postponed", edition=3, domestic=False)]
         self.assertEqual(set(forecast.league_ledger(rows)), {1})
         self.assertEqual(self.ledger(rows), (4, 1, 0, 0, 0))
 
-    def test_62e_a_postponed_match_of_a_league_phase_is_one_of_its_eight(self):
+    def test_91e_a_postponed_match_of_a_league_phase_is_one_of_its_eight(self):
         row = lambda match, home, away, status, hs=None, as_=None: self.row(match, home, away, status, hs, as_, edition=3, domestic=False)
         rows = [row(k, 1, t, "finished", 1, 0) for k, t in enumerate(range(2, 9))]  # club 1: seven played
         rows += [row(20, 9, 1, "postponed"), row(21, 1, 10, "not_started"), row(22, 1, 11, "not_started"), row(23, 12, 13, "not_started")]
@@ -516,17 +516,17 @@ class SeasonReplayTest(unittest.TestCase):
         self.assertTrue(10 not in table and 11 not in table)
         self.assertEqual(self.ledger(rows, edition=3, phases={3}), (7, 2, 0, 0, 2))
 
-    def test_62f_a_league_is_not_replayed_without_a_club_s_strength(self):
+    def test_91f_a_league_is_not_replayed_without_a_club_s_strength(self):
         with self.assertRaisesRegex(ValueError, r"\b2\b"):
             forecast.simulate({1: (0, 0, 0, 0), 2: (0, 0, 0, 0)}, [(1, 2)], MODEL, {1: 1500}, simulations=10)
 
-    def test_62g_a_cup_is_not_replayed_without_a_club_s_strength(self):
+    def test_91g_a_cup_is_not_replayed_without_a_club_s_strength(self):
         table = {t: (3 * (36 - t), 40 - t, 10 + t, 7) for t in range(1, 37)}
         strengths = {t: 1900 - 10 * (t - 1) for t in range(1, 37) if t != 2}
         with self.assertRaisesRegex(ValueError, r"\b2\b"):
             forecast.simulate_cup(table, [(1, 2)], MODEL, strengths, {}, simulations=10)
 
-    def test_62h_each_fixture_has_a_key_of_its_own_that_a_played_match_does_not_move(self):
+    def test_91h_each_fixture_has_a_key_of_its_own_that_a_played_match_does_not_move(self):
         self.assertEqual(forecast.fixture_keys([(1, 2), (3, 4), (1, 2)]), [(1, 2, 1), (3, 4, 0), (1, 2, 0)])
         self.assertEqual(forecast.fixture_keys([(3, 4), (1, 2)]), [(3, 4, 0), (1, 2, 0)])  # the earlier meeting played
 
@@ -554,20 +554,20 @@ class SeasonReplayTest(unittest.TestCase):
     def moved(self, before, after, teams):
         return max(abs(x - y) for t in teams for x, y in zip(self.shares(before, t), self.shares(after, t)))
 
-    def test_62j_the_fixtures_order_changes_nothing(self):
+    def test_91j_the_fixtures_order_changes_nothing(self):
         table, fixtures, strengths = self.league()
         first = forecast.simulate(table, fixtures, MODEL, strengths, simulations=200, seed=3)
-        self.assertEqual(first, forecast.simulate(table, fixtures, MODEL, strengths, simulations=200, seed=3))  # 62i
+        self.assertEqual(first, forecast.simulate(table, fixtures, MODEL, strengths, simulations=200, seed=3))  # 91i
         self.assertEqual(first, forecast.simulate(table, fixtures[::-1], MODEL, strengths, simulations=200, seed=3))
 
-    def test_62k_one_elo_point_for_the_last_club_moves_no_other_club(self):
+    def test_91k_one_elo_point_for_the_last_club_moves_no_other_club(self):
         table, fixtures, strengths = self.league()
         for seed in range(5):
             before = forecast.simulate(table, fixtures, MODEL, strengths, seed=seed)
             after = forecast.simulate(table, fixtures, MODEL, {**strengths, 20: strengths[20] + 1}, seed=seed)
             self.assertLessEqual(self.moved(before, after, range(1, 20)), 0.005, seed)
 
-    def test_62l_a_match_played_moves_the_other_clubs_little(self):
+    def test_91l_a_match_played_moves_the_other_clubs_little(self):
         table, fixtures, strengths = self.league()
         played = dict(table)
         for t in (10, 11):
@@ -581,7 +581,7 @@ class SeasonReplayTest(unittest.TestCase):
             after = forecast.simulate(played, left, MODEL, strengths, seed=seed)
             self.assertLessEqual(self.moved(before, after, others), 0.01, seed)
 
-    def test_62m_a_score_is_drawn_from_the_forecast_s_grid(self):
+    def test_91m_a_score_is_drawn_from_the_forecast_s_grid(self):
         import random
         from math import sqrt
 
@@ -611,7 +611,7 @@ class SeasonReplayTest(unittest.TestCase):
         model = {"home": (log(1.3), 0.0), "away": (log(1.3), 0.0), "rho": rho, "matches": 1000}
         return model, {1: (0, 0, 0, 0), 2: (0, 0, 0, 0)}, [(1, 2)], {1: 1500.0, 2: 1500.0}
 
-    def test_62n_a_replayed_match_gives_the_points_of_its_forecast(self):
+    def test_91n_a_replayed_match_gives_the_points_of_its_forecast(self):
         from math import sqrt
 
         n = 200000
@@ -624,7 +624,7 @@ class SeasonReplayTest(unittest.TestCase):
                 error = sqrt((9 * win + f["draw"] - mean ** 2) / n)
                 self.assertLessEqual(abs(projected[team]["points"] - mean), 4 * error, (rho, team, projected[team]["points"], mean))
 
-    def test_62o_the_replays_read_rho(self):
+    def test_91o_the_replays_read_rho(self):
         model, table, fixtures, strengths = self.level(-0.2)
         corrected = forecast.simulate(table, fixtures, model, strengths, simulations=20000, spread=0.0, seed=53)
         plain = forecast.simulate(table, fixtures, {**model, "rho": 0.0}, strengths, simulations=20000, spread=0.0, seed=53)
@@ -632,7 +632,7 @@ class SeasonReplayTest(unittest.TestCase):
         total = lambda projection: projection[1]["points"] + projection[2]["points"]
         self.assertLess(total(corrected), total(plain))  # more draws: fewer points in all
 
-    def test_62p_a_bracket_s_match_follows_the_forecast_and_extra_time_two_poisson_laws(self):
+    def test_91p_a_bracket_s_match_follows_the_forecast_and_extra_time_two_poisson_laws(self):
         import random
         from math import exp, sqrt
 
@@ -647,7 +647,7 @@ class SeasonReplayTest(unittest.TestCase):
         draw = sum(h * a for h, a in zip(*third))
         self.assertLessEqual(abs(level(share=forecast.EXTRA_TIME) - draw), 4 * sqrt(draw * (1 - draw) / n))
 
-    def test_62q_one_elo_point_for_the_last_club_moves_no_other_club_s_league_phase(self):
+    def test_91q_one_elo_point_for_the_last_club_moves_no_other_club_s_league_phase(self):
         table = {t: (3 * (36 - t), 40 - t, 10 + t, 6) for t in range(1, 37)}
         strengths = {t: 1900.0 - 10 * (t - 1) for t in range(1, 37)}
         fixtures = [(t, t + 18) for t in range(1, 19)] + [(t + 18, t % 18 + 1) for t in range(1, 19)]  # two matches left a club

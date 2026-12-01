@@ -5,6 +5,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { resolveI18nStub } from "./support/render-component.mjs";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const requireLocal = createRequire(path.join(root, "dashboard/package.json"));
 const React = requireLocal("react"),
@@ -78,8 +79,10 @@ test("club cards render coach, credited photo, stadium and four player lines", a
     filename,
   })(
     (n) => {
-      if (!(n in stubs)) throw Error(n);
-      return stubs[n];
+      if (n in stubs) return stubs[n];
+      const i18n = resolveI18nStub(n);
+      if (i18n) return i18n;
+      throw Error(n);
     },
     mod,
     mod.exports,

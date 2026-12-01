@@ -6,11 +6,12 @@ import {
   matchResourceKey,
   validateMatchPublication,
 } from "../services/match-resources.js";
-import { loadSeason } from "../season_data.js";
+import { seasonSnapshotFixtures } from "../services/season-snapshot-fixtures.js";
 import { seasonLabel } from "../services/format.js";
 import { competitionLabel } from "../services/competition-selector.js";
 import CompetitionStandings from "./CompetitionStandings.jsx";
 import { Card, Empty } from "./UI.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 async function matchFixtures(f, competition, season, { signal } = {}) {
   validateMatchPublication(f.manifest || f.client, {
@@ -31,34 +32,12 @@ async function matchFixtures(f, competition, season, { signal } = {}) {
     ],
   });
   await scoped.loadFixtures({ signal });
-  let value = scoped.fixtures.get(key);
-  if (value.source === "snapshot" && !value.matches.length) {
-    const bucket = seasonLabel(season);
-    const available = f.manifest.seasons
-      .find((s) => s.id === bucket)
-      ?.chunks.some((c) => c.leagueId === competition.id);
-    if (available) {
-      // A deep-linked match can belong to a season outside the global page
-      // filter. Fetch only its competition snapshot, using the shared cache.
-      scoped.data = await loadSeason(
-        f.manifest,
-        bucket,
-        fetch,
-        new Set([competition.id]),
-        { signal },
-      );
-      value = {
-        matches: scoped.localFixtures(competition.id, season),
-        source: "snapshot",
-      };
-      scoped.fixtures.set(key, value);
-    }
-  }
-  return value;
+  return seasonSnapshotFixtures(f, scoped, competition, season, { signal });
 }
 
 export default function MatchStandings({ match }) {
   const f = useFootball();
+  const { t, td } = useI18n();
   const competition = useMemo(() => {
     const catalog = f.catalog.find((c) => c.id === match.leagueId);
     const entries = f.manifest.seasons.flatMap((s) =>
@@ -73,7 +52,7 @@ export default function MatchStandings({ match }) {
     return {
       ...known,
       id: match.leagueId,
-      name: known?.name || match.league || "Compétition",
+      name: known?.name || match.league || t("ui.competition"),
       seasons: [
         ...new Set([
           ...(catalog?.seasons || []),
@@ -110,10 +89,8 @@ export default function MatchStandings({ match }) {
   );
   if (!competition.id || !season)
     return (
-      <Card title="Classement">
-        <Empty>
-          La compétition ou la saison de ce match n’est pas renseignée.
-        </Empty>
+      <Card title={t("competitions.standingsTab")}>
+        <Empty>{td("match.missingCompSeason")}</Empty>
       </Card>
     );
   return (

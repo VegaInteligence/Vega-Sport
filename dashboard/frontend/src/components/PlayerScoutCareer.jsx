@@ -1,4 +1,5 @@
 "use client";
+import { currentPlayerSeason } from "../services/actor-reads.js";
 import React, { useMemo } from "react";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { useResource } from "../services/resources.js";
@@ -8,13 +9,11 @@ import {
   playerHistoryKey,
 } from "../services/scouting-history.js";
 import { playerTeamSeasons } from "../services/player-team-seasons.js";
-import { playerContractFact, playerFacts } from "../services/player-bio.js";
+import { playerContractFact } from "../services/player-bio.js";
 import { nationalTeamName } from "../services/national-flags.js";
 import { seasonMetric } from "../services/season-player.js";
-import { number } from "../services/format.js";
 import {
   loadPlayerMarketValues,
-  latestMarketEstimate,
   MARKET_VALUES_UNSERVED,
   playerMarketValuesKey,
   servesMarketValues,
@@ -25,9 +24,15 @@ import {
 } from "../services/player-transfers.js";
 import { AsyncState, Media } from "./UI.jsx";
 import NationalFlag from "./NationalFlag.jsx";
-import { fmt } from "./PlayerScoutCharts.jsx";
 import PlayerMarketValueCard from "./PlayerMarketValueCard.jsx";
 import { PlayerInjuries, VegaIndexHistory } from "./PlayerCareerCards.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeCountry } from "../i18n/countries.js";
+import {
+  formatLocalizedNumber,
+  localizeContractSummary,
+  localizeMarketValuation,
+} from "../i18n/details-client.js";
 import s from "./PlayerScout.module.css";
 import { Term } from "./Hint.jsx";
 
@@ -51,9 +56,6 @@ function sumRows(rows) {
   };
 }
 
-const show = (value, decimals = 0) =>
-  value == null ? "—" : number(value, decimals);
-
 /** « Carrière et marché » of mock-up C: career figures from every collected
  *  season, market and injury blocks as labelled placeholders. */
 export default function PlayerScoutCareer({
@@ -64,6 +66,9 @@ export default function PlayerScoutCareer({
   children,
 }) {
   const f = useFootball();
+  const { t, td, lang, locale } = useI18n();
+  const show = (value, decimals = 0) =>
+    value == null ? "—" : formatLocalizedNumber(value, decimals, locale);
   const marketServed = servesMarketValues(f.manifest);
   const marketRead = useResource(
     playerMarketValuesKey(id),
@@ -78,9 +83,10 @@ export default function PlayerScoutCareer({
     ({ signal }) => loadPlayerTransfers(id, { signal }),
     Boolean(id) && marketServed,
   );
-  const valuation = latestMarketEstimate(values, playerFacts(record).value);
+  const valuation = localizeMarketValuation(values, record, locale, td);
+  // The same key as the rail's history: the same loader, the page's season taken as it is (GH129).
   const history = useResource(playerHistoryKey(f.manifest, id), ({ signal }) =>
-    loadPlayerHistory(f.manifest, id, { signal }),
+    loadPlayerHistory(f.manifest, id, { signal, cachedSeason: (value) => currentPlayerSeason(f, id, value) }),
   );
   const seasons = useMemo(
     () =>
@@ -96,20 +102,31 @@ export default function PlayerScoutCareer({
   const clubTotals = sumRows(clubs);
   const selectionTotals = sumRows(selections);
   const contract = playerContractFact(record);
+  const contractSummary = localizeContractSummary(contract, td, locale);
   const kpis = [
-    ["Club actuel", team?.name || "—"],
-    ["Fin de contrat", contract?.summary || "—"],
-    ["Valeur marchande", valuation?.amount || "—", true],
-    ["Matchs en club", show(clubTotals.matches)],
-    ["Minutes en club", show(clubTotals.minutes)],
+    ["club", "Club actuel", td("player.career.currentClub"), team?.name || "—"],
+    ["contract", "Fin de contrat", td("player.bio.contract"), contractSummary || "—"],
+    ["market", "Valeur marchande", td("player.tile.marketValue"), valuation?.amount || "—", true],
+    ["matches", "Matchs en club", td("player.career.clubMatches"), show(clubTotals.matches)],
+    ["minutes", "Minutes en club", td("player.career.clubMinutes"), show(clubTotals.minutes)],
     [
+      "ga",
       "Buts · PD",
-      `${show(clubTotals.goals)} B · ${show(clubTotals.assists)} PD`,
+      td("player.rail.goalsAssists"),
+      td("player.career.goalsAstSummary", {
+        goals: show(clubTotals.goals),
+        assists: show(clubTotals.assists),
+      }),
     ],
     [
+      "sel",
       "Sélection",
+      td("player.bio.selection"),
       selections.length
-        ? `${show(selectionTotals.matches)} sél. · ${show(selectionTotals.goals)} B`
+        ? td("player.career.selectionSummary", {
+            caps: show(selectionTotals.matches),
+            goals: show(selectionTotals.goals),
+          })
         : "—",
     ],
   ];
@@ -117,18 +134,16 @@ export default function PlayerScoutCareer({
     <div className={s.overview}>
       <div className={`${s.block} ${s.stack}`}>
         <div className={s.kpiStrip}>
-          {kpis.map(([label, value, accent]) => (
-            <div key={label}>
+          {kpis.map(([key, termLabel, label, value, accent]) => (
+            <div key={key}>
               <span>
-                <Term>{label}</Term>
+                <Term label={termLabel}>{label}</Term>
               </span>
               <strong className={accent ? s.kpiAccent : undefined}>
                 {(
-                  label === "Valeur marchande"
+                  key === "market"
                     ? market.loading && !valuation
-                    : history.loading &&
-                      label !== "Club actuel" &&
-                      label !== "Fin de contrat"
+                    : history.loading && key !== "club" && key !== "contract"
                 )
                   ? "…"
                   : value}
@@ -155,8 +170,8 @@ export default function PlayerScoutCareer({
       <section className={s.block}>
         <div className={s.sectionHead}>
           <div>
-            <h2>Saison par saison</h2>
-            <p>Toutes les saisons collectées · club et sélection</p>
+            <h2>{td("player.career.seasonBySeason")}</h2>
+            <p>{td("player.career.seasonBySeasonSub")}</p>
           </div>
         </div>
         <AsyncState resource={history}>
@@ -167,15 +182,15 @@ export default function PlayerScoutCareer({
                   <table className="data-table">
                     <thead>
                       <tr>
-                        <th><Term>Saison</Term></th>
-                        <th><Term>Équipe</Term></th>
-                        <th><Term>Compétitions</Term></th>
-                        <th className={s.num}><Term>MJ</Term></th>
-                        <th className={s.num}><Term>Tit.</Term></th>
-                        <th className={s.num}><Term>Min</Term></th>
-                        <th className={s.num}><Term>Buts</Term></th>
-                        <th className={s.num}><Term>PD</Term></th>
-                        <th className={s.num}><Term>Note Vega</Term></th>
+                        <th><Term label="Saison">{t("home.seasonLabel")}</Term></th>
+                        <th><Term label="Équipe">{t("report.teamCol")}</Term></th>
+                        <th><Term label="Compétitions">{t("nav.competitions")}</Term></th>
+                        <th className={s.num}><Term label="MJ">{td("player.games.colMp")}</Term></th>
+                        <th className={s.num}><Term label="Tit.">{td("player.career.colStartsShort")}</Term></th>
+                        <th className={s.num}><Term label="Min">{td("player.games.colMin")}</Term></th>
+                        <th className={s.num}><Term label="Buts">{t("home.goals")}</Term></th>
+                        <th className={s.num}><Term label="PD">{td("player.games.colAst")}</Term></th>
+                        <th className={s.num}><Term label="Note Vega">{t("common.vegaGrade")}</Term></th>
                       </tr>
                     </thead>
                     <tbody>
@@ -204,7 +219,7 @@ export default function PlayerScoutCareer({
                                   />
                                 )}
                                 {row.kind === "selection"
-                                  ? nationalTeamName(row.team, row.season)
+                                  ? localizeCountry(nationalTeamName(row.team, row.season), lang)
                                   : row.team}
                               </span>
                             </td>
@@ -216,15 +231,15 @@ export default function PlayerScoutCareer({
                               </div>
                             </td>
                             <td className={s.num}>
-                              {number(row.profile.matches)}
+                              {formatLocalizedNumber(row.profile.matches, 0, locale)}
                             </td>
                             <td className={s.num}>
                               {row.profile.knownStarts > 0
-                                ? number(row.profile.starts)
+                                ? formatLocalizedNumber(row.profile.starts, 0, locale)
                                 : "—"}
                             </td>
                             <td className={s.num}>
-                              {number(row.profile.minutes)}
+                              {formatLocalizedNumber(row.profile.minutes, 0, locale)}
                             </td>
                             <td className={s.num}>
                               {show(total(row.profile, "goals"))}
@@ -235,13 +250,13 @@ export default function PlayerScoutCareer({
                             <td className={s.num}>
                               {row.profile.grade == null
                                 ? "—"
-                                : fmt(row.profile.grade, 0)}
+                                : formatLocalizedNumber(row.profile.grade, 0, locale)}
                             </td>
                           </tr>
                         );
                       })}
                       <tr className={s.totalRow}>
-                        <th scope="row"><Term>Total club</Term></th>
+                        <th scope="row"><Term label="Total club">{td("player.career.totalClub")}</Term></th>
                         <td>{team?.name || ""}</td>
                         <td />
                         <td className={s.num}>{show(clubTotals.matches)}</td>
@@ -257,7 +272,7 @@ export default function PlayerScoutCareer({
               </div>
             ) : (
               <p className={s.note}>
-                Aucune apparition collectée par équipe pour ce joueur.
+                {td("player.career.noTeamApps")}
               </p>
             )
           }

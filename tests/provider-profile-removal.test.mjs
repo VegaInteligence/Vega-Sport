@@ -5,6 +5,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { resolveI18nStub } from "./support/render-component.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const requireLocal = createRequire(path.join(root, "dashboard/package.json"));
@@ -22,6 +23,8 @@ async function loadComponent(file, stubs) {
     "../services/match-resources.js": await import("../dashboard/frontend/src/services/match-resources.js"),
     "../services/momentum.js": await import("../dashboard/frontend/src/services/momentum.js"),
     "../services/head-to-head.js": await import("../dashboard/frontend/src/services/head-to-head.js"),
+    // teamStatsFlagged (FAILURE_MODES § 67): a pure module, read as it is.
+    "../services/match-tabs.js": await import("../dashboard/frontend/src/services/match-tabs.js"),
     ...stubs,
   };
   const filename = path.join(root, file),
@@ -38,8 +41,10 @@ async function loadComponent(file, stubs) {
     filename,
   })(
     (name) => {
-      if (!(name in stubs)) throw Error("Unexpected import: " + name);
-      return stubs[name];
+      if (name in stubs) return stubs[name];
+      const i18n = resolveI18nStub(name);
+      if (i18n) return i18n;
+      throw Error("Unexpected import: " + name);
     },
     mod,
     mod.exports,
@@ -90,6 +95,11 @@ test("lineups open the site's player profile and do not offer a provider profile
     },
     "./Charts.jsx": { ShotMap: () => null, XgTimeline: () => null },
     "./MatchLink.jsx": { MatchLink: () => null },
+    "./SelectPill.jsx": {
+      __esModule: true,
+      default: ({ options = [] }) =>
+        e("div", null, options.map((o) => e("span", { key: o.value }, o.label))),
+    },
   };
   const { Lineups } = await loadComponent(
     "dashboard/frontend/src/components/MatchSections.jsx",
@@ -209,6 +219,11 @@ test("match data keeps its analyses and omits the raw provider match profile", a
     },
     "./Charts.jsx": { ShotMap: () => null, XgTimeline: () => null },
     "./MatchLink.jsx": { MatchLink: () => null },
+    "./SelectPill.jsx": {
+      __esModule: true,
+      default: ({ options = [] }) =>
+        e("div", null, options.map((o) => e("span", { key: o.value }, o.label))),
+    },
   };
   const { MatchSections } = await loadComponent(
     "dashboard/frontend/src/components/MatchSections.jsx",

@@ -1,0 +1,53 @@
+/* The drawing: pitches at night from above. Night and ivory in both themes. */
+.account-art {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background: var(--vega-night);
+  pointer-events: none;
+}
+.account-art-plan {
+  position: absolute;
+  top: 44%;
+  left: 50%;
+  width: 215%;
+  min-width: 1100px;
+  height: auto;
+  translate: -50% -50%;
+  transform: perspective(1700px) rotateX(50deg) rotateZ(-19deg);
+  animation: account-art-drift 70s ease-in-out infinite alternate;
+}
+.account-art-lines {
+  fill: none;
+  stroke: var(--vega-ivory);
+  stroke-width: 0.48;
+  stroke-opacity: 0.8;
+}
+.account-art-lines-far {
+  stroke-opacity: 0.11;
+}
+.account-art-mast {
+  fill: #fff;
+  filter: drop-shadow(0 0 3px #fff);
+}
+.account-art::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(to top, var(--vega-night) 6%, rgb(7 8 11 / 0.72) 26%, rgb(7 8 11 / 0) 58%),
+    radial-gradient(110% 80% at 50% 38%, rgb(7 8 11 / 0) 42%, var(--vega-night) 100%);
+}
+@keyframes account-art-drift {
+  from {
+    translate: -51.5% -49%;
+  }
+  to {
+    translate: -48.5% -51%;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .account-art-plan {
+    animation: none;
+  }
+}

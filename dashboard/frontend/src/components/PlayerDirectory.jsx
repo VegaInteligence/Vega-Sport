@@ -7,6 +7,7 @@ import { playerSelection } from "../services/research-storage.js";
 import { SCOUT_METRICS } from "../services/scouting.js";
 import { number } from "../services/format.js";
 import { Card, Empty, Media, Pager, Grade, Segments, Skeleton } from "./UI.jsx";
+import SelectPill from "./SelectPill.jsx";
 import { FORM_FILTERS, formFilter } from "../services/player-form.js";
 const PlayerFormTrends = lazy(() => import("./PlayerFormTrends.jsx"));
 import PerformanceContext from "./PerformanceContext.jsx";
@@ -18,13 +19,20 @@ import {
   MetricPicker,
   SavedViews,
 } from "./ResearchUI.jsx";
-const labels = {
-  matches: "Matchs",
-  minutes: "Min. moy.",
-  score: "Score Vega",
-  grade: "Note Vega",
-  finishingDelta: "Écart buts − xG",
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeMetricLabel } from "../i18n/domain.js";
+const LABEL_KEYS = {
+  matches: "ranking.matches",
+  minutes: "players.colAvgMin",
+  score: "players.colVegaScore",
+  grade: "common.vegaGrade",
+  finishingDelta: "players.colFinishingDelta",
 };
+function translatedKey(t, prefix, key, fallback) {
+  const full = `${prefix}.${key}`;
+  const out = t(full);
+  return out === full ? fallback : out;
+}
 export default function PlayerDirectory({
   rows,
   sort,
@@ -38,6 +46,7 @@ export default function PlayerDirectory({
 }) {
   const f = useFootball(),
     r = useResearch(),
+    { t } = useI18n(),
     params = useSearchParams();
   const [page, setPage] = useState({ rows: null, value: 1 });
   // « Forme » (VI-40): the rises, falls or rising playing time replace the table.
@@ -58,7 +67,7 @@ export default function PlayerDirectory({
   ];
   const fields = columns.map((key) => [
     key,
-    labels[key] || SCOUT_METRICS[key]?.label || key,
+    LABEL_KEYS[key] ? t(LABEL_KEYS[key]) : localizeMetricLabel(key, t, SCOUT_METRICS[key]?.label),
   ]);
   const total = pagination?.total ?? rows.length,
     pages = pagination?.pages ?? Math.max(1, Math.ceil(rows.length / 20)),
@@ -66,6 +75,12 @@ export default function PlayerDirectory({
       pagination?.page ??
       (page.rows === rows ? Math.min(page.value, pages) : 1),
     visible = pagination ? rows : rows.slice((current - 1) * 20, current * 20);
+  const basisCaption =
+    mode === "total"
+      ? t("players.captionTotal")
+      : mode === "per90"
+        ? t("players.captionPer90")
+        : t("players.captionPerMatch");
   return (
     // The tab above names the view: no title; ranking, calculation and the table's actions
     // share one row (one scrolling row of pills on a phone).
@@ -73,35 +88,36 @@ export default function PlayerDirectory({
       <div className="player-directory-toolbar">
         <div className="filter-rail">
           {onRanking && (
-            <label className="player-ranking-field">
-              Classement
-              <select
-                id="player-ranking-filter"
+            <div className="player-ranking-field">
+              <span>{t("home.rankingLabel")}</span>
+              <SelectPill
+                controlId="player-ranking-filter"
+                label={t("home.rankingLabel")}
                 value={ranking}
-                onChange={(event) => onRanking(event.target.value)}
-              >
-                <option value="">Tous les joueurs</option>
-                {Object.entries(PLAYER_RANKINGS).map(([key, value]) => (
-                  <option key={key} value={key}>
-                    {value.label}
-                  </option>
-                ))}
-              </select>
-            </label>
+                options={[
+                  { value: "", label: t("nav.allPlayers") },
+                  ...Object.entries(PLAYER_RANKINGS).map(([key, value]) => ({
+                    value: key,
+                    label: translatedKey(t, "players.ranking", key, value.label),
+                  })),
+                ]}
+                onChange={onRanking}
+              />
+            </div>
           )}
           <Segments
-            label="Calcul des performances"
+            label={t("players.basisAria")}
             value={mode}
             onChange={onMode}
             items={[
-              ["total", "Total"],
-              ["perMatch", "Par match"],
-              ["per90", "Par 90 minutes"],
+              ["total", t("players.basisTotal")],
+              ["perMatch", t("players.basisPerMatch")],
+              ["per90", t("players.basisPer90")],
             ]}
           />
-          <div role="group" aria-label="Forme" className="player-form-filter">
+          <div role="group" aria-label={t("common.form")} className="player-form-filter">
             <span className="player-form-filter-label" aria-hidden="true">
-              Forme
+              {t("common.form")}
             </span>
             <div className="segmented-control">
               {FORM_FILTERS.map(([key, label]) => (
@@ -111,20 +127,20 @@ export default function PlayerDirectory({
                   aria-pressed={form === key}
                   onClick={() => setForm(key)}
                 >
-                  {label}
+                  {translatedKey(t, "players.form", key, label)}
                 </button>
               ))}
             </div>
           </div>
           {ranking === "grade" && (
             <span className="player-directory-note">
-              Au moins {MIN_GRADED_MATCHES} matchs notés
+              {t("players.minGradedNote", { count: MIN_GRADED_MATCHES })}
             </span>
           )}
           <div className="card-actions player-directory-actions">
             <SavedViews />
             <MetricPicker
-              label="Colonnes"
+              label={t("players.columns")}
               value={r.data.settings.columns}
               includeMeta
               onChange={(columns) => r.setSettings({ columns })}
@@ -140,19 +156,14 @@ export default function PlayerDirectory({
         <div className="table-scroll">
           <table className="data-table player-directory-table">
             <caption className="sr-only">
-              Un joueur par ligne, valeurs{" "}
-              {mode === "total"
-                ? "sur la saison"
-                : mode === "per90"
-                  ? "par 90 minutes"
-                  : "par match"}
+              {t("players.tableCaption", { basis: basisCaption })}
             </caption>
             <thead>
               <tr>
                 <th scope="col">
-                  <span className="sr-only">Comparer et enregistrer</span>
+                  <span className="sr-only">{t("players.compareAndSave")}</span>
                 </th>
-                {[["name", "Joueur"], ...fields].map(([key, label]) => (
+                {[["name", t("home.colPlayer")], ...fields].map(([key, label]) => (
                   <th
                     key={key}
                     scope="col"
@@ -203,7 +214,7 @@ export default function PlayerDirectory({
                         <label className="research-check">
                           <input
                             type="checkbox"
-                            aria-label={`Comparer ${row.name}`}
+                            aria-label={t("players.compareAria", { name: row.name })}
                             checked={r.isComparing(entry)}
                             onChange={() => r.toggleComparison(entry)}
                           />
@@ -219,7 +230,7 @@ export default function PlayerDirectory({
                       </span>
                     </td>
                     <td>
-                      <Link
+                      <Link prefetch={false}
                         className="table-player"
                         href={f.href("/joueurs/", { id: row.playerId, q: "" })}
                       >
@@ -255,7 +266,7 @@ export default function PlayerDirectory({
                           key={key}
                           title={
                             observed != null
-                              ? `${observed} / ${row.matches} matchs renseignés`
+                              ? t("players.matchesRecorded", { observed, total: row.matches })
                               : undefined
                           }
                         >
@@ -265,7 +276,7 @@ export default function PlayerDirectory({
                             ) : (
                               <Grade
                                 value={row.score}
-                                title="Score Vega de la saison sur 100 : toute sa saison, volume, qualité par match et niveau de son club"
+                                title={t("players.scoreTitle")}
                               />
                             )
                           ) : key === "grade" ? (
@@ -274,7 +285,7 @@ export default function PlayerDirectory({
                             ) : (
                               <Grade
                                 value={row.grade}
-                                title="Note Vega de la saison sur 100 : la note de son match moyen"
+                                title={t("players.gradeTitle")}
                               />
                             )
                           ) : (
@@ -302,13 +313,13 @@ export default function PlayerDirectory({
           </table>
         </div>
       ) : (
-        <Empty>Aucun joueur pour ces filtres.</Empty>
+        <Empty>{t("players.emptyFiltered")}</Empty>
       )}
       {form === "all" && (
         <Pager
           page={current}
           total={pages}
-          label="Pagination des joueurs"
+          label={t("players.paginationAria")}
           onChange={onPage || ((value) => setPage({ rows, value }))}
         />
       )}

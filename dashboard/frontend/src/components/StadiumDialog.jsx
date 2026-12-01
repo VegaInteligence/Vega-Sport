@@ -3,19 +3,23 @@ import React, { useState } from "react";
 import { stadiumPath } from "../services/api-routes.js";
 import { Modal, AsyncState } from "./UI.jsx";
 import { useResource, json } from "../services/resources.js";
-import { number } from "../services/format.js";
 import StadiumMap from "./StadiumMap.jsx";
 import ApiImage from "./ApiImage.jsx";
 import { apiUrl } from "../data-url.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import {
+  formatLocalizedDate,
+  localizeStadiumPlan,
+} from "../i18n/details-client.js";
 
-function stadiumDate(value) {
-  if (!value) return "Non renseignée";
+function stadiumDate(value, locale, td) {
+  if (!value) return td("club.facts.notSpecifiedFem");
   const match = /^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$/.exec(value);
-  if (!match) return "Non renseignée";
+  if (!match) return td("club.facts.notSpecifiedFem");
   const options = { year: "numeric", timeZone: "UTC" };
   if (match[2]) options.month = "long";
   if (match[3]) options.day = "numeric";
-  return new Intl.DateTimeFormat("fr-FR", options).format(
+  return formatLocalizedDate(
     new Date(
       Date.UTC(
         Number(match[1]),
@@ -23,17 +27,20 @@ function stadiumDate(value) {
         Number(match[3] || 1),
       ),
     ),
+    locale,
+    options,
   );
 }
 
 function PlanImage({ plan }) {
+  const { td } = useI18n();
   const [failed, setFailed] = useState(false);
   if (failed) {
     return (
       <p className="stadium-plan-unavailable" role="status">
-        L’aperçu est indisponible.{" "}
+        {td("stadium.previewUnavailable")}{" "}
         <a href={plan.url} target="_blank" rel="noopener noreferrer">
-          Consulter le site officiel ↗
+          {td("stadium.visitOfficial")}
         </a>
       </p>
     );
@@ -41,15 +48,15 @@ function PlanImage({ plan }) {
   return (
     <a
       className="stadium-plan-image-link"
-      href={`/api/assets?url=${encodeURIComponent(plan.imageUrl)}`}
+      href={apiUrl(`/api/assets?url=${encodeURIComponent(plan.imageUrl)}`)}
       target="_blank"
       rel="noopener noreferrer"
-      aria-label="Agrandir le plan des tribunes"
+      aria-label={td("stadium.enlargePlanAria")}
     >
       <ApiImage
         className="stadium-plan-image"
         src={apiUrl(`/api/assets?url=${encodeURIComponent(plan.imageUrl)}`)}
-        alt="Plan des tribunes"
+        alt={td("stadium.planAlt")}
         loading="lazy"
         onError={() => setFailed(true)}
       />
@@ -58,79 +65,84 @@ function PlanImage({ plan }) {
 }
 
 function StadiumPlans({ plans }) {
+  const { td } = useI18n();
   return (
     <section className="stadium-plans">
-      <h3>Plans officiels</h3>
+      <h3>{td("stadium.officialPlans")}</h3>
       {plans.length ? (
         <>
-          <p>Plans et vues des tribunes.</p>
+          <p>{td("stadium.plansSubtitle")}</p>
           <ul className="stadium-plan-list">
-            {plans.map((plan) => (
-              <li key={plan.url}>
-                {plan.embedded || plan.imageUrl ? (
-                  <div className="stadium-embedded-plan">
-                    <div className="stadium-embedded-heading">
-                      <div className="stadium-plan-copy">
+            {plans.map((rawPlan) => {
+              const plan = localizeStadiumPlan(rawPlan, td);
+              return (
+                <li key={plan.url}>
+                  {plan.embedded || plan.imageUrl ? (
+                    <div className="stadium-embedded-plan">
+                      <div className="stadium-embedded-heading">
+                        <div className="stadium-plan-copy">
+                          <strong>{plan.title}</strong>
+                          <small>{plan.detail}</small>
+                        </div>
+                        <div className="stadium-embedded-actions">
+                          <a
+                            href={plan.imageUrl || plan.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            {td("stadium.openLarge")} <span aria-hidden="true">↗</span>
+                          </a>
+                        </div>
+                      </div>
+                      {plan.imageUrl ? (
+                        <PlanImage plan={plan} />
+                      ) : (
+                        <iframe
+                          className="stadium-official-frame"
+                          src={plan.url}
+                          title={plan.title}
+                          loading="lazy"
+                          referrerPolicy="no-referrer"
+                          allow={
+                            plan.allowGeolocation ? "geolocation" : undefined
+                          }
+                          allowFullScreen
+                        />
+                      )}
+                    </div>
+                  ) : (
+                    <a
+                      className="stadium-plan-link"
+                      href={plan.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      aria-label={td("stadium.openNewTabAria", { title: plan.title })}
+                    >
+                      <span className="stadium-plan-format">{plan.format}</span>
+                      <span className="stadium-plan-copy">
                         <strong>{plan.title}</strong>
                         <small>{plan.detail}</small>
-                      </div>
-                      <div className="stadium-embedded-actions">
-                        <a
-                          href={plan.imageUrl || plan.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                        >
-                          Ouvrir en grand <span aria-hidden="true">↗</span>
-                        </a>
-                      </div>
-                    </div>
-                    {plan.imageUrl ? (
-                      <PlanImage plan={plan} />
-                    ) : (
-                      <iframe
-                        className="stadium-official-frame"
-                        src={plan.url}
-                        title={plan.title}
-                        loading="lazy"
-                        referrerPolicy="no-referrer"
-                        allow={
-                          plan.allowGeolocation ? "geolocation" : undefined
-                        }
-                        allowFullScreen
-                      />
-                    )}
-                  </div>
-                ) : (
-                  <a
-                    className="stadium-plan-link"
-                    href={plan.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    aria-label={`${plan.title}, ouvre un nouvel onglet`}
-                  >
-                    <span className="stadium-plan-format">{plan.format}</span>
-                    <span className="stadium-plan-copy">
-                      <strong>{plan.title}</strong>
-                      <small>{plan.detail}</small>
-                    </span>
-                    <span className="stadium-plan-open">
-                      Ouvrir <span aria-hidden="true">↗</span>
-                    </span>
-                  </a>
-                )}
-              </li>
-            ))}
+                      </span>
+                      <span className="stadium-plan-open">
+                        {td("stadium.open")} <span aria-hidden="true">↗</span>
+                      </span>
+                    </a>
+                  )}
+                </li>
+              );
+            })}
           </ul>
-          <p>Les secteurs peuvent varier selon le match ou les travaux.</p>
+          <p>{td("stadium.sectorsNote")}</p>
         </>
       ) : (
-        <p>Pas encore de plan officiel référencé pour ce stade.</p>
+        <p>{td("stadium.noPlan")}</p>
       )}
     </section>
   );
 }
 
 export default function StadiumDialog({ name, id, clubId, onClose }) {
+  const { td, locale, formatNumber } = useI18n();
   const resource = useResource(
     `stadium:${clubId || "unknown"}`,
     () => json(stadiumPath(clubId)),
@@ -139,10 +151,7 @@ export default function StadiumDialog({ name, id, clubId, onClose }) {
   return (
     <Modal title={name} onClose={onClose} className="stadium-dialog">
       {!id ? (
-        <p>
-          Les informations détaillées de ce stade ne sont pas encore
-          disponibles.
-        </p>
+        <p>{td("stadium.noDetails")}</p>
       ) : (
         <AsyncState resource={resource}>
           {(stadium) => (
@@ -150,56 +159,47 @@ export default function StadiumDialog({ name, id, clubId, onClose }) {
               <StadiumPlans plans={stadium.plans || []} />
               <div className="stadium-overview">
                 <div className="stadium-capacity">
-                  <span>Capacité maximale référencée</span>
+                  <span>{td("stadium.maxCapacity")}</span>
                   <strong>
                     {stadium.capacity == null
-                      ? "Non renseignée"
-                      : number(stadium.capacity)}
+                      ? td("club.facts.notSpecifiedFem")
+                      : formatNumber(stadium.capacity)}
                   </strong>
-                  {stadium.capacity != null && <span>places</span>}
+                  {stadium.capacity != null && <span>{td("stadium.seats")}</span>}
                   {stadium.capacityAsOf && (
                     <small>
-                      Valeur datée du {stadiumDate(stadium.capacityAsOf)}
+                      {td("stadium.asOfDate", {
+                        date: stadiumDate(stadium.capacityAsOf, locale, td),
+                      })}
                     </small>
                   )}
                 </div>
                 <dl className="stadium-dates">
                   <div>
-                    <dt>Création</dt>
-                    <dd>{stadiumDate(stadium.created)}</dd>
+                    <dt>{td("stadium.created")}</dt>
+                    <dd>{stadiumDate(stadium.created, locale, td)}</dd>
                   </div>
                   <div>
-                    <dt>Ouverture</dt>
-                    <dd>{stadiumDate(stadium.opened)}</dd>
+                    <dt>{td("stadium.opened")}</dt>
+                    <dd>{stadiumDate(stadium.opened, locale, td)}</dd>
                   </div>
                 </dl>
               </div>
-              <p className="stadium-capacity-note">
-                La capacité référencée peut différer des places disponibles
-                selon les travaux ou les événements.
-              </p>
+              <p className="stadium-capacity-note">{td("stadium.capacityNote")}</p>
               <section className="stadium-location">
                 <div className="stadium-location-heading">
                   <div>
-                    <h3>Autour du stade en 3D</h3>
-                    <p>
-                      Déplacez et inclinez la carte pour explorer les environs.
-                    </p>
+                    <h3>{td("stadium.around3d")}</h3>
+                    <p>{td("stadium.explore3d")}</p>
                   </div>
                 </div>
                 {stadium.coordinates ? (
                   <>
                     <StadiumMap name={name} coordinates={stadium.coordinates} />
-                    <p className="stadium-map-note">
-                      Les volumes sont simplifiés et dépendent des données
-                      disponibles ; le stade peut ne pas être modélisé en
-                      détail.
-                    </p>
+                    <p className="stadium-map-note">{td("stadium.volumesNote")}</p>
                   </>
                 ) : (
-                  <p className="stadium-map-empty">
-                    Les coordonnées ne sont pas disponibles pour ce stade.
-                  </p>
+                  <p className="stadium-map-empty">{td("stadium.noCoords")}</p>
                 )}
               </section>
             </>

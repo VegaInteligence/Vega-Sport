@@ -68,6 +68,7 @@ const render = (component, props) => renderToStaticMarkup(h(component, props));
 async function cupComponent(value = { matches: [] }) {
   const stubs = {
     react: React,
+    "./Icon.jsx": { __esModule: true, default: () => null },
     "./UI.jsx": { Card: ({ children }) => h("section", null, children), Media: () => null, Pager: () => null,
       Segments: ({ label, items }) => h("div", { "aria-label": label }, items.map(([id, text]) => h("button", { key: id, "data-view": id }, text))),
       AsyncState: ({ resource, children }) => children(resource.value), Empty: ({ children }) => h("p", null, children) },
@@ -90,7 +91,7 @@ async function cupComponent(value = { matches: [] }) {
     "../services/cup-worker-client.js": { cupWorkerSnapshot: async () => ({ matches: [] }) },
     "../services/cup-archives.js": { NATIONAL_CUP_ARCHIVES: {}, GERMAN_CUP_FOLDER: "GER_CUP_dfb-pokal", isGermanCupSeason: () => false },
     "./SeasonProjection.jsx": { __esModule: true, default: () => null },
-    "../services/cup-projection.js": { useCupProjection: () => null },
+    "../services/cup-projection.js": { useCupProjection: () => null, useCupProjectionState: () => ({ value: null, settled: true }) },
     "./Hint.jsx": { Term: ({ children }) => children },
     "../services/forecasts.js": { share: String },
     "./MatchForecastBar.jsx": { __esModule: true, default: () => null },
@@ -98,9 +99,12 @@ async function cupComponent(value = { matches: [] }) {
   const filename = path.join(root, "dashboard/frontend/src/components/CupCompetition.jsx");
   const compiled = babel.transformSync(fs.readFileSync(filename, "utf8"), { presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename }).code;
   const mod = { exports: {} };
+  const { resolveI18nStub } = await import("./support/render-component.mjs");
   vm.runInThisContext("(function(require,module,exports){" + compiled + "\n})", { filename })((name) => {
-    if (!(name in stubs)) throw Error("Unexpected import " + name);
-    return stubs[name];
+    if (name in stubs) return stubs[name];
+    const i18n = resolveI18nStub(name);
+    if (i18n) return i18n;
+    throw Error("Unexpected import " + name);
   }, mod, mod.exports);
   return mod.exports;
 }

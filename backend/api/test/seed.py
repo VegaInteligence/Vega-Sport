@@ -1,5 +1,7 @@
 """Seed a disposable database for the Node API contract tests (synthetic data only)."""
 
+import datetime
+import hashlib
 import sys
 from pathlib import Path
 
@@ -7,12 +9,51 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
 import tempfile
 
-from archive_fixtures import make_sources
-from cup_samples import SAMPLES
-from vega.sources import cups, curated
-from vega import archives, power
-from vega.worker import publish
-from vega.store import Store, connect_local, migrate
+from template_base import clone, fresh, migrations_key
+
+BACKEND = Path(__file__).resolve().parents[2]
+REPO_ROOT = BACKEND.parent
+SEED_INPUT_FILES = (
+    Path(__file__).resolve(),
+    BACKEND / "tests/archive_fixtures.py",
+    BACKEND / "tests/cup_samples.py",
+    BACKEND / "tests/template_base.py",
+    BACKEND / "tests/test_open_matchday.py",
+)
+SEED_INPUT_DIRS = (
+    (BACKEND / "vega", (".py", ".mjs", ".js", ".json")),
+    (BACKEND / "archives", (".py", ".mjs", ".js", ".json")),
+    (BACKEND / "sources", (".py", ".mjs", ".js", ".json")),
+    (REPO_ROOT / "dashboard/shared", (".js", ".mjs", ".json")),
+)
+
+
+def _seed_input_files():
+    """All direct and transitive files that shape build_seed(), sorted by repo-relative POSIX path."""
+    found = {p.resolve() for p in SEED_INPUT_FILES if p.is_file()}
+    for folder, exts in SEED_INPUT_DIRS:
+        if not folder.is_dir():
+            continue
+        for child in folder.rglob("*"):
+            if not child.is_file() or child.suffix not in exts:
+                continue
+            if any(part in ("__pycache__", "node_modules") for part in child.parts):
+                continue
+            found.add(child.resolve())
+    return sorted(found, key=lambda p: p.relative_to(REPO_ROOT.resolve()).as_posix())
+
+
+def seed_key():
+    """Cache key for the pre-seeded API template DB: migrations, all direct/transitive seed inputs, and date (seed uses current_date)."""
+    h = hashlib.sha256()
+    h.update(migrations_key().encode() + b"\0")
+    h.update(datetime.date.today().isoformat().encode() + b"\0")
+    h.update(datetime.datetime.now(datetime.timezone.utc).date().isoformat().encode() + b"\0")
+    root = REPO_ROOT.resolve()
+    for p in _seed_input_files():
+        rel = p.relative_to(root).as_posix()
+        h.update(rel.encode() + b"\0" + hashlib.sha256(p.read_bytes()).digest())
+    return h.hexdigest()[:16]
 
 TEAMS = {1: ("t_aaaaa1", "Olympique Été", "FRA"), 2: ("t_aaaaa2", "Racing Club", "FRA"), 3: ("t_aaaaa3", "Stade Nord", None), 4: ("t_aaaaa4", "Union Sud", "FRA")}
 # Players: (id, key, name, team); stats per match: (match, minutes, level, goals, xg, shots, passes ok/att, position, starter, saves, prevented),
@@ -38,10 +79,16 @@ MATCHES = [
 ]
 
 
-def main(dsn):
-    db = connect_local(dsn)
-    db.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
-    migrate(db)
+def build_seed(db):
+    from archive_fixtures import make_sources
+    from cup_samples import SAMPLES
+    from vega.sources import cups, curated
+    from vega import archives, power
+    from vega.worker import publish
+    from vega.store import Store, migrate
+
+    if not db.execute("SELECT to_regclass('ops.schema_migrations')").fetchone()[0]:
+        migrate(db)
     with db.transaction():
         Store(db).season("2025/2026")
     x = db.execute
@@ -291,9 +338,10 @@ def main(dsn):
     x("UPDATE agg.player_power SET finishing_total=3.1,creation_total=0.8,defence_total=0.3,finishing_percentile=95,creation_percentile=70.5,defence_percentile=40 WHERE player_id=101")
     x("""INSERT INTO agg.player_power_roles(season_id,player_id,role,matches,minutes,total,rate,run_id)
          VALUES (2025,101,'centre_forward',2,200,3.9,0.539,%(run)s),(2025,101,'winger',1,60,0.3,0.053,%(run)s)""", {"run": run})
-    # A match forecast and a league projection, as forecast.refresh writes them (076).
+    # A match forecast and a league projection, as forecast.refresh writes them (076). The fit's time has microseconds,
+    # as now() gives them: the grid's model is found in SQL, never by a JavaScript Date (FAILURE_MODES § 81.1, 81b).
     model = x("""INSERT INTO agg.forecast_models(version,fitted_at,matches,home_base,home_slope,away_base,away_slope,rho,strength_spread,simulations)
-                 VALUES ('forecast-v1','2025-09-06T03:10:00Z',60000,0.26,0.93,0.32,0.91,-0.03,90,1000) RETURNING id""").fetchone()[0]
+                 VALUES ('forecast-v1','2025-09-06T03:10:00.123456Z',60000,0.26,0.93,0.32,0.91,-0.03,90,1000) RETURNING id""").fetchone()[0]
     pending = x("SELECT id, home_team_id, away_team_id FROM core.matches WHERE status='not_started' ORDER BY id LIMIT 1").fetchone()
     if pending:
         x("""INSERT INTO agg.match_forecasts(match_id,season_id,home_win,draw,away_win,home_goals,away_goals,likely_home,likely_away,home_elo,away_elo,model_id)
@@ -365,8 +413,18 @@ def main(dsn):
     # The seeded data is one publication (the worker publishes on its rhythm).
     published = db.execute("SELECT max(coalesce(published_at, updated_at)) FROM ops.resource_versions").fetchone()[0]
     publish(db, published, force=True)
+
+
+def main(dsn, prepare=False):
+    key = seed_key()
+    db = clone(dsn, "apiseed", key, build_seed)
     db.close()
+    if prepare:
+        print(key)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    if len(sys.argv) == 3 and sys.argv[1] == "--prepare":
+        main(sys.argv[2], prepare=True)
+    else:
+        main(sys.argv[1])

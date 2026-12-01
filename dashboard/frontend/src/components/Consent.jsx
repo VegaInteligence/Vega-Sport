@@ -8,12 +8,17 @@ import { usePathname } from "next/navigation";
 import { Analytics } from "@vercel/analytics/next";
 import { SpeedInsights } from "@vercel/speed-insights/next";
 import BrandAsterisk from "./BrandAsterisk.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { publicPathname } from "../services/route-data.js";
 import {
   CONSENT_OPEN_EVENT,
   CONSENT_REGION_PATH,
   PRIVACY_HREF,
   readConsent,
+  readConsentRegion,
+  setMeasurementGranted,
   writeConsent,
+  writeConsentRegion,
 } from "../services/consent.js";
 
 export { default as ConsentSettingsLink } from "./ConsentSettingsLink.jsx";
@@ -23,26 +28,38 @@ let granted = false;
 const keepIfGranted = (event) => (granted ? event : null);
 
 export default function Consent() {
+  const { t } = useI18n();
   // pending: not known yet (nothing loads); ask: no valid choice where one is needed; settled: measurement on or off.
   const [state, setState] = useState({ phase: "pending", measurement: false, chosen: false });
   const [reopened, setReopened] = useState(false);
   const [dismissedOn, setDismissedOn] = useState(null);
-  const pathname = usePathname();
+  const pathname = publicPathname(usePathname());
   const card = useRef(null);
 
   const settle = (measurement, chosen) => {
     granted = measurement;
+    setMeasurementGranted(measurement);
     setState({ phase: "settled", measurement, chosen });
   };
 
   useEffect(() => {
     const saved = readConsent();
     if (saved) return settle(saved.measurement, true);
+    const cachedRegion = readConsentRegion();
+    if (cachedRegion === "none") return settle(true, false);
+    if (cachedRegion === "required") {
+      setState({ phase: "ask", measurement: false, chosen: false });
+      return undefined;
+    }
     const controller = new AbortController();
     fetch(CONSENT_REGION_PATH, { cache: "no-store", signal: controller.signal })
       .then((response) => (response.ok ? response.json() : null))
       .then((body) => {
-        if (body?.consent === "none") settle(true, false);
+        const decision = body?.consent === "none" ? "none" : "required";
+        if (body?.consent === "none" || body?.consent === "required") {
+          writeConsentRegion(decision);
+        }
+        if (decision === "none") settle(true, false);
         else setState({ phase: "ask", measurement: false, chosen: false });
       })
       .catch(() => {
@@ -103,21 +120,21 @@ export default function Consent() {
             }}
           >
             <h2 id="consent-title" className="consent-title">
-              Mesure d’audience
+              {t("consent.title")}
               <BrandAsterisk className="consent-asterisk" />
             </h2>
             <p className="consent-text">
-              Vega Sport mesure l’audience et la vitesse des pages avec Vercel.{" "}
+              {t("consent.body")}{" "}
               <Link href={PRIVACY_HREF} prefetch={false}>
-                Confidentialité
+                {t("consent.privacy")}
               </Link>
             </p>
             <div className="consent-actions">
               <button type="button" className="consent-button" aria-pressed={pressed(true)} onClick={() => choose(true)}>
-                Accepter
+                {t("consent.accept")}
               </button>
               <button type="button" className="consent-button" aria-pressed={pressed(false)} onClick={() => choose(false)}>
-                Refuser
+                {t("consent.refuse")}
               </button>
             </div>
           </section>

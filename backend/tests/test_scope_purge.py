@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from vega import scope  # noqa: E402
+from template_base import fresh  # noqa: E402
 
 try:
     import psycopg
@@ -34,14 +35,10 @@ KEPT, NAMED = "l_purgeA", "l_purgeB"  # two removed PitchAPI leagues (scope.REMO
 class PurgeUnderRolesTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from vega.store import connect_local, migrate
-
         target = urlparse(DSN)
         if target.hostname not in ("localhost", "127.0.0.1", "::1") or target.path != "/vega_v2_scope_purge_test":
             raise RuntimeError("dedicated local scope purge DB required")
-        cls.db = connect_local(DSN)
-        cls.db.execute("DROP SCHEMA IF EXISTS api,ops,agg,core CASCADE")
-        migrate(cls.db)
+        cls.db = fresh(DSN)
 
     @classmethod
     def tearDownClass(cls):
@@ -177,6 +174,47 @@ class PurgeUnderRolesTest(unittest.TestCase):
         self.assertEqual(self.x("SELECT match_id, correction FROM core.team_side_corrections").fetchall(), [(match, "test-side")])
         self.assertEqual(self.purge()[0], {"held": 1})
         self.assertEqual(self.privileges(), grants)
+
+    def test_GH173_b_scope_purge_prunes_player_partitions_by_season(self):
+        # Create partitions across two seasons, purge only 2025/2026, and verify the player_match_stats and
+        # lineup_players lookup filters by season_id so Postgres scans only the target season's partition.
+        from vega.store import Store
+
+        Store(self.db).season("2024/2025")
+        comp, edition, season_id = self.league(NAMED, "2025/2026")
+        match = self.x("SELECT id FROM core.matches WHERE competition_season_id = %s ORDER BY id LIMIT 1", (edition,)).fetchone()[0]
+        team = self.x("SELECT home_team_id FROM core.matches WHERE id = %s", (match,)).fetchone()[0]
+        player = self.x("INSERT INTO core.players(name) VALUES ('Prune Player') RETURNING id").fetchone()[0]
+        self.x("INSERT INTO core.player_match_stats(season_id, match_id, team_id, player_id, minutes_played) VALUES (%s, %s, %s, %s, 90)",
+               (season_id, match, team, player))
+        self.x("INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter) VALUES (%s, %s, %s, %s, true)",
+               (season_id, match, team, player))
+        captured = []
+        orig_execute = self.collect.execute
+
+        def spy(sql, params=None, *args, **kwargs):
+            text = str(sql)
+            if "core.player_match_stats" in text and "core.lineup_players" in text and "SELECT player_id" in text:
+                captured.append((text, params))
+            return orig_execute(sql, params, *args, **kwargs)
+
+        with patch.object(self.collect, "execute", side_effect=spy):
+            removed, _ = self.purge()
+        self.assertEqual(removed, {"competitions": 1, "editions": 1, "matches": 2})
+        self.assertEqual(len(captured), 1)
+        sql, params = captured[0]
+        self.assertIn("season_id = ANY(%s)", sql)
+        plan = self.db.execute("EXPLAIN (FORMAT JSON) " + sql, params).fetchone()[0][0]["Plan"]
+
+        def relations(node):
+            out = [node["Relation Name"]] if "Relation Name" in node else []
+            for child in node.get("Plans", []):
+                out.extend(relations(child))
+            return out
+
+        scanned = set(relations(plan))
+        self.assertTrue(any("s2025" in r for r in scanned), scanned)
+        self.assertFalse(any("s2024" in r for r in scanned), scanned)
 
 
 if __name__ == "__main__":

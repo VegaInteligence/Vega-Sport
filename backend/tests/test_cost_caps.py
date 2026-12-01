@@ -53,7 +53,7 @@ README = (AWS / "README.md").read_text()
 # ("You can reserve up to the Unreserved account concurrency value minus 100").
 ACCOUNT_CONCURRENCY = 1000
 UNRESERVED_MINIMUM = 100
-CURRENT_MONTHLY_CEILING = 81
+CURRENT_MONTHLY_CEILING = 105
 
 
 def one(pattern, text, what):
@@ -172,6 +172,7 @@ class ConcurrencyTest(unittest.TestCase):
         copies = int(one(r"ReservedConcurrentExecutions: (\d+)\n", read, "live reserved concurrency"))
         self.assertGreaterEqual(copies, 1)
         self.assertLessEqual(copies, 20)
+        self.assertEqual(int(one(r"MemorySize: (\d+)\n", read, "live Read MemorySize")), 1024)
 
     def test_the_reservations_leave_the_account_its_unreserved_minimum(self):
         api_max = int(one(r"\n  ReservedConcurrency:\n    Type: Number\n    Default: \d+\n    MinValue: \d+\n    MaxValue: (\d+)\n",

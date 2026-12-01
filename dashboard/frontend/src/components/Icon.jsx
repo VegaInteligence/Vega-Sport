@@ -11,6 +11,7 @@ import {
   X,
   ChevronDown,
   ChevronRight,
+  ChevronLeft,
   RotateCcw,
   CalendarDays,
   Timer,
@@ -29,6 +30,7 @@ import {
   Save,
   House,
   Crown,
+  Archive,
 } from "lucide-react";
 const icons = {
   search: Search,
@@ -43,6 +45,7 @@ const icons = {
   close: X,
   chevron: ChevronDown,
   right: ChevronRight,
+  left: ChevronLeft,
   reset: RotateCcw,
   calendar: CalendarDays,
   timer: Timer,
@@ -61,6 +64,7 @@ const icons = {
   save: Save,
   home: House,
   crown: Crown,
+  archive: Archive,
 };
 export default function Icon({ name, className = "" }) {
   const Component = icons[name] || CircleDot;

@@ -129,18 +129,39 @@ export function archiveSeason(season, defaultSeason, now) {
   );
 }
 
-const periodFormat = new Intl.DateTimeFormat("fr-FR", {
-  day: "numeric",
-  month: "short",
-  year: "numeric",
-  timeZone: "UTC",
-});
-export function weekPeriodLabel(period) {
+const periodFormatters = new Map();
+const PERIOD_LOCALES = {
+  fr: "fr-FR",
+  en: "en-GB",
+  es: "es-ES",
+  de: "de-DE",
+  it: "it-IT",
+  nl: "nl-NL",
+  pt: "pt-BR",
+  ru: "ru-RU",
+};
+function periodFormatFor(lang = "fr") {
+  const locale = PERIOD_LOCALES[lang] || "fr-FR";
+  let fmt = periodFormatters.get(locale);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(locale, {
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+      timeZone: "UTC",
+    });
+    periodFormatters.set(locale, fmt);
+  }
+  return fmt;
+}
+export function weekPeriodLabel(period, lang = "fr") {
   if (!period || !validDay(period.start) || !validDay(period.end)) return "";
-  return periodFormat.formatRange(
-    new Date(period.start + "T12:00:00Z"),
-    new Date(period.end + "T12:00:00Z"),
-  );
+  return periodFormatFor(lang)
+    .formatRange(
+      new Date(period.start + "T12:00:00Z"),
+      new Date(period.end + "T12:00:00Z"),
+    )
+    .replace(/[\u00a0\u2009\u202f]/g, " ");
 }
 
 export function inWindow(record, window) {
@@ -437,6 +458,12 @@ export function shotOutcome(shot) {
     return shot.isOnTarget === false ? "Contré" : "Arrêté";
   return "Non cadré";
 }
+/** Keep plotted shot coordinates within the 105 × 68 m pitch rectangle (FAILURE_MODES § 90). */
+export const onPitch = (x, y) => [
+  Math.min(105, Math.max(0, x)),
+  Math.min(68, Math.max(0, y)),
+];
+
 /** Shots placed on one pitch: the home team attacks left, the visitors right. */
 export function shotMapPoints(match) {
   return (match?.shots || [])
@@ -449,7 +476,8 @@ export function shotMapPoints(match) {
     )
     .map((s) => {
       const home = shotSide(s, match) === "home",
-        flip = (x, y) => (home ? [105 - x, 68 - y] : [x, y]);
+        flip = (x, y) => onPitch(...(home ? [105 - x, 68 - y] : [x, y])),
+        [x, y] = flip(s.x, s.y);
       // The real end of the shot: where it was blocked, else where it crossed the goal line.
       const end =
         s.isBlocked &&
@@ -461,8 +489,8 @@ export function shotMapPoints(match) {
             : null;
       return {
         side: home ? "home" : "away",
-        x: home ? 105 - s.x : s.x,
-        y: home ? 68 - s.y : s.y,
+        x,
+        y,
         end,
         measured: Boolean(end),
         height:

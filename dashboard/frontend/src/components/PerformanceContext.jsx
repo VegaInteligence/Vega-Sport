@@ -1,6 +1,9 @@
+import "../season-profile.css";
 import React from "react";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { Media } from "./UI.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizePositionBucket } from "../i18n/domain.js";
 
 function entries(ids, catalogue, fallback) {
   const uniqueIds = [...new Set((ids || []).filter(Boolean))];
@@ -32,11 +35,12 @@ export default function PerformanceContext({
   position,
 }) {
   const { data } = useFootball();
+  const { t } = useI18n();
   const teams = entries(teamIds, data?.teams || [], team);
   const leagues = entries(leagueIds, data?.competitions || [], league);
   return (
     <span className="performance-context">
-      {position && position !== "—" && <span>{position}</span>}
+      {position && position !== "—" && <span>{localizePositionBucket(position, t)}</span>}
       {[...teams, ...leagues].map((item, index) => (
         <span
           className="performance-context-item"

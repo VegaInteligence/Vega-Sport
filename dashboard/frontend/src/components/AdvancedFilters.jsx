@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useState } from "react";
 import Icon from "./Icon.jsx";
 import { Segments } from "./UI.jsx";
+import SelectPill from "./SelectPill.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import {
   CONDITION_METRICS,
@@ -11,6 +12,15 @@ import {
   VENUES,
   countAdvanced,
 } from "../services/advanced-filters.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeMetricLabel } from "../i18n/domain.js";
+
+const POS_KEYS = {
+  G: "metrics.position.goalkeeper",
+  D: "metrics.position.defender",
+  M: "metrics.position.midfielder",
+  A: "metrics.position.forward",
+};
 
 /** Number input that keeps what is being typed ("7," or "0.") and only
  *  publishes complete numbers. */
@@ -35,20 +45,21 @@ function NumberField({ value, onChange, ...props }) {
   );
 }
 
-export function AdvancedToggle({ open, onToggle, controls }) {
+export function AdvancedToggle({ open, onToggle, controls, className = "competition-scope-button advanced-toggle" }) {
   const f = useFootball(),
+    { t } = useI18n(),
     count = countAdvanced(f.filters.advanced);
   return (
     <button
       type="button"
-      className="competition-scope-button advanced-toggle"
+      className={className}
       aria-expanded={open}
       aria-controls={controls}
       aria-pressed={count > 0}
       onClick={onToggle}
     >
       <Icon name="filters" />
-      Filtres avancés
+      <span>{t("filters.advanced")}</span>
       {count > 0 && <span className="advanced-count">{count}</span>}
     </button>
   );
@@ -56,8 +67,12 @@ export function AdvancedToggle({ open, onToggle, controls }) {
 
 export function AdvancedPanel({ id }) {
   const f = useFootball(),
+    { t } = useI18n(),
     advanced = f.filters.advanced,
     base = useId();
+  const roleItems = ROLES.map(([key]) => [key, t(`filters.role.${key}`)]);
+  const venueItems = VENUES.map(([key]) => [key, key === "all" ? t("filters.role.all") : t(`filters.venue.${key}`)]);
+  const resultItems = RESULTS.map(([key]) => [key, key === "all" ? t("filters.role.all") : t(`filters.result.${key}`)]);
   const update = (change) =>
     f.setFilters((v) => ({
       ...v,
@@ -68,7 +83,7 @@ export function AdvancedPanel({ id }) {
     <div className="advanced-panel" id={id}>
       <div className="advanced-field advanced-position-field">
         <span className="advanced-label" id={`${base}-pos`}>
-          Position
+          {t("filters.position")}
         </span>
         <div
           className="segmented-control"
@@ -80,7 +95,7 @@ export function AdvancedPanel({ id }) {
             aria-pressed={advanced.positions.length === 0}
             onClick={() => update(() => ({ positions: [] }))}
           >
-            Tous les postes
+            {t("ranking.allPositions")}
           </button>
           {POSITIONS.map(([key, label]) => {
             const on = advanced.positions.includes(key);
@@ -97,42 +112,42 @@ export function AdvancedPanel({ id }) {
                   }))
                 }
               >
-                {label}
+                {POS_KEYS[key] ? t(POS_KEYS[key]) : label}
               </button>
             );
           })}
         </div>
       </div>
       <div className="advanced-field">
-        <span className="advanced-label">Statut</span>
+        <span className="advanced-label">{t("filters.status")}</span>
         <Segments
-          label="Statut dans le match"
+          label={t("filters.matchStatusAria")}
           value={advanced.role}
-          items={ROLES}
+          items={roleItems}
           onChange={(role) => update(() => ({ role }))}
         />
       </div>
       <div className="advanced-field">
-        <span className="advanced-label">Lieu</span>
+        <span className="advanced-label">{t("filters.venue")}</span>
         <Segments
-          label="Lieu du match"
+          label={t("filters.matchVenueAria")}
           value={advanced.venue}
-          items={VENUES}
+          items={venueItems}
           onChange={(venue) => update(() => ({ venue }))}
         />
       </div>
       <div className="advanced-field">
-        <span className="advanced-label">Résultat de l’équipe</span>
+        <span className="advanced-label">{t("filters.teamResult")}</span>
         <Segments
-          label="Résultat de l’équipe"
+          label={t("filters.teamResult")}
           value={advanced.result}
-          items={RESULTS}
+          items={resultItems}
           onChange={(result) => update(() => ({ result }))}
         />
       </div>
       <div className="advanced-field">
         <label className="advanced-label" htmlFor={`${base}-grade`}>
-          Note Vega minimale
+          {t("filters.minGrade")}
         </label>
         <NumberField
           id={`${base}-grade`}
@@ -140,18 +155,18 @@ export function AdvancedPanel({ id }) {
           min="0"
           max="100"
           step="1"
-          placeholder="Ex. 60"
+          placeholder={t("filters.minGradePlaceholder")}
           value={advanced.grade}
           onChange={(grade) => update(() => ({ grade }))}
         />
       </div>
       <div className="advanced-field">
-        <span className="advanced-label">Période</span>
+        <span className="advanced-label">{t("filters.period")}</span>
         <div className="advanced-dates">
           <input
             type="date"
             className="advanced-input"
-            aria-label="Depuis le"
+            aria-label={t("filters.fromDateAria")}
             value={advanced.from}
             max={advanced.to || undefined}
             onChange={(e) => update(() => ({ from: e.target.value }))}
@@ -160,7 +175,7 @@ export function AdvancedPanel({ id }) {
           <input
             type="date"
             className="advanced-input"
-            aria-label="Jusqu’au"
+            aria-label={t("filters.toDateAria")}
             value={advanced.to}
             min={advanced.from || undefined}
             onChange={(e) => update(() => ({ to: e.target.value }))}
@@ -170,37 +185,37 @@ export function AdvancedPanel({ id }) {
       <div className="advanced-field advanced-conditions">
         <span className="advanced-label">
           {f.filters.basis === "per90"
-            ? "Statistiques moyennes par 90 minutes"
-            : "Statistiques moyennes par match"}
+            ? t("filters.avgPer90")
+            : t("filters.avgPerMatch")}
         </span>
         {advanced.conditions.map((condition, index) => (
           <div className="advanced-condition" key={index}>
-            <select
-              className="advanced-input"
-              aria-label={`Statistique ${index + 1}`}
+            <SelectPill
+              className="advanced-select-pill"
+              label={t("filters.statIndexAria", { index: index + 1 })}
               value={condition.key}
-              onChange={(e) =>
+              options={CONDITION_METRICS.map(([key, label]) => ({
+                value: key,
+                disabled: key !== condition.key && used.has(key),
+                label:
+                  key === "passAccuracy"
+                    ? t("filters.passAccuracyPct")
+                    : key === "xg" || key === "xa"
+                      ? label
+                      : localizeMetricLabel(key, t, label),
+              }))}
+              onChange={(val) =>
                 update((a) => ({
                   conditions: a.conditions.map((c, i) =>
-                    i === index ? { ...c, key: e.target.value } : c,
+                    i === index ? { ...c, key: val } : c,
                   ),
                 }))
               }
-            >
-              {CONDITION_METRICS.map(([key, label]) => (
-                <option
-                  key={key}
-                  value={key}
-                  disabled={key !== condition.key && used.has(key)}
-                >
-                  {label}
-                </option>
-              ))}
-            </select>
+            />
             <span aria-hidden="true">≥</span>
             <NumberField
               className="advanced-input"
-              aria-label={`Valeur minimale de la statistique ${index + 1}`}
+              aria-label={t("filters.statMinAria", { index: index + 1 })}
               min="0"
               step="any"
               value={condition.min}
@@ -216,7 +231,7 @@ export function AdvancedPanel({ id }) {
             <button
               type="button"
               className="advanced-remove"
-              aria-label={`Retirer la condition ${index + 1}`}
+              aria-label={t("filters.removeConditionAria", { index: index + 1 })}
               onClick={() =>
                 update((a) => ({
                   conditions: a.conditions.filter((_, i) => i !== index),
@@ -245,7 +260,7 @@ export function AdvancedPanel({ id }) {
               }))
             }
           >
-            + Ajouter une condition
+            {t("filters.addCondition")}
           </button>
         )}
       </div>

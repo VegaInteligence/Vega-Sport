@@ -3,10 +3,9 @@ import React, { useEffect, useId, useRef, useState } from "react";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import SeasonSelect from "./SeasonSelect.jsx";
 import Icon from "./Icon.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { formatShortIsoDate } from "../i18n/details-client.js";
 import styles from "./PlayerProfileFilters.module.css";
-
-const dateFr = (value) =>
-  value ? value.split("-").reverse().join("/") : "…";
 
 /** The player's one bar of choices: season, period (a button that opens the two
  *  dates), then what the tab adds (`after`: competitions, comparison groups), with
@@ -19,6 +18,8 @@ export default function PlayerProfileFilters({
   status,
 }) {
   const f = useFootball();
+  const { td, locale } = useI18n();
+  const fmtDate = (value) => (value ? formatShortIsoDate(value, locale) : "…");
   const [open, setOpen] = useState(false);
   const [left, setLeft] = useState(0);
   const barRef = useRef(null),
@@ -65,31 +66,38 @@ export default function PlayerProfileFilters({
     setOpen((value) => !value);
   };
   if (!period && !after) return null;
+  // § 87: the bar on the title's line is one track of the home (Saison · Période · Compétitions · Comparer à). A
+  // caller that brings its own choices (`children`, the history's statistics) keeps them as they are.
+  const track = children === undefined;
   return (
-    <div className={styles.bar} ref={barRef}>
-      <div className={styles.filters} role="group" aria-label="Filtres du joueur">
+    <div className={`${styles.bar}${track ? ` ${styles.onTitle}` : ""}`} ref={barRef}>
+      <div
+        className={track ? `home-settings player-bar ${styles.track}` : styles.filters}
+        role="group"
+        aria-label={td("player.filter.aria")}
+      >
         {period &&
           (children ?? (
             <SeasonSelect
+              bare
               value={f.season}
               seasons={(f.manifest?.seasons || []).map((season) => season.id)}
               onChange={f.changeSeason}
-              className={styles.season}
             />
           ))}
         {period && (
           <button
             ref={buttonRef}
             type="button"
-            className={styles.pill}
+            className={track ? `home-settings-segment ${styles.period}` : styles.pill}
             aria-expanded={open}
             aria-controls={panelId}
             data-active={Boolean(from || to) || undefined}
             onClick={toggle}
           >
-            <span>Période</span>
-            <b>{from || to ? `${dateFr(from)} – ${dateFr(to)}` : "Toute la saison"}</b>
-            <Icon name="chevron" />
+            <span>{td("player.filter.period")}</span>
+            <b>{from || to ? `${fmtDate(from)} – ${fmtDate(to)}` : td("player.filter.fullSeason")}</b>
+            <Icon name="chevron" className="home-settings-chevron" />
           </button>
         )}
         {after}
@@ -100,11 +108,11 @@ export default function PlayerProfileFilters({
           ref={panelRef}
           className={styles.panel}
           role="dialog"
-          aria-label="Période"
+          aria-label={td("player.filter.period")}
           style={{ "--panel-left": `${left}px` }}
         >
           <div className={styles.field}>
-            <label htmlFor={fromId}>Du</label>
+            <label htmlFor={fromId}>{td("player.filter.from")}</label>
             <input
               id={fromId}
               type="date"
@@ -114,7 +122,7 @@ export default function PlayerProfileFilters({
             />
           </div>
           <div className={styles.field}>
-            <label htmlFor={toId}>Au</label>
+            <label htmlFor={toId}>{td("player.filter.to")}</label>
             <input
               id={toId}
               type="date"
@@ -129,7 +137,7 @@ export default function PlayerProfileFilters({
               type="button"
               onClick={() => update({ from: "", to: "" })}
             >
-              Toute la saison
+              {td("player.filter.fullSeason")}
             </button>
           )}
         </div>
@@ -142,6 +150,8 @@ export default function PlayerProfileFilters({
 /** One labelled group of the bar (« Comparer à » and its switch). `end`: pushed
  *  to the bar's right end. */
 export function FilterGroup({ label, end = false, children }) {
+  // In the track (§ 87) the group is its control alone: the label goes into the control's own words.
+  if (!label) return children;
   return (
     <div className={styles.group} data-end={end || undefined}>
       {label && <span className={styles.label}>{label}</span>}

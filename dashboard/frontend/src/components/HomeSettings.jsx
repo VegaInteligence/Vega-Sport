@@ -1,0 +1,159 @@
+"use client";
+
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import Icon from "./Icon.jsx";
+import {
+  applyCompetitionDraft,
+  useHomeCompetitions,
+} from "./HomePreferences.jsx";
+import { CompetitionsPane } from "./CompetitionPicker.jsx";
+import { SeasonChoices } from "./SeasonSelect.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+
+// The home page's settings bar (FAILURE_MODES § 77, piste B of https://claude.ai/artifact/DPfYC6jW2ooKwPGzmaGsdD):
+// the season and the competitions in one track, and one panel under it that slides from one to the other, as the
+// site's bar does (§ 76). No country: it is automatic, chosen in the account's settings (hugo, 26 Nov 2026).
+// On a phone the panel is a sheet from the bottom over a veil (home-pills.css).
+
+const KEYS = ["season", "competitions"];
+
+function SeasonPane({ f, close }) {
+  return (
+    <SeasonChoices
+      options={f.manifest.seasons.map(({ id }) => ({ value: id, label: id }))}
+      value={f.season}
+      onChange={(season) => {
+        if (season !== f.season) f.changeSeason(season);
+        close(true);
+      }}
+    />
+  );
+}
+
+export default function HomeSettings({ f }) {
+  const { t } = useI18n();
+  const { competitions, ids, label } = useHomeCompetitions(f);
+  const [open, setOpen] = useState(null);
+  const [from, setFrom] = useState(null);
+  const root = useRef(null),
+    panel = useRef(null),
+    pane = useRef(null),
+    segments = useRef({});
+
+  const close = (focus = false) => {
+    const key = open;
+    setOpen(null);
+    setFrom(null);
+    if (focus && key) segments.current[key]?.focus({ preventScroll: true });
+  };
+  const toggle = (key) => {
+    setFrom(open);
+    setOpen(open === key ? null : key);
+  };
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const onPointer = (event) => {
+      if (!root.current?.contains(event.target)) close();
+    };
+    const onKey = (event) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      close(true);
+    };
+    document.addEventListener("pointerdown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onPointer);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  // The panel takes its pane's height, so moving from one setting to the other glides (home-pills.css).
+  useLayoutEffect(() => {
+    const box = panel.current,
+      inner = pane.current;
+    if (!box || !inner) return undefined;
+    const fit = () => (box.style.height = `${inner.offsetHeight}px`);
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(inner);
+    return () => observer.disconnect();
+  }, [open]);
+
+  const slide =
+    from && open && from !== open
+      ? KEYS.indexOf(open) > KEYS.indexOf(from)
+        ? " is-from-right"
+        : " is-from-left"
+      : "";
+
+  return (
+    <div className="home-settings-root" ref={root}>
+      <div
+        className="home-settings"
+        role="group"
+        aria-label={t("home.settingsAria")}
+      >
+        <button
+          type="button"
+          ref={(node) => (segments.current.season = node)}
+          className="home-settings-segment"
+          data-key="season"
+          aria-haspopup="dialog"
+          aria-expanded={open === "season"}
+          aria-label={t("home.seasonAria", { season: f.season })}
+          onClick={() => toggle("season")}
+        >
+          <Icon name="calendar" />
+          <span>{f.season}</span>
+          <Icon name="chevron" className="home-settings-chevron" />
+        </button>
+        <button
+          type="button"
+          ref={(node) => (segments.current.competitions = node)}
+          className="home-settings-segment"
+          data-key="competitions"
+          aria-haspopup="dialog"
+          aria-expanded={open === "competitions"}
+          aria-label={t("home.competitionsAria", { label })}
+          title={label}
+          onClick={() => toggle("competitions")}
+        >
+          <Icon name="filters" />
+          <span>{label}</span>
+          <Icon name="chevron" className="home-settings-chevron" />
+        </button>
+      </div>
+      {open && (
+        <>
+          <div
+            className="home-settings-veil"
+            aria-hidden="true"
+            onClick={() => close()}
+          />
+          <div
+            ref={panel}
+            className="home-settings-panel"
+            data-pane={open}
+            role="dialog"
+            aria-label={open === "season" ? t("home.seasonLabel") : t("nav.competitions")}
+          >
+            <div ref={pane} key={open} className={`home-settings-pane${slide}`}>
+              {open === "season" ? (
+                <SeasonPane f={f} close={close} />
+              ) : (
+                <CompetitionsPane
+                  competitions={competitions}
+                  ids={ids}
+                  close={close}
+                  onApply={(draft) => applyCompetitionDraft(f, draft)}
+                />
+              )}
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

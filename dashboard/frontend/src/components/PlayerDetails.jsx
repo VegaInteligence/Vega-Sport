@@ -2,7 +2,7 @@ import Link from "next/link";
 import React, { Suspense, lazy, useMemo, useState } from "react";
 import Icon from "./Icon.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
-import { number, date, isNumber } from "../services/format.js";
+import { isNumber } from "../services/format.js";
 import { Modal, Media, Segments, Skeleton } from "./UI.jsx";
 import { GRADE_HIGH, GRADE_LOW } from "../services/grades.js";
 import PlayerData from "./PlayerData.jsx";
@@ -13,9 +13,19 @@ import {
   MIN_PEER_MINUTES,
   performanceProfile,
   positionOf,
+  PROFILE_METRICS,
 } from "../services/player-profile.js";
 import { finishedReadAppearances } from "../services/season-player.js";
 import { Term } from "./Hint.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { formatOrdinal } from "../i18n/engine.js";
+import { localizeMetricLabel, localizePositionBucket } from "../i18n/domain.js";
+import {
+  formatLocalizedNumber,
+  formatShortIsoDate,
+  localizePeerGroup,
+  localizePlayerFamily,
+} from "../i18n/details-client.js";
 // His match (moments, shots, activity zone) is read only once a dialog opens.
 const PlayerMatchSections = lazy(() => import("./PlayerMatchSections.jsx"));
 /** True on the page of that very match, where « Voir le match » would lead nowhere. */
@@ -41,28 +51,44 @@ export const metrics = [
   ["saves", "Arrêts"],
   ["goalsPrevented", "Buts évités"],
 ];
-const ordinal = (n) => (n === 1 ? "1re" : `${n}e`);
+const PROFILE_LABEL_TO_KEY = Object.fromEntries(
+  Object.entries(PROFILE_METRICS).map(([key, [, label]]) => [label, key]),
+);
+function localizeProfileMetric(key, fallback, t, td, short = false) {
+  if (key === "minutes") return t("report.minutes");
+  if (key === "grade") return t("common.vegaGrade");
+  if (key === "xg") return short ? td("player.metricShort.xg") : td("player.metricShort.xgFull");
+  if (key === "xa") return short ? td("player.metricShort.xa") : td("player.metricShort.xaFull");
+  if (key === "duelRate") return td("player.metricShort.duelRateFull");
+  if (key === "touchesBox") return td("player.metricShort.touchesBox");
+  return localizeMetricLabel(key, t, fallback);
+}
 const tier = (p) =>
   p >= 90 ? "is-elite" : p >= 70 ? "is-strong" : p >= 40 ? "is-mid" : "is-low";
-const figure = (value, decimals, unit = "") =>
-  isNumber(value) ? `${number(value, decimals)}${unit}` : "—";
+const figure = (value, decimals, unit = "", locale = "fr-FR") =>
+  isNumber(value)
+    ? formatLocalizedNumber(value, decimals, locale, { unit: unit.trim() })
+    : "—";
 function ProfileSection({ section, peers }) {
+  const { t, td, locale } = useI18n();
   return (
     <section className="pc-section">
-      <h4>{section.title}</h4>
+      <h4>{localizePlayerFamily(section.title, td, section.title)}</h4>
       <ul>
         {section.metrics.map((m) => (
           <li key={m.key}>
-            <span className="pc-metric-label">{m.label}</span>
+            <span className="pc-metric-label">
+              {localizeProfileMetric(m.key, m.label, t, td)}
+            </span>
             <strong className="pc-metric-value">
-              {figure(m.value, m.decimals, m.unit)}
+              {figure(m.value, m.decimals, m.unit, locale)}
             </strong>
             <span
               className={`pc-bar ${m.percentile == null ? "is-empty" : tier(m.percentile)}`}
               title={
                 m.percentile == null
-                  ? "Centile indisponible"
-                  : `Au-dessus de ${m.percentile} % des ${peers}`
+                  ? td("player.dialog.pctUnavailable")
+                  : td("player.dialog.abovePeers", { pct: m.percentile, peers })
               }
             >
               <i style={{ width: `${m.percentile ?? 0}%` }} />
@@ -80,6 +106,7 @@ function ProfileSection({ section, peers }) {
 }
 export function PlayerDialog() {
   const f = useFootball(),
+    { t, td, lang, locale } = useI18n(),
     [view, setView] = useState("overview"),
     remote = f.performanceSummary,
     row = remote ? remote.value?.data.row : f.byAppearance.get(f.player),
@@ -112,15 +139,15 @@ export function PlayerDialog() {
     const state = f.deferredPerformance;
     if (state.loading)
       return (
-        <Modal title="Performance du joueur" onClose={() => f.setPlayer(null)}>
-          <Skeleton label="Chargement de la performance…" lines={2} />
+        <Modal title={td("player.dialog.title")} onClose={() => f.setPlayer(null)}>
+          <Skeleton label={td("player.dialog.loading")} lines={2} />
         </Modal>
       );
     return (
-      <Modal title="Performance du joueur" onClose={() => f.setPlayer(null)}>
+      <Modal title={td("player.dialog.title")} onClose={() => f.setPlayer(null)}>
         <div role="alert">
-          {state.error || "Cette performance est indisponible."}
-          {state.error && <button onClick={state.retry}>Réessayer</button>}
+          {state.error || td("player.dialog.unavailable")}
+          {state.error && <button onClick={state.retry}>{t("errors.retry")}</button>}
         </div>
       </Modal>
     );
@@ -136,10 +163,11 @@ export function PlayerDialog() {
   const close = () => f.setPlayer(null);
   const role =
     row.starter === true
-      ? "Titulaire"
+      ? td("player.phys.starter")
       : row.starter === false
-        ? "Entré en jeu"
-        : "Participation";
+        ? td("player.dialog.subIn")
+        : td("player.dialog.appearance");
+  const peersLabel = localizePeerGroup(profile?.line, td);
   return (
     <Modal
       title={row.name}
@@ -157,7 +185,7 @@ export function PlayerDialog() {
               <h2>{row.name}</h2>
               <p className="pc-meta">
                 <span className="pc-club">
-                  <span>Club lors de ce match :</span>
+                  <span>{td("player.dialog.clubInMatch")}</span>
                   {match && (
                     <Media
                       name={row.team}
@@ -169,22 +197,27 @@ export function PlayerDialog() {
                   )}
                   {row.team}
                 </span>
-                {line && <span>{line.label}</span>}
-                {row.shirtNumber && <span>N° {row.shirtNumber}</span>}
+                {line && <span>{localizePositionBucket(line.label, t)}</span>}
+                {row.shirtNumber && (
+                  <span>{td("player.dialog.shirtNo", { num: row.shirtNumber })}</span>
+                )}
               </p>
             </div>
             {isNumber(row.grade) && (
               <div
                 className={`pc-rating${row.grade >= GRADE_HIGH ? " is-high" : row.grade < GRADE_LOW ? " is-low" : ""}`}
-                title="Note Vega du match sur 100 : 50 est un match ordinaire du poste"
+                title={td("player.dialog.gradeTitle")}
               >
-                <strong>{number(row.grade, 0)}</strong>
-                <span>Note Vega</span>
+                <strong>{formatLocalizedNumber(row.grade, 0, locale)}</strong>
+                <span>{t("common.vegaGrade")}</span>
                 {rank && rank.total > 1 && (
                   <small>
                     {rank.rank === 1
-                      ? "Meilleure note du match"
-                      : `${ordinal(rank.rank)} note sur ${rank.total}`}
+                      ? td("player.dialog.bestGrade")
+                      : td("player.dialog.nthGrade", {
+                          rank: formatOrdinal(rank.rank, lang),
+                          total: rank.total,
+                        })}
                   </small>
                 )}
               </div>
@@ -197,16 +230,16 @@ export function PlayerDialog() {
                   <Media name={competition.name} url={competition.imageUrl} />
                 )}
                 {row.league}
-                <span>{date(row.date)}</span>
+                <span>{formatShortIsoDate(row.date, locale)}</span>
               </span>
               <span className="pc-fixture-score">
                 {[match.home, match.away].map((team, i) => (
                   <React.Fragment key={team.id}>
                     {i === 1 && (
                       <b>
-                        {number(match.home.score)}
+                        {formatLocalizedNumber(match.home.score, 0, locale)}
                         <i>–</i>
-                        {number(match.away.score)}
+                        {formatLocalizedNumber(match.away.score, 0, locale)}
                       </b>
                     )}
                     <span
@@ -220,7 +253,9 @@ export function PlayerDialog() {
               </span>
               <span className="pc-fixture-role">
                 {role}
-                {isNumber(row.minutes) && <b>{number(row.minutes)} min</b>}
+                {isNumber(row.minutes) && (
+                  <b>{formatLocalizedNumber(row.minutes, 0, locale)} {lang === "ru" ? "мин" : "min"}</b>
+                )}
               </span>
             </div>
           )}
@@ -234,24 +269,24 @@ export function PlayerDialog() {
           >
             <Icon name={f.comparison.includes(row.id) ? "check" : "players"} />
             {f.comparison.includes(row.id)
-              ? "Retirer de la comparaison"
-              : "Comparer ce joueur"}
+              ? td("player.dialog.removeCompare")
+              : td("player.dialog.comparePlayer")}
           </button>
           <div className="performance-links">
-            <Link
+            <Link prefetch={false}
               className={`button ${onMatchPage(row.matchId) ? "button-primary" : "button-ghost"}`}
               href={f.href("/joueurs/", { id: row.playerId, q: "" })}
               onClick={close}
             >
-              Fiche joueur
+              {td("player.dialog.playerProfile")}
             </Link>
             {!onMatchPage(row.matchId) && (
-              <Link
+              <Link prefetch={false}
                 className="button button-primary"
                 href={f.href("/matchs/", { id: row.matchId })}
                 onClick={close}
               >
-                Voir le match
+                {td("player.shots.seeMatch")}
                 <Icon name="arrow" />
               </Link>
             )}
@@ -262,18 +297,18 @@ export function PlayerDialog() {
       <MessiGoats id={row.playerId} />
       <div className="pc-tabs">
         <Segments
-          label="Vue de la performance"
+          label={td("player.dialog.viewAria")}
           value={view}
           onChange={setView}
           items={[
-            ["overview", "Synthèse"],
-            ["stats", "Toutes les stats"],
+            ["overview", td("player.dialog.overview")],
+            ["stats", td("player.dialog.allStats")],
           ]}
         />
       </div>
       {!row.statsReliable && (
         <p role="status" className="notice notice-warning">
-          Certaines statistiques sont signalées comme incohérentes.
+          {td("player.dialog.inconsistent")}
         </p>
       )}
       {view !== "overview" ? (
@@ -283,9 +318,9 @@ export function PlayerDialog() {
           <dl className="pc-figures">
             {keyFigures(row).map((k) => (
               <div key={k.key}>
-                <dt>{k.label}</dt>
+                <dt>{localizeProfileMetric(k.key, k.label, t, td, true)}</dt>
                 <dd className={isNumber(k.value) ? "" : "is-missing"}>
-                  {figure(k.value, k.decimals, k.unit)}
+                  {figure(k.value, k.decimals, k.unit, locale)}
                 </dd>
               </div>
             ))}
@@ -298,18 +333,24 @@ export function PlayerDialog() {
           {profile.sections.length > 0 && (
             <section
               className="pc-profile"
-              aria-label="Profil de la performance"
+              aria-label={td("player.dialog.profileTitle")}
             >
               <header>
-                <h3>Profil de la performance</h3>
+                <h3>{td("player.dialog.profileTitle")}</h3>
                 <p>
                   {profile.peers >= 30
-                    ? `Centile parmi ${number(profile.peers)} performances de ${profile.line.peers} cette saison, ${MIN_PEER_MINUTES} min ou plus.`
-                    : "Échantillon trop réduit pour situer cette performance."}
+                    ? td("player.dialog.profilePeers", {
+                        peers: formatLocalizedNumber(profile.peers, 0, locale),
+                        line: peersLabel,
+                        min: MIN_PEER_MINUTES,
+                      })
+                    : td("player.dialog.smallSample")}
                   {profile.peers >= 30 &&
                     isNumber(row.minutes) &&
                     row.minutes < MIN_PEER_MINUTES &&
-                    ` Avec ${number(row.minutes)} min jouées, les volumes sont mécaniquement plus bas.`}
+                    td("player.dialog.lowMinutesNote", {
+                      minutes: formatLocalizedNumber(row.minutes, 0, locale),
+                    })}
                 </p>
               </header>
               <div className="pc-sections">
@@ -317,13 +358,20 @@ export function PlayerDialog() {
                   <ProfileSection
                     key={section.id}
                     section={section}
-                    peers={profile.line.peers}
+                    peers={peersLabel}
                   />
                 ))}
               </div>
               {profile.missing.length > 0 && (
                 <p className="pc-missing">
-                  Non renseignés : {profile.missing.join(", ")}.
+                  {td("player.dialog.missingList", {
+                    list: profile.missing
+                      .map((label) => {
+                        const k = PROFILE_LABEL_TO_KEY[label];
+                        return k ? localizeProfileMetric(k, label, t, td) : label;
+                      })
+                      .join(", "),
+                  })}
                 </p>
               )}
             </section>
@@ -335,22 +383,23 @@ export function PlayerDialog() {
 }
 export function Comparison() {
   const f = useFootball(),
+    { t, td, locale } = useI18n(),
     rows = f.comparisonRows;
   return (
     <>
       {rows.length > 0 && (
         <aside
           className="compare-tray"
-          aria-label="Joueurs sélectionnés pour comparaison"
+          aria-label={td("player.dialog.trayAria")}
         >
           <span>
-            Comparer <strong>{rows.length}/3</strong>
+            {t("research.compare")} <strong>{rows.length}/3</strong>
           </span>
           {rows.map((r) => (
             <span className="compare-pill" key={r.id}>
               {r.name}
               <button
-                aria-label={`Retirer ${r.name}`}
+                aria-label={td("player.scompare.removeAria", { name: r.name })}
                 onClick={() => f.toggle(r.id)}
               >
                 ×
@@ -362,34 +411,34 @@ export function Comparison() {
             disabled={rows.length < 2}
             onClick={() => f.setComparing(true)}
           >
-            Comparer
+            {t("research.compare")}
           </button>
           <button
             className="button button-ghost"
-            aria-label="Vider la comparaison"
+            aria-label={td("player.dialog.clearAria")}
             onClick={() => f.setComparison([])}
           >
-            Vider
+            {td("player.dialog.clear")}
           </button>
         </aside>
       )}
       {f.comparing && (
         <Modal
-          title="Comparaison de performances"
+          title={td("player.dialog.compareModalTitle")}
           onClose={() => f.setComparing(false)}
         >
           <div className="table-scroll">
             <table className="data-table">
               <thead>
                 <tr>
-                  <th><Term>Indicateur</Term></th>
+                  <th><Term label="Indicateur">{td("player.stats.colIndicator")}</Term></th>
                   {rows.map((r) => (
                     <th key={r.id}>
                       {r.name}
                       <br />
                       {r.team}
                       <br />
-                      {date(r.date)}
+                      {formatShortIsoDate(r.date, locale)}
                     </th>
                   ))}
                 </tr>
@@ -397,14 +446,15 @@ export function Comparison() {
               <tbody>
                 {metrics.map(([key, label]) => (
                   <tr key={key}>
-                    <th>{label}</th>
+                    <th>{localizeProfileMetric(key, label, t, td, true)}</th>
                     {rows.map((r) => (
                       <td key={r.id}>
-                        {number(
+                        {formatLocalizedNumber(
                           r[key],
                           ["xg", "xa", "goalsPrevented"].includes(key)
                             ? 2
                             : 0,
+                          locale,
                         )}
                       </td>
                     ))}
@@ -418,3 +468,5 @@ export function Comparison() {
     </>
   );
 }
+
+export default PlayerDialog;

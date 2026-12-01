@@ -2,6 +2,7 @@
  * Read API: Fetch-API handler (`handleRequest(Request) -> Response`). Routes are
  * tried in order; a path no route claims is a 404.
  */
+import { routeFamily } from "./route-family.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { errorResponse, reject } from "./http.mjs";
 import { withResolvedMedia } from "./media.mjs";
@@ -30,20 +31,10 @@ import { createNationRoute } from "./routes/nations.mjs";
 import { createLeagueHistoryRoute } from "./routes/league-history.mjs";
 import { createWorldCupRoute } from "./routes/worldcup.mjs";
 import { createArchiveDetailRoute } from "./routes/archive-details.mjs";
-import { compactHomePresentation } from "./home-presentation.mjs";
+import { compactHomePresentation, presentHome } from "./home-presentation.mjs";
+import { createDataVersions } from "./data-versions.mjs";
 
-/** The compact home cards (media=1), plus what the choice of « Prochains matchs »
- * reads (home-upcoming.js on the site): each offered match's editorial weight, its
- * importance v2 (weight2, VI-48) and cup flag, and every club's rank, a favourite's
- * match coming from the personal read. */
-export function presentHome(data) {
-  const out = compactHomePresentation(data);
-  if (!out || !data) return out;
-  if (Array.isArray(out.highlights))
-    out.highlights = out.highlights.map((h, i) => ({ ...h, weight: data.highlights[i]?.weight, weight2: data.highlights[i]?.weight2, europe: data.highlights[i]?.europe }));
-  if (Array.isArray(data.ranks)) out.ranks = data.ranks.map(([id, v]) => [id, { rank: v?.rank, form: v?.form }]);
-  return out;
-}
+export { presentHome };
 
 function pathOf(req) {
   try {
@@ -59,8 +50,9 @@ function pathOf(req) {
  * `log`: where the line of each request goes; none, no line. The function gives its log
  * (infra/aws/api-index.mjs); a script that reads the handler's answers on its standard
  * output gets nothing else there.
+ * `versions`: the data versions' options (data-versions.mjs: `strict`, `observe`, `warn`); the tests make them strict.
  */
-export function createHandler({ read: query, mediaBase = null, clock = Date.now, opsKey = null, log = null }) {
+export function createHandler({ read: query, mediaBase = null, clock = Date.now, opsKey = null, log = null, versions = {} }) {
   // What each request spent, in its answer (Server-Timing): the whole of it, and its
   // queries (their sum: queries run together count each for its own time). It tells a
   // slow read from a far one without the function's logs.
@@ -69,6 +61,9 @@ export function createHandler({ read: query, mediaBase = null, clock = Date.now,
     const request = spent.getStore(),
       started = performance.now();
     try {
+      // GH140: the statement carries its own request's count of the connections opened for it
+      // (the reader tells the request that asked, whichever request's callback opens it).
+      if (request?.opened) args = [args[0], args[1], { ...args[2], opened: request.opened }];
       return await query(...args);
     } finally {
       if (request) {
@@ -77,18 +72,27 @@ export function createHandler({ read: query, mediaBase = null, clock = Date.now,
       }
     }
   };
-  const routes = [createSystemRoute(read), createOpsRoute(read, { key: opsKey, clock }), createClubReadRoute(read), createPlayerReadRoute(read, { clock }), createMatchRoute(read), createMatchDetailRoute(read), createProfileRoute(read), createPlayerFormRoute(read), createPartitionRoute(read), createReferenceRoute(read), createDisciplineRoute(read), createPresenceRoute(read), createPerformanceRoute(read), createActorRoute(read, { clock }), createHomeReadRoute(read, clock), createHomeFavouritesRoute(read, clock), createHomeLocalRoute(read, clock), createSearchRoute(read), createArchiveRoute(read), createArchiveDetailRoute(read), createRankingRoute(read), createSupportRoute(read, { mediaBase }), createCupRoute(read), createEuropeRoute(read, { clock }), createNationRoute(read), createWorldCupRoute(read), createLeagueHistoryRoute(read)];
+  // The routes validated by data versions read before their answer (FAILURE_MODES_OPTIMISATIONS.md GH137A); league-history
+  // and matchdays keep their own one-statement validators (GH137, GH137M), the standings, the cup editions and the
+  // transfers their content tags (GH137A-o).
+  const versioned = createDataVersions(read, { ...versions, mediaBase });
+  const routes = [createSystemRoute(read), createOpsRoute(read, { key: opsKey, clock }), createClubReadRoute(read, clock), createPlayerReadRoute(read, { clock }), createMatchRoute(read, { clock }), createMatchDetailRoute(read, { versioned, clock }), createProfileRoute(read, { versioned }), createPlayerFormRoute(read, { versioned }), createPartitionRoute(read), createReferenceRoute(read), createDisciplineRoute(read), createPresenceRoute(read), createPerformanceRoute(read), createActorRoute(read, { clock }), createHomeReadRoute(read, clock), createHomeFavouritesRoute(read, clock), createHomeLocalRoute(read, clock), createSearchRoute(read), createArchiveRoute(read, { versioned }), createArchiveDetailRoute(read, { versioned }), createRankingRoute(read, { versioned }), createSupportRoute(read, { mediaBase, versioned }), createCupRoute(read, { versioned }), createEuropeRoute(read, { clock }), createNationRoute(read, { versioned }), createWorldCupRoute(read, { versioned }), createLeagueHistoryRoute(read)];
   async function route(req) {
     const url = new URL(req.url),
       path = url.pathname;
     if (!["GET", "HEAD"].includes(req.method)) reject(405, "Méthode non autorisée.");
     if (!path.startsWith("/") || /[\u0000-\u001f\u007f\\]/.test(path)) reject(400, "Chemin invalide.");
-    if (path.split("/").some((part) => part.startsWith("."))) reject(404, "Ressource introuvable.");
+    const unclaimed = () => {
+      const store = spent.getStore();
+      if (store) store.unclaimed = true;
+      reject(404, "Ressource introuvable.");
+    };
+    if (path.split("/").some((part) => part.startsWith("."))) unclaimed();
     for (const handle of routes) {
       const response = await handle(req, path, url.searchParams);
       if (response) return response;
     }
-    reject(404, "Ressource introuvable.");
+    unclaimed();
   }
   async function answer(req) {
     try {
@@ -100,8 +104,14 @@ export function createHandler({ read: query, mediaBase = null, clock = Date.now,
     }
   }
   return async function handleRequest(req) {
-    const request = { db: 0, queries: 0 },
+    const request = { db: 0, queries: 0, opens: 0, reopens: 0 },
       started = performance.now();
+    // GH140: the connections the request's statements opened, for its line only (no log, no count).
+    if (log)
+      request.opened = (first) => {
+        request.opens++;
+        if (!first) request.reopens++;
+      };
     const response = await spent.run(request, () => answer(req));
     const total = performance.now() - started;
     const ms = (value) => (Math.round(value * 10) / 10).toFixed(1);
@@ -112,9 +122,25 @@ export function createHandler({ read: query, mediaBase = null, clock = Date.now,
     }
     // One line per request that reached the function: which reads the distribution does
     // not answer by itself, what they cost, and how many only ask "unchanged?"
-    // (`conditional`). The path alone, never the query.
+    // (`conditional`). The path alone, never the query; its route (`other` for a path no
+    // route serves), which alerts.yaml's rule counts the 5xx answers by (GH204).
+    // GH140 records each connection opened for the request, including openings on retry.
     try {
-      log?.(JSON.stringify({ request: "read", path: pathOf(req), status: response.status, ms: Number(ms(total)), db: Number(ms(request.db)), queries: request.queries, conditional: req.headers.has("if-none-match") }));
+      const path = pathOf(req);
+      log?.(JSON.stringify({
+        request: "read",
+        path,
+        route: request.unclaimed ? "other" : routeFamily(path),
+        status: response.status,
+        ms: Number(ms(total)),
+        db: Number(ms(request.db)),
+        queries: request.queries,
+        conditional: req.headers.has("if-none-match"),
+        connect: request.opens > 0,
+        reconnect: request.reopens > 0,
+        dbOpens: request.opens,
+        dbReopens: request.reopens,
+      }));
     } catch {
       /* a log that fails takes no answer with it */
     }

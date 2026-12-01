@@ -104,7 +104,7 @@ test("match summary of a collected match", { skip }, async () => {
     id: "m_aaaaa1:p_aaaab1", playerId: "p_aaaab1", matchId: "m_aaaaa1", teamId: "t_aaaaa1", team: "Olympique Été",
     name: "Élie Durand", imageUrl: "https://img.example/p1.png", minutes: 90, gradeZ: 2.5, goals: 2, assists: null,
   });
-  assert.equal(response.headers.get("cache-control").includes("s-maxage=15"), true);
+  assert.equal(response.headers.get("cache-control").includes("s-maxage=3600"), true);
   const again = await get("/api/matches/m_aaaaa1/summary", { "if-none-match": response.headers.get("etag") });
   assert.equal(again.response.status, 304);
 });

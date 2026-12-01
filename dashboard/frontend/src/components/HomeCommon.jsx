@@ -1,43 +1,65 @@
 import React from "react";
 import { parisDay } from "../services/fixtures.js";
+import { formatOrdinal, languageMeta } from "../i18n/engine.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
-export const ordinal = (n) => (n === 1 ? "1er" : `${n}e`);
+export const ordinal = (n, lang = "fr") => formatOrdinal(n, lang);
 export const lastName = (name = "") =>
   String(name).trim().split(/\s+/).at(-1) || name;
-const dayFormat = new Intl.DateTimeFormat("fr-FR", {
-  weekday: "short",
-  day: "numeric",
-  month: "short",
-  timeZone: "UTC",
-});
-const weekdayFormat = new Intl.DateTimeFormat("fr-FR", {
-  weekday: "long",
-  timeZone: "UTC",
-});
-export const shortDay = (day) =>
-  day ? dayFormat.format(new Date(day.slice(0, 10) + "T12:00:00Z")) : "";
+const dayFormatters = new Map();
+const weekdayFormatters = new Map();
+function dayFormatFor(lang = "fr") {
+  const locale = languageMeta(lang).locale;
+  let fmt = dayFormatters.get(locale);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(locale, {
+      weekday: "short",
+      day: "numeric",
+      month: "short",
+      timeZone: "UTC",
+    });
+    dayFormatters.set(locale, fmt);
+  }
+  return fmt;
+}
+function weekdayFormatFor(lang = "fr") {
+  const locale = languageMeta(lang).locale;
+  let fmt = weekdayFormatters.get(locale);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(locale, {
+      weekday: "long",
+      timeZone: "UTC",
+    });
+    weekdayFormatters.set(locale, fmt);
+  }
+  return fmt;
+}
+export const shortDay = (day, lang = "fr") =>
+  day ? dayFormatFor(lang).format(new Date(day.slice(0, 10) + "T12:00:00Z")) : "";
 /** "Aujourd’hui", "Demain" or the weekday of a kickoff, in Paris time. */
-export function relativeDay(time, now) {
+export function relativeDay(time, now, lang = "fr", t) {
   const day = parisDay(time),
     today = parisDay(now),
     tomorrow = parisDay(now + 864e5);
-  if (day === today) return "Aujourd’hui";
-  if (day === tomorrow) return "Demain";
-  return weekdayFormat.format(new Date(day + "T12:00:00Z"));
+  if (day === today) return t ? t("common.today") : "Aujourd’hui";
+  if (day === tomorrow) return t ? t("common.tomorrow") : "Demain";
+  return weekdayFormatFor(lang).format(new Date(day + "T12:00:00Z"));
 }
-export function countdown(time, now) {
+export function countdown(time, now, t) {
   const hours = Math.round((time - now) / 36e5);
-  if (hours < 1) return "Bientôt";
-  if (hours < 36) return `Dans ${hours} h`;
-  return `Dans ${Math.round(hours / 24)} j`;
+  if (hours < 1) return t ? t("common.soon") : "Bientôt";
+  if (hours < 36) return t ? t("common.inHours", { hours }) : `Dans ${hours} h`;
+  const days = Math.round(hours / 24);
+  return t ? t("common.inDays", { days }) : `Dans ${days} j`;
 }
-export function FormDots({ form = [], label = "Forme" }) {
+export function FormDots({ form = [], label }) {
+  const { t } = useI18n();
   if (!form.length) return null;
-  const words = { W: "victoire", D: "nul", L: "défaite" };
+  const words = { W: t("common.win"), D: t("common.draw"), L: t("common.loss") };
   return (
     <span
       className="home-form"
-      aria-label={`${label} : ${form.map((r) => words[r]).join(", ")}`}
+      aria-label={`${label || t("common.form")} : ${form.map((r) => words[r]).join(", ")}`}
     >
       {form.map((r, i) => (
         <i key={i} className={`home-form-${r}`} />

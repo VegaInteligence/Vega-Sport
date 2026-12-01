@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   defaultMatchday,
   matchdayGroups,
+  matchdaySummary,
   nearestUntried,
   roundLabel,
 } from "../dashboard/frontend/src/services/competition-matchdays.js";
@@ -87,4 +88,39 @@ test("missing matchdays stay accessible and live lookup prioritizes nearby untri
     ),
     ["next"],
   );
+});
+
+test("R22 a league phase round named « 3 » and « League Stage - Round 3 » is one round (FAILURE_MODES § 64)", () => {
+  const groups = matchdayGroups(
+    [
+      { id: "a", date: "2026-10-21" },
+      { id: "b", date: "2026-10-22" },
+      { id: "c", date: "2026-11-04" },
+      { id: "d", date: "2026-09-30" },
+    ],
+    {
+      a: { name: "3" },
+      b: { name: "League Stage - Round 3" },
+      c: { name: "4" },
+      d: { name: "League Stage - Round 2" },
+    },
+  );
+  assert.deepEqual(
+    groups.map((g) => [g.key, g.name, g.label, g.matches.map((m) => m.id)]),
+    [
+      ["regular:2", "2", "Phase de ligue · 2ᵉ journée", ["d"]],
+      ["regular:3", "3", "Phase de ligue · 3ᵉ journée", ["a", "b"]],
+      ["regular:4", "4", "4ᵉ journée", ["c"]],
+    ],
+  );
+});
+
+test("a matchday's line gives its days in Paris and its state (§ 83)", () => {
+  const at = (date, status = "finished") => ({ date, status });
+  assert.equal(matchdaySummary({ matches: [at("2026-11-20T19:45:00Z"), at("2026-11-22T19:45:00Z")] }), "20 – 22 nov. · 2 matchs joués");
+  assert.equal(matchdaySummary({ matches: [at("2026-11-30T19:45:00Z"), at("2026-12-01T19:45:00Z", "not_started")] }), "30 nov. – 1 déc. · 1 joué sur 2");
+  assert.equal(matchdaySummary({ matches: [at("2026-11-28T19:45:00Z", "not_started")] }), "28 nov. · 1 match à venir");
+  // A kick-off at 23:30 UTC is the next day in Paris.
+  assert.equal(matchdaySummary({ matches: [at("2026-11-28T23:30:00Z", "not_started"), at("2026-11-29T15:00:00Z", "not_started")] }), "29 nov. · 2 matchs à venir");
+  assert.equal(matchdaySummary({ matches: [] }), "");
 });

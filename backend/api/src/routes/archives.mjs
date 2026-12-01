@@ -17,6 +17,7 @@
  */
 import { createHash } from "node:crypto";
 import { matchesEtag, reject, send, validateParams } from "../http.mjs";
+import { createDataVersions } from "../data-versions.mjs";
 import { readPageArgs } from "../publication.mjs";
 import { editionArtworkFields } from "../edition-artwork.mjs";
 
@@ -73,9 +74,7 @@ const metaSql = `SELECT
   (SELECT coalesce(json_agg(r ORDER BY r.source),'[]'::json) FROM api.source_revisions r WHERE r.source IN ('results','goals')) AS sources,
   EXISTS(SELECT 1 FROM api.archive_matches WHERE season=$2) AS present`;
 
-async function archiveMeta(read, season) {
-  const [row] = await read(metaSql, [Number(season.slice(0, 4)), season]);
-  if (!row?.present) reject(404, "Archive introuvable.");
+function buildArchiveMeta(season, row) {
   const sources = Object.fromEntries((row.sources || []).map((s) => [s.source, { digest: s.revision, publishedAt: s.retrieved_at }]));
   return {
     version: hash(["edition-artwork", season, String(row.version ?? 0), sources]),
@@ -83,6 +82,22 @@ async function archiveMeta(read, season) {
     sources,
   };
 }
+
+async function archiveMeta(read, season) {
+  const [row] = await read(metaSql, [Number(season.slice(0, 4)), season]);
+  if (!row?.present) reject(404, "Archive introuvable.");
+  return buildArchiveMeta(season, row);
+}
+
+const OVERVIEW_SELECT = `(SELECT coalesce(json_agg(json_build_object('id',e.id,'name',e.name,'country',e.country,'emblem',e.edition_emblem_url,
+    'matches',(SELECT count(*) FROM m WHERE m.competition_id=e.id),
+    'withGoals',(SELECT count(*) FROM m WHERE m.competition_id=e.id AND m.goal_count>0),
+    'goals',(SELECT coalesce(sum(goal_count),0) FROM m WHERE m.competition_id=e.id)) ORDER BY e.position),'[]'::json)
+  FROM ed e) AS competitions,
+  json_build_object('matches',(SELECT count(*) FROM m),
+    'results',(SELECT count(*) FROM m WHERE home_score IS NOT NULL AND away_score IS NOT NULL),
+    'withGoals',(SELECT count(*) FROM m WHERE goal_count>0),'goals',(SELECT coalesce(sum(goal_count),0) FROM m),
+    'competitions',(SELECT count(*) FROM ed)) AS summary`;
 
 export async function archiveRead(req, params, read) {
   validateParams(params, ["season", "competition", "q", "page", "limit", "match", "version"]);
@@ -96,69 +111,92 @@ export async function archiveRead(req, params, read) {
   if (matchKey !== null && (!matchKey || matchKey.length > 256 || /[\u0000-\u001f]/.test(matchKey))) reject(400, "Match invalide.");
   if (params.has("version") && !/^[a-f0-9]{64}$/.test(params.get("version"))) reject(400, "Publication invalide.");
   const paging = readPageArgs(params, 50);
+  const seasonYear = Number(season.slice(0, 4));
   const meta = await archiveMeta(read, season);
   if (params.has("version") && params.get("version") !== meta.version) reject(409, "Les archives ont été actualisées. Rechargez la première page.");
-  const requireSameVersion = async () => {
-    if ((await archiveMeta(read, season)).version !== meta.version)
+  const etag = `W/"archive-v2-${hash([meta.version, [...params].sort(([a], [b]) => a.localeCompare(b))])}"`;
+  if (!matchKey && (req.method === "HEAD" || matchesEtag(req.headers.get("if-none-match"), etag))) return send(req, null, 200, { etag, ttl: 3600 });
+  const verifySameVersion = (snap) => {
+    if (buildArchiveMeta(season, snap).version !== meta.version)
       reject(409, "Les archives ont été actualisées. Rechargez la première page.");
   };
-  const etag = `W/"archive-v2-${hash([meta.version, [...params].sort(([a], [b]) => a.localeCompare(b))])}"`;
-  if (!matchKey && (req.method === "HEAD" || matchesEtag(req.headers.get("if-none-match"), etag))) return send(req, null, 200, { etag, ttl: 30 });
-  const [overview] = await read(
-    `WITH m AS (SELECT * FROM api.archive_matches WHERE season=$1)
-     SELECT (SELECT coalesce(json_agg(json_build_object('id',e.id,'name',e.name,'country',e.country,'emblem',e.edition_emblem_url,
-         'matches',(SELECT count(*) FROM m WHERE m.competition_id=e.id),
-         'withGoals',(SELECT count(*) FROM m WHERE m.competition_id=e.id AND m.goal_count>0),
-         'goals',(SELECT coalesce(sum(goal_count),0) FROM m WHERE m.competition_id=e.id)) ORDER BY e.position),'[]'::json)
-       FROM api.archive_editions e WHERE e.season=$1) AS competitions,
-       json_build_object('matches',(SELECT count(*) FROM m),
-         'results',(SELECT count(*) FROM m WHERE home_score IS NOT NULL AND away_score IS NOT NULL),
-         'withGoals',(SELECT count(*) FROM m WHERE goal_count>0),'goals',(SELECT coalesce(sum(goal_count),0) FROM m),
-         'competitions',(SELECT count(*) FROM api.archive_editions WHERE season=$1)) AS summary`,
-    [season],
-  );
-  const competitions = overview.competitions.map(({ emblem, ...edition }) => ({
-    ...edition, ...editionArtworkFields(emblem),
-  }));
-  const data = { season, competitions, summary: overview.summary };
   if (matchKey) {
-    const [row] = await read(
-      `SELECT to_json(m) AS match,(SELECT coalesce(json_agg(g ORDER BY g.seq),'[]'::json) FROM api.archive_goals g
-         WHERE g.season_id=m.season_id AND g.match_id=m.match_id) AS goals
-       FROM api.archive_matches m WHERE m.season=$1 AND
-         (m.key=$2 OR EXISTS(SELECT 1 FROM api.archive_match_aliases a WHERE a.season_id=m.season_id
-           AND a.match_id=m.match_id AND ($2=a.former_key OR $2=a.former_public_id)))`,
-      [season, matchKey],
+    // Single atomic CTE snapshot: overview + match + goals + version check (PERF-API-3: 4 -> 2 queries).
+    const [snap] = await read(
+      `WITH snap AS (
+         SELECT (SELECT version FROM api.versions WHERE resource_kind='archive_season' AND resource_id=$2::int) AS version,
+                (SELECT coalesce(json_agg(r ORDER BY r.source),'[]'::json) FROM api.source_revisions r WHERE r.source IN ('results','goals')) AS sources
+       ),
+       m AS MATERIALIZED (SELECT * FROM api.archive_matches WHERE season=$1),
+       ed AS MATERIALIZED (SELECT * FROM api.archive_editions WHERE season=$1),
+       picked AS (
+         SELECT to_json(x) AS match,
+                (SELECT coalesce(json_agg(g ORDER BY g.seq),'[]'::json) FROM api.archive_goals g
+                 WHERE g.season_id=x.season_id AND g.match_id=x.match_id) AS goals
+         FROM m x WHERE x.key=$3 OR EXISTS(SELECT 1 FROM api.archive_match_aliases a
+           WHERE a.season_id=x.season_id AND a.match_id=x.match_id AND ($3=a.former_key OR $3=a.former_public_id))
+         LIMIT 1
+       )
+       SELECT snap.version, snap.sources, ${OVERVIEW_SELECT},
+              (SELECT match FROM picked) AS match,
+              (SELECT goals FROM picked) AS goals
+       FROM snap`,
+      [season, seasonYear, matchKey],
     );
-    await requireSameVersion();
-    if (!row?.goals?.length) reject(404, "Aucun but archivé pour ce match.");
-    const { hasGoals, goalCount, ...listing } = archiveListing(row.match);
-    data.match = { ...listing, goals: row.goals.map((g) => goal(g, row.match)) };
-    data.matches = [];
-    return send(req, { data, meta }, 200, { etag, ttl: 30, maxBytes: 512 * 1024 });
+    verifySameVersion(snap);
+    if (!snap?.goals?.length) reject(404, "Aucun but archivé pour ce match.");
+    const competitions = snap.competitions.map(({ emblem, ...edition }) => ({ ...edition, ...editionArtworkFields(emblem) }));
+    const { hasGoals, goalCount, ...listing } = archiveListing(snap.match);
+    const data = {
+      season,
+      competitions,
+      summary: snap.summary,
+      match: { ...listing, goals: snap.goals.map((g) => goal(g, snap.match)) },
+      matches: [],
+    };
+    return send(req, { data, meta }, 200, { etag, ttl: 3600, maxBytes: 512 * 1024 });
   }
   const needle = normalizeText(q).trim();
-  const filter = `m.season=$1 AND ($2='all' OR m.competition_id=$2) AND ($3='' OR position($3 IN ${norm("m.team1||' '||m.team2")})>0
+  const filter = `($2='all' OR m.competition_id=$2) AND ($3='' OR position($3 IN ${norm("m.team1||' '||m.team2")})>0
      OR EXISTS(SELECT 1 FROM api.archive_goals g WHERE g.season_id=m.season_id AND g.match_id=m.match_id AND position($3 IN ${norm("g.player")})>0)
      OR EXISTS(SELECT 1 FROM api.archive_match_aliases a WHERE a.season_id=m.season_id AND a.match_id=m.match_id
           AND position($3 IN ${norm("a.former_home||' '||a.former_away")})>0))`;
-  const [counted] = await read(`SELECT count(*)::int AS total FROM api.archive_matches m WHERE ${filter}`, [season, competition, needle]);
-  const total = counted.total,
-    pages = Math.max(1, Math.ceil(total / paging.limit)),
-    page = Math.min(paging.page, pages);
-  const rows = await read(`SELECT m.* FROM api.archive_matches m WHERE ${filter} ORDER BY m.position LIMIT $4 OFFSET $5`, [
-    season, competition, needle, paging.limit, (page - 1) * paging.limit,
-  ]);
-  await requireSameVersion();
-  data.matches = rows.map(archiveListing);
+  // Single atomic CTE snapshot: overview + total + clamped page + version check (PERF-API-3: 5 -> 2 queries).
+  const [snap] = await read(
+    `WITH snap AS (
+       SELECT (SELECT version FROM api.versions WHERE resource_kind='archive_season' AND resource_id=$4::int) AS version,
+              (SELECT coalesce(json_agg(r ORDER BY r.source),'[]'::json) FROM api.source_revisions r WHERE r.source IN ('results','goals')) AS sources
+     ),
+     m AS MATERIALIZED (SELECT * FROM api.archive_matches WHERE season=$1),
+     ed AS MATERIALIZED (SELECT * FROM api.archive_editions WHERE season=$1),
+     filtered AS MATERIALIZED (SELECT m.* FROM m WHERE ${filter}),
+     stats AS (SELECT count(*)::int AS total, greatest(1, ceil(count(*)::numeric / $5::int)::int) AS pages FROM filtered),
+     paged AS (
+       SELECT f.* FROM filtered f
+       ORDER BY f.position
+       LIMIT $5::int OFFSET (SELECT (least($6::int, pages) - 1) * $5::int FROM stats)
+     )
+     SELECT snap.version, snap.sources, stats.total, stats.pages, least($6::int, stats.pages)::int AS page,
+            ${OVERVIEW_SELECT},
+            coalesce((SELECT json_agg(p ORDER BY p.position) FROM paged p), '[]'::json) AS rows
+     FROM snap, stats`,
+    [season, competition, needle, seasonYear, paging.limit, paging.page],
+  );
+  verifySameVersion(snap);
+  const competitions = snap.competitions.map(({ emblem, ...edition }) => ({ ...edition, ...editionArtworkFields(emblem) }));
+  const total = snap.total, pages = snap.pages, page = snap.page;
+  const data = { season, competitions, summary: snap.summary, matches: (snap.rows || []).map(archiveListing) };
   const pagination = { total, pages, page, limit: paging.limit, hasMore: page < pages, version: meta.version };
-  return send(req, { data, meta, pagination }, 200, { etag, ttl: 30, maxBytes: 512 * 1024 });
+  return send(req, { data, meta, pagination }, 200, { etag, ttl: 3600, maxBytes: 512 * 1024 });
 }
 
 const SOURCE_FIELDS = ["name", "url", "license", "revision"];
 const source = (s) => Object.fromEntries(SOURCE_FIELDS.filter((k) => s[k] != null).map((k) => [k, s[k]]));
 
-export async function archiveIndex(req, params, read) {
+// GET /api/archives/index's statements' relations (FAILURE_MODES_OPTIMISATIONS.md GH137A); its body and former tag unchanged.
+export const INDEX_SPEC = { family: "catalog", ttl: 60, reads: ["api.source_revisions", "api.archive_result_seasons", "api.archive_goal_seasons"] };
+
+export async function archiveIndex(params, read) {
   validateParams(params, ["kind"]);
   const kind = params.get("kind");
   if (!["results", "goals"].includes(kind || "")) reject(400, "Paramètre invalide.");
@@ -189,15 +227,13 @@ export async function archiveIndex(req, params, read) {
       latest_event::text AS "latestEvent" FROM api.archive_goal_seasons ORDER BY season DESC`);
     body = { schemaVersion: 1, source: { ...source(main), ...(main.coverage && { coverage: main.coverage }) }, seasons };
   }
-  const etag = `W/"catalog-v1-${hash(body)}"`;
-  if (req.method === "HEAD" || matchesEtag(req.headers.get("if-none-match"), etag)) return send(req, null, 200, { etag, ttl: 60 });
-  return send(req, body, 200, { etag, ttl: 60 });
+  return body;
 }
 
-export function createArchiveRoute(read) {
+export function createArchiveRoute(read, { versioned = createDataVersions(read) } = {}) {
   return async (req, path, params) => {
     if (path === "/api/read/archive") return archiveRead(req, params, read);
-    if (path === "/api/archives/index") return archiveIndex(req, params, read);
+    if (path === "/api/archives/index") return versioned(req, params, INDEX_SPEC, (guarded) => archiveIndex(params, guarded));
     return null;
   };
 }

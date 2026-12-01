@@ -916,10 +916,13 @@ def write(conn, season_id, started, out, cells, refs, reference_season):
     rows while it is in progress."""
     from psycopg.types.json import Jsonb
 
+    prev_digest = conn.execute(
+        "SELECT agg.level_cells_digest(%s::smallint, %s)", (season_id - 1, LEVEL_VERSION)
+    ).fetchone()[0]
     run = conn.execute(
-        """INSERT INTO agg.level_runs(season_id, version, started_at, players, reference_season, settings, measured)
-           VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id""",
-        (season_id, LEVEL_VERSION, started, len(out), reference_season if out else None, Jsonb(SETTINGS), Jsonb(pack(refs)) if out and refs else None),
+        """INSERT INTO agg.level_runs(season_id, version, started_at, players, reference_season, settings, measured, prev_digest)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+        (season_id, LEVEL_VERSION, started, len(out), reference_season if out else None, Jsonb(SETTINGS), Jsonb(pack(refs)) if out and refs else None, prev_digest),
     ).fetchone()[0]
     for table in ("agg.player_level_positions", "agg.player_level", "agg.player_level_cells"):
         conn.execute(f"DELETE FROM {table} WHERE season_id = %s", (season_id,))
@@ -960,5 +963,12 @@ def stale(conn):
            LEFT JOIN agg.level_runs own ON own.season_id = p.season_id AND own.status = 'published' AND own.version = %(version)s
            LEFT JOIN agg.level_runs prev ON prev.season_id = p.season_id - 1 AND prev.status = 'published' AND prev.players > 0
            WHERE p.kind = 'players' AND p.status = 'published' AND p.players > 0
-             AND (own.id IS NULL OR own.started_at < prev.started_at OR own.settings IS DISTINCT FROM %(settings)s)
+             AND (
+               own.id IS NULL
+               OR own.settings IS DISTINCT FROM %(settings)s
+               OR (
+                 own.started_at < prev.started_at
+                 AND (own.prev_digest IS NULL OR own.prev_digest IS DISTINCT FROM agg.level_cells_digest((p.season_id - 1)::smallint, %(version)s))
+               )
+             )
            ORDER BY 1""", {"version": LEVEL_VERSION, "settings": Jsonb(SETTINGS)}).fetchall()]

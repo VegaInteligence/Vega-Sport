@@ -36,6 +36,7 @@
   --header-h: 56px;
   --page-gutter: 24px;
   --section-gap: 20px;
+  --match-carousel-gap: 6px;
 }
 /* Phones: the desktop scale (10 to 13px) is too small to read at arm's length,
    and a 34px control is too small for a thumb. Text steps up two pixels, to a
@@ -75,6 +76,8 @@ html[data-theme="dark"] {
   --on-accent: #ffffff;
   --home: #7fb0ff;
   --away: #b9a8f0;
+  /* The theme's home blue, kept when a match page gives --home a crest's colour (§ 64). */
+  --home-fallback: #7fb0ff;
   --danger: #ff8a80;
   --warning-ink: #e8c995;
   --gold: #d9b45a;
@@ -107,6 +110,7 @@ html[data-theme="light"] {
   --on-accent: #ffffff;
   --home: #1d6fd6;
   --away: #6a4dc4;
+  --home-fallback: #1d6fd6;
   --danger: #b53630;
   --warning-ink: #7a5512;
   --gold: #a97c12;
@@ -118,7 +122,7 @@ html[data-theme="light"] {
 }
 
 /* Set for two frames while the theme changes, so every element takes its
-   new colours at once (see ThemeToggle). */
+   new colours at once (see applyTheme in services/local-preferences.js). */
 html[data-theme-switching] *,
 html[data-theme-switching] *::before,
 html[data-theme-switching] *::after {
@@ -139,27 +143,6 @@ html[data-theme-switching] *::after {
 [data-theme="light"] .logo-light {
   display: block;
 }
-.theme-toggle {
-  display: grid;
-  place-items: center;
-  width: 34px;
-  height: 34px;
-  padding: 0;
-  border: 1px solid transparent;
-  border-radius: var(--radius);
-  color: var(--muted);
-  background: transparent;
-}
-.theme-toggle svg {
-  width: 17px;
-  height: 17px;
-}
-.theme-toggle:hover {
-  color: var(--ink);
-  border-color: var(--border);
-  background: var(--surface);
-}
-
 /* Native select pickers follow the active theme. */
 select,
 select option,

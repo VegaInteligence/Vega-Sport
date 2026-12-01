@@ -1,4 +1,7 @@
 "use client";
+
+import { CompetitionPicker } from "./CompetitionPicker.jsx";
+import SeasonSelect from "./SeasonSelect.jsx";
 import React, { useMemo } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
@@ -34,6 +37,9 @@ import PlayerCompetitionMatches, {
   DISCIPLINE_COLUMNS,
 } from "./PlayerCompetitionMatches.jsx";
 import { Term } from "./Hint.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeCountry } from "../i18n/countries.js";
+import { formatLocalizedNumber } from "../i18n/details-client.js";
 
 const METRICS = [
   ["goals", 0],
@@ -152,6 +158,18 @@ function SeasonTable({
   totalCardMatchIds,
 }) {
   const params = useSearchParams();
+  const { t, td, lang, locale } = useI18n();
+  const columns = [
+    ["season", t("home.seasonLabel")],
+    ["team", t("report.teamCol")],
+    ["comp", td("club.standings.compFallback")],
+    ["mp", td("player.games.colMp")],
+    ["min", td("player.games.colMin")],
+    ["goals", t("home.goals")],
+    ["assists", t("home.assistsShort")],
+    ["xg", "xG"],
+    ["grade", t("common.vegaGrade")],
+  ];
   return (
     <>
       <div className="table-scroll player-season-history-table">
@@ -159,25 +177,15 @@ function SeasonTable({
           <caption className="sr-only">{caption}</caption>
           <thead>
             <tr>
-              {[
-                "Saison",
-                "Équipe",
-                "Compétition",
-                "MJ",
-                "Min",
-                "Buts",
-                "Passes déc.",
-                "xG",
-                "Note Vega",
-              ].map((column) => (
-                <th key={column} scope="col">
-                  {column}
+              {columns.map(([colKey, label]) => (
+                <th key={colKey} scope="col">
+                  {label}
                 </th>
               ))}
               {discipline &&
-                DISCIPLINE_COLUMNS.map(([key, color, label]) => (
+                DISCIPLINE_COLUMNS.map(([key, color]) => (
                   <th key={key} scope="col">
-                    <CardHeading color={color} text={label} />
+                    <CardHeading color={color} text={td(`player.compMatches.${key}`)} />
                   </th>
                 ))}
             </tr>
@@ -188,7 +196,7 @@ function SeasonTable({
                 isNationalTeamCompetition(competition.id),
               );
               const name = national
-                ? nationalTeamName(team.name, season)
+                ? localizeCountry(nationalTeamName(team.name, season), lang)
                 : team.name;
               const matchProps = (selected, label, competitionKey) => {
                 if (!linkMatches) return { profile: selected, discipline };
@@ -210,7 +218,11 @@ function SeasonTable({
                   linkMatches,
                   discipline,
                   cardMatchIds: singleCompetition ? cardMatchIds : undefined,
-                  matchLabel: `Voir les ${number(selected.matches)} matchs de ${label} (${season})`,
+                  matchLabel: td("player.seasonStats.seeMatchesAria", {
+                    count: formatLocalizedNumber(selected.matches, 0, locale),
+                    label,
+                    season,
+                  }),
                   matchHref: `/joueurs/matchs/?${query}`,
                 };
               };
@@ -256,7 +268,7 @@ function SeasonTable({
                           {competitions[0].competition.name}
                         </Link>
                       ) : (
-                        "Total équipe"
+                        td("player.seasonStats.teamTotal")
                       )}
                     </th>
                     <ProfileCells
@@ -300,7 +312,7 @@ function SeasonTable({
             <tfoot>
               <tr className="player-season-total">
                 <th scope="row" colSpan={3}>
-                  <Term>Total</Term>
+                  <Term label="Total">{td("player.mode.totalCol")}</Term>
                 </th>
                 <ProfileCells
                   profile={totalProfile}
@@ -320,7 +332,7 @@ function SeasonTable({
           ),
       ) && (
         <p className="player-history-footnote">
-          — Donnée indisponible. * Valeur partielle.
+          {td("player.seasonStats.footnote")}
         </p>
       )}
     </>
@@ -329,6 +341,7 @@ function SeasonTable({
 
 export default function PlayerSeasonStats({ id, season }) {
   const f = useFootball();
+  const { td } = useI18n();
   const history = useResource(
     playerHistoryKey(f.manifest, id, season),
     ({ signal }) =>
@@ -350,7 +363,7 @@ export default function PlayerSeasonStats({ id, season }) {
   return (
     <section className="player-season-history">
       <div className="season-section-heading">
-        <h3>Saison {season}</h3>
+        <h3>{td("player.overview.seasonAria", { season })}</h3>
       </div>
       <AsyncState resource={history}>
         {() =>
@@ -358,11 +371,11 @@ export default function PlayerSeasonStats({ id, season }) {
             <SeasonTable
               groups={groups}
               id={id}
-              caption={`Totaux par équipe et détail par compétition · ${season}`}
+              caption={td("player.seasonStats.captionSeason", { season })}
             />
           ) : (
             <p className="club-note">
-              Aucune statistique disponible pour cette saison.
+              {td("player.seasonStats.emptySeason")}
             </p>
           )
         }
@@ -382,6 +395,7 @@ function PerformanceRows({
   children,
 }) {
   const f = useFootball();
+  const { t, td } = useI18n();
   const entries = history.value;
   const from = f.filters?.advanced?.from || "";
   const to = f.filters?.advanced?.to || "";
@@ -399,7 +413,7 @@ function PerformanceRows({
     entries?.length &&
     f.client &&
     f.statusKnown &&
-    /^l_[A-Za-z0-9]{6}$/.test(competition) &&
+    /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(competition) &&
     supportsCompactRead(f.manifest, "club"),
   );
   const fixtures = useResource(
@@ -452,7 +466,7 @@ function PerformanceRows({
   const nativeMatches = useMemo(() => {
     const ids = new Set(cardMatchIds);
     return matches.filter(
-      (match) => ids.has(match.id) && /^m_[A-Za-z0-9]{6}$/.test(match.id),
+      (match) => ids.has(match.id) && /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(match.id),
     );
   }, [matches, cardMatchIds]);
   const disciplineEnabled = Boolean(
@@ -484,8 +498,8 @@ function PerformanceRows({
                   id={id}
                   caption={
                     exactCompetition
-                      ? "Statistiques du joueur par saison dans cette compétition"
-                      : "Totaux par équipe et détail par compétition"
+                      ? td("player.seasonStats.captionComp")
+                      : td("player.seasonStats.captionAll")
                   }
                   discipline={discipline.value || NO_DISCIPLINE}
                   singleCompetition={exactCompetition}
@@ -496,21 +510,21 @@ function PerformanceRows({
                   linkMatches
                 />
                 {fixtureEnabled && fixtures.loading && (
-                  <Skeleton label="Chargement des feuilles de match…" lines={2} />
+                  <Skeleton label={td("player.seasonStats.loadingSheets")} lines={2} />
                 )}
                 {fixtures.error && (
                   <p role="alert">
-                    Le complément des feuilles de match est indisponible.{" "}
-                    <button onClick={fixtures.retry}>Réessayer</button>
+                    {td("player.seasonStats.sheetsError")}{" "}
+                    <button onClick={fixtures.retry}>{t("errors.retry")}</button>
                   </p>
                 )}
                 {disciplineEnabled && discipline.loading && (
-                  <Skeleton label="Chargement des cartons…" lines={2} />
+                  <Skeleton label={td("player.seasonStats.loadingCards")} lines={2} />
                 )}
               </>
             ) : (
               <p className="club-note">
-                Aucune statistique disponible pour cette sélection.
+                {td("player.seasonStats.emptySelection")}
               </p>
             )
           }
@@ -518,8 +532,8 @@ function PerformanceRows({
       ) : (
         <p className="club-note">
           {hasSeasons
-            ? "Cette saison est indisponible pour ce joueur."
-            : "Aucune saison disponible pour ce joueur."}
+            ? td("player.seasonStats.seasonUnavail")
+            : td("player.seasonStats.noSeasons")}
         </p>
       )}
       {groups.length > 0 && (
@@ -532,9 +546,7 @@ function PerformanceRows({
           />
           {exactCompetition && (
             <p className="player-history-footnote">
-              Les présences sont établies à partir des apparitions et des
-              compositions collectées. Les rencontres sans indication suffisante
-              gardent une participation non renseignée.
+              {td("player.seasonStats.presenceNote")}
             </p>
           )}
           {children}
@@ -546,6 +558,7 @@ function PerformanceRows({
 
 export function PlayerPerformanceStats({ id, children }) {
   const f = useFootball();
+  const { t, td, locale } = useI18n();
   const params = useSearchParams();
   const routing = useResource(
     playerHistoryKey(f.manifest, id) + ":routes",
@@ -558,13 +571,14 @@ export function PlayerPerformanceStats({ id, children }) {
     Boolean(f.manifest && id),
   );
   const competition = params.get("performanceCompetition") || "all";
+  const nationsLeagueLabel = td("nation.comp.nationsLeague");
   const competitionOptions = useMemo(() => {
     const known = new Map(
       (f.manifest?.competitions || []).map((item) => [item.id, item]),
     );
     known.set(UEFA_NATIONS_ID, {
       id: UEFA_NATIONS_ID,
-      name: "Ligue des Nations",
+      name: nationsLeagueLabel,
     });
     const ids = new Set(
       Object.values(routing.value?.index.routes[id] || {}).flat(),
@@ -577,10 +591,10 @@ export function PlayerPerformanceStats({ id, children }) {
     return [...ids]
       .map((key) => ({
         id: key,
-        name: known.get(key)?.name || "Compétition non nommée",
+        name: known.get(key)?.name || td("player.seasonStats.unnamedComp"),
       }))
-      .sort((a, b) => a.name.localeCompare(b.name, "fr"));
-  }, [f.manifest, routing.value, id]);
+      .sort((a, b) => a.name.localeCompare(b.name, locale));
+  }, [f.manifest, routing.value, id, nationsLeagueLabel, td, locale]);
   const validCompetition =
     competition === "all" ||
     competitionOptions.some(({ id }) => id === competition) ||
@@ -591,8 +605,8 @@ export function PlayerPerformanceStats({ id, children }) {
     competitionOptions.find(({ id }) => id === competition)?.name ||
     f.manifest?.competitions?.find(({ id }) => id === competition)?.name ||
     (competition === UEFA_NATIONS_ID
-      ? "Ligue des Nations"
-      : "Compétition indisponible");
+      ? nationsLeagueLabel
+      : td("player.seasonStats.unavailComp"));
   const seasons = useMemo(
     () =>
       routing.value
@@ -627,75 +641,56 @@ export function PlayerPerformanceStats({ id, children }) {
       }),
     Boolean(validCompetition && season && (season !== "all" || routing.value)),
   );
-  const selectSeason = (event) => {
+  const selectSeason = (value) => {
     const url = new URL(window.location.href);
-    url.searchParams.set("performanceSeason", event.target.value);
+    url.searchParams.set("performanceSeason", value);
     window.history.replaceState(null, "", url);
   };
-  const selectCompetition = (event) => {
+  const selectCompetition = (value) => {
     const url = new URL(window.location.href);
-    if (event.target.value === "all")
+    if (value === "all")
       url.searchParams.delete("performanceCompetition");
-    else url.searchParams.set("performanceCompetition", event.target.value);
+    else url.searchParams.set("performanceCompetition", value);
     url.searchParams.set("performanceSeason", "all");
     window.history.replaceState(null, "", url);
   };
   return (
     <section
       className="player-season-history"
-      aria-label="Statistiques par saison"
+      aria-label={td("player.seasonStats.title")}
     >
       <PlayerProfileFilters>
         <div className="player-performance-filters">
-          <label className="player-performance-season">
-            Compétition
-            <select value={competition} onChange={selectCompetition}>
-              <option value="all">Toutes les compétitions</option>
-              {competition !== "all" &&
-                !competitionOptions.some(({ id }) => id === competition) && (
-                  <option value={competition} disabled={!validCompetition}>
-                    {selectedCompetitionName}
-                  </option>
-                )}
-              {competitionOptions.map(({ id, name }) => (
-                <option key={id} value={id}>
-                  {name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="player-performance-season">
-            Saison
-            <select value={season} onChange={selectSeason}>
-              <option value="all">Toutes les saisons</option>
-              {season && season !== "all" && !seasons.includes(season) && (
-                <option value={season}>{season}</option>
-              )}
-              {!season && (
-                <option value="" disabled>
-                  Saison indisponible
-                </option>
-              )}
-              {seasons.map((value) => (
-                <option key={value} value={value}>
-                  {value}
-                </option>
-              ))}
-            </select>
-          </label>
+          <CompetitionPicker
+            value={competition}
+            competitions={competition !== "all" && !competitionOptions.some(({ id }) => id === competition)
+              ? [{ id: competition, name: selectedCompetitionName, disabled: !validCompetition }, ...competitionOptions]
+              : competitionOptions}
+            onChange={selectCompetition}
+          />
+          <SeasonSelect
+            value={season}
+            allLabel={td("player.seasonStats.allSeasons")}
+            seasons={[
+              ...(!season ? [{ value: "", label: td("player.seasonStats.seasonOptUnavail"), disabled: true }] : []),
+              ...(season && season !== "all" && !seasons.includes(season) ? [season] : []),
+              ...seasons,
+            ]}
+            onChange={selectSeason}
+          />
         </div>
       </PlayerProfileFilters>
       <div className="season-section-heading">
-        <h3>Statistiques par saison</h3>
+        <h3>{td("player.seasonStats.title")}</h3>
       </div>
       {routing.error && (
         <p role="alert">
-          {routing.error} <button onClick={routing.retry}>Réessayer</button>
+          {routing.error} <button onClick={routing.retry}>{t("errors.retry")}</button>
         </p>
       )}
       {!validCompetition ? (
         <p className="club-note">
-          Cette compétition est indisponible pour ce joueur.
+          {td("player.seasonStats.compUnavailForPlayer")}
         </p>
       ) : (
         <PerformanceRows

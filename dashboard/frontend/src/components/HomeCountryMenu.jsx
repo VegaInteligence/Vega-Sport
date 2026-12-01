@@ -1,5 +1,5 @@
 "use client";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import Icon from "./Icon.jsx";
 import NationalFlag from "./NationalFlag.jsx";
 import {
@@ -7,6 +7,8 @@ import {
   homeCountryName,
   HOME_COUNTRY_NONE,
 } from "../services/home-country.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeCountry } from "../i18n/countries.js";
 
 /**
  * The visitor's country (VI-48): the button and its menu (the header menus' panel), the
@@ -22,16 +24,34 @@ export default function HomeCountryMenu({
   id,
   auto = false,
 }) {
+  const { t, lang, locale } = useI18n();
   const [open, setOpen] = useState(false),
     root = useRef(null),
     button = useRef(null),
     panel = useRef(null),
     automatic = auto && !choice,
+    countryDisplay = (code, fallback) => {
+      if (!code) return fallback || "";
+      if (lang === "fr") return fallback || homeCountryName(code);
+      const localized = localizeCountry(code, lang);
+      return localized && localized !== code ? localized : fallback || homeCountryName(code);
+    },
     name = country
-      ? homeCountryName(country)
+      ? countryDisplay(country)
       : automatic
-        ? "Automatique"
-        : "Aucun pays";
+        ? t("account.countryAuto")
+        : t("shared.noCountry");
+  const sortedCountries = useMemo(() => {
+    const items = countries.map((c) => ({
+      ...c,
+      localizedName: countryDisplay(c.code, c.name),
+    }));
+    if (lang !== "fr") {
+      const collator = new Intl.Collator(locale, { sensitivity: "base" });
+      items.sort((a, b) => collator.compare(a.localizedName, b.localizedName));
+    }
+    return items;
+  }, [countries, lang, locale]);
   useEffect(() => {
     if (!open) return undefined;
     panel.current
@@ -67,7 +87,7 @@ export default function HomeCountryMenu({
         className="filter-input-wrap home-country-button"
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={`Pays : ${name}`}
+        aria-label={t("shared.countryAria", { name })}
         onClick={() => setOpen((value) => !value)}
       >
         {country && <NationalFlag code={countryFlag(country)} name={name} />}
@@ -78,7 +98,7 @@ export default function HomeCountryMenu({
         <div
           className="nav-menu-panel home-country-menu"
           role="menu"
-          aria-label="Pays"
+          aria-label={t("account.country")}
           ref={panel}
         >
           <div className="nav-menu-list">
@@ -90,10 +110,10 @@ export default function HomeCountryMenu({
                 className="nav-menu-item home-country-auto"
                 onClick={() => choose("")}
               >
-                <span>Automatique</span>
+                <span>{t("account.countryAuto")}</span>
               </button>
             )}
-            {countries.map((c) => (
+            {sortedCountries.map((c) => (
               <button
                 key={c.code}
                 type="button"
@@ -102,8 +122,8 @@ export default function HomeCountryMenu({
                 className="nav-menu-item"
                 onClick={() => choose(c.code)}
               >
-                <NationalFlag code={c.flag} name={c.name} />
-                <span>{c.name}</span>
+                <NationalFlag code={c.flag} name={c.localizedName} />
+                <span>{c.localizedName}</span>
               </button>
             ))}
             <button
@@ -113,7 +133,7 @@ export default function HomeCountryMenu({
               className="nav-menu-item home-country-none"
               onClick={() => choose(HOME_COUNTRY_NONE)}
             >
-              <span>Aucun pays</span>
+              <span>{t("shared.noCountry")}</span>
             </button>
           </div>
         </div>

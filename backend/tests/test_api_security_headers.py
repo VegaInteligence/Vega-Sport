@@ -8,8 +8,9 @@ Failure modes, and what is expected:
 - the address of the page that read the API sent on -> Referrer-Policy no-referrer;
 - the security headers overriding the CORS the site depends on -> CorsConfig unchanged:
   any origin, GET/HEAD/OPTIONS, no credentials, the same exposed headers;
-- a behavior left without the policy -> the default behavior and live/* use it (data/*, the
-  image copies, and api/ops/* are left as they are: see the security headers report).
+- a behavior left without the policy -> the default behavior, api/league-history (its own cache
+  policy, FAILURE_MODES_OPTIMISATIONS.md, GH137), live/config (its own cache policy, GH145) and live/* use it (data/*,
+  the image copies, and api/ops/* are left as they are: see the security headers report).
 """
 import re
 import unittest
@@ -67,11 +68,28 @@ class ApiSecurityHeadersTest(unittest.TestCase):
 
     def test_the_reads_carry_the_policy(self):
         distribution = block("Distribution")
-        self.assertEqual(distribution.count("ResponseHeadersPolicyId: !Ref ViewerHeaders"), 2)
-        live = re.search(r"- PathPattern: live/\*\n((?:            .*\n)+)", distribution).group(1)
-        self.assertIn("ResponseHeadersPolicyId: !Ref ViewerHeaders", live)
+        self.assertEqual(distribution.count("ResponseHeadersPolicyId: !Ref ViewerHeaders"), 5)
+        for pattern in ("live/config", r"live/\*", "api/league-history", "api/read/home-favourites"):
+            behavior = re.search(rf"- PathPattern: {pattern}\n((?:            .*\n)+)", distribution).group(1)
+            self.assertIn("ResponseHeadersPolicyId: !Ref ViewerHeaders", behavior, pattern)
         default = re.search(r"DefaultCacheBehavior:\n((?:          .*\n)+)", distribution).group(1)
         self.assertIn("ResponseHeadersPolicyId: !Ref ViewerHeaders", default)
+
+    def test_media_assets_carry_cors_and_security_headers(self):
+        media = block("MediaHeaders")
+        self.assertIn("Name: vega-v2-media", media)
+        self.assertIn("ContentTypeOptions: {Override: true}", media)
+        self.assertIn("StrictTransportSecurity: {AccessControlMaxAgeSec: 63072000, IncludeSubdomains: true, Preload: false, Override: true}", media)
+        self.assertIn("FrameOptions: {FrameOption: DENY, Override: true}", media)
+        self.assertIn("ReferrerPolicy: {ReferrerPolicy: no-referrer, Override: true}", media)
+        self.assertIn("AccessControlAllowCredentials: false", media)
+        self.assertIn("AccessControlAllowOrigins: {Items: ['*']}", media)
+        self.assertIn("AccessControlAllowMethods: {Items: [GET, HEAD, OPTIONS]}", media)
+        self.assertIn("OriginOverride: true", media)
+        distribution = block("Distribution")
+        data = re.search(r"- PathPattern: data/\*\n((?:            .*\n)+)", distribution).group(1)
+        self.assertIn("ResponseHeadersPolicyId: !Ref MediaHeaders", data)
+        self.assertIn("AllowedMethods: [GET, HEAD, OPTIONS]", data)
 
 
 if __name__ == "__main__":

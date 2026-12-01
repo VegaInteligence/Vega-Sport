@@ -1,3 +1,5 @@
+import "../competitions-pills.css";
+import "../openfootball-history.css";
 import React, { useEffect, useMemo, useRef } from "react";
 import BackLink from "./BackLink.jsx";
 import Link from "next/link";
@@ -20,8 +22,12 @@ import {
 import { date } from "../services/format.js";
 import { useResource } from "../services/resources.js";
 import { orderedCompetitions } from "../services/competition-selector.js";
-import { AsyncState, Card, Empty, Pager } from "./UI.jsx";
-import CompetitionOptions from "./CompetitionOptions.jsx";
+import { publicPathname } from "../services/route-data.js";
+import { AsyncState, Card, Empty, Pager, Skeleton } from "./UI.jsx";
+import { CompetitionPicker } from "./CompetitionPicker.jsx";
+import SeasonSelect from "./SeasonSelect.jsx";
+import Icon from "./Icon.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 const PAGE_SIZE = 50;
 
@@ -40,76 +46,105 @@ export function ArchiveResults({
   matchHref,
   onOpen,
 }) {
+  const { t, formatDate } = useI18n();
   const pages =
       pagination?.pages ?? Math.max(1, Math.ceil(rows.length / PAGE_SIZE)),
     current = pagination?.page ?? Math.min(page, pages),
     visible = pagination
       ? rows
       : rows.slice((current - 1) * PAGE_SIZE, current * PAGE_SIZE);
-  if (!rows.length) return <Empty>Aucun match pour cette sélection.</Empty>;
+  if (!rows.length) return <Empty>{t("archives.emptySelection")}</Empty>;
+  // § 82: one block a day, one line a match, the score in a pill; no table sliding sideways on a phone.
+  const days = [];
+  for (const match of visible) {
+    const last = days[days.length - 1];
+    if (last && last.date === match.date) last.matches.push(match);
+    else days.push({ date: match.date, matches: [match] });
+  }
   return (
     <>
-      <div className="table-scroll">
-        <table className="data-table historical-results archive-results">
-          <thead>
-            <tr>
-              <th>Date</th>
-              <th>Compétition</th>
-              <th>Équipe 1</th>
-              <th>Score</th>
-              <th>Équipe 2</th>
-            </tr>
-          </thead>
-          <tbody>
-            {visible.map((match) => {
-              const open = Boolean(
-                match.hasGoals || match.goalCount > 0 || match.goals?.length,
-              );
-              return (
-                <tr
-                  key={match.key}
-                  className={open ? "archive-row-open" : "archive-row-closed"}
-                  data-archive-match={match.key}
-                  onClick={open && onOpen ? () => onOpen(match) : undefined}
-                >
-                  <td>
-                    {date(match.date)}
-                    {match.dateNote && (
-                      <small className="historical-score-note">
-                        Date non vérifiée
-                      </small>
-                    )}
-                  </td>
-                  <td>{match.competition}</td>
-                  <td>{match.team1 || "—"}</td>
-                  <td className="archive-score">
-                    {open ? (
-                      <Link
-                        href={matchHref(match)}
-                        prefetch={false}
-                        onClick={(event) => event.stopPropagation()}
-                        aria-label={`Buts de ${match.team1} – ${match.team2}`}
-                      >
-                        {scoreText(match.score)}
-                      </Link>
-                    ) : (
-                      scoreText(match.score)
-                    )}
-                    {match.notes.length > 0 && (
-                      <small className="historical-score-note">
-                        {match.notes.join(" · ")}
-                      </small>
-                    )}
-                  </td>
-                  <td>{match.team2 || "—"}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+      <div className="archive-days archive-results">
+        {days.map((day, index) => (
+          <section key={`${day.date}:${index}`} className="archive-day">
+            <h2 className="archive-day-date">{formatDate ? formatDate(day.date) : date(day.date)}</h2>
+            <div className="archive-day-rows">
+              {day.matches.map((match) => {
+                const open = Boolean(
+                  match.hasGoals || match.goalCount > 0 || match.goals?.length,
+                );
+                const score = (
+                  <b className="archive-line-score-pill">
+                    {scoreText(match.score)}
+                  </b>
+                );
+                return (
+                  <div
+                    key={match.key}
+                    className={
+                      "archive-line " +
+                      (open ? "archive-row-open" : "archive-row-closed")
+                    }
+                    data-archive-match={match.key}
+                    onClick={open && onOpen ? () => onOpen(match) : undefined}
+                  >
+                    <span className="archive-line-competition">
+                      {match.competition}
+                      {match.dateNote && (
+                        <small className="historical-score-note">
+                          {t("archives.unverifiedDate")}
+                        </small>
+                      )}
+                    </span>
+                    <span className="archive-line-team archive-line-home">
+                      {match.team1 || "—"}
+                    </span>
+                    <span className="archive-line-score archive-score">
+                      {open ? (
+                        <Link
+                          href={matchHref(match)}
+                          prefetch={false}
+                          onClick={(event) => event.stopPropagation()}
+                          aria-label={t("archives.goalsAria", { home: match.team1, away: match.team2 })}
+                        >
+                          {score}
+                        </Link>
+                      ) : (
+                        score
+                      )}
+                      {match.notes.length > 0 && (
+                        <small className="historical-score-note">
+                          {match.notes.join(" · ")}
+                        </small>
+                      )}
+                    </span>
+                    <span className="archive-line-team archive-line-away">
+                      {match.team2 || "—"}
+                    </span>
+                    <span className="archive-line-go" aria-hidden="true">
+                      {open ? "›" : ""}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        ))}
       </div>
       <Pager page={current} total={pages} onChange={onPage} />
     </>
+  );
+}
+
+/** The page's title, with the archives' bar on its right (§ 82, piste B). */
+export function ArchiveHeading({ children }) {
+  const { t } = useI18n();
+  return (
+    <div className="page-heading archive-heading">
+      <div className="page-heading-copy">
+        <h1 className="page-title">{t("nav.archives")}</h1>
+      </div>
+      {children}
+    </div>
   );
 }
 
@@ -123,6 +158,7 @@ function goalSide(match, goal) {
 
 /** Sub-page: the goals of one archived match. */
 export function ArchiveMatchDetail({ match, backHref }) {
+  const { t, formatDate } = useI18n();
   return (
     <Card
       className="archive-match"
@@ -130,7 +166,7 @@ export function ArchiveMatchDetail({ match, backHref }) {
         <span className="archive-match-title">
           <span>{match.competition}</span>
           <small>
-            {date(match.date)}
+            {formatDate ? formatDate(match.date) : date(match.date)}
             {match.round ? ` · ${match.round}` : ""}
           </small>
         </span>
@@ -140,7 +176,7 @@ export function ArchiveMatchDetail({ match, backHref }) {
           <BackLink
             className="inline-link"
             href={backHref}
-            label="Retour aux archives"
+            label={t("archives.backToArchives")}
           />
         )
       }
@@ -168,7 +204,7 @@ export function ArchiveMatchDetail({ match, backHref }) {
                 {goal.minute ? `${goal.minute}′` : "—"}
               </span>
               <span className="archive-goal-copy">
-                <strong>{goal.player || "Buteur inconnu"}</strong>
+                <strong>{goal.player || t("archives.unknownScorer")}</strong>
                 <small>{goal.team || "—"}</small>
               </span>
               <span className="archive-goal-score">
@@ -192,6 +228,7 @@ function SeasonArchive({
   generation,
   indexState,
 }) {
+  const { t } = useI18n();
   const competition = params.get("ac") || "all";
   const query = params.get("aq") || "";
   const settledQuery = useDebouncedValue(query.trim());
@@ -247,140 +284,151 @@ function SeasonArchive({
         }
       : resource;
   const edition = bounded ? displayed.value?.data : displayed.value;
+  // These facets describe the whole edition, independently of search and pagination.
+  const facetVersion = readParams.version || generation;
+  const lastFacets = useRef(null);
+  useEffect(() => {
+    if (edition?.competitions)
+      lastFacets.current = {
+        version: facetVersion,
+        competitions: edition.competitions,
+      };
+  }, [edition?.competitions, facetVersion]);
+  const facets =
+    edition?.competitions ||
+    (lastFacets.current?.version === facetVersion
+      ? lastFacets.current?.competitions
+      : undefined);
   const version = bounded ? displayed.value?.meta?.version : undefined;
   const matchHref = (match) => hrefWith({ m: match.key, av: version });
   if (matchKey)
     return (
-      <AsyncState resource={displayed}>
-        {(value) => {
-          if (bounded && value.data.publicationChanged)
-            return (
-              <Card title="Archives actualisées">
-                <p>Retrouvez ce match dans la liste des archives.</p>
-                <BackLink
-                  className="inline-link"
-                  href={hrefWith({ m: null, av: null })}
-                  label="Retour aux archives"
-                />
-              </Card>
-            );
-          const match = bounded
-            ? value.data.match
-            : value.matches.find((item) => item.key === matchKey);
-          return match?.goals?.length ? (
-            <ArchiveMatchDetail
-              match={match}
-              backHref={hrefWith({ m: null })}
-            />
-          ) : (
-            <Card title="Match introuvable">
-              <Empty>Aucun but archivé pour ce match.</Empty>
-              <Link className="inline-link" href={hrefWith({ m: null })}>
-                ← Retour aux archives
-              </Link>
-            </Card>
-          );
-        }}
-      </AsyncState>
-    );
-  const competitions = edition ? orderedCompetitions(edition.competitions) : [];
-  return (
-    <Card title="Archives" className="archive-card">
-      <div className="historical-archive-filters">
-        <label>
-          Saison{" "}
-          <select
-            aria-label="Saison des archives"
-            value={entry.id}
-            disabled={Boolean(indexState && !indexState.value)}
-            onChange={(event) =>
-              setParams({
-                as: event.target.value.replace("/", "-"),
-                ac: null,
-                ap: null,
-                av: null,
-              })
-            }
-          >
-            {seasons.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.id}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          Compétition{" "}
-          <select
-            aria-label="Compétition des archives"
-            value={competition}
-            disabled={!edition}
-            onChange={(event) =>
-              setParams({ ac: event.target.value, ap: null, av: null })
-            }
-          >
-            <option value="all">Toutes les compétitions</option>
-            <CompetitionOptions competitions={competitions} />
-          </select>
-        </label>
-        <label>
-          Équipe ou buteur{" "}
-          <input
-            type="search"
-            aria-label="Rechercher une équipe ou un buteur dans les archives"
-            placeholder="Nom d’équipe ou de joueur…"
-            value={query}
-            maxLength={100}
-            onChange={(event) =>
-              setParams({ aq: event.target.value, ap: null, av: null })
-            }
-          />
-        </label>
-      </div>
-      {indexState?.error && (
-        <p role="status" className="notice notice-warning">
-          La liste des saisons est indisponible.{" "}
-          <button onClick={indexState.retry}>Réessayer</button>
-        </p>
-      )}
-      <div
-        aria-busy={searchPending || displayed.refreshing || displayed.loading}
-      >
+      <>
+        <ArchiveHeading />
         <AsyncState resource={displayed}>
-          {(value) =>
-            bounded ? (
-              <ArchiveResults
-                rows={value.data.matches}
-                pagination={value.pagination}
-                page={page}
-                onPage={(next) =>
-                  setParams({
-                    ap: next > 1 ? String(next) : null,
-                    av: value.meta.version,
-                  })
-                }
-                matchHref={matchHref}
-                onOpen={(match) =>
-                  router.push(matchHref(match), { scroll: true })
-                }
+          {(value) => {
+            if (bounded && value.data.publicationChanged)
+              return (
+                <Card title={t("archives.updatedTitle")}>
+                  <p>{t("archives.updatedText")}</p>
+                  <BackLink
+                    className="inline-link"
+                    href={hrefWith({ m: null, av: null })}
+                    label={t("archives.backToArchives")}
+                  />
+                </Card>
+              );
+            const match = bounded
+              ? value.data.match
+              : value.matches.find((item) => item.key === matchKey);
+            return match?.goals?.length ? (
+              <ArchiveMatchDetail
+                match={match}
+                backHref={hrefWith({ m: null })}
               />
             ) : (
-              <SeasonList
-                season={value}
-                competition={competition}
-                query={settledQuery}
-                page={page}
-                setParams={setParams}
-                matchHref={matchHref}
-                onOpen={(match) =>
-                  router.push(matchHref(match), { scroll: true })
-                }
-              />
-            )
-          }
+              <Card title={t("archives.matchNotFound")}>
+                <Empty>{t("archives.noArchivedGoals")}</Empty>
+                <Link prefetch={false} className="inline-link" href={hrefWith({ m: null })}>
+                  ← {t("archives.backToArchives")}
+                </Link>
+              </Card>
+            );
+          }}
         </AsyncState>
+      </>
+    );
+  const competitions = facets ? orderedCompetitions(facets) : [];
+  return (
+    <>
+      <ArchiveHeading>
+        <div className="archive-tools">
+          <div className="home-settings archive-bar">
+            <SeasonSelect
+              bare
+              label={t("archives.seasonAria")}
+              value={entry.id}
+              seasons={seasons.map(({ id }) => id)}
+              disabled={Boolean(indexState && !indexState.value)}
+              onChange={(season) =>
+                setParams({
+                  as: season.replace("/", "-"),
+                  ac: null,
+                  ap: null,
+                  av: null,
+                })
+              }
+            />
+            <CompetitionPicker
+              bare
+              label={t("archives.competitionAria")}
+              value={competition}
+              competitions={competitions}
+              disabled={!facets}
+              onChange={(id) => setParams({ ac: id, ap: null, av: null })}
+            />
+          </div>
+          <label className="home-settings-search archive-search">
+            <Icon name="search" />
+            <input
+              type="search"
+              aria-label={t("archives.searchAria")}
+              placeholder={t("archives.searchPlaceholder")}
+              value={query}
+              maxLength={100}
+              onChange={(event) =>
+                setParams({ aq: event.target.value, ap: null, av: null })
+              }
+            />
+          </label>
+        </div>
+      </ArchiveHeading>
+      <div className="archive-card">
+        {indexState?.error && (
+          <p role="status" className="notice notice-warning">
+            {t("archives.seasonsUnavailable")}{" "}
+            <button onClick={indexState.retry}>{t("errors.retry")}</button>
+          </p>
+        )}
+        <div
+          aria-busy={searchPending || displayed.refreshing || displayed.loading}
+        >
+          <AsyncState resource={displayed}>
+            {(value) =>
+              bounded ? (
+                <ArchiveResults
+                  rows={value.data.matches}
+                  pagination={value.pagination}
+                  page={page}
+                  onPage={(next) =>
+                    setParams({
+                      ap: next > 1 ? String(next) : null,
+                      av: value.meta.version,
+                    })
+                  }
+                  matchHref={matchHref}
+                  onOpen={(match) =>
+                    router.push(matchHref(match), { scroll: true })
+                  }
+                />
+              ) : (
+                <SeasonList
+                  season={value}
+                  competition={competition}
+                  query={settledQuery}
+                  page={page}
+                  setParams={setParams}
+                  matchHref={matchHref}
+                  onOpen={(match) =>
+                    router.push(matchHref(match), { scroll: true })
+                  }
+                />
+              )
+            }
+          </AsyncState>
+        </div>
       </div>
-    </Card>
+    </>
   );
 }
 
@@ -410,7 +458,8 @@ function SeasonList({
 
 export default function Archive() {
   const f = useFootball();
-  const pathname = usePathname();
+  const { t } = useI18n();
+  const pathname = publicPathname(usePathname());
   const params = useSearchParams();
   const generation =
     f?.manifest?.publicationVersion ||
@@ -480,9 +529,23 @@ export default function Archive() {
     );
   }
   return (
-    <AsyncState resource={displayedIndexes}>
+    <AsyncState
+      resource={displayedIndexes}
+      loading={
+        <>
+          <ArchiveHeading />
+          <Skeleton />
+        </>
+      }
+    >
       {(seasons) => {
-        if (!seasons.length) return <Empty>Aucune archive disponible.</Empty>;
+        if (!seasons.length)
+          return (
+            <>
+              <ArchiveHeading />
+              <Empty>{t("archives.noArchives")}</Empty>
+            </>
+          );
         const id = (params.get("as") || "").replace("-", "/");
         const entry = seasons.find((item) => item.id === id) || seasons[0];
         return (

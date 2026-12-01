@@ -23,10 +23,12 @@ test("R6 the Ballon d'Or marks the favourite players' places", async () => {
       "../components/UI.jsx": { Media: () => null },
       "../components/Hint.jsx": { Term: ({ children }) => children },
       "../components/SeasonSelect.jsx": { __esModule: true, default: () => null },
+      "../components/RankingSkeleton.jsx": { __esModule: true, default: () => null },
       "../hooks/FootballContext.jsx": { useFootball: () => ({ href: (u) => u, season: "2026/2027", manifest: { seasons: [] } }) },
       "../hooks/useFavourites.js": favouritesHook([], players),
       "../services/format.js": { number: String },
       "../services/ballon-dor.js": { useBallonDorRanking: () => ranking, useBreakouts: () => [] },
+      "../services/power-ranking.js": { ROLE_LABEL: {} },
     });
     const html = renderToStaticMarkup(h(mod.default));
     return [...html.matchAll(/<li[^>]*data-followed="true"[^>]*aria-label="Rang (\d+)/g)].map((m) => Number(m[1]));

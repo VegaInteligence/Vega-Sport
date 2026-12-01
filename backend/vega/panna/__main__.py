@@ -1,0 +1,237 @@
+"""CLI entry point: python -m vega.panna [--mode sync|backfill|identity|dry-run|status|review|resolve-reviews]."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+
+import psycopg
+
+from ..store import CONNECTION
+from .reconcile import (
+    repair_duplicate_entities,
+    repair_duplicate_players,
+    repair_player_ownership,
+    resolve_pending_team_reviews,
+    unmerge_incompatible_merges,
+)
+from .sync import run_sync
+
+
+def _dsn(arg: str | None) -> str:
+    url = arg or os.environ.get("V2_DATABASE_URL")
+    if not url:
+        raise SystemExit("V2_DATABASE_URL or --database-url is required")
+    return url
+
+
+def _has_agg_delete_privilege(conn) -> bool:
+    """Return True iff `conn`'s active role can DELETE & UPDATE `agg.player_match_grades` (or table doesn't exist)."""
+    has_agg = bool(conn.execute("SELECT has_schema_privilege(current_user, 'agg', 'USAGE')").fetchone()[0])
+    if not has_agg:
+        return False
+    has_pmg = bool(conn.execute("SELECT to_regclass('agg.player_match_grades') IS NOT NULL").fetchone()[0])
+    if not has_pmg:
+        return True
+    return bool(
+        conn.execute(
+            """SELECT has_table_privilege(current_user, 'agg.player_match_grades', 'DELETE')
+                  AND has_table_privilege(current_user, 'agg.player_match_grades', 'UPDATE')"""
+        ).fetchone()[0]
+    )
+
+
+def _fail_missing_agg_privilege(mode: str, *, is_calc_conn: bool) -> int:
+    """Emit structured error JSON + stderr message and return non-zero BEFORE any core mutation (Astra P1-7)."""
+    target_desc = "--calc-database-url / V2_CALC_DATABASE_URL connection" if is_calc_conn else "primary connection (no --calc-database-url / V2_CALC_DATABASE_URL set)"
+    msg = (
+        f"--mode {mode} (non-dry-run) aborted before edits: the {target_desc} "
+        "lacks DELETE/UPDATE privilege on agg.player_match_grades"
+    )
+    print(msg, file=sys.stderr, flush=True)
+    print(json.dumps({
+        "status": "error",
+        "error": msg,
+        "dry_run": False,
+        "hijacks_repaired": 0,
+        "contaminated_rows_purged": 0,
+        "dual_pitchapi_merged": 0,
+        "dual_opta_aliases_merged": 0,
+        "agg_rows_deleted": 0,
+    }, indent=2))
+    return 1
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Native PannaData (blocs A+B+C+D) sync into Vega RDS.")
+    parser.add_argument(
+        "--mode",
+        choices=("sync", "backfill", "identity", "dry-run", "status", "review", "resolve-reviews", "repair-duplicate-players", "repair-player-ownership", "repair-entities", "repair-incompatible-merges", "unmerge-false-positives"),
+        default="sync",
+    )
+    parser.add_argument("--since", default="2026-11-30T10:00:00Z", help="ISO timestamp cutoff for unmerge-false-positives")
+    parser.add_argument("--database-url", default=None)
+    parser.add_argument("--calc-database-url", default=None)
+    parser.add_argument("--scratch", default=None)
+    parser.add_argument("--opta-fixtures", default=None, help="Optional path to opta_fixtures.parquet for repair-entities Stage 3c withdrawal checks")
+    parser.add_argument("--opta-players", default=None, help="Optional path to opta_players.parquet for unmerge-false-positives / repair-incompatible-merges")
+    parser.add_argument("--only", action="append", default=None, help="Restrict to specific release tags, handlers, or asset names")
+    parser.add_argument("--force", action="store_true", help="Reprocess assets even if already marked ok")
+    parser.add_argument("--dry-run", action="store_true", help="Audit without writing (for repair-duplicate-players or sync)")
+    args = parser.parse_args(argv)
+
+    with psycopg.connect(_dsn(args.database_url), autocommit=True, **CONNECTION) as conn:
+        if args.mode == "status":
+            rows = conn.execute(
+                """SELECT release_tag, status, count(*), sum(rows_processed), sum(rows_written), max(completed_at)
+                   FROM ops.panna_sync_state
+                   WHERE release_tag NOT IN ('_ownership_agg_pending', '_fixture_agg_pending')
+                   GROUP BY 1, 2 ORDER BY 1, 2"""
+            ).fetchall()
+            pending_reviews = conn.execute(
+                "SELECT entity_type::text, provider::text, status, count(*) FROM ops.identity_review GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"
+            ).fetchall()
+            print(json.dumps({
+                "sync_state": [
+                    {
+                        "release": r[0],
+                        "status": r[1],
+                        "assets": int(r[2] or 0),
+                        "rows_processed": int(r[3] or 0),
+                        "rows_written": int(r[4] or 0),
+                        "last_completed": str(r[5]),
+                    }
+                    for r in rows
+                ],
+                "identity_reviews": [
+                    {"entity_type": r[0], "provider": r[1], "status": r[2], "count": int(r[3] or 0)}
+                    for r in pending_reviews
+                ],
+            }, indent=2, default=str))
+            return 0
+
+        if args.mode == "review":
+            rows = conn.execute(
+                """SELECT id, entity_type::text, provider::text, provider_key, provider_name, candidate_entity_ids, reason, context
+                   FROM ops.identity_review WHERE status='pending' ORDER BY id LIMIT 200"""
+            ).fetchall()
+            print(json.dumps([
+                {"id": r[0], "entity_type": r[1], "provider": r[2], "provider_key": r[3],
+                 "provider_name": r[4], "candidates": r[5], "reason": r[6], "context": r[7]}
+                for r in rows
+            ], indent=2, default=str))
+            return 0
+
+        if args.mode == "resolve-reviews":
+            summary = resolve_pending_team_reviews(conn)
+            print(json.dumps(summary, indent=2, default=str))
+            return 0
+
+        if args.mode == "repair-duplicate-players":
+            calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
+            if calc_url:
+                with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
+                    summary = repair_duplicate_players(conn, calc_conn=calc_conn, dry_run=args.dry_run)
+            else:
+                summary = repair_duplicate_players(conn, dry_run=args.dry_run)
+            print(json.dumps(summary, indent=2, default=str))
+            return 0 if summary.get("status", "ok") == "ok" else 1
+
+        if args.mode == "repair-player-ownership":
+            calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
+            scratch_path = Path(args.scratch) if args.scratch else None
+            if calc_url:
+                with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
+                    if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
+                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                    summary = repair_player_ownership(
+                        conn, scratch_dir=scratch_path, calc_conn=calc_conn, dry_run=args.dry_run,
+                    )
+            else:
+                if not args.dry_run and not _has_agg_delete_privilege(conn):
+                    return _fail_missing_agg_privilege(args.mode, is_calc_conn=False)
+                summary = repair_player_ownership(
+                    conn, scratch_dir=scratch_path, dry_run=args.dry_run,
+                )
+            print(json.dumps(summary, indent=2, default=str))
+            return 0 if summary.get("status", "ok") == "ok" else 1
+
+        if args.mode == "repair-entities":
+            calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
+            if not calc_url and not args.dry_run and not _has_agg_delete_privilege(conn):
+                return _fail_missing_agg_privilege(args.mode, is_calc_conn=False)
+            fx_path = Path(args.opta_fixtures) if args.opta_fixtures else None
+            cleanup_fx = False
+            if fx_path is None and args.scratch:
+                try:
+                    from .ownership import _materialize_asset_if_needed
+
+                    fx_path, cleanup_fx = _materialize_asset_if_needed("opta_fixtures", Path(args.scratch), None)
+                except Exception:
+                    fx_path = None
+            try:
+                if calc_url:
+                    with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
+                        if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
+                            return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                        summary = repair_duplicate_entities(
+                            conn, calc_conn=calc_conn, dry_run=args.dry_run, opta_fixtures_path=fx_path,
+                        )
+                else:
+                    summary = repair_duplicate_entities(conn, dry_run=args.dry_run, opta_fixtures_path=fx_path)
+            finally:
+                if cleanup_fx and fx_path is not None:
+                    fx_path.unlink(missing_ok=True)
+            print(json.dumps(summary, indent=2, default=str))
+            return 0 if summary.get("status", "ok") == "ok" else 1
+
+        if args.mode in ("repair-incompatible-merges", "unmerge-false-positives"):
+            import tempfile
+
+            op_path = Path(args.opta_players) if args.opta_players else None
+            cleanup_op = False
+            tmp_op_dir: tempfile.TemporaryDirectory | None = None
+            if op_path is None:
+                if args.scratch and (Path(args.scratch) / "opta_players.parquet").is_file():
+                    op_path = Path(args.scratch) / "opta_players.parquet"
+                else:
+                    try:
+                        from .ownership import _materialize_asset_if_needed
+
+                        if args.scratch:
+                            mat_dir = Path(args.scratch)
+                        else:
+                            tmp_op_dir = tempfile.TemporaryDirectory(prefix="vega-panna-unmerge-")
+                            mat_dir = Path(tmp_op_dir.name)
+                        op_path, cleanup_op = _materialize_asset_if_needed("opta_players", mat_dir, None)
+                    except Exception:
+                        op_path = None
+            try:
+                summary = unmerge_incompatible_merges(
+                    conn, since=args.since, dry_run=args.dry_run, opta_players_path=op_path,
+                )
+            finally:
+                if cleanup_op and op_path is not None:
+                    op_path.unlink(missing_ok=True)
+                if tmp_op_dir is not None:
+                    tmp_op_dir.cleanup()
+            print(json.dumps(summary, indent=2, default=str))
+            return 0 if summary.get("status", "ok") == "ok" else 1
+
+        only = set(args.only) if args.only else None
+        if args.mode in ("identity", "dry-run"):
+            only = {"opta_fixtures.parquet"}
+        result = run_sync(
+            conn,
+            scratch_dir=Path(args.scratch) if args.scratch else None,
+            only=only,
+            force=args.force or (args.mode == "backfill"),
+            dry_run=args.dry_run or (args.mode == "dry-run"),
+        )
+        print(json.dumps(result, default=str))
+        return 0 if result.get("errors", 0) == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,6 +1,7 @@
 "use client";
 import React, { useMemo, useState } from "react";
 import { Segments, Skeleton } from "./UI.jsx";
+import SelectPill from "./SelectPill.jsx";
 import { Hint } from "./Hint.jsx";
 import { explain } from "../services/glossary.js";
 import {
@@ -21,16 +22,26 @@ import {
   toneClass,
 } from "./PlayerScoutCharts.jsx";
 import { RankingTrigger } from "./RankingDialog.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { useGlossary } from "../i18n/glossary-client.js";
+import { formatOrdinal } from "../i18n/engine.js";
+import { localizeMetricLabel, localizePositionBucket } from "../i18n/domain.js";
+import {
+  formatLocalizedNumber,
+  localizePeerGroup,
+  localizePlayerFamily,
+  localizeRoleProfile,
+} from "../i18n/details-client.js";
 import s from "./PlayerScout.module.css";
 
-const VIEWS = [
-  ["synthesis", "Synthèse du rôle"],
-  ["telemetry", "Télémétrie"],
-  ["distribution", "Distribution complète"],
+const VIEW_KEYS = [
+  ["synthesis", "player.adv.view.synthesis"],
+  ["telemetry", "player.adv.view.telemetry"],
+  ["distribution", "player.adv.view.distribution"],
 ];
-const UNITS = [
-  ["per90", "Par 90 min"],
-  ["total", "Totaux"],
+const UNIT_KEYS = [
+  ["per90", "player.mode.per90"],
+  ["total", "player.mode.total"],
 ];
 const MINUTES = [450, 900, 1350, 1800];
 const QUANTILES = [0.1, 0.25, 0.5, 0.75, 0.9];
@@ -45,6 +56,12 @@ function quantile(sorted, p) {
 const metricLabel = (key) => {
   const definition = SCOUT_METRICS[key];
   return definition.ratio ? `${definition.label} (%)` : definition.label;
+};
+
+const localizedMetricLabel = (key, t) => {
+  const definition = SCOUT_METRICS[key];
+  const base = localizeMetricLabel(key, t, definition?.label || key);
+  return definition?.ratio ? `${base} (%)` : base;
 };
 
 /** One ranked metric against the player's position cohort, or null when the
@@ -76,24 +93,35 @@ export function advancedMetric(profile, key, cohorts) {
 }
 
 function DistRow({ metric }) {
-  const format = (value) => fmt(value, metric.decimals, { unit: metric.unit });
+  const { t, td, lang, locale } = useI18n();
+  const glossary = useGlossary(lang);
+  const displayLabel = localizedMetricLabel(metric.key, t);
+  const hintText =
+    explain(SCOUT_METRICS[metric.key]?.label, glossary) ||
+    explain(metric.label, glossary) ||
+    (lang === "fr" ? SCOUT_METRICS[metric.key]?.description : null);
+  const format = (value) =>
+    formatLocalizedNumber(value, metric.decimals, locale, { unit: metric.unit });
   return (
     <div className={s.distRow}>
       <div className={s.distLabel}>
         <strong>
           <RankingTrigger target={{ type: "metric", key: metric.key }}>
-            {metric.label}
+            {displayLabel}
             {metric.unit ? "" : " / 90"}
           </RankingTrigger>
-          <Hint text={explain(metric.label) || SCOUT_METRICS[metric.key]?.description} label={metric.label} />
+          <Hint text={hintText} label={displayLabel} />
         </strong>
         <small>
-          Médiane {format(metric.dist[2])} · {ordinal(metric.rank)} sur{" "}
-          {metric.peers}
-          {metric.inverted ? " · moins = mieux" : ""}
+          {td("player.adv.distSub", {
+            median: format(metric.dist[2]),
+            rank: formatOrdinal(metric.rank, lang),
+            peers: formatLocalizedNumber(metric.peers, 0, locale),
+            inverted: metric.inverted ? td("player.stats.lowerIsBetter") : "",
+          })}
         </small>
       </div>
-      <DistributionStrip metric={metric} />
+      <DistributionStrip metric={{ ...metric, label: displayLabel }} />
       <span className={s.distValue}>{format(metric.value)}</span>
       <PercentileBadge value={metric.percentile} />
     </div>
@@ -113,6 +141,7 @@ function Panel({ title, text, children, body = true }) {
 }
 
 function Synthesis({ profile, cohorts, sections, metrics }) {
+  const { td } = useI18n();
   const roles = roleAssessments(profile, cohorts).filter(
     (role) => role.value != null,
   );
@@ -125,7 +154,7 @@ function Synthesis({ profile, cohorts, sections, metrics }) {
       color: "var(--mq-series-1)",
     },
     {
-      name: "Médiane du poste (P50)",
+      name: td("player.adv.posMedianP50"),
       values: Object.fromEntries(roles.map((role) => [role.id, 50])),
       dashed: true,
     },
@@ -139,8 +168,8 @@ function Synthesis({ profile, cohorts, sections, metrics }) {
     <>
       <div className={s.cols2}>
         <Panel
-          title="Empreinte du rôle"
-          text="Indices de rôle sur 100, face à la médiane du poste"
+          title={td("player.adv.footprint")}
+          text={td("player.adv.footprintSub")}
         >
           {roles.length ? (
             <>
@@ -149,7 +178,7 @@ function Synthesis({ profile, cohorts, sections, metrics }) {
                   <RadarChart
                     axes={roles.map((role) => ({
                       key: role.id,
-                      label: role.label,
+                      label: localizeRoleProfile(role.id, td, role.label),
                     }))}
                     series={series}
                     size={400}
@@ -161,7 +190,7 @@ function Synthesis({ profile, cohorts, sections, metrics }) {
               <ul className={s.roles} style={{ marginTop: 14 }}>
                 {roles.map((role) => (
                   <li key={role.id}>
-                    <span>{role.label}</span>
+                    <span>{localizeRoleProfile(role.id, td, role.label)}</span>
                     <b>{Math.round(role.value)}</b>
                     <div>
                       <PercentileBar value={Math.round(role.value)} />
@@ -171,15 +200,12 @@ function Synthesis({ profile, cohorts, sections, metrics }) {
               </ul>
             </>
           ) : (
-            <p className={s.note}>
-              Les indicateurs de ce poste ne couvrent pas tous les matchs joués
-              : aucun indice de rôle n’est calculable.
-            </p>
+            <p className={s.note}>{td("player.adv.noRoleCalc")}</p>
           )}
         </Panel>
         <Panel
-          title="Distribution du poste"
-          text="Bande P25–P75 · trait : médiane"
+          title={td("player.adv.posDist")}
+          text={td("player.adv.posDistSub")}
           body={false}
         >
           <div className={s.distRows}>
@@ -188,7 +214,7 @@ function Synthesis({ profile, cohorts, sections, metrics }) {
                 <DistRow key={metric.key} metric={metric} />
               ))
             ) : (
-              <p className={s.panelBody}>Aucun indicateur classable.</p>
+              <p className={s.panelBody}>{td("player.overview.noRankable")}</p>
             )}
           </div>
         </Panel>
@@ -198,6 +224,8 @@ function Synthesis({ profile, cohorts, sections, metrics }) {
 }
 
 function Telemetry({ sections, metrics, unit }) {
+  const { t, td, lang, locale } = useI18n();
+  const glossary = useGlossary(lang);
   return (
     <div className={s.pillarsWrap}>
       <div className={s.pillars}>
@@ -210,18 +238,31 @@ function Telemetry({ sections, metrics, unit }) {
             items.reduce((sum, item) => sum + item.percentile, 0) /
               items.length,
           );
+          const sectionTitle = localizePlayerFamily(
+            section.id || section.title,
+            td,
+            section.title,
+          );
           return (
             <section
               className={s.pillar}
               key={section.id}
-              aria-label={section.title}
+              aria-label={sectionTitle}
             >
               <div className={s.pillarHead}>
-                <strong>{section.title}</strong>
-                <PercentileBadge value={average} label={`Moy. P${average}`} />
+                <strong>{sectionTitle}</strong>
+                <PercentileBadge
+                  value={average}
+                  label={td("player.adv.avgP", { value: average })}
+                />
               </div>
               <div className={s.tiles}>
                 {items.map((item) => {
+                  const displayLabel = localizedMetricLabel(item.key, t);
+                  const hintText =
+                    explain(SCOUT_METRICS[item.key]?.label, glossary) ||
+                    explain(item.label, glossary) ||
+                    (lang === "fr" ? SCOUT_METRICS[item.key]?.description : null);
                   const value =
                     unit === "total" && !item.unit ? item.total : item.value;
                   return (
@@ -229,22 +270,23 @@ function Telemetry({ sections, metrics, unit }) {
                       className={`${s.tile} ${toneClass(item.percentile)}`}
                       key={item.key}
                     >
-                      <span title={item.label}>
-                        {item.label}
-                        <Hint text={explain(item.label) || SCOUT_METRICS[item.key]?.description} label={item.label} />
+                      <span title={displayLabel}>
+                        {displayLabel}
+                        <Hint text={hintText} label={displayLabel} />
                       </span>
                       <div className={s.tileFoot}>
                         <strong>
-                          {fmt(
+                          {formatLocalizedNumber(
                             value,
                             unit === "total" && !item.unit
                               ? SCOUT_METRICS[item.key].decimals || 0
                               : item.decimals,
+                            locale,
                             { unit: item.unit },
                           )}
                         </strong>
                         <small>
-                          <b>P{item.percentile}</b> · {ordinal(item.rank)}/
+                          <b>P{item.percentile}</b> · {formatOrdinal(item.rank, lang)}/
                           {item.peers}
                         </small>
                       </div>
@@ -261,6 +303,7 @@ function Telemetry({ sections, metrics, unit }) {
 }
 
 function Distribution({ sections, metrics }) {
+  const { td } = useI18n();
   const [family, setFamily] = useState("all");
   const [sort, setSort] = useState("family");
   const grouped = sort === "family";
@@ -278,25 +321,30 @@ function Distribution({ sections, metrics }) {
     <>
       <div className={s.toolbar}>
         <Segments
-          label="Famille d’indicateurs"
+          label={td("player.adv.familyAria")}
           value={family}
           onChange={setFamily}
           items={[
-            ["all", "Tout"],
-            ...sections.map((section) => [section.id, section.title]),
+            ["all", td("player.adv.all")],
+            ...sections.map((section) => [
+              section.id,
+              localizePlayerFamily(section.id || section.title, td, section.title),
+            ]),
           ]}
         />
-        <label className={s.control} style={{ display: "flex", gap: 8 }}>
-          Tri
-          <select
+        <div className={s.control} style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <span>{td("player.adv.sort")}</span>
+          <SelectPill
+            label={td("player.adv.sort")}
             value={sort}
-            onChange={(event) => setSort(event.target.value)}
-          >
-            <option value="family">Par famille</option>
-            <option value="desc">Centile décroissant</option>
-            <option value="asc">Centile croissant</option>
-          </select>
-        </label>
+            onChange={setSort}
+            options={[
+              { value: "family", label: td("player.adv.sortFamily") },
+              { value: "desc", label: td("player.adv.sortDesc") },
+              { value: "asc", label: td("player.adv.sortAsc") },
+            ]}
+          />
+        </div>
       </div>
       <section className={s.panel}>
         <div className={s.distRows}>
@@ -305,7 +353,13 @@ function Distribution({ sections, metrics }) {
               {grouped &&
                 (index === 0 ||
                   rows[index - 1].section.id !== metric.section.id) && (
-                  <div className={s.distGroup}>{metric.section.title}</div>
+                  <div className={s.distGroup}>
+                    {localizePlayerFamily(
+                      metric.section.id || metric.section.title,
+                      td,
+                      metric.section.title,
+                    )}
+                  </div>
                 )}
               <DistRow metric={metric} />
             </React.Fragment>
@@ -323,6 +377,7 @@ export default function PlayerAdvancedStats({
   onMinMinutes,
   ready = true,
 }) {
+  const { t, td, locale } = useI18n();
   const [view, setView] = useState("synthesis");
   const [unit, setUnit] = useState("per90");
   const role = profile.role;
@@ -347,56 +402,65 @@ export default function PlayerAdvancedStats({
   const peers = cohort?.profiles.length || 0;
   const enoughMinutes = profile.minutes >= minMinutes;
   const enoughPeers = peers >= cohorts.minPeers;
+  const peersLabel = role?.peers ? localizePeerGroup(role, td) : "";
   return (
-    <section className={s.advanced} aria-label="Statistiques avancées">
+    <section className={s.advanced} aria-label={td("player.adv.aria")}>
       <div className={s.panelHead}>
         <div>
-          <h2>Stats avancées</h2>
-          <p>
-            Centiles, rangs et distributions par 90 minutes face aux joueurs du
-            même poste, sur les compétitions et dates sélectionnées.
-          </p>
+          <h2>{td("player.tab.advanced")}</h2>
+          <p>{td("player.adv.lead")}</p>
         </div>
       </div>
-      <div className={s.context} role="group" aria-label="Référentiel">
+      <div className={s.context} role="group" aria-label={td("player.adv.refAria")}>
         <div className={s.control}>
-          Poste évalué
-          <strong>{role?.label || "Poste inconnu"}</strong>
+          {td("player.adv.evalPos")}
+          <strong>
+            {role?.label
+              ? localizePositionBucket(role.label, t)
+              : td("player.posPitch.unknown")}
+          </strong>
         </div>
-        <label className={s.control}>
-          Minutes minimum
-          <select
-            value={minMinutes}
-            onChange={(event) => onMinMinutes(Number(event.target.value))}
-          >
-            {[...new Set([...MINUTES, minMinutes])]
-              .sort((a, b) => a - b)
-              .map((value) => (
-                <option key={value} value={value}>
-                  {value} min
-                </option>
-              ))}
-          </select>
-        </label>
         <div className={s.control}>
-          Unité
+          <span>{td("player.cohort.minMinutes")}</span>
+          <SelectPill
+            label={td("player.cohort.minMinutes")}
+            value={minMinutes}
+            onChange={(value) => onMinMinutes(Number(value))}
+            options={[...new Set([...MINUTES, minMinutes])]
+              .sort((a, b) => a - b)
+              .map((value) => ({
+                value,
+                label: `${value} min`,
+              }))}
+          />
+        </div>
+        <div className={s.control}>
+          {td("player.adv.unit")}
           <Segments
-            label="Unité des valeurs"
+            label={td("player.adv.unitAria")}
             value={unit}
             onChange={setUnit}
-            items={UNITS}
+            items={UNIT_KEYS.map(([id, key]) => [id, td(key)])}
           />
         </div>
         <div className={s.sample}>
           <span>
             {ready ? (
               <>
-                Échantillon : <b>{peers} joueurs</b>
+                {td("player.adv.samplePrefix")}
+                <b>
+                  {td("player.adv.samplePlayers", {
+                    count: formatLocalizedNumber(peers, 0, locale),
+                  })}
+                </b>
               </>
             ) : (
-              "Échantillon en cours de chargement"
+              td("player.adv.sampleLoading")
             )}
-            {role?.peers ? ` · ${role.peers}` : ""} · {minMinutes} min minimum
+            {peersLabel ? ` · ${peersLabel}` : ""}
+            {td("player.adv.minSuffix", {
+              min: formatLocalizedNumber(minMinutes, 0, locale),
+            })}
           </span>
           <span className={s.scale}>
             P0
@@ -406,31 +470,31 @@ export default function PlayerAdvancedStats({
         </div>
       </div>
       {!ready ? (
-        <Skeleton label="Chargement de la cohorte du poste…" lines={2} />
+        <Skeleton label={td("player.adv.loadingCohort")} lines={2} />
       ) : !role ? (
-        <p className={s.notice}>
-          Le poste de ce joueur n’est pas renseigné : aucune cohorte de
-          comparaison n’est disponible.
-        </p>
+        <p className={s.notice}>{td("player.adv.noPosition")}</p>
       ) : !enoughMinutes ? (
         <p className={s.notice}>
-          {profile.minutes} minutes jouées sur la période : un classement fiable
-          demande au moins {minMinutes} minutes.
+          {td("player.adv.tooFewMinutes", {
+            minutes: formatLocalizedNumber(profile.minutes, 0, locale),
+            min: formatLocalizedNumber(minMinutes, 0, locale),
+          })}
         </p>
       ) : !enoughPeers ? (
         <p className={s.notice}>
-          {peers} joueurs comparables seulement : il en faut au moins{" "}
-          {cohorts.minPeers}. Élargissez les compétitions ou baissez le minimum
-          de minutes.
+          {td("player.adv.tooFewPeers", {
+            peers: formatLocalizedNumber(peers, 0, locale),
+            minPeers: formatLocalizedNumber(cohorts.minPeers, 0, locale),
+          })}
         </p>
       ) : (
         <>
           <div className={s.subnav}>
             <Segments
-              label="Vue des statistiques avancées"
+              label={td("player.adv.viewAria")}
               value={view}
               onChange={setView}
-              items={VIEWS}
+              items={VIEW_KEYS.map(([id, key]) => [id, td(key)])}
             />
             <ToneLegend />
           </div>
@@ -448,11 +512,7 @@ export default function PlayerAdvancedStats({
           {view === "distribution" && (
             <Distribution sections={sections} metrics={metrics} />
           )}
-          <p className={s.note}>
-            Un indicateur n’est classé que s’il est renseigné sur tous les
-            matchs joués ; les xA ne sont pas classés, faute de valeurs nulles
-            dans les données.
-          </p>
+          <p className={s.note}>{td("player.adv.footnote")}</p>
         </>
       )}
     </section>

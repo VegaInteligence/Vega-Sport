@@ -305,13 +305,18 @@ const norm = (label) =>
     .toLowerCase();
 
 /** The sentence for a value's name, or null when the glossary does not hold it. */
-export function explain(label) {
+export function explain(label, translated = null) {
   const key = norm(label);
   if (!key) return null;
-  if (TERMS[key]) return TERMS[key];
-  for (const [suffix, tail] of SUFFIXES) {
+  const dict = translated?.terms;
+  const lookup = (k) => (dict && dict[k]) || TERMS[k] || null;
+  const direct = lookup(key);
+  if (direct) return direct;
+  const suffixMap = translated?.suffixes;
+  for (const [suffix, frTail] of SUFFIXES) {
     if (key.endsWith(suffix)) {
-      const base = TERMS[key.slice(0, -suffix.length).trim()];
+      const base = lookup(key.slice(0, -suffix.length).trim());
+      const tail = (suffixMap && suffixMap[suffix]) || frTail;
       if (base) return /[.!?]$/.test(base) ? `${base}${tail}` : `${base}.${tail}`;
     }
   }

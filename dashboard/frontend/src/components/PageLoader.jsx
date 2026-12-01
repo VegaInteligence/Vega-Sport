@@ -2,10 +2,12 @@
 import React, { useState } from "react";
 import styles from "./PageLoader.module.css";
 import { MARK } from "../brand-mark.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 
 // The logo, the asterisk alone, inlined so the loading screen needs no image request
 // (src/brand-mark.js).
 export default function PageLoader({ overlay = false }) {
+  const { t } = useI18n();
   const [spark, setSpark] = useState(0);
   const follow = (event) => {
     if (event.pointerType !== "mouse") return;
@@ -33,7 +35,7 @@ export default function PageLoader({ overlay = false }) {
         <button
           type="button"
           className={styles.control}
-          aria-label="Faire scintiller le logo Vega"
+          aria-label={t("notFound.sparkLogoAria")}
           onPointerMove={follow}
           onPointerLeave={reset}
           onPointerCancel={reset}
@@ -53,7 +55,7 @@ export default function PageLoader({ overlay = false }) {
           </span>
         </button>
         <span role="status" className={styles.status}>
-          Chargement…
+          {t("ui.loading")}
         </span>
       </div>
     </div>

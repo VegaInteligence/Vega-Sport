@@ -43,19 +43,23 @@ import {
   readResponse,
   readValidator,
   resolveEditions,
+  scopeVersion,
   scopeWhere,
+  versionGate,
+  versionParam,
 } from "../publication.mjs";
 import { fixture, forecastOf } from "./matches.mjs";
 import { appearanceRecord } from "./performance.mjs";
+import { presentHome } from "../home-presentation.mjs";
 
 // The European club cups (a competition's nature, not an editorial choice).
 export const HOME_UEFA = EUROPE_FOCUS.slice(7).map(({ id }) => id);
 // Upcoming matches the common read offers: more than five, so that a match leaving at
 // kick-off or taken by a favourite still leaves the five places filled.
 export const UPCOMING_OFFERED = 12;
-// The common read: fresh for 60 s, then served stale for 5 minutes while CloudFront
+// The common read: fresh for 60–300 s (dynamic from next_change), then served stale for 1 hour while CloudFront
 // computes it again, and for a day if that fails.
-export const HOME_STALE = { revalidate: 300, error: 86400 };
+export const HOME_STALE = { revalidate: 3600, error: 86400 };
 // The order of the offered upcoming matches: v1's editorial weight. Switching to v2 is
 // "weight2 DESC NULLS LAST,kickoff,id" (VI-48, after the user validates it).
 const HIGHLIGHT_ORDER = "editorial_weight DESC,kickoff,id";
@@ -112,7 +116,7 @@ const oneRow = (sql) => `(SELECT to_jsonb(r) FROM (${sql}) r)`;
 const IDENT = (prefix) => new RegExp(`^${prefix}_(?:[A-Za-z0-9]{6}|v\\d{7})$`);
 
 export function parseHomeRead(params, { personal = false } = {}) {
-  validateParams(params, ["season", "league", "leagues", "generation", "archive", ...(personal ? ["personalTeams", "personalPlayers"] : [])]);
+  validateParams(params, ["season", "league", "leagues", "generation", "archive", ...(personal ? ["personalTeams", "personalPlayers"] : ["v"])]);
   const scope = parseReadScope(params);
   if (params.has("archive") && !["0", "1"].includes(params.get("archive"))) reject(400, "Période invalide.");
   const identifiers = (key, prefix) => {
@@ -193,12 +197,23 @@ WITH publication AS MATERIALIZED (${publication}),
 lists AS MATERIALIZED (${LISTS}),
 rules AS MATERIALIZED (SELECT * FROM api.home_rules_v1),
 rules2 AS MATERIALIZED (SELECT * FROM api.home_rules_v2),
-${weekSql(fixtureScope, fence, instant, filters.archive)}, league_sides AS MATERIALIZED (
+${weekSql(fixtureScope, fence, instant, filters.archive)},
+dirty AS MATERIALIZED (
+ SELECT competition_season_id FROM api.dirty_editions WHERE competition_season_id=ANY(${ids}::int[])
+), clean_ranked AS (
+ SELECT e.league_id,e.team_id,e.name,e.image_url,e.scheduled,e.played,e.points,e.goals_for,e.goals_against,
+ e.clean_sheets,e.streak,e.results,e.cumulative,e.difference,e.form,
+ row_number() OVER(PARTITION BY e.league_id ORDER BY e.points DESC,e.difference DESC,e.goals_for DESC,${normalizedSql("e.name")},e.name COLLATE "C",e.team_id)::int rank
+ FROM api.edition_table_form e
+ WHERE ${inScope("e")} AND NOT EXISTS(SELECT 1 FROM dirty d WHERE d.competition_season_id=e.competition_season_id)
+ AND (e.league_id=ANY(${simpleLeagues}) OR e.league_id=ANY(${uefa}))${fence}
+), league_sides AS MATERIALIZED (
  SELECT f.*,s.team_id,s.name,s.image_url,s.gf,s.ga,
  (f.status='finished' AND ${scoreSql("f.score_home")} AND ${scoreSql("f.score_away")}) scored
  FROM fixtures f CROSS JOIN LATERAL (VALUES(f.home_team_id,f.home_name,f.home_image_url,f.score_home,f.score_away),
  (f.away_team_id,f.away_name,f.away_image_url,f.score_away,f.score_home)) s(team_id,name,image_url,gf,ga)
- WHERE (f.league_id=ANY(${simpleLeagues}) OR ${leaguePhase("f")}) AND f.home_team_id IS NOT NULL AND f.away_team_id IS NOT NULL AND f.home_team_id<>f.away_team_id
+ WHERE EXISTS(SELECT 1 FROM dirty d WHERE d.competition_season_id=f.competition_season_id)
+ AND (f.league_id=ANY(${simpleLeagues}) OR ${leaguePhase("f")}) AND f.home_team_id IS NOT NULL AND f.away_team_id IS NOT NULL AND f.home_team_id<>f.away_team_id
 ), league_teams AS (
  SELECT DISTINCT ON(league_id,team_id) league_id,team_id,name,image_url,count(*) OVER(PARTITION BY league_id,team_id)::int scheduled
  FROM league_sides ORDER BY league_id,team_id,day NULLS LAST,id
@@ -210,7 +225,7 @@ ${weekSql(fixtureScope, fence, instant, filters.archive)}, league_sides AS MATER
 ), game_history AS (
  SELECT g.*,sum(points) OVER(PARTITION BY league_id,team_id ORDER BY game_number) cumulative FROM game_points g
 ), league_records AS (
- SELECT league_id,team_id,count(*)::int played,sum(points)::int points,sum(gf) goals_for,sum(ga) goals_against,
+ SELECT league_id,team_id,count(*)::int played,sum(points)::int points,sum(gf)::int goals_for,sum(ga)::int goals_against,
  count(*) FILTER(WHERE ga=0)::int clean_sheets,array_agg(outcome ORDER BY game_number) results,
  array_agg(cumulative ORDER BY game_number) cumulative,
  (count(*)-coalesce(max(game_number) FILTER(WHERE outcome<>'W'),0))::int streak
@@ -221,9 +236,15 @@ ${weekSql(fixtureScope, fence, instant, filters.archive)}, league_sides AS MATER
  coalesce(r.results,ARRAY[]::text[]) results,coalesce(r.cumulative,ARRAY[]::bigint[]) cumulative,
  coalesce(r.goals_for-r.goals_against,0) difference,coalesce(r.results[greatest(1,r.played-4):r.played],ARRAY[]::text[]) form
  FROM league_teams t LEFT JOIN league_records r USING(league_id,team_id)
-), ranked AS MATERIALIZED (
- SELECT r.*,row_number() OVER(PARTITION BY league_id ORDER BY points DESC,difference DESC,goals_for DESC,${normalizedSql("r.name")},r.name COLLATE "C",team_id)::int rank
+), dirty_ranked AS (
+ SELECT r.league_id,r.team_id,r.name,r.image_url,r.scheduled,r.played,r.points,r.goals_for,r.goals_against,
+ r.clean_sheets,r.streak,r.results,r.cumulative,r.difference,r.form,
+ row_number() OVER(PARTITION BY r.league_id ORDER BY r.points DESC,r.difference DESC,r.goals_for DESC,${normalizedSql("r.name")},r.name COLLATE "C",r.team_id)::int rank
  FROM league_rows r
+), ranked AS MATERIALIZED (
+ SELECT league_id,team_id,name,image_url,scheduled,played,points,goals_for,goals_against,clean_sheets,streak,results,cumulative,difference,form,rank FROM clean_ranked
+ UNION ALL
+ SELECT league_id,team_id,name,image_url,scheduled,played,points,goals_for,goals_against,clean_sheets,streak,results,cumulative,difference,form,rank FROM dirty_ranked
 ), ranks AS MATERIALIZED (
  SELECT DISTINCT ON(team_id) * FROM ranked WHERE ${notCup()} ORDER BY team_id,league_id
 ), table_totals AS MATERIALIZED (
@@ -338,7 +359,7 @@ week_apps AS MATERIALIZED (
 ), streak AS MATERIALIZED (
  SELECT * FROM ranked WHERE streak>=3 AND ${notCup()} ORDER BY streak DESC,rank,league_id LIMIT 1
 ), defence_candidates AS (
- SELECT r.*,goals_against/played per_game FROM ranked r WHERE played>=5 AND ${notCup("r.league_id")}
+ SELECT r.*,r.goals_against::float8/r.played per_game FROM ranked r WHERE played>=5 AND ${notCup("r.league_id")}
 ), distinct_defences AS (
  SELECT DISTINCT ON(team_id) * FROM defence_candidates ORDER BY team_id,per_game,clean_sheets DESC,league_id,rank
 ), defences AS (SELECT * FROM distinct_defences ORDER BY per_game,clean_sheets DESC,league_id,rank LIMIT 3),
@@ -494,16 +515,34 @@ export function createHomeReadRoute(read, clock = Date.now) {
     if (!["GET", "HEAD"].includes(req.method)) reject(405, "Méthode non autorisée.");
     const filters = parseHomeRead(params),
       now = clock(),
-      periodKey = Math.floor(now / 60_000);
-    const validated = await readValidator(req, params, filters.scope, read, { periodKey, ttl: 60, stale: HOME_STALE });
+      periodKey = Math.floor(now / 300_000);
+    const baseTtl = filters.archive ? 3600 : 120;
+    const versioned = versionParam(params);
+    const gate = versioned
+      ? versionGate(req, params, await scopeVersion(read, `home-v2:${filters.archive ? 1 : 0}:${periodKey}`, filters.scope, now), {
+          ttl: baseTtl,
+          stale: HOME_STALE,
+        })
+      : null;
+    if (gate?.unchanged) return gate.unchanged;
+    const validated = versioned ? null : await readValidator(req, params, filters.scope, read, { periodKey, ttl: baseTtl, stale: HOME_STALE });
     if (validated) return validated;
     const { sql, values } = homeReadQuery(filters, params, now, await resolveEditions(read, filters.scope));
     const [snapshot] = await read(sql, values);
     checkReadGeneration(params, snapshot?.generation);
-    const data = homeReadRecord(snapshot);
-    if (data.period) data.period = { ...data.period, asOf: now };
+    const raw = homeReadRecord(snapshot);
+    if (raw.period) raw.period = { ...raw.period, asOf: now };
+    const data = presentHome(raw);
+    const deltaSec = snapshot?.next_change ? Math.floor((Date.parse(snapshot.next_change) - now) / 1000) : 300;
+    const ttl = filters.archive ? 3600 : Math.max(120, Math.min(300, Number.isFinite(deltaSec) ? deltaSec : 300));
     // A slightly old home rather than an error: served stale while computed again.
-    return readResponse(req, params, snapshot, data, { periodKey, maxBytes: 1024 * 1024, ttl: 60, stale: HOME_STALE });
+    return readResponse(req, params, snapshot, data, {
+      periodKey,
+      maxBytes: 1024 * 1024,
+      ttl,
+      stale: HOME_STALE,
+      ...(gate && { version: gate.version, etag: gate.etag }),
+    });
   };
 }
 
@@ -526,8 +565,8 @@ export function homeFavouritesQuery(filters, params, now, editions) {
     b = (value) => bindValue(values, value),
     publication = publicationSql(filters.scope, values);
   const season = b(editions.seasonId),
+    ids = b(editions.ids),
     seasonPin = (alias) => `${alias}.season_id=${season}::smallint`,
-    fixtureScope = `${seasonPin("f")} AND f.competition_season_id=ANY(${b(editions.ids)}::int[])`,
     // The favourites' upcoming matches and latest clubs, whatever the season shown: the
     // recent seasons' partitions only (season ids are start years).
     recent = (alias, years) => `${alias}.season_id>=${b(new Date(now).getUTCFullYear() - years)}::smallint`;
@@ -535,20 +574,44 @@ export function homeFavouritesQuery(filters, params, now, editions) {
   const instant = `${b(new Date(now).toISOString())}::timestamptz`,
     teams = `${b(filters.personalTeams)}::text[]`,
     players = `${b(filters.personalPlayers)}::text[]`;
+  // The followed players' ids, given to each read of their appearances as an array (FAILURE_MODES_OPTIMISATIONS.md,
+  // GH220): both branches of api.player_appearances (statistics rows, line-up rows without them) take it at their tables
+  // (player_match_stats_player_id_season_id, lineup_players_player_id). Only joined to the list, the line-up branch (an
+  // anti-join) could not take the id: the view was computed for whole seasons before the join, 14.7 million buffers for
+  // one player on a base of 240 000 appearances a season, and 503 after 8 s in production (GH #220). The keys become ids
+  // in this statement (followed_players): the ids and the appearances are read in one snapshot.
+  // « Vos joueurs » of the week (GH #220 reopened, FAILURE_MODES_OPTIMISATIONS.md GH220.4): the followed players'
+  // appearances are cut to the displayed week first (your_apps), then the fixtures of those matches only are read, by
+  // their ids, as appearanceJson does. Joined on the appearances of the whole season, the planner rebuilt api.fixtures for
+  // the season once an appearance (687 984 provider lookups for one player, 7 s a followed player on production).
+  const followedRows = "a.player_id=ANY(ARRAY(SELECT y.player_id FROM followed_players y WHERE y.player_id IS NOT NULL))";
   const sql = `/*vega:v2:home-favourites*/
 WITH publication AS MATERIALIZED (${publication}),
 rules AS MATERIALIZED (SELECT * FROM api.home_rules_v1),
-${weekSql(fixtureScope, fence, instant, filters.archive)},
+last_finished AS (
+ SELECT m.kickoff,m.local_day FROM api.season_finished_matches m
+ WHERE ${seasonPin("m")} AND m.competition_season_id=ANY(${ids}::int[])${fence} AND m.kickoff<=${instant}
+ ORDER BY m.kickoff DESC,m.match_id LIMIT 1
+), period AS MATERIALIZED (
+ SELECT p.* FROM api.home_period(${instant},(SELECT kickoff FROM last_finished),${filters.archive},(SELECT latest_week_days FROM rules)) p
+),
 followed_players AS MATERIALIZED (
- SELECT DISTINCT k player_key,api.internal_id('player',k) player_id FROM unnest(${players}) k
+ SELECT DISTINCT ON (player_id) player_key, player_id
+ FROM (
+  SELECT k AS player_key, api.internal_id('player', k) AS player_id
+  FROM unnest(${players}) k
+ ) r
+ WHERE player_id IS NOT NULL
+ ORDER BY player_id, (player_key = api.public_id('player', player_id)) DESC, player_key
 ), player_clubs AS MATERIALIZED (
  SELECT DISTINCT ON(y.player_id) y.player_key,a.team_id FROM followed_players y JOIN api.player_appearances a ON a.player_id=y.player_id
- WHERE ${seasonPin("a")} AND a.minutes>0 AND a.team_id IS NOT NULL AND a.date IS NOT NULL AND a.team_is_national IS NOT TRUE
+ WHERE ${followedRows} AND ${seasonPin("a")} AND a.minutes>0 AND a.team_id IS NOT NULL AND a.date IS NOT NULL AND a.team_is_national IS NOT TRUE
  AND (coalesce(a.country,'') NOT IN('INT','INT-2','UEFA','WORLD') OR a.league_id=ANY(${uefa}))
  ORDER BY y.player_id,a.date DESC,a.match_id DESC
 ), player_nations AS MATERIALIZED (
  SELECT DISTINCT ON(y.player_id) y.player_key,a.team_id FROM followed_players y JOIN api.player_appearances a ON a.player_id=y.player_id
- WHERE ${recent("a", 3)} AND a.team_is_national AND a.minutes>0 AND a.date IS NOT NULL ORDER BY y.player_id,a.date DESC,a.match_id DESC
+ WHERE ${followedRows} AND ${recent("a", 3)} AND a.team_is_national AND a.minutes>0 AND a.date IS NOT NULL
+ ORDER BY y.player_id,a.date DESC,a.match_id DESC
 ), favourite_rows AS (
  SELECT api.internal_id('team',k) team_id,1 strength,'club' reason,NULL::text player_key FROM unnest(${teams}) k
  UNION ALL SELECT team_id,2,'player_club',player_key FROM player_clubs
@@ -557,13 +620,22 @@ followed_players AS MATERIALIZED (
  SELECT team_id,api.public_id('team',team_id) team_key,min(strength) strength,(array_agg(reason ORDER BY strength))[1] reason,
  coalesce(array_agg(DISTINCT player_key) FILTER(WHERE player_key IS NOT NULL),'{}') players
  FROM favourite_rows WHERE team_id IS NOT NULL GROUP BY team_id
-), favourite_fixtures AS MATERIALIZED (
- SELECT f.*,v.team_key favourite,v.strength,
- row_number() OVER(PARTITION BY v.team_id ORDER BY f.kickoff_at,f.id) nth
- FROM favourites v JOIN api.fixtures f ON v.team_id IN(f.home_internal_id,f.away_internal_id)
+), favourite_fixtures_raw AS (
+ SELECT f.*,v.team_id fav_team_id,v.team_key favourite,v.strength
+ FROM favourites v JOIN api.fixtures f ON f.home_internal_id=v.team_id
  WHERE ${recent("f", 1)} AND f.status='not_started' AND f.kickoff_at>${instant}
  AND f.kickoff_at<=${instant}+make_interval(days=>(SELECT favourite_days FROM rules))
  AND coalesce(f.home_name,'')<>'' AND coalesce(f.away_name,'')<>''
+ UNION ALL
+ SELECT f.*,v.team_id fav_team_id,v.team_key favourite,v.strength
+ FROM favourites v JOIN api.fixtures f ON f.away_internal_id=v.team_id
+ WHERE ${recent("f", 1)} AND f.status='not_started' AND f.kickoff_at>${instant}
+ AND f.kickoff_at<=${instant}+make_interval(days=>(SELECT favourite_days FROM rules))
+ AND coalesce(f.home_name,'')<>'' AND coalesce(f.away_name,'')<>''
+ AND f.home_internal_id IS DISTINCT FROM f.away_internal_id
+), favourite_fixtures AS MATERIALIZED (
+ SELECT f.*,row_number() OVER(PARTITION BY f.fav_team_id ORDER BY f.kickoff_at,f.id) nth
+ FROM favourite_fixtures_raw f
 ), candidates AS (
  SELECT f.id,min(f.strength) strength,array_agg(DISTINCT f.favourite) favourites FROM favourite_fixtures f
  WHERE f.nth=1 OR f.kickoff_at<=${instant}+make_interval(days=>(SELECT upcoming_days FROM rules)) GROUP BY f.id
@@ -571,25 +643,36 @@ followed_players AS MATERIALIZED (
  SELECT DISTINCT ON(f.id) f.*,c.strength best_strength,c.favourites favourite_keys,extract(epoch FROM f.kickoff_at)*1000 time_ms,
  (f.kickoff_at AT TIME ZONE 'Europe/Paris')::date upcoming_day,(f.league_id=ANY(${uefa})) europe
  FROM candidates c JOIN favourite_fixtures f ON f.id=c.id ORDER BY f.id
-), your_matches AS MATERIALIZED (
- SELECT y.player_key,f.id match_key,a.date,a.minutes,a.grade,a.grade_z,a.goals,a.assists,
- CASE WHEN a.team_id=f.home_internal_id THEN f.away_team_id ELSE f.home_team_id END opponent_id,
- CASE WHEN a.team_id=f.home_internal_id THEN f.away_name ELSE f.home_name END opponent,
- CASE WHEN a.team_id=f.home_internal_id THEN f.score_home ELSE f.score_away END gf,
- CASE WHEN a.team_id=f.home_internal_id THEN f.score_away ELSE f.score_home END ga
+), your_apps AS MATERIALIZED (
+ SELECT y.player_key,a.season_id,a.match_id,a.team_id,a.date,a.minutes,a.grade,a.grade_z,a.goals,a.assists
  FROM followed_players y JOIN api.player_appearances a ON a.player_id=y.player_id
- JOIN api.fixtures f ON f.season_id=a.season_id AND f.match_id=a.match_id CROSS JOIN period p
- WHERE ${seasonPin("a")} AND a.date BETWEEN p.start_day AND p.end_day AND a.minutes>0
+ WHERE ${followedRows} AND ${seasonPin("a")} AND a.minutes>0
+ AND a.date BETWEEN (SELECT start_day FROM period) AND (SELECT end_day FROM period)
+), your_matches AS MATERIALIZED (
+ SELECT w.player_key,f.id match_key,w.date,w.minutes,w.grade,w.grade_z,w.goals,w.assists,
+ CASE WHEN w.team_id=f.home_internal_id THEN f.away_team_id ELSE f.home_team_id END opponent_id,
+ CASE WHEN w.team_id=f.home_internal_id THEN f.away_name ELSE f.home_name END opponent,
+ CASE WHEN w.team_id=f.home_internal_id THEN f.score_home ELSE f.score_away END gf,
+ CASE WHEN w.team_id=f.home_internal_id THEN f.score_away ELSE f.score_home END ga
+ FROM your_apps w JOIN api.fixtures f ON f.season_id=w.season_id AND f.match_id=w.match_id
+ WHERE ${seasonPin("f")} AND f.match_id=ANY(ARRAY(SELECT DISTINCT y.match_id FROM your_apps y))
 ), your_clubs AS MATERIALIZED (
  SELECT DISTINCT ON(y.player_id) y.player_key,y.player_id,a.player_name,a.image_url,a.team_id,a.team
  FROM followed_players y JOIN api.player_appearances a ON a.player_id=y.player_id
- WHERE ${recent("a", 2)} AND a.minutes>0 AND a.team_id IS NOT NULL AND a.date IS NOT NULL AND a.team_is_national IS NOT TRUE
+ WHERE ${followedRows} AND ${recent("a", 2)} AND a.minutes>0 AND a.team_id IS NOT NULL AND a.date IS NOT NULL AND a.team_is_national IS NOT TRUE
  ORDER BY y.player_id,a.date DESC,a.match_id DESC
 ), your_next AS MATERIALIZED (
- SELECT c.player_key,n.* FROM your_clubs c CROSS JOIN LATERAL (
- SELECT f.id,extract(epoch FROM f.kickoff_at)*1000 time_ms,f.league_id,f.home_team_id,f.home_name,f.away_team_id,f.away_name
- FROM api.fixtures f WHERE ${recent("f", 1)} AND c.team_id IN(f.home_internal_id,f.away_internal_id) AND f.status='not_started' AND f.kickoff_at>${instant}
- ORDER BY f.kickoff_at,f.id LIMIT 1) n
+ SELECT c.player_key,n.id,n.time_ms,n.league_id,n.home_team_id,n.home_name,n.away_team_id,n.away_name FROM your_clubs c CROSS JOIN LATERAL (
+  SELECT u.id,u.time_ms,u.league_id,u.home_team_id,u.home_name,u.away_team_id,u.away_name FROM (
+   (SELECT f.id,f.kickoff_at,extract(epoch FROM f.kickoff_at)*1000 time_ms,f.league_id,f.home_team_id,f.home_name,f.away_team_id,f.away_name
+    FROM api.fixtures f WHERE ${recent("f", 1)} AND f.home_internal_id=c.team_id AND f.status='not_started' AND f.kickoff_at>${instant}
+    ORDER BY f.kickoff_at,f.id LIMIT 1)
+   UNION ALL
+   (SELECT f.id,f.kickoff_at,extract(epoch FROM f.kickoff_at)*1000 time_ms,f.league_id,f.home_team_id,f.home_name,f.away_team_id,f.away_name
+    FROM api.fixtures f WHERE ${recent("f", 1)} AND f.away_internal_id=c.team_id AND f.status='not_started' AND f.kickoff_at>${instant}
+    ORDER BY f.kickoff_at,f.id LIMIT 1)
+  ) u ORDER BY u.kickoff_at,u.id LIMIT 1
+ ) n
 )
 SELECT publication.*,
  (SELECT CASE WHEN start_day IS NULL THEN null ELSE jsonb_build_object('start',start_day,'end',end_day,'latest',latest) END FROM period) period,
@@ -640,7 +723,7 @@ export function createHomeFavouritesRoute(read, clock = Date.now) {
     if (!["GET", "HEAD"].includes(req.method)) reject(405, "Méthode non autorisée.");
     const filters = parseHomeRead(params, { personal: true }),
       now = clock(),
-      periodKey = Math.floor(now / 60_000);
+      periodKey = Math.floor(now / 300_000);
     if (!filters.personalTeams.length && !filters.personalPlayers.length) reject(400, "Favoris manquants.");
     const validated = await readValidator(req, params, filters.scope, read, { periodKey, personal: true });
     if (validated) return validated;
@@ -662,7 +745,7 @@ export function createHomeFavouritesRoute(read, clock = Date.now) {
 const COUNTRY = /^[A-Z]{3}$/;
 
 export function parseHomeLocal(params) {
-  validateParams(params, ["season", "country", "generation"]);
+  validateParams(params, ["season", "country", "generation", "v"]);
   const { season } = parseReadScope(params);
   const country = params.get("country");
   if (!COUNTRY.test(country || "")) reject(400, "Pays invalide.");
@@ -670,8 +753,10 @@ export function parseHomeLocal(params) {
 }
 
 // The country's competitions of the season, the highest level first (a league before a cup at equal level).
+// Also returns e.season_id so createHomeLocalRoute skips a separate resolveEditions round-trip (PERF-API-3).
 export const LOCAL_COMPETITIONS_SQL = `/*vega:v2:home-local-competitions*/
-SELECT e.league_id id,e.league_name name,e.country,e.kind,e.competition_season_id,e.is_current,l.level
+SELECT e.league_id id,e.league_name name,e.country,e.kind,e.competition_season_id,
+  (SELECT k.season_id FROM api.season_keys k WHERE k.season=$1) season_id,e.is_current,l.level
 FROM api.editions e LEFT JOIN api.league_levels l ON l.competition_id=e.league_id
 WHERE e.season=$1 AND e.country=$2
 ORDER BY l.level DESC NULLS LAST,${normalizedSql("e.league_name")},e.league_id,e.is_current DESC,e.competition_season_id DESC`;
@@ -743,17 +828,34 @@ export function createHomeLocalRoute(read, clock = Date.now) {
     if (!["GET", "HEAD"].includes(req.method)) reject(405, "Méthode non autorisée.");
     const filters = parseHomeLocal(params),
       now = clock(),
-      periodKey = Math.floor(now / 60_000);
-    const { competitions, tableEdition } = localCompetitions(await read(LOCAL_COMPETITIONS_SQL, [filters.season, filters.country]));
+      periodKey = Math.floor(now / 300_000);
+    const localRows = await read(LOCAL_COMPETITIONS_SQL, [filters.season, filters.country]);
+    const { competitions, tableEdition } = localCompetitions(localRows);
     // The scope: the country's competitions (none: an empty scope, still a publication to answer with).
     const scope = { season: filters.season, leagueIds: competitions.map((c) => c.id).sort() };
-    const validated = await readValidator(req, params, scope, read, { periodKey, ttl: 60, stale: HOME_STALE });
+    const versioned = versionParam(params);
+    const gate = versioned
+      ? versionGate(req, params, await scopeVersion(read, `home-local-v1:${filters.country}:${periodKey}`, scope, now), {
+          ttl: 120,
+          stale: HOME_STALE,
+        })
+      : null;
+    if (gate?.unchanged) return gate.unchanged;
+    const validated = versioned ? null : await readValidator(req, params, scope, read, { periodKey, ttl: 120, stale: HOME_STALE });
     if (validated) return validated;
-    const { sql, values } = homeLocalQuery({ scope }, params, now, await resolveEditions(read, scope), tableEdition);
+    const editions =
+      localRows.length && localRows[0].season_id != null
+        ? { seasonId: Number(localRows[0].season_id), ids: [...new Set(localRows.map((r) => Number(r.competition_season_id)))].sort((a, b) => a - b) }
+        : await resolveEditions(read, scope);
+    const { sql, values } = homeLocalQuery({ scope }, params, now, editions, tableEdition);
     const [snapshot] = await read(sql, values);
     checkReadGeneration(params, snapshot?.generation);
     return readResponse(req, params, snapshot, homeLocalRecord(snapshot, filters.country, competitions), {
-      periodKey, maxBytes: 512 * 1024, ttl: 60, stale: HOME_STALE,
+      periodKey,
+      maxBytes: 512 * 1024,
+      ttl: 120,
+      stale: HOME_STALE,
+      ...(gate && { version: gate.version, etag: gate.etag }),
     });
   };
 }

@@ -1,0 +1,19 @@
+# Les trois parts Python en local, 30 nov. 2026 : une part par PostgreSQL 18.6 créé vide (initdb), serveur en UTC,
+# shared_preload_libraries=pg_stat_statements, Node 24.18.0, Python 3.12 ; arbre du commit de cette preuve.
+
+python-1  tests listés=412  Ran 412 tests in 289.842s OK (skipped=1) template_base: 53 bases cloned in 40.5 s, template built in 2.8 s exit 0 in 292 s 
+python-2  tests listés=476  Ran 476 tests in 240.301s OK (skipped=5) template_base: 39 bases cloned in 38.7 s, template built in 2.4 s exit 0 in 242 s 
+python-3  tests listés=480  Ran 480 tests in 225.618s OK (skipped=3) template_base: 121 bases cloned in 46.0 s, template built in 2.4 s exit 0 in 228 s 
+
+Groupe Python entier : 1368 tests ; dans les trois parts : 1368 ; en double : 0 ; différences avec le groupe : 0
+
+Tests sautés (limites de ce poste, la CI les joue) :
+  test_image_identity.ImageIdentityTest.test_GH158_a_a_file_the_image_does_not_copy_changes_nothing : 'docker with a running daemon (BuildKit), for the build context'
+  test_image_identity.ImageIdentityTest.test_GH158_b_each_input_of_the_image_changes_it : 'docker with a running daemon (BuildKit), for the build context'
+  test_image_identity.ImageIdentityTest.test_GH158_c_docker_failing_stops_it : 'docker with a running daemon (BuildKit), for the build context'
+  test_image_identity.ImageIdentityTest.test_GH158_c_one_tree_one_identity : 'docker with a running daemon (BuildKit), for the build context'
+  test_image_refresh.WarmBuilderTest.test_GH158_g_a_warm_builder_reruns_apt_and_pip_only_when_the_argument_changes : 'VEGA_IMAGE_REFRESH_BUILDKIT=1 and docker'
+  test_statement_statistics.StatementStatisticsTest.test_GH171_l_an_administrator_without_the_secure_mode_is_refused_before_anything_is_sent : "VEGA_V2_PG_CONTAINER (the local server's container) and docker, to
+  test_statement_statistics.StatementStatisticsTest.test_GH171_m_an_administrator_under_the_group_s_settings_fails_cancels_and_retries_without_a_trace : "VEGA_V2_PG_CONTAINER (the local server's container) and 
+  test_statement_statistics.StatementStatisticsTest.test_GH171_n_a_superuser_sets_the_secure_mode_for_its_transaction : "VEGA_V2_PG_CONTAINER (the local server's container) and docker, to read the server's log"
+  test_schema.SchemaTests.test_optional_pgvector_dimension_and_hnsw : 'pgvector extension unavailable in local server'

@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
+import { defaultI18nStub, resolveI18nStub } from "./support/render-component.mjs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
@@ -59,7 +60,7 @@ function load(file, stubs) {
     .code.replace(/\bimport\((["'][^"']+["'])\)/g, "Promise.resolve(require($1))");
   const mod = { exports: {} };
   vm.runInThisContext("(function(require,module,exports,process){" + code + "\n})", { filename })(
-    (name) => (name in stubs ? stubs[name] : name in real ? real[name] : name.endsWith(".css") ? css : anyModule()),
+    (name) => (name in stubs ? stubs[name] : name in real ? real[name] : resolveI18nStub(name) || (name.endsWith(".css") ? css : anyModule())),
     mod, mod.exports, process,
   );
   return mod.exports;
@@ -120,6 +121,8 @@ const profileModule = load("components/PlayerSeasonProfile.jsx", {
   "../services/actor-reads.js": { actorReadParams: () => ({}) },
   "../services/compact-reads.js": { compactGeneration: () => "g", readCompact: async () => ({}) },
   "../services/resources.js": { cachedResource: () => undefined, primeResource: () => {}, useResource: () => ({ value: undefined }) },
+  // The published record's key and loader (GH129): the profile reads it through useResource, stubbed above.
+  "../services/player-prefetch.js": { playerRecordResource: (id) => [`player-record:${id}`, async () => null] },
   "../services/club-scout.js": { levelPeerClubs: () => null, useEuropeLevels: () => ({ status: "idle" }) },
   "../services/ballon-dor.js": { breakoutSignal: () => null, usePlayerPower: () => undefined, vegaParts: () => null },
   "../services/national-flags.js": { nationalFlagCode: () => null },
@@ -131,7 +134,11 @@ const profileModule = load("components/PlayerSeasonProfile.jsx", {
   "./ResearchUI.jsx": { BookmarkButton: record("BookmarkButton", Noop), ComparePlayerButton: record("ComparePlayerButton", Noop),
     MetricInfo: Noop, ResearchTabs: record("ResearchTabs", Noop) },
   "./PlayerScoutRail.jsx": { __esModule: true, default: record("PlayerScoutRail", (p) => e("div", null, p.actions)),
-    PlayerScoutStrip: record("PlayerScoutStrip", (p) => e("div", null, p.actions)) },
+    PlayerScoutStrip: record("PlayerScoutStrip", (p) => e("div", null, p.actions)),
+    // § 87: the head reads its facts once for the head and the tiles; the tiles go to the overview.
+    usePlayerScoutData: () => ({}), PlayerScoutTiles: Noop, PlayerScoutExtrasTiles: Noop, PlayerScoutExtrasHonours: Noop,
+    PlayerScoutExtras: ({ children }) => children },
+  "./BackLink.jsx": { __esModule: true, default: Noop },
   "./PlayerScoutOverview.jsx": { __esModule: true, default: record("PlayerScoutOverview", Noop), PlayerGames: record("PlayerGames", Noop),
     PlayerScoutCompare: Noop, PlayerScoutStats: Noop },
   "./PlayerPresenceCard.jsx": { __esModule: true, default: record("PlayerPresenceCard", Noop) },
@@ -213,6 +220,7 @@ const pageModule = load("views/PlayersPage.jsx", {
   "../components/UI.jsx": { Skeleton: record("Skeleton", Noop) },
   "../components/PlayerSeasonProfile.jsx": { __esModule: true, default: record("PlayerSeasonProfile", Noop) },
   "./PlayerMatchesPage.jsx": { __esModule: true, default: record("PlayerMatchesPage", Noop) },
+  "../i18n/I18nProvider.jsx": defaultI18nStub,
 });
 async function renderPage(statuses, view) {
   seen.length = 0;

@@ -11,7 +11,8 @@ from urllib.parse import urlparse
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from vega.normalize import normalize_family
-from vega.store import Store, connect_local, migrate
+from vega.store import Store, connect_local
+from template_base import fresh
 
 DSN = os.environ.get("VEGA_V2_CONCURRENCY_TEST_DSN")
 
@@ -31,7 +32,7 @@ class ConcurrentPublicationTest(unittest.TestCase):
             "SELECT to_regnamespace('core') IS NOT NULL OR to_regnamespace('agg') IS NOT NULL OR to_regnamespace('ops') IS NOT NULL"
         ).fetchone()[0]:
             raise RuntimeError("test DB must be empty")
-        migrate(cls.admin)
+        cls.admin = fresh(DSN, cls.admin)
         store = Store(cls.admin)
         league = normalize_family(
             "league", {"id": "l_111111", "name": "League", "season": "2025/2026"}
@@ -43,13 +44,13 @@ class ConcurrentPublicationTest(unittest.TestCase):
         home = {"id": "t_111111", "name": "Home"}
         away = {"id": "t_222222", "name": "Away"}
         cls.mids = []
-        for key in ("m_111111", "m_222222"):
+        for key, match_day in (("m_111111", "2026-01-01"), ("m_222222", "2026-01-15")):
             match = {
                 "id": key,
                 "home_team": home,
                 "away_team": away,
                 "status": "finished",
-                "date": "2026-01-01",
+                "date": match_day,
                 "score_home": 1,
                 "score_away": 0,
             }

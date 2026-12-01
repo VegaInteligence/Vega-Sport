@@ -7,6 +7,8 @@ import fs from "node:fs/promises";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { defaultI18nStub, resolveI18nStub } from "./support/render-component.mjs";
+import * as i18nEngine from "../dashboard/frontend/src/i18n/engine.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(path.join(root, "dashboard/package.json"));
@@ -29,8 +31,10 @@ async function load(file, stubs) {
   const mod = { exports: {} };
   vm.runInThisContext("(function(require,module,exports){" + code + "\n})", { filename })(
     (name) => {
-      if (!(name in stubs)) throw new Error("Unexpected import " + name);
-      return stubs[name];
+      if (name in stubs) return stubs[name];
+      const i18n = resolveI18nStub(name);
+      if (i18n) return i18n;
+      throw new Error("Unexpected import " + name);
     },
     mod,
     mod.exports,
@@ -85,6 +89,8 @@ async function standings(table, reads, source = "SportScore") {
     "../hooks/ResearchContext.jsx": { useResearch: () => null },
     "../services/standings-zones.js": await import("../dashboard/frontend/src/services/standings-zones.js"),
     "../services/competition-standings.js": await import("../dashboard/frontend/src/services/competition-standings.js"),
+    "../i18n/I18nProvider.jsx": defaultI18nStub,
+    "../i18n/engine.js": i18nEngine,
   };
   return (await load("dashboard/frontend/src/components/CompetitionStandings.jsx", stubs)).default;
 }
@@ -174,7 +180,7 @@ test("a match page asks for the served table and does not load the season's fixt
         matchResourceKey: (_manifest, kind, subject, ...rest) => [kind, subject.id, ...rest].join(":"),
         validateMatchPublication: () => {},
       },
-      "../season_data.js": { loadSeason: async () => ({}) },
+      "../services/season-snapshot-fixtures.js": { seasonSnapshotFixtures: async () => undefined },
       "../services/format.js": { seasonLabel: String },
       "../services/competition-selector.js": { competitionLabel: (c) => c.name },
       "./CompetitionStandings.jsx": {
@@ -200,4 +206,31 @@ test("a match page asks for the served table and does not load the season's fixt
   assert.equal(props.fixturesLoading, false);
   assert.deepEqual(props.matches, []);
   assert.deepEqual(props.highlightTeams.map((t) => t.id), ["t_aaaaaa", "t_bbbbbb"]);
+});
+
+test("R27 a European league phase computed from the results is shown (§ 65)", async () => {
+  const ucl = { id: "l_0bfbkO", name: "Champions League", seasons: ["2026/2027", "2025/2026", "2023/2024"] };
+  // 36 clubs after a match night: some have played five matches, the others four.
+  const phase = Array.from({ length: 36 }, (_, i) => ({
+    id: "t_" + String(i).padStart(6, "0"), name: i === 5 ? "Arsenal" : i === 7 ? "Borussia Dortmund" : "Club " + i,
+    imageUrl: null, position: i + 1, points: 36 - i, played: i % 2 ? 4 : 5, wins: 3, draws: 1, losses: 1,
+    goalsFor: 10, goalsAgainst: 5, difference: 5,
+  }));
+  const teams = [{ id: "t_000005", name: "Arsenal" }, { id: "t_000007", name: "Borussia Dortmund" }];
+  const reads = [];
+  let Standings = await standings({ name: "Champions League", rows: phase }, reads, "Vega");
+  let html = renderToStaticMarkup(e(Standings, { competition: ucl, season: "2026/2027", matches: [], served: true, highlightTeams: teams }));
+  assert.match(html, /standings-table/);
+  assert.match(html, /matchs pris en compte/);
+  assert.match(html, /<tr[^>]*data-match-team="true"[^>]*>(?:(?!<\/tr>).)*Arsenal/s);
+  assert.match(html, /<tr[^>]*data-match-team="true"[^>]*>(?:(?!<\/tr>).)*Borussia Dortmund/s);
+  assert.doesNotMatch(html, /indisponible/);
+  // A club with nine matches: not a league phase.
+  Standings = await standings({ name: "Champions League", rows: phase.map((row, i) => (i ? row : { ...row, played: 9 })) }, reads, "Vega");
+  html = renderToStaticMarkup(e(Standings, { competition: ucl, season: "2026/2027", matches: [], served: true }));
+  assert.doesNotMatch(html, /standings-table/);
+  // A season of groups (before 2024/2025): a table computed from the results is not UEFA's.
+  Standings = await standings({ name: "Champions League", rows: phase }, reads, "Vega");
+  html = renderToStaticMarkup(e(Standings, { competition: ucl, season: "2023/2024", matches: [], served: true }));
+  assert.doesNotMatch(html, /standings-table/);
 });

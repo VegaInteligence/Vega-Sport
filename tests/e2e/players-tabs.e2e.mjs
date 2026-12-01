@@ -3,7 +3,7 @@
 // (https://claude.ai/artifact/9QLiW66xkhhxN5FxLyCtLG, « Remplaçant + En forme »).
 //
 // Failure modes and expected outcomes:
-//  T1 Tabs: Performances · Remplaçant · Mes listes (or Mes listes first when the
+//  T1 Tabs: Performances · Remplaçant · Favoris (or Favoris first when the
 //     visitor has saved players, as today). No « Explorer », no « Indices ».
 //  T2 Old links: ?playersView=explore and ?playersView=indices open Performances, never a blank
 //     panel or an error.
@@ -108,8 +108,8 @@ try {
   // T1, T2
   let page = await open(desktop, {});
   const names = await tabs(page);
-  check("T1", "Performances, Remplaçant, Mes listes; no Explorer/Indices/En forme", names.join(" · "),
-    ["Performances", "Remplaçant", "Mes listes"].every((t) => names.includes(t)) && !names.some((t) => /Explorer|Indices|En forme/.test(t)));
+  check("T1", "Performances, Remplaçant, Favoris; no Explorer/Indices/En forme", names.join(" · "),
+    ["Performances", "Remplaçant", "Favoris"].every((t) => names.includes(t)) && !names.some((t) => /Explorer|Indices|En forme|Mes listes/.test(t)));
   await page.close();
   for (const legacy of ["explore", "indices"]) {
     page = await open(desktop, { playersView: legacy });

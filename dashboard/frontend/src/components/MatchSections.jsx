@@ -14,12 +14,27 @@ import {
   matchReadSource,
   matchResourceKey,
 } from "../services/match-resources.js";
+import { teamStatsFlagged } from "../services/match-tabs.js";
 import PlayerMetrics, { periodLabel } from "./PlayerMetrics.jsx";
 import { MATCH_SECTIONS, number, isNumber } from "../services/format.js";
 import { momentumSpells } from "../services/momentum.js";
 import { ShotMap, XgTimeline } from "./Charts.jsx";
 import { MatchLink } from "./MatchLink.jsx";
 import { Term } from "./Hint.jsx";
+import SelectPill from "./SelectPill.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeLiveLabel } from "../i18n/details-client.js";
+const SECTION_LABEL_KEYS = {
+  lineups: "match.section.lineups",
+  players: "match.section.players",
+  "players/halves": "match.section.playersHalves",
+  shots: "match.section.shots",
+  events: "match.section.events",
+  momentum: "match.section.momentum",
+  heatmaps: "match.section.heatmaps",
+  "advanced/network": "match.section.network",
+  h2h: "match.section.h2h",
+};
 const MATCH_ANALYSES = MATCH_SECTIONS.filter(([key]) =>
   [
     "lineups",
@@ -35,6 +50,7 @@ const MATCH_ANALYSES = MATCH_SECTIONS.filter(([key]) =>
 );
 export function Lineups({ payload }) {
   const f = useFootball();
+  const { td } = useI18n();
   return (
     <>
       <div className="lineup-grid">
@@ -44,7 +60,7 @@ export function Lineups({ payload }) {
           if (!lineup)
             return (
               <Empty key={side}>
-                Composition absente : {team.name || side}
+                {td("match.lineupMissing", { team: team.name || side })}
               </Empty>
             );
           return (
@@ -56,17 +72,17 @@ export function Lineups({ payload }) {
               </div>
               <p>
                 {lineup.confirmed === true
-                  ? "Composition confirmée"
+                  ? td("match.lineupConfirmed")
                   : lineup.confirmed === false
                     ? lineup.starters?.length || lineup.subs?.length
-                      ? "Composition prévisionnelle"
-                      : "Composition non renseignée"
-                    : "Confirmation non renseignée"}
+                      ? td("match.lineupForecast")
+                      : td("match.lineupUnknown")
+                    : td("match.confirmationUnknown")}
               </p>
               <div
                 className="formation-pitch"
                 role="img"
-                aria-label={`Placement des titulaires de ${team.name}`}
+                aria-label={td("match.startersPlacementAria", { team: team.name || "" })}
               >
                 <div className="formation-center" />
                 {(lineup.starters || [])
@@ -97,8 +113,8 @@ export function Lineups({ payload }) {
                   ))}
               </div>
               {[
-                ["starters", "Titulaires"],
-                ["subs", "Remplaçants"],
+                ["starters", td("match.starters")],
+                ["subs", td("match.subs")],
               ].map(([key, label]) => (
                 <details
                   className="data-record"
@@ -116,12 +132,12 @@ export function Lineups({ payload }) {
                         </span>
                         <span>{p.name}</span>
                         {p.player_id && (
-                          <Link
+                          <Link prefetch={false}
                             className="inline-link"
                             href={f.href("/joueurs/", { id: p.player_id })}
-                            aria-label={`Voir le profil de ${p.name}`}
+                            aria-label={td("match.viewPlayerProfileAria", { name: p.name })}
                           >
-                            Profil
+                            {td("match.profile")}
                           </Link>
                         )}
                       </div>
@@ -137,32 +153,30 @@ export function Lineups({ payload }) {
   );
 }
 export function TeamStats({ match, payload }) {
+  const { t, td } = useI18n();
   const periods = payload.periods || [],
     [selected, setSelected] = useState("");
   const period = periods.find((p) => p.period === selected) || periods[0];
-  if (!period) return <Empty>Statistiques absentes.</Empty>;
+  if (!period) return <Empty>{td("match.statsAbsent")}</Empty>;
   return (
     <>
-      {match.coverage?.teamStatsReliable === false && (
+      {teamStatsFlagged(match) && (
         <p className="notice notice-warning">
-          Statistiques d’équipe incohérentes ; interpréter ces données avec
-          prudence.
+          {td("match.statsInconsistentCaution")}
         </p>
       )}
-      <label>
-        Période
-        <select
-          aria-label="Période des statistiques"
+      <div className="select-field">
+        <span>{t("filters.period")}</span>
+        <SelectPill
+          label={td("match.statsPeriodAria")}
           value={period.period}
-          onChange={(e) => setSelected(e.target.value)}
-        >
-          {periods.map((p) => (
-            <option key={p.period} value={p.period}>
-              {p.period}
-            </option>
-          ))}
-        </select>
-      </label>
+          options={periods.map((p) => ({
+            value: p.period,
+            label: periodLabel(p.period, t) || p.period,
+          }))}
+          onChange={setSelected}
+        />
+      </div>
       <StructuredData value={period.groups || period} />
     </>
   );
@@ -174,65 +188,65 @@ export function PlayerStats({
   initialPlayer,
   initialPeriod,
 }) {
+  const { t, td } = useI18n();
   const players = Array.isArray(payload) ? payload : payload.players || [],
     [selected, setSelected] = useState(initialPlayer || ""),
     [period, setPeriod] = useState(initialPeriod || "");
   const row = players.find((p) => p.player?.id === selected) || players[0];
-  if (!row) return <Empty>Statistiques joueurs absentes.</Empty>;
+  if (!row) return <Empty>{td("match.playerStatsAbsent")}</Empty>;
   const periods = row.periods || [],
     chosen = periods.find((p) => p.period === period) || periods[0];
   return (
     <>
-      {match.coverage?.teamStatsReliable === false && (
+      {teamStatsFlagged(match) && (
         <p className="notice notice-warning">
-          Incohérences possibles dans les statistiques.
+          {td("match.possibleInconsistencies")}
         </p>
       )}
       <div className="table-toolbar">
-        <label>
-          Joueur
-          <select
-            aria-label="Joueur des statistiques"
+        <div className="select-field">
+          <span>{t("home.colPlayer")}</span>
+          <SelectPill
+            label={td("match.statsPlayerAria")}
             value={row.player.id}
-            onChange={(e) => {
-              setSelected(e.target.value);
+            options={players.map((p) => ({
+              value: p.player.id,
+              label: p.player.name,
+            }))}
+            onChange={(val) => {
+              setSelected(val);
               setPeriod("");
             }}
-          >
-            {players.map((p) => (
-              <option key={p.player.id} value={p.player.id}>
-                {p.player.name}
-              </option>
-            ))}
-          </select>
-        </label>
+          />
+        </div>
         {periods.length > 0 && (
-          <label>
-            Période
-            <select
-              aria-label="Mi-temps"
+          <div className="select-field">
+            <span>{t("filters.period")}</span>
+            <SelectPill
+              label={td("match.halfAria")}
               value={chosen.period}
-              onChange={(e) => setPeriod(e.target.value)}
-            >
-              {periods.map((p) => (
-                <option key={p.period} value={p.period}>
-                  {periodLabel(p.period)}
-                </option>
-              ))}
-            </select>
-          </label>
+              options={periods.map((p) => ({
+                value: p.period,
+                label: periodLabel(p.period, t),
+              }))}
+              onChange={setPeriod}
+            />
+          </div>
         )}
       </div>
-      <h3>{row.player.name} · toutes les métriques</h3>
+      <h3>{td("match.allMetricsTitle", { name: row.player.name })}</h3>
       <PlayerMetrics row={chosen || row} />
     </>
   );
 }
 export function normalizeShots(payload) {
   return (payload.periods || [])
-    .flatMap((p) => p.shots || [])
+    .flatMap((p) => (p.shots || []).map((s) => ({ ...s, period: p.period ?? null })))
     .map((s) => ({
       id: s.id,
+      period: s.period,
+      goalY: s.goal_crossed_y,
+      goalZ: s.goal_crossed_z,
       playerId: s.player?.id,
       playerName: s.player?.name,
       teamId: s.team_id,
@@ -259,6 +273,7 @@ export function normalizeShots(payload) {
     }));
 }
 export function Shots({ match, payload, onPlayer = () => {} }) {
+  const { t, td } = useI18n();
   const shots = normalizeShots(payload),
     normalized = { ...match, shots };
   // Vega's own reading of each chance, when the base has scored the match's shots.
@@ -273,16 +288,16 @@ export function Shots({ match, payload, onPlayer = () => {} }) {
         <table className="data-table">
           <thead>
             <tr>
-              <th><Term>Minute</Term></th>
-              <th><Term>Joueur</Term></th>
-              <th><Term>Événement</Term></th>
-              <th><Term>xG</Term></th>
+              <th><Term label="Minute">{t("report.minuteCol")}</Term></th>
+              <th><Term label="Joueur">{t("home.colPlayer")}</Term></th>
+              <th><Term label="Événement">{td("match.eventCol")}</Term></th>
+              <th><Term label="xG">xG</Term></th>
               {withVega && (
                 <th>
-                  <Term>xG Vega</Term>
+                  <Term label="xG Vega">{td("match.xgVega")}</Term>
                 </th>
               )}
-              <th><Term>xGOT</Term></th>
+              <th><Term label="xGOT">xGOT</Term></th>
             </tr>
           </thead>
           <tbody>
@@ -290,7 +305,7 @@ export function Shots({ match, payload, onPlayer = () => {} }) {
               <tr key={s.id || i}>
                 <td>{number(s.minute)}′</td>
                 <td>{s.playerName}</td>
-                <td>{s.isOwnGoal ? "CSC" : s.type}</td>
+                <td>{s.isOwnGoal ? td("match.ogCaps") : s.type}</td>
                 <td>{number(s.xg, 3)}</td>
                 {withVega && <td>{number(s.vegaXg, 3)}</td>}
                 <td>{number(s.xgot, 3)}</td>
@@ -316,14 +331,21 @@ export const eventKind = (e) =>
 export const eventLabel = (e) =>
   EVENT_LABELS[eventKind(e)] || e.event_type || "Événement";
 export function Events({ payload, match }) {
+  const { t, td } = useI18n();
   const events = payload.events || [];
-  if (!events.length) return <Empty>Aucun événement renseigné.</Empty>;
+  if (!events.length) return <Empty>{td("match.noEvents")}</Empty>;
   const teams = match
     ? {
         [match.home.id]: { name: match.home.name, side: "home" },
         [match.away.id]: { name: match.away.name, side: "away" },
       }
     : {};
+  const labelFor = (e) => {
+    const raw = eventLabel(e);
+    if (raw === "Second carton jaune") return td("match.secondYellow");
+    if (raw === "Événement") return td("match.eventFallback");
+    return localizeLiveLabel(raw, t, td);
+  };
   return (
     <ol className="event-timeline">
       {events.map((e, i) => {
@@ -336,11 +358,11 @@ export function Events({ payload, match }) {
             </strong>
             <span className="event-marker" />
             <div>
-              <strong>{eventLabel(e)}</strong>
+              <strong>{labelFor(e)}</strong>
               <p>
                 {e.player?.name}
                 {e.sub_in_player ? ` → ${e.sub_in_player.name}` : ""}
-                {e.is_penalty ? " · Penalty" : ""}
+                {e.is_penalty ? ` · ${td("match.live.penalty")}` : ""}
                 {team ? <span className="event-team"> · {team.name}</span> : ""}
               </p>
             </div>
@@ -356,10 +378,11 @@ export function Events({ payload, match }) {
   );
 }
 export function Momentum({ match, payload }) {
+  const { td } = useI18n();
   const points = (payload.points || []).filter(
     (p) => isNumber(p.minute) && isNumber(p.value),
   );
-  if (!points.length) return <Empty>Momentum indisponible.</Empty>;
+  if (!points.length) return <Empty>{td("match.momentumUnavailable")}</Empty>;
   const limit = Math.max(...points.map((p) => Math.abs(p.value)), 0.01),
     duration = Math.max(90, ...points.map((p) => p.minute));
   const spells = momentumSpells(points);
@@ -368,7 +391,7 @@ export function Momentum({ match, payload }) {
       <svg
         viewBox="0 0 720 240"
         role="img"
-        aria-label="Pression minute par minute"
+        aria-label={td("match.pressureAria")}
       >
         <line
           x1="30"
@@ -405,7 +428,7 @@ export function Momentum({ match, payload }) {
       </svg>
       {spells.length > 0 && (
         <figcaption>
-          Temps forts (cinq minutes de suite) :{" "}
+          {td("match.momentumSpells")}{" "}
           {spells
             .map(
               (spell) =>
@@ -418,6 +441,7 @@ export function Momentum({ match, payload }) {
   );
 }
 export function Heatmap({ match, payload, initialSelection = "" }) {
+  const { td } = useI18n();
   const [selection, setSelection] = useState(initialSelection),
     entries = [
       ...(payload.teams || []).map((x) => ({
@@ -432,7 +456,7 @@ export function Heatmap({ match, payload, initialSelection = "" }) {
       })),
     ];
   const chosen = entries.find((x) => x.key === selection) || entries[0];
-  if (!chosen) return <Empty>Carte d’activité indisponible.</Empty>;
+  if (!chosen) return <Empty>{td("match.heatmapUnavailable")}</Empty>;
   const length = Number(payload.grid?.length) || 16,
     width = Number(payload.grid?.width) || 12,
     cells = (chosen.cells || []).filter(
@@ -450,31 +474,30 @@ export function Heatmap({ match, payload, initialSelection = "" }) {
   return (
     <>
       <div className="table-toolbar">
-        <label>
-          Équipe ou joueur
-          <select
+        <div className="select-field">
+          <span>{td("match.teamOrPlayer")}</span>
+          <SelectPill
+            label={td("match.teamOrPlayer")}
             value={chosen.key}
-            onChange={(e) => setSelection(e.target.value)}
-          >
-            {entries.map((x) => (
-              <option key={x.key} value={x.key}>
-                {x.label}
-              </option>
-            ))}
-          </select>
-        </label>
+            options={entries.map((x) => ({
+              value: x.key,
+              label: x.label,
+            }))}
+            onChange={setSelection}
+          />
+        </div>
         <span>
-          {number(chosen.actions)} actions ·{" "}
+          {td("match.actionsCount", { count: number(chosen.actions) })} ·{" "}
           {payload.grid?.frame === "home_ltr"
-            ? "Repère du domicile"
-            : "Repère de l’équipe"}
+            ? td("match.homeFrame")
+            : td("match.teamFrame")}
         </span>
       </div>
       <figure className="chart-figure">
         <svg
           viewBox="0 0 680 450"
           role="img"
-          aria-label={`Carte d’activité de ${chosen.label}`}
+          aria-label={td("match.heatmapAria", { name: chosen.label })}
         >
           <rect
             x="20"
@@ -494,7 +517,7 @@ export function Heatmap({ match, payload, initialSelection = "" }) {
               fill="light-dark(#1d6fd6, #3b8eff)"
               fillOpacity={0.12 + (n / max) * 0.8}
             >
-              <title>{`${n} actions · cellule ${x}, ${y}`}</title>
+              <title>{td("match.heatmapCellTooltip", { count: n, x, y })}</title>
             </rect>
           ))}
           <path
@@ -508,8 +531,9 @@ export function Heatmap({ match, payload, initialSelection = "" }) {
   );
 }
 export function PassNetworks({ payload }) {
+  const { td } = useI18n();
   const networks = payload.networks || [];
-  if (!networks.length) return <Empty>Réseau indisponible.</Empty>;
+  if (!networks.length) return <Empty>{td("match.networkUnavailable")}</Empty>;
   return (
     <div className="lineup-grid">
       {networks.map((network, i) => {
@@ -526,7 +550,7 @@ export function PassNetworks({ payload }) {
             <svg
               viewBox="0 0 400 310"
               role="img"
-              aria-label={`Réseau de passes de ${network.team?.name}`}
+              aria-label={td("match.networkAria", { name: network.team?.name || "" })}
             >
               <rect
                 x="15"
@@ -556,7 +580,7 @@ export function PassNetworks({ payload }) {
                       stroke={color}
                       strokeWidth={Math.min(8, Math.max(1, e.passes / 3))}
                     >
-                      <title>{`${from.player.name} → ${to.player.name} : ${e.passes} passes`}</title>
+                      <title>{td("match.networkEdgeTooltip", { from: from.player.name, to: to.player.name, passes: e.passes })}</title>
                     </line>
                   );
                 })}
@@ -568,7 +592,7 @@ export function PassNetworks({ payload }) {
                     r={Math.min(13, 6 + (Number(n.passes) || 0) / 15)}
                     fill={color}
                   >
-                    <title>{`${n.player.name} · ${number(n.passes)} passes`}</title>
+                    <title>{`${n.player.name} · ${td("match.passesCount", { count: number(n.passes) })}`}</title>
                   </circle>
                   <text
                     x={15 + (n.avg_x / 105) * 370}
@@ -583,7 +607,7 @@ export function PassNetworks({ payload }) {
               ))}
             </svg>
             <figcaption>
-              Jusqu’au premier remplacement
+              {td("match.networkUntilSub")}
               {isNumber(network.window?.until_seconds)
                 ? ` (${number(network.window.until_seconds / 60, 1)} min)`
                 : ""}
@@ -604,7 +628,8 @@ export function SectionContent({
   initialPeriod,
   initialSelection,
 }) {
-  if (payload == null) return <Empty>Données non renseignées.</Empty>;
+  const { td } = useI18n();
+  if (payload == null) return <Empty>{td("match.dataNotSpecified")}</Empty>;
   switch (section) {
     case "lineups":
       return <Lineups payload={payload} />;
@@ -623,7 +648,7 @@ export function SectionContent({
       );
     case "shots":
       return match.coverage?.shots === false ? (
-        <Empty>Données de tirs indisponibles.</Empty>
+        <Empty>{td("match.shotsUnavailable")}</Empty>
       ) : (
         <Shots match={match} payload={payload} onPlayer={onPlayer} />
       );
@@ -648,12 +673,12 @@ export function SectionContent({
             <MatchLink key={m.id || m.match?.id || i} match={m} />
           ))}
           {!payload.recent_matches?.length && (
-            <Empty>Aucune confrontation disponible.</Empty>
+            <Empty>{td("match.noH2hAvailable")}</Empty>
           )}
         </>
       );
     default:
-      return <Empty>Cette analyse n’est pas disponible.</Empty>;
+      return <Empty>{td("match.analysisUnavailable")}</Empty>;
   }
 }
 export function MatchSections({
@@ -662,6 +687,7 @@ export function MatchSections({
   initialSection = "lineups",
 }) {
   const f = useFootball(),
+    { td } = useI18n(),
     [section, setSection] = useState(initialSection),
     [version, setVersion] = useState(0);
   const result = useResource(
@@ -683,35 +709,38 @@ export function MatchSections({
     },
     f.statusKnown,
   );
+  const sectionLabel = (key, fallback) =>
+    SECTION_LABEL_KEYS[key] ? td(SECTION_LABEL_KEYS[key]) : fallback;
   return (
     <Card
       title={
         showNavigation
-          ? "Analyses du match"
-          : MATCH_ANALYSES.find(([key]) => key === initialSection)?.[1] ||
-            "Compositions"
+          ? td("match.analysesTitle")
+          : sectionLabel(
+              initialSection,
+              MATCH_ANALYSES.find(([key]) => key === initialSection)?.[1] ||
+                td("match.tab.lineups"),
+            )
       }
       className="match-archive-card"
     >
       {showNavigation && (
         <div className="archive-select">
-          <label htmlFor="match-data-section">Analyse</label>
-          <select
-            id="match-data-section"
-            aria-label="Analyse du match"
+          <label htmlFor="match-data-section">{td("match.analysisLabel")}</label>
+          <SelectPill
+            controlId="match-data-section"
+            label={td("match.tabsAria")}
             value={section}
-            onChange={(e) => {
-              setSection(e.target.value);
+            options={MATCH_ANALYSES.map(([key, label]) => ({
+              value: key,
+              label: sectionLabel(key, label),
+            }))}
+            onChange={(val) => {
+              setSection(val);
               setVersion(0);
             }}
-          >
-            {MATCH_ANALYSES.map(([key, label]) => (
-              <option key={key} value={key}>
-                {label}
-              </option>
-            ))}
-          </select>
-          <span>{MATCH_ANALYSES.length} analyses</span>
+          />
+          <span>{td("match.analysesCount", { count: MATCH_ANALYSES.length })}</span>
         </div>
       )}
       <AsyncState

@@ -5,15 +5,16 @@
  */
 
 export class ApiError extends Error {
-  constructor(status, message, code) {
+  constructor(status, message, code, { ttl } = {}) {
     super(message);
     this.status = status;
     this.code = code;
+    this.ttl = ttl;
   }
 }
 
-export function reject(status, message, code) {
-  throw new ApiError(status, message, code);
+export function reject(status, message, code, options) {
+  throw new ApiError(status, message, code, options);
 }
 
 /** Unknown, repeated or oversized parameters are refused (legacy validateParams). */
@@ -25,13 +26,23 @@ export function validateParams(params, allowed) {
     reject(400, "Paramètres invalides.");
 }
 
-/** Mutable responses retain browser revalidation; CDN freshness is explicit. */
-export function cacheHeaders(ttl = 60, swr = 30, { immutable = false } = {}) {
-  const browser = immutable ? 31536000 : 0;
+/** Public 200 responses grant a short browser TTL (30 s current >= 60 s, 300 s archived/stable >= 3600 s) while keeping
+ * live/in-play routes (< 60 s) and 404s at max-age=0 so errors and live scores never stick in browser caches (PERF-API-5). */
+function browserMaxAge(ttl, immutable, maxAge) {
+  if (immutable) return 31536000;
+  if (maxAge !== null && maxAge !== undefined) return maxAge;
+  if (ttl >= 3600) return 300;
+  if (ttl >= 60) return 30;
+  return 0;
+}
+
+/** Public responses carry explicit browser and CDN freshness. */
+export function cacheHeaders(ttl = 60, swr = 30, { immutable = false, maxAge = null } = {}) {
+  const browser = browserMaxAge(ttl, immutable, maxAge);
   const shared = immutable ? 31536000 : ttl;
   const stale = !immutable && swr ? `, stale-while-revalidate=${swr}` : "";
   return {
-    "Cache-Control": `public, max-age=${browser}, s-maxage=${shared}${immutable ? ", immutable" : ", must-revalidate"}`,
+    "Cache-Control": `public, max-age=${browser}, s-maxage=${shared}${stale}${immutable ? ", immutable" : ", must-revalidate"}`,
     "CDN-Cache-Control": `public, s-maxage=${shared}${stale}`,
     "Vercel-CDN-Cache-Control": `public, s-maxage=${shared}${stale}`,
   };
@@ -39,8 +50,9 @@ export function cacheHeaders(ttl = 60, swr = 30, { immutable = false } = {}) {
 
 /** A response CloudFront serves stale while it computes it again, and on an error
  * (doc "Accueil": a slightly old answer rather than an error). */
-export function staleHeaders(ttl, { revalidate, error }) {
-  const value = `public, max-age=0, s-maxage=${ttl}, stale-while-revalidate=${revalidate}, stale-if-error=${error}`;
+export function staleHeaders(ttl, { revalidate, error }, { maxAge = null } = {}) {
+  const browser = browserMaxAge(ttl, false, maxAge);
+  const value = `public, max-age=${browser}, s-maxage=${ttl}, stale-while-revalidate=${revalidate}, stale-if-error=${error}`;
   return { "Cache-Control": value, "CDN-Cache-Control": value, "Vercel-CDN-Cache-Control": value };
 }
 
@@ -57,24 +69,50 @@ export const noStoreHeaders = {
   "Vercel-CDN-Cache-Control": "no-store",
 };
 
-/** GET/HEAD If-None-Match uses weak comparison, including lists and '*'. */
-export function matchesEtag(value, etag) {
-  if (!value) return false;
-  if (value.trim() === "*") return true;
-  const tags = /(?:W\/)?"[\x21\x23-\x7e\x80-\xff]*"/g;
-  const candidates = value.match(tags) || [];
-  if (!/^[\s,]*$/.test(value.replace(tags, ""))) return false;
-  return candidates.some((tag) => tag.replace(/^W\//, "") === etag.replace(/^W\//, ""));
+/** If-None-Match's entity tags: `{ any: true }` for '*', else `{ any: false, tags }`, each tag without its `W/` (the
+ * comparison is weak); null when the header is absent or malformed (it then matches nothing). */
+export function entityTags(value) {
+  if (!value) return null;
+  if (value.trim() === "*") return { any: true, tags: [] };
+  const grammar = /(?:W\/)?"[\x21\x23-\x7e\x80-\xff]*"/g;
+  if (!/^[\s,]*$/.test(value.replace(grammar, ""))) return null;
+  return { any: false, tags: (value.match(grammar) || []).map((tag) => tag.replace(/^W\//, "")) };
 }
 
-export function send(req, value, status = 200, { etag, ttl = 0, maxBytes = 0, headers = {}, stale = null, personal = false } = {}) {
-  const cached = status === 200 && (ttl > 0 || personal);
+/** GET/HEAD If-None-Match uses weak comparison, including lists and '*'. */
+export function matchesEtag(value, etag) {
+  const held = entityTags(value);
+  return Boolean(held) && (held.any || held.tags.includes(etag.replace(/^W\//, "")));
+}
+
+/** An answer over its size limit (send's maxBytes, the data versions' spec). */
+export const tooLarge = (req) => send(req, { error: { code: "PAGE_TOO_LARGE", message: "Réduisez la taille de page.", retry: false } }, 413);
+
+/** `serialized`: the body, already its JSON. A 304 only for a tag the request holds (weak comparison) or '*'. */
+export function send(req, value, status = 200, { etag, ttl = 0, maxBytes = 0, headers = {}, stale = null, personal = false, serialized = null } = {}) {
+  const cached = (status === 200 || status === 404) && (ttl > 0 || (status === 200 && personal));
+  // Raised SWR on non-live versioned routes (600 s current, up to 24 h archived) turns sync CloudFront RefreshHits
+  // into fast background revalidations, while live/in-play (< 60 s) stays short (<= 30 s) (PERF-API-5).
+  const defaultSwr =
+    status === 200 && ttl >= 15
+      ? ttl >= 3600
+        ? Math.min(ttl * 5, 86400)
+        : ttl >= 60
+          ? Math.min(ttl * 5, 600)
+          : Math.min(ttl * 2, 30)
+      : 0;
   const h = {
     "Content-Type": "application/json; charset=utf-8",
     "X-Content-Type-Options": "nosniff",
     "X-Data-Source": "AWS",
     "X-Vega-Schema": "v2",
-    ...(!cached ? noStoreHeaders : personal ? privateHeaders : stale ? staleHeaders(ttl, stale) : cacheHeaders(ttl, 0)),
+    ...(!cached
+      ? noStoreHeaders
+      : personal
+        ? privateHeaders
+        : stale
+          ? staleHeaders(ttl, stale, { maxAge: status === 200 ? null : 0 })
+          : cacheHeaders(ttl, defaultSwr, { maxAge: status === 200 ? null : 0 })),
     ...headers,
   };
   if (etag && status === 200) {
@@ -82,10 +120,9 @@ export function send(req, value, status = 200, { etag, ttl = 0, maxBytes = 0, he
     if (matchesEtag(req.headers.get("if-none-match"), etag)) return new Response(null, { status: 304, headers: h });
   }
   if (req.method === "HEAD") return new Response(null, { status, headers: h });
-  const body = JSON.stringify(value),
+  const body = serialized ?? JSON.stringify(value),
     bytes = Buffer.byteLength(body);
-  if (maxBytes && bytes > maxBytes)
-    return send(req, { error: { code: "PAGE_TOO_LARGE", message: "Réduisez la taille de page.", retry: false } }, 413);
+  if (maxBytes && bytes > maxBytes) return tooLarge(req);
   return new Response(body, { status, headers: { ...h, "Content-Length": String(bytes) } });
 }
 
@@ -102,6 +139,7 @@ const ERRORS = {
 export function errorResponse(req, error) {
   const status = error.status >= 400 && error.status <= 599 ? error.status : 503;
   const [code, retry] = ERRORS[status] || ["DATA_UNAVAILABLE", true];
+  const cacheOpt = status === 404 && error instanceof ApiError && !retry ? { ttl: error.ttl ?? 60 } : {};
   return send(
     req,
     {
@@ -115,5 +153,6 @@ export function errorResponse(req, error) {
       },
     },
     status,
+    cacheOpt,
   );
 }

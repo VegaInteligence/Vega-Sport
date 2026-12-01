@@ -1,0 +1,634 @@
+"use client";
+/* The calendar as a thread of days (FAILURE_MODES § 88; piste A of https://claude.ai/artifact/Uw76VAiFvpWqZoUowgt52o,
+ * chosen by hugo on 27 Nov 2026, 20 h 41 « POUR Calendrier va pour le A »): the title and the bar Saison ·
+ * Compétition · search; the week's seven days in one strip, each with its number of matches; the chosen day's matches
+ * on one 22 px card, by competition, results and matches to come together. The week is read by pages of 50
+ * (services/calendar-week.js); choosing another day of it reads nothing. */
+import "../calendar.css";
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useFootball } from "../hooks/FootballContext.jsx";
+import useFavourites from "../hooks/useFavourites.js";
+import { recordPreselectionChange } from "../hooks/usePreselect.js";
+import { useResource } from "../services/resources.js";
+import { competitionIndex, fixtureCompetition } from "../services/competition-identity.js";
+import { orderedCompetitions } from "../services/competition-selector.js";
+import { involvesFavourite } from "../services/preference-effects.js";
+import { kickoffFormatter, parisDay, shiftDay } from "../services/fixtures.js";
+import {
+  byDay,
+  calendarPlace,
+  coveredDay,
+  dayInSentence,
+  dayNumber,
+  dayTitle,
+  fixtureState,
+  groupByCompetition,
+  plural,
+  readWeek,
+  seasonBounds,
+  sharedRound,
+  shortWeekday,
+  weekFilters,
+  weekTitle,
+  DAY_PAGES,
+} from "../services/calendar-week.js";
+import Icon from "./Icon.jsx";
+import { Media } from "./UI.jsx";
+import MatchForecastBar from "./MatchForecastBar.jsx";
+import SeasonSelect from "./SeasonSelect.jsx";
+import { CompetitionPicker, EUROPE_SCOPE } from "./CompetitionPicker.jsx";
+import { ResearchLists } from "./ResearchUI.jsx";
+import { CalendarBodySkeleton } from "./CalendarSkeleton.jsx";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { formatOrdinal, pluralKey } from "../i18n/engine.js";
+import { localizeCountry } from "../i18n/countries.js";
+
+const LIVE_LEAD_MS = 30 * 60_000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+function nextParisMidnightMs(now) {
+  const cur = parisDay(now);
+  let lo = now;
+  let hi = now + 26 * 3_600_000;
+  while (parisDay(hi) === cur) hi += 3_600_000;
+  while (hi - lo > 1000) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (parisDay(mid) === cur) lo = mid;
+    else hi = mid;
+  }
+  return hi + 1000;
+}
+function useClock(active = true, wakeAt = null) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const update = () => setNow(Date.now());
+    const timer = active ? window.setInterval(update, 30_000) : null;
+    const delay = !active && wakeAt != null ? Math.max(0, wakeAt - Date.now()) : null;
+    const wakeTimer =
+      delay != null && delay <= MAX_TIMEOUT_MS ? window.setTimeout(update, delay) : null;
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      if (timer != null) window.clearInterval(timer);
+      if (wakeTimer != null) window.clearTimeout(wakeTimer);
+      document.removeEventListener("visibilitychange", update);
+    };
+  }, [active, wakeAt]);
+  return now;
+}
+
+/** The search of the bar: a round button that opens into a pill with its field and a cross. */
+function CalendarSearch() {
+  const f = useFootball(),
+    { t } = useI18n(),
+    external = f.filters.query;
+  const [open, setOpen] = useState(Boolean(external));
+  const [value, setValue] = useState(external);
+  const committed = useRef(external),
+    timer = useRef(null),
+    field = useRef(null);
+  useEffect(() => {
+    if (external === committed.current) return;
+    committed.current = external;
+    window.clearTimeout(timer.current);
+    setValue(external);
+    if (external) setOpen(true);
+  }, [external]);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  const commit = (text) => {
+    window.clearTimeout(timer.current);
+    if (text === committed.current) return;
+    committed.current = text;
+    f.setFilters((v) => ({ ...v, query: text }));
+  };
+  if (!open)
+    return (
+      <button
+        type="button"
+        className="home-settings-segment calendar-search"
+        aria-label={t("calendar.searchAria")}
+        onClick={() => {
+          setOpen(true);
+          requestAnimationFrame(() => field.current?.focus());
+        }}
+      >
+        <Icon name="search" />
+      </button>
+    );
+  return (
+    <label className="home-settings-segment calendar-search is-open">
+      <Icon name="search" />
+      <input
+        ref={field}
+        type="search"
+        aria-label={t("calendar.filterAria")}
+        placeholder={t("calendar.searchPlaceholder")}
+        autoComplete="off"
+        spellCheck="false"
+        maxLength={100}
+        value={value}
+        onChange={(event) => {
+          const text = event.target.value;
+          setValue(text);
+          window.clearTimeout(timer.current);
+          if (!text) commit(text);
+          else timer.current = window.setTimeout(() => commit(text), 220);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") commit(value);
+          if (event.key === "Escape" && !value) setOpen(false);
+        }}
+        onBlur={() => {
+          if (!value) setOpen(false);
+        }}
+      />
+      <button
+        type="button"
+        className="calendar-search-clear"
+        aria-label={t("calendar.clearSearch")}
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={() => {
+          setValue("");
+          commit("");
+          setOpen(false);
+        }}
+      >
+        <Icon name="close" />
+      </button>
+    </label>
+  );
+}
+
+/** Saison · Compétition · search, in one 40 px track (the archives' and the competition page's bar, § 82). */
+function CalendarBar() {
+  const f = useFootball();
+  const { t } = useI18n();
+  const competitions = useMemo(
+    () => orderedCompetitions(f.allCompetitions || f.competitions),
+    [f.allCompetitions, f.competitions],
+  );
+  return (
+    <div className="home-settings calendar-bar" role="group" aria-label={t("calendar.settingsAria")}>
+      <SeasonSelect
+        bare
+        controlId="season-filter"
+        value={f.season}
+        seasons={f.manifest.seasons.map((season) => season.id)}
+        onChange={(season) => {
+          if (season === f.season) return;
+          f.changeSeason(season);
+          // Another season opens on its own days, not on the day left in the address.
+          const url = new URL(window.location.href);
+          url.searchParams.delete("day");
+          url.searchParams.delete("week");
+          window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+        }}
+      />
+      <CompetitionPicker
+        bare
+        controlId="league-filter"
+        competitions={competitions}
+        value={f.filters.league === "all" && f.focus === "europe" ? EUROPE_SCOPE : f.filters.league}
+        topEurope
+        onChange={(value) => {
+          const preset = value === "all" || value === EUROPE_SCOPE;
+          const focus = value === EUROPE_SCOPE ? "europe" : "all";
+          const league = preset ? "all" : value;
+          // A scope change can remount the view before its preselection effect observes the clear.
+          recordPreselectionChange("matches", league);
+          if (preset ? f.focus !== focus : !f.competitions.some((competition) => competition.id === value))
+            f.changeFocus(focus);
+          f.setFilters((v) => ({ ...v, league, leagues: [], match: "all" }));
+        }}
+      />
+      <CalendarSearch />
+    </div>
+  );
+}
+
+const OFF_KEYS = {
+  postponed: "calendar.postponed",
+  canceled: "calendar.canceled",
+  abandoned: "calendar.abandoned",
+};
+function Row({ entry, now, day, favourite }) {
+  const f = useFootball(),
+    { t } = useI18n(),
+    { fixture, kickoff } = entry,
+    state = fixtureState(fixture, kickoff, now);
+  const home = fixture.home_team || {},
+    away = fixture.away_team || {};
+  const sh = fixture.score_home,
+    sa = fixture.score_away,
+    ph = fixture.score_penalty_home,
+    pa = fixture.score_penalty_away;
+  const scored = state === "over" && Number.isFinite(sh) && Number.isFinite(sa);
+  const penalties = scored && sh === sa && Number.isFinite(ph) && Number.isFinite(pa);
+  const winner = !scored
+    ? null
+    : sh !== sa
+      ? sh > sa
+        ? "home"
+        : "away"
+      : penalties && ph !== pa
+        ? ph > pa
+          ? "home"
+          : "away"
+        : null;
+  const hour = kickoff === null ? t("calendar.tbd") : kickoffFormatter.format(kickoff);
+  const team = (side, info) => (
+    <span
+      className={`calendar-team is-${side}${winner === side ? " is-win" : ""}${scored && winner && winner !== side ? " is-lost" : ""}`}
+    >
+      <span className="calendar-team-name">{info.name || t("calendar.teamTbd")}</span>
+      <Media name={info.name || t("calendar.team")} url={info.image_url || info.imageUrl} className="crest calendar-crest" />
+    </span>
+  );
+  const penText = penalties ? t("calendar.penalties", { home: ph, away: pa }) : undefined;
+  return (
+    <Link
+      className={`calendar-row${favourite ? " is-favourite" : ""}`}
+      data-state={state}
+      data-fixture-id={fixture.id}
+      prefetch={false}
+      href={f.href("/matchs/", {
+        id: fixture.id,
+        competition: fixture.league?.id || "",
+        sourceSeason: fixture.season || "",
+        from: "calendar",
+        day,
+      })}
+    >
+      {team("home", home)}
+      {state === "live" ? (
+        <strong className="calendar-mid" data-state="live">
+          <i aria-hidden="true" />
+          {t("common.live")}
+        </strong>
+      ) : scored ? (
+        <strong className="calendar-mid" data-state="over" title={penText}>
+          {`${sh} – ${sa}`}
+        </strong>
+      ) : state === "off" ? (
+        <strong className="calendar-mid" data-state="off">
+          {OFF_KEYS[fixture.status] ? t(OFF_KEYS[fixture.status]) : ""}
+        </strong>
+      ) : (
+        <strong className="calendar-mid" data-state={state}>
+          {kickoff === null ? hour : <time dateTime={new Date(kickoff).toISOString()}>{hour}</time>}
+        </strong>
+      )}
+      {team("away", away)}
+      {penalties && (
+        <small className="calendar-note">
+          {penText}
+        </small>
+      )}
+      {state === "upcoming" && <MatchForecastBar home={home.name} away={away.name} forecast={fixture.forecast} />}
+    </Link>
+  );
+}
+
+function DayCard({ entries, now, day }) {
+  const f = useFootball(),
+    { lang, t } = useI18n(),
+    favouriteClubs = useFavourites().clubs;
+  const index = useMemo(
+    () => competitionIndex(f.competitions, f.data?.competitions, f.catalog),
+    [f.competitions, f.data?.competitions, f.catalog],
+  );
+  const followed = useMemo(() => new Set(f.preferences?.favoriteLeagueIds || []), [f.preferences?.favoriteLeagueIds]);
+  const favourite = (fixture) => involvesFavourite(fixture, favouriteClubs);
+  const groups = useMemo(
+    () =>
+      groupByCompetition(entries, {
+        followed,
+        favourite: (fixture) => involvesFavourite(fixture, favouriteClubs),
+        name: (id) => index.get(id)?.name || id,
+      }),
+    [entries, followed, favouriteClubs, index],
+  );
+  const roundOrdinal = (r) =>
+    ["en", "es", "nl"].includes(lang) ? r : formatOrdinal(Number(r), lang);
+  return (
+    <section className="calendar-card" aria-label={t("calendar.matchesOfDayAria", { day: dayInSentence(day, lang) })}>
+      {groups.map(({ id, entries: list }) => {
+        const competition = fixtureCompetition(list[0].fixture, index),
+          round = sharedRound(list);
+        return (
+          <div className="calendar-group" key={id} data-league={id} aria-label={competition.name}>
+            <header className="calendar-group-head">
+              <Media name={competition.name} url={competition.imageUrl} className="crest calendar-group-logo" />
+              <span className="calendar-group-name">{competition.name}</span>
+              <span className="calendar-group-meta">
+                {localizeCountry(competition.country, lang)}
+                {round && (
+                  <>
+                    {competition.country ? " · " : ""}
+                    {lang === "fr" ? (
+                      <>
+                        {round}
+                        <sup>e</sup> journée
+                      </>
+                    ) : (
+                      t("calendar.roundLabel", { ordinal: roundOrdinal(round) })
+                    )}
+                  </>
+                )}
+              </span>
+            </header>
+            <div className="calendar-rows">
+              {list.map((entry) => (
+                <Row key={entry.fixture.id} entry={entry} now={now} day={day} favourite={favourite(entry.fixture)} />
+              ))}
+            </div>
+          </div>
+        );
+      })}
+    </section>
+  );
+}
+
+const Empty = ({ text, children }) => (
+  <div className="calendar-empty">
+    <p>{text}</p>
+    {children}
+  </div>
+);
+
+export default function CalendarPage({ saved = false }) {
+  const f = useFootball(),
+    { lang, t } = useI18n(),
+    search = useSearchParams();
+  const [clockActive, setClockActive] = useState(false);
+  const [clockWakeAt, setClockWakeAt] = useState(null);
+  const now = useClock(clockActive, clockWakeAt),
+    today = parisDay(now);
+  const todayLabel = t("common.today");
+  const matchCount = (n) => t(pluralKey("common.match", n), { count: n });
+  const bounds = useMemo(() => seasonBounds(f.manifest, f.season), [f.manifest, f.season]);
+  const place = calendarPlace({
+    day: search.get("day"),
+    week: search.get("week"),
+    today,
+    bounds,
+  });
+  const { week } = place;
+  const publication = f.manifest.publicationVersion || f.manifest.scouting?.sourceDigest || "";
+  const scope = {
+    manifest: f.manifest,
+    season: f.season,
+    focus: f.focus,
+    league: f.filters.league,
+    query: f.filters.query,
+  };
+  const filters = weekFilters({ ...scope, range: week });
+  const listKey = JSON.stringify(filters);
+  const [attempt, setAttempt] = useState(0);
+  const resource = useResource(
+    `calendar-week:${publication}:${listKey}:${attempt}`,
+    ({ signal } = {}) => readWeek(filters, { signal }),
+    !saved,
+  );
+  // The week shown stays while the same week is read again (a new publication, « Actualiser »): no flash.
+  const shown = useRef(null);
+  const fresh = resource.value && !resource.value.publicationUnsettled ? resource.value : null;
+  useEffect(() => {
+    if (fresh) shown.current = { key: listKey, value: fresh };
+  }, [fresh, listKey]);
+  const kept = shown.current?.key === listKey ? shown.current.value : null;
+  const read = fresh || kept;
+  const unsettled = Boolean(resource.value?.publicationUnsettled);
+  const days = useMemo(() => (read ? byDay(read.matches, week) : null), [read, week.start]);
+  const weekDays = useMemo(() => Array.from({ length: 7 }, (_, i) => shiftDay(week.start, i)), [week.start]);
+  // The week's first day with matches when the address names none of it (a former `week=`, another season).
+  const day =
+    place.day && !place.pick
+      ? place.day
+      : days
+        ? weekDays.find((d) => days.get(d)?.length) ||
+          (place.day && weekDays.includes(place.day) ? place.day : week.start)
+        : null;
+  // Selected-day fast path: read the selected day in 1 RTT in parallel with the full week so
+  // DayCard paints immediately while 7-day strip counts hydrate asynchronously. Also covers
+  // a week truncated before the selected day.
+  const needsSelectedDay =
+    !saved &&
+    Boolean(day) &&
+    ((!read && Boolean(place.day && !place.pick)) || (Boolean(read) && !coveredDay(day, read)));
+  const dayFilters = needsSelectedDay ? weekFilters({ ...scope, range: { start: day, end: day } }) : null;
+  const dayResource = useResource(
+    `calendar-day:${publication}:${JSON.stringify(dayFilters)}:${attempt}`,
+    ({ signal } = {}) => readWeek(dayFilters, { signal, pages: DAY_PAGES }),
+    Boolean(dayFilters),
+  );
+  const dayRead = dayFilters ? dayResource.value : null;
+  const dayError = dayFilters && dayResource.error && !dayRead && (!read || !coveredDay(day, read)) ? dayResource.error : null;
+  const dayUnsettled = Boolean(dayRead?.publicationUnsettled && (!read || !coveredDay(day, read)));
+  // The day itself longer than its pages: what was read is shown, said to be cut (never as the whole day).
+  const dayCut = Boolean(dayRead && !dayRead.publicationUnsettled && !dayRead.complete);
+  const entries = useMemo(() => {
+    if (read && day && coveredDay(day, read) && days) return days.get(day) || [];
+    if (dayFilters && dayRead && !dayRead.publicationUnsettled && day) {
+      return byDay(dayRead.matches, { start: day, end: day }).get(day) || [];
+    }
+    return null;
+  }, [read, day, days, dayFilters, dayRead]);
+  const { hasLiveWindow, nextWakeAt } = useMemo(() => {
+    let earliestWake = nextParisMidnightMs(now);
+    if (!entries?.length) return { hasLiveWindow: false, nextWakeAt: earliestWake };
+    for (const entry of entries) {
+      const state = fixtureState(entry.fixture, entry.kickoff, now);
+      if (state === "live") return { hasLiveWindow: true, nextWakeAt: null };
+      if (state === "upcoming" && entry.kickoff != null) {
+        if (entry.kickoff - now <= LIVE_LEAD_MS) {
+          return { hasLiveWindow: true, nextWakeAt: null };
+        }
+        const wake = entry.kickoff - LIVE_LEAD_MS;
+        if (wake < earliestWake) earliestWake = wake;
+      }
+    }
+    return { hasLiveWindow: false, nextWakeAt: earliestWake };
+  }, [entries, now]);
+  useEffect(() => {
+    setClockActive(hasLiveWindow);
+    setClockWakeAt(nextWakeAt);
+  }, [hasLiveWindow, nextWakeAt]);
+  const again = () => {
+    setAttempt((n) => n + 1);
+    void Promise.resolve(f.refreshManifest?.()).catch(() => {});
+  };
+  const currentWeek =
+    bounds && (today < bounds.start || today > bounds.end) ? null : week.start <= today && today <= week.end;
+  const href = (params) => f.href("/matchs/", params);
+  const dayHref = (d) => href({ day: d });
+
+  let body;
+  if (saved)
+    body = (
+      <div className="calendar-saved-list">
+        <ResearchLists kind="matches" />
+      </div>
+    );
+  else if (resource.error && !read)
+    body = (
+      <div role="alert" className="notice notice-warning calendar-error">
+        {resource.error}{" "}
+        <button className="button button-secondary" onClick={resource.retry}>
+          {t("errors.retry")}
+        </button>
+      </div>
+    );
+  else if (dayError)
+    body = (
+      <div role="alert" className="notice notice-warning calendar-error">
+        {dayError}{" "}
+        <button className="button button-secondary" onClick={dayResource.retry}>
+          {t("errors.retry")}
+        </button>
+      </div>
+    );
+  else if ((!read && unsettled) || dayUnsettled)
+    body = (
+      <p role="status" className="calendar-notice">
+        {t("calendar.weekUpdating")}{" "}
+        <button type="button" className="calendar-pill" onClick={again}>
+          {t("ui.refresh")}
+        </button>
+      </p>
+    );
+  else if (!day || entries === null) body = <CalendarBodySkeleton />;
+  else if (!entries.length && !dayCut) {
+    const later = days ? weekDays.find((d) => d > day && days.get(d)?.length) : null,
+      earlier = days ? [...weekDays].reverse().find((d) => d < day && days.get(d)?.length) : null,
+      target = later || earlier,
+      // A week cut before its end is never declared empty: its days not read stay in the strip.
+      weekEmpty = Boolean(read) && !target && read.complete;
+    body = (
+      <Empty text={weekEmpty ? t("calendar.noMatchesWeek") : t("calendar.noMatchesDay", { day: dayInSentence(day, lang) })}>
+        {target ? (
+          <Link prefetch={false} className="calendar-pill is-filled" href={dayHref(target)} scroll={false}>
+            {dayTitle(target, today, lang, todayLabel)}
+            <Icon name="right" />
+          </Link>
+        ) : weekEmpty ? (
+          <Link prefetch={false}
+            className="calendar-pill is-filled"
+            href={href({
+              week: shiftDay(week.start, bounds && week.start >= bounds.end ? -7 : 7),
+            })}
+            scroll={false}
+          >
+            {bounds && week.start >= bounds.end ? t("calendar.prevWeek") : t("calendar.nextWeek")}
+            <Icon name="right" />
+          </Link>
+        ) : null}
+      </Empty>
+    );
+  } else {
+    const states = entries.map((e) => fixtureState(e.fixture, e.kickoff, now));
+    const live = states.filter((s) => s === "live").length,
+      over = states.filter((s) => s === "over").length;
+    body = (
+      <>
+        <div className="calendar-day-head">
+          <h2>{dayTitle(day, today, lang, todayLabel)}</h2>
+          <span className="calendar-day-summary">
+            {dayCut
+              ? entries.length
+                ? t("calendar.atLeastMatches", { matches: matchCount(entries.length) })
+                : t("calendar.incompleteList")
+              : matchCount(entries.length)}
+            {live ? ` · ${t("calendar.liveCount", { count: live })}` : ""}
+            {over && over < entries.length ? ` · ${t(pluralKey("calendar.finishedCount", over), { count: over })}` : ""}
+            {` · ${t("calendar.parisTime")}`}
+          </span>
+        </div>
+        {unsettled && (
+          <p role="status" className="calendar-notice">
+            {t("calendar.weekUpdating")}{" "}
+            <button type="button" className="calendar-pill" onClick={again}>
+              {t("ui.refresh")}
+            </button>
+          </p>
+        )}
+        {dayCut && (
+          <p role="status" className="calendar-notice">
+            {t("calendar.tooManyMatches")}
+          </p>
+        )}
+        {entries.length > 0 && <DayCard entries={entries} now={now} day={day} />}
+      </>
+    );
+  }
+
+  return (
+    <div className="calendar" aria-busy={resource.loading || undefined}>
+      <header className="calendar-head">
+        <h1 className="page-title">{t("nav.calendar")}</h1>
+        <CalendarBar />
+      </header>
+      <div className="calendar-nav">
+        <div className="calendar-strip" role="group" aria-label={t("calendar.weekOfAria", { week: weekTitle(week, lang) })}>
+          <Link prefetch={false}
+            className="calendar-arrow"
+            aria-label={t("calendar.prevWeek")}
+            href={href({ week: shiftDay(week.start, -7) })}
+            scroll={false}
+          >
+            <Icon name="left" />
+          </Link>
+          <div className="calendar-days">
+            {weekDays.map((d) => {
+              const n = days?.get(d)?.length || 0,
+                known = Boolean(days) && coveredDay(d, read),
+                count = !known ? "" : n ? matchCount(n) : "—";
+              return (
+                <Link prefetch={false}
+                  key={d}
+                  className={`calendar-day${d === today ? " is-today" : ""}${known && !n ? " is-empty" : ""}`}
+                  aria-current={!saved && d === day ? "date" : undefined}
+                  aria-label={`${dayTitle(d, today, lang, todayLabel)}${count && count !== "—" ? `, ${count}` : ""}`}
+                  href={dayHref(d)}
+                  scroll={false}
+                >
+                  <span className="calendar-day-name">{d === today ? todayLabel : shortWeekday(d, lang)}</span>
+                  <span className="calendar-day-number">{dayNumber(d)}</span>
+                  <span className="calendar-day-count" data-short={known ? (n ? String(n) : "—") : ""}>
+                    {count ||
+                      (days ? "" : <span className="skeleton-line calendar-day-count-skeleton" aria-hidden="true" />)}
+                  </span>
+                </Link>
+              );
+            })}
+          </div>
+          <Link prefetch={false}
+            className="calendar-arrow"
+            aria-label={t("calendar.nextWeek")}
+            href={href({ week: shiftDay(week.start, 7) })}
+            scroll={false}
+          >
+            <Icon name="right" />
+          </Link>
+        </div>
+        <div className="calendar-side">
+          <span className="calendar-week">{weekTitle(week, lang)}</span>
+          {currentWeek === false && (
+            <Link prefetch={false} className="calendar-pill" href={href({})} scroll={false}>
+              {todayLabel}
+            </Link>
+          )}
+          <Link prefetch={false}
+            className={`calendar-pill calendar-saved${saved ? " is-filled" : ""}`}
+            aria-current={saved ? "page" : undefined}
+            href={saved ? dayHref(day || week.start) : href({ tab: "saved", day: day || "" })}
+            scroll={false}
+          >
+            {t("calendar.myMatches")}
+          </Link>
+        </div>
+      </div>
+      {body}
+    </div>
+  );
+}

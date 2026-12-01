@@ -84,7 +84,8 @@
   z-index: 1000;
   padding: 12px 14px;
   border: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
+  /* The match page's rounding, as the round picker's window (hugo, 26 Nov: 10 px at 11 h 23, § 74; 22 px at 12 h 05, § 75). */
+  border-radius: var(--match-radius, 22px);
   background: var(--surface-raised);
   box-shadow: var(--shadow-pop);
   color: var(--ink);
@@ -92,6 +93,91 @@
   line-height: 1.4;
   text-align: left;
   pointer-events: none;
+}
+/* A bubble with a link in it (FAILURE_MODES § 71): it takes the pointer. */
+.bubbleInteractive {
+  pointer-events: auto;
+}
+/* A player's last matches before the kick-off (§ 71). */
+.recent .bubbleHead {
+  justify-content: space-between;
+}
+.recentStrip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 4px;
+  margin: 0 0 10px;
+  padding: 0;
+  list-style: none;
+}
+.recentStrip li {
+  display: grid;
+  justify-items: center;
+  gap: 1px;
+  min-width: 0;
+  padding: 4px 0;
+  border: 1px solid var(--border);
+}
+.recentStrip small,
+.recentMinutes {
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
+}
+.recentComp {
+  color: var(--ink);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+}
+.recentGrade {
+  min-width: 26px;
+  padding: 0 4px;
+  background: var(--surface-subtle);
+  color: var(--ink-strong);
+  font-size: var(--text-xs);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.recentTiles {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1px;
+  margin: 0 0 10px;
+  border: 1px solid var(--border);
+  background: var(--border);
+}
+.recentTiles div {
+  min-width: 0;
+  padding: 6px 8px;
+  background: var(--surface-raised);
+}
+.recentTiles dt {
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.recentTiles dd {
+  margin: 0;
+  color: var(--ink-strong);
+  font-size: var(--text-lg);
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.recentLink {
+  display: block;
+  padding: 6px 8px;
+  border: 1px solid var(--border-strong);
+  color: var(--ink-strong);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  text-align: center;
+  text-decoration: none;
+}
+.recentLink:hover,
+.recentLink:focus-visible {
+  border-color: var(--accent);
+  color: var(--accent-dark);
 }
 .bubbleHead {
   display: flex;
@@ -932,20 +1018,6 @@
   height: 100%;
   border-radius: 0;
 }
-.halves {
-  width: 100%;
-  min-width: 0 !important;
-}
-.halves th,
-.halves td {
-  padding: 7px 6px;
-  text-align: center;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.halves tbody th {
-  text-align: left;
-}
 .valueRow {
   display: grid;
   grid-template-columns: 32px minmax(0, 1fr) minmax(90px, 180px) 48px;
@@ -1127,5 +1199,47 @@
   }
   .networkRoster {
     display: grid;
+  }
+}
+
+/* The board's search (FAILURE_MODES § 63): a field beside the team choice, the site's search field in small. */
+.search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 0 1 260px;
+  min-width: 0;
+  height: var(--pill-h-sm, 32px);
+  /* The field itself is the pill (match-pills.css, § 72): no frame around it. */
+  border: 0;
+  border-radius: 999px;
+  background: none;
+}
+.search :global(.icon) {
+  position: absolute;
+  left: 9px;
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+  pointer-events: none;
+}
+.search input {
+  width: 100%;
+  height: 100%;
+  padding: 0 10px 0 30px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-strong);
+  font: inherit;
+  font-size: var(--text-sm);
+  outline: none;
+}
+.search input::placeholder {
+  color: var(--muted);
+}
+@media (max-width: 640px) {
+  .search {
+    flex: 1 1 100%;
+    height: var(--pill-h-sm, var(--control-h));
   }
 }

@@ -59,11 +59,22 @@ export function localInvoker(handle) {
 }
 
 let sdk;
-/** The AWS SDK of the Node.js runtime, loaded on the first call (the offline check needs none). */
+// Warm dynamic import ONLY when Lambda store function is configured (avoids failed dynamic import during offline CI
+// packaging & unit tests where @aws-sdk/client-lambda is externalized, PERF-ACC-3).
+const sdkPromise =
+  process.env.VEGA_ACCOUNT_STORE_FUNCTION || process.env.V2_STORE_FUNCTION
+    ? import("@aws-sdk/client-lambda")
+        .then((lambda) => ({ client: new lambda.LambdaClient({}), InvokeCommand: lambda.InvokeCommand }))
+        .catch(() => null)
+    : null;
+/** The AWS SDK of the Node.js runtime, warmed during Lambda INIT when configured. */
 async function defaultSend(input) {
   if (!sdk) {
-    const lambda = await import("@aws-sdk/client-lambda");
-    sdk = { client: new lambda.LambdaClient({}), InvokeCommand: lambda.InvokeCommand };
+    sdk = sdkPromise ? await sdkPromise : null;
+    if (!sdk) {
+      const lambda = await import("@aws-sdk/client-lambda");
+      sdk = { client: new lambda.LambdaClient({}), InvokeCommand: lambda.InvokeCommand };
+    }
   }
   return sdk.client.send(new sdk.InvokeCommand(input));
 }

@@ -37,6 +37,7 @@ from .store import INGESTOR, DynamoStore
 
 AHEAD = timedelta(minutes=30)  # a match is tracked from 30 minutes before kick-off
 MATCH_SPAN = timedelta(hours=3)  # after which a feed that never said "finished" is over
+HANDOFF_MAX_WAIT = timedelta(hours=6)  # cap --until-idle wait when core never settles (#170)
 LEASE = timedelta(seconds=60)  # renewed every round; a stopped ingestor frees its matches
 STATE_FIELDS = ("status", "minute", "minute_added", "period", "home_score", "away_score")
 EVENT_FIELDS = ("event_type", "minute", "minute_added", "period", "team_id", "player_id", "related_player_id", "player_name", "is_cancelled")
@@ -58,6 +59,18 @@ class Ingestor:
     def __init__(self, conn, adapter, store, publisher, clock=_now, log=print, owner=None):
         self.conn, self.adapter, self.store, self.publisher, self.clock, self.log = conn, adapter, store, publisher, clock, log
         self.owner = owner or f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        self._player_cache = {}
+
+    def _resolve_player(self, key):
+        if key is None:
+            return None
+        cache_key = (self.adapter.provider, key)
+        if cache_key in self._player_cache:
+            return self._player_cache[cache_key]
+        resolved = player(self.conn, self.adapter.provider, key)
+        if resolved is not None:
+            self._player_cache[cache_key] = resolved
+        return resolved
 
     def step(self):
         """One round. Returns False when another ingestor holds the lease, else whether a
@@ -66,8 +79,10 @@ class Ingestor:
         if not self.store.lease(INGESTOR, self.owner, (now + LEASE).timestamp(), now.timestamp()):
             self.log(f"live owner={self.owner} outcome=another-ingestor-runs")
             return False
-        busy = self.track(now)
-        for state in self.store.states():
+        # Scan state table ONCE per round instead of twice (#170).
+        states = list(self.store.states())
+        busy = self.track(now, states=states)
+        for state in states:
             if state["expires_at"] <= now.timestamp():
                 continue
             kickoff = _when(state["kickoff_at"])
@@ -77,11 +92,13 @@ class Ingestor:
                     self.follow(self.store.get_state(state["match"]), now)
             else:
                 self.hand_over(state, now)
-                busy = busy or not state.get("core_complete_at")
+                settled = bool(state.get("core_complete_at")) or now >= kickoff + MATCH_SPAN + HANDOFF_MAX_WAIT
+                busy = busy or not settled
         return busy
 
-    def track(self, now):
-        known = {s["provider_match"] for s in self.store.states()}
+    def track(self, now, *, states=None):
+        current_states = states if states is not None else list(self.store.states())
+        known = {s["provider_match"] for s in current_states}
         upcoming = False
         for fixture in self.adapter.fixtures(now - MATCH_SPAN, now + AHEAD):
             upcoming = True
@@ -92,14 +109,18 @@ class Ingestor:
                 self.log(f"live provider={self.adapter.name} fixture={fixture.key} outcome=unlinked")
                 continue
             home, away = self.conn.execute("SELECT home_team_id, away_team_id FROM core.matches WHERE id=%s", (match_id,)).fetchone()
-            self.store.put_state({
+            item = {
                 "match": public_id(self.conn, "match", match_id, "m"), "match_id": match_id,
                 "provider": self.adapter.name, "provider_match": fixture.key,
                 "home_name": fixture.home, "away_name": fixture.away, "home_key": fixture.home_key, "away_key": fixture.away_key,
                 "home_team": public_id(self.conn, "team", home, "t"), "away_team": public_id(self.conn, "team", away, "t"),
                 "kickoff_at": _iso(fixture.kickoff_at), "status": "scheduled", "revision": 0, "core_families": [],
                 "updated_at": _iso(now), "expires_at": int(handoff.expiry(fixture.kickoff_at).timestamp()),
-            })
+            }
+            self.store.put_state(item)
+            if states is not None:
+                states.append(item)
+            known.add(fixture.key)
             self.log(f"live provider={self.adapter.name} fixture={fixture.key} match_id={match_id} outcome=linked")
         return upcoming
 
@@ -122,8 +143,8 @@ class Ingestor:
         events = []
         for event in snap.events:
             values = {"event_type": event.event_type, "minute": event.minute, "minute_added": event.minute_added, "period": event.period,
-                      "team_id": teams.get(event.side), "player_id": player(self.conn, self.adapter.provider, event.player_key),
-                      "related_player_id": player(self.conn, self.adapter.provider, event.related_player_key),
+                      "team_id": teams.get(event.side), "player_id": self._resolve_player(event.player_key),
+                      "related_player_id": self._resolve_player(event.related_player_key),
                       "player_name": event.player_name, "is_cancelled": event.is_cancelled}
             known = stored.get(event.provider_event_id)
             if known and all(known.get(k) == v for k, v in values.items()):
@@ -158,10 +179,12 @@ class Ingestor:
         match_id = state["match_id"]
         view = handoff.core_view(self.conn, match_id)
         families = handoff.families(view)
-        if families != state.get("core_families"):
+        settled = handoff.is_settled(view, state.get("status"))
+        should_complete = settled and not state.get("core_complete_at")
+        if families != state.get("core_families") or should_complete:
             revision = state.get("revision", 0) + 1
             state.update(core_families=families, revision=revision, updated_at=_iso(now))
-            if set(families) == set(FAMILIES) and not state.get("core_complete_at"):
+            if should_complete:
                 state["core_complete_at"] = _iso(now)
             self.store.write_round(state, [], [])
             self.publisher.publish(state["match"], [{"match": state["match"], "revision": revision, "families": families}])

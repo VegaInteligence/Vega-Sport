@@ -19,6 +19,8 @@
   - the unknown-assist sentence stays in scope, verified end to end (§6.3).
 - **Language:** English, because this is the test contract shared with reviewers. The French
   calculation pages are reconciled in batch F.
+- **Batch files.** Sections named by their GitHub issue, outside this file's numbers:
+  [FAILURE_MODES_OPTIMISATIONS.md](FAILURE_MODES_OPTIMISATIONS.md) (GH220, GH194, GH137 with GH145).
 
 ## 0. Conventions used by every batch
 
@@ -2295,6 +2297,47 @@ The PostgreSQL-to-ranking-to-report check uses the normal read role, HTTP respon
 the public report handler. The recorded football witness is replayed with the captured
 grades as inputs. The database fixture also models a new publication within the same
 tenth. Changes to the match tabs, images and share text are outside this transport step.
+
+### Display of the whole-number match grade
+
+| Situation | Expected |
+|---|---|
+| The match family supplies 36.4741562650442, then the ranking supplies 36.5 and the same exact value | The compositions and player table show 36 throughout, with the same ranking order |
+| The raw and display match families serve different observations before the ranking | The pitch and table read the same display family. A deployment without that family can still use the raw family |
+| An older ranking supplies just 36.5 while the same player's match family still supplies 36.4741562650442 | Use the match family's value if it rounds to the same tenth |
+| The exact field is invalid and the match family has no compatible value | Display the ranking's historical value |
+| The ranking has a measured zero or a missing grade | Zero remains visible. Precision alone adds no visible grade |
+| The match report displays a row with an exact grade | Use the same exact value in technical rows, image cards and the share text. Ranking, JSON and selection keep their existing contract |
+
+Replay Orenburg–CSKA with the ranking delayed in Chromium at desktop and iPhone
+sizes. Check the technical report based on the public report handler as well. A separate
+ranking value in the browser fixture confirms the response has reached the screen
+before checking the reference row. A synthetic score at the rounding boundary
+covers the match summary and shared report.
+
+The published tenth still drives sorting and selection. Two players tied at the
+tenth can display different whole numbers. The note's colour uses the same value
+as its label and the existing colour thresholds. The player report's season
+history and the Team of the Round use separate data paths in the coverage audit.
+
+### Raw match-player stats validator (VI-27)
+
+A grade recalculation can change the raw player stats response without changing
+the match revision. Exercise the public GET and HEAD routes on PostgreSQL after
+committing a grade change. Keep the fixture revision constant throughout.
+
+| Situation | Expected |
+|---|---|
+| A conditional GET holds the tag of an older grade and the match revision is identical | 200 with the new precise grade and its current tag |
+| A conditional HEAD holds the tag of an older grade | 200 with the current tag and no body |
+| The client already holds the tag of the unchanged response | GET and HEAD return 304 with the same tag and freshness as the 200 |
+| A client holds the former tag derived from the match revision | 200 with the current tag on the first revalidation |
+| The raw stats family is missing | 404 even with a conditional request |
+
+The response keeps its original statistics and shape. This checks revalidation
+when a cache contacts the API. The existing freshness duration still applies.
+The shared data versions are per source table. A write for another match can
+require a fresh response at its next revalidation, as for the display family.
 
 ## 33. Transfermarkt refreshes keep what was accepted (VI-31, written before the tests)
 
@@ -4647,6 +4690,30 @@ lendemain), 1 sur 26 à Lorient. Deux causes.
   la plus ancienne de ces lectures de blessures. Les suspensions affichées et leur fraîcheur ne changent pas (59y, 59aa).
   Attendus : le PSG du 24 Nov au soir, ses blessures lues et ses suspensions pas encore, n'affiche plus « 0 / 25 ».
 
+### 59.I. Le lecteur mort en boucle sur une suspension (GitHub #264 ; journaux du worker du 26 au 27 Nov 2026, écrit avant le correctif)
+
+Constat (journaux `/ecs/vega-v2-worker`) : depuis le 26 Nov 2026 à 1 h 36 UTC (2 h 36 à Paris), le processus `--transfermarkt process`
+meurt sur `smallint out of range` (`NumericValueOutOfRange`) dans `write_suspensions`, à l'INSERT dans
+`core.player_suspensions` ; il redémarre toutes les 5 minutes et relit la même unité en premier, intacte (313 morts au 27 Nov à 16 h 15 UTC, toutes cette trace ; la plupart moins d'une
+minute après le démarrage). Blessés,
+suspendus, valeurs marchandes et transferts ne sont presque plus mis à jour. Même schéma que 59am : une erreur de la base
+qui n'est pas un `Failed` tue le processus.
+
+- **59ap Une durée hors de la colonne.** `days` (smallint, −32 768 à 32 767) est calculé à partir des dates (fin − début
+  + 1), sans borne : des colonnes smallint de la table, c'est la seule que rien ne borne (matchs : 0 à 1 000, saison :
+  1900 à 2100). Une fin à plus de 89 ans du début (suspension à vie, date de fin factice) la dépasse. Le joueur en cause
+  n'est pas dans les journaux (le lecteur n'y écrit aucune clé d'unité). Attendus : une durée calculée hors de 0 à 32 767 jours est inconnue (`NULL`, comme une durée non donnée) ;
+  la suspension est écrite avec ses autres faits (dates, matchs, compétition, saison) tels quels ; les autres suspensions
+  de la réponse aussi ; le rejeu ne change rien (59d).
+- **59aq Une écriture refusée par la base n'arrête pas le lecteur.** Quelle que soit l'unité (profils, valeurs,
+  transferts, blessures, suspensions, effectifs, clubs, recherche), une erreur de données ou d'intégrité levée par la base
+  pendant son écriture (`psycopg.errors.DataError`, `IntegrityError` : valeur hors plage, contrainte CHECK, clé étrangère,
+  doublon) annule toute la transaction de l'unité (rien d'écrit, ni ligne ni file), puis l'unité échoue comme un refus :
+  `error_code` = `WRITE_REFUSED`, `last_http_status` = le statut de la réponse lue (200), `attempts` + 1, attente
+  exponentielle (`failed`), une ligne de journal `transfermarkt write_refused kind=… key=… sqlstate=…`. `Reader.read`
+  rend `failed` et le lecteur passe à l'unité suivante, qui s'écrit normalement. Les autres erreurs (connexion perdue,
+  `lock_timeout`, erreur du code) se propagent comme avant : le processus redémarre, la lecture n'est pas perdue.
+
 ### 59.Hypothèses non vérifiées
 
 - **H1** Aucune suspension EN COURS n'a été observée (sonde du 2026-11-24, fichier `07-…`) : on suppose qu'elle a la forme
@@ -5207,7 +5274,1323 @@ the five, and P1a is used everywhere); how many of the window's opponents have a
 150); the competition types production's editions get; the cost on production's base; the study's gain measured with
 `probable.py`'s absent and gone instead of its own. The bubble's wording of the score waits for hugo.
 
-## 62. The season projection: each match once, draws of its own for each match, the forecast's law (audit items 5 and 6, [#217](https://github.com/VegaInteligence/Vega-Sport/issues/217); 25 Nov 2026, written before the tests)
+### 61.4 `probable-v3`: the study v5.1's V51 (25 Nov 2026; written before the tests)
+
+The study `/mnt/project-files/blesses-suspendus/onze-probable/v51/` (`etude_onze_postes_v51.py`, read only on
+production, run 1 of 25 Nov 2026, `resultats_run1.md`; its design from Astra's second answer, `composition-probable/
+codex/reponse_codex_v5.md`) froze L75 on the adjustment year and judged it on the validation (1 Aug to 25 Nov 2026), in
+the clubs of the five leagues (1 253 team-matches), against `probable-v2`: starters found +0.024 [−0.011; +0.066],
+starters in the right slot (line and lane of the official sheet) +0.449 [+0.373; +0.521] (7.23 against 6.78), and
++0.176 [+0.131; +0.219] against v2's eleven merely re-placed. The criterion fixed before held; that validation had
+been looked at for v5, so the study's section 5 (matches since 26 Nov 2026) is re-run to confirm it. Elsewhere nothing
+changes. Display only, as 61.1.
+
+#### 61.4.1 Rules
+
+- **Label.** `probable.METHOD` = `probable-v3`. `probable-v1` and `probable-v2` stay selectable (`predict`, `compute`,
+  `refresh(method=…)`), unchanged (61a–61ad hold under them).
+- **Elsewhere** (a club not of the five leagues, 61.3): `probable-v2`'s P1a, its eleven, replacements, slots and shares.
+- **Window and history.** The club's last LONG = 30 complete confirmed elevens are read (61.1's rules, LOOKBACK
+  included); the window is the last WINDOW = 10 of them: the weights, scores, split, template, absent, gone, basis and
+  the pool are the window's, as v2's. The 20 older elevens serve only the permitted lines.
+- **A slot's label** (line, lane): the line of `power.role_of(formation, position_id, top)` (G, D, M, A); the lane by
+  the rank of `pitch_y` among the eleven's players of that line: the lowest L, the highest R, the others C; a line of
+  two players or fewer is all C. A starter without a line or without `pitch_y` has no label. `pitch_y` is the
+  provider's slot coordinate, not mirrored away from home (the study: the same full back keeps his lane 94 % of the time
+  from one venue to the other).
+- **Role shares.** Over every eleven read in the run (each club's history, each (match, club) once), with each starter's
+  main role (`agg.player_power`, as 61.1): q(r, s) = the share of label s among the labelled starts of role r, and
+  ql(r, ln) = the share of line ln; a role with fewer than 20 labelled starts: q is the share of s among all labelled
+  starts, ql is 0. A starter without a main role counts under « none ».
+- **Fit** A(p, s) = (n_ps + 2 q(r, s)) / (n_p + 2): n_ps = Σ w (the window's similarity weights) over the elevens p
+  started with label s; n_p = Σ w over those he started with any label; r his main role.
+- **Permitted lines** of p: the line of his main role; every line he started in (with a label) in the history; with
+  fewer than 3 labelled starts in the history and a known role, also every outfield line ln with ql(r, ln) ≥ 0.10. A
+  keeper (his line in the window, else his role's, G) may take the G slot only, and nobody else may.
+- **The eleven (five leagues).** v2's template (61.3: the formation of greatest weight in the chosen split, its most
+  recent complete eleven, else the split's most recent complete one); no template: v2's eleven and slots. The pool:
+  every player who appeared in the window, neither absent nor gone. The template's slots are filled together, one player
+  each, by the assignment that maximises Σ (0.25 · S + 0.75 · S · A) (S the score of 61.3, λ 0.75), a slot without a
+  label counting 0 for anyone. A player out of his permitted lines (or a keeper rule broken) counts −1 000: if the
+  best assignment holds one, the side gets v2's eleven and slots instead. Fewer available players than slots: the
+  slots left over stay empty (one short, as v2).
+- **The slots.** The chosen players are re-assigned to the template's slots by the assignment that maximises Σ S · A
+  within the permitted lines; ties go to the slot v2's `place` would give them (61.1's rules, no replacement).
+- **`replaces`.** A player in the slot of a template starter who is absent (not gone) and not in the eleven names
+  that absent player; otherwise none.
+- **`share`** = the score (61.3); the site draws v3's rows as v2's (no « Titulaire N fois sur M »).
+- **Reads.** 61.3's, with LONG elevens per club instead of WINDOW (the sheets of the 20 older ones too). Read only; no
+  migration.
+
+#### 61.4.2 Failure modes and expected outcomes
+
+| # | Situation | Expected |
+|---|---|---|
+| 61ae | Five leagues, 4-3-3: the left winger absent; on the bench a left winger (score 0.30, always on the left); the best attacking score a centre forward (0.57) who never plays wide | v3: the left winger at A-L, the centre forward at A-C; v2: the centre forward in the left winger's slot |
+| 61af | Absences in a five-league window (a winger, two wingers, a winger and the right winger); a midfielder absent where only a full back who played midfield in the history's older elevens (or a full back of few starts, his role's midfield share ≥ 0.10 with those elevens) can take the slot | each starter in one of his permitted lines; with the window alone as history, no assignment: 61ai; with the older elevens, a full back in midfield (corrected 25 Nov 2026 after the first run: the test had asked permitted lines of two absences without any assignment, which 61ai already gives to v2) |
+| 61ag | Few starts: a newcomer with no labelled start (a winger, the winger's starts 20 % in midfield); his role under 20 labelled starts | permitted A and M; only A |
+| 61ah | Keepers | a keeper only in the G slot, the G slot only to a keeper |
+| 61ai | No assignment within the permitted lines (a forward slot only a centre back can fill) | v2's eleven and slots, unchanged |
+| 61aj | Labels and fit by hand: a 5-3-2 (the left wing back y 0.11 at L, the left centre back y 0.31 at C), a 4-2-3-1; A with and without starts | as computed by hand |
+| 61ak | The same window, a club not of the five / no template | v2's eleven, replacements and slots |
+| 61al | `replaces` | the absent template starter's slot taker names him; a gone one is named by no one |
+| 61am | `probable-v1` and `probable-v2` selected after the change | the same elevens, replacements, slots and shares as before |
+| 61an | The worker's run under `vega_calc` | rows labelled `probable-v3`; basis = the window's 10 elevens; the history's 30 read; nothing else written (61k) |
+| 61ao | Parity with the study (`etude_onze_postes_v51.py`'s L75 on its two self-test worlds, with the study's q and ql given) | the same eleven and slots, case by case |
+
+61ae–61an: `backend/tests/test_probable_lineups.py`; 61ao: a draft outside the repository
+(`/mnt/project-files/composition-probable/probable-v3/parity/`).
+
+#### 61.4.3 Evidence (25 Nov 2026, branch `claude/probable-v3`, PR #225)
+
+- Tests: `test_probable_lineups` red 18 of 41 (3 failures, 15 errors), then green 41/41; `test_worker` 47/47; site
+  1 042/1 042 (local PostgreSQL 18; `/mnt/project-files/composition-probable/probable-v3/tests/`).
+- 61ao: `parity_v3.py` loads the study without its main() and compares, at each of its five-league sides, its L75 with
+  `predict(…, "probable-v3")` on its 30 elevens and its q and ql: world 1 488 sides, world 2 168, 0 mismatched (eleven,
+  slots, formation, share); the study's own v2 parity on the same module 973 + 341 cases, 0. Control (production's λ at
+  0.5): 66 + 3 mismatched, so the comparison sees a change. Neither world has a side without an assignment: the
+  fallback is covered by 61ai only.
+- Cost (`cost/bench_v3.py`, `bench_v2.py`'s synthetic base: 3 000 sides, all of the five leagues, 30 elevens each): a
+  run 21.5–22.2 s against 9.5–10.0 s for `probable-v2`; reads 10.9 s against 6.0 s (SHEETS 6.9 s against 2.9 s, WINDOWS
+  1.8 s against 0.9 s), the rest the labels and assignments. Production has far fewer five-league sides per run.
+- Not verified: production's step time (the worker logs `seconds=`), its share of fallbacks to v2, and the study's
+  section 5 (matches since 26 Nov 2026), to re-run monthly.
+
+## 62. The match page in five tabs (issue #221; hugo, 25 Nov 2026: mock-up https://claude.ai/artifact/3KkomqcnEFUSvY71pf6eWY validated, « ok code et push ses changements »; written before the tests)
+
+Site only (`MatchDetail.jsx` and the components it draws); no API, worker or migration. Each block of the eight tabs
+lives in one place. E2E: `tests/e2e/match-tabs.e2e.mjs` (the match's families mocked, the rest of the site on any API),
+then `tests/e2e/match-before-kickoff.e2e.mjs` brought to the new contract.
+
+### 62.1 Rules
+
+- **Tabs.** A match neither to play nor running on the feed: « Résumé », « Compositions », « Statistiques »,
+  « Analyses », « Avant-match », in that order, « Résumé » selected with no `view` in the address. Before kick-off
+  (`lineupsBeforeKickoff` and the feed not started): « Avant-match », « Compositions » only, « Avant-match » selected.
+  Running on the feed: « Direct », then the five (« Résumé » keeps its charts, shots and grades during the match).
+- **Addresses.** `view=overview|lineups|stats|analyses|context` open their tab. The former ones open the tab that holds
+  their block: `shots` → « Résumé », `players` → « Compositions », `standings` → « Avant-match ». A view the moment
+  does not show (`stats` before kick-off) opens the default tab; the address is not rewritten, so the tab opens once
+  it exists (kick-off). A tab click writes its own key (`overview` dropped as the default).
+- **Résumé.** « Le match minute par minute »: one card, a choice of « Probabilité de victoire », « xG cumulés » and
+  « Domination », each offered only when it has data (the forecast read, the summary's shots with an xG, the momentum
+  family); first offered selected; no card when none. Then « Carte des tirs » (the shot map with its team choice, the
+  shots listed under a fold « Voir les N tirs », closed), and « Meilleures notes » whose link « Tous les joueurs »
+  opens « Compositions ». Gone: « Les chiffres du match » (the figures under the score), « Occasions au fil du match »,
+  « Analyse des tirs », the separate « Probabilité de victoire » card.
+- **Compositions.** The line-ups as before; after kick-off, under them, the players' board (« Meilleure note du
+  match » and its three leaders, the table with its team choice and sorts). Before kick-off, no board.
+- **Statistiques.** Unchanged.
+- **Analyses.** « Qui a dominé, minute par minute » and « Première et deuxième mi-temps » are gone (one in
+  « Résumé », the other is the period choice of « Statistiques »); the rest unchanged. With nothing else to show:
+  « Aucune analyse disponible pour ce match. ».
+- **Avant-match.** As before, then the competition's table (the former « Classement » tab), for every match as that
+  tab showed it, a knockout round included (a cup's league phase or groups stay readable).
+- **Nothing lost (hugo, 25 Nov 2026: « faut être sûr de ne rien oublier ou perdre en terme de data »).** Each block of
+  the eight tabs is still drawn: « Les chiffres du match » (xG, shots, on target, possession under the score with
+  their halves on hover; all six, big chances and corners included, in « Statistiques »); « Première et deuxième
+  mi-temps » (the period choice of « Statistiques », same family); « Tirs collectés » (the fold, same rows, same team
+  choice); the momentum, the win probability and the cumulative xG (« Le match minute par minute »).
+
+### 62.2 Failure modes and expected outcomes (E2E)
+
+- **M1** finished match, no `view`: five tabs in the order above, « Résumé » selected, the address without `view`.
+- **M2** « Résumé » holds « Le match minute par minute », « Carte des tirs », « Meilleures notes », and none of « Les
+  chiffres du match », « Occasions au fil du match », « Analyse des tirs ».
+- **M3** the three choices with data; « Probabilité de victoire » selected, its chart (`data-chart="win-probability"`);
+  « xG cumulés » draws `svg.xg-timeline`; « Domination » draws `data-chart="momentum"`.
+- **M4** no forecast and no momentum: « xG cumulés » alone, its chart drawn.
+- **M5** the fold lists every shot of the shots family (N in « Voir les N tirs », N rows) once opened.
+- **M6** « Tous les joueurs » selects « Compositions » (`view=lineups`); the players' table is there under the pitch.
+- **M7** « Analyses » holds neither « Qui a dominé, minute par minute » nor « Première et deuxième mi-temps », even with
+  the momentum family and both halves' statistics.
+- **M8** a league match: « Avant-match » shows the competition's table; a final (`roundName` « Final ») too.
+- **M9** each former address: `shots` → « Résumé », `players` → « Compositions », `standings` → « Avant-match ».
+- **M10** before kick-off: two tabs, « Avant-match » selected; `view=stats` opens « Avant-match »; no game family read.
+- **M11** phone (393 px): no sideways scroll on « Résumé » and « Compositions ».
+- **M12** no page error.
+- **M14** « Statistiques » offers « Match », « 1re mi-temps », « 2e mi-temps », the second half's own values drawn.
+- **M13** (`match-before-kickoff.e2e.mjs`, transition) once the feed runs: « Direct » first, « Résumé » still a tab.
+
+## 63. The match page after hugo's review of § 62 in production (hugo, 25 Nov 2026, 18 h 31; written before the tests)
+
+hugo's words: the shot map « est dégueulasse » (both teams' shots on the same goal, two blues): each team on its own
+side, a choice of the half (1re mi-temps, 2e mi-temps, prolongation…), and for the shoot-out only the goal with a team
+choice; in « Compositions » a search in the players' table; the finished match's strip (« Meilleure note du match »
+and its three leaders) moved to the Résumé; « Les actions qui ont pesé le plus » longer, to fill its holes; the table
+out of « Avant-match », in a tab of its own with the competition's projection. Site only. Amends § 62.1.
+
+### 63.1 Rules
+
+- **Tabs.** « Résumé », « Compositions », « Statistiques », « Analyses », « Classement », « Avant-match » (a finished
+  match); before kick-off « Avant-match », « Compositions », « Classement »; in play « Direct » then the six.
+  `view=standings` opens « Classement »; « Avant-match » no longer has the table.
+- **Classement.** The competition's table (`.match-standings-card`, as before) and, when the base projects the season
+  (`/api/forecasts/season`), « Projection de fin de saison » (the competition page's projection table).
+- **Carte des tirs.** One pitch, each team on its side: the home team's shots in the left half (they attack the left
+  goal), the away team's in the right half, each in its team colour (`var(--home)`, `var(--away)`), its name at its
+  end. A choice of the period among those with shots: « Match », « 1re mi-temps », « 2e mi-temps », « Prolongation »
+  (ExtraTime), « Tirs au but » (Penalties). « Tirs au but » draws the goal seen from the pitch
+  (`data-chart="goal-mouth"`, posts at y 30.34 and 37.66 m, bar at 2.44 m, from `goal_crossed_y/z`), one mark per kick
+  (scored, saved, missed), and a team choice (« Les deux », home, away). The list under the fold follows the period
+  (and, on the goal, the team).
+- **Résumé of a finished match.** The strip of « Compositions » (« Meilleure note du match », « Le plus dangereux »,
+  « Le plus présent », « Le plus solide ») opens the Résumé; « Compositions » no longer has it. Not before the end
+  (status `finished`).
+- **Compositions.** Above the players' table, a search field « Rechercher un joueur »: the rows whose name holds the
+  text (accents and case ignored), with the team choice; none: « Aucun joueur ne correspond à « … ». ».
+- **Analyses.** « Les actions qui ont pesé le plus » lists up to 10 players (6 before).
+
+### 63.2 Failure modes and expected outcomes (E2E, `tests/e2e/match-tabs.e2e.mjs`)
+
+- **R1** finished match: six tabs in the order above; before kick-off three; `view=standings` → « Classement ».
+- **R2** « Classement »: the table card and « Projection de fin de saison » with a row per team of the projection;
+  « Avant-match » without `.match-standings-card`.
+- **R3** the shot map: every home shot left of the halfway line, every away shot right of it (`data-side`), two colours.
+- **R4** the period choice lists « Match », « 1re mi-temps », « 2e mi-temps », « Tirs au but » (the mock's periods,
+  no extra time); « 1re mi-temps » leaves the first half's shots only (map and list).
+- **R5** « Tirs au but »: `data-chart="goal-mouth"`, one mark per kick; the team choice leaves one team's kicks.
+- **R6** the Résumé of a finished match opens with « Meilleure note du match » (the best grade's player) before
+  « Le match minute par minute »; « Compositions » has no « Meilleure note du match ».
+- **R7** « Compositions »: typing « demb » leaves Dembélé's row only; « zzz » shows « Aucun joueur ne correspond ».
+- **R8** « Les actions qui ont pesé le plus » with 12 players valued: 10 rows.
+
+### 63.3 Second review (hugo, 25 Nov 2026, 18 h 47, on the preview of PR #224; written before the tests)
+
+hugo's words: « y'a encore le bouton voir les tirs », « sur la droite la liste des joueurs est plus courte que la hauteur
+de la map des tirs », and for « Classement » the competition page's own block (his screenshots: the edition's head with
+« Classement · Matchs · Tableau · Projection », and the projection table with Top 8, Barrages, Éliminé, 8es…
+Vainqueur). Amends § 63.1.
+
+- **Carte des tirs.** No list and no « Voir / Masquer les N tirs » under the map: each mark is focusable and tells its
+  shot (its label, its card on hover), as before.
+- **Meilleures notes.** Up to 8 players (5 before); on a computer the card ends with the shot map beside it, its rows
+  sharing the card's height when they are fewer.
+- **Classement.** For a competition the site collects, the competitions page's block itself
+  (`components/CompetitionEdition.jsx`, moved out of `views/CompetitionsPage.jsx` unchanged): the edition's head, the
+  season choice and the views « Classement », « Matchs », « Tableau » (a cup), « Projection » (where the base projects
+  the season), on the match's season. Embedded, it leaves out the side cards of the competition page and does not
+  change the site's season. A cup read from the cup index keeps the match's table (`.match-standings-card`).
+
+Failure modes (E2E, same file):
+
+- **R9** the Résumé has no `ol.match-shot-list` and no button « Voir les … tirs »; the map's marks have a label each
+  (5 for the mock's 5 shots). Replaces M5.
+- **R10** at 1440 px, the last row of « Meilleures notes » ends within 16 px of the foot of the pitch's drawing beside
+  it (the two cards already shared their height: the rows, not the card, fell short).
+- **R11** « Classement » (Ligue 1, 2026/2027): the group « Vue de la compétition » holds « Classement », « Matchs »
+  and « Projection »; « Classement » shows the competition's table (`.competition-standings table.standings-table`);
+  « Projection » shows `table.season-projection` with a row per team of the projection (18). Replaces R2's table card;
+  a final (M8b) shows the same block.
+
+### 63.4 Codex's review of PR #224 (25 Nov 2026, 17 h 48; checked against the code, written before the tests)
+
+- **Periods in both spellings.** A match without a summary version draws the shots it carries (the season's record,
+  `backend/api/src/match-record.mjs`), whose periods are the base's `first_half`, `second_half`, `extra_time`,
+  `penalties`; the shots family spells them `FirstHalf`, `SecondHalf`, `ExtraTime`, `Penalties`. Both read the same:
+  the period choice is offered and « Match » leaves the shoot-out out. The helpers move to `services/match-shots.js`.
+- **A blocked shot is not « Cadré ».** The provider can mark a blocked attempt on target (`match_m_08LEIz`); the map
+  draws it in outline, as its card says « Tir contré ».
+
+Failure modes:
+
+- **R12** (`tests/match-shots.test.mjs`) the base's spellings: `shotPeriods` gives « Match », « 1re mi-temps »,
+  « 2e mi-temps », « Tirs au but »; `shotsOf(…, "all")` leaves the `penalties` kicks out; `shotsOf(…, "FirstHalf")`
+  finds the `first_half` shots. The family's spellings give the same.
+- **R13** (`match-tabs.e2e.mjs`) a blocked shot marked on target is drawn with no fill.
+
+### 63.5 « Meilleures notes » longer (hugo, 25 Nov 2026, 19 h 03; written before the tests)
+
+hugo's words: « au lieu d'en choisir que 4 augmente le nombre affiché ». The card took its players from the rows the
+page holds (the summary's few leaders) as soon as one carried its grade, and never looked at the match's grades
+(`/api/rankings/match`), which hold every graded player. Rule: when the pool has fewer graded rows (from 60 minutes)
+than the grades, the grades decide, by rank, up to 8; the 60-minute floor stays (a cameo is shown in Compositions, not
+ranked here).
+
+- **R14** (`tests/match-grades.test.mjs`) a pool of 4 graded rows and 11 grades from 60 minutes: 8 rows, by rank, no
+  duplicate, the 30-minute cameo left out; a pool of `count` rows keeps its order.
+- **R14** (`match-tabs.e2e.mjs`) the page holds 4 players and the grades 12: « Meilleures notes » shows 8 rows,
+  Dembélé first.
+
+### 63.6 The page's head, direction C « Le fil des matchs » (hugo, 25 Nov 2026, 19 h 03: « je choisi le C »; written before the tests)
+
+hugo found the head ugly (« il faut re design cette partie je la trouve laide », 18 h 39) and chose direction C of
+the mock-up `/mnt/project-files/fusion-onglets-match/maquette-haut-page-match.html`
+(https://claude.ai/artifact/VN84rchq6aR4NwBgin2tZK). It replaces the breadcrumb row, the previous / next bar and the
+scoreboard's top line (competition and date).
+
+- **Top row** (`.match-head`): on the left « ← Résultats » (or « Matchs à venir », as before), « / », then the
+  competition's button (its logo, its name, the season, « · » and the round, a chevron), which opens the round picker
+  (unchanged: rounds, a club search); on the right « Rapport du match » and « Enregistrer ». Without the season's list
+  the button is plain text (name and season), no picker.
+- **The thread** (`nav[aria-label="Matchs de la compétition"]`): « Match précédent » and « Match suivant » arrows (the
+  neighbours in the season's kick-off order, into the next round at either end, as before) around a strip of match
+  tiles: up to six before and six after the current one, each with its round and day, both teams and the score (or
+  the kick-off time); the current tile is marked (`aria-current="page"`) and scrolled into view. A tile opens its
+  match, keeping the address's view. While the list loads, a strip of the same height; without a list, no thread.
+- **Scoreboard.** No line above the teams: the status reads « Terminé · 28 nov. 2026 · 20:45 » (date and time in
+  Paris). Teams, score, shoot-out note and figures are unchanged.
+- Nothing lost: competition, season, round, previous, next, picker, report, bookmark, back link, date and time all
+  stay on the page.
+
+Failure modes (E2E, `match-tabs.e2e.mjs`, the season's fixtures mocked: rounds 13, 14 and 15, four matches each, the
+match in round 14):
+
+- **R15** the top row: « Résultats », the competition's button naming « Ligue 1 », « 2026/2027 » and the round
+  (« 14ᵉ journée », the site's label), « Rapport du match », « Enregistrer »; no `.match-breadcrumb-row`, no `.scoreboard-meta`; the status holds the date.
+- **R16** the thread: the tiles are the six before and six after in kick-off order, the current one marked and fully
+  inside the strip's visible width.
+- **R17** « Match précédent » / « Match suivant » point at the neighbours and keep `view`.
+- **R18** the competition's button opens the picker on round 14, the current match marked.
+- **R19** at 393 px: no sideways scroll, the current tile visible.
+
+### 63.7 Codex's second review of PR #224 (25 Nov 2026, 19 h 09; checked against the code, written before the tests)
+
+- **Goal crossings in both spellings.** The season's record of a match carries `goalCrossedY` / `goalCrossedZ`
+  (`match-record.mjs`), the shots family `goal_crossed_y/z` (normalised to `goalY` / `goalZ`): the shoot-out's goal
+  reads both (`shotGoal` in `services/match-shots.js`).
+- **The match's table keeps what « MatchStandings » did** (found while checking the finding): embedded, the
+  competition's block (a) highlights the match's two teams in the table (`data-match-team`, as before) and (b) when the
+  fixtures read gives an empty snapshot for a season the manifest holds, loads that competition's season partition
+  (`seasonSnapshotFixtures`, moved out of `MatchStandings.jsx`), so a deep-linked match of another season keeps its
+  table.
+
+Failure modes:
+
+- **R20** (`tests/match-shots.test.mjs`) `shotGoal` gives { y, z } from `goalY/goalZ` and from `goalCrossedY/Z`; null
+  without either.
+- **R21** (`match-tabs.e2e.mjs`) « Classement »: the table marks PSG's and Lorient's rows (`data-match-team`).
+- (b) has no E2E of its own here (it needs a manifest whose season is not the site's); it is the former loader's code,
+  moved unchanged and called the same way.
+
+## 64. The match page in production: a round twice, and the teams' colours (hugo, 25 Nov 2026, 19 h 39; written before the tests)
+
+hugo, on the round picker of a Champions League match: « pq j'ai deux fois 3 et phase de ligue 3e journée », then
+« plutôt que d'avoir bleu et violet est-ce qu'on peut pas déduire des couleurs avec chaque couleur dominante du logo et
+si on a pas on reprend bleu et violet ».
+
+### 64.1 Rules
+
+- **One round, one chip.** The base names a European league phase's round two ways, « 3 » and « League Stage - Round 3 »
+  (`backend/api/src/routes/home.mjs` reads both). `matchdayGroups` puts both in one round: the number is its name (its
+  chip reads « 3 », it sorts with the numbered rounds) and its label keeps « Phase de ligue · 3ᵉ journée » when one of
+  its rows said so. A play-off round stays apart from the regular one of the same number (§ existing test).
+- **Each team in its crest's colour.** On the match page, `--home` and `--away` take the dominant colour of each
+  team's crest: the most frequent coloured hue of its opaque pixels (white, black and greys are not a colour), when it
+  covers at least 8 % of them. The hue and saturation are the crest's; the lightness is set per theme so the colour
+  reads on the page (dark theme 62–72 %, light theme 34–44 %).
+- **Fallback.** No crest, a crest that cannot be read, or a crest with no colour (black and white, grey): that side
+  keeps today's colour (home blue, away violet).
+- **Two colours that clash** (hues less than 40° apart): the away side takes its crest's second colour when it has one
+  far enough; otherwise its fallback (violet, or blue when the home colour is itself near violet).
+- **Codex's review of PR #229** (checked against the code): (a) a home colour between the theme's blue and violet
+  (215°–255°) with an away crest as close clashed with both fallbacks and the away side kept violet: the opposite hue
+  of the home colour comes last; (b) a shot's tooltip is drawn in `document.body` (`HoverCard.jsx`), outside the page
+  that holds the colours: `--chart-home` / `--chart-away` are also set on `body` while the match page is open.
+- **Reading the crest.** A crest copy lives on the API's image host, which sends no CORS header, so a canvas cannot read
+  it. The site serves the same file from its own origin (`/api/crest/data/sources/…/<hash>.<ext>`: only an address
+  `safeResolvedMedia` accepts, fetched from `${API_ORIGIN}`, cached a year: the name is the content's hash).
+
+### 64.2 Failure modes and expected outcomes
+
+- **R22** (`tests/competition-matchdays.test.mjs`) « 3 » and « League Stage - Round 3 » make one round: key
+  `regular:3`, name « 3 », label « Phase de ligue · 3ᵉ journée », both matches in it; « 4 » after it.
+- **R23** (`tests/crest-colours.test.mjs`) a crest mostly red with white gives red; a black-and-white crest gives no
+  colour; transparent pixels do not count; a crest with two colours gives both, the larger first.
+- **R24** (same file) two clashing reds: the away side takes its second colour, or its fallback when it has none; a
+  side with no colour keeps its fallback; two 235° crests: the away side takes 55°; the lightness of each theme stays
+  in its range.
+- **R25** (`tests/crest-route.test.mjs`) the crest route serves only an image copy's address (`data/sources/…/<hash>.
+  (webp|png|jpg)`), anything else is 404 without a fetch; a served file is `immutable`.
+- **R26** (`match-tabs.e2e.mjs`) the match page sets `--home` and `--away` from the crests (PSG's blue, Lorient's
+  orange in the mocks), and keeps blue and violet when the crests do not load.
+
+## 65. The « Classement » tab of a European match on a match night (hugo, 25 Nov 2026, 21 h 12; written before the tests)
+
+hugo, on Arsenal – Dortmund (Champions League, league phase, 5th round): « quand je clique sur arsenal dortmund et que
+je vais dans classement j'ai Classement indisponible pour cette compétition pour le moment », then « d'ailleurs j'ai le
+même problème sur les autres matchs ».
+
+What production served that evening (read from hugo's Mac, 21 h 15): `/api/standings?competition=l_0bfbkO` and
+`/api/cup-snapshot?kind=standings&…` answer 200 with one table « Champions League » of 36 clubs, source `Vega`: the
+official table (SportScore) was behind the results of the round, so the base served the one it computes from them
+(`api.standings`, migration 159; only `regular` and `group` rounds count, `vega/calculator.py`). The site keeps a
+result-derived table to plain league formats only (`plainLeagueTable`: a league known to be plain, or a finished double
+round-robin): five matches each among 36 clubs is neither, so the table was dropped, the fixtures were not a complete
+home-and-away schedule either, and the tab said « indisponible ». The competition's own page did the same. The Premier
+League and the Bundesliga were served by SportScore that evening, so their matches were not affected; the Europa League
+and the Conference League, played the next evening, would have been.
+
+### 65.1 Rules
+
+- **A European league phase is a plain table.** Since 2024/2025 the Champions League, the Europa League and the
+  Conference League open with one league phase: every club in one table, eight matches each, against different
+  opponents. A table the base computed from the results is shown for them, as an official one is, when it is that
+  table: one table, at least three clubs, no club with more than eight matches. It carries the note that it was
+  computed from the results (« N matchs pris en compte »), as any result-derived table.
+- **Nothing else changes.** A season before 2024/2025 (groups) keeps UEFA's official tables (`hasUefaStandings`); a
+  derived table with several tables or more than eight matches for a club is still dropped; the other non-plain leagues
+  keep today's rule.
+
+### 65.2 Failure modes and expected outcomes
+
+- **R27** (`tests/match-standings-served.test.mjs`) the Champions League 2026/2027, a `Vega` table of 36 clubs with four
+  or five matches each: the table is shown, the match's teams marked, with « matchs pris en compte »; the same table for
+  2023/2024 (groups) or with a club at nine matches: not shown.
+
+## 66. The teams' colours on the home page's « Choc de la semaine » (hugo, 25 Nov 2026, 21 h 29; written before the tests)
+
+hugo, after § 64 in production: « pour les couleurs je veux aussi sur le choc de la semaine sur la page d'accueil ».
+
+### 66.1 Rules
+
+- **The same colours as the match page.** The « Le choc de la semaine » card (`HomeMatchday.jsx`, `.home-motw`) sets
+  `--home` and `--away` from its two teams' crests with the rules of § 64 (`useCrestColours`: dominant colour, lightness
+  per theme, clash rule, blue and violet without a colour). Everything the card draws in the two colours follows: the
+  xG race's lines and areas, the legend's dots, the stat bars, the shot map, the goal markers and the xG tooltip.
+- **Only that card.** The other blocks of the home page (the strip, the forecasts, the tables) keep the theme's blue
+  and violet: the variables are set on the card, not on the page.
+- **Unchanged:** the crests themselves, the card's layout, its texts.
+
+### 66.2 Failure modes and expected outcomes
+
+- **K1** (`tests/e2e/home-colours.e2e.mjs`) the card's home side in its crest's red and its away side in its crest's
+  green (test crests served for the two teams the home read names): the legend's dots, the xG lines and the stat bars
+  have those hues.
+- **K2** (same file) the page outside the card keeps the theme's `--home` and `--away`.
+- **K3** (same file) crests that cannot be read: the card keeps blue and violet, no variable set on it.
+- **K4** (same file) no page error.
+
+## 67. PSG – Roma in play: the official line-ups without photos, and « incohérentes » without statistics (hugo, 25 Nov 2026, 21 h 10 Paris: « sur psg roma les compo officeile j'ai pas les images et aussi j'ai marqué statistique d'equipe signalé comme incoherente alors que y'a aucun stat »; written before the tests)
+
+Two causes, read in the code (`m_36394c`, in play at the time):
+
+- **Photos.** `GET /api/matches/{id}/lineups` (`lineupsBody`, `match-families.mjs`) carries no photo: the provider's
+  line-up has none. `lineupView` (`match-tabs.js`) takes a player's photo from his statistics row, his grade or our
+  probable eleven. The first two exist only once the match's player statistics are read (after the final whistle);
+  our probable eleven is read only while a side lacks the provider's eleven (`probableWanted`). From the moment both
+  official elevens are in until the player statistics arrive (about an hour before kick-off, then the whole match),
+  no player has a photo; a substitute or a starter our eleven did not name never has one before the final whistle.
+- **« Statistiques d'équipe signalées comme incohérentes ».** The former backend set `teamStatsReliable` false on a
+  match whose statistics were suspicious zeros (« Zéros suspects », `02-valeurs-absentes-et-fiabilite.md`). The read
+  API sets it to `team_stats_ok`, that is `match_coverage.team_stats = 'ok'` (`021_api_matches.sql`): false for every
+  match whose team statistics are not read yet (`pending`: before and during the match) or that the provider does
+  not have (`unavailable`). The read API never detects an inconsistency (`clubs.mjs`: « team statistics have one
+  source »). The page's three warnings (`MatchDetail.jsx`, `TeamStats` and `PlayerStats` in `MatchSections.jsx`)
+  read the flag alone, so they say « incohérentes » on matches that simply have no statistics yet.
+
+### 67.1 Rules
+
+- **Each line-up player carries his photo.** `lineupsBody` adds `image_url` to each starter and substitute: the
+  player's photo in the base (`core.players.photo_asset_id`, the same address as the statistics' and the events'
+  `player_image_url`), or null. It is read with the line-up, so it is there before kick-off and during the match,
+  whether or not the player has statistics. No migration: the route joins `api.player_profiles` on
+  `api.internal_id('player', player_id)`. The rest of the body is unchanged (the provider's fields, in their order).
+- **The former body is not kept.** The family's ETag is the hash of its address and the match's revision; the photos
+  change the body without a new revision, so a browser or CloudFront holding the former body would get a 304 and
+  keep it. The line-ups' ETag adds the body's shape (`photos`) to the hash.
+- **The site uses it last but one.** `lineupView`'s photo: the statistics row's, else the grade's, else the line-up's
+  own `image_url`, else our probable eleven's.
+- **« Incohérentes » only on statistics that exist.** `teamStatsFlagged(match)` (`match-tabs.js`) is true only when
+  `coverage.teamStatsReliable === false` **and** the match has team statistics (`match.stats` not empty). The three
+  warnings read it; nothing else changes. With the read API as it is, a match with team statistics has
+  `team_stats = 'ok'`, so the warning no longer shows; it comes back if the flag ever marks statistics that exist.
+- **Calculations unchanged.** `club-scout.js` and `club-analysis.js` keep reading the flag itself: a match whose team
+  statistics are not read is still left out of a club's averages.
+
+### 67.2 Failure modes and expected outcomes
+
+- **R28** (`backend/api/test/match-families.test.mjs`, the real match's round trip) `/lineups` equals the provider's
+  line-ups once each player's `image_url` is set aside; each player's `image_url` is his photo in the players'
+  fixture, or null for a player the base has no photo of; at least one starter has a photo; a request with the
+  former ETag (address and revision only) gets 200 and a new ETag.
+- **R29** (`tests/match-lineups-probable.test.mjs`) `lineupView` with no statistics rows, no grades and no probable
+  eleven gives each player the line-up's own `image_url`; a statistics row's photo still comes first; a player whose
+  line-up entry has none takes our probable eleven's.
+- **R30** (same file) `teamStatsFlagged`: false for a match in play whose flag is false and has no statistics (PSG –
+  Roma); false when the flag is true or absent; true when the flag is false and the match has statistics.
+- **R31** (same file) `MatchDetail.jsx` and `MatchSections.jsx` show « incohérent » warnings through
+  `teamStatsFlagged` only: neither reads `teamStatsReliable === false` itself.
+- **R32** (`tests/explorer.test.mjs`) the statistics and players sections of a match whose flag is false say
+  « incohérentes » when it has team statistics and say nothing of the kind when it has none.
+
+## 68. The teams' rank on « Le choc de la semaine » is the one of the match's competition (hugo, 25 Nov 2026, 21 h 50; written before the tests)
+
+On the home page, « Le choc de la semaine » was Arsenal – Dortmund (Champions League): both teams read « 1er », their
+place in their own league (`ranks`: the home read's ranks exclude the cups, `home.mjs`). hugo: « je veux le rang de la
+compétition où a lieu le match ».
+
+### 68.1 Rules
+
+- **The match's competition.** A team's rank under its name is its place in the competition the match belongs to.
+  When the served rank is of that competition (`rank.leagueId` is the match's league), it is kept with its form, as
+  before. Otherwise the card reads the competition's table for the match's season (`/api/standings?competition=…&season=
+  …`, the table the competition's page shows: official, else computed from the results) and shows the team's
+  `position` there. That rank has no form beside it: the served form is of another competition.
+- **Never another competition's rank.** While that table loads, when it cannot be read or when the team is not in it,
+  no rank is shown.
+
+### 68.2 Failure modes and expected outcomes
+
+- **R28** (`tests/home-match-rank.test.mjs`) a Champions League match whose two teams have league ranks 1 and 1: the
+  card reads `/api/standings?competition=l_0bfbkO&season=2026%2F2027` and shows « 6e » and « 8e » without form; while it
+  loads, or when the table fails, no « 1er »; a Premier League match with league ranks: « 3e » and « 5e » with their
+  form, and no standings read.
+
+## 69. A match graded as soon as its player statistics arrive (hugo, 25 Nov 2026, 21 h 37 Paris: « met cela en match », after Sabah FK – Barcelone stayed without grades; GitHub #236, VI-163; written before the tests)
+
+Numbered after § 68 (PR #235). Measured on production, read only
+(`/mnt/project-files/notes-match-par-match/arrivals.py`, output `arrivals_run1.txt`, 25 Nov 2026):
+
+- Sabah FK – Barcelone (m_18IfVI): seen finished at 20:02:02 UTC, every detail family within 16 s, its 46 player
+  statistics rows at 20:02:14 and never changed since. The season's players run (`power.refresh_players`, from
+  `models.refresh_daily`) started at 20:02:03, 11 s before them, and published at 20:03:59 without the match; the next
+  one waits at least `RECOMPUTE_AFTER` = 1 h (`due_seasons`). The finished status makes the season due at once (its
+  last run was 6 h old), so the pass starts before the details are fetched: a race on every match night.
+- The 456 finished PitchAPI matches of the 14 days before: player statistics p50 0.3, p90 3.5, p95 7.5, max 101 minutes
+  after the match was seen finished; none whose statistics changed again more than 60 minutes after they arrived.
+
+Read in the code (main 3cc7ac6): the run reads the award year's rows (`PLAYER_MATCHES`), restores the zeros
+(`restore_zeros`: per match, and per edition over the year's rows), gives each row its role (`assign_roles`: the slot's,
+else the player's most played slot role of the year), fits the contribution references on the year's rows
+(`references`: per role and indicator, a Poisson fit α, β for a volume, a rate p for a conditional, 0 for a relative,
+and the spread s), computes C (`match_contribution`) and the grade z against the finished year's grade references
+(`match_index`, `grade_reference_year`, kept in `agg.match_grade_roles/spreads/quantiles`), then `write_match_grades`
+upserts the year's grades and deletes every grade of the award year it did not compute. The contribution references are
+kept nowhere; `agg.team_elo` of a new match exists only after the next Elo pass.
+
+### 69.1 Rules
+
+- **Graded by the step.** A match of a PitchAPI edition (`archive_key` and `cup_key` null), `finished`, kicked off in
+  the last `WINDOW` = 3 days, its `player_stats` coverage `ok`, whose award year (1 August to 31 July of its date) has a
+  published players run with kept contribution references, and whose player statistics changed after that run started
+  (their latest `updated_at` later than its `started_at`: the run did not read them). Not graded again: a match the
+  step graded since its rows last changed, unless a players run of its year was published after that grading (its write
+  may have replaced or removed the step's grades). At most `LIMIT` = 40 matches a pass, the oldest rows first. The
+  finished matches are found by kick-off (178's index `matches_finished_kickoff`), never by reading every match.
+- **Its references.** The last published players run of the award year: its contribution references, now kept by
+  every run in `agg.player_contribution_refs` (178: role, indicator, kind, α, β, p, s, run), and the grade references of
+  its reference year (`grade_reference_year`, read with `read_grade_references`). A year without either (no run since
+  178, a year graded against its own rows, a partial year of § 47) is left to its run, as before.
+- **Its rows.** The run's own read (`PLAYER_MATCHES`) restricted to the match, then the run's own functions:
+  - a row whose team is neither side of the match is not graded;
+  - the zeros: per match as the run; per edition from the edition's rows of the award year (the same rule, the same
+    rows: `restore_zeros` given the edition's statistics seen above zero);
+  - the role: the slot's (`role_of` with the team's highest slot in the match), else the player's most played slot
+    role over his rows of the award year (the same rows the run reads), else `LINE_DEFAULT`, else goalkeeper by
+    `goals_prevented`; a row without a role is not graded;
+  - the Elo: the match's `agg.team_elo` rows when they exist; else each team's last `elo_after` before the match's
+    kick-off, which is the next Elo pass's `elo_before` when nothing before the match changed; none: delta 0, as the run;
+  - C with `match_contribution` and z with `match_index`: no contribution, or no reference for the role, no grade.
+  The same rows with the same references and the same Elo give the run's z.
+- **Writing, one transaction a pass** (`lock_timeout` 5 s: a run writing the same year makes the pass fail and wait for
+  the next one, never the collection wait):
+  - the match's grades upserted as the run does (a grade that moved is rewritten, `first_z` kept), `run_id` the run
+    whose references were read, `ref_season` its reference year;
+  - `agg.player_grade_editions` of the match's players in its edition, recomputed from the grades (the run's formula);
+  - one row of `agg.match_grade_arrivals` (178: the match, its rows' latest `updated_at`, when it was graded, the run,
+    the players graded); rows of matches kicked off more than 7 days ago are deleted;
+  - the match's resource version advanced (`ops.resource_versions`, kind `match`): the summary's ETag changes with the
+    next publication;
+  - its edition's resource version advanced (kind `competition_season`, Codex's review of #238): a player's, a club's
+    or a season's read (`actorVersion`, `scopeVersion` in the read API) is validated by its editions' versions alone,
+    not by the publication or the match, so a read cached between the rows' arrival and the step would keep answering
+    without the grades until another change of the edition. The versions are advanced after the grades, in the order
+    of the collection (`store._flush_versions`: kind, then id).
+  Nothing else: no ranking, no `agg.player_power_matches`, no level, no award race, no exclusion.
+- **The run.** Same cadence. It keeps its contribution references with its ranking (same transaction). Its grades
+  replace the step's when they moved: `first_z` keeps the step's, so the drift between them can be read. Its delete of
+  the award year's grades it did not compute spares a grade changed after the run started: the step's grade of a match
+  whose rows came after the run's read (the race above) stays until a run reads the match.
+- **The worker.** In the collection's own process, at each planning round (every 60 s), after the line-up forecasts: the
+  side process can be an hour into a season. A pass that fails is logged (`match grades error=<code>`) and the
+  collection goes on; a pass that grades logs `match grades matches=<n> players=<m>`.
+
+### 69.2 Failure modes and expected outcomes
+
+Tests: `backend/tests/test_grades_on_arrival.py` (disposable local base `vega_v2_grades_test`, under `vega_calc` and
+`vega_read`; names carry the cases) and `backend/tests/test_worker.py`.
+
+| # | Situation | Expected |
+|---|---|---|
+| 69a | A match read by the year's run, its grades removed and its rows stamped after the run started (the race), then the step | every player-match graded again: the run's z (to 1e-4), role, minutes, team; `ref_season` and `run_id` the run's |
+| 69b | The same, the match also missing from `agg.team_elo` | the same z: the teams' last `elo_after` before the kick-off is the run's `elo_before` |
+| 69c | A substitute with no slot, a player whose blank statistic is published elsewhere in the edition | the run's role and the run's restored zero, so the run's z |
+| 69d | Not graded by the step: a match not finished; `player_stats` not `ok`; a cup edition; kicked off 4 days ago; rows older than the run's start; a year without a published run; a run without kept contribution references | no grade, no arrival row |
+| 69e | A second pass with nothing new | nothing written: same `changed_at`, same arrival row, no resource version moved |
+| 69f | The rows change again after the step | graded again with the new rows; `first_z` kept |
+| 69g | A run published after the step's grade, which did not read the match | its delete spares the step's grades; the step's next pass reads the match again and changes nothing |
+| 69h | A run that started after the step's grade and did not compute it (the row is gone from the year) | that grade deleted, as before |
+| 69i | A row of a third team; a row without any role | not graded; the match's other rows are |
+| 69j | What the step writes | the grades, the editions' sums equal to the run's formula, one arrival row, the match's and its edition's resource versions + 1; `agg.player_power`, `agg.player_power_matches`, `agg.player_contribution_refs` unchanged |
+| 69k | The players' grade status (`api.player_grade_status`) before and after the step | `pending`, then `graded` or `below_display_threshold` |
+| 69l | The run keeps its contribution references | one row per role and indicator the run fitted, of its run; the expectations rebuilt from them equal the run's (to 1e-9) |
+| 69m | The worker: a planning round; the step failing | the step called with the worker's clock; the failure logged with its code, the job taken |
+
+Not verified: the time of a pass on production's base (measured locally only); how often production's runs move the
+step's grades (`first_z` against `z`, to read after a week).
+
+## 70. The page of a match to come: four retouches (hugo, 25 Nov 2026, 21 h 52; mock-up https://claude.ai/artifact/Prb21eKP44eDYHLC3Xo3N8, proposal A chosen at 21 h 58; written before the tests)
+
+hugo, on Paris Saint-Germain – Roma before kick-off: the horizontal line glued to the buttons is ugly; « À venir · 25 nov. »
+sits in a square box; the forecast's text must be redesigned; without recent head-to-heads, « Joueurs les plus utilisés »
+takes the whole width, one half per team.
+
+### 70.1 Rules
+
+- **No line under the head.** The scoreboard has no top border (`.match-scoreboard`), on every match page.
+- **The status as text.** The status line (« À venir · 25 nov. 2026 », « Terminé · … », « En direct ») keeps its dot and
+  its words, without a box (no border, no background), on every match page.
+- **The forecast in parts (proposal A).** Under the bar and the three shares: two figures side by side, « Score le plus
+  probable » and « Buts attendus »; then « Ce que le modèle a lu »: one chip per input (« Force des deux équipes », « 10
+  derniers matchs (xG) » when the answer reads the form, « Compositions confirmées » with the line-ups), and with the
+  line-ups one row per team, its colour's dot, « Onze de <club> » and how its eleven compares with its usual one (« proche
+  de l'habituel », « plus fort … », « moins fort … », « nettement … »); then, with the line-ups, a table « Avec les
+  compositions » / « Sans les compositions » of the three shares. Without the line-ups: no table, and the note « Le
+  modèle ne connaît ni les compositions ni les absents. » (the mock-up's « Les compositions et les absents ne sont pas
+  encore connus. » would contradict the absents card on the same page, which lists them; this keeps E2E K3's sentence).
+  The paragraph of before goes.
+- **Without head-to-heads, the players take the row.** When no previous meeting is collected, the « Confrontations
+  précédentes » card is not shown and « Joueurs les plus utilisés » spans both columns (its two teams side by side, as
+  inside the card today; one under the other on a phone). With meetings, nothing changes.
+
+### 70.2 Failure modes and expected outcomes
+
+- **R33** (`tests/forecasts.test.mjs`) the reading carries its inputs, each eleven's short words and tone, and the
+  forecast without the line-ups.
+- **R34** (`tests/match-forecast-render.test.mjs`) with the line-ups: the two figures (« 1–0 », « 1,6 – 1,0 »), three chips,
+  two eleven rows, the table's two rows of shares, no « D’après » paragraph; without: two chips (one without the form), the
+  note, no table.
+- **R35** (`tests/match-context-render.test.mjs`) no head-to-head: no « Confrontations précédentes », the players' card
+  has `match-overview-wide`; with one: both cards, the players' card not wide. Above 851 px the wide card's
+  `.context-players` stays a two-column grid (the « end together » rule turned it into a column: the two teams fell
+  one under the other, found on the rendered page, test written red before the rule).
+- **R36** (`tests/match-head-style.test.mjs`) `.match-scoreboard` has no top border and `.match-status` no border nor
+  background in the stylesheets.
+
+## 71. A player hovered in « Compositions » before the kick-off: his last five matches by his position (hugo, 25 Nov 2026, 22 h 22 Paris; mock-up https://claude.ai/artifact/S4TWb3hGwjzhswwoeBYjj7 approved at 22 h 30 with « ajoute juste un bouton vers sa page joueur »; written before the tests)
+
+Before the kick-off, hovering a player of the line-up (official or probable) said « Aucune statistique. » and a click
+opened « Performance du joueur » saying « Le match n'a pas encore commencé. ». hugo: « soit on l'enlève soit on affiche
+ses stats sur les 5 derniers matchs toutes compétitions confondues, bien évidemment on n'affiche pas les mêmes stats
+pour un gardien, un défenseur, un milieu, un attaquant ».
+
+### 71.1 Rules
+
+- **When.** Only while the match has not started (`before`), for every player of the pitch with an id, official or
+  probable line-up alike. Once the match has started the bubble keeps the match's own statistics, unchanged.
+- **Which matches.** The player's season read (`/api/read/player?season=<the match's>&player=<id>&leagues=all`,
+  newest first, 12 matches): his appearances with minutes above 0, the match itself left out (it is listed before it is
+  played, every figure null), the 5 newest. An appearance on the bench without minutes is not a match played. The read
+  pages by date without looking at minutes, so a reserve's 12 newest entries can all be benches: the next pages are read,
+  pinned to the publication that answered the first page, until 5 matches played, the season's last page, or 4 pages
+  (48 matches; Codex on #239). A later page is never recovered alone from a newer publication (its boundaries may
+  have moved): its refusal (409) restarts the whole read, once; an appearance already read is not added twice. Fewer than 5: those he has; none: « aucun match joué cette saison ». National-team matches are not in the player's read
+  (season « 2026 » holds none for the players checked on 25 Nov): « toutes compétitions » is every club competition.
+- **His line.** From the line-up's position id when it names a line (`positionLineSql`: 0/11 goalkeeper; 1, 30–39, 51,
+  59 defender; 2, 50–79 midfielder; 3, 80–119 forward, the attacking midfielder read as a forward), else the most frequent
+  line of the matches read, else « Joueur » with the forward's figures withheld: no tiles.
+- **The bubble.** Name and the minutes-weighted mean grade of the matches of 20 minutes or more (none: no grade); the
+  line, the number of matches and the minutes; one cell per match (date dd/mm, the competition's short name, minutes,
+  the grade from 20 minutes, else « – »); four figures summed over those matches:
+  - goalkeeper: Arrêts, Buts encaissés, Buts évités (signed, one decimal), Sans encaisser (« n / m », 60 minutes or
+    more and none conceded);
+  - defender: Duels gagnés (won / (won + lost), %), Tacles + interc., Dégagements, Passes réussies (%);
+  - midfielder: Passes réussies (%), Occasions créées, Récupérations, Buts · passes d.;
+  - forward: Buts, Passes d., xG (one decimal), Tirs cadrés (« on target / shots »).
+  A figure no match carries shows « – », never 0.
+- **The button.** The bubble ends with « Voir la fiche du joueur », a link to his page (`/joueurs/?id=…`). For the
+  pointer to reach it, the bubble of this view stays open while the pointer goes from the player to it and while it is
+  over it, and a click (or a tap) on the player pins it open until Escape, a click elsewhere or a scroll. A click no
+  longer opens « Performance du joueur » before the kick-off.
+- **Reading.** The read starts on the first hover or focus of a player and is kept for the page; while it loads, the
+  bubble shows the name and « Lecture des derniers matchs… »; when it fails, « Derniers matchs indisponibles. » with the
+  button.
+- The probable line-up keeps « Remplace … » above the matches.
+
+### 71.2 Failure modes and expected outcomes
+
+- **R37** (`tests/player-recent.test.mjs`) `positionLine` maps the ids as above; `recentForm` on the real reads of
+  PSG – Roma (25 Nov 2026): Safonov goalkeeper, 5 matches, 450 min, mean 56, Arrêts 15, Buts encaissés 3, Buts évités
+  +1,1, Sans encaisser 3 / 5; Zabarnyi defender, Duels gagnés 62 %, Tacles + interc. 9, Dégagements 16, Passes réussies
+  94 %; Vítinha midfielder: his bench appearances skipped, the match itself skipped; Torres forward, Buts 1, Passes d. 0,
+  xG 1,5, Tirs cadrés 10 / 13; a 14-minute match shows « – » as its grade; no match played: none; a figure of two parts
+  with one unknown is « – »; `readRecent` on a reserve goalkeeper whose first page is the match and eleven benches reads
+  page 2, finds his five matches there and stops; with benches only it stops at the season's last page (4); a publication changing after page 1: page 2 asked pinned
+  and unrecovered, refused, the read restarts from page 1, no appearance twice.
+- **R38** (`tests/player-recent-render.test.mjs`) the bubble's content: loading, failure, none, and the four tiles of
+  each line, with the link to the player's page in every state.
+- **R39** `useHoverBubble({ interactive: true })` (`HoverCard.jsx`): the bubble takes the pointer, a hide is delayed and
+  cancelled by entering the bubble, a click pins it, Escape closes it. The unit tests have no DOM to move a pointer
+  in: R40 checks it in a browser.
+- **R40** (`tests/e2e/match-before-kickoff.e2e.mjs`, « contexte et compositions », computer and phone) before the
+  kick-off, hovering (computer) or tapping (phone) a probable and an official starter shows « 5 derniers matchs joués ·
+  450 min » from a mocked season read holding the match itself and a bench appearance; on a computer, moving into the
+  bubble and clicking the player keep it open; Escape closes it; its link opens `/joueurs?…id=…`; no « Performance du
+  joueur » window. Red on main (both checks), green after.
+
+## 72. The match page's buttons as pills (hugo, 26 Nov 2026; piste A of the mock-up https://claude.ai/artifact/2EA1PZszYAdkARJrbFo2eQ, approved with « ok pour la page match envoie en prod »; issue #245; written before the tests)
+
+hugo hates the site's buttons (square, a grey border, 32 px) and gave as the model a pill, filled night on beige with
+ivory text. He chose piste A of the mock-up on the match page, then asked for two retouches: no dark ground behind the
+clubs' crests, and slightly smaller choices (Probabilité de victoire / xG cumulés / Domination, Match / 1re mi-temps…);
+« Meilleure note du match » and the three leaders keep today's look.
+
+### 72.1 Rules
+
+- **One shape: the pill.** On the match page (`.match-detail`) whatever is clicked is a pill: radius 999 px, no border.
+- **Filled for the main action and the current choice.** « Rapport du match », the pressed choice of a segmented
+  control and the match shown in the thread of matches take `--pill-fill` on `--pill-ink`: ivory #f4f1ea on #07080b in
+  dark, #0b0d0f on #f4f1ea in light.
+- **Quiet for the rest.** « Résultats » / « Matchs à venir », the competition's button, « Enregistrer », the thread's
+  arrows (round), its other tiles (radius 22 px), « Tous les joueurs », the line-ups' search and the substitutes' chips,
+  the lists, the season stepper and « Voir tout » of « Classement »: `--pill-quiet` (white 7 % in dark, night 6 % in
+  light), a darker veil on hover. A saved match keeps its accent on « Enregistrer ».
+- **Sizes.** A choice 32 px, 13 px text (36 px, 14 px on a phone). After the first release hugo found the head's
+  buttons too big: the back link, the competition's button, « Rapport du match », « Enregistrer », the lists and the
+  players' search take a choice's size too; the season stepper of « Classement » the height of the views' choices
+  beside it (36 px, 40 px on a phone); the thread's arrows keep 44 px.
+- **One pill, no frame.** The players' search of « Compositions » is one pill: its label has no border nor fill
+  around the field (hugo's screenshot of the release: a rectangle around the rounded field). « Tous les joueurs » takes the footer's padding so that the best grades still end with the shot map
+  (§ 63.3, R10).
+- **No slash** between the back link and the competition's button. **No frame, no fill** behind the scoreboard's crests.
+- **Unchanged:** the six tabs (the selected one's colour and line), the logos, « Meilleure note du match » and the three
+  leaders, the site's header and search, the phone's tab bar, every other page.
+- **Independent of the stylesheets' order.** `next dev` loads the modules after the global sheets, a build before them;
+  every global rule is `:root .match-detail …`, two classes above the rule it replaces, and the head's own elements are
+  changed in their modules (`MatchNav.module.css`, `MatchPlayerOpen.module.css`).
+
+### 72.2 Failure modes and expected outcomes
+
+- **R41** (`tests/match-head-style.test.mjs`) every selector of `match-pills.css` starts with `:root .match-detail`
+  (tokens aside), each token is set in dark and light, the layout imports the sheet; the crests have `border: 0` and
+  `background: none`; MatchNav has no slash. Red on main (no sheet).
+- **R42** (`tests/e2e/match-tabs.e2e.mjs`, computer, dark, a build) back link, competition, report and bookmark are
+  pills without border; no slash; back link, competition, report and bookmark 32 px; the report filled, the others quiet; round 44 px
+  arrows; the current tile filled, another quiet, radius 22 px; both crests `0px` and transparent; the choices' track
+  round, the pressed choice filled and 32 px; the selected tab, its line and the best grade's block exactly as main
+  draws them (read on main 64ac3f9 in a build). Red on main.
+- **R43** (same page, light) the filled ones night on ivory, the quiet ones night 6 %. Red on main.
+- **R44** (phone) competition, report and a choice 36 px, the report round. Red on main.
+- **R45** (computer, after the release) in « Classement » the season stepper 36 px, the height of the views' choices; in
+  « Compositions » the players' search 32 px, radius 999 px, its label with no border (`0px`) and no fill. Red on
+  5a4476b (stepper 44, the label's 1 px frame on the surface, field 34), green after.
+- The E2E's season pages now answer the publication the API's manifest names (GH129-m pins them to it): with « e2e »
+  the head's thread and button were never drawn and R15–R19 failed on main before § 72.
+
+## 73. The round picker: every round, numbered (hugo, 26 Nov 2026, 10 h 32 « the one right now sucks as hell »; mock-up https://claude.ai/artifact/UEAvpQrYfJ5VqQafWT9jJC, piste A chosen at 10 h 38 « but change the day selector like 1,2,3 », version 2 approved at 10 h 40 « ok super envoie en main »; written before the tests)
+
+The picker that opens from the competition's button in the match page's head showed one scrolling strip of rounds, and
+only the rounds played: the provider names the round of played matches only (`round_name` null for the others), so
+Ligue 1 stopped at 11 of 34 and the 207 matches to come were nowhere. 140 of them carry midnight UTC for a time not set
+yet, read as « 02:00 ».
+
+### 73.1 Rules
+
+- **Every round of a league.** `inferRounds` (`services/match-nav.js`): only when every named round is a number (no
+  play-off) and the named rounds hold `size` matches between `2 × size` clubs. A named round short of matches (under
+  way, or a match postponed) takes, again and again, a match to come of two clubs it lacks when that match is the next
+  of both. The matches left, by kick-off, make rounds of `size` with every club once, numbered after the last named,
+  at most `2 × (clubs − 1)`; at the first that does not, the rest stays unnamed and out of the picker, as before. Never a
+  match in a wrong round, never a match lost: Ligue 1 2026/2027 read on 26 Nov, 306 matches in 34 rounds of 9.
+- **A time not set is no time.** A midnight UTC kick-off shared by five matches or more is a date without its time
+  (`withoutUnsetTimes`): « à venir » in the picker, no time on the thread's tile. A single real midnight kick-off keeps it.
+- **Numbered pills, all in sight.** The rounds are pills 1 to 34 in a grid, no scrolling: rows as even as can be on a
+  computer (17 + 17; one row up to 19), 9 a row on a phone. Played in a veil, the next outlined, the later plain, the
+  chosen one filled, a dot on the open match's round. A cup's named rounds wrap at their width. Under them, a bar and
+  « 11 journées jouées sur 34 » (numbered rounds only).
+- **The round's head** « 11ᵉ journée », its dates and « 9 matchs joués » / « 3 joués sur 9 » / « à venir », the
+  previous / next arrows beside it; its matches under their day, the open match filled. The club search lists by round.
+- **Unchanged:** the competition's button, the thread of matches (its gap kept at 4 px), the search's results, Escape.
+
+### 73.2 Failure modes and expected outcomes
+
+- **R46** (`tests/match-nav-rounds.test.mjs`) a double round robin of 18 clubs, 11 rounds played: 34 rounds of 9, each
+  with the 18 clubs, every match in its own round; a round under way (3 of 9 played) takes its own 6; a postponed match
+  of round 5 set after round 12 goes back to round 5; a round-20 match moved inside round 19 stops the rounds there, none
+  made up, none of the named ones short; a cup unchanged; a match to come has its place in the thread. Red on main
+  (11 rounds).
+- **R48** (same file) a round at midnight UTC loses its time, one real midnight kick-off keeps it. Red on main.
+- **R47** (`tests/e2e/match-tabs.e2e.mjs`, computer, dark, a build) the rounds 13, 14, 15 as pills, played / played /
+  next, 14 pressed and dotted, a 3-column grid with no scroll, 32 px, « 2 journées jouées sur 3 », « 14ᵉ journée »,
+  two arrows, the matches under their days, the open match filled ivory; « Journée suivante » goes to 15. Red on main.
+
+### 73.3 The window (hugo, 26 Nov 2026, 11 h 04 on the release, a Champions League screenshot: « le truc rectangulaire droit la ca va pas du tout » ; mock-up https://claude.ai/artifact/ENDVBWG9YzVEPxPaXKi6gL, piste A « La fenêtre arrondie » chosen at 11 h 08 « va avec A envoie dans main »)
+
+- The picker is no longer the site's square dialog: 10 px corners (28 px at first; 20 px at 11 h 15 with the mock-up's
+  slider; 10 px at 11 h 23 with the bubbles, § 74), no frame, no line under the title, the competition's
+  logo before its name, the close button a round quiet pill (32 px) like the arrows; `:root dialog.picker` above the
+  site's `.modal` whatever the stylesheets' order. On a phone it keeps 10 px around it and its corners, no longer edge to
+  edge. Every other dialog of the site is unchanged.
+- The numbered pills are 44 px wide at most: the 8 rounds of the Champions League no longer stretch over the width.
+- **R49** (`match-tabs.e2e.mjs`, computer) the window's radius 10 px, border 0, the header's line 0, the close button
+  50 % without border, a logo in the header, the widest pill ≤ 44 px. Red on dadd055 (0 px, 1 px, 1 px, square, no logo,
+  pills stretched to the width).
+- **R50** (phone) radius 10 px, border 0, at least 8 px between the window and the screen's edges. Red on dadd055.
+
+## 74. The figures' bubbles: the width of their tile, in the teams' colours (hugo, 26 Nov 2026, 11 h 16 « je veux que le hoover est la meme largeur que la case », 11 h 18 « pq les couleurs des equipes ne s'applique pas au hoover change cela »; written before the tests)
+
+The bubble of a figure under the score (Buts attendus · xG, Tirs, Tirs cadrés, Possession, Discipline) was 320 px wide,
+centred under a tile of 278 px (1440 px wide). It is drawn in `document.body` (HoverCard.jsx), outside `.match-detail`
+where the crests' colours are set (§ 64): its teams stayed in the default blue and violet while the tile showed them in
+their colours (Lille red, Bayern blue in hugo's screenshot).
+
+- **`fit`** (`HoverCard`, used by `MatchKpis`): the bubble takes its tile's width and edges; on a tile narrower than
+  260 px (a phone, two tiles a row) it takes its row's (the strip of figures), within the screen.
+- **The teams' colours go with every bubble:** `useHoverBubble` copies the element's `--home` / `--away` onto the bubble
+  when it opens; outside the match page (no colours) nothing changes.
+- **10 px corners** for every bubble (`.bubble`), chosen by hugo with the mock-up's slider
+  (https://claude.ai/artifact/J4Cs93Cx1uYs1i2pqDjeNV) at 11 h 23, and the round picker's window brought to 10 px with
+  them (§ 73.3) « comme ca on harmonise les border radius ». R49, R50 now expect 10 px, R51 the bubble's 10 px.
+- **R51** (`match-tabs.e2e.mjs`, computer) the xG bubble's width and left edge those of its tile (±1 px), its teams'
+  colours those of the tile. Red on 122022b (320 px for 278 px).
+- **R52** (phone) a tile under 260 px: the bubble the strip's width and left edge, the teams' colours the tile's. Red on
+  122022b (320 px for a 365 px strip).
+
+
+## 75. The figures as filled tiles and the thread's cards at 10 px (hugo, 26 Nov 2026, 11 h 28 « fait une maquette avec ses 2 point en 10px arrondi », 11 h 31 « ok cart de fil de match envoie et pour B aussi tu peux tout push dans main »; written before the tests)
+
+hugo's screenshots: the hovered figure under the score (Possession) lit as a square between two grey lines, and the
+thread's cards at 22 px. Mock-up https://claude.ai/artifact/Sf5wRw5NTSV8wrNr4jzhQL, piste B « Cinq cases pleines, sans
+traits gris » chosen with the thread's cards at 10 px.
+
+- **The strip of figures** (`.match-kpis`, the finished match's five and the live strip; `match-pills.css`): first
+  released as five filled tiles (8ce15ca); hugo at 11 h 36: « c'est horrible … tout la ligne garde le design d'avant
+  juste ajoute des arrondis sur les 2 extrémités ». The strip is back as it was (its line above, the lines between the
+  tiles, the lit tile on hover); only its ends are rounded 10 px: the first tile's left corners, the last tile's right
+  ones; on several rows (900 px and under) the first tile's top left and the last tile's bottom right, both bottom
+  corners on a phone where the fifth tile spans the row.
+- **The thread's cards** (`MatchNav.module.css` `.tile`, `.threadLoading`): 10 px instead of 22 px; the current card
+  still filled, the crests unchanged.
+- The bubbles keep § 74 (the tile's width; the strip's under 260 px).
+- **R53** (computer) the ends 10 px, the three middle tiles square, the lines between the tiles and above the strip
+  kept (1 px). **R54** (phone) the first tile's top left and the fifth's bottom corners, the others square.
+  **R42** the thread's cards now expect 10 px. Red on 5f63f03 (R42, R53, R54) and R53 red on 8ce15ca.
+
+### 75.1 One rounding, 22 px, and the strip's line bending at its corners (hugo, 26 Nov 2026, 12 h 02 with a screenshot of the strip's right end: « la ligne ne se bend pas », 12 h 05 « ok passe tout en 22 »)
+
+Before 26 Nov the thread's cards were square (0, a grey frame); 22 px came with the pills (§ 72). Mock-up
+https://claude.ai/artifact/M4ofm6jgSEFuCUhWkW58oJ (one slider for every rounding; strip: A the line all round, B no
+line above). hugo chose 22 px; piste A, the recommended one, taken for the line.
+
+- **`--match-radius: 22px`** (`match-pills.css`, on `html` so the bubbles drawn in `document.body` get it): the
+  thread's cards and their placeholder, the round picker's window (computer and phone), every bubble.
+- **The strip of figures**: its line no longer stops straight above rounded ends. It goes all round (1 px, `--border`)
+  with the page's rounding and clips the tiles, so whichever tile sits in a corner (one row, three a row, two a row)
+  is rounded with it; the lines between the tiles and the lit tile are unchanged. The per-tile corners of 87ee215 go.
+- **R42, R49, R50, R51** now expect 22 px. **R53** the strip: 22 px, 1 px all round, clipped, the lines between the tiles
+  kept. **R54** the same on a phone. Red on 87ee215.
+
+
+## 76. The site's bar: the sections in one track, one sliding panel of tiles (hugo, 26 Nov 2026, 14 h 35 « passons a la nabar propose moi une maquette », 14 h 44 « lets go on B but we need to work on the sub menu hoover », 15 h « t'es un boss envoie ca en prod »; written before the tests)
+
+Before: a 56 px bar with a grey line under it, the current section underlined in blue, the search a 409 px rectangle
+from 920 px, each menu a square panel under its button; on a phone, a square tab bar of five labelled tabs. Mock-ups:
+the bar https://claude.ai/artifact/AripxUsLqPgkJQndd7YQhr (piste B chosen), its menus
+https://claude.ai/artifact/GxP3vebwEg17Eo4Fk5wdFm (piste 1, the recommended one, « Un panneau qui glisse, en tuiles »).
+
+- **The bar from 641 px** (`navigation.css`, `styles.css`): no line under it, the page's background slightly
+  see-through. The five sections in one track of pills (`--pill-track`, 999 px), the current one filled (ivory on night
+  in dark, night on ivory in light), no underline. A veil (`.nav-glide`) glides behind the section under the mouse. From
+  1120 px the track is in the bar's exact middle (a grid of two equal sides); under it, after the logo. Under 920 px
+  the pills tighten, under 761 px they drop their arrows (the first one reads « Accueil », as before).
+- **The search** is its round icon at every width from 641 px (only under 920 px before): a click, a tap, « / » or Tab
+  opens the 380 px field in the menus' place, as § H3 of `header.e2e.mjs` already described; its results panel 22 px.
+  The theme button a round, the account button a pill.
+- **The menus**: one panel (`.nav-panel`, 22 px) under the track, measured from what it holds and placed under the
+  open section within the window; going from one section to the next it slides and resizes there instead of closing
+  and opening. Compétitions: the two pages as pills beside the six leagues as tiles with their logos (`SHORTCUTS[].logo`,
+  the PitchAPI image the site's media copy serves from `/api/crest`); Ligue 1, Premier League and the Champions League,
+  drawn in black, are drawn light in the dark theme. Équipes and Joueurs: large tiles, a symbol above the name. Opened
+  on hover with the same 180 ms grace as before; touch and keyboard keep the click; Tab goes from a section into its
+  open panel and from the panel's last link on to the next section (the panel follows the track in the page).
+- **The phone** (≤ 640 px): the tab bar a floating pill, the current tab filled with its name, the others their symbol
+  (the name kept for screen readers). A section's sheet 22 px: Compétitions shows the six league tiles, then its two
+  pages in pills.
+- Unchanged: the sections, their pages and links, the match page's logos and its active tab's colour, the header's
+  56 px, the phone's header.
+- **Tests**: `tests/e2e/navbar.e2e.mjs` N1 to N12 and X1, red on 6c75337 (N1 to N5, N7, N8, N10, N11a, N11b), green after.
+  `header.e2e.mjs`: H2a and H7b now expect the icon from 920 px and at 1365 px; H3 from 641 px; H5 a menu answers a
+  finger 21 px above and below its middle (its pill is drawn 34 px tall, a 44 px target around it); the panel read is
+  `.nav-panel.is-open`.
+
+### 76.1 The search opened beside the track, and the account without its square (hugo, 26 Nov 2026, 15 h 13 « when i click on search icon the cors of the navabr disapear … make the corp of navbar slide a bit to the left to leave place to search bar », 15 h 14 « icon du user elle est carré c'est pas bon et d'ailleurs enlève-la »; written before the tests)
+
+- **The search** no longer hides the track. Opened, its field takes 380 px from its icon leftwards; where that would
+  cover the track, the track slides left (`--track-shift`, 0.28 s), down to 16 px after the logo; then the field
+  narrows, to 220 px; under that the sections show their symbol alone (`.is-track-compact`, the names kept for screen
+  readers) and the field takes what it then has. Closed, the track goes back. `SiteHeader.jsx` measures it
+  (`useSearchRoom`: on the search's class, its focus, the window's size, and again once the symbols are drawn).
+  Measured: 1440 and 1280 px slide, field 380; 1120 and 1000 px slide, field 267 and 237; 900, 760 and 641 px
+  symbols, field 380, 369, 260.
+- **The account button**: no square monogram. Signed in, a quiet pill « Mon compte » from 1024 px; under it a round
+  holding the initial alone (no square background). Signed out unchanged (the ivory pill « Se connecter »).
+- **Tests**: `navbar.e2e.mjs` N13 (seven widths: track opaque and whole, 8 px from the logo and the field, field
+  220 px at least, back in place after Escape) and N14 (the signed-in markup in the header: pill without monogram at
+  1440 px, 34 px round at 900 px), red on f2d62a6, green after. `header.e2e.mjs` H3a: the menus stay, 8 px left of the
+  field (220 px at least); waits of 0.45 s after the search opens or closes.
+
+### 76.2 One height, no theme button, the theme of the computer, the account's menu and smaller menus (hugo, 26 Nov 2026, 15 h 29 « search bar and search button, profil button should be same size as corps of navbar et le bouton light/dark mode remove it goes into the settings and add a system setting to follow the computer setting … review le design du hover de mon compte … un peu trop gros les hover du corps de la navbar »; mock-up https://claude.ai/artifact/HWrnX3K1t1JY5asLRUqW7j, 15 h 33 « je suis d'accord avec tout … je choisis A », 15 h 34 « pour non connecté on est en mode system automatiquement donc ne mets rien dans le footer »; written before the tests)
+
+- **One height**: from 641 px the search (closed round, open field) and the account button are 40 px tall, the track's
+  height (`--control-h: 40px` on `.topbar`).
+- **No theme button** in the header (`ThemeToggle.jsx` removed, the phone's header too). The theme is chosen in the
+  account's settings: « Système » (the computer's, followed while the page is open), « Clair », « Sombre », three pills
+  in a track. The contract takes `"system"` beside `"light"` and `"dark"` (null is still « not chosen »); the account
+  API keeps the document as it is.
+- **Signed out the theme is the computer's**: the theme script shows the stored light or dark, else the computer's, and
+  follows a change of the computer's setting; once the session reads « signed out » (or accounts are off) a stored
+  choice is forgotten (`AccountEntry.jsx`), so a visitor who used the old button sees the computer's theme after one
+  load. Nothing in the footer.
+- **The account's menu** (piste A): the bar's panel (22 px, no border, no lines), the address then the formula in a
+  pill, « Mon compte » and « Paramètres » as pills with their symbol, « Se déconnecter » below with its symbol.
+- **Smaller menus**: league tiles 96 × 80 (logo 28 px), pages as 36 px pills, the large tiles 132 × 84; the
+  Compétitions panel about 520 px wide instead of 654.
+- **Tests**: `navbar.e2e.mjs` N8 (no theme button), N15 (heights), N16 (sizes), N17 (the account's menu), N18 (the
+  computer's theme, live, and a kept theme forgotten signed out), red on 09c982d, green after; N7, N13, N14 at 40 px.
+  `user-preferences.test.mjs` U2b (`"system"` kept). `header.e2e.mjs`: no theme button, 40 px, Tab from the search goes
+  to the account. `brand.e2e.mjs` turns the computer light or dark instead of pressing the button (its B5n, B12d, B12h
+  « same document » fail because the logo's link reloads the page after its turn, as before this change; B10 needs
+  ORION_API_ORIGIN). `accounts.e2e.mjs` changes the theme through the settings' choice (not run here: it needs Neon).
+
+### 76.3 The account's button filled (hugo, 26 Nov 2026, 15 h 50 « met le bouton mon compte en blanc »)
+
+- **Mode:** signed in, « Mon compte » was a quiet veil beside a filled « Se connecter » of the signed-out header,
+  so the button read as a section of the track rather than the account.
+- **Change:** `navigation.css` gives `.topbar .account-entry-in` the colours of « Se connecter » (`--account-cta`,
+  ivory on night in the dark theme, night on ivory in the light one) at every width, the round with the initial too.
+- **Test:** `navbar.e2e.mjs` N14 wants the ivory fill in the dark theme at 1440 and 900 px; red on 60d8a81, green after
+  (barre 21/21).
+
+## 77. The home page's buttons and menus (hugo, 26 Nov 2026, 14 h 56 « passons a la page Vue d'ensemble les differentes interactions les boutons etc pour reonfte mais attention on garde toujours le meme esprit », « occupe toi des sous menu de bouton aussi »; mock-up https://claude.ai/artifact/DPfYC6jW2ooKwPGzmaGsdD; 16 h 17 « pour semaine en cours prend A et pour la bar de reglage prend B et enleve les reglage mon pays c'est pas un truc que le user regle c'est automatic dans les reglage comme actuelement », « une fois fait tu peux merge dans main »; written before the tests)
+
+The page keeps its blocks in their places; only what is clicked and what opens changes, with the rules of the match
+page (§ 72) and of the bar (§ 76): a pill for whatever is clicked, filled for the current choice and for a button
+whose menu is open, 22 px corners and no grey line for menus, windows and bubbles, a sheet from the bottom on a phone.
+
+- **The settings bar** (piste B): « 2026/2027 » and « Top 7 Europe + UEFA » in one track of 40 px (the bar's
+  `--control-h`), right of the week's title. A segment opens one panel under the track (22 px, no border, right edge
+  on the track's), filled while open (`aria-expanded`). Moving from one segment to the other keeps the same panel,
+  which slides to the new content. Escape or a click elsewhere closes it, focus back on its segment.
+  - **Saison**: the seasons as pills, the current one filled (`aria-pressed`); a choice changes the season
+    (`f.changeSeason`, as the select did) and closes the panel.
+  - **Compétitions**: « Toutes » and « Top 7 Europe + UEFA » in a track, the search in a pill, the competitions as
+    tiles with their logo, a chosen one filled; « Annuler » leaves the choice as it was, « Appliquer » saves it as the
+    window did (`favoriteLeagueIds`, the focus) and the segment then names it.
+  - **No country on the home**: the bar has no country and the panel no « Votre pays » (hugo: the country is
+    automatic, chosen in the account's settings as before, `CountryChoice` on /compte). The country chosen there
+    (`preferences.homeCountry`) still orders the cards.
+  - **Phone** (≤ 640 px): the track spans the width, the panel is a sheet from the bottom over a veil.
+- **The week's results** (« Semaine en cours », piste A): each match a 22 px card on the pills' track veil, no grey
+  line between them; the day a vertical pill.
+- **The page's pills**: the cards' links (« Classement complet », « Calendrier », « Tous les joueurs », « Le match »)
+  quiet 32 px pills (36 px on a phone); « Analyse complète du match » a filled pill; the leagues of « Course au titre »
+  in a track, the chosen one filled; « Efficaces / Maladroits » and « Buteurs / Passeurs » the match page's track;
+  the chips round; the phone's folds (« Détail du match », « Ses chiffres du match ») quiet pills of 40 px.
+- **The « i » and the windows**: on the home page an « i » is a veiled round with no border and its bubble has 22 px
+  corners and no border; a window opened from it (a player, a performance) has 22 px corners and a round close button.
+- **Regression of § 76 (f2d62a6)**: the generic `.nav-menu-panel` rule was removed with the old menus, so the country
+  menu of the account's settings (`HomeCountryMenu`) lost its box: the list was drawn in the flow, unframed, pushing
+  what follows. It gets its own floating menu again (22 px, the bar's panel colours, above the page).
+- Unchanged: the blocks, their order and their data; the account page's competitions window; the logos.
+
+### 77.1 The competitions' search clicked (hugo, 26 Nov 2026, 17 h 02 « quand je clicke sur recherche dans competiton sur la page d'aceeuile j'ai cette horreur fix moi ca », with a capture; written before the tests)
+
+- What broke: clicked, the search pill of the competitions' panel showed in two halves, a blue ring around the icon's end and the far end, and the field between them painted in another grey over the ring.
+- Why: the site's generic rules for a focused field (`styles.css`, `input:not([type="checkbox"]):not([type="radio"]):focus-visible`, background `--surface-hover`) are more specific than `.home-settings-search input[type="search"]`, so the field took a background of its own over the pill's inset ring.
+- Rule: the field stays transparent, borderless and without outline in every state (`:hover`, `:focus`, `:focus-visible`); focused, the whole pill lights up (`--pill-quiet-hover`, ink colour), with no ring, as the bar's search does.
+- Test: `tests/e2e/home-buttons.e2e.mjs` H15 (field transparent, 0 px border, no outline, no ring on the pill). Red on 8a89ac9, green after.
+
+## 78. The competitions chosen on the home follow the person (hugo, 26 Nov 2026, 17 h 06 « dailleurs aussi les competitons qu'un user choisi sur la page d'aceuil suivent sur la page copetion et si il log out et re log in les competition doivent revnir comme avant »; written before the tests)
+
+- What was there: the home's choice (`favoriteLeagueIds`, `focus`) is already in the preferences contract (`leagues`, `focus`) and synced to the account (`account-sync.js`), but nothing showed that it survives a sign-out and a sign-in, and /competitions ignored it: its row « Compétitions à la une » is always the seven leagues and the three UEFA cups, and it opens by the saved competition, a favourite club's league or the country, among every competition.
+- Rule 1, /competitions: with competitions chosen on the home, the row is titled « Mes compétitions » and holds exactly those (leagues by the site's order, then the UEFA cups), and the page opens on one of them (the saved competition when it is one of them, else the usual rules among them). With nothing chosen (« Toutes ») or the Top 7 preset, the page is as before. An address `?id=` still opens any competition.
+- Rule 2, the account: the choice is saved on the account; a sign-out puts this browser back to « nothing chosen » (§ VI-38, O1 to O3) and the next sign-in brings the same competitions back on the home and on /competitions, on this browser and on another.
+- Found while testing rule 2: « Se déconnecter » sometimes left the account's choice on the browser (2 sign-outs in 7 on 8a89ac9). `signOut` removes the sync and empties the stores, then waits for Neon's sign-out; while it waits the session still reads « signed in », and any change of the account state attached a new sync whose first load wrote the account's contract back into the emptied stores. Rule 3: no sync attaches while a sign-out or a deletion runs (`account-state.js`, `leaving`).
+- Test: `tests/e2e/accounts/competitions-follow.e2e.mjs` (F1 to F7), with the stand-ins of `accounts.e2e.mjs`. On 68442dd F3 (the row) is red, and F4 was red once (the stores kept the choice after a sign-out); after the change 8/8, F7 being four sign-outs in a row that each leave nothing chosen.
+
+## 79. A match's absent players kept once it has kicked off (hugo, 26 Nov 2026, 15 h 55 Paris « je veux pas qu'on les enlève de la page d'un match pour savoir quels joueurs étaient suspendus ou blessés pendant ce match », after Sabah FK – Barcelone; GitHub #252; written before the tests)
+
+The « Absents » card of the « Avant-match » tab (§ 59, mock-up validated on 24 Nov 2026) was drawn only while the match
+had not started (`MatchDetail.jsx`, `upcoming &&`), from `/api/teams/{id}/absences`, which knows today's absences only:
+from the kick-off the page lost who was out. The base keeps every episode it read (core.player_injuries, 160;
+core.player_suspensions, 174: never deleted), so the absences of a match day can be read again.
+
+**79.1 The read.** `GET /api/matches/{id}/absences` (api.match_absence_players, api.match_absences, migration 181):
+404 for an unknown match, and for a match not started: status `not_started` and its kick-off still to come (its card
+keeps `/api/teams/{id}/absences`, nothing changes before the kick-off). The base keeps `not_started` while a match is
+played (the live status lives elsewhere, `vega/live/store.py`) and the page switches at the kick-off: a passed kick-off
+counts as started (Codex's review of #253); otherwise `{ id, on, home, away }`, `on` the match day (its date, else its kick-off's UTC day), each side
+`{ team, asOf, squad: { players, read }, absences }` in the shape of `/api/teams/{id}/absences`. No query parameter.
+
+**79.2 Who belongs to a side on the match day.** A club linked to Transfermarkt: its Transfermarkt squad of the match's
+season when the base holds one, else of the season before (a calendar-year league is the provider's year before, the
+reader queues both: `transfermarkt.py`), its members not marked gone on or before the match day (`absent_since` empty
+or later). The season's squad is not membership on every day of it (Codex's review of #253): by his dated moves
+(core.player_transfers, not pending, still listed), a player whose last move on or before the day took him to another of
+our clubs, or who moved to this club only after the day (and never on or before it), was not a member that day; a move
+to a club the base does not know proves nothing, and a player without a known move stays a member. A national team not
+linked: the players its page shows (api.nation_players, as § 59ak). Neither: no member
+(`squad` 0 / 0, no absence), never « nobody was out ».
+
+**79.3 Read.** A member counts as read when his injuries have an accepted read no older than 45 days before the match
+day (the window of § 59, measured from the match instead of today); `asOf` is the oldest of those reads, null without
+one.
+
+**79.4 Out on the match day** (`D`):
+- an injury, an illness or an unclassified episode: started on `D` or before, not marked `absent_since`, and its end on
+  `D` or later; with no end, only while his injuries were read no more than 45 days before `D` (as 174 before the
+  kick-off: an open injury read long before is not known to last; Codex on #253) and he played no match (minutes > 0)
+  after its start and before `D`;
+- a suspension (clubs only, as § 59ak): of the match's own competition (its competition id), started on `D` or before,
+  ended on `D` or later, or with no end while his suspensions were read no more than 45 days before `D`;
+- `matchesRemaining` is null: the count read today says nothing of the match day. `readAt` as in § 59.
+
+**79.5 The sheet wins.** A player named on the match's sheet (core.lineup_players of that match, any team) or who played
+in it is never out, whatever the episode says (he came back, or the dates are approximate).
+
+**79.6 The page.** From the kick-off the « Absents » card moves to « Compositions » (79.7), read from this route (same card,
+same rows); a return date shows no « dans N j » (the match is past). Before the kick-off: unchanged.
+A side with no member read (79.2) is « Non renseignés » unless the route returns episodes for it (an end known over
+the day): those are shown (Codex on #253; E2E K6c). No card when neither side has a member read nor an episode.
+
+Cases (`backend/api/test/match-absences.test.mjs`, red before the migration):
+- **79a** an unknown match 404; a match not started with its kick-off to come 404, the same match once its kick-off has
+  passed 200; a query parameter 400.
+- **79b** an injury over the match day shown; one ended the day before and one started the day after not.
+- **79c** an open injury shown; the same open injury of a player who played between its start and the match not, nor
+  one whose injuries were read more than 45 days before the match day.
+- **79d** a player on the match's sheet never shown, even with an injury over the day.
+- **79e** a suspension of the match's competition shown (`matchesRemaining` null); one of another competition not.
+- **79f** an episode marked `absent_since` not shown; a member gone before the match not counted.
+- **79i** a player of the season's squad who joined after the match, and one whose last move before it took him to
+  another of our clubs: neither counted nor shown.
+- **79g** a club without its season's squad: the season before's; a side with no link: 0 / 0 and no absence.
+- **79h** `squad` and `asOf` from the reads no older than 45 days before the match day.
+
+**79.7 Where the card sits** (hugo, 27 Nov 2026, 16 h 11 « je les veux dans avant match dans l'avant match mais pendant le
+match ou apres ca doit etre dans compisition »). Before the kick-off: « Avant-match », as before (59). From the kick-off
+(the page's own switch, `upcoming` false: live or finished): « Avant-match » no longer shows it; « Compositions » shows it
+under the lineups, above the players' board. E2E (`tests/e2e/match-page.e2e.mjs`): K6, K6b, K6c read « Compositions »;
+K6d a finished match's « Avant-match » has no « Absents » card. Red before (the card in « Avant-match », none in
+« Compositions »), green after.
+
+## 80. « Vos joueurs » and « Ils ont aussi brillé » as ranked lists (hugo, 27 Nov 2026, 16 h 50 « sur la page vue d'ensemble il faut voir pour la derniere partie car la c'est pas beau et forcé », with a capture; mock-up https://claude.ai/artifact/7m8xpqAU3o9U9ndvf2xYKb, 16 h 58 « B »; written before the tests)
+
+- What was there: both sections were a sideways rail of 220 px cards with a grey line above each card and between its lines, cut at the right edge on a desktop (« Ils ont aussi brillé ») or filling half the row (four players), the grade a 24 px number far from the player, and « 0 but · 0 passe » on most cards.
+- Rule: each section is one 22 px card on the veil with no border, holding a list in two columns (one under 1 100 px); rows without lines, a 16 px veil on hover. « Ils ont aussi brillé » is numbered from 1. The grade is a pill, green from GRADE_HIGH (70) as in the lineups, judged on the number shown (a 69.6 reads 70 and is green; found by H16 on the replay), neutral under, « – » when a followed player did not play. Goals and assists show only when there are some. « Vos joueurs » keeps each match of the week and the next match, its day with a capital. A phone shows five players, the rest behind « Voir les N joueurs ». On a phone a week's line is too long for one row: the match (day, opponent, score) then its figures (minutes, goals, assists) under it; only the opponent's name may be cut, never the day, the score or the figures (an ellipsis on « mar. 24… » then on « 5–… » were seen on the 390 px capture).
+- Tests: `tests/home-players-render.test.mjs` (red on 11f3ce1, 2/2 after); `tests/e2e/home-buttons.e2e.mjs` H16 and H17, H12 now opens a player from the list.
+
+## 81. The page of a match to come, as the page of a match played (hugo, 26 Nov 2026, 17 h 34 « la page d'un match qui n'a pas commencé elle est bof », then piste A of the mock-up chosen on 27 Nov, 16 h 17, with three changes, v2 approved at 16 h 22; GitHub #259, VI-171; written before the tests)
+
+Mock-up: https://claude.ai/artifact/EqAeUKgG3TLJSKbcF7bQeV (v2, Nottingham Forest – Chelsea, production data of 27 Nov).
+Everything below holds before the kick-off only (`upcoming` in `MatchDetail.jsx`); a match under way or played keeps
+its page, its « Avant-match » tab included, as it is.
+
+hugo's three changes, rules for every new screen: no small chart that serves nothing (a card's picture, name and figure
+on one line); no large empty space under a block; never two cards of different heights on one row (cards go by pairs of
+the same height, or alone on the full width). A card with no data goes, and the card beside it takes the row.
+
+**81.1 The model's grid of scores** (`/api/forecasts/match`). `forecast.grid`, and `lineups.forecast.grid` when the
+line-ups were read: six rows (home goals 0 to 5) of six shares (away goals 0 to 5), the last row and column holding
+5 goals or more, four decimals, from the stored expected goals and the fitted model's `rho` (Dixon-Coles, the law of
+`vega/forecast.py` and `shared/inplay.js`: `poisson`, `tau`, cells below zero at zero, the grid normalised). The model
+is the one the forecast names (version and fitting time); without it, no `grid` and nothing else changes. The shares
+add up to 1 (± 0.002). The stored shares and likely score stay those the page shows (the grid's own sums can differ by
+the rounding of the stored rates).
+
+**81.2 The scoreboard.** Under each name: « Domicile » or « Extérieur », then its place and points in the match's
+competition and season (`/api/standings`, its row by club id: « 17ᵉ · 9 pts »); without a row, the side alone. In the
+middle: the status line as today (« À venir · date »), the kick-off's time, and how long until it: « dans 35 min »,
+« dans 4 h 55 », « dans 2 j » (whole days from 24 h); nothing once it is passed. Under them, the strip of figures of the
+match played (`.match-kpis`, same look) with five tiles: Victoire (home % – away %), Buts attendus (two decimals),
+Score le plus probable, xG / match sur la saison (each club's mean xG for, its matches before the kick-off), 5 derniers
+matchs (each club's last five results as V/N/D pills, its newest on the right). A tile without its data goes; no strip
+without a tile.
+
+**81.3 The four cards of the top** (one row, the same height): « Favori du modèle » (the side with the larger share of
+the two, its crest, the draw's and the other side's shares, its share large); « En forme · <club> » for each club (the
+player with the best mean Vega grade over his last five matches of the season played 30 minutes or more before the
+kick-off, three such matches at least, ties to the most minutes; his picture, name, « 5 derniers matchs », the mean);
+« Grand absent » (of the players the « Absents » card shows, the one with the best season grade over 300 minutes or
+more; his picture, name, assists and return, his goals large when he scored, else his grade). Picture, name and figure
+on one line, no small chart. A card without its player goes; the others share the row. A player opens his page.
+
+**81.4 « Le match selon le modèle »** (replaces « Probabilités »). Views Résultat · Score exact · Buts (pills, the
+first chosen): Résultat is today's bar and shares in the teams' colours; Score exact is the 6 × 6 grid of 81.1, each
+cell's share, the likeliest framed; Buts is each club's goals 0 to 4 and 5+ (the grid's sums). Under the views, one row
+of figures: Score le plus probable, Buts attendus, Plus de 2,5 buts, Les deux marquent, <home> ne perd pas (home +
+draw), <away> ne perd pas. Without a grid: no Score exact, no Buts, no « Plus de 2,5 buts » nor « Les deux marquent ».
+At the card's foot « Lu par le modèle »: what it read (« Force des deux équipes », « 10 derniers matchs (xG) » when the
+answer has a form, « Compositions confirmées » when it read them) and what it did not (« Onze probable » without the
+line-ups, « Absents »). With the line-ups: each eleven against its usual one and the table with and without them, as
+§ 70. The sentence « Le modèle ne connaît ni les compositions ni les absents. » goes (the foot says it). No column on
+the right, nothing empty under the card. The bookmakers' card stays under it.
+
+**81.5 Form and grades** (one row, the same height). « Forme · 10 derniers matchs »: each club's last ten finished
+matches of the season before the kick-off, oldest on the left, its xG for as a bar up in its colour, its xG against as a
+grey bar down, its score in a pill of its result and the opponent's crest; per club its mean xG for and against and
+goals for and against over those matches. A match without xG keeps its pill without bars; a club with none: « Aucun
+match collecté ». « Meilleures notes de la saison »: the three best season grades of each club (300 minutes or more),
+the six by grade: rank, picture, name, « Absent » when on the « Absents » card, club, goals and assists when any,
+minutes, grade (the site's grade chip, `Grade`). Replaces « Joueurs les plus utilisés » and « Forme avant
+le match ».
+
+**81.6 Face-to-face and stakes** (one row, the same height). « Face-à-face sur la saison »: the seven rows of today's
+« Repères de la saison » (points, goals for and against, xG for and against, shots per match, possession), same values.
+« L'enjeu au classement » (a league with a table only): the table's rows around each club (two above, two below, the
+two slices joined when they meet), the two clubs marked; with the season's projection (`format` « league »), per club
+its places as twenty bars (the first four and the last three toned), its projected points, its share of the first
+four and of the last three. No table: no card, the face-to-face takes the row.
+
+**81.7 Absents** (full width). Before the kick-off, the same rows as today (`/api/teams/{id}/absences`, `absenceView`
+with the match's scope, same reasons, same returns), in one list over two columns of equal length, each row with its
+club's crest; the header gives each club's count, or « non renseignés » for a side not read. No card when neither side
+was read (as today). From the kick-off the card of § 79 is unchanged.
+
+**81.8 Confrontations** (full width). The same meetings as today (finished, before the kick-off, the two clubs): the
+record (home wins, draws, away wins, in the teams' colours, with a bar), and the six last as tiles (date, the two crests,
+the score, the winner or « Nul »), each opening its match. No meeting: no card.
+
+**81.9 Gone.** The line « Avant le … · Saison … · compétitions collectées · seuls les matchs antérieurs au coup
+d'envoi ». Nothing else of today's data is lost: each figure of today's page is in the new one (81.2 to 81.8).
+
+Cases (`tests/e2e/match-preview.e2e.mjs`, on the replay of Forest – Chelsea, red on main; `rankings.test.mjs`):
+- **81a** (API, `rankings.test.mjs`) the grid: 6 × 6, four decimals, each cell within 0.0001 of the law computed from
+  the stored expected goals and the model's rho, the shares adding up to 1; the same for the line-ups' forecast.
+- **P1** the scoreboard: « 17ᵉ · 9 pts » and « 8ᵉ · 16 pts », « dans 3 h 55 », the five tiles and their values.
+- **P2** the four cards: one row, the same height, each picture, name and figure on one line, no chart.
+- **P3** the model's card with a grid: three views, the 36 cells, 1 – 1 framed, the goals view, six figures, the foot;
+  **P4** without a grid: one view, four figures; neither has « ne connaît ni ».
+- **P5** each pair of cards the same height (± 1 px), and nothing empty under the model's card.
+- **P6** the absents: full width, five rows on two columns (three and two), a crest on each, the counts.
+- **P7** the confrontations: 2 · 3 · 3, six tiles.
+- **P8** the data kept: the seven face-to-face values, the shares, the absents' names; the technical line gone.
+- **P9** no standings: the face-to-face alone on its row.
+- **P10** a phone: everything stacked, no sideways scroll; no page error anywhere.
+- **P11** a match played: its « Avant-match » as before (« Forme avant le match », « Repères de la saison »), with no
+  « Absents » card (in « Compositions » from the kick-off, 79.7).
+- **P12** both line-ups confirmed: the forecast that read them, each eleven, the table with and without them, the foot's
+  « Compositions confirmées » (written with the code, as the card of § 70 it replaces had its unit test, R34, which goes
+  with `MatchForecast.jsx`). The scoreboard's strip reads that same forecast (Codex on #263).
+
+Codex's review of #263 (five findings, all real, each red before its fix and green after):
+- **81b** (API) the model of a forecast is found in SQL (`api.match_forecasts` joined to `api.forecast_models`), never
+  by sending its `fitted_at` back: `now()` gives microseconds, which the JavaScript Date of the pg driver drops, and the
+  equality then finds no model, so production forecasts would come without their grid. The seed's fit now has
+  microseconds (`.123456`): 81a red before, green after.
+- **P12** (strip) with both line-ups confirmed, the strip's « Victoire » is the line-ups' forecast (50 % – 24 %), as on
+  the model's card; it read the forecast without them.
+- **P13** a crest with no name beside it is named (`label`, `dashboard/frontend/AGENTS.md`): the opponents of the form
+  chart, the club of each absent, the grid's corner.
+- **P14** no player graded (300 minutes or more) on either side: no notes card, and the form card takes the whole row
+  (the pair knows the notes before it is laid out; a component returning null still counted as a second card).
+- **T1–T3** (`tests/match-preview-table.test.mjs`) the table under the names and in « Enjeu au classement » follows the
+  Classement tab's rule: a table computed from the results (source « Vega ») is shown for a plain league phase only
+  (`plainLeagueTable`, moved to `services/competition-standings.js`); a split or play-off league's is withheld, so no
+  rank or points there. Red before (`previewTable` absent), green after.
+
+Codex's second review (on f856ef3, two findings, both real, red before and green after):
+- **P15** a player's link (the four cards, the notes) opens his profile for the season the preview reads, with no
+  `league` filter carried over from the page (as « Joueurs les plus utilisés » did); opened with `league=l_3FJFUl`, the
+  links kept it.
+- **P16** a past match whose team statistics are flagged unreliable (`coverage.teamStatsReliable === false`) keeps its
+  result in the form chart but gives no xG bar and no xG to the means, as `clubSummary` leaves it out of the season.
+
+## 82. The competition page and the archives in the spirit of the match page and the home (hugo, 26 Nov 2026, 16 h 34 « refaire le design de la page compétition et archives comme on a refait la page match et accueil »; mock-up https://claude.ai/artifact/8DpjahVVH1hHCaZ7oviEHW; 27 Nov 2026, 16 h 24 « c'est super » on piste B, « faut que la card classement etc soit même taille que l'ensemble des card de droite », « si j'ai 20 saisons ça peut être le bordel sur tous les sélecteurs de saison »; 16 h 38 « je suis d'accord avec la version A pour les saisons »; 16 h 47 « applique-le à tous les season selector du site»)
+
+- **The head** (`EditionHeader.jsx`, page mode through `EditionPageProvider`, only on /competitions): the page's title is the competition, its logo and its name (h1); on its right the home's bar, one 40 px track: Saison · Compétition · Archives. The views (Classement, Matchs, Projection, Joueurs…) under the title, out of the card, in the home's track. Elsewhere (the match page's « Classement » tab) the head stays inside the card, with its arrows.
+- **Compétition** opens the home's panel of tiles (`CompetitionSwitcher`): « À la une » (or « Mes compétitions », § 78) and « Toutes » (every competition by country, the former « Toutes les compétitions » page), a search over every competition, the current one pressed; a tile opens its page at once (no « Appliquer »). The row of ten cards and the directory page are gone. A cup outside « À la une » keeps a way back (« ← Compétitions »).
+- **The card's height**: the standings' card (and its veil) go down to the foot of the column beside it; before, the card stopped at the table (`align-self: start`) and left a gap under it.
+- **The seasons, every menu of the site** (`SeasonChoices`, shared by the 13 season selectors): up to eight seasons, the pills wrap as before; from nine, a title per decade (« Années 2020 »), three seasons a row, the list scrolls inside at most 360 px and opens on the chosen season. The archives reach back to the 19th century (154 seasons).
+- **The archives**: the title « Archives » with the season and the competition in one track and the search « Équipe ou buteur » in a pill; the matches in blocks by day on a 22 px veil, one line each (competition, home, score in a pill, away), no table sliding sideways on a phone; an archived match: the score filled, each side's goals on its side, the minute in the middle. Addresses (`as`, `ac`, `aq`, `ap`, `av`, `m`) unchanged.
+- **Phone**: the bar spans the width without cutting its words; a menu is a sheet from the bottom; no sideways scroll.
+- Unchanged: the blocks and their data, the page of a match to come (§ 70), the absent players (§ 79), the logos.
+- Test: `tests/e2e/competitions-archives.e2e.mjs` C1 to C9 and X1 (written with the change, red on main 1e22161).
+- **82a** a season chosen deep in a long list (the archives' 1932/1933) out of sight on the next opening: the list measured itself before the dialog opened (Codex on #262); it now measures on the next frame. C4c, red before (scrollTop 0), green after.
+- **82b** a big empty space in the standings' card under the table (hugo, 27 Nov 2026, 16 h 59 « le super gap que tu as laissé sous le classement »): the card stretched to the column, so the column measured the stretched card and never trimmed its lists (4 next + 5 results, 403 px empty). `CompetitionHighlights` now measures the table and its legend without the stretch; the column trims to them (2 + 2 on Ligue 1) and its last card takes the rest of a row. C3 now also asks no empty space under the table (≤ 2 px): 0 after.
+- **82c** the panel's search found a competition by its shown name and country only: « Carabao Cup », « Copa del Rey », « DFB-Pokal », « AFCON », « Mondial » found nothing, which the former directory found (Codex on #262). It searches through `competitionSearchText` (the other names) and `normalizeCompetitionQuery` (apostrophes) again. C5 asks « mondial » → Coupe du monde: red before (nothing), green after.
+- **82d** an empty strip under the last result (hugo, 27 Nov 2026, 17 h 04 « remplis, la y'en a 2 mais y'a un gap »): less than a row was left. The results' rows now share the card's rest evenly (each one centred), their height is measured on their content, and the number of next matches is worked out from the sizes in one go (`upcomingLimitFor`): the former step by step rule stopped at 1 + 3 or 2 + 2 on the same page, by timing. Ligue 1: 2 + 2, four loads alike; Premier League 3 + 2. C3 asks no strip under the last result (≤ 2 px): 0.
+- **82e** an unknown competition, or cups that fail to load: the page had no bar left (it lived in the edition's head), so no way to choose another one, where « Toutes les compétitions » stayed before (Codex on #262). The bar shows alone above the notice. `competition-render` asks it for an unknown id: red before, green after.
+
+## 83. The competition page's Matchs, Projection and Joueurs views, and the whole race of the rounds closed before VI-44 (hugo, 27 Nov 2026, 18 h 08 « section projection et match, joueurs, y'a encore les coins […] et que 10 joueurs »; 18 h 22, decision card « Rattraper maintenant »; written before the code)
+
+- **What § 82 left**: only the Classement view was redone. Matchs kept a square, bordered « Prochaine journée » box and the competition's name on every row; Projection and Joueurs sat on the page with no card, the columns that stay put wearing the standings' veil (a grey band); the matchday's choice and the pages were square boxes, the grades square cells; « Joueur de la saison » and « Équipe de la journée » under the standings kept square cards and a pitch with a square frame.
+- **Now** (`competitions-pills.css`, scoped to `.competitions-page`): Matchs, the chosen matchday and the next one each on its own 22 px card, a line under each title with its days in Paris and its state (`matchdaySummary`: « 20 – 22 nov. · 9 matchs joués », « 1 joué sur 2 », « 9 matchs à venir »), no league repeated, the forecast bars' ends round. Projection, the table on a 22 px card, the shares (Titre, 4 premiers, 3 derniers; a UEFA cup's stages) in pills shaded by their size. Joueurs, the race on a 22 px card under « Après la journée N » and « N joueurs classés ». The matchday's choice, the pages and every grade of the page are pills (green from 70, as on the home); the two cards under the standings on the veil, the pitch rounded. Phone: the matchday's arrows and choice on one row, its days under them.
+- **83a** the Joueurs view listed ten players: not the site. Production serves `raceTotal: 10` for every round of 2026/2027 in Ligue 1 and the Premier League (replay of 27 Nov): each round closed before VI-44 went live (23 Nov) kept its race's first ten, and a closed round is never published again. `rounds.complete_races`, run at the end of the daily rounds pass, appends once to a closed round holding exactly `LEGACY_RACE` (10) rows the rest of the race after it (`race_after`), ranked from 11, the ten published players and their order untouched; a round already whole is skipped. Rounds closing from now on keep their whole race at closure, as before. Needs the worker's Deploy.
+- Unchanged: the data and the reads (the API already serves `race=all`); the other places these views appear (the match page's tabs) keep their look and only gain the matchday's line; the page of a match to come (§ 70), the absent players (§ 79), the logos.
+- Tests: `tests/e2e/competition-views.e2e.mjs` V1 to V5 and X1 (red on main 6d13a09: 2/7, V5 and X1 already held; green after: 7/7), `tests/competition-matchdays.test.mjs` (`matchdaySummary`), `backend/tests/test_models.py` `test_a_race_kept_to_ten_before_vi44_gets_its_rest_once` (red before: no `LEGACY_RACE`; green after, with the models DB).
+
+## 84. Loading skeletons in the pages' new shapes, and the tab kept from one competition to the next (hugo, 27 Nov 2026, 18 h 46 « change le skeleton loader vu que le design a changé, et fais de même sur toutes les pages qui ont eu leur design changé récemment : accueil, match, compétition ; aussi quand je suis sur l'onglet projection et que je change de compétition je dois aller sur la nouvelle compétition sur le même onglet »; written before the code)
+
+- **What was there**: the competition's skeleton still drew the former page (a row of ten competition tiles, a title line with two boxes, a square table with square cards beside it); a match showed the logo alone (no skeleton for `/matchs`); the home, while its week was read again (another season, other competitions), showed the logo or two grey lines under « Vue d'ensemble ».
+- **Now** (`skeletons.css`, `CompetitionSkeleton`, `MatchSkeleton`, `HomeSkeleton`), each skeleton in its page's shape with the same pills (999 px) and 22 px cards of the veil:
+  - the competition (§ 82, piste B): the logo and the name, the bar Saison · Compétition · Archives at the right, the views in a pill, the table on a 22 px card (20 rows) and three cards beside it (below on a phone);
+  - a match (§ 81): the way back and the competition, the two actions, the matchday's strip of tiles between two round buttons, the score's head (two crests and the score), the five figures on their card, the tabs, four cards and a wide one;
+  - the home (§ 77): the week's title and the bar Saison · Compétitions, the results strip of 22 px tiles, then the bento (the week's big match, the player of the week, the title race, what comes next). While the week is read again the page keeps its real toolbar, still usable, above the skeleton.
+- **Where they show**: before the page's code arrives (`LoadingPage` and the head script, `route-skeleton.js`: the home and a match `?id=` join the club, the nation and the competition); while a page prepares its first view (`Layout`'s `loader`, now given by the home and a match); while the data are read (`RemoteDetail`, the home's week); and when the home drawn by the server is redrawn for the visitor's own choices (`PageWorkspace` shows the page's skeleton there instead of the logo).
+- **The tab kept** (`CompetitionsPage.chooseCompetition`): a competition chosen in the bar opens on the view one was on (`view=` in the address: `projection`, `joueurs`, `matchs`, `tableau`, `groupes`); Projection now has its own word in the address (before, choosing it wrote `view=` empty, so a reload or a switch lost it). `CompetitionEdition` accepts Projection as its first view; while the projection is read the view shows a skeleton, and where the league has none (a cup, a season over, an archive, a league the model does not project) it gives way to Classement (the bracket for the World Cup), as Joueurs already did where the league has no race. A cup (`CupCompetition`) without the view opens on its first.
+- Unchanged: the pages once loaded, the data and the reads, the page of a match to come (§ 70, § 81), the absent players (§ 79), the logos.
+- **84a** a complementary league or a domestic cup (`CupCompetition`) reached with Projection kept still opened on its first view: it dropped `projection` from the address on purpose (Codex on #268). It now holds the view while its projection is read (`useCupProjectionState`), shows it where there is one and its first view where there is none. `complementary-leagues` asks the three cases: red before, green after.
+- **84b** the home drawn by the server for other choices than the visitor's stays masked until the visitor's week is read; with the loading state now in the home's own frame, a failed read stayed masked too, its message and « Réessayer » unseen (Codex on #268). A failed read lifts the mask.
+- Tests: `tests/e2e/skeletons-and-tabs.e2e.mjs` C1 to C4, M1 to M5, H1, H2, P1, T1 to T6 and X1 (red on main fb95f19: 8/32, C1, P1, T4, T5 and X1 already held); `tests/route-skeleton.test.mjs` (the home and a match flagged, the calendar not).
+
+## 85. A match's « Classement » tab in the competition page's design, and its season menu whole (hugo, 27 Nov 2026, 20 h 43, two screenshots of an upcoming match's « Classement » « quand je clique sur projection, match etc j'ai pas le meme design […] corrige ca et aussi bug sur choix de saison »; written before the code)
+
+- **What was there**: on a match's « Classement » tab (`MatchTable` → `CompetitionEdition embedded`), the season between the arrows ‹ › was a 32 px disc with the white of the open state over its symbol, and its menu showed every season squeezed into a grey 32 px circle, cut at the left (« 6/2027 », « 3/2024 »). Cause: `match-pills.css` (§ 72) styled `.edition-stepper button` for the arrows, a descendant selector, and the season's menu (`SettingsPicker`, § 82) renders its trigger and its dialog's seasons inside the stepper. Matchs, Projection and Joueurs kept the former square look: the § 83 rules were written for `.competitions-page` only. On a phone the tab was as wide as the standings' table (800 px, the grid's column sized to its content), so the page slid sideways and « Joueurs » could not be reached.
+- **Now**:
+  - the stepper's rules reach its arrows only (`.edition-stepper > button`); the season joins the stepper's own track (`SeasonSelect bare` in `EditionHeader`), a pill as tall as the arrows and as wide as its words; its menu is the site's, every season a whole pill, the chosen one filled;
+  - the competition page's views (§ 82 standings on the veil, § 83 Matchs, Projection, Joueurs, the rounds' pills, the grades and the pages as pills) also apply in `.match-table-view`; the match's two teams keep their tint in the table, its sticky columns included;
+  - `.match-table-view` is one column as wide as the tab (`minmax(0, 1fr)`), the tables slide inside their card; on a phone the four views share the card's width, as on the competition page.
+- The other season menus (the competition page's bar, the players' ranking, the power ranking) were already whole; the E2E keeps them so.
+- Unchanged: the page of a match to come (§ 70, § 81), the absent players (§ 79), the logos, the competition page itself.
+- Tests: `tests/e2e/match-classement-views.e2e.mjs` S1 to S4, V0 to V4 and X1 (red on main 08223d9: 3/10, S4, V0 and X1 already held; 10/10 after). Evidence: `/mnt/project-files/design-boutons/competitions-archives/e2e-classement-match-rouge/` and `e2e-classement-match-vert/`.
+
+## 86. The club and nation pages in the spirit of the pages redone (hugo, 27 Nov 2026, 20 h 27 « Club/Nations […] cautious mais innovant, en gardant une certaine essence de ce que l'on a actuellement »; mock-up https://claude.ai/artifact/FV91Edw3nwSudoP9sTx5yS; 20 h 50 « on va partir sur la B aucun doute », « le bouton enregistrer […] doit être Favoris », « centre la navbar des onglets du club »; GitHub #271, VI-175; written before the code)
+
+- **What was there**: a 300 px identity column on the left (crest, name, season, ranking, Vega index and its six phase bars, competitions, squad, « Enregistrer » and « Rapport » in square buttons), square cards with grey borders, tabs underlined, « Comparer à » a row of square boxes above the tabs, « Tous les matchs → » blue links, the form in square cells. The nation page repeated its column's figures in a strip of six cells at the top of its overview.
+- **Now** (piste B; `team-pages.css` and the `.team-page` rules of the club modules):
+  - The column becomes a head across the page on the veil (22 px), shaded from its top left with the club's colour read from its crest (`useCrestColours`, the match page's reading; a nation keeps the theme's blue): the crest (64 px), the name (h1), the league · Entraîneur · stadium (a nation: « Sélection nationale » · its competition).
+  - At its right the home's bar (40 px): the season, then « Comparer à » on the four tabs ranked against a referential (Vue d'ensemble, Statistiques, Stats avancées, Style de jeu), whose panel holds Europe · niveau comparable, Europe · tous les clubs, the club's league and the other competitions as tiles. Then « Favoris » (filled) and « Rapport » in 32 px pills.
+  - Under them six figures, what the column said first: the league's rank (points, matches), the Vega index (its rank in the league), Bilan, Buts, xPts (gap to the expected), Forme in round marks. A nation: Classement Vega, Elo Vega, Bilan, Buts, Forme, its last major tournament; the strip that repeated them leaves the overview.
+  - The tabs in the home's track, centred under the head, the current one filled; on a phone the track spans the width and scrolls inside.
+  - Cards on the veil at 22 px with no grey line; tables and rows with the veil's lines; style tags, the form and the V · N · D marks round; card links in pills, no « → ».
+  - The overview ends with two cards of the same height: « Le club en bref » (coach, stadium, foundation, and the squad's value and ages that the column held) and « Compétitions et rang européen » (the competitions the column listed, then the UEFA ranking). The column's six phase bars are not kept: « Profil de performance » shows them.
+  - « Enregistrer » is « Favoris » everywhere the button is (`BookmarkButton`: the club, the nation, the player, the match); once added it reads « Dans vos favoris ».
+  - The loading skeletons take the head's shape (`ClubSkeleton`, `NationSkeleton`): the head with its six figures, the tabs' track, the cards.
+- **Failure modes and expected outcomes**: the head's figures differ from the column's (same functions, same values: the E2E reads them against the overview's own numbers); « Comparer à » lost (the four reference choices and any competition stay reachable, its reading shown in the segment); a tab moving while the reference is read (no line inserted above the tabs); two cards of one row of different heights or a void under one (± 2 px); a crest that cannot be read (CORS, no colour): the head keeps the theme's blue, never a broken image; a phone scrolling sideways, a word of the bar cut; the back link: the column's « ← » leaves with it, as on the competition page (the navigation's « Équipes » and the browser's back stay).
+- Unchanged: the data and the reads, every tab's content and charts, the tabs' names and their address (`clubView`, `nationView`), the report, the absent players (§ 59, § 79).
+- Tests: `tests/e2e/team-pages.e2e.mjs` (written before the code, red on main), `club-page.e2e.mjs` and `nation-page.e2e.mjs` adapted where they read the column.
+
+### 86.1 The club's name cut at a laptop's width (found on the site after the merge, 27 Nov 2026)
+
+- **What was there**: the head's top row was a grid, the name in a shrinking column and the bar beside it down to 900 px. At 1024 px the bar left the name 257 px of its 304: « Paris Saint-Ger… ».
+- **Now**: the top row wraps. The name keeps its whole width; when the bar does not fit beside it, the bar goes under it, at the right. Under 900 px and on a phone, as before.
+- Failure mode: a long name cut, the bar over the name, the page scrolling sideways at a laptop's width.
+- Test: `team-pages.e2e.mjs` H11 at 1024, 1180 and 1280 (red on main f04c07b at 1024, green after).
+
+## 87. The players' pages and the rankings in the spirit of the home and the competition page (hugo, 27 Nov 2026, 19 h 27 « attaquons les autres pages […] joueurs/power ranking/ballon d'or […] cautious mais à la fois innovant, tout en gardant une certaine essence de ce que l'on a actuellement »; mock-up https://claude.ai/artifact/QoP4LsHw9q64zrwcvyzhYK; 20 h 56 « je suis d'accord avec tous les choix recommandés » (piste B), « pour joueur cette partie me gêne, avoir tous ses filtres sur 2 lignes je trouve ça mauvais » on the player's tabs above its filters; GitHub #273, VI-176; written before the tests)
+
+- **What was there**: the Ballon d'Or's title centred above a podium of three steps of different heights cut by grey lines, its ranks 4 to 30 in two bare tables, the season alone under the title; the Power Ranking's Joueurs / Clubs and positions in square blocks, a table with grey lines, the score as a bare number and no crests; the players' directory with its search and filters in rectangles on their own line under the title, square tabs, the Score Vega and the Note Vega as blue squares; a player's page with a left column (identity, facts, value, Vega index, positions, availability, honours, actions) longer than the page, leaving a gap at the bottom, the tabs underlined and the filters on a second line under them.
+- **Now** (piste B; every rule starts with `:root .ranking-page`, `:root .power-ranking-page` or `:root .players-page`, `players-pills.css`), the rules of § 72, § 77 and § 82: a pill for whatever is clicked (32 px, 36 px on a phone), filled for the current choice; bars 40 px tall on the title's line; cards of the veil with 22 px corners and no grey line:
+  - **Ballon d'Or**: the title at the left with its trophy, the season in the bar at its right. « La une »: the leader on a wide card (portrait, « En tête de la course », the season's score in a filled pill, the lead on the second, « +1,1 d'avance sur Yamal »), the second and the third stacked beside it, together exactly as tall as the leader's card. Ranks 4 to 30 on one card in two columns, each row with a gauge of its gap to the leader. The breakouts and the method on cards of the veil, the method's four steps in tiles of one height.
+  - **Power Ranking**: the bar Saison · Poste (the position opens a menu of pills) on the title's line; Joueurs / Clubs in a track; the first three on three cards of one height; the table on a card from the fourth on, the score in a pill (filled from 90), the club's crest beside its name, a provisional rank marked by a small badge, the pages in round pills. The clubs: the same, without pages; `tr[data-team-id]` kept (P12 of `preferences.e2e`).
+  - **Joueurs**: one bar on the title's line, Saison · Compétitions · Temps de jeu · Filtres avancés (the playing time a menu of pills, the advanced filters still opening their panel under the title); the tabs (Performances, Remplaçant, Mes listes) in a track with the search in a pill at their right; the table's own toolbar in pills and tracks; the Score Vega in a pill, the Note Vega in a round badge, green from 70.
+  - **A player**: « ← Joueurs » and the bar Saison · Période · Compétitions · Comparer à on the title's line (hugo: never the filters on a second line under the tabs); the identity becomes a head card across the page (portrait 96 px with the club's crest, name, position, nation, club and league in pills, the six facts in tiles, the actions in pills); no left column. On the overview the value, the Vega index, the positions held and the availability come as four tiles of one height under the key figures, the honours as a band at the bottom. The tabs alone on their line, in a track.
+  - **Loading**: each page opens on a skeleton of its new shape (`RankingSkeleton`, `PlayersSkeleton`, route skeletons `ballon`, `power`, `players` and `player`).
+- **Unchanged**: every figure and its computation (Score Vega, Ballon d'Or v1.1; #125 stays frozen), the columns, the reads, the links, the favourites' marks (`data-followed`, R6 of `preference-render-ballon`), « Favoris » itself (VI-175 changes `BookmarkButton` for the whole site).
+- Failure modes the tests hold:
+  - B1 the Ballon d'Or's title not at the left, or its season not in a 40 px bar on the same line.
+  - B2 the leader's card not the widest, or the second and the third not stacked beside it, or their column not as tall as it (±2 px); « En tête de la course » or the lead missing.
+  - B3 ranks 4 to 30 not on one 22 px card, or a row without its gauge; B4 the method's steps of unequal heights; B5 the breakouts not on a card.
+  - P1 the Power Ranking's bar not 40 px on the title's line, Joueurs / Clubs not in a 999 px track; P2 the first three not on three cards of one height, the table not starting at the fourth; P3 the score not a 999 px pill, a row without its club's crest; P4 the clubs without `tr[data-team-id]` or with pages.
+  - J1 the directory's filters not in one 40 px bar on the title's line (season, competitions, playing time, advanced filters); J2 the tabs not in a 999 px track or the search not on their line; J3 the Score Vega not a 999 px pill.
+  - F1 the player's bar (season, period, competitions) not on the line of « ← Joueurs », or anything of it on the tabs' line; F2 no head card (name, six facts, actions) or a left column still shown; F3 the four tiles of unequal heights, or missing; F4 the tabs not in a 999 px track.
+  - M1 a page wider than a 390 px phone; S1 a route without its skeleton (the four routes flagged before the first paint, their parts drawn while the reads wait); X1 a page error.
+- **87a** a provisional rank among the first three lost its warning: the cards showed name, club and score, and the table (from the 4th) kept the only `PROVISIONAL_SHORT` pill (Codex on #276). The card now carries the same quiet pill under the club, titled « Rang provisoire ». P5 (the replayed answer edited to make the 2nd player provisional): red before (no pill on any card), green after (« Peu de minutes » on the 2nd card only, three cards still of one height).
+
+## 88. The calendar as a thread of days (hugo, 27 Nov 2026, 20 h 27 « pour calendrier il est libre »; mock-up https://claude.ai/artifact/Uw76VAiFvpWqZoUowgt52o, 20 h 41 « POUR Calendrier va pour le A »; GitHub #270, VI-174; written before the tests)
+
+- **What was there** (`/matchs` without `id`): the former page's title, a rectangular search field and filter boxes under it; three tabs (À venir, Résultats, Mes matchs) as text links, « Mes matchs » first as soon as one match was saved; À venir a week of square boxes with the competition's name on each, Résultats a list of 30 rows with « Précédents » / « Suivants », the two never together: today's results and today's matches to come on two tabs; the logo while the page loaded.
+- **Now** (`CalendarPage.jsx`, `calendar.css`, scoped to `.calendar-page`), piste A of the mock-up:
+  - the head: the title « Calendrier » at the left, on its right the bar of the archives and the competition page, one 40 px track: Saison · Compétition (Top 7 Europe + UEFA, Toutes or one competition, the site's panel of tiles) · a round search button that opens into a pill (club or competition, a cross to clear it);
+  - a strip of the week's seven days in one pill track between two round arrows, each day with its number of matches (« 7 matchs », « — » without), today marked « Aujourd’hui » in the accent colour, the chosen day filled; beside it the week's dates, « Aujourd’hui » when another week is shown, « Mes matchs » in a pill;
+  - the chosen day: its title (« Vendredi 27 novembre ») and a line (« 8 matchs · 2 en direct · 1 terminé · heure de Paris »), then one 22 px card on the veil holding the day's competitions in order (Ligue des champions, Europa League, Conference League, then the seven leagues in the site's order — Premier League, LaLiga, Bundesliga, Serie A, Ligue 1, Liga Portugal, Eredivisie —, then the others by name; a followed competition first), each with its logo, its country and its matchday when the day's matches share one; a row a match: home (crest on the inside), a pill in the middle (the score once over, « En direct » in red while under way by the site's live rule, `tickState`, else the kick-off in Paris), away; the winner in bold, the loser grey; under a match to come its forecast bar (the competition page's, `MatchForecastBar`);
+  - results and matches to come on the same day, no tabs: a past day shows its scores, today mixes them, a day to come its hours and forecasts;
+  - an empty day: « Aucun match le mercredi 2 décembre. » and a pill to the week's next day with matches (the one before when none comes after); an empty week: a pill to the next week;
+  - « Mes matchs » (`tab=saved`): the strip stays, no day chosen, the saved matches under it;
+  - Ligue 1, the Premier League and the Champions League, drawn in black, lighter on the dark theme (as on the competition page);
+  - phone: the bar spans the width, the seven days in one row (« Auj. », the number, the count), the teams one under the other at the left and the pill at the right, the forecast bar across; no sideways scroll;
+  - a skeleton in the page's shape (the head, the bar, the strip of seven days, a card of rows) before the code arrives (`route-skeleton.js`: `/matchs` without `id` is now flagged « calendar », an archived World Cup match `cdm` still the logo) and while a week is read.
+- **The reads** (`services/calendar-week.js`): one week at a time, `/api/fixtures?status=all&from=<Monday − 1>&to=<Sunday>&limit=50` with the season, the scope (`leagues=` the Top 7 Europe + UEFA ids, or `league=`), the search (`q=`), following `nextCursor` up to 8 pages (400 matches); the Paris day of each match from its kick-off (`parisDay`), the provider's day only for the day before Monday a match at night can carry. Choosing another day of the week reads nothing. A week longer than the 8 pages (« Toutes » the competitions): the days the pages covered whole keep their count, the others show none, and the chosen day, when beyond them, is read on its own (`from=<day − 1>&to=<day>`, same cap).
+- **A publication changing during the pages** (the worker publishes every few minutes; PR #216): a cursor of the former publication is refused (409) or a page comes from another; the whole week is read again from its first page at the new one, once, without a word (`notifyPublicationChanged` for the manifest). Refused again: the week shown stays (a week not yet shown: the strip and a neutral « Actualiser »), never « Rechargez la première page ». A new manifest reads the week again behind the one shown: no flash, the chosen day kept.
+- **The addresses**: `day=YYYY-MM-DD` the chosen day; without it, today when today is in the season, else the season's nearest end (`chunks[].meta.startDate`/`endDate`). The former ones still open: `week=` (its Monday's week: today if in it, else its first day with matches), `tab=upcoming` / `tab=results` (the same thread), `tab=saved` (Mes matchs), `/calendrier` (redirects as before), `league=`, `q=`, `season=`, `focus=`. A match's link carries `from=calendar&day=`; the match page's way back says « Calendrier » and opens that day (before, « Matchs à venir » or « Résultats »).
+- Unchanged: a match's page (`?id=`), the archived World Cup match (`cdm`), the saved matches' list itself, the API (no Deploy), the home's preview of the week, a storage without paged fixtures (local files: the former lists).
+- Tests: `tests/e2e/calendar.e2e.mjs` K1 to K16 and X1 against the double `tests/e2e/support/calendar-api.mjs` (made-up matches, the clock at Friday 27 Nov 2026, 20 h 40 Paris); `tests/e2e/publication-changed.e2e.mjs` M0 to M4, U1, U2 rewritten for the week's pages; `tests/route-skeleton.test.mjs` (the calendar flagged).
+
+## 89. The forecasts kept once published, and their evaluator (the user, 27 Nov 2026, « Regarde les modèles en cours qu'est ce qu'on pourrait améliorer ? », then « Outils de mesure »; written before the tests)
+
+- **What was there.** `forecast.refresh` empties `agg.match_forecasts` of the season and writes the matches still to play: once a match is played, nothing says what Vega had published for it. Only the forecast read again with the confirmed line-ups is kept (`agg.match_lineup_forecasts`, 091). The verifications of `06-accueil-et-matchs/03-pronostics-et-projections.md` were computed outside the repository and cannot be rerun; that note said no comparison with the bookmakers' closing prices had been made. The xG is the only model with an evaluator (`backend/tools/evaluate_xg.py`).
+- **Measured before, read-only (27 Nov 2026).** The public API's kick-off point of each played match (`/api/forecasts/live`, the Elo-only forecast with the coefficients in service) against football-data.co.uk's closing average, 3,081 matches of seven first divisions, 2025/26 and 2026/27 to 22 November: three-outcome log loss 0.9801 against 0.9631 (+0.0170, bootstrap 95 % [+0.0105; +0.0237]); draws 23.1 % forecast, 24.9 % played, and 25.6 % against 30.5 % where the market gives 27 % or more; over 2.5 goals 0.6827 against 0.6663 (base rate 0.6878). Sixty-one of those matches started from the line-up forecast (89.2-f); without them, through the tool (28 Nov): 3,027 matches, 0.9790 against 0.9622 (+0.0169 [+0.0109; +0.0242]).
+
+### 89.1 The log (`agg.match_forecast_log`, migration 194, `forecast.refresh`)
+
+One row per match: the last forecast written **before its kick-off**, with what rebuilds its score grid (both expected goals, ρ), both strengths, both forms, the model's version, when it was first and last written, and the kick-off it was written for. The line-up forecast stays in its own table; the log is the forecast before the line-ups.
+
+- **89.1-a A match under way that the base still calls « to play »** (the score is first read 105 minutes after the kick-off): the pass forecasts it again, with the day's other results and a refit in it. Expected: the log does not take that forecast. A row is written only when the match's kick-off (`kickoff_at`, else its day at 00:00 UTC) is later than the write's `now()`; a match with a day and no hour is therefore last written the day before.
+- **89.1-b A match further ahead than the form's horizon** (`FORM_HORIZON`, 14 days): not written. Its forecast reads no form and is not the one read before the match; writing it would rewrite the whole season's rows at every pass.
+- **89.1-c A second pass**: still one row per match; `first_computed_at` unchanged, the values and `computed_at` replaced.
+- **89.1-d A pass without a model** (fewer than `MIN_FIT` matches): `agg.match_forecasts` is emptied as before; the log is untouched.
+- **89.1-e A match played**: its row is never written again (it is no longer « to play ») and never deleted by a pass.
+- **89.1-f A match postponed after its row was written**: the row stays, with the kick-off it was written for (`kickoff_at`), until the match is within the horizon again and written again. The evaluator's export leaves out, and counts as `stale`, a row written more than 15 days before the match was played, or not before it.
+- **89.1-g A match deleted** (a copy removed, a merge): its row goes with it (`ON DELETE CASCADE`); nothing is left to judge.
+- **89.1-h The read** `api.match_forecast_log` gives the row under the match's public id, to the read role; no route serves it yet and no page changes.
+- **89.1-i The migration** is additive (a table, a view, their grants): `-- vega:online`, no service stopped.
+- **89.1-j A match its source withdraws** (`snapshot._guard_dependents`): every table naming a match holds the withdrawal unless listed (`ops.archive_match_dependents` finds every `match_id` column). The kept forecast is the ordinary forecast, kept: listed in `snapshot.LAPSING`, it holds nothing and goes with the match. Without it, every match once forecast, and every competition is, would be held. The archives' reviewed copies (`archives.RELEASED_ON_REMOVAL`) are not concerned: an archived edition is never forecast. Found by the independent review (Opus) before the first commit.
+- **89.1-k Nothing in the log's writing can stop the pass.** Its only constraint, `computed_at < kickoff_at`, is what the statement itself selects on. No constraint orders `first_computed_at` and `computed_at`: a clock stepping back, or two passes of a season overlapping, must not cost the season its forecasts.
+- **89.1-l The horizon is the pass's own**: the bound is the `now` its forecasts read the form with, plus `FORM_HORIZON`, so a row never keeps a forecast made without the form for want of a few minutes; the kick-off test is the clock at the writing.
+
+### 89.2 The evaluator (`backend/tools/evaluate_forecast.py`)
+
+One input schema, `vega-forecast-evaluation-input/1`: matches with their result, a forecast (three chances, optionally both expected goals and ρ), optionally the market's three chances and its chance of more than 2.5 goals, and a provenance that says what the forecast is: `log` (what was published), `kickoff-point` (rebuilt from the strengths before the match with today's coefficients: no form, and coefficients fitted on a base that holds the matches judged), `backtest` (fitted strictly before a cutoff) or `synthetic`. One report: canonical JSON, the same input giving the same bytes, its sha256 inside.
+
+- **89.2-a An input that breaks the schema** is rejected: exit 2, a message naming the reason (`schema`, `date`, `duplicate`, `probability`, `score`, `partition`), no report written. `probability`: a chance outside ]0, 1[ or three chances more than 0.01 away from 1 (the API rounds to four decimals: within that, they are divided by their sum). `partition`: no match to judge.
+- **89.2-b The market is optional, match by match.** Every comparison with the market reads only the matches that have both, and says how many. A report without any market has no market section: never a zero, never the forecast compared with itself.
+- **89.2-c A bookmakers' file** (football-data.co.uk's columns): a price of 1 or less, or an incomplete triple, is no price; the margin is taken out by dividing each inverse by their sum. A row names a match by the archive reader's own rule (`footballdata.pair`, per division): a name stands for the team found on its side, among the matches of the same score a day apart at most, in at least three of its rows and half of them; a row then names the one match between its two teams within three days; two such matches, or a match named by two rows: no link for either. No list of spellings is kept. Rows read, linked, unlinked and priced are counted in the provenance.
+- **89.2-d The interval** of a difference is a bootstrap over matches from a fixed seed: the same input gives the same interval.
+- **89.2-e Over 2.5 goals** is judged only on matches whose forecast carries both expected goals; the grid is `forecast.score_grid`, never a second implementation.
+- **89.2-f Reading the public API** (`from-api`): the played matches of the leagues asked, then each one's kick-off point. A match without a kick-off point (404: a played match whose goal events do not give its score has none, so the missing ones are not drawn at random) is counted `missing` and not judged. A match whose point starts from the forecast read again with the confirmed line-ups (`lineups` in the answer: form and elevens) is another forecast: counted `with_lineups` and not judged, so that the input is one kind of forecast. Any other failure of a read, an answer of another shape included, stops the command (exit 4) and nothing is written. A played match without a score is left out.
+- **89.2-i Prices added in several runs** (one league's files, then another's): a match the files of a run do not name keeps the price it had; the rows read, linked and unlinked add up, `priced` is the matches that have a price after the run.
+- **89.2-j A read of the base that fails** (no `VEGA_EVALUATE_DSN`, a connection refused, a query refused): exit 4, nothing written, never a traceback.
+- **89.2-g A backtest** (`backtest`): the model and the form's two coefficients are fitted on the matches strictly before the cutoff, by `forecast.fit` and `forecast.fit_form`; each side's form before a match reads only earlier matches (`forecast.with_forms`); the matches from the cutoff are judged. Fewer than `MIN_FIT` matches before the cutoff, or none after: `partition`.
+- **89.2-h A synthetic input** says nothing of real performance: its provenance says so and the report repeats it.
+
+### 89.3 Tests (written before the code)
+
+- `backend/tests/test_forecast_evaluation.py`, without a database: E1 a synthetic input gives the same report bytes twice, with a valid sha256; E2 a forecast that is the truth beats a blurred one and the interval says so; E3 each rejection of 89.2-a, exit 2, no report; E4 the market section only where there is a market (89.2-b); E5 the bookmakers' file (89.2-c, 89.2-i): margin, incomplete triple, two candidates, a match named twice, a second run; E6 over 2.5 goals only with expected goals (89.2-e); E7 the API export against a stand-in reader: pages followed, a 404 counted missing, a line-up start counted apart, a failing or misshapen answer stops (89.2-f); E8 the backtest's partition, its rejections, and no result from the cutoff on in an earlier match's forecast (89.2-g); E9 the log's export leaves out and counts the stale rows (89.1-f); E10 the restore's review lists the table; E11 a read of the base that fails is exit 4 (89.2-j).
+- `backend/tests/test_models.py` (database, CI): `test_zzzz_the_forecasts_published_are_kept` for 89.1-a to 89.1-h. `backend/tests/test_snapshot_roles.py` (database, CI): 35p and 35r with a kept forecast on the fixture (89.1-f, 89.1-j).
+- `backend/tests/test_deploy_migrations.py` and `test_calculator.py`: 194 listed, one more read.
+- End to end, on real data: the public API and football-data.co.uk's files of 27 Nov 2026 through `from-api`, `add-odds` and `report`: the first run gave the figures measured above (0.980120 against 0.963097 on 3,081), the run after the review's corrections those without the line-up starts. Evidence: `~/Agents/scratch/vega-models-20261127/e2e-20261128/EVIDENCE.md`.
+
+## 90. Header account pill width, shot-map pitch bounds, player-of-the-week link and « Favoris » tabs (hugo, 1 Dec 2026; GitHub #332, VI-186; Phase A written before the tests)
+
+- **What was there.**
+  1. `.account-entry` fixed `width: 124px` at `>= 1024 px` so the header box stayed constant across states, leaving excess empty space around « Mon compte » (and failing to adapt across 8 languages).
+  2. `shotMapPoints` (`src/services/home-insights.js`) and `ShotPitch` (`src/components/MatchShotMap.jsx`) plotted raw provider coordinates without clamping to the `105 × 68 m` pitch; a slight coordinate overflow (e.g. `y = 72.2` flipped to `-4.2` on `m_36394c`) placed a shot circle outside the pitch over the caption.
+  3. `PlayerOfTheWeek` (`src/components/HomePlayers.jsx`) rendered `.home-potw-id` as a `<button>` calling `f.setPlayer(p.id)` (opening the match performance modal) instead of linking to the player's page `/joueurs/?id=<playerId>`.
+  4. The saved-entity tabs were inconsistently named « Mes clubs », « Mes listes » and « Mes sélections · N » instead of « Favoris » (and « Favoris · N »), and `ResearchLists` repeated `t("players.myLists")` as a Card title right below the tab.
+
+### 90.1 Failure modes and expected outcomes
+
+- **P1 (Header account pill width, 1440 px & responsive rounds).** From `1024 px` up, `.topbar .account-entry-in`, `.account-entry-out` and `.account-entry-pending` use `width: auto; padding: 0 14px` (40 px tall, 999 px radius), so the pill's width equals its label width + horizontal padding + border (±2 px), well below 124 px for « Se connecter » and « Mon compte ». While the session is pending (`.account-entry-pending`), the signed-out label is rendered with `visibility: hidden` so the pending box holds the signed-out width (`O6`, <= 0.5 px shift). Under `1024 px`, the existing rounds are untouched (`40 × 40 px` at 641–1023 px, `44 × 44 px` under 641 px). Signed-in is unverified in the default public-API harness when the dedicated PG16 auth stand-in is absent and must be recorded as such.
+- **P2 (Shot-map pitch clamping).** `onPitch(x, y)` clamps `x` to `[0, 105]` and `y` to `[0, 68]` after any home-side mirror in both `shotMapPoints` (including `end` coordinates) and `MatchShotMap` `ShotPitch`. Every plotted shot circle centre lies within the pitch rectangle (clamping the centre rather than insetting by the radius so a clamped shot sits on the touchline like any genuine edge shot without distorting in-bounds near-line shots); no shot is dropped and shot counts / xG totals are unchanged.
+- **P3 (Player of the week opens player page).** `.home-potw-id` renders as `<Link href={f.href("/joueurs/", { id: p.playerId, q: "" })} prefetch={false}>` (no underline, same layout; falls back to `<button>` only when `p.playerId` is absent). Clicking it navigates to `/joueurs/` with `id=<playerId>` and opens no modal.
+- **P4 (« Favoris » tabs across 8 languages, no duplicate Card title).** In all 8 message files (`fr`, `en`, `es`, `de`, `it`, `nl`, `pt`, `ru`), `clubs.myClubs` and `players.myLists` match that language's `research.favorites`, and `nations.myTeams` is `<research.favorites> · {count}`. `ResearchLists` renders its `<Card>` without `title`. On `/clubs`, `/joueurs` and `/nations`, the tab reads « Favoris » / « Favoris · N » in French (no « Mes clubs », « Mes listes », « Mes sélections ») and « Favourites » / « Favourites · N » in English.
+- **X1 (No page errors).** Zero uncaught page errors across every checked route and viewport.
+
+### 90.2 Tests (written before the code)
+
+- Unit: `tests/home-insights.test.mjs` — `onPitch` and `shotMapPoints` clamp out-of-pitch home shot `(87, 72.2)` to `(18, 0)` (and `end` points), leave in-bounds shots untouched, and preserve shot count and xG.
+- E2E: `tests/e2e/ui-polish.e2e.mjs` — P1, P2, P3, P4, X1 against `next start` built with `NEXT_PUBLIC_VEGA_ACCOUNTS=1`; updated assertions in `tests/e2e/header.e2e.mjs` (H2b), `tests/e2e/accounts/accounts.e2e.mjs` (S10), `tests/e2e/players-tabs.e2e.mjs` (T1), `tests/e2e/nation-page.e2e.mjs` (S2) and `tests/e2e/i18n.e2e.mjs`.
+
+### 90.3 Phase B — Home Variant A, Favoris editorial view and unified controls (hugo, 1 Dec 2026; approved mockup `ui-homogeneity-mockup.html`, GitHub #332, VI-186; written before the tests)
+
+- **Approved direction.** (1) Home « Vos joueurs cette semaine » and « Ils ont aussi brillé » adopt **Variant A**: full-width `article.card` hairline cards inside `.home-bento` with internal `<Kicker>` headers, 2-column rows on desktop, 32 px avatars, direct `<Link>` rows to `/joueurs/?id=<playerId>`, subtle pill grade badges (`999 px`), and 5-row phone fold (`40 px` pill). (2) Favoris (`ResearchLists`) follows the `Vue d'ensemble` editorial hairline surface (`border-top: 1px solid var(--border-strong)`, no box fill, kicker + 2-column rows with `Media` size 32 and round 32 px remove button) while keeping multiple lists as pills (`aria-pressed` + counts) + inline pill list creation + quiet delete pill, and empty state with a filled CTA pill; `.matches-view-switch` becomes a 40 px pill track. (3) Native `<select>` elements are replaced by `SelectPill` (built on `SettingsPicker`, 22 px borderless panel, built-in accent-insensitive filter for > 8 options, phone bottom sheet), search inputs use `home-settings-search` (and `.filter-input-wrap` fallback becomes a borderless pill), and base `.segmented-control`, `.match-view-tabs`, `.research-tabs` become 999 px pill tracks with ivory `#f4f1ea` active state. Files actively owned by i18n Lot B3b-3 (`PlayerAdvancedStats.jsx`, `PlayerScoutOverview.jsx`) are deferred until B3b-3 merges.
+- **Failure modes & expected outcomes (`tests/e2e/ui-homogeneity.e2e.mjs`):**
+  - **H1 (1440 px):** Both home sections render `<article class="card …">` with transparent background, `0 px` radius, `1 px` top border, internal `.home-kicker`, zero `.home-list-card`, 2 columns, `<a>` rows pointing to `/joueurs` with `id=`, and `999 px` grade pills.
+  - **H2 (390 px):** 1 column, 5 visible rows before clicking the `40 px` fold pill, all rows visible after.
+  - **F1 (`/clubs?clubsView=saved`):** 0 `<select>` in `main`; `.matches-view-switch` is a `999 px` pill track with `rgb(244, 241, 234)` active pill; list pills carry `aria-pressed` and counts; switching list updates rows; creating a new list via `+` inline pill selects it and persists to `statarena.research.v1`; rows render `Media` + link to `/clubs` with `id=`; remove button removes the entry in DOM and `localStorage`; hairline card with `.favorites-kicker`.
+  - **F2 (`/joueurs?playersView=lists`):** Same Favoris checks for players.
+  - **F3 (Empty list):** Empty message + filled ivory CTA pill link (`Explorer` / `Performances`).
+  - **C1:** Zero visible/attached `main select` across `/`, `/clubs?clubsView=explore`, `/joueurs`, `/nations`, `/competitions`, `/matchs?id=<featured>`, `/matchs`, `/archives`, `/power-ranking`, `/clubs?id=t_41iFW3`.
+  - **C2:** Every visible `main input[type="search"]` sits inside a borderless `999 px` pill container with transparent input background.
+  - **C3:** Every visible `.segmented-control`, `.matches-view-switch`, `.match-view-tabs`, `.research-tabs` has `999 px` radius and active item background `rgb(244, 241, 234)`.
+  - **C4:** Clubs « Pays » `SelectPill` opens a `22 px` borderless `<dialog>` with a search filter; picking « France » updates the trigger text and club count.
+  - **C5:** Competition page round `SelectPill` (`#matchday-choice`) opens its panel and switching option updates the displayed round.
+  - **X1:** Zero page errors.
+- **Pre-implementation test updates:** `tests/home-players-render.test.mjs`, `tests/e2e/home-buttons.e2e.mjs` (`H12` via `.home-finishing`, `H16`/`H17` hairline card), `tests/e2e/competition-page.e2e.mjs` (`#matchday-choice` `SelectPill`), `tests/e2e/league-race.e2e.mjs` (`E1` `SeasonSelect` dialog).
+
+## 91. The season projection: each match once, draws of its own for each match, the forecast's law (audit items 5 and 6, [#217](https://github.com/VegaInteligence/Vega-Sport/issues/217); 25 Nov 2026, written before the tests)
 
 Items 5 and 6 of the audit (`SOURCE_AUDIT.md` §5–6, handed off to VI-19 in §1) are still on main `de4d5cd32e`, and a
 third defect was measured on 25 Nov 2026. `backend/vega/forecast.py`:
@@ -5227,7 +6610,7 @@ third defect was measured on 25 Nov 2026. `backend/vega/forecast.py`:
 Not read: how many matches of the production base each rule concerns (no base access from this session). The audit
 counts 46 pairs of one `finished` and one `postponed` row of the same match (§43.3).
 
-### 62.1 Rules
+### 91.1 Rules
 
 - **Each regular match of a projected league is exactly one of four** (`league_ledger` gives the counts by edition):
   - *played*: `finished` or `awarded`, both scores known, not in `held`. An `awarded` match counts with its score.
@@ -5258,50 +6641,50 @@ counts 46 pairs of one `finished` and one `postponed` row of the same match (§4
 - **Unchanged:** `SIMULATIONS` (1 000), `STRENGTH_SPREAD` (90), the open-round rule (audit item 7), the tables'
   shape (no migration). `MODEL_VERSION` becomes `forecast-v3`: the published projections change law.
 
-### 62.2 Failure modes and expected outcomes
+### 91.2 Failure modes and expected outcomes
 
 Pure functions, no base: `backend/tests/test_forecast.py`. Tolerances are fixed here, before the tests. « 4 SE » is
-four standard errors of the simulated frequency or mean at the stated number of replays. 62r–62s run on the models'
+four standard errors of the simulated frequency or mean at the stated number of replays. 91r–91s run on the models'
 disposable base (`test_models.py`: CI only, no local PostgreSQL in this session).
 
 | # | Situation | Expected | On main `de4d5cd32e` (run before the code: `evidence/projection-lot-1/red-before-the-code.txt`) |
 |---|---|---|---|
-| 62a | One edition of 12 clubs holding, beside finished results: an `awarded` 3–0; an `awarded` row without a score; a `postponed` row alone; a `postponed` row whose match is also `finished`; a `postponed` row whose match is also `not_started`; a `suspended` row; an `in_play` row; a `finished` row without a score; two `postponed` rows of one match; a `canceled` row with a score | the awarded 3–0 in the table (3 points, 3 goals); the rows alone to play, once each; the copies superseded; the canceled row nowhere; the ledger's five counts sum to the edition's regular rows | red: the awarded match's clubs are not in the table (`KeyError: 7`), every unsettled row is lost; no ledger (NC) |
-| 62b | `held`: a finished match, an awarded 3–0, a canceled match, a postponed match alone | the first two to play, the canceled one canceled, the postponed one to play | red: the canceled match is to play |
-| 62c | A pairing met twice on the same ground: one meeting `postponed`, the other `not_started` | one match to play, one superseded (the limit, kept) | green for the fixtures (the postponed row is lost); no ledger (NC) |
-| 62d | A knockout round's rows and an international edition's | in no table, no ledger | no ledger (NC); the tables already leave them out |
-| 62e | A league phase: a club with seven played, one `postponed` alone and two `not_started` | the postponed match is its eighth; the two others outside | red: the postponed match lost, a ninth match replayed |
-| 62f | `simulate`, one fixture, one of its clubs without a strength | `ValueError` naming the club | red: both clubs projected at 0 point |
-| 62g | `simulate_cup`, the same | `ValueError` | red: the fixture left out |
-| 62h | A pairing listed twice; the earlier one then played | each fixture a key of its own; the later one keeps its key | NC |
-| 62i | The same inputs and seed twice | the same projection | green (BC) |
-| 62j | The fixtures in another order | the same projection, exactly | red: other draws |
-| 62k | A 20-club league at mid-season, 1 000 replays, seeds 0–4: the last club gains one Elo point | every other club's title share and last-three share move by at most 0.005 | red: 0.022 at seed 0 (up to 0.054 on the measure's league) |
-| 62l | The same league: a fixture between the 10th and the 11th is played 1–1 | the shares of the 18 other clubs move by at most 0.01 (the two clubs' strength spread shrinks: a real, small effect) | red: 0.038 at seed 0 |
-| 62m | 200 000 scores drawn at (1.3, 1.3, −0.2), (1.6, 1.1, −0.03), (2.4, 0.7, 0.1), (6, 0.5, −0.2: a correction below zero, held at zero) and (9, 0.3, 0: goals beyond `MAX_GOALS`) | home win, draw, away win, the four lowest scores and 2–1 each within 4 SE of `score_grid`; 0–1 never drawn in the fourth case; no score above `MAX_GOALS` | NC (no such function) |
-| 62n | `simulate`, two level clubs, one fixture, rates 1.3 and 1.3, `rho` −0.2 then −0.03, no spread, 200 000 replays | each club's mean points within 4 SE of the forecast's (3 × win + draw) | red at −0.2 (0.025 point off, the tolerance is 0.012); green at −0.03 (the gap is below the tolerance: 62m reads it) |
-| 62o | The same fixture and seed, `rho` −0.2 and 0 | two different projections; fewer points in all with −0.2 (more draws) | red: the same replays |
-| 62p | A bracket's match (`_knockout_play`): 100 000 whole matches on neutral ground, then 100 000 extra times | whole match: the draw's frequency within 4 SE of the forecast's; extra time: within 4 SE of two independent Poisson counts of a third of the rates | red for the whole match at `rho` −0.2 |
-| 62q | `simulate_cup`, 36 clubs, a league phase to play: one club gains one Elo point | every other club's share of the first eight moves by at most 0.005 | red: 0.011 at seed 5 |
-| 62r | Models' base, a league edition of 8 rated clubs: four finished 1–0, an awarded 3–0, a postponed match alone, a postponed copy of a finished match, a canceled match, a match to play; `refresh` | 8 rows; the awarded winner has its 3 points and 2 matches played; the clubs of the postponed match alone and of the match to play are projected above their points; the four others exactly at their points | red: the awarded match and the postponed one lost |
-| 62s | The same base, another league edition one of whose clubs still to play has no Elo; `refresh` | no projection row for that edition; 62r's edition still projected | red: 8 rows |
+| 91a | One edition of 12 clubs holding, beside finished results: an `awarded` 3–0; an `awarded` row without a score; a `postponed` row alone; a `postponed` row whose match is also `finished`; a `postponed` row whose match is also `not_started`; a `suspended` row; an `in_play` row; a `finished` row without a score; two `postponed` rows of one match; a `canceled` row with a score | the awarded 3–0 in the table (3 points, 3 goals); the rows alone to play, once each; the copies superseded; the canceled row nowhere; the ledger's five counts sum to the edition's regular rows | red: the awarded match's clubs are not in the table (`KeyError: 7`), every unsettled row is lost; no ledger (NC) |
+| 91b | `held`: a finished match, an awarded 3–0, a canceled match, a postponed match alone | the first two to play, the canceled one canceled, the postponed one to play | red: the canceled match is to play |
+| 91c | A pairing met twice on the same ground: one meeting `postponed`, the other `not_started` | one match to play, one superseded (the limit, kept) | green for the fixtures (the postponed row is lost); no ledger (NC) |
+| 91d | A knockout round's rows and an international edition's | in no table, no ledger | no ledger (NC); the tables already leave them out |
+| 91e | A league phase: a club with seven played, one `postponed` alone and two `not_started` | the postponed match is its eighth; the two others outside | red: the postponed match lost, a ninth match replayed |
+| 91f | `simulate`, one fixture, one of its clubs without a strength | `ValueError` naming the club | red: both clubs projected at 0 point |
+| 91g | `simulate_cup`, the same | `ValueError` | red: the fixture left out |
+| 91h | A pairing listed twice; the earlier one then played | each fixture a key of its own; the later one keeps its key | NC |
+| 91i | The same inputs and seed twice | the same projection | green (BC) |
+| 91j | The fixtures in another order | the same projection, exactly | red: other draws |
+| 91k | A 20-club league at mid-season, 1 000 replays, seeds 0–4: the last club gains one Elo point | every other club's title share and last-three share move by at most 0.005 | red: 0.022 at seed 0 (up to 0.054 on the measure's league) |
+| 91l | The same league: a fixture between the 10th and the 11th is played 1–1 | the shares of the 18 other clubs move by at most 0.01 (the two clubs' strength spread shrinks: a real, small effect) | red: 0.038 at seed 0 |
+| 91m | 200 000 scores drawn at (1.3, 1.3, −0.2), (1.6, 1.1, −0.03), (2.4, 0.7, 0.1), (6, 0.5, −0.2: a correction below zero, held at zero) and (9, 0.3, 0: goals beyond `MAX_GOALS`) | home win, draw, away win, the four lowest scores and 2–1 each within 4 SE of `score_grid`; 0–1 never drawn in the fourth case; no score above `MAX_GOALS` | NC (no such function) |
+| 91n | `simulate`, two level clubs, one fixture, rates 1.3 and 1.3, `rho` −0.2 then −0.03, no spread, 200 000 replays | each club's mean points within 4 SE of the forecast's (3 × win + draw) | red at −0.2 (0.025 point off, the tolerance is 0.012); green at −0.03 (the gap is below the tolerance: 91m reads it) |
+| 91o | The same fixture and seed, `rho` −0.2 and 0 | two different projections; fewer points in all with −0.2 (more draws) | red: the same replays |
+| 91p | A bracket's match (`_knockout_play`): 100 000 whole matches on neutral ground, then 100 000 extra times | whole match: the draw's frequency within 4 SE of the forecast's; extra time: within 4 SE of two independent Poisson counts of a third of the rates | red for the whole match at `rho` −0.2 |
+| 91q | `simulate_cup`, 36 clubs, a league phase to play: one club gains one Elo point | every other club's share of the first eight moves by at most 0.005 | red: 0.011 at seed 5 |
+| 91r | Models' base, a league edition of 8 rated clubs: four finished 1–0, an awarded 3–0, a postponed match alone, a postponed copy of a finished match, a canceled match, a match to play; `refresh` | 8 rows; the awarded winner has its 3 points and 2 matches played; the clubs of the postponed match alone and of the match to play are projected above their points; the four others exactly at their points | red: the awarded match and the postponed one lost |
+| 91s | The same base, another league edition one of whose clubs still to play has no Elo; `refresh` | no projection row for that edition; 91r's edition still projected | red: 8 rows |
 
-### 62.3 After the code (25 Nov 2026)
+### 91.3 After the code (25 Nov 2026)
 
-- `test_forecast.py`: the 16 tests of §62.2 red before the code, 41 of 41 green after it (`evidence/projection-lot-1/`,
+- `test_forecast.py`: the 16 tests of §91.2 red before the code, 41 of 41 green after it (`evidence/projection-lot-1/`,
   `red-before-the-code.txt` and `green-after-the-code.txt`). The whole backend suite: 643 tests, the same 50 import
   errors as main (no `psycopg` in this session), 273 skipped for want of a base (main: 626, 50 and 272).
-- **62r and 62s run in CI only** (`test_models.py`, the models' disposable base; no PostgreSQL in this session).
-  First run, on `c1e5ef4b3c` (Actions run 45652001852, 1 080 tests): the 16 cases of `test_forecast.py` green; 62r–62s
+- **91r and 91s run in CI only** (`test_models.py`, the models' disposable base; no PostgreSQL in this session).
+  First run, on `c1e5ef4b3c` (Actions run 45652001852, 1 080 tests): the 16 cases of `test_forecast.py` green; 91r–91s
   stopped at their set-up, `duplicate key value violates unique constraint "teams_pkey"`, `(id)=(1)`. The case
   inserted its club without an id, and the identity of `core.teams` does not follow the ids the seed writes: a defect
   of the case, not of the code. The club now has its id (62020) and the set-up is inside the guarded block, so a
   failure leaves nothing behind. None of their assertions had run at that commit. The run on the merge of main
   `492a13618a` (45653606318, `e43cb84733`) failed on the same line, alone among 1 094 tests. Third run, on
-  `5604429fe9` (45655753883): 1 094 tests green, 62r–62s among them, with the 16 cases of `test_forecast.py` and the
+  `5604429fe9` (45655753883): 1 094 tests green, 91r–91s among them, with the 16 cases of `test_forecast.py` and the
   two earlier forecast cases of the models' base.
 - Measured (`measure.py`, main then the branch): a league of 190 matches left, 1 000 replays, 0.161 s on main, 0.202 s
-  after (a quarter more, on two runs); the shares' moves of §62's opening, −0.1 to +0.3 point after.
+  after (a quarter more, on two runs); the shares' moves of §91's opening, −0.1 to +0.3 point after.
 - The home goals of `draw_score` are a Poisson count whenever no correction is held at zero: in the rows of 0 and 1
-  home goal, what one score loses the other gains, so each row of the grid weighs its Poisson term. Only the case held at zero (62m's fourth) goes
+  home goal, what one score loses the other gains, so each row of the grid weighs its Poisson term. Only the case held at zero (91m's fourth) goes
   through the renormalised grid (`_draw_held`).

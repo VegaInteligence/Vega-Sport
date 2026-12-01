@@ -9,6 +9,7 @@ import * as catalog from "../dashboard/frontend/src/services/catalog-client.js";
 import * as archive from "../dashboard/frontend/src/services/archive.js";
 import * as format from "../dashboard/frontend/src/services/format.js";
 import * as selector from "../dashboard/frontend/src/services/competition-selector.js";
+import { defaultI18nStub } from "./support/render-component.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url)),
   requireLocal = createRequire(path.join(root, "dashboard/package.json")),
@@ -327,13 +328,19 @@ async function archiveFixture({
       },
     },
     "./UI.jsx": UI,
-    "./CompetitionOptions.jsx": {
-      __esModule: true,
-      default: ({ competitions }) =>
-        competitions.map((c) =>
-          e("option", { key: c.id, value: c.id }, c.name),
-        ),
+    "./CompetitionPicker.jsx": {
+      CompetitionPicker: ({ competitions, label, disabled, value }) =>
+        e("button", { "aria-label": label, disabled, "data-catalog": competitions.map(({ name }) => name).join(", ") },
+          competitions.find((competition) => competition.id === value)?.name || "Toutes les compétitions"),
     },
+    "./SeasonSelect.jsx": {
+      __esModule: true,
+      default: ({ label, disabled, value }) => e("button", { "aria-label": label, disabled }, value),
+    },
+    // § 82: the search pill's magnifier.
+    "./Icon.jsx": { __esModule: true, default: ({ name }) => e("svg", { "data-icon": name }) },
+    "../services/route-data.js": { publicPathname: (p) => (p || "/").replace(/^\/loc\/[a-z]{2}(?=\/|$)/, "") || "/" },
+    "../i18n/I18nProvider.jsx": defaultI18nStub,
   };
   const filename = path.join(
       root,
@@ -351,6 +358,7 @@ async function archiveFixture({
     filename,
   })(
     (name) => {
+      if (name.endsWith(".css")) return {};
       if (!(name in stubs)) throw Error("Unexpected import " + name);
       return stubs[name];
     },

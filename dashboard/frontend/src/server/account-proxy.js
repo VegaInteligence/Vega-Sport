@@ -6,15 +6,19 @@
  * message, retry } }.
  */
 
-/** The five routes: path under /api/account → methods. "" is /api/account itself. */
+import { sessionTokenCoalescer } from "./session-jwt-cache.js";
+
+/** The six routes: path under /api/account → methods. "" is /api/account itself. */
 export const ACCOUNT_ROUTES = Object.freeze({
   session: ["POST"],
+  onboarding: ["POST"],
   preferences: ["GET", "PUT"],
   export: ["GET"],
   "": ["DELETE"],
 });
 /** The account API's own bound on a PUT body. */
 export const MAX_BODY = 4 * 1024 * 1024;
+const READ_ONLY_METHODS = new Set(["GET", "HEAD"]);
 const WRITES = new Set(["POST", "PUT", "DELETE", "PATCH"]);
 const JSON_TYPE = /^application\/json\s*(;.*)?$/i;
 const REVISION = /^"?[1-9][0-9]{0,15}"?$/;
@@ -93,30 +97,16 @@ async function bodyOf(request) {
   return bytes.length > MAX_BODY ? null : new TextDecoder().decode(bytes);
 }
 
-/**
- * The whole exchange. `features`: accountFeatures(); `upstream`: the account API's origin; `getToken()`:
- * { token } | { error: "missing" | "unavailable" } (rejecting counts as unavailable); `fetch`, `timeoutMs` for
- * tests.
- */
-export async function handleAccountRequest(request, { features, upstream, getToken, fetch: fetchImpl = globalThis.fetch, timeoutMs = 8000 }) {
-  if (!features?.auth) return failure("NOT_FOUND");
-  const decision = decideAccountRequest(request);
-  if (decision.refuse) return decision.refuse;
-  if (!features.sync || !upstream) return failure("SYNC_UNAVAILABLE");
-  let body;
-  if (decision.withBody) {
-    body = await bodyOf(request);
-    if (body === null) return failure("BODY_TOO_LARGE");
-  }
-  let found;
+async function fetchFreshToken(getToken) {
   try {
-    found = await getToken();
+    return await getToken();
   } catch {
-    found = { error: "unavailable" };
+    return { error: "unavailable" };
   }
-  if (typeof found?.token !== "string" || !found.token) return failure(found?.error === "missing" ? "SESSION_REQUIRED" : "AUTH_UNAVAILABLE");
+}
 
-  const headers = { accept: "application/json", "x-vega-session": found.token };
+async function forwardUpstream({ upstream, decision, token, body, fetchImpl, timeoutMs }) {
+  const headers = { accept: "application/json", "x-vega-session": token };
   if (decision.withBody) headers["content-type"] = "application/json";
   if (decision.ifMatch !== undefined) headers["if-match"] = decision.ifMatch;
   const controller = new AbortController();
@@ -133,20 +123,75 @@ export async function handleAccountRequest(request, { features, upstream, getTok
     });
     text = await response.text();
   } catch {
-    return failure("ACCOUNT_UNREACHABLE");
+    return { error: failure("ACCOUNT_UNREACHABLE") };
   } finally {
     clearTimeout(timer);
   }
-  if (!/^application\/json/i.test(response.headers.get("content-type") ?? "")) return failure("ACCOUNT_UNREACHABLE");
+  if (!/^application\/json/i.test(response.headers.get("content-type") ?? "")) {
+    return { error: failure("ACCOUNT_UNREACHABLE") };
+  }
   try {
     JSON.parse(text);
   } catch {
-    return failure("ACCOUNT_UNREACHABLE");
+    return { error: failure("ACCOUNT_UNREACHABLE") };
   }
+  return { response, text };
+}
+
+/**
+ * The whole exchange. `features`: accountFeatures(); `upstream`: the account API's origin; `getToken()`:
+ * { token } | { error: "missing" | "unavailable" } (rejecting counts as unavailable); `tokenCoalescer`:
+ * zero-TTL singleflight coalescer for concurrent read-only GET/HEAD requests (defaults to
+ * `sessionTokenCoalescer`, pass `null` to disable); `fetch`, `timeoutMs` for tests.
+ */
+export async function handleAccountRequest(
+  request,
+  {
+    features,
+    upstream,
+    getToken,
+    fetch: fetchImpl = globalThis.fetch,
+    timeoutMs = 8000,
+    tokenCoalescer = sessionTokenCoalescer,
+  },
+) {
+  if (!features?.auth) return failure("NOT_FOUND");
+  const decision = decideAccountRequest(request);
+  if (decision.refuse) return decision.refuse;
+  if (!features.sync || !upstream) return failure("SYNC_UNAVAILABLE");
+  let body;
+  if (decision.withBody) {
+    body = await bodyOf(request);
+    if (body === null) return failure("BODY_TOO_LARGE");
+  }
+
+  const cookieHeader = request.headers.get("cookie");
+  const coalesce = READ_ONLY_METHODS.has(decision.method);
+  if (decision.method === "DELETE") tokenCoalescer?.evict(cookieHeader);
+
+  const found = tokenCoalescer
+    ? await tokenCoalescer.resolve(cookieHeader, getToken, { coalesce })
+    : await fetchFreshToken(getToken);
+  if (typeof found?.token !== "string" || !found.token) {
+    return failure(found?.error === "missing" ? "SESSION_REQUIRED" : "AUTH_UNAVAILABLE");
+  }
+
+  const result = await forwardUpstream({
+    upstream,
+    decision,
+    token: found.token,
+    body,
+    fetchImpl,
+    timeoutMs,
+  });
+  if (decision.method === "DELETE") tokenCoalescer?.evict(cookieHeader);
+  if (result.error) return result.error;
+  if (result.response.status === 410) tokenCoalescer?.evict(cookieHeader);
+
   const out = { ...BASE_HEADERS };
   for (const name of PASSED_HEADERS) {
-    const value = response.headers.get(name);
+    const value = result.response.headers.get(name);
     if (value) out[name] = value;
   }
-  return new Response(text, { status: response.status, headers: out });
+  return new Response(result.text, { status: result.response.status, headers: out });
 }

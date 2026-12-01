@@ -72,7 +72,7 @@ test("61p: our eleven drawn as probable markers, with its share, whom each repla
   assert.deepEqual([...probableImages(ours)].sort(), [["p_2", "https://img/m.webp"], ["p_9", "https://img/p.webp"]]);
 });
 
-test("61ac: probable-v2's share is a score, not a count of starts: no « Titulaire N fois sur M » is drawn from it", () => {
+test("61ac: probable-v2's and probable-v3's share is a score, not a count of starts: no « Titulaire N fois sur M » is drawn from it", () => {
   // probable-v1: share = starts / the basis's elevens (the bubble's « Titulaire 4 fois sur 10 »).
   assert.deepEqual(probableView(ours).home.starters.map((p) => p.share), [0.4, 0.8]);
   // probable-v2 (FAILURE_MODES §61.3): share is the player's score, so the markers carry no share to count from.
@@ -82,6 +82,9 @@ test("61ac: probable-v2's share is a score, not a count of starts: no « Titulai
   // The rest of the eleven is drawn the same.
   assert.deepEqual(v2.home.starters.map((p) => [p.id, p.x, p.y, p.replaces?.id ?? null]), [["p_2", 0.36, 0.63, "p_9"], ["p_3", 0.36, 0.63, null]]);
   assert.equal(probableView({ ...ours, method: undefined }).home.starters[0].share, null);
+  // probable-v3 (FAILURE_MODES §61.4): the same score, drawn as v2's.
+  const v3 = probableView({ ...ours, method: "probable-v3" });
+  assert.deepEqual(v3, v2);
 });
 
 test("61q: ours is read only before kick-off and only while a side lacks the provider's eleven", () => {
@@ -111,4 +114,45 @@ test("61r: the line-ups are read again from 90 min before to 30 min after kick-o
   assert.equal(lineupsWatched(match, provider({ confirmed: true }, null), kickoff - 10 * min), true);
   assert.equal(lineupsWatched(match, provider({ confirmed: true }, { confirmed: true }), kickoff - 10 * min), false);
   assert.equal(lineupsWatched({ status: "not_started", timeUtc: null }, null, kickoff), false);
+});
+
+// § 67 (PSG – Roma in play, 25 Nov 2026): the line-up's own photos, and « incohérentes » only on statistics that exist.
+test("R29: each official player takes the line-up's own photo when no statistics row, grade or probable eleven has one", async () => {
+  const payload = provider(
+    { confirmed: true, starters: [starter("p_h1", "Home One", { image_url: "https://img/h1.webp" }), starter("p_h2", "Home Two", { image_url: null })],
+      subs: [starter("p_h3", "Home Three", { image_url: "https://img/h3.webp" })] },
+    { confirmed: true, starters: [starter("p_a1", "Away One", { image_url: "https://img/a1.webp" })] },
+  );
+  const bare = lineupView(payload, [], [], new Map(), new Map());
+  assert.deepEqual(bare.home.starters.map((p) => p.imageUrl), ["https://img/h1.webp", null]);
+  assert.deepEqual(bare.home.bench.map((p) => p.imageUrl), ["https://img/h3.webp"]);
+  assert.deepEqual(bare.away.starters.map((p) => p.imageUrl), ["https://img/a1.webp"]);
+  // A statistics row's photo still comes first, then the grade's; our probable eleven's fills a player the line-up has none of.
+  const rows = [{ id: "p_h1", imageUrl: "https://img/row.webp" }];
+  const grades = new Map([["p_a1", { imageUrl: "https://img/grade.webp", grade: 70 }]]);
+  const view = lineupView(payload, [], rows, grades, new Map([["p_h2", "https://img/probable.webp"], ["p_h1", "https://img/old.webp"]]));
+  assert.deepEqual(view.home.starters.map((p) => p.imageUrl), ["https://img/row.webp", "https://img/probable.webp"]);
+  assert.deepEqual(view.away.starters.map((p) => p.imageUrl), ["https://img/grade.webp"]);
+});
+
+test("R30: « incohérentes » only when the flag is false and the match has team statistics", async () => {
+  const { teamStatsFlagged } = await import("../dashboard/frontend/src/services/match-tabs.js");
+  const psgRoma = { id: "m_36394c", status: "in_play", coverage: { teamStatsReliable: false, shots: false }, stats: [] };
+  assert.equal(teamStatsFlagged(psgRoma), false);
+  assert.equal(teamStatsFlagged({ ...psgRoma, stats: undefined }), false);
+  assert.equal(teamStatsFlagged({ ...psgRoma, coverage: undefined }), false);
+  assert.equal(teamStatsFlagged(null), false);
+  const row = { key: "total_shots", home: 0, away: 0 };
+  assert.equal(teamStatsFlagged({ ...psgRoma, coverage: { teamStatsReliable: true }, stats: [row] }), false);
+  assert.equal(teamStatsFlagged({ ...psgRoma, coverage: {}, stats: [row] }), false);
+  assert.equal(teamStatsFlagged({ ...psgRoma, stats: [row] }), true);
+});
+
+test("R31: the match page's « incohérent » warnings read teamStatsFlagged, never the flag itself", async () => {
+  const { readFile } = await import("node:fs/promises");
+  for (const file of ["MatchDetail.jsx", "MatchSections.jsx"]) {
+    const source = await readFile(new URL(`../dashboard/frontend/src/components/${file}`, import.meta.url), "utf8");
+    assert.doesNotMatch(source, /teamStatsReliable\s*===\s*false/, file);
+    assert.match(source, /teamStatsFlagged\(match\)/, file);
+  }
 });

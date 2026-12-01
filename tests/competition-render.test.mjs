@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import { editionHeaderStub } from "./edition-stubs.mjs";
 import * as nationalFlags from "../dashboard/frontend/src/services/national-flags.js";
 import * as trophies from "../dashboard/frontend/src/services/trophy-art.js";
+import * as i18nEngine from "../dashboard/frontend/src/i18n/engine.js";
+import { defaultI18nStub } from "./support/render-component.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "..");
 const localRequire = createRequire(path.join(root, "dashboard/package.json"));
@@ -53,7 +55,8 @@ test("competition page renders a result-derived league table and its limits", as
     // The server render of a « ← » button (BackLink.jsx): its fixed link and label, or a button.
     "../components/BackLink.jsx": { __esModule: true, default: ({ href, label, prefix = "← ", onFallback, ...props }) => href ? elem("a", { href, ...props }, prefix, label) : elem("button", { type: "button", ...props }, prefix, label) },
     "../components/Icon.jsx": { __esModule: true, default: () => null },
-    "../components/CompetitionOptions.jsx": { __esModule: true, default: () => null },
+    "../components/CompetitionOptions.jsx": { __esModule: true, default: () => null, useCompetitionOptionGroups: () => [] },
+    "../components/SelectPill.jsx": { __esModule: true, default: ({ label, value }) => elem("button", { type: "button", "aria-label": label, "data-value": value }, value) },
     "../components/CompetitionSkeleton.jsx": { __esModule: true, default: ({ label = "Chargement de la compétition…" }) => elem("div", { "data-page-loading": "" }, label) },
     "../components/CupCompetition.jsx": { __esModule: true, default: ({ competition, initialSeason }) => elem("section", { "data-cup-id": competition.id, "data-edition": initialSeason }, competition.name) },
     "../components/NationsCompetition.jsx": { __esModule: true, default: ({ competition }) => elem("section", { "data-nations-id": competition.id }, competition.name) },
@@ -64,7 +67,7 @@ test("competition page renders a result-derived league table and its limits", as
     "../components/LeagueRoundCards.jsx": { __esModule: true, default: () => elem("div", null, "Joueur de la saison et équipe de la journée") },
     "../components/LeagueRace.jsx": { __esModule: true, default: () => elem("div", null, "Course entière") },
     "../services/league-rounds.js": { useLeagueRounds: () => ({ loading: false, value: null }) },
-    "../services/forecasts.js": { useSeasonProjection: () => null },
+    "../services/forecasts.js": { useSeasonProjection: () => null, useSeasonProjectionState: () => ({ value: null, settled: true }) },
     // The archived seasons of the five big leagues (league-history.test.mjs covers the view).
     "../services/league-history.js": { ...(await import("../dashboard/frontend/src/services/league-history.js")), useLeagueHistory: () => ({ loading: false, value: null }) },
     "../components/LeagueHistory.jsx": { LeagueHistoryView: () => elem("div", null, "Saison archivée"), LeagueHistoryRail: () => null },
@@ -85,7 +88,13 @@ test("competition page renders a result-derived league table and its limits", as
     "../hooks/ResearchContext.jsx": { useResearch: () => null },
     "../services/standings-zones.js": await import("../dashboard/frontend/src/services/standings-zones.js"),
     "../services/competition-standings.js": standings,
+    "../services/visitor-country.js": {
+      readCachedVisitorCountry: () => ({ country: null, fresh: false }),
+      fetchVisitorCountry: async () => null,
+      writeCachedVisitorCountry: () => {},
+    },
     "../services/competition-selector.js": selector,
+    "../services/season-snapshot-fixtures.js": { seasonSnapshotFixtures: async (_f, scoped, c, s) => scoped.fixtures.get(c.id + ":" + s) },
     "../services/cup-catalog.js": cups,
     "../services/sportscore-standings.js": sportscore,
     "../services/uefa-standings.js": uefa,
@@ -103,32 +112,54 @@ test("competition page renders a result-derived league table and its limits", as
   stubs["./NationalFlag.jsx"] = { __esModule: true, default: () => null };
   stubs["./PhoneFold.jsx"] = { usePhoneFold: () => ({ fold: {}, toggle: {} }), PhoneFoldToggle: () => null };
   stubs["../services/national-flags.js"] = { nationalFlagCode: () => null, nationalTeamLabel: String, sameNationalTeam: () => false };
-  stubs["../components/EditionHeader.jsx"] = editionHeaderStub(React);
+  // § 82: on the competition page the head carries the page's bar; written out here before the edition.
+  stubs["../components/EditionHeader.jsx"] = { ...editionHeaderStub(React), EditionPageProvider: ({ bar, children }) => elem(React.Fragment, null, bar, children) };
+  // § 82: the bar's choice of competition, its lists written out (the panel's own behaviour is in the E2E).
+  stubs["../components/CompetitionPicker.jsx"] = { CompetitionSwitcher: ({ lists, current }) => elem("nav", { "data-switcher": current?.id }, lists.map((list) => elem("section", { key: list.key, "data-list": list.key }, elem("h2", null, list.label), list.competitions.map((c) => elem("h3", { key: c.id }, c.name))))) };
   stubs["../components/NationalFlag.jsx"] = { __esModule: true, default: () => null };
   stubs["../services/trophy-art.js"] = trophies;
+  stubs["../i18n/I18nProvider.jsx"] = defaultI18nStub;
+  stubs["../i18n/engine.js"] = i18nEngine;
   const standingsFile = path.join(root, "dashboard/frontend/src/components/CompetitionStandings.jsx");
   const standingsSource = await fs.readFile(standingsFile, "utf8");
   const standingsCode = babel.transformSync(standingsSource, { presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename: standingsFile }).code;
   const standingsModule = { exports: {} };
   vm.runInThisContext("(function(require,module,exports){" + standingsCode + "\n})", { filename: standingsFile })(
-    (name) => { if (!(name in stubs)) throw Error("Unexpected import " + name); return stubs[name]; },
+    (name) => { if (name.endsWith(".css")) return {}; if (!(name in stubs)) throw Error("Unexpected import " + name); return stubs[name]; },
     standingsModule, standingsModule.exports,
   );
   stubs["../components/CompetitionStandings.jsx"] = { __esModule: true, default: standingsModule.exports.default };
+  // The competition's block (CompetitionEdition.jsx, moved out of the page for the match's « Classement » tab, § 63.3),
+  // compiled with the same stubs: its own imports are relative to components/.
+  const editionFile = path.join(root, "dashboard/frontend/src/components/CompetitionEdition.jsx");
+  const editionCode = babel.transformSync(await fs.readFile(editionFile, "utf8"), { presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename: editionFile }).code;
+  const editionModule = { exports: {} };
+  vm.runInThisContext("(function(require,module,exports){" + editionCode + "\n})", { filename: editionFile })(
+    (name) => {
+      if (name.endsWith(".css")) return {};
+      const key = name in stubs ? name : name.replace(/^\.\//, "../components/");
+      if (!(key in stubs)) throw Error("Unexpected import " + name);
+      return stubs[key];
+    },
+    editionModule, editionModule.exports,
+  );
+  stubs["../components/CompetitionEdition.jsx"] = { __esModule: true, default: editionModule.exports.default };
   const filename = path.join(root, "dashboard/frontend/src/views/CompetitionsPage.jsx");
   const source = await fs.readFile(filename, "utf8");
   const compiled = babel.transformSync(source, { presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename }).code;
   const mod = { exports: {} };
   const run = vm.runInThisContext("(function(require,module,exports){" + compiled + "\n})", { filename });
-  run((name) => { if (!(name in stubs)) throw Error("Unexpected import " + name); return stubs[name]; }, mod, mod.exports);
+  run((name) => { if (name.endsWith(".css")) return {}; if (!(name in stubs)) throw Error("Unexpected import " + name); return stubs[name]; }, mod, mod.exports);
   const html = renderToStaticMarkup(elem(mod.exports.default));
   assert.match(html, /Classement calculé à partir des résultats disponibles/);
-  assert.match(html, /Compétitions à la une/);
+  // § 82: no row of cards nor « Toutes les compétitions » page; the bar chooses (its lists), Archives beside it.
+  assert.match(html, /data-switcher="l_3FJFUl"/);
+  assert.doesNotMatch(html, /league-spotlight|Toutes les compétitions/);
   assert.doesNotMatch(html, /Explorer les coupes/);
   assert.doesNotMatch(html, /Retrouvez les sept grandes ligues/);
-  assert.match(html, /<a[^>]*href="\/archives\/"[^>]*>Archives<\/a>/);
+  assert.match(html, /<a[^>]*href="\/archives\/"[^>]*><span>Archives<\/span><\/a>/);
   assert.doesNotMatch(html, /Archives de buts/);
-  assert.ok(html.indexOf(">Archives</a>") < html.indexOf("Toutes les compétitions"));
+  assert.ok(html.indexOf("data-switcher") < html.indexOf(">Archives</span></a>"));
   assert.match(html, /France/);
   assert.match(html, /Paris/);
   assert.match(html, /Lille/);
@@ -229,19 +260,22 @@ test("competition page renders a result-derived league table and its limits", as
   ];
   context.manifest.seasons[0].chunks = [{ leagueId: "turkey2", competitions: [{ id: "turkey2", country: "TUR", seasons: [] }] }];
   forceMatchView = false;
-  forceDirectory = true;
-  hookCount = 0;
+  // The former « Toutes les compétitions » page is the bar's « Toutes » list: every competition, in the site's order
+  // (its grouping by country is competitionGroups, competition-directory.test.mjs).
+  requestedId = "england";
   const directory = renderToStaticMarkup(elem(mod.exports.default));
-  assert.ok(directory.indexOf(">Australie</h2>") < directory.indexOf(">International</h2>"));
-  assert.ok(directory.indexOf(">Allemagne</h2>") < directory.indexOf(">Angleterre</h2>"));
-  assert.ok(directory.indexOf(">Premier League</h3>") < directory.indexOf(">Championship</h3>"));
-  assert.ok(directory.indexOf(">Angleterre</h2>") < directory.indexOf(">Australie</h2>"));
-  assert.ok(directory.indexOf(">Turquie</h2>") < directory.indexOf(">1. Lig</h3>"));
-  assert.match(directory, /<h1>Toutes les compétitions<\/h1>/);
-  assert.match(directory, /aria-label="Filtrer par saison"/);
-  assert.match(directory, /Toutes les saisons/);
+  const all = directory.slice(directory.indexOf('data-list="all"'));
+  for (const name of ["Premier League", "Championship", "A-League", "Champions League", "Bundesliga", "1. Lig"]) assert.match(all, new RegExp(">" + name + "</h3>"));
+  assert.doesNotMatch(directory, /<h1>Toutes les compétitions<\/h1>/);
   assert.doesNotMatch(directory, /Autres ligues et coupes/);
-  assert.doesNotMatch(directory, /Calendrier par date/);
+
+  // Codex on #262: an unknown competition keeps the bar, to choose another one (« Toutes » as before).
+  requestedId = "l_unknown";
+  const unknown = renderToStaticMarkup(elem(mod.exports.default));
+  assert.match(unknown, /Compétition inconnue ou indisponible/);
+  assert.match(unknown, /class="home-settings edition-bar competition-fallback-bar"><nav/);
+  assert.match(unknown, /data-list="all"/);
+  assert.match(unknown, /<span>Archives<\/span><\/a>/);
 
 
 });

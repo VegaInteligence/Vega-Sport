@@ -1,10 +1,12 @@
 /** Opt-in, local-only acceptance receipts. No telemetry is transmitted. */
+import { registerAcceptanceCacheRead } from "./acceptance-bridge.js";
 let capture = null;
 
 export function recordAcceptanceCacheRead(kind) {
   if (capture?.pending && Object.hasOwn(capture.pending.cache, kind))
     capture.pending.cache[kind]++;
 }
+registerAcceptanceCacheRead(recordAcceptanceCacheRead);
 
 /** A filter is deliberately not a page navigation: it retains PageWorkspace. */
 export function acceptancePageIdentity(url) {
@@ -22,21 +24,28 @@ export function acceptanceTelemetryURLs(scripts, location) {
     );
     if (!sdk) continue;
     const analytics = sdk[1] === "analytics";
-    const raw = analytics
+    const primary = analytics
       ? data.viewEndpoint ||
         `${(data.endpoint || "/_vercel/insights").replace(/\/$/, "")}/view`
       : data.endpoint || "/_vercel/speed-insights/vitals";
-    try {
-      const url = new URL(raw, base);
-      if (
-        url.origin === base.origin &&
-        !url.search &&
-        !url.hash &&
-        url.pathname.endsWith(analytics ? "/view" : "/vitals")
-      )
-        urls.add(url.href);
-    } catch {
-      /* Unknown destinations remain blocking requests. */
+    const candidates = analytics
+      ? [primary, data.eventEndpoint || primary.replace(/\/view$/, "/event")]
+      : [primary];
+    for (const raw of candidates) {
+      try {
+        const url = new URL(raw, base);
+        if (
+          url.origin === base.origin &&
+          !url.search &&
+          !url.hash &&
+          (analytics
+            ? url.pathname.endsWith("/view") || url.pathname.endsWith("/event")
+            : url.pathname.endsWith("/vitals"))
+        )
+          urls.add(url.href);
+      } catch {
+        /* Unknown destinations remain blocking requests. */
+      }
     }
   }
   return urls;

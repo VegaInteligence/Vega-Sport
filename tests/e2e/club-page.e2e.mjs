@@ -4,14 +4,14 @@
 // cards (France), on a desktop (1440×900), a wide screen (1920×1080) and a phone (iPhone 14).
 //
 // Failure modes and expected outcomes:
-//  I1 (inset) On each of the eight tabs, every card's content starts 16 px inside the card's own edge,
+//  I1 (inset) On each of the eight tabs, every card's content starts 22 px (16 px before § 86) inside the card's own edge,
 //     like the key-figure cells and the identity column. Today the cards are flush with their border.
-//  I2 (inset) The overview's last block (« Le club en bref ») follows the same 16 px.
-//  I3 (nation) The nation page's cards, the same component, follow the same 16 px.
+//  I2 (inset) The overview's last block (« Le club en bref ») follows the same inset.
+//  I3 (nation) The nation page's cards, the same component, follow the same inset.
 //  W1 (width) At 1920 px the club page is at most 1600 px wide, centred (equal margins ± 2 px).
 //  W2 (width) The same for the nation page, which shares the club page's columns.
 //  P1 (phone) No sideways scroll on the overview and the matches tab; a card's text starts no
-//     further than 18 px from the screen's edge (the page gutter, no inset added on top of it).
+//     further than 30 px from the screen's edge (the page gutter plus the card's 14 px, § 86; 18 px before).
 //  L1 (progressive) While the league's reads (the club's ranking) are held, the page is revealed:
 //     the club's name in the h1, its crest, the back link, and « Derniers matchs » with its rows.
 //  L2 (no provisional rank) While they are held, the identity column prints no rank (« 1er », « 5e »),
@@ -27,7 +27,7 @@
 //     no status line is inserted above them while the reference is read.
 //  F1 (clicks) The overview's « Derniers matchs » card has a « Tous les matchs » action that opens
 //     « Matchs et tendances » (tab selected, clubView=matches in the address).
-//  S1 (season) The identity column has a « Saison » selector, set to the page's season, listing the
+//  S1 (season) The head's bar (§ 86; the identity column before) has the season, set to the page's season, listing the
 //     published seasons.
 //  S2 (season) Choosing another season keeps the visitor on the club: the address keeps the club's
 //     id and names the season, the page names the club, and the clubs directory does not appear.
@@ -58,10 +58,20 @@
 //  K13 (themes) Dark and light: the names contrast with the card (≥ 4.5), the injury sign is visible (≥ 1.5)
 //     and the card's background follows the theme.
 //
+// The dossier's history (GH138, docs/calculs/09-audit-2026-11/FAILURE_MODES_OPTIMISATIONS.md), written before the change,
+// on a desktop: every /api/read/club request of the page that names an `include` is recorded with its answer.
+//  D1 (one read per page) They all name `include=appearances,shots` (none `shots` or `appearances` alone), one per page:
+//     pages 1 to N once each, N the first answer's `pagination.pages`, every one answered 200 (four requests for PSG on
+//     28 Nov 2026 before the change, two per family).
+//  D2 (scope) Each names the page's season, the club, `leagues=all` and 25 a page; their fixtures are the total, each
+//     once; every page after the first names the first's version (`v`) or its publication (`generation`).
+//  D3 (both families shown) « Prochains matchs » lists the earliest matches to come of those fixtures, in order (six at
+//     most), « Derniers matchs » played ones; the « Effectif » tab's « Temps de jeu et contributions » table has rows.
+//
 // Run (local front against the API it proxies, or the public site):
 //   node tests/e2e/club-page.e2e.mjs <base url> <evidence dir> [api origin]
 // e.g. node tests/e2e/club-page.e2e.mjs http://127.0.0.1:3011 /tmp/club-e2e http://127.0.0.1:8765
-// ONLY=K runs the absents' checks alone (ONLY unset: everything).
+// ONLY=K runs the absents' checks alone, ONLY=D the dossier's reads, ONLY=K,D both (ONLY unset: everything).
 // Images asked from the CDN are served from the API origin given. It writes evidence.json (setup,
 // inputs, expected, actual, console) and screenshots into the evidence dir; exit code 1 on a failure.
 import { createRequire } from "node:module";
@@ -78,6 +88,8 @@ const require = createRequire(import.meta.url);
 const { chromium, devices } = require(process.env.PLAYWRIGHT_CORE || "playwright");
 
 const results = [], consoleLog = [];
+// The dossier's history reads of D1–D3, for the evidence.
+let dossierReads = null;
 const check = (id, expected, actual, ok) => {
   results.push({ id, expected, actual, ok: Boolean(ok) });
   console.log(ok ? "PASS" : "FAIL", id, "—", JSON.stringify(actual));
@@ -104,10 +116,12 @@ async function context(options, hold = null) {
   return ctx;
 }
 const clubUrl = (query = {}) => `${base}/clubs/?${new URLSearchParams({ season, id: club.id, ...query })}`;
-async function open(ctx, url, tag) {
+async function open(ctx, url, tag, watch = null) {
   const page = await ctx.newPage();
   page.on("console", (m) => m.type() === "error" && !/Failed to load resource/.test(m.text()) && consoleLog.push(`[${tag}] ${m.text()}`));
   page.on("pageerror", (e) => consoleLog.push(`[${tag}] pageerror ${e.message}`));
+  // Listeners that must see the page's first requests.
+  watch?.(page);
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 120000 });
   return page;
 }
@@ -121,15 +135,18 @@ const insets = (page, root) =>
     const scope = document.querySelector(root);
     if (!scope) return [];
     const cards = [...scope.querySelectorAll("section, article")].filter((el) => el.tagName === "ARTICLE" || el.firstElementChild?.querySelector(":scope h2, :scope h3") || /^H[23]$/.test(el.firstElementChild?.tagName || ""));
-    // A card draws a line (its top border); a tab's own heading block (« Stats avancées ») does not.
+    // A card is drawn (its veil since § 86, its top border before); a tab's own heading block (« Stats avancées ») is not.
+    const drawn = (el) => parseFloat(getComputedStyle(el).borderTopWidth) > 0 || !/rgba\(0, 0, 0, 0\)|transparent/.test(getComputedStyle(el).backgroundColor);
     return cards
-      .filter((el) => el.getBoundingClientRect().width > 0 && parseFloat(getComputedStyle(el).borderTopWidth) > 0)
+      .filter((el) => el.getBoundingClientRect().width > 0 && drawn(el))
       .map((el) => {
         const title = el.querySelector("h2, h3, strong"), start = el.querySelector("h2, h3") || el.firstElementChild;
         return { title: (title?.textContent || "").trim().slice(0, 40), inset: Math.round(start.getBoundingClientRect().left - el.getBoundingClientRect().left) };
       });
   }, root);
-const allSixteen = (list) => list.length > 0 && list.every((c) => Math.abs(c.inset - 16) <= 1);
+// One inset for every card: 22 px since the cards sit on the veil (§ 86; 16 px before).
+const INSET = 22;
+const allSixteen = (list) => list.length > 0 && list.every((c) => Math.abs(c.inset - INSET) <= 1);
 async function scrollThrough(page) {
   await page.evaluate(async () => {
     for (let y = 0; y < document.body.scrollHeight; y += 500) {
@@ -341,6 +358,78 @@ if (want("K")) {
   if (ONLY.length && ONLY.every((s) => s === "K")) await finish();
 }
 
+// ---------------------------------------------------------------- D: the dossier's history reads (GH138)
+if (want("D")) {
+  const history = [];
+  const ctx = await context({ viewport: { width: 1440, height: 900 } });
+  const page = await open(ctx, clubUrl(), "dossier", (page) => {
+    page.on("request", (request) => {
+      const u = new URL(request.url());
+      if (u.pathname === "/api/read/club" && u.searchParams.has("include")) history.push({ request, query: Object.fromEntries(u.searchParams), status: null });
+    });
+    page.on("response", async (response) => {
+      const read = history.find((r) => r.request === response.request());
+      if (!read) return;
+      read.status = response.status();
+      read.body = response.json().then(
+        (body) => ({
+          meta: { generation: body.meta?.generation ?? null, version: body.meta?.version ?? null },
+          pagination: body.pagination || null,
+          fixtures: (body.data?.fixtures || []).map((f) => ({ id: f.id, status: f.status, at: f.time_utc || f.date })),
+          matches: (body.data?.matches || []).length,
+          appearances: (body.data?.appearances || []).length,
+        }),
+        (error) => ({ error: String(error).slice(0, 200) }),
+      );
+    });
+  });
+  await page.getByRole("heading", { level: 1, name: club.name }).waitFor({ timeout: 60000 });
+  await settled(page);
+  await page.getByText("Points / match").first().waitFor({ timeout: 60000 }).catch(() => {});
+  await page.waitForLoadState("networkidle", { timeout: 15000 }).catch(() => {});
+  for (const read of history) Object.assign(read, await (read.body || { error: "no answer" }));
+  const attempts = history.map(({ request, body, ...read }) => read);
+  dossierReads = attempts;
+  const lastConflict = attempts.findLastIndex((r) => r.status === 409);
+  const start = lastConflict < 0 ? 0 : attempts.findIndex((r, i) => i > lastConflict && Number(r.query.page || 1) === 1);
+  const reads = start < 0 ? [] : attempts.slice(start).filter((r) => r.status === 200);
+  const first = reads.find((r) => r.query.page === "1" || !r.query.page);
+  const pages = first?.pagination?.pages ?? null, total = first?.pagination?.total ?? null;
+  const asked = reads.map((r) => Number(r.query.page || 1)).sort((a, b) => a - b);
+  check("D1 the history in one read per page, the shots and the appearances together",
+    { include: ["appearances,shots"], pages: pages ?? "the first answer's", asked: pages ? Array.from({ length: pages }, (_, i) => i + 1) : "1…N", statuses: "200 and recoverable retries" },
+    { include: [...new Set(attempts.map((r) => r.query.include))], pages, asked, statuses: [...new Set(attempts.map((r) => r.status))], requests: attempts.length },
+    reads.length > 0 && attempts.every((r) => r.query.include === "appearances,shots" && [200, 409, 502, 503, 504].includes(r.status))
+      && pages === reads.length && asked.every((p, i) => p === i + 1));
+  const fixtures = reads.flatMap((r) => r.fixtures || []);
+  const fenced = reads.filter((r) => r !== first).every((r) => (first?.meta?.version && r.query.v === first.meta.version)
+    || (first?.query.generation && r.query.generation === first.query.generation));
+  const scoped = reads.every((r) => r.query.season === season && r.query.team === club.id && r.query.leagues === "all" && r.query.limit === "25");
+  check("D2 the page's scope, every fixture once, the next pages fenced by the first", { scoped: true, fixtures: total ?? "the total", once: true, fenced: true },
+    { scoped, fixtures: fixtures.length, once: new Set(fixtures.map((f) => f.id)).size === fixtures.length, fenced, version: first?.meta?.version ?? null, generation: first?.query.generation ?? null },
+    reads.length > 0 && scoped && fixtures.length === total && new Set(fixtures.map((f) => f.id)).size === fixtures.length && fenced);
+  // The card itself: the last section holding its title (a section holding the card comes before it).
+  const card = (title) => page.locator("#club-profile-panel section").filter({ has: page.getByRole("heading", { name: new RegExp(`^${title}`) }) }).last();
+  const linked = (title, tab) => card(title).locator(`a[href*='tab=${tab}']`).evaluateAll((links) => links.map((a) => new URL(a.href).searchParams.get("id")));
+  const upcoming = await linked("Prochains matchs", "upcoming").catch(() => []);
+  const played = await linked("Derniers matchs", "results").catch(() => []);
+  // Each fixture once (the two families each held it before the change), chosen and ordered as the page does
+  // (upcomingClubMatches: to come, kick-off at most 3 h ago, by kick-off).
+  const next = [...new Map(fixtures.map((f) => [f.id, f])).values()]
+    .filter((f) => f.status === "not_started" && !(Date.parse(f.at || "") < Date.now() - 3 * 3600000))
+    .sort((a, b) => String(a.at).localeCompare(String(b.at))).slice(0, 6).map((f) => f.id);
+  await shot(page, "dossier-overview", false);
+  await openTab(page, "Effectif");
+  const squadRows = await card("Temps de jeu et contributions").locator("tbody tr").count().catch(() => 0);
+  await shot(page, "dossier-squad", false);
+  check("D3 the matches to come and the played ones side by side, the squad's table filled", { upcoming: next, played: "≥ 1", squadRows: "≥ 1" },
+    { upcoming, played: played.length, squadRows },
+    JSON.stringify(upcoming) === JSON.stringify(next) && played.length > 0 && squadRows > 0);
+  await page.close();
+  await ctx.close();
+  if (ONLY.length && ONLY.every((s) => ["K", "D"].includes(s))) await finish();
+}
+
 // ---------------------------------------------------------------- desktop: inset and clicks
 const desktop = await context({ viewport: { width: 1440, height: 900 } });
 let page = await open(desktop, clubUrl(), "desktop");
@@ -350,10 +439,7 @@ await tab(page, "Statistiques").waitFor({ timeout: 60000 });
 const reference = await page.evaluate(() => {
   const cell = document.querySelector("#club-profile-panel [class*=kpis] > div");
   const kpi = cell ? Math.round(cell.querySelector("span").getBoundingClientRect().left - cell.getBoundingClientRect().left) : null;
-  const rail = document.querySelector('aside[aria-label="Identité du club"]');
-  const section = rail?.querySelectorAll(":scope > div")[1];
-  const railInset = section ? Math.round(section.firstElementChild.getBoundingClientRect().left - section.getBoundingClientRect().left) : null;
-  return { kpi, rail: railInset };
+  return { kpi };
 });
 const perTab = {};
 for (const name of TABS) {
@@ -366,12 +452,12 @@ for (const name of TABS) {
       const head = el.querySelector(".card-header") || el.firstElementChild;
       return { title: el.querySelector("h2")?.textContent.trim(), inset: Math.round(head.querySelector("h2").getBoundingClientRect().left - el.getBoundingClientRect().left) };
     }));
-    check("I2 « Le club en bref » at 16 px", "every card 16 px", info, allSixteen(info));
+    check("I2 « Le club en bref » at the cards' inset", `every card ${INSET} px`, info, allSixteen(info));
   }
 }
-const offenders = Object.fromEntries(Object.entries(perTab).map(([name, list]) => [name, list.filter((c) => Math.abs(c.inset - 16) > 1)]).filter(([, list]) => list.length));
-check("I1 every card of the eight tabs at 16 px, like the figures and the column", { kpi: 16, rail: 16, cards: 16 }, { reference, cards: Object.values(perTab).flat().length, offenders },
-  reference.kpi === 16 && reference.rail === 16 && Object.values(perTab).every((list) => list.length) && !Object.keys(offenders).length);
+const offenders = Object.fromEntries(Object.entries(perTab).map(([name, list]) => [name, list.filter((c) => Math.abs(c.inset - INSET) > 1)]).filter(([, list]) => list.length));
+check("I1 every card of the eight tabs at one inset (22 px), the key figures at 18", { kpi: 18, cards: INSET }, { reference, cards: Object.values(perTab).flat().length, offenders },
+  reference.kpi === 18 && Object.values(perTab).every((list) => list.length) && !Object.keys(offenders).length);
 
 // F1: back to the overview, then its « Tous les matchs ».
 await openTab(page, "Vue d’ensemble");
@@ -392,14 +478,22 @@ check("F1 « Tous les matchs » from the overview opens the matches tab", { acti
 await page.goto(clubUrl(), { waitUntil: "domcontentloaded" });
 await page.getByRole("heading", { level: 1, name: club.name }).waitFor({ timeout: 60000 });
 await settled(page);
-const rail = page.locator('aside[aria-label="Identité du club"]');
-const select = rail.getByRole("combobox", { name: "Saison" });
+// The season is the first segment of the head's bar (§ 86; the column's selector before), its seasons in a panel.
+const select = page.locator("header.team-hero .team-hero-track button[aria-haspopup='dialog']").first();
 const selects = await select.count();
-const seasonState = selects ? await select.first().evaluate((el) => ({ value: el.value, options: [...el.options].map((o) => o.value) })) : null;
-check("S1 a « Saison » selector in the club sheet", { value: season, includes: other }, seasonState, selects === 1 && seasonState.value === season && seasonState.options.includes(other));
+let seasonState = null;
+if (selects) {
+  await select.click();
+  await page.waitForTimeout(400);
+  seasonState = await page.evaluate(() => ({
+    value: document.querySelector("dialog[open] .home-settings-season[aria-pressed='true']")?.dataset.value,
+    options: [...document.querySelectorAll("dialog[open] .home-settings-season")].map((b) => b.dataset.value),
+  }));
+}
+check("S1 a « Saison » choice in the club's head", { value: season, includes: other }, seasonState, selects === 1 && seasonState?.value === season && seasonState.options.includes(other));
 await shot(page, "desktop-overview", false);
 if (selects) {
-  await select.first().selectOption(other);
+  await page.locator(`dialog[open] .home-settings-season[data-value="${other}"]`).click();
   await page.waitForTimeout(500);
   await page.waitForFunction(() => document.querySelector("#main")?.getAttribute("data-page-ready") === "true", null, { timeout: 60000 }).catch(() => {});
   await page.waitForFunction((name) => document.querySelector("#main")?.textContent.includes(name), club.name, { timeout: 60000 }).catch(() => {});
@@ -418,7 +512,7 @@ await settled(page);
 await scrollThrough(page);
 const nationCards = await insets(page, "#main [role=tabpanel], #main");
 const nationMain = nationCards.filter((c) => c.title);
-check("I3 the nation page's cards at 16 px", "every card 16 px", nationMain, allSixteen(nationMain));
+check("I3 the nation page's cards at the cards' inset", `every card ${INSET} px`, nationMain, allSixteen(nationMain));
 await shot(page, "desktop-nation");
 await page.close();
 await desktop.close();
@@ -426,8 +520,7 @@ await desktop.close();
 // ---------------------------------------------------------------- 1920: width cap
 const wide = await context({ viewport: { width: 1920, height: 1080 } });
 const capOf = (page) => page.evaluate(() => {
-  const rail = document.querySelector("main aside");
-  const layout = rail?.parentElement;
+  const layout = document.querySelector("main .team-layout");
   if (!layout) return null;
   const r = layout.getBoundingClientRect(), width = document.documentElement.clientWidth;
   return { width: Math.round(r.width), left: Math.round(r.left), right: Math.round(width - r.right) };
@@ -440,7 +533,7 @@ check("W1 club page ≤ 1600 px, centred, at 1920", { width: "≤ 1600", margins
 await shot(page, "wide-club", false);
 await page.close();
 page = await open(wide, `${base}/nations/?${new URLSearchParams({ season, id: nation })}`, "wide");
-await page.locator("main aside").first().waitFor({ timeout: 60000 });
+await page.locator("main .team-layout").first().waitFor({ timeout: 60000 });
 await settled(page);
 const nationCap = await capOf(page);
 check("W2 nation page ≤ 1600 px, centred, at 1920", { width: "≤ 1600", margins: "equal" }, nationCap, nationCap && nationCap.width <= 1600 && Math.abs(nationCap.left - nationCap.right) <= 2);
@@ -461,8 +554,9 @@ await openTab(page, "Matchs et tendances");
 const matchesOverflow = await overflow(page), matchesEdges = await phoneEdges();
 await shot(page, "phone-matches");
 const edges = [...overviewEdges, ...matchesEdges];
-check("P1 phone: no sideways scroll, cards at the page gutter", { overflow: 0, maxEdge: "≤ 18" }, { overviewOverflow, matchesOverflow, maxEdge: Math.max(...edges), cards: edges.length },
-  overviewOverflow <= 0 && matchesOverflow <= 0 && edges.length > 0 && Math.max(...edges) <= 18);
+// Since § 86 a card is drawn on the veil: the card sits at the page gutter and its text 14 px inside it.
+check("P1 phone: no sideways scroll, cards at the page gutter", { overflow: 0, maxEdge: "≤ 30" }, { overviewOverflow, matchesOverflow, maxEdge: Math.max(...edges), cards: edges.length },
+  overviewOverflow <= 0 && matchesOverflow <= 0 && edges.length > 0 && Math.max(...edges) <= 30);
 await page.close();
 await phone.close();
 
@@ -485,7 +579,7 @@ await page.waitForTimeout(800);
 const early = await page.evaluate(() => {
   const main = document.querySelector("#main");
   const h1 = main?.querySelector("h1");
-  const rail = main?.querySelector("aside") || main?.querySelector("[class*=club-skeleton-aside]");
+  const rail = main?.querySelector("header.team-hero, .team-hero-skeleton");
   const heading = [...(main?.querySelectorAll("h3") || [])].find((h) => h.textContent.trim().startsWith("Derniers matchs"));
   const card = heading?.closest("section");
   return {
@@ -493,7 +587,7 @@ const early = await page.evaluate(() => {
     h1: h1?.textContent.trim() || "",
     h1Box: h1 ? (({ left, top }) => ({ left: Math.round(left), top: Math.round(top + window.scrollY) }))(h1.getBoundingClientRect()) : null,
     crest: Boolean(rail?.querySelector("[data-media-state], img")),
-    back: [...(main?.querySelectorAll("a") || [])].some((a) => a.textContent.includes("Tous les clubs")),
+
     lastMatches: card ? (card.textContent.match(/\d+–\d+/g) || []).length : 0,
     railText: rail?.textContent || "",
     figures: main?.textContent.includes("Points / match") || false,
@@ -501,9 +595,10 @@ const early = await page.evaluate(() => {
 });
 const europeWhileHeld = hold.requests.filter((r) => r.path.startsWith("/api/clubs/europe")).length;
 await shot(page, "held-identity", false);
-check("L1 identity and last matches revealed while the ranking loads", { ready: true, readyAt: "< 8000 ms", h1: club.name, crest: true, back: true, lastMatches: "≥ 1" },
-  { ready: early.ready, readyAt, h1: early.h1, crest: early.crest, back: early.back, lastMatches: early.lastMatches },
-  early.ready && readyAt < 8000 && early.h1 === club.name && early.crest && early.back && early.lastMatches >= 1);
+// The head's « ← » left with the column (§ 86): the identity is the head's crest and name.
+check("L1 identity and last matches revealed while the ranking loads", { ready: true, readyAt: "< 8000 ms", h1: club.name, crest: true, lastMatches: "≥ 1" },
+  { ready: early.ready, readyAt, h1: early.h1, crest: early.crest, lastMatches: early.lastMatches },
+  early.ready && readyAt < 8000 && early.h1 === club.name && early.crest && early.lastMatches >= 1);
 const ranks = early.railText.match(/\b\d+(er|e)\b/g) || [];
 check("L2 no provisional rank, index or figure", { ranks: [], figures: false }, { ranks, figures: early.figures }, early.ready && !ranks.length && !early.figures);
 check("L4 the European comparison is read beside the league's reads", "≥ 1 request while they are held", europeWhileHeld, early.ready && europeWhileHeld >= 1);
@@ -572,6 +667,7 @@ async function finish() {
     ranAt: new Date().toISOString(), base, api, club, nation, season, other, only: ONLY,
     rerun: `${ONLY.length ? `ONLY=${ONLY.join(",")} ` : ""}node tests/e2e/club-page.e2e.mjs ${base} ${out} ${api}`,
     absences: want("K") ? { served: "tests/e2e/support/absences.mjs", psg: psgAnswer(), two: twoAnswer(), many: manyAnswer() } : undefined,
+    dossierReads: dossierReads ?? undefined,
     results, console: consoleLog, passed: results.length - failed.length, failed: failed.length,
   }, null, 1));
   console.log(`${results.length - failed.length}/${results.length} passed — evidence in ${out}`);

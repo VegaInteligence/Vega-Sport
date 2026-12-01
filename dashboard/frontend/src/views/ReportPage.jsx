@@ -6,17 +6,22 @@ import Layout from "../components/Layout.jsx";
 import { Card, Grade, Segments, Skeleton } from "../components/UI.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { number } from "../services/format.js";
+import { matchGradeForDisplay } from "../services/grades.js";
 import { useResource } from "../services/resources.js";
 import {
   reportImageUrl,
   reportSlug,
-  reportThread,
   REPORT_TITLES,
 } from "../services/reports.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { formatOrdinal } from "../i18n/engine.js";
+import { localizeMetricLabel, localizePositionBucket } from "../i18n/domain.js";
+import { localizeReportSlideTitle, localizeReportThread } from "../i18n/details-client.js";
 
 /** The report of a player, a club or a match (/rapport/?id=…): six images for a thread on X,
  * and the technical version, every figure in full, to print. */
 export default function ReportPage() {
+  const { lang, t } = useI18n();
   const params = useSearchParams();
   const f = useFootball();
   const id = params.get("id") || "",
@@ -33,8 +38,8 @@ export default function ReportPage() {
           : Promise.reject(
               new Error(
                 r.status === 404
-                  ? "Ce rapport n’existe pas."
-                  : "Le rapport est momentanément indisponible.",
+                  ? t("report.notFound")
+                  : t("report.tempUnavailable"),
               ),
             ),
       ),
@@ -51,22 +56,21 @@ export default function ReportPage() {
   return (
     <Layout
       path="/rapport/"
-      title={report ? `Rapport · ${report.title}` : "Rapport"}
+      title={report ? t("report.titleNamed", { title: report.title }) : t("report.title")}
     >
       {!id ? (
         <p className="notice">
-          Ouvrez un rapport depuis la fiche d’un joueur, d’un club ou d’un
-          match.
+          {t("report.openFromProfile")}
         </p>
       ) : resource.loading ? (
         <Skeleton
           data-page-loading=""
-          label="Chargement du rapport…"
+          label={t("report.loading")}
           lines={6}
         />
       ) : resource.error || !report ? (
         <p role="alert" className="notice notice-warning">
-          {resource.error || "Rapport indisponible."}
+          {resource.error || t("report.unavailable")}
         </p>
       ) : (
         <>
@@ -74,20 +78,20 @@ export default function ReportPage() {
             <BackLink
               className="inline-link"
               href={back}
-              label="Retour à la fiche"
+              label={t("report.backToProfile")}
             />
             <Segments
-              label="Version du rapport"
+              label={t("report.versionAria")}
               value={view}
               onChange={setView}
               items={[
-                ["thread", "Pour X · 6 images"],
-                ["technical", "Version technique"],
+                ["thread", t("report.threadTab")],
+                ["technical", t("report.technicalTab")],
               ]}
             />
           </div>
           {view === "thread" ? (
-            <Thread report={report} season={season} />
+            <Thread report={report} season={season} lang={lang} />
           ) : (
             <Technical report={report} />
           )}
@@ -97,12 +101,14 @@ export default function ReportPage() {
   );
 }
 
-function Thread({ report, season }) {
+function Thread({ report, season, lang }) {
+  const { t, td, locale } = useI18n();
   const [copied, setCopied] = useState(false);
-  const text = reportThread(report);
-  const urls = [1, 2, 3, 4, 5, 6].map((n) =>
-    reportImageUrl(report.id, n, season),
-  );
+  const text = localizeReportThread(report, td, lang, locale);
+  const urls = [1, 2, 3, 4, 5, 6].map((n) => {
+    const base = reportImageUrl(report.id, n, season);
+    return lang && lang !== "fr" ? `${base}&lang=${encodeURIComponent(lang)}` : base;
+  });
   const all = () =>
     urls.forEach((url, i) => {
       const a = document.createElement("a");
@@ -112,10 +118,9 @@ function Thread({ report, season }) {
     });
   return (
     <>
-      <Card title="Le fil">
+      <Card title={t("report.threadCard")}>
         <p className="card-note">
-          Six images de 1080 × 1350, dans l’ordre du fil. Le texte ci-dessous
-          les accompagne.
+          {t("report.threadNote")}
         </p>
         <textarea className="report-text" readOnly value={text} rows={4} />
         <div className="report-actions">
@@ -125,41 +130,43 @@ function Thread({ report, season }) {
               navigator.clipboard?.writeText(text).then(() => setCopied(true))
             }
           >
-            {copied ? "Texte copié" : "Copier le texte"}
+            {copied ? t("report.copied") : t("report.copyText")}
           </button>
           <button className="button button-secondary" onClick={all}>
-            Tout télécharger
+            {t("report.downloadAll")}
           </button>
         </div>
       </Card>
       <div className="report-images">
-        {urls.map((url, i) => (
+        {urls.map((url, i) => {
+          const slideTitle = localizeReportSlideTitle(report.kind, i, td, REPORT_TITLES[report.kind][i]);
+          return (
           <figure key={url} className="report-image">
             <img
               src={url}
-              alt={`${REPORT_TITLES[report.kind][i]}, image ${i + 1} sur 6`}
+              alt={t("report.imageAlt", { title: slideTitle, index: i + 1 })}
               loading={i < 2 ? "eager" : "lazy"}
               width={1080}
               height={1350}
             />
             <figcaption>
-              <span>{`${i + 1}. ${REPORT_TITLES[report.kind][i]}`}</span>
+              <span>{`${i + 1}. ${slideTitle}`}</span>
               <a
                 className="inline-link"
                 href={url}
                 download={`${reportSlug(report)}-${i + 1}.png`}
               >
-                Télécharger
+                {t("report.download")}
               </a>
             </figcaption>
           </figure>
-        ))}
+          );
+        })}
       </div>
     </>
   );
 }
 
-const FOOT = { right: "droit", left: "gauche", both: "les deux" };
 const fmt = (value, digits = 0) =>
   value == null ? "—" : number(value, digits);
 const pct = (value) => (value == null ? "—" : `${number(value, 1)} %`);
@@ -193,6 +200,7 @@ function Table({ caption, head, rows }) {
 }
 
 function Technical({ report }) {
+  const { locale, t } = useI18n();
   return (
     <div className="report-technical">
       <div className="report-actions report-print-hide">
@@ -200,7 +208,7 @@ function Technical({ report }) {
           className="button button-secondary"
           onClick={() => window.print()}
         >
-          Imprimer ou enregistrer en PDF
+          {t("report.printPdf")}
         </button>
       </div>
       {report.kind === "player" ? (
@@ -211,86 +219,96 @@ function Technical({ report }) {
         <MatchTechnical r={report} />
       )}
       <p className="card-note">
-        {`Rapport établi le ${new Date(report.generatedAt).toLocaleDateString("fr-FR")}. Notes et scores : méthode décrite dans « Données & méthode ».`}
+        {t("report.generatedFooter", {
+          date: new Date(report.generatedAt).toLocaleDateString(locale),
+        })}
       </p>
     </div>
   );
 }
 
 function PlayerTechnical({ r }) {
+  const { lang, t: tr } = useI18n();
   const p = r.player,
     s = r.seasonStats,
     t = s.totals,
     per = s.per90;
-  const stat = (label, key, digits = 0) => [
-    label,
+  const stat = (key, digits = 0) => [
+    localizeMetricLabel(key, tr),
     fmt(t[key], digits),
     fmt(per[key], 2),
   ];
+  const footLabel = p.foot ? tr(`report.foot.${p.foot}`) : "—";
   return (
     <>
-      <Card title="Identité">
+      <Card title={tr("report.identity")}>
         <Table
-          caption="Identité"
+          caption={tr("report.identity")}
           head={["", ""]}
           rows={[
-            ["Club", p.team ? `${p.team.name} (${p.team.league || ""})` : "—"],
-            ["Poste", p.position || "—"],
-            ["Âge", p.age == null ? "—" : `${p.age} ans (${p.birthDate})`],
-            ["Taille", p.heightCm ? `${p.heightCm} cm` : "—"],
-            ["Pied fort", FOOT[p.foot] || "—"],
-            ["Contrat", p.contractUntil || "—"],
+            [tr("ranking.club"), p.team ? `${p.team.name} (${p.team.league || ""})` : "—"],
+            [tr("home.colPosition"), p.position ? localizePositionBucket(p.position, tr) : "—"],
+            [tr("report.age"), p.age == null ? "—" : tr("report.ageYears", { age: p.age, birthDate: p.birthDate })],
+            [tr("report.height"), p.heightCm ? `${p.heightCm} ${lang === "ru" ? "см" : "cm"}` : "—"],
+            [tr("report.strongFoot"), footLabel],
+            [tr("report.contract"), p.contractUntil || "—"],
             [
-              "Score Vega",
+              tr("report.vegaScore"),
               r.power?.score == null
                 ? "—"
-                : `${fmt(r.power.score)} / 100 · ${r.power.rank}e · ${r.power.roleRank}e à son poste sur ${fmt(r.power.roleCount)}${r.power.provisional ? " (provisoire)" : ""}`,
+                : tr("report.vegaScoreLine", {
+                    score: fmt(r.power.score),
+                    rank: formatOrdinal(r.power.rank, lang),
+                    roleRank: formatOrdinal(r.power.roleRank, lang),
+                    roleCount: fmt(r.power.roleCount),
+                    provisional: r.power.provisional ? tr("report.provisionalSuffix") : "",
+                  }),
             ],
             [
-              "Note Vega de saison",
+              tr("report.seasonGrade"),
               s.grade == null
                 ? "—"
-                : `${fmt(s.grade)} / 100 sur ${s.graded} matchs notés`,
+                : tr("report.seasonGradeLine", { grade: fmt(s.grade), graded: s.graded }),
             ],
           ]}
         />
       </Card>
-      <Card title={`Saison ${r.season} · toutes compétitions`}>
+      <Card title={tr("report.seasonAllComps", { season: r.season })}>
         <Table
-          caption="Statistiques de la saison"
-          head={["Statistique", "Total", "Par 90 min"]}
+          caption={tr("report.seasonStatsCaption")}
+          head={[tr("report.statCol"), tr("players.basisTotal"), tr("players.basisPer90")]}
           rows={[
             [
-              "Matchs (titularisations ≥ 60 min)",
+              tr("report.matchesStarts"),
               `${s.matches} (${s.starts})`,
               "",
             ],
-            ["Minutes", fmt(s.minutes), ""],
-            stat("Buts", "goals"),
-            stat("Passes décisives", "assists"),
-            stat("xG", "xg", 2),
-            stat("xA", "xa", 2),
-            stat("Tirs", "shots"),
-            stat("Tirs cadrés", "shotsOnTarget"),
-            stat("Occasions créées", "chancesCreated"),
-            stat("Grosses occasions créées", "bigChancesCreated"),
-            stat("Passes réussies", "passesAccurate"),
-            stat("Passes dans le dernier tiers", "passesFinalThird"),
-            stat("Touches dans la surface", "touchesBox"),
-            stat("Dribbles réussis", "dribbles"),
-            stat("Duels gagnés", "duelsWon"),
-            stat("Duels perdus", "duelsLost"),
-            stat("Tacles", "tackles"),
-            stat("Interceptions", "interceptions"),
-            stat("Récupérations", "recoveries"),
+            [tr("report.minutes"), fmt(s.minutes), ""],
+            stat("goals"),
+            stat("assists"),
+            stat("xg", 2),
+            stat("xa", 2),
+            stat("shots"),
+            stat("shotsOnTarget"),
+            stat("chancesCreated"),
+            stat("bigChancesCreated"),
+            stat("passesAccurate"),
+            stat("passesFinalThird"),
+            stat("touchesBox"),
+            stat("dribbles"),
+            stat("duelsWon"),
+            stat("duelsLost"),
+            stat("tackles"),
+            stat("interceptions"),
+            stat("recoveries"),
           ]}
         />
       </Card>
       {r.power?.blocks?.length ? (
-        <Card title="Profil par phase de jeu">
+        <Card title={tr("report.profileByPhase")}>
           <Table
-            caption="Profil"
-            head={["Phase", "Centile au poste", "Contribution"]}
+            caption={tr("report.profileCaption")}
+            head={[tr("report.phaseCol"), tr("report.rolePercentileCol"), tr("report.contributionCol")]}
             rows={r.power.blocks.map((b) => [
               b.label,
               fmt(b.percentile, 1),
@@ -299,25 +317,25 @@ function PlayerTechnical({ r }) {
           />
         </Card>
       ) : null}
-      <Card title="Tous ses matchs">
+      <Card title={tr("report.allMatches")}>
         <Table
-          caption="Matchs"
+          caption={tr("ranking.matches")}
           head={[
-            "Date",
-            "Compétition",
-            "Adversaire",
-            "Score",
-            "Min",
-            "Note",
-            "B",
-            "PD",
+            tr("report.dateCol"),
+            tr("ui.competition"),
+            tr("report.opponentCol"),
+            tr("report.scoreCol"),
+            tr("report.minShort"),
+            tr("report.gradeCol"),
+            tr("report.goalsShort"),
+            tr("report.assistsShort"),
             "xG",
             "xA",
-            "Tirs",
-            "Cadrés",
-            "Occ.",
-            "Passes",
-            "Duels",
+            tr("metrics.shots"),
+            tr("report.onTargetCol"),
+            tr("report.chancesShort"),
+            tr("report.passesCol"),
+            tr("report.duelsCol"),
           ]}
           rows={r.appearances
             .slice()
@@ -342,10 +360,10 @@ function PlayerTechnical({ r }) {
         />
       </Card>
       {r.values.history.length ? (
-        <Card title="Valeur marchande">
+        <Card title={tr("report.marketValue")}>
           <Table
-            caption="Valeurs"
-            head={["Date", "Valeur"]}
+            caption={tr("report.valuesCaption")}
+            head={[tr("report.dateCol"), tr("report.valueCol")]}
             rows={r.values.history
               .slice()
               .reverse()
@@ -358,45 +376,58 @@ function PlayerTechnical({ r }) {
 }
 
 function ClubTechnical({ r }) {
+  const { lang, t } = useI18n();
   const rec = r.record,
     o = r.outlook;
   return (
     <>
-      <Card title="Le club">
+      <Card title={t("report.theClub")}>
         <Table
-          caption="Le club"
+          caption={t("report.theClub")}
           head={["", ""]}
           rows={[
-            ["Championnat", r.club.league || "—"],
+            [t("report.leagueCol"), r.club.league || "—"],
             [
-              "Score Vega",
+              t("report.vegaScore"),
               r.power
-                ? `${fmt(r.power.score)} / 100 · ${r.power.rank}e sur ${r.power.of} · Elo ${fmt(r.power.elo)} (${r.power.eloChange >= 0 ? "+" : ""}${fmt(r.power.eloChange)})`
-                : "Hors des 200 premiers",
+                ? t("report.clubPowerLine", {
+                    score: fmt(r.power.score),
+                    rank: formatOrdinal(r.power.rank, lang),
+                    of: r.power.of,
+                    elo: fmt(r.power.elo),
+                    change: `${r.power.eloChange >= 0 ? "+" : ""}${fmt(r.power.eloChange)}`,
+                  })
+                : t("report.outsideTop200"),
             ],
             [
-              "Bilan",
-              `${rec.matches} matchs · ${rec.wins} V, ${rec.draws} N, ${rec.losses} D · ${rec.points} pts`,
+              t("report.recordCol"),
+              t("report.clubRecordLine", {
+                matches: rec.matches,
+                wins: rec.wins,
+                draws: rec.draws,
+                losses: rec.losses,
+                points: rec.points,
+              }),
             ],
-            ["Buts", `${rec.goalsFor} marqués, ${rec.goalsAgainst} encaissés`],
+            [t("metrics.goals"), t("report.clubGoalsLine", { forGoals: rec.goalsFor, againstGoals: rec.goalsAgainst })],
             [
               "xG",
-              `${fmt(rec.xgFor, 1)} pour, ${fmt(rec.xgAgainst, 1)} contre`,
+              t("report.clubXgLine", { xgFor: fmt(rec.xgFor, 1), xgAgainst: fmt(rec.xgAgainst, 1) }),
             ],
           ]}
         />
       </Card>
-      <Card title="Tous ses matchs">
+      <Card title={t("report.allMatches")}>
         <Table
-          caption="Matchs"
+          caption={t("ranking.matches")}
           head={[
-            "Date",
-            "Compétition",
-            "Adversaire",
-            "Score",
-            "Résultat",
-            "xG pour",
-            "xG contre",
+            t("report.dateCol"),
+            t("ui.competition"),
+            t("report.opponentCol"),
+            t("report.scoreCol"),
+            t("report.resultCol"),
+            t("report.xgForCol"),
+            t("report.xgAgainstCol"),
           ]}
           rows={r.matches
             .slice()
@@ -412,16 +443,16 @@ function ClubTechnical({ r }) {
             ])}
         />
       </Card>
-      <Card title="Les joueurs">
+      <Card title={t("report.thePlayers")}>
         <Table
-          caption="Joueurs"
+          caption={t("nav.players")}
           head={[
-            "Joueur",
-            "Matchs",
-            "Minutes",
-            "Note de saison",
-            "Buts",
-            "PD",
+            t("home.colPlayer"),
+            t("ranking.matches"),
+            t("report.minutes"),
+            t("report.seasonGradeCol"),
+            t("metrics.goals"),
+            t("report.assistsShort"),
             "xG",
             "xA",
           ]}
@@ -438,26 +469,33 @@ function ClubTechnical({ r }) {
         />
       </Card>
       {o ? (
-        <Card title="Projection de fin de saison">
-          <p className="card-note">{`Après ${o.played} matchs : ${o.points} points, ${o.position}e. Points projetés : ${fmt(o.projectedPoints, 1)}.`}</p>
+        <Card title={t("report.endOfSeasonProjection")}>
+          <p className="card-note">
+            {t("report.projectionNote", {
+              played: o.played,
+              points: o.points,
+              position: formatOrdinal(o.position, lang),
+              projected: fmt(o.projectedPoints, 1),
+            })}
+          </p>
           <Table
-            caption="Chances par place"
-            head={["Place", "Chance"]}
-            rows={o.places.map((x, i) => [`${i + 1}e`, pct(x)])}
+            caption={t("report.placeOddsCaption")}
+            head={[t("report.placeCol"), t("report.chanceCol")]}
+            rows={o.places.map((x, i) => [formatOrdinal(i + 1, lang), pct(x)])}
           />
         </Card>
       ) : null}
       {r.upcoming.length ? (
-        <Card title="Prochains matchs">
+        <Card title={t("report.nextMatches")}>
           <Table
-            caption="À venir"
+            caption={t("calendar.upcoming")}
             head={[
-              "Date",
-              "Compétition",
-              "Adversaire",
-              "Victoire",
-              "Nul",
-              "Défaite",
+              t("report.dateCol"),
+              t("ui.competition"),
+              t("report.opponentCol"),
+              t("filters.result.win"),
+              t("filters.result.draw"),
+              t("filters.result.loss"),
             ]}
             rows={r.upcoming.map((m) => [
               m.date,
@@ -475,68 +513,81 @@ function ClubTechnical({ r }) {
 }
 
 function MatchTechnical({ r }) {
+  const { lang, t } = useI18n();
   const m = r.match;
   const minutes = r.timeline.filter((p) => p.minute % 15 === 0);
   return (
     <>
-      <Card title="Le match">
+      <Card title={t("report.theMatch")}>
         <Table
-          caption="Le match"
+          caption={t("report.theMatch")}
           head={["", ""]}
           rows={[
             [
-              "Compétition",
-              [m.league, m.round ? `journée ${m.round}` : null]
+              t("ui.competition"),
+              [m.league, m.round ? t("report.roundWord", { round: m.round }) : null]
                 .filter(Boolean)
                 .join(" · ") || "—",
             ],
-            ["Date", m.date || "—"],
+            [t("report.dateCol"), m.date || "—"],
             [
-              "Score",
+              t("report.scoreCol"),
               m.home.score == null
-                ? "À jouer"
+                ? t("report.toBePlayed")
                 : `${m.home.name} ${m.home.score} – ${m.away.score} ${m.away.name}`,
             ],
-            ["Stade", m.stadium || "—"],
-            ["Arbitre", m.referee || "—"],
+            [t("report.stadium"), m.stadium || "—"],
+            [t("report.referee"), m.referee || "—"],
             [
-              "Pronostic au coup d’envoi",
+              t("report.kickoffForecast"),
               r.before
-                ? `${r.before.home} % · nul ${r.before.draw} % · ${r.before.away} %`
+                ? t("report.forecastLine", {
+                    home: r.before.home,
+                    draw: r.before.draw,
+                    away: r.before.away,
+                  })
                 : "—",
             ],
           ]}
         />
       </Card>
-      <Card title="Statistiques">
+      <Card title={t("report.statsTitle")}>
         <Table
-          caption="Statistiques"
+          caption={t("report.statsTitle")}
           head={[m.home.name, "", m.away.name]}
           rows={r.stats.map((s) => [s.homeText, s.label, s.awayText])}
         />
       </Card>
-      <Card title="Les notes de tous les joueurs">
+      <Card title={t("report.allPlayerGrades")}>
         <Table
-          caption="Notes"
-          head={["Joueur", "Équipe", "Poste", "Min", "Buts", "PD", "Note"]}
+          caption={t("report.gradesCaption")}
+          head={[
+            t("home.colPlayer"),
+            t("report.teamCol"),
+            t("home.colPosition"),
+            t("report.minShort"),
+            t("metrics.goals"),
+            t("report.assistsShort"),
+            t("report.gradeCol"),
+          ]}
           rows={r.grades.map((p) => [
             p.name,
             p.team,
-            p.position || "—",
+            p.position ? localizePositionBucket(p.position, t) : "—",
             p.minutes,
             p.goals,
             p.assists,
-            p.grade == null ? "—" : <Grade value={p.grade} />,
+            p.grade == null ? "—" : <Grade value={matchGradeForDisplay(p)} />,
           ])}
         />
       </Card>
       {minutes.length ? (
-        <Card title="Probabilité de victoire, de quart d’heure en quart d’heure">
+        <Card title={t("report.winProbTitle")}>
           <Table
-            caption="Probabilités"
-            head={["Minute", m.home.name, "Nul", m.away.name]}
+            caption={t("report.winProbCaption")}
+            head={[t("report.minuteCol"), m.home.name, t("filters.result.draw"), m.away.name]}
             rows={minutes.map((p) => [
-              `${p.minute}e`,
+              formatOrdinal(p.minute, lang),
               pct(p.home * 100),
               pct(p.draw * 100),
               pct(p.away * 100),

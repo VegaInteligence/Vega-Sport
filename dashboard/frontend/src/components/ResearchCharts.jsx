@@ -1,13 +1,17 @@
+"use client";
 import React from "react";
 import { isNumber, number } from "../services/format.js";
 import { trendExtent } from "../services/trend-chart.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 export const COLORS = ["#3b8eff", "#bc8a37", "#a579df", "#dc6d7a"];
 export function ResearchRadar({
   axes,
   series,
-  title = "Profil en centiles",
+  title,
   context = "",
 }) {
+  const { td } = useI18n();
+  const resolvedTitle = title ?? td("chart.radar.defaultTitle");
   const cx = 200,
     cy = 170,
     radius = 112,
@@ -27,9 +31,9 @@ export function ResearchRadar({
   );
   return (
     <figure className="research-chart">
-      <svg viewBox="0 0 400 350" role="img" aria-label={title}>
-        <title>{title}</title>
-        <desc>{context}. Les valeurs absentes ne sont pas tracées.</desc>
+      <svg viewBox="0 0 400 350" role="img" aria-label={resolvedTitle}>
+        <title>{resolvedTitle}</title>
+        <desc>{td("chart.radar.desc", { context })}</desc>
         {[25, 50, 75, 100].map((level) => (
           <polygon
             key={level}
@@ -113,7 +117,13 @@ export function ResearchRadar({
                   r="3"
                   fill={COLORS[n % 4]}
                 >
-                  <title>{`${item.name} · ${axis.label} : ${number(item.values[axis.key])}e centile`}</title>
+                  <title>
+                    {td("chart.radar.percentileTooltip", {
+                      name: item.name,
+                      axis: axis.label,
+                      value: number(item.values[axis.key]),
+                    })}
+                  </title>
                 </circle>
               ) : null,
             )}
@@ -129,16 +139,17 @@ export function ResearchRadar({
             </span>
           ))}
         </span>
-        {hasGaps && <small>Le tracé s’interrompt si une donnée manque.</small>}
+        {hasGaps && <small>{td("chart.radar.gapsNote")}</small>}
       </figcaption>
     </figure>
   );
 }
 export function ResearchTrend({ points, label, bounds, decimals = 2 }) {
+  const { td } = useI18n();
   const extent = trendExtent(points, bounds);
   if (!extent)
     return (
-      <p className="club-note">Aucune valeur renseignée pour ce graphique.</p>
+      <p className="club-note">{td("chart.trend.empty")}</p>
     );
   const { low, high } = extent;
   const x = (i) =>
@@ -152,21 +163,19 @@ export function ResearchTrend({ points, label, bounds, decimals = 2 }) {
   const description = points
     .map(
       (p) =>
-        `${p.label} : ${isNumber(p.value) ? number(p.value, decimals) : "non renseigné"}`,
+        `${p.label} : ${isNumber(p.value) ? number(p.value, decimals) : td("chart.trend.notSpecified")}`,
     )
     .join(" ; ");
   return (
     <figure className="research-chart research-trend">
       <figcaption>
         <strong>{label}</strong>
-        <span>Échelle adaptée aux valeurs renseignées</span>
+        <span>{td("chart.trend.scaleNote")}</span>
       </figcaption>
       <div className="research-trend-plot" tabIndex={0}>
         <svg viewBox="0 0 720 240" role="img" aria-label={label}>
           <title>{label}</title>
-          <desc>
-            {description}. Les valeurs manquantes interrompent la courbe.
-          </desc>
+          <desc>{td("chart.trend.desc", { description })}</desc>
           {[0, 1, 2, 3].map((i) => {
             const value = low + ((high - low) * i) / 3;
             return (

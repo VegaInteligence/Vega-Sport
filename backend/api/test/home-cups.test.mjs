@@ -76,13 +76,13 @@ test("home: the Champions League's league phase joins the title race", { skip },
   // The Top 7, the European cups, then the other leagues of the race.
   assert.deepEqual(d.tables.map((t) => t.leagueId), ["l_3FJFUl", "l_0bfbkO", "l_0275VP"]);
   const cup = d.tables[1];
-  // Its three played rounds (numbered or named), the fourth on the calendar.
-  assert.deepEqual([cup.played, cup.games, cup.teamCount], [3, 4, 4]);
+  // Its three played rounds (numbered or named), the fourth on the calendar (compacted by presentHome).
+  assert.equal(cup.played, 3);
   assert.deepEqual(
-    cup.rows.map((r) => [r.id, r.rank, r.points, r.difference, r.played]),
-    [["t_aaaaa3", 1, 9, 6, 3], ["t_aaaaa1", 2, 4, -1, 3], ["t_aaaaa4", 3, 2, -1, 3], ["t_aaaaa2", 4, 1, -4, 3]],
+    cup.rows.map((r) => [r.id, r.rank, r.points]),
+    [["t_aaaaa3", 1, 9], ["t_aaaaa1", 2, 4], ["t_aaaaa4", 3, 2], ["t_aaaaa2", 4, 1]],
   );
-  assert.deepEqual([cup.rows[0].results, cup.rows[0].cumulative, cup.rows[0].streak], [["W", "W", "W"], [3, 6, 9], 3]);
+  assert.deepEqual([cup.rows[0].form, cup.rows[0].cumulative], [["W", "W", "W"], [3, 6, 9]]);
   assert.deepEqual(cup.rows[1].cumulative, [0, 3, 4]);
 });
 
@@ -91,8 +91,8 @@ test("home: the cup gives no rank, streak nor season progress", { skip }, async 
   const ranks = new Map(d.ranks);
   // The seed's clubs keep their Ligue 1 ranks, though the cup's id sorts first.
   assert.deepEqual(
-    ["t_aaaaa1", "t_aaaaa2", "t_aaaaa3", "t_aaaaa4"].map((id) => [ranks.get(id).leagueId, ranks.get(id).rank]),
-    [["l_3FJFUl", 1], ["l_3FJFUl", 3], ["l_3FJFUl", 2], ["l_3FJFUl", 4]],
+    ["t_aaaaa1", "t_aaaaa2", "t_aaaaa3", "t_aaaaa4"].map((id) => ranks.get(id).rank),
+    [1, 3, 2, 4],
   );
   // Three cup wins in a row are no streak of the home; half of Ligue 1 is played.
   assert.deepEqual([d.streak, d.seasonProgress], [null, 0.5]);

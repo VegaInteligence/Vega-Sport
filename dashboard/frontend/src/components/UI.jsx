@@ -5,6 +5,8 @@ import DirectMediaImage from "./DirectMediaImage.jsx";
 import { useResolvedMedia } from "./MediaContext.jsx";
 import mediaStyles from "./Media.module.css";
 import React, { useEffect, useRef, useState } from "react";
+import { useI18n } from "../i18n/I18nProvider.jsx";
+import { localizeServiceError } from "../i18n/domain.js";
 import { GRADE_HIGH } from "../services/grades.js";
 import {
   number,
@@ -228,10 +230,11 @@ export function Card({
   footer,
   className = "",
   fold = false,
+  ...rest
 }) {
   const f = useCardFold(fold && Boolean(title), title);
   return (
-    <section className={`card ${className}`} {...f.section}>
+    <section className={`card ${className}`} {...rest} {...f.section}>
       {title && (
         <div className="card-header" {...f.head}>
           <h2 className="card-title">{title}</h2>
@@ -246,8 +249,9 @@ export function Card({
     </section>
   );
 }
-export function Empty({ children = "Aucune donnée disponible." }) {
-  return <div className="chart-empty">{children}</div>;
+export function Empty({ children }) {
+  const { t } = useI18n();
+  return <div className="chart-empty">{children ?? t("ui.noData")}</div>;
 }
 const SKELETON_WIDTHS = ["92%", "76%", "84%", "62%", "88%", "70%"];
 /**
@@ -255,17 +259,19 @@ const SKELETON_WIDTHS = ["92%", "76%", "84%", "62%", "88%", "70%"];
  * screen readers only. `kind`: "block" (lines of text), "table" (full rows) or "inline" (a
  * short line inside a sentence). Extra props (data-page-loading…) go to the outer element.
  */
-export function Skeleton({ label = "Chargement…", lines = 3, kind = "block", className = "", ...rest }) {
+export function Skeleton({ label, lines = 3, kind = "block", className = "", ...rest }) {
+  const { t } = useI18n();
+  const resolvedLabel = label ?? t("ui.loading");
   if (kind === "inline")
     return (
       <span className={`skeleton-inline ${className}`.trim()} role="status" {...rest}>
-        <span className="sr-only">{label}</span>
+        <span className="sr-only">{resolvedLabel}</span>
         <span className="skeleton-line" aria-hidden="true" />
       </span>
     );
   return (
     <div className={`skeleton skeleton-${kind} ${className}`.trim()} role="status" aria-busy="true" {...rest}>
-      <span className="sr-only">{label}</span>
+      <span className="sr-only">{resolvedLabel}</span>
       {Array.from({ length: lines }, (_, i) => (
         <span
           key={i}
@@ -278,13 +284,14 @@ export function Skeleton({ label = "Chargement…", lines = 3, kind = "block", c
   );
 }
 export function AsyncState({ resource, children, loading }) {
+  const { t } = useI18n();
   return resource.loading ? (
     <div data-page-loading="">{loading || <Skeleton />}</div>
   ) : resource.error ? (
     <div role="alert" className="notice notice-warning">
-      {resource.error}{" "}
+      {localizeServiceError(resource.error, t)}{" "}
       <button className="button button-secondary" onClick={resource.retry}>
-        Réessayer
+        {t("errors.retry")}
       </button>
     </div>
   ) : (
@@ -292,16 +299,17 @@ export function AsyncState({ resource, children, loading }) {
   );
 }
 /** Vega's grade of a match or a season, out of 100 (50 an ordinary match of the role). */
-export function Grade({ value, title = "Note Vega sur 100" }) {
+export function Grade({ value, title }) {
+  const { t } = useI18n();
   return (
-    <span className={`rating-pill${value >= GRADE_HIGH ? " rating-high" : ""}`} title={title}>
+    <span className={`rating-pill${value >= GRADE_HIGH ? " rating-high" : ""}`} title={title ?? t("ui.vegaGradeOutOf100")}>
       {number(value, 0)}
     </span>
   );
 }
 export function Segments({ label, value, items, onChange }) {
   return (
-    <div className="segmented-control" aria-label={label}>
+    <div className="segmented-control" role="group" aria-label={label}>
       {items.map(([id, text]) => (
         <button
           key={id}
@@ -314,29 +322,31 @@ export function Segments({ label, value, items, onChange }) {
     </div>
   );
 }
-export function Pager({ page, total, onChange, label = "Pagination" }) {
+export function Pager({ page, total, onChange, label }) {
+  const { t } = useI18n();
   if (total <= 1) return null;
+  const maxPages = Math.max(1, total);
   return (
-    <nav className="pagination" aria-label={label}>
+    <nav className="pagination" aria-label={label ?? t("ui.pagination")}>
       <button
         className="button button-secondary"
         disabled={page <= 1}
         onClick={() => onChange(page - 1)}
       >
-        Précédents
+        {t("ui.previous")}
       </button>
       <span
-        aria-label={`Page ${page} sur ${Math.max(1, total)}`}
+        aria-label={t("ui.pageOf", { page, total: maxPages })}
         aria-live="polite"
       >
-        {page} / {Math.max(1, total)}
+        {page} / {maxPages}
       </span>
       <button
         className="button button-secondary"
         disabled={page >= total}
         onClick={() => onChange(page + 1)}
       >
-        Suivants
+        {t("ui.next")}
       </button>
     </nav>
   );
@@ -349,6 +359,7 @@ export function Modal({
   footer,
   className = "",
 }) {
+  const { t } = useI18n();
   const ref = useRef();
   useEffect(() => {
     const dialog = ref.current;
@@ -386,7 +397,7 @@ export function Modal({
     >
       <div className={`modal-header${header ? " modal-custom-header" : ""}`}>
         {header || <h2>{label}</h2>}
-        <button className="modal-close" onClick={onClose} aria-label="Fermer">
+        <button className="modal-close" onClick={onClose} aria-label={t("ui.close")}>
           <Icon name="close" />
         </button>
       </div>
@@ -409,6 +420,7 @@ function DataRecord({ label, open: initiallyOpen, lazy, children }) {
   );
 }
 function DataSequence({ value, depth, lazy }) {
+  const { t } = useI18n();
   const [page, setPage] = useState(1);
   const size = 50,
     total = Math.ceil(value.length / size),
@@ -431,7 +443,7 @@ function DataSequence({ value, depth, lazy }) {
               {item?.player?.name ||
                 item?.team?.name ||
                 item?.name ||
-                `Élément ${start + offset + 1}`}
+                t("ui.itemIndex", { index: start + offset + 1 })}
             </>
           }
         >
@@ -443,14 +455,15 @@ function DataSequence({ value, depth, lazy }) {
   );
 }
 export function StructuredData({ value, depth = 0, lazy = false }) {
+  const { t } = useI18n();
   if (value == null) return <span className="missing-value">—</span>;
   if (typeof value !== "object")
     return (
       <span>
         {typeof value === "boolean"
           ? value
-            ? "Oui"
-            : "Non"
+            ? t("ui.yes")
+            : t("ui.no")
           : typeof value === "number"
             ? number(value, 4)
             : String(value)}
@@ -462,7 +475,7 @@ export function StructuredData({ value, depth = 0, lazy = false }) {
     return value.length ? (
       <DataSequence value={value} depth={depth} lazy={lazy} />
     ) : (
-      <Empty>Aucun élément renseigné.</Empty>
+      <Empty>{t("ui.noItems")}</Empty>
     );
   const simple = Object.entries(value).filter(
       ([, v]) => v === null || typeof v !== "object",

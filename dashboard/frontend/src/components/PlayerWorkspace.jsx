@@ -3,21 +3,24 @@ import { Skeleton } from "./UI.jsx";
 import React, { lazy, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
 import PlayerDirectory from "./PlayerDirectory.jsx";
+import { QueryField } from "./Layout.jsx";
 import { ResearchLists, ResearchTabs, useHasSaved } from "./ResearchUI.jsx";
 import { playerDirectoryView } from "../services/player-leaderboard.js";
+import { useI18n } from "../i18n/I18nProvider.jsx";
 const PlayerReplacements = lazy(() => import("./PlayerReplacements.jsx"));
 export default function PlayerWorkspace({
   profiles: _profiles,
   resource,
   ...props
 }) {
+  const { t } = useI18n();
   const params = useSearchParams(),
     hasSaved = useHasSaved("players");
   const items = [
-    ...(hasSaved ? [["lists", "Mes listes"]] : []),
-    ["table", "Performances"],
-    ["replace", "Remplaçant"],
-    ...(hasSaved ? [] : [["lists", "Mes listes"]]),
+    ...(hasSaved ? [["lists", t("players.myLists")]] : []),
+    ["table", t("players.performancesTab")],
+    ["replace", t("players.replacementTab")],
+    ...(hasSaved ? [] : [["lists", t("players.myLists")]]),
   ];
   const view = playerDirectoryView(params.get("playersView"));
   const change = (value) => {
@@ -27,13 +30,19 @@ export default function PlayerWorkspace({
   };
   return (
     <>
-      <ResearchTabs
-        label="Vues des joueurs"
-        value={view}
-        items={items}
-        onChange={change}
-        panelId="player-workspace-panel"
-      />
+      {/* § 87: the views in a track, the search in a pill on their line. */}
+      <div className="players-tabs-row">
+        <ResearchTabs
+          label={t("players.viewsAria")}
+          value={view}
+          items={items}
+          onChange={change}
+          panelId="player-workspace-panel"
+        />
+        <label className="home-settings-search players-search">
+          <QueryField bare label={t("players.filterAria")} placeholder={t("players.filterPlaceholder")} />
+        </label>
+      </div>
       <div
         id="player-workspace-panel"
         role="tabpanel"
@@ -41,7 +50,7 @@ export default function PlayerWorkspace({
       >
         <Suspense
           fallback={
-            <Skeleton data-page-loading="" label="Chargement de l’analyse…" />
+            <Skeleton data-page-loading="" label={t("players.loadingAnalysis")} />
           }
         >
           {resource?.loading ? (
@@ -49,24 +58,24 @@ export default function PlayerWorkspace({
               data-page-loading=""
               kind={view === "table" ? "table" : "block"}
               lines={view === "table" ? 10 : 4}
-              label={`Chargement ${view === "table" ? "des joueurs" : "de la cohorte complète"}…`}
+              label={view === "table" ? t("players.loadingPlayers") : t("players.loadingCohort")}
             />
           ) : resource?.error ? (
             <div role="alert">
               {resource.error}{" "}
-              <button onClick={resource.retry}>Réessayer</button>
+              <button onClick={resource.retry}>{t("errors.retry")}</button>
             </div>
           ) : (
             <>
               {resource?.refreshing && (
                 <p className="notice" role="status">
-                  Actualisation des joueurs…
+                  {t("players.refreshingPlayers")}
                 </p>
               )}
               {resource?.refreshError && (
                 <p className="notice notice-warning" role="status">
-                  La dernière publication reste affichée.{" "}
-                  <button onClick={resource.retry}>Réessayer</button>
+                  {t("ui.lastPublicationShown")}{" "}
+                  <button onClick={resource.retry}>{t("errors.retry")}</button>
                 </p>
               )}
               {view === "table" && <PlayerDirectory {...props} />}

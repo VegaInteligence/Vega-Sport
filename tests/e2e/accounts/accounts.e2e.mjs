@@ -18,6 +18,12 @@ import path from "node:path";
 import { startAuthStandIn } from "./auth-stand-in.mjs";
 import { startAccountApiStandIn } from "./account-api-stand-in.mjs";
 
+/** No theme button in the header since § 76.2: a theme change goes through the account's settings (/compte). */
+const flipTheme = (page) =>
+  page.evaluate(() => {
+    const want = document.documentElement.dataset.theme === "light" ? "Sombre" : "Clair";
+    [...document.querySelectorAll('[role="group"][aria-label="Thème"] button')].find((b) => b.textContent.trim() === want)?.click();
+  });
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
 
@@ -141,7 +147,7 @@ const listIds = (page) =>
   });
 const storedTheme = (page) => page.evaluate(() => localStorage.getItem("statarena.theme"));
 const markerOf = (page) => page.evaluate(() => localStorage.getItem("vega.account.merged.v1"));
-const bookmark = (page, saved) => page.locator(`button[aria-pressed="${saved}"][aria-label^="${saved ? "Retirer" : "Enregistrer"} "]`).first();
+const bookmark = (page, saved) => page.locator(`button[aria-pressed="${saved}"][aria-label^="${saved ? "Retirer" : "Ajouter"} "]`).first();
 async function toggleBookmark(page, url, wanted) {
   await open(page, url);
   const button = bookmark(page, !wanted);
@@ -158,6 +164,13 @@ async function signInForm(page, email, { create = false, password = PASSWORD, ne
   await page.locator('input[name="email"]').fill(email);
   await page.locator('input[name="password"]').fill(password);
   await page.locator(".account-submit").click();
+}
+async function dismissOnboarding(page) {
+  const skip = page.locator(".onb-skip");
+  if (await skip.waitFor({ timeout: 5000 }).then(() => true).catch(() => false)) {
+    await skip.click();
+    await page.locator(".onb-card").waitFor({ state: "detached", timeout: 15000 });
+  }
 }
 const shot = async (page, file) => {
   await page.screenshot({ path: path.join(DIR, file) });
@@ -293,13 +306,28 @@ try {
     await shot(A.page, "01-signed-out-favourite.png");
 
     // Sign-up from the header, back to the page.
-    const entryWidth = (await A.page.locator(".account-entry").boundingBox())?.width;
+    const measureEntry = (page) =>
+      page.evaluate(() => {
+        const el = document.querySelector(".account-entry");
+        const label = el?.querySelector(".account-entry-label");
+        if (!el || !label) return null;
+        const cs = getComputedStyle(el);
+        const pad =
+          (parseFloat(cs.paddingLeft) || 0) +
+          (parseFloat(cs.paddingRight) || 0) +
+          (parseFloat(cs.borderLeftWidth) || 0) +
+          (parseFloat(cs.borderRightWidth) || 0);
+        return {
+          width: Math.round(el.getBoundingClientRect().width * 10) / 10,
+          expected: Math.round((label.getBoundingClientRect().width + pad) * 10) / 10,
+        };
+      });
+    const outBox = await measureEntry(A.page);
     await A.page.locator(".account-entry").click();
     await until(async () => new URL(A.page.url()).pathname === "/connexion");
     const nextParam = new URL(A.page.url()).searchParams.get("next");
     record("O4", "the header link carries the page as ?next=", `/clubs?id=${CLUB_A}…`, nextParam, nextParam?.startsWith(`/clubs?id=${CLUB_A}`));
     // The screen of its own (docs/COMPTES_SITE.md, section 7).
-    const outWidth = entryWidth;
     const links = await A.page.evaluate(() => ({
       wordmark: document.querySelector(".signin-wordmark")?.getAttribute("href"),
       close: document.querySelector(".signin-close")?.getAttribute("href"),
@@ -327,9 +355,11 @@ try {
     await shot(A.page, "02-sign-up-form.png");
     await A.page.locator(".account-submit").click();
     await until(async () => new URL(A.page.url()).pathname === "/clubs", { timeout: 30000 });
+    await dismissOnboarding(A.page);
     record("S3", "sign-up brings the person back, signed in", "Mon compte", await entryLabel(A.page), (await until(async () => (await entryLabel(A.page)) === "Mon compte")) === true);
-    const inWidth = (await A.page.locator(".account-entry").boundingBox())?.width;
-    record("S10", "the header entry is 124 px wide signed out and signed in", [124, 124], [outWidth, inWidth], outWidth === 124 && inWidth === 124);
+    const inBox = await measureEntry(A.page);
+    const hugs = (b) => Boolean(b) && Math.abs(b.width - b.expected) <= 2 && b.width < 124;
+    record("S10", "the header entry hugs its label signed out and signed in (§ 90)", "width ≈ label + padding (±2 px), < 124 px", { outBox, inBox }, hugs(outBox) && hugs(inBox));
     const id = await userId(email);
     const afterSignUp = await until(async () => {
       const clubs = await docClubs(id);
@@ -439,7 +469,7 @@ try {
     await shot(A.page, "06-compte-en-echec.png");
 
     // O2: the last save fails at sign-out: told, cancel keeps the session.
-    await A.page.locator(".theme-toggle").click();
+    await flipTheme(A.page);
     await A.page.getByRole("button", { name: "Se déconnecter" }).click();
     const unsaved = await A.page.locator(".account-unsaved").textContent({ timeout: 20000 }).catch(() => "");
     record("O2", "a failed last save is told before signing out", "Vos derniers changements…", unsaved, /n’ont pas pu être enregistrés/.test(unsaved));
@@ -447,7 +477,7 @@ try {
     await A.page.getByRole("button", { name: "Annuler" }).click();
     record("O2b", "« Annuler » keeps the person signed in", "Mon compte", await entryLabel(A.page), (await entryLabel(A.page)) === "Mon compte");
     api.control.down = false;
-    await A.page.locator(".theme-toggle").click(); // back to the theme of the run
+    await flipTheme(A.page); // back to the theme of the run
 
     // A5: the account holds a contract of another version: stopped, never overwritten.
     const held = await doc(id);
@@ -456,11 +486,11 @@ try {
     const stopped = await until(async () => /Arrêtée/.test(await state(A.page)) && (await state(A.page)), { timeout: 20000 });
     record("A5", "an other-version contract stops the sync, with the reason", "Arrêtée Version de préférences non reconnue : 2.", stopped, /Arrêtée/.test(stopped || "") && /Version de préférences non reconnue : 2/.test(stopped || ""));
     await shot(A.page, "08-compte-arretee.png");
-    await A.page.locator(".theme-toggle").click();
+    await flipTheme(A.page);
     await A.page.waitForTimeout(2500);
     const untouched = (await doc(id)).document;
     record("A5b", "the other-version contract is not overwritten after a change", { v: 2, lists: [] }, untouched, JSON.stringify(untouched) === JSON.stringify({ v: 2, lists: [] }));
-    await A.page.locator(".theme-toggle").click();
+    await flipTheme(A.page);
     await api.db.query("UPDATE account.preferences SET document = $2::jsonb WHERE account_id = $1", [id, JSON.stringify(held.document)]);
     await open(A.page, "/compte");
     await until(async () => /À jour/.test(await state(A.page)));
@@ -566,6 +596,7 @@ try {
       }, seed);
       await signInForm(L.page, owner, { create: true, next: `/clubs?id=${CLUB_A}` });
       await until(async () => (await entryLabel(L.page)) === "Mon compte", { timeout: 30000 });
+      await dismissOnboarding(L.page);
       const button = L.page.locator("button.account-entry-in");
       const expanded = () => button.getAttribute("aria-expanded");
 
@@ -587,7 +618,7 @@ try {
       await L.page.mouse.move(700, 700);
       const left = await until(async () => (await expanded()) === "false", { timeout: 3000 });
       record("C6b", "leaving with the mouse closes it", "false", await expanded(), Boolean(left));
-      await L.page.locator(".theme-toggle").focus();
+      await L.page.locator(".topbar .global-search input").focus(); // no theme button since § 76.2: the search is before the account
       await L.page.keyboard.press("Tab");
       const byKeyboard = await until(async () => (await expanded()) === "true", { timeout: 3000 });
       await L.page.keyboard.press("Tab");
@@ -740,6 +771,7 @@ try {
         }, CAPTURE_SEED);
         await signInForm(c.page, owner, { create: true, next: `/clubs?id=${CLUB_A}` });
         await until(async () => (await entryLabel(c.page)) === "Mon compte", { timeout: 30000 });
+        await dismissOnboarding(c.page);
         await c.page.waitForTimeout(2500);
         await capture(c.page, `en-tete-connecte-${suffix}.png`);
         await open(c.page, "/compte");

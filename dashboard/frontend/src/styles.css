@@ -395,7 +395,7 @@ button:disabled {
 .page-presentation {
   position: relative;
 }
-.workspace[data-page-ready="false"]:not([data-server-home]) {
+.workspace[data-page-ready="false"]:not([data-server-home]):not([data-server-entity]) {
   opacity: 0;
   pointer-events: none;
 }
@@ -624,21 +624,13 @@ input[type="date"] {
 }
 .club-directory-toolbar {
   display: grid;
-  grid-template-columns: minmax(200px, 1fr) minmax(150px, 180px) minmax(
-      190px,
-      260px
-    ) minmax(130px, 160px);
-  align-items: end;
-  gap: 12px;
+  grid-template-columns: minmax(200px, 1fr) auto auto auto;
+  align-items: center;
+  gap: 10px;
   margin-bottom: 10px;
 }
-.club-directory-toolbar .club-directory-select {
-  display: grid;
-  gap: 6px;
-}
-.club-directory-select select {
-  width: 100%;
-  min-width: 0;
+.club-directory-toolbar .club-directory-search {
+  height: 40px;
 }
 .club-directory-summary {
   display: flex;
@@ -795,35 +787,51 @@ input[type="date"] {
   border-top: 1px solid var(--border);
 }
 
-/* Segmented control: a track with one raised choice. */
+/* Segmented control: standard pill track with ivory active state (§ 90.3). */
 .segmented-control {
   display: inline-flex;
   flex-shrink: 0;
   max-width: 100%;
   gap: 2px;
-  padding: 2px;
+  padding: 3px;
   overflow-x: auto;
-  border-radius: var(--radius);
-  background: var(--surface-subtle);
+  border: 0;
+  border-radius: 999px;
+  background: var(--pill-track);
+  box-shadow: inset 0 0 0 1px var(--pill-quiet);
+  scrollbar-width: none;
+}
+.segmented-control::-webkit-scrollbar {
+  display: none;
 }
 .segmented-control button {
-  min-height: 26px;
-  padding: 0 10px;
-  border-radius: var(--radius-sm);
+  height: 30px;
+  min-height: 0;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  box-shadow: none;
   color: var(--muted);
-  font-size: var(--text-sm);
+  font-size: var(--pill-text, var(--text-sm));
   font-weight: 500;
   white-space: nowrap;
+  transition:
+    background-color 0.16s ease,
+    color 0.16s ease;
 }
 .segmented-control button:hover {
-  color: var(--ink);
+  background: var(--pill-quiet);
+  color: var(--ink-strong);
 }
 .segmented-control button[aria-pressed="true"] {
-  background: var(--segment-on);
-  color: var(--ink-strong);
-  box-shadow:
-    0 0 0 1px var(--border),
-    0 1px 2px rgb(0 0 0 / 0.12);
+  background: var(--pill-fill);
+  color: var(--pill-ink);
+  box-shadow: none;
+}
+.segmented-control button:focus-visible {
+  outline: 2px solid var(--pill-focus);
+  outline-offset: 2px;
 }
 
 /* Charts */
@@ -1900,6 +1908,110 @@ th[aria-sort="descending"] .sort-indicator {
   color: var(--accent-dark);
 }
 
+/* Language switcher (#111 / VI-62): square-cornered popover in footer and /compte#parametres */
+.lang-picker {
+  position: relative;
+  display: inline-block;
+}
+.lang-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink-strong);
+  font: inherit;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+}
+.lang-trigger-footer {
+  font-size: var(--text-md);
+  font-weight: 500;
+}
+.lang-trigger-account {
+  gap: 8px;
+  padding-bottom: 4px;
+  font-size: inherit;
+}
+.lang-trigger:hover {
+  color: var(--accent-dark);
+}
+.lang-caret {
+  color: var(--muted);
+  transition: transform 0.15s ease;
+}
+.lang-trigger[aria-expanded="true"] .lang-caret {
+  transform: rotate(180deg);
+}
+.lang-popover {
+  position: absolute;
+  left: 0;
+  z-index: 50;
+  display: grid;
+  min-width: 224px;
+  max-width: calc(100vw - 32px);
+  padding: 6px 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface-raised, var(--surface));
+  box-shadow: var(--shadow-overlay);
+}
+.lang-popover-up {
+  bottom: calc(100% + 8px);
+}
+.lang-popover-down {
+  top: calc(100% + 6px);
+}
+.lang-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 8px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--text-md);
+  text-align: left;
+  cursor: pointer;
+}
+.lang-option:hover {
+  background: var(--surface-subtle, var(--surface-hover));
+  color: var(--ink-strong);
+}
+.lang-option[aria-checked="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-dark);
+  font-weight: 600;
+}
+.lang-code {
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  text-transform: uppercase;
+}
+.lang-option[aria-checked="true"] .lang-code {
+  color: var(--accent-dark);
+}
+@media (max-width: 640px) {
+  .lang-trigger-footer {
+    min-height: 44px;
+    font-size: 15px;
+  }
+  .lang-popover-up {
+    left: auto;
+    right: 0;
+  }
+  .lang-option {
+    min-height: 44px;
+    font-size: 15px;
+  }
+}
+
 /* Errors */
 .route-error {
   max-width: 640px;
@@ -1972,11 +2084,11 @@ th[aria-sort="descending"] .sort-indicator {
     flex-wrap: wrap;
   }
 }
-/* The header between the phone layout and 920px. A field no longer fits beside the five
-   menus there: the search is its icon, a square like the theme's. Engaged (a click, a tap,
-   « / », the Tab key) it opens as a field in the menus' place, from the icon leftwards, and
-   the menus come back when it closes. */
-@media (min-width: 641px) and (max-width: 919px) {
+/* The header from 641px (piste B, § 76; it was only under 920px before): the search is its
+   icon, a round button like the theme's. Engaged (a click, a tap, « / », the Tab key) it opens
+   as a field from the icon leftwards, beside the menus, which slide left to leave it the room
+   (§ 76.1, SiteHeader.jsx). */
+@media (min-width: 641px) {
   .topbar-actions > .global-search {
     flex: none;
     width: var(--control-h);
@@ -1988,18 +2100,23 @@ th[aria-sort="descending"] .sort-indicator {
     top: 0;
     right: 0;
     width: 100%;
+    border-radius: 999px;
   }
-  /* Closed: the icon alone. The field is still there, unseen, to take the focus. */
+  .topbar .global-search-panel {
+    border-radius: var(--match-radius, 22px);
+  }
+  /* Closed: the icon alone, in a quiet round. The field is still there, unseen, to take the
+     focus. */
   .topbar .global-search:not(.is-engaged, :focus-within) .global-search-field {
     border-color: transparent;
-    background: none;
+    background: var(--pill-quiet);
   }
   .topbar .global-search:not(.is-engaged, :focus-within) .global-search-field:hover {
-    border-color: var(--border);
-    background: var(--surface);
+    border-color: transparent;
+    background: var(--pill-quiet-hover);
   }
   .topbar .global-search:not(.is-engaged, :focus-within) .global-search-field > .icon:first-child {
-    left: 8px;
+    left: calc((var(--control-h) - 17px) / 2);
     width: 17px;
     height: 17px;
     color: var(--muted);
@@ -2015,13 +2132,15 @@ th[aria-sort="descending"] .sort-indicator {
   /* Open: as wide as its results panel. */
   .topbar .global-search:is(.is-engaged, :focus-within) .global-search-field {
     z-index: 45;
-    width: 380px;
-    border-color: var(--border-strong);
+    width: var(--search-open, 380px);
+    border-color: var(--pill-quiet-hover);
     background: var(--surface-raised);
   }
-  .topbar:has(.global-search:is(.is-engaged, :focus-within)) .main-nav {
-    opacity: 0;
-    pointer-events: none;
+  .topbar .global-search:is(.is-engaged, :focus-within) .global-search-field > .icon:first-child {
+    left: 14px;
+  }
+  .topbar .global-search:is(.is-engaged, :focus-within) .global-search-field input[type="search"] {
+    padding-left: 38px;
   }
 }
 /* Under 761px the five menus and the three icons need the gaps tightened and the first
@@ -2046,10 +2165,10 @@ th[aria-sort="descending"] .sort-indicator {
 /* A touch screen wider than a phone: the header's controls keep their look and answer a
    finger on 44px (the phone's own sizes are under 640px, below). */
 @media (min-width: 641px) and (pointer: coarse) {
-  .topbar :is(.brand, .theme-toggle, .account-entry) {
+  .topbar :is(.brand, .account-entry) {
     position: relative;
   }
-  .topbar :is(.brand, .theme-toggle, .account-entry, .global-search-clear)::after {
+  .topbar :is(.brand, .account-entry, .global-search-clear)::after {
     content: "";
     position: absolute;
     top: 50%;
@@ -2058,17 +2177,19 @@ th[aria-sort="descending"] .sort-indicator {
     height: max(100%, 44px);
     transform: translate(-50%, -50%);
   }
-  /* The search field: its input stands 44px tall across the 34px field. The six pixels
+  /* The search field: its input stands 44px tall across the 40px field (§ 76.2). The two pixels
      above and below are a border nothing is painted in, so a focused field looks as it does
      under a mouse. */
   .topbar .global-search .global-search-field input[type="search"] {
     height: 44px;
-    border-block: 6px solid transparent;
+    border-block: 2px solid transparent;
     background-clip: padding-box;
   }
 }
-@media (min-width: 641px) and (max-width: 919px) and (pointer: coarse) {
+@media (min-width: 641px) and (pointer: coarse) {
   .topbar .global-search:not(.is-engaged, :focus-within) .global-search-field input[type="search"] {
+    /* Square: the round field's rounding would cut the finger's corners off (§ 76). */
+    border-radius: 0;
     position: absolute;
     top: 50%;
     left: 50%;
@@ -2285,15 +2406,12 @@ th[aria-sort="descending"] .sort-indicator {
     min-width: 44px;
     min-height: 44px;
   }
-  .theme-toggle {
-    width: 44px;
-    height: 44px;
-  }
   .segmented-control {
-    padding: 0;
+    padding: 3px;
   }
   .segmented-control button {
-    min-height: 44px;
+    height: auto;
+    min-height: 36px;
     padding: 0 12px;
   }
   input[type="checkbox"] {
@@ -2322,7 +2440,7 @@ th[aria-sort="descending"] .sort-indicator {
     .icon-button,
     .data-table th button,
     .home-scorer,
-    .match-breadcrumb a,
+    .match-head-back,
     .competition-highlights-more
   ) {
     position: relative;
@@ -2333,7 +2451,7 @@ th[aria-sort="descending"] .sort-indicator {
     .icon-button,
     .data-table th button,
     .home-scorer,
-    .match-breadcrumb a,
+    .match-head-back,
     .competition-highlights-more
   )::after {
     content: "";
@@ -2819,9 +2937,8 @@ th[aria-sort="descending"] .sort-indicator {
   align-items: center;
   gap: 6px;
 }
-.matchday-navigation select {
-  min-width: 142px;
-  max-width: 240px;
+.matchday-navigation .settings-picker {
+  min-width: 0;
 }
 .matchday-arrow {
   min-width: 38px;
@@ -2854,10 +2971,9 @@ th[aria-sort="descending"] .sort-indicator {
   .matchday-navigation {
     width: 100%;
   }
-  .matchday-navigation select {
+  .matchday-navigation .settings-picker {
+    flex: 1 1 0;
     min-width: 0;
-    max-width: none;
-    flex: 1;
   }
 }
 
@@ -3040,6 +3156,146 @@ th[aria-sort="descending"] .sort-indicator {
   color: var(--muted);
   font-size: var(--text-xs);
   line-height: 1.5;
+}
+/* The forecast in parts (FAILURE_MODES § 70, proposal A of the mock-up): two figures, what the
+   model read as chips, each eleven against its usual one, then with and without the line-ups. */
+.match-forecast-figures {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1px;
+  margin-top: 16px;
+  border: 1px solid var(--border);
+  background: var(--border);
+}
+.match-forecast-figures > div {
+  min-width: 0;
+  padding: 10px 12px;
+  background: var(--surface);
+}
+.match-forecast-figures small,
+.match-forecast-read h4 {
+  display: block;
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+.match-forecast-figures b {
+  color: var(--ink-strong);
+  font-size: var(--text-xl);
+  font-variant-numeric: tabular-nums;
+}
+.match-forecast-figures b i {
+  padding: 0 4px;
+  color: var(--muted-light);
+  font-style: normal;
+}
+.match-forecast-read {
+  margin-top: 16px;
+}
+.match-forecast-read h4 {
+  margin-bottom: 8px;
+}
+.match-forecast-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.match-forecast-chip {
+  padding: 2px 8px;
+  border: 1px solid var(--border-strong);
+  color: var(--ink);
+  font-size: var(--text-sm);
+}
+.match-forecast-read .match-forecast-note {
+  margin: 0;
+}
+.match-forecast-elevens {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.match-forecast-elevens li {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 0;
+  border-top: 1px solid var(--border);
+  font-size: var(--text-md);
+}
+.match-forecast-elevens li > span:first-child {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.match-forecast-elevens i {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--home);
+}
+.match-forecast-elevens li[data-side="away"] i {
+  background: var(--away);
+}
+.match-forecast-elevens [data-tone] {
+  margin-left: auto;
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+.match-forecast-elevens [data-tone="same"] {
+  color: var(--muted);
+}
+.match-forecast-elevens [data-tone="up"] {
+  color: light-dark(#1f7a4d, #6fd3a0);
+}
+.match-forecast-elevens [data-tone="down"] {
+  color: var(--warning-ink);
+}
+.match-forecast-compare {
+  width: 100%;
+  margin-top: 16px;
+  border-collapse: collapse;
+  font-size: var(--text-md);
+  font-variant-numeric: tabular-nums;
+}
+.match-forecast-compare th,
+.match-forecast-compare td {
+  padding: 6px 4px;
+  border-top: 1px solid var(--border);
+  text-align: right;
+}
+.match-forecast-compare td {
+  white-space: nowrap;
+}
+.match-forecast-compare th:first-child {
+  color: var(--muted);
+  font-weight: 400;
+  text-align: left;
+}
+.match-forecast-compare thead th {
+  border-top: 0;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+@media (max-width: 480px) {
+  .match-forecast-elevens li {
+    flex-wrap: wrap;
+  }
+  .match-forecast-compare {
+    font-size: var(--text-sm);
+  }
+  .match-forecast-compare thead th {
+    letter-spacing: 0;
+  }
 }
 .season-projection td {
   font-variant-numeric: tabular-nums;
@@ -3357,11 +3613,6 @@ html:not([data-route-skeleton]) .route-skeleton {
 .report-link {
   margin-left: 20px;
 }
-.match-breadcrumb-actions {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
 
 /* The « i » beside a value's name (components/Hint.jsx) and its bubble, drawn over the page.
    Doubled class: it keeps its look inside titles and labels that style their spans. */
@@ -3438,4 +3689,64 @@ html:not([data-route-skeleton]) .route-skeleton {
   letter-spacing: inherit;
   text-transform: inherit;
   white-space: nowrap;
+}
+
+.player-search-results {
+  margin: 0 0 var(--section-gap);
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+.player-search-results h2 {
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.player-search-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.player-search-result {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: min(100%, 260px);
+  max-width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--ink);
+  text-decoration: none;
+  background: var(--surface-raised);
+}
+.player-search-result:hover {
+  border-color: var(--accent-line);
+  background: var(--surface-hover);
+}
+.player-search-result:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.player-search-result .player-copy {
+  flex: 1;
+  min-width: 0;
+}
+.player-search-result .player-copy strong {
+  color: var(--ink-strong);
+}
+.player-search-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--accent);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+.player-search-loading {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: var(--text-sm);
 }

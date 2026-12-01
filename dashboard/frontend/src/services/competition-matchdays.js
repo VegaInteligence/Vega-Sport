@@ -30,7 +30,11 @@ export function matchdayGroups(matches, rounds) {
   const grouped = new Map();
   for (const match of matches || []) {
     const round = rounds?.[match.id];
-    const name = round?.name != null ? String(round.name).trim() : "";
+    const raw = round?.name != null ? String(round.name).trim() : "";
+    // The base names a league phase's round « 3 » or « League Stage - Round 3 »: one round,
+    // named by its number, labelled as the league phase when one of its rows says so (§ 64).
+    const stage = /^League Stage - Round (\d+)$/i.exec(raw);
+    const name = stage ? String(Number(stage[1])) : raw;
     const key = name
       ? `${round.playoff ? "playoff" : "regular"}:${name}`
       : "unknown";
@@ -40,11 +44,13 @@ export function matchdayGroups(matches, rounds) {
         name,
         playoff: Boolean(round?.playoff),
         label: name
-          ? roundLabel(name, round.playoff)
+          ? roundLabel(raw, round.playoff)
           : "Journée non renseignée",
         matches: [],
       });
-    grouped.get(key).matches.push(match);
+    const group = grouped.get(key);
+    if (stage) group.label = roundLabel(raw, round.playoff);
+    group.matches.push(match);
   }
   const groups = [...grouped.values()];
   for (const group of groups) {
@@ -157,4 +163,38 @@ export function withNextMatchday(groups, now = Date.now()) {
     firstTime: instant(taken[0]) ?? Infinity,
   };
   return [...named, next, ...(rest.length ? [{ ...unknown, matches: rest }] : [])];
+}
+
+const parisDay = new Intl.DateTimeFormat("fr-FR", { timeZone: "Europe/Paris", day: "numeric", month: "short" });
+const parisParts = (time) => {
+  const parts = Object.fromEntries(parisDay.formatToParts(new Date(time)).map((p) => [p.type, p.value]));
+  return { day: parts.day, month: parts.month };
+};
+
+/** A matchday's line under its title (§ 83): its days in Paris, « 20 – 22 nov. », then « 9 matchs joués »,
+ *  « 3 joués sur 9 » or « 9 matchs à venir ». */
+export function matchdaySummary(group) {
+  const matches = group?.matches || [];
+  if (!matches.length) return "";
+  const times = matches.map(instant).filter((time) => time != null);
+  let days = "";
+  if (times.length) {
+    const first = parisParts(Math.min(...times));
+    const last = parisParts(Math.max(...times));
+    days =
+      first.day === last.day && first.month === last.month
+        ? `${first.day} ${first.month}`
+        : first.month === last.month
+          ? `${first.day} – ${last.day} ${last.month}`
+          : `${first.day} ${first.month} – ${last.day} ${last.month}`;
+  }
+  const n = matches.length;
+  const played = matches.filter(isPlayed).length;
+  const state =
+    played === n
+      ? `${n} ${n > 1 ? "matchs joués" : "match joué"}`
+      : played
+        ? `${played} ${played > 1 ? "joués" : "joué"} sur ${n}`
+        : `${n} ${n > 1 ? "matchs à venir" : "match à venir"}`;
+  return days ? `${days} · ${state}` : state;
 }
