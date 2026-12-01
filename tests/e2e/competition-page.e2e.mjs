@@ -202,24 +202,32 @@ for (const kind of ["desktop", "phone"]) {
   await ctx.close();
 }
 
-// M1 … M6 — the matchday and the next one.
+// M1 … M6 — the matchday and the next one (§ 90.3: #matchday-choice is now a SelectPill trigger opening a dialog).
 async function matchdays(page) {
-  return page.evaluate(() => {
-    const select = document.querySelector("#matchday-choice");
-    const options = [...(select?.options || [])].map((o) => o.textContent.trim());
+  await page.locator("#matchday-choice").click();
+  await page.locator("dialog[open] .select-pill-option").first().waitFor({ timeout: 8000 });
+  const picker = await page.evaluate(() => {
+    const opts = [...document.querySelectorAll("dialog[open] .select-pill-option")];
+    const options = opts.map((o) => o.textContent.trim());
+    const index = opts.findIndex((o) => o.getAttribute("aria-pressed") === "true");
+    return { index, options };
+  });
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(100);
+  return page.evaluate(({ index, options }) => {
     const next = document.querySelectorAll(".matchday-schedule .matchday-next");
     const nextHeading = next[0]?.querySelector("h3, h4");
     return {
-      index: select?.selectedIndex ?? -1, options: options.length,
-      current: options[select?.selectedIndex ?? -1] || null,
+      index, options: options.length,
+      current: options[index] || null,
       // The unlabelled rest of the calendar is never shown as « the next matchday ».
-      expectedNext: [options[(select?.selectedIndex ?? -1) + 1]].find((label) => label && label !== "Journée non renseignée") || null,
+      expectedNext: [options[index + 1]].find((label) => label && label !== "Journée non renseignée") || null,
       nextBlocks: next.length, nextHeading: nextHeading?.textContent.trim() || null,
       nextHeadingVisible: Boolean(nextHeading && nextHeading.getBoundingClientRect().height > 0 && getComputedStyle(nextHeading).display !== "none"),
       currentRows: document.querySelectorAll(".matchday-schedule > .match-row, .matchday-schedule .matchday-current .match-row").length,
       nextRows: next[0]?.querySelectorAll(".match-row").length || 0,
     };
-  });
+  }, picker);
 }
 {
   const ctx = await context("desktop", { country: { value: null } });
@@ -238,7 +246,8 @@ async function matchdays(page) {
   s = await matchdays(page);
   check("M2 the arrow moves one matchday", { index: before + 1, nextHeading: s.expectedNext }, s,
     s.index === before + 1 && (s.expectedNext ? s.nextHeading === s.expectedNext : s.nextBlocks === 0));
-  await page.locator("#matchday-choice").selectOption({ index: s.options - 1 });
+  await page.locator("#matchday-choice").click();
+  await page.locator("dialog[open] .select-pill-option").last().click();
   await page.waitForTimeout(300);
   s = await matchdays(page);
   check("M3 last matchday: one block", { nextBlocks: 0 }, s, s.index === s.options - 1 && s.nextBlocks === 0);
