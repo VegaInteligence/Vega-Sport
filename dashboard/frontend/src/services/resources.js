@@ -45,6 +45,25 @@ export function cachedResource(key) {
 export function primeResource(key, loader, { keepError = 0 } = {}) {
   return cache.load(key, loader, { retain: true, keepError });
 }
+/**
+ * Like `primeResource`, but binds the prefetch's ownership to `signal`: when `signal` aborts
+ * (e.g. hover leave or scheduler stop), only this prefetch's subscription is released so the
+ * cache aborts the in-flight read ONLY if no mounted consumer holds it, while preserving any
+ * shared read a destination page already subscribed to.
+ */
+export function primeHeldResource(key, loader, { signal, keepError = 0 } = {}) {
+  if (!signal) return primeResource(key, loader, { keepError });
+  if (signal.aborted) return Promise.resolve();
+  const release = cache.subscribe(key, () => {});
+  const onAbort = () => release();
+  signal.addEventListener("abort", onAbort, { once: true });
+  return cache
+    .load(key, loader, { retain: false, keepError })
+    .finally(() => {
+      signal.removeEventListener("abort", onAbort);
+      release();
+    });
+}
 /** Holds a resource for its caller (a page's navigation) until the returned release: a read nobody else holds is
  *  then cancelled (the cache's last leaver), one a component holds goes on. `keepError`: as primeResource. */
 export function holdResource(key, loader, { keepError = 0 } = {}) {

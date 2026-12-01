@@ -243,3 +243,7 @@ Written **before** tests and implementation per `AGENTS.md`. Covers all four opt
 - **Expected outcome**:
   1. `CalendarPage` bounds `nextWakeAt` by `nextParisMidnightMs(now)` (DST-safe via `parisDay`) so the clock always wakes at Paris midnight.
   2. `FootballContext` always parses `ADVANCED_QUERY_KEYS` into `urlFilters` (while `filters` continues applying `EMPTY_ADVANCED` outside `playerScope`), preserving URL round-trips across routes while still ignoring local view/tab params.
+
+### FM-5.14 Shared Actor Read Preservation When Cancelling Hover Prefetch
+- **Failure mode**: Combining the hover scheduler's `callerSignal` with `resource-cache`'s internal signal via `AbortSignal.any()` inside `prefetchActor` allows a subsequent hover leave or `scheduler.stop()` to abort an in-flight actor read that a mounted destination page has already subscribed to, leaving the destination stuck in `{ loading: false }` with no value or error.
+- **Expected outcome**: `prefetchActor` holds the shared resource via `primeHeldResource` (`retain: false` subscription) and passes only the cache's own `{ signal }` to `readCompactPages`; aborting `callerSignal` merely releases the prefetch's subscription so `resource-cache` aborts the read ONLY when zero other subscribers remain, while preserving any read held by a mounted page.

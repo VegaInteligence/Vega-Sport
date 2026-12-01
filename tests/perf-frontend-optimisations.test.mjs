@@ -638,3 +638,92 @@ test("FM-5.13: CalendarPage schedules Paris midnight wake-up and FootballContext
   );
   assert.match(block, /advanced:\s*parseAdvanced\(scopedParams\)/, "urlFilters must always parse advanced query keys");
 });
+
+test("FM-5.14: cancelling hover prefetch aborts unused reads but preserves shared reads held by a mounted consumer", async () => {
+  const navSrc = read("src/services/navigation-prefetch.js");
+  assert.doesNotMatch(
+    navSrc,
+    /AbortSignal\.any/,
+    "prefetchActor must not combine callerSignal into shared cache fetch via AbortSignal.any",
+  );
+
+  const { primeHeldResource } = await import("../dashboard/frontend/src/services/resources.js");
+  assert.equal(typeof primeHeldResource, "function", "resources.js must export primeHeldResource");
+
+  const { prefetchActor } = await import("../dashboard/frontend/src/services/navigation-prefetch.js");
+  const { createResourceCache } = await import("../dashboard/frontend/src/services/resource-cache.js");
+  const localCache = createResourceCache();
+
+  // Case 1: Consumer subscribes before hover prefetch cancels -> shared read MUST NOT abort and resolves cleanly.
+  let abortedWithConsumer = false;
+  let finishRead1;
+  const ctrl1 = new AbortController();
+  const intent1 = {
+    kind: "player",
+    key: "actor:player:p_Ab12Cd:test1",
+    params: { player: "p_Ab12Cd", generation: "7", leagues: "all", season: "2026/2027" },
+    manifest: {},
+  };
+  const holdOn = (key, loader, { signal } = {}) => {
+    if (!signal) return localCache.load(key, loader, { retain: true });
+    const release = localCache.subscribe(key, () => {});
+    const onAbort = () => release();
+    signal.addEventListener("abort", onAbort, { once: true });
+    return localCache.load(key, loader, { retain: false }).finally(() => {
+      signal.removeEventListener("abort", onAbort);
+      release();
+    });
+  };
+  const prefetchPromise1 = prefetchActor(intent1, {
+    cached: (k) => localCache.value(k),
+    prime: holdOn,
+    signal: ctrl1.signal,
+    read: (_kind, _params, { signal } = {}) =>
+      new Promise((resolve, reject) => {
+        signal?.addEventListener("abort", () => {
+          abortedWithConsumer = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+        finishRead1 = () =>
+          resolve({
+            meta: { generation: "7" },
+            pages: [{ meta: { actor: { kind: "player", id: "p_Ab12Cd" } } }],
+          });
+      }),
+    merge: () => ({ meta: {}, ok: true }),
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  // Destination page mounts and subscribes to the same shared key before hover cancels.
+  const snapshots = [];
+  const unsubConsumer = localCache.subscribe(intent1.key, (s) => snapshots.push(s));
+  ctrl1.abort();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(abortedWithConsumer, false, "Cancelling hover prefetch must NOT abort a read held by a mounted consumer");
+  finishRead1();
+  const value1 = await prefetchPromise1;
+  assert.equal(value1.ok, true);
+  assert.equal(snapshots.at(-1)?.value?.ok, true);
+  unsubConsumer();
+
+  // Case 2: No other consumer subscribed -> cancelling hover prefetch MUST abort the unused upstream read.
+  let abortedWithoutConsumer = false;
+  const ctrl2 = new AbortController();
+  const intent2 = { ...intent1, key: "actor:player:p_Ab12Cd:test2" };
+  const prefetchPromise2 = prefetchActor(intent2, {
+    cached: (k) => localCache.value(k),
+    prime: holdOn,
+    signal: ctrl2.signal,
+    read: (_kind, _params, { signal } = {}) =>
+      new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => {
+          abortedWithoutConsumer = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      }),
+    merge: () => ({ meta: {} }),
+  }).catch(() => {});
+  await new Promise((r) => setTimeout(r, 10));
+  ctrl2.abort();
+  await prefetchPromise2;
+  assert.equal(abortedWithoutConsumer, true, "Cancelling hover prefetch with no other consumer must abort upstream read");
+});

@@ -5,7 +5,7 @@ import {
   readCompactPages,
   supportsCompactRead,
 } from "./compact-reads.js";
-import { cachedResource, primeResource } from "./resources.js";
+import { cachedResource, primeHeldResource } from "./resources.js";
 
 /** Build the exact actor key used by FootballProvider for a destination. */
 export function actorIntent(href, currentHref, football) {
@@ -68,7 +68,7 @@ export function actorIntent(href, currentHref, football) {
 export function prefetchActor(
   intent,
   {
-    prime = primeResource,
+    prime = primeHeldResource,
     cached = cachedResource,
     read = readCompactPages,
     merge = mergeActorPages,
@@ -77,12 +77,8 @@ export function prefetchActor(
 ) {
   if (callerSignal?.aborted) return Promise.resolve();
   if (cached(intent.key) !== undefined) return Promise.resolve();
-  return prime(intent.key, async ({ signal } = {}) => {
-    const activeSignal =
-      callerSignal && signal && typeof AbortSignal?.any === "function"
-        ? AbortSignal.any([callerSignal, signal])
-        : callerSignal || signal;
-    const result = await read(intent.kind, intent.params, { signal: activeSignal });
+  const load = async ({ signal } = {}) => {
+    const result = await read(intent.kind, intent.params, { signal });
     if (
       String(result.meta?.generation || "") !== String(intent.params.generation)
     )
@@ -101,7 +97,10 @@ export function prefetchActor(
     const data = merge(result, intent.manifest, intent.params.season);
     data.meta.actorScope = intent.params.leagues;
     return data;
-  });
+  };
+  return callerSignal
+    ? prime(intent.key, load, { signal: callerSignal })
+    : prime(intent.key, load);
 }
 
 /** Bounded intent scheduler with per-job AbortController cancellation on hover leave or stop. */
