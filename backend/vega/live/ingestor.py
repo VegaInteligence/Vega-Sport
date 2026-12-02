@@ -529,6 +529,7 @@ class Ingestor:
             if initial:
                 self.log(f"live owner={self.owner} outcome=another-ingestor-runs")
                 return False
+            self.stop_reason = "lease_lost"
             raise LeaseLostError("ingestor lease lost during renewal")
         self._last_lease_at = fresh_now
         self._has_ingestor_lease = True
@@ -664,7 +665,8 @@ class Ingestor:
         if throttle_contact and dirty and set(dirty.keys()).issubset(_CONTACT_ONLY_WATERMARKS):
             can_throttle = True
             if "last_contact_at" in dirty:
-                last_c = self._last_contact_persisted_at.get(match) or _when(state.get("last_contact_at"))
+                # R2-P2-2: require durable _last_contact_persisted_at anchor (never fall back to in-memory state.last_contact_at).
+                last_c = self._last_contact_persisted_at.get(match)
                 if last_c is None or not (0.0 <= (now - last_c).total_seconds() < CONTACT_WATERMARK_THROTTLE_SECONDS):
                     can_throttle = False
             if can_throttle and "last_live_contact_at" in dirty:
@@ -1477,10 +1479,10 @@ class Ingestor:
             if health_fn is not None:
                 hm = health_fn(fresh_now)
                 active_streams = int(hm.get("active_streams", 0) or 0)
-                open_keys_fn = getattr(self.adapter, "open_stream_keys", None)
-                if open_keys_fn is not None:
-                    open_keys = open_keys_fn()
-                    overflow_rest = sum(1 for k in in_play_keys if k not in open_keys)
+                streamed_keys = set(getattr(self.adapter, "_streams", ()))
+                if streamed_keys or hasattr(self.adapter, "_streams"):
+                    # R2-P2-7b: exclude both open and connecting stream slots so a connecting stream is never double-counted as REST overflow.
+                    overflow_rest = sum(1 for k in in_play_keys if k not in streamed_keys)
                 else:
                     overflow_rest = max(0, len(in_play_ages) - active_streams)
                 extra_emf = {
@@ -2991,9 +2993,11 @@ def main(
         if wait_rollover and hasattr(store, "get_state"):
             try:
                 cur_lease = store.get_state(INGESTOR)
-                rel = (cur_lease or {}).get("released_at")
-                if isinstance(rel, (int, float)) and rel > 0:
-                    prev_released_at = float(rel)
+                # R2-P2-7a: trust released_at ONLY when lease_until == 0 (clean incumbent release, never a stale expired lease!).
+                if isinstance(cur_lease, dict) and cur_lease.get("lease_until", 0) == 0:
+                    rel = cur_lease.get("released_at")
+                    if isinstance(rel, (int, float)) and rel > 0:
+                        prev_released_at = float(rel)
             except Exception:
                 pass
         if store.lease(INGESTOR, owner, (start_now + LEASE).timestamp(), start_now.timestamp()):
@@ -3110,6 +3114,9 @@ def main(
                 exit_code = 3
                 break
             except LeaseLostError:
+                stop_requested[0] = True
+                if ingestor is not None:
+                    ingestor.stop_reason = "lease_lost"
                 print(f"live owner={owner} outcome=lease_lost", flush=True)
                 exit_code = 0
                 break
@@ -3139,6 +3146,9 @@ def main(
                     exit_code = 1
                     break
                 if guard is not None and guard.check(_now()):
+                    stop_requested[0] = True
+                    if ingestor is not None:
+                        ingestor.stop_reason = "schedule_guard"
                     print(f"live owner={owner} outcome=stopped reason=schedule_guard", flush=True)
                     exit_code = 0
                     break
@@ -3172,10 +3182,16 @@ def main(
                 except TypeError:
                     renewed = store.lease(INGESTOR, owner, (rn + LEASE).timestamp(), rn.timestamp())
                 if not renewed:
+                    stop_requested[0] = True
+                    if ingestor is not None:
+                        ingestor.stop_reason = "lease_lost"
                     print(f"live owner={owner} outcome=lease_lost", flush=True)
                     exit_code = 0
                     break
                 if guard is not None and guard.check(rn):
+                    stop_requested[0] = True
+                    if ingestor is not None:
+                        ingestor.stop_reason = "schedule_guard"
                     print(f"live owner={owner} outcome=stopped reason=schedule_guard", flush=True)
                     exit_code = 0
                     break

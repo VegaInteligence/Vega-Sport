@@ -553,6 +553,7 @@ class MemoryStore:
         if item is None:
             item = self.tables[STATE][match] = {"match": match}
         item.update(lease_owner=owner, lease_until=until)
+        item.pop("released_at", None)  # R2-P2-7a: clear stale release timestamp on acquisition/renewal
         return True
 
     def release_lease(self, match, owner, *, now=None):
@@ -655,6 +656,9 @@ class MemoryStore:
         key = f"{QUOTA_PREFIX}{utc_day}"
         item = self.tables[STATE].setdefault(key, {"match": key, "live_calls": 0})
         cur_rst = item.get("provider_reset_at")
+        # R2-P2-4c: ignore stale responses belonging to a strictly older reset window!
+        if cur_rst is not None and reset_at is not None and int(reset_at) < int(cur_rst) - 60:
+            return dict(item)
         new_window = (
             cur_rst is not None
             and reset_at is not None
@@ -852,12 +856,25 @@ class DynamoStore:
             raise
 
     def touch_watermarks(self, match, fields, *, owner=None, now=None, prev_last_fetched_at=_UNSET, prev_revision=None):
-        """Fenced non-revision-bumping watermark update on StateTable with CAS equality (PL-37, R1-P1-6)."""
+        """Fenced non-revision-bumping watermark update on StateTable with parsed timestamp check & CAS equality (PL-37, R1-P1-6, R2-P2-6)."""
         from botocore.exceptions import ClientError
 
         clean = {k: v for k, v in fields.items() if k in WATERMARK_FIELDS}
         if not clean:
             return True
+        if "last_fetched_at" in clean and clean["last_fetched_at"] is not None:
+            if prev_last_fetched_at is _UNSET:
+                existing = self.get_state(match)
+                if existing is None:
+                    return False
+                prev_last_fetched_at = existing.get("last_fetched_at")
+            if prev_last_fetched_at is not None:
+                new_dt, cur_dt = _parse_iso_ts(clean["last_fetched_at"]), _parse_iso_ts(prev_last_fetched_at)
+                if new_dt is not None and cur_dt is not None:
+                    if new_dt < cur_dt:
+                        return False
+                elif str(clean["last_fetched_at"]) < str(prev_last_fetched_at):
+                    return False
         sets, removes = [], []
         names = {"#m": "match"}
         vals = {}
@@ -1108,7 +1125,7 @@ class DynamoStore:
         args = {
             "TableName": self.names[STATE],
             "Key": {"match": {"S": match}},
-            "UpdateExpression": "SET lease_owner = :o, lease_until = :u",
+            "UpdateExpression": "SET lease_owner = :o, lease_until = :u REMOVE released_at",
             "ConditionExpression": cond,
             "ExpressionAttributeValues": {":o": {"S": owner}, ":u": {"N": str(int(until))}, ":n": {"N": str(int(now))}},
         }
@@ -1417,11 +1434,18 @@ class DynamoStore:
         if remaining is not None:
             sets.append("provider_remaining = :rem")
             vals[":rem"] = {"N": str(int(remaining))}
-            # R1-P2-3: merge provider_remaining monotonically downward within the same reset window;
-            # allow upward reset only when reset_at advances into a strictly newer window (>60s).
+            # R1-P2-3 / R2-P2-4c: merge provider_remaining monotonically downward within the same reset window,
+            # prevent older reset windows from overwriting a newer provider_reset_at, allow upward reset on a
+            # strictly newer window (>60s), and allow filling a previously missing provider_reset_at!
             if reset_at is not None:
-                cond = "attribute_not_exists(provider_remaining) OR provider_remaining > :rem OR (attribute_exists(provider_reset_at) AND provider_reset_at < :rst_cutoff)"
+                cond = (
+                    "attribute_not_exists(provider_remaining) "
+                    "OR (provider_remaining > :rem AND (attribute_not_exists(provider_reset_at) OR provider_reset_at <= :rst_plus_60)) "
+                    "OR (attribute_not_exists(provider_reset_at) AND provider_remaining >= :rem) "
+                    "OR (attribute_exists(provider_reset_at) AND provider_reset_at < :rst_cutoff)"
+                )
                 vals[":rst_cutoff"] = {"N": str(int(reset_at) - 60)}
+                vals[":rst_plus_60"] = {"N": str(int(reset_at) + 60)}
             else:
                 cond = "attribute_not_exists(provider_remaining) OR provider_remaining > :rem"
         if reset_at is not None:

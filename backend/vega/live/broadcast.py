@@ -164,31 +164,32 @@ class AppSyncPublisher:
 
     def _publish_sync(self, match, safe_events):
         # AppSync Events takes at most 5 events per publish request.
-        # Returns True if every batch was posted, False if fenced by abort/should_stop before a POST started (R1-P1-3).
+        # Returns True if every batch was posted, False if fenced by abort/should_stop before a POST started (R1-P1-3, R2-P1-2).
         for i in range(0, len(safe_events), 5):
             batch = safe_events[i:i + 5]
             if self.opener is not None:
+                if self._stopped():
+                    return False
                 req = self.request(match, batch)
-                if self.async_mode:
-                    with self._cond:
-                        if self._stopped():
-                            return False
-                        self._in_flight_posts += 1
+                with self._cond:
+                    if self._stopped():
+                        return False
+                    self._in_flight_posts += 1
                 try:
                     with self.opener(req, timeout=self.timeout) as response:
                         raw = response.read() if hasattr(response, "read") else b""
                         self._check_response(response.status, raw)
                 finally:
-                    if self.async_mode:
-                        self._release_post_slot()
+                    self._release_post_slot()
             else:
+                if self._stopped():
+                    return False
                 body_bytes, headers = self._signed_payload(match, batch)
                 headers["Connection"] = "keep-alive"
-                if self.async_mode:
-                    with self._cond:
-                        if self._stopped() or self._pool_closed or self._pool is None:
-                            return False
-                        self._in_flight_posts += 1
+                with self._cond:
+                    if self._stopped() or self._pool_closed or self._pool is None:
+                        return False
+                    self._in_flight_posts += 1
                 try:
                     response = self._pool.request(
                         "POST",
@@ -201,8 +202,7 @@ class AppSyncPublisher:
                     )
                     self._check_response(response.status, response.data)
                 finally:
-                    if self.async_mode:
-                        self._release_post_slot()
+                    self._release_post_slot()
         return True
 
     def _release_post_slot(self):
@@ -274,9 +274,15 @@ class AppSyncPublisher:
         with self._cond:
             if self._closed or self._stopped():
                 return
-            if self._queued_count >= self._max_queue:
-                # Bounded backpressure (R1-P1-3): prefer evicting the oldest entry from a match with >= 2 queued
-                # updates so every active match retains at least its newest revision for browser gap-refetch.
+            q = self._match_queues.get(match)
+            if q is None:
+                q = deque()
+                self._match_queues[match] = q
+            q.append((safe_events, committed_at))
+            self._queued_count += 1
+            if self._queued_count > self._max_queue:
+                # Bounded backpressure (R1-P1-3, R2-P2-3): consider the incoming item when selecting the victim so
+                # `[A9, B1] + B2` evicts B1 (depth 2) and preserves A9's sole final revision for browser gap-refetch!
                 multi = [m for m, mq in self._match_queues.items() if len(mq) >= 2]
                 candidates = multi if multi else [m for m, mq in self._match_queues.items() if mq]
                 victim_match = max(candidates, key=lambda m: len(self._match_queues[m]), default=None)
@@ -286,13 +292,7 @@ class AppSyncPublisher:
                     if not self._match_queues[victim_match]:
                         self._match_queues.pop(victim_match, None)
                     self.log(f"live match={victim_match} outcome=broadcast_queue_dropped max_queue={self._max_queue}")
-            q = self._match_queues.get(match)
-            if q is None:
-                q = deque()
-                self._match_queues[match] = q
-            q.append((safe_events, committed_at))
-            self._queued_count += 1
-            if match not in self._active_matches and match not in self._scheduled_matches:
+            if match in self._match_queues and match not in self._active_matches and match not in self._scheduled_matches:
                 self._ready_matches.append(match)
                 self._scheduled_matches.add(match)
                 self._cond.notify()
@@ -311,13 +311,21 @@ class AppSyncPublisher:
             return True
 
     def close(self, timeout=1.5):
-        """Drain boundedly up to `timeout` s, fence new POSTs, and clear pooled connections only once idle (R1-P1-3)."""
+        """Drain boundedly up to `timeout` s (skipping flush immediately if stopped/lease_lost), fence new POSTs, and clear pool once idle (R1-P1-3, R2-P1-2)."""
         deadline = time.monotonic() + max(0.0, float(timeout))
         if self.async_mode:
+            skip_flush = self._stopped()
             with self._cond:
                 self._closed = True
+                if skip_flush:
+                    self._aborted = True
+                    self._ready_matches.clear()
+                    self._scheduled_matches.clear()
+                    self._match_queues.clear()
+                    self._queued_count = 0
                 self._cond.notify_all()
-            self.flush(timeout=max(0.0, deadline - time.monotonic()))
+            if not skip_flush:
+                self.flush(timeout=max(0.0, deadline - time.monotonic()))
             with self._cond:
                 self._aborted = True
                 self._ready_matches.clear()

@@ -891,7 +891,12 @@ if [ "$COMPONENTS" = all ]; then trap on_exit EXIT; else trap on_exit_partial EX
 trap 'exit 130' INT TERM HUP
 take_state
 live_param() {
-  if call cloudformation describe-stacks --stack-name vega-v2-live --query "Stacks[0].Parameters[?ParameterKey=='$1'].ParameterValue" --output text; then
+  local query
+  case "$1" in
+    "Stacks[0]."*) query=$1 ;;
+    *) query="Stacks[0].Parameters[?ParameterKey=='$1'].ParameterValue" ;;
+  esac
+  if call cloudformation describe-stacks --stack-name vega-v2-live --query "$query" --output text; then
     [ "$AWS_OUT" = None ] && AWS_OUT=
     printf '%s' "$AWS_OUT"
   elif [ "$AWS_CODE" = ValidationError ] && [[ $AWS_ERROR == *"does not exist"* ]]; then
@@ -899,6 +904,17 @@ live_param() {
   else
     echo "deploy: the stack vega-v2-live could not be read ($AWS_CODE): nothing is changed" >&2
     exit 1
+  fi
+}
+live_output() {
+  if call cloudformation describe-stacks --stack-name vega-v2-live --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; then
+    [ "$AWS_OUT" = None ] && AWS_OUT=
+    printf '%s' "$AWS_OUT"
+  elif [ "$AWS_CODE" = ValidationError ] && [[ $AWS_ERROR == *"does not exist"* ]]; then
+    printf ''
+  else
+    echo "deploy: warning: output $1 of vega-v2-live could not be read ($AWS_CODE)" >&2
+    return 1
   fi
 }
 # VI-135: auto mode resolves to none, api, worker, alerts or safely falls back to all from committed git diffs and
@@ -1707,8 +1723,7 @@ deploy_live_stack() {
   # GH #198: reuse ApiKeyExpires while >= 300 days remain (AppSync allows 365 at most) and keep the existing
   # ImageTag while LIVE_PROVIDER is empty so an unchanged live stack resolves to an empty changeset.
   now_epoch=$(date +%s)
-  live_expires=$(aws cloudformation describe-stacks --stack-name vega-v2-live \
-    --query "Stacks[0].Parameters[?ParameterKey=='ApiKeyExpires'].ParameterValue" --output text 2>/dev/null || true)
+  live_expires=$(live_param "Stacks[0].Parameters[?ParameterKey=='ApiKeyExpires'].ParameterValue")
   if [[ "$live_expires" =~ ^[0-9]+$ ]] && [ "$live_expires" -ge $(( now_epoch + 300 * 86400 )) ]; then
     expires=$live_expires
   else
@@ -1720,22 +1735,17 @@ deploy_live_stack() {
   live_running=
   pass1_rollover_at=
   if [ -z "${LIVE_PROVIDER:-}" ]; then
-    existing_live_image=$(aws cloudformation describe-stacks --stack-name vega-v2-live \
-      --query "Stacks[0].Parameters[?ParameterKey=='ImageTag'].ParameterValue" --output text 2>/dev/null || true)
+    existing_live_image=$(live_param "Stacks[0].Parameters[?ParameterKey=='ImageTag'].ParameterValue")
     if [ -n "$existing_live_image" ] && [ "$existing_live_image" != None ]; then
       live_image=$existing_live_image
     fi
   else
-    # PL-49 / R1-P1-7 (Upgrade #4): detect a running vega-v2-live task before updating so a mid-match task-def rollover
-    # schedules one-time RolloverSchedule (at now+90s) directly in Pass 1 whenever task-def inputs change, avoiding a
-    # second CFN round-trip and eliminating the 15-minute blackout risk!
-    prev_live_provider=$(aws cloudformation describe-stacks --stack-name vega-v2-live \
-      --query "Stacks[0].Parameters[?ParameterKey=='LiveProvider'].ParameterValue" --output text 2>/dev/null || true)
-    [ "$prev_live_provider" = None ] && prev_live_provider=
-    prev_live_td=$(aws cloudformation describe-stacks --stack-name vega-v2-live \
-      --query "Stacks[0].Outputs[?OutputKey=='IngestorTaskDefinition'].OutputValue" --output text 2>/dev/null || true)
-    [ "$prev_live_td" = None ] && prev_live_td=
+    # PL-49 / R1-P1-7 / R2-P1-3 (Upgrade #4): read current vega-v2-live params via live_param/live_output
+    # (never swallowing real AWS errors with || true), and schedule one-time RolloverSchedule (now+90s) directly
+    # in Pass 1 whenever a live task is RUNNING and task-def inputs change!
+    prev_live_provider=$(live_param LiveProvider)
     if [ -n "$prev_live_provider" ]; then
+      prev_live_td=$(live_output IngestorTaskDefinition) || { echo "deploy: the stack vega-v2-live outputs could not be read: nothing is changed" >&2; exit 1; }
       if call ecs list-tasks --cluster vega-v2 --family vega-v2-live --desired-status RUNNING --query taskArns --output text; then
         [ "$AWS_OUT" != None ] && live_running=$AWS_OUT
       else
@@ -1755,9 +1765,7 @@ deploy_live_stack() {
         "LiveStream=${LIVE_STREAM:-auto}"; do
         _k=${_pair%%=*}
         _want=${_pair#*=}
-        _cur=$(aws cloudformation describe-stacks --stack-name vega-v2-live \
-          --query "Stacks[0].Parameters[?ParameterKey=='$_k'].ParameterValue" --output text 2>/dev/null || true)
-        [ "$_cur" = None ] && _cur=
+        _cur=$(live_param "$_k")
         if [ "$_cur" != "$_want" ]; then
           td_changed=true
           break
@@ -1778,9 +1786,7 @@ deploy_live_stack() {
   if [ -z "${LIVE_PROVIDER:-}" ]; then
     wait_live_ingestor_stopped
   elif [ -n "$live_running" ] && [ -z "$pass1_rollover_at" ]; then
-    new_live_td=$(aws cloudformation describe-stacks --stack-name vega-v2-live \
-      --query "Stacks[0].Outputs[?OutputKey=='IngestorTaskDefinition'].OutputValue" --output text 2>/dev/null || true)
-    [ "$new_live_td" = None ] && new_live_td=
+    new_live_td=$(live_output IngestorTaskDefinition) || new_live_td=
     if [ -n "$new_live_td" ] && [ "$new_live_td" != "$prev_live_td" ]; then
       rollover_at=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) + timedelta(seconds=90)).strftime("%Y-%m-%dT%H:%M:%S"))')
       echo "deploy: live task definition rolled over (${prev_live_td:-previous} -> $new_live_td) while running; scheduling zero-blackout handoff at ${rollover_at}Z"

@@ -20,7 +20,7 @@ from ..pitchapi import STREAM_READ_BYTES, PitchError
 from .sse import SseError, SseParser
 
 MAX_EVENT_BYTES = 4 * 1024 * 1024
-MAX_RETRY_AFTER = 3600.0
+MAX_RETRY_AFTER = 86400.0  # preserve up to 24 h daily-quota embargoes while preventing OverflowError (R2-P2-5)
 
 
 class StreamSlot:
@@ -147,10 +147,11 @@ def _error_of(value):
     err = value.get("error") if isinstance(value, dict) else None
     code = err.get("code") if isinstance(err, dict) else None
     retry_after = err.get("retry_after") if isinstance(err, dict) else None
-    if isinstance(retry_after, (int, float)) and not isinstance(retry_after, bool) and math.isfinite(retry_after) and retry_after > 0:
-        retry_val = min(MAX_RETRY_AFTER, float(retry_after))
-    else:
-        retry_val = None
+    retry_val = None
+    if isinstance(retry_after, int) and not isinstance(retry_after, bool) and retry_after > 0:
+        retry_val = float(min(int(MAX_RETRY_AFTER), retry_after))
+    elif isinstance(retry_after, float) and math.isfinite(retry_after) and retry_after > 0:
+        retry_val = min(MAX_RETRY_AFTER, retry_after)
     if code == "STREAM_LIMIT_EXCEEDED":
         code = "STREAM_CAPACITY_EXCEEDED"
     return PitchError(code if isinstance(code, str) and code else "PROVIDER_ERROR", retry_after=retry_val)

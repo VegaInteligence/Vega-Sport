@@ -1405,10 +1405,11 @@ class PitchApiLiveAdapter(LiveAdapter):
         self.log(f"live provider=pitchapi outcome=quota_budget_paused day={utc_day} calls={(quota_item or {}).get('live_calls')}")
 
     def _inflight_unacked_calls(self):
-        """Count started HTTP polls & unacknowledged SSE opens (including retired handshakes until resolved — PL-46, R1-P2-3)."""
-        dead = [sid for sid, th in self._unacked_stream_opens.items() if th is not None and not th.is_alive()]
-        for sid in dead:
-            self._unacked_stream_opens.pop(sid, None)
+        """Count started HTTP polls & unacknowledged SSE opens (including retired handshakes & unread mailbox notices — PL-46, R1-P2-3, R2-P2-4a)."""
+        if not self._mailbox.has_input():
+            dead = [sid for sid, th in self._unacked_stream_opens.items() if th is not None and not th.is_alive()]
+            for sid in dead:
+                self._unacked_stream_opens.pop(sid, None)
         active_connecting = {s.sid for s in self._streams.values() if s.state == "connecting"}
         return len(self._inflight) + len(set(self._unacked_stream_opens) | active_connecting)
 
@@ -1891,9 +1892,13 @@ class PitchApiLiveAdapter(LiveAdapter):
                                         pending.clear()
                                         break
                                     continue
-                            # R1-P2-2: refresh clock right after on_dispatch() so crossing UTC midnight inside dispatch debits the new UTC day!
+                            # R1-P2-2 / R2-P2-4b: refresh clock right after on_dispatch(); if UTC day crossed midnight, re-check durable quota for the new day!
                             admit_now = self.clock()
-                            if not self._admit_call(fixture.key, admit_now, skip_reads=skip_reads, priority=is_priority):
+                            crossed_day = admit_now.astimezone(timezone.utc).strftime("%Y-%m-%d") != wave_now.astimezone(timezone.utc).strftime("%Y-%m-%d")
+                            if crossed_day and not self._can_admit_call(admit_now, check_durable=True):
+                                pending.clear()
+                                break
+                            if not self._admit_call(fixture.key, admit_now, skip_reads=(skip_reads and not crossed_day), priority=is_priority):
                                 # Durable quota / account embargo tripped: stop admitting new calls this round.
                                 pending.clear()
                                 break
@@ -2001,13 +2006,14 @@ class PitchApiLiveAdapter(LiveAdapter):
         return {k for k, slot in self._streams.items() if slot.state == "open"}
 
     def _stream_activity_bucket(self, state, now):
-        """0 = live in_play, 1 = core in_play, 2 = pre-warm [T-45s..T+0), 3 = half_time (PL-50)."""
+        """0 = live in_play, 1 = core in_play (at/after kickoff), 2 = pre-warm [T-45s..T+0), 3 = half_time (PL-50, R2-P2-1b)."""
         status = state.get("status")
         if status == "in_play":
             return 0
         if status == "half_time":
             return 3
-        if state.get("core_status") == "in_play":
+        kickoff = _when(state.get("kickoff_at"))
+        if state.get("core_status") == "in_play" and (kickoff is None or now >= kickoff):
             return 1
         return 2
 
@@ -2174,15 +2180,21 @@ class PitchApiLiveAdapter(LiveAdapter):
             is_prewarm = self._stream_activity_bucket(state, open_now) == 2
             if is_prewarm and reserved_rpm > 0:
                 self._prune_dispatch_window(open_now)
-                if len(self._non_priority_dispatch_times) >= non_priority_cap:
-                    continue  # R1-P1-5: scheduled pre-warm never steals reserved Tier-1 RPM!
-            if not self._can_admit_call(open_now, check_durable=True):
-                break
-            # R1-P2-4: if at stream cap, abort & join victim BEFORE prepare/on_dispatch/_admit_call so we NEVER
-            # debit quota or launch a 9th concurrent stream if the victim thread refuses to exit!
+                if len(self._non_priority_dispatch_times) >= non_priority_cap or len(self._dispatch_times) >= non_priority_cap:
+                    continue  # R1-P1-5 / R2-P2-1a: scheduled pre-warm never steals reserved Tier-1 RPM!
+            # R2-P2-4d: check preemption eligibility BEFORE durable quota read so equal-tier contenders at cap do 0 DynamoDB reads!
+            victim = None
+            victim_bucket = None
             if len(self._streams) + retiring >= cap:
                 victim, victim_bucket = self._select_preemption_victim(state, wanted, open_now)
                 if victim is None:
+                    continue
+            if not self._can_admit_call(open_now, check_durable=True):
+                break
+            # R1-P2-4 / R2-P1-1: arbitrate victim mailbox (never discard queued live goal!), then abort & join BEFORE prepare/admit!
+            if victim is not None:
+                if not self._mailbox.stop_if_no_frame_since(victim, victim.frames):
+                    self._wake.set()
                     continue
                 vth = victim.thread
                 self._end_stream(victim.key, "preempted", open_now, sid=victim.sid, retry=False)
@@ -2197,21 +2209,24 @@ class PitchApiLiveAdapter(LiveAdapter):
                     continue
             fresh = prepare(state) if prepare is not None else state
             # R1-P2-2: refresh clock right after prepare() (may block on DB/lease across UTC midnight!).
-            admit_now = self.clock()
-            if (fresh is None or fresh.get("provider_match") != key or not self.stream_eligible(fresh, admit_now)
-                    or not self._stream_floor_ok(key, fresh, admit_now)):
+            pre_dispatch_now = self.clock()
+            if (fresh is None or fresh.get("provider_match") != key or not self.stream_eligible(fresh, pre_dispatch_now)
+                    or not self._stream_floor_ok(key, fresh, pre_dispatch_now)):
                 continue
-            if not self._can_admit_call(admit_now, check_durable=True):
+            if not self._can_admit_call(pre_dispatch_now, check_durable=True):
                 break
-            if on_dispatch is not None and on_dispatch(fresh, admit_now) is False:
+            if on_dispatch is not None and on_dispatch(fresh, pre_dispatch_now) is False:
                 continue
             admit_now = self.clock()
+            crossed_day = admit_now.astimezone(timezone.utc).strftime("%Y-%m-%d") != pre_dispatch_now.astimezone(timezone.utc).strftime("%Y-%m-%d")
+            if crossed_day and not self._can_admit_call(admit_now, check_durable=True):
+                break
             is_prewarm = self._stream_activity_bucket(fresh, admit_now) == 2
             if is_prewarm and reserved_rpm > 0:
                 self._prune_dispatch_window(admit_now)
-                if len(self._non_priority_dispatch_times) >= non_priority_cap:
+                if len(self._non_priority_dispatch_times) >= non_priority_cap or len(self._dispatch_times) >= non_priority_cap:
                     continue
-            if not self._admit_call(key, admit_now, skip_reads=skip_reads, priority=not is_prewarm, poll=False):
+            if not self._admit_call(key, admit_now, skip_reads=(skip_reads and not crossed_day), priority=not is_prewarm, poll=False):
                 break
             self._prewarm_kickoff_retry.discard(key)
             self._start_stream(key, fresh, fixture, admit_now)
@@ -2488,10 +2503,12 @@ class PitchApiLiveAdapter(LiveAdapter):
         if code == "STOPPED":
             return
         if code == "LIVE_UNAVAILABLE":
-            # PL-47 / R1-P1-5 (Upgrade #2): pre-kickoff pre-warm 503 backs off strictly until kickoff (1 retry at ko, 0 error breaker!).
+            # PL-47 / R1-P1-5 / R2-P2-1c (Upgrade #2): pre-kickoff pre-warm 503 backs off strictly until kickoff
+            # (preserving kickoff retry even if a pre-kickoff attempt finishes slightly after ko; 0 error breaker!).
             ko = slot.fixture.kickoff_at if slot.fixture is not None else None
-            if ko is not None and now < ko:
-                self._stream_retry_at[key] = ko
+            was_prekickoff = ko is not None and (now < ko or (slot.dispatched_at is not None and slot.dispatched_at < ko))
+            if was_prekickoff and now <= ko + timedelta(seconds=STREAM_PREWARM_POST_KICKOFF_SECONDS):
+                self._stream_retry_at[key] = max(ko, now)
                 self._prewarm_kickoff_retry.add(key)
                 return
             self._prewarm_kickoff_retry.discard(key)
@@ -2518,14 +2535,15 @@ class PitchApiLiveAdapter(LiveAdapter):
             n = self._stream_failures.get(key, 0) + 1
             self._stream_failures[key] = n
             delay = min(STREAM_BACKOFF_CAP, STREAM_BACKOFF_BASE * (2 ** (n - 1)))
-        if isinstance(retry_ms, int) and retry_ms > 0:
-            delay = max(delay, min(STREAM_BACKOFF_CAP, retry_ms / 1000.0))
+        if isinstance(retry_ms, int) and not isinstance(retry_ms, bool) and retry_ms > 0:
+            cap_ms = int(STREAM_BACKOFF_CAP * 1000)
+            delay = max(delay, min(cap_ms, retry_ms) / 1000.0)
         self._stream_retry_at[key] = now + timedelta(seconds=delay)
 
     def _after_stream(self, slot, now):
         """A stream that applied live frames leaves the match as fresh as a poll at its close: REST resumes one cadence later.
-        Closing an unstarted scheduled pre-warm stream never sets _match_last_poll so kickoff REST probes run immediately (R1-P1-5)."""
-        if slot.applied > 0 and (slot.last_document is None or slot.last_document.status != "scheduled"):
+        Closing an unstarted/duplicate-only scheduled pre-warm stream never sets _match_last_poll so kickoff REST probes run immediately (R1-P1-5, R2-P2-1d)."""
+        if slot.applied > 0 and slot.last_document is not None and slot.last_document.status != "scheduled":
             cached = self._match_last_poll.get(slot.key)
             if cached is None or now > cached:
                 self._match_last_poll[slot.key] = now
@@ -2669,7 +2687,7 @@ class PitchApiLiveAdapter(LiveAdapter):
             or (self._stream_embargo_until is not None and self._stream_embargo_until > now)
         )
         return {
-            "active_streams": len(self._streams),
+            "active_streams": len(self.open_stream_keys()),
             "reconnects_delta": reconnects_delta,
             "fallback_active": 1 if fallback_active else 0,
         }
