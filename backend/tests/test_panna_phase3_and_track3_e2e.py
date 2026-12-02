@@ -1721,6 +1721,7 @@ class PannaPhase3AndTrack3E2ETest(unittest.TestCase):
             (cs_id, t_h, t_a),
         ).fetchone()[0]
         self.db.execute("INSERT INTO core.team_match_stats(season_id,match_id,team_id,period,xg,npxg,xgot) VALUES (2025,%s,%s,'all',1.80,1.50,0.0)", (m_z, t_h))
+        self.db.execute("INSERT INTO core.opta_player_xmetrics(season_id,match_id,team_id,player_id,xg,npxg,xgot) VALUES (2025,%s,%s,%s,0.90,0.90,0.0)", (m_z, t_h, seed["p_dembele"]))
         self.db.execute("INSERT INTO core.player_match_stats(season_id,match_id,team_id,player_id,minutes_played,xg,npxg,xgot) VALUES (2025,%s,%s,%s,90,0.90,0.90,0.0)", (m_z, t_h, seed["p_dembele"]))
         self.db.execute("INSERT INTO core.shots(season_id,match_id,team_id,shot_no,provider_shot_key,period,minute,player_id,x,y,xg,xgot,outcome) VALUES (2025,%s,%s,1,'9001','first_half',10,%s,95,34,0.85,1.45,'goal')", (m_z, t_h, seed["p_dembele"]))
         rep_z = reconcile.repair_zeroed_team_xmetrics(self.db)
@@ -2068,6 +2069,397 @@ class PannaPhase3AndTrack3E2ETest(unittest.TestCase):
                 )
         ords = dict(self.db.execute("SELECT event_id, ordinal FROM core.match_actions WHERE season_id=2025 AND match_id=%s", (m_c3,)).fetchall())
         self.assertEqual(ords, {901: 1, 902: 2, 903: 3}, f"Case 3 match_actions MUST preserve chronological ordinals, got {ords}!")
+
+    # ------------------------------------------------------------------
+    # 16. Round 3: R2-P0-1, R2-P0-3, R2-P0-4, R2-P1-3a, R2-P1-5, R2-P1-6, R2-P2-1, R2-P2-3
+    # ------------------------------------------------------------------
+    def test_r3_p0_1_p0_3_p0_4_p1_5_p1_6_p2_1_p2_3_ownership_hardening(self):
+        self._reset_data()
+        seed = self._seed_pitchapi_world()
+        from vega.panna import ownership
+
+        cs_id = seed["cs_ligue1"]
+        t_h, t_a = seed["t_psg"], seed["t_om"]
+        m_ref = seed["m_psg_om"]
+        self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id) VALUES ('team','opta','ot_r3_h',%s)", (t_h,))
+
+        # 16a. R2-P0-1: opta_player_stats.parquet with all minsPlayed=NULL MUST NOT attest omid or delete candidate!
+        m_nullm = self.db.execute(
+            "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-11-18','finished',%s,%s,1,0,'opta') RETURNING id",
+            (cs_id, t_h, t_a),
+        ).fetchone()[0]
+        p_nullm = self.db.execute("INSERT INTO core.players(name) VALUES ('Null Mins Player') RETURNING id").fetchone()[0]
+        self.db.execute(
+            "INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('match','opta','om_r3_nullm',%s,true),('player','opta','op_r3_nullm',%s,true)",
+            (m_nullm, p_nullm),
+        )
+        self.db.execute("INSERT INTO core.opta_lineup_details(season_id,match_id,team_id,player_id,minutes_played) VALUES (2025,%s,%s,%s,0)", (m_nullm, t_h, p_nullm))
+        self.db.execute("INSERT INTO core.player_match_stats(season_id,match_id,team_id,player_id,minutes_played,goals) VALUES (2025,%s,%s,%s,90,0)", (m_nullm, t_h, p_nullm))
+        with tempfile.TemporaryDirectory() as td:
+            p_ps = Path(td) / "opta_player_stats_nullm.parquet"
+            _write_parquet(p_ps, {"match_id": ["om_r3_nullm"], "player_id": ["op_r3_nullm"], "minsPlayed": [None]})
+            rep_nm = ownership.purge_phantom_pms(self.db, opta_player_stats_path=p_ps, calc_conn=self.db, dry_run=False)
+        self.assertEqual(rep_nm["purged"], 0, "All-NULL minsPlayed row MUST NOT attest match and purge actionless player!")
+        self.assertEqual(rep_nm["skipped_unattested"], 1)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM core.player_match_stats WHERE season_id=2025 AND match_id=%s AND player_id=%s", (m_nullm, p_nullm)).fetchone()[0], 1)
+
+        # 16b. R2-P0-3 + R2-P0-4: repair_stranded_merged_pfo non-TM guard, relock retry (not break!), partial review closure, & core.player_suspensions!
+        # (i) Non-TM observation colliding with TM numeric key MUST NOT trigger TM conflict/history delete!
+        p_ntm_s = self.db.execute("INSERT INTO core.players(name, birth_date) VALUES ('NonTM Surv', '2004-04-04') RETURNING id").fetchone()[0]
+        p_ntm_d = self.db.execute("INSERT INTO core.players(name, merged_into) VALUES ('NonTM Dup', %s) RETURNING id", (p_ntm_s,)).fetchone()[0]
+        self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('player','transfermarkt','777888',%s,true)", (p_ntm_s,))
+        self.db.execute(
+            """INSERT INTO core.player_fact_observations(source, source_player_id, player_id, source_url, observed_on, birth_date)
+               VALUES ('wikidata', '999111', %s, 'https://wd/999111', '2026-01-01', '1988-01-01'),
+                      ('wikidata', '777888', %s, 'https://wd/777888', '2026-01-01', '2004-04-04')""",
+            (p_ntm_s, p_ntm_d),
+        )
+        self.db.execute(
+            "INSERT INTO core.player_suspensions(player_id, label, start_date, end_date, competition_code, source, as_of) VALUES (%s, 'Red card', '2010-05-01', '2010-05-08', 'FR1', 'transfermarkt', '2026-01-01')",
+            (p_ntm_s,),
+        )
+        # (ii) Real TM conflict where other_pid shifts BEFORE lock (triggering relock loop!) + pre-career suspension cleanup + second stranded source keeping review pending!
+        p_rl_s = self.db.execute("INSERT INTO core.players(name, birth_date) VALUES ('Relock Young', '2004-06-15') RETURNING id").fetchone()[0]
+        p_rl_d = self.db.execute("INSERT INTO core.players(name, merged_into) VALUES ('Relock Dup', %s) RETURNING id", (p_rl_s,)).fetchone()[0]
+        p_rl_o = self.db.execute("INSERT INTO core.players(name, birth_date) VALUES ('Relock Old', '1985-03-01') RETURNING id").fetchone()[0]
+        self.db.execute(
+            "INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('player','transfermarkt','555200',%s,true),('player','transfermarkt','555100',%s,true)",
+            (p_rl_s, p_rl_o),
+        )
+        self.db.execute(
+            """INSERT INTO core.player_fact_observations(source, source_player_id, player_id, source_url, observed_on, birth_date)
+               VALUES ('transfermarkt', '555100', %s, 'https://tm/555100', '2026-01-01', '1985-03-01'),
+                      ('transfermarkt', '555200', %s, 'https://tm/555200', '2026-01-01', '2004-06-15'),
+                      ('wikidata', 'Q12345', %s, 'https://wd/Q12345', '2026-01-01', '2004-06-15'),
+                      ('wikidata', 'Q99999', %s, 'https://wd/Q99999', '2026-01-01', '2004-06-15')""",
+            (p_rl_s, p_rl_d, p_rl_d, p_rl_s),
+        )
+        self.db.execute(
+            "INSERT INTO core.player_suspensions(player_id, label, start_date, end_date, competition_code, source, as_of) VALUES (%s, 'Old Homonym Ban', '2008-09-01', '2008-09-15', 'FR1', 'transfermarkt', '2026-01-01')",
+            (p_rl_s,),
+        )
+        self.db.execute(
+            """INSERT INTO ops.identity_review(entity_type, provider, provider_key, provider_name, candidate_entity_ids, reason, status)
+               VALUES ('player', 'transfermarkt', %s, 'Relock Dup', %s, 'CONFLICTING_HISTORY_VALUE', 'pending')""",
+            (f"pfo_conflict:{p_rl_d}", sorted([p_rl_s, p_rl_d])),
+        )
+        # Force live_other_pid discovery inside tx (simulate concurrent TM rebinding after pre-scan!)
+        # We temporarily deactivate p_rl_o's TM key before call and re-activate inside tx via a thin proxy?
+        # Even simpler: insert a second TM holder with lower id only visible inside the tx by running on a pre-existing row:
+        # Actually simulate exact Probe 1: deactivate p_rl_o before pre-scan is tricky without mocking; instead wrap conn.execute once!
+        orig_exec = self.db.execute
+        flipped = {"done": False}
+        def _flip_on_prescan(sql_q, params=None, *a, **kw):
+            res = orig_exec(sql_q, params, *a, **kw)
+            if not flipped["done"] and isinstance(sql_q, str) and "provider_key = %s AND pi.is_current AND pi.entity_id <> %s" in sql_q and params == ("555100", p_rl_s):
+                flipped["done"] = True
+                # Return empty on pre-scan so other_pid=None, then real cur.execute inside lock discovers p_rl_o!
+                class _Empty:
+                    def fetchone(self_inner): return None
+                return _Empty()
+            return res
+        with patch.object(self.db, "execute", side_effect=_flip_on_prescan):
+            rep_pfo = ownership.repair_stranded_merged_pfo(self.db, dry_run=False)
+        # Non-TM survivor's wikidata obs & suspension MUST be untouched!
+        self.assertEqual(self.db.execute("SELECT source_player_id FROM core.player_fact_observations WHERE source='wikidata' AND player_id=%s", (p_ntm_s,)).fetchone(), ("999111",))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM core.player_suspensions WHERE player_id=%s", (p_ntm_s,)).fetchone()[0], 1)
+        # Relock retry MUST succeed (repaired >= 1), move '555100' to p_rl_o, move '555200' to p_rl_s, AND purge 2008 suspension!
+        self.assertGreaterEqual(rep_pfo["repaired"], 1, f"Relock MUST retry (continue, not break!), got {rep_pfo}")
+        self.assertEqual(self.db.execute("SELECT source_player_id FROM core.player_fact_observations WHERE source='transfermarkt' AND player_id=%s", (p_rl_s,)).fetchone(), ("555200",))
+        self.assertEqual(self.db.execute("SELECT source_player_id FROM core.player_fact_observations WHERE source='transfermarkt' AND player_id=%s", (p_rl_o,)).fetchone(), ("555100",))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM core.player_suspensions WHERE player_id=%s", (p_rl_s,)).fetchone()[0], 0, "Pre-career wrong-homonym suspension MUST be purged!")
+        # Because wikidata Q12345 is still stranded on p_rl_d, pfo_conflict:{p_rl_d} MUST stay pending!
+        self.assertEqual(
+            self.db.execute("SELECT status FROM ops.identity_review WHERE provider_key=%s", (f"pfo_conflict:{p_rl_d}",)).fetchone()[0],
+            "pending",
+            "pfo_conflict review MUST remain pending while another source row is still stranded on dup_pid!",
+        )
+
+        # 16c. R2-P0-4: _cleanup_wrong_homonym_tm_history_tx preserves distinct source_key transfers, coalesces matching source_key, and moves/deletes suspensions!
+        p_tm_from = self.db.execute("INSERT INTO core.players(name) VALUES ('TM From') RETURNING id").fetchone()[0]
+        p_tm_to = self.db.execute("INSERT INTO core.players(name) VALUES ('TM To') RETURNING id").fetchone()[0]
+        # Two DISTINCT non-NULL source_keys sharing identical date/teams/kind + one SAME source_key with NULL fee_eur on target!
+        self.db.execute(
+            """INSERT INTO core.player_transfers(player_id, transfer_date, from_team_id, to_team_id, kind, fee_eur, source, as_of, source_key)
+               VALUES (%s, '2024-07-01', %s, %s, 'transfer', 1000000, 'transfermarkt', '2026-01-01', 'tm_sk_A'),
+                      (%s, '2024-07-01', %s, %s, 'transfer', 2000000, 'transfermarkt', '2026-01-01', 'tm_sk_B'),
+                      (%s, '2023-07-01', %s, %s, 'loan', NULL, 'transfermarkt', '2026-01-01', 'tm_sk_SHARED'),
+                      (%s, '2023-07-01', %s, %s, 'loan', 500000, 'transfermarkt', '2026-01-01', 'tm_sk_SHARED')""",
+            (p_tm_to, t_h, t_a, p_tm_from, t_h, t_a, p_tm_to, t_h, t_a, p_tm_from, t_h, t_a),
+        )
+        self.db.execute(
+            """INSERT INTO core.player_suspensions(player_id, label, start_date, end_date, competition_code, source, as_of)
+               VALUES (%s, 'Yellow card ban', '2024-09-01', '2024-09-05', 'FR1', 'transfermarkt', '2026-01-01')""",
+            (p_tm_from,),
+        )
+        with self.db.transaction():
+            with self.db.cursor() as cur:
+                ownership._cleanup_wrong_homonym_tm_history_tx(cur, p_tm_from, p_tm_to, ["tm_mv_1"], move_to_target=True)
+        to_skeys = {r[0]: r[1] for r in self.db.execute("SELECT source_key, fee_eur FROM core.player_transfers WHERE player_id=%s", (p_tm_to,)).fetchall()}
+        self.assertIn("tm_sk_B", to_skeys, "Distinct native source_key transfer MUST NOT be deleted by natural-key OR!")
+        self.assertEqual(to_skeys.get("tm_sk_SHARED"), 500000, "Matching source_key MUST coalesce non-NULL fee_eur onto target!")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM core.player_suspensions WHERE player_id=%s", (p_tm_from,)).fetchone()[0], 0)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM core.player_suspensions WHERE player_id=%s", (p_tm_to,)).fetchone()[0], 1)
+
+        # 16d. R2-P1-5: _collect_player_sid_mids includes match_events.related_player_id, fbref_shots, understat_shots!
+        p_ast_d = self.db.execute("INSERT INTO core.players(name) VALUES ('Assist Dup') RETURNING id").fetchone()[0]
+        p_ast_c = self.db.execute("INSERT INTO core.players(name) VALUES ('Assist Canon') RETURNING id").fetchone()[0]
+        self.db.execute(
+            "INSERT INTO core.match_events(season_id,match_id,team_id,seq,event_type,minute,period,player_id,related_player_id) VALUES (2025,%s,%s,99,'goal',55,'second_half',%s,%s)",
+            (m_ref, t_h, seed["p_dembele"], p_ast_d),
+        )
+        by_s_ast = ownership._collect_player_sid_mids(self.db, p_ast_d)
+        self.assertIn(m_ref, by_s_ast.get(2025, []), "_collect_player_sid_mids MUST include match_events.related_player_id!")
+
+        # 16e. R2-P2-1: _sweep_residual_unindexed_refs resolves 2-hop chain A -> B -> C where only A has stranded entity_name!
+        p_hop_c = self.db.execute("INSERT INTO core.players(name) VALUES ('Hop Root C') RETURNING id").fetchone()[0]
+        p_hop_b = self.db.execute("INSERT INTO core.players(name, merged_into) VALUES ('Hop Mid B', %s) RETURNING id", (p_hop_c,)).fetchone()[0]
+        p_hop_a = self.db.execute("INSERT INTO core.players(name, merged_into) VALUES ('Hop Leaf A', %s) RETURNING id", (p_hop_b,)).fetchone()[0]
+        self.db.execute("INSERT INTO core.entity_names(entity_type,entity_id,name,normalized,kind,source) VALUES ('player',%s,'Hop Leaf Alias','hop leaf alias','source_spelling','opta')", (p_hop_a,))
+        ownership._sweep_residual_unindexed_refs(self.db, [])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM core.entity_names WHERE entity_type='player' AND entity_id=%s", (p_hop_a,)).fetchone()[0], 0)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM core.entity_names WHERE entity_type='player' AND entity_id=%s AND normalized='hop leaf alias'", (p_hop_c,)).fetchone()[0], 1)
+
+        # 16f. R2-P1-3a + R2-P2-3: _scan_opta_shots_for_omids normalizes float event_id 1005.0 -> '1005'; Case 3 chronological freed slot selection!
+        with tempfile.TemporaryDirectory() as td:
+            p_sh3 = Path(td) / "sh_f.parquet"
+            _write_parquet(p_sh3, {
+                "match_id": ["om_f"], "team_id": ["ot_r3_h"], "player_id": ["op_f"],
+                "event_id": [1005.0], "minute": [12], "second": [0],
+                "x": [88.0], "y": [50.0], "xg": [0.2], "xgot": [0.3],
+                "goalmouth_y": [50.0], "goalmouth_z": [10.0],
+                "is_goal": [False], "type_id": [15], "body_part": ["RightFoot"],
+                "situation": ["OpenPlay"], "is_own_goal": [False], "is_blocked": [False],
+            })
+            _pr, rows_sh3, _ev_own = ownership._scan_opta_shots_for_omids(p_sh3, {"om_f": {"op_f"}})
+            self.assertEqual(rows_sh3["om_f"][0][2], "1005", "Float event_id 1005.0 MUST normalize to '1005' in Case 3!")
+
+        m_ord = self.db.execute("INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-11-19','finished',%s,%s,1,0,'opta') RETURNING id", (cs_id, t_h, t_a)).fetchone()[0]
+        p_oa, p_ob = seed["p_dembele"], seed["p_greenwood"]
+        p_o3 = self.db.execute("INSERT INTO core.players(name) VALUES ('Anchor Mid') RETURNING id").fetchone()[0]
+        # Existing ordinals: 2 (ev 100, min 10, freed), 5 (ev 200, min 45, 3rd-party anchor!), 8 (ev 300, min 80, freed)
+        self.db.execute(
+            """INSERT INTO core.match_actions(event_id,match_id,ordinal,team_id,player_id,season_id,type_code,period_code,minute,second,outcome_code)
+               VALUES (100,%s,2,%s,%s,2025,1,1,10,0,1),
+                      (200,%s,5,%s,%s,2025,1,1,45,0,1),
+                      (300,%s,8,%s,%s,2025,1,2,80,0,1)""",
+            (m_ord, t_h, p_oa, m_ord, t_h, p_o3, m_ord, t_h, p_ob),
+        )
+        # Re-insert: ev 300 keeps ordinal 8, while a NEW 2nd-half event 350 (min 85) should NOT steal 1st-half ordinal 2 if ordinal > 8 is cleaner,
+        # OR conversely when ev 100 keeps ordinal 2 and a NEW 2nd-half event 350 arrives, freed slot 8 (> 5) is picked!
+        # Better direct test: ev 100 is dropped (freed slot 2, min 10) AND ev 300 is dropped (freed slot 8, min 80);
+        # we insert ONLY ev 350 (min 85, period 2) — chronological slot matching MUST pick ordinal 8 (after 3rd-party min 45 at ord 5), NOT ordinal 2!
+        with self.db.transaction():
+            with self.db.cursor() as cur:
+                ownership._apply_joint_opta_parquet_tx(
+                    cur,
+                    [(2025, m_ord, {
+                        "mode": "opta_parquet", "needs_ma": True, "needs_ev": False, "needs_sh": False,
+                        "pq_ma": [(350, "ot_r3_h", "op_ob", 50.0, 50.0, 60.0, 50.0, 1, 2, 85, 0, 1, None)],
+                        "pq_ev": [], "pq_sh": [],
+                    })],
+                    p_oa, p_ob, p_oa, "op_oa", {"op_ob"}, {"ot_r3_h": t_h},
+                    is_po_vs_po=False, c_hist_okeys=set(),
+                )
+        ord_350 = self.db.execute("SELECT ordinal FROM core.match_actions WHERE season_id=2025 AND match_id=%s AND event_id=350", (m_ord,)).fetchone()[0]
+        self.assertGreater(ord_350, 5, f"2nd-half min 85 event MUST NOT take 1st-half ordinal 2 before min 45 anchor (ord 5), got {ord_350}!")
+
+    # ------------------------------------------------------------------
+    # 17. Round 3: R2-P0-2, R2-P1-1, R2-P1-2, R2-P1-4a, R2-P1-8b
+    # ------------------------------------------------------------------
+    def test_r3_p0_2_p1_1_p1_2_p1_4_p1_8_reconcile_store_and_teams_hardening(self):
+        self._reset_data()
+        seed = self._seed_pitchapi_world()
+        from vega import normalize
+        from vega.panna import reconcile
+        from vega.sources import identity, uefa
+        from vega.store import Store
+
+        cs_id = seed["cs_ligue1"]
+        c_id = seed["c_ligue1"]
+        t_h, t_a = seed["t_psg"], seed["t_om"]
+
+        # 17a. R2-P0-2: identity.merge_teams & uefa.reconcile_teams MUST NOT enqueue <2021 / archive / partial editions into ops.dirty_scopes!
+        self.db.execute("INSERT INTO core.seasons(id, label) VALUES (2018, '2018/2019') ON CONFLICT DO NOTHING")
+        self.db.execute("SELECT core.ensure_season_partitions(2018)")
+        cs_18 = self.db.execute("INSERT INTO core.competition_seasons(competition_id, season_id, archive_key) VALUES (%s, 2018, 'arch:2018') RETURNING id", (c_id,)).fetchone()[0]
+        t_a18_dup = self.db.execute("INSERT INTO core.teams(name, country_code) VALUES ('PSG Arch 2018', 'FRA') RETURNING id").fetchone()[0]
+        self.db.execute("INSERT INTO core.team_seasons(team_id, competition_season_id) VALUES (%s, %s)", (t_a18_dup, cs_18))
+        self.db.execute("DELETE FROM ops.dirty_scopes WHERE competition_season_id = %s", (cs_18,))
+        cols = identity.team_columns(self.db, [t_a18_dup])
+        identity.merge_teams(self.db, [(t_a18_dup, t_h, "openfootball", "PSG Arch 2018")], cols, calc_conn=None)
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM ops.dirty_scopes WHERE scope_kind='competition_season' AND competition_season_id=%s", (cs_18,)).fetchone()[0],
+            0,
+            "identity.merge_teams MUST NOT enqueue <2021/archive edition into ops.dirty_scopes!",
+        )
+        # Modern edition with played=38 in agg.standings but only 1 finished core.match MUST be rekey-only (NOT rebuilt!)
+        c_part = self.db.execute("INSERT INTO core.competitions(name, country_code, kind) VALUES ('Partial League', 'FRA', 'league') RETURNING id").fetchone()[0]
+        cs_part = self.db.execute("INSERT INTO core.competition_seasons(competition_id, season_id) VALUES (%s, 2025) RETURNING id", (c_part,)).fetchone()[0]
+        t_part_dup = self.db.execute("INSERT INTO core.teams(name, merged_into) VALUES ('Part Dup', %s) RETURNING id", (t_h,)).fetchone()[0]
+        self.db.execute(
+            "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-10-01','finished',%s,%s,2,0,'opta')",
+            (cs_part, t_h, t_a),
+        )
+        self.db.execute(
+            """INSERT INTO agg.standings(competition_season_id,team_id,position,played,won,drawn,lost,goals_for,goals_against,points)
+               VALUES (%s,%s,1,38,28,6,4,80,25,90),(%s,%s,2,38,24,8,6,70,30,80)""",
+            (cs_part, t_part_dup, cs_part, t_a),
+        )
+        rep_part = reconcile.purge_merged_team_agg(self.db, self.db, team_ids=[t_part_dup], rebuild_historical=True)
+        self.assertEqual(rep_part["editions_rebuilt"], 0, "Partially-covered edition (played=38, 1 match) MUST be rekey-only, not wiped/rebuilt!")
+        self.assertEqual(self.db.execute("SELECT played FROM agg.standings WHERE competition_season_id=%s AND team_id=%s", (cs_part, t_a)).fetchone()[0], 38)
+
+        # 17b. R2-P1-1: Store.save_matches not_started -> postponed with explicit None scores MUST NOT wipe existing Opta scores!
+        store = Store(self.db)
+        m_ppn = self.db.execute(
+            "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-11-20','not_started',%s,%s,1,0,'opta') RETURNING id",
+            (cs_id, t_h, t_a),
+        ).fetchone()[0]
+        self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('match','pitchapi','pm_ppn_r3',%s,true)", (m_ppn,))
+        self.db.execute("INSERT INTO ops.family_provenance(match_id,family,provider) VALUES (%s,'summary','opta')", (m_ppn,))
+        h_pa_k = self.db.execute("SELECT provider_key FROM core.provider_ids WHERE entity_type='team' AND provider='pitchapi' AND entity_id=%s", (t_h,)).fetchone()[0]
+        a_pa_k = self.db.execute("SELECT provider_key FROM core.provider_ids WHERE entity_type='team' AND provider='pitchapi' AND entity_id=%s", (t_a,)).fetchone()[0]
+        fam_ppn = normalize.NormalizedFamily()
+        fam_ppn.add("matches", {
+            "id": "pm_ppn_r3", "match_date": date(2025, 11, 20), "status": "postponed",
+            "home_team_id": h_pa_k, "away_team_id": a_pa_k,
+            "home_score": None, "away_score": None, "home_score_ht": None, "away_score_ht": None,
+        })
+        store.save_matches(fam_ppn, competition_season_id=cs_id)
+        self.assertEqual(
+            self.db.execute("SELECT status::text, home_score, away_score FROM core.matches WHERE id=%s", (m_ppn,)).fetchone(),
+            ("postponed", 1, 0),
+            "not_started->postponed with None scores MUST NOT wipe existing Opta scores!",
+        )
+
+        # 17c. R2-P1-4a: repair_zeroed_team_xmetrics MUST NOT touch a PitchAPI-only match lacking core.opta_player_xmetrics!
+        m_pa_only = self.db.execute(
+            "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-11-21','finished',%s,%s,0,0,'pitchapi') RETURNING id",
+            (cs_id, t_h, t_a),
+        ).fetchone()[0]
+        self.db.execute("INSERT INTO core.team_match_stats(season_id,match_id,team_id,period,xg,npxg,xgot) VALUES (2025,%s,%s,'all',0.0,0.0,0.0)", (m_pa_only, t_h))
+        self.db.execute("INSERT INTO core.shots(season_id,match_id,team_id,shot_no,minute,player_id,xg,xgot,outcome) VALUES (2025,%s,%s,1,30,%s,0.35,0.40,'saved')", (m_pa_only, t_h, seed["p_dembele"]))
+        rep_pa0 = reconcile.repair_zeroed_team_xmetrics(self.db)
+        self.assertEqual(rep_pa0["rows_repaired"], 0, "PitchAPI-only match without core.opta_player_xmetrics MUST NOT be modified!")
+        self.assertEqual(self.db.execute("SELECT xg FROM core.team_match_stats WHERE season_id=2025 AND match_id=%s AND team_id=%s AND period='all'", (m_pa_only, t_h)).fetchone()[0], 0.0)
+
+        # 17d. R2-P1-8b: repair_opta_over11_starters MUST NOT flip PitchAPI-provenance lineup when PitchAPI match key is retired!
+        m_pprov = self.db.execute(
+            "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-11-22','finished',%s,%s,1,0,'pitchapi') RETURNING id",
+            (cs_id, t_h, t_a),
+        ).fetchone()[0]
+        self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('match','pitchapi','pm_ret_prov',%s,false)", (m_pprov,))
+        self.db.execute("INSERT INTO ops.family_provenance(match_id,family,provider) VALUES (%s,'lineups','pitchapi')", (m_pprov,))
+        self.db.execute("INSERT INTO core.lineup_players(season_id,match_id,team_id,player_id,is_starter,shirt_number) VALUES (2025,%s,%s,%s,true,7)", (m_pprov, t_h, seed["p_dembele"]))
+        self.db.execute("INSERT INTO core.opta_lineup_details(season_id,match_id,team_id,player_id,position,sub_on_minute,minutes_played) VALUES (2025,%s,%s,%s,'Substitute',60,30)", (m_pprov, t_h, seed["p_dembele"]))
+        rep_ov = reconcile.repair_opta_over11_starters(self.db)
+        self.assertEqual(rep_ov["rows_flipped"], 0, "Explicit pitchapi lineups provenance MUST NOT be flipped even if pitchapi match key is retired!")
+        self.assertTrue(self.db.execute("SELECT is_starter FROM core.lineup_players WHERE season_id=2025 AND match_id=%s AND player_id=%s", (m_pprov, seed["p_dembele"])).fetchone()[0])
+
+    # ------------------------------------------------------------------
+    # 18. Round 3: R2-P1-3b, R2-P1-4b, R2-P1-8a, R2-P1-10, R2-P2-2
+    # ------------------------------------------------------------------
+    def test_r3_p1_3b_p1_4b_p1_8a_p1_10_p2_2_ingest_sync_xg_hardening(self):
+        self._reset_data()
+        seed = self._seed_pitchapi_world()
+        from vega import xg
+        from vega.panna import ingest, reconcile, sync
+
+        cs_id = seed["cs_ligue1"]
+        t_h, t_a = seed["t_psg"], seed["t_om"]
+        p_h = seed["p_dembele"]
+        self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id) VALUES ('team','opta','ot_r3i_h',%s),('team','opta','ot_r3i_a',%s),('player','opta','op_r3i_h',%s)", (t_h, t_a, p_h))
+
+        # 18a. R2-P1-3b + R2-P2-2a: Multi-retired conflicting coords quarantined + dry-run orphan-zero matches_updated parity!
+        m_ret2 = self.db.execute("INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-11-23','finished',%s,%s,1,0,'opta') RETURNING id", (cs_id, t_h, t_a)).fetchone()[0]
+        m_oz = self.db.execute("INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-11-24','finished',%s,%s,0,0,'opta') RETURNING id", (cs_id, t_h, t_a)).fetchone()[0]
+        self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('match','opta','om_ret_1',%s,false),('match','opta','om_ret_2',%s,false)", (m_ret2, m_ret2))
+        self.db.execute(
+            """INSERT INTO core.shots(season_id,match_id,team_id,shot_no,provider_shot_key,period,minute,player_id,x,y,xg,outcome)
+               VALUES (2025,%s,%s,1,'5001','first_half',10,%s,88.0,50.0,0.2,'saved'),
+                      (2025,%s,%s,1,'6001','first_half',20,%s,0.0,0.0,0.1,'miss')""",
+            (m_ret2, t_h, p_h, m_oz, t_h, p_h),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p_rc = Path(td) / "ret_conflict.parquet"
+            _write_parquet(p_rc, {
+                "match_id": ["om_ret_1", "om_ret_2"],
+                "event_id": ["5001", "5001"],
+                "x": [88.0, 42.0], "y": [50.0, 20.0],
+                "xg": [0.2, 0.2], "goalmouth_y": [50.0, 50.0], "goalmouth_z": [10.0, 10.0],
+            })
+            dry_rc = ingest.repair_shot_coords(self.db, p_rc, calc_conn=self.db, dry_run=True)
+            self.assertEqual(dry_rc["matches_updated"], 1, f"dry_run MUST include orphan-zero match m_oz in matches_updated, got {dry_rc}")
+            app_rc = ingest.repair_shot_coords(self.db, p_rc, calc_conn=self.db, dry_run=False)
+            self.assertEqual(app_rc["matches_updated"], 1)
+            # Conflicting retired shot 5001 MUST NOT be overwritten, and review MUST be recorded!
+            self.assertAlmostEqual(self.db.execute("SELECT x FROM core.shots WHERE match_id=%s AND provider_shot_key='5001'", (m_ret2,)).fetchone()[0], 88.0, places=2)
+            self.assertEqual(self.db.execute("SELECT count(*) FROM ops.identity_review WHERE reason='CONFLICTING_RETIRED_SHOT_COORD'").fetchone()[0], 1)
+
+            # 18b. R2-P1-4b: load_xmetrics team-switch duplicate A->B MUST credit ONLY team B!
+            m_tsw = self.db.execute("INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-11-25','finished',%s,%s,1,0,'opta') RETURNING id", (cs_id, t_h, t_a)).fetchone()[0]
+            self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id) VALUES ('match','opta','om_tsw',%s)", (m_tsw,))
+            self.db.execute("INSERT INTO ops.family_provenance(match_id,family,provider) VALUES (%s,'team_stats','opta')", (m_tsw,))
+            p_tsw = Path(td) / "xm_tsw.parquet"
+            _write_parquet(p_tsw, {
+                "match_id": ["om_tsw", "om_tsw"],
+                "team_id": ["ot_r3i_h", "ot_r3i_a"],
+                "player_id": ["op_r3i_h", "op_r3i_h"],
+                "xg": [0.70, 0.70], "npxg": [0.70, 0.70], "xgot": [0.50, 0.50],
+            })
+            ingest.load_xmetrics(self.db, p_tsw)
+            self.assertIsNone(
+                self.db.execute("SELECT xg FROM core.team_match_stats WHERE season_id=2025 AND match_id=%s AND team_id=%s", (m_tsw, t_h)).fetchone(),
+                "Stale first team_id MUST NOT receive credited team_xg after player switched to team B!",
+            )
+            self.assertAlmostEqual(
+                self.db.execute("SELECT xg FROM core.team_match_stats WHERE season_id=2025 AND match_id=%s AND team_id=%s", (m_tsw, t_a)).fetchone()[0],
+                0.70, places=3,
+            )
+
+            # 18c. R2-P1-8a: load_lineups cross-batch SQL promotes 11th valid formation_place player whose is_starter was false!
+            m_xb = self.db.execute("INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-11-26','finished',%s,%s,1,0,'opta') RETURNING id", (cs_id, t_h, t_a)).fetchone()[0]
+            self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id) VALUES ('match','opta','om_xb_lu',%s)", (m_xb,))
+            self.db.execute("INSERT INTO core.match_coverage(season_id,match_id) VALUES (2025,%s)", (m_xb,))
+            xb_pids = []
+            for k in range(1, 14):
+                pk = self.db.execute("INSERT INTO core.players(name) VALUES (%s) RETURNING id", (f"XB P{k}",)).fetchone()[0]
+                self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id) VALUES ('player','opta',%s,%s)", (f"op_xb_{k}", pk))
+                xb_pids.append((pk, f"op_xb_{k}"))
+            # Pre-seed 11 rows already in DB: players 1..10 starter=true (fp 1..10), player 11 starter=FALSE (fp 11!), player 12 starter=true (fp NULL)
+            for idx in range(12):
+                pk, opk = xb_pids[idx]
+                fp_v = (idx + 1) if idx < 11 else None
+                is_st_v = False if idx == 10 else True
+                self.db.execute("INSERT INTO core.lineup_players(season_id,match_id,team_id,player_id,is_starter,shirt_number) VALUES (2025,%s,%s,%s,%s,%s)", (m_xb, t_h, pk, is_st_v, idx + 1))
+                self.db.execute("INSERT INTO core.opta_lineup_details(season_id,match_id,team_id,player_id,position,formation_place,minutes_played) VALUES (2025,%s,%s,%s,'Midfielder',%s,90)", (m_xb, t_h, pk, fp_v))
+            # Now load ONLY player 13 (starter=true, fp=NULL -> total 12 starters across batches!)
+            p_xb = Path(td) / "xb_lu.parquet"
+            _write_parquet(p_xb, {
+                "match_id": ["om_xb_lu"], "team_id": ["ot_r3i_h"], "player_id": ["op_xb_13"],
+                "player_name": ["XB P13"], "team_position": ["home"], "position": ["Midfielder"],
+                "shirt_number": [13], "formation_place": [None], "is_starter": [True],
+                "minutes_played": [90], "sub_on_minute": [None],
+            })
+            ingest.load_lineups(self.db, p_xb, {}, {"FRA"})
+            st_cnt = self.db.execute("SELECT count(*) FROM core.lineup_players WHERE season_id=2025 AND match_id=%s AND team_id=%s AND is_starter IS TRUE", (m_xb, t_h)).fetchone()[0]
+            self.assertEqual(st_cnt, 11, f"Cross-batch SQL MUST symmetrically promote valid fp=11 player so starters==11, got {st_cnt}!")
+
+            # 18d. R2-P1-10: Explicit malformed 'sha256:broken' local digest MUST raise PannaIntegrityError; bare legacy label passes!
+            p_dig = Path(td) / "dig.parquet"
+            p_dig.write_bytes(b"PAR1test-digest")
+            with self.assertRaises(sync.PannaIntegrityError):
+                sync._materialize_ephemeral({"release_tag": "opta-latest", "name": "dig.parquet", "path": str(p_dig), "sha256": "sha256:broken"}, Path(td))
+            out_legacy = sync._materialize_ephemeral({"release_tag": "opta-latest", "name": "dig.parquet", "path": str(p_dig), "sha256": "pn36_legacy_tag"}, Path(td))
+            self.assertEqual(out_legacy[0], p_dig)
+
+            # 18e. R2-P2-2b: Bounded LIMIT chunk_size pruning across >1 chunk!
+            model_id = self._seed_xg_model()
+            for sno in range(1, 6):
+                self.db.execute("INSERT INTO agg.shot_xg(season_id,match_id,shot_no,xg,model_id) VALUES (2025,%s,%s,0.12,%s)", (m_oz, 50 + sno, model_id))
+            pruned_5 = xg.prune_orphan_shot_xg(self.db, chunk_size=2)
+            self.assertEqual(pruned_5, 5)
 
 
 if __name__ == "__main__":

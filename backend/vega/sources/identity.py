@@ -566,16 +566,21 @@ def merge_teams(conn, found, columns, *, calc_conn=None):
     if _rebind_reep is not None:
         for gone_tid, kept_tid in zip(drops, keeps):
             _rebind_reep(conn, "team", int(gone_tid), int(kept_tid), reason="team_merged")
-    # PN-77: Queue affected competition_season_ids in ops.dirty_scopes so survivor standings rebuild!
+    # PN-77 + R2-P0-2: Queue ONLY modern rebuild-safe competition_season_ids in ops.dirty_scopes so
+    # calculator.process_dirty NEVER runs STANDINGS_STALE_SQL on <2021 / archive / partially-covered editions!
     if dirty_eds and conn.execute("SELECT to_regclass('ops.dirty_scopes') IS NOT NULL").fetchone()[0]:
-        conn.execute(
-            """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
-               SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e
-               FROM unnest(%s::integer[]) AS e
-               ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
-               SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
-            (dirty_eds,),
-        )
+        from ..panna.reconcile import filter_safe_rebuild_editions
+
+        safe_dirty_eds = filter_safe_rebuild_editions(conn, dirty_eds, agg_conn=calc_conn)
+        if safe_dirty_eds:
+            conn.execute(
+                """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
+                   SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e
+                   FROM unnest(%s::integer[]) AS e
+                   ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
+                   SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
+                (sorted(safe_dirty_eds),),
+            )
     # P0-8: NEVER commit agg.* deletions on a separate calc_conn while `conn` holds an uncommitted tx!
     # Only purge directly here when `conn` is already IDLE (autocommit / outside open tx).
     if calc_conn is not None and drops and conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE:

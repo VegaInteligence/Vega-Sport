@@ -820,15 +820,18 @@ def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[
                             ) = 11
                        )
                        UPDATE core.lineup_players lp
-                       SET is_starter = false
+                       SET is_starter = (
+                         d.formation_place BETWEEN 1 AND 11
+                         AND lower(coalesce(d.position, '')) <> 'substitute'
+                         AND (d.sub_on_minute IS NULL OR d.sub_on_minute <= 0)
+                       )
                        FROM chk, core.opta_lineup_details d
                        WHERE lp.season_id = chk.season_id AND lp.match_id = chk.match_id AND lp.team_id = chk.team_id
                          AND d.season_id = lp.season_id AND d.match_id = lp.match_id AND d.player_id = lp.player_id
-                         AND lp.is_starter IS TRUE
-                         AND (
-                           d.formation_place IS NULL OR d.formation_place NOT BETWEEN 1 AND 11
-                           OR lower(coalesce(d.position, '')) = 'substitute'
-                           OR d.sub_on_minute > 0
+                         AND lp.is_starter IS DISTINCT FROM (
+                           d.formation_place BETWEEN 1 AND 11
+                           AND lower(coalesce(d.position, '')) <> 'substitute'
+                           AND (d.sub_on_minute IS NULL OR d.sub_on_minute <= 0)
                          )""",
                     ([k[0] for k in touched_keys], [k[1] for k in touched_keys], [k[2] for k in touched_keys]),
                 )
@@ -1253,7 +1256,7 @@ def _drain_shots_agg_pending(conn, calc_conn=None, *, chunk_size: int = 200) -> 
             if isinstance(pair, (list, tuple)) and len(pair) == 2:
                 sid_mids.add((int(pair[0]), int(pair[1])))
     agg_pks = _load_agg_table_pks(agg_target)
-    latest_model = _xg_mod._latest(agg_target) if agg_target.execute("SELECT to_regclass('agg.xg_models') IS NOT NULL").fetchone()[0] else None
+    has_xg_models_tbl = bool(agg_target.execute("SELECT to_regclass('agg.xg_models') IS NOT NULL").fetchone()[0])
     deleted = 0
     all_ok = True
     for batch in _chunked(sorted(sid_mids), chunk_size):
@@ -1261,8 +1264,24 @@ def _drain_shots_agg_pending(conn, calc_conn=None, *, chunk_size: int = 200) -> 
         mids = [m for _s, m in batch]
 
         def _do_del(sids_=sids, mids_=mids):
-            target_pairs = list(zip(sids_, mids_))
-            if latest_model is not None and target_pairs:
+            if not sids_:
+                return 0
+            # R2-P1-7: Lock target agg.shot_xg rows PK-ordered FOR UPDATE FIRST, THEN read latest xg_model
+            # and verify staleness INSIDE the same tx under held locks so concurrent xg.refresh can never be wiped!
+            locked_any = agg_target.execute(
+                """SELECT 1 FROM agg.shot_xg sx
+                   WHERE (sx.season_id, sx.match_id) IN (SELECT * FROM unnest(%s::smallint[], %s::integer[]))
+                   ORDER BY sx.season_id, sx.match_id, sx.shot_no
+                   FOR UPDATE""",
+                (sids_, mids_),
+            ).fetchall()
+            if not locked_any:
+                return 0
+            latest_model = _xg_mod._latest(agg_target) if has_xg_models_tbl else None
+            if latest_model is None and has_xg_models_tbl:
+                if agg_target.execute("SELECT EXISTS (SELECT 1 FROM agg.xg_models)").fetchone()[0]:
+                    return 0
+            if latest_model is not None:
                 # Filter out matches whose agg.shot_xg is ALREADY provably fresh under latest_model!
                 params_m = {
                     "model": latest_model[0],
@@ -1721,13 +1740,42 @@ def repair_shot_coords(
                     raw_x, raw_y, raw_gy, raw_gz, thin_feed=(raw_xg is None),
                 )
 
-        ordered_entries = sorted(coords_by_smo.keys(), key=lambda x: (x[1], x[0], x[3], x[2]))
-        summary["matches_scanned"] = len({(s, m) for s, m, _o, _r in ordered_entries})
+        # R2-P1-3b: Group ALL Opta keys for each (season_id, match_id) together so multi-retired-key matches are
+        # ALWAYS evaluated atomically in the same chunk (quarantining conflicting retired coords instead of overwriting)!
+        entries_by_sm: dict[tuple[int, int], list[tuple[str, bool]]] = defaultdict(list)
+        for sid_k, vmid_k, omid_k, is_ret_k in sorted(coords_by_smo.keys(), key=lambda x: (x[1], x[0], x[3], x[2])):
+            entries_by_sm[(sid_k, vmid_k)].append((omid_k, is_ret_k))
+        ordered_sms = sorted(entries_by_sm.keys(), key=lambda x: (x[1], x[0]))
+        summary["matches_scanned"] = len(ordered_sms)
         dry_counted_keys: set[tuple[int, int, str]] = set()
+        dry_updated_sms: set[tuple[int, int]] = set()
 
-        for start in range(0, len(ordered_entries), max(1, int(chunk_size))):
-            chunk_entries = ordered_entries[start:start + max(1, int(chunk_size))]
-            chunk_mids = sorted({m for _s, m, _o, _r in chunk_entries})
+        def _merge_sm_coords(sid_m: int, vmid_m: int, sm_items: list[tuple[str, bool, dict]]) -> tuple[dict[str, tuple], list[str]]:
+            """Return (safe_ev_coords, conflict_ev_ids) for one match; quarantines any conflicting multi-retired event_id."""
+            cur_items = [(o, evm) for o, is_r, evm in sm_items if not is_r]
+            if cur_items:
+                out: dict[str, tuple] = {}
+                for _o, evm in cur_items:
+                    for ev_k, coord_t in evm.items():
+                        out.setdefault(ev_k, coord_t)
+                return out, []
+            by_ev: dict[str, set[tuple]] = defaultdict(set)
+            for _o, _is_r, evm in sm_items:
+                for ev_k, coord_t in evm.items():
+                    by_ev[ev_k].add(coord_t)
+            safe_out: dict[str, tuple] = {}
+            conflicts: list[str] = []
+            for ev_k, coord_set in by_ev.items():
+                if len(coord_set) == 1:
+                    safe_out[ev_k] = next(iter(coord_set))
+                else:
+                    conflicts.append(ev_k)
+            return safe_out, sorted(conflicts)
+
+        for start in range(0, len(ordered_sms), max(1, int(chunk_size))):
+            chunk_sms = ordered_sms[start:start + max(1, int(chunk_size))]
+            chunk_mids = sorted({m for _s, m in chunk_sms})
+            chunk_entries = [(s, m, o, r) for s, m in chunk_sms for o, r in entries_by_sm[(s, m)]]
 
             if dry_run:
                 u_sids: list[int] = []
@@ -1737,13 +1785,10 @@ def repair_shot_coords(
                 u_y: list[float | None] = []
                 u_gy: list[float | None] = []
                 u_gz: list[float | None] = []
-                seen_dry: set[tuple[int, int, str]] = set()
-                for key_smo in chunk_entries:
-                    sid, vmid, _omid, _is_ret = key_smo
-                    for ev_id, (nx, ny, ngy, ngz) in coords_by_smo.pop(key_smo, {}).items():
-                        if (sid, vmid, ev_id) in seen_dry:
-                            continue
-                        seen_dry.add((sid, vmid, ev_id))
+                for sid, vmid in chunk_sms:
+                    sm_items = [(o, r, coords_by_smo.pop((sid, vmid, o, r), {})) for o, r in entries_by_sm[(sid, vmid)]]
+                    safe_map, _confs = _merge_sm_coords(sid, vmid, sm_items)
+                    for ev_id, (nx, ny, ngy, ngz) in safe_map.items():
                         u_sids.append(sid)
                         u_mids.append(vmid)
                         u_keys.append(ev_id)
@@ -1766,6 +1811,8 @@ def repair_shot_coords(
                        GROUP BY 1, 2""",
                     (u_sids, u_mids, u_keys, u_x, u_y, u_gy, u_gz),
                 ).fetchall()
+                for ds_, dm_, dc_ in diff_rows:
+                    dry_updated_sms.add((int(ds_), int(dm_)))
                 summary["matches_updated"] += len(diff_rows)
                 summary["rows_updated"] += sum(int(r[2]) for r in diff_rows)
                 continue
@@ -1811,17 +1858,25 @@ def repair_shot_coords(
 
                 u_sids, u_mids, u_keys, u_x, u_y, u_gy, u_gz = [], [], [], [], [], [], []
                 verified_mids: set[int] = set()
-                seen_live: set[tuple[int, int, str]] = set()
-                for key_smo in chunk_entries:
-                    sid, vmid, omid, is_ret = key_smo
-                    ev_map = coords_by_smo.pop(key_smo, {})
-                    if (not is_ret and (omid, vmid) not in live_cur_pairs) or (is_ret and (omid, vmid) not in live_ret_pairs):
+                for sid, vmid in chunk_sms:
+                    live_sm_items = []
+                    for omid, is_ret in entries_by_sm[(sid, vmid)]:
+                        ev_map = coords_by_smo.pop((sid, vmid, omid, is_ret), {})
+                        if (not is_ret and (omid, vmid) in live_cur_pairs) or (is_ret and (omid, vmid) in live_ret_pairs):
+                            live_sm_items.append((omid, is_ret, ev_map))
+                    if not live_sm_items:
+                        continue
+                    safe_map, conf_evs = _merge_sm_coords(sid, vmid, live_sm_items)
+                    if conf_evs:
+                        record_review(
+                            conn, "match", "opta", f"retired_shot_coord_conflict:{vmid}", f"match:{vmid}",
+                            [vmid], "CONFLICTING_RETIRED_SHOT_COORD",
+                            context=f"season={sid};event_ids={','.join(conf_evs[:10])}"[:500],
+                        )
+                    if not safe_map:
                         continue
                     verified_mids.add(vmid)
-                    for ev_id, (nx, ny, ngy, ngz) in ev_map.items():
-                        if (sid, vmid, ev_id) in seen_live:
-                            continue
-                        seen_live.add((sid, vmid, ev_id))
+                    for ev_id, (nx, ny, ngy, ngz) in safe_map.items():
                         u_sids.append(sid)
                         u_mids.append(vmid)
                         u_keys.append(ev_id)
@@ -1881,10 +1936,12 @@ def repair_shot_coords(
         ).fetchall()
         if orphan_zero_rows:
             if dry_run:
-                # P2-4: Exclude rows already counted in the Parquet pass so dry_run never double-counts!
+                # P2-4 + R2-P2-2a: Exclude rows already counted in Parquet pass AND count orphan-zero matches!
                 rem_zeros = [r for r in orphan_zero_rows if (int(r[0]), int(r[1]), str(r[2])) not in dry_counted_keys]
+                rem_zero_sms = {(int(r[0]), int(r[1])) for r in rem_zeros} - dry_updated_sms
                 summary["sentinel_zeros_nulled"] += len(rem_zeros)
                 summary["rows_updated"] += len(rem_zeros)
+                summary["matches_updated"] += len(rem_zero_sms)
             else:
                 orphan_zero_mids = sorted({int(r[1]) for r in orphan_zero_rows})
                 for start in range(0, len(orphan_zero_mids), max(1, int(chunk_size))):
@@ -2291,9 +2348,9 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
     ]
     total_rows = 0
     written = 0
-    # P1-7: Deduplicate per (sid, vmid, vtid, vpid) keeping last row (matching _copy_upsert _stage_ord DESC)
-    # BEFORE summing into team_xg so duplicate player rows in Parquet are never double-counted!
-    player_xm_contrib: dict[tuple[int, int, int, int], tuple[float | None, float | None, float | None]] = {}
+    # P1-7 + R2-P1-4b: Deduplicate per (sid, vmid, vpid) (matching opta_player_xmetrics PK) keeping last row's
+    # team_id and metrics BEFORE summing into team_xg so duplicate or team-switched player rows never double-credit!
+    player_xm_contrib: dict[tuple[int, int, int], tuple[int, float | None, float | None, float | None]] = {}
     team_xg_omids: dict[tuple[int, int, int], set[str]] = defaultdict(set)
 
     for batch in pf.iter_batches(batch_size=BATCH_SIZE):
@@ -2337,7 +2394,7 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
                     sid_, vmid_, vtid_, vpid_, xg_, npxg_, xgot_, _xa_, _gsaa_, _xgf_ = p_r
                     if vtid_:
                         team_xg_omids[(sid_, vmid_, vtid_)].add(omid)
-                        player_xm_contrib[(sid_, vmid_, vtid_, vpid_)] = (xg_, npxg_, xgot_)
+                        player_xm_contrib[(sid_, vmid_, vpid_)] = (vtid_, xg_, npxg_, xgot_)
                 if not xm_rows:
                     continue
                 written += _copy_upsert(
@@ -2402,7 +2459,7 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
                     )
 
     team_xg: dict[tuple[int, int, int], list[float | None]] = {}
-    for (sid_, vmid_, vtid_, _vpid_), (xg_, npxg_, xgot_) in player_xm_contrib.items():
+    for (sid_, vmid_, _vpid_), (vtid_, xg_, npxg_, xgot_) in player_xm_contrib.items():
         tk = (sid_, vmid_, vtid_)
         # PN-82 / OP-05: Track None vs 0.0 per metric so all-NULL player metrics never fabricate 0.0!
         acc = team_xg.setdefault(tk, [None, None, None])

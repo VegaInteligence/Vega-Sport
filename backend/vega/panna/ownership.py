@@ -1654,12 +1654,18 @@ def _collect_player_sid_mids(cur, pid: int) -> dict[int, list[int]]:
            UNION
            SELECT season_id, match_id FROM core.match_events WHERE player_id = %s
            UNION
+           SELECT season_id, match_id FROM core.match_events WHERE related_player_id = %s
+           UNION
            SELECT season_id, match_id FROM core.shots WHERE player_id = %s
            UNION
            SELECT season_id, match_id FROM core.shots WHERE keeper_id = %s
            UNION
+           SELECT season_id, match_id FROM core.fbref_shots WHERE player_id = %s
+           UNION
+           SELECT season_id, match_id FROM core.understat_shots WHERE player_id = %s
+           UNION
            SELECT season_id, match_id FROM core.match_actions WHERE player_id = %s""",
-        (pid,) * 14,
+        (pid,) * 17,
     ).fetchall()
     return _group_by_season([(int(s), int(m)) for s, m in rows])
 
@@ -2208,33 +2214,75 @@ def _cleanup_wrong_homonym_tm_history_tx(
                 (from_pid,),
             )
 
-    # player_transfers: deduplicate on BOTH partial unique index (player_id, source_key) AND natural fields!
+    # player_transfers: coalesce matching source_key rows, NEVER drop distinct non-NULL source_keys via natural fallback!
     if cur.execute("SELECT to_regclass('core.player_transfers') IS NOT NULL").fetchone()[0]:
         if can_move:
-            has_skey = bool(
+            pt_cols = {
+                str(r[0])
+                for r in cur.execute(
+                    """SELECT column_name FROM information_schema.columns
+                       WHERE table_schema = 'core' AND table_name = 'player_transfers'"""
+                ).fetchall()
+            }
+            has_skey = "source_key" in pt_cols
+            if has_skey:
+                coalesce_cols = [
+                    c for c in (
+                        "transfer_date", "from_team_id", "to_team_id", "kind", "fee_eur",
+                        "season_label", "from_provider_club", "to_provider_club",
+                        "market_value_eur", "contract_until",
+                    )
+                    if c in pt_cols
+                ]
+                if coalesce_cols:
+                    set_sql = sql.SQL(", ").join(
+                        sql.SQL("{c} = coalesce(t.{c}, f.{c})").format(c=sql.Identifier(c))
+                        for c in coalesce_cols
+                    )
+                    cur.execute(
+                        sql.SQL(
+                            """UPDATE core.player_transfers t
+                               SET {sets}, updated_at = now()
+                               FROM core.player_transfers f
+                               WHERE t.player_id = %s AND t.source = 'transfermarkt'
+                                 AND f.player_id = %s AND f.source = 'transfermarkt'
+                                 AND f.source_key IS NOT NULL AND t.source_key = f.source_key"""
+                        ).format(sets=set_sql),
+                        (to_pid, from_pid),
+                    )
                 cur.execute(
-                    """SELECT EXISTS (
-                         SELECT 1 FROM information_schema.columns
-                         WHERE table_schema = 'core' AND table_name = 'player_transfers' AND column_name = 'source_key'
-                       )"""
-                ).fetchone()[0]
-            )
-            skey_clause = "(f.source_key IS NOT NULL AND t.source_key = f.source_key) OR " if has_skey else ""
-            cur.execute(
-                f"""DELETE FROM core.player_transfers f
-                    WHERE f.player_id = %s AND f.source = 'transfermarkt'
-                      AND EXISTS (
-                        SELECT 1 FROM core.player_transfers t
-                        WHERE t.player_id = %s AND t.source = 'transfermarkt'
-                          AND ({skey_clause}(
-                            t.transfer_date IS NOT DISTINCT FROM f.transfer_date
-                            AND t.from_team_id IS NOT DISTINCT FROM f.from_team_id
-                            AND t.to_team_id IS NOT DISTINCT FROM f.to_team_id
-                            AND t.kind IS NOT DISTINCT FROM f.kind
-                          ))
-                      )""",
-                (from_pid, to_pid),
-            )
+                    """DELETE FROM core.player_transfers f
+                       WHERE f.player_id = %s AND f.source = 'transfermarkt'
+                         AND EXISTS (
+                           SELECT 1 FROM core.player_transfers t
+                           WHERE t.player_id = %s AND t.source = 'transfermarkt'
+                             AND (
+                               (f.source_key IS NOT NULL AND t.source_key = f.source_key)
+                               OR (
+                                 (f.source_key IS NULL OR t.source_key IS NULL)
+                                 AND t.transfer_date IS NOT DISTINCT FROM f.transfer_date
+                                 AND t.from_team_id IS NOT DISTINCT FROM f.from_team_id
+                                 AND t.to_team_id IS NOT DISTINCT FROM f.to_team_id
+                                 AND t.kind IS NOT DISTINCT FROM f.kind
+                               )
+                             )
+                         )""",
+                    (from_pid, to_pid),
+                )
+            else:
+                cur.execute(
+                    """DELETE FROM core.player_transfers f
+                       WHERE f.player_id = %s AND f.source = 'transfermarkt'
+                         AND EXISTS (
+                           SELECT 1 FROM core.player_transfers t
+                           WHERE t.player_id = %s AND t.source = 'transfermarkt'
+                             AND t.transfer_date IS NOT DISTINCT FROM f.transfer_date
+                             AND t.from_team_id IS NOT DISTINCT FROM f.from_team_id
+                             AND t.to_team_id IS NOT DISTINCT FROM f.to_team_id
+                             AND t.kind IS NOT DISTINCT FROM f.kind
+                         )""",
+                    (from_pid, to_pid),
+                )
             cur.execute(
                 "UPDATE core.player_transfers SET player_id = %s, updated_at = now() WHERE player_id = %s AND source = 'transfermarkt'",
                 (to_pid, from_pid),
@@ -2266,6 +2314,32 @@ def _cleanup_wrong_homonym_tm_history_tx(
         else:
             cur.execute(
                 "DELETE FROM core.player_injuries WHERE player_id = %s AND source = 'transfermarkt'",
+                (from_pid,),
+            )
+
+    # R2-P0-4: Also move/delete Transfermarkt core.player_suspensions so wrong-homonym bans never leak via api.player_suspensions!
+    if cur.execute("SELECT to_regclass('core.player_suspensions') IS NOT NULL").fetchone()[0]:
+        if can_move:
+            cur.execute(
+                """DELETE FROM core.player_suspensions f
+                   WHERE f.player_id = %s AND f.source = 'transfermarkt'
+                     AND EXISTS (
+                       SELECT 1 FROM core.player_suspensions t
+                       WHERE t.player_id = %s AND t.source = 'transfermarkt'
+                         AND t.start_date IS NOT DISTINCT FROM f.start_date
+                         AND t.end_date IS NOT DISTINCT FROM f.end_date
+                         AND t.competition_code IS NOT DISTINCT FROM f.competition_code
+                         AND t.label IS NOT DISTINCT FROM f.label
+                     )""",
+                (from_pid, to_pid),
+            )
+            cur.execute(
+                "UPDATE core.player_suspensions SET player_id = %s, updated_at = now() WHERE player_id = %s AND source = 'transfermarkt'",
+                (to_pid, from_pid),
+            )
+        else:
+            cur.execute(
+                "DELETE FROM core.player_suspensions WHERE player_id = %s AND source = 'transfermarkt'",
                 (from_pid,),
             )
 
@@ -2529,7 +2603,7 @@ def _scan_opta_shots_for_omids(
     omid_to_okeys: dict[str, set[str]],
 ) -> tuple[set[str], dict[str, list[tuple]], dict[str, dict[str, str | None]]]:
     """Read ONLY target joint-match rows from `opta_shot_events.parquet` matching `ingest.py:load_shot_events` (PN-70)."""
-    from .ingest import _map_body_part, _map_shot_outcome, _map_situation
+    from .ingest import _map_body_part, _map_shot_outcome, _map_situation, _norm_shot_event_id
 
     present: set[str] = set()
     rows_by_omid: dict[str, list[tuple]] = defaultdict(list)
@@ -2546,7 +2620,7 @@ def _scan_opta_shots_for_omids(
                 continue
             present.add(omid)
             op_pid = safe_str(cols["player_id"][i]) if "player_id" in cols else None
-            ev_id = safe_str(cols["event_id"][i]) if "event_id" in cols else None
+            ev_id = _norm_shot_event_id(cols["event_id"][i]) if "event_id" in cols else None
             if ev_id is not None:
                 ev_owners[omid][ev_id] = op_pid
             if op_pid not in omid_to_okeys[omid]:
@@ -3179,17 +3253,21 @@ def _apply_joint_opta_parquet_tx(
             )
             existing_evids: set[int] = set()
             used_ordinals: set[int] = set()
+            anchor_chron: list[tuple[tuple[int, int, int], int]] = []
             max_ord = -1
-            for e_ev, e_ord in cur.execute(
-                "SELECT event_id, ordinal FROM core.match_actions WHERE season_id = %s AND match_id = %s",
+            for e_ev, e_ord, e_per, e_min, e_sec in cur.execute(
+                "SELECT event_id, ordinal, period_code, minute, second FROM core.match_actions WHERE season_id = %s AND match_id = %s",
                 (j_sid, j_mid),
             ).fetchall():
                 if e_ev is not None:
                     existing_evids.add(int(e_ev))
                 if e_ord is not None:
-                    used_ordinals.add(int(e_ord))
-                    if int(e_ord) > max_ord:
-                        max_ord = int(e_ord)
+                    o_i = int(e_ord)
+                    used_ordinals.add(o_i)
+                    if o_i > max_ord:
+                        max_ord = o_i
+                    if e_per is not None or e_min is not None:
+                        anchor_chron.append(((_opt_num(e_per), _opt_num(e_min), _opt_num(e_sec)), o_i))
             # Chronologically sort candidate rows and preserve exact prior ordinal per matched event_id
             sorted_pq_ma = sorted(
                 jp["pq_ma"],
@@ -3212,9 +3290,9 @@ def _apply_joint_opta_parquet_tx(
                     p_ord = prior_ev_ordinals.get(int(ev_id))
                     if p_ord is not None and p_ord not in used_ordinals and p_ord not in reserved_ordinals:
                         reserved_ordinals.add(p_ord)
+                        anchor_chron.append(((_opt_num(r[8]), _opt_num(r[9]), _opt_num(r[10])), p_ord))
                 filtered_pq_ma.append(r)
-            spare_freed = [o for o in freed_ordinals if o not in used_ordinals and o not in reserved_ordinals]
-            spare_idx = 0
+            spare_freed = sorted(o for o in freed_ordinals if o not in used_ordinals and o not in reserved_ordinals)
             ma_insert_rows: list[tuple] = []
             for r in filtered_pq_ma:
                 ev_id, otid, op_pid, x, y, end_x, end_y, type_code, period_code, minute, second, outcome_code, qualifiers = r
@@ -3226,17 +3304,23 @@ def _apply_joint_opta_parquet_tx(
                     if p_ord is not None and p_ord not in used_ordinals:
                         ord_val = p_ord
                 if ord_val is None:
-                    while spare_idx < len(spare_freed) and spare_freed[spare_idx] in used_ordinals:
-                        spare_idx += 1
-                    if spare_idx < len(spare_freed):
-                        ord_val = spare_freed[spare_idx]
-                        spare_idx += 1
-                    else:
+                    # R2-P2-3: Match freed slot chronologically against surrounding 3rd-party/matched anchors!
+                    r_ck = (_opt_num(period_code), _opt_num(minute), _opt_num(second))
+                    lo_ord = max((ao for ack, ao in anchor_chron if ack <= r_ck), default=-1)
+                    hi_ord = min((ao for ack, ao in anchor_chron if ack > r_ck), default=None)
+                    for cand_o in spare_freed:
+                        if cand_o in used_ordinals:
+                            continue
+                        if cand_o > lo_ord and (hi_ord is None or cand_o < hi_ord):
+                            ord_val = cand_o
+                            break
+                    if ord_val is None:
                         max_ord += 1
                         while max_ord in used_ordinals:
                             max_ord += 1
                         ord_val = max_ord
                 used_ordinals.add(ord_val)
+                anchor_chron.append(((_opt_num(period_code), _opt_num(minute), _opt_num(second)), ord_val))
                 ma_insert_rows.append((
                     ev_id, j_mid, ord_val, vtid, vpid, x, y, end_x, end_y,
                     j_sid, type_code, period_code, minute, second, outcome_code,
@@ -3550,7 +3634,16 @@ def _sweep_residual_unindexed_refs(
         for d_pid in sorted(stale_en_dups):
             en_by_canon[merge_map[d_pid]].append(d_pid)
         for canon_pid, en_dups in sorted(en_by_canon.items()):
-            lock_en_pids = sorted({canon_pid, *en_dups})
+            # R2-P2-1: Include ALL intermediate hops B along A -> B -> C so live chain verification never stops early!
+            hop_pids: set[int] = {canon_pid, *en_dups}
+            for d_p in en_dups:
+                cur_hop = db_merged.get(d_p)
+                seen_h = {d_p}
+                while cur_hop is not None and cur_hop not in seen_h:
+                    hop_pids.add(int(cur_hop))
+                    seen_h.add(int(cur_hop))
+                    cur_hop = db_merged.get(int(cur_hop))
+            lock_en_pids = sorted(hop_pids)
             for attempt in range(2):
                 try:
                     with conn.transaction():
@@ -5079,9 +5172,10 @@ def _repair_player_ownership_impl(
                                         elif (
                                             c_rec.get("dob") is not None
                                             and c_rec.get("tm_dob") is not None
-                                            and _dobs_compatible(c_rec["dob"], c_rec["tm_dob"], strong_name=True)
+                                            and abs((c_rec["dob"] - c_rec["tm_dob"]).days) <= 1
                                         ):
-                                            # P1-3: Clear disproved wrong-homonym DOB when k_v has NULL DOB!
+                                            # P1-3 + R2-P1-6: Clear disproved wrong-homonym DOB when k_v has NULL DOB
+                                            # ONLY when c_rec.dob matches tm_dob within <=1 day (never Jan-1 heuristic)!
                                             cur.execute(
                                                 "UPDATE core.players SET birth_date = NULL, updated_at = now() WHERE id = %s",
                                                 (c_pid,),
@@ -5464,8 +5558,8 @@ def _repair_player_ownership_impl(
             if p1_owns and not p2_owns:
                 if dry_run and p2 in used_hijack_c:
                     continue
-                pm_kh2, pm_kv2, pm_kh2_indep = _p2_plan_pitch_overlap(p2, r2, k2, k1)
-                if _pass2_pitch_overlap_blocks(r2, k2, k1, pm_kh2, pm_kv2):
+                _pm_kh2_all, pm_kv2, pm_kh2_indep = _p2_plan_pitch_overlap(p2, r2, k2, k1)
+                if _pass2_pitch_overlap_blocks(r2, k2, k1, pm_kh2_indep, pm_kv2):
                     continue
                 cand_ok2, _wrong_tm2 = _p2_cand_owns_ckey(r2, k2, k1, pm_kh2_indep, pm_kv2)
                 if _player_absent_from_match(r2, mid):
@@ -5489,8 +5583,8 @@ def _repair_player_ownership_impl(
             elif p2_owns and not p1_owns:
                 if dry_run and p1 in used_hijack_c:
                     continue
-                pm_kh1, pm_kv1, pm_kh1_indep = _p2_plan_pitch_overlap(p1, r1, k1, k2)
-                if _pass2_pitch_overlap_blocks(r1, k1, k2, pm_kh1, pm_kv1):
+                _pm_kh1_all, pm_kv1, pm_kh1_indep = _p2_plan_pitch_overlap(p1, r1, k1, k2)
+                if _pass2_pitch_overlap_blocks(r1, k1, k2, pm_kh1_indep, pm_kv1):
                     continue
                 cand_ok1, _wrong_tm1 = _p2_cand_owns_ckey(r1, k1, k2, pm_kh1_indep, pm_kv1)
                 if _player_absent_from_match(r1, mid):
@@ -5702,7 +5796,7 @@ def _repair_player_ownership_impl(
                                             )
                                             pm_ov2 = (l_kh_all, l_kv_all, l_kh_indep)
                                             p2_live_ov_cache[ov_k2] = pm_ov2
-                                        if _pass2_pitch_overlap_blocks(live_c_anc, ckey, wkey, pm_ov2[0], pm_ov2[1]):
+                                        if _pass2_pitch_overlap_blocks(live_c_anc, ckey, wkey, pm_ov2[2], pm_ov2[1]):
                                             continue
                                     live_cand_ok, live_wrong_tm_w = _p2_cand_owns_ckey(live_c_anc, ckey, wkey, pm_ov2[2], pm_ov2[1])
                                     if not live_cand_ok:
@@ -8366,18 +8460,24 @@ def repair_stranded_merged_pfo(conn, *, dry_run: bool = False) -> dict:
 
     for src, dup_spid, dup_pid, raw_surv, dup_pfo_dob in merged_rows:
         dup_pid = int(dup_pid)
-        surv_pid = _root(raw_surv)
+        is_tm_src = "transfermarkt" in (src or "").lower()
+        chain_hops: set[int] = {dup_pid}
+        cur_p = int(raw_surv)
+        while cur_p in db_merged and cur_p not in chain_hops:
+            chain_hops.add(cur_p)
+            cur_p = int(db_merged[cur_p])
+        surv_pid = cur_p
         if surv_pid == dup_pid:
             summary["skipped"] += 1
             continue
 
-        # Discover if survivor currently holds a different observation whose TM key belongs to another active player
+        # Discover if survivor currently holds a different TM observation whose TM key belongs to another active player
         surv_pfo_pre = conn.execute(
             "SELECT source_player_id, birth_date FROM core.player_fact_observations WHERE source = %s AND player_id = %s",
             (src, surv_pid),
         ).fetchone()
         other_pid = None
-        if surv_pfo_pre and surv_pfo_pre[0] != dup_spid:
+        if is_tm_src and surv_pfo_pre and surv_pfo_pre[0] != dup_spid:
             o_row = conn.execute(
                 """SELECT pi.entity_id
                    FROM core.provider_ids pi
@@ -8392,22 +8492,28 @@ def repair_stranded_merged_pfo(conn, *, dry_run: bool = False) -> dict:
                 other_pid = int(o_row[0])
 
         if dry_run:
-            cur_surv_tms = {
-                str(r[0])
-                for r in conn.execute(
-                    "SELECT provider_key FROM core.provider_ids WHERE entity_type='player' AND provider='transfermarkt' AND entity_id=%s AND is_current",
-                    (surv_pid,),
-                ).fetchall()
-            }
-            if surv_pfo_pre is None or (str(dup_spid) in cur_surv_tms and str(surv_pfo_pre[0]) not in cur_surv_tms):
+            if surv_pfo_pre is None:
                 summary["repaired"] += 1
+            elif is_tm_src:
+                cur_surv_tms = {
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT provider_key FROM core.provider_ids WHERE entity_type='player' AND provider='transfermarkt' AND entity_id=%s AND is_current",
+                        (surv_pid,),
+                    ).fetchall()
+                }
+                if str(dup_spid) in cur_surv_tms and str(surv_pfo_pre[0]) not in cur_surv_tms:
+                    summary["repaired"] += 1
+                else:
+                    summary["skipped"] += 1
             else:
                 summary["skipped"] += 1
             continue
 
         for _lock_round in range(2):
-            lock_ids = sorted({p for p in (surv_pid, dup_pid, other_pid) if p is not None})
+            lock_ids = sorted({p for p in (surv_pid, dup_pid, *chain_hops, other_pid) if p is not None})
             need_relock = False
+            tx_skipped = False
             with conn.transaction():
                 with conn.cursor() as cur:
                     live = {
@@ -8417,126 +8523,153 @@ def repair_stranded_merged_pfo(conn, *, dry_run: bool = False) -> dict:
                             (lock_ids,),
                         ).fetchall()
                     }
+                    # R2-P0-3: Verify dup_pid's live merged_into chain ACTUALLY resolves to surv_pid (and surv_pid is active)!
                     if surv_pid not in live or live[surv_pid][0] is not None or dup_pid not in live or live[dup_pid][0] is None:
-                        summary["skipped"] += 1
-                        break
-                    if not cur.execute(
+                        tx_skipped = True
+                    else:
+                        nxt_c = live[dup_pid][0]
+                        seen_c = {dup_pid}
+                        while nxt_c is not None and nxt_c != surv_pid and nxt_c in live and nxt_c not in seen_c:
+                            seen_c.add(int(nxt_c))
+                            nxt_c = live[int(nxt_c)][0]
+                        if nxt_c != surv_pid:
+                            tx_skipped = True
+                    if not tx_skipped and not cur.execute(
                         "SELECT 1 FROM core.player_fact_observations WHERE source = %s AND source_player_id = %s AND player_id = %s",
                         (src, dup_spid, dup_pid),
                     ).fetchone():
-                        summary["skipped"] += 1
-                        break
+                        tx_skipped = True
 
-                    surv_pfo = cur.execute(
-                        "SELECT source_player_id, birth_date FROM core.player_fact_observations WHERE source = %s AND player_id = %s",
-                        (src, surv_pid),
-                    ).fetchone()
-                    cur_surv_tms = {
-                        str(r[0])
-                        for r in cur.execute(
-                            "SELECT provider_key FROM core.provider_ids WHERE entity_type='player' AND provider='transfermarkt' AND entity_id=%s AND is_current",
-                            (surv_pid,),
-                        ).fetchall()
-                    }
-                    touched_pids = {surv_pid, dup_pid}
-                    if surv_pfo is None:
-                        cur.execute(
-                            "UPDATE core.player_fact_observations SET player_id = %s WHERE source = %s AND source_player_id = %s AND player_id = %s",
-                            (surv_pid, src, dup_spid, dup_pid),
-                        )
-                    elif str(dup_spid) in cur_surv_tms and str(surv_pfo[0]) not in cur_surv_tms:
-                        stale_spid, stale_dob = str(surv_pfo[0]), surv_pfo[1]
-                        # P0-3: Re-verify active TM holder of stale_spid UNDER LOCK (re-lock sorted if holder changed!)
-                        live_o_row = cur.execute(
-                            """SELECT pi.entity_id
-                               FROM core.provider_ids pi
-                               JOIN core.players p ON p.id = pi.entity_id AND p.merged_into IS NULL
-                               WHERE pi.entity_type = 'player' AND pi.provider = 'transfermarkt'
-                                 AND pi.provider_key = %s AND pi.is_current AND pi.entity_id <> %s
-                               ORDER BY pi.entity_id
-                               LIMIT 1""",
-                            (stale_spid, surv_pid),
+                    if not tx_skipped:
+                        surv_pfo = cur.execute(
+                            "SELECT source_player_id, birth_date FROM core.player_fact_observations WHERE source = %s AND player_id = %s",
+                            (src, surv_pid),
                         ).fetchone()
-                        live_other_pid = int(live_o_row[0]) if live_o_row else None
-                        if live_other_pid is not None and live_other_pid not in live:
-                            other_pid = live_other_pid
-                            need_relock = True
-                            break
-                        moved_stale = False
-                        if live_other_pid is not None and live.get(live_other_pid, (True, None))[0] is None:
-                            other_has_src = cur.execute(
-                                "SELECT EXISTS (SELECT 1 FROM core.player_fact_observations WHERE source = %s AND player_id = %s)",
-                                (src, live_other_pid),
-                            ).fetchone()[0]
-                            if not other_has_src:
+                        cur_surv_tms = (
+                            {
+                                str(r[0])
+                                for r in cur.execute(
+                                    "SELECT provider_key FROM core.provider_ids WHERE entity_type='player' AND provider='transfermarkt' AND entity_id=%s AND is_current",
+                                    (surv_pid,),
+                                ).fetchall()
+                            }
+                            if is_tm_src
+                            else set()
+                        )
+                        touched_pids = {surv_pid, dup_pid}
+                        if surv_pfo is None:
+                            cur.execute(
+                                "UPDATE core.player_fact_observations SET player_id = %s WHERE source = %s AND source_player_id = %s AND player_id = %s",
+                                (surv_pid, src, dup_spid, dup_pid),
+                            )
+                        elif is_tm_src and str(dup_spid) in cur_surv_tms and str(surv_pfo[0]) not in cur_surv_tms:
+                            stale_spid, stale_dob = str(surv_pfo[0]), surv_pfo[1]
+                            # P0-3 + R2-P0-3: Re-verify active TM holder of stale_spid UNDER LOCK (re-lock sorted on next round!)
+                            live_o_row = cur.execute(
+                                """SELECT pi.entity_id
+                                   FROM core.provider_ids pi
+                                   JOIN core.players p ON p.id = pi.entity_id AND p.merged_into IS NULL
+                                   WHERE pi.entity_type = 'player' AND pi.provider = 'transfermarkt'
+                                     AND pi.provider_key = %s AND pi.is_current AND pi.entity_id <> %s
+                                   ORDER BY pi.entity_id
+                                   LIMIT 1""",
+                                (stale_spid, surv_pid),
+                            ).fetchone()
+                            live_other_pid = int(live_o_row[0]) if live_o_row else None
+                            if live_other_pid is not None and live_other_pid not in live:
+                                other_pid = live_other_pid
+                                need_relock = True
+                            else:
+                                moved_stale = False
+                                if live_other_pid is not None and live.get(live_other_pid, (True, None))[0] is None:
+                                    other_has_src = cur.execute(
+                                        "SELECT EXISTS (SELECT 1 FROM core.player_fact_observations WHERE source = %s AND player_id = %s)",
+                                        (src, live_other_pid),
+                                    ).fetchone()[0]
+                                    if not other_has_src:
+                                        cur.execute(
+                                            "UPDATE core.player_fact_observations SET player_id = %s WHERE source = %s AND source_player_id = %s AND player_id = %s",
+                                            (live_other_pid, src, stale_spid, surv_pid),
+                                        )
+                                        touched_pids.add(live_other_pid)
+                                        moved_stale = True
+                                if not moved_stale:
+                                    cur.execute(
+                                        "DELETE FROM core.player_fact_observations WHERE source = %s AND source_player_id = %s AND player_id = %s",
+                                        (src, stale_spid, surv_pid),
+                                    )
                                 cur.execute(
                                     "UPDATE core.player_fact_observations SET player_id = %s WHERE source = %s AND source_player_id = %s AND player_id = %s",
-                                    (live_other_pid, src, stale_spid, surv_pid),
+                                    (surv_pid, src, dup_spid, dup_pid),
                                 )
-                                touched_pids.add(live_other_pid)
-                                moved_stale = True
-                        if not moved_stale:
-                            cur.execute(
-                                "DELETE FROM core.player_fact_observations WHERE source = %s AND source_player_id = %s AND player_id = %s",
-                                (src, stale_spid, surv_pid),
-                            )
-                        cur.execute(
-                            "UPDATE core.player_fact_observations SET player_id = %s WHERE source = %s AND source_player_id = %s AND player_id = %s",
-                            (surv_pid, src, dup_spid, dup_pid),
-                        )
-                        # P0-2 + P0-3: Strictly bound wrong-era history deletion to impossible pre-career dates
-                        # (< surv_dob + 10y) when stale homonym is strictly >2y older than survivor, under GUC!
-                        surv_dob = live[surv_pid][1] or dup_pfo_dob
-                        if surv_dob is not None and stale_dob is not None and (surv_dob - stale_dob).days > 730:
-                            cur.execute("SET LOCAL vega.allow_history_delete = 'on'")
-                            cutoff = date(surv_dob.year + 10, 1, 1)
-                            cur.execute(
-                                "DELETE FROM core.player_market_values WHERE player_id = %s AND source = 'transfermarkt' AND valued_at < %s",
-                                (surv_pid, cutoff),
-                            )
-                            cur.execute(
-                                "DELETE FROM core.player_transfers WHERE player_id = %s AND source = 'transfermarkt' AND transfer_date < %s",
-                                (surv_pid, cutoff),
-                            )
-                            cur.execute(
-                                "DELETE FROM core.player_contracts WHERE player_id = %s AND source = 'transfermarkt' AND start_date < %s",
-                                (surv_pid, cutoff),
-                            )
-                            cur.execute(
-                                "DELETE FROM core.player_injuries WHERE player_id = %s AND source = 'transfermarkt' AND start_date < %s",
-                                (surv_pid, cutoff),
-                            )
-                    else:
-                        summary["skipped"] += 1
-                        break
+                                # P0-2 + P0-3 + R2-P0-4: Strictly bound wrong-era TM history deletion (incl. player_suspensions!)
+                                # to impossible pre-career dates (< surv_dob + 10y) when stale homonym is >2y older than survivor!
+                                surv_dob = live[surv_pid][1] or dup_pfo_dob
+                                if surv_dob is not None and stale_dob is not None and (surv_dob - stale_dob).days > 730:
+                                    cur.execute("SET LOCAL vega.allow_history_delete = 'on'")
+                                    cutoff = date(surv_dob.year + 10, 1, 1)
+                                    cur.execute(
+                                        "DELETE FROM core.player_market_values WHERE player_id = %s AND source = 'transfermarkt' AND valued_at < %s",
+                                        (surv_pid, cutoff),
+                                    )
+                                    cur.execute(
+                                        "DELETE FROM core.player_transfers WHERE player_id = %s AND source = 'transfermarkt' AND transfer_date < %s",
+                                        (surv_pid, cutoff),
+                                    )
+                                    cur.execute(
+                                        "DELETE FROM core.player_contracts WHERE player_id = %s AND source = 'transfermarkt' AND start_date < %s",
+                                        (surv_pid, cutoff),
+                                    )
+                                    cur.execute(
+                                        "DELETE FROM core.player_injuries WHERE player_id = %s AND source = 'transfermarkt' AND start_date < %s",
+                                        (surv_pid, cutoff),
+                                    )
+                                    if cur.execute("SELECT to_regclass('core.player_suspensions') IS NOT NULL").fetchone()[0]:
+                                        cur.execute(
+                                            "DELETE FROM core.player_suspensions WHERE player_id = %s AND source = 'transfermarkt' AND start_date < %s",
+                                            (surv_pid, cutoff),
+                                        )
+                        else:
+                            tx_skipped = True
 
-                    # P0-3: Resolve ONLY reviews specifically referencing this PFO conflict (never unrelated history conflicts!)
-                    cur.execute(
-                        """UPDATE ops.identity_review
-                           SET status = 'linked',
-                               resolved_entity_id = %s,
-                               resolved_by = 'repair_stranded_merged_pfo',
-                               resolved_at = now(),
-                               updated_at = now()
-                           WHERE entity_type = 'player'
-                             AND reason = 'CONFLICTING_HISTORY_VALUE'
-                             AND status = 'pending'
-                             AND (
-                               provider_key = %s
-                               OR (
-                                 candidate_entity_ids @> %s::integer[]
-                                 AND (
-                                   provider_key LIKE 'pfo_conflict:%%'
-                                   OR coalesce(context, '') ILIKE '%%player_fact_observations%%'
-                                 )
-                               )
-                             )""",
-                        (surv_pid, f"pfo_conflict:{dup_pid}", sorted([surv_pid, dup_pid])),
-                    )
-                    _bump_invalidation_tx(cur, pids=touched_pids, queue_dirty=False)
-                    summary["repaired"] += 1
-            if not need_relock:
-                break
+                        if not tx_skipped and not need_relock:
+                            # R2-P0-3: Close pfo_conflict:{dup_pid} ONLY when NO observation rows remain stranded on dup_pid!
+                            rem_pfo = cur.execute(
+                                "SELECT EXISTS (SELECT 1 FROM core.player_fact_observations WHERE player_id = %s)",
+                                (dup_pid,),
+                            ).fetchone()[0]
+                            if not rem_pfo:
+                                cur.execute(
+                                    """UPDATE ops.identity_review
+                                       SET status = 'linked',
+                                           resolved_entity_id = %s,
+                                           resolved_by = 'repair_stranded_merged_pfo',
+                                           resolved_at = now(),
+                                           updated_at = now()
+                                       WHERE entity_type = 'player'
+                                         AND reason = 'CONFLICTING_HISTORY_VALUE'
+                                         AND status = 'pending'
+                                         AND (
+                                           provider_key = %s
+                                           OR (
+                                             candidate_entity_ids @> %s::integer[]
+                                             AND (
+                                               provider_key LIKE 'pfo_conflict:%%'
+                                               OR coalesce(context, '') ILIKE '%%player_fact_observations%%'
+                                             )
+                                           )
+                                         )""",
+                                    (surv_pid, f"pfo_conflict:{dup_pid}", sorted([surv_pid, dup_pid])),
+                                )
+                            _bump_invalidation_tx(cur, pids=touched_pids, queue_dirty=False)
+                            summary["repaired"] += 1
+            if need_relock:
+                if _lock_round == 1:
+                    summary["skipped"] += 1
+                continue
+            if tx_skipped:
+                summary["skipped"] += 1
+            break
     return summary
 
 
@@ -8723,51 +8856,67 @@ def merge_reep_zero_fact_stubs(
             continue
 
         lock_pids = sorted((o_pid, stub_pid))
-        # P1-1: Discover & lock o_pid's core.matches in ascending order BEFORE core.players (universal lock order)!
+        # P1-1 + R2-P1-5: Discover & lock o_pid's core.matches ascending BEFORE core.players (re-locking if a match arrived)!
         pre_by_s = _collect_player_sid_mids(conn, o_pid)
         lock_mids = sorted({int(m) for ms in (pre_by_s or {}).values() for m in ms})
         asset_key = f"reep_stub:{o_pid}:{stub_pid}:{uuid.uuid4().hex[:8]}"
         merged_tx = False
-        with conn.transaction():
-            with conn.cursor() as cur:
-                if lock_mids:
-                    cur.execute("SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE", (lock_mids,))
-                cur.execute("SELECT id FROM core.players WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE", (lock_pids,))
-                ok_live, fill_dob = _stub_pair_passes_gates(cur, o_pid, stub_pid, okey, tm_key)
-                if not ok_live:
+        for _relock in range(2):
+            need_m_relock = False
+            tx_skipped_st = False
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    if lock_mids:
+                        cur.execute("SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE", (lock_mids,))
+                    cur.execute("SELECT id FROM core.players WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE", (lock_pids,))
+                    live_by_s = _collect_player_sid_mids(cur, o_pid)
+                    live_mids = {int(m) for ms in (live_by_s or {}).values() for m in ms}
+                    if not live_mids.issubset(lock_mids):
+                        lock_mids = sorted(set(lock_mids) | live_mids)
+                        need_m_relock = True
+                    else:
+                        ok_live, fill_dob = _stub_pair_passes_gates(cur, o_pid, stub_pid, okey, tm_key)
+                        if not ok_live:
+                            tx_skipped_st = True
+                        else:
+                            dup_by_s = _merge_player_full(
+                                cur, o_pid, stub_pid, other_core_ops_fks,
+                                prefer_dup_opta=True, pitch_side="canon",
+                            )
+                            if fill_dob is not None:
+                                cur.execute(
+                                    "UPDATE core.players SET birth_date = %s, updated_at = now() WHERE id = %s AND birth_date IS NULL",
+                                    (fill_dob, stub_pid),
+                                )
+                            touched_mids = {int(m) for ms in (dup_by_s or {}).values() for m in ms}
+                            touched_seasons = {int(s) for s in (dup_by_s or {})}
+                            touched_eds: set[int] = set()
+                            if touched_mids:
+                                touched_eds = {
+                                    int(r[0])
+                                    for r in cur.execute(
+                                        "SELECT DISTINCT competition_season_id FROM core.matches WHERE id = ANY(%s) AND competition_season_id IS NOT NULL",
+                                        (sorted(touched_mids),),
+                                    ).fetchall()
+                                }
+                            _bump_invalidation_tx(cur, pids={o_pid, stub_pid}, mids=touched_mids, eds=touched_eds, queue_dirty=bool(touched_eds))
+                            _record_agg_pending_tx(
+                                cur, asset_key,
+                                pids={o_pid, stub_pid},
+                                eds=touched_eds,
+                                mids=touched_mids,
+                                seasons=touched_seasons,
+                                pid_seasons={(p, s) for p in (o_pid, stub_pid) for s in touched_seasons},
+                                pid_mids={(p, m) for p in (o_pid, stub_pid) for m in touched_mids},
+                            )
+                            merged_tx = True
+            if need_m_relock:
+                if _relock == 1:
                     summary["skipped"] += 1
-                    continue
-                dup_by_s = _merge_player_full(
-                    cur, o_pid, stub_pid, other_core_ops_fks,
-                    prefer_dup_opta=True, pitch_side="canon",
-                )
-                if fill_dob is not None:
-                    cur.execute(
-                        "UPDATE core.players SET birth_date = %s, updated_at = now() WHERE id = %s AND birth_date IS NULL",
-                        (fill_dob, stub_pid),
-                    )
-                touched_mids = {int(m) for ms in (dup_by_s or {}).values() for m in ms}
-                touched_seasons = {int(s) for s in (dup_by_s or {})}
-                touched_eds: set[int] = set()
-                if touched_mids:
-                    touched_eds = {
-                        int(r[0])
-                        for r in cur.execute(
-                            "SELECT DISTINCT competition_season_id FROM core.matches WHERE id = ANY(%s) AND competition_season_id IS NOT NULL",
-                            (sorted(touched_mids),),
-                        ).fetchall()
-                    }
-                _bump_invalidation_tx(cur, pids={o_pid, stub_pid}, mids=touched_mids, eds=touched_eds, queue_dirty=bool(touched_eds))
-                _record_agg_pending_tx(
-                    cur, asset_key,
-                    pids={o_pid, stub_pid},
-                    eds=touched_eds,
-                    mids=touched_mids,
-                    seasons=touched_seasons,
-                    pid_seasons={(p, s) for p in (o_pid, stub_pid) for s in touched_seasons},
-                    pid_mids={(p, m) for p in (o_pid, stub_pid) for m in touched_mids},
-                )
-                merged_tx = True
+                continue
+            if tx_skipped_st:
+                summary["skipped"] += 1
+            break
         if merged_tx:
             merged_map[o_pid] = stub_pid
             pending_assets.append(asset_key)
@@ -9040,10 +9189,11 @@ def purge_phantom_pms(
                 omid = safe_str(m_col[i])
                 if not omid or omid not in target_omids:
                     continue
-                present_omids.add(omid)
                 opid = safe_str(p_col[i])
                 mins_v = safe_smallint(mins_col[i])
+                # R2-P0-1: Attest omid ONLY when >=1 valid positive-minute player is observed (never fail open on NULL minsPlayed)!
                 if opid and mins_v is not None and mins_v > 0:
+                    present_omids.add(omid)
                     prev_m = played_mins_by_omid[omid].get(opid, 0)
                     if mins_v > prev_m:
                         played_mins_by_omid[omid][opid] = int(mins_v)

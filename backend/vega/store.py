@@ -1553,7 +1553,11 @@ class Store:
                         row.pop("source", None)
                         allow_lifecycle_forward = (live_status, incoming_status) in _LIFECYCLE_FORWARD
                         allow_schedule_update = (live_status in ("not_started", "postponed")) and not linked_opta_match
-                        allow_live_scores = allow_lifecycle_forward or (live_status == "in_play" and incoming_status == "in_play")
+                        # R2-P1-1: Never enable live score writes on postponement (not_started -> postponed carries NULL scores!)
+                        allow_live_scores = (
+                            incoming_status in ("in_play", "finished")
+                            and (allow_lifecycle_forward or live_status == "in_play")
+                        )
                         allow_aet_advance = False
                         if (
                             live_status == "finished"
@@ -1616,9 +1620,9 @@ class Store:
                                         continue
                                     if c in ("match_date", "kickoff_at") and allow_schedule_update:
                                         continue
-                                    if c in ("home_score", "away_score", "home_score_ht", "away_score_ht") and allow_live_scores:
+                                    if c in ("home_score", "away_score", "home_score_ht", "away_score_ht") and allow_live_scores and row.get(c) is not None:
                                         continue
-                                    if c in ("home_score", "away_score") and allow_aet_advance:
+                                    if c in ("home_score", "away_score") and allow_aet_advance and row.get(c) is not None:
                                         continue
                                     row.pop(c, None)
                     moved = current[:2] != (competition_season_id, sid)

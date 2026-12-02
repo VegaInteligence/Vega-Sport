@@ -77,15 +77,26 @@ def _materialize_ephemeral(
     and unlink `.part` immediately on any mismatch or error.
     """
     expected_size = asset.get("size")
-    expected_sha = (asset.get("sha256") or "").strip().lower().removeprefix("sha256:") or None
+    raw_sha = (asset.get("sha256") or "").strip()
+    has_sha_prefix = raw_sha.lower().startswith("sha256:")
+    expected_sha = raw_sha.lower().removeprefix("sha256:") or None
+
+    def _verify_local_sha(actual_sha: str) -> None:
+        if not expected_sha:
+            if has_sha_prefix:
+                raise PannaIntegrityError(f"SHA256_MALFORMED:{asset.get('name')}:expected={raw_sha}")
+            return
+        # R2-P1-10: Fail closed on explicit 'sha256:...' digest OR any valid 64-hex digest; preserve bare legacy test labels!
+        if has_sha_prefix or _HEX_SHA256_RE.match(expected_sha):
+            if not _HEX_SHA256_RE.match(expected_sha) or actual_sha != expected_sha:
+                raise PannaIntegrityError(f"SHA256_MISMATCH:{asset.get('name')}:expected={raw_sha},actual={actual_sha}")
 
     if asset.get("path"):
         local_p = Path(asset["path"])
         actual_sha, actual_size = _hash_local_file(local_p)
         if expected_size is not None and int(expected_size) > 0 and actual_size != int(expected_size):
             raise PannaIntegrityError(f"SIZE_MISMATCH:{asset.get('name')}:expected={expected_size},actual={actual_size}")
-        if expected_sha and _HEX_SHA256_RE.match(expected_sha) and actual_sha != expected_sha:
-            raise PannaIntegrityError(f"SHA256_MISMATCH:{asset.get('name')}:expected={expected_sha},actual={actual_sha}")
+        _verify_local_sha(actual_sha)
         return local_p, False, actual_sha, actual_size
 
     url = asset["url"]
@@ -94,8 +105,7 @@ def _materialize_ephemeral(
         actual_sha, actual_size = _hash_local_file(local_p)
         if expected_size is not None and int(expected_size) > 0 and actual_size != int(expected_size):
             raise PannaIntegrityError(f"SIZE_MISMATCH:{asset.get('name')}:expected={expected_size},actual={actual_size}")
-        if expected_sha and _HEX_SHA256_RE.match(expected_sha) and actual_sha != expected_sha:
-            raise PannaIntegrityError(f"SHA256_MISMATCH:{asset.get('name')}:expected={expected_sha},actual={actual_sha}")
+        _verify_local_sha(actual_sha)
         return local_p, False, actual_sha, actual_size
 
     scratch_dir.mkdir(parents=True, exist_ok=True)

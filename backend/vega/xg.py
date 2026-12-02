@@ -359,42 +359,32 @@ def refresh(conn, season):
 
 
 def prune_orphan_shot_xg(conn, *, chunk_size: int = 200) -> int:
-    """Bounded PK-ordered deletion of cross-season orphan `agg.shot_xg` rows (PN-80 / P2-5a)."""
+    """Bounded LIMIT-chunked PK-ordered deletion of cross-season orphan `agg.shot_xg` rows (PN-80 / P2-5a / R2-P2-2b)."""
     if not conn.execute("SELECT to_regclass('agg.shot_xg') IS NOT NULL").fetchone()[0]:
-        return 0
-    orphans = conn.execute(
-        """SELECT v.season_id, v.match_id, v.shot_no
-           FROM agg.shot_xg v
-           WHERE NOT EXISTS (
-             SELECT 1 FROM core.shots s
-             WHERE s.season_id = v.season_id AND s.match_id = v.match_id AND s.shot_no = v.shot_no
-           )
-           ORDER BY v.season_id, v.match_id, v.shot_no"""
-    ).fetchall()
-    if not orphans:
         return 0
     deleted = 0
     step = max(1, int(chunk_size))
-    for i in range(0, len(orphans), step):
-        chunk = orphans[i:i + step]
+    while True:
         with conn.transaction():
             res = conn.execute(
                 """WITH doomed AS (
                      SELECT v.season_id, v.match_id, v.shot_no
                      FROM agg.shot_xg v
-                     JOIN unnest(%s::smallint[], %s::integer[], %s::smallint[]) AS u(sid, mid, sno)
-                       ON v.season_id = u.sid AND v.match_id = u.mid AND v.shot_no = u.sno
                      WHERE NOT EXISTS (
                        SELECT 1 FROM core.shots s
                        WHERE s.season_id = v.season_id AND s.match_id = v.match_id AND s.shot_no = v.shot_no
                      )
                      ORDER BY v.season_id, v.match_id, v.shot_no
+                     LIMIT %s
                      FOR UPDATE
                    )
                    DELETE FROM agg.shot_xg tgt
                    USING doomed d
                    WHERE tgt.season_id = d.season_id AND tgt.match_id = d.match_id AND tgt.shot_no = d.shot_no""",
-                ([int(r[0]) for r in chunk], [int(r[1]) for r in chunk], [int(r[2]) for r in chunk]),
+                (step,),
             )
-            deleted += int(res.rowcount or 0)
+            cnt = int(res.rowcount or 0)
+            deleted += cnt
+            if cnt == 0:
+                break
     return deleted

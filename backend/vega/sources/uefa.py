@@ -366,9 +366,25 @@ def reconcile_teams(conn, *, calc_conn=None):
             (team, team, team),
         ).fetchall():
             dirty_eds.add(int(ed_id))
-        # PN-73 + P1-9: Repoint Migration-188 per-match team references ONLY where target participates in core.matches!
+        # PN-73 + P1-9 + R2-P1-9: Lock affected core.matches ascending FOR NO KEY UPDATE, then repoint
+        # Migration-188 per-match team references ONLY where target participates in core.matches!
         if mig188_tables:
             ma_slices = _mig188_match_slices_for_teams(conn, [team], compact_mig188) if "match_actions" in mig188_tables else {}
+            mig_lock_mids: set[int] = {int(m) for ms in ma_slices.values() for m in ms}
+            for tbl in compact_mig188:
+                for (lm_id,) in conn.execute(
+                    f"""SELECT DISTINCT x.match_id
+                        FROM core.{tbl} x
+                        JOIN core.matches m ON m.season_id = x.season_id AND m.id = x.match_id
+                        WHERE x.team_id=%s AND %s IN (m.home_team_id, m.away_team_id)""",
+                    (team, target),
+                ).fetchall():
+                    mig_lock_mids.add(int(lm_id))
+            if mig_lock_mids:
+                conn.execute(
+                    "SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE",
+                    (sorted(mig_lock_mids),),
+                )
             for tbl in compact_mig188:
                 conn.execute(
                     f"""UPDATE core.{tbl} x SET team_id=%s
@@ -406,15 +422,20 @@ def reconcile_teams(conn, *, calc_conn=None):
             _rebind_reep(conn, "team", int(team), int(target), reason="uefa_team_merged")
         merged_tids.append(int(team))
         merged += 1
+    # R2-P0-2: Queue ONLY modern rebuild-safe editions so calculator never wipes <2021/archive/partial standings!
     if dirty_eds and conn.execute("SELECT to_regclass('ops.dirty_scopes') IS NOT NULL").fetchone()[0]:
-        conn.execute(
-            """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
-               SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e
-               FROM unnest(%s::integer[]) AS e
-               ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
-               SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
-            (sorted(dirty_eds),),
-        )
+        from ..panna.reconcile import filter_safe_rebuild_editions
+
+        safe_dirty_eds = filter_safe_rebuild_editions(conn, dirty_eds, agg_conn=calc_conn)
+        if safe_dirty_eds:
+            conn.execute(
+                """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
+                   SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e
+                   FROM unnest(%s::integer[]) AS e
+                   ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
+                   SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
+                (sorted(safe_dirty_eds),),
+            )
     # P0-8: Never commit agg.* deletions on a separate calc_conn while `conn` holds an uncommitted tx!
     import psycopg as _pg
     if calc_conn is not None and merged_tids and conn.info.transaction_status == _pg.pq.TransactionStatus.IDLE:
