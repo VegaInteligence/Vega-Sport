@@ -1142,6 +1142,54 @@ class AbsenceProofRolesTest(Base):
         finally:
             self.db.execute("DELETE FROM ops.provider_links WHERE entity_type = 'team' AND provider = 'transfermarkt' AND provider_key IN ('11', '22999')")
 
+    def test_p1_10_contract_does_not_supersede_on_quarantined_club(self):
+        self.case("p1_10_contract", "re-reading an active player's profile when his club is quarantined must NOT supersede his existing active contract")
+        self.player(1691)
+        # First, establish an active contract at club 11 (unquarantined)
+        self.api.records["1691"] = record(1691, 11, self.d(-200), self.d(400), value=5000000)
+        self.expect("initial contract written", self.read("initial_contract", 1691, kind="profile", reader=self.collector), "ok")
+        before = self.db.execute(
+            "SELECT team_id, superseded_on FROM core.player_contracts WHERE player_id = 1691 AND team_id = 11"
+        ).fetchone()
+        self.expect("active contract at club 11 exists", before, (11, None))
+
+        # Now quarantine club 11 (key quarantine in ops.provider_links) and re-read player 1691's unchanged profile!
+        self.db.execute(
+            """INSERT INTO ops.provider_links(entity_type, provider, provider_key, entity_id, rule, quarantined_at, quarantine_reason)
+               VALUES ('team', 'transfermarkt', '11', 11, 'club_votes', now(), 'wrong_club')"""
+        )
+        try:
+            self.shift = 1
+            self.expect("re-read profile while club 11 quarantined", self.read("reread_q_club", 1691, kind="profile", reader=self.collector), "ok")
+            after = self.db.execute(
+                "SELECT team_id, superseded_on FROM core.player_contracts WHERE player_id = 1691 AND team_id = 11"
+            ).fetchone()
+            self.expect("active contract NOT superseded when club is quarantined", after, (11, None))
+
+            # Also test entity-level quarantine on club 11 (different key '11999')!
+            self.db.execute("DELETE FROM ops.provider_links WHERE entity_type = 'team' AND provider = 'transfermarkt' AND provider_key = '11'")
+            self.db.execute(
+                """INSERT INTO ops.provider_links(entity_type, provider, provider_key, entity_id, rule, quarantined_at, quarantine_reason)
+                   VALUES ('team', 'transfermarkt', '11999', 11, 'club_votes', now(), 'wrong_club')"""
+            )
+            self.shift = 2
+            self.expect("re-read profile while club 11 entity-quarantined", self.read("reread_ent_q_club", 1691, kind="profile", reader=self.collector), "ok")
+            after_ent = self.db.execute(
+                "SELECT team_id, superseded_on FROM core.player_contracts WHERE player_id = 1691 AND team_id = 11"
+            ).fetchone()
+            self.expect("active contract NOT superseded on entity-quarantined club", after_ent, (11, None))
+
+            # Verify moving to a genuinely UNLINKED (non-quarantined) club 9999 STILL supersedes!
+            self.api.records["1691"] = record(1691, 9999, self.d(-5), self.d(600), value=6000000)
+            self.shift = 3
+            self.expect("move to unlinked club ok", self.read("move_unlinked", 1691, kind="profile", reader=self.collector), "ok")
+            after_move = self.db.execute(
+                "SELECT superseded_on FROM core.player_contracts WHERE player_id = 1691 AND team_id = 11"
+            ).fetchone()[0]
+            self.expect("move to genuinely unlinked club still supersedes", after_move, self.d(-5))
+        finally:
+            self.db.execute("DELETE FROM ops.provider_links WHERE entity_type = 'team' AND provider = 'transfermarkt' AND provider_key IN ('11', '11999')")
+
 
 if __name__ == "__main__":
     unittest.main()

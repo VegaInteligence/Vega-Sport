@@ -943,9 +943,11 @@ class Reader:
                                  AND i.entity_id = t.id AND i.is_current)
                  AND {team_ent_q}
                ON CONFLICT DO NOTHING""", (current, now)).rowcount
-        # Every club met (a valuation, a transfer, a squad, a player's club) without a name.
+        # Every club met (a valuation, a transfer, a squad, a player's club) without a name (not key/entity quarantined).
+        club_k_q = self._quarantine_anti_join("team", key_expr="k.club")
+        club_ent_q = self._quarantine_anti_join("team", entity_expr="_ql_ci.entity_id")
         queued += self.conn.execute(
-            """INSERT INTO ops.transfermarkt_reads(kind, provider_key, priority, next_due_at)
+            f"""INSERT INTO ops.transfermarkt_reads(kind, provider_key, priority, next_due_at)
                SELECT DISTINCT 'club', k.club, 1, %s::timestamptz FROM (
                  SELECT provider_club AS club FROM core.player_market_values WHERE source = 'transfermarkt' AND provider_club IS NOT NULL
                  UNION SELECT from_provider_club FROM core.player_transfers WHERE source = 'transfermarkt' AND from_provider_club IS NOT NULL
@@ -953,10 +955,18 @@ class Reader:
                  UNION SELECT club_key FROM core.provider_squads WHERE provider = 'transfermarkt'
                  UNION SELECT provider_club FROM core.provider_players WHERE provider = 'transfermarkt' AND provider_club IS NOT NULL) k
                WHERE NOT EXISTS (SELECT 1 FROM core.provider_clubs c WHERE c.provider = 'transfermarkt' AND c.provider_key = k.club)
+                 AND {club_k_q}
+                 AND NOT EXISTS (
+                   SELECT 1 FROM core.provider_ids _ql_ci
+                   WHERE _ql_ci.entity_type = 'team' AND _ql_ci.provider = 'transfermarkt'
+                     AND _ql_ci.provider_key = k.club AND _ql_ci.is_current
+                     AND NOT ({club_ent_q})
+                 )
                ON CONFLICT DO NOTHING""", (now,)).rowcount
-        # Every unread squad profile (not key-quarantined), at its best squad priority. Keep its original due time
+        # Every unread squad profile (not key- or entity-quarantined), at its best squad priority. Keep its original due time
         # and retry state. A completed read (including a recorded 404) keeps its own schedule.
         squad_player_q = self._quarantine_anti_join("player", key_expr="q.player_key")
+        squad_player_ent_q = self._quarantine_anti_join("player", entity_expr="_ql_pi.entity_id")
         queued += self.conn.execute(
             f"""INSERT INTO ops.transfermarkt_reads AS queued(kind, provider_key, priority, next_due_at)
                SELECT 'profile', q.player_key, min(least(9, greatest(1, %s - q.season_year + 1)))::smallint, %s::timestamptz
@@ -964,6 +974,12 @@ class Reader:
                WHERE q.provider = 'transfermarkt'
                  AND NOT EXISTS (SELECT 1 FROM core.provider_players pp WHERE pp.provider = 'transfermarkt' AND pp.provider_key = q.player_key)
                  AND {squad_player_q}
+                 AND NOT EXISTS (
+                   SELECT 1 FROM core.provider_ids _ql_pi
+                   WHERE _ql_pi.entity_type = 'player' AND _ql_pi.provider = 'transfermarkt'
+                     AND _ql_pi.provider_key = q.player_key AND _ql_pi.is_current
+                     AND NOT ({squad_player_ent_q})
+                 )
                GROUP BY q.player_key
                ON CONFLICT (kind, provider_key) DO UPDATE SET priority = EXCLUDED.priority
                WHERE queued.read_at IS NULL AND queued.priority > EXCLUDED.priority""", (current, now)).rowcount
@@ -1019,21 +1035,23 @@ class Reader:
     # Units --------------------------------------------------------------------
 
     def _low_priority_batch(self, *, starved_only=False):
-        """Fetch one bounded fairness slice of due priority-9 units (preferring batched profile/club, P1-10)."""
+        """Fetch one bounded fairness slice of due priority-9 units (oldest unread club/profile first, never displaced by refreshes, P1-10)."""
         if starved_only:
             row = self.conn.execute(
                 """SELECT kind, provider_key, priority FROM ops.transfermarkt_reads
                    WHERE priority = 9 AND kind IN ('profile', 'club') AND read_at IS NULL
                      AND next_due_at <= now() - %s::interval
-                   ORDER BY array_position(ARRAY['profile', 'club']::text[], kind), next_due_at LIMIT 1""",
+                   ORDER BY next_due_at, array_position(ARRAY['profile', 'club']::text[], kind) LIMIT 1""",
                 (LOW_PRIORITY_STARVATION_AGE,),
             ).fetchone()
         else:
             row = self.conn.execute(
                 """SELECT kind, provider_key, priority FROM ops.transfermarkt_reads
                    WHERE priority = 9 AND next_due_at <= now()
-                   ORDER BY CASE WHEN kind IN ('profile', 'club') THEN 0 ELSE 1 END,
-                            array_position(%s::text[], kind), next_due_at LIMIT 1""",
+                   ORDER BY (read_at IS NOT NULL),
+                            CASE WHEN kind IN ('profile', 'club') THEN 0 ELSE 1 END,
+                            next_due_at,
+                            array_position(%s::text[], kind) LIMIT 1""",
                 (list(KINDS),),
             ).fetchone()
         if row is None:
@@ -1041,12 +1059,21 @@ class Reader:
         kind, key, priority = row
         if kind not in ("profile", "club"):
             return kind, [(key, priority)]
-        rows = self.conn.execute(
-            """SELECT provider_key, priority FROM ops.transfermarkt_reads
-               WHERE kind = %s AND priority = 9 AND next_due_at <= now()
-               ORDER BY next_due_at LIMIT %s""",
-            (kind, BATCH),
-        ).fetchall()
+        if starved_only:
+            rows = self.conn.execute(
+                """SELECT provider_key, priority FROM ops.transfermarkt_reads
+                   WHERE kind = %s AND priority = 9 AND read_at IS NULL
+                     AND next_due_at <= now() - %s::interval
+                   ORDER BY next_due_at LIMIT %s""",
+                (kind, LOW_PRIORITY_STARVATION_AGE, BATCH),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """SELECT provider_key, priority FROM ops.transfermarkt_reads
+                   WHERE kind = %s AND priority = 9 AND next_due_at <= now()
+                   ORDER BY (read_at IS NOT NULL), next_due_at LIMIT %s""",
+                (kind, BATCH),
+            ).fetchall()
         return kind, rows
 
     def next_units(self):
@@ -1126,6 +1153,25 @@ class Reader:
             (key,),
         ).fetchone()
         return row[0] if row else None
+
+    def _is_quarantined_club(self, club):
+        """Return True when a Transfermarkt club key (or its currently linked team entity) is quarantined across provider_links/reep_links."""
+        if club is None:
+            return False
+        q_key = self._quarantine_anti_join("team", key_expr="%s")
+        key_params = (club, club) if "ops.reep_links" in q_key else (club,)
+        if not self.conn.execute(f"SELECT {q_key}", key_params).fetchone()[0]:
+            return True
+        team_q = self._quarantine_anti_join("team", key_expr="i.provider_key", entity_expr="i.entity_id")
+        return bool(
+            self.conn.execute(
+                f"""SELECT 1 FROM core.provider_ids i
+                    WHERE i.entity_type = 'team' AND i.provider = 'transfermarkt'
+                      AND i.provider_key = %s AND i.is_current
+                      AND NOT ({team_q})""",
+                (club,),
+            ).fetchone()
+        )
 
     def team_of(self, club):
         if club is None:
@@ -1388,6 +1434,9 @@ class Reader:
           and sets nothing aside. A superseded contract keeps its observed end date."""
         joined, until = p["joined_on"], p["contract_until"]
         team = self.team_of(p["club"])
+        if team is None and p["club"] is not None and self._is_quarantined_club(p["club"]):
+            # Quarantined club: do NOT attach a new contract AND do NOT supersede existing active contracts (P1-10).
+            return 0
         current = until >= today
         self.conn.execute("SELECT pg_advisory_xact_lock(hashtext('transfermarkt.contracts'), %s)", (player,))
         held = {(team_id, start): (source, superseded) for team_id, start, source, superseded in self.conn.execute(

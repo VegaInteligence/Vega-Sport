@@ -4420,7 +4420,7 @@ class ReepBridgeE2ETest(unittest.TestCase):
 
             def execute(self, query, params=None):
                 qstr = query if isinstance(query, str) else str(query)
-                if "core.lineup_players" in qstr:
+                if "FROM core.lineup_players lp" in qstr and "JOIN core.matches" in qstr:
                     executed_lineup_queries.append((qstr, params))
                 return self._inner.execute(query, params)
 
@@ -4511,6 +4511,256 @@ class ReepBridgeE2ETest(unittest.TestCase):
         with mock.patch.object(reep, "REEP_LATEST_MAX_DECODED_BYTES", 16):
             with self.assertRaises(reep.ReepIntegrityError):
                 reep.build_reep_index(rf_latest)
+
+    def test_tc_verifier_round2_hardening_regressions(self):
+        """Regression suite covering all verifier round-2 findings (#2, #3, #4, #5, #6, #9, #10a, #10b, #10c)."""
+        import io
+        from unittest import mock
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from vega.panna import __main__ as panna_main, reep
+
+        self._seed_countries_and_season("2025/2026")
+        with self.db.transaction():
+            self.db.execute("INSERT INTO core.seasons(id, label) VALUES (2005, '2005/2006') ON CONFLICT DO NOTHING")
+            self.db.execute("SELECT core.ensure_season_partitions(2005)")
+
+        # --- Item #4: Complete ISO-2 coverage + reject arbitrary unknown 3-letter tokens ('DFB', 'UNK') ---
+        for iso2, expected_fifa in (
+            ("BD", "BAN"), ("CW", "CUW"), ("BB", "BRB"), ("BM", "BER"),
+            ("SS", "SSD"), ("SZ", "SWZ"), ("PG", "PNG"), ("GD", "GRN"), ("GY", "GUY"),
+            ("GB-ENG", "ENG"), ("GB-SCT", "SCO"), ("GB-WLS", "WAL"), ("GB-NIR", "NIR"),
+        ):
+            self.assertEqual(reep._canonical_country_code(iso2), expected_fifa, f"ISO-2 {iso2}")
+        self.assertFalse(reep.countries_compatible("BD", "GER"))
+        self.assertIsNone(reep._canonical_country_code("DFB"))
+        self.assertIsNone(reep._canonical_country_code("UNK"))
+        self.assertTrue(reep.countries_compatible("DFB", "GER"))
+
+        # --- Item #2 & #10b: Delta cache error must NOT poison cache; upstream_opta_union consistent across full/cold/cached ---
+        opt_c1 = "optacache0000000000000001"
+        opt_c2 = "optacache0000000000000002"
+        rdir, rel_sha_c = _build_reep_release_dir(
+            self.tmp / "reep_r2_cache",
+            entities=[
+                ("t:c1", "team", "Cache One FC", "men", "FR"),
+                ("t:c2", "team", "Cache Two FC", "men", "DE"),
+            ],
+            bridges=[
+                ("t:c1", "transfermarkt", "verein", "630", "team"),
+                ("t:c1", "opta", "team", opt_c1, "team"),
+                ("t:c2", "transfermarkt", "verein", "631", "team"),
+                ("t:c2", "opta", "team", opt_c2, "team"),
+            ],
+        )
+        rf_c = reep.verify_and_prepare_reep_dir(reep_dir=rdir, expected_stamp="2026-11-23.1", expected_release_sha256=rel_sha_c)
+
+        cands1 = {"team": {"transfermarkt": {"630"}}, "player": {}, "match": {}}
+        cands2 = {"team": {"transfermarkt": {"630", "631"}}, "player": {}, "match": {}}
+        reep.clear_reep_index_cache()
+        idx1 = reep.build_reep_index(rf_c, candidate_keys=cands1)
+        self.assertEqual(idx1.resolve_1to1("team", "transfermarkt", "630", "opta"), ("t:c1", opt_c1))
+        # Simulate failure inside _load_entities_meta during delta update -> MUST NOT poison cached_cands or base_sl!
+        with mock.patch.object(reep, "_load_entities_meta", side_effect=RuntimeError("simulated_meta_boom")):
+            with self.assertRaises(RuntimeError):
+                reep.build_reep_index(rf_c, candidate_keys=cands2)
+        # Retrying cands2 MUST succeed with full metadata and resolved '631' (NOT poisoned None)!
+        idx2 = reep.build_reep_index(rf_c, candidate_keys=cands2)
+        self.assertEqual(idx2.resolve_1to1("team", "transfermarkt", "631", "opta"), ("t:c2", opt_c2))
+        self.assertIsNotNone(idx2.entity_meta("t:c2"))
+        self.assertEqual(idx2.entity_meta("t:c2").country, "GER")
+
+        # Item #10b: cold projected vs cached-from-full projected MUST match upstream_opta_union & upstream_opta_overlap!
+        reep.clear_reep_index_cache()
+        cold_proj = reep.build_reep_index(rf_c, candidate_keys=cands1)
+        reep.clear_reep_index_cache()
+        _full_idx = reep.build_reep_index(rf_c, candidate_keys=None)
+        cached_from_full = reep.build_reep_index(rf_c, candidate_keys=cands1)
+        self.assertEqual(
+            cold_proj.slices["team"].upstream_opta_union,
+            cached_from_full.slices["team"].upstream_opta_union,
+        )
+        self.assertEqual(
+            cold_proj.slices["team"].upstream_opta_overlap,
+            cached_from_full.slices["team"].upstream_opta_overlap,
+        )
+
+        # --- Item #5: Pre-decode Parquet footer check + small batch_size on --latest bomb ---
+        bomb_dir = self.tmp / "reep_r2_bomb"
+        bomb_dir.mkdir(parents=True, exist_ok=True)
+        # 50k rows of 4 KiB repeated string (dictionary-encoded tiny compressed file, ~200 MiB expanded!)
+        n_rows = 50_000
+        big_str = "A" * 4096
+        ent_tbl = pa.table({
+            "reep_id": pa.array([f"t:b{i}" for i in range(n_rows)], type=pa.string()),
+            "entity_type": pa.array(["team"] * n_rows, type=pa.string()),
+            "canonical_name": pa.array([big_str] * n_rows, type=pa.string()),
+            "gender": pa.array(["men"] * n_rows, type=pa.string()),
+            "country": pa.array(["FR"] * n_rows, type=pa.string()),
+        })
+        ent_bomb_path = bomb_dir / "entities.parquet"
+        pq.write_table(ent_tbl, ent_bomb_path, compression="zstd", use_dictionary=True)
+        # 5(a) Non-dictionary raw zstd bomb must trip pre-decode footer total_uncompressed_size BEFORE iter_batches!
+        raw_bomb_path = bomb_dir / "entities_raw.parquet"
+        pq.write_table(ent_tbl, raw_bomb_path, compression="zstd", use_dictionary=False)
+        pf_raw = pq.ParquetFile(raw_bomb_path)
+        with mock.patch.object(pf_raw, "iter_batches", side_effect=AssertionError("must reject before iter_batches")):
+            with self.assertRaises(reep.ReepIntegrityError):
+                list(reep._iter_bounded_parquet_batches(
+                    pf_raw,
+                    "entities.parquet",
+                    columns=["reep_id", "entity_type", "canonical_name", "gender", "country"],
+                    budget={"per_file_max": {}, "limit_bytes": 32 * 1024 * 1024},
+                ))
+        # 5(b) Dictionary-encoded bomb on latest budget must use small batch_size (<= 4096) and reject well below 200 MiB!
+        pf_dict = pq.ParquetFile(ent_bomb_path)
+        seen_batch_rows: list[int] = []
+        with self.assertRaises(reep.ReepIntegrityError):
+            for b in reep._iter_bounded_parquet_batches(
+                pf_dict,
+                "entities.parquet",
+                columns=["reep_id", "entity_type", "canonical_name", "gender", "country"],
+                budget={"per_file_max": {}, "limit_bytes": 24 * 1024 * 1024},
+            ):
+                seen_batch_rows.append(b.num_rows)
+        self.assertTrue(all(r <= 4096 for r in seen_batch_rows), f"latest batch exceeded 4096 rows: {seen_batch_rows}")
+
+        # --- Item #3: Exact integer 99.5% precision gate (1193/1199 = 99.499583% -> False; 199/200 = 99.5% -> True) ---
+        bridges_p = []
+        entities_p = []
+        team_vals = []
+        pid_vals = []
+        for i in range(1, 1200):
+            tid = 70_000 + i
+            team_vals.append((tid, f"Prec Club {i}", "ENG"))
+            op_key = f"optaprec000000000000{i:05d}"
+            tm_key = str(70_000 + i)
+            pid_vals.append(("team", "opta", op_key, tid))
+            pid_vals.append(("team", "transfermarkt", tm_key, tid))
+            # 1193 agree, 6 disagree -> 1193 / 1199 = 99.499583% (rounds to 99.500 at 3dp!)
+            reep_op = op_key if i <= 1193 else f"optawrng000000000000{i:05d}"
+            rid = f"t:p{i}"
+            bridges_p.append((rid, "transfermarkt", "verein", tm_key, "team"))
+            bridges_p.append((rid, "opta", "team", reep_op, "team"))
+            entities_p.append((rid, "team", f"Prec Club {i}", "men", "GB-ENG"))
+        rdir_p, rel_sha_p = _build_reep_release_dir(self.tmp / "reep_r2_prec", entities=entities_p, bridges=bridges_p)
+        rf_p = reep.verify_and_prepare_reep_dir(reep_dir=rdir_p, expected_stamp="2026-11-23.1", expected_release_sha256=rel_sha_p)
+        reep.clear_reep_index_cache()
+        idx_p = reep.build_reep_index(rf_p)
+        with self.db.transaction():
+            with self.db.cursor() as cur:
+                cur.executemany("INSERT INTO core.teams(id, name, country_code) VALUES (%s, %s, %s)", team_vals)
+                cur.executemany("INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES (%s, %s, %s, %s, true)", pid_vals)
+        prec_dict, _ = reep._audit_existing_dual_linked_precision(self.db, idx_p)
+        t0a = prec_dict["team"]["tier0a"]
+        self.assertEqual(t0a["checked"], 1199)
+        self.assertEqual(t0a["reep_agrees_count"], 1193)
+        self.assertEqual(t0a["reep_disagrees_count"], 6)
+        self.assertFalse(t0a["precision_gate_passed"], "1193/1199 = 99.4996% MUST fail 99.5% gate despite rounding to 99.5!")
+        # Keep 199 agreeing + 1 disagreeing -> 199 / 200 = exact 99.5% -> MUST pass!
+        with self.db.transaction():
+            self.db.execute("DELETE FROM core.provider_ids WHERE entity_type = 'team' AND entity_id > 70200")
+            self.db.execute("UPDATE core.provider_ids SET provider_key = 'optawrng00000000000000200' WHERE entity_type = 'team' AND provider = 'opta' AND entity_id = 70200")
+        prec_dict2, _ = reep._audit_existing_dual_linked_precision(self.db, idx_p)
+        self.assertEqual(prec_dict2["team"]["tier0a"]["checked"], 200)
+        self.assertEqual(prec_dict2["team"]["tier0a"]["reep_agrees_count"], 199)
+        self.assertTrue(prec_dict2["team"]["tier0a"]["precision_gate_passed"])
+
+        # --- Item #9: rebind_reep_links_on_merge supersedes when key is held by 3rd entity 903 & locks ascending ---
+        with self.db.transaction():
+            self.db.execute("INSERT INTO core.players(id, name) VALUES (901, 'P901'), (902, 'P902'), (903, 'P903')")
+            self.db.execute("INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('player', 'opta', 'op_third', 903, true)")
+            self.db.execute(
+                """INSERT INTO ops.reep_links
+                     (entity_type, target_provider, target_key, entity_id, reep_id,
+                      release_stamp, release_sha256, direction, anchor_tier, anchor_provider, anchor_key, status)
+                   VALUES ('player', 'opta', 'op_third', 901, 'p:third', '2026-11-23.1', %s, 'forward', 'tier0a', 'transfermarkt', '901', 'active')""",
+                ("a" * 64,),
+            )
+        st_third = reep.rebind_reep_links_on_merge(self.db, "player", 901, 902)
+        self.assertEqual(st_third["superseded"], 1)
+        self.assertEqual(st_third["rebound"], 0)
+        row_third = self.db.execute(
+            "SELECT entity_id, status FROM ops.reep_links WHERE entity_type = 'player' AND target_provider = 'opta' AND target_key = 'op_third'"
+        ).fetchone()
+        self.assertEqual(row_third, (902, "superseded"))
+
+        # --- Item #10c: _load_player_competitions prunes archive-only match seasons with 0 lineup_players rows ---
+        with self.db.transaction():
+            self.db.execute("INSERT INTO core.competitions(id, name) VALUES (951, 'Archive Only League'), (952, 'Active Lineup League')")
+            self.db.execute("INSERT INTO core.competition_seasons(id, competition_id, season_id) VALUES (951, 951, 2005), (952, 952, 2025)")
+            self.db.execute("INSERT INTO core.teams(id, name) VALUES (9501, 'Arc A'), (9502, 'Arc B')")
+            self.db.execute("INSERT INTO core.players(id, name) VALUES (9510, 'Active LP Player')")
+            self.db.execute("INSERT INTO core.matches(id, competition_season_id, season_id, source, home_team_id, away_team_id, match_date, status) VALUES (95001, 951, 2005, 'pitchapi', 9501, 9502, DATE '2005-09-01', 'finished'), (95002, 952, 2025, 'pitchapi', 9501, 9502, DATE '2025-09-01', 'finished')")
+            self.db.execute("INSERT INTO core.lineup_players(match_id, season_id, team_id, player_id, is_starter) VALUES (95002, 2025, 9501, 9510, true)")
+        seen_season_args: list[list[int]] = []
+        orig_exec = self.db.execute
+        class _SpyConn:
+            def execute(self, q, params=None):
+                if "FROM core.lineup_players lp" in str(q) and "JOIN core.matches" in str(q) and params:
+                    seen_season_args.append(list(params[0]))
+                return orig_exec(q, params) if params is not None else orig_exec(q)
+        lp_map = reep._load_player_competitions(_SpyConn(), [9510])
+        self.assertEqual(lp_map[9510], {"Active Lineup League"})
+        self.assertTrue(seen_season_args)
+        self.assertNotIn(2005, seen_season_args[0], "archive-only season with 0 lineup_players MUST be pruned!")
+        self.assertIn(2025, seen_season_args[0])
+
+        # --- Item #10a: CLI sync locked returns reep_status='locked' (NEVER 'ok') & reverse helpers record degraded on error ---
+        with psycopg.connect(DSN, autocommit=True) as locker:
+            locked = locker.execute("SELECT pg_try_advisory_lock(hashtextextended('vega_v2_panna_sync', 0))").fetchone()[0]
+            self.assertTrue(locked)
+            try:
+                out_locked = io.StringIO()
+                with mock.patch("sys.stdout", out_locked):
+                    rc_lock = panna_main.main(["--mode", "sync", "--with-reep", "--reep-dir", str(rdir), "--database-url", DSN])
+                self.assertEqual(rc_lock, 0)
+                lock_payload = json.loads(out_locked.getvalue().strip().splitlines()[-1])
+                self.assertEqual(lock_payload["status"], "locked")
+                self.assertEqual(lock_payload["reep_status"], "locked")
+            finally:
+                locker.execute("SELECT pg_advisory_unlock(hashtextextended('vega_v2_panna_sync', 0))")
+
+        class _BoomConn:
+            def execute(self, *a, **kw):
+                raise RuntimeError("boom_reep_helper")
+        for fn, args in (
+            (reep.collect_db_candidate_keys, (_BoomConn(),)),
+            (reep.stage_reverse_transfermarkt_reads, (_BoomConn(), idx_p)),
+            (reep.promote_staged_reverse_transfermarkt, (_BoomConn(), idx_p)),
+            (reep.generate_stub_merge_reviews, (_BoomConn(), idx_p)),
+        ):
+            reep.reset_last_reep_load_state()
+            with self.assertRaises(RuntimeError):
+                fn(*args)
+            self.assertEqual(reep.get_last_reep_load_state()["status"], "degraded", fn.__name__)
+
+        # --- Item #6: record_reep_attribution & non-dry-run sync fail closed when migration 198 (ops.reep_links) is absent ---
+        with self.db.transaction():
+            self.db.execute("DROP TABLE ops.reep_links")
+        reep.reset_last_reep_load_state()
+        with self.assertRaises(reep.ReepSchemaError):
+            reep.record_reep_attribution(self.db, rf_c)
+        self.assertEqual(reep.get_last_reep_load_state()["status"], "degraded")
+
+        orig_run_sync = panna_main.run_sync
+        out_no198 = io.StringIO()
+        with mock.patch("sys.stdout", out_no198), \
+             mock.patch.object(
+                 panna_main,
+                 "run_sync",
+                 side_effect=lambda conn, **kw: orig_run_sync(
+                     conn,
+                     assets=[],
+                     reep_expected_stamp="2026-11-23.1",
+                     reep_expected_sha256=rel_sha_c,
+                     **kw,
+                 ),
+             ):
+            panna_main.main(["--mode", "sync", "--with-reep", "--reep-dir", str(rdir), "--database-url", DSN])
+        no198_payload = json.loads(out_no198.getvalue().strip().splitlines()[-1])
+        self.assertEqual(no198_payload["reep_status"], "degraded")
+        self.assertEqual(no198_payload["status"], "degraded")
 
 
 if __name__ == "__main__":

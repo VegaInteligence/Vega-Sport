@@ -59,6 +59,7 @@ MIN_FREE_DISK_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 DEFAULT_DOWNLOAD_DEADLINE_S = 120.0
 DOWNLOAD_CHUNK_BYTES = 256 * 1024
 PARQUET_BATCH_SIZE = 50_000
+PARQUET_LATEST_BATCH_SIZE = 4_096
 
 # Strict redirect destination & release-key validation (F18)
 REEP_ALLOWED_REDIRECT_HOSTS: frozenset[str] = frozenset({
@@ -470,52 +471,67 @@ _WOMENS_SIGNAL_RE = re.compile(
     re.IGNORECASE,
 )
 
-# ISO-3166-1 alpha-2 / alpha-3 <-> FIFA / Vega country code canonicalization (P2-7 / R2-P2-2)
+# Complete ISO-3166-1 alpha-2 / alpha-3 <-> FIFA / Vega country code canonicalization (P1-6, P2-7 / R2-P2-2)
 _ISO2_TO_FIFA: dict[str, str] = {
-    "AD": "AND", "AE": "UAE", "AF": "AFG", "AL": "ALB", "AM": "ARM", "AO": "ANG",
-    "AR": "ARG", "AT": "AUT", "AU": "AUS", "AZ": "AZE", "BA": "BIH", "BE": "BEL",
-    "BF": "BFA", "BG": "BUL", "BH": "BHR", "BI": "BDI", "BJ": "BEN", "BO": "BOL",
-    "BR": "BRA", "BW": "BOT", "BY": "BLR", "CA": "CAN", "CD": "COD", "CF": "CTA",
-    "CG": "CGO", "CH": "SUI", "CI": "CIV", "CL": "CHI", "CM": "CMR", "CN": "CHN",
-    "CO": "COL", "CR": "CRC", "CU": "CUB", "CV": "CPV", "CY": "CYP", "CZ": "CZE",
-    "DE": "GER", "DK": "DEN", "DO": "DOM", "DZ": "ALG", "EC": "ECU", "EE": "EST",
-    "EG": "EGY", "ES": "ESP", "ET": "ETH", "FI": "FIN", "FJ": "FIJ", "FO": "FRO",
-    "FR": "FRA", "GA": "GAB", "GB": "GBR", "GE": "GEO", "GH": "GHA", "GI": "GIB",
-    "GM": "GAM", "GN": "GUI", "GQ": "EQG", "GR": "GRE", "GT": "GUA", "GW": "GNB",
-    "HK": "HKG", "HN": "HON", "HR": "CRO", "HT": "HAI", "HU": "HUN", "ID": "IDN",
-    "IE": "IRL", "IL": "ISR", "IN": "IND", "IQ": "IRQ", "IR": "IRN", "IS": "ISL",
-    "IT": "ITA", "JM": "JAM", "JO": "JOR", "JP": "JPN", "KE": "KEN", "KG": "KGZ",
-    "KH": "CAM", "KM": "COM", "KP": "PRK", "KR": "KOR", "KW": "KUW", "KZ": "KAZ",
-    "LB": "LBN", "LI": "LIE", "LK": "SRI", "LR": "LBR", "LS": "LES", "LT": "LTU",
-    "LU": "LUX", "LV": "LVA", "LY": "LBY", "MA": "MAR", "MD": "MDA", "ME": "MNE",
-    "MG": "MAD", "MK": "MKD", "ML": "MLI", "MM": "MYA", "MN": "MNG", "MR": "MTN",
-    "MT": "MLT", "MU": "MRI", "MW": "MWI", "MX": "MEX", "MY": "MAS", "MZ": "MOZ",
-    "NA": "NAM", "NE": "NIG", "NG": "NGA", "NI": "NCA", "NL": "NED", "NO": "NOR",
-    "NP": "NEP", "NZ": "NZL", "OM": "OMA", "PA": "PAN", "PE": "PER", "PH": "PHI",
-    "PK": "PAK", "PL": "POL", "PR": "PUR", "PS": "PLE", "PT": "POR", "PY": "PAR",
-    "QA": "QAT", "RO": "ROU", "RS": "SRB", "RU": "RUS", "RW": "RWA", "SA": "KSA",
-    "SB": "SOL", "SD": "SDN", "SE": "SWE", "SG": "SIN", "SI": "SLO", "SK": "SVK",
-    "SL": "SLE", "SM": "SMR", "SN": "SEN", "SO": "SOM", "SR": "SUR", "SV": "SLV",
-    "SY": "SYR", "TD": "CHA", "TG": "TOG", "TH": "THA", "TJ": "TJK", "TM": "TKM",
-    "TN": "TUN", "TR": "TUR", "TT": "TRI", "TW": "TPE", "TZ": "TAN", "UA": "UKR",
-    "UG": "UGA", "US": "USA", "UY": "URU", "UZ": "UZB", "VE": "VEN", "VN": "VIE",
-    "VU": "VAN", "XK": "KOS", "YE": "YEM", "ZA": "RSA", "ZM": "ZAM", "ZW": "ZIM",
+    "AD": "AND", "AE": "UAE", "AF": "AFG", "AG": "ATG", "AI": "AIA", "AL": "ALB",
+    "AM": "ARM", "AO": "ANG", "AQ": "ATA", "AR": "ARG", "AS": "ASA", "AT": "AUT",
+    "AU": "AUS", "AW": "ARU", "AX": "ALA", "AZ": "AZE", "BA": "BIH", "BB": "BRB",
+    "BD": "BAN", "BE": "BEL", "BF": "BFA", "BG": "BUL", "BH": "BHR", "BI": "BDI",
+    "BJ": "BEN", "BL": "BLM", "BM": "BER", "BN": "BRU", "BO": "BOL", "BQ": "BES",
+    "BR": "BRA", "BS": "BAH", "BT": "BHU", "BV": "BVT", "BW": "BOT", "BY": "BLR",
+    "BZ": "BLZ", "CA": "CAN", "CC": "CCK", "CD": "COD", "CF": "CTA", "CG": "CGO",
+    "CH": "SUI", "CI": "CIV", "CK": "COK", "CL": "CHI", "CM": "CMR", "CN": "CHN",
+    "CO": "COL", "CR": "CRC", "CU": "CUB", "CV": "CPV", "CW": "CUW", "CX": "CXR",
+    "CY": "CYP", "CZ": "CZE", "DE": "GER", "DJ": "DJI", "DK": "DEN", "DM": "DMA",
+    "DO": "DOM", "DZ": "ALG", "EC": "ECU", "EE": "EST", "EG": "EGY", "EH": "ESH",
+    "ER": "ERI", "ES": "ESP", "ET": "ETH", "FI": "FIN", "FJ": "FIJ", "FK": "FLK",
+    "FM": "FSM", "FO": "FRO", "FR": "FRA", "GA": "GAB", "GB": "GBR", "GD": "GRN",
+    "GE": "GEO", "GF": "GUF", "GG": "GGY", "GH": "GHA", "GI": "GIB", "GL": "GRL",
+    "GM": "GAM", "GN": "GUI", "GP": "GLP", "GQ": "EQG", "GR": "GRE", "GS": "SGS",
+    "GT": "GUA", "GU": "GUM", "GW": "GNB", "GY": "GUY", "HK": "HKG", "HM": "HMD",
+    "HN": "HON", "HR": "CRO", "HT": "HAI", "HU": "HUN", "ID": "IDN", "IE": "IRL",
+    "IL": "ISR", "IM": "IMN", "IN": "IND", "IO": "IOT", "IQ": "IRQ", "IR": "IRN",
+    "IS": "ISL", "IT": "ITA", "JE": "JEY", "JM": "JAM", "JO": "JOR", "JP": "JPN",
+    "KE": "KEN", "KG": "KGZ", "KH": "CAM", "KI": "KIR", "KM": "COM", "KN": "SKN",
+    "KP": "PRK", "KR": "KOR", "KW": "KUW", "KY": "CAY", "KZ": "KAZ", "LA": "LAO",
+    "LB": "LBN", "LC": "LCA", "LI": "LIE", "LK": "SRI", "LR": "LBR", "LS": "LES",
+    "LT": "LTU", "LU": "LUX", "LV": "LVA", "LY": "LBY", "MA": "MAR", "MC": "MCO",
+    "MD": "MDA", "ME": "MNE", "MF": "MAF", "MG": "MAD", "MH": "MHL", "MK": "MKD",
+    "ML": "MLI", "MM": "MYA", "MN": "MNG", "MO": "MAC", "MP": "MNP", "MQ": "MTQ",
+    "MR": "MTN", "MS": "MSR", "MT": "MLT", "MU": "MRI", "MV": "MDV", "MW": "MWI",
+    "MX": "MEX", "MY": "MAS", "MZ": "MOZ", "NA": "NAM", "NC": "NCL", "NE": "NIG",
+    "NF": "NFK", "NG": "NGA", "NI": "NCA", "NL": "NED", "NO": "NOR", "NP": "NEP",
+    "NR": "NRU", "NU": "NIU", "NZ": "NZL", "OM": "OMA", "PA": "PAN", "PE": "PER",
+    "PF": "TAH", "PG": "PNG", "PH": "PHI", "PK": "PAK", "PL": "POL", "PM": "SPM",
+    "PN": "PCN", "PR": "PUR", "PS": "PLE", "PT": "POR", "PW": "PLW", "PY": "PAR",
+    "QA": "QAT", "RE": "REU", "RO": "ROU", "RS": "SRB", "RU": "RUS", "RW": "RWA",
+    "SA": "KSA", "SB": "SOL", "SC": "SEY", "SD": "SDN", "SE": "SWE", "SG": "SIN",
+    "SH": "SHN", "SI": "SLO", "SJ": "SJM", "SK": "SVK", "SL": "SLE", "SM": "SMR",
+    "SN": "SEN", "SO": "SOM", "SR": "SUR", "SS": "SSD", "ST": "STP", "SV": "SLV",
+    "SX": "SXM", "SY": "SYR", "SZ": "SWZ", "TC": "TCA", "TD": "CHA", "TF": "ATF",
+    "TG": "TOG", "TH": "THA", "TJ": "TJK", "TK": "TKL", "TL": "TLS", "TM": "TKM",
+    "TN": "TUN", "TO": "TGA", "TR": "TUR", "TT": "TRI", "TV": "TUV", "TW": "TPE",
+    "TZ": "TAN", "UA": "UKR", "UG": "UGA", "UM": "UMI", "US": "USA", "UY": "URU",
+    "UZ": "UZB", "VA": "VAT", "VC": "VIN", "VE": "VEN", "VG": "VGB", "VI": "VIR",
+    "VN": "VIE", "VU": "VAN", "WF": "WLF", "WS": "SAM", "XK": "KOS", "YE": "YEM",
+    "YT": "MYT", "ZA": "RSA", "ZM": "ZAM", "ZW": "ZIM",
 }
 _ISO_TO_FIFA: dict[str, str] = {
-    "DEU": "GER", "NLD": "NED", "PRT": "POR", "CHE": "SUI", "HRV": "CRO",
-    "DNK": "DEN", "GRC": "GRE", "SVN": "SLO", "BGR": "BUL", "ZAF": "RSA",
-    "ARE": "UAE", "SAU": "KSA", "DZA": "ALG", "AGO": "ANG", "CRI": "CRC",
-    "GTM": "GUA", "HND": "HON", "MYS": "MAS", "MRT": "MTN", "MUS": "MRI",
-    "NIC": "NCA", "OMN": "OMA", "PRY": "PAR", "PHL": "PHI", "PRI": "PUR",
-    "SGP": "SIN", "TWN": "TPE", "TGO": "TOG", "VNM": "VIE", "ZMB": "ZAM",
-    "ZWE": "ZIM", "URY": "URU", "IDN": "IDN", "LVA": "LVA", "SLV": "SLV",
-    "NGA": "NGA", "ROU": "ROU", "IRN": "IRN", "LBY": "LBY", "CHL": "CHI",
-    "TCD": "CHA", "BWA": "BOT", "BFA": "BFA", "KHM": "CAM", "CAF": "CTA",
-    "COD": "COD", "COG": "CGO", "GNQ": "EQG", "FJI": "FIJ", "GMB": "GAM",
-    "GIN": "GUI", "GNB": "GNB", "HTI": "HAI", "KWT": "KUW", "LBN": "LBN",
-    "LSO": "LES", "MDG": "MAD", "MWI": "MWI", "MNG": "MNG", "MMR": "MYA",
-    "NPL": "NEP", "NER": "NIG", "PSE": "PLE", "SLB": "SOL", "LKA": "SRI",
-    "SDN": "SDN", "TZA": "TAN", "TTO": "TRI", "VUT": "VAN",
+    "ABW": "ARU", "AGO": "ANG", "ARE": "UAE", "ASM": "ASA", "ATG": "ATG", "BFA": "BFA",
+    "BGD": "BAN", "BGR": "BUL", "BHS": "BAH", "BMU": "BER", "BRB": "BRB", "BRN": "BRU",
+    "BTN": "BHU", "BWA": "BOT", "CAF": "CTA", "CHE": "SUI", "CHL": "CHI", "COD": "COD",
+    "COG": "CGO", "CRI": "CRC", "CYM": "CAY", "DEU": "GER", "DNK": "DEN", "DZA": "ALG",
+    "FJI": "FIJ", "GIN": "GUI", "GMB": "GAM", "GNB": "GNB", "GNQ": "EQG", "GRC": "GRE",
+    "GRD": "GRN", "GTM": "GUA", "HND": "HON", "HRV": "CRO", "HTI": "HAI", "IDN": "IDN",
+    "IRN": "IRN", "KHM": "CAM", "KNA": "SKN", "KWT": "KUW", "LBN": "LBN", "LBY": "LBY",
+    "LKA": "SRI", "LSO": "LES", "LVA": "LVA", "MDG": "MAD", "MMR": "MYA", "MNG": "MNG",
+    "MRT": "MTN", "MUS": "MRI", "MWI": "MWI", "MYS": "MAS", "NER": "NIG", "NGA": "NGA",
+    "NIC": "NCA", "NLD": "NED", "NPL": "NEP", "OMN": "OMA", "PHL": "PHI", "PRI": "PUR",
+    "PRT": "POR", "PRY": "PAR", "PSE": "PLE", "PYF": "TAH", "ROU": "ROU", "SAU": "KSA",
+    "SDN": "SDN", "SGP": "SIN", "SLB": "SOL", "SLV": "SLV", "SVN": "SLO", "SWZ": "SWZ",
+    "SYC": "SEY", "TCD": "CHA", "TGO": "TOG", "TON": "TGA", "TTO": "TRI", "TWN": "TPE",
+    "TZA": "TAN", "URY": "URU", "VCT": "VIN", "VNM": "VIE", "VUT": "VAN", "WSM": "SAM",
+    "ZAF": "RSA", "ZMB": "ZAM", "ZWE": "ZIM",
 }
 _UK_HOME_NATIONS = frozenset({"GBR", "ENG", "SCO", "WAL", "NIR"})
 _UK_SUBDIV_TO_FIFA: dict[str, str] = {
@@ -549,10 +565,10 @@ def _canonical_country_code(code: str | None) -> str | None:
         return None
     if raw in _UK_SUBDIV_TO_FIFA:
         return _UK_SUBDIV_TO_FIFA[raw]
-    if len(raw) == 2 and raw in _ISO2_TO_FIFA:
-        return _ISO2_TO_FIFA[raw]
+    if len(raw) == 2:
+        return _ISO2_TO_FIFA.get(raw)
     norm = normalize_country_code(raw)
-    if not norm:
+    if not norm or norm not in _KNOWN_COUNTRY_CODES:
         return None
     return _ISO_TO_FIFA.get(norm, norm)
 
@@ -1219,9 +1235,10 @@ def _iter_bounded_parquet_batches(
     row_groups: list[int] | None = None,
     budget: dict[str, object] | None = None,
 ):
-    """Stream Arrow RecordBatches with hard row, per-batch, per-file, and aggregate decoded-byte ceilings (F18).
+    """Stream Arrow RecordBatches with pre-decode footer checks + hard row, per-batch, per-file, and aggregate decoded ceilings (F18).
 
     NEVER calls read_row_group() (which materializes an entire row group at once).
+    Uses a smaller batch size under bounded/latest budgets to cap dictionary-expansion spikes before batch.nbytes checks.
     """
     if row_groups is not None and len(row_groups) == 0:
         return
@@ -1231,16 +1248,47 @@ def _iter_bounded_parquet_batches(
         raise ReepIntegrityError(f"{fname} row count exceeded ceiling ({num_rows} > {max_rows})")
 
     max_file_bytes = REEP_MAX_DECODED_BYTES[fname]
+
+    # Pre-decode footer check: sum total_uncompressed_size for selected columns & row_groups BEFORE allocating batches!
+    if pf.metadata is not None:
+        selected_rgs = row_groups if row_groups is not None else list(range(pf.num_row_groups))
+        col_indices = [idx for c in columns if (idx := _col_index_by_name(pf, c)) is not None]
+        est_uncompressed = 0
+        for rg_idx in selected_rgs:
+            rg_meta = pf.metadata.row_group(rg_idx)
+            for col_idx in col_indices:
+                est_uncompressed += int(rg_meta.column(col_idx).total_uncompressed_size or 0)
+        if est_uncompressed > max_file_bytes:
+            raise ReepIntegrityError(
+                f"{fname} footer uncompressed bytes exceeded ceiling ({est_uncompressed} > {max_file_bytes})"
+            )
+        if budget is not None:
+            per_file_pre: dict[str, int] = budget["per_file_max"]  # type: ignore[assignment]
+            agg_limit_pre = int(budget["limit_bytes"])  # type: ignore[arg-type]
+            other_bytes = sum(v for k, v in per_file_pre.items() if k != fname)
+            projected_agg = other_bytes + max(per_file_pre.get(fname, 0), est_uncompressed)
+            if projected_agg > agg_limit_pre:
+                raise ReepIntegrityError(
+                    f"Aggregate Parquet footer uncompressed bytes exceeded ceiling ({projected_agg} > {agg_limit_pre})"
+                )
+
+    batch_size = PARQUET_LATEST_BATCH_SIZE if budget is not None else PARQUET_BATCH_SIZE
+    max_batch_bytes = (
+        min(REEP_MAX_BATCH_DECODED_BYTES, int(budget["limit_bytes"]))  # type: ignore[arg-type]
+        if budget is not None
+        else REEP_MAX_BATCH_DECODED_BYTES
+    )
+
     file_decoded = 0
-    iter_kw: dict[str, object] = {"batch_size": PARQUET_BATCH_SIZE, "columns": columns}
+    iter_kw: dict[str, object] = {"batch_size": batch_size, "columns": columns}
     if row_groups is not None:
         iter_kw["row_groups"] = row_groups
 
     for batch in pf.iter_batches(**iter_kw):
         b_bytes = int(batch.nbytes)
-        if b_bytes > REEP_MAX_BATCH_DECODED_BYTES:
+        if b_bytes > max_batch_bytes:
             raise ReepIntegrityError(
-                f"{fname} single batch decoded bytes exceeded ceiling ({b_bytes} > {REEP_MAX_BATCH_DECODED_BYTES})"
+                f"{fname} single batch decoded bytes exceeded ceiling ({b_bytes} > {max_batch_bytes})"
             )
         file_decoded += b_bytes
         if file_decoded > max_file_bytes:
@@ -1751,12 +1799,13 @@ def _project_from_full_index(
                     proj_r2e[prov][rid] = ev
                     if isinstance(ev, str) and ev in g_e2r:
                         proj_e2r[prov][ev] = g_e2r[ev]
+        overlap_counts, union_cnt = _compute_overlap_counts(proj_r2e)
         slices[et] = ReepEntitySlice(
             entity_type=et,
             ext_to_rid=proj_e2r,
             rid_to_ext=proj_r2e,
-            upstream_opta_overlap=dict(sl.upstream_opta_overlap),
-            upstream_opta_union=sl.upstream_opta_union,
+            upstream_opta_overlap=overlap_counts,
+            upstream_opta_union=union_cnt,
         )
     surviving_rids: set[str] = set()
     for sl in slices.values():
@@ -1841,87 +1890,109 @@ def _build_reep_index_impl(
         cached = _REEP_INDEX_CACHE if (_REEP_INDEX_CACHE and _REEP_INDEX_CACHE["key"] == cache_key) else None
 
     if cached is not None:
-        cached_idx: ReepIndex = cached["index"]  # type: ignore[assignment]
-        # Per-entity-type coverage map: None => FULL slice cached; dict[prov, set[key]] => projected keys cached
-        cached_cands: dict[str, dict[str, set[str]] | None] = cached["cands"]  # type: ignore[assignment]
-        all_full_cached = all(cached_cands.get(et) is None for et in valid_ets)
-        if all_full_cached:
-            with _REEP_INDEX_CACHE_LOCK:
+        with _REEP_INDEX_CACHE_LOCK:
+            cached_idx: ReepIndex = cached["index"]  # type: ignore[assignment]
+            # Per-entity-type coverage map: None => FULL slice cached; dict[prov, set[key]] => projected keys cached
+            cached_cands: dict[str, dict[str, set[str]] | None] = cached["cands"]  # type: ignore[assignment]
+            all_full_cached = all(cached_cands.get(et) is None for et in valid_ets)
+            if all_full_cached:
                 _REEP_INDEX_CACHE_STATS["hits"] += 1
-            if candidate_keys is None:
-                return cached_idx
-            return _project_from_full_index(cached_idx, candidate_keys, valid_ets)
+                if candidate_keys is None:
+                    return cached_idx
+                return _project_from_full_index(cached_idx, candidate_keys, valid_ets)
 
-        if candidate_keys is not None:
             delta_by_et: dict[str, dict[str, set[str]]] = {}
             missing_full_ets: set[str] = set()
-            for et in valid_ets:
-                c_et_cands = cached_cands.get(et)
-                if c_et_cands is None:
-                    # Already cached FULL for this entity_type -> covers any projected or full request
-                    continue
-                if et not in candidate_keys:
-                    # Caller wants FULL for an entity_type we only projected
-                    missing_full_ets.add(et)
-                    continue
-                et_delta: dict[str, set[str]] = {}
-                for prov, keys in candidate_keys[et].items():
-                    known = c_et_cands.get(prov)
-                    diff = set(keys) - known if known else set(keys)
-                    if diff:
-                        et_delta[prov] = diff
-                if et_delta:
-                    delta_by_et[et] = et_delta
+            subset_hit = False
+            if candidate_keys is not None:
+                for et in valid_ets:
+                    c_et_cands = cached_cands.get(et)
+                    if c_et_cands is None:
+                        if et in candidate_keys:
+                            subset_hit = True
+                        continue
+                    if et not in candidate_keys:
+                        missing_full_ets.add(et)
+                        continue
+                    et_delta: dict[str, set[str]] = {}
+                    req_provs = candidate_keys[et]
+                    for prov, keys in req_provs.items():
+                        known = c_et_cands.get(prov)
+                        kset = set(keys)
+                        diff = kset - known if known else kset
+                        if diff:
+                            et_delta[prov] = diff
+                        elif known and kset < known:
+                            subset_hit = True
+                    for prov, known in c_et_cands.items():
+                        if known and not req_provs.get(prov):
+                            subset_hit = True
+                    if et_delta:
+                        delta_by_et[et] = et_delta
 
-            if not delta_by_et and not missing_full_ets:
-                with _REEP_INDEX_CACHE_LOCK:
+                if not delta_by_et and not missing_full_ets:
                     _REEP_INDEX_CACHE_STATS["hits"] += 1
-                return cached_idx
+                    if subset_hit:
+                        return _project_from_full_index(cached_idx, candidate_keys, valid_ets)
+                    return cached_idx
 
-            if not missing_full_ets:
-                # Incremental O(|delta|) refresh reusing cached redirects & untouched entity-type slices!
-                pf_b = pq.ParquetFile(bridges_path)
-                _validate_parquet_schema(pf_b, "bridges.parquet")
-                pf_o = pq.ParquetFile(overlay_path)
-                _validate_parquet_schema(pf_o, "overlay_links.parquet")
-                pf_e = pq.ParquetFile(entities_path)
-                _validate_parquet_schema(pf_e, "entities.parquet")
+                known_entity_rids = set(cached_idx.entities.keys())
+                cached_redirects = cached["redirects"]
+            else:
+                missing_full_ets = set(valid_ets)
+                known_entity_rids = set()
+                cached_redirects = None
 
-                valid_redirects, invalid_redirect_sources, _redirect_stats = cached["redirects"]  # type: ignore[misc]
-                delta_slices = _build_projected_slices(
-                    pf_b, pf_o,
-                    cands_by_et=delta_by_et,
-                    valid_redirects=valid_redirects,
-                    invalid_redirect_sources=invalid_redirect_sources,
-                    budget=budget,
-                )
+        if candidate_keys is not None and not missing_full_ets:
+            # Incremental O(|delta|) refresh: read Parquet & entities metadata BEFORE mutating cache state (atomic under lock)!
+            pf_b = pq.ParquetFile(bridges_path)
+            _validate_parquet_schema(pf_b, "bridges.parquet")
+            pf_o = pq.ParquetFile(overlay_path)
+            _validate_parquet_schema(pf_o, "overlay_links.parquet")
+            pf_e = pq.ParquetFile(entities_path)
+            _validate_parquet_schema(pf_e, "entities.parquet")
 
-                new_rids: set[str] = set()
-                for et, d_sl in delta_slices.items():
-                    base_sl = cached_idx.slices[et]
-                    for prov in _CANON_PROVIDERS_BY_ENTITY[et]:
-                        base_sl.ext_to_rid[prov].update(d_sl.ext_to_rid[prov])
-                        base_sl.rid_to_ext[prov].update(d_sl.rid_to_ext[prov])
-                        for rid in d_sl.rid_to_ext[prov]:
-                            if rid not in cached_idx.entities:
-                                new_rids.add(rid)
-                        for v in d_sl.ext_to_rid[prov].values():
-                            if isinstance(v, str) and v not in cached_idx.entities:
-                                new_rids.add(v)
-                    overlap_counts, union_cnt = _compute_overlap_counts(base_sl.rid_to_ext)
-                    base_sl.upstream_opta_overlap = overlap_counts
-                    base_sl.upstream_opta_union = union_cnt
-                    et_store = cached_cands[et]
-                    assert et_store is not None
-                    for prov, ks in delta_by_et[et].items():
-                        et_store.setdefault(prov, set()).update(ks)
+            valid_redirects, invalid_redirect_sources, _redirect_stats = cached_redirects  # type: ignore[misc]
+            delta_slices = _build_projected_slices(
+                pf_b, pf_o,
+                cands_by_et=delta_by_et,
+                valid_redirects=valid_redirects,
+                invalid_redirect_sources=invalid_redirect_sources,
+                budget=budget,
+            )
 
-                if new_rids:
-                    cached_idx.entities.update(_load_entities_meta(pf_e, new_rids, budget=budget))
+            new_rids: set[str] = set()
+            for et, d_sl in delta_slices.items():
+                for prov in _CANON_PROVIDERS_BY_ENTITY[et]:
+                    for rid in d_sl.rid_to_ext[prov]:
+                        if rid not in known_entity_rids:
+                            new_rids.add(rid)
+                    for v in d_sl.ext_to_rid[prov].values():
+                        if isinstance(v, str) and v not in known_entity_rids:
+                            new_rids.add(v)
 
-                with _REEP_INDEX_CACHE_LOCK:
+            new_entities = _load_entities_meta(pf_e, new_rids, budget=budget) if new_rids else {}
+
+            with _REEP_INDEX_CACHE_LOCK:
+                if _REEP_INDEX_CACHE is cached:
+                    for et, d_sl in delta_slices.items():
+                        base_sl = cached_idx.slices[et]
+                        for prov in _CANON_PROVIDERS_BY_ENTITY[et]:
+                            base_sl.ext_to_rid[prov].update(d_sl.ext_to_rid[prov])
+                            base_sl.rid_to_ext[prov].update(d_sl.rid_to_ext[prov])
+                        overlap_counts, union_cnt = _compute_overlap_counts(base_sl.rid_to_ext)
+                        base_sl.upstream_opta_overlap = overlap_counts
+                        base_sl.upstream_opta_union = union_cnt
+                        et_store = cached_cands[et]
+                        assert et_store is not None
+                        for prov, ks in delta_by_et[et].items():
+                            et_store.setdefault(prov, set()).update(ks)
+                    if new_entities:
+                        cached_idx.entities.update(new_entities)
                     _REEP_INDEX_CACHE_STATS["delta_hits"] += 1
-                return cached_idx
+                    if subset_hit:
+                        return _project_from_full_index(cached_idx, candidate_keys, valid_ets)
+                    return cached_idx
 
     # Cold build (cache miss)
     pf_b = pq.ParquetFile(bridges_path)
@@ -2020,31 +2091,35 @@ def collect_db_candidate_keys(
     extra_understat_players: set[str] | None = None,
 ) -> dict[str, dict[str, set[str]]]:
     """Collect active Vega provider keys so build_reep_index projects global maps to compact memory footprint."""
-    cands: dict[str, dict[str, set[str]]] = {
-        "team": defaultdict(set),
-        "player": defaultdict(set),
-        "match": defaultdict(set),
-    }
-    for et, prov, pkey in conn.execute(
-        """SELECT entity_type::text, provider::text, provider_key
-           FROM core.provider_ids
-           WHERE entity_type IN ('team', 'player', 'match')
-             AND provider IN ('opta', 'transfermarkt', 'wikidata', 'uefa', 'fifa', 'fbref', 'understat')"""
-    ):
-        cands[et][prov].add(pkey)
-    if extra_opta_teams:
-        cands["team"]["opta"].update(extra_opta_teams)
-    if extra_opta_players:
-        cands["player"]["opta"].update(extra_opta_players)
-    if extra_fbref_matches:
-        cands["match"]["fbref"].update(extra_fbref_matches)
-    if extra_understat_matches:
-        cands["match"]["understat"].update(extra_understat_matches)
-    if extra_understat_teams:
-        cands["team"]["understat"].update(extra_understat_teams)
-    if extra_understat_players:
-        cands["player"]["understat"].update(extra_understat_players)
-    return cands
+    try:
+        cands: dict[str, dict[str, set[str]]] = {
+            "team": defaultdict(set),
+            "player": defaultdict(set),
+            "match": defaultdict(set),
+        }
+        for et, prov, pkey in conn.execute(
+            """SELECT entity_type::text, provider::text, provider_key
+               FROM core.provider_ids
+               WHERE entity_type IN ('team', 'player', 'match')
+                 AND provider IN ('opta', 'transfermarkt', 'wikidata', 'uefa', 'fifa', 'fbref', 'understat')"""
+        ):
+            cands[et][prov].add(pkey)
+        if extra_opta_teams:
+            cands["team"]["opta"].update(extra_opta_teams)
+        if extra_opta_players:
+            cands["player"]["opta"].update(extra_opta_players)
+        if extra_fbref_matches:
+            cands["match"]["fbref"].update(extra_fbref_matches)
+        if extra_understat_matches:
+            cands["match"]["understat"].update(extra_understat_matches)
+        if extra_understat_teams:
+            cands["team"]["understat"].update(extra_understat_teams)
+        if extra_understat_players:
+            cands["player"]["understat"].update(extra_understat_players)
+        return cands
+    except Exception as exc:
+        _record_reep_load_state("degraded", stamp=None, error=f"{type(exc).__name__}: {str(exc)[:300]}")
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -2056,8 +2131,14 @@ def _has_reep_links_table(conn) -> bool:
 
 
 def record_reep_attribution(conn, release_files: ReepReleaseFiles) -> None:
-    """Record CC0-1.0 Reep attribution in core.source_revisions (PN-62)."""
+    """Record CC0-1.0 Reep attribution in core.source_revisions (PN-62, P1-7 / F07).
+
+    Fails closed when migration 198 (ops.reep_links) is absent so non-dry-run sync clears reep_index
+    and degrades cleanly instead of letting ingest write Reep-linked rows without the ledger.
+    """
     try:
+        if not _has_reep_links_table(conn):
+            raise ReepSchemaError("missing_reep_links_ledger")
         with conn.transaction():
             conn.execute(
                 """INSERT INTO core.source_revisions
@@ -2688,26 +2769,26 @@ def rebind_reep_links_on_merge(
 
     tx_owner = conn if hasattr(conn, "transaction") else conn.connection
     with tx_owner.transaction():
-        loser_rows = conn.execute(
-            """SELECT target_provider::text, target_key, status, lineup_verified
+        # Lock BOTH loser & survivor rows in ONE deterministic ascending order (prevents AB-BA deadlocks!)
+        locked_rows = conn.execute(
+            """SELECT entity_id, target_provider::text, target_key, status, lineup_verified
                FROM ops.reep_links
-               WHERE entity_type = %s AND entity_id = %s
-               ORDER BY target_provider::text, target_key
+               WHERE entity_type = %s AND entity_id IN (%s, %s)
+               ORDER BY entity_id, target_provider::text, target_key
                FOR UPDATE""",
-            (entity_type, loser_id),
+            (entity_type, loser_id, survivor_id),
         ).fetchall()
+        loser_rows = [
+            (tprov, tkey, st, lver)
+            for eid, tprov, tkey, st, lver in locked_rows
+            if int(eid) == int(loser_id)
+        ]
 
         if loser_rows:
             surv_active_provs: set[str] = {
-                r[0]
-                for r in conn.execute(
-                    """SELECT target_provider::text
-                       FROM ops.reep_links
-                       WHERE entity_type = %s AND entity_id = %s AND status = 'active'
-                       ORDER BY target_provider::text, target_key
-                       FOR UPDATE""",
-                    (entity_type, survivor_id),
-                )
+                tprov
+                for eid, tprov, _tkey, st, _lver in locked_rows
+                if int(eid) == int(survivor_id) and st == "active"
             }
             surv_current_keys: dict[str, set[str]] = defaultdict(set)
             for prov, pkey in conn.execute(
@@ -2753,25 +2834,28 @@ def rebind_reep_links_on_merge(
                     )
 
             for tprov, items in sorted(active_by_prov.items()):
-                # Deterministic preference: key already current on survivor > current anywhere > lineup_verified > key order
+                # Deterministic preference: key current on survivor > current on loser > unrecorded > demoted/3rd-entity
                 def _rank(item: tuple[str, bool]) -> tuple[int, int, str]:
                     tk, lv = item
                     ps = pid_state.get((tprov, tk))
                     if ps == (int(survivor_id), True):
                         r0 = 0
-                    elif ps is not None and ps[1]:
+                    elif ps == (int(loser_id), True):
                         r0 = 1
                     elif ps is None:
                         r0 = 2
-                    else:
+                    elif not ps[1]:
                         r0 = 3
+                    else:
+                        r0 = 4  # held by a 3rd entity
                     return (r0, 0 if lv else 1, tk)
 
                 for tkey, _lver in sorted(items, key=_rank):
                     ps = pid_state.get((tprov, tkey))
                     demoted_or_retired = ps is not None and not ps[1]
+                    held_by_other_entity = ps is not None and ps[0] not in (int(loser_id), int(survivor_id))
                     survivor_holds_other = any(k != tkey for k in surv_current_keys.get(tprov, ()))
-                    if (tprov in surv_active_provs) or survivor_holds_other or demoted_or_retired:
+                    if (tprov in surv_active_provs) or survivor_holds_other or demoted_or_retired or held_by_other_entity:
                         conn.execute(
                             """UPDATE ops.reep_links
                                SET entity_id = %s,
@@ -3252,11 +3336,16 @@ def _load_player_competitions(conn, player_ids: list[int], *, chunk_size: int = 
     active_seasons = sorted({
         int(r[0])
         for r in conn.execute(
-            """SELECT DISTINCT cs.season_id
-               FROM core.competition_seasons cs
+            """WITH distinct_seasons AS (
+                 SELECT DISTINCT cs.season_id
+                 FROM core.competition_seasons cs
+                 WHERE cs.season_id IS NOT NULL
+               )
+               SELECT ds.season_id
+               FROM distinct_seasons ds
                WHERE EXISTS (
-                 SELECT 1 FROM core.matches m
-                 WHERE m.competition_season_id = cs.id AND m.season_id = cs.season_id
+                 SELECT 1 FROM core.lineup_players lp
+                 WHERE lp.season_id = ds.season_id
                )"""
         )
         if r[0] is not None
@@ -3653,7 +3742,7 @@ def _audit_existing_dual_linked_precision(conn, reep_index: ReepIndex) -> tuple[
             bucket["ambiguity_rate_pct"] = round(100.0 * amb / indep_total, 3) if indep_total > 0 else None
             bucket["missing_rate_pct"] = round(100.0 * miss / indep_total, 3) if indep_total > 0 else None
             bucket["precision_gate_passed"] = bool(
-                chk > 0 and bucket["precision_pct"] is not None and bucket["precision_pct"] >= 99.5
+                chk > 0 and bucket["reep_agrees_count"] * 1000 >= chk * 995
             )
 
     return precision, sample_disagreements
@@ -4103,6 +4192,23 @@ def stage_reverse_transfermarkt_reads(
     now: datetime | None = None,
 ) -> dict:
     """Queue daily-capped priority-9 'profile' and 'club' reads in ops.transfermarkt_reads (NEVER writes core.provider_ids!)."""
+    try:
+        return _stage_reverse_transfermarkt_reads_impl(
+            conn, reep_index, max_players=max_players, max_clubs=max_clubs, now=now,
+        )
+    except Exception as exc:
+        _record_reep_load_state("degraded", stamp=None, error=f"{type(exc).__name__}: {str(exc)[:300]}")
+        raise
+
+
+def _stage_reverse_transfermarkt_reads_impl(
+    conn,
+    reep_index: ReepIndex,
+    *,
+    max_players: int = 2000,
+    max_clubs: int = 200,
+    now: datetime | None = None,
+) -> dict:
     ts = now or datetime.now(timezone.utc)
     plan = _preview_reverse_transfermarkt(conn, reep_index)
 
@@ -4172,6 +4278,19 @@ def promote_staged_reverse_transfermarkt(
     dry_run: bool = False,
 ) -> dict:
     """Promote post-fetch verified Transfermarkt clubs & players into core.provider_ids atomically (PN-61)."""
+    try:
+        return _promote_staged_reverse_transfermarkt_impl(conn, reep_index, dry_run=dry_run)
+    except Exception as exc:
+        _record_reep_load_state("degraded", stamp=None, error=f"{type(exc).__name__}: {str(exc)[:300]}")
+        raise
+
+
+def _promote_staged_reverse_transfermarkt_impl(
+    conn,
+    reep_index: ReepIndex,
+    *,
+    dry_run: bool = False,
+) -> dict:
     plan = _preview_reverse_transfermarkt(conn, reep_index)
     if dry_run:
         return {
@@ -4318,6 +4437,14 @@ def _find_stub_merge_candidates(conn, reep_index: ReepIndex) -> list[tuple[str, 
 
 def generate_stub_merge_reviews(conn, reep_index: ReepIndex, *, dry_run: bool = False) -> dict:
     """Emit REEP_STUB_MERGE_CANDIDATE reviews for UEFA/FIFA stubs matching active PitchAPI/Opta teams (PN-61)."""
+    try:
+        return _generate_stub_merge_reviews_impl(conn, reep_index, dry_run=dry_run)
+    except Exception as exc:
+        _record_reep_load_state("degraded", stamp=None, error=f"{type(exc).__name__}: {str(exc)[:300]}")
+        raise
+
+
+def _generate_stub_merge_reviews_impl(conn, reep_index: ReepIndex, *, dry_run: bool = False) -> dict:
     from .reconcile import record_review
 
     cands = _find_stub_merge_candidates(conn, reep_index)

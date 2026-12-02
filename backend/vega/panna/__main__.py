@@ -339,10 +339,14 @@ def main(argv=None) -> int:
                     result["reep_error"] = load_state.get("error")
                     if result.get("status") == "ok":
                         result["status"] = "degraded"
-                elif result.get("status") == "skipped":
-                    result["reep_status"] = "skipped"
-                else:
+                elif load_state.get("status") == "ok":
                     result["reep_status"] = "ok"
+                elif result.get("status") in ("locked", "skipped"):
+                    result["reep_status"] = result["status"]
+                else:
+                    result["reep_status"] = "degraded"
+                    if result.get("status") == "ok":
+                        result["status"] = "degraded"
             else:
                 result.setdefault("reep_status", "disabled")
         print(json.dumps(result, default=str))

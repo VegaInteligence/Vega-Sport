@@ -564,6 +564,76 @@ class ReaderTest(unittest.TestCase):
             kf, uf = focus_reader.next_units()
             self.assertEqual((kf, uf), ("injuries", [("777777", 1)]))
 
+    def test_p1_10_enqueue_q5_q6_quarantine_and_low_priority_fairness_ordering(self):
+        """Regression tests for verifier items #7 (enqueue Q5 & Q6 quarantine bypass) & #8 (unread club/profile starvation)."""
+        x = self.db.execute
+        with self.db.transaction(force_rollback=True):
+            now = x("SELECT now()").fetchone()[0]
+            x("INSERT INTO core.seasons(id, label) VALUES (2026, '2026/2027') ON CONFLICT DO NOTHING")
+            x("INSERT INTO core.competitions(id, name) VALUES (96, 'P110 Q56 League') ON CONFLICT DO NOTHING")
+            x("INSERT INTO core.competition_seasons(id, competition_id, season_id) VALUES (96, 96, 2026) ON CONFLICT DO NOTHING")
+            x("INSERT INTO core.teams(id, name) VALUES (961, 'Q5 Key Club'), (962, 'Q5 Ent Club'), (963, 'Q5 Clean Club')")
+            x("INSERT INTO core.players(id, name) VALUES (9610, 'Q6 Ent Player'), (9611, 'Q6 Clean Player')")
+            x("INSERT INTO core.matches(id, competition_season_id, season_id, source, home_team_id, away_team_id, kickoff_at, match_date, status) VALUES (9600, 96, 2026, 'pitchapi', 961, 963, now() - interval '1 day', current_date - 1, 'finished')")
+            # Links: team 961 -> '9611' (key-quarantined), team 962 -> '9612' (entity-quarantined via '96120'), team 963 -> '9613' (clean)
+            # player 9610 -> '96101' (entity-quarantined via '96100'), player 9611 -> '96111' (clean)
+            x("""INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+                 VALUES ('team', 'transfermarkt', '9611', 961, true),
+                        ('team', 'transfermarkt', '9612', 962, true),
+                        ('team', 'transfermarkt', '9613', 963, true),
+                        ('player', 'transfermarkt', '96101', 9610, true),
+                        ('player', 'transfermarkt', '96111', 9611, true)""")
+            x("""INSERT INTO ops.provider_links(entity_type, provider, provider_key, entity_id, rule, quarantined_at, quarantine_reason)
+                 VALUES ('team', 'transfermarkt', '9611', 961, 'club_votes', now(), 'wrong_club'),
+                        ('team', 'transfermarkt', '96120', 962, 'club_votes', now(), 'wrong_club'),
+                        ('player', 'transfermarkt', '96100', 9610, 'squad', now(), 'birth_date_differs')""")
+            # Squads contain quarantined clubs (without core.provider_clubs rows -> Q5) AND entity-quarantined player '96101' (without core.provider_players -> Q6)!
+            x("""INSERT INTO core.provider_squads(provider, club_key, season_year, player_key, read_on)
+                 VALUES ('transfermarkt', '9611', 2026, '96101', current_date),
+                        ('transfermarkt', '9612', 2026, '96101', current_date),
+                        ('transfermarkt', '9613', 2026, '96111', current_date)""")
+            x("DELETE FROM ops.transfermarkt_reads")
+
+            reader = tm.Reader(self.db, FakeApi(), interval=0, jitter=0, sleep=lambda s: None, clock=lambda: now, log=lambda *a, **k: None)
+            reader.enqueue(now)
+
+            # Item #7a (Query 5): quarantined clubs '9611' & '9612' must NOT be enqueued as 'club', while clean '9613' IS enqueued!
+            queued_clubs = {r[0] for r in x("SELECT provider_key FROM ops.transfermarkt_reads WHERE kind = 'club' AND provider_key IN ('9611', '9612', '9613')").fetchall()}
+            self.assertEqual(queued_clubs, {"9613"})
+
+            # Item #7b (Query 6): entity-quarantined player '96101' must NOT be enqueued as 'profile', while clean '96111' IS enqueued!
+            queued_profiles = {r[0] for r in x("SELECT provider_key FROM ops.transfermarkt_reads WHERE kind = 'profile' AND provider_key IN ('96101', '96111')").fetchall()}
+            self.assertEqual(queued_profiles, {"96111"})
+
+            # Item #8: 105 already-read prio-9 profiles overdue 48h + 1 unread profile overdue 30h ('999999') + 1 unread club overdue 72h ('888888')
+            x("DELETE FROM ops.transfermarkt_reads")
+            x("INSERT INTO ops.transfermarkt_reads(kind, provider_key, priority, next_due_at) VALUES ('search', '5999', 1, now() - interval '1 hour')")
+            for i in range(105):
+                x("INSERT INTO ops.transfermarkt_reads(kind, provider_key, priority, next_due_at, read_at) VALUES ('profile', %s, 9, now() - interval '48 hours', now() - interval '72 hours')", (f"700{i:03d}",))
+            x("INSERT INTO ops.transfermarkt_reads(kind, provider_key, priority, next_due_at, read_at) VALUES ('profile', '999999', 9, now() - interval '30 hours', NULL)")
+            x("INSERT INTO ops.transfermarkt_reads(kind, provider_key, priority, next_due_at, read_at) VALUES ('club', '888888', 9, now() - interval '72 hours', NULL)")
+
+            fresh_r = tm.Reader(self.db, FakeApi(), interval=0, jitter=0, sleep=lambda s: None, clock=lambda: now, log=lambda *a, **k: None)
+            k1, u1 = fresh_r.next_units()
+            # Oldest unread 72h club '888888' MUST dispatch first (not starved behind profile!)
+            self.assertEqual(k1, "club")
+            self.assertEqual([k for k, _p in u1], ["888888"])
+            x("UPDATE ops.transfermarkt_reads SET read_at = now(), next_due_at = now() + interval '1 day' WHERE kind = 'club' AND provider_key = '888888'")
+
+            # Next fresh startup / fairness slice MUST include unread '999999' FIRST (never displaced by 105 already-read 48h profiles!)
+            fresh_r2 = tm.Reader(self.db, FakeApi(), interval=0, jitter=0, sleep=lambda s: None, clock=lambda: now, log=lambda *a, **k: None)
+            k2, u2 = fresh_r2.next_units()
+            self.assertEqual(k2, "profile")
+            self.assertIn("999999", [k for k, _p in u2])
+            self.assertEqual(u2[0][0], "999999")
+
+            # Also verify non-starved fairness slice (starved_only=False) puts unread '999999' ahead of 105 already-read profiles!
+            fresh_r3 = tm.Reader(self.db, FakeApi(), interval=0, jitter=0, sleep=lambda s: None, clock=lambda: now, log=lambda *a, **k: None)
+            fresh_r3._high_priority_streak = tm.LOW_PRIORITY_FAIRNESS_EVERY
+            k3, u3 = fresh_r3.next_units()
+            self.assertEqual(k3, "profile")
+            self.assertEqual(u3[0][0], "999999")
+
 
 
 # -- §45 (FAILURE_MODES.md): the search links no reserve to a first team (E03c, E03g) --
