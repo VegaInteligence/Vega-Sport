@@ -65,6 +65,7 @@ STATE_REFRESH_INTERVAL = 60.0
 SCHEDULE_CHECK_INTERVAL = 30.0
 ROLLOVER_GRACE_DEFAULT = 120.0
 ROLLOVER_READY_POLL_SECONDS = 2.0
+ROLLOVER_READY_TTL_SECONDS = 20.0
 SCHEDULE_MAX_CONSECUTIVE_ERRORS = 3
 SCHEDULE_MAX_ERROR_SECONDS = 90.0
 PLAYER_POS_TTL = 900.0  # 15 minutes
@@ -286,6 +287,7 @@ class ScheduleGuard:
         require_metadata=None,
         max_consecutive_errors=SCHEDULE_MAX_CONSECUTIVE_ERRORS,
         max_error_seconds=SCHEDULE_MAX_ERROR_SECONDS,
+        exposed=False,
         log=print,
     ):
         self.schedule_name = schedule_name
@@ -294,6 +296,7 @@ class ScheduleGuard:
         self.interval = float(interval)
         self.max_consecutive_errors = int(max_consecutive_errors)
         self.max_error_seconds = float(max_error_seconds)
+        self._exposed = bool(exposed)
         self._metadata_fn = metadata_fn if metadata_fn is not None else _ecs_task_definition_id
         in_ecs = bool(os.environ.get("ECS_CONTAINER_METADATA_URI_V4"))
         self._require_metadata = (in_ecs if require_metadata is None else bool(require_metadata)) and (initial_task_def_arn is None)
@@ -305,6 +308,8 @@ class ScheduleGuard:
             if self._initial_td_id is None and self._require_metadata:
                 self._metadata_errors = 1
         self._last_check = None
+        self._last_check_fresh = False
+        self.last_observed_td_id = None
         self._consecutive_errors = 0
         self._error_since = None
         self.log = log
@@ -322,6 +327,7 @@ class ScheduleGuard:
         return self._client
 
     def check(self, now):
+        self._last_check_fresh = False
         if not self.schedule_name:
             return None
         if self._last_check is not None and (now - self._last_check).total_seconds() < self.interval:
@@ -356,11 +362,18 @@ class ScheduleGuard:
             return None
         self._consecutive_errors = 0
         self._error_since = None
+        self._last_check_fresh = True
         if resp.get("State") == "DISABLED":
             self.log(f"live schedule={self.schedule_name} outcome=schedule_disabled")
             return "schedule_disabled"
+        # R5-P2-6: switching LiveExposure public -> off must halt public broadcasts immediately (0 s grace)!
+        desc = resp.get("Description")
+        if self._exposed and isinstance(desc, str) and "exposure=off" in desc:
+            self.log(f"live schedule={self.schedule_name} outcome=exposure_disabled")
+            return "exposure_disabled"
         td_arn = ((resp.get("Target") or {}).get("EcsParameters") or {}).get("TaskDefinitionArn")
         td_id = _td_id(td_arn)
+        self.last_observed_td_id = td_id
         if self._initial_td_id is None:
             if not self._require_metadata:
                 self._initial_td_id = td_id
@@ -457,7 +470,10 @@ class Ingestor:
             return False
         if expires_at <= cur.timestamp():
             return False
-        if self._rollover_detected_at is not None and ready_at < self._rollover_detected_at.timestamp() - 120.0:
+        # R5-P2-2: require fresh short-lived heartbeat (<= 20 s old) so an OOM/SIGKILLed successor cannot leave a zombie marker!
+        if (cur.timestamp() - ready_at) > ROLLOVER_READY_TTL_SECONDS:
+            return False
+        if self._rollover_detected_at is not None and ready_at < self._rollover_detected_at.timestamp() - ROLLOVER_READY_TTL_SECONDS:
             return False
         return True
 
@@ -478,9 +494,17 @@ class Ingestor:
                     self.stop_reason = reason
                     return True
             elif reason:
-                # schedule_disabled / schedule_check_failed always stop immediately (0 s grace)!
+                # schedule_disabled / exposure_disabled / schedule_check_failed always stop immediately (0 s grace)!
                 self.stop_reason = reason
                 return True
+            elif self._rollover_detected_at is not None:
+                # R5-P2-3: if a fresh get_schedule() shows CFN rolled back to our own task definition, cancel grace!
+                obs_td = getattr(self.schedule_guard, "last_observed_td_id", None)
+                init_td = getattr(self.schedule_guard, "_initial_td_id", None)
+                if getattr(self.schedule_guard, "_last_check_fresh", False) and obs_td and init_td and obs_td == init_td:
+                    self._rollover_detected_at = None
+                    self._rollover_last_poll_at = None
+                    self.log(f"live owner={self.owner} outcome=rollover_cancelled_rollback")
         # R4-P2-1: during bounded rollover grace after task_def_changed, keep streaming until EITHER a live
         # successor signals rollover#ready (polled <= 2 s) OR the bounded grace deadline expires!
         if self._rollover_detected_at is not None:
@@ -3038,20 +3062,22 @@ def main(
     rollover_started = time.monotonic()
     lease_deadline = rollover_started + rollover_wait_s
     start_now = _now()
-    if wait_rollover and hasattr(store, "signal_rollover_ready"):
-        try:
-            store.signal_rollover_ready(
-                owner,
-                now=start_now.timestamp(),
-                expires_at=start_now.timestamp() + max(180.0, rollover_wait_s + 60.0),
-            )
-        except Exception:
-            pass
     acquired_now = start_now
     leased = False
     try:
         while not stop_requested[0]:
             start_now = _now()
+            # R5-P2-2: refresh short-lived (20 s) readiness heartbeat on EVERY wait tick so transient writes
+            # self-heal and an OOM/SIGKILLed successor never leaves a long-lived zombie marker!
+            if wait_rollover and hasattr(store, "signal_rollover_ready"):
+                try:
+                    store.signal_rollover_ready(
+                        owner,
+                        now=start_now.timestamp(),
+                        expires_at=start_now.timestamp() + ROLLOVER_READY_TTL_SECONDS,
+                    )
+                except Exception as err:
+                    print(f"live owner={owner} outcome=rollover_ready_signal_error error={type(err).__name__}", flush=True)
             if store.lease(INGESTOR, owner, (start_now + LEASE).timestamp(), start_now.timestamp()):
                 acquired_now = _now()
                 leased = True
@@ -3066,6 +3092,8 @@ def main(
             except Exception:
                 pass
     if not leased:
+        if wait_rollover and not stop_requested[0]:
+            print(f"live owner={owner} outcome=rollover_wait_timeout waited_s={int(time.monotonic() - rollover_started)}", flush=True)
         print(f"live owner={owner} outcome=another-ingestor-runs", flush=True)
         return 0
     if wait_rollover:
@@ -3108,12 +3136,12 @@ def main(
         # try/finally so lease#ingestor is ALWAYS released on startup failure (P2-01, P2-09)!
         region = environ.get("AWS_REGION", "us-east-2")
         schedule_name = environ.get("V2_LIVE_SCHEDULE_NAME", "")
+        exposed = environ.get("V2_LIVE_EXPOSURE", "off") == "public"
         guard = (
             schedule_guard_factory(schedule_name)
             if schedule_guard_factory is not None
-            else (ScheduleGuard(schedule_name, region=region, log=lambda l: print(l, flush=True)) if schedule_name else None)
+            else (ScheduleGuard(schedule_name, region=region, exposed=exposed, log=lambda l: print(l, flush=True)) if schedule_name else None)
         )
-        exposed = environ.get("V2_LIVE_EXPOSURE", "off") == "public"
 
         def _on_broadcast_published(match, committed_at, broadcast_at):
             if committed_at is not None and broadcast_at is not None:
@@ -3213,10 +3241,15 @@ def main(
                 if elapsed >= DB_RECONNECT_MAX_SECONDS:
                     exit_code = 1
                     break
-                if guard is not None and guard.check(_now()):
+                rn_store = _now()
+                if ingestor is not None:
+                    if ingestor._should_stop(rn_store):
+                        stop_requested[0] = True
+                        print(f"live owner={owner} outcome=stopped reason={ingestor.stop_reason}", flush=True)
+                        exit_code = 0
+                        break
+                elif guard is not None and guard.check(rn_store):
                     stop_requested[0] = True
-                    if ingestor is not None:
-                        ingestor.stop_reason = "schedule_guard"
                     print(f"live owner={owner} outcome=stopped reason=schedule_guard", flush=True)
                     exit_code = 0
                     break
@@ -3256,10 +3289,14 @@ def main(
                     print(f"live owner={owner} outcome=lease_lost", flush=True)
                     exit_code = 0
                     break
-                if guard is not None and guard.check(rn):
+                if ingestor is not None:
+                    if ingestor._should_stop(rn):
+                        stop_requested[0] = True
+                        print(f"live owner={owner} outcome=stopped reason={ingestor.stop_reason}", flush=True)
+                        exit_code = 0
+                        break
+                elif guard is not None and guard.check(rn):
                     stop_requested[0] = True
-                    if ingestor is not None:
-                        ingestor.stop_reason = "schedule_guard"
                     print(f"live owner={owner} outcome=stopped reason=schedule_guard", flush=True)
                     exit_code = 0
                     break

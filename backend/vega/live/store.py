@@ -39,10 +39,10 @@ def _parse_iso_ts(value):
 
 STATE, EVENTS, STATS = "state", "events", "stats"
 INGESTOR = "lease#ingestor"  # the single ingestor's own lease, in the state table
-ROLLOVER_READY_KEY = "rollover#ready"  # successor rollover readiness signal, in the state table (R4-P2-1)
 QUOTA_PREFIX = "quota#utc#"  # durable UTC-day provider quota counters, in the state table
 QUOTA_ACCOUNT_KEY = "quota#account"  # account-wide monotonic embargo across UTC midnight & restarts
 BACKUP_PREFIX = "backup#"  # immutable committed-generation child backup partition during staged writes (Astra P1-01)
+ROLLOVER_READY_KEY = f"{BACKUP_PREFIX}rollover#ready"  # successor rollover readiness signal; backup# prefix keeps rolling-upgrade compat with ff8d886c (R5-P1-1)
 HANDOFF_AUDIT_PREFIX = "audit#handoff#"  # durable per-day discovery->comparison funnel totals (Track A P1-4 / F10)
 HANDOFF_AUDIT_TTL_SECONDS = 30 * 86400
 MAX_TX_ITEMS = 100
@@ -1578,6 +1578,20 @@ class DynamoStore:
                         "provider_reset_at > :rst AND provider_reset_at <= :rst_plus_60 "
                         "AND (attribute_not_exists(provider_remaining) OR provider_remaining > :rem)"
                     ),
+                )
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise
+            try:
+                # Attempt 3 (R5-P1-2): out-of-order higher/equal remaining still initializes or advances same-window provider_reset_at!
+                return _try_update(
+                    base_sets + ["provider_reset_at = :rst"],
+                    {
+                        **base_vals,
+                        ":rst": {"N": str(rst_i)},
+                        ":rst_cutoff": {"N": str(rst_i - 60)},
+                    },
+                    cond="attribute_not_exists(provider_reset_at) OR (provider_reset_at >= :rst_cutoff AND provider_reset_at < :rst)",
                 )
             except ClientError as error:
                 if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":

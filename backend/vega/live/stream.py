@@ -157,18 +157,19 @@ def _error_of(value):
     return PitchError(code if isinstance(code, str) and code else "PROVIDER_ERROR", retry_after=retry_val)
 
 
-def run_stream(slot, open_stream, mailbox, *, max_event_bytes=MAX_EVENT_BYTES, read_bytes=STREAM_READ_BYTES):
+def run_stream(slot, open_stream, mailbox, *, max_event_bytes=MAX_EVENT_BYTES, read_bytes=STREAM_READ_BYTES, clock=None):
     """The reader thread's body: open, read until the end or a stop, post what came and why it ended."""
+    _clk = clock if clock is not None else (lambda: datetime.now(timezone.utc))
     try:
         stream = open_stream()
     except PitchError as error:
-        mailbox.control(slot, "failed", error=error)
+        mailbox.control(slot, "failed", error=error, received_at=_clk())
         return
     except Exception:
-        mailbox.control(slot, "failed", error=PitchError("TRANSPORT_ERROR"))
+        mailbox.control(slot, "failed", error=PitchError("TRANSPORT_ERROR"), received_at=_clk())
         return
     slot.stream = stream
-    mailbox.control(slot, "opened", quota=stream.quota)
+    mailbox.control(slot, "opened", quota=stream.quota, received_at=_clk())
     if slot.stop.is_set():
         stream.close()
         mailbox.control(slot, "closed", reason="stopped", error=None, retry=None)

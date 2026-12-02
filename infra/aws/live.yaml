@@ -268,7 +268,7 @@ Resources:
     Type: AWS::Scheduler::Schedule
     Properties:
       Name: vega-v2-live-ingestor
-      Description: Starts the live ingestor (python -m vega.live --until-idle)
+      Description: !Sub 'Starts the live ingestor (python -m vega.live --until-idle; exposure=${LiveExposure})'
       ScheduleExpression: rate(15 minutes)
       FlexibleTimeWindow: {Mode: 'OFF'}
       State: !If [HasProvider, ENABLED, DISABLED]
