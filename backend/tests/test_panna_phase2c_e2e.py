@@ -1265,6 +1265,232 @@ class PannaPhase2cE2ETest(unittest.TestCase):
                 0,
             )
 
+    # ------------------------------------------------------------------
+    # 6. PN-71 P0 regression: Pass 6 DELETE MUST NOT silently drop rows
+    #    under concurrent UPDATE / calculator.PLAYER_SQL EPQ ctid drift!
+    # ------------------------------------------------------------------
+    def test_pn71_pass6_concurrent_update_epq_zero_stranded_rows(self):
+        import threading
+        import time
+        from vega import calculator
+        from vega.panna import ownership
+
+        self._reset_data()
+        seed = self._seed_pitchapi_world()
+        with self.db.transaction():
+            t_h = self._mk_team("EPQ Home", "ENG", "ot_epq_h", pitch_key="t_epq_h")
+            t_o = self._mk_team("EPQ Opp", "ENG", "ot_epq_o", pitch_key="t_epq_o")
+            m1 = self._mk_match(seed["ed_epl"], 2025, date(2025, 10, 1), t_h, t_o, pitch_key="m_epq_1", opta_key="om_epq_1")
+            p_live = self._mk_player("EPQ Live", date(1998, 3, 1), "ENG", pitch_key="p_epq_live")
+            p_dup = self._mk_player("EPQ Dup", date(1998, 3, 1), "ENG", opta_key="op_epq_dup")
+            self.db.execute("UPDATE core.players SET merged_into=%s WHERE id=%s", (p_live, p_dup))
+            self.db.execute("INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (2025,%s,%s,%s,true,9)", (m1, t_h, p_live))
+            # Core has 90 min while agg starts at 80 min so calculator.PLAYER_SQL genuinely updates and moves ctid!
+            self.db.execute("INSERT INTO core.player_match_stats(season_id, match_id, team_id, player_id, minutes_played, touches) VALUES (2025,%s,%s,%s,90,42)", (m1, t_h, p_live))
+            self.db.execute(
+                "INSERT INTO agg.player_season_stats(player_id, team_id, competition_season_id, season_id, appearances, starts, minutes) VALUES (%s,%s,%s,2025,1,1,80),(%s,%s,%s,2025,1,1,80)",
+                (p_live, t_h, seed["ed_epl"], p_dup, t_h, seed["ed_epl"]),
+            )
+            with self.db.cursor() as cur:
+                ownership._record_agg_pending_tx(
+                    cur, "p6-epq-ctid-test",
+                    pids={p_live, p_dup},
+                    eds={seed["ed_epl"]},
+                    mids={m1},
+                    seasons={2025},
+                    recent={(2025, m1)},
+                    pid_seasons={(p_live, 2025)},
+                    pid_mids={(p_live, m1)},
+                )
+
+        with tempfile.TemporaryDirectory() as td, \
+                psycopg.connect(DSN, autocommit=True) as collect_conn, \
+                psycopg.connect(DSN, autocommit=True) as calc_conn, \
+                psycopg.connect(DSN, autocommit=False) as blocker_conn:
+            collect_conn.execute("SET ROLE vega_collect")
+            calc_conn.execute("SET ROLE vega_calc")
+            blocker_conn.execute("SET ROLE vega_calc")
+
+            p_pl = _write_parquet(Path(td), "bio.parquet", {"player_id": ["unused"], "player_name": ["Unused"], "first_name": ["Unused"], "last_name": ["Ex"], "dob": ["1990-01-01"]})
+            p_lu = _write_parquet(Path(td), "lu.parquet", self._empty_lu())
+
+            # Hold uncommitted UPDATE + calculator.PLAYER_SQL moving ctid on BOTH p_dup and p_live!
+            blocker_conn.execute(
+                calculator.PLAYER_SQL,
+                {"cs": seed["ed_epl"], "sid": 2025, "all": True, "players": [], "teams": []},
+            )
+            blocker_conn.execute(
+                "UPDATE agg.player_season_stats SET minutes = 95 WHERE player_id = %s AND competition_season_id = %s",
+                (p_dup, seed["ed_epl"]),
+            )
+
+            res_holder: dict = {}
+            err_holder: list[Exception] = []
+
+            def _run_pass6():
+                try:
+                    res_holder["res"] = ownership.repair_player_ownership(
+                        collect_conn, calc_conn=calc_conn, opta_players_path=p_pl, opta_lineups_path=p_lu, scratch_dir=Path(td),
+                    )
+                except Exception as exc:
+                    err_holder.append(exc)
+
+            t_p6 = threading.Thread(target=_run_pass6, daemon=True)
+            t_p6.start()
+            try:
+                # Wait deterministically until Pass 6 blocks on LockRows for agg.player_season_stats!
+                deadline = time.monotonic() + 10.0
+                blocked = False
+                while time.monotonic() < deadline and t_p6.is_alive():
+                    row = self.db.execute(
+                        """SELECT 1 FROM pg_stat_activity
+                           WHERE datname = current_database()
+                             AND wait_event_type = 'Lock'
+                             AND query ILIKE '%player_season_stats%'"""
+                    ).fetchone()
+                    if row is not None:
+                        blocked = True
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(blocked, "Expected Pass 6 to block on agg.player_season_stats row lock held by blocker_conn")
+                # Commit blocker_conn so EPQ sees the moved ctid on BOTH p_dup and p_live!
+                blocker_conn.commit()
+            finally:
+                try:
+                    blocker_conn.rollback()
+                except Exception:
+                    pass
+                t_p6.join(timeout=15)
+
+            self.assertEqual(err_holder, [], f"Pass 6 raised unexpected error: {err_holder}")
+            self.assertEqual(res_holder["res"]["status"], "ok", res_holder)
+            self.assertEqual(
+                self.db.execute("SELECT count(*) FROM ops.panna_sync_state WHERE release_tag='_ownership_agg_pending'").fetchone()[0],
+                0,
+            )
+            remaining = self.db.execute(
+                "SELECT player_id, minutes FROM agg.player_season_stats WHERE competition_season_id=%s ORDER BY player_id",
+                (seed["ed_epl"],),
+            ).fetchall()
+            self.assertEqual(
+                remaining,
+                [],
+                f"PN-71 P0: Pass 6 MUST delete ALL stale/merged rows even when concurrent UPDATE/PLAYER_SQL moves ctid (got stranded {remaining})",
+            )
+
+    # ------------------------------------------------------------------
+    # 7. PN-69 P1 regression: Pass 1 PO_vs_PO cross-identity split +
+    #    same-run Pass 3 merge MUST NOT wipe protected CONFLICTING_FIRST_Z_GRADE!
+    # ------------------------------------------------------------------
+    def test_pn69_po_vs_po_split_plus_same_run_pass3_retains_conflicting_first_z(self):
+        from vega.panna import ownership
+
+        self._reset_data()
+        seed = self._seed_pitchapi_world()
+        pq_lu = self._empty_lu()
+        run_id = self._mk_power_run(2025, "p2c_p1_split_pass3")
+
+        with self.db.transaction():
+            t_h = self._mk_team("SplitP3 Home", "ENG", "ot_sp3_h", pitch_key="t_sp3_h")
+            t_o = self._mk_team("SplitP3 Opp", "ENG", "ot_sp3_o", pitch_key="t_sp3_o")
+            # Hijacked PO_vs_PO pair: p_c (loser in Pass 3) + p_d (survivor in Pass 3, has TM anchor + more facts)
+            p_c = self._mk_player(
+                "Target Victim", date(1999, 5, 5), "ENG",
+                pitch_key="p_sp3_c", opta_key="op_sp3_kh", pa_names=("Target Victim",),
+            )
+            p_d = self._mk_player(
+                "Target Victim", date(1999, 5, 5), "ENG",
+                pitch_key="p_sp3_d", opta_key="op_sp3_kv",
+                tm_key="990301", tm_name="Target Victim", tm_dob=date(1999, 5, 5),
+                pa_names=("Target Victim",),
+            )
+            # Adoption target for hijacker k_h (already has its own published first_z=1.90 on m_kh!)
+            p_adopt = self._mk_player(
+                "Hijacker Old", date(1992, 1, 1), "ENG",
+                pitch_key="p_sp3_adopt", pa_names=("Hijacker Old",),
+            )
+
+            # 3 shared attested PitchAPI matches on shirt #10 -> triggers Pass 1 PO_vs_PO detach AND same-run Pass 3 merge (p_c -> p_d)!
+            for k in range(3):
+                m = self._mk_match(seed["ed_epl"], 2025, date(2025, 10, 1 + k), t_h, t_o, pitch_key=f"m_sp3_sh_{k}", opta_key=f"om_sp3_sh_{k}")
+                self.db.execute("INSERT INTO core.lineups(season_id, match_id, team_id, side, confirmed) VALUES (2025,%s,%s,'home',true),(2025,%s,%s,'away',true)", (m, t_h, m, t_o))
+                for pid in (p_c, p_d):
+                    self.db.execute("INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (2025,%s,%s,%s,true,10)", (m, t_h, pid))
+                    self.db.execute("INSERT INTO core.player_match_stats(season_id, match_id, team_id, player_id, minutes_played) VALUES (2025,%s,%s,%s,90)", (m, t_h, pid))
+                self.db.execute("INSERT INTO core.opta_lineup_details(season_id, match_id, team_id, player_id, minutes_played) VALUES (2025,%s,%s,%s,90)", (m, t_h, p_d))
+                _emit_lineup_match(pq_lu, f"om_sp3_sh_{k}", "ot_sp3_h", "ot_sp3_o", [("op_sp3_kv", "Target Victim", 10, True, 90)])
+
+            # 1 k_h-only Opta match m_kh where Pass 1 splits (p_c -> p_adopt) AND both hold differing first_z (0.40 vs 1.90)!
+            m_kh = self._mk_match(seed["ed_epl"], 2025, date(2025, 10, 20), t_h, t_o, opta_key="om_sp3_kh_only", source="opta")
+            self.db.execute("INSERT INTO core.lineups(season_id, match_id, team_id, side, confirmed) VALUES (2025,%s,%s,'home',true),(2025,%s,%s,'away',true)", (m_kh, t_h, m_kh, t_o))
+            self.db.execute("INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (2025,%s,%s,%s,true,7)", (m_kh, t_h, p_c))
+            self.db.execute("INSERT INTO core.player_match_stats(season_id, match_id, team_id, player_id, minutes_played) VALUES (2025,%s,%s,%s,90)", (m_kh, t_h, p_c))
+            self.db.execute("INSERT INTO core.opta_lineup_details(season_id, match_id, team_id, player_id, minutes_played) VALUES (2025,%s,%s,%s,90)", (m_kh, t_h, p_c))
+            _emit_lineup_match(pq_lu, "om_sp3_kh_only", "ot_sp3_h", "ot_sp3_o", [("op_sp3_kh", "Hijacker Old", 7, True, 90)])
+            self.db.execute(
+                "INSERT INTO agg.player_match_grades(season_id, match_id, player_id, award_season, team_id, role, minutes, z, first_z, run_id) VALUES (2025,%s,%s,2025,%s,'midfielder',90,0.40,0.40,%s),(2025,%s,%s,2025,%s,'midfielder',90,1.90,1.90,%s)",
+                (m_kh, p_c, t_h, run_id, m_kh, p_adopt, t_h, run_id),
+            )
+
+        with tempfile.TemporaryDirectory() as td, psycopg.connect(DSN, autocommit=True) as calc_conn:
+            calc_conn.execute("SET ROLE vega_calc")
+            p_pl = _write_parquet(
+                Path(td), "bio.parquet",
+                {
+                    "player_id": ["op_sp3_kh", "op_sp3_kv"],
+                    "player_name": ["Hijacker Old", "Target Victim"],
+                    "first_name": ["Hijacker", "Target"],
+                    "last_name": ["Old", "Victim"],
+                    "dob": ["1992-01-01", "1999-05-05"],
+                    "nationality": ["England", "England"],
+                },
+            )
+            p_lu = _write_parquet(Path(td), "lu.parquet", pq_lu)
+            self.db.execute("SET ROLE vega_collect")
+            try:
+                res = ownership.repair_player_ownership(
+                    self.db, calc_conn=calc_conn, opta_players_path=p_pl, opta_lineups_path=p_lu, scratch_dir=Path(td),
+                )
+            finally:
+                self.db.execute("RESET ROLE")
+
+            self.assertEqual(res["hijacks_po_detached"], 1, res)
+            self.assertEqual(res["hijacks_adopted_existing"], 1, res)
+            self.assertEqual(res["dual_pitchapi_merged"], 1, res)
+            self.assertEqual(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (p_c,)).fetchone()[0], p_d)
+            self.assertTrue(
+                self.db.execute("SELECT EXISTS (SELECT 1 FROM ops.identity_review WHERE reason='CONFLICTING_FIRST_Z_GRADE')").fetchone()[0],
+                "Cross-identity split on m_kh MUST record CONFLICTING_FIRST_Z_GRADE",
+            )
+            grades_kh = self.db.execute(
+                "SELECT player_id, round(first_z::numeric, 2)::float8 FROM agg.player_match_grades WHERE match_id=%s ORDER BY player_id",
+                (m_kh,),
+            ).fetchall()
+            self.assertEqual(
+                grades_kh,
+                sorted([(p_c, 0.40), (p_adopt, 1.90)]),
+                f"PN-69 P1: Step 2b MUST NOT delete p_c's cross-identity protected first_z=0.40 when Pass 3 merges p_c->p_d in the same run: {grades_kh}",
+            )
+
+            # Second idempotent run after _ownership_agg_pending was drained MUST STILL preserve BOTH protected grades!
+            self.db.execute("SET ROLE vega_collect")
+            try:
+                res2 = ownership.repair_player_ownership(
+                    self.db, calc_conn=calc_conn, opta_players_path=p_pl, opta_lineups_path=p_lu, scratch_dir=Path(td),
+                )
+            finally:
+                self.db.execute("RESET ROLE")
+            self.assertEqual(res2["status"], "ok", res2)
+            grades_kh_r2 = self.db.execute(
+                "SELECT player_id, round(first_z::numeric, 2)::float8 FROM agg.player_match_grades WHERE match_id=%s ORDER BY player_id",
+                (m_kh,),
+            ).fetchall()
+            self.assertEqual(
+                grades_kh_r2,
+                sorted([(p_c, 0.40), (p_adopt, 1.90)]),
+                f"PN-69 P1: Subsequent rerun MUST STILL preserve cross-identity protected first_z while review is pending: {grades_kh_r2}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

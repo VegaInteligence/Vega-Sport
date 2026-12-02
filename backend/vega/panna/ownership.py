@@ -534,20 +534,6 @@ def _has_bio_dob_conflict(rec: dict | None, okey: str | None, bio_by_okey: dict)
     return any(abs((d - bio_dob).days) > 1 for d in (rec.get("dob"), rec.get("tm_dob")) if d is not None)
 
 
-def _find_conflicting_first_z_grades(agg_conn, pid_a: int, pid_b: int) -> list[tuple[int, int, object, object]]:
-    """Return shared (season_id, match_id, first_z_a, first_z_b) where two players hold differing published first_z grades (Astra R6 players.py #3)."""
-    return agg_conn.execute(
-        """SELECT a.season_id, a.match_id, a.first_z, b.first_z
-           FROM agg.player_match_grades a
-           JOIN agg.player_match_grades b
-             ON b.season_id = a.season_id AND b.match_id = a.match_id
-           WHERE a.player_id = %s AND b.player_id = %s
-             AND a.first_z IS DISTINCT FROM b.first_z
-           ORDER BY a.season_id, a.match_id""",
-        (pid_a, pid_b),
-    ).fetchall()
-
-
 def _per_source_reliable_full_names(rec: dict, bio: dict | None = None) -> list[tuple[str, list[str]]]:
     """Return reliable non-abbreviated multi-token full names grouped separately by independent source (Astra P1-1)."""
     groups: list[tuple[str, list[str]]] = []
@@ -2819,6 +2805,74 @@ def _pk_order_sql(pk_cols: list[str] | None, alias: str = "t") -> sql.Composed:
     return sql.SQL("{a}.tableoid, {a}.ctid").format(a=sql.Identifier(alias))
 
 
+def _delete_agg_pk_ordered(
+    agg_target,
+    sch_id: sql.Identifier,
+    tbl_id: sql.Identifier,
+    alias: str,
+    pk_cols: list[str] | None,
+    where_sql: sql.Composable,
+    params: tuple,
+    *,
+    for_update_of: bool = False,
+    returning_season: bool = False,
+):
+    """Execute a PK-ordered FOR UPDATE + DELETE on `agg.{tbl}` joining by actual PK columns
+    (immune to PostgreSQL EPQ ctid movement under concurrent UPDATE / ON CONFLICT DO UPDATE — PN-71).
+    For any unkeyed fallback (`not pk_cols`), issues two separate statements in the active transaction
+    so the DELETE executes on a fresh post-lock snapshot.
+    """
+    a_id = sql.Identifier(alias)
+    lock_clause = sql.SQL("FOR UPDATE OF {a}").format(a=a_id) if for_update_of else sql.SQL("FOR UPDATE")
+    if pk_cols:
+        pk_sel = sql.SQL(", ").join(
+            sql.SQL("{a}.{c}").format(a=a_id, c=sql.Identifier(c)) for c in pk_cols
+        )
+        pk_join = sql.SQL(" AND ").join(
+            sql.SQL("tgt.{c} = d.{c}").format(c=sql.Identifier(c)) for c in pk_cols
+        )
+        ret_sql = sql.SQL(" RETURNING tgt.season_id") if returning_season else sql.SQL("")
+        res = agg_target.execute(
+            sql.SQL(
+                """WITH doomed AS (
+                     SELECT {pk_sel}
+                     FROM {s}.{t} {a}
+                     WHERE {w}
+                     ORDER BY {pk_sel}
+                     {lock}
+                   )
+                   DELETE FROM {s}.{t} tgt
+                   USING doomed d
+                   WHERE {pk_join}{ret}"""
+            ).format(pk_sel=pk_sel, s=sch_id, t=tbl_id, a=a_id, w=where_sql, lock=lock_clause, pk_join=pk_join, ret=ret_sql),
+            params,
+        )
+        if returning_season:
+            rows = res.fetchall()
+            return len(rows), [int(ds) for (ds,) in rows if ds is not None]
+        return res.rowcount or 0
+    # Unkeyed fallback: lock first, then DELETE in a fresh statement snapshot!
+    agg_target.execute(
+        sql.SQL(
+            """SELECT 1
+               FROM {s}.{t} {a}
+               WHERE {w}
+               ORDER BY {a}.tableoid, {a}.ctid
+               {lock}"""
+        ).format(s=sch_id, t=tbl_id, a=a_id, w=where_sql, lock=lock_clause),
+        params,
+    )
+    ret_sql = sql.SQL(" RETURNING {a}.season_id").format(a=a_id) if returning_season else sql.SQL("")
+    res = agg_target.execute(
+        sql.SQL("DELETE FROM {s}.{t} {a} WHERE {w}{ret}").format(s=sch_id, t=tbl_id, a=a_id, w=where_sql, ret=ret_sql),
+        params,
+    )
+    if returning_season:
+        rows = res.fetchall()
+        return len(rows), [int(ds) for (ds,) in rows if ds is not None]
+    return res.rowcount or 0
+
+
 def _run_agg_tx_with_retry(agg_target, fn, *, label: str, max_attempts: int | None = None):
     """Run one per-table PK-sorted Pass 6 chunk transaction on `agg_target` with jittered exponential
     backoff retry on DeadlockDetected (40P01) and SerializationFailure (40001) (PN-71).
@@ -3127,20 +3181,6 @@ def _repair_player_ownership_impl(
 
     agg_target = calc_conn or conn
     can_del_agg = _can_delete_agg(agg_target)
-    can_read_grades = False
-    try:
-        can_read_grades = bool(
-            agg_target.execute(
-                """SELECT to_regclass('agg.player_match_grades') IS NOT NULL
-                          AND has_table_privilege(current_user, 'agg.player_match_grades', 'SELECT')
-                          AND EXISTS (
-                            SELECT 1 FROM information_schema.columns
-                            WHERE table_schema = 'agg' AND table_name = 'player_match_grades' AND column_name = 'first_z'
-                          )"""
-            ).fetchone()[0]
-        )
-    except psycopg.Error:
-        can_read_grades = False
 
     summary = {
         "status": "ok",
@@ -6397,6 +6437,29 @@ def _repair_player_ownership_impl(
                     p6_chunk_sz = max(1, int(_PASS6_CHUNK_SIZE))
                     merged_canon_chunks = _chunk_merged_by_canon(merged_root_map, p6_chunk_sz) if merged_pids_all else []
 
+                    # PN-69 P1: Collect ALL cross-identity split first_z guards from BOTH this run's
+                    # `fact_migrated_pm` AND durable pending `grade_first_z_split_conflict:*` reviews
+                    # so Pass 6 Step 2b NEVER wipes a Step 2a-protected conflicting first_z (even across reruns!).
+                    split_guard_by_from: dict[int, set[tuple[int, int, int]]] = defaultdict(set)
+                    for m_sid, m_mid, m_from, m_to in fact_migrated_pm:
+                        split_guard_by_from[int(m_from)].add((int(m_sid), int(m_mid), int(m_to)))
+                    if merged_pids_all:
+                        for (rk_sg,) in conn.execute(
+                            """SELECT provider_key
+                               FROM ops.identity_review
+                               WHERE entity_type = 'player'
+                                 AND reason = 'CONFLICTING_FIRST_Z_GRADE'
+                                 AND status = 'pending'
+                                 AND provider_key LIKE 'grade_first_z_split_conflict:%'"""
+                        ).fetchall():
+                            parts_sg = str(rk_sg).split(":")
+                            if len(parts_sg) == 5:
+                                try:
+                                    sg_sid, sg_mid, sg_from, sg_to = int(parts_sg[1]), int(parts_sg[2]), int(parts_sg[3]), int(parts_sg[4])
+                                    split_guard_by_from[sg_from].add((sg_sid, sg_mid, sg_to))
+                                except ValueError:
+                                    pass
+
                     # 1. Frozen published round snapshots (agg.round_teams, agg.round_season_race) — Fable P0-1 + Astra R5 P1-6 & P1-7 + PN-71:
                     #    1a. Repoint verified Pass 1 split appearances on agg.round_teams (same match_id!) to their true owner.
                     if fact_migrated_pm and "round_teams" in agg_table_cols:
@@ -6438,7 +6501,7 @@ def _repair_player_ownership_impl(
                                 agg_chunks_failed = True
 
                     #    1b. Unified canonical + merged-loser projection per (competition_season_id, round_key, final_pid),
-                    #        chunked by canonical root group and PK-locked per table!
+                    #        chunked by canonical root group and PK-locked + PK-joined per table!
                     if merged_canon_chunks:
                         for frozen_tbl, ord_col in (("round_teams", "slot"), ("round_season_race", "rank")):
                             if frozen_tbl not in agg_table_cols:
@@ -6467,8 +6530,7 @@ def _repair_player_ownership_impl(
                                     del_rows = agg_target.execute(
                                         sql.SQL(
                                             """WITH all_proj AS (
-                                                 SELECT t.tableoid AS d_toid, t.ctid AS d_ctid,
-                                                        t.competition_season_id, t.round_key, t.{o} AS ord_val,
+                                                 SELECT t.competition_season_id, t.round_key, t.{o} AS ord_val,
                                                         t.player_id,
                                                         COALESCE(m.canon_pid, t.player_id) AS final_pid,
                                                         (m.dup_pid IS NULL) AS is_canon,
@@ -6479,8 +6541,7 @@ def _repair_player_ownership_impl(
                                                     OR t.player_id IN (SELECT DISTINCT canon_pid FROM _agg_merge_map)
                                                ),
                                                ranked AS (
-                                                 SELECT d_toid, d_ctid,
-                                                        competition_season_id, round_key, final_pid, player_id, ord_val,
+                                                 SELECT competition_season_id, round_key, final_pid, player_id, ord_val,
                                                         row_number() OVER (
                                                           PARTITION BY competition_season_id, round_key, final_pid
                                                           ORDER BY is_canon DESC, z DESC NULLS LAST, ord_val ASC, player_id ASC
@@ -6489,7 +6550,10 @@ def _repair_player_ownership_impl(
                                                )
                                                DELETE FROM agg.{t} t
                                                USING ranked r
-                                               WHERE t.tableoid = r.d_toid AND t.ctid = r.d_ctid AND r.rn > 1
+                                               WHERE t.competition_season_id = r.competition_season_id
+                                                 AND t.round_key = r.round_key
+                                                 AND t.{o} = r.ord_val
+                                                 AND r.rn > 1
                                                RETURNING r.competition_season_id, r.round_key, r.final_pid, r.player_id, r.ord_val"""
                                         ).format(t=_ft, o=_o)
                                     ).fetchall()
@@ -6524,7 +6588,8 @@ def _repair_player_ownership_impl(
                         g_cols = agg_table_cols["player_match_grades"]
                         has_graded_at = "graded_at" in g_cols
                         has_first_z = "first_z" in g_cols
-                        pmg_pk_sql = _pk_order_sql(agg_table_pks.get("player_match_grades"), "g")
+                        pmg_pk_cols = agg_table_pks.get("player_match_grades")
+                        pmg_pk_sql = _pk_order_sql(pmg_pk_cols, "g")
                         # 2a. Explicit Pass 1 split migrations (from_pid -> to_pid) preserving first_z!
                         if fact_migrated_pm:
                             fz_guard_sp = (
@@ -6591,6 +6656,7 @@ def _repair_player_ownership_impl(
 
                         # 2b. Merged losers (PN-69 + PN-71): survivor's published first_z wins! Chunked by canonical root,
                         #     PK-locked before coalescing NULLs, migrating where survivor lacks a grade, and deleting duplicates.
+                        #     Strictly preserves any row protected by a cross-identity Pass 1 split CONFLICTING_FIRST_Z_GRADE!
                         if merged_canon_chunks:
                             order_sql = (
                                 "g.season_id, g.match_id, m.canon_pid, g.graded_at ASC, g.changed_at ASC, g.player_id ASC"
@@ -6601,9 +6667,16 @@ def _repair_player_ownership_impl(
                             sel_ga_sql = ", g.graded_at" if has_graded_at else ""
                             for c_idx, dup_chunk in enumerate(merged_canon_chunks):
                                 chunk_canons = sorted({merged_root_map[d] for d in dup_chunk})
-                                chunk_all_pids = sorted(set(dup_chunk) | set(chunk_canons))
+                                chunk_split_quads = sorted({
+                                    (sg_sid, sg_mid, int(d), sg_to)
+                                    for d in dup_chunk
+                                    for (sg_sid, sg_mid, sg_to) in split_guard_by_from.get(int(d), ())
+                                })
+                                chunk_all_pids = sorted(
+                                    set(dup_chunk) | set(chunk_canons) | {q[3] for q in chunk_split_quads}
+                                )
 
-                                def _tx_pmg_merged(_dups=dup_chunk, _all=chunk_all_pids):
+                                def _tx_pmg_merged(_dups=dup_chunk, _all=chunk_all_pids, _sg_quads=chunk_split_quads):
                                     agg_target.execute(
                                         "CREATE TEMP TABLE _agg_merge_map(dup_pid integer PRIMARY KEY, canon_pid integer NOT NULL) ON COMMIT DROP"
                                     )
@@ -6617,6 +6690,39 @@ def _repair_player_ownership_impl(
                                         ),
                                         (_all,),
                                     )
+                                    has_sg = bool(has_first_z and _sg_quads)
+                                    if has_sg:
+                                        agg_target.execute(
+                                            """CREATE TEMP TABLE _agg_split_fz_guard(
+                                                 season_id smallint NOT NULL,
+                                                 match_id integer NOT NULL,
+                                                 from_pid integer NOT NULL,
+                                                 to_pid integer NOT NULL
+                                               ) ON COMMIT DROP"""
+                                        )
+                                        agg_target.execute(
+                                            """INSERT INTO _agg_split_fz_guard(season_id, match_id, from_pid, to_pid)
+                                               SELECT * FROM unnest(%s::smallint[], %s::integer[], %s::integer[], %s::integer[])""",
+                                            (
+                                                [q[0] for q in _sg_quads],
+                                                [q[1] for q in _sg_quads],
+                                                [q[2] for q in _sg_quads],
+                                                [q[3] for q in _sg_quads],
+                                            ),
+                                        )
+                                    sg_excl_sql = (
+                                        """AND NOT EXISTS (
+                                             SELECT 1 FROM _agg_split_fz_guard sg
+                                             JOIN agg.player_match_grades sp
+                                               ON sp.season_id = sg.season_id AND sp.match_id = sg.match_id
+                                              AND sp.player_id = sg.to_pid
+                                             WHERE sg.season_id = g.season_id AND sg.match_id = g.match_id
+                                               AND sg.from_pid = g.player_id
+                                               AND sp.first_z IS DISTINCT FROM g.first_z
+                                           )"""
+                                        if has_sg
+                                        else ""
+                                    )
                                     if has_first_z:
                                         agg_target.execute(
                                             f"""WITH coal AS (
@@ -6625,6 +6731,7 @@ def _repair_player_ownership_impl(
                                                   FROM agg.player_match_grades g
                                                   JOIN _agg_merge_map m ON m.dup_pid = g.player_id
                                                   WHERE g.first_z IS NOT NULL
+                                                    {sg_excl_sql}
                                                   ORDER BY {order_sql}
                                                 )
                                                 UPDATE agg.player_match_grades c
@@ -6647,6 +6754,7 @@ def _repair_player_ownership_impl(
                                                 SELECT 1 FROM agg.player_match_grades c
                                                 WHERE c.season_id = g.season_id AND c.match_id = g.match_id AND c.player_id = m.canon_pid
                                               )
+                                              {sg_excl_sql}
                                               ORDER BY {order_sql}
                                             )
                                             UPDATE agg.player_match_grades g
@@ -6656,7 +6764,10 @@ def _repair_player_ownership_impl(
                                             RETURNING g.season_id, g.match_id"""
                                     ).fetchall()
                                     del_rows = agg_target.execute(
-                                        "DELETE FROM agg.player_match_grades WHERE player_id = ANY(%s) RETURNING season_id, match_id",
+                                        f"""DELETE FROM agg.player_match_grades g
+                                            WHERE g.player_id = ANY(%s)
+                                              {sg_excl_sql}
+                                            RETURNING g.season_id, g.match_id""",
                                         (_dups,),
                                     ).fetchall()
                                     return mig_rows, del_rows
@@ -6678,29 +6789,22 @@ def _repair_player_ownership_impl(
 
                         # 2c. Explicitly invalidated live player-match rows (ONLY when source player_match_stats was actually removed — Astra R4 P0-5!)
                         if fact_changed_pm:
+                            pmg_sch_id, pmg_tbl_id = sql.Identifier("agg"), sql.Identifier("player_match_grades")
+                            pmg_live_w = sql.SQL(
+                                """(g.season_id, g.match_id, g.player_id) IN (
+                                     SELECT * FROM unnest(%s::smallint[], %s::integer[], %s::integer[])
+                                   )
+                                   AND NOT EXISTS (
+                                     SELECT 1 FROM core.player_match_stats pms
+                                     WHERE pms.season_id = g.season_id AND pms.match_id = g.match_id AND pms.player_id = g.player_id
+                                   )"""
+                            )
                             for c_idx, pm_chunk in enumerate(_chunked(sorted(fact_changed_pm), p6_chunk_sz)):
                                 def _tx_pmg_live(_chunk=pm_chunk):
-                                    res = agg_target.execute(
-                                        sql.SQL(
-                                            """WITH doomed AS (
-                                                 SELECT g.tableoid AS d_toid, g.ctid AS d_ctid
-                                                 FROM agg.player_match_grades g
-                                                 WHERE (g.season_id, g.match_id, g.player_id) IN (
-                                                   SELECT * FROM unnest(%s::smallint[], %s::integer[], %s::integer[])
-                                                 )
-                                                   AND NOT EXISTS (
-                                                     SELECT 1 FROM core.player_match_stats pms
-                                                     WHERE pms.season_id = g.season_id AND pms.match_id = g.match_id AND pms.player_id = g.player_id
-                                                   )
-                                                 ORDER BY {ord} FOR UPDATE
-                                               )
-                                               DELETE FROM agg.player_match_grades tgt
-                                               USING doomed d
-                                               WHERE tgt.tableoid = d.d_toid AND tgt.ctid = d.d_ctid"""
-                                        ).format(ord=pmg_pk_sql),
+                                    return _delete_agg_pk_ordered(
+                                        agg_target, pmg_sch_id, pmg_tbl_id, "g", pmg_pk_cols, pmg_live_w,
                                         ([x[0] for x in _chunk], [x[1] for x in _chunk], [x[2] for x in _chunk]),
                                     )
-                                    return res.rowcount or 0
 
                                 ok_tx, del_cnt = _run_agg_tx_with_retry(
                                     agg_target, _tx_pmg_live, label=f"player_match_grades:live:{c_idx}",
@@ -6711,25 +6815,15 @@ def _repair_player_ownership_impl(
                                     summary["agg_rows_deleted"] += int(del_cnt or 0)
 
                     if "player_grade_exclusions" in agg_table_cols:
-                        pge_pk_sql = _pk_order_sql(agg_table_pks.get("player_grade_exclusions"), "t")
+                        pge_pk_cols = agg_table_pks.get("player_grade_exclusions")
+                        pge_sch_id, pge_tbl_id = sql.Identifier("agg"), sql.Identifier("player_grade_exclusions")
                         if merged_pids_all:
                             for c_idx, dup_chunk in enumerate(_chunked(merged_pids_all, p6_chunk_sz)):
                                 def _tx_pge_m(_dups=dup_chunk):
-                                    res = agg_target.execute(
-                                        sql.SQL(
-                                            """WITH doomed AS (
-                                                 SELECT t.tableoid AS d_toid, t.ctid AS d_ctid
-                                                 FROM agg.player_grade_exclusions t
-                                                 WHERE t.player_id = ANY(%s)
-                                                 ORDER BY {ord} FOR UPDATE
-                                               )
-                                               DELETE FROM agg.player_grade_exclusions tgt
-                                               USING doomed d
-                                               WHERE tgt.tableoid = d.d_toid AND tgt.ctid = d.d_ctid"""
-                                        ).format(ord=pge_pk_sql),
-                                        (_dups,),
+                                    return _delete_agg_pk_ordered(
+                                        agg_target, pge_sch_id, pge_tbl_id, "t", pge_pk_cols,
+                                        sql.SQL("t.player_id = ANY(%s)"), (_dups,),
                                     )
-                                    return res.rowcount or 0
 
                                 ok_tx, del_cnt = _run_agg_tx_with_retry(
                                     agg_target, _tx_pge_m, label=f"player_grade_exclusions:merged:{c_idx}",
@@ -6739,29 +6833,21 @@ def _repair_player_ownership_impl(
                                 else:
                                     summary["agg_rows_deleted"] += int(del_cnt or 0)
                         if fact_changed_pm:
+                            pge_live_w = sql.SQL(
+                                """(t.season_id, t.match_id, t.player_id) IN (
+                                     SELECT * FROM unnest(%s::smallint[], %s::integer[], %s::integer[])
+                                   )
+                                   AND NOT EXISTS (
+                                     SELECT 1 FROM core.player_match_stats pms
+                                     WHERE pms.season_id = t.season_id AND pms.match_id = t.match_id AND pms.player_id = t.player_id
+                                   )"""
+                            )
                             for c_idx, pm_chunk in enumerate(_chunked(sorted(fact_changed_pm), p6_chunk_sz)):
                                 def _tx_pge_l(_chunk=pm_chunk):
-                                    res = agg_target.execute(
-                                        sql.SQL(
-                                            """WITH doomed AS (
-                                                 SELECT t.tableoid AS d_toid, t.ctid AS d_ctid
-                                                 FROM agg.player_grade_exclusions t
-                                                 WHERE (t.season_id, t.match_id, t.player_id) IN (
-                                                   SELECT * FROM unnest(%s::smallint[], %s::integer[], %s::integer[])
-                                                 )
-                                                   AND NOT EXISTS (
-                                                     SELECT 1 FROM core.player_match_stats pms
-                                                     WHERE pms.season_id = t.season_id AND pms.match_id = t.match_id AND pms.player_id = t.player_id
-                                                   )
-                                                 ORDER BY {ord} FOR UPDATE
-                                               )
-                                               DELETE FROM agg.player_grade_exclusions tgt
-                                               USING doomed d
-                                               WHERE tgt.tableoid = d.d_toid AND tgt.ctid = d.d_ctid"""
-                                        ).format(ord=pge_pk_sql),
+                                    return _delete_agg_pk_ordered(
+                                        agg_target, pge_sch_id, pge_tbl_id, "t", pge_pk_cols, pge_live_w,
                                         ([x[0] for x in _chunk], [x[1] for x in _chunk], [x[2] for x in _chunk]),
                                     )
-                                    return res.rowcount or 0
 
                                 ok_tx, del_cnt = _run_agg_tx_with_retry(
                                     agg_target, _tx_pge_l, label=f"player_grade_exclusions:live:{c_idx}",
@@ -6772,7 +6858,7 @@ def _repair_player_ownership_impl(
                                     summary["agg_rows_deleted"] += int(del_cnt or 0)
 
                     # 3. Rebuilt season/edition/cohort/match agg tables (strict per-(pid, scope) pairing — Astra R4 P1-7 & R5 P1-8,
-                    #    per-table PK-sorted chunked transactions with 6-attempt deadlock retry — PN-71!):
+                    #    per-table PK-sorted & PK-joined chunked transactions with 6-attempt deadlock retry — PN-71!):
                     special_agg_tbls = {"round_teams", "round_season_race", "player_match_grades", "player_grade_exclusions"}
                     live_pid_seasons_list = sorted(
                         (p, s) for p, s in fact_changed_pid_seasons if p not in merged_root_map
@@ -6783,7 +6869,6 @@ def _repair_player_ownership_impl(
                     live_pid_eds_list = sorted(
                         (p, e) for p, e in fact_changed_pid_eds if p not in merged_root_map
                     )
-                    affected_seasons_list = sorted(affected_seasons)
                     dirty_eds_list = sorted(dirty_eds_all)
                     handled_probable = False
                     for sch, tbl, col in agg_player_targets:
@@ -6791,36 +6876,29 @@ def _repair_player_ownership_impl(
                             continue
                         tcols = agg_table_cols.get(tbl, set())
                         sch_id, tbl_id, col_id = sql.Identifier(sch), sql.Identifier(tbl), sql.Identifier(col)
-                        tbl_pk_sql = _pk_order_sql(agg_table_pks.get(tbl), "t")
+                        tbl_pk_cols = agg_table_pks.get(tbl)
 
                         if tbl == "match_probable_lineup_players":
                             if handled_probable:
                                 continue
                             handled_probable = True
-                            mpl_pk_sql = _pk_order_sql(agg_table_pks.get("match_probable_lineups"), "l")
+                            mpl_sch_id, mpl_tbl_id = sql.Identifier("agg"), sql.Identifier("match_probable_lineups")
+                            mpl_pk_cols = agg_table_pks.get("match_probable_lineups")
                             # Delete parent agg.match_probable_lineups (ON DELETE CASCADE) so no partial 10-man header remains!
                             if merged_pids_all:
+                                mpl_m_w = sql.SQL(
+                                    """EXISTS (
+                                         SELECT 1 FROM agg.match_probable_lineup_players p
+                                         WHERE p.match_id = l.match_id AND p.team_id = l.team_id
+                                           AND (p.player_id = ANY(%s) OR p.replaces_player_id = ANY(%s))
+                                       )"""
+                                )
                                 for c_idx, dup_chunk in enumerate(_chunked(merged_pids_all, p6_chunk_sz)):
                                     def _tx_mpl_m(_dups=dup_chunk):
-                                        res = agg_target.execute(
-                                            sql.SQL(
-                                                """WITH doomed AS (
-                                                     SELECT l.tableoid AS d_toid, l.ctid AS d_ctid
-                                                     FROM agg.match_probable_lineups l
-                                                     WHERE EXISTS (
-                                                       SELECT 1 FROM agg.match_probable_lineup_players p
-                                                       WHERE p.match_id = l.match_id AND p.team_id = l.team_id
-                                                         AND (p.player_id = ANY(%s) OR p.replaces_player_id = ANY(%s))
-                                                     )
-                                                     ORDER BY {ord} FOR UPDATE OF l
-                                                   )
-                                                   DELETE FROM agg.match_probable_lineups tgt
-                                                   USING doomed d
-                                                   WHERE tgt.tableoid = d.d_toid AND tgt.ctid = d.d_ctid"""
-                                            ).format(ord=mpl_pk_sql),
-                                            (_dups, _dups),
+                                        return _delete_agg_pk_ordered(
+                                            agg_target, mpl_sch_id, mpl_tbl_id, "l", mpl_pk_cols, mpl_m_w,
+                                            (_dups, _dups), for_update_of=True,
                                         )
-                                        return res.rowcount or 0
 
                                     ok_tx, del_cnt = _run_agg_tx_with_retry(
                                         agg_target, _tx_mpl_m, label=f"match_probable_lineups:merged:{c_idx}",
@@ -6830,29 +6908,21 @@ def _repair_player_ownership_impl(
                                     else:
                                         summary["agg_rows_deleted"] += int(del_cnt or 0)
                             if live_pid_mids_list:
+                                mpl_l_w = sql.SQL(
+                                    """EXISTS (
+                                         SELECT 1
+                                         FROM unnest(%s::integer[], %s::integer[]) AS u(pid, mid)
+                                         JOIN agg.match_probable_lineup_players p
+                                           ON p.match_id = u.mid AND p.match_id = l.match_id AND p.team_id = l.team_id
+                                         WHERE p.player_id = u.pid OR p.replaces_player_id = u.pid
+                                       )"""
+                                )
                                 for c_idx, pm_chunk in enumerate(_chunked(live_pid_mids_list, p6_chunk_sz)):
                                     def _tx_mpl_l(_chunk=pm_chunk):
-                                        res = agg_target.execute(
-                                            sql.SQL(
-                                                """WITH doomed AS (
-                                                     SELECT l.tableoid AS d_toid, l.ctid AS d_ctid
-                                                     FROM agg.match_probable_lineups l
-                                                     WHERE EXISTS (
-                                                       SELECT 1
-                                                       FROM unnest(%s::integer[], %s::integer[]) AS u(pid, mid)
-                                                       JOIN agg.match_probable_lineup_players p
-                                                         ON p.match_id = u.mid AND p.match_id = l.match_id AND p.team_id = l.team_id
-                                                       WHERE p.player_id = u.pid OR p.replaces_player_id = u.pid
-                                                     )
-                                                     ORDER BY {ord} FOR UPDATE OF l
-                                                   )
-                                                   DELETE FROM agg.match_probable_lineups tgt
-                                                   USING doomed d
-                                                   WHERE tgt.tableoid = d.d_toid AND tgt.ctid = d.d_ctid"""
-                                            ).format(ord=mpl_pk_sql),
-                                            ([x[0] for x in _chunk], [x[1] for x in _chunk]),
+                                        return _delete_agg_pk_ordered(
+                                            agg_target, mpl_sch_id, mpl_tbl_id, "l", mpl_pk_cols, mpl_l_w,
+                                            ([x[0] for x in _chunk], [x[1] for x in _chunk]), for_update_of=True,
                                         )
-                                        return res.rowcount or 0
 
                                     ok_tx, del_cnt = _run_agg_tx_with_retry(
                                         agg_target, _tx_mpl_l, label=f"match_probable_lineups:live:{c_idx}",
@@ -6864,25 +6934,15 @@ def _repair_player_ownership_impl(
                             continue
 
                         if tbl == "player_returns":
-                            pr_pk_sql = _pk_order_sql(agg_table_pks.get("player_returns"), "r")
+                            pr_sch_id, pr_tbl_id = sql.Identifier("agg"), sql.Identifier("player_returns")
+                            pr_pk_cols = agg_table_pks.get("player_returns")
                             if merged_pids_all:
                                 for c_idx, dup_chunk in enumerate(_chunked(merged_pids_all, p6_chunk_sz)):
                                     def _tx_pr_m(_dups=dup_chunk):
-                                        res = agg_target.execute(
-                                            sql.SQL(
-                                                """WITH doomed AS (
-                                                     SELECT r.tableoid AS d_toid, r.ctid AS d_ctid
-                                                     FROM agg.player_returns r
-                                                     WHERE r.player_id = ANY(%s)
-                                                     ORDER BY {ord} FOR UPDATE
-                                                   )
-                                                   DELETE FROM agg.player_returns tgt
-                                                   USING doomed d
-                                                   WHERE tgt.tableoid = d.d_toid AND tgt.ctid = d.d_ctid"""
-                                            ).format(ord=pr_pk_sql),
-                                            (_dups,),
+                                        return _delete_agg_pk_ordered(
+                                            agg_target, pr_sch_id, pr_tbl_id, "r", pr_pk_cols,
+                                            sql.SQL("r.player_id = ANY(%s)"), (_dups,),
                                         )
-                                        return res.rowcount or 0
 
                                     ok_tx, del_cnt = _run_agg_tx_with_retry(
                                         agg_target, _tx_pr_m, label=f"player_returns:merged:{c_idx}",
@@ -6892,31 +6952,23 @@ def _repair_player_ownership_impl(
                                     else:
                                         summary["agg_rows_deleted"] += int(del_cnt or 0)
                             if live_pid_mids_list:
+                                pr_l_w = sql.SQL(
+                                    """EXISTS (
+                                         SELECT 1
+                                         FROM unnest(%s::integer[], %s::integer[]) AS u(pid, mid)
+                                         JOIN core.matches m ON m.id = u.mid
+                                         WHERE u.pid = r.player_id
+                                           AND m.match_date IS NOT NULL
+                                           AND m.match_date >= r.absent_from - 30
+                                           AND m.match_date <= r.returned_on + 30
+                                       )"""
+                                )
                                 for c_idx, pm_chunk in enumerate(_chunked(live_pid_mids_list, p6_chunk_sz)):
                                     def _tx_pr_l(_chunk=pm_chunk):
-                                        res = agg_target.execute(
-                                            sql.SQL(
-                                                """WITH doomed AS (
-                                                     SELECT r.tableoid AS d_toid, r.ctid AS d_ctid
-                                                     FROM agg.player_returns r
-                                                     WHERE EXISTS (
-                                                       SELECT 1
-                                                       FROM unnest(%s::integer[], %s::integer[]) AS u(pid, mid)
-                                                       JOIN core.matches m ON m.id = u.mid
-                                                       WHERE u.pid = r.player_id
-                                                         AND m.match_date IS NOT NULL
-                                                         AND m.match_date >= r.absent_from - 30
-                                                         AND m.match_date <= r.returned_on + 30
-                                                     )
-                                                     ORDER BY {ord} FOR UPDATE OF r
-                                                   )
-                                                   DELETE FROM agg.player_returns tgt
-                                                   USING doomed d
-                                                   WHERE tgt.tableoid = d.d_toid AND tgt.ctid = d.d_ctid"""
-                                            ).format(ord=pr_pk_sql),
-                                            ([x[0] for x in _chunk], [x[1] for x in _chunk]),
+                                        return _delete_agg_pk_ordered(
+                                            agg_target, pr_sch_id, pr_tbl_id, "r", pr_pk_cols, pr_l_w,
+                                            ([x[0] for x in _chunk], [x[1] for x in _chunk]), for_update_of=True,
                                         )
-                                        return res.rowcount or 0
 
                                     ok_tx, del_cnt = _run_agg_tx_with_retry(
                                         agg_target, _tx_pr_l, label=f"player_returns:live:{c_idx}",
@@ -6929,40 +6981,14 @@ def _repair_player_ownership_impl(
 
                         if merged_pids_all:
                             has_season_col = "season_id" in tcols
+                            gen_m_w = sql.SQL("t.{c} = ANY(%s)").format(c=col_id)
                             for c_idx, dup_chunk in enumerate(_chunked(merged_pids_all, p6_chunk_sz)):
-                                def _tx_gen_m(_dups=dup_chunk, _s=sch_id, _t=tbl_id, _c=col_id, _pko=tbl_pk_sql, _hs=has_season_col):
+                                def _tx_gen_m(_dups=dup_chunk, _s=sch_id, _t=tbl_id, _pks=tbl_pk_cols, _w=gen_m_w, _hs=has_season_col):
                                     if _hs:
-                                        d_rows = agg_target.execute(
-                                            sql.SQL(
-                                                """WITH doomed AS (
-                                                     SELECT t.tableoid AS d_toid, t.ctid AS d_ctid
-                                                     FROM {s}.{t} t
-                                                     WHERE t.{c} = ANY(%s)
-                                                     ORDER BY {ord} FOR UPDATE
-                                                   )
-                                                   DELETE FROM {s}.{t} tgt
-                                                   USING doomed d
-                                                   WHERE tgt.tableoid = d.d_toid AND tgt.ctid = d.d_ctid
-                                                   RETURNING tgt.season_id"""
-                                            ).format(s=_s, t=_t, c=_c, ord=_pko),
-                                            (_dups,),
-                                        ).fetchall()
-                                        return len(d_rows), [int(ds) for (ds,) in d_rows if ds is not None]
-                                    res_m = agg_target.execute(
-                                        sql.SQL(
-                                            """WITH doomed AS (
-                                                 SELECT t.tableoid AS d_toid, t.ctid AS d_ctid
-                                                 FROM {s}.{t} t
-                                                 WHERE t.{c} = ANY(%s)
-                                                 ORDER BY {ord} FOR UPDATE
-                                               )
-                                               DELETE FROM {s}.{t} tgt
-                                               USING doomed d
-                                               WHERE tgt.tableoid = d.d_toid AND tgt.ctid = d.d_ctid"""
-                                        ).format(s=_s, t=_t, c=_c, ord=_pko),
-                                        (_dups,),
-                                    )
-                                    return res_m.rowcount or 0, []
+                                        return _delete_agg_pk_ordered(
+                                            agg_target, _s, _t, "t", _pks, _w, (_dups,), returning_season=True,
+                                        )
+                                    return _delete_agg_pk_ordered(agg_target, _s, _t, "t", _pks, _w, (_dups,)), []
 
                                 ok_tx, m_res = _run_agg_tx_with_retry(
                                     agg_target, _tx_gen_m, label=f"{tbl}:merged:{c_idx}",
@@ -6980,25 +7006,15 @@ def _repair_player_ownership_impl(
                             # (e.g. agg.player_power_matches which has BOTH season_id and match_id!) delete ONLY
                             # the specifically modified (player_id, match_id) rows — never an entire season!
                             if "match_id" in tcols:
+                                l_mid_w = sql.SQL(
+                                    "(t.{c}, t.match_id) IN (SELECT * FROM unnest(%s::integer[], %s::integer[]))"
+                                ).format(c=col_id)
                                 for c_idx, pm_chunk in enumerate(_chunked(live_pid_mids_list, p6_chunk_sz)):
-                                    def _tx_l_mid(_chunk=pm_chunk, _s=sch_id, _t=tbl_id, _c=col_id, _pko=tbl_pk_sql):
-                                        res = agg_target.execute(
-                                            sql.SQL(
-                                                """WITH doomed AS (
-                                                     SELECT t.tableoid AS d_toid, t.ctid AS d_ctid
-                                                     FROM {s}.{t} t
-                                                     WHERE (t.{c}, t.match_id) IN (
-                                                       SELECT * FROM unnest(%s::integer[], %s::integer[])
-                                                     )
-                                                     ORDER BY {ord} FOR UPDATE
-                                                   )
-                                                   DELETE FROM {s}.{t} tgt
-                                                   USING doomed d
-                                                   WHERE tgt.tableoid = d.d_toid AND tgt.ctid = d.d_ctid"""
-                                            ).format(s=_s, t=_t, c=_c, ord=_pko),
+                                    def _tx_l_mid(_chunk=pm_chunk, _s=sch_id, _t=tbl_id, _pks=tbl_pk_cols, _w=l_mid_w):
+                                        return _delete_agg_pk_ordered(
+                                            agg_target, _s, _t, "t", _pks, _w,
                                             ([x[0] for x in _chunk], [x[1] for x in _chunk]),
                                         )
-                                        return res.rowcount or 0
 
                                     ok_tx, del_cnt = _run_agg_tx_with_retry(agg_target, _tx_l_mid, label=f"{tbl}:live_mid:{c_idx}")
                                     if not ok_tx:
@@ -7006,25 +7022,15 @@ def _repair_player_ownership_impl(
                                     else:
                                         summary["agg_rows_deleted"] += int(del_cnt or 0)
                             elif "season_id" in tcols and live_pid_seasons_list:
+                                l_sid_w = sql.SQL(
+                                    "(t.{c}, t.season_id) IN (SELECT * FROM unnest(%s::integer[], %s::smallint[]))"
+                                ).format(c=col_id)
                                 for c_idx, ps_chunk in enumerate(_chunked(live_pid_seasons_list, p6_chunk_sz)):
-                                    def _tx_l_sid(_chunk=ps_chunk, _s=sch_id, _t=tbl_id, _c=col_id, _pko=tbl_pk_sql):
-                                        res = agg_target.execute(
-                                            sql.SQL(
-                                                """WITH doomed AS (
-                                                     SELECT t.tableoid AS d_toid, t.ctid AS d_ctid
-                                                     FROM {s}.{t} t
-                                                     WHERE (t.{c}, t.season_id) IN (
-                                                       SELECT * FROM unnest(%s::integer[], %s::smallint[])
-                                                     )
-                                                     ORDER BY {ord} FOR UPDATE
-                                                   )
-                                                   DELETE FROM {s}.{t} tgt
-                                                   USING doomed d
-                                                   WHERE tgt.tableoid = d.d_toid AND tgt.ctid = d.d_ctid"""
-                                            ).format(s=_s, t=_t, c=_c, ord=_pko),
+                                    def _tx_l_sid(_chunk=ps_chunk, _s=sch_id, _t=tbl_id, _pks=tbl_pk_cols, _w=l_sid_w):
+                                        return _delete_agg_pk_ordered(
+                                            agg_target, _s, _t, "t", _pks, _w,
                                             ([x[0] for x in _chunk], [x[1] for x in _chunk]),
                                         )
-                                        return res.rowcount or 0
 
                                     ok_tx, del_cnt = _run_agg_tx_with_retry(agg_target, _tx_l_sid, label=f"{tbl}:live_sid:{c_idx}")
                                     if not ok_tx:
@@ -7033,25 +7039,15 @@ def _repair_player_ownership_impl(
                                         summary["agg_rows_deleted"] += int(del_cnt or 0)
                             elif "competition_season_id" in tcols:
                                 if live_pid_eds_list:
+                                    l_ed_w = sql.SQL(
+                                        "(t.{c}, t.competition_season_id) IN (SELECT * FROM unnest(%s::integer[], %s::integer[]))"
+                                    ).format(c=col_id)
                                     for c_idx, pe_chunk in enumerate(_chunked(live_pid_eds_list, p6_chunk_sz)):
-                                        def _tx_l_ed(_chunk=pe_chunk, _s=sch_id, _t=tbl_id, _c=col_id, _pko=tbl_pk_sql):
-                                            res = agg_target.execute(
-                                                sql.SQL(
-                                                    """WITH doomed AS (
-                                                         SELECT t.tableoid AS d_toid, t.ctid AS d_ctid
-                                                         FROM {s}.{t} t
-                                                         WHERE (t.{c}, t.competition_season_id) IN (
-                                                           SELECT * FROM unnest(%s::integer[], %s::integer[])
-                                                         )
-                                                         ORDER BY {ord} FOR UPDATE
-                                                       )
-                                                       DELETE FROM {s}.{t} tgt
-                                                       USING doomed d
-                                                       WHERE tgt.tableoid = d.d_toid AND tgt.ctid = d.d_ctid"""
-                                                ).format(s=_s, t=_t, c=_c, ord=_pko),
+                                        def _tx_l_ed(_chunk=pe_chunk, _s=sch_id, _t=tbl_id, _pks=tbl_pk_cols, _w=l_ed_w):
+                                            return _delete_agg_pk_ordered(
+                                                agg_target, _s, _t, "t", _pks, _w,
                                                 ([x[0] for x in _chunk], [x[1] for x in _chunk]),
                                             )
-                                            return res.rowcount or 0
 
                                         ok_tx, del_cnt = _run_agg_tx_with_retry(agg_target, _tx_l_ed, label=f"{tbl}:live_ed:{c_idx}")
                                         if not ok_tx:
@@ -7059,23 +7055,14 @@ def _repair_player_ownership_impl(
                                         else:
                                             summary["agg_rows_deleted"] += int(del_cnt or 0)
                                 elif dirty_eds_list:
+                                    l_ed_fb_w = sql.SQL(
+                                        "t.{c} = ANY(%s) AND t.competition_season_id = ANY(%s)"
+                                    ).format(c=col_id)
                                     for c_idx, lp_chunk in enumerate(_chunked(live_changed_pids, p6_chunk_sz)):
-                                        def _tx_l_ed_fb(_chunk=lp_chunk, _s=sch_id, _t=tbl_id, _c=col_id, _pko=tbl_pk_sql):
-                                            res = agg_target.execute(
-                                                sql.SQL(
-                                                    """WITH doomed AS (
-                                                         SELECT t.tableoid AS d_toid, t.ctid AS d_ctid
-                                                         FROM {s}.{t} t
-                                                         WHERE t.{c} = ANY(%s) AND t.competition_season_id = ANY(%s)
-                                                         ORDER BY {ord} FOR UPDATE
-                                                       )
-                                                       DELETE FROM {s}.{t} tgt
-                                                       USING doomed d
-                                                       WHERE tgt.tableoid = d.d_toid AND tgt.ctid = d.d_ctid"""
-                                                ).format(s=_s, t=_t, c=_c, ord=_pko),
-                                                (_chunk, dirty_eds_list),
+                                        def _tx_l_ed_fb(_chunk=lp_chunk, _s=sch_id, _t=tbl_id, _pks=tbl_pk_cols, _w=l_ed_fb_w):
+                                            return _delete_agg_pk_ordered(
+                                                agg_target, _s, _t, "t", _pks, _w, (_chunk, dirty_eds_list),
                                             )
-                                            return res.rowcount or 0
 
                                         ok_tx, del_cnt = _run_agg_tx_with_retry(agg_target, _tx_l_ed_fb, label=f"{tbl}:live_ed_fb:{c_idx}")
                                         if not ok_tx:
@@ -7083,52 +7070,39 @@ def _repair_player_ownership_impl(
                                         else:
                                             summary["agg_rows_deleted"] += int(del_cnt or 0)
                             elif "cohort_id" in tcols and "cohorts" in agg_table_cols:
+                                cur_aff_seasons = sorted(affected_seasons)
                                 if live_pid_seasons_list:
+                                    l_coh_w = sql.SQL(
+                                        """EXISTS (
+                                             SELECT 1
+                                             FROM agg.cohorts co
+                                             JOIN unnest(%s::integer[], %s::smallint[]) AS u(pid, sid)
+                                               ON u.sid = co.season_id
+                                             WHERE co.id = t.cohort_id AND t.{c} = u.pid
+                                           )"""
+                                    ).format(c=col_id)
                                     for c_idx, ps_chunk in enumerate(_chunked(live_pid_seasons_list, p6_chunk_sz)):
-                                        def _tx_l_coh(_chunk=ps_chunk, _s=sch_id, _t=tbl_id, _c=col_id, _pko=tbl_pk_sql):
-                                            res = agg_target.execute(
-                                                sql.SQL(
-                                                    """WITH doomed AS (
-                                                         SELECT t.tableoid AS d_toid, t.ctid AS d_ctid
-                                                         FROM {s}.{t} t
-                                                         JOIN agg.cohorts co ON co.id = t.cohort_id
-                                                         WHERE (t.{c}, co.season_id) IN (
-                                                           SELECT * FROM unnest(%s::integer[], %s::smallint[])
-                                                         )
-                                                         ORDER BY {ord} FOR UPDATE OF t
-                                                       )
-                                                       DELETE FROM {s}.{t} tgt
-                                                       USING doomed d
-                                                       WHERE tgt.tableoid = d.d_toid AND tgt.ctid = d.d_ctid"""
-                                                ).format(s=_s, t=_t, c=_c, ord=_pko),
-                                                ([x[0] for x in _chunk], [x[1] for x in _chunk]),
+                                        def _tx_l_coh(_chunk=ps_chunk, _s=sch_id, _t=tbl_id, _pks=tbl_pk_cols, _w=l_coh_w):
+                                            return _delete_agg_pk_ordered(
+                                                agg_target, _s, _t, "t", _pks, _w,
+                                                ([x[0] for x in _chunk], [x[1] for x in _chunk]), for_update_of=True,
                                             )
-                                            return res.rowcount or 0
 
                                         ok_tx, del_cnt = _run_agg_tx_with_retry(agg_target, _tx_l_coh, label=f"{tbl}:live_coh:{c_idx}")
                                         if not ok_tx:
                                             agg_chunks_failed = True
                                         else:
                                             summary["agg_rows_deleted"] += int(del_cnt or 0)
-                                elif affected_seasons_list:
+                                elif cur_aff_seasons:
+                                    l_coh_fb_w = sql.SQL(
+                                        """t.{c} = ANY(%s)
+                                           AND t.cohort_id IN (SELECT id FROM agg.cohorts WHERE season_id = ANY(%s))"""
+                                    ).format(c=col_id)
                                     for c_idx, lp_chunk in enumerate(_chunked(live_changed_pids, p6_chunk_sz)):
-                                        def _tx_l_coh_fb(_chunk=lp_chunk, _s=sch_id, _t=tbl_id, _c=col_id, _pko=tbl_pk_sql):
-                                            res = agg_target.execute(
-                                                sql.SQL(
-                                                    """WITH doomed AS (
-                                                         SELECT t.tableoid AS d_toid, t.ctid AS d_ctid
-                                                         FROM {s}.{t} t
-                                                         WHERE t.{c} = ANY(%s)
-                                                           AND t.cohort_id IN (SELECT id FROM agg.cohorts WHERE season_id = ANY(%s))
-                                                         ORDER BY {ord} FOR UPDATE OF t
-                                                       )
-                                                       DELETE FROM {s}.{t} tgt
-                                                       USING doomed d
-                                                       WHERE tgt.tableoid = d.d_toid AND tgt.ctid = d.d_ctid"""
-                                                ).format(s=_s, t=_t, c=_c, ord=_pko),
-                                                (_chunk, affected_seasons_list),
+                                        def _tx_l_coh_fb(_chunk=lp_chunk, _s=sch_id, _t=tbl_id, _pks=tbl_pk_cols, _w=l_coh_fb_w, _as=cur_aff_seasons):
+                                            return _delete_agg_pk_ordered(
+                                                agg_target, _s, _t, "t", _pks, _w, (_chunk, _as), for_update_of=True,
                                             )
-                                            return res.rowcount or 0
 
                                         ok_tx, del_cnt = _run_agg_tx_with_retry(agg_target, _tx_l_coh_fb, label=f"{tbl}:live_coh_fb:{c_idx}")
                                         if not ok_tx:
@@ -7140,26 +7114,15 @@ def _repair_player_ownership_impl(
 
                     # 4. Recent arrival-grade markers: delete ONLY for actually changed recent matches (chunked + PK-ordered)!
                     if fact_touched_recent_sid_mids and "match_grade_arrivals" in agg_table_cols:
-                        mga_pk_sql = _pk_order_sql(agg_table_pks.get("match_grade_arrivals"), "t")
+                        mga_sch_id, mga_tbl_id = sql.Identifier("agg"), sql.Identifier("match_grade_arrivals")
+                        mga_pk_cols = agg_table_pks.get("match_grade_arrivals")
+                        mga_w = sql.SQL("(t.season_id, t.match_id) IN (SELECT * FROM unnest(%s::smallint[], %s::integer[]))")
                         for c_idx, rec_chunk in enumerate(_chunked(sorted(fact_touched_recent_sid_mids), p6_chunk_sz)):
                             def _tx_mga(_chunk=rec_chunk):
-                                res = agg_target.execute(
-                                    sql.SQL(
-                                        """WITH doomed AS (
-                                             SELECT t.tableoid AS d_toid, t.ctid AS d_ctid
-                                             FROM agg.match_grade_arrivals t
-                                             WHERE (t.season_id, t.match_id) IN (
-                                               SELECT * FROM unnest(%s::smallint[], %s::integer[])
-                                             )
-                                             ORDER BY {ord} FOR UPDATE
-                                           )
-                                           DELETE FROM agg.match_grade_arrivals tgt
-                                           USING doomed d
-                                           WHERE tgt.tableoid = d.d_toid AND tgt.ctid = d.d_ctid"""
-                                    ).format(ord=mga_pk_sql),
+                                return _delete_agg_pk_ordered(
+                                    agg_target, mga_sch_id, mga_tbl_id, "t", mga_pk_cols, mga_w,
                                     ([x[0] for x in _chunk], [x[1] for x in _chunk]),
                                 )
-                                return res.rowcount or 0
 
                             ok_tx, del_cnt = _run_agg_tx_with_retry(agg_target, _tx_mga, label=f"match_grade_arrivals:{c_idx}")
                             if not ok_tx:
