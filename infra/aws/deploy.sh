@@ -1712,6 +1712,7 @@ deploy_live_stack() {
   local live_zip live_key now_epoch live_expires expires live_image existing_live_image
   local prev_live_provider prev_live_td live_running new_live_td rollover_at pass1_rollover_at
   local td_changed _pair _k _want _cur deploy_live_started_epoch live_stopped_old stopped_arns _old_running post_pass2_td
+  local need_stopped_check stopped_window_floor cur_rollover_at rollover_missing_or_past _batch_old
   local -a _batch
   echo "== 6. Live: store, broadcast, full-state read, ingestor schedule (provider '${LIVE_PROVIDER:-}', exposure '${LIVE_EXPOSURE:-off}', stream '${LIVE_STREAM:-auto}', $([ -n "${LIVE_PROVIDER:-}" ] && echo on || echo off))"
   if live_zip=$(prebuilt_package live); then
@@ -1798,7 +1799,6 @@ for t in data.get("tasks") or []:
 ' "$prev_live_td" <<<"$AWS_OUT") || { echo "deploy: running vega-v2-live describe-tasks returned failures: nothing is changed" >&2; exit 1; }
               if [ -n "$_old_running" ]; then
                 td_changed=true
-                break
               fi
             fi
           else
@@ -1828,18 +1828,47 @@ for t in data.get("tasks") or []:
       echo "deploy: vega-v2-live output IngestorTaskDefinition is empty after update; cannot verify zero-blackout rollover" >&2
       exit 1
     fi
-    if [ -z "$pass1_rollover_at" ] && [ "$new_live_td" != "$prev_live_td" ]; then
-      if [ -z "$live_running" ]; then
-        if call ecs list-tasks --cluster vega-v2 --family vega-v2-live --desired-status RUNNING --query taskArns --output text; then
-          [ "$AWS_OUT" != None ] && live_running=$AWS_OUT
-        else
-          echo "deploy: post-update vega-v2-live tasks could not be listed (${AWS_CODE:-error}); cannot verify zero-blackout rollover" >&2
-          exit 1
+    if [ -z "$pass1_rollover_at" ]; then
+      need_stopped_check=false
+      stopped_window_floor=$deploy_live_started_epoch
+      if [ "$new_live_td" != "$prev_live_td" ]; then
+        if [ -z "$live_running" ]; then
+          if call ecs list-tasks --cluster vega-v2 --family vega-v2-live --desired-status RUNNING --query taskArns --output text; then
+            [ "$AWS_OUT" != None ] && live_running=$AWS_OUT
+          else
+            echo "deploy: post-update vega-v2-live tasks could not be listed (${AWS_CODE:-error}); cannot verify zero-blackout rollover" >&2
+            exit 1
+          fi
+        fi
+        [ -z "$live_running" ] && need_stopped_check=true
+      elif [ -z "$live_running" ]; then
+        # R8-P1-4: on retry after an earlier failed Pass 2 where old task already left RUNNING
+        # (prev_live_td == new_live_td, LiveRolloverAt empty or past), inspect recently STOPPED old tasks!
+        cur_rollover_at=$(live_param LiveRolloverAt)
+        rollover_missing_or_past=$(python3 -c '
+from datetime import datetime, timezone
+import sys
+val = (sys.argv[1] or "").strip()
+if not val or val == "None":
+    print("1")
+    sys.exit(0)
+try:
+    dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    print("1" if dt <= datetime.now(timezone.utc) else "")
+except ValueError:
+    print("1")
+' "$cur_rollover_at")
+        if [ -n "$rollover_missing_or_past" ]; then
+          need_stopped_check=true
+          stopped_window_floor=$(( deploy_live_started_epoch - 120 ))
         fi
       fi
       live_stopped_old=
-      if [ -z "$live_running" ]; then
-        # R6-P1-3: catch old-revision incumbents (e.g. ff8d886c) that launched mid-Pass-1 and exited on task_def_changed before post-check!
+      if [ "$need_stopped_check" = true ]; then
+        # R6-P1-3 / R7-P1-3 / R8-P1-4 / R8-P2-1: describe ALL 100-ARN batches (no early break so every batch
+        # is validated for failures[]!), catching old-revision STOPPING or recently STOPPED incumbents!
         stopped_arns=
         if call ecs list-tasks --cluster vega-v2 --family vega-v2-live --desired-status STOPPED --query taskArns --output text; then
           [ "$AWS_OUT" != None ] && stopped_arns=$AWS_OUT
@@ -1848,16 +1877,13 @@ for t in data.get("tasks") or []:
           exit 1
         fi
         if [ -n "$stopped_arns" ]; then
-          # R7-P1-3(a)(b)(c): describe ALL batches of 100 ARNs, fail closed on errors OR non-empty failures[],
-          # and treat any old-revision task with lastStatus != STOPPED (e.g. STOPPING without stoppedAt yet) OR
-          # stoppedAt >= deploy_live_started_epoch as a rollover candidate!
           # shellcheck disable=SC2086
           set -- $stopped_arns
           while [ "$#" -gt 0 ]; do
             _batch=("${@:1:100}")
             if [ "$#" -gt 100 ]; then shift 100; else shift "$#"; fi
             if call ecs describe-tasks --cluster vega-v2 --tasks "${_batch[@]}" --output json; then
-              live_stopped_old=$(python3 -c '
+              _batch_old=$(python3 -c '
 import json, sys
 from datetime import datetime
 started_epoch = float(sys.argv[1])
@@ -1891,9 +1917,9 @@ for t in data.get("tasks") or []:
     if ts is not None and ts >= started_epoch:
         print(t.get("taskArn") or td or "stopped")
         break
-' "$deploy_live_started_epoch" "$new_live_td" <<<"$AWS_OUT") || { echo "deploy: post-update stopped vega-v2-live describe-tasks returned failures; cannot verify zero-blackout rollover" >&2; exit 1; }
-              if [ -n "$live_stopped_old" ]; then
-                break
+' "$stopped_window_floor" "$new_live_td" <<<"$AWS_OUT") || { echo "deploy: post-update stopped vega-v2-live describe-tasks returned failures; cannot verify zero-blackout rollover" >&2; exit 1; }
+              if [ -n "$_batch_old" ] && [ -z "$live_stopped_old" ]; then
+                live_stopped_old=$_batch_old
               fi
             else
               echo "deploy: post-update stopped vega-v2-live tasks could not be described (${AWS_CODE:-error}); cannot verify zero-blackout rollover" >&2
@@ -1902,7 +1928,7 @@ for t in data.get("tasks") or []:
           done
         fi
       fi
-      if [ -n "$live_running" ] || [ -n "$live_stopped_old" ]; then
+      if { [ "$new_live_td" != "$prev_live_td" ] && [ -n "$live_running" ]; } || [ -n "$live_stopped_old" ]; then
         rollover_at=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) + timedelta(seconds=90)).strftime("%Y-%m-%dT%H:%M:%S"))')
         echo "deploy: live task definition rolled over (${prev_live_td:-previous} -> $new_live_td) while active; scheduling zero-blackout handoff at ${rollover_at}Z"
         stack vega-v2-live live.yaml --capabilities CAPABILITY_IAM \

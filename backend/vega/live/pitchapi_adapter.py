@@ -1652,18 +1652,8 @@ class PitchApiLiveAdapter(LiveAdapter):
         receipt = received_at if received_at is not None else now
         quota = getattr(error, "quota", None)
         is_daily_quota = code == "DAILY_QUOTA_EXCEEDED"
-        sync_quota = quota
-        retry_s_daily = _clamp_nonneg_seconds(getattr(error, "retry_after", None), cap=86400.0) if is_daily_quota else None
-        if (
-            is_daily_quota
-            and isinstance(quota, dict)
-            and quota.get("reset_seconds") is None
-            and retry_s_daily is not None
-            and retry_s_daily > 0
-        ):
-            # R6-P1-2: carry Retry-After as reset_seconds when header omits X-Quota-Reset so telemetry never defaults to midnight!
-            sync_quota = {**quota, "reset_seconds": retry_s_daily}
-        recorded = self._sync_quota_headers(sync_quota, now, received_at=receipt, persist_embargo=not is_daily_quota)
+        if not is_daily_quota:
+            self._sync_quota_headers(quota, now, received_at=receipt, persist_embargo=True)
 
         if code in ("UNAUTHORIZED", "SUBSCRIPTION_SUSPENDED") or status == 401:
             auth_code = code if code in ("UNAUTHORIZED", "SUBSCRIPTION_SUSPENDED") else "UNAUTHORIZED"
@@ -1672,13 +1662,10 @@ class PitchApiLiveAdapter(LiveAdapter):
             raise AuthFailedError(auth_code)
 
         if is_daily_quota:
-            # R5-P1-5 / R6-P1-2 / R7-P1-2:
-            # - Honor Retry-After > 0 else accepted X-Quota-Reset >= 0 else exact 00:00:00Z for `target`.
-            # - Compare durable `rec_rst` against incoming quota reset window `cand_rst_ts` (NOT Retry-After!),
-            #   and ALSO inspect `now_day`'s durable row when `receipt_day != now_day` or `recorded` is absent!
-            # - Require KNOWN `rec_rem > self.quota_reserve` (never `None`) to suppress a 429!
-            # - Never inflate expired `target <= now` by +60 s!
-            retry_s = retry_s_daily
+            # R5-P1-5 / R6-P1-2 / R7-P1-2 / R8-P1-1 / R8-P1-2:
+            # 1. Inspect PRE-EXISTING durable rows (receipt_day & now_day) BEFORE writing 429 telemetry so
+            #    synthesizing reset_seconds on a remaining-less 429 can NEVER self-suppress!
+            retry_s = _clamp_nonneg_seconds(getattr(error, "retry_after", None), cap=86400.0)
             q_reset_s = _clamp_nonneg_seconds(quota.get("reset_seconds") if isinstance(quota, dict) else None, cap=86400.0)
             cand_rst_ts = (receipt.timestamp() + q_reset_s) if q_reset_s is not None else _next_utc_midnight(receipt).timestamp()
             if retry_s is not None and retry_s > 0:
@@ -1690,15 +1677,14 @@ class PitchApiLiveAdapter(LiveAdapter):
             receipt_day = receipt.astimezone(timezone.utc).strftime("%Y-%m-%d")
             now_day = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
             candidates = []
-            if isinstance(recorded, dict):
-                candidates.append(recorded)
-            if (receipt_day != now_day or not isinstance(recorded, dict)) and self.store is not None and hasattr(self.store, "get_state"):
-                try:
-                    now_rec = self.store.get_state(f"quota#utc#{now_day}")
-                except Exception:
-                    now_rec = None
-                if isinstance(now_rec, dict):
-                    candidates.append(now_rec)
+            if self.store is not None and hasattr(self.store, "get_state"):
+                for day_key in (receipt_day,) if receipt_day == now_day else (receipt_day, now_day):
+                    try:
+                        rec = self.store.get_state(f"quota#utc#{day_key}")
+                    except Exception:
+                        rec = None
+                    if isinstance(rec, dict):
+                        candidates.append(rec)
             newer_exhausted_rst = None
             for rec in candidates:
                 rec_rst = rec.get("provider_reset_at")
@@ -1710,8 +1696,34 @@ class PitchApiLiveAdapter(LiveAdapter):
                     if isinstance(rec_rem, (int, float)) and rec_rem <= self.quota_reserve:
                         if newer_exhausted_rst is None or float(rec_rst) > newer_exhausted_rst:
                             newer_exhausted_rst = float(rec_rst)
+            # 2. Record telemetry ONLY when NOT superseded, and ONLY synthesize reset_seconds=retry_s when
+            #    quota actually carries remaining <= self.quota_reserve!
+            sync_quota = quota
+            q_rem = quota.get("remaining") if isinstance(quota, dict) else None
+            if (
+                isinstance(quota, dict)
+                and quota.get("reset_seconds") is None
+                and retry_s is not None
+                and retry_s > 0
+                and isinstance(q_rem, (int, float))
+                and not isinstance(q_rem, bool)
+                and q_rem <= self.quota_reserve
+            ):
+                sync_quota = {**quota, "reset_seconds": retry_s}
+            recorded = self._sync_quota_headers(sync_quota, now, received_at=receipt, persist_embargo=False)
+            if isinstance(recorded, dict):
+                rec_rst = recorded.get("provider_reset_at")
+                rec_rem = recorded.get("provider_remaining")
+                if isinstance(rec_rst, (int, float)) and int(rec_rst) > int(cand_rst_ts) + 60:
+                    if isinstance(rec_rem, (int, float)) and rec_rem > self.quota_reserve:
+                        self.log(f"live provider=pitchapi fixture={key} outcome=daily_quota_superseded remaining={rec_rem}")
+                        return None
+                    if isinstance(rec_rem, (int, float)) and rec_rem <= self.quota_reserve:
+                        if newer_exhausted_rst is None or float(rec_rst) > newer_exhausted_rst:
+                            newer_exhausted_rst = float(rec_rst)
+            # R8-P1-2: preserve max(target, newer_exhausted_rst) so an exhausted durable row never shortens Retry-After!
             if newer_exhausted_rst is not None:
-                target = datetime.fromtimestamp(newer_exhausted_rst, tz=timezone.utc)
+                target = max(target, datetime.fromtimestamp(newer_exhausted_rst, tz=timezone.utc))
             if target <= now:
                 self.log(f"live provider=pitchapi fixture={key} outcome=daily_quota_expired")
                 return None
@@ -2470,7 +2482,9 @@ class PitchApiLiveAdapter(LiveAdapter):
         for entry in self._mailbox.take_batch():
             if entry[0] == "control":
                 _, slot, kind, info = entry
-                changed = self._stream_control(slot, kind, info, now) or changed
+                # R8-P1-3: advance control evaluation time from self.clock() while keeping receipt separate!
+                cur_now = max(now, self.clock())
+                changed = self._stream_control(slot, kind, info, cur_now) or changed
                 continue
             _, slot, doc, received_at, received_mono = entry
             if self._streams.get(slot.key) is not slot:
@@ -2614,7 +2628,10 @@ class PitchApiLiveAdapter(LiveAdapter):
         if kind in ("opened", "failed"):
             self._unacked_stream_opens.pop(slot.sid, None)
         current = self._streams.get(slot.key) is slot
-        receipt = info.get("received_at") or now
+        # R8-P1-3: sample fresh clock() (monotonic with caller `now`) while keeping `receipt` anchored to `received_at`!
+        cur_now = max(now, self.clock())
+        receipt = info.get("received_at") or cur_now
+        now = cur_now
         if kind == "opened":
             self._sync_quota_headers(info.get("quota"), now, received_at=receipt)
             if not current:

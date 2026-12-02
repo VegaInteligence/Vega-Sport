@@ -5700,6 +5700,328 @@ echo "TOTAL_STACK_CALLS=$STACK_CALLS"
             ad._streams.clear()
             ad.close()
 
+    def test_R9_P1_1_daily_429_without_remaining_never_self_suppresses(self):
+        from vega.live.model import Fixture
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import MemoryStore, QUOTA_ACCOUNT_KEY
+        from vega.pitchapi import PitchError
+
+        # Durable row at 23:59:00Z has remaining=7000, reset_at=None.
+        # 429 carries X-Quota-Limit + Retry-After: 7200 (no remaining, no reset_seconds).
+        # MUST NOT synthesize reset_seconds=7200 into durable row (keeping 7000) and suppress itself!
+        now = datetime(2026, 12, 2, 23, 59, 0, tzinfo=timezone.utc)
+        st = MemoryStore()
+        st.record_provider_quota("2026-12-02", remaining=7000, reset_at=None, limit=10000, now=now.timestamp())
+        ad = PitchApiLiveAdapter(client=object(), store=st, clock=lambda: now, quota_reserve=3000, log=lambda _: None)
+        try:
+            fx = Fixture("m_r9p11", now - timedelta(minutes=10), "H", "A")
+            err = PitchError("DAILY_QUOTA_EXCEEDED", status=429, retry_after=7200, quota={"limit": 10000, "remaining": None, "reset_seconds": None})
+            ad._handle_fetch_error(fx, err, now, received_at=now)
+            expected = now + timedelta(seconds=7200)
+            self.assertEqual(ad._daily_paused_until, expected, f"R8-P1-1: limit-only 429 must not self-suppress: {ad._daily_paused_until}")
+            acct = st.get_state(QUOTA_ACCOUNT_KEY) or {}
+            self.assertAlmostEqual(float(acct.get("provider_paused_until", 0)), expected.timestamp(), delta=1.0)
+        finally:
+            ad.close()
+
+    def test_R9_P1_2_exhausted_durable_row_never_shortens_explicit_retry_after(self):
+        from vega.live.model import Fixture
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import MemoryStore
+        from vega.pitchapi import PitchError
+
+        now = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+        st = MemoryStore()
+        # Newer exhausted durable row expires at 12:30Z (+1800s), while explicit Retry-After is 7200s (14:00Z).
+        st.record_provider_quota("2026-12-02", remaining=0, reset_at=now.timestamp() + 1800.0, limit=10000, now=now.timestamp())
+        ad = PitchApiLiveAdapter(client=object(), store=st, clock=lambda: now, quota_reserve=3000, log=lambda _: None)
+        try:
+            fx = Fixture("m_r9p12", now - timedelta(minutes=10), "H", "A")
+            err = PitchError("DAILY_QUOTA_EXCEEDED", status=429, retry_after=7200, quota={"remaining": 0, "reset_seconds": 10, "limit": 10000})
+            ad._handle_fetch_error(fx, err, now, received_at=now)
+            self.assertEqual(
+                ad._daily_paused_until,
+                now + timedelta(seconds=7200),
+                f"R8-P1-2: exhausted durable row (+1800s) must never shorten explicit Retry-After (7200s): {ad._daily_paused_until}",
+            )
+        finally:
+            ad.close()
+
+    def test_R9_P1_3_service_streams_samples_fresh_clock_for_control_across_midnight(self):
+        from vega.live.model import Fixture
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import MemoryStore, QUOTA_ACCOUNT_KEY
+        from vega.live.stream import StreamSlot
+        from vega.pitchapi import PitchError
+
+        t_before = datetime(2026, 12, 2, 23, 59, 59, tzinfo=timezone.utc)
+        t_after = datetime(2026, 12, 3, 0, 0, 1, tzinfo=timezone.utc)
+        clk = [t_after]
+        st = MemoryStore()
+        # Healthy Dec 3 row was already recorded after midnight!
+        st.record_provider_quota("2026-12-03", remaining=7000, reset_at=datetime(2026, 12, 4, 0, 0, 0, tzinfo=timezone.utc).timestamp(), limit=10000, now=t_after.timestamp())
+        ad = PitchApiLiveAdapter(client=object(), store=st, clock=lambda: clk[0], quota_reserve=3000, log=lambda _: None)
+        try:
+            fx = Fixture("m_r9p13", t_before - timedelta(minutes=10), "H", "A")
+            slot = StreamSlot(1, "m_r9p13", "m_r9p13", fx, t_before)
+            ad._streams["m_r9p13"] = slot
+            err = PitchError("DAILY_QUOTA_EXCEEDED", status=429, retry_after=7200, quota={"remaining": 0, "reset_seconds": 1, "limit": 10000})
+            ad._mailbox.control(slot, "closed", reason="error", error=err, retry=None, received_at=t_before)
+            # Call service_streams with STALE pre-midnight step() timestamp while clock() is already Dec 3 00:00:01Z!
+            ad.service_streams(t_before, on_snapshot=lambda *a: True)
+            self.assertIsNone(ad._daily_paused_until, f"R8-P1-3: stale step() now must not miss Dec 3 healthy row: {ad._daily_paused_until}")
+            self.assertIsNone(st.get_state(QUOTA_ACCOUNT_KEY))
+        finally:
+            ad._streams.clear()
+            ad.close()
+
+    def test_R9_P1_4_and_P2_1_deploy_retry_stopped_same_td_and_no_early_break_batch_failures(self):
+        import subprocess
+        repo = ROOT.parent
+
+        # (a) R8-P1-4: Retry after failed Pass 2 where stack already has prev_live_td == new_live_td == :11,
+        #     RUNNING is empty, LiveRolloverAt is empty, and old :10 stopped 30s ago -> MUST schedule Pass 2 RolloverSchedule!
+        retry_stopped_harness = r'''
+set -euo pipefail
+STACK_CALLS=0
+AWS_CODE="" AWS_OUT="" AWS_ERROR=""
+STOPPED_TS=$(python3 -c 'import time; print(time.time() - 30)')
+call() {
+  AWS_CODE="" AWS_ERROR="" AWS_OUT=""
+  if [[ "$1 $2" == "cloudformation describe-stacks" ]]; then
+    if [[ "$*" == *"ApiKeyExpires"* ]]; then AWS_OUT="9999999999"; return 0; fi
+    if [[ "$*" == *"LiveProvider"* ]]; then AWS_OUT="pitchapi"; return 0; fi
+    if [[ "$*" == *"LiveRolloverAt"* ]]; then AWS_OUT=""; return 0; fi
+    if [[ "$*" == *"IngestorTaskDefinition"* ]]; then AWS_OUT="arn:aws:ecs:us-east-2:123:task-definition/vega-v2-live:11"; return 0; fi
+    AWS_OUT=""; return 0
+  fi
+  if [[ "$1 $2" == "ecs list-tasks" ]]; then
+    if [[ "$*" == *"STOPPED"* ]]; then AWS_OUT="arn:aws:ecs:us-east-2:123:task/vega-v2/old-10"; return 0; fi
+    AWS_OUT="None"; return 0
+  fi
+  if [[ "$1 $2" == "ecs describe-tasks" ]]; then
+    AWS_OUT="{\"tasks\":[{\"taskArn\":\"arn:aws:ecs:us-east-2:123:task/vega-v2/old-10\",\"taskDefinitionArn\":\"arn:aws:ecs:us-east-2:123:task-definition/vega-v2-live:10\",\"lastStatus\":\"STOPPED\",\"stoppedAt\":${STOPPED_TS}}],\"failures\":[]}"
+    return 0
+  fi
+  return 0
+}
+prebuilt_package() { echo "/tmp/live-fake.zip"; return 0; }
+upload_release() { :; }
+wait_live_ingestor_stopped() { :; }
+stack() { STACK_CALLS=$((STACK_CALLS + 1)); echo "STACK_CALL_$STACK_CALLS: $*"; }
+IMAGE=sameimg LIVE_PROVIDER=pitchapi LIVE_STREAM=auto
+eval "$(awk '/^live_param\(\) \{/,/^\}/' infra/aws/deploy.sh)"
+eval "$(awk '/^live_output\(\) \{/,/^\}/' infra/aws/deploy.sh)"
+eval "$(awk '/^deploy_live_stack\(\) \{/,/^\}/' infra/aws/deploy.sh)"
+deploy_live_stack
+echo "TOTAL_STACK_CALLS=$STACK_CALLS"
+'''
+        ra = subprocess.run(["bash", "-c", retry_stopped_harness], cwd=repo, capture_output=True, text=True, timeout=15)
+        self.assertEqual(ra.returncode, 0, f"R8-P1-4 failed:\n{ra.stdout}\n{ra.stderr}")
+        self.assertIn("TOTAL_STACK_CALLS=2", ra.stdout, f"R8-P1-4: retry with same TD and recently stopped old task must schedule Pass 2:\n{ra.stdout}")
+        self.assertRegex(ra.stdout, r"STACK_CALL_2:.*LiveRolloverAt=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
+
+        # (b) R8-P2-1: Batch 1 matches an old task AND Batch 2 has describe-tasks failures[] -> MUST NOT break early; MUST fail closed!
+        no_early_break_harness = r'''
+set -euo pipefail
+STACK_CALLS=0
+DESC_CALLS=0
+AWS_CODE="" AWS_OUT="" AWS_ERROR=""
+STOPPED_TS=$(python3 -c 'import time; print(time.time() + 10)')
+ALL_ARNS=$(python3 -c 'print(" ".join(f"arn:aws:ecs:us-east-2:123:task/vega-v2/t{i:03d}" for i in range(105)))')
+call() {
+  AWS_CODE="" AWS_ERROR="" AWS_OUT=""
+  if [[ "$1 $2" == "cloudformation describe-stacks" ]]; then
+    if [[ "$*" == *"ApiKeyExpires"* ]]; then AWS_OUT="9999999999"; return 0; fi
+    if [[ "$*" == *"LiveProvider"* ]]; then AWS_OUT="pitchapi"; return 0; fi
+    if [[ "$*" == *"IngestorTaskDefinition"* ]]; then
+      if [ "$STACK_CALLS" -eq 0 ]; then AWS_OUT=""; else AWS_OUT="arn:aws:ecs:us-east-2:123:task-definition/vega-v2-live:11"; fi
+      return 0
+    fi
+    AWS_OUT=""; return 0
+  fi
+  if [[ "$1 $2" == "ecs list-tasks" ]]; then
+    if [[ "$*" == *"STOPPED"* ]]; then AWS_OUT="$ALL_ARNS"; return 0; fi
+    AWS_OUT="None"; return 0
+  fi
+  if [[ "$1 $2" == "ecs describe-tasks" ]]; then
+    DESC_CALLS=$((DESC_CALLS + 1))
+    if [ "$DESC_CALLS" -eq 1 ]; then
+      AWS_OUT="{\"tasks\":[{\"taskArn\":\"arn:aws:ecs:us-east-2:123:task/vega-v2/t000\",\"taskDefinitionArn\":\"arn:aws:ecs:us-east-2:123:task-definition/vega-v2-live:10\",\"lastStatus\":\"STOPPED\",\"stoppedAt\":${STOPPED_TS}}],\"failures\":[]}"
+    else
+      AWS_OUT='{"tasks":[],"failures":[{"arn":"arn:aws:ecs:us-east-2:123:task/vega-v2/t104","reason":"MISSING"}]}'
+    fi
+    return 0
+  fi
+  return 0
+}
+prebuilt_package() { echo "/tmp/live-fake.zip"; return 0; }
+upload_release() { :; }
+wait_live_ingestor_stopped() { :; }
+stack() { STACK_CALLS=$((STACK_CALLS + 1)); echo "STACK_CALL_$STACK_CALLS: $*"; }
+IMAGE=newimg LIVE_PROVIDER=pitchapi LIVE_STREAM=auto
+eval "$(awk '/^live_param\(\) \{/,/^\}/' infra/aws/deploy.sh)"
+eval "$(awk '/^live_output\(\) \{/,/^\}/' infra/aws/deploy.sh)"
+eval "$(awk '/^deploy_live_stack\(\) \{/,/^\}/' infra/aws/deploy.sh)"
+deploy_live_stack
+'''
+        rb = subprocess.run(["bash", "-c", no_early_break_harness], cwd=repo, capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(rb.returncode, 0, f"R8-P2-1: must validate ALL batches for failures[] without breaking early:\n{rb.stdout}\n{rb.stderr}")
+
+    def test_R9_P1_5_claim_rollover_handoff_is_idempotent_after_lost_ack(self):
+        from botocore.exceptions import ClientError
+        from vega.live import ingestor as ing_mod
+        from vega.live.store import DynamoStore, MemoryStore
+
+        # 1. MemoryStore & DynamoStore: same (ready_owner, incumbent) claim succeeds idempotently (preserving claimed_at),
+        #    while a different incumbent is still rejected!
+        ms = MemoryStore()
+        ms.signal_rollover_ready("succ-1", now=100.0, expires_at=120.0)
+        self.assertTrue(ms.claim_rollover_handoff("succ-1", "inc-1", now=101.0))
+        self.assertTrue(ms.claim_rollover_handoff("succ-1", "inc-1", now=103.0), "R8-P1-5: same incumbent retry must be idempotent")
+        self.assertEqual((ms.get_rollover_ready() or {}).get("claimed_at"), 101.0, "R8-P1-5: idempotent retry must preserve original claimed_at")
+        self.assertFalse(ms.claim_rollover_handoff("succ-1", "inc-2", now=104.0))
+
+        class FakeIdemClaimDdb:
+            def __init__(self):
+                self.item = None
+            def get_item(self, **kw):
+                return {"Item": dict(self.item)} if self.item else {}
+            def put_item(self, **kw):
+                self.item = dict(kw["Item"])
+                return {}
+            def update_item(self, **kw):
+                cond = kw.get("ConditionExpression", "")
+                vals = kw.get("ExpressionAttributeValues", {})
+                if not self.item:
+                    raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+                if "ready_owner = :ro" in cond:
+                    assert "claimed_by = :inc" in cond, f"R8-P1-5: DynamoStore condition must allow claimed_by = :inc: {cond}"
+                    cur_cb = self.item.get("claimed_by", {}).get("S")
+                    ok = (
+                        self.item.get("ready_owner", {}).get("S") == vals[":ro"]["S"]
+                        and cur_cb in (None, vals[":inc"]["S"])
+                        and float(self.item.get("expires_at", {}).get("N", "0")) > float(vals[":now"]["N"])
+                    )
+                    if not ok:
+                        raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+                    self.item["claimed_by"] = vals[":inc"]
+                    if "claimed_at" not in self.item:
+                        self.item["claimed_at"] = vals[":now"]
+                    return {}
+                raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+
+        ds = DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=FakeIdemClaimDdb())
+        ds.signal_rollover_ready("succ-d", now=100.0, expires_at=120.0)
+        self.assertTrue(ds.claim_rollover_handoff("succ-d", "inc-d", now=101.0))
+        self.assertTrue(ds.claim_rollover_handoff("succ-d", "inc-d", now=103.0), "R8-P1-5: DynamoStore claim must be idempotent for same incumbent")
+        self.assertEqual(float((ds.get_rollover_ready() or {}).get("claimed_at", 0)), 101.0)
+        self.assertFalse(ds.claim_rollover_handoff("succ-d", "inc-other", now=104.0))
+
+        # 2. Incumbent _should_stop(): first claim commits in store then ACK raises timeout;
+        #    next poll sees claimed_by == self.owner -> _successor_ready() accepts & idempotent claim succeeds!
+        base = _utc()
+        st_ack = MemoryStore()
+        st_ack.signal_rollover_ready("succ-ack", now=base.timestamp(), expires_at=base.timestamp() + 20.0)
+        orig_claim = st_ack.claim_rollover_handoff
+        lost_once = {"done": False}
+        def claim_lost_ack(ro, inc, *, now):
+            res = orig_claim(ro, inc, now=now)
+            if not lost_once["done"]:
+                lost_once["done"] = True
+                raise RuntimeError("lost claim ACK")
+            return res
+        st_ack.claim_rollover_handoff = claim_lost_ack
+        class NewTdSched:
+            def get_schedule(self, Name):
+                return {"State": "ENABLED", "Target": {"EcsParameters": {"TaskDefinitionArn": "arn:td:2"}}}
+        guard = ing_mod.ScheduleGuard("vega-v2-live-ingestor", client=NewTdSched(), interval=30.0, initial_task_def_arn="arn:td:1", log=lambda _: None)
+        ing = ing_mod.Ingestor(None, type("A", (), {"name": "x", "provider": "x"})(), st_ack, ing_mod.NoopPublisher(), clock=lambda: base, owner="inc-ack", schedule_guard=guard, rollover_grace_seconds=210.0)
+        self.assertFalse(ing._should_stop(base))  # 1st attempt committed in store but ACK raised
+        self.assertTrue(ing._should_stop(base + timedelta(seconds=3)), "R8-P1-5: incumbent must recover from lost claim ACK on next poll!")
+        self.assertEqual(ing.stop_reason, "task_def_changed")
+
+    def test_R9_P1_6_rollover_wait_resolves_lost_lease_ack_and_never_exits_0_unresolved(self):
+        import tempfile
+        from vega.live import ingestor as ing_mod
+        from vega.live.store import INGESTOR, MemoryStore
+
+        class StubConn:
+            def close(self):
+                pass
+        ran = []
+        class StubIng:
+            def __init__(self, *a, **kw):
+                self.stop_reason = None
+                self._has_ingestor_lease = False
+                self._last_lease_at = None
+            def step(self):
+                ran.append(True)
+                return False
+            def release_match_leases(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            rp = Path(td) / "replay.json"
+            rp.write_text('{"fixtures": [], "snapshots": {}}')
+            base_env = {
+                "V2_DATABASE_URL": "postgresql://unused/unused",
+                "V2_LIVE_STATE_TABLE": "s",
+                "V2_LIVE_EVENTS_TABLE": "e",
+                "V2_LIVE_STATS_TABLE": "t",
+                "V2_LIVE_WAIT_ROLLOVER": "1",
+                "V2_LIVE_ROLLOVER_WAIT_SECONDS": "0.0",
+                "V2_LIVE_ROLLOVER_POLL_SECONDS": "0.02",
+                "V2_LIVE_ROLLOVER_CLAIM_EXTENSION_SECONDS": "0.0",
+            }
+
+            # 1. Final store.lease() inside loop commits in store THEN ACK raises; final ownership check confirms
+            #    lease_owner == owner -> proceeds cleanly (leased=True, runs step) instead of exiting 0 with orphan lease!
+            st1 = MemoryStore()
+            orig_lease1 = st1.lease
+            calls1 = {"n": 0}
+            def lease_lost_ack_then_confirm(match, owner, until, now, **kw):
+                calls1["n"] += 1
+                res = orig_lease1(match, owner, until, now)
+                if calls1["n"] == 1:
+                    raise RuntimeError("lost lease ACK on final tick")
+                return res
+            st1.lease = lease_lost_ack_then_confirm
+            orig_ing = ing_mod.Ingestor
+            ing_mod.Ingestor = StubIng
+            try:
+                rc1 = ing_mod.main(
+                    ["--replay", str(rp), "--once"],
+                    env=base_env,
+                    store_factory=lambda _n: st1,
+                    connect_fn=lambda *a, **kw: StubConn(),
+                    publisher_factory=lambda *a, **kw: ing_mod.NoopPublisher(),
+                )
+            finally:
+                ing_mod.Ingestor = orig_ing
+            self.assertEqual(rc1, 0)
+            self.assertEqual(len(ran), 1, "R8-P1-6: lost lease ACK must be confirmed and proceed to run instead of abandoning lease!")
+
+            # 2. Both store.lease() and store.get_state() keep failing -> best-effort release_lease called & exit code 1 (NEVER 0)!
+            st2 = MemoryStore()
+            released = []
+            st2.lease = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("ddb down"))
+            st2.get_state = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("ddb down"))
+            st2.release_lease = lambda m, o, **kw: released.append((m, o)) or True
+            ing_mod.Ingestor = StubIng
+            try:
+                rc2 = ing_mod.main(
+                    ["--replay", str(rp), "--once"],
+                    env=base_env,
+                    store_factory=lambda _n: st2,
+                    connect_fn=lambda *a, **kw: StubConn(),
+                    publisher_factory=lambda *a, **kw: ing_mod.NoopPublisher(),
+                )
+            finally:
+                ing_mod.Ingestor = orig_ing
+            self.assertEqual(rc2, 1, f"R8-P1-6: unresolved lease ownership must exit 1 (never silent exit 0), got {rc2}")
+            self.assertEqual(len(released), 1, "R8-P1-6: unresolved lease must attempt best-effort release_lease")
+
 
 if __name__ == "__main__":
     unittest.main()

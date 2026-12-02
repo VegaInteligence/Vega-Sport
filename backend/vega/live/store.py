@@ -616,12 +616,14 @@ class MemoryStore:
         item = self.tables[STATE].get(ROLLOVER_READY_KEY)
         if item is None or item.get("ready_owner") != ready_owner:
             return False
-        if item.get("claimed_by") is not None:
+        # R8-P1-5: idempotent for the same (ready_owner, incumbent) pair after a lost claim ACK!
+        if item.get("claimed_by") not in (None, incumbent):
             return False
         if float(item.get("expires_at") or 0) <= float(now):
             return False
         item["claimed_by"] = incumbent
-        item["claimed_at"] = float(now)
+        if item.get("claimed_at") is None:
+            item["claimed_at"] = float(now)
         return True
 
     def clear_rollover_ready(self, owner, *, force=False):
@@ -1317,8 +1319,8 @@ class DynamoStore:
             self.client.update_item(
                 TableName=self.names[STATE],
                 Key={"match": {"S": ROLLOVER_READY_KEY}},
-                UpdateExpression="SET claimed_by = :inc, claimed_at = :now",
-                ConditionExpression="ready_owner = :ro AND attribute_not_exists(claimed_by) AND expires_at > :now",
+                UpdateExpression="SET claimed_by = :inc, claimed_at = if_not_exists(claimed_at, :now)",
+                ConditionExpression="ready_owner = :ro AND (attribute_not_exists(claimed_by) OR claimed_by = :inc) AND expires_at > :now",
                 ExpressionAttributeValues={
                     ":ro": {"S": ready_owner},
                     ":inc": {"S": incumbent},
