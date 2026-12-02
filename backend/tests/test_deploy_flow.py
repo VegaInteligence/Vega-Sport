@@ -53,7 +53,9 @@ SHORT, HOST = machine_host()
 def local(dsn):
     target = urlsplit(dsn or "")
     return target.hostname in ("127.0.0.1", "localhost", "::1") and (
-        target.path == "/vega_v2_deploy_flow_test" or target.path.startswith("/vega_v2_ta_")
+        target.path == "/vega_v2_deploy_flow_test"
+        or target.path.startswith("/vega_v2_ta_")
+        or target.path.startswith("/vega_v2_td_")
     )
 
 
@@ -532,7 +534,7 @@ class DeployFlowTest(unittest.TestCase):
     def test_GH157_h_a_timed_out_or_silent_full_migrate_is_unsafe(self):
         for fault in ("still running after the waiter's rounds", "no exit code"):
             with self.subTest(fault):
-                self.recreate(self.db_name, "vega_v2_deploy_flow_prod")
+                self.recreate(self.db_name, type(self).prod_db)
                 first = self.deployed()
                 self.repo.write("backend/sql/180_offline_probe.sql", "CREATE TABLE ops.offline_probe (id integer);\n")
                 self.repo.commit(f"unmarked ({fault})")
@@ -928,7 +930,7 @@ class DeployFlowTest(unittest.TestCase):
             again = self.deploy(refused.state)
             self.assert_done(again)
             self.assertIn("180_offline_probe.sql", self.applied())
-        self.recreate(self.db_name, "vega_v2_deploy_flow_prod")
+        self.recreate(self.db_name, type(self).prod_db)
         with self.subTest("answer lost after ECS created it, then an empty first list: the same task, once"):
             first2 = self.deployed()
             # A new unmarked migration, so that the full migrate is asked for (the one first2 applied is done).
@@ -956,7 +958,7 @@ class DeployFlowTest(unittest.TestCase):
             starts = [i for i, c in enumerate(resumed.calls) if c["tool"] == "aws" and c["argv"][:2] == ["cloudformation", "deploy"] and "DesiredCount=1" in c["argv"]]
             again = resumed.index(lambda c: c["tool"] == "ecs-task-again")
             self.assertTrue(starts and again < starts[0], "no service started before the task was resolved")
-        self.recreate(self.db_name, "vega_v2_deploy_flow_prod")
+        self.recreate(self.db_name, type(self).prod_db)
         with self.subTest("an ARN that ECS answers MISSING, no task running: outcome unknown, own migrations first"):
             first3 = self.deployed()
             state = first3.state
@@ -1166,7 +1168,7 @@ class DeployFlowTest(unittest.TestCase):
             settled = rights.index(lambda c: c["tool"] == "ecs-wait" and c.get("result") == "stopped")
             start = rights.index(lambda c: c["tool"] == "aws" and c["argv"][:2] == ["cloudformation", "deploy"] and "DesiredCount=1" in c["argv"])
             self.assertLess(settled, start)
-        self.recreate(self.db_name, "vega_v2_deploy_flow_prod")
+        self.recreate(self.db_name, type(self).prod_db)
         with self.subTest("an ARN DescribeTasks answers MISSING for a while after its asking"):
             fresh = self.deployed()
             self.repo.write("backend/sql/181_offline_probe_ae.sql", "CREATE TABLE ops.offline_probe_ae (id integer);\n")

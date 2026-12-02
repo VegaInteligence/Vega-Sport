@@ -72,6 +72,16 @@ STREAM_MATCH_BAN = timedelta(minutes=60)
 STREAM_INCOMPLETE_BAN = timedelta(minutes=10)
 STREAM_LOST_GRACE = 5.0  # seconds past the client's read timeout before the main thread closes a silent stream
 STREAM_JOIN_SECONDS = 2.0
+STREAM_PREWARM_SECONDS = 45.0
+STREAM_PREEMPT_HOLD_SECONDS = 120.0
+STREAM_PREEMPT_COOLDOWN_SECONDS = 60.0
+STREAM_BREAKER_WINDOW = timedelta(minutes=5)
+STREAM_BREAKER_TTL = timedelta(minutes=5)
+STREAM_FAST_DROP_THRESHOLD = 10
+STREAM_FAST_DROP_LIFETIME = timedelta(seconds=30)
+STREAM_CONSEC_ERROR_THRESHOLD = 5
+_ELITE_COMPETITION_KEYS = frozenset(("l_0bfbkO", "l_38d9HA", "l_2WZ2tt"))
+_BIG_FIVE_COUNTRIES = frozenset(("ENG", "ESP", "ITA", "GER", "DEU", "FRA"))
 STREAM_REQUIRED_KEYS = (
     "match_id", "status", "live", "score_home", "score_away", "home_team", "away_team",
     "events", "stats", "fetched_at", "age_seconds", "stale",
@@ -126,11 +136,14 @@ SELECT c.id, pm.provider_key, c.kickoff_at,
        hk.provider_key, ak.provider_key,
        c.source::text, coalesce(c.is_neutral, false),
        coalesce(cs.is_current, false) AS is_current_season,
-       c.core_status
+       c.core_status,
+       comp.tier, comp.kind::text, comp.country_code, pc.provider_key
 FROM candidates c
 JOIN core.competition_seasons cs
   ON cs.id = c.competition_season_id
  AND cs.archive_key IS NULL AND cs.cup_key IS NULL
+JOIN core.competitions comp
+  ON comp.id = cs.competition_id
 JOIN core.provider_ids pm
   ON pm.entity_type = 'match' AND pm.provider = 'pitchapi'
  AND pm.entity_id = c.id AND pm.is_current
@@ -163,9 +176,14 @@ SELECT m.id,
        (cs.archive_key IS NULL
         AND cs.cup_key IS NULL
         AND pc.provider_key IS NOT NULL
-        AND NOT (pc.provider_key = ANY(%(removed)s::text[]))) AS eligible
+        AND NOT (pc.provider_key = ANY(%(removed)s::text[]))) AS eligible,
+       comp.tier,
+       comp.kind::text,
+       comp.country_code,
+       pc.provider_key
 FROM core.matches m
 LEFT JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
+LEFT JOIN core.competitions comp ON comp.id = cs.competition_id
 LEFT JOIN core.provider_ids pc
   ON pc.entity_type = 'competition' AND pc.provider = 'pitchapi'
  AND pc.entity_id = cs.competition_id AND pc.is_current
@@ -807,6 +825,13 @@ class PitchApiLiveAdapter(LiveAdapter):
         self._stream_ban_until = {}
         self._stream_ended = set()
         self._stream_last_open = {}
+        self._stream_breaker_until = None
+        self._stream_fast_drops = deque()
+        self._stream_consec_errors = 0
+        self._last_stream_preempt_at = None
+        self._stream_ever_opened = set()
+        self._stream_reconnect_total = 0
+        self._stream_reconnect_emitted = 0
 
     @property
     def has_unpersisted_embargo(self):
@@ -978,6 +1003,10 @@ class PitchApiLiveAdapter(LiveAdapter):
                 is_current_season,
             ) = row[:12]
             core_status = row[12] if len(row) > 12 else None
+            comp_tier = row[13] if len(row) > 13 else None
+            comp_kind = row[14] if len(row) > 14 else None
+            comp_country = row[15] if len(row) > 15 else None
+            comp_key = row[16] if len(row) > 16 else None
             eff_kickoff = _when(kickoff_at)
             if eff_kickoff is None:
                 self.log(f"live provider=pitchapi fixture={provider_key} match_id={match_id} outcome=skipped_null_kickoff")
@@ -1001,6 +1030,10 @@ class PitchApiLiveAdapter(LiveAdapter):
                     is_neutral=bool(is_neutral),
                     is_current_season=bool(is_current_season),
                     core_status=core_status,
+                    competition_tier=comp_tier,
+                    competition_kind=comp_kind,
+                    competition_country=comp_country,
+                    competition_key=comp_key,
                 )
             )
         return out
@@ -1013,7 +1046,12 @@ class PitchApiLiveAdapter(LiveAdapter):
             {"ids": list(match_ids), "removed": list(scope.REMOVED)},
         ).fetchall()
         out = {}
-        for mid, pkey, status, kickoff_at, h_canon, a_canon, source, is_neutral, is_current_season, eligible in rows:
+        for row in rows:
+            mid, pkey, status, kickoff_at, h_canon, a_canon, source, is_neutral, is_current_season, eligible = row[:10]
+            comp_tier = row[10] if len(row) > 10 else None
+            comp_kind = row[11] if len(row) > 11 else None
+            comp_country = row[12] if len(row) > 12 else None
+            comp_key = row[13] if len(row) > 13 else None
             out[mid] = {
                 "provider_key": pkey,
                 "status": status,
@@ -1024,6 +1062,10 @@ class PitchApiLiveAdapter(LiveAdapter):
                 "is_neutral": bool(is_neutral),
                 "is_current_season": bool(is_current_season),
                 "eligible": bool(eligible),
+                "competition_tier": comp_tier,
+                "competition_kind": comp_kind,
+                "competition_country": comp_country,
+                "competition_key": comp_key,
             }
         return out
 
@@ -1062,6 +1104,7 @@ class PitchApiLiveAdapter(LiveAdapter):
         horizon = now + timedelta(seconds=60)
         active_in_play = 0
         core_in_play_pending = 0
+        active_streams = 0
         probe_overhead_rpm = 0.0
         tier1_non_inplay_rpm = 0.0
         n_probes = 0
@@ -1082,6 +1125,7 @@ class PitchApiLiveAdapter(LiveAdapter):
             key = s.get("provider_match")
             slot = self._streams.get(key)
             if slot is not None:
+                active_streams += 1
                 confirmation = self._quiet_confirmation_at(slot, s)
                 if confirmation is not None and confirmation <= horizon:
                     rate = 60.0 / STREAM_QUIET_CONFIRMATION.total_seconds()
@@ -1154,8 +1198,14 @@ class PitchApiLiveAdapter(LiveAdapter):
             in_play_rpm = eff_in_play * (60.0 / in_play_cad)
         else:
             in_play_rpm = 0.0
+        # PL-42 (P1-6): reserve Tier-1 SSE headroom whenever active streams exist so Tier-2 bursts never starve reopens/confirmations.
+        stream_headroom_rpm = (
+            min(MAX_STREAMS, max(2, active_streams), max(1, self.max_rpm // 2))
+            if active_streams > 0
+            else 0
+        )
         reserved_cap = (self.max_rpm - 1) if (n_probes > 0 and self.max_rpm > 1) else self.max_rpm
-        reserved_rpm = min(reserved_cap, math.ceil(in_play_rpm + tier1_non_inplay_rpm))
+        reserved_rpm = min(reserved_cap, math.ceil(in_play_rpm + tier1_non_inplay_rpm + stream_headroom_rpm))
         return {
             "active_in_play": eff_in_play,
             "probe_overhead": probe_overhead_rpm,
@@ -1178,6 +1228,8 @@ class PitchApiLiveAdapter(LiveAdapter):
             delta = (now - kickoff).total_seconds()
             if delta < -300:
                 return None  # 0 calls before kickoff - 5m
+            if 0 <= delta <= 180:
+                return 15.0  # PL-47 (Upgrade #2): fast kickoff detection window [T+0..T+3m]
             if delta <= 900:
                 return 60.0
             if delta <= 2700:
@@ -1201,11 +1253,14 @@ class PitchApiLiveAdapter(LiveAdapter):
         return cached
 
     def _quiet_confirmation_at(self, slot, state):
-        """Date of the next REST confirmation while an established stream sends only heartbeats."""
-        if slot.state != "open" or slot.last_snapshot_at is None:
+        """Date of the next REST confirmation while an established stream sends only heartbeats (PL-41: anchored to opened_at)."""
+        if slot.state != "open":
+            return None
+        stream_anchor = slot.last_snapshot_at or slot.opened_at
+        if stream_anchor is None:
             return None
         last_poll = self._seed_last_poll(state)
-        anchor = max(last_poll, slot.last_snapshot_at) if last_poll is not None else slot.last_snapshot_at
+        anchor = max(last_poll, stream_anchor) if last_poll is not None else stream_anchor
         return anchor + STREAM_QUIET_CONFIRMATION
 
     def next_poll_at(self, state, now, *, active_in_play=1, probe_overhead=0, n_probes=0, reserved_rpm=0):
@@ -1345,8 +1400,12 @@ class PitchApiLiveAdapter(LiveAdapter):
             self._daily_paused_until = target
         self.log(f"live provider=pitchapi outcome=quota_budget_paused day={utc_day} calls={(quota_item or {}).get('live_calls')}")
 
+    def _inflight_unacked_calls(self):
+        """Count started HTTP polls & connecting SSE opens whose X-Quota-Remaining headers have not yet synced (PL-46)."""
+        return len(self._inflight) + sum(1 for s in self._streams.values() if s.state == "connecting")
+
     def _can_admit_call(self, now, *, check_durable=False):
-        """Read-only pre-admission check (zero quota/RPM side effects) run BEFORE on_dispatch (Astra P1-04 / Claude R4 P2-6)."""
+        """Read-only pre-admission check (zero quota/RPM side effects) run BEFORE on_dispatch (Astra P1-04 / Claude R4 P2-6 / PL-46)."""
         if self._closing:
             return False
         if self._pending_embargo is not None:
@@ -1359,14 +1418,42 @@ class PitchApiLiveAdapter(LiveAdapter):
             return False
         if check_durable and self.store is not None and hasattr(self.store, "can_consume_daily_quota"):
             utc_day = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
-            allowed, quota_item = self.store.can_consume_daily_quota(
-                utc_day,
-                self.daily_budget,
-                now=now.timestamp(),
-                reserve=self.quota_reserve,
-            )
+            inflight = self._inflight_unacked_calls()
+            try:
+                allowed, quota_item = self.store.can_consume_daily_quota(
+                    utc_day,
+                    self.daily_budget,
+                    now=now.timestamp(),
+                    reserve=self.quota_reserve,
+                    inflight=inflight,
+                )
+            except TypeError:
+                allowed, quota_item = self.store.can_consume_daily_quota(
+                    utc_day,
+                    self.daily_budget,
+                    now=now.timestamp(),
+                    reserve=self.quota_reserve,
+                )
+            item = quota_item or {}
+            rem = item.get("provider_remaining")
+            reset_at = item.get("provider_reset_at") or 0
+            paused_until = item.get("provider_paused_until") or 0
+            budget_hit = self.daily_budget > 0 and item.get("live_calls", 0) >= self.daily_budget
             if not allowed:
-                self._apply_quota_refusal(utc_day, quota_item, now)
+                # If refused strictly because in-flight calls reach quota_reserve (while provider_remaining > reserve),
+                # block this burst WITHOUT latching _daily_paused_until until midnight!
+                inflight_only = (
+                    inflight > 0
+                    and paused_until <= now.timestamp()
+                    and not budget_hit
+                    and rem is not None
+                    and rem > self.quota_reserve
+                    and (rem - inflight) <= self.quota_reserve
+                )
+                if not inflight_only:
+                    self._apply_quota_refusal(utc_day, quota_item, now)
+                return False
+            if inflight > 0 and rem is not None and reset_at > now.timestamp() and (rem - inflight) <= self.quota_reserve:
                 return False
         return True
 
@@ -1849,7 +1936,7 @@ class PitchApiLiveAdapter(LiveAdapter):
         return self._mailbox.has_input()
 
     def stream_eligible(self, state, now):
-        """Reserve streams for matches confirmed to be in play. Pre-kickoff probes remain on REST."""
+        """Matches eligible for SSE: active in_play/half_time, core in_play, or T-45s pre-warm (PL-47, PL-50)."""
         key = state.get("provider_match")
         if not key or state.get("staging") is True or _is_incomplete_rotation_dest(state):
             return False
@@ -1861,6 +1948,8 @@ class PitchApiLiveAdapter(LiveAdapter):
             or state.get("live_finalized")
         ):
             return False
+        if state.get("core_status") == "suspended":
+            return False  # PL-50 (P2-7): suspended matches stay on REST, never squat on 8-stream cap
         status = state.get("status")
         if status in ("finished", "abandoned") or key in self._stream_ended:
             return False
@@ -1872,17 +1961,51 @@ class PitchApiLiveAdapter(LiveAdapter):
         if status in ("in_play", "half_time"):
             return True
         kickoff = _when(state.get("kickoff_at"))
-        return state.get("core_status") in ("in_play", "suspended") and (kickoff is None or now >= kickoff)
+        if state.get("core_status") == "in_play" and (kickoff is None or now >= kickoff):
+            return True
+        # PL-47 (Upgrade #2): Tier-2 kickoff pre-warming within [kickoff - 45 s, kickoff) once streams are confirmed.
+        if (
+            status == "scheduled"
+            and kickoff is not None
+            and self._stream_supported is True
+            and (kickoff - timedelta(seconds=STREAM_PREWARM_SECONDS)) <= now < kickoff
+        ):
+            return True
+        return False
+
+    def _stream_activity_bucket(self, state, now):
+        """0 = live in_play, 1 = core in_play, 2 = pre-warm [T-45s..T+0), 3 = half_time (PL-50)."""
+        status = state.get("status")
+        if status == "in_play":
+            return 0
+        if status == "half_time":
+            return 3
+        if state.get("core_status") == "in_play":
+            return 1
+        return 2
+
+    def _stream_comp_tier(self, state):
+        """0 = UCL/UEL/UECL/International, 1 = Big-5 top flights, 2 = other tier-1, 3 = lower/unknown (PL-50)."""
+        comp_key = state.get("competition_key")
+        comp_kind = state.get("competition_kind")
+        comp_country = (state.get("competition_country") or "").upper()
+        comp_tier = state.get("competition_tier")
+        if comp_key in _ELITE_COMPETITION_KEYS or comp_kind == "international":
+            return 0
+        if comp_country in _BIG_FIVE_COUNTRIES and (comp_tier is None or comp_tier == 1) and comp_kind in (None, "league"):
+            return 1
+        if comp_tier == 1 or (comp_country in _BIG_FIVE_COUNTRIES and comp_kind == "cup"):
+            return 2
+        return 3
 
     def _stream_rank(self, state, now):
-        status = state.get("status")
-        if status in ("in_play", "half_time"):
-            tier = 0
-        elif state.get("core_status") in ("in_play", "suspended"):
-            tier = 1
-        else:
-            tier = 2
-        return (tier, _when(state.get("kickoff_at")) or now, state.get("match") or "")
+        act = self._stream_activity_bucket(state, now)
+        comp_tier = self._stream_comp_tier(state)
+        hs, as_ = state.get("home_score"), state.get("away_score")
+        close_score = 0 if (hs is not None and as_ is not None and abs(int(hs) - int(as_)) <= 1) else 1
+        minute = state.get("minute")
+        minute_urgency = -int(minute) if (act == 0 and isinstance(minute, int)) else 0
+        return (act, comp_tier, close_score, minute_urgency, _when(state.get("kickoff_at")) or now, state.get("match") or "")
 
     def _stream_capable(self):
         if self.stream_mode != "auto" or self.max_streams <= 0 or self._closing:
@@ -1899,34 +2022,93 @@ class PitchApiLiveAdapter(LiveAdapter):
             last = persisted
         return last is None or now >= last + timedelta(seconds=MIN_POLL_FLOOR_SECONDS)
 
-    def sync_streams(self, pairs, now, *, prepare=None, on_dispatch=None):
+    def _select_preemption_victim(self, cand_state, wanted, now):
+        """Return the lowest-priority open StreamSlot eligible for eviction under 120 s hysteresis & 60 s swap cap (PL-50)."""
+        cand_act = self._stream_activity_bucket(cand_state, now)
+        if cand_act not in (0, 1):
+            return None  # pre-warm & half_time never preempt active streams
+        if self._last_stream_preempt_at is not None and (now - self._last_stream_preempt_at).total_seconds() < STREAM_PREEMPT_COOLDOWN_SECONDS:
+            return None
+        cand_tier = self._stream_comp_tier(cand_state)
+        best = None
+        best_key = None
+        for vkey, vslot in self._streams.items():
+            if vslot.state != "open" or vslot.opened_at is None:
+                continue
+            vpair = wanted.get(vkey)
+            if vpair is None:
+                continue
+            vstate = vpair[0]
+            vact = self._stream_activity_bucket(vstate, now)
+            vtier = self._stream_comp_tier(vstate)
+            if vact == 3:
+                ht_anchor = vslot.half_time_since or vslot.opened_at
+                if (now - ht_anchor).total_seconds() < STREAM_PREEMPT_HOLD_SECONDS:
+                    continue
+                held_s = (now - ht_anchor).total_seconds()
+            else:
+                if not (vact > cand_act or (vact == cand_act and vtier > cand_tier)):
+                    continue
+                held_s = (now - vslot.opened_at).total_seconds()
+                if held_s < STREAM_PREEMPT_HOLD_SECONDS:
+                    continue
+            score = (vact, vtier, held_s, vkey)
+            if best is None or score > best_key:
+                best = vslot
+                best_key = score
+        return best
+
+    def sync_streams(self, pairs, now=None, *, prepare=None, on_dispatch=None):
         """Main thread, once per round: close the streams no longer wanted, then open wanted ones within the caps.
 
         `pairs` are the (state, fixture) the ingestor follows; `prepare(state)` takes the match lease and returns the
         fresh state (or None); `on_dispatch(state, now)` is the fenced dispatch (False vetoes the open). Admission is
-        the polls' own: read-only durable precheck, fence, then RPM + durable debit (PL-33, PL-44). Returns the opens."""
+        the polls' own: read-only durable precheck, fence, then RPM + durable debit (PL-33, PL-44, PL-47, PL-50)."""
         if self.stream_mode != "auto" or self.max_streams <= 0:
             return 0
+        # PL-44 (P1-8): always read fresh clock() inside sync_streams() rather than relying on stale step() timestamps.
+        cur_now = self.clock()
         wanted = {}
         for state, fixture in pairs:
-            if fixture.key and self.stream_eligible(state, now):
+            if fixture.key and self.stream_eligible(state, cur_now):
                 wanted[fixture.key] = (state, fixture)
         self._stream_needs_rest.intersection_update(wanted)
+        just_ended = []
         for key, slot in list(self._streams.items()):
             pair = wanted.get(key)
             if pair is None or pair[0]["match"] != slot.match or pair[0].get("generation") != slot.generation:
-                self._end_stream(key, "not_eligible", now, retry=False)
+                th = slot.thread
+                if self._end_stream(key, "not_eligible", cur_now, retry=False) and th is not None:
+                    just_ended.append(th)
             else:
                 slot.fixture = pair[1]
+                if pair[0].get("status") == "half_time":
+                    if slot.half_time_since is None:
+                        slot.half_time_since = cur_now
+                else:
+                    slot.half_time_since = None
+        # PL-47 (P2-3): briefly join freshly aborted not_eligible threads so freed slots hand off in the SAME round.
+        if just_ended:
+            join_deadline = time.monotonic() + 0.2
+            for th in just_ended:
+                rem = join_deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                th.join(min(0.05, rem))
+            self._stream_threads = [t for t in self._stream_threads if t.is_alive()]
         if self._closing or not wanted:
             return 0
         if self._stream_off_until is not None:
-            if self._stream_off_until > now:
+            if self._stream_off_until > cur_now:
                 return 0
             self._stream_off_until = None
             self._stream_404.clear()
+        if self._stream_breaker_until is not None:
+            if self._stream_breaker_until > cur_now:
+                return 0
+            self._stream_breaker_until = None
         if self._stream_embargo_until is not None:
-            if self._stream_embargo_until > now:
+            if self._stream_embargo_until > cur_now:
                 return 0
             self._stream_embargo_until = None
             self._stream_cap_limit = None
@@ -1940,35 +2122,54 @@ class PitchApiLiveAdapter(LiveAdapter):
         active_threads = {slot.thread for slot in self._streams.values()}
         retiring = sum(thread.is_alive() and thread not in active_threads for thread in self._stream_threads)
         opened = 0
-        for key, (state, fixture) in sorted(wanted.items(), key=lambda kv: self._stream_rank(kv[1][0], now)):
+        for key, (state, fixture) in sorted(wanted.items(), key=lambda kv: self._stream_rank(kv[1][0], cur_now)):
             if key in self._streams or key in self._stream_needs_rest:
                 continue
+            open_now = self.clock()
+            victim = None
             if len(self._streams) + retiring >= cap:
-                break
+                victim = self._select_preemption_victim(state, wanted, open_now)
+                if victim is None:
+                    continue
             retry_at = self._stream_retry_at.get(key)
-            if retry_at is not None and retry_at > now:
+            if retry_at is not None and retry_at > open_now:
                 continue
-            if key in inflight_keys or not self._stream_floor_ok(key, state, now):
+            if key in inflight_keys or not self._stream_floor_ok(key, state, open_now):
                 continue  # a REST poll of it is in flight, or it was opened less than 10 s ago
-            if not self._can_admit_call(now, check_durable=True):
+            if not self._can_admit_call(open_now, check_durable=True):
                 break
             fresh = prepare(state) if prepare is not None else state
-            if (fresh is None or fresh.get("provider_match") != key or not self.stream_eligible(fresh, now)
-                    or not self._stream_floor_ok(key, fresh, now)):
+            if (fresh is None or fresh.get("provider_match") != key or not self.stream_eligible(fresh, open_now)
+                    or not self._stream_floor_ok(key, fresh, open_now)):
                 continue
-            if on_dispatch is not None and on_dispatch(fresh, now) is False:
+            if on_dispatch is not None and on_dispatch(fresh, open_now) is False:
                 continue
-            if not self._admit_call(key, now, skip_reads=skip_reads, priority=True, poll=False):
+            if not self._admit_call(key, open_now, skip_reads=skip_reads, priority=True, poll=False):
                 break
-            self._start_stream(key, fresh, fixture, now)
+            if victim is not None:
+                vth = victim.thread
+                self._end_stream(victim.key, "preempted", open_now, sid=victim.sid, retry=False)
+                if vth is not None:
+                    vth.join(0.05)
+                self._last_stream_preempt_at = open_now
+                self._stream_threads = [t for t in self._stream_threads if t.is_alive()]
+                active_threads = {s.thread for s in self._streams.values()}
+                retiring = sum(thread.is_alive() and thread not in active_threads for thread in self._stream_threads)
+            self._start_stream(key, fresh, fixture, open_now)
             opened += 1
         return opened
 
     def _start_stream(self, key, state, fixture, now):
         self._stream_sid += 1
         slot = StreamSlot(self._stream_sid, key, state["match"], fixture, now, generation=state.get("generation"))
+        if state.get("status") == "half_time":
+            slot.half_time_since = now
         self._streams[key] = slot
         self._stream_last_open[key] = now
+        if key in self._stream_ever_opened:
+            self._stream_reconnect_total += 1
+        else:
+            self._stream_ever_opened.add(key)
         client = self._get_client()
         endpoint = f"/matches/{key}/live/stream"
         thread = threading.Thread(
@@ -2005,17 +2206,45 @@ class PitchApiLiveAdapter(LiveAdapter):
                     changed = self._end_stream(slot.key, "invalid_frame", now, sid=slot.sid, ban=STREAM_INCOMPLETE_BAN, detail=str(err)) or changed
                 verdict = on_snapshot(slot.match, slot.key, None, err, meta)
             else:
-                slot.applied += 1
-                slot.last_snapshot_at = now
-                slot.last_document = snap
-                if slot.pending_confirmation is not None and not snap.is_stale and snap.fetched_at is not None:
-                    _, expected = slot.pending_confirmation
-                    # Equal data confirms delivery. The ingestor independently fences older capture times.
-                    if snap.fetched_at > expected.fetched_at or _same_match_content(snap, expected):
-                        slot.pending_confirmation = None
-                if slot.last_lease_check_at is None:
-                    slot.last_lease_check_at = now
+                # PL-38 (P1-2) & PL-40 (P1-4): apply FIRST, then sync generation, increment slot.applied ONLY on acceptance,
+                # and advance last_snapshot_at / last_document ONLY on fresh, non-stale newer observations!
                 verdict = on_snapshot(slot.match, slot.key, snap, None, meta)
+                if verdict is False:
+                    return changed
+                if verdict == "drop":
+                    changed = self._end_stream(slot.key, "not_applicable", now, sid=slot.sid, retry=False) or changed
+                    continue
+                if not meta.get("match_fence_deferred") and not meta.get("query_canceled"):
+                    if meta.get("new_generation") is not None:
+                        slot.generation = meta["new_generation"]
+                    slot.applied += 1
+                    self._stream_consec_errors = 0
+                    if "fresh_accepted" in meta:
+                        fresh_accepted = bool(meta["fresh_accepted"])
+                    else:
+                        fresh_accepted = (not snap.is_stale) and (
+                            snap.fetched_at is None
+                            or slot.last_fresh_fetched_at is None
+                            or snap.fetched_at > slot.last_fresh_fetched_at
+                        )
+                    if fresh_accepted:
+                        slot.last_snapshot_at = now
+                        slot.last_document = snap
+                        if snap.fetched_at is not None:
+                            slot.last_fresh_fetched_at = snap.fetched_at
+                    if slot.pending_confirmation is not None and not snap.is_stale and snap.fetched_at is not None:
+                        _, expected = slot.pending_confirmation
+                        # Equal data confirms delivery. The ingestor independently fences older capture times (PL-52).
+                        if snap.fetched_at > expected.fetched_at or _same_match_content(snap, expected):
+                            slot.pending_confirmation = None
+                    if slot.last_lease_check_at is None:
+                        slot.last_lease_check_at = now
+                    if snap.status == "half_time":
+                        if slot.half_time_since is None:
+                            slot.half_time_since = now
+                    else:
+                        slot.half_time_since = None
+                continue
             if verdict is False:
                 return changed
             if verdict == "drop":
@@ -2056,6 +2285,34 @@ class PitchApiLiveAdapter(LiveAdapter):
         self._mark_match_healthy(slot.fixture, now)
         return snap, None
 
+    def _apply_stream_capacity_refusal(self, slot, error, now):
+        """Apply global stream-capacity embargo for both active and retired handshakes & in-band errors (PL-45)."""
+        key = slot.key
+        raw = getattr(error, "retry_after", None)
+        wait_s = max(5.0, float(raw) if raw is not None else STREAM_RATE_LIMIT_DEFAULT)
+        until = now + timedelta(seconds=wait_s)
+        if self._stream_embargo_until is None or until > self._stream_embargo_until:
+            self._stream_embargo_until = until
+        self._stream_cap_limit = len(self._streams)
+        self._stream_retry_at[key] = self._stream_embargo_until
+        self.log(f"live provider=pitchapi fixture={key} outcome=stream_rate_limited open_streams={len(self._streams)} retry_s={int(round(wait_s))}")
+
+    def _record_stream_storm_event(self, now, *, is_error=False):
+        """Global SSE disconnect-storm circuit breaker: pause SSE opens 5 min on rapid drops or 5xx storms (PL-51)."""
+        cutoff = now - STREAM_BREAKER_WINDOW
+        while self._stream_fast_drops and self._stream_fast_drops[0] <= cutoff:
+            self._stream_fast_drops.popleft()
+        self._stream_fast_drops.append(now)
+        if is_error:
+            self._stream_consec_errors += 1
+        if len(self._stream_fast_drops) >= STREAM_FAST_DROP_THRESHOLD or self._stream_consec_errors >= STREAM_CONSEC_ERROR_THRESHOLD:
+            until = now + STREAM_BREAKER_TTL
+            if self._stream_breaker_until is None or until > self._stream_breaker_until:
+                self._stream_breaker_until = until
+            self._stream_fast_drops.clear()
+            self._stream_consec_errors = 0
+            self.log(f"live provider=pitchapi outcome=stream_breaker_opened pause_s={int(STREAM_BREAKER_TTL.total_seconds())}")
+
     def _stream_control(self, slot, kind, info, now):
         current = self._streams.get(slot.key) is slot
         if kind == "opened":
@@ -2063,6 +2320,9 @@ class PitchApiLiveAdapter(LiveAdapter):
             if not current:
                 return False
             slot.state, slot.opened_at, slot.opened_mono = "open", now, time.monotonic()
+            # PL-41 (P1-5): initialize lease check anchor at open so lease renews even if Frame #1 hits QueryCanceled.
+            if slot.last_lease_check_at is None:
+                slot.last_lease_check_at = now
             if self._stream_embargo_until is None:
                 self._stream_recovery_delay = timedelta(0)
             confirmed = self._stream_supported is not True
@@ -2077,6 +2337,8 @@ class PitchApiLiveAdapter(LiveAdapter):
             if error is not None:
                 if not self._stream_account_refusal(slot, error, now):
                     self._sync_quota_headers(error.quota, now)
+                    if error.code in ("STREAM_CAPACITY_EXCEEDED", "STREAM_LIMIT_EXCEEDED"):
+                        self._apply_stream_capacity_refusal(slot, error, now)
             return False
         del self._streams[slot.key]
         if kind == "failed":
@@ -2092,12 +2354,18 @@ class PitchApiLiveAdapter(LiveAdapter):
             self._stream_ended.add(slot.key)
             self._stream_failures.pop(slot.key, None)
             self._stream_retry_at.pop(slot.key, None)
+            self._stream_consec_errors = 0
         elif reason == "error" and error is not None:
             self._stream_refused(slot, error, now)
         elif reason in ("invalid_frame", "oversized"):
             self._stream_ban_until[slot.key] = now + STREAM_INCOMPLETE_BAN
         elif reason != "stopped":
-            healthy = slot.applied > 0 and slot.opened_at is not None and now - slot.opened_at >= STREAM_HEALTHY_AFTER
+            lifetime = (now - slot.opened_at) if slot.opened_at is not None else timedelta(0)
+            healthy = slot.applied > 0 and slot.opened_at is not None and lifetime >= STREAM_HEALTHY_AFTER
+            if lifetime < STREAM_FAST_DROP_LIFETIME:
+                self._record_stream_storm_event(now, is_error=(reason == "transport_error"))
+            else:
+                self._stream_consec_errors = 0
             self._stream_backoff(slot.key, now, immediate=healthy, retry_ms=info.get("retry"))
         return True
 
@@ -2124,15 +2392,8 @@ class PitchApiLiveAdapter(LiveAdapter):
         if self._stream_account_refusal(slot, error, now):
             return
         self._sync_quota_headers(error.quota, now)
-        if code == "STREAM_CAPACITY_EXCEEDED":
-            raw = getattr(error, "retry_after", None)
-            wait_s = max(5.0, float(raw) if raw is not None else STREAM_RATE_LIMIT_DEFAULT)
-            until = now + timedelta(seconds=wait_s)
-            if self._stream_embargo_until is None or until > self._stream_embargo_until:
-                self._stream_embargo_until = until
-            self._stream_cap_limit = len(self._streams)
-            self._stream_retry_at[key] = self._stream_embargo_until
-            self.log(f"live provider=pitchapi fixture={key} outcome=stream_rate_limited open_streams={len(self._streams)} retry_s={int(round(wait_s))}")
+        if code in ("STREAM_CAPACITY_EXCEEDED", "STREAM_LIMIT_EXCEEDED"):
+            self._apply_stream_capacity_refusal(slot, error, now)
             return
         if code in ("PLAN_UPGRADE_REQUIRED", "HTTP_ACCESS_DENIED"):
             if self._stream_supported is True:
@@ -2149,6 +2410,16 @@ class PitchApiLiveAdapter(LiveAdapter):
             return
         if code == "STOPPED":
             return
+        if code == "LIVE_UNAVAILABLE":
+            # PL-47 (Upgrade #2): pre-kickoff pre-warm 503 backs off strictly until kickoff (1 probe, 0 error breaker!).
+            ko = slot.fixture.kickoff_at if slot.fixture is not None else None
+            if ko is not None and now < ko:
+                self._stream_retry_at[key] = ko
+                return
+            self._stream_backoff(key, now)
+            return
+        if code in ("HTTP_SERVER_ERROR", "TRANSPORT_ERROR", "PROVIDER_ERROR"):
+            self._record_stream_storm_event(now, is_error=True)
         self._stream_backoff(key, now)
 
     def _streams_unsupported(self, now, code):
@@ -2213,22 +2484,35 @@ class PitchApiLiveAdapter(LiveAdapter):
         for key, slot in list(self._streams.items()):
             if slot.state == "connecting":
                 if now_mono - slot.dispatched_mono >= STREAM_OPEN_SECONDS:
-                    changed = self._end_stream(key, "open_timeout", now, sid=slot.sid) or changed
+                    # PL-39 (P1-3): arbitrate under mailbox lock so a queued `opened` notice is never discarded.
+                    if self._mailbox.stop_if_not_opened(slot):
+                        self._record_stream_storm_event(now, is_error=False)
+                        changed = self._end_stream(key, "open_timeout", now, sid=slot.sid) or changed
+                    else:
+                        self._wake.set()
                 continue
             if slot.frames == 0:
                 if slot.opened_mono is not None and now_mono - slot.opened_mono >= STREAM_FIRST_FRAME_SECONDS:
-                    changed = self._end_stream(key, "no_first_frame", now, sid=slot.sid, ban=STREAM_INCOMPLETE_BAN) or changed
+                    # PL-39 (P1-3): arbitrate under mailbox lock so a queued first goal is never discarded/banned.
+                    if self._mailbox.stop_if_no_frame_received(slot):
+                        changed = self._end_stream(key, "no_first_frame", now, sid=slot.sid, ban=STREAM_INCOMPLETE_BAN) or changed
+                    else:
+                        self._wake.set()
                 continue
             if slot.pending_confirmation is not None and now >= slot.pending_confirmation[0]:
                 if self._mailbox.stop_if_no_frame_since(slot, slot.frames):
                     changed = self._end_stream(key, "rest_ahead", now, sid=slot.sid, ban=STREAM_INCOMPLETE_BAN) or changed
                     continue
+                self._wake.set()
             if now_mono - slot.last_byte > idle_limit:
+                lifetime = (now - slot.opened_at) if slot.opened_at is not None else timedelta(0)
+                if lifetime < STREAM_FAST_DROP_LIFETIME:
+                    self._record_stream_storm_event(now, is_error=False)
                 changed = self._end_stream(key, "heartbeat_lost", now, sid=slot.sid) or changed
                 continue
+            # PL-41 (P1-5): renew match lease every 30 s for any open stream regardless of slot.applied > 0.
             if (
                 on_lease_check is not None
-                and slot.applied > 0
                 and slot.last_lease_check_at is not None
                 and now - slot.last_lease_check_at >= STREAM_LEASE_CHECK_INTERVAL
             ):
@@ -2260,17 +2544,21 @@ class PitchApiLiveAdapter(LiveAdapter):
                 times.append(at)
             elif now - at > timedelta(minutes=10):
                 del self._stream_retry_at[key]
-        if self._stream_embargo_until is not None and self._stream_embargo_until > now:
-            times.append(self._stream_embargo_until)
+        for until in (self._stream_embargo_until, self._stream_breaker_until):
+            if until is not None and until > now:
+                times.append(until)
         return min(times) if times else None
 
-    def _stop_streams(self):
-        """Abort every stream and join the readers within STREAM_JOIN_SECONDS. Returns the opens still pending."""
-        pending = sum(1 for slot in self._streams.values() if slot.state == "connecting")
+    def pause_streams(self, reason="store_unavailable"):
+        """Abort and join all open/connecting streams during DB/DynamoDB reconnect loops without closing the adapter (PL-48)."""
         slots = list(self._streams.values())
+        if not slots and not self._stream_threads:
+            return 0
+        now = self.clock()
         self._streams.clear()
         for slot in slots:
             slot.abort()
+            self._log_stream_closed(slot, reason, now)
         deadline = time.monotonic() + STREAM_JOIN_SECONDS
         for thread in self._stream_threads:
             thread.join(max(0.0, deadline - time.monotonic()))
@@ -2282,4 +2570,44 @@ class PitchApiLiveAdapter(LiveAdapter):
                     self._stream_control(slot, kind, info, self.clock())
                 except AuthFailedError:
                     self.auth_failed = True
-        return max(pending, len(self._stream_threads))
+        return len(slots)
+
+    def stream_health_metrics(self, now):
+        """Return EMF snapshot of SSE health: active streams, reconnect delta, and fallback state (PL-51)."""
+        reconnects_delta = max(0, self._stream_reconnect_total - self._stream_reconnect_emitted)
+        self._stream_reconnect_emitted = self._stream_reconnect_total
+        fallback_active = (
+            self.stream_mode == "off"
+            or (self._stream_off_until is not None and self._stream_off_until > now)
+            or (self._stream_breaker_until is not None and self._stream_breaker_until > now)
+            or (self._stream_embargo_until is not None and self._stream_embargo_until > now)
+        )
+        return {
+            "active_streams": len(self._streams),
+            "reconnects_delta": reconnects_delta,
+            "fallback_active": 1 if fallback_active else 0,
+        }
+
+    def _stop_streams(self):
+        """Abort every stream and join the readers within STREAM_JOIN_SECONDS. Returns unresolved opens after join (PL-43)."""
+        connecting_sids = {slot.sid for slot in self._streams.values() if slot.state == "connecting"}
+        slots = list(self._streams.values())
+        self._streams.clear()
+        for slot in slots:
+            slot.abort()
+        deadline = time.monotonic() + STREAM_JOIN_SECONDS
+        for thread in self._stream_threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        self._stream_threads = [t for t in self._stream_threads if t.is_alive()]
+        resolved_sids = set()
+        for entry in self._mailbox.take_batch():
+            if entry[0] == "control":
+                _, slot, kind, info = entry
+                if kind in ("opened", "failed"):
+                    resolved_sids.add(slot.sid)
+                try:
+                    self._stream_control(slot, kind, info, self.clock())
+                except AuthFailedError:
+                    self.auth_failed = True
+        unresolved = sum(1 for sid in connecting_sids if sid not in resolved_sids) if self._stream_threads else 0
+        return max(unresolved, len(self._stream_threads))

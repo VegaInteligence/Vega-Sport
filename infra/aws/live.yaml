@@ -24,20 +24,25 @@ Parameters:
   ApiKeyExpires: {Type: Number, Description: 'Epoch seconds of the browser key expiry, 1 to 365 days ahead (deploy.sh renews it)'}
   CollectUrlParameter: {Type: String, Default: /vega/v2/collect-database-url}
   PitchApiKeyParameter: {Type: String, Default: /vega/v2/pitchapi-key}
-  LivePollInterval: {Type: String, Default: '10', AllowedPattern: '^(1[0-9]|[2-9][0-9]|[12][0-9]{2}|300)$', ConstraintDescription: 'Whole integer 10 to 300', Description: 'Base polling interval in seconds for in-play matches (minimum 10 s)'}
-  LiveMaxRpm: {Type: String, Default: '50', AllowedPattern: '^([1-9]|[1-9][0-9]|[1-4][0-9]{2}|5[0-4][0-9]|550)$', ConstraintDescription: 'Whole integer 1 to 550', Description: 'Per-minute PitchAPI /live request cap (50 Free, up to 550 Pro/Data)'}
-  LiveDailyBudget: {Type: String, Default: '4000', AllowedPattern: '^(0|[1-9][0-9]{0,3}|1[0-4][0-9]{3}|15000)$', ConstraintDescription: 'Whole integer 0 to 15000', Description: 'Durable UTC-day PitchAPI /live call ceiling (0 = unlimited on Pro/Data)'}
+  LivePollInterval: {Type: String, Default: '10', AllowedPattern: '^(1[0-9]|[2-9][0-9]|[12][0-9]{2}|300)$', ConstraintDescription: 'Whole integer 10 to 300', Description: 'Base polling interval in seconds for in-play matches (minimum 10 s; keep 15 s on Free REST-only to preserve 4000/day budget)'}
+  LiveMaxRpm: {Type: String, Default: '50', AllowedPattern: '^([1-9]|[1-9][0-9]|[1-4][0-9]{2}|5[0-4][0-9]|550)$', ConstraintDescription: 'Whole integer 1 to 550', Description: 'Per-minute PitchAPI /live request cap (50 Free, set V2_LIVE_MAX_RPM=500 on Pro/Data)'}
+  LiveDailyBudget: {Type: String, Default: '4000', AllowedPattern: '^(0|[1-9][0-9]{0,3}|1[0-4][0-9]{3}|15000)$', ConstraintDescription: 'Whole integer 0 to 15000', Description: 'Durable UTC-day PitchAPI /live call ceiling (4000 Free, set V2_LIVE_DAILY_BUDGET=0 for unlimited on Pro/Data)'}
   LiveQuotaReserve: {Type: String, Default: '3000', AllowedPattern: '^([5-9][0-9]{2}|[1-9][0-9]{3}|1[01][0-9]{3}|12000)$', ConstraintDescription: 'Whole integer 500 to 12000', Description: 'Minimum remaining shared daily PitchAPI quota reserved for worker'}
-  # GH #360: deploy.sh does not pass it, so a value set on the stack is kept by later deploys.
   LiveStream:
     Type: String
     Default: 'auto'
     AllowedValues: ['auto', 'off']
-    Description: 'auto: PitchAPI push stream (Pro plan, at most 8 at once) with REST polls as fallback; off: REST polls only'
+    Description: 'auto: PitchAPI push stream (Pro plan, at most 8 at once) with REST polls as fallback; off: REST polls only (CI/deploy kill switch via V2_LIVE_STREAM)'
+  LiveRolloverAt:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}$'
+    Description: 'Optional UTC timestamp (YYYY-MM-DDTHH:MM:SS) for a one-time zero-blackout rollover launch after a mid-match task definition update'
 Conditions:
   HasProvider: !Not [!Equals [!Ref LiveProvider, '']]
   IsPitchApi: !Equals [!Ref LiveProvider, 'pitchapi']
   IsExposed: !And [!Condition HasProvider, !Equals [!Ref LiveExposure, 'public']]
+  HasRollover: !And [!Condition HasProvider, !Not [!Equals [!Ref LiveRolloverAt, '']]]
 Resources:
   StateTable:
     Type: AWS::DynamoDB::Table
@@ -280,10 +285,35 @@ Resources:
               AssignPublicIp: ENABLED
               SecurityGroups: [!ImportValue vega-v2-worker-sg]
               Subnets: [subnet-0233a9567335f56ce, subnet-04c9af303f55d9718, subnet-0e72516f361932c15]
+  RolloverSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: HasRollover
+    Properties:
+      Name: vega-v2-live-rollover
+      Description: One-time zero-blackout rollover launch of vega-v2-live after a mid-match deploy (PL-49)
+      ScheduleExpression: !Sub 'at(${LiveRolloverAt})'
+      ScheduleExpressionTimezone: UTC
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      State: ENABLED
+      Target:
+        Arn: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/vega-v2'
+        RoleArn: !GetAtt SchedulerRole.Arn
+        RetryPolicy: {MaximumRetryAttempts: 0}
+        Input: '{"containerOverrides":[{"name":"live","environment":[{"name":"V2_LIVE_WAIT_ROLLOVER","value":"1"}]}]}'
+        EcsParameters:
+          TaskDefinitionArn: !Ref IngestorTask
+          TaskCount: 1
+          LaunchType: FARGATE
+          NetworkConfiguration:
+            AwsvpcConfiguration:
+              AssignPublicIp: ENABLED
+              SecurityGroups: [!ImportValue vega-v2-worker-sg]
+              Subnets: [subnet-0233a9567335f56ce, subnet-04c9af303f55d9718, subnet-0e72516f361932c15]
 Outputs:
   ReadDomain: {Value: !Select [2, !Split ['/', !GetAtt ReadUrl.FunctionUrl]], Export: {Name: vega-v2-live-read-domain}}
   ReadFunction: {Value: !Ref Read, Export: {Name: vega-v2-live-read-function}}
   EventsHttp: {Value: !GetAtt EventsApi.Dns.Http}
   EventsRealtime: {Value: !GetAtt EventsApi.Dns.Realtime}
+  IngestorTaskDefinition: {Value: !Ref IngestorTask}
   # Public by design: it only lets a browser subscribe (GET /live/config gives it to the site once a provider is set and exposed).
   BrowserKey: {Value: !GetAtt BrowserKey.ApiKey}

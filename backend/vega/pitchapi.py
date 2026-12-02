@@ -55,11 +55,42 @@ _ENDPOINTS = (
 assert len(_ENDPOINTS) == 20
 # The push stream (GET /v1/matches/{id}/live/stream, Pro plan): the only route open_stream() accepts.
 _STREAM_ENDPOINT = re.compile(rf"/matches/m_{_ID}/live/stream")
-# Connect, then wait for bytes: PitchAPI sends `: keepalive` every 15 s, so 25 s without a byte is a dead carrier.
+# Connect, then wait for headers/bytes: PitchAPI sends `: keepalive` every 15 s, so 25 s without a byte is a dead carrier.
 STREAM_CONNECT_TIMEOUT = 5.0
+STREAM_HANDSHAKE_TIMEOUT = 10.0
+STREAM_ERROR_READ_SECONDS = 2.0
 STREAM_READ_TIMEOUT = 25.0
 STREAM_READ_BYTES = 64 * 1024
 STREAM_ERROR_BYTES = 64 * 1024
+
+
+def _stream_socket_options():
+    """TCP_NODELAY + SO_KEEPALIVE (+ Linux keepalive probes) for SSE and low-latency pools."""
+    opts = [
+        (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
+        (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+    ]
+    for opt_name, val in (("TCP_KEEPIDLE", 15), ("TCP_KEEPINTVL", 5), ("TCP_KEEPCNT", 3)):
+        opt = getattr(socket, opt_name, None)
+        if opt is not None:
+            opts.append((socket.IPPROTO_TCP, opt, val))
+    return opts
+
+
+def _set_response_read_timeout(resp, timeout):
+    """Update the underlying socket read timeout on an open urllib3 response (HTTP or TLS)."""
+    seen = set()
+    candidates = [
+        getattr(getattr(resp, "connection", None), "sock", None),
+        getattr(getattr(getattr(getattr(resp, "_fp", None), "fp", None), "raw", None), "_sock", None),
+    ]
+    for sock in candidates:
+        if sock is not None and id(sock) not in seen and hasattr(sock, "settimeout"):
+            seen.add(id(sock))
+            try:
+                sock.settimeout(timeout)
+            except Exception:
+                pass
 
 
 class PitchError(Exception):
@@ -328,9 +359,12 @@ def _stream_refusal(status, headers, raw):
         # Only an unambiguous capacity diagnostic narrows Retry-After to stream opens.
         message = err.get("message") if isinstance(err, dict) else None
         capacity = isinstance(message, str) and re.search(
-            r"\b(?:concurrent|simultaneous|open|eight|8)\s+(?:live\s+)?streams\b", message, re.I
+            r"\b(?:stream(?:s)?\s+limit|(?:too\s+many|max(?:imum)?|limit(?:\s+of)?)\b[^.\n]{0,40}\bstreams?|"
+            r"(?:concurrent|simultaneous|open|active|eight|8)\s+(?:(?:live|active|concurrent|simultaneous|open)\s+)*streams?)\b",
+            message,
+            re.I,
         )
-        if code == "STREAM_LIMIT_EXCEEDED" or capacity:
+        if code in ("STREAM_LIMIT_EXCEEDED", "STREAM_CAPACITY_EXCEEDED") or capacity:
             return refusal("STREAM_CAPACITY_EXCEEDED")
         return refusal("RATE_LIMIT_EXCEEDED")
     if 500 <= status <= 599:
@@ -369,6 +403,7 @@ class PitchClient:
         pool_maxsize=4,
         stream_transport=None,
         stream_connect_timeout=STREAM_CONNECT_TIMEOUT,
+        stream_handshake_timeout=STREAM_HANDSHAKE_TIMEOUT,
         stream_read_timeout=STREAM_READ_TIMEOUT,
         stream_pool_maxsize=8,
     ):
@@ -409,6 +444,7 @@ class PitchClient:
         self._stream_transport_injected = stream_transport is not None
         self._stream_transport = stream_transport or self._stream_request
         self.stream_connect_timeout = float(stream_connect_timeout)
+        self.stream_handshake_timeout = float(stream_handshake_timeout)
         self.stream_read_timeout = float(stream_read_timeout)
         self._stream_pool_maxsize = max(1, int(stream_pool_maxsize))
         self._stream_pool = None
@@ -425,7 +461,12 @@ class PitchClient:
     def _stream_request(self, url, headers, connect_timeout, read_timeout):
         with self._lock:
             if self._stream_pool is None:
-                self._stream_pool = urllib3.PoolManager(num_pools=1, maxsize=self._stream_pool_maxsize, retries=False)
+                self._stream_pool = urllib3.PoolManager(
+                    num_pools=1,
+                    maxsize=self._stream_pool_maxsize,
+                    retries=False,
+                    socket_options=_stream_socket_options(),
+                )
             pool = self._stream_pool
         return open_http_stream(pool, url, headers, connect_timeout=connect_timeout, read_timeout=read_timeout)
 
@@ -463,8 +504,9 @@ class PitchClient:
             "Cache-Control": "no-store",
             "User-Agent": "VegaSport-V2Pilot/1.0",
         }
+        handshake_read = min(self.stream_read_timeout, self.stream_handshake_timeout)
         try:
-            resp = self._stream_transport(BASE_URL + endpoint, headers, self.stream_connect_timeout, self.stream_read_timeout)
+            resp = self._stream_transport(BASE_URL + endpoint, headers, self.stream_connect_timeout, handshake_read)
         except PitchError:
             raise
         except Exception:
@@ -474,19 +516,36 @@ class PitchClient:
         resp_headers = getattr(resp, "headers", None) or {}
         content_type = (_header(resp_headers, "Content-Type") or "").split(";", 1)[0].strip().lower()
         if status == 200 and content_type == "text/event-stream":
+            _set_response_read_timeout(resp, self.stream_read_timeout)
             emit(status)
             return PitchStream(resp, quota=_parse_quota_headers(resp_headers))
-        raw = b""
+        raw = bytearray()
         try:
-            raw = resp.read(STREAM_ERROR_BYTES + 1) or b""
+            err_deadline = time.monotonic() + min(STREAM_ERROR_READ_SECONDS, handshake_read)
+            if hasattr(resp, "read1"):
+                while len(raw) <= STREAM_ERROR_BYTES:
+                    if self._stop and self._stop():
+                        break
+                    rem = err_deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    _set_response_read_timeout(resp, rem)
+                    chunk = resp.read1(min(8192, STREAM_ERROR_BYTES + 1 - len(raw)))
+                    if not chunk:
+                        break
+                    raw.extend(chunk)
+            else:
+                chunk = resp.read(STREAM_ERROR_BYTES + 1) or b""
+                raw.extend(chunk)
         except Exception:
-            raw = b""
+            pass
         finally:
             PitchStream(resp).close()
+        raw_bytes = bytes(raw)
         if not isinstance(status, int):
             emit(None, "TRANSPORT_ERROR")
             raise PitchError("TRANSPORT_ERROR")
-        error = _stream_refusal(status, resp_headers, raw[:STREAM_ERROR_BYTES])
+        error = _stream_refusal(status, resp_headers, raw_bytes[:STREAM_ERROR_BYTES])
         emit(status, error.code)
         raise error
 

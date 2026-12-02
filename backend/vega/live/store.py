@@ -46,6 +46,14 @@ WATERMARK_FIELDS = frozenset((
     "unresolved_score_drop",
     "core_status",
 ))
+_MONOTONIC_WATERMARK_FIELDS = frozenset((
+    "last_polled_at",
+    "last_stream_open_at",
+    "last_contact_at",
+    "last_live_contact_at",
+    "last_fetched_at",
+    "last_fresh_at",
+))
 
 
 class LeaseLostError(RuntimeError):
@@ -337,6 +345,8 @@ class MemoryStore:
         for k, v in clean.items():
             if v is None:
                 existing.pop(k, None)
+            elif k in _MONOTONIC_WATERMARK_FIELDS and existing.get(k) is not None and str(v) < str(existing[k]):
+                continue
             else:
                 existing[k] = v
         return True
@@ -575,8 +585,8 @@ class MemoryStore:
         item["expires_at"] = int(now + 48 * 3600)
         return dict(item)
 
-    def can_consume_daily_quota(self, utc_day, budget, *, now, reserve=0):
-        """Read-only durable quota check (zero mutation / zero charge — Claude R4 P2-6)."""
+    def can_consume_daily_quota(self, utc_day, budget, *, now, reserve=0, inflight=0):
+        """Read-only durable quota check (zero mutation / zero charge — Claude R4 P2-6, PL-46)."""
         acct = self.tables[STATE].get(QUOTA_ACCOUNT_KEY)
         if acct is not None:
             paused_until = acct.get("provider_paused_until") or 0
@@ -587,7 +597,7 @@ class MemoryStore:
         if item is not None:
             rem = item.get("provider_remaining")
             reset_at = item.get("provider_reset_at") or 0
-            if rem is not None and rem <= reserve and reset_at > now:
+            if rem is not None and (rem - max(0, int(inflight))) <= reserve and reset_at > now:
                 return False, dict(item)
             if budget > 0 and item.get("live_calls", 0) >= budget:
                 return False, dict(item)
@@ -812,6 +822,7 @@ class DynamoStore:
         sets, removes = [], []
         names = {"#m": "match"}
         vals = {}
+        extra_conds = []
         for idx, (k, v) in enumerate(sorted(clean.items())):
             nk = f"#w{idx}"
             names[nk] = k
@@ -821,6 +832,8 @@ class DynamoStore:
                 vk = f":w{idx}"
                 sets.append(f"{nk} = {vk}")
                 vals[vk] = self._to.serialize(Decimal(str(v)) if isinstance(v, float) else v)
+                if k == "last_fetched_at":
+                    extra_conds.append(f"(attribute_not_exists({nk}) OR {nk} <= {vk})")
         expr_parts = []
         if sets:
             expr_parts.append("SET " + ", ".join(sets))
@@ -831,6 +844,8 @@ class DynamoStore:
         if owner is not None:
             cond += " AND (attribute_not_exists(lease_owner) OR lease_owner = :o)"
             vals[":o"] = {"S": owner}
+        for ec in extra_conds:
+            cond += f" AND {ec}"
         update_op = {
             "TableName": self.names[STATE],
             "Key": {"match": {"S": match}},
@@ -1293,8 +1308,8 @@ class DynamoStore:
                 return self.get_quota_account() or {"match": QUOTA_ACCOUNT_KEY}
             raise
 
-    def can_consume_daily_quota(self, utc_day, budget, *, now, reserve=0):
-        """Read-only durable quota check (zero mutation / zero charge — Claude R4 P2-6)."""
+    def can_consume_daily_quota(self, utc_day, budget, *, now, reserve=0, inflight=0):
+        """Read-only durable quota check (zero mutation / zero charge — Claude R4 P2-6, PL-46)."""
         acct = self.get_quota_account()
         if acct is not None:
             paused_until = acct.get("provider_paused_until") or 0
@@ -1305,7 +1320,7 @@ class DynamoStore:
         if existing is not None:
             rem = existing.get("provider_remaining")
             reset_at = existing.get("provider_reset_at") or 0
-            if rem is not None and rem <= reserve and reset_at > now:
+            if rem is not None and (rem - max(0, int(inflight))) <= reserve and reset_at > now:
                 return False, existing
             if budget > 0 and existing.get("live_calls", 0) >= budget:
                 return False, existing

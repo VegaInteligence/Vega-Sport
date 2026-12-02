@@ -45,6 +45,10 @@ class Fixture:
     is_neutral: bool = False
     is_current_season: bool = True
     core_status: str | None = None
+    competition_tier: int | None = None
+    competition_kind: str | None = None
+    competition_country: str | None = None
+    competition_key: str | None = None
 
 
 @dataclass(frozen=True)

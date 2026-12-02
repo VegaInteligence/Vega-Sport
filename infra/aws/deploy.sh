@@ -252,6 +252,7 @@ case "${PANNA_SCHEDULE_STATE:-}" in ""|DISABLED|ENABLED) ;; *) echo "PANNA_SCHED
 # GH348 (Astra P2-09, Fable P2-5): validate live parameters strictly as bounded whole numbers / allowed enums before any AWS call.
 case "${LIVE_PROVIDER:-}" in ""|pitchapi) ;; *) echo "LIVE_PROVIDER is empty or pitchapi" >&2; exit 1 ;; esac
 case "${LIVE_EXPOSURE:-}" in ""|off|public) ;; *) echo "LIVE_EXPOSURE is off or public" >&2; exit 1 ;; esac
+case "${LIVE_STREAM:-}" in ""|auto|off) ;; *) echo "LIVE_STREAM is auto or off" >&2; exit 1 ;; esac
 while read -r _live_num _live_min _live_max; do
   _live_val=${!_live_num:-}
   if [ -n "$_live_val" ]; then
@@ -919,6 +920,7 @@ if [ "$COMPONENTS" = auto ]; then
       --live-provider "${LIVE_PROVIDER:-}" --live-exposure "${LIVE_EXPOSURE:-}" \
       --live-poll-interval "${LIVE_POLL_INTERVAL:-}" --live-max-rpm "${LIVE_MAX_RPM:-}" \
       --live-daily-budget "${LIVE_DAILY_BUDGET:-}" --live-quota-reserve "${LIVE_QUOTA_RESERVE:-}" \
+      --live-stream "${LIVE_STREAM:-}" \
       --deploy-grants "$DEPLOY_GRANTS" ${auto_flags[@]+"${auto_flags[@]}"})
     eval "$auto_out"
     if [ "$AUTO_COMPONENT" = none ]; then
@@ -951,18 +953,19 @@ fi
 # (including GitHub Actions clearing V2_LIVE_PROVIDER='') and differ from deployed.live_sha.
 # Workstation partial runs that leave all LIVE_* unset preserve deployed stack flags (VI-135-j).
 if [ "$COMPONENTS" != all ]; then
-  if [ -n "${LIVE_PROVIDER+x}" ] || [ -n "${LIVE_EXPOSURE+x}" ] || [ -n "${LIVE_POLL_INTERVAL+x}" ] || [ -n "${LIVE_MAX_RPM+x}" ] || [ -n "${LIVE_DAILY_BUDGET+x}" ] || [ -n "${LIVE_QUOTA_RESERVE+x}" ]; then
+  if [ -n "${LIVE_PROVIDER+x}" ] || [ -n "${LIVE_EXPOSURE+x}" ] || [ -n "${LIVE_POLL_INTERVAL+x}" ] || [ -n "${LIVE_MAX_RPM+x}" ] || [ -n "${LIVE_DAILY_BUDGET+x}" ] || [ -n "${LIVE_QUOTA_RESERVE+x}" ] || [ -n "${LIVE_STREAM+x}" ]; then
     cand_live_sha=$(python3 infra/aws/deploy_components.py live-digest \
       --live-provider "${LIVE_PROVIDER:-}" --live-exposure "${LIVE_EXPOSURE:-}" \
       --live-poll-interval "${LIVE_POLL_INTERVAL:-}" --live-max-rpm "${LIVE_MAX_RPM:-}" \
-      --live-daily-budget "${LIVE_DAILY_BUDGET:-}" --live-quota-reserve "${LIVE_QUOTA_RESERVE:-}")
+      --live-daily-budget "${LIVE_DAILY_BUDGET:-}" --live-quota-reserve "${LIVE_QUOTA_RESERVE:-}" \
+      --live-stream "${LIVE_STREAM:-}")
     if [ "$STATE_DEPLOYED_LIVE_SHA" = dirty ]; then
       echo "deploy: $COMPONENTS only: a previous live configuration deploy did not finish: run the Deploy with components all; nothing is changed" >&2
       exit 1
     elif [ -n "$STATE_DEPLOYED_LIVE_SHA" ] && [ "$cand_live_sha" != "$STATE_DEPLOYED_LIVE_SHA" ]; then
       echo "deploy: $COMPONENTS only: live configuration differs from deployed.live_sha: run the Deploy with components all; nothing is changed" >&2
       exit 1
-    elif [ -z "$STATE_DEPLOYED_LIVE_SHA" ] && { [ -n "${LIVE_PROVIDER:-}" ] || [ "${LIVE_EXPOSURE:-off}" != off ] || [ -n "${LIVE_POLL_INTERVAL:-}" ] || [ -n "${LIVE_MAX_RPM:-}" ] || [ -n "${LIVE_DAILY_BUDGET:-}" ] || [ -n "${LIVE_QUOTA_RESERVE:-}" ]; }; then
+    elif [ -z "$STATE_DEPLOYED_LIVE_SHA" ] && { [ -n "${LIVE_PROVIDER:-}" ] || [ "${LIVE_EXPOSURE:-off}" != off ] || [ -n "${LIVE_POLL_INTERVAL:-}" ] || [ -n "${LIVE_MAX_RPM:-}" ] || [ -n "${LIVE_DAILY_BUDGET:-}" ] || [ -n "${LIVE_QUOTA_RESERVE:-}" ] || [ "${LIVE_STREAM:-auto}" != auto ]; }; then
       echo "deploy: $COMPONENTS only: live configuration parameters require a full Deploy (components all); nothing is changed" >&2
       exit 1
     fi
@@ -1639,6 +1642,8 @@ disable_live_stack() {
       params+=("ParameterKey=LiveProvider,ParameterValue=")
     elif [ "$key" = LiveExposure ]; then
       params+=("ParameterKey=LiveExposure,ParameterValue=off")
+    elif [ "$key" = LiveRolloverAt ]; then
+      params+=("ParameterKey=LiveRolloverAt,ParameterValue=")
     else
       params+=("ParameterKey=$key,UsePreviousValue=true")
     fi
@@ -1689,7 +1694,8 @@ set_state phase=running before= changed=false unsafe=false
 fi
 deploy_live_stack() {
   local live_zip live_key now_epoch live_expires expires live_image existing_live_image
-  echo "== 6. Live: store, broadcast, full-state read, ingestor schedule (provider '${LIVE_PROVIDER:-}', exposure '${LIVE_EXPOSURE:-off}', $([ -n "${LIVE_PROVIDER:-}" ] && echo on || echo off))"
+  local prev_live_provider prev_live_td live_running new_live_td rollover_at
+  echo "== 6. Live: store, broadcast, full-state read, ingestor schedule (provider '${LIVE_PROVIDER:-}', exposure '${LIVE_EXPOSURE:-off}', stream '${LIVE_STREAM:-auto}', $([ -n "${LIVE_PROVIDER:-}" ] && echo on || echo off))"
   if live_zip=$(prebuilt_package live); then
     echo "live package $(basename "$live_zip"): reused from CI artifact"
   else
@@ -1708,20 +1714,53 @@ deploy_live_stack() {
     expires=$(( ( now_epoch / 3600 ) * 3600 + 360 * 86400 ))
   fi
   live_image=$IMAGE
+  prev_live_provider=
+  prev_live_td=
+  live_running=
   if [ -z "${LIVE_PROVIDER:-}" ]; then
     existing_live_image=$(aws cloudformation describe-stacks --stack-name vega-v2-live \
       --query "Stacks[0].Parameters[?ParameterKey=='ImageTag'].ParameterValue" --output text 2>/dev/null || true)
     if [ -n "$existing_live_image" ] && [ "$existing_live_image" != None ]; then
       live_image=$existing_live_image
     fi
+  else
+    # PL-49 (Upgrade #4): detect a running vega-v2-live task before updating so a mid-match task-def rollover triggers
+    # an immediate one-time RolloverSchedule handoff instead of waiting up to 15 minutes for the next Scheduler tick.
+    prev_live_provider=$(aws cloudformation describe-stacks --stack-name vega-v2-live \
+      --query "Stacks[0].Parameters[?ParameterKey=='LiveProvider'].ParameterValue" --output text 2>/dev/null || true)
+    [ "$prev_live_provider" = None ] && prev_live_provider=
+    prev_live_td=$(aws cloudformation describe-stacks --stack-name vega-v2-live \
+      --query "Stacks[0].Outputs[?OutputKey=='IngestorTaskDefinition'].OutputValue" --output text 2>/dev/null || true)
+    [ "$prev_live_td" = None ] && prev_live_td=
+    if [ -n "$prev_live_provider" ]; then
+      if call ecs list-tasks --cluster vega-v2 --family vega-v2-live --desired-status RUNNING --query taskArns --output text; then
+        [ "$AWS_OUT" != None ] && live_running=$AWS_OUT
+      fi
+    fi
   fi
   stack vega-v2-live live.yaml --capabilities CAPABILITY_IAM \
     --parameter-overrides ImageTag="$live_image" ReleaseKey="$live_key" ApiKeyExpires="$expires" \
     LiveProvider="${LIVE_PROVIDER:-}" LiveExposure="${LIVE_EXPOSURE:-off}" \
     LivePollInterval="${LIVE_POLL_INTERVAL:-10}" LiveMaxRpm="${LIVE_MAX_RPM:-50}" \
-    LiveDailyBudget="${LIVE_DAILY_BUDGET:-4000}" LiveQuotaReserve="${LIVE_QUOTA_RESERVE:-3000}"
+    LiveDailyBudget="${LIVE_DAILY_BUDGET:-4000}" LiveQuotaReserve="${LIVE_QUOTA_RESERVE:-3000}" \
+    LiveStream="${LIVE_STREAM:-auto}" LiveRolloverAt=""
   if [ -z "${LIVE_PROVIDER:-}" ]; then
     wait_live_ingestor_stopped
+  elif [ -n "$live_running" ]; then
+    new_live_td=$(aws cloudformation describe-stacks --stack-name vega-v2-live \
+      --query "Stacks[0].Outputs[?OutputKey=='IngestorTaskDefinition'].OutputValue" --output text 2>/dev/null || true)
+    [ "$new_live_td" = None ] && new_live_td=
+    if [ -n "$new_live_td" ] && [ "$new_live_td" != "$prev_live_td" ]; then
+      rollover_at=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) + timedelta(seconds=45)).strftime("%Y-%m-%dT%H:%M:%S"))')
+      echo "deploy: live task definition rolled over (${prev_live_td:-previous} -> $new_live_td) while running; scheduling zero-blackout handoff at ${rollover_at}Z"
+      stack vega-v2-live live.yaml --capabilities CAPABILITY_IAM \
+        --parameter-overrides ImageTag="$live_image" ReleaseKey="$live_key" ApiKeyExpires="$expires" \
+        LiveProvider="${LIVE_PROVIDER:-}" LiveExposure="${LIVE_EXPOSURE:-off}" \
+        LivePollInterval="${LIVE_POLL_INTERVAL:-10}" LiveMaxRpm="${LIVE_MAX_RPM:-50}" \
+        LiveDailyBudget="${LIVE_DAILY_BUDGET:-4000}" LiveQuotaReserve="${LIVE_QUOTA_RESERVE:-3000}" \
+        LiveStream="${LIVE_STREAM:-auto}" LiveRolloverAt="$rollover_at" \
+        || echo "deploy: rollover schedule skipped (regular 15-min schedule remains active)" >&2
+    fi
   fi
 }
 deploy_api_pkg_and_waf() {
@@ -1994,7 +2033,8 @@ else
   live_sha=$(python3 infra/aws/deploy_components.py live-digest \
     --live-provider "${LIVE_PROVIDER:-}" --live-exposure "${LIVE_EXPOSURE:-}" \
     --live-poll-interval "${LIVE_POLL_INTERVAL:-}" --live-max-rpm "${LIVE_MAX_RPM:-}" \
-    --live-daily-budget "${LIVE_DAILY_BUDGET:-}" --live-quota-reserve "${LIVE_QUOTA_RESERVE:-}")
+    --live-daily-budget "${LIVE_DAILY_BUDGET:-}" --live-quota-reserve "${LIVE_QUOTA_RESERVE:-}" \
+    --live-stream "${LIVE_STREAM:-}")
   release_state --done deployed.all="$TAG" deployed.api="$TAG" deployed.worker="$TAG" deployed.alerts="$TAG" deployed.sql_sha="$sql_sha" deployed.logins_sha="$LOGINS_SHA" deployed.live_sha="$live_sha"
 fi
 echo "done"

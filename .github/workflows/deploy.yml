@@ -205,6 +205,7 @@ jobs:
           LIVE_MAX_RPM: ${{ vars.V2_LIVE_MAX_RPM }}
           LIVE_DAILY_BUDGET: ${{ vars.V2_LIVE_DAILY_BUDGET }}
           LIVE_QUOTA_RESERVE: ${{ vars.V2_LIVE_QUOTA_RESERVE }}
+          LIVE_STREAM: ${{ vars.V2_LIVE_STREAM }}
           # gh's token (actions: read only), to ask whether the run holding the Deploy's state has ended.
           GH_TOKEN: ${{ github.token }}
           SMOKE_PUBLIC_SEASON: ${{ vars.V2_PUBLIC_SMOKE_SEASON }}

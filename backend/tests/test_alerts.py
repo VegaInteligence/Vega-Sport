@@ -205,6 +205,7 @@ class FilterPatternTest(unittest.TestCase):
             "live owner=live-1 outcome=quota_embargo_unpersisted",
             "live owner=live-1 outcome=db_reconnect_exhausted error=OperationalError",
             "live match=m_123456 outcome=broadcast_oversized bytes=262144",
+            "live provider=pitchapi fixture=m_123456 outcome=stream_breaker_opened code=HTTP_SERVER_ERROR",
         ):
             self.assertTrue(cw_matches(pattern, line), f"{pattern} misses {line!r}")
         for line in (

@@ -211,6 +211,7 @@ LIVE_DEFAULTS = (
     ("live_max_rpm", "deployed_live_max_rpm", "50", "LIVE_MAX_RPM"),
     ("live_daily_budget", "deployed_live_daily_budget", "4000", "LIVE_DAILY_BUDGET"),
     ("live_quota_reserve", "deployed_live_quota_reserve", "3000", "LIVE_QUOTA_RESERVE"),
+    ("live_stream", "deployed_live_stream", "auto", "LIVE_STREAM"),
 )
 
 
@@ -410,6 +411,7 @@ def main(argv):
     ld.add_argument("--live-max-rpm", default="")
     ld.add_argument("--live-daily-budget", default="")
     ld.add_argument("--live-quota-reserve", default="")
+    ld.add_argument("--live-stream", default="")
     dec = sub.add_parser("decide")
     dec.add_argument("--git-dir", default="")
     dec.add_argument("--target", required=True)
@@ -430,12 +432,14 @@ def main(argv):
     dec.add_argument("--live-max-rpm", default="")
     dec.add_argument("--live-daily-budget", default="")
     dec.add_argument("--live-quota-reserve", default="")
+    dec.add_argument("--live-stream", default="")
     dec.add_argument("--deployed-live-provider", default=None)
     dec.add_argument("--deployed-live-exposure", default=None)
     dec.add_argument("--deployed-live-poll-interval", default=None)
     dec.add_argument("--deployed-live-max-rpm", default=None)
     dec.add_argument("--deployed-live-daily-budget", default=None)
     dec.add_argument("--deployed-live-quota-reserve", default=None)
+    dec.add_argument("--deployed-live-stream", default=None)
     dec.add_argument("--inherited", action="store_true")
     mp = sub.add_parser("migrate-plan")
     mp.add_argument("--git-dir", default="")

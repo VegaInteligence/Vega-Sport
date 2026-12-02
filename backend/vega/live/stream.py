@@ -35,12 +35,15 @@ class StreamSlot:
         self.state = "connecting"
         self.opened_at = None
         self.opened_mono = None
+        self.opened_received = False  # set by mailbox.control("opened") under _space
         self.frames = 0  # consumed on the coordinator thread
         self.received_frames = 0  # accepted by the reader under the mailbox lock
         self.applied = 0
         self.last_lease_check_at = None
         self.last_snapshot_at = None
+        self.last_fresh_fetched_at = None
         self.last_document = None
+        self.half_time_since = None
         self.pending_confirmation = None  # (deadline, REST snapshot) while waiting for the push to catch up
         # Written by the reader thread only (single assignments; read by the main thread for health checks).
         self.last_byte = time.monotonic()
@@ -80,8 +83,28 @@ class StreamMailbox:
 
     def control(self, slot, kind, **info):
         with self._space:
+            if kind == "opened":
+                slot.opened_received = True
             self._entries.append(("control", slot, kind, info))
         self._wake.set()
+
+    def stop_if_not_opened(self, slot):
+        """Arbitrate open_timeout against an `opened` control notice queued since take_batch() snapshotted size (PL-39)."""
+        with self._space:
+            if slot.stop.is_set() or slot.opened_received or slot.stream is not None:
+                return False
+            slot.stop.set()
+            self._space.notify_all()
+            return True
+
+    def stop_if_no_frame_received(self, slot):
+        """Arbitrate no_first_frame against a first frame queued since take_batch() snapshotted size (PL-39)."""
+        with self._space:
+            if slot.stop.is_set() or slot.received_frames > 0:
+                return False
+            slot.stop.set()
+            self._space.notify_all()
+            return True
 
     def stop_if_no_frame_since(self, slot, frames):
         """Arbitrate a REST demotion against a frame arriving while the confirmation is being applied."""
@@ -116,7 +139,14 @@ class _Done(Exception):
 def _error_of(value):
     err = value.get("error") if isinstance(value, dict) else None
     code = err.get("code") if isinstance(err, dict) else None
-    return PitchError(code if isinstance(code, str) and code else "PROVIDER_ERROR")
+    retry_after = err.get("retry_after") if isinstance(err, dict) else None
+    if isinstance(retry_after, (int, float)) and not isinstance(retry_after, bool) and retry_after > 0:
+        retry_val = float(retry_after)
+    else:
+        retry_val = None
+    if code == "STREAM_LIMIT_EXCEEDED":
+        code = "STREAM_CAPACITY_EXCEEDED"
+    return PitchError(code if isinstance(code, str) and code else "PROVIDER_ERROR", retry_after=retry_val)
 
 
 def run_stream(slot, open_stream, mailbox, *, max_event_bytes=MAX_EVENT_BYTES, read_bytes=STREAM_READ_BYTES):
