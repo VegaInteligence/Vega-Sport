@@ -11,11 +11,23 @@ import time
 import psycopg
 
 from ..store import CONNECTION
+from .ingest import repair_shot_coords
+from .ownership import (
+    merge_reep_zero_fact_stubs,
+    purge_phantom_pms,
+    repair_stranded_merged_pfo,
+)
 from .reconcile import (
+    purge_merged_team_agg,
+    purge_orphan_match_forecasts,
     repair_duplicate_entities,
     repair_duplicate_players,
+    repair_opta_over11_starters,
+    repair_phase3_cleanup,
     repair_player_ownership,
+    repair_zeroed_team_xmetrics,
     resolve_pending_team_reviews,
+    unfreeze_unplayed_dual_matches,
     unmerge_incompatible_merges,
 )
 from .reep import (
@@ -82,6 +94,10 @@ def main(argv=None) -> int:
             "sync", "backfill", "identity", "dry-run", "status", "review", "resolve-reviews",
             "repair-duplicate-players", "repair-player-ownership", "repair-entities",
             "repair-incompatible-merges", "unmerge-false-positives",
+            "repair-shot-coords", "repair-phase3-cleanup",
+            "merge-reep-zero-fact-stubs", "purge-phantom-pms", "repair-stranded-pfo",
+            "purge-merged-team-agg", "purge-orphan-forecasts",
+            "unfreeze-unplayed-dual", "repair-zeroed-xmetrics", "repair-over11-starters",
             "reep-audit", "reep-bridge",
         ),
         default="sync",
@@ -91,7 +107,9 @@ def main(argv=None) -> int:
     parser.add_argument("--calc-database-url", default=None)
     parser.add_argument("--scratch", default=None)
     parser.add_argument("--opta-fixtures", default=None, help="Optional path to opta_fixtures.parquet for repair-entities Stage 3c withdrawal checks")
-    parser.add_argument("--opta-players", default=None, help="Optional path to opta_players.parquet for unmerge-false-positives / repair-incompatible-merges")
+    parser.add_argument("--opta-players", default=None, help="Optional path to opta_players.parquet for unmerge-false-positives / repair-incompatible-merges / phase3")
+    parser.add_argument("--opta-shot-events", default=None, help="Optional path to opta_shot_events.parquet for --mode repair-shot-coords")
+    parser.add_argument("--opta-player-stats", default=None, help="Optional path to opta_player_stats.parquet for --mode purge-phantom-pms / repair-phase3-cleanup")
     parser.add_argument("--reep-dir", default=None, help="Local directory holding verified Reep v1 parquet files and release.json")
     parser.add_argument("--latest", action="store_true", help="Inspect unpinned upstream latest.json (ONLY valid with read-only --mode reep-audit)")
     parser.add_argument("--with-reep", action="store_true", help="Enable Stage 0 Reep v1 deterministic bridge during sync/backfill/identity")
@@ -113,7 +131,7 @@ def main(argv=None) -> int:
             rows = conn.execute(
                 """SELECT release_tag, status, count(*), sum(rows_processed), sum(rows_written), max(completed_at)
                    FROM ops.panna_sync_state
-                   WHERE release_tag NOT IN ('_ownership_agg_pending', '_fixture_agg_pending')
+                   WHERE release_tag NOT IN ('_ownership_agg_pending', '_fixture_agg_pending', '_shots_agg_pending')
                    GROUP BY 1, 2 ORDER BY 1, 2"""
             ).fetchall()
             pending_reviews = conn.execute(
@@ -165,22 +183,195 @@ def main(argv=None) -> int:
             print(json.dumps(summary, indent=2, default=str))
             return 0 if summary.get("status", "ok") == "ok" else 1
 
+        def _load_optional_reep(conn_r, *, required: bool = False):
+            env_r_dir = (os.environ.get("VEGA_REEP_DIR") or "").strip()
+            env_r_en = (os.environ.get("VEGA_REEP_ENABLED") or "").strip().lower() in ("1", "true", "yes", "on")
+            eff_r_dir = Path(args.reep_dir) if args.reep_dir else (Path(env_r_dir) if env_r_dir else None)
+            if not (required or args.with_reep or eff_r_dir is not None or env_r_en):
+                return None, None
+            rf_r = verify_and_prepare_reep_dir(
+                reep_dir=eff_r_dir,
+                scratch_dir=Path(args.scratch) if args.scratch else None,
+            )
+            b_size = rf_r.files["bridges.parquet"].stat().st_size
+            cands_r = collect_db_candidate_keys(conn_r) if b_size > 20 * 1024 * 1024 else None
+            idx_r = build_reep_index(rf_r, candidate_keys=cands_r)
+            return idx_r, rf_r
+
         if args.mode == "repair-player-ownership":
             calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
             scratch_path = Path(args.scratch) if args.scratch else None
+            rf_own = None
+            idx_own = None
+            try:
+                try:
+                    idx_own, rf_own = _load_optional_reep(conn, required=False)
+                except Exception as exc:
+                    print(f"Optional Reep index load failed (continuing without Reep): {exc}", file=sys.stderr, flush=True)
+                if calc_url:
+                    with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
+                        if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
+                            return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                        summary = repair_player_ownership(
+                            conn, scratch_dir=scratch_path, calc_conn=calc_conn, reep_index=idx_own, dry_run=args.dry_run,
+                        )
+                else:
+                    if not args.dry_run and not _has_agg_delete_privilege(conn):
+                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=False)
+                    summary = repair_player_ownership(
+                        conn, scratch_dir=scratch_path, reep_index=idx_own, dry_run=args.dry_run,
+                    )
+            finally:
+                if rf_own is not None and rf_own.is_ephemeral:
+                    shutil.rmtree(rf_own.directory, ignore_errors=True)
+            print(json.dumps(summary, indent=2, default=str))
+            return 0 if summary.get("status", "ok") == "ok" else 1
+
+        if args.mode == "repair-shot-coords":
+            calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
+            scratch_path = Path(args.scratch) if args.scratch else None
+            sh_path = Path(args.opta_shot_events) if args.opta_shot_events else None
             if calc_url:
                 with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
                     if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
                         return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
-                    summary = repair_player_ownership(
-                        conn, scratch_dir=scratch_path, calc_conn=calc_conn, dry_run=args.dry_run,
+                    summary = repair_shot_coords(
+                        conn, sh_path, calc_conn=calc_conn, scratch_dir=scratch_path, dry_run=args.dry_run,
                     )
             else:
                 if not args.dry_run and not _has_agg_delete_privilege(conn):
                     return _fail_missing_agg_privilege(args.mode, is_calc_conn=False)
-                summary = repair_player_ownership(
-                    conn, scratch_dir=scratch_path, dry_run=args.dry_run,
+                summary = repair_shot_coords(
+                    conn, sh_path, scratch_dir=scratch_path, dry_run=args.dry_run,
                 )
+            print(json.dumps(summary, indent=2, default=str))
+            return 0 if summary.get("status", "ok") == "ok" else 1
+
+        if args.mode == "repair-phase3-cleanup":
+            calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
+            scratch_path = Path(args.scratch) if args.scratch else None
+            op_path = Path(args.opta_players) if args.opta_players else None
+            ps_path = Path(args.opta_player_stats) if args.opta_player_stats else None
+            rf_p3 = None
+            idx_p3 = None
+            try:
+                try:
+                    idx_p3, rf_p3 = _load_optional_reep(conn, required=False)
+                except Exception as exc:
+                    print(f"Optional Reep index load failed (continuing without Reep): {exc}", file=sys.stderr, flush=True)
+                if calc_url:
+                    with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
+                        if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
+                            return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                        summary = repair_phase3_cleanup(
+                            conn, calc_conn=calc_conn, reep_index=idx_p3,
+                            opta_players_path=op_path, opta_player_stats_path=ps_path,
+                            scratch_dir=scratch_path, dry_run=args.dry_run,
+                        )
+                else:
+                    if not args.dry_run and not _has_agg_delete_privilege(conn):
+                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=False)
+                    summary = repair_phase3_cleanup(
+                        conn, reep_index=idx_p3,
+                        opta_players_path=op_path, opta_player_stats_path=ps_path,
+                        scratch_dir=scratch_path, dry_run=args.dry_run,
+                    )
+            finally:
+                if rf_p3 is not None and rf_p3.is_ephemeral:
+                    shutil.rmtree(rf_p3.directory, ignore_errors=True)
+            print(json.dumps(summary, indent=2, default=str))
+            return 0 if summary.get("status", "ok") == "ok" else 1
+
+        if args.mode == "merge-reep-zero-fact-stubs":
+            calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
+            op_path = Path(args.opta_players) if args.opta_players else None
+            rf_st = None
+            try:
+                idx_st, rf_st = _load_optional_reep(conn, required=True)
+                if calc_url:
+                    with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
+                        if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
+                            return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                        summary = merge_reep_zero_fact_stubs(
+                            conn, reep_index=idx_st, opta_players_path=op_path, calc_conn=calc_conn, dry_run=args.dry_run,
+                        )
+                else:
+                    if not args.dry_run and not _has_agg_delete_privilege(conn):
+                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=False)
+                    summary = merge_reep_zero_fact_stubs(
+                        conn, reep_index=idx_st, opta_players_path=op_path, dry_run=args.dry_run,
+                    )
+            finally:
+                if rf_st is not None and rf_st.is_ephemeral:
+                    shutil.rmtree(rf_st.directory, ignore_errors=True)
+            print(json.dumps(summary, indent=2, default=str))
+            return 0 if summary.get("status", "ok") == "ok" else 1
+
+        if args.mode == "purge-phantom-pms":
+            calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
+            scratch_path = Path(args.scratch) if args.scratch else None
+            ps_path = Path(args.opta_player_stats) if args.opta_player_stats else None
+            if calc_url:
+                with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
+                    if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
+                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                    summary = purge_phantom_pms(
+                        conn, ps_path, calc_conn=calc_conn, scratch_dir=scratch_path, dry_run=args.dry_run,
+                    )
+            else:
+                if not args.dry_run and not _has_agg_delete_privilege(conn):
+                    return _fail_missing_agg_privilege(args.mode, is_calc_conn=False)
+                summary = purge_phantom_pms(
+                    conn, ps_path, scratch_dir=scratch_path, dry_run=args.dry_run,
+                )
+            print(json.dumps(summary, indent=2, default=str))
+            return 0 if summary.get("status", "ok") == "ok" else 1
+
+        if args.mode == "repair-stranded-pfo":
+            summary = repair_stranded_merged_pfo(conn, dry_run=args.dry_run)
+            print(json.dumps(summary, indent=2, default=str))
+            return 0 if summary.get("status", "ok") == "ok" else 1
+
+        if args.mode == "purge-merged-team-agg":
+            calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
+            if calc_url:
+                with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
+                    if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
+                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                    summary = purge_merged_team_agg(conn, calc_conn, dry_run=args.dry_run, rebuild_historical=True)
+            else:
+                if not args.dry_run and not _has_agg_delete_privilege(conn):
+                    return _fail_missing_agg_privilege(args.mode, is_calc_conn=False)
+                summary = purge_merged_team_agg(conn, conn, dry_run=args.dry_run, rebuild_historical=True)
+            print(json.dumps(summary, indent=2, default=str))
+            return 0 if summary.get("status", "ok") == "ok" else 1
+
+        if args.mode == "purge-orphan-forecasts":
+            calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
+            if calc_url:
+                with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
+                    if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
+                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                    summary = purge_orphan_match_forecasts(calc_conn, dry_run=args.dry_run)
+            else:
+                if not args.dry_run and not _has_agg_delete_privilege(conn):
+                    return _fail_missing_agg_privilege(args.mode, is_calc_conn=False)
+                summary = purge_orphan_match_forecasts(conn, dry_run=args.dry_run)
+            print(json.dumps(summary, indent=2, default=str))
+            return 0 if summary.get("status", "ok") == "ok" else 1
+
+        if args.mode == "unfreeze-unplayed-dual":
+            summary = unfreeze_unplayed_dual_matches(conn, dry_run=args.dry_run)
+            print(json.dumps(summary, indent=2, default=str))
+            return 0 if summary.get("status", "ok") == "ok" else 1
+
+        if args.mode == "repair-zeroed-xmetrics":
+            summary = repair_zeroed_team_xmetrics(conn, dry_run=args.dry_run)
+            print(json.dumps(summary, indent=2, default=str))
+            return 0 if summary.get("status", "ok") == "ok" else 1
+
+        if args.mode == "repair-over11-starters":
+            summary = repair_opta_over11_starters(conn, dry_run=args.dry_run)
             print(json.dumps(summary, indent=2, default=str))
             return 0 if summary.get("status", "ok") == "ok" else 1
 
@@ -320,17 +511,33 @@ def main(argv=None) -> int:
         eff_with_reep = bool(args.with_reep or eff_reep_dir is not None or env_reep_enabled)
         eff_reverse_tm = bool(eff_with_reep and not args.no_reverse_tm and not env_no_reverse_tm)
         reset_last_reep_load_state()
-        result = run_sync(
-            conn,
-            scratch_dir=Path(args.scratch) if args.scratch else None,
-            only=only,
-            force=args.force or (args.mode == "backfill"),
-            dry_run=args.dry_run or (args.mode == "dry-run"),
-            with_reep=eff_with_reep,
-            reep_dir=eff_reep_dir,
-            replay_external=args.replay_external,
-            reep_reverse_tm=eff_reverse_tm,
-        )
+        calc_url_sync = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
+        if calc_url_sync:
+            with psycopg.connect(calc_url_sync, autocommit=True, **CONNECTION) as sync_calc_conn:
+                result = run_sync(
+                    conn,
+                    calc_conn=sync_calc_conn,
+                    scratch_dir=Path(args.scratch) if args.scratch else None,
+                    only=only,
+                    force=args.force or (args.mode == "backfill"),
+                    dry_run=args.dry_run or (args.mode == "dry-run"),
+                    with_reep=eff_with_reep,
+                    reep_dir=eff_reep_dir,
+                    replay_external=args.replay_external,
+                    reep_reverse_tm=eff_reverse_tm,
+                )
+        else:
+            result = run_sync(
+                conn,
+                scratch_dir=Path(args.scratch) if args.scratch else None,
+                only=only,
+                force=args.force or (args.mode == "backfill"),
+                dry_run=args.dry_run or (args.mode == "dry-run"),
+                with_reep=eff_with_reep,
+                reep_dir=eff_reep_dir,
+                replay_external=args.replay_external,
+                reep_reverse_tm=eff_reverse_tm,
+            )
         if isinstance(result, dict):
             if eff_with_reep:
                 load_state = get_last_reep_load_state()

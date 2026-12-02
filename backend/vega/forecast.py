@@ -1400,8 +1400,19 @@ def refresh(conn, season):
         leagues[edition] = projection
     with conn.transaction():
         conn.execute("DELETE FROM agg.match_forecasts WHERE season_id = %s", (season,))
+        # PN-78 / Residual #6: globally prune orphan agg.match_forecasts across all seasons so deleted/merged
+        # fixtures never leak through api.match_forecasts.
+        conn.execute(
+            """DELETE FROM agg.match_forecasts mf
+               WHERE NOT EXISTS (SELECT 1 FROM core.matches m WHERE m.id = mf.match_id)"""
+        )
         conn.execute("DELETE FROM agg.season_projections WHERE season_id = %s", (season,))
         if not model:
+            conn.execute(
+                """DELETE FROM agg.forecast_models f
+                   WHERE NOT EXISTS (SELECT 1 FROM agg.match_forecasts m WHERE m.model_id = f.id)
+                     AND NOT EXISTS (SELECT 1 FROM agg.season_projections s WHERE s.model_id = f.id)"""
+            )
             return 0, 0
         run = conn.execute(
             """INSERT INTO agg.forecast_models(version, matches, home_base, home_slope, away_base, away_slope, rho, strength_spread, simulations,
@@ -1409,12 +1420,41 @@ def refresh(conn, season):
                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
             (MODEL_VERSION, model["matches"], *model["home"], *model["away"], model["rho"], STRENGTH_SPREAD, SIMULATIONS, weights[0], weights[1], len(cases)),
         ).fetchone()[0]
+        # P1-11: Stage forecasts into a temp table and JOIN core.matches inside the publication tx so
+        # a fixture merged/deleted while forecasts computed in memory can NEVER be re-inserted as an orphan!
+        conn.execute("DROP TABLE IF EXISTS pg_temp._mf_stage")
+        conn.execute(
+            """CREATE TEMP TABLE _mf_stage (
+                 match_id integer NOT NULL,
+                 season_id smallint NOT NULL,
+                 home_win real NOT NULL,
+                 draw real NOT NULL,
+                 away_win real NOT NULL,
+                 home_goals real NOT NULL,
+                 away_goals real NOT NULL,
+                 likely_home smallint NOT NULL,
+                 likely_away smallint NOT NULL,
+                 home_elo real NOT NULL,
+                 away_elo real NOT NULL,
+                 home_form real NOT NULL,
+                 away_form real NOT NULL,
+                 model_id integer NOT NULL
+               ) ON COMMIT DROP"""
+        )
         with conn.cursor().copy(
-            """COPY agg.match_forecasts(match_id, season_id, home_win, draw, away_win, home_goals, away_goals, likely_home, likely_away,
+            """COPY pg_temp._mf_stage(match_id, season_id, home_win, draw, away_win, home_goals, away_goals, likely_home, likely_away,
                  home_elo, away_elo, home_form, away_form, model_id) FROM STDIN"""
         ) as copy:
             for match, f, eh, ea, shifts in forecasts:
                 copy.write_row((match, season, f["home"], f["draw"], f["away"], f["home_goals"], f["away_goals"], *f["score"], eh, ea, shifts[0], shifts[1], run))
+        conn.execute(
+            """INSERT INTO agg.match_forecasts(match_id, season_id, home_win, draw, away_win, home_goals, away_goals, likely_home, likely_away,
+                 home_elo, away_elo, home_form, away_form, model_id)
+               SELECT s.match_id, s.season_id, s.home_win, s.draw, s.away_win, s.home_goals, s.away_goals, s.likely_home, s.likely_away,
+                      s.home_elo, s.away_elo, s.home_form, s.away_form, s.model_id
+               FROM pg_temp._mf_stage s
+               JOIN core.matches m ON m.id = s.match_id AND m.season_id = s.season_id"""
+        )
         conn.execute(LOG, (season, now + FORM_HORIZON))
         for edition, (table, projection) in leagues.items():
             for team, p in projection.items():

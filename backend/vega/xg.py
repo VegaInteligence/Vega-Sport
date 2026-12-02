@@ -41,11 +41,13 @@ CONSTRAINTS = {
     "header_distance": (-inf, 0.0),
 }
 
-# A shot the model reads: taken on the pitch, with an outcome, not an own goal.
+# A shot the model reads: taken on the pitch, with an outcome, not an own goal,
+# excluding (0, 0) thin-feed missing-coordinate sentinels (PN-79 / OP-02).
 _SHOTS = """
 FROM core.shots s
 WHERE s.is_own_goal IS NOT TRUE AND s.outcome IS NOT NULL
   AND s.x BETWEEN 0 AND {length} AND s.y BETWEEN 0 AND {width}
+  AND NOT (s.x = 0 AND s.y = 0)
 """.format(length=PITCH_LENGTH, width=PITCH_WIDTH)
 # Distance to the goal's centre and the angle the goal fills, from the shot's place.
 _GEOMETRY = """
@@ -342,5 +344,52 @@ def refresh(conn, season):
         else:
             conn.execute("DELETE FROM agg.shot_xg WHERE season_id = %s", (scope,))
         written = conn.execute(SCORE, params).rowcount
+        # P2-5a: Keep single-season refresh strictly season-scoped (avoid 2M-row cross-season anti-join!);
+        # prune cross-season orphans on full refreshes (`scope is None`) or via `prune_orphan_shot_xg()`.
+        if scope is None:
+            conn.execute(
+                """DELETE FROM agg.shot_xg v
+                   WHERE NOT EXISTS (
+                     SELECT 1 FROM core.shots s
+                     WHERE s.season_id = v.season_id AND s.match_id = v.match_id AND s.shot_no = v.shot_no
+                   )"""
+            )
         conn.execute("DELETE FROM agg.xg_models m WHERE NOT EXISTS (SELECT 1 FROM agg.shot_xg x WHERE x.model_id = m.id) AND m.id <> %s", (model[0],))
     return written
+
+
+def prune_orphan_shot_xg(conn, *, chunk_size: int = 200) -> int:
+    """Bounded LIMIT-chunked PK-ordered deletion of cross-season orphan `agg.shot_xg` rows (PN-80 / P2-5a / R2-P2-2b)."""
+    has_agg = bool(
+        conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'agg' AND has_schema_privilege(oid, 'USAGE'))"
+        ).fetchone()[0]
+    )
+    if not has_agg or not conn.execute("SELECT to_regclass('agg.shot_xg') IS NOT NULL").fetchone()[0]:
+        return 0
+    deleted = 0
+    step = max(1, int(chunk_size))
+    while True:
+        with conn.transaction():
+            res = conn.execute(
+                """WITH doomed AS (
+                     SELECT v.season_id, v.match_id, v.shot_no
+                     FROM agg.shot_xg v
+                     WHERE NOT EXISTS (
+                       SELECT 1 FROM core.shots s
+                       WHERE s.season_id = v.season_id AND s.match_id = v.match_id AND s.shot_no = v.shot_no
+                     )
+                     ORDER BY v.season_id, v.match_id, v.shot_no
+                     LIMIT %s
+                     FOR UPDATE
+                   )
+                   DELETE FROM agg.shot_xg tgt
+                   USING doomed d
+                   WHERE tgt.season_id = d.season_id AND tgt.match_id = d.match_id AND tgt.shot_no = d.shot_no""",
+                (step,),
+            )
+            cnt = int(res.rowcount or 0)
+            deleted += cnt
+            if cnt == 0:
+                break
+    return deleted

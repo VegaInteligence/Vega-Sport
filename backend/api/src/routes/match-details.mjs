@@ -266,8 +266,15 @@ const PLAYERS_SPEC = {
     "api.match_lineup_player_rows"],
 };
 
+// Vega's own xG (agg.shot_xg) can recompute while core.matches.revision stays the same (PN-80 / OP-03).
+const SHOTS_SPEC = {
+  family: "match-shots", data: true, ttl: [3600, 120, 15], maxBytes: 2 * 1024 * 1024,
+  reads: ["api.fixtures", "api.match_family_coverage", "api.internal_id", "api.match_shot_rows"],
+};
+
 const VERSIONED_FAMILIES = {
   "/lineups": LINEUPS_SPEC,
+  "/shots": SHOTS_SPEC,
   "/players": PLAYERS_SPEC,
   "/players/display": DISPLAY_SPEC,
 };

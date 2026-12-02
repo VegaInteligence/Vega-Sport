@@ -36,13 +36,32 @@ COMPETITION_COUNTRIES = {"l_1BFfna": "TUR"}
 # section 8): a selected pair is written by its arbitration only, whatever this writer's row holds.
 GOVERNED_CELLS = {"half_time": ("home_score_ht", "away_score_ht")}
 # Cells of core.matches governed by Opta once Opta owns a match's summary (GH278 native, PN-06):
-# PitchAPI never overwrites Opta's non-NULL values (nor resets source) and may only fill NULL cells.
+# PitchAPI never overwrites Opta's non-NULL values (nor resets source) and may only fill NULL cells,
+# EXCEPT for validated forward fixture lifecycle transitions, unplayed reschedules, and post-ET
+# score phases preserving Opta's 90-min score in home_score_90/away_score_90 (PN-81 / OP-04).
 OPTA_MATCH_CELLS = (
     "status", "match_date", "kickoff_at", "home_team_id", "away_team_id",
     "home_score", "away_score", "home_score_ht", "away_score_ht",
+    "home_score_90", "away_score_90",
     "home_score_et", "away_score_et", "home_penalty_score", "away_penalty_score",
     "venue_id", "referee_id", "attendance", "source",
 )
+_LIFECYCLE_FORWARD = frozenset({
+    ("not_started", "postponed"),
+    ("not_started", "suspended"),
+    ("not_started", "in_play"),
+    ("not_started", "finished"),
+    ("in_play", "suspended"),
+    ("in_play", "finished"),
+    ("postponed", "not_started"),
+    ("postponed", "suspended"),
+    ("postponed", "in_play"),
+    ("postponed", "finished"),
+    ("suspended", "not_started"),
+    ("suspended", "postponed"),
+    ("suspended", "in_play"),
+    ("suspended", "finished"),
+})
 
 ENTITY_TABLE = {
     "competition": "competitions",
@@ -1535,9 +1554,65 @@ class Store:
                     ).fetchall():
                         for column in GOVERNED_CELLS.get(phase, ()):
                             row.pop(column, None)
-                    # PN-06: once Opta governs a match's summary, PitchAPI never overwrites Opta's non-NULL cells.
+                    # PN-06 + PN-81 (OP-04): Separate fixture lifecycle transitions & post-ET phases from
+                    # final historical authority so Opta ownership NEVER freezes unplayed fixtures!
                     if current[4] == "opta" or self._family_owned_by_opta(mid, "summary"):
                         row.pop("source", None)
+                        allow_lifecycle_forward = (live_status, incoming_status) in _LIFECYCLE_FORWARD
+                        allow_schedule_update = (live_status in ("not_started", "postponed", "suspended")) and not linked_opta_match
+                        # R2-P1-1 + R4-P1-3: Never enable live score writes on postponement/suspension (NULL scores!)
+                        allow_live_scores = (
+                            incoming_status in ("in_play", "finished")
+                            and (allow_lifecycle_forward or live_status == "in_play")
+                        )
+                        allow_aet_advance = False
+                        if (
+                            live_status == "finished"
+                            and incoming_status in (None, "finished")
+                            and any(
+                                row.get(k) is not None
+                                for k in ("home_score_et", "away_score_et", "home_penalty_score", "away_penalty_score")
+                            )
+                        ):
+                            ex_scores = self.conn.execute(
+                                """SELECT home_score, away_score, home_score_ht, away_score_ht,
+                                          home_score_90, away_score_90, home_score_et, away_score_et,
+                                          home_penalty_score, away_penalty_score
+                                   FROM core.matches WHERE id=%s""",
+                                (mid,),
+                            ).fetchone()
+                            if ex_scores is not None:
+                                ex_hs, ex_as, ex_hht, ex_aht, ex_h90, ex_a90, ex_het, ex_aet, ex_hpen, ex_apen = ex_scores
+                                from .panna.reconcile import _aet_scores_compatible
+
+                                if _aet_scores_compatible(
+                                    row.get("home_score"), row.get("away_score"),
+                                    ex_hs, ex_as,
+                                    pa_hht=row.get("home_score_ht"), pa_aht=row.get("away_score_ht"),
+                                    opta_hht=ex_hht, opta_aht=ex_aht,
+                                    pa_h90=row.get("home_score_90"), pa_a90=row.get("away_score_90"),
+                                    opta_h90=ex_h90, opta_a90=ex_a90,
+                                    pa_het=row.get("home_score_et"), pa_aet=row.get("away_score_et"),
+                                    opta_het=ex_het, opta_aet=ex_aet,
+                                    pa_hpen=row.get("home_penalty_score"), pa_apen=row.get("away_penalty_score"),
+                                    opta_hpen=ex_hpen, opta_apen=ex_apen,
+                                ):
+                                    allow_aet_advance = True
+                                    # P1-6: Handle explicit None in row["home_score_90"] / row["away_score_90"]!
+                                    if ex_h90 is None and ex_hs is not None and row.get("home_score_90") is None:
+                                        row["home_score_90"] = ex_hs
+                                    if ex_a90 is None and ex_as is not None and row.get("away_score_90") is None:
+                                        row["away_score_90"] = ex_as
+                                elif (
+                                    ex_hs is not None and ex_as is not None
+                                    and row.get("home_score") == ex_hs and row.get("away_score") == ex_as
+                                    and row.get("home_penalty_score") is not None and row.get("away_penalty_score") is not None
+                                ):
+                                    # P1-6: Equal AET score (e.g. 1-1 AET + 4-3 pens) still records 90-min Opta baseline!
+                                    if ex_h90 is None and row.get("home_score_90") is None:
+                                        row["home_score_90"] = ex_hs
+                                    if ex_a90 is None and row.get("away_score_90") is None:
+                                        row["away_score_90"] = ex_as
                         opta_cols = [c for c in OPTA_MATCH_CELLS if c != "source" and c in row]
                         if opta_cols:
                             existing = self.conn.execute(
@@ -1548,6 +1623,14 @@ class Store:
                             ).fetchone()
                             for c, val in zip(opta_cols, existing):
                                 if val is not None:
+                                    if c == "status" and allow_lifecycle_forward:
+                                        continue
+                                    if c in ("match_date", "kickoff_at") and allow_schedule_update:
+                                        continue
+                                    if c in ("home_score", "away_score", "home_score_ht", "away_score_ht") and allow_live_scores and row.get(c) is not None:
+                                        continue
+                                    if c in ("home_score", "away_score") and allow_aet_advance and row.get(c) is not None:
+                                        continue
                                     row.pop(c, None)
                     moved = current[:2] != (competition_season_id, sid)
                     if moved:
@@ -1757,7 +1840,22 @@ class Store:
                 "SELECT fingerprint,status FROM ops.family_state WHERE match_id=%s AND family=%s",
                 (mid, family),
             ).fetchone()
-            changed = not prior or bytes(prior[0] or b"") != fingerprint
+            prior_prov = None
+            if self._has_provenance:
+                prov_row = self.conn.execute(
+                    "SELECT provider::text FROM ops.family_provenance WHERE match_id=%s AND family=%s",
+                    (mid, family),
+                ).fetchone()
+                prior_prov = prov_row[0] if prov_row else None
+            # PN-83 / P1-11 + P0-9: Force rewrite on PitchAPI rollback after an Opta takeover (`prior_prov == 'opta'`
+            # or NULL fingerprint cleared by `_mark_family_opta`), while keeping unchanged pre-Panna NULL-provenance
+            # replays non-destructive (`changed = False`, protecting `protect_attested_archive_goals`!).
+            changed = (
+                not prior
+                or prior[0] is None
+                or bytes(prior[0]) != fingerprint
+                or (self._has_provenance and batch.coverage == "ok" and prior_prov == "opta")
+            )
             if changed:
                 scopes = self._scopes(mid, tables, season_id=sid) | {(None, home), (None, away)}
                 for table in reversed(tables):

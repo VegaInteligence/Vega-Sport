@@ -5,13 +5,16 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import time
 import urllib.request
+import uuid
 
 from .catalog import asset_sort_key, classify_asset, discover_github_assets
 from .ingest import (
+    _drain_shots_agg_pending,
     load_events,
     load_fbref_asset,
     load_fixtures,
@@ -43,22 +46,99 @@ def _log(event: str, **fields):
     print(json.dumps({"event": event, "at": datetime.now(timezone.utc).isoformat(), **fields}, default=str), flush=True)
 
 
-def _materialize_ephemeral(asset: dict, scratch_dir: Path, token: str | None = None) -> tuple[Path, bool]:
-    """Return (local_path, should_delete_after_use). Remote downloads go to ephemeral scratch and are always deleted."""
+_HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class PannaIntegrityError(RuntimeError):
+    """Raised when a PannaData asset fails byte-size or SHA-256 verification (PN-83 / F06)."""
+
+
+def _hash_local_file(path: Path) -> tuple[str, int]:
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size
+
+
+def _materialize_ephemeral(
+    asset: dict,
+    scratch_dir: Path,
+    token: str | None = None,
+) -> tuple[Path, bool, str, int]:
+    """Return (local_path, should_delete_after_use, actual_sha256, actual_size) with SHA-256 & byte-size verification (PN-83 / F06).
+
+    Remote downloads stream to a `.part` file, verify declared size/sha256 before atomic `os.replace`,
+    and unlink `.part` immediately on any mismatch or error.
+    """
+    expected_size = asset.get("size")
+    raw_sha = (asset.get("sha256") or "").strip()
+    has_sha_prefix = raw_sha.lower().startswith("sha256:")
+    expected_sha = raw_sha.lower().removeprefix("sha256:") or None
+    # R3-P1-8: Reject explicit empty/malformed "sha256:..." BEFORE both local and remote download branches!
+    if has_sha_prefix and (not expected_sha or not _HEX_SHA256_RE.match(expected_sha)):
+        raise PannaIntegrityError(f"SHA256_MALFORMED:{asset.get('name')}:expected={raw_sha}")
+
+    def _verify_local_sha(actual_sha: str) -> None:
+        if not expected_sha:
+            return
+        # R2-P1-10: Fail closed on explicit 'sha256:...' digest OR any valid 64-hex digest; preserve bare legacy test labels!
+        if has_sha_prefix or _HEX_SHA256_RE.match(expected_sha):
+            if actual_sha != expected_sha:
+                raise PannaIntegrityError(f"SHA256_MISMATCH:{asset.get('name')}:expected={raw_sha},actual={actual_sha}")
+
     if asset.get("path"):
-        return Path(asset["path"]), False
+        local_p = Path(asset["path"])
+        actual_sha, actual_size = _hash_local_file(local_p)
+        if expected_size is not None and int(expected_size) > 0 and actual_size != int(expected_size):
+            raise PannaIntegrityError(f"SIZE_MISMATCH:{asset.get('name')}:expected={expected_size},actual={actual_size}")
+        _verify_local_sha(actual_sha)
+        return local_p, False, actual_sha, actual_size
+
     url = asset["url"]
     if url.startswith("file://"):
-        return Path(url.removeprefix("file://")), False
+        local_p = Path(url.removeprefix("file://"))
+        actual_sha, actual_size = _hash_local_file(local_p)
+        if expected_size is not None and int(expected_size) > 0 and actual_size != int(expected_size):
+            raise PannaIntegrityError(f"SIZE_MISMATCH:{asset.get('name')}:expected={expected_size},actual={actual_size}")
+        _verify_local_sha(actual_sha)
+        return local_p, False, actual_sha, actual_size
+
     scratch_dir.mkdir(parents=True, exist_ok=True)
-    tmp_path = scratch_dir / f"{asset['release_tag']}__{asset['name']}.tmp"
+    # P1-12c: Unique per-call suffix prevents concurrent callers in a shared scratch dir from clobbering each other!
+    uniq = uuid.uuid4().hex[:8]
+    tmp_path = scratch_dir / f"{asset['release_tag']}__{asset['name']}.{uniq}.tmp"
+    part_path = scratch_dir / f"{asset['release_tag']}__{asset['name']}.{uniq}.part"
     headers = {"User-Agent": "vega-sport-panna-sync"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=180) as resp, tmp_path.open("wb") as out:
-        shutil.copyfileobj(resp, out, length=1024 * 1024)
-    return tmp_path, True
+    h = hashlib.sha256()
+    bytes_written = 0
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp, part_path.open("wb") as out:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                h.update(chunk)
+                bytes_written += len(chunk)
+        actual_sha = h.hexdigest()
+        if expected_size is not None and int(expected_size) > 0 and bytes_written != int(expected_size):
+            raise PannaIntegrityError(f"SIZE_MISMATCH:{asset.get('name')}:expected={expected_size},actual={bytes_written}")
+        if expected_sha and actual_sha != expected_sha:
+            raise PannaIntegrityError(f"SHA256_MISMATCH:{asset.get('name')}:expected={expected_sha},actual={actual_sha}")
+        os.replace(part_path, tmp_path)
+    except Exception:
+        part_path.unlink(missing_ok=True)
+        raise
+    return tmp_path, True, actual_sha, bytes_written
 
 
 def _asset_is_current(
@@ -89,7 +169,21 @@ def _asset_is_current(
             return False
         if ckpt_stamp is not None and ckpt_stamp != reep_stamp:
             return False
-    if sha256 and row[1]:
+    s_clean = (sha256 or "").strip()
+    if s_clean:
+        # R4-P1-4: Validate sha256 BEFORE checking row[1] and never fall through to timestamp
+        # equality when caller supplies a digest while stored asset_sha256 is NULL!
+        if s_clean.lower().startswith("sha256:"):
+            s_hex = s_clean.lower().removeprefix("sha256:")
+            if not _HEX_SHA256_RE.match(s_hex):
+                return False
+            if not row[1]:
+                return False
+            return row[1].strip().lower().removeprefix("sha256:") == s_hex
+        if not row[1]:
+            return False
+        if _HEX_SHA256_RE.match(s_clean):
+            return row[1].strip().lower().removeprefix("sha256:") == s_clean.lower()
         return row[1] == sha256
     if updated_at and row[2]:
         try:
@@ -135,6 +229,7 @@ def _set_state(conn, asset: dict, status: str, *, rows_processed: int = 0, rows_
 def run_sync(
     conn,
     *,
+    calc_conn=None,
     assets: list[dict] | None = None,
     scratch_dir: Path | None = None,
     token: str | None = None,
@@ -214,13 +309,20 @@ def run_sync(
             p_path = None
             p_del = False
             try:
-                p_path, p_del = _materialize_ephemeral(players_bio_asset, scratch, token=token or os.environ.get("GITHUB_TOKEN"))
+                mat = _materialize_ephemeral(players_bio_asset, scratch, token=token or os.environ.get("GITHUB_TOKEN"))
+                p_path, p_del = mat[0], mat[1]
                 _, _, bio_map = read_players_bio_map(p_path)
+            except PannaIntegrityError:
+                raise
             except Exception as exc:
                 _log("bio_preload_warn", detail=str(exc)[:300])
             finally:
                 if p_del and p_path is not None:
                     p_path.unlink(missing_ok=True)
+
+        # P1-4: Drain any pending _shots_agg_pending entries at startup BEFORE skipping unchanged assets!
+        if not dry_run:
+            _drain_shots_agg_pending(conn, calc_conn=calc_conn)
 
         processed = 0
         skipped = 0
@@ -253,8 +355,14 @@ def run_sync(
 
             local_path = None
             should_delete = False
+            verified_asset = asset
             try:
-                local_path, should_delete = _materialize_ephemeral(asset, scratch, token=token or os.environ.get("GITHUB_TOKEN"))
+                mat = _materialize_ephemeral(asset, scratch, token=token or os.environ.get("GITHUB_TOKEN"))
+                local_path, should_delete = mat[0], mat[1]
+                if len(mat) >= 4:
+                    raw_sha = (asset.get("sha256") or "").strip().lower().removeprefix("sha256:")
+                    persisted_sha = mat[2] if (should_delete or not raw_sha or _HEX_SHA256_RE.match(raw_sha)) else asset["sha256"]
+                    verified_asset = {**asset, "sha256": persisted_sha, "size": mat[3]}
                 t_asset = time.monotonic()
 
                 # Refresh projected Reep index before external loaders if Opta handlers added new Opta keys
@@ -286,7 +394,7 @@ def run_sync(
                 elif handler == "opta_events":
                     r_proc, r_writ = load_events(conn, local_path)
                 elif handler == "opta_shot_events":
-                    r_proc, r_writ = load_shot_events(conn, local_path)
+                    r_proc, r_writ = load_shot_events(conn, local_path, calc_conn=calc_conn)
                 elif handler == "opta_shots":
                     r_proc, r_writ = load_shot_aggregates(conn, local_path)
                 elif handler == "opta_player_stats":
@@ -306,7 +414,7 @@ def run_sync(
 
                 if not dry_run:
                     ckpt = f"complete:reep={reep_index.stamp}" if reep_index is not None else "complete"
-                    _set_state(conn, asset, "ok", rows_processed=r_proc, rows_written=r_writ, checkpoint=ckpt)
+                    _set_state(conn, verified_asset, "ok", rows_processed=r_proc, rows_written=r_writ, checkpoint=ckpt)
                 processed += 1
                 total_written += r_writ
                 _log("asset_done", release=tag, asset=name, rows_processed=r_proc, rows_written=r_writ, seconds=round(time.monotonic() - t_asset, 2))
