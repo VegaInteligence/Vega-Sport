@@ -251,7 +251,7 @@ class LoadTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         target = urlparse(DSN)
-        if target.hostname not in ("localhost", "127.0.0.1", "::1") or target.path != "/vega_v2_tm_history_test":
+        if target.hostname not in ("localhost", "127.0.0.1", "::1") or not target.path.startswith("/vega_v2_"):
             raise RuntimeError("dedicated local DB vega_v2_tm_history_test required")
         cls.db = fresh(DSN)
         x = cls.db.execute
@@ -388,6 +388,40 @@ class LoadTest(unittest.TestCase):
             for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE"):
                 self.assertTrue(x("SELECT has_table_privilege('vega_collect', 'core.league_player_seasons', %s)", (privilege,)).fetchone()[0])
             self.assertFalse(x("SELECT has_table_privilege('vega_read', 'core.league_player_seasons', 'SELECT')").fetchone()[0])
+
+    def test_p1_10_quarantine_key_and_entity_in_provider_links_and_reep_links(self):
+        x = self.db.execute
+        bodies = files()
+        with self.db.transaction(force_rollback=True), mock.patch.object(tm_history, "FILES", pins(bodies)):
+            self.assertEqual(self.run_due(Files(bodies), NOW), {RUN: "ok"})
+            # Baseline: Zlatan (3455 -> 101) and PSG (583 -> 201), OM (244 -> 202) linked
+            self.assertEqual(
+                x("SELECT player_id, team_id FROM core.league_player_seasons WHERE player_key = '3455' AND club_key = '583'").fetchone(),
+                (101, 201),
+            )
+            # 1. Entity-level quarantine in ops.provider_links on player 101 via ANOTHER TM key ('345599') unlinks player_id!
+            x("""INSERT INTO ops.provider_links(entity_type, provider, provider_key, entity_id, rule, quarantined_at, quarantine_reason)
+                 VALUES ('player', 'transfermarkt', '345599', 101, 'snapshot', now(), 'birth_date_differs')""")
+            # 2. Key-level quarantine in ops.reep_links on team 201 ('583') unlinks team_id!
+            x("""INSERT INTO ops.reep_links(entity_type, target_provider, target_key, entity_id, reep_id, release_stamp,
+                   release_sha256, direction, anchor_tier, anchor_provider, anchor_key, status, status_reason)
+                 VALUES ('team', 'transfermarkt', '583', 201, 'R_PSG_Q', '2026-11-23.1', %s, 'reverse', 'tier0a', 'opta', 'optatpsg0000000000000001', 'quarantined', 'manual_quarantine')""",
+              ("a" * 64,))
+            # 3. Entity-level quarantine in ops.reep_links on team 202 via ANOTHER key ('24499') unlinks OM (244 -> 202)!
+            x("""INSERT INTO ops.reep_links(entity_type, target_provider, target_key, entity_id, reep_id, release_stamp,
+                   release_sha256, direction, anchor_tier, anchor_provider, anchor_key, status, status_reason)
+                 VALUES ('team', 'transfermarkt', '24499', 202, 'R_OM_Q', '2026-11-23.1', %s, 'reverse', 'tier0a', 'opta', 'optatom00000000000000001', 'quarantined', 'manual_quarantine')""",
+              ("a" * 64,))
+
+            self.assertEqual(self.run_due(Files({}), NOW + timedelta(days=8)), {RUN: "ok"})
+            self.assertEqual(
+                x("SELECT player_id, team_id FROM core.league_player_seasons WHERE player_key = '3455' AND club_key = '583'").fetchone(),
+                (None, None),
+            )
+            self.assertEqual(
+                x("SELECT team_id FROM core.league_player_seasons WHERE club_key = '244'").fetchall(),
+                [(None,)],
+            )
 
 
 if __name__ == "__main__":

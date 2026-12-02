@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import time
 
 import psycopg
 
@@ -20,6 +21,8 @@ from .reconcile import (
 from .reep import (
     build_reep_index,
     collect_db_candidate_keys,
+    get_last_reep_load_state,
+    reset_last_reep_load_state,
     run_reep_audit,
     run_reep_bridge,
     verify_and_prepare_reep_dir,
@@ -243,32 +246,69 @@ def main(argv=None) -> int:
             print(json.dumps(summary, indent=2, default=str))
             return 0 if summary.get("status", "ok") == "ok" else 1
 
+        env_reep_dir = (os.environ.get("VEGA_REEP_DIR") or "").strip()
+        env_reep_enabled = (os.environ.get("VEGA_REEP_ENABLED") or "").strip().lower() in ("1", "true", "yes", "on")
+        env_no_reverse_tm = (os.environ.get("VEGA_REEP_NO_REVERSE_TM") or "").strip().lower() in ("1", "true", "yes", "on")
+
         if args.mode in ("reep-audit", "reep-bridge"):
             rf = None
+            t_cli_start = time.monotonic()
+            eff_cli_reep_dir = (
+                Path(args.reep_dir)
+                if args.reep_dir
+                else (Path(env_reep_dir) if (env_reep_dir and not args.latest) else None)
+            )
             try:
+                t_prep0 = time.monotonic()
                 rf = verify_and_prepare_reep_dir(
-                    reep_dir=Path(args.reep_dir) if args.reep_dir else None,
+                    reep_dir=eff_cli_reep_dir,
                     scratch_dir=Path(args.scratch) if args.scratch else None,
                     latest=bool(args.latest and args.mode == "reep-audit"),
                 )
+                prepare_seconds = time.monotonic() - t_prep0
+                t_build0 = time.monotonic()
                 bridges_size = rf.files["bridges.parquet"].stat().st_size
                 cands = collect_db_candidate_keys(conn) if bridges_size > 20 * 1024 * 1024 else None
                 idx = build_reep_index(rf, candidate_keys=cands)
+                build_index_seconds = time.monotonic() - t_build0
                 if args.mode == "reep-audit":
-                    report = run_reep_audit(conn, idx)
+                    report = run_reep_audit(
+                        conn,
+                        idx,
+                        started_monotonic=t_cli_start,
+                        prepare_seconds=prepare_seconds,
+                        build_index_seconds=build_index_seconds,
+                    )
                     print(json.dumps(report, indent=2, default=str))
-                    return 0
+                    return 0 if report.get("status", "ok") == "ok" else 1
                 summary = run_reep_bridge(
                     conn,
                     idx,
                     release_files=rf,
                     dry_run=args.dry_run,
-                    reverse_tm=not args.no_reverse_tm,
+                    reverse_tm=(not args.no_reverse_tm and not env_no_reverse_tm),
                     max_tm_players=args.tm_max_players,
                     max_tm_clubs=args.tm_max_clubs,
+                    started_monotonic=t_cli_start,
+                    prepare_seconds=prepare_seconds,
+                    build_index_seconds=build_index_seconds,
                 )
                 print(json.dumps(summary, indent=2, default=str))
                 return 0 if summary.get("status", "ok") == "ok" else 1
+            except Exception as exc:
+                degraded = {
+                    "mode": args.mode,
+                    "status": "degraded",
+                    "reep_status": "degraded",
+                    "read_only": (args.mode == "reep-audit" or bool(args.dry_run)),
+                    "error": f"{type(exc).__name__}: {str(exc)[:300]}",
+                    "resource": {
+                        "elapsed_seconds": round(time.monotonic() - t_cli_start, 3),
+                    },
+                }
+                print(degraded["error"], file=sys.stderr, flush=True)
+                print(json.dumps(degraded, indent=2, default=str))
+                return 1
             finally:
                 if rf is not None and rf.is_ephemeral:
                     shutil.rmtree(rf.directory, ignore_errors=True)
@@ -276,17 +316,39 @@ def main(argv=None) -> int:
         only = set(args.only) if args.only else None
         if args.mode in ("identity", "dry-run"):
             only = {"opta_fixtures.parquet"}
+        eff_reep_dir = Path(args.reep_dir) if args.reep_dir else (Path(env_reep_dir) if env_reep_dir else None)
+        eff_with_reep = bool(args.with_reep or eff_reep_dir is not None or env_reep_enabled)
+        eff_reverse_tm = bool(eff_with_reep and not args.no_reverse_tm and not env_no_reverse_tm)
+        reset_last_reep_load_state()
         result = run_sync(
             conn,
             scratch_dir=Path(args.scratch) if args.scratch else None,
             only=only,
             force=args.force or (args.mode == "backfill"),
             dry_run=args.dry_run or (args.mode == "dry-run"),
-            with_reep=args.with_reep,
-            reep_dir=Path(args.reep_dir) if args.reep_dir else None,
+            with_reep=eff_with_reep,
+            reep_dir=eff_reep_dir,
             replay_external=args.replay_external,
-            reep_reverse_tm=(args.with_reep and not args.no_reverse_tm),
+            reep_reverse_tm=eff_reverse_tm,
         )
+        if isinstance(result, dict):
+            if eff_with_reep:
+                load_state = get_last_reep_load_state()
+                if load_state.get("status") == "degraded":
+                    result["reep_status"] = "degraded"
+                    result["reep_error"] = load_state.get("error")
+                    if result.get("status") == "ok":
+                        result["status"] = "degraded"
+                elif load_state.get("status") == "ok":
+                    result["reep_status"] = "ok"
+                elif result.get("status") in ("locked", "skipped"):
+                    result["reep_status"] = result["status"]
+                else:
+                    result["reep_status"] = "degraded"
+                    if result.get("status") == "ok":
+                        result["status"] = "degraded"
+            else:
+                result.setdefault("reep_status", "disabled")
         print(json.dumps(result, default=str))
         return 0 if result.get("errors", 0) == 0 else 1
 
