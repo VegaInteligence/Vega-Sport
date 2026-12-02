@@ -4455,6 +4455,7 @@ def _repair_player_ownership_impl(
         fact_migrated_pm: set[tuple[int, int, int, int]] = set()
         fact_changed_pid_seasons: set[tuple[int, int]] = set()
         fact_changed_pid_seasons_full: set[tuple[int, int]] = set()
+        editionless_full_pid_seasons: set[tuple[int, int]] = set()
         fact_changed_pid_eds_full: set[tuple[int, int]] = set()
         fact_changed_pid_mids: set[tuple[int, int]] = set()
         dirty_eds_all: set[int] = set()
@@ -5515,6 +5516,8 @@ def _repair_player_ownership_impl(
                             fact_migrated_pm.update(migrated_pm_tx)
                             fact_changed_pid_seasons.update(pid_seasons_tx)
                             fact_changed_pid_seasons_full.update(pid_seasons_tx)
+                            if not eff_eds_tx:
+                                editionless_full_pid_seasons.update(pid_seasons_tx)
                             for _fp in (c_pid, d_pid, h_pid_tx):
                                 for _fe in eff_eds_tx:
                                     fact_changed_pid_eds_full.add((int(_fp), int(_fe)))
@@ -6287,6 +6290,8 @@ def _repair_player_ownership_impl(
                             fact_changed_pm.update(changed_pm_tx)
                             fact_changed_pid_seasons.update(pid_seasons_tx)
                             fact_changed_pid_seasons_full.update(pid_seasons_tx)
+                            if not l_eds:
+                                editionless_full_pid_seasons.update(pid_seasons_tx)
                             for _fp in eff_pids_tx:
                                 for _fe in l_eds:
                                     fact_changed_pid_eds_full.add((int(_fp), int(_fe)))
@@ -6959,6 +6964,8 @@ def _repair_player_ownership_impl(
                                 fact_touched_recent_sid_mids.update(changed_recent_tx)
                                 fact_changed_pid_seasons.update(pid_seasons_tx)
                                 fact_changed_pid_seasons_full.update(pid_seasons_tx)
+                                if not l_eds:
+                                    editionless_full_pid_seasons.update(pid_seasons_tx)
                                 for _fp in (l_pid, s_pid):
                                     for _fe in l_eds:
                                         fact_changed_pid_eds_full.add((int(_fp), int(_fe)))
@@ -7236,6 +7243,8 @@ def _repair_player_ownership_impl(
                                 fact_touched_recent_sid_mids.update(changed_recent_tx)
                                 fact_changed_pid_seasons.update(pid_seasons_tx)
                                 fact_changed_pid_seasons_full.update(pid_seasons_tx)
+                                if not l_eds:
+                                    editionless_full_pid_seasons.update(pid_seasons_tx)
                                 for _fp in (o_pid, po_pid):
                                     for _fe in l_eds:
                                         fact_changed_pid_eds_full.add((int(_fp), int(_fe)))
@@ -7583,13 +7592,38 @@ def _repair_player_ownership_impl(
             pending_assets: list[str] = []
             witness_dob_assets: set[str] = set()
             fact_changed_pid_eds: set[tuple[int, int]] = set(fact_changed_pid_eds_full)
+            # R11-P1-1: Pre-parse pending rows and pre-resolve edition -> season_id for all
+            # non-scoped j_eds once so deleted explicit editions NEVER widen into sibling editions!
+            parsed_pending: list[tuple[str, dict | None, bool]] = []
+            all_ns_eds: set[int] = set()
             for asset_name, ckpt in pending_rows:
                 pending_assets.append(asset_name)
                 if not ckpt:
+                    parsed_pending.append((asset_name, None, False))
                     continue
                 try:
                     data = json.loads(ckpt)
                 except ValueError:
+                    parsed_pending.append((asset_name, None, False))
+                    continue
+                is_sc = bool(data.get("scoped_only")) or str(asset_name).startswith(
+                    ("sweep:", "reep_stub:", "phantom_pms:")
+                )
+                parsed_pending.append((asset_name, data, is_sc))
+                if not is_sc:
+                    all_ns_eds.update(int(e) for e in (data.get("eds") or ()))
+            all_ns_ed_seasons: dict[int, int] = {}
+            if all_ns_eds:
+                all_ns_ed_seasons = {
+                    int(e): int(s)
+                    for e, s in conn.execute(
+                        "SELECT id, season_id FROM core.competition_seasons WHERE id = ANY(%s)",
+                        (sorted(all_ns_eds),),
+                    ).fetchall()
+                }
+
+            for asset_name, data, is_scoped_asset in parsed_pending:
+                if data is None:
                     continue
                 if data.get("purged_witness_dobs"):
                     witness_dob_assets.add(asset_name)
@@ -7597,11 +7631,6 @@ def _repair_player_ownership_impl(
                 j_eds = [int(e) for e in (data.get("eds") or ())]
                 j_mids = [int(m) for m in (data.get("mids") or ())]
                 j_seasons = [int(s) for s in (data.get("seasons") or ())]
-                # R9-P0-1: Treat pre-R9 legacy sweep:/reep_stub:/phantom_pms: pending rows without
-                # scoped_only as scoped assets — NEVER promote them into 'competition_season'!
-                is_scoped_asset = bool(data.get("scoped_only")) or str(asset_name).startswith(
-                    ("sweep:", "reep_stub:", "phantom_pms:")
-                )
                 entry_p_scopes: set[tuple[int, int, int]] = set()
                 entry_t_scopes: set[tuple[int, int]] = set()
                 for trip in data.get("player_scopes") or ():
@@ -7814,19 +7843,31 @@ def _repair_player_ownership_impl(
                     if isinstance(quad, (list, tuple)) and len(quad) == 4:
                         fact_migrated_pm.add((int(quad[0]), int(quad[1]), int(quad[2]), int(quad[3])))
                 raw_ps = data.get("pid_seasons")
+                row_ps: list[tuple[int, int]] = []
                 if raw_ps:
                     for ps in raw_ps:
                         if isinstance(ps, (list, tuple)) and len(ps) == 2:
-                            ps_pair = (int(ps[0]), int(ps[1]))
-                            fact_changed_pid_seasons.add(ps_pair)
-                            if not is_scoped_asset:
-                                fact_changed_pid_seasons_full.add(ps_pair)
+                            row_ps.append((int(ps[0]), int(ps[1])))
                 elif j_pids and j_seasons:
                     for jp in j_pids:
                         for js in j_seasons:
-                            fact_changed_pid_seasons.add((jp, js))
-                            if not is_scoped_asset:
-                                fact_changed_pid_seasons_full.add((jp, js))
+                            row_ps.append((jp, js))
+                for ps_pair in row_ps:
+                    fact_changed_pid_seasons.add(ps_pair)
+                    if not is_scoped_asset:
+                        fact_changed_pid_seasons_full.add(ps_pair)
+                if not is_scoped_asset and row_ps:
+                    # R11-P1-1: Only mark (pid, season) as genuinely edition-less when either j_eds is
+                    # empty OR every edition in j_eds still exists in core.competition_seasons and none
+                    # belongs to season js. If an explicitly named edition in j_eds was deleted, keep
+                    # its exact fact_changed_pid_eds_full boundary so surviving sibling editions stay intact!
+                    if not j_eds:
+                        editionless_full_pid_seasons.update(row_ps)
+                    elif all(je in all_ns_ed_seasons for je in j_eds):
+                        row_ed_seasons = {all_ns_ed_seasons[je] for je in j_eds}
+                        for jp, js in row_ps:
+                            if js not in row_ed_seasons:
+                                editionless_full_pid_seasons.add((jp, js))
                 # Astra R5 P1-8: Pair (pid, mid) strictly within each individual journal row (NEVER cross-journal Cartesian!)
                 raw_pm = data.get("pid_mids")
                 if raw_pm:
@@ -8446,35 +8487,80 @@ def _repair_player_ownership_impl(
                     live_pid_mids_list = sorted(
                         (p, m) for p, m in fact_changed_pid_mids if p not in merged_root_map
                     )
-                    live_pid_eds_list = sorted(
-                        {(p, e) for p, e in fact_changed_pid_eds if p not in merged_root_map}
-                        | {(p, e) for e, p, _t in dirty_player_scopes if p not in merged_root_map}
-                    )
                     live_pid_eds_full_list = sorted(
                         (p, e) for p, e in fact_changed_pid_eds_full if p not in merged_root_map
                     )
-                    # R10-P1-2: Resolve edition -> season_id once so edition-scoped full journals NEVER widen
-                    # into other editions in the same season_id, while edition-less seasons in multi-season
-                    # full journals remain uncovered by (p, s) rather than shadowed by another season's edition!
-                    ed_to_season_full: dict[int, int] = {}
-                    if live_pid_eds_full_list:
-                        ed_ids_full = sorted({e for _p, e in live_pid_eds_full_list})
-                        ed_to_season_full = {
-                            int(e): int(s)
-                            for e, s in conn.execute(
-                                "SELECT id, season_id FROM core.competition_seasons WHERE id = ANY(%s)",
-                                (ed_ids_full,),
-                            ).fetchall()
-                        }
+                    # R10-P1-2 + R11-P1-1 + R11-P1-2:
+                    # 1) Resolve edition -> season_id (reusing all_ns_ed_seasons) so edition-scoped full
+                    #    journals NEVER widen into other editions of the same season_id, and deleted explicit
+                    #    editions (excluded from editionless_full_pid_seasons) NEVER wipe surviving siblings!
+                    # 2) For genuinely edition-less uncovered_full_ps, discover all live core appearances
+                    #    (PMS U LP U PMA) -> enqueue surgical 'player_season' rebuilds in dirty_player_scopes
+                    #    (since worker.daily() never rebuilds agg.player_season_stats!), AND discover all
+                    #    about-to-be-purged agg editions -> dirty_eds_all for ops.resource_versions!
+                    ed_to_season_full: dict[int, int] = dict(all_ns_ed_seasons)
+                    missing_ed_ids_full = sorted({e for _p, e in live_pid_eds_full_list if e not in ed_to_season_full})
+                    if missing_ed_ids_full:
+                        for e_r, s_r in conn.execute(
+                            "SELECT id, season_id FROM core.competition_seasons WHERE id = ANY(%s)",
+                            (missing_ed_ids_full,),
+                        ).fetchall():
+                            ed_to_season_full[int(e_r)] = int(s_r)
                     covered_full_pid_seasons = {
                         (p, ed_to_season_full[e])
                         for p, e in live_pid_eds_full_list
                         if e in ed_to_season_full
                     }
-                    uncovered_full_ps = [
-                        (p, s) for p, s in live_pid_seasons_full_list
-                        if (p, s) not in covered_full_pid_seasons
-                    ]
+                    uncovered_full_ps = sorted(
+                        (p, s) for p, s in editionless_full_pid_seasons
+                        if p not in merged_root_map and (p, s) not in covered_full_pid_seasons
+                    )
+                    if uncovered_full_ps:
+                        uf_pids = [p for p, _s in uncovered_full_ps]
+                        uf_sids = [s for _p, s in uncovered_full_ps]
+                        for ed_u, pid_u, tid_u in conn.execute(
+                            """SELECT DISTINCT m.competition_season_id, a.player_id, a.team_id
+                               FROM unnest(%s::integer[], %s::smallint[]) AS u(pid, sid)
+                               JOIN (
+                                 SELECT season_id, match_id, player_id, team_id FROM core.player_match_stats
+                                 UNION ALL
+                                 SELECT season_id, match_id, player_id, team_id FROM core.lineup_players
+                                 UNION ALL
+                                 SELECT season_id, match_id, player_id, team_id FROM core.player_match_advanced
+                               ) a ON a.player_id = u.pid AND a.season_id = u.sid
+                               JOIN core.matches m ON m.id = a.match_id AND m.season_id = a.season_id
+                               WHERE m.competition_season_id IS NOT NULL
+                                 AND a.team_id IS NOT NULL""",
+                            (uf_pids, uf_sids),
+                        ).fetchall():
+                            rp_u = int(merged_root_map.get(int(pid_u), int(pid_u)))
+                            dirty_player_scopes.add((int(ed_u), rp_u, int(tid_u)))
+                            dirty_eds_all.add(int(ed_u))
+                            fact_changed_pids.add(rp_u)
+                        if "player_season_stats" in agg_table_cols:
+                            for (ed_u,) in agg_target.execute(
+                                """SELECT DISTINCT competition_season_id
+                                   FROM agg.player_season_stats
+                                   WHERE (player_id, season_id) IN (SELECT * FROM unnest(%s::integer[], %s::smallint[]))""",
+                                (uf_pids, uf_sids),
+                            ).fetchall():
+                                if ed_u is not None:
+                                    dirty_eds_all.add(int(ed_u))
+                        if "player_list_editions" in agg_table_cols:
+                            for (ed_u,) in agg_target.execute(
+                                """SELECT DISTINCT competition_season_id
+                                   FROM agg.player_list_editions
+                                   WHERE (player_id, season_id) IN (SELECT * FROM unnest(%s::integer[], %s::smallint[]))""",
+                                (uf_pids, uf_sids),
+                            ).fetchall():
+                                if ed_u is not None:
+                                    dirty_eds_all.add(int(ed_u))
+                        summary["dirty_editions_queued"] = len(dirty_eds_all)
+                    live_changed_pids = sorted(fact_changed_pids - set(merged_pids_all))
+                    live_pid_eds_list = sorted(
+                        {(p, e) for p, e in fact_changed_pid_eds if p not in merged_root_map}
+                        | {(p, e) for e, p, _t in dirty_player_scopes if p not in merged_root_map}
+                    )
                     live_player_scopes_list = sorted(
                         (p, t, e) for e, p, t in dirty_player_scopes if p not in merged_root_map
                     )
