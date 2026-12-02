@@ -3,9 +3,11 @@
 from collections import Counter, defaultdict
 from datetime import date
 import json
+import math
 import os
 from pathlib import Path
 import random
+import re
 import sys
 import tempfile
 import time
@@ -19,6 +21,7 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 from .catalog import (
+    OPTA_EVENTS_RE,
     classify_asset,
     discover_github_assets,
     normalize_country_code,
@@ -2145,6 +2148,115 @@ def _scan_opta_actions_for_omids(
     return present, rows_by_omid, ev_owners
 
 
+def _normalize_opta_comp_code(raw) -> str | None:
+    """Normalize an Opta competition code from `opta_fixtures.parquet` to an `events_<comp>.parquet` slug (PN-72)."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    s = safe_str(raw)
+    if not s:
+        return None
+    s = re.sub(r"[ -]+", "_", s).strip("_")
+    if not s or not OPTA_EVENTS_RE.fullmatch(f"events_{s}.parquet"):
+        return None
+    return s
+
+
+def _scan_opta_fixtures_comp_codes(
+    path: Path,
+    target_omids: set[str],
+) -> dict[str, list[str]]:
+    """Read ONLY `(match_id, competition)` for `target_omids` from `opta_fixtures.parquet` via C++ predicate pushdown (PN-72)."""
+    if not target_omids or not path.is_file():
+        return {}
+    schema_names = set(pq.read_schema(path).names)
+    if "match_id" not in schema_names or "competition" not in schema_names:
+        return {}
+    out: dict[str, list[str]] = defaultdict(list)
+    seen_lower: dict[str, set[str]] = defaultdict(set)
+    for n, cols in _iter_parquet_filtered_batches(path, target_omids, ("match_id", "competition")):
+        mids_col = cols["match_id"]
+        comps_col = cols["competition"]
+        for i in range(n):
+            raw_mid = mids_col[i]
+            if raw_mid is None or isinstance(raw_mid, bool):
+                continue
+            if isinstance(raw_mid, float):
+                omid = str(int(raw_mid)) if (math.isfinite(raw_mid) and raw_mid.is_integer()) else safe_str(raw_mid)
+            else:
+                omid = safe_str(raw_mid)
+            if not omid or omid not in target_omids:
+                continue
+            cc = _normalize_opta_comp_code(comps_col[i])
+            if cc and cc.lower() not in seen_lower[omid]:
+                out[omid].append(cc)
+                seen_lower[omid].add(cc.lower())
+    return dict(out)
+
+
+def _find_local_parquet(directory: Path | None, fname: str) -> Path | None:
+    if directory is None or not directory.is_dir():
+        return None
+    exact = directory / fname
+    if exact.is_file():
+        return exact
+    fl = fname.lower()
+    for cand in directory.iterdir():
+        if cand.is_file() and cand.name.lower() == fl:
+            return cand
+    return None
+
+
+def _resolve_and_scan_opta_parquet(
+    fname: str,
+    scan_fn,
+    *,
+    scratch: Path,
+    allow_remote: bool,
+    token: str | None,
+    remote_cache: dict,
+    explicit_path: Path | None = None,
+    alt_dir: Path | None = None,
+) -> None:
+    from .sync import _materialize_ephemeral
+
+    local_cand = None
+    if explicit_path is not None and Path(explicit_path).is_file():
+        local_cand = Path(explicit_path)
+    else:
+        local_cand = _find_local_parquet(alt_dir, fname) or _find_local_parquet(scratch, fname)
+    if local_cand is not None:
+        try:
+            scan_fn(local_cand)
+        except Exception as exc:
+            _olog("joint_parquet_scan_warn", asset=fname, error=type(exc).__name__, detail=str(exc)[:200])
+        return
+    if not allow_remote:
+        return
+    if "by_name" not in remote_cache:
+        try:
+            assets = discover_github_assets(token=token, releases=("opta-latest",))
+            by_name = {a["name"]: a for a in assets if a.get("release_tag") == "opta-latest"}
+            remote_cache["by_name"] = by_name
+            remote_cache["by_lower"] = {k.lower(): v for k, v in by_name.items()}
+        except Exception as exc:
+            _olog("joint_parquet_discover_warn", error=type(exc).__name__, detail=str(exc)[:200])
+            remote_cache["by_name"] = {}
+            remote_cache["by_lower"] = {}
+    asset = remote_cache["by_name"].get(fname) or remote_cache["by_lower"].get(fname.lower())
+    if asset is None:
+        return
+    tmp_path = None
+    should_del = False
+    try:
+        tmp_path, should_del = _materialize_ephemeral(asset, scratch, token=token)
+        scan_fn(tmp_path)
+    except Exception as exc:
+        _olog("joint_parquet_fetch_warn", asset=fname, error=type(exc).__name__, detail=str(exc)[:200])
+    finally:
+        if should_del and tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 def _load_joint_opta_parquets(
     *,
     scratch: Path,
@@ -2155,11 +2267,10 @@ def _load_joint_opta_parquets(
     opta_events_path: Path | None = None,
     opta_shot_events_path: Path | None = None,
     opta_actions_dir: Path | None = None,
+    remote_cache: dict | None = None,
 ) -> dict:
     """Materialize (on demand, one file at a time, immediate temp cleanup) and predicate-pushdown scan ONLY
     the exact Opta Parquets needed for Pass 1 Case 3 joint matches (PN-70, bounded RAM << 2,500 MiB)."""
-    from .sync import _materialize_ephemeral
-
     out: dict = {
         "ev_present": set(),
         "ev_rows": defaultdict(list),
@@ -2174,61 +2285,7 @@ def _load_joint_opta_parquets(
         return out
 
     token = os.environ.get("GITHUB_TOKEN")
-    remote_by_name: dict[str, dict] | None = None
-    remote_by_lower: dict[str, dict] = {}
-
-    def _get_remote_asset(fname: str) -> dict | None:
-        nonlocal remote_by_name, remote_by_lower
-        if not allow_remote:
-            return None
-        if remote_by_name is None:
-            try:
-                assets = discover_github_assets(token=token, releases=("opta-latest",))
-                remote_by_name = {a["name"]: a for a in assets if a.get("release_tag") == "opta-latest"}
-                remote_by_lower = {k.lower(): v for k, v in remote_by_name.items()}
-            except Exception as exc:
-                _olog("joint_parquet_discover_warn", error=type(exc).__name__, detail=str(exc)[:200])
-                remote_by_name = {}
-                remote_by_lower = {}
-        return remote_by_name.get(fname) or remote_by_lower.get(fname.lower())
-
-    def _find_local_file(directory: Path | None, fname: str) -> Path | None:
-        if directory is None or not directory.is_dir():
-            return None
-        exact = directory / fname
-        if exact.is_file():
-            return exact
-        fl = fname.lower()
-        for cand in directory.iterdir():
-            if cand.is_file() and cand.name.lower() == fl:
-                return cand
-        return None
-
-    def _resolve_and_scan(fname: str, explicit_path: Path | None, scan_fn, *, alt_dir: Path | None = None):
-        local_cand = None
-        if explicit_path is not None and Path(explicit_path).is_file():
-            local_cand = Path(explicit_path)
-        else:
-            local_cand = _find_local_file(alt_dir, fname) or _find_local_file(scratch, fname)
-        if local_cand is not None:
-            try:
-                scan_fn(local_cand)
-            except Exception as exc:
-                _olog("joint_parquet_scan_warn", asset=fname, error=type(exc).__name__, detail=str(exc)[:200])
-            return
-        asset = _get_remote_asset(fname)
-        if asset is None:
-            return
-        tmp_path = None
-        should_del = False
-        try:
-            tmp_path, should_del = _materialize_ephemeral(asset, scratch, token=token)
-            scan_fn(tmp_path)
-        except Exception as exc:
-            _olog("joint_parquet_fetch_warn", asset=fname, error=type(exc).__name__, detail=str(exc)[:200])
-        finally:
-            if should_del and tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
+    rcache = remote_cache if remote_cache is not None else {}
 
     if needed_ev_omids:
         def _do_ev(p: Path):
@@ -2236,7 +2293,10 @@ def _load_joint_opta_parquets(
             out["ev_present"].update(pres)
             for k, v in rmap.items():
                 out["ev_rows"][k].extend(v)
-        _resolve_and_scan("opta_events.parquet", opta_events_path, _do_ev)
+        _resolve_and_scan_opta_parquet(
+            "opta_events.parquet", _do_ev, scratch=scratch, allow_remote=allow_remote,
+            token=token, remote_cache=rcache, explicit_path=opta_events_path,
+        )
 
     if needed_sh_omids:
         def _do_sh(p: Path):
@@ -2246,7 +2306,10 @@ def _load_joint_opta_parquets(
                 out["sh_rows"][k].extend(v)
             for k, v in owners.items():
                 out["sh_ev_owners"][k].update(v)
-        _resolve_and_scan("opta_shot_events.parquet", opta_shot_events_path, _do_sh)
+        _resolve_and_scan_opta_parquet(
+            "opta_shot_events.parquet", _do_sh, scratch=scratch, allow_remote=allow_remote,
+            token=token, remote_cache=rcache, explicit_path=opta_shot_events_path,
+        )
 
     for comp_code in sorted(needed_ma_omids_by_comp.keys()):
         remaining = {
@@ -2268,7 +2331,10 @@ def _load_joint_opta_parquets(
             for k, v in owners.items():
                 out["ma_ev_owners"][k].update(v)
 
-        _resolve_and_scan(fname, explicit_ma, _do_ma, alt_dir=act_dir)
+        _resolve_and_scan_opta_parquet(
+            fname, _do_ma, scratch=scratch, allow_remote=allow_remote,
+            token=token, remote_cache=rcache, explicit_path=explicit_ma, alt_dir=act_dir,
+        )
 
     return out
 
@@ -3122,11 +3188,12 @@ def repair_player_ownership(
     opta_events_path: Path | None = None,
     opta_shot_events_path: Path | None = None,
     opta_actions_dir: Path | None = None,
+    opta_fixtures_path: Path | None = None,
     scratch_dir: Path | None = None,
     calc_conn=None,
     dry_run: bool = False,
 ) -> dict:
-    """Parquet-authoritative player ownership repair & decontamination (PN-51, PN-52, PN-53, PN-69..PN-71)."""
+    """Parquet-authoritative player ownership repair & decontamination (PN-51, PN-52, PN-53, PN-69..PN-72)."""
     got_lock = False
     if not dry_run:
         got_lock = bool(
@@ -3142,6 +3209,7 @@ def repair_player_ownership(
             opta_events_path=opta_events_path,
             opta_shot_events_path=opta_shot_events_path,
             opta_actions_dir=opta_actions_dir,
+            opta_fixtures_path=opta_fixtures_path,
             scratch_dir=scratch_dir,
             calc_conn=calc_conn,
             dry_run=dry_run,
@@ -3162,6 +3230,7 @@ def _repair_player_ownership_impl(
     opta_events_path: Path | None = None,
     opta_shot_events_path: Path | None = None,
     opta_actions_dir: Path | None = None,
+    opta_fixtures_path: Path | None = None,
     scratch_dir: Path | None = None,
     calc_conn=None,
     dry_run: bool = False,
@@ -3756,6 +3825,7 @@ def _repair_player_ownership_impl(
 
                 needed_ev_omids: dict[str, set[str]] = defaultdict(set)
                 needed_sh_omids: dict[str, set[str]] = defaultdict(set)
+                needed_ma_reqs: list[tuple[int, str, set[str]]] = []
                 needed_ma_omids_by_comp: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
                 for plan, victim_okeys, _kh_att, _v_att, joint_sid_mids in plan_joint_meta:
                     if not joint_sid_mids:
@@ -3782,8 +3852,34 @@ def _repair_player_ownership_impl(
                             if pre["needs_sh"]:
                                 needed_sh_omids[omid].update(watch_okeys)
                             if pre["needs_ma"]:
-                                for cc in plan_match_comp_codes.get(int(j_mid), ()):
-                                    needed_ma_omids_by_comp[cc][omid].update(watch_okeys)
+                                needed_ma_reqs.append((int(j_mid), omid, watch_okeys))
+
+                remote_opta_cache: dict = {}
+                if needed_ma_reqs:
+                    # PN-72: Union (match_id, competition) from opta_fixtures.parquet (predicate-pushed to needed_omids)
+                    # alongside core.provider_ids so PitchAPI competitions with 0 Opta provider_ids (e.g. AFCON) resolve.
+                    fx_comp_by_omid: dict[str, list[str]] = {}
+                    fx_omids = {omid for _jm, omid, _wk in needed_ma_reqs}
+                    _resolve_and_scan_opta_parquet(
+                        "opta_fixtures.parquet",
+                        lambda p: fx_comp_by_omid.update(_scan_opta_fixtures_comp_codes(p, fx_omids)),
+                        scratch=scratch,
+                        allow_remote=allow_remote_joint,
+                        token=os.environ.get("GITHUB_TOKEN"),
+                        remote_cache=remote_opta_cache,
+                        explicit_path=opta_fixtures_path,
+                        alt_dir=(Path(opta_actions_dir) if opta_actions_dir is not None else None),
+                    )
+                    for j_mid, omid, _wk in needed_ma_reqs:
+                        existing_codes = plan_match_comp_codes[j_mid]
+                        existing_lower = {c.lower() for c in existing_codes}
+                        for cc in fx_comp_by_omid.get(omid, ()):
+                            if cc.lower() not in existing_lower:
+                                existing_codes.append(cc)
+                                existing_lower.add(cc.lower())
+                    for j_mid, omid, watch_okeys in needed_ma_reqs:
+                        for cc in plan_match_comp_codes.get(j_mid, ()):
+                            needed_ma_omids_by_comp[cc][omid].update(watch_okeys)
 
                 if needed_ev_omids or needed_sh_omids or needed_ma_omids_by_comp:
                     joint_pq_data = _load_joint_opta_parquets(
@@ -3795,6 +3891,7 @@ def _repair_player_ownership_impl(
                         opta_events_path=opta_events_path,
                         opta_shot_events_path=opta_shot_events_path,
                         opta_actions_dir=opta_actions_dir,
+                        remote_cache=remote_opta_cache,
                     )
                     _olog(
                         "joint_parquets_loaded",
