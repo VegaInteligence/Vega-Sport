@@ -3430,6 +3430,169 @@ class PannaPhase3AndTrack3E2ETest(unittest.TestCase):
             self.assertEqual(self.db.execute("SELECT revision FROM core.matches WHERE id = %s", (m_pa,)).fetchone()[0], rev_pa1, "Preserved PitchAPI no-op replay MUST NOT bump revision!")
             self.assertEqual(self.db.execute("SELECT count(*) FROM ops.dirty_scopes").fetchone()[0], 0, "Preserved PitchAPI no-op replay MUST enqueue 0 dirty_scopes!")
 
+    def test_r11_final_2_audit_fixes_e2e(self):
+        """R11 E2E verification for the 2 Round 10 Pass 6 audit fixes (#282):
+        26a. R10-P1-1: Multi-player legacy phantom_pms: journal replay tracks per-(match_id, root_pid)
+             coverage (so p7 matching lineup_players NEVER short-circuits p8's agg.player_season_stats
+             pinpoint or p9's team_scopes fallback!) and multi-player not-j_mids legacy journal
+             tracks per-(ed, root_pid) coverage instead of gating on `if not entry_p_scopes:`.
+        26b. R10-P1-2: Pass 6 full-edition live-player purge on competition_season_id + team_id tables
+             runs live_pid_eds_full_list BEFORE season_id so a full journal in ed_a + scoped journal
+             for (ed_b, p7, t1) preserves untouched (ed_b, p7, t2) in agg.player_season_stats and
+             agg.player_list_teams; and multi-season uncovered_full_ps is keyed by (p, s) so a known
+             edition in 2025 NEVER shadows an edition-less full journal in 2024!
+        """
+        self._reset_data()
+        seed = self._seed_pitchapi_world()
+        from vega.panna import ownership
+
+        ed_a = seed["cs_ligue1"]
+        comp_cup = self.db.execute("INSERT INTO core.competitions(name,kind,country_code) VALUES ('R11 Cup','cup','FRA') RETURNING id").fetchone()[0]
+        ed_b = self.db.execute("INSERT INTO core.competition_seasons(competition_id,season_id) VALUES (%s,2025) RETURNING id", (comp_cup,)).fetchone()[0]
+        self.db.execute("INSERT INTO core.seasons(id, label) VALUES (2024, '2024/2025') ON CONFLICT DO NOTHING")
+        ed_2024 = self.db.execute("INSERT INTO core.competition_seasons(competition_id,season_id) VALUES (%s,2024) RETURNING id", (comp_cup,)).fetchone()[0]
+        t1, t2 = seed["t_psg"], seed["t_om"]
+        self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('team','opta','ot_r11_1',%s,true),('team','opta','ot_r11_2',%s,true)", (t1, t2))
+
+        with tempfile.TemporaryDirectory() as td:
+            p_anc = self.db.execute("INSERT INTO core.players(name) VALUES ('R11 Anchor') RETURNING id").fetchone()[0]
+            self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('player','opta','op_r11_anc',%s,true)", (p_anc,))
+            m_anc = self.db.execute(
+                "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-12-01','finished',%s,%s,1,0,'opta') RETURNING id",
+                (ed_a, t1, t2),
+            ).fetchone()[0]
+            self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('match','opta','om_r11_anc',%s,true)", (m_anc,))
+            p_bio = Path(td) / "bios_r11.parquet"
+            p_lu = Path(td) / "lu_r11.parquet"
+            _write_parquet(p_bio, {"player_id": ["op_r11_anc"], "player_name": ["R11 Anchor"]})
+            _write_parquet(p_lu, {"match_id": ["om_r11_anc"], "team_id": ["ot_r11_1"], "player_id": ["op_r11_anc"], "player_name": ["R11 Anchor"], "shirt_number": [9], "is_starter": [True], "minutes_played": [90]})
+
+            # 26a. R10-P1-1: Legacy multi-player phantom_pms: with p7 in lineup_players (t1) AND p8 ONLY in
+            # stale agg.player_season_stats (t2) in the SAME match m_ph (plus p_no_m2 in a not-j_mids legacy row)!
+            p7 = self.db.execute("INSERT INTO core.players(name) VALUES ('R11 P7 Lineup') RETURNING id").fetchone()[0]
+            p8 = self.db.execute("INSERT INTO core.players(name) VALUES ('R11 P8 AggOnly') RETURNING id").fetchone()[0]
+            p9 = self.db.execute("INSERT INTO core.players(name) VALUES ('R11 P9 Uncovered') RETURNING id").fetchone()[0]
+            m_ph = self.db.execute(
+                "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-12-02','finished',%s,%s,2,1,'opta') RETURNING id",
+                (ed_a, t1, t2),
+            ).fetchone()[0]
+            self.db.execute("INSERT INTO core.lineup_players(season_id,match_id,team_id,player_id,is_starter,shirt_number) VALUES (2025,%s,%s,%s,true,7)", (m_ph, t1, p7))
+            self.db.execute(
+                """INSERT INTO agg.player_season_stats(player_id, team_id, competition_season_id, season_id, appearances, starts, minutes)
+                   VALUES (%s, %s, %s, 2025, 1, 1, 90),
+                          (%s, %s, %s, 2025, 1, 0, 12),
+                          (%s, %s, %s, 2025, 4, 4, 360)""",
+                (p7, t1, ed_a, p8, t2, ed_a, p8, t2, ed_b),
+            )
+            self.db.execute(
+                """INSERT INTO ops.panna_sync_state(release_tag, asset_name, status, checkpoint)
+                   VALUES (%s, 'phantom_pms:r11_multi', 'pending', %s)""",
+                (ownership._AGG_PENDING_TAG, json.dumps({"pids": [p7, p8], "eds": [ed_a], "mids": [m_ph], "seasons": [2025]})),
+            )
+            # Also test not-j_mids multi-player legacy row where p7 has core appearance in ed_a and p9 has ONLY agg row in ed_a!
+            self.db.execute(
+                "INSERT INTO agg.player_season_stats(player_id, team_id, competition_season_id, season_id, appearances, starts, minutes) VALUES (%s, %s, %s, 2025, 2, 2, 180)",
+                (p9, t2, ed_a),
+            )
+            self.db.execute(
+                """INSERT INTO ops.panna_sync_state(release_tag, asset_name, status, checkpoint)
+                   VALUES (%s, 'phantom_pms:r11_no_mids', 'pending', %s)""",
+                (ownership._AGG_PENDING_TAG, json.dumps({"pids": [p7, p9], "eds": [ed_a], "seasons": [2025]})),
+            )
+            # Also test multi-player legacy row where p7 matches lineup_players AND p10 has neither core nor agg -> team_scopes fallback MUST fire!
+            p10 = self.db.execute("INSERT INTO core.players(name) VALUES ('R11 P10 EdgeFallback') RETURNING id").fetchone()[0]
+            m_ph2 = self.db.execute(
+                "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-12-03','finished',%s,%s,0,0,'opta') RETURNING id",
+                (ed_b, t1, t2),
+            ).fetchone()[0]
+            self.db.execute("INSERT INTO core.lineup_players(season_id,match_id,team_id,player_id,is_starter,shirt_number) VALUES (2025,%s,%s,%s,true,7)", (m_ph2, t1, p7))
+            self.db.execute(
+                """INSERT INTO ops.panna_sync_state(release_tag, asset_name, status, checkpoint)
+                   VALUES (%s, 'phantom_pms:r11_multi_fallback', 'pending', %s)""",
+                (ownership._AGG_PENDING_TAG, json.dumps({"pids": [p7, p10], "eds": [ed_b], "mids": [m_ph2], "seasons": [2025]})),
+            )
+            self.db.execute("DELETE FROM ops.dirty_scopes")
+            rep_a = ownership.repair_player_ownership(self.db, opta_players_path=p_bio, opta_lineups_path=p_lu, calc_conn=self.db, dry_run=False)
+            self.assertEqual(rep_a["status"], "ok")
+            ds_a = self.db.execute("SELECT scope_kind::text, player_id, team_id, competition_season_id FROM ops.dirty_scopes ORDER BY scope_kind, player_id NULLS FIRST, team_id").fetchall()
+            self.assertFalse(any(r[0] == "competition_season" for r in ds_a), f"Legacy multi-player phantom_pms MUST NEVER promote to competition_season! got {ds_a}")
+            self.assertIn(("player_season", p7, t1, ed_a), ds_a, f"Expected p7 queued! got {ds_a}")
+            self.assertIn(("player_season", p8, t2, ed_a), ds_a, f"p7 matching lineup_players MUST NOT skip p8 agg pinpoint! got {ds_a}")
+            self.assertIn(("player_season", p9, t2, ed_a), ds_a, f"p7 matching core in not-j_mids branch MUST NOT skip p9 agg fallback! got {ds_a}")
+            self.assertIn(("team_season", None, t1, ed_b), ds_a, f"Uncovered p10 in m_ph2 MUST trigger home team_season fallback even though p7 matched! got {ds_a}")
+            self.assertIn(("team_season", None, t2, ed_b), ds_a, f"Uncovered p10 in m_ph2 MUST trigger away team_season fallback even though p7 matched! got {ds_a}")
+            p8_left = self.db.execute("SELECT competition_season_id, team_id FROM agg.player_season_stats WHERE player_id = %s", (p8,)).fetchall()
+            self.assertEqual(p8_left, [(ed_b, t2)], f"p8 stale (ed_a, t2) MUST be purged while preserving (ed_b, t2)! got {p8_left}")
+            self.assertEqual(self.db.execute("SELECT count(*) FROM agg.player_season_stats WHERE player_id = %s AND competition_season_id = %s", (p9, ed_a)).fetchone()[0], 0)
+
+            # 26b. R10-P1-2: Full journal for p_mix in ed_a + scoped journal for (ed_b, p_mix, t1) in season_id=2025
+            # MUST delete (ed_a, p_mix, t1) and (ed_b, p_mix, t1) while PRESERVING untouched (ed_b, p_mix, t2)!
+            # AND a multi-season full journal with eds=[ed_a] (2025) + pid_seasons=[[p_mix, 2024], [p_mix, 2025]]
+            # MUST still purge 2024 (ed_2024) because uncovered_full_ps is keyed by (p, s), not just p!
+            p_mix = self.db.execute("INSERT INTO core.players(name) VALUES ('R11 Mixed Full+Scoped') RETURNING id").fetchone()[0]
+            self.db.execute(
+                """INSERT INTO agg.player_season_stats(player_id, team_id, competition_season_id, season_id, appearances, starts, minutes)
+                   VALUES (%s, %s, %s, 2025, 10, 10, 900),
+                          (%s, %s, %s, 2025, 6, 6, 540),
+                          (%s, %s, %s, 2025, 8, 8, 720),
+                          (%s, %s, %s, 2024, 5, 5, 450)""",
+                (p_mix, t1, ed_a, p_mix, t1, ed_b, p_mix, t2, ed_b, p_mix, t1, ed_2024),
+            )
+            self.db.execute(
+                """INSERT INTO agg.player_list_teams(competition_season_id, player_id, team_id, season_id, first_order)
+                   VALUES (%s, %s, %s, 2025, 1),
+                          (%s, %s, %s, 2025, 1),
+                          (%s, %s, %s, 2025, 2),
+                          (%s, %s, %s, 2024, 1)""",
+                (ed_a, p_mix, t1, ed_b, p_mix, t1, ed_b, p_mix, t2, ed_2024, p_mix, t1),
+            )
+            self.db.execute(
+                """INSERT INTO agg.player_list_positions(competition_season_id, player_id, position_number, season_id, minutes, first_order)
+                   VALUES (%s, %s, 9, 2025, 900, 1),
+                          (%s, %s, 9, 2025, 540, 1),
+                          (%s, %s, 9, 2024, 450, 1)""",
+                (ed_a, p_mix, ed_b, p_mix, ed_2024, p_mix),
+            )
+            self.db.execute(
+                """INSERT INTO ops.panna_sync_state(release_tag, asset_name, status, checkpoint)
+                   VALUES (%s, 'p1:r11_full_ed_a', 'pending', %s),
+                          (%s, 'phantom_pms:r11_scoped_ed_b_t1', 'pending', %s)""",
+                (
+                    ownership._AGG_PENDING_TAG,
+                    json.dumps({"pids": [p_mix], "eds": [ed_a], "seasons": [2024, 2025], "pid_seasons": [[p_mix, 2024], [p_mix, 2025]]}),
+                    ownership._AGG_PENDING_TAG,
+                    json.dumps({"scoped_only": True, "pids": [p_mix], "eds": [ed_b], "seasons": [2025], "pid_seasons": [[p_mix, 2025]], "player_scopes": [[ed_b, p_mix, t1]]}),
+                ),
+            )
+            self.db.execute("DELETE FROM ops.dirty_scopes")
+            rep_b = ownership.repair_player_ownership(self.db, opta_players_path=p_bio, opta_lineups_path=p_lu, calc_conn=self.db, dry_run=False)
+            self.assertEqual(rep_b["status"], "ok")
+            pss_mix = self.db.execute(
+                "SELECT competition_season_id, team_id, appearances FROM agg.player_season_stats WHERE player_id = %s ORDER BY competition_season_id, team_id",
+                (p_mix,),
+            ).fetchall()
+            self.assertEqual(
+                pss_mix,
+                [(ed_b, t2, 8)],
+                f"Full journal (ed_a, 2024+2025) + scoped (ed_b, t1) MUST preserve untouched (ed_b, t2) AND purge ed_a, (ed_b, t1), and uncovered 2024! got {pss_mix}",
+            )
+            plt_mix = self.db.execute(
+                "SELECT competition_season_id, team_id FROM agg.player_list_teams WHERE player_id = %s ORDER BY competition_season_id, team_id",
+                (p_mix,),
+            ).fetchall()
+            self.assertEqual(plt_mix, [(ed_b, t2)], f"agg.player_list_teams MUST preserve untouched (ed_b, t2) and purge ed_2024! got {plt_mix}")
+            plp_mix = self.db.execute(
+                "SELECT competition_season_id FROM agg.player_list_positions WHERE player_id = %s",
+                (p_mix,),
+            ).fetchall()
+            self.assertEqual(plp_mix, [], f"agg.player_list_positions MUST purge ed_a, ed_b, AND uncovered 2024 (ed_2024)! got {plp_mix}")
+            ds_mix = self.db.execute("SELECT scope_kind::text, player_id, team_id, competition_season_id FROM ops.dirty_scopes ORDER BY scope_kind, competition_season_id, player_id NULLS FIRST, team_id NULLS FIRST").fetchall()
+            self.assertEqual(
+                ds_mix,
+                [("competition_season", None, None, ed_a), ("player_season", p_mix, t1, ed_b)],
+                f"Expected competition_season(ed_a) + player_season(ed_b, p_mix, t1)! got {ds_mix}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

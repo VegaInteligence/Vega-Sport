@@ -7613,10 +7613,32 @@ def _repair_player_ownership_impl(
                         entry_t_scopes.add((int(pair[0]), int(pair[1])))
 
                 if is_scoped_asset and not entry_p_scopes and not entry_t_scopes:
-                    # Legacy pre-R9 scoped row missing stored player_scopes/team_scopes: derive exact
-                    # scoped targets from core appearances (PMS U LP U PMA) + core.matches team_scopes fallback!
-                    resolved_pids = sorted({int(merged_root_map.get(p, p)) for p in j_pids} | set(j_pids))
-                    covered_mids: set[int] = set()
+                    # R9-P0-1 + R10-P1-1: Legacy pre-R9 scoped row missing stored player_scopes/team_scopes:
+                    # derive exact scoped targets with per-(match_id, root_pid) & per-(ed, root_pid) coverage
+                    # so one player matching PMS/LP/PMA NEVER short-circuits another player in the same match/edition!
+                    root_pids = sorted({int(merged_root_map.get(p, p)) for p in j_pids})
+                    root_to_aliases: dict[int, set[int]] = defaultdict(set)
+                    for p in j_pids:
+                        rp = int(merged_root_map.get(p, p))
+                        root_to_aliases[rp].add(rp)
+                        root_to_aliases[rp].add(int(p))
+                    resolved_pids = sorted(set(root_pids) | set(j_pids))
+                    raw_pm_legacy = [
+                        (int(pm_pair[1]), int(merged_root_map.get(int(pm_pair[0]), int(pm_pair[0]))))
+                        for pm_pair in (data.get("pid_mids") or ())
+                        if isinstance(pm_pair, (list, tuple)) and len(pm_pair) == 2
+                    ]
+                    target_mid_roots: list[tuple[int, int]] = (
+                        sorted(set(raw_pm_legacy))
+                        if raw_pm_legacy
+                        else [(m, rp) for m in j_mids for rp in root_pids]
+                    )
+                    if raw_pm_legacy and j_mids and root_pids:
+                        covered_target_mids = {m for m, _rp in target_mid_roots}
+                        for extra_m in sorted(set(j_mids) - covered_target_mids):
+                            for rp in root_pids:
+                                target_mid_roots.append((extra_m, rp))
+                    covered_mid_pids: set[tuple[int, int]] = set()
                     if j_mids and resolved_pids:
                         for mid_r, ed_r, pid_r, tid_r in conn.execute(
                             """SELECT DISTINCT m.id, m.competition_season_id, a.player_id, a.team_id
@@ -7634,9 +7656,16 @@ def _repair_player_ownership_impl(
                                  AND a.team_id IS NOT NULL""",
                             (j_mids, resolved_pids),
                         ).fetchall():
-                            entry_p_scopes.add((int(ed_r), int(merged_root_map.get(int(pid_r), int(pid_r))), int(tid_r)))
-                            covered_mids.add(int(mid_r))
-                    uncovered_mids = [m for m in j_mids if m not in covered_mids]
+                            rp_r = int(merged_root_map.get(int(pid_r), int(pid_r)))
+                            entry_p_scopes.add((int(ed_r), rp_r, int(tid_r)))
+                            covered_mid_pids.add((int(mid_r), rp_r))
+                    uncovered_pairs = [
+                        (m, rp) for m, rp in target_mid_roots if (m, rp) not in covered_mid_pids
+                    ]
+                    uncovered_mids = sorted(
+                        {m for m, _rp in uncovered_pairs}
+                        | (set(j_mids) if not target_mid_roots else set())
+                    )
                     if uncovered_mids:
                         unc_meta = conn.execute(
                             """SELECT id, competition_season_id, home_team_id, away_team_id
@@ -7644,17 +7673,24 @@ def _repair_player_ownership_impl(
                                WHERE id = ANY(%s) AND competition_season_id IS NOT NULL""",
                             (uncovered_mids,),
                         ).fetchall()
+                        unc_meta_by_mid = {
+                            int(mid_u): (int(ed_u), ht_u, at_u)
+                            for mid_u, ed_u, ht_u, at_u in unc_meta
+                        }
                         # For legacy phantom_pms: rows whose sole PMS row in j_mids was already purged,
-                        # pinpoint the exact club among the match's participating clubs before falling back to team_scopes!
-                        if str(asset_name).startswith("phantom_pms:") and resolved_pids and unc_meta:
-                            cand_ed_tids = sorted({
-                                (int(ed_u), int(tid_u))
-                                for _mid_u, ed_u, ht_u, at_u in unc_meta
+                        # pinpoint exact (ed, root_pid, tid) per uncovered (mid, root_pid) pair!
+                        if str(asset_name).startswith("phantom_pms:") and uncovered_pairs and unc_meta_by_mid:
+                            cand_ed_pid_tids = sorted({
+                                (ed_u, int(ap), int(tid_u))
+                                for m_u, rp_u in uncovered_pairs
+                                if m_u in unc_meta_by_mid
+                                for ed_u, ht_u, at_u in (unc_meta_by_mid[m_u],)
                                 for tid_u in (ht_u, at_u)
                                 if tid_u is not None
+                                for ap in root_to_aliases.get(rp_u, {rp_u})
                             })
-                            if cand_ed_tids:
-                                matched_ed_tids: set[tuple[int, int]] = set()
+                            if cand_ed_pid_tids:
+                                matched_ed_pid_tids: set[tuple[int, int, int]] = set()
                                 for ed_r, pid_r, tid_r in conn.execute(
                                     """SELECT DISTINCT m.competition_season_id, a.player_id, a.team_id
                                        FROM core.matches m
@@ -7665,34 +7701,52 @@ def _repair_player_ownership_impl(
                                          UNION ALL
                                          SELECT season_id, match_id, player_id, team_id FROM core.player_match_advanced
                                        ) a ON a.season_id = m.season_id AND a.match_id = m.id
-                                       JOIN unnest(%s::integer[], %s::integer[]) AS ct(ed, tid)
-                                         ON ct.ed = m.competition_season_id AND ct.tid = a.team_id
-                                       WHERE a.player_id = ANY(%s)""",
-                                    ([x[0] for x in cand_ed_tids], [x[1] for x in cand_ed_tids], resolved_pids),
+                                       JOIN unnest(%s::integer[], %s::integer[], %s::integer[]) AS ct(ed, pid, tid)
+                                         ON ct.ed = m.competition_season_id AND ct.pid = a.player_id AND ct.tid = a.team_id""",
+                                    (
+                                        [x[0] for x in cand_ed_pid_tids],
+                                        [x[1] for x in cand_ed_pid_tids],
+                                        [x[2] for x in cand_ed_pid_tids],
+                                    ),
                                 ).fetchall():
-                                    entry_p_scopes.add((int(ed_r), int(merged_root_map.get(int(pid_r), int(pid_r))), int(tid_r)))
-                                    matched_ed_tids.add((int(ed_r), int(tid_r)))
+                                    rp_r = int(merged_root_map.get(int(pid_r), int(pid_r)))
+                                    entry_p_scopes.add((int(ed_r), rp_r, int(tid_r)))
+                                    matched_ed_pid_tids.add((int(ed_r), rp_r, int(tid_r)))
                                 if can_del_agg:
                                     for ed_r, pid_r, tid_r in agg_target.execute(
                                         """SELECT DISTINCT pss.competition_season_id, pss.player_id, pss.team_id
                                            FROM agg.player_season_stats pss
-                                           JOIN unnest(%s::integer[], %s::integer[]) AS ct(ed, tid)
-                                             ON ct.ed = pss.competition_season_id AND ct.tid = pss.team_id
-                                           WHERE pss.player_id = ANY(%s)""",
-                                        ([x[0] for x in cand_ed_tids], [x[1] for x in cand_ed_tids], resolved_pids),
+                                           JOIN unnest(%s::integer[], %s::integer[], %s::integer[]) AS ct(ed, pid, tid)
+                                             ON ct.ed = pss.competition_season_id AND ct.pid = pss.player_id AND ct.tid = pss.team_id""",
+                                        (
+                                            [x[0] for x in cand_ed_pid_tids],
+                                            [x[1] for x in cand_ed_pid_tids],
+                                            [x[2] for x in cand_ed_pid_tids],
+                                        ),
                                     ).fetchall():
-                                        entry_p_scopes.add((int(ed_r), int(merged_root_map.get(int(pid_r), int(pid_r))), int(tid_r)))
-                                        matched_ed_tids.add((int(ed_r), int(tid_r)))
-                                for mid_u, ed_u, ht_u, at_u in unc_meta:
-                                    if any((int(ed_u), int(t)) in matched_ed_tids for t in (ht_u, at_u) if t is not None):
-                                        covered_mids.add(int(mid_u))
+                                        rp_r = int(merged_root_map.get(int(pid_r), int(pid_r)))
+                                        entry_p_scopes.add((int(ed_r), rp_r, int(tid_r)))
+                                        matched_ed_pid_tids.add((int(ed_r), rp_r, int(tid_r)))
+                                for m_u, rp_u in uncovered_pairs:
+                                    meta_u = unc_meta_by_mid.get(m_u)
+                                    if not meta_u:
+                                        continue
+                                    ed_u, ht_u, at_u = meta_u
+                                    if any((ed_u, rp_u, int(t)) in matched_ed_pid_tids for t in (ht_u, at_u) if t is not None):
+                                        covered_mid_pids.add((m_u, rp_u))
+                        still_uncovered_mids = {
+                            m_u for m_u, rp_u in uncovered_pairs if (m_u, rp_u) not in covered_mid_pids
+                        }
+                        if not target_mid_roots:
+                            still_uncovered_mids.update(unc_meta_by_mid.keys())
                         for mid_u, ed_u, ht_u, at_u in unc_meta:
-                            if int(mid_u) in covered_mids:
+                            if int(mid_u) not in still_uncovered_mids:
                                 continue
                             for tid_u in (ht_u, at_u):
                                 if tid_u is not None:
                                     entry_t_scopes.add((int(ed_u), int(tid_u)))
                     elif not j_mids and j_eds and resolved_pids:
+                        covered_ed_roots: set[tuple[int, int]] = set()
                         for ed_r, pid_r, tid_r in conn.execute(
                             """SELECT DISTINCT m.competition_season_id, a.player_id, a.team_id
                                FROM core.matches m
@@ -7708,17 +7762,30 @@ def _repair_player_ownership_impl(
                                  AND a.team_id IS NOT NULL""",
                             (j_eds, resolved_pids),
                         ).fetchall():
-                            entry_p_scopes.add((int(ed_r), int(merged_root_map.get(int(pid_r), int(pid_r))), int(tid_r)))
-                        if not entry_p_scopes and can_del_agg:
+                            rp_r = int(merged_root_map.get(int(pid_r), int(pid_r)))
+                            entry_p_scopes.add((int(ed_r), rp_r, int(tid_r)))
+                            covered_ed_roots.add((int(ed_r), rp_r))
+                        unc_ed_ap_pairs = sorted({
+                            (int(ed_c), int(ap))
+                            for ed_c in j_eds
+                            for rp_c in root_pids
+                            if (int(ed_c), rp_c) not in covered_ed_roots
+                            for ap in root_to_aliases.get(rp_c, {rp_c})
+                        })
+                        if unc_ed_ap_pairs and can_del_agg:
                             for ed_r, pid_r, tid_r in agg_target.execute(
-                                """SELECT DISTINCT competition_season_id, player_id, team_id
-                                   FROM agg.player_season_stats
-                                   WHERE competition_season_id = ANY(%s) AND player_id = ANY(%s)""",
-                                (j_eds, resolved_pids),
+                                """SELECT DISTINCT pss.competition_season_id, pss.player_id, pss.team_id
+                                   FROM agg.player_season_stats pss
+                                   JOIN unnest(%s::integer[], %s::integer[]) AS ct(ed, pid)
+                                     ON ct.ed = pss.competition_season_id AND ct.pid = pss.player_id""",
+                                ([x[0] for x in unc_ed_ap_pairs], [x[1] for x in unc_ed_ap_pairs]),
                             ).fetchall():
-                                entry_p_scopes.add((int(ed_r), int(merged_root_map.get(int(pid_r), int(pid_r))), int(tid_r)))
+                                rp_r = int(merged_root_map.get(int(pid_r), int(pid_r)))
+                                entry_p_scopes.add((int(ed_r), rp_r, int(tid_r)))
 
                 fact_changed_pids.update(j_pids)
+                if entry_p_scopes:
+                    fact_changed_pids.update(jp_s for _je_s, jp_s, _jt_s in entry_p_scopes)
                 dirty_eds_all.update(j_eds)
                 dirty_player_scopes.update(entry_p_scopes)
                 dirty_team_scopes.update(entry_t_scopes)
@@ -8386,7 +8453,28 @@ def _repair_player_ownership_impl(
                     live_pid_eds_full_list = sorted(
                         (p, e) for p, e in fact_changed_pid_eds_full if p not in merged_root_map
                     )
-                    live_pid_eds_full_pids = {p for p, _e in live_pid_eds_full_list}
+                    # R10-P1-2: Resolve edition -> season_id once so edition-scoped full journals NEVER widen
+                    # into other editions in the same season_id, while edition-less seasons in multi-season
+                    # full journals remain uncovered by (p, s) rather than shadowed by another season's edition!
+                    ed_to_season_full: dict[int, int] = {}
+                    if live_pid_eds_full_list:
+                        ed_ids_full = sorted({e for _p, e in live_pid_eds_full_list})
+                        ed_to_season_full = {
+                            int(e): int(s)
+                            for e, s in conn.execute(
+                                "SELECT id, season_id FROM core.competition_seasons WHERE id = ANY(%s)",
+                                (ed_ids_full,),
+                            ).fetchall()
+                        }
+                    covered_full_pid_seasons = {
+                        (p, ed_to_season_full[e])
+                        for p, e in live_pid_eds_full_list
+                        if e in ed_to_season_full
+                    }
+                    uncovered_full_ps = [
+                        (p, s) for p, s in live_pid_seasons_full_list
+                        if (p, s) not in covered_full_pid_seasons
+                    ]
                     live_player_scopes_list = sorted(
                         (p, t, e) for e, p, t in dirty_player_scopes if p not in merged_root_map
                     )
@@ -8550,7 +8638,11 @@ def _repair_player_ownership_impl(
                                     else:
                                         summary["agg_rows_deleted"] += int(del_cnt or 0)
                             elif "competition_season_id" in tcols and "team_id" in tcols:
-                                # R9-P1-1: Scoped-only targets purge strictly by (player_id, team_id, competition_season_id)!
+                                # R9-P1-1 + R10-P1-2:
+                                # 1) Scoped-only targets purge strictly by (player_id, team_id, competition_season_id).
+                                # 2) Full-edition targets purge by (player_id, competition_season_id) FIRST — NEVER
+                                #    widening into untouched clubs in other editions of the same season_id!
+                                # 3) Only edition-less (player_id, season_id) pairs in uncovered_full_ps fall back to season_id.
                                 if live_player_scopes_list:
                                     l_pte_w = sql.SQL(
                                         "(t.{c}, t.team_id, t.competition_season_id) IN (SELECT * FROM unnest(%s::integer[], %s::integer[], %s::integer[]))"
@@ -8567,24 +8659,7 @@ def _repair_player_ownership_impl(
                                             agg_chunks_failed = True
                                         else:
                                             summary["agg_rows_deleted"] += int(del_cnt or 0)
-                                # Full-edition Phase 2 targets (Passes 1-4 + non-scoped journal rows) retain full cleanup!
-                                if "season_id" in tcols and live_pid_seasons_full_list:
-                                    l_sid_f_w = sql.SQL(
-                                        "(t.{c}, t.season_id) IN (SELECT * FROM unnest(%s::integer[], %s::smallint[]))"
-                                    ).format(c=col_id)
-                                    for c_idx, ps_chunk in enumerate(_chunked(live_pid_seasons_full_list, p6_chunk_sz)):
-                                        def _tx_l_sid_f(_chunk=ps_chunk, _s=sch_id, _t=tbl_id, _pks=tbl_pk_cols, _w=l_sid_f_w):
-                                            return _delete_agg_pk_ordered(
-                                                agg_target, _s, _t, "t", _pks, _w,
-                                                ([x[0] for x in _chunk], [x[1] for x in _chunk]),
-                                            )
-
-                                        ok_tx, del_cnt = _run_agg_tx_with_retry(agg_target, _tx_l_sid_f, label=f"{tbl}:live_sid_full:{c_idx}")
-                                        if not ok_tx:
-                                            agg_chunks_failed = True
-                                        else:
-                                            summary["agg_rows_deleted"] += int(del_cnt or 0)
-                                elif live_pid_eds_full_list:
+                                if live_pid_eds_full_list:
                                     l_ed_f_w = sql.SQL(
                                         "(t.{c}, t.competition_season_id) IN (SELECT * FROM unnest(%s::integer[], %s::integer[]))"
                                     ).format(c=col_id)
@@ -8600,7 +8675,23 @@ def _repair_player_ownership_impl(
                                             agg_chunks_failed = True
                                         else:
                                             summary["agg_rows_deleted"] += int(del_cnt or 0)
-                                elif live_changed_pids_full and dirty_eds_full_list:
+                                if "season_id" in tcols and uncovered_full_ps:
+                                    l_sid_f_w = sql.SQL(
+                                        "(t.{c}, t.season_id) IN (SELECT * FROM unnest(%s::integer[], %s::smallint[]))"
+                                    ).format(c=col_id)
+                                    for c_idx, ps_chunk in enumerate(_chunked(uncovered_full_ps, p6_chunk_sz)):
+                                        def _tx_l_sid_f(_chunk=ps_chunk, _s=sch_id, _t=tbl_id, _pks=tbl_pk_cols, _w=l_sid_f_w):
+                                            return _delete_agg_pk_ordered(
+                                                agg_target, _s, _t, "t", _pks, _w,
+                                                ([x[0] for x in _chunk], [x[1] for x in _chunk]),
+                                            )
+
+                                        ok_tx, del_cnt = _run_agg_tx_with_retry(agg_target, _tx_l_sid_f, label=f"{tbl}:live_sid_full:{c_idx}")
+                                        if not ok_tx:
+                                            agg_chunks_failed = True
+                                        else:
+                                            summary["agg_rows_deleted"] += int(del_cnt or 0)
+                                if not live_pid_eds_full_list and not uncovered_full_ps and live_changed_pids_full and dirty_eds_full_list:
                                     l_ed_fb_w = sql.SQL(
                                         "t.{c} = ANY(%s) AND t.competition_season_id = ANY(%s)"
                                     ).format(c=col_id)
@@ -8616,9 +8707,9 @@ def _repair_player_ownership_impl(
                                         else:
                                             summary["agg_rows_deleted"] += int(del_cnt or 0)
                             elif "competition_season_id" in tcols:
-                                # R9-P1-1: Edition-scoped tables (e.g. agg.player_list_editions/positions,
+                                # R9-P1-1 + R10-P1-2: Edition-scoped tables (e.g. agg.player_list_editions/positions,
                                 # agg.player_season_positions/heatmaps, agg.player_grade_editions) delete strictly
-                                # by (player_id, competition_season_id) — NEVER wiping unrelated editions in season_id!
+                                # by (player_id, competition_season_id) + (p, s)-keyed uncovered_full_ps!
                                 if live_pid_eds_list:
                                     l_ed_w = sql.SQL(
                                         "(t.{c}, t.competition_season_id) IN (SELECT * FROM unnest(%s::integer[], %s::integer[]))"
@@ -8635,9 +8726,6 @@ def _repair_player_ownership_impl(
                                             agg_chunks_failed = True
                                         else:
                                             summary["agg_rows_deleted"] += int(del_cnt or 0)
-                                uncovered_full_ps = [
-                                    (p, s) for p, s in live_pid_seasons_full_list if p not in live_pid_eds_full_pids
-                                ]
                                 if "season_id" in tcols and uncovered_full_ps:
                                     l_sid_uf_w = sql.SQL(
                                         "(t.{c}, t.season_id) IN (SELECT * FROM unnest(%s::integer[], %s::smallint[]))"
@@ -8654,7 +8742,7 @@ def _repair_player_ownership_impl(
                                             agg_chunks_failed = True
                                         else:
                                             summary["agg_rows_deleted"] += int(del_cnt or 0)
-                                elif not live_pid_eds_list and live_changed_pids_full and dirty_eds_full_list:
+                                if not live_pid_eds_list and not uncovered_full_ps and live_changed_pids_full and dirty_eds_full_list:
                                     l_ed_fb_w = sql.SQL(
                                         "t.{c} = ANY(%s) AND t.competition_season_id = ANY(%s)"
                                     ).format(c=col_id)
