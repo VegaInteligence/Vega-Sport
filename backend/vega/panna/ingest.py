@@ -2364,13 +2364,14 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
     ]
     total_rows = 0
     written = 0
-    # P1-7 + R2-P1-4b + R4-P1-5: Deduplicate per (sid, vmid, vpid) (matching opta_player_xmetrics PK)
-    # keeping last row's team_id and metrics BEFORE summing into team_xg, AND track revoked
-    # (sid, vmid, prev_vtid) keys so Opta replays clearing a team's last contributor reset stale team_match_stats!
+    # P1-7 + R2-P1-4b + R4-P1-5 + R5-P1-2: Deduplicate per (sid, vmid, vpid) (matching opta_player_xmetrics PK)
+    # keeping last row's team_id and metrics BEFORE summing into team_xg, track revoked (sid, vmid, prev_vtid)
+    # keys, AND track matches receiving any NULL team_id or all-NULL xG row so crash-retried replays are idempotent!
     player_xm_contrib: dict[tuple[int, int, int], tuple[int, float | None, float | None, float | None]] = {}
     team_xg_omids: dict[tuple[int, int, int], set[str]] = defaultdict(set)
     revoked_team_keys: set[tuple[int, int, int]] = set()
     revoked_omids: dict[tuple[int, int, int], set[str]] = defaultdict(set)
+    null_clear_matches: dict[tuple[int, int], set[str]] = defaultdict(set)
 
     for batch in pf.iter_batches(batch_size=BATCH_SIZE):
         cols = batch.to_pydict()
@@ -2425,9 +2426,12 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
                             rev_tk = (sid_, vmid_, vtid_)
                             revoked_team_keys.add(rev_tk)
                             revoked_omids[rev_tk].add(omid)
+                            null_clear_matches[(sid_, vmid_)].add(omid)
                     else:
-                        # R3-P1-5: Later duplicate row with NULL/unmapped team_id clears prior team contribution!
+                        # R3-P1-5 + R5-P1-2: Later duplicate or crash-retried row with NULL/unmapped team_id
+                        # clears prior contribution and marks (sid_, vmid_) for idempotent Opta-only stale xG clear!
                         player_xm_contrib.pop((sid_, vmid_, vpid_), None)
+                        null_clear_matches[(sid_, vmid_)].add(omid)
                 if not xm_rows:
                     continue
                 # R4-P1-5: Capture prior non-NULL team_id in core.opta_player_xmetrics BEFORE overwriting
@@ -2529,16 +2533,21 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
     by_clear_vmid: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
     for tk in sorted(revoked_team_keys - active_xg_keys):
         by_clear_vmid[tk[1]].append(tk)
+    by_null_clear_vmid: dict[int, list[tuple[int, int]]] = defaultdict(list)
+    for sm in sorted(null_clear_matches.keys()):
+        by_null_clear_vmid[sm[1]].append(sm)
 
-    sorted_xg_vmids = sorted(set(by_xg_vmid.keys()) | set(by_clear_vmid.keys()))
+    sorted_xg_vmids = sorted(set(by_xg_vmid.keys()) | set(by_clear_vmid.keys()) | set(by_null_clear_vmid.keys()))
     if sorted_xg_vmids:
         for chunk_start in range(0, len(sorted_xg_vmids), 500):
             chunk_vmids = sorted_xg_vmids[chunk_start:chunk_start + 500]
             chunk_items = [item for vmid in chunk_vmids for item in by_xg_vmid.get(vmid, ())]
             chunk_clears = [tk for vmid in chunk_vmids for tk in by_clear_vmid.get(vmid, ())]
+            chunk_null_matches = [sm for vmid in chunk_vmids for sm in by_null_clear_vmid.get(vmid, ())]
             chunk_omid_pairs = (
                 {(omid, tk[1]) for tk, _v in chunk_items for omid in team_xg_omids.get(tk, ())}
                 | {(omid, tk[1]) for tk in chunk_clears for omid in revoked_omids.get(tk, ())}
+                | {(omid, sm[1]) for sm in chunk_null_matches for omid in null_clear_matches.get(sm, ())}
             )
             with conn.transaction():
                 live_tx_pairs = _lock_and_verify_current_opta_matches(conn, chunk_omid_pairs)
@@ -2615,6 +2624,35 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
                             [k[0] for k in live_clear_keys],
                             [k[1] for k in live_clear_keys],
                             [k[2] for k in live_clear_keys],
+                        ),
+                    )
+                # R5-P1-2: Crash-idempotent Opta-only sweep for matches that received NULL team_id or all-NULL xG rows
+                # (handles retries after core.opta_player_xmetrics already committed team_id=NULL in an earlier run!).
+                live_null_matches = [
+                    (sid, vmid)
+                    for sid, vmid in chunk_null_matches
+                    if vmid in opta_owned_mids
+                    and any((omid, vmid) in live_tx_pairs for omid in null_clear_matches.get((sid, vmid), ()))
+                ]
+                if live_null_matches:
+                    conn.execute(
+                        """UPDATE core.team_match_stats t
+                           SET xg = NULL, npxg = NULL, xgot = NULL, updated_at = now()
+                           FROM unnest(%s::smallint[], %s::integer[]) AS k(season_id, match_id)
+                           WHERE t.season_id = k.season_id
+                             AND t.match_id = k.match_id
+                             AND t.period = 'all'
+                             AND (t.xg IS NOT NULL OR t.npxg IS NOT NULL OR t.xgot IS NOT NULL)
+                             AND NOT EXISTS (
+                               SELECT 1 FROM core.opta_player_xmetrics ox
+                               WHERE ox.season_id = t.season_id
+                                 AND ox.match_id = t.match_id
+                                 AND ox.team_id = t.team_id
+                                 AND (ox.xg IS NOT NULL OR ox.npxg IS NOT NULL OR ox.xgot IS NOT NULL)
+                             )""",
+                        (
+                            [k[0] for k in live_null_matches],
+                            [k[1] for k in live_null_matches],
                         ),
                     )
     return total_rows, written

@@ -2742,6 +2742,136 @@ class PannaPhase3AndTrack3E2ETest(unittest.TestCase):
             self.assertEqual(rep_dk["skipped_unattested"], 1, f"Candidate with both positive and NULL mins keys MUST fail closed! got {rep_dk}")
             self.assertEqual(rep_dk["preserved_real_played"], 0)
 
+    # ------------------------------------------------------------------
+    # 21. Round 6: All 4 surgical fixes from #263 (R5-P0-1, R5-P1-1, R5-P1-2, R5-P2-1)
+    # ------------------------------------------------------------------
+    def test_r6_final_4_audit_fixes_e2e(self):
+        self._reset_data()
+        seed = self._seed_pitchapi_world()
+        from vega.panna import ingest, ownership, reconcile
+
+        cs_id = seed["cs_ligue1"]
+        t_h, t_a = seed["t_psg"], seed["t_om"]
+        p_h = seed["p_dembele"]
+        self.db.execute(
+            "INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id) VALUES ('team','opta','ot_r6_h',%s),('team','opta','ot_r6_a',%s),('player','opta','op_r6_h',%s)",
+            (t_h, t_a, p_h),
+        )
+
+        # 21a. R5-P0-1: unfreeze_unplayed_dual_matches MUST NOT enqueue 'competition_season' into ops.dirty_scopes!
+        m_unf = self.db.execute(
+            "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,source) VALUES (%s,2025,'2025-12-10','not_started',%s,%s,'opta') RETURNING id",
+            (cs_id, t_h, t_a),
+        ).fetchone()[0]
+        self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('match','pitchapi','pm_r6_unf',%s,true)", (m_unf,))
+        self.db.execute("INSERT INTO ops.family_provenance(match_id,family,provider) VALUES (%s,'summary','opta')", (m_unf,))
+        self.db.execute("DELETE FROM ops.dirty_scopes")
+        res_unf = reconcile.unfreeze_unplayed_dual_matches(self.db)
+        self.assertEqual(res_unf["unfrozen"], 1)
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM ops.dirty_scopes WHERE scope_kind='competition_season' AND competition_season_id=%s", (cs_id,)).fetchone()[0],
+            0,
+            "unfreeze_unplayed_dual_matches MUST NOT enqueue competition_season into ops.dirty_scopes!",
+        )
+
+        # 21b. R5-P1-1: filter_safe_rebuild_editions fails closed under vega_collect even when standings_official has played=1 covered!
+        c_off = self.db.execute("INSERT INTO core.competitions(name, country_code, kind) VALUES ('ColOff38 League', 'FRA', 'league') RETURNING id").fetchone()[0]
+        cs_off = self.db.execute("INSERT INTO core.competition_seasons(competition_id, season_id) VALUES (%s, 2025) RETURNING id", (c_off,)).fetchone()[0]
+        self.db.execute("INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-10-05','finished',%s,%s,1,0,'opta')", (cs_off, t_h, t_a))
+        self.db.execute("INSERT INTO agg.standings(competition_season_id,team_id,position,played,won,drawn,lost,goals_for,goals_against,points) VALUES (%s,%s,1,38,30,5,3,80,20,95)", (cs_off, t_h))
+        self.db.execute(
+            "INSERT INTO core.standings_official(competition_season_id,team_id,position,played,won,drawn,lost,goals_for,goals_against,points,source,as_of) VALUES (%s,%s,1,1,1,0,0,1,0,3,'sportscore','2025-10-06')",
+            (cs_off, t_h),
+        )
+        self.db.execute("SET ROLE vega_collect")
+        try:
+            self.assertEqual(
+                reconcile.filter_safe_rebuild_editions(self.db, [cs_off]),
+                [],
+                "filter_safe_rebuild_editions MUST fail closed when agg.standings is unreadable (not can_read_agg)!",
+            )
+        finally:
+            self.db.execute("RESET ROLE")
+
+        # 21c. R5-P1-2: load_xmetrics crash-retry idempotency when core.opta_player_xmetrics already committed team_id=NULL
+        # while core.team_match_stats still holds stale 0.60 (Opta-owned resets to NULL; PitchAPI-linked stays preserved)!
+        m_cr = self.db.execute(
+            "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-12-11','finished',%s,%s,1,0,'opta') RETURNING id",
+            (cs_id, t_h, t_a),
+        ).fetchone()[0]
+        m_pa = self.db.execute(
+            "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-12-12','finished',%s,%s,2,1,'pitchapi') RETURNING id",
+            (cs_id, t_h, t_a),
+        ).fetchone()[0]
+        self.db.execute(
+            "INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('match','opta','om_r6_cr',%s,true),('match','opta','om_r6_pa',%s,true),('match','pitchapi','pm_r6_pa',%s,true)",
+            (m_cr, m_pa, m_pa),
+        )
+        self.db.execute("INSERT INTO ops.family_provenance(match_id,family,provider) VALUES (%s,'team_stats','opta'),(%s,'team_stats','pitchapi')", (m_cr, m_pa))
+        # Pre-seed post-crash state: opta_player_xmetrics ALREADY has team_id=NULL, team_match_stats STILL has stale 0.60 / calibrated 1.75!
+        self.db.execute("INSERT INTO core.opta_player_xmetrics(season_id,match_id,team_id,player_id,xg,npxg,xgot) VALUES (2025,%s,NULL,%s,0.60,0.60,0.40),(2025,%s,NULL,%s,0.50,0.50,0.30)", (m_cr, p_h, m_pa, p_h))
+        self.db.execute("INSERT INTO core.team_match_stats(season_id,match_id,team_id,period,xg,npxg,xgot) VALUES (2025,%s,%s,'all',0.60,0.60,0.40),(2025,%s,%s,'all',1.75,1.50,1.10)", (m_cr, t_h, m_pa, t_h))
+        with tempfile.TemporaryDirectory() as td:
+            p_retry = Path(td) / "xm_retry.parquet"
+            _write_parquet(
+                p_retry,
+                {
+                    "match_id": ["om_r6_cr", "om_r6_pa"],
+                    "team_id": [None, None],
+                    "player_id": ["op_r6_h", "op_r6_h"],
+                    "xg": [0.60, 0.50],
+                    "npxg": [0.60, 0.50],
+                    "xgot": [0.40, 0.30],
+                },
+            )
+            ingest.load_xmetrics(self.db, p_retry)
+        self.assertEqual(
+            self.db.execute("SELECT xg, npxg, xgot FROM core.team_match_stats WHERE season_id=2025 AND match_id=%s AND team_id=%s", (m_cr, t_h)).fetchone(),
+            (None, None, None),
+            "Crash-retried load_xmetrics MUST still reset stale Opta team_match_stats xG to NULL!",
+        )
+        self.assertAlmostEqual(
+            self.db.execute("SELECT xg FROM core.team_match_stats WHERE season_id=2025 AND match_id=%s AND team_id=%s", (m_pa, t_h)).fetchone()[0],
+            1.75,
+            places=2,
+            msg="Crash-retried load_xmetrics MUST NEVER wipe PitchAPI-linked team_match_stats!",
+        )
+
+        # 21d. R5-P2-1: repair_stranded_merged_pfo retries transient DeadlockDetected & marks status='incomplete' if exhausted!
+        p_dl_surv = self.db.execute("INSERT INTO core.players(name) VALUES ('DL Surv') RETURNING id").fetchone()[0]
+        p_dl_dup = self.db.execute("INSERT INTO core.players(name, merged_into) VALUES ('DL Dup', %s) RETURNING id", (p_dl_surv,)).fetchone()[0]
+        self.db.execute(
+            "INSERT INTO core.player_fact_observations(source,source_player_id,player_id,source_url,birth_date,observed_on) VALUES ('transfermarkt','tm_dl_1',%s,'https://tm/1','2001-05-05','2025-10-01')",
+            (p_dl_dup,),
+        )
+        orig_tx = self.db.transaction
+        calls = {"n": 0}
+
+        def _always_deadlock(*a, **kw):
+            calls["n"] += 1
+            raise psycopg.errors.DeadlockDetected("simulated 40P01")
+
+        with patch.object(self.db, "transaction", side_effect=_always_deadlock):
+            rep_dl = ownership.repair_stranded_merged_pfo(self.db, dry_run=False)
+        self.assertEqual(calls["n"], 2, "Deadlock retry MUST attempt exactly twice before giving up!")
+        self.assertEqual(rep_dl["status"], "incomplete")
+        self.assertEqual(rep_dl["skipped"], 1)
+        self.assertEqual(rep_dl["repaired"], 0)
+        # Transient single deadlock recovers cleanly on retry 2!
+        calls["n"] = 0
+
+        def _once_deadlock(*a, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise psycopg.errors.DeadlockDetected("transient 40P01")
+            return orig_tx(*a, **kw)
+
+        with patch.object(self.db, "transaction", side_effect=_once_deadlock):
+            rep_dl_ok = ownership.repair_stranded_merged_pfo(self.db, dry_run=False)
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(rep_dl_ok["status"], "ok")
+        self.assertEqual(rep_dl_ok["repaired"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

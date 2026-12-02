@@ -8587,182 +8587,198 @@ def repair_stranded_merged_pfo(conn, *, dry_run: bool = False) -> dict:
                 summary["skipped"] += 1
             continue
 
-        for _lock_round in range(2):
-            lock_ids = sorted({p for p in (surv_pid, dup_pid, *chain_hops, other_pid) if p is not None})
-            need_relock = False
-            tx_skipped = False
-            with conn.transaction():
-                with conn.cursor() as cur:
-                    live = {
-                        int(r[0]): (r[1], r[2])
-                        for r in cur.execute(
-                            "SELECT id, merged_into, birth_date FROM core.players WHERE id = ANY(%s) ORDER BY id FOR UPDATE",
-                            (lock_ids,),
-                        ).fetchall()
-                    }
-                    # R2-P0-3: Verify dup_pid's live merged_into chain ACTUALLY resolves to surv_pid (and surv_pid is active)!
-                    if surv_pid not in live or live[surv_pid][0] is not None or dup_pid not in live or live[dup_pid][0] is None:
-                        tx_skipped = True
-                    else:
-                        nxt_c = live[dup_pid][0]
-                        seen_c = {dup_pid}
-                        while nxt_c is not None and nxt_c != surv_pid and nxt_c in live and nxt_c not in seen_c:
-                            seen_c.add(int(nxt_c))
-                            nxt_c = live[int(nxt_c)][0]
-                        if nxt_c != surv_pid:
-                            tx_skipped = True
-                    live_dup_pfo_row = None
-                    surv_pfo = None
-                    if not tx_skipped:
-                        # R4-P1-1: Lock player_fact_observations in global PK order (source, source_player_id)
-                        # FOR UPDATE before reading DOBs so concurrent DOB edits cannot race cutoff checks!
-                        locked_pfos = cur.execute(
-                            """SELECT player_id, source_player_id, birth_date
-                               FROM core.player_fact_observations
-                               WHERE source = %s AND player_id = ANY(%s)
-                               ORDER BY source, source_player_id
-                               FOR UPDATE""",
-                            (src, lock_ids),
-                        ).fetchall()
-                        live_dup_pfo_row = next(
-                            ((r[2],) for r in locked_pfos if int(r[0]) == dup_pid and str(r[1]) == str(dup_spid)),
-                            None,
-                        )
-                        if not live_dup_pfo_row:
-                            tx_skipped = True
-                        else:
-                            surv_pfo = next(
-                                ((r[1], r[2]) for r in locked_pfos if int(r[0]) == surv_pid),
-                                None,
-                            )
-                    live_dup_pfo_dob = live_dup_pfo_row[0] if live_dup_pfo_row else None
-
-                    if not tx_skipped:
-                        cur_surv_tms = (
-                            {
-                                str(r[0])
+        # R5-P2-1: Bounded deadlock/serialization retry so concurrent player_fact_snapshot / transfermarkt.py
+        # opposite-order locks never abort repair_stranded_merged_pfo or repair_phase3_cleanup!
+        for _dl_attempt in range(2):
+            try:
+                for _lock_round in range(2):
+                    lock_ids = sorted({p for p in (surv_pid, dup_pid, *chain_hops, other_pid) if p is not None})
+                    need_relock = False
+                    tx_skipped = False
+                    tx_repaired = False
+                    with conn.transaction():
+                        with conn.cursor() as cur:
+                            live = {
+                                int(r[0]): (r[1], r[2])
                                 for r in cur.execute(
-                                    "SELECT provider_key FROM core.provider_ids WHERE entity_type='player' AND provider='transfermarkt' AND entity_id=%s AND is_current",
-                                    (surv_pid,),
+                                    "SELECT id, merged_into, birth_date FROM core.players WHERE id = ANY(%s) ORDER BY id FOR UPDATE",
+                                    (lock_ids,),
                                 ).fetchall()
                             }
-                            if is_tm_src
-                            else set()
-                        )
-                        touched_pids = {surv_pid, dup_pid}
-                        if surv_pfo is None:
-                            cur.execute(
-                                "UPDATE core.player_fact_observations SET player_id = %s WHERE source = %s AND source_player_id = %s AND player_id = %s",
-                                (surv_pid, src, dup_spid, dup_pid),
-                            )
-                        elif is_tm_src and str(dup_spid) in cur_surv_tms and str(surv_pfo[0]) not in cur_surv_tms:
-                            stale_spid, stale_dob = str(surv_pfo[0]), surv_pfo[1]
-                            # P0-3 + R2-P0-3: Re-verify active TM holder of stale_spid UNDER LOCK (re-lock sorted on next round!)
-                            live_o_row = cur.execute(
-                                """SELECT pi.entity_id
-                                   FROM core.provider_ids pi
-                                   JOIN core.players p ON p.id = pi.entity_id AND p.merged_into IS NULL
-                                   WHERE pi.entity_type = 'player' AND pi.provider = 'transfermarkt'
-                                     AND pi.provider_key = %s AND pi.is_current AND pi.entity_id <> %s
-                                   ORDER BY pi.entity_id
-                                   LIMIT 1""",
-                                (stale_spid, surv_pid),
-                            ).fetchone()
-                            live_other_pid = int(live_o_row[0]) if live_o_row else None
-                            if live_other_pid is not None and live_other_pid not in live:
-                                other_pid = live_other_pid
-                                need_relock = True
+                            # R2-P0-3: Verify dup_pid's live merged_into chain ACTUALLY resolves to surv_pid (and surv_pid is active)!
+                            if surv_pid not in live or live[surv_pid][0] is not None or dup_pid not in live or live[dup_pid][0] is None:
+                                tx_skipped = True
                             else:
-                                moved_stale = False
-                                if live_other_pid is not None and live.get(live_other_pid, (True, None))[0] is None:
-                                    other_has_src = cur.execute(
-                                        "SELECT EXISTS (SELECT 1 FROM core.player_fact_observations WHERE source = %s AND player_id = %s)",
-                                        (src, live_other_pid),
-                                    ).fetchone()[0]
-                                    if not other_has_src:
+                                nxt_c = live[dup_pid][0]
+                                seen_c = {dup_pid}
+                                while nxt_c is not None and nxt_c != surv_pid and nxt_c in live and nxt_c not in seen_c:
+                                    seen_c.add(int(nxt_c))
+                                    nxt_c = live[int(nxt_c)][0]
+                                if nxt_c != surv_pid:
+                                    tx_skipped = True
+                            live_dup_pfo_row = None
+                            surv_pfo = None
+                            if not tx_skipped:
+                                # R4-P1-1: Lock player_fact_observations in global PK order (source, source_player_id)
+                                # FOR UPDATE before reading DOBs so concurrent DOB edits cannot race cutoff checks!
+                                locked_pfos = cur.execute(
+                                    """SELECT player_id, source_player_id, birth_date
+                                       FROM core.player_fact_observations
+                                       WHERE source = %s AND player_id = ANY(%s)
+                                       ORDER BY source, source_player_id
+                                       FOR UPDATE""",
+                                    (src, lock_ids),
+                                ).fetchall()
+                                live_dup_pfo_row = next(
+                                    ((r[2],) for r in locked_pfos if int(r[0]) == dup_pid and str(r[1]) == str(dup_spid)),
+                                    None,
+                                )
+                                if not live_dup_pfo_row:
+                                    tx_skipped = True
+                                else:
+                                    surv_pfo = next(
+                                        ((r[1], r[2]) for r in locked_pfos if int(r[0]) == surv_pid),
+                                        None,
+                                    )
+                            live_dup_pfo_dob = live_dup_pfo_row[0] if live_dup_pfo_row else None
+
+                            if not tx_skipped:
+                                cur_surv_tms = (
+                                    {
+                                        str(r[0])
+                                        for r in cur.execute(
+                                            "SELECT provider_key FROM core.provider_ids WHERE entity_type='player' AND provider='transfermarkt' AND entity_id=%s AND is_current",
+                                            (surv_pid,),
+                                        ).fetchall()
+                                    }
+                                    if is_tm_src
+                                    else set()
+                                )
+                                touched_pids = {surv_pid, dup_pid}
+                                if surv_pfo is None:
+                                    cur.execute(
+                                        "UPDATE core.player_fact_observations SET player_id = %s WHERE source = %s AND source_player_id = %s AND player_id = %s",
+                                        (surv_pid, src, dup_spid, dup_pid),
+                                    )
+                                elif is_tm_src and str(dup_spid) in cur_surv_tms and str(surv_pfo[0]) not in cur_surv_tms:
+                                    stale_spid, stale_dob = str(surv_pfo[0]), surv_pfo[1]
+                                    # P0-3 + R2-P0-3: Re-verify active TM holder of stale_spid UNDER LOCK (re-lock sorted on next round!)
+                                    live_o_row = cur.execute(
+                                        """SELECT pi.entity_id
+                                           FROM core.provider_ids pi
+                                           JOIN core.players p ON p.id = pi.entity_id AND p.merged_into IS NULL
+                                           WHERE pi.entity_type = 'player' AND pi.provider = 'transfermarkt'
+                                             AND pi.provider_key = %s AND pi.is_current AND pi.entity_id <> %s
+                                           ORDER BY pi.entity_id
+                                           LIMIT 1""",
+                                        (stale_spid, surv_pid),
+                                    ).fetchone()
+                                    live_other_pid = int(live_o_row[0]) if live_o_row else None
+                                    if live_other_pid is not None and live_other_pid not in live:
+                                        other_pid = live_other_pid
+                                        need_relock = True
+                                    else:
+                                        moved_stale = False
+                                        if live_other_pid is not None and live.get(live_other_pid, (True, None))[0] is None:
+                                            other_has_src = cur.execute(
+                                                "SELECT EXISTS (SELECT 1 FROM core.player_fact_observations WHERE source = %s AND player_id = %s)",
+                                                (src, live_other_pid),
+                                            ).fetchone()[0]
+                                            if not other_has_src:
+                                                cur.execute(
+                                                    "UPDATE core.player_fact_observations SET player_id = %s WHERE source = %s AND source_player_id = %s AND player_id = %s",
+                                                    (live_other_pid, src, stale_spid, surv_pid),
+                                                )
+                                                touched_pids.add(live_other_pid)
+                                                moved_stale = True
+                                        if not moved_stale:
+                                            cur.execute(
+                                                "DELETE FROM core.player_fact_observations WHERE source = %s AND source_player_id = %s AND player_id = %s",
+                                                (src, stale_spid, surv_pid),
+                                            )
                                         cur.execute(
                                             "UPDATE core.player_fact_observations SET player_id = %s WHERE source = %s AND source_player_id = %s AND player_id = %s",
-                                            (live_other_pid, src, stale_spid, surv_pid),
+                                            (surv_pid, src, dup_spid, dup_pid),
                                         )
-                                        touched_pids.add(live_other_pid)
-                                        moved_stale = True
-                                if not moved_stale:
-                                    cur.execute(
-                                        "DELETE FROM core.player_fact_observations WHERE source = %s AND source_player_id = %s AND player_id = %s",
-                                        (src, stale_spid, surv_pid),
-                                    )
-                                cur.execute(
-                                    "UPDATE core.player_fact_observations SET player_id = %s WHERE source = %s AND source_player_id = %s AND player_id = %s",
-                                    (surv_pid, src, dup_spid, dup_pid),
-                                )
-                                # P0-2 + P0-3 + R2-P0-4 + R3-P0-3: Strictly bound wrong-era TM history deletion (incl. player_suspensions!)
-                                # using LIVE under-lock live_dup_pfo_dob (< surv_dob + 10y when stale homonym is >2y older)!
-                                surv_dob = live[surv_pid][1] or live_dup_pfo_dob
-                                if surv_dob is not None and stale_dob is not None and (surv_dob - stale_dob).days > 730:
-                                    cur.execute("SET LOCAL vega.allow_history_delete = 'on'")
-                                    cutoff = date(surv_dob.year + 10, 1, 1)
-                                    cur.execute(
-                                        "DELETE FROM core.player_market_values WHERE player_id = %s AND source = 'transfermarkt' AND valued_at < %s",
-                                        (surv_pid, cutoff),
-                                    )
-                                    cur.execute(
-                                        "DELETE FROM core.player_transfers WHERE player_id = %s AND source = 'transfermarkt' AND transfer_date < %s",
-                                        (surv_pid, cutoff),
-                                    )
-                                    cur.execute(
-                                        "DELETE FROM core.player_contracts WHERE player_id = %s AND source = 'transfermarkt' AND start_date < %s",
-                                        (surv_pid, cutoff),
-                                    )
-                                    cur.execute(
-                                        "DELETE FROM core.player_injuries WHERE player_id = %s AND source = 'transfermarkt' AND start_date < %s",
-                                        (surv_pid, cutoff),
-                                    )
-                                    if cur.execute("SELECT to_regclass('core.player_suspensions') IS NOT NULL").fetchone()[0]:
-                                        cur.execute(
-                                            "DELETE FROM core.player_suspensions WHERE player_id = %s AND source = 'transfermarkt' AND start_date < %s",
-                                            (surv_pid, cutoff),
-                                        )
-                        else:
-                            tx_skipped = True
+                                        # P0-2 + P0-3 + R2-P0-4 + R3-P0-3: Strictly bound wrong-era TM history deletion (incl. player_suspensions!)
+                                        # using LIVE under-lock live_dup_pfo_dob (< surv_dob + 10y when stale homonym is >2y older)!
+                                        surv_dob = live[surv_pid][1] or live_dup_pfo_dob
+                                        if surv_dob is not None and stale_dob is not None and (surv_dob - stale_dob).days > 730:
+                                            cur.execute("SET LOCAL vega.allow_history_delete = 'on'")
+                                            cutoff = date(surv_dob.year + 10, 1, 1)
+                                            cur.execute(
+                                                "DELETE FROM core.player_market_values WHERE player_id = %s AND source = 'transfermarkt' AND valued_at < %s",
+                                                (surv_pid, cutoff),
+                                            )
+                                            cur.execute(
+                                                "DELETE FROM core.player_transfers WHERE player_id = %s AND source = 'transfermarkt' AND transfer_date < %s",
+                                                (surv_pid, cutoff),
+                                            )
+                                            cur.execute(
+                                                "DELETE FROM core.player_contracts WHERE player_id = %s AND source = 'transfermarkt' AND start_date < %s",
+                                                (surv_pid, cutoff),
+                                            )
+                                            cur.execute(
+                                                "DELETE FROM core.player_injuries WHERE player_id = %s AND source = 'transfermarkt' AND start_date < %s",
+                                                (surv_pid, cutoff),
+                                            )
+                                            if cur.execute("SELECT to_regclass('core.player_suspensions') IS NOT NULL").fetchone()[0]:
+                                                cur.execute(
+                                                    "DELETE FROM core.player_suspensions WHERE player_id = %s AND source = 'transfermarkt' AND start_date < %s",
+                                                    (surv_pid, cutoff),
+                                                )
+                                else:
+                                    tx_skipped = True
 
-                        if not tx_skipped and not need_relock:
-                            # R2-P0-3: Close pfo_conflict:{dup_pid} ONLY when NO observation rows remain stranded on dup_pid!
-                            rem_pfo = cur.execute(
-                                "SELECT EXISTS (SELECT 1 FROM core.player_fact_observations WHERE player_id = %s)",
-                                (dup_pid,),
-                            ).fetchone()[0]
-                            if not rem_pfo:
-                                cur.execute(
-                                    """UPDATE ops.identity_review
-                                       SET status = 'linked',
-                                           resolved_entity_id = %s,
-                                           resolved_by = 'repair_stranded_merged_pfo',
-                                           resolved_at = now(),
-                                           updated_at = now()
-                                       WHERE entity_type = 'player'
-                                         AND reason = 'CONFLICTING_HISTORY_VALUE'
-                                         AND status = 'pending'
-                                         AND (
-                                           provider_key = %s
-                                           OR (
-                                             candidate_entity_ids @> %s::integer[]
-                                             AND (
-                                               provider_key LIKE 'pfo_conflict:%%'
-                                               OR coalesce(context, '') ILIKE '%%player_fact_observations%%'
-                                             )
-                                           )
-                                         )""",
-                                    (surv_pid, f"pfo_conflict:{dup_pid}", sorted([surv_pid, dup_pid])),
-                                )
-                            _bump_invalidation_tx(cur, pids=touched_pids, queue_dirty=False)
-                            summary["repaired"] += 1
-            if need_relock:
-                if _lock_round == 1:
-                    summary["skipped"] += 1
-                continue
-            if tx_skipped:
+                                if not tx_skipped and not need_relock:
+                                    # R2-P0-3: Close pfo_conflict:{dup_pid} ONLY when NO observation rows remain stranded on dup_pid!
+                                    rem_pfo = cur.execute(
+                                        "SELECT EXISTS (SELECT 1 FROM core.player_fact_observations WHERE player_id = %s)",
+                                        (dup_pid,),
+                                    ).fetchone()[0]
+                                    if not rem_pfo:
+                                        cur.execute(
+                                            """UPDATE ops.identity_review
+                                               SET status = 'linked',
+                                                   resolved_entity_id = %s,
+                                                   resolved_by = 'repair_stranded_merged_pfo',
+                                                   resolved_at = now(),
+                                                   updated_at = now()
+                                               WHERE entity_type = 'player'
+                                                 AND reason = 'CONFLICTING_HISTORY_VALUE'
+                                                 AND status = 'pending'
+                                                 AND (
+                                                   provider_key = %s
+                                                   OR (
+                                                     candidate_entity_ids @> %s::integer[]
+                                                     AND (
+                                                       provider_key LIKE 'pfo_conflict:%%'
+                                                       OR coalesce(context, '') ILIKE '%%player_fact_observations%%'
+                                                     )
+                                                   )
+                                                 )""",
+                                            (surv_pid, f"pfo_conflict:{dup_pid}", sorted([surv_pid, dup_pid])),
+                                        )
+                                    _bump_invalidation_tx(cur, pids=touched_pids, queue_dirty=False)
+                                    tx_repaired = True
+                    if tx_repaired:
+                        summary["repaired"] += 1
+                    if need_relock:
+                        if _lock_round == 1:
+                            summary["skipped"] += 1
+                        continue
+                    if tx_skipped:
+                        summary["skipped"] += 1
+                    break
+                break
+            except (psycopg.errors.DeadlockDetected, psycopg.errors.SerializationFailure) as exc:
+                if _dl_attempt == 0:
+                    time.sleep(0.05)
+                    continue
+                _olog("repair_stranded_merged_pfo_deadlock", dup_pid=dup_pid, surv_pid=surv_pid, error=type(exc).__name__)
+                summary["status"] = "incomplete"
                 summary["skipped"] += 1
-            break
+                break
     return summary
 
 

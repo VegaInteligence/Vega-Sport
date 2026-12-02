@@ -11137,18 +11137,33 @@ def _sweep_merged_team_mig188_refs(conn, *, dry_run: bool = False, chunk_size: i
 
 
 def filter_safe_rebuild_editions(conn, eds, *, agg_conn=None) -> list[int]:
-    """Return ONLY `competition_season_id`s safe for full `calculator.refresh_competition_season` (R2-P0-2).
+    """Return ONLY `competition_season_id`s safe for full `calculator.refresh_competition_season` (R2-P0-2 / R4-P0-1 / R5-P1-1).
 
     Enforces:
-    - `season_id >= 2021 AND archive_key IS NULL`
-    - When `agg.standings` is readable (on `agg_conn` or `conn`): every active team in `agg.standings` has at least
-      `greatest(1, coalesce(s.played, 1))` finished regular/group `core.matches` matching `(stage, group_name)`, AND
-      the edition has at least one active standings row or finished regular/group match.
-    - When running under a `vega_collect`-only role without `agg` SELECT privilege: requires at least one finished
-      regular/group `core.matches` row and checks `core.standings_official` (if populated) with the same `played` bound.
+    - `agg.standings` MUST be readable on `agg_conn` (or `conn`): callers lacking `agg` `USAGE`/`SELECT`
+      (e.g. `vega_collect` without `agg_conn`) fail closed (`[]`) rather than risking `STANDINGS_STALE_SQL` wipes.
+    - `season_id >= 2021 AND archive_key IS NULL`, with zero finished regular/group `core.matches` referencing a merged team.
+    - Every row in `agg.standings` resolves via cycle-safe `WITH RECURSIVE` to an active root team with at least
+      `greatest(1, coalesce(s.played, 1))` finished regular/group `core.matches` matching `(stage, group_name)` (or,
+      if `agg.standings` is currently empty for the edition, at least one finished regular/group match exists).
     """
     ed_list = sorted({int(e) for e in (eds or ()) if e is not None})
     if not ed_list:
+        return []
+    agg_q = agg_conn if agg_conn is not None else conn
+    has_agg_schema = bool(
+        agg_q.execute(
+            "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'agg' AND has_schema_privilege(oid, 'USAGE'))"
+        ).fetchone()[0]
+    )
+    can_read_agg = bool(
+        has_agg_schema
+        and agg_q.execute(
+            "SELECT to_regclass('agg.standings') IS NOT NULL AND has_table_privilege('agg.standings', 'SELECT')"
+        ).fetchone()[0]
+    )
+    # R5-P1-1: Fail closed whenever agg.standings cannot be inspected!
+    if not can_read_agg:
         return []
     modern_eds = [
         int(r[0])
@@ -11237,81 +11252,18 @@ def filter_safe_rebuild_editions(conn, eds, *, agg_conn=None) -> list[int]:
             ).fetchone()[0]
         )
 
-    agg_q = agg_conn if agg_conn is not None else conn
-    has_agg_schema = bool(
-        agg_q.execute(
-            "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'agg' AND has_schema_privilege(oid, 'USAGE'))"
-        ).fetchone()[0]
-    )
-    can_read_agg = bool(
-        has_agg_schema
-        and agg_q.execute(
-            "SELECT to_regclass('agg.standings') IS NOT NULL AND has_table_privilege('agg.standings', 'SELECT')"
-        ).fetchone()[0]
-    )
     safe: list[int] = []
-    if can_read_agg:
-        for ed_id in clean_eds:
-            st_rows = agg_q.execute(
-                """SELECT team_id, stage::text, group_name::text, played::integer
-                   FROM agg.standings
-                   WHERE competition_season_id = %s""",
-                (ed_id,),
-            ).fetchall()
-            if st_rows:
-                if not _standings_rows_uncovered(ed_id, st_rows):
-                    safe.append(ed_id)
-            else:
-                has_fin = bool(
-                    conn.execute(
-                        """SELECT EXISTS (
-                             SELECT 1 FROM core.matches m
-                             LEFT JOIN core.rounds r ON r.id = m.round_id
-                             WHERE m.competition_season_id = %s
-                               AND m.status = 'finished'
-                               AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL
-                               AND coalesce(r.stage, 'regular') IN ('regular', 'group')
-                           )""",
-                        (ed_id,),
-                    ).fetchone()[0]
-                )
-                if has_fin:
-                    safe.append(ed_id)
-    else:
-        # R4-P0-1: Collector-only fallback fails closed unless core.standings_official exists, has >=1 row
-        # for ed_id, cs.cup_key IS NULL, no active team_seasons member is uncovered, AND every official row
-        # is 100% covered via recursive active root resolution!
-        has_off = bool(conn.execute("SELECT to_regclass('core.standings_official') IS NOT NULL").fetchone()[0])
-        if not has_off:
-            return []
-        has_cup_key = bool(
-            conn.execute(
-                """SELECT EXISTS (
-                     SELECT 1 FROM information_schema.columns
-                     WHERE table_schema = 'core' AND table_name = 'competition_seasons' AND column_name = 'cup_key'
-                   )"""
-            ).fetchone()[0]
-        )
-        col_eds = (
-            [
-                int(r[0])
-                for r in conn.execute(
-                    "SELECT id FROM core.competition_seasons WHERE id = ANY(%s) AND cup_key IS NULL",
-                    (clean_eds,),
-                ).fetchall()
-            ]
-            if has_cup_key
-            else clean_eds
-        )
-        for ed_id in col_eds:
-            off_rows = conn.execute(
-                """SELECT team_id, stage::text, group_name::text, played::integer
-                   FROM core.standings_official
-                   WHERE competition_season_id = %s""",
-                (ed_id,),
-            ).fetchall()
-            if not off_rows:
-                continue
+    for ed_id in clean_eds:
+        st_rows = agg_q.execute(
+            """SELECT team_id, stage::text, group_name::text, played::integer
+               FROM agg.standings
+               WHERE competition_season_id = %s""",
+            (ed_id,),
+        ).fetchall()
+        if st_rows:
+            if not _standings_rows_uncovered(ed_id, st_rows):
+                safe.append(ed_id)
+        else:
             has_fin = bool(
                 conn.execute(
                     """SELECT EXISTS (
@@ -11325,33 +11277,8 @@ def filter_safe_rebuild_editions(conn, eds, *, agg_conn=None) -> list[int]:
                     (ed_id,),
                 ).fetchone()[0]
             )
-            if not has_fin:
-                continue
-            ts_uncovered = bool(
-                conn.execute(
-                    """SELECT EXISTS (
-                         SELECT 1
-                         FROM core.team_seasons ts
-                         JOIN core.teams tm ON tm.id = ts.team_id AND tm.merged_into IS NULL
-                         WHERE ts.competition_season_id = %s
-                           AND NOT EXISTS (
-                             SELECT 1 FROM core.matches m
-                             LEFT JOIN core.rounds r ON r.id = m.round_id
-                             WHERE m.competition_season_id = ts.competition_season_id
-                               AND m.status = 'finished'
-                               AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL
-                               AND coalesce(r.stage, 'regular') IN ('regular', 'group')
-                               AND ts.team_id IN (m.home_team_id, m.away_team_id)
-                           )
-                       )""",
-                    (ed_id,),
-                ).fetchone()[0]
-            )
-            if ts_uncovered:
-                continue
-            if _standings_rows_uncovered(ed_id, off_rows):
-                continue
-            safe.append(ed_id)
+            if has_fin:
+                safe.append(ed_id)
     return safe
 
 
@@ -11861,15 +11788,9 @@ def unfreeze_unplayed_dual_matches(conn, *, dry_run: bool = False, chunk_size: i
                 for smid in scored_mids:
                     # P0-6: Use jobs.enqueue_or_revive so existing 'failed' fetch_jobs rows never raise 23505!
                     jobs.enqueue_or_revive(conn, "score", "summary", entity_type="match", entity_id=smid, priority=9)
-            if eds:
-                conn.execute(
-                    """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
-                       SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e
-                       FROM unnest(%s::integer[]) AS e
-                       ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
-                       SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
-                    (eds,),
-                )
+            # R5-P0-1: Unfreezing unplayed/suspended/in_play fixtures changes no finished match/score, so NEVER
+            # unconditionally enqueue 'competition_season' into ops.dirty_scopes (which would trigger
+            # calculator.STANDINGS_STALE_SQL!). ops.resource_versions invalidates caches cleanly.
             ver_pairs = sorted({("home", 1)} | {("match", m) for m in mids} | {("competition_season", e) for e in eds})
             conn.execute(
                 """INSERT INTO ops.resource_versions(resource_kind, resource_id)
