@@ -11916,6 +11916,7 @@ def repair_zeroed_team_xmetrics(conn, *, dry_run: bool = False, chunk_size: int 
                    ),
                    calc AS (
                      SELECT t.season_id, t.match_id, t.team_id, m.competition_season_id,
+                            m.home_team_id, m.away_team_id,
                             coalesce(nullif(pm.pm_xg, 0), sh.sh_xg) AS cand_xg,
                             nullif(pm.pm_npxg, 0) AS cand_npxg,
                             coalesce(nullif(pm.pm_xgot, 0), sh.sh_xgot) AS cand_xgot
@@ -11941,16 +11942,23 @@ def repair_zeroed_team_xmetrics(conn, *, dry_run: bool = False, chunk_size: int 
                        OR (t.npxg = 0 AND coalesce(c.cand_npxg, 0) > 0.05)
                        OR (t.xgot = 0 AND coalesce(c.cand_xgot, 0) > 0.05)
                      )
-                   RETURNING t.match_id, c.competition_season_id, t.team_id""",
+                   RETURNING t.match_id, c.competition_season_id, c.home_team_id, c.away_team_id""",
                 (mids, mids, mids),
             ).fetchall()
             if updated_rows:
                 upd_mids = sorted({int(r[0]) for r in updated_rows})
                 eds = sorted({int(r[1]) for r in updated_rows if r[1] is not None})
-                team_ed_pairs = sorted({(int(r[1]), int(r[2])) for r in updated_rows if r[1] is not None and r[2] is not None})
+                # R6-P0-1 + R7-P1-1: Enqueue scoped 'team_season' for BOTH participating clubs (so opponent's
+                # xpts, against_xg, and keeper_xgot_against recompute too — never 'competition_season'!).
+                team_ed_pairs = sorted({
+                    (int(r[1]), int(tid))
+                    for r in updated_rows
+                    if r[1] is not None
+                    for tid in (r[2], r[3])
+                    if tid is not None
+                })
                 conn.execute("UPDATE core.matches SET revision = revision + 1, updated_at = now() WHERE id = ANY(%s)", (upd_mids,))
                 if team_ed_pairs:
-                    # R6-P0-1: Enqueue scoped 'team_season' (never 'competition_season' -> STANDINGS_STALE_SQL!).
                     conn.execute(
                         """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
                            SELECT 'team_season'::ops.scope_kind, NULL::integer, u.tid, u.ed

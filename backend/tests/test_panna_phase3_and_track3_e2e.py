@@ -2903,7 +2903,11 @@ class PannaPhase3AndTrack3E2ETest(unittest.TestCase):
         self.db.execute("DELETE FROM ops.dirty_scopes")
         self.assertEqual(reconcile.repair_zeroed_team_xmetrics(self.db)["rows_repaired"], 1)
         ds_z = self.db.execute("SELECT scope_kind::text, player_id, team_id, competition_season_id FROM ops.dirty_scopes ORDER BY scope_kind, team_id").fetchall()
-        self.assertEqual(ds_z, [("team_season", None, t_h, cs_id)], f"Expected team_season scope only, got {ds_z}")
+        self.assertEqual(
+            ds_z,
+            [("team_season", None, min(t_h, t_a), cs_id), ("team_season", None, max(t_h, t_a), cs_id)],
+            f"Expected team_season scopes for BOTH participating clubs (updating opponent xpts & keeper_xgot_against), got {ds_z}",
+        )
 
         # (ii) repair_opta_over11_starters -> player_season
         self.db.execute("INSERT INTO core.lineup_players(season_id,match_id,team_id,player_id,is_starter) VALUES (2025,%s,%s,%s,true)", (m_sc, t_h, p_h))
@@ -2974,6 +2978,90 @@ class PannaPhase3AndTrack3E2ETest(unittest.TestCase):
             0.60,
             places=2,
         )
+
+    # ------------------------------------------------------------------
+    # 23. Round 8: All 3 surgical fixes from #270 (R7-P0-1, R7-P1-1, R7-P1-2)
+    # ------------------------------------------------------------------
+    def test_r8_final_3_audit_fixes_e2e(self):
+        self._reset_data()
+        seed = self._seed_pitchapi_world()
+        from vega.panna import ingest, ownership, reconcile
+
+        cs_id = seed["cs_ligue1"]
+        t_h, t_a = seed["t_psg"], seed["t_om"]
+        p_h = seed["p_dembele"]
+        self.db.execute(
+            "INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id) VALUES ('team','opta','ot_r8_h',%s),('team','opta','ot_r8_a',%s),('player','opta','op_r8_h',%s)",
+            (t_h, t_a, p_h),
+        )
+
+        # 23a. R7-P0-1: purge_phantom_pms, merge_reep_zero_fact_stubs, and _sweep_residual_unindexed_refs
+        # MUST enqueue scoped 'player_season'/'team_season' dirty scopes and ZERO 'competition_season'!
+        m_r8 = self.db.execute(
+            "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-12-18','finished',%s,%s,1,0,'opta') RETURNING id",
+            (cs_id, t_h, t_a),
+        ).fetchone()[0]
+        self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('match','opta','om_r8_1',%s,true)", (m_r8,))
+        self.db.execute("INSERT INTO ops.family_provenance(match_id,family,provider) VALUES (%s,'player_stats','opta'),(%s,'team_stats','opta')", (m_r8, m_r8))
+        # (i) purge_phantom_pms -> player_season (0 competition_season)
+        p_ph = self.db.execute("INSERT INTO core.players(name) VALUES ('R8 Phantom') RETURNING id").fetchone()[0]
+        self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('player','opta','op_r8_ph',%s,true)", (p_ph,))
+        self.db.execute("INSERT INTO core.opta_lineup_details(season_id,match_id,team_id,player_id,minutes_played) VALUES (2025,%s,%s,%s,0)", (m_r8, t_h, p_ph))
+        self.db.execute("INSERT INTO core.player_match_stats(season_id,match_id,team_id,player_id,minutes_played,goals) VALUES (2025,%s,%s,%s,12,0)", (m_r8, t_h, p_ph))
+        with tempfile.TemporaryDirectory() as td:
+            p_ps = Path(td) / "ps_r8.parquet"
+            _write_parquet(p_ps, {"match_id": ["om_r8_1", "om_r8_1"], "player_id": ["op_r8_h", "op_r8_ph"], "minsPlayed": [90, 0]})
+            self.db.execute("DELETE FROM ops.dirty_scopes")
+            res_ph = ownership.purge_phantom_pms(self.db, opta_player_stats_path=p_ps, calc_conn=self.db, dry_run=False)
+            self.assertEqual(res_ph["purged"], 1)
+            ds_ph = self.db.execute("SELECT scope_kind::text, player_id, team_id, competition_season_id FROM ops.dirty_scopes").fetchall()
+            self.assertEqual(ds_ph, [("player_season", p_ph, t_h, cs_id)], f"purge_phantom_pms MUST queue player_season only, got {ds_ph}")
+
+            # (ii) merge_reep_zero_fact_stubs -> player_season (0 competition_season)
+            p_opta = self.db.execute("INSERT INTO core.players(name, birth_date, country_code) VALUES ('R8 Stub Target', '1999-03-04', 'FRA') RETURNING id").fetchone()[0]
+            p_stub = self.db.execute("INSERT INTO core.players(name, birth_date, country_code) VALUES ('R8 Stub Target', '1999-03-04', 'FRA') RETURNING id").fetchone()[0]
+            self.db.execute(
+                "INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('player','opta','op_r8_st',%s,true),('player','pitchapi','pa_r8_st',%s,true),('player','transfermarkt','tm_r8_st',%s,true)",
+                (p_opta, p_stub, p_stub),
+            )
+            self.db.execute("INSERT INTO core.player_match_stats(season_id,match_id,team_id,player_id,minutes_played) VALUES (2025,%s,%s,%s,90)", (m_r8, t_h, p_opta))
+            reep_idx = _make_real_reep_index({("player", "opta", "op_r8_st", "transfermarkt"): "tm_r8_st"})
+            self.db.execute("DELETE FROM ops.dirty_scopes")
+            res_st = ownership.merge_reep_zero_fact_stubs(self.db, reep_index=reep_idx, calc_conn=self.db, dry_run=False)
+            self.assertEqual(res_st["merged"], 1)
+            ds_st = self.db.execute("SELECT scope_kind::text, player_id, team_id, competition_season_id FROM ops.dirty_scopes").fetchall()
+            self.assertEqual(ds_st, [("player_season", p_stub, t_h, cs_id)], f"merge_reep_zero_fact_stubs MUST queue player_season only, got {ds_st}")
+
+            # (iii) _sweep_residual_unindexed_refs -> team_season fallback for event-only ref (0 competition_season)
+            p_sw_c = self.db.execute("INSERT INTO core.players(name) VALUES ('R8 Sweep Canon') RETURNING id").fetchone()[0]
+            p_sw_d = self.db.execute("INSERT INTO core.players(name, merged_into) VALUES ('R8 Sweep Dup', %s) RETURNING id", (p_sw_c,)).fetchone()[0]
+            self.db.execute("INSERT INTO core.match_events(season_id,match_id,team_id,seq,event_type,minute,period,player_id,related_player_id) VALUES (2025,%s,%s,88,'goal',40,'first_half',%s,%s)", (m_r8, t_h, p_h, p_sw_d))
+            self.db.execute("DELETE FROM ops.dirty_scopes")
+            ownership._sweep_residual_unindexed_refs(self.db, [])
+            ds_sw = self.db.execute("SELECT scope_kind::text, player_id, team_id, competition_season_id FROM ops.dirty_scopes ORDER BY scope_kind, team_id").fetchall()
+            self.assertEqual(ds_sw, [("team_season", None, min(t_h, t_a), cs_id), ("team_season", None, max(t_h, t_a), cs_id)], f"_sweep_residual_unindexed_refs MUST NOT queue competition_season, got {ds_sw}")
+
+            # 23b. R7-P1-2: Crash-retried A->B reassignment converges Team A from stale 0.60 to exact shot sum 0.20 (xgot 0.10)!
+            m_sh_ab = self.db.execute(
+                "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-12-19','finished',%s,%s,0,1,'opta') RETURNING id",
+                (cs_id, t_h, t_a),
+            ).fetchone()[0]
+            self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('match','opta','om_r8_shab',%s,true)", (m_sh_ab,))
+            self.db.execute("INSERT INTO ops.family_provenance(match_id,family,provider) VALUES (%s,'team_stats','opta')", (m_sh_ab,))
+            # Post-crash state: opta_player_xmetrics ALREADY moved to Team B (0.60), Team A still holds stale 0.60/0.60/0.40,
+            # AND Team A has 1 genuine shot (xg=0.20, xgot=0.10)!
+            self.db.execute("INSERT INTO core.opta_player_xmetrics(season_id,match_id,team_id,player_id,xg,npxg,xgot) VALUES (2025,%s,%s,%s,0.60,0.60,0.40)", (m_sh_ab, t_a, p_h))
+            self.db.execute("INSERT INTO core.team_match_stats(season_id,match_id,team_id,period,xg,npxg,xgot) VALUES (2025,%s,%s,'all',0.60,0.60,0.40)", (m_sh_ab, t_h))
+            self.db.execute("INSERT INTO core.shots(season_id,match_id,team_id,shot_no,minute,xg,xgot,outcome) VALUES (2025,%s,%s,1,30,0.20,0.10,'saved')", (m_sh_ab, t_h))
+            p_xm_ab = Path(td) / "xm_r8_ab.parquet"
+            _write_parquet(p_xm_ab, {"match_id": ["om_r8_shab"], "team_id": ["ot_r8_a"], "player_id": ["op_r8_h"], "xg": [0.60], "npxg": [0.60], "xgot": [0.40]})
+            ingest.load_xmetrics(self.db, p_xm_ab)
+            a_vals = self.db.execute("SELECT xg, npxg, xgot FROM core.team_match_stats WHERE season_id=2025 AND match_id=%s AND team_id=%s", (m_sh_ab, t_h)).fetchone()
+            self.assertAlmostEqual(a_vals[0], 0.20, places=2, msg=f"Team A stale xg=0.60 MUST converge to exact shot sum 0.20, got {a_vals}")
+            self.assertIsNone(a_vals[1], f"Team A npxg with 0 opta_player_xmetrics MUST reset to NULL, got {a_vals}")
+            self.assertAlmostEqual(a_vals[2], 0.10, places=2, msg=f"Team A stale xgot=0.40 MUST converge to exact shot sum 0.10, got {a_vals}")
+            b_vals = self.db.execute("SELECT xg FROM core.team_match_stats WHERE season_id=2025 AND match_id=%s AND team_id=%s", (m_sh_ab, t_a)).fetchone()
+            self.assertAlmostEqual(b_vals[0], 0.60, places=2)
 
 
 if __name__ == "__main__":

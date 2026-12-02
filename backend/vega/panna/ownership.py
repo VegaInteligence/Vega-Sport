@@ -740,22 +740,40 @@ def _bump_invalidation_tx(
     eds: set[int] | list[int] = (),
     teams: set[int] | list[int] = (),
     queue_dirty: bool = True,
+    player_scopes: set[tuple[int, int, int]] | list[tuple[int, int, int]] = (),
+    team_scopes: set[tuple[int, int]] | list[tuple[int, int]] = (),
 ):
     """Persist ops.dirty_scopes and ops.resource_versions INSIDE the active core transaction using
     the universal lock order matching Store (`core.matches` -> `core.players/teams` ->
-    `ops.dirty_scopes (ORDER BY competition_season_id)` -> `ops.resource_versions (ORDER BY kind, id)` — Astra R5 P1-2).
+    `ops.dirty_scopes (ORDER BY competition_season_id, kind, player_id, team_id)` ->
+    `ops.resource_versions (ORDER BY kind, id)` — Astra R5 P1-2 / R7-P0-1).
     """
+    dirty_rows: set[tuple[int, str, int | None, int | None]] = set()
     if queue_dirty and eds:
-        clean_eds = sorted({int(e) for e in eds if e is not None})
-        if clean_eds:
-            cur.execute(
-                """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
-                   SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e
-                   FROM unnest(%s::integer[]) AS e
-                   ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
-                   SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
-                (clean_eds,),
-            )
+        for e in eds:
+            if e is not None:
+                dirty_rows.add((int(e), "competition_season", None, None))
+    for e, p, t in (player_scopes or ()):
+        if e is not None and p is not None and t is not None:
+            dirty_rows.add((int(e), "player_season", int(p), int(t)))
+    for e, t in (team_scopes or ()):
+        if e is not None and t is not None:
+            dirty_rows.add((int(e), "team_season", None, int(t)))
+    if dirty_rows:
+        ordered_dirty = sorted(dirty_rows, key=lambda r: (r[0], r[1], r[2] or 0, r[3] or 0))
+        cur.execute(
+            """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
+               SELECT u.kind::ops.scope_kind, u.pid, u.tid, u.ed
+               FROM unnest(%s::text[], %s::integer[], %s::integer[], %s::integer[]) AS u(kind, pid, tid, ed)
+               ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
+               SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
+            (
+                [r[1] for r in ordered_dirty],
+                [r[2] for r in ordered_dirty],
+                [r[3] for r in ordered_dirty],
+                [r[0] for r in ordered_dirty],
+            ),
+        )
     ver_pairs = sorted(
         ({("home", 1)} if (pids or mids or eds or teams) else set())
         | {("player", int(p)) for p in pids}
@@ -3890,18 +3908,46 @@ def _sweep_residual_unindexed_refs(
                                         moved_any = True
 
                         if moved_any and root_mids:
-                            for m_sid, m_id, m_ed in cur.execute(
-                                "SELECT season_id, id, competition_season_id FROM core.matches WHERE id = ANY(%s)",
+                            m_info = cur.execute(
+                                "SELECT season_id, id, competition_season_id, home_team_id, away_team_id FROM core.matches WHERE id = ANY(%s)",
                                 (root_mids,),
-                            ).fetchall():
+                            ).fetchall()
+                            for m_sid, m_id, m_ed, _h, _a in m_info:
                                 seasons_tx.add(int(m_sid))
                                 if m_ed is not None:
                                     eds_tx.add(int(m_ed))
                                 if int(m_sid) >= 2025:
                                     recent_tx.add((int(m_sid), int(m_id)))
+                            # R7-P0-1: Enqueue scoped 'player_season'/'team_season' dirty scopes (never 'competition_season'!)
+                            sw_p_scopes: set[tuple[int, int, int]] = set()
+                            sw_t_scopes: set[tuple[int, int]] = set()
+                            if eds_tx and seasons_tx:
+                                covered_sw_mids: set[int] = set()
+                                for p_mid, p_ed, p_tid in cur.execute(
+                                    """SELECT DISTINCT u.match_id, m.competition_season_id, u.team_id
+                                       FROM (
+                                         SELECT match_id, team_id FROM core.player_match_stats
+                                         WHERE season_id = ANY(%s) AND match_id = ANY(%s) AND player_id = %s AND team_id IS NOT NULL
+                                         UNION
+                                         SELECT match_id, team_id FROM core.lineup_players
+                                         WHERE season_id = ANY(%s) AND match_id = ANY(%s) AND player_id = %s AND team_id IS NOT NULL
+                                       ) u
+                                       JOIN core.matches m ON m.id = u.match_id AND m.competition_season_id IS NOT NULL""",
+                                    (sorted(seasons_tx), root_mids, canon_pid, sorted(seasons_tx), root_mids, canon_pid),
+                                ).fetchall():
+                                    sw_p_scopes.add((int(p_ed), canon_pid, int(p_tid)))
+                                    covered_sw_mids.add(int(p_mid))
+                                for _ms, m_id, m_ed, h_tid, a_tid in m_info:
+                                    if m_ed is not None and int(m_id) not in covered_sw_mids:
+                                        for tid_ in (h_tid, a_tid):
+                                            if tid_ is not None:
+                                                sw_t_scopes.add((int(m_ed), int(tid_)))
                             pid_seasons_tx = {(p, s) for p in lock_pids for s in seasons_tx}
                             pid_mids_tx = {(p, m) for p in lock_pids for m in root_mids}
-                            _bump_invalidation_tx(cur, pids=set(lock_pids), mids=set(root_mids), eds=eds_tx, queue_dirty=True)
+                            _bump_invalidation_tx(
+                                cur, pids=set(lock_pids), mids=set(root_mids), eds=eds_tx,
+                                queue_dirty=False, player_scopes=sw_p_scopes, team_scopes=sw_t_scopes,
+                            )
                             _record_agg_pending_tx(
                                 cur,
                                 f"sweep:{canon_pid}:{uuid.uuid4().hex[:8]}",
@@ -9000,15 +9046,41 @@ def merge_reep_zero_fact_stubs(
                             touched_mids = {int(m) for ms in (dup_by_s or {}).values() for m in ms}
                             touched_seasons = {int(s) for s in (dup_by_s or {})}
                             touched_eds: set[int] = set()
+                            stub_p_scopes: set[tuple[int, int, int]] = set()
+                            stub_t_scopes: set[tuple[int, int]] = set()
                             if touched_mids:
-                                touched_eds = {
-                                    int(r[0])
-                                    for r in cur.execute(
-                                        "SELECT DISTINCT competition_season_id FROM core.matches WHERE id = ANY(%s) AND competition_season_id IS NOT NULL",
-                                        (sorted(touched_mids),),
-                                    ).fetchall()
-                                }
-                            _bump_invalidation_tx(cur, pids={o_pid, stub_pid}, mids=touched_mids, eds=touched_eds, queue_dirty=bool(touched_eds))
+                                sorted_tmids = sorted(touched_mids)
+                                m_info = cur.execute(
+                                    "SELECT id, competition_season_id, home_team_id, away_team_id FROM core.matches WHERE id = ANY(%s) AND competition_season_id IS NOT NULL",
+                                    (sorted_tmids,),
+                                ).fetchall()
+                                touched_eds = {int(r[1]) for r in m_info}
+                                if touched_eds and touched_seasons:
+                                    covered_st_mids: set[int] = set()
+                                    for p_mid, p_ed, p_tid in cur.execute(
+                                        """SELECT DISTINCT u.match_id, m.competition_season_id, u.team_id
+                                           FROM (
+                                             SELECT match_id, team_id FROM core.player_match_stats
+                                             WHERE season_id = ANY(%s) AND match_id = ANY(%s) AND player_id = %s AND team_id IS NOT NULL
+                                             UNION
+                                             SELECT match_id, team_id FROM core.lineup_players
+                                             WHERE season_id = ANY(%s) AND match_id = ANY(%s) AND player_id = %s AND team_id IS NOT NULL
+                                           ) u
+                                           JOIN core.matches m ON m.id = u.match_id AND m.competition_season_id IS NOT NULL""",
+                                        (sorted(touched_seasons), sorted_tmids, stub_pid, sorted(touched_seasons), sorted_tmids, stub_pid),
+                                    ).fetchall():
+                                        stub_p_scopes.add((int(p_ed), stub_pid, int(p_tid)))
+                                        covered_st_mids.add(int(p_mid))
+                                    for m_id, m_ed, h_tid, a_tid in m_info:
+                                        if int(m_id) not in covered_st_mids:
+                                            for tid_ in (h_tid, a_tid):
+                                                if tid_ is not None:
+                                                    stub_t_scopes.add((int(m_ed), int(tid_)))
+                            # R7-P0-1: Enqueue scoped 'player_season'/'team_season' dirty scopes (never 'competition_season'!)
+                            _bump_invalidation_tx(
+                                cur, pids={o_pid, stub_pid}, mids=touched_mids, eds=touched_eds,
+                                queue_dirty=False, player_scopes=stub_p_scopes, team_scopes=stub_t_scopes,
+                            )
                             _record_agg_pending_tx(
                                 cur, asset_key,
                                 pids={o_pid, stub_pid},
@@ -9457,32 +9529,58 @@ def purge_phantom_pms(
                             del_tables.append("player_match_advanced")
                         if owns_halves:
                             del_tables.append("player_match_half_stats")
+                        pms_tids_for_p: list[int | None] = []
                         for tbl in del_tables:
-                            cur.execute(
-                                sql.SQL("DELETE FROM core.{t} WHERE season_id = %s AND match_id = %s AND player_id = %s").format(
-                                    t=sql.Identifier(tbl)
-                                ),
-                                (sid_i, mid_i, pid_i),
-                            )
-                        purged_m_pids.append(pid_i)
+                            if tbl == "player_match_stats":
+                                for (pt_id,) in cur.execute(
+                                    "DELETE FROM core.player_match_stats WHERE season_id = %s AND match_id = %s AND player_id = %s RETURNING team_id",
+                                    (sid_i, mid_i, pid_i),
+                                ).fetchall():
+                                    pms_tids_for_p.append(int(pt_id) if pt_id is not None else None)
+                            else:
+                                cur.execute(
+                                    sql.SQL("DELETE FROM core.{t} WHERE season_id = %s AND match_id = %s AND player_id = %s").format(
+                                        t=sql.Identifier(tbl)
+                                    ),
+                                    (sid_i, mid_i, pid_i),
+                                )
+                        purged_m_pids.append((pid_i, pms_tids_for_p))
                     if purged_m_pids:
-                        ed_row = cur.execute("SELECT competition_season_id FROM core.matches WHERE id = %s", (mid_i,)).fetchone()
-                        eds_m = {int(ed_row[0])} if ed_row and ed_row[0] is not None else set()
-                        changed_pm_m = {(sid_i, mid_i, p) for p in purged_m_pids}
-                        _bump_invalidation_tx(cur, pids=set(purged_m_pids), mids={mid_i}, eds=eds_m, queue_dirty=bool(eds_m))
+                        m_row = cur.execute("SELECT competition_season_id, home_team_id, away_team_id FROM core.matches WHERE id = %s", (mid_i,)).fetchone()
+                        eds_m = {int(m_row[0])} if m_row and m_row[0] is not None else set()
+                        p_only_ids = [p for p, _tids in purged_m_pids]
+                        p_scopes_m: set[tuple[int, int, int]] = set()
+                        t_scopes_m: set[tuple[int, int]] = set()
+                        if eds_m:
+                            ed_i = next(iter(eds_m))
+                            for p_i, pt_list in purged_m_pids:
+                                valid_tids = [t for t in pt_list if t is not None]
+                                if valid_tids:
+                                    for t_i in valid_tids:
+                                        p_scopes_m.add((ed_i, p_i, t_i))
+                                else:
+                                    for fb_tid in (m_row[1], m_row[2]):
+                                        if fb_tid is not None:
+                                            t_scopes_m.add((ed_i, int(fb_tid)))
+                        changed_pm_m = {(sid_i, mid_i, p) for p in p_only_ids}
+                        # R7-P0-1: Enqueue scoped 'player_season'/'team_season' dirty scopes (never 'competition_season'!)
+                        _bump_invalidation_tx(
+                            cur, pids=set(p_only_ids), mids={mid_i}, eds=eds_m,
+                            queue_dirty=False, player_scopes=p_scopes_m, team_scopes=t_scopes_m,
+                        )
                         _record_agg_pending_tx(
                             cur, asset_key,
-                            pids=set(purged_m_pids),
+                            pids=set(p_only_ids),
                             eds=eds_m,
                             mids={mid_i},
                             seasons={sid_i},
                             changed_pm=changed_pm_m,
-                            pid_seasons={(p, sid_i) for p in purged_m_pids},
-                            pid_mids={(p, mid_i) for p in purged_m_pids},
+                            pid_seasons={(p, sid_i) for p in p_only_ids},
+                            pid_mids={(p, mid_i) for p in p_only_ids},
                         )
                         purged_pm.update(changed_pm_m)
                         pending_assets.append(asset_key)
-                        summary["purged"] += len(purged_m_pids)
+                        summary["purged"] += len(p_only_ids)
 
         # 3. PK-ordered chunked agg.player_match_grades / exclusions purge on agg_target
         if purged_pm:
