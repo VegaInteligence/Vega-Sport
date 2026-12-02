@@ -585,13 +585,13 @@ Resources:
     Condition: Worker
     Properties:
       AlarmName: vega-v2-daily-missing-success
-      AlarmDescription: No clean daily_once pass (outcome=ok) completed in /ecs/vega-v2-worker over the last 24 hours
+      AlarmDescription: No clean daily_once pass (outcome=ok) completed in /ecs/vega-v2-worker over the last 28 hours (24h cadence + 4h jitter/runtime grace)
       Namespace: Vega/Worker
       MetricName: DailyOnceSuccess
       Statistic: Sum
-      Period: 86400
-      EvaluationPeriods: 1
-      DatapointsToAlarm: 1
+      Period: 3600
+      EvaluationPeriods: 28
+      DatapointsToAlarm: 28
       Threshold: 1
       ComparisonOperator: LessThanThreshold
       TreatMissingData: breaching
@@ -677,13 +677,13 @@ Resources:
     Condition: PannaSync
     Properties:
       AlarmName: vega-v2-panna-sync-missing-success
-      AlarmDescription: No clean PannaData sync (sync_complete status=ok) completed in /ecs/vega-v2-worker over the last 24 hours while schedule is ENABLED
+      AlarmDescription: No clean PannaData sync (sync_complete status=ok) completed in /ecs/vega-v2-worker over the last 28 hours while schedule is ENABLED (24h cadence + 4h jitter/runtime grace)
       Namespace: Vega/Worker
       MetricName: PannaSyncSuccess
       Statistic: Sum
-      Period: 86400
-      EvaluationPeriods: 1
-      DatapointsToAlarm: 1
+      Period: 3600
+      EvaluationPeriods: 28
+      DatapointsToAlarm: 28
       Threshold: 1
       ComparisonOperator: LessThanThreshold
       TreatMissingData: breaching

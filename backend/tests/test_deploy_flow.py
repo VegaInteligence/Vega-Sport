@@ -2488,8 +2488,41 @@ class DeployFlowTest(unittest.TestCase):
         self.assertEqual(worker_ops, [("0", "DISABLED"), ("1", "ENABLED")], f"expected disable then restore: {worker_ops}")
         self.assertEqual(migrated.state["stacks"]["vega-v2-worker"]["parameters"]["PannaScheduleState"], "ENABLED")
 
-        # 6. Explicit PANNA_SCHEDULE_STATE=DISABLED override honors DISABLED and sets WatchPannaSync=false!
-        disabled = self.deploy(migrated.state, {"PANNA_SCHEDULE_STATE": "DISABLED"})
+        # 5b. Track A #216 P2-4: Blocking deploy from ENABLED that fails mid-migration (STATE_UNSAFE=true,
+        #     worker stack left at PannaScheduleState=DISABLED, phase=stopped) MUST persist before.panna_schedule=ENABLED
+        #     in state.json and restore PannaScheduleState=ENABLED + WatchPannaSync=true on the recovery Deploy!
+        self.repo.write("backend/sql/200_f12_recover.sql", "CREATE TABLE ops.f12_recover (id integer);\nSELECT 1 / 0;\n")
+        self.repo.commit("F12 failing migration")
+        failed = self.deploy(migrated.state)
+        self.assertNotEqual(failed.code, 0, failed.log)
+        self.assertEqual([exit_code for _, exit_code in failed.tasks()], [1])
+        self.assertEqual(failed.state["stacks"]["vega-v2-worker"]["parameters"]["PannaScheduleState"], "DISABLED")
+        st_failed = failed.deploy_state()
+        self.assertEqual((st_failed["phase"], st_failed["unsafe"], (st_failed.get("before") or {}).get("panna_schedule")),
+                         ("stopped", True, "ENABLED"))
+        self.repo.write("backend/sql/200_f12_recover.sql", "CREATE TABLE ops.f12_recover (id integer);\n")
+        self.repo.commit("F12 fixed migration")
+        recovered = self.deploy(failed.state)
+        self.assert_done(recovered)
+        self.assertEqual(recovered.state["stacks"]["vega-v2-worker"]["parameters"]["PannaScheduleState"], "ENABLED")
+        self.assertEqual(recovered.state["stacks"]["vega-v2-alerts"]["parameters"]["WatchPannaSync"], "true")
+
+        # 6. Track A #216 P1-1: DEPLOY_COMPONENTS=auto on an UNCHANGED commit MUST NOT exit "nothing to deploy"
+        #    when PANNA_SCHEDULE_STATE=DISABLED (or ENABLED) is explicitly supplied — it MUST select all and apply it!
+        auto_disabled = self.deploy(recovered.state, {"DEPLOY_COMPONENTS": "auto", "PANNA_SCHEDULE_STATE": "DISABLED"})
+        self.assert_done(auto_disabled)
+        self.assertIn("deploy: auto: selected all (PANNA_SCHEDULE_STATE=DISABLED requires a full Deploy)", auto_disabled.log)
+        self.assertEqual(auto_disabled.state["stacks"]["vega-v2-worker"]["parameters"]["PannaScheduleState"], "DISABLED")
+        self.assertEqual(auto_disabled.state["stacks"]["vega-v2-alerts"]["parameters"]["WatchPannaSync"], "false")
+
+        auto_enabled = self.deploy(auto_disabled.state, {"DEPLOY_COMPONENTS": "auto", "PANNA_SCHEDULE_STATE": "ENABLED"})
+        self.assert_done(auto_enabled)
+        self.assertIn("deploy: auto: selected all (PANNA_SCHEDULE_STATE=ENABLED requires a full Deploy)", auto_enabled.log)
+        self.assertEqual(auto_enabled.state["stacks"]["vega-v2-worker"]["parameters"]["PannaScheduleState"], "ENABLED")
+        self.assertEqual(auto_enabled.state["stacks"]["vega-v2-alerts"]["parameters"]["WatchPannaSync"], "true")
+
+        # 7. Explicit DEPLOY_COMPONENTS=all PANNA_SCHEDULE_STATE=DISABLED override honors DISABLED and sets WatchPannaSync=false!
+        disabled = self.deploy(auto_enabled.state, {"PANNA_SCHEDULE_STATE": "DISABLED"})
         self.assert_done(disabled)
         self.assertEqual(disabled.state["stacks"]["vega-v2-worker"]["parameters"]["PannaScheduleState"], "DISABLED")
         self.assertEqual(disabled.state["stacks"]["vega-v2-alerts"]["parameters"]["WatchPannaSync"], "false")

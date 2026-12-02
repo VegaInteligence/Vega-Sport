@@ -66,6 +66,37 @@ class MaintenanceEntriesTest(unittest.TestCase):
         self.assertEqual(self.run_state(*args).returncode, 5, "a stale ETag must still be refused")
         self.assertEqual(self.doc(), saved)
 
+    def test_TrackA_before_panna_schedule_persists_and_stays_backwards_compatible(self):
+        owner = "gh-5552-1"
+        # 1. Legacy state.json missing before.panna_schedule emits empty STATE_BEFORE_PANNA_SCHEDULE cleanly.
+        self.held(owner, phase="stopped", before={"worker": 1, "backfill": 0, "image": "old", "digest": "d"})
+        acquired = self.run_state("acquire", "--owner", owner)
+        self.assertEqual(acquired.returncode, 0, acquired.stderr)
+        self.assertIn("STATE_BEFORE_PANNA_SCHEDULE=''", acquired.stdout)
+
+        # 2. Setting before.panna_schedule=ENABLED persists it and exports STATE_BEFORE_PANNA_SCHEDULE=ENABLED.
+        self.held(owner)
+        done = self.run_state(
+            "set", "--owner", owner, "--etag", '"held"',
+            "phase=stopped", "before.worker=1", "before.backfill=0",
+            "before.image=prev", "before.digest=d", "before.panna_schedule=ENABLED",
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("STATE_BEFORE_PANNA_SCHEDULE=ENABLED", done.stdout)
+        self.assertEqual(self.doc()["before"]["panna_schedule"], "ENABLED")
+
+        # 3. Invalid before.panna_schedule value is rejected.
+        self.held(owner)
+        bad = self.run_state("set", "--owner", owner, "--etag", '"held"', "before.panna_schedule=MAYBE")
+        self.assertEqual(bad.returncode, 1)
+
+        # 4. release --done clears before and resets STATE_BEFORE_PANNA_SCHEDULE=''.
+        self.held(owner, phase="stopped", before={"worker": 1, "backfill": 0, "image": "prev", "digest": "d", "panna_schedule": "ENABLED"})
+        rel = self.run_state("release", "--owner", owner, "--etag", '"held"', "--done")
+        self.assertEqual(rel.returncode, 0, rel.stderr)
+        self.assertIn("STATE_BEFORE_PANNA_SCHEDULE=''", rel.stdout)
+        self.assertIsNone(self.doc()["before"])
+
     def test_GH157_ac_abandon_refuses_what_the_deploy_can_check(self):
         self.held("gh-5551-1")
         done = self.run_state("abandon", "--holder", "gh-5551-1", "--reason", "test")

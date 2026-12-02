@@ -852,9 +852,10 @@ on_exit() {
     if [ "$STATE_PHASE" = stopped ] && restorable; then
       if still_ours; then
         echo "deploy: failed with the worker and the backfill stopped, their image and template unchanged on the stack: restoring them (worker $STATE_BEFORE_WORKER, backfill $STATE_BEFORE_BACKFILL, image $STATE_BEFORE_IMAGE)"
-        local restore_extra=()
-        if [ -n "${CUR_PANNA_SCHEDULE:-}" ] && worker_has_param PannaScheduleState; then
-          restore_extra=(PannaScheduleState="$CUR_PANNA_SCHEDULE")
+        local restore_extra=() restore_panna
+        restore_panna=${STATE_BEFORE_PANNA_SCHEDULE:-${CUR_PANNA_SCHEDULE:-}}
+        if [ -n "$restore_panna" ] && worker_has_param PannaScheduleState; then
+          restore_extra=(PannaScheduleState="$restore_panna")
         fi
         if previous_template DesiredCount="$STATE_BEFORE_WORKER" BackfillDesiredCount="$STATE_BEFORE_BACKFILL" ${restore_extra[@]+"${restore_extra[@]}"}; then
           release_state --done || true
@@ -902,28 +903,33 @@ live_param() {
 # VI-135: auto mode resolves to none, api, worker, alerts or safely falls back to all from committed git diffs and
 # bidirectional live-config digest stored in state.json (zero extra CloudFormation describe-stacks calls).
 if [ "$COMPONENTS" = auto ]; then
-  auto_flags=()
-  inherited && auto_flags=(--inherited)
-  auto_out=$(python3 infra/aws/deploy_components.py decide \
-    --git-dir "${VEGA_V2_DEPLOY_GIT_DIR:-}" --target "$TAG" \
-    --deployed-all "$STATE_DEPLOYED_ALL" --deployed-api "$STATE_DEPLOYED_API" \
-    --deployed-worker "$STATE_DEPLOYED_WORKER" --deployed-alerts "$STATE_DEPLOYED_ALERTS" \
-    --deployed-live-sha "$STATE_DEPLOYED_LIVE_SHA" \
-    --waf-mode "${WAF_MODE:-}" --waf-probes "${WAF_PROBES:-}" --worker-count "$COUNT" \
-    --backfill-count "${BACKFILL_DESIRED_COUNT:-}" --import-archives "${IMPORT_ARCHIVES:-false}" \
-    --live-provider "${LIVE_PROVIDER:-}" --live-exposure "${LIVE_EXPOSURE:-}" \
-    --live-poll-interval "${LIVE_POLL_INTERVAL:-}" --live-max-rpm "${LIVE_MAX_RPM:-}" \
-    --live-daily-budget "${LIVE_DAILY_BUDGET:-}" --live-quota-reserve "${LIVE_QUOTA_RESERVE:-}" \
-    --deploy-grants "$DEPLOY_GRANTS" ${auto_flags[@]+"${auto_flags[@]}"})
-  eval "$auto_out"
-  if [ "$AUTO_COMPONENT" = none ]; then
-    echo "deploy: auto: no backend component changed ($AUTO_REASON); nothing to deploy"
-    release_state --done
-    echo "done"
-    exit 0
+  if [ -n "${PANNA_SCHEDULE_STATE:-}" ]; then
+    COMPONENTS=all
+    echo "deploy: auto: selected all (PANNA_SCHEDULE_STATE=$PANNA_SCHEDULE_STATE requires a full Deploy)"
+  else
+    auto_flags=()
+    inherited && auto_flags=(--inherited)
+    auto_out=$(python3 infra/aws/deploy_components.py decide \
+      --git-dir "${VEGA_V2_DEPLOY_GIT_DIR:-}" --target "$TAG" \
+      --deployed-all "$STATE_DEPLOYED_ALL" --deployed-api "$STATE_DEPLOYED_API" \
+      --deployed-worker "$STATE_DEPLOYED_WORKER" --deployed-alerts "$STATE_DEPLOYED_ALERTS" \
+      --deployed-live-sha "$STATE_DEPLOYED_LIVE_SHA" \
+      --waf-mode "${WAF_MODE:-}" --waf-probes "${WAF_PROBES:-}" --worker-count "$COUNT" \
+      --backfill-count "${BACKFILL_DESIRED_COUNT:-}" --import-archives "${IMPORT_ARCHIVES:-false}" \
+      --live-provider "${LIVE_PROVIDER:-}" --live-exposure "${LIVE_EXPOSURE:-}" \
+      --live-poll-interval "${LIVE_POLL_INTERVAL:-}" --live-max-rpm "${LIVE_MAX_RPM:-}" \
+      --live-daily-budget "${LIVE_DAILY_BUDGET:-}" --live-quota-reserve "${LIVE_QUOTA_RESERVE:-}" \
+      --deploy-grants "$DEPLOY_GRANTS" ${auto_flags[@]+"${auto_flags[@]}"})
+    eval "$auto_out"
+    if [ "$AUTO_COMPONENT" = none ]; then
+      echo "deploy: auto: no backend component changed ($AUTO_REASON); nothing to deploy"
+      release_state --done
+      echo "done"
+      exit 0
+    fi
+    COMPONENTS=$AUTO_COMPONENT
+    echo "deploy: auto: selected $COMPONENTS ($AUTO_REASON)"
   fi
-  COMPONENTS=$AUTO_COMPONENT
-  echo "deploy: auto: selected $COMPONENTS ($AUTO_REASON)"
   if [ "$COMPONENTS" = all ]; then
     load_pitchapi_key
     account_preflight
@@ -1190,7 +1196,7 @@ if [ "$COMPONENTS" = all ]; then
 # leaves it for the next run (keep). Never written over saved counts.
 if [ -z "$WORKER_STACK" ] && [ "$REPO" = absent ] && [ "$STATE_PHASE" != stopped ]; then
   target_worker=1; [ "$COUNT" = keep ] || target_worker=$COUNT
-  set_state phase=stopped before.worker="$target_worker" before.backfill="${BACKFILL_DESIRED_COUNT:-0}" before.image= before.digest= changed=true unsafe=false
+  set_state phase=stopped before.worker="$target_worker" before.backfill="${BACKFILL_DESIRED_COUNT:-0}" before.image= before.digest= before.panna_schedule="${PANNA_SCHEDULE_STATE:-DISABLED}" changed=true unsafe=false
   echo "deploy: a first install: its target (worker $target_worker, backfill ${BACKFILL_DESIRED_COUNT:-0}) saved before anything is created"
 fi
 # The worker and the backfill keep the counts they have (0 or 1) unless WORKER_DESIRED_COUNT and BACKFILL_DESIRED_COUNT
@@ -1208,8 +1214,16 @@ if [ -z "$BACKFILL" ]; then
   else BACKFILL=${CUR_BACKFILL:-0}; fi
   case "$BACKFILL" in 0|1) ;; *) BACKFILL=0 ;; esac
 fi
-# Track A F12: preserve deployed PannaScheduleState unless PANNA_SCHEDULE_STATE overrides (default DISABLED).
-PANNA_SCHEDULE=${PANNA_SCHEDULE_STATE:-${CUR_PANNA_SCHEDULE:-DISABLED}}
+# Track A F12: preserve deployed PannaScheduleState unless PANNA_SCHEDULE_STATE overrides (default DISABLED);
+# when recovering a stopped Deploy whose migration failed after disabling the schedule, restore state.json's saved value.
+PANNA_SCHEDULE=${PANNA_SCHEDULE_STATE:-}
+if [ -z "$PANNA_SCHEDULE" ]; then
+  if [ "$STATE_PHASE" = stopped ] && [ -n "${STATE_BEFORE_PANNA_SCHEDULE:-}" ]; then
+    PANNA_SCHEDULE=$STATE_BEFORE_PANNA_SCHEDULE
+  else
+    PANNA_SCHEDULE=${CUR_PANNA_SCHEDULE:-DISABLED}
+  fi
+fi
 case "$PANNA_SCHEDULE" in DISABLED|ENABLED) ;; *) PANNA_SCHEDULE=DISABLED ;; esac
 # Only a fresh database can opt out of the origin reads, and only before its first publication.
 public_read_flags=()
@@ -1640,7 +1654,7 @@ if [ "$STOP" = true ]; then
   if [ "$FRESH" = false ] && [ "$STATE_PHASE" != stopped ]; then
     # Save counts and mark changed=true before the merged stop + candidate template update (GH157.3).
     # If CloudFormation fails and rolls back, restorable() confirms ImageTag and TemplateDigest unchanged.
-    set_state phase=stopped before.worker="${CUR_COUNT:-0}" before.backfill="${CUR_BACKFILL:-0}" before.image="$CUR_IMAGE" before.digest="$CUR_DIGEST" changed=true unsafe=false
+    set_state phase=stopped before.worker="${CUR_COUNT:-0}" before.backfill="${CUR_BACKFILL:-0}" before.image="$CUR_IMAGE" before.digest="$CUR_DIGEST" before.panna_schedule="${CUR_PANNA_SCHEDULE:-}" changed=true unsafe=false
     echo "deploy: the counts saved (worker ${CUR_COUNT:-0}, backfill ${CUR_BACKFILL:-0}) before the worker and the backfill stop"
   else
     set_state changed=true

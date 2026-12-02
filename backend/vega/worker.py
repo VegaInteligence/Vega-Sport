@@ -1490,6 +1490,19 @@ def release_daily_lock(conn):
         pass
 
 
+def _active_daily_backoffs(worker, now):
+    """Return sorted step names still held in unexpired retry_at error backoff (in RAM or ops.daily_steps)."""
+    active = set()
+    for step, dt in (getattr(worker, "_retry_at", None) or {}).items():
+        if dt is not None and dt > now:
+            name = " ".join(str(part) for part in step) if isinstance(step, tuple) else str(step)
+            active.add(name)
+    for name, dt in (getattr(worker, "_persisted_retry_at", None) or {}).items():
+        if dt is not None and dt > now:
+            active.add(str(name))
+    return sorted(active)
+
+
 def run_daily_once(worker, *, stop=None, lock_held=False):
     """Execute one complete heavy daily pass guarded by a non-blocking PG advisory lock (#167 / W11)."""
     stop = stop or (lambda: False)
@@ -1507,6 +1520,8 @@ def run_daily_once(worker, *, stop=None, lock_held=False):
         except TypeError:
             worker.daily()
         failed_steps = list(getattr(worker, "_last_daily_errors", ()))
+        now = worker.clock() if callable(getattr(worker, "clock", None)) else utcnow()
+        backoff_steps = _active_daily_backoffs(worker, now)
         gc.collect()
         publish_failed = False
         if not stop():
@@ -1518,8 +1533,8 @@ def run_daily_once(worker, *, stop=None, lock_held=False):
             emit_metric("daily_once", (time.monotonic() - started) * 1000, outcome="stopped")
             print(f"daily once outcome=stopped failed_steps={len(failed_steps)}", flush=True)
             return "stopped"
-        if failed_steps or publish_failed:
-            names = list(failed_steps) + (["publish"] if publish_failed else [])
+        if failed_steps or backoff_steps or publish_failed:
+            names = list(dict.fromkeys([*failed_steps, *backoff_steps, *(["publish"] if publish_failed else [])]))
             emit_metric("daily_once", (time.monotonic() - started) * 1000, outcome="partial_error")
             print(f"daily once outcome=partial_error failed_steps={','.join(names)}", flush=True)
             return "partial_error"

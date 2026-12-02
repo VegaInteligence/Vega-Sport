@@ -144,7 +144,27 @@ node --test backend/api/test/live.test.mjs tests/live-client.test.mjs
 | Colima Docker + PG 18.3 `test_deploy_flow.py` (`F12`, `GH348`, `GH340`, `VI-135j`, `Wave2`) | 100% pass | **PASS** (8/8 OK in 197.2s, clean `tearDownClass`) | 0 |
 | Node `backend/api/test/live.test.mjs` + `tests/live-client.test.mjs` | 100% pass | **PASS** (13/13 OK in 90ms) | 0 |
 
-## 5. Limitations & Cleanup Proof
+## 5. Round 2 Verifier Bounce-Back Closure (`#216`: 1 P1 + 3 P2)
+
+All 4 findings from `@infra-live-verifier` (`#216`; with `@coordinator` approval in `#220` for `infra/aws/deploy_state.py`) were addressed tests-first (RED -> GREEN):
+
+| Finding | Fix | Regression Tests Added / Updated |
+| --- | --- | --- |
+| **P1-1 (`deploy.sh:904-933`)** | In `if [ "$COMPONENTS" = auto ]`, when `PANNA_SCHEDULE_STATE` is non-empty, select `COMPONENTS=all` directly (`echo "deploy: auto: selected all (PANNA_SCHEDULE_STATE=$PANNA_SCHEDULE_STATE requires a full Deploy)"`) and run `load_pitchapi_key`, `account_preflight`, `panna_preflight`, `trap on_exit EXIT` so unchanged/API-only commits never silently exit `"nothing to deploy"`. | `test_deploy_flow.py::test_TrackA_F12_native_panna_schedule_disable_drain_restore_and_override` (step 6: unchanged commit `DEPLOY_COMPONENTS=auto` + `PANNA_SCHEDULE_STATE=DISABLED` then `ENABLED`) |
+| **P2-2 (`alerts.yaml:592-594,684-686`)** | Changed `DailyMissingSuccessAlarm` & `PannaSyncMissingSuccessAlarm` from `Period: 86400, EvaluationPeriods: 1` to `Period: 3600, EvaluationPeriods: 28, DatapointsToAlarm: 28` (28h = 24h cadence + 4h jitter/runtime grace) and updated descriptions. | `test_alerts.py::test_TrackA_standalone_daily_and_panna_sync_alarms_bypass_service_group_blind_spot` |
+| **P2-3 (`worker.py:736-755,1503-1527`)** | Added `_active_daily_backoffs(worker, now)` scanning unexpired `dt > now` entries across `worker._retry_at` and `worker._persisted_retry_at` (hydrated from `ops.daily_steps`); `run_daily_once()` emits `outcome=partial_error` (never `ok`) while any step/season remains in retry backoff, returning `ok` once backoff expires and succeeds. | `test_worker.py::test_TrackA_OP01_daily_once_reports_partial_error_when_any_step_fails` (steps 2-4: in-RAM backoff, fresh container persisted `ops.daily_steps` backoff, clean retry recovery) |
+| **P2-4 (`deploy_state.py`, `deploy.sh:856,1193,1212,1643`)** | Added backwards-compatible optional `before.panna_schedule` -> `STATE_BEFORE_PANNA_SCHEDULE` in `infra/aws/deploy_state.py` (defaults to `""` on older `state.json`, validates `""|DISABLED|ENABLED`); saved `before.panna_schedule` on first install and Step 4 stop; restored `STATE_BEFORE_PANNA_SCHEDULE` in `deploy.sh` recovery and `on_exit()` rollback. | `test_deploy_state.py::test_TrackA_before_panna_schedule_persists_and_stays_backwards_compatible` + `test_deploy_flow.py::test_TrackA_F12_native_panna_schedule_disable_drain_restore_and_override` (step 5b: failing migration `STATE_UNSAFE=true` then recovery Deploy restoring `PannaScheduleState=ENABLED` + `WatchPannaSync=true`) |
+
+### Round 2 Verification Matrix
+
+| Suite / Check | Result | Skips |
+| --- | --- | --- |
+| `bash -n infra/aws/deploy.sh` + `uvx cfn-lint==1.43.0` (`us-east-2` + `us-east-1`) | **PASS** (0 errors, 0 warnings) | 0 |
+| Non-PG infra/alerts/state/grants/CI (`test_vague3_infra_optimisations`, `test_alerts` 30/30 w/ JS `FilterPatternTest`, `test_api_capacity`, `test_deploy_state` 9/9, `test_panna_fargate_infra`, `test_cost_caps`, `test_deploy_grants`, `test_deploy_ci_guard`, `test_ci_zones`, `DeployFakesDaemonTest`) | **PASS** (133/133 OK in 22.3s) | 0 |
+| PG 18.3 `test_worker.py` + `test_vague2_worker_optimisations.py` + `test_perf_bdd_worker.py` | **PASS** (94/94 OK in 36.0s) | 0 |
+| Colima Docker + PG 18.3 `test_deploy_flow.py` (`F12`, `GH157_h_i`, `GH348`, `GH340` x2, `VI-135j`, `Wave2` x3) | **PASS** (9/9 OK in 232.6s) | 0 |
+
+## 6. Limitations & Cleanup Proof
 
 - `tests/match-live-render.test.mjs` was not executed in this isolated worktree because `dashboard/node_modules` (`next/dist/compiled/babel/core`) is not installed in the worktree (`dashboard/frontend/` was NOT modified in Track A).
 - Disposable PG 18.3 database cleanup verification (`SELECT datname FROM pg_database WHERE datname LIKE 'vega\_v2\_ta\_%'`): **`[]` (0 leftover databases)**.

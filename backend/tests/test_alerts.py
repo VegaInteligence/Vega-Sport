@@ -584,8 +584,19 @@ class AlarmsOfGH204Test(unittest.TestCase):
                 self.assertEqual(prop(miss_alarm, "Condition"), cond_miss)
                 self.assertEqual((prop(launch_alarm, "Threshold"), prop(launch_alarm, "TreatMissingData")), ("1", "notBreaching"))
                 self.assertEqual((prop(crash_alarm, "Threshold"), prop(crash_alarm, "TreatMissingData")), ("1", "notBreaching"))
-                self.assertEqual((prop(miss_alarm, "Period"), prop(miss_alarm, "Threshold"), prop(miss_alarm, "ComparisonOperator"), prop(miss_alarm, "TreatMissingData")),
-                                 ("86400", "1", "LessThanThreshold", "breaching"))
+                # Track A #216 P2-2: 28x1h rolling window (24h cadence + 4h runtime/jitter grace) avoids daily 86400s flapping.
+                self.assertEqual(
+                    (
+                        prop(miss_alarm, "Period"),
+                        prop(miss_alarm, "EvaluationPeriods"),
+                        prop(miss_alarm, "DatapointsToAlarm"),
+                        prop(miss_alarm, "Threshold"),
+                        prop(miss_alarm, "ComparisonOperator"),
+                        prop(miss_alarm, "TreatMissingData"),
+                    ),
+                    ("3600", "28", "28", "1", "LessThanThreshold", "breaching"),
+                )
+                self.assertIn("28 hours", prop(miss_alarm, "AlarmDescription"))
 
         # Verify the metric filter patterns match real success lines and reject partial/error/locked runs!
         filters = {re.search(r"MetricName: (\w+)", b).group(1): prop(b, "FilterPattern")

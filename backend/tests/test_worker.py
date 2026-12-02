@@ -2339,11 +2339,12 @@ class W11WorkerDispatchTest(unittest.TestCase):
                 return DummyCur()
 
         client = PitchClient("pk_test_synthetic", interval=0, retries=0, transport=lambda *a: (200, {}, b"{}"), sleep=lambda _: None)
-        w = Worker(Store(DummyConn()), client, clock=lambda: datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc), source_get=None)
+        clock_now = [datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)]
+        w = Worker(Store(DummyConn()), client, clock=lambda: clock_now[0], source_get=None)
         w._scoped = w._archive_twins = w._analyzed = w._fetch_log_purged = w._archives = w._lineups = w._award = datetime(2026, 12, 2).date()
         w._probable = datetime(2026, 12, 2, 11, 59, tzinfo=timezone.utc)
 
-        # When an individual step inside daily() fails (e.g. elo raises), run_daily_once MUST NOT emit daily_once outcome=ok!
+        # 1. When an individual step inside daily() fails (e.g. elo raises), run_daily_once MUST NOT emit daily_once outcome=ok!
         out = io.StringIO()
         with patch.object(worker_mod, "due_seasons", return_value=[]), \
              patch.object(worker_mod, "elo_due", return_value=True), \
@@ -2356,10 +2357,72 @@ class W11WorkerDispatchTest(unittest.TestCase):
             outcome = worker_mod.run_daily_once(w, lock_held=True)
         logs = out.getvalue()
         self.assertEqual(outcome, "partial_error", f"step failure must not report ok; logs:\n{logs}")
-        self.assertNotIn("step=daily_once", logs.replace("outcome=partial_error", "MARK").split("outcome=ok")[0] if "outcome=ok" in logs and "step=daily_once" in logs.split("outcome=ok")[0] else "")
         self.assertFalse(any("step=daily_once" in ln and "outcome=ok" in ln for ln in logs.splitlines()), f"must never emit daily_once outcome=ok on step failure:\n{logs}")
         self.assertTrue(any("step=daily_once" in ln and "outcome=partial_error" in ln for ln in logs.splitlines()), logs)
         self.assertIn("failed_steps=elo", logs)
+
+        # 2. Track A #216 P2-3: Run 2 five minutes later while `elo` is still in 1h retry_at backoff ->
+        #    _daily_step skips `elo` so _last_daily_errors==[], yet run_daily_once MUST still report partial_error!
+        clock_now[0] = datetime(2026, 12, 2, 12, 5, tzinfo=timezone.utc)
+        out2 = io.StringIO()
+        with patch.object(worker_mod, "due_seasons", return_value=[]), \
+             patch.object(worker_mod, "elo_due", return_value=True), \
+             patch("vega.actions.pending", return_value=[]), \
+             patch("vega.lineup.usuals_due", return_value=[]), \
+             patch("vega.power.refresh_elo", side_effect=AssertionError("elo must stay skipped during backoff")), \
+             patch("vega.power.stale_rankings", return_value=[]), \
+             patch.object(w, "publish"), \
+             contextlib.redirect_stdout(out2):
+            outcome2 = worker_mod.run_daily_once(w, lock_held=True)
+        logs2 = out2.getvalue()
+        self.assertEqual(outcome2, "partial_error", f"active in-memory backoff must not emit ok; logs:\n{logs2}")
+        self.assertFalse(any("step=daily_once" in ln and "outcome=ok" in ln for ln in logs2.splitlines()), logs2)
+        self.assertIn("failed_steps=elo", logs2)
+
+        # 3. Fresh DailyTask container hydrated from persisted ops.daily_steps retry_at (e.g. season 2026) ->
+        #    MUST ALSO emit partial_error (never ok) until backoff expires and succeeds!
+        class PersistedBackoffConn(DummyConn):
+            def execute(self, sql, params=None):
+                if "FROM ops.daily_steps" in str(sql):
+                    class RowsCur(DummyCur):
+                        def fetchall(self_inner):
+                            return [("season 2026", None, None, datetime(2026, 12, 2, 13, 0, tzinfo=timezone.utc))]
+                    return RowsCur()
+                return DummyCur()
+
+        w_fresh = Worker(Store(PersistedBackoffConn()), client, clock=lambda: clock_now[0], source_get=None)
+        w_fresh._scoped = w_fresh._archive_twins = w_fresh._analyzed = w_fresh._fetch_log_purged = w_fresh._archives = w_fresh._lineups = w_fresh._award = datetime(2026, 12, 2).date()
+        w_fresh._probable = datetime(2026, 12, 2, 12, 4, tzinfo=timezone.utc)
+        out3 = io.StringIO()
+        with patch.object(worker_mod, "due_seasons", return_value=[2026]), \
+             patch.object(worker_mod, "elo_due", return_value=False), \
+             patch("vega.actions.pending", return_value=[]), \
+             patch("vega.lineup.usuals_due", return_value=[]), \
+             patch("vega.power.stale_rankings", return_value=[]), \
+             patch.object(w_fresh, "publish"), \
+             contextlib.redirect_stdout(out3):
+            outcome3 = worker_mod.run_daily_once(w_fresh, lock_held=True)
+        logs3 = out3.getvalue()
+        self.assertEqual(outcome3, "partial_error", f"persisted retry_at backoff must not emit ok; logs:\n{logs3}")
+        self.assertFalse(any("step=daily_once" in ln and "outcome=ok" in ln for ln in logs3.splitlines()), logs3)
+        self.assertIn("season 2026", logs3)
+
+        # 4. Once retry_at expires (13:00) and `elo` succeeds, run_daily_once clears backoff and emits outcome=ok!
+        clock_now[0] = datetime(2026, 12, 2, 13, 0, tzinfo=timezone.utc)
+        w._probable = datetime(2026, 12, 2, 12, 59, tzinfo=timezone.utc)
+        out4 = io.StringIO()
+        with patch.object(worker_mod, "due_seasons", return_value=[]), \
+             patch.object(worker_mod, "elo_due", return_value=True), \
+             patch("vega.actions.pending", return_value=[]), \
+             patch("vega.lineup.usuals_due", return_value=[]), \
+             patch("vega.power.refresh_elo", return_value={"matches": 1}), \
+             patch("vega.power.stale_rankings", return_value=[]), \
+             patch.object(w, "publish"), \
+             contextlib.redirect_stdout(out4):
+            outcome4 = worker_mod.run_daily_once(w, lock_held=True)
+        logs4 = out4.getvalue()
+        self.assertEqual(outcome4, "ok", f"clean retry recovery must emit ok; logs:\n{logs4}")
+        self.assertTrue(any("step=daily_once" in ln and "outcome=ok" in ln for ln in logs4.splitlines()), logs4)
 
     def test_TrackA_F11_calc_work_off_never_opens_calc_conn_on_backfill_or_side_off(self):
         from unittest.mock import patch
