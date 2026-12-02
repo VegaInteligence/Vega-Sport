@@ -317,6 +317,8 @@ def _stream_refusal(status, headers, raw):
 
     if code in ("UNAUTHORIZED", "SUBSCRIPTION_SUSPENDED"):
         return refusal(code)
+    if status == 401:
+        return refusal("UNAUTHORIZED")
     if status == 503 and code == "LIVE_UNAVAILABLE":
         return refusal("LIVE_UNAVAILABLE")
     if status == 429:

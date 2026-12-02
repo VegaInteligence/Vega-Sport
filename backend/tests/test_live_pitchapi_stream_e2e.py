@@ -1546,6 +1546,41 @@ class PitchApiLiveStreamE2ETest(unittest.TestCase):
         finally:
             rig.adapter.close()
 
+    def test_http_401_without_a_recognized_envelope_ends_collection(self):
+        from vega.live.pitchapi_adapter import AuthFailedError
+
+        base, key = _utc(), "m_den401"
+        for retired, body in ((False, None), (True, {"error": {"code": "UNKNOWN_AUTH_RESPONSE"}})):
+            with self.subTest(retired=retired):
+                self._seed([(72, key, base - timedelta(minutes=10), "in_play")])
+                rig = self._rig(clock=lambda: base)
+                entered, release = threading.Event(), threading.Event()
+
+                def deny(handler, match):
+                    entered.set()
+                    release.wait(3)
+                    if body is None:
+                        handler.send_response(401)
+                        handler.send_header("Content-Length", "0")
+                        handler.end_headers()
+                    else:
+                        rig.srv._json(handler, 401, body)
+
+                rig.srv._stream = deny
+                try:
+                    rig.ing.step()
+                    self.assertTrue(entered.wait(2))
+                    if retired:
+                        rig.adapter._end_stream(key, "not_eligible", base, retry=False)
+                    release.set()
+                    with self.assertRaises(AuthFailedError):
+                        self._pump(rig, lambda: rig.adapter.auth_failed, timeout=1)
+                    self.assertTrue(rig.adapter.auth_failed)
+                    self.assertEqual(rig.srv.count(stream=False), 0)
+                finally:
+                    release.set()
+                    rig.adapter.close()
+
     def test_PL42_unauthorized_stream_open_exits_like_rest(self):
         import psycopg
         from vega.live import ingestor as ing_mod
