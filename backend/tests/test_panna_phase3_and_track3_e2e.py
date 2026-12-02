@@ -2619,6 +2619,129 @@ class PannaPhase3AndTrack3E2ETest(unittest.TestCase):
         ownership._sweep_residual_unindexed_refs(self.db, [])
         self.assertEqual(self.db.execute("SELECT related_player_id FROM core.match_events WHERE season_id=2025 AND match_id=%s AND seq=77", (m_ref,)).fetchone()[0], p_fc)
 
+    # ------------------------------------------------------------------
+    # 20. Round 5: All 7 surgical fixes from #259 (R4-P0-1, R4-P1-1..5, R4-P2-1)
+    # ------------------------------------------------------------------
+    def test_r5_final_7_audit_fixes_e2e(self):
+        self._reset_data()
+        seed = self._seed_pitchapi_world()
+        from vega import normalize
+        from vega.panna import catalog, ingest, ownership, reconcile, sync
+        from vega.store import Store
+
+        cs_id = seed["cs_ligue1"]
+        c_id = seed["c_ligue1"]
+        t_h, t_a = seed["t_psg"], seed["t_om"]
+        p_h = seed["p_dembele"]
+        self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id) VALUES ('team','opta','ot_r5_h',%s),('team','opta','ot_r5_a',%s),('player','opta','op_r5_h',%s)", (t_h, t_a, p_h))
+
+        # 20a. R4-P0-1: filter_safe_rebuild_editions rejects split M+S finished match double-count AND collector-only empty standings_official!
+        c_sp = self.db.execute("INSERT INTO core.competitions(name, country_code, kind) VALUES ('SplitMS League', 'FRA', 'league') RETURNING id").fetchone()[0]
+        cs_sp = self.db.execute("INSERT INTO core.competition_seasons(competition_id, season_id) VALUES (%s, 2025) RETURNING id", (c_sp,)).fetchone()[0]
+        t_m = self.db.execute("INSERT INTO core.teams(name, merged_into) VALUES ('Split Merged M', %s) RETURNING id", (t_h,)).fetchone()[0]
+        # 1 finished match with M + 1 finished match with S; agg.standings has M with played=2!
+        self.db.execute(
+            """INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source)
+               VALUES (%s,2025,'2025-10-01','finished',%s,%s,1,0,'opta'),
+                      (%s,2025,'2025-10-08','finished',%s,%s,2,0,'opta')""",
+            (cs_sp, t_m, t_a, cs_sp, t_h, t_a),
+        )
+        self.db.execute("INSERT INTO agg.standings(competition_season_id,team_id,position,played,won,drawn,lost,goals_for,goals_against,points) VALUES (%s,%s,1,2,2,0,0,3,0,6)", (cs_sp, t_m))
+        self.assertEqual(reconcile.filter_safe_rebuild_editions(self.db, [cs_sp]), [], "Edition with merged-team finished match MUST NOT be approved for full rebuild!")
+        # Collector-only fallback with empty core.standings_official MUST fail closed even when 1 finished match covers active teams!
+        c_col = self.db.execute("INSERT INTO core.competitions(name, country_code, kind) VALUES ('ColEmpty League', 'FRA', 'league') RETURNING id").fetchone()[0]
+        cs_col = self.db.execute("INSERT INTO core.competition_seasons(competition_id, season_id) VALUES (%s, 2025) RETURNING id", (c_col,)).fetchone()[0]
+        self.db.execute("INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-10-05','finished',%s,%s,1,0,'opta')", (cs_col, t_h, t_a))
+        self.db.execute("SET ROLE vega_collect")
+        try:
+            self.assertEqual(reconcile.filter_safe_rebuild_editions(self.db, [cs_col]), [], "Collector-only fallback with empty standings_official MUST fail closed!")
+        finally:
+            self.db.execute("RESET ROLE")
+
+        # 20b. R4-P1-1: core.player_suspensions coalesces competition_id, season_year, as_of, absent_since!
+        p_sf = self.db.execute("INSERT INTO core.players(name) VALUES ('Susp From') RETURNING id").fetchone()[0]
+        p_st = self.db.execute("INSERT INTO core.players(name) VALUES ('Susp To') RETURNING id").fetchone()[0]
+        self.db.execute(
+            """INSERT INTO core.player_suspensions(player_id, label, start_date, end_date, competition_code, competition_id, season_year, source, as_of, absent_since)
+               VALUES (%s, 'Red card', '2024-10-01', NULL, 'FR1', NULL, NULL, 'transfermarkt', '2025-01-01', '2025-02-01'),
+                      (%s, 'Red card', '2024-10-01', '2024-10-08', 'FR1', %s, 2024, 'transfermarkt', '2026-01-01', NULL)""",
+            (p_st, p_sf, c_id),
+        )
+        with self.db.transaction():
+            with self.db.cursor() as cur:
+                ownership._cleanup_wrong_homonym_tm_history_tx(cur, p_sf, p_st, ["tm_s5"], move_to_target=True)
+        s_row = self.db.execute("SELECT end_date, competition_id, season_year, as_of, absent_since FROM core.player_suspensions WHERE player_id=%s", (p_st,)).fetchone()
+        self.assertEqual(s_row, (date(2024, 10, 8), c_id, 2024, date(2026, 1, 1), None))
+
+        # 20c. R4-P1-2: _sweep_residual_unindexed_refs error propagates to status='incomplete' in repair_phase3_cleanup!
+        with patch.object(ownership, "_sweep_residual_unindexed_refs", return_value={"errors": 1}):
+            rep_inc = reconcile.repair_phase3_cleanup(self.db, calc_conn=self.db, dry_run=False, run_phantom_pms=False)
+        self.assertEqual(rep_inc["status"], "incomplete", "Residual sweep error MUST propagate status='incomplete'!")
+
+        # 20d. R4-P1-3: 'suspended' dual-covered fixture stays PitchAPI-owned, advances via Store, and unfreezes cleanly!
+        m_susp = self.db.execute("INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,source) VALUES (%s,2025,'2025-12-02','suspended',%s,%s,'opta') RETURNING id", (cs_id, t_h, t_a)).fetchone()[0]
+        self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('match','pitchapi','pm_susp_r5',%s,true),('match','opta','om_susp_r5',%s,true)", (m_susp, m_susp))
+        self.db.execute("INSERT INTO ops.family_provenance(match_id,family,provider) VALUES (%s,'summary','opta')", (m_susp,))
+        # Store can advance suspended -> finished with live scores!
+        store = Store(self.db)
+        h_pa_k = self.db.execute("SELECT provider_key FROM core.provider_ids WHERE entity_type='team' AND provider='pitchapi' AND entity_id=%s", (t_h,)).fetchone()[0]
+        a_pa_k = self.db.execute("SELECT provider_key FROM core.provider_ids WHERE entity_type='team' AND provider='pitchapi' AND entity_id=%s", (t_a,)).fetchone()[0]
+        fam_s = normalize.NormalizedFamily()
+        fam_s.add("matches", {"id": "pm_susp_r5", "match_date": date(2025, 12, 2), "status": "finished", "home_team_id": h_pa_k, "away_team_id": a_pa_k, "home_score": 2, "away_score": 1})
+        store.save_matches(fam_s, competition_season_id=cs_id)
+        self.assertEqual(self.db.execute("SELECT status::text, home_score, away_score FROM core.matches WHERE id=%s", (m_susp,)).fetchone(), ("finished", 2, 1))
+        # And unfreeze_unplayed_dual_matches unfreezes a stuck suspended dual match!
+        m_susp2 = self.db.execute("INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,source) VALUES (%s,2025,'2025-12-03','suspended',%s,%s,'opta') RETURNING id", (cs_id, t_h, t_a)).fetchone()[0]
+        self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('match','pitchapi','pm_susp2_r5',%s,true)", (m_susp2,))
+        self.db.execute("INSERT INTO ops.family_provenance(match_id,family,provider) VALUES (%s,'summary','opta')", (m_susp2,))
+        self.assertEqual(reconcile.unfreeze_unplayed_dual_matches(self.db)["unfrozen"], 1)
+
+        # 20e. R4-P1-4: catalog preserves raw 'sha256:' AND _asset_is_current rejects malformed digest / NULL stored sha256!
+        ts_same = "2026-12-02T12:00:00Z"
+        self.db.execute(
+            "INSERT INTO ops.panna_sync_state(release_tag,asset_name,asset_sha256,asset_updated_at,status) VALUES ('opta-latest','null_sha.parquet',NULL,%s,'ok') ON CONFLICT (release_tag,asset_name) DO UPDATE SET asset_sha256=NULL, asset_updated_at=%s, status='ok'",
+            (ts_same, ts_same),
+        )
+        self.assertFalse(sync._asset_is_current(self.db, "opta-latest", "null_sha.parquet", "sha256:broken", ts_same), "Malformed sha256 MUST NOT fall through to timestamp match when stored sha256 is NULL!")
+        self.assertFalse(sync._asset_is_current(self.db, "opta-latest", "null_sha.parquet", "a" * 64, ts_same), "Present sha256 MUST NOT fall through to timestamp match when stored sha256 is NULL!")
+        fake_rel = json.dumps({"assets": [{"name": "opta_fixtures.parquet", "size": 10, "updated_at": ts_same, "digest": "sha256:", "browser_download_url": "https://x/f"}]}).encode()
+        with patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(fake_rel)):
+            cat_assets = catalog.discover_github_assets(releases=("opta-latest",))
+        self.assertEqual(cat_assets[0]["sha256"], "sha256:", "catalog MUST preserve explicit malformed 'sha256:' digest so sync fails closed!")
+
+        # 20f. R4-P1-5: load_xmetrics replay changing sole contributor to team_id=NULL clears stale Opta team_match_stats xG!
+        m_rep = self.db.execute("INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-12-04','finished',%s,%s,1,0,'opta') RETURNING id", (cs_id, t_h, t_a)).fetchone()[0]
+        self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id) VALUES ('match','opta','om_r5_rep',%s)", (m_rep,))
+        self.db.execute("INSERT INTO ops.family_provenance(match_id,family,provider) VALUES (%s,'team_stats','opta')", (m_rep,))
+        with tempfile.TemporaryDirectory() as td:
+            p_xm1 = Path(td) / "xm1.parquet"
+            _write_parquet(p_xm1, {"match_id": ["om_r5_rep"], "team_id": ["ot_r5_h"], "player_id": ["op_r5_h"], "xg": [0.60], "npxg": [0.60], "xgot": [0.40]})
+            ingest.load_xmetrics(self.db, p_xm1)
+            self.assertAlmostEqual(self.db.execute("SELECT xg FROM core.team_match_stats WHERE season_id=2025 AND match_id=%s AND team_id=%s", (m_rep, t_h)).fetchone()[0], 0.60, places=2)
+            p_xm2 = Path(td) / "xm2.parquet"
+            _write_parquet(p_xm2, {"match_id": ["om_r5_rep"], "team_id": [None], "player_id": ["op_r5_h"], "xg": [0.60], "npxg": [0.60], "xgot": [0.40]})
+            ingest.load_xmetrics(self.db, p_xm2)
+            self.assertEqual(
+                self.db.execute("SELECT xg, npxg, xgot FROM core.team_match_stats WHERE season_id=2025 AND match_id=%s AND team_id=%s", (m_rep, t_h)).fetchone(),
+                (None, None, None),
+                "Replay removing last contributor's team_id MUST reset stale Opta team_match_stats xg/npxg/xgot to NULL!",
+            )
+
+            # 20g. R4-P2-1: purge_phantom_pms fails closed when same candidate holds BOTH minsPlayed>0 and minsPlayed=NULL keys!
+            m_dk = self.db.execute("INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-12-05','finished',%s,%s,1,0,'opta') RETURNING id", (cs_id, t_h, t_a)).fetchone()[0]
+            p_dk = self.db.execute("INSERT INTO core.players(name) VALUES ('Dual Key Mins') RETURNING id").fetchone()[0]
+            self.db.execute(
+                "INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('match','opta','om_r5_dk',%s,true),('player','opta','op_dk_pos',%s,true),('player','opta','op_dk_null',%s,false)",
+                (m_dk, p_dk, p_dk),
+            )
+            self.db.execute("INSERT INTO core.opta_lineup_details(season_id,match_id,team_id,player_id,minutes_played) VALUES (2025,%s,%s,%s,0)", (m_dk, t_h, p_dk))
+            self.db.execute("INSERT INTO core.player_match_stats(season_id,match_id,team_id,player_id,minutes_played,goals) VALUES (2025,%s,%s,%s,45,0)", (m_dk, t_h, p_dk))
+            p_ps_dk = Path(td) / "ps_dk.parquet"
+            _write_parquet(p_ps_dk, {"match_id": ["om_r5_dk", "om_r5_dk"], "player_id": ["op_dk_pos", "op_dk_null"], "minsPlayed": [45, None]})
+            rep_dk = ownership.purge_phantom_pms(self.db, opta_player_stats_path=p_ps_dk, calc_conn=self.db, dry_run=False)
+            self.assertEqual(rep_dk["skipped_unattested"], 1, f"Candidate with both positive and NULL mins keys MUST fail closed! got {rep_dk}")
+            self.assertEqual(rep_dk["preserved_real_played"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

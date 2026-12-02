@@ -2211,6 +2211,13 @@ def _cleanup_wrong_homonym_tm_history_tx(
     # player_transfers: coalesce matching source_key rows, NEVER drop distinct non-NULL source_keys via natural fallback!
     if cur.execute("SELECT to_regclass('core.player_transfers') IS NOT NULL").fetchone()[0]:
         if can_move:
+            # R4-P1-1: Lock both players' Transfermarkt transfers in deterministic id order FOR UPDATE
+            # BEFORE coalescing, copying player_transfer_absences, and deleting f (blocking concurrent
+            # transfermarkt.py FK FOR KEY SHARE inserts between copy and ON DELETE CASCADE!).
+            cur.execute(
+                "SELECT id FROM core.player_transfers WHERE player_id = ANY(%s) AND source = 'transfermarkt' ORDER BY id FOR UPDATE",
+                (sorted([from_pid, to_pid]),),
+            )
             pt_cols = {
                 str(r[0])
                 for r in cur.execute(
@@ -2325,16 +2332,28 @@ def _cleanup_wrong_homonym_tm_history_tx(
                 (from_pid,),
             )
 
-    # R2-P0-4 + R3-P0-3: Move/delete Transfermarkt core.player_suspensions (matching on (start_date, competition_code, label)
-    # and coalescing end_date/days/matches_missed/matches_possible before deduplication)!
+    # R2-P0-4 + R3-P0-3 + R4-P1-1: Move/delete Transfermarkt core.player_suspensions (matching on
+    # (start_date, competition_code, label) and coalescing end_date/days/matches_missed/matches_possible/
+    # competition_id/season_year/as_of/absent_since under deterministic id lock before deduplication)!
     if cur.execute("SELECT to_regclass('core.player_suspensions') IS NOT NULL").fetchone()[0]:
         if can_move:
+            cur.execute(
+                "SELECT id FROM core.player_suspensions WHERE player_id = ANY(%s) AND source = 'transfermarkt' ORDER BY id FOR UPDATE",
+                (sorted([from_pid, to_pid]),),
+            )
             cur.execute(
                 """UPDATE core.player_suspensions t
                    SET end_date = coalesce(t.end_date, f.end_date),
                        days = coalesce(t.days, f.days),
                        matches_missed = coalesce(t.matches_missed, f.matches_missed),
                        matches_possible = coalesce(t.matches_possible, f.matches_possible),
+                       competition_id = coalesce(t.competition_id, f.competition_id),
+                       season_year = coalesce(t.season_year, f.season_year),
+                       as_of = greatest(t.as_of, f.as_of),
+                       absent_since = CASE
+                         WHEN t.absent_since IS NULL OR f.absent_since IS NULL THEN NULL
+                         ELSE least(t.absent_since, f.absent_since)
+                       END,
                        updated_at = now()
                    FROM core.player_suspensions f
                    WHERE t.player_id = %s AND t.source = 'transfermarkt'
@@ -3620,6 +3639,7 @@ def _sweep_residual_unindexed_refs(
         "recent": set(),
         "pid_seasons": set(),
         "pid_mids": set(),
+        "errors": 0,
     }
     db_merged = dict(conn.execute("SELECT id, merged_into FROM core.players WHERE merged_into IS NOT NULL").fetchall())
     merge_map: dict[int, int] = {}
@@ -3706,10 +3726,22 @@ def _sweep_residual_unindexed_refs(
                             )
                             _bump_invalidation_tx(cur, pids={canon_pid}, queue_dirty=False)
                     break
-                except (psycopg.errors.DeadlockDetected, psycopg.errors.SerializationFailure):
+                except (psycopg.errors.DeadlockDetected, psycopg.errors.SerializationFailure) as exc:
                     if attempt == 0:
                         time.sleep(0.05)
                         continue
+                    _olog("residual_en_sweep_lock_retry_skipped", canon_pid=canon_pid, error=type(exc).__name__)
+                    out["errors"] += 1
+                    if summary is not None:
+                        summary["pairs_skipped_on_error"] = summary.get("pairs_skipped_on_error", 0) + 1
+                        summary["status"] = "incomplete"
+                    break
+                except psycopg.Error as exc:
+                    _olog("residual_en_sweep_error", canon_pid=canon_pid, error=type(exc).__name__, detail=str(exc)[:300])
+                    out["errors"] += 1
+                    if summary is not None:
+                        summary["pairs_skipped_on_error"] = summary.get("pairs_skipped_on_error", 0) + 1
+                        summary["status"] = "incomplete"
                     break
 
     # Single discovery query: find ONLY (dup_pid, season_id, match_id) pairs that actually exist in residual tables!
@@ -3895,14 +3927,16 @@ def _sweep_residual_unindexed_refs(
                     time.sleep(0.05)
                     continue
                 _olog("residual_sweep_lock_retry_skipped", canon_pid=canon_pid, error=type(exc).__name__)
+                out["errors"] += 1
                 if summary is not None:
-                    summary["pairs_skipped_on_error"] += 1
+                    summary["pairs_skipped_on_error"] = summary.get("pairs_skipped_on_error", 0) + 1
                     summary["status"] = "incomplete"
                 break
             except psycopg.Error as exc:
                 _olog("residual_sweep_error", canon_pid=canon_pid, error=type(exc).__name__, detail=str(exc)[:300])
+                out["errors"] += 1
                 if summary is not None:
-                    summary["pairs_skipped_on_error"] += 1
+                    summary["pairs_skipped_on_error"] = summary.get("pairs_skipped_on_error", 0) + 1
                     summary["status"] = "incomplete"
                 break
     return out
@@ -8578,20 +8612,32 @@ def repair_stranded_merged_pfo(conn, *, dry_run: bool = False) -> dict:
                         if nxt_c != surv_pid:
                             tx_skipped = True
                     live_dup_pfo_row = None
+                    surv_pfo = None
                     if not tx_skipped:
-                        live_dup_pfo_row = cur.execute(
-                            "SELECT birth_date FROM core.player_fact_observations WHERE source = %s AND source_player_id = %s AND player_id = %s",
-                            (src, dup_spid, dup_pid),
-                        ).fetchone()
+                        # R4-P1-1: Lock player_fact_observations in global PK order (source, source_player_id)
+                        # FOR UPDATE before reading DOBs so concurrent DOB edits cannot race cutoff checks!
+                        locked_pfos = cur.execute(
+                            """SELECT player_id, source_player_id, birth_date
+                               FROM core.player_fact_observations
+                               WHERE source = %s AND player_id = ANY(%s)
+                               ORDER BY source, source_player_id
+                               FOR UPDATE""",
+                            (src, lock_ids),
+                        ).fetchall()
+                        live_dup_pfo_row = next(
+                            ((r[2],) for r in locked_pfos if int(r[0]) == dup_pid and str(r[1]) == str(dup_spid)),
+                            None,
+                        )
                         if not live_dup_pfo_row:
                             tx_skipped = True
+                        else:
+                            surv_pfo = next(
+                                ((r[1], r[2]) for r in locked_pfos if int(r[0]) == surv_pid),
+                                None,
+                            )
                     live_dup_pfo_dob = live_dup_pfo_row[0] if live_dup_pfo_row else None
 
                     if not tx_skipped:
-                        surv_pfo = cur.execute(
-                            "SELECT source_player_id, birth_date FROM core.player_fact_observations WHERE source = %s AND player_id = %s",
-                            (src, surv_pid),
-                        ).fetchone()
                         cur_surv_tms = (
                             {
                                 str(r[0])
@@ -8969,9 +9015,11 @@ def merge_reep_zero_fact_stubs(
             pending_assets.append(asset_key)
             summary["merged"] += 1
 
-    # R3-P1-2: Bulk-sweep all 12 unindexed match-fact tables (incl. related_player_id, fbref_shots, understat_shots) in 1 pass!
+    # R3-P1-2 + R4-P1-2: Bulk-sweep all 12 unindexed match-fact tables in 1 pass, propagating sweep errors!
     if not dry_run and merged_map:
-        _sweep_residual_unindexed_refs(conn, list(merged_map.items()))
+        sw_out = _sweep_residual_unindexed_refs(conn, list(merged_map.items()), summary=summary)
+        if (sw_out or {}).get("errors", 0) > 0:
+            summary["status"] = "incomplete"
 
     # Clean/migrate agg.* rows for merged o_pids in PK-ordered chunks (incl. round_teams, round_season_race & first_z — P1-1!)
     if not dry_run and merged_map:
@@ -9280,11 +9328,11 @@ def purge_phantom_pms(
                             raw_played_mins = mv
                     if umap and pk in umap:
                         has_unknown_mins = True
-            if raw_played_mins > 0:
+            if has_unknown_mins:
+                summary["skipped_unattested"] += 1
+            elif raw_played_mins > 0:
                 summary["preserved_real_played"] += 1
                 real_heals.append((sid_i, mid_i, pid_i, raw_played_mins or int(pms_mins)))
-            elif has_unknown_mins:
-                summary["skipped_unattested"] += 1
             else:
                 ent = phantoms_by_match.setdefault((sid_i, mid_i), (set(attested_oms), []))
                 ent[0].update(attested_oms)

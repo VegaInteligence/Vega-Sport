@@ -48,12 +48,19 @@ OPTA_MATCH_CELLS = (
 )
 _LIFECYCLE_FORWARD = frozenset({
     ("not_started", "postponed"),
+    ("not_started", "suspended"),
     ("not_started", "in_play"),
     ("not_started", "finished"),
+    ("in_play", "suspended"),
     ("in_play", "finished"),
     ("postponed", "not_started"),
+    ("postponed", "suspended"),
     ("postponed", "in_play"),
     ("postponed", "finished"),
+    ("suspended", "not_started"),
+    ("suspended", "postponed"),
+    ("suspended", "in_play"),
+    ("suspended", "finished"),
 })
 
 ENTITY_TABLE = {
@@ -1552,8 +1559,8 @@ class Store:
                     if current[4] == "opta" or self._family_owned_by_opta(mid, "summary"):
                         row.pop("source", None)
                         allow_lifecycle_forward = (live_status, incoming_status) in _LIFECYCLE_FORWARD
-                        allow_schedule_update = (live_status in ("not_started", "postponed")) and not linked_opta_match
-                        # R2-P1-1: Never enable live score writes on postponement (not_started -> postponed carries NULL scores!)
+                        allow_schedule_update = (live_status in ("not_started", "postponed", "suspended")) and not linked_opta_match
+                        # R2-P1-1 + R4-P1-3: Never enable live score writes on postponement/suspension (NULL scores!)
                         allow_live_scores = (
                             incoming_status in ("in_play", "finished")
                             and (allow_lifecycle_forward or live_status == "in_play")

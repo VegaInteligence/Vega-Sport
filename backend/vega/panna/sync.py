@@ -169,13 +169,21 @@ def _asset_is_current(
             return False
         if ckpt_stamp is not None and ckpt_stamp != reep_stamp:
             return False
-    if sha256 and row[1]:
-        s_clean = sha256.strip()
+    s_clean = (sha256 or "").strip()
+    if s_clean:
+        # R4-P1-4: Validate sha256 BEFORE checking row[1] and never fall through to timestamp
+        # equality when caller supplies a digest while stored asset_sha256 is NULL!
         if s_clean.lower().startswith("sha256:"):
             s_hex = s_clean.lower().removeprefix("sha256:")
             if not _HEX_SHA256_RE.match(s_hex):
                 return False
+            if not row[1]:
+                return False
             return row[1].strip().lower().removeprefix("sha256:") == s_hex
+        if not row[1]:
+            return False
+        if _HEX_SHA256_RE.match(s_clean):
+            return row[1].strip().lower().removeprefix("sha256:") == s_clean.lower()
         return row[1] == sha256
     if updated_at and row[2]:
         try:

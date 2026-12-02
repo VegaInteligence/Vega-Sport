@@ -548,7 +548,8 @@ def discover_github_assets(token: str | None = None, releases: tuple[str, ...] =
             name = a.get("name", "")
             if classify_asset(tag, name) is None:
                 continue
-            digest = (a.get("digest") or "").removeprefix("sha256:") or None
+            raw_d = (a.get("digest") or "").strip()
+            digest = raw_d or None
             found.append({
                 "release_tag": tag,
                 "name": name,
