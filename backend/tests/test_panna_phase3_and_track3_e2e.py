@@ -3723,6 +3723,160 @@ class PannaPhase3AndTrack3E2ETest(unittest.TestCase):
             self.assertGreater(rv_after.get(ed_2024_zero, 0), rv_before.get(ed_2024_zero, 0), "ops.resource_versions MUST bump for zero-fact purged ed_2024_zero!")
             self.assertEqual(self.db.execute("SELECT count(*) FROM ops.panna_sync_state WHERE release_tag = %s", (ownership._AGG_PENDING_TAG,)).fetchone()[0], 0)
 
+    def test_r13_final_3_audit_fixes_e2e(self):
+        """R13 E2E verification for the 3 Round 12 Pass 6 audit fixes (#289):
+        28a. R12-P1-1: Independent explicit-edition full journal (ed_4, 2025) MUST NOT suppress an
+             independent edition-less full journal (eds=[], 2025) for the same player — ed_5 MUST be
+             purged and queued as surgical ('player_season', p_co, t1, ed_5) without redundant
+             player_season on ed_4 (already queued as competition_season).
+        28b. R12-P2-1: Zero-fact edition discovery covers ALL competition_season_id-bearing agg.* tables
+             (e.g. agg.player_grade_editions for live uncovered_full_ps AND agg.player_list_positions
+             for merged_pids_all) and bumps ops.resource_versions for every discovered edition!
+        28c. R12-P2-2: Discovered zero-fact editions are durably persisted to pass6:discovered_eds
+             BEFORE any agg_target delete chunk so a crash after agg delete still bumps
+             ops.resource_versions on retry and clears pass6:discovered_eds atomically!
+        """
+        from unittest.mock import patch
+
+        self._reset_data()
+        seed = self._seed_pitchapi_world()
+        from vega.panna import ownership
+
+        ed_4 = seed["cs_ligue1"]
+        c_5 = self.db.execute("INSERT INTO core.competitions(name,kind,country_code) VALUES ('R13 Cup5','cup','FRA') RETURNING id").fetchone()[0]
+        c_g = self.db.execute("INSERT INTO core.competitions(name,kind,country_code) VALUES ('R13 CupG','cup','FRA') RETURNING id").fetchone()[0]
+        c_m = self.db.execute("INSERT INTO core.competitions(name,kind,country_code) VALUES ('R13 CupM','cup','FRA') RETURNING id").fetchone()[0]
+        c_cr = self.db.execute("INSERT INTO core.competitions(name,kind,country_code) VALUES ('R13 CupCr','cup','FRA') RETURNING id").fetchone()[0]
+        ed_5 = self.db.execute("INSERT INTO core.competition_seasons(competition_id,season_id) VALUES (%s,2025) RETURNING id", (c_5,)).fetchone()[0]
+        self.db.execute("INSERT INTO core.seasons(id, label) VALUES (2024, '2024/2025') ON CONFLICT DO NOTHING")
+        self.db.execute("SELECT core.ensure_season_partitions(2024)")
+        ed_grade = self.db.execute("INSERT INTO core.competition_seasons(competition_id,season_id) VALUES (%s,2024) RETURNING id", (c_g,)).fetchone()[0]
+        ed_mloser = self.db.execute("INSERT INTO core.competition_seasons(competition_id,season_id) VALUES (%s,2024) RETURNING id", (c_m,)).fetchone()[0]
+        ed_crash = self.db.execute("INSERT INTO core.competition_seasons(competition_id,season_id) VALUES (%s,2024) RETURNING id", (c_cr,)).fetchone()[0]
+        t1, t2 = seed["t_psg"], seed["t_om"]
+        self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('team','opta','ot_r13_1',%s,true),('team','opta','ot_r13_2',%s,true)", (t1, t2))
+
+        with tempfile.TemporaryDirectory() as td:
+            p_anc = self.db.execute("INSERT INTO core.players(name) VALUES ('R13 Anchor') RETURNING id").fetchone()[0]
+            self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('player','opta','op_r13_anc',%s,true)", (p_anc,))
+            m_anc = self.db.execute(
+                "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-12-01','finished',%s,%s,1,0,'opta') RETURNING id",
+                (ed_4, t1, t2),
+            ).fetchone()[0]
+            self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('match','opta','om_r13_anc',%s,true)", (m_anc,))
+            p_bio = Path(td) / "bios_r13.parquet"
+            p_lu = Path(td) / "lu_r13.parquet"
+            _write_parquet(p_bio, {"player_id": ["op_r13_anc"], "player_name": ["R13 Anchor"]})
+            _write_parquet(p_lu, {"match_id": ["om_r13_anc"], "team_id": ["ot_r13_1"], "player_id": ["op_r13_anc"], "player_name": ["R13 Anchor"], "shirt_number": [9], "is_starter": [True], "minutes_played": [90]})
+
+            # 28a. R12-P1-1: Independent explicit-edition (ed_4, 2025) + edition-less (eds=[], 2025) for same player
+            p_co = self.db.execute("INSERT INTO core.players(name) VALUES ('R13 Coexisting 2025') RETURNING id").fetchone()[0]
+            m_4 = self.db.execute(
+                "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-12-02','finished',%s,%s,1,0,'opta') RETURNING id",
+                (ed_4, t1, t2),
+            ).fetchone()[0]
+            m_5 = self.db.execute(
+                "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-12-03','finished',%s,%s,2,1,'opta') RETURNING id",
+                (ed_5, t1, t2),
+            ).fetchone()[0]
+            self.db.execute("INSERT INTO core.player_match_stats(season_id,match_id,team_id,player_id,minutes_played) VALUES (2025,%s,%s,%s,90),(2025,%s,%s,%s,90)", (m_4, t1, p_co, m_5, t1, p_co))
+            self.db.execute(
+                """INSERT INTO agg.player_season_stats(player_id, team_id, competition_season_id, season_id, appearances, starts, minutes)
+                   VALUES (%s, %s, %s, 2025, 3, 3, 270), (%s, %s, %s, 2025, 4, 4, 360)""",
+                (p_co, t1, ed_4, p_co, t1, ed_5),
+            )
+            self.db.execute(
+                """INSERT INTO ops.panna_sync_state(release_tag, asset_name, status, checkpoint)
+                   VALUES (%s, 'p1:r13_ed4', 'pending', %s),
+                          (%s, 'p1:r13_edless_25', 'pending', %s)""",
+                (
+                    ownership._AGG_PENDING_TAG,
+                    json.dumps({"pids": [p_co], "eds": [ed_4], "seasons": [2025], "pid_seasons": [[p_co, 2025]]}),
+                    ownership._AGG_PENDING_TAG,
+                    json.dumps({"pids": [p_co], "eds": [], "seasons": [2025], "pid_seasons": [[p_co, 2025]]}),
+                ),
+            )
+            self.db.execute("DELETE FROM ops.dirty_scopes")
+            rv_a0 = dict(self.db.execute("SELECT resource_id, version FROM ops.resource_versions WHERE resource_kind='competition_season' AND resource_id=ANY(%s)", ([ed_4, ed_5],)).fetchall())
+            rep_a = ownership.repair_player_ownership(self.db, opta_players_path=p_bio, opta_lineups_path=p_lu, calc_conn=self.db, dry_run=False)
+            self.assertEqual(rep_a["status"], "ok")
+            self.assertEqual(
+                self.db.execute("SELECT count(*) FROM agg.player_season_stats WHERE player_id = %s", (p_co,)).fetchone()[0],
+                0,
+                "Explicit-edition journal (ed_4, 2025) MUST NOT suppress edition-less journal (eds=[], 2025) purging ed_5!",
+            )
+            ds_a = self.db.execute("SELECT scope_kind::text, player_id, team_id, competition_season_id FROM ops.dirty_scopes ORDER BY scope_kind, competition_season_id, player_id NULLS FIRST").fetchall()
+            self.assertEqual(
+                ds_a,
+                [("competition_season", None, None, ed_4), ("player_season", p_co, t1, ed_5)],
+                f"Expected competition_season(ed_4) + surgical player_season(ed_5) without redundant player_season(ed_4)! got {ds_a}",
+            )
+            rv_a1 = dict(self.db.execute("SELECT resource_id, version FROM ops.resource_versions WHERE resource_kind='competition_season' AND resource_id=ANY(%s)", ([ed_4, ed_5],)).fetchall())
+            self.assertGreater(rv_a1.get(ed_5, 0), rv_a0.get(ed_5, 0), "ops.resource_versions MUST bump for ed_5!")
+
+            # 28b. R12-P2-1: Discover zero-fact editions across ALL competition_season_id agg.* tables + merged_pids_all!
+            p_grade_zero = self.db.execute("INSERT INTO core.players(name) VALUES ('R13 GradeZero') RETURNING id").fetchone()[0]
+            p_mloser = self.db.execute("INSERT INTO core.players(name, merged_into) VALUES ('R13 MergedLoser', %s) RETURNING id", (p_anc,)).fetchone()[0]
+            self.db.execute(
+                "INSERT INTO agg.player_grade_editions(season_id, competition_season_id, player_id, grade_count, grade_minutes, zm_sum) VALUES (2024, %s, %s, 2, 180, 1.0)",
+                (ed_grade, p_grade_zero),
+            )
+            self.db.execute(
+                "INSERT INTO agg.player_list_positions(competition_season_id, player_id, position_number, season_id, minutes, first_order) VALUES (%s, %s, 9, 2024, 90, 1)",
+                (ed_mloser, p_mloser),
+            )
+            self.db.execute(
+                """INSERT INTO ops.panna_sync_state(release_tag, asset_name, status, checkpoint)
+                   VALUES (%s, 'p1:r13_grade_zero', 'pending', %s)""",
+                (ownership._AGG_PENDING_TAG, json.dumps({"pids": [p_grade_zero], "eds": [], "seasons": [2024], "pid_seasons": [[p_grade_zero, 2024]]})),
+            )
+            rv_b0 = dict(self.db.execute("SELECT resource_id, version FROM ops.resource_versions WHERE resource_kind='competition_season' AND resource_id=ANY(%s)", ([ed_grade, ed_mloser],)).fetchall())
+            rep_b = ownership.repair_player_ownership(self.db, opta_players_path=p_bio, opta_lineups_path=p_lu, calc_conn=self.db, dry_run=False)
+            self.assertEqual(rep_b["status"], "ok")
+            self.assertEqual(self.db.execute("SELECT count(*) FROM agg.player_grade_editions WHERE player_id = %s", (p_grade_zero,)).fetchone()[0], 0)
+            self.assertEqual(self.db.execute("SELECT count(*) FROM agg.player_list_positions WHERE player_id = %s", (p_mloser,)).fetchone()[0], 0)
+            rv_b1 = dict(self.db.execute("SELECT resource_id, version FROM ops.resource_versions WHERE resource_kind='competition_season' AND resource_id=ANY(%s)", ([ed_grade, ed_mloser],)).fetchall())
+            self.assertGreater(rv_b1.get(ed_grade, 0), rv_b0.get(ed_grade, 0), "Zero-fact agg.player_grade_editions purge MUST bump ops.resource_versions!")
+            self.assertGreater(rv_b1.get(ed_mloser, 0), rv_b0.get(ed_mloser, 0), "Merged-loser agg.player_list_positions purge MUST bump ops.resource_versions!")
+
+            # 28c. R12-P2-2: Crash AFTER agg_target deletes zero-fact row in ed_crash, BEFORE final conn.transaction()
+            # MUST durably preserve ed_crash via pass6:discovered_eds and bump ops.resource_versions on retry!
+            p_crash = self.db.execute("INSERT INTO core.players(name) VALUES ('R13 CrashZero') RETURNING id").fetchone()[0]
+            self.db.execute(
+                "INSERT INTO agg.player_season_stats(player_id, team_id, competition_season_id, season_id, appearances, starts, minutes) VALUES (%s, %s, %s, 2024, 2, 2, 180)",
+                (p_crash, t1, ed_crash),
+            )
+            self.db.execute(
+                """INSERT INTO ops.panna_sync_state(release_tag, asset_name, status, checkpoint)
+                   VALUES (%s, 'p1:r13_crash_edless', 'pending', %s)""",
+                (ownership._AGG_PENDING_TAG, json.dumps({"pids": [p_crash], "eds": [], "seasons": [2024], "pid_seasons": [[p_crash, 2024]]})),
+            )
+            rv_c0 = dict(self.db.execute("SELECT resource_id, version FROM ops.resource_versions WHERE resource_kind='competition_season' AND resource_id=%s", (ed_crash,)).fetchall())
+
+            class _PostPurgeCrash(RuntimeError):
+                pass
+
+            with patch.object(ownership, "_bump_invalidation_tx", side_effect=_PostPurgeCrash("simulated crash after agg purge")):
+                with self.assertRaises(_PostPurgeCrash):
+                    ownership.repair_player_ownership(self.db, opta_players_path=p_bio, opta_lineups_path=p_lu, calc_conn=self.db, dry_run=False)
+            # Zero-fact agg row is ALREADY gone, resource_versions not bumped yet, pass6:discovered_eds persisted!
+            self.assertEqual(self.db.execute("SELECT count(*) FROM agg.player_season_stats WHERE player_id = %s", (p_crash,)).fetchone()[0], 0)
+            disc_row = self.db.execute(
+                "SELECT checkpoint FROM ops.panna_sync_state WHERE release_tag = %s AND asset_name = 'pass6:discovered_eds' AND status = 'pending'",
+                (ownership._AGG_PENDING_TAG,),
+            ).fetchone()
+            self.assertIsNotNone(disc_row, "pass6:discovered_eds MUST be persisted BEFORE agg_target delete chunks!")
+            self.assertIn(ed_crash, json.loads(disc_row[0]).get("eds", []))
+            rv_c_mid = dict(self.db.execute("SELECT resource_id, version FROM ops.resource_versions WHERE resource_kind='competition_season' AND resource_id=%s", (ed_crash,)).fetchall())
+            self.assertEqual(rv_c_mid.get(ed_crash, 0), rv_c0.get(ed_crash, 0))
+
+            # Retry MUST bump ops.resource_versions for ed_crash from pass6:discovered_eds and clear all pending rows!
+            rep_c = ownership.repair_player_ownership(self.db, opta_players_path=p_bio, opta_lineups_path=p_lu, calc_conn=self.db, dry_run=False)
+            self.assertEqual(rep_c["status"], "ok")
+            rv_c1 = dict(self.db.execute("SELECT resource_id, version FROM ops.resource_versions WHERE resource_kind='competition_season' AND resource_id=%s", (ed_crash,)).fetchall())
+            self.assertGreater(rv_c1.get(ed_crash, 0), rv_c0.get(ed_crash, 0), "Retry after post-purge crash MUST still bump ops.resource_versions for ed_crash!")
+            self.assertEqual(self.db.execute("SELECT count(*) FROM ops.panna_sync_state WHERE release_tag = %s", (ownership._AGG_PENDING_TAG,)).fetchone()[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
