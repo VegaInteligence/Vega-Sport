@@ -1,8 +1,11 @@
 """Match forecasts and season projections (vega/forecast.py): the formulas, without a database.
 The database pass over a synthetic season is in test_models.py."""
 
+import json
+import os
 from pathlib import Path
 import random
+import subprocess
 import sys
 import unittest
 
@@ -562,9 +565,9 @@ class SeasonReplayTest(unittest.TestCase):
 
     def test_91k_one_elo_point_for_the_last_club_moves_no_other_club(self):
         table, fixtures, strengths = self.league()
-        for seed in range(5):
-            before = forecast.simulate(table, fixtures, MODEL, strengths, seed=seed)
-            after = forecast.simulate(table, fixtures, MODEL, {**strengths, 20: strengths[20] + 1}, seed=seed)
+        for seed in range(5):  # 91k's threshold is set on 1 000 replays
+            before = forecast.simulate(table, fixtures, MODEL, strengths, simulations=1000, seed=seed)
+            after = forecast.simulate(table, fixtures, MODEL, {**strengths, 20: strengths[20] + 1}, simulations=1000, seed=seed)
             self.assertLessEqual(self.moved(before, after, range(1, 20)), 0.005, seed)
 
     def test_91l_a_match_played_moves_the_other_clubs_little(self):
@@ -576,9 +579,9 @@ class SeasonReplayTest(unittest.TestCase):
         left = [f for f in fixtures if f != (11, 10)]
         self.assertEqual(len(left), len(fixtures) - 1)
         others = [t for t in range(1, 21) if t not in (10, 11)]
-        for seed in range(5):
-            before = forecast.simulate(table, fixtures, MODEL, strengths, seed=seed)
-            after = forecast.simulate(played, left, MODEL, strengths, seed=seed)
+        for seed in range(5):  # 91l's threshold is set on 1 000 replays
+            before = forecast.simulate(table, fixtures, MODEL, strengths, simulations=1000, seed=seed)
+            after = forecast.simulate(played, left, MODEL, strengths, simulations=1000, seed=seed)
             self.assertLessEqual(self.moved(before, after, others), 0.01, seed)
 
     def test_91m_a_score_is_drawn_from_the_forecast_s_grid(self):
@@ -651,10 +654,101 @@ class SeasonReplayTest(unittest.TestCase):
         table = {t: (3 * (36 - t), 40 - t, 10 + t, 6) for t in range(1, 37)}
         strengths = {t: 1900.0 - 10 * (t - 1) for t in range(1, 37)}
         fixtures = [(t, t + 18) for t in range(1, 19)] + [(t + 18, t % 18 + 1) for t in range(1, 19)]  # two matches left a club
-        for seed in (5, 6, 7):
-            before = forecast.simulate_cup(table, fixtures, MODEL, strengths, {}, seed=seed)
-            after = forecast.simulate_cup(table, fixtures, MODEL, {**strengths, 36: strengths[36] + 1}, {}, seed=seed)
+        for seed in (5, 6, 7):  # 91q's threshold is set on 1 000 replays
+            before = forecast.simulate_cup(table, fixtures, MODEL, strengths, {}, simulations=1000, seed=seed)
+            after = forecast.simulate_cup(table, fixtures, MODEL, {**strengths, 36: strengths[36] + 1}, {}, simulations=1000, seed=seed)
             self.assertLessEqual(max(abs(before[t]["stages"]["top8"] - after[t]["stages"]["top8"]) for t in range(1, 36)), 0.005, seed)
+
+
+def v3_projection(table, fixtures, model, strengths, simulations, seed, spread=forecast.STRENGTH_SPREAD):
+    """A league projected by forecast-v3's own replays (forecast._replays, which a cup's league phase still runs), as
+    simulate() did before PR #248: the projection the league's bulk replays must give again, number for number."""
+    teams, games, base, reach, elo = forecast._league(table, fixtures, strengths, spread)
+    counts = [[0] * len(teams) for _ in teams]
+    points_sum = [0.0] * len(teams)
+    for _, order, points in forecast._replays(teams, games, base, reach, elo, model, simulations, seed):
+        for position, i in enumerate(order):
+            counts[i][position] += 1
+            points_sum[i] += points[i]
+    return {team: {"positions": [c / simulations for c in counts[i]], "points": points_sum[i] / simulations} for i, team in enumerate(teams)}
+
+
+class ProjectionReplays248Test(unittest.TestCase):
+    def test_p248_probable_lineups_do_not_load_numpy(self):
+        import subprocess
+        import sys
+
+        subprocess.run(
+            [sys.executable, "-c", "import sys; from vega import probable; assert 'numpy' not in sys.modules"],
+            check=True,
+        )
+
+    """FAILURE_MODES, « Projections à 10 000 rejeux au-dessus de forecast-v3 (PR #248) »: written before the code."""
+
+    def test_p248_default_worker_replay_count(self):
+        self.assertEqual(forecast.SIMULATIONS, 10_000)
+
+    def test_p248_a_league_s_replays_are_the_v3_replays_of_the_same_seeded_inputs(self):
+        # Fulham has nothing left (no strength shift); Brighton and Chelsea, Everton and Fulham start level; Arsenal meets
+        # Derby twice at home; at rho -0.2 a mismatch this wide holds a correction at zero.
+        strengths = {"Arsenal": 2150.0, "Brighton": 1700.0, "Chelsea": 1650.0, "Derby": 1300.0, "Everton": 1600.0, "Fulham": 1600.0}
+        table = {"Arsenal": (20, 18, 5, 8), "Brighton": (14, 12, 10, 8), "Chelsea": (14, 12, 10, 8), "Derby": (2, 3, 20, 8),
+                 "Everton": (11, 9, 9, 8), "Fulham": (11, 9, 9, 10)}
+        fixtures = [("Arsenal", "Derby"), ("Derby", "Arsenal"), ("Brighton", "Chelsea"), ("Chelsea", "Brighton"),
+                    ("Arsenal", "Derby"), ("Everton", "Brighton"), ("Chelsea", "Everton"), ("Derby", "Everton")]
+        for model in (MODEL, {**MODEL, "rho": -0.2}):
+            with self.subTest(rho=model["rho"]):
+                projected = forecast.simulate(table, fixtures, model, strengths, seed=21)
+                self.assertEqual(projected, v3_projection(table, fixtures, model, strengths, 10_000, 21))
+                for team in table:
+                    self.assertAlmostEqual(sum(projected[team]["positions"]), 1.0, places=12)
+                for place in range(len(table)):
+                    self.assertAlmostEqual(sum(p["positions"][place] for p in projected.values()), 1.0, places=12)
+
+    def test_p248_a_match_played_elsewhere_leaves_the_other_clubs_points(self):
+        # Clubs 4 and 5 have nothing left but their meeting: once it is played, 1-1, the four others replay as before.
+        strengths = {t: 1700.0 - 30 * t for t in range(6)}
+        table = {t: (10 - t, 8, 6, 6) for t in range(6)}
+        fixtures = [(4, 5)] + [(h, a) for h in range(4) for a in range(4) if h != a]
+        before = forecast.simulate(table, fixtures, MODEL, strengths, simulations=2000, seed=11)
+        after = forecast.simulate({**table, 4: (7, 9, 7, 7), 5: (6, 9, 7, 7)}, fixtures[1:], MODEL, strengths, simulations=2000, seed=11)
+        self.assertEqual([before[t]["points"] for t in range(4)], [after[t]["points"] for t in range(4)])
+        self.assertEqual([after[t]["points"] for t in (4, 5)], [7.0, 6.0])
+
+    def test_p248_another_process_gives_the_same_answer(self):
+        # The worker projects in a new process each day: a projection cannot hang on Python's salted hash().
+        code = ("import json, sys; sys.path.insert(0, sys.argv[1]); from vega import forecast; "
+                "clubs = ['Arsenal', 'Brighton', 'Chelsea', 'Everton']; "
+                "print(json.dumps(forecast.simulate({c: (3 * i, 4, 4, 3) for i, c in enumerate(clubs)}, "
+                "[(h, a) for h in clubs for a in clubs if h != a], json.loads(sys.argv[2]), "
+                "{c: 1700 - 40 * i for i, c in enumerate(clubs)}, simulations=300, seed=8), sort_keys=True))")
+        root = str(Path(__file__).resolve().parents[1])
+        runs = [subprocess.run([sys.executable, "-c", code, root, json.dumps(MODEL)], env={**os.environ, "PYTHONHASHSEED": salt},
+                               capture_output=True, text=True, check=True).stdout for salt in ("1", "2")]
+        self.assertEqual(runs[0], runs[1])
+        clubs = ["Arsenal", "Brighton", "Chelsea", "Everton"]
+        here = forecast.simulate({c: (3 * i, 4, 4, 3) for i, c in enumerate(clubs)}, [(h, a) for h in clubs for a in clubs if h != a],
+                                 MODEL, {c: 1700 - 40 * i for i, c in enumerate(clubs)}, simulations=300, seed=8)
+        self.assertEqual(json.loads(runs[0]), json.loads(json.dumps(here)))
+
+    def test_p248_numpy_is_pinned_once_beside_the_worker_s_pins(self):
+        pins = (Path(__file__).resolve().parents[1] / "requirements.txt").read_text(encoding="utf-8").split()
+        self.assertEqual(len([pin for pin in pins if pin.startswith("numpy==")]), 1)
+        self.assertLessEqual({"psycopg[binary]", "boto3", "urllib3", "pyarrow"}, {pin.split("==")[0] for pin in pins if "==" in pin})
+
+    def test_p248_vector_scores_follow_the_scalar_v3_law(self):
+        import numpy as np
+
+        uniforms = np.array([0.0, 0.02, 0.10, 0.25, 0.50, 0.75, 0.90, 0.99999])
+        u = np.repeat(uniforms, len(uniforms))
+        v = np.tile(uniforms, len(uniforms))
+        lh = np.resize([0.2, 0.9, 1.7, 5.2], u.shape)
+        la = np.resize([1.2, 0.3, 5.4, 1.9, 2.8], u.shape)
+        for rho in (-0.5, -0.2, -0.03, 0.0, 0.16):
+            with self.subTest(rho=rho):
+                home, away = forecast._draw_scores(u, v, lh, la, rho)
+                expected = [forecast.draw_score(x, y, h, a, rho) for x, y, h, a in zip(u, v, lh, la)]
+                self.assertEqual(list(zip(home, away)), expected)
 
 
 if __name__ == "__main__":

@@ -795,6 +795,12 @@ class ModelsTest(unittest.TestCase):
             # The reads.
             self.assertEqual(self.one("SELECT count(*) FROM api.match_forecasts WHERE match_key = 9100")[0], 1)
             self.assertEqual(self.one("SELECT count(*) FROM api.season_projections WHERE competition_season_id = 1")[0], 8)
+            # PR #248: the replays the site prints beside the projection are the replays run, 10 000; each share it
+            # publishes is a whole number of them, not all of them a whole number of 1 000.
+            self.assertEqual(x("SELECT DISTINCT simulations FROM api.season_projections WHERE competition_season_id = 1").fetchall(), [(10_000,)])
+            shares = [p for (p,) in x("SELECT probability FROM api.season_projection_places WHERE competition_season_id = 1").fetchall()]
+            self.assertTrue(all(abs(p * 10_000 - round(p * 10_000)) < 1e-6 for p in shares))
+            self.assertTrue(any(abs(p * 1_000 - round(p * 1_000)) > 1e-6 for p in shares))
         finally:
             forecast.MIN_FIT = minimum
         # Too few matches to fit a model: nothing is forecast, and what was is gone.

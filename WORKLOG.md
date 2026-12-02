@@ -623,6 +623,13 @@
 - Recouvrement : la PR #248 (`claude/replays-10000`, 10 000 rejeux et séries par club et par match) reprend une partie du point (B) ; elle sera à reprendre sur `main` une fois #219 fusionnée.
 - Prochaine action : CI de la PR #219 sur la branche fusionnée, puis fusion par l'utilisateur ; après déploiement, comparer les projections publiées avant et après.
 
+## Projection de saison, passage à 10 000 rejeux — PR #248 (2 décembre 2026)
+
+- Romain demande de corriger les PR restantes. La branche de #248 reprend sur le code v3 de #219 fusionné en `0794aae6`. Le merge conserve l'ancienne tête `50c7739c`. Sol intègre les résultats, Opus a porté le code, Fable a relu le candidat.
+- Le nombre de rejeux passe à 10 000 pour toutes les projections. Le calcul vectorisé d'un championnat conserve les générateurs et la loi de forecast-v3. NumPy est chargé par les chemins vectorisés. Le rapport affiche le nombre publié par le modèle dans la langue du rapport.
+- Validation finale. 48 tests de projection, 78 tests PostgreSQL 18.6, 1 229 tests site et build réussis. Les 48 tests de projection passent sur NumPy 2.5.5 et 2.5.0. Le test de la carte FR/EN/DE et le contrôle de l’import des compositions probables passent.
+- Mesure locale sur un cœur pour 10 000 rejeux. Relevé Premier League et ses 270 matchs restants, 0,81 s contre 2,44 s en scalaire. Scénarios synthétiques, 2,06 s en phase UEFA, 1,94 s en coupe à 64 clubs et 5,92 s en Ligue des nations à 54 sélections. La durée d’une passe complète sur le worker ARM64 reste à mesurer avant mise en service.
+
 ## « Composition probable » probable-v2 — FAILURE_MODES § 61.3 (25 November 2026, PR #218, main 492a136, Deploy 141)
 
 - Goal: the worker's step writes `probable-v2`, the study v4's H1 (`/mnt/project-files/blesses-suspendus/onze-probable/v4/`, run 1, read only on production): 8.43 starters found out of 11 against 7.91 for `probable-v1` on 11 760 validation team-matches (five leagues 8.18 against 7.87). Linear coordination is the user's.
