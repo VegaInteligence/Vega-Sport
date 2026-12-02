@@ -80,15 +80,16 @@ def _materialize_ephemeral(
     raw_sha = (asset.get("sha256") or "").strip()
     has_sha_prefix = raw_sha.lower().startswith("sha256:")
     expected_sha = raw_sha.lower().removeprefix("sha256:") or None
+    # R3-P1-8: Reject explicit empty/malformed "sha256:..." BEFORE both local and remote download branches!
+    if has_sha_prefix and (not expected_sha or not _HEX_SHA256_RE.match(expected_sha)):
+        raise PannaIntegrityError(f"SHA256_MALFORMED:{asset.get('name')}:expected={raw_sha}")
 
     def _verify_local_sha(actual_sha: str) -> None:
         if not expected_sha:
-            if has_sha_prefix:
-                raise PannaIntegrityError(f"SHA256_MALFORMED:{asset.get('name')}:expected={raw_sha}")
             return
         # R2-P1-10: Fail closed on explicit 'sha256:...' digest OR any valid 64-hex digest; preserve bare legacy test labels!
         if has_sha_prefix or _HEX_SHA256_RE.match(expected_sha):
-            if not _HEX_SHA256_RE.match(expected_sha) or actual_sha != expected_sha:
+            if actual_sha != expected_sha:
                 raise PannaIntegrityError(f"SHA256_MISMATCH:{asset.get('name')}:expected={raw_sha},actual={actual_sha}")
 
     if asset.get("path"):
@@ -169,6 +170,12 @@ def _asset_is_current(
         if ckpt_stamp is not None and ckpt_stamp != reep_stamp:
             return False
     if sha256 and row[1]:
+        s_clean = sha256.strip()
+        if s_clean.lower().startswith("sha256:"):
+            s_hex = s_clean.lower().removeprefix("sha256:")
+            if not _HEX_SHA256_RE.match(s_hex):
+                return False
+            return row[1].strip().lower().removeprefix("sha256:") == s_hex
         return row[1] == sha256
     if updated_at and row[2]:
         try:

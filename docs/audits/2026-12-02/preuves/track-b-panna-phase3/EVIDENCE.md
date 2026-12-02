@@ -2,7 +2,7 @@
 
 - **Branch:** `fix/panna-data-integrity-and-phase3`
 - **Base:** `origin/main@eabf75917ca5d77aceeb52d9caaab25c38193594` (includes Track C `PR #361 @ 72a63d97` and Track A `PR #362 @ eabf7591`)
-- **Date:** `2026-12-02` (Round 3 Hardening after `@panna-data-verifier` `#249` Round 2 adversarial audit)
+- **Date:** `2026-12-02` (Round 4 Final Hardening after `@panna-data-verifier` `#254` Round 3 adversarial audit)
 - **SQL Migrations Added:** `0` (strictly zero schema migrations)
 - **Database Environment:** Disposable local PostgreSQL 18.3 (`postgresql://postgres@127.0.0.1:55483/vega_v2_tb_*`, dropped in `finally:`; dedicated local repo test DBs where enforced by existing test guards; production RDS untouched)
 - **Runtimes:** Python `3.14` (`/Library/Frameworks/Python.framework/Versions/3.14/bin/python3` with `psycopg` + `pyarrow`), Node `v26.4.0`
@@ -39,7 +39,29 @@ All 11 Track B items from `phase3_and_track3_design.md` (`OP-02`..`OP-05`, `P1-1
    - Replaced `_FakeReepIndex` with `_make_real_reep_index` returning a genuine `ReepIndex` (`reep.py:257`, 3-tuple `resolve_1to1_detailed`).
    - Added 6 comprehensive Round 2 adversarial PG 18.3 E2E test suites (`test_r2_p0_2_and_p0_3_*` .. `test_r2_p1_3_p2_1_*`) covering all 9 P0, 12 P1, and 5 P2 findings; verified **RED** against `4f0c0fab` before applying Round 2 fixes.
 3. **Round 3 (Round 2 Adversarial Audit Hardening — `4 P0 + 10 P1 + 3 P2`):**
-   - Added 3 targeted Round 3 adversarial PG 18.3 E2E test suites (`test_r3_p0_1_p0_3_p0_4_*`, `test_r3_p0_2_p1_1_p1_2_*`, `test_r3_p1_3b_p1_4b_p1_8a_*`) covering all 17 `#249` findings; verified **RED** (`3/3` failed) against `60874145` before implementing Round 3 fixes, then verified **GREEN** (`320/320` PASS, `0` skips).
+   - Added 3 targeted Round 3 adversarial PG 18.3 E2E test suites (`test_r3_p0_1_p0_3_p0_4_*`, `test_r3_p0_2_p1_1_p1_2_*`, `test_r3_p1_3b_p1_4b_p1_8a_*`) covering all 17 `#249` findings; verified **RED** (`3/3` failed) against `60874145`, then verified **GREEN** (`320/320` PASS, `0` skips).
+4. **Round 4 (Round 3 Adversarial Audit Hardening — `3 P0 + 10 P1 + 0 P2`):**
+   - Added targeted Round 4 adversarial PG 18.3 E2E suite (`test_r4_final_13_audit_fixes_e2e`) covering all 13 `#254` findings (`R3-P0-1..3`, `R3-P1-1..10`); verified **RED** against `e3bd6efd`, then verified **GREEN** (`321/321` PASS, `0` skips).
+
+---
+
+## 3C. Round 3 Audit Resolution Matrix (`3 P0 + 10 P1 + 0 P2` = 13/13 Resolved)
+
+| ID | Summary of Fix | E2E Proof |
+| :--- | :--- | :--- |
+| **R3-P0-1** | `purge_phantom_pms` (`ownership.py`) tracks `unknown_mins_by_omid[omid].add(opid)` on `mins_v is None` (and excludes `corrupt_omids` with empty `opid`), skipping mixed-match candidates with `minsPlayed=NULL` as `skipped_unattested`. | `test_r4_final_13_audit_fixes_e2e` (19a) |
+| **R3-P0-2** | `purge_orphan_match_forecasts`, `_can_delete_agg`, and `xg.prune_orphan_shot_xg` guard `agg` schema USAGE via `pg_namespace` + `has_schema_privilege(oid, 'USAGE')` before any `to_regclass('agg....')` (returning `skipped_no_privilege` under `vega_collect`); `filter_safe_rebuild_editions` checks ALL `agg.standings` rows via `coalesce(tm2.merged_into, tm.merged_into, s.team_id)` and tightens collector-only fallback with `cs.cup_key IS NULL` + active `core.team_seasons` match coverage. | `test_r4_final_13_audit_fixes_e2e` (19b) |
+| **R3-P0-3** | `_cleanup_wrong_homonym_tm_history_tx` restricts natural transfer dedupe strictly to `f.source_key IS NULL AND t.source_key IS NULL`, copies `core.player_transfer_absences` (`f.id -> t.id`, `ON CONFLICT DO NOTHING`) before deleting same-key `f`, and coalesces `player_suspensions` on `(start_date, competition_code, label)`; `repair_stranded_merged_pfo` reads `live_dup_pfo_dob` under `FOR UPDATE`. | `test_r4_final_13_audit_fixes_e2e` (19c) |
+| **R3-P1-1** | `load_lineups` (`ingest.py`) cross-batch SQL adds `d.formation_place IS NOT NULL AND` in both `SET` and `IS DISTINCT FROM` so NULL `formation_place` sets `is_starter = FALSE` (never `NULL`). | `test_r4_final_13_audit_fixes_e2e` (19d) |
+| **R3-P1-2** | Restored `_collect_player_sid_mids` to 14 indexed queries (removing unindexed seq-scans), invoked `_sweep_residual_unindexed_refs` after `merge_reep_zero_fact_stubs`, and locked intermediate `A->B->C` hops + live chain check in `_sweep_residual_unindexed_refs`'s fact branch. | `test_r3_p0_1_*` (16d) + `test_r4_final_13_*` (19h) |
+| **R3-P1-3** | Added `'suspended'` to `reconcile_matches` `is_lifecycle_rewind` + SQL guard; upgraded `unfreeze_unplayed_dual_matches` `core.matches` lock to `FOR UPDATE` (blocking concurrent `FOR KEY SHARE` key retirement). | `test_r2_p0_6_*` + `test_r3_p0_2_*` |
+| **R3-P1-4** | `repair_shot_coords` (`ingest.py`) stores a `set` of observed coord tuples per `event_id` for retired keys so intra-key conflicts quarantine order-independently. | `test_r4_final_13_audit_fixes_e2e` (19e) |
+| **R3-P1-5** | `load_xmetrics` (`ingest.py`) pops `player_xm_contrib[(sid_, vmid_, vpid_)]` when a later duplicate has NULL/unmapped `vtid_`. | `test_r4_final_13_audit_fixes_e2e` (19f) |
+| **R3-P1-6** | `_drain_shots_agg_pending` (`ingest.py`) sets `all_ok = False` (preserving `_shots_agg_pending` journal rows) when `latest_model is None` while another `agg.xg_models` version exists. | `test_r2_p0_5_*` + `test_pn80` |
+| **R3-P1-7** | `sources/uefa.py:reconcile_teams` restricts compact Mig-188 updates to `x.match_id = ANY(%s)` (`locked_mids`, skipping if empty). | `test_r2_p0_8_*` + `test_sources` (35/35) |
+| **R3-P1-8** | `sync._materialize_ephemeral` rejects empty/malformed `"sha256:..."` before both local & remote paths; `_asset_is_current` rejects malformed `"sha256:..."`. | `test_r4_final_13_audit_fixes_e2e` (19g) |
+| **R3-P1-9** | `purge_orphan_match_forecasts` (`reconcile.py`) keyset-paginates (`match_id > last_mid` / `id > last_fm_id`) instead of breaking on `cnt == 0`. | `test_pn77_pn78` |
+| **R3-P1-10** | Case 3 `match_actions` fallback (`ownership.py`) skips both `used_ordinals` AND `reserved_ordinals` when allocating `max_ord`. | `test_r3_p0_1_*` (16f) |
 
 ---
 
@@ -174,22 +196,22 @@ node --test --test-concurrency=1 \
 
 ---
 
-## 5. Actual Round 3 Verification Results (`320 / 320` PASS, `0` Failures, `0` Errors, `0` Skips)
+## 5. Actual Round 4 Verification Results (`321 / 321` PASS, `0` Failures, `0` Errors, `0` Skips)
 
 | Suite | Expected | Actual | Duration | Skipped |
 | :--- | :--- | :--- | ---: | ---: |
 | `py_compile` (all 12 modified Python files) | `12/12 OK` | **`12/12 OK`** | `<1s` | `0` |
-| `test_panna_phase3_and_track3_e2e` (`PN-73`..`PN-83` + 6 Round 2 + 3 Round 3 adversarial suites, real `ReepIndex`) | `18/18 OK` | **`18/18 OK`** | `116.5s` | `0` |
-| `test_reep_bridge_e2e` (Track C Reep v1 compatibility) | `30/30 OK` | **`30/30 OK`** | `13.2s` | `0` |
-| `test_panna_phase2_ownership_r2_e2e` | `20/20 OK` | **`20/20 OK`** | `265.0s` | `0` |
-| `test_panna_phase2_reconcile_r2_e2e` | `22/22 OK` | **`22/22 OK`** | `149.0s` | `0` |
-| `test_panna_phase2c_e2e` | `8/8 OK` | **`8/8 OK`** | `54.0s` | `0` |
-| `test_panna_phase2b_e2e` | `9/9 OK` | **`9/9 OK`** | `36.5s` | `0` |
-| `test_pannadata_native_e2e` | `15/15 OK` | **`15/15 OK`** | `105.7s` | `0` |
-| `test_xg` (5) + `test_forecast` (48) + `test_ci_zones` (31) | `84/84 OK` | **`84/84 OK`** | `9.2s` | `0` |
-| `test_source_identity` (25) + `test_identity_corrections` (11) + `test_store` (1) + `test_sources` (35) | `72/72 OK` | **`72/72 OK`** | `34.4s` | `0` |
-| Node API (`shots-etag`, `match-families`, `data-versions`, `versioned-reads`, incl. `GH137A-n` closure & trigger audit) | `42/42 pass` | **`42/42 pass`** | `22.7s` | `0` |
-| **Total** | **`320/320`** | **`320/320 OK`** | — | **`0`** |
+| `test_panna_phase3_and_track3_e2e` (`PN-73`..`PN-83` + 6 R2 + 3 R3 + 1 R4 adversarial suites, real `ReepIndex`) | `19/19 OK` | **`19/19 OK`** | `124.2s` | `0` |
+| `test_reep_bridge_e2e` (Track C Reep v1 compatibility) | `30/30 OK` | **`30/30 OK`** | `13.1s` | `0` |
+| `test_panna_phase2_ownership_r2_e2e` | `20/20 OK` | **`20/20 OK`** | `264.0s` | `0` |
+| `test_panna_phase2_reconcile_r2_e2e` | `22/22 OK` | **`22/22 OK`** | `144.8s` | `0` |
+| `test_panna_phase2c_e2e` | `8/8 OK` | **`8/8 OK`** | `53.8s` | `0` |
+| `test_panna_phase2b_e2e` | `9/9 OK` | **`9/9 OK`** | `36.4s` | `0` |
+| `test_pannadata_native_e2e` | `15/15 OK` | **`15/15 OK`** | `104.5s` | `0` |
+| `test_xg` (5) + `test_forecast` (48) + `test_ci_zones` (31) | `84/84 OK` | **`84/84 OK`** | `9.1s` | `0` |
+| `test_source_identity` (25) + `test_identity_corrections` (11) + `test_store` (1) + `test_sources` (35) | `72/72 OK` | **`72/72 OK`** | `33.2s` | `0` |
+| Node API (`shots-etag`, `match-families`, `data-versions`, `versioned-reads`, incl. `GH137A-n` closure & trigger audit) | `42/42 pass` | **`42/42 pass`** | `23.3s` | `0` |
+| **Total** | **`321/321`** | **`321/321 OK`** | — | **`0`** |
 
 ---
 

@@ -381,27 +381,29 @@ def reconcile_teams(conn, *, calc_conn=None):
                 ).fetchall():
                     mig_lock_mids.add(int(lm_id))
             if mig_lock_mids:
+                locked_mids = sorted(mig_lock_mids)
                 conn.execute(
                     "SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE",
-                    (sorted(mig_lock_mids),),
+                    (locked_mids,),
                 )
-            for tbl in compact_mig188:
-                conn.execute(
-                    f"""UPDATE core.{tbl} x SET team_id=%s
-                        FROM core.matches m
-                        WHERE x.season_id = m.season_id AND x.match_id = m.id
-                          AND x.team_id=%s AND %s IN (m.home_team_id, m.away_team_id)""",
-                    (target, team, target),
-                )
-            for sid, mids in ma_slices.items():
-                conn.execute(
-                    """UPDATE core.match_actions x SET team_id=%s
-                       FROM core.matches m
-                       WHERE x.season_id = m.season_id AND x.match_id = m.id
-                         AND x.season_id=%s AND x.match_id=ANY(%s) AND x.team_id=%s
-                         AND %s IN (m.home_team_id, m.away_team_id)""",
-                    (target, sid, mids, team, target),
-                )
+                for tbl in compact_mig188:
+                    conn.execute(
+                        f"""UPDATE core.{tbl} x SET team_id=%s
+                            FROM core.matches m
+                            WHERE x.season_id = m.season_id AND x.match_id = m.id
+                              AND x.match_id = ANY(%s)
+                              AND x.team_id=%s AND %s IN (m.home_team_id, m.away_team_id)""",
+                        (target, locked_mids, team, target),
+                    )
+                for sid, mids in ma_slices.items():
+                    conn.execute(
+                        """UPDATE core.match_actions x SET team_id=%s
+                           FROM core.matches m
+                           WHERE x.season_id = m.season_id AND x.match_id = m.id
+                             AND x.season_id=%s AND x.match_id=ANY(%s) AND x.team_id=%s
+                             AND %s IN (m.home_team_id, m.away_team_id)""",
+                        (target, sid, mids, team, target),
+                    )
         conn.execute("UPDATE core.ranking_rows SET team_id=%s WHERE team_id=%s", (target, team))
         conn.execute("UPDATE core.provider_ids SET entity_id=%s WHERE entity_type='team' AND entity_id=%s", (target, team))
         conn.execute(

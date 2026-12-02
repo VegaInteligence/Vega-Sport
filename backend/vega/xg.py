@@ -360,7 +360,12 @@ def refresh(conn, season):
 
 def prune_orphan_shot_xg(conn, *, chunk_size: int = 200) -> int:
     """Bounded LIMIT-chunked PK-ordered deletion of cross-season orphan `agg.shot_xg` rows (PN-80 / P2-5a / R2-P2-2b)."""
-    if not conn.execute("SELECT to_regclass('agg.shot_xg') IS NOT NULL").fetchone()[0]:
+    has_agg = bool(
+        conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'agg' AND has_schema_privilege(oid, 'USAGE'))"
+        ).fetchone()[0]
+    )
+    if not has_agg or not conn.execute("SELECT to_regclass('agg.shot_xg') IS NOT NULL").fetchone()[0]:
         return 0
     deleted = 0
     step = max(1, int(chunk_size))

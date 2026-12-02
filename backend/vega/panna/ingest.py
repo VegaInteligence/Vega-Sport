@@ -821,7 +821,8 @@ def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[
                        )
                        UPDATE core.lineup_players lp
                        SET is_starter = (
-                         d.formation_place BETWEEN 1 AND 11
+                         d.formation_place IS NOT NULL
+                         AND d.formation_place BETWEEN 1 AND 11
                          AND lower(coalesce(d.position, '')) <> 'substitute'
                          AND (d.sub_on_minute IS NULL OR d.sub_on_minute <= 0)
                        )
@@ -829,7 +830,8 @@ def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[
                        WHERE lp.season_id = chk.season_id AND lp.match_id = chk.match_id AND lp.team_id = chk.team_id
                          AND d.season_id = lp.season_id AND d.match_id = lp.match_id AND d.player_id = lp.player_id
                          AND lp.is_starter IS DISTINCT FROM (
-                           d.formation_place BETWEEN 1 AND 11
+                           d.formation_place IS NOT NULL
+                           AND d.formation_place BETWEEN 1 AND 11
                            AND lower(coalesce(d.position, '')) <> 'substitute'
                            AND (d.sub_on_minute IS NULL OR d.sub_on_minute <= 0)
                          )""",
@@ -1263,11 +1265,14 @@ def _drain_shots_agg_pending(conn, calc_conn=None, *, chunk_size: int = 200) -> 
         sids = [s for s, _m in batch]
         mids = [m for _s, m in batch]
 
+        skipped_unknown_model = False
+
         def _do_del(sids_=sids, mids_=mids):
+            nonlocal skipped_unknown_model
             if not sids_:
                 return 0
-            # R2-P1-7: Lock target agg.shot_xg rows PK-ordered FOR UPDATE FIRST, THEN read latest xg_model
-            # and verify staleness INSIDE the same tx under held locks so concurrent xg.refresh can never be wiped!
+            # R2-P1-7 + R3-P1-6: Lock target agg.shot_xg rows PK-ordered FOR UPDATE FIRST, THEN read latest xg_model
+            # and verify staleness INSIDE the same tx under held locks; preserve journal if another model version exists!
             locked_any = agg_target.execute(
                 """SELECT 1 FROM agg.shot_xg sx
                    WHERE (sx.season_id, sx.match_id) IN (SELECT * FROM unnest(%s::smallint[], %s::integer[]))
@@ -1280,6 +1285,7 @@ def _drain_shots_agg_pending(conn, calc_conn=None, *, chunk_size: int = 200) -> 
             latest_model = _xg_mod._latest(agg_target) if has_xg_models_tbl else None
             if latest_model is None and has_xg_models_tbl:
                 if agg_target.execute("SELECT EXISTS (SELECT 1 FROM agg.xg_models)").fetchone()[0]:
+                    skipped_unknown_model = True
                     return 0
             if latest_model is not None:
                 # Filter out matches whose agg.shot_xg is ALREADY provably fresh under latest_model!
@@ -1355,7 +1361,7 @@ def _drain_shots_agg_pending(conn, calc_conn=None, *, chunk_size: int = 200) -> 
             )
 
         ok, cnt = _run_agg_tx_with_retry(agg_target, _do_del, label="shots_agg_purge")
-        if not ok:
+        if not ok or skipped_unknown_model:
             all_ok = False
             break
         deleted += int(cnt or 0)
@@ -1712,8 +1718,10 @@ def repair_shot_coords(
         if "xg" in schema_names:
             want_cols.append("xg")
 
-        # Map Opta raw coords by (season_id, match_id, omid, is_retired) -> {event_id: (x, y, gy, gz)}
-        coords_by_smo: dict[tuple[int, int, str, bool], dict[str, tuple[float | None, float | None, float | None, float | None]]] = defaultdict(dict)
+        # Map Opta raw coords by (season_id, match_id, omid, is_retired) -> {event_id: coord_or_set_for_retired}
+        # R3-P1-4: Store a set of observed coord tuples per event_id for retired keys so intra-key conflicts are
+        # quarantined deterministically regardless of Parquet row order!
+        coords_by_smo: dict[tuple[int, int, str, bool], dict[str, tuple | set[tuple]]] = defaultdict(dict)
         for batch in pf.iter_batches(batch_size=BATCH_SIZE, columns=want_cols):
             cols = batch.to_pydict()
             n = batch.num_rows
@@ -1736,9 +1744,14 @@ def repair_shot_coords(
                 raw_gy = safe_real(cols["goalmouth_y"][i])
                 raw_gz = safe_real(cols["goalmouth_z"][i])
                 raw_xg = safe_real(cols["xg"][i]) if "xg" in cols else None
-                coords_by_smo[(int(sid), int(vmid), omid, is_ret)][ev_id] = normalize_opta_shot_coords(
+                norm_c = normalize_opta_shot_coords(
                     raw_x, raw_y, raw_gy, raw_gz, thin_feed=(raw_xg is None),
                 )
+                key_smo_r = (int(sid), int(vmid), omid, is_ret)
+                if is_ret:
+                    coords_by_smo[key_smo_r].setdefault(ev_id, set()).add(norm_c)
+                else:
+                    coords_by_smo[key_smo_r][ev_id] = norm_c
 
         # R2-P1-3b: Group ALL Opta keys for each (season_id, match_id) together so multi-retired-key matches are
         # ALWAYS evaluated atomically in the same chunk (quarantining conflicting retired coords instead of overwriting)!
@@ -1751,7 +1764,7 @@ def repair_shot_coords(
         dry_updated_sms: set[tuple[int, int]] = set()
 
         def _merge_sm_coords(sid_m: int, vmid_m: int, sm_items: list[tuple[str, bool, dict]]) -> tuple[dict[str, tuple], list[str]]:
-            """Return (safe_ev_coords, conflict_ev_ids) for one match; quarantines any conflicting multi-retired event_id."""
+            """Return (safe_ev_coords, conflict_ev_ids) for one match; quarantines any conflicting retired event_id."""
             cur_items = [(o, evm) for o, is_r, evm in sm_items if not is_r]
             if cur_items:
                 out: dict[str, tuple] = {}
@@ -1761,8 +1774,11 @@ def repair_shot_coords(
                 return out, []
             by_ev: dict[str, set[tuple]] = defaultdict(set)
             for _o, _is_r, evm in sm_items:
-                for ev_k, coord_t in evm.items():
-                    by_ev[ev_k].add(coord_t)
+                for ev_k, coord_val in evm.items():
+                    if isinstance(coord_val, set):
+                        by_ev[ev_k].update(coord_val)
+                    else:
+                        by_ev[ev_k].add(coord_val)
             safe_out: dict[str, tuple] = {}
             conflicts: list[str] = []
             for ev_k, coord_set in by_ev.items():
@@ -2395,6 +2411,9 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
                     if vtid_:
                         team_xg_omids[(sid_, vmid_, vtid_)].add(omid)
                         player_xm_contrib[(sid_, vmid_, vpid_)] = (vtid_, xg_, npxg_, xgot_)
+                    else:
+                        # R3-P1-5: Later duplicate row with NULL/unmapped team_id clears prior team contribution!
+                        player_xm_contrib.pop((sid_, vmid_, vpid_), None)
                 if not xm_rows:
                     continue
                 written += _copy_upsert(
