@@ -67,6 +67,8 @@ def _copy_upsert(
     coalesce_update: bool = False,
     preserve_cols: set[str] | frozenset[str] | None = None,
     return_rowcount: bool = False,
+    returning_col: str | None = None,
+    changed_out: set | None = None,
 ) -> int:
     """Fast bulk upsert using a transaction-local TEMP staging table and psycopg3 COPY."""
     if not rows:
@@ -116,19 +118,30 @@ def _copy_upsert(
         action = sql.SQL("DO NOTHING")
     # PN-83 / F17: Deterministic DISTINCT ON keeping LAST input row via _stage_ord DESC!
     conflict_ids = sql.SQL(", ").join(map(sql.Identifier, conflict_cols))
+    ret_sql = (
+        sql.SQL(" RETURNING {rc}").format(rc=sql.Identifier(returning_col))
+        if returning_col
+        else sql.SQL("")
+    )
     res = conn.execute(
         sql.SQL(
             """INSERT INTO core.{t} ({cols})
                SELECT DISTINCT ON ({ck}) {cols} FROM pg_temp.{s} ORDER BY {ck}, _stage_ord DESC
-               ON CONFLICT ({ck}) {action}"""
+               ON CONFLICT ({ck}) {action}{ret}"""
         ).format(
             t=sql.Identifier(target_table),
             cols=col_ids,
             ck=conflict_ids,
             s=sql.Identifier(stage),
             action=action,
+            ret=ret_sql,
         )
     )
+    if returning_col:
+        ret_vals = [r[0] for r in res.fetchall() if r[0] is not None]
+        if changed_out is not None:
+            changed_out.update(ret_vals)
+        return len(ret_vals) if return_rowcount else len(rows)
     return int(res.rowcount or 0) if return_rowcount else len(rows)
 
 
@@ -2546,6 +2559,7 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
                         opta_rows.append(row_tup)
                     else:
                         pitch_preserve_rows.append(row_tup)
+                upsert_changed_mids: set[int] = set()
                 if opta_rows:
                     _copy_upsert(
                         conn, "team_match_stats",
@@ -2553,6 +2567,8 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
                         opta_rows,
                         ["season_id", "match_id", "team_id", "period"],
                         coalesce_update=True,
+                        returning_col="match_id",
+                        changed_out=upsert_changed_mids,
                     )
                 if pitch_preserve_rows:
                     _copy_upsert(
@@ -2561,11 +2577,14 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
                         pitch_preserve_rows,
                         ["season_id", "match_id", "team_id", "period"],
                         preserve_cols={"xg", "npxg", "xgot"},
+                        returning_col="match_id",
+                        changed_out=upsert_changed_mids,
                     )
                 # R6-P1-1 + R6-P1-2 + R7-P1-2: Unified crash-idempotent Opta-only stale-team xG reconciliation
                 # across every touched Opta-owned match: for any column with 0 non-NULL core.opta_player_xmetrics
                 # rows, converge xg/xgot to the exact core.shots sum (or NULL if no shots, untouched when already
                 # equal within 1e-4!) and reset npxg to NULL! Never touches PitchAPI-linked matches.
+                reconciled_mids: set[int] = set()
                 live_opta_touched = [
                     (sid, vmid)
                     for sid, vmid in chunk_touched
@@ -2573,9 +2592,8 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
                     and any((omid, vmid) in live_tx_pairs for omid in touched_xm_matches.get((sid, vmid), ()))
                 ]
                 if live_opta_touched:
-                    # R8-P1-2 + R8-P1-3: Reconcile NULL -> known shot sums too AND bump core.matches.revision,
-                    # ops.dirty_scopes('team_season' for BOTH clubs), and ops.resource_versions when rows change!
-                    reconciled_mids = sorted({
+                    # R8-P1-2: Reconcile NULL -> known shot sums too!
+                    reconciled_mids = {
                         int(r[0])
                         for r in conn.execute(
                             """WITH targets AS (
@@ -2643,46 +2661,55 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
                                 [k[1] for k in live_opta_touched],
                             ),
                         ).fetchall()
+                    }
+                # R8-P1-3 + R9-P1-2: Whenever EITHER team_match_stats upsert (Opta OR PitchAPI NULL->filled)
+                # OR shot reconciliation actually modifies a row, bump core.matches.revision, enqueue
+                # 'team_season' for BOTH participating clubs (ordered (ed, tid)), and bump ops.resource_versions!
+                # Identical / preserved no-op replays produce an empty set -> 0 invalidation writes!
+                changed_tms_mids = sorted({int(m) for m in upsert_changed_mids} | reconciled_mids)
+                if changed_tms_mids:
+                    conn.execute(
+                        "SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE",
+                        (changed_tms_mids,),
+                    )
+                    conn.execute(
+                        "UPDATE core.matches SET revision = revision + 1, updated_at = now() WHERE id = ANY(%s)",
+                        (changed_tms_mids,),
+                    )
+                    rec_meta = conn.execute(
+                        """SELECT competition_season_id, home_team_id, away_team_id
+                           FROM core.matches
+                           WHERE id = ANY(%s) AND competition_season_id IS NOT NULL""",
+                        (changed_tms_mids,),
+                    ).fetchall()
+                    rec_eds = sorted({int(r[0]) for r in rec_meta})
+                    rec_team_ed_pairs = sorted({
+                        (int(ed), int(tid))
+                        for ed, htid, atid in rec_meta
+                        for tid in (htid, atid)
+                        if tid is not None
                     })
-                    if reconciled_mids:
+                    if rec_team_ed_pairs:
                         conn.execute(
-                            "UPDATE core.matches SET revision = revision + 1, updated_at = now() WHERE id = ANY(%s)",
-                            (reconciled_mids,),
+                            """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
+                               SELECT 'team_season'::ops.scope_kind, NULL::integer, u.tid, u.ed
+                               FROM unnest(%s::integer[], %s::integer[]) AS u(ed, tid)
+                               ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
+                               SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
+                            ([ed for ed, _ in rec_team_ed_pairs], [tid for _, tid in rec_team_ed_pairs]),
                         )
-                        rec_meta = conn.execute(
-                            """SELECT competition_season_id, home_team_id, away_team_id
-                               FROM core.matches
-                               WHERE id = ANY(%s) AND competition_season_id IS NOT NULL""",
-                            (reconciled_mids,),
-                        ).fetchall()
-                        rec_eds = sorted({int(r[0]) for r in rec_meta})
-                        rec_team_ed_pairs = sorted({
-                            (int(ed), int(tid))
-                            for ed, htid, atid in rec_meta
-                            for tid in (htid, atid)
-                            if tid is not None
-                        })
-                        if rec_team_ed_pairs:
-                            conn.execute(
-                                """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
-                                   SELECT 'team_season'::ops.scope_kind, NULL::integer, u.tid, u.ed
-                                   FROM unnest(%s::integer[], %s::integer[]) AS u(ed, tid)
-                                   ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
-                                   SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
-                                ([ed for ed, _ in rec_team_ed_pairs], [tid for _, tid in rec_team_ed_pairs]),
-                            )
-                        ver_pairs = sorted(
-                            {("home", 1)}
-                            | {("match", m) for m in reconciled_mids}
-                            | {("competition_season", e) for e in rec_eds}
-                        )
-                        conn.execute(
-                            """INSERT INTO ops.resource_versions(resource_kind, resource_id)
-                               SELECT k::ops.resource_kind, i FROM unnest(%s::text[], %s::integer[]) AS t(k, i)
-                               ON CONFLICT (resource_kind, resource_id) DO UPDATE
-                               SET version = ops.resource_versions.version + 1, updated_at = now()""",
-                            ([k for k, _ in ver_pairs], [i for _, i in ver_pairs]),
-                        )
+                    ver_pairs = sorted(
+                        {("home", 1)}
+                        | {("match", m) for m in changed_tms_mids}
+                        | {("competition_season", e) for e in rec_eds}
+                    )
+                    conn.execute(
+                        """INSERT INTO ops.resource_versions(resource_kind, resource_id)
+                           SELECT k::ops.resource_kind, i FROM unnest(%s::text[], %s::integer[]) AS t(k, i)
+                           ON CONFLICT (resource_kind, resource_id) DO UPDATE
+                           SET version = ops.resource_versions.version + 1, updated_at = now()""",
+                        ([k for k, _ in ver_pairs], [i for _, i in ver_pairs]),
+                    )
     return total_rows, written
 
 

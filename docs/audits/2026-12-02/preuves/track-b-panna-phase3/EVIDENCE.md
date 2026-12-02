@@ -2,7 +2,7 @@
 
 - **Branch:** `fix/panna-data-integrity-and-phase3`
 - **Base:** `origin/main@eabf75917ca5d77aceeb52d9caaab25c38193594` (includes Track C `PR #361 @ 72a63d97` and Track A `PR #362 @ eabf7591`)
-- **Date:** `2026-12-02` (Round 9 Final Hardening after `@panna-data-verifier` `#274` Round 8 adversarial audit)
+- **Date:** `2026-12-02` (Round 10 Final Hardening after `@panna-data-verifier` `#277` Round 9 adversarial audit)
 - **SQL Migrations Added:** `0` (strictly zero schema migrations)
 - **Database Environment:** Disposable local PostgreSQL 18.3 (`postgresql://postgres@127.0.0.1:55483/vega_v2_tb_*`, dropped in `finally:`; dedicated local repo test DBs where enforced by existing test guards; production RDS untouched)
 - **Runtimes:** Python `3.14` (`/Library/Frameworks/Python.framework/Versions/3.14/bin/python3` with `psycopg` + `pyarrow`), Node `v26.4.0`
@@ -52,6 +52,18 @@ All 11 Track B items from `phase3_and_track3_design.md` (`OP-02`..`OP-05`, `P1-1
    - Added targeted Round 8 adversarial PG 18.3 E2E suite (`test_r8_final_3_audit_fixes_e2e`, `23a..23b`) + updated `22a` for both clubs, covering all 3 `#270` findings (`R7-P0-1`, `R7-P1-1`, `R7-P1-2`); verified **RED** (`failures=2`) against `591e040f`, then verified **GREEN** (`325/325` PASS, `0` skips).
 9. **Round 9 (Round 8 Adversarial Audit Hardening — `1 P0 + 3 P1 + 0 P2`):**
    - Added targeted Round 9 adversarial PG 18.3 E2E suite (`test_r9_final_4_audit_fixes_e2e`, `24a..24d`) covering all 4 `#274` findings (`R8-P0-1`, `R8-P1-1`, `R8-P1-2`, `R8-P1-3`); verified **RED** (`AssertionError: [('competition_season', None, None, 2)] != [('player_season', 5, 1, 2)]`) against `4caa12f4`, then verified **GREEN** (`326/326` PASS, `0` skips).
+10. **Round 10 (Round 9 Adversarial Audit Hardening — `1 P0 + 2 P1 + 0 P2`):**
+    - Added targeted Round 10 adversarial PG 18.3 E2E suite (`test_r10_final_3_audit_fixes_e2e`, `25a..25c`) covering all 3 `#277` findings (`R9-P0-1`, `R9-P1-1`, `R9-P1-2`); verified **RED** (`AssertionError: True is not false : Legacy pre-R9 sweep:/reep_stub: rows MUST NEVER promote to competition_season! got [('competition_season', None, None, 2)]`) against `a19137fa`, then verified **GREEN** (`327/327` PASS, `0` skips).
+
+---
+
+## 3I. Round 9 Audit Resolution Matrix (`1 P0 + 2 P1 + 0 P2` = 3/3 Resolved)
+
+| ID | Summary of Fix | E2E Proof |
+| :--- | :--- | :--- |
+| **R9-P0-1** | Pass 6 (`ownership.py`) classifies `is_scoped_asset = bool(data.get("scoped_only")) or str(asset_name).startswith(("sweep:", "reep_stub:", "phantom_pms:"))`, NEVER adds `j_eds` to `dirty_eds_full` for scoped assets, hoists `merged_root_map` before journal loading, and for legacy pre-R9 scoped rows missing stored `player_scopes`/`team_scopes`, derives exact `'player_season'` scopes from `core.player_match_stats UNION ALL core.lineup_players UNION ALL core.player_match_advanced` (plus `agg.player_season_stats` club pinpoint for already-purged `phantom_pms:` rows) and `'team_season'` fallback from `core.matches(home_team_id, away_team_id)` for uncovered edge-only matches. | `test_r10_final_3_audit_fixes_e2e` (25a) + `test_panna_phase2_ownership_r2_e2e` (20/20) |
+| **R9-P1-1** | Tracked full-edition Phase 2 targets (`fact_changed_pids_full`, `fact_changed_pid_seasons_full`, `fact_changed_pid_eds_full`) separately from scoped-only targets (`dirty_player_scopes`, `fact_changed_pid_eds`). Reordered Pass 6 live-player purge specificity (`ownership.py`) to check `competition_season_id + team_id` (`agg.player_season_stats`, `agg.player_list_teams`, `agg.player_award_honours`) FIRST — purging scoped entries strictly by `(player_id, team_id, competition_season_id)` so unaffected clubs in the same edition & other editions in `season_id` remain 100% preserved — and `competition_season_id` without `team_id` (`agg.player_list_editions`, `agg.player_list_positions`, `agg.player_grade_editions`) SECOND by `(player_id, competition_season_id)` before `season_id`. | `test_r10_final_3_audit_fixes_e2e` (25b) + `test_panna_phase2_ownership_r2_e2e` (20/20) |
+| **R9-P1-2** | Extended `_copy_upsert` (`ingest.py`) with optional `returning_col` / `changed_out` returning only actually-inserted/modified keys via `ON CONFLICT ... DO UPDATE ... WHERE (...) IS DISTINCT FROM (...) RETURNING match_id`. In `load_xmetrics`, captured `upsert_changed_mids` from BOTH `opta_rows` and `pitch_preserve_rows`, unioned `changed_tms_mids = sorted(upsert_changed_mids | reconciled_mids)` outside `if live_opta_touched:`, and fed it to the in-tx invalidation block (`core.matches.revision`, both clubs' `'team_season'` in `ops.dirty_scopes`, and `ops.resource_versions`) — while identical / preserved no-op replays produce `0` writes. | `test_r10_final_3_audit_fixes_e2e` (25c) + `test_pannadata_native_e2e` (15/15) |
 
 ---
 
@@ -261,16 +273,17 @@ node --test --test-concurrency=1 \
 
 ---
 
-## 5. Actual Round 9 Verification Results (`326 / 326` PASS, `0` Failures, `0` Errors, `0` Skips)
+## 5. Actual Round 10 Verification Results (`327 / 327` PASS, `0` Failures, `0` Errors, `0` Skips)
 
 | Suite | Expected | Actual | Duration | Skipped |
 | :--- | :--- | :--- | ---: | ---: |
-| `py_compile` (all 12 modified Python files) | `12/12 OK` | **`12/12 OK`** | `<1s` | `0` |
-| `test_panna_phase3_and_track3_e2e` (24) + `test_reep_bridge_e2e` (30) + `test_panna_phase2b_e2e` (9) + `test_panna_phase2c_e2e` (8) + `test_pannadata_native_e2e` (15) | `86/86 OK` | **`86/86 OK`** | `406.8s` | `0` |
-| `test_panna_phase2_ownership_r2_e2e` (20) + `test_panna_phase2_reconcile_r2_e2e` (22) | `42/42 OK` | **`42/42 OK`** | `442.1s` | `0` |
-| `test_xg` (5) + `test_forecast` (48) + `test_ci_zones` (31) + `test_source_identity` (25) + `test_identity_corrections` (11) + `test_store` (1) + `test_sources` (35) | `156/156 OK` | **`156/156 OK`** | `41.7s` | `0` |
-| Node API (`shots-etag`, `match-families`, `data-versions`, `versioned-reads`, incl. `GH137A-n` closure & trigger audit) | `42/42 pass` | **`42/42 pass`** | `23.4s` | `0` |
-| **Total** | **`326/326`** | **`326/326 OK`** | — | **`0`** |
+| `py_compile` (all modified Python files) | `OK` | **`OK`** | `<1s` | `0` |
+| `test_panna_phase3_and_track3_e2e` (25) + `test_reep_bridge_e2e` (30) + `test_panna_phase2b_e2e` (9) + `test_panna_phase2c_e2e` (8) | `72/72 OK` | **`72/72 OK`** | `291s` | `0` |
+| `test_pannadata_native_e2e` (15) | `15/15 OK` | **`15/15 OK`** | `98.5s` | `0` |
+| `test_panna_phase2_ownership_r2_e2e` (20) + `test_panna_phase2_reconcile_r2_e2e` (22) | `42/42 OK` | **`42/42 OK`** | `426.3s` | `0` |
+| `test_xg` (5) + `test_forecast` (48) + `test_ci_zones` (31) + `test_source_identity` (25) + `test_identity_corrections` (11) + `test_store` (1) + `test_sources` (35) | `156/156 OK` | **`156/156 OK`** | `44.5s` | `0` |
+| Node API (`shots-etag`, `match-families`, `data-versions`, `versioned-reads`, incl. `GH137A-n` closure & trigger audit) | `42/42 pass` | **`42/42 pass`** | `23.2s` | `0` |
+| **Total** | **`327/327`** | **`327/327 OK`** | — | **`0`** |
 
 ---
 

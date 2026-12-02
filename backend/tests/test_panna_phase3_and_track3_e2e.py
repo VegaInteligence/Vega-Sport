@@ -3158,6 +3158,278 @@ class PannaPhase3AndTrack3E2ETest(unittest.TestCase):
                 f"load_xmetrics reconciliation MUST enqueue team_season for BOTH clubs (0 competition_season)! got {ds_nsh}",
             )
 
+    def test_r10_final_3_audit_fixes_e2e(self):
+        """R10 E2E verification for the 3 Round 9 audit fixes (#277):
+        25a. R9-P0-1: Legacy pre-R9 pending sweep:/reep_stub:/phantom_pms: journal rows without
+             scoped_only/player_scopes/team_scopes derive scoped player_season/team_season in Pass 6
+             and NEVER promote to competition_season!
+        25b. R9-P1-1: Pass 6 live-player purge on scoped entries deletes ONLY (player_id, team_id,
+             competition_season_id) in agg.player_season_stats / agg.player_list_teams (preserving
+             Club B in the same edition AND other editions in the same season_id!) and deletes ONLY
+             (player_id, competition_season_id) in agg.player_list_positions (preserving other editions!).
+        25c. R9-P1-2: load_xmetrics player-backed Opta upsert (0.60 -> 0.20) AND PitchAPI NULL->filled
+             upsert bump core.matches.revision, both clubs' team_season ops.dirty_scopes, and
+             ops.resource_versions, while identical / preserved no-op replays perform ZERO invalidation writes!
+        """
+        self._reset_data()
+        seed = self._seed_pitchapi_world()
+        from vega.panna import ingest, ownership
+
+        cs_id = seed["cs_ligue1"]
+        comp_cup = self.db.execute("INSERT INTO core.competitions(name,kind,country_code) VALUES ('R10 Cup','cup','FRA') RETURNING id").fetchone()[0]
+        cs_cup = self.db.execute("INSERT INTO core.competition_seasons(competition_id,season_id) VALUES (%s,2025) RETURNING id", (comp_cup,)).fetchone()[0]
+        t_h, t_a = seed["t_psg"], seed["t_om"]
+        self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('team','opta','ot_r10_h',%s,true),('team','opta','ot_r10_a',%s,true)", (t_h, t_a))
+
+        with tempfile.TemporaryDirectory() as td:
+            p_bio = Path(td) / "bios_r10.parquet"
+            p_lu = Path(td) / "lu_r10.parquet"
+            p_anchor = self.db.execute("INSERT INTO core.players(name) VALUES ('R10 Anchor') RETURNING id").fetchone()[0]
+            self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('player','opta','op_r10_anc',%s,true)", (p_anchor,))
+            m_anc = self.db.execute(
+                "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-12-01','finished',%s,%s,1,0,'opta') RETURNING id",
+                (cs_id, t_h, t_a),
+            ).fetchone()[0]
+            self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('match','opta','om_r10_anc',%s,true)", (m_anc,))
+            _write_parquet(p_bio, {"player_id": ["op_r10_anc"], "player_name": ["R10 Anchor"]})
+            _write_parquet(p_lu, {"match_id": ["om_r10_anc"], "team_id": ["ot_r10_h"], "player_id": ["op_r10_anc"], "player_name": ["R10 Anchor"], "shirt_number": [9], "is_starter": [True], "minutes_played": [90]})
+
+            # 25a. R9-P0-1: Legacy pre-R9 sweep: (appearance + edge-only) and reep_stub: journal rows
+            # without scoped_only/player_scopes/team_scopes MUST derive scoped dirty scopes & 0 competition_season!
+            p_sw = self.db.execute("INSERT INTO core.players(name) VALUES ('R10 Sweep Canon') RETURNING id").fetchone()[0]
+            p_dup = self.db.execute("INSERT INTO core.players(name, merged_into) VALUES ('R10 Sweep Dup', %s) RETURNING id", (p_sw,)).fetchone()[0]
+            p_edge = self.db.execute("INSERT INTO core.players(name) VALUES ('R10 Edge Only') RETURNING id").fetchone()[0]
+            m_sw = self.db.execute(
+                "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-12-02','finished',%s,%s,2,1,'opta') RETURNING id",
+                (cs_id, t_h, t_a),
+            ).fetchone()[0]
+            m_edge = self.db.execute(
+                "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-12-03','finished',%s,%s,0,0,'opta') RETURNING id",
+                (cs_id, t_h, t_a),
+            ).fetchone()[0]
+            self.db.execute("INSERT INTO core.player_match_stats(season_id,match_id,team_id,player_id,minutes_played) VALUES (2025,%s,%s,%s,90)", (m_sw, t_h, p_sw))
+            # Edge-only match has NO PMS/LP/PMA for p_edge — only a shot reference
+            self.db.execute("INSERT INTO core.shots(season_id,match_id,team_id,player_id,shot_no,minute,outcome) VALUES (2025,%s,%s,%s,1,33,'saved')", (m_edge, t_h, p_edge))
+            p_ph_leg = self.db.execute("INSERT INTO core.players(name) VALUES ('R10 Legacy Phantom') RETURNING id").fetchone()[0]
+            m_ph_leg = self.db.execute(
+                "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-12-04','finished',%s,%s,1,1,'opta') RETURNING id",
+                (cs_id, t_h, t_a),
+            ).fetchone()[0]
+            # Phantom PMS in m_ph_leg was already purged; stale agg row exists on t_h while valid row exists on cs_cup!
+            self.db.execute(
+                """INSERT INTO agg.player_season_stats(player_id, team_id, competition_season_id, season_id, appearances, starts, minutes)
+                   VALUES (%s, %s, %s, 2025, 1, 0, 15), (%s, %s, %s, 2025, 4, 4, 360)""",
+                (p_ph_leg, t_h, cs_id, p_ph_leg, t_h, cs_cup),
+            )
+            legacy_rows = [
+                ("sweep:r10_legacy_pms", {"pids": [p_dup, p_sw], "eds": [cs_id], "mids": [m_sw], "seasons": [2025]}),
+                ("sweep:r10_legacy_edge", {"pids": [p_edge], "eds": [cs_id], "mids": [m_edge], "seasons": [2025]}),
+                ("reep_stub:r10_legacy_stub", {"pids": [p_dup, p_sw], "eds": [cs_id], "mids": [m_sw], "seasons": [2025]}),
+                ("phantom_pms:r10_legacy_ph", {"pids": [p_ph_leg], "eds": [cs_id], "mids": [m_ph_leg], "seasons": [2025]}),
+            ]
+            for asset_k, payload in legacy_rows:
+                self.db.execute(
+                    """INSERT INTO ops.panna_sync_state(release_tag, asset_name, status, checkpoint)
+                       VALUES (%s, %s, 'pending', %s)""",
+                    (ownership._AGG_PENDING_TAG, asset_k, json.dumps(payload)),
+                )
+            self.db.execute("DELETE FROM ops.dirty_scopes")
+            rep_a = ownership.repair_player_ownership(self.db, opta_players_path=p_bio, opta_lineups_path=p_lu, calc_conn=self.db, dry_run=False)
+            self.assertEqual(rep_a["status"], "ok")
+            ds_a = self.db.execute("SELECT scope_kind::text, player_id, team_id, competition_season_id FROM ops.dirty_scopes ORDER BY scope_kind, player_id NULLS FIRST, team_id").fetchall()
+            self.assertFalse(
+                any(r[0] == "competition_season" for r in ds_a),
+                f"Legacy pre-R9 sweep:/reep_stub:/phantom_pms: rows MUST NEVER promote to competition_season! got {ds_a}",
+            )
+            self.assertIn(("player_season", p_sw, t_h, cs_id), ds_a, f"Legacy sweep:/reep_stub: MUST derive player_season! got {ds_a}")
+            self.assertIn(("player_season", p_ph_leg, t_h, cs_id), ds_a, f"Legacy phantom_pms: MUST derive player_season! got {ds_a}")
+            self.assertIn(("team_season", None, t_h, cs_id), ds_a, f"Legacy edge-only sweep: MUST derive home team_season fallback! got {ds_a}")
+            self.assertIn(("team_season", None, t_a, cs_id), ds_a, f"Legacy edge-only sweep: MUST derive away team_season fallback! got {ds_a}")
+            ph_leg_left = self.db.execute(
+                "SELECT competition_season_id, team_id FROM agg.player_season_stats WHERE player_id = %s",
+                (p_ph_leg,),
+            ).fetchall()
+            self.assertEqual(ph_leg_left, [(cs_cup, t_h)], f"Legacy phantom_pms: MUST purge stale (cs_id, t_h) while preserving cs_cup! got {ph_leg_left}")
+
+            # 25b. R9-P1-1: Scoped Pass 6 live-player purge MUST delete ONLY the targeted
+            # (player_id, team_id, competition_season_id) in agg.player_season_stats / agg.player_list_teams
+            # (preserving Club B in the same edition AND other editions in season_id=2025!)
+            # AND delete ONLY (player_id, competition_season_id) in agg.player_list_positions!
+            p_dual = self.db.execute("INSERT INTO core.players(name) VALUES ('R10 Dual Club') RETURNING id").fetchone()[0]
+            self.db.execute(
+                """INSERT INTO agg.player_season_stats(player_id, team_id, competition_season_id, season_id, appearances, starts, minutes)
+                   VALUES (%s, %s, %s, 2025, 5, 5, 450),
+                          (%s, %s, %s, 2025, 12, 12, 1080),
+                          (%s, %s, %s, 2025, 3, 3, 270)""",
+                (p_dual, t_h, cs_id, p_dual, t_a, cs_id, p_dual, t_h, cs_cup),
+            )
+            self.db.execute(
+                """INSERT INTO agg.player_list_teams(competition_season_id, player_id, team_id, season_id, first_order)
+                   VALUES (%s, %s, %s, 2025, 1),
+                          (%s, %s, %s, 2025, 2),
+                          (%s, %s, %s, 2025, 1)""",
+                (cs_id, p_dual, t_h, cs_id, p_dual, t_a, cs_cup, p_dual, t_h),
+            )
+            self.db.execute(
+                """INSERT INTO agg.player_list_positions(competition_season_id, player_id, position_number, season_id, minutes, first_order)
+                   VALUES (%s, %s, 9, 2025, 450, 1),
+                          (%s, %s, 9, 2025, 270, 1)""",
+                (cs_id, p_dual, cs_cup, p_dual),
+            )
+            self.db.execute(
+                """INSERT INTO ops.panna_sync_state(release_tag, asset_name, status, checkpoint)
+                   VALUES (%s, 'phantom_pms:r10_scoped_club_a', 'pending', %s)""",
+                (
+                    ownership._AGG_PENDING_TAG,
+                    json.dumps({
+                        "scoped_only": True,
+                        "pids": [p_dual],
+                        "eds": [cs_id],
+                        "mids": [m_sw],
+                        "seasons": [2025],
+                        "pid_seasons": [[p_dual, 2025]],
+                        "player_scopes": [[cs_id, p_dual, t_h]],
+                    }),
+                ),
+            )
+            self.db.execute("DELETE FROM ops.dirty_scopes")
+            rep_b = ownership.repair_player_ownership(self.db, opta_players_path=p_bio, opta_lineups_path=p_lu, calc_conn=self.db, dry_run=False)
+            self.assertEqual(rep_b["status"], "ok")
+            pss_left = self.db.execute(
+                "SELECT competition_season_id, team_id, appearances FROM agg.player_season_stats WHERE player_id = %s ORDER BY competition_season_id, team_id",
+                (p_dual,),
+            ).fetchall()
+            self.assertEqual(
+                pss_left,
+                [(cs_id, t_a, 12), (cs_cup, t_h, 3)],
+                f"Scoped Pass 6 purge MUST delete ONLY (cs_id, t_h) and PRESERVE Club B (cs_id, t_a) AND Cup (cs_cup, t_h)! got {pss_left}",
+            )
+            plt_left = self.db.execute(
+                "SELECT competition_season_id, team_id FROM agg.player_list_teams WHERE player_id = %s ORDER BY competition_season_id, team_id",
+                (p_dual,),
+            ).fetchall()
+            self.assertEqual(
+                plt_left,
+                [(cs_id, t_a), (cs_cup, t_h)],
+                f"Scoped Pass 6 purge MUST preserve unaffected club & edition in agg.player_list_teams! got {plt_left}",
+            )
+            plp_left = self.db.execute(
+                "SELECT competition_season_id, position_number FROM agg.player_list_positions WHERE player_id = %s ORDER BY competition_season_id",
+                (p_dual,),
+            ).fetchall()
+            self.assertEqual(
+                plp_left,
+                [(cs_cup, 9)],
+                f"Scoped Pass 6 purge MUST preserve other editions in agg.player_list_positions! got {plp_left}",
+            )
+            ds_b = self.db.execute("SELECT scope_kind::text, player_id, team_id, competition_season_id FROM ops.dirty_scopes ORDER BY scope_kind, player_id, team_id").fetchall()
+            self.assertEqual(ds_b, [("player_season", p_dual, t_h, cs_id)])
+
+            # 25c. R9-P1-2: load_xmetrics player-backed Opta upsert (0.60 -> 0.20) AND PitchAPI NULL->filled
+            # MUST bump core.matches.revision, both clubs' team_season dirty scopes, and ops.resource_versions,
+            # while identical / preserved no-op replays MUST do ZERO invalidation writes!
+            p_xm = self.db.execute("INSERT INTO core.players(name) VALUES ('R10 XM Player') RETURNING id").fetchone()[0]
+            self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('player','opta','op_r10_xm',%s,true)", (p_xm,))
+            m_xm = self.db.execute(
+                "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-12-05','finished',%s,%s,1,0,'opta') RETURNING id",
+                (cs_id, t_h, t_a),
+            ).fetchone()[0]
+            self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('match','opta','om_r10_xm',%s,true)", (m_xm,))
+            self.db.execute("INSERT INTO ops.family_provenance(match_id,family,provider) VALUES (%s,'team_stats','opta')", (m_xm,))
+            self.db.execute("INSERT INTO core.opta_player_xmetrics(season_id,match_id,team_id,player_id,xg,npxg,xgot) VALUES (2025,%s,%s,%s,0.60,0.60,0.40)", (m_xm, t_h, p_xm))
+            self.db.execute("INSERT INTO core.team_match_stats(season_id,match_id,team_id,period,xg,npxg,xgot) VALUES (2025,%s,%s,'all',0.60,0.60,0.40)", (m_xm, t_h))
+            self.db.execute("DELETE FROM ops.dirty_scopes")
+            rev_xm0 = self.db.execute("SELECT revision FROM core.matches WHERE id = %s", (m_xm,)).fetchone()[0]
+            rv_xm0 = dict(
+                self.db.execute(
+                    "SELECT (resource_kind::text || ':' || resource_id::text), version FROM ops.resource_versions WHERE (resource_kind='home' AND resource_id=1) OR (resource_kind='match' AND resource_id=%s) OR (resource_kind='competition_season' AND resource_id=%s)",
+                    (m_xm, cs_id),
+                ).fetchall()
+            )
+            p_xm_upd = Path(td) / "xm_r10_upd.parquet"
+            _write_parquet(p_xm_upd, {"match_id": ["om_r10_xm"], "team_id": ["ot_r10_h"], "player_id": ["op_r10_xm"], "xg": [0.20], "npxg": [0.20], "xgot": [0.15]})
+            ingest.load_xmetrics(self.db, p_xm_upd)
+            tms_xm = self.db.execute("SELECT xg, npxg, xgot FROM core.team_match_stats WHERE season_id=2025 AND match_id=%s AND team_id=%s", (m_xm, t_h)).fetchone()
+            self.assertAlmostEqual(tms_xm[0], 0.20, places=2)
+            rev_xm1 = self.db.execute("SELECT revision FROM core.matches WHERE id = %s", (m_xm,)).fetchone()[0]
+            self.assertEqual(rev_xm1, rev_xm0 + 1, "Player-backed Opta team_match_stats change (0.60->0.20) MUST bump core.matches.revision!")
+            ds_xm1 = self.db.execute("SELECT scope_kind::text, player_id, team_id, competition_season_id FROM ops.dirty_scopes ORDER BY scope_kind, team_id").fetchall()
+            self.assertEqual(
+                ds_xm1,
+                [("team_season", None, min(t_h, t_a), cs_id), ("team_season", None, max(t_h, t_a), cs_id)],
+                f"Player-backed Opta xG change MUST enqueue team_season for BOTH clubs! got {ds_xm1}",
+            )
+            rv_xm1 = dict(
+                self.db.execute(
+                    "SELECT (resource_kind::text || ':' || resource_id::text), version FROM ops.resource_versions WHERE (resource_kind='home' AND resource_id=1) OR (resource_kind='match' AND resource_id=%s) OR (resource_kind='competition_season' AND resource_id=%s)",
+                    (m_xm, cs_id),
+                ).fetchall()
+            )
+            for rk in (f"match:{m_xm}", f"competition_season:{cs_id}", "home:1"):
+                self.assertGreater(rv_xm1.get(rk, 0), rv_xm0.get(rk, 0), f"ops.resource_versions[{rk}] MUST bump on player-backed xG change!")
+
+            # Identical no-op replay MUST produce ZERO revision bump, ZERO dirty_scopes, and ZERO resource_versions bump!
+            self.db.execute("DELETE FROM ops.dirty_scopes")
+            ingest.load_xmetrics(self.db, p_xm_upd)
+            self.assertEqual(self.db.execute("SELECT revision FROM core.matches WHERE id = %s", (m_xm,)).fetchone()[0], rev_xm1, "Identical no-op load_xmetrics replay MUST NOT bump revision!")
+            self.assertEqual(self.db.execute("SELECT count(*) FROM ops.dirty_scopes").fetchone()[0], 0, "Identical no-op load_xmetrics replay MUST enqueue 0 dirty_scopes!")
+            rv_xm2 = dict(
+                self.db.execute(
+                    "SELECT (resource_kind::text || ':' || resource_id::text), version FROM ops.resource_versions WHERE (resource_kind='home' AND resource_id=1) OR (resource_kind='match' AND resource_id=%s) OR (resource_kind='competition_season' AND resource_id=%s)",
+                    (m_xm, cs_id),
+                ).fetchall()
+            )
+            self.assertEqual(rv_xm2, rv_xm1, "Identical no-op load_xmetrics replay MUST NOT bump ops.resource_versions!")
+
+            # PitchAPI-linked match: NULL -> filled triggers invalidation, while already-calibrated PitchAPI preserve is a 0-write no-op!
+            m_pa = self.db.execute(
+                "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-12-06','finished',%s,%s,2,1,'pitchapi') RETURNING id",
+                (cs_id, t_h, t_a),
+            ).fetchone()[0]
+            self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('match','opta','om_r10_pa',%s,true),('match','pitchapi','pa_r10_pa',%s,true)", (m_pa, m_pa))
+            self.db.execute("INSERT INTO core.team_match_stats(season_id,match_id,team_id,period,xg,npxg,xgot) VALUES (2025,%s,%s,'all',NULL,NULL,NULL),(2025,%s,%s,'all',1.45,1.20,0.90)", (m_pa, t_h, m_pa, t_a))
+            self.db.execute("DELETE FROM ops.dirty_scopes")
+            rev_pa0 = self.db.execute("SELECT revision FROM core.matches WHERE id = %s", (m_pa,)).fetchone()[0]
+            p_pa1 = Path(td) / "xm_r10_pa1.parquet"
+            _write_parquet(
+                p_pa1,
+                {
+                    "match_id": ["om_r10_pa", "om_r10_pa"],
+                    "team_id": ["ot_r10_h", "ot_r10_a"],
+                    "player_id": ["op_r10_xm", "op_r10_anc"],
+                    "xg": [0.35, 0.99],
+                    "npxg": [0.35, 0.80],
+                    "xgot": [0.25, 0.50],
+                },
+            )
+            ingest.load_xmetrics(self.db, p_pa1)
+            pa_h = self.db.execute("SELECT xg FROM core.team_match_stats WHERE season_id=2025 AND match_id=%s AND team_id=%s", (m_pa, t_h)).fetchone()[0]
+            pa_a = self.db.execute("SELECT xg FROM core.team_match_stats WHERE season_id=2025 AND match_id=%s AND team_id=%s", (m_pa, t_a)).fetchone()[0]
+            self.assertAlmostEqual(pa_h, 0.35, places=2)
+            self.assertAlmostEqual(pa_a, 1.45, places=2, msg="PitchAPI calibrated xG MUST remain preserved!")
+            rev_pa1 = self.db.execute("SELECT revision FROM core.matches WHERE id = %s", (m_pa,)).fetchone()[0]
+            self.assertEqual(rev_pa1, rev_pa0 + 1, "PitchAPI NULL->filled team_match_stats change MUST bump core.matches.revision!")
+            ds_pa1 = self.db.execute("SELECT scope_kind::text, player_id, team_id, competition_season_id FROM ops.dirty_scopes ORDER BY scope_kind, team_id").fetchall()
+            self.assertEqual(ds_pa1, [("team_season", None, min(t_h, t_a), cs_id), ("team_season", None, max(t_h, t_a), cs_id)])
+
+            # Second run with different Opta values on PitchAPI match where BOTH clubs are already populated -> preserved -> 0 writes!
+            self.db.execute("DELETE FROM ops.dirty_scopes")
+            p_pa2 = Path(td) / "xm_r10_pa2.parquet"
+            _write_parquet(
+                p_pa2,
+                {
+                    "match_id": ["om_r10_pa", "om_r10_pa"],
+                    "team_id": ["ot_r10_h", "ot_r10_a"],
+                    "player_id": ["op_r10_xm", "op_r10_anc"],
+                    "xg": [0.88, 0.77],
+                    "npxg": [0.88, 0.66],
+                    "xgot": [0.55, 0.44],
+                },
+            )
+            ingest.load_xmetrics(self.db, p_pa2)
+            self.assertEqual(self.db.execute("SELECT revision FROM core.matches WHERE id = %s", (m_pa,)).fetchone()[0], rev_pa1, "Preserved PitchAPI no-op replay MUST NOT bump revision!")
+            self.assertEqual(self.db.execute("SELECT count(*) FROM ops.dirty_scopes").fetchone()[0], 0, "Preserved PitchAPI no-op replay MUST enqueue 0 dirty_scopes!")
+
 
 if __name__ == "__main__":
     unittest.main()
