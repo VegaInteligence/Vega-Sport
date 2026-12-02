@@ -5923,11 +5923,11 @@ deploy_live_stack
         #    next poll sees claimed_by == self.owner -> _successor_ready() accepts & idempotent claim succeeds!
         base = _utc()
         st_ack = MemoryStore()
-        st_ack.signal_rollover_ready("succ-ack", now=base.timestamp(), expires_at=base.timestamp() + 20.0)
+        st_ack.signal_rollover_ready("succ-ack", now=base.timestamp(), expires_at=base.timestamp() + 20.0, task_def="arn:td:2")
         orig_claim = st_ack.claim_rollover_handoff
         lost_once = {"done": False}
-        def claim_lost_ack(ro, inc, *, now):
-            res = orig_claim(ro, inc, now=now)
+        def claim_lost_ack(ro, inc, *, now, **kw):
+            res = orig_claim(ro, inc, now=now, **kw)
             if not lost_once["done"]:
                 lost_once["done"] = True
                 raise RuntimeError("lost claim ACK")
@@ -6502,7 +6502,7 @@ echo "TOTAL_STACK_CALLS=$STACK_CALLS"
                 e = _re.sub(r"(attribute_(?:not_)?exists)\(([a-zA-Z0-9_]+)\)", repl, cond)
                 for tok in sorted(vals_keys := _re.findall(r":[a-zA-Z0-9_]+", e), key=len, reverse=True):
                     e = e.replace(tok, repr(vnum(tok)))
-                for attr in ("provider_remaining_until", "provider_observed_at", "provider_paused_until", "provider_reset_at", "provider_remaining", "live_calls"):
+                for attr in ("provider_window_floor", "provider_remaining_until", "provider_observed_at", "provider_paused_until", "provider_reset_at", "provider_remaining", "live_calls"):
                     if attr in e:
                         v = num(attr)
                         e = _re.sub(rf"\b{attr}\b", repr(v if v is not None else -1e18), e)
@@ -7150,7 +7150,7 @@ echo "TOTAL_STACK_CALLS=$STACK_CALLS"
                     e = _re.sub(r"(attribute_(?:not_)?exists)\(([a-zA-Z0-9_]+)\)", repl, cond)
                     for tok in sorted(_re.findall(r":[a-zA-Z0-9_]+", e), key=len, reverse=True):
                         e = e.replace(tok, repr(float(vals[tok]["N"])))
-                    for attr in ("provider_remaining_until", "provider_observed_at", "provider_paused_until", "provider_reset_at", "provider_remaining", "live_calls"):
+                    for attr in ("provider_window_floor", "provider_remaining_until", "provider_observed_at", "provider_paused_until", "provider_reset_at", "provider_remaining", "live_calls"):
                         if attr in e:
                             v = cur.get(attr)
                             nv = float(v["N"]) if isinstance(v, dict) and "N" in v else -1e18
@@ -7926,6 +7926,470 @@ echo "DESC_CALLS=$DESC_CALLS"
         env = dict(os.environ, FIRST_JSON=first_payload, SECOND_JSON=second_payload)
         res = subprocess.run(["bash", "-c", harness], cwd=repo, env=env, capture_output=True, text=True, timeout=15)
         self.assertNotEqual(res.returncode, 0, f"R12-P2-3: mixed STOPPING + unresolved batch MUST still re-describe and fail closed on failures[]:\n{res.stdout}\n{res.stderr}")
+
+    # --- Track D Round 14 failing-first E2E tests (Audit #315: R13-P1-1..R13-P1-6 & R13-P2-1..R13-P2-2) ---------------
+
+    def test_R14_P1_1_empty_store_noon_429_no_synthetic_reset_and_older_midnight_capped(self):
+        from vega.live.model import Fixture
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import MemoryStore, QUOTA_ACCOUNT_KEY
+        from vega.pitchapi import PitchError
+
+        t_pre = datetime(2026, 12, 2, 11, 59, 59, tzinfo=timezone.utc)
+        t_noon = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+        t_drain = datetime(2026, 12, 2, 12, 0, 5, tzinfo=timezone.utc)
+        t_open = datetime(2026, 12, 2, 13, 0, 0, tzinfo=timezone.utc)
+        t_mid = datetime(2026, 12, 3, 0, 0, 0, tzinfo=timezone.utc)
+
+        # Empty store + noon reset-less 429 (Retry-After: 3600) MUST NOT synthesize fake provider_reset_at=13:00Z;
+        # draining an older 11:59:59Z explicit midnight-reset 429 MUST stay capped at 13:00Z (NOT widen to midnight!).
+        st = MemoryStore()
+        clk = [t_noon]
+        ad = PitchApiLiveAdapter(client=object(), store=st, clock=lambda: clk[0], quota_reserve=3000, log=lambda _: None)
+        try:
+            fx = Fixture("m_r14p11", t_noon - timedelta(minutes=10), "H", "A")
+            err_noon = PitchError("DAILY_QUOTA_EXCEEDED", status=429, retry_after=3600, quota={"remaining": 0, "reset_seconds": None, "limit": 10000})
+            ad._handle_fetch_error(fx, err_noon, t_noon, received_at=t_noon)
+            row = st.get_state("quota#utc#2026-12-02") or {}
+            self.assertIsNone(row.get("provider_reset_at"), f"R13-P1-1: must NOT synthesize provider_reset_at from Retry-After: {row}")
+            self.assertEqual(float(row.get("provider_remaining_until") or 0), t_open.timestamp())
+
+            clk[0] = t_drain
+            err_old_mid = PitchError(
+                "DAILY_QUOTA_EXCEEDED",
+                status=429,
+                retry_after=None,
+                quota={"remaining": 0, "reset_seconds": int((t_mid - t_pre).total_seconds()), "limit": 10000},
+            )
+            ad._handle_fetch_error(fx, err_old_mid, t_drain, received_at=t_pre)
+            acct = st.get_state(QUOTA_ACCOUNT_KEY) or {}
+            self.assertLessEqual(float(acct.get("provider_paused_until") or 0), t_open.timestamp(), f"R13-P1-1: older explicit midnight 429 must NOT widen noon pause to midnight: {acct}")
+            self.assertEqual(ad._daily_paused_until, t_open)
+            clk[0] = t_open
+            cold = PitchApiLiveAdapter(client=object(), store=st, clock=lambda: clk[0], quota_reserve=3000, log=lambda _: None)
+            try:
+                self.assertTrue(cold._can_admit_call(t_open, check_durable=True), "R13-P1-1: cold admission at 13:00Z must succeed!")
+            finally:
+                cold.close()
+        finally:
+            ad.close()
+
+    def test_R14_P1_2_throttled_day_row_write_on_rate_limit_honors_remaining_until(self):
+        from vega.live.model import Fixture
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import MemoryStore, QUOTA_ACCOUNT_KEY
+        from vega.pitchapi import PitchError
+
+        t_noon = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+        t_open = datetime(2026, 12, 2, 13, 0, 0, tzinfo=timezone.utc)
+
+        class FailDayRowStore(MemoryStore):
+            def record_provider_quota(self, *a, **kw):
+                raise RuntimeError("DynamoDB throttled day-row write")
+
+        st = FailDayRowStore()
+        clk = [t_noon]
+        ad = PitchApiLiveAdapter(client=object(), store=st, clock=lambda: clk[0], quota_reserve=3000, log=lambda _: None)
+        try:
+            fx = Fixture("m_r14p12", t_noon - timedelta(minutes=10), "H", "A")
+            err = PitchError("RATE_LIMIT_EXCEEDED", status=429, retry_after=3600, quota={"remaining": 0, "reset_seconds": None, "limit": 10000})
+            ad._handle_fetch_error(fx, err, t_noon, received_at=t_noon)
+            acct = st.get_state(QUOTA_ACCOUNT_KEY) or {}
+            self.assertLessEqual(float(acct.get("provider_paused_until") or 0), t_open.timestamp(), f"R13-P1-2: throttled day-row write must NOT fall back to midnight embargo: {acct}")
+            self.assertEqual(ad._daily_paused_until, t_open)
+
+            # Direct _sync_quota_headers with already-expired remaining_until when recorded is None -> 0 embargo!
+            st2 = FailDayRowStore()
+            ad2 = PitchApiLiveAdapter(client=object(), store=st2, clock=lambda: t_open, quota_reserve=3000, log=lambda _: None)
+            try:
+                ad2._sync_quota_headers({"remaining": 0, "reset_seconds": None, "limit": 10000}, t_open, received_at=t_noon, persist_embargo=True, remaining_until=t_open.timestamp())
+                self.assertIsNone(ad2._daily_paused_until)
+                self.assertIsNone(st2.get_state(QUOTA_ACCOUNT_KEY))
+            finally:
+                ad2.close()
+        finally:
+            ad.close()
+
+    def test_R14_P1_3_dynamo_equal_count_reset_fill_preserves_provider_remaining_until(self):
+        import re as _re
+        from botocore.exceptions import ClientError
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import DynamoStore, MemoryStore
+
+        t_pre = datetime(2026, 12, 2, 11, 59, 59, tzinfo=timezone.utc)
+        t_noon = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+        t_open = datetime(2026, 12, 2, 13, 0, 0, tzinfo=timezone.utc)
+        t_mid = datetime(2026, 12, 3, 0, 0, 0, tzinfo=timezone.utc)
+
+        class StrictQuotaDdb:
+            def __init__(self):
+                self.items = {}
+            def get_item(self, **kw):
+                it = self.items.get(kw["Key"]["match"]["S"])
+                return {"Item": dict(it)} if it else {}
+            def update_item(self, **kw):
+                k = kw["Key"]["match"]["S"]
+                cur = dict(self.items.get(k) or {"match": {"S": k}})
+                cond = kw.get("ConditionExpression") or ""
+                vals = kw.get("ExpressionAttributeValues") or {}
+                if cond:
+                    def repl(m):
+                        fn, arg = m.group(1), m.group(2)
+                        exists = arg in cur
+                        return "True" if (exists if fn == "attribute_exists" else not exists) else "False"
+                    e = _re.sub(r"(attribute_(?:not_)?exists)\(([a-zA-Z0-9_]+)\)", repl, cond)
+                    for tok in sorted(_re.findall(r":[a-zA-Z0-9_]+", e), key=len, reverse=True):
+                        e = e.replace(tok, repr(float(vals[tok]["N"])))
+                    for attr in ("provider_window_floor", "provider_remaining_until", "provider_observed_at", "provider_paused_until", "provider_reset_at", "provider_remaining", "live_calls"):
+                        if attr in e:
+                            v = cur.get(attr)
+                            nv = float(v["N"]) if isinstance(v, dict) and "N" in v else -1e18
+                            e = _re.sub(rf"\b{attr}\b", repr(nv), e)
+                    e = _re.sub(r"(?<![<>!=])=(?!=)", "==", e)
+                    e = e.replace(" AND ", " and ").replace(" OR ", " or ")
+                    if not bool(eval(e, {"__builtins__": {}}, {})):
+                        raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+                expr = kw["UpdateExpression"]
+                set_part, _, rem_part = expr.partition(" REMOVE ")
+                set_attrs = set()
+                if set_part.startswith("SET "):
+                    for assign in set_part[4:].split(","):
+                        lhs, rhs = [p.strip() for p in assign.split("=", 1)]
+                        set_attrs.add(lhs)
+                        cur[lhs] = vals[rhs]
+                if rem_part:
+                    for attr in [p.strip() for p in rem_part.split(",") if p.strip()]:
+                        assert attr not in set_attrs, f"DynamoDB forbids overlapping SET/REMOVE path: {attr}"
+                        cur.pop(attr, None)
+                self.items[k] = cur
+                return {"Attributes": dict(cur)}
+
+        for label, st in (("memory", MemoryStore()), ("dynamo", DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=StrictQuotaDdb()))):
+            # Seed noon reset-less 0 with remaining_until=13:00Z, obs=12:00:00Z
+            st.record_provider_quota("2026-12-02", remaining=0, reset_at=None, limit=10000, now=t_noon.timestamp(), remaining_until=t_open.timestamp())
+            # Older equal-count (0 == 0) 200 OK supplying midnight provider_reset_at MUST preserve provider_remaining_until=13:00Z!
+            out = st.record_provider_quota("2026-12-02", remaining=0, reset_at=t_mid.timestamp(), limit=10000, now=t_pre.timestamp())
+            self.assertEqual(float(out.get("provider_remaining_until") or 0), t_open.timestamp(), f"R13-P1-3({label}): equal-count reset fill must preserve provider_remaining_until: {out}")
+            self.assertEqual(float(out.get("provider_reset_at") or 0), t_mid.timestamp())
+            self.assertEqual(float(out.get("provider_observed_at") or 0), t_noon.timestamp())
+            cold = PitchApiLiveAdapter(client=object(), store=st, clock=lambda: t_open, quota_reserve=3000, log=lambda _: None)
+            try:
+                self.assertTrue(cold._can_admit_call(t_open, check_durable=True), f"R13-P1-3({label}): cold admission at 13:00Z must succeed!")
+            finally:
+                cold.close()
+
+    def test_R14_P1_4_and_P1_5_window_floor_new_window_expired_rem_until_and_pre_floor_explicit_reset(self):
+        import re as _re
+        from botocore.exceptions import ClientError
+        from vega.live.model import Fixture
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import DynamoStore, MemoryStore, QUOTA_ACCOUNT_KEY
+        from vega.pitchapi import PitchError
+
+        def _make_ddb():
+            class FullFloorDdb:
+                def __init__(self):
+                    self.items = {}
+                def get_item(self, **kw):
+                    it = self.items.get(kw["Key"]["match"]["S"])
+                    return {"Item": dict(it)} if it else {}
+                def update_item(self, **kw):
+                    k = kw["Key"]["match"]["S"]
+                    cur = dict(self.items.get(k) or {"match": {"S": k}})
+                    cond = kw.get("ConditionExpression") or ""
+                    vals = kw.get("ExpressionAttributeValues") or {}
+                    if cond:
+                        def repl(m):
+                            fn, arg = m.group(1), m.group(2)
+                            exists = arg in cur
+                            return "True" if (exists if fn == "attribute_exists" else not exists) else "False"
+                        e = _re.sub(r"(attribute_(?:not_)?exists)\(([a-zA-Z0-9_]+)\)", repl, cond)
+                        for tok in sorted(_re.findall(r":[a-zA-Z0-9_]+", e), key=len, reverse=True):
+                            e = e.replace(tok, repr(float(vals[tok]["N"])))
+                        for attr in ("provider_window_floor", "provider_remaining_until", "provider_observed_at", "provider_paused_until", "provider_reset_at", "provider_remaining", "live_calls"):
+                            if attr in e:
+                                v = cur.get(attr)
+                                nv = float(v["N"]) if isinstance(v, dict) and "N" in v else -1e18
+                                e = _re.sub(rf"\b{attr}\b", repr(nv), e)
+                        e = _re.sub(r"(?<![<>!=])=(?!=)", "==", e)
+                        e = e.replace(" AND ", " and ").replace(" OR ", " or ")
+                        if not bool(eval(e, {"__builtins__": {}}, {})):
+                            raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+                    expr = kw["UpdateExpression"]
+                    set_part, _, rem_part = expr.partition(" REMOVE ")
+                    set_attrs = set()
+                    if set_part.startswith("SET "):
+                        for assign in set_part[4:].split(","):
+                            lhs, rhs = [p.strip() for p in assign.split("=", 1)]
+                            set_attrs.add(lhs)
+                            cur[lhs] = vals[rhs]
+                    if rem_part:
+                        for attr in [p.strip() for p in rem_part.split(",") if p.strip()]:
+                            assert attr not in set_attrs, f"DynamoDB forbids overlapping SET/REMOVE path: {attr}"
+                            cur.pop(attr, None)
+                    self.items[k] = cur
+                    return {"Attributes": dict(cur)}
+            return DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=FullFloorDdb())
+
+        t_pre = datetime(2026, 12, 2, 11, 59, 59, tzinfo=timezone.utc)
+        t_noon = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+        t_post = datetime(2026, 12, 2, 12, 0, 2, tzinfo=timezone.utc)
+        t_drain = datetime(2026, 12, 2, 12, 0, 5, tzinfo=timezone.utc)
+        t_open = datetime(2026, 12, 2, 13, 0, 0, tzinfo=timezone.utc)
+        t_after_open = datetime(2026, 12, 2, 13, 0, 2, tzinfo=timezone.utc)
+        t_mid = datetime(2026, 12, 3, 0, 0, 0, tzinfo=timezone.utc)
+
+        for label, mk in (("memory", MemoryStore), ("dynamo", _make_ddb)):
+            # (a) R13-P1-4: explicit new_window crossing expired cur_rst=12:00:00Z persists provider_window_floor=12:00:00Z
+            #     so delayed 11:59:59Z remaining-only 0 is rejected!
+            st_a = mk()
+            st_a.record_provider_quota("2026-12-02", remaining=0, reset_at=t_noon.timestamp(), limit=10000, now=t_pre.timestamp())
+            r_new = st_a.record_provider_quota("2026-12-02", remaining=7000, reset_at=t_mid.timestamp(), limit=10000, now=t_post.timestamp())
+            self.assertEqual(r_new.get("provider_remaining"), 7000)
+            self.assertEqual(float(r_new.get("provider_window_floor") or 0), t_noon.timestamp(), f"R13-P1-4a({label}): explicit new_window crossing expired reset must set provider_window_floor: {r_new}")
+            r_stale = st_a.record_provider_quota("2026-12-02", remaining=0, reset_at=None, limit=10000, now=t_pre.timestamp())
+            self.assertEqual(r_stale.get("provider_remaining"), 7000, f"R13-P1-4a({label}): pre-floor remaining-only 0 must be rejected: {r_stale}")
+
+            # (b) R13-P1-4: expired provider_remaining_until=13:00:00Z recovery (both reset_at=None and reset_at=midnight)
+            #     persists provider_window_floor=13:00:00Z so delayed pre-13:00 remaining-only 0 is rejected!
+            for sub, rst_arg in (("reset_none", None), ("reset_mid", t_mid.timestamp())):
+                st_b = mk()
+                st_b.record_provider_quota("2026-12-02", remaining=0, reset_at=rst_arg, limit=10000, now=t_noon.timestamp(), remaining_until=t_open.timestamp())
+                r_rec = st_b.record_provider_quota("2026-12-02", remaining=7000, reset_at=rst_arg, limit=10000, now=t_after_open.timestamp())
+                self.assertEqual(r_rec.get("provider_remaining"), 7000)
+                self.assertEqual(float(r_rec.get("provider_window_floor") or 0), t_open.timestamp(), f"R13-P1-4b({label}/{sub}): expired remaining_until recovery must persist provider_window_floor: {r_rec}")
+                r_pre_open = st_b.record_provider_quota("2026-12-02", remaining=0, reset_at=None, limit=10000, now=(t_open - timedelta(seconds=1)).timestamp())
+                self.assertEqual(r_pre_open.get("provider_remaining"), 7000, f"R13-P1-4b({label}/{sub}): pre-13:00 remaining-only 0 must be rejected: {r_pre_open}")
+
+            # (c) R13-P1-5: once provider_window_floor=12:00:00Z is persisted (with reset_at cleared by expired_window),
+            #     a delayed 11:59:59Z daily 429 carrying explicit reset_seconds=1 (12:00:00Z <= floor) and Retry-After: 3600
+            #     MUST be rejected as superseded (0 embargo, 0 remaining overwrite), AND a delayed 200 OK with reset_seconds=1 is rejected too!
+            st_c = mk()
+            st_c.record_provider_quota("2026-12-02", remaining=0, reset_at=t_noon.timestamp(), limit=10000, now=t_pre.timestamp())
+            st_c.record_provider_quota("2026-12-02", remaining=7000, reset_at=None, limit=10000, now=t_post.timestamp())
+            ad_c = PitchApiLiveAdapter(client=object(), store=st_c, clock=lambda: t_drain, quota_reserve=3000, log=lambda _: None)
+            try:
+                fx = Fixture("m_r14p15", t_noon - timedelta(minutes=10), "H", "A")
+                err_pre = PitchError("DAILY_QUOTA_EXCEEDED", status=429, retry_after=3600, quota={"remaining": 0, "reset_seconds": 1, "limit": 10000})
+                ad_c._handle_fetch_error(fx, err_pre, t_drain, received_at=t_pre)
+                self.assertIsNone(ad_c._daily_paused_until, f"R13-P1-5({label}): pre-floor explicit-reset 429 must be superseded: {ad_c._daily_paused_until}")
+                self.assertIsNone(st_c.get_state(QUOTA_ACCOUNT_KEY), f"R13-P1-5({label}): must NOT write account embargo")
+                row_c = st_c.get_state("quota#utc#2026-12-02") or {}
+                self.assertEqual(row_c.get("provider_remaining"), 7000, f"R13-P1-5({label}): healthy remaining=7000 must remain intact: {row_c}")
+                # Also verify direct _sync_quota_headers with pre-floor explicit reset_seconds=1 (200 OK) does not overwrite or embargo!
+                ad_c._sync_quota_headers({"remaining": 0, "reset_seconds": 1, "limit": 10000}, t_drain, received_at=t_pre, persist_embargo=True)
+                self.assertIsNone(ad_c._daily_paused_until)
+                self.assertIsNone(st_c.get_state(QUOTA_ACCOUNT_KEY))
+                self.assertEqual((st_c.get_state("quota#utc#2026-12-02") or {}).get("provider_remaining"), 7000)
+            finally:
+                ad_c.close()
+
+    def test_R14_P1_6_previous_day_exhausted_200_drained_after_midnight_superseded_by_today(self):
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import MemoryStore, QUOTA_ACCOUNT_KEY
+
+        t_prev = datetime(2026, 12, 2, 23, 59, 59, tzinfo=timezone.utc)
+        t_today_ok = datetime(2026, 12, 3, 0, 0, 1, tzinfo=timezone.utc)
+        t_drain = datetime(2026, 12, 3, 0, 0, 2, tzinfo=timezone.utc)
+        t_noon = datetime(2026, 12, 3, 12, 0, 0, tzinfo=timezone.utc)
+
+        # (a) Today already recorded healthy 7000 with reset=12:00Z -> draining yesterday's 23:59:59Z remaining=0, reset=01:00Z
+        #     at 00:00:02Z MUST NOT pause quota#account or _daily_paused_until!
+        st_a = MemoryStore()
+        st_a.record_provider_quota("2026-12-03", remaining=7000, reset_at=t_noon.timestamp(), limit=10000, now=t_today_ok.timestamp())
+        ad_a = PitchApiLiveAdapter(client=object(), store=st_a, clock=lambda: t_drain, quota_reserve=3000, log=lambda _: None)
+        try:
+            ad_a._sync_quota_headers({"remaining": 0, "reset_seconds": 3601, "limit": 10000}, t_drain, received_at=t_prev, persist_embargo=True)
+            self.assertIsNone(ad_a._daily_paused_until, f"R13-P1-6(a): yesterday 200 must NOT pause when today has healthy newer window: {ad_a._daily_paused_until}")
+            self.assertIsNone(st_a.get_state(QUOTA_ACCOUNT_KEY), "R13-P1-6(a): must NOT write quota#account embargo")
+        finally:
+            ad_a.close()
+
+        # (b) Today already crossed midnight window floor (provider_window_floor=00:00:00Z) -> yesterday's 23:59:59Z 200 MUST NOT pause!
+        st_b = MemoryStore()
+        t_mid = datetime(2026, 12, 3, 0, 0, 0, tzinfo=timezone.utc)
+        st_b.record_provider_quota("2026-12-03", remaining=0, reset_at=t_mid.timestamp(), limit=10000, now=t_prev.timestamp())
+        st_b.record_provider_quota("2026-12-03", remaining=7000, reset_at=None, limit=10000, now=t_today_ok.timestamp())
+        ad_b = PitchApiLiveAdapter(client=object(), store=st_b, clock=lambda: t_drain, quota_reserve=3000, log=lambda _: None)
+        try:
+            ad_b._sync_quota_headers({"remaining": 0, "reset_seconds": 3601, "limit": 10000}, t_drain, received_at=t_prev, persist_embargo=True)
+            self.assertIsNone(ad_b._daily_paused_until, "R13-P1-6(b): yesterday 200 must NOT pause when today has superseding provider_window_floor")
+            self.assertIsNone(st_b.get_state(QUOTA_ACCOUNT_KEY))
+        finally:
+            ad_b.close()
+
+    def test_R14_P2_1_dynamo_equal_remaining_reset_advance_atomic_in_one_committing_write(self):
+        import re as _re
+        from botocore.exceptions import ClientError
+        from vega.live.store import DynamoStore
+
+        t0 = datetime(2026, 12, 2, 11, 59, 58, tzinfo=timezone.utc)
+        t1 = datetime(2026, 12, 2, 12, 0, 2, tzinfo=timezone.utc)
+        rst0 = datetime(2026, 12, 2, 18, 0, 0, tzinfo=timezone.utc)
+        rst1 = datetime(2026, 12, 2, 18, 0, 1, tzinfo=timezone.utc)
+
+        class ThrottleAfterCommitDdb:
+            def __init__(self):
+                self.items = {}
+                self.commits = 0
+                self.throttle_after_first_commit = False
+            def get_item(self, **kw):
+                it = self.items.get(kw["Key"]["match"]["S"])
+                return {"Item": dict(it)} if it else {}
+            def update_item(self, **kw):
+                if self.throttle_after_first_commit and self.commits >= 1:
+                    raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException"}}, "UpdateItem")
+                k = kw["Key"]["match"]["S"]
+                cur = dict(self.items.get(k) or {"match": {"S": k}})
+                cond = kw.get("ConditionExpression") or ""
+                vals = kw.get("ExpressionAttributeValues") or {}
+                if cond:
+                    def repl(m):
+                        fn, arg = m.group(1), m.group(2)
+                        exists = arg in cur
+                        return "True" if (exists if fn == "attribute_exists" else not exists) else "False"
+                    e = _re.sub(r"(attribute_(?:not_)?exists)\(([a-zA-Z0-9_]+)\)", repl, cond)
+                    for tok in sorted(_re.findall(r":[a-zA-Z0-9_]+", e), key=len, reverse=True):
+                        e = e.replace(tok, repr(float(vals[tok]["N"])))
+                    for attr in ("provider_window_floor", "provider_remaining_until", "provider_observed_at", "provider_paused_until", "provider_reset_at", "provider_remaining", "live_calls"):
+                        if attr in e:
+                            v = cur.get(attr)
+                            nv = float(v["N"]) if isinstance(v, dict) and "N" in v else -1e18
+                            e = _re.sub(rf"\b{attr}\b", repr(nv), e)
+                    e = _re.sub(r"(?<![<>!=])=(?!=)", "==", e)
+                    e = e.replace(" AND ", " and ").replace(" OR ", " or ")
+                    if not bool(eval(e, {"__builtins__": {}}, {})):
+                        raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+                expr = kw["UpdateExpression"]
+                set_part, _, rem_part = expr.partition(" REMOVE ")
+                if set_part.startswith("SET "):
+                    for assign in set_part[4:].split(","):
+                        lhs, rhs = [p.strip() for p in assign.split("=", 1)]
+                        cur[lhs] = vals[rhs]
+                if rem_part:
+                    for attr in [p.strip() for p in rem_part.split(",") if p.strip()]:
+                        cur.pop(attr, None)
+                self.items[k] = cur
+                self.commits += 1
+                return {"Attributes": dict(cur)}
+
+        ddb = ThrottleAfterCommitDdb()
+        ds = DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=ddb)
+        ds.record_provider_quota("2026-12-02", remaining=7000, reset_at=rst0.timestamp(), limit=10000, now=t0.timestamp())
+        # Equal remaining (7000 == 7000) advancing reset_at 18:00:00 -> 18:00:01 MUST commit BOTH reset_at AND observed_at in ONE write!
+        ddb.commits = 0
+        ddb.throttle_after_first_commit = True
+        out = ds.record_provider_quota("2026-12-02", remaining=7000, reset_at=rst1.timestamp(), limit=10000, now=t1.timestamp())
+        self.assertEqual(ddb.commits, 1, f"R13-P2-1: equal-remaining reset advance must commit in 1 write, got {ddb.commits}")
+        self.assertAlmostEqual(float(out.get("provider_reset_at") or 0), rst1.timestamp(), places=3)
+        self.assertAlmostEqual(float(out.get("provider_observed_at") or 0), t1.timestamp(), places=3)
+
+    def test_R14_P2_2_stale_task_def_aborts_wait_rollover_and_incumbent_rejects_mismatched_ready_task_def(self):
+        import tempfile
+        from botocore.exceptions import ClientError
+        from vega.live import ingestor as ing_mod
+        from vega.live.store import DynamoStore, INGESTOR, MemoryStore, ROLLOVER_READY_KEY
+
+        # (a) Delayed rollover task on stale :10 while schedule targets :11: main(V2_LIVE_WAIT_ROLLOVER=1) MUST call
+        #     guard_factory ONCE, abort before signaling readiness or acquiring lease, and exit 0!
+        st_a = MemoryStore()
+        st_a.lease(INGESTOR, "inc-10", (_utc() + timedelta(seconds=60)).timestamp(), _utc().timestamp())
+        guard_builds = [0]
+        ready_calls = [0]
+        lease_calls = [0]
+        orig_sig = st_a.signal_rollover_ready
+        orig_lease = st_a.lease
+        def spy_sig(*a, **kw):
+            ready_calls[0] += 1
+            return orig_sig(*a, **kw)
+        def spy_lease(*a, **kw):
+            lease_calls[0] += 1
+            return orig_lease(*a, **kw)
+        st_a.signal_rollover_ready = spy_sig
+        st_a.lease = spy_lease
+
+        class StaleGuard:
+            def __init__(self):
+                self._initial_td_id = "vega-v2-live:10"
+                self.last_observed_td_id = "vega-v2-live:11"
+            def check(self, now):
+                return "task_def_changed"
+
+        def make_guard(_name):
+            guard_builds[0] += 1
+            return StaleGuard()
+
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+            json.dump({"provider": "pitchapi", "fixtures": [], "snapshots": {}}, tf)
+            feed_path = tf.name
+        try:
+            env = {
+                "V2_LIVE_PROVIDER": "replay", "V2_LIVE_EXPOSURE": "off", "V2_DATABASE_URL": STREAM_DSN,
+                "V2_LIVE_STATE_TABLE": "s", "V2_LIVE_EVENTS_TABLE": "e", "V2_LIVE_STATS_TABLE": "t",
+                "V2_LIVE_SCHEDULE_NAME": "vega-v2-live-schedule",
+                "V2_LIVE_WAIT_ROLLOVER": "1", "V2_LIVE_ROLLOVER_WAIT_SECONDS": "1", "V2_LIVE_ROLLOVER_POLL_SECONDS": "0.05",
+            }
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = ing_mod.main(
+                    ["--replay", feed_path, "--once"], env=env, store_factory=lambda _: st_a,
+                    connect_fn=lambda url: None, publisher_factory=TimedPublisher, schedule_guard_factory=make_guard,
+                )
+            self.assertEqual(rc, 0, out.getvalue())
+            self.assertEqual(guard_builds[0], 1, "R13-P2-2: guard factory must be called exactly once")
+            self.assertEqual(ready_calls[0], 0, f"R13-P2-2: stale :10 task must NOT publish rollover#ready:\n{out.getvalue()}")
+            self.assertEqual(lease_calls[0], 0, f"R13-P2-2: stale :10 task must NOT attempt lease acquisition:\n{out.getvalue()}")
+        finally:
+            os.unlink(feed_path)
+
+        # (b) Both MemoryStore and DynamoStore persist ready_task_def and enforce expected_task_def in claim_rollover_handoff!
+        class ReadyTdDdb:
+            def __init__(self):
+                self.items = {}
+            def get_item(self, **kw):
+                it = self.items.get(kw["Key"]["match"]["S"])
+                return {"Item": dict(it)} if it else {}
+            def put_item(self, **kw):
+                self.items[kw["Item"]["match"]["S"]] = dict(kw["Item"])
+                return {}
+            def update_item(self, **kw):
+                k = kw["Key"]["match"]["S"]
+                cur = self.items.get(k)
+                if cur is None:
+                    raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+                cond = kw.get("ConditionExpression", "")
+                vals = kw.get("ExpressionAttributeValues", {})
+                if ":etd" in vals:
+                    if (cur.get("ready_task_def") or {}).get("S") != vals[":etd"]["S"]:
+                        raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+                if ":inc" in vals:
+                    cur["claimed_by"] = vals[":inc"]
+                    cur.setdefault("claimed_at", vals[":now"])
+                self.items[k] = cur
+                return {}
+
+        for label, st in (("memory", MemoryStore()), ("dynamo", DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=ReadyTdDdb()))):
+            self.assertTrue(st.signal_rollover_ready("succ-10", now=100.0, expires_at=120, valid_until=120.0, task_def="vega-v2-live:10"))
+            row = st.get_rollover_ready() or {}
+            self.assertEqual(row.get("ready_task_def"), "vega-v2-live:10", f"R13-P2-2({label}): must persist ready_task_def: {row}")
+            self.assertFalse(st.claim_rollover_handoff("succ-10", "inc-10", now=101.0, expected_task_def="vega-v2-live:11"), f"R13-P2-2({label}): mismatched expected_task_def must fail claim")
+            self.assertTrue(st.claim_rollover_handoff("succ-10", "inc-10", now=101.0, expected_task_def="vega-v2-live:10"), f"R13-P2-2({label}): matching expected_task_def must succeed")
+
+        # (c) Incumbent Ingestor._should_stop() expecting :11 rejects :10 ready marker and accepts :11 ready marker!
+        base = _utc()
+        st_c = MemoryStore()
+        st_c.signal_rollover_ready("stale-10", now=base.timestamp(), expires_at=int(base.timestamp() + 20), valid_until=base.timestamp() + 20.0, task_def="vega-v2-live:10")
+        class IncGuard:
+            def __init__(self):
+                self._initial_td_id = "vega-v2-live:10"
+                self.last_observed_td_id = "vega-v2-live:11"
+            def check(self, now):
+                return "task_def_changed"
+        ing = ing_mod.Ingestor(None, type("A", (), {"name": "x", "provider": "x"})(), st_c, ing_mod.NoopPublisher(), clock=lambda: base, owner="inc-10", schedule_guard=IncGuard())
+        self.assertFalse(ing._should_stop(base), "R13-P2-2(c): incumbent expecting :11 must reject :10 rollover#ready marker")
+        st_c.clear_rollover_ready("stale-10", force=True)
+        st_c.signal_rollover_ready("fresh-11", now=(base + timedelta(seconds=3)).timestamp(), expires_at=int(base.timestamp() + 23), valid_until=base.timestamp() + 23.0, task_def="vega-v2-live:11")
+        self.assertTrue(ing._should_stop(base + timedelta(seconds=3)), "R13-P2-2(c): incumbent expecting :11 must accept :11 rollover#ready marker")
 
 
 if __name__ == "__main__":

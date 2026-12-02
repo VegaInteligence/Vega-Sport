@@ -471,6 +471,10 @@ class Ingestor:
         ready_at = ready.get("ready_at") or 0
         if not ready_owner or ready_owner == self.owner:
             return False
+        # R13-P2-2: when ScheduleGuard observed the replacement task definition, require ready_task_def to match!
+        expected_td = getattr(self.schedule_guard, "last_observed_td_id", None) if self.schedule_guard is not None else None
+        if expected_td and ready.get("ready_task_def") != expected_td:
+            return False
         # R8-P1-5: allow our own claimed_by (idempotent retry after a lost claim ACK)!
         if ready.get("claimed_by") not in (None, self.owner):
             return False
@@ -529,11 +533,25 @@ class Ingestor:
                 post_read = max(cur, self.clock())
                 if self._successor_ready(ready, post_read):
                     ready_owner = ready.get("ready_owner")
-                    # R6-P1-4: atomically claim successor sentinel before committing to stop!
+                    # R6-P1-4 / R13-P2-2: atomically claim successor sentinel (enforcing expected_task_def) before committing to stop!
+                    expected_td = getattr(self.schedule_guard, "last_observed_td_id", None) if self.schedule_guard is not None else None
                     claimed = True
                     if hasattr(self.store, "claim_rollover_handoff"):
                         try:
-                            claimed = bool(self.store.claim_rollover_handoff(ready_owner, self.owner, now=post_read.timestamp()))
+                            if expected_td:
+                                try:
+                                    claimed = bool(
+                                        self.store.claim_rollover_handoff(
+                                            ready_owner,
+                                            self.owner,
+                                            now=post_read.timestamp(),
+                                            expected_task_def=expected_td,
+                                        )
+                                    )
+                                except TypeError:
+                                    claimed = bool(self.store.claim_rollover_handoff(ready_owner, self.owner, now=post_read.timestamp()))
+                            else:
+                                claimed = bool(self.store.claim_rollover_handoff(ready_owner, self.owner, now=post_read.timestamp()))
                         except Exception:
                             claimed = False
                     post_claim = max(post_read, self.clock())
@@ -3071,10 +3089,32 @@ def main(
     except ValueError:
         pass  # non-main thread in tests
 
-    # PL-49 / R1-P1-7 / R4-P2-1 / R4-P2-5 (Upgrade #4): rollover-launched tasks (V2_LIVE_WAIT_ROLLOVER=1) signal
-    # rollover#ready so the incumbent streams until we are ready to take over, wait boundedly with 0 RDS connections,
-    # sample acquired_now AFTER lease() succeeds, and emit true RolloverGapSeconds only on explicit lease_until == 0!
+    # PL-49 / R1-P1-7 / R4-P2-1 / R4-P2-5 / R13-P2-2 (Upgrade #4): rollover-launched tasks (V2_LIVE_WAIT_ROLLOVER=1)
+    # instantiate ScheduleGuard once BEFORE waiting so stale revisions abort immediately without signaling readiness
+    # or acquiring the lease, signal rollover#ready with own task_def so the incumbent only accepts the expected revision,
+    # wait boundedly with 0 RDS connections, sample acquired_now AFTER lease() succeeds, and emit true RolloverGapSeconds!
+    region = environ.get("AWS_REGION", "us-east-2")
+    schedule_name = environ.get("V2_LIVE_SCHEDULE_NAME", "")
+    exposed = environ.get("V2_LIVE_EXPOSURE", "off") == "public"
+    guard = None
+    guard_built = False
+
+    def _build_guard():
+        nonlocal guard, guard_built
+        if not guard_built:
+            guard = (
+                schedule_guard_factory(schedule_name)
+                if schedule_guard_factory is not None
+                else (ScheduleGuard(schedule_name, region=region, exposed=exposed, log=lambda l: print(l, flush=True)) if schedule_name else None)
+            )
+            guard_built = True
+        return guard
+
     wait_rollover = environ.get("V2_LIVE_WAIT_ROLLOVER") == "1"
+    own_td = None
+    if wait_rollover:
+        _build_guard()
+        own_td = getattr(guard, "_initial_td_id", None) or _ecs_task_definition_id()
     rollover_wait_s = max(0.0, float(environ.get("V2_LIVE_ROLLOVER_WAIT_SECONDS", "90"))) if wait_rollover else 0.0
     rollover_poll_s = max(0.02, float(environ.get("V2_LIVE_ROLLOVER_POLL_SECONDS", "2.0")))
     rollover_grace_s = max(0.0, float(environ.get("V2_LIVE_ROLLOVER_GRACE_SECONDS", str(ROLLOVER_GRACE_DEFAULT))))
@@ -3084,6 +3124,7 @@ def main(
     extended_for_claim = False
     ambiguous_claim = False
     confirmed_claimant = None
+    rollover_guard_stop = None
     last_lease_err = None
     start_now = _now()
     acquired_now = start_now
@@ -3091,9 +3132,17 @@ def main(
     try:
         while not stop_requested[0]:
             start_now = _now()
-            # R5-P2-2 / R9-P1-3 / R10-P2-1: cap logical valid_until to min(ROLLOVER_READY_TTL_SECONDS, rem_wait) in
-            # BOTH initial and extended heartbeat phases (with integer TTL expires_at = ceil(valid_until)) so a marker
-            # can NEVER remain valid past the successor's wait deadline!
+            # R13-P2-2: abort wait_rollover immediately without signaling readiness or acquiring lease if our task
+            # definition is already stale or the schedule is disabled!
+            if wait_rollover and guard is not None:
+                guard_reason = guard.check(start_now)
+                own_td = getattr(guard, "_initial_td_id", None) or own_td
+                if guard_reason:
+                    rollover_guard_stop = guard_reason
+                    print(f"live owner={owner} outcome=rollover_aborted reason={guard_reason}", flush=True)
+                    break
+            # R5-P2-2 / R9-P1-3 / R10-P2-1 / R13-P2-2: cap logical valid_until to min(ROLLOVER_READY_TTL_SECONDS, rem_wait) in
+            # BOTH initial and extended heartbeat phases (with integer TTL expires_at = ceil(valid_until)) and stamp ready_task_def!
             if wait_rollover:
                 rem_wait = lease_deadline - time.monotonic()
                 if rem_wait > 0:
@@ -3107,13 +3156,22 @@ def main(
                                     now=start_now.timestamp(),
                                     expires_at=exp_at,
                                     valid_until=valid_until,
+                                    task_def=own_td,
                                 )
                             except TypeError:
-                                store.signal_rollover_ready(
-                                    owner,
-                                    now=start_now.timestamp(),
-                                    expires_at=valid_until,
-                                )
+                                try:
+                                    store.signal_rollover_ready(
+                                        owner,
+                                        now=start_now.timestamp(),
+                                        expires_at=exp_at,
+                                        valid_until=valid_until,
+                                    )
+                                except TypeError:
+                                    store.signal_rollover_ready(
+                                        owner,
+                                        now=start_now.timestamp(),
+                                        expires_at=valid_until,
+                                    )
                         except Exception as err:
                             print(f"live owner={owner} outcome=rollover_ready_signal_error error={type(err).__name__}", flush=True)
                     elif extended_for_claim and not ambiguous_claim and confirmed_claimant and hasattr(store, "refresh_rollover_claim"):
@@ -3209,7 +3267,8 @@ def main(
         # (so TransactionConflictException returning False never silently exits 0 while owning lease#ingestor!),
         # and on SIGTERM clear last_lease_err ONLY when release_lease() succeeds or get_state() confirms non-ownership!
         if wait_rollover and not leased and last_lease_err is not None:
-            if not stop_requested[0]:
+            abort_wait = stop_requested[0] or bool(rollover_guard_stop)
+            if not abort_wait:
                 confirm_now = _now()
                 confirm_err = None
                 confirm_ok = False
@@ -3258,7 +3317,7 @@ def main(
                     released_cleanly = True
                 except Exception:
                     released_cleanly = False
-                if stop_requested[0]:
+                if abort_wait:
                     if released_cleanly:
                         last_lease_err = None
                     elif hasattr(store, "get_state"):
@@ -3279,8 +3338,8 @@ def main(
                         flush=True,
                     )
     finally:
-        # R7-P1-4(c): only run force=True cleanup when leased, stop_requested, or cleanly resolved (not ambiguous_claim)!
-        if wait_rollover and hasattr(store, "clear_rollover_ready") and (leased or stop_requested[0] or not ambiguous_claim):
+        # R7-P1-4(c) / R13-P2-2: only run force=True cleanup when leased, stop_requested, guard-aborted, or cleanly resolved!
+        if wait_rollover and hasattr(store, "clear_rollover_ready") and (leased or stop_requested[0] or rollover_guard_stop or not ambiguous_claim):
             try:
                 store.clear_rollover_ready(owner, force=True)
             except TypeError:
@@ -3293,6 +3352,8 @@ def main(
     if not leased:
         if wait_rollover and last_lease_err is not None:
             return 1
+        if wait_rollover and rollover_guard_stop:
+            return 0
         if wait_rollover and not stop_requested[0]:
             print(f"live owner={owner} outcome=rollover_wait_timeout waited_s={int(time.monotonic() - rollover_started)}", flush=True)
         print(f"live owner={owner} outcome=another-ingestor-runs", flush=True)
@@ -3336,14 +3397,8 @@ def main(
     try:
         # Place ALL initialization (guard, publisher, adapter env parsing, initial DB connect) inside
         # try/finally so lease#ingestor is ALWAYS released on startup failure (P2-01, P2-09)!
-        region = environ.get("AWS_REGION", "us-east-2")
-        schedule_name = environ.get("V2_LIVE_SCHEDULE_NAME", "")
-        exposed = environ.get("V2_LIVE_EXPOSURE", "off") == "public"
-        guard = (
-            schedule_guard_factory(schedule_name)
-            if schedule_guard_factory is not None
-            else (ScheduleGuard(schedule_name, region=region, exposed=exposed, log=lambda l: print(l, flush=True)) if schedule_name else None)
-        )
+        # R13-P2-2: reuse guard instantiated before wait_rollover when wait_rollover=True (zero duplicate factory calls).
+        guard = _build_guard()
 
         def _on_broadcast_published(match, committed_at, broadcast_at):
             if committed_at is not None and broadcast_at is not None:

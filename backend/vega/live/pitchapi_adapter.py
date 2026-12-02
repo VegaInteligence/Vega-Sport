@@ -1572,6 +1572,21 @@ class PitchApiLiveAdapter(LiveAdapter):
             self._match_first_due.pop(key, None)
         return True
 
+    @staticmethod
+    def _superseded_by_floor(rec, receipt_ts, reset_at=None):
+        """True when a durable row's provider_window_floor strictly supersedes (receipt_ts, reset_at) (R13-P1-4/5)."""
+        if not isinstance(rec, dict):
+            return False
+        floor = rec.get("provider_window_floor")
+        if not isinstance(floor, (int, float)) or isinstance(floor, bool):
+            return False
+        floor_f = float(floor)
+        if receipt_ts < floor_f:
+            return True
+        if reset_at is not None and float(reset_at) <= floor_f:
+            return True
+        return False
+
     def _sync_quota_headers(self, quota, now, *, received_at=None, persist_embargo=True, remaining_until=None):
         if not isinstance(quota, dict):
             return None
@@ -1584,13 +1599,14 @@ class PitchApiLiveAdapter(LiveAdapter):
         # X-Quota-Reset: 0 is preserved as an expired deadline (receipt.timestamp()) rather than midnight fallback!
         clamped_reset = _clamp_nonneg_seconds(reset_seconds, cap=86400.0)
         reset_at = (receipt.timestamp() + clamped_reset) if clamped_reset is not None else None
+        receipt_day = receipt.astimezone(timezone.utc).strftime("%Y-%m-%d")
+        now_day = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
         recorded = None
         if self.store is not None and hasattr(self.store, "record_provider_quota"):
-            utc_day = receipt.astimezone(timezone.utc).strftime("%Y-%m-%d")
             try:
                 try:
                     recorded = self.store.record_provider_quota(
-                        utc_day,
+                        receipt_day,
                         remaining=remaining,
                         reset_at=reset_at,
                         limit=limit,
@@ -1600,7 +1616,7 @@ class PitchApiLiveAdapter(LiveAdapter):
                     )
                 except TypeError:
                     recorded = self.store.record_provider_quota(
-                        utc_day,
+                        receipt_day,
                         remaining=remaining,
                         reset_at=reset_at,
                         limit=limit,
@@ -1614,6 +1630,9 @@ class PitchApiLiveAdapter(LiveAdapter):
         if remaining is None or not persist_embargo:
             return recorded
         if isinstance(recorded, dict):
+            # R13-P1-4 / R13-P1-5: reject observations strictly older than provider_window_floor (or reset_at <= floor)!
+            if self._superseded_by_floor(recorded, receipt.timestamp(), reset_at):
+                return recorded
             rec_rst = recorded.get("provider_reset_at")
             # R4-P1-1 / R12-P1-4: if durable store held a strictly newer reset window (float > 60.0 s),
             # return immediately without latching any pause or embargo!
@@ -1626,12 +1645,29 @@ class PitchApiLiveAdapter(LiveAdapter):
             # No store or transient write error -> fail closed on incoming remaining!
             effective_remaining = remaining
         if effective_remaining is not None and effective_remaining <= self.quota_reserve:
-            # R4-P1-1 / R5-P1-4 / R5-P2-4 / R11-P1-1: cap stored deadline with min(provider_reset_at, provider_remaining_until)
-            # so a late 200 draining after a noon 429 NEVER widens a 1-hour Retry-After into a midnight embargo!
+            # R4-P1-1 / R5-P1-4 / R5-P2-4 / R11-P1-1 / R13-P1-2: cap stored deadline with min(provider_reset_at, provider_remaining_until),
+            # and when durable write failed/absent (eff_rec_deadline is None), honor caller-supplied remaining_until!
             rec_rst = recorded.get("provider_reset_at") if isinstance(recorded, dict) else None
             rec_rem_until = recorded.get("provider_remaining_until") if isinstance(recorded, dict) else None
             has_rem_until = isinstance(rec_rem_until, (int, float)) and not isinstance(rec_rem_until, bool)
             has_rec_rst = isinstance(rec_rst, (int, float)) and not isinstance(rec_rst, bool)
+            # R13-P1-6: a previous-day response draining after UTC midnight MUST NOT embargo quota#account when today's
+            # UTC row already holds a superseding healthy window or provider_window_floor!
+            if receipt_day < now_day and self.store is not None and hasattr(self.store, "get_state"):
+                try:
+                    today_rec = self.store.get_state(f"quota#utc#{now_day}")
+                except Exception:
+                    today_rec = None
+                if isinstance(today_rec, dict):
+                    eff_reset_chk = float(reset_at) if reset_at is not None else (float(rec_rst) if has_rec_rst else None)
+                    if self._superseded_by_floor(today_rec, receipt.timestamp(), eff_reset_chk):
+                        return recorded
+                    t_rem = today_rec.get("provider_remaining")
+                    t_rst = today_rec.get("provider_reset_at")
+                    if eff_reset_chk is not None and isinstance(t_rst, (int, float)) and float(t_rst) > eff_reset_chk + 60.0:
+                        return recorded
+                    if eff_reset_chk is None and isinstance(t_rem, (int, float)) and not isinstance(t_rem, bool) and t_rem > self.quota_reserve:
+                        return recorded
             if has_rec_rst and has_rem_until:
                 eff_rec_deadline = min(float(rec_rst), float(rec_rem_until))
             elif has_rem_until:
@@ -1640,6 +1676,7 @@ class PitchApiLiveAdapter(LiveAdapter):
                 eff_rec_deadline = float(rec_rst)
             else:
                 eff_rec_deadline = None
+            has_arg_rem_until = isinstance(remaining_until, (int, float)) and not isinstance(remaining_until, bool)
             if eff_rec_deadline is not None:
                 if eff_rec_deadline > now.timestamp():
                     target = datetime.fromtimestamp(eff_rec_deadline, tz=timezone.utc)
@@ -1649,6 +1686,12 @@ class PitchApiLiveAdapter(LiveAdapter):
                     embargo_reset_at = reset_at
                 else:
                     return recorded
+            elif has_arg_rem_until:
+                arg_deadline = min(float(reset_at), float(remaining_until)) if reset_at is not None else float(remaining_until)
+                if arg_deadline <= now.timestamp():
+                    return recorded
+                target = datetime.fromtimestamp(arg_deadline, tz=timezone.utc)
+                embargo_reset_at = arg_deadline
             elif reset_at is not None:
                 if reset_at <= now.timestamp():
                     return recorded
@@ -1748,10 +1791,14 @@ class PitchApiLiveAdapter(LiveAdapter):
                 rec_rem = rec.get("provider_remaining")
                 rec_obs = rec.get("provider_observed_at")
                 rec_rem_until = rec.get("provider_remaining_until")
+                cand_rst_ts = (receipt.timestamp() + q_reset_s) if q_reset_s is not None else None
+                # R13-P1-4 / R13-P1-5: any durable provider_window_floor strictly past receipt (or >= cand_rst_ts)
+                # supersedes this old-window 429 before any telemetry or account embargo can be written!
+                if self._superseded_by_floor(rec, receipt.timestamp(), cand_rst_ts):
+                    return "superseded", rec_rem, None
                 has_rem_until = isinstance(rec_rem_until, (int, float)) and not isinstance(rec_rem_until, bool)
                 newer_obs = isinstance(rec_obs, (int, float)) and float(rec_obs) > receipt.timestamp()
                 if q_reset_s is not None:
-                    cand_rst_ts = receipt.timestamp() + q_reset_s
                     if isinstance(rec_rst, (int, float)) and float(rec_rst) > cand_rst_ts + 60.0:
                         if isinstance(rec_rem, (int, float)) and rec_rem > self.quota_reserve:
                             return "superseded", rec_rem, None
@@ -1811,9 +1858,8 @@ class PitchApiLiveAdapter(LiveAdapter):
                     self.log(f"live provider=pitchapi fixture={key} outcome=daily_quota_expired")
                     return None
 
-            # Record telemetry ONLY when active & NOT superseded; for reset-less 429s carrying remaining <= reserve
-            # (or when capped by a newer exhausted provider_remaining_until), preserve provider_remaining_until!
-            sync_quota = quota
+            # R13-P1-1: Record telemetry ONLY when active & NOT superseded; NEVER synthesize fake provider_reset_at
+            # from Retry-After — provider_remaining_until caps admission while keeping provider_reset_at strictly for X-Quota-Reset!
             q_rem = quota.get("remaining") if isinstance(quota, dict) else None
             q_rem_exhausted = (
                 isinstance(q_rem, (int, float))
@@ -1823,26 +1869,8 @@ class PitchApiLiveAdapter(LiveAdapter):
             rem_until_ts = target.timestamp() if (q_reset_s is None and q_rem_exhausted) else None
             if newer_capped_until is not None and (rem_until_ts is None or newer_capped_until < rem_until_ts):
                 rem_until_ts = newer_capped_until
-            eff_retry_s = max(0.0, (target - receipt).total_seconds()) if has_explicit_retry else None
-            has_later_durable_rst = (
-                eff_retry_s is not None
-                and any(
-                    isinstance(r.get("provider_reset_at"), (int, float))
-                    and float(r["provider_reset_at"]) > target.timestamp() + 60.0
-                    for _, r in candidates
-                )
-            )
-            if (
-                isinstance(quota, dict)
-                and q_reset_s is None
-                and eff_retry_s is not None
-                and eff_retry_s > 0
-                and q_rem_exhausted
-                and not has_later_durable_rst
-            ):
-                sync_quota = {**quota, "reset_seconds": eff_retry_s}
             recorded = self._sync_quota_headers(
-                sync_quota,
+                quota,
                 now,
                 received_at=receipt,
                 persist_embargo=False,
