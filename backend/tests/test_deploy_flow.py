@@ -52,7 +52,14 @@ SHORT, HOST = machine_host()
 
 def local(dsn):
     target = urlsplit(dsn or "")
-    return target.hostname in ("127.0.0.1", "localhost", "::1") and target.path == "/vega_v2_deploy_flow_test"
+    return target.hostname in ("127.0.0.1", "localhost", "::1") and (
+        target.path == "/vega_v2_deploy_flow_test" or target.path.startswith("/vega_v2_ta_")
+    )
+
+
+def db_prefix():
+    name = urlsplit(DSN or "").path.lstrip("/")
+    return "vega_v2_deploy_flow" if name == "vega_v2_deploy_flow_test" else name
 
 
 def sibling(name):
@@ -151,8 +158,10 @@ class DeployFlowTest(unittest.TestCase):
         subprocess.run(["tar", "-xf", "-", "-C", str(cls.production)], input=archive, check=True)
         cls.production_tag = subprocess.run(["git", "rev-parse", PRODUCTION], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
         cls.passwords = {f"/vega/v2/password-{r}": f"{r}PW" + "x" * 30 for r in ("collect", "calc", "read")}
-        cls.recreate("vega_v2_deploy_flow_prod")
-        env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(cls.production / "backend"), "V2_MIGRATION_DATABASE_URL": sibling("vega_v2_deploy_flow_prod"),
+        cls.prefix = db_prefix()
+        cls.prod_db = f"{cls.prefix}_prod"
+        cls.recreate(cls.prod_db)
+        env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(cls.production / "backend"), "V2_MIGRATION_DATABASE_URL": sibling(cls.prod_db),
                **{f"V2_{k.rsplit('-', 1)[1].upper()}_PASSWORD": v for k, v in cls.passwords.items()}}
         done = subprocess.run([sys.executable, "-m", "vega.migrate"], cwd=cls.production / "backend", env=env, capture_output=True, text=True, timeout=600)
         assert done.returncode == 0, done.stderr
@@ -160,8 +169,12 @@ class DeployFlowTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        esc = cls.prefix.replace("_", "\\_")
         with psycopg.connect(sibling("postgres"), autocommit=True) as c:
-            for (name,) in c.execute("SELECT datname FROM pg_database WHERE datname LIKE 'vega\\_v2\\_deploy\\_flow\\_s%' OR datname = 'vega_v2_deploy_flow_prod'").fetchall():
+            for (name,) in c.execute(
+                "SELECT datname FROM pg_database WHERE datname LIKE %s OR datname = %s",
+                (f"{esc}\\_s%", cls.prod_db),
+            ).fetchall():
                 c.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
             for login in sorted({"vega_v2_collect", "vega_v2_calc", "vega_v2_read"} - cls.logins_before):
                 c.execute(f'DROP ROLE IF EXISTS "{login}"')
@@ -177,8 +190,8 @@ class DeployFlowTest(unittest.TestCase):
 
     def setUp(self):
         type(self).scenarios += 1
-        self.db_name = f"vega_v2_deploy_flow_s{self.scenarios:02d}"
-        self.recreate(self.db_name, "vega_v2_deploy_flow_prod")
+        self.db_name = f"{type(self).prefix}_s{self.scenarios:02d}"
+        self.recreate(self.db_name, type(self).prod_db)
         self.repo = Repo(self.tmp / f"repo-{self.scenarios:02d}")
 
     def db(self):
@@ -2409,6 +2422,77 @@ class DeployFlowTest(unittest.TestCase):
         self.assertIn("deploy: auto: selected all", killed.out)
         self.assertEqual(killed.state["stacks"]["vega-v2-live"]["parameters"]["LiveProvider"], "")
         self.assert_released(killed)
+
+    def test_TrackA_F12_native_panna_schedule_disable_drain_restore_and_override(self):
+        """F12: deploy.sh validates PANNA_SCHEDULE_STATE, disables PannaScheduleState=DISABLED and drains
+        vega-v2-panna-sync (RUNNING and STOPPING) before blocking migrations, restores ENABLED on completion,
+        and honors explicit PANNA_SCHEDULE_STATE=DISABLED overrides."""
+        first = self.deployed()
+        self.assert_done(first)
+        self.assertEqual(first.state["stacks"]["vega-v2-worker"]["parameters"]["PannaScheduleState"], "DISABLED")
+        self.assertEqual(first.state["stacks"]["vega-v2-alerts"]["parameters"]["WatchPannaSync"], "false")
+
+        # 1. Invalid PANNA_SCHEDULE_STATE fails fast BEFORE any AWS call.
+        bad = self.deploy(first.state, {"PANNA_SCHEDULE_STATE": "MAYBE"})
+        self.assertNotEqual(bad.code, 0)
+        self.assertIn("PANNA_SCHEDULE_STATE", bad.log)
+        self.assertEqual([c for c in bad.calls if c["tool"] == "aws"], [])
+
+        # 2. Enable PannaScheduleState=ENABLED explicitly -> stack & WatchPannaSync=true updated.
+        enabled = self.deploy(first.state, {"PANNA_SCHEDULE_STATE": "ENABLED"})
+        self.assert_done(enabled)
+        self.assertEqual(enabled.state["stacks"]["vega-v2-worker"]["parameters"]["PannaScheduleState"], "ENABLED")
+        self.assertEqual(enabled.state["stacks"]["vega-v2-alerts"]["parameters"]["WatchPannaSync"], "true")
+
+        # 3. Blocking migration while vega-v2-panna-sync is RUNNING -> disables PannaScheduleState=DISABLED FIRST,
+        #    then aborts BEFORE migrate_task!
+        self.repo.write("backend/sql/199_f12_blocking.sql", "CREATE TABLE ops.f12_blocking (id integer);\n")
+        self.repo.commit("F12 blocking migration")
+        running_panna = json.loads(json.dumps(enabled.state))
+        running_panna.setdefault("tasks", {})["arn:aws:ecs:us-east-2:111111111111:task/vega-v2/panna-running"] = {
+            "family": "vega-v2-panna-sync",
+            "desiredStatus": "RUNNING",
+            "lastStatus": "RUNNING",
+            "exit": None,
+        }
+        aborted_run = self.deploy(
+            running_panna,
+            {"PANNA_STOP_WAIT_SECONDS": "1", "PANNA_STOP_POLL_SECONDS": "1"},
+        )
+        self.assertNotEqual(aborted_run.code, 0, aborted_run.log)
+        self.assertEqual(aborted_run.tasks(), [], "F12: blocking migration MUST NOT run while vega-v2-panna-sync is RUNNING")
+        self.assertEqual(
+            aborted_run.state["stacks"]["vega-v2-worker"]["parameters"]["PannaScheduleState"],
+            "DISABLED",
+            "F12: PannaScheduleState must be disabled before draining vega-v2-panna-sync",
+        )
+
+        # 4. Blocking migration while vega-v2-panna-sync is desiredStatus=STOPPED, lastStatus=STOPPING -> ALSO aborts!
+        stopping_panna = json.loads(json.dumps(aborted_run.state))
+        stopping_panna["tasks"]["arn:aws:ecs:us-east-2:111111111111:task/vega-v2/panna-running"]["desiredStatus"] = "STOPPED"
+        stopping_panna["tasks"]["arn:aws:ecs:us-east-2:111111111111:task/vega-v2/panna-running"]["lastStatus"] = "STOPPING"
+        aborted_stop = self.deploy(
+            stopping_panna,
+            {"PANNA_STOP_WAIT_SECONDS": "1", "PANNA_STOP_POLL_SECONDS": "1"},
+        )
+        self.assertNotEqual(aborted_stop.code, 0, aborted_stop.log)
+        self.assertEqual(aborted_stop.tasks(), [], "F12: blocking migration MUST NOT run while vega-v2-panna-sync is STOPPING")
+
+        # 5. Clean blocking migration starting from ENABLED with 0 running panna-sync tasks:
+        #    Step 4 disables PannaScheduleState=DISABLED, runs migrate_task, Step 5 restores ENABLED!
+        clean_enabled = json.loads(json.dumps(enabled.state))
+        migrated = self.deploy(clean_enabled)
+        self.assert_done(migrated)
+        self.assertEqual(migrated.tasks(), [([], 0)])
+        worker_ops = [(given.get("DesiredCount"), given.get("PannaScheduleState")) for _, _, given in migrated.worker_changes()]
+        self.assertEqual(worker_ops, [("0", "DISABLED"), ("1", "ENABLED")], f"expected disable then restore: {worker_ops}")
+        self.assertEqual(migrated.state["stacks"]["vega-v2-worker"]["parameters"]["PannaScheduleState"], "ENABLED")
+
+        # 6. Explicit PANNA_SCHEDULE_STATE=DISABLED override honors DISABLED and sets WatchPannaSync=false!
+        disabled = self.deploy(migrated.state, {"PANNA_SCHEDULE_STATE": "DISABLED"})
+        self.assert_done(disabled)
+        self.assertEqual(disabled.state["stacks"]["vega-v2-worker"]["parameters"]["PannaScheduleState"], "DISABLED")
+        self.assertEqual(disabled.state["stacks"]["vega-v2-alerts"]["parameters"]["WatchPannaSync"], "false")
 
 
 class Wave2DeployPackageAndSsmTest(unittest.TestCase):

@@ -202,6 +202,9 @@ class FilterPatternTest(unittest.TestCase):
             "live schedule=vega-v2-live-ingestor outcome=schedule_check_failed",
             "live schedule=vega-v2-live-ingestor outcome=schedule_metadata_failed",
             "live owner=live-1 outcome=db_query_timeout error=QueryCanceled",
+            "live owner=live-1 outcome=quota_embargo_unpersisted",
+            "live owner=live-1 outcome=db_reconnect_exhausted error=OperationalError",
+            "live match=m_123456 outcome=broadcast_oversized bytes=262144",
         ):
             self.assertTrue(cw_matches(pattern, line), f"{pattern} misses {line!r}")
         for line in (
@@ -346,7 +349,7 @@ class AlertsTest(unittest.TestCase):
             }[key]
             self.assertIn(value, expected, key)
         filters = [b for kind, b in resources(self.alerts).values() if kind == "AWS::Logs::MetricFilter"]
-        self.assertEqual(len(filters), 4)
+        self.assertEqual(len(filters), 6)
         self.assertEqual({prop(block, "LogGroupName") for block in filters}, {log_group, live_log_group, worker_log_group})
         self.assertIn("{Name: FunctionName, Value: " + function + "}", self.alerts)
 
@@ -421,7 +424,16 @@ class AlertsTest(unittest.TestCase):
                 with self.subTest(alarm=alarm):
                     self.assertIn(prop(block, "TreatMissingData"), {"notBreaching", "breaching"})
                     if prop(block, "TreatMissingData") == "breaching":
-                        self.assertIn(prop(block, "AlarmName"), {"vega-v2-api-unreachable", "vega-v2-worker-down", "vega-v2-backfill-down"})
+                        self.assertIn(
+                            prop(block, "AlarmName"),
+                            {
+                                "vega-v2-api-unreachable",
+                                "vega-v2-worker-down",
+                                "vega-v2-backfill-down",
+                                "vega-v2-daily-missing-success",
+                                "vega-v2-panna-sync-missing-success",
+                            },
+                        )
         rate = alarm_named(self.edge, "vega-v2-api-edge-5xx")
         self.assertRegex(rate, r"Expression: 'IF\(requests >= 100, rate, 0\)'")
         for name in ("vega-v2-api-errors", "vega-v2-api-throttles", "vega-v2-api-5xx", "vega-v2-api-db-refused"):
@@ -514,27 +526,86 @@ class AlarmsOfGH204Test(unittest.TestCase):
         for needle in ("AWS/Lambda", "Duration", "p95", "Vega/Api", "Responses5xx", "vega-v2-api-route-5xx", "AWS/ECS", "vega-v2-backfill",
                        "AWS/Events", "AWS/RDS", "AWS/CloudFront", "us-east-1", "alarms", "stats pct(ms, 95) by route"):
             self.assertIn(needle, body, needle)
-        # GH204-f + GH348: conditional worker, backfill and all 7 live alarms are included in the Dashboard's Alarms widget when enabled.
+        # GH204-f + GH348 + Track A OP-01/P1-12: conditional worker (incl. DailyTask), backfill, PannaSync, and all 7 live alarms
+        # are included in the Dashboard's Alarms widget when enabled.
         for needle in ("WorkerDownAlarm.Arn", "WorkerRestartsAlarm.Arn", "ScoreLagAlarm.Arn", "WorkerProviderDeferralsAlarm.Arn",
+                       "DailyLaunchStopsAlarm.Arn", "DailyCrashStopsAlarm.Arn", "DailyMissingSuccessAlarm.Arn",
+                       "PannaSyncLaunchStopsAlarm.Arn", "PannaSyncCrashStopsAlarm.Arn", "PannaSyncMissingSuccessAlarm.Arn",
                        "BackfillDownAlarm.Arn", "BackfillRestartsAlarm.Arn",
                        "LiveReadErrorsAlarm.Arn", "LiveIngestorLaunchStopsAlarm.Arn", "LiveIngestorCrashStopsAlarm.Arn",
                        "LiveCriticalErrorsAlarm.Arn", "LiveSchedulerErrorsAlarm.Arn", "LiveSchedulerDroppedAlarm.Arn", "LiveStaleFeedAlarm.Arn",
-                       "${WorkerAlarms}", "${BackfillAlarms}", "${LiveAlarms}"):
+                       "${WorkerAlarms}", "${BackfillAlarms}", "${PannaSyncAlarms}", "${LiveAlarms}"):
             self.assertIn(needle, body, needle)
         template_str = re.search(r"DashboardBody: !Sub\n\s+- \|\n((?: {10}.*\n)+)", body)[1]
         base = {k: f"arn:aws:cloudwatch:us-east-2:361769570630:alarm:{k}" for k in
-                ("Errors", "Throttles", "Copies", "Slow", "P95", "Five", "Route", "Refused", "Memory", "Swap", "Storage", "Cpu", "Connections", "CpuCredits", "CpuSurplus")}
+                ("Errors", "Throttles", "Copies", "Slow", "P95", "Five", "Route", "Refused", "Memory", "Swap", "Storage", "Cpu", "Connections", "CpuCredits", "CpuSurplus", "PannaLaunch", "PannaCrash")}
         live_sub = ',"arn:l-read","arn:l-launch","arn:l-crash","arn:l-crit","arn:l-sched","arn:l-drop","arn:l-stale"'
-        for w in ("", ',"arn:w-down","arn:w-rest","arn:w-lag","arn:w-defer"'):
+        worker_sub = ',"arn:w-down","arn:w-rest","arn:w-lag","arn:w-defer","arn:d-launch","arn:d-crash","arn:d-miss"'
+        for w in ("", worker_sub):
             for b in ("", ',"arn:b-down","arn:b-rest"'):
-                for lv in ("", live_sub):
-                    rendered = template_str.replace("${AWS::Region}", "us-east-2")
-                    for k, v in {**base, "WorkerAlarms": w, "BackfillAlarms": b, "LiveAlarms": lv}.items():
-                        rendered = rendered.replace("${" + k + "}", v)
-                    doc = json.loads(rendered)
-                    alarm_widget = next(wid for wid in doc["widgets"] if wid["type"] == "alarm")
-                    expected_len = 15 + (4 if w else 0) + (2 if b else 0) + (7 if lv else 0)
-                    self.assertEqual(len(alarm_widget["properties"]["alarms"]), expected_len)
+                for ps in ("", ',"arn:p-miss"'):
+                    for lv in ("", live_sub):
+                        rendered = template_str.replace("${AWS::Region}", "us-east-2")
+                        for k, v in {**base, "WorkerAlarms": w, "BackfillAlarms": b, "PannaSyncAlarms": ps, "LiveAlarms": lv}.items():
+                            rendered = rendered.replace("${" + k + "}", v)
+                        doc = json.loads(rendered)
+                        alarm_widget = next(wid for wid in doc["widgets"] if wid["type"] == "alarm")
+                        expected_len = 17 + (7 if w else 0) + (2 if b else 0) + (1 if ps else 0) + (7 if lv else 0)
+                        self.assertEqual(len(alarm_widget["properties"]["alarms"]), expected_len)
+
+    def test_TrackA_standalone_daily_and_panna_sync_alarms_bypass_service_group_blind_spot(self):
+        # OP-01 / P1-12: standalone ECS tasks vega-v2-daily and vega-v2-panna-sync are NOT matched by
+        # group=service:vega-v2-worker; each MUST have dedicated taskDefinitionArn launch+crash EventBridge rules
+        # (exitCode anything-but [0], Threshold 1) plus 24h missing-success log metric filter alarms.
+        for slug, family, cond_crash, cond_miss in (
+            ("daily", "vega-v2-daily", "Worker", "Worker"),
+            ("panna-sync", "vega-v2-panna-sync", None, "PannaSync"),
+        ):
+            with self.subTest(family=family):
+                launch_rules = [b for kind, b in resources(self.alerts).values() if kind == "AWS::Events::Rule" and f"Name: vega-v2-{slug}-launch-stops" in b]
+                crash_rules = [b for kind, b in resources(self.alerts).values() if kind == "AWS::Events::Rule" and f"Name: vega-v2-{slug}-crash-stops" in b]
+                self.assertEqual((len(launch_rules), len(crash_rules)), (1, 1), f"missing launch/crash rules for {family}")
+                self.assertEqual(prop(launch_rules[0], "Condition"), cond_crash)
+                self.assertEqual(prop(crash_rules[0], "Condition"), cond_crash)
+                for rule_block in (launch_rules[0], crash_rules[0]):
+                    self.assertNotIn("service:vega-v2-worker", rule_block, "standalone task rule MUST NOT filter on service:vega-v2-worker")
+                    self.assertIn(f"task-definition/{family}:", rule_block)
+                    self.assertIn("cluster/vega-v2", rule_block)
+                    self.assertNotIn("Targets", rule_block)
+                self.assertIn("TaskFailedToStart", launch_rules[0])
+                self.assertIn("EssentialContainerExited", crash_rules[0])
+                self.assertIn("anything-but", crash_rules[0])
+
+                launch_alarm = alarm_named(self.alerts, f"vega-v2-{slug}-launch-stops")
+                crash_alarm = alarm_named(self.alerts, f"vega-v2-{slug}-crash-stops")
+                miss_alarm = alarm_named(self.alerts, f"vega-v2-{slug}-missing-success")
+                self.assertEqual(prop(launch_alarm, "Condition"), cond_crash)
+                self.assertEqual(prop(crash_alarm, "Condition"), cond_crash)
+                self.assertEqual(prop(miss_alarm, "Condition"), cond_miss)
+                self.assertEqual((prop(launch_alarm, "Threshold"), prop(launch_alarm, "TreatMissingData")), ("1", "notBreaching"))
+                self.assertEqual((prop(crash_alarm, "Threshold"), prop(crash_alarm, "TreatMissingData")), ("1", "notBreaching"))
+                self.assertEqual((prop(miss_alarm, "Period"), prop(miss_alarm, "Threshold"), prop(miss_alarm, "ComparisonOperator"), prop(miss_alarm, "TreatMissingData")),
+                                 ("86400", "1", "LessThanThreshold", "breaching"))
+
+        # Verify the metric filter patterns match real success lines and reject partial/error/locked runs!
+        filters = {re.search(r"MetricName: (\w+)", b).group(1): prop(b, "FilterPattern")
+                   for kind, b in resources(self.alerts).values() if kind == "AWS::Logs::MetricFilter"}
+        daily_pat = filters.get("DailyOnceSuccess")
+        panna_pat = filters.get("PannaSyncSuccess")
+        self.assertIsNotNone(daily_pat, "missing DailyOnceSuccess metric filter")
+        self.assertIsNotNone(panna_pat, "missing PannaSyncSuccess metric filter")
+        self.assertTrue(cw_matches(daily_pat, "step=daily_once ms=4210 outcome=ok"))
+        self.assertFalse(cw_matches(daily_pat, "step=daily_once ms=4210 outcome=partial_error"))
+        self.assertFalse(cw_matches(daily_pat, "step=daily_once ms=0 outcome=skipped_locked"))
+        self.assertFalse(cw_matches(daily_pat, "step=daily_once ms=10 outcome=stopped"))
+        self.assertTrue(cw_matches(panna_pat, '{"event": "sync_complete", "at": "2026-12-02T16:12:00+00:00", "status": "ok", "errors": 0}'))
+        self.assertFalse(cw_matches(panna_pat, '{"event": "sync_complete", "at": "2026-12-02T16:12:00+00:00", "status": "partial", "errors": 1}'))
+        self.assertFalse(cw_matches(panna_pat, '{"event": "sync_start", "status": "ok"}'))
+        # deploy.sh wires WatchPannaSync to alerts.yaml.
+        self.assertIn("WatchPannaSync:", self.alerts)
+        self.assertIn("PannaSync: !Equals [!Ref WatchPannaSync, 'true']", self.alerts)
+        line = one(r"^(stack vega-v2-alerts alerts\.yaml [^\n]*)$", self.deploy, "alerts stack deployed")
+        self.assertIn('WatchPannaSync="$watch_panna_sync"', line)
 
     def test_GH348_live_ingestor_alarms_split_launch_crash_scheduler_and_freshness(self):
         # Split ECS launch vs crash rules (normal exitCode 0 excluded from crash rule!).

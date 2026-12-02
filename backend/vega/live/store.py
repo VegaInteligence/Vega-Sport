@@ -29,6 +29,8 @@ INGESTOR = "lease#ingestor"  # the single ingestor's own lease, in the state tab
 QUOTA_PREFIX = "quota#utc#"  # durable UTC-day provider quota counters, in the state table
 QUOTA_ACCOUNT_KEY = "quota#account"  # account-wide monotonic embargo across UTC midnight & restarts
 BACKUP_PREFIX = "backup#"  # immutable committed-generation child backup partition during staged writes (Astra P1-01)
+HANDOFF_AUDIT_PREFIX = "audit#handoff#"  # durable per-day discovery->comparison funnel totals (Track A P1-4 / F10)
+HANDOFF_AUDIT_TTL_SECONDS = 30 * 86400
 MAX_TX_ITEMS = 100
 STAGE_CHUNK_SIZE = 90
 MAX_ITEM_BYTES = 380 * 1024
@@ -57,8 +59,65 @@ def _is_meta_key(key):
     return (
         key == INGESTOR
         or key == QUOTA_ACCOUNT_KEY
-        or (isinstance(key, str) and (key.startswith(QUOTA_PREFIX) or key.startswith(BACKUP_PREFIX)))
+        or (
+            isinstance(key, str)
+            and (key.startswith(QUOTA_PREFIX) or key.startswith(BACKUP_PREFIX) or key.startswith(HANDOFF_AUDIT_PREFIX))
+        )
     )
+
+
+def _merge_handoff_funnel_doc(existing, key, provider, utc_day, match, *, eligible, compared, matched, mismatched, skipped_reasons, mismatch_count, resolved_count, now):
+    prev = dict(existing) if isinstance(existing, dict) else {}
+    by_match = dict(prev.get("by_match") or {})
+    prev_entry = by_match.get(match) if isinstance(by_match.get(match), dict) else {}
+    # Preserve cumulative resolved_count across successive checks on the same match.
+    cum_resolved = int(prev_entry.get("resolved_count", 0) or 0) + int(resolved_count or 0)
+    by_match[match] = {
+        "eligible": bool(eligible),
+        "compared": bool(compared),
+        "matched": bool(matched),
+        "mismatched": bool(mismatched),
+        "skipped_reasons": list(skipped_reasons or ()),
+        "mismatch_count": int(mismatch_count or 0),
+        "resolved_count": cum_resolved,
+        "at": int(now),
+    }
+    # Bound by_match size safely well under DynamoDB's 380 KB item cap (drop oldest matches if ever > 1500/day).
+    if len(by_match) > 1500:
+        oldest = sorted(by_match.items(), key=lambda kv: int(kv[1].get("at", 0)))[: len(by_match) - 1500]
+        for old_k, _ in oldest:
+            by_match.pop(old_k, None)
+    skip_totals = {}
+    elig_n = comp_n = match_n = mism_n = tot_mism = tot_res = 0
+    for entry in by_match.values():
+        if entry.get("eligible"):
+            elig_n += 1
+        if entry.get("compared"):
+            comp_n += 1
+        if entry.get("matched"):
+            match_n += 1
+        if entry.get("mismatched"):
+            mism_n += 1
+        tot_mism += int(entry.get("mismatch_count", 0) or 0)
+        tot_res += int(entry.get("resolved_count", 0) or 0)
+        for reason in entry.get("skipped_reasons") or ():
+            skip_totals[reason] = skip_totals.get(reason, 0) + 1
+    return {
+        "match": key,
+        "provider": provider,
+        "utc_day": utc_day,
+        "audit_rev": int(prev.get("audit_rev", 0) or 0) + 1,
+        "eligible": elig_n,
+        "compared": comp_n,
+        "matched": match_n,
+        "mismatched": mism_n,
+        "skipped_reasons": skip_totals,
+        "total_mismatches": tot_mism,
+        "total_resolved": tot_res,
+        "by_match": by_match,
+        "updated_at": int(now),
+        "expires_at": int(now + HANDOFF_AUDIT_TTL_SECONDS),
+    }
 
 
 def _is_conflict_only_cancel(error):
@@ -564,6 +623,41 @@ class MemoryStore:
             item["provider_limit"] = int(limit)
         item["expires_at"] = int(now + 48 * 3600)
         return dict(item)
+
+    def record_handoff_funnel(
+        self,
+        provider,
+        utc_day,
+        match,
+        *,
+        eligible,
+        compared,
+        matched,
+        mismatched,
+        skipped_reasons=(),
+        mismatch_count=0,
+        resolved_count=0,
+        now=None,
+    ):
+        key = f"{HANDOFF_AUDIT_PREFIX}{provider}#{utc_day}"
+        now_ts = int(time.time() if now is None else now)
+        doc = _merge_handoff_funnel_doc(
+            self.tables[STATE].get(key),
+            key,
+            provider,
+            utc_day,
+            match,
+            eligible=eligible,
+            compared=compared,
+            matched=matched,
+            mismatched=mismatched,
+            skipped_reasons=skipped_reasons,
+            mismatch_count=mismatch_count,
+            resolved_count=resolved_count,
+            now=now_ts,
+        )
+        self.tables[STATE][key] = doc
+        return dict(doc)
 
 
 class DynamoStore:
@@ -1270,3 +1364,56 @@ class DynamoStore:
             ReturnValues="ALL_NEW",
         )
         return self._plain(res.get("Attributes", {}))
+
+    def record_handoff_funnel(
+        self,
+        provider,
+        utc_day,
+        match,
+        *,
+        eligible,
+        compared,
+        matched,
+        mismatched,
+        skipped_reasons=(),
+        mismatch_count=0,
+        resolved_count=0,
+        now=None,
+    ):
+        from botocore.exceptions import ClientError
+
+        key = f"{HANDOFF_AUDIT_PREFIX}{provider}#{utc_day}"
+        now_ts = int(time.time() if now is None else now)
+        for attempt in range(3):
+            existing = self.get_state(key)
+            prev_rev = int(existing.get("audit_rev", 0) or 0) if existing else None
+            doc = _merge_handoff_funnel_doc(
+                existing,
+                key,
+                provider,
+                utc_day,
+                match,
+                eligible=eligible,
+                compared=compared,
+                matched=matched,
+                mismatched=mismatched,
+                skipped_reasons=skipped_reasons,
+                mismatch_count=mismatch_count,
+                resolved_count=resolved_count,
+                now=now_ts,
+            )
+            args = {"TableName": self.names[STATE], "Item": self._item(doc)}
+            if prev_rev is None:
+                args["ConditionExpression"] = "attribute_not_exists(#m)"
+                args["ExpressionAttributeNames"] = {"#m": "match"}
+            else:
+                args["ConditionExpression"] = "audit_rev = :prev"
+                args["ExpressionAttributeValues"] = {":prev": {"N": str(prev_rev)}}
+            try:
+                self.client.put_item(**args)
+                return doc
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException" and attempt < 2:
+                    continue
+                raise
+        return self.get_state(key) or {"match": key}

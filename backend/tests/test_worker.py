@@ -304,7 +304,9 @@ class WorkerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         target = urlparse(DSN)
-        if target.hostname not in ("localhost", "127.0.0.1", "::1") or target.path != "/vega_v2_worker_test":
+        if target.hostname not in ("localhost", "127.0.0.1", "::1") or not (
+            target.path == "/vega_v2_worker_test" or target.path.startswith("/vega_v2_ta_")
+        ):
             raise RuntimeError("dedicated local worker DB required")
         cls.db = connect_local(DSN)
 
@@ -1960,6 +1962,9 @@ class W11WorkerDispatchTest(unittest.TestCase):
                     def fetchall(self_inner):
                         return []
 
+                    def __iter__(self_inner):
+                        return iter(())
+
                 return Cur()
 
             def close(self):
@@ -2312,6 +2317,105 @@ class W11WorkerDispatchTest(unittest.TestCase):
         fake_conn.closed = True
         with self.assertRaises(psycopg.OperationalError):
             worker_mod.media_loop(fake_w, stop=lambda: False, media_every=300, sleep=lambda _: None, clock=lambda: 0.0)
+
+    def test_TrackA_OP01_daily_once_reports_partial_error_when_any_step_fails(self):
+        from unittest.mock import patch
+        from vega import worker as worker_mod
+
+        class DummyCur:
+            def fetchall(self):
+                return []
+
+            def fetchone(self):
+                return (True,)
+
+            def __iter__(self):
+                return iter(())
+
+        class DummyConn:
+            closed = False
+
+            def execute(self, sql, params=None):
+                return DummyCur()
+
+        client = PitchClient("pk_test_synthetic", interval=0, retries=0, transport=lambda *a: (200, {}, b"{}"), sleep=lambda _: None)
+        w = Worker(Store(DummyConn()), client, clock=lambda: datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc), source_get=None)
+        w._scoped = w._archive_twins = w._analyzed = w._fetch_log_purged = w._archives = w._lineups = w._award = datetime(2026, 12, 2).date()
+        w._probable = datetime(2026, 12, 2, 11, 59, tzinfo=timezone.utc)
+
+        # When an individual step inside daily() fails (e.g. elo raises), run_daily_once MUST NOT emit daily_once outcome=ok!
+        out = io.StringIO()
+        with patch.object(worker_mod, "due_seasons", return_value=[]), \
+             patch.object(worker_mod, "elo_due", return_value=True), \
+             patch("vega.actions.pending", return_value=[]), \
+             patch("vega.lineup.usuals_due", return_value=[]), \
+             patch("vega.power.refresh_elo", side_effect=RuntimeError("elo boom")), \
+             patch("vega.power.stale_rankings", return_value=[]), \
+             patch.object(w, "publish"), \
+             contextlib.redirect_stdout(out):
+            outcome = worker_mod.run_daily_once(w, lock_held=True)
+        logs = out.getvalue()
+        self.assertEqual(outcome, "partial_error", f"step failure must not report ok; logs:\n{logs}")
+        self.assertNotIn("step=daily_once", logs.replace("outcome=partial_error", "MARK").split("outcome=ok")[0] if "outcome=ok" in logs and "step=daily_once" in logs.split("outcome=ok")[0] else "")
+        self.assertFalse(any("step=daily_once" in ln and "outcome=ok" in ln for ln in logs.splitlines()), f"must never emit daily_once outcome=ok on step failure:\n{logs}")
+        self.assertTrue(any("step=daily_once" in ln and "outcome=partial_error" in ln for ln in logs.splitlines()), logs)
+        self.assertIn("failed_steps=elo", logs)
+
+    def test_TrackA_F11_calc_work_off_never_opens_calc_conn_on_backfill_or_side_off(self):
+        from unittest.mock import patch
+        from vega import worker as worker_mod
+
+        class FakeConn:
+            closed = False
+
+            def execute(self, sql, params=None):
+                class Cur:
+                    def fetchone(self_inner):
+                        return (True,) if "pg_try_advisory_lock" in str(sql) else (None,)
+
+                    def fetchall(self_inner):
+                        return []
+
+                    def __iter__(self_inner):
+                        return iter(())
+
+                return Cur()
+
+            def close(self):
+                self.closed = True
+
+        env = {
+            "V2_DATABASE_URL": "postgresql://vega_v2_collect:x@127.0.0.1:5432/vega_v2",
+            "V2_CALC_DATABASE_URL": "postgresql://vega_v2_calc:y@127.0.0.1:5432/vega_v2",
+            "PITCHAPI_API_KEY": "pk_test_synthetic",
+        }
+        # 1. Backfill (--lanes backfill --calc-work off): MUST open ONLY collect conn, NEVER V2_CALC_DATABASE_URL.
+        opened_bf = []
+        with patch.dict(os.environ, env, clear=True), \
+             patch.object(worker_mod, "connect", side_effect=lambda d: (opened_bf.append(d), FakeConn())[1]), \
+             patch.object(worker_mod.Worker, "run", return_value=0):
+            rc = worker_mod.main(["--lanes", "backfill", "--calc-work", "off"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(opened_bf, [env["V2_DATABASE_URL"]], "F11: backfill --calc-work off must NOT open calc_conn")
+
+        # 2. Collector with --side-work off --calc-work off: MUST open ONLY collect conn, NEVER V2_CALC_DATABASE_URL.
+        opened_off = []
+        with patch.dict(os.environ, env, clear=True), \
+             patch.object(worker_mod, "connect", side_effect=lambda d: (opened_off.append(d), FakeConn())[1]), \
+             patch.object(worker_mod.Worker, "run", return_value=0):
+            rc = worker_mod.main(["--lanes", "score", "--side-work", "off", "--calc-work", "off"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(opened_off, [env["V2_DATABASE_URL"]], "F11: --side-work off --calc-work off must NOT open calc_conn")
+
+        # 3. DailyTask (--side-work once --calc-work off --transfermarkt off) when advisory lock IS acquired:
+        #    MUST still open calc_conn because daily() writes agg.* as vega_v2_calc!
+        opened_daily = []
+        with patch.dict(os.environ, env, clear=True), \
+             patch.object(worker_mod, "connect", side_effect=lambda d: (opened_daily.append(d), FakeConn())[1]), \
+             patch.object(worker_mod, "run_daily_once", return_value="ok"):
+            rc = worker_mod.main(["--lanes", "score,details,reference", "--side-work", "once", "--calc-work", "off", "--transfermarkt", "off"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(opened_daily, [env["V2_DATABASE_URL"], env["V2_CALC_DATABASE_URL"]], "unlocked DailyTask still needs calc_conn for daily() agg writes")
 
 
 if __name__ == "__main__":

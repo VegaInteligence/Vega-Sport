@@ -248,6 +248,7 @@ MIGRATE_ROUNDS=${MIGRATE_WAIT_ROUNDS:-6}
 case "$MIGRATE_ROUNDS" in [1-9]|[1-9][0-9]) ;; *) echo "MIGRATE_WAIT_ROUNDS is 1 to 99" >&2; exit 1 ;; esac
 case "${BACKFILL_DESIRED_COUNT:-}" in ""|0|1) ;; *) echo "BACKFILL_DESIRED_COUNT is 0 or 1" >&2; exit 1 ;; esac
 case "${WAF_PROBES:-}" in ""|auto|on|off) ;; *) echo "WAF_PROBES is auto, on or off" >&2; exit 1 ;; esac
+case "${PANNA_SCHEDULE_STATE:-}" in ""|DISABLED|ENABLED) ;; *) echo "PANNA_SCHEDULE_STATE is DISABLED or ENABLED" >&2; exit 1 ;; esac
 # GH348 (Astra P2-09, Fable P2-5): validate live parameters strictly as bounded whole numbers / allowed enums before any AWS call.
 case "${LIVE_PROVIDER:-}" in ""|pitchapi) ;; *) echo "LIVE_PROVIDER is empty or pitchapi" >&2; exit 1 ;; esac
 case "${LIVE_EXPOSURE:-}" in ""|off|public) ;; *) echo "LIVE_EXPOSURE is off or public" >&2; exit 1 ;; esac
@@ -275,6 +276,7 @@ if [ "$COMPONENTS" = worker ] || [ "$COMPONENTS" = api ] || [ "$COMPONENTS" = al
   asked=
   [ "${IMPORT_ARCHIVES:-false}" = true ] && asked+=" IMPORT_ARCHIVES=true (the archive import);"
   [ -n "${BACKFILL_DESIRED_COUNT:-}" ] && asked+=" BACKFILL_DESIRED_COUNT (the backfill keeps the stack's count);"
+  [ -n "${PANNA_SCHEDULE_STATE:-}" ] && asked+=" PANNA_SCHEDULE_STATE (the PannaData schedule);"
   [ "$COMPONENTS" != api ] && [ -n "${WAF_MODE:-}" ] && asked+=" WAF_MODE (the web ACL);"
   [ "$COMPONENTS" != api ] && [ -n "${WAF_PROBES:-}" ] && asked+=" WAF_PROBES (the web ACL);"
   [ "$COMPONENTS" != worker ] && [ "$COUNT" != keep ] && asked+=" WORKER_DESIRED_COUNT=$COUNT (the worker keeps the stack's count);"
@@ -850,7 +852,11 @@ on_exit() {
     if [ "$STATE_PHASE" = stopped ] && restorable; then
       if still_ours; then
         echo "deploy: failed with the worker and the backfill stopped, their image and template unchanged on the stack: restoring them (worker $STATE_BEFORE_WORKER, backfill $STATE_BEFORE_BACKFILL, image $STATE_BEFORE_IMAGE)"
-        if previous_template DesiredCount="$STATE_BEFORE_WORKER" BackfillDesiredCount="$STATE_BEFORE_BACKFILL"; then
+        local restore_extra=()
+        if [ -n "${CUR_PANNA_SCHEDULE:-}" ] && worker_has_param PannaScheduleState; then
+          restore_extra=(PannaScheduleState="$CUR_PANNA_SCHEDULE")
+        fi
+        if previous_template DesiredCount="$STATE_BEFORE_WORKER" BackfillDesiredCount="$STATE_BEFORE_BACKFILL" ${restore_extra[@]+"${restore_extra[@]}"}; then
           release_state --done || true
         else
           echo "deploy: they could not be restored: they stay stopped, and the next Deploy restores them (worker $STATE_BEFORE_WORKER, backfill $STATE_BEFORE_BACKFILL)"
@@ -981,7 +987,7 @@ case "$COMPONENTS" in
   alerts) STACKS="vega-v2-alerts:$AWS_REGION vega-v2-alerts-edge:us-east-1" ;;
 esac
 reconcile
-CUR_IMAGE= CUR_COUNT=0 CUR_BACKFILL=0 CUR_SECRETS= CUR_DIGEST= CUR_TASK_IMAGE= CUR_ACCOUNT= CUR_PANNA=
+CUR_IMAGE= CUR_COUNT=0 CUR_BACKFILL=0 CUR_SECRETS= CUR_DIGEST= CUR_TASK_IMAGE= CUR_ACCOUNT= CUR_PANNA= CUR_PANNA_SCHEDULE=
 if [ -n "$WORKER_STACK" ]; then
   call cloudformation describe-stacks --stack-name vega-v2-worker --query 'Stacks[0].Parameters[].ParameterKey' --output text ||
     { echo "deploy: the stack vega-v2-worker could not be read ($AWS_CODE): nothing is changed" >&2; exit 1; }
@@ -990,6 +996,9 @@ if [ -n "$WORKER_STACK" ]; then
   CUR_SECRETS=$(worker_param SecretsRevision) CUR_DIGEST=$(worker_param TemplateDigest)
   if [ "$COMPONENTS" = all ]; then
     CUR_TASK_IMAGE=$(worker_param TaskImageTag) CUR_ACCOUNT=$(worker_param Account) CUR_PANNA=$(worker_param Panna)
+    if worker_has_param PannaScheduleState; then
+      CUR_PANNA_SCHEDULE=$(worker_param PannaScheduleState)
+    fi
   fi
 fi
 # The repository, and the release bucket beside it, as they are before any change (GH157-d, GH157-s): a first install
@@ -1159,6 +1168,8 @@ elif [ "$COMPONENTS" = alerts ]; then
   [ "$account_param" = true ] && account_on=(Account=true)
   panna_param=$(worker_param Panna)
   [ -n "$panna_param" ] && panna_on=(Panna="$panna_param")
+  panna_sched=$(worker_param PannaScheduleState)
+  PANNA_SCHEDULE=DISABLED; [ "$panna_sched" = ENABLED ] && PANNA_SCHEDULE=ENABLED
   media=$(output vega-v2-api ApiOrigin)
   dist_id=$(output vega-v2-api DistributionId)
   if [ -z "$media" ] || [ "$media" = None ] || [ -z "$dist_id" ] || [ "$dist_id" = None ]; then
@@ -1197,6 +1208,9 @@ if [ -z "$BACKFILL" ]; then
   else BACKFILL=${CUR_BACKFILL:-0}; fi
   case "$BACKFILL" in 0|1) ;; *) BACKFILL=0 ;; esac
 fi
+# Track A F12: preserve deployed PannaScheduleState unless PANNA_SCHEDULE_STATE overrides (default DISABLED).
+PANNA_SCHEDULE=${PANNA_SCHEDULE_STATE:-${CUR_PANNA_SCHEDULE:-DISABLED}}
+case "$PANNA_SCHEDULE" in DISABLED|ENABLED) ;; *) PANNA_SCHEDULE=DISABLED ;; esac
 # Only a fresh database can opt out of the origin reads, and only before its first publication.
 public_read_flags=()
 if [ -z "$WORKER_STACK" ] && [ "$REPO" = absent ]; then
@@ -1236,7 +1250,7 @@ if [ "$REPO" = absent ] && [ -z "$WORKER_STACK" ]; then
   echo "a first install: the worker stack creates the repository and the buckets, the worker and the backfill at 0"
   hold_state
   stack vega-v2-worker worker.yaml --capabilities CAPABILITY_IAM \
-    --parameter-overrides ImageTag="$IMAGE" TaskImageTag="$IMAGE" DesiredCount=0 BackfillDesiredCount=0 "${worker[@]}"
+    --parameter-overrides ImageTag="$IMAGE" TaskImageTag="$IMAGE" DesiredCount=0 BackfillDesiredCount=0 PannaScheduleState=DISABLED "${worker[@]}"
   FRESH=true
 elif [ "$REPO" = absent ]; then
   echo "deploy: the repository vega-v2-worker does not exist while the stack vega-v2-worker does: the owner recreates it (infra/aws/README.md); nothing is stopped" >&2
@@ -1576,6 +1590,12 @@ quiesce_daily_tasks() {
   poll_s=${DAILY_STOP_POLL_SECONDS:-5}
   wait_ecs_family_stopped vega-v2-daily "$wait_s" "$poll_s" "daily task" hold || exit 1
 }
+quiesce_panna_sync_tasks() {
+  local wait_s poll_s
+  wait_s=${PANNA_STOP_WAIT_SECONDS:-$(( ${MIGRATE_ROUNDS:-6} * 600 ))}
+  poll_s=${PANNA_STOP_POLL_SECONDS:-5}
+  wait_ecs_family_stopped vega-v2-panna-sync "$wait_s" "$poll_s" "panna sync task" hold || exit 1
+}
 disable_live_stack() {
   local live_keys cur_provider params=() key
   if ! call cloudformation describe-stacks --stack-name vega-v2-live --query 'Stacks[0].Parameters[].ParameterKey' --output text; then
@@ -1625,9 +1645,11 @@ if [ "$STOP" = true ]; then
   else
     set_state changed=true
   fi
+  echo "deploy: disabling vega-v2-panna-daily schedule before blocking migrations (was ${CUR_PANNA_SCHEDULE:-DISABLED}, target $PANNA_SCHEDULE)"
   stack vega-v2-worker worker.yaml --capabilities CAPABILITY_IAM \
-    --parameter-overrides ImageTag="$IMAGE" TaskImageTag="$IMAGE" DesiredCount=0 BackfillDesiredCount=0 "${worker[@]}"
+    --parameter-overrides ImageTag="$IMAGE" TaskImageTag="$IMAGE" DesiredCount=0 BackfillDesiredCount=0 PannaScheduleState=DISABLED "${worker[@]}"
   quiesce_daily_tasks
+  quiesce_panna_sync_tasks
   if [ "$FRESH" = false ]; then
     disable_live_stack
     wait_live_ingestor_stopped
@@ -1637,10 +1659,10 @@ if [ "$STOP" = true ]; then
   [ "$MIGRATE_CODE" = 0 ] || { echo "deploy: the migrations failed (exit $MIGRATE_CODE)" >&2; exit 1; }
   set_state unsafe=false
 fi
-echo "== 5. Worker: $COUNT task(s); backfill: $BACKFILL task(s), on image $IMAGE"
+echo "== 5. Worker: $COUNT task(s); backfill: $BACKFILL task(s); panna schedule: $PANNA_SCHEDULE, on image $IMAGE"
 hold_state
 stack vega-v2-worker worker.yaml --capabilities CAPABILITY_IAM \
-  --parameter-overrides ImageTag="$IMAGE" TaskImageTag="$IMAGE" DesiredCount="$COUNT" BackfillDesiredCount="$BACKFILL" "${worker[@]}"
+  --parameter-overrides ImageTag="$IMAGE" TaskImageTag="$IMAGE" DesiredCount="$COUNT" BackfillDesiredCount="$BACKFILL" PannaScheduleState="$PANNA_SCHEDULE" "${worker[@]}"
 set_state phase=running before= changed=false unsafe=false
 fi
 deploy_live_stack() {
@@ -1796,6 +1818,7 @@ fi
 watch_worker=true; [ "$COUNT" = 0 ] && watch_worker=false
 watch_backfill=true; [ "$BACKFILL" = 0 ] && watch_backfill=false
 watch_live=false; [ -n "${LIVE_PROVIDER:-}" ] && watch_live=true
+watch_panna_sync=false; [ "${PANNA_SCHEDULE:-DISABLED}" = ENABLED ] && watch_panna_sync=true
 dist_id=$(output vega-v2-api DistributionId)
 # Wave 2: deploy independent post-API stacks in parallel (edge-logs + alerts + alerts-edge; hold_state done in parent).
 wave2_dir=$(mktemp -d)
@@ -1813,7 +1836,7 @@ fi
 (
   trap - EXIT INT TERM HUP
   echo "== 10. Alerts: topic vega-v2-alerts and its alarms (here and in us-east-1)"
-stack vega-v2-alerts alerts.yaml --parameter-overrides AlertEmail="$alert_email" AlertEmail2="$alert_email2" WatchWorker="$watch_worker" WatchBackfill="$watch_backfill" WatchLive="$watch_live" \
+stack vega-v2-alerts alerts.yaml --parameter-overrides AlertEmail="$alert_email" AlertEmail2="$alert_email2" WatchWorker="$watch_worker" WatchBackfill="$watch_backfill" WatchLive="$watch_live" WatchPannaSync="$watch_panna_sync" \
   ${account_on[@]+"${account_on[@]}"} ${panna_on[@]+"${panna_on[@]}"}
 ) >"$wave2_dir/alerts.out" 2>"$wave2_dir/alerts.err" &
 pid_alerts=$!

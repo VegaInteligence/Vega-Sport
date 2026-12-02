@@ -952,6 +952,7 @@ class Ingestor:
                 if changed and not candidate.get("staging") and not self._should_stop(now):
                     if not self._lease_match(match, now):
                         continue
+                    status_changed = candidate.get("status") != prev_state_copy.get("status")
                     prev_rev = candidate.get("revision", 0)
                     candidate["lease_owner"] = self.owner
                     candidate["lease_until"] = (now + LEASE).timestamp()
@@ -969,6 +970,23 @@ class Ingestor:
                     self._states_cache[match] = dict(state)
                     for msg in logs_to_emit:
                         self.log(msg)
+                    if status_changed and not self._should_stop(now):
+                        self._publish_with_aliases(
+                            state,
+                            [{
+                                "match": match,
+                                "revision": state["revision"],
+                                "state": {
+                                    "status": state.get("status"),
+                                    "minute": state.get("minute"),
+                                    "minute_added": state.get("minute_added"),
+                                    "period": state.get("period"),
+                                    "home_score": state.get("home_score"),
+                                    "away_score": state.get("away_score"),
+                                    "finished_at": state.get("finished_at"),
+                                },
+                            }],
+                        )
                     if new_expiry is not None and new_expiry != state.get("children_expires_at"):
                         self._propagate_expiry(state, new_expiry, now)
                 else:
@@ -1353,23 +1371,31 @@ class Ingestor:
             return
         prev_state_copy = dict(state)
         prev_rev = state.get("revision", 0)
-        state["lease_owner"] = self.owner
-        state["lease_until"] = (now + LEASE).timestamp()
-        state.update(
+        candidate = dict(state)
+        candidate["lease_owner"] = self.owner
+        candidate["lease_until"] = (now + LEASE).timestamp()
+        candidate.update(
             status="finished",
             live_finalized=True,
             forced_finish=True,
-            finished_at=state.get("finished_at") or _iso(now),
+            finished_at=candidate.get("finished_at") or _iso(now),
             revision=prev_rev + 1,
             updated_at=_iso(now),
         )
-        self.store.write_round(
-            state,
-            [],
-            [],
-            prev_state=prev_state_copy,
-            **self._fenced_kwargs(state=state, now=now, prev_revision=prev_rev),
-        )
+        try:
+            self.store.write_round(
+                candidate,
+                [],
+                [],
+                prev_state=prev_state_copy,
+                before_chunk=self._guard_chunk,
+                **self._fenced_kwargs(state=candidate, now=now, prev_revision=prev_rev),
+            )
+        except _StopWriteError:
+            self._evict_match(match)
+            return
+        state.clear()
+        state.update(candidate)
         self._states_cache[match] = dict(state)
         self.log(f"live provider={self.adapter.name} match={match} outcome=forced_finish")
 
@@ -1379,16 +1405,24 @@ class Ingestor:
             return
         prev_state_copy = dict(state)
         prev_rev = state.get("revision", 0)
-        state["lease_owner"] = self.owner
-        state["lease_until"] = (now + LEASE).timestamp()
-        state.update(live_finalized=True, revision=prev_rev + 1, updated_at=_iso(now))
-        self.store.write_round(
-            state,
-            [],
-            [],
-            prev_state=prev_state_copy,
-            **self._fenced_kwargs(state=state, now=now, prev_revision=prev_rev),
-        )
+        candidate = dict(state)
+        candidate["lease_owner"] = self.owner
+        candidate["lease_until"] = (now + LEASE).timestamp()
+        candidate.update(live_finalized=True, revision=prev_rev + 1, updated_at=_iso(now))
+        try:
+            self.store.write_round(
+                candidate,
+                [],
+                [],
+                prev_state=prev_state_copy,
+                before_chunk=self._guard_chunk,
+                **self._fenced_kwargs(state=candidate, now=now, prev_revision=prev_rev),
+            )
+        except _StopWriteError:
+            self._evict_match(match)
+            return
+        state.clear()
+        state.update(candidate)
         self._states_cache[match] = dict(state)
 
     def track(self, now, *, states=None):
@@ -1551,10 +1585,15 @@ class Ingestor:
         prev_scores = {"home": state.get("home_score"), "away": state.get("away_score")}
         new_scores = {"home": new_home, "away": new_away}
 
-        # Track unresolved score drops across frames (P1-10).
+        # Track unresolved score drops across frames (P1-10, Track A Live P2: include fresh dated final live=False frames).
         raw_drops = state.get("unresolved_score_drop") if isinstance(state.get("unresolved_score_drop"), dict) else {}
         pending_drops = {"home": int(raw_drops.get("home", 0) or 0), "away": int(raw_drops.get("away", 0) or 0)}
-        if snap.is_live is True and snap.is_stale is False and snap.fetched_at is not None and (prev_fetched is None or snap.fetched_at > prev_fetched):
+        fresh_dated = (
+            snap.is_stale is False
+            and snap.fetched_at is not None
+            and (prev_fetched is None or snap.fetched_at > prev_fetched)
+        )
+        if fresh_dated and (snap.is_live is True or snap.status == "finished"):
             for side in ("home", "away"):
                 ps, ns = prev_scores.get(side), new_scores.get(side)
                 if ps is not None and ns is not None:
@@ -1817,69 +1856,73 @@ class Ingestor:
         # Tier 5: Disappearance handling & authoritative phantom cleanup (ALL strict preconditions required!).
         soft_removed = False
         tombstone_ttl = max(1, int(now.timestamp()) - 60)
-        can_check_disappearance = (
-            snap.is_live is True
-            and snap.is_stale is False
-            and snap.fetched_at is not None
-            and (prev_fetched is None or snap.fetched_at > prev_fetched)
+        can_check_goal_disappearance = (
+            fresh_dated
+            and (snap.is_live is True or (snap.status == "finished" and any(pending_drops.values())))
             and not (len(snap.events) == 0 and ((new_home or 0) + (new_away or 0)) > 0)
         )
-        if can_check_disappearance:
+        can_check_card_disappearance = (
+            fresh_dated
+            and snap.is_live is True
+            and len(snap.events) > 0
+        )
+        if can_check_goal_disappearance or can_check_card_disappearance:
             unmatched_stored = [st for st in active_stored if st["seq"] not in matched_seq]
             cancelled_seqs = set()
 
             # 5a. Goals (VAR cancellation): ONLY when pending_drops[side] > 0 AND frame carries complete goal evidence!
-            for side in ("home", "away"):
-                team_pub = teams.get(side)
-                ns = new_scores.get(side)
-                if team_pub is None or ns is None:
-                    continue
-                inc_side_goals = sum(
-                    1 for inc in incoming
-                    if inc["_idx"] not in suppressed_inc
-                    and inc["event_type"] in GOAL_TYPES and inc.get("period") != "penalties" and inc.get("team_id") == team_pub
-                )
-                vanished_goals = sorted(
-                    (
-                        st for st in unmatched_stored
-                        if st["event_type"] in GOAL_TYPES and st.get("period") != "penalties" and st.get("team_id") == team_pub
-                    ),
-                    key=lambda e: (e.get("minute") if e.get("minute") is not None else -1, e["seq"]),
-                    reverse=True,
-                )
-                need_cancel = pending_drops[side]
-                if need_cancel > 0 and inc_side_goals == ns and vanished_goals:
-                    to_cancel = vanished_goals[:need_cancel]
-                    for st in to_cancel:
-                        cancelled = dict(st)
-                        cancelled["generation"] = gen
-                        cancelled["is_cancelled"] = True
-                        cancelled["received_at"] = _iso(now)
-                        cancelled["expires_at"] = state["expires_at"]
-                        mutated.append(cancelled)
-                        cancelled_seqs.add(st["seq"])
-                    pending_drops[side] = max(0, need_cancel - len(to_cancel))
+            if can_check_goal_disappearance:
+                for side in ("home", "away"):
+                    team_pub = teams.get(side)
+                    ns = new_scores.get(side)
+                    if team_pub is None or ns is None:
+                        continue
+                    inc_side_goals = sum(
+                        1 for inc in incoming
+                        if inc["_idx"] not in suppressed_inc
+                        and inc["event_type"] in GOAL_TYPES and inc.get("period") != "penalties" and inc.get("team_id") == team_pub
+                    )
+                    vanished_goals = sorted(
+                        (
+                            st for st in unmatched_stored
+                            if st["event_type"] in GOAL_TYPES and st.get("period") != "penalties" and st.get("team_id") == team_pub
+                        ),
+                        key=lambda e: (e.get("minute") if e.get("minute") is not None else -1, e["seq"]),
+                        reverse=True,
+                    )
+                    need_cancel = pending_drops[side]
+                    if need_cancel > 0 and inc_side_goals == ns and vanished_goals:
+                        to_cancel = vanished_goals[:need_cancel]
+                        for st in to_cancel:
+                            cancelled = dict(st)
+                            cancelled["generation"] = gen
+                            cancelled["is_cancelled"] = True
+                            cancelled["received_at"] = _iso(now)
+                            cancelled["expires_at"] = state["expires_at"]
+                            mutated.append(cancelled)
+                            cancelled_seqs.add(st["seq"])
+                        pending_drops[side] = max(0, need_cancel - len(to_cancel))
 
-                # 5a-ii. Authoritative phantom cleanup (Fable P2-1 + Astra P1-12): ONLY remove excess unmatched phantom
-                # stored goals when the stored ledger ITSELF already had more active goals than `ns` (NEVER let a
-                # partial frame delete a valid established scorer when `active_side_goal_count <= ns`!).
-                rem_unmatched_goals = [st for st in vanished_goals if st["seq"] not in cancelled_seqs]
-                if pending_drops[side] == 0 and inc_side_goals == ns and rem_unmatched_goals and active_side_goal_count[side] > ns:
-                    excess = active_side_goal_count[side] - ns
-                    if excess > 0:
-                        phantoms = sorted(rem_unmatched_goals, key=lambda e: e["seq"])[:excess]
-                        for st in phantoms:
-                            tomb = dict(st)
-                            tomb["generation"] = gen
-                            tomb["is_cancelled"] = False
-                            tomb["removed"] = True
-                            tomb["expires_at"] = tombstone_ttl
-                            tomb["received_at"] = _iso(now)
-                            mutated.append(tomb)
-                            soft_removed = True
+                    # 5a-ii. Authoritative phantom cleanup (Fable P2-1 + Astra P1-12): ONLY remove excess unmatched phantom
+                    # stored goals when the stored ledger ITSELF already had more active goals than `ns` (NEVER let a
+                    # partial frame delete a valid established scorer when `active_side_goal_count <= ns`!).
+                    rem_unmatched_goals = [st for st in vanished_goals if st["seq"] not in cancelled_seqs]
+                    if snap.is_live is True and pending_drops[side] == 0 and inc_side_goals == ns and rem_unmatched_goals and active_side_goal_count[side] > ns:
+                        excess = active_side_goal_count[side] - ns
+                        if excess > 0:
+                            phantoms = sorted(rem_unmatched_goals, key=lambda e: e["seq"])[:excess]
+                            for st in phantoms:
+                                tomb = dict(st)
+                                tomb["generation"] = gen
+                                tomb["is_cancelled"] = False
+                                tomb["removed"] = True
+                                tomb["expires_at"] = tombstone_ttl
+                                tomb["received_at"] = _iso(now)
+                                mutated.append(tomb)
+                                soft_removed = True
 
             # 5b. Cards & Substitutions: NEVER set is_cancelled=True! Track absences by DISTINCT fetched_at ISO (Fable P1-2)!
-            if len(snap.events) > 0:
+            if can_check_card_disappearance:
                 frame_iso = _iso(snap.fetched_at)
                 for st in unmatched_stored:
                     if st["event_type"] in GOAL_TYPES:
@@ -2316,9 +2359,9 @@ class Ingestor:
             pub.update({("player", p): public_id(conn, "player", p, "p") for _, _, p in (view or {}).get("goals", []) if p})
             return pub
 
-        # 1. Serialized, lock-protected & ownership-fenced Postgres reconciliation (Astra P1-10)!
+        # 1. Serialized, lock-protected & ownership-fenced Postgres reconciliation (Astra P1-10, Track A P1-4/F10)!
         try:
-            view, families, settled, should_complete, check_key, need_discrepancy_check = handoff.reconcile_locked(
+            view, families, settled, should_complete, check_key, need_discrepancy_check, audit_info = handoff.reconcile_locked(
                 self.conn,
                 match_id,
                 state["provider"],
@@ -2328,6 +2371,7 @@ class Ingestor:
                 verify_owner=_verify,
                 public_resolver=_resolve_public,
                 log=self.log,
+                return_audit=True,
             )
         except _StopWriteError:
             self._evict_match(match)
@@ -2341,7 +2385,19 @@ class Ingestor:
         elif view is not None and view.get("status") == "finished" and state.get("status") != "finished":
             core_settled_status = "finished"
 
-        if families_changed or should_complete or need_discrepancy_check or core_settled_status:
+        new_audit = None
+        audit_changed = False
+        if audit_info.get("evaluated") and audit_info.get("comparison") is not None:
+            new_audit = handoff.merge_audit_history(
+                state.get("handoff_audit"),
+                audit_info["comparison"],
+                check_key=check_key,
+                now_iso=_iso(now),
+                resolved_rows=audit_info.get("resolved_rows") or (),
+            )
+            audit_changed = new_audit != state.get("handoff_audit")
+
+        if families_changed or should_complete or need_discrepancy_check or core_settled_status or audit_changed:
             if self._should_stop():
                 return
             prev_state_copy = dict(state)
@@ -2353,10 +2409,14 @@ class Ingestor:
             if core_settled_status:
                 candidate["status"] = core_settled_status
                 candidate["live_finalized"] = True
+                if core_settled_status == "finished" and not candidate.get("finished_at"):
+                    candidate["finished_at"] = _iso(now)
             if should_complete:
                 candidate["core_complete_at"] = _iso(now)
             if check_key is not None and not candidate.get("forced_finish"):
                 candidate["discrepancy_checked_key"] = check_key
+            if new_audit is not None:
+                candidate["handoff_audit"] = new_audit
             try:
                 self.store.write_round(
                     candidate,
@@ -2374,8 +2434,40 @@ class Ingestor:
             if should_complete:
                 self._handoff_next_check[match] = now + timedelta(seconds=HANDOFF_CHECK_INTERVAL)
             self._states_cache[match] = dict(state)
-            if (families_changed or should_complete) and not self._should_stop():
-                self._publish_with_aliases(state, [{"match": match, "revision": revision, "families": families}])
+            if (families_changed or should_complete or core_settled_status) and not self._should_stop():
+                payload = {"match": match, "revision": revision, "families": families}
+                if core_settled_status or (should_complete and state.get("status") == "abandoned"):
+                    payload["state"] = {
+                        "status": state.get("status"),
+                        "minute": state.get("minute"),
+                        "minute_added": state.get("minute_added"),
+                        "period": state.get("period"),
+                        "home_score": state.get("home_score"),
+                        "away_score": state.get("away_score"),
+                        "finished_at": state.get("finished_at"),
+                    }
+                self._publish_with_aliases(state, [payload])
+
+        # Persist idempotent daily discovery->comparison funnel aggregate (Track A P1-4 / F10).
+        if audit_info.get("evaluated") and audit_info.get("comparison") is not None and hasattr(self.store, "record_handoff_funnel"):
+            comp = audit_info["comparison"]
+            utc_day = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
+            try:
+                self.store.record_handoff_funnel(
+                    state["provider"],
+                    utc_day,
+                    match,
+                    eligible=comp["eligible"],
+                    compared=comp["compared"],
+                    matched=comp["matched"],
+                    mismatched=comp["mismatched"],
+                    skipped_reasons=comp["skipped_reasons"],
+                    mismatch_count=len(comp["discrepancies"]),
+                    resolved_count=len(audit_info.get("resolved_rows") or ()),
+                    now=now.timestamp(),
+                )
+            except Exception as err:
+                self.log(f"live provider={state['provider']} match={match} outcome=handoff_funnel_write_error error={type(err).__name__}")
 
         # 3. Idempotent child-first TTL propagation (tracked via children_expires_at).
         if state.get("core_complete_at"):

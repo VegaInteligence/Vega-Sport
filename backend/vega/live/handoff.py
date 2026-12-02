@@ -157,27 +157,73 @@ def _goal_sort_key(event):
     )
 
 
-def discrepancies(state, events, view, public=None, *, log=None):
-    """[(field, live value, final value)] where the live feed and core disagree.
+def evaluate_comparison(state, events, view, public=None, *, log=None):
+    """Evaluate live-vs-core comparison and return structured funnel telemetry + discrepancies (Track A P1-4 / F10).
 
-    Cancelled goals and shootout kicks (`period == "penalties"`) are excluded; live goals are
-    sorted chronologically before comparison. Opta shootout rows stored under non-`penalties`
-    periods are guarded safely.
+    Preserves all PL-24 guards (half-null scores, chronological goal sorting, Opta shootout ambiguity,
+    and forced_finish suppression) while exposing explicit eligible/compared/matched/skipped denominators.
     """
     public = public or {}
     out = []
+    compared_families = []
+    matched_fields = []
+    skipped_reasons = []
+
+    def _skip(reason):
+        if reason not in skipped_reasons:
+            skipped_reasons.append(reason)
+
     if view is None:
-        return out
-    if (
+        _skip("no_core_view")
+        return {
+            "eligible": False,
+            "compared": False,
+            "matched": False,
+            "mismatched": False,
+            "compared_families": compared_families,
+            "skipped_reasons": skipped_reasons,
+            "discrepancies": out,
+            "matched_fields": matched_fields,
+            "mismatched_fields": [],
+        }
+
+    eligible = bool(
         view["score"] is not None
-        and state.get("home_score") is not None
-        and state.get("away_score") is not None
-    ):
+        or view["events"]
+        or view.get("status") in SETTLED_STATUSES
+        or state.get("forced_finish")
+    )
+
+    if state.get("forced_finish"):
+        _skip("forced_finish")
+        return {
+            "eligible": eligible,
+            "compared": False,
+            "matched": False,
+            "mismatched": False,
+            "compared_families": compared_families,
+            "skipped_reasons": skipped_reasons,
+            "discrepancies": out,
+            "matched_fields": matched_fields,
+            "mismatched_fields": [],
+        }
+
+    if view["score"] is None:
+        _skip("score_unavailable")
+    elif state.get("home_score") is None or state.get("away_score") is None:
+        _skip("missing_live_score")
+    else:
+        compared_families.append("score")
         live = f"{state['home_score']}-{state['away_score']}"
         final = f"{view['score'][0]}-{view['score'][1]}"
         if live != final:
             out.append(("score", live, final))
-    if view["events"]:
+        else:
+            matched_fields.append("score")
+
+    if not view["events"]:
+        _skip("events_unavailable")
+    else:
         # Opta shootout guard (panna/ingest.py assigns first_half/second_half to shootout kicks):
         # if penalty_score is set and core goal rows exceed regulation/ET score sum, skip ambiguous goal comparison.
         if (
@@ -185,30 +231,125 @@ def discrepancies(state, events, view, public=None, *, log=None):
             and view.get("score") is not None
             and len(view["goals"]) > (view["score"][0] + view["score"][1])
         ):
+            _skip("shootout_ambiguous")
             if log:
                 log(f"live match={state.get('match')} outcome=goal_comparison_skipped_shootout_ambiguous")
-            return out
-        live_goals = sorted(
-            (
-                e
-                for e in events
-                if e.get("event_type") in GOAL_TYPES
-                and not e.get("is_cancelled")
-                and e.get("period") != "penalties"
-            ),
-            key=_goal_sort_key,
-        )
-        if len(live_goals) != len(view["goals"]):
-            out.append(("goals", str(len(live_goals)), str(len(view["goals"]))))
         else:
-            for n, (live, (team, minute, player_id)) in enumerate(zip(live_goals, view["goals"]), 1):
-                final_team = public.get(("team", team))
-                if live.get("team_id") and final_team and live["team_id"] != final_team:
-                    out.append((f"goal:{n}:team", live["team_id"], final_team))
-                final_player = public.get(("player", player_id))
-                if live.get("player_id") and final_player and live["player_id"] != final_player:
-                    out.append((f"goal:{n}:scorer", live["player_id"], final_player))
-    return out
+            compared_families.append("events")
+            event_mismatches_before = len(out)
+            live_goals = sorted(
+                (
+                    e
+                    for e in events
+                    if e.get("event_type") in GOAL_TYPES
+                    and not e.get("is_cancelled")
+                    and e.get("period") != "penalties"
+                ),
+                key=_goal_sort_key,
+            )
+            if len(live_goals) != len(view["goals"]):
+                out.append(("goals", str(len(live_goals)), str(len(view["goals"]))))
+            else:
+                for n, (live, (team, minute, player_id)) in enumerate(zip(live_goals, view["goals"]), 1):
+                    final_team = public.get(("team", team))
+                    if live.get("team_id") and final_team and live["team_id"] != final_team:
+                        out.append((f"goal:{n}:team", live["team_id"], final_team))
+                    final_player = public.get(("player", player_id))
+                    if live.get("player_id") and final_player and live["player_id"] != final_player:
+                        out.append((f"goal:{n}:scorer", live["player_id"], final_player))
+            if len(out) == event_mismatches_before:
+                matched_fields.append("goals")
+
+    compared = bool(compared_families)
+    mismatched = bool(out)
+    return {
+        "eligible": eligible,
+        "compared": compared,
+        "matched": compared and not mismatched,
+        "mismatched": mismatched,
+        "compared_families": compared_families,
+        "skipped_reasons": skipped_reasons,
+        "discrepancies": out,
+        "matched_fields": matched_fields,
+        "mismatched_fields": [f for f, _, _ in out],
+    }
+
+
+def discrepancies(state, events, view, public=None, *, log=None):
+    """[(field, live value, final value)] where the live feed and core disagree.
+
+    Cancelled goals and shootout kicks (`period == "penalties"`) are excluded; live goals are
+    sorted chronologically before comparison. Opta shootout rows stored under non-`penalties`
+    periods are guarded safely.
+    """
+    return evaluate_comparison(state, events, view, public, log=log)["discrepancies"]
+
+
+def merge_audit_history(prev_audit, comparison, *, check_key, now_iso, resolved_rows=(), max_history=50):
+    """Build updated per-match handoff_audit dict preserving append-only detected & resolved mismatch history (F10)."""
+    prev = dict(prev_audit) if isinstance(prev_audit, dict) else {}
+    prev_active = dict(prev.get("active_mismatches") or {})
+    history = [dict(h) for h in (prev.get("mismatch_history") or []) if isinstance(h, dict)]
+
+    cur_active = {
+        field: {"live_value": live_val, "final_value": final_val}
+        for field, live_val, final_val in comparison.get("discrepancies", ())
+    }
+
+    # Record newly detected or value-changed mismatches.
+    for field, live_val, final_val in comparison.get("discrepancies", ()):
+        prior = prev_active.get(field)
+        if prior is None or prior.get("live_value") != live_val or prior.get("final_value") != final_val:
+            history.append(
+                {
+                    "at": now_iso,
+                    "check_key": check_key,
+                    "status": "detected",
+                    "field": field,
+                    "live_value": live_val,
+                    "final_value": final_val,
+                }
+            )
+
+    # Record resolved mismatches (from Postgres DELETE ... RETURNING or diff vs prev_active).
+    resolved_by_field = {}
+    for field, live_val, final_val in resolved_rows or ():
+        if field not in cur_active:
+            resolved_by_field[field] = (live_val, final_val)
+    for field, prior in prev_active.items():
+        if field not in cur_active and field not in resolved_by_field:
+            resolved_by_field[field] = (prior.get("live_value"), prior.get("final_value"))
+    for field in sorted(resolved_by_field):
+        lv, fv = resolved_by_field[field]
+        history.append(
+            {
+                "at": now_iso,
+                "check_key": check_key,
+                "status": "resolved",
+                "field": field,
+                "live_value": lv,
+                "final_value": fv,
+            }
+        )
+
+    if len(history) > max_history:
+        history = history[-max_history:]
+
+    checks_run = int(prev.get("checks_run", 0) or 0) + (0 if prev.get("last_check_key") == check_key else 1)
+    return {
+        "eligible": bool(comparison.get("eligible")),
+        "compared": bool(comparison.get("compared")),
+        "matched": bool(comparison.get("matched")),
+        "mismatched": bool(comparison.get("mismatched")),
+        "compared_families": list(comparison.get("compared_families") or ()),
+        "skipped_reasons": list(comparison.get("skipped_reasons") or ()),
+        "matched_fields": list(comparison.get("matched_fields") or ()),
+        "checks_run": checks_run,
+        "last_check_key": check_key,
+        "last_checked_at": now_iso,
+        "active_mismatches": cur_active,
+        "mismatch_history": history,
+    }
 
 
 def compute_check_key(state_revision, view, fams):
@@ -239,6 +380,22 @@ def _apply_discrepancies_tx(conn, match_id, provider, found, now):
                  final_value=EXCLUDED.final_value, detected_at=EXCLUDED.detected_at""",
             (match_id, provider, field, live, final, now),
         )
+    if _is_postgres_conn(conn):
+        if fields:
+            cur = conn.execute(
+                """DELETE FROM ops.live_discrepancies
+                   WHERE match_id = %s AND provider = %s AND NOT (field = ANY(%s::text[]))
+                   RETURNING field, live_value, final_value""",
+                (match_id, provider, fields),
+            )
+        else:
+            cur = conn.execute(
+                """DELETE FROM ops.live_discrepancies
+                   WHERE match_id = %s AND provider = %s
+                   RETURNING field, live_value, final_value""",
+                (match_id, provider),
+            )
+        return [tuple(r) for r in (cur.fetchall() or [])]
     if fields:
         conn.execute(
             "DELETE FROM ops.live_discrepancies WHERE match_id = %s AND provider = %s AND NOT (field = ANY(%s::text[]))",
@@ -249,13 +406,14 @@ def _apply_discrepancies_tx(conn, match_id, provider, found, now):
             "DELETE FROM ops.live_discrepancies WHERE match_id = %s AND provider = %s",
             (match_id, provider),
         )
+    return []
 
 
 def reconcile_discrepancies(conn, match_id, provider, found, now):
     """Atomically upsert current discrepancies and delete obsolete fields resolved by later core edits."""
     _require_idle_connection(conn)
     with _tx_context(conn):
-        _apply_discrepancies_tx(conn, match_id, provider, found, now)
+        return _apply_discrepancies_tx(conn, match_id, provider, found, now)
 
 
 def reconcile_locked(
@@ -269,8 +427,9 @@ def reconcile_locked(
     verify_owner=None,
     public_resolver=None,
     log=None,
+    return_audit=False,
 ):
-    """Serialized per-match handoff reconciliation (Astra P1-10).
+    """Serialized per-match handoff reconciliation (Astra P1-10, Track A P1-4 / F10).
 
     Acquires a per-match PostgreSQL advisory transaction lock (`pg_advisory_xact_lock`),
     verifies live ownership BEFORE reading core, reads core + computes discrepancies from that
@@ -294,12 +453,36 @@ def reconcile_locked(
             and not state.get("forced_finish")
             and (fams != state.get("core_families") or should_complete or state.get("discrepancy_checked_key") is not None)
         )
+        audit_info = {"evaluated": False, "comparison": None, "resolved_rows": []}
         if need_discrepancy_check:
             public = public_resolver(conn, view) if public_resolver is not None else {}
-            found = discrepancies(state, events, view, public, log=log)
+            comparison = evaluate_comparison(state, events, view, public, log=log)
+            found = comparison["discrepancies"]
             if verify_owner is not None:
                 verify_owner()
-            _apply_discrepancies_tx(conn, match_id, provider, found, now)
+            resolved_rows = _apply_discrepancies_tx(conn, match_id, provider, found, now)
+            audit_info = {"evaluated": True, "comparison": comparison, "resolved_rows": resolved_rows}
+        elif return_audit and view is not None and (state.get("forced_finish") or settled) and (
+            should_complete or fams != state.get("core_families") or not state.get("core_complete_at")
+        ):
+            prev_audit = state.get("handoff_audit") if isinstance(state.get("handoff_audit"), dict) else {}
+            if prev_audit.get("last_check_key") != check_key:
+                comparison = evaluate_comparison(state, events, view, {}, log=None)
+                audit_info = {"evaluated": True, "comparison": comparison, "resolved_rows": []}
+
+        if audit_info["evaluated"] and log is not None:
+            comp = audit_info["comparison"]
+            fams_str = ",".join(comp["compared_families"]) or "none"
+            skip_str = ",".join(comp["skipped_reasons"]) or "none"
+            log(
+                f"live provider={provider} match={state.get('match')} outcome=handoff_comparison "
+                f"eligible={1 if comp['eligible'] else 0} compared={1 if comp['compared'] else 0} "
+                f"matched={1 if comp['matched'] else 0} mismatched={len(comp['discrepancies'])} "
+                f"families={fams_str} skipped={skip_str} resolved={len(audit_info['resolved_rows'])}"
+            )
+
+        if return_audit:
+            return view, fams, settled, should_complete, check_key, need_discrepancy_check, audit_info
         return view, fams, settled, should_complete, check_key, need_discrepancy_check
 
 

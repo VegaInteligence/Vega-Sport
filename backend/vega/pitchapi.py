@@ -458,6 +458,7 @@ class PitchClient:
                 "RESOURCE_NOT_FOUND",
                 "INVALID_PARAMETER",
                 "UNAUTHORIZED",
+                "SUBSCRIPTION_SUSPENDED",
                 "RATE_LIMIT_EXCEEDED",
                 "ANALYTICS_UNAVAILABLE",
                 "HALVES_UNAVAILABLE",
@@ -514,7 +515,7 @@ class PitchClient:
             if status == 429 and code == "DAILY_QUOTA_EXCEEDED":
                 emit(status, "DAILY_QUOTA_EXCEEDED", request_id)
                 raise PitchError("DAILY_QUOTA_EXCEEDED", status, shape, retry_after=raw_retry_after, quota=quota)
-            if status == 403 and code == "SUBSCRIPTION_SUSPENDED":
+            if status in (401, 403) and code == "SUBSCRIPTION_SUSPENDED":
                 emit(status, "SUBSCRIPTION_SUSPENDED", request_id)
                 raise PitchError("SUBSCRIPTION_SUSPENDED", status, shape, retry_after=raw_retry_after, quota=quota)
             if status == 429 and (self._own_interval > 0 or self._pacer is not None):
@@ -567,6 +568,7 @@ class PitchClient:
                         "RESOURCE_NOT_FOUND",
                         "INVALID_PARAMETER",
                         "UNAUTHORIZED",
+                        "SUBSCRIPTION_SUSPENDED",
                         "RATE_LIMIT_EXCEEDED",
                     )
                     else "PROVIDER_ERROR"
