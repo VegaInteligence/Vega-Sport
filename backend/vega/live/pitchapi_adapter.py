@@ -1407,6 +1407,13 @@ class PitchApiLiveAdapter(LiveAdapter):
         kickoff = _when(state.get("kickoff_at"))
         core_in_play = state.get("core_status") in ("in_play", "suspended")
         live_in_play = state.get("status") in ("in_play", "half_time")
+        # R6-P2-1: classify due quiet REST confirmations on open streams as Tier 1 (matching _is_priority_state()).
+        due_quiet_confirm = False
+        slot = self._streams.get(key)
+        if slot is not None and slot.state == "open":
+            conf = self._quiet_confirmation_at(slot, state)
+            if conf is not None and conf <= now:
+                due_quiet_confirm = True
         due = self.next_poll_at(
             state,
             now,
@@ -1422,7 +1429,7 @@ class PitchApiLiveAdapter(LiveAdapter):
             and (core_in_play or live_in_play or (kickoff is not None and now >= kickoff))
         ):
             tier = 0
-        elif (live_in_play or core_in_play) and not is_503:
+        elif (live_in_play or core_in_play or due_quiet_confirm) and not is_503:
             tier = 1
         elif not is_503:
             tier = 2
@@ -1548,7 +1555,7 @@ class PitchApiLiveAdapter(LiveAdapter):
             self._match_first_due.pop(key, None)
         return True
 
-    def _sync_quota_headers(self, quota, now, *, received_at=None):
+    def _sync_quota_headers(self, quota, now, *, received_at=None, persist_embargo=True):
         if not isinstance(quota, dict):
             return None
         remaining = quota.get("remaining")
@@ -1574,8 +1581,9 @@ class PitchApiLiveAdapter(LiveAdapter):
                 )
             except Exception as err:
                 self.log(f"live provider=pitchapi outcome=quota_telemetry_write_error error={type(err).__name__}")
-        # R4-P1-1: never trigger or extend an embargo on a reset-only (remaining is None) response!
-        if remaining is None:
+        # R4-P1-1 / R6-P1-2: never trigger or extend an embargo on a reset-only (remaining is None) response,
+        # or when DAILY_QUOTA_EXCEEDED handles its own embargo with Retry-After / superseded-window precedence!
+        if remaining is None or not persist_embargo:
             return recorded
         if isinstance(recorded, dict):
             rec_rst = recorded.get("provider_reset_at")
@@ -1643,7 +1651,19 @@ class PitchApiLiveAdapter(LiveAdapter):
         status = getattr(error, "status", None)
         receipt = received_at if received_at is not None else now
         quota = getattr(error, "quota", None)
-        recorded = self._sync_quota_headers(quota, now, received_at=receipt)
+        is_daily_quota = code == "DAILY_QUOTA_EXCEEDED"
+        sync_quota = quota
+        retry_s_daily = _clamp_nonneg_seconds(getattr(error, "retry_after", None), cap=86400.0) if is_daily_quota else None
+        if (
+            is_daily_quota
+            and isinstance(quota, dict)
+            and quota.get("reset_seconds") is None
+            and retry_s_daily is not None
+            and retry_s_daily > 0
+        ):
+            # R6-P1-2: carry Retry-After as reset_seconds when header omits X-Quota-Reset so telemetry never defaults to midnight!
+            sync_quota = {**quota, "reset_seconds": retry_s_daily}
+        recorded = self._sync_quota_headers(sync_quota, now, received_at=receipt, persist_embargo=not is_daily_quota)
 
         if code in ("UNAUTHORIZED", "SUBSCRIPTION_SUSPENDED") or status == 401:
             auth_code = code if code in ("UNAUTHORIZED", "SUBSCRIPTION_SUSPENDED") else "UNAUTHORIZED"
@@ -1651,25 +1671,34 @@ class PitchApiLiveAdapter(LiveAdapter):
             self.log(f"live provider=pitchapi fixture={key} outcome=auth_failed code={auth_code}")
             raise AuthFailedError(auth_code)
 
-        if code == "DAILY_QUOTA_EXCEEDED":
-            # R5-P1-5: clamp huge int retry_after before float(), honor short X-Quota-Reset from error.quota
-            # when retry_after is absent/non-positive (instead of inflating to midnight!), else exact 00:00:00Z!
-            retry_s = _clamp_nonneg_seconds(getattr(error, "retry_after", None), cap=86400.0)
+        if is_daily_quota:
+            # R5-P1-5 / R6-P1-2: clamp huge int retry_after before float(), honor Retry-After > 0 else accepted
+            # X-Quota-Reset >= 0 else exact 00:00:00Z; suppress superseded 429s when durable store already holds
+            # a strictly newer healthy window (>60s ahead & remaining > reserve), and NEVER inflate expired targets +60s!
+            retry_s = retry_s_daily
             q_reset_s = _clamp_nonneg_seconds(quota.get("reset_seconds") if isinstance(quota, dict) else None, cap=86400.0)
             if retry_s is not None and retry_s > 0:
-                target = receipt + timedelta(seconds=min(86400.0, max(1.0, retry_s)))
+                target = receipt + timedelta(seconds=retry_s)
             elif q_reset_s is not None:
-                # Ignore rejected older-window header if durable recorded reset_at is strictly newer (>60s ahead)
-                rec_rst = recorded.get("provider_reset_at") if isinstance(recorded, dict) else None
-                cand_ts = receipt.timestamp() + q_reset_s
-                if isinstance(rec_rst, (int, float)) and int(rec_rst) > int(cand_ts) + 60:
-                    target = datetime.fromtimestamp(float(rec_rst), tz=timezone.utc)
-                else:
-                    target = receipt + timedelta(seconds=min(86400.0, max(1.0, q_reset_s)))
+                target = receipt + timedelta(seconds=q_reset_s)
             else:
                 target = _next_utc_midnight(receipt)
+            if not isinstance(recorded, dict) and self.store is not None and hasattr(self.store, "get_state"):
+                try:
+                    recorded = self.store.get_state(f"quota#utc#{now.astimezone(timezone.utc).strftime('%Y-%m-%d')}")
+                except Exception:
+                    recorded = None
+            if isinstance(recorded, dict):
+                rec_rst = recorded.get("provider_reset_at")
+                rec_rem = recorded.get("provider_remaining")
+                if isinstance(rec_rst, (int, float)) and int(rec_rst) > int(target.timestamp()) + 60:
+                    if rec_rem is None or rec_rem > self.quota_reserve:
+                        self.log(f"live provider=pitchapi fixture={key} outcome=daily_quota_superseded remaining={rec_rem}")
+                        return None
+                    target = datetime.fromtimestamp(float(rec_rst), tz=timezone.utc)
             if target <= now:
-                target = now + timedelta(seconds=60.0)
+                self.log(f"live provider=pitchapi fixture={key} outcome=daily_quota_expired")
+                return None
             reset_s = max(0.0, (target - now).total_seconds())
             if self._daily_paused_until is None or target > self._daily_paused_until:
                 self._daily_paused_until = target
@@ -1684,9 +1713,14 @@ class PitchApiLiveAdapter(LiveAdapter):
             return None
 
         if code == "RATE_LIMIT_EXCEEDED":
+            # R6-P1-1: anchor RATE_LIMIT_EXCEEDED embargo to receipt clock and skip if already expired by now!
             raw_retry = getattr(error, "retry_after", None)
-            embargo = max(5.0, float(raw_retry) if raw_retry is not None else 15.0)
-            new_embargo = now + timedelta(seconds=embargo)
+            retry_s = _clamp_nonneg_seconds(raw_retry, cap=86400.0)
+            embargo = max(5.0, retry_s if retry_s is not None else 15.0)
+            new_embargo = receipt + timedelta(seconds=embargo)
+            if new_embargo <= now:
+                self.log(f"live provider=pitchapi fixture={key} outcome=rate_limited_expired embargo_s={int(round(embargo))}")
+                return None
             # Widen adaptive_mult at most ONCE per active embargo window (Fable P2-4)!
             if self._embargo_until is None or now >= self._embargo_until:
                 self._adaptive_mult = min(4.0, self._adaptive_mult * 1.5)
@@ -1887,8 +1921,10 @@ class PitchApiLiveAdapter(LiveAdapter):
         try:
             result = client.fetch(f"/matches/{fixture.key}/live")
         except PitchError as error:
-            return self._handle_fetch_error(fixture, error, admit_now, received_at=self.clock())
-        return self._process_fetch_result(fixture, result, admit_now, received_at=self.clock())
+            done_now = self.clock()
+            return self._handle_fetch_error(fixture, error, done_now, received_at=done_now)
+        done_now = self.clock()
+        return self._process_fetch_result(fixture, result, done_now, received_at=done_now)
 
     def poll_batch(self, items, now=None, *, on_wave=None, on_dispatch=None, reserved_rpm=0, on_result=None, on_input=None):
         """Poll due fixtures using the bounded 4-worker HTTP pool with cross-round `_inflight` tracking.
@@ -2599,7 +2635,7 @@ class PitchApiLiveAdapter(LiveAdapter):
             self._stream_retry_at.pop(slot.key, None)
             self._stream_consec_errors.clear()
         elif reason == "error" and error is not None:
-            self._stream_refused(slot, error, now)
+            self._stream_refused(slot, error, now, received_at=receipt)
         elif reason in ("invalid_frame", "oversized"):
             self._stream_ban_until[slot.key] = now + STREAM_INCOMPLETE_BAN
         elif reason != "stopped":
@@ -2619,13 +2655,15 @@ class PitchApiLiveAdapter(LiveAdapter):
         if error.code == "RATE_LIMIT_EXCEEDED":
             # A ninth socket may have the same generic 429 as the shared request-rate limit.
             # When the embargo expires, give REST the first requests before probing capacity again.
-            if self._stream_embargo_until is None or now >= self._stream_embargo_until:
-                self._stream_recovery_delay = min(MAX_STREAM_OPEN_RECOVERY,
-                                                  max(STREAM_OPEN_RECOVERY, 2 * self._stream_recovery_delay))
-            resume = self._embargo_until + max(STREAM_OPEN_RECOVERY, self._stream_recovery_delay,
-                                               timedelta(seconds=self.base_poll_interval))
-            if self._stream_embargo_until is None or resume > self._stream_embargo_until:
-                self._stream_embargo_until = resume
+            # Guard against expired 429 where _handle_fetch_error intentionally left _embargo_until unset/expired!
+            if self._embargo_until is not None and self._embargo_until > now:
+                if self._stream_embargo_until is None or now >= self._stream_embargo_until:
+                    self._stream_recovery_delay = min(MAX_STREAM_OPEN_RECOVERY,
+                                                      max(STREAM_OPEN_RECOVERY, 2 * self._stream_recovery_delay))
+                resume = self._embargo_until + max(STREAM_OPEN_RECOVERY, self._stream_recovery_delay,
+                                                   timedelta(seconds=self.base_poll_interval))
+                if self._stream_embargo_until is None or resume > self._stream_embargo_until:
+                    self._stream_embargo_until = resume
             self._stream_needs_rest.add(slot.key)
         return True
 

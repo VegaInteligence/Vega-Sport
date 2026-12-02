@@ -82,6 +82,7 @@ def _is_meta_key(key):
     return (
         key == INGESTOR
         or key == ROLLOVER_READY_KEY
+        or key == "rollover#ready"
         or key == QUOTA_ACCOUNT_KEY
         or (
             isinstance(key, str)
@@ -580,6 +581,12 @@ class MemoryStore:
         return False
 
     def signal_rollover_ready(self, owner, *, now, expires_at):
+        cur = self.tables[STATE].get(ROLLOVER_READY_KEY)
+        if cur is not None and cur.get("ready_owner") == owner and cur.get("claimed_by") is not None:
+            # R6-P1-4: preserve claimed_by/claimed_at when refreshing our own heartbeat!
+            cur["ready_at"] = float(now)
+            cur["expires_at"] = int(expires_at)
+            return True
         self.tables[STATE][ROLLOVER_READY_KEY] = {
             "match": ROLLOVER_READY_KEY,
             "ready_owner": owner,
@@ -591,9 +598,23 @@ class MemoryStore:
     def get_rollover_ready(self):
         return self.get_state(ROLLOVER_READY_KEY)
 
-    def clear_rollover_ready(self, owner):
+    def claim_rollover_handoff(self, ready_owner, incumbent, *, now):
+        item = self.tables[STATE].get(ROLLOVER_READY_KEY)
+        if item is None or item.get("ready_owner") != ready_owner:
+            return False
+        if item.get("claimed_by") is not None:
+            return False
+        if float(item.get("expires_at") or 0) <= float(now):
+            return False
+        item["claimed_by"] = incumbent
+        item["claimed_at"] = float(now)
+        return True
+
+    def clear_rollover_ready(self, owner, *, force=False):
         item = self.tables[STATE].get(ROLLOVER_READY_KEY)
         if item is not None and item.get("ready_owner") == owner:
+            if not force and item.get("claimed_by") is not None:
+                return False
             self.tables[STATE].pop(ROLLOVER_READY_KEY, None)
             return True
         return False
@@ -1228,6 +1249,25 @@ class DynamoStore:
                 raise
 
     def signal_rollover_ready(self, owner, *, now, expires_at):
+        from botocore.exceptions import ClientError
+
+        # R6-P1-4: refresh same-owner sentinel via UpdateItem first so any concurrent incumbent claim (claimed_by) is preserved!
+        try:
+            self.client.update_item(
+                TableName=self.names[STATE],
+                Key={"match": {"S": ROLLOVER_READY_KEY}},
+                UpdateExpression="SET ready_at = :now, expires_at = :exp",
+                ConditionExpression="ready_owner = :o",
+                ExpressionAttributeValues={
+                    ":o": {"S": owner},
+                    ":now": {"N": f"{float(now):.3f}"},
+                    ":exp": {"N": str(int(expires_at))},
+                },
+            )
+            return True
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
         self.client.put_item(
             TableName=self.names[STATE],
             Item=self._item({
@@ -1242,14 +1282,36 @@ class DynamoStore:
     def get_rollover_ready(self):
         return self.get_state(ROLLOVER_READY_KEY)
 
-    def clear_rollover_ready(self, owner):
+    def claim_rollover_handoff(self, ready_owner, incumbent, *, now):
         from botocore.exceptions import ClientError
 
+        try:
+            self.client.update_item(
+                TableName=self.names[STATE],
+                Key={"match": {"S": ROLLOVER_READY_KEY}},
+                UpdateExpression="SET claimed_by = :inc, claimed_at = :now",
+                ConditionExpression="ready_owner = :ro AND attribute_not_exists(claimed_by) AND expires_at > :now",
+                ExpressionAttributeValues={
+                    ":ro": {"S": ready_owner},
+                    ":inc": {"S": incumbent},
+                    ":now": {"N": f"{float(now):.3f}"},
+                },
+            )
+            return True
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+
+    def clear_rollover_ready(self, owner, *, force=False):
+        from botocore.exceptions import ClientError
+
+        cond = "ready_owner = :o" if force else "ready_owner = :o AND attribute_not_exists(claimed_by)"
         try:
             self.client.delete_item(
                 TableName=self.names[STATE],
                 Key={"match": {"S": ROLLOVER_READY_KEY}},
-                ConditionExpression="ready_owner = :o",
+                ConditionExpression=cond,
                 ExpressionAttributeValues={":o": {"S": owner}},
             )
             return True

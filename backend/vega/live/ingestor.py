@@ -63,9 +63,10 @@ LEASE_RENEW_INTERVAL = 20.0
 TRACK_INTERVAL = 60.0
 STATE_REFRESH_INTERVAL = 60.0
 SCHEDULE_CHECK_INTERVAL = 30.0
-ROLLOVER_GRACE_DEFAULT = 120.0
+ROLLOVER_GRACE_DEFAULT = 210.0
 ROLLOVER_READY_POLL_SECONDS = 2.0
 ROLLOVER_READY_TTL_SECONDS = 20.0
+ROLLOVER_CLAIM_EXTENSION_SECONDS = 35.0
 SCHEDULE_MAX_CONSECUTIVE_ERRORS = 3
 SCHEDULE_MAX_ERROR_SECONDS = 90.0
 PLAYER_POS_TTL = 900.0  # 15 minutes
@@ -468,6 +469,8 @@ class Ingestor:
         ready_at = ready.get("ready_at") or 0
         if not ready_owner or ready_owner == self.owner:
             return False
+        if ready.get("claimed_by") is not None:
+            return False
         if expires_at <= cur.timestamp():
             return False
         # R5-P2-2: require fresh short-lived heartbeat (<= 20 s old) so an OOM/SIGKILLed successor cannot leave a zombie marker!
@@ -519,9 +522,18 @@ class Ingestor:
                 except Exception:
                     ready = None
                 if self._successor_ready(ready, cur):
-                    self.log(f"live owner={self.owner} outcome=rollover_handoff_ready successor={ready.get('ready_owner')}")
-                    self.stop_reason = "task_def_changed"
-                    return True
+                    ready_owner = ready.get("ready_owner")
+                    # R6-P1-4: atomically claim successor sentinel before committing to stop!
+                    claimed = True
+                    if hasattr(self.store, "claim_rollover_handoff"):
+                        try:
+                            claimed = bool(self.store.claim_rollover_handoff(ready_owner, self.owner, now=cur.timestamp()))
+                        except Exception:
+                            claimed = False
+                    if claimed:
+                        self.log(f"live owner={self.owner} outcome=rollover_handoff_ready successor={ready_owner}")
+                        self.stop_reason = "task_def_changed"
+                        return True
         return False
 
     def _mark_dispatched(self, state, dispatch_now):
@@ -3059,8 +3071,10 @@ def main(
     rollover_wait_s = max(0.0, float(environ.get("V2_LIVE_ROLLOVER_WAIT_SECONDS", "90"))) if wait_rollover else 0.0
     rollover_poll_s = max(0.02, float(environ.get("V2_LIVE_ROLLOVER_POLL_SECONDS", "2.0")))
     rollover_grace_s = max(0.0, float(environ.get("V2_LIVE_ROLLOVER_GRACE_SECONDS", str(ROLLOVER_GRACE_DEFAULT))))
+    rollover_claim_ext_s = max(0.0, float(environ.get("V2_LIVE_ROLLOVER_CLAIM_EXTENSION_SECONDS", str(ROLLOVER_CLAIM_EXTENSION_SECONDS))))
     rollover_started = time.monotonic()
     lease_deadline = rollover_started + rollover_wait_s
+    extended_for_claim = False
     start_now = _now()
     acquired_now = start_now
     leased = False
@@ -3069,7 +3083,7 @@ def main(
             start_now = _now()
             # R5-P2-2: refresh short-lived (20 s) readiness heartbeat on EVERY wait tick so transient writes
             # self-heal and an OOM/SIGKILLed successor never leaves a long-lived zombie marker!
-            if wait_rollover and hasattr(store, "signal_rollover_ready"):
+            if wait_rollover and not extended_for_claim and hasattr(store, "signal_rollover_ready"):
                 try:
                     store.signal_rollover_ready(
                         owner,
@@ -3082,13 +3096,44 @@ def main(
                 acquired_now = _now()
                 leased = True
                 break
-            if not wait_rollover or time.monotonic() >= lease_deadline:
+            if not wait_rollover:
+                break
+            if time.monotonic() >= lease_deadline:
+                # R6-P1-4: 2-phase mutual exclusion! Conditionally delete unclaimed sentinel; if already claimed
+                # by an incumbent shutting down for us, extend wait deadline (+35 s) to complete the handoff!
+                if not extended_for_claim and rollover_claim_ext_s > 0 and hasattr(store, "clear_rollover_ready"):
+                    cleared = None
+                    try:
+                        cleared = store.clear_rollover_ready(owner, force=False)
+                    except TypeError:
+                        cleared = store.clear_rollover_ready(owner)
+                    except Exception:
+                        cleared = None
+                    if cleared is False and hasattr(store, "get_rollover_ready"):
+                        try:
+                            cur_ready = store.get_rollover_ready()
+                        except Exception:
+                            cur_ready = None
+                        if isinstance(cur_ready, dict) and cur_ready.get("ready_owner") == owner and cur_ready.get("claimed_by"):
+                            extended_for_claim = True
+                            lease_deadline = time.monotonic() + rollover_claim_ext_s
+                            print(
+                                f"live owner={owner} outcome=rollover_claim_wait_extended incumbent={cur_ready.get('claimed_by')} extend_s={int(round(rollover_claim_ext_s))}",
+                                flush=True,
+                            )
+                            time.sleep(min(rollover_poll_s, max(0.0, lease_deadline - time.monotonic())))
+                            continue
                 break
             time.sleep(min(rollover_poll_s, max(0.0, lease_deadline - time.monotonic())))
     finally:
         if wait_rollover and hasattr(store, "clear_rollover_ready"):
             try:
-                store.clear_rollover_ready(owner)
+                store.clear_rollover_ready(owner, force=True)
+            except TypeError:
+                try:
+                    store.clear_rollover_ready(owner)
+                except Exception:
+                    pass
             except Exception:
                 pass
     if not leased:
@@ -3124,6 +3169,7 @@ def main(
     exit_code = 0
     disconnect_since = None
     store_err_since = None
+    lease_needs_reconfirm = False
     try:
         from botocore.exceptions import BotoCoreError, ClientError
 
@@ -3195,12 +3241,13 @@ def main(
                             rollover_grace_seconds=rollover_grace_s,
                         )
                         ingestor._has_ingestor_lease = True
-                        ingestor._last_lease_at = acquired_now
+                        ingestor._last_lease_at = None if lease_needs_reconfirm else acquired_now
                     else:
                         ingestor.set_conn(conn)
                 busy = ingestor.step()
                 disconnect_since = None
                 store_err_since = None
+                lease_needs_reconfirm = False
                 if not ingestor.stop_reason and not args.once and not (args.until_idle and not busy):
                     # Between rounds, stream frames and completed fetches are applied as they arrive (PL-43);
                     # a stream that ends or fails starts the next round at once.
@@ -3277,18 +3324,38 @@ def main(
                     pass
                 conn = None
                 # Keep lease alive during transient DB outage!
+                # R6-P2-3: bound simultaneous DynamoDB blip inside PG reconnect instead of crashing at elapsed=0!
                 rn = _now()
                 try:
-                    renewed = store.lease(INGESTOR, owner, (rn + LEASE).timestamp(), rn.timestamp(), retry_conflict=True)
-                except TypeError:
-                    renewed = store.lease(INGESTOR, owner, (rn + LEASE).timestamp(), rn.timestamp())
-                if not renewed:
-                    stop_requested[0] = True
+                    try:
+                        renewed = store.lease(INGESTOR, owner, (rn + LEASE).timestamp(), rn.timestamp(), retry_conflict=True)
+                    except TypeError:
+                        renewed = store.lease(INGESTOR, owner, (rn + LEASE).timestamp(), rn.timestamp())
+                except _BOTO_ERRORS as store_err:
+                    if store_err_since is None:
+                        store_err_since = now_mono
+                    store_elapsed = now_mono - store_err_since
+                    err_code = getattr(store_err, "response", {}).get("Error", {}).get("Code") if hasattr(store_err, "response") else type(store_err).__name__
+                    print(f"live owner={owner} outcome=store_transient_error code={err_code} elapsed_s={int(store_elapsed)}", flush=True)
+                    lease_needs_reconfirm = True
                     if ingestor is not None:
-                        ingestor.stop_reason = "lease_lost"
-                    print(f"live owner={owner} outcome=lease_lost", flush=True)
-                    exit_code = 0
-                    break
+                        ingestor._clear_caches()
+                        ingestor._last_lease_at = None
+                    if store_elapsed >= DB_RECONNECT_MAX_SECONDS:
+                        exit_code = 1
+                        break
+                else:
+                    store_err_since = None
+                    lease_needs_reconfirm = False
+                    if not renewed:
+                        stop_requested[0] = True
+                        if ingestor is not None:
+                            ingestor.stop_reason = "lease_lost"
+                        print(f"live owner={owner} outcome=lease_lost", flush=True)
+                        exit_code = 0
+                        break
+                    if ingestor is not None:
+                        ingestor._last_lease_at = rn
                 if ingestor is not None:
                     if ingestor._should_stop(rn):
                         stop_requested[0] = True

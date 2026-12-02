@@ -176,7 +176,7 @@ def run_stream(slot, open_stream, mailbox, *, max_event_bytes=MAX_EVENT_BYTES, r
         return
     slot.last_byte = time.monotonic()
     parser = SseParser(max_line_bytes=max_event_bytes, max_event_bytes=max_event_bytes)
-    reason, error = "eof", None
+    reason, error, error_received_at = "eof", None, None
     try:
         while not slot.stop.is_set():
             chunk = stream.read(read_bytes)
@@ -198,6 +198,8 @@ def run_stream(slot, open_stream, mailbox, *, max_event_bytes=MAX_EVENT_BYTES, r
                             reason = "invalid_frame"
                             raise _Done
                     if event.event == "error" or (isinstance(value, dict) and "error" in value and "data" not in value):
+                        # R6-P1-1: capture receipt clock() right when in-band event: error arrives!
+                        error_received_at = _clk()
                         reason, error = "error", _error_of(value)
                         raise _Done
                     if event.event == "snapshot" or (isinstance(value, dict) and "data" in value):
@@ -219,4 +221,11 @@ def run_stream(slot, open_stream, mailbox, *, max_event_bytes=MAX_EVENT_BYTES, r
         stream.close()
     if slot.stop.is_set() and reason in ("eof", "idle_timeout", "transport_error"):
         reason = "stopped"
-    mailbox.control(slot, "closed", reason=reason, error=error, retry=parser.retry)
+    mailbox.control(
+        slot,
+        "closed",
+        reason=reason,
+        error=error,
+        retry=parser.retry,
+        received_at=error_received_at,
+    )
