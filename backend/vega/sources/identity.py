@@ -557,16 +557,15 @@ def merge_teams(conn, found, columns, *, calc_conn=None):
            WHERE t.id = m.gone OR t.merged_into = m.gone""",
         (drops, keeps),
     )
-    # PN-83 / F07: Keep ops.reep_links continuous across team merges (safe when Track C helper present).
+    # PN-83 / F07 + P1-2: Keep ops.reep_links continuous across team merges, propagating DB errors cleanly!
     try:
         from ..panna import reep as _reep_mod
-
-        _rebind_reep = getattr(_reep_mod, "rebind_reep_links_on_merge", None)
-        if _rebind_reep is not None:
-            for gone_tid, kept_tid in zip(drops, keeps):
-                _rebind_reep(conn, "team", int(gone_tid), int(kept_tid), reason="team_merged")
-    except Exception:
-        pass
+    except ImportError:
+        _reep_mod = None
+    _rebind_reep = getattr(_reep_mod, "rebind_reep_links_on_merge", None) if _reep_mod is not None else None
+    if _rebind_reep is not None:
+        for gone_tid, kept_tid in zip(drops, keeps):
+            _rebind_reep(conn, "team", int(gone_tid), int(kept_tid), reason="team_merged")
     # PN-77: Queue affected competition_season_ids in ops.dirty_scopes so survivor standings rebuild!
     if dirty_eds and conn.execute("SELECT to_regclass('ops.dirty_scopes') IS NOT NULL").fetchone()[0]:
         conn.execute(
@@ -577,7 +576,9 @@ def merge_teams(conn, found, columns, *, calc_conn=None):
                SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
             (dirty_eds,),
         )
-    if calc_conn is not None and drops:
+    # P0-8: NEVER commit agg.* deletions on a separate calc_conn while `conn` holds an uncommitted tx!
+    # Only purge directly here when `conn` is already IDLE (autocommit / outside open tx).
+    if calc_conn is not None and drops and conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE:
         from ..panna.reconcile import purge_merged_team_agg
 
         purge_merged_team_agg(conn, calc_conn, team_ids=drops, dry_run=False, rebuild_historical=False)
@@ -712,6 +713,13 @@ def correct_sides(conn):
                 continue
             editions.add(values["edition"])
             if values[side] == right:
+                # P1-9: Even when core.matches side was already moved to `right`, idempotently repoint any
+                # stranded Migration-188 per-match child rows still referencing `wrong`!
+                for table, column in sorted(mig188_cols):
+                    conn.execute(
+                        f"UPDATE {table} SET {column} = %s WHERE season_id = %s AND match_id = %s AND {column} = %s",
+                        (right, values["season"], values["id"], wrong),
+                    )
                 done += 1
                 continue
             conn.execute(f"UPDATE core.matches SET {side}_team_id = %s, updated_at = now() WHERE id = %s AND {side}_team_id = %s",

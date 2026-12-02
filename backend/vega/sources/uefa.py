@@ -366,15 +366,25 @@ def reconcile_teams(conn, *, calc_conn=None):
             (team, team, team),
         ).fetchall():
             dirty_eds.add(int(ed_id))
-        # PN-73: Also repoint any Migration-188 per-match team references (partition-pruned for match_actions)
+        # PN-73 + P1-9: Repoint Migration-188 per-match team references ONLY where target participates in core.matches!
         if mig188_tables:
             ma_slices = _mig188_match_slices_for_teams(conn, [team], compact_mig188) if "match_actions" in mig188_tables else {}
             for tbl in compact_mig188:
-                conn.execute(f"UPDATE core.{tbl} SET team_id=%s WHERE team_id=%s", (target, team))
+                conn.execute(
+                    f"""UPDATE core.{tbl} x SET team_id=%s
+                        FROM core.matches m
+                        WHERE x.season_id = m.season_id AND x.match_id = m.id
+                          AND x.team_id=%s AND %s IN (m.home_team_id, m.away_team_id)""",
+                    (target, team, target),
+                )
             for sid, mids in ma_slices.items():
                 conn.execute(
-                    "UPDATE core.match_actions SET team_id=%s WHERE season_id=%s AND match_id=ANY(%s) AND team_id=%s",
-                    (target, sid, mids, team),
+                    """UPDATE core.match_actions x SET team_id=%s
+                       FROM core.matches m
+                       WHERE x.season_id = m.season_id AND x.match_id = m.id
+                         AND x.season_id=%s AND x.match_id=ANY(%s) AND x.team_id=%s
+                         AND %s IN (m.home_team_id, m.away_team_id)""",
+                    (target, sid, mids, team, target),
                 )
         conn.execute("UPDATE core.ranking_rows SET team_id=%s WHERE team_id=%s", (target, team))
         conn.execute("UPDATE core.provider_ids SET entity_id=%s WHERE entity_type='team' AND entity_id=%s", (target, team))
@@ -389,12 +399,11 @@ def reconcile_teams(conn, *, calc_conn=None):
         conn.execute("UPDATE core.teams SET merged_into=%s, updated_at=now() WHERE id=%s OR merged_into=%s", (target, team, team))
         try:
             from ..panna import reep as _reep_mod
-
-            _rebind_reep = getattr(_reep_mod, "rebind_reep_links_on_merge", None)
-            if _rebind_reep is not None:
-                _rebind_reep(conn, "team", int(team), int(target), reason="uefa_team_merged")
-        except Exception:
-            pass
+        except ImportError:
+            _reep_mod = None
+        _rebind_reep = getattr(_reep_mod, "rebind_reep_links_on_merge", None) if _reep_mod is not None else None
+        if _rebind_reep is not None:
+            _rebind_reep(conn, "team", int(team), int(target), reason="uefa_team_merged")
         merged_tids.append(int(team))
         merged += 1
     if dirty_eds and conn.execute("SELECT to_regclass('ops.dirty_scopes') IS NOT NULL").fetchone()[0]:
@@ -406,7 +415,9 @@ def reconcile_teams(conn, *, calc_conn=None):
                SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
             (sorted(dirty_eds),),
         )
-    if calc_conn is not None and merged_tids:
+    # P0-8: Never commit agg.* deletions on a separate calc_conn while `conn` holds an uncommitted tx!
+    import psycopg as _pg
+    if calc_conn is not None and merged_tids and conn.info.transaction_status == _pg.pq.TransactionStatus.IDLE:
         from ..panna.reconcile import purge_merged_team_agg
 
         purge_merged_team_agg(conn, calc_conn, team_ids=merged_tids, dry_run=False, rebuild_historical=False)

@@ -2,21 +2,21 @@
 
 - **Branch:** `fix/panna-data-integrity-and-phase3`
 - **Base:** `origin/main@eabf75917ca5d77aceeb52d9caaab25c38193594` (includes Track C `PR #361 @ 72a63d97` and Track A `PR #362 @ eabf7591`)
-- **Date:** `2026-12-02`
+- **Date:** `2026-12-02` (Round 2 Hardening after `@panna-data-verifier` `#244` adversarial audit)
 - **SQL Migrations Added:** `0` (strictly zero schema migrations)
-- **Database Environment:** Disposable local PostgreSQL 18.3 (`postgresql://postgres@127.0.0.1:55483/vega_v2_tb_*`, dropped in `finally:`; production RDS untouched)
+- **Database Environment:** Disposable local PostgreSQL 18.3 (`postgresql://postgres@127.0.0.1:55483/vega_v2_tb_*`, dropped in `finally:`; dedicated local repo test DBs where enforced by existing test guards; production RDS untouched)
 - **Runtimes:** Python `3.14` (`/Library/Frameworks/Python.framework/Versions/3.14/bin/python3` with `psycopg` + `pyarrow`), Node `v26.4.0`
 
 ---
 
 ## 1. Scope & File Ownership Summary
 
-All 11 Track B items from `phase3_and_track3_design.md` (`OP-02`..`OP-05`, `P1-11` + `F06`/`F07`/`F17`, and Residuals `#1`..`#6`) are implemented strictly inside the Track B file boundary (plus CLI mode wiring into `backend/vega/panna/__main__.py` after Track C merged to `origin/main@72a63d97`):
+All 11 Track B items from `phase3_and_track3_design.md` (`OP-02`..`OP-05`, `P1-11` + `F06`/`F07`/`F17`, and Residuals `#1`..`#6`) plus all **26 Round 1 Adversarial Audit findings (`9 P0 + 12 P1 + 5 P2`)** are implemented strictly inside the Track B file boundary (plus CLI mode wiring into `backend/vega/panna/__main__.py` after Track C merged to `origin/main@72a63d97`):
 
 | Item | Failure Mode | Files Modified |
 | :--- | :--- | :--- |
 | `OP-02` + `F17` | `PN-79` | `backend/vega/panna/catalog.py`, `backend/vega/panna/ingest.py`, `backend/vega/panna/ownership.py`, `backend/vega/xg.py` |
-| `OP-03` | `PN-80` | `backend/vega/panna/ingest.py`, `backend/vega/panna/ownership.py`, `backend/vega/xg.py`, `backend/api/src/routes/match-details.mjs` |
+| `OP-03` | `PN-80` | `backend/vega/panna/ingest.py`, `backend/vega/panna/ownership.py`, `backend/vega/panna/sync.py`, `backend/vega/xg.py`, `backend/api/src/routes/match-details.mjs` |
 | `OP-04` | `PN-81` | `backend/vega/panna/reconcile.py`, `backend/vega/store.py`, `backend/vega/panna/ingest.py` |
 | `OP-05` | `PN-82` | `backend/vega/panna/ingest.py`, `backend/vega/panna/reconcile.py` |
 | `P1-11` (`F06`/`F07`/`F17`) | `PN-83` | `backend/vega/panna/sync.py`, `backend/vega/panna/ownership.py`, `backend/vega/panna/reconcile.py`, `backend/vega/store.py`, `backend/vega/panna/ingest.py` |
@@ -32,15 +32,58 @@ All 11 Track B items from `phase3_and_track3_design.md` (`OP-02`..`OP-05`, `P1-1
 
 ## 2. Tests-First RED-Before-Implementation Verification (`AGENTS.md`)
 
-Per `AGENTS.md` testing discipline:
-1. `PN-73`..`PN-83` failure modes, edge cases, and expected outcomes were documented FIRST in `backend/vega/panna/FAILURE_MODES.md` (Section 15).
-2. All 9 PG 18.3 E2E tests (`backend/tests/test_panna_phase3_and_track3_e2e.py`) and the Node `/shots` ETag test (`backend/api/test/shots-etag.test.mjs`) were written BEFORE implementing production code and verified **RED** on disposable local PG 18.3 databases:
-   - `backend/api/test/shots-etag.test.mjs` on `vega_v2_tb_red_node`: **RED** (`1 fail, 0 pass, 0 skipped` — `AssertionError: expected match-shots-v2 ETag, got W/"match-v1-..."`).
-   - `backend/tests/test_panna_phase3_and_track3_e2e.py` on `vega_v2_tb_red_py3`: **RED** (`9/9 failed/errored, 0 pass, 0 skipped` on missing Track B behaviors/entrypoints).
+1. **Round 1 (Initial Track B Implementation):**
+   - `PN-73`..`PN-83` documented first in `backend/vega/panna/FAILURE_MODES.md` (Section 15).
+   - 9 PG 18.3 E2E tests (`test_panna_phase3_and_track3_e2e.py`) and Node `/shots` ETag test (`shots-etag.test.mjs`) verified **RED** before implementation (`9/9` + `1/1` failing).
+2. **Round 2 (Adversarial Audit Hardening — `9 P0 + 12 P1 + 5 P2`):**
+   - Replaced `_FakeReepIndex` with `_make_real_reep_index` returning a genuine `ReepIndex` (`reep.py:257`, 3-tuple `resolve_1to1_detailed`).
+   - Added 6 comprehensive Round 2 adversarial PG 18.3 E2E test suites (`test_r2_p0_2_and_p0_3_*` .. `test_r2_p1_3_p2_1_*`) covering all 9 P0, 12 P1, and 5 P2 findings; verified **RED** against `4f0c0fab` before applying Round 2 fixes (reproducing silent fail-open in `purge_phantom_pms`, float `event_id` `'1002.0'`, lifecycle rewind to `'not_started'`, split-tx rollback wiping active team standings, `TRANSFERMARKT_HISTORY_KEPT`, `player_transfers_transfermarkt_key`, and stale `'Mariano Moreno'` surviving Pass 3).
 
 ---
 
-## 3. Exact Rerun Commands
+## 3. Round 1 Audit Resolution Matrix (`9 P0 + 12 P1 + 5 P2` = 26/26 Resolved)
+
+### P0 Fixes (9/9)
+| ID | Summary of Fix | E2E Proof |
+| :--- | :--- | :--- |
+| **P0-1** | All 4 `ReepIndex.resolve_1to1_detailed(...)` callers in `ownership.py` unpack real 3-tuple `(reep_id, tm_key, err)` without swallowing `ValueError`/`TypeError`; added `_is_reep_pair_quarantined` to `_pass3_same_reep`. | `test_pn75`, `test_pn76`, `test_r2_p0_4_and_p1_1` (genuine `ReepIndex`) |
+| **P0-2** | `SET LOCAL vega.allow_history_delete = 'on'` inside `_cleanup_wrong_homonym_tm_history_tx` and `repair_stranded_merged_pfo` before Transfermarkt `player_transfers`/`player_contracts` deletes; deduplicate `core.player_transfers` on BOTH `(source_key)` (`player_transfers_transfermarkt_key`) and natural columns before moving. | `test_r2_p0_2_and_p0_3` (live `core.player_contracts`, duplicate `source_key` with differing `transfer_date`) |
+| **P0-3** | `_cleanup_wrong_homonym_tm_history_tx` requires `source ILIKE '%%transfermarkt%%' AND source_player_id = ANY(%s)`; `repair_stranded_merged_pfo` re-verifies active TM holder of `stale_spid` under sorted `core.players FOR UPDATE` lock (with relock loop), tightens pre-career cutoff to `(surv_dob - stale_dob).days > 730` & `< date(surv_dob.year + 10, 1, 1)` (preserving youth academy age 10-14), and scopes `CONFLICTING_HISTORY_VALUE` closure to observation conflicts only. | `test_r2_p0_2_and_p0_3` + `test_pn73_pn74` |
+| **P0-4** | `purge_phantom_pms` validates required Parquet columns `{"match_id", "player_id", "minsPlayed"}` up front (fails closed with `ValueError`), restricts `omids_by_mid` to `is_current = true`, re-verifies current Opta match key + `old.minutes_played = 0 AND pms.minutes_played > 0` under `core.matches FOR NO KEY UPDATE`, and gates deletions per family (`player_stats`, `advanced_players`, `player_halves`). | `test_r2_p0_4_and_p1_1` + `test_pn75` |
+| **P0-5** | `repair_shot_coords` validates required columns `{"match_id", "event_id", "x", "y", "goalmouth_y", "goalmouth_z"}` up front (fails closed with `ValueError`), normalizes float-encoded integer `event_id` (`1001.0` -> `"1001"`) via `_norm_shot_event_id`, strictly separates current vs retired-only Opta match keys, and verifies `is_current` under `core.matches FOR NO KEY UPDATE`. | `test_r2_p0_5_p1_4_p1_5_p1_7_p1_8` + `test_pn79` |
+| **P0-6** | Monotonic lifecycle rewind guard in `reconcile_matches` refuses rewinding `finished`/`in_play` PitchAPI dual matches; `unfreeze_unplayed_dual_matches` rechecks live unplayed status under lock before deleting `ops.family_provenance`, uses `jobs.enqueue_or_revive` (no `23505` on `'failed'`), detects all-NULL-metric `player_match_advanced` rows, and resets `match_coverage.advanced_players = 'pending'` + `family_state.fingerprint = NULL`. | `test_r2_p0_6_p0_7_p0_9_p1_6` + `test_pn81` |
+| **P0-7** | `repair_zeroed_team_xmetrics` recomputes per-cell under `core.matches FOR NO KEY UPDATE` using `coalesce(nullif(pm.pm_*, 0), sh.sh_*)` and updates ONLY individual columns still `= 0`. | `test_r2_p0_6_p0_7_p0_9_p1_6` + `test_pn82` |
+| **P0-8** | `identity.py`, `uefa.py`, and `reconcile.py` NEVER commit `calc_conn` inside an uncommitted `conn` tx (`TransactionStatus.IDLE` gate); `purge_merged_team_agg` restricts targets strictly to committed `merged_into IS NOT NULL` teams and protects `<2021`/archive/partial editions by rekeying `agg.standings` & `agg.team_season_stats` to active root survivor instead of wiping unaffected clubs via `STANDINGS_STALE_SQL`. | `test_r2_p0_8_p1_2_p1_9_p1_10_p1_11` + `test_pn77_pn78` |
+| **P0-9** | `Store.save_family` forces rewrite ONLY on `not prior or prior[0] is None or bytes(prior[0]) != fingerprint or (self._has_provenance and batch.coverage == "ok" and prior_prov == "opta")`, preserving legacy pre-Panna NULL-provenance matches (`protect_attested_archive_goals`) while still backfilling `ops.family_provenance = 'pitchapi'`. | `test_r2_p0_6_p0_7_p0_9_p1_6` + `test_pn83` |
+
+### P1 Fixes (12/12)
+| ID | Summary of Fix | E2E Proof |
+| :--- | :--- | :--- |
+| **P1-1** | `merge_reep_zero_fact_stubs` locks `o_pid`'s `core.matches` ascending BEFORE `core.players`, and migrates/deduplicates `agg.round_teams`, `agg.round_season_race`, and `first_z`-preserving `agg.player_match_grades` before clearing `pending_assets`. | `test_r2_p0_4_and_p1_1` |
+| **P1-2** | `_rebind_reep_links_safe` / `_supersede_reep_links_safe` / `identity.py` / `uefa.py` propagate DB errors (only skipping on `ImportError`/missing attr); `_execute_match_merges` rebinds (`rebind_reep_links_on_merge`) onto survivor `c_mid`. | `test_r2_p0_8_p1_2_p1_9_p1_10_p1_11` |
+| **P1-3** | Pass 2 separates conservative safety-belt veto (`pitch_mids_all`, preserving all Phase 2b negative controls) from independent positive corroboration (`pitch_mids_all - opta_owned_lu_mids` for Bucket 4C wrong-TM override), rejects contradictory anchors on normal path, and requires strong unabbreviated names for Jan-1 DOB tolerance; Mode C aligns `_dobs_compatible(..., strong_name=...)` and clears disproved TM DOB when `bio_v.dob is None`; Pass 3 deletes single stale `pa_name` (`Mariano Moreno`) before `_merge_player_full` on both normal & sub-case (i) paths. | `test_r2_p1_3_p2_1` + `test_panna_phase2b_e2e` (9/9) |
+| **P1-4** | `sync.run_sync(..., calc_conn=None)` drains `_shots_agg_pending` at startup before skipping unchanged assets and passes `calc_conn` to `load_shot_events`; `__main__.py` wires `calc_conn`; `_drain_shots_agg_pending` checks stored `agg.shot_xg` against latest `xg._latest` formula so delayed drains NEVER delete freshly rescored `agg.shot_xg`. | `test_r2_p0_5_p1_4_p1_5_p1_7_p1_8` |
+| **P1-5** | Shared `infer_opta_shot_period` includes penalty-score check in Case 3 (`ownership.py`); both `ingest.py` and `ownership.py` set `is_on_target = None if outcome is None else (outcome in ("goal", "saved"))`. | `test_r2_p0_5_p1_4_p1_5_p1_7_p1_8` |
+| **P1-6** | `Store.save_matches` handles explicit `None` in `home_score_90`/`away_score_90`, protects `home_score_90`/`away_score_90` in `OPTA_MATCH_CELLS`, adds `("not_started", "postponed")` to `_LIFECYCLE_FORWARD`, and backfills 90-min baseline on equal `1-1` AET + penalties. | `test_r2_p0_6_p0_7_p0_9_p1_6` |
+| **P1-7** | `load_xmetrics` deduplicates `(sid, vmid, vtid, vpid)` (last row wins, `_stage_ord DESC` in `_panna_xm_pms`) BEFORE aggregating `team_xg`. | `test_r2_p0_5_p1_4_p1_5_p1_7_p1_8` |
+| **P1-8** | `load_lineups` requires 11 distinct non-substitute `formation_place` values (`1..11`) and never promotes substitutes/sub-ons, plus post-upsert SQL check under lock for cross-batch teams; `repair_opta_over11_starters` enforces 11 distinct non-sub `formation_place` values and re-verifies Opta `lineups` provenance under lock. | `test_r2_p0_5_p1_4_p1_5_p1_7_p1_8` + `test_pn76` |
+| **P1-9** | `identity.correct_sides` idempotently repairs Mig-188 children even when `core.matches` side is already `right`; `uefa.reconcile_teams` restricts Mig-188 updates to matches where `target` participates in `core.matches`. | `test_r2_p0_8_p1_2_p1_9_p1_10_p1_11` |
+| **P1-10** | `purge_merged_team_agg` enqueues affected `competition_season_id`s in `ops.dirty_scopes` BEFORE deleting `agg.*`, marks `status="incomplete"` on rebuild failure, and propagates status in Stage 2. | `test_r2_p0_8_p1_2_p1_9_p1_10_p1_11` |
+| **P1-11** | `forecast.refresh` stages forecasts in `pg_temp._mf_stage` and `INSERT ... SELECT ... JOIN core.matches` inside publication tx so mid-run deleted/merged fixtures cannot resurrect as orphans. | `test_r2_p0_8_p1_2_p1_9_p1_10_p1_11` |
+| **P1-12** | Preserves `_ownership_agg_pending` rows carrying `purged_witness_dobs` if Pass 5 fails (`ownership.py`); locks all affected `agg.player_match_grades` and `agg.round_teams` rows for the entire chunk in one sorted query (`reconcile.py:_drain_fixture_agg_pending`); unique `uuid4().hex[:8]` temp suffixes + `sha256:` normalization + re-raise `PannaIntegrityError` in `_ensure_bio_map()` (`sync.py`); `repair_phase3_cleanup` always invokes `purge_phantom_pms` (unless disabled), explicitly reports `{"status": "skipped"}` when `reep_index is None`, and calls `xg.prune_orphan_shot_xg`. | `test_pn83` + `test_r2_p0_8_p1_2_p1_9_p1_10_p1_11` |
+
+### P2 Fixes (5/5)
+| ID | Summary of Fix | E2E Proof |
+| :--- | :--- | :--- |
+| **P2-1** | Case 3 `_apply_joint_opta_parquet_tx` preserves original chronological `ordinal` per matched `event_id` and reuses freed ordinals before incrementing `max_ord`. | `test_r2_p1_3_p2_1` |
+| **P2-2** | `_materialize_asset_if_needed` reuses local `scratch` before GitHub API; lazy `mkdtemp` + `shutil.rmtree(ephemeral_scratch, ignore_errors=True)` in `finally:` in `_repair_player_ownership_impl`, `purge_phantom_pms`, and `repair_shot_coords` (verified `0` newly leaked `vega-panna-*` dirs across all runs). | Verified `0` leaked dirs in `$TMPDIR` |
+| **P2-3** | Copies `valid_from, valid_to` in `_merge_player_full` & `_sweep_residual_unindexed_refs`, and re-verifies each loser's live `merged_into` chain resolves to `canon_pid` under lock in `_sweep_residual_unindexed_refs`. | `test_pn73_pn74` + `test_panna_phase2_ownership_r2_e2e` |
+| **P2-4** | `repair_shot_coords` avoids dry-run double-count of `(0,0)`, nulls goalmouth `(0,0)` in chunk + fallback sweeps, restricts in-memory map to matches with Opta shots, deduplicates per-chunk keys, and pops processed chunk entries to keep RAM bounded. | `test_r2_p0_5_p1_4_p1_5_p1_7_p1_8` |
+| **P2-5** | Single-season `xg.refresh(conn, season)` stays season-scoped; added bounded PK-ordered `xg.prune_orphan_shot_xg(conn, chunk_size=200)`; chunked dead `agg.forecast_models` deletion in `purge_orphan_match_forecasts`. | `test_r2_p0_5_p1_4_p1_5_p1_7_p1_8` + `test_pn77_pn78` |
+
+---
+
+## 4. Exact Rerun Commands
 
 ### A. Python PG 18.3 Track B Phase 3 + Reep + Phase 2 Suites (Zero Skips)
 
@@ -67,14 +110,17 @@ def run_suite(name, modules):
         with psycopg.connect(adm, autocommit=True) as c:
             c.execute(f'DROP DATABASE IF EXISTS "{db}" WITH (FORCE)')
 
-run_suite("p3", ["test_panna_phase3_and_track3_e2e"])
-run_suite("reep", ["test_reep_bridge_e2e"])
-run_suite("p2bc_native", ["test_panna_phase2c_e2e", "test_panna_phase2b_e2e", "test_pannadata_native_e2e"])
-run_suite("p2r2", ["test_panna_phase2_ownership_r2_e2e", "test_panna_phase2_reconcile_r2_e2e"])
+run_suite("p3", ["backend.tests.test_panna_phase3_and_track3_e2e"])
+run_suite("reep", ["backend.tests.test_reep_bridge_e2e"])
+run_suite("own_r2", ["backend.tests.test_panna_phase2_ownership_r2_e2e"])
+run_suite("rec_r2", ["backend.tests.test_panna_phase2_reconcile_r2_e2e"])
+run_suite("p2c", ["backend.tests.test_panna_phase2c_e2e"])
+run_suite("p2b", ["backend.tests.test_panna_phase2b_e2e"])
+run_suite("native", ["backend.tests.test_pannadata_native_e2e"])
 PY
 ```
 
-### B. Core Python Regression Suites (`xg`, `forecast`, `identity`, `store`, `ci_zones`)
+### B. Core Python Regression Suites (`xg`, `forecast`, `ci_zones`, `source_identity`, `identity_corrections`, `store`, `sources`)
 
 ```bash
 VEGA_V2_SOURCES_TEST_DSN=postgresql://postgres@127.0.0.1:55483/vega_v2_sources_test \
@@ -82,7 +128,9 @@ VEGA_V2_IDENTITY_TEST_DSN=postgresql://postgres@127.0.0.1:55483/vega_v2_identity
 VEGA_V2_STORE_TEST_DSN=postgresql://postgres@127.0.0.1:55483/vega_v2_store_test \
 PYTHONPATH=backend:backend/tests \
 /Library/Frameworks/Python.framework/Versions/3.14/bin/python3 -m unittest -v \
-  test_xg test_forecast test_source_identity test_identity_corrections test_store test_ci_zones
+  backend.tests.test_xg backend.tests.test_forecast backend.tests.test_ci_zones \
+  backend.tests.test_source_identity backend.tests.test_identity_corrections \
+  backend.tests.test_store backend.tests.test_sources
 ```
 
 ### C. Node Read API Suites (`shots-etag`, `match-families`, `data-versions`, `versioned-reads`)
@@ -90,7 +138,7 @@ PYTHONPATH=backend:backend/tests \
 ```bash
 PATH="/Library/Frameworks/Python.framework/Versions/3.14/bin:$PATH" \
 VEGA_V2_API_NODE_TEST_DSN=postgresql://postgres@127.0.0.1:55483/vega_v2_api_node_test \
-VEGA_V2_SHOTS_ETAG_TEST_DSN=postgresql://postgres@127.0.0.1:55483/vega_v2_tb_shots_node \
+VEGA_V2_SHOTS_ETAG_TEST_DSN=postgresql://postgres@127.0.0.1:55483/vega_v2_api_node_test \
 node --test --test-concurrency=1 \
   backend/api/test/shots-etag.test.mjs \
   backend/api/test/match-families.test.mjs \
@@ -100,29 +148,27 @@ node --test --test-concurrency=1 \
 
 ---
 
-## 4. Actual Verification Results (`276 / 276` PASS, `0` Failures, `0` Errors, `0` Skips)
+## 5. Actual Round 2 Verification Results (`317 / 317` PASS, `0` Failures, `0` Errors, `0` Skips)
 
 | Suite | Expected | Actual | Duration | Skipped |
 | :--- | :--- | :--- | ---: | ---: |
-| `test_panna_phase3_and_track3_e2e` (`PN-73`..`PN-83`, real `ops.reep_links` `F07`, CLI dry-run) | `9/9 OK` | **`9/9 OK`** | `45.44s` | `0` |
-| `test_reep_bridge_e2e` (Track C Reep v1 compatibility post-rebase) | `30/30 OK` | **`30/30 OK`** | `12.34s` | `0` |
-| `test_panna_phase2_ownership_r2_e2e` + `test_panna_phase2_reconcile_r2_e2e` | `42/42 OK` | **`42/42 OK`** | `371.42s` | `0` |
-| `test_panna_phase2c_e2e` + `test_panna_phase2b_e2e` + `test_pannadata_native_e2e` | `32/32 OK` | **`32/32 OK`** | `171.24s` | `0` |
-| `test_xg` + `test_forecast` + `test_source_identity` + `test_identity_corrections` + `test_store` + `test_ci_zones` | `121/121 OK` | **`121/121 OK`** | `28.52s` | `0` |
-| Node API (`shots-etag`, `match-families`, `data-versions`, `versioned-reads`, incl. `GH137A-n` closure & trigger audit) | `42/42 pass` | **`42/42 pass`** | `16.37s` | `0` |
-| **Total** | **`276/276`** | **`276/276 OK`** | — | **`0`** |
+| `py_compile` (all 12 modified Python files) | `12/12 OK` | **`12/12 OK`** | `<1s` | `0` |
+| `test_panna_phase3_and_track3_e2e` (`PN-73`..`PN-83` + all 6 Round 2 adversarial suites, real `ReepIndex`) | `15/15 OK` | **`15/15 OK`** | `99.33s` | `0` |
+| `test_reep_bridge_e2e` (Track C Reep v1 compatibility) | `30/30 OK` | **`30/30 OK`** | `13.03s` | `0` |
+| `test_panna_phase2_ownership_r2_e2e` | `20/20 OK` | **`20/20 OK`** | `277.72s` | `0` |
+| `test_panna_phase2_reconcile_r2_e2e` | `22/22 OK` | **`22/22 OK`** | `151.68s` | `0` |
+| `test_panna_phase2c_e2e` | `8/8 OK` | **`8/8 OK`** | `54.07s` | `0` |
+| `test_panna_phase2b_e2e` | `9/9 OK` | **`9/9 OK`** | `37.2s` | `0` |
+| `test_pannadata_native_e2e` | `15/15 OK` | **`15/15 OK`** | `112.42s` | `0` |
+| `test_xg` (5) + `test_forecast` (48) + `test_ci_zones` (31) | `84/84 OK` | **`84/84 OK`** | `9.35s` | `0` |
+| `test_source_identity` (25) + `test_identity_corrections` (11) + `test_store` (1) + `test_sources` (35) | `72/72 OK` | **`72/72 OK`** | `41.73s` | `0` |
+| Node API (`shots-etag`, `match-families`, `data-versions`, `versioned-reads`, incl. `GH137A-n` closure & trigger audit) | `42/42 pass` | **`42/42 pass`** | `28.10s` | `0` |
+| **Total** | **`317/317`** | **`317/317 OK`** | — | **`0`** |
 
 ---
 
-## 5. Key Safety & Zero-FP Invariants Verified
+## 6. Database & Worktree Hygiene Verified
 
-1. **`OP-02` (`PN-79`) Idempotency:** `repair_shot_coords` streams authoritative raw `[0..100]` `opta_shot_events.parquet`, joins `core.shots` on `(season_id, match_id, provider_shot_key)`, skips PitchAPI shots, updates ONLY rows where scaled values `IS DISTINCT FROM` stored values, and was verified 100% idempotent on repeat run (`rows_updated=0`, `matches_updated=0`, bit-identical coordinates, `revision` unchanged).
-2. **`OP-03` (`PN-80`) `/shots` Cache & `agg.shot_xg` Coherency:** `SHOTS_SPEC` (`family: "match-shots"`) passes full `data-versions.test.mjs` (`GH137A-n` PostgreSQL read-table closure & trigger audit) AND `shots-etag.test.mjs` (ETag changes immediately on `agg.shot_xg` mutation without a `core.matches.revision` bump); `load_shot_events` / `repair_shot_coords` / Pass 1 Case 3 bump `revision`, queue `ops.dirty_scopes`, and purge stale `agg.shot_xg` in PK-ordered chunks.
-3. **`OP-04` (`PN-81`) Lifecycle vs Authority:** Dual unplayed matches keep `source='pitchapi'` without `prov('summary')='opta'`; already-linked Opta fixtures advance `not_started -> in_play -> finished` with live & final score progression and post-ET `home_score_90/away_score_90` preservation while keeping finished Opta scores immutable (`PN-06`), `PN-44` first-time linking date preserved, and `PN-56j` postponed rewind guard intact.
-4. **`PN-75` Residual #3B (0.000% FP):** `purge_phantom_pms` streams raw `opta_player_stats.parquet` (`minsPlayed`), preserves 100% of real played matches (`minsPlayed > 0`, healing `old.minutes_played`), fails closed with `PHANTOM_PMS_HAS_ACTIONS` when actions/events/shots exist, and `_move_match_scoped_player_facts` never migrates stat tables onto unused bench subs (`kh_mins == 0`).
-5. **`PN-76` Residual #4 (0.00% FP):** Pass 2 sub-contamination enforces all 6 guards (verified: purges `Ozobic` on bench-covered Opta matches, preserves `Ozobic` on `PN-56o` starters-only match); non-abbreviated `bio_disp` (`Al Musrati`, `Beni Mukendi`) works while abbreviated `'M. Sangaré'` stays strictly blocked; Pass 2 wrong-TM override emits `WRONG_CONTAM_TM_REVIEW`; Pass 3 merges `Matías Moreno` and `Tchanturishvili` (detaching wrong TM with `PASS3_WRONG_TM_DETACHED`).
-6. **`PN-77` & `PN-78` Residuals #5 & #6:** PK-ordered chunked deadlock-retryable `purge_merged_team_agg()` purges all 5 `agg.*` team tables and rebuilds survivor standings (`api.standings` gap = 0); `purge_orphan_match_forecasts()` and `forecast.refresh()` reap cross-season orphan `agg.match_forecasts` + dead `agg.forecast_models` while preserving live forecasts and `agg.match_forecast_log`.
-7. **Database Hygiene:** Post-run check on `127.0.0.1:55483`:
-   ```
-   SELECT datname FROM pg_database WHERE datname LIKE 'vega_v2_tb_%' -> []
-   ```
+1. **Disposable DBs cleaned:** `SELECT datname FROM pg_database WHERE datname LIKE 'vega_v2_tb_%'` -> `[]` (`0` leftover DBs on `127.0.0.1:55483`).
+2. **Temp directory leak check (`P2-2`):** `find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'vega-panna-*' -mmin -15` -> `0`.
+3. **Worktree cleanliness:** `backend/api/node_modules` symlink unlinked; `0` SQL migrations added; `0` files modified outside Track B ownership boundary; `.claude/` untracked/excluded from git commits.

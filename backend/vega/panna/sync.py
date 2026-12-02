@@ -10,9 +10,11 @@ import shutil
 import tempfile
 import time
 import urllib.request
+import uuid
 
 from .catalog import asset_sort_key, classify_asset, discover_github_assets
 from .ingest import (
+    _drain_shots_agg_pending,
     load_events,
     load_fbref_asset,
     load_fixtures,
@@ -75,7 +77,7 @@ def _materialize_ephemeral(
     and unlink `.part` immediately on any mismatch or error.
     """
     expected_size = asset.get("size")
-    expected_sha = (asset.get("sha256") or "").strip().lower() or None
+    expected_sha = (asset.get("sha256") or "").strip().lower().removeprefix("sha256:") or None
 
     if asset.get("path"):
         local_p = Path(asset["path"])
@@ -97,8 +99,10 @@ def _materialize_ephemeral(
         return local_p, False, actual_sha, actual_size
 
     scratch_dir.mkdir(parents=True, exist_ok=True)
-    tmp_path = scratch_dir / f"{asset['release_tag']}__{asset['name']}.tmp"
-    part_path = scratch_dir / f"{asset['release_tag']}__{asset['name']}.part"
+    # P1-12c: Unique per-call suffix prevents concurrent callers in a shared scratch dir from clobbering each other!
+    uniq = uuid.uuid4().hex[:8]
+    tmp_path = scratch_dir / f"{asset['release_tag']}__{asset['name']}.{uniq}.tmp"
+    part_path = scratch_dir / f"{asset['release_tag']}__{asset['name']}.{uniq}.part"
     headers = {"User-Agent": "vega-sport-panna-sync"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -200,6 +204,7 @@ def _set_state(conn, asset: dict, status: str, *, rows_processed: int = 0, rows_
 def run_sync(
     conn,
     *,
+    calc_conn=None,
     assets: list[dict] | None = None,
     scratch_dir: Path | None = None,
     token: str | None = None,
@@ -282,11 +287,17 @@ def run_sync(
                 mat = _materialize_ephemeral(players_bio_asset, scratch, token=token or os.environ.get("GITHUB_TOKEN"))
                 p_path, p_del = mat[0], mat[1]
                 _, _, bio_map = read_players_bio_map(p_path)
+            except PannaIntegrityError:
+                raise
             except Exception as exc:
                 _log("bio_preload_warn", detail=str(exc)[:300])
             finally:
                 if p_del and p_path is not None:
                     p_path.unlink(missing_ok=True)
+
+        # P1-4: Drain any pending _shots_agg_pending entries at startup BEFORE skipping unchanged assets!
+        if not dry_run:
+            _drain_shots_agg_pending(conn, calc_conn=calc_conn)
 
         processed = 0
         skipped = 0
@@ -324,7 +335,7 @@ def run_sync(
                 mat = _materialize_ephemeral(asset, scratch, token=token or os.environ.get("GITHUB_TOKEN"))
                 local_path, should_delete = mat[0], mat[1]
                 if len(mat) >= 4:
-                    raw_sha = (asset.get("sha256") or "").strip().lower()
+                    raw_sha = (asset.get("sha256") or "").strip().lower().removeprefix("sha256:")
                     persisted_sha = mat[2] if (should_delete or not raw_sha or _HEX_SHA256_RE.match(raw_sha)) else asset["sha256"]
                     verified_asset = {**asset, "sha256": persisted_sha, "size": mat[3]}
                 t_asset = time.monotonic()
@@ -358,7 +369,7 @@ def run_sync(
                 elif handler == "opta_events":
                     r_proc, r_writ = load_events(conn, local_path)
                 elif handler == "opta_shot_events":
-                    r_proc, r_writ = load_shot_events(conn, local_path)
+                    r_proc, r_writ = load_shot_events(conn, local_path, calc_conn=calc_conn)
                 elif handler == "opta_shots":
                     r_proc, r_writ = load_shot_aggregates(conn, local_path)
                 elif handler == "opta_player_stats":

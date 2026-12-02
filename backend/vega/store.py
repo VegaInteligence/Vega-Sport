@@ -42,10 +42,12 @@ GOVERNED_CELLS = {"half_time": ("home_score_ht", "away_score_ht")}
 OPTA_MATCH_CELLS = (
     "status", "match_date", "kickoff_at", "home_team_id", "away_team_id",
     "home_score", "away_score", "home_score_ht", "away_score_ht",
+    "home_score_90", "away_score_90",
     "home_score_et", "away_score_et", "home_penalty_score", "away_penalty_score",
     "venue_id", "referee_id", "attendance", "source",
 )
 _LIFECYCLE_FORWARD = frozenset({
+    ("not_started", "postponed"),
     ("not_started", "in_play"),
     ("not_started", "finished"),
     ("in_play", "finished"),
@@ -1585,10 +1587,21 @@ class Store:
                                     opta_hpen=ex_hpen, opta_apen=ex_apen,
                                 ):
                                     allow_aet_advance = True
-                                    if ex_h90 is None and ex_hs is not None:
-                                        row.setdefault("home_score_90", ex_hs)
-                                    if ex_a90 is None and ex_as is not None:
-                                        row.setdefault("away_score_90", ex_as)
+                                    # P1-6: Handle explicit None in row["home_score_90"] / row["away_score_90"]!
+                                    if ex_h90 is None and ex_hs is not None and row.get("home_score_90") is None:
+                                        row["home_score_90"] = ex_hs
+                                    if ex_a90 is None and ex_as is not None and row.get("away_score_90") is None:
+                                        row["away_score_90"] = ex_as
+                                elif (
+                                    ex_hs is not None and ex_as is not None
+                                    and row.get("home_score") == ex_hs and row.get("away_score") == ex_as
+                                    and row.get("home_penalty_score") is not None and row.get("away_penalty_score") is not None
+                                ):
+                                    # P1-6: Equal AET score (e.g. 1-1 AET + 4-3 pens) still records 90-min Opta baseline!
+                                    if ex_h90 is None and row.get("home_score_90") is None:
+                                        row["home_score_90"] = ex_hs
+                                    if ex_a90 is None and row.get("away_score_90") is None:
+                                        row["away_score_90"] = ex_as
                         opta_cols = [c for c in OPTA_MATCH_CELLS if c != "source" and c in row]
                         if opta_cols:
                             existing = self.conn.execute(
@@ -1823,12 +1836,14 @@ class Store:
                     (mid, family),
                 ).fetchone()
                 prior_prov = prov_row[0] if prov_row else None
-            # PN-83 / P1-11: On a PitchAPI rollback/re-ingest after an Opta takeover, ALWAYS rewrite
-            # rows even if ops.family_state.fingerprint still matches the old PitchAPI hash!
+            # PN-83 / P1-11 + P0-9: Force rewrite on PitchAPI rollback after an Opta takeover (`prior_prov == 'opta'`
+            # or NULL fingerprint cleared by `_mark_family_opta`), while keeping unchanged pre-Panna NULL-provenance
+            # replays non-destructive (`changed = False`, protecting `protect_attested_archive_goals`!).
             changed = (
                 not prior
-                or bytes(prior[0] or b"") != fingerprint
-                or (self._has_provenance and batch.coverage == "ok" and prior_prov != "pitchapi")
+                or prior[0] is None
+                or bytes(prior[0]) != fingerprint
+                or (self._has_provenance and batch.coverage == "ok" and prior_prov == "opta")
             )
             if changed:
                 scopes = self._scopes(mid, tables, season_id=sid) | {(None, home), (None, away)}

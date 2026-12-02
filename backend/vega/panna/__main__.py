@@ -511,17 +511,33 @@ def main(argv=None) -> int:
         eff_with_reep = bool(args.with_reep or eff_reep_dir is not None or env_reep_enabled)
         eff_reverse_tm = bool(eff_with_reep and not args.no_reverse_tm and not env_no_reverse_tm)
         reset_last_reep_load_state()
-        result = run_sync(
-            conn,
-            scratch_dir=Path(args.scratch) if args.scratch else None,
-            only=only,
-            force=args.force or (args.mode == "backfill"),
-            dry_run=args.dry_run or (args.mode == "dry-run"),
-            with_reep=eff_with_reep,
-            reep_dir=eff_reep_dir,
-            replay_external=args.replay_external,
-            reep_reverse_tm=eff_reverse_tm,
-        )
+        calc_url_sync = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
+        if calc_url_sync:
+            with psycopg.connect(calc_url_sync, autocommit=True, **CONNECTION) as sync_calc_conn:
+                result = run_sync(
+                    conn,
+                    calc_conn=sync_calc_conn,
+                    scratch_dir=Path(args.scratch) if args.scratch else None,
+                    only=only,
+                    force=args.force or (args.mode == "backfill"),
+                    dry_run=args.dry_run or (args.mode == "dry-run"),
+                    with_reep=eff_with_reep,
+                    reep_dir=eff_reep_dir,
+                    replay_external=args.replay_external,
+                    reep_reverse_tm=eff_reverse_tm,
+                )
+        else:
+            result = run_sync(
+                conn,
+                scratch_dir=Path(args.scratch) if args.scratch else None,
+                only=only,
+                force=args.force or (args.mode == "backfill"),
+                dry_run=args.dry_run or (args.mode == "dry-run"),
+                with_reep=eff_with_reep,
+                reep_dir=eff_reep_dir,
+                replay_external=args.replay_external,
+                reep_reverse_tm=eff_reverse_tm,
+            )
         if isinstance(result, dict):
             if eff_with_reep:
                 load_state = get_last_reep_load_state()
