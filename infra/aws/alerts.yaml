@@ -290,17 +290,18 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
+  # A single normal five-minute period during sustained high swap used to rearm the alert (#364).
   DatabaseHighSwapAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-db-high-swap
-      AlarmDescription: Over 256 MB swap usage on vega-football-db-postgres for 15 minutes
+      AlarmDescription: Over 256 MiB swap usage on vega-football-db-postgres in 3 of the last 4 five-minute periods
       Namespace: AWS/RDS
       MetricName: SwapUsage
       Dimensions: [{Name: DBInstanceIdentifier, Value: vega-football-db-postgres}]
       Statistic: Average
       Period: 300
-      EvaluationPeriods: 3
+      EvaluationPeriods: 4
       DatapointsToAlarm: 3
       Threshold: 268435456
       ComparisonOperator: GreaterThanThreshold

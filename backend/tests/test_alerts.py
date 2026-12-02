@@ -42,6 +42,7 @@ Failure modes, and what is expected:
 """
 import json
 import math
+import operator
 import re
 import shutil
 import subprocess
@@ -656,12 +657,15 @@ class AlarmsOfGH204Test(unittest.TestCase):
 
     def test_GH340_database_swap_usage_alarm_and_dashboard_metric(self):
         alarm = alarm_named(self.alerts, "vega-v2-db-high-swap")
+        # GH364: 3 of the last 4 five-minute periods (#343 had 3 of 3); the rest as #343 set it, under the same logical ID.
         self.assertEqual(
             (prop(alarm, "Namespace"), prop(alarm, "MetricName"), prop(alarm, "Statistic"),
              prop(alarm, "Period"), prop(alarm, "EvaluationPeriods"), prop(alarm, "DatapointsToAlarm"),
              prop(alarm, "Threshold"), prop(alarm, "ComparisonOperator"), prop(alarm, "TreatMissingData")),
-            ("AWS/RDS", "SwapUsage", "Average", "300", "3", "3", "268435456", "GreaterThanThreshold", "notBreaching"),
+            ("AWS/RDS", "SwapUsage", "Average", "300", "4", "3", "268435456", "GreaterThanThreshold", "notBreaching"),
         )
+        self.assertEqual(alarms(self.alerts).get("DatabaseHighSwapAlarm"), alarm)
+        self.assertIn("3 of the last 4 five-minute periods", prop(alarm, "AlarmDescription"))
         self.assertIn("{Name: DBInstanceIdentifier, Value: vega-football-db-postgres}", alarm)
         self.assertEqual(prop(alarm, "AlarmActions"), "[!Ref Topic]")
         self.assertEqual(prop(alarm, "OKActions"), "[!Ref Topic]")
@@ -682,6 +686,87 @@ class AlarmsOfGH204Test(unittest.TestCase):
             self.assertIn(needle, block)
         grants = one(r"^  DeployGrants: \{Value: '(\d+)'\}$", self.roles, "the deployed grants version")
         self.assertIn(f'[ "$(output vega-v2-deploy-roles DeployGrants)" = {grants} ]', self.deploy)
+
+
+MIB = 1024 ** 2
+COMPARE = {"GreaterThanThreshold": operator.gt, "GreaterThanOrEqualToThreshold": operator.ge,
+           "LessThanThreshold": operator.lt, "LessThanOrEqualToThreshold": operator.le}
+# Synthetic five-minute averages of SwapUsage, in bytes. PEAK is close to the 1,264 MB GH #340 measured.
+NORMAL, HIGH, PEAK = 200 * MIB, 300 * MIB, 1264 * MIB
+CALM = [NORMAL] * 4
+
+
+def alarm_emails(alarm, averages):
+    """The e-mails an alarm sends over consecutive five-minute averages, by the M out of N reading of DatapointsToAlarm (M)
+    and EvaluationPeriods (N) read from the template: ALARM once M of the last N are past the threshold, OK once fewer
+    are. Not CloudWatch itself: no evaluation each minute, no missing, late or partial datapoint."""
+    n, m = int(prop(alarm, "EvaluationPeriods")), int(prop(alarm, "DatapointsToAlarm"))
+    past = [COMPARE[prop(alarm, "ComparisonOperator")](value, float(prop(alarm, "Threshold"))) for value in averages]
+    assert not any(past[:n]), "a scenario opens on a full window of normal periods: the alarm starts in OK"
+    state, sent = "OK", []
+    for end in range(n, len(past) + 1):
+        now = "ALARM" if sum(past[end - n:end]) >= m else "OK"
+        if now != state:
+            sent.append(now)
+        state = now
+    return sent
+
+
+class HighSwapEmailsTest(unittest.TestCase):
+    """GH364 / VI-195: the same high swap told again and again. The failure modes and the expected e-mails were written
+    first, in docs/audits/2026-12-02/preuves/gh364-db-high-swap-repeats/EVIDENCE.md. Each scenario opens on CALM."""
+
+    def setUp(self):
+        self.alerts = text(ALERTS)
+        self.alarm = alarm_named(self.alerts, "vega-v2-db-high-swap")
+        self.exact = int(prop(self.alarm, "Threshold"))
+
+    def check(self, *cases):
+        for name, periods, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(alarm_emails(self.alarm, CALM + periods), expected)
+
+    def test_GH364_a_one_normal_period_in_a_run_of_highs_sends_nothing(self):
+        self.check(("one dip", [HIGH] * 6 + [NORMAL] + [HIGH] * 6, ["ALARM"]),
+                   ("a dip every fourth period", ([HIGH] * 3 + [NORMAL]) * 4, ["ALARM"]))
+
+    def test_GH364_b_the_first_incident_is_told_on_its_third_period(self):
+        self.check(("two highs", [HIGH] * 2, []),
+                   ("three highs, 15 minutes", [HIGH] * 3, ["ALARM"]),
+                   ("GH #340 size", [PEAK] * 3, ["ALARM"]))
+
+    def test_GH364_c_recovery_takes_two_normal_periods_after_a_run_of_highs(self):
+        self.check(("one normal period", [HIGH] * 6 + [NORMAL], ["ALARM"]),
+                   ("two normal periods", [HIGH] * 6 + [NORMAL] * 2, ["ALARM", "OK"]))
+
+    def test_GH364_d_a_second_incident_after_a_recovery_is_told_again(self):
+        self.check(("recovered, then a second incident", [HIGH] * 6 + [NORMAL] * 6 + [HIGH] * 6 + [NORMAL] * 2,
+                    ["ALARM", "OK", "ALARM", "OK"]),
+                   # Two normal periods between runs are a recovery, as with 3 of 3 (EVIDENCE.md, limits).
+                   ("two normal periods between runs", [HIGH] * 6 + [NORMAL] * 2 + [HIGH] * 3, ["ALARM", "OK", "ALARM"]))
+
+    def test_GH364_e_exactly_the_threshold_is_not_over_it(self):
+        self.check(("exactly the threshold", [self.exact] * 6, []),
+                   ("one byte over", [self.exact + 1] * 3, ["ALARM"]),
+                   ("a dip to exactly the threshold", [HIGH] * 6 + [self.exact] + [HIGH] * 3, ["ALARM"]))
+
+    def test_GH364_f_three_highs_in_four_periods_not_in_a_row(self):
+        self.check(("high, normal, high, high", [HIGH, NORMAL, HIGH, HIGH], ["ALARM"]),
+                   ("high, high, normal, high", [HIGH, HIGH, NORMAL, HIGH], ["ALARM"]),
+                   ("scattered, then one normal period", [HIGH, NORMAL, HIGH, HIGH, NORMAL], ["ALARM", "OK"]),
+                   ("three highs over five periods", [HIGH, NORMAL, NORMAL, HIGH, HIGH], []),
+                   ("alternating", [HIGH, NORMAL] * 4, []),
+                   ("one spike", [PEAK] + CALM, []),
+                   ("two spikes", [PEAK] * 2 + CALM, []))
+
+    def test_GH364_g_the_low_memory_alarm_keeps_its_own_settings(self):
+        memory = alarm_named(self.alerts, "vega-v2-db-low-memory")
+        self.assertEqual(
+            (prop(memory, "MetricName"), prop(memory, "Statistic"), prop(memory, "Period"), prop(memory, "EvaluationPeriods"),
+             prop(memory, "DatapointsToAlarm"), prop(memory, "Threshold"), prop(memory, "ComparisonOperator"),
+             prop(memory, "TreatMissingData"), prop(memory, "AlarmActions"), prop(memory, "OKActions")),
+            ("FreeableMemory", "Minimum", "300", "3", None, "314572800", "LessThanThreshold", "notBreaching",
+             "[!Ref Topic]", "[!Ref Topic]"))
 
 
 if __name__ == "__main__":
