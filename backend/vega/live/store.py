@@ -708,9 +708,10 @@ class MemoryStore:
         if remaining is not None:
             item["provider_remaining"] = int(remaining)
         if reset_at is not None:
-            cur_rst = item.get("provider_reset_at") or 0
-            if int(reset_at) > cur_rst:
-                item["provider_reset_at"] = int(reset_at)
+            rst_f = float(reset_at)
+            cur_rst = float(item.get("provider_reset_at") or 0)
+            if rst_f > cur_rst:
+                item["provider_reset_at"] = rst_f
         if limit is not None:
             item["provider_limit"] = int(limit)
         item["expires_at"] = int(now + 48 * 3600)
@@ -758,20 +759,24 @@ class MemoryStore:
             self.record_provider_embargo(paused_until, remaining=remaining, limit=limit, reset_at=reset_at, now=now)
         key = f"{QUOTA_PREFIX}{utc_day}"
         item = self.tables[STATE].setdefault(key, {"match": key, "live_calls": 0})
-        cur_rst = item.get("provider_reset_at")
-        # R2-P2-4c: ignore stale responses belonging to a strictly older reset window!
-        if cur_rst is not None and reset_at is not None and int(reset_at) < int(cur_rst) - 60:
-            return dict(item)
         now_f = float(now)
+        cur_rst = item.get("provider_reset_at")
+        # R2-P2-4c / R12-P1-4: ignore stale responses belonging to a strictly older reset window (float 60.0 s)!
+        if cur_rst is not None and reset_at is not None and float(reset_at) < float(cur_rst) - 60.0:
+            return dict(item)
+        # R12-P1-3: reject pre-reset remaining-only observations arriving before the crossed provider_window_floor!
+        cur_floor = item.get("provider_window_floor")
+        if reset_at is None and remaining is not None and isinstance(cur_floor, (int, float)) and now_f < float(cur_floor):
+            return dict(item)
         new_window = (
             cur_rst is not None
             and reset_at is not None
-            and int(reset_at) > int(cur_rst) + 60
+            and float(reset_at) > float(cur_rst) + 60.0
         )
         expired_window = (
             cur_rst is not None
             and reset_at is None
-            and int(cur_rst) <= int(now_f)
+            and float(cur_rst) <= now_f
         )
         cur_rem_until = item.get("provider_remaining_until")
         expired_rem_until = isinstance(cur_rem_until, (int, float)) and float(cur_rem_until) <= now_f
@@ -783,6 +788,8 @@ class MemoryStore:
             if replaced:
                 item["provider_remaining"] = rem_i
                 if expired_window:
+                    # R12-P1-3: persist the crossed reset boundary as provider_window_floor before clearing provider_reset_at!
+                    item["provider_window_floor"] = max(float(cur_floor), float(cur_rst)) if isinstance(cur_floor, (int, float)) else float(cur_rst)
                     item.pop("provider_reset_at", None)
             elif lowered:
                 item["provider_remaining"] = rem_i
@@ -808,8 +815,9 @@ class MemoryStore:
             item.pop("provider_remaining", None)
             item.pop("provider_remaining_until", None)
         if reset_at is not None:
-            if cur_rst is None or int(reset_at) > int(cur_rst):
-                item["provider_reset_at"] = int(reset_at)
+            rst_f = float(reset_at)
+            if cur_rst is None or rst_f > float(cur_rst):
+                item["provider_reset_at"] = rst_f
         if limit is not None:
             item["provider_limit"] = int(limit)
         item["expires_at"] = int(now_f + 48 * 3600)
@@ -1619,7 +1627,7 @@ class DynamoStore:
             vals[":rem"] = {"N": str(int(remaining))}
         if reset_at is not None:
             sets.append("provider_reset_at = :rst")
-            vals[":rst"] = {"N": str(int(reset_at))}
+            vals[":rst"] = {"N": f"{float(reset_at):.6f}"}
         if limit is not None:
             sets.append("provider_limit = :lim")
             vals[":lim"] = {"N": str(int(limit))}
@@ -1721,8 +1729,27 @@ class DynamoStore:
             res = self.client.update_item(**kwargs)
             return self._plain(res.get("Attributes", {}))
 
+        def _try_update_atomic_obs(sets, vals, *, cond, removes=()):
+            # R12-P2-1: commit BOTH quota values AND provider_observed_at = :obs in ONE atomic UpdateItem first!
+            # ONLY on ConditionalCheckFailedException, read get_state(key) once: if cur_obs > now_f, retry WITHOUT
+            # touching provider_observed_at so out-of-order newer reset windows & lower remaining still apply cleanly!
+            try:
+                return _try_update(
+                    sets + ["provider_observed_at = :obs"],
+                    {**vals, ":obs": {"N": obs_str}},
+                    cond=f"({cond}) AND (attribute_not_exists(provider_observed_at) OR provider_observed_at <= :obs)",
+                    removes=removes,
+                )
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise
+            cur = self.get_state(key)
+            cur_obs = cur.get("provider_observed_at") if isinstance(cur, dict) else None
+            if isinstance(cur_obs, (int, float)) and float(cur_obs) > now_f:
+                return _try_update(sets, vals, cond=cond, removes=removes)
+            raise ClientError({"Error": {"Code": "ConditionalCheckFailedException", "Message": "cond"}}, "UpdateItem")
+
         def _advance_observed_at(current_doc):
-            # R11-P1-2: monotonically advance provider_observed_at independently of remaining/reset_at precedence!
             try:
                 return _try_update(
                     ["provider_observed_at = :obs"],
@@ -1737,27 +1764,30 @@ class DynamoStore:
         rem_extra_sets = ["provider_remaining_until = :rem_until"] if rem_until_str is not None else []
         rem_extra_vals = {":rem_until": {"N": rem_until_str}} if rem_until_str is not None else {}
         rem_extra_removes = () if rem_until_str is not None else ("provider_remaining_until",)
+        floor_guard = "(attribute_not_exists(provider_window_floor) OR provider_window_floor <= :now_f)"
 
-        # R1-P2-3 / R2-P2-4c / R3-P2-3 / R4-P1-1 / R10-P1-1 / R10-P1-2 / R11-P1-2:
-        # - Monotonic max provider_reset_at (NEVER rewind provider_reset_at, even within 60 s jitter!)
-        # - Monotonic min provider_remaining within same reset window (replacing expired provider_remaining_until!)
-        # - Separate monotonic provider_observed_at advance (including equal-remaining responses) so out-of-order
-        #   newer explicit reset windows and lower remaining are NEVER vetoed!
+        # R1-P2-3 / R2-P2-4c / R3-P2-3 / R4-P1-1 / R10-P1-1 / R10-P1-2 / R11-P1-2 / R12-P1-3 / R12-P1-4 / R12-P2-1:
+        # - Fractional float provider_reset_at (60.0 s window math, no integer truncation!)
+        # - Single atomic UpdateItem for quota values + provider_observed_at (fallback without obs ONLY when cur_obs > now_f)
+        # - Persist crossed provider_window_floor whenever expired_window clears provider_reset_at, blocking pre-reset remaining-only writes
         # - Reset-only window advance REMOVES stale provider_remaining and provider_remaining_until
-        # - Older reset windows (>60 s behind) are strictly ignored!
+        # - Older reset windows (>60.0 s behind) are strictly ignored!
         if remaining is not None and reset_at is not None:
-            rst_i = int(reset_at)
+            rst_f = float(reset_at)
+            rst_str = f"{rst_f:.6f}"
+            rst_cutoff_str = f"{rst_f - 60.0:.6f}"
+            rst_plus_60_str = f"{rst_f + 60.0:.6f}"
             rem_i = int(remaining)
             try:
-                # Attempt 1: set/advance provider_reset_at (monotonic <= :rst) & update provider_remaining!
-                out = _try_update(
+                # Attempt 1: set/advance provider_reset_at (monotonic <= :rst) & update provider_remaining + provider_observed_at atomically!
+                return _try_update_atomic_obs(
                     base_sets + ["provider_remaining = :rem", "provider_reset_at = :rst"] + rem_extra_sets,
                     {
                         **base_vals,
                         **rem_extra_vals,
                         ":rem": {"N": str(rem_i)},
-                        ":rst": {"N": str(rst_i)},
-                        ":rst_cutoff": {"N": str(rst_i - 60)},
+                        ":rst": {"N": rst_str},
+                        ":rst_cutoff": {"N": rst_cutoff_str},
                         ":now_f": {"N": obs_str},
                     },
                     cond=(
@@ -1766,20 +1796,19 @@ class DynamoStore:
                     ),
                     removes=rem_extra_removes,
                 )
-                return _advance_observed_at(out)
             except ClientError as error:
                 if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
                     raise
             try:
-                # Attempt 2: same-window jitter (cur_rst in (rst, rst + 60]) -> lower/replace expired remaining ONLY without rewinding provider_reset_at!
-                out = _try_update(
+                # Attempt 2: same-window jitter (cur_rst in (rst, rst + 60.0]) -> lower/replace expired remaining ONLY without rewinding provider_reset_at!
+                return _try_update_atomic_obs(
                     base_sets + ["provider_remaining = :rem"] + rem_extra_sets,
                     {
                         **base_vals,
                         **rem_extra_vals,
                         ":rem": {"N": str(rem_i)},
-                        ":rst": {"N": str(rst_i)},
-                        ":rst_plus_60": {"N": str(rst_i + 60)},
+                        ":rst": {"N": rst_str},
+                        ":rst_plus_60": {"N": rst_plus_60_str},
                         ":now_f": {"N": obs_str},
                     },
                     cond=(
@@ -1788,7 +1817,6 @@ class DynamoStore:
                     ),
                     removes=rem_extra_removes,
                 )
-                return _advance_observed_at(out)
             except ClientError as error:
                 if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
                     raise
@@ -1798,8 +1826,8 @@ class DynamoStore:
                     base_sets + ["provider_reset_at = :rst"],
                     {
                         **base_vals,
-                        ":rst": {"N": str(rst_i)},
-                        ":rst_cutoff": {"N": str(rst_i - 60)},
+                        ":rst": {"N": rst_str},
+                        ":rst_cutoff": {"N": rst_cutoff_str},
                     },
                     cond="attribute_not_exists(provider_reset_at) OR (provider_reset_at >= :rst_cutoff AND provider_reset_at < :rst)",
                 )
@@ -1817,7 +1845,7 @@ class DynamoStore:
                         **base_vals,
                         ":obs": {"N": obs_str},
                         ":rem": {"N": str(rem_i)},
-                        ":rst_plus_60": {"N": str(rst_i + 60)},
+                        ":rst_plus_60": {"N": rst_plus_60_str},
                     },
                     cond=(
                         "(attribute_not_exists(provider_reset_at) OR provider_reset_at <= :rst_plus_60) "
@@ -1835,41 +1863,53 @@ class DynamoStore:
             try:
                 if rem_until_str is not None:
                     active_cond = (
-                        "(attribute_not_exists(provider_reset_at) OR provider_reset_at > :now_f) "
+                        f"{floor_guard} AND (attribute_not_exists(provider_reset_at) OR provider_reset_at > :now_f) "
                         "AND (attribute_not_exists(provider_remaining) OR provider_remaining > :rem "
                         "OR (attribute_exists(provider_remaining_until) AND (provider_remaining_until <= :now_f OR (provider_remaining = :rem AND provider_remaining_until < :rem_until))))"
                     )
                 else:
                     active_cond = (
-                        "(attribute_not_exists(provider_reset_at) OR provider_reset_at > :now_f) "
+                        f"{floor_guard} AND (attribute_not_exists(provider_reset_at) OR provider_reset_at > :now_f) "
                         "AND (attribute_not_exists(provider_remaining) OR provider_remaining > :rem "
                         "OR (attribute_exists(provider_remaining_until) AND provider_remaining_until <= :now_f))"
                     )
-                out = _try_update(
+                return _try_update_atomic_obs(
                     base_sets + ["provider_remaining = :rem"] + rem_extra_sets,
                     {**base_vals, **rem_extra_vals, ":rem": {"N": str(rem_i)}, ":now_f": {"N": obs_str}},
                     cond=active_cond,
                     removes=rem_extra_removes,
                 )
-                return _advance_observed_at(out)
             except ClientError as error:
                 if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
                     raise
+            # R12-P1-3: previous reset_at already expired -> capture exact old provider_reset_at, persist it as
+            # provider_window_floor, replace remaining, and REMOVE provider_reset_at atomically (disjoint SET/REMOVE paths)!
+            cur_row = self.get_state(key)
+            old_rst = cur_row.get("provider_reset_at") if isinstance(cur_row, dict) else None
+            if isinstance(old_rst, (int, float)) and float(old_rst) <= now_f:
+                old_rst_f = float(old_rst)
+                prev_floor = cur_row.get("provider_window_floor")
+                new_floor_f = max(float(prev_floor), old_rst_f) if isinstance(prev_floor, (int, float)) else old_rst_f
+                try:
+                    exp_removes = ("provider_reset_at",) + rem_extra_removes
+                    return _try_update_atomic_obs(
+                        base_sets + ["provider_remaining = :rem", "provider_window_floor = :floor"] + rem_extra_sets,
+                        {
+                            **base_vals,
+                            **rem_extra_vals,
+                            ":rem": {"N": str(rem_i)},
+                            ":now_f": {"N": obs_str},
+                            ":old_rst": {"N": f"{old_rst_f:.6f}"},
+                            ":floor": {"N": f"{new_floor_f:.6f}"},
+                        },
+                        cond=f"{floor_guard} AND provider_reset_at = :old_rst",
+                        removes=exp_removes,
+                    )
+                except ClientError as error:
+                    if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                        raise
             try:
-                # Previous reset_at already expired: replace with fresh remaining and REMOVE expired provider_reset_at!
-                exp_removes = ("provider_reset_at",) + rem_extra_removes
-                out = _try_update(
-                    base_sets + ["provider_remaining = :rem"] + rem_extra_sets,
-                    {**base_vals, **rem_extra_vals, ":rem": {"N": str(rem_i)}, ":now_f": {"N": obs_str}},
-                    cond="attribute_exists(provider_reset_at) AND provider_reset_at <= :now_f",
-                    removes=exp_removes,
-                )
-                return _advance_observed_at(out)
-            except ClientError as error:
-                if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
-                    raise
-            try:
-                # Equal-remaining observation in active window advances provider_observed_at!
+                # Equal-remaining observation in active window (>= provider_window_floor) advances provider_observed_at!
                 return _try_update(
                     base_sets + ["provider_observed_at = :obs"],
                     {
@@ -1879,7 +1919,7 @@ class DynamoStore:
                         ":now_f": {"N": obs_str},
                     },
                     cond=(
-                        "(attribute_not_exists(provider_reset_at) OR provider_reset_at > :now_f) "
+                        f"{floor_guard} AND (attribute_not_exists(provider_reset_at) OR provider_reset_at > :now_f) "
                         "AND provider_remaining = :rem "
                         "AND (attribute_not_exists(provider_observed_at) OR provider_observed_at < :obs)"
                     ),
@@ -1890,12 +1930,14 @@ class DynamoStore:
                 raise
 
         if reset_at is not None:
-            rst_i = int(reset_at)
+            rst_f = float(reset_at)
+            rst_str = f"{rst_f:.6f}"
+            rst_cutoff_str = f"{rst_f - 60.0:.6f}"
             try:
                 # Attempt 1 (R4-P1-1a): strictly newer window -> advance provider_reset_at AND REMOVE stale provider_remaining!
                 return _try_update(
                     base_sets + ["provider_reset_at = :rst"],
-                    {**base_vals, ":rst": {"N": str(rst_i)}, ":rst_cutoff": {"N": str(rst_i - 60)}},
+                    {**base_vals, ":rst": {"N": rst_str}, ":rst_cutoff": {"N": rst_cutoff_str}},
                     cond="attribute_exists(provider_reset_at) AND provider_reset_at < :rst_cutoff",
                     removes=("provider_remaining", "provider_remaining_until"),
                 )
@@ -1906,7 +1948,7 @@ class DynamoStore:
                 # Attempt 2: first-time or same-window monotonic advance (provider_reset_at < :rst) keeping provider_remaining!
                 return _try_update(
                     base_sets + ["provider_reset_at = :rst"],
-                    {**base_vals, ":rst": {"N": str(rst_i)}, ":rst_cutoff": {"N": str(rst_i - 60)}},
+                    {**base_vals, ":rst": {"N": rst_str}, ":rst_cutoff": {"N": rst_cutoff_str}},
                     cond="attribute_not_exists(provider_reset_at) OR (provider_reset_at >= :rst_cutoff AND provider_reset_at < :rst)",
                 )
             except ClientError as error:

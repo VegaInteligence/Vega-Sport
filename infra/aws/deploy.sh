@@ -1759,8 +1759,25 @@ deploy_live_stack() {
         exit 1
       fi
     fi
+    prev_rollover_future=false
+    if [ -n "$prev_rollover_at" ]; then
+      if python3 -c '
+from datetime import datetime, timezone
+import sys
+val = (sys.argv[1] or "").strip()
+if not val or val == "None":
+    sys.exit(1)
+dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+if dt.tzinfo is None:
+    dt = dt.replace(tzinfo=timezone.utc)
+sys.exit(0 if dt > datetime.now(timezone.utc) else 1)
+' "$prev_rollover_at" 2>/dev/null; then
+        prev_rollover_future=true
+      fi
+    fi
+    inputs_changed=false
+    old_running_behind=false
     if [ -n "$live_running" ]; then
-      td_changed=false
       for _pair in \
         "ImageTag=$live_image" \
         "LiveProvider=${LIVE_PROVIDER:-}" \
@@ -1774,13 +1791,13 @@ deploy_live_stack() {
         _want=${_pair#*=}
         _cur=$(live_param "$_k")
         if [ "$_cur" != "$_want" ]; then
-          td_changed=true
+          inputs_changed=true
           break
         fi
       done
-      if [ "$td_changed" = false ] && [ -n "$prev_live_td" ]; then
-        # R7-P1-3(d) / R8-P2-1: if an earlier failed Pass 2 left an older-revision task still RUNNING behind
-        # the current stack TD, detect td != prev_live_td across ALL 100-ARN batches and schedule Pass 1 RolloverSchedule!
+      if [ "$inputs_changed" = false ] && [ -n "$prev_live_td" ]; then
+        # R7-P1-3(d) / R8-P2-1 / R12-P2-2: detect older-revision tasks still RUNNING behind current stack TD
+        # across ALL 100-ARN batches (validating failures[]), tracked separately from parameter inputs_changed!
         # shellcheck disable=SC2086
         set -- $live_running
         while [ "$#" -gt 0 ]; do
@@ -1801,7 +1818,7 @@ for t in data.get("tasks") or []:
         break
 ' "$prev_live_td" <<<"$AWS_OUT") || { echo "deploy: running vega-v2-live describe-tasks returned failures: nothing is changed" >&2; exit 1; }
               if [ -n "$_old_running" ]; then
-                td_changed=true
+                old_running_behind=true
               fi
             fi
           else
@@ -1810,28 +1827,19 @@ for t in data.get("tasks") or []:
           fi
         done
       fi
-      if [ "$td_changed" = true ]; then
-        pass1_rollover_at=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) + timedelta(seconds=90)).strftime("%Y-%m-%dT%H:%M:%S"))')
-        pass1_fresh_rollover=true
-        echo "deploy: live task definition inputs changed while running; scheduling zero-blackout handoff in Pass 1 at ${pass1_rollover_at}Z"
-      fi
     fi
-    if [ "$pass1_fresh_rollover" != true ] && [ -n "$prev_rollover_at" ]; then
-      # R9-P1-2(b): preserve an already-pending future RolloverSchedule instead of clearing LiveRolloverAt on Pass 1!
-      if python3 -c '
-from datetime import datetime, timezone
-import sys
-val = (sys.argv[1] or "").strip()
-if not val or val == "None":
-    sys.exit(1)
-dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
-if dt.tzinfo is None:
-    dt = dt.replace(tzinfo=timezone.utc)
-sys.exit(0 if dt > datetime.now(timezone.utc) else 1)
-' "$prev_rollover_at" 2>/dev/null; then
-        pass1_rollover_at=$prev_rollover_at
-        echo "deploy: preserving pending live rollover schedule at ${pass1_rollover_at}"
-      fi
+    if [ "$inputs_changed" = true ]; then
+      pass1_rollover_at=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) + timedelta(seconds=90)).strftime("%Y-%m-%dT%H:%M:%S"))')
+      pass1_fresh_rollover=true
+      echo "deploy: live task definition inputs changed while running; scheduling zero-blackout handoff in Pass 1 at ${pass1_rollover_at}Z"
+    elif [ "$prev_rollover_future" = true ]; then
+      # R9-P1-2(b) / R12-P2-2: preserve an already-pending future RolloverSchedule instead of wiping OR postponing it!
+      pass1_rollover_at=$prev_rollover_at
+      echo "deploy: preserving pending live rollover schedule at ${pass1_rollover_at}"
+    elif [ "$old_running_behind" = true ]; then
+      pass1_rollover_at=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) + timedelta(seconds=90)).strftime("%Y-%m-%dT%H:%M:%S"))')
+      pass1_fresh_rollover=true
+      echo "deploy: older live task definition still running behind current stack; scheduling zero-blackout handoff in Pass 1 at ${pass1_rollover_at}Z"
     fi
   fi
   stack vega-v2-live live.yaml --capabilities CAPABILITY_IAM \
@@ -1950,8 +1958,9 @@ print(1 if stopping else 0, "-" if max_stopped is None else max_stopped, " ".joi
             fi
           done
         fi
-        # R11-P2-3: re-describe old STOPPED tasks with missing/empty stoppedAt once; if still unresolved, treat as stopping!
-        if [ "$live_stopping_old" != true ] && [ -n "$unresolved_stopped_arns" ]; then
+        # R11-P2-3 / R12-P2-3: ALWAYS re-describe old STOPPED tasks with missing/empty stoppedAt once (even when
+        # another task in the batch was STOPPING!) so every batch is validated for failures[] and unresolved tasks fail safe!
+        if [ -n "$unresolved_stopped_arns" ]; then
           # shellcheck disable=SC2086
           set -- $unresolved_stopped_arns
           while [ "$#" -gt 0 ]; do

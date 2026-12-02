@@ -758,14 +758,17 @@ class PitchClient:
             )
             try:
                 if self._transport == self._request:
-                    status, headers, raw, headers_received_at = self._request(req_obj, req_timeout, wall_clock=_wall)
+                    try:
+                        tr_res = self._request(req_obj, req_timeout, wall_clock=_wall)
+                    except TypeError:
+                        tr_res = self._request(req_obj, req_timeout)
                 else:
                     tr_res = self._transport(req_obj, req_timeout)
-                    if len(tr_res) == 4:
-                        status, headers, raw, headers_received_at = tr_res
-                    else:
-                        status, headers, raw = tr_res
-                        headers_received_at = _wall()
+                if len(tr_res) == 4:
+                    status, headers, raw, headers_received_at = tr_res
+                else:
+                    status, headers, raw = tr_res
+                    headers_received_at = _wall()
             except (URLError, OSError, TimeoutError):
                 emit(None, "TRANSPORT_ERROR")
                 if attempt < self.retries:
