@@ -408,25 +408,102 @@ def pairs(conn):
     return [(team, *found[team]) for team in drops if team not in refused], len(seen)
 
 
+def _existing_mig188_team_tables(conn) -> list[str]:
+    from ..panna.catalog import UNINDEXED_MIG188_TEAM_TABLES
+
+    out = []
+    for tbl in UNINDEXED_MIG188_TEAM_TABLES:
+        if conn.execute("SELECT to_regclass(%s) IS NOT NULL", (f"core.{tbl}",)).fetchone()[0]:
+            out.append(tbl)
+    return out
+
+
+def _mig188_match_slices_for_teams(conn, teams: list[int], compact_tables: list[str]) -> dict[int, list[int]]:
+    """Collect (season_id -> match_ids) for `teams` so core.match_actions is ALWAYS partition+PK pruned (PN-73)."""
+    by_season: dict[int, set[int]] = {}
+    if not teams:
+        return {}
+    for sid, mid in conn.execute(
+        "SELECT season_id, id FROM core.matches WHERE season_id >= 2021 AND (home_team_id = ANY(%s) OR away_team_id = ANY(%s))",
+        (teams, teams),
+    ).fetchall():
+        by_season.setdefault(int(sid), set()).add(int(mid))
+    for tbl in compact_tables:
+        for sid, mid in conn.execute(
+            f"SELECT DISTINCT season_id, match_id FROM core.{tbl} WHERE team_id = ANY(%s)",
+            (teams,),
+        ).fetchall():
+            by_season.setdefault(int(sid), set()).add(int(mid))
+    return {sid: sorted(mids) for sid, mids in sorted(by_season.items())}
+
+
 def team_columns(conn, teams):
-    """The core columns naming a team in which one of these teams has rows."""
+    """The core columns naming a team in which one of these teams has rows (incl. FK-free Migration-188 tables, PN-73)."""
     columns = conn.execute(
         """SELECT c.conrelid::regclass::text, a.attname FROM pg_constraint c
            JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
            WHERE c.contype = 'f' AND c.confrelid = 'core.teams'::regclass AND c.conparentid = 0
              AND c.conrelid::regclass::text LIKE 'core.%%' ORDER BY 1, 2"""
     ).fetchall()
-    return [
+    found = [
         (table, column)
         for table, column in columns
         if conn.execute(f"SELECT EXISTS (SELECT 1 FROM {table} WHERE {column} = ANY(%s))", (teams,)).fetchone()[0]
     ]
+    seen = set(found)
+    mig188 = _existing_mig188_team_tables(conn)
+    compact = [t for t in mig188 if t != "match_actions"]
+    for tbl in compact:
+        pair = (f"core.{tbl}", "team_id")
+        if pair not in seen and conn.execute(
+            f"SELECT EXISTS (SELECT 1 FROM core.{tbl} WHERE team_id = ANY(%s))", (teams,)
+        ).fetchone()[0]:
+            found.append(pair)
+            seen.add(pair)
+    if "match_actions" in mig188 and ("core.match_actions", "team_id") not in seen:
+        ma_slices = _mig188_match_slices_for_teams(conn, list(teams), compact)
+        for sid, mids in ma_slices.items():
+            if conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM core.match_actions WHERE season_id = %s AND match_id = ANY(%s) AND team_id = ANY(%s))",
+                (sid, mids, teams),
+            ).fetchone()[0]:
+                found.append(("core.match_actions", "team_id"))
+                seen.add(("core.match_actions", "team_id"))
+                break
+    return found
 
 
-def merge_teams(conn, found, columns):
+def merge_teams(conn, found, columns, *, calc_conn=None):
     """Move every fact of each source-only team onto its PitchAPI team, then remove it."""
     drops, keeps = [row[0] for row in found], [row[1] for row in found]
+    # PN-73: Pre-collect (season_id, match_id) slices BEFORE updating core.matches so core.match_actions
+    # updates are strictly partition+PK pruned (never triggering a 150M-row sequential scan!).
+    ma_slices: dict[int, list[int]] = {}
+    if any(tbl == "core.match_actions" for tbl, _col in columns):
+        compact = [t for t in _existing_mig188_team_tables(conn) if t != "match_actions"]
+        ma_slices = _mig188_match_slices_for_teams(conn, drops, compact)
+    # PN-77: Collect affected competition_season_ids BEFORE core.matches / core.team_seasons move!
+    dirty_eds = sorted({
+        int(r[0])
+        for r in conn.execute(
+            """SELECT DISTINCT competition_season_id FROM core.matches
+               WHERE (home_team_id = ANY(%s) OR away_team_id = ANY(%s)) AND competition_season_id IS NOT NULL
+               UNION
+               SELECT DISTINCT competition_season_id FROM core.team_seasons
+               WHERE team_id = ANY(%s) AND competition_season_id IS NOT NULL""",
+            (drops, drops, drops),
+        ).fetchall()
+    })
     for table, column in columns:
+        if table == "core.match_actions":
+            for sid, mids in ma_slices.items():
+                conn.execute(
+                    """UPDATE core.match_actions x SET team_id = m.kept
+                       FROM unnest(%s::int[], %s::int[]) m(gone, kept)
+                       WHERE x.season_id = %s AND x.match_id = ANY(%s) AND x.team_id = m.gone""",
+                    (drops, keeps, sid, mids),
+                )
+            continue
         conn.execute(
             f"""UPDATE {table} x SET {column} = m.kept FROM unnest(%s::int[], %s::int[]) m(gone, kept)
                 WHERE x.{column} = m.gone""",
@@ -480,6 +557,30 @@ def merge_teams(conn, found, columns):
            WHERE t.id = m.gone OR t.merged_into = m.gone""",
         (drops, keeps),
     )
+    # PN-83 / F07: Keep ops.reep_links continuous across team merges (safe when Track C helper present).
+    try:
+        from ..panna import reep as _reep_mod
+
+        _rebind_reep = getattr(_reep_mod, "rebind_reep_links_on_merge", None)
+        if _rebind_reep is not None:
+            for gone_tid, kept_tid in zip(drops, keeps):
+                _rebind_reep(conn, "team", int(gone_tid), int(kept_tid), reason="team_merged")
+    except Exception:
+        pass
+    # PN-77: Queue affected competition_season_ids in ops.dirty_scopes so survivor standings rebuild!
+    if dirty_eds and conn.execute("SELECT to_regclass('ops.dirty_scopes') IS NOT NULL").fetchone()[0]:
+        conn.execute(
+            """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
+               SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e
+               FROM unnest(%s::integer[]) AS e
+               ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
+               SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
+            (dirty_eds,),
+        )
+    if calc_conn is not None and drops:
+        from ..panna.reconcile import purge_merged_team_agg
+
+        purge_merged_team_agg(conn, calc_conn, team_ids=drops, dry_run=False, rebuild_historical=False)
 
 
 def _merge(conn, found, columns):
@@ -585,6 +686,10 @@ def correct_sides(conn):
                  AND EXISTS (SELECT 1 FROM pg_attribute m WHERE m.attrelid = k.conrelid AND m.attname = 'match_id' AND NOT m.attisdropped)
                ORDER BY 1, 2"""
         ).fetchall()
+        # PN-73: Include all FK-free Migration-188 per-match team tables (partition-pruned by season_id below!).
+        mig188_cols = {(f"core.{tbl}", "team_id") for tbl in _existing_mig188_team_tables(conn)}
+        for pair in sorted(mig188_cols - set(columns)):
+            columns.append(pair)
         moved = done = held = again = 0
         editions = set()
         for ref, side, day, opponent, home_score, away_score in c["matches"]:
@@ -612,7 +717,13 @@ def correct_sides(conn):
             conn.execute(f"UPDATE core.matches SET {side}_team_id = %s, updated_at = now() WHERE id = %s AND {side}_team_id = %s",
                          (right, values["id"], wrong))
             for table, column in columns:
-                conn.execute(f"UPDATE {table} SET {column} = %s WHERE match_id = %s AND {column} = %s", (right, values["id"], wrong))
+                if (table, column) in mig188_cols:
+                    conn.execute(
+                        f"UPDATE {table} SET {column} = %s WHERE season_id = %s AND match_id = %s AND {column} = %s",
+                        (right, values["season"], values["id"], wrong),
+                    )
+                else:
+                    conn.execute(f"UPDATE {table} SET {column} = %s WHERE match_id = %s AND {column} = %s", (right, values["id"], wrong))
             # A side moved before and put back since (a re-read resolved it by a key a held match kept on the wrong club)
             # is moved again; the journal, which the collection role may only add to, keeps its first move (§46).
             again += not conn.execute(

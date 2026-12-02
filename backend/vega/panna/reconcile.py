@@ -86,11 +86,11 @@ def _name_tokens(name: str) -> list[str]:
 
 
 def _surname_skeleton(tok: str) -> str:
-    """Phonetic transliteration skeleton for context-gated surname matching (Hegazy/Hegazi, Laabidi/Labidi, Youssif/Youssef)."""
+    """Phonetic transliteration skeleton for context-gated surname matching (Hegazy/Hegazi, Laabidi/Labidi, Youssif/Youssef, Khaybulaev/Xaybulaev)."""
     if len(tok) < 4:
         return tok
     s = re.sub(r"(.)\1+", r"\1", tok)
-    s = s.replace("ph", "f").replace("ck", "k").replace("q", "k")
+    s = s.replace("kh", "x").replace("ph", "f").replace("ck", "k").replace("q", "k")
     s = s.replace("y", "i").replace("e", "i").replace("o", "u")
     return re.sub(r"(.)\1+", r"\1", s)
 
@@ -162,6 +162,15 @@ def _tokens_match_injective(short: list[str], long: list[str], *, allow_skeleton
     def _tok_match(ts: str, tl: str) -> str | None:
         if ts == tl or (
             allow_skeleton and len(ts) >= 4 and len(tl) >= 4 and _surname_skeleton(ts) == _surname_skeleton(tl)
+        ):
+            return "exact"
+        # PN-76: Ukrainian/Cyrillic leading G/H transliteration on long surnames (e.g. Glushchenko <-> Hlushchenko)
+        if (
+            allow_skeleton
+            and len(ts) >= 7
+            and len(ts) == len(tl)
+            and {ts[0], tl[0]} == {"g", "h"}
+            and ts[1:] == tl[1:]
         ):
             return "exact"
         if _first_names_compatible(ts, tl):
@@ -2405,8 +2414,13 @@ def reconcile_matches(
             if vega_mid in governed_ht_mids:
                 eff_hs_ht, eff_as_ht = cur[4], cur[5]
             new_day = mday or cur[1]
-            # Fable P2 / Astra P2: preserve PitchAPI schedule authority on Tier 5 unplayed reschedules so PitchAPI can still publish kickoff_at!
-            preserve_source = (vega_mid in tier5_linked_mids and status in unplayed_statuses and cur[0] in unplayed_statuses)
+            # PN-81 / OP-04: Never claim summary authority on unplayed PitchAPI-linked matches;
+            # Opta takes historical summary authority ONLY once the match is finished (or Opta-only).
+            preserve_source = (
+                vega_mid in pitch_mids
+                and status in unplayed_statuses
+                and cur[0] in unplayed_statuses
+            )
             eff_source = cur[9] if preserve_source else "opta"
             # PN-67: Preserve PitchAPI 120-min post-ET score and fill home_score_90/away_score_90 when Opta carries 90-min score!
             preserve_aet_score = False
@@ -4902,6 +4916,8 @@ def _repair_duplicate_players_impl(conn, *, calc_conn=None, dry_run: bool = Fals
                            FROM pg_temp._panna_merge_map m
                            WHERE p.entity_type = 'player' AND p.entity_id = m.dup_pid"""
                     )
+                    for dp_r, cp_r in live_pairs:
+                        _rebind_reep_links_safe(cur, "player", int(dp_r), int(cp_r), reason="player_merged")
                     _rlog("step5a_provider_ids", rebound=cur.rowcount or 0, seconds=round(time.monotonic() - t_sub, 1))
 
                     # 5b. core.entity_names: keep distinct duplicate spellings as aliases on canon_pid
@@ -5890,154 +5906,235 @@ def _drain_fixture_agg_pending(conn, agg_target, summary: dict) -> int:
     late_grade_conflicts: list[tuple[int, int, int, int]] = []
     late_rt_conflicts: list[tuple[int, int, str, int]] = []
 
-    with agg_target.transaction():
-        for d_mid, c_mid, sid in resolved_pairs:
-            if "player_match_grades" in agg_existing_tables:
-                canon_fz_wins = (d_mid, c_mid, sid) in resolved_canon_wins
-                if canon_fz_wins:
-                    # PN-69: Canonical c_mid's published first_z wins (coalescing NULLs only and deleting d_mid duplicates).
+    # PN-83 / P1-11: Harden _drain_fixture_agg_pending with 200-item chunks, PK-ordered FOR UPDATE
+    # locking (_delete_agg_pk_ordered), and 6-attempt jittered retry on 40P01/40001 (_run_agg_tx_with_retry)!
+    from .ownership import (
+        _chunked as _agg_chunked,
+        _delete_agg_pk_ordered,
+        _load_agg_table_pks,
+        _run_agg_tx_with_retry,
+    )
+
+    agg_pks = _load_agg_table_pks(agg_target)
+    all_chunks_ok = True
+
+    for pair_chunk in _agg_chunked(resolved_pairs, 200):
+        def _do_pair_chunk(chunk=pair_chunk):
+            chunk_grade_conf: list[tuple[int, int, int, int]] = []
+            chunk_rt_conf: list[tuple[int, int, str, int]] = []
+            for d_mid, c_mid, sid in chunk:
+                if "player_match_grades" in agg_existing_tables:
+                    # Lock affected grade rows in PK order (season_id, match_id, player_id) BEFORE update/delete!
                     agg_target.execute(
-                        """UPDATE agg.player_match_grades c
-                           SET first_z = coalesce(c.first_z, d.first_z),
-                               graded_at = CASE
-                                 WHEN c.first_z IS NULL OR d.first_z IS NULL OR c.first_z = d.first_z
-                                   THEN least(c.graded_at, d.graded_at)
-                                 ELSE c.graded_at
-                               END
-                           FROM agg.player_match_grades d
-                           WHERE c.season_id = %s AND c.match_id = %s
-                             AND d.season_id = %s AND d.match_id = %s
-                             AND d.player_id = c.player_id""",
-                        (sid, c_mid, sid, d_mid),
+                        """SELECT season_id, match_id, player_id
+                           FROM agg.player_match_grades
+                           WHERE season_id = %s AND match_id IN (%s, %s)
+                           ORDER BY season_id, match_id, player_id
+                           FOR UPDATE""",
+                        (sid, min(d_mid, c_mid), max(d_mid, c_mid)),
                     )
+                    canon_fz_wins = (d_mid, c_mid, sid) in resolved_canon_wins
+                    if canon_fz_wins:
+                        # PN-69: Canonical c_mid's published first_z wins (coalescing NULLs only and deleting d_mid duplicates).
+                        agg_target.execute(
+                            """UPDATE agg.player_match_grades c
+                               SET first_z = coalesce(c.first_z, d.first_z),
+                                   graded_at = CASE
+                                     WHEN c.first_z IS NULL OR d.first_z IS NULL OR c.first_z = d.first_z
+                                       THEN least(c.graded_at, d.graded_at)
+                                     ELSE c.graded_at
+                                   END
+                               FROM agg.player_match_grades d
+                               WHERE c.season_id = %s AND c.match_id = %s
+                                 AND d.season_id = %s AND d.match_id = %s
+                                 AND d.player_id = c.player_id""",
+                            (sid, c_mid, sid, d_mid),
+                        )
+                        agg_target.execute(
+                            """DELETE FROM agg.player_match_grades d
+                               USING agg.player_match_grades c
+                               WHERE d.season_id = %s AND d.match_id = %s
+                                 AND c.season_id = %s AND c.match_id = %s
+                                 AND c.player_id = d.player_id""",
+                            (sid, d_mid, sid, c_mid),
+                        )
+                    else:
+                        agg_target.execute(
+                            """UPDATE agg.player_match_grades c
+                               SET first_z = coalesce(c.first_z, d.first_z),
+                                   graded_at = least(c.graded_at, d.graded_at)
+                               FROM agg.player_match_grades d
+                               WHERE c.season_id = %s AND c.match_id = %s
+                                 AND d.season_id = %s AND d.match_id = %s
+                                 AND d.player_id = c.player_id
+                                 AND (c.first_z IS NULL OR d.first_z IS NULL OR c.first_z = d.first_z)""",
+                            (sid, c_mid, sid, d_mid),
+                        )
+                        agg_target.execute(
+                            """DELETE FROM agg.player_match_grades d
+                               USING agg.player_match_grades c
+                               WHERE d.season_id = %s AND d.match_id = %s
+                                 AND c.season_id = %s AND c.match_id = %s
+                                 AND c.player_id = d.player_id
+                                 AND (c.first_z IS NULL OR d.first_z IS NULL OR c.first_z = d.first_z)""",
+                            (sid, d_mid, sid, c_mid),
+                        )
                     agg_target.execute(
-                        """DELETE FROM agg.player_match_grades d
-                           USING agg.player_match_grades c
+                        """UPDATE agg.player_match_grades d
+                           SET match_id = %s
                            WHERE d.season_id = %s AND d.match_id = %s
-                             AND c.season_id = %s AND c.match_id = %s
-                             AND c.player_id = d.player_id""",
-                        (sid, d_mid, sid, c_mid),
-                    )
-                else:
-                    agg_target.execute(
-                        """UPDATE agg.player_match_grades c
-                           SET first_z = coalesce(c.first_z, d.first_z),
-                               graded_at = least(c.graded_at, d.graded_at)
-                           FROM agg.player_match_grades d
-                           WHERE c.season_id = %s AND c.match_id = %s
-                             AND d.season_id = %s AND d.match_id = %s
-                             AND d.player_id = c.player_id
-                             AND (c.first_z IS NULL OR d.first_z IS NULL OR c.first_z = d.first_z)""",
-                        (sid, c_mid, sid, d_mid),
-                    )
-                    agg_target.execute(
-                        """DELETE FROM agg.player_match_grades d
-                           USING agg.player_match_grades c
-                           WHERE d.season_id = %s AND d.match_id = %s
-                             AND c.season_id = %s AND c.match_id = %s
-                             AND c.player_id = d.player_id
-                             AND (c.first_z IS NULL OR d.first_z IS NULL OR c.first_z = d.first_z)""",
-                        (sid, d_mid, sid, c_mid),
-                    )
-                agg_target.execute(
-                    """UPDATE agg.player_match_grades d
-                       SET match_id = %s
-                       WHERE d.season_id = %s AND d.match_id = %s
-                         AND NOT EXISTS (
-                           SELECT 1 FROM agg.player_match_grades c
-                           WHERE c.season_id = d.season_id AND c.match_id = %s AND c.player_id = d.player_id
-                         )""",
-                    (c_mid, sid, d_mid, c_mid),
-                )
-                # Astra R6 fixtures.py #3: Detect any late conflicting first_z published onto c_mid AFTER Step B committed!
-                for (rem_pid,) in agg_target.execute(
-                    "SELECT player_id FROM agg.player_match_grades WHERE season_id = %s AND match_id = %s",
-                    (sid, d_mid),
-                ).fetchall():
-                    late_grade_conflicts.append((sid, d_mid, c_mid, int(rem_pid)))
-            if "round_teams" in agg_existing_tables:
-                agg_target.execute(
-                    """UPDATE agg.round_teams d
-                       SET match_id = %s
-                       WHERE d.match_id = %s
-                         AND NOT EXISTS (
-                           SELECT 1 FROM agg.round_teams c
-                           WHERE c.competition_season_id = d.competition_season_id
-                             AND c.round_key = d.round_key
-                             AND c.player_id = d.player_id
-                             AND c.match_id = %s
-                         )""",
-                    (c_mid, d_mid, c_mid),
-                )
-                for rem_rk, rem_pid in agg_target.execute(
-                    "SELECT round_key, player_id FROM agg.round_teams WHERE match_id = %s",
-                    (d_mid,),
-                ).fetchall():
-                    late_rt_conflicts.append((d_mid, c_mid, str(rem_rk), int(rem_pid)))
-            if "league_round_matches" in agg_existing_tables:
-                # Claude R5 P1-1 + Astra R6 components.py #2: Copy loser's round membership ONLY when keeper has NO
-                # round membership in that edition AND the round's round_id matches keeper's core.matches.round_id
-                # (or is NULL/unscoped) — otherwise delete loser's obsolete round row so rounds.refresh files keeper
-                # cleanly under its own round without doubling r1 + r2!
-                if "league_rounds" in agg_existing_tables:
-                    agg_target.execute(
-                        """INSERT INTO agg.league_round_matches(competition_season_id, round_key, match_id)
-                           SELECT d.competition_season_id, d.round_key, %s
-                           FROM agg.league_round_matches d
-                           JOIN agg.league_rounds lr
-                             ON lr.competition_season_id = d.competition_season_id
-                            AND lr.round_key = d.round_key
-                           JOIN core.matches cm ON cm.id = %s
-                           WHERE d.match_id = %s
-                             AND (lr.round_id IS NULL OR lr.round_id = cm.round_id)
                              AND NOT EXISTS (
-                               SELECT 1 FROM agg.league_round_matches x
-                               WHERE x.competition_season_id = d.competition_season_id
-                                 AND x.match_id = %s
-                             )
-                           ON CONFLICT DO NOTHING""",
-                        (c_mid, c_mid, d_mid, c_mid),
+                               SELECT 1 FROM agg.player_match_grades c
+                               WHERE c.season_id = d.season_id AND c.match_id = %s AND c.player_id = d.player_id
+                             )""",
+                        (c_mid, sid, d_mid, c_mid),
                     )
-                else:
+                    # Astra R6 fixtures.py #3: Detect any late conflicting first_z published onto c_mid AFTER Step B committed!
+                    for (rem_pid,) in agg_target.execute(
+                        "SELECT player_id FROM agg.player_match_grades WHERE season_id = %s AND match_id = %s",
+                        (sid, d_mid),
+                    ).fetchall():
+                        chunk_grade_conf.append((sid, d_mid, c_mid, int(rem_pid)))
+                if "round_teams" in agg_existing_tables:
                     agg_target.execute(
-                        """INSERT INTO agg.league_round_matches(competition_season_id, round_key, match_id)
-                           SELECT d.competition_season_id, d.round_key, %s
-                           FROM agg.league_round_matches d
+                        """UPDATE agg.round_teams d
+                           SET match_id = %s
                            WHERE d.match_id = %s
                              AND NOT EXISTS (
-                               SELECT 1 FROM agg.league_round_matches x
-                               WHERE x.competition_season_id = d.competition_season_id
-                                 AND x.match_id = %s
-                             )
-                           ON CONFLICT DO NOTHING""",
+                               SELECT 1 FROM agg.round_teams c
+                               WHERE c.competition_season_id = d.competition_season_id
+                                 AND c.round_key = d.round_key
+                                 AND c.player_id = d.player_id
+                                 AND c.match_id = %s
+                             )""",
                         (c_mid, d_mid, c_mid),
                     )
-                agg_target.execute(
-                    "DELETE FROM agg.league_round_matches WHERE match_id = %s",
-                    (d_mid,),
-                )
+                    for rem_rk, rem_pid in agg_target.execute(
+                        "SELECT round_key, player_id FROM agg.round_teams WHERE match_id = %s",
+                        (d_mid,),
+                    ).fetchall():
+                        chunk_rt_conf.append((d_mid, c_mid, str(rem_rk), int(rem_pid)))
+                if "league_round_matches" in agg_existing_tables:
+                    if "league_rounds" in agg_existing_tables:
+                        agg_target.execute(
+                            """INSERT INTO agg.league_round_matches(competition_season_id, round_key, match_id)
+                               SELECT d.competition_season_id, d.round_key, %s
+                               FROM agg.league_round_matches d
+                               JOIN agg.league_rounds lr
+                                 ON lr.competition_season_id = d.competition_season_id
+                                AND lr.round_key = d.round_key
+                               JOIN core.matches cm ON cm.id = %s
+                               WHERE d.match_id = %s
+                                 AND (lr.round_id IS NULL OR lr.round_id = cm.round_id)
+                                 AND NOT EXISTS (
+                                   SELECT 1 FROM agg.league_round_matches x
+                                   WHERE x.competition_season_id = d.competition_season_id
+                                     AND x.match_id = %s
+                                 )
+                               ON CONFLICT DO NOTHING""",
+                            (c_mid, c_mid, d_mid, c_mid),
+                        )
+                    else:
+                        agg_target.execute(
+                            """INSERT INTO agg.league_round_matches(competition_season_id, round_key, match_id)
+                               SELECT d.competition_season_id, d.round_key, %s
+                               FROM agg.league_round_matches d
+                               WHERE d.match_id = %s
+                                 AND NOT EXISTS (
+                                   SELECT 1 FROM agg.league_round_matches x
+                                   WHERE x.competition_season_id = d.competition_season_id
+                                     AND x.match_id = %s
+                                 )
+                               ON CONFLICT DO NOTHING""",
+                            (c_mid, d_mid, c_mid),
+                        )
+                    agg_target.execute(
+                        "DELETE FROM agg.league_round_matches WHERE match_id = %s",
+                        (d_mid,),
+                    )
+            return chunk_grade_conf, chunk_rt_conf
+
+        ok, res_pair = _run_agg_tx_with_retry(agg_target, _do_pair_chunk, label="fixture_agg_pairs")
+        if not ok:
+            all_chunks_ok = False
+            break
+        if res_pair:
+            late_grade_conflicts.extend(res_pair[0])
+            late_rt_conflicts.extend(res_pair[1])
+
+    if all_chunks_ok:
         for tbl in _REBUILDABLE_AGG_MATCH_TABLES:
             if tbl not in agg_existing_tables or not dup_mids:
                 continue
+            tbl_id = sql.Identifier(tbl)
+            pk_cols = agg_pks.get(tbl)
             if tbl in agg_tables_with_season:
-                res = agg_target.execute(
-                    sql.SQL(
-                        "DELETE FROM agg.{t} WHERE (season_id, match_id) IN (SELECT * FROM unnest(%s::smallint[], %s::integer[]))"
-                    ).format(t=sql.Identifier(tbl)),
-                    ([x[0] for x in dup_sid_mid], [x[1] for x in dup_sid_mid]),
-                )
+                for sm_chunk in _agg_chunked(dup_sid_mid, 200):
+                    c_sids = [x[0] for x in sm_chunk]
+                    c_mids = [x[1] for x in sm_chunk]
+
+                    def _do_del_sm(t_id=tbl_id, pk=pk_cols, s_=c_sids, m_=c_mids):
+                        return _delete_agg_pk_ordered(
+                            agg_target,
+                            sql.Identifier("agg"),
+                            t_id,
+                            "a",
+                            pk,
+                            sql.SQL("(a.season_id, a.match_id) IN (SELECT * FROM unnest(%s::smallint[], %s::integer[]))"),
+                            (s_, m_),
+                        )
+
+                    ok, cnt = _run_agg_tx_with_retry(agg_target, _do_del_sm, label=f"fixture_agg_del:{tbl}")
+                    if not ok:
+                        all_chunks_ok = False
+                        break
+                    summary["agg_rows_deleted"] += int(cnt or 0)
             else:
-                res = agg_target.execute(
-                    sql.SQL("DELETE FROM agg.{t} WHERE match_id = ANY(%s)").format(t=sql.Identifier(tbl)),
-                    (dup_mids,),
+                for m_chunk in _agg_chunked(dup_mids, 200):
+                    def _do_del_m(t_id=tbl_id, pk=pk_cols, m_=m_chunk):
+                        return _delete_agg_pk_ordered(
+                            agg_target,
+                            sql.Identifier("agg"),
+                            t_id,
+                            "a",
+                            pk,
+                            sql.SQL("a.match_id = ANY(%s)"),
+                            (m_,),
+                        )
+
+                    ok, cnt = _run_agg_tx_with_retry(agg_target, _do_del_m, label=f"fixture_agg_del:{tbl}")
+                    if not ok:
+                        all_chunks_ok = False
+                        break
+                    summary["agg_rows_deleted"] += int(cnt or 0)
+            if not all_chunks_ok:
+                break
+
+    if all_chunks_ok and canon_recent and "match_grade_arrivals" in agg_existing_tables:
+        arr_pk = agg_pks.get("match_grade_arrivals")
+        for r_chunk in _agg_chunked(canon_recent, 200):
+            r_sids = [x[0] for x in r_chunk]
+            r_mids = [x[1] for x in r_chunk]
+
+            def _do_del_arr(pk=arr_pk, s_=r_sids, m_=r_mids):
+                return _delete_agg_pk_ordered(
+                    agg_target,
+                    sql.Identifier("agg"),
+                    sql.Identifier("match_grade_arrivals"),
+                    "a",
+                    pk,
+                    sql.SQL("(a.season_id, a.match_id) IN (SELECT * FROM unnest(%s::smallint[], %s::integer[]))"),
+                    (s_, m_),
                 )
-            summary["agg_rows_deleted"] += res.rowcount or 0
-        if canon_recent and "match_grade_arrivals" in agg_existing_tables:
-            agg_target.execute(
-                """DELETE FROM agg.match_grade_arrivals
-                   WHERE (season_id, match_id) IN (SELECT * FROM unnest(%s::smallint[], %s::integer[]))""",
-                ([x[0] for x in canon_recent], [x[1] for x in canon_recent]),
-            )
+
+            ok, _cnt = _run_agg_tx_with_retry(agg_target, _do_del_arr, label="fixture_agg_del:match_grade_arrivals")
+            if not ok:
+                all_chunks_ok = False
+                break
+
+    if not all_chunks_ok:
+        summary["status"] = "incomplete"
+        return 0
 
     # Clear drained journals, record durable reviews for any late Step C conflicts, & re-queue existing editions atomically
     with conn.transaction():
@@ -8654,6 +8751,8 @@ def _execute_match_merges(
             # 13. Delete losers, persist durable _fixture_agg_pending journal (Astra R5 P0-4), AND bump
             #     ops.dirty_scopes STRICTLY BEFORE ops.resource_versions (Astra R5 P1-2) IN THIS SAME ATOMIC COMMIT!
             if live_dup_mids:
+                for dm_id in live_dup_mids:
+                    _supersede_reep_links_safe(cur, "match", int(dm_id), reason="match_merged")
                 del_m = cur.execute("DELETE FROM core.matches WHERE id = ANY(%s)", (live_dup_mids,))
                 merged_count = del_m.rowcount or 0
                 journal_asset = f"fixture_merge_{min(live_dup_mids)}_{max(live_dup_mids)}_{len(live_dup_mids)}"
@@ -9721,25 +9820,41 @@ def _repair_duplicate_entities_impl(
                         "UPDATE core.teams SET merged_into = %s, updated_at = now() WHERE id = %s OR merged_into = %s",
                         (canon_tid, dup_tid, dup_tid),
                     )
+                    _rebind_reep_links_safe(cur, "team", int(dup_tid), int(canon_tid), reason="team_merged")
                     summary["teams_merged"] += 1
 
-        # Beat 2 (agg): purge agg.* rows for newly merged teams (and any isolated amateur matches)
+        # Beat 2 (agg): self-healing PK-ordered chunked deadlock-resilient purge of merged-team agg.* rows (PN-77)
         if merged_dup_tids or isolated_amateur_mids:
-            with agg_target.transaction():
-                if merged_dup_tids:
-                    for schema, tbl, col in agg_team_targets:
-                        res = agg_target.execute(
-                            sql.SQL("DELETE FROM {}.{} WHERE {} = ANY(%s)").format(
-                                sql.Identifier(schema), sql.Identifier(tbl), sql.Identifier(col)
-                            ),
-                            (merged_dup_tids,),
+            if merged_dup_tids:
+                t_agg_rep = purge_merged_team_agg(
+                    conn, agg_target, team_ids=merged_dup_tids, dry_run=False, rebuild_historical=False,
+                )
+                summary["agg_rows_deleted"] += int(t_agg_rep.get("rows_deleted", 0))
+            if isolated_amateur_mids:
+                from .ownership import (
+                    _chunked as _agg_chunked,
+                    _delete_agg_pk_ordered,
+                    _load_agg_table_pks,
+                    _run_agg_tx_with_retry,
+                )
+
+                elo_pk = _load_agg_table_pks(agg_target).get("team_elo")
+                for am_chunk in _agg_chunked(sorted(isolated_amateur_mids), 200):
+                    a_sids = [x[0] for x in am_chunk]
+                    a_mids = [x[1] for x in am_chunk]
+
+                    def _do_del_elo(pk=elo_pk, s_=a_sids, m_=a_mids):
+                        return _delete_agg_pk_ordered(
+                            agg_target,
+                            sql.Identifier("agg"),
+                            sql.Identifier("team_elo"),
+                            "e",
+                            pk,
+                            sql.SQL("(e.season_id, e.match_id) IN (SELECT * FROM unnest(%s::smallint[], %s::integer[]))"),
+                            (s_, m_),
                         )
-                        summary["agg_rows_deleted"] += res.rowcount or 0
-                if isolated_amateur_mids:
-                    agg_target.execute(
-                        "DELETE FROM agg.team_elo WHERE (season_id, match_id) IN (SELECT * FROM unnest(%s::smallint[], %s::integer[]))",
-                        ([x[0] for x in isolated_amateur_mids], [x[1] for x in isolated_amateur_mids]),
-                    )
+
+                    _run_agg_tx_with_retry(agg_target, _do_del_elo, label="stage2_isolated_amateur_elo")
         _rlog("stage2_teams_done", merged=summary["teams_merged"], unhijacked=summary["teams_unhijacked"], seconds=round(time.monotonic() - t_s, 1))
 
     # =========================================================================
@@ -10738,7 +10853,793 @@ def _repair_duplicate_entities_impl(
                 ([k for k, _ in ver_pairs], [i for _, i in ver_pairs]),
             )
 
+    # Self-healing PN-73 sweep for any already-merged team_id rows stranded in FK-free Migration-188 tables
+    mig188_sw = _sweep_merged_team_mig188_refs(conn, dry_run=dry_run)
+    summary["mig188_team_rows_repointed"] = int(mig188_sw.get("rows_repointed", 0))
+
     return summary
+
+
+def _rebind_reep_links_safe(cur, entity_type: str, loser_id: int, survivor_id: int, *, reason: str = "entity_merged") -> None:
+    """Safely call Track C's `rebind_reep_links_on_merge` if present (PN-83 / F07)."""
+    try:
+        from . import reep as _reep_mod
+
+        fn = getattr(_reep_mod, "rebind_reep_links_on_merge", None)
+        if fn is not None:
+            fn(cur, entity_type, int(loser_id), int(survivor_id), reason=reason)
+    except Exception:
+        pass
+
+
+def _supersede_reep_links_safe(cur, entity_type: str, entity_id: int, *, reason: str = "entity_deleted") -> None:
+    """Safely call Track C's `supersede_reep_links_on_delete` if present (PN-83 / F07)."""
+    try:
+        from . import reep as _reep_mod
+
+        fn = getattr(_reep_mod, "supersede_reep_links_on_delete", None)
+        if fn is not None:
+            fn(cur, entity_type, int(entity_id), reason=reason)
+    except Exception:
+        pass
+
+
+def _sweep_merged_team_mig188_refs(conn, *, dry_run: bool = False, chunk_size: int = 100) -> dict:
+    """Self-healing PK-pruned sweep aligning merged `team_id` rows across all 9 FK-free Migration-188 tables (PN-73 / Residual #1).
+
+    Locks `core.matches ORDER BY id FOR NO KEY UPDATE` in 100-match chunks and ONLY repoints rows when the
+    resolved active root survivor actually participates (`home_team_id` or `away_team_id`) in that match.
+    Never triggers a full scan on `core.match_actions` and never alters `core.matches` or archive/cup boundaries.
+    """
+    from .catalog import UNINDEXED_MIG188_TEAM_TABLES
+
+    summary = {"status": "ok", "dry_run": dry_run, "matches_scanned": 0, "rows_repointed": 0, "by_table": {}}
+    raw_merged = dict(conn.execute("SELECT id, merged_into FROM core.teams WHERE merged_into IS NOT NULL").fetchall())
+    if not raw_merged:
+        return summary
+
+    root_map: dict[int, int] = {}
+    for d_tid, c_tid in raw_merged.items():
+        cur_t = int(c_tid)
+        seen = {int(d_tid)}
+        while cur_t in raw_merged and cur_t not in seen:
+            seen.add(cur_t)
+            cur_t = int(raw_merged[cur_t])
+        if cur_t != int(d_tid):
+            root_map[int(d_tid)] = cur_t
+    if not root_map:
+        return summary
+
+    merged_tids = sorted(root_map.keys())
+    all_root_survs = sorted(set(root_map.values()))
+    existing_tables = [
+        tbl for tbl in UNINDEXED_MIG188_TEAM_TABLES
+        if conn.execute("SELECT to_regclass(%s) IS NOT NULL", (f"core.{tbl}",)).fetchone()[0]
+    ]
+    compact_tables = [t for t in existing_tables if t != "match_actions"]
+
+    # 1. Discover exact (season_id, match_id, dup_tid) tuples from the 8 compact Migration-188 tables
+    #    AND partition-pruned core.match_actions probes driven by core.matches of all survivor teams.
+    work_by_table: dict[str, set[tuple[int, int, int]]] = defaultdict(set)
+    candidate_sm_by_season: dict[int, set[int]] = defaultdict(set)
+    for tbl in compact_tables:
+        for sid, mid, dtid in conn.execute(
+            sql.SQL("SELECT DISTINCT season_id, match_id, team_id FROM core.{t} WHERE team_id = ANY(%s)").format(
+                t=sql.Identifier(tbl)
+            ),
+            (merged_tids,),
+        ).fetchall():
+            work_by_table[tbl].add((int(sid), int(mid), int(dtid)))
+            candidate_sm_by_season[int(sid)].add(int(mid))
+
+    if "match_actions" in existing_tables:
+        for sid, mid in conn.execute(
+            """SELECT DISTINCT season_id, id
+               FROM core.matches
+               WHERE season_id >= 2021
+                 AND (home_team_id = ANY(%s) OR away_team_id = ANY(%s))""",
+            (all_root_survs, all_root_survs),
+        ).fetchall():
+            candidate_sm_by_season[int(sid)].add(int(mid))
+        for sid, mids_set in sorted(candidate_sm_by_season.items()):
+            mids_sorted = sorted(mids_set)
+            for i in range(0, len(mids_sorted), 1000):
+                sub_mids = mids_sorted[i:i + 1000]
+                for mid, dtid in conn.execute(
+                    """SELECT DISTINCT match_id, team_id
+                       FROM core.match_actions
+                       WHERE season_id = %s AND match_id = ANY(%s) AND team_id = ANY(%s)""",
+                    (sid, sub_mids, merged_tids),
+                ).fetchall():
+                    work_by_table["match_actions"].add((sid, int(mid), int(dtid)))
+
+    all_mids = sorted({mid for rows in work_by_table.values() for _s, mid, _d in rows})
+    summary["matches_scanned"] = len(all_mids)
+    if not all_mids:
+        return summary
+
+    # Group work per match_id so each 100-match chunk locks core.matches once in ascending ID order!
+    per_match_work: dict[int, list[tuple[str, int, int]]] = defaultdict(list)
+    for tbl, triples in work_by_table.items():
+        for sid, mid, dtid in sorted(triples):
+            per_match_work[mid].append((tbl, sid, dtid))
+
+    for i in range(0, len(all_mids), max(1, int(chunk_size))):
+        chunk_mids = all_mids[i:i + max(1, int(chunk_size))]
+        if dry_run:
+            live_m = {
+                int(r[0]): (r[1], r[2])
+                for r in conn.execute(
+                    "SELECT id, home_team_id, away_team_id FROM core.matches WHERE id = ANY(%s)",
+                    (chunk_mids,),
+                ).fetchall()
+            }
+            for mid in chunk_mids:
+                sides = live_m.get(mid)
+                if not sides:
+                    continue
+                for tbl, sid, dtid in per_match_work[mid]:
+                    surv = root_map.get(dtid)
+                    if surv is None or surv not in sides:
+                        continue
+                    cnt = conn.execute(
+                        sql.SQL(
+                            "SELECT count(*)::int FROM core.{t} WHERE season_id = %s AND match_id = %s AND team_id = %s"
+                        ).format(t=sql.Identifier(tbl)),
+                        (sid, mid, dtid),
+                    ).fetchone()[0]
+                    if cnt > 0:
+                        summary["rows_repointed"] += int(cnt)
+                        summary["by_table"][tbl] = summary["by_table"].get(tbl, 0) + int(cnt)
+            continue
+
+        with conn.transaction():
+            live_m = {
+                int(r[0]): (r[1], r[2])
+                for r in conn.execute(
+                    "SELECT id, home_team_id, away_team_id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE",
+                    (chunk_mids,),
+                ).fetchall()
+            }
+            # Batch by (table, season_id, dup_tid, surv_tid) -> [match_ids] inside locked chunk
+            grouped_upd: dict[tuple[str, int, int, int], list[int]] = defaultdict(list)
+            for mid in chunk_mids:
+                sides = live_m.get(mid)
+                if not sides:
+                    continue
+                for tbl, sid, dtid in per_match_work[mid]:
+                    surv = root_map.get(dtid)
+                    if surv is None or surv not in sides:
+                        continue
+                    grouped_upd[(tbl, sid, dtid, surv)].append(mid)
+            for (tbl, sid, dtid, surv), mids in sorted(grouped_upd.items()):
+                res = conn.execute(
+                    sql.SQL(
+                        "UPDATE core.{t} SET team_id = %s WHERE season_id = %s AND match_id = ANY(%s) AND team_id = %s"
+                    ).format(t=sql.Identifier(tbl)),
+                    (surv, sid, sorted(set(mids)), dtid),
+                )
+                rc = int(res.rowcount or 0)
+                if rc > 0:
+                    summary["rows_repointed"] += rc
+                    summary["by_table"][tbl] = summary["by_table"].get(tbl, 0) + rc
+    return summary
+
+
+def purge_merged_team_agg(
+    conn,
+    calc_conn=None,
+    *,
+    team_ids: list[int] | None = None,
+    dry_run: bool = False,
+    rebuild_historical: bool = True,
+    chunk_size: int = 200,
+) -> dict:
+    """Self-healing, PK-ordered, chunked, deadlock-resilient purge of merged-team `agg.*` rows (PN-77 / Residual #5).
+
+    Sweeps ALL `core.teams WHERE merged_into IS NOT NULL` (plus explicit `team_ids`) across the 5 `agg.*`
+    team tables in deterministic order (`team_similar` -> `team_percentiles` -> `team_index` ->
+    `team_season_stats` -> `standings`), enqueues affected live `competition_season_id`s in `ops.dirty_scopes`
+    strictly BEFORE `ops.resource_versions`, and optionally rebuilds affected editions via
+    `calculator.refresh_competition_season` so survivors never disappear from `api.standings`.
+    """
+    from .ownership import (
+        _chunked as _agg_chunked,
+        _delete_agg_pk_ordered,
+        _load_agg_table_pks,
+        _run_agg_tx_with_retry,
+    )
+
+    agg_target = calc_conn or conn
+    summary = {
+        "status": "ok",
+        "dry_run": dry_run,
+        "merged_teams_scanned": 0,
+        "rows_deleted": 0,
+        "by_table": {},
+        "affected_editions": 0,
+        "editions_rebuilt": 0,
+    }
+    if not _can_delete_agg(agg_target):
+        summary["status"] = "skipped_no_privilege"
+        return summary
+
+    raw_merged = dict(conn.execute("SELECT id, merged_into FROM core.teams WHERE merged_into IS NOT NULL").fetchall())
+    target_set = {int(t) for t in raw_merged.keys()}
+    if team_ids:
+        target_set.update(int(t) for t in team_ids if t is not None)
+    target_tids = sorted(target_set)
+    summary["merged_teams_scanned"] = len(target_tids)
+    if not target_tids:
+        return summary
+
+    surv_by_merged: dict[int, int] = {}
+    for dtid in target_tids:
+        cur_t = raw_merged.get(dtid)
+        if cur_t is None:
+            continue
+        cur_t = int(cur_t)
+        seen = {dtid}
+        while cur_t in raw_merged and cur_t not in seen:
+            seen.add(cur_t)
+            cur_t = int(raw_merged[cur_t])
+        if cur_t != dtid:
+            surv_by_merged[dtid] = cur_t
+
+    existing_agg = {
+        r[0]
+        for r in agg_target.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'agg' AND table_type = 'BASE TABLE'"
+        ).fetchall()
+    }
+    affected_eds: set[int] = set()
+    if "standings" in existing_agg:
+        for (ed_id,) in agg_target.execute(
+            "SELECT DISTINCT competition_season_id FROM agg.standings WHERE team_id = ANY(%s) AND competition_season_id IS NOT NULL",
+            (target_tids,),
+        ).fetchall():
+            affected_eds.add(int(ed_id))
+    if "team_season_stats" in existing_agg:
+        for (ed_id,) in agg_target.execute(
+            "SELECT DISTINCT competition_season_id FROM agg.team_season_stats WHERE team_id = ANY(%s) AND competition_season_id IS NOT NULL",
+            (target_tids,),
+        ).fetchall():
+            affected_eds.add(int(ed_id))
+
+    table_specs = (
+        ("team_similar", sql.SQL("(a.team_id = ANY(%s) OR a.similar_team_id = ANY(%s))"), True),
+        ("team_percentiles", sql.SQL("a.team_id = ANY(%s)"), False),
+        ("team_index", sql.SQL("a.team_id = ANY(%s)"), False),
+        ("team_season_stats", sql.SQL("a.team_id = ANY(%s)"), False),
+        ("standings", sql.SQL("a.team_id = ANY(%s)"), False),
+    )
+
+    if dry_run:
+        for tbl, where_sql, is_dual in table_specs:
+            if tbl not in existing_agg:
+                continue
+            params = (target_tids, target_tids) if is_dual else (target_tids,)
+            cnt = int(
+                agg_target.execute(
+                    sql.SQL("SELECT count(*)::int FROM agg.{t} a WHERE {w}").format(t=sql.Identifier(tbl), w=where_sql),
+                    params,
+                ).fetchone()[0]
+            )
+            if cnt > 0:
+                summary["rows_deleted"] += cnt
+                summary["by_table"][tbl] = cnt
+        summary["affected_editions"] = len(affected_eds)
+        return summary
+
+    agg_pks = _load_agg_table_pks(agg_target)
+    all_ok = True
+    for tbl, where_sql, is_dual in table_specs:
+        if tbl not in existing_agg:
+            continue
+        tbl_id = sql.Identifier(tbl)
+        pk_cols = agg_pks.get(tbl)
+        tbl_deleted = 0
+        for tid_chunk in _agg_chunked(target_tids, chunk_size):
+            params = (tid_chunk, tid_chunk) if is_dual else (tid_chunk,)
+
+            def _do_del(t_id=tbl_id, pk=pk_cols, w=where_sql, p=params):
+                return _delete_agg_pk_ordered(
+                    agg_target,
+                    sql.Identifier("agg"),
+                    t_id,
+                    "a",
+                    pk,
+                    w,
+                    p,
+                )
+
+            ok, cnt = _run_agg_tx_with_retry(agg_target, _do_del, label=f"merged_team_agg:{tbl}")
+            if not ok:
+                all_ok = False
+                break
+            tbl_deleted += int(cnt or 0)
+        if tbl_deleted > 0:
+            summary["by_table"][tbl] = tbl_deleted
+            summary["rows_deleted"] += tbl_deleted
+        if not all_ok:
+            summary["status"] = "incomplete"
+            return summary
+
+    # Immediately enqueue live affected editions in ops.dirty_scopes strictly BEFORE ops.resource_versions!
+    live_ed_meta: list[tuple[int, int, int]] = []
+    if affected_eds:
+        live_ed_meta = [
+            (int(r[0]), int(r[1]), int(r[2]))
+            for r in conn.execute(
+                """SELECT id, competition_id, season_id
+                   FROM core.competition_seasons
+                   WHERE id = ANY(%s)
+                   ORDER BY (season_id >= 2021) DESC, season_id DESC, id""",
+                (sorted(affected_eds),),
+            ).fetchall()
+        ]
+    live_eds = sorted({ed for ed, _cid, _sid in live_ed_meta})
+    live_comps = sorted({cid for _ed, cid, _sid in live_ed_meta})
+    live_survs = sorted(set(surv_by_merged.values()))
+    summary["affected_editions"] = len(live_eds)
+
+    if live_eds or live_survs:
+        with conn.transaction():
+            if live_eds:
+                conn.execute(
+                    """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
+                       SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e
+                       FROM unnest(%s::integer[]) AS e
+                       ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
+                       SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
+                    (live_eds,),
+                )
+            ver_pairs = sorted(
+                {("home", 1)}
+                | {("competition_season", e) for e in live_eds}
+                | {("team", t) for t in live_survs}
+            )
+            conn.execute(
+                """INSERT INTO ops.resource_versions(resource_kind, resource_id)
+                   SELECT k::ops.resource_kind, i FROM unnest(%s::text[], %s::integer[]) AS t(k, i)
+                   ON CONFLICT (resource_kind, resource_id) DO UPDATE
+                   SET version = ops.resource_versions.version + 1, updated_at = now()""",
+                ([k for k, _ in ver_pairs], [i for _, i in ver_pairs]),
+            )
+
+    if rebuild_historical and live_ed_meta:
+        from .. import calculator
+
+        for ed_id, _cid, _sid in live_ed_meta:
+            try:
+                calculator.refresh_competition_season(agg_target, ed_id)
+                summary["editions_rebuilt"] += 1
+            except Exception as exc:
+                print(
+                    json.dumps({"event": "purge_merged_team_agg_rebuild_warn", "edition_id": ed_id, "error": str(exc)[:200]}),
+                    file=sys.stderr,
+                    flush=True,
+                )
+    return summary
+
+
+def purge_orphan_match_forecasts(calc_conn, *, dry_run: bool = False, chunk_size: int = 200) -> dict:
+    """PK-ordered chunked deadlock-resilient purge of orphan `agg.match_forecasts` + dead `agg.forecast_models` (PN-78 / Residual #6)."""
+    from .ownership import (
+        _chunked as _agg_chunked,
+        _delete_agg_pk_ordered,
+        _load_agg_table_pks,
+        _run_agg_tx_with_retry,
+    )
+
+    summary = {"status": "ok", "dry_run": dry_run, "orphans_deleted": 0, "dead_models_deleted": 0}
+    has_mf = calc_conn.execute("SELECT to_regclass('agg.match_forecasts') IS NOT NULL").fetchone()[0]
+    if not has_mf:
+        return summary
+
+    orphan_mids = [
+        int(r[0])
+        for r in calc_conn.execute(
+            """SELECT mf.match_id
+               FROM agg.match_forecasts mf
+               WHERE NOT EXISTS (SELECT 1 FROM core.matches m WHERE m.id = mf.match_id)
+               ORDER BY mf.match_id"""
+        ).fetchall()
+    ]
+    if dry_run:
+        summary["orphans_deleted"] = len(orphan_mids)
+        dead_cnt = calc_conn.execute(
+            """SELECT count(*)::int FROM agg.forecast_models fm
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM agg.match_forecasts mf
+                 WHERE mf.model_id = fm.id AND NOT (mf.match_id = ANY(%s))
+               )
+                 AND NOT EXISTS (SELECT 1 FROM agg.season_projections sp WHERE sp.model_id = fm.id)""",
+            (orphan_mids or [-1],),
+        ).fetchone()[0]
+        summary["dead_models_deleted"] = int(dead_cnt)
+        return summary
+
+    agg_pks = _load_agg_table_pks(calc_conn)
+    for m_chunk in _agg_chunked(orphan_mids, chunk_size):
+        def _do_del_mf(m_=m_chunk):
+            return _delete_agg_pk_ordered(
+                calc_conn,
+                sql.Identifier("agg"),
+                sql.Identifier("match_forecasts"),
+                "mf",
+                agg_pks.get("match_forecasts"),
+                sql.SQL("mf.match_id = ANY(%s) AND NOT EXISTS (SELECT 1 FROM core.matches m WHERE m.id = mf.match_id)"),
+                (m_,),
+            )
+
+        ok, cnt = _run_agg_tx_with_retry(calc_conn, _do_del_mf, label="orphan_match_forecasts")
+        if not ok:
+            summary["status"] = "incomplete"
+            return summary
+        summary["orphans_deleted"] += int(cnt or 0)
+
+    def _do_del_fm():
+        return _delete_agg_pk_ordered(
+            calc_conn,
+            sql.Identifier("agg"),
+            sql.Identifier("forecast_models"),
+            "fm",
+            agg_pks.get("forecast_models"),
+            sql.SQL(
+                """NOT EXISTS (SELECT 1 FROM agg.match_forecasts mf WHERE mf.model_id = fm.id)
+                   AND NOT EXISTS (SELECT 1 FROM agg.season_projections sp WHERE sp.model_id = fm.id)"""
+            ),
+            (),
+        )
+
+    ok, fm_cnt = _run_agg_tx_with_retry(calc_conn, _do_del_fm, label="dead_forecast_models")
+    if not ok:
+        summary["status"] = "incomplete"
+        return summary
+    summary["dead_models_deleted"] = int(fm_cnt or 0)
+    return summary
+
+
+def unfreeze_unplayed_dual_matches(conn, *, dry_run: bool = False, chunk_size: int = 500) -> dict:
+    """Release Opta summary ownership on unplayed dual-covered PitchAPI matches & clean empty `advanced_players` provenance (PN-81 / OP-04)."""
+    summary = {"status": "ok", "dry_run": dry_run, "unfrozen": 0, "scored_requeued": 0, "empty_adv_prov_cleaned": 0}
+    stuck_rows = conn.execute(
+        """SELECT m.id, m.competition_season_id, (m.home_score IS NOT NULL OR m.away_score IS NOT NULL) AS has_score
+           FROM core.matches m
+           WHERE m.status IN ('not_started', 'postponed', 'in_play')
+             AND EXISTS (
+               SELECT 1 FROM core.provider_ids pa
+               WHERE pa.entity_type = 'match' AND pa.provider = 'pitchapi' AND pa.entity_id = m.id AND pa.is_current
+             )
+             AND (
+               m.source = 'opta'
+               OR EXISTS (
+                 SELECT 1 FROM ops.family_provenance fp
+                 WHERE fp.match_id = m.id AND fp.family = 'summary' AND fp.provider = 'opta'
+               )
+             )
+           ORDER BY m.id"""
+    ).fetchall()
+    empty_adv_mids = [
+        int(r[0])
+        for r in conn.execute(
+            """SELECT fp.match_id
+               FROM ops.family_provenance fp
+               JOIN core.matches m ON m.id = fp.match_id
+               WHERE fp.family = 'advanced_players' AND fp.provider = 'opta'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM core.player_match_advanced a
+                   WHERE a.season_id = m.season_id AND a.match_id = m.id
+                 )
+               ORDER BY fp.match_id"""
+        ).fetchall()
+    ]
+    if dry_run:
+        summary["unfrozen"] = len(stuck_rows)
+        summary["scored_requeued"] = sum(1 for _m, _e, hs in stuck_rows if hs)
+        summary["empty_adv_prov_cleaned"] = len(empty_adv_mids)
+        return summary
+
+    for start in range(0, len(stuck_rows), max(1, int(chunk_size))):
+        batch = stuck_rows[start:start + max(1, int(chunk_size))]
+        mids = [int(r[0]) for r in batch]
+        scored_mids = [int(r[0]) for r in batch if r[2]]
+        eds = sorted({int(r[1]) for r in batch if r[1] is not None})
+        with conn.transaction():
+            conn.execute("SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE", (mids,))
+            conn.execute(
+                "DELETE FROM ops.family_provenance WHERE match_id = ANY(%s) AND family = 'summary' AND provider = 'opta'",
+                (mids,),
+            )
+            conn.execute(
+                """UPDATE core.matches
+                   SET source = 'pitchapi', revision = revision + 1, updated_at = now()
+                   WHERE id = ANY(%s) AND status IN ('not_started', 'postponed', 'in_play') AND source = 'opta'""",
+                (mids,),
+            )
+            if scored_mids:
+                conn.execute(
+                    """UPDATE ops.family_state
+                       SET fingerprint = NULL, updated_at = now()
+                       WHERE match_id = ANY(%s) AND family = 'summary'""",
+                    (scored_mids,),
+                )
+                for smid in scored_mids:
+                    conn.execute(
+                        """INSERT INTO ops.fetch_jobs(lane, family, entity_type, entity_id, priority, state, run_after)
+                           SELECT 'score', 'summary', 'match', %s, 9, 'pending', now()
+                           WHERE NOT EXISTS (
+                             SELECT 1 FROM ops.fetch_jobs j
+                             WHERE j.entity_type = 'match' AND j.entity_id = %s
+                               AND j.family = 'summary' AND j.state IN ('pending', 'leased')
+                           )""",
+                        (smid, smid),
+                    )
+            if eds:
+                conn.execute(
+                    """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
+                       SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e
+                       FROM unnest(%s::integer[]) AS e
+                       ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
+                       SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
+                    (eds,),
+                )
+            ver_pairs = sorted({("home", 1)} | {("match", m) for m in mids} | {("competition_season", e) for e in eds})
+            conn.execute(
+                """INSERT INTO ops.resource_versions(resource_kind, resource_id)
+                   SELECT k::ops.resource_kind, i FROM unnest(%s::text[], %s::integer[]) AS t(k, i)
+                   ON CONFLICT (resource_kind, resource_id) DO UPDATE
+                   SET version = ops.resource_versions.version + 1, updated_at = now()""",
+                ([k for k, _ in ver_pairs], [i for _, i in ver_pairs]),
+            )
+        summary["unfrozen"] += len(mids)
+        summary["scored_requeued"] += len(scored_mids)
+
+    if empty_adv_mids:
+        for start in range(0, len(empty_adv_mids), max(1, int(chunk_size))):
+            amids = empty_adv_mids[start:start + max(1, int(chunk_size))]
+            with conn.transaction():
+                conn.execute("SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE", (amids,))
+                res = conn.execute(
+                    """DELETE FROM ops.family_provenance fp
+                       USING core.matches m
+                       WHERE fp.match_id = m.id
+                         AND fp.match_id = ANY(%s)
+                         AND fp.family = 'advanced_players'
+                         AND fp.provider = 'opta'
+                         AND NOT EXISTS (
+                           SELECT 1 FROM core.player_match_advanced a
+                           WHERE a.season_id = m.season_id AND a.match_id = m.id
+                         )""",
+                    (amids,),
+                )
+                summary["empty_adv_prov_cleaned"] += int(res.rowcount or 0)
+    return summary
+
+
+def repair_zeroed_team_xmetrics(conn, *, dry_run: bool = False, chunk_size: int = 200) -> dict:
+    """Repair legacy `core.team_match_stats` rows zeroed by `load_xmetrics` `[0.0, 0.0, 0.0]` bug (PN-82 / OP-05)."""
+    summary = {"status": "ok", "dry_run": dry_run, "rows_repaired": 0, "matches_repaired": 0}
+    cands = conn.execute(
+        """WITH sh AS (
+             SELECT season_id, match_id, team_id,
+                    sum(xg) FILTER (WHERE xg IS NOT NULL) AS sh_xg,
+                    sum(xgot) FILTER (WHERE xgot IS NOT NULL) AS sh_xgot
+             FROM core.shots
+             WHERE season_id >= 2021 AND team_id IS NOT NULL
+             GROUP BY 1, 2, 3
+           ),
+           pm AS (
+             SELECT season_id, match_id, team_id,
+                    sum(xg) FILTER (WHERE xg IS NOT NULL) AS pm_xg,
+                    sum(npxg) FILTER (WHERE npxg IS NOT NULL) AS pm_npxg,
+                    sum(xgot) FILTER (WHERE xgot IS NOT NULL) AS pm_xgot
+             FROM core.player_match_stats
+             WHERE season_id >= 2021 AND team_id IS NOT NULL
+             GROUP BY 1, 2, 3
+           )
+           SELECT t.season_id, t.match_id, t.team_id, m.competition_season_id,
+                  CASE WHEN t.xg = 0 AND coalesce(pm.pm_xg, sh.sh_xg, 0) > 0.05 THEN coalesce(pm.pm_xg, sh.sh_xg) ELSE t.xg END AS new_xg,
+                  CASE WHEN t.npxg = 0 AND coalesce(pm.pm_npxg, 0) > 0.05 THEN pm.pm_npxg ELSE t.npxg END AS new_npxg,
+                  CASE WHEN t.xgot = 0 AND coalesce(pm.pm_xgot, sh.sh_xgot, 0) > 0.05 THEN coalesce(pm.pm_xgot, sh.sh_xgot) ELSE t.xgot END AS new_xgot
+           FROM core.team_match_stats t
+           JOIN core.matches m ON m.id = t.match_id AND m.season_id = t.season_id
+           LEFT JOIN sh ON sh.season_id = t.season_id AND sh.match_id = t.match_id AND sh.team_id = t.team_id
+           LEFT JOIN pm ON pm.season_id = t.season_id AND pm.match_id = t.match_id AND pm.team_id = t.team_id
+           WHERE t.season_id >= 2021 AND t.period = 'all'
+             AND (
+               (t.xg = 0 AND coalesce(pm.pm_xg, sh.sh_xg, 0) > 0.05)
+               OR (t.npxg = 0 AND coalesce(pm.pm_npxg, 0) > 0.05)
+               OR (t.xgot = 0 AND coalesce(pm.pm_xgot, sh.sh_xgot, 0) > 0.05)
+             )
+           ORDER BY t.match_id, t.team_id"""
+    ).fetchall()
+    if dry_run:
+        summary["rows_repaired"] = len(cands)
+        summary["matches_repaired"] = len({int(r[1]) for r in cands})
+        return summary
+
+    for start in range(0, len(cands), max(1, int(chunk_size))):
+        batch = cands[start:start + max(1, int(chunk_size))]
+        mids = sorted({int(r[1]) for r in batch})
+        eds = sorted({int(r[3]) for r in batch if r[3] is not None})
+        with conn.transaction():
+            conn.execute("SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE", (mids,))
+            rc_batch = 0
+            for sid, mid, tid, _ed, n_xg, n_npxg, n_xgot in batch:
+                res = conn.execute(
+                    """UPDATE core.team_match_stats
+                       SET xg = %s, npxg = %s, xgot = %s, updated_at = now()
+                       WHERE season_id = %s AND match_id = %s AND team_id = %s AND period = 'all'
+                         AND (xg, npxg, xgot) IS DISTINCT FROM (%s::real, %s::real, %s::real)""",
+                    (n_xg, n_npxg, n_xgot, sid, mid, tid, n_xg, n_npxg, n_xgot),
+                )
+                rc_batch += int(res.rowcount or 0)
+            if rc_batch > 0:
+                conn.execute("UPDATE core.matches SET revision = revision + 1, updated_at = now() WHERE id = ANY(%s)", (mids,))
+                if eds:
+                    conn.execute(
+                        """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
+                           SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e
+                           FROM unnest(%s::integer[]) AS e
+                           ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
+                           SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
+                        (eds,),
+                    )
+                ver_pairs = sorted({("home", 1)} | {("match", m) for m in mids} | {("competition_season", e) for e in eds})
+                conn.execute(
+                    """INSERT INTO ops.resource_versions(resource_kind, resource_id)
+                       SELECT k::ops.resource_kind, i FROM unnest(%s::text[], %s::integer[]) AS t(k, i)
+                       ON CONFLICT (resource_kind, resource_id) DO UPDATE
+                       SET version = ops.resource_versions.version + 1, updated_at = now()""",
+                    ([k for k, _ in ver_pairs], [i for _, i in ver_pairs]),
+                )
+                summary["rows_repaired"] += rc_batch
+                summary["matches_repaired"] += len(mids)
+    return summary
+
+
+def repair_opta_over11_starters(conn, *, dry_run: bool = False, chunk_size: int = 200) -> dict:
+    """Repair Opta-owned `core.lineup_players` rows wrongly stamped `is_starter=true` on substitutes or `>11` formation_place XIs (PN-76)."""
+    summary = {"status": "ok", "dry_run": dry_run, "rows_flipped": 0, "matches_updated": 0}
+    sub_cands = conn.execute(
+        """SELECT lp.season_id, lp.match_id, lp.player_id, m.competition_season_id
+           FROM core.lineup_players lp
+           JOIN core.opta_lineup_details d
+             ON d.season_id = lp.season_id AND d.match_id = lp.match_id AND d.player_id = lp.player_id
+           JOIN core.matches m ON m.id = lp.match_id AND m.season_id = lp.season_id
+           WHERE lp.season_id >= 2021
+             AND lp.is_starter IS TRUE
+             AND (lower(coalesce(d.position, '')) = 'substitute' OR d.sub_on_minute > 0)
+             AND (
+               EXISTS (
+                 SELECT 1 FROM ops.family_provenance fp
+                 WHERE fp.match_id = lp.match_id AND fp.family = 'lineups' AND fp.provider = 'opta'
+               )
+               OR NOT EXISTS (
+                 SELECT 1 FROM core.provider_ids pa
+                 WHERE pa.entity_type = 'match' AND pa.provider = 'pitchapi' AND pa.entity_id = lp.match_id AND pa.is_current
+               )
+             )
+           ORDER BY lp.match_id, lp.player_id"""
+    ).fetchall()
+
+    # Exact-11 formation_place normalization for any Opta-owned team-match still >11 starters
+    fp_cands = conn.execute(
+        """WITH ov AS (
+             SELECT lp.season_id, lp.match_id, lp.team_id
+             FROM core.lineup_players lp
+             JOIN core.opta_lineup_details d
+               ON d.season_id = lp.season_id AND d.match_id = lp.match_id AND d.player_id = lp.player_id
+             WHERE lp.season_id >= 2021
+               AND (
+                 EXISTS (
+                   SELECT 1 FROM ops.family_provenance fp
+                   WHERE fp.match_id = lp.match_id AND fp.family = 'lineups' AND fp.provider = 'opta'
+                 )
+                 OR NOT EXISTS (
+                   SELECT 1 FROM core.provider_ids pa
+                   WHERE pa.entity_type = 'match' AND pa.provider = 'pitchapi' AND pa.entity_id = lp.match_id AND pa.is_current
+                 )
+               )
+             GROUP BY 1, 2, 3
+             HAVING count(*) FILTER (WHERE lp.is_starter IS TRUE) > 11
+                AND count(*) FILTER (WHERE d.formation_place BETWEEN 1 AND 11) = 11
+           )
+           SELECT lp.season_id, lp.match_id, lp.player_id, m.competition_season_id
+           FROM ov
+           JOIN core.lineup_players lp
+             ON lp.season_id = ov.season_id AND lp.match_id = ov.match_id AND lp.team_id = ov.team_id
+           JOIN core.opta_lineup_details d
+             ON d.season_id = lp.season_id AND d.match_id = lp.match_id AND d.player_id = lp.player_id
+           JOIN core.matches m ON m.id = lp.match_id AND m.season_id = lp.season_id
+           WHERE lp.is_starter IS TRUE
+             AND (d.formation_place IS NULL OR d.formation_place NOT BETWEEN 1 AND 11)
+           ORDER BY lp.match_id, lp.player_id"""
+    ).fetchall()
+
+    all_cands = sorted({(int(s), int(m), int(p), int(e) if e is not None else None) for s, m, p, e in (*sub_cands, *fp_cands)}, key=lambda x: (x[1], x[2]))
+    if dry_run:
+        summary["rows_flipped"] = len(all_cands)
+        summary["matches_updated"] = len({x[1] for x in all_cands})
+        return summary
+
+    for start in range(0, len(all_cands), max(1, int(chunk_size))):
+        batch = all_cands[start:start + max(1, int(chunk_size))]
+        mids = sorted({x[1] for x in batch})
+        eds = sorted({x[3] for x in batch if x[3] is not None})
+        with conn.transaction():
+            conn.execute("SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE", (mids,))
+            res = conn.execute(
+                """UPDATE core.lineup_players lp
+                   SET is_starter = false
+                   FROM unnest(%s::smallint[], %s::integer[], %s::integer[]) AS u(sid, mid, pid)
+                   WHERE lp.season_id = u.sid AND lp.match_id = u.mid AND lp.player_id = u.pid
+                     AND lp.is_starter IS TRUE""",
+                ([x[0] for x in batch], [x[1] for x in batch], [x[2] for x in batch]),
+            )
+            rc = int(res.rowcount or 0)
+            if rc > 0:
+                conn.execute("UPDATE core.matches SET revision = revision + 1, updated_at = now() WHERE id = ANY(%s)", (mids,))
+                if eds:
+                    conn.execute(
+                        """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
+                           SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e
+                           FROM unnest(%s::integer[]) AS e
+                           ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
+                           SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
+                        (eds,),
+                    )
+                ver_pairs = sorted({("home", 1)} | {("match", m) for m in mids} | {("competition_season", e) for e in eds})
+                conn.execute(
+                    """INSERT INTO ops.resource_versions(resource_kind, resource_id)
+                       SELECT k::ops.resource_kind, i FROM unnest(%s::text[], %s::integer[]) AS t(k, i)
+                       ON CONFLICT (resource_kind, resource_id) DO UPDATE
+                       SET version = ops.resource_versions.version + 1, updated_at = now()""",
+                    ([k for k, _ in ver_pairs], [i for _, i in ver_pairs]),
+                )
+                summary["rows_flipped"] += rc
+                summary["matches_updated"] += len(mids)
+    return summary
+
+
+def repair_phase3_cleanup(
+    conn,
+    *,
+    calc_conn=None,
+    reep_index=None,
+    opta_players_path: Path | None = None,
+    opta_player_stats_path: Path | None = None,
+    scratch_dir: Path | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Unified dry-runnable Phase 3 cleanup orchestrator (Residuals #1, #2, #3A, #3B, #5, #6 + OP-04/OP-05/>11 starters)."""
+    from . import ownership
+
+    agg_target = calc_conn or conn
+    out: dict = {"status": "ok", "dry_run": dry_run}
+    out["residual1_mig188_teams"] = _sweep_merged_team_mig188_refs(conn, dry_run=dry_run)
+    out["residual2_pfo"] = ownership.repair_stranded_merged_pfo(conn, dry_run=dry_run)
+    if not dry_run:
+        ownership._sweep_residual_unindexed_refs(conn, [])
+    if reep_index is not None:
+        out["residual3a_reep_stubs"] = ownership.merge_reep_zero_fact_stubs(
+            conn, reep_index=reep_index, opta_players_path=opta_players_path, calc_conn=agg_target, dry_run=dry_run,
+        )
+    if opta_player_stats_path is not None:
+        out["residual3b_phantom_pms"] = ownership.purge_phantom_pms(
+            conn, opta_player_stats_path, calc_conn=agg_target, scratch_dir=scratch_dir, dry_run=dry_run,
+        )
+    out["residual4_over11_starters"] = repair_opta_over11_starters(conn, dry_run=dry_run)
+    out["residual5_merged_team_agg"] = purge_merged_team_agg(conn, agg_target, dry_run=dry_run, rebuild_historical=True)
+    out["residual6_orphan_forecasts"] = purge_orphan_match_forecasts(agg_target, dry_run=dry_run)
+    out["op04_unfreeze_dual"] = unfreeze_unplayed_dual_matches(conn, dry_run=dry_run)
+    out["op05_zeroed_tms"] = repair_zeroed_team_xmetrics(conn, dry_run=dry_run)
+    if any(isinstance(v, dict) and v.get("status") not in (None, "ok", "skipped_no_privilege") for v in out.values()):
+        out["status"] = "incomplete"
+    return out
+
 
 def repair_player_ownership(*args, **kwargs):
     """Lazy wrapper avoiding circular import when callers `import vega.panna.ownership` directly (P2-1)."""

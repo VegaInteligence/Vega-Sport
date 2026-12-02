@@ -1400,8 +1400,19 @@ def refresh(conn, season):
         leagues[edition] = projection
     with conn.transaction():
         conn.execute("DELETE FROM agg.match_forecasts WHERE season_id = %s", (season,))
+        # PN-78 / Residual #6: globally prune orphan agg.match_forecasts across all seasons so deleted/merged
+        # fixtures never leak through api.match_forecasts.
+        conn.execute(
+            """DELETE FROM agg.match_forecasts mf
+               WHERE NOT EXISTS (SELECT 1 FROM core.matches m WHERE m.id = mf.match_id)"""
+        )
         conn.execute("DELETE FROM agg.season_projections WHERE season_id = %s", (season,))
         if not model:
+            conn.execute(
+                """DELETE FROM agg.forecast_models f
+                   WHERE NOT EXISTS (SELECT 1 FROM agg.match_forecasts m WHERE m.model_id = f.id)
+                     AND NOT EXISTS (SELECT 1 FROM agg.season_projections s WHERE s.model_id = f.id)"""
+            )
             return 0, 0
         run = conn.execute(
             """INSERT INTO agg.forecast_models(version, matches, home_base, home_slope, away_base, away_slope, rho, strength_spread, simulations,

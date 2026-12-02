@@ -126,7 +126,7 @@ jobs:
       - name: PannaData dependencies
         if: startsWith(matrix.part, 'python-')
         run: |
-          if ! python backend/ci/python_suites.py "${{ matrix.part }}" --list | grep -qE '^(test_panna(_s1|data_native_e2e|_phase2_.*)?|test_reep_bridge_e2e)\.'; then
+          if ! python backend/ci/python_suites.py "${{ matrix.part }}" --list | grep -qE '^(test_panna(_s1|data_native_e2e|_phase[23].*)?|test_reep_bridge_e2e)\.'; then
             echo "no panna tests in ${{ matrix.part }}; skipping backend/panna/requirements.txt"
             exit 0
           fi

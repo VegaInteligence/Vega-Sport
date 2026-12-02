@@ -319,11 +319,17 @@ def club_countries(conn):
     return written
 
 
-def reconcile_teams(conn):
+def reconcile_teams(conn, *, calc_conn=None):
     """A UEFA-only club that a PitchAPI team now names exactly (same country, unique) is
     merged into it: its UEFA id and ranking rows move, the UEFA-only team goes."""
+    from .identity import _existing_mig188_team_tables, _mig188_match_slices_for_teams
+
     club_countries(conn)
+    mig188_tables = _existing_mig188_team_tables(conn)
+    compact_mig188 = [t for t in mig188_tables if t != "match_actions"]
     merged = 0
+    merged_tids: list[int] = []
+    dirty_eds: set[int] = set()
     for team, name, country in conn.execute(
         """SELECT t.id, t.name, t.country_code FROM core.teams t
            WHERE EXISTS (SELECT 1 FROM core.provider_ids p WHERE p.entity_type='team' AND p.entity_id=t.id AND p.provider='uefa')
@@ -351,6 +357,25 @@ def reconcile_teams(conn):
         if len(targets) != 1:
             continue
         target = targets.pop()
+        for (ed_id,) in conn.execute(
+            """SELECT DISTINCT competition_season_id FROM core.matches
+               WHERE (home_team_id=%s OR away_team_id=%s) AND competition_season_id IS NOT NULL
+               UNION
+               SELECT DISTINCT competition_season_id FROM core.team_seasons
+               WHERE team_id=%s AND competition_season_id IS NOT NULL""",
+            (team, team, team),
+        ).fetchall():
+            dirty_eds.add(int(ed_id))
+        # PN-73: Also repoint any Migration-188 per-match team references (partition-pruned for match_actions)
+        if mig188_tables:
+            ma_slices = _mig188_match_slices_for_teams(conn, [team], compact_mig188) if "match_actions" in mig188_tables else {}
+            for tbl in compact_mig188:
+                conn.execute(f"UPDATE core.{tbl} SET team_id=%s WHERE team_id=%s", (target, team))
+            for sid, mids in ma_slices.items():
+                conn.execute(
+                    "UPDATE core.match_actions SET team_id=%s WHERE season_id=%s AND match_id=ANY(%s) AND team_id=%s",
+                    (target, sid, mids, team),
+                )
         conn.execute("UPDATE core.ranking_rows SET team_id=%s WHERE team_id=%s", (target, team))
         conn.execute("UPDATE core.provider_ids SET entity_id=%s WHERE entity_type='team' AND entity_id=%s", (target, team))
         conn.execute(
@@ -362,5 +387,27 @@ def reconcile_teams(conn):
         conn.execute("DELETE FROM core.entity_names WHERE entity_type='team' AND entity_id=%s", (team,))
         # A pointer to the team it is, never a removal (094, identity.py).
         conn.execute("UPDATE core.teams SET merged_into=%s, updated_at=now() WHERE id=%s OR merged_into=%s", (target, team, team))
+        try:
+            from ..panna import reep as _reep_mod
+
+            _rebind_reep = getattr(_reep_mod, "rebind_reep_links_on_merge", None)
+            if _rebind_reep is not None:
+                _rebind_reep(conn, "team", int(team), int(target), reason="uefa_team_merged")
+        except Exception:
+            pass
+        merged_tids.append(int(team))
         merged += 1
+    if dirty_eds and conn.execute("SELECT to_regclass('ops.dirty_scopes') IS NOT NULL").fetchone()[0]:
+        conn.execute(
+            """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
+               SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e
+               FROM unnest(%s::integer[]) AS e
+               ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
+               SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
+            (sorted(dirty_eds),),
+        )
+    if calc_conn is not None and merged_tids:
+        from ..panna.reconcile import purge_merged_team_agg
+
+        purge_merged_team_agg(conn, calc_conn, team_ids=merged_tids, dry_run=False, rebuild_historical=False)
     return merged

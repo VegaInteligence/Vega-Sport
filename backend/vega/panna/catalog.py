@@ -43,6 +43,78 @@ UNDERSTAT_ASSETS = (
     "understat_shots.parquet",
 )
 
+# PN-73 / Residual #1: All 9 FK-free Migration-188 per-match tables carrying team_id
+# (invisible to pg_constraint FK discovery in identity.py / uefa.py).
+UNINDEXED_MIG188_TEAM_TABLES = (
+    "match_actions",
+    "opta_lineup_details",
+    "opta_player_match_extra",
+    "opta_player_xmetrics",
+    "opta_shot_aggregates",
+    "fbref_player_match_stats",
+    "fbref_shots",
+    "understat_player_match_stats",
+    "understat_shots",
+)
+
+# PN-79 / OP-02: Empirically proven linear scale factors from raw Opta [0..100] pitch & goalmouth
+# coordinates into Vega's UEFA 105x68m frame (goal width 7.32m centered at y=34.0m, crossbar 2.44m).
+OPTA_PITCH_X_SCALE = 105.0 / 100.0
+OPTA_PITCH_Y_SCALE = 68.0 / 100.0
+OPTA_GOALMOUTH_Y_SCALE = 7.32 / 9.6
+OPTA_GOALMOUTH_Z_SCALE = 2.44 / 38.6
+
+
+def normalize_opta_shot_coords(
+    x: float | None,
+    y: float | None,
+    gy: float | None,
+    gz: float | None,
+    *,
+    thin_feed: bool = False,
+) -> tuple[float | None, float | None, float | None, float | None]:
+    """Scale raw Opta [0..100] shot pitch & goalmouth coords into Vega's 105x68m frame (PN-79 / OP-02).
+
+    Nulls (0.0, 0.0) thin-feed pitch & goalmouth sentinels and out-of-range coordinates.
+    """
+    _ = thin_feed  # Kept for explicit call-site clarity; (0.0, 0.0) is never a real shot coordinate.
+    out_x = out_y = None
+    if (
+        x is not None
+        and y is not None
+        and not (x == 0.0 and y == 0.0)
+        and 0.0 <= x <= 100.0
+        and 0.0 <= y <= 100.0
+    ):
+        out_x = round(x * OPTA_PITCH_X_SCALE, 4)
+        out_y = round(y * OPTA_PITCH_Y_SCALE, 4)
+    out_gy = out_gz = None
+    if gy is not None and gz is not None and not (gy == 0.0 and gz == 0.0):
+        if 0.0 <= gy <= 100.0:
+            out_gy = round(34.0 + (gy - 50.0) * OPTA_GOALMOUTH_Y_SCALE, 4)
+        if 0.0 <= gz <= 100.0:
+            out_gz = round(gz * OPTA_GOALMOUTH_Z_SCALE, 4)
+    elif gy is not None and 0.0 < gy <= 100.0:
+        out_gy = round(34.0 + (gy - 50.0) * OPTA_GOALMOUTH_Y_SCALE, 4)
+    elif gz is not None and 0.0 < gz <= 100.0:
+        out_gz = round(gz * OPTA_GOALMOUTH_Z_SCALE, 4)
+    return out_x, out_y, out_gy, out_gz
+
+
+def infer_opta_shot_period(minute: int | None, *, has_et: bool = False) -> str | None:
+    """Infer valid `core.period` enum for an Opta shot (PN-79 / F17).
+
+    Returns None when minute is NULL; keeps 2H stoppage time (>90') as 'second_half'
+    unless the parent match actually went to extra time / penalties (`has_et=True`).
+    """
+    if minute is None:
+        return None
+    if minute <= 45:
+        return "first_half"
+    if minute > 90 and has_et:
+        return "extra_time"
+    return "second_half"
+
 # Opta competition code -> (canonical name, country ISO3 or None, kind, tier, calendar_year, is_national, known PitchAPI aliases)
 COMPETITIONS = {
     # Big 5 European Leagues
