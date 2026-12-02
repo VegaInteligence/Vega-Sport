@@ -1380,21 +1380,28 @@ def _bump_shots_invalidation_tx(conn, touched_sid_mids: list[tuple[int, int]], *
         return
     mids = sorted({int(m) for _s, m in touched_sid_mids})
     conn.execute("UPDATE core.matches SET revision = revision + 1, updated_at = now() WHERE id = ANY(%s)", (mids,))
-    eds = sorted({
-        int(r[0])
-        for r in conn.execute(
-            "SELECT DISTINCT competition_season_id FROM core.matches WHERE id = ANY(%s) AND competition_season_id IS NOT NULL",
-            (mids,),
-        ).fetchall()
+    m_meta = conn.execute(
+        """SELECT competition_season_id, home_team_id, away_team_id
+           FROM core.matches
+           WHERE id = ANY(%s) AND competition_season_id IS NOT NULL""",
+        (mids,),
+    ).fetchall()
+    eds = sorted({int(r[0]) for r in m_meta})
+    team_ed_pairs = sorted({
+        (int(ed), int(tid))
+        for ed, htid, atid in m_meta
+        for tid in (htid, atid)
+        if tid is not None
     })
-    if eds:
+    if team_ed_pairs:
+        # R6-P0-1: Enqueue scoped 'team_season' (never 'competition_season' -> STANDINGS_STALE_SQL!).
         conn.execute(
             """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
-               SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e
-               FROM unnest(%s::integer[]) AS e
+               SELECT 'team_season'::ops.scope_kind, NULL::integer, u.tid, u.ed
+               FROM unnest(%s::integer[], %s::integer[]) AS u(ed, tid)
                ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
                SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
-            (eds,),
+            ([ed for ed, _ in team_ed_pairs], [tid for _, tid in team_ed_pairs]),
         )
     ver_pairs = sorted({("home", 1)} | {("match", m) for m in mids} | {("competition_season", e) for e in eds})
     conn.execute(
@@ -2364,14 +2371,13 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
     ]
     total_rows = 0
     written = 0
-    # P1-7 + R2-P1-4b + R4-P1-5 + R5-P1-2: Deduplicate per (sid, vmid, vpid) (matching opta_player_xmetrics PK)
-    # keeping last row's team_id and metrics BEFORE summing into team_xg, track revoked (sid, vmid, prev_vtid)
-    # keys, AND track matches receiving any NULL team_id or all-NULL xG row so crash-retried replays are idempotent!
+    # P1-7 + R2-P1-4b + R4-P1-5 + R5-P1-2 + R6-P1-1/2: Deduplicate per (sid, vmid, vpid) (matching
+    # opta_player_xmetrics PK) keeping last row's team_id and metrics BEFORE summing into team_xg, AND track
+    # every touched (sid, vmid) so Opta-only column-independent stale xG resets are 100% crash-idempotent
+    # while preserving shot-backed opponent xg/xgot!
     player_xm_contrib: dict[tuple[int, int, int], tuple[int, float | None, float | None, float | None]] = {}
     team_xg_omids: dict[tuple[int, int, int], set[str]] = defaultdict(set)
-    revoked_team_keys: set[tuple[int, int, int]] = set()
-    revoked_omids: dict[tuple[int, int, int], set[str]] = defaultdict(set)
-    null_clear_matches: dict[tuple[int, int], set[str]] = defaultdict(set)
+    touched_xm_matches: dict[tuple[int, int], set[str]] = defaultdict(set)
 
     for batch in pf.iter_batches(batch_size=BATCH_SIZE):
         cols = batch.to_pydict()
@@ -2406,53 +2412,21 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
                 )
                 xm_rows = []
                 pms_patch = []
-                batch_omids_by_sm: dict[tuple[int, int], set[str]] = defaultdict(set)
                 for omid, xm_r, p_r in raw_xm:
                     if (omid, xm_r[1]) not in live_pairs:
                         continue
                     xm_rows.append(xm_r)
                     pms_patch.append(p_r)
                     sid_, vmid_, vtid_, vpid_, xg_, npxg_, xgot_, _xa_, _gsaa_, _xgf_ = p_r
-                    batch_omids_by_sm[(sid_, vmid_)].add(omid)
-                    prev_c = player_xm_contrib.get((sid_, vmid_, vpid_))
-                    if prev_c is not None and prev_c[0] != vtid_:
-                        rev_tk = (sid_, vmid_, prev_c[0])
-                        revoked_team_keys.add(rev_tk)
-                        revoked_omids[rev_tk].add(omid)
+                    touched_xm_matches[(sid_, vmid_)].add(omid)
                     if vtid_:
                         team_xg_omids[(sid_, vmid_, vtid_)].add(omid)
                         player_xm_contrib[(sid_, vmid_, vpid_)] = (vtid_, xg_, npxg_, xgot_)
-                        if xg_ is None and npxg_ is None and xgot_ is None:
-                            rev_tk = (sid_, vmid_, vtid_)
-                            revoked_team_keys.add(rev_tk)
-                            revoked_omids[rev_tk].add(omid)
-                            null_clear_matches[(sid_, vmid_)].add(omid)
                     else:
-                        # R3-P1-5 + R5-P1-2: Later duplicate or crash-retried row with NULL/unmapped team_id
-                        # clears prior contribution and marks (sid_, vmid_) for idempotent Opta-only stale xG clear!
+                        # R3-P1-5: Later duplicate row with NULL/unmapped team_id clears prior contribution!
                         player_xm_contrib.pop((sid_, vmid_, vpid_), None)
-                        null_clear_matches[(sid_, vmid_)].add(omid)
                 if not xm_rows:
                     continue
-                # R4-P1-5: Capture prior non-NULL team_id in core.opta_player_xmetrics BEFORE overwriting
-                # so replays clearing or moving a team's last contributor reset stale Opta team_match_stats xG!
-                uniq_pkeys = sorted({(p_r[0], p_r[1], p_r[3]) for p_r in pms_patch})
-                if uniq_pkeys:
-                    for p_sid, p_mid, p_tid in conn.execute(
-                        """SELECT DISTINCT ox.season_id, ox.match_id, ox.team_id
-                           FROM core.opta_player_xmetrics ox
-                           JOIN unnest(%s::smallint[], %s::integer[], %s::integer[]) AS k(season_id, match_id, player_id)
-                             ON ox.season_id = k.season_id AND ox.match_id = k.match_id AND ox.player_id = k.player_id
-                           WHERE ox.team_id IS NOT NULL""",
-                        (
-                            [k[0] for k in uniq_pkeys],
-                            [k[1] for k in uniq_pkeys],
-                            [k[2] for k in uniq_pkeys],
-                        ),
-                    ).fetchall():
-                        prior_tk = (int(p_sid), int(p_mid), int(p_tid))
-                        revoked_team_keys.add(prior_tk)
-                        revoked_omids[prior_tk].update(batch_omids_by_sm[(int(p_sid), int(p_mid))])
                 written += _copy_upsert(
                     conn, "opta_player_xmetrics",
                     ["season_id", "match_id", "team_id", "player_id", *(c for c, _ in xm_cols)],
@@ -2524,30 +2498,23 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
                 acc[idx] = val if acc[idx] is None else (acc[idx] + val)
 
     by_xg_vmid: dict[int, list[tuple[tuple[int, int, int], list[float | None]]]] = defaultdict(list)
-    active_xg_keys: set[tuple[int, int, int]] = set()
     for tk, vals in team_xg.items():
         if vals[0] is None and vals[1] is None and vals[2] is None:
             continue
-        active_xg_keys.add(tk)
         by_xg_vmid[tk[1]].append((tk, vals))
-    by_clear_vmid: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
-    for tk in sorted(revoked_team_keys - active_xg_keys):
-        by_clear_vmid[tk[1]].append(tk)
-    by_null_clear_vmid: dict[int, list[tuple[int, int]]] = defaultdict(list)
-    for sm in sorted(null_clear_matches.keys()):
-        by_null_clear_vmid[sm[1]].append(sm)
+    by_touched_vmid: dict[int, list[tuple[int, int]]] = defaultdict(list)
+    for sm in sorted(touched_xm_matches.keys()):
+        by_touched_vmid[sm[1]].append(sm)
 
-    sorted_xg_vmids = sorted(set(by_xg_vmid.keys()) | set(by_clear_vmid.keys()) | set(by_null_clear_vmid.keys()))
+    sorted_xg_vmids = sorted(set(by_xg_vmid.keys()) | set(by_touched_vmid.keys()))
     if sorted_xg_vmids:
         for chunk_start in range(0, len(sorted_xg_vmids), 500):
             chunk_vmids = sorted_xg_vmids[chunk_start:chunk_start + 500]
             chunk_items = [item for vmid in chunk_vmids for item in by_xg_vmid.get(vmid, ())]
-            chunk_clears = [tk for vmid in chunk_vmids for tk in by_clear_vmid.get(vmid, ())]
-            chunk_null_matches = [sm for vmid in chunk_vmids for sm in by_null_clear_vmid.get(vmid, ())]
+            chunk_touched = [sm for vmid in chunk_vmids for sm in by_touched_vmid.get(vmid, ())]
             chunk_omid_pairs = (
                 {(omid, tk[1]) for tk, _v in chunk_items for omid in team_xg_omids.get(tk, ())}
-                | {(omid, tk[1]) for tk in chunk_clears for omid in revoked_omids.get(tk, ())}
-                | {(omid, sm[1]) for sm in chunk_null_matches for omid in null_clear_matches.get(sm, ())}
+                | {(omid, sm[1]) for sm in chunk_touched for omid in touched_xm_matches.get(sm, ())}
             )
             with conn.transaction():
                 live_tx_pairs = _lock_and_verify_current_opta_matches(conn, chunk_omid_pairs)
@@ -2595,64 +2562,65 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
                         ["season_id", "match_id", "team_id", "period"],
                         preserve_cols={"xg", "npxg", "xgot"},
                     )
-                # R4-P1-5: On Opta-owned matches ONLY (never PitchAPI matches!), reset stale
-                # core.team_match_stats xg/npxg/xgot to NULL when a team lost all non-NULL contributors!
-                live_clear_keys = [
-                    (sid, vmid, vtid)
-                    for sid, vmid, vtid in chunk_clears
-                    if vmid in opta_owned_mids
-                    and any((omid, vmid) in live_tx_pairs for omid in revoked_omids.get((sid, vmid, vtid), ()))
-                ]
-                if live_clear_keys:
-                    conn.execute(
-                        """UPDATE core.team_match_stats t
-                           SET xg = NULL, npxg = NULL, xgot = NULL, updated_at = now()
-                           FROM unnest(%s::smallint[], %s::integer[], %s::integer[]) AS k(season_id, match_id, team_id)
-                           WHERE t.season_id = k.season_id
-                             AND t.match_id = k.match_id
-                             AND t.team_id = k.team_id
-                             AND t.period = 'all'
-                             AND (t.xg IS NOT NULL OR t.npxg IS NOT NULL OR t.xgot IS NOT NULL)
-                             AND NOT EXISTS (
-                               SELECT 1 FROM core.opta_player_xmetrics ox
-                               WHERE ox.season_id = t.season_id
-                                 AND ox.match_id = t.match_id
-                                 AND ox.team_id = t.team_id
-                                 AND (ox.xg IS NOT NULL OR ox.npxg IS NOT NULL OR ox.xgot IS NOT NULL)
-                             )""",
-                        (
-                            [k[0] for k in live_clear_keys],
-                            [k[1] for k in live_clear_keys],
-                            [k[2] for k in live_clear_keys],
-                        ),
-                    )
-                # R5-P1-2: Crash-idempotent Opta-only sweep for matches that received NULL team_id or all-NULL xG rows
-                # (handles retries after core.opta_player_xmetrics already committed team_id=NULL in an earlier run!).
-                live_null_matches = [
+                # R6-P1-1 + R6-P1-2: Unified crash-idempotent Opta-only stale-team xG reset across every touched
+                # Opta-owned match (handles NULL-team, all-NULL, AND non-NULL A->B reassignment retries), resetting
+                # xg/npxg/xgot independently ONLY when backed by neither core.opta_player_xmetrics nor core.shots!
+                live_opta_touched = [
                     (sid, vmid)
-                    for sid, vmid in chunk_null_matches
+                    for sid, vmid in chunk_touched
                     if vmid in opta_owned_mids
-                    and any((omid, vmid) in live_tx_pairs for omid in null_clear_matches.get((sid, vmid), ()))
+                    and any((omid, vmid) in live_tx_pairs for omid in touched_xm_matches.get((sid, vmid), ()))
                 ]
-                if live_null_matches:
+                if live_opta_touched:
                     conn.execute(
-                        """UPDATE core.team_match_stats t
-                           SET xg = NULL, npxg = NULL, xgot = NULL, updated_at = now()
-                           FROM unnest(%s::smallint[], %s::integer[]) AS k(season_id, match_id)
-                           WHERE t.season_id = k.season_id
-                             AND t.match_id = k.match_id
+                        """WITH targets AS (
+                             SELECT k.season_id, k.match_id
+                             FROM unnest(%s::smallint[], %s::integer[]) AS k(season_id, match_id)
+                           ),
+                           flags AS (
+                             SELECT t.season_id, t.match_id, t.team_id,
+                                    (t.xg IS NOT NULL AND NOT EXISTS (
+                                      SELECT 1 FROM core.opta_player_xmetrics ox
+                                      WHERE ox.season_id = t.season_id AND ox.match_id = t.match_id
+                                        AND ox.team_id = t.team_id AND ox.xg IS NOT NULL
+                                    ) AND NOT EXISTS (
+                                      SELECT 1 FROM core.shots sh
+                                      WHERE sh.season_id = t.season_id AND sh.match_id = t.match_id
+                                        AND sh.team_id = t.team_id AND sh.xg IS NOT NULL
+                                    )) AS clr_xg,
+                                    (t.npxg IS NOT NULL AND NOT EXISTS (
+                                      SELECT 1 FROM core.opta_player_xmetrics ox
+                                      WHERE ox.season_id = t.season_id AND ox.match_id = t.match_id
+                                        AND ox.team_id = t.team_id AND ox.npxg IS NOT NULL
+                                    )) AS clr_npxg,
+                                    (t.xgot IS NOT NULL AND NOT EXISTS (
+                                      SELECT 1 FROM core.opta_player_xmetrics ox
+                                      WHERE ox.season_id = t.season_id AND ox.match_id = t.match_id
+                                        AND ox.team_id = t.team_id AND ox.xgot IS NOT NULL
+                                    ) AND NOT EXISTS (
+                                      SELECT 1 FROM core.shots sh
+                                      WHERE sh.season_id = t.season_id AND sh.match_id = t.match_id
+                                        AND sh.team_id = t.team_id AND sh.xgot IS NOT NULL
+                                    )) AS clr_xgot
+                             FROM core.team_match_stats t
+                             JOIN targets k ON k.season_id = t.season_id AND k.match_id = t.match_id
+                             WHERE t.period = 'all'
+                               AND (t.xg IS NOT NULL OR t.npxg IS NOT NULL OR t.xgot IS NOT NULL)
+                           )
+                           UPDATE core.team_match_stats t
+                           SET xg = CASE WHEN f.clr_xg THEN NULL ELSE t.xg END,
+                               npxg = CASE WHEN f.clr_npxg THEN NULL ELSE t.npxg END,
+                               xgot = CASE WHEN f.clr_xgot THEN NULL ELSE t.xgot END,
+                               updated_at = now()
+                           FROM flags f
+                           WHERE t.season_id = f.season_id
+                             AND t.match_id = f.match_id
+                             AND t.team_id = f.team_id
                              AND t.period = 'all'
-                             AND (t.xg IS NOT NULL OR t.npxg IS NOT NULL OR t.xgot IS NOT NULL)
-                             AND NOT EXISTS (
-                               SELECT 1 FROM core.opta_player_xmetrics ox
-                               WHERE ox.season_id = t.season_id
-                                 AND ox.match_id = t.match_id
-                                 AND ox.team_id = t.team_id
-                                 AND (ox.xg IS NOT NULL OR ox.npxg IS NOT NULL OR ox.xgot IS NOT NULL)
-                             )""",
+                             AND (f.clr_xg OR f.clr_npxg OR f.clr_xgot)""",
                         (
-                            [k[0] for k in live_null_matches],
-                            [k[1] for k in live_null_matches],
+                            [k[0] for k in live_opta_touched],
+                            [k[1] for k in live_opta_touched],
                         ),
                     )
     return total_rows, written

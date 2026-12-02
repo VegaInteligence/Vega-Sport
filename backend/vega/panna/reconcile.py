@@ -11941,21 +11941,23 @@ def repair_zeroed_team_xmetrics(conn, *, dry_run: bool = False, chunk_size: int 
                        OR (t.npxg = 0 AND coalesce(c.cand_npxg, 0) > 0.05)
                        OR (t.xgot = 0 AND coalesce(c.cand_xgot, 0) > 0.05)
                      )
-                   RETURNING t.match_id, c.competition_season_id""",
+                   RETURNING t.match_id, c.competition_season_id, t.team_id""",
                 (mids, mids, mids),
             ).fetchall()
             if updated_rows:
                 upd_mids = sorted({int(r[0]) for r in updated_rows})
                 eds = sorted({int(r[1]) for r in updated_rows if r[1] is not None})
+                team_ed_pairs = sorted({(int(r[1]), int(r[2])) for r in updated_rows if r[1] is not None and r[2] is not None})
                 conn.execute("UPDATE core.matches SET revision = revision + 1, updated_at = now() WHERE id = ANY(%s)", (upd_mids,))
-                if eds:
+                if team_ed_pairs:
+                    # R6-P0-1: Enqueue scoped 'team_season' (never 'competition_season' -> STANDINGS_STALE_SQL!).
                     conn.execute(
                         """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
-                           SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e
-                           FROM unnest(%s::integer[]) AS e
+                           SELECT 'team_season'::ops.scope_kind, NULL::integer, u.tid, u.ed
+                           FROM unnest(%s::integer[], %s::integer[]) AS u(ed, tid)
                            ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
                            SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
-                        (eds,),
+                        ([ed for ed, _ in team_ed_pairs], [tid for _, tid in team_ed_pairs]),
                     )
                 ver_pairs = sorted({("home", 1)} | {("match", m) for m in upd_mids} | {("competition_season", e) for e in eds})
                 conn.execute(
@@ -12087,21 +12089,31 @@ def repair_opta_over11_starters(conn, *, dry_run: bool = False, chunk_size: int 
                           )
                         )
                       )
-                    RETURNING lp.match_id, m.competition_season_id""",
+                    RETURNING lp.match_id, m.competition_season_id, lp.player_id, lp.team_id""",
                 (mids, [x[0] for x in batch], [x[1] for x in batch], [x[2] for x in batch]),
             ).fetchall()
             if flipped_rows:
                 fl_mids = sorted({int(r[0]) for r in flipped_rows})
                 eds = sorted({int(r[1]) for r in flipped_rows if r[1] is not None})
+                player_ed_triples = sorted({
+                    (int(r[1]), int(r[2]), int(r[3]))
+                    for r in flipped_rows
+                    if r[1] is not None and r[2] is not None and r[3] is not None
+                })
                 conn.execute("UPDATE core.matches SET revision = revision + 1, updated_at = now() WHERE id = ANY(%s)", (fl_mids,))
-                if eds:
+                if player_ed_triples:
+                    # R6-P0-1: Enqueue scoped 'player_season' (never 'competition_season' -> STANDINGS_STALE_SQL!).
                     conn.execute(
                         """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
-                           SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e
-                           FROM unnest(%s::integer[]) AS e
+                           SELECT 'player_season'::ops.scope_kind, u.pid, u.tid, u.ed
+                           FROM unnest(%s::integer[], %s::integer[], %s::integer[]) AS u(ed, pid, tid)
                            ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
                            SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
-                        (eds,),
+                        (
+                            [ed for ed, _, _ in player_ed_triples],
+                            [pid for _, pid, _ in player_ed_triples],
+                            [tid for _, _, tid in player_ed_triples],
+                        ),
                     )
                 ver_pairs = sorted({("home", 1)} | {("match", m) for m in fl_mids} | {("competition_season", e) for e in eds})
                 conn.execute(

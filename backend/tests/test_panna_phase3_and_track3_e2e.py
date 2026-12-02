@@ -2872,6 +2872,109 @@ class PannaPhase3AndTrack3E2ETest(unittest.TestCase):
         self.assertEqual(rep_dl_ok["status"], "ok")
         self.assertEqual(rep_dl_ok["repaired"], 1)
 
+    # ------------------------------------------------------------------
+    # 22. Round 7: All 3 surgical fixes from #267 (R6-P0-1, R6-P1-1, R6-P1-2)
+    # ------------------------------------------------------------------
+    def test_r7_final_3_audit_fixes_e2e(self):
+        self._reset_data()
+        seed = self._seed_pitchapi_world()
+        from vega.panna import ingest, reconcile
+
+        cs_id = seed["cs_ligue1"]
+        t_h, t_a = seed["t_psg"], seed["t_om"]
+        p_h = seed["p_dembele"]
+        self.db.execute(
+            "INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id) VALUES ('team','opta','ot_r7_h',%s),('team','opta','ot_r7_a',%s),('player','opta','op_r7_h',%s)",
+            (t_h, t_a, p_h),
+        )
+
+        # 22a. R6-P0-1: repair_zeroed_team_xmetrics, repair_opta_over11_starters, and _bump_shots_invalidation_tx
+        # MUST enqueue scoped 'team_season'/'player_season' dirty scopes and NEVER 'competition_season'!
+        m_sc = self.db.execute(
+            "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-12-15','finished',%s,%s,1,0,'opta') RETURNING id",
+            (cs_id, t_h, t_a),
+        ).fetchone()[0]
+        self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('match','opta','om_r7_sc',%s,true)", (m_sc,))
+        self.db.execute("INSERT INTO ops.family_provenance(match_id,family,provider) VALUES (%s,'team_stats','opta'),(%s,'lineups','opta')", (m_sc, m_sc))
+        # (i) repair_zeroed_team_xmetrics -> team_season
+        self.db.execute("INSERT INTO core.opta_player_xmetrics(season_id,match_id,team_id,player_id,xg,xgot) VALUES (2025,%s,%s,%s,0.50,0.0)", (m_sc, t_h, p_h))
+        self.db.execute("INSERT INTO core.team_match_stats(season_id,match_id,team_id,period,xg,npxg,xgot) VALUES (2025,%s,%s,'all',0.50,0.50,0.0)", (m_sc, t_h))
+        self.db.execute("INSERT INTO core.shots(season_id,match_id,team_id,shot_no,minute,player_id,xg,xgot,outcome) VALUES (2025,%s,%s,1,15,%s,0.50,0.95,'goal')", (m_sc, t_h, p_h))
+        self.db.execute("DELETE FROM ops.dirty_scopes")
+        self.assertEqual(reconcile.repair_zeroed_team_xmetrics(self.db)["rows_repaired"], 1)
+        ds_z = self.db.execute("SELECT scope_kind::text, player_id, team_id, competition_season_id FROM ops.dirty_scopes ORDER BY scope_kind, team_id").fetchall()
+        self.assertEqual(ds_z, [("team_season", None, t_h, cs_id)], f"Expected team_season scope only, got {ds_z}")
+
+        # (ii) repair_opta_over11_starters -> player_season
+        self.db.execute("INSERT INTO core.lineup_players(season_id,match_id,team_id,player_id,is_starter) VALUES (2025,%s,%s,%s,true)", (m_sc, t_h, p_h))
+        self.db.execute("INSERT INTO core.opta_lineup_details(season_id,match_id,team_id,player_id,position,sub_on_minute,minutes_played) VALUES (2025,%s,%s,%s,'Substitute',70,20)", (m_sc, t_h, p_h))
+        self.db.execute("DELETE FROM ops.dirty_scopes")
+        self.assertEqual(reconcile.repair_opta_over11_starters(self.db)["rows_flipped"], 1)
+        ds_lu = self.db.execute("SELECT scope_kind::text, player_id, team_id, competition_season_id FROM ops.dirty_scopes").fetchall()
+        self.assertEqual(ds_lu, [("player_season", p_h, t_h, cs_id)], f"Expected player_season scope only, got {ds_lu}")
+
+        # (iii) _bump_shots_invalidation_tx -> team_season for participating home/away clubs
+        self.db.execute("DELETE FROM ops.dirty_scopes")
+        with self.db.transaction():
+            ingest._bump_shots_invalidation_tx(self.db, [(2025, m_sc)], asset_prefix="r7_test")
+        ds_sh = self.db.execute("SELECT scope_kind::text, player_id, team_id, competition_season_id FROM ops.dirty_scopes ORDER BY team_id").fetchall()
+        self.assertEqual(ds_sh, [("team_season", None, min(t_h, t_a), cs_id), ("team_season", None, max(t_h, t_a), cs_id)], f"Expected team_season scopes only, got {ds_sh}")
+
+        # 22b. R6-P1-1: Shot-backed opponent xgot=1.15 on Team B (0 opta_player_xmetrics rows) MUST be preserved
+        # when Team A receives a NULL-team replay (while Team A resets to NULL)!
+        m_shb = self.db.execute(
+            "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-12-16','finished',%s,%s,0,1,'opta') RETURNING id",
+            (cs_id, t_h, t_a),
+        ).fetchone()[0]
+        self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('match','opta','om_r7_shb',%s,true)", (m_shb,))
+        self.db.execute("INSERT INTO ops.family_provenance(match_id,family,provider) VALUES (%s,'team_stats','opta')", (m_shb,))
+        self.db.execute("INSERT INTO core.team_match_stats(season_id,match_id,team_id,period,xg,npxg,xgot) VALUES (2025,%s,%s,'all',0.60,0.60,0.40),(2025,%s,%s,'all',0.85,NULL,1.15)", (m_shb, t_h, m_shb, t_a))
+        self.db.execute("INSERT INTO core.shots(season_id,match_id,team_id,shot_no,minute,xg,xgot,outcome) VALUES (2025,%s,%s,1,55,0.85,1.15,'goal')", (m_shb, t_a))
+
+        # 22c. R6-P1-2: Non-NULL team reassignment A -> B (0.60) crash-retry idempotency!
+        # Pre-seed post-crash state: opta_player_xmetrics ALREADY has team_id=B (0.60), team_match_stats STILL has Team A (0.60)!
+        m_ab = self.db.execute(
+            "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-12-17','finished',%s,%s,0,1,'opta') RETURNING id",
+            (cs_id, t_h, t_a),
+        ).fetchone()[0]
+        self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('match','opta','om_r7_ab',%s,true)", (m_ab,))
+        self.db.execute("INSERT INTO ops.family_provenance(match_id,family,provider) VALUES (%s,'team_stats','opta')", (m_ab,))
+        self.db.execute("INSERT INTO core.opta_player_xmetrics(season_id,match_id,team_id,player_id,xg,npxg,xgot) VALUES (2025,%s,%s,%s,0.60,0.60,0.40)", (m_ab, t_a, p_h))
+        self.db.execute("INSERT INTO core.team_match_stats(season_id,match_id,team_id,period,xg,npxg,xgot) VALUES (2025,%s,%s,'all',0.60,0.60,0.40)", (m_ab, t_h))
+
+        with tempfile.TemporaryDirectory() as td:
+            p_xm = Path(td) / "xm_r7.parquet"
+            _write_parquet(
+                p_xm,
+                {
+                    "match_id": ["om_r7_shb", "om_r7_ab"],
+                    "team_id": [None, "ot_r7_a"],
+                    "player_id": ["op_r7_h", "op_r7_h"],
+                    "xg": [0.60, 0.60],
+                    "npxg": [0.60, 0.60],
+                    "xgot": [0.40, 0.40],
+                },
+            )
+            ingest.load_xmetrics(self.db, p_xm)
+
+        self.assertEqual(
+            self.db.execute("SELECT xg, npxg, xgot FROM core.team_match_stats WHERE season_id=2025 AND match_id=%s AND team_id=%s", (m_shb, t_h)).fetchone(),
+            (None, None, None),
+        )
+        b_shb = self.db.execute("SELECT xg, npxg, xgot FROM core.team_match_stats WHERE season_id=2025 AND match_id=%s AND team_id=%s", (m_shb, t_a)).fetchone()
+        self.assertAlmostEqual(b_shb[0], 0.85, places=2, msg="Shot-backed opponent xg MUST be preserved!")
+        self.assertAlmostEqual(b_shb[2], 1.15, places=2, msg="Shot-backed opponent xgot MUST be preserved!")
+        self.assertEqual(
+            self.db.execute("SELECT xg, npxg, xgot FROM core.team_match_stats WHERE season_id=2025 AND match_id=%s AND team_id=%s", (m_ab, t_h)).fetchone(),
+            (None, None, None),
+            "Crash-retried non-NULL A->B reassignment MUST clear stale Team A xG!",
+        )
+        self.assertAlmostEqual(
+            self.db.execute("SELECT xg FROM core.team_match_stats WHERE season_id=2025 AND match_id=%s AND team_id=%s", (m_ab, t_a)).fetchone()[0],
+            0.60,
+            places=2,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
