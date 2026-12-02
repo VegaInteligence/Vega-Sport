@@ -19,10 +19,23 @@ Every fenced write commits in a single TransactWriteItems transaction guarded by
 ConditionCheck on `lease#ingestor` and `revision = :prev` on StateTable.
 """
 
+from datetime import datetime, timezone
 from decimal import Decimal
 import hashlib
 import json
 import time
+
+_UNSET = object()
+
+
+def _parse_iso_ts(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
 
 STATE, EVENTS, STATS = "state", "events", "stats"
 INGESTOR = "lease#ingestor"  # the single ingestor's own lease, in the state table
@@ -331,7 +344,7 @@ class MemoryStore:
         del self.tables[STATE][match]
         return True
 
-    def touch_watermarks(self, match, fields, *, owner=None, now=None):
+    def touch_watermarks(self, match, fields, *, owner=None, now=None, prev_last_fetched_at=_UNSET, prev_revision=None):
         clean = {k: v for k, v in fields.items() if k in WATERMARK_FIELDS}
         if not clean:
             return True
@@ -342,11 +355,25 @@ class MemoryStore:
             return False
         if owner is not None and existing.get("lease_owner") is not None and existing.get("lease_owner") != owner:
             return False
+        if prev_revision is not None and int(existing.get("revision", 0) or 0) != int(prev_revision):
+            return False
+        if prev_last_fetched_at is not _UNSET:
+            if prev_last_fetched_at is None:
+                if existing.get("last_fetched_at") is not None:
+                    return False
+            elif existing.get("last_fetched_at") != prev_last_fetched_at:
+                return False
         for k, v in clean.items():
             if v is None:
                 existing.pop(k, None)
-            elif k in _MONOTONIC_WATERMARK_FIELDS and existing.get(k) is not None and str(v) < str(existing[k]):
-                continue
+            elif k in _MONOTONIC_WATERMARK_FIELDS and existing.get(k) is not None:
+                new_dt, cur_dt = _parse_iso_ts(v), _parse_iso_ts(existing[k])
+                if new_dt is not None and cur_dt is not None:
+                    if new_dt < cur_dt:
+                        continue
+                elif str(v) < str(existing[k]):
+                    continue
+                existing[k] = v
             else:
                 existing[k] = v
         return True
@@ -528,10 +555,11 @@ class MemoryStore:
         item.update(lease_owner=owner, lease_until=until)
         return True
 
-    def release_lease(self, match, owner):
+    def release_lease(self, match, owner, *, now=None):
         item = self.tables[STATE].get(match)
         if item is not None and item.get("lease_owner") == owner:
             item["lease_until"] = 0
+            item["released_at"] = float(time.time() if now is None else now)
             return True
         return False
 
@@ -626,10 +654,21 @@ class MemoryStore:
             self.record_provider_embargo(paused_until, remaining=remaining, limit=limit, reset_at=reset_at, now=now)
         key = f"{QUOTA_PREFIX}{utc_day}"
         item = self.tables[STATE].setdefault(key, {"match": key, "live_calls": 0})
+        cur_rst = item.get("provider_reset_at")
+        new_window = (
+            cur_rst is not None
+            and reset_at is not None
+            and int(reset_at) > int(cur_rst) + 60
+        )
         if remaining is not None:
-            item["provider_remaining"] = int(remaining)
+            cur_rem = item.get("provider_remaining")
+            if cur_rem is None or new_window:
+                item["provider_remaining"] = int(remaining)
+            else:
+                item["provider_remaining"] = min(int(cur_rem), int(remaining))
         if reset_at is not None:
-            item["provider_reset_at"] = int(reset_at)
+            if cur_rst is None or int(reset_at) > int(cur_rst):
+                item["provider_reset_at"] = int(reset_at)
         if limit is not None:
             item["provider_limit"] = int(limit)
         item["expires_at"] = int(now + 48 * 3600)
@@ -812,8 +851,8 @@ class DynamoStore:
                 return False
             raise
 
-    def touch_watermarks(self, match, fields, *, owner=None, now=None):
-        """Fenced non-revision-bumping watermark update on StateTable."""
+    def touch_watermarks(self, match, fields, *, owner=None, now=None, prev_last_fetched_at=_UNSET, prev_revision=None):
+        """Fenced non-revision-bumping watermark update on StateTable with CAS equality (PL-37, R1-P1-6)."""
         from botocore.exceptions import ClientError
 
         clean = {k: v for k, v in fields.items() if k in WATERMARK_FIELDS}
@@ -832,8 +871,16 @@ class DynamoStore:
                 vk = f":w{idx}"
                 sets.append(f"{nk} = {vk}")
                 vals[vk] = self._to.serialize(Decimal(str(v)) if isinstance(v, float) else v)
-                if k == "last_fetched_at":
-                    extra_conds.append(f"(attribute_not_exists({nk}) OR {nk} <= {vk})")
+        if prev_revision is not None:
+            extra_conds.append("revision = :prev_rev")
+            vals[":prev_rev"] = {"N": str(int(prev_revision))}
+        if prev_last_fetched_at is not _UNSET:
+            names["#plf"] = "last_fetched_at"
+            if prev_last_fetched_at is None:
+                extra_conds.append("attribute_not_exists(#plf)")
+            else:
+                extra_conds.append("#plf = :plf")
+                vals[":plf"] = {"S": str(prev_last_fetched_at)}
         expr_parts = []
         if sets:
             expr_parts.append("SET " + ", ".join(sets))
@@ -1086,17 +1133,18 @@ class DynamoStore:
                     return False
                 raise
 
-    def release_lease(self, match, owner):
+    def release_lease(self, match, owner, *, now=None):
         from botocore.exceptions import ClientError
 
+        rel_ts = int(time.time() if now is None else now)
         for attempt in range(3):
             try:
                 self.client.update_item(
                     TableName=self.names[STATE],
                     Key={"match": {"S": match}},
-                    UpdateExpression="SET lease_until = :z",
+                    UpdateExpression="SET lease_until = :z, released_at = :r",
                     ConditionExpression="lease_owner = :o",
-                    ExpressionAttributeValues={":o": {"S": owner}, ":z": {"N": "0"}},
+                    ExpressionAttributeValues={":o": {"S": owner}, ":z": {"N": "0"}, ":r": {"N": str(rel_ts)}},
                 )
                 return True
             except ClientError as error:
@@ -1357,29 +1405,47 @@ class DynamoStore:
             raise
 
     def record_provider_quota(self, utc_day, *, remaining, reset_at, limit=None, now, paused_until=None):
+        from botocore.exceptions import ClientError
+
         # Astra P1-07: durably establish monotonic account-wide embargo FIRST before UTC-day telemetry!
         if paused_until is not None:
             self.record_provider_embargo(paused_until, remaining=remaining, limit=limit, reset_at=reset_at, now=now)
         key = f"{QUOTA_PREFIX}{utc_day}"
         sets = ["expires_at = :ttl"]
         vals = {":ttl": {"N": str(int(now + 48 * 3600))}}
+        cond = None
         if remaining is not None:
             sets.append("provider_remaining = :rem")
             vals[":rem"] = {"N": str(int(remaining))}
+            # R1-P2-3: merge provider_remaining monotonically downward within the same reset window;
+            # allow upward reset only when reset_at advances into a strictly newer window (>60s).
+            if reset_at is not None:
+                cond = "attribute_not_exists(provider_remaining) OR provider_remaining > :rem OR (attribute_exists(provider_reset_at) AND provider_reset_at < :rst_cutoff)"
+                vals[":rst_cutoff"] = {"N": str(int(reset_at) - 60)}
+            else:
+                cond = "attribute_not_exists(provider_remaining) OR provider_remaining > :rem"
         if reset_at is not None:
             sets.append("provider_reset_at = :rst")
             vals[":rst"] = {"N": str(int(reset_at))}
         if limit is not None:
             sets.append("provider_limit = :lim")
             vals[":lim"] = {"N": str(int(limit))}
-        res = self.client.update_item(
-            TableName=self.names[STATE],
-            Key={"match": {"S": key}},
-            UpdateExpression="SET " + ", ".join(sets),
-            ExpressionAttributeValues=vals,
-            ReturnValues="ALL_NEW",
-        )
-        return self._plain(res.get("Attributes", {}))
+        kwargs = {
+            "TableName": self.names[STATE],
+            "Key": {"match": {"S": key}},
+            "UpdateExpression": "SET " + ", ".join(sets),
+            "ExpressionAttributeValues": vals,
+            "ReturnValues": "ALL_NEW",
+        }
+        if cond is not None:
+            kwargs["ConditionExpression"] = cond
+        try:
+            res = self.client.update_item(**kwargs)
+            return self._plain(res.get("Attributes", {}))
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return self.get_state(key) or {"match": key}
+            raise
 
     def record_handoff_funnel(
         self,

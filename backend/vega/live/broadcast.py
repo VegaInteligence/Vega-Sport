@@ -75,6 +75,7 @@ class AppSyncPublisher:
         max_workers=DEFAULT_ASYNC_WORKERS,
         max_queue=DEFAULT_MAX_QUEUE,
         on_published=None,
+        should_stop=None,
     ):
         import boto3
 
@@ -89,6 +90,7 @@ class AppSyncPublisher:
         self._max_workers = max(1, int(max_workers))
         self._max_queue = max(1, int(max_queue))
         self._on_published = on_published
+        self._should_stop = should_stop
         self._pool = (
             None
             if opener is not None
@@ -106,6 +108,8 @@ class AppSyncPublisher:
         self._scheduled_matches = set()  # matches currently queued in _ready_matches (strictly <= 1 entry per match)
         self._ready_matches = deque()
         self._queued_count = 0
+        self._in_flight_posts = 0
+        self._pool_closed = False
         self._closed = False
         self._aborted = False
         self._workers = []
@@ -155,27 +159,63 @@ class AppSyncPublisher:
             if isinstance(parsed, dict) and parsed.get("failed"):
                 raise RuntimeError(f"appsync publish failed {len(parsed['failed'])}")
 
+    def _stopped(self):
+        return self._aborted or (self._should_stop is not None and bool(self._should_stop()))
+
     def _publish_sync(self, match, safe_events):
         # AppSync Events takes at most 5 events per publish request.
+        # Returns True if every batch was posted, False if fenced by abort/should_stop before a POST started (R1-P1-3).
         for i in range(0, len(safe_events), 5):
             batch = safe_events[i:i + 5]
             if self.opener is not None:
-                with self.opener(self.request(match, batch), timeout=self.timeout) as response:
-                    raw = response.read() if hasattr(response, "read") else b""
-                    self._check_response(response.status, raw)
+                req = self.request(match, batch)
+                if self.async_mode:
+                    with self._cond:
+                        if self._stopped():
+                            return False
+                        self._in_flight_posts += 1
+                try:
+                    with self.opener(req, timeout=self.timeout) as response:
+                        raw = response.read() if hasattr(response, "read") else b""
+                        self._check_response(response.status, raw)
+                finally:
+                    if self.async_mode:
+                        self._release_post_slot()
             else:
                 body_bytes, headers = self._signed_payload(match, batch)
                 headers["Connection"] = "keep-alive"
-                response = self._pool.request(
-                    "POST",
-                    self.url,
-                    body=body_bytes,
-                    headers=headers,
-                    timeout=urllib3.Timeout(connect=self.connect_timeout, read=self.timeout),
-                    redirect=False,
-                    retries=False,
-                )
-                self._check_response(response.status, response.data)
+                if self.async_mode:
+                    with self._cond:
+                        if self._stopped() or self._pool_closed or self._pool is None:
+                            return False
+                        self._in_flight_posts += 1
+                try:
+                    response = self._pool.request(
+                        "POST",
+                        self.url,
+                        body=body_bytes,
+                        headers=headers,
+                        timeout=urllib3.Timeout(connect=self.connect_timeout, read=self.timeout),
+                        redirect=False,
+                        retries=False,
+                    )
+                    self._check_response(response.status, response.data)
+                finally:
+                    if self.async_mode:
+                        self._release_post_slot()
+        return True
+
+    def _release_post_slot(self):
+        pool_to_clear = None
+        with self._cond:
+            self._in_flight_posts = max(0, self._in_flight_posts - 1)
+            if self._in_flight_posts == 0:
+                self._cond.notify_all()
+                if self._aborted and self._pool is not None and not self._pool_closed:
+                    self._pool_closed = True
+                    pool_to_clear = self._pool
+        if pool_to_clear is not None:
+            pool_to_clear.clear()
 
     def _worker_loop(self):
         while True:
@@ -195,25 +235,28 @@ class AppSyncPublisher:
                 safe_events, committed_at = q.popleft()
                 self._queued_count = max(0, self._queued_count - 1)
                 self._active_matches.add(match)
+            posted = False
             try:
-                self._publish_sync(match, safe_events)
-                if self._on_published is not None:
-                    self._on_published(match, committed_at, datetime.now(timezone.utc))
+                posted = self._publish_sync(match, safe_events)
             except Exception as err:
                 self.log(f"live match={match} outcome=broadcast_error error={type(err).__name__}")
-            finally:
-                with self._cond:
-                    self._active_matches.discard(match)
-                    q = self._match_queues.get(match)
-                    if q and not self._aborted:
-                        if match not in self._scheduled_matches:
-                            self._ready_matches.append(match)
-                            self._scheduled_matches.add(match)
-                            self._cond.notify()
-                    elif not q:
-                        self._match_queues.pop(match, None)
-                    if self._queued_count == 0 and not self._active_matches:
-                        self._cond.notify_all()
+            if posted and self._on_published is not None:
+                try:
+                    self._on_published(match, committed_at, datetime.now(timezone.utc))
+                except Exception as err:
+                    self.log(f"live match={match} outcome=broadcast_callback_error error={type(err).__name__}")
+            with self._cond:
+                self._active_matches.discard(match)
+                q = self._match_queues.get(match)
+                if q and not self._aborted:
+                    if match not in self._scheduled_matches:
+                        self._ready_matches.append(match)
+                        self._scheduled_matches.add(match)
+                        self._cond.notify()
+                elif not q:
+                    self._match_queues.pop(match, None)
+                if self._queued_count == 0 and not self._active_matches:
+                    self._cond.notify_all()
 
     def publish(self, match, events, *, committed_at=None):
         if not events:
@@ -222,16 +265,21 @@ class AppSyncPublisher:
         if not safe_events:
             return
         if not self.async_mode:
-            self._publish_sync(match, safe_events)
-            if self._on_published is not None:
-                self._on_published(match, committed_at, datetime.now(timezone.utc))
+            if self._publish_sync(match, safe_events) and self._on_published is not None:
+                try:
+                    self._on_published(match, committed_at, datetime.now(timezone.utc))
+                except Exception as err:
+                    self.log(f"live match={match} outcome=broadcast_callback_error error={type(err).__name__}")
             return
         with self._cond:
-            if self._closed or self._aborted:
+            if self._closed or self._stopped():
                 return
             if self._queued_count >= self._max_queue:
-                # Bounded backpressure: drop oldest queued item from the deepest match queue (never block main thread).
-                victim_match = max(self._match_queues, key=lambda m: len(self._match_queues[m]), default=None)
+                # Bounded backpressure (R1-P1-3): prefer evicting the oldest entry from a match with >= 2 queued
+                # updates so every active match retains at least its newest revision for browser gap-refetch.
+                multi = [m for m, mq in self._match_queues.items() if len(mq) >= 2]
+                candidates = multi if multi else [m for m, mq in self._match_queues.items() if mq]
+                victim_match = max(candidates, key=lambda m: len(self._match_queues[m]), default=None)
                 if victim_match is not None and self._match_queues[victim_match]:
                     self._match_queues[victim_match].popleft()
                     self._queued_count = max(0, self._queued_count - 1)
@@ -263,7 +311,7 @@ class AppSyncPublisher:
             return True
 
     def close(self, timeout=1.5):
-        """Drain boundedly up to `timeout` s, stop async workers, and release pooled connections."""
+        """Drain boundedly up to `timeout` s, fence new POSTs, and clear pooled connections only once idle (R1-P1-3)."""
         deadline = time.monotonic() + max(0.0, float(timeout))
         if self.async_mode:
             with self._cond:
@@ -277,11 +325,17 @@ class AppSyncPublisher:
                 self._match_queues.clear()
                 self._queued_count = 0
                 self._cond.notify_all()
-            for t in self._workers:
+            for t in list(self._workers):
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     break
                 t.join(timeout=rem)
-            self._workers.clear()
-        if self._pool is not None:
-            self._pool.clear()
+            self._workers = [t for t in self._workers if t.is_alive()]
+        pool_to_clear = None
+        with self._cond:
+            self._aborted = True
+            if self._in_flight_posts == 0 and self._pool is not None and not self._pool_closed:
+                self._pool_closed = True
+                pool_to_clear = self._pool
+        if pool_to_clear is not None:
+            pool_to_clear.clear()

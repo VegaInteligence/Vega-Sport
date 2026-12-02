@@ -12,6 +12,7 @@ before posting the next change, including a retraction of a just-received goal. 
 from collections import deque
 from datetime import datetime, timezone
 import json
+import math
 import threading
 import time
 
@@ -19,6 +20,7 @@ from ..pitchapi import STREAM_READ_BYTES, PitchError
 from .sse import SseError, SseParser
 
 MAX_EVENT_BYTES = 4 * 1024 * 1024
+MAX_RETRY_AFTER = 3600.0
 
 
 class StreamSlot:
@@ -36,7 +38,9 @@ class StreamSlot:
         self.opened_at = None
         self.opened_mono = None
         self.opened_received = False  # set by mailbox.control("opened") under _space
+        self.handshake_done = False  # set by mailbox.control("opened"|"failed") under _space (R1-P2-5)
         self.frames = 0  # consumed on the coordinator thread
+        self.fresh_frames = 0  # fresh accepted non-stale frames consumed on coordinator thread (R1-P2-1)
         self.received_frames = 0  # accepted by the reader under the mailbox lock
         self.applied = 0
         self.last_lease_check_at = None
@@ -85,13 +89,16 @@ class StreamMailbox:
         with self._space:
             if kind == "opened":
                 slot.opened_received = True
+                slot.handshake_done = True
+            elif kind == "failed":
+                slot.handshake_done = True
             self._entries.append(("control", slot, kind, info))
         self._wake.set()
 
     def stop_if_not_opened(self, slot):
-        """Arbitrate open_timeout against an `opened` control notice queued since take_batch() snapshotted size (PL-39)."""
+        """Arbitrate open_timeout against an `opened` or `failed` control notice queued since take_batch() snapshotted size (PL-39, R1-P2-5)."""
         with self._space:
-            if slot.stop.is_set() or slot.opened_received or slot.stream is not None:
+            if slot.stop.is_set() or slot.handshake_done or slot.opened_received or slot.stream is not None:
                 return False
             slot.stop.set()
             self._space.notify_all()
@@ -140,8 +147,8 @@ def _error_of(value):
     err = value.get("error") if isinstance(value, dict) else None
     code = err.get("code") if isinstance(err, dict) else None
     retry_after = err.get("retry_after") if isinstance(err, dict) else None
-    if isinstance(retry_after, (int, float)) and not isinstance(retry_after, bool) and retry_after > 0:
-        retry_val = float(retry_after)
+    if isinstance(retry_after, (int, float)) and not isinstance(retry_after, bool) and math.isfinite(retry_after) and retry_after > 0:
+        retry_val = min(MAX_RETRY_AFTER, float(retry_after))
     else:
         retry_val = None
     if code == "STREAM_LIMIT_EXCEEDED":

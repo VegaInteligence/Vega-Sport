@@ -403,6 +403,7 @@ class Ingestor:
         self._leased_matches = set()
         self._stream_lease_at = {}  # match -> last lease renewal made for its stream frames
         self._last_contact_persisted_at = {}  # match -> datetime of last durable last_contact_at write (PL-51)
+        self._last_live_contact_persisted_at = {}  # match -> datetime of last durable last_live_contact_at write (R1-P1-4)
         self._stream_round_requested = False
         self.stop_reason = None
         if hasattr(self.adapter, "set_context"):
@@ -419,6 +420,7 @@ class Ingestor:
         self._stats_cache.clear()
         self._stream_lease_at.clear()
         self._last_contact_persisted_at.clear()
+        self._last_live_contact_persisted_at.clear()
         self._last_state_refresh = None
         self._last_track_at = None
 
@@ -428,6 +430,7 @@ class Ingestor:
         self._stats_cache.pop(match, None)
         self._stream_lease_at.pop(match, None)
         self._last_contact_persisted_at.pop(match, None)
+        self._last_live_contact_persisted_at.pop(match, None)
 
     def _unwind_conn(self):
         if self.conn is not None and not getattr(self.conn, "autocommit", True):
@@ -655,19 +658,49 @@ class Ingestor:
                     continue
                 if state.get(k) != v:
                     dirty[k] = v
-        # PL-51 (Upgrade #5): skip redundant DynamoDB touch_watermarks() on contact-only SSE no-op frames within 15 s.
+        # PL-51 / R1-P1-4 (Upgrade #5): skip redundant DynamoDB touch_watermarks() on contact-only SSE no-op frames
+        # within 15 s ONLY when every dirty contact field is already durably fresh (<15 s), AND always update in-memory
+        # state/_states_cache so weather-delayed live matches never lose their 4.5 h live span!
         if throttle_contact and dirty and set(dirty.keys()).issubset(_CONTACT_ONLY_WATERMARKS):
-            last_persisted = self._last_contact_persisted_at.get(match) or _when(state.get("last_contact_at"))
-            if last_persisted is not None and 0.0 <= (now - last_persisted).total_seconds() < CONTACT_WATERMARK_THROTTLE_SECONDS:
+            can_throttle = True
+            if "last_contact_at" in dirty:
+                last_c = self._last_contact_persisted_at.get(match) or _when(state.get("last_contact_at"))
+                if last_c is None or not (0.0 <= (now - last_c).total_seconds() < CONTACT_WATERMARK_THROTTLE_SECONDS):
+                    can_throttle = False
+            if can_throttle and "last_live_contact_at" in dirty:
+                last_lc = self._last_live_contact_persisted_at.get(match)
+                cur_lc = _when(state.get("last_live_contact_at"))
+                if (
+                    last_lc is None
+                    or cur_lc is None
+                    or not (0.0 <= (now - last_lc).total_seconds() < CONTACT_WATERMARK_THROTTLE_SECONDS)
+                    or not (0.0 <= (now - cur_lc).total_seconds() < CONTACT_WATERMARK_THROTTLE_SECONDS)
+                ):
+                    can_throttle = False
+            if can_throttle:
+                for k, v in dirty.items():
+                    if v is None:
+                        state.pop(k, None)
+                    else:
+                        state[k] = v
                 self._states_cache[match] = dict(state)
                 return True
         if dirty and hasattr(self.store, "touch_watermarks"):
-            ok = self.store.touch_watermarks(match, dirty, **self._fenced_kwargs(state=state, now=now))
+            touch_kw = dict(self._fenced_kwargs(state=state, now=now))
+            touch_kw["prev_revision"] = int(state.get("revision", 0) or 0)
+            if "last_fetched_at" in dirty:
+                touch_kw["prev_last_fetched_at"] = state.get("last_fetched_at")
+            try:
+                ok = self.store.touch_watermarks(match, dirty, **touch_kw)
+            except TypeError:
+                ok = self.store.touch_watermarks(match, dirty, **self._fenced_kwargs(state=state, now=now))
             if ok is False:
                 self._evict_match(match)
                 return False
             if dirty.get("last_contact_at") is not None:
                 self._last_contact_persisted_at[match] = _when(dirty["last_contact_at"]) or now
+            if dirty.get("last_live_contact_at") is not None:
+                self._last_live_contact_persisted_at[match] = _when(dirty["last_live_contact_at"]) or now
         for k, v in dirty.items():
             if v is None:
                 state.pop(k, None)
@@ -1195,11 +1228,15 @@ class Ingestor:
             self._evict_match(match)
             return False
         candidate.pop("staging", None)
+        prev_gen = fresh.get("generation")
         state.clear()
         state.update(candidate)
         self._states_cache[match] = dict(state)
         self._events_cache[match] = write_events
         self._stats_cache[match] = write_stats
+        sync_gen_fn = getattr(self.adapter, "sync_slot_generation", None)
+        if sync_gen_fn is not None and target_gen != prev_gen:
+            sync_gen_fn(state.get("provider_match"), match, prev_gen, target_gen)
         self.log(f"live provider={self.adapter.name} match={match} generation={target_gen} outcome=staging_self_healed")
         return True
 
@@ -1262,8 +1299,9 @@ class Ingestor:
         # PL-44 (P1-8): refresh clock right before _sync_streams so RPM & UTC day are never evaluated on stale step() time.
         now = self.clock()
         active_states = [s for s in states if s["expires_at"] > now.timestamp() and not s.get("replaced_by")]
-        # Streams first: a match whose stream opens this round is not polled by REST in it (PL-33, PL-38).
-        self._sync_streams(active_states, now)
+        # Streams first: a match whose stream opens this round is not polled by REST in it (PL-33, PL-38, R1-P1-5).
+        _, _, _, pre_reserved_rpm = self._compute_workload(active_states, now)
+        self._sync_streams(active_states, now, reserved_rpm=pre_reserved_rpm)
         active_in_play, probe_overhead, workload_extra, reserved_rpm = self._compute_workload(active_states, now)
 
         due_items = []
@@ -1404,6 +1442,7 @@ class Ingestor:
         # Emit freshness EMF metric for actively polled in_play matches AND eligible core-in-play matches
         # stuck scheduled on repeated 503 LIVE_UNAVAILABLE (excludes retired/out-of-scope/alias; idle stays quiet — Astra P2-04).
         in_play_ages = []
+        in_play_keys = []
         fresh_now = self.clock()
         for s in self._states_cache.values():
             if (
@@ -1431,13 +1470,19 @@ class Ingestor:
                     )
                     if ref is not None:
                         in_play_ages.append(max(0.0, (fresh_now - ref).total_seconds()))
+                        in_play_keys.append(s.get("provider_match"))
         if in_play_ages:
             extra_emf = {}
             health_fn = getattr(self.adapter, "stream_health_metrics", None)
             if health_fn is not None:
                 hm = health_fn(fresh_now)
                 active_streams = int(hm.get("active_streams", 0) or 0)
-                overflow_rest = max(0, len(in_play_ages) - active_streams)
+                open_keys_fn = getattr(self.adapter, "open_stream_keys", None)
+                if open_keys_fn is not None:
+                    open_keys = open_keys_fn()
+                    overflow_rest = sum(1 for k in in_play_keys if k not in open_keys)
+                else:
+                    overflow_rest = max(0, len(in_play_ages) - active_streams)
                 extra_emf = {
                     "ActiveSseStreams": (active_streams, "Count"),
                     "OverflowRestMatches": (overflow_rest, "Count"),
@@ -1463,7 +1508,7 @@ class Ingestor:
 
     # --- Immediate application and push streams (FAILURE_MODES.md PL-31..PL-46) ---------------------------------------
 
-    def _sync_streams(self, active_states, now):
+    def _sync_streams(self, active_states, now, *, reserved_rpm=0):
         fn = getattr(self.adapter, "sync_streams", None)
         if fn is None:
             return 0
@@ -1472,7 +1517,15 @@ class Ingestor:
             for s in active_states
             if s.get("staging") is not True and not _is_incomplete_rotation_dest(s) and self._needs_polling(s, now)
         ]
-        return fn(pairs, now, prepare=self._prepare_dispatch, on_dispatch=self._mark_stream_dispatched)
+        kw = _supported_kwargs(
+            fn,
+            {
+                "prepare": self._prepare_dispatch,
+                "on_dispatch": self._mark_stream_dispatched,
+                "reserved_rpm": reserved_rpm,
+            },
+        )
+        return fn(pairs, now, **kw)
 
     def _service_streams(self, now=None):
         """Apply what the streams delivered (main thread). True when a stream ended or failed (run a round now)."""
@@ -1539,8 +1592,12 @@ class Ingestor:
                 return "drop"
             prev_gen = state.get("generation")
             self._apply_timed(state, snap, now, meta, via_stream=True)
-            if isinstance(meta, dict) and state.get("generation") is not None and state.get("generation") != prev_gen:
-                meta["new_generation"] = state.get("generation")
+            if state.get("generation") is not None and state.get("generation") != prev_gen:
+                if isinstance(meta, dict):
+                    meta["new_generation"] = state.get("generation")
+                sync_gen_fn = getattr(self.adapter, "sync_slot_generation", None)
+                if sync_gen_fn is not None:
+                    sync_gen_fn(key, match, prev_gen, state.get("generation"))
         except MatchFenceError:
             self._evict_match(match)
             if isinstance(meta, dict):
@@ -1594,12 +1651,18 @@ class Ingestor:
             return True
         try:
             revision = target.get("revision")
+            prev_gen = target.get("generation")
             prev_status = target.get("status")
             rest_now = self.clock()
             elig_fn = getattr(self.adapter, "stream_eligible", None)
             was_eligible = bool(elig_fn(target, rest_now)) if elig_fn is not None else False
             self._apply_timed(target, snap, rest_now, meta, via_stream=False)
             after_now = self.clock()
+            # R1-P1-1: sync open SSE slot.generation after staged REST confirmation bumps same-partition generation!
+            if target.get("generation") is not None and target.get("generation") != prev_gen:
+                sync_gen_fn = getattr(self.adapter, "sync_slot_generation", None)
+                if sync_gen_fn is not None:
+                    sync_gen_fn(target.get("provider_match"), target["match"], prev_gen, target.get("generation"))
             # PL-47 (P2-3 / Upgrade #2): promote REST scheduled->in_play (or newly eligible match) to SSE immediately!
             if (
                 elig_fn is not None
@@ -2298,7 +2361,9 @@ class Ingestor:
         if prev_fetched is not None and snap.fetched_at is not None and snap.fetched_at <= prev_fetched:
             if isinstance(meta, dict):
                 meta["fresh_accepted"] = False
-            self._persist_watermarks(state, wm_updates, now, throttle_contact=via_stream)
+            if not self._persist_watermarks(state, wm_updates, now, throttle_contact=via_stream):
+                if isinstance(meta, dict):
+                    meta["match_fence_deferred"] = True
             return
 
         # 2. Stale frame rules.
@@ -2306,7 +2371,9 @@ class Ingestor:
             if prev_rev > 0 and (snap.fetched_at is None or (prev_fetched is not None and snap.fetched_at <= prev_fetched)):
                 if isinstance(meta, dict):
                     meta["fresh_accepted"] = False
-                self._persist_watermarks(state, wm_updates, now, throttle_contact=via_stream)
+                if not self._persist_watermarks(state, wm_updates, now, throttle_contact=via_stream):
+                    if isinstance(meta, dict):
+                        meta["match_fence_deferred"] = True
                 return
 
         # 3. Undated frame rules (non-explicit-cancellation feeds).
@@ -2314,7 +2381,9 @@ class Ingestor:
         if undated_guarded and prev_rev > 0 and (not snap.is_live or snap.is_stale):
             if isinstance(meta, dict):
                 meta["fresh_accepted"] = False
-            self._persist_watermarks(state, wm_updates, now, throttle_contact=via_stream)
+            if not self._persist_watermarks(state, wm_updates, now, throttle_contact=via_stream):
+                if isinstance(meta, dict):
+                    meta["match_fence_deferred"] = True
             return
 
         # PL-40 (P1-4): mark whether this frame is a genuine fresh observation (never stale, never older/duplicate).
@@ -2437,8 +2506,11 @@ class Ingestor:
 
         # If state was previously interrupted in staging=True, ALWAYS rebuild cleanly in a brand-new generation > staging_generation!
         if not (state_changed or events or stats or finalized_changed or was_staging):
-            # Fenced non-revision-bumping watermark write (Fable P1-2, Astra P1-07, PL-51)!
-            self._persist_watermarks(state, wm_updates, now, throttle_contact=via_stream)
+            # Fenced non-revision-bumping watermark write (Fable P1-2, Astra P1-07, PL-51, R1-P1-6)!
+            if not self._persist_watermarks(state, wm_updates, now, throttle_contact=via_stream):
+                if isinstance(meta, dict):
+                    meta["fresh_accepted"] = False
+                    meta["match_fence_deferred"] = True
             return
 
         # Advance revision (+2 on soft-removal so subscribed browsers trigger gap-refetch!).
@@ -2545,6 +2617,8 @@ class Ingestor:
         # Update in-memory caches immediately after commit.
         self._states_cache[match] = dict(state)
         self._last_contact_persisted_at[match] = now
+        if state.get("last_live_contact_at") is not None:
+            self._last_live_contact_persisted_at[match] = now
         if write_events:
             ev_map = {e["seq"]: e for e in self._get_events(match)}
             for e in write_events:
@@ -2585,7 +2659,7 @@ class Ingestor:
                 self.publisher.publish(match, messages, committed_at=committed_at)
                 return
             self.publisher.publish(match, messages)
-            if committed_at is not None:
+            if committed_at is not None and not isinstance(self.publisher, NoopPublisher):
                 b_ms = max(0, round((datetime.now(timezone.utc) - committed_at).total_seconds() * 1000))
                 _emit_live_emf({"CommitToBroadcastMs": (b_ms, "Milliseconds")}, self.clock(), log=self.log)
         except Exception as err:
@@ -2902,17 +2976,26 @@ def main(
     except ValueError:
         pass  # non-main thread in tests
 
-    # PL-49 (Upgrade #4): rollover-launched tasks (V2_LIVE_WAIT_ROLLOVER=1) wait boundedly for old-task lease release
+    # PL-49 / R1-P1-7 (Upgrade #4): rollover-launched tasks (V2_LIVE_WAIT_ROLLOVER=1) wait boundedly for old-task lease release
     # with 0 RDS connections while waiting; regular 15-min scheduled launches exit 0 immediately on occupied lease (PL-17).
     wait_rollover = environ.get("V2_LIVE_WAIT_ROLLOVER") == "1"
-    rollover_wait_s = max(0.0, float(environ.get("V2_LIVE_ROLLOVER_WAIT_SECONDS", "60"))) if wait_rollover else 0.0
+    rollover_wait_s = max(0.0, float(environ.get("V2_LIVE_ROLLOVER_WAIT_SECONDS", "90"))) if wait_rollover else 0.0
     rollover_poll_s = max(0.02, float(environ.get("V2_LIVE_ROLLOVER_POLL_SECONDS", "2.0")))
     rollover_started = time.monotonic()
     lease_deadline = rollover_started + rollover_wait_s
     start_now = _now()
     leased = False
+    prev_released_at = None
     while not stop_requested[0]:
         start_now = _now()
+        if wait_rollover and hasattr(store, "get_state"):
+            try:
+                cur_lease = store.get_state(INGESTOR)
+                rel = (cur_lease or {}).get("released_at")
+                if isinstance(rel, (int, float)) and rel > 0:
+                    prev_released_at = float(rel)
+            except Exception:
+                pass
         if store.lease(INGESTOR, owner, (start_now + LEASE).timestamp(), start_now.timestamp()):
             leased = True
             break
@@ -2923,7 +3006,10 @@ def main(
         print(f"live owner={owner} outcome=another-ingestor-runs", flush=True)
         return 0
     if wait_rollover:
-        gap_s = max(0.0, time.monotonic() - rollover_started)
+        if prev_released_at is not None and start_now.timestamp() >= prev_released_at:
+            gap_s = max(0.0, start_now.timestamp() - prev_released_at)
+        else:
+            gap_s = max(0.0, time.monotonic() - rollover_started)
         print(f"live owner={owner} outcome=rollover_acquired gap_s={gap_s:.2f}", flush=True)
         _emit_live_emf(
             {"RolloverGapSeconds": (round(gap_s, 3), "Seconds")},
@@ -2972,6 +3058,7 @@ def main(
                 log=lambda l: print(l, flush=True),
                 async_mode=True,
                 on_published=_on_broadcast_published,
+                should_stop=lambda: stop_requested[0] or (ingestor is not None and bool(ingestor.stop_reason)),
             )
         else:
             # Stage 1A Shadow Mode (V2_LIVE_EXPOSURE != 'public'): zero AppSync publishes (P1-17)!
@@ -3122,7 +3209,12 @@ def main(
             if ingestor is not None:
                 ingestor.release_match_leases()
             try:
-                store.release_lease(INGESTOR, owner)
+                store.release_lease(INGESTOR, owner, now=_now().timestamp())
+            except TypeError:
+                try:
+                    store.release_lease(INGESTOR, owner)
+                except Exception:
+                    pass
             except Exception:
                 pass
         try:

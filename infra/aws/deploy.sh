@@ -1694,7 +1694,8 @@ set_state phase=running before= changed=false unsafe=false
 fi
 deploy_live_stack() {
   local live_zip live_key now_epoch live_expires expires live_image existing_live_image
-  local prev_live_provider prev_live_td live_running new_live_td rollover_at
+  local prev_live_provider prev_live_td live_running new_live_td rollover_at pass1_rollover_at
+  local td_changed _pair _k _want _cur
   echo "== 6. Live: store, broadcast, full-state read, ingestor schedule (provider '${LIVE_PROVIDER:-}', exposure '${LIVE_EXPOSURE:-off}', stream '${LIVE_STREAM:-auto}', $([ -n "${LIVE_PROVIDER:-}" ] && echo on || echo off))"
   if live_zip=$(prebuilt_package live); then
     echo "live package $(basename "$live_zip"): reused from CI artifact"
@@ -1717,6 +1718,7 @@ deploy_live_stack() {
   prev_live_provider=
   prev_live_td=
   live_running=
+  pass1_rollover_at=
   if [ -z "${LIVE_PROVIDER:-}" ]; then
     existing_live_image=$(aws cloudformation describe-stacks --stack-name vega-v2-live \
       --query "Stacks[0].Parameters[?ParameterKey=='ImageTag'].ParameterValue" --output text 2>/dev/null || true)
@@ -1724,8 +1726,9 @@ deploy_live_stack() {
       live_image=$existing_live_image
     fi
   else
-    # PL-49 (Upgrade #4): detect a running vega-v2-live task before updating so a mid-match task-def rollover triggers
-    # an immediate one-time RolloverSchedule handoff instead of waiting up to 15 minutes for the next Scheduler tick.
+    # PL-49 / R1-P1-7 (Upgrade #4): detect a running vega-v2-live task before updating so a mid-match task-def rollover
+    # schedules one-time RolloverSchedule (at now+90s) directly in Pass 1 whenever task-def inputs change, avoiding a
+    # second CFN round-trip and eliminating the 15-minute blackout risk!
     prev_live_provider=$(aws cloudformation describe-stacks --stack-name vega-v2-live \
       --query "Stacks[0].Parameters[?ParameterKey=='LiveProvider'].ParameterValue" --output text 2>/dev/null || true)
     [ "$prev_live_provider" = None ] && prev_live_provider=
@@ -1735,6 +1738,34 @@ deploy_live_stack() {
     if [ -n "$prev_live_provider" ]; then
       if call ecs list-tasks --cluster vega-v2 --family vega-v2-live --desired-status RUNNING --query taskArns --output text; then
         [ "$AWS_OUT" != None ] && live_running=$AWS_OUT
+      else
+        echo "deploy: warning: could not check running vega-v2-live tasks (${AWS_CODE:-error}); zero-blackout rollover may be skipped" >&2
+      fi
+    fi
+    if [ -n "$live_running" ]; then
+      td_changed=false
+      for _pair in \
+        "ImageTag=$live_image" \
+        "LiveProvider=${LIVE_PROVIDER:-}" \
+        "LiveExposure=${LIVE_EXPOSURE:-off}" \
+        "LivePollInterval=${LIVE_POLL_INTERVAL:-10}" \
+        "LiveMaxRpm=${LIVE_MAX_RPM:-50}" \
+        "LiveDailyBudget=${LIVE_DAILY_BUDGET:-4000}" \
+        "LiveQuotaReserve=${LIVE_QUOTA_RESERVE:-3000}" \
+        "LiveStream=${LIVE_STREAM:-auto}"; do
+        _k=${_pair%%=*}
+        _want=${_pair#*=}
+        _cur=$(aws cloudformation describe-stacks --stack-name vega-v2-live \
+          --query "Stacks[0].Parameters[?ParameterKey=='$_k'].ParameterValue" --output text 2>/dev/null || true)
+        [ "$_cur" = None ] && _cur=
+        if [ "$_cur" != "$_want" ]; then
+          td_changed=true
+          break
+        fi
+      done
+      if [ "$td_changed" = true ]; then
+        pass1_rollover_at=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) + timedelta(seconds=90)).strftime("%Y-%m-%dT%H:%M:%S"))')
+        echo "deploy: live task definition inputs changed while running; scheduling zero-blackout handoff in Pass 1 at ${pass1_rollover_at}Z"
       fi
     fi
   fi
@@ -1743,15 +1774,15 @@ deploy_live_stack() {
     LiveProvider="${LIVE_PROVIDER:-}" LiveExposure="${LIVE_EXPOSURE:-off}" \
     LivePollInterval="${LIVE_POLL_INTERVAL:-10}" LiveMaxRpm="${LIVE_MAX_RPM:-50}" \
     LiveDailyBudget="${LIVE_DAILY_BUDGET:-4000}" LiveQuotaReserve="${LIVE_QUOTA_RESERVE:-3000}" \
-    LiveStream="${LIVE_STREAM:-auto}" LiveRolloverAt=""
+    LiveStream="${LIVE_STREAM:-auto}" LiveRolloverAt="$pass1_rollover_at"
   if [ -z "${LIVE_PROVIDER:-}" ]; then
     wait_live_ingestor_stopped
-  elif [ -n "$live_running" ]; then
+  elif [ -n "$live_running" ] && [ -z "$pass1_rollover_at" ]; then
     new_live_td=$(aws cloudformation describe-stacks --stack-name vega-v2-live \
       --query "Stacks[0].Outputs[?OutputKey=='IngestorTaskDefinition'].OutputValue" --output text 2>/dev/null || true)
     [ "$new_live_td" = None ] && new_live_td=
     if [ -n "$new_live_td" ] && [ "$new_live_td" != "$prev_live_td" ]; then
-      rollover_at=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) + timedelta(seconds=45)).strftime("%Y-%m-%dT%H:%M:%S"))')
+      rollover_at=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) + timedelta(seconds=90)).strftime("%Y-%m-%dT%H:%M:%S"))')
       echo "deploy: live task definition rolled over (${prev_live_td:-previous} -> $new_live_td) while running; scheduling zero-blackout handoff at ${rollover_at}Z"
       stack vega-v2-live live.yaml --capabilities CAPABILITY_IAM \
         --parameter-overrides ImageTag="$live_image" ReleaseKey="$live_key" ApiKeyExpires="$expires" \
@@ -1759,7 +1790,7 @@ deploy_live_stack() {
         LivePollInterval="${LIVE_POLL_INTERVAL:-10}" LiveMaxRpm="${LIVE_MAX_RPM:-50}" \
         LiveDailyBudget="${LIVE_DAILY_BUDGET:-4000}" LiveQuotaReserve="${LIVE_QUOTA_RESERVE:-3000}" \
         LiveStream="${LIVE_STREAM:-auto}" LiveRolloverAt="$rollover_at" \
-        || echo "deploy: rollover schedule skipped (regular 15-min schedule remains active)" >&2
+        || echo "deploy: warning: rollover schedule fallback failed (regular 15-min schedule remains active)" >&2
     fi
   fi
 }

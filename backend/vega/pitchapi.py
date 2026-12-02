@@ -359,8 +359,11 @@ def _stream_refusal(status, headers, raw):
         # Only an unambiguous capacity diagnostic narrows Retry-After to stream opens.
         message = err.get("message") if isinstance(err, dict) else None
         capacity = isinstance(message, str) and re.search(
-            r"\b(?:stream(?:s)?\s+limit|(?:too\s+many|max(?:imum)?|limit(?:\s+of)?)\b[^.\n]{0,40}\bstreams?|"
-            r"(?:concurrent|simultaneous|open|active|eight|8)\s+(?:(?:live|active|concurrent|simultaneous|open)\s+)*streams?)\b",
+            r"\b(?:"
+            r"stream(?:s)?\s+limit"
+            r"|(?:too\s+many|max(?:imum)?(?:\s+of)?|limit(?:\s+of)?)\s+(?:\d+\s+|eight\s+)?(?:(?:concurrent|simultaneous|open|active|live)\s+)*streams?\b"
+            r"|(?:concurrent|simultaneous|open|active|eight|8)\s+(?:(?:live|active|concurrent|simultaneous|open)\s+)*streams?"
+            r")\b",
             message,
             re.I,
         )
