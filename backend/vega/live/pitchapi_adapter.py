@@ -1441,7 +1441,17 @@ class PitchApiLiveAdapter(LiveAdapter):
         return (tier, age_key, due, state["match"])
 
     def _apply_quota_refusal(self, utc_day, quota_item, now):
-        paused_ts = (quota_item or {}).get("provider_paused_until") or (quota_item or {}).get("provider_reset_at")
+        item = quota_item or {}
+        paused_ts = item.get("provider_paused_until")
+        if not paused_ts:
+            raw_rst = item.get("provider_reset_at")
+            raw_rem_until = item.get("provider_remaining_until")
+            if isinstance(raw_rst, (int, float)) and isinstance(raw_rem_until, (int, float)):
+                paused_ts = min(float(raw_rst), float(raw_rem_until))
+            elif isinstance(raw_rem_until, (int, float)):
+                paused_ts = float(raw_rem_until)
+            else:
+                paused_ts = raw_rst
         if paused_ts and paused_ts > now.timestamp():
             target = datetime.fromtimestamp(paused_ts, tz=timezone.utc)
         else:
@@ -1449,7 +1459,7 @@ class PitchApiLiveAdapter(LiveAdapter):
             target = _next_utc_midnight(now)
         if self._daily_paused_until is None or target > self._daily_paused_until:
             self._daily_paused_until = target
-        self.log(f"live provider=pitchapi outcome=quota_budget_paused day={utc_day} calls={(quota_item or {}).get('live_calls')}")
+        self.log(f"live provider=pitchapi outcome=quota_budget_paused day={utc_day} calls={item.get('live_calls')}")
 
     def _inflight_unacked_calls(self):
         """Count started HTTP polls & unacknowledged SSE opens (including retired handshakes & unread mailbox notices — PL-46, R1-P2-3, R2-P2-4a, R3-P2-2)."""
@@ -1493,12 +1503,18 @@ class PitchApiLiveAdapter(LiveAdapter):
             item = quota_item or {}
             rem = item.get("provider_remaining")
             raw_reset = item.get("provider_reset_at")
-            # R4-P2-3: when remaining-only headers omitted reset_at (None), default to UTC day boundary;
-            # an explicit expired provider_reset_at <= now remains expired!
+            # R4-P2-3 / R10-P1-1: when remaining-only headers omitted reset_at (None), default to UTC day boundary;
+            # cap block deadline with provider_remaining_until when present!
             reset_at = (
                 (datetime.strptime(utc_day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() + 86400.0)
                 if raw_reset is None
-                else raw_reset
+                else float(raw_reset)
+            )
+            raw_rem_until = item.get("provider_remaining_until")
+            block_until = (
+                min(reset_at, float(raw_rem_until))
+                if isinstance(raw_rem_until, (int, float)) and not isinstance(raw_rem_until, bool)
+                else reset_at
             )
             paused_until = item.get("provider_paused_until") or 0
             budget_hit = self.daily_budget > 0 and item.get("live_calls", 0) >= self.daily_budget
@@ -1516,7 +1532,7 @@ class PitchApiLiveAdapter(LiveAdapter):
                 if not inflight_only:
                     self._apply_quota_refusal(utc_day, quota_item, now)
                 return False
-            if inflight > 0 and rem is not None and reset_at > now.timestamp() and (rem - inflight) <= self.quota_reserve:
+            if inflight > 0 and rem is not None and block_until > now.timestamp() and (rem - inflight) <= self.quota_reserve:
                 return False
         return True
 
@@ -1556,7 +1572,7 @@ class PitchApiLiveAdapter(LiveAdapter):
             self._match_first_due.pop(key, None)
         return True
 
-    def _sync_quota_headers(self, quota, now, *, received_at=None, persist_embargo=True):
+    def _sync_quota_headers(self, quota, now, *, received_at=None, persist_embargo=True, remaining_until=None):
         if not isinstance(quota, dict):
             return None
         remaining = quota.get("remaining")
@@ -1572,14 +1588,25 @@ class PitchApiLiveAdapter(LiveAdapter):
         if self.store is not None and hasattr(self.store, "record_provider_quota"):
             utc_day = receipt.astimezone(timezone.utc).strftime("%Y-%m-%d")
             try:
-                recorded = self.store.record_provider_quota(
-                    utc_day,
-                    remaining=remaining,
-                    reset_at=reset_at,
-                    limit=limit,
-                    now=receipt.timestamp(),
-                    paused_until=None,
-                )
+                try:
+                    recorded = self.store.record_provider_quota(
+                        utc_day,
+                        remaining=remaining,
+                        reset_at=reset_at,
+                        limit=limit,
+                        now=receipt.timestamp(),
+                        paused_until=None,
+                        remaining_until=remaining_until,
+                    )
+                except TypeError:
+                    recorded = self.store.record_provider_quota(
+                        utc_day,
+                        remaining=remaining,
+                        reset_at=reset_at,
+                        limit=limit,
+                        now=receipt.timestamp(),
+                        paused_until=None,
+                    )
             except Exception as err:
                 self.log(f"live provider=pitchapi outcome=quota_telemetry_write_error error={type(err).__name__}")
         # R4-P1-1 / R6-P1-2: never trigger or extend an embargo on a reset-only (remaining is None) response,
@@ -1663,25 +1690,33 @@ class PitchApiLiveAdapter(LiveAdapter):
             raise AuthFailedError(auth_code)
 
         if is_daily_quota:
-            # R5-P1-5 / R6-P1-2 / R7-P1-2 / R8-P1-1 / R8-P1-2 / R9-P1-1:
-            # 1. Inspect PRE-EXISTING durable rows (receipt_day & now_day) BEFORE writing 429 telemetry so
-            #    synthesizing reset_seconds on a remaining-less 429 can NEVER self-suppress!
-            #    When X-Quota-Reset is explicit, it ALWAYS defines cand_rst_ts; when absent and Retry-After > 0,
-            #    use max(next_utc_midnight, receipt + retry_s) so 23:59 rolling-window 429s aren't suppressed!
+            # R5-P1-5 / R6-P1-2 / R7-P1-2 / R8-P1-1 / R8-P1-2 / R9-P1-1 / R10-P1-1 / R10-P1-2 / R10-P1-4:
+            # 1. Resolve refusal target first (preserving exact absolute HTTP-date retry_after_at!).
+            # 2. Drop already-expired refusals (target <= now) BEFORE writing any stale remaining=0 telemetry!
+            # 3. Check pre-existing durable rows for supersession BEFORE writing telemetry:
+            #    - Explicit X-Quota-Reset compares reset windows directly;
+            #    - Reset-less 429s NEVER guess cand_rst_ts from Retry-After or midnight: a healthy row supersedes
+            #      iff strictly newer UTC day OR strictly newer monotonic provider_observed_at!
             retry_s = _clamp_nonneg_seconds(getattr(error, "retry_after", None), cap=86400.0)
+            retry_after_at = getattr(error, "retry_after_at", None)
             q_reset_s = _clamp_nonneg_seconds(quota.get("reset_seconds") if isinstance(quota, dict) else None, cap=86400.0)
-            if q_reset_s is not None:
-                cand_rst_ts = receipt.timestamp() + q_reset_s
+            if isinstance(retry_after_at, datetime):
+                target = retry_after_at
+                has_explicit_retry = True
             elif retry_s is not None and retry_s > 0:
-                cand_rst_ts = max(_next_utc_midnight(receipt).timestamp(), receipt.timestamp() + retry_s)
-            else:
-                cand_rst_ts = _next_utc_midnight(receipt).timestamp()
-            if retry_s is not None and retry_s > 0:
                 target = receipt + timedelta(seconds=retry_s)
+                has_explicit_retry = True
             elif q_reset_s is not None:
                 target = receipt + timedelta(seconds=q_reset_s)
+                has_explicit_retry = False
             else:
                 target = _next_utc_midnight(receipt)
+                has_explicit_retry = False
+
+            if target <= now:
+                self.log(f"live provider=pitchapi fixture={key} outcome=daily_quota_expired")
+                return None
+
             receipt_day = receipt.astimezone(timezone.utc).strftime("%Y-%m-%d")
             now_day = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
             candidates = []
@@ -1692,54 +1727,80 @@ class PitchApiLiveAdapter(LiveAdapter):
                     except Exception:
                         rec = None
                     if isinstance(rec, dict):
-                        candidates.append(rec)
-            newer_exhausted_rst = None
-            for rec in candidates:
+                        candidates.append((day_key, rec))
+
+            def _check_row(day_key, rec):
                 rec_rst = rec.get("provider_reset_at")
                 rec_rem = rec.get("provider_remaining")
-                if isinstance(rec_rst, (int, float)) and int(rec_rst) > int(cand_rst_ts) + 60:
-                    if isinstance(rec_rem, (int, float)) and rec_rem > self.quota_reserve:
-                        self.log(f"live provider=pitchapi fixture={key} outcome=daily_quota_superseded remaining={rec_rem}")
-                        return None
-                    if isinstance(rec_rem, (int, float)) and rec_rem <= self.quota_reserve:
-                        if newer_exhausted_rst is None or float(rec_rst) > newer_exhausted_rst:
-                            newer_exhausted_rst = float(rec_rst)
-            # 2. Record telemetry ONLY when NOT superseded, and synthesize reset_seconds=retry_s ONLY when
-            #    quota carries remaining <= self.quota_reserve AND no pre-existing candidate already holds
-            #    provider_reset_at > receipt + retry_s + 60 (so mid-day 12:00 short Retry-After writes remaining=0)!
+                rec_obs = rec.get("provider_observed_at")
+                if q_reset_s is not None:
+                    cand_rst_ts = receipt.timestamp() + q_reset_s
+                    if isinstance(rec_rst, (int, float)) and int(rec_rst) > int(cand_rst_ts) + 60:
+                        if isinstance(rec_rem, (int, float)) and rec_rem > self.quota_reserve:
+                            return "superseded", rec_rem, None
+                        if isinstance(rec_rem, (int, float)) and rec_rem <= self.quota_reserve:
+                            return "exhausted", rec_rem, float(rec_rst)
+                    return None, None, None
+                if isinstance(rec_rem, (int, float)) and rec_rem > self.quota_reserve:
+                    if day_key > receipt_day:
+                        return "superseded", rec_rem, None
+                    if isinstance(rec_obs, (int, float)) and float(rec_obs) > receipt.timestamp():
+                        return "superseded", rec_rem, None
+                return None, None, None
+
+            newer_exhausted_rst = None
+            for day_key, rec in candidates:
+                verdict, rec_rem, ext_rst = _check_row(day_key, rec)
+                if verdict == "superseded":
+                    self.log(f"live provider=pitchapi fixture={key} outcome=daily_quota_superseded remaining={rec_rem}")
+                    return None
+                if verdict == "exhausted" and ext_rst is not None:
+                    if newer_exhausted_rst is None or ext_rst > newer_exhausted_rst:
+                        newer_exhausted_rst = ext_rst
+
+            # Record telemetry ONLY when active & NOT superseded; for reset-less 429s carrying remaining <= reserve,
+            # persist provider_remaining_until = target so noon short Retry-After unblocks cleanly at target (incl. cold restart)!
             sync_quota = quota
             q_rem = quota.get("remaining") if isinstance(quota, dict) else None
+            q_rem_exhausted = (
+                isinstance(q_rem, (int, float))
+                and not isinstance(q_rem, bool)
+                and q_rem <= self.quota_reserve
+            )
+            rem_until_ts = target.timestamp() if (q_reset_s is None and q_rem_exhausted) else None
+            eff_retry_s = max(0.0, (target - receipt).total_seconds()) if has_explicit_retry else None
             has_later_durable_rst = (
-                retry_s is not None
-                and retry_s > 0
+                eff_retry_s is not None
                 and any(
                     isinstance(r.get("provider_reset_at"), (int, float))
-                    and int(r["provider_reset_at"]) > int(receipt.timestamp() + retry_s) + 60
-                    for r in candidates
+                    and int(r["provider_reset_at"]) > int(target.timestamp()) + 60
+                    for _, r in candidates
                 )
             )
             if (
                 isinstance(quota, dict)
-                and quota.get("reset_seconds") is None
-                and retry_s is not None
-                and retry_s > 0
-                and isinstance(q_rem, (int, float))
-                and not isinstance(q_rem, bool)
-                and q_rem <= self.quota_reserve
+                and q_reset_s is None
+                and eff_retry_s is not None
+                and eff_retry_s > 0
+                and q_rem_exhausted
                 and not has_later_durable_rst
             ):
-                sync_quota = {**quota, "reset_seconds": retry_s}
-            recorded = self._sync_quota_headers(sync_quota, now, received_at=receipt, persist_embargo=False)
+                sync_quota = {**quota, "reset_seconds": eff_retry_s}
+            recorded = self._sync_quota_headers(
+                sync_quota,
+                now,
+                received_at=receipt,
+                persist_embargo=False,
+                remaining_until=rem_until_ts,
+            )
             if isinstance(recorded, dict):
-                rec_rst = recorded.get("provider_reset_at")
-                rec_rem = recorded.get("provider_remaining")
-                if isinstance(rec_rst, (int, float)) and int(rec_rst) > int(cand_rst_ts) + 60:
-                    if isinstance(rec_rem, (int, float)) and rec_rem > self.quota_reserve:
-                        self.log(f"live provider=pitchapi fixture={key} outcome=daily_quota_superseded remaining={rec_rem}")
-                        return None
-                    if isinstance(rec_rem, (int, float)) and rec_rem <= self.quota_reserve:
-                        if newer_exhausted_rst is None or float(rec_rst) > newer_exhausted_rst:
-                            newer_exhausted_rst = float(rec_rst)
+                verdict, rec_rem, ext_rst = _check_row(receipt_day, recorded)
+                if verdict == "superseded":
+                    self.log(f"live provider=pitchapi fixture={key} outcome=daily_quota_superseded remaining={rec_rem}")
+                    return None
+                if verdict == "exhausted" and ext_rst is not None:
+                    if newer_exhausted_rst is None or ext_rst > newer_exhausted_rst:
+                        newer_exhausted_rst = ext_rst
             # R8-P1-2: preserve max(target, newer_exhausted_rst) so an exhausted durable row never shortens Retry-After!
             if newer_exhausted_rst is not None:
                 target = max(target, datetime.fromtimestamp(newer_exhausted_rst, tz=timezone.utc))
@@ -1760,11 +1821,16 @@ class PitchApiLiveAdapter(LiveAdapter):
             return None
 
         if code == "RATE_LIMIT_EXCEEDED":
-            # R6-P1-1: anchor RATE_LIMIT_EXCEEDED embargo to receipt clock and skip if already expired by now!
-            raw_retry = getattr(error, "retry_after", None)
-            retry_s = _clamp_nonneg_seconds(raw_retry, cap=86400.0)
-            embargo = max(5.0, retry_s if retry_s is not None else 15.0)
-            new_embargo = receipt + timedelta(seconds=embargo)
+            # R6-P1-1 / R10-P1-4: anchor RATE_LIMIT_EXCEEDED embargo to receipt clock (or exact HTTP-date retry_after_at)!
+            retry_after_at = getattr(error, "retry_after_at", None)
+            if isinstance(retry_after_at, datetime):
+                new_embargo = retry_after_at
+                embargo = max(0.0, (new_embargo - receipt).total_seconds())
+            else:
+                raw_retry = getattr(error, "retry_after", None)
+                retry_s = _clamp_nonneg_seconds(raw_retry, cap=86400.0)
+                embargo = max(5.0, retry_s if retry_s is not None else 15.0)
+                new_embargo = receipt + timedelta(seconds=embargo)
             if new_embargo <= now:
                 self.log(f"live provider=pitchapi fixture={key} outcome=rate_limited_expired embargo_s={int(round(embargo))}")
                 return None
@@ -1903,7 +1969,8 @@ class PitchApiLiveAdapter(LiveAdapter):
                 res = fut.result()
             except PitchError as err:
                 try:
-                    self._handle_fetch_error(fixture, err, done_now, defer_plan_breaker=True, received_at=quota_now)
+                    err_rcpt = getattr(err, "received_at", None) or quota_now
+                    self._handle_fetch_error(fixture, err, done_now, defer_plan_breaker=True, received_at=err_rcpt)
                     if err.code == "PLAN_UPGRADE_REQUIRED":
                         local_plan_403.append((fixture.key, done_now))
                 except AuthFailedError as aerr:
@@ -1915,7 +1982,8 @@ class PitchApiLiveAdapter(LiveAdapter):
                     collect((state, None, err), fut)
             else:
                 try:
-                    snap = self._process_fetch_result(fixture, res, done_now, normalize=is_current_round, received_at=quota_now)
+                    res_rcpt = getattr(res, "received_at", None) or quota_now
+                    snap = self._process_fetch_result(fixture, res, done_now, normalize=is_current_round, received_at=res_rcpt)
                     if is_current_round:
                         collect((state, snap, None), fut)
                 except psycopg.errors.QueryCanceled as err:
@@ -1947,6 +2015,22 @@ class PitchApiLiveAdapter(LiveAdapter):
         self._flush_pending_embargo(max_attempts=1, retry_sleep=0.0)
         return self._drain_completed(active_round_id=None, results=None, wait_timeout=0.0)
 
+    def _client_fetch_with_clock(self, client, endpoint, *, timeout=None):
+        """Invoke client.fetch(..., wall_clock=self.clock) when supported so header arrival is stamped before body read (R10-P1-3)."""
+        try:
+            params = inspect.signature(client.fetch).parameters
+            accepts_wall = "wall_clock" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_wall = False
+        kwargs = {}
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        if accepts_wall:
+            kwargs["wall_clock"] = self.clock
+        return client.fetch(endpoint, **kwargs)
+
     def poll(self, fixture, *, on_dispatch=None):
         now = self.clock()
         self.drain_inflight()
@@ -1966,12 +2050,14 @@ class PitchApiLiveAdapter(LiveAdapter):
             return None
         client = self._get_client()
         try:
-            result = client.fetch(f"/matches/{fixture.key}/live")
+            result = self._client_fetch_with_clock(client, f"/matches/{fixture.key}/live")
         except PitchError as error:
             done_now = self.clock()
-            return self._handle_fetch_error(fixture, error, done_now, received_at=done_now)
+            rcpt = getattr(error, "received_at", None) or done_now
+            return self._handle_fetch_error(fixture, error, done_now, received_at=rcpt)
         done_now = self.clock()
-        return self._process_fetch_result(fixture, result, done_now, received_at=done_now)
+        rcpt = getattr(result, "received_at", None) or done_now
+        return self._process_fetch_result(fixture, result, done_now, received_at=rcpt)
 
     def poll_batch(self, items, now=None, *, on_wave=None, on_dispatch=None, reserved_rpm=0, on_result=None, on_input=None):
         """Poll due fixtures using the bounded 4-worker HTTP pool with cross-round `_inflight` tracking.
@@ -2010,7 +2096,7 @@ class PitchApiLiveAdapter(LiveAdapter):
 
         def _fetch_one(key, req_timeout, meta):
             try:
-                return client.fetch(f"/matches/{key}/live", timeout=req_timeout)
+                return self._client_fetch_with_clock(client, f"/matches/{key}/live", timeout=req_timeout)
             finally:
                 meta["received_at"] = datetime.now(timezone.utc)
                 meta["quota_received_at"] = self.clock()
@@ -2618,16 +2704,21 @@ class PitchApiLiveAdapter(LiveAdapter):
         return snap, None
 
     def _apply_stream_capacity_refusal(self, slot, error, now, *, received_at=None):
-        """Apply global stream-capacity embargo anchored to receipt with full 24h retry clamp (PL-45, R1-P2-6, R7-P2-1)."""
+        """Apply global stream-capacity embargo anchored to receipt (or exact HTTP-date retry_after_at) (PL-45, R1-P2-6, R7-P2-1, R10-P1-4)."""
         key = slot.key
         receipt = received_at if received_at is not None else now
-        raw = getattr(error, "retry_after", None)
-        clamped = _clamp_nonneg_seconds(raw, cap=STREAM_MAX_RETRY_AFTER)
-        if clamped is not None and clamped > 0:
-            wait_s = max(5.0, clamped)
+        retry_after_at = getattr(error, "retry_after_at", None)
+        if isinstance(retry_after_at, datetime):
+            until = retry_after_at
+            wait_s = max(0.0, (until - receipt).total_seconds())
         else:
-            wait_s = STREAM_RATE_LIMIT_DEFAULT
-        until = receipt + timedelta(seconds=wait_s)
+            raw = getattr(error, "retry_after", None)
+            clamped = _clamp_nonneg_seconds(raw, cap=STREAM_MAX_RETRY_AFTER)
+            if clamped is not None and clamped > 0:
+                wait_s = max(5.0, clamped)
+            else:
+                wait_s = STREAM_RATE_LIMIT_DEFAULT
+            until = receipt + timedelta(seconds=wait_s)
         if until <= now:
             self.log(f"live provider=pitchapi fixture={key} outcome=stream_rate_limited_expired open_streams={len(self._streams)} retry_s={int(round(wait_s))}")
             return

@@ -1738,6 +1738,8 @@ deploy_live_stack() {
   live_running=
   pass1_rollover_at=
   pass1_fresh_rollover=false
+  running_cur_min_started=
+  running_cur_max_started=
   deploy_live_started_epoch=$(date +%s)
   if [ -z "${LIVE_PROVIDER:-}" ]; then
     existing_live_image=$(live_param "Stacks[0].Parameters[?ParameterKey=='ImageTag'].ParameterValue")
@@ -1779,8 +1781,8 @@ deploy_live_stack() {
         fi
       done
       if [ "$td_changed" = false ] && [ -n "$prev_live_td" ]; then
-        # R7-P1-3(d) / R8-P2-1: if an earlier failed Pass 2 left an older-revision task still RUNNING behind
-        # the current stack TD, detect td != prev_live_td across ALL 100-ARN batches and schedule Pass 1 RolloverSchedule!
+        # R7-P1-3(d) / R8-P2-1 / R10-P2-3: inspect ALL 100-ARN batches of RUNNING tasks (validating failures[]) to
+        # detect older-revision tasks behind the current stack TD AND capture current-revision startedAt bounds!
         # shellcheck disable=SC2086
         set -- $live_running
         while [ "$#" -gt 0 ]; do
@@ -1788,20 +1790,51 @@ deploy_live_stack() {
           if [ "$#" -gt 100 ]; then shift 100; else shift "$#"; fi
           if call ecs describe-tasks --cluster vega-v2 --tasks "${_batch[@]}" --output json; then
             if [ -n "$AWS_OUT" ]; then
-              _old_running=$(python3 -c '
+              _running_info=$(python3 -c '
 import json, sys
+from datetime import datetime
 prev_td = sys.argv[1]
 data = json.loads(sys.stdin.read() or "{}")
 if data.get("failures"):
     sys.exit(2)
+old_found = False
+min_s = None
+max_s = None
 for t in data.get("tasks") or []:
     td = t.get("taskDefinitionArn") or ""
     if td and td != prev_td:
-        print(t.get("taskArn") or td)
-        break
+        old_found = True
+        continue
+    if td == prev_td:
+        last_status = str(t.get("lastStatus") or "").upper()
+        if last_status and last_status != "RUNNING":
+            continue
+        raw = t.get("startedAt")
+        ts = None
+        if isinstance(raw, (int, float)):
+            ts = float(raw)
+        elif isinstance(raw, str):
+            try:
+                ts = float(raw)
+            except ValueError:
+                try:
+                    ts = datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    ts = None
+        if ts is not None:
+            min_s = ts if min_s is None else min(min_s, ts)
+            max_s = ts if max_s is None else max(max_s, ts)
+print(1 if old_found else 0, "-" if min_s is None else min_s, "-" if max_s is None else max_s)
 ' "$prev_live_td" <<<"$AWS_OUT") || { echo "deploy: running vega-v2-live describe-tasks returned failures: nothing is changed" >&2; exit 1; }
-              if [ -n "$_old_running" ]; then
+              read -r _has_old _b_min _b_max <<<"$_running_info"
+              if [ "$_has_old" = "1" ]; then
                 td_changed=true
+              fi
+              if [ "$_b_min" != "-" ] && [ -n "$_b_min" ]; then
+                running_cur_min_started=$(python3 -c 'import sys; a, b = sys.argv[1], sys.argv[2]; print(b if not a else min(float(a), float(b)))' "$running_cur_min_started" "$_b_min")
+              fi
+              if [ "$_b_max" != "-" ] && [ -n "$_b_max" ]; then
+                running_cur_max_started=$(python3 -c 'import sys; a, b = sys.argv[1], sys.argv[2]; print(b if not a else max(float(a), float(b)))' "$running_cur_max_started" "$_b_max")
               fi
             fi
           else
@@ -1863,15 +1896,18 @@ sys.exit(0 if dt > datetime.now(timezone.utc) else 1)
         fi
         [ -z "$live_running" ] && need_stopped_check=true
       elif [ -z "$pass1_rollover_at" ]; then
-        # R8-P1-4 / R9-P1-2(a): on same-revision retry with no preserved future LiveRolloverAt, ALWAYS run the
-        # 120 s STOPPING/STOPPED check even when live_running contains current-revision duplicate tasks!
+        # R8-P1-4 / R9-P1-2(a) / R10-P2-3: on same-revision retry with no preserved future LiveRolloverAt, scan
+        # across the full 15-min schedule interval (900 s) and suppress Pass 2 ONLY when zero old tasks are STOPPING
+        # and a healthy current-revision task is already stably RUNNING (startedAt > latest_old_stopped_at or uptime >= 120 s)!
         need_stopped_check=true
-        stopped_window_floor=$(( deploy_live_started_epoch - 120 ))
+        stopped_window_floor=$(( deploy_live_started_epoch - 900 ))
       fi
       live_stopped_old=
+      live_stopping_old=false
+      latest_old_stopped_at=
       if [ "$need_stopped_check" = true ]; then
-        # R6-P1-3 / R7-P1-3 / R8-P1-4 / R8-P2-1: describe ALL 100-ARN batches (no early break so every batch
-        # is validated for failures[]!), catching old-revision STOPPING or recently STOPPED incumbents!
+        # R6-P1-3 / R7-P1-3 / R8-P1-4 / R8-P2-1 / R10-P2-3: describe ALL 100-ARN batches (no early break so every batch
+        # is validated for failures[]!), tracking both STOPPING incumbents and max old-revision stoppedAt!
         stopped_arns=
         if call ecs list-tasks --cluster vega-v2 --family vega-v2-live --desired-status STOPPED --query taskArns --output text; then
           [ "$AWS_OUT" != None ] && stopped_arns=$AWS_OUT
@@ -1886,7 +1922,7 @@ sys.exit(0 if dt > datetime.now(timezone.utc) else 1)
             _batch=("${@:1:100}")
             if [ "$#" -gt 100 ]; then shift 100; else shift "$#"; fi
             if call ecs describe-tasks --cluster vega-v2 --tasks "${_batch[@]}" --output json; then
-              _batch_old=$(python3 -c '
+              _batch_info=$(python3 -c '
 import json, sys
 from datetime import datetime
 started_epoch = float(sys.argv[1])
@@ -1895,14 +1931,16 @@ raw_in = sys.stdin.read()
 data = json.loads(raw_in) if raw_in.strip() else {}
 if data.get("failures"):
     sys.exit(2)
+stopping = False
+max_stopped = None
 for t in data.get("tasks") or []:
     td = t.get("taskDefinitionArn") or ""
     if td == new_td:
         continue
     last_status = str(t.get("lastStatus") or "").upper()
     if last_status and last_status != "STOPPED":
-        print(t.get("taskArn") or td or "stopping")
-        break
+        stopping = True
+        continue
     raw = t.get("stoppedAt")
     if raw is None:
         continue
@@ -1918,17 +1956,39 @@ for t in data.get("tasks") or []:
             except ValueError:
                 ts = None
     if ts is not None and ts >= started_epoch:
-        print(t.get("taskArn") or td or "stopped")
-        break
+        max_stopped = ts if max_stopped is None else max(max_stopped, ts)
+print(1 if stopping else 0, "-" if max_stopped is None else max_stopped)
 ' "$stopped_window_floor" "$new_live_td" <<<"$AWS_OUT") || { echo "deploy: post-update stopped vega-v2-live describe-tasks returned failures; cannot verify zero-blackout rollover" >&2; exit 1; }
-              if [ -n "$_batch_old" ] && [ -z "$live_stopped_old" ]; then
-                live_stopped_old=$_batch_old
+              read -r _b_stopping _b_max_stopped <<<"$_batch_info"
+              if [ "$_b_stopping" = "1" ]; then
+                live_stopping_old=true
+              fi
+              if [ "$_b_max_stopped" != "-" ] && [ -n "$_b_max_stopped" ]; then
+                latest_old_stopped_at=$(python3 -c 'import sys; a, b = sys.argv[1], sys.argv[2]; print(b if not a else max(float(a), float(b)))' "$latest_old_stopped_at" "$_b_max_stopped")
               fi
             else
               echo "deploy: post-update stopped vega-v2-live tasks could not be described (${AWS_CODE:-error}); cannot verify zero-blackout rollover" >&2
               exit 1
             fi
           done
+        fi
+        if [ "$live_stopping_old" = true ]; then
+          live_stopped_old=stopping
+        elif [ -n "$latest_old_stopped_at" ]; then
+          if [ "$new_live_td" = "$prev_live_td" ] && [ -n "$running_cur_min_started" ] && [ -n "$running_cur_max_started" ]; then
+            if ! python3 -c '
+import sys
+now_ep = float(sys.argv[1])
+old_stopped = float(sys.argv[2])
+cur_min = float(sys.argv[3])
+cur_max = float(sys.argv[4])
+sys.exit(0 if (cur_max > old_stopped or (now_ep - cur_min) >= 120.0) else 1)
+' "$deploy_live_started_epoch" "$latest_old_stopped_at" "$running_cur_min_started" "$running_cur_max_started"; then
+              live_stopped_old="stopped:${latest_old_stopped_at}"
+            fi
+          else
+            live_stopped_old="stopped:${latest_old_stopped_at}"
+          fi
         fi
       fi
       if { [ "$new_live_td" != "$prev_live_td" ] && [ -n "$live_running" ]; } || [ -n "$live_stopped_old" ]; then

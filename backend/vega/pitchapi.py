@@ -1,7 +1,7 @@
 """In-memory PitchAPI transport. Never persists provider responses or credentials."""
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import json
 import math
@@ -103,6 +103,7 @@ class PitchError(Exception):
         retry_after=None,
         quota=None,
         received_at=None,
+        retry_after_at=None,
     ):
         super().__init__(code)
         self.code, self.status, self.envelope_shape, self.access_reason = (
@@ -114,6 +115,7 @@ class PitchError(Exception):
         self.retry_after = retry_after
         self.quota = quota
         self.received_at = received_at
+        self.retry_after_at = retry_after_at
 
 
 @dataclass(frozen=True)
@@ -122,6 +124,7 @@ class PitchResult:
     coverage: str = "ok"
     code: str | None = None
     quota: dict | None = None
+    received_at: datetime | None = None
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -138,24 +141,38 @@ def _default_jitter(base):
     return base * (1.0 + random.uniform(0.0, 0.5))
 
 
-def _retry_delay(value, *, cap=MAX_RETRY_AFTER):
+def _parse_retry_after(value, *, cap=MAX_RETRY_AFTER, now=None):
+    """Parse Retry-After as (delay_seconds, absolute_utc_datetime_or_None).
+
+    Numeric values return (clamped_delay, None). HTTP-date values anchor subtraction to `now`
+    (e.g. headers_received_at) and also preserve the parsed absolute UTC deadline (`retry_after_at`)
+    so elapsed HTTP-dates expire cleanly instead of falling back to UTC midnight (R10-P1-4).
+    """
     if not value:
-        return None
+        return None, None
+    limit = MAX_RAW_RETRY_AFTER if cap is None else cap
     try:
         number = float(value)
         if not math.isfinite(number):
-            return None
-        delay = max(0.0, number)
+            return None, None
+        return min(max(0.0, number), limit), None
     except (ValueError, TypeError):
         try:
             timestamp = parsedate_to_datetime(value)
             if timestamp.tzinfo is None:
                 timestamp = timestamp.replace(tzinfo=timezone.utc)
-            delay = max(0.0, (timestamp - datetime.now(timezone.utc)).total_seconds())
+            else:
+                timestamp = timestamp.astimezone(timezone.utc)
+            ref_now = now if now is not None else datetime.now(timezone.utc)
+            raw_delay = (timestamp - ref_now).total_seconds()
+            clamped_at = ref_now + timedelta(seconds=limit) if raw_delay > limit else timestamp
+            return min(max(0.0, raw_delay), limit), clamped_at
         except (ValueError, TypeError, OverflowError):
-            return None
-    limit = MAX_RAW_RETRY_AFTER if cap is None else cap
-    return min(delay, limit)
+            return None, None
+
+
+def _retry_delay(value, *, cap=MAX_RETRY_AFTER, now=None):
+    return _parse_retry_after(value, cap=cap, now=now)[0]
 
 
 def _header(headers, name):
@@ -334,7 +351,7 @@ class PitchStream:
                 pass
 
 
-def _stream_refusal(status, headers, raw):
+def _stream_refusal(status, headers, raw, *, received_at=None):
     """A stream open answered with anything but 200 text/event-stream, classified with fetch()'s codes."""
     try:
         value = json.loads(raw) if raw else None
@@ -343,11 +360,20 @@ def _stream_refusal(status, headers, raw):
     err = value.get("error") if isinstance(value, dict) else None
     code = err.get("code") if isinstance(err, dict) else None
     shape = "object_error" if isinstance(err, dict) else ("root_null_or_invalid_json" if value is None else "object_neither")
-    retry_after = _retry_delay(_header(headers, "Retry-After"), cap=None)
+    retry_after, retry_after_at = _parse_retry_after(_header(headers, "Retry-After"), cap=None, now=received_at)
     quota = _parse_quota_headers(headers)
 
     def refusal(name, reason=None):
-        return PitchError(name, status, shape, reason, retry_after=retry_after, quota=quota)
+        return PitchError(
+            name,
+            status,
+            shape,
+            reason,
+            retry_after=retry_after,
+            quota=quota,
+            received_at=received_at,
+            retry_after_at=retry_after_at,
+        )
 
     if code in ("UNAUTHORIZED", "SUBSCRIPTION_SUSPENDED"):
         return refusal(code)
@@ -559,8 +585,7 @@ class PitchClient:
         if not isinstance(status, int):
             emit(None, "TRANSPORT_ERROR")
             raise PitchError("TRANSPORT_ERROR", received_at=headers_received_at)
-        error = _stream_refusal(status, resp_headers, raw_bytes[:STREAM_ERROR_BYTES])
-        error.received_at = headers_received_at
+        error = _stream_refusal(status, resp_headers, raw_bytes[:STREAM_ERROR_BYTES], received_at=headers_received_at)
         emit(status, error.code)
         raise error
 
@@ -581,7 +606,7 @@ class PitchClient:
         else:
             self._sleep(seconds)
 
-    def _request(self, request, timeout):
+    def _request_with_receipt(self, request, timeout, wall_clock):
         headers = {k: v for k, v in request.header_items()}
         resp = None
         fully_read = False
@@ -594,11 +619,14 @@ class PitchClient:
                 redirect=False,
                 preload_content=False,
             )
+            # R10-P1-3: stamp header arrival BEFORE resp.read() so slow bodies crossing UTC midnight
+            # never attribute previous-day quota headers to the next UTC day!
+            headers_received_at = wall_clock()
             raw = resp.read(self._max_response_bytes + 1)
             if len(raw) > self._max_response_bytes:
-                raise PitchError("RESPONSE_TOO_LARGE")
+                raise PitchError("RESPONSE_TOO_LARGE", received_at=headers_received_at)
             fully_read = True
-            return resp.status, resp.headers, raw
+            return resp.status, resp.headers, raw, headers_received_at
         except urllib3.exceptions.HTTPError as error:
             raise OSError(str(error)) from None
         finally:
@@ -609,7 +637,11 @@ class PitchClient:
                         resp._connection.close()
                 resp.release_conn()
 
-    def fetch(self, endpoint, params=None, *, timeout=None):
+    def _request(self, request, timeout):
+        status, headers, raw, _ = self._request_with_receipt(request, timeout, lambda: datetime.now(timezone.utc))
+        return status, headers, raw
+
+    def fetch(self, endpoint, params=None, *, timeout=None, wall_clock=None):
         if not isinstance(endpoint, str) or not any(
             re.fullmatch(pattern, endpoint) for pattern in _ENDPOINTS
         ):
@@ -710,18 +742,25 @@ class PitchClient:
                         }
                     )
 
+            _wall = wall_clock if wall_clock is not None else (lambda: datetime.now(timezone.utc))
+            req_obj = Request(
+                url,
+                headers={
+                    "X-API-KEY": self._key,
+                    "Accept": "application/json",
+                    "User-Agent": "VegaSport-V2Pilot/1.0",
+                },
+            )
             try:
-                status, headers, raw = self._transport(
-                    Request(
-                        url,
-                        headers={
-                            "X-API-KEY": self._key,
-                            "Accept": "application/json",
-                            "User-Agent": "VegaSport-V2Pilot/1.0",
-                        },
-                    ),
-                    req_timeout,
-                )
+                if self._transport == self._request:
+                    status, headers, raw, headers_received_at = self._request_with_receipt(req_obj, req_timeout, _wall)
+                else:
+                    tr_res = self._transport(req_obj, req_timeout)
+                    if len(tr_res) == 4:
+                        status, headers, raw, headers_received_at = tr_res
+                    else:
+                        status, headers, raw = tr_res
+                        headers_received_at = _wall()
             except (URLError, OSError, TimeoutError):
                 emit(None, "TRANSPORT_ERROR")
                 if attempt < self.retries:
@@ -794,21 +833,47 @@ class PitchClient:
                     else None
                 )
             )
-            raw_retry_after = _retry_delay(_header(headers, "Retry-After"), cap=None)
+            raw_retry_after, raw_retry_after_at = _parse_retry_after(
+                _header(headers, "Retry-After"), cap=None, now=headers_received_at
+            )
             quota = _parse_quota_headers(headers)
             if status == 503 and code == "LIVE_UNAVAILABLE":
                 emit(status, "LIVE_UNAVAILABLE", request_id)
                 if attempt < self.retries:
-                    delay = _retry_delay(_header(headers, "Retry-After"), cap=self._max_retry_after)
+                    delay = _retry_delay(_header(headers, "Retry-After"), cap=self._max_retry_after, now=_wall())
                     self._wait(max(self._jitter(0.5 * 2**attempt), delay or 0))
                     continue
-                raise PitchError("LIVE_UNAVAILABLE", status, shape, retry_after=raw_retry_after, quota=quota)
+                raise PitchError(
+                    "LIVE_UNAVAILABLE",
+                    status,
+                    shape,
+                    retry_after=raw_retry_after,
+                    quota=quota,
+                    received_at=headers_received_at,
+                    retry_after_at=raw_retry_after_at,
+                )
             if status == 429 and code == "DAILY_QUOTA_EXCEEDED":
                 emit(status, "DAILY_QUOTA_EXCEEDED", request_id)
-                raise PitchError("DAILY_QUOTA_EXCEEDED", status, shape, retry_after=raw_retry_after, quota=quota)
+                raise PitchError(
+                    "DAILY_QUOTA_EXCEEDED",
+                    status,
+                    shape,
+                    retry_after=raw_retry_after,
+                    quota=quota,
+                    received_at=headers_received_at,
+                    retry_after_at=raw_retry_after_at,
+                )
             if status in (401, 403) and code == "SUBSCRIPTION_SUSPENDED":
                 emit(status, "SUBSCRIPTION_SUSPENDED", request_id)
-                raise PitchError("SUBSCRIPTION_SUSPENDED", status, shape, retry_after=raw_retry_after, quota=quota)
+                raise PitchError(
+                    "SUBSCRIPTION_SUSPENDED",
+                    status,
+                    shape,
+                    retry_after=raw_retry_after,
+                    quota=quota,
+                    received_at=headers_received_at,
+                    retry_after_at=raw_retry_after_at,
+                )
             if status == 429 and (self._own_interval > 0 or self._pacer is not None):
                 with self._lock:
                     self.interval = max(self.interval, 1.0)
@@ -822,11 +887,19 @@ class PitchClient:
                 safe_code = "HTTP_ACCESS_DENIED"
             emit(status, safe_code, request_id)
             if (status == 429 or 500 <= status <= 599) and attempt < self.retries:
-                delay = _retry_delay(_header(headers, "Retry-After"), cap=self._max_retry_after)
+                delay = _retry_delay(_header(headers, "Retry-After"), cap=self._max_retry_after, now=_wall())
                 self._wait(max(self._jitter(0.5 * 2**attempt), delay or 0))
                 continue
             if 500 <= status <= 599:
-                raise PitchError("HTTP_SERVER_ERROR", status, shape, retry_after=raw_retry_after, quota=quota)
+                raise PitchError(
+                    "HTTP_SERVER_ERROR",
+                    status,
+                    shape,
+                    retry_after=raw_retry_after,
+                    quota=quota,
+                    received_at=headers_received_at,
+                    retry_after_at=raw_retry_after_at,
+                )
             if status == 403 and code == "PLAN_UPGRADE_REQUIRED":
                 # "this league is on the Pro plan": the plan in use does not hold the league the
                 # entity belongs to. For a player seen in a match of ours (a profile of a league
@@ -834,23 +907,54 @@ class PitchClient:
                 # on 12 November 2026. For anything else the plan no longer covers what we
                 # collect, and that must show as an error.
                 if re.fullmatch(rf"/players/p_{_ID}", endpoint):
-                    return PitchResult(coverage="unavailable", code=code, quota=quota)
-                raise PitchError("PLAN_UPGRADE_REQUIRED", status, shape, retry_after=raw_retry_after, quota=quota)
+                    return PitchResult(coverage="unavailable", code=code, quota=quota, received_at=headers_received_at)
+                raise PitchError(
+                    "PLAN_UPGRADE_REQUIRED",
+                    status,
+                    shape,
+                    retry_after=raw_retry_after,
+                    quota=quota,
+                    received_at=headers_received_at,
+                    retry_after_at=raw_retry_after_at,
+                )
             if status == 403 and code not in known:
                 raise PitchError(
-                    "HTTP_ACCESS_DENIED", status, shape, _access_reason(value), retry_after=raw_retry_after, quota=quota
+                    "HTTP_ACCESS_DENIED",
+                    status,
+                    shape,
+                    _access_reason(value),
+                    retry_after=raw_retry_after,
+                    quota=quota,
+                    received_at=headers_received_at,
+                    retry_after_at=raw_retry_after_at,
                 )
             if value is None:
-                raise PitchError("INVALID_JSON", status, shape, retry_after=raw_retry_after, quota=quota)
+                raise PitchError(
+                    "INVALID_JSON",
+                    status,
+                    shape,
+                    retry_after=raw_retry_after,
+                    quota=quota,
+                    received_at=headers_received_at,
+                    retry_after_at=raw_retry_after_at,
+                )
             if not valid:
-                raise PitchError("INVALID_ENVELOPE", status, shape, retry_after=raw_retry_after, quota=quota)
+                raise PitchError(
+                    "INVALID_ENVELOPE",
+                    status,
+                    shape,
+                    retry_after=raw_retry_after,
+                    quota=quota,
+                    received_at=headers_received_at,
+                    retry_after_at=raw_retry_after_at,
+                )
             if 200 <= status < 300 and data_present:
-                return PitchResult(data=value["data"], quota=quota)
+                return PitchResult(data=value["data"], quota=quota, received_at=headers_received_at)
             if status == 404 and code in (
                 "ANALYTICS_UNAVAILABLE",
                 "HALVES_UNAVAILABLE",
             ):
-                return PitchResult(coverage="unavailable", code=code, quota=quota)
+                return PitchResult(coverage="unavailable", code=code, quota=quota, received_at=headers_received_at)
             raise PitchError(
                 (
                     code
@@ -868,5 +972,7 @@ class PitchClient:
                 shape,
                 retry_after=raw_retry_after,
                 quota=quota,
+                received_at=headers_received_at,
+                retry_after_at=raw_retry_after_at,
             )
         raise PitchError("PROVIDER_ERROR")

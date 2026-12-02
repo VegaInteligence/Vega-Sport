@@ -466,14 +466,15 @@ class Ingestor:
         if not isinstance(ready, dict):
             return False
         ready_owner = ready.get("ready_owner")
-        expires_at = ready.get("expires_at") or 0
+        valid_until = ready.get("valid_until")
+        eff_valid = float(valid_until) if isinstance(valid_until, (int, float)) else float(ready.get("expires_at") or 0)
         ready_at = ready.get("ready_at") or 0
         if not ready_owner or ready_owner == self.owner:
             return False
         # R8-P1-5: allow our own claimed_by (idempotent retry after a lost claim ACK)!
         if ready.get("claimed_by") not in (None, self.owner):
             return False
-        if expires_at <= cur.timestamp():
+        if eff_valid <= cur.timestamp():
             return False
         # R5-P2-2: require fresh short-lived heartbeat (<= 20 s old) so an OOM/SIGKILLed successor cannot leave a zombie marker!
         if (cur.timestamp() - ready_at) > ROLLOVER_READY_TTL_SECONDS:
@@ -523,16 +524,20 @@ class Ingestor:
                     ready = self.store.get_rollover_ready()
                 except Exception:
                     ready = None
-                if self._successor_ready(ready, cur):
+                # R10-P2-2: resample clock() AFTER slow get_rollover_ready() and AFTER claim_rollover_handoff()
+                # so an incumbent never validates or claims an already-expired successor marker with stale pre-read `cur`!
+                post_read = max(cur, self.clock())
+                if self._successor_ready(ready, post_read):
                     ready_owner = ready.get("ready_owner")
                     # R6-P1-4: atomically claim successor sentinel before committing to stop!
                     claimed = True
                     if hasattr(self.store, "claim_rollover_handoff"):
                         try:
-                            claimed = bool(self.store.claim_rollover_handoff(ready_owner, self.owner, now=cur.timestamp()))
+                            claimed = bool(self.store.claim_rollover_handoff(ready_owner, self.owner, now=post_read.timestamp()))
                         except Exception:
                             claimed = False
-                    if claimed:
+                    post_claim = max(post_read, self.clock())
+                    if claimed and self._successor_ready(ready, post_claim):
                         self.log(f"live owner={self.owner} outcome=rollover_handoff_ready successor={ready_owner}")
                         self.stop_reason = "task_def_changed"
                         return True
@@ -3086,37 +3091,55 @@ def main(
     try:
         while not stop_requested[0]:
             start_now = _now()
-            # R5-P2-2 / R9-P1-3: refresh short-lived (20 s) readiness heartbeat on EVERY wait tick; once in
-            # confirmed claim extension, refresh ONLY the matching (owner, confirmed_claimant) sentinel capped
-            # at remaining wait deadline so a lost claim ACK never expires before incumbent retry!
+            # R5-P2-2 / R9-P1-3 / R10-P2-1: cap logical valid_until to min(ROLLOVER_READY_TTL_SECONDS, rem_wait) in
+            # BOTH initial and extended heartbeat phases (with integer TTL expires_at = ceil(valid_until)) so a marker
+            # can NEVER remain valid past the successor's wait deadline!
             if wait_rollover:
-                if not extended_for_claim and hasattr(store, "signal_rollover_ready"):
-                    try:
-                        store.signal_rollover_ready(
-                            owner,
-                            now=start_now.timestamp(),
-                            expires_at=start_now.timestamp() + ROLLOVER_READY_TTL_SECONDS,
-                        )
-                    except Exception as err:
-                        print(f"live owner={owner} outcome=rollover_ready_signal_error error={type(err).__name__}", flush=True)
-                elif extended_for_claim and not ambiguous_claim and confirmed_claimant and hasattr(store, "refresh_rollover_claim"):
-                    rem_ext = lease_deadline - time.monotonic()
-                    if rem_ext > 0:
+                rem_wait = lease_deadline - time.monotonic()
+                if rem_wait > 0:
+                    valid_until = start_now.timestamp() + min(ROLLOVER_READY_TTL_SECONDS, rem_wait)
+                    exp_at = int(math.ceil(valid_until))
+                    if not extended_for_claim and hasattr(store, "signal_rollover_ready"):
                         try:
-                            store.refresh_rollover_claim(
-                                owner,
-                                confirmed_claimant,
-                                now=start_now.timestamp(),
-                                expires_at=math.ceil(start_now.timestamp() + min(ROLLOVER_READY_TTL_SECONDS, rem_ext)),
-                            )
+                            try:
+                                store.signal_rollover_ready(
+                                    owner,
+                                    now=start_now.timestamp(),
+                                    expires_at=exp_at,
+                                    valid_until=valid_until,
+                                )
+                            except TypeError:
+                                store.signal_rollover_ready(
+                                    owner,
+                                    now=start_now.timestamp(),
+                                    expires_at=valid_until,
+                                )
+                        except Exception as err:
+                            print(f"live owner={owner} outcome=rollover_ready_signal_error error={type(err).__name__}", flush=True)
+                    elif extended_for_claim and not ambiguous_claim and confirmed_claimant and hasattr(store, "refresh_rollover_claim"):
+                        try:
+                            try:
+                                store.refresh_rollover_claim(
+                                    owner,
+                                    confirmed_claimant,
+                                    now=start_now.timestamp(),
+                                    expires_at=exp_at,
+                                    valid_until=valid_until,
+                                )
+                            except TypeError:
+                                store.refresh_rollover_claim(
+                                    owner,
+                                    confirmed_claimant,
+                                    now=start_now.timestamp(),
+                                    expires_at=exp_at,
+                                )
                         except Exception as err:
                             print(f"live owner={owner} outcome=rollover_claim_refresh_error error={type(err).__name__}", flush=True)
             if wait_rollover:
-                # R7-P1-4(c) / R8-P1-6: transient store error on lease() during rollover wait logs, records last_lease_err,
-                # and retries until deadline instead of escaping into forced sentinel deletion!
+                # R7-P1-4(c) / R8-P1-6 / R10-P1-5: transient store error on lease() records last_lease_err; an ordinary
+                # wait-loop False (e.g. TransactionConflictException) MUST NOT erase last_lease_err!
                 try:
                     got_lease = bool(store.lease(INGESTOR, owner, (start_now + LEASE).timestamp(), start_now.timestamp()))
-                    last_lease_err = None
                 except Exception as err:
                     last_lease_err = err
                     print(f"live owner={owner} outcome=rollover_lease_error error={type(err).__name__}", flush=True)
@@ -3529,15 +3552,35 @@ def main(
         else:
             if ingestor is not None:
                 ingestor.release_match_leases()
+            release_err = None
             try:
-                store.release_lease(INGESTOR, owner, now=_now().timestamp())
-            except TypeError:
                 try:
+                    store.release_lease(INGESTOR, owner, now=_now().timestamp())
+                except TypeError:
                     store.release_lease(INGESTOR, owner)
-                except Exception:
-                    pass
-            except Exception:
-                pass
+            except Exception as err:
+                release_err = err
+            if release_err is not None:
+                # R10-P1-6: never silently exit 0 while still owning lease#ingestor if final release_lease() failed!
+                confirmed_free = False
+                if hasattr(store, "get_state"):
+                    try:
+                        cur_lease = store.get_state(INGESTOR)
+                    except Exception:
+                        confirmed_free = False
+                    else:
+                        confirmed_free = not (
+                            isinstance(cur_lease, dict)
+                            and cur_lease.get("lease_owner") == owner
+                            and float(cur_lease.get("lease_until") or 0) > _now().timestamp()
+                        )
+                if not confirmed_free:
+                    print(
+                        f"live owner={owner} outcome=lease_release_unresolved error={type(release_err).__name__}",
+                        flush=True,
+                    )
+                    if exit_code == 0:
+                        exit_code = 1
         try:
             if conn is not None:
                 conn.close()
