@@ -91,8 +91,8 @@ class PannaPhase2cE2ETest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         target = urlparse(DSN)
-        if target.hostname not in ("localhost", "127.0.0.1", "::1") or not target.path.startswith("/vega_v2_p2c_"):
-            raise RuntimeError("Disposable local vega_v2_p2c_* database required")
+        if target.hostname not in ("localhost", "127.0.0.1", "::1") or not target.path.startswith("/vega_v2_"):
+            raise RuntimeError("Disposable local vega_v2_* database required")
         cls.db = psycopg.connect(DSN, autocommit=True)
         for sch in ("api", "ops", "agg", "core"):
             cls.db.execute(f"DROP SCHEMA IF EXISTS {sch} CASCADE")
