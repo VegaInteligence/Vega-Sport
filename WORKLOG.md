@@ -1,5 +1,14 @@
 # WORKLOG — reprise des 24 critères ouverts de l’audit Vega-Sport (19–20 novembre 2026)
 
+## Phase 2d — Joint-Match `opta_fixtures.parquet` Competition Code Fallback (`PN-72`, 2 décembre 2026, branche `fix/panna-phase2d-joint-comp-fallback`)
+
+- **Objectif & périmètre** (sur `origin/main@b18354f8`, zéro migration SQL, zéro modification `dashboard/frontend/`, zéro écriture RDS prod) : débloquer 49/50 paires Pass 1 résiduelles (dont `728/211484` Mohamed Salah sur AFCON `comp_id=240`) diagnostiquées en production (`#173`, `prod_p2c_diag_52_and_residuals.json`), où `plan_match_comp_codes` ne lisait que `core.provider_ids` (`opta_comp_keys=[]` sur les compétitions créées par PitchAPI).
+- **Implémentation (tests-first `FAILURE_MODES.md` §14 `PN-72` → rouge sur PG 18.3 → correctif chirurgical `ownership.py` → vert)** :
+  - Lecture `(match_id, competition)` dans `opta_fixtures.parquet` (local `--scratch` / `opta_fixtures_path` ou téléchargement éphémère `opta-latest` partageant le cache de découverte avec `_load_joint_opta_parquets` et supprimé dans `finally:`) par projection PyArrow `columns=["match_id", "competition"]` + predicate pushdown `match_id IN needed_ma_omids`.
+  - Normalisation stricte `_normalize_opta_comp_code` validée sur les 116/116 assets `events_*.parquet` (`OPTA_EVENTS_RE`), gestion `match_id` chaîne/entier/flottant entier, rejet `NULL`/vide/caractères de contrôle/path traversal, et union (dédupliquée insensible à la casse) dans `plan_match_comp_codes[j_mid]` sans supprimer aucun `core.provider_ids` existant. Repli fail-closed si `opta_fixtures.parquet` est absent/corrompu/incomplet ou si `events_<comp>.parquet` n'existe pas dans `opta-latest` (`Tunisian_Ligue_1`).
+- **Validation (`docs/audits/2026-12-01/preuves/phase2d-joint-comp-fallback/EVIDENCE.md`)** : PG 18.3 (0 skip, bases jetables `vega_v2_p2d_*` supprimées dans `finally:`) : `test_panna_phase2c_e2e` **8/8**, `test_panna_phase2b_e2e` **9/9**, `test_panna_phase2_ownership_r2_e2e` **20/20** (**37/37 PASS**).
+- **Prochaine action** : revue adversariale `@phase2d-verifier` avant push/PR.
+
 ## Phase 2c — Unblock & Pass 6 Resilience (`PN-69..PN-71`, 2 décembre 2026, branche `fix/panna-phase2c-unblock-and-pass6`)
 
 - **Objectif & périmètre** (sur `origin/main@98665425`, zéro migration SQL, zéro modification `dashboard/frontend/`, zéro écriture RDS prod) : débloquer les 3 blocages opérationnels diagnostiqués en production (`#147`) — politique `first_z` sur fusions d'entités dupliquées + coalescence 11 tables Liga Pro (`PN-69`), séparation/ré-attribution Opta-Parquet exacte sur `UNSEPARABLE_JOINT_MATCH_FACTS` en Pass 1 (`PN-70`), et résilience deadlock/chunking Pass 6 `agg_target` + ordre PK `calculator.py` (`PN-71`).

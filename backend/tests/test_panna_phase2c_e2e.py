@@ -1491,6 +1491,364 @@ class PannaPhase2cE2ETest(unittest.TestCase):
                 f"PN-69 P1: Subsequent rerun MUST STILL preserve cross-identity protected first_z while review is pending: {grades_kh_r2}",
             )
 
+    # ------------------------------------------------------------------
+    # 8. PN-72 (Phase 2d): opta_fixtures.parquet (match_id, competition)
+    #    fallback unblocks 0-provider_id competitions (Salah AFCON),
+    #    unions alongside stale core.provider_ids & normalizes slugs,
+    #    supports remote discovery with ephemeral cleanup + int match_id,
+    #    and fails closed on missing events_Tunisian_Ligue_1.parquet or
+    #    corrupt/schema-less/malicious opta_fixtures.parquet!
+    # ------------------------------------------------------------------
+    def test_pn72_opta_fixtures_comp_fallback_unblocks_zero_provider_id_and_fails_closed(self):
+        import shutil
+        from vega.panna import ownership
+        from vega.panna import sync as panna_sync
+
+        self._reset_data()
+        seed = self._seed_pitchapi_world()
+        pq_lu = self._empty_lu()
+
+        with self.db.transaction():
+            # Competition 1: AFCON PitchAPI row with ZERO opta provider_ids (exact prod comp_id=240 Salah bug!)
+            c_afcon_no_opta = self.db.execute(
+                "INSERT INTO core.competitions(name, kind, tier) VALUES ('Coupe d’Afrique des nations 2021', 'international', 1) RETURNING id"
+            ).fetchone()[0]
+            ed_afcon = self.db.execute(
+                "INSERT INTO core.competition_seasons(competition_id, season_id) VALUES (%s, 2025) RETURNING id",
+                (c_afcon_no_opta,),
+            ).fetchone()[0]
+
+            # Competition 2: Copa del Rey with STALE opta provider_id -> fixture fallback MUST union alongside it!
+            self.db.execute("INSERT INTO core.countries(code, name_fr) VALUES ('ESP', 'Espagne') ON CONFLICT DO NOTHING")
+            c_cdr = self.db.execute(
+                "INSERT INTO core.competitions(name, country_code, kind, tier) VALUES ('Coupe du Roi', 'ESP', 'cup', 1) RETURNING id"
+            ).fetchone()[0]
+            self.db.execute(
+                "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('competition', 'opta', 'Stale_Copa_Key', %s, true)",
+                (c_cdr,),
+            )
+            ed_cdr = self.db.execute(
+                "INSERT INTO core.competition_seasons(competition_id, season_id) VALUES (%s, 2025) RETURNING id",
+                (c_cdr,),
+            ).fetchone()[0]
+
+            # Competition 3: Tunisian Ligue 1 (genuinely absent from opta-latest events_*.parquet -> MUST fail closed!)
+            c_tun = self.db.execute(
+                "INSERT INTO core.competitions(name, kind, tier) VALUES ('Tunisian Ligue 1', 'league', 3) RETURNING id"
+            ).fetchone()[0]
+            self.db.execute(
+                "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('competition', 'opta', 'Tunisian_Ligue_1', %s, true)",
+                (c_tun,),
+            )
+            ed_tun = self.db.execute(
+                "INSERT INTO core.competition_seasons(competition_id, season_id) VALUES (%s, 2025) RETURNING id",
+                (c_tun,),
+            ).fetchone()[0]
+
+            # Competition 4: Zero opta provider_ids + NULL/path-traversal competition in opta_fixtures -> MUST fail closed!
+            c_bad = self.db.execute(
+                "INSERT INTO core.competitions(name, kind, tier) VALUES ('Bad Comp Zero Opta', 'cup', 3) RETURNING id"
+            ).fetchone()[0]
+            ed_bad = self.db.execute(
+                "INSERT INTO core.competition_seasons(competition_id, season_id) VALUES (%s, 2025) RETURNING id",
+                (c_bad,),
+            ).fetchone()[0]
+
+            # Competition 5: Existing valid core.provider_ids='AFCON' (proves zero regression when opta_fixtures is missing/corrupt!)
+            c_afcon_with_opta = self.db.execute(
+                "INSERT INTO core.competitions(name, kind, tier) VALUES ('Africa Cup of Nations Linked', 'international', 1) RETURNING id"
+            ).fetchone()[0]
+            self.db.execute(
+                "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('competition', 'opta', 'AFCON', %s, true)",
+                (c_afcon_with_opta,),
+            )
+            ed_afcon_linked = self.db.execute(
+                "INSERT INTO core.competition_seasons(competition_id, season_id) VALUES (%s, 2025) RETURNING id",
+                (c_afcon_with_opta,),
+            ).fetchone()[0]
+
+            t_liv = self._mk_team("P2D Liverpool", "ENG", "ot_p2d_liv", pitch_key="t_p2d_liv")
+            t_opp = self._mk_team("P2D Arsenal", "ENG", "ot_p2d_ars", pitch_key="t_p2d_ars")
+            t_egy = self._mk_team("P2D Egypt", "EGY", "ot_p2d_egy", is_national=True)
+            t_zim = self._mk_team("P2D Zimbabwe", "ZIM", "ot_p2d_zim", is_national=True)
+            p_trez = self._mk_player("Trezeguet P2D", date(1994, 10, 1), "EGY", opta_key="op_p2d_trez")
+
+            def _seed_pair(tag, v_name, v_dob, h_name, h_dob, shirt_v, shirt_h, ed_j, omid_j, ev_ids, day_off):
+                pc = self._mk_player(
+                    v_name, v_dob, "EGY",
+                    pitch_key=f"p_p2d_{tag}_c", opta_key=f"op_p2d_{tag}_kh",
+                    tm_key=f"7200{day_off}", tm_name=v_name, tm_dob=v_dob,
+                    pa_names=(v_name,),
+                )
+                pd = self._mk_player(v_name, v_dob, "EGY", opta_key=f"op_p2d_{tag}_kv")
+                for k in range(3):
+                    m = self._mk_match(
+                        seed["ed_epl"], 2025, date(2025, 9, 1 + day_off * 3 + k),
+                        t_liv, t_opp, pitch_key=f"m_p2d_{tag}_{k}", opta_key=f"om_p2d_{tag}_{k}",
+                    )
+                    self.db.execute("INSERT INTO core.lineups(season_id, match_id, team_id, side, confirmed) VALUES (2025,%s,%s,'home',true),(2025,%s,%s,'away',true)", (m, t_liv, m, t_opp))
+                    for pid in (pc, pd):
+                        self.db.execute("INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (2025,%s,%s,%s,true,%s)", (m, t_liv, pid, shirt_v))
+                        self.db.execute("INSERT INTO core.player_match_stats(season_id, match_id, team_id, player_id, minutes_played) VALUES (2025,%s,%s,%s,90)", (m, t_liv, pid))
+                    self.db.execute("INSERT INTO core.opta_lineup_details(season_id, match_id, team_id, player_id, minutes_played) VALUES (2025,%s,%s,%s,90)", (m, t_liv, pd))
+                    _emit_lineup_match(pq_lu, f"om_p2d_{tag}_{k}", "ot_p2d_liv", "ot_p2d_ars", [(f"op_p2d_{tag}_kv", v_name, shirt_v, True, 90)])
+                # Pure match_actions Opta-owned joint match (needs_ma=True, needs_ev=False, needs_sh=False!)
+                mj = self._mk_match(ed_j, 2025, date(2025, 12, 10 + day_off), t_egy, t_zim, opta_key=omid_j, source="opta")
+                self.db.execute("INSERT INTO ops.family_provenance(match_id, family, provider) VALUES (%s,'summary','opta'),(%s,'events','opta'),(%s,'shots','opta'),(%s,'lineups','opta'),(%s,'player_stats','opta')", (mj,) * 5)
+                self.db.execute("INSERT INTO core.lineups(season_id, match_id, team_id, side, confirmed) VALUES (2025,%s,%s,'home',true),(2025,%s,%s,'away',true)", (mj, t_egy, mj, t_zim))
+                self.db.execute("INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (2025,%s,%s,%s,false,%s),(2025,%s,%s,%s,true,%s),(2025,%s,%s,%s,true,7)", (mj, t_egy, pc, shirt_h, mj, t_egy, pd, shirt_v, mj, t_egy, p_trez))
+                self.db.execute("INSERT INTO core.player_match_stats(season_id, match_id, team_id, player_id, minutes_played) VALUES (2025,%s,%s,%s,15),(2025,%s,%s,%s,75),(2025,%s,%s,%s,90)", (mj, t_egy, pc, mj, t_egy, pd, mj, t_egy, p_trez))
+                self.db.execute("INSERT INTO core.opta_lineup_details(season_id, match_id, team_id, player_id, minutes_played) VALUES (2025,%s,%s,%s,15),(2025,%s,%s,%s,75)", (mj, t_egy, pc, mj, t_egy, pd))
+                _emit_lineup_match(
+                    pq_lu, omid_j, "ot_p2d_egy", "ot_p2d_zim",
+                    [(f"op_p2d_{tag}_kh", h_name, shirt_h, False, 15), (f"op_p2d_{tag}_kv", v_name, shirt_v, True, 75), ("op_p2d_trez", "Trezeguet P2D", 7, True, 90)],
+                )
+                self.db.execute(
+                    """INSERT INTO core.match_actions(season_id, match_id, ordinal, event_id, team_id, player_id, type_code, period_code, minute, second, outcome_code, x, y)
+                       VALUES (2025,%s,0,%s,%s,%s,1,1,10,5,1,50.0,50.0),
+                              (2025,%s,1,%s,%s,%s,1,1,20,10,1,60.0,40.0),
+                              (2025,%s,2,%s,%s,%s,1,2,82,12,1,80.0,20.0)""",
+                    (mj, ev_ids[0], t_egy, p_trez, mj, ev_ids[1], t_egy, pc, mj, ev_ids[2], t_egy, pc),
+                )
+                return pc, pd, mj
+
+            p1_c, p1_d, m1 = _seed_pair("af", "Mohamed Salah", date(1992, 6, 15), "Salah Mohsen", date(1998, 9, 1), 11, 9, ed_afcon, "om_p2d_joint_afcon", (72001, 72002, 72003), 0)
+            p2_c, p2_d, m2 = _seed_pair("cdr", "Carlos Romero", date(1996, 4, 2), "Cesar Romero", date(1999, 7, 11), 12, 14, ed_cdr, "om_p2d_joint_cdr", (72101, 72102, 72103), 1)
+            p3_c, p3_d, m3 = _seed_pair("tun", "Youssef Msakni", date(1990, 10, 28), "Yassine Msakni", date(2001, 3, 5), 15, 16, ed_tun, "om_p2d_joint_tun", (72201, 72202, 72203), 2)
+            p4_c, p4_d, m4 = _seed_pair("bad", "Tarek Hamed", date(1988, 10, 24), "Tamer Hamed", date(2000, 8, 9), 17, 18, ed_bad, "om_p2d_joint_bad", (72301, 72302, 72303), 3)
+            p5_c, p5_d, m5 = _seed_pair("lnk", "Ahmed Hegazi", date(1991, 1, 25), "Adel Hegazi", date(2002, 2, 14), 19, 20, ed_afcon_linked, "om_p2d_joint_afcon_lnk", (72401, 72402, 72403), 4)
+
+        with tempfile.TemporaryDirectory() as td, psycopg.connect(DSN, autocommit=True) as calc_conn:
+            calc_conn.execute("SET ROLE vega_calc")
+            td_path = Path(td)
+            p_pl = _write_parquet(
+                td_path, "opta_players.parquet",
+                {
+                    "player_id": [
+                        "op_p2d_af_kh", "op_p2d_af_kv",
+                        "op_p2d_cdr_kh", "op_p2d_cdr_kv",
+                        "op_p2d_tun_kh", "op_p2d_tun_kv",
+                        "op_p2d_bad_kh", "op_p2d_bad_kv",
+                        "op_p2d_lnk_kh", "op_p2d_lnk_kv",
+                    ],
+                    "player_name": [
+                        "Salah Mohsen", "Mohamed Salah",
+                        "Cesar Romero", "Carlos Romero",
+                        "Yassine Msakni", "Youssef Msakni",
+                        "Tamer Hamed", "Tarek Hamed",
+                        "Adel Hegazi", "Ahmed Hegazi",
+                    ],
+                    "first_name": ["Salah", "Mohamed", "Cesar", "Carlos", "Yassine", "Youssef", "Tamer", "Tarek", "Adel", "Ahmed"],
+                    "last_name": ["Mohsen", "Salah", "Romero", "Romero", "Msakni", "Msakni", "Hamed", "Hamed", "Hegazi", "Hegazi"],
+                    "dob": [
+                        "1998-09-01", "1992-06-15",
+                        "1999-07-11", "1996-04-02",
+                        "2001-03-05", "1990-10-28",
+                        "2000-08-09", "1988-10-24",
+                        "2002-02-14", "1991-01-25",
+                    ],
+                    "nationality": ["Egypt"] * 10,
+                },
+            )
+            p_lu = _write_parquet(td_path, "opta_lineups.parquet", pq_lu)
+
+            def _write_actions(dest: Path, fname: str, omids_rows: list[tuple[str, str, int, int, int]]):
+                m_col, t_col, p_col, e_col, min_col = [], [], [], [], []
+                for omid, tag, e0, e1, e2 in omids_rows:
+                    m_col.extend([omid, omid, omid])
+                    t_col.extend(["ot_p2d_egy", "ot_p2d_egy", "ot_p2d_egy"])
+                    p_col.extend(["op_p2d_trez", f"op_p2d_{tag}_kv", f"op_p2d_{tag}_kh"])
+                    e_col.extend([float(e0), float(e1), float(e2)])
+                    min_col.extend([10.0, 20.0, 82.0])
+                n = len(m_col)
+                return _write_parquet(
+                    dest, fname,
+                    {
+                        "match_id": m_col,
+                        "team_id": t_col,
+                        "player_id": p_col,
+                        "event_id": e_col,
+                        "type_id": [1.0] * n,
+                        "period_id": [1.0] * n,
+                        "minute": min_col,
+                        "second": [5.0] * n,
+                        "outcome": [1.0] * n,
+                        "x": [50.0] * n,
+                        "y": [50.0] * n,
+                        "end_x": [55.0] * n,
+                        "end_y": [50.0] * n,
+                        "qualifier_json": ["{}"] * n,
+                    },
+                )
+
+            p_ev_afcon = _write_actions(
+                td_path, "events_AFCON.parquet",
+                [("om_p2d_joint_afcon", "af", 72001, 72002, 72003), ("om_p2d_joint_afcon_lnk", "lnk", 72401, 72402, 72403)],
+            )
+            p_ev_cdr = _write_actions(
+                td_path, "events_Copa_del_Rey.parquet",
+                [("om_p2d_joint_cdr", "cdr", 72101, 72102, 72103)],
+            )
+            # Deliberately NO events_Tunisian_Ligue_1.parquet!
+
+            # 1. Fail-closed checks when opta_fixtures.parquet is missing / corrupt / lacks 'competition' column:
+            #    Pair 5 (linked core.provider_ids='AFCON') MUST still resolve; Pairs 1..4 MUST fail closed without error!
+            for bad_case in ("missing", "corrupt", "no_comp_col"):
+                sub = td_path / f"case_{bad_case}"
+                sub.mkdir()
+                shutil.copy2(p_ev_afcon, sub / "events_AFCON.parquet")
+                shutil.copy2(p_ev_cdr, sub / "events_Copa_del_Rey.parquet")
+                if bad_case == "corrupt":
+                    (sub / "opta_fixtures.parquet").write_bytes(b"NOT_A_PARQUET_FILE")
+                elif bad_case == "no_comp_col":
+                    _write_parquet(sub, "opta_fixtures.parquet", {"match_id": ["om_p2d_joint_afcon"], "season": ["2025"]})
+                self.db.execute("SET ROLE vega_collect")
+                try:
+                    dry_bad = ownership.repair_player_ownership(
+                        self.db, calc_conn=calc_conn, opta_players_path=p_pl, opta_lineups_path=p_lu, scratch_dir=sub, dry_run=True,
+                    )
+                finally:
+                    self.db.execute("RESET ROLE")
+                self.assertEqual(dry_bad["hijacks_found"], 5, f"{bad_case}: {dry_bad}")
+                self.assertEqual(dry_bad["hijacks_joint_resolved_parquet"], 1, f"{bad_case} must keep core.provider_ids AFCON working: {dry_bad}")
+                self.assertEqual(dry_bad["hijacks_deferred_joint_facts"], 4, f"{bad_case} must fail closed on 0-provider_id pairs: {dry_bad}")
+
+            # 2. Write opta_fixtures.parquet with AFCON, spaced "Copa del Rey", Tunisian_Ligue_1, and malicious/NULL bad comp!
+            p_fx = _write_parquet(
+                td_path, "opta_fixtures.parquet",
+                {
+                    "match_id": ["om_p2d_joint_afcon", "om_p2d_joint_cdr", "om_p2d_joint_tun", "om_p2d_joint_bad", "om_p2d_joint_bad", "om_p2d_joint_bad", "om_p2d_unrelated"],
+                    "competition": ["AFCON", " Copa del Rey ", "Tunisian_Ligue_1", "../events_AFCON", None, "   ", "EPL"],
+                    "season": ["2025"] * 7,
+                },
+            )
+
+            # 2a. Remote opta-latest path (allow_remote=True via opta_players_path=None, opta_lineups_path=None):
+            #     verifies SINGLE release discovery for joint parquets, ephemeral download cleanup, and fail-closed on absent remote Tunisian_Ligue_1!
+            remote_scratch = td_path / "remote_scratch"
+            remote_scratch.mkdir()
+            remote_assets = [
+                {"release_tag": "opta-latest", "name": "opta_players.parquet", "url": "https://fake/opta_players.parquet"},
+                {"release_tag": "opta-latest", "name": "opta_lineups.parquet", "url": "https://fake/opta_lineups.parquet"},
+                {"release_tag": "opta-latest", "name": "opta_fixtures.parquet", "url": "https://fake/opta_fixtures.parquet"},
+                {"release_tag": "opta-latest", "name": "events_AFCON.parquet", "url": "https://fake/events_AFCON.parquet"},
+                {"release_tag": "opta-latest", "name": "events_Copa_del_Rey.parquet", "url": "https://fake/events_Copa_del_Rey.parquet"},
+                # events_Tunisian_Ligue_1.parquet intentionally absent from opta-latest release assets!
+            ]
+            local_asset_map = {
+                "opta_players.parquet": p_pl,
+                "opta_lineups.parquet": p_lu,
+                "opta_fixtures.parquet": p_fx,
+                "events_AFCON.parquet": p_ev_afcon,
+                "events_Copa_del_Rey.parquet": p_ev_cdr,
+            }
+            discover_calls = [0]
+            materialized_names: list[str] = []
+
+            def _fake_discover(token=None, releases=("opta-latest", "fbref-latest", "understat-latest")):
+                discover_calls[0] += 1
+                return [a for a in remote_assets if a["release_tag"] in releases]
+
+            def _fake_materialize(asset, scratch_dir, token=None):
+                materialized_names.append(asset["name"])
+                tmp_p = Path(scratch_dir) / f"opta-latest__{asset['name']}.tmp"
+                shutil.copy2(local_asset_map[asset["name"]], tmp_p)
+                return tmp_p, True
+
+            self.db.execute("SET ROLE vega_collect")
+            try:
+                with patch.object(ownership, "discover_github_assets", side_effect=_fake_discover), \
+                        patch.object(panna_sync, "_materialize_ephemeral", side_effect=_fake_materialize):
+                    dry_remote = ownership.repair_player_ownership(
+                        self.db, calc_conn=calc_conn, scratch_dir=remote_scratch, dry_run=True,
+                    )
+            finally:
+                self.db.execute("RESET ROLE")
+
+            self.assertEqual(dry_remote["hijacks_found"], 5, dry_remote)
+            self.assertEqual(dry_remote["hijacks_joint_resolved_parquet"], 3, f"Remote opta_fixtures fallback MUST unblock AFCON + Copa del Rey + linked AFCON: {dry_remote}")
+            self.assertEqual(dry_remote["hijacks_deferred_joint_facts"], 2, f"Tunisian_Ligue_1 + bad comp MUST fail closed: {dry_remote}")
+            self.assertIn("opta_fixtures.parquet", materialized_names)
+            self.assertIn("events_AFCON.parquet", materialized_names)
+            self.assertIn("events_Copa_del_Rey.parquet", materialized_names)
+            # 2 calls upfront (opta_players + opta_lineups via _materialize_asset_if_needed) + AT MOST 1 shared call for fixtures + events!
+            self.assertLessEqual(discover_calls[0], 3, f"Joint parquets must share opta-latest discovery cache (got {discover_calls[0]} calls)")
+            self.assertEqual(list(remote_scratch.iterdir()), [], "All ephemeral downloaded parquets MUST be unlinked after scan")
+
+            # 2b. Verify int64 & double-encoded float64 match_id + weird/NULL/control-char competition handling in _scan_opta_fixtures_comp_codes!
+            p_fx_int = td_path / "fx_int.parquet"
+            pq.write_table(
+                pa.table({
+                    "match_id": pa.array([90012345, 90012346, 90012347, 90012348], type=pa.int64()),
+                    "competition": pa.array(["AFCON", "DFB-Pokal", "a\nb", "../bad"]),
+                }),
+                p_fx_int,
+            )
+            self.assertEqual(
+                ownership._scan_opta_fixtures_comp_codes(p_fx_int, {"90012345", "90012346", "90012347", "90012348"}),
+                {"90012345": ["AFCON"], "90012346": ["DFB_Pokal"]},
+            )
+            p_fx_dbl = td_path / "fx_dbl.parquet"
+            pq.write_table(
+                pa.table({
+                    "match_id": pa.array([90012345.0, float("nan")], type=pa.float64()),
+                    "competition": pa.array(["Intl_Friendlies", "AFCON"]),
+                }),
+                p_fx_dbl,
+            )
+            self.assertEqual(
+                ownership._scan_opta_fixtures_comp_codes(p_fx_dbl, {"90012345"}),
+                {"90012345": ["Intl_Friendlies"]},
+            )
+
+            # 3. Live apply with local scratch_dir (containing opta_fixtures.parquet + events_AFCON + events_Copa_del_Rey):
+            self.db.execute("SET ROLE vega_collect")
+            try:
+                res = ownership.repair_player_ownership(
+                    self.db, calc_conn=calc_conn, opta_players_path=p_pl, opta_lineups_path=p_lu, scratch_dir=td_path, dry_run=False,
+                )
+            finally:
+                self.db.execute("RESET ROLE")
+
+            self.assertEqual(res["hijacks_repaired"], 3, res)
+            self.assertEqual(res["hijacks_joint_resolved_parquet"], 3, res)
+            self.assertEqual(res["hijacks_deferred_joint_facts"], 2, res)
+
+            # Pair 1 (Salah AFCON, 0 opta provider_ids on competition): repaired & exact match_actions attribution!
+            h1_pid = self.db.execute("SELECT entity_id FROM core.provider_ids WHERE entity_type='player' AND provider='opta' AND provider_key='op_p2d_af_kh' AND is_current").fetchone()[0]
+            self.assertNotEqual(h1_pid, p1_c)
+            self.assertEqual(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (p1_d,)).fetchone()[0], p1_c)
+            self.assertEqual(
+                self.db.execute("SELECT event_id, player_id FROM core.match_actions WHERE season_id=2025 AND match_id=%s ORDER BY event_id", (m1,)).fetchall(),
+                [(72001, p_trez), (72002, p1_c), (72003, h1_pid)],
+            )
+
+            # Pair 2 (Copa del Rey, stale provider_id unioned with normalized "Copa del Rey" -> "Copa_del_Rey"): repaired!
+            h2_pid = self.db.execute("SELECT entity_id FROM core.provider_ids WHERE entity_type='player' AND provider='opta' AND provider_key='op_p2d_cdr_kh' AND is_current").fetchone()[0]
+            self.assertNotEqual(h2_pid, p2_c)
+            self.assertEqual(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (p2_d,)).fetchone()[0], p2_c)
+            self.assertEqual(
+                self.db.execute("SELECT event_id, player_id FROM core.match_actions WHERE season_id=2025 AND match_id=%s ORDER BY event_id", (m2,)).fetchall(),
+                [(72101, p_trez), (72102, p2_c), (72103, h2_pid)],
+            )
+
+            # Pair 3 (Tunisian_Ligue_1 absent from release assets) & Pair 4 (malicious/NULL comp): strictly fail-closed!
+            self.assertIsNone(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (p3_d,)).fetchone()[0])
+            self.assertIsNone(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (p4_d,)).fetchone()[0])
+            self.assertEqual(
+                self.db.execute("SELECT event_id, player_id FROM core.match_actions WHERE season_id=2025 AND match_id=%s ORDER BY event_id", (m3,)).fetchall(),
+                [(72201, p_trez), (72202, p3_c), (72203, p3_c)],
+            )
+            self.assertEqual(
+                self.db.execute("SELECT event_id, player_id FROM core.match_actions WHERE season_id=2025 AND match_id=%s ORDER BY event_id", (m4,)).fetchall(),
+                [(72301, p_trez), (72302, p4_c), (72303, p4_c)],
+            )
+            self.assertEqual(
+                self.db.execute("SELECT count(*) FROM ops.identity_review WHERE reason='UNSEPARABLE_JOINT_MATCH_FACTS' AND context LIKE '%missing_actions_parquet%'").fetchone()[0],
+                2,
+                "Tunisian_Ligue_1 and bad-comp pairs MUST record missing_actions_parquet deferral reviews",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
