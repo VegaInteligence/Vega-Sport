@@ -12,7 +12,9 @@ Each round:
 2. track: discover upcoming / in-play fixtures (zero HTTP for PitchAPI) and refresh all
    tracked matches by stable internal `match_id` every 60 s (including key rotation
    partition migration and competition eligibility checks);
-3. follow: poll due matches (wave-by-wave bounded 4-worker HTTP pool for PitchAPI),
+3. follow: keep a push stream open for eligible PitchAPI matches (GH #360 / VI-192) and poll the
+   others (wave-by-wave bounded 4-worker HTTP pool), applying each stream frame and each completed
+   poll the moment it arrives (between rounds too: the idle wait wakes on input),
    enforce freshness monotonicity with durable watermarks, reconcile events onto a
    durable per-match `seq` ledger (zero fabricated VAR cancellations, persisted
    unresolved score drops, tombstone removal), merge team stats non-destructively,
@@ -29,6 +31,7 @@ Each round:
 import argparse
 from datetime import datetime, timedelta, timezone
 import hashlib
+import inspect
 import json
 import os
 import signal
@@ -70,7 +73,7 @@ STATE_FIELDS = ("status", "minute", "minute_added", "period", "home_score", "awa
 EVENT_FIELDS = ("event_type", "minute", "minute_added", "period", "team_id", "player_id", "related_player_id", "player_name", "is_cancelled")
 PUBLIC_EVENT_FIELDS = ("seq", "revision", "event_type", "minute", "minute_added", "period", "team_id", "player_id", "related_player_id", "player_name", "is_cancelled")
 PUBLIC_STAT_FIELDS = ("team_id", "revision", *TEAM_STATS)
-_WATERMARK_NEWEST_KEYS = ("last_fetched_at", "last_fresh_at", "last_live_contact_at", "last_contact_at", "last_polled_at")
+_WATERMARK_NEWEST_KEYS = ("last_fetched_at", "last_fresh_at", "last_live_contact_at", "last_contact_at", "last_polled_at", "last_stream_open_at")
 _META_CACHE_KEYS = ("home_canon_id", "away_canon_id", "core_source", "is_neutral", "is_current_season", "core_status")
 _DEFAULT_PLAYER = player
 
@@ -166,6 +169,18 @@ def _elapsed_minute(minute, added=None):
     if minute is None:
         return None
     return int(minute) + int(added or 0)
+
+
+def _supported_kwargs(fn, candidates):
+    """The keyword arguments `fn` declares, out of `candidates` (all of them for **kwargs). Optional adapter arguments
+    are chosen from the signature, never by retrying after a TypeError, which a callback bug could raise (PL-32)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(candidates)
+    return {k: v for k, v in candidates.items() if k in params}
 
 
 def _public_event(item):
@@ -363,6 +378,8 @@ class Ingestor:
         self._last_track_at = None
         self._has_ingestor_lease = False
         self._leased_matches = set()
+        self._stream_lease_at = {}  # match -> last lease renewal made for its stream frames
+        self._stream_round_requested = False
         self.stop_reason = None
         if hasattr(self.adapter, "set_context"):
             self.adapter.set_context(conn=self.conn, store=self.store, clock=self.clock, log=self.log)
@@ -411,6 +428,25 @@ class Ingestor:
             return False
         ok = self._persist_watermarks(state, {"last_polled_at": _iso(dispatch_now)}, dispatch_now)
         return ok is not False
+
+    def _mark_stream_dispatched(self, state, dispatch_now):
+        """The fenced dispatch of a stream open (PL-33): `last_stream_open_at`, its own restart-safe 10 s floor."""
+        if self._should_stop(dispatch_now):
+            return False
+        ok = self._persist_watermarks(state, {"last_stream_open_at": _iso(dispatch_now)}, dispatch_now)
+        return ok is not False
+
+    def _prepare_dispatch(self, state):
+        """Take the match lease and reload its state before a dispatch (poll or stream open); None if another owner holds it."""
+        match = state["match"]
+        leased_at = self.clock()
+        if not self._lease_match(match, leased_at):
+            return None
+        loaded = self.store.get_state(match) or dict(state)
+        fresh_state = _merge_state_cache(loaded, state)
+        self._states_cache[match] = fresh_state
+        self._stream_lease_at[match] = leased_at
+        return fresh_state
 
     def _fenced_kwargs(self, state=None, now=None, prev_revision=None):
         fenced = self._has_ingestor_lease or isinstance(self.store, DynamoStore) or (state is not None and state.get("lease_owner") is not None)
@@ -1134,6 +1170,7 @@ class Ingestor:
     def step(self):
         """One round. Returns False when another ingestor holds the lease, stop is requested,
         or nothing remains to follow/hand over (--until-idle)."""
+        self._stream_round_requested = False
         now = self.clock()
         if self._should_stop(now):
             return False
@@ -1143,6 +1180,8 @@ class Ingestor:
         # Astra P1-05: always drain any completed prior-round futures so control signals are never delayed!
         if hasattr(self.adapter, "drain_inflight"):
             self.adapter.drain_inflight()
+        # Frames that arrived since the last wake are applied before anything else of the round (PL-33).
+        self._service_streams(now)
 
         states = self._get_states(now)
         tracked_this_round = False
@@ -1166,6 +1205,8 @@ class Ingestor:
         states = list(self._states_cache.values())
         busy = False
         active_states = [s for s in states if s["expires_at"] > now.timestamp() and not s.get("replaced_by")]
+        # Streams first: a match whose stream opens this round is not polled by REST in it (PL-33, PL-38).
+        self._sync_streams(active_states, now)
         active_in_play, probe_overhead, workload_extra, reserved_rpm = self._compute_workload(active_states, now)
 
         due_items = []
@@ -1202,10 +1243,8 @@ class Ingestor:
                 if self._needs_polling(state, now):
                     busy = True
                     if self._adapter_poll_due(state, now, active_in_play=active_in_play, probe_overhead=probe_overhead, **workload_extra):
-                        if self._lease_match(match, self.clock()):
-                            loaded = self.store.get_state(match) or dict(state)
-                            fresh_state = _merge_state_cache(loaded, state)
-                            self._states_cache[match] = fresh_state
+                        fresh_state = self._prepare_dispatch(state)
+                        if fresh_state is not None:
                             due_items.append(fresh_state)
                 else:
                     # If span expired naturally without terminal status, mark forced_finish=True before hand_over.
@@ -1259,16 +1298,20 @@ class Ingestor:
                     self._renew_ingestor_lease()
                     return not self._should_stop()
 
-                try:
-                    batch_results = self.adapter.poll_batch(
-                        pairs,
-                        now,
-                        on_wave=_on_wave,
-                        on_dispatch=self._mark_dispatched,
-                        reserved_rpm=reserved_rpm,
-                    )
-                except TypeError:
-                    batch_results = self.adapter.poll_batch(pairs, now, on_wave=_on_wave, on_dispatch=self._mark_dispatched)
+                # Optional arguments by signature, never by a TypeError retry: a callback bug must not re-run the
+                # batch (duplicate dispatch, RPM debit and quota charge, PL-32). With on_result each completed poll
+                # is applied at once (PL-31); results an older adapter returns are applied below as before.
+                batch_kwargs = _supported_kwargs(
+                    self.adapter.poll_batch,
+                    {
+                        "on_wave": _on_wave,
+                        "on_dispatch": self._mark_dispatched,
+                        "reserved_rpm": reserved_rpm,
+                        "on_result": self._on_rest_result,
+                        "on_input": self._poll_input,
+                    },
+                )
+                batch_results = self.adapter.poll_batch(pairs, now, **batch_kwargs)
                 for st, snap, err in batch_results:
                     self._renew_ingestor_lease()
                     if self._should_stop():
@@ -1348,6 +1391,192 @@ class Ingestor:
                 busy = True
 
         return busy
+
+    # --- Immediate application and push streams (FAILURE_MODES.md PL-31..PL-46) ---------------------------------------
+
+    def _sync_streams(self, active_states, now):
+        fn = getattr(self.adapter, "sync_streams", None)
+        if fn is None:
+            return 0
+        pairs = [
+            (s, self._fixture_of(s))
+            for s in active_states
+            if s.get("staging") is not True and not _is_incomplete_rotation_dest(s) and self._needs_polling(s, now)
+        ]
+        return fn(pairs, now, prepare=self._prepare_dispatch, on_dispatch=self._mark_stream_dispatched)
+
+    def _service_streams(self, now=None):
+        """Apply what the streams delivered (main thread). True when a stream ended or failed (run a round now)."""
+        fn = getattr(self.adapter, "service_streams", None)
+        if fn is None or self._should_stop():
+            return False
+        return bool(fn(now or self.clock(), on_snapshot=self._on_stream_snapshot, on_lease_check=self._on_stream_lease_check))
+
+    def _poll_input(self):
+        """poll_batch's wake hook: stream frames are applied while REST fetches are still running (PL-43)."""
+        if self._service_streams():
+            self._stream_round_requested = True
+        return not self._should_stop()
+
+    def _stream_target(self, match, key, now):
+        """The latest state a frame of provider key `key` applies to, under this owner's match lease; None when the
+        match no longer takes frames (rotated, retired, out of scope, handed over, finalized, expired, staging)."""
+        def takes_frames(st):
+            return not (
+                st.get("provider_match") != key
+                or st.get("replaced_by")
+                or st.get("staging") is True
+                or _is_incomplete_rotation_dest(st)
+                or st.get("expires_at", 0) <= now.timestamp()
+                or not self._needs_polling(st, now)
+            )
+
+        state = self._states_cache.get(match)
+        if state is None:
+            state = self.store.get_state(match)
+            if state is None:
+                return None
+            self._states_cache[match] = state
+        if not takes_frames(state):
+            return None
+        last = self._stream_lease_at.get(match)
+        if last is None or last > now or (now - last).total_seconds() >= LEASE_RENEW_INTERVAL:
+            if not self._lease_match(match, now):
+                return None
+            loaded = self.store.get_state(match)
+            if loaded is None:
+                self._evict_match(match)
+                return None
+            state = _merge_state_cache(loaded, state)
+            self._states_cache[match] = state
+            self._stream_lease_at[match] = now
+            if not takes_frames(state):
+                return None
+        return state
+
+    def _on_stream_snapshot(self, match, key, snap, err, meta):
+        self._renew_ingestor_lease()
+        now = self.clock()
+        if self._should_stop(now):
+            return False
+        if err is not None:
+            self.log(f"live provider={self.adapter.name} fixture={key} via=stream error={err}")
+            return True
+        try:
+            state = self._stream_target(match, key, now)
+            if state is None or (meta.get("generation") is not None and meta["generation"] != state.get("generation")):
+                return "drop"
+            self._apply_timed(state, snap, now, meta, via_stream=True)
+        except MatchFenceError:
+            self._evict_match(match)
+            self._stream_lease_at.pop(match, None)
+            self.log(f"live provider={self.adapter.name} match={match} outcome=match_fence_deferred scope=stream")
+        except psycopg.errors.QueryCanceled:
+            self._unwind_conn()
+            self.log(f"live provider={self.adapter.name} match={match} outcome=db_query_timeout scope=stream")
+        return True
+
+    def _on_stream_lease_check(self, match, key):
+        """Keep the match lease current without treating socket traffic as provider data."""
+        self._renew_ingestor_lease()
+        now = self.clock()
+        if self._should_stop(now):
+            return False
+        try:
+            if self._stream_target(match, key, now) is None:
+                return "drop"
+        except MatchFenceError:
+            self._evict_match(match)
+            self._stream_lease_at.pop(match, None)
+            return "drop"
+        return True
+
+    def _on_rest_result(self, state, snap, err, meta):
+        """One completed poll, applied as soon as it is processed instead of after the whole round (PL-31)."""
+        self._renew_ingestor_lease()
+        if self._should_stop():
+            return False
+        if err is not None:
+            if isinstance(err, (LiveError, ValueError, TypeError, psycopg.errors.QueryCanceled)):
+                self.log(f"live provider={self.adapter.name} fixture={state['provider_match']} error={err}")
+                return True
+            raise err
+        if snap is None:
+            return True
+        confirmation = (meta or {}).get("stream_confirmation")
+        if confirmation is not None and not self._poll_input():
+            return False
+        # The latest cached state of the match (normally the dispatched one; newer if a stream frame landed meanwhile).
+        target = self._states_cache.get(state["match"]) or self.store.get_state(state["match"])
+        if target is None or target.get("provider_match") != state.get("provider_match"):
+            return True
+        if (target.get("generation") != state.get("generation") or target.get("replaced_by")
+                or target.get("out_of_scope") or target.get("key_retired") or target.get("core_complete_at")
+                or target.get("live_finalized")):
+            return True
+        if target.get("revision") != state.get("revision") and snap.fetched_at is None:
+            return True
+        try:
+            revision = target.get("revision")
+            self._apply_timed(target, snap, self.clock(), meta, via_stream=False)
+            if (confirmation is not None and target.get("revision") != revision
+                    and snap.is_live and not snap.is_stale and snap.fetched_at is not None
+                    and not target.get("live_finalized")):
+                self.adapter.record_rest_change(state["provider_match"], confirmation, snap, self.clock())
+        except MatchFenceError:
+            self._evict_match(state["match"])
+            self.log(f"live provider={self.adapter.name} match={state['match']} outcome=match_fence_deferred scope=apply")
+        except psycopg.errors.QueryCanceled:
+            self._unwind_conn()
+            self.log(f"live provider={self.adapter.name} match={state['match']} outcome=db_query_timeout scope=apply")
+        return True
+
+    def _apply_timed(self, state, snap, now, meta, *, via_stream):
+        """_apply_snapshot, then one line per committed revision dating it three ways (PL-45): the provider's
+        fetched_at, our receipt (frame read / response completed) and the commit readers can see."""
+        committed = self._apply_snapshot(state, snap, now, via_stream=via_stream)
+        if committed is None:
+            return
+        received = (meta or {}).get("received_at")
+        fetched = snap.fetched_at
+        to_receipt = round((received - fetched).total_seconds() * 1000) if received and fetched else "-"
+        to_commit = max(0, round((committed - received).total_seconds() * 1000)) if received else "-"
+        self.log(
+            f"live provider={self.adapter.name} match={state['match']} outcome=applied "
+            f"via={'stream' if via_stream else 'rest'} revision={state.get('revision')} "
+            f"fetched_at={_iso(fetched) if fetched is not None else '-'} received_at={_iso(received) if received else '-'} "
+            f"committed_at={_iso(committed)} provider_to_receipt_ms={to_receipt} receipt_to_commit_ms={to_commit}"
+        )
+
+    def idle(self, seconds, stop=None):
+        """Wait up to `seconds` between rounds, applying stream frames and completed fetches as they arrive (PL-43).
+        Returns True when the next round should start now (a stream ended or failed), False otherwise."""
+        if self._stream_round_requested:
+            self._stream_round_requested = False
+            return True
+        deadline = time.monotonic() + max(0.0, float(seconds))
+        wait = getattr(self.adapter, "wait_for_input", None)
+        stream_due = getattr(self.adapter, "next_stream_deadline", None)
+        while True:
+            if (stop is not None and stop()) or self._should_stop():
+                return False
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            if wait is None:
+                time.sleep(min(0.5, left))
+                continue
+            if wait(min(0.5, left)):
+                if hasattr(self.adapter, "drain_inflight"):
+                    self.adapter.drain_inflight()
+                if self._service_streams():
+                    return True
+            elif stream_due is not None:
+                # No input, but a stream deadline (open, first frame, quiet-stream freshness) may have come due.
+                now = self.clock()
+                due = stream_due(now)
+                if due is not None and due <= now and self._service_streams(now):
+                    return True
 
     def _fixture_of(self, state):
         return Fixture(
@@ -1506,10 +1735,9 @@ class Ingestor:
     def follow(self, state, now):
         fixture = self._fixture_of(state)
         try:
-            try:
-                snap = self.adapter.poll(fixture, on_dispatch=lambda ts: self._mark_dispatched(state, ts))
-            except TypeError:
-                snap = self.adapter.poll(fixture)
+            # By signature, not by a TypeError retry that would re-poll without the fence (PL-32).
+            kwargs = _supported_kwargs(self.adapter.poll, {"on_dispatch": lambda ts: self._mark_dispatched(state, ts)})
+            snap = self.adapter.poll(fixture, **kwargs)
         except LiveError as error:
             self.log(f"live provider={self.adapter.name} fixture={fixture.key} error={error}")
             return
@@ -1944,7 +2172,7 @@ class Ingestor:
         next_drops = pending_drops if any(pending_drops.values()) else None
         return mutated, soft_removed, next_drops, next_seq
 
-    def _apply_snapshot(self, state, snap, now):
+    def _apply_snapshot(self, state, snap, now, *, via_stream=False):
         if self._should_stop(now):
             return
         match = state["match"]
@@ -1953,11 +2181,10 @@ class Ingestor:
         prev_fetched = _when(state.get("last_fetched_at"))
         gen = int(state.get("generation", 0) or 0)
 
-        # Always compute contact/poll watermarks.
-        wm_updates = {
-            "last_polled_at": _iso(now),
-            "last_contact_at": _iso(now),
-        }
+        # Always compute contact/poll watermarks (a pushed frame is contact, not a poll: last_polled_at is REST-only).
+        wm_updates = {"last_contact_at": _iso(now)}
+        if not via_stream:
+            wm_updates["last_polled_at"] = _iso(now)
         if snap.is_live:
             wm_updates["last_live_contact_at"] = _iso(now)
 
@@ -2189,6 +2416,7 @@ class Ingestor:
         except _StopWriteError:
             self._evict_match(match)
             return
+        committed_at = datetime.now(timezone.utc)
         for k in ("staging", "rotation_pending", "staging_generation", "staging_manifest", "staging_chunks", "staging_completed_chunks", "staging_backup_key"):
             candidate.pop(k, None)
         state.clear()
@@ -2208,7 +2436,7 @@ class Ingestor:
 
         # Service schedule guard / SIGTERM right before public broadcast (P1-03, P1-09).
         if self._should_stop():
-            return
+            return committed_at
 
         # Public WebSocket broadcast using strict explicit allowlist with revision-stamped delta items (Astra P2-06, P2-08).
         message = {"match": match, "revision": revision, "state": {**fresh, "finished_at": state.get("finished_at")}}
@@ -2218,6 +2446,7 @@ class Ingestor:
         if delta_stats:
             message["stats"] = [_public_stat(s) for s in delta_stats]
         self._publish_with_aliases(state, [message])
+        return committed_at
 
     def _publish_with_aliases(self, state, messages):
         match = state["match"]
@@ -2489,6 +2718,11 @@ class Ingestor:
                 due = self._adapter_next_poll_at(s, now, active_in_play=active_in_play, probe_overhead=probe_overhead, **workload_extra)
                 if due is not None:
                     candidates.append(max(1.0, (due - now).total_seconds()))
+        stream_due = getattr(self.adapter, "next_stream_deadline", None)
+        if stream_due is not None:
+            due = stream_due(now)
+            if due is not None:
+                candidates.append(max(1.0, (due - now).total_seconds()))
         return max(1.0, min(15.0, min(candidates)))
 
 
@@ -2583,10 +2817,13 @@ def main(
                 ("V2_LIVE_MAX_RPM", "max_rpm"),
                 ("V2_LIVE_DAILY_BUDGET", "daily_budget"),
                 ("V2_LIVE_QUOTA_RESERVE", "quota_reserve"),
+                ("V2_LIVE_STREAM", "stream_mode"),
             ):
                 if env_key in environ and environ[env_key] != "":
                     adapter_env_kwargs[kw_name] = environ[env_key]
         adapter = ReplayAdapter(args.replay) if args.replay else ADAPTERS[name](stop=lambda: stop_requested[0], **adapter_env_kwargs)
+        if args.once and not args.replay and name == "pitchapi" and hasattr(adapter, "stream_mode"):
+            adapter.stream_mode = "off"  # one round must receive its snapshot before it exits
 
         while not stop_requested[0]:
             try:
@@ -2610,6 +2847,10 @@ def main(
                 busy = ingestor.step()
                 disconnect_since = None
                 store_err_since = None
+                if not ingestor.stop_reason and not args.once and not (args.until_idle and not busy):
+                    # Between rounds, stream frames and completed fetches are applied as they arrive (PL-43);
+                    # a stream that ends or fails starts the next round at once.
+                    ingestor.idle(ingestor.next_sleep_seconds(args.interval), stop=lambda: stop_requested[0])
             except AuthFailedError as err:
                 print(f"live owner={owner} outcome=auth_failed code={err.code}", flush=True)
                 exit_code = 3
@@ -2683,11 +2924,6 @@ def main(
             if args.once or (args.until_idle and not busy):
                 print(f"live owner={owner} outcome=stopped", flush=True)
                 break
-
-            sleep_for = ingestor.next_sleep_seconds(args.interval)
-            deadline = time.monotonic() + sleep_for
-            while not stop_requested[0] and time.monotonic() < deadline:
-                time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
     finally:
         if adapter is not None:
             try:

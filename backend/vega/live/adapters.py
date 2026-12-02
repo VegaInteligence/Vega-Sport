@@ -3,7 +3,8 @@ le reste du circuit ne change pas si on en change").
 
 Adapters:
 - `replay`: plays a recorded feed, for tests and dry runs of the whole circuit;
-- `pitchapi`: polls PitchAPI `GET /v1/matches/{id}/live` (GH #348 / VI-191).
+- `pitchapi`: PitchAPI's push stream `GET /v1/matches/{id}/live/stream` when the plan has it (GH #360 / VI-192),
+  polls of `GET /v1/matches/{id}/live` otherwise and as its fallback (GH #348 / VI-191).
 """
 
 from datetime import datetime

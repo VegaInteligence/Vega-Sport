@@ -207,7 +207,7 @@ def git_changed(git_dir, base, target):
 LIVE_DEFAULTS = (
     ("live_provider", "deployed_live_provider", "", "LIVE_PROVIDER"),
     ("live_exposure", "deployed_live_exposure", "off", "LIVE_EXPOSURE"),
-    ("live_poll_interval", "deployed_live_poll_interval", "15", "LIVE_POLL_INTERVAL"),
+    ("live_poll_interval", "deployed_live_poll_interval", "10", "LIVE_POLL_INTERVAL"),
     ("live_max_rpm", "deployed_live_max_rpm", "50", "LIVE_MAX_RPM"),
     ("live_daily_budget", "deployed_live_daily_budget", "4000", "LIVE_DAILY_BUDGET"),
     ("live_quota_reserve", "deployed_live_quota_reserve", "3000", "LIVE_QUOTA_RESERVE"),
