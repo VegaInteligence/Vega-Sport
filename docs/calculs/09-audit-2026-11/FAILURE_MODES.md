@@ -6688,3 +6688,40 @@ disposable base (`test_models.py`). The 2 December integration run verified both
 - The home goals of `draw_score` are a Poisson count whenever no correction is held at zero: in the rows of 0 and 1
   home goal, what one score loses the other gains, so each row of the grid weighs its Poisson term. Only the case held at zero (91m's fourth) goes
   through the renormalised grid (`_draw_held`).
+
+
+## Projections à 10 000 rejeux au-dessus de forecast-v3 (PR #248)
+
+| Situation | Résultat attendu |
+|---|---|
+| Le worker passe de 1 000 à 10 000 rejeux | La publication expose le nombre exécuté, et toutes les places restent normalisées |
+| Le championnat utilise les tirages vectorisés | Aux mêmes deux uniformes, mêmes scores que la référence scalaire forecast-v3, y compris les petites cases corrigées par rho et les corrections écrêtées |
+| Les uniformes arrivent près du haut de la loi | Les scores conservent le plafond de la grille |
+| Un match est ajouté ou retiré | Les tirages des autres matchs et des clubs restent attachés à leur clé |
+| Le rapport club affiche une projection | Le nombre de rejeux vient de cette projection et s'affiche dans la langue du rapport |
+| Le nombre de rejeux manque dans une ancienne réponse | Le rapport peut afficher les autres données de projection avec un nombre inconnu |
+| La projection est rejouée sur la capture Premier League et un scénario UEFA | Mesurer sur un cœur la durée avant et après. Conserver les hypothèses, le nombre de clubs et de matchs et les résultats normalisés |
+
+La correction de la loi des scores, des calendriers et de l'Elo manquant relève de
+forecast-v3. Les règles de prolongation et le réglage de dispersion sont repris
+tels qu'ils fonctionnent sur cette base.
+
+Les rejeux groupés d'un championnat lisent les générateurs de forecast-v3 (un par club, un par match, mêmes noms),
+dans l'ordre où `_replays` les lit ; numpy ne fait que les calculs. À nombre de rejeux égal, un championnat donne donc
+la projection de forecast-v3, nombre pour nombre. 91k, 91l et 91q, réglés sur les 1 000 rejeux par défaut, les
+demandent désormais explicitement : leurs seuils gardent leur sens et leurs valeurs.
+
+Tests écrits avant le code (`backend/tests/test_forecast.py`, classe `ProjectionReplays248Test`, sauf mention) :
+
+| Test | Situation | Attendu | Avant le code |
+|---|---|---|---|
+| `test_p248_default_worker_replay_count` | Le nombre par défaut | 10 000 | rouge : 1 000 |
+| `test_p248_vector_scores_follow_the_scalar_v3_law` | Tirages groupés et `draw_score` aux mêmes uniformes | Mêmes scores, corrections écrêtées et plafond compris | rouge : pas de `_draw_scores` |
+| `test_p248_a_league_s_replays_are_the_v3_replays_of_the_same_seeded_inputs` | Six clubs (un sans match restant, deux à égalité, un match joué deux fois au même endroit), ρ −0,03 puis −0,2 avec une correction écrêtée, nombre par défaut | La projection de `_replays` (forecast-v3) à 10 000 rejeux, mêmes entrées et même graine ; chaque club et chaque place somment à 1 | rouge : 1 000 rejeux par défaut |
+| `test_p248_a_match_played_elsewhere_leaves_the_other_clubs_points` | Un match joué entre deux clubs qui n'ont plus d'autre match | Les points moyens des autres clubs, exactement les mêmes | vert (garde-fou : forecast-v3 a déjà des tirages par clé) ; rouge sur un mutant à générateur unique |
+| `test_p248_another_process_gives_the_same_answer` | Deux processus, `PYTHONHASHSEED` différents | La même projection | vert (garde-fou) ; rouge sur un mutant qui nomme les générateurs par `hash()` |
+| `test_p248_numpy_is_pinned_once_beside_the_worker_s_pins` | `backend/requirements.txt` | `numpy==` une fois ; psycopg, boto3, urllib3 et pyarrow toujours épinglés | rouge : pas de numpy |
+| `test_models.py`, projection du championnat de la base | L'API publie le nombre de rejeux | 10 000 ; chaque part publiée est un nombre entier de ces rejeux, pas toutes de 1 000 | rouge : 1 000 |
+| `tests/report-data.test.mjs` | `outlook.replays` | Lu dans `projection.model.replays` ; `null` sans lui | rouge : absent |
+| `tests/report-cards.test.mjs` | Sous-titre de la carte « La fin de saison » | Ce nombre au format de la langue du rapport (« 10 000 », « 10,000 », « 10.000 ») ; « — » quand il manque, jamais « 1 000 » | rouge : « 1 000 » écrit en dur |
+| `test_p248_probable_lineups_do_not_load_numpy` | Import de `vega.probable` dans un processus neuf | NumPy reste non chargé | rouge avant l’import dans les chemins vectorisés |

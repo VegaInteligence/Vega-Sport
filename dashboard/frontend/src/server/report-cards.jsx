@@ -409,7 +409,7 @@ function clubCard(r, n, images, lang = "fr") {
     const o = r.outlook;
     if (!o) return <Frame report={r} n={n} lang={lang}><Empty text={copy.noProjection} /></Frame>;
     return (
-      <Frame report={r} n={n} lang={lang} subtitle={cardFormat(copy.simsSub, { league: c.league, played: o.played })}>
+      <Frame report={r} n={n} lang={lang} subtitle={cardFormat(copy.simsSub, { league: c.league, played: o.played, replays: num(o.replays) })}>
         <Tiles width={452} items={[
           { label: copy.projectedPoints, value: num(o.projectedPoints, 0), sub: cardFormat(copy.ptsRankSub, { points: o.points, position: o.position }) },
           { label: copy.champion, value: chance(o.title, lang), color: ACCENT },

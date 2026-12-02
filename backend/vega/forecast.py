@@ -25,6 +25,11 @@ the replays, not the forecast of a match:
   what changed, not with every draw after it;
 - a league one of whose clubs still to play has no strength is not projected.
 
+Every projection is replayed SIMULATIONS = 10 000 times since PR #248 (2 December 2026; 1 000 before). A league's
+replays are drawn and ranked for all replays at once (_league_replays, numpy) from the generators _replays reads, in
+the order it reads them: the same replays, the same projection. A cup's league phase and bracket, a knockout cup and
+the Nations League keep their code.
+
 Version 2 adds a club's recent form to its strength for the matches about to be played:
   Δ' = Δ + F_xG × (x_home − x_away) + F_luck × (l_home − l_away)
 x is a club's mean xG difference over its last FORM_MATCHES matches, l the mean of its
@@ -50,6 +55,7 @@ from datetime import date, timedelta
 from math import exp, log, sqrt
 import random
 
+
 from .power import ELO_HOME, fit_poisson
 
 MODEL_VERSION = "forecast-v3"
@@ -58,7 +64,7 @@ FORM_MIN = 5  # of them with an xG for both sides, below which a club has no for
 FORM_HORIZON = timedelta(days=14)  # a match further ahead is forecast from the strengths alone
 MAX_GOALS = 10  # the score grid: 0..MAX_GOALS for each side
 MIN_FIT = 500  # finished matches below which no model is fitted
-SIMULATIONS = 1000
+SIMULATIONS = 10_000  # replays of every projection (1 000 before PR #248): a share of 50 % moves by 0.5 point from the replays alone (one standard deviation)
 STRENGTH_SPREAD = 90.0  # Elo points over a whole season, backtested (docs/calculs/06-accueil-et-matchs/03-pronostics-et-projections.md)
 RHO_GRID = [x / 100 for x in range(-20, 21)]
 
@@ -295,6 +301,65 @@ def _draw_held(u, v, lh, la, t00, t01, t10, t11):
     return home, _count(y, 1, a1, c, la)
 
 
+def _passed(x, p, c, lam):
+    """_count for arrays: how many of the cumulative weights of 2 to MAX_GOALS - 1 goals each `x` has reached, `p` the
+    term of 1 goal and `c` the weight up to it, summed as _count sums them."""
+    import numpy as np
+
+    goals = np.zeros(np.shape(x), dtype=np.int64)
+    for k in range(2, MAX_GOALS):
+        p = p * (lam / k)
+        c = c + p
+        goals += x >= c
+    return goals
+
+
+def _away(y, home, a0, a1, la, t00, t01, t10, t11):
+    """The away goals at `y` given `home` (draw_score's and _draw_held's last lines, for arrays): a0 and a1 the terms
+    of 0 and 1 away goal, the corrections those of the home goals' row."""
+    import numpy as np
+
+    s0 = np.where(home == 0, t00, np.where(home == 1, t10, 1.0))
+    s1 = np.where(home == 0, t01, np.where(home == 1, t11, 1.0))
+    c0 = a0 * s0
+    c1 = c0 + a1 * s1
+    return (y >= c0).astype(np.int64) + (y >= c1) + _passed(y, a1, c1, la)
+
+
+def _draw_scores(u, v, lh, la, rho=0.0):
+    """draw_score for arrays of matches: (home goals, away goals) at the probabilities `u` and `v`. The same cells
+    summed in the same order, so the same scores: the weights only grow, and the goals are how many of them the
+    probability has reached, MAX_GOALS at most. A match whose correction is held at zero is read as _draw_held does."""
+    import numpy as np
+
+    u, v, lh, la = (np.asarray(x, dtype=float) for x in (u, v, lh, la))
+    t00 = t01 = t10 = t11 = 1.0
+    held = None
+    if rho:  # tau() of 0-0, 0-1, 1-0 and 1-1
+        t00, t01, t10, t11 = 1.0 - lh * la * rho, 1.0 + lh * rho, 1.0 + la * rho, 1.0 - rho
+        held = (t00 < 0.0) | (t01 < 0.0) | (t10 < 0.0) | (t11 < 0.0)
+    h0 = np.exp(-lh)
+    h1 = h0 * lh
+    c = h0 + h1
+    home = (u >= h0).astype(np.int64) + (u >= c) + _passed(u, h1, c, lh)
+    a0 = np.exp(-la)
+    away = _away(v, home, a0, a0 * la, la, t00, t01, t10, t11)
+    if held is not None and held.any():
+        q00, q01, q10 = (np.maximum(t[held], 0.0) for t in (t00, t01, t10))
+        q11 = max(0.0, t11)
+        h0, h1, a0, lh, la = h0[held], h1[held], a0[held], lh[held], la[held]
+        a1 = a0 * la
+        r0 = 1.0 + a0 * (q00 - 1.0) + a1 * (q01 - 1.0)
+        r1 = 1.0 + a0 * (q10 - 1.0) + a1 * (q11 - 1.0)
+        w0, w1 = h0 * r0, h1 * r1
+        x = u[held] * (1.0 + (w0 - h0) + (w1 - h1))
+        w = w0 + w1
+        goals = (x >= w0).astype(np.int64) + (x >= w) + _passed(x, h1, w, lh)
+        home[held] = goals
+        away[held] = _away(v[held] * np.where(goals == 0, r0, np.where(goals == 1, r1, 1.0)), goals, a0, a1, la, q00, q01, q10, q11)
+    return home, away
+
+
 def fixture_keys(fixtures):
     """A key of its own for each fixture of a list: [(home, away, later)], `later` the number of fixtures after it
     with the same home and away clubs. The last meeting of two clubs keeps its key once an earlier one is played."""
@@ -365,19 +430,59 @@ def _replays(teams, games, base, reach, elo, model, simulations, seed):
         yield now, sorted(range(n), key=lambda i: (-points[i], -(scored[i] - conceded[i]), -scored[i], split[i])), points
 
 
+def _league_replays(teams, games, base, reach, elo, model, simulations, seed):
+    """_replays for all replays at once: the same generators, each read in the same order (a club its strength's shift
+    then its tie-break, replay after replay; a fixture its two probabilities), so the same replays; numpy draws the
+    scores (_draw_scores) and ranks. Returns (points, order), a row per replay: each club's final points by its place in
+    `teams`, then the clubs in their final order."""
+    import numpy as np
+
+    (ah, bh), (aa, ba) = model["home"], model["away"]
+    rho = model["rho"]
+    n = len(teams)
+    shift, split = np.zeros((simulations, n)), np.empty((simulations, n))
+    for i, team in enumerate(teams):
+        club = _stream(seed, "club", team)
+        if reach[i]:
+            gauss, draw, sigma = club.gauss, club.random, reach[i]
+            drawn = [(gauss(0.0, sigma), draw()) for _ in range(simulations)]
+            shift[:, i] = [s for s, _ in drawn]
+            split[:, i] = [t for _, t in drawn]
+        else:
+            split[:, i] = np.fromiter(iter(club.random, None), float, simulations)
+    now = np.asarray(elo, dtype=float) + shift
+    points, scored, conceded = (np.tile(np.array([b[k] for b in base]), (simulations, 1)) for k in range(3))
+    keys = fixture_keys([(teams[h], teams[a]) for h, a in games])
+    for (h, a), key in zip(games, keys):
+        drawn = np.fromiter(iter(_stream(seed, "match", *key).random, None), float, 2 * simulations)
+        d = (now[:, h] + ELO_HOME - now[:, a]) / 400
+        hs, as_ = _draw_scores(drawn[0::2], drawn[1::2], np.exp(ah + bh * d), np.exp(aa - ba * d), rho)
+        scored[:, h] += hs
+        conceded[:, h] += as_
+        scored[:, a] += as_
+        conceded[:, a] += hs
+        points[:, h] += 3 * (hs > as_) + (hs == as_)
+        points[:, a] += 3 * (as_ > hs) + (hs == as_)
+    # Ties beyond goals scored are split at random, as a replay cannot know the rest (np.lexsort: the last key first).
+    return points, np.lexsort((split, -scored, conceded - scored, -points), axis=1)
+
+
 def simulate(table, fixtures, model, strengths, *, simulations=SIMULATIONS, spread=STRENGTH_SPREAD, seed=0):
     """Project a league. `table`: {team: (points, goals for, goals against, played)} so far;
     `fixtures`: [(home, away)] still to play; `strengths`: {team: Elo}. Returns
     {team: {"positions": [share of replays at 1st, 2nd, …], "points": mean final points}}.
-    ValueError when a club of a fixture has no strength."""
+    The replays are _replays', drawn all at once (_league_replays). ValueError when a club of a fixture has no
+    strength."""
+    import numpy as np
+
     teams, games, base, reach, elo = _league(table, fixtures, strengths, spread)
-    counts = [[0] * len(teams) for _ in teams]
-    points_sum = [0.0] * len(teams)
-    for _, order, points in _replays(teams, games, base, reach, elo, model, simulations, seed):
-        for position, i in enumerate(order):
-            counts[i][position] += 1
-            points_sum[i] += points[i]
-    return {team: {"positions": [c / simulations for c in counts[i]], "points": points_sum[i] / simulations} for i, team in enumerate(teams)}
+    if not teams:
+        return {}
+    points, order = _league_replays(teams, games, base, reach, elo, model, simulations, seed)
+    n = len(teams)
+    shares = np.column_stack([np.bincount(order[:, place], minlength=n) for place in range(n)]) / simulations  # [club, place]
+    mean = points.sum(axis=0) / simulations
+    return {team: {"positions": shares[i].tolist(), "points": float(mean[i])} for i, team in enumerate(teams)}
 
 
 # A UEFA cup's knockout rounds, by the names the sources give them (the qualifying rounds
