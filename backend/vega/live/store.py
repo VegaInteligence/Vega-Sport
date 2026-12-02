@@ -43,6 +43,7 @@ QUOTA_PREFIX = "quota#utc#"  # durable UTC-day provider quota counters, in the s
 QUOTA_ACCOUNT_KEY = "quota#account"  # account-wide monotonic embargo across UTC midnight & restarts
 BACKUP_PREFIX = "backup#"  # immutable committed-generation child backup partition during staged writes (Astra P1-01)
 ROLLOVER_READY_KEY = f"{BACKUP_PREFIX}rollover#ready"  # successor rollover readiness signal; backup# prefix keeps rolling-upgrade compat with ff8d886c (R5-P1-1)
+ROLLOVER_CLAIM_STALE_SECONDS = 90.0  # claimed sentinel expires after LEASE (60s) + 30s margin if claiming incumbent dies (R7-P1-4)
 HANDOFF_AUDIT_PREFIX = "audit#handoff#"  # durable per-day discovery->comparison funnel totals (Track A P1-4 / F10)
 HANDOFF_AUDIT_TTL_SECONDS = 30 * 86400
 MAX_TX_ITEMS = 100
@@ -581,16 +582,29 @@ class MemoryStore:
         return False
 
     def signal_rollover_ready(self, owner, *, now, expires_at):
+        now_f = float(now)
+        claim_exp = now_f - ROLLOVER_CLAIM_STALE_SECONDS
         cur = self.tables[STATE].get(ROLLOVER_READY_KEY)
-        if cur is not None and cur.get("ready_owner") == owner and cur.get("claimed_by") is not None:
-            # R6-P1-4: preserve claimed_by/claimed_at when refreshing our own heartbeat!
-            cur["ready_at"] = float(now)
-            cur["expires_at"] = int(expires_at)
-            return True
+        if cur is not None:
+            if cur.get("ready_owner") == owner:
+                # R6-P1-4: preserve claimed_by/claimed_at when refreshing our own heartbeat!
+                cur["ready_at"] = now_f
+                cur["expires_at"] = int(expires_at)
+                return True
+            # R7-P1-4(a): never let a 2nd overlapping successor overwrite an active or claimed sentinel!
+            claimed_by = cur.get("claimed_by")
+            claimed_at = cur.get("claimed_at")
+            exp_val = float(cur.get("expires_at") or 0)
+            replaceable = (
+                (exp_val <= now_f and claimed_by is None)
+                or (claimed_by is not None and isinstance(claimed_at, (int, float)) and float(claimed_at) <= claim_exp)
+            )
+            if not replaceable:
+                return False
         self.tables[STATE][ROLLOVER_READY_KEY] = {
             "match": ROLLOVER_READY_KEY,
             "ready_owner": owner,
-            "ready_at": float(now),
+            "ready_at": now_f,
             "expires_at": int(expires_at),
         }
         return True
@@ -1251,6 +1265,8 @@ class DynamoStore:
     def signal_rollover_ready(self, owner, *, now, expires_at):
         from botocore.exceptions import ClientError
 
+        now_f = float(now)
+        claim_exp = now_f - ROLLOVER_CLAIM_STALE_SECONDS
         # R6-P1-4: refresh same-owner sentinel via UpdateItem first so any concurrent incumbent claim (claimed_by) is preserved!
         try:
             self.client.update_item(
@@ -1260,7 +1276,7 @@ class DynamoStore:
                 ConditionExpression="ready_owner = :o",
                 ExpressionAttributeValues={
                     ":o": {"S": owner},
-                    ":now": {"N": f"{float(now):.3f}"},
+                    ":now": {"N": f"{now_f:.3f}"},
                     ":exp": {"N": str(int(expires_at))},
                 },
             )
@@ -1268,16 +1284,28 @@ class DynamoStore:
         except ClientError as error:
             if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
                 raise
-        self.client.put_item(
-            TableName=self.names[STATE],
-            Item=self._item({
-                "match": ROLLOVER_READY_KEY,
-                "ready_owner": owner,
-                "ready_at": float(now),
-                "expires_at": int(expires_at),
-            }),
-        )
-        return True
+        # R7-P1-4(a): condition fallback PutItem so a 2nd overlapping successor NEVER overwrites an active or claimed sentinel!
+        try:
+            self.client.put_item(
+                TableName=self.names[STATE],
+                Item=self._item({
+                    "match": ROLLOVER_READY_KEY,
+                    "ready_owner": owner,
+                    "ready_at": now_f,
+                    "expires_at": int(expires_at),
+                }),
+                ConditionExpression="attribute_not_exists(#m) OR (expires_at <= :now AND attribute_not_exists(claimed_by)) OR (claimed_at <= :claim_exp)",
+                ExpressionAttributeNames={"#m": "match"},
+                ExpressionAttributeValues={
+                    ":now": {"N": f"{now_f:.3f}"},
+                    ":claim_exp": {"N": f"{claim_exp:.3f}"},
+                },
+            )
+            return True
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
 
     def get_rollover_ready(self):
         return self.get_state(ROLLOVER_READY_KEY)

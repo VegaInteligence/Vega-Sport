@@ -66,7 +66,7 @@ SCHEDULE_CHECK_INTERVAL = 30.0
 ROLLOVER_GRACE_DEFAULT = 210.0
 ROLLOVER_READY_POLL_SECONDS = 2.0
 ROLLOVER_READY_TTL_SECONDS = 20.0
-ROLLOVER_CLAIM_EXTENSION_SECONDS = 35.0
+ROLLOVER_CLAIM_EXTENSION_SECONDS = 75.0
 SCHEDULE_MAX_CONSECUTIVE_ERRORS = 3
 SCHEDULE_MAX_ERROR_SECONDS = 90.0
 PLAYER_POS_TTL = 900.0  # 15 minutes
@@ -3075,6 +3075,7 @@ def main(
     rollover_started = time.monotonic()
     lease_deadline = rollover_started + rollover_wait_s
     extended_for_claim = False
+    ambiguous_claim = False
     start_now = _now()
     acquired_now = start_now
     leased = False
@@ -3092,33 +3093,65 @@ def main(
                     )
                 except Exception as err:
                     print(f"live owner={owner} outcome=rollover_ready_signal_error error={type(err).__name__}", flush=True)
-            if store.lease(INGESTOR, owner, (start_now + LEASE).timestamp(), start_now.timestamp()):
+            if wait_rollover:
+                # R7-P1-4(c): transient store error on lease() during rollover wait logs & retries until deadline
+                # instead of escaping into forced sentinel deletion!
+                try:
+                    got_lease = bool(store.lease(INGESTOR, owner, (start_now + LEASE).timestamp(), start_now.timestamp()))
+                except Exception as err:
+                    print(f"live owner={owner} outcome=rollover_lease_error error={type(err).__name__}", flush=True)
+                    got_lease = False
+            else:
+                got_lease = bool(store.lease(INGESTOR, owner, (start_now + LEASE).timestamp(), start_now.timestamp()))
+            if got_lease:
                 acquired_now = _now()
                 leased = True
+                ambiguous_claim = False
                 break
             if not wait_rollover:
                 break
             if time.monotonic() >= lease_deadline:
-                # R6-P1-4: 2-phase mutual exclusion! Conditionally delete unclaimed sentinel; if already claimed
-                # by an incumbent shutting down for us, extend wait deadline (+35 s) to complete the handoff!
+                # R6-P1-4 / R7-P1-4(c): 2-phase mutual exclusion! Conditionally delete unclaimed sentinel;
+                # if already claimed by an incumbent shutting down for us OR if clear/read raises an ambiguous
+                # transient error, extend wait deadline (+75 s) instead of force-deleting & exiting 0!
                 if not extended_for_claim and rollover_claim_ext_s > 0 and hasattr(store, "clear_rollover_ready"):
                     cleared = None
+                    clear_err = None
                     try:
                         cleared = store.clear_rollover_ready(owner, force=False)
                     except TypeError:
-                        cleared = store.clear_rollover_ready(owner)
-                    except Exception:
-                        cleared = None
+                        try:
+                            cleared = store.clear_rollover_ready(owner)
+                        except Exception as err:
+                            clear_err = err
+                    except Exception as err:
+                        clear_err = err
+                    if clear_err is not None:
+                        extended_for_claim = True
+                        ambiguous_claim = True
+                        lease_deadline = time.monotonic() + rollover_claim_ext_s
+                        print(
+                            f"live owner={owner} outcome=rollover_claim_wait_extended reason=ambiguous_clear error={type(clear_err).__name__} extend_s={int(round(rollover_claim_ext_s))}",
+                            flush=True,
+                        )
+                        time.sleep(min(rollover_poll_s, max(0.0, lease_deadline - time.monotonic())))
+                        continue
                     if cleared is False and hasattr(store, "get_rollover_ready"):
+                        read_err = None
                         try:
                             cur_ready = store.get_rollover_ready()
-                        except Exception:
+                        except Exception as err:
                             cur_ready = None
-                        if isinstance(cur_ready, dict) and cur_ready.get("ready_owner") == owner and cur_ready.get("claimed_by"):
+                            read_err = err
+                        if read_err is not None or (
+                            isinstance(cur_ready, dict) and cur_ready.get("ready_owner") == owner and cur_ready.get("claimed_by")
+                        ):
                             extended_for_claim = True
+                            ambiguous_claim = read_err is not None
                             lease_deadline = time.monotonic() + rollover_claim_ext_s
+                            inc = cur_ready.get("claimed_by") if isinstance(cur_ready, dict) else "unknown"
                             print(
-                                f"live owner={owner} outcome=rollover_claim_wait_extended incumbent={cur_ready.get('claimed_by')} extend_s={int(round(rollover_claim_ext_s))}",
+                                f"live owner={owner} outcome=rollover_claim_wait_extended incumbent={inc} extend_s={int(round(rollover_claim_ext_s))}",
                                 flush=True,
                             )
                             time.sleep(min(rollover_poll_s, max(0.0, lease_deadline - time.monotonic())))
@@ -3126,7 +3159,8 @@ def main(
                 break
             time.sleep(min(rollover_poll_s, max(0.0, lease_deadline - time.monotonic())))
     finally:
-        if wait_rollover and hasattr(store, "clear_rollover_ready"):
+        # R7-P1-4(c): only run force=True cleanup when leased, stop_requested, or cleanly resolved (not ambiguous_claim)!
+        if wait_rollover and hasattr(store, "clear_rollover_ready") and (leased or stop_requested[0] or not ambiguous_claim):
             try:
                 store.clear_rollover_ready(owner, force=True)
             except TypeError:

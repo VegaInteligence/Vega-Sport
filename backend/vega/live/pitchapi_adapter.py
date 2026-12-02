@@ -76,7 +76,7 @@ STREAM_PREWARM_SECONDS = 45.0
 STREAM_PREWARM_POST_KICKOFF_SECONDS = 180.0
 STREAM_PREEMPT_HOLD_SECONDS = 120.0
 STREAM_PREEMPT_COOLDOWN_SECONDS = 60.0
-STREAM_MAX_RETRY_AFTER = 3600.0
+STREAM_MAX_RETRY_AFTER = 86400.0
 STREAM_BREAKER_WINDOW = timedelta(minutes=5)
 STREAM_BREAKER_TTL = timedelta(minutes=5)
 STREAM_FAST_DROP_THRESHOLD = 10
@@ -1672,30 +1672,46 @@ class PitchApiLiveAdapter(LiveAdapter):
             raise AuthFailedError(auth_code)
 
         if is_daily_quota:
-            # R5-P1-5 / R6-P1-2: clamp huge int retry_after before float(), honor Retry-After > 0 else accepted
-            # X-Quota-Reset >= 0 else exact 00:00:00Z; suppress superseded 429s when durable store already holds
-            # a strictly newer healthy window (>60s ahead & remaining > reserve), and NEVER inflate expired targets +60s!
+            # R5-P1-5 / R6-P1-2 / R7-P1-2:
+            # - Honor Retry-After > 0 else accepted X-Quota-Reset >= 0 else exact 00:00:00Z for `target`.
+            # - Compare durable `rec_rst` against incoming quota reset window `cand_rst_ts` (NOT Retry-After!),
+            #   and ALSO inspect `now_day`'s durable row when `receipt_day != now_day` or `recorded` is absent!
+            # - Require KNOWN `rec_rem > self.quota_reserve` (never `None`) to suppress a 429!
+            # - Never inflate expired `target <= now` by +60 s!
             retry_s = retry_s_daily
             q_reset_s = _clamp_nonneg_seconds(quota.get("reset_seconds") if isinstance(quota, dict) else None, cap=86400.0)
+            cand_rst_ts = (receipt.timestamp() + q_reset_s) if q_reset_s is not None else _next_utc_midnight(receipt).timestamp()
             if retry_s is not None and retry_s > 0:
                 target = receipt + timedelta(seconds=retry_s)
             elif q_reset_s is not None:
                 target = receipt + timedelta(seconds=q_reset_s)
             else:
                 target = _next_utc_midnight(receipt)
-            if not isinstance(recorded, dict) and self.store is not None and hasattr(self.store, "get_state"):
-                try:
-                    recorded = self.store.get_state(f"quota#utc#{now.astimezone(timezone.utc).strftime('%Y-%m-%d')}")
-                except Exception:
-                    recorded = None
+            receipt_day = receipt.astimezone(timezone.utc).strftime("%Y-%m-%d")
+            now_day = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
+            candidates = []
             if isinstance(recorded, dict):
-                rec_rst = recorded.get("provider_reset_at")
-                rec_rem = recorded.get("provider_remaining")
-                if isinstance(rec_rst, (int, float)) and int(rec_rst) > int(target.timestamp()) + 60:
-                    if rec_rem is None or rec_rem > self.quota_reserve:
+                candidates.append(recorded)
+            if (receipt_day != now_day or not isinstance(recorded, dict)) and self.store is not None and hasattr(self.store, "get_state"):
+                try:
+                    now_rec = self.store.get_state(f"quota#utc#{now_day}")
+                except Exception:
+                    now_rec = None
+                if isinstance(now_rec, dict):
+                    candidates.append(now_rec)
+            newer_exhausted_rst = None
+            for rec in candidates:
+                rec_rst = rec.get("provider_reset_at")
+                rec_rem = rec.get("provider_remaining")
+                if isinstance(rec_rst, (int, float)) and int(rec_rst) > int(cand_rst_ts) + 60:
+                    if isinstance(rec_rem, (int, float)) and rec_rem > self.quota_reserve:
                         self.log(f"live provider=pitchapi fixture={key} outcome=daily_quota_superseded remaining={rec_rem}")
                         return None
-                    target = datetime.fromtimestamp(float(rec_rst), tz=timezone.utc)
+                    if isinstance(rec_rem, (int, float)) and rec_rem <= self.quota_reserve:
+                        if newer_exhausted_rst is None or float(rec_rst) > newer_exhausted_rst:
+                            newer_exhausted_rst = float(rec_rst)
+            if newer_exhausted_rst is not None:
+                target = datetime.fromtimestamp(newer_exhausted_rst, tz=timezone.utc)
             if target <= now:
                 self.log(f"live provider=pitchapi fixture={key} outcome=daily_quota_expired")
                 return None
@@ -2556,15 +2572,20 @@ class PitchApiLiveAdapter(LiveAdapter):
         self._mark_match_healthy(slot.fixture, now)
         return snap, None
 
-    def _apply_stream_capacity_refusal(self, slot, error, now):
-        """Apply global stream-capacity embargo for both active and retired handshakes & in-band errors (PL-45, R1-P2-6)."""
+    def _apply_stream_capacity_refusal(self, slot, error, now, *, received_at=None):
+        """Apply global stream-capacity embargo anchored to receipt with full 24h retry clamp (PL-45, R1-P2-6, R7-P2-1)."""
         key = slot.key
+        receipt = received_at if received_at is not None else now
         raw = getattr(error, "retry_after", None)
-        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) and raw > 0:
-            wait_s = min(STREAM_MAX_RETRY_AFTER, max(5.0, float(raw)))
+        clamped = _clamp_nonneg_seconds(raw, cap=STREAM_MAX_RETRY_AFTER)
+        if clamped is not None and clamped > 0:
+            wait_s = max(5.0, clamped)
         else:
             wait_s = STREAM_RATE_LIMIT_DEFAULT
-        until = now + timedelta(seconds=wait_s)
+        until = receipt + timedelta(seconds=wait_s)
+        if until <= now:
+            self.log(f"live provider=pitchapi fixture={key} outcome=stream_rate_limited_expired open_streams={len(self._streams)} retry_s={int(round(wait_s))}")
+            return
         if self._stream_embargo_until is None or until > self._stream_embargo_until:
             self._stream_embargo_until = until
         self._stream_cap_limit = len(self._streams)
@@ -2617,7 +2638,7 @@ class PitchApiLiveAdapter(LiveAdapter):
                 if not self._stream_account_refusal(slot, error, now, received_at=receipt):
                     self._sync_quota_headers(error.quota, now, received_at=receipt)
                     if error.code in ("STREAM_CAPACITY_EXCEEDED", "STREAM_LIMIT_EXCEEDED"):
-                        self._apply_stream_capacity_refusal(slot, error, now)
+                        self._apply_stream_capacity_refusal(slot, error, now, received_at=receipt)
             return False
         del self._streams[slot.key]
         if kind == "failed":
@@ -2674,7 +2695,7 @@ class PitchApiLiveAdapter(LiveAdapter):
             return
         self._sync_quota_headers(error.quota, now, received_at=received_at)
         if code in ("STREAM_CAPACITY_EXCEEDED", "STREAM_LIMIT_EXCEEDED"):
-            self._apply_stream_capacity_refusal(slot, error, now)
+            self._apply_stream_capacity_refusal(slot, error, now, received_at=received_at)
             return
         if code in ("PLAN_UPGRADE_REQUIRED", "HTTP_ACCESS_DENIED"):
             if self._stream_supported is True:

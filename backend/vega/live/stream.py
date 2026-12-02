@@ -183,6 +183,9 @@ def run_stream(slot, open_stream, mailbox, *, max_event_bytes=MAX_EVENT_BYTES, r
             if not chunk:
                 break
             got = time.monotonic()
+            # R7-P1-1: capture chunk receipt clock() right when stream.read() returns so same-chunk
+            # mailbox.frame() backpressure cannot push an in-band event: error across UTC midnight!
+            chunk_rcpt = _clk()
             slot.last_byte = got
             slot.bytes += len(chunk)
             comments = parser.comments
@@ -198,8 +201,7 @@ def run_stream(slot, open_stream, mailbox, *, max_event_bytes=MAX_EVENT_BYTES, r
                             reason = "invalid_frame"
                             raise _Done
                     if event.event == "error" or (isinstance(value, dict) and "error" in value and "data" not in value):
-                        # R6-P1-1: capture receipt clock() right when in-band event: error arrives!
-                        error_received_at = _clk()
+                        error_received_at = chunk_rcpt
                         reason, error = "error", _error_of(value)
                         raise _Done
                     if event.event == "snapshot" or (isinstance(value, dict) and "data" in value):
