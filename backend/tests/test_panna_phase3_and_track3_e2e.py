@@ -3877,6 +3877,145 @@ class PannaPhase3AndTrack3E2ETest(unittest.TestCase):
             self.assertGreater(rv_c1.get(ed_crash, 0), rv_c0.get(ed_crash, 0), "Retry after post-purge crash MUST still bump ops.resource_versions for ed_crash!")
             self.assertEqual(self.db.execute("SELECT count(*) FROM ops.panna_sync_state WHERE release_tag = %s", (ownership._AGG_PENDING_TAG,)).fetchone()[0], 0)
 
+    def test_r14_final_2_audit_fixes_e2e(self):
+        """R14 E2E verification for the 2 Round 13 Pass 6 audit fixes (#294):
+        29a. R13-P1-1: Pass 6 NEVER runs blind WHERE (player_id, season_id) deletes on
+             competition_season_id-bearing tables — a concurrently published new edition ed_6
+             inserted after pre-purge discovery MUST survive Pass 6 100% intact while pre-discovered
+             stale ed_5 is purged!
+        29b. R13-P2-1: pass6:discovered_eds persists discovered_seasons alongside discovered_ed_ids
+             before any agg_target delete chunk so a post-purge crash on a merged loser's historical
+             season 2024 row STILL bumps a finished 2024 league match's updated_at on retry!
+        """
+        from unittest.mock import patch
+
+        self._reset_data()
+        seed = self._seed_pitchapi_world()
+        from vega.panna import ownership
+
+        ed_4 = seed["cs_ligue1"]
+        c_5 = self.db.execute("INSERT INTO core.competitions(name,kind,country_code) VALUES ('R14 Cup5','cup','FRA') RETURNING id").fetchone()[0]
+        c_6 = self.db.execute("INSERT INTO core.competitions(name,kind,country_code) VALUES ('R14 Cup6','cup','FRA') RETURNING id").fetchone()[0]
+        ed_5 = self.db.execute("INSERT INTO core.competition_seasons(competition_id,season_id) VALUES (%s,2025) RETURNING id", (c_5,)).fetchone()[0]
+        ed_6 = self.db.execute("INSERT INTO core.competition_seasons(competition_id,season_id) VALUES (%s,2025) RETURNING id", (c_6,)).fetchone()[0]
+        self.db.execute("INSERT INTO core.seasons(id, label) VALUES (2024, '2024/2025') ON CONFLICT DO NOTHING")
+        self.db.execute("SELECT core.ensure_season_partitions(2024)")
+        ed_2024_lg = self.db.execute("INSERT INTO core.competition_seasons(competition_id,season_id) VALUES (%s,2024) RETURNING id", (seed["c_ligue1"],)).fetchone()[0]
+        t1, t2 = seed["t_psg"], seed["t_om"]
+        self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('team','opta','ot_r14_1',%s,true),('team','opta','ot_r14_2',%s,true)", (t1, t2))
+
+        with tempfile.TemporaryDirectory() as td:
+            p_anc = self.db.execute("INSERT INTO core.players(name) VALUES ('R14 Anchor') RETURNING id").fetchone()[0]
+            self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('player','opta','op_r14_anc',%s,true)", (p_anc,))
+            m_anc = self.db.execute(
+                "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source) VALUES (%s,2025,'2025-12-01','finished',%s,%s,1,0,'opta') RETURNING id",
+                (ed_4, t1, t2),
+            ).fetchone()[0]
+            self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('match','opta','om_r14_anc',%s,true)", (m_anc,))
+            p_bio = Path(td) / "bios_r14.parquet"
+            p_lu = Path(td) / "lu_r14.parquet"
+            _write_parquet(p_bio, {"player_id": ["op_r14_anc"], "player_name": ["R14 Anchor"]})
+            _write_parquet(p_lu, {"match_id": ["om_r14_anc"], "team_id": ["ot_r14_1"], "player_id": ["op_r14_anc"], "player_name": ["R14 Anchor"], "shirt_number": [9], "is_starter": [True], "minutes_played": [90]})
+
+            # 29a. R13-P1-1: Concurrent calculator publishes ed_6 right before agg_target deletes begin!
+            p_conc = self.db.execute("INSERT INTO core.players(name) VALUES ('R14 Concurrent Ed6') RETURNING id").fetchone()[0]
+            self.db.execute(
+                "INSERT INTO agg.player_season_stats(player_id, team_id, competition_season_id, season_id, appearances, starts, minutes) VALUES (%s, %s, %s, 2025, 3, 3, 270)",
+                (p_conc, t1, ed_5),
+            )
+            self.db.execute(
+                "INSERT INTO agg.player_list_positions(competition_season_id, player_id, position_number, season_id, minutes, first_order) VALUES (%s, %s, 9, 2025, 270, 1)",
+                (ed_5, p_conc),
+            )
+            self.db.execute(
+                """INSERT INTO ops.panna_sync_state(release_tag, asset_name, status, checkpoint)
+                   VALUES (%s, 'p1:r14_edless_25', 'pending', %s)""",
+                (ownership._AGG_PENDING_TAG, json.dumps({"pids": [p_conc], "eds": [], "seasons": [2025], "pid_seasons": [[p_conc, 2025]]})),
+            )
+            injected = [False]
+            real_del_pk = ownership._delete_agg_pk_ordered
+
+            def _inject_concurrent_ed6(*args, **kwargs):
+                if not injected[0]:
+                    injected[0] = True
+                    # Simulate concurrent calculator publishing fresh ed_6 AFTER pre-purge discovery!
+                    with psycopg.connect(DSN, autocommit=True) as conc_conn:
+                        conc_conn.execute(
+                            "INSERT INTO agg.player_season_stats(player_id, team_id, competition_season_id, season_id, appearances, starts, minutes) VALUES (%s, %s, %s, 2025, 1, 1, 90)",
+                            (p_conc, t2, ed_6),
+                        )
+                        conc_conn.execute(
+                            "INSERT INTO agg.player_list_positions(competition_season_id, player_id, position_number, season_id, minutes, first_order) VALUES (%s, %s, 7, 2025, 90, 1)",
+                            (ed_6, p_conc),
+                        )
+                return real_del_pk(*args, **kwargs)
+
+            with patch.object(ownership, "_delete_agg_pk_ordered", side_effect=_inject_concurrent_ed6):
+                rep_a = ownership.repair_player_ownership(self.db, opta_players_path=p_bio, opta_lineups_path=p_lu, calc_conn=self.db, dry_run=False)
+            self.assertEqual(rep_a["status"], "ok")
+            self.assertTrue(injected[0], "Expected concurrent ed_6 injection to run before first agg delete")
+            pss_conc = self.db.execute(
+                "SELECT competition_season_id, team_id, appearances FROM agg.player_season_stats WHERE player_id = %s ORDER BY competition_season_id",
+                (p_conc,),
+            ).fetchall()
+            self.assertEqual(
+                pss_conc,
+                [(ed_6, t2, 1)],
+                f"Pre-discovered ed_5 MUST be purged while concurrently published ed_6 survives untouched! got {pss_conc}",
+            )
+            plp_conc = self.db.execute(
+                "SELECT competition_season_id, position_number FROM agg.player_list_positions WHERE player_id = %s ORDER BY competition_season_id",
+                (p_conc,),
+            ).fetchall()
+            self.assertEqual(
+                plp_conc,
+                [(ed_6, 7)],
+                f"Pre-discovered ed_5 position MUST be purged while concurrently published ed_6 position survives! got {plp_conc}",
+            )
+
+            # 29b. R13-P2-1: Post-purge crash on merged loser's historical 2024 row MUST durably preserve
+            # discovered_seasons=[2024] in pass6:discovered_eds and bump m_2024_lg.updated_at on retry!
+            m_2024_lg = self.db.execute(
+                "INSERT INTO core.matches(competition_season_id,season_id,match_date,status,home_team_id,away_team_id,home_score,away_score,source,updated_at) VALUES (%s,2024,'2024-11-20','finished',%s,%s,2,1,'opta','2024-12-01 00:00:00+00') RETURNING id",
+                (ed_2024_lg, t1, t2),
+            ).fetchone()[0]
+            ts_before = self.db.execute("SELECT updated_at FROM core.matches WHERE id = %s", (m_2024_lg,)).fetchone()[0]
+            p_hist_dup = self.db.execute("INSERT INTO core.players(name, merged_into) VALUES ('R14 HistDup', %s) RETURNING id", (p_anc,)).fetchone()[0]
+            self.db.execute(
+                "INSERT INTO agg.player_list_positions(competition_season_id, player_id, position_number, season_id, minutes, first_order) VALUES (%s, %s, 9, 2024, 90, 1)",
+                (ed_2024_lg, p_hist_dup),
+            )
+            cr_id = self.db.execute("INSERT INTO agg.calc_runs(kind, model_version) VALUES ('index', 'r14-test') RETURNING id").fetchone()[0]
+            self.db.execute(
+                "INSERT INTO agg.player_index(player_id, season_id, vega_index, calc_run_id) VALUES (%s, 2024, 72, %s)",
+                (p_hist_dup, cr_id),
+            )
+
+            class _PostPurgeHistCrash(RuntimeError):
+                pass
+
+            with patch.object(ownership, "_bump_invalidation_tx", side_effect=_PostPurgeHistCrash("crash after merged hist purge")):
+                with self.assertRaises(_PostPurgeHistCrash):
+                    ownership.repair_player_ownership(self.db, opta_players_path=p_bio, opta_lineups_path=p_lu, calc_conn=self.db, dry_run=False)
+            self.assertEqual(self.db.execute("SELECT count(*) FROM agg.player_list_positions WHERE player_id = %s", (p_hist_dup,)).fetchone()[0], 0)
+            self.assertEqual(self.db.execute("SELECT count(*) FROM agg.player_index WHERE player_id = %s", (p_hist_dup,)).fetchone()[0], 0)
+            self.assertEqual(self.db.execute("SELECT updated_at FROM core.matches WHERE id = %s", (m_2024_lg,)).fetchone()[0], ts_before)
+            disc_h = self.db.execute(
+                "SELECT checkpoint FROM ops.panna_sync_state WHERE release_tag = %s AND asset_name = 'pass6:discovered_eds' AND status = 'pending'",
+                (ownership._AGG_PENDING_TAG,),
+            ).fetchone()
+            self.assertIsNotNone(disc_h, "pass6:discovered_eds MUST persist before merged-loser agg delete!")
+            disc_payload = json.loads(disc_h[0])
+            self.assertIn(2024, disc_payload.get("seasons", []), f"pass6:discovered_eds MUST persist discovered_seasons=[2024]! got {disc_payload}")
+            self.assertIn(ed_2024_lg, disc_payload.get("eds", []), f"pass6:discovered_eds MUST persist ed_2024_lg! got {disc_payload}")
+
+            # Retry MUST still bump m_2024_lg.updated_at even though agg rows are already gone, and clear pass6:discovered_eds!
+            rep_b = ownership.repair_player_ownership(self.db, opta_players_path=p_bio, opta_lineups_path=p_lu, calc_conn=self.db, dry_run=False)
+            self.assertEqual(rep_b["status"], "ok")
+            ts_after = self.db.execute("SELECT updated_at FROM core.matches WHERE id = %s", (m_2024_lg,)).fetchone()[0]
+            self.assertGreater(ts_after, ts_before, "Retry after post-purge crash MUST bump finished 2024 league match updated_at for worker.due_seasons()!")
+            self.assertEqual(self.db.execute("SELECT count(*) FROM ops.panna_sync_state WHERE release_tag = %s", (ownership._AGG_PENDING_TAG,)).fetchone()[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
