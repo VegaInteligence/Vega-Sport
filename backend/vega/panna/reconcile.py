@@ -1503,6 +1503,28 @@ _AET_SHARED_CROSS_PROVIDER_TABLES = frozenset({
     "player_match_stats",
     "player_match_advanced",
 })
+# PN-69: Confirmed duplicate-match rules where canonical c_mid's published first_z wins
+# (strictly when forecasts=0 on both endpoints AND round_teams conflicts=0).
+_DUPLICATE_MATCH_FIRST_Z_CANON_WINS_RULES = frozenset({
+    "knockout_aet_same_day",
+    "pitch_same_day_result",
+})
+# PN-69: The exact 11 stat/derived tables with minor PitchAPI recalibration diffs on
+# pitch_same_day_result duplicates (Liga Pro 5/5); canonical c_mid non-NULL facts win via
+# coalesce(c, d) while non-coalescible tables (momentum, odds, physical, events, shots, etc.) stay guarded.
+_PITCH_DUP_COALESCIBLE_TABLES = frozenset({
+    "lineups",
+    "lineup_players",
+    "team_match_stats",
+    "team_match_advanced",
+    "player_match_stats",
+    "player_match_advanced",
+    "player_match_half_stats",
+    "player_heatmaps",
+    "team_heatmaps",
+    "pass_network_nodes",
+    "match_h2h",
+})
 
 
 def _is_aet_knockout_eligible(
@@ -5774,16 +5796,17 @@ def _record_fixture_agg_pending_tx(
     pairs: list[tuple[int, int, int]],
     canon_recent: list[tuple[int, int]],
     eds: list[int] | set[int],
+    first_z_canon_wins_pairs: list[tuple[int, int, int]] | None = None,
 ) -> None:
-    """Persist durable pending fixture-merge aggregate transfers in ops.panna_sync_state inside Step B (Astra R5 P0-4)."""
-    payload = json.dumps(
-        {
-            "pairs": [[int(d), int(c), int(s)] for d, c, s in pairs],
-            "canon_recent": [[int(s), int(c)] for s, c in sorted({(int(s), int(c)) for s, c in canon_recent})],
-            "eds": sorted({int(e) for e in eds if e is not None}),
-        },
-        separators=(",", ":"),
-    )
+    """Persist durable pending fixture-merge aggregate transfers in ops.panna_sync_state inside Step B (Astra R5 P0-4 + PN-69)."""
+    payload_dict: dict = {
+        "pairs": [[int(d), int(c), int(s)] for d, c, s in pairs],
+        "canon_recent": [[int(s), int(c)] for s, c in sorted({(int(s), int(c)) for s, c in canon_recent})],
+        "eds": sorted({int(e) for e in eds if e is not None}),
+    }
+    if first_z_canon_wins_pairs:
+        payload_dict["first_z_canon_wins"] = [[int(d), int(c), int(s)] for d, c, s in first_z_canon_wins_pairs]
+    payload = json.dumps(payload_dict, separators=(",", ":"))
     cur.execute(
         """INSERT INTO ops.panna_sync_state(release_tag, asset_name, status, checkpoint, updated_at)
            VALUES (%s, %s, 'pending', %s, now())
@@ -5794,7 +5817,7 @@ def _record_fixture_agg_pending_tx(
 
 
 def _drain_fixture_agg_pending(conn, agg_target, summary: dict) -> int:
-    """Idempotently drain ALL pending `_fixture_agg_pending` journals (Astra R5 P0-4 + Claude R5 P1-1)."""
+    """Idempotently drain ALL pending `_fixture_agg_pending` journals (Astra R5 P0-4 + Claude R5 P1-1 + PN-69)."""
     pending = conn.execute(
         """SELECT asset_name, checkpoint
            FROM ops.panna_sync_state
@@ -5806,6 +5829,7 @@ def _drain_fixture_agg_pending(conn, agg_target, summary: dict) -> int:
         return 0
 
     all_pairs: list[tuple[int, int, int]] = []
+    all_canon_wins_raw: set[tuple[int, int, int]] = set()
     all_canon_recent: set[tuple[int, int]] = set()
     all_eds: set[int] = set()
     asset_names: list[str] = []
@@ -5816,6 +5840,8 @@ def _drain_fixture_agg_pending(conn, agg_target, summary: dict) -> int:
         data = json.loads(ckpt)
         for d, c, s in data.get("pairs", ()):
             all_pairs.append((int(d), int(c), int(s)))
+        for d, c, s in data.get("first_z_canon_wins", ()):
+            all_canon_wins_raw.add((int(d), int(c), int(s)))
         for s, c in data.get("canon_recent", ()):
             all_canon_recent.add((int(s), int(c)))
         for e in data.get("eds", ()):
@@ -5841,6 +5867,9 @@ def _drain_fixture_agg_pending(conn, agg_target, summary: dict) -> int:
         if fc != d_mid and (d_mid, fc, sid) not in seen_p:
             seen_p.add((d_mid, fc, sid))
             resolved_pairs.append((d_mid, fc, sid))
+    resolved_canon_wins: set[tuple[int, int, int]] = {
+        (d_mid, _final_mid(c_mid), sid) for d_mid, c_mid, sid in all_canon_wins_raw
+    }
     dup_mids = sorted({d for d, _c, _s in resolved_pairs})
     dup_sid_mid = sorted({(s, d) for d, _c, s in resolved_pairs})
     canon_recent = sorted({(s, _final_mid(c)) for s, c in all_canon_recent})
@@ -5864,26 +5893,52 @@ def _drain_fixture_agg_pending(conn, agg_target, summary: dict) -> int:
     with agg_target.transaction():
         for d_mid, c_mid, sid in resolved_pairs:
             if "player_match_grades" in agg_existing_tables:
-                agg_target.execute(
-                    """UPDATE agg.player_match_grades c
-                       SET first_z = coalesce(c.first_z, d.first_z),
-                           graded_at = least(c.graded_at, d.graded_at)
-                       FROM agg.player_match_grades d
-                       WHERE c.season_id = %s AND c.match_id = %s
-                         AND d.season_id = %s AND d.match_id = %s
-                         AND d.player_id = c.player_id
-                         AND (c.first_z IS NULL OR d.first_z IS NULL OR c.first_z = d.first_z)""",
-                    (sid, c_mid, sid, d_mid),
-                )
-                agg_target.execute(
-                    """DELETE FROM agg.player_match_grades d
-                       USING agg.player_match_grades c
-                       WHERE d.season_id = %s AND d.match_id = %s
-                         AND c.season_id = %s AND c.match_id = %s
-                         AND c.player_id = d.player_id
-                         AND (c.first_z IS NULL OR d.first_z IS NULL OR c.first_z = d.first_z)""",
-                    (sid, d_mid, sid, c_mid),
-                )
+                canon_fz_wins = (d_mid, c_mid, sid) in resolved_canon_wins
+                if canon_fz_wins:
+                    # PN-69: Canonical c_mid's published first_z wins (coalescing NULLs only and deleting d_mid duplicates).
+                    agg_target.execute(
+                        """UPDATE agg.player_match_grades c
+                           SET first_z = coalesce(c.first_z, d.first_z),
+                               graded_at = CASE
+                                 WHEN c.first_z IS NULL OR d.first_z IS NULL OR c.first_z = d.first_z
+                                   THEN least(c.graded_at, d.graded_at)
+                                 ELSE c.graded_at
+                               END
+                           FROM agg.player_match_grades d
+                           WHERE c.season_id = %s AND c.match_id = %s
+                             AND d.season_id = %s AND d.match_id = %s
+                             AND d.player_id = c.player_id""",
+                        (sid, c_mid, sid, d_mid),
+                    )
+                    agg_target.execute(
+                        """DELETE FROM agg.player_match_grades d
+                           USING agg.player_match_grades c
+                           WHERE d.season_id = %s AND d.match_id = %s
+                             AND c.season_id = %s AND c.match_id = %s
+                             AND c.player_id = d.player_id""",
+                        (sid, d_mid, sid, c_mid),
+                    )
+                else:
+                    agg_target.execute(
+                        """UPDATE agg.player_match_grades c
+                           SET first_z = coalesce(c.first_z, d.first_z),
+                               graded_at = least(c.graded_at, d.graded_at)
+                           FROM agg.player_match_grades d
+                           WHERE c.season_id = %s AND c.match_id = %s
+                             AND d.season_id = %s AND d.match_id = %s
+                             AND d.player_id = c.player_id
+                             AND (c.first_z IS NULL OR d.first_z IS NULL OR c.first_z = d.first_z)""",
+                        (sid, c_mid, sid, d_mid),
+                    )
+                    agg_target.execute(
+                        """DELETE FROM agg.player_match_grades d
+                           USING agg.player_match_grades c
+                           WHERE d.season_id = %s AND d.match_id = %s
+                             AND c.season_id = %s AND c.match_id = %s
+                             AND c.player_id = d.player_id
+                             AND (c.first_z IS NULL OR d.first_z IS NULL OR c.first_z = d.first_z)""",
+                        (sid, d_mid, sid, c_mid),
+                    )
                 agg_target.execute(
                     """UPDATE agg.player_match_grades d
                        SET match_id = %s
@@ -6642,6 +6697,7 @@ def _execute_match_merges(
             # a new FK row into agg.match_forecast_log or agg.match_lineup_forecasts until conn commits; this READ COMMITTED
             # SELECT on agg_target therefore sees EVERY committed forecast with ZERO TOCTOU race!
             final_pairs: list[tuple[int, int, int, str, tuple, tuple]] = []
+            canon_fz_wins_set: set[tuple[int, int, int]] = set()
             if verified_pairs:
                 ver_all_mids = sorted({m for d, c, _s, _r, _dr, _cr in verified_pairs for m in (d, c)})
                 forecast_mids: set[int] = set()
@@ -6682,9 +6738,20 @@ def _execute_match_merges(
                         if rule == "pitch_rescheduled_ghost" and c_rec[2] is not None:
                             aborted_2a_editions.add(c_rec[2])
                         continue
-                    # Astra R4 P0-6: Defer fixture merge when BOTH endpoints carry conflicting published first_z grades
-                    # or conflicting frozen round_teams selections for the same player in the same closed round!
-                    if "player_match_grades" in agg_existing_tables and agg_target.execute(
+                    # PN-69: For knockout_aet_same_day & pitch_same_day_result (ONLY when forecasts=0 on BOTH
+                    # endpoints and round_teams conflicts=0), canonical c_mid's published first_z wins!
+                    # All other rules and forecast-bearing pairs strictly retain CONFLICTING_PUBLISHED_FIRST_GRADE.
+                    pair_has_any_forecast = (
+                        d_mid in forecast_mids
+                        or c_mid in forecast_mids
+                        or (sid, d_mid) in lineup_forecast_mids
+                        or (sid, c_mid) in lineup_forecast_mids
+                    )
+                    allow_canon_first_z = (
+                        rule in _DUPLICATE_MATCH_FIRST_Z_CANON_WINS_RULES
+                        and not pair_has_any_forecast
+                    )
+                    if not allow_canon_first_z and "player_match_grades" in agg_existing_tables and agg_target.execute(
                         """SELECT EXISTS (
                              SELECT 1 FROM agg.player_match_grades d
                              JOIN agg.player_match_grades c
@@ -6721,16 +6788,22 @@ def _execute_match_merges(
                         if rule == "pitch_rescheduled_ghost" and c_rec[2] is not None:
                             aborted_2a_editions.add(c_rec[2])
                         continue
-                    # Astra R5 P0-5 + PN-67: Defer fixture merge when BOTH endpoints carry conflicting non-NULL factual
-                    # payloads on any FK-cascading keyed match table (prevents silent cascade erasure!).
-                    # For cross-provider knockout_aet_same_day (Opta -> PitchAPI), allow the 5 shared cross-provider
-                    # tables (whose coalesced merge preserves PitchAPI's calibrated columns and fills Opta's NULLs).
+                    # Astra R5 P0-5 + PN-67 + PN-69: Defer fixture merge when BOTH endpoints carry conflicting non-NULL
+                    # factual payloads on any FK-cascading keyed match table (prevents silent cascade erasure!).
+                    # - knockout_aet_same_day: allow the 5 shared cross-provider tables (PitchAPI calibrated wins).
+                    # - pitch_same_day_result: allow the 11 PitchAPI recalibration stat/derived tables (c_mid non-NULL wins).
+                    if rule == "knockout_aet_same_day":
+                        pair_skip_tables = _AET_SHARED_CROSS_PROVIDER_TABLES
+                    elif rule == "pitch_same_day_result":
+                        pair_skip_tables = _PITCH_DUP_COALESCIBLE_TABLES
+                    else:
+                        pair_skip_tables = frozenset()
                     conflict_tbl = _find_fk_table_conflict(
                         cur,
                         sid,
                         d_mid,
                         c_mid,
-                        skip_tables=_AET_SHARED_CROSS_PROVIDER_TABLES if rule == "knockout_aet_same_day" else frozenset(),
+                        skip_tables=pair_skip_tables,
                     )
                     if conflict_tbl is not None:
                         record_review(
@@ -6745,6 +6818,8 @@ def _execute_match_merges(
                         if rule == "pitch_rescheduled_ghost" and c_rec[2] is not None:
                             aborted_2a_editions.add(c_rec[2])
                         continue
+                    if allow_canon_first_z:
+                        canon_fz_wins_set.add((d_mid, c_mid, sid))
                     final_pairs.append(item)
 
             # Claude R6 P1-C + Astra R6 components.py #1: When multiple duplicate losers (d1, d2 -> c) merge into
@@ -8582,12 +8657,14 @@ def _execute_match_merges(
                 del_m = cur.execute("DELETE FROM core.matches WHERE id = ANY(%s)", (live_dup_mids,))
                 merged_count = del_m.rowcount or 0
                 journal_asset = f"fixture_merge_{min(live_dup_mids)}_{max(live_dup_mids)}_{len(live_dup_mids)}"
+                committed_canon_wins = [p for p in committed_pairs if p in canon_fz_wins_set]
                 _record_fixture_agg_pending_tx(
                     cur,
                     journal_asset,
                     pairs=committed_pairs,
                     canon_recent=sorted(set(live_canon_recent)),
                     eds=sorted(local_touched_eds),
+                    first_z_canon_wins_pairs=committed_canon_wins,
                 )
                 if local_touched_eds:
                     cur.execute(

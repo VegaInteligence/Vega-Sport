@@ -179,21 +179,31 @@ SELECT k.player_id, k.team_id, %(cs)s, %(sid)s,
   {", ".join(f"b.{c}" for c in b_cols)}, {", ".join(f"a.{c}" for c in a_cols)}
 FROM k LEFT JOIN b USING (player_id, team_id) LEFT JOIN a USING (player_id, team_id)
 LEFT JOIN st USING (player_id, team_id)
+ORDER BY k.player_id, k.team_id
 ON CONFLICT (player_id, team_id, competition_season_id) DO UPDATE SET
   {", ".join(f"{c} = EXCLUDED.{c}" for c in columns)}, updated_at = now()
 WHERE {_distinct_guard("target", columns)}
 """
     # A row stays while one finished match of the edition still holds its statistics.
+    # Lock doomed rows in ascending PK order (player_id, team_id, competition_season_id) before DELETE (PN-71).
     stale = """
+WITH doomed AS (
+  SELECT p.player_id, p.team_id, p.competition_season_id
+  FROM agg.player_season_stats p
+  WHERE p.competition_season_id = %(cs)s
+    AND (%(all)s OR (p.player_id, p.team_id) IN (SELECT unnest(%(players)s::integer[]), unnest(%(teams)s::integer[])))
+    AND NOT EXISTS (SELECT 1 FROM core.player_match_stats s JOIN core.matches m ON m.id = s.match_id AND m.season_id = s.season_id
+                    WHERE m.competition_season_id = p.competition_season_id AND s.season_id = p.season_id AND m.status = 'finished'
+                      AND s.player_id = p.player_id AND s.team_id = p.team_id)
+    AND NOT EXISTS (SELECT 1 FROM core.player_match_advanced a JOIN core.matches m ON m.id = a.match_id AND m.season_id = a.season_id
+                    WHERE m.competition_season_id = p.competition_season_id AND a.season_id = p.season_id AND m.status = 'finished'
+                      AND a.player_id = p.player_id AND a.team_id = p.team_id)
+  ORDER BY p.player_id, p.team_id, p.competition_season_id
+  FOR UPDATE
+)
 DELETE FROM agg.player_season_stats p
-WHERE p.competition_season_id = %(cs)s
-  AND (%(all)s OR (p.player_id, p.team_id) IN (SELECT unnest(%(players)s::integer[]), unnest(%(teams)s::integer[])))
-  AND NOT EXISTS (SELECT 1 FROM core.player_match_stats s JOIN core.matches m ON m.id = s.match_id AND m.season_id = s.season_id
-                  WHERE m.competition_season_id = p.competition_season_id AND s.season_id = p.season_id AND m.status = 'finished'
-                    AND s.player_id = p.player_id AND s.team_id = p.team_id)
-  AND NOT EXISTS (SELECT 1 FROM core.player_match_advanced a JOIN core.matches m ON m.id = a.match_id AND m.season_id = a.season_id
-                  WHERE m.competition_season_id = p.competition_season_id AND a.season_id = p.season_id AND m.status = 'finished'
-                    AND a.player_id = p.player_id AND a.team_id = p.team_id)
+USING doomed d
+WHERE p.player_id = d.player_id AND p.team_id = d.team_id AND p.competition_season_id = d.competition_season_id
 """
     return statement, stale
 
@@ -269,6 +279,7 @@ CROSS JOIN LATERAL (SELECT CASE WHEN side.home THEN sc.own_goals_for_home ELSE s
                            CASE WHEN side.home THEN sc.own_goals_for_away ELSE sc.own_goals_for_home END AS own_goals_against,
                            CASE WHEN side.home THEN sc.penalties_home ELSE sc.penalties_away END AS penalties) q
 GROUP BY side.team_id
+ORDER BY side.team_id
 ON CONFLICT (team_id, competition_season_id) DO UPDATE SET
   {", ".join(f"{c} = EXCLUDED.{c}" for c in [*fixed, *cols])}, updated_at = now()
 WHERE {_distinct_guard("target", [*fixed, *cols])}

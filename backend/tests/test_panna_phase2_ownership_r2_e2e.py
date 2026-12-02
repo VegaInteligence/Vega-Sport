@@ -3527,14 +3527,18 @@ class PannaPhase2OwnershipR2E2ETest(unittest.TestCase):
                 0.85,
                 "Astra R5 P0-3: Opta-native xmetrics MUST retain verified Opta source value 0.85 when P_only survives",
             )
-            grades_after = self.db.execute("SELECT player_id, round(first_z::numeric, 2)::float8 FROM agg.player_match_grades WHERE match_id=%s ORDER BY graded_at", (mids_p3[2],)).fetchall()
-            self.assertTrue(
-                any(r[1] == 0.80 for r in grades_after),
-                f"Astra R5 P0-7: Earliest immutable first_z=0.80 MUST remain preserved on grade collision: {grades_after}",
+            # PN-69: On confirmed same-player merges, survivor p_g_canon's published first_z=2.50 wins
+            # and loser p_g_dup's redundant duplicate grade row (0.80) is deleted cleanly (cross-identity
+            # Pass 1 splits still retain CONFLICTING_FIRST_Z_GRADE protection — verified in test_panna_phase2c_e2e.py).
+            grades_after = self.db.execute("SELECT player_id, round(first_z::numeric, 2)::float8 FROM agg.player_match_grades WHERE match_id=%s ORDER BY player_id", (mids_p3[2],)).fetchall()
+            self.assertEqual(
+                grades_after,
+                [(p_g_canon, 2.50)],
+                f"PN-69: Same-player merge survivor p_g_canon MUST keep published first_z=2.50 and drop duplicate loser: {grades_after}",
             )
-            self.assertTrue(
+            self.assertFalse(
                 self.db.execute("SELECT EXISTS (SELECT 1 FROM ops.identity_review WHERE reason='CONFLICTING_FIRST_Z_GRADE')").fetchone()[0],
-                "Astra R5 P0-7: Conflicting first_z MUST record CONFLICTING_FIRST_Z_GRADE review",
+                "PN-69: Confirmed same-player merge MUST NOT record CONFLICTING_FIRST_Z_GRADE review",
             )
 
     # ------------------------------------------------------------------
@@ -4166,16 +4170,21 @@ class PannaPhase2OwnershipR2E2ETest(unittest.TestCase):
                 res_gr = ownership.repair_player_ownership(self.db, calc_conn=calc_conn, opta_players_path=p_pl, opta_lineups_path=p_lu, scratch_dir=Path(td))
             finally:
                 self.db.execute("RESET ROLE")
-            self.assertEqual(res_gr["dual_pitchapi_merged"], 0, f"Astra R6 players.py #3: Pass 3 MUST defer merge on conflicting first_z grades: {res_gr}")
-            self.assertIsNone(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (p_only,)).fetchone()[0])
-            self.assertIsNone(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (p_po,)).fetchone()[0])
-            self.assertTrue(
+            # PN-69: Confirmed same-player Pass 3 merge no longer defers on differing first_z;
+            # survivor keeps its published immutable first_z and loser's duplicate grade row is removed cleanly.
+            self.assertEqual(res_gr["dual_pitchapi_merged"], 1, f"PN-69: Pass 3 MUST merge confirmed same-player pair: {res_gr}")
+            surv_pid = p_po if self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (p_only,)).fetchone()[0] == p_po else p_only
+            loser_pid = p_only if surv_pid == p_po else p_po
+            exp_surv_fz = 2.50 if surv_pid == p_po else 0.80
+            self.assertEqual(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (loser_pid,)).fetchone()[0], surv_pid)
+            self.assertIsNone(self.db.execute("SELECT merged_into FROM core.players WHERE id=%s", (surv_pid,)).fetchone()[0])
+            self.assertFalse(
                 self.db.execute("SELECT EXISTS (SELECT 1 FROM ops.identity_review WHERE reason='CONFLICTING_FIRST_Z_GRADE')").fetchone()[0],
-                "Astra R6 players.py #3: Deferred merge MUST record CONFLICTING_FIRST_Z_GRADE review",
+                "PN-69: Confirmed same-player Pass 3 merge MUST NOT record CONFLICTING_FIRST_Z_GRADE review",
             )
-            # Real award rebuild over active core.player_match_stats keeps BOTH players' immutable first_z rows!
+            # Real award rebuild over active core.player_match_stats preserves survivor's immutable first_z!
             active_grades = [
-                (2025, gr_mids[2], int(pid), t_h, "centre_back", 90, 0.80 if pid == p_only else 2.50)
+                (2025, gr_mids[2], int(pid), t_h, "centre_back", 90, 1.99)
                 for (pid,) in self.db.execute(
                     """SELECT pms.player_id
                        FROM core.player_match_stats pms
@@ -4185,7 +4194,7 @@ class PannaPhase2OwnershipR2E2ETest(unittest.TestCase):
                     (gr_mids[2],),
                 ).fetchall()
             ]
-            self.assertEqual(len(active_grades), 2, f"Both players MUST stay active for award rebuild: {active_grades}")
+            self.assertEqual(len(active_grades), 1, f"Only survivor MUST remain active for award rebuild: {active_grades}")
             with calc_conn.transaction():
                 power.write_match_grades(calc_conn, 2025, active_grades, None, run_id)
             self.assertEqual(
@@ -4193,8 +4202,8 @@ class PannaPhase2OwnershipR2E2ETest(unittest.TestCase):
                     "SELECT player_id, round(first_z::numeric, 2)::float8 FROM agg.player_match_grades WHERE match_id=%s ORDER BY player_id",
                     (gr_mids[2],),
                 ).fetchall(),
-                sorted([(p_only, 0.80), (p_po, 2.50)]),
-                "Astra R6 players.py #3: BOTH first_z rows MUST survive normal award rebuild",
+                [(surv_pid, exp_surv_fz)],
+                "PN-69: Survivor's immutable first_z MUST survive award rebuild after same-player merge",
             )
 
     # ------------------------------------------------------------------
