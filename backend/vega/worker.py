@@ -1520,7 +1520,7 @@ def run_daily_once(worker, *, stop=None, lock_held=False):
         except TypeError:
             worker.daily()
         failed_steps = list(getattr(worker, "_last_daily_errors", ()))
-        now = worker.clock() if callable(getattr(worker, "clock", None)) else utcnow()
+        now = worker.clock() if callable(getattr(worker, "clock", None)) else _now()
         backoff_steps = _active_daily_backoffs(worker, now)
         gc.collect()
         publish_failed = False

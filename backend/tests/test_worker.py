@@ -2424,6 +2424,11 @@ class W11WorkerDispatchTest(unittest.TestCase):
         self.assertEqual(outcome4, "ok", f"clean retry recovery must emit ok; logs:\n{logs4}")
         self.assertTrue(any("step=daily_once" in ln and "outcome=ok" in ln for ln in logs4.splitlines()), logs4)
 
+        # 5. Clockless stub worker falls back to _now() cleanly without NameError (#224).
+        stub_w = types.SimpleNamespace(conn=DummyConn(), daily=lambda stop=None: None, publish=lambda force=False: None)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(worker_mod.run_daily_once(stub_w, lock_held=True), "ok")
+
     def test_TrackA_F11_calc_work_off_never_opens_calc_conn_on_backfill_or_side_off(self):
         from unittest.mock import patch
         from vega import worker as worker_mod
