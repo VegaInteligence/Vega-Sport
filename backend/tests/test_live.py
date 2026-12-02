@@ -135,7 +135,9 @@ class IngestorTest(unittest.TestCase):
         from vega.store import Store
 
         target = urlparse(DSN)
-        if target.hostname not in ("localhost", "127.0.0.1", "::1") or target.path != "/vega_v2_live_test":
+        if target.hostname not in ("localhost", "127.0.0.1", "::1") or not (
+            target.path == "/vega_v2_live_test" or target.path.startswith("/vega_v2_ta_")
+        ):
             raise RuntimeError("dedicated local live DB required")
         cls.db = fresh(DSN)
         x = cls.db.execute

@@ -142,6 +142,15 @@ Resources:
         Version: '2012-10-17'
         Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: 'sts:AssumeRole'}]
       Tags: [{Key: project, Value: vega-v2}]
+  # Zero-permission task role for native PannaData sync (Track A P1-12/P2): streams HTTPS Parquets to local
+  # ephemeral scratch and writes PostgreSQL only; never accesses MediaBucket S3 or ECS RunTask.
+  PannaTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Tags: [{Key: project, Value: vega-v2}]
   # What the worker task role calls: the image copies (head, put, list) and launching/listing the
   # on-demand heavy daily task (GH #167 / W11) with least-privilege scoping.
   TaskRole:
@@ -199,7 +208,7 @@ Resources:
         - Name: daily
           Image: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/vega-v2-worker:${ImageTag}'
           Essential: true
-          Command: [--lanes, 'score,details,reference', --side-work, once, --calc-work, off, --transfermarkt, off]
+          Command: [--lanes, 'score,details,reference', --side-work, once, --calc-work, 'off', --transfermarkt, 'off']
           StopTimeout: 60
           ReadonlyRootFilesystem: true
           Environment:
@@ -278,7 +287,7 @@ Resources:
           # Runs as a service (BackfillService): ECS starts it again whenever it stops, and
           # a deploy replaces it with the new image. It waits when its lane is empty; the
           # service is set to 0 once history is collected (BackfillDesiredCount).
-          Command: [--lanes, backfill, --calc-work, off]
+          Command: [--lanes, backfill, --calc-work, 'off']
           StopTimeout: 60
           ReadonlyRootFilesystem: true
           Environment:
@@ -286,7 +295,6 @@ Resources:
             - {Name: VEGA_EMF_METRICS, Value: '1'}
           Secrets:
             - {Name: V2_DATABASE_URL, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CollectUrlParameter}'}
-            - {Name: V2_CALC_DATABASE_URL, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CalcUrlParameter}'}
             - {Name: PITCHAPI_API_KEY, ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${PitchApiKeyParameter}'}
           LogConfiguration:
             LogDriver: awslogs
@@ -439,13 +447,14 @@ Resources:
       RuntimePlatform: {CpuArchitecture: ARM64, OperatingSystemFamily: LINUX}
       EphemeralStorage: {SizeInGiB: 25}
       ExecutionRoleArn: !GetAtt ExecutionRole.Arn
-      TaskRoleArn: !GetAtt TaskRole.Arn
+      TaskRoleArn: !GetAtt PannaTaskRole.Arn
       ContainerDefinitions:
         - Name: panna-sync
           Image: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/vega-v2-worker:${ImageTag}'
           Essential: true
           EntryPoint: [python, -m, vega.panna]
           Command: [--mode, sync, --scratch, /tmp/panna-scratch]
+          StopTimeout: 60
           Environment:
             - {Name: V2_SECRETS_REVISION, Value: !Ref SecretsRevision}
           Secrets:
@@ -472,7 +481,8 @@ Resources:
                 Condition: {ArnEquals: {'ecs:cluster': !GetAtt Cluster.Arn}}
               - Effect: Allow
                 Action: ['iam:PassRole']
-                Resource: [!GetAtt ExecutionRole.Arn, !GetAtt TaskRole.Arn]
+                Resource: [!GetAtt ExecutionRole.Arn, !GetAtt PannaTaskRole.Arn]
+                Condition: {StringEquals: {'iam:PassedToService': 'ecs-tasks.amazonaws.com'}}
   PannaDailySchedule:
     Type: AWS::Events::Rule
     Properties:

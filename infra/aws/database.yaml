@@ -14,8 +14,8 @@ Parameters:
     Default: db.t4g.medium
     AllowedValues: [db.t4g.micro, db.t4g.small, db.t4g.medium, db.t4g.large, db.m7g.large, db.r7g.large]
     Description: The doc's size is db.t4g.medium (4 GB), measured on 2026-11-09; larger classes unlocked for launch (#172, #186).
-  AllocatedStorage: {Type: Number, Default: 20, MinValue: 20, MaxValue: 500}
-  MaxAllocatedStorage: {Type: Number, Default: 100, MinValue: 20, MaxValue: 2000}
+  AllocatedStorage: {Type: Number, Default: 120, MinValue: 20, MaxValue: 500}
+  MaxAllocatedStorage: {Type: Number, Default: 300, MinValue: 20, MaxValue: 2000}
   EngineVersion: {Type: String, Default: '18', AllowedPattern: '1[78](\.\d+)?'}
   # The account API (VI-38): deploy.sh passes true once SSM /vega/v2/account-deploy is on, and
   # nothing otherwise, so the stack keeps its previous value: the security group the account

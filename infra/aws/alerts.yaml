@@ -48,6 +48,12 @@ Parameters:
     Default: 'false'
     AllowedValues: ['true', 'false']
     Description: 'true: the connections alarm counts the PannaData login vega_v2_panna (4 connections)'
+  # Track A P1-12: true while PannaScheduleState=ENABLED on worker.yaml so missing-success alerts only when scheduled.
+  WatchPannaSync:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: 'true while vega-v2-panna-daily schedule is ENABLED: alerts if no successful panna-sync run completes in 24h'
 Conditions:
   HasEmail: !Not [!Equals [!Ref AlertEmail, '']]
   HasEmail2: !Not [!Equals [!Ref AlertEmail2, '']]
@@ -56,6 +62,7 @@ Conditions:
   Live: !Equals [!Ref WatchLive, 'true']
   Account: !Equals [!Ref Account, 'true']
   Panna: !Equals [!Ref Panna, 'true']
+  PannaSync: !Equals [!Ref WatchPannaSync, 'true']
 Resources:
   Topic:
     Type: AWS::SNS::Topic
@@ -492,6 +499,196 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
+  # Track A OP-01 / P1-12: standalone ECS Fargate tasks (vega-v2-daily, vega-v2-panna-sync) do NOT carry
+  # group=service:vega-v2-worker; watch them directly via taskDefinitionArn prefix (launch + non-zero exit + 24h success).
+  DailyLaunchStopsRule:
+    Type: AWS::Events::Rule
+    Condition: Worker
+    Properties:
+      Name: vega-v2-daily-launch-stops
+      Description: vega-v2-daily standalone tasks failing to start (alerts.yaml, OP-01)
+      State: ENABLED
+      EventPattern:
+        source: [aws.ecs]
+        detail-type: ['ECS Task State Change']
+        detail:
+          clusterArn:
+            - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/vega-v2'
+          taskDefinitionArn:
+            - prefix: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/vega-v2-daily:'
+          lastStatus: [STOPPED]
+          stopCode: [TaskFailedToStart]
+  DailyLaunchStopsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: Worker
+    Properties:
+      AlarmName: vega-v2-daily-launch-stops
+      AlarmDescription: A standalone vega-v2-daily task failed to start in 30 minutes (EventBridge rule vega-v2-daily-launch-stops)
+      Namespace: AWS/Events
+      MetricName: MatchedEvents
+      Dimensions: [{Name: RuleName, Value: vega-v2-daily-launch-stops}]
+      Statistic: Sum
+      Period: 1800
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  DailyCrashStopsRule:
+    Type: AWS::Events::Rule
+    Condition: Worker
+    Properties:
+      Name: vega-v2-daily-crash-stops
+      Description: vega-v2-daily standalone tasks exiting with a non-zero exit code (alerts.yaml, OP-01)
+      State: ENABLED
+      EventPattern:
+        source: [aws.ecs]
+        detail-type: ['ECS Task State Change']
+        detail:
+          clusterArn:
+            - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/vega-v2'
+          taskDefinitionArn:
+            - prefix: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/vega-v2-daily:'
+          lastStatus: [STOPPED]
+          stopCode: [EssentialContainerExited]
+          containers:
+            exitCode:
+              - anything-but: [0]
+  DailyCrashStopsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: Worker
+    Properties:
+      AlarmName: vega-v2-daily-crash-stops
+      AlarmDescription: A standalone vega-v2-daily task exited non-zero in 30 minutes (EventBridge rule vega-v2-daily-crash-stops)
+      Namespace: AWS/Events
+      MetricName: MatchedEvents
+      Dimensions: [{Name: RuleName, Value: vega-v2-daily-crash-stops}]
+      Statistic: Sum
+      Period: 1800
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  DailyMissingSuccessFilter:
+    Type: AWS::Logs::MetricFilter
+    Condition: Worker
+    Properties:
+      LogGroupName: /ecs/vega-v2-worker
+      FilterPattern: '%step=daily_once\x20ms=[0-9]+\x20outcome=ok%'
+      MetricTransformations:
+        - {MetricNamespace: Vega/Worker, MetricName: DailyOnceSuccess, MetricValue: '1', DefaultValue: 0, Unit: Count}
+  DailyMissingSuccessAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: Worker
+    Properties:
+      AlarmName: vega-v2-daily-missing-success
+      AlarmDescription: No clean daily_once pass (outcome=ok) completed in /ecs/vega-v2-worker over the last 28 hours (24h cadence + 4h jitter/runtime grace)
+      Namespace: Vega/Worker
+      MetricName: DailyOnceSuccess
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 28
+      DatapointsToAlarm: 28
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  PannaSyncLaunchStopsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: vega-v2-panna-sync-launch-stops
+      Description: vega-v2-panna-sync standalone tasks failing to start (alerts.yaml, P1-12)
+      State: ENABLED
+      EventPattern:
+        source: [aws.ecs]
+        detail-type: ['ECS Task State Change']
+        detail:
+          clusterArn:
+            - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/vega-v2'
+          taskDefinitionArn:
+            - prefix: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/vega-v2-panna-sync:'
+          lastStatus: [STOPPED]
+          stopCode: [TaskFailedToStart]
+  PannaSyncLaunchStopsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: vega-v2-panna-sync-launch-stops
+      AlarmDescription: A standalone vega-v2-panna-sync task failed to start in 30 minutes (EventBridge rule vega-v2-panna-sync-launch-stops)
+      Namespace: AWS/Events
+      MetricName: MatchedEvents
+      Dimensions: [{Name: RuleName, Value: vega-v2-panna-sync-launch-stops}]
+      Statistic: Sum
+      Period: 1800
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  PannaSyncCrashStopsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: vega-v2-panna-sync-crash-stops
+      Description: vega-v2-panna-sync standalone tasks exiting with a non-zero exit code (alerts.yaml, P1-12)
+      State: ENABLED
+      EventPattern:
+        source: [aws.ecs]
+        detail-type: ['ECS Task State Change']
+        detail:
+          clusterArn:
+            - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/vega-v2'
+          taskDefinitionArn:
+            - prefix: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/vega-v2-panna-sync:'
+          lastStatus: [STOPPED]
+          stopCode: [EssentialContainerExited]
+          containers:
+            exitCode:
+              - anything-but: [0]
+  PannaSyncCrashStopsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: vega-v2-panna-sync-crash-stops
+      AlarmDescription: A standalone vega-v2-panna-sync task exited non-zero in 30 minutes (EventBridge rule vega-v2-panna-sync-crash-stops)
+      Namespace: AWS/Events
+      MetricName: MatchedEvents
+      Dimensions: [{Name: RuleName, Value: vega-v2-panna-sync-crash-stops}]
+      Statistic: Sum
+      Period: 1800
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  PannaSyncMissingSuccessFilter:
+    Type: AWS::Logs::MetricFilter
+    Condition: PannaSync
+    Properties:
+      LogGroupName: /ecs/vega-v2-worker
+      FilterPattern: '%\x22event\x22:\x20?\x22sync_complete\x22.*\x22status\x22:\x20?\x22ok\x22%'
+      MetricTransformations:
+        - {MetricNamespace: Vega/Worker, MetricName: PannaSyncSuccess, MetricValue: '1', DefaultValue: 0, Unit: Count}
+  PannaSyncMissingSuccessAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: PannaSync
+    Properties:
+      AlarmName: vega-v2-panna-sync-missing-success
+      AlarmDescription: No clean PannaData sync (sync_complete status=ok) completed in /ecs/vega-v2-worker over the last 28 hours while schedule is ENABLED (24h cadence + 4h jitter/runtime grace)
+      Namespace: Vega/Worker
+      MetricName: PannaSyncSuccess
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 28
+      DatapointsToAlarm: 28
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
   BackfillStopsRule:
     Type: AWS::Events::Rule
     Condition: Backfill
@@ -633,7 +830,7 @@ Resources:
     Condition: Live
     Properties:
       LogGroupName: /ecs/vega-v2-live
-      FilterPattern: '%outcome=auth_failed|outcome=daily_quota_exceeded|outcome=plan_upgrade_required\x20scope=global|outcome=lease_lost|outcome=schedule_check_failed|outcome=schedule_metadata_failed|outcome=db_query_timeout%'
+      FilterPattern: '%outcome=auth_failed|outcome=daily_quota_exceeded|outcome=plan_upgrade_required\x20scope=global|outcome=lease_lost|outcome=schedule_check_failed|outcome=schedule_metadata_failed|outcome=db_query_timeout|outcome=quota_embargo_unpersisted|outcome=db_reconnect_exhausted|outcome=broadcast_oversized%'
       MetricTransformations:
         - {MetricNamespace: Vega/Live, MetricName: LiveCriticalErrors, MetricValue: '1', DefaultValue: 0, Unit: Count}
   LiveCriticalErrorsAlarm:
@@ -641,7 +838,7 @@ Resources:
     Condition: Live
     Properties:
       AlarmName: vega-v2-live-critical-errors
-      AlarmDescription: vega-v2-live logged auth_failed, daily_quota_exceeded, global plan_upgrade_required, lease_lost, schedule guard failure, or db_query_timeout
+      AlarmDescription: vega-v2-live logged auth_failed, daily_quota_exceeded, global plan_upgrade_required, lease_lost, schedule guard failure, db_query_timeout, quota_embargo_unpersisted, db_reconnect_exhausted, or broadcast_oversized
       Namespace: Vega/Live
       MetricName: LiveCriticalErrors
       Statistic: Sum
@@ -729,7 +926,7 @@ Resources:
            {"type":"metric","x":0,"y":18,"width":12,"height":6,"properties":{"title":"Distribution (us-east-1): requests and 5xx rate","region":"us-east-1","period":300,
             "metrics":[[{"expression":"SEARCH('{AWS/CloudFront,DistributionId,Region} MetricName=\"Requests\"', 'Sum', 300)","id":"requests"}],
              [{"expression":"SEARCH('{AWS/CloudFront,DistributionId,Region} MetricName=\"5xxErrorRate\"', 'Average', 300)","id":"errors","yAxis":"right"}]]}},
-           {"type":"alarm","x":12,"y":18,"width":12,"height":6,"properties":{"title":"Alarms","alarms":["${Errors}","${Throttles}","${Copies}","${Slow}","${P95}","${Five}","${Route}","${Refused}","${Memory}","${Swap}","${Storage}","${Cpu}","${Connections}","${CpuCredits}","${CpuSurplus}"${WorkerAlarms}${BackfillAlarms}${LiveAlarms}]}}
+           {"type":"alarm","x":12,"y":18,"width":12,"height":6,"properties":{"title":"Alarms","alarms":["${Errors}","${Throttles}","${Copies}","${Slow}","${P95}","${Five}","${Route}","${Refused}","${Memory}","${Swap}","${Storage}","${Cpu}","${Connections}","${CpuCredits}","${CpuSurplus}","${PannaLaunch}","${PannaCrash}"${WorkerAlarms}${BackfillAlarms}${PannaSyncAlarms}${LiveAlarms}]}}
           ]}
         - Errors: !GetAtt ApiErrorsAlarm.Arn
           Throttles: !GetAtt ApiThrottlesAlarm.Arn
@@ -746,8 +943,11 @@ Resources:
           Connections: !GetAtt DatabaseConnectionsAlarm.Arn
           CpuCredits: !GetAtt DatabaseCpuCreditBalanceAlarm.Arn
           CpuSurplus: !GetAtt DatabaseCpuSurplusCreditsAlarm.Arn
-          WorkerAlarms: !If [Worker, !Sub ',"${WorkerDownAlarm.Arn}","${WorkerRestartsAlarm.Arn}","${ScoreLagAlarm.Arn}","${WorkerProviderDeferralsAlarm.Arn}"', '']
+          PannaLaunch: !GetAtt PannaSyncLaunchStopsAlarm.Arn
+          PannaCrash: !GetAtt PannaSyncCrashStopsAlarm.Arn
+          WorkerAlarms: !If [Worker, !Sub ',"${WorkerDownAlarm.Arn}","${WorkerRestartsAlarm.Arn}","${ScoreLagAlarm.Arn}","${WorkerProviderDeferralsAlarm.Arn}","${DailyLaunchStopsAlarm.Arn}","${DailyCrashStopsAlarm.Arn}","${DailyMissingSuccessAlarm.Arn}"', '']
           BackfillAlarms: !If [Backfill, !Sub ',"${BackfillDownAlarm.Arn}","${BackfillRestartsAlarm.Arn}"', '']
+          PannaSyncAlarms: !If [PannaSync, !Sub ',"${PannaSyncMissingSuccessAlarm.Arn}"', '']
           LiveAlarms: !If [Live, !Sub ',"${LiveReadErrorsAlarm.Arn}","${LiveIngestorLaunchStopsAlarm.Arn}","${LiveIngestorCrashStopsAlarm.Arn}","${LiveCriticalErrorsAlarm.Arn}","${LiveSchedulerErrorsAlarm.Arn}","${LiveSchedulerDroppedAlarm.Arn}","${LiveStaleFeedAlarm.Arn}"', '']
 Outputs:
   TopicArn: {Value: !Ref Topic, Export: {Name: vega-v2-alerts-topic}}

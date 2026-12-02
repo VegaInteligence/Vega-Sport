@@ -3324,15 +3324,201 @@ console.log(JSON.stringify({ restStatus: res.status, restMatch: body.match, rest
         ad_qc.close()
         self.assertEqual(precheck_calls[0], 1, f"R5 P2-4: poll_batch must run can_consume_daily_quota once before fixture 0, ran {precheck_calls[0]}")
 
+    def test_TrackA_PL31_PL32_PL34_PL35_pitchapi_live_p1_and_p2_contracts(self):
+        from vega.live.broadcast import MemoryPublisher
+        from vega.live.ingestor import Ingestor
+        from vega.live.model import Fixture, Snapshot
+        from vega.live.pitchapi_adapter import AuthFailedError, PitchApiLiveAdapter, normalize_live_snapshot
+        from vega.live.store import INGESTOR, MatchFenceError, MemoryStore
+        from vega.pitchapi import PitchClient, PitchError
+
+        # 1. PL-31 (P1-1): HTTP 401 AND HTTP 403 SUBSCRIPTION_SUSPENDED BOTH classify as SUBSCRIPTION_SUSPENDED!
+        for status_code in (401, 403):
+            with self.subTest(status=status_code):
+                attempts = []
+                client = PitchClient(
+                    "pk_test_123456",
+                    interval=0,
+                    retries=0,
+                    transport=lambda *_, sc=status_code: (
+                        sc,
+                        {},
+                        json.dumps({"error": {"code": "SUBSCRIPTION_SUSPENDED", "message": "suspended"}}).encode(),
+                    ),
+                    on_attempt=attempts.append,
+                )
+                with self.assertRaises(PitchError) as err:
+                    client.fetch("/matches/m_2fkSwK/live")
+                self.assertEqual((err.exception.code, err.exception.status), ("SUBSCRIPTION_SUSPENDED", status_code))
+                self.assertEqual(attempts[-1]["error_code"], "SUBSCRIPTION_SUSPENDED")
+
+                adapter = PitchApiLiveAdapter(client=client, store=MemoryStore(), clock=lambda: KICKOFF, daily_budget=0, log=lambda _: None)
+                with self.assertRaises(AuthFailedError) as auth_err:
+                    adapter.poll(Fixture("m_2fkSwK", KICKOFF, "OL", "PSG"))
+                self.assertEqual(auth_err.exception.code, "SUBSCRIPTION_SUSPENDED")
+                self.assertTrue(adapter.auth_failed)
+                adapter.close()
+
+        # 2. PL-32 (P1-2): Missed penalty WITH running score (0-0 or 1-0) MUST classify as missed_penalty (NEVER penalty_goal)!
+        fix = Fixture("m_pen002", KICKOFF, "OL", "PSG", home_key="t_lyon01", away_key="t_psg001", home_canon_id=1, away_canon_id=2)
+        resolver = lambda key: {"t_lyon01": 1, "t_psg001": 2}.get(key)
+        pen_raw = _snap_payload(
+            "m_pen002",
+            score_home=1,
+            score_away=0,
+            events=[
+                {
+                    "type": "penalty",
+                    "minute": 18,
+                    "team_id": "t_lyon01",
+                    "player": {"player_id": "p_aaaaa1", "name": "A. Miss"},
+                    "detail": "Penalty missed",
+                    "score_home": 0,
+                    "score_away": 0,
+                },
+                {
+                    "type": "penalty",
+                    "minute": 44,
+                    "team_id": "t_psg001",
+                    "player": {"player_id": "p_bbbbb1", "name": "B. Saved"},
+                    "detail": "Penalty saved by keeper",
+                    "score_home": 0,
+                    "score_away": 0,
+                },
+                {
+                    "type": "penalty",
+                    "minute": 67,
+                    "team_id": "t_lyon01",
+                    "player": {"player_id": "p_aaaaa1", "name": "A. Scorer"},
+                    "detail": "Penalty scored in off the post",
+                    "score_home": 1,
+                    "score_away": 0,
+                },
+            ],
+            fetched_at=KICKOFF + timedelta(minutes=70),
+        )
+        pen_snap = normalize_live_snapshot(pen_raw, fix, team_resolver=resolver)
+        self.assertEqual(
+            [e.event_type for e in pen_snap.events],
+            ["missed_penalty", "missed_penalty", "penalty_goal"],
+            "P1-2: _MISS_PENALTY_RE must run BEFORE score-field presence!",
+        )
+        self.assertFalse(pen_snap.events[0].unclassified_penalty)
+        self.assertFalse(pen_snap.events[1].unclassified_penalty)
+
+        # 3. PL-34a (Live P2): LiveStat.format_type field-name alignment + defensive status="in_play".
+        inplay_raw = _snap_payload(
+            "m_pen002",
+            status="in_play",
+            clock={"period": "2H", "minute": 58},
+            score_home=1,
+            score_away=0,
+            stats=[
+                {"key": "BallPossession", "format_type": "integerWithPercentage", "home": "58%", "away": "42%"},
+                {"key": "total_shots", "format_type": "integer", "home": 11, "away": 6},
+            ],
+            fetched_at=KICKOFF + timedelta(minutes=58),
+        )
+        inplay_snap = normalize_live_snapshot(inplay_raw, fix, team_resolver=resolver)
+        self.assertEqual((inplay_snap.status, inplay_snap.period), ("in_play", "second_half"))
+        by_side = {s.side: s.values for s in inplay_snap.stats}
+        self.assertEqual(by_side["home"]["possession_pct"], 58)
+        self.assertEqual(by_side["home"]["total_shots"], 11)
+        # Verify format_type is actually passed through to _parse_stat_value (not silently dropped as None!).
+        from vega.live import pitchapi_adapter as pa_mod
+        seen_fmts = []
+        orig_parse = pa_mod._parse_stat_value
+        try:
+            def spy_parse(target, raw, fmt):
+                seen_fmts.append((target, fmt))
+                return orig_parse(target, raw, fmt)
+            pa_mod._parse_stat_value = spy_parse
+            normalize_live_snapshot(inplay_raw, fix, team_resolver=resolver)
+        finally:
+            pa_mod._parse_stat_value = orig_parse
+        self.assertIn(("possession_pct", "integerWithPercentage"), seen_fmts, f"format_type must be forwarded, saw {seen_fmts}")
+        self.assertIn(("total_shots", "integer"), seen_fmts, f"format_type must be forwarded, saw {seen_fmts}")
+
+        # 4. PL-34b (Live P2): Late VAR score-drop on fresh dated status="finished", live=False final frame cancels ghost goal!
+        now_var = {"t": KICKOFF + timedelta(minutes=90)}
+        st_var = MemoryStore()
+        st_var.put_state({
+            "match": "m_varfn1", "match_id": 601, "provider": "pitchapi", "provider_match": "m_varfn1",
+            "home_name": "OL", "away_name": "PSG", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "scheduled", "revision": 0, "generation": 1, "next_seq": 1,
+            "core_families": [], "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+        })
+        var_frames = iter([
+            _snap_payload("m_varfn1", status="started", live=True, stale=False, score_home=2, score_away=0,
+                          clock={"period": "2H", "minute": 90},
+                          events=[
+                              {"type": "goal", "minute": 20, "team_id": "t_lyon01", "player": {"player_id": "p_aaaaa1", "name": "A. First"}},
+                              {"type": "goal", "minute": 89, "team_id": "t_lyon01", "player": {"player_id": "p_bbbbb1", "name": "B. Late"}},
+                          ],
+                          fetched_at=KICKOFF + timedelta(minutes=90)),
+            # Final whistle arrives with live=False and late VAR score drop 2-0 -> 1-0 (89' goal removed)!
+            _snap_payload("m_varfn1", status="finished", live=False, stale=False, score_home=1, score_away=0,
+                          clock={"period": "FT", "minute": 90, "added": 5},
+                          events=[
+                              {"type": "goal", "minute": 20, "team_id": "t_lyon01", "player": {"player_id": "p_aaaaa1", "name": "A. First"}},
+                          ],
+                          fetched_at=KICKOFF + timedelta(minutes=95)),
+        ])
+        ad_var = PitchApiLiveAdapter(
+            client=PitchClient("pk_test_123456", interval=0, retries=0, transport=lambda *_: (200, {}, json.dumps({"data": next(var_frames)}).encode())),
+            store=st_var, clock=lambda: now_var["t"], daily_budget=0, poll_interval=10, log=lambda _: None,
+        )
+        ing_var = Ingestor(None, ad_var, st_var, MemoryPublisher(), clock=lambda: now_var["t"], owner="o-var", log=lambda _: None)
+        ing_var.step()
+        now_var["t"] = KICKOFF + timedelta(minutes=95)
+        ing_var.step()
+        ad_var.close()
+        evs_var = {e["seq"]: e for e in st_var.events("m_varfn1")}
+        self.assertEqual((st_var.get_state("m_varfn1")["status"], st_var.get_state("m_varfn1")["home_score"]), ("finished", 1))
+        self.assertFalse(evs_var[1]["is_cancelled"])
+        self.assertTrue(evs_var[2]["is_cancelled"], f"late VAR score-drop on live=False final frame must cancel ghost goal: {evs_var}")
+
+        # 5. PL-35a (Live P2): _force_finish & _finalize_provisional MUST NOT mutate caller's state dict if write_round fails!
+        class FailingWriteStore(MemoryStore):
+            def write_round(self, *args, **kwargs):
+                raise MatchFenceError("simulated fence failure")
+
+        for method_name in ("_force_finish", "_finalize_provisional"):
+            with self.subTest(method=method_name):
+                st_fail = FailingWriteStore()
+                t_f = KICKOFF + timedelta(hours=5)
+                st_fail.lease(INGESTOR, "o-mut", (t_f + timedelta(seconds=120)).timestamp(), t_f.timestamp())
+                orig_item = {
+                    "match": "m_mut001", "match_id": 602, "provider": "pitchapi", "provider_match": "m_mut001",
+                    "home_name": "OL", "away_name": "PSG", "home_team": "t_lyon01", "away_team": "t_psg001",
+                    "kickoff_at": _iso(KICKOFF), "status": "in_play", "live_finalized": False, "forced_finish": False,
+                    "revision": 3, "generation": 1, "core_families": [],
+                    "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp()),
+                }
+                st_fail.put_state(orig_item)
+                caller_state = dict(orig_item)
+                ad_f = PitchApiLiveAdapter(client=PitchClient("pk_test_123456", interval=0, retries=0, transport=lambda *_: (200, {}, b'{"data":{}}')), store=st_fail, clock=lambda: t_f, daily_budget=0)
+                ing_f = Ingestor(None, ad_f, st_fail, MemoryPublisher(), clock=lambda: t_f, owner="o-mut", log=lambda _: None)
+                ing_f._has_ingestor_lease = True
+                with self.assertRaises(MatchFenceError):
+                    getattr(ing_f, method_name)(caller_state, t_f)
+                ad_f.close()
+                self.assertEqual(caller_state["revision"], 3, f"{method_name} must NOT mutate revision before write_round commits")
+                self.assertEqual(caller_state["status"], "in_play", f"{method_name} must NOT mutate status before write_round commits")
+                self.assertFalse(caller_state.get("live_finalized"), f"{method_name} must NOT mutate live_finalized before write_round commits")
+                self.assertFalse(caller_state.get("forced_finish"), f"{method_name} must NOT mutate forced_finish before write_round commits")
+
 
 @unittest.skipUnless(DSN, "requires VEGA_V2_LIVE_TEST_DSN")
 class PitchApiLivePostgresE2ETest(unittest.TestCase):
-    """Full PostgreSQL-backed E2E tests covering PL-01..PL-08, PL-14, PL-24..PL-27, PL-30."""
+    """Full PostgreSQL-backed E2E tests covering PL-01..PL-08, PL-14, PL-24..PL-27, PL-30, PL-33, PL-35."""
 
     @classmethod
     def setUpClass(cls):
         target = urlparse(DSN)
-        if target.hostname not in ("localhost", "127.0.0.1", "::1") or target.path != "/vega_v2_live_test":
+        if target.hostname not in ("localhost", "127.0.0.1", "::1") or not (
+            target.path == "/vega_v2_live_test" or target.path.startswith("/vega_v2_ta_")
+        ):
             raise RuntimeError("dedicated local live DB required")
         cls.db = fresh(DSN)
 
@@ -3977,6 +4163,110 @@ class PitchApiLivePostgresE2ETest(unittest.TestCase):
         self.assertEqual(st_s.get_state("m_susp01")["away_score"], 1)
         ad.close()
         ad_s.close()
+
+    def test_TrackA_PL33_PL35_pg_handoff_funnel_mismatch_history_and_core_settled_broadcast(self):
+        from vega.live import handoff
+        from vega.live.broadcast import MemoryPublisher
+        from vega.live.ingestor import Ingestor
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import HANDOFF_AUDIT_PREFIX, MemoryStore
+        from vega.pitchapi import PitchClient
+
+        # 1. PL-33 (P1-4 / F10): Match with scorer mismatch -> later resolved by core edit ->
+        #    ops.live_discrepancies stays clean (042_live.sql intact!), while handoff_audit preserves BOTH
+        #    detected AND resolved history, AND daily funnel item records idempotent denominator & skip reasons!
+        self._insert_match(41, "m_aud001", status="finished", kickoff=KICKOFF)
+        self.db.execute("UPDATE core.matches SET home_score=2, away_score=0, revision=2 WHERE id=41")
+        self.db.execute("UPDATE core.match_coverage SET events='ok', team_stats='ok' WHERE match_id=41")
+        self.db.execute("INSERT INTO core.match_events(season_id, match_id, team_id, seq, event_type, minute, player_id) VALUES (2026,41,1,0,'goal',10,9),(2026,41,1,1,'goal',20,7)")
+
+        # Match 42: forced_finish -> eligible=1, compared=0, skipped_reasons=["forced_finish"], 0 rows in ops.live_discrepancies!
+        self._insert_match(42, "m_aud002", status="finished", kickoff=KICKOFF)
+        self.db.execute("UPDATE core.matches SET home_score=1, away_score=1, revision=2 WHERE id=42")
+        self.db.execute("UPDATE core.match_coverage SET events='ok', team_stats='ok' WHERE match_id=42")
+
+        # Match 43: PL-35b core settles as canceled -> live abandoned while live was in_play -> broadcast MUST include "state"!
+        self._insert_match(43, "m_aud003", status="canceled", kickoff=KICKOFF)
+
+        store = MemoryStore()
+        pub = MemoryPublisher()
+        logs = []
+        t0 = KICKOFF + timedelta(hours=2)
+        exp = int((KICKOFF + timedelta(hours=72)).timestamp())
+        store.put_state({
+            "match": "m_aud001", "match_id": 41, "provider": "pitchapi", "provider_match": "m_aud001",
+            "home_name": "OL", "away_name": "PSG", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "finished", "live_finalized": True,
+            "home_score": 2, "away_score": 0, "revision": 2, "generation": 1, "core_families": [], "expires_at": exp,
+        })
+        store.tables["events"][("m_aud001", 1)] = {"match": "m_aud001", "seq": 1, "revision": 1, "generation": 1, "event_type": "goal", "minute": 10, "team_id": "t_lyon01", "player_id": "p_aaaaa1", "is_cancelled": False, "expires_at": exp}
+        store.tables["events"][("m_aud001", 2)] = {"match": "m_aud001", "seq": 2, "revision": 2, "generation": 1, "event_type": "goal", "minute": 20, "team_id": "t_lyon01", "player_id": "p_aaaaa1", "is_cancelled": False, "expires_at": exp}
+        store.put_state({
+            "match": "m_aud002", "match_id": 42, "provider": "pitchapi", "provider_match": "m_aud002",
+            "home_name": "OL", "away_name": "PSG", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "finished", "live_finalized": True, "forced_finish": True,
+            "home_score": 0, "away_score": 0, "revision": 2, "generation": 1, "core_families": [], "expires_at": exp,
+        })
+        store.put_state({
+            "match": "m_aud003", "match_id": 43, "provider": "pitchapi", "provider_match": "m_aud003",
+            "home_name": "OL", "away_name": "PSG", "home_team": "t_lyon01", "away_team": "t_psg001",
+            "kickoff_at": _iso(KICKOFF), "status": "in_play", "live_finalized": False,
+            "home_score": 0, "away_score": 0, "minute": 35, "revision": 2, "generation": 1, "core_families": [], "expires_at": exp,
+        })
+
+        now_box = {"t": t0}
+        adapter = PitchApiLiveAdapter(client=PitchClient("pk_test_123456", interval=0, retries=0, transport=lambda *_: (200, {}, b'{"data":{}}')), conn=self.db, store=store, clock=lambda: now_box["t"], daily_budget=0, log=logs.append)
+        ing = Ingestor(self.db, adapter, store, pub, clock=lambda: now_box["t"], owner="o-aud", log=logs.append)
+        ing.step()
+
+        # Verify match 41 discrepancy detected in Postgres AND recorded in handoff_audit!
+        self.assertEqual(self.db.execute("SELECT field FROM ops.live_discrepancies WHERE match_id=41").fetchall(), [("goal:1:scorer",)])
+        aud1 = store.get_state("m_aud001").get("handoff_audit") or {}
+        self.assertTrue(aud1.get("eligible"))
+        self.assertTrue(aud1.get("compared"))
+        self.assertEqual(aud1.get("compared_families"), ["score", "events"])
+        self.assertEqual([(h["status"], h["field"]) for h in aud1.get("mismatch_history", [])], [("detected", "goal:1:scorer")])
+
+        # Verify match 42 forced_finish recorded as skipped_reasons=["forced_finish"] with 0 Postgres discrepancies!
+        self.assertEqual(self.db.execute("SELECT count(*) FROM ops.live_discrepancies WHERE match_id=42").fetchone()[0], 0)
+        aud2 = store.get_state("m_aud002").get("handoff_audit") or {}
+        self.assertTrue(aud2.get("eligible"))
+        self.assertFalse(aud2.get("compared"))
+        self.assertIn("forced_finish", aud2.get("skipped_reasons", []))
+
+        # Verify match 43 core_settled_status ("abandoned") broadcast includes "state" with status="abandoned"!
+        m43_msgs = [msg for ch, msgs in pub.sent if ch == "/live/match/m-aud003" for msg in msgs]
+        self.assertTrue(m43_msgs, f"expected hand_over broadcast for core_settled_status abandoned, got {pub.sent}")
+        self.assertIn("state", m43_msgs[-1], f"PL-35: core_settled_status broadcast MUST include 'state': {m43_msgs[-1]}")
+        self.assertEqual(m43_msgs[-1]["state"]["status"], "abandoned")
+
+        # Now late core edit resolves match 41's scorer mismatch -> ops.live_discrepancies becomes empty,
+        # while handoff_audit["mismatch_history"] PRESERVES BOTH detected AND resolved entries!
+        self.db.execute("UPDATE core.match_events SET player_id=7 WHERE match_id=41 AND seq=0")
+        self.db.execute("UPDATE core.matches SET revision=3 WHERE id=41")
+        now_box["t"] = t0 + timedelta(minutes=5)
+        ing.step()
+        self.assertEqual(self.db.execute("SELECT field FROM ops.live_discrepancies WHERE match_id=41").fetchall(), [])
+        aud1_after = store.get_state("m_aud001").get("handoff_audit") or {}
+        self.assertEqual(
+            [(h["status"], h["field"]) for h in aud1_after.get("mismatch_history", [])],
+            [("detected", "goal:1:scorer"), ("resolved", "goal:1:scorer")],
+            f"F10: mismatch_history must preserve detected + resolved transitions: {aud1_after}",
+        )
+
+        # Verify daily aggregate funnel item in StateTable is idempotent (no double counting!) and excluded from store.states().
+        utc_day = t0.astimezone(timezone.utc).strftime("%Y-%m-%d")
+        funnel_key = f"{HANDOFF_AUDIT_PREFIX}pitchapi#{utc_day}"
+        funnel = store.get_state(funnel_key)
+        self.assertIsNotNone(funnel, f"F10: missing durable daily funnel item {funnel_key}")
+        self.assertFalse(any(s.get("match") == funnel_key for s in store.states()), "audit meta key must never leak into store.states()")
+        self.assertEqual(funnel["eligible"], 3, f"expected 3 distinct eligible matches (no double count): {funnel}")
+        self.assertEqual(funnel["compared"], 1, f"expected 1 compared match (m_aud001): {funnel}")
+        self.assertEqual(funnel["matched"], 1, f"after resolution m_aud001 is now matched: {funnel}")
+        self.assertEqual(funnel["mismatched"], 0, funnel)
+        self.assertGreaterEqual(funnel["skipped_reasons"].get("forced_finish", 0), 1, funnel)
+        self.assertTrue(any("outcome=handoff_comparison" in ln and "eligible=1" in ln for ln in logs), logs)
+        adapter.close()
 
 
 if __name__ == "__main__":

@@ -189,7 +189,7 @@ _SHOOTOUT_DETAIL_RE = re.compile(r"\b(shootout|shoot-out|penalty_shootout|penalt
 
 
 class AuthFailedError(RuntimeError):
-    """Raised on 401 UNAUTHORIZED or 403 SUBSCRIPTION_SUSPENDED so the ingestor releases lease and exits non-zero."""
+    """Raised on 401 UNAUTHORIZED or 401/403 SUBSCRIPTION_SUSPENDED so the ingestor releases lease and exits non-zero."""
 
     def __init__(self, code):
         super().__init__(code)
@@ -415,7 +415,7 @@ def normalize_live_snapshot(data, fixture, *, team_resolver=None, log=None, seen
         status, period = "scheduled", None
     elif status_key == "suspended":
         status, period = "in_play", None
-    elif status_key == "started":
+    elif status_key in ("started", "in_play"):
         if period_token in _HALF_TIME_MARKERS:
             status = "half_time"
             period = "extra_time" if (minute is not None and minute >= 90) else "first_half"
@@ -509,10 +509,10 @@ def normalize_live_snapshot(data, fixture, *, team_resolver=None, log=None, seen
                     mapped_type = "red_card"
                 elif etype == "penalty":
                     has_score = item.get("score_home") is not None and item.get("score_away") is not None
-                    if has_score:
-                        mapped_type = "penalty_goal"
-                    elif _MISS_PENALTY_RE.search(detail):
+                    if _MISS_PENALTY_RE.search(detail):
                         mapped_type = "missed_penalty"
+                    elif has_score:
+                        mapped_type = "penalty_goal"
                     else:
                         mapped_type = "missed_penalty"
                         unclassified_penalty = True
@@ -621,7 +621,7 @@ def normalize_live_snapshot(data, fixture, *, team_resolver=None, log=None, seen
         target = _STAT_ALLOWLIST.get(raw_key)
         if not target:
             continue
-        fmt = stat.get("format") or stat.get("type")
+        fmt = stat.get("format_type") or stat.get("format") or stat.get("type")
         if not isinstance(fmt, str) or fmt not in ("", "integer", "integerWithPercentage", "double", "distance"):
             fmt = None
         for side_key, bucket in (("home", away_stats if flipped else home_stats), ("away", home_stats if flipped else away_stats)):
@@ -1352,12 +1352,14 @@ class PitchApiLiveAdapter(LiveAdapter):
     def _handle_fetch_error(self, fixture, error, now, *, defer_plan_breaker=False):
         key = fixture.key
         code = error.code
+        status = getattr(error, "status", None)
         self._sync_quota_headers(getattr(error, "quota", None), now)
 
-        if code in ("UNAUTHORIZED", "SUBSCRIPTION_SUSPENDED"):
+        if code in ("UNAUTHORIZED", "SUBSCRIPTION_SUSPENDED") or status == 401:
+            auth_code = code if code in ("UNAUTHORIZED", "SUBSCRIPTION_SUSPENDED") else "UNAUTHORIZED"
             self.auth_failed = True
-            self.log(f"live provider=pitchapi fixture={key} outcome=auth_failed code={code}")
-            raise AuthFailedError(code)
+            self.log(f"live provider=pitchapi fixture={key} outcome=auth_failed code={auth_code}")
+            raise AuthFailedError(auth_code)
 
         if code == "DAILY_QUOTA_EXCEEDED":
             retry_after = getattr(error, "retry_after", None)

@@ -376,6 +376,8 @@ class Worker:
         self._probable = None  # when our probable elevens were last computed (probable.refresh, §61)
         self._retry_at = {}  # step of the daily pass that failed -> when it is tried again
         self._persisted_retry_at = {}  # persisted step name -> retry_at loaded from ops.daily_steps (#164)
+        self._last_daily_errors = []  # step names that failed during the current/last daily() pass (OP-01)
+        self._last_publish_error = None  # error_code from the last publish() call if it failed (OP-01)
         self._provider_paused_until = None  # process-wide pause after DAILY_QUOTA_EXCEEDED / SUBSCRIPTION_SUSPENDED
         self._deferred_rollups = deferred_rollups if deferred_rollups is not None else {}  # competition_season_id -> (first_seen, last_seen) monotonic timestamps (PERF-WRK-4)
         # SideProcess when the daily pass and the image copies run in a process of their own.
@@ -746,6 +748,8 @@ class Worker:
             self._retry_at[step] = retry_at
             self._persisted_retry_at[name] = retry_at
             self._persist_daily_step(name, retry_at=retry_at)
+            if hasattr(self, "_last_daily_errors"):
+                self._last_daily_errors.append(name)
             emit_metric(str(step[0]).replace(" ", "_"), (time.monotonic() - started) * 1000, outcome="error")
             print(f"daily step={name} error={error_code(error)} retry_at={retry_at.isoformat(timespec='seconds')}", flush=True)
             return False, None
@@ -780,6 +784,7 @@ class Worker:
         of the ranked seasons that lack them. Each step stands alone: one that fails is logged
         and waits RETRY_DAILY_AFTER, the others run."""
         stop = stop or (lambda: False)
+        self._last_daily_errors = []
         now = self.clock()
         scalar = lambda sql: lambda: self.calc_conn.execute(sql).fetchone()[0]
         if self._scoped != now.date():
@@ -1020,7 +1025,7 @@ class Worker:
                 except Exception as error:
                     emit_metric("planner", (time.monotonic() - plan_started) * 1000, outcome="error")
                     print(f"planner error={error_code(error)}", flush=True)
-                if self.backfill is None:
+                if self.backfill is None and self.calc_enabled:
                     self.lineup_forecasts()
                     self.match_grades()
                 if self.reader_process is not None:
@@ -1080,12 +1085,14 @@ class Worker:
 
     def publish(self, *, force=False):
         started = time.monotonic()
+        self._last_publish_error = None
         try:
             generation = publish(self.conn, self.clock(), force=force)
             if generation is not None:
                 emit_metric("publish", (time.monotonic() - started) * 1000, outcome="ok")
                 print(f"publication generation={generation}", flush=True)
         except Exception as error:
+            self._last_publish_error = error_code(error)
             emit_metric("publish", (time.monotonic() - started) * 1000, outcome="error")
             print(f"publication error={error_code(error)}", flush=True)
         # The read API's data versions (182, FAILURE_MODES_OPTIMISATIONS.md GH137A): the committed writes' marks,
@@ -1483,6 +1490,19 @@ def release_daily_lock(conn):
         pass
 
 
+def _active_daily_backoffs(worker, now):
+    """Return sorted step names still held in unexpired retry_at error backoff (in RAM or ops.daily_steps)."""
+    active = set()
+    for step, dt in (getattr(worker, "_retry_at", None) or {}).items():
+        if dt is not None and dt > now:
+            name = " ".join(str(part) for part in step) if isinstance(step, tuple) else str(step)
+            active.add(name)
+    for name, dt in (getattr(worker, "_persisted_retry_at", None) or {}).items():
+        if dt is not None and dt > now:
+            active.add(str(name))
+    return sorted(active)
+
+
 def run_daily_once(worker, *, stop=None, lock_held=False):
     """Execute one complete heavy daily pass guarded by a non-blocking PG advisory lock (#167 / W11)."""
     stop = stop or (lambda: False)
@@ -1493,13 +1513,31 @@ def run_daily_once(worker, *, stop=None, lock_held=False):
         print("daily once skipped=locked", flush=True)
         return "skipped_locked"
     try:
+        if hasattr(worker, "_last_daily_errors"):
+            worker._last_daily_errors = []
         try:
             worker.daily(stop=stop)
         except TypeError:
             worker.daily()
+        failed_steps = list(getattr(worker, "_last_daily_errors", ()))
+        now = worker.clock() if callable(getattr(worker, "clock", None)) else _now()
+        backoff_steps = _active_daily_backoffs(worker, now)
         gc.collect()
+        publish_failed = False
         if not stop():
+            if hasattr(worker, "_last_publish_error"):
+                worker._last_publish_error = None
             worker.publish(force=True)
+            publish_failed = getattr(worker, "_last_publish_error", None) is not None
+        if stop():
+            emit_metric("daily_once", (time.monotonic() - started) * 1000, outcome="stopped")
+            print(f"daily once outcome=stopped failed_steps={len(failed_steps)}", flush=True)
+            return "stopped"
+        if failed_steps or backoff_steps or publish_failed:
+            names = list(dict.fromkeys([*failed_steps, *backoff_steps, *(["publish"] if publish_failed else [])]))
+            emit_metric("daily_once", (time.monotonic() - started) * 1000, outcome="partial_error")
+            print(f"daily once outcome=partial_error failed_steps={','.join(names)}", flush=True)
+            return "partial_error"
         emit_metric("daily_once", (time.monotonic() - started) * 1000, outcome="ok")
         return "ok"
     finally:
@@ -2105,6 +2143,15 @@ def main(argv=None):
     def session():
         calc_only = args.calc_work == "only" and bool(calc_dsn)
         media_only = args.side_work == "media"
+        # F11: BackfillTask (--lanes backfill --calc-work off) and --calc-work off --side-work off never write agg.*,
+        # so NEVER open V2_CALC_DATABASE_URL (preserves vega_v2_calc's tight 4-connection limit).
+        # DailyTask (--side-work once --calc-work off) DOES still need calc_conn for daily() agg writes once locked.
+        needs_calc = (
+            bool(calc_dsn)
+            and not calc_only
+            and not media_only
+            and not (args.calc_work == "off" and (args.lanes == "backfill" or args.side_work == "off"))
+        )
         conns = [connect(calc_dsn if calc_only else dsn)]
         worker = None
         daily_lock_held = False
@@ -2125,7 +2172,7 @@ def main(argv=None):
                     print("daily once skipped=locked", flush=True)
                     return
                 daily_lock_held = True
-            if calc_dsn and not calc_only and not media_only:
+            if needs_calc:
                 conns.append(connect(calc_dsn))
             if client is not None and args.side_work not in ("only", "once", "media") and args.calc_work != "only":
                 client._pacer = DbPacer(conns[0], bucket="pitchapi")
@@ -2134,7 +2181,7 @@ def main(argv=None):
                 client,
                 lanes=tuple(x for x in args.lanes.split(",") if x),
                 cohort_delay=args.cohort_delay,
-                calc_conn=conns[0] if (calc_only or media_only) else (conns[1] if calc_dsn else None),
+                calc_conn=conns[0] if (calc_only or media_only) else (conns[1] if needs_calc else None),
                 deferred_rollups=state["pending_rollups"],
                 source_get=None if args.lanes == "backfill" or args.calc_work == "only" or media_only else __import__("vega.sources.http", fromlist=["json_getter"]).json_getter(),
                 backfill=(
