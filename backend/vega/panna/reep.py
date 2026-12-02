@@ -24,7 +24,9 @@ import re
 import resource
 import shutil
 import sys
+import threading
 import time
+from urllib.parse import urljoin, urlparse
 import urllib.request
 
 import psycopg
@@ -36,7 +38,7 @@ from ..sources import normalize
 from .catalog import normalize_country_code
 
 # ---------------------------------------------------------------------------
-# Pinned Supply Chain & Attribution Constants (PN-60, PN-62)
+# Pinned Supply Chain & Attribution Constants (PN-60, PN-62, F16, F18)
 # ---------------------------------------------------------------------------
 
 REEP_BASE_URL = "https://data.reep.football"
@@ -57,6 +59,80 @@ MIN_FREE_DISK_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 DEFAULT_DOWNLOAD_DEADLINE_S = 120.0
 DOWNLOAD_CHUNK_BYTES = 256 * 1024
 PARQUET_BATCH_SIZE = 50_000
+
+# Strict redirect destination & release-key validation (F18)
+REEP_ALLOWED_REDIRECT_HOSTS: frozenset[str] = frozenset({
+    "data.reep.football",
+    "reep.football",
+})
+REEP_MAX_REDIRECTS = 5
+_RE_SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+_RE_SAFE_REL_KEY = re.compile(r"^[A-Za-z0-9._/-]{1,512}$")
+_RE_STATUS_REASON = re.compile(r"^[a-z_]{1,40}$")
+
+# Hard compressed download ceilings (<= 1 GiB scratch budget on ARM64 Fargate, F18)
+REEP_MAX_FILE_BYTES: dict[str, int] = {
+    "redirects.parquet": 64 * 1024 * 1024,
+    "overlay_links.parquet": 128 * 1024 * 1024,
+    "entities.parquet": 512 * 1024 * 1024,
+    "bridges.parquet": 768 * 1024 * 1024,
+}
+REEP_MAX_TOTAL_DOWNLOAD_BYTES = 1024 * 1024 * 1024  # 1 GiB total across all 4 files
+
+# Hard decoded Arrow memory & row ceilings (Parquet bomb protection, especially --latest, F18)
+REEP_MAX_BATCH_DECODED_BYTES = 128 * 1024 * 1024  # 128 MiB per Arrow batch
+REEP_MAX_DECODED_BYTES: dict[str, int] = {
+    "redirects.parquet": 256 * 1024 * 1024,
+    "overlay_links.parquet": 512 * 1024 * 1024,
+    "entities.parquet": 2 * 1024 * 1024 * 1024,
+    "bridges.parquet": 4 * 1024 * 1024 * 1024,
+}
+REEP_LATEST_MAX_DECODED_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB aggregate ceiling on unpinned --latest
+REEP_MAX_PARQUET_ROWS: dict[str, int] = {
+    "redirects.parquet": 5_000_000,
+    "overlay_links.parquet": 10_000_000,
+    "entities.parquet": 25_000_000,
+    "bridges.parquet": 100_000_000,
+}
+
+# Process-local load status & single-entry index cache (P1-9, F16)
+_REEP_LOAD_LOCK = threading.Lock()
+_LAST_REEP_LOAD_STATE: dict[str, object] = {"status": "idle", "stamp": None, "error": None}
+
+_REEP_INDEX_CACHE_LOCK = threading.Lock()
+_REEP_INDEX_CACHE: dict[str, object] | None = None
+_REEP_INDEX_CACHE_STATS: dict[str, int] = {"hits": 0, "delta_hits": 0, "misses": 0}
+
+
+def reset_last_reep_load_state() -> None:
+    """Reset the last Reep load-status tracker before a CLI sync invocation (F16)."""
+    with _REEP_LOAD_LOCK:
+        _LAST_REEP_LOAD_STATE.update(status="idle", stamp=None, error=None)
+
+
+def _record_reep_load_state(status: str, *, stamp: str | None = None, error: str | None = None) -> None:
+    with _REEP_LOAD_LOCK:
+        _LAST_REEP_LOAD_STATE.update(status=status, stamp=stamp, error=error)
+
+
+def get_last_reep_load_state() -> dict[str, object]:
+    """Return a copy of the latest Reep load/build status ('idle' | 'ok' | 'degraded') (F16)."""
+    with _REEP_LOAD_LOCK:
+        return dict(_LAST_REEP_LOAD_STATE)
+
+
+def clear_reep_index_cache() -> None:
+    """Evict the single-entry cached ReepIndex (frees memory & resets cache stats, P1-9)."""
+    global _REEP_INDEX_CACHE
+    with _REEP_INDEX_CACHE_LOCK:
+        _REEP_INDEX_CACHE = None
+        _REEP_INDEX_CACHE_STATS.update(hits=0, delta_hits=0, misses=0)
+
+
+def get_reep_index_cache_stats() -> dict[str, int]:
+    """Return single-entry ReepIndex cache hit/delta/miss counters (P1-9)."""
+    with _REEP_INDEX_CACHE_LOCK:
+        return dict(_REEP_INDEX_CACHE_STATS)
 
 REEP_ATTRIBUTION = {
     "source": "reep",
@@ -442,11 +518,18 @@ _ISO_TO_FIFA: dict[str, str] = {
     "SDN": "SDN", "TZA": "TAN", "TTO": "TRI", "VUT": "VAN",
 }
 _UK_HOME_NATIONS = frozenset({"GBR", "ENG", "SCO", "WAL", "NIR"})
+_UK_SUBDIV_TO_FIFA: dict[str, str] = {
+    "GB-ENG": "ENG",
+    "GB-SCT": "SCO",
+    "GB-WLS": "WAL",
+    "GB-NIR": "NIR",
+}
 _KNOWN_COUNTRY_CODES = frozenset(
     set(_ISO2_TO_FIFA.keys())
     | set(_ISO2_TO_FIFA.values())
     | set(_ISO_TO_FIFA.keys())
     | set(_ISO_TO_FIFA.values())
+    | set(_UK_SUBDIV_TO_FIFA.keys())
     | _UK_HOME_NATIONS
 )
 
@@ -464,6 +547,8 @@ def _canonical_country_code(code: str | None) -> str | None:
     raw = str(code).strip().upper()
     if not raw:
         return None
+    if raw in _UK_SUBDIV_TO_FIFA:
+        return _UK_SUBDIV_TO_FIFA[raw]
     if len(raw) == 2 and raw in _ISO2_TO_FIFA:
         return _ISO2_TO_FIFA[raw]
     norm = normalize_country_code(raw)
@@ -636,12 +721,71 @@ def _rss_mib() -> float:
 
 
 # ---------------------------------------------------------------------------
-# Off-Transaction Supply-Chain Verification & Bounded Downloads (PN-60)
+# Off-Transaction Supply-Chain Verification & Bounded Downloads (PN-60, F18)
 # ---------------------------------------------------------------------------
 
+def _validate_safe_rel_key(raw_key: str, *, field_name: str) -> str:
+    """Validate a release.json / latest.json relative object key against URL injection & path traversal (F18)."""
+    key = str(raw_key or "").strip()
+    if (
+        not key
+        or "://" in key
+        or "\\" in key
+        or key.startswith("//")
+        or "@" in key
+        or "?" in key
+        or "#" in key
+        or not _RE_SAFE_REL_KEY.fullmatch(key)
+    ):
+        raise ReepIntegrityError(f"Unsafe Reep object key in {field_name}: {raw_key!r}")
+    stripped = key.lstrip("/")
+    if not stripped:
+        raise ReepIntegrityError(f"Empty Reep object key in {field_name}")
+    parts = stripped.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise ReepIntegrityError(f"Path traversal or empty segment in {field_name}: {raw_key!r}")
+    return stripped
+
+
+class _ReepSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed HTTPS redirect handler restricted to same-host / allowlisted CDN hosts (F18)."""
+
+    def __init__(self, *, allowed_hosts: set[str] | frozenset[str], max_redirects: int = REEP_MAX_REDIRECTS):
+        super().__init__()
+        self.allowed_hosts = frozenset(h.lower() for h in allowed_hosts if h)
+        self.max_redirects = max(0, int(max_redirects))
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        count = int(getattr(req, "_reep_redirect_count", 0)) + 1
+        if count > self.max_redirects:
+            raise ReepIntegrityError(f"Too many Reep HTTP redirects ({count} > {self.max_redirects})")
+        orig = urlparse(req.full_url)
+        resolved = urljoin(req.full_url, str(newurl or ""))
+        dest = urlparse(resolved)
+        if dest.scheme.lower() != "https":
+            raise ReepIntegrityError(f"Disallowed Reep redirect scheme: {dest.scheme!r} ({resolved})")
+        dest_host = (dest.hostname or "").lower()
+        if not dest_host or dest_host not in self.allowed_hosts:
+            raise ReepIntegrityError(f"Disallowed Reep redirect host: {dest_host!r} ({resolved})")
+        orig_port = orig.port or 443
+        dest_port = dest.port or 443
+        if dest_port != 443 and dest_port != orig_port:
+            raise ReepIntegrityError(f"Disallowed Reep redirect port: {dest_port} ({resolved})")
+        next_req = super().redirect_request(req, fp, code, msg, headers, resolved)
+        if next_req is not None:
+            next_req._reep_redirect_count = count  # type: ignore[attr-defined]
+        return next_req
+
+
 def _default_fetcher(url: str, timeout: float):
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme.lower() != "https" or not host:
+        raise ReepIntegrityError(f"Refusing non-HTTPS Reep download URL: {url!r}")
+    allowed = set(REEP_ALLOWED_REDIRECT_HOSTS) | {host}
+    opener = urllib.request.build_opener(_ReepSafeRedirectHandler(allowed_hosts=allowed))
     req = urllib.request.Request(url, headers={"User-Agent": REEP_USER_AGENT})
-    return urllib.request.urlopen(req, timeout=max(1.0, float(timeout)))
+    return opener.open(req, timeout=max(1.0, float(timeout)))
 
 
 def _read_bounded_bytes(url: str, *, max_bytes: int, deadline: float, fetcher, max_retries: int = 3) -> bytes:
@@ -759,10 +903,43 @@ def verify_and_prepare_reep_dir(
     fetcher=None,
     max_retries: int = 3,
 ) -> ReepReleaseFiles:
-    """Verify pinned release.json BEFORE trusting per-file SHA-256 checksums and byte ceilings (PN-60).
+    """Verify pinned release.json BEFORE trusting per-file SHA-256 checksums and byte ceilings (PN-60, F18).
 
     Runs strictly outside any DB transaction. Never downloads when `reep_dir` is provided.
     """
+    try:
+        res = _verify_and_prepare_reep_dir_impl(
+            reep_dir=reep_dir,
+            scratch_dir=scratch_dir,
+            expected_stamp=expected_stamp,
+            expected_release_sha256=expected_release_sha256,
+            latest=latest,
+            base_url=base_url,
+            min_free_bytes=min_free_bytes,
+            deadline_seconds=deadline_seconds,
+            fetcher=fetcher,
+            max_retries=max_retries,
+        )
+        _record_reep_load_state("ok", stamp=res.stamp, error=None)
+        return res
+    except Exception as exc:
+        _record_reep_load_state("degraded", stamp=None, error=f"{type(exc).__name__}: {str(exc)[:300]}")
+        raise
+
+
+def _verify_and_prepare_reep_dir_impl(
+    reep_dir: Path | None = None,
+    *,
+    scratch_dir: Path | None = None,
+    expected_stamp: str = REEP_RELEASE_STAMP,
+    expected_release_sha256: str = REEP_RELEASE_JSON_SHA256,
+    latest: bool = False,
+    base_url: str = REEP_BASE_URL,
+    min_free_bytes: int = MIN_FREE_DISK_BYTES,
+    deadline_seconds: float = DEFAULT_DOWNLOAD_DEADLINE_S,
+    fetcher=None,
+    max_retries: int = 3,
+) -> ReepReleaseFiles:
     fetch_fn = fetcher or _default_fetcher
 
     if reep_dir is not None:
@@ -794,21 +971,35 @@ def verify_and_prepare_reep_dir(
         if not isinstance(files_meta, dict):
             raise ReepSchemaError("release.json missing files dict")
         resolved: dict[str, Path] = {}
+        total_declared = 0
         for fname in REEP_REQUIRED_FILES:
             entry = files_meta.get(fname)
             if not isinstance(entry, dict) or "sha256" not in entry or "bytes" not in entry:
                 raise ReepSchemaError(f"release.json missing entry for {fname}")
+            exp_bytes = int(entry["bytes"])
+            exp_sha = str(entry["sha256"])
+            if exp_bytes <= 0 or exp_bytes > REEP_MAX_FILE_BYTES[fname]:
+                raise ReepIntegrityError(
+                    f"{fname} declared byte size out of bounds ({exp_bytes} > {REEP_MAX_FILE_BYTES[fname]})"
+                )
+            if not _RE_SHA256_HEX.fullmatch(exp_sha):
+                raise ReepIntegrityError(f"{fname} invalid declared sha256: {exp_sha!r}")
+            total_declared += exp_bytes
+            if total_declared > REEP_MAX_TOTAL_DOWNLOAD_BYTES:
+                raise ReepIntegrityError(
+                    f"Total declared Reep release bytes exceeded ceiling ({total_declared} > {REEP_MAX_TOTAL_DOWNLOAD_BYTES})"
+                )
             fpath = rdir / fname
             if not fpath.is_file():
                 raise ReepIntegrityError(f"Missing required Reep file: {fpath}")
             f_sha, f_len = _sha256_file(fpath)
-            if f_len != int(entry["bytes"]):
+            if f_len != exp_bytes:
                 raise ReepIntegrityError(
-                    f"{fname} byte size mismatch (got {f_len}, expected {entry['bytes']})"
+                    f"{fname} byte size mismatch (got {f_len}, expected {exp_bytes})"
                 )
-            if f_sha != str(entry["sha256"]):
+            if f_sha != exp_sha:
                 raise ReepIntegrityError(
-                    f"{fname} SHA-256 mismatch (got {f_sha}, expected {entry['sha256']})"
+                    f"{fname} SHA-256 mismatch (got {f_sha}, expected {exp_sha})"
                 )
             resolved[fname] = fpath
         return ReepReleaseFiles(
@@ -850,13 +1041,14 @@ def verify_and_prepare_reep_dir(
             if not isinstance(latest_doc, dict) or latest_doc.get("schema") != "reep-public-selection/v1":
                 raise ReepSchemaError("Unexpected latest.json schema")
             rel_ref = latest_doc.get("release") or {}
-            rel_key = str(rel_ref.get("key") or "")
+            rel_key_raw = str(rel_ref.get("key") or "")
             rel_expected_sha = str(rel_ref.get("sha256") or "")
             rel_expected_bytes = int(rel_ref.get("bytes") or 0)
-            if not rel_key or len(rel_expected_sha) != 64 or rel_expected_bytes <= 0:
+            if not rel_key_raw or not _RE_SHA256_HEX.fullmatch(rel_expected_sha) or rel_expected_bytes <= 0 or rel_expected_bytes > REEP_RELEASE_JSON_MAX_BYTES:
                 raise ReepSchemaError("Malformed release pointer in latest.json")
+            rel_key = _validate_safe_rel_key(rel_key_raw, field_name="latest.release.key")
             rel_raw = _read_bounded_bytes(
-                f"{base}/{rel_key.lstrip('/')}",
+                f"{base}/{rel_key}",
                 max_bytes=min(rel_expected_bytes, REEP_RELEASE_JSON_MAX_BYTES),
                 deadline=deadline,
                 fetcher=fetch_fn,
@@ -866,7 +1058,7 @@ def verify_and_prepare_reep_dir(
             if len(rel_raw) != rel_expected_bytes or actual_rel_sha != rel_expected_sha:
                 raise ReepIntegrityError("latest.json -> release.json hash/size mismatch")
         else:
-            rel_key = f"releases/{expected_stamp}/release.json"
+            rel_key = _validate_safe_rel_key(f"releases/{expected_stamp}/release.json", field_name="pinned.release.key")
             rel_raw = _read_bounded_bytes(
                 f"{base}/{rel_key}",
                 max_bytes=REEP_RELEASE_JSON_MAX_BYTES,
@@ -894,6 +1086,29 @@ def verify_and_prepare_reep_dir(
         if not isinstance(files_meta, dict):
             raise ReepSchemaError("release.json missing files dict")
 
+        # Validate ALL declared file entries & ceilings BEFORE downloading any bytes (F18)
+        validated_entries: list[tuple[str, str, str, int]] = []
+        total_declared = 0
+        for fname in REEP_REQUIRED_FILES:
+            entry = files_meta.get(fname)
+            if not isinstance(entry, dict) or not entry.get("key") or not entry.get("sha256") or entry.get("bytes") is None:
+                raise ReepSchemaError(f"release.json missing metadata for {fname}")
+            safe_key = _validate_safe_rel_key(str(entry["key"]), field_name=f"files.{fname}.key")
+            exp_sha = str(entry["sha256"])
+            exp_bytes = int(entry["bytes"])
+            if not _RE_SHA256_HEX.fullmatch(exp_sha):
+                raise ReepIntegrityError(f"{fname} invalid declared sha256: {exp_sha!r}")
+            if exp_bytes <= 0 or exp_bytes > REEP_MAX_FILE_BYTES[fname]:
+                raise ReepIntegrityError(
+                    f"{fname} declared byte size out of bounds ({exp_bytes} > {REEP_MAX_FILE_BYTES[fname]})"
+                )
+            total_declared += exp_bytes
+            if total_declared > REEP_MAX_TOTAL_DOWNLOAD_BYTES:
+                raise ReepIntegrityError(
+                    f"Total declared Reep download bytes exceeded ceiling ({total_declared} > {REEP_MAX_TOTAL_DOWNLOAD_BYTES})"
+                )
+            validated_entries.append((fname, safe_key, exp_sha, exp_bytes))
+
         # Persist verified release.json atomically
         rel_part = target_dir / "release.json.part"
         try:
@@ -903,20 +1118,15 @@ def verify_and_prepare_reep_dir(
             rel_part.unlink(missing_ok=True)
 
         resolved = {}
-        for fname in REEP_REQUIRED_FILES:
-            entry = files_meta.get(fname)
-            if not isinstance(entry, dict) or not entry.get("key") or not entry.get("sha256") or not entry.get("bytes"):
-                raise ReepSchemaError(f"release.json missing metadata for {fname}")
+        for fname, safe_key, exp_sha, exp_bytes in validated_entries:
             dest = target_dir / fname
-            exp_sha = str(entry["sha256"])
-            exp_bytes = int(entry["bytes"])
             # Reuse already-verified file in scratch if present
             if dest.is_file():
                 cur_sha, cur_len = _sha256_file(dest)
                 if cur_len == exp_bytes and cur_sha == exp_sha:
                     resolved[fname] = dest
                     continue
-            file_url = f"{base}/{str(entry['key']).lstrip('/')}"
+            file_url = f"{base}/{safe_key}"
             _download_verified_file(
                 file_url,
                 dest,
@@ -988,23 +1198,92 @@ def _rg_may_contain(rg_meta, col_idx: int | None, wanted: set[str]) -> bool:
     return any(lo <= w <= hi for w in wanted)
 
 
-def _record_bijection(ext_to_rid: dict[str, object], rid_to_ext: dict[str, object], ext: str, rid: str) -> None:
-    prev_r = ext_to_rid.get(ext)
-    if prev_r is None:
-        ext_to_rid[ext] = rid
-    elif prev_r is not _MULTI and prev_r != rid:
-        ext_to_rid[ext] = _MULTI
+def _record_one_way(mapping: dict[str, object], key: str, value: str) -> None:
+    prev = mapping.get(key)
+    if prev is None:
+        mapping[key] = value
+    elif prev is not _MULTI and prev != value:
+        mapping[key] = _MULTI
 
-    prev_e = rid_to_ext.get(rid)
-    if prev_e is None:
-        rid_to_ext[rid] = ext
-    elif prev_e is not _MULTI and prev_e != ext:
-        rid_to_ext[rid] = _MULTI
+
+def _record_bijection(ext_to_rid: dict[str, object], rid_to_ext: dict[str, object], ext: str, rid: str) -> None:
+    _record_one_way(ext_to_rid, ext, rid)
+    _record_one_way(rid_to_ext, rid, ext)
+
+
+def _iter_bounded_parquet_batches(
+    pf: pq.ParquetFile,
+    fname: str,
+    *,
+    columns: list[str],
+    row_groups: list[int] | None = None,
+    budget: dict[str, object] | None = None,
+):
+    """Stream Arrow RecordBatches with hard row, per-batch, per-file, and aggregate decoded-byte ceilings (F18).
+
+    NEVER calls read_row_group() (which materializes an entire row group at once).
+    """
+    if row_groups is not None and len(row_groups) == 0:
+        return
+    num_rows = int(pf.metadata.num_rows) if pf.metadata is not None else 0
+    max_rows = REEP_MAX_PARQUET_ROWS[fname]
+    if num_rows > max_rows:
+        raise ReepIntegrityError(f"{fname} row count exceeded ceiling ({num_rows} > {max_rows})")
+
+    max_file_bytes = REEP_MAX_DECODED_BYTES[fname]
+    file_decoded = 0
+    iter_kw: dict[str, object] = {"batch_size": PARQUET_BATCH_SIZE, "columns": columns}
+    if row_groups is not None:
+        iter_kw["row_groups"] = row_groups
+
+    for batch in pf.iter_batches(**iter_kw):
+        b_bytes = int(batch.nbytes)
+        if b_bytes > REEP_MAX_BATCH_DECODED_BYTES:
+            raise ReepIntegrityError(
+                f"{fname} single batch decoded bytes exceeded ceiling ({b_bytes} > {REEP_MAX_BATCH_DECODED_BYTES})"
+            )
+        file_decoded += b_bytes
+        if file_decoded > max_file_bytes:
+            raise ReepIntegrityError(
+                f"{fname} decoded bytes exceeded ceiling ({file_decoded} > {max_file_bytes})"
+            )
+        if budget is not None:
+            per_file: dict[str, int] = budget["per_file_max"]  # type: ignore[assignment]
+            if file_decoded > per_file.get(fname, 0):
+                per_file[fname] = file_decoded
+            agg_limit = int(budget["limit_bytes"])  # type: ignore[arg-type]
+            agg_total = sum(per_file.values())
+            if agg_total > agg_limit:
+                raise ReepIntegrityError(
+                    f"Aggregate decoded Parquet bytes exceeded ceiling ({agg_total} > {agg_limit})"
+                )
+        yield batch
+
+
+def _matching_row_groups(
+    pf: pq.ParquetFile,
+    *,
+    et_col: int | None,
+    wanted_ets: set[str],
+    pr_col: int | None = None,
+    wanted_provs: set[str] | None = None,
+) -> list[int]:
+    rgs: list[int] = []
+    for rg_idx in range(pf.num_row_groups):
+        rg_meta = pf.metadata.row_group(rg_idx)
+        if not _rg_may_contain(rg_meta, et_col, wanted_ets):
+            continue
+        if pr_col is not None and wanted_provs is not None and not _rg_may_contain(rg_meta, pr_col, wanted_provs):
+            continue
+        rgs.append(rg_idx)
+    return rgs
 
 
 def _load_and_validate_redirects(
     redirects_path: Path,
     entities_path: Path,
+    *,
+    budget: dict[str, object] | None = None,
 ) -> tuple[dict[str, tuple[str, str]], set[str], dict[str, int]]:
     """Resolve redirects.parquet against entities.parquet, rejecting cycles, dangling targets & cross-type redirects (PN-57)."""
     pf_r = pq.ParquetFile(redirects_path)
@@ -1012,7 +1291,7 @@ def _load_and_validate_redirects(
     raw_map: dict[str, str] = {}
     invalid_sources: set[str] = set()
     conflict_cnt = 0
-    for batch in pf_r.iter_batches(batch_size=PARQUET_BATCH_SIZE, columns=["from_id", "to_id"]):
+    for batch in _iter_bounded_parquet_batches(pf_r, "redirects.parquet", columns=["from_id", "to_id"], budget=budget):
         cols = batch.to_pydict()
         for src, dst in zip(cols["from_id"], cols["to_id"]):
             if not src or not dst:
@@ -1061,7 +1340,9 @@ def _load_and_validate_redirects(
     if needed_ids:
         pf_e = pq.ParquetFile(entities_path)
         _validate_parquet_schema(pf_e, "entities.parquet")
-        for batch in pf_e.iter_batches(batch_size=PARQUET_BATCH_SIZE, columns=["reep_id", "entity_type"]):
+        for batch in _iter_bounded_parquet_batches(
+            pf_e, "entities.parquet", columns=["reep_id", "entity_type"], budget=budget,
+        ):
             cols = batch.to_pydict()
             for rid, et in zip(cols["reep_id"], cols["entity_type"]):
                 if rid in needed_ids and et:
@@ -1105,23 +1386,544 @@ def _normalize_reep_gender(raw: str | None) -> str | None:
     return None
 
 
+def _compute_overlap_counts(rid_to_ext: dict[str, dict[str, object]]) -> tuple[dict[str, int], int]:
+    opta_rids = rid_to_ext.get("opta", {})
+    overlap_counts: dict[str, int] = {}
+    anchor_union_rids: set[str] = set()
+    anchor_union_provs = {"transfermarkt", "uefa", "fifa", "wikidata"}
+    for prov, rmap in rid_to_ext.items():
+        if prov == "opta":
+            overlap_counts["opta"] = sum(1 for v in rmap.values() if isinstance(v, str))
+        else:
+            hits = [r for r, v in rmap.items() if isinstance(v, str) and isinstance(opta_rids.get(r), str)]
+            overlap_counts[prov] = len(hits)
+            if prov in anchor_union_provs:
+                anchor_union_rids.update(hits)
+    return overlap_counts, len(anchor_union_rids)
+
+
+def _iter_normalized_bridge_edges(
+    pf_b: pq.ParquetFile,
+    pf_o: pq.ParquetFile,
+    *,
+    wanted_ets: set[str],
+    b_rgs: list[int],
+    o_rgs: list[int],
+    valid_redirects: dict[str, tuple[str, str]],
+    invalid_redirect_sources: set[str],
+    budget: dict[str, object] | None,
+):
+    """Yield normalized (et, canon_prov, ext_s, rid_s, is_bad_redir) tuples via bounded Arrow streaming."""
+    for batch in _iter_bounded_parquet_batches(
+        pf_b,
+        "bridges.parquet",
+        columns=["reep_id", "provider", "namespace", "external_id", "entity_type"],
+        row_groups=b_rgs,
+        budget=budget,
+    ):
+        cols = batch.to_pydict()
+        rids = cols["reep_id"]
+        provs = cols["provider"]
+        nss = cols["namespace"]
+        exts = cols["external_id"]
+        ets = cols["entity_type"]
+        for i in range(len(rids)):
+            et = ets[i]
+            if et not in wanted_ets:
+                continue
+            allow = _BRIDGE_ALLOWLIST.get((et, provs[i], nss[i]))
+            if allow is None:
+                continue
+            canon_prov, rx = allow
+            ext_raw = exts[i]
+            rid_raw = rids[i]
+            if not ext_raw or not rid_raw:
+                continue
+            ext_s = str(ext_raw).strip()
+            if not rx.fullmatch(ext_s):
+                continue
+            rid_s = str(rid_raw).strip()
+            if rid_s in invalid_redirect_sources:
+                yield et, canon_prov, ext_s, rid_s, True
+                continue
+            redir = valid_redirects.get(rid_s)
+            if redir is not None:
+                target_rid, target_et = redir
+                if target_et != et:
+                    yield et, canon_prov, ext_s, rid_s, True
+                    continue
+                rid_s = target_rid
+            yield et, canon_prov, ext_s, rid_s, False
+        del cols
+
+    overlay_ets = wanted_ets & {"team", "player"}
+    if overlay_ets:
+        for batch in _iter_bounded_parquet_batches(
+            pf_o,
+            "overlay_links.parquet",
+            columns=["reep_id", "qid", "entity_type"],
+            row_groups=o_rgs,
+            budget=budget,
+        ):
+            cols = batch.to_pydict()
+            rids = cols["reep_id"]
+            qids = cols["qid"]
+            ets = cols["entity_type"]
+            for i in range(len(rids)):
+                et = ets[i]
+                if et not in overlay_ets:
+                    continue
+                qid_raw = qids[i]
+                rid_raw = rids[i]
+                if not qid_raw or not rid_raw:
+                    continue
+                qid_s = str(qid_raw).strip()
+                if not _RE_WIKIDATA_QID.fullmatch(qid_s):
+                    continue
+                rid_s = str(rid_raw).strip()
+                if rid_s in invalid_redirect_sources:
+                    yield et, "wikidata", qid_s, rid_s, True
+                    continue
+                redir = valid_redirects.get(rid_s)
+                if redir is not None:
+                    target_rid, target_et = redir
+                    if target_et != et:
+                        yield et, "wikidata", qid_s, rid_s, True
+                        continue
+                    rid_s = target_rid
+                yield et, "wikidata", qid_s, rid_s, False
+            del cols
+
+
+def _build_projected_slices(
+    pf_b: pq.ParquetFile,
+    pf_o: pq.ParquetFile,
+    *,
+    cands_by_et: dict[str, dict[str, set[str]]],
+    valid_redirects: dict[str, tuple[str, str]],
+    invalid_redirect_sources: set[str],
+    budget: dict[str, object] | None,
+) -> dict[str, ReepEntitySlice]:
+    """O(|candidate_keys|) 3-pass streaming global bijection projection (zero full-world dict materialization, P1-9)."""
+    proj_ets = set(cands_by_et.keys())
+    if not proj_ets:
+        return {}
+
+    b_et_col = _col_index_by_name(pf_b, "entity_type")
+    b_pr_col = _col_index_by_name(pf_b, "provider")
+    o_et_col = _col_index_by_name(pf_o, "entity_type")
+
+    raw_provs: set[str] = set()
+    for et in proj_ets:
+        raw_provs.update(_RAW_PROVIDERS_BY_ENTITY.get(et, ()))
+    b_rgs = _matching_row_groups(pf_b, et_col=b_et_col, wanted_ets=proj_ets, pr_col=b_pr_col, wanted_provs=raw_provs)
+    o_rgs = _matching_row_groups(pf_o, et_col=o_et_col, wanted_ets=proj_ets & {"team", "player"})
+
+    proj_e2r: dict[str, dict[str, dict[str, object]]] = {
+        et: {p: {} for p in _CANON_PROVIDERS_BY_ENTITY[et]} for et in proj_ets
+    }
+    proj_r2e: dict[str, dict[str, dict[str, object]]] = {
+        et: {p: {} for p in _CANON_PROVIDERS_BY_ENTITY[et]} for et in proj_ets
+    }
+
+    # Pass A: Compute exact global ext_to_rid strictly for requested candidate_keys
+    any_cand_keys = any(bool(kset) for pm in cands_by_et.values() for kset in pm.values())
+    if any_cand_keys:
+        for et, canon_prov, ext_s, rid_s, is_bad in _iter_normalized_bridge_edges(
+            pf_b, pf_o,
+            wanted_ets=proj_ets, b_rgs=b_rgs, o_rgs=o_rgs,
+            valid_redirects=valid_redirects,
+            invalid_redirect_sources=invalid_redirect_sources,
+            budget=budget,
+        ):
+            et_provs = cands_by_et[et]
+            wanted_ks = et_provs.get(canon_prov)
+            if not wanted_ks or ext_s not in wanted_ks:
+                continue
+            if is_bad:
+                proj_e2r[et][canon_prov][ext_s] = _MULTI
+            else:
+                _record_one_way(proj_e2r[et][canon_prov], ext_s, rid_s)
+
+    # Pass B: Compute exact global rid_to_ext across ALL providers strictly for touched_rids
+    touched_rids: dict[str, set[str]] = {
+        et: {v for emap in proj_e2r[et].values() for v in emap.values() if isinstance(v, str)}
+        for et in proj_ets
+    }
+    ets_with_rids = {et for et, rset in touched_rids.items() if rset}
+    if ets_with_rids:
+        raw_provs_b: set[str] = set()
+        for et in ets_with_rids:
+            raw_provs_b.update(_RAW_PROVIDERS_BY_ENTITY.get(et, ()))
+        b_rgs_b = _matching_row_groups(pf_b, et_col=b_et_col, wanted_ets=ets_with_rids, pr_col=b_pr_col, wanted_provs=raw_provs_b)
+        o_rgs_b = _matching_row_groups(pf_o, et_col=o_et_col, wanted_ets=ets_with_rids & {"team", "player"})
+        for et, canon_prov, ext_s, rid_s, is_bad in _iter_normalized_bridge_edges(
+            pf_b, pf_o,
+            wanted_ets=ets_with_rids, b_rgs=b_rgs_b, o_rgs=o_rgs_b,
+            valid_redirects=valid_redirects,
+            invalid_redirect_sources=invalid_redirect_sources,
+            budget=budget,
+        ):
+            if is_bad:
+                continue
+            if rid_s in touched_rids[et]:
+                _record_one_way(proj_r2e[et][canon_prov], rid_s, ext_s)
+
+    # Pass C: Verify exact global reverse cardinality (ext_to_rid) for newly discovered target external keys
+    verify_exts: dict[str, dict[str, set[str]]] = {}
+    for et in ets_with_rids:
+        et_verify: dict[str, set[str]] = {}
+        already_checked = cands_by_et[et]
+        for prov, rmap in proj_r2e[et].items():
+            checked_p = already_checked.get(prov) or set()
+            need = {ev for ev in rmap.values() if isinstance(ev, str) and ev not in checked_p}
+            if need:
+                et_verify[prov] = need
+        if et_verify:
+            verify_exts[et] = et_verify
+
+    if verify_exts:
+        ets_c = set(verify_exts.keys())
+        raw_provs_c: set[str] = set()
+        for et in ets_c:
+            raw_provs_c.update(_RAW_PROVIDERS_BY_ENTITY.get(et, ()))
+        b_rgs_c = _matching_row_groups(pf_b, et_col=b_et_col, wanted_ets=ets_c, pr_col=b_pr_col, wanted_provs=raw_provs_c)
+        o_rgs_c = _matching_row_groups(pf_o, et_col=o_et_col, wanted_ets=ets_c & {"team", "player"})
+        for et, canon_prov, ext_s, rid_s, is_bad in _iter_normalized_bridge_edges(
+            pf_b, pf_o,
+            wanted_ets=ets_c, b_rgs=b_rgs_c, o_rgs=o_rgs_c,
+            valid_redirects=valid_redirects,
+            invalid_redirect_sources=invalid_redirect_sources,
+            budget=budget,
+        ):
+            need_ks = verify_exts[et].get(canon_prov)
+            if not need_ks or ext_s not in need_ks:
+                continue
+            if is_bad:
+                proj_e2r[et][canon_prov][ext_s] = _MULTI
+            else:
+                _record_one_way(proj_e2r[et][canon_prov], ext_s, rid_s)
+
+    out: dict[str, ReepEntitySlice] = {}
+    for et in proj_ets:
+        overlap_counts, union_cnt = _compute_overlap_counts(proj_r2e[et])
+        out[et] = ReepEntitySlice(
+            entity_type=et,
+            ext_to_rid=proj_e2r[et],
+            rid_to_ext=proj_r2e[et],
+            upstream_opta_overlap=overlap_counts,
+            upstream_opta_union=union_cnt,
+        )
+    return out
+
+
+def _build_full_slices(
+    pf_b: pq.ParquetFile,
+    pf_o: pq.ParquetFile,
+    *,
+    full_ets: set[str],
+    valid_redirects: dict[str, tuple[str, str]],
+    invalid_redirect_sources: set[str],
+    budget: dict[str, object] | None,
+) -> dict[str, ReepEntitySlice]:
+    """Single-pass streaming builder for unprojected entity types (1 scan instead of N scans, P1-9)."""
+    if not full_ets:
+        return {}
+    b_et_col = _col_index_by_name(pf_b, "entity_type")
+    b_pr_col = _col_index_by_name(pf_b, "provider")
+    o_et_col = _col_index_by_name(pf_o, "entity_type")
+    raw_provs: set[str] = set()
+    for et in full_ets:
+        raw_provs.update(_RAW_PROVIDERS_BY_ENTITY.get(et, ()))
+    b_rgs = _matching_row_groups(pf_b, et_col=b_et_col, wanted_ets=full_ets, pr_col=b_pr_col, wanted_provs=raw_provs)
+    o_rgs = _matching_row_groups(pf_o, et_col=o_et_col, wanted_ets=full_ets & {"team", "player"})
+
+    ext_to_rid: dict[str, dict[str, dict[str, object]]] = {
+        et: {p: {} for p in _CANON_PROVIDERS_BY_ENTITY[et]} for et in full_ets
+    }
+    rid_to_ext: dict[str, dict[str, dict[str, object]]] = {
+        et: {p: {} for p in _CANON_PROVIDERS_BY_ENTITY[et]} for et in full_ets
+    }
+
+    for et, canon_prov, ext_s, rid_s, is_bad in _iter_normalized_bridge_edges(
+        pf_b, pf_o,
+        wanted_ets=full_ets, b_rgs=b_rgs, o_rgs=o_rgs,
+        valid_redirects=valid_redirects,
+        invalid_redirect_sources=invalid_redirect_sources,
+        budget=budget,
+    ):
+        if is_bad:
+            ext_to_rid[et][canon_prov][ext_s] = _MULTI
+        else:
+            _record_bijection(ext_to_rid[et][canon_prov], rid_to_ext[et][canon_prov], ext_s, rid_s)
+
+    out: dict[str, ReepEntitySlice] = {}
+    for et in full_ets:
+        overlap_counts, union_cnt = _compute_overlap_counts(rid_to_ext[et])
+        out[et] = ReepEntitySlice(
+            entity_type=et,
+            ext_to_rid=ext_to_rid[et],
+            rid_to_ext=rid_to_ext[et],
+            upstream_opta_overlap=overlap_counts,
+            upstream_opta_union=union_cnt,
+        )
+    return out
+
+
+def _load_entities_meta(
+    pf_e: pq.ParquetFile,
+    surviving_rids: set[str],
+    *,
+    budget: dict[str, object] | None,
+) -> dict[str, ReepEntityMeta]:
+    """Stream entities.parquet for surviving_rids with ISO-2/ISO-3/UK canonical country codes (P1-6, F18)."""
+    entities: dict[str, ReepEntityMeta] = {}
+    if not surviving_rids:
+        return entities
+    for batch in _iter_bounded_parquet_batches(
+        pf_e,
+        "entities.parquet",
+        columns=["reep_id", "entity_type", "canonical_name", "gender", "country"],
+        budget=budget,
+    ):
+        cols = batch.to_pydict()
+        rids = cols["reep_id"]
+        ets = cols["entity_type"]
+        cnames = cols["canonical_name"]
+        genders = cols["gender"]
+        countries = cols["country"]
+        for i in range(len(rids)):
+            rid = rids[i]
+            if rid in surviving_rids:
+                entities[str(rid)] = ReepEntityMeta(
+                    reep_id=str(rid),
+                    entity_type=str(ets[i] or ""),
+                    canonical_name=str(cnames[i]).strip() if cnames[i] else None,
+                    gender=_normalize_reep_gender(genders[i]),
+                    country=_canonical_country_code(countries[i]) if countries[i] else None,
+                )
+        del cols
+    return entities
+
+
+def _release_file_signature(release_files: ReepReleaseFiles) -> tuple:
+    sig = []
+    for fname in REEP_REQUIRED_FILES:
+        p = release_files.files[fname]
+        st = p.stat()
+        sig.append((fname, st.st_size, st.st_mtime_ns))
+    return tuple(sig)
+
+
+def _project_from_full_index(
+    full_index: ReepIndex,
+    candidate_keys: dict[str, dict[str, set[str]]],
+    entity_types: tuple[str, ...],
+) -> ReepIndex:
+    slices: dict[str, ReepEntitySlice] = {}
+    for et in entity_types:
+        sl = full_index.slices.get(et)
+        if sl is None:
+            continue
+        if et not in candidate_keys:
+            slices[et] = sl
+            continue
+        et_cands = candidate_keys[et]
+        proj_e2r: dict[str, dict[str, object]] = {p: {} for p in _CANON_PROVIDERS_BY_ENTITY[et]}
+        proj_r2e: dict[str, dict[str, object]] = {p: {} for p in _CANON_PROVIDERS_BY_ENTITY[et]}
+        touched_rids: set[str] = set()
+        for prov, keys in et_cands.items():
+            g_e2r = sl.ext_to_rid.get(prov)
+            if not g_e2r:
+                continue
+            for k in keys:
+                if k in g_e2r:
+                    val = g_e2r[k]
+                    proj_e2r[prov][k] = val
+                    if isinstance(val, str):
+                        touched_rids.add(val)
+        for prov in _CANON_PROVIDERS_BY_ENTITY[et]:
+            g_r2e = sl.rid_to_ext[prov]
+            g_e2r = sl.ext_to_rid[prov]
+            for rid in touched_rids:
+                if rid in g_r2e:
+                    ev = g_r2e[rid]
+                    proj_r2e[prov][rid] = ev
+                    if isinstance(ev, str) and ev in g_e2r:
+                        proj_e2r[prov][ev] = g_e2r[ev]
+        slices[et] = ReepEntitySlice(
+            entity_type=et,
+            ext_to_rid=proj_e2r,
+            rid_to_ext=proj_r2e,
+            upstream_opta_overlap=dict(sl.upstream_opta_overlap),
+            upstream_opta_union=sl.upstream_opta_union,
+        )
+    surviving_rids: set[str] = set()
+    for sl in slices.values():
+        for rmap in sl.rid_to_ext.values():
+            surviving_rids.update(rmap.keys())
+        for emap in sl.ext_to_rid.values():
+            for v in emap.values():
+                if isinstance(v, str):
+                    surviving_rids.add(v)
+    entities = {rid: full_index.entities[rid] for rid in surviving_rids if rid in full_index.entities}
+    return ReepIndex(
+        stamp=full_index.stamp,
+        release_sha256=full_index.release_sha256,
+        verified_pin=full_index.verified_pin,
+        latest_mode=full_index.latest_mode,
+        slices=slices,
+        entities=entities,
+        redirect_stats=dict(full_index.redirect_stats),
+    )
+
+
 def build_reep_index(
     release_files: ReepReleaseFiles,
     *,
     candidate_keys: dict[str, dict[str, set[str]]] | None = None,
     entity_types: tuple[str, ...] = ("team", "player", "match"),
+    max_decoded_bytes: int | None = None,
 ) -> ReepIndex:
-    """Build memory-bounded full-release global bijection slices + entities metadata slice (PN-57, PN-60).
+    """Build memory-bounded full-release global bijection slices + entities metadata slice (PN-57, PN-60, P1-6, P1-9, F18).
 
-    Pass 1 computes exact 100%-global cardinality (_MULTI sentinel) across ALL row groups of each entity type
-    BEFORE projecting onto candidate_keys, then frees global dicts before scanning the next entity type.
-    Pass 2 streams entities.parquet filtering strictly to surviving_reep_ids.
+    - Uses targeted O(|candidate_keys|) 3-pass streaming projection when candidate_keys is provided (zero global dict bloat).
+    - Caches the latest loaded index by (release_dir, sha256, file_sig, entity_types) with O(|delta|) incremental updates
+      so multi-phase sync never re-materializes global dicts 3x per run.
+    - Streams Arrow RecordBatches with hard decoded memory ceilings (especially on unpinned --latest).
     """
+    try:
+        idx = _build_reep_index_impl(
+            release_files,
+            candidate_keys=candidate_keys,
+            entity_types=entity_types,
+            max_decoded_bytes=max_decoded_bytes,
+        )
+        _record_reep_load_state("ok", stamp=idx.stamp, error=None)
+        return idx
+    except Exception as exc:
+        _record_reep_load_state("degraded", stamp=None, error=f"{type(exc).__name__}: {str(exc)[:300]}")
+        raise
+
+
+def _build_reep_index_impl(
+    release_files: ReepReleaseFiles,
+    *,
+    candidate_keys: dict[str, dict[str, set[str]]] | None = None,
+    entity_types: tuple[str, ...] = ("team", "player", "match"),
+    max_decoded_bytes: int | None = None,
+) -> ReepIndex:
+    global _REEP_INDEX_CACHE
+
     bridges_path = release_files.files["bridges.parquet"]
     overlay_path = release_files.files["overlay_links.parquet"]
     entities_path = release_files.files["entities.parquet"]
     redirects_path = release_files.files["redirects.parquet"]
 
+    agg_limit = max_decoded_bytes if max_decoded_bytes is not None else (
+        REEP_LATEST_MAX_DECODED_BYTES if release_files.latest_mode else None
+    )
+    budget: dict[str, object] | None = (
+        {"per_file_max": {}, "limit_bytes": int(agg_limit)} if agg_limit is not None else None
+    )
+
+    valid_ets = tuple(et for et in entity_types if et in _RAW_PROVIDERS_BY_ENTITY)
+    cache_key = (
+        str(release_files.directory.resolve()),
+        release_files.release_sha256,
+        _release_file_signature(release_files),
+        valid_ets,
+        bool(release_files.latest_mode),
+        agg_limit,
+    )
+
+    with _REEP_INDEX_CACHE_LOCK:
+        cached = _REEP_INDEX_CACHE if (_REEP_INDEX_CACHE and _REEP_INDEX_CACHE["key"] == cache_key) else None
+
+    if cached is not None:
+        cached_idx: ReepIndex = cached["index"]  # type: ignore[assignment]
+        # Per-entity-type coverage map: None => FULL slice cached; dict[prov, set[key]] => projected keys cached
+        cached_cands: dict[str, dict[str, set[str]] | None] = cached["cands"]  # type: ignore[assignment]
+        all_full_cached = all(cached_cands.get(et) is None for et in valid_ets)
+        if all_full_cached:
+            with _REEP_INDEX_CACHE_LOCK:
+                _REEP_INDEX_CACHE_STATS["hits"] += 1
+            if candidate_keys is None:
+                return cached_idx
+            return _project_from_full_index(cached_idx, candidate_keys, valid_ets)
+
+        if candidate_keys is not None:
+            delta_by_et: dict[str, dict[str, set[str]]] = {}
+            missing_full_ets: set[str] = set()
+            for et in valid_ets:
+                c_et_cands = cached_cands.get(et)
+                if c_et_cands is None:
+                    # Already cached FULL for this entity_type -> covers any projected or full request
+                    continue
+                if et not in candidate_keys:
+                    # Caller wants FULL for an entity_type we only projected
+                    missing_full_ets.add(et)
+                    continue
+                et_delta: dict[str, set[str]] = {}
+                for prov, keys in candidate_keys[et].items():
+                    known = c_et_cands.get(prov)
+                    diff = set(keys) - known if known else set(keys)
+                    if diff:
+                        et_delta[prov] = diff
+                if et_delta:
+                    delta_by_et[et] = et_delta
+
+            if not delta_by_et and not missing_full_ets:
+                with _REEP_INDEX_CACHE_LOCK:
+                    _REEP_INDEX_CACHE_STATS["hits"] += 1
+                return cached_idx
+
+            if not missing_full_ets:
+                # Incremental O(|delta|) refresh reusing cached redirects & untouched entity-type slices!
+                pf_b = pq.ParquetFile(bridges_path)
+                _validate_parquet_schema(pf_b, "bridges.parquet")
+                pf_o = pq.ParquetFile(overlay_path)
+                _validate_parquet_schema(pf_o, "overlay_links.parquet")
+                pf_e = pq.ParquetFile(entities_path)
+                _validate_parquet_schema(pf_e, "entities.parquet")
+
+                valid_redirects, invalid_redirect_sources, _redirect_stats = cached["redirects"]  # type: ignore[misc]
+                delta_slices = _build_projected_slices(
+                    pf_b, pf_o,
+                    cands_by_et=delta_by_et,
+                    valid_redirects=valid_redirects,
+                    invalid_redirect_sources=invalid_redirect_sources,
+                    budget=budget,
+                )
+
+                new_rids: set[str] = set()
+                for et, d_sl in delta_slices.items():
+                    base_sl = cached_idx.slices[et]
+                    for prov in _CANON_PROVIDERS_BY_ENTITY[et]:
+                        base_sl.ext_to_rid[prov].update(d_sl.ext_to_rid[prov])
+                        base_sl.rid_to_ext[prov].update(d_sl.rid_to_ext[prov])
+                        for rid in d_sl.rid_to_ext[prov]:
+                            if rid not in cached_idx.entities:
+                                new_rids.add(rid)
+                        for v in d_sl.ext_to_rid[prov].values():
+                            if isinstance(v, str) and v not in cached_idx.entities:
+                                new_rids.add(v)
+                    overlap_counts, union_cnt = _compute_overlap_counts(base_sl.rid_to_ext)
+                    base_sl.upstream_opta_overlap = overlap_counts
+                    base_sl.upstream_opta_union = union_cnt
+                    et_store = cached_cands[et]
+                    assert et_store is not None
+                    for prov, ks in delta_by_et[et].items():
+                        et_store.setdefault(prov, set()).update(ks)
+
+                if new_rids:
+                    cached_idx.entities.update(_load_entities_meta(pf_e, new_rids, budget=budget))
+
+                with _REEP_INDEX_CACHE_LOCK:
+                    _REEP_INDEX_CACHE_STATS["delta_hits"] += 1
+                return cached_idx
+
+    # Cold build (cache miss)
     pf_b = pq.ParquetFile(bridges_path)
     _validate_parquet_schema(pf_b, "bridges.parquet")
     pf_o = pq.ParquetFile(overlay_path)
@@ -1130,162 +1932,38 @@ def build_reep_index(
     _validate_parquet_schema(pf_e, "entities.parquet")
 
     valid_redirects, invalid_redirect_sources, redirect_stats = _load_and_validate_redirects(
-        redirects_path, entities_path,
+        redirects_path, entities_path, budget=budget,
     )
 
-    b_et_col = _col_index_by_name(pf_b, "entity_type")
-    b_pr_col = _col_index_by_name(pf_b, "provider")
-    o_et_col = _col_index_by_name(pf_o, "entity_type")
+    proj_cands: dict[str, dict[str, set[str]]] = {}
+    full_ets: set[str] = set()
+    for et in valid_ets:
+        if candidate_keys is not None and et in candidate_keys:
+            proj_cands[et] = {prov: set(keys) for prov, keys in candidate_keys[et].items()}
+        else:
+            full_ets.add(et)
 
     slices: dict[str, ReepEntitySlice] = {}
-
-    for et in entity_types:
-        raw_provs = _RAW_PROVIDERS_BY_ENTITY.get(et)
-        if not raw_provs:
-            continue
-        ext_to_rid: dict[str, dict[str, object]] = {p: {} for p in _CANON_PROVIDERS_BY_ENTITY[et]}
-        rid_to_ext: dict[str, dict[str, object]] = {p: {} for p in _CANON_PROVIDERS_BY_ENTITY[et]}
-
-        # Stream bridges.parquet RG by RG for this entity_type
-        for rg_idx in range(pf_b.num_row_groups):
-            rg_meta = pf_b.metadata.row_group(rg_idx)
-            if not _rg_may_contain(rg_meta, b_et_col, {et}):
-                continue
-            if not _rg_may_contain(rg_meta, b_pr_col, raw_provs):
-                continue
-            tbl = pf_b.read_row_group(
-                rg_idx,
-                columns=["reep_id", "provider", "namespace", "external_id", "entity_type"],
+    if proj_cands:
+        slices.update(
+            _build_projected_slices(
+                pf_b, pf_o,
+                cands_by_et=proj_cands,
+                valid_redirects=valid_redirects,
+                invalid_redirect_sources=invalid_redirect_sources,
+                budget=budget,
             )
-            cols = tbl.to_pydict()
-            rids = cols["reep_id"]
-            provs = cols["provider"]
-            nss = cols["namespace"]
-            exts = cols["external_id"]
-            ets = cols["entity_type"]
-            for i in range(len(rids)):
-                if ets[i] != et:
-                    continue
-                allow = _BRIDGE_ALLOWLIST.get((et, provs[i], nss[i]))
-                if allow is None:
-                    continue
-                canon_prov, rx = allow
-                ext_raw = exts[i]
-                rid_raw = rids[i]
-                if not ext_raw or not rid_raw:
-                    continue
-                ext_s = str(ext_raw).strip()
-                if not rx.fullmatch(ext_s):
-                    continue
-                rid_s = str(rid_raw).strip()
-                if rid_s in invalid_redirect_sources:
-                    ext_to_rid[canon_prov][ext_s] = _MULTI
-                    continue
-                redir = valid_redirects.get(rid_s)
-                if redir is not None:
-                    target_rid, target_et = redir
-                    if target_et != et:
-                        ext_to_rid[canon_prov][ext_s] = _MULTI
-                        continue
-                    rid_s = target_rid
-                _record_bijection(ext_to_rid[canon_prov], rid_to_ext[canon_prov], ext_s, rid_s)
-            del tbl, cols
-
-        # Stream overlay_links.parquet for Wikidata (team & player)
-        if et in ("team", "player"):
-            for rg_idx in range(pf_o.num_row_groups):
-                rg_meta = pf_o.metadata.row_group(rg_idx)
-                if not _rg_may_contain(rg_meta, o_et_col, {et}):
-                    continue
-                tbl = pf_o.read_row_group(rg_idx, columns=["reep_id", "qid", "entity_type"])
-                cols = tbl.to_pydict()
-                rids = cols["reep_id"]
-                qids = cols["qid"]
-                ets = cols["entity_type"]
-                for i in range(len(rids)):
-                    if ets[i] != et:
-                        continue
-                    qid_raw = qids[i]
-                    rid_raw = rids[i]
-                    if not qid_raw or not rid_raw:
-                        continue
-                    qid_s = str(qid_raw).strip()
-                    if not _RE_WIKIDATA_QID.fullmatch(qid_s):
-                        continue
-                    rid_s = str(rid_raw).strip()
-                    if rid_s in invalid_redirect_sources:
-                        ext_to_rid["wikidata"][qid_s] = _MULTI
-                        continue
-                    redir = valid_redirects.get(rid_s)
-                    if redir is not None:
-                        target_rid, target_et = redir
-                        if target_et != et:
-                            ext_to_rid["wikidata"][qid_s] = _MULTI
-                            continue
-                        rid_s = target_rid
-                    _record_bijection(ext_to_rid["wikidata"], rid_to_ext["wikidata"], qid_s, rid_s)
-                del tbl, cols
-
-        # Compute upstream Reep intersection counts with opta (per-provider AND deduplicated union, P2-6) before projection
-        opta_rids = rid_to_ext.get("opta", {})
-        overlap_counts: dict[str, int] = {}
-        anchor_union_rids: set[str] = set()
-        anchor_union_provs = {"transfermarkt", "uefa", "fifa", "wikidata"}
-        for prov, rmap in rid_to_ext.items():
-            if prov == "opta":
-                overlap_counts["opta"] = sum(1 for v in rmap.values() if isinstance(v, str))
-            else:
-                hits = [r for r, v in rmap.items() if isinstance(v, str) and isinstance(opta_rids.get(r), str)]
-                overlap_counts[prov] = len(hits)
-                if prov in anchor_union_provs:
-                    anchor_union_rids.update(hits)
-        upstream_union_cnt = len(anchor_union_rids)
-
-        # Project onto candidate_keys if supplied (retaining _MULTI sentinels and full 2-way edges on touched rids!)
-        if candidate_keys is not None and et in candidate_keys:
-            et_cands = candidate_keys[et]
-            proj_e2r: dict[str, dict[str, object]] = {p: {} for p in _CANON_PROVIDERS_BY_ENTITY[et]}
-            proj_r2e: dict[str, dict[str, object]] = {p: {} for p in _CANON_PROVIDERS_BY_ENTITY[et]}
-            touched_rids: set[str] = set()
-            for prov, keys in et_cands.items():
-                g_e2r = ext_to_rid.get(prov)
-                if not g_e2r:
-                    continue
-                for k in keys:
-                    if k in g_e2r:
-                        val = g_e2r[k]
-                        proj_e2r[prov][k] = val
-                        if isinstance(val, str):
-                            touched_rids.add(val)
-            # For every touched rid, preserve rid_to_ext across ALL providers + reverse ext_to_rid check!
-            for prov in _CANON_PROVIDERS_BY_ENTITY[et]:
-                g_r2e = rid_to_ext[prov]
-                g_e2r = ext_to_rid[prov]
-                p_r2e = proj_r2e[prov]
-                p_e2r = proj_e2r[prov]
-                for rid in touched_rids:
-                    if rid in g_r2e:
-                        ev = g_r2e[rid]
-                        p_r2e[rid] = ev
-                        if isinstance(ev, str) and ev in g_e2r:
-                            p_e2r[ev] = g_e2r[ev]
-            slices[et] = ReepEntitySlice(
-                entity_type=et,
-                ext_to_rid=proj_e2r,
-                rid_to_ext=proj_r2e,
-                upstream_opta_overlap=overlap_counts,
-                upstream_opta_union=upstream_union_cnt,
+        )
+    if full_ets:
+        slices.update(
+            _build_full_slices(
+                pf_b, pf_o,
+                full_ets=full_ets,
+                valid_redirects=valid_redirects,
+                invalid_redirect_sources=invalid_redirect_sources,
+                budget=budget,
             )
-            del ext_to_rid, rid_to_ext
-            gc.collect()
-        else:
-            slices[et] = ReepEntitySlice(
-                entity_type=et,
-                ext_to_rid=ext_to_rid,
-                rid_to_ext=rid_to_ext,
-                upstream_opta_overlap=overlap_counts,
-                upstream_opta_union=upstream_union_cnt,
-            )
+        )
 
     # Pass 2: Stream entities.parquet strictly for surviving_reep_ids
     surviving_rids: set[str] = set()
@@ -1297,30 +1975,9 @@ def build_reep_index(
                 if isinstance(v, str):
                     surviving_rids.add(v)
 
-    entities: dict[str, ReepEntityMeta] = {}
-    if surviving_rids:
-        for batch in pf_e.iter_batches(
-            batch_size=PARQUET_BATCH_SIZE,
-            columns=["reep_id", "entity_type", "canonical_name", "gender", "country"],
-        ):
-            cols = batch.to_pydict()
-            rids = cols["reep_id"]
-            ets = cols["entity_type"]
-            cnames = cols["canonical_name"]
-            genders = cols["gender"]
-            countries = cols["country"]
-            for i in range(len(rids)):
-                rid = rids[i]
-                if rid in surviving_rids:
-                    entities[str(rid)] = ReepEntityMeta(
-                        reep_id=str(rid),
-                        entity_type=str(ets[i] or ""),
-                        canonical_name=str(cnames[i]).strip() if cnames[i] else None,
-                        gender=_normalize_reep_gender(genders[i]),
-                        country=normalize_country_code(countries[i]) if countries[i] else None,
-                    )
+    entities = _load_entities_meta(pf_e, surviving_rids, budget=budget)
 
-    return ReepIndex(
+    idx = ReepIndex(
         stamp=release_files.stamp,
         release_sha256=release_files.release_sha256,
         verified_pin=release_files.verified_pin,
@@ -1329,6 +1986,27 @@ def build_reep_index(
         entities=entities,
         redirect_stats=redirect_stats,
     )
+
+    cached_cands_store: dict[str, dict[str, set[str]] | None] = {
+        et: (
+            {prov: set(keys) for prov, keys in proj_cands[et].items()}
+            if et in proj_cands
+            else None
+        )
+        for et in valid_ets
+    }
+
+    with _REEP_INDEX_CACHE_LOCK:
+        _REEP_INDEX_CACHE = {
+            "key": cache_key,
+            "index": idx,
+            "cands": cached_cands_store,
+            "redirects": (valid_redirects, invalid_redirect_sources, redirect_stats),
+        }
+        _REEP_INDEX_CACHE_STATS["misses"] += 1
+
+    gc.collect()
+    return idx
 
 
 def collect_db_candidate_keys(
@@ -1379,29 +2057,33 @@ def _has_reep_links_table(conn) -> bool:
 
 def record_reep_attribution(conn, release_files: ReepReleaseFiles) -> None:
     """Record CC0-1.0 Reep attribution in core.source_revisions (PN-62)."""
-    with conn.transaction():
-        conn.execute(
-            """INSERT INTO core.source_revisions
-                 (source, name, url, license, revision, archive_sha256, coverage, retrieved_at)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, now())
-               ON CONFLICT (source) DO UPDATE
-               SET name = EXCLUDED.name,
-                   url = EXCLUDED.url,
-                   license = EXCLUDED.license,
-                   revision = EXCLUDED.revision,
-                   archive_sha256 = EXCLUDED.archive_sha256,
-                   coverage = EXCLUDED.coverage,
-                   retrieved_at = now()""",
-            (
-                REEP_ATTRIBUTION["source"],
-                REEP_ATTRIBUTION["name"],
-                REEP_ATTRIBUTION["url"],
-                REEP_ATTRIBUTION["license"],
-                release_files.stamp,
-                release_files.release_sha256,
-                REEP_ATTRIBUTION["coverage"],
-            ),
-        )
+    try:
+        with conn.transaction():
+            conn.execute(
+                """INSERT INTO core.source_revisions
+                     (source, name, url, license, revision, archive_sha256, coverage, retrieved_at)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, now())
+                   ON CONFLICT (source) DO UPDATE
+                   SET name = EXCLUDED.name,
+                       url = EXCLUDED.url,
+                       license = EXCLUDED.license,
+                       revision = EXCLUDED.revision,
+                       archive_sha256 = EXCLUDED.archive_sha256,
+                       coverage = EXCLUDED.coverage,
+                       retrieved_at = now()""",
+                (
+                    REEP_ATTRIBUTION["source"],
+                    REEP_ATTRIBUTION["name"],
+                    REEP_ATTRIBUTION["url"],
+                    REEP_ATTRIBUTION["license"],
+                    release_files.stamp,
+                    release_files.release_sha256,
+                    REEP_ATTRIBUTION["coverage"],
+                ),
+            )
+    except Exception as exc:
+        _record_reep_load_state("degraded", stamp=None, error=f"{type(exc).__name__}: {str(exc)[:300]}")
+        raise
 
 
 def load_pn55_protected_matches_and_teams(conn) -> tuple[set[int], set[int]]:
@@ -1537,7 +2219,8 @@ def load_unverified_reep_opta_players(conn) -> set[str]:
     a pre-existing un-overwritten PitchAPI core.lineup_players row BEFORE load_lineups writes.
     """
     out: set[str] = set()
-    if _has_reep_links_table(conn):
+    has_reep = _has_reep_links_table(conn)
+    if has_reep:
         for (okey,) in conn.execute(
             """SELECT target_key
                FROM ops.reep_links
@@ -1545,15 +2228,31 @@ def load_unverified_reep_opta_players(conn) -> set[str]:
                  AND status = 'active' AND NOT lineup_verified"""
         ):
             out.add(okey)
-    for (okey,) in conn.execute(
-        """SELECT pl.provider_key
-           FROM ops.provider_links pl
-           WHERE pl.entity_type = 'player' AND pl.provider = 'opta'
-             AND pl.rule = %s AND pl.quarantined_at IS NULL
-             AND coalesce(pl.evidence, 0) <= 0""",
-        (RULE_REEP_BRIDGE,),
-    ):
-        out.add(okey)
+        for (okey,) in conn.execute(
+            """SELECT pl.provider_key
+               FROM ops.provider_links pl
+               WHERE pl.entity_type = 'player' AND pl.provider = 'opta'
+                 AND pl.rule = %s AND pl.quarantined_at IS NULL
+                 AND coalesce(pl.evidence, 0) <= 0
+                 AND NOT EXISTS (
+                   SELECT 1 FROM ops.reep_links rl
+                   WHERE rl.entity_type = 'player'
+                     AND rl.target_provider = 'opta'
+                     AND rl.target_key = pl.provider_key
+                 )""",
+            (RULE_REEP_BRIDGE,),
+        ):
+            out.add(okey)
+    else:
+        for (okey,) in conn.execute(
+            """SELECT pl.provider_key
+               FROM ops.provider_links pl
+               WHERE pl.entity_type = 'player' AND pl.provider = 'opta'
+                 AND pl.rule = %s AND pl.quarantined_at IS NULL
+                 AND coalesce(pl.evidence, 0) <= 0""",
+            (RULE_REEP_BRIDGE,),
+        ):
+            out.add(okey)
     return out
 
 
@@ -1741,8 +2440,14 @@ def _entity_has_live_block(conn, entity_type: str, entity_id: int, target_provid
 
 
 # ---------------------------------------------------------------------------
-# Atomic Claim Protocol with RETURNING (PN-59)
+# Atomic Claim Protocol with RETURNING & Merge/Delete Continuity (PN-59, P1-7 / F07)
 # ---------------------------------------------------------------------------
+
+class _AbortClaim(Exception):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
 
 def claim_reep_link(
     conn,
@@ -1765,12 +2470,16 @@ def claim_reep_link(
     record_discrepancy_review: bool = True,
     lineup_verified: bool = False,
 ) -> ClaimResult:
-    """Atomically claim core.provider_ids with RETURNING under entity/match lock (PN-59).
+    """Atomically claim core.provider_ids with RETURNING under entity/match lock (PN-59, P1-7 / F07).
 
+    Refuses write claims fail-closed when migration 198 (ops.reep_links) is absent.
     Writes ops.provider_links(rule='reep_bridge') and ops.reep_links ONLY on confirmed RETURNING claim.
     Never reactivates retired (is_current=false) keys; emits REEP_KEY_OWNERSHIP_DISCREPANCY when held by another entity.
     """
     from .reconcile import record_review
+
+    if not _has_reep_links_table(conn):
+        return ClaimResult(claimed=False, reason="missing_reep_links_ledger")
 
     try:
         with conn.transaction():
@@ -1853,7 +2562,7 @@ def claim_reep_link(
                     )
                 return ClaimResult(claimed=False, entity_id=ex_eid, reason="ownership_discrepancy")
 
-            # 4. Atomic claim with RETURNING
+            # 4. Atomic claim with RETURNING (fail-closed: rollback savepoint if ledger upsert doesn't confirm!)
             claimed_row = conn.execute(
                 """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
                    VALUES (%s, %s, %s, %s, true)
@@ -1871,38 +2580,40 @@ def claim_reep_link(
                        ON CONFLICT (entity_type, provider, provider_key) DO NOTHING""",
                     (entity_type, target_provider, target_key, claimed_eid, RULE_REEP_BRIDGE, max(0, int(evidence))),
                 )
-                if _has_reep_links_table(conn):
-                    conn.execute(
-                        """INSERT INTO ops.reep_links
-                             (entity_type, target_provider, target_key, entity_id, reep_id,
-                              release_stamp, release_sha256, direction, anchor_tier,
-                              anchor_provider, anchor_key, status, lineup_verified, updated_at)
-                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'active', %s, now())
-                           ON CONFLICT (entity_type, target_provider, target_key) DO UPDATE
-                           SET entity_id = EXCLUDED.entity_id,
-                               reep_id = EXCLUDED.reep_id,
-                               release_stamp = EXCLUDED.release_stamp,
-                               release_sha256 = EXCLUDED.release_sha256,
-                               direction = EXCLUDED.direction,
-                               anchor_tier = EXCLUDED.anchor_tier,
-                               anchor_provider = EXCLUDED.anchor_provider,
-                               anchor_key = EXCLUDED.anchor_key,
-                               status = 'active',
-                               status_reason = NULL,
-                               lineup_verified = CASE
-                                 WHEN ops.reep_links.entity_id = EXCLUDED.entity_id
-                                  AND ops.reep_links.status = 'active'
-                                   THEN ops.reep_links.lineup_verified OR EXCLUDED.lineup_verified
-                                 ELSE EXCLUDED.lineup_verified
-                               END,
-                               updated_at = now()
-                           WHERE ops.reep_links.status <> 'quarantined'""",
-                        (
-                            entity_type, target_provider, target_key, claimed_eid, reep_id,
-                            release_stamp, release_sha256, direction, anchor_tier,
-                            anchor_provider, anchor_key, bool(lineup_verified),
-                        ),
-                    )
+                ledger_row = conn.execute(
+                    """INSERT INTO ops.reep_links
+                         (entity_type, target_provider, target_key, entity_id, reep_id,
+                          release_stamp, release_sha256, direction, anchor_tier,
+                          anchor_provider, anchor_key, status, lineup_verified, updated_at)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'active', %s, now())
+                       ON CONFLICT (entity_type, target_provider, target_key) DO UPDATE
+                       SET entity_id = EXCLUDED.entity_id,
+                           reep_id = EXCLUDED.reep_id,
+                           release_stamp = EXCLUDED.release_stamp,
+                           release_sha256 = EXCLUDED.release_sha256,
+                           direction = EXCLUDED.direction,
+                           anchor_tier = EXCLUDED.anchor_tier,
+                           anchor_provider = EXCLUDED.anchor_provider,
+                           anchor_key = EXCLUDED.anchor_key,
+                           status = 'active',
+                           status_reason = NULL,
+                           lineup_verified = CASE
+                             WHEN ops.reep_links.entity_id = EXCLUDED.entity_id
+                              AND ops.reep_links.status = 'active'
+                               THEN ops.reep_links.lineup_verified OR EXCLUDED.lineup_verified
+                             ELSE EXCLUDED.lineup_verified
+                           END,
+                           updated_at = now()
+                       WHERE ops.reep_links.status <> 'quarantined'
+                       RETURNING target_key""",
+                    (
+                        entity_type, target_provider, target_key, claimed_eid, reep_id,
+                        release_stamp, release_sha256, direction, anchor_tier,
+                        anchor_provider, anchor_key, bool(lineup_verified),
+                    ),
+                ).fetchone()
+                if ledger_row is None:
+                    raise _AbortClaim("quarantined_or_conflicted_entity")
                 return ClaimResult(claimed=True, entity_id=claimed_eid, reason="claimed")
 
             # 5. Lost race -> inspect winner (NEVER write provenance or mutate caller maps!)
@@ -1938,12 +2649,189 @@ def claim_reep_link(
                     context=f"reep_id={reep_id};entity={entity_id};existing_key={cur_ent[0]};anchor={anchor_provider}:{anchor_key}",
                 )
             return ClaimResult(claimed=False, entity_id=entity_id, reason="entity_already_has_provider")
+    except _AbortClaim as abort:
+        return ClaimResult(claimed=False, reason=abort.reason)
     except psycopg.Error as exc:
         # R2-P2-3: Never swallow a dead/broken DB connection as db_error!
         if getattr(conn, "closed", False) or getattr(conn, "broken", False):
             raise
         # Savepoint rolled back cleanly without aborting enclosing transaction (PN-60 / spec §3.4)
         return ClaimResult(claimed=False, reason=f"db_error:{type(exc).__name__}")
+
+
+def rebind_reep_links_on_merge(
+    conn,
+    entity_type: str,
+    loser_id: int,
+    survivor_id: int,
+    *,
+    reason: str = "entity_merged",
+) -> dict[str, int]:
+    """Atomically rebind or supersede ops.reep_links (and reep_bridge ops.provider_links) on entity merge (P1-7 / F07).
+
+    Safe to call either BEFORE or AFTER _rebind_provider_ids(), with either a psycopg Connection or Cursor:
+    - Active loser rows whose target_provider does NOT conflict with survivor's active Reep link or current
+      core.provider_ids key (and which are not retired is_current=false) are rebound active to survivor_id,
+      preserving lineup_verified so Path B verification continues seamlessly.
+    - Active loser rows that conflict on target_provider (or were demoted to is_current=false) are repointed
+      to survivor_id and marked status='superseded' with status_reason=reason (preserving full audit lineage
+      with zero dangling loser_id references).
+    - Quarantined and already-superseded rows are repointed to survivor_id while preserving their status and reason.
+    """
+    if not _RE_STATUS_REASON.fullmatch(reason):
+        raise ValueError(f"Invalid ops.reep_links status_reason: {reason!r}")
+    stats = {"rebound": 0, "superseded": 0, "quarantined_rebound": 0, "provider_links_rebound": 0}
+    if int(loser_id) == int(survivor_id):
+        return stats
+    if not _has_reep_links_table(conn):
+        return stats
+
+    tx_owner = conn if hasattr(conn, "transaction") else conn.connection
+    with tx_owner.transaction():
+        loser_rows = conn.execute(
+            """SELECT target_provider::text, target_key, status, lineup_verified
+               FROM ops.reep_links
+               WHERE entity_type = %s AND entity_id = %s
+               ORDER BY target_provider::text, target_key
+               FOR UPDATE""",
+            (entity_type, loser_id),
+        ).fetchall()
+
+        if loser_rows:
+            surv_active_provs: set[str] = {
+                r[0]
+                for r in conn.execute(
+                    """SELECT target_provider::text
+                       FROM ops.reep_links
+                       WHERE entity_type = %s AND entity_id = %s AND status = 'active'
+                       ORDER BY target_provider::text, target_key
+                       FOR UPDATE""",
+                    (entity_type, survivor_id),
+                )
+            }
+            surv_current_keys: dict[str, set[str]] = defaultdict(set)
+            for prov, pkey in conn.execute(
+                """SELECT provider::text, provider_key
+                   FROM core.provider_ids
+                   WHERE entity_type = %s AND entity_id = %s AND is_current""",
+                (entity_type, survivor_id),
+            ):
+                surv_current_keys[prov].add(pkey)
+
+            pid_state: dict[tuple[str, str], tuple[int, bool]] = {}
+            tkeys_by_prov: dict[str, list[str]] = defaultdict(list)
+            for tprov, tkey, _st, _lv in loser_rows:
+                tkeys_by_prov[tprov].append(tkey)
+            for tprov, tkeys in tkeys_by_prov.items():
+                for pk, eid, is_cur in conn.execute(
+                    """SELECT provider_key, entity_id, is_current
+                       FROM core.provider_ids
+                       WHERE entity_type = %s AND provider = %s AND provider_key = ANY(%s)""",
+                    (entity_type, tprov, tkeys),
+                ):
+                    pid_state[(tprov, pk)] = (int(eid), bool(is_cur))
+
+            active_by_prov: dict[str, list[tuple[str, bool]]] = defaultdict(list)
+            for tprov, tkey, st, lver in loser_rows:
+                if st == "active":
+                    active_by_prov[tprov].append((tkey, bool(lver)))
+                elif st == "quarantined":
+                    conn.execute(
+                        """UPDATE ops.reep_links
+                           SET entity_id = %s, updated_at = now()
+                           WHERE entity_type = %s AND target_provider = %s AND target_key = %s""",
+                        (survivor_id, entity_type, tprov, tkey),
+                    )
+                    stats["quarantined_rebound"] += 1
+                else:
+                    # Already superseded: repoint entity_id to survivor while preserving status & status_reason
+                    conn.execute(
+                        """UPDATE ops.reep_links
+                           SET entity_id = %s, updated_at = now()
+                           WHERE entity_type = %s AND target_provider = %s AND target_key = %s""",
+                        (survivor_id, entity_type, tprov, tkey),
+                    )
+
+            for tprov, items in sorted(active_by_prov.items()):
+                # Deterministic preference: key already current on survivor > current anywhere > lineup_verified > key order
+                def _rank(item: tuple[str, bool]) -> tuple[int, int, str]:
+                    tk, lv = item
+                    ps = pid_state.get((tprov, tk))
+                    if ps == (int(survivor_id), True):
+                        r0 = 0
+                    elif ps is not None and ps[1]:
+                        r0 = 1
+                    elif ps is None:
+                        r0 = 2
+                    else:
+                        r0 = 3
+                    return (r0, 0 if lv else 1, tk)
+
+                for tkey, _lver in sorted(items, key=_rank):
+                    ps = pid_state.get((tprov, tkey))
+                    demoted_or_retired = ps is not None and not ps[1]
+                    survivor_holds_other = any(k != tkey for k in surv_current_keys.get(tprov, ()))
+                    if (tprov in surv_active_provs) or survivor_holds_other or demoted_or_retired:
+                        conn.execute(
+                            """UPDATE ops.reep_links
+                               SET entity_id = %s,
+                                   status = 'superseded',
+                                   status_reason = %s,
+                                   updated_at = now()
+                               WHERE entity_type = %s AND target_provider = %s AND target_key = %s""",
+                            (survivor_id, reason, entity_type, tprov, tkey),
+                        )
+                        stats["superseded"] += 1
+                    else:
+                        conn.execute(
+                            """UPDATE ops.reep_links
+                               SET entity_id = %s, updated_at = now()
+                               WHERE entity_type = %s AND target_provider = %s AND target_key = %s""",
+                            (survivor_id, entity_type, tprov, tkey),
+                        )
+                        surv_active_provs.add(tprov)
+                        stats["rebound"] += 1
+
+        # Keep ops.provider_links(rule='reep_bridge') aligned so mark_reep_player_lineup_verified works post-merge
+        pl_res = conn.execute(
+            """UPDATE ops.provider_links
+               SET entity_id = %s
+               WHERE entity_type = %s AND entity_id = %s AND rule = %s""",
+            (survivor_id, entity_type, loser_id, RULE_REEP_BRIDGE),
+        )
+        stats["provider_links_rebound"] = int(pl_res.rowcount or 0)
+
+    return stats
+
+
+def supersede_reep_links_on_delete(
+    conn,
+    entity_type: str,
+    entity_id: int,
+    *,
+    reason: str = "entity_deleted",
+) -> dict[str, int]:
+    """Atomically supersede active ops.reep_links rows when an entity is deleted without a survivor (P1-7 / F07).
+
+    Never un-quarantines 'quarantined' rows and never mutates entity_type/entity_id (safe with archive triggers).
+    """
+    if not _RE_STATUS_REASON.fullmatch(reason):
+        raise ValueError(f"Invalid ops.reep_links status_reason: {reason!r}")
+    if not _has_reep_links_table(conn):
+        return {"superseded": 0}
+    tx_owner = conn if hasattr(conn, "transaction") else conn.connection
+    with tx_owner.transaction():
+        res = conn.execute(
+            """UPDATE ops.reep_links
+               SET status = 'superseded',
+                   status_reason = %s,
+                   updated_at = now()
+               WHERE entity_type = %s
+                 AND entity_id = %s
+                 AND status = 'active'""",
+            (reason, entity_type, entity_id),
+        )
+    return {"superseded": int(res.rowcount or 0)}
 
 
 # ---------------------------------------------------------------------------
@@ -2356,6 +3244,43 @@ def propose_forward_teams(
     return out
 
 
+def _load_player_competitions(conn, player_ids: list[int], *, chunk_size: int = 500) -> dict[int, set[str]]:
+    """Load distinct competition names per player with partition pruning on core.lineup_players(season_id) (F16)."""
+    out: dict[int, set[str]] = defaultdict(set)
+    if not player_ids:
+        return out
+    active_seasons = sorted({
+        int(r[0])
+        for r in conn.execute(
+            """SELECT DISTINCT cs.season_id
+               FROM core.competition_seasons cs
+               WHERE EXISTS (
+                 SELECT 1 FROM core.matches m
+                 WHERE m.competition_season_id = cs.id AND m.season_id = cs.season_id
+               )"""
+        )
+        if r[0] is not None
+    })
+    if not active_seasons:
+        return out
+    unique_pids = sorted(set(player_ids))
+    for start in range(0, len(unique_pids), chunk_size):
+        batch = unique_pids[start:start + chunk_size]
+        for pid, cname in conn.execute(
+            """SELECT DISTINCT lp.player_id, c.name
+               FROM core.lineup_players lp
+               JOIN core.matches m ON m.id = lp.match_id AND m.season_id = lp.season_id
+               JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
+               JOIN core.competitions c ON c.id = cs.competition_id
+               WHERE lp.season_id = ANY(%s)
+                 AND lp.player_id = ANY(%s)""",
+            (active_seasons, batch),
+        ):
+            if cname:
+                out[pid].add(cname)
+    return out
+
+
 def propose_forward_players(
     conn,
     reep_index: ReepIndex,
@@ -2401,21 +3326,7 @@ def propose_forward_players(
         if eid in anchors_by_pid and nm:
             extra_names[eid].append(nm)
 
-    # Infer Vega player gender from competitions played (women's vs men's)
-    vega_player_comps: dict[int, set[str]] = defaultdict(set)
     cand_pids = sorted(anchors_by_pid.keys())
-    if cand_pids:
-        for pid, cname in conn.execute(
-            """SELECT DISTINCT lp.player_id, c.name
-               FROM core.lineup_players lp
-               JOIN core.matches m ON m.id = lp.match_id AND m.season_id = lp.season_id
-               JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
-               JOIN core.competitions c ON c.id = cs.competition_id
-               WHERE lp.player_id = ANY(%s)""",
-            (cand_pids,),
-        ):
-            if cname:
-                vega_player_comps[pid].add(cname)
 
     anchor_eligible_cnt = 0
     target_unclaimed_cnt = 0
@@ -2484,6 +3395,12 @@ def propose_forward_players(
         tm_name, tm_dob = tm_bio.get(akey, (None, None)) if aprob == "transfermarkt" else (None, None)
         v_names = [n for n in (vp_name, tm_name, *extra_names.get(vpid, ())) if n]
         raw_by_opta[opta_pid].append((vpid, rid, tier, aprob, akey, core_dob, tm_dob, v_names))
+
+    # Defer pruned core.lineup_players scan strictly to surviving unique candidates (F16)
+    surviving_pids = sorted({
+        cand_list[0][0] for cand_list in raw_by_opta.values() if len(cand_list) == 1
+    })
+    vega_player_comps = _load_player_competitions(conn, surviving_pids) if surviving_pids else {}
 
     for opta_pid, cand_list in sorted(raw_by_opta.items()):
         if len(cand_list) != 1:
@@ -2599,17 +3516,41 @@ def validate_player_proposal_path_b(
 # Phase 1A Read-Only Precision & Funnel Auditor (--mode reep-audit, PN-59)
 # ---------------------------------------------------------------------------
 
+def _new_precision_bucket() -> dict:
+    return {
+        "checked": 0,
+        "reep_agrees_count": 0,
+        "reep_disagrees_count": 0,
+        "reep_missing_count": 0,
+        "reep_cardinality_skip_count": 0,
+        "ambiguity_count": 0,
+        "unresolved_count": 0,
+        "independent_cohort_total": 0,
+        "excluded_reep_created_count": 0,
+        "excluded_quarantined_count": 0,
+        "precision_pct": None,
+        "coverage_pct": None,
+        "ambiguity_rate_pct": None,
+        "missing_rate_pct": None,
+        "precision_gate_passed": False,
+    }
+
+
 def _audit_existing_dual_linked_precision(conn, reep_index: ReepIndex) -> tuple[dict, list[dict]]:
-    """Measure live Reep agreement vs disagreement on existing dual-linked teams & players (Domain 7)."""
+    """Measure live Reep agreement vs disagreement strictly on independently-linked teams & players (P1-8 / F08).
+
+    Excludes Reep-created pairs (ops.reep_links / ops.provider_links(rule='reep_bridge')) from the ground-truth
+    precision denominator so Reep never self-agrees, and reports coverage + missing/non-bijective ambiguities.
+    """
     precision: dict[str, dict[str, dict]] = {
         "team": {
-            "tier0a": {"checked": 0, "reep_agrees_count": 0, "reep_disagrees_count": 0, "reep_missing_count": 0, "reep_cardinality_skip_count": 0, "precision_pct": None},
-            "tier0b": {"checked": 0, "reep_agrees_count": 0, "reep_disagrees_count": 0, "reep_missing_count": 0, "reep_cardinality_skip_count": 0, "precision_pct": None},
+            "tier0a": _new_precision_bucket(),
+            "tier0b": _new_precision_bucket(),
             "by_provider": {},
         },
         "player": {
-            "tier0a": {"checked": 0, "reep_agrees_count": 0, "reep_disagrees_count": 0, "reep_missing_count": 0, "reep_cardinality_skip_count": 0, "precision_pct": None},
-            "tier0b": {"checked": 0, "reep_agrees_count": 0, "reep_disagrees_count": 0, "reep_missing_count": 0, "reep_cardinality_skip_count": 0, "precision_pct": None},
+            "tier0a": _new_precision_bucket(),
+            "tier0b": _new_precision_bucket(),
             "by_provider": {},
         },
     }
@@ -2639,15 +3580,22 @@ def _audit_existing_dual_linked_precision(conn, reep_index: ReepIndex) -> tuple[
         ).fetchall()
 
         for eid, ename, opta_key, aprob, akey in rows:
-            is_q = (aprob, akey) in guard.quarantined_keys or eid in guard.blocked_entity_ids
             tier = "tier0a" if aprob in tier0a_provs else "tier0b"
-            prov_bucket = precision[et]["by_provider"].setdefault(
-                aprob,
-                {"checked": 0, "reep_agrees_count": 0, "reep_disagrees_count": 0, "reep_missing_count": 0, "reep_cardinality_skip_count": 0, "precision_pct": None},
-            )
+            tier_bucket = precision[et][tier]
+            prov_bucket = precision[et]["by_provider"].setdefault(aprob, _new_precision_bucket())
+
+            # F08: NEVER include Reep-created pairs (forward Opta OR reverse anchor) in precision ground truth!
+            if (("opta", opta_key) in guard.reep_created_keys) or ((aprob, akey) in guard.reep_created_keys):
+                tier_bucket["excluded_reep_created_count"] += 1
+                prov_bucket["excluded_reep_created_count"] += 1
+                continue
+
+            is_q = (aprob, akey) in guard.quarantined_keys or eid in guard.blocked_entity_ids
             rid, reep_opta, err = reep_index.resolve_1to1_detailed(et, aprob, akey, "opta")
             # For headline live precision, count non-quarantined anchors; still surface disagreements on quarantined too!
             if is_q:
+                tier_bucket["excluded_quarantined_count"] += 1
+                prov_bucket["excluded_quarantined_count"] += 1
                 if err is None and reep_opta is not None and reep_opta != opta_key and len(sample_disagreements) < 50:
                     sample_disagreements.append({
                         "entity_type": et,
@@ -2662,7 +3610,6 @@ def _audit_existing_dual_linked_precision(conn, reep_index: ReepIndex) -> tuple[
                     })
                 continue
 
-            tier_bucket = precision[et][tier]
             if err == "cardinality_skip":
                 tier_bucket["reep_cardinality_skip_count"] += 1
                 prov_bucket["reep_cardinality_skip_count"] += 1
@@ -2695,22 +3642,49 @@ def _audit_existing_dual_linked_precision(conn, reep_index: ReepIndex) -> tuple[
 
         for bucket in (precision[et]["tier0a"], precision[et]["tier0b"], *precision[et]["by_provider"].values()):
             chk = bucket["checked"]
+            miss = bucket["reep_missing_count"]
+            amb = bucket["reep_cardinality_skip_count"]
+            indep_total = chk + miss + amb
+            bucket["ambiguity_count"] = amb
+            bucket["unresolved_count"] = miss + amb
+            bucket["independent_cohort_total"] = indep_total
             bucket["precision_pct"] = round(100.0 * bucket["reep_agrees_count"] / chk, 3) if chk > 0 else None
+            bucket["coverage_pct"] = round(100.0 * chk / indep_total, 3) if indep_total > 0 else None
+            bucket["ambiguity_rate_pct"] = round(100.0 * amb / indep_total, 3) if indep_total > 0 else None
+            bucket["missing_rate_pct"] = round(100.0 * miss / indep_total, 3) if indep_total > 0 else None
+            bucket["precision_gate_passed"] = bool(
+                chk > 0 and bucket["precision_pct"] is not None and bucket["precision_pct"] >= 99.5
+            )
 
     return precision, sample_disagreements
 
 
 def run_reep_audit(
     conn,
-    reep_index: ReepIndex,
+    reep_index: ReepIndex | None,
     *,
     bio_map: dict[str, dict] | None = None,
+    started_monotonic: float | None = None,
+    prepare_seconds: float | None = None,
+    build_index_seconds: float | None = None,
 ) -> dict:
-    """Phase 1A read-only live precision & incremental funnel audit strictly under SET TRANSACTION READ ONLY (PN-59).
+    """Phase 1A read-only live precision & incremental funnel audit strictly under SET TRANSACTION READ ONLY (PN-59, F16).
 
     NEVER calls apply_resolved_reviews() and NEVER mutates any table.
     """
     t0 = time.monotonic()
+    if reep_index is None:
+        return {
+            "mode": "reep-audit",
+            "status": "degraded",
+            "reep_status": "degraded",
+            "read_only": True,
+            "error": "reep_index_unavailable",
+            "resource": {
+                "peak_rss_mib": _rss_mib(),
+                "elapsed_seconds": round(time.monotonic() - (started_monotonic if started_monotonic is not None else t0), 3),
+            },
+        }
     with conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
 
@@ -2779,8 +3753,23 @@ def run_reep_audit(
     vetoes.update(player_props.veto_counts)
     vetoes.update(rev_preview["vetoes"])
 
+    now_m = time.monotonic()
+    db_elapsed = round(now_m - t0, 3)
+    total_elapsed = round(now_m - (started_monotonic if started_monotonic is not None else t0), 3)
+    res_block: dict[str, object] = {
+        "peak_rss_mib": _rss_mib(),
+        "elapsed_seconds": total_elapsed,
+        "db_audit_seconds": db_elapsed,
+    }
+    if prepare_seconds is not None:
+        res_block["prepare_seconds"] = round(float(prepare_seconds), 3)
+    if build_index_seconds is not None:
+        res_block["build_index_seconds"] = round(float(build_index_seconds), 3)
+
     return {
         "mode": "reep-audit",
+        "status": "ok",
+        "reep_status": "ok",
         "read_only": True,
         "release": {
             "stamp": reep_index.stamp,
@@ -2804,10 +3793,7 @@ def run_reep_audit(
             "players_ready_to_promote": len(rev_preview["players_to_promote"]),
         },
         "stub_merge_candidates": len(stub_preview),
-        "resource": {
-            "peak_rss_mib": _rss_mib(),
-            "elapsed_seconds": round(time.monotonic() - t0, 3),
-        },
+        "resource": res_block,
     }
 
 
@@ -2970,7 +3956,7 @@ def _preview_reverse_transfermarkt(conn, reep_index: ReepIndex) -> dict:
                 vetoes["gender_or_age_band_veto"] += 1
                 continue
             if pc_cc and tcountry:
-                norm_pc_cc = normalize_country_code(pc_cc) if pc_cc.isalpha() else None
+                norm_pc_cc = _canonical_country_code(pc_cc) if any(ch.isalpha() for ch in pc_cc) else None
                 if norm_pc_cc and not countries_compatible(norm_pc_cc, tcountry):
                     vetoes["gender_or_age_band_veto"] += 1
                     continue
@@ -3006,34 +3992,14 @@ def _preview_reverse_transfermarkt(conn, reep_index: ReepIndex) -> dict:
            ORDER BY p.id"""
     ).fetchall()
 
-    player_extra_names: dict[int, list[str]] = defaultdict(list)
-    player_comps: dict[int, set[str]] = defaultdict(set)
-    cand_rev_pids = [r[0] for r in player_rows]
-    if cand_rev_pids:
-        for eid, nm in conn.execute(
-            "SELECT entity_id, name FROM core.entity_names WHERE entity_type='player' AND entity_id = ANY(%s)",
-            (cand_rev_pids,),
-        ):
-            if nm:
-                player_extra_names[eid].append(nm)
-        for pid_c, cname in conn.execute(
-            """SELECT DISTINCT lp.player_id, c.name
-               FROM core.lineup_players lp
-               JOIN core.matches m ON m.id = lp.match_id AND m.season_id = lp.season_id
-               JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
-               JOIN core.competitions c ON c.id = cs.competition_id
-               WHERE lp.player_id = ANY(%s)""",
-            (cand_rev_pids,),
-        ):
-            if cname:
-                player_comps[pid_c].add(cname)
-
     players_to_queue: list[tuple[str, int, str, str]] = []
     players_to_promote: list[tuple[str, int, str, str, str]] = []
     player_eligible = 0
     player_bijection = 0
     seen_tm_players: set[str] = set()
 
+    # Stage 1: Filter strictly by anchor/bijection/unclaimed/quarantine BEFORE querying entity_names & core.lineup_players (F16)
+    rev_player_cands: list[tuple[int, str | None, date | None, str, str, str, ReepEntityMeta | None]] = []
     for pid, pname, pdob, opta_key in player_rows:
         if ("opta", opta_key) in player_guard.reep_created_keys:
             vetoes["circular_reep_anchor_skip"] += 1
@@ -3054,6 +4020,28 @@ def _preview_reverse_transfermarkt(conn, reep_index: ReepIndex) -> dict:
             vetoes["quarantined_or_conflicted_entity"] += 1
             continue
         meta_p = reep_index.entity_meta(rid)
+        rev_player_cands.append((pid, pname, pdob, opta_key, rid, tm_key, meta_p))
+
+    player_extra_names: dict[int, list[str]] = defaultdict(list)
+    player_comps: dict[int, set[str]] = {}
+    if rev_player_cands:
+        cand_rev_pids = sorted({c[0] for c in rev_player_cands})
+        for eid, nm in conn.execute(
+            "SELECT entity_id, name FROM core.entity_names WHERE entity_type='player' AND entity_id = ANY(%s)",
+            (cand_rev_pids,),
+        ):
+            if nm:
+                player_extra_names[eid].append(nm)
+        gender_check_pids = sorted({
+            c[0] for c in rev_player_cands if c[6] is not None and c[6].gender in ("men", "women")
+        })
+        if gender_check_pids:
+            player_comps = _load_player_competitions(conn, gender_check_pids)
+
+    for pid, pname, pdob, opta_key, rid, tm_key, meta_p in rev_player_cands:
+        if tm_key in seen_tm_players:
+            vetoes["ownership_discrepancy"] += 1
+            continue
         p_all_names = [n for n in (pname, *player_extra_names.get(pid, ())) if n]
         p_gender = infer_gender_signal(p_all_names, player_comps.get(pid, set()))
         if meta_p is not None:
@@ -3354,29 +4342,55 @@ def generate_stub_merge_reviews(conn, reep_index: ReepIndex, *, dry_run: bool = 
 
 def run_reep_bridge(
     conn,
-    reep_index: ReepIndex,
+    reep_index: ReepIndex | None,
     *,
     release_files: ReepReleaseFiles | None = None,
     dry_run: bool = False,
     reverse_tm: bool = True,
     max_tm_players: int = 2000,
     max_tm_clubs: int = 200,
+    started_monotonic: float | None = None,
+    prepare_seconds: float | None = None,
+    build_index_seconds: float | None = None,
 ) -> dict:
-    """Standalone --mode reep-bridge entry point sharing the vega_v2_panna_sync advisory lock (PN-59/PN-60)."""
+    """Standalone --mode reep-bridge entry point sharing the vega_v2_panna_sync advisory lock (PN-59/PN-60, P1-7, F16)."""
+    if reep_index is None:
+        return {
+            "status": "degraded",
+            "reep_status": "degraded",
+            "mode": "reep-bridge",
+            "dry_run": bool(dry_run),
+            "error": "reep_index_unavailable",
+        }
     if dry_run:
-        audit = run_reep_audit(conn, reep_index)
+        audit = run_reep_audit(
+            conn,
+            reep_index,
+            started_monotonic=started_monotonic,
+            prepare_seconds=prepare_seconds,
+            build_index_seconds=build_index_seconds,
+        )
         audit["mode"] = "reep-bridge"
         audit["dry_run"] = True
-        audit["status"] = "ok"
         return audit
+
+    if not _has_reep_links_table(conn):
+        return {
+            "status": "error",
+            "reep_status": "degraded",
+            "mode": "reep-bridge",
+            "dry_run": False,
+            "error": "missing_reep_links_ledger",
+        }
 
     got_lock = bool(
         conn.execute("SELECT pg_try_advisory_lock(hashtextextended('vega_v2_panna_sync', 0))").fetchone()[0]
     )
     if not got_lock:
-        return {"status": "locked", "mode": "reep-bridge", "dry_run": False}
+        return {"status": "locked", "reep_status": "ok", "mode": "reep-bridge", "dry_run": False}
 
     try:
+        t0 = time.monotonic()
         if release_files is not None:
             record_reep_attribution(conn, release_files)
         staged = (
@@ -3390,15 +4404,27 @@ def run_reep_bridge(
             else {"clubs_promoted": 0, "players_promoted": 0}
         )
         stubs = generate_stub_merge_reviews(conn, reep_index, dry_run=False)
+        now_m = time.monotonic()
+        res_block: dict[str, object] = {
+            "peak_rss_mib": _rss_mib(),
+            "elapsed_seconds": round(now_m - (started_monotonic if started_monotonic is not None else t0), 3),
+            "db_bridge_seconds": round(now_m - t0, 3),
+        }
+        if prepare_seconds is not None:
+            res_block["prepare_seconds"] = round(float(prepare_seconds), 3)
+        if build_index_seconds is not None:
+            res_block["build_index_seconds"] = round(float(build_index_seconds), 3)
         return {
             "status": "ok",
+            "reep_status": "ok",
             "mode": "reep-bridge",
             "dry_run": False,
             "release": {"stamp": reep_index.stamp, "sha256": reep_index.release_sha256},
             "reverse_tm_staged": staged,
             "reverse_tm_promoted": promoted,
             "stub_merge_reviews": stubs,
-            "peak_rss_mib": _rss_mib(),
+            "peak_rss_mib": res_block["peak_rss_mib"],
+            "resource": res_block,
         }
     finally:
         if not conn.closed:

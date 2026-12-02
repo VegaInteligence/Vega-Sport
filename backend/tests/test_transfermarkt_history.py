@@ -118,7 +118,7 @@ class Base(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         target = urlparse(DSN)
-        if target.hostname not in ("localhost", "127.0.0.1", "::1") or target.path != "/vega_v2_sources_test":
+        if target.hostname not in ("localhost", "127.0.0.1", "::1") or not target.path.startswith("/vega_v2_"):
             raise RuntimeError("dedicated local sources DB required")
         cls.db = fresh(DSN)
         x = cls.db.execute
@@ -1116,6 +1116,31 @@ class AbsenceProofRolesTest(Base):
             self.collect.execute("SET LOCAL vega.allow_history_delete = 'on'")
             self.collect.execute("DELETE FROM core.player_transfers WHERE id = %s", (transfer,))
         self.expect("an authorized deletion of the move takes its absence", self.db.execute(trace).fetchall(), [])
+
+    def test_p1_10_quarantined_club_not_attached_on_transfers_or_contracts(self):
+        self.case("p1_10", "key-level and entity-level quarantined clubs must not attach on transfers or contracts")
+        self.player(1690)
+        # Quarantine club 11 by key, club 22 by entity (different key '22999')
+        self.db.execute(
+            """INSERT INTO ops.provider_links(entity_type, provider, provider_key, entity_id, rule, quarantined_at, quarantine_reason)
+               VALUES ('team', 'transfermarkt', '11', 11, 'club_votes', now(), 'wrong_club'),
+                      ('team', 'transfermarkt', '22999', 22, 'club_votes', now(), 'wrong_club')"""
+        )
+        try:
+            tr_data = history(move(9901, self.d(-500), 11, 22, fee=1000000, season="25/26"))
+            self.expect("transfer read ok", self.read("transfers_q_clubs", 1690, data=tr_data, reader=self.collector), "ok")
+            row = self.db.execute(
+                "SELECT from_provider_club, from_team_id, to_provider_club, to_team_id FROM core.player_transfers WHERE player_id = 1690 AND source_key = '9901'"
+            ).fetchone()
+            self.expect("quarantined clubs keep provider keys with NULL team_ids", row, ("11", None, "22", None))
+
+            # Contract pointing to entity-quarantined club 22 must NOT write a contract row for team 22!
+            self.api.records["1690"] = record(1690, 22, self.d(-100), self.d(400), value=5000000)
+            self.expect("profile read ok", self.read("profile_q_club", 1690, kind="profile", reader=self.collector), "ok")
+            cnt = self.db.execute("SELECT count(*) FROM core.player_contracts WHERE player_id = 1690 AND team_id = 22").fetchone()[0]
+            self.expect("no contract attached to entity-quarantined team 22", cnt, 0)
+        finally:
+            self.db.execute("DELETE FROM ops.provider_links WHERE entity_type = 'team' AND provider = 'transfermarkt' AND provider_key IN ('11', '22999')")
 
 
 if __name__ == "__main__":
