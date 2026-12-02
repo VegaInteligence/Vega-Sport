@@ -2,7 +2,7 @@
 
 - **Branch:** `fix/panna-data-integrity-and-phase3`
 - **Base:** `origin/main@eabf75917ca5d77aceeb52d9caaab25c38193594` (includes Track C `PR #361 @ 72a63d97` and Track A `PR #362 @ eabf7591`)
-- **Date:** `2026-12-02` (Round 14 Final Hardening after `@panna-data-verifier` `#294` Round 13 adversarial audit)
+- **Date:** `2026-12-02` (Round 15 Final Hardening after `@panna-data-verifier` `#299` Round 14 adversarial audit)
 - **SQL Migrations Added:** `0` (strictly zero schema migrations)
 - **Database Environment:** Disposable local PostgreSQL 18.3 (`postgresql://postgres@127.0.0.1:55483/vega_v2_tb_*`, dropped in `finally:`; dedicated local repo test DBs where enforced by existing test guards; production RDS untouched)
 - **Runtimes:** Python `3.14` (`/Library/Frameworks/Python.framework/Versions/3.14/bin/python3` with `psycopg` + `pyarrow`), Node `v26.4.0`
@@ -62,6 +62,19 @@ All 11 Track B items from `phase3_and_track3_design.md` (`OP-02`..`OP-05`, `P1-1
     - Added targeted Round 13 adversarial PG 18.3 E2E suite (`test_r13_final_3_audit_fixes_e2e`, `28a..28c`) covering all 3 `#289` findings (`R12-P1-1`, `R12-P2-1`, `R12-P2-2`); verified **RED** (`AssertionError: 1 != 0 : Explicit-edition journal (ed_4, 2025) MUST NOT suppress edition-less journal (eds=[], 2025) purging ed_5!`) against `165b9b3a`, then verified **GREEN** (`330/330` PASS, `0` skips).
 14. **Round 14 (Round 13 Adversarial Audit Hardening — `0 P0 + 1 P1 + 1 P2`):**
     - Added targeted Round 14 adversarial PG 18.3 E2E suite (`test_r14_final_2_audit_fixes_e2e`, `29a..29b`) covering both `#294` findings (`R13-P1-1`, `R13-P2-1`); verified **RED** (`AssertionError: [] != [(5, 2, 1)] : Pre-discovered ed_5 MUST be purged while concurrently published ed_6 survives untouched!`) against `07f2b1b8`, then verified **GREEN** (`331/331` PASS, `0` skips).
+15. **Round 15 (Round 14 Adversarial Audit Hardening — `0 P0 + 2 P1 + 2 P2`):**
+    - Added targeted Round 15 adversarial PG 18.3 E2E suite (`test_r15_final_4_audit_fixes_e2e`, `30a..30d`) covering all 4 `#299` findings (`R14-P1-1`, `R14-P1-2`, `R14-P2-1`, `R14-P2-2`); verified **RED** (`AssertionError: ('player_season', 6, 2, 5) not found in [] : R14-P1-1: agg.* discovery MUST run BEFORE core discovery so ed_6 is ALWAYS queued in ops.dirty_scopes!`) against `105aed13`, then verified **GREEN** (`332/332` PASS, `0` skips).
+
+---
+
+## 3N. Round 14 Audit Resolution Matrix (`0 P0 + 2 P1 + 2 P2` = 4/4 Resolved)
+
+| ID | Summary of Fix | E2E Proof |
+| :--- | :--- | :--- |
+| **R14-P1-1** | Swapped Pass 6 pre-purge discovery order in `ownership.py` so `agg_player_targets` runs **FIRST** (on `agg_target`) and `core.matches` JOIN `(PMS U LP U PMA)` runs **SECOND** (on `conn`). Because `calculator.py` publishes `agg.*` strictly after `core` commits, any concurrently published edition observed by Step 1 (`agg.*`) already has its backing `core` appearance committed and is 100% observed by Step 2 (`core`) and queued in `dirty_player_scopes`, closing the race window where a new edition could be deleted without a rebuild. | `test_r15_final_4_audit_fixes_e2e` (30a) + `test_r14_final_2_audit_fixes_e2e` (29a) |
+| **R14-P1-2** | Isolated `checkpoint_refresh_seasons` strictly for `pass6:discovered_eds` `j_seasons`, merged-loser pre-purge `discovered_seasons` (incl. cohort-only `agg.player_percentiles` via `agg.cohorts`), and Step 2b/Step 3 merged-loser deleted seasons, merging `checkpoint_refresh_seasons` into `affected_seasons` strictly AFTER the `agg_player_targets` loop (right before `mids_to_bump`) so unrelated historical seasons NEVER widen `cohort_id` fallback `cur_aff_seasons`. Also mapped `row_ps` through `merged_root_map` into `fact_changed_pid_seasons` for scoped journals with `entry_p_scopes` so merged-player scoped journals hit the exact `live_pid_seasons_list` predicate. | `test_r15_final_4_audit_fixes_e2e` (30b) + `test_panna_phase2c_e2e` (8/8) |
+| **R14-P2-1** | Collected `merged_ed_only_ids` from the `elif has_cs_d:` branch (edition-only tables without `season_id`, e.g. `agg.round_season_race`) during pre-purge merged-loser discovery and resolved `SELECT DISTINCT season_id FROM core.competition_seasons WHERE id = ANY(%s) AND season_id IS NOT NULL` on `conn` into `discovered_seasons` + `checkpoint_refresh_seasons`, durably persisting `seasons` in `pass6:discovered_eds` before any `agg_target` repoint/delete chunk. | `test_r15_final_4_audit_fixes_e2e` (30c) |
+| **R14-P2-2** | Hoisted `split_guard_by_from` loading (`fact_migrated_pm` + pending `grade_first_z_split_conflict:*` reviews in `ops.identity_review`) right above Pass 6 pre-purge discovery, and applied the exact Step 2b `AND NOT EXISTS (... sp.first_z IS DISTINCT FROM g.first_z)` exclusion when scanning `agg.player_match_grades` so retained protected `first_z` grades are skipped on subsequent runs (true 0-op idempotent reruns with zero spurious `pass6:discovered_eds` writes or historical match bumps). | `test_r15_final_4_audit_fixes_e2e` (30d) + `test_panna_phase2c_e2e` (8/8) |
 
 ---
 
@@ -318,16 +331,17 @@ node --test --test-concurrency=1 \
 
 ---
 
-## 5. Actual Round 14 Verification Results (`331 / 331` PASS, `0` Failures, `0` Errors, `0` Skips)
+## 5. Actual Round 15 Verification Results (`332 / 332` PASS, `0` Failures, `0` Errors, `0` Skips)
 
 | Suite | Expected | Actual | Duration | Skipped |
 | :--- | :--- | :--- | ---: | ---: |
 | `py_compile` (all modified Python files) | `OK` | **`OK`** | `<1s` | `0` |
-| `test_panna_phase3_and_track3_e2e` (29) + `test_reep_bridge_e2e` (30) + `test_panna_phase2b_e2e` (9) + `test_panna_phase2c_e2e` (8) + `test_pannadata_native_e2e` (15) | `91/91 OK` | **`91/91 OK`** | `578.5s` | `0` |
-| `test_panna_phase2_ownership_r2_e2e` (20) + `test_panna_phase2_reconcile_r2_e2e` (22) | `42/42 OK` | **`42/42 OK`** | `552.6s` | `0` |
-| `test_xg` (5) + `test_forecast` (48) + `test_ci_zones` (31) + `test_source_identity` (25) + `test_identity_corrections` (11) + `test_store` (1) + `test_sources` (35) | `156/156 OK` | **`156/156 OK`** | `43.2s` | `0` |
-| Node API (`shots-etag`, `match-families`, `data-versions`, `versioned-reads`, incl. `GH137A-n` closure & trigger audit) | `42/42 pass` | **`42/42 pass`** | `24.6s` | `0` |
-| **Total** | **`331/331`** | **`331/331 OK`** | — | **`0`** |
+| `test_panna_phase3_and_track3_e2e` (30) + `test_panna_phase2c_e2e` (8) + `test_panna_phase2b_e2e` (9) + `test_panna_phase2_ownership_r2_e2e` (20) + `test_panna_phase2_reconcile_r2_e2e` (22) | `89/89 OK` | **`89/89 OK`** | `742.5s` | `0` |
+| `test_pannadata_native_e2e` (15) | `15/15 OK` | **`15/15 OK`** | `104.5s` | `0` |
+| `test_reep_bridge_e2e` (30) | `30/30 OK` | **`30/30 OK`** | `12.6s` | `0` |
+| `test_xg` (5) + `test_forecast` (48) + `test_ci_zones` (31) + `test_source_identity` (25) + `test_identity_corrections` (11) + `test_store` (1) + `test_sources` (35) | `156/156 OK` | **`156/156 OK`** | `42.1s` | `0` |
+| Node API (`shots-etag`, `match-families`, `data-versions`, `versioned-reads`, incl. `GH137A-n` closure & trigger audit) | `42/42 pass` | **`42/42 pass`** | `24.7s` | `0` |
+| **Total** | **`332/332`** | **`332/332 OK`** | — | **`0`** |
 
 ---
 
