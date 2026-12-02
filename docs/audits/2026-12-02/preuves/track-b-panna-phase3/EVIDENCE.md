@@ -2,7 +2,7 @@
 
 - **Branch:** `fix/panna-data-integrity-and-phase3`
 - **Base:** `origin/main@eabf75917ca5d77aceeb52d9caaab25c38193594` (includes Track C `PR #361 @ 72a63d97` and Track A `PR #362 @ eabf7591`)
-- **Date:** `2026-12-02` (Round 8 Final Hardening after `@panna-data-verifier` `#270` Round 7 adversarial audit)
+- **Date:** `2026-12-02` (Round 9 Final Hardening after `@panna-data-verifier` `#274` Round 8 adversarial audit)
 - **SQL Migrations Added:** `0` (strictly zero schema migrations)
 - **Database Environment:** Disposable local PostgreSQL 18.3 (`postgresql://postgres@127.0.0.1:55483/vega_v2_tb_*`, dropped in `finally:`; dedicated local repo test DBs where enforced by existing test guards; production RDS untouched)
 - **Runtimes:** Python `3.14` (`/Library/Frameworks/Python.framework/Versions/3.14/bin/python3` with `psycopg` + `pyarrow`), Node `v26.4.0`
@@ -50,6 +50,19 @@ All 11 Track B items from `phase3_and_track3_design.md` (`OP-02`..`OP-05`, `P1-1
    - Added targeted Round 7 adversarial PG 18.3 E2E suite (`test_r7_final_3_audit_fixes_e2e`, `22a..22c`) covering all 3 `#267` findings (`R6-P0-1`, `R6-P1-1`, `R6-P1-2`); verified **RED** (`AssertionError: [('competition_season', None, None, 2)] != [('team_season', None, 1, 2)]`) against `9431a0ee`, then verified **GREEN** (`324/324` PASS, `0` skips).
 8. **Round 8 (Round 7 Adversarial Audit Hardening — `1 P0 + 2 P1 + 0 P2`):**
    - Added targeted Round 8 adversarial PG 18.3 E2E suite (`test_r8_final_3_audit_fixes_e2e`, `23a..23b`) + updated `22a` for both clubs, covering all 3 `#270` findings (`R7-P0-1`, `R7-P1-1`, `R7-P1-2`); verified **RED** (`failures=2`) against `591e040f`, then verified **GREEN** (`325/325` PASS, `0` skips).
+9. **Round 9 (Round 8 Adversarial Audit Hardening — `1 P0 + 3 P1 + 0 P2`):**
+   - Added targeted Round 9 adversarial PG 18.3 E2E suite (`test_r9_final_4_audit_fixes_e2e`, `24a..24d`) covering all 4 `#274` findings (`R8-P0-1`, `R8-P1-1`, `R8-P1-2`, `R8-P1-3`); verified **RED** (`AssertionError: [('competition_season', None, None, 2)] != [('player_season', 5, 1, 2)]`) against `4caa12f4`, then verified **GREEN** (`326/326` PASS, `0` skips).
+
+---
+
+## 3H. Round 8 Audit Resolution Matrix (`1 P0 + 3 P1 + 0 P2` = 4/4 Resolved)
+
+| ID | Summary of Fix | E2E Proof |
+| :--- | :--- | :--- |
+| **R8-P0-1** | Added `scoped_only`, `player_scopes`, and `team_scopes` to `_record_agg_pending_tx` (`ownership.py`) and passed `scoped_only=True` + scoped tuples from `_sweep_residual_unindexed_refs`, `merge_reep_zero_fact_stubs`, and `purge_phantom_pms`; separated `dirty_eds_full` from `dirty_eds_all` across Passes 1–6 (and `sweep_out`), and extended `_bump_invalidation_tx` with `dirty_eds` so Pass 6 replays scoped Phase 3 journal rows strictly as `'player_season'`/`'team_season'` (never promoting to `'competition_season'`) while preserving Phase 2 Pass 1–4 compatibility in one universal lock-ordered statement. | `test_r9_final_4_audit_fixes_e2e` (24a) + `test_panna_phase2_ownership_r2_e2e` (20/20) |
+| **R8-P1-1** | Added `UNION SELECT match_id, team_id FROM core.player_match_advanced` to both `_sweep_residual_unindexed_refs` and `merge_reep_zero_fact_stubs` scope lookups so advanced-only appearances resolve `'player_season'` scopes cleanly. | `test_r9_final_4_audit_fixes_e2e` (24b) |
+| **R8-P1-2** | Dropped the non-NULL filter from `load_xmetrics` (`ingest.py`) `base` CTE (`WHERE t.period = 'all'`) and checked `((xg IS NULL) <> (sh_xg IS NULL))` / `((xgot IS NULL) <> (sh_xgot IS NULL))` so `NULL -> known shot sum` converges cleanly to exact `core.shots` totals. | `test_r9_final_4_audit_fixes_e2e` (24c) |
+| **R8-P1-3** | Added `RETURNING t.match_id` to `load_xmetrics` (`ingest.py`) Opta-only shot reconciliation and, when rows change, bumped `core.matches.revision`, enqueued `'team_season'` in `ops.dirty_scopes` for BOTH participating clubs `(ed, htid)` and `(ed, atid)` (ordered `(ed, tid)`), and bumped `ops.resource_versions` in the same locked tx. | `test_r9_final_4_audit_fixes_e2e` (24d) |
 
 ---
 
@@ -248,16 +261,16 @@ node --test --test-concurrency=1 \
 
 ---
 
-## 5. Actual Round 8 Verification Results (`325 / 325` PASS, `0` Failures, `0` Errors, `0` Skips)
+## 5. Actual Round 9 Verification Results (`326 / 326` PASS, `0` Failures, `0` Errors, `0` Skips)
 
 | Suite | Expected | Actual | Duration | Skipped |
 | :--- | :--- | :--- | ---: | ---: |
 | `py_compile` (all 12 modified Python files) | `12/12 OK` | **`12/12 OK`** | `<1s` | `0` |
-| `test_panna_phase3_and_track3_e2e` (23) + `test_reep_bridge_e2e` (30) + `test_panna_phase2b_e2e` (9) + `test_panna_phase2c_e2e` (8) + `test_pannadata_native_e2e` (15) | `85/85 OK` | **`85/85 OK`** | `400.7s` | `0` |
-| `test_panna_phase2_ownership_r2_e2e` (20) + `test_panna_phase2_reconcile_r2_e2e` (22) | `42/42 OK` | **`42/42 OK`** | `448.9s` | `0` |
-| `test_xg` (5) + `test_forecast` (48) + `test_ci_zones` (31) + `test_source_identity` (25) + `test_identity_corrections` (11) + `test_store` (1) + `test_sources` (35) | `156/156 OK` | **`156/156 OK`** | `43.6s` | `0` |
-| Node API (`shots-etag`, `match-families`, `data-versions`, `versioned-reads`, incl. `GH137A-n` closure & trigger audit) | `42/42 pass` | **`42/42 pass`** | `23.6s` | `0` |
-| **Total** | **`325/325`** | **`325/325 OK`** | — | **`0`** |
+| `test_panna_phase3_and_track3_e2e` (24) + `test_reep_bridge_e2e` (30) + `test_panna_phase2b_e2e` (9) + `test_panna_phase2c_e2e` (8) + `test_pannadata_native_e2e` (15) | `86/86 OK` | **`86/86 OK`** | `406.8s` | `0` |
+| `test_panna_phase2_ownership_r2_e2e` (20) + `test_panna_phase2_reconcile_r2_e2e` (22) | `42/42 OK` | **`42/42 OK`** | `442.1s` | `0` |
+| `test_xg` (5) + `test_forecast` (48) + `test_ci_zones` (31) + `test_source_identity` (25) + `test_identity_corrections` (11) + `test_store` (1) + `test_sources` (35) | `156/156 OK` | **`156/156 OK`** | `41.7s` | `0` |
+| Node API (`shots-etag`, `match-families`, `data-versions`, `versioned-reads`, incl. `GH137A-n` closure & trigger audit) | `42/42 pass` | **`42/42 pass`** | `23.4s` | `0` |
+| **Total** | **`326/326`** | **`326/326 OK`** | — | **`0`** |
 
 ---
 

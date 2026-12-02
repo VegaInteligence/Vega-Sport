@@ -2573,72 +2573,116 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
                     and any((omid, vmid) in live_tx_pairs for omid in touched_xm_matches.get((sid, vmid), ()))
                 ]
                 if live_opta_touched:
-                    conn.execute(
-                        """WITH targets AS (
-                             SELECT k.season_id, k.match_id
-                             FROM unnest(%s::smallint[], %s::integer[]) AS k(season_id, match_id)
-                           ),
-                           base AS (
-                             SELECT t.season_id, t.match_id, t.team_id, t.xg, t.npxg, t.xgot,
-                                    EXISTS (
-                                      SELECT 1 FROM core.opta_player_xmetrics ox
-                                      WHERE ox.season_id = t.season_id AND ox.match_id = t.match_id
-                                        AND ox.team_id = t.team_id AND ox.xg IS NOT NULL
-                                    ) AS has_ox_xg,
-                                    EXISTS (
-                                      SELECT 1 FROM core.opta_player_xmetrics ox
-                                      WHERE ox.season_id = t.season_id AND ox.match_id = t.match_id
-                                        AND ox.team_id = t.team_id AND ox.npxg IS NOT NULL
-                                    ) AS has_ox_npxg,
-                                    EXISTS (
-                                      SELECT 1 FROM core.opta_player_xmetrics ox
-                                      WHERE ox.season_id = t.season_id AND ox.match_id = t.match_id
-                                        AND ox.team_id = t.team_id AND ox.xgot IS NOT NULL
-                                    ) AS has_ox_xgot,
-                                    (
-                                      SELECT sum(sh.xg)::real FROM core.shots sh
-                                      WHERE sh.season_id = t.season_id AND sh.match_id = t.match_id
-                                        AND sh.team_id = t.team_id AND sh.xg IS NOT NULL
-                                    ) AS sh_xg,
-                                    (
-                                      SELECT sum(sh.xgot)::real FROM core.shots sh
-                                      WHERE sh.season_id = t.season_id AND sh.match_id = t.match_id
-                                        AND sh.team_id = t.team_id AND sh.xgot IS NOT NULL
-                                    ) AS sh_xgot
-                             FROM core.team_match_stats t
-                             JOIN targets k ON k.season_id = t.season_id AND k.match_id = t.match_id
-                             WHERE t.period = 'all'
-                               AND (t.xg IS NOT NULL OR t.npxg IS NOT NULL OR t.xgot IS NOT NULL)
-                           ),
-                           flags AS (
-                             SELECT season_id, match_id, team_id, sh_xg, sh_xgot,
-                                    (NOT has_ox_xg AND (
-                                      (xg IS NOT NULL AND sh_xg IS NULL)
-                                      OR (xg IS NOT NULL AND sh_xg IS NOT NULL AND abs(xg - sh_xg) > 1e-4)
-                                    )) AS fix_xg,
-                                    (NOT has_ox_npxg AND npxg IS NOT NULL) AS fix_npxg,
-                                    (NOT has_ox_xgot AND (
-                                      (xgot IS NOT NULL AND sh_xgot IS NULL)
-                                      OR (xgot IS NOT NULL AND sh_xgot IS NOT NULL AND abs(xgot - sh_xgot) > 1e-4)
-                                    )) AS fix_xgot
-                             FROM base
-                           )
-                           UPDATE core.team_match_stats t
-                           SET xg = CASE WHEN f.fix_xg THEN f.sh_xg ELSE t.xg END,
-                               npxg = CASE WHEN f.fix_npxg THEN NULL ELSE t.npxg END,
-                               xgot = CASE WHEN f.fix_xgot THEN f.sh_xgot ELSE t.xgot END,
-                               updated_at = now()
-                           FROM flags f
-                           WHERE t.season_id = f.season_id
-                             AND t.match_id = f.match_id
-                             AND t.team_id = f.team_id
-                             AND t.period = 'all'
-                             AND (f.fix_xg OR f.fix_npxg OR f.fix_xgot)""",
-                        (
-                            [k[0] for k in live_opta_touched],
-                            [k[1] for k in live_opta_touched],
-                        ),
-                    )
+                    # R8-P1-2 + R8-P1-3: Reconcile NULL -> known shot sums too AND bump core.matches.revision,
+                    # ops.dirty_scopes('team_season' for BOTH clubs), and ops.resource_versions when rows change!
+                    reconciled_mids = sorted({
+                        int(r[0])
+                        for r in conn.execute(
+                            """WITH targets AS (
+                                 SELECT k.season_id, k.match_id
+                                 FROM unnest(%s::smallint[], %s::integer[]) AS k(season_id, match_id)
+                               ),
+                               base AS (
+                                 SELECT t.season_id, t.match_id, t.team_id, t.xg, t.npxg, t.xgot,
+                                        EXISTS (
+                                          SELECT 1 FROM core.opta_player_xmetrics ox
+                                          WHERE ox.season_id = t.season_id AND ox.match_id = t.match_id
+                                            AND ox.team_id = t.team_id AND ox.xg IS NOT NULL
+                                        ) AS has_ox_xg,
+                                        EXISTS (
+                                          SELECT 1 FROM core.opta_player_xmetrics ox
+                                          WHERE ox.season_id = t.season_id AND ox.match_id = t.match_id
+                                            AND ox.team_id = t.team_id AND ox.npxg IS NOT NULL
+                                        ) AS has_ox_npxg,
+                                        EXISTS (
+                                          SELECT 1 FROM core.opta_player_xmetrics ox
+                                          WHERE ox.season_id = t.season_id AND ox.match_id = t.match_id
+                                            AND ox.team_id = t.team_id AND ox.xgot IS NOT NULL
+                                        ) AS has_ox_xgot,
+                                        (
+                                          SELECT sum(sh.xg)::real FROM core.shots sh
+                                          WHERE sh.season_id = t.season_id AND sh.match_id = t.match_id
+                                            AND sh.team_id = t.team_id AND sh.xg IS NOT NULL
+                                        ) AS sh_xg,
+                                        (
+                                          SELECT sum(sh.xgot)::real FROM core.shots sh
+                                          WHERE sh.season_id = t.season_id AND sh.match_id = t.match_id
+                                            AND sh.team_id = t.team_id AND sh.xgot IS NOT NULL
+                                        ) AS sh_xgot
+                                 FROM core.team_match_stats t
+                                 JOIN targets k ON k.season_id = t.season_id AND k.match_id = t.match_id
+                                 WHERE t.period = 'all'
+                               ),
+                               flags AS (
+                                 SELECT season_id, match_id, team_id, sh_xg, sh_xgot,
+                                        (NOT has_ox_xg AND (
+                                          ((xg IS NULL) <> (sh_xg IS NULL))
+                                          OR (xg IS NOT NULL AND sh_xg IS NOT NULL AND abs(xg - sh_xg) > 1e-4)
+                                        )) AS fix_xg,
+                                        (NOT has_ox_npxg AND npxg IS NOT NULL) AS fix_npxg,
+                                        (NOT has_ox_xgot AND (
+                                          ((xgot IS NULL) <> (sh_xgot IS NULL))
+                                          OR (xgot IS NOT NULL AND sh_xgot IS NOT NULL AND abs(xgot - sh_xgot) > 1e-4)
+                                        )) AS fix_xgot
+                                 FROM base
+                               )
+                               UPDATE core.team_match_stats t
+                               SET xg = CASE WHEN f.fix_xg THEN f.sh_xg ELSE t.xg END,
+                                   npxg = CASE WHEN f.fix_npxg THEN NULL ELSE t.npxg END,
+                                   xgot = CASE WHEN f.fix_xgot THEN f.sh_xgot ELSE t.xgot END,
+                                   updated_at = now()
+                               FROM flags f
+                               WHERE t.season_id = f.season_id
+                                 AND t.match_id = f.match_id
+                                 AND t.team_id = f.team_id
+                                 AND t.period = 'all'
+                                 AND (f.fix_xg OR f.fix_npxg OR f.fix_xgot)
+                               RETURNING t.match_id""",
+                            (
+                                [k[0] for k in live_opta_touched],
+                                [k[1] for k in live_opta_touched],
+                            ),
+                        ).fetchall()
+                    })
+                    if reconciled_mids:
+                        conn.execute(
+                            "UPDATE core.matches SET revision = revision + 1, updated_at = now() WHERE id = ANY(%s)",
+                            (reconciled_mids,),
+                        )
+                        rec_meta = conn.execute(
+                            """SELECT competition_season_id, home_team_id, away_team_id
+                               FROM core.matches
+                               WHERE id = ANY(%s) AND competition_season_id IS NOT NULL""",
+                            (reconciled_mids,),
+                        ).fetchall()
+                        rec_eds = sorted({int(r[0]) for r in rec_meta})
+                        rec_team_ed_pairs = sorted({
+                            (int(ed), int(tid))
+                            for ed, htid, atid in rec_meta
+                            for tid in (htid, atid)
+                            if tid is not None
+                        })
+                        if rec_team_ed_pairs:
+                            conn.execute(
+                                """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
+                                   SELECT 'team_season'::ops.scope_kind, NULL::integer, u.tid, u.ed
+                                   FROM unnest(%s::integer[], %s::integer[]) AS u(ed, tid)
+                                   ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
+                                   SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
+                                ([ed for ed, _ in rec_team_ed_pairs], [tid for _, tid in rec_team_ed_pairs]),
+                            )
+                        ver_pairs = sorted(
+                            {("home", 1)}
+                            | {("match", m) for m in reconciled_mids}
+                            | {("competition_season", e) for e in rec_eds}
+                        )
+                        conn.execute(
+                            """INSERT INTO ops.resource_versions(resource_kind, resource_id)
+                               SELECT k::ops.resource_kind, i FROM unnest(%s::text[], %s::integer[]) AS t(k, i)
+                               ON CONFLICT (resource_kind, resource_id) DO UPDATE
+                               SET version = ops.resource_versions.version + 1, updated_at = now()""",
+                            ([k for k, _ in ver_pairs], [i for _, i in ver_pairs]),
+                        )
     return total_rows, written
 
 

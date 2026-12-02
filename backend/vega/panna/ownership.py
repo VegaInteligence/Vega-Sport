@@ -76,6 +76,9 @@ def _record_agg_pending_tx(
     pid_mids: set[tuple[int, int]] | list[tuple[int, int]] = (),
     purged_witness_dobs: dict[int, set[date]] | dict[int, list[str]] | None = None,
     shot_sid_mids: set[tuple[int, int]] | list[tuple[int, int]] = (),
+    scoped_only: bool = False,
+    player_scopes: set[tuple[int, int, int]] | list[tuple[int, int, int]] = (),
+    team_scopes: set[tuple[int, int]] | list[tuple[int, int]] = (),
 ):
     """Persist a durable pending agg.* purge, first_z/frozen-round migration, match-update, witness DOBs, & dirty-edition journal row inside a Pass 1-4 tx."""
     clean_pids = sorted({int(p) for p in pids if p is not None})
@@ -109,6 +112,20 @@ def _record_agg_pending_tx(
             payload_obj["purged_witness_dobs"] = clean_wdobs
     if shot_sid_mids:
         payload_obj["shot_sid_mids"] = [[int(s), int(m)] for s, m in sorted({(int(s), int(m)) for s, m in shot_sid_mids})]
+    # R8-P0-1: Preserve Phase 3 scoped dirty scopes across Pass 6 journal replay so they are NEVER
+    # promoted back into 'competition_season' full rebuilds!
+    if scoped_only:
+        payload_obj["scoped_only"] = True
+    if player_scopes:
+        payload_obj["player_scopes"] = [
+            [int(e), int(p), int(t)]
+            for e, p, t in sorted({(int(e), int(p), int(t)) for e, p, t in player_scopes if e is not None and p is not None and t is not None})
+        ]
+    if team_scopes:
+        payload_obj["team_scopes"] = [
+            [int(e), int(t)]
+            for e, t in sorted({(int(e), int(t)) for e, t in team_scopes if e is not None and t is not None})
+        ]
     payload = json.dumps(payload_obj, separators=(",", ":"))
     cur.execute(
         """INSERT INTO ops.panna_sync_state(release_tag, asset_name, status, checkpoint, updated_at)
@@ -740,19 +757,20 @@ def _bump_invalidation_tx(
     eds: set[int] | list[int] = (),
     teams: set[int] | list[int] = (),
     queue_dirty: bool = True,
+    dirty_eds: set[int] | list[int] | None = None,
     player_scopes: set[tuple[int, int, int]] | list[tuple[int, int, int]] = (),
     team_scopes: set[tuple[int, int]] | list[tuple[int, int]] = (),
 ):
     """Persist ops.dirty_scopes and ops.resource_versions INSIDE the active core transaction using
     the universal lock order matching Store (`core.matches` -> `core.players/teams` ->
     `ops.dirty_scopes (ORDER BY competition_season_id, kind, player_id, team_id)` ->
-    `ops.resource_versions (ORDER BY kind, id)` — Astra R5 P1-2 / R7-P0-1).
+    `ops.resource_versions (ORDER BY kind, id)` — Astra R5 P1-2 / R7-P0-1 / R8-P0-1).
     """
     dirty_rows: set[tuple[int, str, int | None, int | None]] = set()
-    if queue_dirty and eds:
-        for e in eds:
-            if e is not None:
-                dirty_rows.add((int(e), "competition_season", None, None))
+    full_dirty_eds = (eds if dirty_eds is None else dirty_eds) if queue_dirty else ()
+    for e in (full_dirty_eds or ()):
+        if e is not None:
+            dirty_rows.add((int(e), "competition_season", None, None))
     for e, p, t in (player_scopes or ()):
         if e is not None and p is not None and t is not None:
             dirty_rows.add((int(e), "player_season", int(p), int(t)))
@@ -3657,6 +3675,8 @@ def _sweep_residual_unindexed_refs(
         "recent": set(),
         "pid_seasons": set(),
         "pid_mids": set(),
+        "player_scopes": set(),
+        "team_scopes": set(),
         "errors": 0,
     }
     db_merged = dict(conn.execute("SELECT id, merged_into FROM core.players WHERE merged_into IS NOT NULL").fetchall())
@@ -3818,6 +3838,8 @@ def _sweep_residual_unindexed_refs(
                 eds_tx: set[int] = set()
                 seasons_tx: set[int] = set()
                 recent_tx: set[tuple[int, int]] = set()
+                sw_p_scopes: set[tuple[int, int, int]] = set()
+                sw_t_scopes: set[tuple[int, int]] = set()
                 with conn.transaction():
                     with conn.cursor() as cur:
                         if root_mids:
@@ -3918,9 +3940,7 @@ def _sweep_residual_unindexed_refs(
                                     eds_tx.add(int(m_ed))
                                 if int(m_sid) >= 2025:
                                     recent_tx.add((int(m_sid), int(m_id)))
-                            # R7-P0-1: Enqueue scoped 'player_season'/'team_season' dirty scopes (never 'competition_season'!)
-                            sw_p_scopes: set[tuple[int, int, int]] = set()
-                            sw_t_scopes: set[tuple[int, int]] = set()
+                            # R7-P0-1 + R8-P1-1: Enqueue scoped 'player_season'/'team_season' dirty scopes (incl. player_match_advanced!)
                             if eds_tx and seasons_tx:
                                 covered_sw_mids: set[int] = set()
                                 for p_mid, p_ed, p_tid in cur.execute(
@@ -3931,9 +3951,16 @@ def _sweep_residual_unindexed_refs(
                                          UNION
                                          SELECT match_id, team_id FROM core.lineup_players
                                          WHERE season_id = ANY(%s) AND match_id = ANY(%s) AND player_id = %s AND team_id IS NOT NULL
+                                         UNION
+                                         SELECT match_id, team_id FROM core.player_match_advanced
+                                         WHERE season_id = ANY(%s) AND match_id = ANY(%s) AND player_id = %s AND team_id IS NOT NULL
                                        ) u
                                        JOIN core.matches m ON m.id = u.match_id AND m.competition_season_id IS NOT NULL""",
-                                    (sorted(seasons_tx), root_mids, canon_pid, sorted(seasons_tx), root_mids, canon_pid),
+                                    (
+                                        sorted(seasons_tx), root_mids, canon_pid,
+                                        sorted(seasons_tx), root_mids, canon_pid,
+                                        sorted(seasons_tx), root_mids, canon_pid,
+                                    ),
                                 ).fetchall():
                                     sw_p_scopes.add((int(p_ed), canon_pid, int(p_tid)))
                                     covered_sw_mids.add(int(p_mid))
@@ -3958,6 +3985,9 @@ def _sweep_residual_unindexed_refs(
                                 recent=recent_tx,
                                 pid_seasons=pid_seasons_tx,
                                 pid_mids=pid_mids_tx,
+                                scoped_only=True,
+                                player_scopes=sw_p_scopes,
+                                team_scopes=sw_t_scopes,
                             )
                 if moved_any:
                     out["pids"].update(lock_pids)
@@ -3967,6 +3997,8 @@ def _sweep_residual_unindexed_refs(
                     out["recent"].update(recent_tx)
                     out["pid_seasons"].update((p, s) for p in lock_pids for s in seasons_tx)
                     out["pid_mids"].update((p, m) for p in lock_pids for m in root_mids)
+                    out["player_scopes"].update(sw_p_scopes)
+                    out["team_scopes"].update(sw_t_scopes)
                 break
             except (psycopg.errors.DeadlockDetected, psycopg.errors.SerializationFailure) as exc:
                 if attempt == 0:
@@ -4423,6 +4455,9 @@ def _repair_player_ownership_impl(
         fact_changed_pid_seasons: set[tuple[int, int]] = set()
         fact_changed_pid_mids: set[tuple[int, int]] = set()
         dirty_eds_all: set[int] = set()
+        dirty_eds_full: set[int] = set()
+        dirty_player_scopes: set[tuple[int, int, int]] = set()
+        dirty_team_scopes: set[tuple[int, int]] = set()
         all_merged_pairs: list[tuple[int, int]] = []
 
         def _collect_local_scopes(pids_list: list[int]) -> tuple[set[int], set[int], set[int], set[tuple[int, int]], set[int]]:
@@ -5477,6 +5512,7 @@ def _repair_player_ownership_impl(
                             fact_changed_pid_seasons.update(pid_seasons_tx)
                             fact_changed_pid_mids.update(pid_mids_tx)
                             dirty_eds_all.update(eff_eds_tx)
+                            dirty_eds_full.update(eff_eds_tx)
                         break
                     except (psycopg.errors.DeadlockDetected, psycopg.errors.SerializationFailure) as exc:
                         if attempt == 0:
@@ -6243,6 +6279,7 @@ def _repair_player_ownership_impl(
                             fact_changed_pid_seasons.update(pid_seasons_tx)
                             fact_changed_pid_mids.update(pid_mids_tx)
                             dirty_eds_all.update(l_eds)
+                            dirty_eds_full.update(l_eds)
                         break
                     except (psycopg.errors.DeadlockDetected, psycopg.errors.SerializationFailure) as exc:
                         if attempt == 0:
@@ -6909,6 +6946,7 @@ def _repair_player_ownership_impl(
                                 fact_changed_pid_seasons.update(pid_seasons_tx)
                                 fact_changed_pid_mids.update(pid_mids_tx)
                                 dirty_eds_all.update(l_eds)
+                                dirty_eds_full.update(l_eds)
                             break
                         except (psycopg.errors.DeadlockDetected, psycopg.errors.SerializationFailure) as exc:
                             if attempt == 0:
@@ -7180,6 +7218,7 @@ def _repair_player_ownership_impl(
                                 fact_changed_pid_seasons.update(pid_seasons_tx)
                                 fact_changed_pid_mids.update(pid_mids_tx)
                                 dirty_eds_all.update(l_eds)
+                                dirty_eds_full.update(l_eds)
                             break
                         except (psycopg.errors.DeadlockDetected, psycopg.errors.SerializationFailure) as exc:
                             if attempt == 0:
@@ -7202,6 +7241,8 @@ def _repair_player_ownership_impl(
             sweep_out = _sweep_residual_unindexed_refs(conn, all_merged_pairs, summary=summary)
             fact_changed_pids.update(sweep_out["pids"])
             dirty_eds_all.update(sweep_out["eds"])
+            dirty_player_scopes.update(sweep_out.get("player_scopes") or ())
+            dirty_team_scopes.update(sweep_out.get("team_scopes") or ())
             fact_touched_mids.update(sweep_out["mids"])
             fact_touched_seasons.update(sweep_out["seasons"])
             fact_touched_recent_sid_mids.update(sweep_out["recent"])
@@ -7522,6 +7563,14 @@ def _repair_player_ownership_impl(
                 j_seasons = [int(s) for s in (data.get("seasons") or ())]
                 fact_changed_pids.update(j_pids)
                 dirty_eds_all.update(j_eds)
+                if not data.get("scoped_only"):
+                    dirty_eds_full.update(j_eds)
+                for trip in data.get("player_scopes") or ():
+                    if isinstance(trip, (list, tuple)) and len(trip) == 3:
+                        dirty_player_scopes.add((int(trip[0]), int(trip[1]), int(trip[2])))
+                for pair in data.get("team_scopes") or ():
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                        dirty_team_scopes.add((int(pair[0]), int(pair[1])))
                 fact_touched_mids.update(j_mids)
                 fact_touched_seasons.update(j_seasons)
                 for jp in j_pids:
@@ -8463,7 +8512,7 @@ def _repair_player_ownership_impl(
                 #     ops.dirty_scopes or ops.resource_versions (Astra R4 P1-3 & R5 P1-2: universal lock order!);
                 # (2) Filter dirty_eds_all against existing core.competition_seasons so deleted editions never poison recovery (Fable P2);
                 # (3) Clear processed journal rows STRICTLY AFTER all agg_target chunks succeed (PN-71 crash/retry safety!).
-                if dirty_eds_all or pending_assets or fact_touched_mids or affected_seasons or late_frozen_reviews:
+                if dirty_eds_all or dirty_eds_full or dirty_player_scopes or dirty_team_scopes or pending_assets or fact_touched_mids or affected_seasons or late_frozen_reviews:
                     for p6_attempt in range(_PASS6_MAX_RETRIES):
                         try:
                             with conn.transaction():
@@ -8499,16 +8548,35 @@ def _repair_player_ownership_impl(
                                         sorted_bump = sorted(mids_to_bump)
                                         cur.execute("SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE", (sorted_bump,))
                                         cur.execute("UPDATE core.matches SET updated_at = now() WHERE id = ANY(%s) AND status = 'finished'", (sorted_bump,))
-                                    if dirty_eds_all:
+                                    all_ed_cands = (
+                                        dirty_eds_all
+                                        | dirty_eds_full
+                                        | {e for e, _p, _t in dirty_player_scopes}
+                                        | {e for e, _t in dirty_team_scopes}
+                                    )
+                                    if all_ed_cands:
                                         live_eds = {
                                             int(r[0])
                                             for r in cur.execute(
                                                 "SELECT id FROM core.competition_seasons WHERE id = ANY(%s)",
-                                                (sorted(dirty_eds_all),),
+                                                (sorted(all_ed_cands),),
                                             ).fetchall()
                                         }
                                         if live_eds:
-                                            _bump_invalidation_tx(cur, eds=live_eds, queue_dirty=True)
+                                            live_full_eds = dirty_eds_full & live_eds
+                                            live_p_scopes = {(e, p, t) for e, p, t in dirty_player_scopes if e in live_eds}
+                                            live_t_scopes = {(e, t) for e, t in dirty_team_scopes if e in live_eds}
+                                            # R8-P0-1: Enqueue 'competition_season' ONLY for full Phase 2 editions (live_full_eds),
+                                            # replaying scoped Phase 3 entries strictly as 'player_season'/'team_season' while bumping
+                                            # ops.resource_versions for all live_eds in one universal lock-ordered tx!
+                                            _bump_invalidation_tx(
+                                                cur,
+                                                eds=live_eds,
+                                                queue_dirty=bool(live_full_eds),
+                                                dirty_eds=live_full_eds,
+                                                player_scopes=live_p_scopes,
+                                                team_scopes=live_t_scopes,
+                                            )
                                     for rev_key, rev_name, rev_cands, rev_reason, rev_ctx in late_frozen_reviews:
                                         record_review(cur, "player", "opta", rev_key, rev_name, rev_cands, rev_reason, context=rev_ctx)
                                     if pending_assets and not agg_chunks_failed:
@@ -9065,9 +9133,16 @@ def merge_reep_zero_fact_stubs(
                                              UNION
                                              SELECT match_id, team_id FROM core.lineup_players
                                              WHERE season_id = ANY(%s) AND match_id = ANY(%s) AND player_id = %s AND team_id IS NOT NULL
+                                             UNION
+                                             SELECT match_id, team_id FROM core.player_match_advanced
+                                             WHERE season_id = ANY(%s) AND match_id = ANY(%s) AND player_id = %s AND team_id IS NOT NULL
                                            ) u
                                            JOIN core.matches m ON m.id = u.match_id AND m.competition_season_id IS NOT NULL""",
-                                        (sorted(touched_seasons), sorted_tmids, stub_pid, sorted(touched_seasons), sorted_tmids, stub_pid),
+                                        (
+                                            sorted(touched_seasons), sorted_tmids, stub_pid,
+                                            sorted(touched_seasons), sorted_tmids, stub_pid,
+                                            sorted(touched_seasons), sorted_tmids, stub_pid,
+                                        ),
                                     ).fetchall():
                                         stub_p_scopes.add((int(p_ed), stub_pid, int(p_tid)))
                                         covered_st_mids.add(int(p_mid))
@@ -9076,7 +9151,7 @@ def merge_reep_zero_fact_stubs(
                                             for tid_ in (h_tid, a_tid):
                                                 if tid_ is not None:
                                                     stub_t_scopes.add((int(m_ed), int(tid_)))
-                            # R7-P0-1: Enqueue scoped 'player_season'/'team_season' dirty scopes (never 'competition_season'!)
+                            # R7-P0-1 + R8-P0-1: Enqueue & journal scoped 'player_season'/'team_season' (never 'competition_season'!)
                             _bump_invalidation_tx(
                                 cur, pids={o_pid, stub_pid}, mids=touched_mids, eds=touched_eds,
                                 queue_dirty=False, player_scopes=stub_p_scopes, team_scopes=stub_t_scopes,
@@ -9089,6 +9164,9 @@ def merge_reep_zero_fact_stubs(
                                 seasons=touched_seasons,
                                 pid_seasons={(p, s) for p in (o_pid, stub_pid) for s in touched_seasons},
                                 pid_mids={(p, m) for p in (o_pid, stub_pid) for m in touched_mids},
+                                scoped_only=True,
+                                player_scopes=stub_p_scopes,
+                                team_scopes=stub_t_scopes,
                             )
                             merged_tx = True
             if need_m_relock:
@@ -9563,7 +9641,7 @@ def purge_phantom_pms(
                                         if fb_tid is not None:
                                             t_scopes_m.add((ed_i, int(fb_tid)))
                         changed_pm_m = {(sid_i, mid_i, p) for p in p_only_ids}
-                        # R7-P0-1: Enqueue scoped 'player_season'/'team_season' dirty scopes (never 'competition_season'!)
+                        # R7-P0-1 + R8-P0-1: Enqueue & journal scoped 'player_season'/'team_season' (never 'competition_season'!)
                         _bump_invalidation_tx(
                             cur, pids=set(p_only_ids), mids={mid_i}, eds=eds_m,
                             queue_dirty=False, player_scopes=p_scopes_m, team_scopes=t_scopes_m,
@@ -9577,6 +9655,9 @@ def purge_phantom_pms(
                             changed_pm=changed_pm_m,
                             pid_seasons={(p, sid_i) for p in p_only_ids},
                             pid_mids={(p, mid_i) for p in p_only_ids},
+                            scoped_only=True,
+                            player_scopes=p_scopes_m,
+                            team_scopes=t_scopes_m,
                         )
                         purged_pm.update(changed_pm_m)
                         pending_assets.append(asset_key)
