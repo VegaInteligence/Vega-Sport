@@ -1749,7 +1749,8 @@ deploy_live_stack() {
       if call ecs list-tasks --cluster vega-v2 --family vega-v2-live --desired-status RUNNING --query taskArns --output text; then
         [ "$AWS_OUT" != None ] && live_running=$AWS_OUT
       else
-        echo "deploy: warning: could not check running vega-v2-live tasks (${AWS_CODE:-error}); zero-blackout rollover may be skipped" >&2
+        echo "deploy: running vega-v2-live tasks could not be listed (${AWS_CODE:-error}): nothing is changed" >&2
+        exit 1
       fi
     fi
     if [ -n "$live_running" ]; then
@@ -1787,7 +1788,11 @@ deploy_live_stack() {
     wait_live_ingestor_stopped
   elif [ -n "$live_running" ] && [ -z "$pass1_rollover_at" ]; then
     new_live_td=$(live_output IngestorTaskDefinition)
-    if [ -n "$new_live_td" ] && [ "$new_live_td" != "$prev_live_td" ]; then
+    if [ -z "$new_live_td" ]; then
+      echo "deploy: vega-v2-live output IngestorTaskDefinition is empty after update while a live task is running; cannot verify zero-blackout rollover" >&2
+      exit 1
+    fi
+    if [ "$new_live_td" != "$prev_live_td" ]; then
       rollover_at=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) + timedelta(seconds=90)).strftime("%Y-%m-%dT%H:%M:%S"))')
       echo "deploy: live task definition rolled over (${prev_live_td:-previous} -> $new_live_td) while running; scheduling zero-blackout handoff at ${rollover_at}Z"
       stack vega-v2-live live.yaml --capabilities CAPABILITY_IAM \

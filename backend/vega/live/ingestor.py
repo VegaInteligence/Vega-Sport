@@ -63,6 +63,8 @@ LEASE_RENEW_INTERVAL = 20.0
 TRACK_INTERVAL = 60.0
 STATE_REFRESH_INTERVAL = 60.0
 SCHEDULE_CHECK_INTERVAL = 30.0
+ROLLOVER_GRACE_DEFAULT = 120.0
+ROLLOVER_READY_POLL_SECONDS = 2.0
 SCHEDULE_MAX_CONSECUTIVE_ERRORS = 3
 SCHEDULE_MAX_ERROR_SECONDS = 90.0
 PLAYER_POS_TTL = 900.0  # 15 minutes
@@ -383,6 +385,7 @@ class Ingestor:
         stop=None,
         state_refresh_interval=STATE_REFRESH_INTERVAL,
         track_interval=TRACK_INTERVAL,
+        rollover_grace_seconds=None,
     ):
         self.conn, self.adapter, self.store, self.publisher, self.clock, self.log = conn, adapter, store, publisher, clock, log
         self.owner = owner or f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
@@ -390,6 +393,11 @@ class Ingestor:
         self._stop = stop
         self.state_refresh_interval = float(state_refresh_interval)
         self.track_interval = float(track_interval)
+        if rollover_grace_seconds is None:
+            rollover_grace_seconds = float(os.environ.get("V2_LIVE_ROLLOVER_GRACE_SECONDS", str(ROLLOVER_GRACE_DEFAULT)))
+        self.rollover_grace_seconds = max(0.0, float(rollover_grace_seconds))
+        self._rollover_detected_at = None
+        self._rollover_last_poll_at = None
         self._player_cache = {}
         self._states_cache = {}
         self._events_cache = {}
@@ -439,6 +447,20 @@ class Ingestor:
             except Exception:
                 pass
 
+    def _successor_ready(self, ready, cur):
+        if not isinstance(ready, dict):
+            return False
+        ready_owner = ready.get("ready_owner")
+        expires_at = ready.get("expires_at") or 0
+        ready_at = ready.get("ready_at") or 0
+        if not ready_owner or ready_owner == self.owner:
+            return False
+        if expires_at <= cur.timestamp():
+            return False
+        if self._rollover_detected_at is not None and ready_at < self._rollover_detected_at.timestamp() - 120.0:
+            return False
+        return True
+
     def _should_stop(self, now=None):
         # Astra P1-09: latch stop_reason once triggered so no subsequent dispatch, commit, or publish can proceed!
         if self.stop_reason:
@@ -446,11 +468,36 @@ class Ingestor:
         if self._stop and self._stop():
             self.stop_reason = "signal"
             return True
+        cur = now or self.clock()
         if self.schedule_guard is not None:
-            reason = self.schedule_guard.check(now or self.clock())
-            if reason:
+            reason = self.schedule_guard.check(cur)
+            if reason == "task_def_changed":
+                if self._rollover_detected_at is None:
+                    self._rollover_detected_at = cur
+                if self.rollover_grace_seconds <= 0 or not hasattr(self.store, "get_rollover_ready"):
+                    self.stop_reason = reason
+                    return True
+            elif reason:
+                # schedule_disabled / schedule_check_failed always stop immediately (0 s grace)!
                 self.stop_reason = reason
                 return True
+        # R4-P2-1: during bounded rollover grace after task_def_changed, keep streaming until EITHER a live
+        # successor signals rollover#ready (polled <= 2 s) OR the bounded grace deadline expires!
+        if self._rollover_detected_at is not None:
+            elapsed = (cur - self._rollover_detected_at).total_seconds()
+            if elapsed >= self.rollover_grace_seconds or not hasattr(self.store, "get_rollover_ready"):
+                self.stop_reason = "task_def_changed"
+                return True
+            if self._rollover_last_poll_at is None or (cur - self._rollover_last_poll_at).total_seconds() >= ROLLOVER_READY_POLL_SECONDS:
+                self._rollover_last_poll_at = cur
+                try:
+                    ready = self.store.get_rollover_ready()
+                except Exception:
+                    ready = None
+                if self._successor_ready(ready, cur):
+                    self.log(f"live owner={self.owner} outcome=rollover_handoff_ready successor={ready.get('ready_owner')}")
+                    self.stop_reason = "task_def_changed"
+                    return True
         return False
 
     def _mark_dispatched(self, state, dispatch_now):
@@ -2928,6 +2975,8 @@ class Ingestor:
             due = stream_due(now)
             if due is not None:
                 candidates.append(max(1.0, (due - now).total_seconds()))
+        if self._rollover_detected_at is not None:
+            candidates.append(ROLLOVER_READY_POLL_SECONDS)
         return max(1.0, min(15.0, min(candidates)))
 
 
@@ -2979,41 +3028,61 @@ def main(
     except ValueError:
         pass  # non-main thread in tests
 
-    # PL-49 / R1-P1-7 (Upgrade #4): rollover-launched tasks (V2_LIVE_WAIT_ROLLOVER=1) wait boundedly for old-task lease release
-    # with 0 RDS connections while waiting; regular 15-min scheduled launches exit 0 immediately on occupied lease (PL-17).
+    # PL-49 / R1-P1-7 / R4-P2-1 / R4-P2-5 (Upgrade #4): rollover-launched tasks (V2_LIVE_WAIT_ROLLOVER=1) signal
+    # rollover#ready so the incumbent streams until we are ready to take over, wait boundedly with 0 RDS connections,
+    # sample acquired_now AFTER lease() succeeds, and emit true RolloverGapSeconds only on explicit lease_until == 0!
     wait_rollover = environ.get("V2_LIVE_WAIT_ROLLOVER") == "1"
     rollover_wait_s = max(0.0, float(environ.get("V2_LIVE_ROLLOVER_WAIT_SECONDS", "90"))) if wait_rollover else 0.0
     rollover_poll_s = max(0.02, float(environ.get("V2_LIVE_ROLLOVER_POLL_SECONDS", "2.0")))
+    rollover_grace_s = max(0.0, float(environ.get("V2_LIVE_ROLLOVER_GRACE_SECONDS", str(ROLLOVER_GRACE_DEFAULT))))
     rollover_started = time.monotonic()
     lease_deadline = rollover_started + rollover_wait_s
     start_now = _now()
+    if wait_rollover and hasattr(store, "signal_rollover_ready"):
+        try:
+            store.signal_rollover_ready(
+                owner,
+                now=start_now.timestamp(),
+                expires_at=start_now.timestamp() + max(180.0, rollover_wait_s + 60.0),
+            )
+        except Exception:
+            pass
+    acquired_now = start_now
     leased = False
-    while not stop_requested[0]:
-        start_now = _now()
-        if store.lease(INGESTOR, owner, (start_now + LEASE).timestamp(), start_now.timestamp()):
-            leased = True
-            break
-        if not wait_rollover or time.monotonic() >= lease_deadline:
-            break
-        time.sleep(min(rollover_poll_s, max(0.0, lease_deadline - time.monotonic())))
+    try:
+        while not stop_requested[0]:
+            start_now = _now()
+            if store.lease(INGESTOR, owner, (start_now + LEASE).timestamp(), start_now.timestamp()):
+                acquired_now = _now()
+                leased = True
+                break
+            if not wait_rollover or time.monotonic() >= lease_deadline:
+                break
+            time.sleep(min(rollover_poll_s, max(0.0, lease_deadline - time.monotonic())))
+    finally:
+        if wait_rollover and hasattr(store, "clear_rollover_ready"):
+            try:
+                store.clear_rollover_ready(owner)
+            except Exception:
+                pass
     if not leased:
         print(f"live owner={owner} outcome=another-ingestor-runs", flush=True)
         return 0
     if wait_rollover:
-        # R3-P2-5b: inspect the atomic prior lease returned by lease() (ReturnValues="ALL_OLD") and emit
-        # RolloverGapSeconds ONLY when the prior item cleanly released (lease_until == 0) with valid released_at!
+        # R3-P2-5b / R4-P2-5: inspect atomic prior lease returned by lease() (ReturnValues="ALL_OLD"),
+        # require explicit prior.get("lease_until") == 0 (no default), and use post-acquire acquired_now!
         prior = getattr(store, "last_prior_lease", None)
         prev_released_at = None
-        if isinstance(prior, dict) and prior.get("lease_until", 0) == 0:
+        if isinstance(prior, dict) and prior.get("lease_until") == 0:
             rel = prior.get("released_at")
             if isinstance(rel, (int, float)) and rel > 0:
                 prev_released_at = float(rel)
-        if prev_released_at is not None and start_now.timestamp() >= prev_released_at:
-            gap_s = max(0.0, start_now.timestamp() - prev_released_at)
+        if prev_released_at is not None and acquired_now.timestamp() >= prev_released_at:
+            gap_s = max(0.0, acquired_now.timestamp() - prev_released_at)
             print(f"live owner={owner} outcome=rollover_acquired gap_s={gap_s:.2f}", flush=True)
             _emit_live_emf(
                 {"RolloverGapSeconds": (round(gap_s, 3), "Seconds")},
-                start_now,
+                acquired_now,
                 log=lambda line: print(line, flush=True),
                 env=environ,
             )
@@ -3095,9 +3164,10 @@ def main(
                             owner=owner,
                             schedule_guard=guard,
                             stop=lambda: stop_requested[0],
+                            rollover_grace_seconds=rollover_grace_s,
                         )
                         ingestor._has_ingestor_lease = True
-                        ingestor._last_lease_at = start_now
+                        ingestor._last_lease_at = acquired_now
                     else:
                         ingestor.set_conn(conn)
                 busy = ingestor.step()

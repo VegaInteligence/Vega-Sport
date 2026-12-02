@@ -39,6 +39,7 @@ def _parse_iso_ts(value):
 
 STATE, EVENTS, STATS = "state", "events", "stats"
 INGESTOR = "lease#ingestor"  # the single ingestor's own lease, in the state table
+ROLLOVER_READY_KEY = "rollover#ready"  # successor rollover readiness signal, in the state table (R4-P2-1)
 QUOTA_PREFIX = "quota#utc#"  # durable UTC-day provider quota counters, in the state table
 QUOTA_ACCOUNT_KEY = "quota#account"  # account-wide monotonic embargo across UTC midnight & restarts
 BACKUP_PREFIX = "backup#"  # immutable committed-generation child backup partition during staged writes (Astra P1-01)
@@ -80,12 +81,21 @@ class MatchFenceError(RuntimeError):
 def _is_meta_key(key):
     return (
         key == INGESTOR
+        or key == ROLLOVER_READY_KEY
         or key == QUOTA_ACCOUNT_KEY
         or (
             isinstance(key, str)
             and (key.startswith(QUOTA_PREFIX) or key.startswith(BACKUP_PREFIX) or key.startswith(HANDOFF_AUDIT_PREFIX))
         )
     )
+
+
+def _utc_day_end_ts(utc_day):
+    try:
+        dt = datetime.strptime(utc_day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        return dt.timestamp() + 86400.0
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _merge_handoff_funnel_doc(existing, key, provider, utc_day, match, *, eligible, compared, matched, mismatched, skipped_reasons, mismatch_count, resolved_count, now):
@@ -569,6 +579,25 @@ class MemoryStore:
             return True
         return False
 
+    def signal_rollover_ready(self, owner, *, now, expires_at):
+        self.tables[STATE][ROLLOVER_READY_KEY] = {
+            "match": ROLLOVER_READY_KEY,
+            "ready_owner": owner,
+            "ready_at": float(now),
+            "expires_at": int(expires_at),
+        }
+        return True
+
+    def get_rollover_ready(self):
+        return self.get_state(ROLLOVER_READY_KEY)
+
+    def clear_rollover_ready(self, owner):
+        item = self.tables[STATE].get(ROLLOVER_READY_KEY)
+        if item is not None and item.get("ready_owner") == owner:
+            self.tables[STATE].pop(ROLLOVER_READY_KEY, None)
+            return True
+        return False
+
     def set_expiry(self, match, expires_at, *, owner=None, now=None, events=None, stats=None, state_revision=None, before_chunk=None):
         now_val = 0 if now is None else now
         if before_chunk is not None:
@@ -630,7 +659,10 @@ class MemoryStore:
         item = self.tables[STATE].get(key)
         if item is not None:
             rem = item.get("provider_remaining")
-            reset_at = item.get("provider_reset_at") or 0
+            raw_reset = item.get("provider_reset_at")
+            # R4-P2-3: when remaining-only headers omitted reset_at (None), default to UTC day boundary;
+            # an explicit expired provider_reset_at <= now remains expired and unblocked!
+            reset_at = _utc_day_end_ts(utc_day) if raw_reset is None else raw_reset
             if rem is not None and (rem - max(0, int(inflight))) <= reserve and reset_at > now:
                 return False, dict(item)
             if budget > 0 and item.get("live_calls", 0) >= budget:
@@ -669,12 +701,22 @@ class MemoryStore:
             and reset_at is not None
             and int(reset_at) > int(cur_rst) + 60
         )
+        expired_window = (
+            cur_rst is not None
+            and reset_at is None
+            and int(cur_rst) <= int(now)
+        )
         if remaining is not None:
             cur_rem = item.get("provider_remaining")
-            if cur_rem is None or new_window:
+            if cur_rem is None or new_window or expired_window:
                 item["provider_remaining"] = int(remaining)
+                if expired_window:
+                    item.pop("provider_reset_at", None)
             else:
                 item["provider_remaining"] = min(int(cur_rem), int(remaining))
+        elif new_window:
+            # R4-P1-1a: reset-only window advance MUST clear stale previous-window provider_remaining!
+            item.pop("provider_remaining", None)
         if reset_at is not None:
             if cur_rst is None or int(reset_at) > int(cur_rst):
                 item["provider_reset_at"] = int(reset_at)
@@ -1164,7 +1206,8 @@ class DynamoStore:
     def release_lease(self, match, owner, *, now=None):
         from botocore.exceptions import ClientError
 
-        rel_ts = int(time.time() if now is None else now)
+        # R4-P2-5: preserve subsecond precision in released_at so RolloverGapSeconds is accurate to milliseconds!
+        rel_ts = float(time.time() if now is None else now)
         for attempt in range(3):
             try:
                 self.client.update_item(
@@ -1172,7 +1215,7 @@ class DynamoStore:
                     Key={"match": {"S": match}},
                     UpdateExpression="SET lease_until = :z, released_at = :r",
                     ConditionExpression="lease_owner = :o",
-                    ExpressionAttributeValues={":o": {"S": owner}, ":z": {"N": "0"}, ":r": {"N": str(rel_ts)}},
+                    ExpressionAttributeValues={":o": {"S": owner}, ":z": {"N": "0"}, ":r": {"N": f"{rel_ts:.3f}"}},
                 )
                 return True
             except ClientError as error:
@@ -1183,6 +1226,37 @@ class DynamoStore:
                     time.sleep(0.02 * (2 ** attempt))
                     continue
                 raise
+
+    def signal_rollover_ready(self, owner, *, now, expires_at):
+        self.client.put_item(
+            TableName=self.names[STATE],
+            Item=self._item({
+                "match": ROLLOVER_READY_KEY,
+                "ready_owner": owner,
+                "ready_at": float(now),
+                "expires_at": int(expires_at),
+            }),
+        )
+        return True
+
+    def get_rollover_ready(self):
+        return self.get_state(ROLLOVER_READY_KEY)
+
+    def clear_rollover_ready(self, owner):
+        from botocore.exceptions import ClientError
+
+        try:
+            self.client.delete_item(
+                TableName=self.names[STATE],
+                Key={"match": {"S": ROLLOVER_READY_KEY}},
+                ConditionExpression="ready_owner = :o",
+                ExpressionAttributeValues={":o": {"S": owner}},
+            )
+            return True
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
 
     def _state_fence_check(self, match, owner, state_revision):
         cond_parts = ["attribute_exists(#m)", "(attribute_not_exists(lease_owner) OR lease_owner = :o)"]
@@ -1395,7 +1469,10 @@ class DynamoStore:
         existing = self.get_state(key)
         if existing is not None:
             rem = existing.get("provider_remaining")
-            reset_at = existing.get("provider_reset_at") or 0
+            raw_reset = existing.get("provider_reset_at")
+            # R4-P2-3: default absent provider_reset_at (remaining-only header) to UTC day boundary,
+            # while keeping explicit expired reset_at <= now unblocked.
+            reset_at = _utc_day_end_ts(utc_day) if raw_reset is None else raw_reset
             if rem is not None and (rem - max(0, int(inflight))) <= reserve and reset_at > now:
                 return False, existing
             if budget > 0 and existing.get("live_calls", 0) >= budget:
@@ -1439,52 +1516,125 @@ class DynamoStore:
         if paused_until is not None:
             self.record_provider_embargo(paused_until, remaining=remaining, limit=limit, reset_at=reset_at, now=now)
         key = f"{QUOTA_PREFIX}{utc_day}"
-        sets = ["expires_at = :ttl"]
-        vals = {":ttl": {"N": str(int(now + 48 * 3600))}}
-        cond = None
-        if remaining is not None:
-            sets.append("provider_remaining = :rem")
-            vals[":rem"] = {"N": str(int(remaining))}
-            # R1-P2-3 / R2-P2-4c / R3-P2-3: merge provider_remaining monotonically downward within the same reset window,
-            # prevent older reset windows from overwriting a newer provider_reset_at (including when provider_remaining
-            # is absent), allow upward reset on a strictly newer window (>60s), and allow filling missing provider_reset_at!
-            if reset_at is not None:
-                cond = (
-                    "(attribute_not_exists(provider_remaining) AND (attribute_not_exists(provider_reset_at) OR provider_reset_at <= :rst_plus_60)) "
-                    "OR (provider_remaining > :rem AND (attribute_not_exists(provider_reset_at) OR provider_reset_at <= :rst_plus_60)) "
-                    "OR (attribute_not_exists(provider_reset_at) AND provider_remaining >= :rem) "
-                    "OR (attribute_exists(provider_reset_at) AND provider_reset_at < :rst_cutoff)"
-                )
-                vals[":rst_cutoff"] = {"N": str(int(reset_at) - 60)}
-                vals[":rst_plus_60"] = {"N": str(int(reset_at) + 60)}
-            else:
-                cond = "attribute_not_exists(provider_remaining) OR provider_remaining > :rem"
-        elif reset_at is not None:
-            # R3-P2-3: reset-only updates must also refuse strictly older reset windows!
-            cond = "attribute_not_exists(provider_reset_at) OR provider_reset_at <= :rst_plus_60"
-            vals[":rst_plus_60"] = {"N": str(int(reset_at) + 60)}
-        if reset_at is not None:
-            sets.append("provider_reset_at = :rst")
-            vals[":rst"] = {"N": str(int(reset_at))}
+        base_sets = ["expires_at = :ttl"]
+        base_vals = {":ttl": {"N": str(int(now + 48 * 3600))}}
         if limit is not None:
-            sets.append("provider_limit = :lim")
-            vals[":lim"] = {"N": str(int(limit))}
-        kwargs = {
-            "TableName": self.names[STATE],
-            "Key": {"match": {"S": key}},
-            "UpdateExpression": "SET " + ", ".join(sets),
-            "ExpressionAttributeValues": vals,
-            "ReturnValues": "ALL_NEW",
-        }
-        if cond is not None:
-            kwargs["ConditionExpression"] = cond
-        try:
+            base_sets.append("provider_limit = :lim")
+            base_vals[":lim"] = {"N": str(int(limit))}
+
+        def _try_update(sets, vals, *, cond=None, removes=()):
+            expr = "SET " + ", ".join(sets)
+            if removes:
+                expr += " REMOVE " + ", ".join(removes)
+            kwargs = {
+                "TableName": self.names[STATE],
+                "Key": {"match": {"S": key}},
+                "UpdateExpression": expr,
+                "ExpressionAttributeValues": vals,
+                "ReturnValues": "ALL_NEW",
+            }
+            if cond is not None:
+                kwargs["ConditionExpression"] = cond
             res = self.client.update_item(**kwargs)
             return self._plain(res.get("Attributes", {}))
-        except ClientError as error:
-            if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
-                return self.get_state(key) or {"match": key}
-            raise
+
+        # R1-P2-3 / R2-P2-4c / R3-P2-3 / R4-P1-1:
+        # - Monotonic max provider_reset_at (NEVER rewind provider_reset_at, even within 60 s jitter!)
+        # - Monotonic min provider_remaining within same reset window
+        # - Reset-only window advance REMOVES stale provider_remaining
+        # - Older reset windows (>60 s behind) are strictly ignored!
+        if remaining is not None and reset_at is not None:
+            rst_i = int(reset_at)
+            rem_i = int(remaining)
+            try:
+                # Attempt 1: set/advance provider_reset_at (monotonic <= :rst) & update provider_remaining!
+                return _try_update(
+                    base_sets + ["provider_remaining = :rem", "provider_reset_at = :rst"],
+                    {
+                        **base_vals,
+                        ":rem": {"N": str(rem_i)},
+                        ":rst": {"N": str(rst_i)},
+                        ":rst_cutoff": {"N": str(rst_i - 60)},
+                    },
+                    cond=(
+                        "(attribute_not_exists(provider_reset_at) AND (attribute_not_exists(provider_remaining) OR provider_remaining >= :rem)) "
+                        "OR (provider_reset_at <= :rst AND (attribute_not_exists(provider_remaining) OR provider_remaining > :rem OR provider_reset_at < :rst_cutoff))"
+                    ),
+                )
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise
+            try:
+                # Attempt 2: same-window jitter (cur_rst in (rst, rst + 60]) -> lower remaining ONLY without rewinding provider_reset_at!
+                return _try_update(
+                    base_sets + ["provider_remaining = :rem"],
+                    {
+                        **base_vals,
+                        ":rem": {"N": str(rem_i)},
+                        ":rst": {"N": str(rst_i)},
+                        ":rst_plus_60": {"N": str(rst_i + 60)},
+                    },
+                    cond=(
+                        "provider_reset_at > :rst AND provider_reset_at <= :rst_plus_60 "
+                        "AND (attribute_not_exists(provider_remaining) OR provider_remaining > :rem)"
+                    ),
+                )
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                    return self.get_state(key) or {"match": key}
+                raise
+
+        if remaining is not None:
+            rem_i = int(remaining)
+            now_i = int(now)
+            try:
+                return _try_update(
+                    base_sets + ["provider_remaining = :rem"],
+                    {**base_vals, ":rem": {"N": str(rem_i)}, ":now": {"N": str(now_i)}},
+                    cond="(attribute_not_exists(provider_reset_at) OR provider_reset_at > :now) AND (attribute_not_exists(provider_remaining) OR provider_remaining > :rem)",
+                )
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise
+            try:
+                # Previous reset_at already expired: replace with fresh remaining and REMOVE expired provider_reset_at!
+                return _try_update(
+                    base_sets + ["provider_remaining = :rem"],
+                    {**base_vals, ":rem": {"N": str(rem_i)}, ":now": {"N": str(now_i)}},
+                    cond="attribute_exists(provider_reset_at) AND provider_reset_at <= :now",
+                    removes=("provider_reset_at",),
+                )
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                    return self.get_state(key) or {"match": key}
+                raise
+
+        if reset_at is not None:
+            rst_i = int(reset_at)
+            try:
+                # Attempt 1 (R4-P1-1a): strictly newer window -> advance provider_reset_at AND REMOVE stale provider_remaining!
+                return _try_update(
+                    base_sets + ["provider_reset_at = :rst"],
+                    {**base_vals, ":rst": {"N": str(rst_i)}, ":rst_cutoff": {"N": str(rst_i - 60)}},
+                    cond="attribute_exists(provider_reset_at) AND provider_reset_at < :rst_cutoff",
+                    removes=("provider_remaining",),
+                )
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise
+            try:
+                # Attempt 2: first-time or same-window monotonic advance (provider_reset_at < :rst) keeping provider_remaining!
+                return _try_update(
+                    base_sets + ["provider_reset_at = :rst"],
+                    {**base_vals, ":rst": {"N": str(rst_i)}, ":rst_cutoff": {"N": str(rst_i - 60)}},
+                    cond="attribute_not_exists(provider_reset_at) OR (provider_reset_at >= :rst_cutoff AND provider_reset_at < :rst)",
+                )
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                    return self.get_state(key) or {"match": key}
+                raise
+
+        return _try_update(base_sets, base_vals)
 
     def record_handoff_funnel(
         self,

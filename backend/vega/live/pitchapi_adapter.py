@@ -1112,6 +1112,7 @@ class PitchApiLiveAdapter(LiveAdapter):
         probe_overhead_rpm = 0.0
         tier1_non_inplay_rpm = 0.0
         n_probes = 0
+        has_tier2_due = False
         for s in states:
             exp = s.get("expires_at")
             if exp is not None and exp <= now_ts:
@@ -1194,6 +1195,8 @@ class PitchApiLiveAdapter(LiveAdapter):
                 probe_overhead_rpm += rate
                 if status == "half_time" or core_in_play:
                     tier1_non_inplay_rpm += rate
+                else:
+                    has_tier2_due = True
         eff_in_play = active_in_play + core_in_play_pending
         if n_probes > 0 and self.max_rpm > 1:
             probe_overhead_rpm = max(probe_overhead_rpm, 1.0)
@@ -1202,13 +1205,15 @@ class PitchApiLiveAdapter(LiveAdapter):
             in_play_rpm = eff_in_play * (60.0 / in_play_cad)
         else:
             in_play_rpm = 0.0
-        # PL-42 (P1-6): reserve Tier-1 SSE headroom whenever active streams exist so Tier-2 bursts never starve reopens/confirmations.
+        # PL-42 (P1-6) / R4-P2-4: reserve Tier-1 SSE headroom whenever active streams exist, while keeping
+        # >= 1 RPM unreserved whenever ANY Tier-2 due probe (503 or newly kicked-off scheduled match) needs a slot!
         stream_headroom_rpm = (
             min(MAX_STREAMS, max(2, active_streams), max(1, self.max_rpm // 2))
             if active_streams > 0
             else 0
         )
-        reserved_cap = (self.max_rpm - 1) if (n_probes > 0 and self.max_rpm > 1) else self.max_rpm
+        has_tier2_due = has_tier2_due or (n_probes > 0)
+        reserved_cap = (self.max_rpm - 1) if (has_tier2_due and self.max_rpm > 1) else self.max_rpm
         reserved_rpm = min(reserved_cap, math.ceil(in_play_rpm + tier1_non_inplay_rpm + stream_headroom_rpm))
         return {
             "active_in_play": eff_in_play,
@@ -1445,7 +1450,14 @@ class PitchApiLiveAdapter(LiveAdapter):
                 )
             item = quota_item or {}
             rem = item.get("provider_remaining")
-            reset_at = item.get("provider_reset_at") or 0
+            raw_reset = item.get("provider_reset_at")
+            # R4-P2-3: when remaining-only headers omitted reset_at (None), default to UTC day boundary;
+            # an explicit expired provider_reset_at <= now remains expired!
+            reset_at = (
+                (datetime.strptime(utc_day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() + 86400.0)
+                if raw_reset is None
+                else raw_reset
+            )
             paused_until = item.get("provider_paused_until") or 0
             budget_hit = self.daily_budget > 0 and item.get("live_calls", 0) >= self.daily_budget
             if not allowed:
@@ -1530,18 +1542,47 @@ class PitchApiLiveAdapter(LiveAdapter):
                 )
             except Exception as err:
                 self.log(f"live provider=pitchapi outcome=quota_telemetry_write_error error={type(err).__name__}")
-        # R3-P2-3: check durable recorded provider_remaining so a stale older-window header rejected by a newer
-        # reset window in durable storage never latches _daily_paused_until or writes a bogus account embargo!
-        effective_remaining = recorded.get("provider_remaining", remaining) if isinstance(recorded, dict) else remaining
+        # R4-P1-1: never trigger or extend an embargo on a reset-only (remaining is None) response!
+        if remaining is None:
+            return
+        if isinstance(recorded, dict):
+            rec_rst = recorded.get("provider_reset_at")
+            # R4-P1-1: if durable store held a strictly newer reset window (rejected our older-window header),
+            # return immediately without latching any pause or embargo!
+            if reset_at is not None and isinstance(rec_rst, (int, float)) and int(rec_rst) > int(reset_at) + 60:
+                return
+            # R4-P1-1: when durable store returned a dict, trust ONLY recorded.get("provider_remaining")
+            # (never fall back to incoming `remaining` when provider_remaining is absent on a newer reset-only row!).
+            effective_remaining = recorded.get("provider_remaining")
+        else:
+            # No store or transient write error -> fail closed on incoming remaining!
+            effective_remaining = remaining
         if effective_remaining is not None and effective_remaining <= self.quota_reserve:
-            wait = clamped_reset if clamped_reset is not None else _seconds_until_utc_midnight(now)
+            # R4-P1-1: derive pause deadline from durable recorded provider_reset_at (when > now)
+            # before falling back to incoming clamped_reset or UTC midnight; never pause on an expired window!
+            rec_rst = recorded.get("provider_reset_at") if isinstance(recorded, dict) else None
+            if isinstance(rec_rst, (int, float)):
+                if rec_rst > now.timestamp():
+                    wait = max(1.0, float(rec_rst) - now.timestamp())
+                    embargo_reset_at = float(rec_rst)
+                elif clamped_reset is not None:
+                    wait = clamped_reset
+                    embargo_reset_at = reset_at
+                else:
+                    return
+            elif clamped_reset is not None:
+                wait = clamped_reset
+                embargo_reset_at = reset_at
+            else:
+                wait = _seconds_until_utc_midnight(now)
+                embargo_reset_at = None
             target = now + timedelta(seconds=wait)
             paused_until_ts = target.timestamp()
             if self._daily_paused_until is None or target > self._daily_paused_until:
                 self._daily_paused_until = target
             self.log(f"live provider=pitchapi outcome=quota_budget_paused remaining={effective_remaining} reserve={self.quota_reserve} reset_s={int(round(wait))}")
             # Astra P1-03: queue & flush monotonic account-wide embargo so transient DynamoDB failure is retried!
-            self._queue_pending_embargo(paused_until_ts, remaining=effective_remaining, limit=limit, reset_at=reset_at, now=now.timestamp())
+            self._queue_pending_embargo(paused_until_ts, remaining=effective_remaining, limit=limit, reset_at=embargo_reset_at, now=now.timestamp())
             self._flush_pending_embargo(max_attempts=2, retry_sleep=0.02)
 
     def _plan_healthy_recently(self, now):
@@ -2118,6 +2159,29 @@ class PitchApiLiveAdapter(LiveAdapter):
                 best_key = score
         return best, best_vact
 
+    def _is_expiring_prewarm(self, state, key, now):
+        """True ONLY when a scheduled pre-warm lost eligibility solely due to kickoff+180s expiry (R4-P2-2)."""
+        if state.get("status") != "scheduled":
+            return False
+        if state.get("staging") is True or _is_incomplete_rotation_dest(state):
+            return False
+        if (
+            state.get("core_complete_at")
+            or state.get("key_retired")
+            or state.get("out_of_scope")
+            or state.get("replaced_by")
+            or state.get("live_finalized")
+            or state.get("core_status") == "suspended"
+        ):
+            return False
+        if key in self._stream_ended or key in self._match_503_backoff:
+            return False
+        for until in (self._stream_ban_until.get(key), self._match_skip_until.get(key)):
+            if until is not None and until > now:
+                return False
+        kickoff = _when(state.get("kickoff_at"))
+        return kickoff is not None and now > kickoff + timedelta(seconds=STREAM_PREWARM_POST_KICKOFF_SECONDS)
+
     def sync_streams(self, pairs, now=None, *, prepare=None, on_dispatch=None, reserved_rpm=0):
         """Main thread, once per round: close the streams no longer wanted, then open wanted ones within the caps.
 
@@ -2138,15 +2202,15 @@ class PitchApiLiveAdapter(LiveAdapter):
         for key, slot in list(self._streams.items()):
             pair = wanted.get(key)
             if pair is None or pair[0]["match"] != slot.match or pair[0].get("generation") != slot.generation:
-                # R3-P2-1: when a still-tracked match (same match & generation, e.g. scheduled pre-warm past kickoff+180s)
-                # loses stream eligibility, arbitrate unread mailbox frames before closing so queued goals commit first!
+                # R3-P2-1 / R4-P2-2: arbitrate unread mailbox frames strictly for expiring scheduled pre-warms
+                # (never for suspended, finished, banned, retired, staging, or other explicit exclusions)!
                 tracked = tracked_by_key.get(key)
                 if (
                     pair is None
                     and tracked is not None
                     and tracked[0]["match"] == slot.match
                     and tracked[0].get("generation") == slot.generation
-                    and tracked[0].get("status") != "finished"
+                    and self._is_expiring_prewarm(tracked[0], key, cur_now)
                     and not self._mailbox.stop_if_no_frame_since(slot, slot.frames)
                 ):
                     self._wake.set()
