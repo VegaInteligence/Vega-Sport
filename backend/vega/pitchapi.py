@@ -359,7 +359,7 @@ def _stream_refusal(status, headers, raw):
         # Only an unambiguous capacity diagnostic narrows Retry-After to stream opens.
         message = err.get("message") if isinstance(err, dict) else None
         is_request_rate = isinstance(message, str) and bool(
-            re.search(r"\b(?:requests?|per\s+(?:minute|second|hour|day)|rpm|qps|rate\s+limit|endpoint)\b", message, re.I)
+            re.search(r"\b(?:requests?|per\s+(?:minute|second|hour|day)|rpm|qps|rate\s+limit)\b", message, re.I)
         )
         capacity = (not is_request_rate) and isinstance(message, str) and bool(
             re.search(

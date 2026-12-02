@@ -1405,9 +1405,9 @@ class PitchApiLiveAdapter(LiveAdapter):
         self.log(f"live provider=pitchapi outcome=quota_budget_paused day={utc_day} calls={(quota_item or {}).get('live_calls')}")
 
     def _inflight_unacked_calls(self):
-        """Count started HTTP polls & unacknowledged SSE opens (including retired handshakes & unread mailbox notices — PL-46, R1-P2-3, R2-P2-4a)."""
-        if not self._mailbox.has_input():
-            dead = [sid for sid, th in self._unacked_stream_opens.items() if th is not None and not th.is_alive()]
+        """Count started HTTP polls & unacknowledged SSE opens (including retired handshakes & unread mailbox notices — PL-46, R1-P2-3, R2-P2-4a, R3-P2-2)."""
+        dead = [sid for sid, th in self._unacked_stream_opens.items() if th is not None and not th.is_alive()]
+        if dead and not self._mailbox.has_input():
             for sid in dead:
                 self._unacked_stream_opens.pop(sid, None)
         active_connecting = {s.sid for s in self._streams.values() if s.state == "connecting"}
@@ -1508,23 +1508,19 @@ class PitchApiLiveAdapter(LiveAdapter):
         remaining = quota.get("remaining")
         reset_seconds = quota.get("reset_seconds")
         limit = quota.get("limit")
-        clamped_reset = min(86400.0, float(reset_seconds)) if (reset_seconds is not None and reset_seconds > 0) else None
+        # R3-P2-3: clamp oversized int reset_seconds BEFORE float() to prevent OverflowError.
+        clamped_reset = None
+        if reset_seconds is not None and not isinstance(reset_seconds, bool) and reset_seconds > 0:
+            if isinstance(reset_seconds, int):
+                clamped_reset = float(min(86400, reset_seconds))
+            elif math.isfinite(reset_seconds):
+                clamped_reset = min(86400.0, float(reset_seconds))
         reset_at = (now.timestamp() + clamped_reset) if clamped_reset is not None else None
-        paused_until_ts = None
-        if remaining is not None and remaining <= self.quota_reserve:
-            wait = clamped_reset if clamped_reset is not None else _seconds_until_utc_midnight(now)
-            target = now + timedelta(seconds=wait)
-            paused_until_ts = target.timestamp()
-            if self._daily_paused_until is None or target > self._daily_paused_until:
-                self._daily_paused_until = target
-            self.log(f"live provider=pitchapi outcome=quota_budget_paused remaining={remaining} reserve={self.quota_reserve} reset_s={int(round(wait))}")
-            # Astra P1-03: queue & flush monotonic account-wide embargo FIRST so transient DynamoDB failure is retried!
-            self._queue_pending_embargo(paused_until_ts, remaining=remaining, limit=limit, reset_at=reset_at, now=now.timestamp())
-            self._flush_pending_embargo(max_attempts=2, retry_sleep=0.02)
+        recorded = None
         if self.store is not None and hasattr(self.store, "record_provider_quota"):
             utc_day = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
             try:
-                self.store.record_provider_quota(
+                recorded = self.store.record_provider_quota(
                     utc_day,
                     remaining=remaining,
                     reset_at=reset_at,
@@ -1534,6 +1530,19 @@ class PitchApiLiveAdapter(LiveAdapter):
                 )
             except Exception as err:
                 self.log(f"live provider=pitchapi outcome=quota_telemetry_write_error error={type(err).__name__}")
+        # R3-P2-3: check durable recorded provider_remaining so a stale older-window header rejected by a newer
+        # reset window in durable storage never latches _daily_paused_until or writes a bogus account embargo!
+        effective_remaining = recorded.get("provider_remaining", remaining) if isinstance(recorded, dict) else remaining
+        if effective_remaining is not None and effective_remaining <= self.quota_reserve:
+            wait = clamped_reset if clamped_reset is not None else _seconds_until_utc_midnight(now)
+            target = now + timedelta(seconds=wait)
+            paused_until_ts = target.timestamp()
+            if self._daily_paused_until is None or target > self._daily_paused_until:
+                self._daily_paused_until = target
+            self.log(f"live provider=pitchapi outcome=quota_budget_paused remaining={effective_remaining} reserve={self.quota_reserve} reset_s={int(round(wait))}")
+            # Astra P1-03: queue & flush monotonic account-wide embargo so transient DynamoDB failure is retried!
+            self._queue_pending_embargo(paused_until_ts, remaining=effective_remaining, limit=limit, reset_at=reset_at, now=now.timestamp())
+            self._flush_pending_embargo(max_attempts=2, retry_sleep=0.02)
 
     def _plan_healthy_recently(self, now):
         return (
@@ -1766,18 +1775,24 @@ class PitchApiLiveAdapter(LiveAdapter):
         self.drain_inflight()
         if not self._can_admit_call(now, check_durable=True):
             return None
+        pre_day = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
         if on_dispatch is not None:
             if on_dispatch(now) is False:
                 return None
+        # R3-P2-5c: refresh admit_now after on_dispatch() and re-check durable quota if UTC midnight crossed!
+        admit_now = self.clock()
+        admit_day = admit_now.astimezone(timezone.utc).strftime("%Y-%m-%d")
+        if admit_day != pre_day and not self._can_admit_call(admit_now, check_durable=True):
+            return None
         skip_reads = self.store is not None and hasattr(self.store, "can_consume_daily_quota")
-        if not self._admit_call(fixture.key, now, skip_reads=skip_reads, priority=True):
+        if not self._admit_call(fixture.key, admit_now, skip_reads=skip_reads, priority=True):
             return None
         client = self._get_client()
         try:
             result = client.fetch(f"/matches/{fixture.key}/live")
         except PitchError as error:
-            return self._handle_fetch_error(fixture, error, now)
-        return self._process_fetch_result(fixture, result, now)
+            return self._handle_fetch_error(fixture, error, admit_now)
+        return self._process_fetch_result(fixture, result, admit_now)
 
     def poll_batch(self, items, now=None, *, on_wave=None, on_dispatch=None, reserved_rpm=0, on_result=None, on_input=None):
         """Poll due fixtures using the bounded 4-worker HTTP pool with cross-round `_inflight` tracking.
@@ -2118,10 +2133,24 @@ class PitchApiLiveAdapter(LiveAdapter):
             if fixture.key and self.stream_eligible(state, cur_now):
                 wanted[fixture.key] = (state, fixture)
         self._stream_needs_rest.intersection_update(wanted)
+        tracked_by_key = {fx.key: (st, fx) for st, fx in pairs if fx.key}
         just_ended = []
         for key, slot in list(self._streams.items()):
             pair = wanted.get(key)
             if pair is None or pair[0]["match"] != slot.match or pair[0].get("generation") != slot.generation:
+                # R3-P2-1: when a still-tracked match (same match & generation, e.g. scheduled pre-warm past kickoff+180s)
+                # loses stream eligibility, arbitrate unread mailbox frames before closing so queued goals commit first!
+                tracked = tracked_by_key.get(key)
+                if (
+                    pair is None
+                    and tracked is not None
+                    and tracked[0]["match"] == slot.match
+                    and tracked[0].get("generation") == slot.generation
+                    and tracked[0].get("status") != "finished"
+                    and not self._mailbox.stop_if_no_frame_since(slot, slot.frames)
+                ):
+                    self._wake.set()
+                    continue
                 th = slot.thread
                 if self._end_stream(key, "not_eligible", cur_now, retry=False) and th is not None:
                     just_ended.append(th)

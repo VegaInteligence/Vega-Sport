@@ -3722,6 +3722,349 @@ deploy_live_stack
             rig.adapter._streams.clear()
             rig.adapter.close()
 
+    def test_R4_P1_1_incumbent_losing_lease_between_rounds_raises_lease_lost_and_skips_flush(self):
+        from botocore.credentials import Credentials
+        from vega.live import ingestor as ing_mod
+        from vega.live.broadcast import AppSyncPublisher
+        from vega.live.store import INGESTOR, LeaseLostError, MemoryStore
+
+        base = _utc()
+        clock = {"now": base}
+        self._seed([(230, "m_r4l001", base - timedelta(minutes=20), "in_play")])
+        rig = self._rig(clock=lambda: clock["now"], stream_mode="off")
+        rig.srv.rest["m_r4l001"] = lambda _: _doc("m_r4l001", status="started", minute=20, home=0, away=0, fetched_at=clock["now"])
+        try:
+            # Round 1 acquires the ingestor lease (_has_ingestor_lease becomes True).
+            self.assertTrue(rig.ing.step())
+            self.assertTrue(rig.ing._has_ingestor_lease)
+            # Between rounds, a successor acquires INGESTOR lease.
+            rig.store.tables["state"][INGESTOR] = {
+                "match": INGESTOR,
+                "lease_owner": "successor-task",
+                "lease_until": (clock["now"] + timedelta(seconds=120)).timestamp(),
+            }
+            clock["now"] = base + timedelta(seconds=15)
+            # Round 2 step() calls _renew_ingestor_lease(initial=True): MUST raise LeaseLostError & latch stop_reason!
+            with self.assertRaises(LeaseLostError, msg="R3-P1-1: incumbent losing lease between rounds must raise LeaseLostError"):
+                rig.ing.step()
+            self.assertEqual(rig.ing.stop_reason, "lease_lost")
+        finally:
+            rig.adapter.close()
+
+        # End-to-end via main(--until-idle): losing lease on round 2 MUST skip publisher.close() flush!
+        store = MemoryStore()
+        sent = []
+        gate = threading.Event()
+        started = threading.Event()
+
+        class Session:
+            def get_credentials(self):
+                return Credentials("AKID", "SECRET", "TOKEN")
+
+        class FakeResp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b'{"failed":[]}'
+
+        def gated_opener(req, timeout=4.0):
+            body = json.loads(req.data.decode("utf-8"))
+            ch = body["channel"]
+            if ch == "/live/match/m-r4h001":
+                started.set()
+                gate.wait(2.0)
+            sent.append(ch)
+            return FakeResp()
+
+        pub_ref = []
+        orig_pub_cls = ing_mod.AppSyncPublisher
+        def make_pub(*a, **kw):
+            p = orig_pub_cls("example.test", "us-east-2", session=Session(), opener=gated_opener, async_mode=True, max_workers=1, should_stop=kw.get("should_stop"))
+            pub_ref.append(p)
+            return p
+
+        orig_step = ing_mod.Ingestor.step
+        step_calls = [0]
+        def scripted_step(self_ing):
+            step_calls[0] += 1
+            if step_calls[0] == 1:
+                self_ing._renew_ingestor_lease(initial=True)
+                self_ing.publisher.publish("m_r4h001", [{"match": "m_r4h001", "revision": 1}])
+                started.wait(2.0)
+                self_ing.publisher.publish("m_r4d002", [{"match": "m_r4d002", "revision": 2}])
+                # Another owner takes INGESTOR before round 2!
+                store.tables["state"][INGESTOR] = {
+                    "match": INGESTOR,
+                    "lease_owner": "successor-task",
+                    "lease_until": (_utc() + timedelta(seconds=120)).timestamp(),
+                }
+                return True
+            return orig_step(self_ing)
+
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+            json.dump({"provider": "pitchapi", "fixtures": [], "snapshots": {}}, tf)
+            feed_path = tf.name
+        try:
+            env = {
+                "V2_LIVE_PROVIDER": "replay", "V2_LIVE_EXPOSURE": "public", "V2_LIVE_EVENTS_HTTP": "example.test",
+                "V2_DATABASE_URL": STREAM_DSN,
+                "V2_LIVE_STATE_TABLE": "s", "V2_LIVE_EVENTS_TABLE": "e", "V2_LIVE_STATS_TABLE": "t",
+            }
+            out = io.StringIO()
+            with patch.object(ing_mod, "AppSyncPublisher", make_pub), patch.object(ing_mod.Ingestor, "step", scripted_step), contextlib.redirect_stdout(out):
+                rc = ing_mod.main(
+                    ["--replay", feed_path, "--until-idle", "--interval", "0.01"],
+                    env=env,
+                    store_factory=lambda _: store,
+                    connect_fn=lambda url: None,
+                    schedule_guard_factory=lambda _: None,
+                )
+            gate.set()
+            self.assertEqual(rc, 0, out.getvalue())
+            self.assertNotIn("/live/match/m-r4d002", sent, f"R3-P1-1: queued broadcast must be dropped after round-2 lease loss; got {sent}")
+        finally:
+            gate.set()
+            for p in pub_ref:
+                p.close(timeout=0.5)
+            os.unlink(feed_path)
+
+    def test_R4_P1_2_deploy_live_stack_fails_closed_on_post_stack_output_and_fallback_errors(self):
+        import subprocess
+        repo = ROOT.parent
+
+        # 1. Post-stack live_output IngestorTaskDefinition returns AccessDenied -> MUST fail closed (non-zero)!
+        out_err_harness = r'''
+set -euo pipefail
+STACK_CALLS=0
+AWS_CODE="" AWS_OUT="" AWS_ERROR=""
+call() {
+  AWS_CODE="" AWS_ERROR="" AWS_OUT=""
+  if [[ "$1 $2" == "cloudformation describe-stacks" ]]; then
+    if [[ "$*" == *"ApiKeyExpires"* ]]; then AWS_OUT="9999999999"; return 0; fi
+    if [[ "$*" == *"ImageTag"* ]]; then AWS_OUT="deadbeef"; return 0; fi
+    if [[ "$*" == *"LiveProvider"* ]]; then AWS_OUT="pitchapi"; return 0; fi
+    if [[ "$*" == *"LiveExposure"* ]]; then AWS_OUT="off"; return 0; fi
+    if [[ "$*" == *"LivePollInterval"* ]]; then AWS_OUT="10"; return 0; fi
+    if [[ "$*" == *"LiveMaxRpm"* ]]; then AWS_OUT="50"; return 0; fi
+    if [[ "$*" == *"LiveDailyBudget"* ]]; then AWS_OUT="4000"; return 0; fi
+    if [[ "$*" == *"LiveQuotaReserve"* ]]; then AWS_OUT="3000"; return 0; fi
+    if [[ "$*" == *"LiveStream"* ]]; then AWS_OUT="auto"; return 0; fi
+    if [[ "$*" == *"IngestorTaskDefinition"* ]]; then
+      if [ "$STACK_CALLS" -eq 0 ]; then AWS_OUT="arn:aws:ecs:us-east-2:123:task-definition/vega-v2-live:10"; return 0; fi
+      AWS_CODE="AccessDenied"; AWS_ERROR="denied"; return 1
+    fi
+    return 0
+  fi
+  if [[ "$1 $2" == "ecs list-tasks" ]]; then
+    AWS_OUT="arn:aws:ecs:us-east-2:123:task/vega-v2/abc"
+    return 0
+  fi
+  return 0
+}
+prebuilt_package() { echo "/tmp/live-fake.zip"; return 0; }
+upload_release() { :; }
+wait_live_ingestor_stopped() { :; }
+stack() { STACK_CALLS=$((STACK_CALLS + 1)); echo "STACK_CALL_$STACK_CALLS: $*"; }
+IMAGE=deadbeef LIVE_PROVIDER=pitchapi LIVE_STREAM=auto
+eval "$(awk '/^live_param\(\) \{/,/^\}/' infra/aws/deploy.sh)"
+eval "$(awk '/^live_output\(\) \{/,/^\}/' infra/aws/deploy.sh)"
+eval "$(awk '/^deploy_live_stack\(\) \{/,/^\}/' infra/aws/deploy.sh)"
+deploy_live_stack
+'''
+        r_out = subprocess.run(["bash", "-c", out_err_harness], cwd=repo, capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(r_out.returncode, 0, f"R3-P1-2: post-stack live_output AccessDenied must fail closed:\nstdout={r_out.stdout}\nstderr={r_out.stderr}")
+
+        # 2. Pass 2 fallback stack call fails -> MUST fail closed (non-zero)!
+        fallback_err_harness = out_err_harness.replace(
+            'AWS_CODE="AccessDenied"; AWS_ERROR="denied"; return 1',
+            'AWS_OUT="arn:aws:ecs:us-east-2:123:task-definition/vega-v2-live:11"; return 0',
+        ).replace(
+            'stack() { STACK_CALLS=$((STACK_CALLS + 1)); echo "STACK_CALL_$STACK_CALLS: $*"; }',
+            'stack() { STACK_CALLS=$((STACK_CALLS + 1)); echo "STACK_CALL_$STACK_CALLS: $*"; [ "$STACK_CALLS" -eq 2 ] && return 1 || return 0; }',
+        )
+        r_fb = subprocess.run(["bash", "-c", fallback_err_harness], cwd=repo, capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(r_fb.returncode, 0, f"R3-P1-2: fallback Pass 2 rollover stack failure must fail closed:\nstdout={r_fb.stdout}\nstderr={r_fb.stderr}")
+
+    def test_R4_P2_1_prewarm_expiry_arbitrates_unread_mailbox_goal_before_not_eligible_close(self):
+        from vega.live.stream import StreamSlot
+
+        base = _utc()
+        ko = base - timedelta(seconds=185)  # Past kickoff + 180s pre-warm window!
+        self._seed([(231, "m_r4pw01", ko, "not_started")])
+        rig = self._rig(clock=lambda: base, stream_mode="auto", max_streams=2)
+        rig.adapter._stream_supported = True
+        try:
+            rig.ing._renew_ingestor_lease(initial=True)
+            rig.ing.track(base)
+            st = self._state(rig, "m_r4pw01")
+            fx = rig.ing._fixture_of(st)
+            slot = StreamSlot(1, "m_r4pw01", st["match"], fx, base - timedelta(seconds=200), generation=st.get("generation"))
+            slot.state = "open"
+            slot.opened_at = base - timedelta(seconds=200)
+            slot.frames = 0
+            rig.adapter._streams["m_r4pw01"] = slot
+            # Queue an unread in_play 1-0 goal frame right as pre-warm window expires!
+            goal_payload = {"data": _doc("m_r4pw01", status="started", minute=3, home=1, away=0, events=[_goal(3)], fetched_at=base)}
+            rig.adapter._mailbox.frame(slot, goal_payload, base, time.monotonic())
+            rig.adapter.sync_streams([(st, fx)], base)
+            self.assertIn("m_r4pw01", rig.adapter._streams, "R3-P2-1: expiring pre-warm must defer not_eligible close while unread goal sits in mailbox")
+            rig.ing._service_streams(base)
+            updated = self._state(rig, "m_r4pw01")
+            self.assertEqual(updated.get("home_score"), 1, "R3-P2-1: queued goal must commit before close")
+            self.assertEqual(updated.get("status"), "in_play")
+        finally:
+            rig.adapter._streams.clear()
+            rig.adapter.close()
+
+    def test_R4_P2_2_inflight_unacked_snapshots_dead_threads_before_has_input(self):
+        from vega.live.model import Fixture
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import MemoryStore
+        from vega.live.stream import StreamSlot
+        from vega.pitchapi import PitchError
+
+        base = _utc()
+        ad = PitchApiLiveAdapter(client=object(), store=MemoryStore(), clock=lambda: base, log=lambda _: None)
+        try:
+            slot = StreamSlot(99, "m_toct01", "m_toct01", Fixture("m_toct01", base, "H", "A"), base)
+            class RacingThread:
+                def is_alive(self_th):
+                    # Simulates reader posting its notice right as it exits!
+                    ad._mailbox.control(slot, "failed", error=PitchError("HTTP_SERVER_ERROR"))
+                    return False
+            ad._unacked_stream_opens[99] = RacingThread()
+            # Snapshot dead BEFORE has_input(): is_alive() posts notice and returns False, then has_input() is True -> sid 99 MUST remain!
+            cnt = ad._inflight_unacked_calls()
+            self.assertIn(99, ad._unacked_stream_opens, "R3-P2-2: dead threads must be snapshotted BEFORE checking mailbox.has_input()")
+            self.assertEqual(cnt, 1)
+        finally:
+            ad.close()
+
+    def test_R4_P2_3_huge_reset_seconds_dynamo_older_window_guards_and_stale_header_no_pause(self):
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import DynamoStore, MemoryStore
+
+        base = _utc()
+        day = base.strftime("%Y-%m-%d")
+        rst_new = int((base + timedelta(hours=12)).timestamp())
+        rst_old = int((base + timedelta(seconds=60)).timestamp())
+
+        # (a) Huge integer reset_seconds must clamp BEFORE float() without OverflowError!
+        st = MemoryStore()
+        ad = PitchApiLiveAdapter(client=object(), store=st, clock=lambda: base, quota_reserve=3000, log=lambda _: None)
+        try:
+            ad._sync_quota_headers({"remaining": 5000, "reset_seconds": 10**400, "limit": 7500}, base)
+            q_item = st.get_daily_quota(day)
+            self.assertLessEqual(q_item["provider_reset_at"], int(base.timestamp()) + 86400 + 1)
+
+            # (b) DynamoStore.record_provider_quota guards attribute_not_exists(provider_remaining) AND reset-only updates!
+            ddb_calls = []
+            ds = DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=type("D", (), {"update_item": lambda self, **kw: (ddb_calls.append(kw), {"Attributes": {}})[1]})())
+            ds.record_provider_quota(day, remaining=50, reset_at=rst_old, limit=7500, now=base.timestamp())
+            cond_rem = ddb_calls[0].get("ConditionExpression", "")
+            self.assertIn("attribute_not_exists(provider_remaining) AND (attribute_not_exists(provider_reset_at) OR provider_reset_at <= :rst_plus_60)", cond_rem, f"R3-P2-3: missing guard on attribute_not_exists(provider_remaining): {cond_rem}")
+            ds.record_provider_quota(day, remaining=None, reset_at=rst_old, limit=7500, now=base.timestamp())
+            cond_rst = ddb_calls[1].get("ConditionExpression", "")
+            self.assertIn("provider_reset_at <= :rst_plus_60", cond_rst, f"R3-P2-3: reset-only update must guard provider_reset_at <= :rst_plus_60: {cond_rst}")
+
+            # (c) Durable store holds newer window (remaining=7400, reset_at=rst_new): older-window remaining=50 MUST NOT pause or write embargo!
+            st2 = MemoryStore()
+            st2.record_provider_quota(day, remaining=7400, reset_at=rst_new, limit=7500, now=base.timestamp())
+            ad2 = PitchApiLiveAdapter(client=object(), store=st2, clock=lambda: base, quota_reserve=3000, log=lambda _: None)
+            try:
+                ad2._sync_quota_headers({"remaining": 50, "reset_seconds": 60, "limit": 7500}, base)
+                self.assertIsNone(ad2._daily_paused_until, "R3-P2-3: stale older-window header must NOT latch _daily_paused_until")
+                self.assertIsNone(st2.get_quota_account(), "R3-P2-3: stale older-window header must NOT persist quota#account embargo")
+            finally:
+                ad2.close()
+        finally:
+            ad.close()
+
+    def test_R4_P2_4_endpoint_wording_allows_capacity_429_while_requests_stays_rpm(self):
+        from vega.pitchapi import _stream_refusal
+
+        cap_err = _stream_refusal(
+            429,
+            {"Retry-After": "15"},
+            json.dumps({"error": {"message": "This endpoint allows a maximum of 8 active streams per account"}}).encode(),
+        )
+        self.assertEqual(cap_err.code, "STREAM_CAPACITY_EXCEEDED", "R3-P2-4: capacity message mentioning 'endpoint' must stay STREAM_CAPACITY_EXCEEDED")
+        rpm_err = _stream_refusal(
+            429,
+            {"Retry-After": "15"},
+            json.dumps({"error": {"message": "Too many requests to the stream endpoint"}}).encode(),
+        )
+        self.assertEqual(rpm_err.code, "RATE_LIMIT_EXCEEDED", "R3-P2-4: request-rate message mentioning 'requests' must stay RATE_LIMIT_EXCEEDED")
+
+    def test_R4_P2_5_dynamo_remove_cas_atomic_rollover_gap_and_single_poll_midnight(self):
+        from vega.live import ingestor as ing_mod
+        from vega.live.model import Fixture
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import DynamoStore, INGESTOR, MemoryStore
+
+        # (a) Direct DynamoStore.touch_watermarks(REMOVE last_fetched_at=None) omitting prev_last_fetched_at MUST attach CAS!
+        ddb_calls = []
+        class FakeDdb:
+            def get_item(self, **kw):
+                return {"Item": {"match": {"S": "m_cas002"}, "last_fetched_at": {"S": "2026-12-02T23:59:59Z"}}}
+            def update_item(self, **kw):
+                ddb_calls.append(kw)
+                return {"Attributes": {"match": {"S": INGESTOR}, "lease_until": {"N": "0"}, "released_at": {"N": "1700000000"}}}
+        ds = DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=FakeDdb())
+        self.assertTrue(ds.touch_watermarks("m_cas002", {"last_fetched_at": None}))
+        self.assertIn("#plf = :plf", ddb_calls[0]["ConditionExpression"], "R3-P2-5a: direct REMOVE last_fetched_at must attach CAS equality")
+
+        # (b) Atomic last_prior_lease via ReturnValues='ALL_OLD' & RolloverGapSeconds suppressed on expired (non-released) lease!
+        ddb_calls.clear()
+        self.assertTrue(ds.lease(INGESTOR, "owner-2", 1700000100, 1700000010))
+        self.assertEqual(ddb_calls[0].get("ReturnValues"), "ALL_OLD", "R3-P2-5b: DynamoStore.lease() must request ReturnValues='ALL_OLD'")
+        self.assertEqual(ds.last_prior_lease.get("released_at"), 1700000000)
+
+        ms = MemoryStore()
+        now_ts = _utc().timestamp()
+        # Simulate an EXPIRED lease (lease_until > 0 and < now, NOT cleanly released!)
+        ms.tables["state"][INGESTOR] = {"match": INGESTOR, "lease_owner": "crashed-old", "lease_until": now_ts - 5.0}
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+            json.dump({"provider": "pitchapi", "fixtures": [], "snapshots": {}}, tf)
+            feed_path = tf.name
+        try:
+            env = {
+                "V2_LIVE_PROVIDER": "replay", "V2_LIVE_EXPOSURE": "off", "V2_DATABASE_URL": STREAM_DSN,
+                "V2_LIVE_STATE_TABLE": "s", "V2_LIVE_EVENTS_TABLE": "e", "V2_LIVE_STATS_TABLE": "t",
+                "V2_LIVE_WAIT_ROLLOVER": "1", "V2_LIVE_ROLLOVER_WAIT_SECONDS": "1", "V2_LIVE_ROLLOVER_POLL_SECONDS": "0.05",
+                "VEGA_EMF_METRICS": "1",
+            }
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = ing_mod.main(
+                    ["--replay", feed_path, "--once"], env=env, store_factory=lambda _: ms,
+                    connect_fn=lambda url: None, publisher_factory=TimedPublisher, schedule_guard_factory=lambda _: None,
+                )
+            self.assertEqual(rc, 0, out.getvalue())
+            self.assertNotIn("RolloverGapSeconds", out.getvalue(), f"R3-P2-5b: expired non-released lease must NOT emit RolloverGapSeconds:\n{out.getvalue()}")
+        finally:
+            os.unlink(feed_path)
+
+        # (c) Single-fixture poll() crossing UTC midnight inside on_dispatch() into exhausted new day MUST refuse HTTP!
+        t_pre = datetime(2026, 12, 2, 23, 59, 59, tzinfo=timezone.utc)
+        t_post = datetime(2026, 12, 3, 0, 0, 2, tzinfo=timezone.utc)
+        clk = {"now": t_pre}
+        st_m = MemoryStore()
+        st_m.record_provider_quota("2026-12-03", remaining=3000, reset_at=(t_post + timedelta(hours=12)).timestamp(), limit=7500, now=t_post.timestamp())
+        http_calls = []
+        ad_m = PitchApiLiveAdapter(
+            client=type("C", (), {"fetch": lambda self, ep, timeout=8: (http_calls.append(ep), type("R", (), {"data": _doc("m_sp0001", fetched_at=t_post), "quota": None})())[1]})(),
+            store=st_m, clock=lambda: clk["now"], daily_budget=4000, quota_reserve=3000, log=lambda _: None,
+        )
+        try:
+            res = ad_m.poll(Fixture("m_sp0001", t_pre - timedelta(minutes=10), "H", "A"), on_dispatch=lambda now: (clk.__setitem__("now", t_post) or True))
+            self.assertIsNone(res, "R3-P2-5c: single-fixture poll() crossing midnight into exhausted day must abort")
+            self.assertEqual(http_calls, [], "R3-P2-5c: zero HTTP calls allowed after midnight quota exhaustion")
+        finally:
+            ad_m.close()
+
 
 if __name__ == "__main__":
     unittest.main()

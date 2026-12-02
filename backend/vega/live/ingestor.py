@@ -523,10 +523,11 @@ class Ingestor:
             )
         except TypeError:
             ok = self.store.lease(INGESTOR, self.owner, (fresh_now + LEASE).timestamp(), fresh_now.timestamp())
+        was_held = self._has_ingestor_lease
         if not ok:
             self._has_ingestor_lease = False
             self._clear_caches()
-            if initial:
+            if initial and not was_held:
                 self.log(f"live owner={self.owner} outcome=another-ingestor-runs")
                 return False
             self.stop_reason = "lease_lost"
@@ -2987,19 +2988,8 @@ def main(
     lease_deadline = rollover_started + rollover_wait_s
     start_now = _now()
     leased = False
-    prev_released_at = None
     while not stop_requested[0]:
         start_now = _now()
-        if wait_rollover and hasattr(store, "get_state"):
-            try:
-                cur_lease = store.get_state(INGESTOR)
-                # R2-P2-7a: trust released_at ONLY when lease_until == 0 (clean incumbent release, never a stale expired lease!).
-                if isinstance(cur_lease, dict) and cur_lease.get("lease_until", 0) == 0:
-                    rel = cur_lease.get("released_at")
-                    if isinstance(rel, (int, float)) and rel > 0:
-                        prev_released_at = float(rel)
-            except Exception:
-                pass
         if store.lease(INGESTOR, owner, (start_now + LEASE).timestamp(), start_now.timestamp()):
             leased = True
             break
@@ -3010,17 +3000,25 @@ def main(
         print(f"live owner={owner} outcome=another-ingestor-runs", flush=True)
         return 0
     if wait_rollover:
+        # R3-P2-5b: inspect the atomic prior lease returned by lease() (ReturnValues="ALL_OLD") and emit
+        # RolloverGapSeconds ONLY when the prior item cleanly released (lease_until == 0) with valid released_at!
+        prior = getattr(store, "last_prior_lease", None)
+        prev_released_at = None
+        if isinstance(prior, dict) and prior.get("lease_until", 0) == 0:
+            rel = prior.get("released_at")
+            if isinstance(rel, (int, float)) and rel > 0:
+                prev_released_at = float(rel)
         if prev_released_at is not None and start_now.timestamp() >= prev_released_at:
             gap_s = max(0.0, start_now.timestamp() - prev_released_at)
+            print(f"live owner={owner} outcome=rollover_acquired gap_s={gap_s:.2f}", flush=True)
+            _emit_live_emf(
+                {"RolloverGapSeconds": (round(gap_s, 3), "Seconds")},
+                start_now,
+                log=lambda line: print(line, flush=True),
+                env=environ,
+            )
         else:
-            gap_s = max(0.0, time.monotonic() - rollover_started)
-        print(f"live owner={owner} outcome=rollover_acquired gap_s={gap_s:.2f}", flush=True)
-        _emit_live_emf(
-            {"RolloverGapSeconds": (round(gap_s, 3), "Seconds")},
-            start_now,
-            log=lambda line: print(line, flush=True),
-            env=environ,
-        )
+            print(f"live owner={owner} outcome=rollover_acquired gap_s=unknown", flush=True)
 
     adapter = None
     conn = None
