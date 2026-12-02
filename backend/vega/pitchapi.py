@@ -102,6 +102,7 @@ class PitchError(Exception):
         access_reason=None,
         retry_after=None,
         quota=None,
+        received_at=None,
     ):
         super().__init__(code)
         self.code, self.status, self.envelope_shape, self.access_reason = (
@@ -112,6 +113,7 @@ class PitchError(Exception):
         )
         self.retry_after = retry_after
         self.quota = quota
+        self.received_at = received_at
 
 
 @dataclass(frozen=True)
@@ -283,9 +285,10 @@ class PitchStream:
     called from any thread and makes a read blocked in another thread return at once; close() releases the
     connection (idempotent). Nothing here retains the key or the body."""
 
-    def __init__(self, response, *, quota=None):
+    def __init__(self, response, *, quota=None, received_at=None):
         self._resp = response
         self.quota = quota
+        self.received_at = received_at
         self._aborted = False
         self._closed = False
         self._lock = threading.Lock()
@@ -478,7 +481,7 @@ class PitchClient:
             pool = self._stream_pool
         return open_http_stream(pool, url, headers, connect_timeout=connect_timeout, read_timeout=read_timeout)
 
-    def open_stream(self, endpoint):
+    def open_stream(self, endpoint, *, wall_clock=None):
         """Open GET /v1/matches/{id}/live/stream (one request of the live allowance; frames are free).
 
         Returns a PitchStream once the answer is 200 text/event-stream. Any other answer raises PitchError with
@@ -493,6 +496,7 @@ class PitchClient:
                 raise PitchError("REQUEST_BUDGET_EXHAUSTED")
             self.requests += 1
         started = self._clock()
+        _wall = wall_clock if wall_clock is not None else (lambda: datetime.now(timezone.utc))
 
         def emit(status, code=None):
             if self._on_attempt:
@@ -520,13 +524,15 @@ class PitchClient:
         except Exception:
             emit(None, "TRANSPORT_ERROR")
             raise PitchError("TRANSPORT_ERROR") from None
+        # R9-P1-5: capture response header arrival timestamp BEFORE reading error body (which may cross UTC midnight)!
+        headers_received_at = _wall()
         status = getattr(resp, "status", None)
         resp_headers = getattr(resp, "headers", None) or {}
         content_type = (_header(resp_headers, "Content-Type") or "").split(";", 1)[0].strip().lower()
         if status == 200 and content_type == "text/event-stream":
             _set_response_read_timeout(resp, self.stream_read_timeout)
             emit(status)
-            return PitchStream(resp, quota=_parse_quota_headers(resp_headers))
+            return PitchStream(resp, quota=_parse_quota_headers(resp_headers), received_at=headers_received_at)
         raw = bytearray()
         try:
             err_deadline = time.monotonic() + min(STREAM_ERROR_READ_SECONDS, handshake_read)
@@ -552,8 +558,9 @@ class PitchClient:
         raw_bytes = bytes(raw)
         if not isinstance(status, int):
             emit(None, "TRANSPORT_ERROR")
-            raise PitchError("TRANSPORT_ERROR")
+            raise PitchError("TRANSPORT_ERROR", received_at=headers_received_at)
         error = _stream_refusal(status, resp_headers, raw_bytes[:STREAM_ERROR_BYTES])
+        error.received_at = headers_received_at
         emit(status, error.code)
         raise error
 

@@ -20,6 +20,7 @@ Implements:
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as wait_futures
 from datetime import datetime, timedelta, timezone
+import inspect
 import math
 import os
 import re
@@ -1662,12 +1663,19 @@ class PitchApiLiveAdapter(LiveAdapter):
             raise AuthFailedError(auth_code)
 
         if is_daily_quota:
-            # R5-P1-5 / R6-P1-2 / R7-P1-2 / R8-P1-1 / R8-P1-2:
+            # R5-P1-5 / R6-P1-2 / R7-P1-2 / R8-P1-1 / R8-P1-2 / R9-P1-1:
             # 1. Inspect PRE-EXISTING durable rows (receipt_day & now_day) BEFORE writing 429 telemetry so
             #    synthesizing reset_seconds on a remaining-less 429 can NEVER self-suppress!
+            #    When X-Quota-Reset is explicit, it ALWAYS defines cand_rst_ts; when absent and Retry-After > 0,
+            #    use max(next_utc_midnight, receipt + retry_s) so 23:59 rolling-window 429s aren't suppressed!
             retry_s = _clamp_nonneg_seconds(getattr(error, "retry_after", None), cap=86400.0)
             q_reset_s = _clamp_nonneg_seconds(quota.get("reset_seconds") if isinstance(quota, dict) else None, cap=86400.0)
-            cand_rst_ts = (receipt.timestamp() + q_reset_s) if q_reset_s is not None else _next_utc_midnight(receipt).timestamp()
+            if q_reset_s is not None:
+                cand_rst_ts = receipt.timestamp() + q_reset_s
+            elif retry_s is not None and retry_s > 0:
+                cand_rst_ts = max(_next_utc_midnight(receipt).timestamp(), receipt.timestamp() + retry_s)
+            else:
+                cand_rst_ts = _next_utc_midnight(receipt).timestamp()
             if retry_s is not None and retry_s > 0:
                 target = receipt + timedelta(seconds=retry_s)
             elif q_reset_s is not None:
@@ -1696,10 +1704,20 @@ class PitchApiLiveAdapter(LiveAdapter):
                     if isinstance(rec_rem, (int, float)) and rec_rem <= self.quota_reserve:
                         if newer_exhausted_rst is None or float(rec_rst) > newer_exhausted_rst:
                             newer_exhausted_rst = float(rec_rst)
-            # 2. Record telemetry ONLY when NOT superseded, and ONLY synthesize reset_seconds=retry_s when
-            #    quota actually carries remaining <= self.quota_reserve!
+            # 2. Record telemetry ONLY when NOT superseded, and synthesize reset_seconds=retry_s ONLY when
+            #    quota carries remaining <= self.quota_reserve AND no pre-existing candidate already holds
+            #    provider_reset_at > receipt + retry_s + 60 (so mid-day 12:00 short Retry-After writes remaining=0)!
             sync_quota = quota
             q_rem = quota.get("remaining") if isinstance(quota, dict) else None
+            has_later_durable_rst = (
+                retry_s is not None
+                and retry_s > 0
+                and any(
+                    isinstance(r.get("provider_reset_at"), (int, float))
+                    and int(r["provider_reset_at"]) > int(receipt.timestamp() + retry_s) + 60
+                    for r in candidates
+                )
+            )
             if (
                 isinstance(quota, dict)
                 and quota.get("reset_seconds") is None
@@ -1708,6 +1726,7 @@ class PitchApiLiveAdapter(LiveAdapter):
                 and isinstance(q_rem, (int, float))
                 and not isinstance(q_rem, bool)
                 and q_rem <= self.quota_reserve
+                and not has_later_durable_rst
             ):
                 sync_quota = {**quota, "reset_seconds": retry_s}
             recorded = self._sync_quota_headers(sync_quota, now, received_at=receipt, persist_embargo=False)
@@ -2459,9 +2478,21 @@ class PitchApiLiveAdapter(LiveAdapter):
             self._stream_ever_opened.add(key)
         client = self._get_client()
         endpoint = f"/matches/{key}/live/stream"
+        try:
+            open_params = inspect.signature(client.open_stream).parameters
+            accepts_wall = "wall_clock" in open_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in open_params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_wall = False
+        open_fn = (
+            (lambda: client.open_stream(endpoint, wall_clock=self.clock))
+            if accepts_wall
+            else (lambda: client.open_stream(endpoint))
+        )
         thread = threading.Thread(
             target=run_stream,
-            args=(slot, lambda: client.open_stream(endpoint), self._mailbox),
+            args=(slot, open_fn, self._mailbox),
             kwargs={"clock": self.clock},
             name=f"pitchapi-stream-{slot.sid}",
             daemon=True,

@@ -1712,7 +1712,7 @@ deploy_live_stack() {
   local live_zip live_key now_epoch live_expires expires live_image existing_live_image
   local prev_live_provider prev_live_td live_running new_live_td rollover_at pass1_rollover_at
   local td_changed _pair _k _want _cur deploy_live_started_epoch live_stopped_old stopped_arns _old_running post_pass2_td
-  local need_stopped_check stopped_window_floor cur_rollover_at rollover_missing_or_past _batch_old
+  local need_stopped_check stopped_window_floor prev_rollover_at pass1_fresh_rollover _batch_old
   local -a _batch
   echo "== 6. Live: store, broadcast, full-state read, ingestor schedule (provider '${LIVE_PROVIDER:-}', exposure '${LIVE_EXPOSURE:-off}', stream '${LIVE_STREAM:-auto}', $([ -n "${LIVE_PROVIDER:-}" ] && echo on || echo off))"
   if live_zip=$(prebuilt_package live); then
@@ -1734,8 +1734,10 @@ deploy_live_stack() {
   live_image=$IMAGE
   prev_live_provider=
   prev_live_td=
+  prev_rollover_at=
   live_running=
   pass1_rollover_at=
+  pass1_fresh_rollover=false
   deploy_live_started_epoch=$(date +%s)
   if [ -z "${LIVE_PROVIDER:-}" ]; then
     existing_live_image=$(live_param "Stacks[0].Parameters[?ParameterKey=='ImageTag'].ParameterValue")
@@ -1743,12 +1745,13 @@ deploy_live_stack() {
       live_image=$existing_live_image
     fi
   else
-    # PL-49 / R1-P1-7 / R2-P1-3 (Upgrade #4): read current vega-v2-live params via live_param/live_output
-    # (never swallowing real AWS errors with || true), and schedule one-time RolloverSchedule (now+90s) directly
-    # in Pass 1 whenever a live task is RUNNING and task-def inputs change!
+    # PL-49 / R1-P1-7 / R2-P1-3 / R9-P1-2 (Upgrade #4): read current vega-v2-live params via live_param/live_output
+    # (never swallowing real AWS errors with || true), preserve any pending future LiveRolloverAt on unchanged Pass 1,
+    # and schedule one-time RolloverSchedule (now+90s) directly in Pass 1 whenever a live task is RUNNING and inputs change!
     prev_live_provider=$(live_param LiveProvider)
     if [ -n "$prev_live_provider" ]; then
       prev_live_td=$(live_output IngestorTaskDefinition) || { echo "deploy: the stack vega-v2-live outputs could not be read: nothing is changed" >&2; exit 1; }
+      prev_rollover_at=$(live_param LiveRolloverAt)
       if call ecs list-tasks --cluster vega-v2 --family vega-v2-live --desired-status RUNNING --query taskArns --output text; then
         [ "$AWS_OUT" != None ] && live_running=$AWS_OUT
       else
@@ -1776,8 +1779,8 @@ deploy_live_stack() {
         fi
       done
       if [ "$td_changed" = false ] && [ -n "$prev_live_td" ]; then
-        # R7-P1-3(d): if an earlier failed Pass 2 left an older-revision task still RUNNING behind
-        # the current stack TD, detect td != prev_live_td and schedule Pass 1 RolloverSchedule on retry!
+        # R7-P1-3(d) / R8-P2-1: if an earlier failed Pass 2 left an older-revision task still RUNNING behind
+        # the current stack TD, detect td != prev_live_td across ALL 100-ARN batches and schedule Pass 1 RolloverSchedule!
         # shellcheck disable=SC2086
         set -- $live_running
         while [ "$#" -gt 0 ]; do
@@ -1809,7 +1812,25 @@ for t in data.get("tasks") or []:
       fi
       if [ "$td_changed" = true ]; then
         pass1_rollover_at=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) + timedelta(seconds=90)).strftime("%Y-%m-%dT%H:%M:%S"))')
+        pass1_fresh_rollover=true
         echo "deploy: live task definition inputs changed while running; scheduling zero-blackout handoff in Pass 1 at ${pass1_rollover_at}Z"
+      fi
+    fi
+    if [ "$pass1_fresh_rollover" != true ] && [ -n "$prev_rollover_at" ]; then
+      # R9-P1-2(b): preserve an already-pending future RolloverSchedule instead of clearing LiveRolloverAt on Pass 1!
+      if python3 -c '
+from datetime import datetime, timezone
+import sys
+val = (sys.argv[1] or "").strip()
+if not val or val == "None":
+    sys.exit(1)
+dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+if dt.tzinfo is None:
+    dt = dt.replace(tzinfo=timezone.utc)
+sys.exit(0 if dt > datetime.now(timezone.utc) else 1)
+' "$prev_rollover_at" 2>/dev/null; then
+        pass1_rollover_at=$prev_rollover_at
+        echo "deploy: preserving pending live rollover schedule at ${pass1_rollover_at}"
       fi
     fi
   fi
@@ -1828,7 +1849,7 @@ for t in data.get("tasks") or []:
       echo "deploy: vega-v2-live output IngestorTaskDefinition is empty after update; cannot verify zero-blackout rollover" >&2
       exit 1
     fi
-    if [ -z "$pass1_rollover_at" ]; then
+    if [ "$pass1_fresh_rollover" != true ]; then
       need_stopped_check=false
       stopped_window_floor=$deploy_live_started_epoch
       if [ "$new_live_td" != "$prev_live_td" ]; then
@@ -1841,29 +1862,11 @@ for t in data.get("tasks") or []:
           fi
         fi
         [ -z "$live_running" ] && need_stopped_check=true
-      elif [ -z "$live_running" ]; then
-        # R8-P1-4: on retry after an earlier failed Pass 2 where old task already left RUNNING
-        # (prev_live_td == new_live_td, LiveRolloverAt empty or past), inspect recently STOPPED old tasks!
-        cur_rollover_at=$(live_param LiveRolloverAt)
-        rollover_missing_or_past=$(python3 -c '
-from datetime import datetime, timezone
-import sys
-val = (sys.argv[1] or "").strip()
-if not val or val == "None":
-    print("1")
-    sys.exit(0)
-try:
-    dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    print("1" if dt <= datetime.now(timezone.utc) else "")
-except ValueError:
-    print("1")
-' "$cur_rollover_at")
-        if [ -n "$rollover_missing_or_past" ]; then
-          need_stopped_check=true
-          stopped_window_floor=$(( deploy_live_started_epoch - 120 ))
-        fi
+      elif [ -z "$pass1_rollover_at" ]; then
+        # R8-P1-4 / R9-P1-2(a): on same-revision retry with no preserved future LiveRolloverAt, ALWAYS run the
+        # 120 s STOPPING/STOPPED check even when live_running contains current-revision duplicate tasks!
+        need_stopped_check=true
+        stopped_window_floor=$(( deploy_live_started_epoch - 120 ))
       fi
       live_stopped_old=
       if [ "$need_stopped_check" = true ]; then

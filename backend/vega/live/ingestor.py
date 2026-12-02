@@ -33,6 +33,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import inspect
 import json
+import math
 import os
 import signal
 import socket
@@ -3077,6 +3078,7 @@ def main(
     lease_deadline = rollover_started + rollover_wait_s
     extended_for_claim = False
     ambiguous_claim = False
+    confirmed_claimant = None
     last_lease_err = None
     start_now = _now()
     acquired_now = start_now
@@ -3084,17 +3086,31 @@ def main(
     try:
         while not stop_requested[0]:
             start_now = _now()
-            # R5-P2-2: refresh short-lived (20 s) readiness heartbeat on EVERY wait tick so transient writes
-            # self-heal and an OOM/SIGKILLed successor never leaves a long-lived zombie marker!
-            if wait_rollover and not extended_for_claim and hasattr(store, "signal_rollover_ready"):
-                try:
-                    store.signal_rollover_ready(
-                        owner,
-                        now=start_now.timestamp(),
-                        expires_at=start_now.timestamp() + ROLLOVER_READY_TTL_SECONDS,
-                    )
-                except Exception as err:
-                    print(f"live owner={owner} outcome=rollover_ready_signal_error error={type(err).__name__}", flush=True)
+            # R5-P2-2 / R9-P1-3: refresh short-lived (20 s) readiness heartbeat on EVERY wait tick; once in
+            # confirmed claim extension, refresh ONLY the matching (owner, confirmed_claimant) sentinel capped
+            # at remaining wait deadline so a lost claim ACK never expires before incumbent retry!
+            if wait_rollover:
+                if not extended_for_claim and hasattr(store, "signal_rollover_ready"):
+                    try:
+                        store.signal_rollover_ready(
+                            owner,
+                            now=start_now.timestamp(),
+                            expires_at=start_now.timestamp() + ROLLOVER_READY_TTL_SECONDS,
+                        )
+                    except Exception as err:
+                        print(f"live owner={owner} outcome=rollover_ready_signal_error error={type(err).__name__}", flush=True)
+                elif extended_for_claim and not ambiguous_claim and confirmed_claimant and hasattr(store, "refresh_rollover_claim"):
+                    rem_ext = lease_deadline - time.monotonic()
+                    if rem_ext > 0:
+                        try:
+                            store.refresh_rollover_claim(
+                                owner,
+                                confirmed_claimant,
+                                now=start_now.timestamp(),
+                                expires_at=math.ceil(start_now.timestamp() + min(ROLLOVER_READY_TTL_SECONDS, rem_ext)),
+                            )
+                        except Exception as err:
+                            print(f"live owner={owner} outcome=rollover_claim_refresh_error error={type(err).__name__}", flush=True)
             if wait_rollover:
                 # R7-P1-4(c) / R8-P1-6: transient store error on lease() during rollover wait logs, records last_lease_err,
                 # and retries until deadline instead of escaping into forced sentinel deletion!
@@ -3134,6 +3150,7 @@ def main(
                     if clear_err is not None:
                         extended_for_claim = True
                         ambiguous_claim = True
+                        confirmed_claimant = None
                         lease_deadline = time.monotonic() + rollover_claim_ext_s
                         print(
                             f"live owner={owner} outcome=rollover_claim_wait_extended reason=ambiguous_clear error={type(clear_err).__name__} extend_s={int(round(rollover_claim_ext_s))}",
@@ -3153,8 +3170,9 @@ def main(
                         ):
                             extended_for_claim = True
                             ambiguous_claim = read_err is not None
+                            confirmed_claimant = None if ambiguous_claim else cur_ready.get("claimed_by")
                             lease_deadline = time.monotonic() + rollover_claim_ext_s
-                            inc = cur_ready.get("claimed_by") if isinstance(cur_ready, dict) else "unknown"
+                            inc = confirmed_claimant or "unknown"
                             print(
                                 f"live owner={owner} outcome=rollover_claim_wait_extended incumbent={inc} extend_s={int(round(rollover_claim_ext_s))}",
                                 flush=True,
@@ -3163,50 +3181,80 @@ def main(
                             continue
                 break
             time.sleep(min(rollover_poll_s, max(0.0, lease_deadline - time.monotonic())))
-        # R8-P1-6: if rollover wait ended after a store.lease() error (e.g. lost ACK on final attempt), perform
-        # one final idempotent lease / ownership check so we NEVER exit 0 while holding lease#ingestor!
+        # R8-P1-6 / R9-P1-4: if rollover wait ended after a store.lease() error (e.g. lost ACK on final attempt),
+        # confirm ownership via retry_conflict=True lease() AND consistent get_state(INGESTOR) on BOTH False and error
+        # (so TransactionConflictException returning False never silently exits 0 while owning lease#ingestor!),
+        # and on SIGTERM clear last_lease_err ONLY when release_lease() succeeds or get_state() confirms non-ownership!
         if wait_rollover and not leased and last_lease_err is not None:
             if not stop_requested[0]:
                 confirm_now = _now()
                 confirm_err = None
+                confirm_ok = False
                 try:
-                    if store.lease(INGESTOR, owner, (confirm_now + LEASE).timestamp(), confirm_now.timestamp()):
-                        acquired_now = _now()
-                        leased = True
-                        ambiguous_claim = False
-                        last_lease_err = None
-                    else:
-                        last_lease_err = None
+                    try:
+                        confirm_ok = bool(
+                            store.lease(INGESTOR, owner, (confirm_now + LEASE).timestamp(), confirm_now.timestamp(), retry_conflict=True)
+                        )
+                    except TypeError:
+                        confirm_ok = bool(store.lease(INGESTOR, owner, (confirm_now + LEASE).timestamp(), confirm_now.timestamp()))
                 except Exception as err:
                     confirm_err = err
+                    confirm_ok = False
+                if confirm_ok:
+                    acquired_now = _now()
+                    leased = True
+                    ambiguous_claim = False
+                    last_lease_err = None
+                else:
                     if hasattr(store, "get_state"):
                         try:
                             cur_lease = store.get_state(INGESTOR)
-                            if isinstance(cur_lease, dict):
-                                if cur_lease.get("lease_owner") == owner and float(cur_lease.get("lease_until") or 0) > _now().timestamp():
-                                    acquired_now = _now()
-                                    leased = True
-                                    ambiguous_claim = False
-                                    last_lease_err = None
-                                else:
-                                    last_lease_err = None
+                        except Exception as err:
+                            confirm_err = confirm_err or err
+                        else:
+                            if (
+                                isinstance(cur_lease, dict)
+                                and cur_lease.get("lease_owner") == owner
+                                and float(cur_lease.get("lease_until") or 0) > _now().timestamp()
+                            ):
+                                acquired_now = _now()
+                                leased = True
+                                ambiguous_claim = False
+                                last_lease_err = None
+                            else:
+                                last_lease_err = None
+                    elif confirm_err is None:
+                        last_lease_err = None
+            if not leased and last_lease_err is not None:
+                released_cleanly = False
+                try:
+                    try:
+                        store.release_lease(INGESTOR, owner, now=_now().timestamp())
+                    except TypeError:
+                        store.release_lease(INGESTOR, owner)
+                    released_cleanly = True
+                except Exception:
+                    released_cleanly = False
+                if stop_requested[0]:
+                    if released_cleanly:
+                        last_lease_err = None
+                    elif hasattr(store, "get_state"):
+                        try:
+                            cur_lease = store.get_state(INGESTOR)
                         except Exception:
                             pass
+                        else:
+                            if not (
+                                isinstance(cur_lease, dict)
+                                and cur_lease.get("lease_owner") == owner
+                                and float(cur_lease.get("lease_until") or 0) > _now().timestamp()
+                            ):
+                                last_lease_err = None
                 if not leased and last_lease_err is not None:
                     print(
-                        f"live owner={owner} outcome=rollover_lease_unresolved error={type(confirm_err or last_lease_err).__name__}",
+                        f"live owner={owner} outcome=rollover_lease_unresolved error={type(last_lease_err).__name__}",
                         flush=True,
                     )
-            if not leased and last_lease_err is not None:
-                try:
-                    store.release_lease(INGESTOR, owner, now=_now().timestamp())
-                except TypeError:
-                    try:
-                        store.release_lease(INGESTOR, owner)
-                    except Exception:
-                        pass
-                except Exception:
-                    pass
     finally:
         # R7-P1-4(c): only run force=True cleanup when leased, stop_requested, or cleanly resolved (not ambiguous_claim)!
         if wait_rollover and hasattr(store, "clear_rollover_ready") and (leased or stop_requested[0] or not ambiguous_claim):
@@ -3220,7 +3268,7 @@ def main(
             except Exception:
                 pass
     if not leased:
-        if wait_rollover and last_lease_err is not None and not stop_requested[0]:
+        if wait_rollover and last_lease_err is not None:
             return 1
         if wait_rollover and not stop_requested[0]:
             print(f"live owner={owner} outcome=rollover_wait_timeout waited_s={int(time.monotonic() - rollover_started)}", flush=True)

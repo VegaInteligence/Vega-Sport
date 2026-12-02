@@ -163,13 +163,13 @@ def run_stream(slot, open_stream, mailbox, *, max_event_bytes=MAX_EVENT_BYTES, r
     try:
         stream = open_stream()
     except PitchError as error:
-        mailbox.control(slot, "failed", error=error, received_at=_clk())
+        mailbox.control(slot, "failed", error=error, received_at=getattr(error, "received_at", None) or _clk())
         return
     except Exception:
         mailbox.control(slot, "failed", error=PitchError("TRANSPORT_ERROR"), received_at=_clk())
         return
     slot.stream = stream
-    mailbox.control(slot, "opened", quota=stream.quota, received_at=_clk())
+    mailbox.control(slot, "opened", quota=stream.quota, received_at=getattr(stream, "received_at", None) or _clk())
     if slot.stop.is_set():
         stream.close()
         mailbox.control(slot, "closed", reason="stopped", error=None, retry=None)
@@ -183,9 +183,10 @@ def run_stream(slot, open_stream, mailbox, *, max_event_bytes=MAX_EVENT_BYTES, r
             if not chunk:
                 break
             got = time.monotonic()
-            # R7-P1-1: capture chunk receipt clock() right when stream.read() returns so same-chunk
-            # mailbox.frame() backpressure cannot push an in-band event: error across UTC midnight!
+            # R7-P1-1 / R9-P2-1: capture both chunk_rcpt (adapter clock) and chunk_wall (real wall-clock EMF)
+            # ONCE right when stream.read() returns so same-chunk mailbox backpressure never shifts either!
             chunk_rcpt = _clk()
+            chunk_wall = datetime.now(timezone.utc)
             slot.last_byte = got
             slot.bytes += len(chunk)
             comments = parser.comments
@@ -207,7 +208,7 @@ def run_stream(slot, open_stream, mailbox, *, max_event_bytes=MAX_EVENT_BYTES, r
                     if event.event == "snapshot" or (isinstance(value, dict) and "data" in value):
                         # `message` only counts when it carries the documented envelope; an unnamed event of
                         # anything else is ignored, never taken for a snapshot.
-                        mailbox.frame(slot, value, datetime.now(timezone.utc), got)
+                        mailbox.frame(slot, value, chunk_wall, got)
                 if event.event == "end":
                     reason = "end"
                     raise _Done

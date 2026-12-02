@@ -626,6 +626,15 @@ class MemoryStore:
             item["claimed_at"] = float(now)
         return True
 
+    def refresh_rollover_claim(self, owner, incumbent, *, now, expires_at):
+        # R9-P1-3: refresh ONLY ready_at/expires_at when sentinel is still owned by `owner` and claimed by `incumbent`!
+        cur = self.tables[STATE].get(ROLLOVER_READY_KEY)
+        if cur is None or cur.get("ready_owner") != owner or cur.get("claimed_by") != incumbent:
+            return False
+        cur["ready_at"] = float(now)
+        cur["expires_at"] = int(expires_at)
+        return True
+
     def clear_rollover_ready(self, owner, *, force=False):
         item = self.tables[STATE].get(ROLLOVER_READY_KEY)
         if item is not None and item.get("ready_owner") == owner:
@@ -1325,6 +1334,29 @@ class DynamoStore:
                     ":ro": {"S": ready_owner},
                     ":inc": {"S": incumbent},
                     ":now": {"N": f"{float(now):.3f}"},
+                },
+            )
+            return True
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+
+    def refresh_rollover_claim(self, owner, incumbent, *, now, expires_at):
+        from botocore.exceptions import ClientError
+
+        # R9-P1-3: refresh ONLY ready_at/expires_at for a confirmed (owner, incumbent) claim (NO PutItem fallback!).
+        try:
+            self.client.update_item(
+                TableName=self.names[STATE],
+                Key={"match": {"S": ROLLOVER_READY_KEY}},
+                UpdateExpression="SET ready_at = :now, expires_at = :exp",
+                ConditionExpression="ready_owner = :o AND claimed_by = :inc",
+                ExpressionAttributeValues={
+                    ":o": {"S": owner},
+                    ":inc": {"S": incumbent},
+                    ":now": {"N": f"{float(now):.3f}"},
+                    ":exp": {"N": str(int(expires_at))},
                 },
             )
             return True
