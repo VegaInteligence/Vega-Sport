@@ -9,7 +9,12 @@ Implements:
   team stats parsing with key type check, strict boolean live/stale checks, zero ratings);
 - Non-blocking wave-by-wave RPM scheduler, restart-safe 10s per-match floor, bounded 4-worker HTTP pool,
   durable DynamoDB Free-tier UTC-day counter + account-wide monotonic embargo (`quota#account`), and
-  windowed current-season circuit breakers.
+  windowed current-season circuit breakers;
+- Each completed REST result handed to the ingestor at once (`on_result`), not at the end of the round (PL-31);
+- The push stream GET /v1/matches/{id}/live/stream (Pro plan, GH #360 / VI-192) as the preferred upstream of
+  eligible matches, with REST as the fallback (FAILURE_MODES.md PL-31..PL-46): `sync_streams` opens and closes
+  streams on the main thread through the same admission as polls; `service_streams` turns what the reader threads
+  delivered into snapshots in arrival order. V2_LIVE_STREAM=off keeps the REST-only behaviour.
 """
 
 from collections import deque
@@ -18,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 import math
 import os
 import re
+import threading
 import time
 
 import psycopg
@@ -25,13 +31,14 @@ import psycopg
 from .. import normalize as vega_normalize
 from .. import scope
 from ..normalize import NormalizationError
-from ..pitchapi import PitchClient, PitchError
+from ..pitchapi import STREAM_READ_TIMEOUT, PitchClient, PitchError
 from ..sources import normalize as normalize_name
 from . import link
 from .model import Event, Fixture, LiveAdapter, LiveError, Snapshot, TeamStats
+from .stream import StreamMailbox, StreamSlot, run_stream
 
 MIN_POLL_FLOOR_SECONDS = 10.0
-DEFAULT_POLL_INTERVAL = 15.0
+DEFAULT_POLL_INTERVAL = 10.0
 DEFAULT_MAX_RPM = 50
 DEFAULT_DAILY_BUDGET = 4000
 DEFAULT_QUOTA_RESERVE = 3000
@@ -45,6 +52,36 @@ PLAN_HEALTHY_SUPPRESS_WINDOW = timedelta(seconds=60)
 ERROR_BREAKER_TTL = timedelta(seconds=60)
 PROVISIONAL_FINISH_WAIT = timedelta(minutes=3)
 MAX_STAGING_POLL_SPAN = timedelta(hours=10, minutes=30)
+
+# Push stream (FAILURE_MODES.md PL-31..PL-46).
+STREAM_MODES = ("auto", "off")
+MAX_STREAMS = 8  # an account holds eight streams at once; a ninth is refused with 429
+# Real-time (monotonic) network deadlines: an open answering, then its first frame.
+STREAM_OPEN_SECONDS = 12.0
+STREAM_FIRST_FRAME_SECONDS = 10.0
+STREAM_LEASE_CHECK_INTERVAL = timedelta(seconds=30)
+STREAM_QUIET_CONFIRMATION = timedelta(seconds=120)
+STREAM_OPEN_RECOVERY = timedelta(minutes=1)
+MAX_STREAM_OPEN_RECOVERY = timedelta(minutes=30)
+STREAM_HEALTHY_AFTER = timedelta(seconds=60)
+STREAM_BACKOFF_BASE = 10.0
+STREAM_BACKOFF_CAP = 120.0
+STREAM_RATE_LIMIT_DEFAULT = 30.0
+STREAM_UNSUPPORTED_TTL = timedelta(hours=6)
+STREAM_MATCH_BAN = timedelta(minutes=60)
+STREAM_INCOMPLETE_BAN = timedelta(minutes=10)
+STREAM_LOST_GRACE = 5.0  # seconds past the client's read timeout before the main thread closes a silent stream
+STREAM_JOIN_SECONDS = 2.0
+STREAM_REQUIRED_KEYS = (
+    "match_id", "status", "live", "score_home", "score_away", "home_team", "away_team",
+    "events", "stats", "fetched_at", "age_seconds", "stale",
+)
+
+
+def _same_match_content(first, second):
+    """Compare normalized match data independently of freshness timestamps and ledger bookkeeping."""
+    fields = ("status", "minute", "minute_added", "period", "home_score", "away_score", "events", "stats")
+    return first is not None and all(getattr(first, name) == getattr(second, name) for name in fields)
 
 
 def _is_incomplete_rotation_dest(state):
@@ -232,6 +269,15 @@ def _strict_poll_interval(value):
     if not math.isfinite(num) or num <= 0:
         raise ValueError(f"invalid poll_interval: {value!r}")
     return num
+
+
+def _strict_stream_mode(value):
+    text = value.strip().lower() if isinstance(value, str) else None
+    if text == "":
+        return "auto"
+    if text not in STREAM_MODES:
+        raise ValueError(f"invalid V2_LIVE_STREAM: {value!r} (auto or off)")
+    return text
 
 
 def _when(value):
@@ -668,7 +714,7 @@ def normalize_live_snapshot(data, fixture, *, team_resolver=None, log=None, seen
 
 
 class PitchApiLiveAdapter(LiveAdapter):
-    """PitchAPI HTTP polling adapter for GET /v1/matches/{id}/live."""
+    """PitchAPI adapter: push stream GET /v1/matches/{id}/live/stream when available, polls of GET /v1/matches/{id}/live otherwise."""
 
     name = "pitchapi"
     provider = "pitchapi"
@@ -688,6 +734,8 @@ class PitchApiLiveAdapter(LiveAdapter):
         quota_reserve=None,
         stop=None,
         max_workers=MAX_POOL_WORKERS,
+        stream_mode=None,
+        max_streams=MAX_STREAMS,
     ):
         self.conn = conn
         self.store = store
@@ -733,6 +781,32 @@ class PitchApiLiveAdapter(LiveAdapter):
         self._closing = False
         self._pending_embargo = None
         self.auth_failed = False
+
+        # Immediate application & wake-up (PL-31, PL-43): one Event set by every completed fetch and stream post.
+        self._wake = threading.Event()
+        self._fetch_meta = {}  # future -> receipt time and optional confirmation identity
+        self._round_aborted = False
+
+        # Push streams (PL-33..PL-46), all main-thread state but the reader-owned fields of each StreamSlot.
+        raw_mode = stream_mode if stream_mode is not None else os.environ.get("V2_LIVE_STREAM", "auto")
+        self.stream_mode = _strict_stream_mode(raw_mode)
+        self.max_streams = min(MAX_STREAMS, _strict_int(max_streams, "max_streams", lo=0))
+        self._mailbox = StreamMailbox(self._wake)
+        self._streams = {}  # provider key -> StreamSlot (connecting or open)
+        self._stream_threads = []
+        self._stream_sid = 0
+        self._stream_supported = None  # None: unknown; True: a stream opened in this run
+        self._stream_off_until = None
+        self._stream_404 = set()
+        self._stream_embargo_until = None
+        self._stream_recovery_delay = timedelta(0)
+        self._stream_cap_limit = None
+        self._stream_retry_at = {}
+        self._stream_needs_rest = set()
+        self._stream_failures = {}
+        self._stream_ban_until = {}
+        self._stream_ended = set()
+        self._stream_last_open = {}
 
     @property
     def has_unpersisted_embargo(self):
@@ -806,6 +880,8 @@ class PitchApiLiveAdapter(LiveAdapter):
     def close(self, drain_timeout=3.0):
         """Stop new admissions, boundedly drain started in-flight futures for quota/auth outcomes, and ALWAYS flush pending embargoes (Astra P1-03 / Claude R4 P2-7)."""
         self._closing = True
+        # 0. Streams first (PL-41): abort every reader, join them boundedly; an open still pending is an unfinished request.
+        pending_opens = self._stop_streams()
         # 1. Cancel unstarted queued futures first; keep already-started futures to drain control responses.
         for fut in list(self._inflight):
             if fut.cancel():
@@ -825,10 +901,11 @@ class PitchApiLiveAdapter(LiveAdapter):
                     self.log(f"live provider=pitchapi outcome=close_drain_error error={type(err).__name__}")
                     break
         finally:
-            unfinished = len(self._inflight)
+            unfinished = len(self._inflight) + pending_opens
             for fut in list(self._inflight):
                 fut.cancel()
             self._inflight.clear()
+            self._fetch_meta.clear()
             # 3. If started HTTP requests remained unfinished at shutdown deadline, record a conservative short reservation
             #    so an immediate rollover cannot bypass an unobserved late quota refusal.
             if unfinished > 0 and self.store is not None and hasattr(self.store, "record_provider_embargo"):
@@ -1003,6 +1080,14 @@ class PitchApiLiveAdapter(LiveAdapter):
             if needs_polling_fn is not None and not needs_polling_fn(s, now):
                 continue
             key = s.get("provider_match")
+            slot = self._streams.get(key)
+            if slot is not None:
+                confirmation = self._quiet_confirmation_at(slot, s)
+                if confirmation is not None and confirmation <= horizon:
+                    rate = 60.0 / STREAM_QUIET_CONFIRMATION.total_seconds()
+                    probe_overhead_rpm += rate
+                    tier1_non_inplay_rpm += rate
+                continue
             status = s.get("status")
             kickoff = _when(s.get("kickoff_at"))
             is_staging = s.get("staging") is True
@@ -1115,6 +1200,14 @@ class PitchApiLiveAdapter(LiveAdapter):
             return persisted
         return cached
 
+    def _quiet_confirmation_at(self, slot, state):
+        """Date of the next REST confirmation while an established stream sends only heartbeats."""
+        if slot.state != "open" or slot.last_snapshot_at is None:
+            return None
+        last_poll = self._seed_last_poll(state)
+        anchor = max(last_poll, slot.last_snapshot_at) if last_poll is not None else slot.last_snapshot_at
+        return anchor + STREAM_QUIET_CONFIRMATION
+
     def next_poll_at(self, state, now, *, active_in_play=1, probe_overhead=0, n_probes=0, reserved_rpm=0):
         key = state.get("provider_match")
         status = state.get("status")
@@ -1127,6 +1220,12 @@ class PitchApiLiveAdapter(LiveAdapter):
             or _is_incomplete_rotation_dest(state)
         ):
             return None
+        confirmation = None
+        slot = self._streams.get(key)
+        if slot is not None:
+            confirmation = self._quiet_confirmation_at(slot, state)
+            if confirmation is None:
+                return None
         # Claude P2-1 / R4 P2-2: interrupted staging=True stays pollable up to MAX_STAGING_POLL_SPAN.
         if state.get("staging") is True:
             if kickoff is not None and now >= kickoff + MAX_STAGING_POLL_SPAN:
@@ -1183,6 +1282,8 @@ class PitchApiLiveAdapter(LiveAdapter):
             if due < floor_at:
                 due = floor_at
 
+        if confirmation is not None and confirmation > due:
+            due = confirmation
         explicit_next = self._match_next_poll.get(key)
         if explicit_next is not None and explicit_next > due:
             due = explicit_next
@@ -1269,8 +1370,11 @@ class PitchApiLiveAdapter(LiveAdapter):
                 return False
         return True
 
-    def _admit_call(self, key, now, *, skip_reads=False, priority=True):
-        """Main-thread admission debit: global breakers, RPM bucket, durable DynamoDB quota & account embargo."""
+    def _admit_call(self, key, now, *, skip_reads=False, priority=True, poll=True):
+        """Main-thread admission debit: global breakers, RPM bucket, durable DynamoDB quota & account embargo.
+
+        poll=False (a stream open, PL-33/PL-44) debits the same RPM slot and durable call but leaves the REST cadence
+        anchor alone, so a failed open never delays the REST poll it replaced."""
         if not self._can_admit_call(now, check_durable=False):
             return False
         if self.store is not None and hasattr(self.store, "consume_daily_quota"):
@@ -1297,8 +1401,9 @@ class PitchApiLiveAdapter(LiveAdapter):
         self._dispatch_times.append(ts)
         if not priority:
             self._non_priority_dispatch_times.append(ts)
-        self._match_last_poll[key] = now
-        self._match_first_due.pop(key, None)
+        if poll:
+            self._match_last_poll[key] = now
+            self._match_first_due.pop(key, None)
         return True
 
     def _sync_quota_headers(self, quota, now):
@@ -1380,7 +1485,7 @@ class PitchApiLiveAdapter(LiveAdapter):
 
         if code == "RATE_LIMIT_EXCEEDED":
             raw_retry = getattr(error, "retry_after", None)
-            embargo = max(5.0, min(120.0, float(raw_retry) if raw_retry is not None else 15.0))
+            embargo = max(5.0, float(raw_retry) if raw_retry is not None else 15.0)
             new_embargo = now + timedelta(seconds=embargo)
             # Widen adaptive_mult at most ONCE per active embargo window (Fable P2-4)!
             if self._embargo_until is None or now >= self._embargo_until:
@@ -1388,6 +1493,8 @@ class PitchApiLiveAdapter(LiveAdapter):
             if self._embargo_until is None or new_embargo > self._embargo_until:
                 self._embargo_until = new_embargo
             self._last_429_at = now
+            self._queue_pending_embargo(math.ceil(self._embargo_until.timestamp()), now=now.timestamp())
+            self._flush_pending_embargo(max_attempts=2, retry_sleep=0.02)
             self.log(f"live provider=pitchapi fixture={key} outcome=rate_limited embargo_s={int(round(embargo))}")
             return None
 
@@ -1448,6 +1555,15 @@ class PitchApiLiveAdapter(LiveAdapter):
             log=self.log,
             seen_unknown_periods=self._seen_unknown_periods,
         )
+        self._mark_match_healthy(fixture, now)
+        if normalize:
+            self._stream_needs_rest.discard(fixture.key)
+        if snap.status in ("in_play", "half_time") and not snap.is_stale and snap.fetched_at is not None:
+            self._stream_ended.discard(fixture.key)  # back in play after an `end`: it may stream again (PL-35)
+        return snap if normalize else None
+
+    def _mark_match_healthy(self, fixture, now):
+        """A valid normalized snapshot (poll or stream frame) clears that match's backoffs and the global error count."""
         self._consecutive_global_errors = 0
         self._match_503_backoff.pop(fixture.key, None)
         self._match_503_next_poll.pop(fixture.key, None)
@@ -1460,13 +1576,18 @@ class PitchApiLiveAdapter(LiveAdapter):
         if fixture.is_current_season:
             self._last_current_season_ok_at = now
             self._plan_breaker_until = None
-        return snap if normalize else None
 
-    def _drain_completed(self, *, active_round_id=None, results=None, wait_timeout=0.0, deferred_plan_403=None):
+    def _future_done(self, fut):
+        """Wake the main thread after the worker records receipt and completes its response."""
+        self._wake.set()
+
+    def _drain_completed(self, *, active_round_id=None, results=None, wait_timeout=0.0, deferred_plan_403=None, on_result=None):
         """Drain completed futures from persistent `_inflight` (including timed-out prior-round futures).
 
         ALWAYS processes quota headers, DAILY_QUOTA_EXCEEDED, RATE_LIMIT_EXCEEDED, AuthFailedError,
         and wave-deferred PLAN_UPGRADE_REQUIRED evaluations even when the match snapshot has expired (Astra P1-05, P1-08).
+        With `on_result`, current-round results go to it, in submission order, once every completed future of this
+        drain has had its control handling (PL-31); a False return stops later deliveries of the round (PL-32).
         """
         if not self._inflight:
             return 0
@@ -1480,7 +1601,15 @@ class PitchApiLiveAdapter(LiveAdapter):
         local_plan_403 = [] if deferred_plan_403 is None else deferred_plan_403
         auth_err = None
         processed = 0
-        for fut in done:
+        deliveries = [] if on_result is not None else None
+
+        def collect(item, fut):
+            if deliveries is not None:
+                deliveries.append((*item, self._fetch_meta.get(fut, {"via": "rest", "received_at": None})))
+            elif results is not None:
+                results.append(item)
+
+        for fut in [f for f in list(self._inflight.keys()) if f in done]:
             entry = self._inflight.pop(fut, None)
             if entry is None:
                 continue
@@ -1497,32 +1626,38 @@ class PitchApiLiveAdapter(LiveAdapter):
                         local_plan_403.append((fixture.key, done_now))
                 except AuthFailedError as aerr:
                     auth_err = auth_err or aerr
-                if is_current_round and results is not None:
-                    results.append((state, None, None))
+                if is_current_round:
+                    collect((state, None, None), fut)
             except Exception as err:
-                if is_current_round and results is not None:
-                    results.append((state, None, err))
+                if is_current_round:
+                    collect((state, None, err), fut)
             else:
                 try:
                     snap = self._process_fetch_result(fixture, res, done_now, normalize=is_current_round)
-                    if is_current_round and results is not None:
-                        results.append((state, snap, None))
+                    if is_current_round:
+                        collect((state, snap, None), fut)
                 except psycopg.errors.QueryCanceled as err:
                     # Astra P1-15: isolate per-fixture statement timeout so healthy siblings STILL commit!
                     self._unwind_conn()
                     delay = self._backoff_fixture_error(fixture.key, done_now)
                     self.log(f"live provider=pitchapi fixture={fixture.key} outcome=db_query_timeout scope=normalize backoff_s={int(round(delay))}")
-                    if is_current_round and results is not None:
-                        results.append((state, None, err))
+                    if is_current_round:
+                        collect((state, None, err), fut)
                 except (LiveError, ValueError, TypeError) as err:
-                    if is_current_round and results is not None:
-                        results.append((state, None, err))
+                    if is_current_round:
+                        collect((state, None, err), fut)
+            self._fetch_meta.pop(fut, None)
         # When draining standalone (no wave-level collector), evaluate deferred 403s right after all done 200s!
         if deferred_plan_403 is None:
             for key_403, ts_403 in local_plan_403:
                 self._evaluate_plan_breaker(key_403, ts_403)
         if auth_err is not None:
             raise auth_err
+        for state, snap, err, meta in deliveries or ():
+            if self._round_aborted:
+                break
+            if on_result(state, snap, err, meta) is False:
+                self._round_aborted = True
         return processed
 
     def drain_inflight(self):
@@ -1548,8 +1683,13 @@ class PitchApiLiveAdapter(LiveAdapter):
             return self._handle_fetch_error(fixture, error, now)
         return self._process_fetch_result(fixture, result, now)
 
-    def poll_batch(self, items, now=None, *, on_wave=None, on_dispatch=None, reserved_rpm=0):
+    def poll_batch(self, items, now=None, *, on_wave=None, on_dispatch=None, reserved_rpm=0, on_result=None, on_input=None):
         """Poll due fixtures using the bounded 4-worker HTTP pool with cross-round `_inflight` tracking.
+
+        - With `on_result(state, snap, err, meta)`, each current-round result is handed over as soon as it is
+          processed instead of being returned after the whole round (PL-31); returning False stops the round's later
+          deliveries and admissions (PL-32). `on_input()` runs whenever the wait wakes (completed fetch or stream
+          input, PL-43); returning False ends the round.
 
         - Submits ONLY into genuinely free worker slots (`max_workers - len(_inflight)`), checking read-only
           durable quota/RPM admission & dedicated non-priority (Tier >= 2) RPM cap (R5 P1-1 / R4 P2-6) BEFORE
@@ -1563,11 +1703,12 @@ class PitchApiLiveAdapter(LiveAdapter):
         round_id = self._round_seq
         results = []
         round_plan_403 = []
+        self._round_aborted = False
         non_priority_cap = max(0, self.max_rpm - max(0, int(reserved_rpm)))
         skip_reads = self.store is not None and hasattr(self.store, "can_consume_daily_quota")
         self._flush_pending_embargo(max_attempts=1, retry_sleep=0.0)
         # Always drain any completed prior-round futures FIRST, even if items is empty!
-        self._drain_completed(active_round_id=round_id, results=results, wait_timeout=0.0, deferred_plan_403=round_plan_403)
+        self._drain_completed(active_round_id=round_id, results=results, wait_timeout=0.0, deferred_plan_403=round_plan_403, on_result=on_result)
 
         pending = deque(items)
         if not pending:
@@ -1577,15 +1718,18 @@ class PitchApiLiveAdapter(LiveAdapter):
         client = self._get_client()
         started = time.monotonic()
 
-        def _fetch_one(key, req_timeout):
-            return client.fetch(f"/matches/{key}/live", timeout=req_timeout)
+        def _fetch_one(key, req_timeout, meta):
+            try:
+                return client.fetch(f"/matches/{key}/live", timeout=req_timeout)
+            finally:
+                meta["received_at"] = datetime.now(timezone.utc)
 
         def _has_current_round_inflight():
             return any(rid == round_id for _, _, rid in self._inflight.values())
 
         try:
             while pending or _has_current_round_inflight():
-                if self._closing or (self._stop and self._stop()):
+                if self._closing or (self._stop and self._stop()) or self._round_aborted:
                     break
                 rem_budget = ROUND_FETCH_BUDGET_SECONDS - (time.monotonic() - started)
                 if rem_budget <= 0:
@@ -1593,8 +1737,13 @@ class PitchApiLiveAdapter(LiveAdapter):
                         self.log(f"live provider=pitchapi outcome=round_fetch_budget_exceeded elapsed_s={int(time.monotonic() - started)}")
                     break
 
-                # Drain anything that finished since last check.
-                self._drain_completed(active_round_id=round_id, results=results, wait_timeout=0.0, deferred_plan_403=round_plan_403)
+                # Drain anything that finished since last check (cleared first: a completion after this point wakes the wait).
+                self._wake.clear()
+                self._drain_completed(active_round_id=round_id, results=results, wait_timeout=0.0, deferred_plan_403=round_plan_403, on_result=on_result)
+                if on_input is not None and on_input() is False:
+                    self._round_aborted = True
+                if self._round_aborted:
+                    break
 
                 # Astra P2-01: at every wave boundary (all in-flight futures resolved), evaluate deferred 403s
                 # BEFORE admitting the next wave! And if 3+ distinct current-season refusals accumulated mid-wave,
@@ -1651,8 +1800,17 @@ class PitchApiLiveAdapter(LiveAdapter):
                                 # Durable quota / account embargo tripped: stop admitting new calls this round.
                                 pending.clear()
                                 break
-                            fut = self._pool.submit(_fetch_one, fixture.key, req_timeout)
-                            self._inflight[fut] = (state, fixture, round_id)
+                            meta = {"via": "rest", "received_at": None}
+                            slot = self._streams.get(fixture.key)
+                            dispatched = state
+                            if slot is not None:
+                                # Keep the source identity and revision at dispatch. A push can beat this GET.
+                                dispatched = dict(state)
+                                meta["stream_confirmation"] = (slot.sid, slot.frames)
+                            fut = self._pool.submit(_fetch_one, fixture.key, req_timeout, meta)
+                            self._fetch_meta[fut] = meta
+                            self._inflight[fut] = (dispatched, fixture, round_id)
+                            fut.add_done_callback(self._future_done)
                             inflight_keys.add(fixture.key)
                             free_slots -= 1
                     else:
@@ -1667,12 +1825,461 @@ class PitchApiLiveAdapter(LiveAdapter):
                 if wait_left <= 0:
                     self.log(f"live provider=pitchapi outcome=round_fetch_budget_exceeded elapsed_s={int(time.monotonic() - started)}")
                     break
-                drained = self._drain_completed(active_round_id=round_id, results=results, wait_timeout=wait_left, deferred_plan_403=round_plan_403)
-                if drained == 0:
-                    self.log(f"live provider=pitchapi outcome=round_fetch_budget_exceeded elapsed_s={int(time.monotonic() - started)}")
-                    break
+                # Wake on the first completed fetch OR stream input (PL-43); the short tick only bounds a missed wake.
+                self._wake.wait(min(wait_left, 0.5))
         finally:
             # Astra P1-08: evaluate any remaining deferred 403s at end of round!
             for key_403, ts_403 in round_plan_403:
                 self._evaluate_plan_breaker(key_403, ts_403)
         return results
+
+    # --- Push stream (GET /v1/matches/{id}/live/stream, FAILURE_MODES.md PL-33..PL-46) ---------------------------------
+
+    def wait_for_input(self, timeout):
+        """Block up to `timeout` s until a fetch completes or a stream posts (keepalives never wake). True if woken."""
+        if self._mailbox_has_input():
+            self._wake.clear()
+            return True
+        woke = self._wake.wait(max(0.0, float(timeout)))
+        if woke:
+            self._wake.clear()
+        return woke
+
+    def _mailbox_has_input(self):
+        return self._mailbox.has_input()
+
+    def stream_eligible(self, state, now):
+        """Reserve streams for matches confirmed to be in play. Pre-kickoff probes remain on REST."""
+        key = state.get("provider_match")
+        if not key or state.get("staging") is True or _is_incomplete_rotation_dest(state):
+            return False
+        if (
+            state.get("core_complete_at")
+            or state.get("key_retired")
+            or state.get("out_of_scope")
+            or state.get("replaced_by")
+            or state.get("live_finalized")
+        ):
+            return False
+        status = state.get("status")
+        if status in ("finished", "abandoned") or key in self._stream_ended:
+            return False
+        for until in (self._stream_ban_until.get(key), self._match_skip_until.get(key)):
+            if until is not None and until > now:
+                return False
+        if key in self._match_503_backoff:
+            return False  # the provider has no live data for it yet: REST probes own that (PL-20)
+        if status in ("in_play", "half_time"):
+            return True
+        kickoff = _when(state.get("kickoff_at"))
+        return state.get("core_status") in ("in_play", "suspended") and (kickoff is None or now >= kickoff)
+
+    def _stream_rank(self, state, now):
+        status = state.get("status")
+        if status in ("in_play", "half_time"):
+            tier = 0
+        elif state.get("core_status") in ("in_play", "suspended"):
+            tier = 1
+        else:
+            tier = 2
+        return (tier, _when(state.get("kickoff_at")) or now, state.get("match") or "")
+
+    def _stream_capable(self):
+        if self.stream_mode != "auto" or self.max_streams <= 0 or self._closing:
+            return False
+        try:
+            return bool(getattr(self._get_client(), "supports_streams", False))
+        except PitchError:
+            return False
+
+    def _stream_floor_ok(self, key, state, now):
+        last = self._stream_last_open.get(key)
+        persisted = _when(state.get("last_stream_open_at"))
+        if persisted is not None and (last is None or persisted > last):
+            last = persisted
+        return last is None or now >= last + timedelta(seconds=MIN_POLL_FLOOR_SECONDS)
+
+    def sync_streams(self, pairs, now, *, prepare=None, on_dispatch=None):
+        """Main thread, once per round: close the streams no longer wanted, then open wanted ones within the caps.
+
+        `pairs` are the (state, fixture) the ingestor follows; `prepare(state)` takes the match lease and returns the
+        fresh state (or None); `on_dispatch(state, now)` is the fenced dispatch (False vetoes the open). Admission is
+        the polls' own: read-only durable precheck, fence, then RPM + durable debit (PL-33, PL-44). Returns the opens."""
+        if self.stream_mode != "auto" or self.max_streams <= 0:
+            return 0
+        wanted = {}
+        for state, fixture in pairs:
+            if fixture.key and self.stream_eligible(state, now):
+                wanted[fixture.key] = (state, fixture)
+        self._stream_needs_rest.intersection_update(wanted)
+        for key, slot in list(self._streams.items()):
+            pair = wanted.get(key)
+            if pair is None or pair[0]["match"] != slot.match or pair[0].get("generation") != slot.generation:
+                self._end_stream(key, "not_eligible", now, retry=False)
+            else:
+                slot.fixture = pair[1]
+        if self._closing or not wanted:
+            return 0
+        if self._stream_off_until is not None:
+            if self._stream_off_until > now:
+                return 0
+            self._stream_off_until = None
+            self._stream_404.clear()
+        if self._stream_embargo_until is not None:
+            if self._stream_embargo_until > now:
+                return 0
+            self._stream_embargo_until = None
+            self._stream_cap_limit = None
+        if not self._stream_capable():
+            return 0
+        cap = self.max_streams if self._stream_cap_limit is None else min(self.max_streams, self._stream_cap_limit)
+        if self._stream_supported is not True:
+            cap = min(cap, 1)  # one probe at a time until a stream has opened in this run (PL-36)
+        inflight_keys = {fx.key for _, fx, _ in self._inflight.values()}
+        skip_reads = self.store is not None and hasattr(self.store, "can_consume_daily_quota")
+        active_threads = {slot.thread for slot in self._streams.values()}
+        retiring = sum(thread.is_alive() and thread not in active_threads for thread in self._stream_threads)
+        opened = 0
+        for key, (state, fixture) in sorted(wanted.items(), key=lambda kv: self._stream_rank(kv[1][0], now)):
+            if key in self._streams or key in self._stream_needs_rest:
+                continue
+            if len(self._streams) + retiring >= cap:
+                break
+            retry_at = self._stream_retry_at.get(key)
+            if retry_at is not None and retry_at > now:
+                continue
+            if key in inflight_keys or not self._stream_floor_ok(key, state, now):
+                continue  # a REST poll of it is in flight, or it was opened less than 10 s ago
+            if not self._can_admit_call(now, check_durable=True):
+                break
+            fresh = prepare(state) if prepare is not None else state
+            if (fresh is None or fresh.get("provider_match") != key or not self.stream_eligible(fresh, now)
+                    or not self._stream_floor_ok(key, fresh, now)):
+                continue
+            if on_dispatch is not None and on_dispatch(fresh, now) is False:
+                continue
+            if not self._admit_call(key, now, skip_reads=skip_reads, priority=True, poll=False):
+                break
+            self._start_stream(key, fresh, fixture, now)
+            opened += 1
+        return opened
+
+    def _start_stream(self, key, state, fixture, now):
+        self._stream_sid += 1
+        slot = StreamSlot(self._stream_sid, key, state["match"], fixture, now, generation=state.get("generation"))
+        self._streams[key] = slot
+        self._stream_last_open[key] = now
+        client = self._get_client()
+        endpoint = f"/matches/{key}/live/stream"
+        thread = threading.Thread(
+            target=run_stream,
+            args=(slot, lambda: client.open_stream(endpoint), self._mailbox),
+            name=f"pitchapi-stream-{slot.sid}",
+            daemon=True,
+        )
+        slot.thread = thread
+        self._stream_threads.append(thread)
+        thread.start()
+        self.log(f"live provider=pitchapi fixture={key} outcome=stream_opening")
+
+    def service_streams(self, now, *, on_snapshot, on_lease_check=None):
+        """Main thread: hand over what the streams delivered, in arrival order, then check every stream's deadlines.
+
+        on_snapshot(match, key, snap, err, meta) applies one frame (False: stop; "drop": the match no longer takes
+        frames, close its stream); on_lease_check(match, key) renews ownership of a quiet stream
+        (PL-46). Returns True when a stream ended or failed, so the next round should run now (REST fallback/reopen)."""
+        changed = False
+        for entry in self._mailbox.take_batch():
+            if entry[0] == "control":
+                _, slot, kind, info = entry
+                changed = self._stream_control(slot, kind, info, now) or changed
+                continue
+            _, slot, doc, received_at, received_mono = entry
+            if self._streams.get(slot.key) is not slot:
+                continue
+            slot.frames += 1
+            meta = {"via": "stream", "generation": slot.generation, "received_at": received_at, "received_mono": received_mono}
+            snap, err = self._stream_frame(slot, doc, now)
+            if err is not None:
+                if not isinstance(err, psycopg.errors.QueryCanceled):
+                    changed = self._end_stream(slot.key, "invalid_frame", now, sid=slot.sid, ban=STREAM_INCOMPLETE_BAN, detail=str(err)) or changed
+                verdict = on_snapshot(slot.match, slot.key, None, err, meta)
+            else:
+                slot.applied += 1
+                slot.last_snapshot_at = now
+                slot.last_document = snap
+                if slot.pending_confirmation is not None and not snap.is_stale and snap.fetched_at is not None:
+                    _, expected = slot.pending_confirmation
+                    # Equal data confirms delivery. The ingestor independently fences older capture times.
+                    if snap.fetched_at > expected.fetched_at or _same_match_content(snap, expected):
+                        slot.pending_confirmation = None
+                if slot.last_lease_check_at is None:
+                    slot.last_lease_check_at = now
+                verdict = on_snapshot(slot.match, slot.key, snap, None, meta)
+            if verdict is False:
+                return changed
+            if verdict == "drop":
+                changed = self._end_stream(slot.key, "not_applicable", now, sid=slot.sid, retry=False) or changed
+        changed = self._check_stream_health(now, on_lease_check) or changed
+        self._stream_threads = [t for t in self._stream_threads if t.is_alive()]
+        return changed
+
+    def record_rest_change(self, key, confirmation, snapshot, now):
+        """Apply REST immediately in the caller, but keep listening until the next ordinary poll can run."""
+        slot = self._streams.get(key)
+        if slot is None or (slot.sid, slot.frames) != confirmation or _same_match_content(slot.last_document, snapshot):
+            return
+        delay = timedelta(seconds=max(MIN_POLL_FLOOR_SECONDS, self.base_poll_interval))
+        slot.pending_confirmation = (now + delay, snapshot)
+
+    def _stream_frame(self, slot, doc, now):
+        """(snapshot, None) for a complete documented frame of this match, else (None, error) (PL-39)."""
+        try:
+            data = doc.get("data") if isinstance(doc, dict) else None
+            if not isinstance(data, dict):
+                raise LiveError("STREAM_FRAME_ENVELOPE")
+            missing = [k for k in STREAM_REQUIRED_KEYS if k not in data]
+            if missing:
+                raise LiveError(f"STREAM_FRAME_INCOMPLETE:{missing[0]}")
+            snap = normalize_live_snapshot(
+                data,
+                slot.fixture,
+                team_resolver=self._resolve_team,
+                log=self.log,
+                seen_unknown_periods=self._seen_unknown_periods,
+            )
+        except psycopg.errors.QueryCanceled as err:
+            self._unwind_conn()
+            return None, err
+        except (LiveError, ValueError, TypeError) as err:
+            return None, err
+        self._mark_match_healthy(slot.fixture, now)
+        return snap, None
+
+    def _stream_control(self, slot, kind, info, now):
+        current = self._streams.get(slot.key) is slot
+        if kind == "opened":
+            self._sync_quota_headers(info.get("quota"), now)
+            if not current:
+                return False
+            slot.state, slot.opened_at, slot.opened_mono = "open", now, time.monotonic()
+            if self._stream_embargo_until is None:
+                self._stream_recovery_delay = timedelta(0)
+            confirmed = self._stream_supported is not True
+            if confirmed:
+                self.log("live provider=pitchapi outcome=stream_supported")
+            self._stream_supported = True
+            self._stream_404.clear()
+            self.log(f"live provider=pitchapi fixture={slot.key} outcome=stream_opened")
+            return confirmed  # the probe succeeded: run a round now so the other eligible matches stream at once
+        if not current:
+            error = info.get("error")
+            if error is not None:
+                if not self._stream_account_refusal(slot, error, now):
+                    self._sync_quota_headers(error.quota, now)
+            return False
+        del self._streams[slot.key]
+        if kind == "failed":
+            error = info.get("error") or PitchError("TRANSPORT_ERROR")
+            self._log_stream_closed(slot, "refused", now, code=error.code)
+            self._stream_refused(slot, error, now)
+            return True
+        reason = info.get("reason") or "eof"
+        error = info.get("error")
+        self._log_stream_closed(slot, reason, now, code=getattr(error, "code", None))
+        self._after_stream(slot, now)
+        if reason == "end":
+            self._stream_ended.add(slot.key)
+            self._stream_failures.pop(slot.key, None)
+            self._stream_retry_at.pop(slot.key, None)
+        elif reason == "error" and error is not None:
+            self._stream_refused(slot, error, now)
+        elif reason in ("invalid_frame", "oversized"):
+            self._stream_ban_until[slot.key] = now + STREAM_INCOMPLETE_BAN
+        elif reason != "stopped":
+            healthy = slot.applied > 0 and slot.opened_at is not None and now - slot.opened_at >= STREAM_HEALTHY_AFTER
+            self._stream_backoff(slot.key, now, immediate=healthy, retry_ms=info.get("retry"))
+        return True
+
+    def _stream_account_refusal(self, slot, error, now):
+        if error.code not in ("UNAUTHORIZED", "SUBSCRIPTION_SUSPENDED", "DAILY_QUOTA_EXCEEDED", "RATE_LIMIT_EXCEEDED"):
+            return False
+        self._handle_fetch_error(slot.fixture, error, now)
+        if error.code == "RATE_LIMIT_EXCEEDED":
+            # A ninth socket may have the same generic 429 as the shared request-rate limit.
+            # When the embargo expires, give REST the first requests before probing capacity again.
+            if self._stream_embargo_until is None or now >= self._stream_embargo_until:
+                self._stream_recovery_delay = min(MAX_STREAM_OPEN_RECOVERY,
+                                                  max(STREAM_OPEN_RECOVERY, 2 * self._stream_recovery_delay))
+            resume = self._embargo_until + max(STREAM_OPEN_RECOVERY, self._stream_recovery_delay,
+                                               timedelta(seconds=self.base_poll_interval))
+            if self._stream_embargo_until is None or resume > self._stream_embargo_until:
+                self._stream_embargo_until = resume
+            self._stream_needs_rest.add(slot.key)
+        return True
+
+    def _stream_refused(self, slot, error, now):
+        """An open refused (or an `error` event): the REST rules for auth and quota, stream-only rules otherwise."""
+        key, code = slot.key, error.code
+        if self._stream_account_refusal(slot, error, now):
+            return
+        self._sync_quota_headers(error.quota, now)
+        if code == "STREAM_CAPACITY_EXCEEDED":
+            raw = getattr(error, "retry_after", None)
+            wait_s = max(5.0, float(raw) if raw is not None else STREAM_RATE_LIMIT_DEFAULT)
+            until = now + timedelta(seconds=wait_s)
+            if self._stream_embargo_until is None or until > self._stream_embargo_until:
+                self._stream_embargo_until = until
+            self._stream_cap_limit = len(self._streams)
+            self._stream_retry_at[key] = self._stream_embargo_until
+            self.log(f"live provider=pitchapi fixture={key} outcome=stream_rate_limited open_streams={len(self._streams)} retry_s={int(round(wait_s))}")
+            return
+        if code in ("PLAN_UPGRADE_REQUIRED", "HTTP_ACCESS_DENIED"):
+            if self._stream_supported is True:
+                self._stream_ban_until[key] = now + STREAM_MATCH_BAN
+            else:
+                self._streams_unsupported(now, code)
+            return
+        if code in ("RESOURCE_NOT_FOUND", "STREAM_UNSUPPORTED", "INVALID_PARAMETER", "INVALID_ENDPOINT"):
+            self._stream_ban_until[key] = now + STREAM_MATCH_BAN
+            if self._stream_supported is not True and code in ("RESOURCE_NOT_FOUND", "STREAM_UNSUPPORTED"):
+                self._stream_404.add(key)
+                if len(self._stream_404) >= 2:
+                    self._streams_unsupported(now, code)
+            return
+        if code == "STOPPED":
+            return
+        self._stream_backoff(key, now)
+
+    def _streams_unsupported(self, now, code):
+        until = now + STREAM_UNSUPPORTED_TTL
+        if self._stream_off_until is None or until > self._stream_off_until:
+            self._stream_off_until = until
+        self.log(
+            f"live provider=pitchapi outcome=stream_unsupported reason={code.lower()} "
+            f"retry_after_s={int(STREAM_UNSUPPORTED_TTL.total_seconds())}"
+        )
+
+    def _stream_backoff(self, key, now, *, immediate=False, retry_ms=None):
+        if immediate:
+            self._stream_failures[key] = 0
+            delay = 0.0
+        else:
+            n = self._stream_failures.get(key, 0) + 1
+            self._stream_failures[key] = n
+            delay = min(STREAM_BACKOFF_CAP, STREAM_BACKOFF_BASE * (2 ** (n - 1)))
+        if isinstance(retry_ms, int) and retry_ms > 0:
+            delay = max(delay, min(STREAM_BACKOFF_CAP, retry_ms / 1000.0))
+        self._stream_retry_at[key] = now + timedelta(seconds=delay)
+
+    def _after_stream(self, slot, now):
+        """A stream that applied frames leaves the match as fresh as a poll at its close: REST resumes one cadence later."""
+        if slot.applied > 0:
+            cached = self._match_last_poll.get(slot.key)
+            if cached is None or now > cached:
+                self._match_last_poll[slot.key] = now
+            self._match_first_due.pop(slot.key, None)
+
+    def _end_stream(self, key, reason, now, *, sid=None, retry=True, ban=None, detail=None):
+        """Main-thread close of the current stream of `key` (the reader's own `closed` notice is then ignored)."""
+        slot = self._streams.get(key)
+        if slot is None or (sid is not None and slot.sid != sid):
+            return False
+        del self._streams[key]
+        slot.abort()
+        self._log_stream_closed(slot, reason, now, detail=detail)
+        if reason != "rest_ahead":  # a real confirmation GET already set the REST cadence
+            self._after_stream(slot, now)
+        if ban is not None:
+            self._stream_ban_until[key] = now + ban
+        elif retry:
+            self._stream_backoff(key, now)
+        return True
+
+    def _log_stream_closed(self, slot, reason, now, *, code=None, detail=None):
+        lifetime = int((now - slot.opened_at).total_seconds()) if slot.opened_at is not None else 0
+        extra = f" code={code}" if code else ""
+        if detail:
+            extra += " detail=" + re.sub(r"[^A-Za-z0-9_:.-]", "_", detail)[:80]
+        self.log(
+            f"live provider=pitchapi fixture={slot.key} outcome=stream_closed reason={reason}{extra} "
+            f"lifetime_s={lifetime} frames={slot.frames} keepalives={slot.keepalives}"
+        )
+
+    def _check_stream_health(self, now, on_lease_check):
+        changed = False
+        idle_limit = float(getattr(self._client, "stream_read_timeout", STREAM_READ_TIMEOUT) or STREAM_READ_TIMEOUT) + STREAM_LOST_GRACE
+        now_mono = time.monotonic()
+        for key, slot in list(self._streams.items()):
+            if slot.state == "connecting":
+                if now_mono - slot.dispatched_mono >= STREAM_OPEN_SECONDS:
+                    changed = self._end_stream(key, "open_timeout", now, sid=slot.sid) or changed
+                continue
+            if slot.frames == 0:
+                if slot.opened_mono is not None and now_mono - slot.opened_mono >= STREAM_FIRST_FRAME_SECONDS:
+                    changed = self._end_stream(key, "no_first_frame", now, sid=slot.sid, ban=STREAM_INCOMPLETE_BAN) or changed
+                continue
+            if slot.pending_confirmation is not None and now >= slot.pending_confirmation[0]:
+                if self._mailbox.stop_if_no_frame_since(slot, slot.frames):
+                    changed = self._end_stream(key, "rest_ahead", now, sid=slot.sid, ban=STREAM_INCOMPLETE_BAN) or changed
+                    continue
+            if now_mono - slot.last_byte > idle_limit:
+                changed = self._end_stream(key, "heartbeat_lost", now, sid=slot.sid) or changed
+                continue
+            if (
+                on_lease_check is not None
+                and slot.applied > 0
+                and slot.last_lease_check_at is not None
+                and now - slot.last_lease_check_at >= STREAM_LEASE_CHECK_INTERVAL
+            ):
+                slot.last_lease_check_at = now
+                if on_lease_check(slot.match, key) == "drop":
+                    changed = self._end_stream(key, "not_applicable", now, sid=slot.sid, retry=False) or changed
+        return changed
+
+    def next_stream_deadline(self, now):
+        """The earliest time a stream needs the main thread without input (open/first-frame deadline, freshness, retry)."""
+        times = []
+        now_mono = time.monotonic()
+
+        def after(mono_deadline):
+            return now + timedelta(seconds=max(0.0, mono_deadline - now_mono))
+
+        for slot in self._streams.values():
+            if slot.pending_confirmation is not None:
+                times.append(slot.pending_confirmation[0])
+            if slot.state == "connecting":
+                times.append(after(slot.dispatched_mono + STREAM_OPEN_SECONDS))
+            elif slot.frames == 0:
+                if slot.opened_mono is not None:
+                    times.append(after(slot.opened_mono + STREAM_FIRST_FRAME_SECONDS))
+            elif slot.last_lease_check_at is not None:
+                times.append(slot.last_lease_check_at + STREAM_LEASE_CHECK_INTERVAL)
+        for key, at in list(self._stream_retry_at.items()):
+            if at > now:
+                times.append(at)
+            elif now - at > timedelta(minutes=10):
+                del self._stream_retry_at[key]
+        if self._stream_embargo_until is not None and self._stream_embargo_until > now:
+            times.append(self._stream_embargo_until)
+        return min(times) if times else None
+
+    def _stop_streams(self):
+        """Abort every stream and join the readers within STREAM_JOIN_SECONDS. Returns the opens still pending."""
+        pending = sum(1 for slot in self._streams.values() if slot.state == "connecting")
+        slots = list(self._streams.values())
+        self._streams.clear()
+        for slot in slots:
+            slot.abort()
+        deadline = time.monotonic() + STREAM_JOIN_SECONDS
+        for thread in self._stream_threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        self._stream_threads = [t for t in self._stream_threads if t.is_alive()]
+        for entry in self._mailbox.take_batch():
+            if entry[0] == "control":
+                _, slot, kind, info = entry
+                try:
+                    self._stream_control(slot, kind, info, self.clock())
+                except AuthFailedError:
+                    self.auth_failed = True
+        return max(pending, len(self._stream_threads))

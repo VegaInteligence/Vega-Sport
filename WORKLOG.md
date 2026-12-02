@@ -1,3 +1,14 @@
+## Direct PitchAPI | VI-192 | 2 décembre 2026
+
+[Issue Vega Sport](https://linear.app/vegainteligence/issue/VI-192/reduire-le-delai-de-reception-du-direct-pitchapi-dans-vega-sport) · [GitHub #360](https://github.com/VegaInteligence/Vega-Sport/issues/360) · [Mesures et protocole](docs/audits/2026-12-02/preuves/gh360-pitchapi-live-latency/EVIDENCE.md)
+
+- Romain demande de minimiser le délai de réception du direct. L’issue se trouve dans Vega Inteligence, projet Data, avec le label `repo:vega-sport`. La branche de travail locale `perf/pitchapi-live-latency` part de `f857d539ff`.
+- Le collecteur privilégie le SSE sur les matchs commencés. Il sert les rencontres supplémentaires et les clés sans accès SSE en HTTP, à partir de 10 s par match. La disponibilité des données, les quotas, les révisions but/VAR et les périodes d’interruption sont testés.
+- Codex a coordonné et intégré le travail, avec Terra pour les essais indépendants, Astra pour le conseil technique, Opus pour la première implémentation et Fable pour les revues. Le dernier cas signalé, une trame identique portant un horodatage antérieur au REST, a été reproduit puis corrigé. Astra a vérifié la correction en lecture seule.
+- Validation locale sur Python 3.14 et PostgreSQL 18.6. Quatre buts enregistrés avec 0,657 ms de délai médian contre 8,502 s sur la référence. Dix rencontres sur dix ont reçu leur nouveau score. À la fin d’un match, une rencontre en HTTP a pris la place libérée.
+- Le 2 décembre, Romain a autorisé la mise en production. À 15 h 34 UTC, les variables GitHub et la configuration publique sont déjà en mode `pitchapi/public`. La livraison conserve ce service actif. Sol intègre les changements de `main@eabf75917c`, dont les corrections de la PR #362, puis lance la CI et le workflow Deploy. Terra vérifie le fonctionnement réel et Astra suit les dépendances de livraison. L’état de production est consigné dans VI-192.
+- Intégration de #362 : le statut HTTP 401 doit aussi arrêter un flux SSE lorsque le corps est vide ou inconnu. Deux scénarios sur serveur local ont reproduit la régression, puis ont vérifié l’arrêt pour une connexion active et pour une ouverture déjà retirée. Le contrôle public des favoris a repassé ses quatre lectures avant déploiement. PR #363.
+
 # WORKLOG — reprise des 24 critères ouverts de l’audit Vega-Sport (19–20 novembre 2026)
 
 ## Projection de saison, intégration de la PR #219 (2 décembre 2026)

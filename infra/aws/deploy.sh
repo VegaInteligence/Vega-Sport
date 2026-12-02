@@ -1718,7 +1718,7 @@ deploy_live_stack() {
   stack vega-v2-live live.yaml --capabilities CAPABILITY_IAM \
     --parameter-overrides ImageTag="$live_image" ReleaseKey="$live_key" ApiKeyExpires="$expires" \
     LiveProvider="${LIVE_PROVIDER:-}" LiveExposure="${LIVE_EXPOSURE:-off}" \
-    LivePollInterval="${LIVE_POLL_INTERVAL:-15}" LiveMaxRpm="${LIVE_MAX_RPM:-50}" \
+    LivePollInterval="${LIVE_POLL_INTERVAL:-10}" LiveMaxRpm="${LIVE_MAX_RPM:-50}" \
     LiveDailyBudget="${LIVE_DAILY_BUDGET:-4000}" LiveQuotaReserve="${LIVE_QUOTA_RESERVE:-3000}"
   if [ -z "${LIVE_PROVIDER:-}" ]; then
     wait_live_ingestor_stopped

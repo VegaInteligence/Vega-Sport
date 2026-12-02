@@ -37,6 +37,7 @@ MAX_ITEM_BYTES = 380 * 1024
 MAX_TX_BYTES = int(3.5 * 1024 * 1024)
 WATERMARK_FIELDS = frozenset((
     "last_polled_at",
+    "last_stream_open_at",  # fenced dispatch of a push-stream open (its own restart-safe 10 s floor, GH #360)
     "last_contact_at",
     "last_live_contact_at",
     "last_fetched_at",

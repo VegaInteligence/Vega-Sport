@@ -859,7 +859,7 @@ class PitchApiLivePureContractTest(unittest.TestCase):
             "git_dir": "", "target": "abc", "waf_mode": "", "deploy_grants": "3",
             "live_provider": "", "live_exposure": "", "live_poll_interval": "",
             "live_max_rpm": "", "live_daily_budget": "", "live_quota_reserve": "",
-            "deployed_live_provider": "", "deployed_live_exposure": "off", "deployed_live_poll_interval": "15",
+            "deployed_live_provider": "", "deployed_live_exposure": "off", "deployed_live_poll_interval": "10",
             "deployed_live_max_rpm": "50", "deployed_live_daily_budget": "4000", "deployed_live_quota_reserve": "3000",
         }
         # 1. Enabling pitchapi (deployed='' -> desired='pitchapi') routes to 'all'.

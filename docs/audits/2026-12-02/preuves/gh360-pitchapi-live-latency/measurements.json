@@ -1,0 +1,173 @@
+{
+  "date": "2026-12-02",
+  "baseline": "ed32663b5923fa9a99c42668897cc908aa0cfbd2",
+  "candidate_base": "f857d539ffc6738c0346f98a117019102170ba6a",
+  "environment": "local synthetic match data; real daemon, loopback HTTP, PostgreSQL 18.6, in-memory live store/publisher",
+  "poll_before": {
+    "requested": "poll",
+    "entrypoint": "vega.live.ingestor.main",
+    "inputs": "loopback HTTP and isolated PostgreSQL; MemoryStore and MemoryPublisher",
+    "status": 0,
+    "goals": [
+      {
+        "goal": 1,
+        "release_s": 1.0,
+        "commit_lag_ms": 14002.544,
+        "publish_lag_ms": 14002.575
+      },
+      {
+        "goal": 2,
+        "release_s": 4.0,
+        "commit_lag_ms": 11002.439,
+        "publish_lag_ms": 11002.47
+      },
+      {
+        "goal": 3,
+        "release_s": 9.0,
+        "commit_lag_ms": 6002.552,
+        "publish_lag_ms": 6002.583
+      },
+      {
+        "goal": 4,
+        "release_s": 13.0,
+        "commit_lag_ms": 2002.518,
+        "publish_lag_ms": 2002.549
+      }
+    ],
+    "calls": [
+      [
+        "poll",
+        0.019
+      ],
+      [
+        "poll",
+        15.02
+      ]
+    ],
+    "final_score": [
+      4,
+      0
+    ],
+    "revision": 2,
+    "pass": true,
+    "median_commit_ms": 8502.496
+  },
+  "sse_after": {
+    "requested": "stream",
+    "entrypoint": "vega.live.ingestor.main",
+    "inputs": "loopback HTTP and isolated PostgreSQL; MemoryStore and MemoryPublisher",
+    "status": 0,
+    "goals": [
+      {
+        "goal": 1,
+        "release_s": 1.0,
+        "commit_lag_ms": 0.675,
+        "publish_lag_ms": 0.696
+      },
+      {
+        "goal": 2,
+        "release_s": 4.0,
+        "commit_lag_ms": 0.775,
+        "publish_lag_ms": 0.794
+      },
+      {
+        "goal": 3,
+        "release_s": 9.0,
+        "commit_lag_ms": 0.64,
+        "publish_lag_ms": 0.655
+      },
+      {
+        "goal": 4,
+        "release_s": 13.0,
+        "commit_lag_ms": 0.636,
+        "publish_lag_ms": 0.651
+      }
+    ],
+    "calls": [
+      [
+        "stream",
+        0.021
+      ]
+    ],
+    "final_score": [
+      4,
+      0
+    ],
+    "revision": 5,
+    "pass": true,
+    "median_commit_ms": 0.657
+  },
+  "poll_after": {
+    "requested": "poll",
+    "entrypoint": "vega.live.ingestor.main",
+    "inputs": "loopback HTTP and isolated PostgreSQL; MemoryStore and MemoryPublisher",
+    "status": 0,
+    "goals": [
+      {
+        "goal": 1,
+        "release_s": 1.0,
+        "commit_lag_ms": 9002.64,
+        "publish_lag_ms": 9002.665
+      },
+      {
+        "goal": 2,
+        "release_s": 4.0,
+        "commit_lag_ms": 6002.657,
+        "publish_lag_ms": 6002.682
+      },
+      {
+        "goal": 3,
+        "release_s": 9.0,
+        "commit_lag_ms": 1002.627,
+        "publish_lag_ms": 1002.652
+      },
+      {
+        "goal": 4,
+        "release_s": 13.0,
+        "commit_lag_ms": 7005.273,
+        "publish_lag_ms": 7005.291
+      }
+    ],
+    "calls": [
+      [
+        "poll",
+        0.021
+      ],
+      [
+        "poll",
+        10.023
+      ],
+      [
+        "poll",
+        20.025
+      ]
+    ],
+    "final_score": [
+      4,
+      0
+    ],
+    "revision": 3,
+    "pass": true,
+    "median_commit_ms": 6503.965
+  },
+  "slow_sibling_750ms": {
+    "trials": 12,
+    "before_ms": {
+      "median": 750.8377339836443,
+      "p95_nearest_rank": 751.002998003969
+    },
+    "after_ms": {
+      "median": 0.318354504997842,
+      "p95_nearest_rank": 0.6452079978771508
+    }
+  },
+  "ten_matches": {
+    "scores_received": 10,
+    "peak_streams": 8,
+    "served_by_rest": 2,
+    "ninth_open_refused": 0,
+    "requests": 19,
+    "rest_fixture_promoted_after_full_time": true,
+    "passed": true
+  }
+}

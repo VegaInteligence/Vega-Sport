@@ -1,0 +1,183 @@
+"""PitchAPI push streams: reader threads and the mailbox they share with the ingestor's main thread (GH #360 / VI-192).
+
+A reader thread owns exactly one connection. It opens one validated route through PitchClient.open_stream, reads
+bytes, parses SSE (sse.py) and JSON, and posts to the mailbox: an `opened` notice, every snapshot document, and
+one final `failed` or `closed` notice. It never reads or writes PostgreSQL, DynamoDB, leases, quotas or schedules;
+every decision and every write stays on the main thread (pitchapi_adapter.PitchApiLiveAdapter.service_streams).
+
+The mailbox holds at most one waiting frame per stream. If the coordinator is busy, the reader waits for space
+before posting the next change, including a retraction of a just-received goal. Each post wakes the coordinator.
+"""
+
+from collections import deque
+from datetime import datetime, timezone
+import json
+import threading
+import time
+
+from ..pitchapi import STREAM_READ_BYTES, PitchError
+from .sse import SseError, SseParser
+
+MAX_EVENT_BYTES = 4 * 1024 * 1024
+
+
+class StreamSlot:
+    """One stream attempt for one match. The main thread owns everything but the reader's fields below."""
+
+    def __init__(self, sid, key, match, fixture, dispatched_at, *, generation=None):
+        self.sid = sid
+        self.key = key
+        self.match = match
+        self.generation = generation
+        self.fixture = fixture
+        self.dispatched_at = dispatched_at
+        self.dispatched_mono = time.monotonic()
+        self.state = "connecting"
+        self.opened_at = None
+        self.opened_mono = None
+        self.frames = 0  # consumed on the coordinator thread
+        self.received_frames = 0  # accepted by the reader under the mailbox lock
+        self.applied = 0
+        self.last_lease_check_at = None
+        self.last_snapshot_at = None
+        self.last_document = None
+        self.pending_confirmation = None  # (deadline, REST snapshot) while waiting for the push to catch up
+        # Written by the reader thread only (single assignments; read by the main thread for health checks).
+        self.last_byte = time.monotonic()
+        self.keepalives = 0
+        self.bytes = 0
+        self.stop = threading.Event()
+        self.stream = None
+        self.thread = None
+
+    def abort(self):
+        """From the main thread: stop this attempt; a read blocked in the reader returns at once."""
+        self.stop.set()
+        stream = self.stream
+        if stream is not None:
+            stream.abort()
+
+
+class StreamMailbox:
+    def __init__(self, wake):
+        self._space = threading.Condition()
+        self._entries = deque()
+        self._pending = set()
+        self._wake = wake
+
+    def frame(self, slot, doc, received_at, received_mono):
+        with self._space:
+            if slot.stop.is_set():
+                return
+            slot.received_frames += 1
+            while slot.sid in self._pending and not slot.stop.is_set():
+                self._space.wait(timeout=0.1)
+            if slot.stop.is_set():
+                return
+            self._pending.add(slot.sid)
+            self._entries.append(("frame", slot, doc, received_at, received_mono))
+        self._wake.set()
+
+    def control(self, slot, kind, **info):
+        with self._space:
+            self._entries.append(("control", slot, kind, info))
+        self._wake.set()
+
+    def stop_if_no_frame_since(self, slot, frames):
+        """Arbitrate a REST demotion against a frame arriving while the confirmation is being applied."""
+        with self._space:
+            if slot.received_frames != frames or slot.stop.is_set():
+                return False
+            slot.stop.set()
+            self._space.notify_all()
+            return True
+
+    def has_input(self):
+        with self._space:
+            return bool(self._entries)
+
+    def take_batch(self):
+        """Yield one entry at a time so a stop or lost lease leaves unread account notices for close()."""
+        with self._space:
+            size = len(self._entries)
+        for _ in range(size):
+            with self._space:
+                entry = self._entries.popleft()
+                if entry[0] == "frame":
+                    self._pending.discard(entry[1].sid)
+                    self._space.notify_all()
+            yield entry
+
+
+class _Done(Exception):
+    pass
+
+
+def _error_of(value):
+    err = value.get("error") if isinstance(value, dict) else None
+    code = err.get("code") if isinstance(err, dict) else None
+    return PitchError(code if isinstance(code, str) and code else "PROVIDER_ERROR")
+
+
+def run_stream(slot, open_stream, mailbox, *, max_event_bytes=MAX_EVENT_BYTES, read_bytes=STREAM_READ_BYTES):
+    """The reader thread's body: open, read until the end or a stop, post what came and why it ended."""
+    try:
+        stream = open_stream()
+    except PitchError as error:
+        mailbox.control(slot, "failed", error=error)
+        return
+    except Exception:
+        mailbox.control(slot, "failed", error=PitchError("TRANSPORT_ERROR"))
+        return
+    slot.stream = stream
+    mailbox.control(slot, "opened", quota=stream.quota)
+    if slot.stop.is_set():
+        stream.close()
+        mailbox.control(slot, "closed", reason="stopped", error=None, retry=None)
+        return
+    slot.last_byte = time.monotonic()
+    parser = SseParser(max_line_bytes=max_event_bytes, max_event_bytes=max_event_bytes)
+    reason, error = "eof", None
+    try:
+        while not slot.stop.is_set():
+            chunk = stream.read(read_bytes)
+            if not chunk:
+                break
+            got = time.monotonic()
+            slot.last_byte = got
+            slot.bytes += len(chunk)
+            comments = parser.comments
+            events = parser.feed(chunk)
+            slot.keepalives += parser.comments - comments
+            for event in events:
+                if event.event in ("snapshot", "message", "end", "error"):
+                    try:
+                        value = json.loads(event.data) if event.data.strip() else None
+                    except ValueError:
+                        value = None
+                        if event.event == "snapshot":
+                            reason = "invalid_frame"
+                            raise _Done
+                    if event.event == "error" or (isinstance(value, dict) and "error" in value and "data" not in value):
+                        reason, error = "error", _error_of(value)
+                        raise _Done
+                    if event.event == "snapshot" or (isinstance(value, dict) and "data" in value):
+                        # `message` only counts when it carries the documented envelope; an unnamed event of
+                        # anything else is ignored, never taken for a snapshot.
+                        mailbox.frame(slot, value, datetime.now(timezone.utc), got)
+                if event.event == "end":
+                    reason = "end"
+                    raise _Done
+    except _Done:
+        pass
+    except SseError:
+        reason = "oversized"
+    except PitchError as err:
+        reason = "idle_timeout" if err.code == "STREAM_IDLE_TIMEOUT" else "transport_error"
+    except Exception:
+        reason = "transport_error"
+    finally:
+        stream.close()
+    if slot.stop.is_set() and reason in ("eof", "idle_timeout", "transport_error"):
+        reason = "stopped"
+    mailbox.control(slot, "closed", reason=reason, error=error, retry=parser.retry)
