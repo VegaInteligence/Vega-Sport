@@ -606,7 +606,7 @@ class PitchClient:
         else:
             self._sleep(seconds)
 
-    def _request_with_receipt(self, request, timeout, wall_clock):
+    def _request(self, request, timeout, *, wall_clock=None):
         headers = {k: v for k, v in request.header_items()}
         resp = None
         fully_read = False
@@ -621,12 +621,21 @@ class PitchClient:
             )
             # R10-P1-3: stamp header arrival BEFORE resp.read() so slow bodies crossing UTC midnight
             # never attribute previous-day quota headers to the next UTC day!
-            headers_received_at = wall_clock()
-            raw = resp.read(self._max_response_bytes + 1)
+            headers_received_at = (wall_clock or (lambda: datetime.now(timezone.utc)))()
+            try:
+                raw = resp.read(self._max_response_bytes + 1)
+            except (urllib3.exceptions.HTTPError, OSError, TimeoutError):
+                # R11-P1-3: preserve actionable 4xx/5xx status, headers (Retry-After, X-Quota-*), and receipt
+                # when body reading fails or times out (keeping fully_read=False so finally: closes the socket)!
+                if isinstance(getattr(resp, "status", None), int) and resp.status >= 400:
+                    out = (resp.status, resp.headers, b"", headers_received_at)
+                    return out if wall_clock is not None else out[:3]
+                raise
             if len(raw) > self._max_response_bytes:
                 raise PitchError("RESPONSE_TOO_LARGE", received_at=headers_received_at)
             fully_read = True
-            return resp.status, resp.headers, raw, headers_received_at
+            out = (resp.status, resp.headers, raw, headers_received_at)
+            return out if wall_clock is not None else out[:3]
         except urllib3.exceptions.HTTPError as error:
             raise OSError(str(error)) from None
         finally:
@@ -636,10 +645,6 @@ class PitchClient:
                     if getattr(resp, "_connection", None) is not None:
                         resp._connection.close()
                 resp.release_conn()
-
-    def _request(self, request, timeout):
-        status, headers, raw, _ = self._request_with_receipt(request, timeout, lambda: datetime.now(timezone.utc))
-        return status, headers, raw
 
     def fetch(self, endpoint, params=None, *, timeout=None, wall_clock=None):
         if not isinstance(endpoint, str) or not any(
@@ -753,7 +758,7 @@ class PitchClient:
             )
             try:
                 if self._transport == self._request:
-                    status, headers, raw, headers_received_at = self._request_with_receipt(req_obj, req_timeout, _wall)
+                    status, headers, raw, headers_received_at = self._request(req_obj, req_timeout, wall_clock=_wall)
                 else:
                     tr_res = self._transport(req_obj, req_timeout)
                     if len(tr_res) == 4:
@@ -883,6 +888,10 @@ class PitchClient:
                     self._pacer.slow(slowed_interval, RECOVER_AFTER)
             if 500 <= status <= 599:
                 safe_code = "HTTP_SERVER_ERROR"
+            elif status == 401 and code not in known:
+                safe_code = "UNAUTHORIZED"
+            elif status == 429 and code not in known:
+                safe_code = "RATE_LIMIT_EXCEEDED"
             elif status == 403 and code not in known:
                 safe_code = "HTTP_ACCESS_DENIED"
             emit(status, safe_code, request_id)
@@ -893,6 +902,29 @@ class PitchClient:
             if 500 <= status <= 599:
                 raise PitchError(
                     "HTTP_SERVER_ERROR",
+                    status,
+                    shape,
+                    retry_after=raw_retry_after,
+                    quota=quota,
+                    received_at=headers_received_at,
+                    retry_after_at=raw_retry_after_at,
+                )
+            if status == 401:
+                # R11-P1-3: classify HTTP 401 BEFORE INVALID_JSON so bodyless/HTML/timed-out 401s still trigger UNAUTHORIZED!
+                auth_code = code if code in ("UNAUTHORIZED", "SUBSCRIPTION_SUSPENDED") else "UNAUTHORIZED"
+                raise PitchError(
+                    auth_code,
+                    status,
+                    shape,
+                    retry_after=raw_retry_after,
+                    quota=quota,
+                    received_at=headers_received_at,
+                    retry_after_at=raw_retry_after_at,
+                )
+            if status == 429:
+                # R11-P1-3: classify HTTP 429 (after retries, non-daily) BEFORE INVALID_JSON so Retry-After & quota headers apply!
+                raise PitchError(
+                    "RATE_LIMIT_EXCEEDED",
                     status,
                     shape,
                     retry_after=raw_retry_after,

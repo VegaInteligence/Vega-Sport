@@ -1626,14 +1626,25 @@ class PitchApiLiveAdapter(LiveAdapter):
             # No store or transient write error -> fail closed on incoming remaining!
             effective_remaining = remaining
         if effective_remaining is not None and effective_remaining <= self.quota_reserve:
-            # R4-P1-1 / R5-P1-4 / R5-P2-4: derive pause deadline from durable recorded provider_reset_at (when > now),
-            # else incoming reset_at (if > now; explicit 0 is already expired!), else exact next UTC midnight 00:00:00Z!
+            # R4-P1-1 / R5-P1-4 / R5-P2-4 / R11-P1-1: cap stored deadline with min(provider_reset_at, provider_remaining_until)
+            # so a late 200 draining after a noon 429 NEVER widens a 1-hour Retry-After into a midnight embargo!
             rec_rst = recorded.get("provider_reset_at") if isinstance(recorded, dict) else None
-            if isinstance(rec_rst, (int, float)):
-                if rec_rst > now.timestamp():
-                    target = datetime.fromtimestamp(float(rec_rst), tz=timezone.utc)
-                    embargo_reset_at = float(rec_rst)
-                elif reset_at is not None and reset_at > now.timestamp():
+            rec_rem_until = recorded.get("provider_remaining_until") if isinstance(recorded, dict) else None
+            has_rem_until = isinstance(rec_rem_until, (int, float)) and not isinstance(rec_rem_until, bool)
+            has_rec_rst = isinstance(rec_rst, (int, float)) and not isinstance(rec_rst, bool)
+            if has_rec_rst and has_rem_until:
+                eff_rec_deadline = min(float(rec_rst), float(rec_rem_until))
+            elif has_rem_until:
+                eff_rec_deadline = float(rec_rem_until)
+            elif has_rec_rst:
+                eff_rec_deadline = float(rec_rst)
+            else:
+                eff_rec_deadline = None
+            if eff_rec_deadline is not None:
+                if eff_rec_deadline > now.timestamp():
+                    target = datetime.fromtimestamp(eff_rec_deadline, tz=timezone.utc)
+                    embargo_reset_at = eff_rec_deadline
+                elif not has_rem_until and reset_at is not None and reset_at > now.timestamp():
                     target = datetime.fromtimestamp(reset_at, tz=timezone.utc)
                     embargo_reset_at = reset_at
                 else:
@@ -1733,13 +1744,20 @@ class PitchApiLiveAdapter(LiveAdapter):
                 rec_rst = rec.get("provider_reset_at")
                 rec_rem = rec.get("provider_remaining")
                 rec_obs = rec.get("provider_observed_at")
+                rec_rem_until = rec.get("provider_remaining_until")
                 if q_reset_s is not None:
                     cand_rst_ts = receipt.timestamp() + q_reset_s
                     if isinstance(rec_rst, (int, float)) and int(rec_rst) > int(cand_rst_ts) + 60:
                         if isinstance(rec_rem, (int, float)) and rec_rem > self.quota_reserve:
                             return "superseded", rec_rem, None
                         if isinstance(rec_rem, (int, float)) and rec_rem <= self.quota_reserve:
-                            return "exhausted", rec_rem, float(rec_rst)
+                            eff_rst = (
+                                min(float(rec_rst), float(rec_rem_until))
+                                if isinstance(rec_rem_until, (int, float)) and not isinstance(rec_rem_until, bool)
+                                else float(rec_rst)
+                            )
+                            if eff_rst > now.timestamp():
+                                return "exhausted", rec_rem, eff_rst
                     return None, None, None
                 if isinstance(rec_rem, (int, float)) and rec_rem > self.quota_reserve:
                     if day_key > receipt_day:

@@ -3966,10 +3966,11 @@ deploy_live_stack
             cond_rem = ddb_calls[0].get("ConditionExpression", "")
             self.assertIn("provider_reset_at <= :rst", cond_rem, f"R3-P2-3/R4-P1-1d: missing monotonic reset guard: {cond_rem}")
             self.assertIn("attribute_not_exists(provider_remaining)", cond_rem)
+            ddb_calls.clear()
             ds.record_provider_quota(day, remaining=None, reset_at=rst_old, limit=7500, now=base.timestamp())
-            cond_rst = ddb_calls[1].get("ConditionExpression", "")
+            cond_rst = ddb_calls[0].get("ConditionExpression", "")
             self.assertIn("provider_reset_at < :rst_cutoff", cond_rst, f"R3-P2-3/R4-P1-1a: reset-only advance must guard provider_reset_at < :rst_cutoff: {cond_rst}")
-            self.assertIn("REMOVE provider_remaining", ddb_calls[1].get("UpdateExpression", ""))
+            self.assertIn("REMOVE provider_remaining", ddb_calls[0].get("UpdateExpression", ""))
 
             # (c) Durable store holds newer window (remaining=7400, reset_at=rst_new): older-window remaining=50 MUST NOT pause or write embargo!
             st2 = MemoryStore()
@@ -7065,6 +7066,443 @@ echo "TOTAL_STACK_CALLS=$STACK_CALLS"
         rc = run_case(30, 40)
         self.assertEqual(rc.returncode, 0, f"R10-P2-3(c) failed:\n{rc.stdout}\n{rc.stderr}")
         self.assertIn("TOTAL_STACK_CALLS=2", rc.stdout, f"R10-P2-3(c): transient duplicate started before :10 stop (<120s uptime) must NOT suppress Pass 2:\n{rc.stdout}")
+
+    def test_R12_P1_1_late_200_and_delayed_explicit_429_respect_provider_remaining_until(self):
+        from vega.live.model import Fixture
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import MemoryStore, QUOTA_ACCOUNT_KEY
+        from vega.pitchapi import PitchError
+
+        t_pre = datetime(2026, 12, 2, 11, 59, 59, tzinfo=timezone.utc)
+        t_noon = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+        t_drain = datetime(2026, 12, 2, 12, 0, 5, tzinfo=timezone.utc)
+        t_open = datetime(2026, 12, 2, 13, 0, 0, tzinfo=timezone.utc)
+        t_mid = datetime(2026, 12, 3, 0, 0, 0, tzinfo=timezone.utc)
+
+        # (a) Late 200 (headers 11:59:59Z) drained after noon 429 (provider_remaining_until=13:00Z on midnight row)
+        #     MUST NOT extend quota#account embargo to midnight -> cold restart at 13:00Z MUST admit!
+        st1 = MemoryStore()
+        st1.record_provider_quota("2026-12-02", remaining=7000, reset_at=t_mid.timestamp(), limit=10000, now=t_pre.timestamp())
+        clk1 = [t_noon]
+        ad1 = PitchApiLiveAdapter(client=object(), store=st1, clock=lambda: clk1[0], quota_reserve=3000, log=lambda _: None)
+        try:
+            fx = Fixture("m_r12p11a", t_noon - timedelta(minutes=10), "H", "A")
+            err = PitchError("DAILY_QUOTA_EXCEEDED", status=429, retry_after=3600, quota={"remaining": 0, "reset_seconds": None, "limit": 10000})
+            ad1._handle_fetch_error(fx, err, t_noon, received_at=t_noon)
+            # Now drain late 200 OK whose headers arrived at 11:59:59Z!
+            clk1[0] = t_drain
+            ad1._sync_quota_headers({"remaining": 7000, "reset_seconds": int((t_mid - t_pre).total_seconds()), "limit": 10000}, t_drain, received_at=t_pre)
+            acct = st1.get_state(QUOTA_ACCOUNT_KEY) or {}
+            self.assertLessEqual(float(acct.get("provider_paused_until") or 0), t_open.timestamp(), f"R11-P1-1(a): late 200 must NOT extend account embargo to midnight: {acct}")
+            clk1[0] = t_open
+            cold1 = PitchApiLiveAdapter(client=object(), store=st1, clock=lambda: clk1[0], quota_reserve=3000, log=lambda _: None)
+            try:
+                self.assertTrue(cold1._can_admit_call(t_open, check_durable=True), "R11-P1-1(a): cold restart at 13:00Z must admit after late 200!")
+            finally:
+                cold1.close()
+        finally:
+            ad1.close()
+
+        # (b) Delayed explicit-reset 429 (receipt=11:59:59Z, reset_seconds=600 -> 12:09:59Z) drained at 12:00:05Z
+        #     after noon 429 (provider_remaining_until=13:00Z on midnight row) MUST cap newer_exhausted_rst at 13:00Z (NOT midnight)!
+        st2 = MemoryStore()
+        st2.record_provider_quota("2026-12-02", remaining=7000, reset_at=t_mid.timestamp(), limit=10000, now=t_pre.timestamp())
+        clk2 = [t_noon]
+        ad2 = PitchApiLiveAdapter(client=object(), store=st2, clock=lambda: clk2[0], quota_reserve=3000, log=lambda _: None)
+        try:
+            fx = Fixture("m_r12p11b", t_noon - timedelta(minutes=10), "H", "A")
+            err_noon = PitchError("DAILY_QUOTA_EXCEEDED", status=429, retry_after=3600, quota={"remaining": 0, "reset_seconds": None, "limit": 10000})
+            ad2._handle_fetch_error(fx, err_noon, t_noon, received_at=t_noon)
+            clk2[0] = t_drain
+            err_old = PitchError("DAILY_QUOTA_EXCEEDED", status=429, retry_after=None, quota={"remaining": 0, "reset_seconds": 600, "limit": 10000})
+            ad2._handle_fetch_error(fx, err_old, t_drain, received_at=t_pre)
+            acct2 = st2.get_state(QUOTA_ACCOUNT_KEY) or {}
+            self.assertLessEqual(float(acct2.get("provider_paused_until") or 0), t_open.timestamp(), f"R11-P1-1(b): delayed explicit-reset 429 must NOT extend embargo to midnight: {acct2}")
+            self.assertEqual(ad2._daily_paused_until, t_open)
+        finally:
+            ad2.close()
+
+    def test_R12_P1_2_dynamo_quota_out_of_order_windows_lower_remaining_and_equal_remaining_observed_at(self):
+        import re as _re
+        from botocore.exceptions import ClientError
+        from vega.live.model import Fixture
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import DynamoStore
+        from vega.pitchapi import PitchError
+
+        class StatefulQuotaDdb:
+            def __init__(self):
+                self.items = {}
+            def get_item(self, **kw):
+                k = kw["Key"]["match"]["S"]
+                it = self.items.get(k)
+                return {"Item": dict(it)} if it else {}
+            def update_item(self, **kw):
+                k = kw["Key"]["match"]["S"]
+                cur = dict(self.items.get(k) or {"match": {"S": k}})
+                cond = kw.get("ConditionExpression") or ""
+                vals = kw.get("ExpressionAttributeValues") or {}
+                if cond:
+                    def repl(m):
+                        fn, arg = m.group(1), m.group(2)
+                        exists = arg in cur
+                        return "True" if (exists if fn == "attribute_exists" else not exists) else "False"
+                    e = _re.sub(r"(attribute_(?:not_)?exists)\(([a-zA-Z0-9_]+)\)", repl, cond)
+                    for tok in sorted(_re.findall(r":[a-zA-Z0-9_]+", e), key=len, reverse=True):
+                        e = e.replace(tok, repr(float(vals[tok]["N"])))
+                    for attr in ("provider_remaining_until", "provider_observed_at", "provider_paused_until", "provider_reset_at", "provider_remaining", "live_calls"):
+                        if attr in e:
+                            v = cur.get(attr)
+                            nv = float(v["N"]) if isinstance(v, dict) and "N" in v else -1e18
+                            e = _re.sub(rf"\b{attr}\b", repr(nv), e)
+                    e = _re.sub(r"(?<![<>!=])=(?!=)", "==", e)
+                    e = e.replace(" AND ", " and ").replace(" OR ", " or ")
+                    if not bool(eval(e, {"__builtins__": {}}, {})):
+                        raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+                expr = kw["UpdateExpression"]
+                set_part, _, rem_part = expr.partition(" REMOVE ")
+                if set_part.startswith("SET "):
+                    for assign in set_part[4:].split(","):
+                        lhs, rhs = [p.strip() for p in assign.split("=", 1)]
+                        cur[lhs] = vals[rhs]
+                if rem_part:
+                    for attr in [p.strip() for p in rem_part.split(",") if p.strip()]:
+                        cur.pop(attr, None)
+                self.items[k] = cur
+                return {"Attributes": dict(cur)}
+
+        t0 = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+        # (a) Out-of-order strictly newer explicit reset window (12:00:02Z rem=7000 rst=12:30Z -> 12:00:01Z rem=2999 rst=18:00Z)
+        ds_a = DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=StatefulQuotaDdb())
+        ds_a.record_provider_quota("2026-12-02", remaining=7000, reset_at=(t0 + timedelta(minutes=30)).timestamp(), limit=10000, now=(t0 + timedelta(seconds=2)).timestamp())
+        out_a = ds_a.record_provider_quota("2026-12-02", remaining=2999, reset_at=(t0 + timedelta(hours=6)).timestamp(), limit=10000, now=(t0 + timedelta(seconds=1)).timestamp())
+        self.assertEqual(out_a.get("provider_remaining"), 2999, f"R11-P1-2(a): DynamoStore must NOT veto strictly newer explicit reset window: {out_a}")
+        self.assertEqual(out_a.get("provider_reset_at"), int((t0 + timedelta(hours=6)).timestamp()))
+        self.assertGreaterEqual(float(out_a.get("provider_observed_at") or 0), (t0 + timedelta(seconds=2)).timestamp())
+
+        # (b) Out-of-order concurrent same-window lower remaining (t+0.120s rem=3001 -> t+0.100s rem=3000)
+        ds_b = DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=StatefulQuotaDdb())
+        rst_b = datetime(2026, 12, 3, 0, 0, 0, tzinfo=timezone.utc).timestamp()
+        ds_b.record_provider_quota("2026-12-02", remaining=3001, reset_at=rst_b, limit=10000, now=t0.timestamp() + 0.120)
+        out_b = ds_b.record_provider_quota("2026-12-02", remaining=3000, reset_at=rst_b, limit=10000, now=t0.timestamp() + 0.100)
+        self.assertEqual(out_b.get("provider_remaining"), 3000, f"R11-P1-2(b): DynamoStore must NOT veto out-of-order same-window lower remaining: {out_b}")
+        self.assertAlmostEqual(float(out_b.get("provider_observed_at") or 0), t0.timestamp() + 0.120, places=3)
+
+        # (c) Two 200s reporting identical remaining=7000 at 11:59:58Z & 12:00:02Z advance provider_observed_at -> suppresses delayed 12:00:00Z reset-less 429!
+        ds_c = DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=StatefulQuotaDdb())
+        ds_c.record_provider_quota("2026-12-02", remaining=7000, reset_at=rst_b, limit=10000, now=(t0 - timedelta(seconds=2)).timestamp())
+        out_c = ds_c.record_provider_quota("2026-12-02", remaining=7000, reset_at=rst_b, limit=10000, now=(t0 + timedelta(seconds=2)).timestamp())
+        self.assertAlmostEqual(float(out_c.get("provider_observed_at") or 0), (t0 + timedelta(seconds=2)).timestamp(), places=3, msg=f"R11-P1-2(c): equal remaining must advance provider_observed_at: {out_c}")
+        ad_c = PitchApiLiveAdapter(client=object(), store=ds_c, clock=lambda: t0 + timedelta(seconds=5), quota_reserve=3000, log=lambda _: None)
+        try:
+            fx = Fixture("m_r12p12c", t0 - timedelta(minutes=10), "H", "A")
+            err = PitchError("DAILY_QUOTA_EXCEEDED", status=429, retry_after=86400, quota={"remaining": 0, "reset_seconds": None, "limit": 10000})
+            ad_c._handle_fetch_error(fx, err, t0 + timedelta(seconds=5), received_at=t0)
+            self.assertIsNone(ad_c._daily_paused_until, f"R11-P1-2(c): DynamoStore equal-remaining advance must supersede delayed noon 429: {ad_c._daily_paused_until}")
+        finally:
+            ad_c.close()
+
+    def test_R12_P1_3_rest_fetch_preserves_401_and_429_headers_on_body_timeout_and_empty_body(self):
+        from vega.live.model import Fixture
+        from vega.live.pitchapi_adapter import AuthFailedError, PitchApiLiveAdapter
+        from vega.live.store import MemoryStore
+        from vega.pitchapi import PitchClient, PitchError
+
+        t_hdr = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+        t_after = datetime(2026, 12, 2, 12, 0, 2, tzinfo=timezone.utc)
+
+        def make_timeout_body_client(clk, status, headers):
+            closed = []
+            class FakePool:
+                def request(self, *a, **kw):
+                    class Resp:
+                        def __init__(self):
+                            self.status = status
+                            self.headers = dict(headers)
+                        def read(self, n):
+                            clk[0] = t_after
+                            raise TimeoutError("body read timeout")
+                        def close(self):
+                            closed.append("close")
+                        def release_conn(self):
+                            closed.append("release")
+                    return Resp()
+                def clear(self):
+                    pass
+            c = PitchClient("pk_live_" + "a" * 32, retries=0, interval=0.0)
+            c._pool = FakePool()
+            return c, closed
+
+        # (a) 401 headers arrive, then resp.read() times out -> UNAUTHORIZED + auth_failed=True + socket closed!
+        clk1 = [t_hdr]
+        c1, closed1 = make_timeout_body_client(clk1, 401, {"Content-Type": "application/json"})
+        ad1 = PitchApiLiveAdapter(client=c1, store=MemoryStore(), clock=lambda: clk1[0], quota_reserve=3000, log=lambda _: None)
+        try:
+            fx = Fixture("m_r12p13", t_hdr - timedelta(minutes=10), "H", "A")
+            with self.assertRaises(AuthFailedError):
+                ad1.poll(fx)
+            self.assertTrue(ad1.auth_failed, "R11-P1-3(a): 401 with body timeout must set auth_failed=True")
+            self.assertIn("close", closed1, "R11-P1-3(a): unread socket must be closed on body timeout")
+        finally:
+            ad1.close()
+
+        # (b) 429 headers arrive (Retry-After: 3600, X-Quota-Remaining: 0), then resp.read() times out -> RATE_LIMIT_EXCEEDED + embargo!
+        clk2 = [t_hdr]
+        c2, closed2 = make_timeout_body_client(clk2, 429, {"Retry-After": "3600", "X-Quota-Remaining": "0", "X-Quota-Limit": "10000"})
+        st2 = MemoryStore()
+        ad2 = PitchApiLiveAdapter(client=c2, store=st2, clock=lambda: clk2[0], quota_reserve=3000, log=lambda _: None)
+        try:
+            fx = Fixture("m_r12p13", t_hdr - timedelta(minutes=10), "H", "A")
+            ad2.poll(fx)
+            self.assertEqual(ad2._embargo_until, t_hdr + timedelta(seconds=3600), f"R11-P1-3(b): 429 body timeout must preserve Retry-After embargo: {ad2._embargo_until}")
+            self.assertIn("close", closed2)
+        finally:
+            ad2.close()
+
+        # (c) Bodyless / HTML 401 and 429 classify as UNAUTHORIZED / RATE_LIMIT_EXCEEDED (NOT INVALID_JSON)!
+        c401 = PitchClient("pk_live_" + "a" * 32, retries=0, interval=0.0, transport=lambda r, t: (401, {"Content-Type": "text/html"}, b"<html>denied</html>"))
+        with self.assertRaises(PitchError) as ctx401:
+            c401.fetch("/matches/m_r12p13/live", wall_clock=lambda: t_hdr)
+        self.assertEqual(ctx401.exception.code, "UNAUTHORIZED")
+
+        c429 = PitchClient("pk_live_" + "a" * 32, retries=0, interval=0.0, transport=lambda r, t: (429, {"Retry-After": "120"}, b""))
+        with self.assertRaises(PitchError) as ctx429:
+            c429.fetch("/matches/m_r12p13/live", wall_clock=lambda: t_hdr)
+        self.assertEqual(ctx429.exception.code, "RATE_LIMIT_EXCEEDED")
+        self.assertEqual(ctx429.exception.retry_after, 120.0)
+
+    def test_R12_P2_1_record_provider_embargo_preserves_fractional_paused_until_across_cold_restart(self):
+        from botocore.exceptions import ClientError
+        from vega.live.model import Fixture
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import DynamoStore, MemoryStore, QUOTA_ACCOUNT_KEY
+        from vega.pitchapi import PitchError
+
+        t_429 = datetime(2026, 12, 2, 23, 59, 58, 800000, tzinfo=timezone.utc)
+        t_early = datetime(2026, 12, 3, 0, 0, 0, 100000, tzinfo=timezone.utc)
+        t_after = datetime(2026, 12, 3, 0, 0, 0, 900000, tzinfo=timezone.utc)
+
+        class EmbargoDdb:
+            def __init__(self):
+                self.items = {}
+            def get_item(self, **kw):
+                it = self.items.get(kw["Key"]["match"]["S"])
+                return {"Item": dict(it)} if it else {}
+            def update_item(self, **kw):
+                k = kw["Key"]["match"]["S"]
+                cur = dict(self.items.get(k) or {"match": {"S": k}})
+                vals = kw.get("ExpressionAttributeValues") or {}
+                cond = kw.get("ConditionExpression") or ""
+                if "provider_paused_until < :until" in cond and "provider_paused_until" in cur:
+                    if float(cur["provider_paused_until"]["N"]) >= float(vals[":until"]["N"]):
+                        raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+                expr = kw["UpdateExpression"]
+                set_part, _, _ = expr.partition(" REMOVE ")
+                if set_part.startswith("SET "):
+                    for assign in set_part[4:].split(","):
+                        lhs, rhs = [p.strip() for p in assign.split("=", 1)]
+                        cur[lhs] = vals[rhs]
+                self.items[k] = cur
+                return {"Attributes": dict(cur)}
+
+        for label, st in (("memory", MemoryStore()), ("dynamo", DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=EmbargoDdb()))):
+            ad = PitchApiLiveAdapter(client=object(), store=st, clock=lambda: t_429, quota_reserve=3000, log=lambda _: None)
+            try:
+                fx = Fixture("m_r12p21", t_429 - timedelta(minutes=10), "H", "A")
+                err = PitchError("DAILY_QUOTA_EXCEEDED", status=429, retry_after=2, quota={"remaining": 0, "reset_seconds": None, "limit": 10000})
+                ad._handle_fetch_error(fx, err, t_429, received_at=t_429)
+                acct = st.get_state(QUOTA_ACCOUNT_KEY) or {}
+                self.assertAlmostEqual(float(acct.get("provider_paused_until") or 0), t_429.timestamp() + 2.0, places=3, msg=f"R11-P2-1({label}): fractional paused_until must not be truncated: {acct}")
+                # Cold restart at 00:00:00.100Z MUST still be blocked (700ms before 00:00:00.800Z expiry)!
+                cold = PitchApiLiveAdapter(client=object(), store=st, clock=lambda: t_early, quota_reserve=3000, log=lambda _: None)
+                try:
+                    self.assertFalse(cold._can_admit_call(t_early, check_durable=True), f"R11-P2-1({label}): cold restart must NOT admit 700ms early!")
+                    self.assertTrue(cold._can_admit_call(t_after, check_durable=True), f"R11-P2-1({label}): cold restart must admit after 00:00:00.800Z!")
+                finally:
+                    cold.close()
+            finally:
+                ad.close()
+
+    def test_R12_P2_2_deploy_refreshes_running_post_pass1_and_requires_65s_lease_margin(self):
+        import json as _json
+        import subprocess
+        repo = ROOT.parent
+
+        def run_case(old_stopped_ago_s, pre_running_ago_s, post_running_ago_s):
+            now_val = time.time()
+            stopped_payload = _json.dumps({
+                "tasks": [{
+                    "taskArn": "arn:aws:ecs:us-east-2:123:task/vega-v2/old-10",
+                    "taskDefinitionArn": "arn:aws:ecs:us-east-2:123:task-definition/vega-v2-live:10",
+                    "lastStatus": "STOPPED",
+                    "stoppedAt": now_val - old_stopped_ago_s,
+                }],
+                "failures": [],
+            })
+            def make_run_json(ago):
+                if ago is None:
+                    return ""
+                return _json.dumps({
+                    "tasks": [{
+                        "taskArn": "arn:aws:ecs:us-east-2:123:task/vega-v2/cur-11",
+                        "taskDefinitionArn": "arn:aws:ecs:us-east-2:123:task-definition/vega-v2-live:11",
+                        "lastStatus": "RUNNING",
+                        "startedAt": now_val - ago,
+                    }],
+                    "failures": [],
+                })
+            harness = r'''
+set -euo pipefail
+STACK_CALLS=0
+AWS_CODE="" AWS_OUT="" AWS_ERROR=""
+call() {
+  AWS_CODE="" AWS_ERROR="" AWS_OUT=""
+  if [[ "$1 $2" == "cloudformation describe-stacks" ]]; then
+    if [[ "$*" == *"ApiKeyExpires"* ]]; then AWS_OUT="9999999999"; return 0; fi
+    if [[ "$*" == *"ImageTag"* ]]; then AWS_OUT="sameimg"; return 0; fi
+    if [[ "$*" == *"LiveProvider"* ]]; then AWS_OUT="pitchapi"; return 0; fi
+    if [[ "$*" == *"LiveExposure"* ]]; then AWS_OUT="off"; return 0; fi
+    if [[ "$*" == *"LivePollInterval"* ]]; then AWS_OUT="10"; return 0; fi
+    if [[ "$*" == *"LiveMaxRpm"* ]]; then AWS_OUT="50"; return 0; fi
+    if [[ "$*" == *"LiveDailyBudget"* ]]; then AWS_OUT="4000"; return 0; fi
+    if [[ "$*" == *"LiveQuotaReserve"* ]]; then AWS_OUT="3000"; return 0; fi
+    if [[ "$*" == *"LiveStream"* ]]; then AWS_OUT="auto"; return 0; fi
+    if [[ "$*" == *"LiveRolloverAt"* ]]; then AWS_OUT=""; return 0; fi
+    if [[ "$*" == *"IngestorTaskDefinition"* ]]; then AWS_OUT="arn:aws:ecs:us-east-2:123:task-definition/vega-v2-live:11"; return 0; fi
+    return 0
+  fi
+  if [[ "$1 $2" == "ecs list-tasks" ]]; then
+    if [[ "$*" == *"STOPPED"* ]]; then AWS_OUT="arn:aws:ecs:us-east-2:123:task/vega-v2/old-10"; return 0; fi
+    if [ "$STACK_CALLS" -eq 0 ]; then
+      if [ -n "${PRE_RUNNING_JSON:-}" ]; then AWS_OUT="arn:aws:ecs:us-east-2:123:task/vega-v2/cur-11"; else AWS_OUT="None"; fi
+    else
+      if [ -n "${POST_RUNNING_JSON:-}" ]; then AWS_OUT="arn:aws:ecs:us-east-2:123:task/vega-v2/cur-11"; else AWS_OUT="None"; fi
+    fi
+    return 0
+  fi
+  if [[ "$1 $2" == "ecs describe-tasks" ]]; then
+    if [[ "$*" == *"cur-11"* ]]; then
+      if [ "$STACK_CALLS" -eq 0 ]; then AWS_OUT="$PRE_RUNNING_JSON"; else AWS_OUT="$POST_RUNNING_JSON"; fi
+    else
+      AWS_OUT="$STOPPED_JSON"
+    fi
+    return 0
+  fi
+  return 0
+}
+prebuilt_package() { echo "/tmp/live-fake.zip"; return 0; }
+upload_release() { :; }
+wait_live_ingestor_stopped() { :; }
+stack() { STACK_CALLS=$((STACK_CALLS + 1)); echo "STACK_CALL_$STACK_CALLS: $*"; }
+IMAGE=sameimg LIVE_PROVIDER=pitchapi LIVE_STREAM=auto
+eval "$(awk '/^live_param\(\) \{/,/^\}/' infra/aws/deploy.sh)"
+eval "$(awk '/^live_output\(\) \{/,/^\}/' infra/aws/deploy.sh)"
+eval "$(awk '/^deploy_live_stack\(\) \{/,/^\}/' infra/aws/deploy.sh)"
+deploy_live_stack
+echo "TOTAL_STACK_CALLS=$STACK_CALLS"
+'''
+            env = dict(
+                os.environ,
+                PRE_RUNNING_JSON=make_run_json(pre_running_ago_s),
+                POST_RUNNING_JSON=make_run_json(post_running_ago_s),
+                STOPPED_JSON=stopped_payload,
+            )
+            return subprocess.run(["bash", "-c", harness], cwd=repo, env=env, capture_output=True, text=True, timeout=15)
+
+        # (a) :11 was RUNNING before Pass 1 (started 200s ago) and EXITED during Pass 1 (post_running=None) -> MUST trigger Pass 2!
+        ra = run_case(300, 200, None)
+        self.assertEqual(ra.returncode, 0, f"R11-P2-2(a) failed:\n{ra.stdout}\n{ra.stderr}")
+        self.assertIn("TOTAL_STACK_CALLS=2", ra.stdout, f"R11-P2-2(a): task exiting during Pass 1 must NOT suppress Pass 2:\n{ra.stdout}")
+
+        # (b) :10 crashed 10s ago (60s lease still live); :11 started 5s ago (<=65s past :10 stop, uptime <120s) -> MUST trigger Pass 2!
+        rb = run_case(10, 5, 5)
+        self.assertEqual(rb.returncode, 0, f"R11-P2-2(b) failed:\n{rb.stdout}\n{rb.stderr}")
+        self.assertIn("TOTAL_STACK_CALLS=2", rb.stdout, f"R11-P2-2(b): task started within 65s lease TTL of :10 stop must NOT suppress Pass 2:\n{rb.stdout}")
+
+        # (c) :10 stopped 100s ago; :11 started 20s ago (80s > 65s past :10 stop, zero STOPPING) -> cleanly suppresses Pass 2!
+        rc = run_case(100, 20, 20)
+        self.assertEqual(rc.returncode, 0, f"R11-P2-2(c) failed:\n{rc.stdout}\n{rc.stderr}")
+        self.assertIn("TOTAL_STACK_CALLS=1", rc.stdout, f"R11-P2-2(c): healthy :11 started >65s after :10 stop should suppress Pass 2:\n{rc.stdout}")
+
+    def test_R12_P2_3_deploy_old_stopped_missing_stopped_at_redescribes_and_triggers_recovery(self):
+        import json as _json
+        import subprocess
+        repo = ROOT.parent
+
+        def run_case(second_describe_stopped_at):
+            first_payload = _json.dumps({
+                "tasks": [{
+                    "taskArn": "arn:aws:ecs:us-east-2:123:task/vega-v2/old-10-missing",
+                    "taskDefinitionArn": "arn:aws:ecs:us-east-2:123:task-definition/vega-v2-live:10",
+                    "lastStatus": "STOPPED",
+                }],
+                "failures": [],
+            })
+            second_task = {
+                "taskArn": "arn:aws:ecs:us-east-2:123:task/vega-v2/old-10-missing",
+                "taskDefinitionArn": "arn:aws:ecs:us-east-2:123:task-definition/vega-v2-live:10",
+                "lastStatus": "STOPPED",
+            }
+            if second_describe_stopped_at is not None:
+                second_task["stoppedAt"] = second_describe_stopped_at
+            second_payload = _json.dumps({"tasks": [second_task], "failures": []})
+            harness = r'''
+set -euo pipefail
+STACK_CALLS=0
+DESC_CALLS=0
+AWS_CODE="" AWS_OUT="" AWS_ERROR=""
+call() {
+  AWS_CODE="" AWS_ERROR="" AWS_OUT=""
+  if [[ "$1 $2" == "cloudformation describe-stacks" ]]; then
+    if [[ "$*" == *"ApiKeyExpires"* ]]; then AWS_OUT="9999999999"; return 0; fi
+    if [[ "$*" == *"ImageTag"* ]]; then AWS_OUT="sameimg"; return 0; fi
+    if [[ "$*" == *"LiveProvider"* ]]; then AWS_OUT="pitchapi"; return 0; fi
+    if [[ "$*" == *"LiveExposure"* ]]; then AWS_OUT="off"; return 0; fi
+    if [[ "$*" == *"LivePollInterval"* ]]; then AWS_OUT="10"; return 0; fi
+    if [[ "$*" == *"LiveMaxRpm"* ]]; then AWS_OUT="50"; return 0; fi
+    if [[ "$*" == *"LiveDailyBudget"* ]]; then AWS_OUT="4000"; return 0; fi
+    if [[ "$*" == *"LiveQuotaReserve"* ]]; then AWS_OUT="3000"; return 0; fi
+    if [[ "$*" == *"LiveStream"* ]]; then AWS_OUT="auto"; return 0; fi
+    if [[ "$*" == *"LiveRolloverAt"* ]]; then AWS_OUT=""; return 0; fi
+    if [[ "$*" == *"IngestorTaskDefinition"* ]]; then AWS_OUT="arn:aws:ecs:us-east-2:123:task-definition/vega-v2-live:11"; return 0; fi
+    return 0
+  fi
+  if [[ "$1 $2" == "ecs list-tasks" ]]; then
+    if [[ "$*" == *"STOPPED"* ]]; then AWS_OUT="arn:aws:ecs:us-east-2:123:task/vega-v2/old-10-missing"; return 0; fi
+    AWS_OUT="None"; return 0
+  fi
+  if [[ "$1 $2" == "ecs describe-tasks" ]]; then
+    DESC_CALLS=$((DESC_CALLS + 1))
+    if [ "$DESC_CALLS" -eq 1 ]; then AWS_OUT="$FIRST_JSON"; else AWS_OUT="$SECOND_JSON"; fi
+    return 0
+  fi
+  return 0
+}
+prebuilt_package() { echo "/tmp/live-fake.zip"; return 0; }
+upload_release() { :; }
+wait_live_ingestor_stopped() { :; }
+stack() { STACK_CALLS=$((STACK_CALLS + 1)); echo "STACK_CALL_$STACK_CALLS: $*"; }
+IMAGE=sameimg LIVE_PROVIDER=pitchapi LIVE_STREAM=auto
+eval "$(awk '/^live_param\(\) \{/,/^\}/' infra/aws/deploy.sh)"
+eval "$(awk '/^live_output\(\) \{/,/^\}/' infra/aws/deploy.sh)"
+eval "$(awk '/^deploy_live_stack\(\) \{/,/^\}/' infra/aws/deploy.sh)"
+deploy_live_stack
+echo "DESC_CALLS=$DESC_CALLS TOTAL_STACK_CALLS=$STACK_CALLS"
+'''
+            env = dict(os.environ, FIRST_JSON=first_payload, SECOND_JSON=second_payload)
+            return subprocess.run(["bash", "-c", harness], cwd=repo, env=env, capture_output=True, text=True, timeout=15)
+
+        # (a) Missing stoppedAt persists across single re-describe -> treats as stopping -> schedules Pass 2!
+        ra = run_case(None)
+        self.assertEqual(ra.returncode, 0, f"R11-P2-3(a) failed:\n{ra.stdout}\n{ra.stderr}")
+        self.assertIn("DESC_CALLS=2", ra.stdout, f"R11-P2-3(a): expected single re-describe:\n{ra.stdout}")
+        self.assertIn("TOTAL_STACK_CALLS=2", ra.stdout, f"R11-P2-3(a): unresolved stoppedAt must trigger Pass 2 recovery:\n{ra.stdout}")
+
+        # (b) Re-describe resolves old stoppedAt = now - 1500 (>900s old) -> no spurious Pass 2!
+        rb = run_case(time.time() - 1500)
+        self.assertEqual(rb.returncode, 0, f"R11-P2-3(b) failed:\n{rb.stdout}\n{rb.stderr}")
+        self.assertIn("DESC_CALLS=2", rb.stdout)
+        self.assertIn("TOTAL_STACK_CALLS=1", rb.stdout, f"R11-P2-3(b): resolved >900s stoppedAt should not trigger spurious Pass 2:\n{rb.stdout}")
 
 
 if __name__ == "__main__":
