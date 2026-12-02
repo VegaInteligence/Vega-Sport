@@ -1256,6 +1256,14 @@ login_params=(/vega/v2/password-collect /vega/v2/password-calc /vega/v2/password
 TZ=UTC logins_revision "$desired_account" "$desired_panna" "${login_params[@]}"
 DIGEST=$(sha256 infra/aws/worker.yaml)
 worker=(ArchiveSourcesBucket="$ARCHIVES" OddsApiKeyParameter="$ODDS" SecretsRevision="$SECRETS" TemplateDigest="$DIGEST" ${account_on[@]+"${account_on[@]}"} ${panna_on[@]+"${panna_on[@]}"})
+# Only pass PannaScheduleState when explicitly overridden or when the deployed/target schedule is ENABLED;
+# otherwise worker.yaml's Default: DISABLED applies without touching Panna parameters when Panna is absent.
+panna_sched_stop=()
+panna_sched_target=()
+if [ -n "${PANNA_SCHEDULE_STATE:-}" ] || [ "${CUR_PANNA_SCHEDULE:-}" = ENABLED ] || [ "${PANNA_SCHEDULE:-DISABLED}" = ENABLED ]; then
+  panna_sched_stop=(PannaScheduleState=DISABLED)
+  panna_sched_target=(PannaScheduleState="$PANNA_SCHEDULE")
+fi
 
 echo "== 3. Worker image (linux/arm64) of commit $TAG"
 IMAGE=$(python3 infra/aws/image_identity.py) || { echo "deploy: the worker image's identity could not be computed: nothing is stopped" >&2; exit 1; }
@@ -1264,7 +1272,7 @@ if [ "$REPO" = absent ] && [ -z "$WORKER_STACK" ]; then
   echo "a first install: the worker stack creates the repository and the buckets, the worker and the backfill at 0"
   hold_state
   stack vega-v2-worker worker.yaml --capabilities CAPABILITY_IAM \
-    --parameter-overrides ImageTag="$IMAGE" TaskImageTag="$IMAGE" DesiredCount=0 BackfillDesiredCount=0 PannaScheduleState=DISABLED "${worker[@]}"
+    --parameter-overrides ImageTag="$IMAGE" TaskImageTag="$IMAGE" DesiredCount=0 BackfillDesiredCount=0 ${panna_sched_stop[@]+"${panna_sched_stop[@]}"} "${worker[@]}"
   FRESH=true
 elif [ "$REPO" = absent ]; then
   echo "deploy: the repository vega-v2-worker does not exist while the stack vega-v2-worker does: the owner recreates it (infra/aws/README.md); nothing is stopped" >&2
@@ -1661,7 +1669,7 @@ if [ "$STOP" = true ]; then
   fi
   echo "deploy: disabling vega-v2-panna-daily schedule before blocking migrations (was ${CUR_PANNA_SCHEDULE:-DISABLED}, target $PANNA_SCHEDULE)"
   stack vega-v2-worker worker.yaml --capabilities CAPABILITY_IAM \
-    --parameter-overrides ImageTag="$IMAGE" TaskImageTag="$IMAGE" DesiredCount=0 BackfillDesiredCount=0 PannaScheduleState=DISABLED "${worker[@]}"
+    --parameter-overrides ImageTag="$IMAGE" TaskImageTag="$IMAGE" DesiredCount=0 BackfillDesiredCount=0 ${panna_sched_stop[@]+"${panna_sched_stop[@]}"} "${worker[@]}"
   quiesce_daily_tasks
   quiesce_panna_sync_tasks
   if [ "$FRESH" = false ]; then
@@ -1676,7 +1684,7 @@ fi
 echo "== 5. Worker: $COUNT task(s); backfill: $BACKFILL task(s); panna schedule: $PANNA_SCHEDULE, on image $IMAGE"
 hold_state
 stack vega-v2-worker worker.yaml --capabilities CAPABILITY_IAM \
-  --parameter-overrides ImageTag="$IMAGE" TaskImageTag="$IMAGE" DesiredCount="$COUNT" BackfillDesiredCount="$BACKFILL" PannaScheduleState="$PANNA_SCHEDULE" "${worker[@]}"
+  --parameter-overrides ImageTag="$IMAGE" TaskImageTag="$IMAGE" DesiredCount="$COUNT" BackfillDesiredCount="$BACKFILL" ${panna_sched_target[@]+"${panna_sched_target[@]}"} "${worker[@]}"
 set_state phase=running before= changed=false unsafe=false
 fi
 deploy_live_stack() {
@@ -1833,6 +1841,10 @@ watch_worker=true; [ "$COUNT" = 0 ] && watch_worker=false
 watch_backfill=true; [ "$BACKFILL" = 0 ] && watch_backfill=false
 watch_live=false; [ -n "${LIVE_PROVIDER:-}" ] && watch_live=true
 watch_panna_sync=false; [ "${PANNA_SCHEDULE:-DISABLED}" = ENABLED ] && watch_panna_sync=true
+panna_sync_on=()
+if [ -n "${PANNA_SCHEDULE_STATE:-}" ] || [ "${CUR_PANNA_SCHEDULE:-}" = ENABLED ] || [ "$watch_panna_sync" = true ]; then
+  panna_sync_on=(WatchPannaSync="$watch_panna_sync")
+fi
 dist_id=$(output vega-v2-api DistributionId)
 # Wave 2: deploy independent post-API stacks in parallel (edge-logs + alerts + alerts-edge; hold_state done in parent).
 wave2_dir=$(mktemp -d)
@@ -1850,8 +1862,8 @@ fi
 (
   trap - EXIT INT TERM HUP
   echo "== 10. Alerts: topic vega-v2-alerts and its alarms (here and in us-east-1)"
-stack vega-v2-alerts alerts.yaml --parameter-overrides AlertEmail="$alert_email" AlertEmail2="$alert_email2" WatchWorker="$watch_worker" WatchBackfill="$watch_backfill" WatchLive="$watch_live" WatchPannaSync="$watch_panna_sync" \
-  ${account_on[@]+"${account_on[@]}"} ${panna_on[@]+"${panna_on[@]}"}
+stack vega-v2-alerts alerts.yaml --parameter-overrides AlertEmail="$alert_email" AlertEmail2="$alert_email2" WatchWorker="$watch_worker" WatchBackfill="$watch_backfill" WatchLive="$watch_live" \
+  ${account_on[@]+"${account_on[@]}"} ${panna_on[@]+"${panna_on[@]}"} ${panna_sync_on[@]+"${panna_sync_on[@]}"}
 ) >"$wave2_dir/alerts.out" 2>"$wave2_dir/alerts.err" &
 pid_alerts=$!
 BG_PIDS+=("$pid_alerts")

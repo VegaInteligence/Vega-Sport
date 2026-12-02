@@ -2429,8 +2429,9 @@ class DeployFlowTest(unittest.TestCase):
         and honors explicit PANNA_SCHEDULE_STATE=DISABLED overrides."""
         first = self.deployed()
         self.assert_done(first)
-        self.assertEqual(first.state["stacks"]["vega-v2-worker"]["parameters"]["PannaScheduleState"], "DISABLED")
-        self.assertEqual(first.state["stacks"]["vega-v2-alerts"]["parameters"]["WatchPannaSync"], "false")
+        # Default deploy without PANNA_SCHEDULE_STATE leaves PannaScheduleState/WatchPannaSync at template defaults (DISABLED/false).
+        self.assertIn(first.state["stacks"]["vega-v2-worker"]["parameters"].get("PannaScheduleState", ""), ("", "DISABLED"))
+        self.assertIn(first.state["stacks"]["vega-v2-alerts"]["parameters"].get("WatchPannaSync", ""), ("", "false"))
 
         # 1. Invalid PANNA_SCHEDULE_STATE fails fast BEFORE any AWS call.
         bad = self.deploy(first.state, {"PANNA_SCHEDULE_STATE": "MAYBE"})

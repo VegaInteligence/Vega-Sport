@@ -612,11 +612,12 @@ class AlarmsOfGH204Test(unittest.TestCase):
         self.assertTrue(cw_matches(panna_pat, '{"event": "sync_complete", "at": "2026-12-02T16:12:00+00:00", "status": "ok", "errors": 0}'))
         self.assertFalse(cw_matches(panna_pat, '{"event": "sync_complete", "at": "2026-12-02T16:12:00+00:00", "status": "partial", "errors": 1}'))
         self.assertFalse(cw_matches(panna_pat, '{"event": "sync_start", "status": "ok"}'))
-        # deploy.sh wires WatchPannaSync to alerts.yaml.
+        # deploy.sh wires WatchPannaSync to alerts.yaml conditionally (panna_sync_on array) without perturbing default deploys.
         self.assertIn("WatchPannaSync:", self.alerts)
         self.assertIn("PannaSync: !Equals [!Ref WatchPannaSync, 'true']", self.alerts)
-        line = one(r"^(stack vega-v2-alerts alerts\.yaml [^\n]*)$", self.deploy, "alerts stack deployed")
-        self.assertIn('WatchPannaSync="$watch_panna_sync"', line)
+        self.assertIn('panna_sync_on=(WatchPannaSync="$watch_panna_sync")', self.deploy)
+        alerts_call = one(r"(stack vega-v2-alerts alerts\.yaml [^\n]*\n[^\n]*)", self.deploy, "alerts stack deployed")
+        self.assertIn('${panna_sync_on[@]+"${panna_sync_on[@]}"}', alerts_call)
 
     def test_GH348_live_ingestor_alarms_split_launch_crash_scheduler_and_freshness(self):
         # Split ECS launch vs crash rules (normal exitCode 0 excluded from crash rule!).
