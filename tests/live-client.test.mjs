@@ -1,9 +1,34 @@
 // The site's live client (doc "Live"): the full state, the broadcast revisions applied to
 // it in order (a gap reloads, a correction replaces), the hand-over to core, and the
 // AppSync Events WebSocket handshake.
+//
+// Stage 1C failure modes and expected outcomes (written before the implementation):
+//  L1 Synthetic match IDs with 7..10 digits (m_v1234567..m_v1234567890) rejected by
+//     isLiveWindow / readLive / subscribeLive → MATCH accepts /^m_(?:[A-Za-z0-9]{6}|v\d{7,10})$/,
+//     matching backend/api/src/live.mjs, while rejecting 6-digit m_v123456, 11-digit m_v12345678901,
+//     and non-digit suffixes.
+//  L2 Long extra-time/penalty/delayed matches drop out at 3 h, or "awarded" matches keep polling →
+//     LIVE_SPAN_MS = 4.5 h (16_200_000 ms, matching backend MAX_LIVE_SPAN = 4.5 h), active through
+//     kickoff + 4.5 h and inactive past it; "awarded" is treated as a terminal status in isLiveWindow.
+//  L3 HTTP 503 from GET /live/matches/{id} drops Retry-After → readLive throws Error("Direct indisponible.")
+//     with status = 503, retryable = true, retryAfterMs parsed from delta-seconds or HTTP-date,
+//     defaulting to 1000 ms when missing/invalid and clamped to [250, 10000] ms; non-503 errors are not retryable.
+//  L4 WebSocket drops wait up to 30 s or storm reconnects on onerror+onclose → subscribeLive reconnects
+//     with jittered exponential backoff (1s -> 2s -> 4s -> 8s -> 15s, reset on connection_ack),
+//     deduplicates onerror+onclose to one timer/attempt, and invokes onReconnect() ONLY on a reconnected
+//     socket's connection_ack (never on the initial connect, never twice per socket).
+//  L5 Offline->online recovery stays stuck in backoff or on a half-open socket → browser "online" event
+//     on onlineTarget cancels pending backoff, resets attempt, reconnects immediately, and cleans up the
+//     listener on unsubscribe or refusal.
+//  L6 Reconnecting after explicit unsubscribe() or AppSync refusal (connection_error / subscribe_error /
+//     error) loops against an expired key → refusal calls onRefused(), closes socket, detaches online
+//     listener, and permanently suppresses reconnects; unsubscribe() is idempotent and suppresses reconnects.
+//  L7 Stale callbacks from a replaced or unsubscribed socket corrupt state or open duplicate sockets →
+//     all callbacks on non-current sockets are silently ignored without throwing.
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  LIVE_SPAN_MS,
   applyLive,
   forgetLiveConfig,
   isLiveWindow,
@@ -77,14 +102,110 @@ test("the live settings: kept for the visit when on, five minutes when off, neve
   stop();
 });
 
-test("the live window: 30 minutes before kick-off to 3 hours after, never once over", () => {
+test("the live window: 30 minutes before kick-off to 4.5 hours after, never once over (including awarded)", () => {
+  assert.equal(LIVE_SPAN_MS, 4.5 * 60 * 60 * 1000);
   const match = { id: "m_live01", status: "not_started", timeUtc: "2025-09-20T19:00:00Z" };
   assert.equal(isLiveWindow(match, KICKOFF - 45 * 60000), false);
   assert.equal(isLiveWindow(match, KICKOFF - 20 * 60000), true);
   assert.equal(isLiveWindow({ ...match, status: "in_play" }, KICKOFF + 100 * 60000), true);
   assert.equal(isLiveWindow({ ...match, status: "finished" }, KICKOFF + 100 * 60000), false);
-  assert.equal(isLiveWindow(match, KICKOFF + 4 * 3600000), false);
+  assert.equal(isLiveWindow({ ...match, status: "awarded" }, KICKOFF + 100 * 60000), false);
+  assert.equal(isLiveWindow({ ...match, status: "postponed" }, KICKOFF + 100 * 60000), false);
+  assert.equal(isLiveWindow({ ...match, status: "canceled" }, KICKOFF + 100 * 60000), false);
+  assert.equal(isLiveWindow({ ...match, status: "abandoned" }, KICKOFF + 100 * 60000), false);
+  assert.equal(isLiveWindow(match, KICKOFF + 4 * 3600000), true);
+  assert.equal(isLiveWindow(match, KICKOFF + 4.5 * 3600000), true);
+  assert.equal(isLiveWindow(match, KICKOFF + 4.5 * 3600000 + 1), false);
   assert.equal(isLiveWindow({ ...match, id: "bad" }, KICKOFF), false);
+});
+
+test("L1 synthetic match IDs with 7..10 digits match live-client parity across window, read, and subscribe", async () => {
+  const validIds = ["m_live01", "m_v1234567", "m_v12345678", "m_v123456789", "m_v1234567890"];
+  const invalidIds = ["m_v123456", "m_v12345678901", "m_v123456a", "p_v12345678", "m_short"];
+  const fetched = [];
+  const fetcher = async (url) => {
+    fetched.push(url);
+    return { ok: true, status: 200, json: async () => STATE };
+  };
+  const sockets = [];
+  class FakeSocket {
+    constructor(url, protocols) {
+      Object.assign(this, { url, protocols, sent: [], readyState: 1 });
+      sockets.push(this);
+    }
+    send(text) {
+      this.sent.push(JSON.parse(text));
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+  for (const id of validIds) {
+    assert.equal(isLiveWindow({ id, status: "not_started", timeUtc: "2025-09-20T19:00:00Z" }, KICKOFF), true, id);
+    assert.deepEqual(await readLive(id, { config: CONFIG, fetcher }), STATE, id);
+    const stop = subscribeLive(id, () => {}, { config: CONFIG, WebSocketImpl: FakeSocket, onlineTarget: null });
+    const sock = sockets.at(-1);
+    sock.onmessage({ data: JSON.stringify({ type: "connection_ack" }) });
+    assert.equal(sock.sent[0].channel, `/live/match/${id.replace(/_/g, "-")}`, id);
+    stop();
+  }
+  assert.equal(fetched.length, validIds.length);
+  const openedBefore = sockets.length;
+  for (const id of invalidIds) {
+    assert.equal(isLiveWindow({ id, status: "not_started", timeUtc: "2025-09-20T19:00:00Z" }, KICKOFF), false, id);
+    assert.equal(await readLive(id, { config: CONFIG, fetcher }), null, id);
+    subscribeLive(id, () => {}, { config: CONFIG, WebSocketImpl: FakeSocket, onlineTarget: null })();
+  }
+  assert.equal(fetched.length, validIds.length);
+  assert.equal(sockets.length, openedBefore);
+});
+
+test("L3 readLive 503 parses Retry-After (delta-seconds, HTTP-date, default 1000 ms, clamped [250, 10000] ms)", async () => {
+  const now = Date.parse("2026-12-04T12:00:00Z");
+  const resp503 = (retryAfter) => async () => ({
+    ok: false,
+    status: 503,
+    headers: retryAfter === undefined ? undefined : new Headers(retryAfter === null ? {} : { "Retry-After": retryAfter }),
+  });
+  const cases = [
+    [undefined, 1000, "missing headers object"],
+    [null, 1000, "absent Retry-After"],
+    ["", 1000, "empty Retry-After"],
+    ["not-a-date", 1000, "garbage Retry-After"],
+    ["-5", 1000, "negative delta-seconds"],
+    ["0", 250, "zero clamped to 250 ms"],
+    ["0.1", 250, "100 ms clamped to 250 ms"],
+    ["0.5", 500, "fractional seconds"],
+    ["1", 1000, "1 second"],
+    [" 3 ", 3000, "padded 3 seconds"],
+    ["30", 10000, "30 s clamped to 10000 ms"],
+    [new Date(now + 4000).toUTCString(), 4000, "HTTP-date +4s"],
+    [new Date(now - 5000).toUTCString(), 250, "past HTTP-date clamped to 250 ms"],
+    [new Date(now + 60000).toUTCString(), 10000, "far future HTTP-date clamped to 10000 ms"],
+  ];
+  for (const [header, expectedMs, label] of cases) {
+    await assert.rejects(
+      () => readLive("m_live01", { config: CONFIG, fetcher: resp503(header), now }),
+      (err) => {
+        assert.equal(err instanceof Error, true, label);
+        assert.equal(err.message, "Direct indisponible.", label);
+        assert.equal(err.status, 503, label);
+        assert.equal(err.retryable, true, label);
+        assert.equal(err.retryAfterMs, expectedMs, label);
+        return true;
+      },
+      label,
+    );
+  }
+  await assert.rejects(
+    () => readLive("m_live01", { config: CONFIG, fetcher: async () => ({ ok: false, status: 500, headers: new Headers({ "Retry-After": "1" }) }), now }),
+    (err) => {
+      assert.equal(err.message, "Direct indisponible.");
+      assert.notEqual(err.retryable, true);
+      assert.equal(err.retryAfterMs, undefined);
+      return true;
+    },
+  );
 });
 
 test("the full state is read once, a missing one is null", async () => {
@@ -160,4 +281,314 @@ test("AppSync Events: the key in the subprotocol, init, then the match channel",
   stop();
   assert.equal(socket.sent.at(-1).type, "unsubscribe");
   assert.equal(socket.closed, true);
+});
+
+function createFakeTimers() {
+  let nextId = 1;
+  const scheduled = new Map();
+  const history = [];
+  return {
+    scheduled,
+    history,
+    setTimer(fn, delay) {
+      const id = nextId++;
+      scheduled.set(id, { fn, delay });
+      history.push({ id, delay });
+      return id;
+    },
+    clearTimer(id) {
+      scheduled.delete(id);
+    },
+    fireNext() {
+      const entry = scheduled.entries().next().value;
+      assert.ok(entry, "expected a scheduled timer");
+      const [id, { fn, delay }] = entry;
+      scheduled.delete(id);
+      fn();
+      return delay;
+    },
+  };
+}
+
+function createOnlineTarget() {
+  const listeners = new Map();
+  return {
+    listeners,
+    addEventListener(name, fn) {
+      if (!listeners.has(name)) listeners.set(name, new Set());
+      listeners.get(name).add(fn);
+    },
+    removeEventListener(name, fn) {
+      listeners.get(name)?.delete(fn);
+    },
+    emit(name) {
+      for (const fn of [...(listeners.get(name) || [])]) fn();
+    },
+  };
+}
+
+test("L4 subscribeLive backoff (1s->2s->4s->8s->15s, jittered, reset on ack), onerror+onclose dedup, onReconnect", () => {
+  const timers = createFakeTimers();
+  const onlineTarget = createOnlineTarget();
+  const sockets = [];
+  class FakeSocket {
+    constructor(url, protocols) {
+      Object.assign(this, { url, protocols, sent: [], readyState: 1, closed: false });
+      sockets.push(this);
+    }
+    send(text) {
+      this.sent.push(JSON.parse(text));
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+    }
+  }
+  let reconnects = 0;
+  // random = () => 1 yields the upper bound of [0.8*base, 1.0*base], exact 1000, 2000, 4000, 8000, 15000.
+  const stop = subscribeLive("m_live01", () => {}, {
+    config: CONFIG,
+    WebSocketImpl: FakeSocket,
+    onReconnect: () => (reconnects += 1),
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    random: () => 1,
+    onlineTarget,
+  });
+  assert.equal(sockets.length, 1);
+  // First connect: connection_ack must NOT fire onReconnect.
+  sockets[0].onopen();
+  sockets[0].onmessage({ data: JSON.stringify({ type: "connection_ack" }) });
+  sockets[0].onmessage({ data: JSON.stringify({ type: "connection_ack" }) }); // duplicate ack ignored
+  assert.equal(reconnects, 0);
+  assert.equal(sockets[0].sent.filter((m) => m.type === "subscribe").length, 1);
+
+  // Drop 1: onerror immediately followed by onclose -> must schedule ONLY ONE timer (1s).
+  sockets[0].onerror(new Error("boom"));
+  sockets[0].onclose();
+  assert.equal(timers.scheduled.size, 1);
+  assert.equal(timers.fireNext(), 1000);
+  assert.equal(sockets.length, 2);
+
+  // Consecutive drops without connection_ack: 2s, 4s, 8s, 15s, 15s (capped).
+  const expectedDelays = [2000, 4000, 8000, 15000, 15000];
+  for (const expected of expectedDelays) {
+    sockets.at(-1).onclose();
+    assert.equal(timers.scheduled.size, 1);
+    assert.equal(timers.fireNext(), expected);
+  }
+  assert.equal(reconnects, 0);
+
+  // Reconnected socket finally receives connection_ack -> fires onReconnect ONCE and resets backoff!
+  const recovered = sockets.at(-1);
+  recovered.onopen();
+  recovered.onmessage({ data: JSON.stringify({ type: "connection_ack" }) });
+  recovered.onmessage({ data: JSON.stringify({ type: "connection_ack" }) });
+  assert.equal(reconnects, 1);
+  assert.equal(recovered.sent.filter((m) => m.type === "subscribe").length, 1);
+
+  // Next drop starts back at 1s!
+  recovered.onclose();
+  assert.equal(timers.fireNext(), 1000);
+  stop();
+
+  // Jitter check: random = () => 0 produces strictly shorter delay than random = () => 1 (and > 0).
+  const jitterTimers = createFakeTimers();
+  const jitterSockets = [];
+  class JitterSocket extends FakeSocket {
+    constructor(u, p) {
+      super(u, p);
+      jitterSockets.push(this);
+    }
+  }
+  const stopJitter = subscribeLive("m_live01", () => {}, {
+    config: CONFIG,
+    WebSocketImpl: JitterSocket,
+    setTimer: jitterTimers.setTimer,
+    clearTimer: jitterTimers.clearTimer,
+    random: () => 0,
+    onlineTarget: null,
+  });
+  jitterSockets[0].onclose();
+  const lowDelay = jitterTimers.history[0].delay;
+  assert.ok(lowDelay >= 750 && lowDelay < 1000, `expected jittered 1s delay in [750, 1000), got ${lowDelay}`);
+  stopJitter();
+});
+
+test("L5 browser online event cancels backoff, resets schedule, reconnects immediately, and cleans up", () => {
+  const timers = createFakeTimers();
+  const onlineTarget = createOnlineTarget();
+  const sockets = [];
+  class FakeSocket {
+    constructor() {
+      Object.assign(this, { sent: [], readyState: 1, closed: false });
+      sockets.push(this);
+    }
+    send(text) {
+      this.sent.push(JSON.parse(text));
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+    }
+  }
+  let reconnects = 0;
+  const stop = subscribeLive("m_live01", () => {}, {
+    config: CONFIG,
+    WebSocketImpl: FakeSocket,
+    onReconnect: () => (reconnects += 1),
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    random: () => 1,
+    onlineTarget,
+  });
+  assert.equal(onlineTarget.listeners.get("online")?.size, 1);
+
+  // Drop twice to push backoff to 2s, then leave backoff timer pending.
+  sockets[0].onclose();
+  timers.fireNext(); // 1s
+  sockets[1].onclose(); // schedules 2s timer
+  assert.equal(timers.scheduled.size, 1);
+
+  // Browser comes back online -> cancels pending 2s timer and opens socket immediately!
+  onlineTarget.emit("online");
+  assert.equal(timers.scheduled.size, 0);
+  assert.equal(sockets.length, 3);
+  sockets[2].onopen();
+  sockets[2].onmessage({ data: JSON.stringify({ type: "connection_ack" }) });
+  assert.equal(reconnects, 1);
+
+  // Half-open zombie socket (readyState === 1) when browser transitions online -> replaces socket & fires onReconnect.
+  onlineTarget.emit("online");
+  assert.equal(sockets[2].closed, true);
+  assert.equal(sockets.length, 4);
+  sockets[3].onopen();
+  sockets[3].onmessage({ data: JSON.stringify({ type: "connection_ack" }) });
+  assert.equal(reconnects, 2);
+
+  // Stuck CONNECTING socket (readyState === 0) when browser transitions online -> also replaced immediately!
+  sockets[3].readyState = 0;
+  onlineTarget.emit("online");
+  assert.equal(sockets[3].closed, true);
+  assert.equal(sockets.length, 5);
+  sockets[4].onopen();
+  sockets[4].onmessage({ data: JSON.stringify({ type: "connection_ack" }) });
+  assert.equal(reconnects, 3);
+
+  // Unsubscribe removes online listener and prevents any further reconnects.
+  stop();
+  assert.equal(onlineTarget.listeners.get("online")?.size || 0, 0);
+  onlineTarget.emit("online");
+  assert.equal(sockets.length, 5);
+});
+
+test("L6/L7 refusal and unsubscribe never reconnect, and stale socket callbacks are completely ignored", () => {
+  for (const errorType of ["connection_error", "subscribe_error", "error"]) {
+    const timers = createFakeTimers();
+    const onlineTarget = createOnlineTarget();
+    const sockets = [];
+    const changes = [];
+    let refused = 0;
+    let reconnects = 0;
+    class FakeSocket {
+      constructor() {
+        Object.assign(this, { sent: [], readyState: 1, closed: false });
+        sockets.push(this);
+      }
+      send(text) {
+        this.sent.push(JSON.parse(text));
+      }
+      close() {
+        this.closed = true;
+        this.readyState = 3;
+      }
+    }
+    const stop = subscribeLive("m_live01", (c) => changes.push(c), {
+      config: CONFIG,
+      WebSocketImpl: FakeSocket,
+      onRefused: () => (refused += 1),
+      onReconnect: () => (reconnects += 1),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      random: () => 1,
+      onlineTarget,
+    });
+    const sock = sockets[0];
+    sock.onmessage({ data: JSON.stringify({ type: errorType }) });
+    assert.equal(refused, 1, errorType);
+    assert.equal(sock.closed, true, errorType);
+    assert.equal(onlineTarget.listeners.get("online")?.size || 0, 0, errorType);
+    // AppSync closing the socket right after refusal must NOT schedule a reconnect.
+    sock.onclose();
+    sock.onerror(new Error("after-refused"));
+    onlineTarget.emit("online");
+    assert.equal(timers.scheduled.size, 0, errorType);
+    assert.equal(sockets.length, 1, errorType);
+    assert.equal(reconnects, 0, errorType);
+    stop();
+    stop(); // idempotent
+  }
+
+  // Stale socket callbacks after replacement and after unsubscribe.
+  const timers = createFakeTimers();
+  const onlineTarget = createOnlineTarget();
+  const sockets = [];
+  const changes = [];
+  let refused = 0;
+  let reconnects = 0;
+  class FakeSocket {
+    constructor() {
+      Object.assign(this, { sent: [], readyState: 1, closed: false });
+      sockets.push(this);
+    }
+    send(text) {
+      this.sent.push(JSON.parse(text));
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+    }
+  }
+  const stop = subscribeLive("m_live01", (c) => changes.push(c), {
+    config: CONFIG,
+    WebSocketImpl: FakeSocket,
+    onRefused: () => (refused += 1),
+    onReconnect: () => (reconnects += 1),
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    random: () => 1,
+    onlineTarget,
+  });
+  const s1 = sockets[0];
+  s1.onclose();
+  timers.fireNext();
+  const s2 = sockets[1];
+  s2.onopen();
+  s2.onmessage({ data: JSON.stringify({ type: "connection_ack" }) });
+  assert.equal(reconnects, 1);
+
+  // Stale s1 firing events must do nothing and must not throw.
+  const s2SentBefore = s2.sent.length;
+  s1.onopen();
+  s1.onmessage({ data: JSON.stringify({ type: "connection_ack" }) });
+  s1.onmessage({ data: JSON.stringify({ type: "connection_error" }) });
+  s1.onmessage({ data: JSON.stringify({ type: "data", id: "live-m_live01", event: JSON.stringify({ match: "m_live01", revision: 99 }) }) });
+  s1.onerror(new Error("stale"));
+  s1.onclose();
+  assert.deepEqual(changes, []);
+  assert.equal(refused, 0);
+  assert.equal(reconnects, 1);
+  assert.equal(timers.scheduled.size, 0);
+  assert.equal(s2.sent.length, s2SentBefore);
+
+  // Unsubscribe while a reconnect timer is pending cancels timer and ignores late callbacks.
+  s2.onclose();
+  assert.equal(timers.scheduled.size, 1);
+  stop();
+  assert.equal(timers.scheduled.size, 0);
+  s2.onmessage({ data: JSON.stringify({ type: "data", id: "live-m_live01", event: JSON.stringify({ match: "m_live01", revision: 100 }) }) });
+  s2.onclose();
+  assert.deepEqual(changes, []);
+  assert.equal(timers.scheduled.size, 0);
+  assert.equal(sockets.length, 2);
 });

@@ -1,0 +1,714 @@
+// Live match React hook (dashboard/frontend/src/hooks/useLiveMatch.js) executed on a real
+// ReactDOM root (react-dom/client createRoot + React.act, deterministic fake timers, zero real sleeps).
+//
+// Stage 1C failure modes and expected outcomes (written before the implementation):
+//  H1 Early WS deltas arriving while current.current === null (before initial readLive() resolves)
+//     were dropped by applyLive(null, msg) -> must be buffered for the active match and replayed in
+//     ascending revision order once readLive() resolves (including out-of-order arrival, ignoring
+//     already-included revisions and other matches).
+//  H2 Buffered early WS messages that skip a revision relative to the resolved snapshot (missing())
+//     must still apply any contiguous prefix immediately AND trigger load(maxBufferedRev) to backfill
+//     the gap (bounded by RETRIES).
+//  H3 Buffer must clear on stop() (tab hidden), match ID change (also clearing stale previous match
+//     state immediately), and unmount so old messages never leak into a later run or match.
+//  H4 HTTP 503 from readLive() with status=503 & retryAfterMs must schedule a bounded retry after
+//     err.retryAfterMs (fallback RETRY_MS), up to RETRIES attempts total (attempt < RETRIES);
+//     non-503 errors must NOT schedule retries.
+//  H5 Retry timers must be deduplicated/cancelled on newer load(), stop() (tab hidden), and unmount,
+//     and an in-flight readLive() resolving/rejecting after stop() must NOT leak a retry timer.
+//  H6 subscribeLive() receives onReconnect; when a dropped socket reconnects, useLiveMatch triggers
+//     load() immediately (<500 ms instead of waiting 30 s).
+//  H7 When onRefused fires (expired AppSync key), useLiveMatch calls forgetLiveConfig() AND triggers
+//     an immediate loadLiveConfig() refresh (not waiting 30 s), reconnecting subscribeLive with the
+//     rotated key as soon as it arrives.
+//  H8 Full integration with real live-client.js: 503 Retry-After: 1 -> 200 OK with early WS delta
+//     buffered during the 503 and replayed after 200, then WS drop -> backoff reconnect -> onReconnect reload.
+import test from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { compile } from "./support/render-component.mjs";
+import * as realLiveClient from "../dashboard/frontend/src/services/live-client.js";
+
+process.env.NODE_ENV = "development";
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const local = createRequire(path.join(root, "dashboard/package.json"));
+const React = local("react");
+const { createRoot } = local("react-dom/client");
+const h = React.createElement;
+
+const CONFIG = {
+  origin: "https://api.example",
+  enabled: true,
+  http: "abc.appsync-api.us-east-2.amazonaws.com",
+  realtime: "abc.appsync-realtime-api.us-east-2.amazonaws.com",
+  key: "da2-key-1",
+};
+
+const snapshot = (match, revision, { minute = 10, home = 0, away = 0, events = [] } = {}) => ({
+  match,
+  revision,
+  status: "in_play",
+  provisional: false,
+  minute,
+  minuteAdded: null,
+  period: "first_half",
+  score: { home, away },
+  families: { score: "live", events: "live", stats: "live" },
+  events,
+  stats: [],
+});
+
+const delta = (match, revision, { minute = 10, home = 0, away = 0, events = [] } = {}) => ({
+  match,
+  revision,
+  state: { status: "in_play", minute, minute_added: null, period: "first_half", home_score: home, away_score: away, finished_at: null },
+  ...(events.length ? { events } : {}),
+});
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function eventTarget() {
+  const listeners = new Map();
+  return {
+    addEventListener(name, fn) {
+      if (!listeners.has(name)) listeners.set(name, new Set());
+      listeners.get(name).add(fn);
+    },
+    removeEventListener(name, fn) {
+      listeners.get(name)?.delete(fn);
+    },
+    emit(name) {
+      for (const fn of [...(listeners.get(name) || [])]) fn();
+    },
+  };
+}
+
+function createDomHost() {
+  const doc = { ...eventTarget(), nodeType: 9, activeElement: null, visibilityState: "visible" };
+  const element = (name) => ({
+    ...eventTarget(),
+    nodeType: 1,
+    nodeName: name.toUpperCase(),
+    tagName: name.toUpperCase(),
+    ownerDocument: doc,
+    namespaceURI: "http://www.w3.org/1999/xhtml",
+    style: {},
+    textContent: "",
+    setAttribute() {},
+    removeAttribute() {},
+    getRootNode: () => doc,
+  });
+  doc.createElement = element;
+  doc.documentElement = element("html");
+  doc.body = element("body");
+  const view = { ...eventTarget(), document: doc, HTMLIFrameElement: class {}, HTMLElement: class {} };
+  doc.defaultView = view;
+  return { doc, view, container: element("div") };
+}
+
+function createFakeClock() {
+  let nextId = 1;
+  let now = 0;
+  const timeouts = new Map();
+  const intervals = new Map();
+  const log = [];
+  return {
+    get now() {
+      return now;
+    },
+    timeouts,
+    intervals,
+    log,
+    setTimeout(fn, delay = 0) {
+      const id = nextId++;
+      const ms = Math.max(0, Number(delay) || 0);
+      timeouts.set(id, { fn, delay: ms, due: now + ms });
+      log.push({ kind: "timeout", id, delay: ms });
+      return id;
+    },
+    clearTimeout(id) {
+      timeouts.delete(id);
+    },
+    setInterval(fn, delay = 0) {
+      const id = nextId++;
+      const ms = Math.max(1, Number(delay) || 1);
+      intervals.set(id, { fn, delay: ms, due: now + ms });
+      log.push({ kind: "interval", id, delay: ms });
+      return id;
+    },
+    clearInterval(id) {
+      intervals.delete(id);
+    },
+    async advanceBy(ms) {
+      const target = now + ms;
+      while (true) {
+        let soonest = null;
+        for (const [id, t] of timeouts) {
+          if (t.due <= target && (!soonest || t.due < soonest.due)) soonest = { kind: "timeout", id, ...t };
+        }
+        for (const [id, i] of intervals) {
+          if (i.due <= target && (!soonest || i.due < soonest.due)) soonest = { kind: "interval", id, ...i };
+        }
+        if (!soonest) break;
+        now = soonest.due;
+        if (soonest.kind === "timeout") {
+          timeouts.delete(soonest.id);
+          await React.act(async () => {
+            soonest.fn();
+            await Promise.resolve();
+          });
+        } else {
+          const entry = intervals.get(soonest.id);
+          if (entry) entry.due = now + entry.delay;
+          await React.act(async () => {
+            soonest.fn();
+            await Promise.resolve();
+          });
+        }
+      }
+      now = target;
+    },
+  };
+}
+
+async function flush() {
+  await React.act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+async function mountHook(liveClientStub, fn) {
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    act: globalThis.IS_REACT_ACT_ENVIRONMENT,
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+    setInterval: globalThis.setInterval,
+    clearInterval: globalThis.clearInterval,
+  };
+  const { doc, view, container } = createDomHost();
+  const clock = createFakeClock();
+  globalThis.window = view;
+  globalThis.document = doc;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  globalThis.setTimeout = clock.setTimeout;
+  globalThis.clearTimeout = clock.clearTimeout;
+  globalThis.setInterval = clock.setInterval;
+  globalThis.clearInterval = clock.clearInterval;
+
+  const { default: useLiveMatch } = await compile("hooks/useLiveMatch.js", {
+    react: React,
+    "../services/live-client.js": liveClientStub,
+  });
+
+  const rootInstance = createRoot(container);
+  let latest = null;
+  const states = [];
+  function Harness({ id, enabled }) {
+    latest = useLiveMatch(id, enabled);
+    states.push(latest);
+    return null;
+  }
+  const render = async (id, enabled = true) => {
+    await React.act(async () => {
+      rootInstance.render(h(Harness, { id, enabled }));
+    });
+  };
+  const unmount = async () => {
+    await React.act(async () => {
+      rootInstance.unmount();
+    });
+  };
+  try {
+    await fn({ render, unmount, getState: () => latest, states, clock, doc, view });
+  } finally {
+    await React.act(async () => {
+      rootInstance.unmount();
+    });
+    globalThis.window = prev.window;
+    globalThis.document = prev.document;
+    globalThis.IS_REACT_ACT_ENVIRONMENT = prev.act;
+    globalThis.setTimeout = prev.setTimeout;
+    globalThis.clearTimeout = prev.clearTimeout;
+    globalThis.setInterval = prev.setInterval;
+    globalThis.clearInterval = prev.clearInterval;
+  }
+}
+
+test("H1: early WS messages buffered while current is null and replayed in ascending revision order once readLive resolves", async () => {
+  const read1 = deferred();
+  const subs = [];
+  const reads = [];
+  const stub = {
+    ...realLiveClient,
+    loadLiveConfig: async () => CONFIG,
+    forgetLiveConfig: () => {},
+    readLive: (id, opts) => {
+      reads.push({ id, opts });
+      return read1.promise;
+    },
+    subscribeLive: (id, onMessage, opts) => {
+      const sub = { id, onMessage, opts, unsubscribed: false };
+      subs.push(sub);
+      return () => {
+        sub.unsubscribed = true;
+      };
+    },
+  };
+
+  await mountHook(stub, async ({ render, getState }) => {
+    await render("m_live01", true);
+    await flush();
+    assert.equal(reads.length, 1);
+    assert.equal(subs.length, 1);
+    assert.equal(getState(), null);
+
+    // Arrive OUT OF ORDER while readLive() is still pending (plus stale rev 3 and another match's message).
+    await React.act(async () => {
+      subs[0].onMessage(delta("m_live01", 6, { minute: 52, home: 2, away: 1 }));
+      subs[0].onMessage(delta("m_other9", 5, { minute: 99, home: 9, away: 9 }));
+      subs[0].onMessage(delta("m_live01", 3, { minute: 20, home: 0, away: 0 }));
+      subs[0].onMessage(delta("m_live01", 5, { minute: 51, home: 1, away: 1 }));
+    });
+    assert.equal(getState(), null, "state stays null until initial snapshot arrives");
+
+    // Resolve initial snapshot at rev 4 -> buffered rev 5 and rev 6 replay in ascending order!
+    await React.act(async () => {
+      read1.resolve(snapshot("m_live01", 4, { minute: 50, home: 1, away: 0 }));
+    });
+    await flush();
+    assert.equal(getState()?.revision, 6);
+    assert.deepEqual(getState()?.score, { home: 2, away: 1 });
+    assert.equal(getState()?.minute, 52);
+    assert.equal(reads.length, 1, "contiguous replay needed zero extra HTTP reload");
+  });
+});
+
+test("H2: early WS buffer with a revision gap applies contiguous prefix and triggers load(maxBufferedRev)", async () => {
+  const reads = [];
+  const subs = [];
+  const stub = {
+    ...realLiveClient,
+    loadLiveConfig: async () => CONFIG,
+    forgetLiveConfig: () => {},
+    readLive: (id, opts) => {
+      const d = deferred();
+      reads.push({ id, opts, d });
+      return d.promise;
+    },
+    subscribeLive: (id, onMessage, opts) => {
+      const sub = { id, onMessage, opts };
+      subs.push(sub);
+      return () => {};
+    },
+  };
+
+  await mountHook(stub, async ({ render, getState }) => {
+    await render("m_live01", true);
+    await flush();
+    assert.equal(reads.length, 1);
+
+    // Buffered: rev 5 (contiguous with rev 4) AND rev 7 (gap over rev 6!).
+    await React.act(async () => {
+      subs[0].onMessage(delta("m_live01", 7, { minute: 65, home: 3, away: 0 }));
+      subs[0].onMessage(delta("m_live01", 5, { minute: 61, home: 2, away: 0 }));
+    });
+
+    await React.act(async () => {
+      reads[0].d.resolve(snapshot("m_live01", 4, { minute: 60, home: 1, away: 0 }));
+    });
+    await flush();
+
+    // Contiguous rev 5 applied immediately, AND reload triggered for maxBufferedRev=7!
+    assert.equal(getState()?.revision, 5);
+    assert.equal(reads.length, 2, "must immediately trigger load(maxBufferedRev) on buffered gap");
+
+    await React.act(async () => {
+      reads[1].d.resolve(snapshot("m_live01", 7, { minute: 65, home: 3, away: 0 }));
+    });
+    await flush();
+    assert.equal(getState()?.revision, 7);
+    assert.deepEqual(getState()?.score, { home: 3, away: 0 });
+  });
+});
+
+test("H3: buffer cleared on stop() (tab hidden), match change, and unmount", async () => {
+  const reads = [];
+  const subs = [];
+  const stub = {
+    ...realLiveClient,
+    loadLiveConfig: async () => CONFIG,
+    forgetLiveConfig: () => {},
+    readLive: (id, opts) => {
+      const d = deferred();
+      reads.push({ id, opts, d });
+      return d.promise;
+    },
+    subscribeLive: (id, onMessage, opts) => {
+      const sub = { id, onMessage, opts, unsubscribed: false };
+      subs.push(sub);
+      return () => {
+        sub.unsubscribed = true;
+      };
+    },
+  };
+
+  await mountHook(stub, async ({ render, getState, doc }) => {
+    await render("m_live01", true);
+    await flush();
+    // Buffer rev 5 before readLive resolves, then hide tab (stop()).
+    await React.act(async () => {
+      subs[0].onMessage(delta("m_live01", 5, { minute: 70, home: 4, away: 0 }));
+    });
+    doc.visibilityState = "hidden";
+    await React.act(async () => {
+      doc.emit("visibilitychange");
+    });
+    assert.equal(subs[0].unsubscribed, true);
+    assert.equal(reads[0].opts.signal.aborted, true, "stop() aborts in-flight readLive");
+
+    // Show tab again: new readLive resolves at rev 4; OLD buffered rev 5 from before hide MUST NOT replay!
+    doc.visibilityState = "visible";
+    await React.act(async () => {
+      doc.emit("visibilitychange");
+    });
+    await flush();
+    assert.equal(reads.length, 2);
+    await React.act(async () => {
+      reads[1].d.resolve(snapshot("m_live01", 4, { minute: 50, home: 1, away: 0 }));
+    });
+    await flush();
+    assert.equal(getState()?.revision, 4, "stale pre-hide buffered rev 5 was cleared on stop()");
+
+    // Switch match ID: stale state cleared immediately and old messages never leak into m_live02.
+    await render("m_live02", true);
+    await flush();
+    assert.equal(getState(), null, "switching match ID clears previous match state");
+    assert.equal(reads.at(-1).id, "m_live02");
+  });
+});
+
+test("H4 & H5: 503 Retry-After bounded retries, non-503 no retry, and timer dedup/cancel on load() & stop()", async () => {
+  const err503 = (retryAfterMs) =>
+    Object.assign(new Error("Direct indisponible."), { status: 503, retryable: true, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) });
+  const err500 = () => Object.assign(new Error("Direct indisponible."), { status: 500 });
+
+  // 1) 503 with Retry-After 1500 ms -> retries after 1500 ms and recovers on 200 OK.
+  {
+    let attempt = 0;
+    const stub = {
+      ...realLiveClient,
+      loadLiveConfig: async () => CONFIG,
+      forgetLiveConfig: () => {},
+      readLive: async () => {
+        attempt += 1;
+        if (attempt === 1) throw err503(1500);
+        return snapshot("m_live01", 2, { minute: 12, home: 1, away: 0 });
+      },
+      subscribeLive: () => () => {},
+    };
+    await mountHook(stub, async ({ render, getState, clock }) => {
+      await render("m_live01", true);
+      await flush();
+      assert.equal(attempt, 1);
+      assert.equal(getState(), null);
+      assert.equal(clock.timeouts.size, 1);
+      assert.equal([...clock.timeouts.values()][0].delay, 1500);
+
+      await clock.advanceBy(1499);
+      assert.equal(attempt, 1, "does not fire before Retry-After");
+      await clock.advanceBy(1);
+      assert.equal(attempt, 2, "fires exactly at Retry-After (1500 ms)");
+      assert.equal(getState()?.revision, 2);
+      assert.equal(clock.timeouts.size, 0);
+    });
+  }
+
+  // 2) Bounded retries: 3 consecutive 503s stop after RETRIES=3 (2 retries after initial).
+  {
+    let attempts = 0;
+    const stub = {
+      ...realLiveClient,
+      loadLiveConfig: async () => CONFIG,
+      forgetLiveConfig: () => {},
+      readLive: async () => {
+        attempts += 1;
+        throw err503(500);
+      },
+      subscribeLive: () => () => {},
+    };
+    await mountHook(stub, async ({ render, clock }) => {
+      await render("m_live01", true);
+      await flush();
+      assert.equal(attempts, 1);
+      await clock.advanceBy(500);
+      assert.equal(attempts, 2);
+      await clock.advanceBy(500);
+      assert.equal(attempts, 3);
+      assert.equal(clock.timeouts.size, 0, "stops scheduling retries once attempt === RETRIES (3)");
+      await clock.advanceBy(5000);
+      assert.equal(attempts, 3);
+    });
+  }
+
+  // 3) Non-503 error does NOT schedule a retry; overlapping load() & stop() cancel pending retry timer!
+  {
+    let attempts = 0;
+    const subs = [];
+    const stub = {
+      ...realLiveClient,
+      loadLiveConfig: async () => CONFIG,
+      forgetLiveConfig: () => {},
+      readLive: async () => {
+        attempts += 1;
+        if (attempts === 1) throw err503(4000);
+        if (attempts === 2) throw err503(3000);
+        throw err500();
+      },
+      subscribeLive: (id, onMessage, opts) => {
+        subs.push({ id, onMessage, opts });
+        return () => {};
+      },
+    };
+    await mountHook(stub, async ({ render, clock, doc }) => {
+      await render("m_live01", true);
+      await flush();
+      assert.equal(attempts, 1);
+      assert.equal(clock.timeouts.size, 1);
+
+      // onReconnect triggers a newer load() while the 4000ms retry timer is pending -> MUST cancel the old timer!
+      await React.act(async () => {
+        subs[0].opts.onReconnect();
+      });
+      await flush();
+      assert.equal(attempts, 2);
+      assert.equal(clock.timeouts.size, 1, "zero overlapping retry timers");
+      assert.equal([...clock.timeouts.values()][0].delay, 3000);
+
+      // Hide tab while 3000ms retry timer is pending -> MUST cancel timer so it never fires while hidden!
+      doc.visibilityState = "hidden";
+      await React.act(async () => {
+        doc.emit("visibilitychange");
+      });
+      assert.equal(clock.timeouts.size, 0);
+      await clock.advanceBy(10_000);
+      assert.equal(attempts, 2, "no retry fired while hidden");
+
+      // Show tab -> attempt 3 throws 500 -> NO retry scheduled.
+      doc.visibilityState = "visible";
+      await React.act(async () => {
+        doc.emit("visibilitychange");
+      });
+      await flush();
+      assert.equal(attempts, 3);
+      assert.equal(clock.timeouts.size, 0, "500 does not schedule retry");
+    });
+  }
+});
+
+test("H6 & H7: onReconnect immediately reloads state; onRefused forgets config AND immediately refreshes config", async () => {
+  let configCalls = 0;
+  let forgetCalls = 0;
+  let readCalls = 0;
+  const subs = [];
+  const configs = [CONFIG, { ...CONFIG, key: "da2-key-2" }];
+  const stub = {
+    ...realLiveClient,
+    loadLiveConfig: async () => {
+      const idx = Math.min(configCalls, configs.length - 1);
+      configCalls += 1;
+      return configs[idx];
+    },
+    forgetLiveConfig: () => {
+      forgetCalls += 1;
+    },
+    readLive: async () => {
+      readCalls += 1;
+      return snapshot("m_live01", readCalls, { minute: 10 + readCalls, home: readCalls, away: 0 });
+    },
+    subscribeLive: (id, onMessage, opts) => {
+      const sub = { id, onMessage, opts, unsubscribed: false };
+      subs.push(sub);
+      return () => {
+        sub.unsubscribed = true;
+      };
+    },
+  };
+
+  await mountHook(stub, async ({ render, getState }) => {
+    await render("m_live01", true);
+    await flush();
+    assert.equal(configCalls, 1);
+    assert.equal(readCalls, 1);
+    assert.equal(subs.length, 1);
+    assert.equal(subs[0].opts.config.key, "da2-key-1");
+    assert.equal(typeof subs[0].opts.onReconnect, "function");
+
+    // WS reconnect triggers immediate load() without waiting 30 s!
+    await React.act(async () => {
+      subs[0].opts.onReconnect();
+    });
+    await flush();
+    assert.equal(readCalls, 2);
+    assert.equal(getState()?.revision, 2);
+
+    // AppSync refuses expired key -> forgetLiveConfig() + immediate loadLiveConfig() -> reconnects with da2-key-2!
+    await React.act(async () => {
+      subs[0].opts.onRefused();
+    });
+    await flush();
+    assert.equal(forgetCalls, 1);
+    assert.equal(configCalls, 2, "config refreshed immediately without waiting 30 s");
+    assert.equal(subs[0].unsubscribed, true);
+    assert.equal(subs.length, 2);
+    assert.equal(subs[1].opts.config.key, "da2-key-2");
+  });
+
+  // Stale cached /live/config returning the same refused key right after refusal must not spin-loop,
+  // AND must forget the stale cache so the next 30 s tick picks up the rotated key.
+  const prevFetch = globalThis.fetch;
+  const prevWS = globalThis.WebSocket;
+  const sockets = [];
+  class FakeSocket {
+    constructor(url, protocols) {
+      Object.assign(this, { url, protocols, sent: [], readyState: 1, closed: false });
+      sockets.push(this);
+    }
+    send(text) {
+      this.sent.push(JSON.parse(text));
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+    }
+  }
+  let cfgFetches = 0;
+  globalThis.WebSocket = FakeSocket;
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith("/live/config")) {
+      cfgFetches += 1;
+      const key = cfgFetches <= 2 ? "da2-stale" : "da2-fresh";
+      return { ok: true, status: 200, json: async () => ({ enabled: true, http: CONFIG.http, realtime: CONFIG.realtime, key }) };
+    }
+    return { ok: true, status: 200, json: async () => snapshot("m_live01", 1) };
+  };
+  realLiveClient.forgetLiveConfig();
+  try {
+    await mountHook(realLiveClient, async ({ render, clock }) => {
+      await render("m_live01", true);
+      await flush();
+      assert.equal(cfgFetches, 1);
+      assert.equal(sockets.length, 1);
+      // Refusal triggers immediate /live/config refresh (fetch #2), which still returns stale key -> NO spin-loop!
+      await React.act(async () => {
+        sockets[0].onmessage({ data: JSON.stringify({ type: "connection_error" }) });
+      });
+      await flush();
+      assert.equal(cfgFetches, 2);
+      assert.equal(sockets.length, 1, "does not spin-loop on identical refused key");
+      // 30 s later, next interval tick re-fetches /live/config (not pinned to cached stale key!) and gets da2-fresh!
+      await clock.advanceBy(30_000);
+      await flush();
+      assert.equal(cfgFetches, 3);
+      assert.equal(sockets.length, 2, "reconnects once rotated key propagates");
+    });
+  } finally {
+    realLiveClient.forgetLiveConfig();
+    globalThis.fetch = prevFetch;
+    globalThis.WebSocket = prevWS;
+  }
+});
+
+test("H8: real useLiveMatch + real live-client.js end-to-end (503 Retry-After -> 200 + early WS replay + WS drop reconnect)", async () => {
+  const prevFetch = globalThis.fetch;
+  const prevWS = globalThis.WebSocket;
+  const sockets = [];
+  class FakeSocket {
+    constructor(url, protocols) {
+      Object.assign(this, { url, protocols, sent: [], readyState: 1, closed: false });
+      sockets.push(this);
+    }
+    send(text) {
+      this.sent.push(JSON.parse(text));
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+    }
+  }
+  let matchReads = 0;
+  globalThis.WebSocket = FakeSocket;
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith("/live/config")) {
+      return { ok: true, status: 200, json: async () => ({ enabled: true, http: CONFIG.http, realtime: CONFIG.realtime, key: CONFIG.key }) };
+    }
+    matchReads += 1;
+    if (matchReads === 1) {
+      return { ok: false, status: 503, headers: new Headers({ "Retry-After": "1" }) };
+    }
+    if (matchReads === 2) {
+      return { ok: true, status: 200, json: async () => snapshot("m_v12345678", 4, { minute: 40, home: 1, away: 0 }) };
+    }
+    return { ok: true, status: 200, json: async () => snapshot("m_v12345678", 8, { minute: 55, home: 2, away: 1 }) };
+  };
+  realLiveClient.forgetLiveConfig();
+  try {
+    await mountHook(realLiveClient, async ({ render, getState, clock }) => {
+      await render("m_v12345678", true);
+      await flush();
+      // Initial fetch returned 503 Retry-After: 1; WS already connected & pushes early delta rev 5!
+      assert.equal(matchReads, 1);
+      assert.equal(sockets.length, 1);
+      sockets[0].onopen();
+      sockets[0].onmessage({ data: JSON.stringify({ type: "connection_ack" }) });
+      await React.act(async () => {
+        sockets[0].onmessage({
+          data: JSON.stringify({
+            type: "data",
+            id: "live-m_v12345678",
+            event: JSON.stringify(delta("m_v12345678", 5, { minute: 41, home: 2, away: 0 })),
+          }),
+        });
+      });
+      assert.equal(getState(), null);
+
+      // Advance 1000 ms -> 503 Retry-After fires -> 200 OK (rev 4) + buffered rev 5 replayed immediately!
+      await clock.advanceBy(1000);
+      await flush();
+      assert.equal(matchReads, 2);
+      assert.equal(getState()?.revision, 5);
+      assert.deepEqual(getState()?.score, { home: 2, away: 0 });
+
+      // WS drops -> backoff reconnect (~1s) -> connection_ack -> onReconnect reloads rev 8!
+      await React.act(async () => {
+        sockets[0].onclose();
+      });
+      await clock.advanceBy(1000);
+      assert.equal(sockets.length, 2);
+      await React.act(async () => {
+        sockets[1].onopen();
+        sockets[1].onmessage({ data: JSON.stringify({ type: "connection_ack" }) });
+      });
+      await flush();
+      assert.equal(matchReads, 3);
+      assert.equal(getState()?.revision, 8);
+      assert.deepEqual(getState()?.score, { home: 2, away: 1 });
+    });
+  } finally {
+    realLiveClient.forgetLiveConfig();
+    globalThis.fetch = prevFetch;
+    globalThis.WebSocket = prevWS;
+  }
+});

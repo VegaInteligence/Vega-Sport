@@ -256,7 +256,7 @@ export function weekTicker(results, internationals = [], ranks = new Map(), { le
 }
 
 // Statuses after which a match is no longer under way, whatever its kick-off.
-const OVER = new Set(["finished", "postponed", "canceled", "abandoned"]);
+const OVER = new Set(["finished", "postponed", "canceled", "abandoned", "awarded"]);
 /**
  * A match of the strip that is not a result, at `now`: "upcoming" while its kick-off is ahead and the feed has not
  * started it (the « À l'affiche » rule, home-upcoming.js), then "live" when the feed says in_play or, the feed still

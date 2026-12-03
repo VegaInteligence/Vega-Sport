@@ -39,9 +39,26 @@ export function liveStatus(live) {
 }
 
 const sideOf = (teamId, match) => (teamId === match?.home?.id ? "home" : teamId === match?.away?.id ? "away" : null);
-const order = (a, b) => (a.minute ?? 0) - (b.minute ?? 0) || (a.minuteAdded ?? 0) - (b.minuteAdded ?? 0) || a.seq - b.seq;
 // A first-half event: the feed says so, or it gives no period and the minute is one of the first 45.
 const inFirstHalf = (e) => (e.period ? e.period === "first_half" : (e.minute ?? 0) <= 45);
+const hasExtraContext = (live, list) =>
+  ["extra_time", "penalties"].includes(live?.period) ||
+  list.some((e) => e.period === "extra_time" || (e.period == null && (e.minute ?? 0) > 105));
+const isExtraEvent = (e, inExtra) =>
+  e.period === "extra_time" || (inExtra && e.period == null && (e.minute ?? 0) > 90);
+const phaseOf = (e, inExtra) => (inFirstHalf(e) ? 1 : isExtraEvent(e, inExtra) ? 3 : 2);
+function rawFeedEvents(live) {
+  const list = (live?.events || []).filter((e) => EVENT_LABELS[e.type] && e.period !== "penalties");
+  const inExtra = hasExtraContext(live, list);
+  list.sort(
+    (a, b) =>
+      phaseOf(a, inExtra) - phaseOf(b, inExtra) ||
+      (a.minute ?? 0) - (b.minute ?? 0) ||
+      (a.minuteAdded ?? 0) - (b.minuteAdded ?? 0) ||
+      a.seq - b.seq,
+  );
+  return { list, inExtra };
+}
 
 /**
  * The feed's events, oldest first, each with its side, its words and, for a goal that stands,
@@ -51,9 +68,7 @@ const inFirstHalf = (e) => (e.period ? e.period === "first_half" : (e.minute ?? 
  */
 export function liveEvents(live, match, names = new Map()) {
   const score = { home: 0, away: 0 };
-  return (live?.events || [])
-    .filter((e) => EVENT_LABELS[e.type] && e.period !== "penalties")
-    .sort(order)
+  return rawFeedEvents(live).list
     .map((e) => {
       const side = sideOf(e.teamId, match);
       const goal = GOALS.has(e.type);
@@ -94,6 +109,7 @@ export function liveEvents(live, match, names = new Map()) {
  */
 export function liveFeed(live, match, names) {
   if (!liveRunning(live)) return [];
+  const { list: raw, inExtra } = rawFeedEvents(live);
   const events = liveEvents(live, match, names);
   const rows = [{ marker: "kickoff", label: "Coup d’envoi" }];
   const tally = (list) => {
@@ -101,12 +117,11 @@ export function liveFeed(live, match, names) {
     return last ? last.score : "0–0";
   };
   const first = events.filter((e) => e.firstHalf);
-  const extra = events.filter((e) => e.period === "extra_time");
-  const regular = events.filter((e) => !e.firstHalf && e.period !== "extra_time");
+  const extra = events.filter((e, i) => !e.firstHalf && isExtraEvent(raw[i], inExtra));
+  const regular = events.filter((e, i) => !e.firstHalf && !isExtraEvent(raw[i], inExtra));
   const pastFirstHalf =
     live.status === "half_time" || live.status === "finished" || regular.length > 0 || extra.length > 0 ||
     ["second_half", "extra_time", "penalties"].includes(live.period) || (live.period == null && (live.minute ?? 0) > 45);
-  const inExtra = extra.length > 0 || ["extra_time", "penalties"].includes(live.period);
   rows.push(...first);
   if (pastFirstHalf) rows.push({ marker: "half_time", label: "Mi-temps", score: tally(first) });
   rows.push(...regular);

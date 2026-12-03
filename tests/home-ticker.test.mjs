@@ -24,8 +24,9 @@
 //     its results record and its place among the results.
 //  K1 A match stays "to come" after its kick-off, or vanishes at kick-off → to come while kick-off ≥ now (the « À
 //     l'affiche » convention, home-upcoming.js); then in play when the feed says in_play, or when its kick-off has
-//     passed less than 3 h ago and the feed still says not started (the site's live window, live-client.js
-//     isLiveWindow); a match over by the feed, or past the live window, that is not among the results is dropped.
+//     passed less than 4.5 h ago and the feed still says not started (the site's live window, live-client.js
+//     isLiveWindow); a match over by the feed (including awarded), or past the live window, that is not among the
+//     results is dropped.
 //  A1 The anchor is wrong → the first tick that is not finished, in strip order (an in-play match before one to come);
 //     null without any.
 //  S1 The strip opens at the wrong place → it starts two ticks before the anchor (or at their day's label when the
@@ -184,11 +185,13 @@ test("K1 a match leaves « to come » at kick-off, then in play for the live win
   assert.equal(state("2026-11-24T18:59:00Z"), "upcoming");
   assert.equal(state(kick), "upcoming"); // kick-off ≥ now, as « À l'affiche »
   assert.equal(state("2026-11-24T19:01:00Z"), "live");
-  assert.equal(state("2026-11-24T21:59:00Z"), "live");
-  assert.equal(state("2026-11-24T22:01:00Z"), null); // past the live window, not among the results
+  assert.equal(state("2026-11-24T22:01:00Z"), "live"); // still within 4.5 h live window (ET + penalties)
+  assert.equal(state("2026-11-24T23:29:00Z"), "live");
+  assert.equal(state("2026-11-24T23:31:00Z"), null); // past the 4.5 h live window, not among the results
   assert.equal(state("2026-11-24T18:00:00Z", "in_play"), "live"); // the feed says so
   assert.equal(state("2026-11-25T03:00:00Z", "in_play"), "live");
   assert.equal(state("2026-11-24T20:00:00Z", "finished"), null);
+  assert.equal(state("2026-11-24T20:00:00Z", "awarded"), null);
 });
 
 test("A1 the anchor: the first tick that is not finished", () => {

@@ -264,7 +264,7 @@ Resources:
         Runtime: cloudfront-js-2.0
       FunctionCode: |
         import cf from 'cloudfront';
-        const ID = /^[mptl]_(?:[A-Za-z0-9]{6}|v[0-9]{7})$/;
+        const ID = /^[mptl]_(?:[A-Za-z0-9]{6}|v[0-9]{7,10})$/;
         const KEY = /^[A-Za-z0-9_-]{1,64}$/;
         const FAMILIES = {};
         (
