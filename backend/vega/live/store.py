@@ -19,16 +19,32 @@ Every fenced write commits in a single TransactWriteItems transaction guarded by
 ConditionCheck on `lease#ingestor` and `revision = :prev` on StateTable.
 """
 
+from datetime import datetime, timezone
 from decimal import Decimal
 import hashlib
 import json
+import math
 import time
+
+_UNSET = object()
+
+
+def _parse_iso_ts(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
 
 STATE, EVENTS, STATS = "state", "events", "stats"
 INGESTOR = "lease#ingestor"  # the single ingestor's own lease, in the state table
 QUOTA_PREFIX = "quota#utc#"  # durable UTC-day provider quota counters, in the state table
 QUOTA_ACCOUNT_KEY = "quota#account"  # account-wide monotonic embargo across UTC midnight & restarts
 BACKUP_PREFIX = "backup#"  # immutable committed-generation child backup partition during staged writes (Astra P1-01)
+ROLLOVER_READY_KEY = f"{BACKUP_PREFIX}rollover#ready"  # successor rollover readiness signal; backup# prefix keeps rolling-upgrade compat with ff8d886c (R5-P1-1)
+ROLLOVER_CLAIM_STALE_SECONDS = 90.0  # claimed sentinel expires after LEASE (60s) + 30s margin if claiming incumbent dies (R7-P1-4)
 HANDOFF_AUDIT_PREFIX = "audit#handoff#"  # durable per-day discovery->comparison funnel totals (Track A P1-4 / F10)
 HANDOFF_AUDIT_TTL_SECONDS = 30 * 86400
 MAX_TX_ITEMS = 100
@@ -46,6 +62,14 @@ WATERMARK_FIELDS = frozenset((
     "unresolved_score_drop",
     "core_status",
 ))
+_MONOTONIC_WATERMARK_FIELDS = frozenset((
+    "last_polled_at",
+    "last_stream_open_at",
+    "last_contact_at",
+    "last_live_contact_at",
+    "last_fetched_at",
+    "last_fresh_at",
+))
 
 
 class LeaseLostError(RuntimeError):
@@ -59,12 +83,32 @@ class MatchFenceError(RuntimeError):
 def _is_meta_key(key):
     return (
         key == INGESTOR
+        or key == ROLLOVER_READY_KEY
+        or key == "rollover#ready"
         or key == QUOTA_ACCOUNT_KEY
         or (
             isinstance(key, str)
             and (key.startswith(QUOTA_PREFIX) or key.startswith(BACKUP_PREFIX) or key.startswith(HANDOFF_AUDIT_PREFIX))
         )
     )
+
+
+def _utc_day_end_ts(utc_day):
+    try:
+        dt = datetime.strptime(utc_day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        return dt.timestamp() + 86400.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _quota_block_until(utc_day, item):
+    """Effective quota block deadline: min(provider_reset_at or UTC day end, provider_remaining_until) (R10-P1-1)."""
+    raw_reset = item.get("provider_reset_at")
+    reset_at = _utc_day_end_ts(utc_day) if raw_reset is None else float(raw_reset)
+    raw_rem_until = item.get("provider_remaining_until")
+    if isinstance(raw_rem_until, (int, float)) and not isinstance(raw_rem_until, bool):
+        return min(reset_at, float(raw_rem_until))
+    return reset_at
 
 
 def _merge_handoff_funnel_doc(existing, key, provider, utc_day, match, *, eligible, compared, matched, mismatched, skipped_reasons, mismatch_count, resolved_count, now):
@@ -289,6 +333,7 @@ class MemoryStore:
 
     def __init__(self):
         self.tables = {STATE: {}, EVENTS: {}, STATS: {}}
+        self.last_prior_lease = None
 
     def get_state(self, match):
         item = self.tables[STATE].get(match)
@@ -323,7 +368,7 @@ class MemoryStore:
         del self.tables[STATE][match]
         return True
 
-    def touch_watermarks(self, match, fields, *, owner=None, now=None):
+    def touch_watermarks(self, match, fields, *, owner=None, now=None, prev_last_fetched_at=_UNSET, prev_revision=None):
         clean = {k: v for k, v in fields.items() if k in WATERMARK_FIELDS}
         if not clean:
             return True
@@ -334,9 +379,25 @@ class MemoryStore:
             return False
         if owner is not None and existing.get("lease_owner") is not None and existing.get("lease_owner") != owner:
             return False
+        if prev_revision is not None and int(existing.get("revision", 0) or 0) != int(prev_revision):
+            return False
+        if prev_last_fetched_at is not _UNSET:
+            if prev_last_fetched_at is None:
+                if existing.get("last_fetched_at") is not None:
+                    return False
+            elif existing.get("last_fetched_at") != prev_last_fetched_at:
+                return False
         for k, v in clean.items():
             if v is None:
                 existing.pop(k, None)
+            elif k in _MONOTONIC_WATERMARK_FIELDS and existing.get(k) is not None:
+                new_dt, cur_dt = _parse_iso_ts(v), _parse_iso_ts(existing[k])
+                if new_dt is not None and cur_dt is not None:
+                    if new_dt < cur_dt:
+                        continue
+                elif str(v) < str(existing[k]):
+                    continue
+                existing[k] = v
             else:
                 existing[k] = v
         return True
@@ -510,18 +571,106 @@ class MemoryStore:
         """Take or renew the lease of a match (or of the ingestor); False if another holds it."""
         item = self.tables[STATE].get(match)
         if match != INGESTOR and item is None:
+            self.last_prior_lease = None
             return False
         if not _free(item, owner, now):
+            self.last_prior_lease = None
             return False
+        prior = dict(item) if item is not None else None
         if item is None:
             item = self.tables[STATE][match] = {"match": match}
         item.update(lease_owner=owner, lease_until=until)
+        item.pop("released_at", None)  # R2-P2-7a: clear stale release timestamp on acquisition/renewal
+        self.last_prior_lease = prior
         return True
 
-    def release_lease(self, match, owner):
+    def release_lease(self, match, owner, *, now=None):
         item = self.tables[STATE].get(match)
         if item is not None and item.get("lease_owner") == owner:
             item["lease_until"] = 0
+            item["released_at"] = float(time.time() if now is None else now)
+            return True
+        return False
+
+    def signal_rollover_ready(self, owner, *, now, expires_at, valid_until=None, task_def=None):
+        now_f = float(now)
+        valid_f = float(expires_at if valid_until is None else valid_until)
+        exp_i = int(math.ceil(float(expires_at)))
+        claim_exp = now_f - ROLLOVER_CLAIM_STALE_SECONDS
+        td_s = str(task_def) if task_def else None
+        cur = self.tables[STATE].get(ROLLOVER_READY_KEY)
+        if cur is not None:
+            if cur.get("ready_owner") == owner:
+                # R6-P1-4 / R10-P2-1 / R13-P2-2: preserve claimed_by/claimed_at when refreshing our own heartbeat,
+                # store exact float valid_until alongside integer TTL expires_at, and record ready_task_def!
+                cur["ready_at"] = now_f
+                cur["expires_at"] = exp_i
+                cur["valid_until"] = valid_f
+                if td_s is not None:
+                    cur["ready_task_def"] = td_s
+                return True
+            # R7-P1-4(a): never let a 2nd overlapping successor overwrite an active or claimed sentinel!
+            claimed_by = cur.get("claimed_by")
+            claimed_at = cur.get("claimed_at")
+            cur_vu = cur.get("valid_until")
+            exp_val = float(cur_vu) if isinstance(cur_vu, (int, float)) else float(cur.get("expires_at") or 0)
+            replaceable = (
+                (exp_val <= now_f and claimed_by is None)
+                or (claimed_by is not None and isinstance(claimed_at, (int, float)) and float(claimed_at) <= claim_exp)
+            )
+            if not replaceable:
+                return False
+        doc = {
+            "match": ROLLOVER_READY_KEY,
+            "ready_owner": owner,
+            "ready_at": now_f,
+            "expires_at": exp_i,
+            "valid_until": valid_f,
+        }
+        if td_s is not None:
+            doc["ready_task_def"] = td_s
+        self.tables[STATE][ROLLOVER_READY_KEY] = doc
+        return True
+
+    def get_rollover_ready(self):
+        return self.get_state(ROLLOVER_READY_KEY)
+
+    def claim_rollover_handoff(self, ready_owner, incumbent, *, now, expected_task_def=None):
+        item = self.tables[STATE].get(ROLLOVER_READY_KEY)
+        if item is None or item.get("ready_owner") != ready_owner:
+            return False
+        # R13-P2-2: when incumbent knows the expected replacement task definition, require ready_task_def match!
+        if expected_task_def and item.get("ready_task_def") != str(expected_task_def):
+            return False
+        # R8-P1-5: idempotent for the same (ready_owner, incumbent) pair after a lost claim ACK!
+        if item.get("claimed_by") not in (None, incumbent):
+            return False
+        cur_vu = item.get("valid_until")
+        eff_valid = float(cur_vu) if isinstance(cur_vu, (int, float)) else float(item.get("expires_at") or 0)
+        if eff_valid <= float(now):
+            return False
+        item["claimed_by"] = incumbent
+        if item.get("claimed_at") is None:
+            item["claimed_at"] = float(now)
+        return True
+
+    def refresh_rollover_claim(self, owner, incumbent, *, now, expires_at, valid_until=None):
+        # R9-P1-3 / R10-P2-1: refresh ONLY ready_at/expires_at/valid_until when sentinel is owned by `owner` and claimed by `incumbent`!
+        cur = self.tables[STATE].get(ROLLOVER_READY_KEY)
+        if cur is None or cur.get("ready_owner") != owner or cur.get("claimed_by") != incumbent:
+            return False
+        valid_f = float(expires_at if valid_until is None else valid_until)
+        cur["ready_at"] = float(now)
+        cur["expires_at"] = int(math.ceil(float(expires_at)))
+        cur["valid_until"] = valid_f
+        return True
+
+    def clear_rollover_ready(self, owner, *, force=False):
+        item = self.tables[STATE].get(ROLLOVER_READY_KEY)
+        if item is not None and item.get("ready_owner") == owner:
+            if not force and item.get("claimed_by") is not None:
+                return False
+            self.tables[STATE].pop(ROLLOVER_READY_KEY, None)
             return True
         return False
 
@@ -558,25 +707,42 @@ class MemoryStore:
     def get_quota_account(self):
         return self.get_state(QUOTA_ACCOUNT_KEY)
 
-    def record_provider_embargo(self, paused_until, *, remaining=None, limit=None, reset_at=None, now):
+    def record_provider_embargo(self, paused_until, *, remaining=None, limit=None, reset_at=None, now, observed_at=None, remaining_until=None):
         item = self.tables[STATE].setdefault(QUOTA_ACCOUNT_KEY, {"match": QUOTA_ACCOUNT_KEY})
         if paused_until is not None:
-            cur = item.get("provider_paused_until") or 0
-            if int(paused_until) > cur:
-                item["provider_paused_until"] = int(paused_until)
+            pu_f = float(paused_until)
+            cur = float(item.get("provider_paused_until") or 0)
+            if pu_f > cur:
+                item["provider_paused_until"] = pu_f
         if remaining is not None:
             item["provider_remaining"] = int(remaining)
         if reset_at is not None:
-            cur_rst = item.get("provider_reset_at") or 0
-            if int(reset_at) > cur_rst:
-                item["provider_reset_at"] = int(reset_at)
+            rst_f = float(reset_at)
+            cur_rst = float(item.get("provider_reset_at") or 0)
+            if rst_f > cur_rst:
+                item["provider_reset_at"] = rst_f
         if limit is not None:
             item["provider_limit"] = int(limit)
+        # R14-P1-4: persist monotonic provider_observed_at and active cap provider_remaining_until on quota#account
+        # so even a throttled UTC day-row write cannot be widened to midnight by an older delayed refusal!
+        if observed_at is not None:
+            obs_f = float(observed_at)
+            cur_obs = item.get("provider_observed_at")
+            if not isinstance(cur_obs, (int, float)) or obs_f > float(cur_obs):
+                item["provider_observed_at"] = obs_f
+                if remaining_until is not None:
+                    item["provider_remaining_until"] = float(remaining_until)
+                else:
+                    item.pop("provider_remaining_until", None)
+            elif obs_f == float(cur_obs) and remaining_until is not None:
+                cur_ru = item.get("provider_remaining_until")
+                if not isinstance(cur_ru, (int, float)) or float(remaining_until) < float(cur_ru):
+                    item["provider_remaining_until"] = float(remaining_until)
         item["expires_at"] = int(now + 48 * 3600)
         return dict(item)
 
-    def can_consume_daily_quota(self, utc_day, budget, *, now, reserve=0):
-        """Read-only durable quota check (zero mutation / zero charge — Claude R4 P2-6)."""
+    def can_consume_daily_quota(self, utc_day, budget, *, now, reserve=0, inflight=0):
+        """Read-only durable quota check (zero mutation / zero charge — Claude R4 P2-6, PL-46)."""
         acct = self.tables[STATE].get(QUOTA_ACCOUNT_KEY)
         if acct is not None:
             paused_until = acct.get("provider_paused_until") or 0
@@ -586,8 +752,9 @@ class MemoryStore:
         item = self.tables[STATE].get(key)
         if item is not None:
             rem = item.get("provider_remaining")
-            reset_at = item.get("provider_reset_at") or 0
-            if rem is not None and rem <= reserve and reset_at > now:
+            # R4-P2-3 / R10-P1-1: cap block deadline with min(provider_reset_at or UTC day end, provider_remaining_until).
+            block_until = _quota_block_until(utc_day, item)
+            if rem is not None and (rem - max(0, int(inflight))) <= reserve and block_until > now:
                 return False, dict(item)
             if budget > 0 and item.get("live_calls", 0) >= budget:
                 return False, dict(item)
@@ -610,19 +777,94 @@ class MemoryStore:
         item["expires_at"] = int(now + 48 * 3600)
         return True, dict(item)
 
-    def record_provider_quota(self, utc_day, *, remaining, reset_at, limit=None, now, paused_until=None):
+    def record_provider_quota(self, utc_day, *, remaining, reset_at, limit=None, now, paused_until=None, remaining_until=None):
         # Astra P1-07: durably establish monotonic account-wide embargo FIRST before UTC-day telemetry!
         if paused_until is not None:
             self.record_provider_embargo(paused_until, remaining=remaining, limit=limit, reset_at=reset_at, now=now)
         key = f"{QUOTA_PREFIX}{utc_day}"
         item = self.tables[STATE].setdefault(key, {"match": key, "live_calls": 0})
+        now_f = float(now)
+        cur_rst = item.get("provider_reset_at")
+        # R2-P2-4c / R12-P1-4: ignore stale responses belonging to a strictly older reset window (float 60.0 s)!
+        if cur_rst is not None and reset_at is not None and float(reset_at) < float(cur_rst) - 60.0:
+            return dict(item)
+        # R12-P1-3 / R13-P1-4 / R13-P1-5: reject observations strictly older than provider_window_floor
+        # (or carrying an explicit reset_at <= provider_window_floor)!
+        cur_floor = item.get("provider_window_floor")
+        if isinstance(cur_floor, (int, float)) and (
+            now_f < float(cur_floor) or (reset_at is not None and float(reset_at) <= float(cur_floor))
+        ):
+            return dict(item)
+        new_window = (
+            cur_rst is not None
+            and reset_at is not None
+            and float(reset_at) > float(cur_rst) + 60.0
+        )
+        expired_window = (
+            cur_rst is not None
+            and reset_at is None
+            and float(cur_rst) <= now_f
+        )
+        cur_rem_until = item.get("provider_remaining_until")
+        expired_rem_until = isinstance(cur_rem_until, (int, float)) and float(cur_rem_until) <= now_f
+        crossed_candidates = []
+        if cur_rst is not None and float(cur_rst) <= now_f and (expired_window or new_window):
+            crossed_candidates.append(float(cur_rst))
+        if expired_rem_until and remaining is not None:
+            crossed_candidates.append(float(cur_rem_until))
         if remaining is not None:
-            item["provider_remaining"] = int(remaining)
+            cur_rem = item.get("provider_remaining")
+            rem_i = int(remaining)
+            replaced = cur_rem is None or new_window or expired_window or expired_rem_until
+            lowered = (not replaced) and rem_i < int(cur_rem)
+            if replaced:
+                item["provider_remaining"] = rem_i
+                if expired_window:
+                    item.pop("provider_reset_at", None)
+            elif lowered:
+                item["provider_remaining"] = rem_i
+            if crossed_candidates and replaced:
+                new_floor = max(crossed_candidates)
+                item["provider_window_floor"] = max(float(cur_floor), new_floor) if isinstance(cur_floor, (int, float)) else new_floor
+            prev_obs = item.get("provider_observed_at")
+            if replaced or lowered:
+                if remaining_until is not None:
+                    item["provider_remaining_until"] = float(remaining_until)
+                elif replaced or not isinstance(prev_obs, (int, float)) or now_f >= float(prev_obs):
+                    # R14-P1-3: when an older observation lowers remaining without replacing the window,
+                    # preserve the newer observation's active provider_remaining_until cap!
+                    item.pop("provider_remaining_until", None)
+            elif (
+                remaining_until is not None
+                and cur_rem is not None
+                and rem_i == int(cur_rem)
+                and isinstance(cur_rem_until, (int, float))
+                and float(remaining_until) > float(cur_rem_until)
+            ):
+                item["provider_remaining_until"] = float(remaining_until)
+            # R10-P1-2: record monotonic provider_observed_at whenever a valid remaining header is observed!
+            if replaced or lowered or (cur_rem is not None and rem_i == int(cur_rem)):
+                item["provider_observed_at"] = max(float(prev_obs), now_f) if isinstance(prev_obs, (int, float)) else now_f
+        elif new_window:
+            # R4-P1-1a / R13-P1-4 / R14-P1-2: reset-only window advance MUST clear stale previous-window
+            # provider_remaining & provider_remaining_until and persist max(expired cur_rst, expired cur_rem_until) as provider_window_floor!
+            ro_crossed = []
+            if cur_rst is not None and float(cur_rst) <= now_f:
+                ro_crossed.append(float(cur_rst))
+            if expired_rem_until:
+                ro_crossed.append(float(cur_rem_until))
+            if ro_crossed:
+                new_floor = max(ro_crossed)
+                item["provider_window_floor"] = max(float(cur_floor), new_floor) if isinstance(cur_floor, (int, float)) else new_floor
+            item.pop("provider_remaining", None)
+            item.pop("provider_remaining_until", None)
         if reset_at is not None:
-            item["provider_reset_at"] = int(reset_at)
+            rst_f = float(reset_at)
+            if cur_rst is None or rst_f > float(cur_rst):
+                item["provider_reset_at"] = rst_f
         if limit is not None:
             item["provider_limit"] = int(limit)
-        item["expires_at"] = int(now + 48 * 3600)
+        item["expires_at"] = int(now_f + 48 * 3600)
         return dict(item)
 
     def record_handoff_funnel(
@@ -675,6 +917,7 @@ class DynamoStore:
             config=Config(connect_timeout=3, read_timeout=5, retries={"max_attempts": 2}),
         )
         self._to, self._from = TypeSerializer(), TypeDeserializer()
+        self.last_prior_lease = None
 
     def _item(self, item):
         return {k: self._to.serialize(Decimal(str(v)) if isinstance(v, float) else v) for k, v in item.items() if v is not None}
@@ -802,16 +1045,30 @@ class DynamoStore:
                 return False
             raise
 
-    def touch_watermarks(self, match, fields, *, owner=None, now=None):
-        """Fenced non-revision-bumping watermark update on StateTable."""
+    def touch_watermarks(self, match, fields, *, owner=None, now=None, prev_last_fetched_at=_UNSET, prev_revision=None):
+        """Fenced non-revision-bumping watermark update on StateTable with parsed timestamp check & CAS equality (PL-37, R1-P1-6, R2-P2-6)."""
         from botocore.exceptions import ClientError
 
         clean = {k: v for k, v in fields.items() if k in WATERMARK_FIELDS}
         if not clean:
             return True
+        if "last_fetched_at" in clean:
+            if prev_last_fetched_at is _UNSET:
+                existing = self.get_state(match)
+                if existing is None:
+                    return False
+                prev_last_fetched_at = existing.get("last_fetched_at")
+            if clean["last_fetched_at"] is not None and prev_last_fetched_at is not None:
+                new_dt, cur_dt = _parse_iso_ts(clean["last_fetched_at"]), _parse_iso_ts(prev_last_fetched_at)
+                if new_dt is not None and cur_dt is not None:
+                    if new_dt < cur_dt:
+                        return False
+                elif str(clean["last_fetched_at"]) < str(prev_last_fetched_at):
+                    return False
         sets, removes = [], []
         names = {"#m": "match"}
         vals = {}
+        extra_conds = []
         for idx, (k, v) in enumerate(sorted(clean.items())):
             nk = f"#w{idx}"
             names[nk] = k
@@ -821,6 +1078,16 @@ class DynamoStore:
                 vk = f":w{idx}"
                 sets.append(f"{nk} = {vk}")
                 vals[vk] = self._to.serialize(Decimal(str(v)) if isinstance(v, float) else v)
+        if prev_revision is not None:
+            extra_conds.append("revision = :prev_rev")
+            vals[":prev_rev"] = {"N": str(int(prev_revision))}
+        if prev_last_fetched_at is not _UNSET:
+            names["#plf"] = "last_fetched_at"
+            if prev_last_fetched_at is None:
+                extra_conds.append("attribute_not_exists(#plf)")
+            else:
+                extra_conds.append("#plf = :plf")
+                vals[":plf"] = {"S": str(prev_last_fetched_at)}
         expr_parts = []
         if sets:
             expr_parts.append("SET " + ", ".join(sets))
@@ -831,6 +1098,8 @@ class DynamoStore:
         if owner is not None:
             cond += " AND (attribute_not_exists(lease_owner) OR lease_owner = :o)"
             vals[":o"] = {"S": owner}
+        for ec in extra_conds:
+            cond += f" AND {ec}"
         update_op = {
             "TableName": self.names[STATE],
             "Key": {"match": {"S": match}},
@@ -1046,9 +1315,10 @@ class DynamoStore:
         args = {
             "TableName": self.names[STATE],
             "Key": {"match": {"S": match}},
-            "UpdateExpression": "SET lease_owner = :o, lease_until = :u",
+            "UpdateExpression": "SET lease_owner = :o, lease_until = :u REMOVE released_at",
             "ConditionExpression": cond,
             "ExpressionAttributeValues": {":o": {"S": owner}, ":u": {"N": str(int(until))}, ":n": {"N": str(int(now))}},
+            "ReturnValues": "ALL_OLD",
         }
         if match != INGESTOR:
             args["ConditionExpression"] = f"attribute_exists(#m) AND ({cond})"
@@ -1058,30 +1328,36 @@ class DynamoStore:
         attempts = 3 if retry_conflict else 1
         for attempt in range(attempts):
             try:
-                self.client.update_item(**args)
+                res = self.client.update_item(**args)
+                old = res.get("Attributes") if isinstance(res, dict) else None
+                self.last_prior_lease = self._plain(old) if old else None
                 return True
             except ClientError as error:
                 code = error.response.get("Error", {}).get("Code")
                 if code == "ConditionalCheckFailedException":
+                    self.last_prior_lease = None
                     return False
                 if code == "TransactionConflictException":
                     if attempt + 1 < attempts:
                         time.sleep(0.02 * (2 ** attempt))
                         continue
+                    self.last_prior_lease = None
                     return False
                 raise
 
-    def release_lease(self, match, owner):
+    def release_lease(self, match, owner, *, now=None):
         from botocore.exceptions import ClientError
 
+        # R4-P2-5: preserve subsecond precision in released_at so RolloverGapSeconds is accurate to milliseconds!
+        rel_ts = float(time.time() if now is None else now)
         for attempt in range(3):
             try:
                 self.client.update_item(
                     TableName=self.names[STATE],
                     Key={"match": {"S": match}},
-                    UpdateExpression="SET lease_until = :z",
+                    UpdateExpression="SET lease_until = :z, released_at = :r",
                     ConditionExpression="lease_owner = :o",
-                    ExpressionAttributeValues={":o": {"S": owner}, ":z": {"N": "0"}},
+                    ExpressionAttributeValues={":o": {"S": owner}, ":z": {"N": "0"}, ":r": {"N": f"{rel_ts:.3f}"}},
                 )
                 return True
             except ClientError as error:
@@ -1092,6 +1368,143 @@ class DynamoStore:
                     time.sleep(0.02 * (2 ** attempt))
                     continue
                 raise
+
+    def signal_rollover_ready(self, owner, *, now, expires_at, valid_until=None, task_def=None):
+        from botocore.exceptions import ClientError
+
+        now_f = float(now)
+        valid_f = float(expires_at if valid_until is None else valid_until)
+        exp_i = int(math.ceil(float(expires_at)))
+        claim_exp = now_f - ROLLOVER_CLAIM_STALE_SECONDS
+        td_s = str(task_def) if task_def else None
+        # R6-P1-4 / R10-P2-1 / R13-P2-2: refresh same-owner sentinel via UpdateItem first so any concurrent incumbent claim (claimed_by) is preserved!
+        upd_sets = "SET ready_at = :now, expires_at = :exp, valid_until = :vu"
+        upd_vals = {
+            ":o": {"S": owner},
+            ":now": {"N": f"{now_f:.6f}"},
+            ":exp": {"N": str(exp_i)},
+            ":vu": {"N": f"{valid_f:.6f}"},
+        }
+        if td_s is not None:
+            upd_sets += ", ready_task_def = :td"
+            upd_vals[":td"] = {"S": td_s}
+        try:
+            self.client.update_item(
+                TableName=self.names[STATE],
+                Key={"match": {"S": ROLLOVER_READY_KEY}},
+                UpdateExpression=upd_sets,
+                ConditionExpression="ready_owner = :o",
+                ExpressionAttributeValues=upd_vals,
+            )
+            return True
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+        # R7-P1-4(a) / R10-P2-1 / R13-P2-2: condition fallback PutItem so a 2nd overlapping successor NEVER overwrites an active or claimed sentinel!
+        put_doc = {
+            "match": ROLLOVER_READY_KEY,
+            "ready_owner": owner,
+            "ready_at": now_f,
+            "expires_at": exp_i,
+            "valid_until": valid_f,
+        }
+        if td_s is not None:
+            put_doc["ready_task_def"] = td_s
+        try:
+            self.client.put_item(
+                TableName=self.names[STATE],
+                Item=self._item(put_doc),
+                ConditionExpression=(
+                    "attribute_not_exists(#m) "
+                    "OR (attribute_not_exists(claimed_by) AND ((attribute_exists(valid_until) AND valid_until <= :now) OR (attribute_not_exists(valid_until) AND expires_at <= :now))) "
+                    "OR (claimed_at <= :claim_exp)"
+                ),
+                ExpressionAttributeNames={"#m": "match"},
+                ExpressionAttributeValues={
+                    ":now": {"N": f"{now_f:.6f}"},
+                    ":claim_exp": {"N": f"{claim_exp:.6f}"},
+                },
+            )
+            return True
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+
+    def get_rollover_ready(self):
+        return self.get_state(ROLLOVER_READY_KEY)
+
+    def claim_rollover_handoff(self, ready_owner, incumbent, *, now, expected_task_def=None):
+        from botocore.exceptions import ClientError
+
+        cond = (
+            "ready_owner = :ro AND (attribute_not_exists(claimed_by) OR claimed_by = :inc) "
+            "AND ((attribute_exists(valid_until) AND valid_until > :now) OR (attribute_not_exists(valid_until) AND expires_at > :now))"
+        )
+        vals = {
+            ":ro": {"S": ready_owner},
+            ":inc": {"S": incumbent},
+            ":now": {"N": f"{float(now):.6f}"},
+        }
+        if expected_task_def:
+            cond += " AND ready_task_def = :etd"
+            vals[":etd"] = {"S": str(expected_task_def)}
+        try:
+            self.client.update_item(
+                TableName=self.names[STATE],
+                Key={"match": {"S": ROLLOVER_READY_KEY}},
+                UpdateExpression="SET claimed_by = :inc, claimed_at = if_not_exists(claimed_at, :now)",
+                ConditionExpression=cond,
+                ExpressionAttributeValues=vals,
+            )
+            return True
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+
+    def refresh_rollover_claim(self, owner, incumbent, *, now, expires_at, valid_until=None):
+        from botocore.exceptions import ClientError
+
+        valid_f = float(expires_at if valid_until is None else valid_until)
+        exp_i = int(math.ceil(float(expires_at)))
+        # R9-P1-3 / R10-P2-1: refresh ONLY ready_at/expires_at/valid_until for a confirmed (owner, incumbent) claim (NO PutItem fallback!).
+        try:
+            self.client.update_item(
+                TableName=self.names[STATE],
+                Key={"match": {"S": ROLLOVER_READY_KEY}},
+                UpdateExpression="SET ready_at = :now, expires_at = :exp, valid_until = :vu",
+                ConditionExpression="ready_owner = :o AND claimed_by = :inc",
+                ExpressionAttributeValues={
+                    ":o": {"S": owner},
+                    ":inc": {"S": incumbent},
+                    ":now": {"N": f"{float(now):.6f}"},
+                    ":exp": {"N": str(exp_i)},
+                    ":vu": {"N": f"{valid_f:.6f}"},
+                },
+            )
+            return True
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+
+    def clear_rollover_ready(self, owner, *, force=False):
+        from botocore.exceptions import ClientError
+
+        cond = "ready_owner = :o" if force else "ready_owner = :o AND attribute_not_exists(claimed_by)"
+        try:
+            self.client.delete_item(
+                TableName=self.names[STATE],
+                Key={"match": {"S": ROLLOVER_READY_KEY}},
+                ConditionExpression=cond,
+                ExpressionAttributeValues={":o": {"S": owner}},
+            )
+            return True
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
 
     def _state_fence_check(self, match, owner, state_revision):
         cond_parts = ["attribute_exists(#m)", "(attribute_not_exists(lease_owner) OR lease_owner = :o)"]
@@ -1256,45 +1669,113 @@ class DynamoStore:
     def get_quota_account(self):
         return self.get_state(QUOTA_ACCOUNT_KEY)
 
-    def record_provider_embargo(self, paused_until, *, remaining=None, limit=None, reset_at=None, now):
-        """Monotonically advance account-wide provider_paused_until on quota#account (never loosens active embargo)."""
+    def record_provider_embargo(self, paused_until, *, remaining=None, limit=None, reset_at=None, now, observed_at=None, remaining_until=None):
+        """Monotonically advance account-wide provider_paused_until (and optional observed_at / remaining_until cap) on quota#account."""
         from botocore.exceptions import ClientError
 
         sets = ["expires_at = :ttl"]
+        removes = []
         vals = {":ttl": {"N": str(int(now + 48 * 3600))}}
-        cond = None
+        conds = []
         if paused_until is not None:
             sets.append("provider_paused_until = :until")
-            vals[":until"] = {"N": str(int(paused_until))}
-            cond = "attribute_not_exists(provider_paused_until) OR provider_paused_until < :until"
+            vals[":until"] = {"N": f"{float(paused_until):.6f}"}
+            conds.append("(attribute_not_exists(provider_paused_until) OR provider_paused_until < :until)")
         if remaining is not None:
             sets.append("provider_remaining = :rem")
             vals[":rem"] = {"N": str(int(remaining))}
         if reset_at is not None:
             sets.append("provider_reset_at = :rst")
-            vals[":rst"] = {"N": str(int(reset_at))}
+            vals[":rst"] = {"N": f"{float(reset_at):.6f}"}
         if limit is not None:
             sets.append("provider_limit = :lim")
             vals[":lim"] = {"N": str(int(limit))}
+        if observed_at is not None:
+            obs_f = float(observed_at)
+            sets.append("provider_observed_at = :obs")
+            vals[":obs"] = {"N": f"{obs_f:.6f}"}
+            conds.append("(attribute_not_exists(provider_observed_at) OR provider_observed_at <= :obs)")
+            if remaining_until is not None:
+                sets.append("provider_remaining_until = :rem_until")
+                vals[":rem_until"] = {"N": f"{float(remaining_until):.6f}"}
+            else:
+                removes.append("provider_remaining_until")
+        expr = "SET " + ", ".join(sets) + ((" REMOVE " + ", ".join(removes)) if removes else "")
         args = {
             "TableName": self.names[STATE],
             "Key": {"match": {"S": QUOTA_ACCOUNT_KEY}},
-            "UpdateExpression": "SET " + ", ".join(sets),
+            "UpdateExpression": expr,
             "ExpressionAttributeValues": vals,
             "ReturnValues": "ALL_NEW",
         }
-        if cond is not None:
-            args["ConditionExpression"] = cond
+        if conds:
+            args["ConditionExpression"] = " AND ".join(conds)
         try:
             res = self.client.update_item(**args)
             return self._plain(res.get("Attributes", {}))
         except ClientError as error:
-            if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
-                return self.get_quota_account() or {"match": QUOTA_ACCOUNT_KEY}
-            raise
+            if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+        cur = self.get_quota_account() or {"match": QUOTA_ACCOUNT_KEY}
+        if observed_at is not None:
+            obs_f = float(observed_at)
+            cur_obs = cur.get("provider_observed_at")
+            if isinstance(cur_obs, (int, float)) and float(cur_obs) > obs_f:
+                if paused_until is not None and float(paused_until) > float(cur.get("provider_paused_until") or 0):
+                    fb_sets = ["expires_at = :ttl", "provider_paused_until = :until"]
+                    fb_vals = {":ttl": {"N": str(int(now + 48 * 3600))}, ":until": {"N": f"{float(paused_until):.6f}"}}
+                    if remaining is not None:
+                        fb_sets.append("provider_remaining = :rem")
+                        fb_vals[":rem"] = {"N": str(int(remaining))}
+                    if reset_at is not None:
+                        fb_sets.append("provider_reset_at = :rst")
+                        fb_vals[":rst"] = {"N": f"{float(reset_at):.6f}"}
+                    if limit is not None:
+                        fb_sets.append("provider_limit = :lim")
+                        fb_vals[":lim"] = {"N": str(int(limit))}
+                    try:
+                        res = self.client.update_item(
+                            TableName=self.names[STATE],
+                            Key={"match": {"S": QUOTA_ACCOUNT_KEY}},
+                            UpdateExpression="SET " + ", ".join(fb_sets),
+                            ConditionExpression="attribute_not_exists(provider_paused_until) OR provider_paused_until < :until",
+                            ExpressionAttributeValues=fb_vals,
+                            ReturnValues="ALL_NEW",
+                        )
+                        return self._plain(res.get("Attributes", {}))
+                    except ClientError as error:
+                        if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                            raise
+                        return self.get_quota_account() or {"match": QUOTA_ACCOUNT_KEY}
+                return cur
+            if not isinstance(cur_obs, (int, float)) or obs_f > float(cur_obs):
+                obs_sets = ["expires_at = :ttl", "provider_observed_at = :obs"]
+                obs_removes = []
+                obs_vals = {":ttl": {"N": str(int(now + 48 * 3600))}, ":obs": {"N": f"{obs_f:.6f}"}}
+                if remaining_until is not None:
+                    obs_sets.append("provider_remaining_until = :rem_until")
+                    obs_vals[":rem_until"] = {"N": f"{float(remaining_until):.6f}"}
+                else:
+                    obs_removes.append("provider_remaining_until")
+                obs_expr = "SET " + ", ".join(obs_sets) + ((" REMOVE " + ", ".join(obs_removes)) if obs_removes else "")
+                try:
+                    res = self.client.update_item(
+                        TableName=self.names[STATE],
+                        Key={"match": {"S": QUOTA_ACCOUNT_KEY}},
+                        UpdateExpression=obs_expr,
+                        ConditionExpression="attribute_not_exists(provider_observed_at) OR provider_observed_at < :obs",
+                        ExpressionAttributeValues=obs_vals,
+                        ReturnValues="ALL_NEW",
+                    )
+                    return self._plain(res.get("Attributes", {}))
+                except ClientError as error:
+                    if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                        raise
+                    return self.get_quota_account() or {"match": QUOTA_ACCOUNT_KEY}
+        return cur
 
-    def can_consume_daily_quota(self, utc_day, budget, *, now, reserve=0):
-        """Read-only durable quota check (zero mutation / zero charge — Claude R4 P2-6)."""
+    def can_consume_daily_quota(self, utc_day, budget, *, now, reserve=0, inflight=0):
+        """Read-only durable quota check (zero mutation / zero charge — Claude R4 P2-6, PL-46)."""
         acct = self.get_quota_account()
         if acct is not None:
             paused_until = acct.get("provider_paused_until") or 0
@@ -1304,8 +1785,9 @@ class DynamoStore:
         existing = self.get_state(key)
         if existing is not None:
             rem = existing.get("provider_remaining")
-            reset_at = existing.get("provider_reset_at") or 0
-            if rem is not None and rem <= reserve and reset_at > now:
+            # R4-P2-3 / R10-P1-1: cap block deadline with min(provider_reset_at or UTC day end, provider_remaining_until).
+            block_until = _quota_block_until(utc_day, existing)
+            if rem is not None and (rem - max(0, int(inflight))) <= reserve and block_until > now:
                 return False, existing
             if budget > 0 and existing.get("live_calls", 0) >= budget:
                 return False, existing
@@ -1341,30 +1823,412 @@ class DynamoStore:
                 return False, self.get_state(key) or {"match": key, "live_calls": budget}
             raise
 
-    def record_provider_quota(self, utc_day, *, remaining, reset_at, limit=None, now, paused_until=None):
+    def record_provider_quota(self, utc_day, *, remaining, reset_at, limit=None, now, paused_until=None, remaining_until=None):
+        from botocore.exceptions import ClientError
+
         # Astra P1-07: durably establish monotonic account-wide embargo FIRST before UTC-day telemetry!
         if paused_until is not None:
             self.record_provider_embargo(paused_until, remaining=remaining, limit=limit, reset_at=reset_at, now=now)
         key = f"{QUOTA_PREFIX}{utc_day}"
-        sets = ["expires_at = :ttl"]
-        vals = {":ttl": {"N": str(int(now + 48 * 3600))}}
-        if remaining is not None:
-            sets.append("provider_remaining = :rem")
-            vals[":rem"] = {"N": str(int(remaining))}
-        if reset_at is not None:
-            sets.append("provider_reset_at = :rst")
-            vals[":rst"] = {"N": str(int(reset_at))}
+        now_f = float(now)
+        obs_str = f"{now_f:.6f}"
+        rem_until_str = f"{float(remaining_until):.6f}" if remaining_until is not None else None
+        base_sets = ["expires_at = :ttl"]
+        base_vals = {":ttl": {"N": str(int(now_f + 48 * 3600))}}
         if limit is not None:
-            sets.append("provider_limit = :lim")
-            vals[":lim"] = {"N": str(int(limit))}
-        res = self.client.update_item(
-            TableName=self.names[STATE],
-            Key={"match": {"S": key}},
-            UpdateExpression="SET " + ", ".join(sets),
-            ExpressionAttributeValues=vals,
-            ReturnValues="ALL_NEW",
-        )
-        return self._plain(res.get("Attributes", {}))
+            base_sets.append("provider_limit = :lim")
+            base_vals[":lim"] = {"N": str(int(limit))}
+
+        def _try_update(sets, vals, *, cond=None, removes=()):
+            expr = "SET " + ", ".join(sets)
+            if removes:
+                expr += " REMOVE " + ", ".join(removes)
+            kwargs = {
+                "TableName": self.names[STATE],
+                "Key": {"match": {"S": key}},
+                "UpdateExpression": expr,
+                "ExpressionAttributeValues": vals,
+                "ReturnValues": "ALL_NEW",
+            }
+            if cond is not None:
+                kwargs["ConditionExpression"] = cond
+            res = self.client.update_item(**kwargs)
+            return self._plain(res.get("Attributes", {}))
+
+        def _try_update_atomic_obs(sets, vals, *, cond, removes=(), preserve_rem_until_on_older=True):
+            # R12-P2-1 / R14-P1-3: commit BOTH quota values AND provider_observed_at = :obs in ONE atomic UpdateItem first!
+            # ONLY on ConditionalCheckFailedException, read get_state(key) once: if cur_obs > now_f, retry WITHOUT
+            # touching provider_observed_at — and unless crossing an expired boundary or advancing to a strictly newer
+            # window, preserve any newer observation's active provider_remaining_until cap!
+            try:
+                return _try_update(
+                    sets + ["provider_observed_at = :obs"],
+                    {**vals, ":obs": {"N": obs_str}},
+                    cond=f"({cond}) AND (attribute_not_exists(provider_observed_at) OR provider_observed_at <= :obs)",
+                    removes=removes,
+                )
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise
+            cur = self.get_state(key)
+            cur_obs = cur.get("provider_observed_at") if isinstance(cur, dict) else None
+            if isinstance(cur_obs, (int, float)) and float(cur_obs) > now_f:
+                cur_rst = cur.get("provider_reset_at") if isinstance(cur, dict) else None
+                advancing_window = (
+                    isinstance(cur_rst, (int, float))
+                    and reset_at is not None
+                    and float(cur_rst) < float(reset_at) - 60.0
+                )
+                if preserve_rem_until_on_older and not advancing_window:
+                    fb_removes = tuple(a for a in removes if a != "provider_remaining_until")
+                else:
+                    fb_removes = removes
+                return _try_update(sets, vals, cond=cond, removes=fb_removes)
+            raise ClientError({"Error": {"Code": "ConditionalCheckFailedException", "Message": "cond"}}, "UpdateItem")
+
+        rem_extra_sets = ["provider_remaining_until = :rem_until"] if rem_until_str is not None else []
+        rem_extra_vals = {":rem_until": {"N": rem_until_str}} if rem_until_str is not None else {}
+        rem_extra_removes = () if rem_until_str is not None else ("provider_remaining_until",)
+        floor_guard = "(attribute_not_exists(provider_window_floor) OR provider_window_floor <= :now_f)"
+        floor_guard_rst = "(attribute_not_exists(provider_window_floor) OR (provider_window_floor <= :now_f AND provider_window_floor < :rst))"
+        rem_until_active = "(attribute_not_exists(provider_remaining_until) OR provider_remaining_until > :now_f)"
+
+        # R1-P2-3 / R2-P2-4c / R3-P2-3 / R4-P1-1 / R10-P1-1 / R10-P1-2 / R11-P1-2 / R12-P1-3 / R12-P1-4 / R12-P2-1 /
+        # R13-P1-3 / R13-P1-4 / R13-P1-5 / R13-P2-1:
+        # - Fractional float provider_reset_at (60.0 s window math, no integer truncation!)
+        # - Single atomic UpdateItem for quota values + provider_observed_at (including equal-remaining reset advance;
+        #   fallback without obs ONLY when get_state confirms cur_obs > now_f; zero 2-step _advance_observed_at!)
+        # - Strict provider_remaining > :rem in Attempt 1 so equal-count (0 == 0) reset fills preserve provider_remaining_until
+        # - Persist provider_window_floor = max(prev_floor, crossed_boundary) atomically across expired_window,
+        #   explicit new_window crossing expired cur_rst <= now_f, AND expired provider_remaining_until <= now_f recovery
+        # - Reject pre-floor observations (now_f < provider_window_floor OR reset_at <= provider_window_floor) in ALL branches!
+        if remaining is not None and reset_at is not None:
+            rst_f = float(reset_at)
+            rst_str = f"{rst_f:.6f}"
+            rst_cutoff_str = f"{rst_f - 60.0:.6f}"
+            rst_plus_60_str = f"{rst_f + 60.0:.6f}"
+            rem_i = int(remaining)
+            try:
+                # Attempt 1: active-window / non-expired-boundary fast path (1 atomic UpdateItem; strict > :rem preserves provider_remaining_until on 0 == 0!).
+                return _try_update_atomic_obs(
+                    base_sets + ["provider_remaining = :rem", "provider_reset_at = :rst"] + rem_extra_sets,
+                    {
+                        **base_vals,
+                        **rem_extra_vals,
+                        ":rem": {"N": str(rem_i)},
+                        ":rst": {"N": rst_str},
+                        ":rst_cutoff": {"N": rst_cutoff_str},
+                        ":now_f": {"N": obs_str},
+                    },
+                    cond=(
+                        f"{floor_guard_rst} AND {rem_until_active} AND ("
+                        "(attribute_not_exists(provider_reset_at) AND (attribute_not_exists(provider_remaining) OR provider_remaining > :rem)) "
+                        "OR (provider_reset_at > :now_f AND provider_reset_at <= :rst AND (attribute_not_exists(provider_remaining) OR provider_remaining > :rem OR provider_reset_at < :rst_cutoff))"
+                        ")"
+                    ),
+                    removes=rem_extra_removes,
+                )
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise
+            try:
+                # Attempt 2: active same-window jitter (cur_rst in (rst, rst + 60.0]) -> lower remaining ONLY without rewinding provider_reset_at!
+                return _try_update_atomic_obs(
+                    base_sets + ["provider_remaining = :rem"] + rem_extra_sets,
+                    {
+                        **base_vals,
+                        **rem_extra_vals,
+                        ":rem": {"N": str(rem_i)},
+                        ":rst": {"N": rst_str},
+                        ":rst_plus_60": {"N": rst_plus_60_str},
+                        ":now_f": {"N": obs_str},
+                    },
+                    cond=(
+                        f"{floor_guard_rst} AND {rem_until_active} "
+                        "AND provider_reset_at > :rst AND provider_reset_at <= :rst_plus_60 "
+                        "AND (attribute_not_exists(provider_remaining) OR provider_remaining > :rem)"
+                    ),
+                    removes=rem_extra_removes,
+                )
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise
+            # Boundary-crossing step (R13-P1-4): handle expired provider_reset_at (explicit new_window) or expired
+            # provider_remaining_until recovery atomically while recording provider_window_floor = max(prev_floor, crossed)!
+            cur_row = self.get_state(key)
+            if isinstance(cur_row, dict):
+                old_rst = cur_row.get("provider_reset_at")
+                old_rem_until = cur_row.get("provider_remaining_until")
+                old_rst_expired_new_win = (
+                    isinstance(old_rst, (int, float))
+                    and float(old_rst) <= now_f
+                    and float(old_rst) < rst_f - 60.0
+                )
+                old_rem_until_expired = (
+                    isinstance(old_rem_until, (int, float))
+                    and float(old_rem_until) <= now_f
+                    and not (isinstance(old_rst, (int, float)) and float(old_rst) > rst_f + 60.0)
+                )
+                if old_rst_expired_new_win or old_rem_until_expired:
+                    crossed = []
+                    if old_rst_expired_new_win:
+                        crossed.append(float(old_rst))
+                    if old_rem_until_expired:
+                        crossed.append(float(old_rem_until))
+                    prev_floor = cur_row.get("provider_window_floor")
+                    new_floor_f = max(crossed + ([float(prev_floor)] if isinstance(prev_floor, (int, float)) else []))
+                    bc_sets = base_sets + ["provider_remaining = :rem", "provider_window_floor = :floor"] + rem_extra_sets
+                    bc_vals = {
+                        **base_vals,
+                        **rem_extra_vals,
+                        ":rem": {"N": str(rem_i)},
+                        ":rst": {"N": rst_str},
+                        ":now_f": {"N": obs_str},
+                        ":floor": {"N": f"{new_floor_f:.6f}"},
+                    }
+                    bc_conds = [floor_guard_rst]
+                    if isinstance(old_rst, (int, float)):
+                        bc_conds.append("provider_reset_at = :old_rst")
+                        bc_vals[":old_rst"] = {"N": f"{float(old_rst):.6f}"}
+                        if rst_f >= float(old_rst):
+                            bc_sets.append("provider_reset_at = :rst")
+                    else:
+                        bc_conds.append("attribute_not_exists(provider_reset_at)")
+                        bc_sets.append("provider_reset_at = :rst")
+                    if old_rem_until_expired:
+                        bc_conds.append("provider_remaining_until = :old_rem_until")
+                        bc_vals[":old_rem_until"] = {"N": f"{float(old_rem_until):.6f}"}
+                    try:
+                        return _try_update_atomic_obs(
+                            bc_sets,
+                            bc_vals,
+                            cond=" AND ".join(bc_conds),
+                            removes=rem_extra_removes,
+                            preserve_rem_until_on_older=False,
+                        )
+                    except ClientError as error:
+                        if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                            raise
+            try:
+                # Attempt 3 (R5-P1-2 / R13-P2-1): out-of-order STRICTLY HIGHER remaining (provider_remaining < :rem)
+                # initializes or advances same-window provider_reset_at ONLY (preserves Attempt3Ddb 3-call contract!).
+                return _try_update(
+                    base_sets + ["provider_reset_at = :rst"],
+                    {
+                        **base_vals,
+                        ":rem": {"N": str(rem_i)},
+                        ":rst": {"N": rst_str},
+                        ":rst_cutoff": {"N": rst_cutoff_str},
+                        ":now_f": {"N": obs_str},
+                    },
+                    cond=(
+                        f"{floor_guard_rst} "
+                        "AND (attribute_not_exists(provider_remaining) OR provider_remaining < :rem) "
+                        "AND (attribute_not_exists(provider_reset_at) OR (provider_reset_at >= :rst_cutoff AND provider_reset_at < :rst))"
+                    ),
+                )
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise
+            try:
+                # Attempt 4a (R13-P1-3 / R13-P2-1): equal-remaining reset fill/advance commits BOTH provider_reset_at
+                # AND monotonic provider_observed_at in ONE atomic write, NEVER removing provider_remaining_until!
+                return _try_update_atomic_obs(
+                    base_sets + ["provider_reset_at = :rst"],
+                    {
+                        **base_vals,
+                        ":rem": {"N": str(rem_i)},
+                        ":rst": {"N": rst_str},
+                        ":rst_cutoff": {"N": rst_cutoff_str},
+                        ":now_f": {"N": obs_str},
+                    },
+                    cond=(
+                        f"{floor_guard_rst} AND provider_remaining = :rem "
+                        "AND (attribute_not_exists(provider_reset_at) OR (provider_reset_at >= :rst_cutoff AND provider_reset_at < :rst))"
+                    ),
+                )
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise
+            try:
+                # Attempt 4b (R11-P1-2): equal-remaining same-window observation (provider_reset_at already >= :rst) advances provider_observed_at!
+                return _try_update(
+                    base_sets + ["provider_observed_at = :obs"],
+                    {
+                        **base_vals,
+                        ":obs": {"N": obs_str},
+                        ":now_f": {"N": obs_str},
+                        ":rem": {"N": str(rem_i)},
+                        ":rst": {"N": rst_str},
+                        ":rst_plus_60": {"N": rst_plus_60_str},
+                    },
+                    cond=(
+                        f"{floor_guard_rst} "
+                        "AND (attribute_not_exists(provider_reset_at) OR provider_reset_at <= :rst_plus_60) "
+                        "AND provider_remaining = :rem "
+                        "AND (attribute_not_exists(provider_observed_at) OR provider_observed_at < :obs)"
+                    ),
+                )
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                    return self.get_state(key) or {"match": key}
+                raise
+
+        if remaining is not None:
+            rem_i = int(remaining)
+            try:
+                if rem_until_str is not None:
+                    active_cond = (
+                        f"{floor_guard} AND {rem_until_active} AND (attribute_not_exists(provider_reset_at) OR provider_reset_at > :now_f) "
+                        "AND (attribute_not_exists(provider_remaining) OR provider_remaining > :rem "
+                        "OR (provider_remaining = :rem AND attribute_exists(provider_remaining_until) AND provider_remaining_until < :rem_until))"
+                    )
+                else:
+                    active_cond = (
+                        f"{floor_guard} AND {rem_until_active} AND (attribute_not_exists(provider_reset_at) OR provider_reset_at > :now_f) "
+                        "AND (attribute_not_exists(provider_remaining) OR provider_remaining > :rem)"
+                    )
+                return _try_update_atomic_obs(
+                    base_sets + ["provider_remaining = :rem"] + rem_extra_sets,
+                    {**base_vals, **rem_extra_vals, ":rem": {"N": str(rem_i)}, ":now_f": {"N": obs_str}},
+                    cond=active_cond,
+                    removes=rem_extra_removes,
+                )
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise
+            # R12-P1-3 / R13-P1-4: previous reset_at OR provider_remaining_until already expired -> capture exact boundary,
+            # persist provider_window_floor = max(prev_floor, crossed), replace remaining, and REMOVE expired attributes atomically!
+            cur_row = self.get_state(key)
+            if isinstance(cur_row, dict):
+                old_rst = cur_row.get("provider_reset_at")
+                old_rem_until = cur_row.get("provider_remaining_until")
+                old_rst_expired = isinstance(old_rst, (int, float)) and float(old_rst) <= now_f
+                old_rem_until_expired = isinstance(old_rem_until, (int, float)) and float(old_rem_until) <= now_f
+                if old_rst_expired or old_rem_until_expired:
+                    crossed = []
+                    if old_rst_expired:
+                        crossed.append(float(old_rst))
+                    if old_rem_until_expired:
+                        crossed.append(float(old_rem_until))
+                    prev_floor = cur_row.get("provider_window_floor")
+                    new_floor_f = max(crossed + ([float(prev_floor)] if isinstance(prev_floor, (int, float)) else []))
+                    bc_vals = {
+                        **base_vals,
+                        **rem_extra_vals,
+                        ":rem": {"N": str(rem_i)},
+                        ":now_f": {"N": obs_str},
+                        ":floor": {"N": f"{new_floor_f:.6f}"},
+                    }
+                    bc_conds = [floor_guard]
+                    bc_removes = rem_extra_removes
+                    if old_rst_expired:
+                        bc_conds.append("provider_reset_at = :old_rst")
+                        bc_vals[":old_rst"] = {"N": f"{float(old_rst):.6f}"}
+                        bc_removes = ("provider_reset_at",) + bc_removes
+                    else:
+                        bc_conds.append("(attribute_not_exists(provider_reset_at) OR provider_reset_at > :now_f)")
+                    if old_rem_until_expired:
+                        bc_conds.append("provider_remaining_until = :old_rem_until")
+                        bc_vals[":old_rem_until"] = {"N": f"{float(old_rem_until):.6f}"}
+                    try:
+                        return _try_update_atomic_obs(
+                            base_sets + ["provider_remaining = :rem", "provider_window_floor = :floor"] + rem_extra_sets,
+                            bc_vals,
+                            cond=" AND ".join(bc_conds),
+                            removes=bc_removes,
+                            preserve_rem_until_on_older=False,
+                        )
+                    except ClientError as error:
+                        if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                            raise
+            try:
+                # Equal-remaining observation in active window (>= provider_window_floor) advances provider_observed_at!
+                return _try_update(
+                    base_sets + ["provider_observed_at = :obs"],
+                    {
+                        **base_vals,
+                        ":obs": {"N": obs_str},
+                        ":rem": {"N": str(rem_i)},
+                        ":now_f": {"N": obs_str},
+                    },
+                    cond=(
+                        f"{floor_guard} AND (attribute_not_exists(provider_reset_at) OR provider_reset_at > :now_f) "
+                        "AND provider_remaining = :rem "
+                        "AND (attribute_not_exists(provider_observed_at) OR provider_observed_at < :obs)"
+                    ),
+                )
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                    return self.get_state(key) or {"match": key}
+                raise
+
+        if reset_at is not None:
+            rst_f = float(reset_at)
+            rst_str = f"{rst_f:.6f}"
+            rst_cutoff_str = f"{rst_f - 60.0:.6f}"
+            try:
+                # Attempt 1 (R4-P1-1a / R14-P1-2): strictly newer window (non-expired cur_rst & non-expired remaining_until)
+                # -> advance provider_reset_at AND REMOVE stale provider_remaining!
+                return _try_update(
+                    base_sets + ["provider_reset_at = :rst"],
+                    {**base_vals, ":rst": {"N": rst_str}, ":rst_cutoff": {"N": rst_cutoff_str}, ":now_f": {"N": obs_str}},
+                    cond=f"{floor_guard_rst} AND {rem_until_active} AND attribute_exists(provider_reset_at) AND provider_reset_at < :rst_cutoff AND provider_reset_at > :now_f",
+                    removes=("provider_remaining", "provider_remaining_until"),
+                )
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise
+            # Boundary-crossing step (R13-P1-4 / R14-P1-2) for reset-only new_window across expired cur_rst <= now_f
+            # and/or expired provider_remaining_until <= now_f!
+            cur_row = self.get_state(key)
+            old_rst = cur_row.get("provider_reset_at") if isinstance(cur_row, dict) else None
+            old_rem_until = cur_row.get("provider_remaining_until") if isinstance(cur_row, dict) else None
+            old_rst_new_win = isinstance(old_rst, (int, float)) and float(old_rst) < rst_f - 60.0
+            old_rst_expired = old_rst_new_win and float(old_rst) <= now_f
+            old_rem_until_expired = old_rst_new_win and isinstance(old_rem_until, (int, float)) and float(old_rem_until) <= now_f
+            if old_rst_expired or old_rem_until_expired:
+                crossed = []
+                if old_rst_expired:
+                    crossed.append(float(old_rst))
+                if old_rem_until_expired:
+                    crossed.append(float(old_rem_until))
+                prev_floor = cur_row.get("provider_window_floor")
+                new_floor_f = max(crossed + ([float(prev_floor)] if isinstance(prev_floor, (int, float)) else []))
+                bc_conds = [floor_guard_rst, "provider_reset_at = :old_rst"]
+                bc_vals = {
+                    **base_vals,
+                    ":rst": {"N": rst_str},
+                    ":now_f": {"N": obs_str},
+                    ":old_rst": {"N": f"{float(old_rst):.6f}"},
+                    ":floor": {"N": f"{new_floor_f:.6f}"},
+                }
+                if old_rem_until_expired:
+                    bc_conds.append("provider_remaining_until = :old_rem_until")
+                    bc_vals[":old_rem_until"] = {"N": f"{float(old_rem_until):.6f}"}
+                try:
+                    return _try_update(
+                        base_sets + ["provider_reset_at = :rst", "provider_window_floor = :floor"],
+                        bc_vals,
+                        cond=" AND ".join(bc_conds),
+                        removes=("provider_remaining", "provider_remaining_until"),
+                    )
+                except ClientError as error:
+                    if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                        raise
+            try:
+                # Attempt 2: first-time or same-window monotonic advance (provider_reset_at < :rst) keeping provider_remaining!
+                return _try_update(
+                    base_sets + ["provider_reset_at = :rst"],
+                    {**base_vals, ":rst": {"N": rst_str}, ":rst_cutoff": {"N": rst_cutoff_str}, ":now_f": {"N": obs_str}},
+                    cond=f"{floor_guard_rst} AND (attribute_not_exists(provider_reset_at) OR (provider_reset_at >= :rst_cutoff AND provider_reset_at < :rst))",
+                )
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                    return self.get_state(key) or {"match": key}
+                raise
+
+        return _try_update(base_sets, base_vals)
 
     def record_handoff_funnel(
         self,

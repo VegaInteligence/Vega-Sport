@@ -830,7 +830,7 @@ Resources:
     Condition: Live
     Properties:
       LogGroupName: /ecs/vega-v2-live
-      FilterPattern: '%outcome=auth_failed|outcome=daily_quota_exceeded|outcome=plan_upgrade_required\x20scope=global|outcome=lease_lost|outcome=schedule_check_failed|outcome=schedule_metadata_failed|outcome=db_query_timeout|outcome=quota_embargo_unpersisted|outcome=db_reconnect_exhausted|outcome=broadcast_oversized%'
+      FilterPattern: '%outcome=auth_failed|outcome=daily_quota_exceeded|outcome=plan_upgrade_required\x20scope=global|outcome=lease_lost|outcome=schedule_check_failed|outcome=schedule_metadata_failed|outcome=db_query_timeout|outcome=quota_embargo_unpersisted|outcome=db_reconnect_exhausted|outcome=broadcast_oversized|outcome=stream_breaker_opened%'
       MetricTransformations:
         - {MetricNamespace: Vega/Live, MetricName: LiveCriticalErrors, MetricValue: '1', DefaultValue: 0, Unit: Count}
   LiveCriticalErrorsAlarm:
