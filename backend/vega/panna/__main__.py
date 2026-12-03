@@ -11,7 +11,7 @@ import time
 import psycopg
 
 from ..store import CONNECTION
-from .ingest import repair_shot_coords
+from .ingest import repair_shot_coords, repair_shot_situations
 from .ownership import (
     merge_reep_zero_fact_stubs,
     purge_phantom_pms,
@@ -94,7 +94,7 @@ def main(argv=None) -> int:
             "sync", "backfill", "identity", "dry-run", "status", "review", "resolve-reviews",
             "repair-duplicate-players", "repair-player-ownership", "repair-entities",
             "repair-incompatible-merges", "unmerge-false-positives",
-            "repair-shot-coords", "repair-phase3-cleanup",
+            "repair-shot-coords", "repair-shot-situations", "repair-phase3-cleanup",
             "merge-reep-zero-fact-stubs", "purge-phantom-pms", "repair-stranded-pfo",
             "purge-merged-team-agg", "purge-orphan-forecasts",
             "unfreeze-unplayed-dual", "repair-zeroed-xmetrics", "repair-over11-starters",
@@ -108,7 +108,7 @@ def main(argv=None) -> int:
     parser.add_argument("--scratch", default=None)
     parser.add_argument("--opta-fixtures", default=None, help="Optional path to opta_fixtures.parquet for repair-entities Stage 3c withdrawal checks")
     parser.add_argument("--opta-players", default=None, help="Optional path to opta_players.parquet for unmerge-false-positives / repair-incompatible-merges / phase3")
-    parser.add_argument("--opta-shot-events", default=None, help="Optional path to opta_shot_events.parquet for --mode repair-shot-coords")
+    parser.add_argument("--opta-shot-events", default=None, help="Optional path to opta_shot_events.parquet for --mode repair-shot-coords / repair-shot-situations")
     parser.add_argument("--opta-player-stats", default=None, help="Optional path to opta_player_stats.parquet for --mode purge-phantom-pms / repair-phase3-cleanup")
     parser.add_argument("--reep-dir", default=None, help="Local directory holding verified Reep v1 parquet files and release.json")
     parser.add_argument("--latest", action="store_true", help="Inspect unpinned upstream latest.json (ONLY valid with read-only --mode reep-audit)")
@@ -242,6 +242,26 @@ def main(argv=None) -> int:
                 if not args.dry_run and not _has_agg_delete_privilege(conn):
                     return _fail_missing_agg_privilege(args.mode, is_calc_conn=False)
                 summary = repair_shot_coords(
+                    conn, sh_path, scratch_dir=scratch_path, dry_run=args.dry_run,
+                )
+            print(json.dumps(summary, indent=2, default=str))
+            return 0 if summary.get("status", "ok") == "ok" else 1
+
+        if args.mode == "repair-shot-situations":
+            calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
+            scratch_path = Path(args.scratch) if args.scratch else None
+            sh_path = Path(args.opta_shot_events) if args.opta_shot_events else None
+            if calc_url:
+                with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
+                    if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
+                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                    summary = repair_shot_situations(
+                        conn, sh_path, calc_conn=calc_conn, scratch_dir=scratch_path, dry_run=args.dry_run,
+                    )
+            else:
+                if not args.dry_run and not _has_agg_delete_privilege(conn):
+                    return _fail_missing_agg_privilege(args.mode, is_calc_conn=False)
+                summary = repair_shot_situations(
                     conn, sh_path, scratch_dir=scratch_path, dry_run=args.dry_run,
                 )
             print(json.dumps(summary, indent=2, default=str))

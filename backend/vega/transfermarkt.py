@@ -1297,8 +1297,13 @@ class Reader:
             return 0
         today = self.now().date()
         written = 0
-        # The same /players records as a profile read's: the same step for each.
-        for p in data["players"].values():
+        # The same /players records as a profile read's: the same step for each, in ascending
+        # core.players.id order so FK FOR KEY SHARE & contract advisory locks match panna/Store (PN-85).
+        ordered_players = sorted(
+            data["players"].values(),
+            key=lambda p: ((pid := self.player_of(p["key"])) is None, pid or 0, p["key"]),
+        )
+        for p in ordered_players:
             written += self.observe(p, today, search_priority=priority)
         for club, year, members in data["squads"]:
             self.squad(club, year, members, today)  # never empty here: fetch_search keeps a squad with members
@@ -1408,7 +1413,13 @@ class Reader:
         players = {p["key"]: p for p in (parse_player(r) for r in data) if p}
         priorities = dict(units)
         written = 0
-        for key, priority in units:
+        # PN-85: Process linked players in strictly ascending core.players.id order so FK FOR KEY SHARE
+        # and transfermarkt.contracts advisory locks match panna & Store.references lock order.
+        ordered_units = sorted(
+            units,
+            key=lambda u: ((pid := self.player_of(u[0])) is None, pid or 0, u[0]),
+        )
+        for key, priority in ordered_units:
             p = players.get(key)
             if p is None:
                 self.done("profile", key, priority, 0, status=404, error="NOT_FOUND", again=NOT_FOUND_AGAIN)
