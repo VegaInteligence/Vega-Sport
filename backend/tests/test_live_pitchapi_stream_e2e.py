@@ -8391,6 +8391,277 @@ echo "DESC_CALLS=$DESC_CALLS"
         st_c.signal_rollover_ready("fresh-11", now=(base + timedelta(seconds=3)).timestamp(), expires_at=int(base.timestamp() + 23), valid_until=base.timestamp() + 23.0, task_def="vega-v2-live:11")
         self.assertTrue(ing._should_stop(base + timedelta(seconds=3)), "R13-P2-2(c): incumbent expecting :11 must accept :11 rollover#ready marker")
 
+    # --- Track D Round 15 failing-first E2E tests (Audit #319: R14-P1-1..R14-P1-6 & R14-P2-1..R14-P2-2) ---------------
+
+    @staticmethod
+    def _make_r15_quota_ddb():
+        import re as _re
+        from botocore.exceptions import ClientError
+
+        class StrictR15Ddb:
+            def __init__(self):
+                self.items = {}
+            def get_item(self, **kw):
+                it = self.items.get(kw["Key"]["match"]["S"])
+                return {"Item": dict(it)} if it else {}
+            def update_item(self, **kw):
+                k = kw["Key"]["match"]["S"]
+                cur = dict(self.items.get(k) or {"match": {"S": k}})
+                cond = kw.get("ConditionExpression") or ""
+                vals = kw.get("ExpressionAttributeValues") or {}
+                if cond:
+                    def repl(m):
+                        fn, arg = m.group(1), m.group(2)
+                        exists = arg in cur
+                        return "True" if (exists if fn == "attribute_exists" else not exists) else "False"
+                    e = _re.sub(r"(attribute_(?:not_)?exists)\(([a-zA-Z0-9_]+)\)", repl, cond)
+                    for tok in sorted(_re.findall(r":[a-zA-Z0-9_]+", e), key=len, reverse=True):
+                        e = e.replace(tok, repr(float(vals[tok]["N"])))
+                    for attr in ("provider_window_floor", "provider_remaining_until", "provider_observed_at", "provider_paused_until", "provider_reset_at", "provider_remaining", "live_calls"):
+                        if attr in e:
+                            v = cur.get(attr)
+                            nv = float(v["N"]) if isinstance(v, dict) and "N" in v else -1e18
+                            e = _re.sub(rf"\b{attr}\b", repr(nv), e)
+                    e = _re.sub(r"(?<![<>!=])=(?!=)", "==", e)
+                    e = e.replace(" AND ", " and ").replace(" OR ", " or ")
+                    if not bool(eval(e, {"__builtins__": {}}, {})):
+                        raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+                expr = kw["UpdateExpression"]
+                set_part, _, rem_part = expr.partition(" REMOVE ")
+                set_attrs = set()
+                if set_part.startswith("SET "):
+                    for assign in set_part[4:].split(","):
+                        lhs, rhs = [p.strip() for p in assign.split("=", 1)]
+                        set_attrs.add(lhs)
+                        cur[lhs] = vals[rhs]
+                if rem_part:
+                    for attr in [p.strip() for p in rem_part.split(",") if p.strip()]:
+                        assert attr not in set_attrs, f"DynamoDB forbids overlapping SET/REMOVE path: {attr}"
+                        cur.pop(attr, None)
+                self.items[k] = cur
+                return {"Attributes": dict(cur)}
+        return StrictR15Ddb()
+
+    def test_R15_P1_1_dynamo_expired_reset_with_higher_prev_remaining_persists_window_floor(self):
+        from vega.live.store import DynamoStore, MemoryStore
+
+        t_pre = datetime(2026, 12, 2, 11, 59, 59, tzinfo=timezone.utc)
+        t_noon = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+        t_post = datetime(2026, 12, 2, 12, 0, 2, tzinfo=timezone.utc)
+        t_mid = datetime(2026, 12, 3, 0, 0, 0, tzinfo=timezone.utc)
+
+        # Seed noon reset (12:00:00Z) with HIGHER previous remaining=9000 (or absent remaining).
+        # At 12:00:02Z, record 7000 with midnight reset -> MUST persist provider_window_floor=12:00:00Z!
+        for label, mk in (("memory", MemoryStore), ("dynamo", lambda: DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=self._make_r15_quota_ddb()))):
+            for seed_rem in (9000, None):
+                st = mk()
+                st.record_provider_quota("2026-12-02", remaining=seed_rem, reset_at=t_noon.timestamp(), limit=10000, now=t_pre.timestamp())
+                out = st.record_provider_quota("2026-12-02", remaining=7000, reset_at=t_mid.timestamp(), limit=10000, now=t_post.timestamp())
+                self.assertEqual(out.get("provider_remaining"), 7000)
+                self.assertEqual(float(out.get("provider_window_floor") or 0), t_noon.timestamp(), f"R14-P1-1({label}, seed_rem={seed_rem}): must persist provider_window_floor=12:00:00Z: {out}")
+                stale = st.record_provider_quota("2026-12-02", remaining=0, reset_at=None, limit=10000, now=t_pre.timestamp())
+                self.assertEqual(stale.get("provider_remaining"), 7000, f"R14-P1-1({label}, seed_rem={seed_rem}): pre-floor remaining-only 0 must be rejected: {stale}")
+
+    def test_R15_P1_2_reset_only_new_window_includes_expired_remaining_until_in_window_floor(self):
+        from vega.live.store import DynamoStore, MemoryStore
+
+        t0 = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+        t_rst = datetime(2026, 12, 2, 12, 0, 2, tzinfo=timezone.utc)
+        t_late_pre = datetime(2026, 12, 2, 12, 0, 4, tzinfo=timezone.utc)
+        t_cap = datetime(2026, 12, 2, 12, 0, 5, tzinfo=timezone.utc)
+        t_ro = datetime(2026, 12, 2, 12, 0, 6, tzinfo=timezone.utc)
+        t_ok = datetime(2026, 12, 2, 12, 0, 7, tzinfo=timezone.utc)
+        t_mid = datetime(2026, 12, 3, 0, 0, 0, tzinfo=timezone.utc)
+
+        for label, mk in (("memory", MemoryStore), ("dynamo", lambda: DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=self._make_r15_quota_ddb()))):
+            st = mk()
+            # Known 12:00:02 reset + cap at 12:00:05
+            st.record_provider_quota("2026-12-02", remaining=0, reset_at=t_rst.timestamp(), limit=10000, now=t0.timestamp(), remaining_until=t_cap.timestamp())
+            # At 12:00:06, reset-only midnight advance MUST record floor = max(12:00:02, 12:00:05) = 12:00:05!
+            ro = st.record_provider_quota("2026-12-02", remaining=None, reset_at=t_mid.timestamp(), limit=10000, now=t_ro.timestamp())
+            self.assertEqual(float(ro.get("provider_window_floor") or 0), t_cap.timestamp(), f"R14-P1-2({label}): reset-only advance must include expired remaining_until in floor: {ro}")
+            st.record_provider_quota("2026-12-02", remaining=7000, reset_at=t_mid.timestamp(), limit=10000, now=t_ok.timestamp())
+            # Delayed 12:00:04 remaining-only 0 (< 12:00:05 floor!) MUST be rejected!
+            stale = st.record_provider_quota("2026-12-02", remaining=0, reset_at=None, limit=10000, now=t_late_pre.timestamp())
+            self.assertEqual(stale.get("provider_remaining"), 7000, f"R14-P1-2({label}): 12:00:04 remaining-only 0 must be rejected behind 12:00:05 floor: {stale}")
+
+    def test_R15_P1_3_older_lower_count_preserves_newer_active_provider_remaining_until(self):
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import DynamoStore, MemoryStore
+
+        t_pre = datetime(2026, 12, 2, 11, 59, 59, tzinfo=timezone.utc)
+        t_noon = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+        t_open = datetime(2026, 12, 2, 13, 0, 0, tzinfo=timezone.utc)
+        t_mid = datetime(2026, 12, 3, 0, 0, 0, tzinfo=timezone.utc)
+
+        for label, mk in (("memory", MemoryStore), ("dynamo", lambda: DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=self._make_r15_quota_ddb()))):
+            st = mk()
+            # Newer noon rate 429: remaining=1, remaining_until=13:00Z, obs=12:00:00Z
+            st.record_provider_quota("2026-12-02", remaining=1, reset_at=None, limit=10000, now=t_noon.timestamp(), remaining_until=t_open.timestamp())
+            # Older 11:59:59Z 200 OK lowers remaining 1 -> 0 with midnight reset_at and remaining_until=None -> MUST preserve 13:00Z cap!
+            out = st.record_provider_quota("2026-12-02", remaining=0, reset_at=t_mid.timestamp(), limit=10000, now=t_pre.timestamp(), remaining_until=None)
+            self.assertEqual(out.get("provider_remaining"), 0)
+            self.assertEqual(float(out.get("provider_remaining_until") or 0), t_open.timestamp(), f"R14-P1-3({label}): older lower count must NOT erase newer active provider_remaining_until: {out}")
+            cold = PitchApiLiveAdapter(client=object(), store=st, clock=lambda: t_open, quota_reserve=3000, log=lambda _: None)
+            try:
+                self.assertTrue(cold._can_admit_call(t_open, check_durable=True), f"R14-P1-3({label}): cold admission at 13:00Z must succeed!")
+            finally:
+                cold.close()
+
+    def test_R15_P1_4_throttled_noon_day_row_write_caps_older_midnight_429_via_account_row(self):
+        from vega.live.model import Fixture
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import DynamoStore, MemoryStore, QUOTA_ACCOUNT_KEY
+        from vega.pitchapi import PitchError
+
+        t_pre = datetime(2026, 12, 2, 11, 59, 59, tzinfo=timezone.utc)
+        t_noon = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+        t_drain = datetime(2026, 12, 2, 12, 0, 5, tzinfo=timezone.utc)
+        t_open = datetime(2026, 12, 2, 13, 0, 0, tzinfo=timezone.utc)
+        t_mid = datetime(2026, 12, 3, 0, 0, 0, tzinfo=timezone.utc)
+
+        for label, base_st in (
+            ("memory", MemoryStore()),
+            ("dynamo", DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=self._make_r15_quota_ddb())),
+        ):
+            orig_rpq = base_st.record_provider_quota
+            fail_once = [True]
+            def throttle_first_day_row(*a, **kw):
+                if fail_once[0]:
+                    fail_once[0] = False
+                    raise RuntimeError("throttled day-row write")
+                return orig_rpq(*a, **kw)
+            base_st.record_provider_quota = throttle_first_day_row
+
+            clk = [t_noon]
+            ad = PitchApiLiveAdapter(client=object(), store=base_st, clock=lambda: clk[0], quota_reserve=3000, log=lambda _: None)
+            try:
+                fx = Fixture("m_r15p14", t_noon - timedelta(minutes=10), "H", "A")
+                # 1. Noon 429: day-row write throttles, quota#account writes 13:00Z with observed_at=12:00:00Z & remaining_until=13:00Z!
+                err_noon = PitchError("DAILY_QUOTA_EXCEEDED", status=429, retry_after=3600, quota={"remaining": 0, "reset_seconds": None, "limit": 10000})
+                ad._handle_fetch_error(fx, err_noon, t_noon, received_at=t_noon)
+                acct1 = base_st.get_quota_account() or {}
+                self.assertEqual(float(acct1.get("provider_observed_at") or 0), t_noon.timestamp(), f"R14-P1-4({label}): quota#account must persist provider_observed_at: {acct1}")
+                self.assertEqual(float(acct1.get("provider_remaining_until") or 0), t_open.timestamp(), f"R14-P1-4({label}): quota#account must persist provider_remaining_until: {acct1}")
+
+                # 2. Drain older 11:59:59Z explicit midnight-reset 429 -> MUST stay capped at 13:00Z (NOT widen to midnight!)
+                clk[0] = t_drain
+                err_old = PitchError("DAILY_QUOTA_EXCEEDED", status=429, retry_after=None, quota={"remaining": 0, "reset_seconds": int((t_mid - t_pre).total_seconds()), "limit": 10000})
+                ad._handle_fetch_error(fx, err_old, t_drain, received_at=t_pre)
+                acct2 = base_st.get_quota_account() or {}
+                self.assertLessEqual(float(acct2.get("provider_paused_until") or 0), t_open.timestamp(), f"R14-P1-4({label}): older midnight 429 must NOT widen quota#account past 13:00Z: {acct2}")
+                self.assertEqual(ad._daily_paused_until, t_open)
+            finally:
+                ad.close()
+
+    def test_R15_P1_5_throttled_stale_200_write_still_checks_receipt_day_window_floor(self):
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import MemoryStore, QUOTA_ACCOUNT_KEY
+
+        t_pre = datetime(2026, 12, 2, 11, 59, 59, tzinfo=timezone.utc)
+        t_noon = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+        t_post = datetime(2026, 12, 2, 12, 0, 2, tzinfo=timezone.utc)
+        t_drain = datetime(2026, 12, 2, 12, 0, 5, tzinfo=timezone.utc)
+
+        st = MemoryStore()
+        st.record_provider_quota("2026-12-02", remaining=0, reset_at=t_noon.timestamp(), limit=10000, now=t_pre.timestamp())
+        st.record_provider_quota("2026-12-02", remaining=7000, reset_at=None, limit=10000, now=t_post.timestamp())
+        # Throttle ONLY record_provider_quota while get_state remains healthy -> stale 11:59:59Z 0 MUST NOT write midnight embargo!
+        st.record_provider_quota = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("throttled"))
+
+        ad = PitchApiLiveAdapter(client=object(), store=st, clock=lambda: t_drain, quota_reserve=3000, log=lambda _: None)
+        try:
+            ad._sync_quota_headers({"remaining": 0, "reset_seconds": None, "limit": 10000}, t_drain, received_at=t_pre, persist_embargo=True)
+            self.assertIsNone(ad._daily_paused_until, f"R14-P1-5: throttled stale 200 must consult durable receipt-day floor before pausing: {ad._daily_paused_until}")
+            self.assertIsNone(st.get_state(QUOTA_ACCOUNT_KEY), "R14-P1-5: must NOT write midnight account embargo")
+        finally:
+            ad.close()
+
+    def test_R15_P1_6_yesterday_exhausted_200_respects_today_reset_less_remaining_until_cap(self):
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import MemoryStore, QUOTA_ACCOUNT_KEY
+
+        t_prev = datetime(2026, 12, 2, 23, 59, 59, tzinfo=timezone.utc)
+        t_today_rl = datetime(2026, 12, 3, 0, 0, 1, tzinfo=timezone.utc)
+        t_drain = datetime(2026, 12, 3, 0, 0, 2, tzinfo=timezone.utc)
+        t_cap = datetime(2026, 12, 3, 0, 5, 1, tzinfo=timezone.utc)
+
+        st = MemoryStore()
+        # Today (00:00:01Z) recorded a reset-less rate-limit 429 capped at 00:05:01Z (obs=00:00:01Z)
+        st.record_provider_quota("2026-12-03", remaining=0, reset_at=None, limit=10000, now=t_today_rl.timestamp(), remaining_until=t_cap.timestamp())
+        ad = PitchApiLiveAdapter(client=object(), store=st, clock=lambda: t_drain, quota_reserve=3000, log=lambda _: None)
+        try:
+            # Drain yesterday's 23:59:59Z 200 OK (remaining=0, reset=01:00:00Z) -> MUST stay capped at 00:05:01Z (NOT 01:00Z!)
+            ad._sync_quota_headers({"remaining": 0, "reset_seconds": 3601, "limit": 10000}, t_drain, received_at=t_prev, persist_embargo=True)
+            acct = st.get_state(QUOTA_ACCOUNT_KEY) or {}
+            self.assertLessEqual(float(acct.get("provider_paused_until") or 0), t_cap.timestamp(), f"R14-P1-6: yesterday 200 must NOT widen today's 00:05:01Z cap to 01:00Z: {acct}")
+            self.assertEqual(ad._daily_paused_until, t_cap)
+        finally:
+            ad.close()
+
+    def test_R15_P2_1_wait_rollover_never_signals_or_leases_after_throttled_get_schedule(self):
+        import tempfile
+        from vega.live import ingestor as ing_mod
+        from vega.live.store import MemoryStore
+
+        # Lease is FREE, schedule targets :11, delayed waiter is :10; 1st GetSchedule throttles, 2nd returns :11.
+        # Waiter MUST NOT signal readiness or acquire the free lease on tick 1; on tick 2 it must abort cleanly!
+        st = MemoryStore()
+        ready_calls = [0]
+        lease_calls = [0]
+        orig_sig = st.signal_rollover_ready
+        orig_lease = st.lease
+        st.signal_rollover_ready = lambda *a, **kw: (ready_calls.__setitem__(0, ready_calls[0] + 1), orig_sig(*a, **kw))[1]
+        st.lease = lambda *a, **kw: (lease_calls.__setitem__(0, lease_calls[0] + 1), orig_lease(*a, **kw))[1]
+
+        sched_calls = [0]
+        class FlakyThenNewSched:
+            def get_schedule(self, Name):
+                sched_calls[0] += 1
+                if sched_calls[0] == 1:
+                    raise RuntimeError("GetSchedule throttled")
+                return {"State": "ENABLED", "Target": {"EcsParameters": {"TaskDefinitionArn": "arn:aws:ecs:us-east-2:123:task-definition/vega-v2-live:11"}}}
+
+        guard = ing_mod.ScheduleGuard(
+            "vega-v2-live-ingestor",
+            client=FlakyThenNewSched(),
+            interval=30.0,
+            initial_task_def_arn="arn:aws:ecs:us-east-2:123:task-definition/vega-v2-live:10",
+            log=lambda _: None,
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+            json.dump({"provider": "pitchapi", "fixtures": [], "snapshots": {}}, tf)
+            feed_path = tf.name
+        try:
+            env = {
+                "V2_LIVE_PROVIDER": "replay", "V2_LIVE_EXPOSURE": "off", "V2_DATABASE_URL": STREAM_DSN,
+                "V2_LIVE_STATE_TABLE": "s", "V2_LIVE_EVENTS_TABLE": "e", "V2_LIVE_STATS_TABLE": "t",
+                "V2_LIVE_SCHEDULE_NAME": "vega-v2-live-ingestor",
+                "V2_LIVE_WAIT_ROLLOVER": "1", "V2_LIVE_ROLLOVER_WAIT_SECONDS": "2", "V2_LIVE_ROLLOVER_POLL_SECONDS": "0.02",
+            }
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = ing_mod.main(
+                    ["--replay", feed_path, "--once"], env=env, store_factory=lambda _: st,
+                    connect_fn=lambda url: None, publisher_factory=TimedPublisher, schedule_guard_factory=lambda _: guard,
+                )
+            self.assertEqual(rc, 0, out.getvalue())
+            self.assertEqual(sched_calls[0], 2, f"R14-P2-1: must retry GetSchedule immediately after transient failure: {sched_calls}")
+            self.assertEqual(ready_calls[0], 0, f"R14-P2-1: must NOT signal readiness while schedule revision is unconfirmed:\n{out.getvalue()}")
+            self.assertEqual(lease_calls[0], 0, f"R14-P2-1: must NOT acquire free lease while schedule revision is unconfirmed:\n{out.getvalue()}")
+        finally:
+            os.unlink(feed_path)
+
+    def test_R15_P2_2_live_yaml_rollover_schedule_depends_on_ingestor_schedule(self):
+        import re as _re
+        live_yaml_path = ROOT.parent / "infra" / "aws" / "live.yaml"
+        text = live_yaml_path.read_text(encoding="utf-8")
+        # Extract the full RolloverSchedule resource block and verify DependsOn: IngestorSchedule!
+        m = _re.search(r"(?m)^  RolloverSchedule:\n((?:    .*\n)*)", text)
+        self.assertIsNotNone(m, "RolloverSchedule resource missing from infra/aws/live.yaml")
+        block = m.group(0)
+        self.assertIn("    DependsOn: IngestorSchedule\n", block, f"R14-P2-2: RolloverSchedule must declare DependsOn: IngestorSchedule:\n{block}")
+
 
 if __name__ == "__main__":
     unittest.main()

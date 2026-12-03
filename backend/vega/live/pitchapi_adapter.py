@@ -860,8 +860,8 @@ class PitchApiLiveAdapter(LiveAdapter):
     def has_unpersisted_embargo(self):
         return self._pending_embargo is not None
 
-    def _queue_pending_embargo(self, paused_until, *, remaining=None, limit=None, reset_at=None, now):
-        """Monotonically merge an account-wide quota embargo into memory so transient DynamoDB failures never drop it (Astra P1-03)."""
+    def _queue_pending_embargo(self, paused_until, *, remaining=None, limit=None, reset_at=None, now, observed_at=None, remaining_until=None):
+        """Monotonically merge an account-wide quota embargo into memory so transient DynamoDB failures never drop it (Astra P1-03 / R14-P1-4)."""
         cur = self._pending_embargo
         if cur is None:
             self._pending_embargo = {
@@ -870,6 +870,8 @@ class PitchApiLiveAdapter(LiveAdapter):
                 "limit": limit,
                 "reset_at": float(reset_at) if reset_at is not None else None,
                 "now": float(now),
+                "observed_at": float(observed_at) if observed_at is not None else None,
+                "remaining_until": float(remaining_until) if remaining_until is not None else None,
             }
             return
         cur["paused_until"] = max(cur["paused_until"], float(paused_until))
@@ -880,6 +882,15 @@ class PitchApiLiveAdapter(LiveAdapter):
         if reset_at is not None:
             cur["reset_at"] = float(reset_at) if cur["reset_at"] is None else max(cur["reset_at"], float(reset_at))
         cur["now"] = max(cur["now"], float(now))
+        if observed_at is not None:
+            obs_f = float(observed_at)
+            cur_obs = cur.get("observed_at")
+            if cur_obs is None or obs_f > cur_obs:
+                cur["observed_at"] = obs_f
+                cur["remaining_until"] = float(remaining_until) if remaining_until is not None else None
+            elif obs_f == cur_obs and remaining_until is not None:
+                cur_ru = cur.get("remaining_until")
+                cur["remaining_until"] = float(remaining_until) if cur_ru is None else min(cur_ru, float(remaining_until))
 
     def _flush_pending_embargo(self, *, max_attempts=3, retry_sleep=0.05, max_wall_seconds=4.0):
         """Retry persisting any queued account-wide quota embargo onto DynamoDB quota#account within a bounded wall-clock cap (Claude R4 P2-7)."""
@@ -894,13 +905,24 @@ class PitchApiLiveAdapter(LiveAdapter):
             if attempt > 0 and wall_deadline is not None and time.monotonic() >= wall_deadline:
                 break
             try:
-                self.store.record_provider_embargo(
-                    pending["paused_until"],
-                    remaining=pending["remaining"],
-                    limit=pending["limit"],
-                    reset_at=pending["reset_at"],
-                    now=pending["now"],
-                )
+                try:
+                    self.store.record_provider_embargo(
+                        pending["paused_until"],
+                        remaining=pending["remaining"],
+                        limit=pending["limit"],
+                        reset_at=pending["reset_at"],
+                        now=pending["now"],
+                        observed_at=pending.get("observed_at"),
+                        remaining_until=pending.get("remaining_until"),
+                    )
+                except TypeError:
+                    self.store.record_provider_embargo(
+                        pending["paused_until"],
+                        remaining=pending["remaining"],
+                        limit=pending["limit"],
+                        reset_at=pending["reset_at"],
+                        now=pending["now"],
+                    )
                 self._pending_embargo = None
                 return True
             except Exception as err:
@@ -1587,6 +1609,32 @@ class PitchApiLiveAdapter(LiveAdapter):
             return True
         return False
 
+    def _account_cap_for(self, receipt_ts):
+        """Return strictly newer quota#account remaining_until cap (R14-P1-4) if present."""
+        if self.store is None:
+            return None
+        acct = None
+        try:
+            if hasattr(self.store, "get_quota_account"):
+                acct = self.store.get_quota_account()
+            elif hasattr(self.store, "get_state"):
+                acct = self.store.get_state("quota#account")
+        except Exception:
+            acct = None
+        if not isinstance(acct, dict):
+            return None
+        acct_obs = acct.get("provider_observed_at")
+        acct_ru = acct.get("provider_remaining_until")
+        if (
+            isinstance(acct_obs, (int, float))
+            and not isinstance(acct_obs, bool)
+            and float(acct_obs) > receipt_ts
+            and isinstance(acct_ru, (int, float))
+            and not isinstance(acct_ru, bool)
+        ):
+            return float(acct_ru)
+        return None
+
     def _sync_quota_headers(self, quota, now, *, received_at=None, persist_embargo=True, remaining_until=None):
         if not isinstance(quota, dict):
             return None
@@ -1629,6 +1677,7 @@ class PitchApiLiveAdapter(LiveAdapter):
         # or when DAILY_QUOTA_EXCEEDED handles its own embargo with Retry-After / superseded-window precedence!
         if remaining is None or not persist_embargo:
             return recorded
+        external_cap = None
         if isinstance(recorded, dict):
             # R13-P1-4 / R13-P1-5: reject observations strictly older than provider_window_floor (or reset_at <= floor)!
             if self._superseded_by_floor(recorded, receipt.timestamp(), reset_at):
@@ -1642,6 +1691,28 @@ class PitchApiLiveAdapter(LiveAdapter):
             # (never fall back to incoming `remaining` when provider_remaining is absent on a newer reset-only row!).
             effective_remaining = recorded.get("provider_remaining")
         else:
+            # R14-P1-5: when record_provider_quota failed (recorded is None), STILL inspect durable receipt-day row
+            # for established provider_window_floor / newer window / newer healthy count / newer remaining_until cap!
+            if self.store is not None and hasattr(self.store, "get_state"):
+                try:
+                    existing = self.store.get_state(f"quota#utc#{receipt_day}")
+                except Exception:
+                    existing = None
+                if isinstance(existing, dict):
+                    if self._superseded_by_floor(existing, receipt.timestamp(), reset_at):
+                        return None
+                    ex_rst = existing.get("provider_reset_at")
+                    if reset_at is not None and isinstance(ex_rst, (int, float)) and float(ex_rst) > float(reset_at) + 60.0:
+                        return None
+                    ex_rem = existing.get("provider_remaining")
+                    ex_obs = existing.get("provider_observed_at")
+                    ex_newer_obs = isinstance(ex_obs, (int, float)) and not isinstance(ex_obs, bool) and float(ex_obs) > receipt.timestamp()
+                    if reset_at is None and ex_newer_obs and isinstance(ex_rem, (int, float)) and not isinstance(ex_rem, bool) and ex_rem > self.quota_reserve:
+                        return None
+                    ex_ru = existing.get("provider_remaining_until")
+                    if ex_newer_obs and isinstance(ex_ru, (int, float)) and not isinstance(ex_ru, bool):
+                        ex_cap = min(float(ex_rst), float(ex_ru)) if isinstance(ex_rst, (int, float)) else float(ex_ru)
+                        external_cap = ex_cap if external_cap is None else min(external_cap, ex_cap)
             # No store or transient write error -> fail closed on incoming remaining!
             effective_remaining = remaining
         if effective_remaining is not None and effective_remaining <= self.quota_reserve:
@@ -1651,8 +1722,9 @@ class PitchApiLiveAdapter(LiveAdapter):
             rec_rem_until = recorded.get("provider_remaining_until") if isinstance(recorded, dict) else None
             has_rem_until = isinstance(rec_rem_until, (int, float)) and not isinstance(rec_rem_until, bool)
             has_rec_rst = isinstance(rec_rst, (int, float)) and not isinstance(rec_rst, bool)
-            # R13-P1-6: a previous-day response draining after UTC midnight MUST NOT embargo quota#account when today's
-            # UTC row already holds a superseding healthy window or provider_window_floor!
+            # R13-P1-6 / R14-P1-6: a previous-day response draining after UTC midnight MUST NOT embargo quota#account
+            # when today's UTC row already holds a superseding healthy window / floor, and MUST respect any newer
+            # today provider_remaining_until cap!
             if receipt_day < now_day and self.store is not None and hasattr(self.store, "get_state"):
                 try:
                     today_rec = self.store.get_state(f"quota#utc#{now_day}")
@@ -1668,6 +1740,21 @@ class PitchApiLiveAdapter(LiveAdapter):
                         return recorded
                     if eff_reset_chk is None and isinstance(t_rem, (int, float)) and not isinstance(t_rem, bool) and t_rem > self.quota_reserve:
                         return recorded
+                    t_rem_until = today_rec.get("provider_remaining_until")
+                    t_obs = today_rec.get("provider_observed_at")
+                    if (
+                        isinstance(t_rem_until, (int, float))
+                        and not isinstance(t_rem_until, bool)
+                        and isinstance(t_obs, (int, float))
+                        and not isinstance(t_obs, bool)
+                        and float(t_obs) > receipt.timestamp()
+                    ):
+                        t_cap = min(float(t_rst), float(t_rem_until)) if isinstance(t_rst, (int, float)) else float(t_rem_until)
+                        external_cap = t_cap if external_cap is None else min(external_cap, t_cap)
+            # R14-P1-4: also consult quota#account for any strictly newer capped embargo (e.g. after throttled day-row write)!
+            acct_cap = self._account_cap_for(receipt.timestamp())
+            if acct_cap is not None:
+                external_cap = acct_cap if external_cap is None else min(external_cap, acct_cap)
             if has_rec_rst and has_rem_until:
                 eff_rec_deadline = min(float(rec_rst), float(rec_rem_until))
             elif has_rem_until:
@@ -1702,13 +1789,35 @@ class PitchApiLiveAdapter(LiveAdapter):
                 if target <= now:
                     return recorded
                 embargo_reset_at = None
+            if external_cap is not None:
+                if external_cap <= now.timestamp():
+                    return recorded
+                cap_dt = datetime.fromtimestamp(external_cap, tz=timezone.utc)
+                if cap_dt < target:
+                    target = cap_dt
+                    embargo_reset_at = external_cap
             wait = max(0.0, (target - now).total_seconds())
             paused_until_ts = target.timestamp()
             if self._daily_paused_until is None or target > self._daily_paused_until:
                 self._daily_paused_until = target
             self.log(f"live provider=pitchapi outcome=quota_budget_paused remaining={effective_remaining} reserve={self.quota_reserve} reset_s={int(round(wait))}")
-            # Astra P1-03: queue & flush monotonic account-wide embargo so transient DynamoDB failure is retried!
-            self._queue_pending_embargo(paused_until_ts, remaining=effective_remaining, limit=limit, reset_at=embargo_reset_at, now=now.timestamp())
+            # Astra P1-03 / R14-P1-4: queue & flush monotonic account-wide embargo (with observed_at & cap if applicable)!
+            embargo_rem_until = None
+            if has_rem_until:
+                embargo_rem_until = float(rec_rem_until)
+            elif has_arg_rem_until:
+                embargo_rem_until = float(remaining_until)
+            if external_cap is not None and (embargo_rem_until is None or external_cap < embargo_rem_until):
+                embargo_rem_until = external_cap
+            self._queue_pending_embargo(
+                paused_until_ts,
+                remaining=effective_remaining,
+                limit=limit,
+                reset_at=embargo_reset_at,
+                now=now.timestamp(),
+                observed_at=receipt.timestamp(),
+                remaining_until=embargo_rem_until,
+            )
             self._flush_pending_embargo(max_attempts=2, retry_sleep=0.02)
         return recorded
 
@@ -1839,7 +1948,7 @@ class PitchApiLiveAdapter(LiveAdapter):
                 return None, None, None
 
             newer_exhausted_rst = None
-            newer_capped_until = None
+            newer_capped_until = self._account_cap_for(receipt.timestamp())
             for day_key, rec in candidates:
                 verdict, rec_rem, val_ts = _check_row(day_key, rec)
                 if verdict == "superseded":
@@ -1898,11 +2007,14 @@ class PitchApiLiveAdapter(LiveAdapter):
             reset_s = max(0.0, (target - now).total_seconds())
             if self._daily_paused_until is None or target > self._daily_paused_until:
                 self._daily_paused_until = target
+            dq_rem_until = rem_until_ts if rem_until_ts is not None else (target.timestamp() if (q_reset_s is None and has_explicit_retry) else None)
             self._queue_pending_embargo(
                 target.timestamp(),
                 remaining=0,
                 reset_at=target.timestamp(),
                 now=now.timestamp(),
+                observed_at=receipt.timestamp(),
+                remaining_until=dq_rem_until,
             )
             self._flush_pending_embargo(max_attempts=2, retry_sleep=0.02)
             self.log(f"live provider=pitchapi fixture={key} outcome=daily_quota_exceeded reset_s={int(round(reset_s))}")
@@ -1941,7 +2053,12 @@ class PitchApiLiveAdapter(LiveAdapter):
             if self._embargo_until is None or new_embargo > self._embargo_until:
                 self._embargo_until = new_embargo
             self._last_429_at = now
-            self._queue_pending_embargo(math.ceil(self._embargo_until.timestamp()), now=now.timestamp())
+            self._queue_pending_embargo(
+                math.ceil(self._embargo_until.timestamp()),
+                now=now.timestamp(),
+                observed_at=receipt.timestamp() if rl_rem_until is not None else None,
+                remaining_until=rl_rem_until,
+            )
             self._flush_pending_embargo(max_attempts=2, retry_sleep=0.02)
             self.log(f"live provider=pitchapi fixture={key} outcome=rate_limited embargo_s={int(round(embargo))}")
             return None

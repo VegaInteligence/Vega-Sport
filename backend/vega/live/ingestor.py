@@ -3132,8 +3132,9 @@ def main(
     try:
         while not stop_requested[0]:
             start_now = _now()
-            # R13-P2-2: abort wait_rollover immediately without signaling readiness or acquiring lease if our task
-            # definition is already stale or the schedule is disabled!
+            # R13-P2-2 / R14-P2-1: abort wait_rollover immediately without signaling readiness or acquiring lease if our task
+            # definition is already stale or the schedule is disabled; after a transient GetSchedule error where
+            # last_observed_td_id is still unconfirmed, retry GetSchedule on the next tick without signaling or leasing!
             if wait_rollover and guard is not None:
                 guard_reason = guard.check(start_now)
                 own_td = getattr(guard, "_initial_td_id", None) or own_td
@@ -3141,6 +3142,13 @@ def main(
                     rollover_guard_stop = guard_reason
                     print(f"live owner={owner} outcome=rollover_aborted reason={guard_reason}", flush=True)
                     break
+                if getattr(guard, "schedule_name", True) and hasattr(guard, "last_observed_td_id") and not guard.last_observed_td_id:
+                    if hasattr(guard, "_last_check"):
+                        guard._last_check = None
+                    if time.monotonic() >= lease_deadline:
+                        break
+                    time.sleep(min(rollover_poll_s, max(0.0, lease_deadline - time.monotonic())))
+                    continue
             # R5-P2-2 / R9-P1-3 / R10-P2-1 / R13-P2-2: cap logical valid_until to min(ROLLOVER_READY_TTL_SECONDS, rem_wait) in
             # BOTH initial and extended heartbeat phases (with integer TTL expires_at = ceil(valid_until)) and stamp ready_task_def!
             if wait_rollover:

@@ -1,7 +1,7 @@
 # Track D — PitchAPI Live SSE Hardening & Speed — E2E Validation Evidence
 
 - **Branch**: `feat/pitchapi-live-sse-hardening-and-speed` (branched from `origin/main@ff8d886c`)
-- **Date**: 2026-12-02 (Round 14 Final Hardening after Round 13 Adversarial Audit `#315`)
+- **Date**: 2026-12-02 (Round 15 Final Hardening after Round 14 Adversarial Audit `#319`)
 - **Scope**:
   - Round 1 (`fcaf50fc`): All 8 P1 bugfixes (`P1-1..P1-8`), all 7 Backend P2 fixes (`P2-1..P2-7`), and all 5 Backend Latency & Resilience Upgrades (`Upgrades #1–#5`), documented as failure modes `PL-37..PL-51` in `backend/vega/live/FAILURE_MODES.md`.
   - Round 2 (`232926df`): All **7 P1 + 8 P2** findings from Round 1 audit `#265` (`R1-P1-1..R1-P1-7`, `R1-P2-1..R1-P2-8`).
@@ -16,7 +16,8 @@
   - Round 11 (`ddd4bd81`): All **6 P1 + 3 P2** findings from Round 10 audit `#306` (`R10-P1-1..R10-P1-6`, `R10-P2-1..R10-P2-3`).
   - Round 12 (`dfaeb7c0`): All **3 P1 groups (4 items) + 3 P2** findings from Round 11 audit `#309` (`R11-P1-1..R11-P1-3`, `R11-P2-1..R11-P2-3`).
   - Round 13 (`18517383`): All **4 P1 + 3 P2** findings from Round 12 audit `#311` (`R12-P1-1..R12-P1-4`, `R12-P2-1..R12-P2-3`) + legacy 2-arg/3-tuple `PitchClient._request` mock compatibility hook.
-  - Round 14 (Audit `#315` remediation): All **6 P1 + 2 P2** findings (`R13-P1-1..R13-P1-6`, `R13-P2-1..R13-P2-2`).
+  - Round 14 (`9fcba941`): All **6 P1 + 2 P2** findings from Round 13 audit `#315` (`R13-P1-1..R13-P1-6`, `R13-P2-1..R13-P2-2`).
+  - Round 15 (Audit `#319` remediation): All **6 P1 + 2 P2** findings (`R14-P1-1..R14-P1-6`, `R14-P2-1..R14-P2-2`).
 - **Operational bootstrap note**: Because the pre-Track-D incumbent (`origin/main@ff8d886c`) does not yet carry Track D's `rollover_grace_seconds=120s`, run the one-time initial `ff8d886c -> Track D` deployment outside an active match window; all subsequent `Track D -> Track D+1` deploys execute zero-blackout handoff (`deploy-roles.yaml` stays untouched).
 - **Exclusions**: Stage 1C frontend (`dashboard/frontend/*` / `P2-8`, requires separate design mockup approval per `AGENTS.md`), Track B files, `.github/workflows/ci.yml`, `infra/aws/deploy-roles.yaml`, `backend/tests/deploy_fakes.py`, `backend/tests/test_worker.py`, and `backend/sql/*` (0 SQL migrations).
 
@@ -48,51 +49,53 @@
 - **Round 11 (`ddd4bd81`)**: Added 9 failing-first E2E tests covering all 9 `#306` findings, verified **`9/9 RED`** against `acad2c6a` on `vega_v2_td_r11_red`.
 - **Round 12 (`dfaeb7c0`)**: Updated `PL-45/PL-49` in `FAILURE_MODES.md` first, added 6 failing-first E2E tests (`test_R12_P1_1_...` through `test_R12_P2_3_...`), verified **`6/6 RED`** against `ddd4bd81` on `vega_v2_td_r12_red`.
 - **Round 13 (`18517383`)**: Updated `PL-45` and `PL-49` in `FAILURE_MODES.md` first, added 7 failing-first E2E tests (`test_R13_P1_1_...` through `test_R13_P2_3_...`), verified **`7/7 RED`** against `dfaeb7c0` on `vega_v2_td_r13_red`.
-- **Round 14 (Audit `#315` Remediation)**: Updated `PL-45` and `PL-49` in `FAILURE_MODES.md` first, added **7 failing-first E2E tests** (`test_R14_P1_1_...` through `test_R14_P2_2_...`) covering all 8 `#315` findings (`R13-P1-1..R13-P1-6`, `R13-P2-1..R13-P2-2`), and verified **`7/7 RED`** (`failures=6, errors=1`) against unmodified `18517383` on disposable `vega_v2_td_r14_red` before editing production code.
+- **Round 14 (`9fcba941`)**: Updated `PL-45` and `PL-49` in `FAILURE_MODES.md` first, added 7 failing-first E2E tests (`test_R14_P1_1_...` through `test_R14_P2_2_...`), verified **`7/7 RED`** against `18517383` on `vega_v2_td_r14_red`.
+- **Round 15 (Audit `#319` Remediation)**: Updated `PL-45` and `PL-49` in `FAILURE_MODES.md` first, added **8 failing-first E2E tests** (`test_R15_P1_1_...` through `test_R15_P2_2_...`) covering all 8 `#319` findings (`R14-P1-1..R14-P1-6`, `R14-P2-1..R14-P2-2`), and verified **`8/8 RED`** (`failures=8`) against unmodified `9fcba941` on disposable `vega_v2_td_r15_red` before editing production code.
 
 ---
 
-## 3. Summary of Round 14 Audit Fixes (`R13-P1-1..R13-P1-6` & `R13-P2-1..R13-P2-2`)
+## 3. Summary of Round 15 Audit Fixes (`R14-P1-1..R14-P1-6` & `R14-P2-1..R14-P2-2`)
 
 ### P1 Fixes (6)
-- **R13-P1-1 (`pitchapi_adapter.py`)**: Deleted the legacy `sync_quota = {**quota, "reset_seconds": eff_retry_s}` synthesis (and `has_later_durable_rst`) in `_handle_fetch_error()` (`is_daily_quota`), keeping `provider_reset_at` strictly for genuine `X-Quota-Reset` headers while `provider_remaining_until` caps admission, so an empty-store noon 429 never makes an older explicit midnight-reset 429 appear to belong to a newer window.
-- **R13-P1-2 (`pitchapi_adapter.py`)**: Updated `_sync_quota_headers()` so when `eff_rec_deadline is None` (e.g. throttled/failed `record_provider_quota()` leaving `recorded is None`) and caller supplied `remaining_until`, it falls back to `min(reset_at, remaining_until)` (or `remaining_until` when `reset_at is None`, skipping embargo if `<= now`) instead of UTC midnight.
-- **R13-P1-3 (`store.py`)**: Changed `DynamoStore.record_provider_quota()` Attempt 1 from `provider_remaining >= :rem` to strict `provider_remaining > :rem`, so an older equal-count (`0 == 0`) midnight-reset `200` flows to Attempt 4a and fills `provider_reset_at` WITHOUT executing `REMOVE provider_remaining_until` (matching `MemoryStore`).
-- **R13-P1-4 & R13-P1-5 (`store.py`, `pitchapi_adapter.py`)**: Completed `provider_window_floor = max(prev_floor, crossed_boundary)` atomically in BOTH `MemoryStore` and `DynamoStore` across `expired_window`, explicit `new_window` crossing expired `cur_rst <= now_f`, AND expired `provider_remaining_until <= now_f` recovery; rejected pre-floor observations (`receipt < provider_window_floor` OR `reset_at <= provider_window_floor`) across all 3 `record_provider_quota()` branches AND in `pitchapi_adapter.py` (`_superseded_by_floor()` in `_sync_quota_headers()` and `_handle_fetch_error()` `_check_row()` returning `"superseded"`).
-- **R13-P1-6 (`pitchapi_adapter.py`)**: In `_sync_quota_headers()` before queuing an account embargo, when `receipt_day < now_day`, inspected `quota#utc#{now_day}` and returned without embargo whenever today's row already carries a superseding `provider_window_floor`, a strictly newer `provider_reset_at > eff_reset + 60.0`, or (for reset-less responses) healthy `provider_remaining > quota_reserve`.
+- **R14-P1-1 (`store.py`)**: Gated `DynamoStore.record_provider_quota()` Attempt 1's entire `provider_reset_at <= :rst` branch with `provider_reset_at > :now_f`, ensuring EVERY expired-reset advance (including when previous `provider_remaining > :rem` or absent) flows through the atomic boundary-crossing step and persists `provider_window_floor`.
+- **R14-P1-2 (`store.py`)**: Included expired `provider_remaining_until <= now_f` alongside expired `cur_rst <= now_f` when computing `provider_window_floor` on reset-only `new_window` advances in BOTH `MemoryStore` (`elif new_window:`) and `DynamoStore` (added `rem_until_active` to reset-only Attempt 1 + handled `old_rem_until_expired` in the boundary-crossing step).
+- **R14-P1-3 (`store.py`)**: Preserved newer active `provider_remaining_until` when an older observation lowers `provider_remaining` without replacing the window — in `MemoryStore` (`replaced or not isinstance(prev_obs, (int, float)) or now_f >= float(prev_obs)`) and in `DynamoStore._try_update_atomic_obs()` (stripping `"provider_remaining_until"` from `removes` on the `cur_obs > now_f` fallback unless explicitly crossing an expired boundary or advancing to a strictly newer window).
+- **R14-P1-4 (`store.py`, `pitchapi_adapter.py`)**: Persisted optional `provider_observed_at` and `provider_remaining_until` on `quota#account` in `record_provider_embargo()` (`MemoryStore` & `DynamoStore`, forwarded via `_queue_pending_embargo()` / `_flush_pending_embargo()` with backwards-compatible `TypeError` fallback), and consulted `_account_cap_for(receipt.timestamp())` in BOTH `_handle_fetch_error()` (`is_daily_quota`) and `_sync_quota_headers()` so even a throttled noon day-row write cannot be widened to midnight by an older delayed refusal.
+- **R14-P1-5 (`pitchapi_adapter.py`)**: In `_sync_quota_headers()`, when `record_provider_quota()` fails (`recorded is None`), inspected durable `quota#utc#{receipt_day}` via `get_state()` and applied `_superseded_by_floor()`, newer-window, newer-healthy-observation, and newer-`provider_remaining_until`-cap checks before writing any account embargo.
+- **R14-P1-6 (`pitchapi_adapter.py`)**: Inside `_sync_quota_headers()`'s `if receipt_day < now_day:` check on `quota#utc#{now_day}`, also applied any strictly newer `today_rec` `provider_remaining_until` cap (`t_obs > receipt.timestamp()`) so yesterday's `23:59:59Z` `200 OK` never widens today's `00:00:01Z` short rate-limit cap.
 
 ### P2 Fixes (2)
-- **R13-P2-1 (`store.py`)**: Deleted 2-step `_advance_observed_at()` from `DynamoStore.record_provider_quota()`, restricted Attempt 3 (reset-only fill/advance) to `attribute_not_exists(provider_remaining) OR provider_remaining < :rem` (preserving `Attempt3Ddb` exact 3-call contract), and added Attempt 4a committing equal-remaining `provider_reset_at` + monotonic `provider_observed_at` together in ONE atomic `_try_update_atomic_obs` write (never removing `provider_remaining_until`).
-- **R13-P2-2 (`store.py`, `ingestor.py`)**: Instantiated `guard` once before `wait_rollover` in `main()` (reused after lease acquisition, zero duplicate factory calls), aborted `wait_rollover` immediately without signaling readiness or acquiring the lease whenever `guard.check(start_now)` returns a stop reason (`task_def_changed`, etc.), persisted optional `ready_task_def` (`task_def=own_td`) on `backup#rollover#ready` in both `MemoryStore` and `DynamoStore`, and enforced `ready_task_def == expected_td` in `_successor_ready()` and `claim_rollover_handoff(..., expected_task_def=...)` whenever `schedule_guard.last_observed_td_id` is non-empty.
+- **R14-P2-1 (`ingestor.py`)**: Inside `wait_rollover`, whenever `guard is not None` and `guard.last_observed_td_id` is still unconfirmed after a transient `GetSchedule` error, reset `guard._last_check = None` and sleep/retry on the next tick WITHOUT signaling readiness or calling `store.lease()` until `GetSchedule` confirms our revision.
+- **R14-P2-2 (`infra/aws/live.yaml`)**: Added `DependsOn: IngestorSchedule` on `RolloverSchedule` so CloudFormation always finishes updating `IngestorSchedule` to the replacement revision before arming `RolloverSchedule`.
 
 ---
 
-## 4. Round 14 GREEN Verification Results (0 Skips Across Every Suite)
+## 4. Round 15 GREEN Verification Results (0 Skips Across Every Suite)
 
 | Suite / Check | Scope | Result | Skips | Runtime |
 | --- | --- | --- | --- | --- |
-| `backend/tests/test_live_pitchapi_stream_e2e.py` | **146 E2E tests** (29 `#360` + 15 R1 + 13 R2 [7 P1 + 6 split P2] + 10 R3 + 7 R4 + 7 R5 + 12 R6 + 7 R7 + 5 R8 + 6 R9 + 6 R10 + 9 R11 + 6 R12 + 7 R13 + 7 R14) on PG 18.3 (`vega_v2_td_r14_stream3`) | **146/146 OK** | **0** | 33.65 s |
-| `backend/tests/test_live_pitchapi_e2e.py` | 23 PitchAPI live E2E & contract tests on PG 18.3 (`vega_v2_td_r14_live2`) | **23/23 OK** | **0** | combined 8.96 s |
-| `backend/tests/test_live.py` | 6 core live ingestor/store/AppSync tests on PG 18.3 (`vega_v2_td_r14_live2`) | **6/6 OK** | **0** | combined 8.96 s |
-| `backend/tests/test_alerts.py` | 30 alarm/filter/CloudFormation tests (incl. `stream_breaker_opened`) | **30/30 OK** | **0** | combined 20.35 s |
-| `backend/tests/test_deploy_state.py` | 9 deploy state / maintenance tests | **9/9 OK** | **0** | combined 20.35 s |
-| `backend/tests/test_deploy_grants.py` | 14 IAM / CloudFormationRole / DeployRole parity tests | **14/14 OK** | **0** | combined 20.35 s |
-| `backend/tests/test_vague3_infra_optimisations.py` | 13 infra optimisation tests (incl. `VAGUE3_9` live stack) | **13/13 OK** | **0** | combined 20.35 s |
-| `backend/tests/test_ci_zones.py` | 31 CI zone routing tests | **31/31 OK** | **0** | combined 20.35 s |
-| `backend/tests/test_pilot_bounds.py` | 17 PitchClient budget & CLI guard tests | **17/17 OK** | **0** | combined 20.35 s |
-| `backend/tests/test_vague2_worker_optimisations.py` | 18 PitchClient pooling/retry/worker optimisation tests on PG 18.3 (`vega_v2_ta_td_r14_vague2`) | **18/18 OK** | **0** | 5.31 s |
-| `backend/tests/test_worker.py` | 61 worker tests on PG 18.3 (`vega_v2_ta_td_r14_worker`) | **61/61 OK** | **0** | 27.95 s |
-| `backend/tests/test_deploy_flow.py` (Round 1 full + Round 14 live/daemon/Wave2 re-run) | Full **58/58 OK** (Round 1, 1372.63 s) + Round 14 targeted **7/7 OK** (`DeployFakesDaemonTest`, `test_GH348_live_blocking_migration_*`, `Wave2DeployPackageAndSsmTest`) on Colima 29.2.1 + PG 18.3 (`vega_v2_td_r14_deploy_flow`) | **58/58 + 7/7 OK** | **0** | 66.28 s (R14) |
-| `node --test backend/api/test/live.test.mjs` | 6 Node Live Read API tests | **6/6 pass** | **0** | 0.09 s |
-| `uvx cfn-lint` (`us-east-2` 8 templates + `us-east-1` 3 templates) | All 11 CloudFormation templates | **PASS (0 errors, 0 warnings)** | — | ~60 s |
+| `backend/tests/test_live_pitchapi_stream_e2e.py` | **154 E2E tests** (29 `#360` + 15 R1 + 13 R2 [7 P1 + 6 split P2] + 10 R3 + 7 R4 + 7 R5 + 12 R6 + 7 R7 + 5 R8 + 6 R9 + 6 R10 + 9 R11 + 6 R12 + 7 R13 + 7 R14 + 8 R15) on PG 18.3 (`vega_v2_td_r15_stream`) | **154/154 OK** | **0** | 33.33 s |
+| `backend/tests/test_live_pitchapi_e2e.py` | 23 PitchAPI live E2E & contract tests on PG 18.3 (`vega_v2_td_r15_live`) | **23/23 OK** | **0** | combined 8.88 s |
+| `backend/tests/test_live.py` | 6 core live ingestor/store/AppSync tests on PG 18.3 (`vega_v2_td_r15_live`) | **6/6 OK** | **0** | combined 8.88 s |
+| `backend/tests/test_alerts.py` | 30 alarm/filter/CloudFormation tests (incl. `stream_breaker_opened`) | **30/30 OK** | **0** | combined 20.14 s |
+| `backend/tests/test_deploy_state.py` | 9 deploy state / maintenance tests | **9/9 OK** | **0** | combined 20.14 s |
+| `backend/tests/test_deploy_grants.py` | 14 IAM / CloudFormationRole / DeployRole parity tests | **14/14 OK** | **0** | combined 20.14 s |
+| `backend/tests/test_vague3_infra_optimisations.py` | 13 infra optimisation tests (incl. `VAGUE3_9` live stack) | **13/13 OK** | **0** | combined 20.14 s |
+| `backend/tests/test_ci_zones.py` | 31 CI zone routing tests | **31/31 OK** | **0** | combined 20.14 s |
+| `backend/tests/test_pilot_bounds.py` | 17 PitchClient budget & CLI guard tests | **17/17 OK** | **0** | combined 20.14 s |
+| `backend/tests/test_vague2_worker_optimisations.py` | 18 PitchClient pooling/retry/worker optimisation tests on PG 18.3 (`vega_v2_ta_td_r15_vague2`) | **18/18 OK** | **0** | 5.67 s |
+| `backend/tests/test_worker.py` | 61 worker tests on PG 18.3 (`vega_v2_ta_td_r15_worker`) | **61/61 OK** | **0** | 29.68 s |
+| `backend/tests/test_deploy_flow.py` (Round 1 full + Round 15 live/daemon/Wave2 re-run) | Full **58/58 OK** (Round 1, 1372.63 s) + Round 15 targeted **7/7 OK** (`DeployFakesDaemonTest`, `test_GH348_live_blocking_migration_*`, `Wave2DeployPackageAndSsmTest`) on Colima 29.2.1 + PG 18.3 (`vega_v2_td_r15_deploy_flow`) | **58/58 + 7/7 OK** | **0** | 68.62 s (R15) |
+| `node --test backend/api/test/live.test.mjs` | 6 Node Live Read API tests | **6/6 pass** | **0** | 0.14 s |
+| `uvx cfn-lint` (`us-east-2` 8 templates + `us-east-1` 3 templates) | All 11 CloudFormation templates (incl. `RolloverSchedule.DependsOn: IngestorSchedule`) | **PASS (0 errors, 0 warnings)** | — | ~63 s |
 | `bash -n infra/aws/deploy.sh` | Shell syntax validation | **PASS** | — | <0.1 s |
 | `python3 -m py_compile` (all modified `.py` files) | Bytecode syntax verification | **PASS** | — | <0.5 s |
 
-**Total distinct automated checks**: **432/432 tests PASS (`0` failed, `0` skipped)** (`381` executed fresh in Round 14 + full `58/58` deploy_flow in Round 1 with `7/7` live/daemon/Wave2 re-run in Round 14) + `cfn-lint` (11/11 templates) + `bash -n` + `py_compile`.
+**Total distinct automated checks**: **440/440 tests PASS (`0` failed, `0` skipped)** (`389` executed fresh in Round 15 + full `58/58` deploy_flow in Round 1 with `7/7` live/daemon/Wave2 re-run in Round 15) + `cfn-lint` (11/11 templates) + `bash -n` + `py_compile`.
 
 ---
 
-## 5. Measured Local SSE & REST Latency Snapshot (Round 14 Run)
+## 5. Measured Local SSE & REST Latency Snapshot (Round 15 Run)
 
 Captured by setting `VEGA_LIVE_LATENCY_EVIDENCE=<output-path.json>` during `test_live_pitchapi_stream_e2e.py` (synthetic local HTTP/1.1 wire + PG 18.3; the optional temporary output file is deleted after embedding its values below so the git working tree remains clean):
 
@@ -100,17 +103,17 @@ Captured by setting `VEGA_LIVE_LATENCY_EVIDENCE=<output-path.json>` during `test
 {
   "rest_fast_goal_with_slow_sibling": {
     "description": "local synthetic REST round: fast match answers at once with a goal, sibling answers after 3.0 s",
-    "fast_goal_committed_after_round_start_ms": 15.0,
-    "slow_sibling_committed_after_round_start_ms": 3018.4,
-    "slow_sibling_returned_after_round_start_ms": 3017.2
+    "fast_goal_committed_after_round_start_ms": 14.8,
+    "slow_sibling_committed_after_round_start_ms": 3015.5,
+    "slow_sibling_returned_after_round_start_ms": 3014.7
   },
   "stream_change_to_commit": {
     "description": "local SSE server write -> DynamoDB-compatible commit + broadcast, via main()",
-    "max_ms": 10.65,
-    "median_ms": 0.58,
-    "min_ms": 0.46,
+    "max_ms": 8.03,
+    "median_ms": 0.53,
+    "min_ms": 0.45,
     "n": 21,
-    "p95_ms": 2.41
+    "p95_ms": 0.94
   }
 }
 ```
@@ -120,7 +123,7 @@ Captured by setting `VEGA_LIVE_LATENCY_EVIDENCE=<output-path.json>` during `test
 ## 6. Exact Rerun Commands
 
 ```bash
-# 1. PitchAPI Live SSE E2E (146 tests, disposable PG 18.3 DB; set VEGA_LIVE_LATENCY_EVIDENCE=/tmp/live-latency.json to capture latency JSON)
+# 1. PitchAPI Live SSE E2E (154 tests, disposable PG 18.3 DB; set VEGA_LIVE_LATENCY_EVIDENCE=/tmp/live-latency.json to capture latency JSON)
 python3 - <<'PY'
 import os, subprocess, sys, psycopg
 admin = "postgresql://postgres@127.0.0.1:55483/postgres"

@@ -288,6 +288,7 @@ Resources:
   RolloverSchedule:
     Type: AWS::Scheduler::Schedule
     Condition: HasRollover
+    DependsOn: IngestorSchedule
     Properties:
       Name: vega-v2-live-rollover
       Description: One-time zero-blackout rollover launch of vega-v2-live after a mid-match deploy (PL-49)
