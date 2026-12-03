@@ -145,6 +145,12 @@ def run(conn, get, scope, now):
            core.player_fact_observations.club_name, core.player_fact_observations.contract_until)
           IS DISTINCT FROM (EXCLUDED.source_url, EXCLUDED.observed_on, EXCLUDED.birth_date,
                             EXCLUDED.preferred_foot, EXCLUDED.club_name, EXCLUDED.contract_until)''', (SOURCE, VINTAGE)).rowcount
+    # PN-85: Pre-lock core.players rows in strictly ascending PK order before multi-row UPDATE.
+    conn.execute('''SELECT p.id FROM core.players p
+        JOIN player_fact_snapshot_stage s ON p.id=s.player_id
+        WHERE (p.birth_date IS NULL AND s.birth_date IS NOT NULL) OR
+              (p.preferred_foot IS NULL AND s.preferred_foot IS NOT NULL)
+        ORDER BY p.id FOR NO KEY UPDATE''')
     changed += conn.execute('''UPDATE core.players p SET
         birth_date = coalesce(p.birth_date, s.birth_date),
         birth_date_source_url = CASE WHEN p.birth_date IS NULL AND s.birth_date IS NOT NULL THEN s.source_url ELSE p.birth_date_source_url END,

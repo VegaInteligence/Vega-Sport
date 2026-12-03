@@ -2567,14 +2567,14 @@ def claim_reep_link(
             # 1. Lock target entity in Phase 2 lock order & re-verify active + PN-55 boundary
             if entity_type == "player":
                 row = conn.execute(
-                    "SELECT merged_into FROM core.players WHERE id = %s FOR UPDATE",
+                    "SELECT merged_into FROM core.players WHERE id = %s FOR NO KEY UPDATE",
                     (entity_id,),
                 ).fetchone()
                 if not row or row[0] is not None:
                     return ClaimResult(claimed=False, reason="merged_or_missing")
             elif entity_type == "team":
                 row = conn.execute(
-                    "SELECT merged_into FROM core.teams WHERE id = %s FOR UPDATE",
+                    "SELECT merged_into FROM core.teams WHERE id = %s FOR NO KEY UPDATE",
                     (entity_id,),
                 ).fetchone()
                 if not row or row[0] is not None:

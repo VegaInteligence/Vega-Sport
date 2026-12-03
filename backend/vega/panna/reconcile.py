@@ -4,11 +4,13 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
+import random
 import re
 import sys
 import time
 import unicodedata
 
+import psycopg
 from psycopg import sql
 
 from ..sources import normalize
@@ -2829,46 +2831,174 @@ def _is_diminutive_first_name(nick_name: str, full_name: str) -> bool:
     return False
 
 
-def reconcile_players_from_bios(conn, bio_rows: list[dict], country_cache: set[str]) -> tuple[dict[str, int], dict]:
-    """Reconcile Opta players via already-linked IDs (including historical aliases) and (birth_date, compatible name) matches (PN-36/PN-46/PN-61)."""
-    from .reep import load_quarantined_reep_keys, load_unverified_reep_opta_players
+_TX_RETRY_MAX_ATTEMPTS = 6
+_TX_RETRY_BASE_SLEEP = 0.05
+_TX_RETRY_MAX_SLEEP = 1.0
 
-    apply_resolved_reviews(conn, "opta")
-    linked, used_vega_ids = _load_opta_player_links(conn)
-    quarantined_reep_opids = load_quarantined_reep_keys(conn, "player", "opta")
-    for q_opid in quarantined_reep_opids:
-        linked.pop(q_opid, None)
 
-    # PN-61 / P0-2: Never mutate core.players for bio-only Stage 0 Reep links until verified on a PitchAPI lineup match!
-    unverified_reep_opids = load_unverified_reep_opta_players(conn)
+def _in_transaction(conn) -> bool:
+    """Return True when `conn` already has an open caller-managed transaction."""
+    info = getattr(conn, "info", None)
+    status = getattr(info, "transaction_status", None)
+    return status is not None and status != psycopg.pq.TransactionStatus.IDLE
 
-    # Index existing unlinked Vega players by birth_date alone so abbreviated Opta names match full PitchAPI names
-    dob_index: dict[date, list[tuple[int, str]]] = defaultdict(list)
-    vega_players: dict[int, tuple[str | None, date | None, str | None, int | None]] = {}
-    for pid, pname, dob, country, height in conn.execute(
-        "SELECT id, name, birth_date, country_code, height_cm FROM core.players WHERE merged_into IS NULL"
-    ):
-        vega_players[pid] = (pname, dob, country, height)
-        if pid not in used_vega_ids and pname and dob:
-            dob_index[dob].append((pid, pname))
 
-    stats = {"enriched": 0, "linked_by_dob": 0, "ambiguous_dob": 0}
+def _run_tx_with_retry(
+    conn,
+    fn,
+    *,
+    label: str = "panna_tx",
+    max_attempts: int = _TX_RETRY_MAX_ATTEMPTS,
+    base_sleep: float = _TX_RETRY_BASE_SLEEP,
+    max_sleep: float = _TX_RETRY_MAX_SLEEP,
+    sleep_fn=time.sleep,
+):
+    """Execute `fn()` inside a fresh `conn.transaction()` with bounded jittered exponential
+    backoff on `(psycopg.errors.DeadlockDetected, psycopg.errors.SerializationFailure)` (PN-85).
+
+    - Each attempt runs inside its own `with conn.transaction():` so psycopg automatically rolls back
+      the transaction/savepoint on failure before retrying (zero partial writes leak).
+    - Non-retryable errors propagate immediately without retry; exhausting `max_attempts` re-raises
+      the final deadlock/serialization error cleanly.
+    """
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        try:
+            with conn.transaction():
+                return fn()
+        except (psycopg.errors.DeadlockDetected, psycopg.errors.SerializationFailure) as exc:
+            if getattr(conn, "closed", False):
+                raise
+            if attempt + 1 < attempts:
+                base = min(float(base_sleep) * (2 ** attempt), float(max_sleep))
+                jitter = random.uniform(0.0, base * 0.5) if base > 0 else 0.0
+                sleep_fn(base + jitter)
+                continue
+            print(
+                json.dumps({
+                    "event": "panna_tx_lock_retry_exhausted",
+                    "label": label,
+                    "attempts": attempts,
+                    "error": type(exc).__name__,
+                }),
+                file=sys.stderr,
+                flush=True,
+            )
+            raise
+
+
+def _player_bio_needs_core_update(
+    cur_row: tuple[str | None, date | None, str | None, int | None] | None,
+    name: str | None,
+    dob: date | None,
+    country: str | None,
+    height: int | None,
+    *,
+    skip_name_check: bool = False,
+) -> bool:
+    """Return True iff `_enrich_player_bio` could mutate `core.players` (avoids locking unchanged rows, PN-85)."""
+    if cur_row is None:
+        return True
+    cur_name, cur_dob, cur_country, cur_height = cur_row
+    if dob is not None and cur_dob is not None and abs((dob - cur_dob).days) > 1:
+        return False
+    name_compat = not (name and cur_name) or _player_names_compatible(name, cur_name, same_shirt=False, allow_skeleton=True)
+    if not name_compat and not skip_name_check:
+        return False
+    if not cur_name and name:
+        return True
+    if name and cur_name and name_compat and _is_abbreviated_player_name(cur_name) and not _is_abbreviated_player_name(name):
+        return True
+    if cur_dob is None and dob is not None:
+        return True
+    if cur_country is None and country is not None:
+        return True
+    if cur_height is None and height is not None:
+        return True
+    return False
+
+
+def _player_bio_needs_any_db_work(
+    cur_row: tuple[str | None, date | None, str | None, int | None] | None,
+    name: str | None,
+    dob: date | None,
+    country: str | None,
+    height: int | None,
+    *,
+    skip_name_check: bool = False,
+) -> bool:
+    """Return True iff `_enrich_player_bio` needs a DB write (core update, entity_names insert, or conflict review)."""
+    if cur_row is None:
+        return True
+    cur_name, cur_dob, cur_country, cur_height = cur_row
+    if dob is not None and cur_dob is not None and abs((dob - cur_dob).days) > 1:
+        return True
+    name_compat = not (name and cur_name) or _player_names_compatible(name, cur_name, same_shirt=False, allow_skeleton=True)
+    if not name_compat and not skip_name_check:
+        return True
+    if name and cur_name and name != cur_name and (name_compat or skip_name_check):
+        return True
+    return _player_bio_needs_core_update(
+        cur_row, name, dob, country, height, skip_name_check=skip_name_check,
+    )
+
+
+def _lock_players_for_bio_enrichment(
+    conn,
+    pids,
+) -> dict[int, tuple[str | None, date | None, str | None, int | None]]:
+    """Batch-lock `core.players` rows in strictly ascending PK order with `FOR NO KEY UPDATE` (PN-85).
+
+    `FOR NO KEY UPDATE` is lock-compatible with PostgreSQL FK `FOR KEY SHARE` locks taken by
+    Transfermarkt (`core.player_contracts`, `core.player_market_values`, `core.player_transfers`,
+    `core.player_injuries`, `core.player_suspensions`) and PitchAPI child writes, while still
+    serializing cleanly against `Store.entity`, `player_facts`, and `merged_into` / `FOR UPDATE`.
+    """
+    ordered = sorted({int(p) for p in pids if p is not None})
+    if not ordered:
+        return {}
+    return {
+        int(r[0]): (r[1], r[2], r[3], r[4])
+        for r in conn.execute(
+            """SELECT id, name, birth_date, country_code, height_cm
+               FROM core.players
+               WHERE id = ANY(%s)
+               ORDER BY id
+               FOR NO KEY UPDATE""",
+            (ordered,),
+        ).fetchall()
+    }
+
+
+def _plan_bio_reconciliation(
+    bio_rows: list[dict],
+    linked: dict[str, int],
+    used_vega_ids: set[int],
+    quarantined_reep_opids: set[str],
+    unverified_reep_opids: set[str],
+    dob_index: dict[date, list[tuple[int, str]]],
+) -> tuple[list[tuple[int, str, dict]], list[tuple[int, str, dict]], list[tuple[str, str, list[int], date]]]:
+    """Pure read-only planner for `reconcile_players_from_bios` returning:
+    - `dob_links`: sorted by `(cand_pid, opta_pid)` ascending
+    - `already_linked_enrich`: sorted by `(vega_pid, opta_pid)` ascending
+    - `ambiguous_dob`: `(opta_pid, name, cands, dob)`
+    """
+    planned_linked = dict(linked)
+    planned_used = set(used_vega_ids)
+    dob_links: list[tuple[int, str, dict]] = []
+    already_linked_enrich: list[tuple[int, str, dict]] = []
+    ambiguous_dob: list[tuple[str, str, list[int], date]] = []
+
     for row in bio_rows:
         opta_pid = row["player_id"]
         if opta_pid in quarantined_reep_opids:
             continue
-        name = row["player_name"]
+        name = row.get("player_name")
         bio_full_name = row.get("full_name") or name
-        dob = row["dob"]
-        country = row["country_code"]
-        height = row["height_cm"]
+        dob = row.get("dob")
 
-        vega_pid = linked.get(opta_pid)
+        vega_pid = planned_linked.get(opta_pid)
         if vega_pid is None and name and dob:
-            # Prefer non-abbreviated full name (first_name + last_name) whenever display name is abbreviated,
-            # AND when BOTH bio_full_name and vn are non-abbreviated >= 2 tokens, require bio_full_name compatibility
-            # unless display name matches vn via a diminutive of bio_full_name's first token (e.g. Vitinha -> Vitor),
-            # vetoing contradictory unabbreviated legal first names (e.g. Mamadou Sangare vs Mustapha Sangare)!
             bio_is_full = bool(
                 bio_full_name
                 and not _is_abbreviated_player_name(bio_full_name)
@@ -2895,10 +3025,180 @@ def reconcile_players_from_bios(conn, bio_rows: list[dict], country_cache: set[s
 
             cands = [
                 p for p, vn in dob_index.get(dob, ())
-                if p not in used_vega_ids and _bio_cand_ok(vn)
+                if p not in planned_used and _bio_cand_ok(vn)
             ]
             if len(cands) == 1:
                 cand_pid = cands[0]
+                planned_linked[opta_pid] = cand_pid
+                planned_used.add(cand_pid)
+                dob_links.append((cand_pid, opta_pid, row))
+                continue
+            if len(cands) > 1:
+                ambiguous_dob.append((opta_pid, name, cands, dob))
+                continue
+
+        if vega_pid is not None and opta_pid not in unverified_reep_opids:
+            already_linked_enrich.append((vega_pid, opta_pid, row))
+
+    dob_links.sort(key=lambda x: (x[0], x[1]))
+    already_linked_enrich.sort(key=lambda x: (x[0], x[1]))
+    return dob_links, already_linked_enrich, ambiguous_dob
+
+
+def reconcile_players_from_bios(conn, bio_rows: list[dict], country_cache: set[str]) -> tuple[dict[str, int], dict]:
+    """Reconcile Opta players via already-linked IDs (including historical aliases) and (birth_date, compatible name) matches (PN-36/PN-46/PN-61/PN-85)."""
+    from .reep import load_quarantined_reep_keys, load_unverified_reep_opta_players
+
+    apply_resolved_reviews(conn, "opta")
+    linked, used_vega_ids = _load_opta_player_links(conn)
+    quarantined_reep_opids = load_quarantined_reep_keys(conn, "player", "opta")
+    for q_opid in quarantined_reep_opids:
+        linked.pop(q_opid, None)
+
+    # PN-61 / P0-2: Never mutate core.players for bio-only Stage 0 Reep links until verified on a PitchAPI lineup match!
+    unverified_reep_opids = load_unverified_reep_opta_players(conn)
+
+    # Index existing unlinked Vega players by birth_date alone so abbreviated Opta names match full PitchAPI names
+    dob_index: dict[date, list[tuple[int, str]]] = defaultdict(list)
+    vega_players: dict[int, tuple[str | None, date | None, str | None, int | None]] = {}
+    for pid, pname, dob, country, height in conn.execute(
+        "SELECT id, name, birth_date, country_code, height_cm FROM core.players WHERE merged_into IS NULL"
+    ):
+        vega_players[pid] = (pname, dob, country, height)
+        if pid not in used_vega_ids and pname and dob:
+            dob_index[dob].append((pid, pname))
+
+    dob_links, already_linked_enrich, ambiguous_dob = _plan_bio_reconciliation(
+        bio_rows, linked, used_vega_ids, quarantined_reep_opids, unverified_reep_opids, dob_index,
+    )
+
+    stats = {"enriched": 0, "linked_by_dob": 0, "ambiguous_dob": 0}
+    for opta_pid, name, cands, dob in ambiguous_dob:
+        record_review(
+            conn, "player", "opta", opta_pid, name, cands, "AMBIGUOUS_PLAYER_DOB", context=f"dob={dob}"
+        )
+        stats["ambiguous_dob"] += 1
+
+    enrich_queue: list[tuple[int, str, dict]] = list(already_linked_enrich)
+    for cand_pid, opta_pid, row in dob_links:
+        claimed = conn.execute(
+            """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
+               VALUES ('player', 'opta', %s, %s, true)
+               ON CONFLICT DO NOTHING
+               RETURNING entity_id""",
+            (opta_pid, cand_pid),
+        ).fetchone()
+        vega_pid = None
+        if claimed:
+            vega_pid = int(claimed[0])
+            linked[opta_pid] = vega_pid
+            used_vega_ids.add(vega_pid)
+            stats["linked_by_dob"] += 1
+        else:
+            actual = conn.execute(
+                """SELECT coalesce(p.merged_into, pi.entity_id)
+                   FROM core.provider_ids pi
+                   JOIN core.players p ON p.id = pi.entity_id
+                   WHERE pi.entity_type = 'player' AND pi.provider = 'opta' AND pi.provider_key = %s""",
+                (opta_pid,),
+            ).fetchone()
+            if actual:
+                vega_pid = int(actual[0])
+                linked[opta_pid] = vega_pid
+                used_vega_ids.add(vega_pid)
+        if vega_pid is not None and opta_pid not in unverified_reep_opids:
+            enrich_queue.append((vega_pid, opta_pid, row))
+
+    # PN-85: Sort all core.players enrichments by ascending PK and batch-lock ONLY rows needing update with FOR NO KEY UPDATE!
+    enrich_queue.sort(key=lambda x: (x[0], x[1]))
+    pids_to_lock = sorted({
+        vpid
+        for vpid, _opid, row in enrich_queue
+        if _player_bio_needs_core_update(
+            vega_players.get(vpid), row.get("player_name"), row.get("dob"), row.get("country_code"), row.get("height_cm"),
+        )
+    })
+    locked_rows = _lock_players_for_bio_enrichment(conn, pids_to_lock)
+    for vega_pid, opta_pid, row in enrich_queue:
+        _enrich_player_bio(
+            conn, vega_pid, row.get("player_name"), row.get("dob"), row.get("country_code"), row.get("height_cm"),
+            vega_players, country_cache, opta_pid=opta_pid, locked_rows=locked_rows,
+        )
+        stats["enriched"] += 1
+
+    return linked, stats
+
+
+def reconcile_players_from_bios_chunked(
+    conn,
+    bio_rows: list[dict],
+    country_cache: set[str],
+    *,
+    chunk_size: int = 500,
+) -> tuple[dict[str, int], dict]:
+    """Chunked, ascending-PK, deadlock-retryable bio reconciliation for `load_players_bio` & two-pass sync (PN-85).
+
+    When `conn` already has an active caller transaction, delegates to `reconcile_players_from_bios` inside it.
+    Otherwise runs short bounded transactions (`chunk_size` players each) in strictly ascending `core.players.id`
+    order with `FOR NO KEY UPDATE`, skipping locks on unchanged rows and retrying `40P01`/`40001` cleanly.
+    """
+    if _in_transaction(conn):
+        return reconcile_players_from_bios(conn, bio_rows, country_cache)
+
+    from .reep import load_quarantined_reep_keys, load_unverified_reep_opta_players
+
+    _run_tx_with_retry(conn, lambda: apply_resolved_reviews(conn, "opta"), label="players_bio_reviews")
+
+    linked, used_vega_ids = _load_opta_player_links(conn)
+    quarantined_reep_opids = load_quarantined_reep_keys(conn, "player", "opta")
+    for q_opid in quarantined_reep_opids:
+        linked.pop(q_opid, None)
+    unverified_reep_opids = load_unverified_reep_opta_players(conn)
+
+    dob_index: dict[date, list[tuple[int, str]]] = defaultdict(list)
+    vega_players: dict[int, tuple[str | None, date | None, str | None, int | None]] = {}
+    for pid, pname, dob, country, height in conn.execute(
+        "SELECT id, name, birth_date, country_code, height_cm FROM core.players WHERE merged_into IS NULL"
+    ):
+        vega_players[pid] = (pname, dob, country, height)
+        if pid not in used_vega_ids and pname and dob:
+            dob_index[dob].append((pid, pname))
+
+    dob_links, already_linked_enrich, ambiguous_dob = _plan_bio_reconciliation(
+        bio_rows, linked, used_vega_ids, quarantined_reep_opids, unverified_reep_opids, dob_index,
+    )
+
+    stats = {"enriched": 0, "linked_by_dob": 0, "ambiguous_dob": 0}
+    step = max(1, int(chunk_size))
+
+    # 1. Record ambiguous DOB reviews in bounded retryable chunks
+    for start in range(0, len(ambiguous_dob), step):
+        chunk_amb = ambiguous_dob[start : start + step]
+
+        def _write_amb(items=chunk_amb):
+            for opta_pid, name, cands, dob in items:
+                record_review(
+                    conn, "player", "opta", opta_pid, name, cands, "AMBIGUOUS_PLAYER_DOB", context=f"dob={dob}"
+                )
+            return len(items)
+
+        stats["ambiguous_dob"] += _run_tx_with_retry(conn, _write_amb, label=f"players_bio_amb:{start}")
+
+    # 2. Claim DOB links and enrich newly linked players in ascending PK chunks
+    for start in range(0, len(dob_links), step):
+        chunk_links = dob_links[start : start + step]
+
+        def _write_links(items=chunk_links):
+            attempt_countries = set(country_cache)
+            attempt_vp = {
+                pid: vega_players[pid]
+                for pid, _op, _r in items
+                if pid in vega_players
+            }
+            claimed_links: list[tuple[str, int]] = []
+            linked_cnt = 0
+            to_enrich: list[tuple[int, str, dict]] = []
+            for cand_pid, opta_pid, row in items:
                 claimed = conn.execute(
                     """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
                        VALUES ('player', 'opta', %s, %s, true)
@@ -2906,11 +3206,11 @@ def reconcile_players_from_bios(conn, bio_rows: list[dict], country_cache: set[s
                        RETURNING entity_id""",
                     (opta_pid, cand_pid),
                 ).fetchone()
+                vega_pid = None
                 if claimed:
-                    vega_pid = claimed[0]
-                    linked[opta_pid] = vega_pid
-                    used_vega_ids.add(vega_pid)
-                    stats["linked_by_dob"] += 1
+                    vega_pid = int(claimed[0])
+                    claimed_links.append((opta_pid, vega_pid))
+                    linked_cnt += 1
                 else:
                     actual = conn.execute(
                         """SELECT coalesce(p.merged_into, pi.entity_id)
@@ -2920,19 +3220,81 @@ def reconcile_players_from_bios(conn, bio_rows: list[dict], country_cache: set[s
                         (opta_pid,),
                     ).fetchone()
                     if actual:
-                        vega_pid = actual[0]
-                        linked[opta_pid] = vega_pid
-                        used_vega_ids.add(vega_pid)
-            elif len(cands) > 1:
-                record_review(
-                    conn, "player", "opta", opta_pid, name, cands, "AMBIGUOUS_PLAYER_DOB", context=f"dob={dob}"
+                        vega_pid = int(actual[0])
+                        claimed_links.append((opta_pid, vega_pid))
+                if vega_pid is not None and opta_pid not in unverified_reep_opids:
+                    to_enrich.append((vega_pid, opta_pid, row))
+            to_enrich.sort(key=lambda x: (x[0], x[1]))
+            pids_to_lock = sorted({
+                vpid
+                for vpid, _op, row in to_enrich
+                if _player_bio_needs_core_update(
+                    attempt_vp.get(vpid), row.get("player_name"), row.get("dob"), row.get("country_code"), row.get("height_cm"),
                 )
-                stats["ambiguous_dob"] += 1
-                continue
+            })
+            locked_rows = _lock_players_for_bio_enrichment(conn, pids_to_lock)
+            for vpid, opid, row in to_enrich:
+                _enrich_player_bio(
+                    conn, vpid, row.get("player_name"), row.get("dob"), row.get("country_code"), row.get("height_cm"),
+                    attempt_vp, attempt_countries, opta_pid=opid, locked_rows=locked_rows,
+                )
+            return claimed_links, linked_cnt, len(to_enrich), attempt_vp, attempt_countries
 
-        if vega_pid is not None and opta_pid not in unverified_reep_opids:
-            _enrich_player_bio(conn, vega_pid, name, dob, country, height, vega_players, country_cache, opta_pid=opta_pid)
-            stats["enriched"] += 1
+        c_links, c_linked_cnt, c_enr_cnt, c_vp, c_countries = _run_tx_with_retry(
+            conn, _write_links, label=f"players_bio_links:{start}",
+        )
+        for opid, vpid in c_links:
+            linked[opid] = vpid
+            used_vega_ids.add(vpid)
+        vega_players.update(c_vp)
+        country_cache.update(c_countries)
+        stats["linked_by_dob"] += c_linked_cnt
+        stats["enriched"] += c_enr_cnt
+
+    # 3. Enrich already-linked players: skip 100% no-op rows without taking any locks,
+    #    and process actionable rows in ascending PK chunks wrapped in deadlock retry!
+    actionable_enrich: list[tuple[int, str, dict]] = []
+    noop_enriched = 0
+    for vpid, opid, row in already_linked_enrich:
+        if _player_bio_needs_any_db_work(
+            vega_players.get(vpid), row.get("player_name"), row.get("dob"), row.get("country_code"), row.get("height_cm"),
+        ):
+            actionable_enrich.append((vpid, opid, row))
+        else:
+            noop_enriched += 1
+    stats["enriched"] += noop_enriched
+
+    for start in range(0, len(actionable_enrich), step):
+        chunk_enr = actionable_enrich[start : start + step]
+
+        def _write_enrich(items=chunk_enr):
+            attempt_countries = set(country_cache)
+            attempt_vp = {
+                vpid: vega_players[vpid]
+                for vpid, _op, _r in items
+                if vpid in vega_players
+            }
+            pids_to_lock = sorted({
+                vpid
+                for vpid, _op, row in items
+                if _player_bio_needs_core_update(
+                    attempt_vp.get(vpid), row.get("player_name"), row.get("dob"), row.get("country_code"), row.get("height_cm"),
+                )
+            })
+            locked_rows = _lock_players_for_bio_enrichment(conn, pids_to_lock)
+            for vpid, opid, row in items:
+                _enrich_player_bio(
+                    conn, vpid, row.get("player_name"), row.get("dob"), row.get("country_code"), row.get("height_cm"),
+                    attempt_vp, attempt_countries, opta_pid=opid, locked_rows=locked_rows,
+                )
+            return len(items), attempt_vp, attempt_countries
+
+        c_cnt, c_vp, c_countries = _run_tx_with_retry(
+            conn, _write_enrich, label=f"players_bio_enrich:{start}",
+        )
+        vega_players.update(c_vp)
+        country_cache.update(c_countries)
+        stats["enriched"] += c_cnt
 
     return linked, stats
 
@@ -2949,12 +3311,50 @@ def _enrich_player_bio(
     *,
     opta_pid: str | None = None,
     skip_name_check: bool = False,
+    locked_rows: dict[int, tuple[str | None, date | None, str | None, int | None]] | None = None,
 ):
-    """Strict non-destructive bio enrichment (PN-46): fresh locked read, SQL COALESCE-only fields, upgrade abbreviated->full only, review on conflicts."""
-    live = conn.execute(
-        "SELECT name, birth_date, country_code, height_cm FROM core.players WHERE id = %s FOR UPDATE",
-        (vega_pid,),
-    ).fetchone()
+    """Strict non-destructive bio enrichment (PN-46/PN-85): fresh FOR NO KEY UPDATE read (or pre-locked ascending-PK row), SQL COALESCE-only fields, upgrade abbreviated->full only, review on conflicts."""
+    if locked_rows is not None and vega_pid in locked_rows:
+        live = locked_rows[vega_pid]
+    elif locked_rows is not None:
+        snap = vega_players.get(vega_pid)
+        if snap is None or _player_bio_needs_core_update(
+            snap, name, dob, country, height, skip_name_check=skip_name_check,
+        ):
+            live = conn.execute(
+                "SELECT name, birth_date, country_code, height_cm FROM core.players WHERE id = %s FOR NO KEY UPDATE",
+                (vega_pid,),
+            ).fetchone()
+            if live is not None:
+                locked_rows[vega_pid] = live
+        else:
+            # Non-mutating path on core.players: verify live values without taking any row lock on core.players
+            # if we are about to record a conflict or entity_names spelling; skip DB completely on exact no-op!
+            cur_name, cur_dob, cur_country, cur_height = snap
+            dob_conflict = dob is not None and cur_dob is not None and abs((dob - cur_dob).days) > 1
+            name_compat = not (name and cur_name) or _player_names_compatible(name, cur_name, same_shirt=False, allow_skeleton=True)
+            name_conflict = (not name_compat) and (not skip_name_check)
+            needs_spelling = bool(name and cur_name and name != cur_name and (name_compat or skip_name_check))
+            if not (dob_conflict or name_conflict or needs_spelling):
+                return
+            live = conn.execute(
+                "SELECT name, birth_date, country_code, height_cm FROM core.players WHERE id = %s",
+                (vega_pid,),
+            ).fetchone()
+            if live is not None and _player_bio_needs_core_update(
+                live, name, dob, country, height, skip_name_check=skip_name_check,
+            ):
+                live = conn.execute(
+                    "SELECT name, birth_date, country_code, height_cm FROM core.players WHERE id = %s FOR NO KEY UPDATE",
+                    (vega_pid,),
+                ).fetchone()
+                if live is not None:
+                    locked_rows[vega_pid] = live
+    else:
+        live = conn.execute(
+            "SELECT name, birth_date, country_code, height_cm FROM core.players WHERE id = %s FOR NO KEY UPDATE",
+            (vega_pid,),
+        ).fetchone()
     if live is None:
         return
     cur_name, cur_dob, cur_country, cur_height = live
@@ -3022,6 +3422,8 @@ def _enrich_player_bio(
     ).fetchone()
     if updated:
         vega_players[vega_pid] = updated
+        if locked_rows is not None:
+            locked_rows[vega_pid] = updated
 
 
 def reconcile_players_for_appearances(
@@ -3255,14 +3657,34 @@ def reconcile_players_for_appearances(
                 if opid in reep_unverified_opids:
                     reep_unverified_skip_enrich.add(opid)
 
-    # Enrich already-linked players once per sync if bios available (skip unverified bio-only Reep links!)
+    # Enrich already-linked players once per sync in strictly ascending core.players.id order (PN-85; skip unverified Reep links!)
     if bio_map:
-        for opid in all_pids:
-            if opid in linked and opid in bio_map and opid not in enriched_pids and opid not in reep_unverified_skip_enrich:
+        already_enrich = sorted(
+            (
+                (linked[opid], opid)
+                for opid in all_pids
+                if opid in linked and opid in bio_map and opid not in enriched_pids and opid not in reep_unverified_skip_enrich
+            ),
+            key=lambda x: (x[0], x[1]),
+        )
+        if already_enrich:
+            pids_to_lock = sorted({
+                vpid
+                for vpid, opid in already_enrich
+                if _player_bio_needs_core_update(
+                    vega_players.get(vpid),
+                    bio_map[opid].get("player_name"),
+                    bio_map[opid].get("dob"),
+                    bio_map[opid].get("country_code"),
+                    bio_map[opid].get("height_cm"),
+                )
+            })
+            locked_rows = _lock_players_for_bio_enrichment(conn, pids_to_lock)
+            for vpid, opid in already_enrich:
                 b = bio_map[opid]
                 _enrich_player_bio(
-                    conn, linked[opid], b["player_name"], b["dob"], b["country_code"], b["height_cm"],
-                    vega_players, country_cache, opta_pid=opid,
+                    conn, vpid, b.get("player_name"), b.get("dob"), b.get("country_code"), b.get("height_cm"),
+                    vega_players, country_cache, opta_pid=opid, locked_rows=locked_rows,
                 )
                 enriched_pids.add(opid)
 
@@ -3369,7 +3791,8 @@ def reconcile_players_for_appearances(
             quarantined_opids.add(v_opid)
 
         stage0_claimed_opids: set[str] = set()
-        for opid, prop in sorted(reep_player_props.proposals.items()):
+        # PN-85: Process Stage 0 Reep proposals in strictly ascending core.players.id order!
+        for opid, prop in sorted(reep_player_props.proposals.items(), key=lambda kv: (kv[1].vega_pid, kv[0])):
             if opid in quarantined_opids or prop.vega_pid in used_vega_ids or opid not in by_opta_pid:
                 continue
             rows_p = by_opta_pid[opid]
@@ -3757,29 +4180,44 @@ def reconcile_players_for_appearances(
                 created_by_opid[opid] = new_pid
                 vega_players[new_pid] = (cname, dob, country, height)
 
-        # Claim provider_ids BEFORE enriching or populating linked[] (Astra P1 #9, Fable P1 #10)!
+        # Claim provider_ids BEFORE enriching or populating linked[] (Astra P1 #9, Fable P1 #10; sorted by entity_id for PN-85)!
         if new_links:
+            new_links_ordered = sorted(new_links, key=lambda p: (p[1], p[0]))
             cur.execute(
                 """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current)
                    SELECT 'player'::core.entity_type, 'opta'::core.provider, k, i, true
                    FROM unnest(%s::text[], %s::integer[]) AS t(k, i)
                    ON CONFLICT DO NOTHING
                    RETURNING provider_key, entity_id""",
-                ([p[0] for p in new_links], [p[1] for p in new_links]),
+                ([p[0] for p in new_links_ordered], [p[1] for p in new_links_ordered]),
             )
             confirmed = dict(cur.fetchall())
-            for k, eid in confirmed.items():
+            confirmed_ordered = sorted(confirmed.items(), key=lambda kv: (kv[1], kv[0]))
+            confirm_pids_to_lock = sorted({
+                eid
+                for k, eid in confirmed_ordered
+                if k not in created_by_opid and _player_bio_needs_core_update(
+                    vega_players.get(eid),
+                    opta_meta[k][0],
+                    opta_meta[k][2],
+                    opta_meta[k][3],
+                    opta_meta[k][4],
+                    skip_name_check=(k in shirt_only_chosen),
+                )
+            })
+            confirm_locked = _lock_players_for_bio_enrichment(conn, confirm_pids_to_lock)
+            for k, eid in confirmed_ordered:
                 linked[k] = eid
                 used_vega_ids.add(eid)
                 if k not in created_by_opid:
                     cname, _bn, dob, country, height, _bf = opta_meta[k]
                     _enrich_player_bio(
                         conn, eid, cname, dob, country, height, vega_players, country_cache,
-                        opta_pid=k, skip_name_check=(k in shirt_only_chosen),
+                        opta_pid=k, skip_name_check=(k in shirt_only_chosen), locked_rows=confirm_locked,
                     )
                 enriched_pids.add(k)
 
-            missed_keys = [k for k, _ in new_links if k not in confirmed]
+            missed_keys = [k for k, _ in new_links_ordered if k not in confirmed]
             if missed_keys:
                 found_actual = dict(
                     cur.execute(
@@ -3807,7 +4245,9 @@ def reconcile_players_for_appearances(
                             [bad_target] if bad_target else [], "PLAYER_LINK_CONFLICT",
                         )
                 if orphan_new_pids:
-                    cur.execute("DELETE FROM core.players WHERE id = ANY(%s)", (orphan_new_pids,))
+                    ordered_orphans = sorted(set(orphan_new_pids))
+                    cur.execute("SELECT id FROM core.players WHERE id = ANY(%s) ORDER BY id FOR UPDATE", (ordered_orphans,))
+                    cur.execute("DELETE FROM core.players WHERE id = ANY(%s)", (ordered_orphans,))
 
     return linked
 

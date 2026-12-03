@@ -32,15 +32,18 @@ from .catalog import (
     safe_str,
 )
 from .reconcile import (
+    _in_transaction,
     _name_keys,
     _names_compatible,
     _player_names_compatible,
+    _run_tx_with_retry,
     ensure_season,
     record_review,
     reconcile_competitions,
     reconcile_matches,
     reconcile_players_for_appearances,
     reconcile_players_from_bios,
+    reconcile_players_from_bios_chunked,
     reconcile_teams,
 )
 
@@ -443,8 +446,7 @@ def read_players_bio_map(path: Path) -> tuple[int, list[dict], dict[str, dict]]:
 
 def load_players_bio(conn, path: Path, country_cache: set[str]) -> tuple[int, int, dict[str, dict]]:
     total_rows, bio_rows, bio_map = read_players_bio_map(path)
-    with conn.transaction():
-        _, stats = reconcile_players_from_bios(conn, bio_rows, country_cache)
+    _, stats = reconcile_players_from_bios_chunked(conn, bio_rows, country_cache)
     return total_rows, stats["enriched"] + stats["linked_by_dob"], bio_map
 
 
@@ -644,24 +646,50 @@ def _reconcile_players_two_pass(
             elif opid not in unlinked_fallback:
                 unlinked_fallback[opid] = obs
 
-    global_obs: list[dict] = []
+    unlinked_and_verify_obs: list[dict] = []
     for opid, rows in unlinked_obs.items():
-        global_obs.extend(rows)
+        unlinked_and_verify_obs.extend(rows)
     for opid, obs in unlinked_fallback.items():
         if opid not in unlinked_obs:
-            global_obs.append(obs)
+            unlinked_and_verify_obs.append(obs)
     for opid, rows in reep_verify_obs.items():
-        global_obs.extend(rows)
-    # Include already-linked IDs that have bios so _enrich_player_bio can still fill missing bio fields once
-    if bio_map:
-        for opid in linked_seen:
-            if opid in bio_map and opid not in reep_verify_obs:
-                global_obs.append({"player_id": opid})
+        unlinked_and_verify_obs.extend(rows)
 
-    if not global_obs:
+    linked_bio_rows: list[dict] = []
+    if bio_map:
+        for opid in sorted(linked_seen):
+            if opid in bio_map and opid not in reep_verify_obs:
+                b = bio_map[opid]
+                linked_bio_rows.append(b if "player_id" in b else {"player_id": opid, **b})
+
+    if not unlinked_and_verify_obs and not linked_bio_rows:
         return already_linked
-    with conn.transaction():
+
+    if _in_transaction(conn):
+        global_obs = list(unlinked_and_verify_obs)
+        for b in linked_bio_rows:
+            global_obs.append({"player_id": b["player_id"]})
         return reconcile_players_for_appearances(conn, global_obs, bio_map, country_cache, reep_index=reep_index)
+
+    # PN-85: Enrich already-linked players in short bounded ascending-PK chunks (FOR NO KEY UPDATE, 0 locks on no-ops)
+    # before running unlinked/Stage-0 reconciliation inside a deadlock-retryable transaction!
+    if linked_bio_rows:
+        reconcile_players_from_bios_chunked(conn, linked_bio_rows, country_cache)
+    if not unlinked_and_verify_obs:
+        return already_linked
+
+    def _run_appearances():
+        attempt_countries = set(country_cache)
+        res_map = reconcile_players_for_appearances(
+            conn, unlinked_and_verify_obs, bio_map, attempt_countries, reep_index=reep_index,
+        )
+        return res_map, attempt_countries
+
+    res_map, committed_countries = _run_tx_with_retry(
+        conn, _run_appearances, label="reconcile_players_appearances",
+    )
+    country_cache.update(committed_countries)
+    return res_map
 
 
 def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[str], *, reep_index=None) -> tuple[int, int]:
@@ -747,15 +775,16 @@ def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[
                     for r in tm_rows:
                         r["is_starter"] = (id(r) in fp_set)
 
-        with conn.transaction():
+        def _write_lineups_batch(obs_batch=obs):
+            attempt_coaches = dict(coach_cache)
             live_pairs = _lock_and_verify_current_opta_matches(
-                conn, {(r["omid"], r["vega_match_id"]) for r in obs},
+                conn, {(r["omid"], r["vega_match_id"]) for r in obs_batch},
             )
             lineups_rows = {}
             lp_rows = []
             det_rows = []
             touched = set()
-            for r in obs:
+            for r in obs_batch:
                 if (r["omid"], r["vega_match_id"]) not in live_pairs:
                     continue
                 vpid = pmap.get(r["player_id"])
@@ -764,7 +793,7 @@ def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[
                 key = (r["season_id"], r["vega_match_id"], r["vega_team_id"])
                 touched.add((r["vega_match_id"], r["season_id"]))
                 if key not in lineups_rows:
-                    coach_id = _resolve_coach(conn, r["team_official_json"], coach_cache)
+                    coach_id = _resolve_coach(conn, r["team_official_json"], attempt_coaches)
                     lineups_rows[key] = (r["season_id"], r["vega_match_id"], r["vega_team_id"], r["side"], True, coach_id)
                 pos_id = OPTA_POSITION_ID.get((r["position"] or "").lower())
                 lp_rows.append((
@@ -778,7 +807,7 @@ def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[
                 )
                 det_rows.append((*base_det, r["player_id"]) if has_opta_player_key else base_det)
             if not lp_rows:
-                continue
+                return 0, attempt_coaches
             _mark_family_opta(conn, touched, ("lineups",))
             _copy_upsert(
                 conn, "lineups",
@@ -850,7 +879,13 @@ def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[
                          )""",
                     ([k[0] for k in touched_keys], [k[1] for k in touched_keys], [k[2] for k in touched_keys]),
                 )
-            written += len(lp_rows)
+            return len(lp_rows), attempt_coaches
+
+        batch_written, committed_coaches = _run_tx_with_retry(
+            conn, _write_lineups_batch, label=f"load_lineups:{total_rows}",
+        )
+        coach_cache.update(committed_coaches)
+        written += batch_written
     return total_rows, written
 
 
@@ -858,7 +893,7 @@ def _map_event_type(raw: str | None) -> tuple[str | None, bool, bool]:
     s = (raw or "").strip().lower()
     if "own" in s and "goal" in s:
         return "goal", True, False
-    if "pen" in s and "goal" in s:
+    if ("penalty" in s or re.search(r"(?:^|[^a-z])pen(?:[^a-z]|$)", s)) and "goal" in s:
         return "goal", False, True
     if "goal" in s:
         return "goal", False, False
@@ -1442,12 +1477,19 @@ def _map_body_part(raw: str | None) -> str | None:
 
 
 def _map_situation(raw: str | None) -> str | None:
-    s = (raw or "").strip().lower().replace("_", "").replace(" ", "")
+    """Map Opta/PitchAPI shot situation text to `core.shot_situation` enum (PN-84).
+
+    Handles `openplay`/`regularplay`/`regular` BEFORE penalty checks and matches penalty
+    strictly via `'penalty' in s or s == 'pen'` (never substring `'pen'` in `'openplay'`).
+    """
+    s = (raw or "").strip().lower().replace("_", "").replace("-", "").replace(" ", "")
     if not s:
         return None
+    if s in ("openplay", "regularplay", "regular", "open") or "openplay" in s or "regularplay" in s:
+        return "regular_play"
     if "corner" in s:
         return "from_corner"
-    if "pen" in s:
+    if "penalty" in s or s == "pen":
         return "penalty"
     if "fast" in s or "counter" in s:
         return "fast_break"
@@ -1455,8 +1497,12 @@ def _map_situation(raw: str | None) -> str | None:
         return "throw_in_set_piece"
     if "free" in s:
         return "free_kick"
+    if "individual" in s:
+        return "individual_play"
     if "set" in s:
         return "set_piece"
+    if "owngoal" in s:
+        return None
     return "regular_play"
 
 
@@ -1546,14 +1592,15 @@ def load_shot_events(conn, path: Path, *, allow_retired_replay: bool = False, ca
     written = 0
     for chunk_start in range(0, len(selected_entries), 1000):
         chunk = selected_entries[chunk_start:chunk_start + 1000]
-        rows = []
-        touched = set()
-        with conn.transaction():
-            chunk_mids = sorted({vmid for _s, vmid, _o, _r, _sh in chunk})
+
+        def _write_shots_chunk(chunk_=chunk):
+            rows = []
+            touched = set()
+            chunk_mids = sorted({vmid for _s, vmid, _o, _r, _sh in chunk_})
             if chunk_mids:
                 conn.execute("SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE", (chunk_mids,))
 
-            cur_entries = [(s, m, o) for s, m, o, is_ret, _sh in chunk if not is_ret]
+            cur_entries = [(s, m, o) for s, m, o, is_ret, _sh in chunk_ if not is_ret]
             live_cur_pairs: set[tuple[str, int]] = set()
             if cur_entries:
                 live_cur_pairs = {
@@ -1570,7 +1617,7 @@ def load_shot_events(conn, path: Path, *, allow_retired_replay: bool = False, ca
                     ).fetchall()
                 }
 
-            retired_entries = [(s, m, items) for s, m, _o, is_ret, items in chunk if is_ret]
+            retired_entries = [(s, m, items) for s, m, _o, is_ret, items in chunk_ if is_ret]
             blocked_retired: set[tuple[int, int]] = set()
             live_ret_pairs: set[tuple[str, int]] = set()
             if retired_entries:
@@ -1619,7 +1666,7 @@ def load_shot_events(conn, path: Path, *, allow_retired_replay: bool = False, ca
                     }
 
             verified_to_replace: list[tuple[int, int]] = []
-            for sid, vmid, omid, is_ret, payload in chunk:
+            for sid, vmid, omid, is_ret, payload in chunk_:
                 if not is_ret:
                     if (omid, vmid) not in live_cur_pairs:
                         continue
@@ -1654,21 +1701,25 @@ def load_shot_events(conn, path: Path, *, allow_retired_replay: bool = False, ca
                     if shot_no > 32767:
                         break
                     rows.append((sid, vmid, s[3], shot_no, s[2], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15], s[16], s[17], s[18]))
-            if rows:
-                _mark_family_opta(conn, touched, ("shots",))
-                if verified_to_replace:
-                    _bulk_delete_by_season_match(conn, "shots", verified_to_replace)
-                written += _copy_upsert(
-                    conn, "shots",
-                    ["season_id", "match_id", "team_id", "shot_no", "provider_shot_key", "period", "minute",
-                     "player_id", "x", "y", "xg", "xgot", "is_on_target", "goal_crossed_y", "goal_crossed_z",
-                     "outcome", "situation", "body_part", "is_blocked", "is_own_goal"],
-                    rows,
-                    ["season_id", "match_id", "shot_no"],
-                    return_rowcount=True,
-                )
-                # PN-80 / OP-03: Bump core.matches.revision, queue ops.dirty_scopes, and journal agg.shot_xg purge!
-                _bump_shots_invalidation_tx(conn, [(sid_t, mid_t) for mid_t, sid_t in touched], asset_prefix="load_shots")
+            if not rows:
+                return 0
+            _mark_family_opta(conn, touched, ("shots",))
+            if verified_to_replace:
+                _bulk_delete_by_season_match(conn, "shots", verified_to_replace)
+            cnt = _copy_upsert(
+                conn, "shots",
+                ["season_id", "match_id", "team_id", "shot_no", "provider_shot_key", "period", "minute",
+                 "player_id", "x", "y", "xg", "xgot", "is_on_target", "goal_crossed_y", "goal_crossed_z",
+                 "outcome", "situation", "body_part", "is_blocked", "is_own_goal"],
+                rows,
+                ["season_id", "match_id", "shot_no"],
+                return_rowcount=True,
+            )
+            # PN-80 / OP-03: Bump core.matches.revision, queue ops.dirty_scopes, and journal agg.shot_xg purge!
+            _bump_shots_invalidation_tx(conn, [(sid_t, mid_t) for mid_t, sid_t in touched], asset_prefix="load_shots")
+            return cnt
+
+        written += _run_tx_with_retry(conn, _write_shots_chunk, label=f"load_shot_events:{chunk_start}")
     _drain_shots_agg_pending(conn, calc_conn=calc_conn)
     return total_rows, written
 
@@ -1853,9 +1904,9 @@ def repair_shot_coords(
                 summary["rows_updated"] += sum(int(r[2]) for r in diff_rows)
                 continue
 
-            with conn.transaction():
-                conn.execute("SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE", (chunk_mids,))
-                cur_pairs = sorted({(o, m) for _s, m, o, r in chunk_entries if not r})
+            def _apply_coord_chunk(c_sms=chunk_sms, c_mids=chunk_mids, c_entries=chunk_entries):
+                conn.execute("SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE", (c_mids,))
+                cur_pairs = sorted({(o, m) for _s, m, o, r in c_entries if not r})
                 live_cur_pairs: set[tuple[str, int]] = set()
                 if cur_pairs:
                     live_cur_pairs = {
@@ -1871,7 +1922,7 @@ def repair_shot_coords(
                             ([o for o, _m in cur_pairs], [m for _o, m in cur_pairs]),
                         ).fetchall()
                     }
-                ret_pairs = sorted({(o, m) for _s, m, o, r in chunk_entries if r})
+                ret_pairs = sorted({(o, m) for _s, m, o, r in c_entries if r})
                 live_ret_pairs: set[tuple[str, int]] = set()
                 if ret_pairs:
                     live_ret_pairs = {
@@ -1894,10 +1945,11 @@ def repair_shot_coords(
 
                 u_sids, u_mids, u_keys, u_x, u_y, u_gy, u_gz = [], [], [], [], [], [], []
                 verified_mids: set[int] = set()
-                for sid, vmid in chunk_sms:
+                for sid, vmid in c_sms:
                     live_sm_items = []
                     for omid, is_ret in entries_by_sm[(sid, vmid)]:
-                        ev_map = coords_by_smo.pop((sid, vmid, omid, is_ret), {})
+                        # PN-85: Never pop before tx commits so deadlock retries keep full chunk data!
+                        ev_map = coords_by_smo.get((sid, vmid, omid, is_ret), {})
                         if (not is_ret and (omid, vmid) in live_cur_pairs) or (is_ret and (omid, vmid) in live_ret_pairs):
                             live_sm_items.append((omid, is_ret, ev_map))
                     if not live_sm_items:
@@ -1921,7 +1973,7 @@ def repair_shot_coords(
                         u_gy.append(ngy)
                         u_gz.append(ngz)
                 if not u_keys:
-                    continue
+                    return 0, 0, 0
 
                 changed_sms = conn.execute(
                     """UPDATE core.shots s
@@ -1957,10 +2009,19 @@ def repair_shot_coords(
                 ).fetchall()
                 touched_sm = sorted({(int(s), int(m)) for s, m in (*changed_sms, *zero_sms)})
                 if touched_sm:
-                    summary["rows_updated"] += len(changed_sms) + len(zero_sms)
-                    summary["sentinel_zeros_nulled"] += len(zero_sms)
-                    summary["matches_updated"] += len(touched_sm)
                     _bump_shots_invalidation_tx(conn, touched_sm, asset_prefix="repair_shot_coords")
+                return len(changed_sms) + len(zero_sms), len(zero_sms), len(touched_sm)
+
+            c_rows, c_zeros, c_matches = _run_tx_with_retry(
+                conn, _apply_coord_chunk, label=f"repair_shot_coords:{start}",
+            )
+            for sid, vmid in chunk_sms:
+                for omid, is_ret in entries_by_sm[(sid, vmid)]:
+                    coords_by_smo.pop((sid, vmid, omid, is_ret), None)
+            if c_matches:
+                summary["rows_updated"] += c_rows
+                summary["sentinel_zeros_nulled"] += c_zeros
+                summary["matches_updated"] += c_matches
 
         # Final sweep for any Opta-keyed (0,0) pitch OR goalmouth sentinel shots absent from opta_shot_events.parquet
         orphan_zero_rows = conn.execute(
@@ -1982,8 +2043,9 @@ def repair_shot_coords(
                 orphan_zero_mids = sorted({int(r[1]) for r in orphan_zero_rows})
                 for start in range(0, len(orphan_zero_mids), max(1, int(chunk_size))):
                     zmids = orphan_zero_mids[start:start + max(1, int(chunk_size))]
-                    with conn.transaction():
-                        conn.execute("SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE", (zmids,))
+
+                    def _apply_zero_chunk(zmids_=zmids):
+                        conn.execute("SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE", (zmids_,))
                         z_sms = conn.execute(
                             """UPDATE core.shots
                                SET x = CASE WHEN x = 0 AND y = 0 THEN NULL ELSE x END,
@@ -1995,14 +2057,281 @@ def repair_shot_coords(
                                  AND provider_shot_key ~ '^[0-9]+$'
                                  AND ((x = 0 AND y = 0) OR (goal_crossed_y = 0 AND goal_crossed_z = 0))
                                RETURNING season_id, match_id""",
-                            (zmids,),
+                            (zmids_,),
                         ).fetchall()
                         touched_z = sorted({(int(s), int(m)) for s, m in z_sms})
                         if touched_z:
-                            summary["sentinel_zeros_nulled"] += len(z_sms)
-                            summary["rows_updated"] += len(z_sms)
-                            summary["matches_updated"] += len(touched_z)
                             _bump_shots_invalidation_tx(conn, touched_z, asset_prefix="repair_shot_zeros")
+                        return len(z_sms), len(touched_z)
+
+                    z_cnt, z_m_cnt = _run_tx_with_retry(
+                        conn, _apply_zero_chunk, label=f"repair_shot_zeros:{start}",
+                    )
+                    if z_m_cnt:
+                        summary["sentinel_zeros_nulled"] += z_cnt
+                        summary["rows_updated"] += z_cnt
+                        summary["matches_updated"] += z_m_cnt
+
+        if not dry_run:
+            summary["agg_shot_xg_purged"] = _drain_shots_agg_pending(conn, calc_conn=calc_conn)
+        return summary
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+        if ephemeral_scratch is not None:
+            import shutil
+
+            shutil.rmtree(ephemeral_scratch, ignore_errors=True)
+
+
+def repair_shot_situations(
+    conn,
+    opta_shot_events_path: Path | None = None,
+    *,
+    calc_conn=None,
+    scratch_dir: Path | None = None,
+    dry_run: bool = False,
+    chunk_size: int = 500,
+) -> dict:
+    """Idempotent Parquet-sourced repair for Opta `core.shots.situation` (PN-84).
+
+    Streams authoritative `["match_id", "event_id", "situation"]` from `opta_shot_events.parquet`,
+    computes `expected_situation = _map_situation(...)`, updates ONLY Opta-keyed (`^[0-9]+$`) rows
+    where `core.shots.situation IS DISTINCT FROM expected_situation` (zero touch on PitchAPI `^s_` shots!),
+    bumps `core.matches.revision` + queues `ops.dirty_scopes` + invalidates stale `agg.shot_xg` via
+    `_drain_shots_agg_pending`. 100% idempotent (2nd run reports 0 updates).
+    """
+    from .catalog import classify_asset, discover_github_assets
+    from .sync import _materialize_ephemeral
+
+    summary = {
+        "status": "ok",
+        "dry_run": dry_run,
+        "matches_scanned": 0,
+        "matches_updated": 0,
+        "rows_updated": 0,
+        "agg_shot_xg_purged": 0,
+    }
+    temp_path: Path | None = None
+    ephemeral_scratch: Path | None = None
+    try:
+        if opta_shot_events_path is None:
+            scratch = Path(scratch_dir) if scratch_dir else Path(tempfile.mkdtemp(prefix="vega-panna-shot-sit-"))
+            if scratch_dir is None:
+                ephemeral_scratch = scratch
+            token = os.environ.get("GITHUB_TOKEN")
+            assets = discover_github_assets(token=token, releases=("opta-latest",))
+            target = next((a for a in assets if classify_asset(a["release_tag"], a["name"]) == "opta_shot_events"), None)
+            if target is None:
+                raise RuntimeError("MISSING_PANNADATA_ASSET: opta_shot_events")
+            mat = _materialize_ephemeral(target, scratch, token=token)
+            opta_shot_events_path = mat[0]
+            if mat[1]:
+                temp_path = mat[0]
+
+        match_map, retired_match_keys = _opta_match_map_with_status(conn)
+        mids_with_opta_shots = {
+            int(r[0])
+            for r in conn.execute(
+                "SELECT DISTINCT match_id FROM core.shots WHERE provider_shot_key ~ '^[0-9]+$'"
+            ).fetchall()
+        }
+        mids_with_current_key = {vmid for k, (vmid, _sid) in match_map.items() if k not in retired_match_keys}
+
+        pf = pq.ParquetFile(Path(opta_shot_events_path))
+        schema_names = set(pf.schema_arrow.names)
+        req_cols = {"match_id", "event_id", "situation"}
+        missing_cols = sorted(req_cols - schema_names)
+        if missing_cols:
+            raise ValueError(f"MISSING_REQUIRED_COLUMNS: opta_shot_events missing {missing_cols}")
+        want_cols = ["match_id", "event_id", "situation"]
+
+        sits_by_smo: dict[tuple[int, int, str, bool], dict[str, str | None | set[str | None]]] = defaultdict(dict)
+        for batch in pf.iter_batches(batch_size=BATCH_SIZE, columns=want_cols):
+            cols = batch.to_pydict()
+            n = batch.num_rows
+            for i in range(n):
+                omid = safe_str(cols["match_id"][i])
+                if not omid or omid not in match_map:
+                    continue
+                vmid, sid = match_map[omid]
+                if int(vmid) not in mids_with_opta_shots:
+                    continue
+                is_ret = omid in retired_match_keys
+                if is_ret and vmid in mids_with_current_key:
+                    continue
+                ev_id = _norm_shot_event_id(cols["event_id"][i])
+                if not ev_id or not ev_id.isdigit():
+                    continue
+                exp_sit = _map_situation(safe_str(cols["situation"][i]))
+                key_smo_r = (int(sid), int(vmid), omid, is_ret)
+                if is_ret:
+                    sits_by_smo[key_smo_r].setdefault(ev_id, set()).add(exp_sit)
+                else:
+                    sits_by_smo[key_smo_r][ev_id] = exp_sit
+
+        entries_by_sm: dict[tuple[int, int], list[tuple[str, bool]]] = defaultdict(list)
+        for sid_k, vmid_k, omid_k, is_ret_k in sorted(sits_by_smo.keys(), key=lambda x: (x[1], x[0], x[3], x[2])):
+            entries_by_sm[(sid_k, vmid_k)].append((omid_k, is_ret_k))
+        ordered_sms = sorted(entries_by_sm.keys(), key=lambda x: (x[1], x[0]))
+        summary["matches_scanned"] = len(ordered_sms)
+
+        def _merge_sm_sits(sm_items: list[tuple[str, bool, dict]]) -> tuple[dict[str, str | None], list[str]]:
+            cur_items = [(o, evm) for o, is_r, evm in sm_items if not is_r]
+            if cur_items:
+                out: dict[str, str | None] = {}
+                for _o, evm in cur_items:
+                    for ev_k, sit_v in evm.items():
+                        out.setdefault(ev_k, sit_v)
+                return out, []
+            by_ev: dict[str, set[str | None]] = defaultdict(set)
+            for _o, _is_r, evm in sm_items:
+                for ev_k, sit_val in evm.items():
+                    if isinstance(sit_val, set):
+                        by_ev[ev_k].update(sit_val)
+                    else:
+                        by_ev[ev_k].add(sit_val)
+            safe_out: dict[str, str | None] = {}
+            conflicts: list[str] = []
+            for ev_k, sit_set in by_ev.items():
+                if len(sit_set) == 1:
+                    safe_out[ev_k] = next(iter(sit_set))
+                else:
+                    conflicts.append(ev_k)
+            return safe_out, sorted(conflicts)
+
+        step = max(1, int(chunk_size))
+        for start in range(0, len(ordered_sms), step):
+            chunk_sms = ordered_sms[start:start + step]
+            chunk_mids = sorted({m for _s, m in chunk_sms})
+            chunk_entries = [(s, m, o, r) for s, m in chunk_sms for o, r in entries_by_sm[(s, m)]]
+
+            if dry_run:
+                u_sids: list[int] = []
+                u_mids: list[int] = []
+                u_keys: list[str] = []
+                u_sits: list[str | None] = []
+                for sid, vmid in chunk_sms:
+                    sm_items = [(o, r, sits_by_smo.pop((sid, vmid, o, r), {})) for o, r in entries_by_sm[(sid, vmid)]]
+                    safe_map, _confs = _merge_sm_sits(sm_items)
+                    for ev_id, exp_sit in safe_map.items():
+                        u_sids.append(sid)
+                        u_mids.append(vmid)
+                        u_keys.append(ev_id)
+                        u_sits.append(exp_sit)
+                if not u_keys:
+                    continue
+                diff_rows = conn.execute(
+                    """SELECT s.season_id, s.match_id, count(*)::int
+                       FROM core.shots s
+                       JOIN unnest(%s::smallint[], %s::integer[], %s::text[], %s::text[])
+                         AS v(sid, mid, skey, exp_sit)
+                         ON s.season_id = v.sid AND s.match_id = v.mid AND s.provider_shot_key = v.skey
+                       WHERE s.provider_shot_key ~ '^[0-9]+$'
+                         AND s.situation IS DISTINCT FROM v.exp_sit::core.shot_situation
+                       GROUP BY 1, 2""",
+                    (u_sids, u_mids, u_keys, u_sits),
+                ).fetchall()
+                summary["matches_updated"] += len(diff_rows)
+                summary["rows_updated"] += sum(int(r[2]) for r in diff_rows)
+                continue
+
+            def _apply_sit_chunk(c_sms=chunk_sms, c_mids=chunk_mids, c_entries=chunk_entries):
+                conn.execute("SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE", (c_mids,))
+                cur_pairs = sorted({(o, m) for _s, m, o, r in c_entries if not r})
+                live_cur_pairs: set[tuple[str, int]] = set()
+                if cur_pairs:
+                    live_cur_pairs = {
+                        (r[0], int(r[1]))
+                        for r in conn.execute(
+                            """SELECT u.omid, u.vmid
+                               FROM unnest(%s::text[], %s::integer[]) AS u(omid, vmid)
+                               WHERE EXISTS (
+                                 SELECT 1 FROM core.provider_ids pi
+                                 WHERE pi.entity_type = 'match' AND pi.provider = 'opta'
+                                   AND pi.provider_key = u.omid AND pi.entity_id = u.vmid AND pi.is_current
+                               )""",
+                            ([o for o, _m in cur_pairs], [m for _o, m in cur_pairs]),
+                        ).fetchall()
+                    }
+                ret_pairs = sorted({(o, m) for _s, m, o, r in c_entries if r})
+                live_ret_pairs: set[tuple[str, int]] = set()
+                if ret_pairs:
+                    live_ret_pairs = {
+                        (r[0], int(r[1]))
+                        for r in conn.execute(
+                            """SELECT u.omid, u.vmid
+                               FROM unnest(%s::text[], %s::integer[]) AS u(omid, vmid)
+                               WHERE EXISTS (
+                                 SELECT 1 FROM core.provider_ids pi
+                                 WHERE pi.entity_type = 'match' AND pi.provider = 'opta'
+                                   AND pi.provider_key = u.omid AND pi.entity_id = u.vmid AND NOT pi.is_current
+                               ) AND NOT EXISTS (
+                                 SELECT 1 FROM core.provider_ids pc
+                                 WHERE pc.entity_type = 'match' AND pc.provider = 'opta'
+                                   AND pc.entity_id = u.vmid AND pc.is_current
+                               )""",
+                            ([o for o, _m in ret_pairs], [m for _o, m in ret_pairs]),
+                        ).fetchall()
+                    }
+
+                u_sids: list[int] = []
+                u_mids: list[int] = []
+                u_keys: list[str] = []
+                u_sits: list[str | None] = []
+                for sid, vmid in c_sms:
+                    live_sm_items = []
+                    for omid, is_ret in entries_by_sm[(sid, vmid)]:
+                        ev_map = sits_by_smo.get((sid, vmid, omid, is_ret), {})
+                        if (not is_ret and (omid, vmid) in live_cur_pairs) or (is_ret and (omid, vmid) in live_ret_pairs):
+                            live_sm_items.append((omid, is_ret, ev_map))
+                    if not live_sm_items:
+                        continue
+                    safe_map, conf_evs = _merge_sm_sits(live_sm_items)
+                    if conf_evs:
+                        record_review(
+                            conn, "match", "opta", f"retired_shot_situation_conflict:{vmid}", f"match:{vmid}",
+                            [vmid], "CONFLICTING_RETIRED_SHOT_SITUATION",
+                            context=f"season={sid};event_ids={','.join(conf_evs[:10])}"[:500],
+                        )
+                    if not safe_map:
+                        continue
+                    for ev_id, exp_sit in safe_map.items():
+                        u_sids.append(sid)
+                        u_mids.append(vmid)
+                        u_keys.append(ev_id)
+                        u_sits.append(exp_sit)
+                if not u_keys:
+                    return 0, 0
+
+                changed_sms = conn.execute(
+                    """UPDATE core.shots s
+                       SET situation = v.exp_sit::core.shot_situation,
+                           updated_at = now()
+                       FROM unnest(%s::smallint[], %s::integer[], %s::text[], %s::text[])
+                         AS v(sid, mid, skey, exp_sit)
+                       WHERE s.season_id = v.sid
+                         AND s.match_id = v.mid
+                         AND s.provider_shot_key = v.skey
+                         AND s.provider_shot_key ~ '^[0-9]+$'
+                         AND s.situation IS DISTINCT FROM v.exp_sit::core.shot_situation
+                       RETURNING s.season_id, s.match_id""",
+                    (u_sids, u_mids, u_keys, u_sits),
+                ).fetchall()
+                touched_sm = sorted({(int(s), int(m)) for s, m in changed_sms})
+                if touched_sm:
+                    _bump_shots_invalidation_tx(conn, touched_sm, asset_prefix="repair_shot_situations")
+                return len(changed_sms), len(touched_sm)
+
+            c_rows, c_matches = _run_tx_with_retry(
+                conn, _apply_sit_chunk, label=f"repair_shot_situations:{start}",
+            )
+            for sid, vmid in chunk_sms:
+                for omid, is_ret in entries_by_sm[(sid, vmid)]:
+                    sits_by_smo.pop((sid, vmid, omid, is_ret), None)
+            if c_matches:
+                summary["rows_updated"] += c_rows
+                summary["matches_updated"] += c_matches
 
         if not dry_run:
             summary["agg_shot_xg_purged"] = _drain_shots_agg_pending(conn, calc_conn=calc_conn)
@@ -2123,24 +2452,27 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
         if not eligible_idx:
             continue
 
-        with conn.transaction():
+        def _write_pms_batch(elig=eligible_idx, cols_=cols):
             live_pairs = _lock_and_verify_current_opta_matches(
-                conn, {(omid, vmid) for _i, omid, vmid, _s, _t, _p in eligible_idx},
+                conn, {(omid, vmid) for _i, omid, vmid, _s, _t, _p in elig},
             )
             pms_rows = []
             extra_rows = []
             adv_rows = []
             pms_touched = set()
             adv_touched = set()
+            batch_team_agg: dict[tuple[int, int, int], dict[str, int]] = {}
+            batch_team_agg_omids: dict[tuple[int, int, int], set[str]] = defaultdict(set)
+            batch_team_formations: dict[tuple[int, int, int], str] = {}
 
-            for i, omid, vmid, sid, vtid, opid in eligible_idx:
+            for i, omid, vmid, sid, vtid, opid in elig:
                 if (omid, vmid) not in live_pairs:
                     continue
                 vpid = pmap.get(opid)
                 if not vpid:
                     continue
-                pos_id = OPTA_POSITION_ID.get((safe_str(cols["position"][i]) or "").lower()) if "position" in cols else None
-                g = lambda name: safe_smallint(cols[name][i]) if name in cols else None
+                pos_id = OPTA_POSITION_ID.get((safe_str(cols_["position"][i]) or "").lower()) if "position" in cols_ else None
+                g = lambda name: safe_smallint(cols_[name][i]) if name in cols_ else None
 
                 mins_played = g("minsPlayed")
                 touches = g("touches")
@@ -2206,10 +2538,10 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
                     ))
                     adv_touched.add((vmid, sid))
 
-                # Team-level totals
+                # Team-level totals (staged locally so a deadlock retry NEVER double-counts!)
                 tk = (sid, vmid, vtid)
-                team_agg_omids[tk].add(omid)
-                acc = team_agg.setdefault(tk, defaultdict(int))
+                batch_team_agg_omids[tk].add(omid)
+                acc = batch_team_agg.setdefault(tk, defaultdict(int))
                 for tcol, ocol in (
                     ("total_shots", "totalScoringAtt"),
                     ("shots_on_target", "ontargetScoringAtt"),
@@ -2250,13 +2582,13 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
                     v = g(ocol)
                     if v is not None:
                         acc[tcol] += v
-                if "team_formation" in cols:
-                    fm = safe_str(cols["team_formation"][i])
-                    if fm and tk not in team_formations:
-                        team_formations[tk] = fm
+                if "team_formation" in cols_:
+                    fm = safe_str(cols_["team_formation"][i])
+                    if fm and tk not in batch_team_formations:
+                        batch_team_formations[tk] = fm
 
             if not pms_rows:
-                continue
+                return 0, batch_team_agg, batch_team_agg_omids, batch_team_formations
             # PN-38: Preserve PitchAPI fine-grained tactical position_id on existing rows
             _copy_upsert(
                 conn, "player_match_stats", pms_target_cols, pms_rows,
@@ -2289,7 +2621,21 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
                        SET version = ops.resource_versions.version + 1, updated_at = now()""",
                     (ver_kinds, ver_ids),
                 )
-            written += len(pms_rows)
+            return len(pms_rows), batch_team_agg, batch_team_agg_omids, batch_team_formations
+
+        batch_writ, b_team_agg, b_team_omids, b_team_fms = _run_tx_with_retry(
+            conn, _write_pms_batch, label=f"load_player_stats:{total_rows}",
+        )
+        written += batch_writ
+        for tk, b_acc in b_team_agg.items():
+            dst = team_agg.setdefault(tk, defaultdict(int))
+            for k_col, val in b_acc.items():
+                dst[k_col] += val
+        for tk, omids_set in b_team_omids.items():
+            team_agg_omids[tk].update(omids_set)
+        for tk, fm in b_team_fms.items():
+            if tk not in team_formations:
+                team_formations[tk] = fm
 
     # Flush aggregated team_match_stats & lineup formations in bounded match chunks (Fable P2: avoids locking all matches at once!)
     if team_agg:
@@ -2310,15 +2656,16 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
         for chunk_start in range(0, len(sorted_vmids), 500):
             chunk_vmids = sorted_vmids[chunk_start:chunk_start + 500]
             chunk_items = [item for vmid in chunk_vmids for item in by_vmid[vmid]]
-            with conn.transaction():
+
+            def _write_tms_chunk(c_items=chunk_items):
                 live_team_pairs = _lock_and_verify_current_opta_matches(
                     conn,
-                    {(omid, tk[1]) for tk, _acc in chunk_items for omid in team_agg_omids.get(tk, ())},
+                    {(omid, tk[1]) for tk, _acc in c_items for omid in team_agg_omids.get(tk, ())},
                 )
                 tms_rows = []
                 touched_teams = set()
                 live_formations = []
-                for (sid, vmid, vtid), acc in chunk_items:
+                for (sid, vmid, vtid), acc in c_items:
                     if not any((omid, vmid) in live_team_pairs for omid in team_agg_omids.get((sid, vmid, vtid), ())):
                         continue
                     touched_teams.add((vmid, sid))
@@ -2358,6 +2705,8 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
                             ),
                         )
                     _mark_family_opta(conn, touched_teams, ("team_stats",))
+
+            _run_tx_with_retry(conn, _write_tms_chunk, label=f"load_player_stats_tms:{chunk_start}")
 
     return total_rows, written
 
