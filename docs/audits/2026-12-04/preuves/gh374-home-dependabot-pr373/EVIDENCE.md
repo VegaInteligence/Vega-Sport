@@ -48,8 +48,9 @@ All three workstreams failed RED before implementation:
    - Failed: `AssertionError: unexpectedly None : PN-93a: current-alias unresolved match_action player must NOT be deleted`
 4. `PL-52` (PR #370 Codex P2 `4793606436`, `test_pl52_pr370_codex_flush_pending_embargo_enforces_shared_deadline`):
    - Failed: `AssertionError: 10 != 0 : PL-52: max_wall_seconds=0 must not perform writes, got 10`
-5. `PL-53` + `PL-54` (PR #362 Codex P2s `4769795782` & `4769983357`, `test_pl53_pl54_pr362_codex_missing_core_audit_and_funnel_retry`):
-   - Failed: `AssertionError: None != ['no_core_view']` (missing core audit skipped); funnel retry + idempotent `check_seq` / `resolved_by_seq` recovery then verified GREEN.
+5. `PL-53` + `PL-54` (PR #362 Codex P2s `4769795782` & `4769983357` + PR #375 Codex P1 `4801513049`, `test_pl53_pl54_pr362_codex_missing_core_audit_and_funnel_retry`):
+   - Failed: `AssertionError: None != ['no_core_view']` (missing core audit skipped); funnel retry + idempotent `check_seq` / `resolved_by_seq` recovery verified GREEN.
+   - PR #375 Codex P1 (`4801513049`): Failed RED (`AssertionError: 1796504700.0 is not an instance of <class 'int'>`) before switching `pending_handoff_funnel["now"]` to `int(now.timestamp())` and adding recursive `_ddb_value()` float→`Decimal` normalization in `DynamoStore._item()` and `touch_watermarks()`, then verified GREEN with real boto3 `TypeSerializer` round-trip.
 6. `GH374-4` (PR #361 Codex P1 `4769791956`, `test_C6_pr361_codex_disposable_db_guard_rejects_local_dev_db` + `CloneTest.test_C6_only_a_suite_s_own_base_on_a_local_server`):
    - Failed: `template_base.clone()` accepted and dropped/recreated `vega_v2_local`, `vega_v2_dev`, `vega_v2_prod`, `vega_v2_staging`, and `vega_v2_custom` (stray DBs dropped before GREEN re-run).
 

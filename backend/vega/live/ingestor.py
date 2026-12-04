@@ -2968,7 +2968,7 @@ class Ingestor:
                     "resolved_count": sum(resolved_by_seq.values()),
                     "check_seq": check_seq,
                     "resolved_by_seq": resolved_by_seq,
-                    "now": now.timestamp(),
+                    "now": int(now.timestamp()),
                 }
 
         if families_changed or should_complete or need_discrepancy_check or core_settled_status or audit_changed or pending_funnel is not None:
@@ -3039,7 +3039,7 @@ class Ingestor:
                     skipped_reasons=pf["skipped_reasons"],
                     mismatch_count=pf["mismatch_count"],
                     resolved_count=pf["resolved_count"],
-                    now=pf.get("now", now.timestamp()),
+                    now=pf.get("now", int(now.timestamp())),
                     check_seq=pf.get("check_seq"),
                     resolved_by_seq=pf.get("resolved_by_seq"),
                 )

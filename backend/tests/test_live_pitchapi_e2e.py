@@ -4374,6 +4374,14 @@ class PitchApiLivePostgresE2ETest(unittest.TestCase):
         self.assertIsInstance(st53.get("pending_handoff_funnel"), dict, f"PL-54: failed funnel update must persist pending_handoff_funnel: {st53}")
         self.assertEqual(st53["pending_handoff_funnel"]["resolved_count"], 1, st53["pending_handoff_funnel"])
         self.assertTrue(st53["pending_handoff_funnel"]["matched"], st53["pending_handoff_funnel"])
+        # PR #375 Codex P1 (4801513049): pending_handoff_funnel["now"] must be int AND DynamoStore._item() must serialize nested floats without TypeError!
+        self.assertIsInstance(st53["pending_handoff_funnel"]["now"], int, f"PL-54 P1: pending_handoff_funnel.now must be int, got {type(st53['pending_handoff_funnel']['now'])}")
+        from vega.live.store import DynamoStore
+        ddb_probe = DynamoStore({"state": "s", "events": "e", "stats": "st"}, client=object())
+        ser = ddb_probe._item(st53)
+        self.assertEqual(ddb_probe._plain(ser)["pending_handoff_funnel"]["resolved_count"], 1)
+        nested_ser = ddb_probe._item({"match": "m_nested", "meta": {"ts": 1796504700.5, "vals": [1.25, {"sub": 2.5}]}})
+        self.assertEqual(ddb_probe._plain(nested_ser)["meta"], {"ts": 1796504700.5, "vals": [1.25, {"sub": 2.5}]})
 
         # Now DynamoDB recovers: first test same-ingestor retry INSIDE the 30s settled throttle (audit_info.evaluated=False!),
         # AND simulate an extra crash-after-funnel-write replay + fresh-owner restart after lease expiry to prove zero double-count!

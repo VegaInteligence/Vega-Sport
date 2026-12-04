@@ -223,6 +223,19 @@ def _plain(value):
     return value
 
 
+def _ddb_value(value):
+    """Recursively normalize Python floats to Decimal for boto3 DynamoDB TypeSerializer (PR #375 Codex P1)."""
+    if isinstance(value, float):
+        return Decimal(str(value))
+    if isinstance(value, dict):
+        return {k: _ddb_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_ddb_value(v) for v in value]
+    if isinstance(value, set):
+        return {_ddb_value(v) for v in value}
+    return value
+
+
 def _free(item, owner, now):
     return not item or item.get("lease_owner") in (None, owner) or item.get("lease_until", 0) < now
 
@@ -991,7 +1004,7 @@ class DynamoStore:
         self.last_prior_lease = None
 
     def _item(self, item):
-        return {k: self._to.serialize(Decimal(str(v)) if isinstance(v, float) else v) for k, v in item.items() if v is not None}
+        return {k: self._to.serialize(_ddb_value(v)) for k, v in item.items() if v is not None}
 
     def _plain(self, item):
         return _plain({k: self._from.deserialize(v) for k, v in item.items()})
@@ -1148,7 +1161,7 @@ class DynamoStore:
             else:
                 vk = f":w{idx}"
                 sets.append(f"{nk} = {vk}")
-                vals[vk] = self._to.serialize(Decimal(str(v)) if isinstance(v, float) else v)
+                vals[vk] = self._to.serialize(_ddb_value(v))
         if prev_revision is not None:
             extra_conds.append("revision = :prev_rev")
             vals[":prev_rev"] = {"N": str(int(prev_revision))}
