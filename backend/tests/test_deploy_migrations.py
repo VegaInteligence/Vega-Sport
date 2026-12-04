@@ -117,7 +117,10 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          "199_home_read_performance.sql",
          # GH #376 / VI-198: online additive match_detail_fixtures view, cup_matches/cup_table_rows detail_collected
          # columns, and nation_matches collected flag for cup/tournament matches with core.match_coverage = 'ok'.
-         "200_cup_match_details.sql"]
+         "200_cup_match_details.sql",
+         # GH #374 / VI-197 (GH374-5): covering indexes on agg.* + lean cold-cache home read views
+         # (home_match_dates, home_window_matches, home_team_names, home_team_profiles, home_weekly_grades).
+         "201_home_read_ultra.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603

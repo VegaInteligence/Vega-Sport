@@ -38,11 +38,21 @@ test("GH374-1: homeReadQuery avoids full-season api.fixtures materialization and
   assert.doesNotMatch(sql, /fixture_source AS MATERIALIZED/, "homeReadQuery must not materialize all season api.fixtures");
   assert.doesNotMatch(sql, /\bfixtures AS MATERIALIZED/, "homeReadQuery must not copy all season fixtures into a full-season CTE");
   assert.doesNotMatch(sql, /\bmatches AS MATERIALIZED/, "homeReadQuery must not copy all finished fixtures into a full-season CTE");
+  assert.doesNotMatch(sql, /window_fixtures AS MATERIALIZED/, "GH374-5: must not join api.fixtures across all window matches before ranking");
   assert.match(sql, /api\.season_finished_matches/, "last_finished must use lean api.season_finished_matches");
-  assert.match(sql, /api\.home_match_meta/, "non-windowed match lookups must use lean api.home_match_meta");
-  assert.match(sql, /api\.home_graded_appearances/, "week_apps must read lean api.home_graded_appearances");
+  assert.match(sql, /api\.home_match_dates/, "GH374-5: window_raw and next_change_kickoffs must use zero-extra-join api.home_match_dates");
+  assert.match(sql, /api\.home_window_matches/, "GH374-5: dirty league_sides must use lean api.home_window_matches");
+  assert.match(sql, /api\.home_team_names/, "GH374-5: window team name checks must use pure api.home_team_names (no provider_ids)");
+  assert.match(sql, /api\.home_team_profiles/, "GH374-5: dirty team profiles must be resolved once per distinct team via api.home_team_profiles");
+  assert.match(sql, /featured_club_keys AS MATERIALIZED/, "GH374-5: featured clubs must resolve only lists.clubs via internal_id instead of probing provider_ids for every window team");
+  assert.doesNotMatch(sql, /window_team_keys AS MATERIALIZED/, "GH374-5: must not probe core.provider_ids for every window team");
+  assert.match(sql, /ga\.match_id=\(SELECT match_id FROM featured\)/, "GH374-5: best_featured must pin home_graded_appearances to the single featured match");
+  assert.match(sql, /api\.home_weekly_grades/, "GH374-5: week_apps must read lean api.home_weekly_grades without joining core.player_match_stats for every appearance");
+  assert.match(sql, /api\.home_graded_appearances/, "weekly_shortlist must resolve tie-break goals via api.home_graded_appearances only for shortlist rows");
   assert.match(sql, /api\.home_player_names/, "weekly_shortlist must resolve names via api.home_player_names only for shortlist rows");
   assert.match(sql, /FROM api\.player_grade_editions e WHERE e\.season_id=\$\d+::smallint AND e\.competition_season_id=ANY/, "player_grade_editions must pin season_id to use PK index");
+  assert.match(sql, /season_stats AS MATERIALIZED/, "GH374-5: season_stats must aggregate home_season_players without joining all player_grade_editions upfront");
+  assert.doesNotMatch(sql, /SELECT match_id FROM billboard_window UNION SELECT match_id FROM upcoming_candidates/, "GH374-5: importance must not run on all unranked upcoming_candidates");
   assert.match(sql, /base_showcase_weight/, "weekly must compute base_showcase_weight before probing api.match_shots in featured");
   assert.match(sql, /FROM api\.match_shots sh WHERE sh\.season_id=\$\d+::smallint/, "featured shot probe must pin season_id at plan time");
   assert.doesNotMatch(sql, /FROM api\.match_sides s WHERE s\.season_id=f\.season_id/, "records must pass bound season_id to matchRecordColumns");
@@ -50,11 +60,23 @@ test("GH374-1: homeReadQuery avoids full-season api.fixtures materialization and
   const cleanStart = sql.indexOf("clean_ranked AS");
   const dirtyStart = sql.indexOf("league_sides AS");
   assert.ok(cleanStart >= 0 && dirtyStart > cleanStart, "clean_ranked AS ... league_sides AS order must stay intact");
+  const dirtyLeagueSides = sql.slice(dirtyStart, sql.indexOf("league_teams AS"));
+  assert.doesNotMatch(dirtyLeagueSides, /FROM api\.fixtures/, "GH374-5: dirty league_sides must not scan 15-join api.fixtures");
   // PR #375 Codex P2 (4801731147): 199_home_read_performance.sql creates an index on core.matches (SHARE lock)
   // and must NOT carry `-- vega:online`, so deploy.sh stops collection services before running it.
   const mig199Path = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../sql/199_home_read_performance.sql");
   const mig199Sql = fs.readFileSync(mig199Path, "utf8");
   assert.doesNotMatch(mig199Sql, /^\s*--\s*vega:online\b/m, "199_home_read_performance.sql builds a blocking core.matches index and must not be marked -- vega:online");
+  // GH374-5: 201_home_read_ultra.sql builds covering indexes on agg.* (SHARE lock) and must NOT carry `-- vega:online`,
+  // so deploy.sh stops collection services before running it (same rule as 199_home_read_performance.sql).
+  const mig201Path = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../sql/201_home_read_ultra.sql");
+  assert.ok(fs.existsSync(mig201Path), "201_home_read_ultra.sql must exist");
+  const mig201Sql = fs.readFileSync(mig201Path, "utf8");
+  assert.doesNotMatch(mig201Sql, /^\s*--\s*vega:online\b/m, "201_home_read_ultra.sql creates covering indexes and must NOT be marked -- vega:online");
+  assert.match(mig201Sql, /player_season_stats_home_leaders/, "201_home_read_ultra.sql must create covering index player_season_stats_home_leaders");
+  assert.match(mig201Sql, /player_grade_editions_home_leaders/, "201_home_read_ultra.sql must create covering index player_grade_editions_home_leaders");
+  assert.match(mig201Sql, /player_match_grades_home_week/, "201_home_read_ultra.sql must create covering index player_match_grades_home_week");
+  assert.match(mig201Sql, /player_match_stats_home_weekly/, "PR #378 Codex P2 (4803225610): 201_home_read_ultra.sql must create covering index player_match_stats_home_weekly for live minutes_played >= 60");
 });
 
 test("GH374-2: /api/read/home parity across scopes, archive, dirty fallback, UCL raceOpen, empty scope and generation fence", { skip }, async () => {
@@ -102,6 +124,80 @@ test("GH374-2: /api/read/home parity across scopes, archive, dirty fallback, UCL
     assert.deepEqual(dirty.body.data.defences, clean.body.data.defences);
   } finally {
     await withAdminDb((db) => db.query("DELETE FROM ops.dirty_editions WHERE competition_season_id = 1"));
+  }
+
+  // PR #378 Codex P2 (4803225610): weekly eligibility must follow current core.player_match_stats.minutes_played
+  // (not stale agg.player_match_grades.minutes) BEFORE deduplication & shortlist ranking.
+  // Case A: player corrected 59 -> 60 in player_match_stats while grade still says 59 must qualify and win POTW & bestOfFeatured.
+  // Case B: player corrected 60 -> 59 in player_match_stats while grade still says 60 (even with higher z) must be excluded
+  //         before ranking so valid players are never displaced from potw/others/bestOfFeatured.
+  const origMinutes = await withAdminDb(async (db) => {
+    const { rows } = await db.query(
+      `SELECT pms.match_id, pms.player_id, pms.minutes_played, g.minutes AS grade_minutes, g.z, api.public_id('player', pms.player_id) AS player_key
+       FROM core.player_match_stats pms
+       JOIN agg.player_match_grades g ON g.season_id=pms.season_id AND g.match_id=pms.match_id AND g.player_id=pms.player_id
+       WHERE pms.season_id=2025 AND pms.match_id=api.internal_id('match','m_aaaaa1')
+       ORDER BY g.z DESC LIMIT 2`,
+    );
+    assert.equal(rows.length, 2, "expected at least 2 graded players in m_aaaaa1");
+    await db.query(
+      "UPDATE core.player_match_stats SET minutes_played=59 WHERE season_id=2025 AND match_id=$1 AND player_id=$2",
+      [rows[0].match_id, rows[0].player_id],
+    );
+    await db.query(
+      "UPDATE agg.player_match_grades SET minutes=60, z=9.5 WHERE season_id=2025 AND match_id=$1 AND player_id=$2",
+      [rows[0].match_id, rows[0].player_id],
+    );
+    await db.query(
+      "UPDATE core.player_match_stats SET minutes_played=60 WHERE season_id=2025 AND match_id=$1 AND player_id=$2",
+      [rows[1].match_id, rows[1].player_id],
+    );
+    await db.query(
+      "UPDATE agg.player_match_grades SET minutes=59, z=8.5 WHERE season_id=2025 AND match_id=$1 AND player_id=$2",
+      [rows[1].match_id, rows[1].player_id],
+    );
+    return rows;
+  });
+  try {
+    const corrected = await get("/api/read/home?season=2025/2026&leagues=all");
+    assert.equal(corrected.response.status, 200);
+    const cd = corrected.body.data;
+    assert.equal(
+      cd.potw?.playerId,
+      origMinutes[1].player_key,
+      "Codex P2 (4803225610): appearance with minutes_played=60 and stale g.minutes=59 must qualify and win POTW",
+    );
+    assert.equal(
+      cd.bestOfFeatured?.playerId,
+      origMinutes[1].player_key,
+      "Codex P2 (4803225610): appearance with minutes_played=60 and stale g.minutes=59 must qualify for bestOfFeatured",
+    );
+    assert.notEqual(
+      cd.potw?.playerId,
+      origMinutes[0].player_key,
+      "Codex P2 (4803225610): appearance with minutes_played=59 and stale g.minutes=60 must be excluded from POTW",
+    );
+    assert.ok(
+      !(cd.others || []).some((o) => o.id === `m_aaaaa1:${origMinutes[0].player_key}`),
+      "Codex P2 (4803225610): ineligible appearance m_aaaaa1 (minutes_played=59, stale g.minutes=60) must be excluded before deduplication",
+    );
+    assert.ok(
+      (cd.others || []).some((o) => o.playerId === origMinutes[0].player_key && o.id !== `m_aaaaa1:${origMinutes[0].player_key}`),
+      "Codex P2 (4803225610): excluding m_aaaaa1 before DISTINCT ON(player_id) must preserve the player's other eligible weekly match in others",
+    );
+  } finally {
+    await withAdminDb(async (db) => {
+      for (const r of origMinutes) {
+        await db.query(
+          "UPDATE core.player_match_stats SET minutes_played=$1 WHERE season_id=2025 AND match_id=$2 AND player_id=$3",
+          [r.minutes_played, r.match_id, r.player_id],
+        );
+        await db.query(
+          "UPDATE agg.player_match_grades SET minutes=$1, z=$2 WHERE season_id=2025 AND match_id=$3 AND player_id=$4",
+          [r.grade_minutes, r.z, r.match_id, r.player_id],
+        );
+      }
+    });
   }
 });
 
@@ -163,9 +259,24 @@ test("GH374-1: /api/read/home?leagues=all EXPLAIN stays indexed with zero temp s
       FROM eds e JOIN np p ON p.rn <= 200
       ON CONFLICT DO NOTHING;
     `);
+    await db.query(`
+      WITH eds AS (
+        SELECT id, season_id FROM core.competition_seasons WHERE season_id IN (2024, 2025) AND id > 1
+      ), ps AS (
+        SELECT id, row_number() OVER (ORDER BY id) AS rn FROM core.players WHERE name LIKE 'Scale Player %'
+      ), ts AS (
+        SELECT id, row_number() OVER (ORDER BY id) AS rn FROM core.teams WHERE name LIKE 'Scale FC %'
+      )
+      INSERT INTO agg.player_season_stats(season_id, competition_season_id, player_id, team_id, appearances, starts, minutes, goals_sum, assists_sum, xg_sum, xg_n, xa_sum, xa_n)
+      SELECT e.season_id, e.id, p.id, t.id, 10, 10, 900, (p.rn % 12)::int, (p.rn % 8)::int, 4.5, 10, 2.5, 10
+      FROM eds e
+      JOIN ps p ON p.rn <= 100
+      JOIN ts t ON t.rn = ((p.rn) % 400) + 1
+      ON CONFLICT DO NOTHING;
+    `);
     await db.query("SELECT ops.refresh_editions()");
     await db.query("DELETE FROM ops.dirty_editions");
-    await db.query("ANALYZE core.matches, core.competition_seasons, core.provider_ids, agg.player_grade_editions, agg.player_season_stats, agg.edition_table_form");
+    await db.query("VACUUM ANALYZE core.matches, core.competition_seasons, core.provider_ids, agg.player_grade_editions, agg.player_season_stats, agg.player_match_grades, agg.edition_table_form");
   });
 
   // Verify real HTTP response succeeds cleanly at scale (fresh reader so resolveEditions sees newly seeded editions).
@@ -219,11 +330,39 @@ test("GH374-1: /api/read/home?leagues=all EXPLAIN stays indexed with zero temp s
     "homeReadQuery must use matches_season_utc_day index for windowed match lookup",
   );
   assert.ok(
+    nodes.some((n) => n["Index Name"] === "player_season_stats_home_leaders"),
+    "GH374-5: season_stats must use covering index player_season_stats_home_leaders instead of fetching 400-column heap pages",
+  );
+  assert.ok(
     !nodes.some((n) => n["Node Type"] === "Seq Scan" && n["Relation Name"] === "player_grade_editions"),
     "homeReadQuery must not Seq Scan agg.player_grade_editions across seasons",
   );
   assert.ok(
-    totalShared < 8000,
-    `homeReadQuery total shared buffers (${totalShared}) must stay < 8000 (Execution=${explain["Execution Time"]}ms)`,
+    totalShared < 4500,
+    `homeReadQuery total shared buffers (${totalShared}) must stay < 4500 (Execution=${explain["Execution Time"]}ms)`,
   );
+
+  // GH374-5: Even when ALL 40+ editions are marked dirty in ops.dirty_editions, shared buffers must stay bounded (< 5000)
+  // because dirty filters to title_race_leagues/UEFA first and reads lean api.home_window_matches instead of api.fixtures.
+  await withAdminDb((db) =>
+    db.query("INSERT INTO ops.dirty_editions(competition_season_id) SELECT id FROM core.competition_seasons WHERE season_id = 2025 ON CONFLICT DO NOTHING"),
+  );
+  try {
+    const dirtyExplain = await withAdminDb(async (db) => {
+      await db.query("SET ROLE vega_read");
+      await db.query("SET jit = off");
+      const { rows } = await db.query(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${q.sql}`, q.values);
+      return rows[0]["QUERY PLAN"][0];
+    });
+    const dirtyRoot = dirtyExplain.Plan;
+    const dirtyShared = (dirtyRoot["Shared Hit Blocks"] || 0) + (dirtyRoot["Shared Read Blocks"] || 0);
+    const dirtyTemp = (dirtyRoot["Temp Read Blocks"] || 0) + (dirtyRoot["Temp Written Blocks"] || 0);
+    assert.equal(dirtyTemp, 0, `dirty homeReadQuery must incur 0 temp disk blocks, got ${dirtyTemp}`);
+    assert.ok(
+      dirtyShared < 5000,
+      `GH374-5: all-dirty homeReadQuery shared buffers (${dirtyShared}) must stay < 5000 (Execution=${dirtyExplain["Execution Time"]}ms)`,
+    );
+  } finally {
+    await withAdminDb((db) => db.query("DELETE FROM ops.dirty_editions"));
+  }
 });
