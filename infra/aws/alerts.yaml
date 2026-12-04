@@ -290,20 +290,21 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
-  # A single normal five-minute period during sustained high swap used to rearm the alert (#364).
+  # GH364 / VI-195: 60-minute trailing average > 512 MiB (1 of 1) eliminates routine db.t4g.medium
+  # page-cache swapping noise (p90=244 MiB, p99=483 MiB) and modulo-5 sliding-window flapping.
   DatabaseHighSwapAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-db-high-swap
-      AlarmDescription: Over 256 MiB swap usage on vega-football-db-postgres in 3 of the last 4 five-minute periods
+      AlarmDescription: Over 512 MiB 60-minute average swap usage on vega-football-db-postgres
       Namespace: AWS/RDS
       MetricName: SwapUsage
       Dimensions: [{Name: DBInstanceIdentifier, Value: vega-football-db-postgres}]
       Statistic: Average
-      Period: 300
-      EvaluationPeriods: 4
-      DatapointsToAlarm: 3
-      Threshold: 268435456
+      Period: 3600
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 536870912
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
