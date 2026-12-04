@@ -451,7 +451,7 @@ export function profileSpec(path, params) {
   if (INJURIES.test(path)) return profile(["api.player_injuries", "api.player_suspensions", "api.player_injury_reads", ID]);
   // Its own statement reads current_date (a member's injuries read 45 days ago at most).
   if (TEAM_ABSENCES.test(path)) return profile(["api.team_keys", "api.team_absence_players", "api.team_absences", ID], { clock: "day" });
-  if (MATCH_ABSENCES.test(path)) return profile(["api.fixtures", "api.match_absence_players", "api.match_absences", ID]);
+  if (MATCH_ABSENCES.test(path)) return profile(["api.match_detail_fixtures", "api.match_absence_players", "api.match_absences", ID]);
   if (PARTNERS.test(path)) return profile(["api.player_pass_partners", SEASON, ID]);
   if (RETURN.test(path)) return profile(["api.player_returns", "api.return_curves", ID]);
   if (HALVES.test(path)) return profile(["api.player_half_coverage", "api.player_half_totals", SEASON, ID]);
@@ -807,7 +807,7 @@ async function profileAnswer(read, path, params, now = Date.now) {
            WHERE ((f.status IS NOT NULL AND f.status <> 'not_started')
                   OR (f.kickoff_at IS NOT NULL AND (extract(epoch FROM f.kickoff_at) * 1000)::double precision <= $2::double precision))
              AND a.match_key=f.match_id), '[]'::json) AS rows
-         FROM api.fixtures f WHERE f.match_id=api.internal_id('match',$1)`,
+         FROM api.match_detail_fixtures f WHERE f.match_id=api.internal_id('match',$1)`,
         [matchAbsences[1], at],
       );
       const started = Boolean(f && ((f.status != null && f.status !== "not_started") || (f.kickoff_ms != null && f.kickoff_ms <= at)));

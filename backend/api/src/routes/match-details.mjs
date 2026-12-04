@@ -60,6 +60,12 @@ const APPEARANCE_STATS = {
 const displayColumns = Object.entries(APPEARANCE_STATS).map(([key, column]) => `a.${column} AS ${key}`).join(",");
 const byPlayer = (rows) => new Map(rows.map((row) => [row.player_id, row]));
 const tsDate = (v) => (v == null ? null : v instanceof Date ? v : new Date(v));
+const canonTeam = (f, id) =>
+  id == null ? id : id === f.home_raw_team_id ? f.home_team_id : id === f.away_raw_team_id ? f.away_team_id : id;
+const remapTeam = (f, rows, key) =>
+  (f.home_raw_team_id == null && f.away_raw_team_id == null) || (f.home_raw_team_id === f.home_team_id && f.away_raw_team_id === f.away_team_id)
+    ? rows
+    : rows.map((r) => ({ ...r, [key]: canonTeam(f, r[key]) }));
 
 const LINEUPS_BODY_SQL = `SELECT
   coalesce((SELECT json_agg(row_to_json(t) ORDER BY t.side DESC) FROM api.match_lineup_rows t WHERE t.season_id=$1 AND t.match_id=$2), '[]'::json) AS teams,
@@ -154,9 +160,9 @@ async function body(read, f, suffix, params) {
       return F.lineupsBody(f, teams, players);
     }
     case "/events":
-      return F.eventsBody(f.id, await read(`SELECT * FROM api.match_event_rows ${where} ORDER BY seq`, at));
+      return F.eventsBody(f.id, remapTeam(f, await read(`SELECT * FROM api.match_event_rows ${where} ORDER BY seq`, at), "team_id"));
     case "/shots":
-      return F.shotsBody(f.id, await read(`SELECT * FROM api.match_shot_rows ${where} ORDER BY shot_no`, at));
+      return F.shotsBody(f.id, remapTeam(f, await read(`SELECT * FROM api.match_shot_rows ${where} ORDER BY shot_no`, at), "team_id"));
     case "/stats": {
       const [{ stats, pressing }] = await read(STATS_BODY_SQL, at);
       // A team's pressing and territory figures of a period (092), beside its other statistics.
@@ -175,30 +181,31 @@ async function body(read, f, suffix, params) {
       // SHOWN, rankings.mjs GRADE_MINUTES, api.player_appearances; FAILURE_MODES §38).
       if (suffix === "/players/display" && f.status === "finished") {
         const [{ rows, lineup, appearances, carries }] = await read(PLAYERS_DISPLAY_FINISHED_SQL, [...at, f.advanced_players === "ok"]);
-        return F.playersBody(mergeDisplayPlayerRows(rows, appearances, carries), F.playerOrder(f, lineup));
+        return F.playersBody(mergeDisplayPlayerRows(remapTeam(f, rows, "team_public_id"), appearances, carries), F.playerOrder(f, lineup));
       }
       const [{ rows, lineup }] = await read(suffix === "/players/halves" ? HALVES_BODY_SQL : PLAYERS_BODY_SQL, at);
+      const mapped = remapTeam(f, rows, "team_public_id");
       const order = F.playerOrder(f, lineup);
-      if (suffix === "/players/halves") return F.halvesBody(f.id, rows, order);
-      return F.playersBody(rows, order);
+      if (suffix === "/players/halves") return F.halvesBody(f.id, mapped, order);
+      return F.playersBody(mapped, order);
     }
     case "/momentum":
       return F.momentumBody(f.id, await read(`SELECT * FROM api.match_momentum_rows ${where} ORDER BY minute`, at));
     case "/advanced":
-      return F.advancedTeamsBody(f, await read(`SELECT * FROM api.match_team_advanced_rows ${where}`, at));
+      return F.advancedTeamsBody(f, remapTeam(f, await read(`SELECT * FROM api.match_team_advanced_rows ${where}`, at), "team_public_id"));
     case "/advanced/players":
-      return F.advancedPlayersBody(f.id, await read(`SELECT * FROM api.match_player_advanced_rows ${where}`, at));
+      return F.advancedPlayersBody(f.id, remapTeam(f, await read(`SELECT * FROM api.match_player_advanced_rows ${where}`, at), "team_public_id"));
     case "/advanced/network": {
       const [{ teams, nodes, edges }] = await read(NETWORK_SQL, at);
       return F.networkBody(
         f,
-        teams.map(reals(["window_until_s", "centralization"])),
+        remapTeam(f, teams.map(reals(["window_until_s", "centralization"])), "team_id"),
         nodes.map(reals(["avg_x", "avg_y", "betweenness", "clustering"])),
         edges,
       );
     }
     case "/heatmaps":
-      return F.heatmapsBody(f.id, await read(`SELECT * FROM api.match_heatmap_rows ${where}`, at), params.get("frame") || "acting_ltr");
+      return F.heatmapsBody(f.id, remapTeam(f, await read(`SELECT * FROM api.match_heatmap_rows ${where}`, at), "team_id"), params.get("frame") || "acting_ltr");
     case "/h2h": {
       const [h] = await read(H2H_BODY_SQL, at);
       if (!h) missing();
@@ -213,7 +220,7 @@ async function body(read, f, suffix, params) {
 async function probable(read, req, id, params) {
   if (params.has("v") && !/^[\w.-]{1,200}$/.test(params.get("v"))) reject(400, "Paramètre invalide.");
   const [f] = await read(
-    `SELECT f.match_id, f.id, f.status, f.revision, f.home_internal_id, f.away_internal_id FROM api.fixtures f WHERE f.match_id=api.internal_id('match',$1)`,
+    `SELECT f.match_id, f.id, f.status, f.revision, f.home_internal_id, f.away_internal_id FROM api.match_detail_fixtures f WHERE f.match_id=api.internal_id('match',$1)`,
     [id],
   );
   if (!f) reject(404, "Match introuvable.");
@@ -243,11 +250,11 @@ async function probable(read, req, id, params) {
 // GET /api/matches/{id}/players/display (FAILURE_MODES_OPTIMISATIONS.md GH137A): its published zeros change without a new
 // match revision, so it is validated by the data versions of what it reads; 60 s once the match is finished, 15 s before.
 // Its body ({ data }) and the content of its former tag (W/"match-display-<SHA-256 of data>") are unchanged.
-export const FIXTURE_SQL = `SELECT f.*,c.* FROM api.fixtures f LEFT JOIN api.match_family_coverage c ON c.season_id=f.season_id AND c.match_id=f.match_id
+export const FIXTURE_SQL = `SELECT f.*,c.* FROM api.match_detail_fixtures f LEFT JOIN api.match_family_coverage c ON c.season_id=f.season_id AND c.match_id=f.match_id
        WHERE f.match_id=api.internal_id('match',$1)`;
 export const DISPLAY_SPEC = {
   family: "match-display", data: true, ttl: [3600, 120, 15], maxBytes: 2 * 1024 * 1024,
-  reads: ["api.fixtures", "api.match_family_coverage", "api.internal_id", "api.match_player_stat_rows", "api.match_grades",
+  reads: ["api.match_detail_fixtures", "api.match_family_coverage", "api.internal_id", "api.match_player_stat_rows", "api.match_grades",
     "api.match_lineup_player_rows", "api.player_appearances", "api.match_player_advanced_rows"],
   former: (content) => `W/"match-display-${content}"`,
 };
@@ -255,21 +262,21 @@ export const DISPLAY_SPEC = {
 // A player's photo can be corrected independently of the match's revision.
 const LINEUPS_SPEC = {
   family: "match-lineups", data: true, ttl: [3600, 120, 15], maxBytes: 2 * 1024 * 1024,
-  reads: ["api.fixtures", "api.match_family_coverage", "api.internal_id", "api.match_lineup_rows",
+  reads: ["api.match_detail_fixtures", "api.match_family_coverage", "api.internal_id", "api.match_lineup_rows",
     "api.match_lineup_player_rows", "api.player_identities"],
 };
 
 // A published grade can change while the raw match revision stays the same.
 const PLAYERS_SPEC = {
   family: "match-players", data: true, ttl: [3600, 120, 15], maxBytes: 2 * 1024 * 1024,
-  reads: ["api.fixtures", "api.match_family_coverage", "api.internal_id", "api.match_player_stat_rows", "api.match_grades",
+  reads: ["api.match_detail_fixtures", "api.match_family_coverage", "api.internal_id", "api.match_player_stat_rows", "api.match_grades",
     "api.match_lineup_player_rows"],
 };
 
 // Vega's own xG (agg.shot_xg) can recompute while core.matches.revision stays the same (PN-80 / OP-03).
 const SHOTS_SPEC = {
   family: "match-shots", data: true, ttl: [3600, 120, 15], maxBytes: 2 * 1024 * 1024,
-  reads: ["api.fixtures", "api.match_family_coverage", "api.internal_id", "api.match_shot_rows"],
+  reads: ["api.match_detail_fixtures", "api.match_family_coverage", "api.internal_id", "api.match_shot_rows"],
 };
 
 const VERSIONED_FAMILIES = {

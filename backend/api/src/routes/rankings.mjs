@@ -109,7 +109,7 @@ const READS = {
   "/api/rankings/award/player": ["api.award_race", "api.award_honours", SEASON, ID],
   "/api/rankings/leagues": ["api.league_levels", "api.league_level_seasons"],
   "/api/rankings/breakouts": ["api.breakout_runs", "api.player_breakouts", SEASON],
-  "/api/rankings/match": ["api.fixtures", "api.match_grades", "api.player_appearances", ID],
+  "/api/rankings/match": ["api.match_detail_fixtures", "api.match_grades", "api.player_appearances", ID],
   "/api/rankings/rounds": ["api.edition_keys", "api.league_rounds"],
   "/api/rankings/round": ["api.edition_keys", "api.league_rounds", "api.round_teams", "api.round_season_race"],
   "/api/rankings/fates": ["api.edition_keys", "api.league_team_fates"],
@@ -845,8 +845,9 @@ async function matchGrades(read, params) {
   // The match's grades, read where its statistics are (the edition's season, the match), each with the player's appearance (name, photo, team, goals), so a match the source rated no
   // one in still lists its best players.
   const rows = await read(
-    `SELECT g.*, a.player_name AS name, a.image_url, a.team, a.goals, a.assists
-     FROM api.fixtures f JOIN api.match_grades g
+    `SELECT g.*, a.player_name AS name, a.image_url, a.team, a.goals, a.assists,
+       f.home_team_id, f.away_team_id, f.home_raw_team_id, f.away_raw_team_id, f.home_name, f.away_name
+     FROM api.match_detail_fixtures f JOIN api.match_grades g
        ON g.edition_season=f.season_id AND g.match_key=f.match_id
      LEFT JOIN api.player_appearances a
        ON a.season_id=f.season_id AND a.match_id=f.match_id AND a.player_id=api.internal_id('player',g.player_id)
@@ -864,8 +865,12 @@ async function matchGrades(read, params) {
     grades: ordered.map((r) => {
       const visible = shown(r);
       const gradeExact = visible && Number.isFinite(r.grade) && r.grade >= 0 && r.grade <= 100 ? r.grade : null;
+      const isHomeMerged = r.team_id != null && r.team_id === r.home_raw_team_id && r.home_team_id != null;
+      const isAwayMerged = r.team_id != null && r.team_id === r.away_raw_team_id && r.away_team_id != null;
+      const teamId = isHomeMerged ? r.home_team_id : isAwayMerged ? r.away_team_id : (r.team_id ?? null);
+      const teamName = isHomeMerged ? (r.home_name ?? r.team ?? null) : isAwayMerged ? (r.away_name ?? r.team ?? null) : (r.team ?? null);
       return {
-        playerId: r.player_id, teamId: r.team_id ?? null, name: r.name ?? null, imageUrl: r.image_url ?? null, team: r.team ?? null,
+        playerId: r.player_id, teamId, name: r.name ?? null, imageUrl: r.image_url ?? null, team: teamName,
         role: r.role, position: ROLE_LABEL[r.role] ?? r.role, minutes: r.minutes, goals: r.goals ?? null, assists: r.assists ?? null,
         grade: visible ? round(r.grade, 1) : null, rank: visible ? ++rank : null, gradeExact,
       };

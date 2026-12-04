@@ -265,10 +265,12 @@ const SUMMARY_STATS = [
   ["corners", "corners", null, "integer"],
 ];
 
-const summarySql = `WITH f AS MATERIALIZED (SELECT * FROM api.fixtures WHERE match_id=api.internal_id('match',$1))
+const summarySql = `WITH f AS MATERIALIZED (SELECT * FROM api.match_detail_fixtures WHERE match_id=api.internal_id('match',$1))
 SELECT g.version||':'||f.revision AS version,row_to_json(f) AS fixture,
  (SELECT json_agg(s ORDER BY s.side DESC) FROM api.match_sides s WHERE s.season_id=f.season_id AND s.match_id=f.match_id) sides,
- (SELECT coalesce(json_agg(json_build_object('id',x.id,'team_id',api.public_id('team',x.team_id),'player_id',api.public_id('player',x.player_id),
+ (SELECT coalesce(json_agg(json_build_object('id',x.id,
+   'team_id',CASE WHEN x.team_id=f.home_internal_id THEN f.home_team_id WHEN x.team_id=f.away_internal_id THEN f.away_team_id ELSE api.public_id('team',x.team_id) END,
+   'player_id',api.public_id('player',x.player_id),
    'player_name',x.player_name,'minute',x.minute,'minute_added',x.minute_added,'period',x.period,'xg',x.xg,'is_goal',x.is_goal,'is_own_goal',x.is_own_goal)
    ORDER BY x.shot_no),'[]'::json) FROM api.match_shots x WHERE x.season_id=f.season_id AND x.match_id=f.match_id) shots,
  (SELECT row_to_json(d) FROM api.match_detail_state d WHERE d.season_id=f.season_id AND d.match_id=f.match_id) state,
@@ -278,7 +280,9 @@ SELECT g.version||':'||f.revision AS version,row_to_json(f) AS fixture,
    FROM api.player_appearances a WHERE a.season_id=f.season_id AND a.match_id=f.match_id) players,
  (SELECT coalesce(json_agg(l ORDER BY l.grade_z DESC,l.id),'[]'::json) FROM (
    SELECT f.id||':'||api.public_id('player',a.player_id) id,api.public_id('player',a.player_id) player_id,f.id match_id,
-   api.public_id('team',a.team_id) team_id,a.team,a.player_name AS name,a.image_url,a.minutes,a.grade,a.grade_z,a.goals,a.assists
+   CASE WHEN a.team_id=f.home_internal_id THEN f.home_team_id WHEN a.team_id=f.away_internal_id THEN f.away_team_id ELSE api.public_id('team',a.team_id) END team_id,
+   CASE WHEN a.team_id=f.home_internal_id THEN f.home_name WHEN a.team_id=f.away_internal_id THEN f.away_name ELSE a.team END team,
+   a.player_name AS name,a.image_url,a.minutes,a.grade,a.grade_z,a.goals,a.assists
    FROM api.player_appearances a WHERE a.season_id=f.season_id AND a.match_id=f.match_id AND a.minutes>=60 AND a.grade_z IS NOT NULL
    ORDER BY a.grade_z DESC,1 LIMIT 5) l) leaders,
  f.referee AS referee,
@@ -386,7 +390,7 @@ export function summaryMatch(r) {
 export async function summary(req, mid, read, clock = Date.now) {
   if (req.method === "HEAD" || req.headers.has("if-none-match")) {
     const [m] = await read(
-      `SELECT g.version||':'||f.revision AS version,d.detail_collected,f.status,f.kickoff_at,f.day FROM (${publication}) g,api.fixtures f
+      `SELECT g.version||':'||f.revision AS version,d.detail_collected,f.status,f.kickoff_at,f.day FROM (${publication}) g,api.match_detail_fixtures f
        LEFT JOIN api.match_detail_state d ON d.season_id=f.season_id AND d.match_id=f.match_id
        WHERE f.match_id=api.internal_id('match',$1)`,
       [mid],
