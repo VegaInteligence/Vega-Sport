@@ -76,6 +76,7 @@ test("GH374-1: homeReadQuery avoids full-season api.fixtures materialization and
   assert.match(mig201Sql, /player_season_stats_home_leaders/, "201_home_read_ultra.sql must create covering index player_season_stats_home_leaders");
   assert.match(mig201Sql, /player_grade_editions_home_leaders/, "201_home_read_ultra.sql must create covering index player_grade_editions_home_leaders");
   assert.match(mig201Sql, /player_match_grades_home_week/, "201_home_read_ultra.sql must create covering index player_match_grades_home_week");
+  assert.match(mig201Sql, /player_match_stats_home_weekly/, "PR #378 Codex P2 (4803225610): 201_home_read_ultra.sql must create covering index player_match_stats_home_weekly for live minutes_played >= 60");
 });
 
 test("GH374-2: /api/read/home parity across scopes, archive, dirty fallback, UCL raceOpen, empty scope and generation fence", { skip }, async () => {
@@ -123,6 +124,80 @@ test("GH374-2: /api/read/home parity across scopes, archive, dirty fallback, UCL
     assert.deepEqual(dirty.body.data.defences, clean.body.data.defences);
   } finally {
     await withAdminDb((db) => db.query("DELETE FROM ops.dirty_editions WHERE competition_season_id = 1"));
+  }
+
+  // PR #378 Codex P2 (4803225610): weekly eligibility must follow current core.player_match_stats.minutes_played
+  // (not stale agg.player_match_grades.minutes) BEFORE deduplication & shortlist ranking.
+  // Case A: player corrected 59 -> 60 in player_match_stats while grade still says 59 must qualify and win POTW & bestOfFeatured.
+  // Case B: player corrected 60 -> 59 in player_match_stats while grade still says 60 (even with higher z) must be excluded
+  //         before ranking so valid players are never displaced from potw/others/bestOfFeatured.
+  const origMinutes = await withAdminDb(async (db) => {
+    const { rows } = await db.query(
+      `SELECT pms.match_id, pms.player_id, pms.minutes_played, g.minutes AS grade_minutes, g.z, api.public_id('player', pms.player_id) AS player_key
+       FROM core.player_match_stats pms
+       JOIN agg.player_match_grades g ON g.season_id=pms.season_id AND g.match_id=pms.match_id AND g.player_id=pms.player_id
+       WHERE pms.season_id=2025 AND pms.match_id=api.internal_id('match','m_aaaaa1')
+       ORDER BY g.z DESC LIMIT 2`,
+    );
+    assert.equal(rows.length, 2, "expected at least 2 graded players in m_aaaaa1");
+    await db.query(
+      "UPDATE core.player_match_stats SET minutes_played=59 WHERE season_id=2025 AND match_id=$1 AND player_id=$2",
+      [rows[0].match_id, rows[0].player_id],
+    );
+    await db.query(
+      "UPDATE agg.player_match_grades SET minutes=60, z=9.5 WHERE season_id=2025 AND match_id=$1 AND player_id=$2",
+      [rows[0].match_id, rows[0].player_id],
+    );
+    await db.query(
+      "UPDATE core.player_match_stats SET minutes_played=60 WHERE season_id=2025 AND match_id=$1 AND player_id=$2",
+      [rows[1].match_id, rows[1].player_id],
+    );
+    await db.query(
+      "UPDATE agg.player_match_grades SET minutes=59, z=8.5 WHERE season_id=2025 AND match_id=$1 AND player_id=$2",
+      [rows[1].match_id, rows[1].player_id],
+    );
+    return rows;
+  });
+  try {
+    const corrected = await get("/api/read/home?season=2025/2026&leagues=all");
+    assert.equal(corrected.response.status, 200);
+    const cd = corrected.body.data;
+    assert.equal(
+      cd.potw?.playerId,
+      origMinutes[1].player_key,
+      "Codex P2 (4803225610): appearance with minutes_played=60 and stale g.minutes=59 must qualify and win POTW",
+    );
+    assert.equal(
+      cd.bestOfFeatured?.playerId,
+      origMinutes[1].player_key,
+      "Codex P2 (4803225610): appearance with minutes_played=60 and stale g.minutes=59 must qualify for bestOfFeatured",
+    );
+    assert.notEqual(
+      cd.potw?.playerId,
+      origMinutes[0].player_key,
+      "Codex P2 (4803225610): appearance with minutes_played=59 and stale g.minutes=60 must be excluded from POTW",
+    );
+    assert.ok(
+      !(cd.others || []).some((o) => o.id === `m_aaaaa1:${origMinutes[0].player_key}`),
+      "Codex P2 (4803225610): ineligible appearance m_aaaaa1 (minutes_played=59, stale g.minutes=60) must be excluded before deduplication",
+    );
+    assert.ok(
+      (cd.others || []).some((o) => o.playerId === origMinutes[0].player_key && o.id !== `m_aaaaa1:${origMinutes[0].player_key}`),
+      "Codex P2 (4803225610): excluding m_aaaaa1 before DISTINCT ON(player_id) must preserve the player's other eligible weekly match in others",
+    );
+  } finally {
+    await withAdminDb(async (db) => {
+      for (const r of origMinutes) {
+        await db.query(
+          "UPDATE core.player_match_stats SET minutes_played=$1 WHERE season_id=2025 AND match_id=$2 AND player_id=$3",
+          [r.minutes_played, r.match_id, r.player_id],
+        );
+        await db.query(
+          "UPDATE agg.player_match_grades SET minutes=$1, z=$2 WHERE season_id=2025 AND match_id=$3 AND player_id=$4",
+          [r.grade_minutes, r.z, r.match_id, r.player_id],
+        );
+      }
+    });
   }
 });
 

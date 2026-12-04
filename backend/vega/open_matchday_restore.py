@@ -166,9 +166,10 @@ REFS = {
 # 200 (GH #376 / VI-198) adds read-only api.match_detail_fixtures view, appends match_public_id & detail_collected
 # to api.cup_matches / api.cup_table_rows, and updates api.nation_matches(integer) to mark collected cup matches;
 # strictly online views/function, no new table, no column of core.matches or agg.power_runs.
-# 201 (GH #374 / VI-197, GH374-5) adds covering indexes on agg.player_season_stats, agg.player_grade_editions, and
-# agg.player_match_grades plus five read-only base-table views (api.home_match_dates, api.home_window_matches,
-# api.home_team_names, api.home_team_profiles, api.home_weekly_grades); no new table, no column of core.matches or agg.power_runs.
+# 201 (GH #374 / VI-197, GH374-5) adds covering indexes on agg.player_season_stats, agg.player_grade_editions,
+# agg.player_match_grades, and core.player_match_stats plus five read-only base-table views (api.home_match_dates,
+# api.home_window_matches, api.home_team_names, api.home_team_profiles, api.home_weekly_grades); no new table,
+# no column of core.matches or agg.power_runs.
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
