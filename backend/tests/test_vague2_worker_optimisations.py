@@ -459,7 +459,11 @@ class Vague2WorkerOptimisationsTest(unittest.TestCase):
         from vega.sources import http as source_http
 
         reqs = (ROOT / "requirements.txt").read_text(encoding="utf-8")
-        self.assertRegex(reqs, r"(?m)^urllib3==\d+\.\d+\.\d+")
+        m = re.search(r"(?m)^urllib3==(\d+)\.(\d+)\.(\d+)\s*$", reqs)
+        self.assertIsNotNone(m, "requirements.txt must pin urllib3==x.y.z")
+        ver = tuple(int(p) for p in m.groups())
+        # GH #374: Dependabot CVE-2026-97687, CVE-2026-97688, CVE-2026-97689 patched in urllib3 >= 2.8.0.
+        self.assertGreaterEqual(ver, (2, 8, 0), f"urllib3 must be >= 2.8.0 to patch CVE-2026-97687/88/89, found {ver}")
 
         c = PitchClient("pk_test_1234")
         self.assertIsInstance(getattr(c, "_pool", None), urllib3.PoolManager)

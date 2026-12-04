@@ -1,0 +1,83 @@
+# GH #374 / VI-197 — E2E Verification Evidence
+
+- **Date**: 2026-12-04
+- **Branch**: `fix/deploy-home-dependabot-codex`
+- **Issue**: GitHub [#374](https://github.com/VegaInteligence/Vega-Sport/issues/374) / Linear [VI-197](https://linear.app/vegainteligence/issue/VI-197/fixapisecuritypanna-eliminate-apireadhome-503-deploy-timeouts-upgrade)
+- **Failure-mode specs**:
+  - `docs/calculs/09-audit-2026-11/FAILURE_MODES_OPTIMISATIONS.md` (`GH374-1..GH374-3`)
+  - `backend/vega/panna/FAILURE_MODES.md` (`PN-93`)
+
+## 1. Setup & Environment
+
+- **PostgreSQL**: 18.3 (`postgres:18.3` container on `127.0.0.1:55483`, `jit=off` matching RDS `vega-football-db-postgres` parameter group `vega-v2-database-parameters-ax12lfwh1rgd`).
+- **Runtimes**: Node.js `v26.4.0`, Python `3.14.6` (`psycopg`, `pyarrow`, `urllib3`).
+- **Roles exercised**: `vega_read` (Read API & `EXPLAIN`), split production roles `vega_collect` + `vega_calc` (Panna E2E & migration tests).
+
+## 2. Production Root-Cause Evidence (Deploy 503 Failures)
+
+- **Failing Deploy runs**: `47337325542`, `47246188214`, `47141451201`, `47009590216`, `47007828077`, `46891464043` (`components=all`) all failed at Step 12 (`infra/aws/smoke-favourites.mjs`) with:
+  `favourites: FAILED the home of 2026/2027: status 503 DATA_UNAVAILABLE`
+  (followed by `47337120878` `components=worker` blocked by incomplete live config state, and `47334779605`/`46793412725` rejected by `check_deploy_ci.py` while CI was still `in_progress`).
+- **Real user use case**: `GET /api/read/home?season=2026/2027&leagues=all` (and `2025/2026&leagues=all`), triggered by `dashboard/frontend/src/server/home-bootstrap.js` whenever a visitor selects « Toutes les compétitions » (`focus === "all"`), as well as Deploy Step 12 smoke verification.
+- **RDS Performance Insights (`db-BZEMZGMYZCMRVAHFFRURTVG4MQ`, `vega_v2_read`)**: `/*vega:v2:home*/` accounted for >80% of read DB load, with 67% `IO:DataFileRead` wait and 32% CPU, repeatedly exceeding the 8,000 ms `statement_timeout` (`57014`) on cold cache after `2026/2027` grew to 115 editions / 22,238 matches.
+- **Local PG 18.3 115-edition / 22,080-match before vs after benchmark (`jit=off`)**:
+  - **Before (`ee0d3de2`)**:
+    - `archive=false`: `Planning=43.8ms`, `Execution=519.6ms`, `shared_bufs=42,547`, **`temp_bufs=7,023`** (56 MB temp disk spills from full-season `fixture_source`/`fixtures`/`matches` materialization; `week_apps` 27,513 buffers; `player_grade_editions` full-table Seq Scan across seasons; `Planning Buffers=4,004` cold).
+    - `archive=true`: `Execution=386.9ms`, `shared_bufs=42,547`, **`temp_bufs=7,023`**.
+  - **After (`GH374` + `199_home_read_performance.sql`)**:
+    - `archive=false`: `Planning=42.8ms`, **`Execution=167.1ms` (`3.1×` faster)**, `shared_bufs=27,202`, **`temp_bufs=0` (100% eliminated)**, `diffs=0` (bit-for-bit identical across every column of the snapshot).
+    - `archive=true`: **`Execution=150.6ms` (`2.6×` faster)**, `shared_bufs=27,102`, **`temp_bufs=0`**, `diffs=0`.
+    - Key plan changes verified via `EXPLAIN (ANALYZE, BUFFERS)`:
+      - `window_match_ids`: `Index Scan` on `matches_season_utc_day` (`72 buffers`, `1.7ms`).
+      - `next_change_kickoffs`: lean `api.home_match_meta` (`35 buffers`, `0.8ms`).
+      - `agg.player_grade_editions`: `Bitmap Index Scan` on `player_grade_editions_pkey` (zero cross-season Seq Scan).
+      - `week_apps`: lean `api.home_graded_appearances` (`27,513` → `4,033` buffers, `6.8×` reduction; zero `core.players`/`core.teams`/`core.assets`/`agg.match_zeros` joins on all weekly appearances; `api.home_player_names` probed only for the `potw_rank=1 OR other_rank<=10` shortlist).
+      - `records` + `featured`: plan-time season partition pruning (`5×` fewer cold planning buffers: `4,004` → `814`).
+
+## 3. Red-Before-Code Verification
+
+All three workstreams failed RED before implementation:
+
+1. `GH374-1` (`backend/api/test/gh374-home-scale.test.mjs`):
+   - Failed structural check: `AssertionError: homeReadQuery must not materialize all season api.fixtures`
+   - Failed EXPLAIN scale check: `AssertionError: homeReadQuery must use matches_season_utc_day index for windowed match lookup`
+2. `GH374-3` (`test_VAGUE2_6_urllib3_pooling_and_requirements`):
+   - Failed: `AssertionError: (2, 7, 0) not greater than or equal to (2, 8, 0) : urllib3 must be >= 2.8.0 to patch CVE-2026-97687/88/89, found (2, 7, 0)`
+3. `PN-93` (`test_pn93_pr373_codex_followups`):
+   - Failed: `AssertionError: unexpectedly None : PN-93a: current-alias unresolved match_action player must NOT be deleted`
+
+## 4. Exact Rerun Commands & Observed Results (All Green)
+
+```bash
+# 1. Full Node Read API suite (489 tests including gh374-home-scale, home*, site-speed-max, public-cold-reads, perf-read-api, smoke-favourites)
+PYTHONPATH=backend VEGA_V2_API_NODE_TEST_DSN="postgresql://postgres:postgres@127.0.0.1:55483/vega_v2_api_node_test" npm test --prefix backend/api
+
+# 2. Deployment migration replay from production baseline (including online 199_home_read_performance.sql)
+PYTHONPATH=backend VEGA_V2_DEPLOY_TEST_DSN="postgresql://postgres:postgres@127.0.0.1:55483/vega_v2_deploy_test" python3 -m unittest backend.tests.test_deploy_migrations
+
+# 3. Worker, urllib3==2.8.0 floor, site-speed, and forecast suites
+PYTHONPATH=backend VEGA_V2_AGG_TEST_DSN="postgresql://postgres:postgres@127.0.0.1:55483/vega_v2_worker_test" python3 -m unittest backend.tests.test_vague2_worker_optimisations backend.tests.test_site_speed_optimisations backend.tests.test_forecast
+
+# 4. CI zone mapping guard
+PYTHONPATH=backend python3 -m unittest backend.tests.test_ci_zones
+
+# 5. Panna PN-86..PN-93 E2E suites (real PG 18.3 + vega_collect / vega_calc split roles)
+PYTHONPATH=backend VEGA_V2_PANNADATA_E2E_DSN="postgresql://postgres:postgres@127.0.0.1:55483/vega_v2_panna_res_pn93" python3 -m unittest backend.tests.test_panna_tricky_closure_pn89_e2e backend.tests.test_panna_residuals_pn86_pn88_e2e backend.tests.test_panna_phase2c_e2e
+```
+
+| Suite | Result | Duration | Notes |
+|---|---|---|---|
+| `npm test --prefix backend/api` | **489/489 PASS** | 263.0 s | Includes `gh374-home-scale.test.mjs` (3/3), `home.test.mjs`, `site-speed-max.test.mjs`, `public-cold-reads.test.mjs`, `perf-read-api.test.mjs`, `smoke-favourites.test.mjs` |
+| `test_deploy_migrations` | **6/6 PASS** | 7.5 s | `199_home_read_performance.sql` applies online & idempotently on production baseline |
+| `test_vague2_worker_optimisations` + `test_site_speed_optimisations` + `test_forecast` | **68/68 PASS** | 17.1 s | Confirms `urllib3==2.8.0` floor, `PoolManager` usage, and site-speed contracts |
+| `test_ci_zones` | **31/31 PASS** | 8.0 s | All changed paths map cleanly to CI zones |
+| `test_panna_tricky_closure_pn89_e2e` + `test_panna_residuals_pn86_pn88_e2e` | **13/13 PASS** | 98.9 s | Verifies `PN-93a` (current/historical/transitively-merged Opta aliases in `ingest.py`), `PN-93b` (partial `opta_events`/`events_<comp>`/`opta_shot_events` schema rejection), `PN-93c` (inline `agg.round_teams` reparenting + conflict skip + `migrated_pm` Pass 6 recovery) |
+| `test_panna_phase2c_e2e` | **8/8 PASS** | 60.0 s | Regression check on Phase 2c ownership & replay |
+
+**Total verified local runs**: **615 / 615 PASS** (0 failures, 0 skipped). Temporary benchmark DB `vega_v2_home_bench` dropped after verification.
+
+## 5. Remaining Unverified Scope (Until Merge & Deploy)
+
+- Live AWS Deploy (`deploy.yml` `components=all`) and production RDS cold-cache `smoke-favourites.mjs` pass against `2026/2027&leagues=all` (to be verified once PR merges and deploys).
+- GitHub Dependabot automatic alert closure for Alerts #1, #2, #3 (occurs when `backend/requirements.txt` with `urllib3==2.8.0` lands on `main`).
+

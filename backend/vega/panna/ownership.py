@@ -10911,7 +10911,7 @@ def _replay_opta_match_facts_from_parquets(
                     comp_rows: dict[str, list[tuple]] = defaultdict(list)
 
                     def _scan_ma(p: Path, _rem=rem_oms, _cp=comp_present, _cr=comp_rows):
-                        if not _has_req_cols(p, {"match_id", "player_id", "type_id"}):
+                        if not _has_req_cols(p, {"match_id", "team_id", "player_id", "event_id", "type_id", "minute"}):
                             return
                         for n, cols in _iter_parquet_filtered_batches(p, _rem, wanted_ma):
                             for i in range(n):
@@ -11051,7 +11051,15 @@ def _replay_opta_match_facts_from_parquets(
                 )
 
                 def _scan_ev(p: Path):
-                    if not _has_req_cols(p, {"match_id", "event_type"}):
+                    try:
+                        ev_cols = set(ds.dataset(p, format="parquet").schema.names)
+                    except Exception:
+                        return
+                    has_core = {"match_id", "event_type", "minute", "team_id", "player_id"}.issubset(ev_cols)
+                    has_rel = ("related_player_id" in ev_cols) or {
+                        "assist_player_id", "player_on_id", "player_off_id",
+                    }.issubset(ev_cols)
+                    if not (has_core and has_rel):
                         return
                     for n, cols in _iter_parquet_filtered_batches(p, ev_omids, wanted_ev):
                         for i in range(n):
@@ -11186,7 +11194,7 @@ def _replay_opta_match_facts_from_parquets(
                 )
 
                 def _scan_sh(p: Path):
-                    if not _has_req_cols(p, {"match_id", "player_id", "event_id"}):
+                    if not _has_req_cols(p, {"match_id", "team_id", "player_id", "event_id", "minute"}):
                         return
                     for n, cols in _iter_parquet_filtered_batches(p, sh_omids, wanted_sh):
                         for i in range(n):
@@ -11970,6 +11978,7 @@ def repair_false_dob_merges(
         "pairs_unmerged": 0,
         "matches_moved": 0,
         "agg_rows_deleted": 0,
+        "round_teams_reparented": 0,
         "unmerged_pairs": [],
     }
     got_lock = False
@@ -12252,6 +12261,7 @@ def repair_false_dob_merges(
             return summary
 
         moved_pm_for_agg: set[tuple[int, int, int]] = set()
+        moved_migrated_pm: set[tuple[int, int, int, int]] = set()
         moved_surv_eds: set[tuple[int, int]] = set()
         pending_assets: list[str] = []
         single_pk_tables = (
@@ -12422,6 +12432,7 @@ def repair_false_dob_merges(
                         moved_mids_this.add(mid_i)
                         seasons_this.add(s_yr)
                         moved_pm_for_agg.add((s_yr, mid_i, sid_pi))
+                        moved_migrated_pm.add((s_yr, mid_i, sid_pi, lid_i))
                         ed_v = m_ed_map.get(mid_i)
                         if ed_v is not None:
                             eds_this.add(ed_v)
@@ -12438,6 +12449,7 @@ def repair_false_dob_merges(
                         cur, asset_key,
                         pids={sid_pi}, eds=eds_this, mids=moved_mids_this, seasons=seasons_this,
                         changed_pm={(s, m, sid_pi) for s, m, _t in movable_triples},
+                        migrated_pm={(s, m, sid_pi, lid_i) for s, m, _t in movable_triples},
                         pid_seasons={(sid_pi, s) for s in seasons_this},
                         pid_mids={(sid_pi, m) for m in moved_mids_this},
                         scoped_only=True, player_scopes=p_scopes,
@@ -12462,6 +12474,48 @@ def repair_false_dob_merges(
                     ).fetchall()
                 }
                 all_ok = True
+                if moved_migrated_pm and "round_teams" in agg_tables:
+                    rt_ord_sql = _pk_order_sql(agg_pks.get("round_teams"), "rt")
+                    for c_idx, mig_chunk in enumerate(_chunked(sorted(moved_migrated_pm), _PASS6_CHUNK_SIZE)):
+                        def _tx_rt_mig(_chunk=mig_chunk):
+                            m_sids = [x[0] for x in _chunk]
+                            m_mids = [x[1] for x in _chunk]
+                            m_froms = [x[2] for x in _chunk]
+                            agg_target.execute(
+                                sql.SQL(
+                                    """SELECT 1 FROM agg.round_teams rt
+                                       WHERE (rt.season_id, rt.match_id, rt.player_id) IN (
+                                         SELECT * FROM unnest(%s::smallint[], %s::integer[], %s::integer[])
+                                       )
+                                       ORDER BY {ord} FOR UPDATE"""
+                                ).format(ord=rt_ord_sql),
+                                (m_sids, m_mids, m_froms),
+                            )
+                            updated = 0
+                            for m_sid, m_mid, m_from, m_to in _chunk:
+                                cur_u = agg_target.execute(
+                                    """UPDATE agg.round_teams rt
+                                       SET player_id = %s
+                                       WHERE rt.season_id = %s AND rt.match_id = %s AND rt.player_id = %s
+                                         AND EXISTS (
+                                           SELECT 1 FROM core.player_match_stats pms
+                                           WHERE pms.season_id = rt.season_id AND pms.match_id = rt.match_id AND pms.player_id = %s
+                                         )
+                                         AND NOT EXISTS (
+                                           SELECT 1 FROM agg.round_teams c
+                                           WHERE c.competition_season_id = rt.competition_season_id
+                                             AND c.round_key = rt.round_key
+                                             AND c.player_id = %s
+                                         )""",
+                                    (m_to, m_sid, m_mid, m_from, m_to, m_to),
+                                )
+                                updated += max(0, int(cur_u.rowcount or 0))
+                            return updated
+                        ok_tx, uc = _run_agg_tx_with_retry(agg_target, _tx_rt_mig, label=f"dob_unmerge:round_teams:{c_idx}")
+                        if not ok_tx:
+                            all_ok = False
+                        else:
+                            summary["round_teams_reparented"] += int(uc or 0)
                 for tbl in ("player_match_grades", "player_grade_exclusions"):
                     if tbl not in agg_tables:
                         continue
