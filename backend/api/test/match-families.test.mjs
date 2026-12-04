@@ -141,7 +141,7 @@ test("GH141-i, j: a network not collected is a 404 in one statement; reals throu
   const statements = [];
   const read = (network) => async (sql) => {
     statements.push(sql);
-    return /api\.fixtures/.test(sql) ? [{ ...fixture, network }] : [{ teams: json(teams), nodes: json(nodes), edges: json(edges) }];
+    return /api\.match_detail_fixtures/.test(sql) ? [{ ...fixture, network }] : [{ teams: json(teams), nodes: json(nodes), edges: json(edges) }];
   };
   const ask = (network) => createHandler({ read: read(network) })(new Request("https://api.test/api/matches/m_aaaaa1/advanced/network"));
   const served = await ask("ok");

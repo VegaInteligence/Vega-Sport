@@ -90,7 +90,7 @@ test("61t: sides and players are read in one statement, from one snapshot", asyn
   const seen = [];
   const read = async (sql) => {
     seen.push(sql);
-    if (/api\.fixtures/.test(sql)) return [{ match_id: 6, id: "m_aaaaaa", status: "not_started", revision: 1, home_internal_id: 2, away_internal_id: 3 }];
+    if (/api\.match_detail_fixtures/.test(sql)) return [{ match_id: 6, id: "m_aaaaaa", status: "not_started", revision: 1, home_internal_id: 2, away_internal_id: 3 }];
     return [];
   };
   const route = createMatchDetailRoute(read);

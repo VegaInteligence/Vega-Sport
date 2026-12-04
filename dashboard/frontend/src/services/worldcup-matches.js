@@ -28,7 +28,11 @@ export function useWorldCupIndex(edition, enabled = true) {
 /** An archived edition's matches, each with its page's key when the index holds the match of that day and teams. */
 export function withWorldCupKeys(matches, index) {
   const pages = (index || []).map((m) => ({ id: m.key, date: m.date, home: { name: m.home }, away: { name: m.away } }));
-  return attachNativeMatches(matches, pages, sameNationalTeam);
+  const attached = attachNativeMatches(matches, pages, sameNationalTeam);
+  return attached.map((row, i) => {
+    const existing = matches?.[i]?.id;
+    return existing && /^m_/.test(String(existing)) ? { ...row, id: existing } : row;
+  });
 }
 
 export const minuteLabel = (event) => `${event.minute}${event.stoppage ? "+" + event.stoppage : ""}’`;

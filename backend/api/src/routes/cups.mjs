@@ -68,16 +68,19 @@ function ownSides(r) {
   return Object.keys(sides).length ? { sides } : {};
 }
 
+/** Public match id for a cup row when RDS already holds collected details (GH #376 / VI-198). */
+const collectedId = (r) => (r.detail_collected && r.match_public_id ? { id: r.match_public_id } : {});
+
 /** A row of main's catalogue tables (the source's CSV line), from typed facts; a fixture with its forecast. */
 export function tableRow(r, f) {
   const row = { gw: text(r.gw), away: r.away, date: r.date ?? "", home: r.home, time: "" };
-  if (r.status !== "finished") return { ...row, ...(f && { forecast: forecastOf(f) }), ...ownSides(r) };
+  if (r.status !== "finished") return { ...row, ...(f && { forecast: forecastOf(f) }), ...ownSides(r), ...collectedId(r) };
   const sides = {};
   for (const side of ["home", "away"])
     for (const k of ["shots", "target", "fouls", "corners", "yellow", "red", "corners_1h", "corners_2h"]) sides[`${side}_${k}`] = text(r[`${side}_${k}`]);
   return {
     ...row, source: "", ft_away: text(r.away_score), ft_home: text(r.home_score), ht_away: text(r.away_score_ht), ht_home: text(r.home_score_ht),
-    ft_result: outcome(r.home_score, r.away_score), ht_result: outcome(r.home_score_ht, r.away_score_ht), goal_minutes: "", ...sides, ...ownSides(r),
+    ft_result: outcome(r.home_score, r.away_score), ht_result: outcome(r.home_score_ht, r.away_score_ht), goal_minutes: "", ...sides, ...ownSides(r), ...collectedId(r),
   };
 }
 
@@ -127,6 +130,7 @@ const openCupMatch = (m) => {
   const awarded = m.status === "awarded";
   const score = awarded ? {} : periodsOf(m);
   return {
+    ...collectedId(m),
     ...(m.round != null && { round: m.round }),
     ...(m.group_name != null && { group: m.group_name }),
     ...(m.match_number != null && { num: m.match_number }),
@@ -155,6 +159,7 @@ const openLigaMatch = (competition, season) => (m) => {
   const finished = m.status === "finished";
   const periods = finished && competition === "germany-cup" && ["2025/2026", "2026/2027"].includes(season) ? periodsOf(m) : {};
   return {
+    ...collectedId(m),
     key: `openliga:${m.key}`, date: m.date ?? "", home: m.home, away: m.away, homeId: m.home_key, awayId: m.away_key,
     ...ownSides(m),
     score: finished ? pair(m.home_score, m.away_score) : null,
@@ -169,11 +174,13 @@ const openLigaMatch = (competition, season) => (m) => {
 
 // A tournament of the other confederations (International Results): no league or group, its neutral grounds.
 const tournamentMatch = (competition) => (m) => ({
+  ...collectedId(m),
   key: `${competition}:${m.key}`, date: m.date ?? "", home: m.home, away: m.away, homeId: m.home_key, awayId: m.away_key,
   score: pair(m.home_score, m.away_score), status: "finished", neutral: m.is_neutral,
 });
 
 const nationsMatch = (m) => ({
+  ...collectedId(m),
   key: `nations:${m.key}`, date: m.date ?? "", home: m.home, away: m.away, homeId: m.home_key, awayId: m.away_key,
   score: pair(m.home_score, m.away_score), status: "finished",
   league: m.group_name?.[0] ?? null, group: m.group_name ? Number(m.group_name.slice(1)) : null, round: m.round ?? "",

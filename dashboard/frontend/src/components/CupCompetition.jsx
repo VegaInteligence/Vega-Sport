@@ -10,7 +10,7 @@ import { cupEditionTable, cupTable } from "../services/catalog-client.js";
 import { useResource } from "../services/resources.js";
 import { editionArtworkUrl } from "../services/competition-artwork.js";
 import { competitionCountryLabel } from "../services/competition-selector.js";
-import { normalizeOpenCup, normalizeRoundSides, normalizeSupplementalCup, filterCupMatches, resultsAsOpenCup, leagueTable, numberedCupRounds, groupTables, scorerLines } from "../services/cup-matches.js";
+import { normalizeOpenCup, normalizeRoundSides, normalizeSupplementalCup, filterCupMatches, resultsAsOpenCup, leagueTable, numberedCupRounds, groupTables, scorerLines, cupMatchHref } from "../services/cup-matches.js";
 import { combineCupLegs, knockoutStage } from "../services/knockout-bracket.js";
 import { cupWorkerSnapshot } from "../services/cup-worker-client.js";
 import { NATIONAL_CUP_ARCHIVES, GERMAN_CUP_FOLDER, isGermanCupSeason } from "../services/cup-archives.js";
@@ -231,7 +231,7 @@ export default function CupCompetition({ competition, initialSeason, name = comp
   const f = useFootball();
   const archivedWorldCup = competition.sourceKey === "world-cup-history";
   const pages = useWorldCupIndex(String(season), archivedWorldCup);
-  const hrefForMatch = archivedWorldCup ? (key) => f.href("/matchs/", { cdm: key }) : undefined;
+  const hrefForMatch = (key) => cupMatchHref(f?.href, key, { archivedWorldCup });
   const withPages = (matches) => (archivedWorldCup && pages.value?.length ? withWorldCupKeys(matches, pages.value) : matches);
   function pickSeason(next) {
     const other = (editions || []).find((edition) => edition.season === next && edition.id !== competition.id);

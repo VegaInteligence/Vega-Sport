@@ -163,6 +163,9 @@ REFS = {
 # 199 (GH #374 / VI-197) adds online covering expression index matches_season_utc_day on core.matches and three
 # read-only base-table views (api.home_match_meta, api.home_graded_appearances, api.home_player_names); no new
 # table, no column of core.matches or agg.power_runs.
+# 200 (GH #376 / VI-198) adds read-only api.match_detail_fixtures view, appends match_public_id & detail_collected
+# to api.cup_matches / api.cup_table_rows, and updates api.nation_matches(integer) to mark collected cup matches;
+# strictly online views/function, no new table, no column of core.matches or agg.power_runs.
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
@@ -178,7 +181,7 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "191_site_speed_optimisations.sql", "192_worker_optimisations.sql",
                     "193_player_merges.sql", "194_match_forecast_log.sql", "195_zero_duplicate_redirects.sql",
                     "196_perf_bdd_worker_api.sql", "197_phase2_player_ownership_and_redirects.sql",
-                    "198_reep_link_ledger.sql", "199_home_read_performance.sql")
+                    "198_reep_link_ledger.sql", "199_home_read_performance.sql", "200_cup_match_details.sql")
 
 
 class Refusal(RuntimeError):

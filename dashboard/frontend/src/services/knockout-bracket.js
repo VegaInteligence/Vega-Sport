@@ -238,13 +238,14 @@ export function combineCupLegs(matches) {
     const [first, second] = [...rows].sort(dateOrder);
     if (!first.date || !second.date || first.date === second.date || teamName(first.home) !== teamName(second.away) || teamName(first.away) !== teamName(second.home)) continue;
     const legs = [first, second].map((match, index) => ({
+      ...(match.id && { id: match.id }),
       date: match.date, home: match.home, away: match.away, status: match.status,
       score: match.score ? (index === 1 ? [match.score[1], match.score[0]] : match.score) : null,
     }));
     const complete = legs.every((leg) => leg.status === "finished" && leg.score);
     const score = complete ? legs.reduce((sum, leg) => [sum[0] + leg.score[0], sum[1] + leg.score[1]], [0, 0]) : null;
     const penalties = second.penalties ? [second.penalties[1], second.penalties[0]] : null;
-    replacements.set(first.key, { ...first, score, penalties, legs, status: complete ? "finished" : "scheduled" });
+    replacements.set(first.key, { ...first, id: null, score, penalties, legs, status: complete ? "finished" : "scheduled" });
     omitted.add(second.key);
   }
   return (matches || []).flatMap((match) => omitted.has(match.key) ? [] : [replacements.get(match.key) || match]);

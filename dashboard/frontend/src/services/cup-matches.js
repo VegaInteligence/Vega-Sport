@@ -139,7 +139,7 @@ export function normalizeSupplementalCup(results, fixtures) {
     const day = validDay(row.date) ? row.date : "";
     keys.add(identity(day, home, away));
     const roundName = String(row.round_name || row.round || row.stage || "").trim();
-    completed.push({ key: "result:" + index, date: day, home, away, score, roundName, round: readableRound(roundName), status: "finished", gw: String(row.gw ?? "").trim(), ...ownSides(row) });
+    completed.push({ key: "result:" + index, ...(row.id && { id: row.id }), date: day, home, away, score, roundName, round: readableRound(roundName), status: "finished", gw: String(row.gw ?? "").trim(), ...ownSides(row) });
   }
   const scheduled = [];
   for (const [index, row] of (fixtures || []).entries()) {
@@ -149,16 +149,24 @@ export function normalizeSupplementalCup(results, fixtures) {
     if (keys.has(identity(day, home, away))) continue;
     const roundName = String(row.round_name || row.round || row.stage || "").trim();
     const forecast = matchForecast(row.forecast);
-    scheduled.push({ key: "fixture:" + index, date: day, home, away, score: null, roundName, round: readableRound(roundName), status: "scheduled", gw: String(row.gw ?? "").trim(), ...(forecast && { forecast }), ...ownSides(row) });
+    scheduled.push({ key: "fixture:" + index, ...(row.id && { id: row.id }), date: day, home, away, score: null, roundName, round: readableRound(roundName), status: "scheduled", gw: String(row.gw ?? "").trim(), ...(forecast && { forecast }), ...ownSides(row) });
   }
   return [...completed, ...scheduled];
 }
 
 /** The results-v1 matches of International Results in the open-cups shape normalizeOpenCup reads. */
 export function resultsAsOpenCup(matches) {
-  // International Results' scorers (§57) go through untouched.
-  return (matches || []).map((match) => ({ date: match.date, team1: match.home, team2: match.away, round: match.round || "", score: Array.isArray(match.score) ? { ft: match.score } : undefined,
+  // International Results' scorers (§57) and RDS match ids (GH #376) go through untouched.
+  return (matches || []).map((match) => ({ ...(match.id && { id: match.id }), date: match.date, team1: match.home, team2: match.away, round: match.round || "", score: Array.isArray(match.score) ? { ft: match.score } : undefined,
     ...(match.scorers && { scorers: match.scorers }) }));
+}
+
+/** Route a cup match key to its page: RDS m_* ids open the standard match sheet; archived World Cup keys keep ?cdm=. */
+export function cupMatchHref(href, key, { archivedWorldCup = false } = {}) {
+  const value = String(key || "").trim();
+  if (!value || typeof href !== "function") return null;
+  if (/^m_/.test(value)) return href("/matchs/", { id: value });
+  return archivedWorldCup ? href("/matchs/", { cdm: value }) : null;
 }
 
 export function normalizeRoundSides(matches) {

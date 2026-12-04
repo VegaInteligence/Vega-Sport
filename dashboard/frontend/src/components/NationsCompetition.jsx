@@ -6,6 +6,8 @@ import EditionHeader, { useEditionPage } from "./EditionHeader.jsx";
 import { CupMatchList } from "./CupCompetition.jsx";
 import KnockoutBracket from "./KnockoutBracket.jsx";
 import { useResource } from "../services/resources.js";
+import { useFootball } from "../hooks/FootballContext.jsx";
+import { cupMatchHref } from "../services/cup-matches.js";
 import { cupWorkerSnapshot } from "../services/cup-worker-client.js";
 import { nationsStandings } from "../services/nations-standings.js";
 import NationalFlag from "./NationalFlag.jsx";
@@ -80,7 +82,9 @@ function Projection({ projection, league }) {
   </>;
 }
 export default function NationsCompetition({ competition }) {
+  const f = useFootball();
   const { t, td } = useI18n();
+  const hrefForMatch = (key) => cupMatchHref(f?.href, key);
   const titled = useEditionPage();
   const [league, setLeague] = useState("A"), [view, setView] = useState("standings"), [status, setStatus] = useState("finished"), [query, setQuery] = useState(""), [page, setPage] = useState(1);
   const leagueA = useResource("nations-league-a:2026/2027", () => cupWorkerSnapshot("openligadb", "nations-league", "2026/2027", "/api/openligadb?competition=nations-league&season=2026%2F2027"), league === "A");
@@ -102,6 +106,6 @@ export default function NationsCompetition({ competition }) {
       <><Segments label={t("calendar.matchesViewAria")} value={status} onChange={(next) => { setStatus(next); setPage(1); }} items={[["finished", t("calendar.results")], ["scheduled", t("calendar.upcoming")], ["all", t("ui.allMasculine")]]} /><label className="home-settings-search"><Icon name="search" /><input type="search" aria-label={t("nations.searchPlaceholder")} placeholder={td("comp.nations.searchPlaceholder")} value={query} onChange={(event) => { setQuery(event.target.value); setPage(1); }} /></label></>
     </div>}
     {league !== "A" && <p className="cup-source">{td("comp.nations.otherLeaguesNote")}</p>}
-    <AsyncState resource={resource}>{(value) => { const matches = league === "A" ? value.matches : value.matches.filter((match) => match.league === league); return shown === "projection" ? <Projection projection={projection} league={league} /> : shown === "standings" ? <Groups matches={matches} /> : shown === "matches" ? <CupMatchList matches={matches} status={status} query={query} page={page} onPage={setPage} nationalTeams season="2026/2027" /> : <KnockoutBracket matches={matches} nationalTeams season="2026/2027" />; }}</AsyncState>
+    <AsyncState resource={resource}>{(value) => { const matches = league === "A" ? value.matches : value.matches.filter((match) => match.league === league); return shown === "projection" ? <Projection projection={projection} league={league} /> : shown === "standings" ? <Groups matches={matches} /> : shown === "matches" ? <CupMatchList matches={matches} hrefForMatch={hrefForMatch} status={status} query={query} page={page} onPage={setPage} nationalTeams season="2026/2027" /> : <KnockoutBracket matches={matches} hrefForMatch={hrefForMatch} nationalTeams season="2026/2027" />; }}</AsyncState>
   </Card></>;
 }
