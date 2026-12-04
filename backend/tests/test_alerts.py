@@ -42,6 +42,7 @@ Failure modes, and what is expected:
 """
 import json
 import math
+import operator
 import re
 import shutil
 import subprocess
@@ -656,12 +657,17 @@ class AlarmsOfGH204Test(unittest.TestCase):
 
     def test_GH340_database_swap_usage_alarm_and_dashboard_metric(self):
         alarm = alarm_named(self.alerts, "vega-v2-db-high-swap")
+        # GH364 / VI-195: 60-minute trailing average > 512 MiB (1 of 1) eliminates normal db.t4g.medium paging noise
+        # and modulo-5 sliding phase flaps while catching sustained chronic swap storms under the same logical ID.
         self.assertEqual(
             (prop(alarm, "Namespace"), prop(alarm, "MetricName"), prop(alarm, "Statistic"),
              prop(alarm, "Period"), prop(alarm, "EvaluationPeriods"), prop(alarm, "DatapointsToAlarm"),
              prop(alarm, "Threshold"), prop(alarm, "ComparisonOperator"), prop(alarm, "TreatMissingData")),
-            ("AWS/RDS", "SwapUsage", "Average", "300", "3", "3", "268435456", "GreaterThanThreshold", "notBreaching"),
+            ("AWS/RDS", "SwapUsage", "Average", "3600", "1", "1", "536870912", "GreaterThanThreshold", "notBreaching"),
         )
+        self.assertEqual(alarms(self.alerts).get("DatabaseHighSwapAlarm"), alarm)
+        self.assertIn("512 MiB", prop(alarm, "AlarmDescription"))
+        self.assertIn("60-minute", prop(alarm, "AlarmDescription"))
         self.assertIn("{Name: DBInstanceIdentifier, Value: vega-football-db-postgres}", alarm)
         self.assertEqual(prop(alarm, "AlarmActions"), "[!Ref Topic]")
         self.assertEqual(prop(alarm, "OKActions"), "[!Ref Topic]")
@@ -682,6 +688,148 @@ class AlarmsOfGH204Test(unittest.TestCase):
             self.assertIn(needle, block)
         grants = one(r"^  DeployGrants: \{Value: '(\d+)'\}$", self.roles, "the deployed grants version")
         self.assertIn(f'[ "$(output vega-v2-deploy-roles DeployGrants)" = {grants} ]', self.deploy)
+
+
+MIB = 1024 ** 2
+COMPARE = {"GreaterThanThreshold": operator.gt, "GreaterThanOrEqualToThreshold": operator.ge,
+           "LessThanThreshold": operator.lt, "LessThanOrEqualToThreshold": operator.le}
+STAT_AGG = {"Average": lambda xs: sum(xs) / len(xs), "Minimum": min, "Maximum": max, "Sum": sum}
+# Synthetic 1-minute SwapUsage readings, in bytes. PEAK matches the 1,264 MiB GH #340 storm peak.
+CALM_MIB = 150
+CALM_120M = [CALM_MIB * MIB] * 120
+PEAK = 1264 * MIB
+
+
+def alarm_transitions_1m(alarm, minute_values):
+    """Exact 1-minute CloudWatch sliding-window evaluator for standard-resolution alarms (Period >= 60,
+    Period * EvaluationPeriods <= 86400). At every minute t, CloudWatch buckets the trailing EvaluationPeriods
+    disjoint windows of width Period seconds and enters ALARM when at least DatapointsToAlarm breach Threshold."""
+    period_s = int(prop(alarm, "Period"))
+    assert period_s >= 60 and period_s % 60 == 0, f"expected whole-minute Period >= 60, got {period_s}"
+    period_m = period_s // 60
+    n = int(prop(alarm, "EvaluationPeriods"))
+    m = int(prop(alarm, "DatapointsToAlarm") or n)
+    assert period_s * n <= 86400, f"evaluation span {period_s * n}s exceeds 24h (switches CloudWatch off 1-min cadence)"
+    cmp_fn = COMPARE[prop(alarm, "ComparisonOperator")]
+    agg_fn = STAT_AGG[prop(alarm, "Statistic")]
+    threshold = float(prop(alarm, "Threshold"))
+
+    span = period_m * n
+    assert len(minute_values) >= span, "series shorter than evaluation span"
+    # Scenario opens on a calm window starting in OK.
+    init_breaches = sum(
+        1 for k in range(n)
+        if cmp_fn(agg_fn(minute_values[span - (k + 1) * period_m:span - k * period_m]), threshold)
+    )
+    assert init_breaches < m, "a scenario opens on a calm baseline: the alarm must start in OK"
+
+    state, transitions = "OK", []
+    for end in range(span, len(minute_values) + 1):
+        breaches = sum(
+            1 for k in range(n)
+            if cmp_fn(agg_fn(minute_values[end - (k + 1) * period_m:end - k * period_m]), threshold)
+        )
+        now = "ALARM" if breaches >= m else "OK"
+        if now != state:
+            transitions.append((end, now))
+            state = now
+    return transitions
+
+
+def alarm_emails(alarm, minute_values):
+    return [state for _, state in alarm_transitions_1m(alarm, minute_values)]
+
+
+class HighSwapEmailsTest(unittest.TestCase):
+    """GH364 / VI-195: 1-minute CloudWatch sliding-window verification against live production failure modes.
+    Failure modes FM-1..FM-9 and expected emails were documented first in
+    docs/audits/2026-12-02/preuves/gh364-db-high-swap-repeats/EVIDENCE.md. Each scenario opens on 120 calm minutes."""
+
+    def setUp(self):
+        self.alerts = text(ALERTS)
+        self.alarm = alarm_named(self.alerts, "vega-v2-db-high-swap")
+        self.exact = int(prop(self.alarm, "Threshold"))
+
+    def check(self, *cases):
+        for name, minutes, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(alarm_emails(self.alarm, CALM_120M + minutes), expected)
+
+    def test_GH364_a_normal_t4g_medium_baseline_oscillation_sends_nothing(self):
+        # FM-1: routine 240-350 MiB Linux page-cache oscillation (as seen on Dec 4 morning & calm Nov 23-24).
+        osc = [(240 + (i % 10) * 12) * MIB for i in range(120)] + CALM_120M
+        self.check(("2h 240-350 MiB oscillation", osc, []))
+
+    def test_GH364_b_modulo_five_sliding_phase_dip_around_256_mib_sends_nothing(self):
+        # FM-2: Dec 2 05:45-06:15 UTC / Dec 4 pattern — 300-420 MiB with brief 5m dip to 224 MiB that caused
+        # modulo-5 flapping under 3/3 and 3/4 x 5m @ 256 MiB.
+        episode = (
+            [320 * MIB] * 10
+            + [420 * MIB] * 5
+            + [224 * MIB] * 5
+            + [380 * MIB] * 15
+            + [250 * MIB] * 5
+            + [310 * MIB] * 15
+            + CALM_120M
+        )
+        self.check(("Dec 2/4 modulo-5 phase dip episode", episode, []))
+
+    def test_GH364_c_transient_heavy_batch_burst_sends_nothing(self):
+        # FM-3: short 30-minute heavy batch job spiking to 850 MiB then returning to normal.
+        self.check(
+            ("20m batch at 850 MiB", [850 * MIB] * 20 + CALM_120M, []),
+            ("30m batch at 850 MiB", [850 * MIB] * 30 + CALM_120M, []),
+        )
+
+    def test_GH364_d_sustained_chronic_swap_alerts_once_despite_brief_dips(self):
+        # FM-4: sustained chronic swap with a 10-minute dip to 200 MiB mid-incident sends 1 ALARM and 1 OK, no flaps.
+        sustained_600 = [600 * MIB] * 65 + [200 * MIB] * 10 + [600 * MIB] * 30 + CALM_120M
+        sustained_900 = [900 * MIB] * 45 + [200 * MIB] * 10 + [900 * MIB] * 45 + CALM_120M
+        self.check(
+            ("sustained 600 MiB with 10m dip", sustained_600, ["ALARM", "OK"]),
+            ("sustained 900 MiB with 10m dip", sustained_900, ["ALARM", "OK"]),
+        )
+
+    def test_GH364_e_catastrophic_gh340_storm_alerts_within_20_minutes(self):
+        # FM-5: sudden GH #340-scale 1,264 MiB storm triggers ALARM within 20 minutes and recovers once calm.
+        transitions = alarm_transitions_1m(self.alarm, CALM_120M + [PEAK] * 60 + CALM_120M)
+        self.assertEqual([state for _, state in transitions], ["ALARM", "OK"])
+        detect_min = transitions[0][0] - len(CALM_120M)
+        self.assertLessEqual(detect_min, 20, f"expected detection <= 20 min, got {detect_min} min")
+
+    def test_GH364_f_recovery_and_second_distinct_incident_both_alert(self):
+        # FM-6: two separate 45-minute 900 MiB incidents 2 hours apart both alert and recover cleanly.
+        two_incidents = [900 * MIB] * 45 + CALM_120M + [900 * MIB] * 45 + CALM_120M
+        self.check(("two distinct 900 MiB incidents", two_incidents, ["ALARM", "OK", "ALARM", "OK"]))
+
+    def test_GH364_g_exact_threshold_boundary_is_strictly_greater(self):
+        # FM-7: GreaterThanThreshold — exact 512 MiB does not alert; 512 MiB + 1 byte for a full window does.
+        self.check(
+            ("exact 512 MiB for 90m", [512 * MIB] * 90 + CALM_120M, []),
+            ("512 MiB + 1 byte for 60m", [512 * MIB + 1] * 60, ["ALARM"]),
+            ("512 MiB + 1 byte for 59m only", [512 * MIB + 1] * 59, []),
+        )
+        self.assertEqual(self.exact, 512 * MIB)
+
+    def test_GH364_h_slow_noisy_ramp_sends_single_alarm_and_ok(self):
+        # FM-8: deterministic slow ramp 100 -> 700 -> 100 MiB over 4h with +/-35 MiB 1-min jitter.
+        jitter = [((i * 37) % 71 - 35) for i in range(240)]
+        ramp = (
+            [int((100 + 600 * (t / 120) + jitter[t]) * MIB) for t in range(120)]
+            + [int((700 - 600 * (t / 120) + jitter[120 + t]) * MIB) for t in range(120)]
+            + CALM_120M
+        )
+        self.check(("4h noisy ramp 100->700->100 MiB", ramp, ["ALARM", "OK"]))
+
+    def test_GH364_i_the_low_memory_alarm_keeps_its_own_settings(self):
+        # FM-9: DatabaseLowMemoryAlarm stays completely unchanged.
+        memory = alarm_named(self.alerts, "vega-v2-db-low-memory")
+        self.assertEqual(
+            (prop(memory, "MetricName"), prop(memory, "Statistic"), prop(memory, "Period"), prop(memory, "EvaluationPeriods"),
+             prop(memory, "DatapointsToAlarm"), prop(memory, "Threshold"), prop(memory, "ComparisonOperator"),
+             prop(memory, "TreatMissingData"), prop(memory, "AlarmActions"), prop(memory, "OKActions")),
+            ("FreeableMemory", "Minimum", "300", "3", None, "314572800", "LessThanThreshold", "notBreaching",
+             "[!Ref Topic]", "[!Ref Topic]"))
 
 
 if __name__ == "__main__":
