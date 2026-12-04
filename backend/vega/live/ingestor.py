@@ -68,6 +68,7 @@ ROLLOVER_GRACE_DEFAULT = 210.0
 ROLLOVER_READY_POLL_SECONDS = 2.0
 ROLLOVER_READY_TTL_SECONDS = 20.0
 ROLLOVER_CLAIM_EXTENSION_SECONDS = 75.0
+_CONFIRMED_ROLLOVER_STOP_REASONS = frozenset(("task_def_changed", "schedule_disabled", "exposure_disabled"))
 SCHEDULE_MAX_CONSECUTIVE_ERRORS = 3
 SCHEDULE_MAX_ERROR_SECONDS = 90.0
 PLAYER_POS_TTL = 900.0  # 15 minutes
@@ -3114,7 +3115,24 @@ def main(
     own_td = None
     if wait_rollover:
         _build_guard()
-        own_td = getattr(guard, "_initial_td_id", None) or _ecs_task_definition_id()
+        if guard is not None and hasattr(guard, "_initial_td_id"):
+            own_td = guard._initial_td_id
+        else:
+            own_td = _ecs_task_definition_id()
+
+    def _reset_guard_transient(g):
+        if hasattr(g, "_last_check"):
+            g._last_check = None
+        if hasattr(g, "_consecutive_errors"):
+            g._consecutive_errors = 0
+        if hasattr(g, "_error_since"):
+            g._error_since = None
+        if hasattr(g, "_metadata_errors"):
+            g._metadata_errors = 0
+
+    def _guard_needs_td_confirm(g):
+        return g is not None and bool(getattr(g, "schedule_name", True)) and hasattr(g, "last_observed_td_id")
+
     rollover_wait_s = max(0.0, float(environ.get("V2_LIVE_ROLLOVER_WAIT_SECONDS", "90"))) if wait_rollover else 0.0
     rollover_poll_s = max(0.02, float(environ.get("V2_LIVE_ROLLOVER_POLL_SECONDS", "2.0")))
     rollover_grace_s = max(0.0, float(environ.get("V2_LIVE_ROLLOVER_GRACE_SECONDS", str(ROLLOVER_GRACE_DEFAULT))))
@@ -3128,27 +3146,127 @@ def main(
     last_lease_err = None
     start_now = _now()
     acquired_now = start_now
+    granted_lease_until = None
     leased = False
+
+    def _maybe_extend_for_claim():
+        """At lease_deadline, conditionally clear unclaimed sentinel; extend deadline (+75 s) if claimed or ambiguous (R6-P1-4 / R7-P1-4 / R15-R2-P2-C)."""
+        nonlocal extended_for_claim, ambiguous_claim, confirmed_claimant, lease_deadline
+        if extended_for_claim or rollover_claim_ext_s <= 0 or not hasattr(store, "clear_rollover_ready"):
+            return False
+        cleared = None
+        clear_err = None
+        try:
+            cleared = store.clear_rollover_ready(owner, force=False)
+        except TypeError:
+            try:
+                cleared = store.clear_rollover_ready(owner)
+            except Exception as err:
+                clear_err = err
+        except Exception as err:
+            clear_err = err
+        if clear_err is not None:
+            extended_for_claim = True
+            ambiguous_claim = True
+            confirmed_claimant = None
+            lease_deadline = time.monotonic() + rollover_claim_ext_s
+            print(
+                f"live owner={owner} outcome=rollover_claim_wait_extended reason=ambiguous_clear error={type(clear_err).__name__} extend_s={int(round(rollover_claim_ext_s))}",
+                flush=True,
+            )
+            return True
+        if cleared is False and hasattr(store, "get_rollover_ready"):
+            read_err = None
+            try:
+                cur_ready = store.get_rollover_ready()
+            except Exception as err:
+                cur_ready = None
+                read_err = err
+            if read_err is not None or (
+                isinstance(cur_ready, dict) and cur_ready.get("ready_owner") == owner and cur_ready.get("claimed_by")
+            ):
+                extended_for_claim = True
+                ambiguous_claim = read_err is not None
+                confirmed_claimant = None if ambiguous_claim else cur_ready.get("claimed_by")
+                lease_deadline = time.monotonic() + rollover_claim_ext_s
+                inc = confirmed_claimant or "unknown"
+                print(
+                    f"live owner={owner} outcome=rollover_claim_wait_extended incumbent={inc} extend_s={int(round(rollover_claim_ext_s))}",
+                    flush=True,
+                )
+                return True
+        return False
+
+    def _release_post_lease_abort():
+        nonlocal leased, last_lease_err
+        leased = False
+        rel_err = None
+        try:
+            try:
+                store.release_lease(INGESTOR, owner, now=_now().timestamp())
+            except TypeError:
+                store.release_lease(INGESTOR, owner)
+        except Exception as err:
+            rel_err = err
+        if rel_err is not None:
+            confirmed_free = False
+            if hasattr(store, "get_state"):
+                try:
+                    cur_lease = store.get_state(INGESTOR)
+                except Exception:
+                    confirmed_free = False
+                else:
+                    confirmed_free = not (
+                        isinstance(cur_lease, dict)
+                        and cur_lease.get("lease_owner") == owner
+                        and float(cur_lease.get("lease_until") or 0) > _now().timestamp()
+                    )
+            if not confirmed_free:
+                last_lease_err = rel_err
+
     try:
         while not stop_requested[0]:
             start_now = _now()
-            # R13-P2-2 / R14-P2-1: abort wait_rollover immediately without signaling readiness or acquiring lease if our task
-            # definition is already stale or the schedule is disabled; after a transient GetSchedule error where
-            # last_observed_td_id is still unconfirmed, retry GetSchedule on the next tick without signaling or leasing!
+            # R13-P2-2 / R14-P2-1 / R15-P2-1 / R15-P2-2 / R15-R2-P2-C:
+            # - Abort wait_rollover immediately ONLY on confirmed stop reasons (task_def_changed, schedule_disabled, exposure_disabled).
+            # - Treat transient startup check/metadata errors (schedule_check_failed, schedule_metadata_failed) as retryable
+            #   within lease_deadline (resetting transient counters + _last_check = None) without signaling or leasing,
+            #   routing lease_deadline timeout through conditional-clear / claimed-handoff extension if already claimed.
+            # - When guard has a configured schedule_name and last_observed_td_id, require BOTH confirmed own_td AND
+            #   own_td == guard.last_observed_td_id before signaling readiness or calling store.lease()!
             if wait_rollover and guard is not None:
                 guard_reason = guard.check(start_now)
-                own_td = getattr(guard, "_initial_td_id", None) or own_td
-                if guard_reason:
+                if hasattr(guard, "_initial_td_id") and guard._initial_td_id:
+                    own_td = guard._initial_td_id
+                if guard_reason in _CONFIRMED_ROLLOVER_STOP_REASONS:
                     rollover_guard_stop = guard_reason
                     print(f"live owner={owner} outcome=rollover_aborted reason={guard_reason}", flush=True)
                     break
-                if getattr(guard, "schedule_name", True) and hasattr(guard, "last_observed_td_id") and not guard.last_observed_td_id:
-                    if hasattr(guard, "_last_check"):
-                        guard._last_check = None
+                if guard_reason:
+                    _reset_guard_transient(guard)
                     if time.monotonic() >= lease_deadline:
+                        if _maybe_extend_for_claim():
+                            time.sleep(min(rollover_poll_s, max(0.0, lease_deadline - time.monotonic())))
+                            continue
                         break
                     time.sleep(min(rollover_poll_s, max(0.0, lease_deadline - time.monotonic())))
                     continue
+                if _guard_needs_td_confirm(guard):
+                    obs_td = guard.last_observed_td_id
+                    if own_td and obs_td and own_td != obs_td:
+                        rollover_guard_stop = "task_def_changed"
+                        print(f"live owner={owner} outcome=rollover_aborted reason=task_def_changed", flush=True)
+                        break
+                    if not own_td or not obs_td:
+                        if hasattr(guard, "_last_check"):
+                            guard._last_check = None
+                        if time.monotonic() >= lease_deadline:
+                            if _maybe_extend_for_claim():
+                                time.sleep(min(rollover_poll_s, max(0.0, lease_deadline - time.monotonic())))
+                                continue
+                            break
+                        time.sleep(min(rollover_poll_s, max(0.0, lease_deadline - time.monotonic())))
+                        continue
             # R5-P2-2 / R9-P1-3 / R10-P2-1 / R13-P2-2: cap logical valid_until to min(ROLLOVER_READY_TTL_SECONDS, rem_wait) in
             # BOTH initial and extended heartbeat phases (with integer TTL expires_at = ceil(valid_until)) and stamp ready_task_def!
             if wait_rollover:
@@ -3201,19 +3319,21 @@ def main(
                                 )
                         except Exception as err:
                             print(f"live owner={owner} outcome=rollover_claim_refresh_error error={type(err).__name__}", flush=True)
+            lease_until_req = (start_now + LEASE).timestamp()
             if wait_rollover:
                 # R7-P1-4(c) / R8-P1-6 / R10-P1-5: transient store error on lease() records last_lease_err; an ordinary
                 # wait-loop False (e.g. TransactionConflictException) MUST NOT erase last_lease_err!
                 try:
-                    got_lease = bool(store.lease(INGESTOR, owner, (start_now + LEASE).timestamp(), start_now.timestamp()))
+                    got_lease = bool(store.lease(INGESTOR, owner, lease_until_req, start_now.timestamp()))
                 except Exception as err:
                     last_lease_err = err
                     print(f"live owner={owner} outcome=rollover_lease_error error={type(err).__name__}", flush=True)
                     got_lease = False
             else:
-                got_lease = bool(store.lease(INGESTOR, owner, (start_now + LEASE).timestamp(), start_now.timestamp()))
+                got_lease = bool(store.lease(INGESTOR, owner, lease_until_req, start_now.timestamp()))
             if got_lease:
                 acquired_now = _now()
+                granted_lease_until = lease_until_req
                 leased = True
                 ambiguous_claim = False
                 last_lease_err = None
@@ -3221,53 +3341,9 @@ def main(
             if not wait_rollover:
                 break
             if time.monotonic() >= lease_deadline:
-                # R6-P1-4 / R7-P1-4(c): 2-phase mutual exclusion! Conditionally delete unclaimed sentinel;
-                # if already claimed by an incumbent shutting down for us OR if clear/read raises an ambiguous
-                # transient error, extend wait deadline (+75 s) instead of force-deleting & exiting 0!
-                if not extended_for_claim and rollover_claim_ext_s > 0 and hasattr(store, "clear_rollover_ready"):
-                    cleared = None
-                    clear_err = None
-                    try:
-                        cleared = store.clear_rollover_ready(owner, force=False)
-                    except TypeError:
-                        try:
-                            cleared = store.clear_rollover_ready(owner)
-                        except Exception as err:
-                            clear_err = err
-                    except Exception as err:
-                        clear_err = err
-                    if clear_err is not None:
-                        extended_for_claim = True
-                        ambiguous_claim = True
-                        confirmed_claimant = None
-                        lease_deadline = time.monotonic() + rollover_claim_ext_s
-                        print(
-                            f"live owner={owner} outcome=rollover_claim_wait_extended reason=ambiguous_clear error={type(clear_err).__name__} extend_s={int(round(rollover_claim_ext_s))}",
-                            flush=True,
-                        )
-                        time.sleep(min(rollover_poll_s, max(0.0, lease_deadline - time.monotonic())))
-                        continue
-                    if cleared is False and hasattr(store, "get_rollover_ready"):
-                        read_err = None
-                        try:
-                            cur_ready = store.get_rollover_ready()
-                        except Exception as err:
-                            cur_ready = None
-                            read_err = err
-                        if read_err is not None or (
-                            isinstance(cur_ready, dict) and cur_ready.get("ready_owner") == owner and cur_ready.get("claimed_by")
-                        ):
-                            extended_for_claim = True
-                            ambiguous_claim = read_err is not None
-                            confirmed_claimant = None if ambiguous_claim else cur_ready.get("claimed_by")
-                            lease_deadline = time.monotonic() + rollover_claim_ext_s
-                            inc = confirmed_claimant or "unknown"
-                            print(
-                                f"live owner={owner} outcome=rollover_claim_wait_extended incumbent={inc} extend_s={int(round(rollover_claim_ext_s))}",
-                                flush=True,
-                            )
-                            time.sleep(min(rollover_poll_s, max(0.0, lease_deadline - time.monotonic())))
-                            continue
+                if _maybe_extend_for_claim():
+                    time.sleep(min(rollover_poll_s, max(0.0, lease_deadline - time.monotonic())))
+                    continue
                 break
             time.sleep(min(rollover_poll_s, max(0.0, lease_deadline - time.monotonic())))
         # R8-P1-6 / R9-P1-4: if rollover wait ended after a store.lease() error (e.g. lost ACK on final attempt),
@@ -3278,20 +3354,22 @@ def main(
             abort_wait = stop_requested[0] or bool(rollover_guard_stop)
             if not abort_wait:
                 confirm_now = _now()
+                confirm_until = (confirm_now + LEASE).timestamp()
                 confirm_err = None
                 confirm_ok = False
                 try:
                     try:
                         confirm_ok = bool(
-                            store.lease(INGESTOR, owner, (confirm_now + LEASE).timestamp(), confirm_now.timestamp(), retry_conflict=True)
+                            store.lease(INGESTOR, owner, confirm_until, confirm_now.timestamp(), retry_conflict=True)
                         )
                     except TypeError:
-                        confirm_ok = bool(store.lease(INGESTOR, owner, (confirm_now + LEASE).timestamp(), confirm_now.timestamp()))
+                        confirm_ok = bool(store.lease(INGESTOR, owner, confirm_until, confirm_now.timestamp()))
                 except Exception as err:
                     confirm_err = err
                     confirm_ok = False
                 if confirm_ok:
                     acquired_now = _now()
+                    granted_lease_until = confirm_until
                     leased = True
                     ambiguous_claim = False
                     last_lease_err = None
@@ -3308,6 +3386,7 @@ def main(
                                 and float(cur_lease.get("lease_until") or 0) > _now().timestamp()
                             ):
                                 acquired_now = _now()
+                                granted_lease_until = float(cur_lease.get("lease_until") or 0)
                                 leased = True
                                 ambiguous_claim = False
                                 last_lease_err = None
@@ -3345,6 +3424,61 @@ def main(
                         f"live owner={owner} outcome=rollover_lease_unresolved error={type(last_lease_err).__name__}",
                         flush=True,
                     )
+        # R15-P2-1 / R15-R2-P2-B: immediately AFTER store.lease() succeeds in wait_rollover, force a fresh guard recheck
+        # (guarded by ownership cleanup in finally if guard.check() raises, resampling stop_requested[0] immediately after
+        # guard.check(), and verifying actual granted_lease_until > _now()) before clearing readiness or starting DB init!
+        if wait_rollover and leased and guard is not None and getattr(guard, "schedule_name", True):
+            post_lease_deadline = min(lease_deadline, time.monotonic() + LEASE_RENEW_INTERVAL)
+            post_lease_confirmed = False
+            try:
+                while True:
+                    if stop_requested[0]:
+                        rollover_guard_stop = "signal"
+                        break
+                    if granted_lease_until is not None and _now().timestamp() >= granted_lease_until:
+                        rollover_guard_stop = "rollover_post_lease_expired"
+                        print(f"live owner={owner} outcome=rollover_aborted_post_lease reason={rollover_guard_stop}", flush=True)
+                        break
+                    if hasattr(guard, "_last_check"):
+                        guard._last_check = None
+                    post_reason = guard.check(_now())
+                    if stop_requested[0]:
+                        rollover_guard_stop = "signal"
+                        break
+                    if granted_lease_until is not None and _now().timestamp() >= granted_lease_until:
+                        rollover_guard_stop = "rollover_post_lease_expired"
+                        print(f"live owner={owner} outcome=rollover_aborted_post_lease reason={rollover_guard_stop}", flush=True)
+                        break
+                    if hasattr(guard, "_initial_td_id") and guard._initial_td_id:
+                        own_td = guard._initial_td_id
+                    if post_reason in _CONFIRMED_ROLLOVER_STOP_REASONS:
+                        rollover_guard_stop = post_reason
+                        print(f"live owner={owner} outcome=rollover_aborted_post_lease reason={post_reason}", flush=True)
+                        break
+                    fresh_ok = getattr(guard, "_last_check_fresh", True)
+                    if not post_reason and fresh_ok:
+                        if _guard_needs_td_confirm(guard):
+                            obs_td = guard.last_observed_td_id
+                            if own_td and obs_td and own_td == obs_td:
+                                post_lease_confirmed = True
+                                break
+                            if own_td and obs_td and own_td != obs_td:
+                                rollover_guard_stop = "task_def_changed"
+                                print(f"live owner={owner} outcome=rollover_aborted_post_lease reason=task_def_changed", flush=True)
+                                break
+                        else:
+                            post_lease_confirmed = True
+                            break
+                    if post_reason:
+                        _reset_guard_transient(guard)
+                    if time.monotonic() >= post_lease_deadline:
+                        rollover_guard_stop = post_reason or "rollover_post_lease_unconfirmed"
+                        print(f"live owner={owner} outcome=rollover_aborted_post_lease reason={rollover_guard_stop}", flush=True)
+                        break
+                    time.sleep(min(rollover_poll_s, max(0.0, post_lease_deadline - time.monotonic())))
+            finally:
+                if leased and not post_lease_confirmed:
+                    _release_post_lease_abort()
     finally:
         # R7-P1-4(c) / R13-P2-2: only run force=True cleanup when leased, stop_requested, guard-aborted, or cleanly resolved!
         if wait_rollover and hasattr(store, "clear_rollover_ready") and (leased or stop_requested[0] or rollover_guard_stop or not ambiguous_claim):
