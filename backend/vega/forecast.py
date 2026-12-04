@@ -1187,9 +1187,10 @@ MIN_LEAGUE = 8  # clubs: a table of fewer is no league to project
 # phase is projected like a league, then their bracket (simulate_cup).
 LEAGUE_PHASE_CUPS = ("l_0bfbkO", "l_38d9HA", "l_2WZ2tt")  # Champions League, Europa League, Conference League
 LEAGUE_PHASE_FROM = 2024  # the first season of the format
-LEAGUE_PHASE_MATCHES = 8  # league-phase matches of each club
+LEAGUE_PHASE_MATCHES = 8  # default league-phase matches of each club (UCL & UEL; UECL is 6)
+LEAGUE_PHASE_MATCHES_BY_CUP = {"l_0bfbkO": 8, "l_38d9HA": 8, "l_2WZ2tt": 6}
 PHASES = """
-SELECT cs.id FROM core.competition_seasons cs
+SELECT cs.id, p.provider_key FROM core.competition_seasons cs
 JOIN core.provider_ids p ON p.entity_type = 'competition' AND p.entity_id = cs.competition_id AND p.provider = 'pitchapi'
 WHERE cs.season_id = %s AND cs.season_id >= %s AND cs.cup_key IS NULL AND cs.archive_key IS NULL AND p.provider_key = ANY(%s)"""
 # The knockout matches of those editions, in order: (edition, round, home, away, finished?, home
@@ -1198,7 +1199,7 @@ KNOCKOUT = """
 SELECT m.competition_season_id, r.name, m.home_team_id, m.away_team_id, m.status = 'finished',
   m.home_score, m.away_score, m.home_penalty_score, m.away_penalty_score
 FROM core.matches m JOIN core.rounds r ON r.id = m.round_id
-WHERE m.competition_season_id = ANY(%s) AND r.stage IS DISTINCT FROM 'regular'
+WHERE m.competition_season_id = ANY(%s) AND r.stage NOT IN ('regular', 'qualifying')
   AND m.home_team_id IS NOT NULL AND m.away_team_id IS NOT NULL
 ORDER BY coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC') NULLS LAST, m.id"""
 
@@ -1290,13 +1291,15 @@ def _leagues(rows, held=frozenset(), phases=frozenset()):
             coming[edition].append((kickoff is None, kickoff or 0, order, home, away))
             continue
         ledgers[edition][how] += 1
+    phase_caps = phases if isinstance(phases, dict) else {ed: LEAGUE_PHASE_MATCHES for ed in phases}
     for edition, games in coming.items():
-        # A league phase holds LEAGUE_PHASE_MATCHES matches a club: a knockout match listed
-        # before its round is set reads as regular, and is not replayed as one of the phase.
+        # A league phase holds LEAGUE_PHASE_MATCHES (8 for UCL/UEL, 6 for UECL) matches a club:
+        # a knockout match listed before its round is set reads as regular, and is not replayed as one of the phase.
         count = {team: entry[3] for team, entry in tables[edition].items()}
-        for *_, home, away in sorted(games) if edition in phases else games:
-            if edition in phases:
-                if max(count.get(home, 0), count.get(away, 0)) >= LEAGUE_PHASE_MATCHES:
+        cap = phase_caps.get(edition, LEAGUE_PHASE_MATCHES)
+        for *_, home, away in sorted(games) if edition in phase_caps else games:
+            if edition in phase_caps:
+                if max(count.get(home, 0), count.get(away, 0)) >= cap:
                     ledgers[edition]["outside"] += 1
                     continue
                 count[home] = count.get(home, 0) + 1
@@ -1376,7 +1379,10 @@ def refresh(conn, season):
 
     held = open_league_matches(conn, season)
     with conn.transaction():
-        phases = {r[0] for r in conn.execute(PHASES, (season, LEAGUE_PHASE_FROM, list(LEAGUE_PHASE_CUPS))).fetchall()}
+        phases = {
+            r[0]: LEAGUE_PHASE_MATCHES_BY_CUP.get(r[1], LEAGUE_PHASE_MATCHES)
+            for r in conn.execute(PHASES, (season, LEAGUE_PHASE_FROM, list(LEAGUE_PHASE_CUPS))).fetchall()
+        }
         brackets = knockout_state(conn.execute(KNOCKOUT, (sorted(phases),)).fetchall()) if phases else {}
         cup_rows = conn.execute(CUP_MATCHES, (season,)).fetchall()
         nations_rows = conn.execute(NATIONS_MATCHES, (season,)).fetchall()

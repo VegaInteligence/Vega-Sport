@@ -1324,7 +1324,7 @@ SELECT s.match_id, s.player_id, s.season_id AS edition, s.team_id, s.minutes_pla
   s.passes_into_final_third, a.progressive_passes, a.progressive_carries, s.dribbles_succeeded, s.dribbles_total,
   s.tackles, s.interceptions, s.recoveries, s.clearances, s.shot_blocks, s.duels_won, s.duels_lost,
   s.aerials_won, s.aerials_total, s.dribbled_past, s.errors_led_to_goal, s.accurate_passes, s.accurate_passes_total,
-  s.dispossessed, s.touches, s.goals_prevented, s.high_claims, s.punches, s.sweeper_actions, s.long_balls_accurate, s.long_balls_total
+  s.dispossessed, s.touches, s.saves, s.goals_prevented, s.high_claims, s.punches, s.sweeper_actions, s.long_balls_accurate, s.long_balls_total
 FROM core.player_match_stats s
 JOIN core.matches m ON m.id = s.match_id AND m.season_id = s.season_id AND m.status = 'finished'
 JOIN core.competition_seasons cs ON cs.id = m.competition_season_id AND cs.archive_key IS NULL AND cs.cup_key IS NULL
@@ -1465,6 +1465,18 @@ def slot_minutes(rows, top=None):
     return minutes, slot_role
 
 
+def has_keeper_evidence(row):
+    """True when a player-match carries genuine goalkeeper metrics (never a 0.0 sentinel)."""
+    gp = row.get("goals_prevented")
+    return (
+        (gp is not None and gp != 0.0)
+        or (row.get("saves") or 0) > 0
+        or (row.get("high_claims") or 0) > 0
+        or (row.get("punches") or 0) > 0
+        or (row.get("sweeper_actions") or 0) > 0
+    )
+
+
 def assign_roles(rows, year_minutes=None):
     """The role of each player-match: its slot's, else the player's most played role. `year_minutes`: each player's
     slot minutes over the award year (slot_minutes), for rows that are not the whole year (one match, §69)."""
@@ -1482,7 +1494,7 @@ def assign_roles(rows, year_minutes=None):
                 role = max(sorted(played), key=lambda x: played[x])
             else:
                 role = LINE_DEFAULT.get(pos)
-            if role is None and r.get("goals_prevented") is not None:
+            if role is None and has_keeper_evidence(r):
                 role = "goalkeeper"
         r["role"] = role
     return [r for r in rows if r["role"]]

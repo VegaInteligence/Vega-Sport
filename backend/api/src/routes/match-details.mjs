@@ -86,7 +86,7 @@ const PLAYERS_BODY_SQL = `SELECT
       ON g.edition_season=r.season_id AND g.match_key=r.match_id AND g.player_id=r.player_public_id
     WHERE r.season_id=$1 AND r.match_id=$2
   ) r), '[]'::json) AS rows,
-  coalesce((SELECT json_agg(json_build_object('player_id', l.player_id, 'is_starter', l.is_starter, 'lineup_order', l.lineup_order))
+  coalesce((SELECT json_agg(json_build_object('player_id', l.player_id, 'is_starter', l.is_starter, 'lineup_order', l.lineup_order, 'position_id', l.position_id))
     FROM api.match_lineup_player_rows l WHERE l.season_id=$1 AND l.match_id=$2), '[]'::json) AS lineup`;
 
 const PLAYERS_DISPLAY_FINISHED_SQL = `SELECT
@@ -96,7 +96,7 @@ const PLAYERS_DISPLAY_FINISHED_SQL = `SELECT
       ON g.edition_season=r.season_id AND g.match_key=r.match_id AND g.player_id=r.player_public_id
     WHERE r.season_id=$1 AND r.match_id=$2
   ) r), '[]'::json) AS rows,
-  coalesce((SELECT json_agg(json_build_object('player_id', l.player_id, 'is_starter', l.is_starter, 'lineup_order', l.lineup_order))
+  coalesce((SELECT json_agg(json_build_object('player_id', l.player_id, 'is_starter', l.is_starter, 'lineup_order', l.lineup_order, 'position_id', l.position_id))
     FROM api.match_lineup_player_rows l WHERE l.season_id=$1 AND l.match_id=$2), '[]'::json) AS lineup,
   coalesce((SELECT json_agg(row_to_json(a)) FROM (
     SELECT a.player_id,${displayColumns} FROM api.player_appearances a
@@ -107,7 +107,7 @@ const PLAYERS_DISPLAY_FINISHED_SQL = `SELECT
 
 const HALVES_BODY_SQL = `SELECT
   coalesce((SELECT json_agg(row_to_json(r)) FROM api.match_player_half_rows r WHERE r.season_id=$1 AND r.match_id=$2), '[]'::json) AS rows,
-  coalesce((SELECT json_agg(json_build_object('player_id', l.player_id, 'is_starter', l.is_starter, 'lineup_order', l.lineup_order))
+  coalesce((SELECT json_agg(json_build_object('player_id', l.player_id, 'is_starter', l.is_starter, 'lineup_order', l.lineup_order, 'position_id', l.position_id))
     FROM api.match_lineup_player_rows l WHERE l.season_id=$1 AND l.match_id=$2), '[]'::json) AS lineup`;
 
 const H2H_BODY_SQL = `SELECT h.*,
@@ -125,6 +125,21 @@ const reals = (names) => (row) => {
   for (const name of names) row[name] = float(row[name]);
   return row;
 };
+
+function withLineupPositions(rows, lineup) {
+  if (!lineup?.length) return rows;
+  const posByPlayer = new Map();
+  for (const p of lineup) if (p.position_id != null) posByPlayer.set(p.player_id, p.position_id);
+  if (!posByPlayer.size) return rows;
+  // Prefer lineup_players.position_id over player_match_stats.position_id (matching power.py),
+  // except never let PitchAPI's fallback sub code 0 override an explicit outfield position_id.
+  return rows.map((row) => {
+    const lpPos = posByPlayer.get(row.player_public_id);
+    if (lpPos == null) return row;
+    if (lpPos === 0 && row.position_id != null && row.position_id !== 0 && row.position_id !== 11) return row;
+    return row.position_id === lpPos ? row : { ...row, position_id: lpPos };
+  });
+}
 
 function mergeDisplayPlayerRows(rows, appearances, carries) {
   const published = byPlayer(appearances);
@@ -181,13 +196,16 @@ async function body(read, f, suffix, params) {
       // SHOWN, rankings.mjs GRADE_MINUTES, api.player_appearances; FAILURE_MODES §38).
       if (suffix === "/players/display" && f.status === "finished") {
         const [{ rows, lineup, appearances, carries }] = await read(PLAYERS_DISPLAY_FINISHED_SQL, [...at, f.advanced_players === "ok"]);
-        return F.playersBody(mergeDisplayPlayerRows(remapTeam(f, rows, "team_public_id"), appearances, carries), F.playerOrder(f, lineup));
+        return F.playersBody(
+          withLineupPositions(mergeDisplayPlayerRows(remapTeam(f, rows, "team_public_id"), appearances, carries), lineup),
+          F.playerOrder(f, lineup),
+        );
       }
       const [{ rows, lineup }] = await read(suffix === "/players/halves" ? HALVES_BODY_SQL : PLAYERS_BODY_SQL, at);
       const mapped = remapTeam(f, rows, "team_public_id");
       const order = F.playerOrder(f, lineup);
       if (suffix === "/players/halves") return F.halvesBody(f.id, mapped, order);
-      return F.playersBody(mapped, order);
+      return F.playersBody(withLineupPositions(mapped, lineup), order);
     }
     case "/momentum":
       return F.momentumBody(f.id, await read(`SELECT * FROM api.match_momentum_rows ${where} ORDER BY minute`, at));

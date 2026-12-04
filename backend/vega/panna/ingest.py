@@ -18,6 +18,7 @@ from .catalog import (
     OPTA_OUTFIELD_ZERO_COLS,
     OPTA_PLAYER_STATS_HEADER,
     OPTA_POSITION_ID,
+    OPTA_SUB_POSITION_ID,
     OPTA_TO_PLAYER_STATS,
     camel_to_snake,
     infer_opta_shot_period,
@@ -795,7 +796,11 @@ def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[
                 if key not in lineups_rows:
                     coach_id = _resolve_coach(conn, r["team_official_json"], attempt_coaches)
                     lineups_rows[key] = (r["season_id"], r["vega_match_id"], r["vega_team_id"], r["side"], True, coach_id)
-                pos_id = OPTA_POSITION_ID.get((r["position"] or "").lower())
+                pos_raw = (r["position"] or "").lower()
+                sub_pos_raw = (r["sub_position"] or "").lower()
+                pos_id = OPTA_POSITION_ID.get(pos_raw)
+                if pos_id is None and pos_raw == "substitute" and sub_pos_raw:
+                    pos_id = OPTA_SUB_POSITION_ID.get(sub_pos_raw)
                 lp_rows.append((
                     r["season_id"], r["vega_match_id"], r["vega_team_id"], vpid,
                     r["is_starter"], r["shirt_number"], pos_id, r["captain"], r["formation_place"],
@@ -2629,6 +2634,15 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
 
     # PN-36: Global Pass 1 reconciles all players across all competitions before writing any stat row.
     pmap = _reconcile_players_two_pass(conn, pf, match_map, team_map, bio_map, country_cache, reep_index=reep_index)
+    # Include both PitchAPI-annotated GKs (core.players.position_id) and Opta-only GKs who started at slot 11.
+    gk_player_ids = {
+        int(r[0])
+        for r in conn.execute(
+            """SELECT id FROM core.players WHERE position_id IN (0, 11)
+               UNION
+               SELECT DISTINCT player_id FROM core.lineup_players WHERE position_id = 11"""
+        ).fetchall()
+    }
     pms_items = list(OPTA_TO_PLAYER_STATS.items())
 
     total_rows = 0
@@ -2660,8 +2674,21 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
             live_pairs = _lock_and_verify_current_opta_matches(
                 conn, {(omid, vmid) for _i, omid, vmid, _s, _t, _p in elig},
             )
+            live_sm = sorted({(sid, vmid) for _i, omid, vmid, sid, _t, _p in elig if (omid, vmid) in live_pairs})
+            lp_pos_map: dict[tuple[int, int, int], int] = {}
+            if live_sm:
+                for s_id, m_id, p_id, lp_pos in conn.execute(
+                    """SELECT lp.season_id, lp.match_id, lp.player_id, lp.position_id
+                       FROM core.lineup_players lp
+                       JOIN unnest(%s::smallint[], %s::integer[]) AS k(sid, mid)
+                         ON lp.season_id = k.sid AND lp.match_id = k.mid
+                       WHERE lp.position_id IS NOT NULL""",
+                    ([s for s, _ in live_sm], [m for _, m in live_sm]),
+                ).fetchall():
+                    lp_pos_map[(int(s_id), int(m_id), int(p_id))] = int(lp_pos)
             pms_rows = []
             pms_pos_mins: dict[tuple[int, int, int], int] = {}
+            non_gk_keys: set[tuple[int, int, int]] = set()
             extra_rows = []
             adv_rows = []
             pms_touched = set()
@@ -2676,7 +2703,11 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
                 vpid = pmap.get(opid)
                 if not vpid:
                     continue
-                pos_id = OPTA_POSITION_ID.get((safe_str(cols_["position"][i]) or "").lower()) if "position" in cols_ else None
+                pos_raw = (safe_str(cols_["position"][i]) or "").lower() if "position" in cols_ else ""
+                sub_pos_raw = (safe_str(cols_["sub_position"][i]) or "").lower() if "sub_position" in cols_ else ""
+                pos_id = OPTA_POSITION_ID.get(pos_raw)
+                if pos_id is None and pos_raw == "substitute" and sub_pos_raw:
+                    pos_id = OPTA_SUB_POSITION_ID.get(sub_pos_raw)
                 g = lambda name: safe_smallint(cols_[name][i]) if name in cols_ else None
 
                 mins_played = g("minsPlayed")
@@ -2685,16 +2716,40 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
                 if (mins_played is None or mins_played <= 0) and touches is None:
                     continue
                 is_measured = bool(mins_played and mins_played > 0 and touches is not None)
-                is_gk = pos_id == 11
+                lp_pos = lp_pos_map.get((sid, vmid, vpid))
+                # Never let PitchAPI's occasional unknown-line sub code 0 override an explicit Opta outfield position.
+                if lp_pos == 0 and pos_id is not None and pos_id not in (0, 11):
+                    eff_pos = pos_id
+                else:
+                    eff_pos = lp_pos if lp_pos is not None else pos_id
+                has_pos_gk_action = any(
+                    (g(oc) or 0) > 0
+                    for oc in ("saves", "savedIbox", "divingSave", "totalHighClaim", "punches", "accurateKeeperSweeper", "penaltySave")
+                )
+                is_gk = (
+                    (eff_pos == 11)
+                    or (pos_id in (0, 11))
+                    or has_pos_gk_action
+                    or (eff_pos == 0 and (vpid in gk_player_ids or pos_id is None))
+                    or (eff_pos is None and vpid in gk_player_ids)
+                )
 
-                # PN-38: Fill Opta's sparse omitted NULL counting stats to 0 for active measured appearances
+                # PN-38 + GH #379: Fill Opta's sparse omitted NULL counting stats to 0 for active measured appearances,
+                # and never copy Opta's outfield team goalsConceded or GK columns onto non-GK rows.
                 mapped = []
                 for opta_col, target_col in pms_items:
+                    if target_col in OPTA_GK_ZERO_COLS and not is_gk:
+                        mapped.append(None)
+                        continue
                     val = g(opta_col)
                     if val is None and is_measured:
                         if target_col in OPTA_OUTFIELD_ZERO_COLS or (is_gk and target_col in OPTA_GK_ZERO_COLS):
                             val = 0
                     mapped.append(val)
+                if not is_gk:
+                    non_gk_keys.add((sid, vmid, vpid))
+                else:
+                    non_gk_keys.discard((sid, vmid, vpid))
 
                 total_cross = g("totalCross")
                 if total_cross is None and is_measured:
@@ -2805,6 +2860,59 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
                 coalesce_update=True,
                 preserve_cols={"position_id"},
             )
+            # GH #379: Self-heal any pre-existing polluted GK columns on Opta-owned non-GK rows during re-runs.
+            if non_gk_keys:
+                sorted_ngk = sorted(non_gk_keys)
+                conn.execute(
+                    """UPDATE core.player_match_stats s
+                       SET saves = NULL,
+                           saves_inside_box = NULL,
+                           diving_saves = NULL,
+                           high_claims = NULL,
+                           punches = NULL,
+                           sweeper_actions = NULL,
+                           goals_conceded = NULL,
+                           penalties_saved = NULL,
+                           updated_at = now()
+                       FROM unnest(%s::smallint[], %s::integer[], %s::integer[]) AS u(sid, mid, pid)
+                       WHERE s.season_id = u.sid
+                         AND s.match_id = u.mid
+                         AND s.player_id = u.pid
+                         AND NOT EXISTS (
+                           SELECT 1 FROM core.provider_ids pa
+                           WHERE pa.entity_type = 'match' AND pa.provider = 'pitchapi'
+                             AND pa.is_current AND pa.entity_id = s.match_id
+                         )
+                         AND coalesce(s.saves, 0) = 0
+                         AND coalesce(s.saves_inside_box, 0) = 0
+                         AND coalesce(s.diving_saves, 0) = 0
+                         AND coalesce(s.high_claims, 0) = 0
+                         AND coalesce(s.punches, 0) = 0
+                         AND coalesce(s.sweeper_actions, 0) = 0
+                         AND coalesce(s.penalties_saved, 0) = 0
+                         AND coalesce(s.shootout_penalties_saved, 0) = 0
+                         AND coalesce(s.xgot_faced, 0) = 0
+                         AND coalesce(s.goals_prevented, 0) = 0
+                         AND NOT EXISTS (
+                           SELECT 1 FROM core.shots sh
+                           WHERE sh.season_id = s.season_id AND sh.match_id = s.match_id AND sh.keeper_id = s.player_id
+                         )
+                         AND (
+                           s.goals_conceded IS NOT NULL
+                           OR s.saves IS NOT NULL
+                           OR s.saves_inside_box IS NOT NULL
+                           OR s.diving_saves IS NOT NULL
+                           OR s.high_claims IS NOT NULL
+                           OR s.punches IS NOT NULL
+                           OR s.sweeper_actions IS NOT NULL
+                           OR s.penalties_saved IS NOT NULL
+                         )""",
+                    (
+                        [k[0] for k in sorted_ngk],
+                        [k[1] for k in sorted_ngk],
+                        [k[2] for k in sorted_ngk],
+                    ),
+                )
             if extra_pairs and extra_rows:
                 _copy_upsert(
                     conn, "opta_player_match_extra",
@@ -3046,19 +3154,95 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
                     ) as copy:
                         for sid_, vmid_, _vtid, vpid_, xg_, npxg_, xgot_, xa_, gsaa_, xgot_f_ in pms_patch:
                             copy.write_row((sid_, vmid_, vpid_, xg_, npxg_, xgot_, xa_, gsaa_, xgot_f_))
-                    # PN-39 + Codex #310: UPDATE ONLY existing played core.player_match_stats rows (never insert phantom bench rows).
+                    # PN-39 + Codex #310 + GH #379: UPDATE ONLY existing played core.player_match_stats rows (never insert phantom bench rows).
                     # Refresh revised Opta metrics on Opta-owned matches; preserve calibrated non-NULL PitchAPI metrics on PitchAPI matches.
+                    # Never write Opta's 0.0 goals_prevented / xgot_faced sentinels onto outfield players.
                     cur.execute(
                         """UPDATE core.player_match_stats t
                            SET xg = CASE WHEN v.opta_owned THEN coalesce(v.xg, t.xg) ELSE coalesce(t.xg, v.xg) END,
                                npxg = CASE WHEN v.opta_owned THEN coalesce(v.npxg, t.npxg) ELSE coalesce(t.npxg, v.npxg) END,
                                xgot = CASE WHEN v.opta_owned THEN coalesce(v.xgot, t.xgot) ELSE coalesce(t.xgot, v.xgot) END,
                                xa = CASE WHEN v.opta_owned THEN coalesce(v.xa, t.xa) ELSE coalesce(t.xa, v.xa) END,
-                               goals_prevented = CASE WHEN v.opta_owned THEN coalesce(v.goals_prevented, t.goals_prevented) ELSE coalesce(t.goals_prevented, v.goals_prevented) END,
-                               xgot_faced = CASE WHEN v.opta_owned THEN coalesce(v.xgot_faced, t.xgot_faced) ELSE coalesce(t.xgot_faced, v.xgot_faced) END,
+                               goals_prevented = CASE
+                                 WHEN (
+                                   v.is_gk_row
+                                   OR coalesce(t.saves, 0) > 0
+                                   OR coalesce(t.diving_saves, 0) > 0
+                                   OR coalesce(t.high_claims, 0) > 0
+                                   OR coalesce(t.punches, 0) > 0
+                                   OR coalesce(t.saves_inside_box, 0) > 0
+                                   OR coalesce(t.sweeper_actions, 0) > 0
+                                   OR coalesce(t.penalties_saved, 0) > 0
+                                   OR coalesce(t.shootout_penalties_saved, 0) > 0
+                                   OR coalesce(v.xgot_faced, 0) > 0
+                                   OR coalesce(v.goals_prevented, 0) <> 0
+                                 ) THEN CASE WHEN v.opta_owned THEN coalesce(v.goals_prevented, t.goals_prevented) ELSE coalesce(t.goals_prevented, v.goals_prevented) END
+                                 WHEN v.opta_owned
+                                   AND coalesce(t.saves, 0) = 0
+                                   AND coalesce(t.diving_saves, 0) = 0
+                                   AND coalesce(t.high_claims, 0) = 0
+                                   AND coalesce(t.punches, 0) = 0
+                                   AND coalesce(t.saves_inside_box, 0) = 0
+                                   AND coalesce(t.sweeper_actions, 0) = 0
+                                   AND coalesce(t.penalties_saved, 0) = 0
+                                   AND coalesce(t.shootout_penalties_saved, 0) = 0
+                                   AND coalesce(t.xgot_faced, 0) = 0
+                                   AND coalesce(t.goals_prevented, 0) = 0
+                                 THEN NULL
+                                 ELSE t.goals_prevented
+                               END,
+                               xgot_faced = CASE
+                                 WHEN (
+                                   v.is_gk_row
+                                   OR coalesce(t.saves, 0) > 0
+                                   OR coalesce(t.diving_saves, 0) > 0
+                                   OR coalesce(t.high_claims, 0) > 0
+                                   OR coalesce(t.punches, 0) > 0
+                                   OR coalesce(t.saves_inside_box, 0) > 0
+                                   OR coalesce(t.sweeper_actions, 0) > 0
+                                   OR coalesce(t.penalties_saved, 0) > 0
+                                   OR coalesce(t.shootout_penalties_saved, 0) > 0
+                                   OR coalesce(v.xgot_faced, 0) > 0
+                                   OR coalesce(v.goals_prevented, 0) <> 0
+                                 ) THEN CASE WHEN v.opta_owned THEN coalesce(v.xgot_faced, t.xgot_faced) ELSE coalesce(t.xgot_faced, v.xgot_faced) END
+                                 WHEN v.opta_owned
+                                   AND coalesce(t.saves, 0) = 0
+                                   AND coalesce(t.diving_saves, 0) = 0
+                                   AND coalesce(t.high_claims, 0) = 0
+                                   AND coalesce(t.punches, 0) = 0
+                                   AND coalesce(t.saves_inside_box, 0) = 0
+                                   AND coalesce(t.sweeper_actions, 0) = 0
+                                   AND coalesce(t.penalties_saved, 0) = 0
+                                   AND coalesce(t.shootout_penalties_saved, 0) = 0
+                                   AND coalesce(t.xgot_faced, 0) = 0
+                                   AND coalesce(t.goals_prevented, 0) = 0
+                                 THEN NULL
+                                 ELSE t.xgot_faced
+                               END,
                                updated_at = now()
                            FROM (
                              SELECT d.*,
+                                    (
+                                      coalesce(lp.position_id, -1) = 11
+                                      OR coalesce(pms0.position_id, -1) = 11
+                                      OR lower(coalesce(old.position, '')) = 'goalkeeper'
+                                      OR lower(coalesce(old.sub_position, '')) = 'goalkeeper'
+                                      OR (
+                                        coalesce(lp.position_id, pms0.position_id, -1) = 0
+                                        AND NOT (pms0.position_id IS NOT NULL AND pms0.position_id NOT IN (0, 11))
+                                        AND NOT (pl.position_id IS NOT NULL AND pl.position_id NOT IN (0, 11))
+                                      )
+                                      OR (
+                                        coalesce(lp.position_id, pms0.position_id) IS NULL
+                                        AND (
+                                          coalesce(pl.position_id, -1) IN (0, 11)
+                                          OR EXISTS (
+                                            SELECT 1 FROM core.lineup_players lp2
+                                            WHERE lp2.player_id = d.player_id AND lp2.position_id = 11
+                                          )
+                                        )
+                                      )
+                                    ) AS is_gk_row,
                                     (fp.provider = 'opta' AND NOT EXISTS (
                                       SELECT 1 FROM core.provider_ids pa
                                       WHERE pa.entity_type = 'match' AND pa.provider = 'pitchapi'
@@ -3069,8 +3253,16 @@ def load_xmetrics(conn, path: Path) -> tuple[int, int]:
                                FROM pg_temp._panna_xm_pms
                                ORDER BY season_id, match_id, player_id, _stage_ord DESC
                              ) d
+                             JOIN core.player_match_stats pms0
+                               ON pms0.season_id = d.season_id AND pms0.match_id = d.match_id AND pms0.player_id = d.player_id
                              LEFT JOIN ops.family_provenance fp
                                ON fp.match_id = d.match_id AND fp.family = 'player_stats'
+                             LEFT JOIN core.lineup_players lp
+                               ON lp.season_id = d.season_id AND lp.match_id = d.match_id AND lp.player_id = d.player_id
+                             LEFT JOIN core.opta_lineup_details old
+                               ON old.season_id = d.season_id AND old.match_id = d.match_id AND old.player_id = d.player_id
+                             LEFT JOIN core.players pl
+                               ON pl.id = d.player_id
                            ) v
                            WHERE t.season_id = v.season_id
                              AND t.match_id = v.match_id
