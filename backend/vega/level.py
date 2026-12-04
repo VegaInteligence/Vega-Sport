@@ -288,7 +288,7 @@ def judge(rows, main, faced):
         player, role, pos = r["player_id"], r["role"], r["position_id"]
         slot = bool(pos and pos > 3)
         if role == GOALKEEPER and main.get(player) not in (None, GOALKEEPER):
-            if pos == 11 or r.get("goals_prevented") is not None:
+            if pos == 11 or power.has_keeper_evidence(r):
                 continue
             role, slot = main[player], False
         if role == "winger":

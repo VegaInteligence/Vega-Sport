@@ -1850,11 +1850,63 @@ def reconcile_matches(
             tid = team_merged[tid]
         return tid
 
-    # Preload competition_seasons & venues/referees
-    editions = {
-        (cid, sid): eid
-        for eid, cid, sid in conn.execute("SELECT id, competition_id, season_id FROM core.competition_seasons")
+    # Preload competition_seasons, UEFA club competitions (for summer qualifying isolation, GH #379), & venues/referees
+    editions: dict[tuple[int, int], int] = {}
+    ed_comp_id: dict[int, int] = {}
+    for eid, cid, sid in conn.execute("SELECT id, competition_id, season_id FROM core.competition_seasons"):
+        editions[(cid, sid)] = eid
+        ed_comp_id[eid] = cid
+    uefa_comp_ids: set[int] = {
+        int(r[0])
+        for r in conn.execute(
+            """SELECT DISTINCT entity_id
+               FROM core.provider_ids
+               WHERE entity_type = 'competition'
+                 AND (
+                   (provider = 'pitchapi' AND provider_key IN ('l_0bfbkO', 'l_38d9HA', 'l_2WZ2tt'))
+                   OR (provider = 'opta' AND provider_key IN ('UCL', 'UEL', 'Conference_League'))
+                 )"""
+        ).fetchall()
     }
+    qual_round_cache: dict[int, int] = {}
+
+    def _is_uefa_summer_qualifying(edition_id: int | None, match_sid: int | None, match_day: date | None) -> bool:
+        return bool(
+            edition_id is not None
+            and match_sid is not None
+            and match_sid >= 2021
+            and match_day is not None
+            and ed_comp_id.get(edition_id) in uefa_comp_ids
+            and date(match_sid, 6, 1) <= match_day < date(match_sid, 9, 5)
+        )
+
+    def _qualifying_round_id(edition_id: int) -> int:
+        cached = qual_round_cache.get(edition_id)
+        if cached is not None:
+            return cached
+        existing = conn.execute(
+            "SELECT id FROM core.rounds WHERE competition_season_id = %s AND name = 'Qualifying' AND stage = 'qualifying'",
+            (edition_id,),
+        ).fetchone()
+        if existing:
+            qual_round_cache[edition_id] = int(existing[0])
+            return int(existing[0])
+        rid_q = conn.execute(
+            """INSERT INTO core.rounds(competition_season_id, name, seq, stage)
+               VALUES (%s, 'Qualifying', 0, 'qualifying')
+               ON CONFLICT (competition_season_id, name) DO UPDATE
+               SET stage = 'qualifying', updated_at = now()
+               WHERE core.rounds.stage IS DISTINCT FROM 'qualifying'
+               RETURNING id""",
+            (edition_id,),
+        ).fetchone()
+        if rid_q is None:
+            rid_q = conn.execute(
+                "SELECT id FROM core.rounds WHERE competition_season_id = %s AND name = 'Qualifying'",
+                (edition_id,),
+            ).fetchone()
+        qual_round_cache[edition_id] = int(rid_q[0])
+        return int(rid_q[0])
     venue_cache: dict[str, int] = dict(
         conn.execute(
             "SELECT provider_key, entity_id FROM core.provider_ids WHERE entity_type='venue' AND provider='opta' AND is_current"
@@ -1903,6 +1955,7 @@ def reconcile_matches(
                 (comp_id, sid, fx["season_raw"] or f"{sid}/{sid + 1}"),
             ).fetchone()[0]
             editions[ed_key] = ed_id
+            ed_comp_id[ed_id] = comp_id
         ed_id = editions[ed_key]
         slot_keys.add(ed_id)
         prepared.append({
@@ -2480,6 +2533,11 @@ def reconcile_matches(
             final_as = cur[3] if preserve_aet_score else (eff_as if eff_as is not None else cur[3])
             final_h90 = (cur[15] if cur[15] is not None else eff_hs) if preserve_aet_score else cur[15]
             final_a90 = (cur[16] if cur[16] is not None else eff_as) if preserve_aet_score else cur[16]
+            final_round_id = (
+                _qualifying_round_id(cur[10])
+                if (cur[14] is None and vega_mid not in pitch_mids and _is_uefa_summer_qualifying(cur[10], cur[11], new_day))
+                else cur[14]
+            )
             new_vals = (
                 eff_status,
                 new_day,
@@ -2492,7 +2550,7 @@ def reconcile_matches(
                 att if att is not None else cur[8],
                 eff_source,
             )
-            if new_vals != cur[:10] or final_h90 != cur[15] or final_a90 != cur[16]:
+            if new_vals != cur[:10] or final_h90 != cur[15] or final_a90 != cur[16] or final_round_id != cur[14]:
                 updates.append((
                     eff_status, eff_status, eff_status,
                     new_day, final_hs, final_as,
@@ -2505,12 +2563,13 @@ def reconcile_matches(
                     final_h90, final_a90,
                     new_day, new_day,
                     eff_status,
+                    final_round_id,
                     vega_mid,
                 ))
                 if new_day is not None and new_day != cur[1] and eff_status in unplayed_statuses:
                     rescheduled_watch_updates.append((new_day, vega_mid))
                 existing_rows[vega_mid] = (
-                    *new_vals, cur[10], cur[11], cur[12], cur[13], cur[14],
+                    *new_vals, cur[10], cur[11], cur[12], cur[13], final_round_id,
                     final_h90, final_a90, cur[17], cur[18], cur[19], cur[20],
                 )
                 stats["updated"] += 1
@@ -2524,7 +2583,8 @@ def reconcile_matches(
             team_seasons_pairs.add((cur[12] or htid, cur[10]))
             team_seasons_pairs.add((cur[13] or atid, cur[10]))
         else:
-            inserts.append((ed_id, sid, mday, status, htid, atid, hs, as_, hs_ht, as_ht, vid, rid, att, status))
+            ins_round_id = _qualifying_round_id(ed_id) if _is_uefa_summer_qualifying(ed_id, sid, mday) else None
+            inserts.append((ed_id, sid, ins_round_id, mday, status, htid, atid, hs, as_, hs_ht, as_ht, vid, rid, att, status))
             insert_opta_keys.append((opta_mid, sid, ed_id, htid, atid, mday, hs, as_, status))
 
     # Flush bulk updates, bulk inserts (via TEMP COPY -> INSERT RETURNING), and deduplicated metadata
@@ -2590,6 +2650,7 @@ def reconcile_matches(
                          ELSE kickoff_at
                        END,
                        first_finished_at = CASE WHEN %s = 'finished' THEN coalesce(first_finished_at, now()) ELSE first_finished_at END,
+                       round_id = coalesce(round_id, %s),
                        revision = revision + 1, updated_at = now()
                    WHERE id=%s""",
                 [
@@ -2606,6 +2667,7 @@ def reconcile_matches(
                         u[0], u[0], u[14], u[15],
                         u[16],
                         u[17],
+                        u[18],
                     )
                     for u in updates
                 ],
@@ -2627,6 +2689,7 @@ def reconcile_matches(
                      idx integer PRIMARY KEY,
                      competition_season_id integer NOT NULL,
                      season_id smallint NOT NULL,
+                     round_id integer,
                      match_date date,
                      status core.match_status,
                      home_team_id integer,
@@ -2643,19 +2706,19 @@ def reconcile_matches(
             )
             with cur.copy(
                 """COPY pg_temp._panna_new_matches (
-                     idx, competition_season_id, season_id, match_date, status, home_team_id, away_team_id,
+                     idx, competition_season_id, season_id, round_id, match_date, status, home_team_id, away_team_id,
                      home_score, away_score, home_score_ht, away_score_ht, venue_id, referee_id, attendance, is_fin
                    ) FROM STDIN"""
             ) as copy:
                 for idx, r in enumerate(inserts):
-                    copy.write_row((idx, *r[:13], r[13] == "finished"))
+                    copy.write_row((idx, *r[:14], r[14] == "finished"))
             # Ordered INSERT with RETURNING gives 1:1 correspondence with insert_opta_keys!
             cur.execute(
                 """INSERT INTO core.matches
-                     (competition_season_id, season_id, match_date, status, home_team_id, away_team_id,
+                     (competition_season_id, season_id, round_id, match_date, status, home_team_id, away_team_id,
                       home_score, away_score, home_score_ht, away_score_ht, venue_id, referee_id, attendance,
                       source, first_finished_at)
-                   SELECT competition_season_id, season_id, match_date, status, home_team_id, away_team_id,
+                   SELECT competition_season_id, season_id, round_id, match_date, status, home_team_id, away_team_id,
                           home_score, away_score, home_score_ht, away_score_ht, venue_id, referee_id, attendance,
                           'opta', CASE WHEN is_fin THEN now() END
                    FROM pg_temp._panna_new_matches ORDER BY idx

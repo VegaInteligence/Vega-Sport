@@ -313,7 +313,7 @@ OPTA_PLAYER_STATS_HEADER = frozenset({
     "dob_raw", "sub_position", "captain", "known_name", "short_first_name", "short_last_name",
 })
 
-# Opta position slot -> Vega core.players / lineup_players position_id
+# Opta position slot -> Vega core.players / lineup_players position_id (starters: slot > 3)
 OPTA_POSITION_ID = {
     "goalkeeper": 11,
     "defender": 32,
@@ -323,6 +323,17 @@ OPTA_POSITION_ID = {
     "attacking midfielder": 85,
     "striker": 105,
     "forward": 105,
+}
+# Opta substitute sub_position -> PitchAPI/Vega substitute line codes (0=GK, 1=DEF, 2=MID, 3=FWD; <= 3)
+OPTA_SUB_POSITION_ID = {
+    "goalkeeper": 0,
+    "defender": 1,
+    "wing back": 1,
+    "defensive midfielder": 2,
+    "midfielder": 2,
+    "attacking midfielder": 2,
+    "striker": 3,
+    "forward": 3,
 }
 
 # Nationality text/ISO2 -> ISO3 (best-effort normalization for opta_players.nationality)
