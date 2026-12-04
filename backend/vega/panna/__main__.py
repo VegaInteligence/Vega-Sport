@@ -11,7 +11,7 @@ import time
 import psycopg
 
 from ..store import CONNECTION
-from .ingest import repair_shot_coords, repair_shot_situations
+from .ingest import repair_opta_events, repair_shot_coords, repair_shot_situations
 from .ownership import (
     merge_reep_zero_fact_stubs,
     purge_phantom_pms,
@@ -67,6 +67,55 @@ def _has_agg_delete_privilege(conn) -> bool:
     )
 
 
+def _check_calc_privilege_ephemeral(calc_url: str) -> bool:
+    """Open a brief ephemeral calc connection solely to verify agg.* privilege, then close immediately (PN-96)."""
+    with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as probe:
+        return _has_agg_delete_privilege(probe)
+
+
+class _LazyCalcConn:
+    """Lazy proxy for V2_CALC_DATABASE_URL that opens a psycopg connection ONLY on first real DB call (PN-96).
+
+    Prevents long-running sync/repair CLI tasks from holding one of `vega_v2_calc`'s 4 connection slots
+    idle across Parquet downloads/scans or dry-run executions.
+    """
+
+    def __init__(self, dsn: str, *, connect_fn=None):
+        self._dsn = dsn
+        self._connect_fn = connect_fn or (lambda u: psycopg.connect(u, autocommit=True, **CONNECTION))
+        self._conn = None
+
+    @property
+    def is_open(self) -> bool:
+        return self._conn is not None and not getattr(self._conn, "closed", False)
+
+    @property
+    def closed(self) -> bool:
+        return False if self._conn is None else bool(self._conn.closed)
+
+    def _ensure(self):
+        if self._conn is None or getattr(self._conn, "closed", False):
+            self._conn = self._connect_fn(self._dsn)
+        return self._conn
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            finally:
+                self._conn = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def __getattr__(self, name: str):
+        return getattr(self._ensure(), name)
+
+
 def _fail_missing_agg_privilege(mode: str, *, is_calc_conn: bool) -> int:
     """Emit structured error JSON + stderr message and return non-zero BEFORE any core mutation (Astra P1-7)."""
     target_desc = "--calc-database-url / V2_CALC_DATABASE_URL connection" if is_calc_conn else "primary connection (no --calc-database-url / V2_CALC_DATABASE_URL set)"
@@ -96,7 +145,7 @@ def main(argv=None) -> int:
             "sync", "backfill", "identity", "dry-run", "status", "review", "resolve-reviews",
             "repair-duplicate-players", "repair-player-ownership", "repair-entities",
             "repair-incompatible-merges", "unmerge-false-positives",
-            "repair-shot-coords", "repair-shot-situations", "repair-phase3-cleanup",
+            "repair-shot-coords", "repair-shot-situations", "repair-opta-events", "repair-phase3-cleanup",
             "merge-reep-zero-fact-stubs", "purge-phantom-pms", "repair-stranded-pfo",
             "repair-false-dob-merges", "repair-pitchapi-dup-players",
             "purge-merged-team-agg", "purge-orphan-forecasts",
@@ -113,6 +162,7 @@ def main(argv=None) -> int:
     parser.add_argument("--opta-players", default=None, help="Optional path to opta_players.parquet for unmerge-false-positives / repair-incompatible-merges / phase3")
     parser.add_argument("--opta-lineups", default=None, help="Optional path to opta_lineups.parquet for --mode purge-phantom-pms / repair-over11-starters / repair-phase3-cleanup")
     parser.add_argument("--opta-shot-events", default=None, help="Optional path to opta_shot_events.parquet for --mode repair-shot-coords / repair-shot-situations")
+    parser.add_argument("--opta-events", default=None, help="Optional path to opta_events.parquet for --mode repair-opta-events")
     parser.add_argument("--opta-player-stats", default=None, help="Optional path to opta_player_stats.parquet for --mode purge-phantom-pms / repair-over11-starters / repair-phase3-cleanup")
     parser.add_argument("--reep-dir", default=None, help="Local directory holding verified Reep v1 parquet files and release.json")
     parser.add_argument("--latest", action="store_true", help="Inspect unpinned upstream latest.json (ONLY valid with read-only --mode reep-audit)")
@@ -180,7 +230,7 @@ def main(argv=None) -> int:
         if args.mode == "repair-duplicate-players":
             calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
             if calc_url:
-                with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
+                with _LazyCalcConn(calc_url) as calc_conn:
                     summary = repair_duplicate_players(conn, calc_conn=calc_conn, dry_run=args.dry_run)
             else:
                 summary = repair_duplicate_players(conn, dry_run=args.dry_run)
@@ -213,9 +263,9 @@ def main(argv=None) -> int:
                 except Exception as exc:
                     print(f"Optional Reep index load failed (continuing without Reep): {exc}", file=sys.stderr, flush=True)
                 if calc_url:
-                    with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
-                        if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
-                            return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                    if not args.dry_run and not _check_calc_privilege_ephemeral(calc_url):
+                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                    with _LazyCalcConn(calc_url) as calc_conn:
                         summary = repair_player_ownership(
                             conn, scratch_dir=scratch_path, calc_conn=calc_conn, reep_index=idx_own, dry_run=args.dry_run,
                         )
@@ -236,9 +286,9 @@ def main(argv=None) -> int:
             scratch_path = Path(args.scratch) if args.scratch else None
             sh_path = Path(args.opta_shot_events) if args.opta_shot_events else None
             if calc_url:
-                with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
-                    if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
-                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                if not args.dry_run and not _check_calc_privilege_ephemeral(calc_url):
+                    return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                with _LazyCalcConn(calc_url) as calc_conn:
                     summary = repair_shot_coords(
                         conn, sh_path, calc_conn=calc_conn, scratch_dir=scratch_path, dry_run=args.dry_run,
                     )
@@ -256,9 +306,9 @@ def main(argv=None) -> int:
             scratch_path = Path(args.scratch) if args.scratch else None
             sh_path = Path(args.opta_shot_events) if args.opta_shot_events else None
             if calc_url:
-                with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
-                    if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
-                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                if not args.dry_run and not _check_calc_privilege_ephemeral(calc_url):
+                    return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                with _LazyCalcConn(calc_url) as calc_conn:
                     summary = repair_shot_situations(
                         conn, sh_path, calc_conn=calc_conn, scratch_dir=scratch_path, dry_run=args.dry_run,
                     )
@@ -268,6 +318,15 @@ def main(argv=None) -> int:
                 summary = repair_shot_situations(
                     conn, sh_path, scratch_dir=scratch_path, dry_run=args.dry_run,
                 )
+            print(json.dumps(summary, indent=2, default=str))
+            return 0 if summary.get("status", "ok") == "ok" else 1
+
+        if args.mode == "repair-opta-events":
+            scratch_path = Path(args.scratch) if args.scratch else None
+            ev_path = Path(args.opta_events) if args.opta_events else None
+            summary = repair_opta_events(
+                conn, ev_path, scratch_dir=scratch_path, dry_run=args.dry_run,
+            )
             print(json.dumps(summary, indent=2, default=str))
             return 0 if summary.get("status", "ok") == "ok" else 1
 
@@ -285,9 +344,9 @@ def main(argv=None) -> int:
                 except Exception as exc:
                     print(f"Optional Reep index load failed (continuing without Reep): {exc}", file=sys.stderr, flush=True)
                 if calc_url:
-                    with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
-                        if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
-                            return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                    if not args.dry_run and not _check_calc_privilege_ephemeral(calc_url):
+                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                    with _LazyCalcConn(calc_url) as calc_conn:
                         summary = repair_phase3_cleanup(
                             conn, calc_conn=calc_conn, reep_index=idx_p3,
                             opta_players_path=op_path, opta_lineups_path=lu_path, opta_player_stats_path=ps_path,
@@ -314,9 +373,9 @@ def main(argv=None) -> int:
             try:
                 idx_st, rf_st = _load_optional_reep(conn, required=True)
                 if calc_url:
-                    with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
-                        if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
-                            return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                    if not args.dry_run and not _check_calc_privilege_ephemeral(calc_url):
+                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                    with _LazyCalcConn(calc_url) as calc_conn:
                         summary = merge_reep_zero_fact_stubs(
                             conn, reep_index=idx_st, opta_players_path=op_path, calc_conn=calc_conn, dry_run=args.dry_run,
                         )
@@ -338,9 +397,9 @@ def main(argv=None) -> int:
             lu_path = Path(args.opta_lineups) if args.opta_lineups else None
             ps_path = Path(args.opta_player_stats) if args.opta_player_stats else None
             if calc_url:
-                with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
-                    if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
-                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                if not args.dry_run and not _check_calc_privilege_ephemeral(calc_url):
+                    return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                with _LazyCalcConn(calc_url) as calc_conn:
                     summary = purge_phantom_pms(
                         conn, ps_path, opta_lineups_path=lu_path, require_lineups=True,
                         calc_conn=calc_conn, scratch_dir=scratch_path, dry_run=args.dry_run,
@@ -366,9 +425,9 @@ def main(argv=None) -> int:
             lu_path = Path(args.opta_lineups) if args.opta_lineups else None
             op_path = Path(args.opta_players) if args.opta_players else None
             if calc_url:
-                with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
-                    if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
-                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                if not args.dry_run and not _check_calc_privilege_ephemeral(calc_url):
+                    return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                with _LazyCalcConn(calc_url) as calc_conn:
                     summary = repair_false_dob_merges(
                         conn, opta_lineups_path=lu_path, opta_players_path=op_path,
                         calc_conn=calc_conn, scratch_dir=scratch_path, dry_run=args.dry_run,
@@ -386,9 +445,9 @@ def main(argv=None) -> int:
         if args.mode == "repair-pitchapi-dup-players":
             calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
             if calc_url:
-                with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
-                    if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
-                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                if not args.dry_run and not _check_calc_privilege_ephemeral(calc_url):
+                    return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                with _LazyCalcConn(calc_url) as calc_conn:
                     summary = repair_pitchapi_lineup_duplicates(
                         conn, calc_conn=calc_conn, dry_run=args.dry_run,
                     )
@@ -404,9 +463,9 @@ def main(argv=None) -> int:
         if args.mode == "purge-merged-team-agg":
             calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
             if calc_url:
-                with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
-                    if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
-                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                if not args.dry_run and not _check_calc_privilege_ephemeral(calc_url):
+                    return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                with _LazyCalcConn(calc_url) as calc_conn:
                     summary = purge_merged_team_agg(conn, calc_conn, dry_run=args.dry_run, rebuild_historical=True)
             else:
                 if not args.dry_run and not _has_agg_delete_privilege(conn):
@@ -418,9 +477,9 @@ def main(argv=None) -> int:
         if args.mode == "purge-orphan-forecasts":
             calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
             if calc_url:
-                with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
-                    if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
-                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                if not args.dry_run and not _check_calc_privilege_ephemeral(calc_url):
+                    return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                with _LazyCalcConn(calc_url) as calc_conn:
                     summary = purge_orphan_match_forecasts(calc_conn, dry_run=args.dry_run)
             else:
                 if not args.dry_run and not _has_agg_delete_privilege(conn):
@@ -445,9 +504,9 @@ def main(argv=None) -> int:
             lu_path = Path(args.opta_lineups) if args.opta_lineups else None
             ps_path = Path(args.opta_player_stats) if args.opta_player_stats else None
             if calc_url:
-                with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
-                    if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
-                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                if not args.dry_run and not _check_calc_privilege_ephemeral(calc_url):
+                    return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                with _LazyCalcConn(calc_url) as calc_conn:
                     summary = repair_opta_over11_starters(
                         conn, opta_lineups_path=lu_path, opta_player_stats_path=ps_path,
                         calc_conn=calc_conn, scratch_dir=scratch_path, dry_run=args.dry_run,
@@ -477,9 +536,9 @@ def main(argv=None) -> int:
                     fx_path = None
             try:
                 if calc_url:
-                    with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
-                        if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
-                            return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                    if not args.dry_run and not _check_calc_privilege_ephemeral(calc_url):
+                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                    with _LazyCalcConn(calc_url) as calc_conn:
                         summary = repair_duplicate_entities(
                             conn, calc_conn=calc_conn, dry_run=args.dry_run, opta_fixtures_path=fx_path,
                         )
@@ -600,7 +659,7 @@ def main(argv=None) -> int:
         reset_last_reep_load_state()
         calc_url_sync = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
         if calc_url_sync:
-            with psycopg.connect(calc_url_sync, autocommit=True, **CONNECTION) as sync_calc_conn:
+            with _LazyCalcConn(calc_url_sync) as sync_calc_conn:
                 result = run_sync(
                     conn,
                     calc_conn=sync_calc_conn,

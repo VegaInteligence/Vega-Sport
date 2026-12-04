@@ -1039,8 +1039,8 @@ class PannaPhase2cE2ETest(unittest.TestCase):
                 0,
             )
 
-            # Verify exact match_events attribution: untouched p_trez, Mohamed Salah goal+Marmoush assist,
-            # mutual sub (Salah Mohsen ON -> h_pid, Mohamed Salah OFF -> p_c), Salah Mohsen goal+Trezeguet assist!
+            # Verify exact match_events attribution (PN-94 canonical polarity): untouched p_trez, Mohamed Salah goal
+            # (non-sub related_player_id=None), mutual sub (player_id=OFF p_c, related_player_id=ON h_pid), Salah Mohsen goal!
             ev_rows = self.db.execute(
                 "SELECT minute, event_type::text, player_id, related_player_id FROM core.match_events WHERE season_id=2025 AND match_id=%s ORDER BY minute, seq",
                 (m_af,),
@@ -1049,9 +1049,9 @@ class PannaPhase2cE2ETest(unittest.TestCase):
                 ev_rows,
                 [
                     (15, "yellow_card", p_trez, None),
-                    (35, "goal", p_c, p_marm),
-                    (75, "substitution", h_pid, p_c),
-                    (88, "goal", h_pid, p_trez),
+                    (35, "goal", p_c, None),
+                    (75, "substitution", p_c, h_pid),
+                    (88, "goal", h_pid, None),
                 ],
             )
             self.assertEqual(

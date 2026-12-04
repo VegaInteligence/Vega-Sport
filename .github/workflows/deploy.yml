@@ -26,6 +26,11 @@ on:
         description: Run the historical archive import (sources in the release bucket, data/sources/)
         type: boolean
         default: false
+      panna_schedule_state:
+        description: PannaData daily schedule state (keep deployed value, ENABLED, or DISABLED)
+        type: choice
+        options: ['keep', 'ENABLED', 'DISABLED']
+        default: 'keep'
 permissions:
   contents: read
   id-token: write
@@ -195,6 +200,7 @@ jobs:
           DEPLOY_BUILDX_CACHE: type=gha,scope=worker
           PREBUILT_PACKAGES_DIR: ${{ steps.prebuilt.outputs.dir }}
           WORKER_DESIRED_COUNT: ${{ inputs.worker_desired_count }}
+          PANNA_SCHEDULE_STATE: ${{ inputs.panna_schedule_state != 'keep' && inputs.panna_schedule_state || '' }}
           IMPORT_ARCHIVES: ${{ inputs.import_archives }}
           ARCHIVE_SOURCES_BUCKET: ${{ vars.V2_ARCHIVE_SOURCES_BUCKET }}
           PITCHAPI_API_KEY: ${{ (inputs.components == 'all' || inputs.components == 'auto') && secrets.PITCHAPI_API_KEY || '' }}

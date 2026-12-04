@@ -51,16 +51,24 @@ _LIFECYCLE_FORWARD = frozenset({
     ("not_started", "suspended"),
     ("not_started", "in_play"),
     ("not_started", "finished"),
+    ("not_started", "awarded"),
+    ("not_started", "canceled"),
     ("in_play", "suspended"),
     ("in_play", "finished"),
+    ("in_play", "awarded"),
+    ("in_play", "canceled"),
     ("postponed", "not_started"),
     ("postponed", "suspended"),
     ("postponed", "in_play"),
     ("postponed", "finished"),
+    ("postponed", "awarded"),
+    ("postponed", "canceled"),
     ("suspended", "not_started"),
     ("suspended", "postponed"),
     ("suspended", "in_play"),
     ("suspended", "finished"),
+    ("suspended", "awarded"),
+    ("suspended", "canceled"),
 })
 
 ENTITY_TABLE = {
@@ -1562,7 +1570,7 @@ class Store:
                         allow_schedule_update = (live_status in ("not_started", "postponed", "suspended")) and not linked_opta_match
                         # R2-P1-1 + R4-P1-3: Never enable live score writes on postponement/suspension (NULL scores!)
                         allow_live_scores = (
-                            incoming_status in ("in_play", "finished")
+                            incoming_status in ("in_play", "finished", "awarded")
                             and (allow_lifecycle_forward or live_status == "in_play")
                         )
                         allow_aet_advance = False

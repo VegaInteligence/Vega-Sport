@@ -618,8 +618,8 @@ class PannaResidualsPN86PN88E2ETest(unittest.TestCase):
             dry = reconcile.repair_opta_over11_starters(
                 self.db, opta_lineups_path=p_lu, opta_player_stats_path=p_ps, calc_conn=self.db, dry_run=True,
             )
-            self.assertEqual(dry["rows_flipped"], 2, f"Expected p_raw_sub + p_gs_sub12 flipped in dry-run, got {dry}")
-            self.assertEqual(dry["ghost_rows_purged"], 2, f"Expected p_ghost_clean + p_ghost_dual purged in dry-run, got {dry}")
+            self.assertEqual(dry["rows_flipped"], 3, f"Expected p_raw_sub + p_gs_sub12 + p_ghost_dual (PN-98 surviving PitchAPI PMS demote) flipped in dry-run, got {dry}")
+            self.assertEqual(dry["ghost_rows_purged"], 1, f"Expected p_ghost_clean purged in dry-run (p_ghost_dual demoted per PN-98), got {dry}")
             self.assertEqual(dry["deferred_has_actions"], 1, dry)
             self.assertGreaterEqual(dry["skipped_unattested"], 3, dry)
 
@@ -639,8 +639,8 @@ class PannaResidualsPN86PN88E2ETest(unittest.TestCase):
             p3_out = json.loads(buf.getvalue())
             ov = p3_out["residual4_over11_starters"]
             self.assertEqual(ov["status"], "ok", ov)
-            self.assertEqual(ov["rows_flipped"], 2, ov)
-            self.assertEqual(ov["ghost_rows_purged"], 2, ov)
+            self.assertEqual(ov["rows_flipped"], 3, ov)
+            self.assertEqual(ov["ghost_rows_purged"], 1, ov)
             self.assertEqual(ov["deferred_has_actions"], 1, ov)
             self.assertEqual(ov["agg_rows_deleted"], 1, ov)
 
@@ -664,8 +664,8 @@ class PannaResidualsPN86PN88E2ETest(unittest.TestCase):
             # Match 4: PitchAPI lineup untouched!
             self.assertEqual(self.db.execute("SELECT count(*) FROM core.lineup_players WHERE match_id=%s AND team_id=%s AND is_starter", (m_pitch_lu, t_h)).fetchone()[0], 12)
 
-            # Match 5 (dual): Opta ghost lp/old purged, PitchAPI pms PRESERVED; PitchAPI-only 12th (no old) PRESERVED!
-            self.assertEqual(self.db.execute("SELECT count(*) FROM core.lineup_players WHERE match_id=%s AND player_id=%s", (m_dual, p_ghost_dual)).fetchone()[0], 0)
+            # Match 5 (dual): PN-98 demotes p_ghost_dual to is_starter=False (preserving lineup_players + PitchAPI pms without orphaning PMS); PitchAPI-only 12th PRESERVED!
+            self.assertEqual(self.db.execute("SELECT is_starter FROM core.lineup_players WHERE match_id=%s AND player_id=%s", (m_dual, p_ghost_dual)).fetchone()[0], False)
             self.assertEqual(self.db.execute("SELECT count(*) FROM core.player_match_stats WHERE match_id=%s AND player_id=%s", (m_dual, p_ghost_dual)).fetchone()[0], 1, "PitchAPI player_stats MUST be preserved on dual match!")
             self.assertEqual(self.db.execute("SELECT count(*) FROM core.lineup_players WHERE match_id=%s AND player_id=%s", (m_dual, p_pitch_only_12)).fetchone()[0], 1, "PitchAPI-written lineup row lacking opta_lineup_details MUST NOT be deleted!")
 
