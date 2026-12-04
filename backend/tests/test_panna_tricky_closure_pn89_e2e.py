@@ -1270,9 +1270,12 @@ class PannaTrickyClosurePN89E2ETest(unittest.TestCase):
             self.assertEqual(self.db.execute("SELECT is_starter FROM core.lineup_players WHERE match_id=%s AND player_id=%s", (m_bih, p_pavk)).fetchone()[0], False)
             self.assertEqual(self.db.execute("SELECT count(*) FROM core.player_match_stats WHERE match_id=%s AND player_id=%s", (m_bih, p_pavk)).fetchone()[0], 1)
 
-            # 4. P0 #7 Hijacked sub ghost: exact 11 starters! Sub event re-attributed to p_real_sub2, p_hjk_sub PURGED!
+            # 4. P0 #7 Hijacked sub ghost: exact 11 starters! Sub event re-attributed to (player_id=OFF bih2_11[0], related_player_id=ON p_real_sub2) per PN-94, p_hjk_sub PURGED!
             self.assertEqual(self.db.execute("SELECT count(*) FROM core.lineup_players WHERE match_id=%s AND team_id=%s AND is_starter", (m_bih_hjk, t_pos)).fetchone()[0], 11)
-            self.assertEqual(self.db.execute("SELECT player_id FROM core.match_events WHERE match_id=%s AND event_type='substitution'", (m_bih_hjk,)).fetchone()[0], p_real_sub2)
+            self.assertEqual(
+                self.db.execute("SELECT player_id, related_player_id FROM core.match_events WHERE match_id=%s AND event_type='substitution'", (m_bih_hjk,)).fetchone(),
+                (bih2_11[0][0], p_real_sub2),
+            )
             self.assertEqual(self.db.execute("SELECT count(*) FROM core.lineup_players WHERE match_id=%s AND player_id=%s", (m_bih_hjk, p_hjk_sub)).fetchone()[0], 0)
             self.assertEqual(self.db.execute("SELECT count(*) FROM core.player_match_stats WHERE match_id=%s AND player_id=%s", (m_bih_hjk, p_hjk_sub)).fetchone()[0], 0)
 

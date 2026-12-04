@@ -5872,16 +5872,18 @@ def _repair_duplicate_players_impl(conn, *, calc_conn=None, dry_run: bool = Fals
 
     # Step 6: Self-healing agg.* cleanup AFTER core.* commits (runs for newly merged, un-hijacked victims/hijackers,
     # prior merged_into rows, AND orphan grades on recently touched players if a previous run crashed between core & calc!)
-    agg_target = calc_conn or conn
-    has_agg_schema = agg_target.execute(
-        "SELECT has_schema_privilege(current_user, 'agg', 'USAGE')"
-    ).fetchone()[0]
-    can_del_agg = bool(has_agg_schema) and agg_target.execute(
-        "SELECT has_table_privilege(current_user, 'agg.player_match_grades', 'DELETE')"
-    ).fetchone()[0]
     unhijacked_canon_ids = [cp for cp, _st in unhijack_map.values()]
     agg_cleanup_ids = sorted(set(dup_ids_all) | set(merged_existing_ids) | set(unhijacked_canon_ids) | set(isolated_hijacker_ids))
     orphan_check_ids = sorted(set(recently_touched_players) | set(canon_ids_all) | set(unhijacked_canon_ids))
+    can_del_agg = False
+    agg_target = calc_conn or conn
+    if agg_cleanup_ids or orphan_check_ids:
+        has_agg_schema = agg_target.execute(
+            "SELECT has_schema_privilege(current_user, 'agg', 'USAGE')"
+        ).fetchone()[0]
+        can_del_agg = bool(has_agg_schema) and agg_target.execute(
+            "SELECT has_table_privilege(current_user, 'agg.player_match_grades', 'DELETE')"
+        ).fetchone()[0]
     if (agg_cleanup_ids or orphan_check_ids) and can_del_agg:
         t_s = time.monotonic()
         with agg_target.transaction():
@@ -9444,7 +9446,7 @@ def _repair_duplicate_entities_impl(
         print(json.dumps({"event": "repair_entities_progress", "step": step, **kw}, default=str), file=sys.stderr, flush=True)
 
     agg_target = calc_conn or conn
-    can_del_agg = _can_delete_agg(agg_target)
+    can_del_agg = False if dry_run else _can_delete_agg(agg_target)
     if not dry_run and not can_del_agg:
         raise RuntimeError("CALC_CONN_REQUIRED_FOR_AGG_CLEANUP: pass --calc-database-url / V2_CALC_DATABASE_URL before modifying entities")
     # Astra P1 pre195_partial: check Migration 195 BEFORE Stage 1 mutates competitions or teams!
@@ -13023,14 +13025,14 @@ def repair_opta_over11_starters(
             if len(pairs_fp) == 11 and len({fp for _p, fp in pairs_fp}) == 11 and len({p for p, _fp in pairs_fp}) == 11:
                 db_exact11_fp_pids[smt_k] = {p for p, _fp in pairs_fp}
 
-        # Preload substitution ev.player_id (subbed-on players) on Opta-owned candidate matches (PN-92B)
+        # Preload substitution ev.related_player_id (subbed-on players) on Opta-owned candidate matches (PN-92B / PN-94)
         sub_on_min_by_smp: dict[tuple[int, int, int], int | None] = {}
         if att_mids_list:
             for sid_e, mid_e, pid_e, min_e in conn.execute(
-                """SELECT season_id, match_id, player_id, min(minute)
+                """SELECT season_id, match_id, related_player_id, min(minute)
                    FROM core.match_events
                    WHERE season_id >= 2021 AND match_id = ANY(%s)
-                     AND event_type = 'substitution' AND player_id IS NOT NULL
+                     AND event_type = 'substitution' AND related_player_id IS NOT NULL
                    GROUP BY 1, 2, 3""",
                 (att_mids_list,),
             ).fetchall():
@@ -13478,7 +13480,7 @@ def repair_opta_over11_starters(
                         verified_sub_dry: list[int] = []
                         if mid_i in replayed_ev_mids and sim_e_m is not None:
                             for pid_i, _pos, _sm, _mn in tplan["sub_ev_flips"]:
-                                if any(et == "substitution" and vp == pid_i for et, _mn2, vp, _vr in sim_e_m):
+                                if any(et == "substitution" and vr == pid_i for et, _mn2, _vp, vr in sim_e_m):
                                     verified_sub_dry.append(pid_i)
                                 else:
                                     summary["skipped_unattested"] += 1
@@ -13514,14 +13516,14 @@ def repair_opta_over11_starters(
                             summary["ghost_rows_purged"] += 1
                             summary["dual_forecasts_purged"] += 1
                         m_touched = True
-                    for pid_i, _can_pms, _old_ok, p_oks_i in tplan["ghosts"]:
-                        # Check post-replay substitution event first — strictly ONLY when opta_events.parquet replayed mid_i (P1-1)!
+                    for pid_i, can_pms_g, _old_ok, p_oks_i in tplan["ghosts"]:
+                        # Check post-replay substitution event first — strictly ONLY when opta_events.parquet replayed mid_i (P1-1 / PN-94)!
                         is_sub_post = (
                             mid_i not in any_pitch_key_mids
                             and mid_i in replayed_ev_mids
                             and sim_e_m is not None
                             and (sid_i, mid_i, pid_i) not in db_old_has_fp
-                            and any(et == "substitution" and vp == pid_i for et, _mn, vp, _vr in sim_e_m)
+                            and any(et == "substitution" and vr == pid_i for et, _mn, _vp, vr in sim_e_m)
                         )
                         if is_sub_post:
                             summary["rows_flipped"] += 1
@@ -13529,6 +13531,14 @@ def repair_opta_over11_starters(
                             m_touched = True
                         elif _post_replay_has_activity_dry(sid_i, mid_i, pid_i, p_oks_i):
                             summary["deferred_has_actions"] += 1
+                        elif not (can_pms_g and owns_ps_dry) and bool(
+                            conn.execute(
+                                "SELECT EXISTS (SELECT 1 FROM core.player_match_stats WHERE season_id=%s AND match_id=%s AND player_id=%s)",
+                                (sid_i, mid_i, pid_i),
+                            ).fetchone()[0]
+                        ):
+                            summary["rows_flipped"] += 1
+                            m_touched = True
                         else:
                             summary["ghost_rows_purged"] += 1
                             m_touched = True
@@ -13539,6 +13549,7 @@ def repair_opta_over11_starters(
 
         # Live apply per match under core.matches FOR NO KEY UPDATE lock!
         purged_ghost_pm: set[tuple[int, int, int]] = set()
+        deferred_ghost_p_scopes: set[tuple[int, int, int]] = set()
         pending_assets: list[str] = []
         for (sid_i, mid_i), plan_m in sorted(plans_by_sm.items(), key=lambda kv: (kv[0][1], kv[0][0])):
             omid = plan_m["omid"]
@@ -13671,7 +13682,7 @@ def repair_opta_over11_starters(
                                     sub_r = cur.execute(
                                         """SELECT count(*), min(minute) FROM core.match_events
                                            WHERE season_id = %s AND match_id = %s
-                                             AND event_type = 'substitution' AND player_id = %s""",
+                                             AND event_type = 'substitution' AND related_player_id = %s""",
                                         (sid_i, mid_i, pid_i),
                                     ).fetchone()
                                     if sub_r is not None and int(sub_r[0] or 0) > 0:
@@ -13820,12 +13831,12 @@ def repair_opta_over11_starters(
                             if live_old_ok != old_ok or not live_pk_set or not live_pk_set.issubset(p_oks_i):
                                 m_skipped += 1
                                 continue
-                            # PN-92B / P1-1: Check post-replay substitution ev.player_id ONLY when opta_events.parquet replayed mid_i!
+                            # PN-92B / PN-94: Check post-replay substitution ev.related_player_id ONLY when opta_events.parquet replayed mid_i!
                             if not live_has_pitch_key and mid_i in replayed_ev_mids and (live_old_fp is None or not (1 <= int(live_old_fp) <= 11)):
                                 sub_r = cur.execute(
                                     """SELECT count(*), min(minute) FROM core.match_events
                                        WHERE season_id = %s AND match_id = %s
-                                         AND event_type = 'substitution' AND player_id = %s""",
+                                         AND event_type = 'substitution' AND related_player_id = %s""",
                                     (sid_i, mid_i, pid_i),
                                 ).fetchone()
                                 if sub_r is not None and int(sub_r[0] or 0) > 0:
@@ -13859,6 +13870,28 @@ def repair_opta_over11_starters(
                                 )
                                 m_deferred += 1
                                 continue
+                            # PN-98: Never orphan surviving player_match_stats when can_purge_pms=False or not owns_ps!
+                            if not (can_purge_pms and owns_ps):
+                                has_surviving_pms = bool(
+                                    cur.execute(
+                                        "SELECT EXISTS (SELECT 1 FROM core.player_match_stats WHERE season_id=%s AND match_id=%s AND player_id=%s)",
+                                        (sid_i, mid_i, pid_i),
+                                    ).fetchone()[0]
+                                )
+                                if has_surviving_pms:
+                                    r_dem = cur.execute(
+                                        """UPDATE core.lineup_players
+                                           SET is_starter = false
+                                           WHERE season_id = %s AND match_id = %s AND team_id = %s
+                                             AND player_id = %s AND is_starter IS TRUE""",
+                                        (sid_i, mid_i, tid_i, pid_i),
+                                    )
+                                    if (r_dem.rowcount or 0) > 0:
+                                        m_flipped += 1
+                                        m_touched_pids.add(pid_i)
+                                        if live_ed_i is not None:
+                                            m_p_scopes.add((live_ed_i, pid_i, tid_i))
+                                    continue
                             r_d = cur.execute(
                                 """DELETE FROM core.lineup_players
                                    WHERE season_id = %s AND match_id = %s AND team_id = %s
@@ -13901,7 +13934,8 @@ def repair_opta_over11_starters(
 
                     if m_flipped > 0 or m_purged > 0:
                         cur.execute("UPDATE core.matches SET revision = revision + 1, updated_at = now() WHERE id = %s", (mid_i,))
-                        if m_p_scopes:
+                        # PN-98: For matches with purged ghosts, defer dirty_scopes until AFTER agg.player_match_grades purge!
+                        if m_p_scopes and not m_purged_ghost_pids:
                             p_sc_sorted = sorted(m_p_scopes)
                             cur.execute(
                                 """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
@@ -13955,6 +13989,7 @@ def repair_opta_over11_starters(
                 updated_mids_all.add(mid_i)
                 if m_purged_ghost_pids:
                     purged_ghost_pm.update({(sid_i, mid_i, p) for p in m_purged_ghost_pids})
+                    deferred_ghost_p_scopes.update(m_p_scopes)
                     pending_assets.append(asset_key)
 
         # Post-commit PK-ordered agg.player_match_grades / player_grade_exclusions purge on agg_target (P2-3)!
@@ -13996,6 +14031,20 @@ def repair_opta_over11_starters(
                             summary["agg_rows_deleted"] += int(dc or 0)
                 if all_ok and pending_assets:
                     with conn.transaction():
+                        if deferred_ghost_p_scopes:
+                            p_sc_sorted = sorted(deferred_ghost_p_scopes)
+                            conn.execute(
+                                """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
+                                   SELECT 'player_season'::ops.scope_kind, u.pid, u.tid, u.ed
+                                   FROM unnest(%s::integer[], %s::integer[], %s::integer[]) AS u(ed, pid, tid)
+                                   ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
+                                   SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
+                                (
+                                    [ed for ed, _, _ in p_sc_sorted],
+                                    [pid for _, pid, _ in p_sc_sorted],
+                                    [tid for _, _, tid in p_sc_sorted],
+                                ),
+                            )
                         conn.execute(
                             "DELETE FROM ops.panna_sync_state WHERE release_tag = %s AND asset_name = ANY(%s)",
                             (_AGG_PENDING_TAG, pending_assets),
@@ -14012,8 +14061,11 @@ def repair_opta_over11_starters(
             p.unlink(missing_ok=True)
         if ephemeral_scratch is not None:
             shutil.rmtree(ephemeral_scratch, ignore_errors=True)
-        if got_lock:
-            conn.execute("SELECT pg_advisory_unlock(hashtextextended('vega_v2_panna_sync', 0))")
+        if got_lock and not getattr(conn, "closed", False):
+            try:
+                conn.execute("SELECT pg_advisory_unlock(hashtextextended('vega_v2_panna_sync', 0))")
+            except Exception:
+                pass
 
 
 def repair_phase3_cleanup(
@@ -14035,41 +14087,57 @@ def repair_phase3_cleanup(
 
     agg_target = calc_conn or conn
     out: dict = {"status": "ok", "dry_run": dry_run}
-    out["residual1_mig188_teams"] = _sweep_merged_team_mig188_refs(conn, dry_run=dry_run)
-    out["residual2_pfo"] = ownership.repair_stranded_merged_pfo(conn, dry_run=dry_run)
-    if not dry_run:
-        sw_out = ownership._sweep_residual_unindexed_refs(conn, [])
-        if (sw_out or {}).get("errors", 0) > 0:
-            out["residual2_sweep_errors"] = int(sw_out["errors"])
+    got_lock = False
+    try:
+        if not dry_run:
+            # PN-98: Hold session-reentrant vega_v2_panna_sync advisory lock across all repair_phase3_cleanup steps!
+            got_lock = bool(
+                conn.execute("SELECT pg_try_advisory_lock(hashtextextended('vega_v2_panna_sync', 0))").fetchone()[0]
+            )
+            if not got_lock:
+                out["status"] = "skipped_locked"
+                return out
+        out["residual1_mig188_teams"] = _sweep_merged_team_mig188_refs(conn, dry_run=dry_run)
+        out["residual2_pfo"] = ownership.repair_stranded_merged_pfo(conn, dry_run=dry_run)
+        if not dry_run:
+            sw_out = ownership._sweep_residual_unindexed_refs(conn, [])
+            if (sw_out or {}).get("errors", 0) > 0:
+                out["residual2_sweep_errors"] = int(sw_out["errors"])
+                out["status"] = "incomplete"
+        if reep_index is not None:
+            out["residual3a_reep_stubs"] = ownership.merge_reep_zero_fact_stubs(
+                conn, reep_index=reep_index, opta_players_path=opta_players_path, calc_conn=agg_target, dry_run=dry_run,
+            )
+        else:
+            # P1-12d: Explicitly report skipped rather than silently omitting Residual #3A!
+            out["residual3a_reep_stubs"] = {"status": "skipped", "reason": "no_reep_index"}
+        if run_phantom_pms:
+            # P1-12d + PN-86 + P1-4: Always invoke purge_phantom_pms passing opta_lineups_path + require_lineups + scratch_dir!
+            out["residual3b_phantom_pms"] = ownership.purge_phantom_pms(
+                conn, opta_player_stats_path, opta_lineups_path=opta_lineups_path,
+                require_lineups=require_lineups, calc_conn=agg_target, scratch_dir=scratch_dir, dry_run=dry_run,
+            )
+        else:
+            out["residual3b_phantom_pms"] = {"status": "skipped", "reason": "disabled"}
+        out["residual4_over11_starters"] = repair_opta_over11_starters(
+            conn, opta_lineups_path=opta_lineups_path, opta_player_stats_path=opta_player_stats_path,
+            calc_conn=agg_target, scratch_dir=scratch_dir, dry_run=dry_run,
+        )
+        out["residual5_merged_team_agg"] = purge_merged_team_agg(conn, agg_target, dry_run=dry_run, rebuild_historical=True)
+        out["residual6_orphan_forecasts"] = purge_orphan_match_forecasts(agg_target, dry_run=dry_run)
+        if not dry_run and _can_delete_agg(agg_target):
+            out["op03_orphan_shot_xg_pruned"] = _xg_mod.prune_orphan_shot_xg(agg_target)
+        out["op04_unfreeze_dual"] = unfreeze_unplayed_dual_matches(conn, dry_run=dry_run)
+        out["op05_zeroed_tms"] = repair_zeroed_team_xmetrics(conn, dry_run=dry_run)
+        if any(isinstance(v, dict) and v.get("status") not in (None, "ok", "skipped", "skipped_no_privilege") for v in out.values()):
             out["status"] = "incomplete"
-    if reep_index is not None:
-        out["residual3a_reep_stubs"] = ownership.merge_reep_zero_fact_stubs(
-            conn, reep_index=reep_index, opta_players_path=opta_players_path, calc_conn=agg_target, dry_run=dry_run,
-        )
-    else:
-        # P1-12d: Explicitly report skipped rather than silently omitting Residual #3A!
-        out["residual3a_reep_stubs"] = {"status": "skipped", "reason": "no_reep_index"}
-    if run_phantom_pms:
-        # P1-12d + PN-86 + P1-4: Always invoke purge_phantom_pms passing opta_lineups_path + require_lineups + scratch_dir!
-        out["residual3b_phantom_pms"] = ownership.purge_phantom_pms(
-            conn, opta_player_stats_path, opta_lineups_path=opta_lineups_path,
-            require_lineups=require_lineups, calc_conn=agg_target, scratch_dir=scratch_dir, dry_run=dry_run,
-        )
-    else:
-        out["residual3b_phantom_pms"] = {"status": "skipped", "reason": "disabled"}
-    out["residual4_over11_starters"] = repair_opta_over11_starters(
-        conn, opta_lineups_path=opta_lineups_path, opta_player_stats_path=opta_player_stats_path,
-        calc_conn=agg_target, scratch_dir=scratch_dir, dry_run=dry_run,
-    )
-    out["residual5_merged_team_agg"] = purge_merged_team_agg(conn, agg_target, dry_run=dry_run, rebuild_historical=True)
-    out["residual6_orphan_forecasts"] = purge_orphan_match_forecasts(agg_target, dry_run=dry_run)
-    if not dry_run and _can_delete_agg(agg_target):
-        out["op03_orphan_shot_xg_pruned"] = _xg_mod.prune_orphan_shot_xg(agg_target)
-    out["op04_unfreeze_dual"] = unfreeze_unplayed_dual_matches(conn, dry_run=dry_run)
-    out["op05_zeroed_tms"] = repair_zeroed_team_xmetrics(conn, dry_run=dry_run)
-    if any(isinstance(v, dict) and v.get("status") not in (None, "ok", "skipped", "skipped_no_privilege") for v in out.values()):
-        out["status"] = "incomplete"
-    return out
+        return out
+    finally:
+        if got_lock and not getattr(conn, "closed", False):
+            try:
+                conn.execute("SELECT pg_advisory_unlock(hashtextextended('vega_v2_panna_sync', 0))")
+            except Exception:
+                pass
 
 
 def repair_player_ownership(*args, **kwargs):

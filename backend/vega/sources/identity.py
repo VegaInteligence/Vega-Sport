@@ -589,16 +589,20 @@ def merge_teams(conn, found, columns, *, calc_conn=None):
         purge_merged_team_agg(conn, calc_conn, team_ids=drops, dry_run=False, rebuild_historical=False)
 
 
-def _merge(conn, found, columns):
+def _merge(conn, found, columns, *, calc_conn=None):
     try:
         with conn.transaction():
-            merge_teams(conn, found, columns)
-        return len(found)
+            merge_teams(conn, found, columns, calc_conn=calc_conn)
     except (psycopg.errors.IntegrityError, psycopg.errors.DeadlockDetected):
         if len(found) == 1:
             return 0
         half = len(found) // 2
-        return _merge(conn, found[:half], columns) + _merge(conn, found[half:], columns)
+        return _merge(conn, found[:half], columns, calc_conn=calc_conn) + _merge(conn, found[half:], columns, calc_conn=calc_conn)
+    if calc_conn is not None and found and conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE:
+        from ..panna.reconcile import purge_merged_team_agg
+
+        purge_merged_team_agg(conn, calc_conn, team_ids=[row[0] for row in found], dry_run=False, rebuild_historical=False)
+    return len(found)
 
 
 def duplicates(conn):

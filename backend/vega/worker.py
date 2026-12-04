@@ -12,6 +12,7 @@ copies) runs in the loop by default, and in a process of its own in the deployed
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import gc
 import json
@@ -346,14 +347,17 @@ def publish(conn, now, *, force=False):
 
 
 class Worker:
-    def __init__(self, store, client, *, lanes=DEFAULT_LANES, clock=_now, cohort_delay=600, calc_conn=None, backfill=None, source_get=None, media_io=None, deferred_rollups=None):
+    def __init__(self, store, client, *, lanes=DEFAULT_LANES, clock=_now, cohort_delay=600, calc_conn=None, calc_dsn=None, backfill=None, source_get=None, media_io=None, deferred_rollups=None):
         unknown = set(lanes) - set(LANE_ORDER)
         if unknown or not lanes:
             raise ValueError("invalid lanes")
         self.store = store
         self.conn = store.conn
         # Collect role for the queue and core; calc role for agg (doc "Rôles en base").
-        self.calc_conn = calc_conn or store.conn
+        # When calc_conn is None and calc_dsn is set (--side-work ecs --calc-work process, PN-96),
+        # parent avoids holding a permanent idle vega_v2_calc slot and uses _scoped_calc_conn() transiently.
+        self._calc_conn = calc_conn
+        self._calc_dsn = calc_dsn
         self.client = client
         self.lanes = tuple(lane for lane in LANE_ORDER if lane in lanes)
         self.clock = clock
@@ -396,6 +400,30 @@ class Worker:
         if client is not None:
             client._on_attempt = self._events.append
         self._load_daily_steps()
+
+    @property
+    def calc_conn(self):
+        return self._calc_conn if self._calc_conn is not None else self.conn
+
+    @calc_conn.setter
+    def calc_conn(self, value):
+        self._calc_conn = value
+
+    @contextmanager
+    def _scoped_calc_conn(self):
+        """Yield the persistent calc_conn when open; otherwise open a short-lived transient
+        calc connection from `_calc_dsn` and close it immediately on exit (PN-96)."""
+        if self._calc_conn is not None or not self._calc_dsn:
+            yield self.calc_conn
+            return
+        conn = connect(self._calc_dsn)
+        try:
+            yield conn
+        finally:
+            try:
+                conn.close()
+            except psycopg.Error:
+                pass
 
     def _load_daily_steps(self):
         """Hydrate persisted daily watermarks and failure backoffs from ops.daily_steps (#164)."""
@@ -703,14 +731,18 @@ class Worker:
             print(f"calculator error={error_code(error)}", flush=True)
             return 0
 
-    def lineup_forecasts(self):
+    def lineup_forecasts(self, *, calc_conn=None):
         """The forecast of the matches about to start, read again with their two confirmed
         line-ups (lineup.forecast_matches). In the collection's own process: a line-up is
         confirmed shortly before kick-off, and the side work can be an hour into a season."""
         from . import lineup
 
         try:
-            written = lineup.forecast_matches(self.calc_conn, self.clock(), self._lineup_seen)
+            if calc_conn is not None:
+                written = lineup.forecast_matches(calc_conn, self.clock(), self._lineup_seen)
+            else:
+                with self._scoped_calc_conn() as scoped_cc:
+                    written = lineup.forecast_matches(scoped_cc, self.clock(), self._lineup_seen)
             if written:
                 print(f"lineup forecasts matches={written}", flush=True)
             return written
@@ -718,14 +750,18 @@ class Worker:
             print(f"lineup forecasts error={error_code(error)}", flush=True)
             return 0
 
-    def match_grades(self):
+    def match_grades(self, *, calc_conn=None):
         """The matches whose player statistics came after their year's players run, graded with that run's references
         (arrival_grades.refresh, FAILURE_MODES §69). In the collection's own process: the side work can be an hour into
         a season, and the statistics arrive within minutes of the final whistle."""
         from . import arrival_grades
 
         try:
-            done = arrival_grades.refresh(self.calc_conn, self.clock())
+            if calc_conn is not None:
+                done = arrival_grades.refresh(calc_conn, self.clock())
+            else:
+                with self._scoped_calc_conn() as scoped_cc:
+                    done = arrival_grades.refresh(scoped_cc, self.clock())
             if done["matches"]:
                 print(f"match grades matches={done['matches']} players={done['players']}", flush=True)
             return done["matches"]
@@ -770,7 +806,12 @@ class Worker:
         instant = now or self.clock()
         if self._probable is None or instant >= self._probable + probable.EVERY:
             started = time.monotonic()
-            ok, counts = self._daily_step(("probable lineups",), instant, lambda: probable.refresh(self.calc_conn, instant), persist_success=True)
+
+            def _refresh_probable():
+                with self._scoped_calc_conn() as calc_conn:
+                    return probable.refresh(calc_conn, instant)
+
+            ok, counts = self._daily_step(("probable lineups",), instant, _refresh_probable, persist_success=True)
             if ok:
                 self._probable = instant
                 print(f"probable lineups matches={counts['matches']} sides={counts['sides']} deleted={counts['deleted']} "
@@ -846,10 +887,16 @@ class Worker:
             def run_sources():
                 for (name, scope), outcome in sources.run_due(self.conn, self.source_get, now).items():
                     print(f"source={name} scope={scope} outcome={outcome}", flush=True)
-                with self.conn.transaction():
-                    # As every source scope (sources.LOCK_WAIT): never wait on another writer.
-                    self.conn.execute(f"SET LOCAL lock_timeout = '{sources.LOCK_WAIT}'")
-                    uefa.reconcile_teams(self.conn)
+                with self._scoped_calc_conn() as cc:
+                    with self.conn.transaction():
+                        # As every source scope (sources.LOCK_WAIT): never wait on another writer.
+                        self.conn.execute(f"SET LOCAL lock_timeout = '{sources.LOCK_WAIT}'")
+                        merged_uefa = uefa.reconcile_teams(self.conn, calc_conn=cc)
+                    if merged_uefa:
+                        # PN-98: Purge merged UEFA team agg.* rows strictly AFTER self.conn commits!
+                        from .panna.reconcile import purge_merged_team_agg
+
+                        purge_merged_team_agg(self.conn, cc, dry_run=False, rebuild_historical=False)
 
             self._daily_step(("sources",), now, run_sources)
         if stop():
@@ -1026,8 +1073,16 @@ class Worker:
                     emit_metric("planner", (time.monotonic() - plan_started) * 1000, outcome="error")
                     print(f"planner error={error_code(error)}", flush=True)
                 if self.backfill is None and self.calc_enabled:
-                    self.lineup_forecasts()
-                    self.match_grades()
+                    if self._calc_conn is None and self._calc_dsn:
+                        try:
+                            with self._scoped_calc_conn() as tick_cc:
+                                self.lineup_forecasts(calc_conn=tick_cc)
+                                self.match_grades(calc_conn=tick_cc)
+                        except Exception as error:
+                            print(f"calc tick error={error_code(error)}", flush=True)
+                    else:
+                        self.lineup_forecasts()
+                        self.match_grades()
                 if self.reader_process is not None:
                     self.reader_process.tick()
                 if self.calc_process is not None:
@@ -1782,13 +1837,59 @@ class EcsDailyDispatcher:
             return "throttled"
 
         started = self.clock()
+        transient_calc_cm = None
+        transient_calc_conn = None
         try:
-            reasons = self.due_check(
-                worker.conn,
-                worker.calc_conn,
-                worker.clock(),
-                check_sources=getattr(worker, "source_get", None) is not None,
-            )
+            if hasattr(worker, "_scoped_calc_conn") and getattr(worker, "_calc_conn", None) is None:
+                try:
+                    transient_calc_cm = worker._scoped_calc_conn()
+                    transient_calc_conn = transient_calc_cm.__enter__()
+                except psycopg.OperationalError as error:
+                    if getattr(worker.conn, "closed", False):
+                        raise
+                    delay = self._backoff
+                    self._last_check = self.clock()
+                    self._next_retry = self.clock() + delay
+                    self._backoff = min(delay * 2, self._max_backoff)
+                    emit_metric("daily_dispatch", (self.clock() - started) * 1000, outcome="error")
+                    print(f"daily dispatch outcome=error error={error_code(error)} retry_in={int(delay)}", flush=True)
+                    return "error"
+                try:
+                    reasons = self.due_check(
+                        worker.conn,
+                        transient_calc_conn,
+                        worker.clock(),
+                        check_sources=getattr(worker, "source_get", None) is not None,
+                    )
+                except psycopg.OperationalError as error:
+                    if getattr(transient_calc_conn, "closed", False) and not getattr(worker.conn, "closed", False):
+                        delay = self._backoff
+                        self._last_check = self.clock()
+                        self._next_retry = self.clock() + delay
+                        self._backoff = min(delay * 2, self._max_backoff)
+                        emit_metric("daily_dispatch", (self.clock() - started) * 1000, outcome="error")
+                        print(f"daily dispatch outcome=error error={error_code(error)} retry_in={int(delay)}", flush=True)
+                        return "error"
+                    raise
+                finally:
+                    transient_calc_cm.__exit__(None, None, None)
+                    transient_calc_cm = None
+                    transient_calc_conn = None
+            elif hasattr(worker, "_scoped_calc_conn"):
+                with worker._scoped_calc_conn() as calc_conn:
+                    reasons = self.due_check(
+                        worker.conn,
+                        calc_conn,
+                        worker.clock(),
+                        check_sources=getattr(worker, "source_get", None) is not None,
+                    )
+            else:
+                reasons = self.due_check(
+                    worker.conn,
+                    worker.calc_conn,
+                    worker.clock(),
+                    check_sources=getattr(worker, "source_get", None) is not None,
+                )
             self._last_check = self.clock()
             self._last_version = cur_version
             self._last_day = cur_day
@@ -2143,6 +2244,10 @@ def main(argv=None):
     def session():
         calc_only = args.calc_work == "only" and bool(calc_dsn)
         media_only = args.side_work == "media"
+        # PN-96: When WorkerTask runs with --side-work ecs --calc-work process, the dedicated calc child
+        # holds the persistent vega_v2_calc slot; parent uses transient _scoped_calc_conn() instead so
+        # WorkerTask consumes 1 calc slot instead of 2 (leaving headroom under CONNECTION LIMIT 4).
+        ecs_calc_child = args.side_work == "ecs" and args.calc_work == "process"
         # F11: BackfillTask (--lanes backfill --calc-work off) and --calc-work off --side-work off never write agg.*,
         # so NEVER open V2_CALC_DATABASE_URL (preserves vega_v2_calc's tight 4-connection limit).
         # DailyTask (--side-work once --calc-work off) DOES still need calc_conn for daily() agg writes once locked.
@@ -2150,6 +2255,7 @@ def main(argv=None):
             bool(calc_dsn)
             and not calc_only
             and not media_only
+            and not ecs_calc_child
             and not (args.calc_work == "off" and (args.lanes == "backfill" or args.side_work == "off"))
         )
         conns = [connect(calc_dsn if calc_only else dsn)]
@@ -2182,6 +2288,7 @@ def main(argv=None):
                 lanes=tuple(x for x in args.lanes.split(",") if x),
                 cohort_delay=args.cohort_delay,
                 calc_conn=conns[0] if (calc_only or media_only) else (conns[1] if needs_calc else None),
+                calc_dsn=calc_dsn if ecs_calc_child else None,
                 deferred_rollups=state["pending_rollups"],
                 source_get=None if args.lanes == "backfill" or args.calc_work == "only" or media_only else __import__("vega.sources.http", fromlist=["json_getter"]).json_getter(),
                 backfill=(
