@@ -325,7 +325,12 @@ def country_names(conn):
 
 
 # Site keys of shared/cup-logos.json -> the Vega key of the cup-source competition.
-CUP_FAMILY = {"open-cup": "cup:open-cups:", "openligadb": "cup:openligadb:", "open-matchday": "cup:open-matchday:"}
+CUP_FAMILY = {
+    "open-cup": "cup:open-cups:",
+    "openligadb": "cup:openligadb:",
+    "open-matchday": "cup:open-matchday:",
+    "nations-results": "cup:nations-results:",
+}
 # The same cup under another source's key, which takes the logo of its site key: the site shows each
 # as an edition of that cup (cup-archives.js NATIONAL_CUP_ARCHIVES and GERMAN_CUP_FOLDER; cup-catalog.js,
 # the Nations League « Ligues A à D » of OpenLigaDB and International Results). Never by a name (VI-27).
@@ -341,12 +346,15 @@ CUP_LOGO_ALSO = {
     "open-matchday:SUI_CUP_swiss-cup": ("cup:open-cups:swiss-cup-archive",),
     "openligadb:nations-league": ("cup:nations-results:nations-league",),
 }
+_VEGA_MEDIA_PREFIX = "https://media.vega.invalid/"
 
 
 def cup_logos(conn):
     """Competition logos of shared/cup-logos.json (main, SportScore): the logo of a
     cup-source competition, of the same cup under another source's key (CUP_LOGO_ALSO), and of
-    a PitchAPI competition that has none. A competition not in the base yet counts unmatched."""
+    a PitchAPI competition that has none. Packed `media.vega.invalid` references are owned by
+    `vega.artwork`: never inserted unbacked and never allowed to overwrite existing artwork or
+    provenance. A competition not in the base yet counts unmatched."""
     written = unmatched = 0
     for key, logo in sorted(_shared("cup-logos.json")["logos"].items()):
         family, _, name = key.partition(":")
@@ -357,23 +365,44 @@ def cup_logos(conn):
         else:
             unmatched += 1  # a site key no source family names (test_source_snapshots L5)
             continue
+        image_url = logo.get("imageUrl")
+        is_vega_ref = isinstance(image_url, str) and image_url.startswith(_VEGA_MEDIA_PREFIX)
         asset = None
         for ref in refs:
             row = conn.execute(
                 "SELECT c.id, c.logo_asset_id FROM core.provider_ids p JOIN core.competitions c ON c.id = p.entity_id WHERE p.entity_type = 'competition' AND p.provider = %s AND p.provider_key = %s",
                 ref,
             ).fetchone()
-            if not row or not logo.get("imageUrl"):
+            if not row or not image_url:
                 unmatched += 1
                 continue
             if (ref[0] == "pitchapi" and row[1] is not None
                     or conn.execute("SELECT core.family_artwork_requires_proof(%s)", (row[0],)).fetchone()[0]):
                 continue
+            if is_vega_ref:
+                # Packed vega.artwork references must already be backed in S3/core.assets; never create unbacked
+                # rows (which would cause permanent asset_conflict in vega.artwork) and never clobber existing logos.
+                if row[1] is not None:
+                    continue
+                if asset is None:
+                    found = conn.execute(
+                        "SELECT id FROM core.assets WHERE source_url = %s AND s3_key IS NOT NULL AND sha256 IS NOT NULL",
+                        (image_url,),
+                    ).fetchone()
+                    if not found:
+                        continue
+                    asset = found[0]
+                conn.execute(
+                    "UPDATE core.competitions SET logo_asset_id = %s, updated_at = now() WHERE id = %s AND logo_asset_id IS NULL",
+                    (asset, row[0]),
+                )
+                written += 1
+                continue
             if asset is None:
                 # One asset per image, whatever the number of competitions it is the logo of.
-                found = conn.execute("SELECT id FROM core.assets WHERE source_url = %s", (logo["imageUrl"],)).fetchone()
+                found = conn.execute("SELECT id FROM core.assets WHERE source_url = %s", (image_url,)).fetchone()
                 asset = found[0] if found else conn.execute(
-                    "INSERT INTO core.assets(kind, source_url, author) VALUES ('logo', %s, %s) RETURNING id", (logo["imageUrl"], logo.get("source"))
+                    "INSERT INTO core.assets(kind, source_url, author) VALUES ('logo', %s, %s) RETURNING id", (image_url, logo.get("source"))
                 ).fetchone()[0]
                 conn.execute("UPDATE core.assets SET author = %s, updated_at = now() WHERE id = %s AND author IS DISTINCT FROM %s",
                              (logo.get("source"), asset, logo.get("source")))

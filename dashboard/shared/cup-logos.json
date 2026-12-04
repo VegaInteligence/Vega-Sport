@@ -1,6 +1,18 @@
 {
-  "retrievedAt": "2026-11-03T08:18:40.373Z",
+  "retrievedAt": "2026-12-04T19:40:00.000Z",
   "logos": {
+    "l_1XLtP0": {
+      "imageUrl": "https://media.vega.invalid/sha256/b31adccd346ceaceef8bd273824ef29bbc67f7e90dff032dc70a4c6821b8aab5.png",
+      "source": "Wikimedia Commons",
+      "slug": "fifa-world-cup",
+      "name": "FIFA World Cup"
+    },
+    "open-cup:world-cup-history": {
+      "imageUrl": "https://media.vega.invalid/sha256/b31adccd346ceaceef8bd273824ef29bbc67f7e90dff032dc70a4c6821b8aab5.png",
+      "source": "Wikimedia Commons",
+      "slug": "fifa-world-cup",
+      "name": "FIFA World Cup"
+    },
     "open-cup:club-world-cup": {
       "imageUrl": "https://img.thesports.com/football/competition/ceac41ef85151074cdbfc87f09e1b8a9.png",
       "source": "SportScore",
@@ -24,6 +36,54 @@
       "source": "SportScore",
       "slug": "coupe-de-france",
       "name": "Coupe de France"
+    },
+    "open-cup:copa-libertadores": {
+      "imageUrl": "https://media.vega.invalid/sha256/58ab0c7cc870ee64bf3f3333f0e1d00ee2c81c3afec0d8b1e807830d13a1b220.png",
+      "source": "Wikimedia",
+      "slug": "copa-libertadores",
+      "name": "Copa Libertadores"
+    },
+    "open-cup:copa-sudamericana": {
+      "imageUrl": "https://media.vega.invalid/sha256/3745d2a492cae438da0df607f7bf4b0b6ca5406a5b4502da9cd2504ae31930af.png",
+      "source": "Wikimedia",
+      "slug": "copa-sudamericana",
+      "name": "Copa Sudamericana"
+    },
+    "open-cup:concacaf-champions": {
+      "imageUrl": "https://media.vega.invalid/sha256/d443c865bcd134cfe67e97f8da23f45089c14b277f0120353f9daeb10bcea6eb.png",
+      "source": "Wikimedia",
+      "slug": "concacaf-champions-cup",
+      "name": "CONCACAF Champions Cup"
+    },
+    "open-cup:caf-champions-league": {
+      "imageUrl": "https://media.vega.invalid/sha256/5d36925e20306c3a6d3694b4a99a101d4380f9346e5fff29f74c7a1d02cecce7.png",
+      "source": "Wikimedia",
+      "slug": "caf-champions-league",
+      "name": "CAF Champions League"
+    },
+    "nations-results:afcon": {
+      "imageUrl": "https://media.vega.invalid/sha256/8fdf060ee33634e0f6b3793fd02385b851ded86190e95cf39e40a1a0a219e6a9.png",
+      "source": "Wikimedia",
+      "slug": "afcon",
+      "name": "Africa Cup of Nations"
+    },
+    "nations-results:copa-america": {
+      "imageUrl": "https://media.vega.invalid/sha256/2cb5bca82216284334da0db7ac1f9009b5af34a618427139daace164cbf5e004.png",
+      "source": "Wikimedia",
+      "slug": "copa-america",
+      "name": "Copa América"
+    },
+    "nations-results:asian-cup": {
+      "imageUrl": "https://media.vega.invalid/sha256/632368b3d35137f108a771233cd77f0221bf7b9ff1e6611c06b694e269fd9a08.png",
+      "source": "Wikimedia",
+      "slug": "afc-asian-cup",
+      "name": "AFC Asian Cup"
+    },
+    "nations-results:gold-cup": {
+      "imageUrl": "https://media.vega.invalid/sha256/bd487eb3a8497eb9f09a84c309e986582a018f7eca2f5364f39eaca39f2fce5a.png",
+      "source": "Wikimedia",
+      "slug": "concacaf-gold-cup",
+      "name": "CONCACAF Gold Cup"
     },
     "open-matchday:AUT_CUP_ofb-cup": {
       "imageUrl": "https://img.thesports.com/football/competition/6f803b0ca5b52b392cb3fb4225ad7186.png",
