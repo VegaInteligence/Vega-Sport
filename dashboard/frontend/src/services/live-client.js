@@ -13,54 +13,93 @@ const OFF_FOR_MS = 5 * 60 * 1000;
 
 let cached = null,
   cachedAt = 0,
-  pending = null;
+  pending = null,
+  configGen = 0;
 /** The live settings: { origin, enabled, http, realtime, key }, or null when they could not
  * be read. Settings that turn live on are kept for the visit (forgetLiveConfig drops them),
  * "live off" for OFF_FOR_MS, a failed read not at all: the next call asks again. */
 export function loadLiveConfig({ origin = ORIGIN, fetcher = fetch, now = Date.now() } = {}) {
   if (cached && (liveConfigured(cached) || now - cachedAt < OFF_FOR_MS)) return Promise.resolve(cached);
-  if (!pending)
-    pending = fetcher(`${origin}/live/config`, { headers: { Accept: "application/json" } })
+  if (!pending) {
+    const gen = configGen;
+    const req = fetcher(`${origin}/live/config`, { headers: { Accept: "application/json" } })
       .then((response) => (response.ok ? response.json() : Promise.reject(new Error(String(response.status)))))
       .then((body) => {
-        cached = { origin, enabled: body?.enabled === true, http: body?.http || "", realtime: body?.realtime || "", key: body?.key || "" };
-        cachedAt = now;
-        return cached;
+        const settings = { origin, enabled: body?.enabled === true, http: body?.http || "", realtime: body?.realtime || "", key: body?.key || "" };
+        if (gen === configGen) {
+          cached = settings;
+          cachedAt = now;
+        }
+        return settings;
       })
       .catch(() => null)
       .finally(() => {
-        pending = null;
+        if (pending === req) pending = null;
       });
+    pending = req;
+  }
   return pending;
 }
 /** Forget the settings read: the next loadLiveConfig asks the API again (a refused key). */
 export const forgetLiveConfig = () => {
+  configGen += 1;
   cached = null;
   pending = null;
 };
 export const liveConfigured = (config) =>
   Boolean(config && config.enabled && config.http && config.realtime && config.key);
 
-const MATCH = /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/;
+const MATCH = /^m_(?:[A-Za-z0-9]{6}|v\d{7,10})$/;
 const AHEAD = 30 * 60 * 1000,
-  SPAN = 3 * 60 * 60 * 1000;
+  SPAN = 4.5 * 60 * 60 * 1000;
+const TERMINAL = ["finished", "postponed", "canceled", "abandoned", "awarded"];
+const RETRY_DEFAULT_MS = 1000,
+  RETRY_MIN_MS = 250,
+  RETRY_MAX_MS = 10_000;
+const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15_000];
+
 /** How long after its kick-off a match not over by the feed is still taken as under way (the live window). */
 export const LIVE_SPAN_MS = SPAN;
 
-/** A match worth a live read: not over, kick-off within 30 minutes or under way (3 h). */
+/** A match worth a live read: not over, kick-off within 30 minutes or under way (4.5 h). */
 export function isLiveWindow(match, now = Date.now()) {
   if (!match || !MATCH.test(match.id || "")) return false;
-  if (["finished", "postponed", "canceled", "abandoned"].includes(match.status)) return false;
+  if (TERMINAL.includes(match.status)) return false;
   const kickoff = Date.parse(match.timeUtc || "");
   return Number.isFinite(kickoff) && now >= kickoff - AHEAD && now <= kickoff + SPAN;
 }
 
+const HTTP_DATE =
+  /^(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT|(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d{2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2} \d{2}:\d{2}:\d{2} GMT|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?: \d|\d{2}) \d{2}:\d{2}:\d{2} \d{4})$/;
+const clampRetry = (ms) => Math.min(RETRY_MAX_MS, Math.max(RETRY_MIN_MS, Math.round(ms)));
+function parseRetryAfter(header, now) {
+  if (typeof header !== "string") return RETRY_DEFAULT_MS;
+  const raw = header.trim();
+  if (!raw || /^[+-]/.test(raw)) return RETRY_DEFAULT_MS;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) return clampRetry(Number(raw) * 1000);
+  if (!HTTP_DATE.test(raw)) return RETRY_DEFAULT_MS;
+  const at = Date.parse(raw);
+  return Number.isFinite(at) ? clampRetry(at - now) : RETRY_DEFAULT_MS;
+}
+
 /** The full live state, or null when the match has none (404). */
-export async function readLive(id, { config, fetcher = fetch, signal } = {}) {
+export async function readLive(id, { config, fetcher = fetch, signal, now } = {}) {
   if (!MATCH.test(id || "")) return null;
   const response = await fetcher(`${config?.origin ?? ORIGIN}/live/matches/${id}`, { signal, headers: { Accept: "application/json" } });
   if (response.status === 404) return null;
-  if (!response.ok) throw new Error("Direct indisponible.");
+  if (response.status === 503) {
+    const error = new Error("Direct indisponible.");
+    const header = typeof response.headers?.get === "function" ? response.headers.get("retry-after") : null;
+    error.status = 503;
+    error.retryable = true;
+    error.retryAfterMs = parseRetryAfter(header, now ?? Date.now());
+    throw error;
+  }
+  if (!response.ok) {
+    const error = new Error("Direct indisponible.");
+    error.status = response.status;
+    throw error;
+  }
   return response.json();
 }
 
@@ -123,42 +162,162 @@ const base64url = (text) =>
   btoa(String.fromCharCode(...new TextEncoder().encode(text))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
 /** Subscribe to /live/match/{id} (AppSync Events WebSocket); returns the unsubscribe.
- * `onRefused` is called when AppSync refuses the connection or the subscription (an expired
- * key): the caller reads the settings again. */
-export function subscribeLive(id, onChange, { config, WebSocketImpl = globalThis.WebSocket, onRefused = () => {} } = {}) {
+ * Reconnects with jittered exponential backoff (1s -> 2s -> 4s -> 8s -> 15s, reset on
+ * connection_ack) on socket error/close and browser `online` events, calling `onReconnect`
+ * when a reconnected socket receives `connection_ack`. Never reconnects after explicit
+ * unsubscribe or after AppSync refuses the connection or subscription (`onRefused`). */
+export function subscribeLive(
+  id,
+  onChange,
+  {
+    config,
+    WebSocketImpl = globalThis.WebSocket,
+    onRefused = () => {},
+    onReconnect = () => {},
+    setTimer = setTimeout,
+    clearTimer = clearTimeout,
+    random = Math.random,
+    onlineTarget = globalThis.window,
+  } = {},
+) {
   if (!WebSocketImpl || !MATCH.test(id || "") || !liveConfigured(config)) return () => {};
   const authorization = { host: config.http, "x-api-key": config.key };
-  const socket = new WebSocketImpl(`wss://${config.realtime}/event/realtime`, [
-    "aws-appsync-event-ws",
-    "header-" + base64url(JSON.stringify(authorization)),
-  ]);
+  const url = `wss://${config.realtime}/event/realtime`;
+  const protocols = ["aws-appsync-event-ws", "header-" + base64url(JSON.stringify(authorization))];
   const subscription = `live-${id}`;
-  socket.onopen = () => socket.send(JSON.stringify({ type: "connection_init" }));
-  socket.onmessage = (message) => {
-    let data;
-    try {
-      data = JSON.parse(message.data);
-    } catch {
-      return;
-    }
-    // AppSync channel segments take letters, digits and dashes only: m_2fkSwK -> m-2fkSwK.
-    if (data.type === "connection_ack")
-      socket.send(JSON.stringify({ type: "subscribe", id: subscription, channel: `/live/match/${id.replace(/_/g, "-")}`, authorization }));
-    else if (["connection_error", "subscribe_error", "error"].includes(data.type)) onRefused();
-    else if (data.type === "data" && data.id === subscription) {
-      try {
-        onChange(JSON.parse(data.event));
-      } catch {
-        /* a change that is not JSON is ignored; the next full read repairs the state */
-      }
+  // AppSync channel segments take letters, digits and dashes only: m_2fkSwK -> m-2fkSwK.
+  const channel = `/live/match/${id.replace(/_/g, "-")}`;
+
+  let currentSocket = null,
+    reconnectTimer = null,
+    attempt = 0,
+    hasConnectedOnce = false,
+    closed = false,
+    refused = false,
+    onlineBound = false;
+
+  const clearReconnectTimer = () => {
+    if (reconnectTimer !== null) {
+      clearTimer(reconnectTimer);
+      reconnectTimer = null;
     }
   };
-  return () => {
+  const detachOnline = () => {
+    if (onlineBound && onlineTarget && typeof onlineTarget.removeEventListener === "function") {
+      onlineTarget.removeEventListener("online", onOnline);
+    }
+    onlineBound = false;
+  };
+  const closeSocket = (sock, sendUnsubscribe = false) => {
+    if (!sock) return;
     try {
-      if (socket.readyState === 1) socket.send(JSON.stringify({ type: "unsubscribe", id: subscription }));
-      socket.close();
+      if (sendUnsubscribe && sock.readyState === 1) sock.send(JSON.stringify({ type: "unsubscribe", id: subscription }));
+      sock.close();
     } catch {
       /* already closed */
     }
+  };
+  const jitteredDelay = (base) => {
+    const r = Number(random());
+    const unit = Number.isFinite(r) ? Math.min(1, Math.max(0, r)) : 0.5;
+    return Math.round(base * (0.8 + 0.2 * unit));
+  };
+  const scheduleReconnect = () => {
+    if (closed || refused || reconnectTimer !== null) return;
+    const base = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)];
+    attempt += 1;
+    reconnectTimer = setTimer(() => {
+      reconnectTimer = null;
+      if (!closed && !refused) connect();
+    }, jitteredDelay(base));
+  };
+  const drop = (sock) => {
+    if (closed || refused || sock !== currentSocket) return;
+    currentSocket = null;
+    closeSocket(sock, false);
+    scheduleReconnect();
+  };
+  const connect = () => {
+    if (closed || refused) return;
+    let sock;
+    try {
+      sock = new WebSocketImpl(url, protocols);
+    } catch {
+      scheduleReconnect();
+      return;
+    }
+    currentSocket = sock;
+    let acked = false;
+    sock.onopen = () => {
+      if (closed || refused || sock !== currentSocket) return;
+      try {
+        sock.send(JSON.stringify({ type: "connection_init" }));
+      } catch {
+        drop(sock);
+      }
+    };
+    sock.onmessage = (message) => {
+      if (closed || refused || sock !== currentSocket) return;
+      let data;
+      try {
+        data = JSON.parse(message.data);
+      } catch {
+        return;
+      }
+      if (data.type === "connection_ack") {
+        if (acked) return;
+        acked = true;
+        attempt = 0;
+        try {
+          sock.send(JSON.stringify({ type: "subscribe", id: subscription, channel, authorization }));
+        } catch {
+          drop(sock);
+          return;
+        }
+        const wasConnected = hasConnectedOnce;
+        hasConnectedOnce = true;
+        if (wasConnected) onReconnect();
+      } else if (["connection_error", "subscribe_error", "error"].includes(data.type)) {
+        refused = true;
+        clearReconnectTimer();
+        detachOnline();
+        currentSocket = null;
+        closeSocket(sock, false);
+        onRefused();
+      } else if (data.type === "data" && data.id === subscription) {
+        try {
+          onChange(JSON.parse(data.event));
+        } catch {
+          /* a change that is not JSON is ignored; the next full read repairs the state */
+        }
+      }
+    };
+    sock.onerror = () => drop(sock);
+    sock.onclose = () => drop(sock);
+  };
+  function onOnline() {
+    if (closed || refused) return;
+    clearReconnectTimer();
+    const prev = currentSocket;
+    currentSocket = null;
+    closeSocket(prev, false);
+    attempt = 0;
+    connect();
+  }
+
+  if (onlineTarget && typeof onlineTarget.addEventListener === "function") {
+    onlineTarget.addEventListener("online", onOnline);
+    onlineBound = true;
+  }
+  connect();
+
+  return () => {
+    if (closed) return;
+    closed = true;
+    clearReconnectTimer();
+    detachOnline();
+    const sock = currentSocket;
+    currentSocket = null;
+    closeSocket(sock, true);
   };
 }

@@ -114,7 +114,7 @@ export function fixtureMoment(fixture) {
   return { kickoff, day: kickoff === null ? fixture.date : parisDay(kickoff) };
 }
 
-const OVER = new Set(["finished", "postponed", "canceled", "abandoned"]);
+const OVER = new Set(["finished", "postponed", "canceled", "abandoned", "awarded"]);
 /**
  * A row's state at `now`: "over" with a score (finished), "off" for a match postponed, canceled or abandoned, "live"
  * while the feed plays it or, still not started by the feed, during the site's live window (tickState), else "upcoming".

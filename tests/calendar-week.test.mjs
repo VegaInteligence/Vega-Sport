@@ -126,6 +126,9 @@ test("a row is over, in play, off or to come", () => {
   assert.equal(fixtureState({ status: "in_play" }, now - 60e3 * 40, now), "live");
   assert.equal(fixtureState({ status: "not_started" }, now + 60e3, now), "upcoming");
   assert.equal(fixtureState({ status: "postponed" }, now + 60e3, now), "off");
+  assert.equal(fixtureState({ status: "awarded" }, now - 60e3 * 40, now), "off");
+  assert.equal(fixtureState({ status: "not_started" }, now - 4 * 3600e3, now), "live");
+  assert.equal(fixtureState({ status: "not_started" }, now - (4.5 * 3600e3 + 1), now), "stale");
   assert.equal(fixtureState({ status: "not_started" }, now - 5 * 3600e3, now), "stale");
 });
 

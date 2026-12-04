@@ -4,76 +4,234 @@ import { applyLive, forgetLiveConfig, liveConfigured, loadLiveConfig, missing, n
 
 // The full state is read again every 30 s: a missed broadcast never lasts.
 const REFRESH_MS = 30_000;
-// After a gap, the full read is retried until it reaches the revision seen (CloudFront 2 s).
+// After a gap or 503, the full read is retried with bounded attempts (CloudFront 2 s).
 const RETRY_MS = 2_000,
-  RETRIES = 3;
+  RETRIES = 3,
+  MAX_PENDING = 100;
 
 const visible = () => typeof document === "undefined" || document.visibilityState !== "hidden";
 
 /** The live state of a match while `enabled` (services/live-client.js), else null. The live
  * settings (GET /live/config) are looked at every 30 s while the match is in its window:
- * read again after a failure, after five minutes of "live off", or when AppSync refuses the
- * key; without live nothing more is asked. It only listens while the tab is on screen (doc
- * "Onglet visible uniquement"): a hidden tab unsubscribes, and coming back reads the full
- * state and subscribes again. */
+ * read again after a failure, after five minutes of "live off", or immediately when AppSync
+ * refuses the key; without live nothing more is asked. It only listens while the tab is on
+ * screen (doc "Onglet visible uniquement"): a hidden tab unsubscribes, and coming back reads
+ * the full state and subscribes again. */
 export default function useLiveMatch(id, enabled) {
   const [state, setState] = useState(null);
   const [config, setConfig] = useState(null);
   const current = useRef(null);
+  const refreshConfigRef = useRef(null);
+  const refusedConfigRef = useRef(null);
   const wanted = Boolean(enabled && id);
   useEffect(() => {
-    if (!wanted) return undefined;
-    let live = true;
-    const check = () =>
-      loadLiveConfig().then((settings) => {
-        if (live) setConfig((old) => (JSON.stringify(old) === JSON.stringify(settings) ? old : settings));
+    if (!wanted) {
+      refreshConfigRef.current = null;
+      refusedConfigRef.current = null;
+      return undefined;
+    }
+    let live = true,
+      checkSeq = 0;
+    const check = () => {
+      const seq = ++checkSeq;
+      if (refusedConfigRef.current) forgetLiveConfig();
+      return loadLiveConfig().then((settings) => {
+        if (!live || seq !== checkSeq) return settings;
+        const sig = settings ? JSON.stringify(settings) : null;
+        if (refusedConfigRef.current && (!liveConfigured(settings) || sig !== refusedConfigRef.current)) {
+          refusedConfigRef.current = null;
+        }
+        setConfig((old) => (JSON.stringify(old) === sig ? old : settings));
+        return settings;
       });
+    };
+    refreshConfigRef.current = check;
     check();
     const timer = setInterval(check, REFRESH_MS);
     return () => {
       live = false;
+      refreshConfigRef.current = null;
+      refusedConfigRef.current = null;
       clearInterval(timer);
     };
   }, [wanted]);
   const active = wanted && liveConfigured(config);
   useEffect(() => {
-    current.current = null;
-    if (!active) {
+    if (!active || current.current?.match !== id) {
+      current.current = null;
       setState(null);
-      return undefined;
     }
+    if (!active) return undefined;
     let live = true,
       timer = null,
       retry = null,
+      retryKind = null,
+      activeRun = 0,
+      loadSeq = 0,
+      inFlightCount = 0,
+      wantedRev = 0,
+      runController = null,
       unsubscribe = () => {};
-    const controller = new AbortController();
+    const pending = new Map();
+    const bufferMessage = (message) => {
+      if (typeof message?.revision !== "number") return;
+      pending.set(message.revision, message);
+      if (pending.size > MAX_PENDING) {
+        const oldest = Math.min(...pending.keys());
+        pending.delete(oldest);
+      }
+    };
+    const replayPending = (base) => {
+      if (!base || pending.size === 0) return { state: base, gapRev: 0 };
+      let next = base;
+      let gapRev = 0;
+      const ordered = [...pending.values()].sort((a, b) => (a.revision ?? 0) - (b.revision ?? 0));
+      for (const msg of ordered) {
+        const rev = msg.revision ?? 0;
+        if (rev <= (next.revision ?? 0)) {
+          pending.delete(rev);
+        } else if (missing(next, msg)) {
+          gapRev = Math.max(gapRev, rev);
+        } else {
+          next = applyLive(next, msg);
+          pending.delete(rev);
+        }
+      }
+      return { state: next, gapRev };
+    };
+    const clearRetry = () => {
+      if (retry != null) {
+        clearTimeout(retry);
+        retry = null;
+      }
+      retryKind = null;
+    };
+    const scheduleRetry = (delay, kind, fn) => {
+      clearRetry();
+      retryKind = kind;
+      retry = setTimeout(() => {
+        retry = null;
+        retryKind = null;
+        fn();
+      }, delay);
+    };
     const set = (next) => {
       current.current = next;
       setState(next);
     };
-    const load = (atLeast = 0, attempt = 1) =>
-      readLive(id, { config, signal: controller.signal })
+    const load = (atLeast = 0, attempt = 1) => {
+      clearRetry();
+      const run = activeRun;
+      const seq = ++loadSeq;
+      wantedRev = Math.max(wantedRev, atLeast);
+      const target = wantedRev;
+      const signal = runController?.signal;
+      inFlightCount += 1;
+      return readLive(id, { config, signal })
         .then((body) => {
-          if (!live) return;
-          if (newer(current.current, body)) set(body);
-          if (body && (body.revision ?? 0) < atLeast && attempt < RETRIES)
-            retry = setTimeout(() => load(atLeast, attempt + 1), RETRY_MS);
+          if (run === activeRun) inFlightCount = Math.max(0, inFlightCount - 1);
+          if (!live || run !== activeRun) return;
+          if (body === null && seq !== loadSeq) return;
+          let next = newer(current.current, body) ? body : current.current;
+          const replayed = replayPending(next);
+          next = replayed.state;
+          const gapRev = replayed.gapRev;
+          if (gapRev > 0) wantedRev = Math.max(wantedRev, gapRev);
+          if (next !== current.current) set(next);
+          if (seq !== loadSeq) return;
+          const rev = next?.revision ?? 0;
+          const needed = Math.max(target, wantedRev);
+          if (target === 0 && gapRev > rev) {
+            load(needed, 1);
+            return;
+          }
+          if (!next && pending.size > 0) {
+            if (attempt < RETRIES) {
+              const maxPending = Math.max(...pending.keys());
+              scheduleRetry(RETRY_MS, "gap", () => load(Math.max(needed, maxPending), attempt + 1));
+            } else wantedRev = 0;
+            return;
+          }
+          if (next && rev >= needed) {
+            wantedRev = 0;
+            return;
+          }
+          if (next && rev < needed) {
+            if (attempt < RETRIES) scheduleRetry(RETRY_MS, "gap", () => load(needed, attempt + 1));
+            else wantedRev = 0;
+          }
         })
-        .catch(() => {});
+        .catch((err) => {
+          if (run === activeRun) inFlightCount = Math.max(0, inFlightCount - 1);
+          if (!live || run !== activeRun || seq !== loadSeq) return;
+          if (err?.status === 503 && attempt < RETRIES) {
+            scheduleRetry(err.retryAfterMs ?? RETRY_MS, "503", () => load(Math.max(target, wantedRev), attempt + 1));
+          } else {
+            wantedRev = 0;
+          }
+        });
+    };
     const onMessage = (message) => {
+      if (!live || !message || message.match !== id) return;
+      if (current.current === null) {
+        bufferMessage(message);
+        if (typeof message.revision === "number") {
+          wantedRev = Math.max(wantedRev, message.revision);
+          if (inFlightCount === 0 && retry === null) load(message.revision, 1);
+        }
+        return;
+      }
+      if (missing(current.current, message)) {
+        bufferMessage(message);
+        wantedRev = Math.max(wantedRev, message.revision ?? 0);
+        if (retryKind === "503" || retry !== null || inFlightCount > 0) return;
+        load(wantedRev, 1);
+        return;
+      }
+      let next = applyLive(current.current, message);
+      if (next !== current.current) {
+        const replayed = replayPending(next);
+        next = replayed.state;
+        set(next);
+        if (replayed.gapRev > (next.revision ?? 0)) {
+          wantedRev = Math.max(wantedRev, replayed.gapRev);
+          if (retryKind !== "503" && retry === null && inFlightCount === 0) load(wantedRev, 1);
+        }
+      }
+    };
+    const onRefused = () => {
       if (!live) return;
-      if (missing(current.current, message)) load(message.revision);
-      else set(applyLive(current.current, message));
+      refusedConfigRef.current = JSON.stringify(config);
+      const refresh = refreshConfigRef.current;
+      if (refresh) refresh();
+      else forgetLiveConfig();
     };
     const start = () => {
       if (timer) return;
-      load();
-      timer = setInterval(load, REFRESH_MS);
-      unsubscribe = subscribeLive(id, onMessage, { config, onRefused: forgetLiveConfig });
+      activeRun += 1;
+      loadSeq = 0;
+      inFlightCount = 0;
+      wantedRev = 0;
+      runController = new AbortController();
+      load(0, 1);
+      timer = setInterval(() => load(), REFRESH_MS);
+      unsubscribe = subscribeLive(id, onMessage, {
+        config,
+        onRefused,
+        onReconnect: () => load(),
+      });
     };
     const stop = () => {
+      activeRun += 1;
+      inFlightCount = 0;
+      wantedRev = 0;
+      if (runController) {
+        runController.abort();
+        runController = null;
+      }
       clearInterval(timer);
-      clearTimeout(retry);
+      clearRetry();
+      pending.clear();
       timer = null;
       unsubscribe();
       unsubscribe = () => {};
@@ -83,10 +241,9 @@ export default function useLiveMatch(id, enabled) {
     if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility);
     return () => {
       live = false;
-      controller.abort();
       stop();
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [id, active, config]);
-  return state;
+  return active && state?.match === id ? state : null;
 }
