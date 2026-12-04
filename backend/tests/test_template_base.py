@@ -149,8 +149,10 @@ class KeyTest(unittest.TestCase):
                 with ExitStack() as stack:
                     for p in patches:
                         stack.enter_context(p)
+                    orig_setup = cls.__dict__.get("_unwrapped_setUpClass")
+                    run_setup = (lambda c=cls, fn=orig_setup: fn.__func__(c)) if isinstance(orig_setup, classmethod) else cls.setUpClass
                     with self.assertRaises(RuntimeError, msg=f"{mod_name}.{cls_name} must reject vega_v2_local"):
-                        cls.setUpClass()
+                        run_setup()
 
 
 @unittest.skipUnless(DSN, "requires dedicated local vega_v2_clone_test DB")

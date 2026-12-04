@@ -21,7 +21,7 @@ from vega.panna import ingest, reconcile
 from vega.store import migrate as apply_migrations
 
 
-TEST_DSN = os.environ.get("VEGA_V2_TEST_DSN", "postgresql://postgres:postgres@127.0.0.1:55483/vega_v2_panna_test")
+TEST_DSN = os.environ.get("VEGA_V2_PANNADATA_E2E_DSN") or os.environ.get("VEGA_V2_TEST_DSN")
 
 
 def _write_parquet(directory: Path, name: str, data: dict) -> Path:
@@ -100,11 +100,16 @@ class TestOutfieldGkAndUefaQualifyingPure(unittest.TestCase):
         self.assertEqual(ledger["outside"], 1)
 
 
+@unittest.skipUnless(TEST_DSN, "requires disposable local test DB (VEGA_V2_PANNADATA_E2E_DSN / VEGA_V2_TEST_DSN)")
 class TestOutfieldGkAndUefaQualifyingE2E(unittest.TestCase):
     """End-to-end PostgreSQL tests covering Opta ingest, repair, standings, and forecasts."""
 
     @classmethod
     def setUpClass(cls):
+        from template_base import is_disposable_local_dsn
+
+        if not is_disposable_local_dsn(TEST_DSN):
+            raise RuntimeError("Disposable local test database required")
         cls.conn = psycopg.connect(TEST_DSN, autocommit=True)
         with cls.conn.cursor() as cur:
             cur.execute("DROP SCHEMA IF EXISTS core, agg, api, ops CASCADE")

@@ -23,9 +23,9 @@ VEGA_V2_API_NODE_TEST_DSN="postgresql://postgres:postgres@127.0.0.1:55483/vega_v
   backend/api/test/cup-match-details.test.mjs
 
 # 2. Backend E2E (PostgreSQL 18.3) + pure unit regression tests
-PYTHONPATH=backend \
-  VEGA_V2_TEST_DSN="postgresql://postgres:postgres@127.0.0.1:55483/vega_v2_panna_test" \
-  python3 -m unittest backend/tests/test_outfield_gk_and_uefa_qualifying.py -v
+PYTHONPATH=backend:backend/tests \
+  VEGA_V2_PANNADATA_E2E_DSN="postgresql://postgres:postgres@127.0.0.1:55483/vega_v2_panna_test" \
+  python3 -m unittest backend/tests/test_panna_phase3_outfield_gk_and_uefa_qualifying.py -v
 
 PYTHONPATH=backend python3 -m unittest \
   backend/tests/test_forecast.py \
