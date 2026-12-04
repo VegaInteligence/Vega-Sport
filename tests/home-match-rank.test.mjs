@@ -56,6 +56,8 @@ const { MatchOfTheWeek } = await compile("components/HomeMatchday.jsx", {
   "./Hint.jsx": { Term: ({ children }) => children },
   "../hooks/FootballContext.jsx": { useFootball: () => ({ href: (p, q = {}) => p + "?" + new URLSearchParams(q) }) },
   "../hooks/useCrestColours.js": { __esModule: true, default: () => ({}) },
+  "../hooks/useLiveMatch.js": { __esModule: true, default: () => null },
+  "../services/match-live.js": await src("services/match-live.js"),
   "../services/resources.js": {
     json: (url) => url,
     useResource: (key, loader, enabled = true) => {

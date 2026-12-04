@@ -9,9 +9,11 @@ import { nationalTeamLabel } from "../services/national-flags.js";
 import { Term } from "./Hint.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import useCrestColours from "../hooks/useCrestColours.js";
+import useLiveMatch from "../hooks/useLiveMatch.js";
 import { json, useResource } from "../services/resources.js";
 import { number } from "../services/format.js";
 import { kickoffFormatter } from "../services/fixtures.js";
+import { liveRunning, liveTickState } from "../services/match-live.js";
 import {
   internationalLabel,
   leagueOf,
@@ -173,53 +175,92 @@ export function HomeTicker({
 }
 
 /**
- * A match to come or in play, in a result's box: the competition and the kick-off (Paris time, as « À l'affiche »)
- * or « En direct »; the teams, never a score; in the foot, where a result has its xG, the pre-match forecast when the
- * record has one (home, draw, away: a bar in the matches lists' colours, then the shares), else nothing.
+ * A match to come or in play, in a result's box: the competition and either the kick-off (Paris time, as « À l'affiche »)
+ * or the live clock / status from `useLiveMatch` when `m.tick === "live"`. Teams show live scores only when the live feed
+ * reports both finite scores (never stale fixture scores or fabricated 0–0); in the foot, where a result has its xG, the
+ * pre-match forecast when the record has one (home, draw, away: a bar in the matches lists' colours, then the shares),
+ * else nothing.
  */
 function ComingTick({ match: m, competitions, f, anchor }) {
   const { t } = useI18n();
   const { fixture } = m,
     live = m.tick === "live",
+    liveData = useLiveMatch(fixture.id, live, { scoreOnly: true }),
+    tickLive = liveTickState(liveData, {
+      isLive: live,
+      kickoffText: live || !Number.isFinite(m.time) ? "" : kickoffFormatter.format(m.time),
+      t,
+    }),
     home = fixture.home_team || {},
     away = fixture.away_team || {},
     competition = competitions.get(leagueOf(fixture)),
+    compLabel = shortCompetition(
+      leagueOf(fixture),
+      competition?.name || fixture.league?.name,
+    ),
     odds = tickForecast(m),
-    // As the matches lists: the feed's not-started match opens on « À venir », the others on the result.
+    // As the matches lists: the feed's not-started match opens on « À venir », in-play/live on the match view.
     href =
-      fixture.status === "in_play"
+      fixture.status === "in_play" ||
+      (live && (tickLive.scores !== null || liveRunning(liveData) || tickLive.tone === "over"))
         ? matchHref(f, {
             id: fixture.id,
             leagueId: fixture.league?.id,
             season: fixture.season,
           })
-        : fixtureHref(f, fixture);
+        : fixtureHref(f, fixture),
+    topAriaLabel = live
+      ? `${compLabel} — ${home.name} – ${away.name}, ${
+          tickLive.tone === "live" && tickLive.clock !== t("common.live")
+            ? `${t("common.live")} ${tickLive.clock}`
+            : tickLive.clock
+        }`
+      : undefined;
   return (
-    <div className="home-tick" data-ticker-anchor={anchor ? "" : undefined}>
-      <Link className="home-tick-top" href={href} prefetch={false}>
-        <span>
-          {shortCompetition(
-            leagueOf(fixture),
-            competition?.name || fixture.league?.name,
-          )}
-        </span>
-        <span>{live ? t("common.live") : kickoffFormatter.format(m.time)}</span>
+    <div
+      className="home-tick"
+      data-live-tone={tickLive.tone || undefined}
+      data-ticker-anchor={anchor ? "" : undefined}
+    >
+      <Link
+        className="home-tick-top"
+        href={href}
+        prefetch={false}
+        aria-label={topAriaLabel}
+      >
+        <span>{compLabel}</span>
+        {tickLive.tone ? (
+          <span className="home-tick-live" data-tone={tickLive.tone}>
+            {tickLive.showDot && (
+              <i className="home-tick-dot" aria-hidden="true" />
+            )}
+            <span>{tickLive.clock}</span>
+          </span>
+        ) : (
+          <span>{tickLive.clock}</span>
+        )}
       </Link>
-      {[home, away].map((team, i) => (
-        <Link
-          key={i}
-          className="home-tick-team"
-          href={f.href("/clubs/", { id: team.id })}
-          prefetch={false}
-        >
-          <Media
-            name={team.name}
-            url={team.image_url}
-            className="crest home-crest-xs"
-          />
-          <span>{team.name}</span>
-        </Link>
-      ))}
+      {[home, away].map((team, i) => {
+        const score = tickLive.scores ? tickLive.scores[i] : null,
+          other = tickLive.scores ? tickLive.scores[1 - i] : null,
+          lost = tickLive.isOver && score !== null && other !== null && score < other;
+        return (
+          <Link
+            key={i}
+            className={`home-tick-team${lost ? " is-lost" : ""}`}
+            href={f.href("/clubs/", { id: team.id })}
+            prefetch={false}
+          >
+            <Media
+              name={team.name}
+              url={team.image_url}
+              className="crest home-crest-xs"
+            />
+            <span>{team.name}</span>
+            {score !== null && <b>{score}</b>}
+          </Link>
+        );
+      })}
       <Link
         className="home-tick-foot"
         href={href}

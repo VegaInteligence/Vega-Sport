@@ -219,6 +219,8 @@ const matchday = await compile("components/HomeMatchday.jsx", {
   "./Hint.jsx": { Term: ({ children }) => children },
   "../hooks/FootballContext.jsx": { useFootball: () => ({ href: hrefOf }) },
   "../hooks/useCrestColours.js": { __esModule: true, default: () => ({}) },
+  "../hooks/useLiveMatch.js": { __esModule: true, default: () => null },
+  "../services/match-live.js": await src("services/match-live.js"),
   "../services/resources.js": { json: async () => null, useResource: () => ({}) },
   "../services/format.js": await src("services/format.js"),
   "../services/fixtures.js": fixtures,

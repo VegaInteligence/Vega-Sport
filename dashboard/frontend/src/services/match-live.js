@@ -22,7 +22,11 @@ const EVENT_LABELS = {
   var: "Décision vidéo",
 };
 
-export const liveMinute = (minute, added) => (minute == null ? "—" : `${minute}${added ? `+${added}` : ""}’`);
+export const liveMinute = (minute, added) => {
+  if (!Number.isInteger(minute) || minute < 0) return "—";
+  const add = Number.isInteger(added) && added > 0 ? `+${added}` : "";
+  return `${minute}${add}’`;
+};
 
 /** The feed runs the page: it has a state, the match has started, and the base has not taken the score over. */
 export const liveRunning = (live) => Boolean(live && live.status !== "scheduled" && live.families?.score !== "core");
@@ -36,6 +40,52 @@ export function liveStatus(live) {
   if (live.period === "penalties") return { label: "En direct · Tirs au but", clock: "Tirs au but", tone: "live" };
   const clock = live.minute != null ? liveMinute(live.minute, live.minuteAdded) : "En direct";
   return { label: live.minute != null ? `En direct · ${clock}` : "En direct", clock, tone: "live", period: LIVE_PERIODS[live.period] || null };
+}
+
+/**
+ * Compact live state for an Overview (« Vue d'ensemble ») ticker card (`ComingTick`):
+ * `{ tone, showDot, clock, scores, isOver }`.
+ * - Upcoming ticks (`isLive === false`) never display a live badge or score.
+ * - Unavailable / `scheduled` live feeds fall back to `common.live` with `scores: null` (never a fake `0–0`).
+ * - Active `in_play` / `half_time` / `penalties` show localized clock + tabular scores when both sides are finite.
+ * - Provisional `finished` (including after `families.score === "core"` handoff while `/api/read/home` is still cached)
+ *   switches to `common.finished` with `isOver: true` so the losing side dims identically to `ClubTick`.
+ */
+export function liveTickState(live, { isLive = false, kickoffText = "", t = (k) => k } = {}) {
+  if (!isLive) {
+    return { tone: null, showDot: false, clock: kickoffText, scores: null, isOver: false };
+  }
+  const validScore = (v) => Number.isInteger(v) && v >= 0;
+  const hasScores = validScore(live?.score?.home) && validScore(live?.score?.away);
+  const scores = hasScores ? [live.score.home, live.score.away] : null;
+  if (live?.status === "finished") {
+    return { tone: "over", showDot: false, clock: t("common.finished"), scores, isOver: true };
+  }
+  if (live?.status === "abandoned") {
+    return { tone: "over", showDot: false, clock: t("common.abandoned"), scores, isOver: false };
+  }
+  if (!liveRunning(live)) {
+    return { tone: "live", showDot: true, clock: t("common.live"), scores: null, isOver: false };
+  }
+  if (live.status === "suspended") {
+    const hasMin = Number.isInteger(live.minute) && live.minute >= 0;
+    return {
+      tone: "pause",
+      showDot: true,
+      clock: hasMin ? liveMinute(live.minute, live.minuteAdded) : t("common.live"),
+      scores,
+      isOver: false,
+    };
+  }
+  if (live.status === "half_time") {
+    return { tone: "pause", showDot: true, clock: t("common.halfTime"), scores, isOver: false };
+  }
+  if (live.period === "penalties") {
+    return { tone: "live", showDot: true, clock: t("common.penaltiesShort"), scores, isOver: false };
+  }
+  const hasMinute = Number.isInteger(live.minute) && live.minute >= 0;
+  const clock = hasMinute ? liveMinute(live.minute, live.minuteAdded) : t("common.live");
+  return { tone: "live", showDot: true, clock, scores, isOver: false };
 }
 
 const sideOf = (teamId, match) => (teamId === match?.home?.id ? "home" : teamId === match?.away?.id ? "away" : null);
