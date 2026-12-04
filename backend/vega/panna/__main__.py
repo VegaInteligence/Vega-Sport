@@ -15,6 +15,8 @@ from .ingest import repair_shot_coords, repair_shot_situations
 from .ownership import (
     merge_reep_zero_fact_stubs,
     purge_phantom_pms,
+    repair_false_dob_merges,
+    repair_pitchapi_lineup_duplicates,
     repair_stranded_merged_pfo,
 )
 from .reconcile import (
@@ -96,6 +98,7 @@ def main(argv=None) -> int:
             "repair-incompatible-merges", "unmerge-false-positives",
             "repair-shot-coords", "repair-shot-situations", "repair-phase3-cleanup",
             "merge-reep-zero-fact-stubs", "purge-phantom-pms", "repair-stranded-pfo",
+            "repair-false-dob-merges", "repair-pitchapi-dup-players",
             "purge-merged-team-agg", "purge-orphan-forecasts",
             "unfreeze-unplayed-dual", "repair-zeroed-xmetrics", "repair-over11-starters",
             "reep-audit", "reep-bridge",
@@ -354,6 +357,47 @@ def main(argv=None) -> int:
 
         if args.mode == "repair-stranded-pfo":
             summary = repair_stranded_merged_pfo(conn, dry_run=args.dry_run)
+            print(json.dumps(summary, indent=2, default=str))
+            return 0 if summary.get("status", "ok") == "ok" else 1
+
+        if args.mode == "repair-false-dob-merges":
+            calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
+            scratch_path = Path(args.scratch) if args.scratch else None
+            lu_path = Path(args.opta_lineups) if args.opta_lineups else None
+            op_path = Path(args.opta_players) if args.opta_players else None
+            if calc_url:
+                with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
+                    if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
+                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                    summary = repair_false_dob_merges(
+                        conn, opta_lineups_path=lu_path, opta_players_path=op_path,
+                        calc_conn=calc_conn, scratch_dir=scratch_path, dry_run=args.dry_run,
+                    )
+            else:
+                if not args.dry_run and not _has_agg_delete_privilege(conn):
+                    return _fail_missing_agg_privilege(args.mode, is_calc_conn=False)
+                summary = repair_false_dob_merges(
+                    conn, opta_lineups_path=lu_path, opta_players_path=op_path,
+                    scratch_dir=scratch_path, dry_run=args.dry_run,
+                )
+            print(json.dumps(summary, indent=2, default=str))
+            return 0 if summary.get("status", "ok") == "ok" else 1
+
+        if args.mode == "repair-pitchapi-dup-players":
+            calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
+            if calc_url:
+                with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
+                    if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
+                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                    summary = repair_pitchapi_lineup_duplicates(
+                        conn, calc_conn=calc_conn, dry_run=args.dry_run,
+                    )
+            else:
+                if not args.dry_run and not _has_agg_delete_privilege(conn):
+                    return _fail_missing_agg_privilege(args.mode, is_calc_conn=False)
+                summary = repair_pitchapi_lineup_duplicates(
+                    conn, dry_run=args.dry_run,
+                )
             print(json.dumps(summary, indent=2, default=str))
             return 0 if summary.get("status", "ok") == "ok" else 1
 
