@@ -837,16 +837,18 @@ def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[
                 det_rows,
                 ["season_id", "match_id", "player_id"],
             )
-            # P1-8: Also handle teams split across batch boundaries under the match lock!
+            # P1-8 + PN-92B: Handle teams split across batch boundaries AND prune stale pre-match PitchAPI forecast
+            # rows lacking opta_lineup_details (when zero facts) + normalize all remaining non-XI rows via LEFT JOIN!
             touched_keys = sorted(lineups_rows.keys())
             if touched_keys:
+                tk_params = ([k[0] for k in touched_keys], [k[1] for k in touched_keys], [k[2] for k in touched_keys])
                 conn.execute(
                     """WITH chk AS (
                          SELECT lp.season_id, lp.match_id, lp.team_id
                          FROM unnest(%s::smallint[], %s::integer[], %s::integer[]) AS u(sid, mid, tid)
                          JOIN core.lineup_players lp
                            ON lp.season_id = u.sid AND lp.match_id = u.mid AND lp.team_id = u.tid
-                         JOIN core.opta_lineup_details d
+                         LEFT JOIN core.opta_lineup_details d
                            ON d.season_id = lp.season_id AND d.match_id = lp.match_id AND d.player_id = lp.player_id
                          GROUP BY 1, 2, 3
                          HAVING count(*) FILTER (WHERE lp.is_starter IS TRUE) > 11
@@ -861,23 +863,102 @@ def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[
                                 AND (d.sub_on_minute IS NULL OR d.sub_on_minute <= 0)
                             ) = 11
                        )
-                       UPDATE core.lineup_players lp
-                       SET is_starter = (
-                         d.formation_place IS NOT NULL
-                         AND d.formation_place BETWEEN 1 AND 11
-                         AND lower(coalesce(d.position, '')) <> 'substitute'
-                         AND (d.sub_on_minute IS NULL OR d.sub_on_minute <= 0)
-                       )
-                       FROM chk, core.opta_lineup_details d
+                       DELETE FROM core.lineup_players lp
+                       USING chk
                        WHERE lp.season_id = chk.season_id AND lp.match_id = chk.match_id AND lp.team_id = chk.team_id
-                         AND d.season_id = lp.season_id AND d.match_id = lp.match_id AND d.player_id = lp.player_id
-                         AND lp.is_starter IS DISTINCT FROM (
-                           d.formation_place IS NOT NULL
-                           AND d.formation_place BETWEEN 1 AND 11
-                           AND lower(coalesce(d.position, '')) <> 'substitute'
-                           AND (d.sub_on_minute IS NULL OR d.sub_on_minute <= 0)
+                         AND lp.is_starter IS TRUE
+                         AND NOT EXISTS (
+                           SELECT 1 FROM core.opta_lineup_details d
+                           WHERE d.season_id = lp.season_id AND d.match_id = lp.match_id AND d.player_id = lp.player_id
+                         )
+                         AND NOT EXISTS (
+                           SELECT 1 FROM core.player_match_stats pms
+                           WHERE pms.season_id = lp.season_id AND pms.match_id = lp.match_id AND pms.player_id = lp.player_id
+                         )
+                         AND NOT EXISTS (
+                           SELECT 1 FROM core.match_events ev
+                           WHERE ev.season_id = lp.season_id AND ev.match_id = lp.match_id
+                             AND (ev.player_id = lp.player_id OR ev.related_player_id = lp.player_id)
+                         )
+                         AND NOT EXISTS (
+                           SELECT 1 FROM core.shots sh
+                           WHERE sh.season_id = lp.season_id AND sh.match_id = lp.match_id
+                             AND (sh.player_id = lp.player_id OR sh.keeper_id = lp.player_id)
+                         )
+                         AND NOT EXISTS (
+                           SELECT 1 FROM core.match_actions ma
+                           WHERE ma.season_id = lp.season_id AND ma.match_id = lp.match_id AND ma.player_id = lp.player_id
+                         )
+                         AND NOT EXISTS (
+                           SELECT 1 FROM core.player_heatmaps hm
+                           WHERE hm.season_id = lp.season_id AND hm.match_id = lp.match_id AND hm.player_id = lp.player_id
+                         )
+                         AND NOT EXISTS (
+                           SELECT 1 FROM core.pass_network_nodes pn
+                           WHERE pn.season_id = lp.season_id AND pn.match_id = lp.match_id AND pn.player_id = lp.player_id
+                         )
+                         AND NOT EXISTS (
+                           SELECT 1 FROM core.pass_network_edges pe
+                           WHERE pe.season_id = lp.season_id AND pe.match_id = lp.match_id
+                             AND (pe.from_player_id = lp.player_id OR pe.to_player_id = lp.player_id)
+                         )
+                         AND NOT EXISTS (
+                           SELECT 1 FROM core.player_physical_match ppm
+                           WHERE ppm.season_id = lp.season_id AND ppm.match_id = lp.match_id AND ppm.player_id = lp.player_id
+                         )
+                         AND NOT EXISTS (
+                           SELECT 1 FROM core.player_match_advanced pma
+                           WHERE pma.season_id = lp.season_id AND pma.match_id = lp.match_id AND pma.player_id = lp.player_id
+                         )
+                         AND NOT EXISTS (
+                           SELECT 1 FROM core.player_match_half_stats pmh
+                           WHERE pmh.season_id = lp.season_id AND pmh.match_id = lp.match_id AND pmh.player_id = lp.player_id
                          )""",
-                    ([k[0] for k in touched_keys], [k[1] for k in touched_keys], [k[2] for k in touched_keys]),
+                    tk_params,
+                )
+                conn.execute(
+                    """WITH chk AS (
+                         SELECT lp.season_id, lp.match_id, lp.team_id
+                         FROM unnest(%s::smallint[], %s::integer[], %s::integer[]) AS u(sid, mid, tid)
+                         JOIN core.lineup_players lp
+                           ON lp.season_id = u.sid AND lp.match_id = u.mid AND lp.team_id = u.tid
+                         LEFT JOIN core.opta_lineup_details d
+                           ON d.season_id = lp.season_id AND d.match_id = lp.match_id AND d.player_id = lp.player_id
+                         GROUP BY 1, 2, 3
+                         HAVING count(*) FILTER (WHERE lp.is_starter IS TRUE) > 11
+                            AND count(*) FILTER (
+                              WHERE d.formation_place BETWEEN 1 AND 11
+                                AND lower(coalesce(d.position, '')) <> 'substitute'
+                                AND (d.sub_on_minute IS NULL OR d.sub_on_minute <= 0)
+                            ) = 11
+                            AND count(DISTINCT d.formation_place) FILTER (
+                              WHERE d.formation_place BETWEEN 1 AND 11
+                                AND lower(coalesce(d.position, '')) <> 'substitute'
+                                AND (d.sub_on_minute IS NULL OR d.sub_on_minute <= 0)
+                            ) = 11
+                       ),
+                       desired AS (
+                         SELECT lp.season_id, lp.match_id, lp.player_id,
+                                (
+                                  d.formation_place IS NOT NULL
+                                  AND d.formation_place BETWEEN 1 AND 11
+                                  AND lower(coalesce(d.position, '')) <> 'substitute'
+                                  AND (d.sub_on_minute IS NULL OR d.sub_on_minute <= 0)
+                                ) AS want_starter
+                         FROM chk
+                         JOIN core.lineup_players lp
+                           ON lp.season_id = chk.season_id AND lp.match_id = chk.match_id AND lp.team_id = chk.team_id
+                         LEFT JOIN core.opta_lineup_details d
+                           ON d.season_id = lp.season_id AND d.match_id = lp.match_id AND d.player_id = lp.player_id
+                       )
+                       UPDATE core.lineup_players lp
+                       SET is_starter = desired.want_starter
+                       FROM desired
+                       WHERE lp.season_id = desired.season_id
+                         AND lp.match_id = desired.match_id
+                         AND lp.player_id = desired.player_id
+                         AND lp.is_starter IS DISTINCT FROM desired.want_starter""",
+                    tk_params,
                 )
             return len(lp_rows), attempt_coaches
 
@@ -1218,6 +1299,96 @@ def load_events(conn, path: Path, *, allow_retired_replay: bool = False) -> tupl
                     ["season_id", "match_id", "seq"],
                     return_rowcount=True,
                 )
+                # PN-92B: On Opta-owned >11 teams lacking formation_place, flip substitution ev.player_id (subbed-on
+                # players) to is_starter=false automatically when remaining starters stay >= 11!
+                # Check over11_teams FIRST from core.lineup_players so 99.9% of daily matches skip scanning match_events (P2 #3),
+                # respect PitchAPI provenance & dual-match opta_lineup_details guard + e.team_id scoping (P1 #6)!
+                touched_ev_m = sorted(touched)
+                if touched_ev_m:
+                    conn.execute(
+                        """WITH touched_m(mid, sid) AS (
+                             SELECT * FROM unnest(%s::integer[], %s::smallint[])
+                           ),
+                           over11_teams AS (
+                             SELECT lp.season_id, lp.match_id, lp.team_id,
+                                    EXISTS (
+                                      SELECT 1 FROM core.provider_ids pi
+                                      WHERE pi.entity_type = 'match' AND pi.provider = 'pitchapi' AND pi.entity_id = lp.match_id
+                                    ) AS has_pitch
+                             FROM touched_m tm
+                             JOIN core.lineup_players lp
+                               ON lp.season_id = tm.sid AND lp.match_id = tm.mid
+                             WHERE lp.team_id IS NOT NULL
+                               AND NOT EXISTS (
+                                 SELECT 1 FROM ops.family_provenance fp
+                                 WHERE fp.match_id = lp.match_id AND fp.family = 'lineups' AND fp.provider <> 'opta'
+                               )
+                               AND (
+                                 EXISTS (
+                                   SELECT 1 FROM ops.family_provenance fp
+                                   WHERE fp.match_id = lp.match_id AND fp.family = 'lineups' AND fp.provider = 'opta'
+                                 )
+                                 OR NOT EXISTS (
+                                   SELECT 1 FROM core.provider_ids pi
+                                   WHERE pi.entity_type = 'match' AND pi.provider = 'pitchapi' AND pi.entity_id = lp.match_id
+                                 )
+                               )
+                             GROUP BY 1, 2, 3
+                             HAVING count(*) FILTER (WHERE lp.is_starter IS TRUE) > 11
+                           ),
+                           sub_on AS (
+                             SELECT DISTINCT ot.season_id, ot.match_id, ot.team_id, e.player_id
+                             FROM over11_teams ot
+                             JOIN core.match_events e
+                               ON e.season_id = ot.season_id AND e.match_id = ot.match_id
+                             WHERE e.event_type = 'substitution' AND e.player_id IS NOT NULL
+                               AND (e.team_id IS NULL OR e.team_id = ot.team_id)
+                           ),
+                           team_ok AS (
+                             SELECT ot.season_id, ot.match_id, ot.team_id, ot.has_pitch
+                             FROM over11_teams ot
+                             JOIN core.lineup_players lp
+                               ON lp.season_id = ot.season_id AND lp.match_id = ot.match_id AND lp.team_id = ot.team_id
+                             LEFT JOIN core.opta_lineup_details d
+                               ON d.season_id = lp.season_id AND d.match_id = lp.match_id AND d.player_id = lp.player_id
+                             LEFT JOIN sub_on so
+                               ON so.season_id = lp.season_id AND so.match_id = lp.match_id
+                              AND so.team_id = lp.team_id AND so.player_id = lp.player_id
+                             GROUP BY 1, 2, 3, 4
+                             HAVING count(*) FILTER (WHERE lp.is_starter IS TRUE) > 11
+                                AND count(*) FILTER (
+                                  WHERE lp.is_starter IS TRUE
+                                    AND so.player_id IS NOT NULL
+                                    AND (NOT ot.has_pitch OR d.player_id IS NOT NULL)
+                                    AND (d.formation_place IS NULL OR d.formation_place NOT BETWEEN 1 AND 11)
+                                ) > 0
+                                AND (
+                                  count(*) FILTER (WHERE lp.is_starter IS TRUE)
+                                  - count(*) FILTER (
+                                      WHERE lp.is_starter IS TRUE
+                                        AND so.player_id IS NOT NULL
+                                        AND (NOT ot.has_pitch OR d.player_id IS NOT NULL)
+                                        AND (d.formation_place IS NULL OR d.formation_place NOT BETWEEN 1 AND 11)
+                                    )
+                                ) >= 11
+                           )
+                           UPDATE core.lineup_players lp
+                           SET is_starter = false
+                           FROM team_ok tk
+                           JOIN sub_on so
+                             ON so.season_id = tk.season_id AND so.match_id = tk.match_id
+                            AND so.team_id = tk.team_id
+                           LEFT JOIN core.opta_lineup_details d
+                             ON d.season_id = tk.season_id AND d.match_id = tk.match_id AND d.player_id = so.player_id
+                           WHERE lp.season_id = tk.season_id
+                             AND lp.match_id = tk.match_id
+                             AND lp.team_id = tk.team_id
+                             AND lp.player_id = so.player_id
+                             AND lp.is_starter IS TRUE
+                             AND (NOT tk.has_pitch OR d.player_id IS NOT NULL)
+                             AND (d.formation_place IS NULL OR d.formation_place NOT BETWEEN 1 AND 11)""",
+                        ([m for m, _s in touched_ev_m], [s for _m, s in touched_ev_m]),
+                    )
     return total_rows, written
 
 
@@ -2457,6 +2628,7 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
                 conn, {(omid, vmid) for _i, omid, vmid, _s, _t, _p in elig},
             )
             pms_rows = []
+            pms_pos_mins: dict[tuple[int, int, int], int] = {}
             extra_rows = []
             adv_rows = []
             pms_touched = set()
@@ -2514,6 +2686,10 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
                     def_act = (tkl or 0) + (intr or 0) + (clr or 0) + (blk or 0) if any(x is not None for x in (tkl, intr, clr, blk)) else None
 
                 pms_rows.append((sid, vmid, vtid, vpid, pos_id, *mapped, total_cross, aer_tot, gduel_w, gduel_tot, def_act))
+                if mins_played is not None and mins_played > 0:
+                    prev_m_pos = pms_pos_mins.get((sid, vmid, vpid), 0)
+                    if mins_played > prev_m_pos:
+                        pms_pos_mins[(sid, vmid, vpid)] = mins_played
                 pms_touched.add((vmid, sid))
                 if extra_pairs:
                     extra_rows.append((sid, vmid, vtid, vpid, *(g(sc) for sc, _ in extra_pairs)))
@@ -2608,6 +2784,25 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
             _mark_family_opta(conn, pms_touched, ("player_stats",))
             if adv_touched:
                 _mark_family_opta(conn, adv_touched, ("advanced_players",))
+            # PN-91 (P1 #6): Synchronize opta_lineup_details.minutes_played STRICTLY from rows in THIS Opta batch
+            # that affirmatively had minsPlayed > 0 (NEVER joining unrelated teammates' pre-existing phantom PMS rows!)
+            if pms_pos_mins:
+                pos_items = sorted(pms_pos_mins.items())
+                conn.execute(
+                    """UPDATE core.opta_lineup_details o
+                       SET minutes_played = u.mins, updated_at = now()
+                       FROM unnest(%s::smallint[], %s::integer[], %s::integer[], %s::smallint[]) AS u(sid, mid, pid, mins)
+                       WHERE o.season_id = u.sid
+                         AND o.match_id = u.mid
+                         AND o.player_id = u.pid
+                         AND o.minutes_played = 0""",
+                    (
+                        [k[0] for k, _m in pos_items],
+                        [k[1] for k, _m in pos_items],
+                        [k[2] for k, _m in pos_items],
+                        [m for _k, m in pos_items],
+                    ),
+                )
             # Astra P2: Bump ops.resource_versions('player', pid) + ('home', 1) inside write tx so conditional
             # scouting GETs never serve stale 304 ETags after real daily stats ingest!
             written_pids = sorted({int(r[3]) for r in pms_rows if r[3] is not None})
