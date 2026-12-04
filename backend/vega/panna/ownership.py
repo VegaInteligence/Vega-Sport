@@ -1049,8 +1049,14 @@ def _move_match_scoped_player_facts(
             [(s, m) for s, m in sid_mids if _is_opta_owned(m, fam, fam_prov, pitch_mids)]
         )
 
-    # 1. Opta-native tables: always move lineups on kh_only_sid_mids + verified joint_sid_mids (only stamp WHERE opta_player_key IS NULL!)
-    joint_verified: list[tuple[int, int]] = []
+    # 1. Opta-native tables vs shared per-player tables on joint matches (PN-75 + PN-88):
+    #    - Never steal a row affirmatively stamped to a different Opta player key!
+    #    - On dual PitchAPI+Opta joint matches where c_pid's core.lineup_players carries victim's distinct
+    #      positive shirt (kv_sh != kh_sh, e.g. Adediran #7 vs Coudek #15), NEVER move/clobber c_pid's
+    #      lineup_players or player_match_stats onto h_pid even if family_provenance='opta' — move ONLY
+    #      k_h's Opta-native tables when victim d_pid already holds k_v's opta_lineup_details!
+    joint_shared_verified: list[tuple[int, int]] = []
+    joint_opta_native_verified: list[tuple[int, int]] = []
     if joint_sid_mids:
         j_shirts = joint_kh_shirts or {}
         j_teams = joint_kh_teams or {}
@@ -1069,44 +1075,69 @@ def _move_match_scoped_player_facts(
                 (sid, mid, from_pid),
             ).fetchone()
             opp_pair = j_teams.get(mid)
-            # On a joint match, move c_pid's per-player row if:
-            # (a) c_pid holds k_h's distinct positive shirt (kh_sh != kv_sh), OR
-            # (b) Case 2 opposing teams (`team_h != team_v`) where c_pid's lineup row is on `team_h`, OR
-            # (c) Opta-owned lineup where victim d_pid ALREADY holds k_v's opta_lineup_details row (e.g. shirt=0 joint match!)
-            if lp_row is None:
-                joint_verified.append((sid, mid))
-            elif opp_pair is not None and opp_pair[0] != opp_pair[1] and lp_row[1] == opp_pair[0]:
-                joint_verified.append((sid, mid))
-            elif kh_sh and kh_sh > 0 and kh_sh != kv_sh and lp_row[0] == kh_sh:
-                joint_verified.append((sid, mid))
-            elif _is_opta_owned(mid, "lineups", fam_prov, pitch_mids):
-                d_holds_row = victim_d_pid is not None and bool(
-                    cur.execute(
-                        "SELECT EXISTS (SELECT 1 FROM core.opta_lineup_details WHERE season_id=%s AND match_id=%s AND player_id=%s)",
-                        (sid, mid, victim_d_pid),
-                    ).fetchone()[0]
-                )
-                if d_holds_row or (kh_sh != kv_sh and (lp_row[0] is None or lp_row[0] == kh_sh)):
-                    joint_verified.append((sid, mid))
+            d_holds_row = victim_d_pid is not None and bool(
+                cur.execute(
+                    "SELECT EXISTS (SELECT 1 FROM core.opta_lineup_details WHERE season_id=%s AND match_id=%s AND player_id=%s)",
+                    (sid, mid, victim_d_pid),
+                ).fetchone()[0]
+            )
+            c_holds_kv_shirt = bool(
+                lp_row is not None
+                and kh_sh and kv_sh and kh_sh > 0 and kv_sh > 0 and kh_sh != kv_sh
+                and lp_row[0] == kv_sh
+                and (opp_pair is None or opp_pair[0] == opp_pair[1] or lp_row[1] != opp_pair[0])
+            )
+            shared_ok = False
+            if not c_holds_kv_shirt:
+                # On a joint match, move c_pid's shared per-player row if:
+                # (a) no lineup_players row on c_pid, OR
+                # (b) Case 2 opposing teams (`team_h != team_v`) where c_pid's lineup row is on `team_h`, OR
+                # (c) c_pid holds k_h's distinct positive shirt (kh_sh != kv_sh), OR
+                # (d) Opta-owned lineup where victim d_pid ALREADY holds k_v's opta_lineup_details row (e.g. shirt=0 joint match!)
+                if lp_row is None:
+                    shared_ok = True
+                elif opp_pair is not None and opp_pair[0] != opp_pair[1] and lp_row[1] == opp_pair[0]:
+                    shared_ok = True
+                elif kh_sh and kh_sh > 0 and kh_sh != kv_sh and lp_row[0] == kh_sh:
+                    shared_ok = True
+                elif _is_opta_owned(mid, "lineups", fam_prov, pitch_mids):
+                    if d_holds_row or (kh_sh != kv_sh and (lp_row[0] is None or lp_row[0] == kh_sh)):
+                        shared_ok = True
+            if shared_ok:
+                joint_shared_verified.append((sid, mid))
+                joint_opta_native_verified.append((sid, mid))
+            elif d_holds_row:
+                # c_pid holds k_h's Opta-native rows while d_pid holds k_v's Opta-native rows, and c_pid's
+                # shared lineup_players/player_match_stats belong to victim k_v -> move Opta-native rows ONLY!
+                joint_opta_native_verified.append((sid, mid))
 
     # PN-75 (Residual #3B): On joint matches, NEVER move stat tables (pms/extra/xmetrics/shot_aggregates/advanced/half/physical/heatmaps/network)
     # onto an unused bench sub (`kh_mins == 0`, or `kh_mins is None and kv_mins > 0`) — leave those stats on victim `from_pid`!
     j_kh_m = joint_kh_mins or {}
     j_kv_m = joint_kv_mins or {}
-    joint_stat_verified: list[tuple[int, int]] = []
-    for sid, mid in joint_verified:
-        kh_m = j_kh_m.get(mid)
-        kv_m = j_kv_m.get(mid)
-        if kh_m is not None and kh_m == 0:
-            continue
-        if kh_m is None and kv_m is not None and kv_m > 0:
-            continue
-        joint_stat_verified.append((sid, mid))
 
-    per_player_sid_mids = sorted(set(kh_only_sid_mids) | set(joint_verified))
-    stat_sid_mids = sorted(set(kh_only_sid_mids) | set(joint_stat_verified))
-    lineup_native_by_s = _group_by_season(per_player_sid_mids)
-    stat_native_by_s = _group_by_season(stat_sid_mids)
+    def _filter_joint_played_stats(sm_list: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        out_sm: list[tuple[int, int]] = []
+        for sid, mid in sm_list:
+            kh_m = j_kh_m.get(mid)
+            kv_m = j_kv_m.get(mid)
+            if kh_m is not None and kh_m == 0:
+                continue
+            if kh_m is None and kv_m is not None and kv_m > 0:
+                continue
+            out_sm.append((sid, mid))
+        return out_sm
+
+    joint_opta_stat_verified = _filter_joint_played_stats(joint_opta_native_verified)
+    joint_shared_stat_verified = _filter_joint_played_stats(joint_shared_verified)
+
+    opta_lineup_sid_mids = sorted(set(kh_only_sid_mids) | set(joint_opta_native_verified))
+    opta_stat_sid_mids = sorted(set(kh_only_sid_mids) | set(joint_opta_stat_verified))
+    shared_lineup_sid_mids = sorted(set(kh_only_sid_mids) | set(joint_shared_verified))
+    shared_stat_sid_mids = sorted(set(kh_only_sid_mids) | set(joint_shared_stat_verified))
+    per_player_sid_mids = sorted(set(opta_lineup_sid_mids) | set(shared_lineup_sid_mids))
+    lineup_native_by_s = _group_by_season(opta_lineup_sid_mids)
+    stat_native_by_s = _group_by_season(opta_stat_sid_mids)
     _move_table_slices(cur, "opta_lineup_details", from_pid, to_pid, lineup_native_by_s)
     for otbl in ("opta_player_match_extra", "opta_player_xmetrics", "opta_shot_aggregates"):
         _move_table_slices(cur, otbl, from_pid, to_pid, stat_native_by_s)
@@ -1119,9 +1150,9 @@ def _move_match_scoped_player_facts(
                 (opta_key, sid, mids, to_pid),
             )
 
-    # 2. Shared per-player tables: lineups on per_player_sid_mids; stat tables strictly on stat_sid_mids (PN-75)!
-    _move_table_slices(cur, "lineup_players", from_pid, to_pid, _fam_ok(per_player_sid_mids, "lineups"))
-    pms_by_s = _fam_ok(stat_sid_mids, "player_stats")
+    # 2. Shared per-player tables: lineups on shared_lineup_sid_mids; stat tables strictly on shared_stat_sid_mids (PN-75 + PN-88)!
+    _move_table_slices(cur, "lineup_players", from_pid, to_pid, _fam_ok(shared_lineup_sid_mids, "lineups"))
+    pms_by_s = _fam_ok(shared_stat_sid_mids, "player_stats")
     moved_pms_sid_mids = [(s, m) for s, ms in pms_by_s.items() for m in ms]
     for tbl, fam in (
         ("player_match_stats", "player_stats"),
@@ -1130,9 +1161,9 @@ def _move_match_scoped_player_facts(
         ("player_heatmaps", "heatmaps"),
         ("pass_network_nodes", "network"),
     ):
-        _move_table_slices(cur, tbl, from_pid, to_pid, pms_by_s if tbl == "player_match_stats" else _fam_ok(stat_sid_mids, fam))
-    _move_table_slices(cur, "player_match_half_stats", from_pid, to_pid, _fam_ok(stat_sid_mids, "player_halves"), extra_pk=("period",))
-    _move_pass_edges_slices(cur, from_pid, to_pid, _fam_ok(stat_sid_mids, "network"))
+        _move_table_slices(cur, tbl, from_pid, to_pid, pms_by_s if tbl == "player_match_stats" else _fam_ok(shared_stat_sid_mids, fam))
+    _move_table_slices(cur, "player_match_half_stats", from_pid, to_pid, _fam_ok(shared_stat_sid_mids, "player_halves"), extra_pk=("period",))
+    _move_pass_edges_slices(cur, from_pid, to_pid, _fam_ok(shared_stat_sid_mids, "network"))
 
     # 3. Events, shots, and actions: ONLY on kh_only_sid_mids (NEVER on joint_sid_mids!),
     #    strictly gated by family provenance! Independent external provider tables (fbref_*,
@@ -2633,6 +2664,213 @@ def _iter_parquet_filtered_batches(path: Path, target_omids: set[str], wanted_co
             yield batch.num_rows, batch.to_pydict()
 
 
+# Fixture/bio metadata columns in opta_player_stats.parquet that are NOT player gameplay stats (PN-86..PN-88).
+_OPTA_PS_METADATA_COLS = frozenset({
+    "match_id", "match_date", "match_description", "player_id", "player_name",
+    "first_name", "last_name", "shirt_number", "position", "position_side",
+    "formation_place", "team_id", "team_name", "team_position", "team_formation",
+    "home_score", "away_score", "competition", "season", "dob_raw",
+    "sub_position", "captain", "known_name", "short_first_name", "short_last_name",
+    "team_average_age",
+})
+_OPTA_PS_CORE_STAT_COLS = (
+    "touches", "gameStarted", "totalSubOn", "totalSubOff",
+    "accuratePass", "totalPass", "totalScoringAtt", "saves",
+    "goals", "goalAssist", "yellowCard", "redCard", "secondYellow",
+)
+
+
+def _scan_opta_player_stats_presence(
+    ps_file: Path,
+    target_omids: set[str],
+    *,
+    include_game_started_by_team: bool = False,
+) -> dict:
+    """Vectorized C++ predicate-pushdown scan of `opta_player_stats.parquet` for `target_omids` (PN-86..PN-88).
+
+    Distinguishes:
+    - `present_omids`: attested matches (`>= 1` player with `minsPlayed > 0` and zero corrupt null `player_id` rows)
+    - `played_mins_by_omid`: `{omid: {opid: max_mins}}` where `minsPlayed > 0`
+    - `pos_stat_no_mins_by_omid`: `{omid: {opid}}` where `minsPlayed IS NULL/<=0` YET ANY numeric gameplay stat col `> 0`
+    - `zero_stat_null_mins_by_omid`: `{omid: {opid}}` where `minsPlayed IS NULL` and ZERO gameplay stat cols are `> 0`
+    - `explicit_zero_by_omid`: `{omid: {opid}}` where `minsPlayed <= 0` and ZERO gameplay stat cols are `> 0`
+    - `has_touches_col`: whether `touches` exists in `opta_player_stats.parquet` schema (required to trust `minsPlayed IS NULL`!)
+    - `game_started_by_omid_tid` (when `include_game_started_by_team=True`): `{(omid, raw_tid): {opid}}` where `gameStarted == 1`
+    """
+    if not ps_file.is_file():
+        raise FileNotFoundError(f"MISSING_OPTA_PLAYER_STATS_FILE: {ps_file}")
+    dset = ds.dataset(ps_file, format="parquet")
+    schema_names = set(dset.schema.names)
+    req_ps_cols = {"match_id", "player_id", "minsPlayed"}
+    missing_ps_cols = sorted(req_ps_cols - schema_names)
+    if missing_ps_cols:
+        raise ValueError(f"MISSING_REQUIRED_COLUMNS: opta_player_stats missing {missing_ps_cols}")
+
+    has_touches_col = "touches" in schema_names
+    numeric_stat_cols: list[str] = []
+    str_stat_cols: list[str] = []
+    for field in dset.schema:
+        fname = field.name
+        if fname in _OPTA_PS_METADATA_COLS or fname == "minsPlayed":
+            continue
+        if pa.types.is_floating(field.type) or pa.types.is_integer(field.type):
+            numeric_stat_cols.append(fname)
+        elif not pa.types.is_null(field.type) and fname in _OPTA_PS_CORE_STAT_COLS:
+            str_stat_cols.append(fname)
+
+    proj_cols = ["match_id", "player_id", "minsPlayed", *numeric_stat_cols, *str_stat_cols]
+    has_tid = include_game_started_by_team and "team_id" in schema_names
+    has_gs = include_game_started_by_team and "gameStarted" in schema_names
+    if has_tid and "team_id" not in proj_cols:
+        proj_cols.append("team_id")
+    if has_gs and "gameStarted" not in proj_cols:
+        proj_cols.append("gameStarted")
+
+    present_omids: set[str] = set()
+    corrupt_omids: set[str] = set()
+    played_mins_by_omid: dict[str, dict[str, int]] = defaultdict(dict)
+    pos_stat_no_mins_by_omid: dict[str, set[str]] = defaultdict(set)
+    zero_stat_null_mins_by_omid: dict[str, set[str]] = defaultdict(set)
+    explicit_zero_by_omid: dict[str, set[str]] = defaultdict(set)
+    game_started_by_omid_tid: dict[tuple[str, str], set[str]] = defaultdict(set)
+
+    if target_omids:
+        f_type = dset.schema.field("match_id").type
+        omids_sorted = sorted(target_omids)
+        if pa.types.is_string(f_type) or pa.types.is_large_string(f_type):
+            flt = pc.field("match_id").isin(omids_sorted)
+        else:
+            flt = pc.field("match_id").cast(pa.string()).isin(omids_sorted)
+        scanner = dset.scanner(columns=proj_cols, filter=flt, batch_size=32768)
+        for batch in scanner.to_batches():
+            n = batch.num_rows
+            if n <= 0:
+                continue
+            any_pos_arr = None
+            for sc in numeric_stat_cols:
+                pos_mask = pc.fill_null(pc.greater(batch.column(sc), 0), False)
+                any_pos_arr = pos_mask if any_pos_arr is None else pc.or_(any_pos_arr, pos_mask)
+            any_pos_list = any_pos_arr.to_pylist() if any_pos_arr is not None else [False] * n
+            m_col = batch.column("match_id").to_pylist()
+            p_col = batch.column("player_id").to_pylist()
+            mins_col = batch.column("minsPlayed").to_pylist()
+            str_cols_py = [batch.column(sc).to_pylist() for sc in str_stat_cols]
+            t_col = batch.column("team_id").to_pylist() if has_tid else None
+            gs_col = batch.column("gameStarted").to_pylist() if has_gs else None
+
+            for i in range(n):
+                omid = safe_str(m_col[i])
+                if not omid or omid not in target_omids:
+                    continue
+                opid = safe_str(p_col[i])
+                if not opid:
+                    corrupt_omids.add(omid)
+                    continue
+                mins_v = safe_smallint(mins_col[i])
+                has_pos = bool(any_pos_list[i])
+                if not has_pos and str_cols_py:
+                    for sc_vals in str_cols_py:
+                        rv = safe_real(sc_vals[i])
+                        if rv is not None and rv > 0:
+                            has_pos = True
+                            break
+                if mins_v is not None and mins_v > 0:
+                    present_omids.add(omid)
+                    prev_m = played_mins_by_omid[omid].get(opid, 0)
+                    if mins_v > prev_m:
+                        played_mins_by_omid[omid][opid] = int(mins_v)
+                elif has_pos:
+                    pos_stat_no_mins_by_omid[omid].add(opid)
+                elif mins_v is None:
+                    zero_stat_null_mins_by_omid[omid].add(opid)
+                else:
+                    explicit_zero_by_omid[omid].add(opid)
+                if has_tid and has_gs:
+                    gs_v = safe_smallint(gs_col[i])
+                    if gs_v == 1:
+                        otid = safe_str(t_col[i])
+                        if otid:
+                            game_started_by_omid_tid[(omid, otid)].add(opid)
+
+    present_omids -= corrupt_omids
+    return {
+        "has_touches_col": has_touches_col,
+        "present_omids": present_omids,
+        "corrupt_omids": corrupt_omids,
+        "played_mins_by_omid": played_mins_by_omid,
+        "pos_stat_no_mins_by_omid": pos_stat_no_mins_by_omid,
+        "zero_stat_null_mins_by_omid": zero_stat_null_mins_by_omid,
+        "explicit_zero_by_omid": explicit_zero_by_omid,
+        "game_started_by_omid_tid": game_started_by_omid_tid,
+    }
+
+
+def _scan_opta_lineups_unused_sub_info(lu_file: Path, target_omids: set[str]) -> dict:
+    """Predicate-pushdown scan of `opta_lineups.parquet` for unused-bench-sub attestation (PN-86, PN-88).
+
+    A player key `opid` on `omid` is placed in `lu_unused_by_omid[omid]` ONLY when every observed row
+    for `(omid, opid)` affirmatively has `minutes_played == 0 AND is_starter IS FALSE AND (sub_on_minute IS NULL OR sub_on_minute <= 0)`.
+    Any row with `minutes_played > 0`, `is_starter IS TRUE`, `sub_on_minute > 0`, or NULL `minutes_played`/`is_starter`
+    places `opid` in `lu_non_unused_by_omid[omid]` (winning over any conflicting row).
+    """
+    if not lu_file.is_file():
+        raise FileNotFoundError(f"MISSING_OPTA_LINEUPS_FILE: {lu_file}")
+    dset = ds.dataset(lu_file, format="parquet")
+    schema_names = set(dset.schema.names)
+    req_lu_cols = {"match_id", "player_id", "minutes_played", "is_starter"}
+    missing_lu_cols = sorted(req_lu_cols - schema_names)
+    if missing_lu_cols:
+        raise ValueError(f"MISSING_REQUIRED_COLUMNS: opta_lineups missing {missing_lu_cols}")
+
+    lu_unused_by_omid: dict[str, set[str]] = defaultdict(set)
+    lu_non_unused_by_omid: dict[str, set[str]] = defaultdict(set)
+    lu_played_mins_by_omid: dict[str, dict[str, int]] = defaultdict(dict)
+    lu_corrupt_omids: set[str] = set()
+    lu_present_omids: set[str] = set()
+
+    wanted = ("match_id", "player_id", "minutes_played", "is_starter", "sub_on_minute")
+    for n, cols in _iter_parquet_filtered_batches(lu_file, target_omids, wanted):
+        m_col = cols["match_id"]
+        p_col = cols["player_id"]
+        mins_col = cols["minutes_played"]
+        st_col = cols["is_starter"]
+        sub_col = cols.get("sub_on_minute")
+        for i in range(n):
+            omid = safe_str(m_col[i])
+            if not omid or omid not in target_omids:
+                continue
+            opid = safe_str(p_col[i])
+            if not opid:
+                lu_corrupt_omids.add(omid)
+                continue
+            lu_present_omids.add(omid)
+            mins_v = safe_smallint(mins_col[i])
+            raw_st = st_col[i]
+            sub_v = safe_smallint(sub_col[i]) if sub_col is not None else None
+            if mins_v is not None and mins_v > 0:
+                prev_m = lu_played_mins_by_omid[omid].get(opid, 0)
+                if mins_v > prev_m:
+                    lu_played_mins_by_omid[omid][opid] = int(mins_v)
+            if mins_v == 0 and raw_st is False and (sub_v is None or sub_v <= 0):
+                lu_unused_by_omid[omid].add(opid)
+            else:
+                lu_non_unused_by_omid[omid].add(opid)
+
+    for omid in lu_corrupt_omids:
+        lu_unused_by_omid.pop(omid, None)
+        lu_present_omids.discard(omid)
+    for omid, non_set in lu_non_unused_by_omid.items():
+        if omid in lu_unused_by_omid:
+            lu_unused_by_omid[omid] -= non_set
+    return {
+        "lu_present_omids": lu_present_omids,
+        "lu_unused_by_omid": lu_unused_by_omid,
+        "lu_non_unused_by_omid": lu_non_unused_by_omid,
+        "lu_played_mins_by_omid": lu_played_mins_by_omid,
+        "lu_corrupt_omids": lu_corrupt_omids,
+    }
+
+
 def _scan_opta_events_for_omids(
     path: Path,
     omid_to_okeys: dict[str, set[str]],
@@ -3089,14 +3327,125 @@ def _classify_joint_match_separation(
                         "needs_sh": has_c_sh,
                     }
 
-    # Case 3: Same-team Opta-owned joint_mid (`has_pa = false`) -> exact Opta-Parquet re-attribution!
-    # Fail closed if PitchAPI owns the match or any summary/events/shots family, or >1 / 0 Opta match keys!
-    if (
+    # Case 2b (PN-88 Upgrade A): `unused_sub_side` — one side is affirmatively proven a 0-min unused bench sub
+    # in opta_lineups + opta_player_stats (with 0 bench cards/events) while the other side played!
+    unused_sub_check = False
+    if len(omids_set) == 1:
+        omid_u = next(iter(omids_set))
+        if joint_pq_data is None:
+            kh_apps_j = [v for (vm, vt), v in kh_apps.items() if vm == j_mid and vt in valid_sides and v != _CONFLICT_RAW_APP]
+            kv_apps_j = [
+                v
+                for vk in victim_okeys
+                for (vm, vt), v in okey_apps.get(vk, {}).items()
+                if vm == j_mid and vt in valid_sides and v != _CONFLICT_RAW_APP
+            ]
+            kh_u_hint = bool(kh_apps_j) and all(v[1] is False and v[2] == 0 for v in kh_apps_j) and any(v[2] is not None and v[2] > 0 for v in kv_apps_j)
+            kv_u_hint = bool(kv_apps_j) and all(v[1] is False and v[2] == 0 for v in kv_apps_j) and any(v[2] is not None and v[2] > 0 for v in kh_apps_j)
+            unused_sub_check = bool(kh_u_hint ^ kv_u_hint)
+        elif (
+            omid_u in joint_pq_data.get("lu_present_omids", ())
+            and omid_u in joint_pq_data.get("ps_present_omids", ())
+        ):
+            lu_un = joint_pq_data["lu_unused_by_omid"].get(omid_u, set())
+            lu_non = joint_pq_data["lu_non_unused_by_omid"].get(omid_u, set())
+            lu_pm = joint_pq_data["lu_played_mins_by_omid"].get(omid_u, {})
+            ps_played = joint_pq_data["ps_played_mins_by_omid"].get(omid_u, {})
+            ps_pos = joint_pq_data["ps_pos_stat_no_mins_by_omid"].get(omid_u, set())
+            ps_zero_null = joint_pq_data["ps_zero_stat_null_mins_by_omid"].get(omid_u, set())
+            ps_has_touches = bool(joint_pq_data.get("ps_has_touches_col", False))
+            ev_present = joint_pq_data.get("ev_present", set())
+            ev_rows_u = joint_pq_data.get("ev_rows", {}).get(omid_u, ())
+
+            def _side_proven_unused(side_okeys: set[str]) -> bool:
+                if not side_okeys:
+                    return False
+                if not (side_okeys & lu_un) or (side_okeys & lu_non):
+                    return False
+                for sk in side_okeys:
+                    if sk in ps_played or sk in ps_pos:
+                        return False
+                    if sk in ps_zero_null and not ps_has_touches:
+                        return False
+                if has_c_ev and omid_u not in ev_present:
+                    return False
+                if omid_u in ev_present:
+                    for ev_r in ev_rows_u:
+                        if ev_r[6] in side_okeys or ev_r[7] in side_okeys:
+                            return False
+                return True
+
+            def _side_played(side_okeys: set[str]) -> bool:
+                return any(lu_pm.get(sk, 0) > 0 for sk in side_okeys)
+
+            kh_set_u = {k_h}
+            kv_set_u = set(victim_okeys)
+            kh_proven_u = _side_proven_unused(kh_set_u)
+            kv_proven_u = _side_proven_unused(kv_set_u)
+            if kh_proven_u and not kv_proven_u and _side_played(kv_set_u):
+                return {
+                    "mode": "unused_sub_side",
+                    "unused_side": "kh",
+                    "omid": omid_u,
+                    "needs_ma": False,
+                    "needs_ev": False,
+                    "needs_sh": False,
+                }
+            if kv_proven_u and not kh_proven_u and _side_played(kh_set_u):
+                d_has_ma = bool(
+                    cur.execute(
+                        "SELECT EXISTS (SELECT 1 FROM core.match_actions WHERE season_id=%s AND match_id=%s AND player_id=%s)",
+                        (j_sid, j_mid, d_pid),
+                    ).fetchone()[0]
+                )
+                d_has_ev = ev_opta_owned and bool(
+                    cur.execute(
+                        "SELECT EXISTS (SELECT 1 FROM core.match_events WHERE season_id=%s AND match_id=%s AND (player_id=%s OR related_player_id=%s))",
+                        (j_sid, j_mid, d_pid, d_pid),
+                    ).fetchone()[0]
+                )
+                d_has_sh = sh_opta_owned and bool(
+                    cur.execute(
+                        "SELECT EXISTS (SELECT 1 FROM core.shots WHERE season_id=%s AND match_id=%s AND (player_id=%s OR keeper_id=%s))",
+                        (j_sid, j_mid, d_pid, d_pid),
+                    ).fetchone()[0]
+                )
+                if not (d_has_ma or d_has_ev or d_has_sh):
+                    return {
+                        "mode": "unused_sub_side",
+                        "unused_side": "kv",
+                        "omid": omid_u,
+                        "needs_ma": has_c_ma,
+                        "needs_ev": has_c_ev,
+                        "needs_sh": has_c_sh,
+                    }
+
+    # Case 3: Same-team Opta-Parquet re-attribution (PN-70 + PN-88 Upgrade B):
+    # - When ONLY 100% Opta-native `core.match_actions` needs separation (`not has_c_ev and not has_c_sh and has_c_ma`),
+    #   require ONLY `len(omids_set) == 1` (PitchAPI NEVER writes `core.match_actions`; PitchAPI events/shots stay untouched!).
+    # - Otherwise (when Opta `events` or `shots` also need separation), fail closed if PitchAPI owns the match or
+    #   any summary/events/shots family, or >1 / 0 Opta match keys!
+    actions_only_pitch_safe = bool(has_c_ma and not has_c_ev and not has_c_sh)
+    pitch_blocked = (
         len(omids_set) != 1
-        or match_source != "opta"
-        or j_mid in j_pitch
-        or any(j_fam_prov.get((j_mid, fam), "opta") != "opta" for fam in ("summary", "events", "shots"))
-    ):
+        if actions_only_pitch_safe
+        else (
+            len(omids_set) != 1
+            or match_source != "opta"
+            or j_mid in j_pitch
+            or any(j_fam_prov.get((j_mid, fam), "opta") != "opta" for fam in ("summary", "events", "shots"))
+        )
+    )
+    if pitch_blocked:
+        if joint_pq_data is None and unused_sub_check and len(omids_set) == 1:
+            return {
+                "mode": "unused_sub_candidate",
+                "omid": next(iter(omids_set)),
+                "needs_ma": False,
+                "needs_ev": has_c_ev,
+                "needs_sh": False,
+                "unused_sub_check": True,
+            }
         return {"mode": "unseparable", "reason": "pitchapi_or_non_opta_match"}
 
     # opta_shot_events.parquet does not carry keeper_id -> fail closed if c_pid/d_pid appears as keeper_id!
@@ -3106,6 +3455,15 @@ def _classify_joint_match_separation(
             (j_sid, j_mid, [c_pid, d_pid]),
         ).fetchone()[0]
     ):
+        if joint_pq_data is None and unused_sub_check and len(omids_set) == 1:
+            return {
+                "mode": "unused_sub_candidate",
+                "omid": next(iter(omids_set)),
+                "needs_ma": False,
+                "needs_ev": has_c_ev,
+                "needs_sh": False,
+                "unused_sub_check": True,
+            }
         return {"mode": "unseparable", "reason": "same_team_keeper_id"}
 
     omid = next(iter(omids_set))
@@ -3116,6 +3474,7 @@ def _classify_joint_match_separation(
             "needs_ma": has_c_ma,
             "needs_ev": has_c_ev,
             "needs_sh": has_c_sh,
+            "unused_sub_check": unused_sub_check,
         }
 
     pq_ma: list[tuple] = []
@@ -3216,6 +3575,54 @@ def _apply_joint_opposing_teams_tx(
                 "UPDATE core.shots SET keeper_id = %s WHERE season_id = %s AND match_id = %s AND keeper_id = %s AND team_id = %s",
                 (h_pid, j_sid, j_mid, c_pid, team_v),
             )
+        touched.append((j_sid, j_mid))
+    return touched
+
+
+def _apply_joint_unused_sub_tx(
+    cur,
+    joint_sep_plans: list[tuple[int, int, dict]],
+    c_pid: int,
+    h_pid: int,
+    *,
+    shots_touched_out: set[tuple[int, int]] | None = None,
+) -> list[tuple[int, int]]:
+    """Apply Pass 1 PN-88 Upgrade A `unused_sub_side` separation BEFORE `_merge_player_full`.
+
+    - When `unused_side == 'kh'`: ALL match_actions / match_events / shots on `c_pid` belong to `kv` and STAY on `c_pid`!
+    - When `unused_side == 'kv'`: move `c_pid`'s `match_actions` and ONLY Opta-owned (`needs_ev` / `needs_sh`)
+      `match_events` / `shots` to `h_pid` (NEVER touching PitchAPI-owned events or shots!).
+    """
+    touched: list[tuple[int, int]] = []
+    for j_sid, j_mid, jp in joint_sep_plans:
+        if jp["mode"] != "unused_sub_side":
+            continue
+        if jp.get("unused_side") == "kv":
+            if jp["needs_ma"]:
+                cur.execute(
+                    "UPDATE core.match_actions SET player_id = %s WHERE season_id = %s AND match_id = %s AND player_id = %s",
+                    (h_pid, j_sid, j_mid, c_pid),
+                )
+            if jp["needs_ev"]:
+                cur.execute(
+                    "UPDATE core.match_events SET player_id = %s WHERE season_id = %s AND match_id = %s AND player_id = %s",
+                    (h_pid, j_sid, j_mid, c_pid),
+                )
+                cur.execute(
+                    "UPDATE core.match_events SET related_player_id = %s WHERE season_id = %s AND match_id = %s AND related_player_id = %s",
+                    (h_pid, j_sid, j_mid, c_pid),
+                )
+            if jp["needs_sh"]:
+                r_s1 = cur.execute(
+                    "UPDATE core.shots SET player_id = %s WHERE season_id = %s AND match_id = %s AND player_id = %s",
+                    (h_pid, j_sid, j_mid, c_pid),
+                )
+                r_s2 = cur.execute(
+                    "UPDATE core.shots SET keeper_id = %s WHERE season_id = %s AND match_id = %s AND keeper_id = %s",
+                    (h_pid, j_sid, j_mid, c_pid),
+                )
+                if shots_touched_out is not None and ((r_s1.rowcount or 0) > 0 or (r_s2.rowcount or 0) > 0):
+                    shots_touched_out.add((j_sid, j_mid))
         touched.append((j_sid, j_mid))
     return touched
 
@@ -4027,6 +4434,7 @@ def repair_player_ownership(
     opta_lineups_path: Path | None = None,
     opta_events_path: Path | None = None,
     opta_shot_events_path: Path | None = None,
+    opta_player_stats_path: Path | None = None,
     opta_actions_dir: Path | None = None,
     opta_fixtures_path: Path | None = None,
     scratch_dir: Path | None = None,
@@ -4034,7 +4442,7 @@ def repair_player_ownership(
     reep_index=None,
     dry_run: bool = False,
 ) -> dict:
-    """Parquet-authoritative player ownership repair & decontamination (PN-51..PN-53, PN-69..PN-76)."""
+    """Parquet-authoritative player ownership repair & decontamination (PN-51..PN-53, PN-69..PN-76, PN-88)."""
     got_lock = False
     if not dry_run:
         got_lock = bool(
@@ -4049,6 +4457,7 @@ def repair_player_ownership(
             opta_lineups_path=opta_lineups_path,
             opta_events_path=opta_events_path,
             opta_shot_events_path=opta_shot_events_path,
+            opta_player_stats_path=opta_player_stats_path,
             opta_actions_dir=opta_actions_dir,
             opta_fixtures_path=opta_fixtures_path,
             scratch_dir=scratch_dir,
@@ -4071,6 +4480,7 @@ def _repair_player_ownership_impl(
     opta_lineups_path: Path | None = None,
     opta_events_path: Path | None = None,
     opta_shot_events_path: Path | None = None,
+    opta_player_stats_path: Path | None = None,
     opta_actions_dir: Path | None = None,
     opta_fixtures_path: Path | None = None,
     scratch_dir: Path | None = None,
@@ -4611,7 +5021,7 @@ def _repair_player_ownership_impl(
         projected_detached_c_pids: list[int] = []
         projected_restored_names: dict[int, str] = {}
 
-        # PN-70: Pre-classify planned Pass 1 joint matches OUTSIDE any DB transaction and stream ONLY
+        # PN-70 + PN-88: Pre-classify planned Pass 1 joint matches OUTSIDE any DB transaction and stream ONLY
         # the exact needed Opta Parquets once via C++ predicate pushdown (`match_id IN (...)`).
         joint_pq_data: dict = {
             "ev_present": set(),
@@ -4622,6 +5032,15 @@ def _repair_player_ownership_impl(
             "ma_present": set(),
             "ma_rows": defaultdict(list),
             "ma_ev_owners": defaultdict(dict),
+            "lu_present_omids": set(),
+            "lu_unused_by_omid": defaultdict(set),
+            "lu_non_unused_by_omid": defaultdict(set),
+            "lu_played_mins_by_omid": defaultdict(dict),
+            "ps_present_omids": set(),
+            "ps_has_touches_col": False,
+            "ps_played_mins_by_omid": defaultdict(dict),
+            "ps_pos_stat_no_mins_by_omid": defaultdict(set),
+            "ps_zero_stat_null_mins_by_omid": defaultdict(set),
         }
         plan_joint_meta: list[tuple[dict, list[str], set[int], set[int], list[tuple[int, int]]]] = []
         if hijack_plans:
@@ -4702,6 +5121,8 @@ def _repair_player_ownership_impl(
                 needed_sh_omids: dict[str, set[str]] = defaultdict(set)
                 needed_ma_reqs: list[tuple[int, str, set[str]]] = []
                 needed_ma_omids_by_comp: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+                needed_unused_sub_omids: dict[str, set[str]] = defaultdict(set)
+                parquet_cand_items: list[tuple[dict, list[str], int, int, dict, set[str]]] = []
                 for plan, victim_okeys, _kh_att, _v_att, joint_sid_mids in plan_joint_meta:
                     if not joint_sid_mids:
                         continue
@@ -4720,16 +5141,92 @@ def _repair_player_ownership_impl(
                             ht_j, at_j, omids_j, plan_match_source.get(int(j_mid)),
                             plan_fam_prov, plan_pitch, has_opta_player_key=has_opta_player_key, joint_pq_data=None,
                         )
+                        if pre.get("unused_sub_check") and pre.get("omid"):
+                            needed_unused_sub_omids[pre["omid"]].update(watch_okeys)
                         if pre["mode"] == "parquet_candidate":
-                            omid = pre["omid"]
-                            if pre["needs_ev"]:
-                                needed_ev_omids[omid].update(watch_okeys)
-                            if pre["needs_sh"]:
-                                needed_sh_omids[omid].update(watch_okeys)
-                            if pre["needs_ma"]:
-                                needed_ma_reqs.append((int(j_mid), omid, watch_okeys))
+                            parquet_cand_items.append((plan, victim_okeys, j_sid, j_mid, pre, watch_okeys))
 
                 remote_opta_cache: dict = {}
+                scanned_ev_okeys_by_omid: dict[str, set[str]] = defaultdict(set)
+                if needed_unused_sub_omids:
+                    # PN-88 Upgrade A: Verify candidate unused-sub joint matches via opta_lineups + opta_player_stats
+                    # + opta_events (bench-card guard) BEFORE requesting heavy competition actions parquets!
+                    u_omid_set = set(needed_unused_sub_omids.keys())
+                    try:
+                        lu_u = _scan_opta_lineups_unused_sub_info(Path(opta_lineups_path), u_omid_set)
+                        joint_pq_data["lu_present_omids"].update(lu_u["lu_present_omids"])
+                        for k_u, v_u in lu_u["lu_unused_by_omid"].items():
+                            joint_pq_data["lu_unused_by_omid"][k_u].update(v_u)
+                        for k_u, v_u in lu_u["lu_non_unused_by_omid"].items():
+                            joint_pq_data["lu_non_unused_by_omid"][k_u].update(v_u)
+                        for k_u, v_u in lu_u["lu_played_mins_by_omid"].items():
+                            joint_pq_data["lu_played_mins_by_omid"][k_u].update(v_u)
+                    except Exception as exc:
+                        _olog("joint_unused_sub_lineups_warn", error=type(exc).__name__, detail=str(exc)[:200])
+
+                    def _do_ps_u(p: Path, _u_set=u_omid_set):
+                        ps_u = _scan_opta_player_stats_presence(p, _u_set)
+                        joint_pq_data["ps_has_touches_col"] = bool(ps_u["has_touches_col"])
+                        joint_pq_data["ps_present_omids"].update(ps_u["present_omids"])
+                        for k_u, v_u in ps_u["played_mins_by_omid"].items():
+                            joint_pq_data["ps_played_mins_by_omid"][k_u].update(v_u)
+                        for k_u, v_u in ps_u["pos_stat_no_mins_by_omid"].items():
+                            joint_pq_data["ps_pos_stat_no_mins_by_omid"][k_u].update(v_u)
+                        for k_u, v_u in ps_u["zero_stat_null_mins_by_omid"].items():
+                            joint_pq_data["ps_zero_stat_null_mins_by_omid"][k_u].update(v_u)
+
+                    _resolve_and_scan_opta_parquet(
+                        "opta_player_stats.parquet",
+                        _do_ps_u,
+                        scratch=_get_scratch(),
+                        allow_remote=allow_remote_joint,
+                        token=os.environ.get("GITHUB_TOKEN"),
+                        remote_cache=remote_opta_cache,
+                        explicit_path=opta_player_stats_path,
+                        alt_dir=(Path(opta_actions_dir) if opta_actions_dir is not None else None),
+                    )
+
+                    def _do_ev_u(p: Path, _u_map=needed_unused_sub_omids):
+                        pres, rmap = _scan_opta_events_for_omids(p, _u_map)
+                        joint_pq_data["ev_present"].update(pres)
+                        for k_u, v_u in rmap.items():
+                            joint_pq_data["ev_rows"][k_u].extend(v_u)
+                        for k_u, ok_u in _u_map.items():
+                            scanned_ev_okeys_by_omid[k_u].update(ok_u)
+
+                    _resolve_and_scan_opta_parquet(
+                        "opta_events.parquet",
+                        _do_ev_u,
+                        scratch=_get_scratch(),
+                        allow_remote=allow_remote_joint,
+                        token=os.environ.get("GITHUB_TOKEN"),
+                        remote_cache=remote_opta_cache,
+                        explicit_path=opta_events_path,
+                    )
+
+                for plan, victim_okeys, j_sid, j_mid, pre, watch_okeys in parquet_cand_items:
+                    if pre.get("unused_sub_check") and needed_unused_sub_omids:
+                        pm_j = mid_to_planned_match.get(int(j_mid))
+                        if pm_j is not None:
+                            omids_j, ht_j, at_j = pm_j
+                            re_u = _classify_joint_match_separation(
+                                conn, j_sid, j_mid, plan["c_pid"], plan["d_pid"], plan["k_h"],
+                                victim_okeys, okey_apps.get(plan["k_h"], {}), okey_apps,
+                                ht_j, at_j, omids_j, plan_match_source.get(int(j_mid)),
+                                plan_fam_prov, plan_pitch, has_opta_player_key=has_opta_player_key,
+                                joint_pq_data=joint_pq_data,
+                            )
+                            if re_u["mode"] == "unused_sub_side":
+                                continue
+                    omid = pre["omid"]
+                    missing_ev_ok = watch_okeys - scanned_ev_okeys_by_omid.get(omid, set())
+                    if pre["needs_ev"] and missing_ev_ok:
+                        needed_ev_omids[omid].update(missing_ev_ok)
+                    if pre["needs_sh"]:
+                        needed_sh_omids[omid].update(watch_okeys)
+                    if pre["needs_ma"]:
+                        needed_ma_reqs.append((int(j_mid), omid, watch_okeys))
+
                 if needed_ma_reqs:
                     # PN-72: Union (match_id, competition) from opta_fixtures.parquet (predicate-pushed to needed_omids)
                     # alongside core.provider_ids so PitchAPI competitions with 0 Opta provider_ids (e.g. AFCON) resolve.
@@ -4757,7 +5254,7 @@ def _repair_player_ownership_impl(
                             needed_ma_omids_by_comp[cc][omid].update(watch_okeys)
 
                 if needed_ev_omids or needed_sh_omids or needed_ma_omids_by_comp:
-                    joint_pq_data = _load_joint_opta_parquets(
+                    loaded_pq = _load_joint_opta_parquets(
                         scratch=_get_scratch(),
                         allow_remote=allow_remote_joint,
                         needed_ev_omids=needed_ev_omids,
@@ -4768,6 +5265,19 @@ def _repair_player_ownership_impl(
                         opta_actions_dir=opta_actions_dir,
                         remote_cache=remote_opta_cache,
                     )
+                    joint_pq_data["ev_present"].update(loaded_pq["ev_present"])
+                    for k_p, v_p in loaded_pq["ev_rows"].items():
+                        joint_pq_data["ev_rows"][k_p].extend(v_p)
+                    joint_pq_data["sh_present"].update(loaded_pq["sh_present"])
+                    for k_p, v_p in loaded_pq["sh_rows"].items():
+                        joint_pq_data["sh_rows"][k_p].extend(v_p)
+                    for k_p, v_p in loaded_pq["sh_ev_owners"].items():
+                        joint_pq_data["sh_ev_owners"][k_p].update(v_p)
+                    joint_pq_data["ma_present"].update(loaded_pq["ma_present"])
+                    for k_p, v_p in loaded_pq["ma_rows"].items():
+                        joint_pq_data["ma_rows"][k_p].extend(v_p)
+                    for k_p, v_p in loaded_pq["ma_ev_owners"].items():
+                        joint_pq_data["ma_ev_owners"][k_p].update(v_p)
                     _olog(
                         "joint_parquets_loaded",
                         ev_omids=len(joint_pq_data["ev_present"]),
@@ -4806,7 +5316,7 @@ def _repair_player_ownership_impl(
                         if sep["mode"] == "unseparable":
                             unsep = True
                             break
-                        if sep["mode"] == "opta_parquet":
+                        if sep["mode"] in ("opta_parquet", "unused_sub_side"):
                             used_pq_dry = True
                         else:
                             used_sql_dry = True
@@ -5199,7 +5709,7 @@ def _repair_player_ownership_impl(
                                             if sep["mode"] == "opposing_teams":
                                                 joint_kh_teams_map[int(j_mid)] = (sep["team_h"], sep["team_v"])
                                                 used_sql_tx = True
-                                            elif sep["mode"] == "opta_parquet":
+                                            elif sep["mode"] in ("opta_parquet", "unused_sub_side"):
                                                 used_pq_tx = True
                                             else:
                                                 used_sql_tx = True
@@ -5267,9 +5777,17 @@ def _repair_player_ownership_impl(
                                             changed_seasons_tx.add(int(s_m))
                                             if int(s_m) >= 2025:
                                                 changed_recent_tx.add((int(s_m), int(m_m)))
-                                    # 2b. PN-70 Case 2: Opposing-team joint matches separated cleanly by team_id BEFORE _merge_player_full!
+                                    # 2b. PN-70 Case 2 & PN-88 Upgrade A: Opposing-team & unused-sub-side joint matches separated BEFORE _merge_player_full!
                                     if joint_sep_plans:
                                         for s_j, m_j in _apply_joint_opposing_teams_tx(cur, joint_sep_plans, c_pid, h_pid_tx):
+                                            changed_mids_tx.add(int(m_j))
+                                            changed_seasons_tx.add(int(s_j))
+                                            if int(s_j) >= 2025:
+                                                changed_recent_tx.add((int(s_j), int(m_j)))
+                                        for s_j, m_j in _apply_joint_unused_sub_tx(
+                                            cur, joint_sep_plans, c_pid, h_pid_tx,
+                                            shots_touched_out=changed_shot_sid_mids_tx,
+                                        ):
                                             changed_mids_tx.add(int(m_j))
                                             changed_seasons_tx.add(int(s_j))
                                             if int(s_j) >= 2025:
@@ -9943,18 +10461,26 @@ def purge_phantom_pms(
     conn,
     opta_player_stats_path: Path | None = None,
     *,
+    opta_lineups_path: Path | None = None,
     calc_conn=None,
     scratch_dir: Path | None = None,
     dry_run: bool = False,
 ) -> dict:
-    """Raw-source-attested phantom `player_match_stats` purge (`old.minutes_played = 0 AND pms.minutes_played > 0` — PN-75 Residual #3B).
+    """Raw-source-attested phantom `player_match_stats` purge (`old.minutes_played = 0 AND pms.minutes_played > 0` — PN-75 / PN-86).
 
     Streams `opta_player_stats.parquet` ONCE via PyArrow C++ predicate pushdown (`match_id IN target_omids`,
-    projecting only `match_id, player_id, minsPlayed`) to achieve 0.000% false positives:
-    - Validates required schema `{"match_id", "player_id", "minsPlayed"}` up front (fails closed on missing columns — P0-4!).
+    evaluating `minsPlayed` + `touches` + ALL numeric gameplay stat columns) AND cross-checks
+    `opta_lineups.parquet` (`minutes_played, is_starter, sub_on_minute`) to achieve 0.000% false positives:
+    - Validates required schemas up front (fails closed on missing columns — P0-4 / PN-86!).
     - Attests matches strictly via CURRENT Opta match keys (`is_current = true`), never retired duplicates.
     - Real played matches (`minsPlayed > 0` for any current/historical Opta key of `player_id`): 100% PRESERVED
       (and heals `core.opta_lineup_details.minutes_played` when `not dry_run`).
+    - Any `minsPlayed IS NULL/<=0` row with ANY positive gameplay stat (`touches`, `gameStarted`, `totalSubOn`,
+      `totalSubOff`, `accuratePass`, `totalPass`, `totalScoringAtt`, `saves`, `goals`, `yellowCard`, `redCard`, etc.)
+      OR contradictory `opta_lineups.parquet` (`minutes_played > 0`, `is_starter IS TRUE`, `sub_on_minute > 0`, NULL, or absent):
+      100% PRESERVED (`skipped_unattested`).
+    - Opta `minsPlayed IS NULL` unused bench subs (0 positive gameplay stats with `touches` column present) are purged
+      ONLY when `opta_lineups.parquet` affirmatively attests `minutes_played == 0 AND is_starter IS FALSE AND (sub_on_minute IS NULL OR sub_on_minute <= 0)`.
     - Under `core.matches FOR NO KEY UPDATE` lock: re-verifies `old.minutes_played = 0 AND pms.minutes_played > 0`,
       current Opta match key, zero `match_events`/`shots`/`match_actions`, and gates deletions per family
       (`player_stats`, `advanced_players`, `player_halves`)!
@@ -10009,57 +10535,49 @@ def purge_phantom_pms(
 
     temp_cleanup: list[Path] = []
     ephemeral_scratch: Path | None = None
+    remote_allowed = (opta_player_stats_path is None)
+
+    def _get_ph_scratch() -> Path:
+        nonlocal ephemeral_scratch
+        if scratch_dir is not None:
+            return Path(scratch_dir)
+        if ephemeral_scratch is None:
+            ephemeral_scratch = Path(tempfile.mkdtemp(prefix="vega-panna-phantom-"))
+        return ephemeral_scratch
+
     try:
         if opta_player_stats_path is None:
-            if scratch_dir is not None:
-                scratch = Path(scratch_dir)
-            else:
-                scratch = Path(tempfile.mkdtemp(prefix="vega-panna-phantom-"))
-                ephemeral_scratch = scratch
-            ps_path, should_del = _materialize_asset_if_needed("opta_player_stats", scratch, None)
+            ps_path, should_del = _materialize_asset_if_needed("opta_player_stats", _get_ph_scratch(), None)
             opta_player_stats_path = ps_path
             if should_del:
                 temp_cleanup.append(ps_path)
 
-        # P0-4: Validate required schema BEFORE scanning so a malformed Parquet NEVER fails open!
-        ps_file = Path(opta_player_stats_path)
-        if not ps_file.is_file():
-            raise FileNotFoundError(f"MISSING_OPTA_PLAYER_STATS_FILE: {ps_file}")
-        ps_schema_names = set(ds.dataset(ps_file, format="parquet").schema.names)
-        req_ps_cols = {"match_id", "player_id", "minsPlayed"}
-        missing_ps_cols = sorted(req_ps_cols - ps_schema_names)
-        if missing_ps_cols:
-            raise ValueError(f"MISSING_REQUIRED_COLUMNS: opta_player_stats missing {missing_ps_cols}")
+        if opta_lineups_path is None:
+            if scratch_dir is not None and (Path(scratch_dir) / "opta_lineups.parquet").is_file():
+                opta_lineups_path = Path(scratch_dir) / "opta_lineups.parquet"
+            elif remote_allowed:
+                lu_path, should_del_lu = _materialize_asset_if_needed("opta_lineups", _get_ph_scratch(), None)
+                opta_lineups_path = lu_path
+                if should_del_lu:
+                    temp_cleanup.append(lu_path)
 
-        present_omids: set[str] = set()
-        corrupt_omids: set[str] = set()
-        played_mins_by_omid: dict[str, dict[str, int]] = defaultdict(dict)
-        unknown_mins_by_omid: dict[str, set[str]] = defaultdict(set)
-        for n, cols in _iter_parquet_filtered_batches(
-            ps_file, target_omids, ("match_id", "player_id", "minsPlayed"),
-        ):
-            m_col = cols["match_id"]
-            p_col = cols["player_id"]
-            mins_col = cols["minsPlayed"]
-            for i in range(n):
-                omid = safe_str(m_col[i])
-                if not omid or omid not in target_omids:
-                    continue
-                opid = safe_str(p_col[i])
-                if not opid:
-                    corrupt_omids.add(omid)
-                    continue
-                mins_v = safe_smallint(mins_col[i])
-                # R2-P0-1 + R3-P0-1: Attest omid ONLY when >=1 valid positive-minute player is observed AND track
-                # any explicit minsPlayed=NULL player so mixed matches NEVER default NULL -> 0 and delete real stats!
-                if mins_v is None:
-                    unknown_mins_by_omid[omid].add(opid)
-                elif mins_v > 0:
-                    present_omids.add(omid)
-                    prev_m = played_mins_by_omid[omid].get(opid, 0)
-                    if mins_v > prev_m:
-                        played_mins_by_omid[omid][opid] = int(mins_v)
-        present_omids -= corrupt_omids
+        # PN-86 + P0-4: Vectorized predicate-pushdown scan of opta_player_stats (+ opta_lineups when available)
+        ps_scan = _scan_opta_player_stats_presence(Path(opta_player_stats_path), target_omids)
+        has_touches_col = bool(ps_scan["has_touches_col"])
+        present_omids = ps_scan["present_omids"]
+        played_mins_by_omid = ps_scan["played_mins_by_omid"]
+        pos_stat_no_mins_by_omid = ps_scan["pos_stat_no_mins_by_omid"]
+        zero_stat_null_mins_by_omid = ps_scan["zero_stat_null_mins_by_omid"]
+
+        lu_scanned = opta_lineups_path is not None
+        lu_present_omids: set[str] = set()
+        lu_unused_by_omid: dict[str, set[str]] = {}
+        lu_non_unused_by_omid: dict[str, set[str]] = {}
+        if lu_scanned:
+            lu_scan = _scan_opta_lineups_unused_sub_info(Path(opta_lineups_path), target_omids)
+            lu_present_omids = lu_scan["lu_present_omids"]
+            lu_unused_by_omid = lu_scan["lu_unused_by_omid"]
+            lu_non_unused_by_omid = lu_scan["lu_non_unused_by_omid"]
 
         real_heals: list[tuple[int, int, int, int]] = []
         phantoms_by_match: dict[tuple[int, int], tuple[set[str], list[int]]] = {}
@@ -10072,22 +10590,46 @@ def purge_phantom_pms(
                 summary["skipped_unattested"] += 1
                 continue
             raw_played_mins = 0
-            has_unknown_mins = False
+            has_pos_stat_no_mins = False
+            has_unattested_null_mins = False
+            has_lu_contradiction = False
+            has_lu_affirmed_unused = False
             for om in attested_oms:
                 pmap = played_mins_by_omid.get(om)
-                umap = unknown_mins_by_omid.get(om)
+                pos_s = pos_stat_no_mins_by_omid.get(om)
+                znull_s = zero_stat_null_mins_by_omid.get(om)
+                lu_un = lu_unused_by_omid.get(om) if lu_scanned else None
+                lu_non = lu_non_unused_by_omid.get(om) if lu_scanned else None
+                om_in_lu = lu_scanned and (om in lu_present_omids)
                 for pk in p_keys:
                     if pmap:
                         mv = pmap.get(pk, 0)
                         if mv > raw_played_mins:
                             raw_played_mins = mv
-                    if umap and pk in umap:
-                        has_unknown_mins = True
-            if has_unknown_mins:
+                    if pos_s and pk in pos_s:
+                        has_pos_stat_no_mins = True
+                    pk_affirmed_unused = bool(
+                        om_in_lu and lu_un and (pk in lu_un) and not (lu_non and pk in lu_non)
+                    )
+                    if lu_scanned:
+                        if lu_non and pk in lu_non:
+                            has_lu_contradiction = True
+                        if pk_affirmed_unused:
+                            has_lu_affirmed_unused = True
+                    if znull_s and pk in znull_s:
+                        # PN-86: Trust minsPlayed=NULL as unused bench sub ONLY when touches exists in schema
+                        # AND opta_lineups affirmatively attests (minutes_played=0, is_starter=False, sub_on<=0)!
+                        if not (has_touches_col and pk_affirmed_unused):
+                            has_unattested_null_mins = True
+            if has_unattested_null_mins:
                 summary["skipped_unattested"] += 1
             elif raw_played_mins > 0:
                 summary["preserved_real_played"] += 1
                 real_heals.append((sid_i, mid_i, pid_i, raw_played_mins or int(pms_mins)))
+            elif has_pos_stat_no_mins:
+                summary["skipped_unattested"] += 1
+            elif lu_scanned and (has_lu_contradiction or not has_lu_affirmed_unused):
+                summary["skipped_unattested"] += 1
             else:
                 ent = phantoms_by_match.setdefault((sid_i, mid_i), (set(attested_oms), []))
                 ent[0].update(attested_oms)

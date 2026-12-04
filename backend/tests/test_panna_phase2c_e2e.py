@@ -854,7 +854,8 @@ class PannaPhase2cE2ETest(unittest.TestCase):
                 (m_af, t_egy, p_trez, m_af, t_egy, p_c, m_af, t_egy, p_c),
             )
 
-            # Fail-closed Pair 2: PitchAPI-owned same-team joint match (has_pa=true) with match_actions -> MUST defer!
+            # Fail-closed Pair 2: PitchAPI-owned same-team joint match (has_pa=true) with Opta-owned match_events
+            # (has_c_ev=True) -> MUST still defer even after PN-88 Upgrade B unlocks actions-only PitchAPI matches!
             pa_c = self._mk_player(
                 "Pitch Owned Victim", date(1995, 5, 5), "ENG",
                 pitch_key="p_p2c_pa_c", opta_key="op_p2c_pa_kh",
@@ -871,9 +872,11 @@ class PannaPhase2cE2ETest(unittest.TestCase):
                 self.db.execute("INSERT INTO core.opta_lineup_details(season_id, match_id, team_id, player_id, minutes_played) VALUES (2025,%s,%s,%s,90)", (m, t_liv, pa_d))
                 _emit_lineup_match(pq_lu, f"om_pa_{k}", "ot_p2c_liv", "ot_p2c_ars", [("op_p2c_pa_kv", "Pitch Owned Victim", 19, True, 90)])
             m_pa_joint = self._mk_match(ed_afcon, 2025, date(2025, 12, 26), t_egy, t_zim, pitch_key="m_pa_joint_pk", opta_key="om_afcon_pa_joint", source="pitchapi")
+            self.db.execute("INSERT INTO ops.family_provenance(match_id, family, provider) VALUES (%s,'events','opta')", (m_pa_joint,))
             self.db.execute("INSERT INTO core.lineups(season_id, match_id, team_id, side, confirmed) VALUES (2025,%s,%s,'home',true),(2025,%s,%s,'away',true)", (m_pa_joint, t_egy, m_pa_joint, t_zim))
             self.db.execute("INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (2025,%s,%s,%s,false,18),(2025,%s,%s,%s,true,19)", (m_pa_joint, t_egy, pa_c, m_pa_joint, t_egy, pa_d))
             self.db.execute("INSERT INTO core.opta_lineup_details(season_id, match_id, team_id, player_id, minutes_played) VALUES (2025,%s,%s,%s,15),(2025,%s,%s,%s,90)", (m_pa_joint, t_egy, pa_c, m_pa_joint, t_egy, pa_d))
+            self.db.execute("INSERT INTO core.match_events(season_id, match_id, team_id, seq, event_type, minute, period, player_id) VALUES (2025,%s,%s,1,'goal',22,'first_half',%s)", (m_pa_joint, t_egy, pa_c))
             self.db.execute("INSERT INTO core.match_actions(season_id, match_id, ordinal, event_id, team_id, player_id) VALUES (2025,%s,0,80001,%s,%s)", (m_pa_joint, t_egy, pa_c))
             _emit_lineup_match(pq_lu, "om_afcon_pa_joint", "ot_p2c_egy", "ot_p2c_zim", [("op_p2c_pa_kh", "Other PA Hijacker", 18, False, 15), ("op_p2c_pa_kv", "Pitch Owned Victim", 19, True, 90)])
 

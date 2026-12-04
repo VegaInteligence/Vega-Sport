@@ -108,8 +108,9 @@ def main(argv=None) -> int:
     parser.add_argument("--scratch", default=None)
     parser.add_argument("--opta-fixtures", default=None, help="Optional path to opta_fixtures.parquet for repair-entities Stage 3c withdrawal checks")
     parser.add_argument("--opta-players", default=None, help="Optional path to opta_players.parquet for unmerge-false-positives / repair-incompatible-merges / phase3")
+    parser.add_argument("--opta-lineups", default=None, help="Optional path to opta_lineups.parquet for --mode purge-phantom-pms / repair-over11-starters / repair-phase3-cleanup")
     parser.add_argument("--opta-shot-events", default=None, help="Optional path to opta_shot_events.parquet for --mode repair-shot-coords / repair-shot-situations")
-    parser.add_argument("--opta-player-stats", default=None, help="Optional path to opta_player_stats.parquet for --mode purge-phantom-pms / repair-phase3-cleanup")
+    parser.add_argument("--opta-player-stats", default=None, help="Optional path to opta_player_stats.parquet for --mode purge-phantom-pms / repair-over11-starters / repair-phase3-cleanup")
     parser.add_argument("--reep-dir", default=None, help="Local directory holding verified Reep v1 parquet files and release.json")
     parser.add_argument("--latest", action="store_true", help="Inspect unpinned upstream latest.json (ONLY valid with read-only --mode reep-audit)")
     parser.add_argument("--with-reep", action="store_true", help="Enable Stage 0 Reep v1 deterministic bridge during sync/backfill/identity")
@@ -271,6 +272,7 @@ def main(argv=None) -> int:
             calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
             scratch_path = Path(args.scratch) if args.scratch else None
             op_path = Path(args.opta_players) if args.opta_players else None
+            lu_path = Path(args.opta_lineups) if args.opta_lineups else None
             ps_path = Path(args.opta_player_stats) if args.opta_player_stats else None
             rf_p3 = None
             idx_p3 = None
@@ -285,7 +287,7 @@ def main(argv=None) -> int:
                             return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
                         summary = repair_phase3_cleanup(
                             conn, calc_conn=calc_conn, reep_index=idx_p3,
-                            opta_players_path=op_path, opta_player_stats_path=ps_path,
+                            opta_players_path=op_path, opta_lineups_path=lu_path, opta_player_stats_path=ps_path,
                             scratch_dir=scratch_path, dry_run=args.dry_run,
                         )
                 else:
@@ -293,7 +295,7 @@ def main(argv=None) -> int:
                         return _fail_missing_agg_privilege(args.mode, is_calc_conn=False)
                     summary = repair_phase3_cleanup(
                         conn, reep_index=idx_p3,
-                        opta_players_path=op_path, opta_player_stats_path=ps_path,
+                        opta_players_path=op_path, opta_lineups_path=lu_path, opta_player_stats_path=ps_path,
                         scratch_dir=scratch_path, dry_run=args.dry_run,
                     )
             finally:
@@ -330,19 +332,20 @@ def main(argv=None) -> int:
         if args.mode == "purge-phantom-pms":
             calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
             scratch_path = Path(args.scratch) if args.scratch else None
+            lu_path = Path(args.opta_lineups) if args.opta_lineups else None
             ps_path = Path(args.opta_player_stats) if args.opta_player_stats else None
             if calc_url:
                 with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
                     if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
                         return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
                     summary = purge_phantom_pms(
-                        conn, ps_path, calc_conn=calc_conn, scratch_dir=scratch_path, dry_run=args.dry_run,
+                        conn, ps_path, opta_lineups_path=lu_path, calc_conn=calc_conn, scratch_dir=scratch_path, dry_run=args.dry_run,
                     )
             else:
                 if not args.dry_run and not _has_agg_delete_privilege(conn):
                     return _fail_missing_agg_privilege(args.mode, is_calc_conn=False)
                 summary = purge_phantom_pms(
-                    conn, ps_path, scratch_dir=scratch_path, dry_run=args.dry_run,
+                    conn, ps_path, opta_lineups_path=lu_path, scratch_dir=scratch_path, dry_run=args.dry_run,
                 )
             print(json.dumps(summary, indent=2, default=str))
             return 0 if summary.get("status", "ok") == "ok" else 1
@@ -391,7 +394,25 @@ def main(argv=None) -> int:
             return 0 if summary.get("status", "ok") == "ok" else 1
 
         if args.mode == "repair-over11-starters":
-            summary = repair_opta_over11_starters(conn, dry_run=args.dry_run)
+            calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
+            scratch_path = Path(args.scratch) if args.scratch else None
+            lu_path = Path(args.opta_lineups) if args.opta_lineups else None
+            ps_path = Path(args.opta_player_stats) if args.opta_player_stats else None
+            if calc_url:
+                with psycopg.connect(calc_url, autocommit=True, **CONNECTION) as calc_conn:
+                    if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
+                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                    summary = repair_opta_over11_starters(
+                        conn, opta_lineups_path=lu_path, opta_player_stats_path=ps_path,
+                        calc_conn=calc_conn, scratch_dir=scratch_path, dry_run=args.dry_run,
+                    )
+            else:
+                if not args.dry_run and not _has_agg_delete_privilege(conn):
+                    return _fail_missing_agg_privilege(args.mode, is_calc_conn=False)
+                summary = repair_opta_over11_starters(
+                    conn, opta_lineups_path=lu_path, opta_player_stats_path=ps_path,
+                    scratch_dir=scratch_path, dry_run=args.dry_run,
+                )
             print(json.dumps(summary, indent=2, default=str))
             return 0 if summary.get("status", "ok") == "ok" else 1
 
