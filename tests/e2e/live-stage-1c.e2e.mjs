@@ -220,12 +220,13 @@ function decodeWsKey(url, headers) {
 }
 
 function withTimeout(promise, ms, label, diag = () => "") {
+  let timer;
   return Promise.race([
     promise,
-    new Promise((_, reject) =>
-      setTimeout(() => reject(new Error(`Timeout after ${ms}ms waiting for ${label}${diag()}`)), ms),
-    ),
-  ]);
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Timeout after ${ms}ms waiting for ${label}${diag()}`)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
 }
 
 async function readFeedRows(page) {
@@ -319,19 +320,19 @@ try {
       const at = Date.now();
       if (idx === 1) {
         first503At = at;
-        run.matchReads.push({ idx, status: 503, retryAfter: "1", at });
+        run.matchReads.push({ idx, status: 503, retryAfter: "2", at });
         firstReadGateResolve();
         return reply(
           route,
           { ok: false, available: false, error: { code: "DATA_UNAVAILABLE", message: "Données indisponibles.", retry: true } },
           503,
-          { "retry-after": "1" },
+          { "retry-after": "2" },
         );
       }
       if (idx === 2) {
-        // Ensure early WS delta rev 5 has ALREADY been delivered before rev 4 snapshot resolves!
+        // Record true HTTP #2 arrival timestamp BEFORE awaiting earlyDeltaSent so retryDeltaMs measures Retry-After: 2 accurately!
+        second200At = at;
         await earlyDeltaSent;
-        second200At = Date.now();
         run.matchReads.push({ idx, status: 200, revision: 4, at: second200At });
         return reply(route, SNAPSHOT_REV4);
       }
@@ -410,7 +411,7 @@ try {
     const idxKo = rowsAfterReplay.findIndex((r) => r.marker === "kickoff");
 
     const retryDeltaMs = second200At - first503At;
-    assert.ok(retryDeltaMs >= 750 && retryDeltaMs < 6000, `503 Retry-After: 1 delta=${retryDeltaMs}ms`);
+    assert.ok(retryDeltaMs >= 1750 && retryDeltaMs < 6000, `503 Retry-After: 2 delta=${retryDeltaMs}ms`);
     assert.ok(idx95 >= 0 && idxEt > idx95, `95' (${idx95}) must render ABOVE Prolongation (${idxEt})`);
     assert.ok(idx904 > idxEt, `90+4' (${idx904}) must render BELOW Prolongation (${idxEt})`);
     assert.ok(idxHt > idx904 && idx25 > idxHt && idxKo > idx25, "half-time, 25', kickoff ordered");

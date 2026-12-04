@@ -172,6 +172,8 @@ test("L3 readLive 503 parses Retry-After (delta-seconds, HTTP-date, default 1000
     [null, 1000, "absent Retry-After"],
     ["", 1000, "empty Retry-After"],
     ["not-a-date", 1000, "garbage Retry-After"],
+    ["1, 2", 1000, "comma-separated malformed Retry-After defaults to 1000 ms"],
+    ["2026-12-01", 1000, "ISO date (non-HTTP-date) defaults to 1000 ms"],
     ["-5", 1000, "negative delta-seconds"],
     ["0", 250, "zero clamped to 250 ms"],
     ["0.1", 250, "100 ms clamped to 250 ms"],
@@ -444,42 +446,50 @@ test("L5 browser online event cancels backoff, resets schedule, reconnects immed
   });
   assert.equal(onlineTarget.listeners.get("online")?.size, 1);
 
-  // Drop twice to push backoff to 2s, then leave backoff timer pending.
-  sockets[0].onclose();
-  timers.fireNext(); // 1s
-  sockets[1].onclose(); // schedules 2s timer
+  // P2-4a: firing "online" BEFORE the very first connection_ack replaces socket #0,
+  // and socket #1's first connection_ack must NOT trigger onReconnect!
+  onlineTarget.emit("online");
+  assert.equal(sockets.length, 2);
+  sockets[1].onopen();
+  sockets[1].onmessage({ data: JSON.stringify({ type: "connection_ack" }) });
+  assert.equal(reconnects, 0, "first-ever connection_ack after pre-ACK online must NOT fire onReconnect");
+
+  // Drop twice after initial ACK to push backoff to 2s, then leave backoff timer pending.
+  sockets[1].onclose();
+  timers.fireNext(); // 1s -> sockets[2]
+  sockets[2].onclose(); // schedules 2s timer
   assert.equal(timers.scheduled.size, 1);
 
   // Browser comes back online -> cancels pending 2s timer and opens socket immediately!
   onlineTarget.emit("online");
   assert.equal(timers.scheduled.size, 0);
-  assert.equal(sockets.length, 3);
-  sockets[2].onopen();
-  sockets[2].onmessage({ data: JSON.stringify({ type: "connection_ack" }) });
-  assert.equal(reconnects, 1);
-
-  // Half-open zombie socket (readyState === 1) when browser transitions online -> replaces socket & fires onReconnect.
-  onlineTarget.emit("online");
-  assert.equal(sockets[2].closed, true);
   assert.equal(sockets.length, 4);
   sockets[3].onopen();
   sockets[3].onmessage({ data: JSON.stringify({ type: "connection_ack" }) });
-  assert.equal(reconnects, 2);
+  assert.equal(reconnects, 1);
 
-  // Stuck CONNECTING socket (readyState === 0) when browser transitions online -> also replaced immediately!
-  sockets[3].readyState = 0;
+  // Half-open zombie socket (readyState === 1) when browser transitions online -> replaces socket & fires onReconnect.
   onlineTarget.emit("online");
   assert.equal(sockets[3].closed, true);
   assert.equal(sockets.length, 5);
   sockets[4].onopen();
   sockets[4].onmessage({ data: JSON.stringify({ type: "connection_ack" }) });
+  assert.equal(reconnects, 2);
+
+  // Stuck CONNECTING socket (readyState === 0) when browser transitions online -> also replaced immediately!
+  sockets[4].readyState = 0;
+  onlineTarget.emit("online");
+  assert.equal(sockets[4].closed, true);
+  assert.equal(sockets.length, 6);
+  sockets[5].onopen();
+  sockets[5].onmessage({ data: JSON.stringify({ type: "connection_ack" }) });
   assert.equal(reconnects, 3);
 
   // Unsubscribe removes online listener and prevents any further reconnects.
   stop();
   assert.equal(onlineTarget.listeners.get("online")?.size || 0, 0);
   onlineTarget.emit("online");
-  assert.equal(sockets.length, 5);
+  assert.equal(sockets.length, 6);
 });
 
 test("L6/L7 refusal and unsubscribe never reconnect, and stale socket callbacks are completely ignored", () => {
@@ -560,6 +570,8 @@ test("L6/L7 refusal and unsubscribe never reconnect, and stale socket callbacks 
     onlineTarget,
   });
   const s1 = sockets[0];
+  s1.onopen();
+  s1.onmessage({ data: JSON.stringify({ type: "connection_ack" }) });
   s1.onclose();
   timers.fireNext();
   const s2 = sockets[1];
@@ -591,4 +603,40 @@ test("L6/L7 refusal and unsubscribe never reconnect, and stale socket callbacks 
   assert.deepEqual(changes, []);
   assert.equal(timers.scheduled.size, 0);
   assert.equal(sockets.length, 2);
+});
+
+test("P1-1: stale in-flight loadLiveConfig started before forgetLiveConfig never overwrites cache or clears newer pending", async () => {
+  const { origin, ...base } = CONFIG;
+  let res1, res2;
+  const p1 = new Promise((r) => (res1 = r));
+  const p2 = new Promise((r) => (res2 = r));
+  let calls = 0;
+  const fetcher = () => {
+    calls += 1;
+    return calls === 1 ? p1 : p2;
+  };
+  forgetLiveConfig();
+  const req1 = loadLiveConfig({ origin, fetcher, now: 100 });
+  forgetLiveConfig();
+  const req2 = loadLiveConfig({ origin, fetcher, now: 200 });
+  const req2Coalesced = loadLiveConfig({ origin, fetcher, now: 201 });
+  assert.equal(req2, req2Coalesced, "same in-flight request coalesced");
+  assert.equal(calls, 2);
+
+  // Stale req1 resolves with old key BEFORE req2 resolves -> MUST NOT populate cache or clear req2 pending!
+  res1({ ok: true, status: 200, json: async () => ({ ...base, key: "da2-stale" }) });
+  await req1;
+  // Another call while req2 is still in-flight MUST still coalesce with req2 (NOT start call #3 or return da2-stale!).
+  const req2StillCoalesced = loadLiveConfig({ origin, fetcher, now: 202 });
+  assert.equal(req2StillCoalesced, req2, "stale req1 finally did not clear newer pending or poison cache");
+  assert.equal(calls, 2);
+
+  // Now req2 resolves with fresh key -> populates cache cleanly!
+  res2({ ok: true, status: 200, json: async () => ({ ...base, key: "da2-fresh" }) });
+  const fresh = await req2;
+  assert.equal(fresh.key, "da2-fresh");
+  const fromCache = await loadLiveConfig({ origin, fetcher, now: 203 });
+  assert.equal(fromCache.key, "da2-fresh");
+  assert.equal(calls, 2);
+  forgetLiveConfig();
 });

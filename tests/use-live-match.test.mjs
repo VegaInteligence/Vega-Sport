@@ -576,8 +576,8 @@ test("H6 & H7: onReconnect immediately reloads state; onRefused forgets config A
     assert.equal(subs[1].opts.config.key, "da2-key-2");
   });
 
-  // Stale cached /live/config returning the same refused key right after refusal must not spin-loop,
-  // AND must forget the stale cache so the next 30 s tick picks up the rotated key.
+  // P1-1: TWO consecutive stale cached /live/config responses (t=0 immediate refresh AND t=30s inside
+  // 60s CloudFront TTL) must NOT spin-loop AND must NOT permanently pin stale key — rotated key at t=60s recovers!
   const prevFetch = globalThis.fetch;
   const prevWS = globalThis.WebSocket;
   const sockets = [];
@@ -599,7 +599,8 @@ test("H6 & H7: onReconnect immediately reloads state; onRefused forgets config A
   globalThis.fetch = async (url) => {
     if (String(url).endsWith("/live/config")) {
       cfgFetches += 1;
-      const key = cfgFetches <= 2 ? "da2-stale" : "da2-fresh";
+      // Fetch #1 (mount), #2 (t=0 refusal refresh), #3 (t=30s inside 60s TTL) -> stale key; #4 (t=60s) -> rotated key!
+      const key = cfgFetches <= 3 ? "da2-stale" : "da2-fresh";
       return { ok: true, status: 200, json: async () => ({ enabled: true, http: CONFIG.http, realtime: CONFIG.realtime, key }) };
     }
     return { ok: true, status: 200, json: async () => snapshot("m_live01", 1) };
@@ -611,23 +612,259 @@ test("H6 & H7: onReconnect immediately reloads state; onRefused forgets config A
       await flush();
       assert.equal(cfgFetches, 1);
       assert.equal(sockets.length, 1);
-      // Refusal triggers immediate /live/config refresh (fetch #2), which still returns stale key -> NO spin-loop!
+      // t=0: Refusal triggers immediate /live/config refresh (fetch #2), still stale -> NO spin-loop!
       await React.act(async () => {
         sockets[0].onmessage({ data: JSON.stringify({ type: "connection_error" }) });
       });
       await flush();
       assert.equal(cfgFetches, 2);
-      assert.equal(sockets.length, 1, "does not spin-loop on identical refused key");
-      // 30 s later, next interval tick re-fetches /live/config (not pinned to cached stale key!) and gets da2-fresh!
+      assert.equal(sockets.length, 1, "does not spin-loop on 1st stale key");
+      // t=30s: Still inside 60s CloudFront TTL -> fetch #3 still returns stale key -> NO spin-loop, STILL unpinned!
       await clock.advanceBy(30_000);
       await flush();
-      assert.equal(cfgFetches, 3);
-      assert.equal(sockets.length, 2, "reconnects once rotated key propagates");
+      assert.equal(cfgFetches, 3, "t=30s tick re-fetched /live/config");
+      assert.equal(sockets.length, 1, "does not spin-loop on 2nd stale key");
+      // t=60s: CloudFront TTL rolls over -> fetch #4 returns da2-fresh -> WebSocket #2 connects!
+      await clock.advanceBy(30_000);
+      await flush();
+      assert.equal(cfgFetches, 4, "t=60s tick STILL re-fetched /live/config after two stale responses");
+      assert.equal(sockets.length, 2, "reconnects once rotated key propagates at t=60s");
     });
   } finally {
     realLiveClient.forgetLiveConfig();
     globalThis.fetch = prevFetch;
     globalThis.WebSocket = prevWS;
+  }
+});
+
+test("P2-1: same-match config rotation keeps current.current (no rollback to stale rev) and switching id has zero 1-render flash", async () => {
+  let cfgIdx = 0;
+  const configs = [CONFIG, { ...CONFIG, key: "da2-key-2" }];
+  let readIdx = 0;
+  const subs = [];
+  const stub = {
+    ...realLiveClient,
+    loadLiveConfig: async () => configs[Math.min(cfgIdx++, configs.length - 1)],
+    forgetLiveConfig: () => {},
+    readLive: async (id) => {
+      readIdx += 1;
+      if (id === "m_live01" && readIdx === 1) return snapshot("m_live01", 10, { minute: 60, home: 2, away: 1 });
+      if (id === "m_live01" && readIdx === 2) return snapshot("m_live01", 8, { minute: 55, home: 1, away: 1 }); // 2s CloudFront stale
+      return snapshot(id, 1, { minute: 5, home: 0, away: 0 });
+    },
+    subscribeLive: (id, onMessage, opts) => {
+      subs.push({ id, onMessage, opts });
+      return () => {};
+    },
+  };
+
+  await mountHook(stub, async ({ render, getState, states }) => {
+    await render("m_live01", true);
+    await flush();
+    assert.equal(getState()?.revision, 10);
+
+    // Trigger key rotation on the SAME match ID -> stale CloudFront rev 8 MUST NOT roll state backward!
+    await React.act(async () => {
+      subs[0].opts.onRefused();
+    });
+    await flush();
+    assert.equal(readIdx, 2);
+    assert.equal(getState()?.revision, 10, "same-match key rotation preserves rev 10 against stale rev 8");
+
+    // Switch to m_live02 -> check EVERY render recorded during the switch: ZERO cross-match flash of m_live01!
+    const beforeLen = states.length;
+    await render("m_live02", true);
+    const rendersDuringSwitch = states.slice(beforeLen);
+    assert.ok(rendersDuringSwitch.length > 0);
+    assert.equal(
+      rendersDuringSwitch.some((s) => s && s.match === "m_live01"),
+      false,
+      "switching match id must NEVER expose previous match state even for 1 render",
+    );
+    await flush();
+    assert.equal(getState()?.match, "m_live02");
+  });
+});
+
+test("P2-2: out-of-order stale 404 (null) from older read never wipes a newer snapshot", async () => {
+  const reads = [];
+  const subs = [];
+  const stub = {
+    ...realLiveClient,
+    loadLiveConfig: async () => CONFIG,
+    forgetLiveConfig: () => {},
+    readLive: () => {
+      const d = deferred();
+      reads.push(d);
+      return d.promise;
+    },
+    subscribeLive: (id, onMessage, opts) => {
+      subs.push({ id, onMessage, opts });
+      return () => {};
+    },
+  };
+
+  await mountHook(stub, async ({ render, getState }) => {
+    await render("m_live01", true);
+    await flush();
+    assert.equal(reads.length, 1);
+
+    // Start read #2 via onReconnect while read #1 is still in flight.
+    await React.act(async () => {
+      subs[0].opts.onReconnect();
+    });
+    await flush();
+    assert.equal(reads.length, 2);
+
+    // Read #2 resolves FIRST with rev 9, then stale read #1 resolves LATE with null (404)!
+    await React.act(async () => {
+      reads[1].resolve(snapshot("m_live01", 9, { minute: 75, home: 3, away: 1 }));
+    });
+    await flush();
+    assert.equal(getState()?.revision, 9);
+
+    await React.act(async () => {
+      reads[0].resolve(null);
+    });
+    await flush();
+    assert.equal(getState()?.revision, 9, "stale older 404 must NEVER wipe newer snapshot");
+  });
+});
+
+test("P2-3: gap storm preserves active 503 Retry-After timer, keeps unapplied suffix across gap, and recovers 404-before-first-delta", async () => {
+  const err503 = (retryAfterMs) =>
+    Object.assign(new Error("Direct indisponible."), { status: 503, retryable: true, retryAfterMs });
+
+  // (a) Gap storm while 503 Retry-After: 10000 timer is active must NOT cancel timer or fire duplicate GETs!
+  {
+    let reads = 0;
+    const subs = [];
+    const stub = {
+      ...realLiveClient,
+      loadLiveConfig: async () => CONFIG,
+      forgetLiveConfig: () => {},
+      readLive: async () => {
+        reads += 1;
+        if (reads === 1) return snapshot("m_live01", 4, { minute: 40, home: 1, away: 0 });
+        if (reads === 2) throw err503(10_000);
+        return snapshot("m_live01", 17, { minute: 58, home: 2, away: 1 });
+      },
+      subscribeLive: (id, onMessage, opts) => {
+        subs.push({ id, onMessage, opts });
+        return () => {};
+      },
+    };
+    await mountHook(stub, async ({ render, getState, clock }) => {
+      await render("m_live01", true);
+      await flush();
+      assert.equal(getState()?.revision, 4);
+      assert.equal(reads, 1);
+
+      // First gap delta rev 7 -> triggers read #2 -> 503 Retry-After: 10000.
+      await React.act(async () => {
+        subs[0].onMessage(delta("m_live01", 7, { minute: 45, home: 1, away: 1 }));
+      });
+      await flush();
+      assert.equal(reads, 2);
+      assert.equal(clock.timeouts.size, 1);
+      assert.equal([...clock.timeouts.values()][0].delay, 10_000);
+
+      // Storm of 10 more gap deltas (rev 8..17) while 10s 503 backoff is pending -> ZERO extra GETs!
+      await React.act(async () => {
+        for (let r = 8; r <= 17; r += 1) subs[0].onMessage(delta("m_live01", r, { minute: 40 + r, home: 2, away: 1 }));
+      });
+      await flush();
+      assert.equal(reads, 2, "gap storm MUST NOT bypass active 503 Retry-After timer");
+      assert.equal(clock.timeouts.size, 1);
+
+      // Advance 9999 ms -> still waiting; at 10000 ms -> single retry fires and recovers rev 17!
+      await clock.advanceBy(9999);
+      assert.equal(reads, 2);
+      await clock.advanceBy(1);
+      assert.equal(reads, 3);
+      assert.equal(getState()?.revision, 17);
+    });
+  }
+
+  // (b) Unapplied future messages stay buffered in pending across gap (snapshot rev 4 -> rev 6 replays buffered rev 7 & 8).
+  {
+    const reads = [];
+    const subs = [];
+    const stub = {
+      ...realLiveClient,
+      loadLiveConfig: async () => CONFIG,
+      forgetLiveConfig: () => {},
+      readLive: () => {
+        const d = deferred();
+        reads.push(d);
+        return d.promise;
+      },
+      subscribeLive: (id, onMessage, opts) => {
+        subs.push({ id, onMessage, opts });
+        return () => {};
+      },
+    };
+    await mountHook(stub, async ({ render, getState }) => {
+      await render("m_live01", true);
+      await flush();
+      // Buffer rev 7 and rev 8 while initial snapshot is pending.
+      await React.act(async () => {
+        subs[0].onMessage(delta("m_live01", 7, { minute: 62, home: 2, away: 0 }));
+        subs[0].onMessage(delta("m_live01", 8, { minute: 64, home: 2, away: 1 }));
+      });
+      // Read #1 resolves at rev 4 -> gap over 5,6 -> keeps rev 7,8 buffered and triggers read #2.
+      await React.act(async () => {
+        reads[0].resolve(snapshot("m_live01", 4, { minute: 50, home: 1, away: 0 }));
+      });
+      await flush();
+      assert.equal(getState()?.revision, 4);
+      assert.equal(reads.length, 2);
+
+      // Read #2 resolves at rev 6 (just below buffered rev 7!) -> rev 7 and rev 8 replay cleanly to rev 8!
+      await React.act(async () => {
+        reads[1].resolve(snapshot("m_live01", 6, { minute: 60, home: 1, away: 0 }));
+      });
+      await flush();
+      assert.equal(getState()?.revision, 8, "unapplied rev 7 & 8 preserved across gap and replayed onto rev 6");
+      assert.deepEqual(getState()?.score, { home: 2, away: 1 });
+      assert.equal(reads.length, 2, "zero extra reloads needed once buffered suffix closes the gap");
+    });
+  }
+
+  // (c) 404 before first WS delta: initial readLive() already resolved null (idle); first WS delta
+  // arrives while current is null -> buffers it AND immediately kicks off baseline load() (no 30s wait!).
+  {
+    let reads = 0;
+    const subs = [];
+    const stub = {
+      ...realLiveClient,
+      loadLiveConfig: async () => CONFIG,
+      forgetLiveConfig: () => {},
+      readLive: async () => {
+        reads += 1;
+        if (reads === 1) return null; // 404 before kickoff
+        return snapshot("m_live01", 0, { minute: 1, home: 0, away: 0 });
+      },
+      subscribeLive: (id, onMessage, opts) => {
+        subs.push({ id, onMessage, opts });
+        return () => {};
+      },
+    };
+    await mountHook(stub, async ({ render, getState }) => {
+      await render("m_live01", true);
+      await flush();
+      assert.equal(reads, 1);
+      assert.equal(getState(), null);
+
+      // First WS delta rev 1 arrives after 404 -> triggers immediate baseline load() and replays rev 1!
+      await React.act(async () => {
+        subs[0].onMessage(delta("m_live01", 1, { minute: 2, home: 1, away: 0 }));
+      });
+      await flush();
+      assert.equal(reads, 2, "first WS delta after idle 404 immediately triggers baseline load");
+      assert.equal(getState()?.revision, 1);
+      assert.deepEqual(getState()?.score, { home: 1, away: 0 });
+    });
   }
 });
 

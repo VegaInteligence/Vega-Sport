@@ -22,54 +22,96 @@ export default function useLiveMatch(id, enabled) {
   const [config, setConfig] = useState(null);
   const current = useRef(null);
   const refreshConfigRef = useRef(null);
+  const refusedConfigRef = useRef(null);
   const wanted = Boolean(enabled && id);
   useEffect(() => {
     if (!wanted) {
       refreshConfigRef.current = null;
+      refusedConfigRef.current = null;
       return undefined;
     }
-    let live = true;
-    const check = () =>
-      loadLiveConfig().then((settings) => {
-        if (live) setConfig((old) => (JSON.stringify(old) === JSON.stringify(settings) ? old : settings));
+    let live = true,
+      checkSeq = 0;
+    const check = () => {
+      const seq = ++checkSeq;
+      if (refusedConfigRef.current) forgetLiveConfig();
+      return loadLiveConfig().then((settings) => {
+        if (!live || seq !== checkSeq) return settings;
+        const sig = settings ? JSON.stringify(settings) : null;
+        if (refusedConfigRef.current && (!liveConfigured(settings) || sig !== refusedConfigRef.current)) {
+          refusedConfigRef.current = null;
+        }
+        setConfig((old) => (JSON.stringify(old) === sig ? old : settings));
         return settings;
       });
+    };
     refreshConfigRef.current = check;
     check();
     const timer = setInterval(check, REFRESH_MS);
     return () => {
       live = false;
       refreshConfigRef.current = null;
+      refusedConfigRef.current = null;
       clearInterval(timer);
     };
   }, [wanted]);
   const active = wanted && liveConfigured(config);
   useEffect(() => {
-    current.current = null;
-    if (!active) {
+    if (!active || current.current?.match !== id) {
+      current.current = null;
       setState(null);
-      return undefined;
     }
-    setState((old) => (old?.match === id ? old : null));
+    if (!active) return undefined;
     let live = true,
       timer = null,
       retry = null,
+      retryKind = null,
       activeRun = 0,
       loadSeq = 0,
+      inFlightCount = 0,
       wantedRev = 0,
       runController = null,
       unsubscribe = () => {};
     const pending = new Map();
+    const bufferMessage = (message) => {
+      if (typeof message?.revision !== "number") return;
+      pending.set(message.revision, message);
+      if (pending.size > MAX_PENDING) {
+        const oldest = Math.min(...pending.keys());
+        pending.delete(oldest);
+      }
+    };
+    const replayPending = (base) => {
+      if (!base || pending.size === 0) return { state: base, gapRev: 0 };
+      let next = base;
+      let gapRev = 0;
+      const ordered = [...pending.values()].sort((a, b) => (a.revision ?? 0) - (b.revision ?? 0));
+      for (const msg of ordered) {
+        const rev = msg.revision ?? 0;
+        if (rev <= (next.revision ?? 0)) {
+          pending.delete(rev);
+        } else if (missing(next, msg)) {
+          gapRev = Math.max(gapRev, rev);
+        } else {
+          next = applyLive(next, msg);
+          pending.delete(rev);
+        }
+      }
+      return { state: next, gapRev };
+    };
     const clearRetry = () => {
       if (retry != null) {
         clearTimeout(retry);
         retry = null;
       }
+      retryKind = null;
     };
-    const scheduleRetry = (delay, fn) => {
+    const scheduleRetry = (delay, kind, fn) => {
       clearRetry();
+      retryKind = kind;
       retry = setTimeout(() => {
         retry = null;
+        retryKind = null;
         fn();
       }, delay);
     };
@@ -84,34 +126,29 @@ export default function useLiveMatch(id, enabled) {
       wantedRev = Math.max(wantedRev, atLeast);
       const target = wantedRev;
       const signal = runController?.signal;
+      inFlightCount += 1;
       return readLive(id, { config, signal })
         .then((body) => {
+          if (run === activeRun) inFlightCount = Math.max(0, inFlightCount - 1);
           if (!live || run !== activeRun) return;
+          if (body === null && seq !== loadSeq) return;
           let next = newer(current.current, body) ? body : current.current;
-          let gapRev = 0;
-          if (next && pending.size > 0) {
-            const buffered = [...pending.values()].sort((a, b) => (a.revision ?? 0) - (b.revision ?? 0));
-            pending.clear();
-            for (const msg of buffered) {
-              const rev = msg.revision ?? 0;
-              if (rev <= (next.revision ?? 0)) continue;
-              if (missing(next, msg)) gapRev = Math.max(gapRev, rev);
-              else next = applyLive(next, msg);
-            }
-          }
+          const replayed = replayPending(next);
+          next = replayed.state;
+          const gapRev = replayed.gapRev;
           if (gapRev > 0) wantedRev = Math.max(wantedRev, gapRev);
           if (next !== current.current) set(next);
           if (seq !== loadSeq) return;
           const rev = next?.revision ?? 0;
           const needed = Math.max(target, wantedRev);
-          if (gapRev > rev) {
+          if (target === 0 && gapRev > rev) {
             load(needed, 1);
             return;
           }
           if (!next && pending.size > 0) {
             if (attempt < RETRIES) {
               const maxPending = Math.max(...pending.keys());
-              scheduleRetry(RETRY_MS, () => load(Math.max(needed, maxPending), attempt + 1));
+              scheduleRetry(RETRY_MS, "gap", () => load(Math.max(needed, maxPending), attempt + 1));
             } else wantedRev = 0;
             return;
           }
@@ -120,14 +157,15 @@ export default function useLiveMatch(id, enabled) {
             return;
           }
           if (next && rev < needed) {
-            if (attempt < RETRIES) scheduleRetry(RETRY_MS, () => load(needed, attempt + 1));
+            if (attempt < RETRIES) scheduleRetry(RETRY_MS, "gap", () => load(needed, attempt + 1));
             else wantedRev = 0;
           }
         })
         .catch((err) => {
+          if (run === activeRun) inFlightCount = Math.max(0, inFlightCount - 1);
           if (!live || run !== activeRun || seq !== loadSeq) return;
           if (err?.status === 503 && attempt < RETRIES) {
-            scheduleRetry(err.retryAfterMs ?? RETRY_MS, () => load(Math.max(target, wantedRev), attempt + 1));
+            scheduleRetry(err.retryAfterMs ?? RETRY_MS, "503", () => load(Math.max(target, wantedRev), attempt + 1));
           } else {
             wantedRev = 0;
           }
@@ -136,34 +174,43 @@ export default function useLiveMatch(id, enabled) {
     const onMessage = (message) => {
       if (!live || !message || message.match !== id) return;
       if (current.current === null) {
+        bufferMessage(message);
         if (typeof message.revision === "number") {
-          pending.set(message.revision, message);
-          if (pending.size > MAX_PENDING) {
-            const oldest = Math.min(...pending.keys());
-            pending.delete(oldest);
-          }
+          wantedRev = Math.max(wantedRev, message.revision);
+          if (inFlightCount === 0 && retry === null) load(message.revision, 1);
         }
         return;
       }
-      if (missing(current.current, message)) load(message.revision);
-      else {
-        const next = applyLive(current.current, message);
-        if (next !== current.current) set(next);
+      if (missing(current.current, message)) {
+        bufferMessage(message);
+        wantedRev = Math.max(wantedRev, message.revision ?? 0);
+        if (retryKind === "503" || retry !== null || inFlightCount > 0) return;
+        load(wantedRev, 1);
+        return;
+      }
+      let next = applyLive(current.current, message);
+      if (next !== current.current) {
+        const replayed = replayPending(next);
+        next = replayed.state;
+        set(next);
+        if (replayed.gapRev > (next.revision ?? 0)) {
+          wantedRev = Math.max(wantedRev, replayed.gapRev);
+          if (retryKind !== "503" && retry === null && inFlightCount === 0) load(wantedRev, 1);
+        }
       }
     };
     const onRefused = () => {
       if (!live) return;
-      forgetLiveConfig();
+      refusedConfigRef.current = JSON.stringify(config);
       const refresh = refreshConfigRef.current;
-      if (!refresh) return;
-      Promise.resolve(refresh()).then((settings) => {
-        if (live && settings && JSON.stringify(settings) === JSON.stringify(config)) forgetLiveConfig();
-      });
+      if (refresh) refresh();
+      else forgetLiveConfig();
     };
     const start = () => {
       if (timer) return;
       activeRun += 1;
       loadSeq = 0;
+      inFlightCount = 0;
       wantedRev = 0;
       runController = new AbortController();
       load(0, 1);
@@ -176,6 +223,7 @@ export default function useLiveMatch(id, enabled) {
     };
     const stop = () => {
       activeRun += 1;
+      inFlightCount = 0;
       wantedRev = 0;
       if (runController) {
         runController.abort();
@@ -197,5 +245,5 @@ export default function useLiveMatch(id, enabled) {
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [id, active, config]);
-  return state;
+  return active && state?.match === id ? state : null;
 }

@@ -13,28 +13,36 @@ const OFF_FOR_MS = 5 * 60 * 1000;
 
 let cached = null,
   cachedAt = 0,
-  pending = null;
+  pending = null,
+  configGen = 0;
 /** The live settings: { origin, enabled, http, realtime, key }, or null when they could not
  * be read. Settings that turn live on are kept for the visit (forgetLiveConfig drops them),
  * "live off" for OFF_FOR_MS, a failed read not at all: the next call asks again. */
 export function loadLiveConfig({ origin = ORIGIN, fetcher = fetch, now = Date.now() } = {}) {
   if (cached && (liveConfigured(cached) || now - cachedAt < OFF_FOR_MS)) return Promise.resolve(cached);
-  if (!pending)
-    pending = fetcher(`${origin}/live/config`, { headers: { Accept: "application/json" } })
+  if (!pending) {
+    const gen = configGen;
+    const req = fetcher(`${origin}/live/config`, { headers: { Accept: "application/json" } })
       .then((response) => (response.ok ? response.json() : Promise.reject(new Error(String(response.status)))))
       .then((body) => {
-        cached = { origin, enabled: body?.enabled === true, http: body?.http || "", realtime: body?.realtime || "", key: body?.key || "" };
-        cachedAt = now;
-        return cached;
+        const settings = { origin, enabled: body?.enabled === true, http: body?.http || "", realtime: body?.realtime || "", key: body?.key || "" };
+        if (gen === configGen) {
+          cached = settings;
+          cachedAt = now;
+        }
+        return settings;
       })
       .catch(() => null)
       .finally(() => {
-        pending = null;
+        if (pending === req) pending = null;
       });
+    pending = req;
+  }
   return pending;
 }
 /** Forget the settings read: the next loadLiveConfig asks the API again (a refused key). */
 export const forgetLiveConfig = () => {
+  configGen += 1;
   cached = null;
   pending = null;
 };
@@ -61,12 +69,15 @@ export function isLiveWindow(match, now = Date.now()) {
   return Number.isFinite(kickoff) && now >= kickoff - AHEAD && now <= kickoff + SPAN;
 }
 
+const HTTP_DATE =
+  /^(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT|(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d{2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2} \d{2}:\d{2}:\d{2} GMT|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?: \d|\d{2}) \d{2}:\d{2}:\d{2} \d{4})$/;
 const clampRetry = (ms) => Math.min(RETRY_MAX_MS, Math.max(RETRY_MIN_MS, Math.round(ms)));
 function parseRetryAfter(header, now) {
   if (typeof header !== "string") return RETRY_DEFAULT_MS;
   const raw = header.trim();
   if (!raw || /^[+-]/.test(raw)) return RETRY_DEFAULT_MS;
   if (/^\d+(?:\.\d+)?$/.test(raw)) return clampRetry(Number(raw) * 1000);
+  if (!HTTP_DATE.test(raw)) return RETRY_DEFAULT_MS;
   const at = Date.parse(raw);
   return Number.isFinite(at) ? clampRetry(at - now) : RETRY_DEFAULT_MS;
 }
@@ -180,6 +191,7 @@ export function subscribeLive(
   let currentSocket = null,
     reconnectTimer = null,
     attempt = 0,
+    hasConnectedOnce = false,
     closed = false,
     refused = false,
     onlineBound = false;
@@ -216,7 +228,7 @@ export function subscribeLive(
     attempt += 1;
     reconnectTimer = setTimer(() => {
       reconnectTimer = null;
-      if (!closed && !refused) connect(true);
+      if (!closed && !refused) connect();
     }, jitteredDelay(base));
   };
   const drop = (sock) => {
@@ -225,7 +237,7 @@ export function subscribeLive(
     closeSocket(sock, false);
     scheduleReconnect();
   };
-  const connect = (isReconnect) => {
+  const connect = () => {
     if (closed || refused) return;
     let sock;
     try {
@@ -262,7 +274,9 @@ export function subscribeLive(
           drop(sock);
           return;
         }
-        if (isReconnect) onReconnect();
+        const wasConnected = hasConnectedOnce;
+        hasConnectedOnce = true;
+        if (wasConnected) onReconnect();
       } else if (["connection_error", "subscribe_error", "error"].includes(data.type)) {
         refused = true;
         clearReconnectTimer();
@@ -288,14 +302,14 @@ export function subscribeLive(
     currentSocket = null;
     closeSocket(prev, false);
     attempt = 0;
-    connect(true);
+    connect();
   }
 
   if (onlineTarget && typeof onlineTarget.addEventListener === "function") {
     onlineTarget.addEventListener("online", onOnline);
     onlineBound = true;
   }
-  connect(false);
+  connect();
 
   return () => {
     if (closed) return;

@@ -1,0 +1,397 @@
+{
+  "base": "http://127.0.0.1:3199",
+  "matchId": "m_v12345678",
+  "kickoffIso": "2026-12-03T20:42:22.373Z",
+  "runs": [
+    {
+      "label": "desktop",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      },
+      "configCalls": 2,
+      "matchReads": [
+        {
+          "idx": 1,
+          "status": 503,
+          "retryAfter": "2",
+          "at": 1796343143406
+        },
+        {
+          "idx": 2,
+          "status": 200,
+          "revision": 4,
+          "at": 1796343145411
+        },
+        {
+          "idx": 3,
+          "status": 200,
+          "revision": 8,
+          "at": 1796343146718
+        },
+        {
+          "idx": 4,
+          "status": 200,
+          "revision": 8,
+          "at": 1796343146751
+        }
+      ],
+      "wsConnections": [
+        {
+          "connIndex": 1,
+          "openedAt": 1796343143407,
+          "channel": "/live/match/m-v12345678",
+          "key": "e2e-key-1"
+        },
+        {
+          "connIndex": 2,
+          "openedAt": 1796343146715,
+          "channel": "/live/match/m-v12345678",
+          "key": "e2e-key-1"
+        },
+        {
+          "connIndex": 3,
+          "openedAt": 1796343146753,
+          "channel": "/live/match/m-v12345678",
+          "key": "e2e-key-2"
+        }
+      ],
+      "errors": [],
+      "checks": {
+        "retry503AndEarlyDeltaReplay": {
+          "passed": true,
+          "retryDeltaMs": 2005,
+          "rowsAfterReplay": [
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "95’⚽Georges Mikautadze1–2But"
+            },
+            {
+              "marker": "extra_time",
+              "event": null,
+              "text": "Prolongation1–1"
+            },
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "90+4’⚽Rayan Cherki1–1But"
+            },
+            {
+              "marker": "half_time",
+              "event": null,
+              "text": "Mi-temps1–0"
+            },
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "25’⚽Bradley Barcola1–0But"
+            },
+            {
+              "marker": "kickoff",
+              "event": null,
+              "text": "Coup d’envoi"
+            }
+          ]
+        },
+        "wsReconnectAndEtFeedOrder": {
+          "passed": true,
+          "reconnectDelayMs": 985,
+          "wsCount": 2,
+          "rowsAfterReconnect": [
+            {
+              "marker": null,
+              "event": "yellow_card",
+              "text": "108’Corentin TolissoCarton jaune"
+            },
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "105+2’⚽Vitinha2–2But"
+            },
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "95’⚽Georges Mikautadze1–2But"
+            },
+            {
+              "marker": "extra_time",
+              "event": null,
+              "text": "Prolongation1–1"
+            },
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "90+4’⚽Rayan Cherki1–1But"
+            },
+            {
+              "marker": "half_time",
+              "event": null,
+              "text": "Mi-temps1–0"
+            },
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "25’⚽Bradley Barcola1–0But"
+            },
+            {
+              "marker": "kickoff",
+              "event": null,
+              "text": "Coup d’envoi"
+            }
+          ]
+        },
+        "refusedKeyRotationAndFinalDom": {
+          "passed": true,
+          "refusalRecoveryMs": 11,
+          "configCalls": 2,
+          "rotatedKey": "e2e-key-2",
+          "overflowX": 0,
+          "screenshot": "desktop-et-recovery.png",
+          "rowsFinal": [
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "116’⚽Désiré Doué3–2But"
+            },
+            {
+              "marker": null,
+              "event": "yellow_card",
+              "text": "108’Corentin TolissoCarton jaune"
+            },
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "105+2’⚽Vitinha2–2But"
+            },
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "95’⚽Georges Mikautadze1–2But"
+            },
+            {
+              "marker": "extra_time",
+              "event": null,
+              "text": "Prolongation1–1"
+            },
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "90+4’⚽Rayan Cherki1–1But"
+            },
+            {
+              "marker": "half_time",
+              "event": null,
+              "text": "Mi-temps1–0"
+            },
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "25’⚽Bradley Barcola1–0But"
+            },
+            {
+              "marker": "kickoff",
+              "event": null,
+              "text": "Coup d’envoi"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "label": "mobile",
+      "viewport": {
+        "width": 393,
+        "height": 852
+      },
+      "configCalls": 2,
+      "matchReads": [
+        {
+          "idx": 1,
+          "status": 503,
+          "retryAfter": "2",
+          "at": 1796343147452
+        },
+        {
+          "idx": 2,
+          "status": 200,
+          "revision": 4,
+          "at": 1796343149456
+        },
+        {
+          "idx": 3,
+          "status": 200,
+          "revision": 8,
+          "at": 1796343150584
+        },
+        {
+          "idx": 4,
+          "status": 200,
+          "revision": 8,
+          "at": 1796343150616
+        }
+      ],
+      "wsConnections": [
+        {
+          "connIndex": 1,
+          "openedAt": 1796343147452,
+          "channel": "/live/match/m-v12345678",
+          "key": "e2e-key-1"
+        },
+        {
+          "connIndex": 2,
+          "openedAt": 1796343150581,
+          "channel": "/live/match/m-v12345678",
+          "key": "e2e-key-1"
+        },
+        {
+          "connIndex": 3,
+          "openedAt": 1796343150616,
+          "channel": "/live/match/m-v12345678",
+          "key": "e2e-key-2"
+        }
+      ],
+      "errors": [],
+      "checks": {
+        "retry503AndEarlyDeltaReplay": {
+          "passed": true,
+          "retryDeltaMs": 2004,
+          "rowsAfterReplay": [
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "95’⚽Georges Mikautadze1–2But"
+            },
+            {
+              "marker": "extra_time",
+              "event": null,
+              "text": "Prolongation1–1"
+            },
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "90+4’⚽Rayan Cherki1–1But"
+            },
+            {
+              "marker": "half_time",
+              "event": null,
+              "text": "Mi-temps1–0"
+            },
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "25’⚽Bradley Barcola1–0But"
+            },
+            {
+              "marker": "kickoff",
+              "event": null,
+              "text": "Coup d’envoi"
+            }
+          ]
+        },
+        "wsReconnectAndEtFeedOrder": {
+          "passed": true,
+          "reconnectDelayMs": 811,
+          "wsCount": 2,
+          "rowsAfterReconnect": [
+            {
+              "marker": null,
+              "event": "yellow_card",
+              "text": "108’Corentin TolissoCarton jaune"
+            },
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "105+2’⚽Vitinha2–2But"
+            },
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "95’⚽Georges Mikautadze1–2But"
+            },
+            {
+              "marker": "extra_time",
+              "event": null,
+              "text": "Prolongation1–1"
+            },
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "90+4’⚽Rayan Cherki1–1But"
+            },
+            {
+              "marker": "half_time",
+              "event": null,
+              "text": "Mi-temps1–0"
+            },
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "25’⚽Bradley Barcola1–0But"
+            },
+            {
+              "marker": "kickoff",
+              "event": null,
+              "text": "Coup d’envoi"
+            }
+          ]
+        },
+        "refusedKeyRotationAndFinalDom": {
+          "passed": true,
+          "refusalRecoveryMs": 8,
+          "configCalls": 2,
+          "rotatedKey": "e2e-key-2",
+          "overflowX": 0,
+          "screenshot": "mobile-et-recovery.png",
+          "rowsFinal": [
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "116’⚽Désiré Doué3–2But"
+            },
+            {
+              "marker": null,
+              "event": "yellow_card",
+              "text": "108’Corentin TolissoCarton jaune"
+            },
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "105+2’⚽Vitinha2–2But"
+            },
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "95’⚽Georges Mikautadze1–2But"
+            },
+            {
+              "marker": "extra_time",
+              "event": null,
+              "text": "Prolongation1–1"
+            },
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "90+4’⚽Rayan Cherki1–1But"
+            },
+            {
+              "marker": "half_time",
+              "event": null,
+              "text": "Mi-temps1–0"
+            },
+            {
+              "marker": null,
+              "event": "goal",
+              "text": "25’⚽Bradley Barcola1–0But"
+            },
+            {
+              "marker": "kickoff",
+              "event": null,
+              "text": "Coup d’envoi"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
