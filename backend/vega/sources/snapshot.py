@@ -234,6 +234,10 @@ def remove(conn, provider, before, keep, stat_columns=None, held=None):
             held[gone[match][1]] = ("MATCH_HAS_DEPENDENTS", f"{provider}: {gone[match][1]} (match {match}) is held by {what}")
             del gone[match]
     if gone:
+        from ..panna.reep import supersede_reep_links_on_delete
+
+        for mid in sorted(gone):
+            supersede_reep_links_on_delete(conn, "match", int(mid), reason="snapshot_match_deleted")
         conn.execute("DELETE FROM core.provider_ids WHERE entity_type='match' AND provider=%s AND entity_id = ANY(%s)",
                      (provider, list(gone)))
         conn.execute("DELETE FROM core.matches WHERE id=ANY(%s)", (list(gone),))

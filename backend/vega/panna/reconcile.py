@@ -1226,7 +1226,17 @@ def reconcile_teams(
             reep_team_props.proposals.values(),
             key=lambda p: (not p.schedule_confirmed, -p.schedule_votes, p.opta_tid),
         )
+        # PN-102: Resolve priority & deduplicate target vega_tid first, THEN execute claim_reep_link
+        # in strictly ascending core.teams.id (vega_tid) lock order!
+        selected_props = []
+        planned_vega_ids: set[int] = set(used_vega_ids)
         for prop in ordered_props:
+            if prop.opta_tid in stage0_done or prop.vega_tid in planned_vega_ids:
+                continue
+            planned_vega_ids.add(prop.vega_tid)
+            selected_props.append(prop)
+        selected_props.sort(key=lambda p: (int(p.vega_tid), p.opta_tid))
+        for prop in selected_props:
             opta_tid = prop.opta_tid
             if opta_tid in stage0_done or prop.vega_tid in used_vega_ids:
                 continue
@@ -4308,8 +4318,12 @@ def reconcile_players_for_appearances(
                             [bad_target] if bad_target else [], "PLAYER_LINK_CONFLICT",
                         )
                 if orphan_new_pids:
+                    from .reep import supersede_reep_links_on_delete
+
                     ordered_orphans = sorted(set(orphan_new_pids))
                     cur.execute("SELECT id FROM core.players WHERE id = ANY(%s) ORDER BY id FOR UPDATE", (ordered_orphans,))
+                    for opid_del in ordered_orphans:
+                        supersede_reep_links_on_delete(cur, "player", int(opid_del), reason="orphan_player_deleted")
                     cur.execute("DELETE FROM core.players WHERE id = ANY(%s)", (ordered_orphans,))
 
     return linked
@@ -5203,6 +5217,11 @@ def _repair_duplicate_players_impl(conn, *, calc_conn=None, dry_run: bool = Fals
                            WHERE entity_type = 'player' AND provider = 'opta' AND provider_key = %s AND entity_id = %s""",
                         (h_pid, k_h, c_pid),
                     )
+                    from .reep import rebind_reep_link_key
+
+                    rebind_reep_link_key(
+                        cur, "player", "opta", k_h, h_pid, is_current=True, reason="player_unhijacked",
+                    )
                     # Astra P1 external_key: clear Transfermarkt/Wikidata link ONLY if its source profile in core.provider_players
                     # does NOT identify victim restored_name (preserves verified victim external keys like Marcus West's 490024!)
                     ext_rows = cur.execute(
@@ -5220,6 +5239,9 @@ def _repair_duplicate_players_impl(conn, *, calc_conn=None, dry_run: bool = Fals
                         cur.execute(
                             "DELETE FROM core.provider_ids WHERE entity_type='player' AND provider=%s::core.provider AND provider_key=%s AND entity_id=%s",
                             (ext_prov, ext_key, c_pid),
+                        )
+                        rebind_reep_link_key(
+                            cur, "player", ext_prov, ext_key, None, is_current=False, reason="unhijack_ext_key_deleted",
                         )
 
                     # 3. Re-read per-family provenance on uh_match_ids so mixed PitchAPI/Opta matches NEVER move PitchAPI families (Astra P0 mixed_pitch_goals!)
@@ -6205,6 +6227,12 @@ def unmerge_incompatible_merges(
                         ([x[0] for x in keys_to_detach], [x[2] for x in keys_to_detach]),
                     )
                     summary["opta_links_reset"] = cur.rowcount or 0
+                    from .reep import rebind_reep_link_key
+
+                    for _cp_id, _dp_id, okey in keys_to_detach:
+                        rebind_reep_link_key(
+                            cur, "player", "opta", okey, None, is_current=False, reason="incompatible_merge_detached",
+                        )
                     # Claude R6 P1-A: Restore stamped core.opta_lineup_details rows moved onto canon back to dup!
                     if has_opk_col and stamped_canon_keys:
                         for cp_id, dp_id, okey in keys_to_detach:
@@ -10285,10 +10313,19 @@ def _repair_duplicate_entities_impl(
                                 "INSERT INTO core.teams(name, country_code, is_national) VALUES (%s, %s, %s) RETURNING id",
                                 (am_name, canon_info["country"], canon_info["is_national"]),
                             ).fetchone()[0]
-                            cur.execute(
-                                "UPDATE core.provider_ids SET entity_id = %s, updated_at = now() WHERE entity_type = 'team' AND provider = 'opta' AND entity_id = %s AND is_current",
-                                (amateur_tid, canon_tid),
-                            )
+                            moved_t_keys = [
+                                str(r[0])
+                                for r in cur.execute(
+                                    "UPDATE core.provider_ids SET entity_id = %s, updated_at = now() WHERE entity_type = 'team' AND provider = 'opta' AND entity_id = %s AND is_current RETURNING provider_key",
+                                    (amateur_tid, canon_tid),
+                                ).fetchall()
+                            ]
+                            from .reep import rebind_reep_link_key
+
+                            for tk_m in moved_t_keys:
+                                rebind_reep_link_key(
+                                    cur, "team", "opta", tk_m, amateur_tid, is_current=True, reason="team_unhijacked",
+                                )
                             am_by_season: dict[int, list[int]] = defaultdict(list)
                             am_editions: set[int] = set()
                             for mid, sid, ed_id, _cname in amateur_rows:
@@ -10312,10 +10349,19 @@ def _repair_duplicate_entities_impl(
                                     )
                             summary["teams_amateur_isolated"] += 1
                         else:
-                            cur.execute(
-                                "DELETE FROM core.provider_ids WHERE entity_type = 'team' AND provider = 'opta' AND entity_id = %s AND is_current",
-                                (canon_tid,),
-                            )
+                            del_t_keys = [
+                                str(r[0])
+                                for r in cur.execute(
+                                    "DELETE FROM core.provider_ids WHERE entity_type = 'team' AND provider = 'opta' AND entity_id = %s AND is_current RETURNING provider_key",
+                                    (canon_tid,),
+                                ).fetchall()
+                            ]
+                            from .reep import rebind_reep_link_key
+
+                            for tk_d in del_t_keys:
+                                rebind_reep_link_key(
+                                    cur, "team", "opta", tk_d, None, is_current=False, reason="team_unhijack_deleted",
+                                )
                         if old_canon_name and old_canon_name != dup_name:
                             cur.execute(
                                 """DELETE FROM core.entity_names

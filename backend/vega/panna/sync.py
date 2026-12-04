@@ -245,10 +245,20 @@ def run_sync(
 ) -> dict:
     """Discover (or consume) A+B+C+D PannaData assets and sync them incrementally into core.*."""
     t0 = time.monotonic()
+    env_reep_dir = os.environ.get("VEGA_REEP_DIR")
+    eff_reep_dir = Path(reep_dir) if reep_dir is not None else (Path(env_reep_dir) if env_reep_dir else None)
+    use_reep = bool(with_reep or eff_reep_dir is not None or os.environ.get("VEGA_REEP_ENABLED") == "1")
     # Advisory lock prevents overlapping Fargate tasks on the same RDS
     got_lock = conn.execute("SELECT pg_try_advisory_lock(hashtextextended('vega_v2_panna_sync', 0))").fetchone()[0]
     if not got_lock:
-        return {"status": "locked", "assets_processed": 0, "assets_skipped": 0, "rows_written": 0, "errors": 0}
+        return {
+            "status": "locked",
+            "reep_status": ("locked" if use_reep else "disabled"),
+            "assets_processed": 0,
+            "assets_skipped": 0,
+            "rows_written": 0,
+            "errors": 0,
+        }
 
     reep_files = None
     reep_index = None
@@ -278,10 +288,10 @@ def run_sync(
         players_bio_asset = next((a for a in assets if classify_asset(a["release_tag"], a["name"]) == "opta_players"), None)
 
         # Stage 0 Reep preparation strictly OUTSIDE any DB transaction; fail-soft on any error (PN-60).
-        env_reep_dir = os.environ.get("VEGA_REEP_DIR")
-        eff_reep_dir = Path(reep_dir) if reep_dir is not None else (Path(env_reep_dir) if env_reep_dir else None)
-        use_reep = bool(with_reep or eff_reep_dir is not None or os.environ.get("VEGA_REEP_ENABLED") == "1")
         if use_reep:
+            from .reep import _record_reep_load_state, reset_last_reep_load_state
+
+            reset_last_reep_load_state()
             try:
                 reep_files = verify_and_prepare_reep_dir(
                     reep_dir=eff_reep_dir,
@@ -299,6 +309,7 @@ def run_sync(
                 if not dry_run:
                     record_reep_attribution(conn, reep_files)
             except Exception as exc:
+                _record_reep_load_state("degraded", error=f"{type(exc).__name__}: {str(exc)[:200]}")
                 _log("reep_load_warn", detail=str(exc)[:300])
                 reep_index = None
 
@@ -446,8 +457,23 @@ def run_sync(
             except Exception as exc:
                 _log("reep_reverse_tm_warn", detail=str(exc)[:300])
 
+        sync_status = "ok" if errors == 0 else "partial"
+        reep_status = "disabled"
+        reep_error = None
+        if use_reep:
+            from .reep import get_last_reep_load_state
+
+            load_state = get_last_reep_load_state()
+            if load_state.get("status") == "ok" and reep_index is not None:
+                reep_status = "ok"
+            else:
+                reep_status = "degraded"
+                reep_error = load_state.get("error") or ("reep_index_unavailable" if reep_index is None else None)
+                if sync_status == "ok":
+                    sync_status = "degraded"
         summary = {
-            "status": "ok" if errors == 0 else "partial",
+            "status": sync_status,
+            "reep_status": reep_status,
             "assets_processed": processed,
             "assets_skipped": skipped,
             "rows_written": total_written,
@@ -455,6 +481,8 @@ def run_sync(
             "seconds": round(time.monotonic() - t0, 2),
             "details": details,
         }
+        if reep_error is not None:
+            summary["reep_error"] = reep_error
         _log("sync_complete", **{k: v for k, v in summary.items() if k != "details"})
         return summary
     finally:
