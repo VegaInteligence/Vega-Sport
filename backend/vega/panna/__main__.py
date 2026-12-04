@@ -288,7 +288,7 @@ def main(argv=None) -> int:
                         summary = repair_phase3_cleanup(
                             conn, calc_conn=calc_conn, reep_index=idx_p3,
                             opta_players_path=op_path, opta_lineups_path=lu_path, opta_player_stats_path=ps_path,
-                            scratch_dir=scratch_path, dry_run=args.dry_run,
+                            require_lineups=True, scratch_dir=scratch_path, dry_run=args.dry_run,
                         )
                 else:
                     if not args.dry_run and not _has_agg_delete_privilege(conn):
@@ -296,7 +296,7 @@ def main(argv=None) -> int:
                     summary = repair_phase3_cleanup(
                         conn, reep_index=idx_p3,
                         opta_players_path=op_path, opta_lineups_path=lu_path, opta_player_stats_path=ps_path,
-                        scratch_dir=scratch_path, dry_run=args.dry_run,
+                        require_lineups=True, scratch_dir=scratch_path, dry_run=args.dry_run,
                     )
             finally:
                 if rf_p3 is not None and rf_p3.is_ephemeral:
@@ -339,13 +339,15 @@ def main(argv=None) -> int:
                     if not args.dry_run and not _has_agg_delete_privilege(calc_conn):
                         return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
                     summary = purge_phantom_pms(
-                        conn, ps_path, opta_lineups_path=lu_path, calc_conn=calc_conn, scratch_dir=scratch_path, dry_run=args.dry_run,
+                        conn, ps_path, opta_lineups_path=lu_path, require_lineups=True,
+                        calc_conn=calc_conn, scratch_dir=scratch_path, dry_run=args.dry_run,
                     )
             else:
                 if not args.dry_run and not _has_agg_delete_privilege(conn):
                     return _fail_missing_agg_privilege(args.mode, is_calc_conn=False)
                 summary = purge_phantom_pms(
-                    conn, ps_path, opta_lineups_path=lu_path, scratch_dir=scratch_path, dry_run=args.dry_run,
+                    conn, ps_path, opta_lineups_path=lu_path, require_lineups=True,
+                    scratch_dir=scratch_path, dry_run=args.dry_run,
                 )
             print(json.dumps(summary, indent=2, default=str))
             return 0 if summary.get("status", "ok") == "ok" else 1

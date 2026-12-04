@@ -15,41 +15,36 @@
 ### `PN-86` — Phantom `player_match_stats` (`1,746` unused bench subs skipped 100% by `purge_phantom_pms`)
 
 - **Real Parquet audit (`opta_player_stats.parquet`: `9,632,930` rows, `293` columns; `opta_lineups.parquet`: `9,568,434` rows)**:
-  - Opta **never** writes `minsPlayed = 0` (`0 / 9,632,930` rows!). Unused bench subs (`5,631,941` rows, including `M. Ljubičić` `2022-03-12Z` `783u074h1jtlxrlr4j79eqplg` and `D. Bielica` `2022-04-29Z` `2op5h4qnqgf6v9yqjkjz9n6l0`) have `minsPlayed = NULL`, `touches = NULL`, and all gameplay stats `NULL`/`0` (`formationPlace = 0.0`).
-  - Meanwhile, `655` rows have `minsPlayed = NULL` and `touches > 0`, and `287,785` rows have `minsPlayed = NULL` and `touches <= 0/NULL` yet another numeric gameplay stat `> 0` (`goals: 243,791`, `goalAssist: 35,443`, `ownGoals: 6,667`, `gameStarted: 3,260`, `yellowCard: 2,889`, `goalsConceded: 1,880`, `totalSubOn: 923`, `totalSubOff: 702`, `redCard: 400`, etc.).
-  - Because `purge_phantom_pms` previously treated ANY `minsPlayed = NULL` row as `unknown_mins_by_omid`, it skipped **1,746 / 1,746 (100%)** unused bench subs.
-- **Zero-FP Fix (`ownership.py`: `_scan_opta_player_stats_presence`, `_scan_opta_lineups_unused_sub_info`, `purge_phantom_pms`)**:
-  - Vectorized PyArrow C++ predicate-pushdown scan (`match_id IN target_omids`) evaluating `minsPlayed` + `touches` + **all 267 numeric gameplay stat columns** (excluding `_OPTA_PS_METADATA_COLS`, verified to include `formationPlace` as a positive-starter guard while unused bench subs have `formationPlace = 0.0`), cross-checked against `opta_lineups.parquet` (`minutes_played, is_starter, sub_on_minute`).
-  - Classification (`0.000%` FP):
-    1. `minsPlayed > 0` (without unattested unknown-mins key) -> **REAL PLAYED** (`preserved_real_played`, heals `opta_lineup_details.minutes_played`).
-    2. Any projected gameplay stat `> 0` on `minsPlayed IS NULL/<=0`, OR contradictory `opta_lineups.parquet` (`minutes_played > 0`, `is_starter IS TRUE`, `sub_on_minute > 0`, NULL, or absent) -> **UNKNOWN/REAL** (`skipped_unattested`).
-    3. Attested `omid` (`>= 1` `minsPlayed > 0` player, zero corrupt null `player_id`) + `touches` column present + ZERO positive gameplay stats across all 267 columns + `opta_lineups.parquet` affirmatively attesting `(omid, pk)` with `minutes_played == 0 AND is_starter IS FALSE AND (sub_on_minute IS NULL OR sub_on_minute <= 0)` -> **100% PROVEN UNUSED BENCH SUB** -> purged under `core.matches FOR NO KEY UPDATE` lock (preserving all PitchAPI provenance gates, `PHANTOM_PMS_HAS_ACTIONS` deferrals, scoped `player_season` dirty scopes, and PK-ordered `agg.*` cleanup).
-  - Verified directly on real Parquets: `M. Ljubičić` (`2022-03-12Z`) & `D. Bielica` (`2022-04-29Z`) classify `om_present=True, played=None, pos_stat=False, znull=True, lu_unused=True, lu_non=False` (purged), while their played matches (`17 min`, `90 min`, `83 min`) classify `played>0, lu_unused=False, lu_non=True` (preserved).
-  - Wired `--opta-lineups` through `repair_phase3_cleanup()` (`reconcile.py`) and `backend/vega/panna/__main__.py` (`repair-phase3-cleanup`, `purge-phantom-pms`, `repair-over11-starters`).
+  - Opta **never** writes `minsPlayed = 0` (`0 / 9,632,930` rows). Unused bench subs (`5,631,941` rows, including `M. Ljubičić` `2022-03-12Z` `783u074h1jtlxrlr4j79eqplg` and `D. Bielica` `2022-04-29Z` `2op5h4qnqgf6v9yqjkjz9n6l0`) have `minsPlayed = NULL`, `touches = NULL`, and all gameplay stats `NULL`/`0` (`formationPlace = 0.0`).
+  - Meanwhile, `655` rows have `minsPlayed = NULL` and `touches > 0`, `287,785` rows have `minsPlayed = NULL` and `touches <= 0/NULL` yet another numeric gameplay stat `> 0`, and `22` rows in `opta_lineups.parquet` have `minutes_played = 0, is_starter = False, sub_on_minute = 0` yet `sub_off_minute > 0`.
+- **Zero-FP Fix (`ownership.py`: `_scan_opta_player_stats_presence`, `_scan_opta_lineups_unused_sub_info`, `_load_player_opta_aliases`, `_player_has_match_activity`, `purge_phantom_pms`)**:
+  - Acquires session advisory lock `vega_v2_panna_sync` when `not dry_run` (returning `status="skipped_locked"` on contention, unlocked in `finally:`).
+  - Vectorized PyArrow C++ predicate-pushdown scan (`match_id IN target_omids`) evaluating `minsPlayed` (`safe_real > 0`, ceiling to `>= 1` so fractional minutes never truncate to `0`), `touches`, **all numeric/Decimal columns** (vectorized `is_valid & ~(== 0)` vetoing `> 0`, `< 0`, `NaN`, `±inf`), and **all non-metadata string columns** (vetoing any non-empty string that is unparseable, non-finite, or `!= 0`).
+  - Cross-checks `opta_lineups.parquet`, requiring `sub_on_minute` in schema (raising `ValueError` if missing) and vetoing any non-zero/invalid `sub_on_minute` or `sub_off_minute` (verified directly on real Parquets: `22/22` real `sub_off_minute > 0` rows vetoed with `0` leaked!).
+  - Includes `core.opta_lineup_details.opta_player_key` AND transitively merged `core.players.merged_into` Opta aliases in `p_keys` (rejecting empty alias sets and re-verifying under lock!), checks unresolved `core.match_actions` (`player_id IS NULL AND source_player_key = ANY(aliases)`), re-verifies current Opta match key under lock on `real_heals`, and bumps `core.matches.revision` + `ops.resource_versions` on both heals and purges.
+  - Wired `--opta-lineups` and `require_lineups=True` through `backend/vega/panna/__main__.py` (`repair-phase3-cleanup`, `purge-phantom-pms`, `repair-over11-starters`) so production CLI runs can never silently skip lineup verification (preserving `require_lineups=False` default for legacy direct-Python synthetic tests).
+  - Verified directly on real Parquets: `M. Ljubičić` (`2022-03-12Z`), `D. Bielica` (`2022-04-29Z`), and `Louis Musonda` (`6y2ppq100lxbdyo122yfqtrf8`) classify `om_present=True, played=None, pos_veto=False, znull=True, lu_unused=True`, while played matches (`13/17/83/90 min`) classify `played>0, lu_unused=False`.
 
 ### `PN-87` — Opta-Only `>11` Starters (`8,973` team-matches across `7,459` matches)
 
 - **Real Parquet audit (`opta_lineups.parquet` & `opta_player_stats.parquet`)**:
-  - Across the entire `9.57M`-row `opta_lineups.parquet`, only `1,453` team-matches have raw `is_starter = True > 11` (`1,448` resolved by `position = 'Substitute'` / `sub_on_minute > 0`, leaving only `5` — and `4 / 5` have exact `11` `gameStarted = 1` in `opta_player_stats.parquet`; `1 / 5` has `0` and fails closed).
-  - The `8,973` Opta-only `>11` team-matches in RDS are stale pre-Phase-2 ghost `core.lineup_players` rows left behind after player re-resolution (especially `shirt = 0` leagues like `Tunisian_Ligue_1` & `FK Jablonec`), plus unflipped raw substitutes and the `4` `gameStarted = 1` matches.
+  - Across `9.57M` rows, only `1,453` team-matches have raw `is_starter = True > 11` (`1,448` resolved by `position='Substitute'`/`sub_on_minute>0`, leaving `5` — `4/5` with exact `11` `gameStarted = 1` in `opta_player_stats.parquet`, `1/5` failing closed).
+  - Round 1 audit uncovered two critical real-Parquet traps now fully neutralized:
+    - Incomplete team sheet `epx3d846q2hrvp8jcv8xm6dxw` (Aiglon, only `3` rows total): requiring **complete XI (`len(r_starters) == 11`)** for Case B ghost deletion and `tid_i IN (home_team_id, away_team_id)` prevents deleting real starters on partial team sheets.
+    - Contradictory `32jiojczibr9gcvlhi58ihp0` (Godoy Cruz vs Talleres, 4 real starters with `is_starter=True, formation_place=1..11, gameStarted=1, sub_on_minute>0`): verified directly on real Parquets that both teams have exact `11` `gameStarted == 1` (`{1we2nqwg18sjn6cevduuapbkf: 11, ajeh0pq7dtphe0btz4wc4xb0g: 11}`). SQL Pass 1 now never demotes `formation_place BETWEEN 1 AND 11 AND position <> 'substitute'` and restricts non-`'Substitute'` `sub_on_minute > 0` flips to `>11` team-matches without contradictory starter+`sub_on` rows; Raw Pass routes contradictory matches exclusively through un-intersected exact-11 `gameStarted == 1` (else fails closed!).
 - **Zero-FP Fix (`reconcile.py`: `repair_opta_over11_starters`)**:
-  - Retains existing SQL passes (`position='Substitute'` / `sub_on_minute>0` + exact-11 `formation_place`), then runs a **raw-Parquet attested reconciliation pass** on remaining Opta-owned `>11` starter team-matches (strictly guarded by `opta_lu_guard_sql` — zero touch on PitchAPI-owned lineups even with retired PitchAPI match keys).
-  - Predicate-pushdown scans `opta_lineups.parquet` for remaining `over11_omids`, resolves Opta `team_id` (transitively across `merged_into`) & `player_id` (`is_current = true` active players), applies exact-11 `formation_place` and exact-11 `gameStarted == 1` (`opta_player_stats.parquet`) tie-breakers when raw normalized starters `> 11`, and requires: (i) unique current Opta match key attested in `opta_lineups.parquet`, (ii) `1 <= len(raw_starters) <= 11`, AND (iii) every raw attested starter maps to a distinct active Vega `player_id` already `is_starter = true` in `core.lineup_players` (re-verified under lock so DB starter count can never drop below the attested count).
-  - Under `core.matches FOR NO KEY UPDATE` lock:
-    - **Case A (Attested substitute / non-starter in raw `opta_lineups.parquet` or non-`gameStarted=1`)**: flips `core.lineup_players.is_starter = false` and heals `core.opta_lineup_details` (`position`/`sub_on_minute`/`minutes_played`).
-    - **Case B (Unattested stale ghost absent across all current/historical Opta keys & stamped `opta_player_key`)**: fails closed on corrupt `opta_player_stats`, positive stats in `opta_player_stats.parquet`, or dual-match rows lacking `core.opta_lineup_details` (re-verified under lock!); defers to `ops.identity_review` (`OVER11_GHOST_HAS_ACTIONS`) if ANY row exists in `core.match_events`, `core.shots`, or `core.match_actions`; otherwise deletes the ghost from `core.lineup_players` & `core.opta_lineup_details` (plus Opta-owned `player_match_stats`/`opta_player_match_extra`/`opta_player_xmetrics`/`opta_shot_aggregates`/`player_match_advanced`/`player_match_half_stats` + PK-ordered `agg.player_match_grades`/`agg.player_grade_exclusions` purge via `_ownership_agg_pending`, scoped `player_season` dirty scopes, `matches.revision`, and `ops.resource_versions`).
+  - Serialized via session advisory lock `vega_v2_panna_sync` when `not dry_run` (`skipped_locked` on contention).
+  - Safely handles nullable `core.lineup_players.team_id`, marks `raw_st IS NULL` or order-independent duplicate `(omid, vtid, opid)` starter/sub conflicts as `corrupt_omid_vtid`, requires un-intersected `len(gs_all) == 11 and gs_all.issubset(rmap.keys())`, checks opposing-side Opta aliases BEFORE Case A flips, requires `att_vpids.issubset(live_st_p)` under lock so starters never drop below attested count, requires `core.opta_lineup_details` on dual matches for BOTH Case A flips and Case B deletes (re-verified under lock), requires usable non-corrupt `ps_scan` for ANY Case B delete with unconditional veto on positive/invalid stats even when `omid not in present_omids`, checks transitive merged aliases + `opta_player_key` under lock, checks unresolved `match_actions` (`player_id IS NULL AND source_player_key = ANY(aliases)`), overwrites stale `sub_on_minute`/`minutes_played` on Case A flips, reads locked `competition_season_id`/`home_team_id`/`away_team_id` + `DELETE ... RETURNING team_id` for `dirty_scopes`, and journals EVERY purged ghost `(sid, mid, pid)` for PK-ordered `agg.player_match_grades`/`agg.player_grade_exclusions` cleanup (`status="incomplete"` if `_can_delete_agg` is False while cleanup is pending).
 
 ### `PN-88` — Final 3 Deferred Pass 1 Joint-Facts Pairs (`37815/212338`, `561/211602`, `15639/212337`)
 
-- **Upgrade A (`unused_sub_side` — unblocks `37815/212338` Lubambo Musonda / Louis Musonda on `AFCON_Qualifiers`)**:
-  - Verified directly on real Parquets (`match_id='6y2ppq100lxbdyo122yfqtrf8'`): Lubambo Musonda (`e0q7vplzzxb23i607ztmnm5lh`) has `played=13, lu_played=13`, while Louis Musonda (`a8gwjy9h5hrlhn235h6kq702c`) has `played=None, pos_stat=False, znull=True, lu_unused=True`.
-  - `_classify_joint_match_separation()` checks `opta_lineups.parquet` + `opta_player_stats.parquet` + `opta_events.parquet` (fail-closed bench-card guard; required when `has_c_ev` is True and always scanned when available, tracking `scanned_ev_okeys_by_omid` per `(omid, okeys)` so multi-pair shared matches never skip keys!).
-  - When `unused_side == 'kh'`: all `match_actions`/`match_events`/`shots` stay on `c_pid`, and `h_pid` receives ONLY `kh`'s `0`-minute bench lineup (`opta_lineup_details` + Opta-owned `lineup_players`, zero stat tables).
-  - Symmetrically when `unused_side == 'kv'` (verifying `d_pid` holds zero actions / Opta events / Opta shots): `_apply_joint_unused_sub_tx()` moves `c_pid`'s `match_actions` and ONLY Opta-owned `match_events`/`shots` (recording `shots_touched_out`) to `h_pid`, never touching PitchAPI-owned events or shots.
-- **Upgrade B (`opta_actions_only_on_pitchapi_match` — unblocks `561/211602` Adediran/Čoudek in `Czech_Liga` & `15639/212337` Faßbender/Wolski in `Ekstraklasa`)**:
-  - In `_classify_joint_match_separation()`, when `has_c_ma and not has_c_ev and not has_c_sh`, relaxes `pitchapi_or_non_opta_match` to require ONLY `len(omids_set) == 1` (PitchAPI never writes `core.match_actions`; `has_c_ev` or `has_c_sh` on a PitchAPI/non-Opta match still fails closed as `pitchapi_or_non_opta_match`!).
-  - Hardened `_move_match_scoped_player_facts` so on dual PitchAPI+Opta joint matches where `c_pid`'s `core.lineup_players` holds victim's distinct positive shirt (`kv_sh != kh_sh`), `c_pid`'s shared `lineup_players` / `player_match_stats` are NEVER moved/clobbered onto `h_pid` (even when `family_provenance(lineups/player_stats) = 'opta'`), moving ONLY `k_h`'s Opta-native tables when `d_pid` holds `k_v`'s `opta_lineup_details`.
-  - Updated `backend/tests/test_panna_phase2c_e2e.py` Pair 2 (`m_pa_joint`, per coordinator authorization `#406`) to add an Opta-owned `match_events` row (`has_c_ev = True`), preserving its fail-closed `pitchapi_or_non_opta_match` regression contract.
+- **Upgrade A (`unused_sub_side` — unblocks `37815/212338` Musonda on `AFCON_Qualifiers`)**:
+  - Requires affirmative unused-side presence in `opta_player_stats.parquet` (`zero_stat_null_mins` with `touches` OR `explicit_zero`, not mere absence!), affirmative `opta_lineups` unused-sub attestation (`sub_on`/`sub_off <= 0`), and `omid_u in ev_present` whenever `has_c_ev or has_c_ma or has_c_sh` (tracking scanned `(omid, okeys)` per pair).
+  - On `unused_side == 'kv'`, fails closed if `c_pid` has any non-Opta (`s_%`) shot on `j_mid`, gates shot `UPDATE` with `provider_shot_key ~ '^[0-9]+$'`, records `shots_touched_out`, and bumps `core.matches.revision` when mutations occur.
+- **Upgrade B (`opta_actions_only_on_pitchapi_match` — unblocks `561/211602` Adediran/Čoudek & `15639/212337` Faßbender/Wolski)**:
+  - Relaxes `pitchapi_or_non_opta_match` ONLY when `has_c_ma and not has_c_ev and not has_c_sh` (`len(omids_set) == 1`), failing closed whenever ANY pair `core.match_actions` row has `event_id IS NULL` or is absent from `ma_owners` (preventing partial Parquet replay from dropping DB actions).
+  - Hardened `_move_match_scoped_player_facts` so on dual PitchAPI+Opta (`mid in pitch_mids` or `actions_only_mids`) joint matches, shared `lineup_players`/`player_match_stats`/`player_match_advanced`/`player_match_half_stats` are NEVER moved off `c_pid` on `(0,0)`/`(None,None)`/equal/swapped shirts or onto an existing `h_pid` lineup row; `d_holds_row` verifies stamped `opta_player_key` against `victim_okeys`; and `moved_pms_sid_mids` is built from ACTUAL moved `core.player_match_stats` rows returned by `_move_table_slices` (`RETURNING season_id, match_id`).
+  - Updated `backend/tests/test_panna_phase2c_e2e.py` Pair 2 (`m_pa_joint`, authorized by `#406`) to add an Opta-owned `match_events` row (`has_c_ev = True`), preserving its fail-closed `pitchapi_or_non_opta_match` contract.
 
 ---
 
@@ -57,18 +52,16 @@
 
 ### RED Verification (before implementation edits)
 
-1. Initial RED run on disposable PG 18.3 DB `vega_v2_panna_res_red` (dropped in `finally:`):
-   - `test_pn86_phantom_pms_null_mins_unused_sub_and_zero_fp_guards`: **ERROR** (`TypeError: purge_phantom_pms() got an unexpected keyword argument 'opta_lineups_path'`).
-   - `test_pn87_over11_starters_raw_parquet_ghost_purge_game_started_and_guards`: **ERROR** (`TypeError: repair_opta_over11_starters() got an unexpected keyword argument 'opta_lineups_path'`).
-   - `test_pn88_upgrade_a_unused_sub_side_musonda_and_bench_card_fail_closed`: **FAIL** (`AssertionError: 3 != 1` — Musonda & symmetric `kv` pairs stayed deferred).
-   - `test_pn88_upgrade_b_pitchapi_match_actions_only_adediran_coudek_and_fassbender_wolski`: **FAIL** (`AssertionError: 3 != 1` — Adediran/Čoudek & Faßbender/Wolski stayed deferred).
-   - **Initial RED summary**: `4 / 4 RED` (`failures=2, errors=2`).
-2. Self-audit hardening RED run (`vega_v2_panna_res_m7red`, dropped in `finally:`):
-   - Added Match 7 (`m_not_st`: 1 of 11 raw attested starters has `is_starter=False` in DB + 2 extra ghosts = 12 starters) to `test_pn87`: **FAIL** (`AssertionError: 3 != 2 : rows_flipped=3, ghost_rows_purged=3` — would have dropped DB starters from 12 down to 10!). Fixed by requiring `att_vpids.issubset(db_st_p)` and lock-time `tplan["starters"].issubset(live_st_p)`.
+1. **Round 1 initial RED (`vega_v2_panna_res_red`, dropped in `finally:`)**: `4 / 4 RED` (`failures=2, errors=2` across `PN-86`, `PN-87`, `PN-88 Upgrade A`, `PN-88 Upgrade B`).
+2. **Round 1 self-audit RED (`vega_v2_panna_res_m7red`, dropped in `finally:`)**: Match 7 (`m_not_st`: 1 attested starter stamped `is_starter=False` in DB) failed RED (`rows_flipped=3, ghost_rows_purged=3` instead of `2, 2`).
+3. **Round 2 adversarial audit RED (`vega_v2_panna_res_r2red` / `vega_v2_panna_res_r2red1`, dropped in `finally:`)**: All **3 / 3** new Round 2 regression suites failed RED before Round 2 code changes:
+   - `test_r2_p0_1_2_and_p1_1_2_5_p2_over11_hardening`: **ERROR** (`TypeError: int() argument must be a string, a bytes-like object or a real number, not 'NoneType'` on nullable `team_id`).
+   - `test_r2_p0_4_and_p1_3_4_5_p2_phantom_pms_hardening`: **FAIL** (`AssertionError: ValueError not raised` on missing `sub_on_minute` schema).
+   - `test_r2_p0_3_and_p1_6_7_p2_joint_facts_hardening`: **ERROR** (`TypeError: _move_match_scoped_player_facts() got an unexpected keyword argument 'victim_okeys'`).
 
 ### GREEN Verification (all 6 PG 18.3 E2E suites, 0 skips, 0 failures)
 
-Exact reproducible rerun command (runs all 6 suites on isolated disposable `vega_v2_panna_res_*` DBs dropped in `finally:`):
+Exact reproducible rerun command (runs all 6 suites on isolated disposable `vega_v2_panna_res_r2_*` DBs dropped in `finally:`):
 ```bash
 python3 - <<'PY'
 import concurrent.futures, os, subprocess, sys, time, psycopg
@@ -85,7 +78,7 @@ suites = [
 
 def run_suite(idx_mod):
     idx, mod = idx_mod
-    db_name = f"vega_v2_panna_res_fin_{idx}"
+    db_name = f"vega_v2_panna_res_r2_{idx}"
     with psycopg.connect(admin_dsn, autocommit=True) as conn:
         conn.execute(f"DROP DATABASE IF EXISTS {db_name} WITH (FORCE)")
         conn.execute(f"CREATE DATABASE {db_name}")
@@ -120,22 +113,22 @@ PY
 
 | Suite | Disposable DB | Result | Skips | Elapsed |
 | --- | --- | --- | ---: | ---: |
-| `test_panna_residuals_pn86_pn88_e2e` | `vega_v2_panna_res_fin_1` | **4 / 4 OK** | 0 | 34.90s |
-| `test_panna_phase3_and_track3_e2e` | `vega_v2_panna_res_fin_2` | **30 / 30 OK** | 0 | 286.87s |
-| `test_panna_hotfix_pn84_pn85_e2e` | `vega_v2_panna_res_fin_3` | **4 / 4 OK** | 0 | 33.10s |
-| `test_panna_phase2b_e2e` | `vega_v2_panna_res_fin_4` | **9 / 9 OK** | 0 | 56.28s |
-| `test_panna_phase2c_e2e` | `vega_v2_panna_res_fin_5` | **8 / 8 OK** | 0 | 73.27s |
-| `test_panna_phase2_ownership_r2_e2e` | `vega_v2_panna_res_fin_6` | **20 / 20 OK** | 0 | 282.15s |
-| **TOTAL** | **All dropped (`LEFTOVER_DBS=[]`)** | **75 / 75 PASS** | **0** | **377.74s wall** |
+| `test_panna_residuals_pn86_pn88_e2e` | `vega_v2_panna_res_r2_1` | **7 / 7 OK** | 0 | 57.37s |
+| `test_panna_phase3_and_track3_e2e` | `vega_v2_panna_res_r2_2` | **30 / 30 OK** | 0 | 287.59s |
+| `test_panna_hotfix_pn84_pn85_e2e` | `vega_v2_panna_res_r2_3` | **4 / 4 OK** | 0 | 35.19s |
+| `test_panna_phase2b_e2e` | `vega_v2_panna_res_r2_4` | **9 / 9 OK** | 0 | 49.86s |
+| `test_panna_phase2c_e2e` | `vega_v2_panna_res_r2_5` | **8 / 8 OK** | 0 | 67.74s |
+| `test_panna_phase2_ownership_r2_e2e` | `vega_v2_panna_res_r2_6` | **20 / 20 OK** | 0 | 282.14s |
+| **TOTAL** | **All dropped (`LEFTOVER_DBS=[]`)** | **78 / 78 PASS** | **0** | **371.67s wall** |
 
 ---
 
 ## 3. Changed Files
 
-- `backend/vega/panna/FAILURE_MODES.md` — documented `PN-86`, `PN-87`, and `PN-88` root causes, edge cases, and zero-FP contracts (§17) before tests and implementation.
-- `backend/vega/panna/ownership.py` — vectorized `_scan_opta_player_stats_presence` & `_scan_opta_lineups_unused_sub_info`; `PN-86` `purge_phantom_pms` `minsPlayed=NULL` unused-sub cross-check; `PN-88` Upgrade A (`unused_sub_side` + `_apply_joint_unused_sub_tx` + `opta_events` bench-card guard + `scanned_ev_okeys_by_omid` + `shots_touched_out`), Upgrade B (`actions_only_pitch_safe` in `_classify_joint_match_separation`), and `_move_match_scoped_player_facts` `c_holds_kv_shirt` PitchAPI preservation.
-- `backend/vega/panna/reconcile.py` — `PN-87` raw-Parquet attested reconciliation pass in `repair_opta_over11_starters` (Case A flips + Case B action-free ghost purges + exact-11 `formation_place`/`gameStarted=1` fallbacks + `att_vpids.issubset(live_st_p)` + lock-time dual-match `opta_lineup_details` check + `OVER11_GHOST_HAS_ACTIONS` + PK-ordered `agg.*` cleanup); wired `opta_lineups_path`/`opta_player_stats_path`/`calc_conn`/`scratch_dir` in `repair_phase3_cleanup`.
-- `backend/vega/panna/__main__.py` — added `--opta-lineups` CLI flag and wired it through `repair-phase3-cleanup`, `purge-phantom-pms`, and `repair-over11-starters` (including `_has_agg_delete_privilege` preflight & `calc_conn` on `repair-over11-starters`).
-- `backend/tests/test_panna_residuals_pn86_pn88_e2e.py` — 4 comprehensive live PG 18.3 E2E suites covering every positive & fail-closed guard of `PN-86`, `PN-87` (incl. Match 7 starter-subset guard), `PN-88` Upgrade A, and `PN-88` Upgrade B.
-- `backend/tests/test_panna_phase2c_e2e.py` — updated Pair 2 (`m_pa_joint`, authorized by `#406`) to seed Opta-owned `match_events` (`has_c_ev=True`), keeping its fail-closed `pitchapi_or_non_opta_match` contract intact.
+- `backend/vega/panna/FAILURE_MODES.md` — documented `PN-86..PN-88` root causes, Round 2 zero-FP edge cases (`P0-1..4`, `P1-1..8`, `P2-1..5`), and contracts (§17).
+- `backend/vega/panna/ownership.py` — `_load_player_opta_aliases`, `_player_has_match_activity`, hardened `_scan_opta_player_stats_presence` & `_scan_opta_lineups_unused_sub_info`, `PN-86` `purge_phantom_pms` (`require_lineups`, advisory lock, transitive aliases/`opta_player_key`, unresolved `source_player_key`, `matches.revision`/`resource_versions`), `PN-88` Upgrade A (`unused_sub_side` affirmative PS presence, `ev_present`, `s_%` shot guard, `matches.revision`), Upgrade B (exact `event_id` in `ma_owners`, dual-match `_move_match_scoped_player_facts` shirt/stamp protection, and actual `RETURNING` `moved_pms_sid_mids`).
+- `backend/vega/panna/reconcile.py` — `PN-87` `repair_opta_over11_starters` (advisory lock, SQL Pass 1 positive-starter guard, nullable/non-participating `team_id` guard, complete XI `== 11` Case B requirement, contradictory `fp 1..11 & sub_on>0` -> `gameStarted==1` routing, `raw_st IS NULL` & order-independent duplicate corruption checks, un-intersected exact-11 `gameStarted==1` subset check, opposing-side check before Case A, dual-match `opta_lineup_details` check for Case A & B, non-corrupt `ps_scan` + unconditional positive-stat veto, transitive aliases/`opta_player_key` lock-time re-check, unresolved `source_player_key`, stale Case A detail overwrite, locked `competition_season_id` + deleted PMS `RETURNING team_id`, full ghost `agg.*` journaling + `incomplete` status on missing `agg` priv); `require_lineups` pass-through in `repair_phase3_cleanup`.
+- `backend/vega/panna/__main__.py` — `--opta-lineups` & `require_lineups=True` wired through `repair-phase3-cleanup` and `purge-phantom-pms`, plus `--opta-lineups` / `--opta-player-stats` / `calc_conn` on `repair-over11-starters`.
+- `backend/tests/test_panna_residuals_pn86_pn88_e2e.py` — 7 live PG 18.3 E2E suites covering `PN-86`, `PN-87`, `PN-88` Upgrades A & B, and all Round 2 audit fixes (`P0-1..4`, `P1-1..8`, `P2-1..5`) + tightened disposable test DB guard (`_is_disposable_test_db_path`).
+- `backend/tests/test_panna_phase2c_e2e.py` — updated Pair 2 (`m_pa_joint`, authorized by `#406`) to seed Opta-owned `match_events` (`has_c_ev=True`).
 - `docs/audits/2026-12-04/preuves/panna-residuals/EVIDENCE.md` — this reproducible evidence artifact.

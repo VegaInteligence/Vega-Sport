@@ -116,6 +116,15 @@ def _append_lu_match(
             lu["formation_place"].append(fp_s)
 
 
+def _is_disposable_test_db_path(path: str) -> bool:
+    db_name = (path or "").lstrip("/").lower()
+    if not db_name.startswith("vega_v2_"):
+        return False
+    if db_name in ("vega_v2_dev", "vega_v2_prod", "vega_v2_staging", "vega_v2_local"):
+        return False
+    return any(tok in db_name for tok in ("test", "e2e", "panna_res", "tmp", "pn86", "ci", "hf_", "verify"))
+
+
 @unittest.skipUnless(
     DSN and psycopg is not None and pa is not None and pq is not None,
     "Set VEGA_V2_PANNADATA_E2E_DSN with psycopg+pyarrow installed to run PN-86..PN-88 PG 18.3 E2E",
@@ -124,8 +133,10 @@ class PannaResidualsPN86PN88E2ETest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         target = urlparse(DSN)
-        if target.hostname not in ("localhost", "127.0.0.1", "::1") or not target.path.startswith("/vega_v2_"):
-            raise RuntimeError("Disposable local vega_v2_* database required")
+        if target.hostname not in ("localhost", "127.0.0.1", "::1") or not _is_disposable_test_db_path(target.path):
+            raise RuntimeError(
+                f"Disposable local test DB required (refusing {target.path!r}; expected e.g. /vega_v2_panna_res_*)"
+            )
         cls.db = psycopg.connect(DSN, autocommit=True)
         for sch in ("api", "ops", "agg", "core"):
             cls.db.execute(f"DROP SCHEMA IF EXISTS {sch} CASCADE")
@@ -826,16 +837,16 @@ class PannaResidualsPN86PN88E2ETest(unittest.TestCase):
             p_ev = _write_parquet(
                 td_path / "opta_events.parquet",
                 {
-                    "match_id": ["om_afq_mus", "om_afq_sym_opta", "om_afq_bc"],
-                    "team_id": ["ot_pn88_zam"] * 3,
-                    "event_id": ["ev_mus_1", "ev_sym_1", "ev_bc_1"],
-                    "event_type": ["goal", "goal", "yellow_card"],
-                    "minute": [10, 40, 75],
-                    "second": [0, 0, 0],
-                    "player_id": ["op_pn88_lubambo", "op_pn88_sym_kh", "op_pn88_bc_kh"],
-                    "assist_player_id": [None, None, None],
-                    "player_on_id": [None, None, None],
-                    "player_off_id": [None, None, None],
+                    "match_id": ["om_afq_mus", "om_afq_sym_opta", "om_afq_sym_pa", "om_afq_bc"],
+                    "team_id": ["ot_pn88_zam"] * 4,
+                    "event_id": ["ev_mus_1", "ev_sym_1", "ev_sym_pa_1", "ev_bc_1"],
+                    "event_type": ["goal", "goal", "goal", "yellow_card"],
+                    "minute": [10, 40, 22, 75],
+                    "second": [0, 0, 0, 0],
+                    "player_id": ["op_pn88_lubambo", "op_pn88_sym_kh", "op_pn88_sym_kh", "op_pn88_bc_kh"],
+                    "assist_player_id": [None, None, None, None],
+                    "player_on_id": [None, None, None, None],
+                    "player_off_id": [None, None, None, None],
                 },
             )
 
@@ -1209,6 +1220,404 @@ class PannaResidualsPN86PN88E2ETest(unittest.TestCase):
                 self.db.execute("SELECT count(*) FROM ops.identity_review WHERE reason='UNSEPARABLE_JOINT_MATCH_FACTS' AND context LIKE '%pitchapi_or_non_opta_match%'").fetchone()[0],
                 1,
             )
+
+    # ------------------------------------------------------------------
+    # 5. Round 2 Audit Hardening — PN-87 (P0-1, P0-2, P0-4, P1-1, P1-2, P1-5, P2-1/2/3/5)
+    # ------------------------------------------------------------------
+    def test_r2_p0_1_2_and_p1_1_2_5_p2_over11_hardening(self):
+        self._reset_data()
+        seed = self._seed_world()
+        from vega.panna import reconcile
+
+        cs_id = seed["ed_epl"]
+        t_h, t_a = seed["t_ars"], seed["t_che"]
+        t_other = self._mk_team("Third Club", "ENG", "ot_r2_other")
+        self.db.execute(
+            "INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('team','opta','ot_r2_h',%s,true),('team','opta','ot_r2_a',%s,true) ON CONFLICT DO NOTHING",
+            (t_h, t_a),
+        )
+        run_id = self._mk_power_run(2025, "r2_ov11")
+        starters = [self._mk_player(f"R2 Starter {i}", date(1996, 3, i), "ENG", opta_key=f"op_r2_st_{i}") for i in range(1, 12)]
+        p_extra1 = self._mk_player("R2 Extra 1", date(1995, 4, 1), "ENG", opta_key="op_r2_ex1")
+        p_extra2 = self._mk_player("R2 Extra 2", date(1995, 4, 2), "ENG", opta_key="op_r2_ex2")
+        p_merged_child = self._mk_player("R2 Merged Child", date(1995, 4, 3), "ENG", opta_key="op_r2_merged_raw")
+        p_merged_parent = self._mk_player("R2 Merged Parent", date(1995, 4, 3), "ENG", opta_key="op_r2_parent_unused")
+        self.db.execute("UPDATE core.players SET merged_into = %s WHERE id = %s", (p_merged_parent, p_merged_child))
+        p_unres_act = self._mk_player("R2 Unresolved Act Ghost", date(1995, 4, 4), "ENG", opta_key="op_r2_unres_act")
+        p_opp_both = self._mk_player("R2 Opp Both Keys", date(1995, 4, 5), "ENG", opta_key="op_r2_opp_own")
+        self.db.execute("INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('player','opta','op_r2_opp_away',%s,false)", (p_opp_both,))
+        p_dual_no_old = self._mk_player("R2 Dual No Old", date(1995, 4, 6), "ENG", opta_key="op_r2_dual_sub")
+        p_null_mins_pos = self._mk_player("R2 Null Mins Goal", date(1995, 4, 7), "ENG", opta_key="op_r2_null_goal")
+        p_orphan_grade = self._mk_player("R2 Orphan Grade Ghost", date(1995, 4, 8), "ENG", opta_key="op_r2_orphan_g")
+        p_stale_sub = self._mk_player("R2 Stale Sub Details", date(1995, 4, 9), "ENG", opta_key="op_r2_stale_sub")
+
+        # M1 (P0-1): Incomplete raw team sheet (only 3 rows like Aiglon epx3d846q2hrvp8jcv8xm6dxw) vs 12 DB starters -> 0 purged!
+        m_short = self._mk_match(cs_id, 2025, date(2025, 11, 1), t_h, t_a, opta_key="om_r2_short", source="opta")
+        # M2 (P0-2a): Exact 11 starters with formation_place=1..11, position='Midfielder', sub_on_minute=70 -> 0 flipped!
+        m_godo_11 = self._mk_match(cs_id, 2025, date(2025, 11, 2), t_h, t_a, opta_key="om_r2_godo11", source="opta")
+        # M3 (P0-2b): 12 starters (11 real incl. 4 with fp=1..4 & sub_on=70 & gameStarted=1, + 1 stale sub with wrong old sub_on=99/mins=99) -> preserves ALL 11, flips ONLY 12th & heals stale sub_on/mins (P2-2)!
+        m_godo_12 = self._mk_match(cs_id, 2025, date(2025, 11, 3), t_h, t_a, opta_key="om_r2_godo12", source="opta")
+        # M4 (P0-2c): Same contradictory starter+sub_on WITHOUT exact-11 gameStarted=1 -> fails closed (0 flipped/purged)!
+        m_godo_nogs = self._mk_match(cs_id, 2025, date(2025, 11, 4), t_h, t_a, opta_key="om_r2_godonogs", source="opta")
+        # M5 (P1-1): Null-minutes match (not in present_omids) where extra player has goals=1.0 -> unconditional veto!
+        m_null_pos = self._mk_match(cs_id, 2025, date(2025, 11, 5), t_h, t_a, opta_key="om_r2_nullpos", source="opta")
+        # M6 (P1-2a/b): raw_st=None on one row -> corrupt -> 0 touched!
+        m_null_st = self._mk_match(cs_id, 2025, date(2025, 11, 6), t_h, t_a, opta_key="om_r2_nullst", source="opta")
+        # M7 (P1-2b): Duplicate (omid, vtid, opid) with conflicting True/False regardless of order -> corrupt -> 0 touched!
+        m_dup_conf = self._mk_match(cs_id, 2025, date(2025, 11, 7), t_h, t_a, opta_key="om_r2_dupconf", source="opta")
+        # M8 (P1-2c): gameStarted=1 has 12 players (11 in rmap + 1 NOT in rmap) -> un-intersected len!=11 -> fails closed!
+        m_gs12 = self._mk_match(cs_id, 2025, date(2025, 11, 8), t_h, t_a, opta_key="om_r2_gs12", source="opta")
+        # M9 (P0-4 + P1-2d + P1-5b + P2-3): 11 starters + merged_parent (child alias in raw LU -> preserved!) + opp_both (opposing key -> skipped!) + unres_act (match_actions player_id IS NULL source_player_key -> deferred!) + orphan_grade (no PMS, HAS agg grade -> purged + agg deleted!)
+        m_combo = self._mk_match(cs_id, 2025, date(2025, 11, 9), t_h, t_a, opta_key="om_r2_combo", source="opta")
+        # M10 (P1-5a): Dual match with Case A sub lacking opta_lineup_details -> MUST NOT be flipped!
+        m_dual_ca = self._mk_match(cs_id, 2025, date(2025, 11, 10), t_h, t_a, pitch_key="pm_r2_dual_ca", opta_key="om_r2_dual_ca", source="opta")
+        self.db.execute("INSERT INTO ops.family_provenance(match_id,family,provider) VALUES (%s,'lineups','opta')", (m_dual_ca,))
+        # M11 (P0-1 team_id not in home/away) & M12 (P2-1 NULL team_id): no crash, 0 deleted!
+        m_bad_tid = self._mk_match(cs_id, 2025, date(2025, 11, 11), t_h, t_a, opta_key="om_r2_badtid", source="opta")
+        m_null_tid = self._mk_match(cs_id, 2025, date(2025, 11, 12), t_h, t_a, opta_key="om_r2_nulltid", source="opta")
+
+        for mid in (m_short, m_godo_11, m_godo_12, m_godo_nogs, m_null_pos, m_null_st, m_dup_conf, m_gs12, m_combo, m_dual_ca):
+            for idx, spid in enumerate(starters, 1):
+                self.db.execute("INSERT INTO core.lineup_players(season_id,match_id,team_id,player_id,is_starter,shirt_number) VALUES (2025,%s,%s,%s,true,%s)", (mid, t_h, spid, idx))
+                sub_on_db = 70 if (mid in (m_godo_11, m_godo_12, m_godo_nogs) and idx <= 4) else None
+                self.db.execute(
+                    "INSERT INTO core.opta_lineup_details(season_id,match_id,team_id,player_id,position,formation_place,sub_on_minute,minutes_played) VALUES (2025,%s,%s,%s,'Midfielder',%s,%s,90)",
+                    (mid, t_h, spid, idx if mid in (m_godo_11, m_godo_12, m_godo_nogs) else None, sub_on_db),
+                )
+
+        self.db.execute("INSERT INTO core.lineup_players(season_id,match_id,team_id,player_id,is_starter) VALUES (2025,%s,%s,%s,true)", (m_short, t_h, p_extra1))
+        self.db.execute("INSERT INTO core.lineup_players(season_id,match_id,team_id,player_id,is_starter) VALUES (2025,%s,%s,%s,true)", (m_godo_12, t_h, p_stale_sub))
+        self.db.execute("INSERT INTO core.opta_lineup_details(season_id,match_id,team_id,player_id,position,sub_on_minute,minutes_played) VALUES (2025,%s,%s,%s,'Midfielder',99,99)", (m_godo_12, t_h, p_stale_sub))
+        self.db.execute("INSERT INTO core.lineup_players(season_id,match_id,team_id,player_id,is_starter) VALUES (2025,%s,%s,%s,true)", (m_godo_nogs, t_h, p_extra1))
+        self.db.execute("INSERT INTO core.lineup_players(season_id,match_id,team_id,player_id,is_starter) VALUES (2025,%s,%s,%s,true)", (m_null_pos, t_h, p_null_mins_pos))
+        self.db.execute("INSERT INTO core.lineup_players(season_id,match_id,team_id,player_id,is_starter) VALUES (2025,%s,%s,%s,true)", (m_null_st, t_h, p_extra1))
+        self.db.execute("INSERT INTO core.lineup_players(season_id,match_id,team_id,player_id,is_starter) VALUES (2025,%s,%s,%s,true)", (m_dup_conf, t_h, p_extra1))
+        self.db.execute("INSERT INTO core.lineup_players(season_id,match_id,team_id,player_id,is_starter) VALUES (2025,%s,%s,%s,true)", (m_gs12, t_h, p_extra1))
+        for pid_c in (p_merged_parent, p_opp_both, p_unres_act, p_orphan_grade):
+            self.db.execute("INSERT INTO core.lineup_players(season_id,match_id,team_id,player_id,is_starter) VALUES (2025,%s,%s,%s,true)", (m_combo, t_h, pid_c))
+            self.db.execute("INSERT INTO core.opta_lineup_details(season_id,match_id,team_id,player_id,position,minutes_played) VALUES (2025,%s,%s,%s,'Midfielder',90)", (m_combo, t_h, pid_c))
+        self.db.execute(
+            "INSERT INTO core.match_actions(season_id,match_id,ordinal,event_id,team_id,player_id,source_player_key,type_code) VALUES (2025,%s,1,99001,%s,NULL,'op_r2_unres_act',1)",
+            (m_combo, t_h),
+        )
+        # Orphan agg grade on p_orphan_grade WITHOUT any core.player_match_stats row (P2-3)!
+        self.db.execute(
+            "INSERT INTO agg.player_match_grades(season_id,match_id,player_id,award_season,team_id,role,minutes,z,first_z,run_id) VALUES (2025,%s,%s,2025,%s,'midfielder',90,0.5,0.5,%s)",
+            (m_combo, p_orphan_grade, t_h, run_id),
+        )
+        # M10: dual match Case A without opta_lineup_details
+        self.db.execute("INSERT INTO core.lineup_players(season_id,match_id,team_id,player_id,is_starter) VALUES (2025,%s,%s,%s,true)", (m_dual_ca, t_h, p_dual_no_old))
+        # M11: wrong team_id (t_other not in home/away) + M12: NULL team_id
+        for idx, spid in enumerate(starters, 1):
+            self.db.execute("INSERT INTO core.lineup_players(season_id,match_id,team_id,player_id,is_starter) VALUES (2025,%s,%s,%s,true)", (m_bad_tid, t_other, spid))
+        self.db.execute("INSERT INTO core.lineup_players(season_id,match_id,team_id,player_id,is_starter) VALUES (2025,%s,%s,%s,true)", (m_bad_tid, t_other, p_extra2))
+        for spid in starters + [p_extra1]:
+            self.db.execute("INSERT INTO core.lineup_players(season_id,match_id,team_id,player_id,is_starter) VALUES (2025,%s,NULL,%s,true)", (m_null_tid, spid))
+
+        lu = _empty_lu_dict()
+        base_11 = [(f"op_r2_st_{i}", f"R2 Starter {i}", i, True, 90.0, 0.0, "Midfielder") for i in range(1, 12)]
+        # M1: ONLY 3 rows total for t_h (incomplete team sheet!)
+        for i in range(1, 4):
+            lu["match_id"].append("om_r2_short"); lu["team_id"].append("ot_r2_h"); lu["player_id"].append(f"op_r2_st_{i}")
+            lu["player_name"].append(f"R2 Starter {i}"); lu["position"].append("Midfielder"); lu["shirt_number"].append(float(i))
+            lu["is_starter"].append(True); lu["minutes_played"].append(90.0); lu["sub_on_minute"].append(0.0); lu["formation_place"].append(str(i))
+        # M2, M3, M4: 4 real starters have fp=1..4, is_starter=True, sub_on_minute=70!
+        godo_11 = [(f"op_r2_st_{i}", f"R2 Starter {i}", i, True, 64.0 if i <= 4 else 90.0, 70.0 if i <= 4 else 0.0, "Midfielder") for i in range(1, 12)]
+        _append_lu_match(lu, "om_r2_godo11", "ot_r2_h", "ot_r2_a", godo_11)
+        _append_lu_match(lu, "om_r2_godo12", "ot_r2_h", "ot_r2_a", godo_11 + [("op_r2_stale_sub", "R2 Stale Sub", 22, False, 15.0, 75.0, "Substitute")])
+        _append_lu_match(lu, "om_r2_godonogs", "ot_r2_h", "ot_r2_a", godo_11 + [("op_r2_ex1", "R2 Extra 1", 22, False, 10.0, 80.0, "Substitute")])
+        _append_lu_match(lu, "om_r2_nullpos", "ot_r2_h", "ot_r2_a", base_11)
+        # M6: raw_st=None on one row
+        _append_lu_match(lu, "om_r2_nullst", "ot_r2_h", "ot_r2_a", base_11)
+        lu["match_id"].append("om_r2_nullst"); lu["team_id"].append("ot_r2_h"); lu["player_id"].append("op_r2_ex1")
+        lu["player_name"].append("R2 Extra 1"); lu["position"].append("Midfielder"); lu["shirt_number"].append(12.0)
+        lu["is_starter"].append(None); lu["minutes_played"].append(10.0); lu["sub_on_minute"].append(0.0); lu["formation_place"].append("")
+        # M7: duplicate conflicting rows (sub first, then starter -> order-independent corrupt!)
+        _append_lu_match(lu, "om_r2_dupconf", "ot_r2_h", "ot_r2_a", base_11 + [("op_r2_ex1", "R2 Extra 1", 12, False, 10.0, 80.0, "Substitute"), ("op_r2_ex1", "R2 Extra 1", 12, True, 90.0, 0.0, "Midfielder")])
+        # M8: 12 raw starters without fp -> triggers gameStarted=1 check (where 12 players have gameStarted=1!)
+        _append_lu_match(lu, "om_r2_gs12", "ot_r2_h", "ot_r2_a", base_11 + [("op_r2_ex1", "R2 Extra 1", 12, True, 90.0, 0.0, "Midfielder")], emit_formation_place=False)
+        # M9: combo (base_11 + op_r2_merged_raw as sub on home + op_r2_opp_own as sub on home AND op_r2_opp_away on away!)
+        _append_lu_match(
+            lu, "om_r2_combo", "ot_r2_h", "ot_r2_a",
+            base_11 + [("op_r2_opp_own", "R2 Opp", 21, False, 10.0, 80.0, "Substitute")],
+            away_players=[("op_r2_merged_raw", "R2 Merged", 19, True, 90.0, 0.0, "Defender"), ("op_r2_opp_away", "R2 Opp Away", 21, True, 90.0, 0.0, "Defender")],
+        )
+        # M10: dual match Case A sub
+        _append_lu_match(lu, "om_r2_dual_ca", "ot_r2_h", "ot_r2_a", base_11 + [("op_r2_dual_sub", "R2 Dual Sub", 23, False, 12.0, 78.0, "Substitute")])
+        # M11: bad team_id
+        _append_lu_match(lu, "om_r2_badtid", "ot_r2_other", "ot_r2_a", base_11)
+
+        ps_data = {"match_id": [], "team_id": [], "player_id": [], "minsPlayed": [], "touches": [], "gameStarted": [], "goals": []}
+        for omid in ("om_r2_godo12", "om_r2_combo", "om_r2_short", "om_r2_gs12", "om_r2_dual_ca"):
+            for i in range(1, 12):
+                ps_data["match_id"].append(omid); ps_data["team_id"].append("ot_r2_h"); ps_data["player_id"].append(f"op_r2_st_{i}")
+                ps_data["minsPlayed"].append(90.0); ps_data["touches"].append(40.0); ps_data["gameStarted"].append(1.0); ps_data["goals"].append(None)
+        # M8: 12th player NOT in rmap also has gameStarted=1.0 -> un-intersected len == 12!
+        ps_data["match_id"].append("om_r2_gs12"); ps_data["team_id"].append("ot_r2_h"); ps_data["player_id"].append("op_r2_gs_extra_not_in_lu")
+        ps_data["minsPlayed"].append(90.0); ps_data["touches"].append(20.0); ps_data["gameStarted"].append(1.0); ps_data["goals"].append(None)
+        # M4 (godonogs): 0 gameStarted=1 -> fail closed!
+        for i in range(1, 12):
+            ps_data["match_id"].append("om_r2_godonogs"); ps_data["team_id"].append("ot_r2_h"); ps_data["player_id"].append(f"op_r2_st_{i}")
+            ps_data["minsPlayed"].append(90.0); ps_data["touches"].append(40.0); ps_data["gameStarted"].append(None); ps_data["goals"].append(None)
+        # M5 (nullpos): ALL minsPlayed=NULL (NOT in present_omids!) yet p_null_mins_pos has goals=1.0 -> unconditional veto!
+        ps_data["match_id"].append("om_r2_nullpos"); ps_data["team_id"].append("ot_r2_h"); ps_data["player_id"].append("op_r2_null_goal")
+        ps_data["minsPlayed"].append(None); ps_data["touches"].append(None); ps_data["gameStarted"].append(None); ps_data["goals"].append(1.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            p_lu = _write_parquet(Path(td) / "opta_lineups.parquet", lu)
+            p_ps = _write_parquet(Path(td) / "opta_player_stats.parquet", ps_data)
+
+            # P1-1: Without opta_player_stats_path (ps_scan is None), Case B ghost deletions MUST be 0 (fail closed)!
+            dry_nops = reconcile.repair_opta_over11_starters(self.db, opta_lineups_path=p_lu, opta_player_stats_path=None, dry_run=True)
+            self.assertEqual(dry_nops["ghost_rows_purged"], 0, f"Must NEVER delete Case B ghosts without ps_scan! Got {dry_nops}")
+
+            # P1-5c: Advisory lock held by sibling session -> skipped_locked with 0 mutations!
+            with psycopg.connect(DSN, autocommit=True) as locker:
+                self.assertTrue(locker.execute("SELECT pg_try_advisory_lock(hashtextextended('vega_v2_panna_sync', 0))").fetchone()[0])
+                try:
+                    locked_res = reconcile.repair_opta_over11_starters(self.db, opta_lineups_path=p_lu, opta_player_stats_path=p_ps, calc_conn=self.db, dry_run=False)
+                    self.assertEqual(locked_res["status"], "skipped_locked", locked_res)
+                finally:
+                    locker.execute("SELECT pg_advisory_unlock(hashtextextended('vega_v2_panna_sync', 0))")
+
+            # Live apply with full parquets!
+            res = reconcile.repair_opta_over11_starters(self.db, opta_lineups_path=p_lu, opta_player_stats_path=p_ps, calc_conn=self.db, dry_run=False)
+            self.assertEqual(res["status"], "ok", res)
+            self.assertEqual(res["rows_flipped"], 1, f"ONLY p_stale_sub on m_godo_12 should flip! Got {res}")
+            self.assertEqual(res["ghost_rows_purged"], 1, f"ONLY p_orphan_grade on m_combo should purge! Got {res}")
+            self.assertEqual(res["deferred_has_actions"], 1, f"p_unres_act (source_player_key) must defer! Got {res}")
+            self.assertEqual(res["agg_rows_deleted"], 1, f"Orphan agg grade on p_orphan_grade must be purged! Got {res}")
+
+            # Verify every single P0/P1/P2 invariant!
+            self.assertEqual(self.db.execute("SELECT count(*) FROM core.lineup_players WHERE match_id=%s AND team_id=%s AND is_starter", (m_short, t_h)).fetchone()[0], 12, "P0-1: short 3-row sheet MUST NOT purge real starters!")
+            self.assertEqual(self.db.execute("SELECT count(*) FROM core.lineup_players WHERE match_id=%s AND team_id=%s AND is_starter", (m_godo_11, t_h)).fetchone()[0], 11, "P0-2a: Godoy Cruz 11-starter XI MUST NOT be demoted!")
+            self.assertEqual(self.db.execute("SELECT count(*) FROM core.lineup_players WHERE match_id=%s AND team_id=%s AND is_starter", (m_godo_12, t_h)).fetchone()[0], 11, "P0-2b: Godoy Cruz 12 -> exact 11 starters via gameStarted=1!")
+            self.assertEqual(
+                self.db.execute("SELECT position, sub_on_minute, minutes_played FROM core.opta_lineup_details WHERE match_id=%s AND player_id=%s", (m_godo_12, p_stale_sub)).fetchone(),
+                ("Substitute", 75, 15),
+                "P2-2: Case A flip MUST overwrite stale wrong sub_on_minute=99/minutes_played=99 with raw Parquet (75, 15)!",
+            )
+            self.assertEqual(self.db.execute("SELECT count(*) FROM core.lineup_players WHERE match_id=%s AND team_id=%s AND is_starter", (m_godo_nogs, t_h)).fetchone()[0], 12, "P0-2c: contradictory match without gameStarted=1 MUST fail closed!")
+            self.assertEqual(self.db.execute("SELECT count(*) FROM core.lineup_players WHERE match_id=%s AND player_id=%s", (m_null_pos, p_null_mins_pos)).fetchone()[0], 1, "P1-1: positive goals on non-present_omid MUST veto ghost purge!")
+            self.assertEqual(self.db.execute("SELECT count(*) FROM core.lineup_players WHERE match_id=%s AND team_id=%s AND is_starter", (m_null_st, t_h)).fetchone()[0], 12, "P1-2a: raw_st=None MUST fail closed!")
+            self.assertEqual(self.db.execute("SELECT count(*) FROM core.lineup_players WHERE match_id=%s AND team_id=%s AND is_starter", (m_dup_conf, t_h)).fetchone()[0], 12, "P1-2b: conflicting duplicate rows MUST fail closed regardless of order!")
+            self.assertEqual(self.db.execute("SELECT count(*) FROM core.lineup_players WHERE match_id=%s AND team_id=%s AND is_starter", (m_gs12, t_h)).fetchone()[0], 12, "P1-2c: un-intersected len(gs)==12 MUST fail closed!")
+            self.assertEqual(self.db.execute("SELECT count(*) FROM core.lineup_players WHERE match_id=%s AND player_id=%s", (m_combo, p_merged_parent)).fetchone()[0], 1, "P0-4: merged child Opta alias in raw LU MUST protect parent!")
+            self.assertTrue(self.db.execute("SELECT is_starter FROM core.lineup_players WHERE match_id=%s AND player_id=%s", (m_combo, p_opp_both)).fetchone()[0], "P1-2d: opposing-side alias MUST fail closed before Case A flip!")
+            self.assertEqual(self.db.execute("SELECT count(*) FROM core.lineup_players WHERE match_id=%s AND player_id=%s", (m_combo, p_unres_act)).fetchone()[0], 1, "P1-5b: unresolved source_player_key action MUST defer ghost!")
+            self.assertEqual(self.db.execute("SELECT count(*) FROM ops.identity_review WHERE reason='OVER11_GHOST_HAS_ACTIONS'").fetchone()[0], 1)
+            self.assertEqual(self.db.execute("SELECT count(*) FROM core.lineup_players WHERE match_id=%s AND player_id=%s", (m_combo, p_orphan_grade)).fetchone()[0], 0)
+            self.assertEqual(self.db.execute("SELECT count(*) FROM agg.player_match_grades WHERE match_id=%s AND player_id=%s", (m_combo, p_orphan_grade)).fetchone()[0], 0, "P2-3: orphan agg grade on ghost without PMS MUST be purged!")
+            self.assertTrue(self.db.execute("SELECT is_starter FROM core.lineup_players WHERE match_id=%s AND player_id=%s", (m_dual_ca, p_dual_no_old)).fetchone()[0], "P1-5a: dual match Case A without opta_lineup_details MUST NOT flip!")
+            self.assertEqual(self.db.execute("SELECT count(*) FROM core.lineup_players WHERE match_id=%s AND team_id=%s AND is_starter", (m_bad_tid, t_other)).fetchone()[0], 12, "P0-1: non-participating team_id MUST NOT purge!")
+
+    # ------------------------------------------------------------------
+    # 6. Round 2 Audit Hardening — PN-86 (P0-4, P1-3, P1-4, P1-5, P2-4)
+    # ------------------------------------------------------------------
+    def test_r2_p0_4_and_p1_3_4_5_p2_phantom_pms_hardening(self):
+        from decimal import Decimal
+        from unittest import mock
+
+        self._reset_data()
+        seed = self._seed_world()
+        from vega.panna import __main__ as panna_cli
+        from vega.panna import ownership
+
+        cs_id = seed["ed_epl"]
+        t_h, t_a = seed["t_ars"], seed["t_che"]
+        m_ok = self._mk_match(cs_id, 2025, date(2025, 11, 12), t_h, t_a, opta_key="om_r2_ph1", source="opta")
+        self.db.execute("INSERT INTO ops.family_provenance(match_id,family,provider) VALUES (%s,'player_stats','opta')", (m_ok,))
+
+        # 1. Stamped opta_player_key=op_r2_played while provider_ids only has op_r2_bench (P0-4)
+        p_stamp = self._mk_player("R2 Stamped Played", date(1996, 5, 1), "ENG", opta_key="op_r2_bench")
+        # 2. Merged child holds op_r2_mplayed while parent holds op_r2_mbench (P0-4)
+        p_mchild = self._mk_player("R2 Merged Played Child", date(1996, 5, 2), "ENG", opta_key="op_r2_mplayed")
+        p_mparent = self._mk_player("R2 Merged Played Parent", date(1996, 5, 2), "ENG", opta_key="op_r2_mbench")
+        self.db.execute("UPDATE core.players SET merged_into=%s WHERE id=%s", (p_mparent, p_mchild))
+        # 3-8. P1-3a/b veto cases: Decimal>0, non-core str='2', unparseable str='?', negative=-1.0, NaN, fractional mins=0.5, sub_off_minute=45.0!
+        p_dec = self._mk_player("R2 Dec", date(1996, 5, 3), "ENG", opta_key="op_r2_dec")
+        p_str = self._mk_player("R2 Str", date(1996, 5, 4), "ENG", opta_key="op_r2_str")
+        p_badstr = self._mk_player("R2 BadStr", date(1996, 5, 5), "ENG", opta_key="op_r2_badstr")
+        p_neg = self._mk_player("R2 Neg", date(1996, 5, 6), "ENG", opta_key="op_r2_neg")
+        p_nan = self._mk_player("R2 NaN", date(1996, 5, 7), "ENG", opta_key="op_r2_nan")
+        p_frac = self._mk_player("R2 Frac", date(1996, 5, 8), "ENG", opta_key="op_r2_frac")
+        p_suboff = self._mk_player("R2 SubOff", date(1996, 5, 9), "ENG", opta_key="op_r2_suboff")
+        # 9. P1-5b: unresolved match_actions with player_id IS NULL AND source_player_key='op_r2_unres'
+        p_unres = self._mk_player("R2 Unres Act", date(1996, 5, 10), "ENG", opta_key="op_r2_unres")
+        # 10. Genuine unused sub -> purged + bumps core.matches.revision (P2-4)!
+        p_clean = self._mk_player("R2 Clean Phantom", date(1996, 5, 11), "ENG", opta_key="op_r2_clean")
+
+        for pid, skey in (
+            (p_stamp, "op_r2_played"), (p_mparent, None), (p_dec, None), (p_str, None),
+            (p_badstr, None), (p_neg, None), (p_nan, None), (p_frac, None),
+            (p_suboff, None), (p_unres, None), (p_clean, None),
+        ):
+            self.db.execute("INSERT INTO core.opta_lineup_details(season_id,match_id,team_id,player_id,minutes_played,opta_player_key) VALUES (2025,%s,%s,%s,0,%s)", (m_ok, t_h, pid, skey))
+            self.db.execute("INSERT INTO core.player_match_stats(season_id,match_id,team_id,player_id,minutes_played) VALUES (2025,%s,%s,%s,60)", (m_ok, t_h, pid))
+        self.db.execute("INSERT INTO core.match_actions(season_id,match_id,ordinal,event_id,team_id,player_id,source_player_key,type_code) VALUES (2025,%s,1,99101,%s,NULL,'op_r2_unres',1)", (m_ok, t_h))
+
+        ps_tbl = pa.table({
+            "match_id": pa.array(["om_r2_ph1"] * 13, type=pa.string()),
+            "player_id": pa.array([
+                "op_r2_played", "op_r2_bench", "op_r2_mplayed", "op_r2_mbench",
+                "op_r2_dec", "op_r2_str", "op_r2_badstr", "op_r2_neg", "op_r2_nan",
+                "op_r2_frac", "op_r2_suboff", "op_r2_unres", "op_r2_clean",
+            ], type=pa.string()),
+            "minsPlayed": pa.array([70.0, None, 55.0, None, None, None, None, None, None, 0.5, None, None, None], type=pa.float64()),
+            "touches": pa.array([30.0, None, 25.0, None, None, None, None, None, None, None, None, None, None], type=pa.float64()),
+            "customDecStat": pa.array([None, None, None, None, Decimal("1.50"), None, None, None, None, None, None, None, None], type=pa.decimal128(10, 2)),
+            "customStrStat": pa.array([None, None, None, None, None, "2", "?", None, None, None, None, None, None], type=pa.string()),
+            "customFloatStat": pa.array([None, None, None, None, None, None, None, -1.0, float("nan"), None, None, None, None], type=pa.float64()),
+        })
+        lu_full = {
+            "match_id": ["om_r2_ph1"] * 11,
+            "player_id": ["op_r2_bench", "op_r2_mbench", "op_r2_dec", "op_r2_str", "op_r2_badstr", "op_r2_neg", "op_r2_nan", "op_r2_frac", "op_r2_suboff", "op_r2_unres", "op_r2_clean"],
+            "minutes_played": [0.0] * 11,
+            "is_starter": [False] * 11,
+            "sub_on_minute": [0.0] * 11,
+            "sub_off_minute": [0.0] * 8 + [45.0, 0.0, 0.0],
+        }
+        lu_missing_sub = {k: v for k, v in lu_full.items() if k not in ("sub_on_minute", "sub_off_minute")}
+
+        with tempfile.TemporaryDirectory() as td:
+            p_ps = Path(td) / "opta_player_stats.parquet"
+            pq.write_table(ps_tbl, p_ps)
+            p_lu = _write_parquet(Path(td) / "opta_lineups.parquet", lu_full)
+            p_lu_bad = _write_parquet(Path(td) / "opta_lineups_missing_subon.parquet", lu_missing_sub)
+
+            # P1-3b: Missing sub_on_minute column in opta_lineups MUST raise ValueError!
+            with self.assertRaises(ValueError):
+                ownership.purge_phantom_pms(self.db, p_ps, opta_lineups_path=p_lu_bad, calc_conn=self.db, dry_run=True)
+
+            # P1-4: Production CLI passing --opta-player-stats WITHOUT --opta-lineups MUST NOT silently skip lineup check!
+            with mock.patch("vega.panna.ownership._materialize_asset_if_needed", side_effect=FileNotFoundError("NO_REMOTE_LU")):
+                with self.assertRaises(FileNotFoundError):
+                    panna_cli.main(["--mode", "purge-phantom-pms", "--database-url", DSN, "--opta-player-stats", str(p_ps), "--dry-run"])
+
+            # P1-5c: Advisory lock held -> skipped_locked!
+            with psycopg.connect(DSN, autocommit=True) as locker:
+                self.assertTrue(locker.execute("SELECT pg_try_advisory_lock(hashtextextended('vega_v2_panna_sync', 0))").fetchone()[0])
+                try:
+                    l_res = ownership.purge_phantom_pms(self.db, p_ps, opta_lineups_path=p_lu, calc_conn=self.db, dry_run=False)
+                    self.assertEqual(l_res["status"], "skipped_locked", l_res)
+                finally:
+                    locker.execute("SELECT pg_advisory_unlock(hashtextextended('vega_v2_panna_sync', 0))")
+
+            rev_before = self.db.execute("SELECT revision FROM core.matches WHERE id=%s", (m_ok,)).fetchone()[0]
+            res = ownership.purge_phantom_pms(self.db, p_ps, opta_lineups_path=p_lu, calc_conn=self.db, dry_run=False)
+            self.assertEqual(res["status"], "ok", res)
+            self.assertEqual(res["purged"], 1, f"ONLY p_clean should be purged! Got {res}")
+            self.assertEqual(res["preserved_real_played"], 3, f"p_stamp + p_mparent + p_frac (0.5->1) MUST be preserved! Got {res}")
+            self.assertEqual(res["deferred_has_actions"], 1, f"p_unres (source_player_key) MUST defer! Got {res}")
+            self.assertEqual(res["skipped_unattested"], 6, f"dec/str/badstr/neg/nan/suboff MUST all skip! Got {res}")
+            self.assertGreater(self.db.execute("SELECT revision FROM core.matches WHERE id=%s", (m_ok,)).fetchone()[0], rev_before, "P2-4: purge_phantom_pms MUST bump core.matches.revision!")
+            self.assertEqual(self.db.execute("SELECT count(*) FROM core.player_match_stats WHERE match_id=%s AND player_id=%s", (m_ok, p_clean)).fetchone()[0], 0)
+            for keep_p in (p_stamp, p_mparent, p_dec, p_str, p_badstr, p_neg, p_nan, p_frac, p_suboff, p_unres):
+                self.assertEqual(self.db.execute("SELECT count(*) FROM core.player_match_stats WHERE match_id=%s AND player_id=%s", (m_ok, keep_p)).fetchone()[0], 1, keep_p)
+            self.assertEqual(self.db.execute("SELECT minutes_played FROM core.opta_lineup_details WHERE match_id=%s AND player_id=%s", (m_ok, p_frac)).fetchone()[0], 1)
+
+    # ------------------------------------------------------------------
+    # 7. Round 2 Audit Hardening — PN-88 (P0-3, P1-6, P1-7, P1-8, P2-4)
+    # ------------------------------------------------------------------
+    def test_r2_p0_3_and_p1_6_7_p2_joint_facts_hardening(self):
+        # P1-8: DB guard refuses dev DB and accepts disposable test DB
+        self.assertFalse(_is_disposable_test_db_path("/vega_v2_dev"))
+        self.assertFalse(_is_disposable_test_db_path("/vega_v2_prod"))
+        self.assertTrue(_is_disposable_test_db_path("/vega_v2_panna_res_test"))
+
+        self._reset_data()
+        seed = self._seed_world()
+        from vega.panna import ownership
+
+        cs_id = seed["ed_epl"]
+        t_h, t_a = seed["t_ars"], seed["t_che"]
+        self.db.execute(
+            "INSERT INTO core.provider_ids(entity_type,provider,provider_key,entity_id,is_current) VALUES ('team','opta','ot_r2j_h',%s,true),('team','opta','ot_r2j_a',%s,true) ON CONFLICT DO NOTHING",
+            (t_h, t_a),
+        )
+
+        # P0-3 + P1-7b: Dual PitchAPI+Opta match with shirts (0,0) and (7,7) + 'opta' family_provenance + d_pid detail row!
+        p_c = self._mk_player("R2J Victim", date(1998, 6, 1), "ENG", pitch_key="pa_r2j_c", opta_key="op_r2j_kh")
+        p_d = self._mk_player("R2J Dup", date(1998, 6, 1), "ENG", opta_key="op_r2j_kv")
+        p_h = self._mk_player("R2J Hijacker", date(1997, 6, 1), "ENG", pitch_key="pa_r2j_h")
+        m_sh0 = self._mk_match(cs_id, 2025, date(2025, 11, 15), t_h, t_a, pitch_key="pm_r2j_sh0", opta_key="om_r2j_sh0", source="pitchapi")
+        m_sh7 = self._mk_match(cs_id, 2025, date(2025, 11, 16), t_h, t_a, pitch_key="pm_r2j_sh7", opta_key="om_r2j_sh7", source="pitchapi")
+        m_nopms = self._mk_match(cs_id, 2025, date(2025, 11, 17), t_h, t_a, opta_key="om_r2j_nopms", source="opta")
+        for mid, sh_v in ((m_sh0, 0), (m_sh7, 7)):
+            self.db.execute("INSERT INTO ops.family_provenance(match_id,family,provider) VALUES (%s,'lineups','opta'),(%s,'player_stats','opta'),(%s,'advanced_players','opta'),(%s,'player_halves','opta')", (mid,) * 4)
+            self.db.execute("INSERT INTO core.lineup_players(season_id,match_id,team_id,player_id,is_starter,shirt_number,position_id) VALUES (2025,%s,%s,%s,true,%s,85)", (mid, t_h, p_c, sh_v))
+            self.db.execute("INSERT INTO core.player_match_stats(season_id,match_id,team_id,player_id,minutes_played,touches) VALUES (2025,%s,%s,%s,90,61)", (mid, t_h, p_c))
+            self.db.execute("INSERT INTO core.player_match_advanced(season_id,match_id,team_id,player_id,passes) VALUES (2025,%s,%s,%s,44)", (mid, t_h, p_c))
+            self.db.execute("INSERT INTO core.player_match_half_stats(season_id,match_id,team_id,player_id,period,minutes_played) VALUES (2025,%s,%s,%s,'first_half',45)", (mid, t_h, p_c))
+            self.db.execute("INSERT INTO core.opta_lineup_details(season_id,match_id,team_id,player_id,position,minutes_played,opta_player_key) VALUES (2025,%s,%s,%s,'Midfielder',90,'op_r2j_kh'),(2025,%s,%s,%s,'Striker',90,'op_r2j_kv')", (mid, t_h, p_c, mid, t_h, p_d))
+        # m_nopms: Opta-only match where p_c has lineup_players ONLY (ZERO player_match_stats!) -> moved_pms_sid_mids MUST be empty (P1-7b)!
+        self.db.execute("INSERT INTO ops.family_provenance(match_id,family,provider) VALUES (%s,'lineups','opta'),(%s,'player_stats','opta')", (m_nopms, m_nopms))
+        self.db.execute("INSERT INTO core.lineup_players(season_id,match_id,team_id,player_id,is_starter,shirt_number) VALUES (2025,%s,%s,%s,true,9)", (m_nopms, t_h, p_c))
+
+        with self.db.transaction():
+            with self.db.cursor() as cur:
+                moved_pms, _moved_any = ownership._move_match_scoped_player_facts(
+                    cur, p_c, p_h, [(2025, m_nopms)], [(2025, m_sh0), (2025, m_sh7)],
+                    opta_key="op_r2j_kh",
+                    joint_kh_shirts={m_sh0: (0, 0), m_sh7: (7, 7)},
+                    victim_d_pid=p_d,
+                    victim_okeys=["op_r2j_kv"],
+                    actions_only_mids={m_sh0, m_sh7},
+                )
+        self.assertEqual(moved_pms, [], f"P1-7b: moved_pms MUST be empty when no PMS row actually moved! Got {moved_pms}")
+        for mid in (m_sh0, m_sh7):
+            for tbl in ("lineup_players", "player_match_stats", "player_match_advanced", "player_match_half_stats"):
+                self.assertEqual(self.db.execute(f"SELECT count(*) FROM core.{tbl} WHERE match_id=%s AND player_id=%s", (mid, p_c)).fetchone()[0], 1, f"P0-3: {tbl} MUST stay on c_pid for dual match {mid}!")
+                self.assertEqual(self.db.execute(f"SELECT count(*) FROM core.{tbl} WHERE match_id=%s AND player_id=%s", (mid, p_h)).fetchone()[0], 0, f"P0-3: {tbl} MUST NOT move to h_pid for dual match {mid}!")
+            self.assertEqual(self.db.execute("SELECT count(*) FROM core.opta_lineup_details WHERE match_id=%s AND player_id=%s", (mid, p_h)).fetchone()[0], 1, "Opta-native opta_lineup_details still moves cleanly!")
+
+        # P1-6 & P1-7a: Direct _classify_joint_match_separation fail-closed checks
+        m_j6 = self._mk_match(cs_id, 2025, date(2025, 11, 18), t_h, t_a, opta_key="om_r2j_6", source="opta")
+        self.db.execute("INSERT INTO ops.family_provenance(match_id,family,provider) VALUES (%s,'summary','opta'),(%s,'events','opta'),(%s,'shots','opta')", (m_j6,) * 3)
+        self.db.execute("INSERT INTO core.match_actions(season_id,match_id,ordinal,event_id,team_id,player_id,type_code) VALUES (2025,%s,1,77001,%s,%s,1)", (m_j6, t_h, p_c))
+        self.db.execute("INSERT INTO core.shots(season_id,match_id,team_id,shot_no,provider_shot_key,period,minute,player_id,x,y,xg,outcome) VALUES (2025,%s,%s,1,'s_pa_77001','first_half',20,%s,90.0,34.0,0.3,'goal')", (m_j6, t_h, p_c))
+        fp_6, pm_6 = ownership._load_match_family_provenance(self.db, [m_j6])
+
+        # P1-6a(i): Unused side ABSENT from opta_player_stats -> MUST NOT resolve via unused_sub_side!
+        pq_absent_ps = {
+            "lu_present_omids": {"om_r2j_6"}, "lu_unused_by_omid": {"om_r2j_6": {"op_r2j_kh"}}, "lu_non_unused_by_omid": {}, "lu_played_mins_by_omid": {"om_r2j_6": {"op_r2j_kv": 90}},
+            "ps_present_omids": {"om_r2j_6"}, "ps_has_touches_col": True, "ps_played_mins_by_omid": {"om_r2j_6": {"op_r2j_kv": 90}},
+            "ps_pos_stat_no_mins_by_omid": {}, "ps_zero_stat_null_mins_by_omid": {}, "ps_explicit_zero_by_omid": {},
+            "ev_present": {"om_r2j_6"}, "ev_rows": {}, "ma_present": set(), "ma_rows": {}, "ma_ev_owners": {}, "sh_present": set(), "sh_rows": {}, "sh_ev_owners": {},
+        }
+        sep_abs = ownership._classify_joint_match_separation(self.db, 2025, m_j6, p_c, p_d, "op_r2j_kh", ["op_r2j_kv"], {}, {}, t_h, t_a, {"om_r2j_6"}, "opta", fp_6, pm_6, joint_pq_data=pq_absent_ps)
+        self.assertNotEqual(sep_abs["mode"], "unused_sub_side", f"P1-6a: absent PS key MUST fail closed! Got {sep_abs}")
+
+        # P1-6a(ii): omid NOT in ev_present when has_c_ma=True -> MUST NOT resolve via unused_sub_side!
+        pq_no_ev = {**pq_absent_ps, "ps_zero_stat_null_mins_by_omid": {"om_r2j_6": {"op_r2j_kh"}}, "ev_present": set()}
+        sep_noev = ownership._classify_joint_match_separation(self.db, 2025, m_j6, p_c, p_d, "op_r2j_kh", ["op_r2j_kv"], {}, {}, t_h, t_a, {"om_r2j_6"}, "opta", fp_6, pm_6, joint_pq_data=pq_no_ev)
+        self.assertNotEqual(sep_noev["mode"], "unused_sub_side", f"P1-6a: missing ev_present with has_c_ma MUST fail closed! Got {sep_noev}")
+
+        # P1-6b: unused_side == 'kv' with PitchAPI s_% shot on c_pid -> MUST fail closed (NEVER rewrite s_% shot)!
+        pq_kv_pa_sh = {
+            **pq_absent_ps,
+            "lu_unused_by_omid": {"om_r2j_6": {"op_r2j_kv"}},
+            "lu_played_mins_by_omid": {"om_r2j_6": {"op_r2j_kh": 90}},
+            "ps_played_mins_by_omid": {"om_r2j_6": {"op_r2j_kh": 90}},
+            "ps_zero_stat_null_mins_by_omid": {"om_r2j_6": {"op_r2j_kv"}},
+        }
+        sep_pash = ownership._classify_joint_match_separation(self.db, 2025, m_j6, p_c, p_d, "op_r2j_kh", ["op_r2j_kv"], {}, {}, t_h, t_a, {"om_r2j_6"}, "opta", fp_6, pm_6, joint_pq_data=pq_kv_pa_sh)
+        self.assertNotEqual(sep_pash["mode"], "unused_sub_side", f"P1-6b: s_% PitchAPI shot MUST block unused_side=='kv'! Got {sep_pash}")
+
+        # P1-7a: DB match_actions with event_id NOT in ma_owners OR event_id IS NULL -> MUST fail closed!
+        self.db.execute("DELETE FROM core.shots WHERE match_id=%s", (m_j6,))
+        pq_partial_ma = {
+            **pq_absent_ps,
+            "lu_present_omids": set(), "ps_present_omids": set(),
+            "ma_present": {"om_r2j_6"},
+            "ma_rows": {"om_r2j_6": [(1, "ot_r2j_h", "op_r2j_kh", 77999, 1, 1, 10, 0, 1, 50.0, 50.0, 60.0, 50.0, "{}")]},
+            "ma_ev_owners": {"om_r2j_6": {77999: "op_r2j_kh"}},  # DB has event_id=77001 which is MISSING from ma_owners!
+        }
+        sep_miss_eid = ownership._classify_joint_match_separation(self.db, 2025, m_j6, p_c, p_d, "op_r2j_kh", ["op_r2j_kv"], {}, {}, t_h, t_a, {"om_r2j_6"}, "opta", fp_6, pm_6, joint_pq_data=pq_partial_ma)
+        self.assertEqual(sep_miss_eid["mode"], "unseparable", f"P1-7a: missing DB event_id in ma_owners MUST fail closed! Got {sep_miss_eid}")
+        self.db.execute("UPDATE core.match_actions SET event_id = NULL WHERE match_id=%s", (m_j6,))
+        sep_null_eid = ownership._classify_joint_match_separation(self.db, 2025, m_j6, p_c, p_d, "op_r2j_kh", ["op_r2j_kv"], {}, {}, t_h, t_a, {"om_r2j_6"}, "opta", fp_6, pm_6, joint_pq_data=pq_partial_ma)
+        self.assertEqual(sep_null_eid["mode"], "unseparable", f"P1-7a: NULL DB event_id MUST fail closed! Got {sep_null_eid}")
 
 
 if __name__ == "__main__":
