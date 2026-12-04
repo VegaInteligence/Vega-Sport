@@ -1747,7 +1747,7 @@ deploy_live_stack() {
   else
     # PL-49 / R1-P1-7 / R2-P1-3 / R9-P1-2 (Upgrade #4): read current vega-v2-live params via live_param/live_output
     # (never swallowing real AWS errors with || true), preserve any pending future LiveRolloverAt on unchanged Pass 1,
-    # and schedule one-time RolloverSchedule (now+90s) directly in Pass 1 whenever a live task is RUNNING and inputs change!
+    # and schedule one-time RolloverSchedule (now+120s) directly in Pass 1 whenever a live task is RUNNING and inputs change!
     prev_live_provider=$(live_param LiveProvider)
     if [ -n "$prev_live_provider" ]; then
       prev_live_td=$(live_output IngestorTaskDefinition) || { echo "deploy: the stack vega-v2-live outputs could not be read: nothing is changed" >&2; exit 1; }
@@ -1762,7 +1762,7 @@ deploy_live_stack() {
     prev_rollover_future=false
     if [ -n "$prev_rollover_at" ]; then
       if python3 -c '
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import sys
 val = (sys.argv[1] or "").strip()
 if not val or val == "None":
@@ -1770,7 +1770,7 @@ if not val or val == "None":
 dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
 if dt.tzinfo is None:
     dt = dt.replace(tzinfo=timezone.utc)
-sys.exit(0 if dt > datetime.now(timezone.utc) else 1)
+sys.exit(0 if dt >= datetime.now(timezone.utc) + timedelta(seconds=60) else 1)
 ' "$prev_rollover_at" 2>/dev/null; then
         prev_rollover_future=true
       fi
@@ -1829,7 +1829,7 @@ for t in data.get("tasks") or []:
       fi
     fi
     if [ "$inputs_changed" = true ]; then
-      pass1_rollover_at=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) + timedelta(seconds=90)).strftime("%Y-%m-%dT%H:%M:%S"))')
+      pass1_rollover_at=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) + timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%S"))')
       pass1_fresh_rollover=true
       echo "deploy: live task definition inputs changed while running; scheduling zero-blackout handoff in Pass 1 at ${pass1_rollover_at}Z"
     elif [ "$prev_rollover_future" = true ]; then
@@ -1837,7 +1837,7 @@ for t in data.get("tasks") or []:
       pass1_rollover_at=$prev_rollover_at
       echo "deploy: preserving pending live rollover schedule at ${pass1_rollover_at}"
     elif [ "$old_running_behind" = true ]; then
-      pass1_rollover_at=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) + timedelta(seconds=90)).strftime("%Y-%m-%dT%H:%M:%S"))')
+      pass1_rollover_at=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) + timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%S"))')
       pass1_fresh_rollover=true
       echo "deploy: older live task definition still running behind current stack; scheduling zero-blackout handoff in Pass 1 at ${pass1_rollover_at}Z"
     fi
@@ -2108,7 +2108,7 @@ sys.exit(0 if (cur_max > (old_stopped + 65.0) or (now_ep - cur_min) >= 120.0) el
         fi
       fi
       if { [ "$new_live_td" != "$prev_live_td" ] && [ -n "$live_running" ]; } || [ -n "$live_stopped_old" ]; then
-        rollover_at=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) + timedelta(seconds=90)).strftime("%Y-%m-%dT%H:%M:%S"))')
+        rollover_at=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) + timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%S"))')
         echo "deploy: live task definition rolled over (${prev_live_td:-previous} -> $new_live_td) while active; scheduling zero-blackout handoff at ${rollover_at}Z"
         stack vega-v2-live live.yaml --capabilities CAPABILITY_IAM \
           --parameter-overrides ImageTag="$live_image" ReleaseKey="$live_key" ApiKeyExpires="$expires" \

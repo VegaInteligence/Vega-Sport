@@ -4447,5 +4447,235 @@ class PitchApiLivePostgresE2ETest(unittest.TestCase):
         adapter.close()
 
 
+class Lot1LiveHardeningContractTest(unittest.TestCase):
+    def test_pl56_leased_matches_pruned_and_bounded_release_before_ingestor_lease(self):
+        """PL-56 (Audit P1-3): _leased_matches prunes expired entries and release_match_leases() enforces a wall-clock cap so release_lease(INGESTOR) runs promptly."""
+        from vega.live.ingestor import Ingestor, LEASE
+        from vega.live.store import MemoryStore
+
+        now_box = {"t": datetime(2026, 12, 5, 19, 0, 0, tzinfo=timezone.utc)}
+        released = []
+
+        class SlowReleaseStore(MemoryStore):
+            def release_lease(self, match, owner, **kwargs):
+                released.append(match)
+                time.sleep(0.02)
+                return super().release_lease(match, owner, **kwargs)
+
+        store = SlowReleaseStore()
+        ing = Ingestor(
+            conn=None,
+            store=store,
+            adapter=None,
+            publisher=None,
+            owner="ing-pl56",
+            clock=lambda: now_box["t"],
+        )
+        # Seed state rows in MemoryStore so store.lease(match, ...) succeeds, lease 3 at T0, advance past LEASE, lease 10 fresh
+        from vega.live.store import STATE
+        for i in range(3):
+            m_old = f"m_old{i:02d}"
+            store.tables[STATE][m_old] = {"match": m_old, "expires_at": (now_box["t"] + timedelta(hours=3)).timestamp()}
+            self.assertTrue(ing._lease_match(m_old, now=now_box["t"]))
+        now_box["t"] = now_box["t"] + LEASE + timedelta(seconds=5)
+        for i in range(10):
+            m_new = f"m_new{i:02d}"
+            store.tables[STATE][m_new] = {"match": m_new, "expires_at": (now_box["t"] + timedelta(hours=3)).timestamp()}
+            self.assertTrue(ing._lease_match(m_new, now=now_box["t"]))
+
+        # Expired matches MUST already be pruned out of _leased_matches!
+        for i in range(3):
+            self.assertNotIn(f"m_old{i:02d}", ing._leased_matches, "PL-56: expired match lease must be pruned")
+        self.assertEqual(len(ing._leased_matches), 10)
+
+        # Bounded release_match_leases(max_wall_seconds=0.05) must stop early instead of taking 10*0.02=0.20s!
+        t0 = time.monotonic()
+        ing.release_match_leases(max_wall_seconds=0.05)
+        dt = time.monotonic() - t0
+        self.assertLess(dt, 0.14, f"PL-56: release_match_leases exceeded wall budget ({dt:.3f}s)")
+        self.assertGreaterEqual(len(released), 1)
+        self.assertLess(len(released), 10, f"PL-56: expected wall budget to stop before releasing all 10 slow leases, released {len(released)}")
+        for i in range(3):
+            self.assertNotIn(f"m_old{i:02d}", released, "PL-56: already-expired match must not trigger release RPC")
+
+    def test_pl59_wait_rollover_post_lease_deadline_not_clipped_by_expired_lease_deadline(self):
+        """PL-59 (Audit P2): wait_rollover post_lease_deadline must be fresh from granted lease lifetime, never inheriting an already-expired pre-lease lease_deadline."""
+        import contextlib
+        import io
+        import tempfile
+        from vega.live import ingestor as ing_mod
+        from vega.live.store import INGESTOR, MemoryStore
+
+        st = MemoryStore()
+        # Hold lease briefly so rollover waits until right after lease_deadline expires, then releases for final confirmation!
+        owner_old = "incumbent-pl59"
+        t_start = time.monotonic()
+        st.lease(INGESTOR, owner_old, time.time() + 60.0, time.time())
+        release_calls = [0]
+        orig_lease = st.lease
+
+        def _flaky_lease(match, owner, until, now_ts, **kw):
+            if match == INGESTOR and owner != owner_old:
+                release_calls[0] += 1
+                if kw.get("retry_conflict"):
+                    # Post-loop confirm succeeds RIGHT AFTER lease_deadline expired!
+                    st.release_lease(INGESTOR, owner_old)
+                    return orig_lease(match, owner, until, now_ts, **kw)
+                raise RuntimeError("transient lost ack before deadline")
+            return orig_lease(match, owner, until, now_ts, **kw)
+
+        st.lease = _flaky_lease
+
+        class OneTransientThenConfirmGuard:
+            schedule_name = "vega-v2-live-ingestor"
+            _initial_td_id = "vega-v2-live:20"
+            last_observed_td_id = None
+            _last_check_fresh = True
+            _last_check = None
+
+            def __init__(self):
+                self.post_calls = 0
+
+            def check(self, now):
+                # During post-lease confirm (after lease is acquired), fail transiently once, then confirm!
+                cur = st.get_state(INGESTOR) or {}
+                if cur.get("lease_owner") not in (None, owner_old):
+                    self.post_calls += 1
+                    if self.post_calls == 1:
+                        self._last_check_fresh = False
+                        self.last_observed_td_id = None
+                        return None
+                    self._last_check_fresh = True
+                    self.last_observed_td_id = "vega-v2-live:20"
+                    return None
+                self._last_check_fresh = True
+                self.last_observed_td_id = "vega-v2-live:20"
+                return None
+
+        guard = OneTransientThenConfirmGuard()
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+            json.dump({"fixtures": [], "snapshots": {}}, tf)
+            feed_path = tf.name
+        try:
+            env = {
+                "V2_LIVE_WAIT_ROLLOVER": "1",
+                "V2_LIVE_ROLLOVER_WAIT_SECONDS": "0.05",
+                "V2_LIVE_ROLLOVER_POLL_SECONDS": "0.02",
+                "V2_LIVE_STATE_TABLE": "t_state",
+                "V2_LIVE_EVENTS_TABLE": "t_events",
+                "V2_LIVE_STATS_TABLE": "t_stats",
+                "V2_DATABASE_URL": "postgresql://unused",
+            }
+            out = io.StringIO()
+            conn_opened = [0]
+            with contextlib.redirect_stdout(out):
+                rc = ing_mod.main(
+                    ["--replay", feed_path, "--once"],
+                    env=env,
+                    store_factory=lambda _: st,
+                    connect_fn=lambda url: (conn_opened.__setitem__(0, conn_opened[0] + 1), None)[1],
+                    schedule_guard_factory=lambda _: guard,
+                )
+            self.assertEqual(rc, 0, out.getvalue())
+            self.assertNotIn("outcome=rollover_aborted_post_lease", out.getvalue(), f"PL-59: fresh lease must survive 1 transient guard hiccup:\n{out.getvalue()}")
+            self.assertEqual(conn_opened[0], 1, f"PL-59: must proceed to DB init after post-lease confirm:\n{out.getvalue()}")
+        finally:
+            os.unlink(feed_path)
+
+    def test_pl60_atomic_safe_log_and_emf_no_line_interleaving(self):
+        """PL-60 (Audit P2): concurrent EMF & log emissions across threads must never interleave mid-line."""
+        import io
+        from vega.live import ingestor as ing_mod
+
+        self.assertTrue(hasattr(ing_mod, "safe_log"), "PL-60: ingestor must expose thread-safe safe_log()")
+        buf = io.StringIO()
+        orig_stdout = sys.stdout
+        barrier = threading.Barrier(4)
+        errors = []
+
+        def _worker(tid):
+            try:
+                barrier.wait(timeout=3.0)
+                for i in range(40):
+                    ing_mod._emit_live_emf(
+                        {"CommitToBroadcastMs": (tid * 100 + i, "Milliseconds")},
+                        datetime(2026, 12, 5, 19, 0, 0, tzinfo=timezone.utc),
+                        env={"VEGA_EMF_METRICS": "1"},
+                    )
+                    ing_mod.safe_log(f"live worker={tid} seq={i} payload={'x' * 64}")
+            except Exception as exc:
+                errors.append(exc)
+
+        sys.stdout = buf
+        try:
+            threads = [threading.Thread(target=_worker, args=(t,)) for t in range(4)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=5.0)
+        finally:
+            sys.stdout = orig_stdout
+
+        self.assertEqual(errors, [], f"PL-60: worker errors: {errors}")
+        lines = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 4 * 40 * 2, f"PL-60: expected 320 complete lines, got {len(lines)}")
+        for ln in lines:
+            if ln.startswith("{"):
+                parsed = json.loads(ln)
+                self.assertIn("_aws", parsed)
+            else:
+                self.assertTrue(ln.startswith("live worker="), f"PL-60: corrupted interleaved line: {ln!r}")
+
+    def test_pl62a_ddb_10m_exhaustion_emits_critical_outcome(self):
+        """PL-62a (Audit P2): exiting 1 after DB_RECONNECT_MAX_SECONDS of DynamoDB failures must emit outcome=ddb_unavailable_exhausted."""
+        import contextlib
+        import io
+        import tempfile
+        from botocore.exceptions import ClientError
+        from vega.live import ingestor as ing_mod
+        from vega.live.store import INGESTOR, MemoryStore
+
+        st = MemoryStore()
+        orig_get = st.get_state
+
+        class BrokenStepStore(MemoryStore):
+            def __init__(self):
+                super().__init__()
+                self.fail_reads = False
+
+            def states(self):
+                if self.fail_reads:
+                    raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "throttled"}}, "Scan")
+                return super().states()
+
+        bst = BrokenStepStore()
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+            json.dump({"fixtures": [], "snapshots": {}}, tf)
+            feed_path = tf.name
+        orig_max = ing_mod.DB_RECONNECT_MAX_SECONDS
+        ing_mod.DB_RECONNECT_MAX_SECONDS = 0.0
+        try:
+            bst.fail_reads = True
+            env = {
+                "V2_LIVE_STATE_TABLE": "t_state",
+                "V2_LIVE_EVENTS_TABLE": "t_events",
+                "V2_LIVE_STATS_TABLE": "t_stats",
+                "V2_DATABASE_URL": "postgresql://unused",
+            }
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = ing_mod.main(
+                    ["--replay", feed_path],
+                    env=env,
+                    store_factory=lambda _: bst,
+                    connect_fn=lambda url: None,
+                )
+            self.assertEqual(rc, 1, out.getvalue())
+            self.assertIn("outcome=ddb_unavailable_exhausted", out.getvalue(), f"PL-62a: missing outcome=ddb_unavailable_exhausted:\n{out.getvalue()}")
+        finally:
+            ing_mod.DB_RECONNECT_MAX_SECONDS = orig_max
+            os.unlink(feed_path)
+
+
 if __name__ == "__main__":
     unittest.main()

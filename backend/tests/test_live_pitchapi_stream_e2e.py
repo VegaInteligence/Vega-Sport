@@ -7809,7 +7809,7 @@ echo "DESC_CALLS=$DESC_CALLS TOTAL_STACK_CALLS=$STACK_CALLS"
         import subprocess
         repo = ROOT.parent
 
-        soon_rollover = (datetime.now(timezone.utc) + timedelta(seconds=10)).strftime("%Y-%m-%dT%H:%M:%S")
+        soon_rollover = (datetime.now(timezone.utc) + timedelta(seconds=75)).strftime("%Y-%m-%dT%H:%M:%S")
         harness = f'''
 set -euo pipefail
 STACK_CALLS=0
@@ -9771,6 +9771,304 @@ echo "DESC_CALLS=$DESC_CALLS"
         self.assertEqual(len(ad._pending_embargoes), 9, "PL-52: unprocessed embargoes must be retained in queue")
         self.assertEqual(ad._pending_embargoes[0]["paused_until"], t_now + 61)
         ad.close()
+
+    def test_pl55_comp_tier_resolves_null_tier_domestic_leagues_via_power_tiers(self):
+        """PL-55 (Audit P1-2): domestic PitchAPI leagues with core.competitions.tier IS NULL must rank Big-5 top flights=1, other tier-1=2, lower/women=3."""
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.pitchapi import PitchClient
+
+        ad = PitchApiLiveAdapter(
+            client=PitchClient("pk_test_123456", interval=0, retries=0, transport=lambda *_: (200, {}, b'{"data":{}}')),
+            log=lambda _: None,
+        )
+        try:
+            # 1) Premier League / Ligue 1 with competition_tier=None -> MUST be tier 1 (Big-5 top flight)!
+            epl = {"competition_key": "l_0epl01", "competition_kind": "league", "competition_country": "ENG", "competition_tier": None}
+            l1 = {"competition_key": "l_0fra01", "competition_kind": "league", "competition_country": "FRA", "competition_tier": None}
+            self.assertEqual(ad._stream_comp_tier(epl), 1, "PL-55: Premier League with tier=NULL must rank tier 1")
+            self.assertEqual(ad._stream_comp_tier(l1), 1, "PL-55: Ligue 1 with tier=NULL must rank tier 1")
+
+            # 2) Championship (l_4DWyTT) & Ligue 2 (l_0275VP) in power.TIERS with tier=None -> MUST stay tier 3 (lower division)!
+            champ = {"competition_key": "l_4DWyTT", "competition_kind": "league", "competition_country": "ENG", "competition_tier": None}
+            ligue2 = {"competition_key": "l_0275VP", "competition_kind": "league", "competition_country": "FRA", "competition_tier": None}
+            self.assertEqual(ad._stream_comp_tier(champ), 3, "PL-55: Championship in power.TIERS must rank tier 3")
+            self.assertEqual(ad._stream_comp_tier(ligue2), 3, "PL-55: Ligue 2 in power.TIERS must rank tier 3")
+
+            # 3) Women's league (l_1SGwQT in power.WOMEN) with tier=None -> tier 3 (below Big-5 men's top flights)
+            wsl = {"competition_key": "l_1SGwQT", "competition_kind": "league", "competition_country": "ENG", "competition_tier": None}
+            self.assertEqual(ad._stream_comp_tier(wsl), 3, "PL-55: Women's league must not displace Big-5 men's top flights")
+
+            # 4) Other tier-1 domestic league (Eredivisie) with tier=None -> tier 2
+            eredivisie = {"competition_key": "l_0ned01", "competition_kind": "league", "competition_country": "NED", "competition_tier": None}
+            self.assertEqual(ad._stream_comp_tier(eredivisie), 2, "PL-55: Other tier-1 domestic league must rank tier 2")
+
+            # 5) Explicit core.competitions.tier=2 overrides default even if key not in power.TIERS
+            explicit_t2 = {"competition_key": "l_0eng99", "competition_kind": "league", "competition_country": "ENG", "competition_tier": 2}
+            self.assertEqual(ad._stream_comp_tier(explicit_t2), 3, "PL-55: explicit tier=2 must not be overridden")
+
+            # 6) UCL / International stay tier 0; unknown/no key stays tier 3
+            ucl = {"competition_key": "l_0bfbkO", "competition_kind": "cup", "competition_country": None, "competition_tier": None}
+            unk = {"competition_key": None, "competition_kind": "league", "competition_country": "ENG", "competition_tier": None}
+            self.assertEqual(ad._stream_comp_tier(ucl), 0)
+            self.assertEqual(ad._stream_comp_tier(unk), 3)
+        finally:
+            ad.close()
+
+    def test_pl57_deploy_rollover_requires_60s_future_margin_and_schedules_120s(self):
+        """PL-57 (Audit P1-4): deploy.sh must NOT preserve a pending LiveRolloverAt < 60s in the future, and fresh rollovers schedule >= 110s ahead."""
+        import re as _re
+        import subprocess
+        repo = ROOT.parent
+
+        def _run_harness(prev_rollover, *, old_running=True):
+            running_str = "arn:aws:ecs:us-east-2:123:task/vega-v2/old-10-running" if old_running else "None"
+            harness = f'''
+set -euo pipefail
+STACK_CALLS=0
+AWS_CODE="" AWS_OUT="" AWS_ERROR=""
+call() {{
+  AWS_CODE="" AWS_ERROR="" AWS_OUT=""
+  if [[ "$1 $2" == "cloudformation describe-stacks" ]]; then
+    if [[ "$*" == *"ApiKeyExpires"* ]]; then AWS_OUT="9999999999"; return 0; fi
+    if [[ "$*" == *"ImageTag"* ]]; then AWS_OUT="sameimg"; return 0; fi
+    if [[ "$*" == *"LiveProvider"* ]]; then AWS_OUT="pitchapi"; return 0; fi
+    if [[ "$*" == *"LiveExposure"* ]]; then AWS_OUT="off"; return 0; fi
+    if [[ "$*" == *"LivePollInterval"* ]]; then AWS_OUT="10"; return 0; fi
+    if [[ "$*" == *"LiveMaxRpm"* ]]; then AWS_OUT="50"; return 0; fi
+    if [[ "$*" == *"LiveDailyBudget"* ]]; then AWS_OUT="4000"; return 0; fi
+    if [[ "$*" == *"LiveQuotaReserve"* ]]; then AWS_OUT="3000"; return 0; fi
+    if [[ "$*" == *"LiveStream"* ]]; then AWS_OUT="auto"; return 0; fi
+    if [[ "$*" == *"LiveRolloverAt"* ]]; then AWS_OUT="{prev_rollover}"; return 0; fi
+    if [[ "$*" == *"IngestorTaskDefinition"* ]]; then AWS_OUT="arn:aws:ecs:us-east-2:123:task-definition/vega-v2-live:11"; return 0; fi
+    return 0
+  fi
+  if [[ "$1 $2" == "ecs list-tasks" ]]; then
+    if [[ "$*" == *"STOPPED"* ]]; then AWS_OUT="None"; return 0; fi
+    AWS_OUT="{running_str}"; return 0
+  fi
+  if [[ "$1 $2" == "ecs describe-tasks" ]]; then
+    AWS_OUT='{{"tasks":[{{"taskArn":"arn:aws:ecs:us-east-2:123:task/vega-v2/old-10-running","taskDefinitionArn":"arn:aws:ecs:us-east-2:123:task-definition/vega-v2-live:10","lastStatus":"RUNNING"}}],"failures":[]}}'
+    return 0
+  fi
+  return 0
+}}
+prebuilt_package() {{ echo "/tmp/live-fake.zip"; return 0; }}
+upload_release() {{ :; }}
+wait_live_ingestor_stopped() {{ :; }}
+stack() {{ STACK_CALLS=$((STACK_CALLS + 1)); echo "STACK_CALL_$STACK_CALLS: $*"; }}
+IMAGE=sameimg LIVE_PROVIDER=pitchapi LIVE_STREAM=auto
+eval "$(awk '/^live_param\\(\\) \\{{/,/^\\}}/' infra/aws/deploy.sh)"
+eval "$(awk '/^live_output\\(\\) \\{{/,/^\\}}/' infra/aws/deploy.sh)"
+eval "$(awk '/^deploy_live_stack\\(\\) \\{{/,/^\\}}/' infra/aws/deploy.sh)"
+deploy_live_stack
+'''
+            return subprocess.run(["bash", "-c", harness], cwd=repo, capture_output=True, text=True, timeout=15)
+
+        # 1) Pending rollover only 15s ahead with old task running -> MUST NOT preserve the risky +15s timestamp;
+        #    MUST schedule a fresh rollover >= 110s ahead!
+        t0 = datetime.now(timezone.utc)
+        near_rollover = (t0 + timedelta(seconds=15)).strftime("%Y-%m-%dT%H:%M:%S")
+        r_near = _run_harness(near_rollover, old_running=True)
+        self.assertEqual(r_near.returncode, 0, r_near.stdout + r_near.stderr)
+        self.assertNotIn(f"LiveRolloverAt={near_rollover}", r_near.stdout, f"PL-57: <60s rollover must not be preserved:\n{r_near.stdout}")
+        m = _re.search(r"LiveRolloverAt=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})", r_near.stdout)
+        self.assertIsNotNone(m, r_near.stdout)
+        sched_dt = datetime.fromisoformat(m.group(1)).replace(tzinfo=timezone.utc)
+        self.assertGreaterEqual((sched_dt - t0).total_seconds(), 110.0, f"PL-57: fresh rollover must be >= 110s ahead, got {(sched_dt - t0).total_seconds():.1f}s")
+
+        # 2) Pending rollover 75s ahead (>= 60s margin) -> MUST still be preserved!
+        safe_rollover = (datetime.now(timezone.utc) + timedelta(seconds=75)).strftime("%Y-%m-%dT%H:%M:%S")
+        r_safe = _run_harness(safe_rollover, old_running=True)
+        self.assertEqual(r_safe.returncode, 0, r_safe.stdout + r_safe.stderr)
+        self.assertIn(f"LiveRolloverAt={safe_rollover}", r_safe.stdout, f"PL-57: >=60s rollover must be preserved:\n{r_safe.stdout}")
+
+    def test_pl58_resetless_retryless_daily_quota_429_does_not_bypass_acct_read_guard(self):
+        """PL-58 (Audit P2): reset-less & Retry-After-less 429 DAILY_QUOTA_EXCEEDED must not synthesize midnight remaining_until or bypass acct-read fail-closed guard."""
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.pitchapi import PitchClient, PitchError
+
+        day_writes = []
+        embargo_writes = []
+
+        class FailingAcctReadStore:
+            def get_state(self, key):
+                if key == "quota#account":
+                    raise RuntimeError("transient ddb read failure")
+                return None
+            def record_provider_quota(self, day, **kwargs):
+                day_writes.append((day, kwargs))
+                return {"provider_remaining": kwargs.get("remaining"), "provider_remaining_until": kwargs.get("remaining_until")}
+            def record_provider_embargo(self, paused_until, **kwargs):
+                embargo_writes.append((paused_until, kwargs))
+                return {"provider_paused_until": paused_until}
+
+        now = datetime(2026, 12, 5, 14, 0, 0, tzinfo=timezone.utc)
+        ad = PitchApiLiveAdapter(
+            client=PitchClient("pk_test_123456", interval=0, retries=0, transport=lambda *_: (200, {}, b'{"data":{}}')),
+            store=FailingAcctReadStore(),
+            clock=lambda: now,
+            daily_budget=4000,
+            quota_reserve=3000,
+            log=lambda _: None,
+        )
+        try:
+            err = PitchError(
+                "DAILY_QUOTA_EXCEEDED",
+                status=429,
+                retry_after=None,
+                quota={"remaining": 0, "limit": 4000, "reset_seconds": None},
+            )
+            from types import SimpleNamespace
+            ad._handle_fetch_error(SimpleNamespace(key="m_pl58"), err, now, received_at=now)
+            # Because BOTH X-Quota-Reset AND Retry-After are absent AND quota#account read failed,
+            # _sync_quota_headers MUST skip writing an uncapped/synthesized midnight remaining_until day row!
+            self.assertEqual(day_writes, [], f"PL-58: reset-less & Retry-After-less 429 must not bypass acct_read_ok guard with synthesized midnight remaining_until: {day_writes}")
+            self.assertEqual(len(embargo_writes), 1, f"PL-58: account embargo must still be queued/flushed: {embargo_writes}")
+            self.assertIsNone(embargo_writes[0][1].get("remaining_until"), f"PL-58: dq_rem_until must remain None without explicit retry: {embargo_writes}")
+        finally:
+            ad.close()
+
+    def test_pl61_stop_streams_lingering_open_thread_does_not_trigger_global_embargo(self):
+        """PL-61 (Audit P2): an already-open stream reader thread that outlives STREAM_JOIN_SECONDS must NOT trigger a 10s global embargo on close()."""
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.stream import StreamSlot
+        from vega.pitchapi import PitchClient
+
+        embargoes = []
+        now = datetime(2026, 12, 5, 19, 0, 0, tzinfo=timezone.utc)
+
+        class TrackingStore:
+            def record_provider_embargo(self, paused_until, **kwargs):
+                embargoes.append((paused_until, kwargs))
+                return {"provider_paused_until": paused_until}
+
+        ad = PitchApiLiveAdapter(
+            client=PitchClient("pk_test_123456", interval=0, retries=0, transport=lambda *_: (200, {}, b'{"data":{}}')),
+            store=TrackingStore(),
+            clock=lambda: now,
+            log=lambda _: None,
+        )
+        release_ev = threading.Event()
+        try:
+            def _slow_open_reader():
+                release_ev.wait(timeout=5.0)
+
+            t = threading.Thread(target=_slow_open_reader, daemon=True)
+            t.start()
+            slot = StreamSlot(1, "m_open1", "m_open1", {"home_canon": 1, "away_canon": 2}, now)
+            slot.state = "open"
+            slot.thread = t
+            ad._streams["m_open1"] = slot
+            ad._stream_threads.append(t)
+
+            ad.close(drain_timeout=0.05)
+            self.assertEqual(embargoes, [], f"PL-61: already-open lingering stream thread must NOT trigger a 10s global embargo: {embargoes}")
+        finally:
+            release_ev.set()
+
+    def test_pl63a_pitchapi_429_stream_capacity_regex_precision(self):
+        """PL-63a (Audit P2): 429 stream-capacity regex must not match bare 'open stream' without capacity qualifier and must catch 'concurrent stream rate limit exceeded'."""
+        from vega.pitchapi import _stream_refusal
+
+        # 1) Bare 'open stream' / 'active stream' without capacity wording -> RATE_LIMIT_EXCEEDED (not STREAM_CAPACITY_EXCEEDED)
+        e_bare = _stream_refusal(429, {}, b'{"error": {"message": "Temporary backoff on active stream, retry soon"}}')
+        self.assertEqual(e_bare.code, "RATE_LIMIT_EXCEEDED", f"PL-63a: bare 'active stream' must not be STREAM_CAPACITY_EXCEEDED: {e_bare.code}")
+
+        # 2) Genuine 'Maximum 8 concurrent streams reached' -> STREAM_CAPACITY_EXCEEDED
+        e_cap = _stream_refusal(429, {}, b'{"error": {"message": "Maximum 8 concurrent streams reached"}}')
+        self.assertEqual(e_cap.code, "STREAM_CAPACITY_EXCEEDED")
+
+        # 3) 'Concurrent stream rate limit exceeded' -> STREAM_CAPACITY_EXCEEDED (not suppressed by generic 'rate limit')
+        e_combo = _stream_refusal(429, {}, b'{"error": {"message": "Concurrent stream rate limit exceeded"}}')
+        self.assertEqual(e_combo.code, "STREAM_CAPACITY_EXCEEDED", f"PL-63a: 'Concurrent stream rate limit exceeded' must be STREAM_CAPACITY_EXCEEDED: {e_combo.code}")
+
+        # 4) Explicit request rate limit mentioning streams -> RATE_LIMIT_EXCEEDED
+        e_req = _stream_refusal(429, {}, b'{"error": {"message": "Too many requests per minute on live streams"}}')
+        self.assertEqual(e_req.code, "RATE_LIMIT_EXCEEDED")
+
+        # 5) Auditor R1 P2-4: 'Upstream rate limit on 8 concurrent streams' & bare 'Live stream rate limit exceeded' -> RATE_LIMIT_EXCEEDED!
+        e_upstream = _stream_refusal(429, {}, b'{"error": {"message": "Upstream rate limit on 8 concurrent streams"}}')
+        self.assertEqual(e_upstream.code, "RATE_LIMIT_EXCEEDED", f"PL-63a: 'Upstream rate limit' must stay RATE_LIMIT_EXCEEDED: {e_upstream.code}")
+        e_live_rl = _stream_refusal(429, {}, b'{"error": {"message": "Live stream rate limit exceeded"}}')
+        self.assertEqual(e_live_rl.code, "RATE_LIMIT_EXCEEDED", f"PL-63a: bare 'Live stream rate limit exceeded' must stay RATE_LIMIT_EXCEEDED: {e_live_rl.code}")
+
+    def test_auditor_r1_pl60_main_wiring_and_pl62_post_lease_abort_and_pl59_monotonic(self):
+        """Auditor R1 P1/P2: main() uses safe_log everywhere (zero unlocked lambda/print), _release_post_lease_abort logs rollover_lease_unresolved, and PL-59 budget is monotonic."""
+        import io
+        from contextlib import redirect_stdout
+        from vega.live import ingestor as ing_mod
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import safe_log
+        from vega.pitchapi import PitchClient
+
+        # 1) P1 (PL-60): ingestor.py:main() must NOT pass unlocked `lambda ...: print(...)` or bare `print(`!
+        ing_src = (ROOT / "vega" / "live" / "ingestor.py").read_text()
+        main_src = ing_src[ing_src.index("def main("):]
+        self.assertNotIn("lambda l: print(", main_src, "PL-60: main() must pass safe_log, never unlocked lambda print")
+        self.assertNotIn("lambda line: print(", main_src, "PL-60: main() must pass safe_log, never unlocked lambda print")
+        self.assertNotIn("print(", main_src, "PL-60: main() must route all stdout logging through safe_log")
+        # ScheduleGuard & PitchApiLiveAdapter.set_context must coerce print -> safe_log
+        sg = ing_mod.ScheduleGuard("", log=print)
+        self.assertIs(sg.log, safe_log)
+        ad = PitchApiLiveAdapter(client=PitchClient("pk_test_123456", interval=0, retries=0, transport=lambda *_: (200, {}, b"{}")))
+        try:
+            ad.set_context(log=print)
+            self.assertIs(ad.log, safe_log)
+        finally:
+            ad.close()
+
+        # 2) P2-2 (PL-62): post-lease abort where release_lease fails and get_state cannot confirm non-ownership
+        #    MUST log outcome=rollover_lease_unresolved (never silent exit 1)!
+        class PostLeaseAbortFailStore:
+            def lease(self, key, owner, until, now, **kw):
+                return True
+            def release_lease(self, key, owner, **kw):
+                raise RuntimeError("ddb_release_timeout")
+            def get_state(self, key):
+                raise RuntimeError("ddb_read_timeout")
+            def clear_rollover_ready(self, owner, **kw):
+                return True
+
+        class AbortGuard:
+            schedule_name = "s"
+            last_observed_td_id = "td:2"
+            _initial_td_id = "td:2"
+            def __init__(self):
+                self.calls = 0
+            def check(self, now):
+                self.calls += 1
+                if self.calls == 1:
+                    return None
+                return "task_def_changed"
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = ing_mod.main(
+                ["--once"],
+                env={
+                    "V2_LIVE_PROVIDER": "replay",
+                    "V2_LIVE_STATE_TABLE": "s",
+                    "V2_LIVE_EVENTS_TABLE": "e",
+                    "V2_LIVE_STATS_TABLE": "t",
+                    "V2_LIVE_SCHEDULE_NAME": "s",
+                    "V2_LIVE_WAIT_ROLLOVER": "1",
+                    "V2_LIVE_ROLLOVER_WAIT_SECONDS": "1",
+                    "V2_LIVE_ROLLOVER_POLL_SECONDS": "0.02",
+                },
+                store_factory=lambda _: PostLeaseAbortFailStore(),
+                schedule_guard_factory=lambda _: AbortGuard(),
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("outcome=rollover_lease_unresolved", buf.getvalue(), f"PL-62: silent exit 1 on post-lease release failure: {buf.getvalue()!r}")
+
+        # 3) P2-3 (PL-59): post_budget_s formula must be monotonic (no 5.0s cliff!)
+        self.assertNotIn("rem_lease_s - 5.0 if rem_lease_s > 5.0 else rem_lease_s", main_src)
+        self.assertIn("max(0.0, rem_lease_s - 5.0)", main_src)
+
+        # 4) P2-5 (PL-57): ROLLOVER_GRACE_DEFAULT >= 240.0 and no stale now+90s comment in deploy.sh
+        self.assertGreaterEqual(ing_mod.ROLLOVER_GRACE_DEFAULT, 240.0)
+        deploy_sh = (ROOT.parent / "infra" / "aws" / "deploy.sh").read_text()
+        self.assertNotIn("(now+90s)", deploy_sh)
 
 
 if __name__ == "__main__":

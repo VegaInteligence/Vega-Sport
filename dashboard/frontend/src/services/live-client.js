@@ -192,6 +192,7 @@ export function subscribeLive(
     reconnectTimer = null,
     attempt = 0,
     hasConnectedOnce = false,
+    hadFailure = false,
     closed = false,
     refused = false,
     onlineBound = false;
@@ -234,6 +235,7 @@ export function subscribeLive(
   const drop = (sock) => {
     if (closed || refused || sock !== currentSocket) return;
     currentSocket = null;
+    hadFailure = true;
     closeSocket(sock, false);
     scheduleReconnect();
   };
@@ -243,6 +245,7 @@ export function subscribeLive(
     try {
       sock = new WebSocketImpl(url, protocols);
     } catch {
+      hadFailure = true;
       scheduleReconnect();
       return;
     }
@@ -274,9 +277,10 @@ export function subscribeLive(
           drop(sock);
           return;
         }
-        const wasConnected = hasConnectedOnce;
+        const needsResync = hasConnectedOnce || hadFailure;
         hasConnectedOnce = true;
-        if (wasConnected) onReconnect();
+        hadFailure = false;
+        if (needsResync) onReconnect();
       } else if (["connection_error", "subscribe_error", "error"].includes(data.type)) {
         refused = true;
         clearReconnectTimer();

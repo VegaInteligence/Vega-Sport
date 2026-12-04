@@ -207,6 +207,11 @@ class FilterPatternTest(unittest.TestCase):
             "live owner=live-1 outcome=db_reconnect_exhausted error=OperationalError",
             "live match=m_123456 outcome=broadcast_oversized bytes=262144",
             "live provider=pitchapi fixture=m_123456 outcome=stream_breaker_opened code=HTTP_SERVER_ERROR",
+            "live owner=live-1 outcome=lease_release_unresolved error=ClientError",
+            "live owner=live-1 outcome=rollover_lease_unresolved error=ClientError",
+            "live owner=live-1 outcome=rollover_wait_timeout",
+            "live owner=live-1 outcome=rollover_aborted_post_lease reason=task_def_changed",
+            "live owner=live-1 outcome=ddb_unavailable_exhausted code=ProvisionedThroughputExceededException",
         ):
             self.assertTrue(cw_matches(pattern, line), f"{pattern} misses {line!r}")
         for line in (

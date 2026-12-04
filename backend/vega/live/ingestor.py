@@ -51,7 +51,7 @@ from .broadcast import AppSyncPublisher
 from .link import link, player, players_by_keys, public_id
 from .model import FAMILIES, GOAL_TYPES, TEAM_STATS, Fixture, LiveError
 from .pitchapi_adapter import AuthFailedError, PROVISIONAL_FINISH_WAIT
-from .store import INGESTOR, DynamoStore, LeaseLostError, MatchFenceError, needs_staging
+from .store import INGESTOR, DynamoStore, LeaseLostError, MatchFenceError, needs_staging, safe_log
 
 AHEAD = timedelta(minutes=30)  # a match is tracked from 30 minutes before kick-off
 MATCH_SPAN = timedelta(hours=3)  # standard span before timeout cut
@@ -64,7 +64,7 @@ LEASE_RENEW_INTERVAL = 20.0
 TRACK_INTERVAL = 60.0
 STATE_REFRESH_INTERVAL = 60.0
 SCHEDULE_CHECK_INTERVAL = 30.0
-ROLLOVER_GRACE_DEFAULT = 210.0
+ROLLOVER_GRACE_DEFAULT = 240.0
 ROLLOVER_READY_POLL_SECONDS = 2.0
 ROLLOVER_READY_TTL_SECONDS = 20.0
 ROLLOVER_CLAIM_EXTENSION_SECONDS = 75.0
@@ -259,8 +259,8 @@ def _merge_state_cache(loaded, cached):
     return merged
 
 
-def _emit_live_emf(metrics, now, log=print, *, env=None):
-    """Emit structured CloudWatch EMF metrics under Namespace Vega/Live when VEGA_EMF_METRICS=1 (PL-51)."""
+def _emit_live_emf(metrics, now, log=safe_log, *, env=None):
+    """Emit structured CloudWatch EMF metrics under Namespace Vega/Live when VEGA_EMF_METRICS=1 (PL-51, PL-60)."""
     source = os.environ if env is None else env
     if source.get("VEGA_EMF_METRICS") != "1" or not metrics:
         return
@@ -278,10 +278,11 @@ def _emit_live_emf(metrics, now, log=print, *, env=None):
         },
         **{name: value for name, (value, _) in metrics.items()},
     }
-    log(json.dumps(payload, separators=(",", ":")))
+    emit = safe_log if log is print else log
+    emit(json.dumps(payload, separators=(",", ":")))
 
 
-def _emit_freshness_emf(age_seconds, now, log=print, *, extra=None):
+def _emit_freshness_emf(age_seconds, now, log=safe_log, *, extra=None):
     metrics = {"MaxFreshnessAgeSeconds": (max(0, int(round(age_seconds))), "Seconds")}
     if extra:
         metrics.update(extra)
@@ -304,7 +305,7 @@ class ScheduleGuard:
         max_consecutive_errors=SCHEDULE_MAX_CONSECUTIVE_ERRORS,
         max_error_seconds=SCHEDULE_MAX_ERROR_SECONDS,
         exposed=False,
-        log=print,
+        log=safe_log,
     ):
         self.schedule_name = schedule_name
         self._client = client
@@ -328,7 +329,7 @@ class ScheduleGuard:
         self.last_observed_td_id = None
         self._consecutive_errors = 0
         self._error_since = None
-        self.log = log
+        self.log = safe_log if log is print else log
 
     def _get_client(self):
         if self._client is None:
@@ -416,7 +417,8 @@ class Ingestor:
         track_interval=TRACK_INTERVAL,
         rollover_grace_seconds=None,
     ):
-        self.conn, self.adapter, self.store, self.publisher, self.clock, self.log = conn, adapter, store, publisher, clock, log
+        self.conn, self.adapter, self.store, self.publisher, self.clock = conn, adapter, store, publisher, clock
+        self.log = safe_log if log is print else log
         self.owner = owner or f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         self.schedule_guard = schedule_guard
         self._stop = stop
@@ -438,6 +440,7 @@ class Ingestor:
         self._last_track_at = None
         self._has_ingestor_lease = False
         self._leased_matches = set()
+        self._leased_match_until = {}  # match -> lease_until epoch seconds (PL-56)
         self._stream_lease_at = {}  # match -> last lease renewal made for its stream frames
         self._last_contact_persisted_at = {}  # match -> datetime of last durable last_contact_at write (PL-51)
         self._last_live_contact_persisted_at = {}  # match -> datetime of last durable last_live_contact_at write (R1-P1-4)
@@ -611,25 +614,45 @@ class Ingestor:
             out["prev_revision"] = prev_revision
         return out
 
+    def _prune_expired_match_leases(self, now_ts=None):
+        """Drop per-match lease entries already expired in DynamoDB so shutdown stays bounded (PL-56)."""
+        cutoff = now_ts if now_ts is not None else self.clock().timestamp()
+        expired = [m for m, until in self._leased_match_until.items() if until <= cutoff]
+        for m in expired:
+            self._leased_match_until.pop(m, None)
+            self._leased_matches.discard(m)
+
     def _lease_match(self, match, now=None, *, retry_conflict=True):
-        """Acquire or renew a per-match lease, retrying transient DynamoDB conflicts and tracking ownership for clean shutdown (Claude R4 P2-1 / P2-8)."""
+        """Acquire or renew a per-match lease, retrying transient DynamoDB conflicts and tracking ownership for clean shutdown (Claude R4 P2-1 / P2-8 / PL-56)."""
         ts = now or self.clock()
+        now_ts = ts.timestamp()
+        self._prune_expired_match_leases(now_ts)
+        lease_until = (ts + LEASE).timestamp()
         try:
-            ok = self.store.lease(match, self.owner, (ts + LEASE).timestamp(), ts.timestamp(), retry_conflict=retry_conflict)
+            ok = self.store.lease(match, self.owner, lease_until, now_ts, retry_conflict=retry_conflict)
         except TypeError:
-            ok = self.store.lease(match, self.owner, (ts + LEASE).timestamp(), ts.timestamp())
+            ok = self.store.lease(match, self.owner, lease_until, now_ts)
         if ok:
             self._leased_matches.add(match)
+            self._leased_match_until[match] = lease_until
         return ok
 
-    def release_match_leases(self):
-        """Best-effort release of all per-match leases acquired by this owner on clean shutdown (Claude R4 P2-1)."""
+    def release_match_leases(self, *, max_wall_seconds=3.0, now=None):
+        """Best-effort bounded release of active unexpired per-match leases on clean shutdown (Claude R4 P2-1 / PL-56)."""
+        now_ts = (now or self.clock()).timestamp()
+        self._prune_expired_match_leases(now_ts)
+        deadline = time.monotonic() + max(0.0, float(max_wall_seconds))
         for match in list(self._leased_matches):
+            if time.monotonic() >= deadline:
+                break
             try:
                 self.store.release_lease(match, self.owner)
             except Exception:
                 pass
+            self._leased_matches.discard(match)
+            self._leased_match_until.pop(match, None)
         self._leased_matches.clear()
+        self._leased_match_until.clear()
 
     def _renew_ingestor_lease(self, *, initial=False):
         fresh_now = self.clock()
@@ -1389,6 +1412,7 @@ class Ingestor:
         or nothing remains to follow/hand over (--until-idle)."""
         self._stream_round_requested = False
         now = self.clock()
+        self._prune_expired_match_leases(now.timestamp())
         if self._should_stop(now):
             return False
         if not self._renew_ingestor_lease(initial=True):
@@ -3159,10 +3183,10 @@ def main(
     args = parser.parse_args(argv)
     name = "replay" if args.replay else environ.get("V2_LIVE_PROVIDER", "")
     if not name:
-        print("live provider=none: no live provider is configured (V2_LIVE_PROVIDER)", flush=True)
+        safe_log("live provider=none: no live provider is configured (V2_LIVE_PROVIDER)")
         return 2
     if name not in ADAPTERS:
-        print(f"live provider={name} outcome=unknown", flush=True)
+        safe_log(f"live provider={name} outcome=unknown")
         return 2
 
     # 1. Generate ONE owner token & acquire lease#ingestor BEFORE connecting to PostgreSQL (0 RDS on dup!).
@@ -3197,7 +3221,7 @@ def main(
             guard = (
                 schedule_guard_factory(schedule_name)
                 if schedule_guard_factory is not None
-                else (ScheduleGuard(schedule_name, region=region, exposed=exposed, log=lambda l: print(l, flush=True)) if schedule_name else None)
+                else (ScheduleGuard(schedule_name, region=region, exposed=exposed, log=safe_log) if schedule_name else None)
             )
             guard_built = True
         return guard
@@ -3261,9 +3285,8 @@ def main(
             ambiguous_claim = True
             confirmed_claimant = None
             lease_deadline = time.monotonic() + rollover_claim_ext_s
-            print(
-                f"live owner={owner} outcome=rollover_claim_wait_extended reason=ambiguous_clear error={type(clear_err).__name__} extend_s={int(round(rollover_claim_ext_s))}",
-                flush=True,
+            safe_log(
+                f"live owner={owner} outcome=rollover_claim_wait_extended reason=ambiguous_clear error={type(clear_err).__name__} extend_s={int(round(rollover_claim_ext_s))}"
             )
             return True
         if cleared is False and hasattr(store, "get_rollover_ready"):
@@ -3281,9 +3304,8 @@ def main(
                 confirmed_claimant = None if ambiguous_claim else cur_ready.get("claimed_by")
                 lease_deadline = time.monotonic() + rollover_claim_ext_s
                 inc = confirmed_claimant or "unknown"
-                print(
-                    f"live owner={owner} outcome=rollover_claim_wait_extended incumbent={inc} extend_s={int(round(rollover_claim_ext_s))}",
-                    flush=True,
+                safe_log(
+                    f"live owner={owner} outcome=rollover_claim_wait_extended incumbent={inc} extend_s={int(round(rollover_claim_ext_s))}"
                 )
                 return True
         return False
@@ -3314,6 +3336,7 @@ def main(
                     )
             if not confirmed_free:
                 last_lease_err = rel_err
+                safe_log(f"live owner={owner} outcome=rollover_lease_unresolved error={type(rel_err).__name__}")
 
     try:
         while not stop_requested[0]:
@@ -3331,7 +3354,7 @@ def main(
                     own_td = guard._initial_td_id
                 if guard_reason in _CONFIRMED_ROLLOVER_STOP_REASONS:
                     rollover_guard_stop = guard_reason
-                    print(f"live owner={owner} outcome=rollover_aborted reason={guard_reason}", flush=True)
+                    safe_log(f"live owner={owner} outcome=rollover_aborted reason={guard_reason}")
                     break
                 if guard_reason:
                     _reset_guard_transient(guard)
@@ -3346,7 +3369,7 @@ def main(
                     obs_td = guard.last_observed_td_id
                     if own_td and obs_td and own_td != obs_td:
                         rollover_guard_stop = "task_def_changed"
-                        print(f"live owner={owner} outcome=rollover_aborted reason=task_def_changed", flush=True)
+                        safe_log(f"live owner={owner} outcome=rollover_aborted reason=task_def_changed")
                         break
                     if not own_td or not obs_td:
                         if hasattr(guard, "_last_check"):
@@ -3390,7 +3413,7 @@ def main(
                                         expires_at=valid_until,
                                     )
                         except Exception as err:
-                            print(f"live owner={owner} outcome=rollover_ready_signal_error error={type(err).__name__}", flush=True)
+                            safe_log(f"live owner={owner} outcome=rollover_ready_signal_error error={type(err).__name__}")
                     elif extended_for_claim and not ambiguous_claim and confirmed_claimant and hasattr(store, "refresh_rollover_claim"):
                         try:
                             try:
@@ -3409,7 +3432,7 @@ def main(
                                     expires_at=exp_at,
                                 )
                         except Exception as err:
-                            print(f"live owner={owner} outcome=rollover_claim_refresh_error error={type(err).__name__}", flush=True)
+                            safe_log(f"live owner={owner} outcome=rollover_claim_refresh_error error={type(err).__name__}")
             lease_until_req = (start_now + LEASE).timestamp()
             if wait_rollover:
                 # R7-P1-4(c) / R8-P1-6 / R10-P1-5: transient store error on lease() records last_lease_err; an ordinary
@@ -3418,7 +3441,7 @@ def main(
                     got_lease = bool(store.lease(INGESTOR, owner, lease_until_req, start_now.timestamp()))
                 except Exception as err:
                     last_lease_err = err
-                    print(f"live owner={owner} outcome=rollover_lease_error error={type(err).__name__}", flush=True)
+                    safe_log(f"live owner={owner} outcome=rollover_lease_error error={type(err).__name__}")
                     got_lease = False
             else:
                 got_lease = bool(store.lease(INGESTOR, owner, lease_until_req, start_now.timestamp()))
@@ -3511,15 +3534,21 @@ def main(
                             ):
                                 last_lease_err = None
                 if not leased and last_lease_err is not None:
-                    print(
-                        f"live owner={owner} outcome=rollover_lease_unresolved error={type(last_lease_err).__name__}",
-                        flush=True,
+                    safe_log(
+                        f"live owner={owner} outcome=rollover_lease_unresolved error={type(last_lease_err).__name__}"
                     )
         # R15-P2-1 / R15-R2-P2-B: immediately AFTER store.lease() succeeds in wait_rollover, force a fresh guard recheck
         # (guarded by ownership cleanup in finally if guard.check() raises, resampling stop_requested[0] immediately after
         # guard.check(), and verifying actual granted_lease_until > _now()) before clearing readiness or starting DB init!
         if wait_rollover and leased and guard is not None and getattr(guard, "schedule_name", True):
-            post_lease_deadline = min(lease_deadline, time.monotonic() + LEASE_RENEW_INTERVAL)
+            # PL-59: Compute post_lease_deadline fresh from the newly granted lease lifetime rather than clipping
+            # against the already-elapsed pre-lease wait deadline (monotonically preserving a 5 s pre-expiry margin).
+            if granted_lease_until is not None:
+                rem_lease_s = max(0.0, granted_lease_until - _now().timestamp())
+                post_budget_s = min(LEASE_RENEW_INTERVAL, max(0.0, rem_lease_s - 5.0))
+            else:
+                post_budget_s = LEASE_RENEW_INTERVAL
+            post_lease_deadline = time.monotonic() + max(0.0, post_budget_s)
             post_lease_confirmed = False
             try:
                 while True:
@@ -3528,7 +3557,7 @@ def main(
                         break
                     if granted_lease_until is not None and _now().timestamp() >= granted_lease_until:
                         rollover_guard_stop = "rollover_post_lease_expired"
-                        print(f"live owner={owner} outcome=rollover_aborted_post_lease reason={rollover_guard_stop}", flush=True)
+                        safe_log(f"live owner={owner} outcome=rollover_aborted_post_lease reason={rollover_guard_stop}")
                         break
                     if hasattr(guard, "_last_check"):
                         guard._last_check = None
@@ -3538,13 +3567,13 @@ def main(
                         break
                     if granted_lease_until is not None and _now().timestamp() >= granted_lease_until:
                         rollover_guard_stop = "rollover_post_lease_expired"
-                        print(f"live owner={owner} outcome=rollover_aborted_post_lease reason={rollover_guard_stop}", flush=True)
+                        safe_log(f"live owner={owner} outcome=rollover_aborted_post_lease reason={rollover_guard_stop}")
                         break
                     if hasattr(guard, "_initial_td_id") and guard._initial_td_id:
                         own_td = guard._initial_td_id
                     if post_reason in _CONFIRMED_ROLLOVER_STOP_REASONS:
                         rollover_guard_stop = post_reason
-                        print(f"live owner={owner} outcome=rollover_aborted_post_lease reason={post_reason}", flush=True)
+                        safe_log(f"live owner={owner} outcome=rollover_aborted_post_lease reason={post_reason}")
                         break
                     fresh_ok = getattr(guard, "_last_check_fresh", True)
                     if not post_reason and fresh_ok:
@@ -3555,7 +3584,7 @@ def main(
                                 break
                             if own_td and obs_td and own_td != obs_td:
                                 rollover_guard_stop = "task_def_changed"
-                                print(f"live owner={owner} outcome=rollover_aborted_post_lease reason=task_def_changed", flush=True)
+                                safe_log(f"live owner={owner} outcome=rollover_aborted_post_lease reason=task_def_changed")
                                 break
                         else:
                             post_lease_confirmed = True
@@ -3564,7 +3593,7 @@ def main(
                         _reset_guard_transient(guard)
                     if time.monotonic() >= post_lease_deadline:
                         rollover_guard_stop = post_reason or "rollover_post_lease_unconfirmed"
-                        print(f"live owner={owner} outcome=rollover_aborted_post_lease reason={rollover_guard_stop}", flush=True)
+                        safe_log(f"live owner={owner} outcome=rollover_aborted_post_lease reason={rollover_guard_stop}")
                         break
                     time.sleep(min(rollover_poll_s, max(0.0, post_lease_deadline - time.monotonic())))
             finally:
@@ -3588,8 +3617,8 @@ def main(
         if wait_rollover and rollover_guard_stop:
             return 0
         if wait_rollover and not stop_requested[0]:
-            print(f"live owner={owner} outcome=rollover_wait_timeout waited_s={int(time.monotonic() - rollover_started)}", flush=True)
-        print(f"live owner={owner} outcome=another-ingestor-runs", flush=True)
+            safe_log(f"live owner={owner} outcome=rollover_wait_timeout waited_s={int(time.monotonic() - rollover_started)}")
+        safe_log(f"live owner={owner} outcome=another-ingestor-runs")
         return 0
     if wait_rollover:
         # R3-P2-5b / R4-P2-5: inspect atomic prior lease returned by lease() (ReturnValues="ALL_OLD"),
@@ -3602,15 +3631,15 @@ def main(
                 prev_released_at = float(rel)
         if prev_released_at is not None and acquired_now.timestamp() >= prev_released_at:
             gap_s = max(0.0, acquired_now.timestamp() - prev_released_at)
-            print(f"live owner={owner} outcome=rollover_acquired gap_s={gap_s:.2f}", flush=True)
+            safe_log(f"live owner={owner} outcome=rollover_acquired gap_s={gap_s:.2f}")
             _emit_live_emf(
                 {"RolloverGapSeconds": (round(gap_s, 3), "Seconds")},
                 acquired_now,
-                log=lambda line: print(line, flush=True),
+                log=safe_log,
                 env=environ,
             )
         else:
-            print(f"live owner={owner} outcome=rollover_acquired gap_s=unknown", flush=True)
+            safe_log(f"live owner={owner} outcome=rollover_acquired gap_s=unknown")
 
     adapter = None
     conn = None
@@ -3636,7 +3665,7 @@ def main(
         def _on_broadcast_published(match, committed_at, broadcast_at):
             if committed_at is not None and broadcast_at is not None:
                 b_ms = max(0, round((broadcast_at - committed_at).total_seconds() * 1000))
-                _emit_live_emf({"CommitToBroadcastMs": (b_ms, "Milliseconds")}, broadcast_at, log=lambda l: print(l, flush=True), env=environ)
+                _emit_live_emf({"CommitToBroadcastMs": (b_ms, "Milliseconds")}, broadcast_at, log=safe_log, env=environ)
 
         if publisher_factory is not None:
             publisher = publisher_factory()
@@ -3644,7 +3673,7 @@ def main(
             publisher = AppSyncPublisher(
                 environ["V2_LIVE_EVENTS_HTTP"],
                 region,
-                log=lambda l: print(l, flush=True),
+                log=safe_log,
                 async_mode=True,
                 on_published=_on_broadcast_published,
                 should_stop=lambda: stop_requested[0] or (ingestor is not None and bool(ingestor.stop_reason)),
@@ -3678,7 +3707,7 @@ def main(
                             adapter,
                             store,
                             publisher,
-                            log=lambda line: print(line, flush=True),
+                            log=safe_log,
                             owner=owner,
                             schedule_guard=guard,
                             stop=lambda: stop_requested[0],
@@ -3697,19 +3726,19 @@ def main(
                     # a stream that ends or fails starts the next round at once.
                     ingestor.idle(ingestor.next_sleep_seconds(args.interval), stop=lambda: stop_requested[0])
             except AuthFailedError as err:
-                print(f"live owner={owner} outcome=auth_failed code={err.code}", flush=True)
+                safe_log(f"live owner={owner} outcome=auth_failed code={err.code}")
                 exit_code = 3
                 break
             except LeaseLostError:
                 stop_requested[0] = True
                 if ingestor is not None:
                     ingestor.stop_reason = "lease_lost"
-                print(f"live owner={owner} outcome=lease_lost", flush=True)
+                safe_log(f"live owner={owner} outcome=lease_lost")
                 exit_code = 0
                 break
             except psycopg.errors.QueryCanceled as err:
                 # 5s statement_timeout cancels only the slow query; preserve healthy DB connection (Fable P0-1)!
-                print(f"live owner={owner} outcome=db_query_timeout error={type(err).__name__}", flush=True)
+                safe_log(f"live owner={owner} outcome=db_query_timeout error={type(err).__name__}")
                 if conn is not None and getattr(conn, "closed", False):
                     conn = None
                 time.sleep(min(2.0, args.interval))
@@ -3721,7 +3750,7 @@ def main(
                     store_err_since = now_mono
                 elapsed = now_mono - store_err_since
                 err_code = getattr(err, "response", {}).get("Error", {}).get("Code") if hasattr(err, "response") else type(err).__name__
-                print(f"live owner={owner} outcome=store_transient_error code={err_code} elapsed_s={int(elapsed)}", flush=True)
+                safe_log(f"live owner={owner} outcome=store_transient_error code={err_code} elapsed_s={int(elapsed)}")
                 if adapter is not None and hasattr(adapter, "pause_streams"):
                     adapter.pause_streams(reason="store_unavailable")
                     if getattr(adapter, "auth_failed", False):
@@ -3730,18 +3759,19 @@ def main(
                 if ingestor is not None:
                     ingestor._clear_caches()
                 if elapsed >= DB_RECONNECT_MAX_SECONDS:
+                    safe_log(f"live owner={owner} outcome=ddb_unavailable_exhausted code={err_code} elapsed_s={int(elapsed)}")
                     exit_code = 1
                     break
                 rn_store = _now()
                 if ingestor is not None:
                     if ingestor._should_stop(rn_store):
                         stop_requested[0] = True
-                        print(f"live owner={owner} outcome=stopped reason={ingestor.stop_reason}", flush=True)
+                        safe_log(f"live owner={owner} outcome=stopped reason={ingestor.stop_reason}")
                         exit_code = 0
                         break
                 elif guard is not None and guard.check(rn_store):
                     stop_requested[0] = True
-                    print(f"live owner={owner} outcome=stopped reason=schedule_guard", flush=True)
+                    safe_log(f"live owner={owner} outcome=stopped reason=schedule_guard")
                     exit_code = 0
                     break
                 time.sleep(min(5.0, max(1.0, args.interval)))
@@ -3752,10 +3782,10 @@ def main(
                     disconnect_since = now_mono
                 elapsed = now_mono - disconnect_since
                 if elapsed >= DB_RECONNECT_MAX_SECONDS:
-                    print(f"live owner={owner} outcome=db_reconnect_exhausted error={type(err).__name__}", flush=True)
+                    safe_log(f"live owner={owner} outcome=db_reconnect_exhausted error={type(err).__name__}")
                     exit_code = 1
                     break
-                print(f"live owner={owner} outcome=db_reconnecting elapsed_s={int(elapsed)}", flush=True)
+                safe_log(f"live owner={owner} outcome=db_reconnecting elapsed_s={int(elapsed)}")
                 if adapter is not None and hasattr(adapter, "pause_streams"):
                     adapter.pause_streams(reason="db_unavailable")
                     if getattr(adapter, "auth_failed", False):
@@ -3780,12 +3810,13 @@ def main(
                         store_err_since = now_mono
                     store_elapsed = now_mono - store_err_since
                     err_code = getattr(store_err, "response", {}).get("Error", {}).get("Code") if hasattr(store_err, "response") else type(store_err).__name__
-                    print(f"live owner={owner} outcome=store_transient_error code={err_code} elapsed_s={int(store_elapsed)}", flush=True)
+                    safe_log(f"live owner={owner} outcome=store_transient_error code={err_code} elapsed_s={int(store_elapsed)}")
                     lease_needs_reconfirm = True
                     if ingestor is not None:
                         ingestor._clear_caches()
                         ingestor._last_lease_at = None
                     if store_elapsed >= DB_RECONNECT_MAX_SECONDS:
+                        safe_log(f"live owner={owner} outcome=ddb_unavailable_exhausted code={err_code} elapsed_s={int(store_elapsed)}")
                         exit_code = 1
                         break
                 else:
@@ -3795,7 +3826,7 @@ def main(
                         stop_requested[0] = True
                         if ingestor is not None:
                             ingestor.stop_reason = "lease_lost"
-                        print(f"live owner={owner} outcome=lease_lost", flush=True)
+                        safe_log(f"live owner={owner} outcome=lease_lost")
                         exit_code = 0
                         break
                     if ingestor is not None:
@@ -3803,22 +3834,22 @@ def main(
                 if ingestor is not None:
                     if ingestor._should_stop(rn):
                         stop_requested[0] = True
-                        print(f"live owner={owner} outcome=stopped reason={ingestor.stop_reason}", flush=True)
+                        safe_log(f"live owner={owner} outcome=stopped reason={ingestor.stop_reason}")
                         exit_code = 0
                         break
                 elif guard is not None and guard.check(rn):
                     stop_requested[0] = True
-                    print(f"live owner={owner} outcome=stopped reason=schedule_guard", flush=True)
+                    safe_log(f"live owner={owner} outcome=stopped reason=schedule_guard")
                     exit_code = 0
                     break
                 time.sleep(min(10.0, max(2.0, elapsed / 4.0)))
                 continue
 
             if ingestor.stop_reason:
-                print(f"live owner={owner} outcome=stopped reason={ingestor.stop_reason}", flush=True)
+                safe_log(f"live owner={owner} outcome=stopped reason={ingestor.stop_reason}")
                 break
             if args.once or (args.until_idle and not busy):
-                print(f"live owner={owner} outcome=stopped", flush=True)
+                safe_log(f"live owner={owner} outcome=stopped")
                 break
     finally:
         if publisher is not None and hasattr(publisher, "close"):
@@ -3836,7 +3867,7 @@ def main(
             exit_code = 3
         # Astra P1-03: hold lease#ingestor (up to 60s TTL) if an account quota embargo could NOT be persisted to DynamoDB!
         if getattr(adapter, "has_unpersisted_embargo", False):
-            print(f"live owner={owner} outcome=quota_embargo_unpersisted", flush=True)
+            safe_log(f"live owner={owner} outcome=quota_embargo_unpersisted")
         else:
             if ingestor is not None:
                 ingestor.release_match_leases()
@@ -3863,9 +3894,8 @@ def main(
                             and float(cur_lease.get("lease_until") or 0) > _now().timestamp()
                         )
                 if not confirmed_free:
-                    print(
-                        f"live owner={owner} outcome=lease_release_unresolved error={type(release_err).__name__}",
-                        flush=True,
+                    safe_log(
+                        f"live owner={owner} outcome=lease_release_unresolved error={type(release_err).__name__}"
                     )
                     if exit_code == 0:
                         exit_code = 1

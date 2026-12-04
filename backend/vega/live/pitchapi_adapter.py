@@ -30,12 +30,14 @@ import time
 import psycopg
 
 from .. import normalize as vega_normalize
+from .. import power as _power_mod
 from .. import scope
 from ..normalize import NormalizationError
 from ..pitchapi import STREAM_READ_TIMEOUT, PitchClient, PitchError
 from ..sources import normalize as normalize_name
 from . import link
 from .model import Event, Fixture, LiveAdapter, LiveError, Snapshot, TeamStats
+from .store import safe_log
 from .stream import StreamMailbox, StreamSlot, run_stream
 
 _UNSET = object()
@@ -87,6 +89,8 @@ STREAM_FAST_DROP_LIFETIME = timedelta(seconds=30)
 STREAM_CONSEC_ERROR_THRESHOLD = 5
 _ELITE_COMPETITION_KEYS = frozenset(("l_0bfbkO", "l_38d9HA", "l_2WZ2tt"))
 _BIG_FIVE_COUNTRIES = frozenset(("ENG", "ESP", "ITA", "GER", "DEU", "FRA"))
+_POWER_TIERS = getattr(_power_mod, "TIERS", {})
+_WOMEN_COMPETITION_KEYS = getattr(_power_mod, "WOMEN", frozenset())
 STREAM_REQUIRED_KEYS = (
     "match_id", "status", "live", "score_home", "score_away", "home_team", "away_team",
     "events", "stats", "fetched_at", "age_seconds", "stale",
@@ -781,7 +785,7 @@ class PitchApiLiveAdapter(LiveAdapter):
         self.conn = conn
         self.store = store
         self.clock = clock
-        self.log = log
+        self.log = safe_log if log is print else log
         self._stop = stop
         raw_poll = poll_interval if poll_interval is not None else os.environ.get("V2_LIVE_POLL_INTERVAL", DEFAULT_POLL_INTERVAL)
         raw_rpm = max_rpm if max_rpm is not None else os.environ.get("V2_LIVE_MAX_RPM", DEFAULT_MAX_RPM)
@@ -1109,7 +1113,7 @@ class PitchApiLiveAdapter(LiveAdapter):
         if clock is not None:
             self.clock = clock
         if log is not None:
-            self.log = log
+            self.log = safe_log if log is print else log
 
     def close(self, drain_timeout=3.0):
         """Stop new admissions, boundedly drain started in-flight futures for quota/auth outcomes, and ALWAYS flush pending embargoes (Astra P1-03 / Claude R4 P2-7)."""
@@ -2221,15 +2225,16 @@ class PitchApiLiveAdapter(LiveAdapter):
                     self.log(f"live provider=pitchapi fixture={key} outcome=daily_quota_expired")
                     return None
 
-            # R13-P1-1: Record telemetry ONLY when active & NOT superseded; NEVER synthesize fake provider_reset_at
-            # from Retry-After — provider_remaining_until caps admission while keeping provider_reset_at strictly for X-Quota-Reset!
+            # R13-P1-1 / PL-58: Record telemetry ONLY when active & NOT superseded; NEVER synthesize fake
+            # provider_reset_at or provider_remaining_until from a fallback UTC midnight target when both
+            # X-Quota-Reset and Retry-After are absent (preserves _sync_quota_headers acct_read_ok fail-closed guard).
             q_rem = quota.get("remaining") if isinstance(quota, dict) else None
             q_rem_exhausted = (
                 isinstance(q_rem, (int, float))
                 and not isinstance(q_rem, bool)
                 and q_rem <= self.quota_reserve
             )
-            rem_until_ts = target.timestamp() if (q_reset_s is None and q_rem_exhausted) else None
+            rem_until_ts = target.timestamp() if (q_reset_s is None and has_explicit_retry and q_rem_exhausted) else None
             if newer_capped_until is not None and newer_capped_until <= target.timestamp() and (rem_until_ts is None or newer_capped_until < rem_until_ts):
                 rem_until_ts = newer_capped_until
             recorded = self._sync_quota_headers(
@@ -2777,13 +2782,20 @@ class PitchApiLiveAdapter(LiveAdapter):
         return 2
 
     def _stream_comp_tier(self, state):
-        """0 = UCL/UEL/UECL/International, 1 = Big-5 top flights, 2 = other tier-1, 3 = lower/unknown (PL-50)."""
+        """0 = UCL/UEL/UECL/International, 1 = Big-5 top flights, 2 = other tier-1 & Big-5 cups, 3 = lower/unknown (PL-50, PL-55)."""
         comp_key = state.get("competition_key")
         comp_kind = state.get("competition_kind")
         comp_country = (state.get("competition_country") or "").upper()
         comp_tier = state.get("competition_tier")
         if comp_key in _ELITE_COMPETITION_KEYS or comp_kind == "international":
             return 0
+        # PL-55: domestic PitchAPI leagues store core.competitions.tier = NULL (and vega_collect has no agg.* access);
+        # resolve effective tier from the authoritative power.TIERS / power.WOMEN catalog when tier is NULL.
+        if comp_tier is None and comp_key and comp_kind in (None, "league"):
+            if comp_key in _WOMEN_COMPETITION_KEYS:
+                comp_tier = 2
+            else:
+                comp_tier = _POWER_TIERS.get(comp_key, 1)
         if comp_country in _BIG_FIVE_COUNTRIES and comp_tier == 1 and comp_kind in (None, "league"):
             return 1
         if comp_tier == 1 or (comp_country in _BIG_FIVE_COUNTRIES and comp_kind == "cup"):
@@ -3520,8 +3532,12 @@ class PitchApiLiveAdapter(LiveAdapter):
         }
 
     def _stop_streams(self):
-        """Abort every stream and join the readers within STREAM_JOIN_SECONDS. Returns unresolved opens after join (PL-43)."""
+        """Abort every stream and join the readers within STREAM_JOIN_SECONDS. Returns unresolved opens after join (PL-43, PL-61)."""
         connecting_sids = {slot.sid for slot in self._streams.values() if slot.state == "connecting"}
+        open_threads = {
+            slot.thread for slot in self._streams.values()
+            if slot.state != "connecting" and getattr(slot, "thread", None) is not None
+        }
         slots = list(self._streams.values())
         self._streams.clear()
         for slot in slots:
@@ -3540,5 +3556,26 @@ class PitchApiLiveAdapter(LiveAdapter):
                     self._stream_control(slot, kind, info, self.clock())
                 except AuthFailedError:
                     self.auth_failed = True
-        unresolved = sum(1 for sid in connecting_sids if sid not in resolved_sids) if self._stream_threads else 0
-        return max(unresolved, len(self._stream_threads))
+        for sid in resolved_sids:
+            self._unacked_stream_opens.pop(sid, None)
+        alive_threads = set(self._stream_threads)
+        # PL-61: Only count alive threads whose HTTP open handshake is still unresolved (connecting / unacked);
+        # never penalize an already-open stream thread with a false 10 s global embargo.
+        unacked_alive = {
+            sid for sid, th in list(self._unacked_stream_opens.items())
+            if th is not None and th in alive_threads and sid not in resolved_sids
+        }
+        for sid, th in list(self._unacked_stream_opens.items()):
+            if th is None or not th.is_alive():
+                self._unacked_stream_opens.pop(sid, None)
+        unresolved_connecting = {
+            sid for sid in connecting_sids
+            if sid not in resolved_sids and any(t in alive_threads for t in (getattr(s, "thread", None) for s in slots if s.sid == sid) if t is not None)
+        }
+        untracked_alive = [
+            t for t in self._stream_threads
+            if t not in open_threads and t not in self._unacked_stream_opens.values()
+        ]
+        if connecting_sids and not unresolved_connecting and untracked_alive:
+            unresolved_connecting = {sid for sid in connecting_sids if sid not in resolved_sids}
+        return len(unacked_alive | unresolved_connecting)

@@ -492,3 +492,18 @@ test("GH204-b: the read API's request line names the route as the edge function 
     assert.equal(lines[0].route, family(event(path)).logged, path);
   }
 });
+
+test("PL-63b (F15): routeFamily matches EdgeFamily on 7..10-digit synthetic v-IDs", async () => {
+  const { routeFamily } = await import("../src/route-family.mjs");
+  const edge = load();
+  for (const [path, expected] of [
+    ["/live/matches/m_v1234567", "live.matches.id"],
+    ["/live/matches/m_v12345678", "live.matches.id"],
+    ["/live/matches/m_v1234567890", "live.matches.id"],
+    ["/api/matches/m_v12345678", "matches.id"],
+    ["/api/players/p_v123456789/style", "players.id.style"],
+  ]) {
+    assert.equal(routeFamily(path), expected, `routeFamily(${path})`);
+    assert.equal(edge(event(path)).logged, expected, `EdgeFamily(${path})`);
+  }
+});

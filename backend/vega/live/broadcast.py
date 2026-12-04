@@ -23,6 +23,8 @@ import urllib.request
 
 import urllib3
 
+from .store import safe_log
+
 # Keep safely below AWS AppSync Events' 240 KB per-event hard limit.
 MAX_EVENT_BYTES = 200 * 1024
 DEFAULT_PUBLISH_TIMEOUT = 4.0
@@ -66,7 +68,7 @@ class AppSyncPublisher:
         region,
         session=None,
         opener=None,
-        log=print,
+        log=safe_log,
         *,
         scheme="https",
         timeout=DEFAULT_PUBLISH_TIMEOUT,
@@ -83,7 +85,7 @@ class AppSyncPublisher:
         self.region = region
         self.session = session or boto3.Session()
         self.opener = opener
-        self.log = log
+        self.log = safe_log if log is print else log
         self.timeout = float(timeout)
         self.connect_timeout = float(connect_timeout)
         self.async_mode = bool(async_mode)
