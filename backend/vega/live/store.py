@@ -111,13 +111,44 @@ def _quota_block_until(utc_day, item):
     return reset_at
 
 
-def _merge_handoff_funnel_doc(existing, key, provider, utc_day, match, *, eligible, compared, matched, mismatched, skipped_reasons, mismatch_count, resolved_count, now):
+def _merge_handoff_funnel_doc(
+    existing,
+    key,
+    provider,
+    utc_day,
+    match,
+    *,
+    eligible,
+    compared,
+    matched,
+    mismatched,
+    skipped_reasons,
+    mismatch_count,
+    resolved_count,
+    now,
+    check_seq=None,
+    resolved_by_seq=None,
+):
     prev = dict(existing) if isinstance(existing, dict) else {}
     by_match = dict(prev.get("by_match") or {})
     prev_entry = by_match.get(match) if isinstance(by_match.get(match), dict) else {}
-    # Preserve cumulative resolved_count across successive checks on the same match.
-    cum_resolved = int(prev_entry.get("resolved_count", 0) or 0) + int(resolved_count or 0)
-    by_match[match] = {
+    prev_seq = int(prev_entry.get("check_seq", 0) or 0)
+    # Preserve cumulative resolved_count across successive checks without double-counting retries (PL-54).
+    if isinstance(resolved_by_seq, dict) and resolved_by_seq:
+        delta_resolved = sum(int(cnt or 0) for seq_k, cnt in resolved_by_seq.items() if int(seq_k) > prev_seq)
+        seq_values = [prev_seq, *(int(seq_k) for seq_k in resolved_by_seq.keys())]
+        if check_seq is not None:
+            seq_values.append(int(check_seq))
+        next_seq = max(seq_values)
+    elif check_seq is not None:
+        cur_seq = int(check_seq)
+        delta_resolved = 0 if cur_seq <= prev_seq else int(resolved_count or 0)
+        next_seq = max(prev_seq, cur_seq)
+    else:
+        delta_resolved = int(resolved_count or 0)
+        next_seq = prev_seq
+    cum_resolved = int(prev_entry.get("resolved_count", 0) or 0) + delta_resolved
+    entry = {
         "eligible": bool(eligible),
         "compared": bool(compared),
         "matched": bool(matched),
@@ -127,6 +158,9 @@ def _merge_handoff_funnel_doc(existing, key, provider, utc_day, match, *, eligib
         "resolved_count": cum_resolved,
         "at": int(now),
     }
+    if next_seq > 0:
+        entry["check_seq"] = next_seq
+    by_match[match] = entry
     # Bound by_match size safely well under DynamoDB's 380 KB item cap (drop oldest matches if ever > 1500/day).
     if len(by_match) > 1500:
         oldest = sorted(by_match.items(), key=lambda kv: int(kv[1].get("at", 0)))[: len(by_match) - 1500]
@@ -186,6 +220,19 @@ def _plain(value):
         return sorted(_plain(v) for v in value)
     if isinstance(value, dict):
         return {k: _plain(v) for k, v in value.items()}
+    return value
+
+
+def _ddb_value(value):
+    """Recursively normalize Python floats to Decimal for boto3 DynamoDB TypeSerializer (PR #375 Codex P1)."""
+    if isinstance(value, float):
+        return Decimal(str(value))
+    if isinstance(value, dict):
+        return {k: _ddb_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_ddb_value(v) for v in value]
+    if isinstance(value, set):
+        return {_ddb_value(v) for v in value}
     return value
 
 
@@ -914,6 +961,8 @@ class MemoryStore:
         mismatch_count=0,
         resolved_count=0,
         now=None,
+        check_seq=None,
+        resolved_by_seq=None,
     ):
         key = f"{HANDOFF_AUDIT_PREFIX}{provider}#{utc_day}"
         now_ts = int(time.time() if now is None else now)
@@ -931,6 +980,8 @@ class MemoryStore:
             mismatch_count=mismatch_count,
             resolved_count=resolved_count,
             now=now_ts,
+            check_seq=check_seq,
+            resolved_by_seq=resolved_by_seq,
         )
         self.tables[STATE][key] = doc
         return dict(doc)
@@ -953,7 +1004,7 @@ class DynamoStore:
         self.last_prior_lease = None
 
     def _item(self, item):
-        return {k: self._to.serialize(Decimal(str(v)) if isinstance(v, float) else v) for k, v in item.items() if v is not None}
+        return {k: self._to.serialize(_ddb_value(v)) for k, v in item.items() if v is not None}
 
     def _plain(self, item):
         return _plain({k: self._from.deserialize(v) for k, v in item.items()})
@@ -1110,7 +1161,7 @@ class DynamoStore:
             else:
                 vk = f":w{idx}"
                 sets.append(f"{nk} = {vk}")
-                vals[vk] = self._to.serialize(Decimal(str(v)) if isinstance(v, float) else v)
+                vals[vk] = self._to.serialize(_ddb_value(v))
         if prev_revision is not None:
             extra_conds.append("revision = :prev_rev")
             vals[":prev_rev"] = {"N": str(int(prev_revision))}
@@ -2381,6 +2432,8 @@ class DynamoStore:
         mismatch_count=0,
         resolved_count=0,
         now=None,
+        check_seq=None,
+        resolved_by_seq=None,
     ):
         from botocore.exceptions import ClientError
 
@@ -2403,6 +2456,8 @@ class DynamoStore:
                 mismatch_count=mismatch_count,
                 resolved_count=resolved_count,
                 now=now_ts,
+                check_seq=check_seq,
+                resolved_by_seq=resolved_by_seq,
             )
             args = {"TableName": self.names[STATE], "Item": self._item(doc)}
             if prev_rev is None:

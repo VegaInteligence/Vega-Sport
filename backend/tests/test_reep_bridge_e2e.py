@@ -180,11 +180,14 @@ def _build_reep_release_dir(
 class ReepBridgeE2ETest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from template_base import fresh
+        from template_base import fresh, is_disposable_local_dsn
 
-        target = urlparse(DSN)
-        if target.hostname not in ("localhost", "127.0.0.1", "::1") or not target.path.startswith("/vega_v2_"):
-            raise RuntimeError("Disposable local vega_v2_* database required")
+        if not is_disposable_local_dsn(
+            DSN,
+            exact=("vega_v2_pannadata_e2e",),
+            prefixes=("vega_v2_reep_", "vega_v2_panna_", "vega_v2_tc_"),
+        ):
+            raise RuntimeError("Disposable local Panna/Reep test database required")
         cls.db = fresh(DSN)
 
     @classmethod

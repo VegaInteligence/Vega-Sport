@@ -160,6 +160,9 @@ REFS = {
 # polymorphic entity_id naming a match when entity_type = 'match', registered in ADDED_DEPENDENCIES and guarded by
 # archive_removed_entity_id trigger; PN-55 forbids writing any open_matchday/archive row there, so none of the 35
 # restored Open Matchday matches has a row); zero DDL on core.* and no column of core.matches or agg.power_runs.
+# 199 (GH #374 / VI-197) adds online covering expression index matches_season_utc_day on core.matches and three
+# read-only base-table views (api.home_match_meta, api.home_graded_appearances, api.home_player_names); no new
+# table, no column of core.matches or agg.power_runs.
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
@@ -175,7 +178,7 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "191_site_speed_optimisations.sql", "192_worker_optimisations.sql",
                     "193_player_merges.sql", "194_match_forecast_log.sql", "195_zero_duplicate_redirects.sql",
                     "196_perf_bdd_worker_api.sql", "197_phase2_player_ownership_and_redirects.sql",
-                    "198_reep_link_ledger.sql")
+                    "198_reep_link_ledger.sql", "199_home_read_performance.sql")
 
 
 class Refusal(RuntimeError):

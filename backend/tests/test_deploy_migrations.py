@@ -111,7 +111,10 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # core.player_native_aliases, and historical PitchAPI player/team key resolution in api.internal_id.
          "197_phase2_player_ownership_and_redirects.sql",
          # GH #347 / VI-190 (PN-57..PN-62): online Reep v1 Stage 0 audit ledger ops.reep_links (zero locks on core.*).
-         "198_reep_link_ledger.sql"]
+         "198_reep_link_ledger.sql",
+         # GH #374 / VI-197: UTC-day index on core.matches and lean home read views (home_match_meta,
+         # home_graded_appearances, home_player_names) eliminating /api/read/home?leagues=all 503 timeouts.
+         "199_home_read_performance.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603

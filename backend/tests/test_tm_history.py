@@ -39,7 +39,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 from prerequisites import required  # noqa: E402
 from vega import sources
 from vega.sources import SourceError, http, tm_history
-from template_base import fresh
+from template_base import fresh, is_disposable_local_dsn
 
 try:
     import psycopg
@@ -250,9 +250,8 @@ class PureTest(unittest.TestCase):
 class LoadTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        target = urlparse(DSN)
-        if target.hostname not in ("localhost", "127.0.0.1", "::1") or not target.path.startswith("/vega_v2_"):
-            raise RuntimeError("dedicated local DB vega_v2_tm_history_test required")
+        if not is_disposable_local_dsn(DSN, exact=("vega_v2_tm_history_test",), prefixes=("vega_v2_tm_history_test_", "vega_v2_tc_")):
+            raise RuntimeError("dedicated local disposable DB vega_v2_tm_history_test required")
         cls.db = fresh(DSN)
         x = cls.db.execute
         x("""INSERT INTO core.competitions(id, name) VALUES (1, 'Premier League'), (2, 'LaLiga'), (3, 'Bundesliga'), (4, 'Serie A'),

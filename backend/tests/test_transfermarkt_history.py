@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 from vega import transfermarkt as tm
 from prerequisites import required
-from template_base import fresh
+from template_base import fresh, is_disposable_local_dsn
 
 try:
     import psycopg
@@ -117,9 +117,8 @@ class Base(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        target = urlparse(DSN)
-        if target.hostname not in ("localhost", "127.0.0.1", "::1") or not target.path.startswith("/vega_v2_"):
-            raise RuntimeError("dedicated local sources DB required")
+        if not is_disposable_local_dsn(DSN, exact=("vega_v2_sources_test",), prefixes=("vega_v2_sources_test_", "vega_v2_tc_")):
+            raise RuntimeError("dedicated local disposable sources test DB required")
         cls.db = fresh(DSN)
         x = cls.db.execute
         ENVIRONMENT.setdefault("postgres", x("SELECT version()").fetchone()[0])

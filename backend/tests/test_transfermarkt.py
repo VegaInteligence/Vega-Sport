@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from vega import transfermarkt as tm
-from template_base import fresh
+from template_base import fresh, is_disposable_local_dsn
 
 try:
     import psycopg
@@ -197,9 +197,8 @@ class FakeApi:
 class ReaderTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        target = urlparse(DSN)
-        if target.hostname not in ("localhost", "127.0.0.1", "::1") or not target.path.startswith("/vega_v2_"):
-            raise RuntimeError("dedicated local sources DB required")
+        if not is_disposable_local_dsn(DSN, exact=("vega_v2_sources_test",), prefixes=("vega_v2_sources_test_", "vega_v2_tc_")):
+            raise RuntimeError("dedicated local disposable sources test DB required")
         cls.db = fresh(DSN)
         x = cls.db.execute
         x("INSERT INTO core.countries(code) VALUES ('FRA')")
@@ -683,9 +682,8 @@ class ReserveSearchTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        target = urlparse(DSN)
-        if target.hostname not in ("localhost", "127.0.0.1", "::1") or not target.path.startswith("/vega_v2_"):
-            raise RuntimeError("dedicated local sources DB required")
+        if not is_disposable_local_dsn(DSN, exact=("vega_v2_sources_test",), prefixes=("vega_v2_sources_test_", "vega_v2_tc_")):
+            raise RuntimeError("dedicated local disposable sources test DB required")
         cls.db = fresh(DSN)
         x = cls.db.execute
         x("INSERT INTO core.countries(code) VALUES ('ARG')")

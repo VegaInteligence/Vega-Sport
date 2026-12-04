@@ -843,7 +843,7 @@ def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[
             if touched_keys:
                 tk_params = ([k[0] for k in touched_keys], [k[1] for k in touched_keys], [k[2] for k in touched_keys])
                 conn.execute(
-                    """WITH chk AS (
+                    """WITH RECURSIVE chk AS (
                          SELECT lp.season_id, lp.match_id, lp.team_id
                          FROM unnest(%s::smallint[], %s::integer[], %s::integer[]) AS u(sid, mid, tid)
                          JOIN core.lineup_players lp
@@ -862,6 +862,28 @@ def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[
                                 AND lower(coalesce(d.position, '')) <> 'substitute'
                                 AND (d.sub_on_minute IS NULL OR d.sub_on_minute <= 0)
                             ) = 11
+                       ),
+                       cand_pids AS (
+                         SELECT DISTINCT lp.player_id
+                         FROM chk
+                         JOIN core.lineup_players lp
+                           ON lp.season_id = chk.season_id AND lp.match_id = chk.match_id AND lp.team_id = chk.team_id
+                         WHERE lp.is_starter IS TRUE
+                           AND NOT EXISTS (
+                             SELECT 1 FROM core.opta_lineup_details d
+                             WHERE d.season_id = lp.season_id AND d.match_id = lp.match_id AND d.player_id = lp.player_id
+                           )
+                       ),
+                       alias_tree(root_id, pid) AS (
+                         SELECT player_id, player_id FROM cand_pids
+                         UNION
+                         SELECT t.root_id, p.id FROM core.players p JOIN alias_tree t ON p.merged_into = t.pid
+                       ),
+                       cand_opta_aliases AS (
+                         SELECT DISTINCT t.root_id AS player_id, pi.provider_key
+                         FROM alias_tree t
+                         JOIN core.provider_ids pi
+                           ON pi.entity_type = 'player' AND pi.provider = 'opta' AND pi.entity_id = t.pid
                        )
                        DELETE FROM core.lineup_players lp
                        USING chk
@@ -887,7 +909,18 @@ def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[
                          )
                          AND NOT EXISTS (
                            SELECT 1 FROM core.match_actions ma
-                           WHERE ma.season_id = lp.season_id AND ma.match_id = lp.match_id AND ma.player_id = lp.player_id
+                           WHERE ma.season_id = lp.season_id AND ma.match_id = lp.match_id
+                             AND (
+                               ma.player_id = lp.player_id
+                               OR (
+                                 ma.player_id IS NULL
+                                 AND ma.source_player_key IS NOT NULL
+                                 AND EXISTS (
+                                   SELECT 1 FROM cand_opta_aliases ca
+                                   WHERE ca.player_id = lp.player_id AND ca.provider_key = ma.source_player_key
+                                 )
+                               )
+                             )
                          )
                          AND NOT EXISTS (
                            SELECT 1 FROM core.player_heatmaps hm

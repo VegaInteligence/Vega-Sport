@@ -9727,6 +9727,51 @@ echo "DESC_CALLS=$DESC_CALLS"
         finally:
             os.unlink(feed_path)
 
+    def test_pl52_pr370_codex_flush_pending_embargo_enforces_shared_deadline(self):
+        """PR #370 Codex P2 (4793606436): _flush_pending_embargo must enforce max_wall_seconds across queued entries."""
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.pitchapi import PitchClient
+
+        calls = []
+
+        class SlowEmbargoStore:
+            def record_provider_embargo(self, paused_until, **kwargs):
+                calls.append(paused_until)
+                time.sleep(0.02)
+                return {"provider_paused_until": paused_until}
+
+        ad = PitchApiLiveAdapter(
+            client=PitchClient("pk_test_123456", interval=0, retries=0, transport=lambda *_: (200, {}, b'{"data":{}}')),
+            store=SlowEmbargoStore(),
+            daily_budget=100,
+            log=lambda _: None,
+        )
+        t_now = time.time()
+        ad._pending_embargoes = [
+            {
+                "paused_until": t_now + 60 + i,
+                "remaining": 0,
+                "limit": 100,
+                "reset_at": t_now + 60 + i,
+                "now": t_now,
+                "observed_at": t_now + i * 0.001,
+                "remaining_until": t_now + 60 + i,
+            }
+            for i in range(10)
+        ]
+
+        # 1. Zero budget must stop immediately without performing any writes and retain all 10 entries.
+        ad._flush_pending_embargo(max_attempts=2, retry_sleep=0.0, max_wall_seconds=0.0)
+        self.assertEqual(len(calls), 0, f"PL-52: max_wall_seconds=0 must not perform writes, got {len(calls)}")
+        self.assertEqual(len(ad._pending_embargoes), 10)
+
+        # 2. 10ms shared budget with 20ms writes: after 1st write exceeds 10ms, must stop and retain remaining 9 entries!
+        ad._flush_pending_embargo(max_attempts=2, retry_sleep=0.0, max_wall_seconds=0.01)
+        self.assertEqual(len(calls), 1, f"PL-52: expected shared wall deadline to stop after 1 write, ran {len(calls)}")
+        self.assertEqual(len(ad._pending_embargoes), 9, "PL-52: unprocessed embargoes must be retained in queue")
+        self.assertEqual(ad._pending_embargoes[0]["paused_until"], t_now + 61)
+        ad.close()
+
 
 if __name__ == "__main__":
     unittest.main()

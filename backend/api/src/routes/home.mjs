@@ -148,22 +148,10 @@ const appearanceJson = (keys, pin) => `WITH picked AS MATERIALIZED (
   FROM picked a JOIN api.fixtures fx ON fx.season_id=a.season_id AND fx.match_id=a.match_id
   WHERE ${pin("fx")} AND fx.match_id=ANY(ARRAY(SELECT p.match_id FROM picked p))`;
 
-// The scope's fixtures and its last result, then the displayed week (api.home_period):
-// the start of both reads, so that they show the same week.
-const weekSql = (fixtureScope, fence, instant, archive) => `fixture_source AS MATERIALIZED (
- SELECT f.*,f.kickoff_at explicit_time FROM api.fixtures f WHERE ${fixtureScope}${fence}
-), fixtures AS MATERIALIZED (
- SELECT f.*,coalesce(explicit_time,(f.day+time '12:00') AT TIME ZONE 'UTC') kickoff,
- coalesce((explicit_time AT TIME ZONE 'Europe/Paris')::date,f.day) local_day FROM fixture_source f
-), matches AS MATERIALIZED (
- SELECT f.*,f.home_team_id home_id,f.away_team_id away_id,f.score_home home_score,f.score_away away_score FROM fixtures f
- WHERE f.status='finished' AND ${scoreSql("f.score_home")} AND ${scoreSql("f.score_away")}
-), last_finished AS (
- SELECT kickoff,local_day FROM matches WHERE kickoff<=${instant} ORDER BY kickoff DESC,id LIMIT 1
-), period AS MATERIALIZED (
- SELECT p.* FROM api.home_period(${instant},(SELECT kickoff FROM last_finished),${archive},(SELECT latest_week_days FROM rules)) p
-)`;
-
+// GH #374: /api/read/home never materializes a full season of api.fixtures (22,000+ rows on leagues=all).
+// last_finished reads api.season_finished_matches, windowed blocks read only the period/live UTC-day match IDs
+// via matches_season_utc_day (199_home_read_performance.sql), dirty editions fall back to api.fixtures only when
+// present in api.dirty_editions, and non-windowed metadata uses lean api.home_match_meta.
 export function homeReadQuery(filters, params, now, editions) {
   const values = [],
     b = (value) => bindValue(values, value),
@@ -173,7 +161,6 @@ export function homeReadQuery(filters, params, now, editions) {
     ids = b(editions.ids),
     seasonPin = (alias) => `${alias}.season_id=${season}::smallint`,
     inScope = (alias) => `${seasonPin(alias)} AND ${alias}.competition_season_id=ANY(${ids}::int[])`;
-  const fixtureScope = inScope("f");
   const fence = params.has("generation") ? ` AND EXISTS(SELECT 1 FROM publication WHERE generation=${b(params.get("generation"))})` : "";
   const instant = `${b(new Date(now).toISOString())}::timestamptz`;
   const weight = (alias, home, away) =>
@@ -197,7 +184,40 @@ WITH publication AS MATERIALIZED (${publication}),
 lists AS MATERIALIZED (${LISTS}),
 rules AS MATERIALIZED (SELECT * FROM api.home_rules_v1),
 rules2 AS MATERIALIZED (SELECT * FROM api.home_rules_v2),
-${weekSql(fixtureScope, fence, instant, filters.archive)},
+last_finished AS (
+ SELECT m.kickoff,m.local_day FROM api.season_finished_matches m
+ WHERE ${inScope("m")}${fence} AND m.kickoff<=${instant}
+ ORDER BY m.kickoff DESC,m.match_id LIMIT 1
+), period AS MATERIALIZED (
+ SELECT p.* FROM api.home_period(${instant},(SELECT kickoff FROM last_finished),${filters.archive},(SELECT latest_week_days FROM rules)) p
+), window_bounds AS MATERIALIZED (
+ SELECT p.start_day-2 period_from,least(p.end_day,p.as_of_day)+2 period_to,
+ ${parisToday(instant)}-1 upcoming_from,${parisToday(instant)}+r.upcoming_days+2 upcoming_to,
+ ${parisToday(instant)}-r2.billboard_days_before-1 billboard_from,${parisToday(instant)}+r2.billboard_days_after+1 billboard_to
+ FROM period p CROSS JOIN rules r CROSS JOIN rules2 r2
+), window_match_ids AS MATERIALIZED (
+ SELECT m.match_id FROM api.home_match_meta m
+ WHERE ${inScope("m")}${fence} AND (SELECT period_from FROM window_bounds) IS NOT NULL
+ AND m.status='finished'
+ AND coalesce(m.day,(m.kickoff_at AT TIME ZONE 'UTC')::date) BETWEEN (SELECT period_from FROM window_bounds) AND (SELECT period_to FROM window_bounds)
+ UNION
+ SELECT m.match_id FROM api.home_match_meta m
+ WHERE ${inScope("m")}${fence} AND m.status='not_started'
+ AND coalesce(m.day,(m.kickoff_at AT TIME ZONE 'UTC')::date) BETWEEN (SELECT upcoming_from FROM window_bounds) AND (SELECT upcoming_to FROM window_bounds)
+ UNION
+ SELECT m.match_id FROM api.home_match_meta m
+ WHERE ${inScope("m")}${fence} AND m.status IN ${SHOWN}
+ AND coalesce(m.day,(m.kickoff_at AT TIME ZONE 'UTC')::date) BETWEEN (SELECT billboard_from FROM window_bounds) AND (SELECT billboard_to FROM window_bounds)
+), window_fixtures AS MATERIALIZED (
+ SELECT f.*,f.kickoff_at explicit_time,coalesce(f.kickoff_at,(f.day+time '12:00') AT TIME ZONE 'UTC') kickoff,
+ coalesce((f.kickoff_at AT TIME ZONE 'Europe/Paris')::date,f.day) local_day
+ FROM api.fixtures f WHERE ${seasonPin("f")} AND f.match_id=ANY(ARRAY(SELECT match_id FROM window_match_ids))
+), next_change_kickoffs AS (
+ SELECT coalesce(m.kickoff_at,(m.day+time '12:00') AT TIME ZONE 'UTC') kickoff
+ FROM api.home_match_meta m
+ WHERE ${inScope("m")}${fence}
+ AND coalesce(m.day,(m.kickoff_at AT TIME ZONE 'UTC')::date) BETWEEN ${parisToday(instant)}-2 AND ${parisToday(instant)}+10
+),
 dirty AS MATERIALIZED (
  SELECT competition_season_id FROM api.dirty_editions WHERE competition_season_id=ANY(${ids}::int[])
 ), clean_ranked AS (
@@ -208,11 +228,11 @@ dirty AS MATERIALIZED (
  WHERE ${inScope("e")} AND NOT EXISTS(SELECT 1 FROM dirty d WHERE d.competition_season_id=e.competition_season_id)
  AND (e.league_id=ANY(${simpleLeagues}) OR e.league_id=ANY(${uefa}))${fence}
 ), league_sides AS MATERIALIZED (
- SELECT f.*,s.team_id,s.name,s.image_url,s.gf,s.ga,
+ SELECT f.*,coalesce(f.kickoff_at,(f.day+time '12:00') AT TIME ZONE 'UTC') kickoff,s.team_id,s.name,s.image_url,s.gf,s.ga,
  (f.status='finished' AND ${scoreSql("f.score_home")} AND ${scoreSql("f.score_away")}) scored
- FROM fixtures f CROSS JOIN LATERAL (VALUES(f.home_team_id,f.home_name,f.home_image_url,f.score_home,f.score_away),
+ FROM api.fixtures f CROSS JOIN LATERAL (VALUES(f.home_team_id,f.home_name,f.home_image_url,f.score_home,f.score_away),
  (f.away_team_id,f.away_name,f.away_image_url,f.score_away,f.score_home)) s(team_id,name,image_url,gf,ga)
- WHERE EXISTS(SELECT 1 FROM dirty d WHERE d.competition_season_id=f.competition_season_id)
+ WHERE ${seasonPin("f")} AND f.competition_season_id=ANY(ARRAY(SELECT competition_season_id FROM dirty))${fence}
  AND (f.league_id=ANY(${simpleLeagues}) OR ${leaguePhase("f")}) AND f.home_team_id IS NOT NULL AND f.away_team_id IS NOT NULL AND f.home_team_id<>f.away_team_id
 ), league_teams AS (
  SELECT DISTINCT ON(league_id,team_id) league_id,team_id,name,image_url,count(*) OVER(PARTITION BY league_id,team_id)::int scheduled
@@ -256,11 +276,12 @@ dirty AS MATERIALIZED (
  SELECT t.* FROM table_totals t LEFT JOIN api.competitions c ON c.id=t.league_id
  WHERE t.played>0 AND t.team_count>=4 ORDER BY ${tableOrder("t")} LIMIT 10
 ), weekly AS MATERIALIZED (
- SELECT m.*,${weight("m", "home_id", "away_id")} editorial_weight,
- api.home_weight_v1('showcase',m.league_id,m.home_id,m.away_id,rh.rank,ra.rank,
- EXISTS(SELECT 1 FROM api.match_shots sh WHERE sh.season_id=m.season_id AND sh.match_id=m.match_id),l.clubs,l.top_five) showcase_weight
- FROM matches m CROSS JOIN period p CROSS JOIN lists l LEFT JOIN ranks rh ON rh.team_id=m.home_id LEFT JOIN ranks ra ON ra.team_id=m.away_id
- WHERE m.local_day BETWEEN p.start_day AND p.end_day AND m.local_day<=p.as_of_day
+ SELECT m.*,m.home_team_id home_id,m.away_team_id away_id,m.score_home home_score,m.score_away away_score,
+ ${weight("m", "home_team_id", "away_team_id")} editorial_weight,
+ api.home_weight_v1('showcase',m.league_id,m.home_team_id,m.away_team_id,rh.rank,ra.rank,false,l.clubs,l.top_five) base_showcase_weight
+ FROM window_fixtures m CROSS JOIN period p CROSS JOIN lists l LEFT JOIN ranks rh ON rh.team_id=m.home_team_id LEFT JOIN ranks ra ON ra.team_id=m.away_team_id
+ WHERE m.status='finished' AND ${scoreSql("m.score_home")} AND ${scoreSql("m.score_away")}
+ AND m.local_day BETWEEN p.start_day AND p.end_day AND m.local_day<=p.as_of_day
  AND (m.explicit_time IS NULL OR m.explicit_time<=${instant})
 ), ticker_ordered AS (
  SELECT w.*,dense_rank() OVER(ORDER BY local_day DESC) day_number,
@@ -268,7 +289,9 @@ dirty AS MATERIALIZED (
 ), results AS MATERIALIZED (
  SELECT * FROM ticker_ordered WHERE day_number<=4 AND daily_number<=8
 ), featured AS MATERIALIZED (
- SELECT * FROM weekly ORDER BY showcase_weight DESC,kickoff DESC,id LIMIT 1
+ SELECT w.*,w.base_showcase_weight+coalesce(EXISTS(SELECT 1 FROM api.match_shots sh WHERE ${seasonPin("sh")} AND sh.match_id=w.match_id)::int,0) showcase_weight
+ FROM weekly w WHERE w.base_showcase_weight>=(SELECT max(base_showcase_weight) FROM weekly)-1
+ ORDER BY showcase_weight DESC,w.kickoff DESC,w.id LIMIT 1
 ), biggest_win AS MATERIALIZED (
  SELECT w.*,abs(home_score-away_score) margin,home_score+away_score goals FROM weekly w
  WHERE abs(home_score-away_score)>=3 ORDER BY margin DESC,goals DESC,kickoff DESC,id LIMIT 1
@@ -284,43 +307,54 @@ dirty AS MATERIALIZED (
  CASE WHEN g.grade_minutes>0 THEN 100/(1+power(10,-(g.grade_zm/g.grade_minutes)/4.0)) END grade
  FROM api.home_season_players s LEFT JOIN (
    SELECT e.player_id,sum(e.grade_minutes)::int grade_minutes,sum(e.grade_count)::int grade_count,sum(e.grade_zm) grade_zm
-   FROM api.player_grade_editions e WHERE e.competition_season_id=ANY(${ids}::int[]) GROUP BY e.player_id
+   FROM api.player_grade_editions e WHERE ${seasonPin("e")} AND e.competition_season_id=ANY(${ids}::int[]) GROUP BY e.player_id
  ) g ON g.player_id=s.player_id
- WHERE s.competition_season_id=ANY(${ids}::int[]) AND s.appearances>0
+ WHERE ${seasonPin("s")} AND s.competition_season_id=ANY(${ids}::int[]) AND s.appearances>0
  GROUP BY s.player_id,g.grade_minutes,g.grade_count,g.grade_zm
 ), grade_minimum AS (SELECT greatest(450,round(coalesce(max(minutes),0)*0.4)) graded_min FROM season_players),
 week_apps AS MATERIALIZED (
- -- The week's player rows only (the player of the week, the others, the featured match),
- -- lean (api.home_player_matches, 048); the dates and leagues are the fixtures'.
- SELECT a.season_id,a.match_id,a.player_id,a.team_id,a.team,w.league_id,w.day AS date,w.kickoff_at,a.minutes,a.grade,a.grade_z,a.goals,a.assists,a.xg,a.xa,
- a.player_name AS name,a.image_url,
+ -- The week's graded >=60 min appearances only (api.home_graded_appearances, 199): skips ungraded rows and
+ -- avoids per-row players/teams/assets/match_zeros joins; player names are resolved only on weekly_shortlist.
+ SELECT a.season_id,a.match_id,a.player_id,w.id match_key,w.league_id,a.grade_z,coalesce(a.goals,0) goals,
  row_number() OVER(ORDER BY w.league_id,w.day NULLS LAST,w.kickoff_at NULLS LAST,a.match_id,a.player_id) source_order
- FROM api.home_player_matches a JOIN weekly w ON w.season_id=a.season_id AND w.match_id=a.match_id
- WHERE ${seasonPin("a")} AND a.match_id=ANY(ARRAY(SELECT match_id FROM weekly)) AND a.minutes>=1
-), weekly_performances AS MATERIALIZED (
+ FROM api.home_graded_appearances a JOIN weekly w ON w.season_id=a.season_id AND w.match_id=a.match_id
+ WHERE ${seasonPin("a")} AND a.match_id=ANY(ARRAY(SELECT match_id FROM weekly)) AND a.minutes>=60
+), weekly_performances AS (
  SELECT DISTINCT ON(a.player_id) a.* FROM week_apps a
- WHERE a.minutes>=60 AND a.grade_z IS NOT NULL ORDER BY a.player_id,a.grade_z DESC,a.source_order
+ ORDER BY a.player_id,a.grade_z DESC,a.source_order
+), weekly_shortlist AS MATERIALIZED (
+ SELECT r.season_id,r.match_id,r.player_id,r.match_key,r.league_id,r.grade_z,r.goals,r.source_order,pn.name
+ FROM (
+  SELECT w.*,
+  rank() OVER(ORDER BY (w.league_id=ANY(${topFive}||${uefa})) DESC,w.grade_z DESC,w.goals DESC) potw_rank,
+  rank() OVER(ORDER BY w.grade_z DESC,w.goals DESC) other_rank
+  FROM weekly_performances w
+ ) r JOIN api.home_player_names pn ON pn.player_id=r.player_id
+ WHERE r.potw_rank=1 OR r.other_rank<=10
 ), potw AS MATERIALIZED (
- SELECT * FROM weekly_performances ORDER BY (league_id=ANY(${topFive}||${uefa})) DESC,grade_z DESC,coalesce(goals,0) DESC,${normalizedSql("name")},name COLLATE "C",source_order LIMIT 1
+ SELECT * FROM weekly_shortlist ORDER BY (league_id=ANY(${topFive}||${uefa})) DESC,grade_z DESC,goals DESC,${normalizedSql("name")},name COLLATE "C",source_order LIMIT 1
 ), other_performances AS MATERIALIZED (
- SELECT * FROM weekly_performances WHERE player_id IS DISTINCT FROM (SELECT player_id FROM potw)
- ORDER BY grade_z DESC,coalesce(goals,0) DESC,${normalizedSql("name")},name COLLATE "C",source_order LIMIT 9
+ SELECT * FROM weekly_shortlist WHERE player_id IS DISTINCT FROM (SELECT player_id FROM potw)
+ ORDER BY grade_z DESC,goals DESC,${normalizedSql("name")},name COLLATE "C",source_order LIMIT 9
 ), best_featured AS MATERIALIZED (
- SELECT a.* FROM week_apps a JOIN featured f ON f.season_id=a.season_id AND f.match_id=a.match_id WHERE a.minutes>=60 AND a.grade_z IS NOT NULL ORDER BY a.grade_z DESC,a.source_order LIMIT 1
-), recent_performances AS MATERIALIZED (
- SELECT r.*,row_number() OVER(ORDER BY r.date NULLS LAST,r.kickoff_at NULLS LAST,r.match_id) source_order FROM (
-  SELECT a.season_id,a.match_id,a.player_id,a.grade,f.day AS date,f.kickoff_at FROM api.home_player_matches a
-  JOIN fixtures f ON f.season_id=a.season_id AND f.match_id=a.match_id
-  WHERE ${seasonPin("a")} AND a.player_id=(SELECT player_id FROM potw) AND a.minutes>=1 AND a.grade IS NOT NULL
-  ORDER BY f.day DESC NULLS LAST,f.kickoff_at DESC NULLS LAST,a.match_id DESC LIMIT 6) r
+ SELECT a.* FROM week_apps a JOIN featured f ON f.season_id=a.season_id AND f.match_id=a.match_id ORDER BY a.grade_z DESC,a.source_order LIMIT 1
 ), leader_ids AS MATERIALIZED (
  ${BOARDS.map(([, predicate, order, limit]) => `(SELECT player_id FROM season_players WHERE ${predicate} ORDER BY ${order} LIMIT ${limit})`).join(" UNION ")}
  UNION SELECT player_id FROM potw
-), leader_apps AS MATERIALIZED (
- -- The shown players' matches of the scope, in one read.
- SELECT a.player_id,a.player_name AS name,a.image_url,f.day AS date,f.kickoff_at,a.match_id,a.team_id,a.team,f.league_id
- FROM api.home_player_matches a JOIN fixtures f ON f.season_id=a.season_id AND f.match_id=a.match_id
+), leader_raw AS MATERIALIZED (
+ SELECT a.season_id,a.match_id,a.player_id,a.team_id,a.team,a.player_name AS name,a.image_url,a.grade
+ FROM api.home_player_matches a
  WHERE ${seasonPin("a")} AND a.player_id=ANY(ARRAY(SELECT player_id FROM leader_ids)) AND a.minutes>=1
+), leader_apps AS MATERIALIZED (
+ -- The shown players' matches of the scope (leaders + potw), in one read against lean api.home_match_meta.
+ SELECT a.season_id,a.player_id,a.name,a.image_url,m.day AS date,m.kickoff_at,a.match_id,a.team_id,a.team,m.league_id,a.grade
+ FROM leader_raw a JOIN api.home_match_meta m ON m.season_id=a.season_id AND m.match_id=a.match_id
+ WHERE ${inScope("m")}${fence} AND m.match_id=ANY(ARRAY(SELECT DISTINCT match_id FROM leader_raw))
+), recent_performances AS MATERIALIZED (
+ SELECT r.*,row_number() OVER(ORDER BY r.date NULLS LAST,r.kickoff_at NULLS LAST,r.match_id) source_order FROM (
+  SELECT a.season_id,a.match_id,a.player_id,a.grade,a.date,a.kickoff_at FROM leader_apps a
+  WHERE a.player_id=(SELECT player_id FROM potw) AND a.grade IS NOT NULL
+  ORDER BY a.date DESC NULLS LAST,a.kickoff_at DESC NULLS LAST,a.match_id DESC LIMIT 6) r
 ), identities AS MATERIALIZED (
  -- Name, photo, latest club (a league match first) and last match, for the players shown.
  SELECT l.player_id,last.name,last.image_url,last.date,last.match_id last_match_id,
@@ -339,13 +373,13 @@ week_apps AS MATERIALIZED (
  -- matches come from the personal read.
  SELECT f.*,extract(epoch FROM f.kickoff)*1000 time_ms,(f.kickoff AT TIME ZONE 'Europe/Paris')::date upcoming_day,
  ${weight("f", "home_team_id", "away_team_id")} editorial_weight
- FROM fixtures f CROSS JOIN lists l LEFT JOIN ranks rh ON rh.team_id=f.home_team_id LEFT JOIN ranks ra ON ra.team_id=f.away_team_id
+ FROM window_fixtures f CROSS JOIN lists l LEFT JOIN ranks rh ON rh.team_id=f.home_team_id LEFT JOIN ranks ra ON ra.team_id=f.away_team_id
  WHERE f.status='not_started' AND f.kickoff>${instant}
  AND f.kickoff<=${instant}+make_interval(days=>(SELECT upcoming_days FROM rules))
  AND coalesce(f.home_name,'')<>'' AND coalesce(f.away_name,'')<>''
 ), billboard_window AS MATERIALIZED (
  -- « À l'affiche »: the scope's matches of yesterday to today + 3 (Paris days, api.home_rules_v2).
- SELECT f.* FROM fixtures f CROSS JOIN rules2 r
+ SELECT f.* FROM window_fixtures f CROSS JOIN rules2 r
  WHERE f.status IN ${SHOWN} AND f.local_day BETWEEN ${parisToday(instant)}-r.billboard_days_before AND ${parisToday(instant)}+r.billboard_days_after
  AND coalesce(f.home_name,'')<>'' AND coalesce(f.away_name,'')<>''
 ), importance AS MATERIALIZED (
@@ -364,26 +398,27 @@ week_apps AS MATERIALIZED (
  SELECT DISTINCT ON(team_id) * FROM defence_candidates ORDER BY team_id,per_game,clean_sheets DESC,league_id,rank
 ), defences AS (SELECT * FROM distinct_defences ORDER BY per_game,clean_sheets DESC,league_id,rank LIMIT 3),
 champions_stages AS (
- SELECT btrim(regexp_replace(regexp_replace(${normalizedSql("round_name")},'[-–—]',' ','g'),'[[:space:]]+',' ','g')) stage,
- (status='finished') finished FROM fixtures WHERE league_id='l_0bfbkO'
+ SELECT btrim(regexp_replace(regexp_replace(${normalizedSql("m.round_name")},'[-–—]',' ','g'),'[[:space:]]+',' ','g')) stage,
+ (m.status='finished') finished FROM api.home_match_meta m
+ WHERE ${seasonPin("m")}${fence}
+ AND m.competition_season_id=ANY(ARRAY(SELECT ek.competition_season_id FROM api.edition_keys ek WHERE ek.season_id=${season}::smallint AND ek.competition_season_id=ANY(${ids}::int[]) AND ek.league_id='l_0bfbkO'))
 ), record_keys AS MATERIALIZED (
  SELECT season_id,match_id FROM results UNION SELECT season_id,match_id FROM featured UNION SELECT season_id,match_id FROM biggest_win
  UNION SELECT season_id,match_id FROM potw UNION SELECT season_id,match_id FROM other_performances
 ), records AS (
  -- The cards show a match's sides and state; the featured match alone its shots,
  -- statistics and coverage (homeReadRecord).
- SELECT f.id,${matchRecordColumns({ shots: false, players: false, teamStats: false })} FROM api.fixtures f
+ SELECT f.id,${matchRecordColumns({ shots: false, players: false, teamStats: false, season: `${season}::smallint` })} FROM api.fixtures f
  WHERE ${seasonPin("f")} AND f.match_id=ANY(ARRAY(SELECT match_id FROM record_keys)) AND (f.season_id,f.match_id) IN (SELECT season_id,match_id FROM record_keys)
  AND f.match_id IS DISTINCT FROM (SELECT match_id FROM featured)
  UNION ALL
- SELECT f.id,${matchRecordColumns({ shots: true })} FROM api.fixtures f
+ SELECT f.id,${matchRecordColumns({ shots: true, season: `${season}::smallint` })} FROM api.fixtures f
  WHERE ${seasonPin("f")} AND f.match_id=(SELECT match_id FROM featured)
 )
 SELECT publication.*,
  (SELECT min(change_at) FROM (
-   SELECT kickoff AS change_at FROM matches
-   UNION ALL SELECT kickoff FROM fixtures
-   UNION ALL SELECT kickoff - interval '7 days' FROM fixtures
+   SELECT kickoff AS change_at FROM next_change_kickoffs
+   UNION ALL SELECT kickoff - interval '7 days' FROM next_change_kickoffs
    UNION ALL SELECT (((${instant} AT TIME ZONE 'Europe/Paris')::date+1)::timestamp AT TIME ZONE 'Europe/Paris')
  ) changes WHERE change_at > ${instant}) AS next_change,
  (SELECT CASE WHEN start_day IS NULL THEN null ELSE jsonb_build_object('start',start_day,'end',end_day,'current',${!filters.archive},'latest',latest,'asOf',${b(now)}::float8,'asOfDay',as_of_day) END FROM period) period,
@@ -396,13 +431,13 @@ SELECT publication.*,
  ${oneRow("SELECT id,margin,goals FROM biggest_win")} biggest_win,
  (SELECT coalesce(jsonb_object_agg(r.id,to_jsonb(r)),'{}'::jsonb) FROM records r) records,
  ${oneRow("SELECT s.* FROM selected_appearances s JOIN potw p ON p.season_id=s.season_id AND p.match_id=s.match_id AND p.player_id=s.player_id")} potw,
- (SELECT f.id FROM potw p JOIN fixtures f ON f.season_id=p.season_id AND f.match_id=p.match_id) potw_match,
+ (SELECT p.match_key FROM potw p) potw_match,
  (SELECT ${seasonRow("s")} FROM season_rows s JOIN potw p USING(player_id)) potw_season,
  ${jsonRows("SELECT s.* FROM selected_appearances s JOIN recent_performances p ON p.season_id=s.season_id AND p.match_id=s.match_id AND p.player_id=s.player_id ORDER BY p.date NULLS FIRST,p.source_order")} potw_recent,
  ${oneRow("SELECT s.* FROM selected_appearances s JOIN best_featured p ON p.season_id=s.season_id AND p.match_id=s.match_id AND p.player_id=s.player_id")} best_featured,
  ${jsonRows(`SELECT s.* FROM selected_appearances s JOIN other_performances p ON p.season_id=s.season_id AND p.match_id=s.match_id AND p.player_id=s.player_id
    ORDER BY p.grade_z DESC,coalesce(p.goals,0) DESC,${normalizedSql("p.name")},p.name COLLATE "C",p.source_order`)} others,
- (SELECT coalesce(jsonb_agg(DISTINCT f.id),'[]'::jsonb) FROM other_performances o JOIN fixtures f ON f.season_id=o.season_id AND f.match_id=o.match_id) other_matches,
+ (SELECT coalesce(jsonb_agg(DISTINCT o.match_key),'[]'::jsonb) FROM other_performances o) other_matches,
  jsonb_build_object('goals',${leaders("goals")},'assists',${leaders("assists")},'clinical',${leaders("clinical")},
  'wasteful',${leaders("wasteful")},'grade',${leaders("grade")},
  'gradedMin',(SELECT graded_min FROM grade_minimum)) leaders,
@@ -424,7 +459,7 @@ SELECT publication.*,
  EXISTS(SELECT 1 FROM season_players) has_season_players,
  (EXISTS(SELECT 1 FROM champions_stages WHERE stage ~ '^(1/2|semi ?finals?|demi finales?|final|finale)$' AND finished)
  OR (SELECT count(*)>=8 AND bool_and(finished) FROM champions_stages WHERE stage ~ '^(1/4|quarter ?finals?|quarts? de finale)$')) race_open,
- ${jsonRows("SELECT c.* FROM api.competitions c WHERE c.id IN(SELECT league_id FROM matches UNION SELECT league_id FROM fixtures) ORDER BY c.id")} competitions
+ ${jsonRows(`SELECT c.* FROM api.competitions c WHERE c.id IN(SELECT DISTINCT ek.league_id FROM api.edition_keys ek WHERE ek.season_id=${season}::smallint AND ek.competition_season_id=ANY(${ids}::int[])${fence} AND EXISTS(SELECT 1 FROM api.home_match_meta m WHERE m.season_id=${season}::smallint AND m.competition_season_id=ek.competition_season_id)) ORDER BY c.id`)} competitions
 FROM publication`;
   return { sql, values };
 }

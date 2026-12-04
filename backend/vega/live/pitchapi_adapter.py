@@ -1021,7 +1021,11 @@ class PitchApiLiveAdapter(LiveAdapter):
             return None
         wall_deadline = (time.monotonic() + float(max_wall_seconds)) if max_wall_seconds is not None else None
         last_stored = None
+        processed_any = False
         while self._pending_embargoes:
+            if wall_deadline is not None and time.monotonic() >= wall_deadline:
+                if processed_any or float(max_wall_seconds) <= 0.0:
+                    break
             pending = self._pending_embargoes[0]
             stored = _UNSET
             for attempt in range(max_attempts):
@@ -1059,6 +1063,7 @@ class PitchApiLiveAdapter(LiveAdapter):
                         time.sleep(delay)
             if stored is _UNSET:
                 break
+            processed_any = True
             self._pending_embargoes.pop(0)
             if isinstance(stored, dict):
                 last_stored = stored

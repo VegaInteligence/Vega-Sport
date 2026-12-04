@@ -102,6 +102,56 @@ class KeyTest(unittest.TestCase):
             "backend/archives/builders/* missing from seed_key() inputs",
         )
 
+    def test_C6_pr361_codex_disposable_db_guard_rejects_local_dev_db(self):
+        """PR #361 Codex P1 (4769791956): destructive suites & template_base must reject vega_v2_local and non-test DBs."""
+        import importlib
+        from unittest import mock
+
+        for bad in ("vega_v2_local", "vega_v2_dev", "vega_v2_prod", "vega_v2_staging", "vega_v2_custom", "vega_v2_template_x"):
+            self.assertFalse(
+                template_base.is_disposable_test_db_name(bad),
+                f"is_disposable_test_db_name must reject {bad!r}",
+            )
+        for good in (
+            "vega_v2_test", "vega_v2_sources_test", "vega_v2_tm_history_test", "vega_v2_clone_test_b",
+            "vega_v2_pannadata_e2e", "vega_v2_reep_e2e", "vega_v2_panna_res_pn93", "vega_v2_td_stream",
+        ):
+            self.assertTrue(
+                template_base.is_disposable_test_db_name(good),
+                f"is_disposable_test_db_name must accept {good!r}",
+            )
+
+        local_dsn = "postgresql://postgres@127.0.0.1:5432/vega_v2_local"
+        for mod_name, cls_name in (
+            ("test_transfermarkt", "ReaderTest"),
+            ("test_transfermarkt", "ReserveSearchTest"),
+            ("test_tm_history", "LoadTest"),
+            ("test_transfermarkt_history", "Base"),
+            ("test_reep_bridge_e2e", "ReepBridgeE2ETest"),
+        ):
+            mod = importlib.import_module(mod_name)
+            cls = getattr(mod, cls_name)
+            patches = [
+                mock.patch.object(mod, "DSN", local_dsn),
+                mock.patch.object(
+                    template_base, "fresh", side_effect=AssertionError("fresh() must NOT be called for vega_v2_local")
+                ),
+            ]
+            if hasattr(mod, "fresh"):
+                patches.append(
+                    mock.patch.object(
+                        mod, "fresh", side_effect=AssertionError("mod.fresh() must NOT be called for vega_v2_local")
+                    )
+                )
+            with mock.patch.dict(os.environ, {}, clear=False):
+                from contextlib import ExitStack
+
+                with ExitStack() as stack:
+                    for p in patches:
+                        stack.enter_context(p)
+                    with self.assertRaises(RuntimeError, msg=f"{mod_name}.{cls_name} must reject vega_v2_local"):
+                        cls.setUpClass()
+
 
 @unittest.skipUnless(DSN, "requires dedicated local vega_v2_clone_test DB")
 class CloneTest(unittest.TestCase):
@@ -207,6 +257,11 @@ class CloneTest(unittest.TestCase):
             here._replace(netloc=here.netloc.replace(here.hostname, "db.example.com")).geturl(),
             here._replace(path="/postgres").geturl(),
             here._replace(path="/vega").geturl(),
+            here._replace(path="/vega_v2_local").geturl(),
+            here._replace(path="/vega_v2_dev").geturl(),
+            here._replace(path="/vega_v2_prod").geturl(),
+            here._replace(path="/vega_v2_staging").geturl(),
+            here._replace(path="/vega_v2_custom").geturl(),
             here._replace(path="/vega_v2_template_probe_" + "a" * 16).geturl(),
             DSN + "?options=-csearch_path%3Dpublic",
         )

@@ -26,6 +26,44 @@ PREFIX = "vega_v2_template_"
 LOCK = "SELECT pg_advisory_lock(hashtextextended('vega_v2_template', 0))"
 spent = {"built": 0.0, "clones": 0, "cloning": 0.0}
 
+# Explicit disposable test-database prefixes accepted by destructive DROP/CREATE helpers (PR #361 Codex P1).
+# Non-test local/dev names such as vega_v2_local (backend/README.md), vega_v2_dev, vega_v2_prod, vega_v2_staging
+# are strictly rejected.
+_DISPOSABLE_TEST_PREFIXES = (
+    "vega_v2_panna_",
+    "vega_v2_reep_",
+    "vega_v2_p2b_",
+    "vega_v2_p2c_",
+    "vega_v2_hf_",
+    "vega_v2_ta_",
+    "vega_v2_tb_",
+    "vega_v2_tc_",
+    "vega_v2_td_",
+    "vega_v2_open_matchday_restore_",
+)
+
+
+def is_disposable_test_db_name(name: str) -> bool:
+    """Return True only for explicit disposable test database names (never vega_v2_local / dev / prod / staging)."""
+    if not name or not re.fullmatch(r"vega_v2_[a-z0-9_]+", name) or name.startswith(PREFIX):
+        return False
+    if name.endswith("_test") or "_test_" in name or name.endswith("_e2e") or "_e2e_" in name:
+        return True
+    return any(name == p or name.startswith(p) for p in _DISPOSABLE_TEST_PREFIXES)
+
+
+def is_disposable_local_dsn(dsn: str, *, exact: tuple[str, ...] = (), prefixes: tuple[str, ...] = ()) -> bool:
+    """Validate that `dsn` points to localhost and an allowed disposable test database name."""
+    target = urlparse(dsn or "")
+    if target.scheme not in ("postgres", "postgresql") or target.hostname not in ("localhost", "127.0.0.1", "::1"):
+        return False
+    name = target.path.lstrip("/")
+    if not is_disposable_test_db_name(name):
+        return False
+    if not exact and not prefixes:
+        return True
+    return (name in exact) or any(name.startswith(p) for p in prefixes)
+
 
 def migrations_key(directory=SQL):
     """The files `store.migrate` applies, by name and bytes: another key as soon as one is added, renamed or edited."""
@@ -50,8 +88,7 @@ def clone(dsn, kind, key, build, previous=None):
     if (
         target.scheme not in ("postgres", "postgresql")
         or target.hostname not in ("127.0.0.1", "localhost", "::1")
-        or not re.fullmatch(r"vega_v2_[a-z0-9_]+", name)
-        or name.startswith(PREFIX)
+        or not is_disposable_test_db_name(name)
         or target.query
     ):
         raise StoreError("LOCAL_V2_DATABASE_REQUIRED")

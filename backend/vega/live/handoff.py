@@ -453,7 +453,7 @@ def reconcile_locked(
             and not state.get("forced_finish")
             and (fams != state.get("core_families") or should_complete or state.get("discrepancy_checked_key") is not None)
         )
-        audit_info = {"evaluated": False, "comparison": None, "resolved_rows": []}
+        audit_info = {"evaluated": False, "comparison": None, "resolved_rows": [], "audit_check_key": check_key}
         if need_discrepancy_check:
             public = public_resolver(conn, view) if public_resolver is not None else {}
             comparison = evaluate_comparison(state, events, view, public, log=log)
@@ -461,14 +461,31 @@ def reconcile_locked(
             if verify_owner is not None:
                 verify_owner()
             resolved_rows = _apply_discrepancies_tx(conn, match_id, provider, found, now)
-            audit_info = {"evaluated": True, "comparison": comparison, "resolved_rows": resolved_rows}
-        elif return_audit and view is not None and (state.get("forced_finish") or settled) and (
-            should_complete or fams != state.get("core_families") or not state.get("core_complete_at")
-        ):
-            prev_audit = state.get("handoff_audit") if isinstance(state.get("handoff_audit"), dict) else {}
-            if prev_audit.get("last_check_key") != check_key:
-                comparison = evaluate_comparison(state, events, view, {}, log=None)
-                audit_info = {"evaluated": True, "comparison": comparison, "resolved_rows": []}
+            audit_info = {
+                "evaluated": True,
+                "comparison": comparison,
+                "resolved_rows": resolved_rows,
+                "audit_check_key": check_key,
+            }
+        elif return_audit:
+            # PL-53 (PR #362 Codex P2): audit terminal live matches even when core data is missing or unsettled
+            # so `no_core_view` / `score_unavailable` / `events_unavailable` reach the daily funnel.
+            live_terminal = (
+                state.get("status") in ("finished", "abandoned")
+                or bool(state.get("live_finalized"))
+                or bool(state.get("forced_finish"))
+            )
+            if live_terminal or settled:
+                audit_check_key = check_key if check_key is not None else f"{state.get('revision', 0)}:no_core_view"
+                prev_audit = state.get("handoff_audit") if isinstance(state.get("handoff_audit"), dict) else {}
+                if prev_audit.get("last_check_key") != audit_check_key:
+                    comparison = evaluate_comparison(state, events, view, {}, log=None)
+                    audit_info = {
+                        "evaluated": True,
+                        "comparison": comparison,
+                        "resolved_rows": [],
+                        "audit_check_key": audit_check_key,
+                    }
 
         if audit_info["evaluated"] and log is not None:
             comp = audit_info["comparison"]

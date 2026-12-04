@@ -222,6 +222,19 @@ def _is_incomplete_rotation_dest(state):
     )
 
 
+def _pending_funnel_by_day(raw):
+    """Normalize pending_handoff_funnel into {utc_day: payload} so cross-midnight retries stay isolated per day (PL-54)."""
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    if isinstance(raw.get("utc_day"), str):
+        return {raw["utc_day"]: dict(raw)}
+    return {
+        str(day): dict(entry)
+        for day, entry in raw.items()
+        if isinstance(entry, dict) and isinstance(entry.get("utc_day"), str)
+    }
+
+
 def _merge_state_cache(loaded, cached):
     """Merge newest-wins freshness watermarks & fresher in-memory core metadata onto a store-loaded state (Claude R4 P2-3 / R5 P2-1)."""
     if not cached:
@@ -1473,7 +1486,7 @@ class Ingestor:
                     if not state.get("staging"):
                         self.hand_over(state, now)
                     settled = (
-                        bool(state.get("core_complete_at"))
+                        (bool(state.get("core_complete_at")) and not state.get("pending_handoff_funnel"))
                         or bool(state.get("out_of_scope"))
                         or now >= kickoff + MAX_LIVE_SPAN + HANDOFF_MAX_WAIT
                     )
@@ -2859,13 +2872,14 @@ class Ingestor:
         match_id = state["match_id"]
 
         # Always finish pending child expiry propagation even when core_view() is throttled!
+        # PL-54: also bypass the 30s core throttle whenever a failed handoff funnel update awaits retry.
         if state.get("core_complete_at"):
             expires = int(handoff.expiry(_when(state["kickoff_at"]), _when(state["core_complete_at"])).timestamp())
             if expires < state["expires_at"] or expires != state.get("children_expires_at"):
                 self._propagate_expiry(state, expires, now)
-            # P2-13: throttle core_view() to once per 30s per settled match!
+            # P2-13: throttle core_view() to once per 30s per settled match (unless a funnel retry is pending)!
             next_allowed = self._handoff_next_check.get(match)
-            if next_allowed is not None and now < next_allowed:
+            if not state.get("pending_handoff_funnel") and next_allowed is not None and now < next_allowed:
                 return
             self._handoff_next_check[match] = now + timedelta(seconds=HANDOFF_CHECK_INTERVAL)
 
@@ -2930,17 +2944,53 @@ class Ingestor:
 
         new_audit = None
         audit_changed = False
+        pending_funnel = None
         if audit_info.get("evaluated") and audit_info.get("comparison") is not None:
+            comp = audit_info["comparison"]
+            audit_check_key = audit_info.get("audit_check_key") if audit_info.get("audit_check_key") is not None else check_key
             new_audit = handoff.merge_audit_history(
                 state.get("handoff_audit"),
-                audit_info["comparison"],
-                check_key=check_key,
+                comp,
+                check_key=audit_check_key,
                 now_iso=_iso(now),
                 resolved_rows=audit_info.get("resolved_rows") or (),
             )
             audit_changed = new_audit != state.get("handoff_audit")
+            if hasattr(self.store, "record_handoff_funnel"):
+                cur_day = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
+                by_day = _pending_funnel_by_day(state.get("pending_handoff_funnel"))
+                prev_pf = by_day.get(cur_day) or {}
+                check_seq = int(new_audit.get("checks_run", 0) or 0)
+                resolved_now = len(audit_info.get("resolved_rows") or ())
+                resolved_by_seq = {
+                    str(k): int(v or 0)
+                    for k, v in (prev_pf.get("resolved_by_seq") or {}).items()
+                }
+                if not resolved_by_seq and int(prev_pf.get("resolved_count", 0) or 0) > 0:
+                    prev_seq_key = str(int(prev_pf.get("check_seq", max(1, check_seq - 1)) or max(1, check_seq - 1)))
+                    resolved_by_seq[prev_seq_key] = int(prev_pf.get("resolved_count", 0) or 0)
+                if resolved_now > 0 and check_seq > 0:
+                    resolved_by_seq[str(check_seq)] = resolved_now
+                by_day[cur_day] = {
+                    "provider": state["provider"],
+                    "utc_day": cur_day,
+                    "eligible": bool(comp["eligible"]),
+                    "compared": bool(comp["compared"]),
+                    "matched": bool(comp["matched"]),
+                    "mismatched": bool(comp["mismatched"]),
+                    "skipped_reasons": list(comp["skipped_reasons"]),
+                    "mismatch_count": len(comp["discrepancies"]),
+                    "resolved_count": sum(resolved_by_seq.values()),
+                    "check_seq": check_seq,
+                    "resolved_by_seq": resolved_by_seq,
+                    "now": int(now.timestamp()),
+                }
+                if len(by_day) > 7:
+                    for stale_day in sorted(by_day.keys())[:-7]:
+                        by_day.pop(stale_day, None)
+                pending_funnel = by_day
 
-        if families_changed or should_complete or need_discrepancy_check or core_settled_status or audit_changed:
+        if families_changed or should_complete or need_discrepancy_check or core_settled_status or audit_changed or pending_funnel is not None:
             if self._should_stop():
                 return
             prev_state_copy = dict(state)
@@ -2960,6 +3010,8 @@ class Ingestor:
                 candidate["discrepancy_checked_key"] = check_key
             if new_audit is not None:
                 candidate["handoff_audit"] = new_audit
+            if pending_funnel is not None:
+                candidate["pending_handoff_funnel"] = pending_funnel
             try:
                 self.store.write_round(
                     candidate,
@@ -2991,26 +3043,65 @@ class Ingestor:
                     }
                 self._publish_with_aliases(state, [payload])
 
-        # Persist idempotent daily discovery->comparison funnel aggregate (Track A P1-4 / F10).
-        if audit_info.get("evaluated") and audit_info.get("comparison") is not None and hasattr(self.store, "record_handoff_funnel"):
-            comp = audit_info["comparison"]
-            utc_day = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
-            try:
-                self.store.record_handoff_funnel(
-                    state["provider"],
-                    utc_day,
-                    match,
-                    eligible=comp["eligible"],
-                    compared=comp["compared"],
-                    matched=comp["matched"],
-                    mismatched=comp["mismatched"],
-                    skipped_reasons=comp["skipped_reasons"],
-                    mismatch_count=len(comp["discrepancies"]),
-                    resolved_count=len(audit_info.get("resolved_rows") or ()),
-                    now=now.timestamp(),
-                )
-            except Exception as err:
-                self.log(f"live provider={state['provider']} match={match} outcome=handoff_funnel_write_error error={type(err).__name__}")
+        # Persist idempotent daily discovery->comparison funnel aggregate per UTC day (Track A P1-4 / F10, PL-54 retry).
+        pending_days = _pending_funnel_by_day(state.get("pending_handoff_funnel"))
+        if pending_days and hasattr(self.store, "record_handoff_funnel") and not self._should_stop():
+            remaining_days = dict(pending_days)
+            flushed_any = False
+            for day_key in sorted(pending_days.keys()):
+                if self._should_stop():
+                    break
+                pf = pending_days[day_key]
+                try:
+                    self.store.record_handoff_funnel(
+                        pf["provider"],
+                        pf["utc_day"],
+                        match,
+                        eligible=pf["eligible"],
+                        compared=pf["compared"],
+                        matched=pf["matched"],
+                        mismatched=pf["mismatched"],
+                        skipped_reasons=pf["skipped_reasons"],
+                        mismatch_count=pf["mismatch_count"],
+                        resolved_count=pf["resolved_count"],
+                        now=pf.get("now", int(now.timestamp())),
+                        check_seq=pf.get("check_seq"),
+                        resolved_by_seq=pf.get("resolved_by_seq"),
+                    )
+                except Exception as err:
+                    self.log(f"live provider={state['provider']} match={match} utc_day={pf['utc_day']} outcome=handoff_funnel_write_error error={type(err).__name__}")
+                else:
+                    remaining_days.pop(day_key, None)
+                    flushed_any = True
+            if flushed_any and not self._should_stop():
+                clear_prev = dict(state)
+                clear_rev = int(state.get("revision", 0) or 0)
+                cleared = dict(state)
+                if remaining_days:
+                    cleared["pending_handoff_funnel"] = remaining_days
+                else:
+                    cleared.pop("pending_handoff_funnel", None)
+                cleared["lease_owner"] = self.owner
+                cleared["lease_until"] = (now + LEASE).timestamp()
+                cleared["updated_at"] = _iso(now)
+                try:
+                    self.store.write_round(
+                        cleared,
+                        [],
+                        [],
+                        prev_state=clear_prev,
+                        before_chunk=self._guard_chunk,
+                        **self._fenced_kwargs(state=cleared, now=now, prev_revision=clear_rev),
+                    )
+                except _StopWriteError:
+                    self._evict_match(match)
+                    return
+                except Exception as err:
+                    self.log(f"live provider={state['provider']} match={match} outcome=handoff_funnel_clear_error error={type(err).__name__}")
+                else:
+                    state.clear()
+                    state.update(cleared)
+                    self._states_cache[match] = dict(state)
 
         # 3. Idempotent child-first TTL propagation (tracked via children_expires_at).
         if state.get("core_complete_at"):

@@ -636,9 +636,10 @@ def _build_fixture_catalog(root: Path) -> list[dict]:
 class PannaDataNativeE2ETest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        target = urlparse(DSN)
-        if target.hostname not in ("localhost", "127.0.0.1", "::1") or not target.path.startswith("/vega_v2_"):
-            raise RuntimeError("Disposable local vega_v2_* database required")
+        from template_base import is_disposable_local_dsn
+
+        if not is_disposable_local_dsn(DSN):
+            raise RuntimeError("Disposable local test database required")
         cls.db = psycopg.connect(DSN, autocommit=True)
         cls.db.execute("DROP SCHEMA IF EXISTS api, ops, agg, core CASCADE")
         from vega.store import migrate

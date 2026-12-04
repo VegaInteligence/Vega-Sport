@@ -1584,6 +1584,7 @@ class PitchApiLivePureContractTest(unittest.TestCase):
 
         th_store = MemoryStore()
         th_now = {"t": KICKOFF + timedelta(hours=2)}
+        th_store.lease(INGESTOR, "o1", (KICKOFF + timedelta(hours=3)).timestamp(), th_now["t"].timestamp())
         th_store.put_state({
             "match": "m_thr001", "match_id": 1, "provider": "pitchapi", "provider_match": "m_thr001",
             "home_name": "H", "away_name": "A", "home_team": "t_1", "away_team": "t_2",
@@ -4268,6 +4269,181 @@ class PitchApiLivePostgresE2ETest(unittest.TestCase):
         self.assertEqual(funnel["mismatched"], 0, funnel)
         self.assertGreaterEqual(funnel["skipped_reasons"].get("forced_finish", 0), 1, funnel)
         self.assertTrue(any("outcome=handoff_comparison" in ln and "eligible=1" in ln for ln in logs), logs)
+        adapter.close()
+
+    def test_pl53_pl54_pr362_codex_missing_core_audit_and_funnel_retry(self):
+        """PR #362 Codex P2s (4769795782, 4769983357): audit missing/unsettled core & retry failed funnel writes."""
+        from vega.live.broadcast import MemoryPublisher
+        from vega.live.ingestor import Ingestor
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import HANDOFF_AUDIT_PREFIX, MemoryStore
+        from vega.pitchapi import PitchClient
+
+        # Match 51: exists in core but UNSETTLED (not_started, score NULL, events/stats pending) while live is finished!
+        self._insert_match(51, "m_aud051", status="not_started", kickoff=KICKOFF)
+        # Match 52: DOES NOT EXIST in core.matches at all (view is None) while live is finished!
+        # Match 53: finished in core with scorer mismatch -> later resolved while record_handoff_funnel fails once!
+        self._insert_match(53, "m_aud053", status="finished", kickoff=KICKOFF)
+        self.db.execute("UPDATE core.matches SET home_score=1, away_score=0, revision=2 WHERE id=53")
+        self.db.execute("UPDATE core.match_coverage SET events='ok', team_stats='ok' WHERE match_id=53")
+        self.db.execute(
+            "INSERT INTO core.match_events(season_id, match_id, team_id, seq, event_type, minute, player_id) VALUES (2026,53,1,0,'goal',15,9)"
+        )
+
+        class FlakyFunnelStore(MemoryStore):
+            def __init__(self):
+                super().__init__()
+                self.fail_matches = set()
+                self.funnel_calls = []
+
+            def record_handoff_funnel(self, provider, utc_day, match, **kwargs):
+                self.funnel_calls.append((match, dict(kwargs)))
+                if match in self.fail_matches:
+                    raise RuntimeError("ddb_funnel_unavailable")
+                return super().record_handoff_funnel(provider, utc_day, match, **kwargs)
+
+        store = FlakyFunnelStore()
+        pub = MemoryPublisher()
+        logs = []
+        t0 = KICKOFF + timedelta(hours=2)
+        exp = int((KICKOFF + timedelta(hours=72)).timestamp())
+        for mid_i, mk, hs, aws in ((51, "m_aud051", 1, 0), (52, "m_aud052", 2, 1), (53, "m_aud053", 1, 0)):
+            store.put_state({
+                "match": mk, "match_id": mid_i, "provider": "pitchapi", "provider_match": mk,
+                "home_name": "OL", "away_name": "PSG", "home_team": "t_lyon01", "away_team": "t_psg001",
+                "kickoff_at": _iso(KICKOFF), "status": "finished", "live_finalized": True,
+                "home_score": hs, "away_score": aws, "revision": 2, "generation": 1, "core_families": [], "expires_at": exp,
+            })
+        store.tables["events"][("m_aud053", 1)] = {
+            "match": "m_aud053", "seq": 1, "revision": 1, "generation": 1, "event_type": "goal",
+            "minute": 15, "team_id": "t_lyon01", "player_id": "p_aaaaa1", "is_cancelled": False, "expires_at": exp,
+        }
+
+        now_box = {"t": t0}
+        adapter = PitchApiLiveAdapter(
+            client=PitchClient("pk_test_123456", interval=0, retries=0, transport=lambda *_: (200, {}, b'{"data":{}}')),
+            conn=self.db, store=store, clock=lambda: now_box["t"], daily_budget=0, log=logs.append,
+        )
+        ing = Ingestor(self.db, adapter, store, pub, clock=lambda: now_box["t"], owner="o-pr362", log=logs.append)
+        ing.step()
+
+        # --- PL-53 assertions: BOTH missing-core (m_aud052) and unsettled-core (m_aud051) MUST be audited & in funnel! ---
+        aud52 = store.get_state("m_aud052").get("handoff_audit") or {}
+        self.assertEqual(aud52.get("skipped_reasons"), ["no_core_view"], f"PL-53: missing core match must record no_core_view: {aud52}")
+        self.assertFalse(aud52.get("eligible"))
+        self.assertIsNone(store.get_state("m_aud052").get("discrepancy_checked_key"))
+
+        aud51 = store.get_state("m_aud051").get("handoff_audit") or {}
+        self.assertIn("score_unavailable", aud51.get("skipped_reasons", []), f"PL-53: unsettled core match must record score_unavailable: {aud51}")
+        self.assertIn("events_unavailable", aud51.get("skipped_reasons", []), f"PL-53: unsettled core match must record events_unavailable: {aud51}")
+
+        utc_day = t0.astimezone(timezone.utc).strftime("%Y-%m-%d")
+        funnel_key = f"{HANDOFF_AUDIT_PREFIX}pitchapi#{utc_day}"
+        funnel = store.get_state(funnel_key) or {}
+        self.assertGreaterEqual((funnel.get("skipped_reasons") or {}).get("no_core_view", 0), 1, funnel)
+        self.assertGreaterEqual((funnel.get("skipped_reasons") or {}).get("score_unavailable", 0), 1, funnel)
+        self.assertEqual(funnel.get("mismatched"), 1, funnel)
+
+        # Second tick while core is unchanged: no redundant re-evaluation of m_aud052!
+        calls_before = len([m for m, _ in store.funnel_calls if m == "m_aud052"])
+        now_box["t"] = t0 + timedelta(minutes=1)
+        ing.step()
+        self.assertEqual(len([m for m, _ in store.funnel_calls if m == "m_aud052"]), calls_before)
+
+        # When core finally arrives for m_aud052, it MUST re-evaluate and upgrade from no_core_view to matched!
+        self._insert_match(52, "m_aud052", status="finished", kickoff=KICKOFF)
+        self.db.execute("UPDATE core.matches SET home_score=2, away_score=1, revision=2 WHERE id=52")
+        self.db.execute("UPDATE core.match_coverage SET events='ok', team_stats='ok' WHERE match_id=52")
+        now_box["t"] = t0 + timedelta(minutes=2)
+        ing.step()
+        aud52_after = store.get_state("m_aud052").get("handoff_audit") or {}
+        self.assertTrue(aud52_after.get("compared"), aud52_after)
+        self.assertTrue(aud52_after.get("matched"), aud52_after)
+        self.assertNotIn("no_core_view", aud52_after.get("skipped_reasons", []))
+
+        # --- PL-54 assertions: late core edit resolves m_aud053 mismatch while funnel write fails -> MUST retry & persist! ---
+        self.db.execute("UPDATE core.match_events SET player_id=7 WHERE match_id=53 AND seq=0")
+        self.db.execute("UPDATE core.matches SET revision=3 WHERE id=53")
+        store.fail_matches.add("m_aud053")
+        now_box["t"] = t0 + timedelta(minutes=5)
+        ing.step()
+
+        # Postgres discrepancy is already deleted and handoff_audit updated, while pending_handoff_funnel MUST be retained!
+        self.assertEqual(self.db.execute("SELECT field FROM ops.live_discrepancies WHERE match_id=53").fetchall(), [])
+        st53 = store.get_state("m_aud053")
+        self.assertIsInstance(st53.get("pending_handoff_funnel"), dict, f"PL-54: failed funnel update must persist pending_handoff_funnel: {st53}")
+        pf_day1 = st53["pending_handoff_funnel"].get("2026-12-05") if "2026-12-05" in st53["pending_handoff_funnel"] else st53["pending_handoff_funnel"]
+        self.assertEqual(pf_day1["resolved_count"], 1, st53["pending_handoff_funnel"])
+        self.assertTrue(pf_day1["matched"], st53["pending_handoff_funnel"])
+        # PR #375 Codex P1 (4801513049): pending_handoff_funnel["now"] must be int AND DynamoStore._item() must serialize nested floats without TypeError!
+        self.assertIsInstance(pf_day1["now"], int, f"PL-54 P1: pending_handoff_funnel.now must be int, got {type(pf_day1['now'])}")
+        from vega.live.store import DynamoStore
+        ddb_probe = DynamoStore({"state": "s", "events": "e", "stats": "st"}, client=object())
+        ser = ddb_probe._item(st53)
+        ser_pf = ddb_probe._plain(ser)["pending_handoff_funnel"]
+        ser_day1 = ser_pf.get("2026-12-05") if isinstance(ser_pf, dict) and "2026-12-05" in ser_pf else ser_pf
+        self.assertEqual(ser_day1["resolved_count"], 1)
+        nested_ser = ddb_probe._item({"match": "m_nested", "meta": {"ts": 1796504700.5, "vals": [1.25, {"sub": 2.5}]}})
+        self.assertEqual(ddb_probe._plain(nested_ser)["meta"], {"ts": 1796504700.5, "vals": [1.25, {"sub": 2.5}]})
+
+        # Now DynamoDB recovers: first test same-ingestor retry INSIDE the 30s settled throttle (audit_info.evaluated=False!),
+        # AND simulate an extra crash-after-funnel-write replay + fresh-owner restart after lease expiry to prove zero double-count!
+        saved_pf = dict(st53["pending_handoff_funnel"])
+        store.fail_matches.clear()
+        now_box["t"] = t0 + timedelta(minutes=5, seconds=5)  # inside 30s throttle!
+        ing.step()
+
+        st53_after = store.get_state("m_aud053")
+        self.assertNotIn("pending_handoff_funnel", st53_after, f"PL-54: pending_handoff_funnel must clear after successful retry: {st53_after}")
+        funnel_after = store.get_state(funnel_key) or {}
+        self.assertEqual(funnel_after["by_match"]["m_aud053"]["matched"], True, funnel_after)
+        self.assertEqual(funnel_after["by_match"]["m_aud053"]["mismatched"], False, funnel_after)
+        self.assertEqual(funnel_after["by_match"]["m_aud053"]["resolved_count"], 1, funnel_after)
+        self.assertEqual(funnel_after["total_resolved"], 1, funnel_after)
+
+        # Simulate crash between record_handoff_funnel() and clearing pending_handoff_funnel + fresh Ingestor takeover after lease expiry:
+        store.tables["state"]["m_aud053"]["pending_handoff_funnel"] = saved_pf
+        now_box["t"] = t0 + timedelta(minutes=7)  # past 60s LEASE so new owner acquires ingestor & match leases
+        ing2 = Ingestor(self.db, adapter, store, pub, clock=lambda: now_box["t"], owner="o-pr362-2", log=logs.append)
+        ing2.step()
+
+        st53_restarted = store.get_state("m_aud053")
+        self.assertNotIn("pending_handoff_funnel", st53_restarted, f"PL-54: restarted ingestor must clear pending_handoff_funnel: {st53_restarted}")
+        funnel_restarted = store.get_state(funnel_key) or {}
+        self.assertEqual(funnel_restarted["by_match"]["m_aud053"]["resolved_count"], 1, "PL-54: retry after crash-before-clear must be idempotent (no double count)")
+        self.assertEqual(funnel_restarted["total_resolved"], 1, funnel_restarted)
+
+        # PR #375 Codex P2 (4801731170): cross-UTC-midnight pending funnel preservation!
+        # 1) Create a mismatch & resolve it BEFORE UTC midnight (2026-12-05T23:59:30Z) while funnel write fails:
+        self.db.execute("UPDATE core.match_events SET player_id=8 WHERE match_id=53 AND seq=0")
+        self.db.execute("UPDATE core.matches SET revision=4 WHERE id=53")
+        now_box["t"] = datetime(2026, 12, 5, 23, 58, 0, tzinfo=timezone.utc)
+        ing2.step()
+        self.db.execute("UPDATE core.match_events SET player_id=7 WHERE match_id=53 AND seq=0")
+        self.db.execute("UPDATE core.matches SET revision=5 WHERE id=53")
+        store.fail_matches.add("m_aud053")
+        now_box["t"] = datetime(2026, 12, 5, 23, 59, 30, tzinfo=timezone.utc)
+        ing2.step()
+        # 2) Cross UTC midnight to 2026-12-06T00:00:30Z with another core edit (no resolution) while funnel STILL fails:
+        self.db.execute("UPDATE core.matches SET revision=6 WHERE id=53")
+        now_box["t"] = datetime(2026, 12, 6, 0, 0, 30, tzinfo=timezone.utc)
+        ing2.step()
+        st53_mid = store.get_state("m_aud053")
+        pf_mid = st53_mid.get("pending_handoff_funnel") or {}
+        self.assertIn("2026-12-05", pf_mid, f"PL-54 P2: pre-midnight UTC day must be preserved separately: {pf_mid}")
+        self.assertIn("2026-12-06", pf_mid, f"PL-54 P2: post-midnight UTC day must be stored separately: {pf_mid}")
+        self.assertEqual(pf_mid["2026-12-05"]["resolved_count"], 1, pf_mid)
+        self.assertEqual(pf_mid["2026-12-06"]["resolved_count"], 0, f"PL-54 P2: Day 2 must NOT absorb Day 1 resolutions: {pf_mid}")
+        # 3) Recover DynamoDB -> Day 1 receives its resolution (1 -> 2), Day 2 gets 0 resolutions (never double-counted across days):
+        store.fail_matches.clear()
+        now_box["t"] = datetime(2026, 12, 6, 0, 0, 35, tzinfo=timezone.utc)
+        ing2.step()
+        self.assertNotIn("pending_handoff_funnel", store.get_state("m_aud053"))
+        funnel_day1 = store.get_state(f"{HANDOFF_AUDIT_PREFIX}pitchapi#2026-12-05") or {}
+        funnel_day2 = store.get_state(f"{HANDOFF_AUDIT_PREFIX}pitchapi#2026-12-06") or {}
+        self.assertEqual(funnel_day1["by_match"]["m_aud053"]["resolved_count"], 2, funnel_day1)
+        self.assertEqual(funnel_day2["by_match"]["m_aud053"]["resolved_count"], 0, funnel_day2)
+        self.assertEqual(funnel_day2["total_resolved"], 0, funnel_day2)
         adapter.close()
 
 

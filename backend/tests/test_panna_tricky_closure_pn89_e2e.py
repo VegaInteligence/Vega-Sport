@@ -1323,6 +1323,295 @@ class PannaTrickyClosurePN89E2ETest(unittest.TestCase):
             self.assertEqual(self.db.execute("SELECT is_starter FROM core.lineup_players WHERE match_id=%s AND player_id=%s", (m_ing_sub, p_pavk)).fetchone()[0], False)
             self.assertEqual(self.db.execute("SELECT count(*) FROM core.lineup_players WHERE match_id=%s AND team_id=%s AND is_starter", (m_ing_fan, t_pos)).fetchone()[0], 12)
 
+    # ------------------------------------------------------------------
+    # PN-93 (GH #374 / PR #373 Codex follow-ups):
+    #   (a) ingest.py unresolved match_actions alias protection
+    #   (b) _replay_opta_match_facts_from_parquets partial-schema guard
+    #   (c) repair_false_dob_merges frozen agg.round_teams + migrated_pm
+    # ------------------------------------------------------------------
+    def test_pn93_pr373_codex_followups(self):
+        self._reset_data()
+        self._seed_world()
+        from vega.panna.ingest import load_lineups
+        from vega.panna.ownership import (
+            _AGG_PENDING_TAG,
+            _replay_opta_match_facts_from_parquets,
+            repair_false_dob_merges,
+            repair_player_ownership,
+        )
+        from vega.panna.reconcile import repair_opta_over11_starters
+
+        sid = 2025
+        _, ed = self._mk_comp_ed("Codex League", "FRA", "Codex_League", sid)
+        t_h = self._mk_team("Home Codex FC", "FRA", "ot_ch", pitch_key="t_ch")
+        t_a = self._mk_team("Away Codex FC", "FRA", "ot_ca", pitch_key="t_ca")
+
+        # --- PN-93a: ingest.py exact11_fp DELETE must NOT delete lp rows backed by unresolved Opta match_actions ---
+        m_ing = self._mk_match(ed, sid, t_h, t_a, date(2025, 10, 1), "om_pn93a", pitch_key="m_pn93a", families_opta=())
+        xi_a = [
+            (self._mk_player(f"XI A {i}", date(1998, 2, i), "FRA", opta_key=f"op_xia_{i}"), f"op_xia_{i}", i)
+            for i in range(1, 12)
+        ]
+        # 4 extra stale PitchAPI starters (old IS NULL):
+        #   1) p_act_cur: unresolved match_action matching current Opta key -> PRESERVE & demote is_starter=False
+        #   2) p_act_hist: unresolved match_action matching historical (is_current=false) Opta key -> PRESERVE & demote
+        #   3) p_act_merged: unresolved match_action matching transitively merged loser's Opta key (2 hops) -> PRESERVE & demote
+        #   4) p_zero_fc: truly zero-fact stale forecast -> DELETE
+        p_act_cur = self._mk_player("Cur Alias Action", date(1997, 3, 1), "FRA", pitch_key="p_acur", opta_key="op_acur_now")
+        p_act_hist = self._mk_player("Hist Alias Action", date(1997, 3, 2), "FRA", pitch_key="p_ahist", opta_key="op_ahist_cur")
+        self.db.execute(
+            "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES ('player','opta','op_ahist_old',%s,false)",
+            (p_act_hist,),
+        )
+        p_act_merged = self._mk_player("Merged Root Action", date(1997, 3, 3), "FRA", pitch_key="p_amrg")
+        p_mrg_mid = self._mk_player("Merged Hop1", date(1997, 3, 3), "FRA", merged_into=p_act_merged)
+        p_mrg_leaf = self._mk_player("Merged Hop2", date(1997, 3, 3), "FRA", merged_into=p_mrg_mid, opta_key="op_amrg_leaf")
+        self.assertIsNotNone(p_mrg_leaf)
+        p_zero_fc = self._mk_player("Zero Fact Forecast", date(1997, 3, 4), "FRA", pitch_key="p_zfc")
+
+        for pid, sh in ((p_act_cur, 21), (p_act_hist, 22), (p_act_merged, 23), (p_zero_fc, 24)):
+            self.db.execute(
+                "INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (%s,%s,%s,%s,true,%s)",
+                (sid, m_ing, t_h, pid, sh),
+            )
+        for ord_i, skey in enumerate(("op_acur_now", "op_ahist_old", "op_amrg_leaf"), 1):
+            self.db.execute(
+                """INSERT INTO core.match_actions(season_id, match_id, ordinal, team_id, player_id, type_code, minute, event_id, source_player_key)
+                   VALUES (%s,%s,%s,%s,NULL,1,30,%s,%s)""",
+                (sid, m_ing, ord_i, t_h, 93000 + ord_i, skey),
+            )
+
+        with tempfile.TemporaryDirectory(prefix="pn93_") as td:
+            td_p = Path(td)
+            lu_a = _empty_lu_dict()
+            _append_lu_match(
+                lu_a, "om_pn93a", "ot_ch", "ot_ca",
+                [(ok, f"XI A {i}", sh, True, 90.0, 0.0, "Defender") for i, (_p, ok, sh) in enumerate(xi_a, 1)],
+                emit_formation_place=True,
+            )
+            load_lineups(self.db, _write_parquet(td_p / "lu_pn93a.parquet", lu_a), {}, set())
+
+            self.assertEqual(
+                self.db.execute("SELECT count(*) FROM core.lineup_players WHERE match_id=%s AND team_id=%s AND is_starter", (m_ing, t_h)).fetchone()[0],
+                11,
+            )
+            for label, pid in (("current", p_act_cur), ("historical", p_act_hist), ("merged", p_act_merged)):
+                row = self.db.execute(
+                    "SELECT is_starter FROM core.lineup_players WHERE match_id=%s AND player_id=%s",
+                    (m_ing, pid),
+                ).fetchone()
+                self.assertIsNotNone(row, f"PN-93a: {label}-alias unresolved match_action player must NOT be deleted")
+                self.assertEqual(row[0], False, f"PN-93a: {label}-alias preserved player must be demoted to is_starter=False")
+            self.assertEqual(
+                self.db.execute("SELECT count(*) FROM core.lineup_players WHERE match_id=%s AND player_id=%s", (m_ing, p_zero_fc)).fetchone()[0],
+                0,
+                "PN-93a: zero-fact forecast starter must still be pruned",
+            )
+
+            # --- PN-93b: _replay_opta_match_facts_from_parquets must reject partial opta_events/actions/shots schemas ---
+            m_ev = self._mk_match(ed, sid, t_h, t_a, date(2025, 10, 5), "om_pn93b")
+            xi_b = self._mk_11_starters(sid, m_ev, t_h, "pn93b", emit_fp=False, stamp_okey=True)
+            p_sub_b = self._mk_player("Real Sub PN93b", date(1999, 5, 5), "FRA", opta_key="op_sub_93b")
+            self.db.execute(
+                "INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (%s,%s,%s,%s,true,0)",
+                (sid, m_ev, t_h, p_sub_b),
+            )
+            self.db.execute(
+                "INSERT INTO core.opta_lineup_details(season_id, match_id, team_id, player_id, minutes_played, opta_player_key) VALUES (%s,%s,%s,%s,20,NULL)",
+                (sid, m_ev, t_h, p_sub_b),
+            )
+            self.db.execute(
+                "INSERT INTO core.match_events(season_id, match_id, team_id, seq, event_type, minute, player_id, related_player_id) VALUES (%s,%s,%s,1,'goal',65,%s,NULL)",
+                (sid, m_ev, t_h, p_sub_b),
+            )
+            self.db.execute(
+                "INSERT INTO core.shots(season_id, match_id, team_id, shot_no, player_id, provider_shot_key, minute, x, y, outcome) VALUES (%s,%s,%s,1,%s,'93101',65,92.0,50.0,'goal')",
+                (sid, m_ev, t_h, p_sub_b),
+            )
+            self.db.execute(
+                "INSERT INTO core.match_actions(season_id, match_id, ordinal, team_id, player_id, type_code, minute, event_id, source_player_key) VALUES (%s,%s,1,%s,%s,1,65,93102,'op_sub_93b')",
+                (sid, m_ev, t_h, p_sub_b),
+            )
+
+            lu_b = _empty_lu_dict()
+            _append_lu_match(
+                lu_b, "om_pn93b", "ot_ch", "ot_ca",
+                [(ok, f"B {i}", 0, True, 90.0, 0.0, "") for i, (_p, ok, _sh) in enumerate(xi_b, 1)],
+                emit_formation_place=False,
+            )
+            lu_b_path = _write_parquet(td_p / "opta_lineups.parquet", lu_b)
+            ps_b_path = _write_parquet(td_p / "opta_player_stats.parquet", {
+                "match_id": ["om_pn93b"],
+                "team_id": ["ot_ch"],
+                "player_id": [xi_b[0][1]],
+                "minsPlayed": [90.0],
+                "touches": [40.0],
+            })
+            # Partial opta_events.parquet variants missing timing or actor attribution columns:
+            partial_ev_cases = [
+                ("missing_minute", {"match_id": ["om_pn93b"], "team_id": ["ot_ch"], "event_type": ["goal"], "player_id": [xi_b[0][1]], "related_player_id": [None]}),
+                ("missing_player_id", {"match_id": ["om_pn93b"], "team_id": ["ot_ch"], "event_type": ["goal"], "minute": [65.0], "related_player_id": [None]}),
+                ("missing_team_id", {"match_id": ["om_pn93b"], "event_type": ["goal"], "minute": [65.0], "player_id": [xi_b[0][1]], "related_player_id": [None]}),
+                ("missing_rel_and_sub_cols", {"match_id": ["om_pn93b"], "team_id": ["ot_ch"], "event_type": ["goal"], "minute": [65.0], "player_id": [xi_b[0][1]]}),
+                ("only_match_and_type", {"match_id": ["om_pn93b"], "event_type": ["goal"]}),
+            ]
+            for case_name, ev_dict in partial_ev_cases:
+                case_dir = td_p / f"case_{case_name}"
+                case_dir.mkdir()
+                ev_p = _write_parquet(case_dir / "opta_events.parquet", ev_dict)
+                sh_p = _write_parquet(case_dir / "opta_shot_events.parquet", {
+                    "match_id": ["om_pn93b"], "player_id": [xi_b[0][1]], "event_id": [93101],
+                })  # missing minute & team_id
+                _write_parquet(case_dir / "events_Codex_League.parquet", {
+                    "match_id": ["om_pn93b"], "player_id": [xi_b[0][1]], "type_id": [1],
+                })  # missing team_id, event_id, minute
+                rep = _replay_opta_match_facts_from_parquets(
+                    self.db, [(sid, m_ev, "om_pn93b")],
+                    opta_events_path=ev_p, opta_shot_events_path=sh_p,
+                    scratch_dir=case_dir, allow_remote=False, dry_run=False,
+                )
+                self.assertEqual(rep["replayed_events_mids"], set(), f"PN-93b ({case_name}): partial opta_events must NOT be replayed")
+                self.assertEqual(rep["replayed_shots_mids"], set(), f"PN-93b ({case_name}): partial opta_shot_events must NOT be replayed")
+                self.assertEqual(rep["replayed_actions_mids"], set(), f"PN-93b ({case_name}): partial events_<comp> must NOT be replayed")
+                # Existing DB facts remain 100% intact with player_id=p_sub_b & minute=65!
+                self.assertEqual(
+                    self.db.execute("SELECT player_id, minute FROM core.match_events WHERE match_id=%s", (m_ev,)).fetchone(),
+                    (p_sub_b, 65),
+                    f"PN-93b ({case_name}): existing core.match_events must not be corrupted",
+                )
+            # And end-to-end through repair_opta_over11_starters: partial opta_events.parquet MUST fail closed (deferred)!
+            part_dir = td_p / "case_only_match_and_type"
+            with psycopg.connect(DSN, autocommit=True) as collect_c, psycopg.connect(DSN, autocommit=True) as calc_c:
+                collect_c.execute("SET ROLE vega_collect")
+                calc_c.execute("SET ROLE vega_calc")
+                r_o11 = repair_opta_over11_starters(
+                    collect_c, opta_lineups_path=lu_b_path, opta_player_stats_path=ps_b_path,
+                    calc_conn=calc_c, scratch_dir=part_dir, dry_run=False,
+                )
+                self.assertEqual(r_o11["status"], "ok", r_o11)
+                self.assertEqual(r_o11["ghost_rows_purged"], 0, r_o11)
+                self.assertGreaterEqual(r_o11["deferred_has_actions"], 1, r_o11)
+            self.assertEqual(
+                self.db.execute("SELECT is_starter FROM core.lineup_players WHERE match_id=%s AND player_id=%s", (m_ev, p_sub_b)).fetchone()[0],
+                True,
+                "PN-93b: partial opta_events must not cause player to be purged or flipped",
+            )
+
+            # --- PN-93c: repair_false_dob_merges must reparent frozen agg.round_teams + journal migrated_pm ---
+            # Pair 1 (inline calc_conn): 1 normal frozen round_team + 1 conflict frozen round_team where loser already has another slot
+            p_surv1 = self._mk_player("Surv One", date(2004, 6, 1), "FRA", pitch_key="p_s1", opta_key="op_s1")
+            p_los1 = self._mk_player("Loser One", date(1994, 6, 1), "FRA", merged_into=p_surv1)
+            m_rt_ok = self._mk_match(ed, sid, t_h, t_a, date(2025, 10, 10), "om_rt_ok")
+            m_rt_conf = self._mk_match(ed, sid, t_h, t_a, date(2025, 10, 11), "om_rt_conf")
+            # Pair 2 (deferred calc_conn=None -> Pass 6 recovery via migrated_pm journal):
+            p_surv2 = self._mk_player("Surv Two", date(2005, 7, 2), "FRA", pitch_key="p_s2", opta_key="op_s2")
+            p_los2 = self._mk_player("Loser Two", date(1993, 7, 2), "FRA", merged_into=p_surv2)
+            m_rt_def = self._mk_match(ed, sid, t_h, t_a, date(2025, 10, 12), "om_rt_def")
+
+            for mid, pid in ((m_rt_ok, p_surv1), (m_rt_conf, p_surv1), (m_rt_def, p_surv2)):
+                self.db.execute("INSERT INTO core.lineup_players(season_id, match_id, team_id, player_id, is_starter, shirt_number) VALUES (%s,%s,%s,%s,true,9)", (sid, mid, t_h, pid))
+                self.db.execute("INSERT INTO core.opta_lineup_details(season_id, match_id, team_id, player_id, position, minutes_played, opta_player_key) VALUES (%s,%s,%s,%s,'Midfielder',90,NULL)", (sid, mid, t_h, pid))
+                self.db.execute("INSERT INTO core.player_match_stats(season_id, match_id, team_id, player_id, minutes_played, goals) VALUES (%s,%s,%s,%s,90,1)", (sid, mid, t_h, pid))
+
+            for rk in ("R1", "R2", "R3"):
+                self.db.execute(
+                    """INSERT INTO agg.league_rounds(
+                         competition_season_id, round_key, season_id, label,
+                         window_start, window_end, matches, played, excused, last_match_at, status
+                       ) VALUES (%s,%s,%s,%s,'2025-10-10T00:00:00Z','2025-10-12T23:59:59Z',1,1,0,'2025-10-12T20:00:00Z','closed')""",
+                    (ed, rk, sid, rk),
+                )
+            # R1: survivor selected on m_rt_ok -> MUST reparent to p_los1 inline!
+            self.db.execute(
+                "INSERT INTO agg.round_teams(competition_season_id, round_key, slot, line, slot_role, formation, player_id, team_id, match_id, season_id, role, minutes, z) VALUES (%s,'R1',1,2,'midfielder','4-3-3',%s,%s,%s,%s,'midfielder',90,2.5)",
+                (ed, p_surv1, t_h, m_rt_ok, sid),
+            )
+            # R2: survivor selected on m_rt_conf slot 1, AND p_los1 already occupies slot 2 -> conflict guard MUST skip cleanly!
+            self.db.execute(
+                "INSERT INTO agg.round_teams(competition_season_id, round_key, slot, line, slot_role, formation, player_id, team_id, match_id, season_id, role, minutes, z) VALUES (%s,'R2',1,2,'midfielder','4-3-3',%s,%s,%s,%s,'midfielder',90,2.1),(%s,'R2',2,2,'midfielder','4-3-3',%s,%s,%s,%s,'midfielder',90,1.9)",
+                (ed, p_surv1, t_h, m_rt_conf, sid, ed, p_los1, t_h, m_rt_ok, sid),
+            )
+            # R3: survivor2 selected on m_rt_def -> deferred to Pass 6 recovery via migrated_pm!
+            self.db.execute(
+                "INSERT INTO agg.round_teams(competition_season_id, round_key, slot, line, slot_role, formation, player_id, team_id, match_id, season_id, role, minutes, z) VALUES (%s,'R3',1,2,'midfielder','4-3-3',%s,%s,%s,%s,'midfielder',90,2.8)",
+                (ed, p_surv2, t_h, m_rt_def, sid),
+            )
+
+            lu_c1 = _empty_lu_dict()
+            _append_lu_match(lu_c1, "om_rt_ok", "ot_ch", "ot_ca", [("op_los1", "Loser One", 9, True, 90.0, 0.0, "Midfielder")])
+            _append_lu_match(lu_c1, "om_rt_conf", "ot_ch", "ot_ca", [("op_los1", "Loser One", 9, True, 90.0, 0.0, "Midfielder")])
+            lu_c1_p = _write_parquet(td_p / "lu_c1.parquet", lu_c1)
+            pl_c1_p = _write_parquet(td_p / "pl_c1.parquet", {
+                "player_id": ["op_s1", "op_los1"],
+                "player_name": ["Surv One", "Loser One"],
+                "first_name": ["Surv", "Loser"],
+                "last_name": ["One", "One"],
+                "dob": ["2004-06-01", "1994-06-01"],
+                "nationality": ["France", "France"],
+            })
+
+            # Scenario 1: live with calc_conn -> inline reparents R1 to p_los1, skips R2 conflict cleanly!
+            with psycopg.connect(DSN, autocommit=True) as collect_c, psycopg.connect(DSN, autocommit=True) as calc_c:
+                collect_c.execute("SET ROLE vega_collect")
+                calc_c.execute("SET ROLE vega_calc")
+                r_c1 = repair_false_dob_merges(
+                    collect_c, opta_lineups_path=lu_c1_p, opta_players_path=pl_c1_p, calc_conn=calc_c, dry_run=False,
+                )
+                self.assertEqual(r_c1["status"], "ok", r_c1)
+                self.assertEqual(r_c1["pairs_unmerged"], 1, r_c1)
+                self.assertEqual(r_c1.get("round_teams_reparented"), 1, r_c1)
+            self.assertEqual(
+                self.db.execute("SELECT player_id FROM agg.round_teams WHERE competition_season_id=%s AND round_key='R1' AND slot=1", (ed,)).fetchone()[0],
+                p_los1,
+                "PN-93c: frozen agg.round_teams R1 must be reparented to unmerged loser",
+            )
+            self.assertEqual(
+                self.db.execute("SELECT player_id FROM agg.round_teams WHERE competition_season_id=%s AND round_key='R2' AND slot=1", (ed,)).fetchone()[0],
+                p_surv1,
+                "PN-93c: conflicting round R2 must not create duplicate loser entry",
+            )
+
+            # Scenario 2: live WITHOUT calc_conn (as vega_collect) -> records migrated_pm in _AGG_PENDING_TAG, then Pass 6 reparents R3!
+            lu_c2 = _empty_lu_dict()
+            _append_lu_match(lu_c2, "om_rt_def", "ot_ch", "ot_ca", [("op_los2", "Loser Two", 9, True, 90.0, 0.0, "Midfielder")])
+            lu_c2_p = _write_parquet(td_p / "lu_c2.parquet", lu_c2)
+            pl_c2_p = _write_parquet(td_p / "pl_c2.parquet", {
+                "player_id": ["op_s2", "op_los2"],
+                "player_name": ["Surv Two", "Loser Two"],
+                "first_name": ["Surv", "Loser"],
+                "last_name": ["Two", "Two"],
+                "dob": ["2005-07-02", "1993-07-02"],
+                "nationality": ["France", "France"],
+            })
+            with psycopg.connect(DSN, autocommit=True) as collect_c:
+                collect_c.execute("SET ROLE vega_collect")
+                r_c2 = repair_false_dob_merges(
+                    collect_c, opta_lineups_path=lu_c2_p, opta_players_path=pl_c2_p, calc_conn=None, dry_run=False,
+                )
+                self.assertEqual(r_c2["status"], "incomplete", r_c2)
+            pend_rows = self.db.execute(
+                "SELECT checkpoint FROM ops.panna_sync_state WHERE release_tag=%s AND asset_name LIKE 'dob_unmerge:%%'",
+                (_AGG_PENDING_TAG,),
+            ).fetchall()
+            self.assertEqual(len(pend_rows), 1, pend_rows)
+            pend_payload = json.loads(pend_rows[0][0])
+            self.assertIn([sid, m_rt_def, p_surv2, p_los2], pend_payload.get("migrated_pm") or [], pend_payload)
+
+            # Pass 6 recovery with calc_conn consumes migrated_pm and reparents R3 to p_los2!
+            with psycopg.connect(DSN, autocommit=True) as collect_c, psycopg.connect(DSN, autocommit=True) as calc_c:
+                collect_c.execute("SET ROLE vega_collect")
+                calc_c.execute("SET ROLE vega_calc")
+                r_p6 = repair_player_ownership(
+                    collect_c, opta_lineups_path=lu_c2_p, opta_players_path=pl_c2_p,
+                    calc_conn=calc_c, dry_run=False,
+                )
+                self.assertEqual(r_p6["status"], "ok", r_p6)
+            self.assertEqual(
+                self.db.execute("SELECT player_id FROM agg.round_teams WHERE competition_season_id=%s AND round_key='R3' AND slot=1", (ed,)).fetchone()[0],
+                p_los2,
+                "PN-93c: Pass 6 recovery must consume migrated_pm journal and reparent R3 to p_los2",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
