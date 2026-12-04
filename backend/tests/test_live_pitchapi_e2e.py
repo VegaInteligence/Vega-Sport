@@ -4372,14 +4372,17 @@ class PitchApiLivePostgresE2ETest(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT field FROM ops.live_discrepancies WHERE match_id=53").fetchall(), [])
         st53 = store.get_state("m_aud053")
         self.assertIsInstance(st53.get("pending_handoff_funnel"), dict, f"PL-54: failed funnel update must persist pending_handoff_funnel: {st53}")
-        self.assertEqual(st53["pending_handoff_funnel"]["resolved_count"], 1, st53["pending_handoff_funnel"])
-        self.assertTrue(st53["pending_handoff_funnel"]["matched"], st53["pending_handoff_funnel"])
+        pf_day1 = st53["pending_handoff_funnel"].get("2026-12-05") if "2026-12-05" in st53["pending_handoff_funnel"] else st53["pending_handoff_funnel"]
+        self.assertEqual(pf_day1["resolved_count"], 1, st53["pending_handoff_funnel"])
+        self.assertTrue(pf_day1["matched"], st53["pending_handoff_funnel"])
         # PR #375 Codex P1 (4801513049): pending_handoff_funnel["now"] must be int AND DynamoStore._item() must serialize nested floats without TypeError!
-        self.assertIsInstance(st53["pending_handoff_funnel"]["now"], int, f"PL-54 P1: pending_handoff_funnel.now must be int, got {type(st53['pending_handoff_funnel']['now'])}")
+        self.assertIsInstance(pf_day1["now"], int, f"PL-54 P1: pending_handoff_funnel.now must be int, got {type(pf_day1['now'])}")
         from vega.live.store import DynamoStore
         ddb_probe = DynamoStore({"state": "s", "events": "e", "stats": "st"}, client=object())
         ser = ddb_probe._item(st53)
-        self.assertEqual(ddb_probe._plain(ser)["pending_handoff_funnel"]["resolved_count"], 1)
+        ser_pf = ddb_probe._plain(ser)["pending_handoff_funnel"]
+        ser_day1 = ser_pf.get("2026-12-05") if isinstance(ser_pf, dict) and "2026-12-05" in ser_pf else ser_pf
+        self.assertEqual(ser_day1["resolved_count"], 1)
         nested_ser = ddb_probe._item({"match": "m_nested", "meta": {"ts": 1796504700.5, "vals": [1.25, {"sub": 2.5}]}})
         self.assertEqual(ddb_probe._plain(nested_ser)["meta"], {"ts": 1796504700.5, "vals": [1.25, {"sub": 2.5}]})
 
@@ -4409,6 +4412,38 @@ class PitchApiLivePostgresE2ETest(unittest.TestCase):
         funnel_restarted = store.get_state(funnel_key) or {}
         self.assertEqual(funnel_restarted["by_match"]["m_aud053"]["resolved_count"], 1, "PL-54: retry after crash-before-clear must be idempotent (no double count)")
         self.assertEqual(funnel_restarted["total_resolved"], 1, funnel_restarted)
+
+        # PR #375 Codex P2 (4801731170): cross-UTC-midnight pending funnel preservation!
+        # 1) Create a mismatch & resolve it BEFORE UTC midnight (2026-12-05T23:59:30Z) while funnel write fails:
+        self.db.execute("UPDATE core.match_events SET player_id=8 WHERE match_id=53 AND seq=0")
+        self.db.execute("UPDATE core.matches SET revision=4 WHERE id=53")
+        now_box["t"] = datetime(2026, 12, 5, 23, 58, 0, tzinfo=timezone.utc)
+        ing2.step()
+        self.db.execute("UPDATE core.match_events SET player_id=7 WHERE match_id=53 AND seq=0")
+        self.db.execute("UPDATE core.matches SET revision=5 WHERE id=53")
+        store.fail_matches.add("m_aud053")
+        now_box["t"] = datetime(2026, 12, 5, 23, 59, 30, tzinfo=timezone.utc)
+        ing2.step()
+        # 2) Cross UTC midnight to 2026-12-06T00:00:30Z with another core edit (no resolution) while funnel STILL fails:
+        self.db.execute("UPDATE core.matches SET revision=6 WHERE id=53")
+        now_box["t"] = datetime(2026, 12, 6, 0, 0, 30, tzinfo=timezone.utc)
+        ing2.step()
+        st53_mid = store.get_state("m_aud053")
+        pf_mid = st53_mid.get("pending_handoff_funnel") or {}
+        self.assertIn("2026-12-05", pf_mid, f"PL-54 P2: pre-midnight UTC day must be preserved separately: {pf_mid}")
+        self.assertIn("2026-12-06", pf_mid, f"PL-54 P2: post-midnight UTC day must be stored separately: {pf_mid}")
+        self.assertEqual(pf_mid["2026-12-05"]["resolved_count"], 1, pf_mid)
+        self.assertEqual(pf_mid["2026-12-06"]["resolved_count"], 0, f"PL-54 P2: Day 2 must NOT absorb Day 1 resolutions: {pf_mid}")
+        # 3) Recover DynamoDB -> Day 1 receives its resolution (1 -> 2), Day 2 gets 0 resolutions (never double-counted across days):
+        store.fail_matches.clear()
+        now_box["t"] = datetime(2026, 12, 6, 0, 0, 35, tzinfo=timezone.utc)
+        ing2.step()
+        self.assertNotIn("pending_handoff_funnel", store.get_state("m_aud053"))
+        funnel_day1 = store.get_state(f"{HANDOFF_AUDIT_PREFIX}pitchapi#2026-12-05") or {}
+        funnel_day2 = store.get_state(f"{HANDOFF_AUDIT_PREFIX}pitchapi#2026-12-06") or {}
+        self.assertEqual(funnel_day1["by_match"]["m_aud053"]["resolved_count"], 2, funnel_day1)
+        self.assertEqual(funnel_day2["by_match"]["m_aud053"]["resolved_count"], 0, funnel_day2)
+        self.assertEqual(funnel_day2["total_resolved"], 0, funnel_day2)
         adapter.close()
 
 

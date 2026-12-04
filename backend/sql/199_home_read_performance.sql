@@ -1,6 +1,7 @@
--- vega:online
 -- GH #374 / VI-197: eliminate /api/read/home?leagues=all 8 s statement_timeout (503 DATA_UNAVAILABLE)
 -- on multi-edition (115+ editions, 22,000+ matches) seasons under db.t4g.medium cold cache.
+-- Note: deliberately NOT marked `-- vega:online` because CREATE INDEX on core.matches takes a SHARE lock;
+-- infra/aws/deploy.sh stops worker and backfill before applying this migration.
 --
 -- 1. Covering expression index on core.matches for UTC-day range scans used by windowed /api/read/home
 --    and /api/read/home-local queries (matches_season_utc_day), replacing full-season api.fixtures scans.

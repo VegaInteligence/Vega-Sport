@@ -48,9 +48,11 @@ All three workstreams failed RED before implementation:
    - Failed: `AssertionError: unexpectedly None : PN-93a: current-alias unresolved match_action player must NOT be deleted`
 4. `PL-52` (PR #370 Codex P2 `4793606436`, `test_pl52_pr370_codex_flush_pending_embargo_enforces_shared_deadline`):
    - Failed: `AssertionError: 10 != 0 : PL-52: max_wall_seconds=0 must not perform writes, got 10`
-5. `PL-53` + `PL-54` (PR #362 Codex P2s `4769795782` & `4769983357` + PR #375 Codex P1 `4801513049`, `test_pl53_pl54_pr362_codex_missing_core_audit_and_funnel_retry`):
+5. `PL-53` + `PL-54` (PR #362 Codex P2s `4769795782` & `4769983357` + PR #375 Codex P1 `4801513049` & P2 `4801731170`, `test_pl53_pl54_pr362_codex_missing_core_audit_and_funnel_retry`):
    - Failed: `AssertionError: None != ['no_core_view']` (missing core audit skipped); funnel retry + idempotent `check_seq` / `resolved_by_seq` recovery verified GREEN.
    - PR #375 Codex P1 (`4801513049`): Failed RED (`AssertionError: 1796504700.0 is not an instance of <class 'int'>`) before switching `pending_handoff_funnel["now"]` to `int(now.timestamp())` and adding recursive `_ddb_value()` float→`Decimal` normalization in `DynamoStore._item()` and `touch_watermarks()`, then verified GREEN with real boto3 `TypeSerializer` round-trip.
+   - PR #375 Codex P2 (`4801731170`): Failed RED (`AssertionError: '2026-12-05' not found in {'utc_day': '2026-12-06', ..., 'resolved_by_seq': {'5': 1}}`) before keying `pending_handoff_funnel` per `utc_day` (`_pending_funnel_by_day()`), then verified GREEN (Day 1 and Day 2 stored and flushed independently with zero cross-day leak).
+   - PR #375 Codex P2 (`4801731147`, `gh374-home-scale.test.mjs`): Failed RED (`199_home_read_performance.sql builds a blocking core.matches index and must not be marked -- vega:online`) before removing `-- vega:online`, then verified GREEN (`gh374-home-scale` 3/3, `test_deploy_migrations` 6/6).
 6. `GH374-4` (PR #361 Codex P1 `4769791956`, `test_C6_pr361_codex_disposable_db_guard_rejects_local_dev_db` + `CloneTest.test_C6_only_a_suite_s_own_base_on_a_local_server`):
    - Failed: `template_base.clone()` accepted and dropped/recreated `vega_v2_local`, `vega_v2_dev`, `vega_v2_prod`, `vega_v2_staging`, and `vega_v2_custom` (stray DBs dropped before GREEN re-run).
 
@@ -60,7 +62,7 @@ All three workstreams failed RED before implementation:
 # 1. Full Node Read API suite (489 tests including gh374-home-scale, home*, site-speed-max, public-cold-reads, perf-read-api, smoke-favourites)
 PYTHONPATH=backend VEGA_V2_API_NODE_TEST_DSN="postgresql://postgres:postgres@127.0.0.1:55483/vega_v2_api_node_test" npm test --prefix backend/api
 
-# 2. Deployment migration replay from production baseline (including online 199_home_read_performance.sql)
+# 2. Deployment migration replay from production baseline (including 199_home_read_performance.sql, non-online so deploy.sh stops collection services)
 PYTHONPATH=backend VEGA_V2_DEPLOY_TEST_DSN="postgresql://postgres:postgres@127.0.0.1:55483/vega_v2_deploy_test" python3 -m unittest backend.tests.test_deploy_migrations
 
 # 3. Worker, urllib3==2.8.0 floor, site-speed, and forecast suites
@@ -86,7 +88,7 @@ VEGA_V2_TM_HISTORY_TEST_DSN="postgresql://postgres:postgres@127.0.0.1:55483/vega
 | Suite | Result | Duration | Notes |
 |---|---|---|---|
 | `npm test --prefix backend/api` | **489/489 PASS** | 263.0 s | Includes `gh374-home-scale.test.mjs` (3/3), `home.test.mjs`, `site-speed-max.test.mjs`, `public-cold-reads.test.mjs`, `perf-read-api.test.mjs`, `smoke-favourites.test.mjs` |
-| `test_deploy_migrations` | **6/6 PASS** | 7.5 s | `199_home_read_performance.sql` applies online & idempotently on production baseline |
+| `test_deploy_migrations` | **6/6 PASS** | 6.5 s | `199_home_read_performance.sql` applies idempotently on production baseline (without `-- vega:online`) |
 | `test_vague2_worker_optimisations` + `test_site_speed_optimisations` + `test_forecast` | **68/68 PASS** | 17.1 s | Confirms `urllib3==2.8.0` floor, `PoolManager` usage, and site-speed contracts |
 | `test_ci_zones` | **31/31 PASS** | 6.0 s | All changed paths map cleanly to CI zones |
 | `test_calculator.ApiViewTest` | **6/6 PASS** | 1.9 s | Confirms `201` `api.*` views and grants |

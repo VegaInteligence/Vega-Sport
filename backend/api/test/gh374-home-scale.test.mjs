@@ -1,7 +1,10 @@
 // GH #374 / VI-197: /api/read/home?leagues=all scale, query plan & parity E2E tests (red-before-code).
 // Failure modes: docs/calculs/09-audit-2026-11/FAILURE_MODES_OPTIMISATIONS.md (GH374-1, GH374-2).
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { createReader } from "../src/db.mjs";
 import { createHandler } from "../src/handler.mjs";
@@ -47,6 +50,11 @@ test("GH374-1: homeReadQuery avoids full-season api.fixtures materialization and
   const cleanStart = sql.indexOf("clean_ranked AS");
   const dirtyStart = sql.indexOf("league_sides AS");
   assert.ok(cleanStart >= 0 && dirtyStart > cleanStart, "clean_ranked AS ... league_sides AS order must stay intact");
+  // PR #375 Codex P2 (4801731147): 199_home_read_performance.sql creates an index on core.matches (SHARE lock)
+  // and must NOT carry `-- vega:online`, so deploy.sh stops collection services before running it.
+  const mig199Path = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../sql/199_home_read_performance.sql");
+  const mig199Sql = fs.readFileSync(mig199Path, "utf8");
+  assert.doesNotMatch(mig199Sql, /^\s*--\s*vega:online\b/m, "199_home_read_performance.sql builds a blocking core.matches index and must not be marked -- vega:online");
 });
 
 test("GH374-2: /api/read/home parity across scopes, archive, dirty fallback, UCL raceOpen, empty scope and generation fence", { skip }, async () => {
