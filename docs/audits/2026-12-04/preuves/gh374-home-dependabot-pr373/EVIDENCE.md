@@ -4,8 +4,9 @@
 - **Branch**: `fix/deploy-home-dependabot-codex`
 - **Issue**: GitHub [#374](https://github.com/VegaInteligence/Vega-Sport/issues/374) / Linear [VI-197](https://linear.app/vegainteligence/issue/VI-197/fixapisecuritypanna-eliminate-apireadhome-503-deploy-timeouts-upgrade)
 - **Failure-mode specs**:
-  - `docs/calculs/09-audit-2026-11/FAILURE_MODES_OPTIMISATIONS.md` (`GH374-1..GH374-3`)
+  - `docs/calculs/09-audit-2026-11/FAILURE_MODES_OPTIMISATIONS.md` (`GH374-1..GH374-4`)
   - `backend/vega/panna/FAILURE_MODES.md` (`PN-93`)
+  - `backend/vega/live/FAILURE_MODES.md` (`PL-52..PL-54`)
 
 ## 1. Setup & Environment
 
@@ -45,6 +46,12 @@ All three workstreams failed RED before implementation:
    - Failed: `AssertionError: (2, 7, 0) not greater than or equal to (2, 8, 0) : urllib3 must be >= 2.8.0 to patch CVE-2026-97687/88/89, found (2, 7, 0)`
 3. `PN-93` (`test_pn93_pr373_codex_followups`):
    - Failed: `AssertionError: unexpectedly None : PN-93a: current-alias unresolved match_action player must NOT be deleted`
+4. `PL-52` (PR #370 Codex P2 `4793606436`, `test_pl52_pr370_codex_flush_pending_embargo_enforces_shared_deadline`):
+   - Failed: `AssertionError: 10 != 0 : PL-52: max_wall_seconds=0 must not perform writes, got 10`
+5. `PL-53` + `PL-54` (PR #362 Codex P2s `4769795782` & `4769983357`, `test_pl53_pl54_pr362_codex_missing_core_audit_and_funnel_retry`):
+   - Failed: `AssertionError: None != ['no_core_view']` (missing core audit skipped); funnel retry + idempotent `check_seq` / `resolved_by_seq` recovery then verified GREEN.
+6. `GH374-4` (PR #361 Codex P1 `4769791956`, `test_C6_pr361_codex_disposable_db_guard_rejects_local_dev_db` + `CloneTest.test_C6_only_a_suite_s_own_base_on_a_local_server`):
+   - Failed: `template_base.clone()` accepted and dropped/recreated `vega_v2_local`, `vega_v2_dev`, `vega_v2_prod`, `vega_v2_staging`, and `vega_v2_custom` (stray DBs dropped before GREEN re-run).
 
 ## 4. Exact Rerun Commands & Observed Results (All Green)
 
@@ -63,6 +70,16 @@ PYTHONPATH=backend python3 -m unittest backend.tests.test_ci_zones
 
 # 5. Panna PN-86..PN-93 E2E suites (real PG 18.3 + vega_collect / vega_calc split roles)
 PYTHONPATH=backend VEGA_V2_PANNADATA_E2E_DSN="postgresql://postgres:postgres@127.0.0.1:55483/vega_v2_panna_res_pn93" python3 -m unittest backend.tests.test_panna_tricky_closure_pn89_e2e backend.tests.test_panna_residuals_pn86_pn88_e2e backend.tests.test_panna_phase2c_e2e
+
+# 6. Calculator api.* view inventory check (201 views after 199_home_read_performance.sql)
+PYTHONPATH=backend:backend/tests VEGA_V2_AGG_TEST_DSN="postgresql://postgres:postgres@127.0.0.1:55483/vega_v2_agg_test" python3 -m unittest test_calculator.ApiViewTest
+
+# 7. PR #370 (PL-52), PR #362 (PL-53/PL-54), and PR #361 (GH374-4) full regression suites
+VEGA_V2_LIVE_TEST_DSN="postgresql://postgres:postgres@127.0.0.1:55483/vega_v2_live_test" PYTHONPATH=backend:backend/tests python3 -m unittest test_live test_live_pitchapi_e2e
+VEGA_V2_LIVE_TEST_DSN="postgresql://postgres:postgres@127.0.0.1:55483/vega_v2_td_stream" PYTHONPATH=backend:backend/tests python3 -m unittest test_live_pitchapi_stream_e2e
+VEGA_V2_CLONE_TEST_DSN="postgresql://postgres:postgres@127.0.0.1:55483/vega_v2_clone_test" PYTHONPATH=backend:backend/tests python3 -m unittest test_template_base
+VEGA_V2_SOURCES_TEST_DSN="postgresql://postgres:postgres@127.0.0.1:55483/vega_v2_sources_test" PYTHONPATH=backend:backend/tests python3 -m unittest test_transfermarkt test_transfermarkt_history
+VEGA_V2_TM_HISTORY_TEST_DSN="postgresql://postgres:postgres@127.0.0.1:55483/vega_v2_tm_history_test" PYTHONPATH=backend:backend/tests python3 -m unittest test_tm_history
 ```
 
 | Suite | Result | Duration | Notes |
@@ -70,14 +87,20 @@ PYTHONPATH=backend VEGA_V2_PANNADATA_E2E_DSN="postgresql://postgres:postgres@127
 | `npm test --prefix backend/api` | **489/489 PASS** | 263.0 s | Includes `gh374-home-scale.test.mjs` (3/3), `home.test.mjs`, `site-speed-max.test.mjs`, `public-cold-reads.test.mjs`, `perf-read-api.test.mjs`, `smoke-favourites.test.mjs` |
 | `test_deploy_migrations` | **6/6 PASS** | 7.5 s | `199_home_read_performance.sql` applies online & idempotently on production baseline |
 | `test_vague2_worker_optimisations` + `test_site_speed_optimisations` + `test_forecast` | **68/68 PASS** | 17.1 s | Confirms `urllib3==2.8.0` floor, `PoolManager` usage, and site-speed contracts |
-| `test_ci_zones` | **31/31 PASS** | 8.0 s | All changed paths map cleanly to CI zones |
-| `test_panna_tricky_closure_pn89_e2e` + `test_panna_residuals_pn86_pn88_e2e` | **13/13 PASS** | 98.9 s | Verifies `PN-93a` (current/historical/transitively-merged Opta aliases in `ingest.py`), `PN-93b` (partial `opta_events`/`events_<comp>`/`opta_shot_events` schema rejection), `PN-93c` (inline `agg.round_teams` reparenting + conflict skip + `migrated_pm` Pass 6 recovery) |
+| `test_ci_zones` | **31/31 PASS** | 6.0 s | All changed paths map cleanly to CI zones |
+| `test_calculator.ApiViewTest` | **6/6 PASS** | 1.9 s | Confirms `201` `api.*` views and grants |
+| `test_panna_tricky_closure_pn89_e2e` + `test_panna_residuals_pn86_pn88_e2e` | **13/13 PASS** | 98.9 s | Verifies `PN-93a/b/c` (PR #373 Codex follow-ups) |
 | `test_panna_phase2c_e2e` | **8/8 PASS** | 60.0 s | Regression check on Phase 2c ownership & replay |
+| `test_live` + `test_live_pitchapi_e2e` | **30/30 PASS** | 8.2 s | Includes `PL-53`/`PL-54` (`test_pl53_pl54_pr362_codex_missing_core_audit_and_funnel_retry`: missing/unsettled core audit, 30 s throttle bypass, restart recovery, zero double-count via `check_seq`/`resolved_by_seq`) |
+| `test_live_pitchapi_stream_e2e` | **169/169 PASS** | 36.1 s | Includes `PL-52` (`test_pl52_pr370_codex_flush_pending_embargo_enforces_shared_deadline`) |
+| `test_template_base` | **14/14 PASS** | 21.9 s | Includes `GH374-4` (`test_C6_pr361_codex_disposable_db_guard_rejects_local_dev_db` + `CloneTest.test_C6`) |
+| `test_transfermarkt` + `test_transfermarkt_history` | **58/58 PASS** | 14.7 s | Confirms tightened disposable local DB guards still accept `vega_v2_sources_test` |
+| `test_tm_history` | **8/8 PASS** | 0.7 s | Confirms tightened disposable local DB guard still accepts `vega_v2_tm_history_test` |
 
-**Total verified local runs**: **615 / 615 PASS** (0 failures, 0 skipped). Temporary benchmark DB `vega_v2_home_bench` dropped after verification.
+**Total verified local runs**: **900 / 900 PASS** (0 failures, 0 skipped; excluding duplicate `test_ci_zones` re-run). Temporary benchmark DB `vega_v2_home_bench` and the 5 stray RED DBs (`vega_v2_local`, `vega_v2_dev`, `vega_v2_prod`, `vega_v2_staging`, `vega_v2_custom`) dropped cleanly.
 
-## 5. Remaining Unverified Scope (Until Merge & Deploy)
+## 5. Remaining Unverified Scope (Until Merge & Deploy — On Hold Per User Request)
 
-- Live AWS Deploy (`deploy.yml` `components=all`) and production RDS cold-cache `smoke-favourites.mjs` pass against `2026/2027&leagues=all` (to be verified once PR merges and deploys).
+- Live AWS Deploy (`deploy.yml` `components=all`) and production RDS cold-cache `smoke-favourites.mjs` pass against `2026/2027&leagues=all` (explicitly held by user due to ongoing production work; PR #375 is NOT merged and nothing has been deployed).
 - GitHub Dependabot automatic alert closure for Alerts #1, #2, #3 (occurs when `backend/requirements.txt` with `urllib3==2.8.0` lands on `main`).
 
