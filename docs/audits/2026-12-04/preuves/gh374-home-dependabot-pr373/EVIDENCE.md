@@ -102,8 +102,22 @@ VEGA_V2_TM_HISTORY_TEST_DSN="postgresql://postgres:postgres@127.0.0.1:55483/vega
 
 **Total verified local runs**: **900 / 900 PASS** (0 failures, 0 skipped; excluding duplicate `test_ci_zones` re-run). Temporary benchmark DB `vega_v2_home_bench` and the 5 stray RED DBs (`vega_v2_local`, `vega_v2_dev`, `vega_v2_prod`, `vega_v2_staging`, `vega_v2_custom`) dropped cleanly.
 
-## 5. Remaining Unverified Scope (Until Merge & Deploy — On Hold Per User Request)
+## 5. Follow-up Optimization `GH374-5` (Post-Deploy `47369538005` Cold-Cache Remediation, Branch `perf/home-read-cold-cache`)
 
-- Live AWS Deploy (`deploy.yml` `components=all`) and production RDS cold-cache `smoke-favourites.mjs` pass against `2026/2027&leagues=all` (explicitly held by user due to ongoing production work; PR #375 is NOT merged and nothing has been deployed).
-- GitHub Dependabot automatic alert closure for Alerts #1, #2, #3 (occurs when `backend/requirements.txt` with `urllib3==2.8.0` lands on `main`).
+- **Post-deploy production observation (`main@3c8d5076`, Deploy run `47369538005`)**:
+  - PR #375 landed cleanly (Steps 1–11c succeeded; Dependabot Alerts #1–#3 automatically marked `fixed`), but Step 12 (`smoke-favourites.mjs`) still hit `503 DATA_UNAVAILABLE` on cold cache immediately after deploy (`2026/2027&leagues=all`: `3,405 ms` warm; `2025/2026&leagues=all`: `6,591 ms` warm; `smoke-favourites.mjs` passed once CloudFront warmed).
+  - Root cause: unpartitioned 400-column `agg.player_season_stats` lacked a covering `(season_id, competition_season_id, player_id)` index (random heap fetches across multi-season rows), `agg.player_grade_editions` & `agg.player_match_grades` lacked covering indexes, and `homeReadQuery` still scanned 15-join `api.fixtures` across all window matches and dirty editions, probed `core.provider_ids` per window team (~1,380 probes), and looped `best_featured` across all `week_apps`.
+- **Implementation (`backend/sql/201_home_read_ultra.sql` without `-- vega:online` + `backend/api/src/routes/home.mjs`)**:
+  - 3 covering indexes (`player_season_stats_home_leaders`, `player_grade_editions_home_leaders`, `player_match_grades_home_week`) + 5 lean views (`api.home_match_dates`, `api.home_window_matches`, `api.home_team_names`, `api.home_team_profiles`, `api.home_weekly_grades`; `207` total `api.*` views after PR #377's `200_cup_match_details.sql`).
+  - `scope_editions` + pure `api.home_match_dates` 2-branch `window_raw`, `featured_club_keys` resolving only `lists.clubs` (~20 clubs via `api.internal_id`) + `window_team_names` via `api.home_team_names`, `ranks`/`streak` joined on `team_internal_id`, `best_featured` pinned to `ga.match_id = (SELECT match_id FROM featured)`, `display_fixtures` restricted to final ~25–35 displayed matches, `week_apps` on `api.home_weekly_grades`, `season_stats` on `player_season_stats_home_leaders` without upfront `player_grade_editions` join, `importance` only on `billboard_window ∪ upcoming_picked`, and `dirty` filtered to `simpleLeagues ∪ uefa` via `api.home_window_matches`.
+- **115-edition / 22,080-match / 180,000-appearance / 3-season (103,500 `player_season_stats`) PG 18.3 benchmark (`jit=off`, `vega_read`)**:
+  - `CLEAN (archive=false)`: `39,003` → **`17,102` shared buffers (`2.28×` fewer)**, `176.3 ms` → **`144.3 ms`**, `Temp=0`, **`player_season_stats_home_leaders` Index-Only Scan (`Heap Fetches=0`)**, **`PARITY: IDENTICAL (diffs=0)`**.
+  - `CLEAN (archive=true)`: `39,003` → **`17,102` shared buffers (`2.28×` fewer)**, `171.1 ms` → **`147.0 ms`**, `Temp=0`, **`PARITY: IDENTICAL (diffs=0)`**.
+  - `ALL 115 DIRTY (archive=false)`: `61,314` → **`17,968` shared buffers (`3.41×` fewer)**, `243.8 ms` → **`159.1 ms`**, `Temp=0`, **`PARITY: IDENTICAL (diffs=0)`**.
+  - `gh374-home-scale.test.mjs` 40-edition DB: `1,310` shared buffers (`42.8 ms` exec), verified RED before code (`RED_EXIT=1`) and GREEN after.
+- **Exact rerun commands & results (`perf/home-read-cold-cache`)**:
+  - `PYTHONPATH=backend VEGA_V2_API_NODE_TEST_DSN="postgresql://postgres:postgres@127.0.0.1:55483/vega_v2_api_node_test" npm test --prefix backend/api` → **489/489 PASS** (`229.5 s`, 0 fail, 0 skip).
+  - `PYTHONPATH=backend:backend/tests VEGA_V2_DEPLOY_TEST_DSN="postgresql://postgres:postgres@127.0.0.1:55483/vega_v2_deploy_test" VEGA_V2_AGG_TEST_DSN="postgresql://postgres:postgres@127.0.0.1:55483/vega_v2_agg_test" VEGA_V2_CLONE_TEST_DSN="postgresql://postgres:postgres@127.0.0.1:55483/vega_v2_clone_test" python3 -m unittest test_deploy_migrations test_calculator.ApiViewTest test_ci_zones test_template_base -v` → **57/57 PASS** (`34.1 s`).
+- **Remaining unverified until merge & Deploy**:
+  - Live AWS Deploy (`deploy.yml` `components=all`) applying `201_home_read_ultra.sql` and passing Step 12 (`smoke-favourites.mjs`) on cold production cache + live `Server-Timing` confirmation on `2026/2027&leagues=all` and `2025/2026&leagues=all`.
 
