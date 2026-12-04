@@ -628,6 +628,7 @@ class Reader:
         self._schema_errors = 0
         self._high_priority_streak = 0
         self._fairness_last = False
+        self._has_reep_links_cache = None
         self.counts = Counter()
 
     def now(self):
@@ -695,7 +696,14 @@ class Reader:
         return queued
 
     def _has_reep_links(self):
-        return bool(self.conn.execute("SELECT to_regclass('ops.reep_links') IS NOT NULL").fetchone()[0])
+        if self._has_reep_links_cache:
+            return True
+        found = bool(
+            self.conn.execute("SELECT to_regclass('ops.reep_links') IS NOT NULL").fetchone()[0]
+        )
+        if found:
+            self._has_reep_links_cache = True
+        return found
 
     def _quarantine_anti_join(self, entity_type, *, key_expr=None, entity_expr=None):
         """SQL predicate excluding key-level AND entity-level quarantines across ops.provider_links and ops.reep_links (P1-10)."""
@@ -865,7 +873,7 @@ class Reader:
 
     def quarantine(self):
         """A link whose provider's birth date differs from ours: doubted, shown nowhere."""
-        return self.conn.execute(
+        q_rows = self.conn.execute(
             """INSERT INTO ops.provider_links(entity_type, provider, provider_key, entity_id, rule, quarantined_at, quarantine_reason)
                SELECT 'player', 'transfermarkt', i.provider_key, i.entity_id, 'unknown', now(), 'birth_date_differs'
                FROM core.provider_ids i
@@ -875,8 +883,41 @@ class Reader:
                  AND pp.birth_date IS NOT NULL AND p.birth_date IS NOT NULL AND pp.birth_date <> p.birth_date
                ON CONFLICT (entity_type, provider, provider_key) DO UPDATE SET quarantined_at = coalesce(ops.provider_links.quarantined_at, now()),
                  quarantine_reason = coalesce(ops.provider_links.quarantine_reason, 'birth_date_differs')
-               WHERE ops.provider_links.quarantined_at IS NULL"""
-        ).rowcount
+               WHERE ops.provider_links.quarantined_at IS NULL
+               RETURNING provider_key"""
+        ).fetchall()
+        if self._has_reep_links():
+            # Universal lock order: ops.provider_links (locked above) -> ops.reep_links in ascending
+            # (entity_id, target_provider, target_key) order (matches rebind_reep_links_on_merge!).
+            self.conn.execute(
+                """WITH targets AS (
+                     SELECT rl.entity_type, rl.target_provider, rl.target_key,
+                            CASE
+                              WHEN coalesce(pl.quarantine_reason, '') ~ '^[a-z_]{1,40}$' THEN pl.quarantine_reason
+                              ELSE 'birth_date_differs'
+                            END AS q_reason
+                     FROM ops.reep_links rl
+                     JOIN ops.provider_links pl
+                       ON pl.entity_type = rl.entity_type
+                      AND pl.provider = rl.target_provider
+                      AND pl.provider_key = rl.target_key
+                     WHERE rl.entity_type = 'player'
+                       AND rl.target_provider = 'transfermarkt'
+                       AND rl.status <> 'quarantined'
+                       AND pl.quarantined_at IS NOT NULL
+                     ORDER BY rl.entity_id, rl.target_provider::text, rl.target_key
+                     FOR UPDATE OF rl
+                   )
+                   UPDATE ops.reep_links rl
+                   SET status = 'quarantined',
+                       status_reason = t.q_reason,
+                       updated_at = now()
+                   FROM targets t
+                   WHERE rl.entity_type = t.entity_type
+                     AND rl.target_provider = t.target_provider
+                     AND rl.target_key = t.target_key"""
+            )
+        return len(q_rows)
 
     def enqueue(self, now):
         current = self.current_season()
@@ -1299,12 +1340,13 @@ class Reader:
         written = 0
         # The same /players records as a profile read's: the same step for each, in ascending
         # core.players.id order so FK FOR KEY SHARE & contract advisory locks match panna/Store (PN-85).
+        pids_by_key = {p["key"]: self.player_of(p["key"]) for p in data["players"].values()}
         ordered_players = sorted(
             data["players"].values(),
-            key=lambda p: ((pid := self.player_of(p["key"])) is None, pid or 0, p["key"]),
+            key=lambda p: (pids_by_key[p["key"]] is None, pids_by_key[p["key"]] or 0, p["key"]),
         )
         for p in ordered_players:
-            written += self.observe(p, today, search_priority=priority)
+            written += self.observe(p, today, search_priority=priority, player=pids_by_key[p["key"]])
         for club, year, members in data["squads"]:
             self.squad(club, year, members, today)  # never empty here: fetch_search keeps a squad with members
         # Our players of that season (or the year before), by exact name, each name the only one.
@@ -1375,7 +1417,7 @@ class Reader:
             values)
         return 1
 
-    def observe(self, p, today, *, search_priority=None):
+    def observe(self, p, today, *, search_priority=None, player=...):
         """One /players record, from a profile read or a club search (search_priority, the search
         unit's): what changed since the provider's row is compared first (club, start or expiry:
         the transfers are due now; value: the values), then the row is written, then, for a player
@@ -1394,7 +1436,8 @@ class Reader:
                     (key, search_priority))
             if not p["complete"]:
                 return written
-        player = self.player_of(key)
+        if player is ...:
+            player = self.player_of(key)
         if player is None:
             return written
         if before is not None and (before[0], before[1]) != (p["value"], p["value_on"]):
@@ -1415,16 +1458,17 @@ class Reader:
         written = 0
         # PN-85: Process linked players in strictly ascending core.players.id order so FK FOR KEY SHARE
         # and transfermarkt.contracts advisory locks match panna & Store.references lock order.
+        pids_by_key = {u[0]: self.player_of(u[0]) for u in units}
         ordered_units = sorted(
             units,
-            key=lambda u: ((pid := self.player_of(u[0])) is None, pid or 0, u[0]),
+            key=lambda u: (pids_by_key[u[0]] is None, pids_by_key[u[0]] or 0, u[0]),
         )
         for key, priority in ordered_units:
             p = players.get(key)
             if p is None:
                 self.done("profile", key, priority, 0, status=404, error="NOT_FOUND", again=NOT_FOUND_AGAIN)
                 continue
-            written += self.observe(p, today)
+            written += self.observe(p, today, player=pids_by_key[key])
             if p["contract_issue"]:
                 self.failed("profile", [(key, priority)], Failed(p["contract_issue"], 200))
             else:
@@ -1612,7 +1656,10 @@ class Reader:
                     continue
                 team = self.team_of(club)
                 new[f"{side}_provider_club"] = club
-                new[f"{side}_team_id"] = team if team is not None or club != row[f"{side}_provider_club"] else row[f"{side}_team_id"]
+                if team is not None or club != row[f"{side}_provider_club"] or self._is_quarantined_club(club):
+                    new[f"{side}_team_id"] = team
+                else:
+                    new[f"{side}_team_id"] = row[f"{side}_team_id"]
             new.update(pending=move["pending"], absent_since=None, as_of=today)
         return {column: value for column, value in new.items() if row[column] != value}
 

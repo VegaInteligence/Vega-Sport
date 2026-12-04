@@ -2194,6 +2194,22 @@ def _canonical_country_code_safe(code: str | None) -> str | None:
     return _COUNTRY_CODE_ALIASES.get(norm, norm)
 
 
+def _countries_compatible_safe(code_a: str | None, code_b: str | None) -> bool:
+    """Delegate ISO2/ISO3/FIFA & UK home-nation country compatibility to reep.countries_compatible (PN-102)."""
+    if not code_a or not code_b:
+        return True
+    try:
+        from . import reep as _reep_mod
+        fn = getattr(_reep_mod, "countries_compatible", None)
+        if fn is not None:
+            return bool(fn(code_a, code_b))
+    except Exception:
+        pass
+    ca = _canonical_country_code_safe(code_a)
+    cb = _canonical_country_code_safe(code_b)
+    return not ca or not cb or ca == cb
+
+
 def _is_reep_pair_quarantined(conn, opta_key: str, tm_key: str) -> bool:
     """Return True if either provider key is quarantined in `ops.reep_links` or `ops.provider_links`."""
     if conn.execute("SELECT to_regclass('ops.reep_links') IS NOT NULL").fetchone()[0]:
@@ -2482,6 +2498,10 @@ def _cleanup_wrong_homonym_tm_history_tx(
             )
 
 
+class _AbortPass1Pair(Exception):
+    """Per-pair transactional abort in Pass 1 (e.g. concurrent Reep ledger quarantine)."""
+
+
 def _adoption_reep_compatible(
     cur,
     adopt_pid: int,
@@ -2490,13 +2510,19 @@ def _adoption_reep_compatible(
     reep_index,
     kh_mids: set[int] | list[int] | None = None,
 ) -> bool:
-    """Verify a NULL-DOB hijacker adoption candidate via 1:1 Reep opta<->transfermarkt bijection under lock (PN-75)."""
+    """Verify a NULL-DOB hijacker adoption candidate via 1:1 Reep opta<->transfermarkt bijection under lock (PN-75 / PN-99)."""
+    from .reep import verify_reep_player_pair_guards
+
     if not okey or reep_index is None:
         return False
     _reep_id, tm_key, err = reep_index.resolve_1to1_detailed("player", "opta", okey, "transfermarkt")
     if err is not None or not tm_key:
         return False
-    if _is_reep_pair_quarantined(cur, okey, tm_key):
+    ok_g, _rid_g, _reason_g = verify_reep_player_pair_guards(
+        cur, reep_index, opta_key=okey, entity_id=adopt_pid, tm_key=str(tm_key),
+        opta_match_ids=kh_mids, corroborated=False, require_ledger=True,
+    )
+    if not ok_g:
         return False
     row = cur.execute(
         """SELECT p.name, p.birth_date, p.country_code, pp.name AS tm_name, pp.birth_date AS tm_dob,
@@ -2539,9 +2565,7 @@ def _adoption_reep_compatible(
             return False
     if pdob is not None and tm_dob is not None and not _dobs_compatible(pdob, tm_dob, strong_name=_has_strong_name_pair([pname], [tm_name])):
         return False
-    cc_bio = _canonical_country_code_safe(bio.get("country_code"))
-    cc_cand = _canonical_country_code_safe(pcc)
-    if cc_bio and cc_cand and cc_bio != cc_cand:
+    if not _countries_compatible_safe(bio.get("country_code"), pcc):
         return False
     if kh_mids:
         kh_list = sorted({int(m) for m in kh_mids})
@@ -6027,6 +6051,7 @@ def _repair_player_ownership_impl(
                                 if outcome is None:
                                     # 1. Re-verify locked adoption target (merged_into, no current opta key, AND live name/DOB/TM/PitchAPI or Reep anchors!)
                                     adopted_tx = False
+                                    adopted_reep_meta: tuple[str, str] | None = None
                                     if adopt_cand_pid is not None and live.get(adopt_cand_pid) is None:
                                         has_opta_now = cur.execute(
                                             "SELECT EXISTS (SELECT 1 FROM core.provider_ids WHERE entity_type='player' AND provider='opta' AND entity_id=%s AND is_current)",
@@ -6052,8 +6077,11 @@ def _repair_player_ownership_impl(
                                             elif reep_index is not None and _adoption_reep_compatible(
                                                 cur, adopt_cand_pid, k_h, bio_h, reep_index, kh_mids=live_kh_att_mids,
                                             ):
+                                                r_id_ad, tm_k_ad, _r_err_ad = reep_index.resolve_1to1_detailed("player", "opta", k_h, "transfermarkt")
                                                 h_pid_tx = adopt_cand_pid
                                                 adopted_tx = True
+                                                if r_id_ad and tm_k_ad:
+                                                    adopted_reep_meta = (str(r_id_ad), str(tm_k_ad))
                                     if not adopted_tx:
                                         h_pid_tx = _create_hijacker_row(cur, k_h, bio_h)
 
@@ -6094,11 +6122,33 @@ def _repair_player_ownership_impl(
                                             if int(s_j) >= 2025:
                                                 changed_recent_tx.add((int(s_j), int(m_j)))
 
-                                    # 3. Rebind k_h from c_pid -> h_pid
+                                    # 3. Rebind k_h from c_pid -> h_pid (and mirror in ops.reep_links — PN-99 / PN-100!)
                                     cur.execute(
                                         "UPDATE core.provider_ids SET entity_id = %s, is_current = true, updated_at = now() WHERE entity_type='player' AND provider='opta' AND provider_key=%s",
                                         (h_pid_tx, k_h),
                                     )
+                                    from .reep import rebind_reep_link_key, record_reep_derived_link
+
+                                    if adopted_reep_meta is not None:
+                                        if not record_reep_derived_link(
+                                            cur,
+                                            entity_type="player",
+                                            target_provider="opta",
+                                            target_key=k_h,
+                                            entity_id=h_pid_tx,
+                                            reep_id=adopted_reep_meta[0],
+                                            release_stamp=str(getattr(reep_index, "stamp", "unknown")),
+                                            release_sha256=str(getattr(reep_index, "release_sha256", "0" * 64)),
+                                            direction="forward",
+                                            anchor_tier="tier0a",
+                                            anchor_provider="transfermarkt",
+                                            anchor_key=adopted_reep_meta[1],
+                                        ):
+                                            raise _AbortPass1Pair("REEP_LEDGER_WRITE_FAILED_ADOPTION")
+                                    else:
+                                        rebind_reep_link_key(
+                                            cur, "player", "opta", k_h, h_pid_tx, is_current=True, reason="player_split",
+                                        )
 
                                     # 3b. PN-65 wrong_tm_homonym (e.g. 13713 Gonzalo García 1983 vs 2004): detach/move the wrong
                                     #     homonym Transfermarkt link onto h_pid_tx, record identity_review, and restore c_pid DOB to k_v!
@@ -6127,12 +6177,37 @@ def _repair_player_ownership_impl(
                                                          AND provider_key = %s AND entity_id = %s""",
                                                     (h_pid_tx, set_cur_tm, tmk, c_pid),
                                                 )
+                                                rebind_reep_link_key(
+                                                    cur, "player", "transfermarkt", tmk, h_pid_tx,
+                                                    is_current=set_cur_tm, reason="wrong_homonym_tm_detached",
+                                                )
                                                 if set_cur_tm:
                                                     h_has_tm = True
                                             # PN-74 / P1-10: Move (when tm_matches_h) or delete wrong-homonym TM observations
                                             # and all 6 TM history tables off c_pid BEFORE _merge_player_full(d_pid -> c_pid)!
                                             _cleanup_wrong_homonym_tm_history_tx(
                                                 cur, c_pid, h_pid_tx, tm_keys_detach, move_to_target=bool(tm_matches_h),
+                                            )
+                                            # PN-103: Clear stale Transfermarkt birth_date_source_url & preferred_foot provenance on victim c_pid!
+                                            cur.execute(
+                                                """UPDATE core.players
+                                                   SET birth_date_source_url = CASE
+                                                         WHEN lower(coalesce(birth_date_source_url, '')) LIKE '%%transfermarkt%%' THEN NULL
+                                                         ELSE birth_date_source_url
+                                                       END,
+                                                       preferred_foot = CASE
+                                                         WHEN lower(coalesce(preferred_foot_source_url, '')) LIKE '%%transfermarkt%%' THEN NULL
+                                                         ELSE preferred_foot
+                                                       END,
+                                                       preferred_foot_source_url = CASE
+                                                         WHEN lower(coalesce(preferred_foot_source_url, '')) LIKE '%%transfermarkt%%' THEN NULL
+                                                         ELSE preferred_foot_source_url
+                                                       END,
+                                                       updated_at = now()
+                                                   WHERE id = %s
+                                                     AND (lower(coalesce(birth_date_source_url, '')) LIKE '%%transfermarkt%%'
+                                                          OR lower(coalesce(preferred_foot_source_url, '')) LIKE '%%transfermarkt%%')""",
+                                                (c_pid,),
                                             )
                                             record_review(
                                                 cur, "player", "transfermarkt", f"wrong_homonym_tm:{c_pid}:{h_pid_tx}",
@@ -6147,7 +6222,7 @@ def _repair_player_ownership_impl(
                                                 )
                                         if bio_v.get("dob") is not None:
                                             cur.execute(
-                                                "UPDATE core.players SET birth_date = %s, updated_at = now() WHERE id = %s",
+                                                "UPDATE core.players SET birth_date = %s, birth_date_source_url = NULL, updated_at = now() WHERE id = %s",
                                                 (bio_v["dob"], c_pid),
                                             )
                                         elif (
@@ -6158,7 +6233,7 @@ def _repair_player_ownership_impl(
                                             # P1-3 + R2-P1-6: Clear disproved wrong-homonym DOB when k_v has NULL DOB
                                             # ONLY when c_rec.dob matches tm_dob within <=1 day (never Jan-1 heuristic)!
                                             cur.execute(
-                                                "UPDATE core.players SET birth_date = NULL, updated_at = now() WHERE id = %s",
+                                                "UPDATE core.players SET birth_date = NULL, birth_date_source_url = NULL, updated_at = now() WHERE id = %s",
                                                 (c_pid,),
                                             )
 
@@ -6349,6 +6424,11 @@ def _repair_player_ownership_impl(
                             time.sleep(0.05)
                             continue
                         _olog("pass1_lock_retry_skipped", c_pid=c_pid, d_pid=d_pid, error=type(exc).__name__)
+                        summary["pairs_skipped_on_error"] += 1
+                        summary["status"] = "incomplete"
+                        break
+                    except _AbortPass1Pair as exc:
+                        _olog("pass1_reep_adoption_aborted", c_pid=c_pid, d_pid=d_pid, detail=str(exc)[:200])
                         summary["pairs_skipped_on_error"] += 1
                         summary["status"] = "incomplete"
                         break
@@ -7420,9 +7500,19 @@ def _repair_player_ownership_impl(
                 _reep_id, tm_k, err = reep_index.resolve_1to1_detailed("player", "opta", po_okey, "transfermarkt")
                 if err is not None or not tm_k or tm_k not in ra["tm_keys"]:
                     return False
-                if _is_reep_pair_quarantined(db, po_okey, tm_k):
-                    return False
-                return True
+                from .reep import verify_reep_player_pair_guards
+
+                ok_g, _rid_g, _reason_g = verify_reep_player_pair_guards(
+                    db,
+                    reep_index,
+                    opta_key=po_okey,
+                    entity_id=int(ra["id"]),
+                    tm_key=str(tm_k),
+                    opta_entity_id=int(rb["id"]),
+                    corroborated=True,
+                    require_ledger=False,
+                )
+                return bool(ok_g)
 
             def _pass3_pair_eligible(
                 db, ra: dict, rb: dict, same_sh: int, measured_slots: int, slot_eq: int, has_diff_coapp: bool
@@ -7430,7 +7520,7 @@ def _repair_player_ownership_impl(
                 """Return `(eligible, detach_po_wrong_tm, stale_pa_to_drop)` for Pass 3 P+PO dual-PitchAPI merge (PN-51..53 / PN-76)."""
                 if has_diff_coapp or same_sh < 3 or measured_slots < 3 or (slot_eq / measured_slots) < 0.85:
                     return False, False, []
-                if ra["cc"] and rb["cc"] and _canonical_country_code_safe(ra["cc"]) != _canonical_country_code_safe(rb["cc"]):
+                if not _countries_compatible_safe(ra["cc"], rb["cc"]):
                     return False, False, []
                 if _has_internal_anchor_conflict(ra):
                     return False, False, []
@@ -7732,6 +7822,13 @@ def _repair_player_ownership_impl(
                                                          AND entity_id = %s AND is_current""",
                                                     (po_pid,),
                                                 )
+                                                from .reep import rebind_reep_link_key
+
+                                                for tmk_p3 in l_rb["tm_keys"]:
+                                                    rebind_reep_link_key(
+                                                        cur, "player", "transfermarkt", str(tmk_p3), po_pid,
+                                                        is_current=False, reason="dual_pitch_wrong_tm_detached",
+                                                    )
                                                 _cleanup_wrong_homonym_tm_history_tx(
                                                     cur, po_pid, None, list(l_rb["tm_keys"]), move_to_target=False,
                                                 )
@@ -10409,43 +10506,51 @@ def merge_reep_zero_fact_stubs(
             ).fetchone()[0]
         )
 
-    def _stub_pair_passes_gates(db, o_pid: int, stub_pid: int, okey: str, tm_key: str) -> tuple[bool, date | None]:
-        if _is_reep_pair_quarantined(db, okey, tm_key):
-            return False, None
+    def _stub_pair_passes_gates(db, o_pid: int, stub_pid: int, okey: str, tm_key: str) -> tuple[bool, date | None, str | None]:
+        from .reep import is_placeholder_dob, verify_reep_player_pair_guards
+
         anc = _load_player_anchors(db, [o_pid, stub_pid])
         ro = anc.get(o_pid)
         rs = anc.get(stub_pid)
         if not ro or not rs or ro["merged_into"] is not None or rs["merged_into"] is not None:
-            return False, None
+            return False, None, None
         # Gate 1: exact provider topology
         if ro["opta_key"] != okey or ro["pitch_keys"] or ro["tm_keys"]:
-            return False, None
+            return False, None, None
         if rs["opta_key"] is not None or not rs["pitch_keys"] or tm_key not in rs["tm_keys"]:
-            return False, None
+            return False, None, None
         # Gate 2: zero facts on stub_pid across all 6 tables
         if not _stub_has_zero_facts(db, stub_pid):
-            return False, None
+            return False, None, None
         # Gate 3: strict name compatibility
         bio_o = bio_by_okey.get(okey)
         o_names = [n for n in (ro["name"], *(ro["opta_enames"] or ()), *_bio_match_names(bio_o, allow_mononym_disp=True)) if n]
         s_names = [n for n in (rs["name"], rs["tm_name"], *(rs["pa_names"] or ())) if n]
         if not o_names or not s_names or not any(_names_match_strict(on, sn) for on in o_names for sn in s_names):
-            return False, None
+            return False, None, None
         # Gate 4: zero DOB contradiction (enable Jan-1 tolerance ONLY on strong full-name match)
         strong_os = _has_strong_name_pair(o_names, s_names)
         o_dobs = [d for d in (ro["dob"], (bio_o or {}).get("dob")) if d is not None]
         s_dobs = [d for d in (rs["dob"], rs["tm_dob"]) if d is not None]
         if any(not _dobs_compatible(do, ds, strong_name=strong_os) for do in o_dobs for ds in s_dobs):
-            return False, None
-        # Gate 5: zero country contradiction after canonicalization
-        o_cc = _canonical_country_code_safe(ro["cc"] or (bio_o or {}).get("country_code"))
-        s_cc = _canonical_country_code_safe(rs["cc"])
-        if o_cc and s_cc and o_cc != s_cc:
-            return False, None
+            return False, None, None
+        # Gate 5: zero country contradiction after canonicalization (PN-102: ISO/FIFA + UK home nations)
+        if not _countries_compatible_safe(ro["cc"] or (bio_o or {}).get("country_code"), rs["cc"]):
+            return False, None, None
+        # Gate 6 (PN-99): Full Reep v1 guards (ledger, entity quarantine, PN-57 circularity, multi-anchor dissent, gender)
+        dob_corroborated = bool(
+            o_dobs and s_dobs and any(do == ds and not is_placeholder_dob(do) for do in o_dobs for ds in s_dobs)
+        )
+        ok_g, rid_g, _reason_g = verify_reep_player_pair_guards(
+            db, reep_index, opta_key=okey, entity_id=stub_pid, tm_key=tm_key,
+            opta_entity_id=o_pid, corroborated=dob_corroborated, require_ledger=True,
+        )
+        if not ok_g or not rid_g:
+            return False, None, None
         fill_dob = None
         if rs["dob"] is None:
             fill_dob = rs["tm_dob"] or ro["dob"] or (bio_o or {}).get("dob")
-        return True, fill_dob
+        return True, fill_dob, rid_g
 
     all_fks = _load_player_fks(conn)
     handled_core = {
@@ -10477,10 +10582,13 @@ def merge_reep_zero_fact_stubs(
     }
     other_core_ops_fks = [(s, t, c) for s, t, c in all_fks if s in ("core", "ops") and (s, t, c) not in handled_core]
 
+    class _AbortStubMerge(Exception):
+        pass
+
     merged_map: dict[int, int] = {}
     pending_assets: list[str] = []
     for o_pid, stub_pid, okey, tm_key in unique_pairs:
-        ok_pre, _ = _stub_pair_passes_gates(conn, o_pid, stub_pid, okey, tm_key)
+        ok_pre, _, _ = _stub_pair_passes_gates(conn, o_pid, stub_pid, okey, tm_key)
         if not ok_pre:
             summary["skipped"] += 1
             continue
@@ -10497,89 +10605,111 @@ def merge_reep_zero_fact_stubs(
         for _relock in range(2):
             need_m_relock = False
             tx_skipped_st = False
-            with conn.transaction():
-                with conn.cursor() as cur:
-                    if lock_mids:
-                        cur.execute("SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE", (lock_mids,))
-                    # PN-95: Use FOR UPDATE on core.players during merge (matching Pass 1-5 lock strength)
-                    cur.execute("SELECT id FROM core.players WHERE id = ANY(%s) ORDER BY id FOR UPDATE", (lock_pids,))
-                    live_by_s = _collect_player_sid_mids(cur, o_pid)
-                    live_mids = {int(m) for ms in (live_by_s or {}).values() for m in ms}
-                    if not live_mids.issubset(lock_mids):
-                        lock_mids = sorted(set(lock_mids) | live_mids)
-                        need_m_relock = True
-                    else:
-                        ok_live, fill_dob = _stub_pair_passes_gates(cur, o_pid, stub_pid, okey, tm_key)
-                        if not ok_live:
-                            tx_skipped_st = True
+            try:
+                with conn.transaction():
+                    with conn.cursor() as cur:
+                        if lock_mids:
+                            cur.execute("SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE", (lock_mids,))
+                        # PN-95: Use FOR UPDATE on core.players during merge (matching Pass 1-5 lock strength)
+                        cur.execute("SELECT id FROM core.players WHERE id = ANY(%s) ORDER BY id FOR UPDATE", (lock_pids,))
+                        live_by_s = _collect_player_sid_mids(cur, o_pid)
+                        live_mids = {int(m) for ms in (live_by_s or {}).values() for m in ms}
+                        if not live_mids.issubset(lock_mids):
+                            lock_mids = sorted(set(lock_mids) | live_mids)
+                            need_m_relock = True
                         else:
-                            dup_by_s = _merge_player_full(
-                                cur, o_pid, stub_pid, other_core_ops_fks,
-                                prefer_dup_opta=True, pitch_side="canon",
-                            )
-                            if fill_dob is not None:
-                                cur.execute(
-                                    "UPDATE core.players SET birth_date = %s, updated_at = now() WHERE id = %s AND birth_date IS NULL",
-                                    (fill_dob, stub_pid),
+                            ok_live, fill_dob, live_rid = _stub_pair_passes_gates(cur, o_pid, stub_pid, okey, tm_key)
+                            if not ok_live or not live_rid:
+                                tx_skipped_st = True
+                            else:
+                                dup_by_s = _merge_player_full(
+                                    cur, o_pid, stub_pid, other_core_ops_fks,
+                                    prefer_dup_opta=True, pitch_side="canon",
                                 )
-                            touched_mids = {int(m) for ms in (dup_by_s or {}).values() for m in ms}
-                            touched_seasons = {int(s) for s in (dup_by_s or {})}
-                            touched_eds: set[int] = set()
-                            stub_p_scopes: set[tuple[int, int, int]] = set()
-                            stub_t_scopes: set[tuple[int, int]] = set()
-                            if touched_mids:
-                                sorted_tmids = sorted(touched_mids)
-                                m_info = cur.execute(
-                                    "SELECT id, competition_season_id, home_team_id, away_team_id FROM core.matches WHERE id = ANY(%s) AND competition_season_id IS NOT NULL",
-                                    (sorted_tmids,),
-                                ).fetchall()
-                                touched_eds = {int(r[1]) for r in m_info}
-                                if touched_eds and touched_seasons:
-                                    covered_st_mids: set[int] = set()
-                                    for p_mid, p_ed, p_tid in cur.execute(
-                                        """SELECT DISTINCT u.match_id, m.competition_season_id, u.team_id
-                                           FROM (
-                                             SELECT match_id, team_id FROM core.player_match_stats
-                                             WHERE season_id = ANY(%s) AND match_id = ANY(%s) AND player_id = %s AND team_id IS NOT NULL
-                                             UNION
-                                             SELECT match_id, team_id FROM core.lineup_players
-                                             WHERE season_id = ANY(%s) AND match_id = ANY(%s) AND player_id = %s AND team_id IS NOT NULL
-                                             UNION
-                                             SELECT match_id, team_id FROM core.player_match_advanced
-                                             WHERE season_id = ANY(%s) AND match_id = ANY(%s) AND player_id = %s AND team_id IS NOT NULL
-                                           ) u
-                                           JOIN core.matches m ON m.id = u.match_id AND m.competition_season_id IS NOT NULL""",
-                                        (
-                                            sorted(touched_seasons), sorted_tmids, stub_pid,
-                                            sorted(touched_seasons), sorted_tmids, stub_pid,
-                                            sorted(touched_seasons), sorted_tmids, stub_pid,
-                                        ),
-                                    ).fetchall():
-                                        stub_p_scopes.add((int(p_ed), stub_pid, int(p_tid)))
-                                        covered_st_mids.add(int(p_mid))
-                                    for m_id, m_ed, h_tid, a_tid in m_info:
-                                        if int(m_id) not in covered_st_mids:
-                                            for tid_ in (h_tid, a_tid):
-                                                if tid_ is not None:
-                                                    stub_t_scopes.add((int(m_ed), int(tid_)))
-                            # R7-P0-1 + R8-P0-1: Enqueue & journal scoped 'player_season'/'team_season' (never 'competition_season'!)
-                            _bump_invalidation_tx(
-                                cur, pids={o_pid, stub_pid}, mids=touched_mids, eds=touched_eds,
-                                queue_dirty=False, player_scopes=stub_p_scopes, team_scopes=stub_t_scopes,
-                            )
-                            _record_agg_pending_tx(
-                                cur, asset_key,
-                                pids={o_pid, stub_pid},
-                                eds=touched_eds,
-                                mids=touched_mids,
-                                seasons=touched_seasons,
-                                pid_seasons={(p, s) for p in (o_pid, stub_pid) for s in touched_seasons},
-                                pid_mids={(p, m) for p in (o_pid, stub_pid) for m in touched_mids},
-                                scoped_only=True,
-                                player_scopes=stub_p_scopes,
-                                team_scopes=stub_t_scopes,
-                            )
-                            merged_tx = True
+                                # PN-99 (F08): Record Reep-derived Opta binding in ops.reep_links & ops.provider_links
+                                # so run_reep_audit excludes stub-merged pairs from precision ground truth!
+                                from .reep import record_reep_derived_link
+
+                                if not record_reep_derived_link(
+                                    cur,
+                                    entity_type="player",
+                                    target_provider="opta",
+                                    target_key=okey,
+                                    entity_id=stub_pid,
+                                    reep_id=live_rid,
+                                    release_stamp=str(getattr(reep_index, "stamp", "unknown")),
+                                    release_sha256=str(getattr(reep_index, "release_sha256", "0" * 64)),
+                                    direction="forward",
+                                    anchor_tier="tier0a",
+                                    anchor_provider="transfermarkt",
+                                    anchor_key=tm_key,
+                                ):
+                                    raise _AbortStubMerge()
+                                if fill_dob is not None:
+                                    cur.execute(
+                                        "UPDATE core.players SET birth_date = %s, updated_at = now() WHERE id = %s AND birth_date IS NULL",
+                                        (fill_dob, stub_pid),
+                                    )
+                                touched_mids = {int(m) for ms in (dup_by_s or {}).values() for m in ms}
+                                touched_seasons = {int(s) for s in (dup_by_s or {})}
+                                touched_eds: set[int] = set()
+                                stub_p_scopes: set[tuple[int, int, int]] = set()
+                                stub_t_scopes: set[tuple[int, int]] = set()
+                                if touched_mids:
+                                    sorted_tmids = sorted(touched_mids)
+                                    m_info = cur.execute(
+                                        "SELECT id, competition_season_id, home_team_id, away_team_id FROM core.matches WHERE id = ANY(%s) AND competition_season_id IS NOT NULL",
+                                        (sorted_tmids,),
+                                    ).fetchall()
+                                    touched_eds = {int(r[1]) for r in m_info}
+                                    if touched_eds and touched_seasons:
+                                        covered_st_mids: set[int] = set()
+                                        for p_mid, p_ed, p_tid in cur.execute(
+                                            """SELECT DISTINCT u.match_id, m.competition_season_id, u.team_id
+                                               FROM (
+                                                 SELECT match_id, team_id FROM core.player_match_stats
+                                                 WHERE season_id = ANY(%s) AND match_id = ANY(%s) AND player_id = %s AND team_id IS NOT NULL
+                                                 UNION
+                                                 SELECT match_id, team_id FROM core.lineup_players
+                                                 WHERE season_id = ANY(%s) AND match_id = ANY(%s) AND player_id = %s AND team_id IS NOT NULL
+                                                 UNION
+                                                 SELECT match_id, team_id FROM core.player_match_advanced
+                                                 WHERE season_id = ANY(%s) AND match_id = ANY(%s) AND player_id = %s AND team_id IS NOT NULL
+                                               ) u
+                                               JOIN core.matches m ON m.id = u.match_id AND m.competition_season_id IS NOT NULL""",
+                                            (
+                                                sorted(touched_seasons), sorted_tmids, stub_pid,
+                                                sorted(touched_seasons), sorted_tmids, stub_pid,
+                                                sorted(touched_seasons), sorted_tmids, stub_pid,
+                                            ),
+                                        ).fetchall():
+                                            stub_p_scopes.add((int(p_ed), stub_pid, int(p_tid)))
+                                            covered_st_mids.add(int(p_mid))
+                                        for m_id, m_ed, h_tid, a_tid in m_info:
+                                            if int(m_id) not in covered_st_mids:
+                                                for tid_ in (h_tid, a_tid):
+                                                    if tid_ is not None:
+                                                        stub_t_scopes.add((int(m_ed), int(tid_)))
+                                # R7-P0-1 + R8-P0-1: Enqueue & journal scoped 'player_season'/'team_season' (never 'competition_season'!)
+                                _bump_invalidation_tx(
+                                    cur, pids={o_pid, stub_pid}, mids=touched_mids, eds=touched_eds,
+                                    queue_dirty=False, player_scopes=stub_p_scopes, team_scopes=stub_t_scopes,
+                                )
+                                _record_agg_pending_tx(
+                                    cur, asset_key,
+                                    pids={o_pid, stub_pid},
+                                    eds=touched_eds,
+                                    mids=touched_mids,
+                                    seasons=touched_seasons,
+                                    pid_seasons={(p, s) for p in (o_pid, stub_pid) for s in touched_seasons},
+                                    pid_mids={(p, m) for p in (o_pid, stub_pid) for m in touched_mids},
+                                    scoped_only=True,
+                                    player_scopes=stub_p_scopes,
+                                    team_scopes=stub_t_scopes,
+                                )
+                                merged_tx = True
+            except _AbortStubMerge:
+                tx_skipped_st = True
             if need_m_relock:
                 if _relock == 1:
                     summary["skipped"] += 1
@@ -12465,6 +12595,11 @@ def repair_false_dob_merges(
                            VALUES ('player', 'opta', %s, %s, true)""",
                         (loser_okey, lid_i),
                     )
+                    from .reep import rebind_reep_link_key
+
+                    rebind_reep_link_key(
+                        cur, "player", "opta", loser_okey, lid_i, is_current=True, reason="false_dob_unmerged",
+                    )
 
                     # 3. Move ALL match-scoped rows safely via PK-collision-safe _move_table_slices / _move_pass_edges_slices (P1 #2)!
                     by_s_move = _group_by_season([(s_yr, mid_i) for s_yr, mid_i, _t in movable_triples])
@@ -12983,9 +13118,7 @@ def repair_pitchapi_lineup_duplicates(
                 summary["pairs_skipped_guard"] += 1
                 continue
 
-            cc1 = _canonical_country_code_safe(i1["cc"])
-            cc2 = _canonical_country_code_safe(i2["cc"])
-            same_cc_or_null = (not cc1 or not cc2 or cc1 == cc2)
+            same_cc_or_null = _countries_compatible_safe(i1["cc"], i2["cc"])
             if not same_cc_or_null and same_sh < 3 and not dobs_match_exact:
                 summary["pairs_skipped_guard"] += 1
                 continue

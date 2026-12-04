@@ -517,20 +517,20 @@ _ISO2_TO_FIFA: dict[str, str] = {
     "YT": "MYT", "ZA": "RSA", "ZM": "ZAM", "ZW": "ZIM",
 }
 _ISO_TO_FIFA: dict[str, str] = {
-    "ABW": "ARU", "AGO": "ANG", "ARE": "UAE", "ASM": "ASA", "ATG": "ATG", "BFA": "BFA",
-    "BGD": "BAN", "BGR": "BUL", "BHS": "BAH", "BMU": "BER", "BRB": "BRB", "BRN": "BRU",
+    "ABW": "ARU", "AGO": "ANG", "ARE": "UAE", "ASM": "ASA", "ATG": "ATG", "BAR": "BRB", "BFA": "BFA",
+    "BGD": "BAN", "BGR": "BUL", "BHS": "BAH", "BMU": "BER", "BRB": "BRB", "BRN": "BRU", "BUR": "BFA",
     "BTN": "BHU", "BWA": "BOT", "CAF": "CTA", "CHE": "SUI", "CHL": "CHI", "COD": "COD",
-    "COG": "CGO", "CRI": "CRC", "CYM": "CAY", "DEU": "GER", "DNK": "DEN", "DZA": "ALG",
+    "COG": "CGO", "CRI": "CRC", "CYM": "CAY", "DEU": "GER", "DNK": "DEN", "DZA": "ALG", "ESA": "SLV",
     "FJI": "FIJ", "GIN": "GUI", "GMB": "GAM", "GNB": "GNB", "GNQ": "EQG", "GRC": "GRE",
-    "GRD": "GRN", "GTM": "GUA", "HND": "HON", "HRV": "CRO", "HTI": "HAI", "IDN": "IDN",
-    "IRN": "IRN", "KHM": "CAM", "KNA": "SKN", "KWT": "KUW", "LBN": "LBN", "LBY": "LBY",
-    "LKA": "SRI", "LSO": "LES", "LVA": "LVA", "MDG": "MAD", "MMR": "MYA", "MNG": "MNG",
-    "MRT": "MTN", "MUS": "MRI", "MWI": "MWI", "MYS": "MAS", "NER": "NIG", "NGA": "NGA",
-    "NIC": "NCA", "NLD": "NED", "NPL": "NEP", "OMN": "OMA", "PHL": "PHI", "PRI": "PUR",
-    "PRT": "POR", "PRY": "PAR", "PSE": "PLE", "PYF": "TAH", "ROU": "ROU", "SAU": "KSA",
-    "SDN": "SDN", "SGP": "SIN", "SLB": "SOL", "SLV": "SLV", "SVN": "SLO", "SWZ": "SWZ",
-    "SYC": "SEY", "TCD": "CHA", "TGO": "TOG", "TON": "TGA", "TTO": "TRI", "TWN": "TPE",
-    "TZA": "TAN", "URY": "URU", "VCT": "VIN", "VNM": "VIE", "VUT": "VAN", "WSM": "SAM",
+    "GRD": "GRN", "GTM": "GUA", "HND": "HON", "HRV": "CRO", "HTI": "HAI", "IDN": "IDN", "INA": "IDN",
+    "IRI": "IRN", "IRN": "IRN", "KHM": "CAM", "KNA": "SKN", "KVX": "KOS", "KWT": "KUW", "LAT": "LVA", "LBA": "LBY",
+    "LBN": "LBN", "LBY": "LBY", "LIB": "LBN", "LKA": "SRI", "LSO": "LES", "LVA": "LVA", "MAW": "MWI",
+    "MDG": "MAD", "MMR": "MYA", "MNG": "MNG", "MRT": "MTN", "MUS": "MRI", "MWI": "MWI", "MYS": "MAS",
+    "NER": "NIG", "NGA": "NGA", "NGR": "NGA", "NIC": "NCA", "NLD": "NED", "NPL": "NEP", "OMN": "OMA",
+    "PHL": "PHI", "PRI": "PUR", "PRT": "POR", "PRY": "PAR", "PSE": "PLE", "PYF": "TAH", "ROM": "ROU", "ROU": "ROU",
+    "SAU": "KSA", "SDN": "SDN", "SGP": "SIN", "SLB": "SOL", "SLV": "SLV", "SUD": "SDN", "SVN": "SLO",
+    "SWZ": "SWZ", "SYC": "SEY", "TCD": "CHA", "TGO": "TOG", "TON": "TGA", "TTO": "TRI", "TWN": "TPE",
+    "TZA": "TAN", "URY": "URU", "VCT": "VIN", "VNM": "VIE", "VUT": "VAN", "WSM": "SAM", "XKX": "KOS",
     "ZAF": "RSA", "ZMB": "ZAM", "ZWE": "ZIM",
 }
 _UK_HOME_NATIONS = frozenset({"GBR", "ENG", "SCO", "WAL", "NIR"})
@@ -1922,7 +1922,7 @@ def _build_reep_index_impl(
                         diff = kset - known if known else kset
                         if diff:
                             et_delta[prov] = diff
-                        elif known and kset < known:
+                        if known and not (known <= kset):
                             subset_hit = True
                     for prov, known in c_et_cands.items():
                         if known and not req_provs.get(prov):
@@ -1975,24 +1975,53 @@ def _build_reep_index_impl(
 
             with _REEP_INDEX_CACHE_LOCK:
                 if _REEP_INDEX_CACHE is cached:
+                    # PN-101: Copy-on-write delta merge so previously returned ReepIndex snapshots stay immutable!
+                    new_slices = dict(cached_idx.slices)
+                    new_cands = dict(cached_cands)
                     for et, d_sl in delta_slices.items():
                         base_sl = cached_idx.slices[et]
+                        merged_ext: dict[str, dict[str, object]] = {}
+                        merged_rid: dict[str, dict[str, object]] = {}
                         for prov in _CANON_PROVIDERS_BY_ENTITY[et]:
-                            base_sl.ext_to_rid[prov].update(d_sl.ext_to_rid[prov])
-                            base_sl.rid_to_ext[prov].update(d_sl.rid_to_ext[prov])
-                        overlap_counts, union_cnt = _compute_overlap_counts(base_sl.rid_to_ext)
-                        base_sl.upstream_opta_overlap = overlap_counts
-                        base_sl.upstream_opta_union = union_cnt
+                            ext_copy = dict(base_sl.ext_to_rid[prov])
+                            ext_copy.update(d_sl.ext_to_rid[prov])
+                            rid_copy = dict(base_sl.rid_to_ext[prov])
+                            rid_copy.update(d_sl.rid_to_ext[prov])
+                            merged_ext[prov] = ext_copy
+                            merged_rid[prov] = rid_copy
+                        overlap_counts, union_cnt = _compute_overlap_counts(merged_rid)
+                        new_slices[et] = ReepEntitySlice(
+                            entity_type=et,
+                            ext_to_rid=merged_ext,
+                            rid_to_ext=merged_rid,
+                            upstream_opta_overlap=overlap_counts,
+                            upstream_opta_union=union_cnt,
+                        )
                         et_store = cached_cands[et]
                         assert et_store is not None
+                        new_et_store = {p: set(ks) for p, ks in et_store.items()}
                         for prov, ks in delta_by_et[et].items():
-                            et_store.setdefault(prov, set()).update(ks)
-                    if new_entities:
-                        cached_idx.entities.update(new_entities)
+                            new_et_store.setdefault(prov, set()).update(ks)
+                        new_cands[et] = new_et_store
+                    merged_entities = {**cached_idx.entities, **new_entities} if new_entities else cached_idx.entities
+                    new_idx = ReepIndex(
+                        stamp=cached_idx.stamp,
+                        release_sha256=cached_idx.release_sha256,
+                        verified_pin=cached_idx.verified_pin,
+                        latest_mode=cached_idx.latest_mode,
+                        slices=new_slices,
+                        entities=merged_entities,
+                        redirect_stats=cached_idx.redirect_stats,
+                    )
+                    _REEP_INDEX_CACHE = {
+                        **cached,
+                        "index": new_idx,
+                        "cands": new_cands,
+                    }
                     _REEP_INDEX_CACHE_STATS["delta_hits"] += 1
                     if subset_hit:
-                        return _project_from_full_index(cached_idx, candidate_keys, valid_ets)
-                    return cached_idx
+                        return _project_from_full_index(new_idx, candidate_keys, valid_ets)
+                    return new_idx
 
     # Cold build (cache miss)
     pf_b = pq.ParquetFile(bridges_path)
@@ -2769,6 +2798,23 @@ def rebind_reep_links_on_merge(
 
     tx_owner = conn if hasattr(conn, "transaction") else conn.connection
     with tx_owner.transaction():
+        # Universal lock order: ops.provider_links BEFORE ops.reep_links (matches claim_reep_link & Reader.quarantine!)
+        conn.execute(
+            """SELECT provider::text, provider_key
+               FROM ops.provider_links
+               WHERE entity_type = %s AND entity_id = %s AND rule = %s
+               ORDER BY provider::text, provider_key
+               FOR UPDATE""",
+            (entity_type, loser_id, RULE_REEP_BRIDGE),
+        )
+        pl_res = conn.execute(
+            """UPDATE ops.provider_links
+               SET entity_id = %s
+               WHERE entity_type = %s AND entity_id = %s AND rule = %s""",
+            (survivor_id, entity_type, loser_id, RULE_REEP_BRIDGE),
+        )
+        stats["provider_links_rebound"] = int(pl_res.rowcount or 0)
+
         # Lock BOTH loser & survivor rows in ONE deterministic ascending order (prevents AB-BA deadlocks!)
         locked_rows = conn.execute(
             """SELECT entity_id, target_provider::text, target_key, status, lineup_verified
@@ -2783,13 +2829,13 @@ def rebind_reep_links_on_merge(
             for eid, tprov, tkey, st, lver in locked_rows
             if int(eid) == int(loser_id)
         ]
+        surv_active_rows = [
+            (tprov, tkey)
+            for eid, tprov, tkey, st, _lver in locked_rows
+            if int(eid) == int(survivor_id) and st == "active"
+        ]
 
-        if loser_rows:
-            surv_active_provs: set[str] = {
-                tprov
-                for eid, tprov, _tkey, st, _lver in locked_rows
-                if int(eid) == int(survivor_id) and st == "active"
-            }
+        if loser_rows or surv_active_rows:
             surv_current_keys: dict[str, set[str]] = defaultdict(set)
             for prov, pkey in conn.execute(
                 """SELECT provider::text, provider_key
@@ -2803,14 +2849,38 @@ def rebind_reep_links_on_merge(
             tkeys_by_prov: dict[str, list[str]] = defaultdict(list)
             for tprov, tkey, _st, _lv in loser_rows:
                 tkeys_by_prov[tprov].append(tkey)
+            for tprov, tkey in surv_active_rows:
+                tkeys_by_prov[tprov].append(tkey)
             for tprov, tkeys in tkeys_by_prov.items():
                 for pk, eid, is_cur in conn.execute(
                     """SELECT provider_key, entity_id, is_current
                        FROM core.provider_ids
                        WHERE entity_type = %s AND provider = %s AND provider_key = ANY(%s)""",
-                    (entity_type, tprov, tkeys),
+                    (entity_type, tprov, sorted(set(tkeys))),
                 ):
                     pid_state[(tprov, pk)] = (int(eid), bool(is_cur))
+
+            # PN-100: Inspect survivor's active Reep rows FIRST! If survivor's own key was demoted
+            # (is_current=false) or replaced by another current key (e.g. reclaim_opta / promote_opta_alias),
+            # supersede the stale survivor row BEFORE evaluating loser_rows so the newly-current loser key stays active!
+            surv_active_provs: set[str] = set()
+            for tprov, tkey in surv_active_rows:
+                ps = pid_state.get((tprov, tkey))
+                demoted_or_moved = ps is not None and (not ps[1] or ps[0] != int(survivor_id))
+                surv_holds_other = any(k != tkey for k in surv_current_keys.get(tprov, ()))
+                if demoted_or_moved or surv_holds_other:
+                    conn.execute(
+                        """UPDATE ops.reep_links
+                           SET status = 'superseded',
+                               status_reason = %s,
+                               updated_at = now()
+                           WHERE entity_type = %s AND target_provider = %s AND target_key = %s
+                             AND status = 'active'""",
+                        (reason, entity_type, tprov, tkey),
+                    )
+                    stats["superseded"] += 1
+                else:
+                    surv_active_provs.add(tprov)
 
             active_by_prov: dict[str, list[tuple[str, bool]]] = defaultdict(list)
             for tprov, tkey, st, lver in loser_rows:
@@ -2876,15 +2946,6 @@ def rebind_reep_links_on_merge(
                         surv_active_provs.add(tprov)
                         stats["rebound"] += 1
 
-        # Keep ops.provider_links(rule='reep_bridge') aligned so mark_reep_player_lineup_verified works post-merge
-        pl_res = conn.execute(
-            """UPDATE ops.provider_links
-               SET entity_id = %s
-               WHERE entity_type = %s AND entity_id = %s AND rule = %s""",
-            (survivor_id, entity_type, loser_id, RULE_REEP_BRIDGE),
-        )
-        stats["provider_links_rebound"] = int(pl_res.rowcount or 0)
-
     return stats
 
 
@@ -2916,6 +2977,443 @@ def supersede_reep_links_on_delete(
             (reason, entity_type, entity_id),
         )
     return {"superseded": int(res.rowcount or 0)}
+
+
+def rebind_reep_link_key(
+    conn,
+    entity_type: str,
+    provider: str,
+    provider_key: str,
+    new_entity_id: int | None,
+    *,
+    is_current: bool = True,
+    reason: str = "key_rebound",
+) -> dict[str, int]:
+    """Update ops.reep_links and ops.provider_links(rule='reep_bridge') when a single key moves/detaches/deletes (PN-100).
+
+    Never un-quarantines 'quarantined' rows. If `new_entity_id is None` (deleted key) or `not is_current`
+    (detached/demoted key), marks active rows 'superseded'. Supersedes stale retired active rows on
+    `new_entity_id` first so newly-current keys are never inverted to 'superseded'.
+    """
+    if not _RE_STATUS_REASON.fullmatch(reason):
+        raise ValueError(f"Invalid ops.reep_links status_reason: {reason!r}")
+    stats = {"rebound": 0, "superseded": 0, "provider_links_rebound": 0}
+    if not _has_reep_links_table(conn):
+        return stats
+    tx_owner = conn if hasattr(conn, "transaction") else conn.connection
+    with tx_owner.transaction():
+        if new_entity_id is not None:
+            # Universal lock order: ops.provider_links BEFORE ops.reep_links!
+            pl_r = conn.execute(
+                """UPDATE ops.provider_links
+                   SET entity_id = %s
+                   WHERE entity_type = %s AND provider = %s AND provider_key = %s
+                     AND rule = %s AND quarantined_at IS NULL""",
+                (new_entity_id, entity_type, provider, provider_key, RULE_REEP_BRIDGE),
+            )
+            stats["provider_links_rebound"] = int(pl_r.rowcount or 0)
+
+        row = conn.execute(
+            """SELECT entity_id, status FROM ops.reep_links
+               WHERE entity_type = %s AND target_provider = %s AND target_key = %s
+               FOR UPDATE""",
+            (entity_type, provider, provider_key),
+        ).fetchone()
+        if new_entity_id is None:
+            if row is not None and row[1] == "active":
+                conn.execute(
+                    """UPDATE ops.reep_links
+                       SET status = 'superseded', status_reason = %s, updated_at = now()
+                       WHERE entity_type = %s AND target_provider = %s AND target_key = %s
+                         AND status = 'active'""",
+                    (reason, entity_type, provider, provider_key),
+                )
+                stats["superseded"] += 1
+            return stats
+
+        if row is not None:
+            _old_eid, st = row
+            if st == "active":
+                has_other_active = False
+                if is_current:
+                    other_actives = [
+                        str(r[0])
+                        for r in conn.execute(
+                            """SELECT target_key FROM ops.reep_links
+                               WHERE entity_type = %s AND target_provider = %s AND entity_id = %s
+                                 AND status = 'active' AND target_key <> %s
+                               ORDER BY target_key
+                               FOR UPDATE""",
+                            (entity_type, provider, new_entity_id, provider_key),
+                        ).fetchall()
+                    ]
+                    if other_actives:
+                        target_is_current = bool(
+                            conn.execute(
+                                """SELECT EXISTS (
+                                     SELECT 1 FROM core.provider_ids
+                                     WHERE entity_type = %s AND provider = %s AND provider_key = %s
+                                       AND entity_id = %s AND is_current
+                                   )""",
+                                (entity_type, provider, provider_key, new_entity_id),
+                            ).fetchone()[0]
+                        )
+                        cur_state = {
+                            str(r[0]): (int(r[1]), bool(r[2]))
+                            for r in conn.execute(
+                                """SELECT provider_key, entity_id, is_current
+                                   FROM core.provider_ids
+                                   WHERE entity_type = %s AND provider = %s AND provider_key = ANY(%s)""",
+                                (entity_type, provider, other_actives),
+                            ).fetchall()
+                        }
+                        for ok_key in other_actives:
+                            ps = cur_state.get(ok_key)
+                            retired_or_ghost = (
+                                (ps is not None and (ps[0] != int(new_entity_id) or not ps[1]))
+                                or (ps is None and target_is_current)
+                            )
+                            if retired_or_ghost:
+                                conn.execute(
+                                    """UPDATE ops.reep_links
+                                       SET status = 'superseded', status_reason = %s, updated_at = now()
+                                       WHERE entity_type = %s AND target_provider = %s AND target_key = %s
+                                         AND status = 'active'""",
+                                    (reason, entity_type, provider, ok_key),
+                                )
+                                stats["superseded"] += 1
+                            else:
+                                has_other_active = True
+                if not is_current or has_other_active:
+                    conn.execute(
+                        """UPDATE ops.reep_links
+                           SET entity_id = %s, status = 'superseded', status_reason = %s, updated_at = now()
+                           WHERE entity_type = %s AND target_provider = %s AND target_key = %s""",
+                        (new_entity_id, reason, entity_type, provider, provider_key),
+                    )
+                    stats["superseded"] += 1
+                else:
+                    conn.execute(
+                        """UPDATE ops.reep_links
+                           SET entity_id = %s, updated_at = now()
+                           WHERE entity_type = %s AND target_provider = %s AND target_key = %s""",
+                        (new_entity_id, entity_type, provider, provider_key),
+                    )
+                    stats["rebound"] += 1
+            else:
+                conn.execute(
+                    """UPDATE ops.reep_links
+                       SET entity_id = %s, updated_at = now()
+                       WHERE entity_type = %s AND target_provider = %s AND target_key = %s""",
+                    (new_entity_id, entity_type, provider, provider_key),
+                )
+    return stats
+
+
+def record_reep_derived_link(
+    conn,
+    *,
+    entity_type: str,
+    target_provider: str,
+    target_key: str,
+    entity_id: int,
+    reep_id: str,
+    release_stamp: str,
+    release_sha256: str,
+    direction: str = "forward",
+    anchor_tier: str = "tier0a",
+    anchor_provider: str = "transfermarkt",
+    anchor_key: str = "",
+    evidence: int = 1,
+    lineup_verified: bool = False,
+) -> bool:
+    """Atomically record a Reep-derived binding in ops.reep_links & ops.provider_links (PN-99 / F08).
+
+    Fail-closed and rolls back its savepoint completely (zero orphan writes) if ops.reep_links is
+    absent, or if either ops.reep_links or ops.provider_links is quarantined. Also updates any
+    pre-existing non-quarantined ops.provider_links.entity_id to the new owner and supersedes stale
+    retired active ops.reep_links rows on entity_id.
+    """
+    if not _has_reep_links_table(conn):
+        return False
+
+    class _AbortDerivedLink(Exception):
+        pass
+
+    tx_owner = conn if hasattr(conn, "transaction") else conn.connection
+    try:
+        with tx_owner.transaction():
+            # 1. Universal lock order: upsert ops.provider_links FIRST (abort savepoint if quarantined!)
+            pl_row = conn.execute(
+                """INSERT INTO ops.provider_links
+                     (entity_type, provider, provider_key, entity_id, rule, evidence, linked_at)
+                   VALUES (%s, %s, %s, %s, %s, %s, now())
+                   ON CONFLICT (entity_type, provider, provider_key) DO UPDATE
+                   SET entity_id = EXCLUDED.entity_id,
+                       rule = EXCLUDED.rule,
+                       evidence = EXCLUDED.evidence,
+                       linked_at = now()
+                   WHERE ops.provider_links.quarantined_at IS NULL
+                   RETURNING entity_id""",
+                (entity_type, target_provider, target_key, entity_id, RULE_REEP_BRIDGE, max(0, int(evidence))),
+            ).fetchone()
+            if pl_row is None:
+                raise _AbortDerivedLink()
+
+            # 2. Supersede any stale retired or deleted-ghost active ops.reep_links rows on entity_id
+            other_actives = [
+                str(r[0])
+                for r in conn.execute(
+                    """SELECT target_key FROM ops.reep_links
+                       WHERE entity_type = %s AND target_provider = %s AND entity_id = %s
+                         AND status = 'active' AND target_key <> %s
+                       ORDER BY target_key
+                       FOR UPDATE""",
+                    (entity_type, target_provider, entity_id, target_key),
+                ).fetchall()
+            ]
+            if other_actives:
+                target_is_current = bool(
+                    conn.execute(
+                        """SELECT EXISTS (
+                             SELECT 1 FROM core.provider_ids
+                             WHERE entity_type = %s AND provider = %s AND provider_key = %s
+                               AND entity_id = %s AND is_current
+                           )""",
+                        (entity_type, target_provider, target_key, entity_id),
+                    ).fetchone()[0]
+                )
+                cur_state = {
+                    str(r[0]): (int(r[1]), bool(r[2]))
+                    for r in conn.execute(
+                        """SELECT provider_key, entity_id, is_current
+                           FROM core.provider_ids
+                           WHERE entity_type = %s AND provider = %s AND provider_key = ANY(%s)""",
+                        (entity_type, target_provider, other_actives),
+                    ).fetchall()
+                }
+                for ok_key in other_actives:
+                    ps = cur_state.get(ok_key)
+                    retired_or_ghost = (
+                        (ps is not None and (ps[0] != int(entity_id) or not ps[1]))
+                        or (ps is None and target_is_current)
+                    )
+                    if retired_or_ghost:
+                        conn.execute(
+                            """UPDATE ops.reep_links
+                               SET status = 'superseded', status_reason = 'reep_derived_replaced', updated_at = now()
+                               WHERE entity_type = %s AND target_provider = %s AND target_key = %s
+                                 AND status = 'active'""",
+                            (entity_type, target_provider, ok_key),
+                        )
+
+            # 3. Upsert ops.reep_links SECOND (abort savepoint if quarantined — rolls back step 1 & 2 atomically!)
+            row = conn.execute(
+                """INSERT INTO ops.reep_links
+                     (entity_type, target_provider, target_key, entity_id, reep_id,
+                      release_stamp, release_sha256, direction, anchor_tier,
+                      anchor_provider, anchor_key, status, lineup_verified, updated_at)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'active', %s, now())
+                   ON CONFLICT (entity_type, target_provider, target_key) DO UPDATE
+                   SET entity_id = EXCLUDED.entity_id,
+                       reep_id = EXCLUDED.reep_id,
+                       release_stamp = EXCLUDED.release_stamp,
+                       release_sha256 = EXCLUDED.release_sha256,
+                       direction = EXCLUDED.direction,
+                       anchor_tier = EXCLUDED.anchor_tier,
+                       anchor_provider = EXCLUDED.anchor_provider,
+                       anchor_key = EXCLUDED.anchor_key,
+                       status = 'active',
+                       status_reason = NULL,
+                       lineup_verified = CASE
+                         WHEN ops.reep_links.entity_id = EXCLUDED.entity_id
+                          AND ops.reep_links.status = 'active'
+                           THEN ops.reep_links.lineup_verified OR EXCLUDED.lineup_verified
+                         ELSE EXCLUDED.lineup_verified
+                       END,
+                       updated_at = now()
+                   WHERE ops.reep_links.status <> 'quarantined'
+                   RETURNING target_key""",
+                (
+                    entity_type, target_provider, target_key, entity_id, reep_id,
+                    release_stamp, release_sha256, direction, anchor_tier,
+                    anchor_provider, anchor_key, bool(lineup_verified),
+                ),
+            ).fetchone()
+            if row is None:
+                raise _AbortDerivedLink()
+            return True
+    except _AbortDerivedLink:
+        return False
+
+
+def _player_gender_signal_from_db(conn, player_id: int) -> str | None:
+    """Infer tri-state player gender ('men' | 'women' | None) from competitions & teams played in DB."""
+    rows = conn.execute(
+        """SELECT DISTINCT c.name, t.name
+           FROM (
+             SELECT season_id, match_id, team_id FROM core.lineup_players WHERE player_id = %s
+             UNION
+             SELECT season_id, match_id, team_id FROM core.player_match_stats WHERE player_id = %s
+           ) u
+           JOIN core.matches m ON m.id = u.match_id AND m.season_id = u.season_id
+           JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
+           JOIN core.competitions c ON c.id = cs.competition_id
+           LEFT JOIN core.teams t ON t.id = u.team_id
+           LIMIT 50""",
+        (player_id, player_id),
+    ).fetchall()
+    if not rows:
+        return None
+    comps = {str(r[0]) for r in rows if r[0]}
+    tnames = [str(r[1]) for r in rows if r[1]]
+    return infer_gender_signal(tnames, comps)
+
+
+def _match_ids_gender_signal_from_db(conn, match_ids) -> str | None:
+    """Infer tri-state gender ('men' | 'women' | None) from competitions & teams of attested match IDs."""
+    mids = [int(m) for m in (match_ids or ()) if m is not None][:50]
+    if not mids:
+        return None
+    rows = conn.execute(
+        """SELECT DISTINCT c.name, th.name, ta.name
+           FROM core.matches m
+           JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
+           JOIN core.competitions c ON c.id = cs.competition_id
+           LEFT JOIN core.teams th ON th.id = m.home_team_id
+           LEFT JOIN core.teams ta ON ta.id = m.away_team_id
+           WHERE m.id = ANY(%s)""",
+        (mids,),
+    ).fetchall()
+    if not rows:
+        return None
+    comps = {str(r[0]) for r in rows if r[0]}
+    tnames = [str(n) for r in rows for n in (r[1], r[2]) if n]
+    return infer_gender_signal(tnames, comps)
+
+
+def verify_reep_player_pair_guards(
+    conn,
+    reep_index,
+    *,
+    opta_key: str,
+    entity_id: int,
+    tm_key: str,
+    opta_entity_id: int | None = None,
+    opta_match_ids=None,
+    corroborated: bool = False,
+    require_ledger: bool = True,
+) -> tuple[bool, str | None, str | None]:
+    """Enforce full Reep v1 guards (ledger, entity quarantine, PN-57 non-circularity, multi-anchor dissent on both entities, gender)
+    for stub-merges, Pass 1 Reep adoptions, and Pass 3 Reep helper (PN-99 / P1-10).
+
+    Returns (ok, reep_id, block_reason).
+    """
+    if reep_index is None or not opta_key or not tm_key:
+        return False, None, "missing_input"
+    if require_ledger and not _has_reep_links_table(conn):
+        return False, None, "missing_reep_links_ledger"
+
+    reep_id, resolved_tm, err = reep_index.resolve_1to1_detailed("player", "opta", opta_key, "transfermarkt")
+    if err is not None or not reep_id or str(resolved_tm) != str(tm_key):
+        return False, None, err or "reep_mismatch"
+
+    # 1. Entity-level AND key-level quarantine / conflict / pending-review check on BOTH players!
+    if _entity_has_live_block(conn, "player", entity_id, "opta", opta_key):
+        return False, None, "entity_or_key_blocked"
+    if _entity_has_live_block(conn, "player", entity_id, "transfermarkt", tm_key):
+        return False, None, "entity_or_key_blocked"
+    if opta_entity_id is not None and opta_entity_id != entity_id:
+        if _entity_has_live_block(conn, "player", opta_entity_id, "opta", opta_key):
+            return False, None, "opta_entity_blocked"
+
+    # 2. PN-57 non-circularity: TM anchor on entity_id (and Opta key on opta_entity_id) MUST NOT be Reep-created!
+    reep_created = load_reep_created_keys(conn, "player")
+    if ("transfermarkt", tm_key) in reep_created:
+        return False, None, "pn57_circular_anchor"
+    if opta_entity_id is not None and ("opta", opta_key) in reep_created:
+        return False, None, "pn57_circular_opta"
+
+    # 3. Full multi-anchor dissent evaluation on all non-Opta anchors of entity_id AND opta_entity_id
+    if hasattr(reep_index, "resolve_reep_id") and hasattr(reep_index, "slices"):
+        anchors = [
+            (str(r[0]), str(r[1]))
+            for r in conn.execute(
+                """SELECT provider::text, provider_key
+                   FROM core.provider_ids
+                   WHERE entity_type = 'player' AND entity_id = %s AND is_current
+                     AND provider IN ('transfermarkt', 'wikidata')""",
+                (entity_id,),
+            ).fetchall()
+        ]
+        guard_q: set[tuple[str, str]] = set()
+        for p_, k_ in conn.execute(
+            """SELECT provider::text, provider_key FROM ops.provider_links
+               WHERE entity_type = 'player' AND entity_id = %s AND quarantined_at IS NOT NULL""",
+            (entity_id,),
+        ).fetchall():
+            guard_q.add((str(p_), str(k_)))
+        if _has_reep_links_table(conn):
+            for p_, k_ in conn.execute(
+                """SELECT target_provider::text, target_key FROM ops.reep_links
+                   WHERE entity_type = 'player' AND entity_id = %s AND status = 'quarantined'""",
+                (entity_id,),
+            ).fetchall():
+                guard_q.add((str(p_), str(k_)))
+        winner, veto_reason, _dissent_keys = _evaluate_entity_anchors(
+            reep_index,
+            "player",
+            anchors,
+            entity_blocked=False,
+            quarantined_keys=guard_q,
+            reep_created_keys=reep_created,
+            tier0a_providers=("transfermarkt",),
+            tier0b_providers=("wikidata",),
+            target_provider="opta",
+        )
+        if veto_reason is not None or winner is None:
+            return False, None, veto_reason or "anchor_veto"
+        w_rid, w_okey, _w_tier, _w_aprov, _w_akey = winner
+        if w_rid != reep_id or w_okey != opta_key:
+            return False, None, "anchor_target_mismatch"
+
+        # P2-1(a): Check dissenting Transfermarkt/Wikidata anchors on opta_entity_id too!
+        if opta_entity_id is not None and opta_entity_id != entity_id:
+            o_anchors = [
+                (str(r[0]), str(r[1]))
+                for r in conn.execute(
+                    """SELECT provider::text, provider_key
+                       FROM core.provider_ids
+                       WHERE entity_type = 'player' AND entity_id = %s AND is_current
+                         AND provider IN ('transfermarkt', 'wikidata')""",
+                    (opta_entity_id,),
+                ).fetchall()
+            ]
+            for o_prov, o_key in o_anchors:
+                o_rid, o_err = reep_index.resolve_reep_id("player", o_prov, o_key)
+                if o_err == "cardinality_skip" or (o_rid is not None and o_rid != reep_id):
+                    return False, None, "opta_anchor_dissent"
+
+    # 4. Tri-state gender guard (compares Reep entity gender against DB competition/team signals & opta_match_ids)
+    reep_gender = None
+    entities_map = getattr(reep_index, "entities", None)
+    if isinstance(entities_map, dict):
+        meta = entities_map.get(reep_id)
+        if meta is not None:
+            reep_gender = getattr(meta, "gender", None)
+    opta_gender = _player_gender_signal_from_db(conn, opta_entity_id) if opta_entity_id is not None else None
+    if opta_gender is None and opta_match_ids:
+        opta_gender = _match_ids_gender_signal_from_db(conn, opta_match_ids)
+    vega_gender = _player_gender_signal_from_db(conn, entity_id)
+    eff_corroborated = bool(corroborated) or (opta_gender is not None and opta_gender == vega_gender)
+    if reep_gender is not None or (opta_gender is not None and vega_gender is not None):
+        g_ok, _is_hard = reep_player_gender_compatible(
+            reep_gender, opta_gender, vega_gender, corroborated=eff_corroborated,
+        )
+        if not g_ok:
+            return False, None, "gender_mismatch"
+
+    return True, str(reep_id), None
 
 
 # ---------------------------------------------------------------------------

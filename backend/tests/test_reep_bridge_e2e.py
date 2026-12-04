@@ -409,7 +409,8 @@ class ReepBridgeE2ETest(unittest.TestCase):
             reep_dir=bad_dir,
             reep_expected_sha256=rel_sha,
         )
-        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["status"], "degraded")
+        self.assertEqual(res["reep_status"], "degraded")
         self.assertEqual(res["errors"], 0)
         self.assertEqual(res["assets_processed"], 1)
 

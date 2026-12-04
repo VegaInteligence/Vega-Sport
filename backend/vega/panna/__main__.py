@@ -689,13 +689,20 @@ def main(argv=None) -> int:
                 load_state = get_last_reep_load_state()
                 if load_state.get("status") == "degraded":
                     result["reep_status"] = "degraded"
-                    result["reep_error"] = load_state.get("error")
+                    result["reep_error"] = load_state.get("error") or result.get("reep_error")
+                    if result.get("status") == "ok":
+                        result["status"] = "degraded"
+                elif result.get("reep_status") == "degraded":
                     if result.get("status") == "ok":
                         result["status"] = "degraded"
                 elif load_state.get("status") == "ok":
                     result["reep_status"] = "ok"
                 elif result.get("status") in ("locked", "skipped"):
                     result["reep_status"] = result["status"]
+                elif "reep_status" in result:
+                    pass
+                elif result.get("status") == "ok" and load_state.get("status") == "idle":
+                    result["reep_status"] = "ok"
                 else:
                     result["reep_status"] = "degraded"
                     if result.get("status") == "ok":
@@ -703,7 +710,11 @@ def main(argv=None) -> int:
             else:
                 result.setdefault("reep_status", "disabled")
         print(json.dumps(result, default=str))
-        return 0 if result.get("errors", 0) == 0 else 1
+        if result.get("errors", 0) != 0:
+            return 1
+        if eff_with_reep and (result.get("status") == "degraded" or result.get("reep_status") == "degraded"):
+            return 1
+        return 0
 
 
 if __name__ == "__main__":
