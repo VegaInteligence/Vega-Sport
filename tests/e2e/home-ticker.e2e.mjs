@@ -177,7 +177,11 @@ const readStrip = (page) =>
       if (el.classList.contains("home-ticker-day")) days.push({ label: el.textContent, ticks: [] });
       else if (el.classList.contains("home-tick")) {
         const a = el.querySelector("a.home-tick-top");
-        days.at(-1).ticks.push([a ? new URL(a.getAttribute("href"), location.href).searchParams.get("id") : "nation", el.querySelector(".home-tick-top span:last-child")?.textContent]);
+        const topEl = el.querySelector(".home-tick-top > span:last-child");
+        const liveTone = el.getAttribute("data-live-tone");
+        const rawTop = topEl?.textContent || "";
+        const normTop = liveTone && /^(En direct|Mi-temps|TAB|Terminé|Arrêté|\d+(?:\+\d+)?’)$/.test(rawTop) ? "En direct" : rawTop;
+        days.at(-1).ticks.push([a ? new URL(a.getAttribute("href"), location.href).searchParams.get("id") : "nation", normTop]);
       }
     }
     const holder = nav.nextElementSibling;
@@ -191,7 +195,7 @@ const view = (page) =>
     const anchor = nav.querySelector("[data-ticker-anchor]");
     const i = ticks.indexOf(anchor);
     const inView = (el) => { const r = el.getBoundingClientRect(); return r.left >= box.left - 1 && r.right <= box.right + 1; };
-    const firstOpen = ticks.findIndex((t) => t.querySelector(".home-tick-top span:last-child")?.textContent !== "Terminé");
+    const firstOpen = ticks.findIndex((t) => t.hasAttribute("data-live-tone") || t.querySelector(".home-tick-top > span:last-child")?.textContent !== "Terminé");
     return {
       scrollLeft: nav.scrollLeft, width: nav.clientWidth, anchorIndex: i, firstOpen,
       anchor: anchor?.querySelector("a.home-tick-top") ? new URL(anchor.querySelector("a.home-tick-top").getAttribute("href"), location.href).searchParams.get("id") : null,
@@ -218,7 +222,8 @@ const feet = (page) =>
         const a = t.querySelector("a.home-tick-top"), foot = t.querySelector(".home-tick-foot"), r = t.getBoundingClientRect();
         return {
           id: a ? new URL(a.getAttribute("href"), location.href).searchParams.get("id") : "nation",
-          top: t.querySelector(".home-tick-top span:last-child")?.textContent,
+          liveTone: t.getAttribute("data-live-tone"),
+          top: t.querySelector(".home-tick-top > span:last-child")?.textContent,
           scores: [...t.querySelectorAll(".home-tick-team b")].map((b) => b.textContent),
           foot: foot?.textContent ?? null,
           caption: [...(foot?.querySelectorAll(".home-tick-cap > span") || [])].map((x) => x.textContent),
@@ -231,7 +236,7 @@ const feet = (page) =>
     };
   });
 function checkFeet(tag, got) {
-  const open = got.ticks.filter((t) => t.top !== "Terminé");
+  const open = got.ticks.filter((t) => t.liveTone || t.top !== "Terminé");
   const wrong = open.filter((t) => {
     const w = wantShares.get(t.id);
     if (w === undefined) return true; // a tick the billboard does not hold (no favourites, no country here)
@@ -248,8 +253,8 @@ function checkFeet(tag, got) {
   const colours = open.filter((t) => t.bar.length).map((t) => t.bar.map(([, , c]) => c));
   check(`F2 ${tag}: the bar has the lists' forecast colours`, got.listColours, [...new Set(colours.map((c) => JSON.stringify(c)))],
     colours.length > 0 && colours.every((c) => JSON.stringify(c) === JSON.stringify(got.listColours)));
-  const scored = open.filter((t) => t.scores.length || (t.foot && !/^(\d+ %){3}$/.test(t.foot)));
-  check(`F3 ${tag}: no score on a tick not finished`, [], scored, scored.length === 0);
+  const scored = open.filter((t) => (!t.liveTone && t.scores.length) || (t.liveTone && t.scores.length && !(t.scores.length === 2 && t.scores.every((s) => /^\d+$/.test(s)))) || (t.foot && !/^(\d+ %){3}$/.test(t.foot)));
+  check(`F3 ${tag}: no score on upcoming ticks and valid integer scores only on live ticks`, [], scored, scored.length === 0);
   const heights = [...new Set(got.ticks.map((t) => t.height))], widths = [...new Set(got.ticks.map((t) => t.width))];
   check(`F4 ${tag}: every tick the same height and width`, { heights: 1, widths: [182] }, { heights, widths },
     heights.length === 1 && JSON.stringify(widths) === "[182]");

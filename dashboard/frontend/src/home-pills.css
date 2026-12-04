@@ -29,6 +29,14 @@
 :root .home-page .home-tick:hover {
   background: var(--pill-quiet);
 }
+:root .home-page .home-tick[data-live-tone="live"] {
+  box-shadow: inset 0 0 0 1px
+    light-dark(rgb(217 48 37 / 42%), rgb(255 107 97 / 45%));
+}
+:root .home-page .home-tick[data-live-tone="pause"] {
+  box-shadow: inset 0 0 0 1px
+    color-mix(in srgb, var(--gold) 52%, transparent);
+}
 :root .home-page .home-tick-team {
   margin: 0 -6px;
   padding: 1px 6px;

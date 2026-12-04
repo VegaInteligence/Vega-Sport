@@ -216,14 +216,14 @@ async function mountHook(liveClientStub, fn) {
   const rootInstance = createRoot(container);
   let latest = null;
   const states = [];
-  function Harness({ id, enabled }) {
-    latest = useLiveMatch(id, enabled);
+  function Harness({ id, enabled, options }) {
+    latest = options === undefined ? useLiveMatch(id, enabled) : useLiveMatch(id, enabled, options);
     states.push(latest);
     return null;
   }
-  const render = async (id, enabled = true) => {
+  const render = async (id, enabled = true, options = undefined) => {
     await React.act(async () => {
-      rootInstance.render(h(Harness, { id, enabled }));
+      rootInstance.render(h(Harness, { id, enabled, options }));
     });
   };
   const unmount = async () => {
@@ -948,4 +948,262 @@ test("H8: real useLiveMatch + real live-client.js end-to-end (503 Retry-After ->
     globalThis.fetch = prevFetch;
     globalThis.WebSocket = prevWS;
   }
+});
+
+test("L8d: terminal settled match (finished+core or abandoned) stops 30s polling and WS while preserving final state", async () => {
+  let reads = 0;
+  let subCalls = 0;
+  let unsubCalls = 0;
+  const mockLiveClient = {
+    loadLiveConfig: async () => CONFIG,
+    forgetLiveConfig: () => {},
+    liveConfigured: realLiveClient.liveConfigured,
+    applyLive: realLiveClient.applyLive,
+    missing: realLiveClient.missing,
+    newer: realLiveClient.newer,
+    readLive: async () => {
+      reads += 1;
+      return {
+        ...snapshot("m_term01", 9, { minute: 90, home: 2, away: 1 }),
+        status: "finished",
+        families: { score: "core", events: "core", stats: "core" },
+      };
+    },
+    subscribeLive: () => {
+      subCalls += 1;
+      return () => {
+        unsubCalls += 1;
+      };
+    },
+  };
+  await mountHook(mockLiveClient, async ({ render, getState, clock, doc }) => {
+    await render("m_term01", true);
+    await flush();
+    assert.equal(reads, 1);
+    assert.equal(subCalls, 1);
+    assert.equal(unsubCalls, 1, "Settled terminal match must unsubscribe WebSocket immediately");
+    assert.deepEqual(getState()?.score, { home: 2, away: 1 });
+    assert.equal(getState()?.status, "finished");
+
+    // Advance 2 minutes + toggle tab visibility -> ZERO additional reads or subscriptions, state stays intact!
+    await clock.advanceBy(120_000);
+    await flush();
+    doc.visibilityState = "hidden";
+    await React.act(async () => {
+      doc.emit("visibilitychange");
+    });
+    doc.visibilityState = "visible";
+    await React.act(async () => {
+      doc.emit("visibilitychange");
+    });
+    await flush();
+    assert.equal(reads, 1, "Terminal settled match must not keep polling every 30s");
+    assert.equal(subCalls, 1, "Terminal settled match must not reopen WebSocket on visibilitychange");
+    assert.deepEqual(getState()?.score, { home: 2, away: 1 });
+  });
+
+  // Confirmed abandoned (families.score === "core") stops; unconfirmed abandoned (families.score === "live") stays active (PL-06).
+  let abReads = 0;
+  let abSub = 0;
+  let abUnsub = 0;
+  let abOnMsg = null;
+  const mockAbandoned = {
+    ...mockLiveClient,
+    readLive: async () => {
+      abReads += 1;
+      return {
+        ...snapshot("m_term02", 4, { minute: 52, home: 1, away: 0 }),
+        status: "abandoned",
+        families: { score: "live", events: "live", stats: "live" },
+      };
+    },
+    subscribeLive: (_id, onMessage) => {
+      abSub += 1;
+      abOnMsg = onMessage;
+      return () => {
+        abUnsub += 1;
+      };
+    },
+  };
+  await mountHook(mockAbandoned, async ({ render, getState, clock, doc }) => {
+    await render("m_term02", true);
+    await flush();
+    assert.equal(abReads, 1);
+    assert.equal(abSub, 1);
+    assert.equal(abUnsub, 0, "Unconfirmed abandoned (score=live) must stay active for PL-06 resume");
+    await React.act(async () => {
+      abOnMsg({
+        match: "m_term02",
+        revision: 5,
+        families: ["score"],
+      });
+    });
+    await flush();
+    assert.equal(abUnsub, 1, "Confirmed abandoned (score=core) must unsubscribe WebSocket immediately");
+    assert.equal(getState()?.status, "abandoned");
+    await clock.advanceBy(120_000);
+    await flush();
+    doc.visibilityState = "hidden";
+    await React.act(async () => {
+      doc.emit("visibilitychange");
+    });
+    doc.visibilityState = "visible";
+    await React.act(async () => {
+      doc.emit("visibilitychange");
+    });
+    await flush();
+    assert.equal(abReads, 1, "Confirmed abandoned match must not keep polling every 30s");
+    assert.equal(abSub, 1, "Confirmed abandoned match must not reopen WebSocket on visibilitychange");
+  });
+});
+
+test("L8e: default useLiveMatch preserves MatchDetail family-by-family handoff; scoreOnly quiesces on score=core; no post-stop fetch on buffered gap", async () => {
+  // 1) Default mode (MatchDetail): score=core alone MUST NOT stop while events/stats are still live.
+  let detailReads = 0;
+  let detailUnsub = 0;
+  let detailOnMsg = null;
+  const mockDetail = {
+    loadLiveConfig: async () => CONFIG,
+    forgetLiveConfig: () => {},
+    liveConfigured: realLiveClient.liveConfigured,
+    applyLive: realLiveClient.applyLive,
+    missing: realLiveClient.missing,
+    newer: realLiveClient.newer,
+    readLive: async () => {
+      detailReads += 1;
+      return {
+        ...snapshot("m_handoff", 5, { minute: 90, home: 2, away: 1 }),
+        status: "finished",
+        families: { score: "core", events: "live", stats: "live" },
+      };
+    },
+    subscribeLive: (_id, onMessage) => {
+      detailOnMsg = onMessage;
+      return () => {
+        detailUnsub += 1;
+      };
+    },
+  };
+  await mountHook(mockDetail, async ({ render, getState }) => {
+    await render("m_handoff", true);
+    await flush();
+    assert.equal(detailReads, 1);
+    assert.equal(detailUnsub, 0, "Default useLiveMatch MUST stay alive while events/stats are still live");
+    await React.act(async () => {
+      detailOnMsg({ match: "m_handoff", revision: 6, families: ["score", "events"] });
+    });
+    await flush();
+    assert.equal(detailUnsub, 0, "Still waiting for stats=core");
+    await React.act(async () => {
+      detailOnMsg({ match: "m_handoff", revision: 7, families: ["score", "events", "stats"] });
+    });
+    await flush();
+    assert.equal(detailUnsub, 1, "Stops once all three families reach core");
+    assert.equal(getState()?.families?.stats, "core");
+  });
+
+  // 2) scoreOnly mode (ComingTick): stops immediately when score=core even if stats/events are live.
+  let tickerUnsub = 0;
+  await mountHook(
+    {
+      ...mockDetail,
+      subscribeLive: () => () => {
+        tickerUnsub += 1;
+      },
+    },
+    async ({ render }) => {
+      await render("m_handoff", true, { scoreOnly: true });
+      await flush();
+      assert.equal(tickerUnsub, 1, "scoreOnly ticker card stops immediately once score=core");
+    },
+  );
+
+  // 3) Post-stop fetch leak guard: WS buffers rev 12 while readLive() resolves with settled rev 10 -> ZERO post-stop reads!
+  let gapReads = 0;
+  let gapUnsub = 0;
+  let gapOnMsg = null;
+  let resolveInitial;
+  const mockGap = {
+    ...mockDetail,
+    readLive: async () => {
+      gapReads += 1;
+      if (gapReads === 1) {
+        return new Promise((r) => {
+          resolveInitial = r;
+        });
+      }
+      return null;
+    },
+    subscribeLive: (_id, onMessage) => {
+      gapOnMsg = onMessage;
+      return () => {
+        gapUnsub += 1;
+      };
+    },
+  };
+  await mountHook(mockGap, async ({ render, clock }) => {
+    await render("m_gapstop", true, { scoreOnly: true });
+    await flush();
+    assert.equal(gapReads, 1);
+    // Buffer rev 12 while initial readLive is still in flight
+    await React.act(async () => {
+      gapOnMsg({ type: "state", match: "m_gapstop", revision: 12, status: "finished", minute: 90, score: { home: 2, away: 1 } });
+    });
+    // Resolve initial readLive with settled rev 10 (causes set(next) -> stop())
+    await React.act(async () => {
+      resolveInitial({
+        ...snapshot("m_gapstop", 10, { minute: 90, home: 2, away: 1 }),
+        status: "finished",
+        families: { score: "core", events: "core", stats: "core" },
+      });
+    });
+    await flush();
+    await clock.advanceBy(10_000);
+    await flush();
+    assert.equal(gapUnsub, 1);
+    assert.equal(gapReads, 1, "MUST NOT trigger a post-stop readLive() or retry timer after terminal quiescence");
+  });
+
+  // 4) onMessage settling with a buffered higher rev MUST NOT trigger a post-stop readLive()!
+  let msgReads = 0;
+  let msgUnsub = 0;
+  let msgOnMsg = null;
+  const mockMsgGap = {
+    ...mockDetail,
+    readLive: async () => {
+      msgReads += 1;
+      return {
+        ...snapshot("m_msggap", 5, { minute: 90, home: 2, away: 1 }),
+        status: "finished",
+        families: { score: "live", events: "live", stats: "live" },
+      };
+    },
+    subscribeLive: (_id, onMessage) => {
+      msgOnMsg = onMessage;
+      return () => {
+        msgUnsub += 1;
+      };
+    },
+  };
+  await mountHook(mockMsgGap, async ({ render, clock }) => {
+    await render("m_msggap", true, { scoreOnly: true });
+    await flush();
+    assert.equal(msgReads, 1);
+    // First buffer rev 8 (creates gap 6..7 -> triggers a gap read? wait: let's keep inFlight or buffer rev 8 while rev 6 settles!)
+    // Actually deliver rev 8 while current is rev 5 (that triggers read #2), wait for read #2 to resolve at rev 5,
+    // then deliver rev 6 (settling!) while rev 8 is still buffered in pending!
+    await React.act(async () => {
+      msgOnMsg({ type: "state", match: "m_msggap", revision: 8, status: "finished", minute: 90, score: { home: 2, away: 1 } });
+    });
+    await flush();
+    const readsBeforeSettle = msgReads;
+    await React.act(async () => {
+      msgOnMsg({ match: "m_msggap", revision: 6, families: ["score"] });
+    });
+    await flush();
+    await clock.advanceBy(10_000);
+    await flush();
+    assert.equal(msgUnsub, 1);
+    assert.equal(msgReads, readsBeforeSettle, "onMessage terminal quiescence MUST NOT fire a post-stop readLive() for buffered gap");
+  });
 });

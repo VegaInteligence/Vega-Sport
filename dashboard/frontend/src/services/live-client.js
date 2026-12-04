@@ -40,8 +40,21 @@ export function loadLiveConfig({ origin = ORIGIN, fetcher = fetch, now = Date.no
   }
   return pending;
 }
-/** Forget the settings read: the next loadLiveConfig asks the API again (a refused key). */
-export const forgetLiveConfig = () => {
+/** Forget the settings read: the next loadLiveConfig asks the API again (a refused key).
+ * When `expected` is passed (from a refused subscriber), invalidation is deduplicated across
+ * simultaneous cards sharing the same stale config so N cards trigger only 1 refresh request. */
+export const forgetLiveConfig = (expected = null) => {
+  if (expected != null) {
+    if (!cached) return;
+    if (
+      cached.key !== expected.key ||
+      cached.realtime !== expected.realtime ||
+      cached.http !== expected.http ||
+      cached.origin !== expected.origin
+    ) {
+      return;
+    }
+  }
   configGen += 1;
   cached = null;
   pending = null;
@@ -161,34 +174,34 @@ export const newer = (current, body) => !current || !body || (body.revision ?? 0
 const base64url = (text) =>
   btoa(String.fromCharCode(...new TextEncoder().encode(text))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
-/** Subscribe to /live/match/{id} (AppSync Events WebSocket); returns the unsubscribe.
- * Reconnects with jittered exponential backoff (1s -> 2s -> 4s -> 8s -> 15s, reset on
- * connection_ack) on socket error/close and browser `online` events, calling `onReconnect`
- * when a reconnected socket receives `connection_ack`. Never reconnects after explicit
- * unsubscribe or after AppSync refuses the connection or subscription (`onRefused`). */
-export function subscribeLive(
-  id,
-  onChange,
-  {
-    config,
-    WebSocketImpl = globalThis.WebSocket,
-    onRefused = () => {},
-    onReconnect = () => {},
-    setTimer = setTimeout,
-    clearTimer = clearTimeout,
-    random = Math.random,
-    onlineTarget = globalThis.window,
-  } = {},
-) {
-  if (!WebSocketImpl || !MATCH.test(id || "") || !liveConfigured(config)) return () => {};
+const _WS_POOL = new WeakMap();
+
+function _poolFor(WebSocketImpl) {
+  let map = _WS_POOL.get(WebSocketImpl);
+  if (!map) {
+    map = new Map();
+    _WS_POOL.set(WebSocketImpl, map);
+  }
+  return map;
+}
+
+function _createSharedConnection({
+  pool,
+  poolKey,
+  config,
+  WebSocketImpl,
+  setTimer,
+  clearTimer,
+  random,
+  onlineTarget,
+}) {
   const authorization = { host: config.http, "x-api-key": config.key };
   const url = `wss://${config.realtime}/event/realtime`;
   const protocols = ["aws-appsync-event-ws", "header-" + base64url(JSON.stringify(authorization))];
-  const subscription = `live-${id}`;
-  // AppSync channel segments take letters, digits and dashes only: m_2fkSwK -> m-2fkSwK.
-  const channel = `/live/match/${id.replace(/_/g, "-")}`;
-
-  let currentSocket = null,
+  const subscribers = new Map();
+  let subSeq = 0,
+    currentSocket = null,
+    acked = false,
     reconnectTimer = null,
     attempt = 0,
     hasConnectedOnce = false,
@@ -197,6 +210,9 @@ export function subscribeLive(
     refused = false,
     onlineBound = false;
 
+  const evict = () => {
+    if (pool.get(poolKey) === conn) pool.delete(poolKey);
+  };
   const clearReconnectTimer = () => {
     if (reconnectTimer !== null) {
       clearTimer(reconnectTimer);
@@ -209,10 +225,14 @@ export function subscribeLive(
     }
     onlineBound = false;
   };
-  const closeSocket = (sock, sendUnsubscribe = false) => {
+  const closeSocket = (sock, sendUnsubscribes = false) => {
     if (!sock) return;
     try {
-      if (sendUnsubscribe && sock.readyState === 1) sock.send(JSON.stringify({ type: "unsubscribe", id: subscription }));
+      if (sendUnsubscribes && sock.readyState === 1) {
+        for (const subId of subscribers.keys()) {
+          sock.send(JSON.stringify({ type: "unsubscribe", id: subId }));
+        }
+      }
       sock.close();
     } catch {
       /* already closed */
@@ -229,18 +249,22 @@ export function subscribeLive(
     attempt += 1;
     reconnectTimer = setTimer(() => {
       reconnectTimer = null;
-      if (!closed && !refused) connect();
+      if (!closed && !refused && subscribers.size > 0) connect();
     }, jitteredDelay(base));
   };
   const drop = (sock) => {
     if (closed || refused || sock !== currentSocket) return;
-    currentSocket = null;
     hadFailure = true;
+    acked = false;
+    currentSocket = null;
     closeSocket(sock, false);
     scheduleReconnect();
   };
+  const sendSub = (sock, sub) => {
+    sock.send(JSON.stringify({ type: "subscribe", id: sub.subId, channel: sub.channel, authorization }));
+  };
   const connect = () => {
-    if (closed || refused) return;
+    if (closed || refused || subscribers.size === 0) return;
     let sock;
     try {
       sock = new WebSocketImpl(url, protocols);
@@ -250,7 +274,7 @@ export function subscribeLive(
       return;
     }
     currentSocket = sock;
-    let acked = false;
+    acked = false;
     sock.onopen = () => {
       if (closed || refused || sock !== currentSocket) return;
       try {
@@ -271,26 +295,44 @@ export function subscribeLive(
         if (acked) return;
         acked = true;
         attempt = 0;
+        const activeSubs = [...subscribers.values()];
         try {
-          sock.send(JSON.stringify({ type: "subscribe", id: subscription, channel, authorization }));
+          for (const sub of activeSubs) {
+            if (!sub.closed) sendSub(sock, sub);
+          }
         } catch {
           drop(sock);
           return;
         }
-        const needsResync = hasConnectedOnce || hadFailure;
+        const shouldNotify = hasConnectedOnce || hadFailure;
         hasConnectedOnce = true;
         hadFailure = false;
-        if (needsResync) onReconnect();
+        if (shouldNotify) {
+          for (const sub of activeSubs) {
+            if (!sub.closed) sub.onReconnect();
+          }
+        }
       } else if (["connection_error", "subscribe_error", "error"].includes(data.type)) {
         refused = true;
+        acked = false;
+        evict();
         clearReconnectTimer();
         detachOnline();
         currentSocket = null;
         closeSocket(sock, false);
-        onRefused();
-      } else if (data.type === "data" && data.id === subscription) {
+        const activeSubs = [...subscribers.values()];
+        subscribers.clear();
+        for (const sub of activeSubs) {
+          if (!sub.closed) {
+            sub.closed = true;
+            sub.onRefused();
+          }
+        }
+      } else if (data.type === "data") {
+        const sub = subscribers.get(data.id);
+        if (!sub || sub.closed) return;
         try {
-          onChange(JSON.parse(data.event));
+          sub.onChange(JSON.parse(data.event));
         } catch {
           /* a change that is not JSON is ignored; the next full read repairs the state */
         }
@@ -300,28 +342,113 @@ export function subscribeLive(
     sock.onclose = () => drop(sock);
   };
   function onOnline() {
-    if (closed || refused) return;
+    if (closed || refused || subscribers.size === 0) return;
     clearReconnectTimer();
     const prev = currentSocket;
+    acked = false;
     currentSocket = null;
     closeSocket(prev, false);
     attempt = 0;
     connect();
   }
 
-  if (onlineTarget && typeof onlineTarget.addEventListener === "function") {
-    onlineTarget.addEventListener("online", onOnline);
-    onlineBound = true;
-  }
-  connect();
-
-  return () => {
-    if (closed) return;
-    closed = true;
-    clearReconnectTimer();
-    detachOnline();
-    const sock = currentSocket;
-    currentSocket = null;
-    closeSocket(sock, true);
+  const conn = {
+    add(id, onChange, { onRefused, onReconnect }) {
+      const baseId = `live-${id}`;
+      let subId = baseId;
+      while (subscribers.has(subId)) {
+        subSeq += 1;
+        subId = `${baseId}-${subSeq}`;
+      }
+      // AppSync channel segments take letters, digits and dashes only: m_2fkSwK -> m-2fkSwK.
+      const channel = `/live/match/${id.replace(/_/g, "-")}`;
+      const sub = { subId, channel, onChange, onRefused, onReconnect, closed: false };
+      subscribers.set(subId, sub);
+      if (!onlineBound && onlineTarget && typeof onlineTarget.addEventListener === "function") {
+        onlineTarget.addEventListener("online", onOnline);
+        onlineBound = true;
+      }
+      if (!currentSocket && reconnectTimer === null) {
+        connect();
+      } else if (currentSocket && acked && currentSocket.readyState !== 2 && currentSocket.readyState !== 3) {
+        try {
+          sendSub(currentSocket, sub);
+        } catch {
+          drop(currentSocket);
+        }
+      }
+      return () => {
+        if (sub.closed) return;
+        sub.closed = true;
+        if (!subscribers.delete(subId)) return;
+        if (subscribers.size > 0) {
+          if (currentSocket && acked && currentSocket.readyState === 1) {
+            try {
+              currentSocket.send(JSON.stringify({ type: "unsubscribe", id: subId }));
+            } catch {
+              /* socket already closing */
+            }
+          }
+          return;
+        }
+        closed = true;
+        const wasAcked = acked;
+        acked = false;
+        evict();
+        clearReconnectTimer();
+        detachOnline();
+        const sock = currentSocket;
+        currentSocket = null;
+        if (sock) {
+          try {
+            if (wasAcked && sock.readyState === 1) sock.send(JSON.stringify({ type: "unsubscribe", id: subId }));
+            sock.close();
+          } catch {
+            /* already closed */
+          }
+        }
+      };
+    },
   };
+  return conn;
+}
+
+/** Subscribe to /live/match/{id} (AppSync Events WebSocket); returns the unsubscribe.
+ * Multiplexes concurrent match subscriptions for the same AppSync config over ONE shared
+ * WebSocket connection (L8), reconnecting with jittered exponential backoff (1s -> 2s -> 4s
+ * -> 8s -> 15s, reset on connection_ack) on socket error/close and browser `online` events,
+ * calling `onReconnect` when a reconnected socket (or one recovering from initial drop/offline)
+ * receives `connection_ack`. Never reconnects after explicit unsubscribe or AppSync refusal. */
+export function subscribeLive(
+  id,
+  onChange,
+  {
+    config,
+    WebSocketImpl = globalThis.WebSocket,
+    onRefused = () => {},
+    onReconnect = () => {},
+    setTimer = setTimeout,
+    clearTimer = clearTimeout,
+    random = Math.random,
+    onlineTarget = globalThis.window,
+  } = {},
+) {
+  if (!WebSocketImpl || !MATCH.test(id || "") || !liveConfigured(config)) return () => {};
+  const pool = _poolFor(WebSocketImpl);
+  const poolKey = `${config.realtime}\0${config.http}\0${config.key}`;
+  let conn = pool.get(poolKey);
+  if (!conn) {
+    conn = _createSharedConnection({
+      pool,
+      poolKey,
+      config,
+      WebSocketImpl,
+      setTimer,
+      clearTimer,
+      random,
+      onlineTarget,
+    });
+    pool.set(poolKey, conn);
+  }
+  return conn.add(id, onChange, { onRefused, onReconnect });
 }

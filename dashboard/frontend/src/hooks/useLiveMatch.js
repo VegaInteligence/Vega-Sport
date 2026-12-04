@@ -10,6 +10,14 @@ const RETRY_MS = 2_000,
   MAX_PENDING = 100;
 
 const visible = () => typeof document === "undefined" || document.visibilityState !== "hidden";
+const isTerminalSettled = (doc, scoreOnly = false) => {
+  if (!doc) return false;
+  const f = doc.families;
+  if (doc.status === "abandoned") return f?.score === "core";
+  if (doc.status !== "finished") return false;
+  if (scoreOnly) return f?.score === "core";
+  return f?.score === "core" && f?.events === "core" && f?.stats === "core";
+};
 
 /** The live state of a match while `enabled` (services/live-client.js), else null. The live
  * settings (GET /live/config) are looked at every 30 s while the match is in its window:
@@ -17,15 +25,17 @@ const visible = () => typeof document === "undefined" || document.visibilityStat
  * refuses the key; without live nothing more is asked. It only listens while the tab is on
  * screen (doc "Onglet visible uniquement"): a hidden tab unsubscribes, and coming back reads
  * the full state and subscribes again. */
-export default function useLiveMatch(id, enabled) {
+export default function useLiveMatch(id, enabled, { scoreOnly = false } = {}) {
   const [state, setState] = useState(null);
   const [config, setConfig] = useState(null);
   const current = useRef(null);
   const refreshConfigRef = useRef(null);
   const refusedConfigRef = useRef(null);
   const wanted = Boolean(enabled && id);
+  const onlyScore = Boolean(scoreOnly);
+  const settled = Boolean(state && state.match === id && isTerminalSettled(state, onlyScore));
   useEffect(() => {
-    if (!wanted) {
+    if (!wanted || settled) {
       refreshConfigRef.current = null;
       refusedConfigRef.current = null;
       return undefined;
@@ -34,11 +44,11 @@ export default function useLiveMatch(id, enabled) {
       checkSeq = 0;
     const check = () => {
       const seq = ++checkSeq;
-      if (refusedConfigRef.current) forgetLiveConfig();
+      if (refusedConfigRef.current) forgetLiveConfig(refusedConfigRef.current);
       return loadLiveConfig().then((settings) => {
         if (!live || seq !== checkSeq) return settings;
         const sig = settings ? JSON.stringify(settings) : null;
-        if (refusedConfigRef.current && (!liveConfigured(settings) || sig !== refusedConfigRef.current)) {
+        if (refusedConfigRef.current && (!liveConfigured(settings) || JSON.stringify(refusedConfigRef.current) !== sig)) {
           refusedConfigRef.current = null;
         }
         setConfig((old) => (JSON.stringify(old) === sig ? old : settings));
@@ -54,7 +64,7 @@ export default function useLiveMatch(id, enabled) {
       refusedConfigRef.current = null;
       clearInterval(timer);
     };
-  }, [wanted]);
+  }, [wanted, settled]);
   const active = wanted && liveConfigured(config);
   useEffect(() => {
     if (!active || current.current?.match !== id) {
@@ -115,9 +125,11 @@ export default function useLiveMatch(id, enabled) {
         fn();
       }, delay);
     };
+    const isSettled = (doc) => isTerminalSettled(doc, onlyScore);
     const set = (next) => {
       current.current = next;
       setState(next);
+      if (isSettled(next)) stop();
     };
     const load = (atLeast = 0, attempt = 1) => {
       clearRetry();
@@ -138,7 +150,7 @@ export default function useLiveMatch(id, enabled) {
           const gapRev = replayed.gapRev;
           if (gapRev > 0) wantedRev = Math.max(wantedRev, gapRev);
           if (next !== current.current) set(next);
-          if (seq !== loadSeq) return;
+          if (!live || run !== activeRun || seq !== loadSeq || isSettled(next)) return;
           const rev = next?.revision ?? 0;
           const needed = Math.max(target, wantedRev);
           if (target === 0 && gapRev > rev) {
@@ -172,7 +184,7 @@ export default function useLiveMatch(id, enabled) {
         });
     };
     const onMessage = (message) => {
-      if (!live || !message || message.match !== id) return;
+      if (!live || !message || message.match !== id || isSettled(current.current)) return;
       if (current.current === null) {
         bufferMessage(message);
         if (typeof message.revision === "number") {
@@ -193,6 +205,7 @@ export default function useLiveMatch(id, enabled) {
         const replayed = replayPending(next);
         next = replayed.state;
         set(next);
+        if (!live || isSettled(next)) return;
         if (replayed.gapRev > (next.revision ?? 0)) {
           wantedRev = Math.max(wantedRev, replayed.gapRev);
           if (retryKind !== "503" && retry === null && inFlightCount === 0) load(wantedRev, 1);
@@ -201,13 +214,13 @@ export default function useLiveMatch(id, enabled) {
     };
     const onRefused = () => {
       if (!live) return;
-      refusedConfigRef.current = JSON.stringify(config);
+      refusedConfigRef.current = config;
       const refresh = refreshConfigRef.current;
       if (refresh) refresh();
-      else forgetLiveConfig();
+      else forgetLiveConfig(config);
     };
     const start = () => {
-      if (timer) return;
+      if (timer || isSettled(current.current)) return;
       activeRun += 1;
       loadSeq = 0;
       inFlightCount = 0;
@@ -244,6 +257,6 @@ export default function useLiveMatch(id, enabled) {
       stop();
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [id, active, config]);
+  }, [id, active, config, onlyScore]);
   return active && state?.match === id ? state : null;
 }

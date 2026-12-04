@@ -180,16 +180,61 @@ html[data-theme="light"] {
   text-transform: uppercase;
 }
 /* A tournament's long name (« The Kallang Football Series ») stays on one line. */
-.home-tick-top span:first-child {
+.home-tick-top > span:first-child {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.home-tick-live {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.home-tick-live[data-tone="live"] {
+  color: light-dark(var(--danger, #b53630), #ff6b61);
+}
+.home-tick-live[data-tone="pause"] {
+  color: light-dark(var(--warning-ink, #7a5512), var(--gold, #d9b45a));
+}
+.home-tick-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.home-tick-live[data-tone="live"] .home-tick-dot {
+  background: var(--live, light-dark(#d93025, #ff6b61));
+  animation: homeTickBeat 1.6s ease-in-out infinite;
+}
+.home-tick-live[data-tone="pause"] .home-tick-dot {
+  background: var(--gold);
+}
+@keyframes homeTickBeat {
+  0%,
+  100% {
+    opacity: 1;
+    box-shadow: 0 0 0 0 light-dark(rgb(217 48 37 / 45%), rgb(255 107 97 / 45%));
+  }
+  60% {
+    opacity: 0.5;
+    box-shadow: 0 0 0 5px transparent;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .home-tick-live[data-tone="live"] .home-tick-dot {
+    animation: none;
+  }
+}
 .home-tick-team {
   display: flex;
   align-items: center;
   gap: 7px;
+  min-height: 25px;
   font-size: 12.5px;
 }
 .home-tick-team span:not(.crest, .national-flag) {
@@ -1650,7 +1695,8 @@ html[data-theme="light"] {
 .home-tick:hover {
   background: none;
 }
-.home-tick-top:hover span:last-child,
+.home-tick-top:hover > span:last-child:not(.home-tick-live),
+.home-tick-top:hover .home-tick-live[data-tone="over"],
 .home-tick-foot:hover .home-tick-cap {
   color: var(--accent);
 }

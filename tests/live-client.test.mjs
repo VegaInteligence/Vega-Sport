@@ -704,3 +704,126 @@ test("PL-63c: offline-first-load or dropped initial WebSocket triggers onReconne
   stop();
   stop2();
 });
+
+test("L8: subscribeLive multiplexes concurrent matches over ONE shared WebSocket and deduplicates refusal config refresh", async () => {
+  const timers = createFakeTimers();
+  const onlineTarget = createOnlineTarget();
+  const sockets = [];
+  class SharedFakeSocket {
+    constructor(url, protocols) {
+      Object.assign(this, { url, protocols, sent: [], readyState: 1, closed: false });
+      sockets.push(this);
+    }
+    send(text) {
+      this.sent.push(JSON.parse(text));
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+    }
+  }
+  const got1 = [], got2 = [], got3 = [], got1Dup = [];
+  let rec1 = 0, rec2 = 0, rec3 = 0, ref1 = 0, ref2 = 0;
+
+  // 1) Two concurrent matches share ONE socket & ONE online listener!
+  const stop1 = subscribeLive("m_live01", (c) => got1.push(c), {
+    config: CONFIG, WebSocketImpl: SharedFakeSocket,
+    onReconnect: () => (rec1 += 1), onRefused: () => (ref1 += 1),
+    setTimer: timers.setTimer, clearTimer: timers.clearTimer, random: () => 1, onlineTarget,
+  });
+  const stop2 = subscribeLive("m_live02", (c) => got2.push(c), {
+    config: CONFIG, WebSocketImpl: SharedFakeSocket,
+    onReconnect: () => (rec2 += 1), onRefused: () => (ref2 += 1),
+    setTimer: timers.setTimer, clearTimer: timers.clearTimer, random: () => 1, onlineTarget,
+  });
+  // Duplicate subscriber on same match gets unique AppSync subscription id without opening a 2nd socket!
+  const stop1Dup = subscribeLive("m_live01", (c) => got1Dup.push(c), {
+    config: CONFIG, WebSocketImpl: SharedFakeSocket,
+    setTimer: timers.setTimer, clearTimer: timers.clearTimer, random: () => 1, onlineTarget,
+  });
+  assert.equal(sockets.length, 1, "Multiple live cards MUST multiplex over 1 shared WebSocket");
+  assert.equal(onlineTarget.listeners.get("online")?.size, 1, "Shared connection registers 1 online listener");
+
+  const s0 = sockets[0];
+  s0.onopen();
+  s0.onmessage({ data: JSON.stringify({ type: "connection_ack" }) });
+  const subMsgs = s0.sent.filter((m) => m.type === "subscribe");
+  assert.equal(subMsgs.length, 3);
+  assert.equal(new Set(subMsgs.map((m) => m.id)).size, 3, "Every subscriber must have a unique subscription id");
+  assert.equal(rec1, 0);
+  assert.equal(rec2, 0);
+
+  // 2) Late joiner on already-acked socket subscribes immediately without opening a 2nd socket or firing onReconnect!
+  const stop3 = subscribeLive("m_live03", (c) => got3.push(c), {
+    config: CONFIG, WebSocketImpl: SharedFakeSocket,
+    onReconnect: () => (rec3 += 1),
+    setTimer: timers.setTimer, clearTimer: timers.clearTimer, random: () => 1, onlineTarget,
+  });
+  assert.equal(sockets.length, 1);
+  assert.equal(s0.sent.filter((m) => m.type === "subscribe").length, 4);
+  assert.equal(rec3, 0);
+
+  // 3) Events route strictly to their own subscriber ids
+  const idByMatch = (ch) => s0.sent.filter((m) => m.type === "subscribe" && m.channel === ch).map((m) => m.id);
+  const [id1a, id1b] = idByMatch("/live/match/m-live01");
+  const [id2] = idByMatch("/live/match/m-live02");
+  const [id3] = idByMatch("/live/match/m-live03");
+  s0.onmessage({ data: JSON.stringify({ type: "data", id: id1a, event: JSON.stringify({ match: "m_live01", revision: 1 }) }) });
+  s0.onmessage({ data: JSON.stringify({ type: "data", id: id1b, event: JSON.stringify({ match: "m_live01", revision: 1 }) }) });
+  s0.onmessage({ data: JSON.stringify({ type: "data", id: id2, event: JSON.stringify({ match: "m_live02", revision: 2 }) }) });
+  s0.onmessage({ data: JSON.stringify({ type: "data", id: id3, event: JSON.stringify({ match: "m_live03", revision: 3 }) }) });
+  assert.deepEqual(got1, [{ match: "m_live01", revision: 1 }]);
+  assert.deepEqual(got1Dup, [{ match: "m_live01", revision: 1 }]);
+  assert.deepEqual(got2, [{ match: "m_live02", revision: 2 }]);
+  assert.deepEqual(got3, [{ match: "m_live03", revision: 3 }]);
+
+  // 4) Unsubscribing one match sends unsubscribe for that id ONLY and keeps the shared socket open!
+  stop1Dup();
+  stop3();
+  assert.equal(s0.closed, false, "Shared socket must stay open while other subscribers remain");
+  assert.deepEqual(s0.sent.filter((m) => m.type === "unsubscribe").map((m) => m.id), [id1b, id3]);
+
+  // 5) Shared socket drops -> ONE backoff timer -> reconnects ONCE -> re-subscribes & notifies remaining active subs!
+  s0.onclose();
+  assert.equal(timers.scheduled.size, 1);
+  timers.fireNext();
+  assert.equal(sockets.length, 2);
+  const s1 = sockets[1];
+  s1.onopen();
+  s1.onmessage({ data: JSON.stringify({ type: "connection_ack" }) });
+  assert.equal(s1.sent.filter((m) => m.type === "subscribe").length, 2);
+  assert.equal(rec1, 1);
+  assert.equal(rec2, 1);
+  assert.equal(rec3, 0);
+
+  // 6) Refusal notifies ALL remaining subscribers and closes socket; deduplicated forgetLiveConfig(CONFIG) avoids N-request storm!
+  const { origin, ...base } = CONFIG;
+  let cfgCalls = 0;
+  let resolveCfg;
+  const fetcher = () => {
+    cfgCalls += 1;
+    if (cfgCalls === 1) return Promise.resolve({ ok: true, status: 200, json: async () => base });
+    return new Promise((r) => (resolveCfg = r));
+  };
+  forgetLiveConfig();
+  const initialCfg = await loadLiveConfig({ origin, fetcher, now: 100 });
+  assert.equal(cfgCalls, 1);
+  s1.onmessage({ data: JSON.stringify({ type: "connection_error" }) });
+  assert.equal(ref1, 1);
+  assert.equal(ref2, 1);
+  assert.equal(s1.closed, true);
+  assert.equal(onlineTarget.listeners.get("online")?.size || 0, 0);
+  // Both refused cards call forgetLiveConfig(initialCfg) + loadLiveConfig(...) -> ONLY ONE new /live/config request!
+  forgetLiveConfig(initialCfg);
+  const pA = loadLiveConfig({ origin, fetcher, now: 200 });
+  forgetLiveConfig(initialCfg);
+  const pB = loadLiveConfig({ origin, fetcher, now: 201 });
+  assert.equal(cfgCalls, 2, "Deduplicated forgetLiveConfig(badConfig) must prevent N-request /live/config storm");
+  assert.equal(pA, pB);
+  resolveCfg({ ok: true, status: 200, json: async () => ({ ...base, key: "da2-rotated" }) });
+  const rot = await pA;
+  assert.equal(rot.key, "da2-rotated");
+  stop1();
+  stop2();
+  forgetLiveConfig();
+});
