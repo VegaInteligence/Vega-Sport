@@ -640,3 +640,67 @@ test("P1-1: stale in-flight loadLiveConfig started before forgetLiveConfig never
   assert.equal(calls, 2);
   forgetLiveConfig();
 });
+
+test("PL-63c: offline-first-load or dropped initial WebSocket triggers onReconnect on first connection_ack", () => {
+  const sockets = [];
+  class FakeWS {
+    constructor(url, protocols) {
+      this.url = url;
+      this.protocols = protocols;
+      this.readyState = 0;
+      this.sent = [];
+      sockets.push(this);
+    }
+    send(msg) { this.sent.push(JSON.parse(msg)); }
+    close() { this.readyState = 3; }
+  }
+  const timers = [];
+  const listeners = new Map();
+  const onlineTarget = {
+    addEventListener(ev, fn) { listeners.set(ev, fn); },
+    removeEventListener(ev) { listeners.delete(ev); },
+  };
+  let reconnects = 0;
+  const stop = subscribeLive("m_123456", () => {}, {
+    config: CONFIG,
+    WebSocketImpl: FakeWS,
+    onReconnect: () => { reconnects += 1; },
+    setTimer: (fn) => { timers.push(fn); return timers.length; },
+    clearTimer: () => {},
+    onlineTarget,
+  });
+
+  // 1) Initial attempt fails BEFORE connection_ack (simulates offline-first-load / immediate socket drop)
+  assert.equal(sockets.length, 1);
+  sockets[0].onclose();
+  assert.equal(reconnects, 0);
+  assert.equal(timers.length, 1, "reconnect timer scheduled");
+
+  // 2) Network recovers and retry socket receives the VERY FIRST connection_ack -> MUST call onReconnect()!
+  timers.shift()();
+  assert.equal(sockets.length, 2);
+  sockets[1].onopen();
+  sockets[1].onmessage({ data: JSON.stringify({ type: "connection_ack" }) });
+  assert.equal(reconnects, 1, "PL-63c: recovery after failed initial connect must call onReconnect()");
+
+  // 3) Healthy first connect without prior failure must NOT call onReconnect()
+  let healthyReconnects = 0;
+  const healthySockets = [];
+  class HealthyWS {
+    constructor() { this.sent = []; healthySockets.push(this); }
+    send(msg) { this.sent.push(JSON.parse(msg)); }
+    close() {}
+  }
+  const stop2 = subscribeLive("m_123456", () => {}, {
+    config: CONFIG,
+    WebSocketImpl: HealthyWS,
+    onReconnect: () => { healthyReconnects += 1; },
+    setTimer: () => 1,
+    clearTimer: () => {},
+  });
+  healthySockets[0].onopen();
+  healthySockets[0].onmessage({ data: JSON.stringify({ type: "connection_ack" }) });
+  assert.equal(healthyReconnects, 0, "healthy first connection must not double-fetch via onReconnect");
+  stop();
+  stop2();
+});

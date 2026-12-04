@@ -385,17 +385,25 @@ def _stream_refusal(status, headers, raw, *, received_at=None):
         if code == "DAILY_QUOTA_EXCEEDED":
             return refusal(code)
         # PitchAPI uses 429 for both its live request budget and its concurrent stream limit.
-        # Only an unambiguous capacity diagnostic narrows Retry-After to stream opens.
+        # Only an unambiguous capacity diagnostic narrows Retry-After to stream opens (PL-63a).
         message = err.get("message") if isinstance(err, dict) else None
+        # PL-63a: Only exempt "rate limit" when immediately preceded by a concurrency-qualified stream phrase
+        # (e.g. "Concurrent stream rate limit exceeded"), never on compound words ("Upstream rate limit") or
+        # bare endpoint rate limits ("Live stream rate limit exceeded").
         is_request_rate = isinstance(message, str) and bool(
-            re.search(r"\b(?:requests?|per\s+(?:minute|second|hour|day)|rpm|qps|rate\s+limit)\b", message, re.I)
+            re.search(
+                r"\b(?:requests?|per\s+(?:minute|second|hour|day)|rpm|qps|(?<!\bconcurrent\sstream\s)(?<!\bconcurrent\sstreams\s)(?<!\bsimultaneous\sstream\s)(?<!\bsimultaneous\sstreams\s)rate\s+limit)\b",
+                message,
+                re.I,
+            )
         )
         capacity = (not is_request_rate) and isinstance(message, str) and bool(
             re.search(
                 r"\b(?:"
-                r"stream(?:s)?\s+limit"
+                r"stream(?:s)?\s+(?:limit|cap|quota|slots?)"
                 r"|(?:too\s+many|max(?:imum)?(?:\s+of)?|limit(?:\s+of)?)\s+(?:\d+\s+|eight\s+)?(?:(?:concurrent|simultaneous|open|active|live)\s+)*streams?\b"
-                r"|(?:concurrent|simultaneous|open|active|eight|8)\s+(?:(?:live|active|concurrent|simultaneous|open)\s+)*streams?"
+                r"|(?:concurrent|simultaneous|eight|8)\s+(?:(?:live|active|concurrent|simultaneous|open)\s+)*streams?"
+                r"|(?:open|active)\s+(?:(?:live|active|concurrent|simultaneous|open)\s+)*streams?\s+(?:limit|cap|quota|exceeded|reached|slots?)"
                 r")\b",
                 message,
                 re.I,

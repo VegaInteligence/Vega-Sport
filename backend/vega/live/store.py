@@ -24,9 +24,20 @@ from decimal import Decimal
 import hashlib
 import json
 import math
+import sys
+import threading
 import time
 
 _UNSET = object()
+_STDOUT_LOCK = threading.Lock()
+
+
+def safe_log(message):
+    """Atomic line-buffered stdout logger serialized across main & worker threads (PL-60)."""
+    line = f"{message}\n"
+    with _STDOUT_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
 
 
 def _parse_iso_ts(value):
