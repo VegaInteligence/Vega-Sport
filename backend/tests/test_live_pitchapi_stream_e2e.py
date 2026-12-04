@@ -8738,7 +8738,7 @@ echo "DESC_CALLS=$DESC_CALLS"
                 expr = kw["UpdateExpression"]
                 set_part, _, rem_part = expr.partition(" REMOVE ")
                 if set_part.startswith("SET "):
-                    for assign in set_part[4:].split(","):
+                    for assign in _re.split(r",\s*(?![^()]*\))", set_part[4:]):
                         lhs, rhs = [p.strip() for p in assign.split("=", 1)]
                         m_if = _re.fullmatch(r"if_not_exists\(([a-zA-Z0-9_]+),\s*(:[a-zA-Z0-9_]+)\)", rhs)
                         if m_if:
@@ -9293,6 +9293,437 @@ echo "DESC_CALLS=$DESC_CALLS"
                     self.assertEqual(ls_c[0], 0, f"R15-P2-2(c,{label},{stop_case}): must NOT acquire lease")
                     self.assertEqual(cn_c[0], 0, f"R15-P2-2(c,{label},{stop_case}): must NOT init DB")
                     self.assertIn(f"reason={stop_case}", out_c.getvalue())
+        finally:
+            os.unlink(feed_path)
+
+    # --- Track D Round 15 Audit Round 2 failing-first E2E tests (#409: P1-1..P1-8 & P2-A..P2-C) -----------------------
+
+    def test_R15_r2_P1_1_concurrent_boundary_crossing_retries_and_lowers_to_zero(self):
+        from vega.live.store import DynamoStore
+
+        t_pre = datetime(2026, 12, 2, 11, 59, 59, tzinfo=timezone.utc)
+        t_old_rst = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+        t_now = datetime(2026, 12, 2, 12, 0, 2, tzinfo=timezone.utc)
+        t_new_rst = datetime(2026, 12, 2, 12, 0, 32, tzinfo=timezone.utc)
+
+        # (a) Concurrent remaining+reset_at boundary crossing: Writer A commits 8000 right before Writer B's
+        #     boundary-crossing UpdateItem -> Writer B must retry Attempt 1 and atomically lower 8000 -> 0!
+        ddb = self._make_r15_quota_ddb()
+        ds = DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=ddb)
+        ds.record_provider_quota("2026-12-02", remaining=7000, reset_at=t_old_rst.timestamp(), limit=10000, now=t_pre.timestamp())
+        orig_upd = ddb.update_item
+        raced = [False]
+        def race_on_bc(**kw):
+            if not raced[0] and "provider_window_floor = :floor" in kw.get("UpdateExpression", ""):
+                raced[0] = True
+                # Simulate concurrent Writer A crossing 12:00:00Z -> 12:00:32Z with healthy remaining=8000!
+                orig_upd_cur = ddb.update_item
+                ddb.update_item = orig_upd
+                try:
+                    ds.record_provider_quota("2026-12-02", remaining=8000, reset_at=t_new_rst.timestamp(), limit=10000, now=t_now.timestamp())
+                finally:
+                    ddb.update_item = orig_upd_cur
+            return orig_upd(**kw)
+        ddb.update_item = race_on_bc
+        out = ds.record_provider_quota("2026-12-02", remaining=0, reset_at=t_new_rst.timestamp(), limit=10000, now=t_now.timestamp())
+        self.assertTrue(raced[0], "P1-1(a): concurrent race hook must have fired on boundary-crossing UpdateItem")
+        self.assertEqual(out.get("provider_remaining"), 0, f"P1-1(a): concurrent boundary-crossing must retry and lower 8000 -> 0: {out}")
+        self.assertEqual(float(out.get("provider_reset_at") or 0), t_new_rst.timestamp())
+        self.assertEqual(float(out.get("provider_window_floor") or 0), t_old_rst.timestamp())
+
+        # (b) Concurrent reset-only boundary crossing: Writer A advances reset_at to 12:00:32Z (still in old/mid window)
+        #     while Writer B does reset-only to 12:05:00Z -> retry must succeed and clear stale remaining!
+        ddb2 = self._make_r15_quota_ddb()
+        ds2 = DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=ddb2)
+        ds2.record_provider_quota("2026-12-02", remaining=0, reset_at=t_old_rst.timestamp(), limit=10000, now=t_pre.timestamp())
+        orig_upd2 = ddb2.update_item
+        raced2 = [False]
+        t_later_rst = datetime(2026, 12, 2, 12, 5, 0, tzinfo=timezone.utc)
+        def race_on_ro_bc(**kw):
+            if not raced2[0] and "provider_window_floor = :floor" in kw.get("UpdateExpression", ""):
+                raced2[0] = True
+                ddb2.update_item = orig_upd2
+                try:
+                    ds2.record_provider_quota("2026-12-02", remaining=8000, reset_at=t_new_rst.timestamp(), limit=10000, now=t_now.timestamp())
+                finally:
+                    ddb2.update_item = race_on_ro_bc
+            return orig_upd2(**kw)
+        ddb2.update_item = race_on_ro_bc
+        out2 = ds2.record_provider_quota("2026-12-02", remaining=None, reset_at=t_later_rst.timestamp(), limit=10000, now=t_now.timestamp())
+        self.assertTrue(raced2[0])
+        self.assertEqual(float(out2.get("provider_reset_at") or 0), t_later_rst.timestamp(), f"P1-1(b): concurrent reset-only must retry and advance reset_at: {out2}")
+        self.assertIsNone(out2.get("provider_remaining"), f"P1-1(b): concurrent reset-only must clear previous-window remaining: {out2}")
+
+    def test_R15_r2_P1_2_reset_seconds_zero_boundary_crossing_parity(self):
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import DynamoStore, MemoryStore
+
+        t_pre = datetime(2026, 12, 2, 11, 59, 59, tzinfo=timezone.utc)
+        t_old_rst = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+        t_stale_ru = datetime(2026, 12, 2, 12, 0, 15, tzinfo=timezone.utc)
+        t_now = datetime(2026, 12, 2, 12, 0, 2, tzinfo=timezone.utc)  # reset_seconds=0 -> rst_f == now_f == 12:00:02Z!
+
+        for label, mk in (("memory", MemoryStore), ("dynamo", lambda: DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=self._make_r15_quota_ddb()))):
+            # (a) remaining+reset_at with reset_seconds=0 (rst_f == now_f > old_rst)
+            st = mk()
+            st.record_provider_quota("2026-12-02", remaining=7000, reset_at=t_old_rst.timestamp(), limit=10000, now=t_pre.timestamp(), remaining_until=t_stale_ru.timestamp())
+            out = st.record_provider_quota("2026-12-02", remaining=0, reset_at=t_now.timestamp(), limit=10000, now=t_now.timestamp())
+            self.assertEqual(out.get("provider_remaining"), 0, f"P1-2({label}): reset_seconds=0 must record remaining=0: {out}")
+            self.assertEqual(float(out.get("provider_reset_at") or 0), t_now.timestamp(), f"P1-2({label}): reset_seconds=0 must advance provider_reset_at to 12:00:02Z: {out}")
+            self.assertEqual(float(out.get("provider_window_floor") or 0), t_old_rst.timestamp(), f"P1-2({label}): reset_seconds=0 must persist floor=12:00:00Z < 12:00:02Z: {out}")
+            self.assertEqual(float(out.get("provider_observed_at") or 0), t_now.timestamp())
+            self.assertIsNone(out.get("provider_remaining_until"), f"P1-2({label}): stale remaining_until must be cleared: {out}")
+            # Admission at 12:00:02Z stays open (provider_reset_at == now)!
+            ad = PitchApiLiveAdapter(client=object(), store=st, clock=lambda: t_now, quota_reserve=3000, log=lambda _: None)
+            try:
+                self.assertTrue(ad._can_admit_call(t_now, check_durable=True), f"P1-2({label}): admission must stay open when reset_at == now")
+            finally:
+                ad.close()
+            # Delayed 11:59:59Z reset-less observation rejected behind floor=12:00:00Z!
+            st_pre = mk()
+            st_pre.record_provider_quota("2026-12-02", remaining=0, reset_at=t_old_rst.timestamp(), limit=10000, now=t_pre.timestamp())
+            out_hi = st_pre.record_provider_quota("2026-12-02", remaining=8000, reset_at=t_now.timestamp(), limit=10000, now=t_now.timestamp())
+            self.assertEqual(out_hi.get("provider_remaining"), 8000, f"P1-2({label} higher): reset_seconds=0 must replace stale 0 with 8000: {out_hi}")
+            stale = st_pre.record_provider_quota("2026-12-02", remaining=0, reset_at=None, limit=10000, now=t_pre.timestamp())
+            self.assertEqual(stale.get("provider_remaining"), 8000, f"P1-2({label}): pre-floor zero must be rejected: {stale}")
+
+            # (b) reset-only with reset_seconds=0 (rst_f == now_f > old_rst)
+            st_ro = mk()
+            st_ro.record_provider_quota("2026-12-02", remaining=0, reset_at=t_old_rst.timestamp(), limit=10000, now=t_pre.timestamp(), remaining_until=t_stale_ru.timestamp())
+            out_ro = st_ro.record_provider_quota("2026-12-02", remaining=None, reset_at=t_now.timestamp(), limit=10000, now=t_now.timestamp())
+            self.assertIsNone(out_ro.get("provider_remaining"), f"P1-2({label} reset-only): stale remaining must be cleared: {out_ro}")
+            self.assertIsNone(out_ro.get("provider_remaining_until"), f"P1-2({label} reset-only): stale remaining_until must be cleared: {out_ro}")
+            self.assertEqual(float(out_ro.get("provider_reset_at") or 0), t_now.timestamp())
+            self.assertEqual(float(out_ro.get("provider_window_floor") or 0), t_old_rst.timestamp())
+
+    def test_R15_r2_P1_3_account_cap_never_widens_observation_midnight_deadline(self):
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import DynamoStore, MemoryStore, QUOTA_PREFIX
+
+        t_old = datetime(2026, 12, 2, 23, 29, 59, tzinfo=timezone.utc)
+        t_acct = datetime(2026, 12, 2, 23, 30, 0, tzinfo=timezone.utc)
+        t_now = datetime(2026, 12, 2, 23, 30, 5, tzinfo=timezone.utc)
+        t_mid = datetime(2026, 12, 3, 0, 0, 0, tzinfo=timezone.utc)
+        t_0200 = datetime(2026, 12, 3, 2, 0, 0, tzinfo=timezone.utc)
+
+        for label, mk in (("memory", MemoryStore), ("dynamo", lambda: DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=self._make_r15_quota_ddb()))):
+            st = mk()
+            # Seed a newer 23:30Z account pause carrying provider_remaining_until = 02:00Z tomorrow (> midnight!)
+            st.record_provider_embargo(t_0200.timestamp(), remaining=0, reset_at=t_0200.timestamp(), now=t_acct.timestamp(), observed_at=t_acct.timestamp(), remaining_until=t_0200.timestamp())
+            ad = PitchApiLiveAdapter(client=object(), store=st, clock=lambda: t_now, quota_reserve=3000, log=lambda _: None)
+            try:
+                # Older 23:29:59Z reset-less remaining=0 (own deadline = 00:00Z midnight) MUST NOT be widened to 02:00Z!
+                ad._sync_quota_headers({"remaining": 0, "reset_seconds": None, "limit": 10000}, t_now, received_at=t_old, persist_embargo=True)
+                day_row = st.get_state(f"{QUOTA_PREFIX}2026-12-02") or {}
+                self.assertIsNone(day_row.get("provider_remaining_until"), f"P1-3({label}): later 02:00Z account cap must NOT be written onto 23:29:59Z midnight row: {day_row}")
+                self.assertEqual(ad._daily_paused_until, t_mid, f"P1-3({label}): local pause must stay at 00:00Z midnight, NOT widen to 02:00Z: {ad._daily_paused_until}")
+            finally:
+                ad.close()
+
+    def test_R15_r2_P1_4_failed_account_read_skips_uncapped_day_row_and_flush_reconciles(self):
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import DynamoStore, MemoryStore, QUOTA_ACCOUNT_KEY, QUOTA_PREFIX
+
+        t_pre = datetime(2026, 12, 2, 11, 59, 59, tzinfo=timezone.utc)
+        t_noon = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+        t_drain = datetime(2026, 12, 2, 12, 0, 5, tzinfo=timezone.utc)
+        t_open = datetime(2026, 12, 2, 13, 0, 0, tzinfo=timezone.utc)
+        t_open_plus = datetime(2026, 12, 2, 13, 0, 1, tzinfo=timezone.utc)
+
+        for label, mk in (("memory", MemoryStore), ("dynamo", lambda: DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=self._make_r15_quota_ddb()))):
+            # (a) Failed account read (both retry attempts fail) + older reset-less remaining=0:
+            #     MUST skip uncapped day-row write so cold admission at 13:00:01Z succeeds!
+            st_a = mk()
+            st_a.record_provider_embargo(t_open.timestamp(), remaining=0, reset_at=t_open.timestamp(), now=t_noon.timestamp(), observed_at=t_noon.timestamp(), remaining_until=t_open.timestamp())
+            orig_gqa_a = st_a.get_quota_account
+            fails_left = [2]
+            def fail_two_reads():
+                if fails_left[0] > 0:
+                    fails_left[0] -= 1
+                    raise RuntimeError("transient account read failure")
+                return orig_gqa_a()
+            st_a.get_quota_account = fail_two_reads
+            ad_a = PitchApiLiveAdapter(client=object(), store=st_a, clock=lambda: t_drain, quota_reserve=3000, log=lambda _: None)
+            try:
+                ad_a._sync_quota_headers({"remaining": 0, "reset_seconds": None, "limit": 10000}, t_drain, received_at=t_pre, persist_embargo=True)
+                self.assertEqual(fails_left[0], 0, f"P1-4(a,{label}): expected 2 read attempts")
+                self.assertIsNone(st_a.get_state(f"{QUOTA_PREFIX}2026-12-02"), f"P1-4(a,{label}): failed account read must skip uncapped exhausted day-row write")
+                self.assertEqual(ad_a._daily_paused_until, t_open, f"P1-4(a,{label}): local pause must be clamped to 13:00Z via flush")
+                cold_a = PitchApiLiveAdapter(client=object(), store=st_a, clock=lambda: t_open_plus, quota_reserve=3000, log=lambda _: None)
+                try:
+                    self.assertTrue(cold_a._can_admit_call(t_open_plus, check_durable=True), f"P1-4(a,{label}): cold admission at 13:00:01Z must succeed!")
+                finally:
+                    cold_a.close()
+            finally:
+                ad_a.close()
+
+            # (b) Concurrent cap race: account read initially returns None (read_ok=True), uncapped day row IS written,
+            #     then concurrent writer commits 13:00Z cap on quota#account BEFORE _flush_pending_embargo() runs ->
+            #     flush MUST reconcile quota#utc#2026-12-02 with provider_remaining_until=13:00Z so cold admission at 13:00:01Z succeeds!
+            st_b = mk()
+            orig_rpe_b = st_b.record_provider_embargo
+            injected = [False]
+            def inject_concurrent_cap(*a, **kw):
+                if not injected[0]:
+                    injected[0] = True
+                    orig_rpe_b(t_open.timestamp(), remaining=0, reset_at=t_open.timestamp(), now=t_noon.timestamp(), observed_at=t_noon.timestamp(), remaining_until=t_open.timestamp())
+                return orig_rpe_b(*a, **kw)
+            st_b.record_provider_embargo = inject_concurrent_cap
+            ad_b = PitchApiLiveAdapter(client=object(), store=st_b, clock=lambda: t_drain, quota_reserve=3000, log=lambda _: None)
+            try:
+                ad_b._sync_quota_headers({"remaining": 0, "reset_seconds": None, "limit": 10000}, t_drain, received_at=t_pre, persist_embargo=True)
+                self.assertTrue(injected[0])
+                day_b = st_b.get_state(f"{QUOTA_PREFIX}2026-12-02") or {}
+                self.assertEqual(float(day_b.get("provider_remaining_until") or 0), t_open.timestamp(), f"P1-4(b,{label}): flush must reconcile day row with remaining_until=13:00Z: {day_b}")
+                self.assertEqual(ad_b._daily_paused_until, t_open)
+                cold_b = PitchApiLiveAdapter(client=object(), store=st_b, clock=lambda: t_open_plus, quota_reserve=3000, log=lambda _: None)
+                try:
+                    self.assertTrue(cold_b._can_admit_call(t_open_plus, check_durable=True), f"P1-4(b,{label}): cold admission at 13:00:01Z must succeed after reconciliation!")
+                finally:
+                    cold_b.close()
+            finally:
+                ad_b.close()
+
+    def test_R15_r2_P1_5_same_window_remaining_until_install_and_older_tighter_cap_preservation(self):
+        from vega.live.store import DynamoStore, MemoryStore
+
+        t_pre = datetime(2026, 12, 2, 11, 59, 59, tzinfo=timezone.utc)
+        t_noon = datetime(2026, 12, 2, 12, 0, 5, tzinfo=timezone.utc)
+        t_1215 = datetime(2026, 12, 2, 12, 15, 0, tzinfo=timezone.utc)
+        t_1230 = datetime(2026, 12, 2, 12, 30, 0, tzinfo=timezone.utc)
+        t_1300 = datetime(2026, 12, 2, 13, 0, 0, tzinfo=timezone.utc)
+        t_mid = datetime(2026, 12, 3, 0, 0, 0, tzinfo=timezone.utc)
+
+        for label, mk in (("memory", MemoryStore), ("dynamo", lambda: DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=self._make_r15_quota_ddb()))):
+            for rst_arg in (None, t_mid.timestamp()):
+                # (a) Uncapped provider_remaining=0 + equal-count (0 == 0) observation with remaining_until=13:00Z -> MUST install 13:00Z!
+                st1 = mk()
+                st1.record_provider_quota("2026-12-02", remaining=0, reset_at=rst_arg, limit=10000, now=t_pre.timestamp(), remaining_until=None)
+                out1 = st1.record_provider_quota("2026-12-02", remaining=0, reset_at=rst_arg, limit=10000, now=t_noon.timestamp(), remaining_until=t_1300.timestamp())
+                self.assertEqual(float(out1.get("provider_remaining_until") or 0), t_1300.timestamp(), f"P1-5(a,{label},rst={rst_arg}): equal-count must install missing provider_remaining_until: {out1}")
+
+                # (b) Day row has remaining=1, obs=12:00:05Z, remaining_until=12:30Z; older 11:59:59Z lowers remaining -> 0
+                #     carrying wider remaining_until=13:00Z -> MUST preserve tighter newer 12:30Z (min(12:30, 13:00))!
+                st2 = mk()
+                st2.record_provider_quota("2026-12-02", remaining=1, reset_at=rst_arg, limit=10000, now=t_noon.timestamp(), remaining_until=t_1230.timestamp())
+                out2 = st2.record_provider_quota("2026-12-02", remaining=0, reset_at=rst_arg, limit=10000, now=t_pre.timestamp(), remaining_until=t_1300.timestamp())
+                self.assertEqual(out2.get("provider_remaining"), 0, f"P1-5(b,{label},rst={rst_arg}): must lower remaining 1 -> 0: {out2}")
+                self.assertEqual(float(out2.get("provider_remaining_until") or 0), t_1230.timestamp(), f"P1-5(b,{label},rst={rst_arg}): older wider cap must NOT overwrite tighter newer 12:30Z: {out2}")
+
+                # (c) Equal-count (0 == 0) older wider 13:00Z does NOT widen 12:30Z, while tighter 12:15Z tightens 12:30Z -> 12:15Z!
+                out3 = st2.record_provider_quota("2026-12-02", remaining=0, reset_at=rst_arg, limit=10000, now=t_pre.timestamp(), remaining_until=t_1300.timestamp())
+                self.assertEqual(float(out3.get("provider_remaining_until") or 0), t_1230.timestamp(), f"P1-5(c,{label},rst={rst_arg}): older equal-count wider cap must NOT widen 12:30Z: {out3}")
+                out4 = st2.record_provider_quota("2026-12-02", remaining=0, reset_at=rst_arg, limit=10000, now=t_pre.timestamp(), remaining_until=t_1215.timestamp())
+                self.assertEqual(float(out4.get("provider_remaining_until") or 0), t_1215.timestamp(), f"P1-5(c,{label},rst={rst_arg}): equal-count tighter cap must tighten 12:30Z -> 12:15Z: {out4}")
+
+    def test_R15_r2_P1_6_and_P1_7_throttled_fallback_preserves_remaining_until_and_later_day_healthy_supersession(self):
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import DynamoStore, MemoryStore, QUOTA_ACCOUNT_KEY
+
+        t_noon = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+        t_later = datetime(2026, 12, 2, 12, 0, 5, tzinfo=timezone.utc)
+        t_open = datetime(2026, 12, 2, 13, 0, 0, tzinfo=timezone.utc)
+        t_mid = datetime(2026, 12, 3, 0, 0, 0, tzinfo=timezone.utc)
+
+        t_yest = datetime(2026, 12, 2, 23, 59, 55, tzinfo=timezone.utc)
+        t_today_now = datetime(2026, 12, 3, 0, 0, 10, tzinfo=timezone.utc)
+        t_0100 = datetime(2026, 12, 3, 1, 0, 0, tzinfo=timezone.utc)
+
+        for label, mk in (("memory", MemoryStore), ("dynamo", lambda: DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=self._make_r15_quota_ddb()))):
+            # P1-6: Seed day row with remaining=0, reset_at=24:00, remaining_until=13:00, obs=12:00:00;
+            #       throttle write and deliver equal/later-receipt reset-less remaining=0 -> MUST stay at 13:00Z (NOT midnight)!
+            for rcpt_dt in (t_noon, t_later):
+                st6 = mk()
+                st6.record_provider_quota("2026-12-02", remaining=0, reset_at=t_mid.timestamp(), limit=10000, now=t_noon.timestamp(), remaining_until=t_open.timestamp())
+                st6.record_provider_quota = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("throttled"))
+                ad6 = PitchApiLiveAdapter(client=object(), store=st6, clock=lambda: t_later, quota_reserve=3000, log=lambda _: None)
+                try:
+                    ad6._sync_quota_headers({"remaining": 0, "reset_seconds": None, "limit": 10000}, t_later, received_at=rcpt_dt, persist_embargo=True)
+                    self.assertEqual(ad6._daily_paused_until, t_open, f"P1-6({label}, rcpt={rcpt_dt}): throttled zero must preserve 13:00Z cap: {ad6._daily_paused_until}")
+                    acct6 = st6.get_state(QUOTA_ACCOUNT_KEY) or {}
+                    self.assertEqual(float(acct6.get("provider_paused_until") or 0), t_open.timestamp(), f"P1-6({label}, rcpt={rcpt_dt}): account embargo must stay at 13:00Z: {acct6}")
+                finally:
+                    ad6.close()
+
+            # P1-7: Yesterday has provider_reset_at=01:00 tomorrow; today has healthy remaining=7000 (no reset);
+            #       yesterday's reset-less 23:59:55Z zero drains at 00:00:10Z with throttled write -> MUST be superseded (NO 01:00Z embargo)!
+            st7 = mk()
+            st7.record_provider_quota("2026-12-02", remaining=5000, reset_at=t_0100.timestamp(), limit=10000, now=t_noon.timestamp())
+            st7.record_provider_quota("2026-12-03", remaining=7000, reset_at=None, limit=10000, now=t_today_now.timestamp())
+            st7.record_provider_quota = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("throttled"))
+            ad7 = PitchApiLiveAdapter(client=object(), store=st7, clock=lambda: t_today_now, quota_reserve=3000, log=lambda _: None)
+            try:
+                ad7._sync_quota_headers({"remaining": 0, "reset_seconds": None, "limit": 10000}, t_today_now, received_at=t_yest, persist_embargo=True)
+                self.assertIsNone(ad7._daily_paused_until, f"P1-7({label}): today's healthy row must supersede yesterday's reset-less zero: {ad7._daily_paused_until}")
+                self.assertIsNone(st7.get_state(QUOTA_ACCOUNT_KEY), f"P1-7({label}): must NOT create bogus 01:00Z embargo")
+            finally:
+                ad7.close()
+
+    def test_R15_r2_P1_8_and_P2_A_ordered_pending_embargo_queue_and_equal_obs_parity(self):
+        from vega.live.pitchapi_adapter import PitchApiLiveAdapter
+        from vega.live.store import DynamoStore, MemoryStore
+
+        t_old = datetime(2026, 12, 2, 11, 59, 59, tzinfo=timezone.utc)
+        t_dur = datetime(2026, 12, 2, 12, 0, 5, tzinfo=timezone.utc)
+        t_new = datetime(2026, 12, 2, 12, 0, 10, tzinfo=timezone.utc)
+        t_1230 = datetime(2026, 12, 2, 12, 30, 0, tzinfo=timezone.utc)
+        t_1245 = datetime(2026, 12, 2, 12, 45, 0, tzinfo=timezone.utc)
+        t_1250 = datetime(2026, 12, 2, 12, 50, 0, tzinfo=timezone.utc)
+        t_1300 = datetime(2026, 12, 2, 13, 0, 0, tzinfo=timezone.utc)
+        t_1315 = datetime(2026, 12, 2, 13, 15, 0, tzinfo=timezone.utc)
+        t_1400 = datetime(2026, 12, 2, 14, 0, 0, tzinfo=timezone.utc)
+        t_mid = datetime(2026, 12, 3, 0, 0, 0, tzinfo=timezone.utc)
+
+        for label, mk in (("memory", MemoryStore), ("dynamo", lambda: DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=self._make_r15_quota_ddb()))):
+            # P1-8: Durable 13:00Z cap (obs=12:00:05Z); during outage queue older midnight (obs=11:59:59Z)
+            #       then newer 13:15Z (obs=12:00:10Z) BEFORE flush -> MUST NOT stamp obs=12:00:10Z onto 24:00Z!
+            for newer_ru in (t_1315.timestamp(), None):
+                st8 = mk()
+                st8.record_provider_embargo(t_1300.timestamp(), remaining=0, reset_at=t_1300.timestamp(), now=t_dur.timestamp(), observed_at=t_dur.timestamp(), remaining_until=t_1300.timestamp())
+                ad8 = PitchApiLiveAdapter(client=object(), store=st8, clock=lambda: t_new, quota_reserve=3000, log=lambda _: None)
+                try:
+                    ad8._daily_paused_until = t_mid
+                    ad8._queue_pending_embargo(t_mid.timestamp(), remaining=0, reset_at=t_mid.timestamp(), now=t_dur.timestamp(), observed_at=t_old.timestamp(), remaining_until=None, prev_daily_paused=None)
+                    ad8._queue_pending_embargo(t_1315.timestamp(), remaining=0, reset_at=t_1315.timestamp(), now=t_new.timestamp(), observed_at=t_new.timestamp(), remaining_until=newer_ru)
+                    stored = ad8._flush_pending_embargo(max_attempts=1, retry_sleep=0.0)
+                    acct8 = st8.get_quota_account() or {}
+                    self.assertEqual(float(acct8.get("provider_paused_until") or 0), t_1315.timestamp(), f"P1-8({label}, newer_ru={newer_ru}): flush must persist 13:15Z, NEVER midnight 24:00Z: {acct8}")
+                    self.assertEqual(float((stored or {}).get("provider_paused_until") or 0), t_1315.timestamp())
+                    self.assertLessEqual(ad8._daily_paused_until, t_1315, f"P1-8({label}, newer_ru={newer_ru}): local pause must be clamped <= 13:15Z: {ad8._daily_paused_until}")
+                finally:
+                    ad8.close()
+
+            # P2-A: Equal observed_at parity in record_provider_embargo (preserve cap on None, retain min when both exist)
+            st_a = mk()
+            st_a.record_provider_embargo(t_1230.timestamp(), remaining=0, now=t_dur.timestamp(), observed_at=t_dur.timestamp(), remaining_until=t_1300.timestamp())
+            o1 = st_a.record_provider_embargo(t_1245.timestamp(), remaining=0, now=t_dur.timestamp(), observed_at=t_dur.timestamp(), remaining_until=None)
+            self.assertEqual(float(o1.get("provider_paused_until") or 0), t_1245.timestamp(), f"P2-A({label}): equal obs must advance paused_until: {o1}")
+            self.assertEqual(float(o1.get("provider_remaining_until") or 0), t_1300.timestamp(), f"P2-A({label}): equal obs with None must preserve existing 13:00Z cap: {o1}")
+            o2 = st_a.record_provider_embargo(t_1245.timestamp(), remaining=0, now=t_dur.timestamp(), observed_at=t_dur.timestamp(), remaining_until=t_1400.timestamp())
+            self.assertEqual(float(o2.get("provider_remaining_until") or 0), t_1300.timestamp(), f"P2-A({label}): equal obs wider 14:00Z must retain min 13:00Z: {o2}")
+            o3 = st_a.record_provider_embargo(t_1245.timestamp(), remaining=0, now=t_dur.timestamp(), observed_at=t_dur.timestamp(), remaining_until=t_1250.timestamp())
+            self.assertEqual(float(o3.get("provider_remaining_until") or 0), t_1250.timestamp(), f"P2-A({label}): equal obs tighter 12:50Z must tighten to 12:50Z: {o3}")
+
+    def test_R15_r2_P2_B_and_P2_C_post_lease_exception_expiry_and_claimed_handoff_extension(self):
+        import tempfile
+        from vega.live import ingestor as ing_mod
+        from vega.live.store import DynamoStore, INGESTOR, MemoryStore
+
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+            json.dump({"provider": "pitchapi", "fixtures": [], "snapshots": {}}, tf)
+            feed_path = tf.name
+        try:
+            env_base = {
+                "V2_LIVE_PROVIDER": "replay", "V2_LIVE_EXPOSURE": "off", "V2_DATABASE_URL": STREAM_DSN,
+                "V2_LIVE_STATE_TABLE": "s", "V2_LIVE_EVENTS_TABLE": "e", "V2_LIVE_STATS_TABLE": "t",
+                "V2_LIVE_SCHEDULE_NAME": "vega-v2-live-ingestor",
+                "V2_LIVE_WAIT_ROLLOVER": "1", "V2_LIVE_ROLLOVER_WAIT_SECONDS": "1", "V2_LIVE_ROLLOVER_POLL_SECONDS": "0.02",
+            }
+            for label, mk in (("memory", MemoryStore), ("dynamo", lambda: DynamoStore({"state": "s", "events": "e", "stats": "t"}, client=self._make_r15_rollover_ddb()))):
+                # P2-B(1): guard.check() raising an unexpected exception during post-lease recheck MUST release lease#ingestor!
+                st_exc = mk()
+                calls_exc = [0]
+                class ExplodingPostLeaseGuard:
+                    schedule_name = "vega-v2-live-ingestor"
+                    _initial_td_id = "vega-v2-live:11"
+                    last_observed_td_id = "vega-v2-live:11"
+                    _last_check = None
+                    _last_check_fresh = True
+                    def check(self, now):
+                        calls_exc[0] += 1
+                        if calls_exc[0] == 2:
+                            raise RuntimeError("unexpected guard crash")
+                        return None
+                with self.assertRaises(RuntimeError):
+                    ing_mod.main(
+                        ["--replay", feed_path, "--once"], env=env_base, store_factory=lambda _: st_exc,
+                        connect_fn=lambda url: None, publisher_factory=TimedPublisher,
+                        schedule_guard_factory=lambda _: ExplodingPostLeaseGuard(),
+                    )
+                self.assertEqual((st_exc.get_state(INGESTOR) or {}).get("lease_until"), 0, f"P2-B(1,{label}): exception in post-lease guard.check() must release lease#ingestor")
+
+                # P2-B(2): Actual granted lease expired during post-lease recheck -> MUST NOT init DB, must release & exit 0!
+                st_exp = mk()
+                conn_exp = [0]
+                now_box = [_utc()]
+                class SlowPostLeaseGuard:
+                    schedule_name = "vega-v2-live-ingestor"
+                    _initial_td_id = "vega-v2-live:11"
+                    last_observed_td_id = "vega-v2-live:11"
+                    _last_check = None
+                    _last_check_fresh = True
+                    calls = 0
+                    def check(self, now):
+                        self.calls += 1
+                        if self.calls == 2:
+                            # Advance wall clock past granted 60s LEASE while post-lease check executes!
+                            now_box[0] = now_box[0] + timedelta(seconds=65)
+                        return None
+                with patch.object(ing_mod, "_now", side_effect=lambda: now_box[0]):
+                    out_exp = io.StringIO()
+                    with contextlib.redirect_stdout(out_exp):
+                        rc_exp = ing_mod.main(
+                            ["--replay", feed_path, "--once"], env=env_base, store_factory=lambda _: st_exp,
+                            connect_fn=lambda url: (conn_exp.__setitem__(0, conn_exp[0] + 1), None)[1],
+                            publisher_factory=TimedPublisher, schedule_guard_factory=lambda _: SlowPostLeaseGuard(),
+                        )
+                self.assertEqual(rc_exp, 0, out_exp.getvalue())
+                self.assertEqual(conn_exp[0], 0, f"P2-B(2,{label}): expired granted lease during post-lease check must NOT start DB init:\n{out_exp.getvalue()}")
+                self.assertEqual((st_exp.get_state(INGESTOR) or {}).get("lease_until"), 0, f"P2-B(2,{label}): must release lease#ingestor on post-lease expiry")
+
+                # P2-C: Incumbent claims our rollover#ready sentinel, then GetSchedule fails transiently across initial
+                #       lease_deadline -> MUST route through claimed-handoff extension (suppressing lease while unconfirmed)
+                #       instead of force-clearing sentinel & exiting early, then acquire lease once GetSchedule recovers!
+                st_c = mk()
+                now_ts = _utc().timestamp()
+                st_c.lease(INGESTOR, "inc-10", now_ts + 60.0, now_ts)
+                sched_c_calls = [0]
+                claimed_once = [False]
+                conn_c = [0]
+                orig_sig_c = st_c.signal_rollover_ready
+                def claim_after_first_signal(owner, **kw):
+                    ok = orig_sig_c(owner, **kw)
+                    if not claimed_once[0]:
+                        claimed_once[0] = True
+                        st_c.claim_rollover_handoff(owner, "inc-10", now=_utc().timestamp(), expected_task_def="vega-v2-live:11")
+                    return ok
+                st_c.signal_rollover_ready = claim_after_first_signal
+                t_start = [time.monotonic()]
+                released_inc = [False]
+                class FlakyAcrossDeadlineSched:
+                    def get_schedule(self, Name):
+                        sched_c_calls[0] += 1
+                        if sched_c_calls[0] == 1:
+                            return {"State": "ENABLED", "Target": {"EcsParameters": {"TaskDefinitionArn": "arn:aws:ecs:us-east-2:123:task-definition/vega-v2-live:11"}}}
+                        # Fail across initial 0.12s lease_deadline; recover after 0.22s (inside claimed extension)!
+                        if time.monotonic() - t_start[0] < 0.22:
+                            raise RuntimeError("transient GetSchedule blip across deadline")
+                        if not released_inc[0]:
+                            released_inc[0] = True
+                            st_c.release_lease(INGESTOR, "inc-10", now=_utc().timestamp())
+                        return {"State": "ENABLED", "Target": {"EcsParameters": {"TaskDefinitionArn": "arn:aws:ecs:us-east-2:123:task-definition/vega-v2-live:11"}}}
+                guard_c = ing_mod.ScheduleGuard(
+                    "vega-v2-live-ingestor", client=FlakyAcrossDeadlineSched(), interval=0.05,
+                    initial_task_def_arn="arn:aws:ecs:us-east-2:123:task-definition/vega-v2-live:11",
+                    max_consecutive_errors=2, log=lambda _: None,
+                )
+                env_c = {
+                    **env_base,
+                    "V2_LIVE_ROLLOVER_WAIT_SECONDS": "0.12",
+                    "V2_LIVE_ROLLOVER_CLAIM_EXTENSION_SECONDS": "1.0",
+                    "V2_LIVE_ROLLOVER_POLL_SECONDS": "0.02",
+                }
+                t_start[0] = time.monotonic()
+                out_c = io.StringIO()
+                with contextlib.redirect_stdout(out_c):
+                    rc_c = ing_mod.main(
+                        ["--replay", feed_path, "--once"], env=env_c, store_factory=lambda _: st_c,
+                        connect_fn=lambda url: (conn_c.__setitem__(0, conn_c[0] + 1), None)[1],
+                        publisher_factory=TimedPublisher, schedule_guard_factory=lambda _: guard_c,
+                    )
+                self.assertEqual(rc_c, 0, out_c.getvalue())
+                self.assertIn("outcome=rollover_claim_wait_extended", out_c.getvalue(), f"P2-C({label}): must extend deadline when incumbent claimed sentinel during transient guard failure:\n{out_c.getvalue()}")
+                self.assertEqual(conn_c[0], 1, f"P2-C({label}): must recover after extension and acquire lease:\n{out_c.getvalue()}")
         finally:
             os.unlink(feed_path)
 

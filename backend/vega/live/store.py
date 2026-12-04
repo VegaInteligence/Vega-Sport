@@ -811,14 +811,14 @@ class MemoryStore:
             now_f < float(cur_floor) or (reset_at is not None and float(reset_at) <= float(cur_floor))
         ):
             return dict(item)
-        # R15-P1-1: expired stored reset (cur_rst <= now_f) with incoming future reset (reset_at > now_f)
-        # is ALSO a window boundary crossing even when within 60.0 s tolerance!
+        # R15-P1-1 / R15-R2-P1-2: expired stored reset (cur_rst <= now_f) with incoming reset_at >= now_f and
+        # reset_at > cur_rst (including reset_seconds=0 where reset_at == now_f) is a window boundary crossing!
         new_window = (
             cur_rst is not None
             and reset_at is not None
             and (
                 float(reset_at) > float(cur_rst) + 60.0
-                or (float(cur_rst) <= now_f and float(reset_at) > now_f)
+                or (float(cur_rst) <= now_f and float(reset_at) >= now_f and float(reset_at) > float(cur_rst))
             )
         )
         expired_window = (
@@ -848,10 +848,20 @@ class MemoryStore:
                 new_floor = max(crossed_candidates)
                 item["provider_window_floor"] = max(float(cur_floor), new_floor) if isinstance(cur_floor, (int, float)) else new_floor
             prev_obs = item.get("provider_observed_at")
-            if replaced or lowered:
+            has_prev_obs = isinstance(prev_obs, (int, float)) and not isinstance(prev_obs, bool)
+            is_older_obs = has_prev_obs and float(prev_obs) > now_f
+            has_cur_ru = isinstance(cur_rem_until, (int, float)) and not isinstance(cur_rem_until, bool)
+            if replaced:
                 if remaining_until is not None:
                     item["provider_remaining_until"] = float(remaining_until)
-                elif replaced or not isinstance(prev_obs, (int, float)) or now_f >= float(prev_obs):
+                else:
+                    item.pop("provider_remaining_until", None)
+            elif lowered:
+                if remaining_until is not None:
+                    # R15-R2-P1-5(b): older observation lowering remaining NEVER widens a tighter newer cap!
+                    ru_f = float(remaining_until)
+                    item["provider_remaining_until"] = min(float(cur_rem_until), ru_f) if (is_older_obs and has_cur_ru) else ru_f
+                elif not is_older_obs:
                     # R14-P1-3: when an older observation lowers remaining without replacing the window,
                     # preserve the newer observation's active provider_remaining_until cap!
                     item.pop("provider_remaining_until", None)
@@ -859,10 +869,12 @@ class MemoryStore:
                 remaining_until is not None
                 and cur_rem is not None
                 and rem_i == int(cur_rem)
-                and isinstance(cur_rem_until, (int, float))
-                and float(remaining_until) > float(cur_rem_until)
             ):
-                item["provider_remaining_until"] = float(remaining_until)
+                # R15-R2-P1-5(a): equal-count same-window write installs missing provider_remaining_until or tightens cap
+                # (and extends only for newer/equal observations, never widening a tighter newer cap)!
+                ru_f = float(remaining_until)
+                if not has_cur_ru or ru_f < float(cur_rem_until) or (not is_older_obs and ru_f > float(cur_rem_until)):
+                    item["provider_remaining_until"] = ru_f
             # R10-P1-2: record monotonic provider_observed_at whenever a valid remaining header is observed!
             if replaced or lowered or (cur_rem is not None and rem_i == int(cur_rem)):
                 item["provider_observed_at"] = max(float(prev_obs), now_f) if isinstance(prev_obs, (int, float)) else now_f
@@ -1715,7 +1727,9 @@ class DynamoStore:
             obs_f = float(observed_at)
             sets.append("provider_observed_at = :obs")
             vals[":obs"] = {"N": f"{obs_f:.6f}"}
-            conds.append("(attribute_not_exists(provider_observed_at) OR provider_observed_at <= :obs)")
+            # R15-R2-P2-A: strict < :obs on Attempt 1 so equal observed_at routes to dedicated parity branch
+            # (preserving existing provider_remaining_until when incoming is None and retaining min when both exist)!
+            conds.append("(attribute_not_exists(provider_observed_at) OR provider_observed_at < :obs)")
             if remaining_until is not None:
                 sets.append("provider_remaining_until = :rem_until")
                 vals[":rem_until"] = {"N": f"{float(remaining_until):.6f}"}
@@ -1779,6 +1793,49 @@ class DynamoStore:
                             UpdateExpression="SET " + ", ".join(fb_sets),
                             ConditionExpression=" AND ".join(fb_conds),
                             ExpressionAttributeValues=fb_vals,
+                            ReturnValues="ALL_NEW",
+                        )
+                        return self._plain(res.get("Attributes", {}))
+                    except ClientError as error:
+                        if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                            raise
+                        return self.get_quota_account() or {"match": QUOTA_ACCOUNT_KEY}
+                return cur
+            if isinstance(cur_obs, (int, float)) and not isinstance(cur_obs, bool) and float(cur_obs) == obs_f:
+                # R15-R2-P2-A: equal observed_at parity with MemoryStore — preserve existing provider_remaining_until
+                # when incoming is None, install/retain min when incoming is provided, and advance paused_until if higher!
+                cur_ru = cur.get("provider_remaining_until")
+                has_cur_ru = isinstance(cur_ru, (int, float)) and not isinstance(cur_ru, bool)
+                adv_paused = paused_until is not None and float(paused_until) > float(cur.get("provider_paused_until") or 0)
+                upd_ru = remaining_until is not None and (not has_cur_ru or float(remaining_until) < float(cur_ru))
+                if adv_paused or upd_ru:
+                    eq_sets = ["expires_at = :ttl"]
+                    eq_vals = {":ttl": {"N": str(int(now + 48 * 3600))}, ":obs": {"N": f"{obs_f:.6f}"}}
+                    eq_conds = ["provider_observed_at = :obs"]
+                    if adv_paused:
+                        eq_sets.append("provider_paused_until = :until")
+                        eq_vals[":until"] = {"N": f"{float(paused_until):.6f}"}
+                        eq_conds.append("(attribute_not_exists(provider_paused_until) OR provider_paused_until < :until)")
+                        if remaining is not None:
+                            eq_sets.append("provider_remaining = :rem")
+                            eq_vals[":rem"] = {"N": str(int(remaining))}
+                        if reset_at is not None and float(reset_at) > float(cur.get("provider_reset_at") or 0):
+                            eq_sets.append("provider_reset_at = :rst")
+                            eq_vals[":rst"] = {"N": f"{float(reset_at):.6f}"}
+                        if limit is not None:
+                            eq_sets.append("provider_limit = :lim")
+                            eq_vals[":lim"] = {"N": str(int(limit))}
+                    if upd_ru:
+                        eq_sets.append("provider_remaining_until = :rem_until")
+                        eq_vals[":rem_until"] = {"N": f"{float(remaining_until):.6f}"}
+                        eq_conds.append("(attribute_not_exists(provider_remaining_until) OR provider_remaining_until > :rem_until)")
+                    try:
+                        res = self.client.update_item(
+                            TableName=self.names[STATE],
+                            Key={"match": {"S": QUOTA_ACCOUNT_KEY}},
+                            UpdateExpression="SET " + ", ".join(eq_sets),
+                            ConditionExpression=" AND ".join(eq_conds),
+                            ExpressionAttributeValues=eq_vals,
                             ReturnValues="ALL_NEW",
                         )
                         return self._plain(res.get("Attributes", {}))
@@ -1911,150 +1968,170 @@ class DynamoStore:
                     raise
             cur = self.get_state(key)
             cur_obs = cur.get("provider_observed_at") if isinstance(cur, dict) else None
-            if isinstance(cur_obs, (int, float)) and float(cur_obs) > now_f:
+            if isinstance(cur_obs, (int, float)) and not isinstance(cur_obs, bool) and float(cur_obs) > now_f:
                 cur_rst = cur.get("provider_reset_at") if isinstance(cur, dict) else None
                 advancing_window = (
                     isinstance(cur_rst, (int, float))
                     and reset_at is not None
                     and (
                         float(cur_rst) < float(reset_at) - 60.0
-                        or (float(cur_rst) <= now_f and float(reset_at) > now_f)
+                        or (float(cur_rst) <= now_f and float(reset_at) >= now_f and float(reset_at) > float(cur_rst))
                     )
                 )
+                fb_vals = dict(vals)
+                fb_cond = cond
                 if preserve_rem_until_on_older and not advancing_window:
                     fb_removes = tuple(a for a in removes if a != "provider_remaining_until")
+                    # R15-R2-P1-5(b): when an older observation carries remaining_until, preserve min(cur_ru, remaining_until)
+                    # and guard provider_remaining_until atomically so a tighter newer cap is NEVER widened!
+                    if remaining_until is not None and ":rem_until" in fb_vals:
+                        cur_ru = cur.get("provider_remaining_until")
+                        if isinstance(cur_ru, (int, float)) and not isinstance(cur_ru, bool):
+                            cur_ru_f = float(cur_ru)
+                            eff_ru_f = min(cur_ru_f, float(remaining_until))
+                            fb_vals[":rem_until"] = {"N": f"{eff_ru_f:.6f}"}
+                            fb_vals[":cur_ru"] = {"N": f"{cur_ru_f:.6f}"}
+                            fb_cond = f"({cond}) AND provider_remaining_until = :cur_ru"
+                        else:
+                            fb_cond = f"({cond}) AND attribute_not_exists(provider_remaining_until)"
                 else:
                     fb_removes = removes
-                return _try_update(sets, vals, cond=cond, removes=fb_removes)
+                return _try_update(sets, fb_vals, cond=fb_cond, removes=fb_removes)
             raise ClientError({"Error": {"Code": "ConditionalCheckFailedException", "Message": "cond"}}, "UpdateItem")
 
         rem_extra_sets = ["provider_remaining_until = :rem_until"] if rem_until_str is not None else []
         rem_extra_vals = {":rem_until": {"N": rem_until_str}} if rem_until_str is not None else {}
         rem_extra_removes = () if rem_until_str is not None else ("provider_remaining_until",)
+        rem_cond = (
+            "(attribute_not_exists(provider_remaining) OR provider_remaining > :rem "
+            "OR (provider_remaining = :rem AND (attribute_not_exists(provider_remaining_until) OR provider_remaining_until < :rem_until OR provider_remaining_until > :rem_until)))"
+            if rem_until_str is not None
+            else "(attribute_not_exists(provider_remaining) OR provider_remaining > :rem)"
+        )
         floor_guard = "(attribute_not_exists(provider_window_floor) OR provider_window_floor <= :now_f)"
         floor_guard_rst = "(attribute_not_exists(provider_window_floor) OR (provider_window_floor <= :now_f AND provider_window_floor < :rst))"
         rem_until_active = "(attribute_not_exists(provider_remaining_until) OR provider_remaining_until > :now_f)"
 
         # R1-P2-3 / R2-P2-4c / R3-P2-3 / R4-P1-1 / R10-P1-1 / R10-P1-2 / R11-P1-2 / R12-P1-3 / R12-P1-4 / R12-P2-1 /
-        # R13-P1-3 / R13-P1-4 / R13-P1-5 / R13-P2-1:
-        # - Fractional float provider_reset_at (60.0 s window math, no integer truncation!)
-        # - Single atomic UpdateItem for quota values + provider_observed_at (including equal-remaining reset advance;
-        #   fallback without obs ONLY when get_state confirms cur_obs > now_f; zero 2-step _advance_observed_at!)
-        # - Strict provider_remaining > :rem in Attempt 1 so equal-count (0 == 0) reset fills preserve provider_remaining_until
-        # - Persist provider_window_floor = max(prev_floor, crossed_boundary) atomically across expired_window,
-        #   explicit new_window crossing expired cur_rst <= now_f, AND expired provider_remaining_until <= now_f recovery
-        # - Reject pre-floor observations (now_f < provider_window_floor OR reset_at <= provider_window_floor) in ALL branches!
+        # R13-P1-3 / R13-P1-4 / R13-P1-5 / R13-P2-1 / R15-P1-1 / R15-R2-P1-1 / R15-R2-P1-2 / R15-R2-P1-5:
         if remaining is not None and reset_at is not None:
             rst_f = float(reset_at)
             rst_str = f"{rst_f:.6f}"
             rst_cutoff_str = f"{rst_f - 60.0:.6f}"
             rst_plus_60_str = f"{rst_f + 60.0:.6f}"
             rem_i = int(remaining)
-            try:
-                # Attempt 1: active-window / non-expired-boundary fast path (1 atomic UpdateItem; strict > :rem preserves provider_remaining_until on 0 == 0!).
-                return _try_update_atomic_obs(
-                    base_sets + ["provider_remaining = :rem", "provider_reset_at = :rst"] + rem_extra_sets,
-                    {
-                        **base_vals,
-                        **rem_extra_vals,
-                        ":rem": {"N": str(rem_i)},
-                        ":rst": {"N": rst_str},
-                        ":rst_cutoff": {"N": rst_cutoff_str},
-                        ":now_f": {"N": obs_str},
-                    },
-                    cond=(
-                        f"{floor_guard_rst} AND {rem_until_active} AND ("
-                        "(attribute_not_exists(provider_reset_at) AND (attribute_not_exists(provider_remaining) OR provider_remaining > :rem)) "
-                        "OR (provider_reset_at > :now_f AND provider_reset_at <= :rst AND (attribute_not_exists(provider_remaining) OR provider_remaining > :rem OR provider_reset_at < :rst_cutoff))"
-                        ")"
-                    ),
-                    removes=rem_extra_removes,
-                )
-            except ClientError as error:
-                if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
-                    raise
-            try:
-                # Attempt 2: active same-window jitter (cur_rst in (rst, rst + 60.0]) -> lower remaining ONLY without rewinding provider_reset_at!
-                return _try_update_atomic_obs(
-                    base_sets + ["provider_remaining = :rem"] + rem_extra_sets,
-                    {
-                        **base_vals,
-                        **rem_extra_vals,
-                        ":rem": {"N": str(rem_i)},
-                        ":rst": {"N": rst_str},
-                        ":rst_plus_60": {"N": rst_plus_60_str},
-                        ":now_f": {"N": obs_str},
-                    },
-                    cond=(
-                        f"{floor_guard_rst} AND {rem_until_active} "
-                        "AND provider_reset_at > :rst AND provider_reset_at <= :rst_plus_60 "
-                        "AND (attribute_not_exists(provider_remaining) OR provider_remaining > :rem)"
-                    ),
-                    removes=rem_extra_removes,
-                )
-            except ClientError as error:
-                if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
-                    raise
-            # Boundary-crossing step (R13-P1-4 / R15-P1-1): handle expired provider_reset_at (incoming rst_f > now_f
-            # OR explicit new_window > 60.0 s) or expired provider_remaining_until recovery atomically while recording
-            # provider_window_floor = max(prev_floor, crossed)!
-            cur_row = self.get_state(key)
-            if isinstance(cur_row, dict):
-                old_rst = cur_row.get("provider_reset_at")
-                old_rem_until = cur_row.get("provider_remaining_until")
-                old_rst_expired_new_win = (
-                    isinstance(old_rst, (int, float))
-                    and float(old_rst) <= now_f
-                    and (rst_f > now_f or float(old_rst) < rst_f - 60.0)
-                )
-                old_rem_until_expired = (
-                    isinstance(old_rem_until, (int, float))
-                    and float(old_rem_until) <= now_f
-                    and not (isinstance(old_rst, (int, float)) and float(old_rst) > rst_f + 60.0)
-                )
-                if old_rst_expired_new_win or old_rem_until_expired:
-                    crossed = []
-                    if old_rst_expired_new_win:
-                        crossed.append(float(old_rst))
-                    if old_rem_until_expired:
-                        crossed.append(float(old_rem_until))
-                    prev_floor = cur_row.get("provider_window_floor")
-                    new_floor_f = max(crossed + ([float(prev_floor)] if isinstance(prev_floor, (int, float)) else []))
-                    bc_sets = base_sets + ["provider_remaining = :rem", "provider_window_floor = :floor"] + rem_extra_sets
-                    bc_vals = {
-                        **base_vals,
-                        **rem_extra_vals,
-                        ":rem": {"N": str(rem_i)},
-                        ":rst": {"N": rst_str},
-                        ":now_f": {"N": obs_str},
-                        ":floor": {"N": f"{new_floor_f:.6f}"},
-                    }
-                    bc_conds = [floor_guard_rst]
-                    if isinstance(old_rst, (int, float)):
-                        bc_conds.append("provider_reset_at = :old_rst")
-                        bc_vals[":old_rst"] = {"N": f"{float(old_rst):.6f}"}
-                        if rst_f >= float(old_rst):
-                            bc_sets.append("provider_reset_at = :rst")
-                    else:
-                        bc_conds.append("attribute_not_exists(provider_reset_at)")
-                        bc_sets.append("provider_reset_at = :rst")
-                    if old_rem_until_expired:
-                        bc_conds.append("provider_remaining_until = :old_rem_until")
-                        bc_vals[":old_rem_until"] = {"N": f"{float(old_rem_until):.6f}"}
-                    try:
-                        return _try_update_atomic_obs(
-                            bc_sets,
-                            bc_vals,
-                            cond=" AND ".join(bc_conds),
-                            removes=rem_extra_removes,
-                            preserve_rem_until_on_older=False,
+            for _attempt in range(3):
+                try:
+                    # Attempt 1: active-window / non-expired-boundary fast path (1 atomic UpdateItem).
+                    return _try_update_atomic_obs(
+                        base_sets + ["provider_remaining = :rem", "provider_reset_at = :rst"] + rem_extra_sets,
+                        {
+                            **base_vals,
+                            **rem_extra_vals,
+                            ":rem": {"N": str(rem_i)},
+                            ":rst": {"N": rst_str},
+                            ":rst_cutoff": {"N": rst_cutoff_str},
+                            ":now_f": {"N": obs_str},
+                        },
+                        cond=(
+                            f"{floor_guard_rst} AND {rem_until_active} AND ("
+                            f"(attribute_not_exists(provider_reset_at) AND {rem_cond}) "
+                            f"OR (provider_reset_at > :now_f AND provider_reset_at <= :rst AND ({rem_cond} OR provider_reset_at < :rst_cutoff))"
+                            ")"
+                        ),
+                        removes=rem_extra_removes,
+                    )
+                except ClientError as error:
+                    if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                        raise
+                try:
+                    # Attempt 2: active same-window jitter (cur_rst in (rst, rst + 60.0]) -> lower remaining / install cap ONLY without rewinding provider_reset_at!
+                    return _try_update_atomic_obs(
+                        base_sets + ["provider_remaining = :rem"] + rem_extra_sets,
+                        {
+                            **base_vals,
+                            **rem_extra_vals,
+                            ":rem": {"N": str(rem_i)},
+                            ":rst": {"N": rst_str},
+                            ":rst_plus_60": {"N": rst_plus_60_str},
+                            ":now_f": {"N": obs_str},
+                        },
+                        cond=(
+                            f"{floor_guard_rst} AND {rem_until_active} "
+                            "AND provider_reset_at > :rst AND provider_reset_at <= :rst_plus_60 "
+                            f"AND {rem_cond}"
+                        ),
+                        removes=rem_extra_removes,
+                    )
+                except ClientError as error:
+                    if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                        raise
+                # Boundary-crossing step (R13-P1-4 / R15-P1-1 / R15-R2-P1-1 / R15-R2-P1-2): handle expired provider_reset_at
+                # (incoming rst_f >= now_f and rst_f > old_rst, incl. reset_seconds=0, OR explicit > 60.0 s) or expired
+                # provider_remaining_until recovery atomically while recording provider_window_floor = max(prev_floor, crossed)!
+                cur_row = self.get_state(key)
+                if isinstance(cur_row, dict):
+                    old_rst = cur_row.get("provider_reset_at")
+                    old_rem_until = cur_row.get("provider_remaining_until")
+                    old_rst_expired_new_win = (
+                        isinstance(old_rst, (int, float))
+                        and float(old_rst) <= now_f
+                        and (
+                            (rst_f >= now_f and rst_f > float(old_rst))
+                            or float(old_rst) < rst_f - 60.0
                         )
-                    except ClientError as error:
-                        if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
-                            raise
+                    )
+                    old_rem_until_expired = (
+                        isinstance(old_rem_until, (int, float))
+                        and float(old_rem_until) <= now_f
+                        and not (isinstance(old_rst, (int, float)) and float(old_rst) > rst_f + 60.0)
+                    )
+                    if old_rst_expired_new_win or old_rem_until_expired:
+                        crossed = []
+                        if old_rst_expired_new_win:
+                            crossed.append(float(old_rst))
+                        if old_rem_until_expired:
+                            crossed.append(float(old_rem_until))
+                        prev_floor = cur_row.get("provider_window_floor")
+                        new_floor_f = max(crossed + ([float(prev_floor)] if isinstance(prev_floor, (int, float)) else []))
+                        bc_sets = base_sets + ["provider_remaining = :rem", "provider_window_floor = :floor"] + rem_extra_sets
+                        bc_vals = {
+                            **base_vals,
+                            **rem_extra_vals,
+                            ":rem": {"N": str(rem_i)},
+                            ":rst": {"N": rst_str},
+                            ":now_f": {"N": obs_str},
+                            ":floor": {"N": f"{new_floor_f:.6f}"},
+                        }
+                        bc_conds = [floor_guard_rst]
+                        if isinstance(old_rst, (int, float)):
+                            bc_conds.append("provider_reset_at = :old_rst")
+                            bc_vals[":old_rst"] = {"N": f"{float(old_rst):.6f}"}
+                            if rst_f >= float(old_rst):
+                                bc_sets.append("provider_reset_at = :rst")
+                        else:
+                            bc_conds.append("attribute_not_exists(provider_reset_at)")
+                            bc_sets.append("provider_reset_at = :rst")
+                        if old_rem_until_expired:
+                            bc_conds.append("provider_remaining_until = :old_rem_until")
+                            bc_vals[":old_rem_until"] = {"N": f"{float(old_rem_until):.6f}"}
+                        try:
+                            return _try_update_atomic_obs(
+                                bc_sets,
+                                bc_vals,
+                                cond=" AND ".join(bc_conds),
+                                removes=rem_extra_removes,
+                                preserve_rem_until_on_older=False,
+                            )
+                        except ClientError as error:
+                            if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                                raise
+                            if _attempt < 2:
+                                continue
+                break
             same_win_rst_cond = (
                 "(attribute_not_exists(provider_reset_at) OR (provider_reset_at >= :rst_cutoff AND provider_reset_at < :rst AND provider_reset_at > :now_f))"
-                if rst_f > now_f
+                if rst_f >= now_f
                 else "(attribute_not_exists(provider_reset_at) OR (provider_reset_at >= :rst_cutoff AND provider_reset_at < :rst))"
             )
             try:
@@ -2124,72 +2201,69 @@ class DynamoStore:
 
         if remaining is not None:
             rem_i = int(remaining)
-            try:
-                if rem_until_str is not None:
+            for _attempt in range(3):
+                try:
                     active_cond = (
                         f"{floor_guard} AND {rem_until_active} AND (attribute_not_exists(provider_reset_at) OR provider_reset_at > :now_f) "
-                        "AND (attribute_not_exists(provider_remaining) OR provider_remaining > :rem "
-                        "OR (provider_remaining = :rem AND attribute_exists(provider_remaining_until) AND provider_remaining_until < :rem_until))"
+                        f"AND {rem_cond}"
                     )
-                else:
-                    active_cond = (
-                        f"{floor_guard} AND {rem_until_active} AND (attribute_not_exists(provider_reset_at) OR provider_reset_at > :now_f) "
-                        "AND (attribute_not_exists(provider_remaining) OR provider_remaining > :rem)"
+                    return _try_update_atomic_obs(
+                        base_sets + ["provider_remaining = :rem"] + rem_extra_sets,
+                        {**base_vals, **rem_extra_vals, ":rem": {"N": str(rem_i)}, ":now_f": {"N": obs_str}},
+                        cond=active_cond,
+                        removes=rem_extra_removes,
                     )
-                return _try_update_atomic_obs(
-                    base_sets + ["provider_remaining = :rem"] + rem_extra_sets,
-                    {**base_vals, **rem_extra_vals, ":rem": {"N": str(rem_i)}, ":now_f": {"N": obs_str}},
-                    cond=active_cond,
-                    removes=rem_extra_removes,
-                )
-            except ClientError as error:
-                if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
-                    raise
-            # R12-P1-3 / R13-P1-4: previous reset_at OR provider_remaining_until already expired -> capture exact boundary,
-            # persist provider_window_floor = max(prev_floor, crossed), replace remaining, and REMOVE expired attributes atomically!
-            cur_row = self.get_state(key)
-            if isinstance(cur_row, dict):
-                old_rst = cur_row.get("provider_reset_at")
-                old_rem_until = cur_row.get("provider_remaining_until")
-                old_rst_expired = isinstance(old_rst, (int, float)) and float(old_rst) <= now_f
-                old_rem_until_expired = isinstance(old_rem_until, (int, float)) and float(old_rem_until) <= now_f
-                if old_rst_expired or old_rem_until_expired:
-                    crossed = []
-                    if old_rst_expired:
-                        crossed.append(float(old_rst))
-                    if old_rem_until_expired:
-                        crossed.append(float(old_rem_until))
-                    prev_floor = cur_row.get("provider_window_floor")
-                    new_floor_f = max(crossed + ([float(prev_floor)] if isinstance(prev_floor, (int, float)) else []))
-                    bc_vals = {
-                        **base_vals,
-                        **rem_extra_vals,
-                        ":rem": {"N": str(rem_i)},
-                        ":now_f": {"N": obs_str},
-                        ":floor": {"N": f"{new_floor_f:.6f}"},
-                    }
-                    bc_conds = [floor_guard]
-                    bc_removes = rem_extra_removes
-                    if old_rst_expired:
-                        bc_conds.append("provider_reset_at = :old_rst")
-                        bc_vals[":old_rst"] = {"N": f"{float(old_rst):.6f}"}
-                        bc_removes = ("provider_reset_at",) + bc_removes
-                    else:
-                        bc_conds.append("(attribute_not_exists(provider_reset_at) OR provider_reset_at > :now_f)")
-                    if old_rem_until_expired:
-                        bc_conds.append("provider_remaining_until = :old_rem_until")
-                        bc_vals[":old_rem_until"] = {"N": f"{float(old_rem_until):.6f}"}
-                    try:
-                        return _try_update_atomic_obs(
-                            base_sets + ["provider_remaining = :rem", "provider_window_floor = :floor"] + rem_extra_sets,
-                            bc_vals,
-                            cond=" AND ".join(bc_conds),
-                            removes=bc_removes,
-                            preserve_rem_until_on_older=False,
-                        )
-                    except ClientError as error:
-                        if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
-                            raise
+                except ClientError as error:
+                    if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                        raise
+                # R12-P1-3 / R13-P1-4: previous reset_at OR provider_remaining_until already expired -> capture exact boundary,
+                # persist provider_window_floor = max(prev_floor, crossed), replace remaining, and REMOVE expired attributes atomically!
+                cur_row = self.get_state(key)
+                if isinstance(cur_row, dict):
+                    old_rst = cur_row.get("provider_reset_at")
+                    old_rem_until = cur_row.get("provider_remaining_until")
+                    old_rst_expired = isinstance(old_rst, (int, float)) and float(old_rst) <= now_f
+                    old_rem_until_expired = isinstance(old_rem_until, (int, float)) and float(old_rem_until) <= now_f
+                    if old_rst_expired or old_rem_until_expired:
+                        crossed = []
+                        if old_rst_expired:
+                            crossed.append(float(old_rst))
+                        if old_rem_until_expired:
+                            crossed.append(float(old_rem_until))
+                        prev_floor = cur_row.get("provider_window_floor")
+                        new_floor_f = max(crossed + ([float(prev_floor)] if isinstance(prev_floor, (int, float)) else []))
+                        bc_vals = {
+                            **base_vals,
+                            **rem_extra_vals,
+                            ":rem": {"N": str(rem_i)},
+                            ":now_f": {"N": obs_str},
+                            ":floor": {"N": f"{new_floor_f:.6f}"},
+                        }
+                        bc_conds = [floor_guard]
+                        bc_removes = rem_extra_removes
+                        if old_rst_expired:
+                            bc_conds.append("provider_reset_at = :old_rst")
+                            bc_vals[":old_rst"] = {"N": f"{float(old_rst):.6f}"}
+                            bc_removes = ("provider_reset_at",) + bc_removes
+                        else:
+                            bc_conds.append("(attribute_not_exists(provider_reset_at) OR provider_reset_at > :now_f)")
+                        if old_rem_until_expired:
+                            bc_conds.append("provider_remaining_until = :old_rem_until")
+                            bc_vals[":old_rem_until"] = {"N": f"{float(old_rem_until):.6f}"}
+                        try:
+                            return _try_update_atomic_obs(
+                                base_sets + ["provider_remaining = :rem", "provider_window_floor = :floor"] + rem_extra_sets,
+                                bc_vals,
+                                cond=" AND ".join(bc_conds),
+                                removes=bc_removes,
+                                preserve_rem_until_on_older=False,
+                            )
+                        except ClientError as error:
+                            if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                                raise
+                            if _attempt < 2:
+                                continue
+                break
             try:
                 # Equal-remaining observation in active window (>= provider_window_floor) advances provider_observed_at!
                 return _try_update(
@@ -2215,61 +2289,68 @@ class DynamoStore:
             rst_f = float(reset_at)
             rst_str = f"{rst_f:.6f}"
             rst_cutoff_str = f"{rst_f - 60.0:.6f}"
-            try:
-                # Attempt 1 (R4-P1-1a / R14-P1-2): strictly newer window (non-expired cur_rst & non-expired remaining_until)
-                # -> advance provider_reset_at AND REMOVE stale provider_remaining!
-                return _try_update(
-                    base_sets + ["provider_reset_at = :rst"],
-                    {**base_vals, ":rst": {"N": rst_str}, ":rst_cutoff": {"N": rst_cutoff_str}, ":now_f": {"N": obs_str}},
-                    cond=f"{floor_guard_rst} AND {rem_until_active} AND attribute_exists(provider_reset_at) AND provider_reset_at < :rst_cutoff AND provider_reset_at > :now_f",
-                    removes=("provider_remaining", "provider_remaining_until"),
-                )
-            except ClientError as error:
-                if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
-                    raise
-            # Boundary-crossing step (R13-P1-4 / R14-P1-2 / R15-P1-1) for reset-only new_window across expired
-            # cur_rst <= now_f (including within 60.0 s tolerance when rst_f > now_f) and/or expired provider_remaining_until <= now_f!
-            cur_row = self.get_state(key)
-            old_rst = cur_row.get("provider_reset_at") if isinstance(cur_row, dict) else None
-            old_rem_until = cur_row.get("provider_remaining_until") if isinstance(cur_row, dict) else None
-            old_rst_new_win = (
-                isinstance(old_rst, (int, float))
-                and (float(old_rst) < rst_f - 60.0 or (float(old_rst) <= now_f and rst_f > now_f))
-            )
-            old_rst_expired = old_rst_new_win and float(old_rst) <= now_f
-            old_rem_until_expired = old_rst_new_win and isinstance(old_rem_until, (int, float)) and float(old_rem_until) <= now_f
-            if old_rst_expired or old_rem_until_expired:
-                crossed = []
-                if old_rst_expired:
-                    crossed.append(float(old_rst))
-                if old_rem_until_expired:
-                    crossed.append(float(old_rem_until))
-                prev_floor = cur_row.get("provider_window_floor")
-                new_floor_f = max(crossed + ([float(prev_floor)] if isinstance(prev_floor, (int, float)) else []))
-                bc_conds = [floor_guard_rst, "provider_reset_at = :old_rst"]
-                bc_vals = {
-                    **base_vals,
-                    ":rst": {"N": rst_str},
-                    ":now_f": {"N": obs_str},
-                    ":old_rst": {"N": f"{float(old_rst):.6f}"},
-                    ":floor": {"N": f"{new_floor_f:.6f}"},
-                }
-                if old_rem_until_expired:
-                    bc_conds.append("provider_remaining_until = :old_rem_until")
-                    bc_vals[":old_rem_until"] = {"N": f"{float(old_rem_until):.6f}"}
+            for _attempt in range(3):
                 try:
+                    # Attempt 1 (R4-P1-1a / R14-P1-2): strictly newer window (non-expired cur_rst & non-expired remaining_until)
+                    # -> advance provider_reset_at AND REMOVE stale provider_remaining!
                     return _try_update(
-                        base_sets + ["provider_reset_at = :rst", "provider_window_floor = :floor"],
-                        bc_vals,
-                        cond=" AND ".join(bc_conds),
+                        base_sets + ["provider_reset_at = :rst"],
+                        {**base_vals, ":rst": {"N": rst_str}, ":rst_cutoff": {"N": rst_cutoff_str}, ":now_f": {"N": obs_str}},
+                        cond=f"{floor_guard_rst} AND {rem_until_active} AND attribute_exists(provider_reset_at) AND provider_reset_at < :rst_cutoff AND provider_reset_at > :now_f",
                         removes=("provider_remaining", "provider_remaining_until"),
                     )
                 except ClientError as error:
                     if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
                         raise
+                # Boundary-crossing step (R13-P1-4 / R14-P1-2 / R15-P1-1 / R15-R2-P1-1 / R15-R2-P1-2) for reset-only new_window
+                # across expired cur_rst <= now_f (incl. reset_seconds=0 where rst_f == now_f > cur_rst) and/or expired provider_remaining_until <= now_f!
+                cur_row = self.get_state(key)
+                old_rst = cur_row.get("provider_reset_at") if isinstance(cur_row, dict) else None
+                old_rem_until = cur_row.get("provider_remaining_until") if isinstance(cur_row, dict) else None
+                old_rst_new_win = (
+                    isinstance(old_rst, (int, float))
+                    and (
+                        float(old_rst) < rst_f - 60.0
+                        or (float(old_rst) <= now_f and rst_f >= now_f and rst_f > float(old_rst))
+                    )
+                )
+                old_rst_expired = old_rst_new_win and float(old_rst) <= now_f
+                old_rem_until_expired = old_rst_new_win and isinstance(old_rem_until, (int, float)) and float(old_rem_until) <= now_f
+                if old_rst_expired or old_rem_until_expired:
+                    crossed = []
+                    if old_rst_expired:
+                        crossed.append(float(old_rst))
+                    if old_rem_until_expired:
+                        crossed.append(float(old_rem_until))
+                    prev_floor = cur_row.get("provider_window_floor")
+                    new_floor_f = max(crossed + ([float(prev_floor)] if isinstance(prev_floor, (int, float)) else []))
+                    bc_conds = [floor_guard_rst, "provider_reset_at = :old_rst"]
+                    bc_vals = {
+                        **base_vals,
+                        ":rst": {"N": rst_str},
+                        ":now_f": {"N": obs_str},
+                        ":old_rst": {"N": f"{float(old_rst):.6f}"},
+                        ":floor": {"N": f"{new_floor_f:.6f}"},
+                    }
+                    if old_rem_until_expired:
+                        bc_conds.append("provider_remaining_until = :old_rem_until")
+                        bc_vals[":old_rem_until"] = {"N": f"{float(old_rem_until):.6f}"}
+                    try:
+                        return _try_update(
+                            base_sets + ["provider_reset_at = :rst", "provider_window_floor = :floor"],
+                            bc_vals,
+                            cond=" AND ".join(bc_conds),
+                            removes=("provider_remaining", "provider_remaining_until"),
+                        )
+                    except ClientError as error:
+                        if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                            raise
+                        if _attempt < 2:
+                            continue
+                break
             ro_same_win_cond = (
                 "(attribute_not_exists(provider_reset_at) OR (provider_reset_at >= :rst_cutoff AND provider_reset_at < :rst AND provider_reset_at > :now_f))"
-                if rst_f > now_f
+                if rst_f >= now_f
                 else "(attribute_not_exists(provider_reset_at) OR (provider_reset_at >= :rst_cutoff AND provider_reset_at < :rst))"
             )
             try:
