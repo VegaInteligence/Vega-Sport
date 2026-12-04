@@ -28,22 +28,34 @@ export function safeResolvedMedia(value) {
  * there answers an error, and Media falls back to /api/assets.
  */
 export function directMediaCopy(value) {
+  if (typeof value !== "string" || !value || value.length > 2048) return "";
   try {
     const url = new URL(value);
-    const file =
-      url.protocol === "https:" &&
-      url.hostname === "cdn.pitchapi.dev" &&
-      !url.username &&
-      !url.password &&
-      !url.search &&
-      !url.hash
-        ? /^\/images\/[a-z0-9_-]+\/([a-f0-9]{64})\.(webp|png|jpe?g)$/.exec(
-            url.pathname,
-          )
-        : null;
-    return file
-      ? `${API_ORIGIN}/data/sources/v2/images/${file[1]}.${file[2] === "jpeg" ? "jpg" : file[2]}`
-      : "";
+    if (
+      url.protocol !== "https:" ||
+      url.username ||
+      url.password ||
+      url.port ||
+      url.search ||
+      url.hash ||
+      /[?#]/.test(value)
+    )
+      return "";
+    if (url.hostname === "cdn.pitchapi.dev") {
+      const file = /^\/images\/[a-z0-9_-]+\/([a-f0-9]{64})\.(webp|png|jpe?g)$/.exec(
+        url.pathname,
+      );
+      return file
+        ? `${API_ORIGIN}/data/sources/v2/images/${file[1]}.${file[2] === "jpeg" ? "jpg" : file[2]}`
+        : "";
+    }
+    if (url.hostname === "media.vega.invalid") {
+      const file = /^\/sha256\/([a-f0-9]{64})\.(png|jpg|webp)$/.exec(url.pathname);
+      return file
+        ? `${API_ORIGIN}/data/sources/v2/images/${file[1]}.${file[2]}`
+        : "";
+    }
+    return "";
   } catch {
     return "";
   }

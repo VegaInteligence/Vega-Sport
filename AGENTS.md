@@ -96,6 +96,15 @@ Use the [Vega Inteligence workspace](https://linear.app/vegainteligence), team *
 - If a screen needs explanatory copy to make sense, fix its layout, hierarchy, naming, or interactions.
 - Make the primary action and current state clear. Keep necessary control labels, accessibility information, and actionable errors.
 
+## Competition & edition logos (mandatory)
+
+Every competition exposed on Vega-Sport **MUST** ship with its verified official logo, and every edition of a major tournament **MUST** ship with its verified official per-edition emblem:
+
+- **No logo-less competitions**: Never add or expose a competition (native, Opta/PannaData, open-cups, open-matchday, or nations-results) without linking its verified official competition logo in `core.competitions.logo_asset_id` via `python3 -m vega.artwork` (backed by a raster copy in `V2_MEDIA_BUCKET` under `data/sources/v2/images/<sha256>.<ext>`). If the competition is listed in `OPEN_CUP_CATALOG`, `WORLD_CUP_FALLBACK`, or `CUP_LABELS` (`dashboard/frontend/src/services/cup-catalog.js`), also add its verified entry in `dashboard/shared/cup-logos.json`.
+- **Mandatory per-edition emblems for major tournaments**: Whenever adding or updating an edition of FIFA World Cup, UEFA Euro, Africa Cup of Nations (CAN/AFCON), Copa América, FIFA Club World Cup, AFC Asian Cup, or CONCACAF Gold Cup, link that edition's official per-edition emblem in `core.competition_seasons.emblem_asset_id` via `python3 -m vega.artwork` (`entity_type = "competition_edition"`, `asset_role = "edition_emblem"`, recorded in `core.edition_artwork_provenance`). Never reuse an edition-specific year mark (e.g., World Cup 2026) as a competition family logo; World Cup family logos require `competition_identity_only = true` in `core.family_artwork_qualifications`.
+- **Avoid duplicate competitions**: Before creating a new competition row during provider ingestion, register its aliases and country code in `backend/vega/panna/catalog.py` so reconciliation attaches to the existing canonical competition instead of spawning a logo-less duplicate.
+- **Automated enforcement**: Keep `tests/competition-logos-guard.test.mjs` and `backend/tests/test_competition_logo_contract.py` green in CI, and verify `python3 -m vega.artwork --audit` reports zero missing public competition logos and zero missing major tournament edition emblems before closing any competition-ingestion task.
+
 ## Decision quality
 
 - Evaluate every decision across **user experience (UX), developer experience (DX), and agent experience (AX)**. Choose the solution that best improves all three together.
