@@ -17,7 +17,16 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { useLiveMatchState } from "../hooks/useLiveMatch.js";
-import { isLiveWindow } from "../services/live-client.js";
+import {
+  isLiveWindow,
+  isProvisionalFallbackWindow,
+  liveConfigured,
+  loadLiveConfig,
+  peekLiveConfig,
+  peekLiveMatch,
+  readLive,
+} from "../services/live-client.js";
+import { loadRemoteMatch } from "../services/remote-match.js";
 import {
   Card,
   Media,
@@ -59,7 +68,7 @@ import {
   groupedStats,
   periodStats,
 } from "../services/match-data.js";
-import { useResource } from "../services/resources.js";
+import { json, updateResource, useResource } from "../services/resources.js";
 import { matchGradeForDisplay } from "../services/grades.js";
 import {
   gradeTitle,
@@ -428,27 +437,187 @@ const teamHref = (f, match, team) =>
     ? f.href("/nations/", { id: team.id })
     : f.href("/clubs/", { id: team.id });
 
-export default function MatchDetail({ match }) {
+const CORE_TERMINAL_STATUSES = new Set([
+  "finished",
+  "abandoned",
+  "postponed",
+  "canceled",
+  "awarded",
+]);
+
+export default function MatchDetail({ match: initialMatch }) {
   const f = useFootball(),
     { t, td, lang, locale } = useI18n(),
     search = useSearchParams(),
     panelId = useId();
+  const [refreshedMatch, setRefreshedMatch] = useState(null);
+  const initialReadyTerminal =
+    CORE_TERMINAL_STATUSES.has(initialMatch.status) && initialMatch.summaryState !== "pending";
+  const match =
+    !initialReadyTerminal && refreshedMatch?.id === initialMatch.id
+      ? refreshedMatch
+      : initialMatch;
+  const detailPending = match.summaryState === "pending";
   const askedView = search.get("view");
   const requestedView = FORMER_VIEWS[askedView] || askedView;
   const [now, setNow] = useState(() => Date.now());
   const beforeKickoff = lineupsBeforeKickoff(match, now);
-  const liveWindow = isLiveWindow(match, now);
+  // Keep live window open while core /summary is still `state: "pending"` (score arrived before detail families)
+  // so useLiveMatchState stays subscribed until events/stats settle into core (GH #404 / Astra P1).
+  const liveWindowMatch = detailPending ? { ...match, status: "in_play" } : match;
+  const liveWindow = isLiveWindow(liveWindowMatch, now);
+  const provisionalFallbackWindow = !liveWindow && isProvisionalFallbackWindow(liveWindowMatch, now);
   // Live: the feed's minute and score until PitchAPI has the score, then core's (GH #399, LP-09: warm-seeded).
-  const { data: live, settling: liveSettling } = useLiveMatchState(match.id, liveWindow);
+  const { data: liveStream, settling: liveSettling } = useLiveMatchState(match.id, liveWindow);
+  const lastTerminalLiveRef = useRef({ id: "", data: null });
+  if (liveStream && liveStream.match === match.id && (liveStream.status === "finished" || liveStream.status === "abandoned")) {
+    lastTerminalLiveRef.current = { id: match.id, data: liveStream };
+  }
+  // GH #404: past the 4.5 h live window while core is still non-terminal (or detailPending), perform a
+  // single-shot read of /live/matches/{id} (no WebSocket, no 30 s polling) so a provisional finished result
+  // retained in DynamoDB (up to 72 h) stays visible AND still observes post-4.5h corrections or core handoff.
+  const [fallbackState, setFallbackState] = useState({ id: "", data: null, done: false });
+  const warmTerminal =
+    provisionalFallbackWindow && lastTerminalLiveRef.current.id === match.id
+      ? lastTerminalLiveRef.current.data
+      : null;
+  const fallbackSettling =
+    provisionalFallbackWindow &&
+    !warmTerminal &&
+    !(fallbackState.id === match.id && fallbackState.done);
+  useEffect(() => {
+    if (!provisionalFallbackWindow) return undefined;
+    const matchId = match.id;
+    const cfg = peekLiveConfig();
+    const warm = cfg ? peekLiveMatch(matchId, { origin: cfg.origin }) : null;
+    const warmDoc =
+      warm && !warm._scoreOnlySeed && (warm.status === "finished" || warm.status === "abandoned")
+        ? warm
+        : null;
+    // Seed immediately from warm cache (zero flicker on navigation/4.5 h crossing), but still revalidate
+    // once when score family is still "live" so corrections/handoffs are never suppressed (Astra P2 #8).
+    if (warmDoc) {
+      setFallbackState({ id: matchId, data: warmDoc, done: true });
+      if (warmDoc.families?.score === "core") return undefined;
+    }
+    const ac = new AbortController();
+    let active = true;
+    let retryTimer = null;
+    const capTimer = setTimeout(() => {
+      if (active) {
+        setFallbackState((prev) =>
+          prev.id === matchId && prev.done ? prev : { id: matchId, data: warmDoc, done: true },
+        );
+      }
+    }, 1_800);
+    const runRead = async (retriesLeft) => {
+      try {
+        const config = await loadLiveConfig();
+        if (!active || ac.signal.aborted || !liveConfigured(config)) {
+          if (active) setFallbackState((prev) => ({ id: matchId, data: prev.id === matchId ? prev.data : warmDoc, done: true }));
+          return;
+        }
+        const doc = await readLive(matchId, { config, signal: ac.signal });
+        if (!active || ac.signal.aborted) return;
+        const terminal =
+          doc && (doc.status === "finished" || doc.status === "abandoned") ? doc : null;
+        setFallbackState({ id: matchId, data: terminal, done: true });
+      } catch (err) {
+        if (!active || ac.signal.aborted) return;
+        if (err?.retryable && retriesLeft > 0) {
+          const wait = Math.min(3_000, Math.max(250, err.retryAfterMs || 1_000));
+          retryTimer = window.setTimeout(() => runRead(retriesLeft - 1), wait);
+          return;
+        }
+        setFallbackState((prev) => ({ id: matchId, data: prev.id === matchId ? prev.data : warmDoc, done: true }));
+      } finally {
+        clearTimeout(capTimer);
+      }
+    };
+    runRead(1);
+    return () => {
+      active = false;
+      clearTimeout(capTimer);
+      if (retryTimer != null) window.clearTimeout(retryTimer);
+      ac.abort();
+    };
+  }, [provisionalFallbackWindow, match.id]);
+  const live =
+    liveStream ||
+    (provisionalFallbackWindow
+      ? fallbackState.id === match.id
+        ? fallbackState.data
+        : warmTerminal
+      : null);
   const running = liveRunning(live);
+  const liveOver = live?.status === "finished" || live?.status === "abandoned";
+  const activelyLive = running && !liveOver;
+  // GH #404: once live reports core has taken over the score (finished or abandoned), refresh /summary
+  // in-place and update the shared resource cache; keep armed across partial pending -> ready handoff
+  // and retry across CloudFront's 15 s + 30 s SWR window ([16 s, 32 s]).
+  const coreReadyTerminal =
+    CORE_TERMINAL_STATUSES.has(match.status) && !detailPending;
+  const coreScoreReady = Boolean(
+    !coreReadyTerminal &&
+      liveOver &&
+      live?.families?.score === "core",
+  );
+  const coreRefreshKey = coreScoreReady
+    ? `${match.id}:${live.status}:${live.families?.events || ""}:${live.families?.stats || ""}`
+    : "";
+  useEffect(() => {
+    if (!coreRefreshKey) return undefined;
+    const matchId = match.id;
+    const summaryKey = matchResourceKey(f.manifest || f.client, "summary", matchId);
+    const ac = new AbortController();
+    let retryTimer = null;
+    const retryDelays = [16_000, 32_000];
+    const allLiveFamiliesCore =
+      live?.families?.score === "core" &&
+      live?.families?.events === "core" &&
+      live?.families?.stats === "core";
+    const attempt = (idx) => {
+      loadRemoteMatch(matchId, f.client, json, { signal: ac.signal })
+        .then((fresh) => {
+          if (ac.signal.aborted || !fresh || fresh.id !== matchId) return;
+          const isTerminal = CORE_TERMINAL_STATUSES.has(fresh.status);
+          const isPending = fresh.summaryState === "pending";
+          if (isTerminal) {
+            setRefreshedMatch(fresh);
+            updateResource(summaryKey, fresh);
+            if (!isPending) return;
+            // Score landed in core while details are still pending: only schedule a cache retry if live
+            // already reports all families in core (otherwise the next WS family update re-triggers this effect).
+            if (!allLiveFamiliesCore) return;
+          }
+          if (idx < retryDelays.length) {
+            retryTimer = window.setTimeout(() => attempt(idx + 1), retryDelays[idx]);
+          }
+        })
+        .catch(() => {
+          if (!ac.signal.aborted && idx < retryDelays.length) {
+            retryTimer = window.setTimeout(() => attempt(idx + 1), retryDelays[idx]);
+          }
+        });
+    };
+    attempt(0);
+    return () => {
+      ac.abort();
+      if (retryTimer != null) window.clearTimeout(retryTimer);
+    };
+  }, [coreRefreshKey, match.id, f.client, f.manifest, live?.families?.score, live?.families?.events, live?.families?.stats]);
   const kickoffMs = Date.parse(match.timeUtc || "");
   // On a cold load past kick-off while the initial /live/matches/{id} probe is in flight (~200 ms),
-  // avoid flashing MatchPreview and firing/aborting preview API reads before switching to Direct.
+  // avoid flashing MatchPreview/empty overview and firing/aborting wasted reads before switching.
   const liveProbePending = Boolean(
-    !live && liveSettling && liveWindow && beforeKickoff && Number.isFinite(kickoffMs) && now >= kickoffMs,
+    (!live && liveSettling && liveWindow && beforeKickoff && Number.isFinite(kickoffMs) && now >= kickoffMs) ||
+      (!live && fallbackSettling),
   );
-  const watchClock = beforeKickoff || liveWindow || running || requestedView === "lineups";
-  const clockEvery = running ? 15_000 : LINEUPS_WATCH.every;
+  // Keep 60 s clock ticking while liveWindow is open (even when liveOver & core in_play) so the tab
+  // always crosses the 4.5 h boundary cleanly instead of polling past cutoff indefinitely (Astra #3 / Fable #8).
+  const watchClock =
+    beforeKickoff || liveWindow || activelyLive || requestedView === "lineups";
+  const clockEvery = activelyLive ? 15_000 : LINEUPS_WATCH.every;
   useEffect(() => {
     if (!watchClock) return;
     const update = () => setNow(Date.now());
@@ -492,7 +661,7 @@ export default function MatchDetail({ match }) {
     else url.searchParams.set("view", value);
     window.history.replaceState(null, "", url.pathname + url.search);
   };
-  const grades = useMatchGrades(match.id, view === "overview" && !running && !inPlayNoCore);
+  const grades = useMatchGrades(match.id, view === "overview" && !running && !inPlayNoCore && !liveProbePending);
   const players = useMemo(
     () =>
       f.data.appearances
@@ -539,13 +708,22 @@ export default function MatchDetail({ match }) {
         : null;
   const status = liveState
     ? liveState.label
-    : match.status === "finished"
+    : match.status === "finished" ||
+        (live?.status === "finished" && live?.families?.score === "core")
       ? t("common.finished")
-      : liveProbePending
-        ? ""
-        : upcoming
-          ? t("calendar.upcoming")
-          : td("match.scoreCollected");
+      : match.status === "abandoned" ||
+          (live?.status === "abandoned" && live?.families?.score === "core")
+        ? t("common.abandoned")
+        : liveProbePending
+          ? ""
+          : upcoming
+            ? t("calendar.upcoming")
+            : td("match.scoreCollected");
+  const isFinishedStatus =
+    match.status === "finished" ||
+    match.status === "abandoned" ||
+    liveState?.tone === "over" ||
+    (liveOver && live?.families?.score === "core");
   const time =
     match.timeUtc && !Number.isNaN(Date.parse(match.timeUtc))
       ? formatClock(match.timeUtc, locale)
@@ -658,7 +836,7 @@ export default function MatchDetail({ match }) {
           </Link>
           <div className="scoreboard-center">
             <span
-              className={`match-status${match.status === "finished" ? " is-finished" : ""}${liveState?.tone === "live" ? " is-live" : ""}${liveState?.tone === "pause" ? " is-pause" : ""}${liveState?.tone === "stale" ? " is-stale" : ""}`}
+              className={`match-status${isFinishedStatus ? " is-finished" : ""}${liveState?.tone === "live" ? " is-live" : ""}${liveState?.tone === "pause" ? " is-pause" : ""}${liveState?.tone === "stale" ? " is-stale" : ""}`}
             >
               <span />
               {status}
@@ -668,7 +846,7 @@ export default function MatchDetail({ match }) {
             </span>
             <div
               className="scoreboard-score"
-              data-live={liveScore ? "" : undefined}
+              data-live={liveScore && !liveOver ? "" : undefined}
             >
               {liveScore ? (
                 <>
@@ -678,6 +856,8 @@ export default function MatchDetail({ match }) {
                 </>
               ) : upcoming ? (
                 <span className="scoreboard-upcoming">{time || "—"}</span>
+              ) : liveProbePending ? (
+                <span className="scoreboard-upcoming">—</span>
               ) : (
                 <>
                   <strong>{number(match.home.score)}</strong>
@@ -767,47 +947,50 @@ export default function MatchDetail({ match }) {
             minMinute={activeMinFloor}
           />
         )}
-        {view === "overview" && (
-          <div className="match-overview-grid">
-            {/* The finished match's best grade and three leaders open its Résumé (FAILURE_MODES § 63). */}
-            {match.status === "finished" && !running && <MatchLeaders match={match} />}
-            <MatchFlow
-              match={match}
-              live={liveScore ? live : null}
-              extraTime={past?.extraTime === true}
-            />
-            {match.summaryVersion ? (
-              <SummaryShots match={match} />
-            ) : (
-              <MatchShotMap match={match} />
-            )}
-            <Card
-              title={td("match.bestGrades")}
-              className="match-leaders-card"
-              footer={
-                <button
-                  className="inline-link"
-                  onClick={() => selectView("lineups")}
-                >
-                  {td("match.allPlayers")}
-                  <Icon name="arrow" />
-                </button>
-              }
-            >
-              <div className="match-leaders-list">
-                {leading.map((r, i) => (
-                  <MatchPlayer
-                    key={r.id}
-                    row={r}
-                    rank={i + 1}
-                    grade={grades.get(playerOf(r))}
-                  />
-                ))}
-              </div>
-              {!leading.length && <Empty>{td("match.noGradesCollected")}</Empty>}
-            </Card>
-          </div>
-        )}
+        {view === "overview" &&
+          (liveProbePending ? (
+            <Skeleton data-page-loading="" label={td("match.loadingContext")} />
+          ) : (
+            <div className="match-overview-grid">
+              {/* The finished match's best grade and three leaders open its Résumé (FAILURE_MODES § 63). */}
+              {match.status === "finished" && !running && <MatchLeaders match={match} />}
+              <MatchFlow
+                match={match}
+                live={liveScore ? live : null}
+                extraTime={past?.extraTime === true}
+              />
+              {match.summaryVersion ? (
+                <SummaryShots match={match} />
+              ) : (
+                <MatchShotMap match={match} />
+              )}
+              <Card
+                title={td("match.bestGrades")}
+                className="match-leaders-card"
+                footer={
+                  <button
+                    className="inline-link"
+                    onClick={() => selectView("lineups")}
+                  >
+                    {td("match.allPlayers")}
+                    <Icon name="arrow" />
+                  </button>
+                }
+              >
+                <div className="match-leaders-list">
+                  {leading.map((r, i) => (
+                    <MatchPlayer
+                      key={r.id}
+                      row={r}
+                      rank={i + 1}
+                      grade={grades.get(playerOf(r))}
+                    />
+                  ))}
+                </div>
+                {!leading.length && <Empty>{td("match.noGradesCollected")}</Empty>}
+              </Card>
+            </div>
+          ))}
         {view === "context" && (
           <Suspense
             fallback={

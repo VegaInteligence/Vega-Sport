@@ -114,13 +114,13 @@ export default function MatchLive({ match, live, now = null, minMinute = null })
   const status = localizeLiveStatus(liveStatus(live, now, { minMinute }), t, td);
   if (!status) return null;
   return (
-    <div className={s.live} data-live-view="">
+    <div className={s.live} data-live-view="" data-live-tone={status.tone}>
       <Card
         title={td("match.liveFeedTitle")}
         className={s.feedCard}
         action={
           <span className={`${s.state} ${s[status.tone]}`}>
-            <i aria-hidden="true" />
+            {status.tone !== "over" && <i aria-hidden="true" />}
             {status.clock}
             {status.period && <em>{status.period}</em>}
           </span>

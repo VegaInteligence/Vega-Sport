@@ -40,6 +40,10 @@ export function seedBootstrapResources(bootstrap) {
 export function cachedResource(key) {
   return cache.value(key);
 }
+/** Replaces a cached resource entry in-place and notifies mounted subscribers (e.g. live -> core handoff). */
+export function updateResource(key, value) {
+  cache.seed(key, value, { updatedAt: Date.now(), force: true });
+}
 /** Starts (or reuses) a resource outside a component, e.g. a background load. `keepError` (ms): its failure stands
  *  for the components that ask within that time (resource-cache.js). */
 export function primeResource(key, loader, { keepError = 0 } = {}) {

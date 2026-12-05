@@ -113,13 +113,13 @@ export function createResourceCache({
     return pending;
   }
   const cache = {
-    seed(key, value, { updatedAt = now() } = {}) {
+    seed(key, value, { updatedAt = now(), force = false } = {}) {
       const item = entry(key);
-      // A navigation already in flight owns its result; hydration cannot replace it.
-      if (item.pending || (item.hasValue && item.updatedAt >= updatedAt))
+      // A navigation already in flight owns its result; hydration cannot replace it unless forced.
+      if (!force && (item.pending || (item.hasValue && item.updatedAt >= updatedAt)))
         return;
       item.hasValue = true;
-      item.updatedAt = updatedAt;
+      item.updatedAt = Math.max(updatedAt, item.updatedAt);
       publish(item, { key, value, loading: false, refreshing: false });
       trim();
     },
