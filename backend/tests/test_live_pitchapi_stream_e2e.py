@@ -421,7 +421,7 @@ class SseWireContractTest(unittest.TestCase):
         from vega.live.store import MemoryStore
 
         base = _utc()
-        active = {"status": "in_play", "provider_match": "m_cfg001", "kickoff_at": _iso(base)}
+        active = {"status": "in_play", "provider_match": "m_cfg001", "kickoff_at": _iso(base), "detail_viewed_at": base.timestamp()}
         planned = {"status": "scheduled", "provider_match": "m_cfg002", "kickoff_at": _iso(base + timedelta(minutes=1))}
         with patch.dict(os.environ, {}, clear=True):
             for configured, expected in ((None, 10), (12, 12), (15, 15), (30, 30)):
@@ -966,6 +966,7 @@ class PitchApiLiveStreamE2ETest(unittest.TestCase):
         rig.srv.default_script = lambda mid: ("refuse", 403, "PLAN_UPGRADE_REQUIRED", {})
         for k in keys:
             rig.srv.rest[k] = lambda mid: _doc(mid, fetched_at=now["t"])
+            rig.store.touch_detail_view(k, now=now["t"].timestamp())
         rig.ing.step()
         self.assertTrue(self._pump(rig, lambda: rig.adapter._stream_off_until is not None))
         self.assertEqual(rig.srv.count(stream=True), 1, "a plan refusal must cost ONE probe, not one per match")
@@ -999,6 +1000,8 @@ class PitchApiLiveStreamE2ETest(unittest.TestCase):
         now["t"] = base + timedelta(hours=1)
         kick2 = now["t"] - timedelta(minutes=20)
         self._seed([(10 + i, k, kick2, "in_play") for i, k in enumerate(keys)])
+        for k in keys:
+            rig_off.store.touch_detail_view(k, now=now["t"].timestamp())
         rig_off.ing.step()
         now["t"] += timedelta(seconds=9)
         rig_off.ing.step()
@@ -1027,6 +1030,7 @@ class PitchApiLiveStreamE2ETest(unittest.TestCase):
 
         for k in keys:
             rig.srv.rest[k] = rest
+            rig.store.touch_detail_view(k, now=base.timestamp())
         rig.ing.step()  # t0: one probe stream, 9 REST polls
         self.assertTrue(self._pump(rig, lambda: rig.adapter._stream_supported is True))
         self.assertEqual(rig.srv.count(stream=True), 1)
@@ -1272,6 +1276,7 @@ class PitchApiLiveStreamE2ETest(unittest.TestCase):
             rig.srv.add(key, ("refuse", 429, "RATE_LIMIT_EXCEEDED", {"Retry-After": "240"}))
             for seconds in (240, 260):
                 clock["now"] = base + timedelta(seconds=seconds)
+                rig.store.touch_detail_view(key, now=clock["now"].timestamp())
                 rig.ing.step()
             self.assertEqual(rig.srv.count(stream=True), 1)
             self.assertEqual(rig.srv.count(stream=False), 2)
@@ -1281,6 +1286,7 @@ class PitchApiLiveStreamE2ETest(unittest.TestCase):
             self.assertGreaterEqual(rig.adapter._stream_embargo_until, base + timedelta(seconds=660))
             for seconds in (540, 570, 600, 630):
                 clock["now"] = base + timedelta(seconds=seconds)
+                rig.store.touch_detail_view(key, now=clock["now"].timestamp())
                 rig.ing.step()
             self.assertEqual(rig.srv.count(stream=True), 2, "the second recovery must outlast the first 60 s")
             self.assertGreaterEqual(rig.srv.count(stream=False), 5)
@@ -1324,6 +1330,7 @@ class PitchApiLiveStreamE2ETest(unittest.TestCase):
             rig.ing.step()
             self.assertTrue(self._pump(rig, lambda: self._state(rig, key).get("last_fresh_at")))
             clock["now"] += timedelta(seconds=120)
+            rig.store.touch_detail_view(key, now=clock["now"].timestamp())
             rig.ing.step()
             self.assertEqual(self._state(rig, key)["home_score"], 1)
             self.assertIn(key, rig.adapter._streams)
@@ -2212,8 +2219,8 @@ class PitchApiLiveStreamE2ETest(unittest.TestCase):
             st_far60 = {"match": "m_prw002", "provider_match": "m_prw002", "status": "scheduled", "kickoff_at": _iso(base + timedelta(seconds=60))}
             self.assertTrue(rig.adapter.stream_eligible(st_pre, base), "Upgrade #2: T-30s (within T-45s) must be pre-warm eligible")
             self.assertFalse(rig.adapter.stream_eligible(st_far60, base), "T-60s must stay non-eligible")
-            # Overflow scheduled match in [kickoff, kickoff + 180s] uses fast 15s cadence (not 60s)!
-            st_late = {"match": "m_lko001", "provider_match": "m_lko001", "status": "scheduled", "kickoff_at": _iso(base - timedelta(seconds=20))}
+            # Overflow scheduled match in [kickoff, kickoff + 180s] uses fast 15s cadence for HOT / Tier-1 (PL-47 / PL-67)!
+            st_late = {"match": "m_lko001", "provider_match": "m_lko001", "status": "scheduled", "kickoff_at": _iso(base - timedelta(seconds=20)), "competition_tier": 1, "competition_country": "FRA"}
             self.assertEqual(rig.adapter._cadence_seconds(st_late, base), 15.0, "Upgrade #2: fast kickoff window [0..180s] must be 15s")
             # Pre-kickoff 503 LIVE_UNAVAILABLE backs off strictly until kickoff (1 single probe, zero error breaker!).
             rig.ing.step()

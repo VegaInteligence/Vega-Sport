@@ -200,6 +200,9 @@ html[data-theme="light"] {
 .home-tick-live[data-tone="pause"] {
   color: light-dark(var(--warning-ink, #7a5512), var(--gold, #d9b45a));
 }
+.home-tick-live[data-tone="stale"] {
+  color: var(--muted);
+}
 .home-tick-dot {
   flex: none;
   width: 6px;
@@ -213,6 +216,10 @@ html[data-theme="light"] {
 }
 .home-tick-live[data-tone="pause"] .home-tick-dot {
   background: var(--gold);
+}
+.home-tick-live[data-tone="stale"] .home-tick-dot {
+  background: var(--muted);
+  animation: none;
 }
 @keyframes homeTickBeat {
   0%,

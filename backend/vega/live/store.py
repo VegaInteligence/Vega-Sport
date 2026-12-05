@@ -58,6 +58,8 @@ ROLLOVER_READY_KEY = f"{BACKUP_PREFIX}rollover#ready"  # successor rollover read
 ROLLOVER_CLAIM_STALE_SECONDS = 90.0  # claimed sentinel expires after LEASE (60s) + 30s margin if claiming incumbent dies (R7-P1-4)
 HANDOFF_AUDIT_PREFIX = "audit#handoff#"  # durable per-day discovery->comparison funnel totals (Track A P1-4 / F10)
 HANDOFF_AUDIT_TTL_SECONDS = 30 * 86400
+VIEW_PREFIX = f"{BACKUP_PREFIX}view#"  # TTL-expiring viewer-demand sentinels; backup# prefix keeps rolling-upgrade compat with origin/main (R5-P1-1 / P1-1)
+VIEW_TTL_SECONDS = 120
 MAX_TX_ITEMS = 100
 STAGE_CHUNK_SIZE = 90
 MAX_ITEM_BYTES = 380 * 1024
@@ -91,6 +93,13 @@ class MatchFenceError(RuntimeError):
     """Raised when a per-match lease owner, revision, or staging fence fails (non-fatal to the ingestor process)."""
 
 
+def _strip_ephemeral(item):
+    """Strip ephemeral in-memory fields (detail_viewed_at) before persisting any match-parent row (P2-3)."""
+    if isinstance(item, dict) and "detail_viewed_at" in item:
+        return {k: v for k, v in item.items() if k != "detail_viewed_at"}
+    return item
+
+
 def _is_meta_key(key):
     return (
         key == INGESTOR
@@ -99,7 +108,13 @@ def _is_meta_key(key):
         or key == QUOTA_ACCOUNT_KEY
         or (
             isinstance(key, str)
-            and (key.startswith(QUOTA_PREFIX) or key.startswith(BACKUP_PREFIX) or key.startswith(HANDOFF_AUDIT_PREFIX))
+            and (
+                key.startswith(QUOTA_PREFIX)
+                or key.startswith(BACKUP_PREFIX)
+                or key.startswith(HANDOFF_AUDIT_PREFIX)
+                or key.startswith(VIEW_PREFIX)
+                or key.startswith("view#")
+            )
         )
     )
 
@@ -340,7 +355,7 @@ def _staging_manifest(events, stats):
 def _staging_parent(state, prev_state, prev_revision, staging_gen, total_chunks, manifest, completed_chunks, staging_backup_key=None):
     """Build intermediate staging StateTable item preserving OLD generation/revision/status/freshness/terminal flags."""
     if prev_state is not None:
-        doc = dict(prev_state)
+        doc = dict(_strip_ephemeral(prev_state))
     else:
         safe_keys = (
             "match", "match_id", "provider", "provider_match", "home_name", "away_name",
@@ -400,12 +415,41 @@ class MemoryStore:
     def states(self):
         return [dict(v) for k, v in self.tables[STATE].items() if not _is_meta_key(k)]
 
+    def touch_detail_view(self, match, *, now=None, ttl_seconds=VIEW_TTL_SECONDS):
+        ts = time.time() if now is None else float(now)
+        key = f"{VIEW_PREFIX}{match}"
+        self.tables[STATE][key] = {
+            "match": key,
+            "target": match,
+            "detail_viewed_at": int(ts),
+            "expires_at": int(ts) + int(ttl_seconds),
+        }
+        return True
+
+    def detail_views(self, *, now=None):
+        now_ts = time.time() if now is None else float(now)
+        out = {}
+        for k, v in self.tables[STATE].items():
+            if not (isinstance(k, str) and k.startswith(VIEW_PREFIX)):
+                continue
+            if (v.get("expires_at") or 0) <= now_ts:
+                continue
+            target = v.get("target") or k[len(VIEW_PREFIX):]
+            viewed_at = v.get("detail_viewed_at")
+            if target and isinstance(viewed_at, (int, float)) and not isinstance(viewed_at, bool):
+                out[target] = float(viewed_at)
+        return out
+
+    def states_and_views(self, *, now=None):
+        return self.states(), self.detail_views(now=now)
+
     def _check_ingestor_lease(self, owner, now):
         ing = self.tables[STATE].get(INGESTOR)
         if not ing or ing.get("lease_owner") != owner or ing.get("lease_until", 0) < now:
             raise LeaseLostError("ingestor lease lost")
 
     def put_state(self, item, *, owner=None, now=None):
+        item = _strip_ephemeral(item)
         if owner is not None:
             now_val = 0 if now is None else now
             self._check_ingestor_lease(owner, now_val)
@@ -543,6 +587,8 @@ class MemoryStore:
         staging_backup_key=None,
         before_chunk=None,
     ):
+        state = _strip_ephemeral(state)
+        prev_state = _strip_ephemeral(prev_state)
         _validate_round_items(state, events, stats)
         existing = self.tables[STATE].get(state["match"])
         base_prev = dict(prev_state) if prev_state is not None else (dict(existing) if existing is not None else None)
@@ -1072,7 +1118,75 @@ class DynamoStore:
             if not start:
                 return [i for i in items if not _is_meta_key(i.get("match"))]
 
+    def states_and_views(self, *, now=None):
+        now_ts = time.time() if now is None else float(now)
+        items, start = [], None
+        while True:
+            args = {"TableName": self.names[STATE], "ConsistentRead": True}
+            if start:
+                args["ExclusiveStartKey"] = start
+            page = self.client.scan(**args)
+            items += [self._plain(i) for i in page.get("Items", [])]
+            start = page.get("LastEvaluatedKey")
+            if not start:
+                break
+        states_out = []
+        views_out = {}
+        for item in items:
+            key = item.get("match")
+            if isinstance(key, str) and key.startswith(VIEW_PREFIX):
+                if (item.get("expires_at") or 0) > now_ts:
+                    target = item.get("target") or key[len(VIEW_PREFIX):]
+                    viewed_at = item.get("detail_viewed_at")
+                    if target and isinstance(viewed_at, (int, float)) and not isinstance(viewed_at, bool):
+                        views_out[target] = float(viewed_at)
+            elif not _is_meta_key(key):
+                states_out.append(item)
+        return states_out, views_out
+
+    def touch_detail_view(self, match, *, now=None, ttl_seconds=VIEW_TTL_SECONDS):
+        ts = time.time() if now is None else float(now)
+        key = f"{VIEW_PREFIX}{match}"
+        item = {
+            "match": key,
+            "target": match,
+            "detail_viewed_at": int(ts),
+            "expires_at": int(ts) + int(ttl_seconds),
+        }
+        self.client.put_item(TableName=self.names[STATE], Item=self._item(item))
+        return True
+
+    def detail_views(self, *, now=None):
+        now_ts = time.time() if now is None else float(now)
+        out = {}
+        start = None
+        while True:
+            args = {
+                "TableName": self.names[STATE],
+                "FilterExpression": "begins_with(#m, :vp)",
+                "ExpressionAttributeNames": {"#m": "match"},
+                "ExpressionAttributeValues": {":vp": {"S": VIEW_PREFIX}},
+            }
+            if start:
+                args["ExclusiveStartKey"] = start
+            page = self.client.scan(**args)
+            for raw in page.get("Items", []):
+                item = self._plain(raw)
+                key = item.get("match")
+                if not (isinstance(key, str) and key.startswith(VIEW_PREFIX)):
+                    continue
+                if (item.get("expires_at") or 0) <= now_ts:
+                    continue
+                target = item.get("target") or key[len(VIEW_PREFIX):]
+                viewed_at = item.get("detail_viewed_at")
+                if target and isinstance(viewed_at, (int, float)) and not isinstance(viewed_at, bool):
+                    out[target] = float(viewed_at)
+            start = page.get("LastEvaluatedKey")
+            if not start:
+                return out
+
     def put_state(self, item, *, owner=None, now=None):
+        item = _strip_ephemeral(item)
         if owner is None:
             self.client.put_item(TableName=self.names[STATE], Item=self._item(item))
             return True
@@ -1309,6 +1423,8 @@ class DynamoStore:
     ):
         from botocore.exceptions import ClientError
 
+        state = _strip_ephemeral(state)
+        prev_state = _strip_ephemeral(prev_state)
         _validate_round_items(state, events, stats)
         has_fence = owner is not None
         now_int = int(0 if now is None else now)

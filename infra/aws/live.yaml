@@ -116,6 +116,15 @@ Resources:
               - Effect: Allow
                 Action: ['dynamodb:GetItem', 'dynamodb:Query']
                 Resource: [!GetAtt StateTable.Arn, !GetAtt EventsTable.Arn, !GetAtt StatsTable.Arn]
+              - Effect: Allow
+                Action: ['dynamodb:Scan']
+                Resource: !GetAtt StateTable.Arn
+              - Effect: Allow
+                Action: ['dynamodb:PutItem']
+                Resource: !GetAtt StateTable.Arn
+                Condition:
+                  'ForAllValues:StringLike':
+                    'dynamodb:LeadingKeys': ['backup#view#*']
   Read:
     Type: AWS::Lambda::Function
     DependsOn: ReadLogs

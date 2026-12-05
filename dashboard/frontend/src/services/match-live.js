@@ -22,36 +22,90 @@ const EVENT_LABELS = {
   var: "Décision vidéo",
 };
 
+export const STALE_FEED_MS = 180_000;
+
 export const liveMinute = (minute, added) => {
   if (!Number.isInteger(minute) || minute < 0) return "—";
   const add = Number.isInteger(added) && added > 0 ? `+${added}` : "";
   return `${minute}${add}’`;
 };
 
+/** True when an in_play feed has not received any fresh observation for > 180 s (PL-73 / P2-13). */
+export function isFeedStale(live, nowMs) {
+  if (!live || live.status !== "in_play" || !Number.isFinite(nowMs)) return false;
+  const fresh = Date.parse(live.freshAt || live.updatedAt || "");
+  return Number.isFinite(fresh) && nowMs - fresh > STALE_FEED_MS;
+}
+
+/** Smooth monotonic "Anchor + Tick" live clock clamped to period boundaries (PL-73). */
+export function effectiveLiveMinute(live, nowMs, { minMinute = null } = {}) {
+  const stale = isFeedStale(live, nowMs);
+  if (!live || !Number.isInteger(live.minute) || live.minute < 0) {
+    return { minute: null, minuteAdded: null, stale };
+  }
+  const minuteAdded = Number.isInteger(live.minuteAdded) && live.minuteAdded > 0 ? live.minuteAdded : null;
+  if (live.status !== "in_play" || live.period === "penalties" || minuteAdded != null) {
+    return { minute: live.minute, minuteAdded, stale };
+  }
+  const ceiling =
+    live.period === "first_half" || (live.period == null && live.minute <= 45)
+      ? 45
+      : live.period === "second_half" || (live.period == null && live.minute <= 90)
+        ? 90
+        : live.minute <= 105
+          ? 105
+          : 120;
+  let minute = live.minute;
+  if (!stale && Number.isFinite(nowMs)) {
+    // R2-P2-12: anchor clock ticking to updatedAt (when minute/state last changed), while isFeedStale uses freshAt!
+    const anchor = Date.parse(live.updatedAt || "");
+    if (Number.isFinite(anchor) && nowMs > anchor) {
+      const elapsedMin = Math.floor((nowMs - anchor) / 60_000);
+      if (elapsedMin > 0) minute = Math.min(ceiling, live.minute + elapsedMin);
+    }
+  }
+  if (Number.isInteger(minMinute) && minMinute > minute && minMinute <= ceiling) {
+    minute = minMinute;
+  }
+  return { minute, minuteAdded: null, stale };
+}
+
 /** The feed runs the page: it has a state, the match has started, and the base has not taken the score over. */
 export const liveRunning = (live) => Boolean(live && live.status !== "scheduled" && live.families?.score !== "core");
 
-/** The words of the state: { label, clock, tone } with tone "live" (in play), "pause" or "over". */
-export function liveStatus(live) {
+/** The words of the state: { label, clock, tone } with tone "live" (in play), "pause", "stale" or "over". */
+export function liveStatus(live, nowMs, { minMinute = null } = {}) {
   if (!liveRunning(live)) return null;
   if (live.status === "finished") return { label: "Résultat provisoire", clock: "Terminé", tone: "over" };
   if (live.status === "abandoned") return { label: "Match arrêté", clock: "Arrêté", tone: "over" };
   if (live.status === "half_time") return { label: "Mi-temps", clock: "Mi-temps", tone: "pause" };
-  if (live.period === "penalties") return { label: "En direct · Tirs au but", clock: "Tirs au but", tone: "live" };
-  const clock = live.minute != null ? liveMinute(live.minute, live.minuteAdded) : "En direct";
-  return { label: live.minute != null ? `En direct · ${clock}` : "En direct", clock, tone: "live", period: LIVE_PERIODS[live.period] || null };
+  if (live.period === "penalties") {
+    if (Number.isFinite(nowMs) && isFeedStale(live, nowMs)) {
+      return { label: "Fil en pause · Tirs au but", clock: "Tirs au but", tone: "stale", period: LIVE_PERIODS.penalties };
+    }
+    return { label: "En direct · Tirs au but", clock: "Tirs au but", tone: "live", period: LIVE_PERIODS.penalties };
+  }
+  const eff = Number.isFinite(nowMs)
+    ? effectiveLiveMinute(live, nowMs, { minMinute })
+    : { minute: live.minute, minuteAdded: live.minuteAdded, stale: false };
+  const hasMin = Number.isInteger(eff.minute) && eff.minute >= 0;
+  const clock = hasMin ? liveMinute(eff.minute, eff.minuteAdded) : "En direct";
+  if (eff.stale) {
+    return {
+      label: hasMin ? `Fil en pause · ${clock}` : "Fil en pause",
+      clock,
+      tone: "stale",
+      period: LIVE_PERIODS[live.period] || null,
+    };
+  }
+  return { label: hasMin ? `En direct · ${clock}` : "En direct", clock, tone: "live", period: LIVE_PERIODS[live.period] || null };
 }
 
 /**
- * Compact live state for an Overview (« Vue d'ensemble ») ticker card (`ComingTick`):
+ * Compact live state for an Overview (« Vue d'ensemble ») ticker card (`ComingTick`) and `/matchs` rows:
  * `{ tone, showDot, clock, scores, isOver }`.
- * - Upcoming ticks (`isLive === false`) never display a live badge or score.
- * - Unavailable / `scheduled` live feeds fall back to `common.live` with `scores: null` (never a fake `0–0`).
- * - Active `in_play` / `half_time` / `penalties` show localized clock + tabular scores when both sides are finite.
- * - Provisional `finished` (including after `families.score === "core"` handoff while `/api/read/home` is still cached)
- *   switches to `common.finished` with `isOver: true` so the losing side dims identically to `ClubTick`.
  */
-export function liveTickState(live, { isLive = false, kickoffText = "", t = (k) => k } = {}) {
+export function liveTickState(live, { isLive = false, kickoffText = "", t = (k) => k, now = null, minMinute = null } = {}) {
   if (!isLive) {
     return { tone: null, showDot: false, clock: kickoffText, scores: null, isOver: false };
   }
@@ -81,11 +135,15 @@ export function liveTickState(live, { isLive = false, kickoffText = "", t = (k) 
     return { tone: "pause", showDot: true, clock: t("common.halfTime"), scores, isOver: false };
   }
   if (live.period === "penalties") {
-    return { tone: "live", showDot: true, clock: t("common.penaltiesShort"), scores, isOver: false };
+    const stale = Number.isFinite(now) && isFeedStale(live, now);
+    return { tone: stale ? "stale" : "live", showDot: true, clock: t("common.penaltiesShort"), scores, isOver: false };
   }
-  const hasMinute = Number.isInteger(live.minute) && live.minute >= 0;
-  const clock = hasMinute ? liveMinute(live.minute, live.minuteAdded) : t("common.live");
-  return { tone: "live", showDot: true, clock, scores, isOver: false };
+  const eff = Number.isFinite(now)
+    ? effectiveLiveMinute(live, now, { minMinute })
+    : { minute: live.minute, minuteAdded: live.minuteAdded, stale: false };
+  const hasMinute = Number.isInteger(eff.minute) && eff.minute >= 0;
+  const clock = hasMinute ? liveMinute(eff.minute, eff.minuteAdded) : t("common.live");
+  return { tone: eff.stale ? "stale" : "live", showDot: true, clock, scores, isOver: false };
 }
 
 const sideOf = (teamId, match) => (teamId === match?.home?.id ? "home" : teamId === match?.away?.id ? "away" : null);
@@ -123,7 +181,7 @@ export function liveEvents(live, match, names = new Map()) {
       const side = sideOf(e.teamId, match);
       const goal = GOALS.has(e.type);
       if (goal && !e.cancelled && side) score[side]++;
-      const other = e.relatedPlayer ? names.get(e.relatedPlayer) || null : null;
+      const other = e.relatedPlayerName || (e.relatedPlayer ? names.get(e.relatedPlayer) || null : null);
       const name = e.playerName || (e.player ? names.get(e.player) : null) || null;
       return {
         seq: e.seq,
@@ -209,10 +267,21 @@ export function liveShootout(live, match, names = new Map()) {
 
 const STATS = [
   ["BallPossesion", "possessionPct", "Possession"],
+  ["expected_goals", "xg", "Buts attendus · xG"],
   ["totalShots", "totalShots", "Tirs"],
   ["shotsOnTarget", "shotsOnTarget", "Tirs cadrés"],
+  ["ShotsOffTarget", "shotsOffTarget", "Tirs non cadrés"],
+  ["blocked_shots", "blockedShots", "Tirs contrés"],
+  ["shots_inside_box", "shotsInsideBox", "Tirs dans la surface"],
+  ["big_chance", "bigChances", "Grosses occasions"],
+  ["keeper_saves", "keeperSaves", "Arrêts"],
   ["corners", "corners", "Corners"],
+  ["Offsides", "offsides", "Hors-jeu", true],
+  ["passes", "passes", "Passes tentées"],
+  ["accurate_passes", "accuratePasses", "Passes réussies"],
   ["fouls", "fouls", "Fautes", true],
+  ["yellow_cards", "yellowCards", "Cartons jaunes", true],
+  ["red_cards", "redCards", "Cartons rouges", true],
 ];
 /** The feed's team statistics as comparison rows (components/StatRows.jsx), or null until both sides have some. */
 export function liveStatRows(live, match) {
@@ -224,4 +293,58 @@ export function liveStatRows(live, match) {
     key, label, home: home[field], away: away[field], ...(lowerIsBetter ? { lowerIsBetter: true } : {}),
   }));
   return rows.length ? rows : null;
+}
+
+/**
+ * Available match tabs while a live feed runs the page (PL-76): hides post-match tabs that would 404
+ * until their core families are collected (`stats` unlocks on `families.stats === "core"`,
+ * `overview` and `analyses` unlock on `families.events === "core"` or `match.status === "finished"`).
+ */
+export function liveMatchViews(live, match, liveView, allViews) {
+  const finishedCore = match?.status === "finished";
+  const hasStats = finishedCore || live?.families?.stats === "core";
+  const hasEvents = finishedCore || live?.families?.events === "core";
+  const allowed = new Set(["lineups", "standings", "context"]);
+  if (hasStats) allowed.add("stats");
+  if (hasEvents) {
+    allowed.add("overview");
+    allowed.add("analyses");
+  }
+  return [liveView, ...(allViews || []).filter(([key]) => allowed.has(key))];
+}
+
+/**
+ * Convert live feed events into `lineupView()`'s core-event shape so `Compositions` renders live goals,
+ * cards, sub-offs, and `Entrés en jeu` while core `/events` is not yet collected (PL-76).
+ */
+export function liveEventsToLineupEvents(live) {
+  const out = [];
+  for (const e of live?.events || []) {
+    if (!e || e.cancelled || e.period === "penalties") continue;
+    if (e.type === "goal" || e.type === "own_goal" || e.type === "penalty_goal") {
+      if (!e.player) continue;
+      out.push({
+        event_type: "goal",
+        is_own_goal: e.type === "own_goal",
+        minute: e.minute,
+        player: { id: e.player, name: e.playerName || null },
+      });
+    } else if (e.type === "yellow_card" || e.type === "red_card") {
+      if (!e.player) continue;
+      out.push({
+        event_type: e.type === "yellow_card" ? "yellowcard" : "redcard",
+        minute: e.minute,
+        player: { id: e.player, name: e.playerName || null },
+      });
+    } else if (e.type === "substitution") {
+      out.push({
+        event_type: "substitution",
+        minute: e.minute,
+        // Core /events puts outgoing player in `player` and incoming substitute in `sub_in_player`.
+        player: e.relatedPlayer || e.relatedPlayerName ? { id: e.relatedPlayer || null, name: e.relatedPlayerName || null } : null,
+        sub_in_player: e.player || e.playerName ? { id: e.player || null, name: e.playerName || null } : null,
+      });
+    }
+  }
+  return out;
 }

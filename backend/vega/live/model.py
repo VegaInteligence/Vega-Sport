@@ -14,8 +14,25 @@ EVENT_TYPES = ("goal", "own_goal", "penalty_goal", "missed_penalty", "yellow_car
 GOAL_TYPES = ("goal", "own_goal", "penalty_goal")
 PERIODS = ("first_half", "second_half", "extra_time", "penalties")
 SIDES = ("home", "away")
-# live_team_stats (doc): what a provider may give per team for the whole match.
-TEAM_STATS = ("possession_pct", "total_shots", "shots_on_target", "corners", "fouls")
+# live_team_stats (doc): what a provider may give per team for the whole match (PL-70).
+TEAM_STATS = (
+    "possession_pct",
+    "xg",
+    "total_shots",
+    "shots_on_target",
+    "shots_off_target",
+    "blocked_shots",
+    "shots_inside_box",
+    "big_chances",
+    "keeper_saves",
+    "offsides",
+    "passes",
+    "accurate_passes",
+    "corners",
+    "fouls",
+    "yellow_cards",
+    "red_cards",
+)
 # The families the site moves from live to core one by one (doc: score, events, stats).
 FAMILIES = ("score", "events", "stats")
 
@@ -71,6 +88,7 @@ class Event:
     player_key: str | None = None
     related_player_key: str | None = None  # the assist, or the player coming off
     player_name: str | None = None
+    related_player_name: str | None = None
     is_cancelled: bool = False
     # Internal-only normalizer hint: True only for an ambiguous penalty event (neither score nor missed/saved detail).
     unclassified_penalty: bool = False
@@ -94,7 +112,7 @@ class TeamStats:
         _check(self.side in SIDES, "stats side")
         for key, value in self.values.items():
             _check(key in TEAM_STATS, "stats key")
-            _check(value is None or (isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 1000), "stats value")
+            _check(value is None or (isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 2000), "stats value")
 
 
 @dataclass(frozen=True)

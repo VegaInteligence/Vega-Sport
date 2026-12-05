@@ -21,9 +21,29 @@ import { ApiError, errorResponse, reject, send } from "./http.mjs";
 const MATCH = /^\/live\/matches\/(m_(?:[A-Za-z0-9]{6}|v\d{7,10}))$/;
 const MATCH_ID = /^m_(?:[A-Za-z0-9]{6}|v\d{7,10})$/;
 const FAMILIES = ["score", "events", "stats"];
-const STATS = ["possession_pct", "total_shots", "shots_on_target", "corners", "fouls"];
+const STATS = [
+  "possession_pct",
+  "xg",
+  "total_shots",
+  "shots_on_target",
+  "shots_off_target",
+  "blocked_shots",
+  "shots_inside_box",
+  "big_chances",
+  "keeper_saves",
+  "offsides",
+  "passes",
+  "accurate_passes",
+  "corners",
+  "fouls",
+  "yellow_cards",
+  "red_cards",
+];
 const ATTEMPTS = 4;
 const MAX_ALIAS_HOPS = 3;
+const DETAIL_TOUCH_INTERVAL_MS = 30_000;
+const DETAIL_TOUCH_TIMEOUT_MS = 250;
+const MAX_TOUCH_ENTRIES = 2000;
 const camel = (key) => key.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
 
 class LiveSnapshotRacingError extends ApiError {
@@ -48,11 +68,12 @@ export function liveBody(state, events, stats) {
     awayTeam: state.away_team ?? null,
     finishedAt: state.finished_at ?? null,
     updatedAt: state.updated_at ?? null,
+    freshAt: state.last_fresh_at ?? state.updated_at ?? null,
     families: Object.fromEntries(FAMILIES.map((f) => [f, core.has(f) ? "core" : "live"])),
     events: events.map((e) => ({
       seq: e.seq, revision: e.revision, type: e.event_type, minute: e.minute ?? null, minuteAdded: e.minute_added ?? null,
       period: e.period ?? null, teamId: e.team_id ?? null, player: e.player_id ?? null, relatedPlayer: e.related_player_id ?? null,
-      playerName: e.player_name ?? null, cancelled: Boolean(e.is_cancelled),
+      playerName: e.player_name ?? null, relatedPlayerName: e.related_player_name ?? null, cancelled: Boolean(e.is_cancelled),
     })),
     stats: stats.map((s) => ({
       teamId: s.team_id, revision: s.revision,
@@ -82,7 +103,7 @@ export async function snapshot(read, id, now, { retryDelayMs = 20 } = {}) {
       hops += 1;
       state = await read.state(targetId);
     }
-    if (!state || !live(state)) return null;
+    if (!state || !live(state) || state.key_retired === true || state.out_of_scope === true) return null;
     if (state.staging === true) {
       if (attempt === ATTEMPTS) throw new LiveSnapshotRacingError();
       await pause(retryDelayMs);
@@ -104,7 +125,7 @@ export async function snapshot(read, id, now, { retryDelayMs = 20 } = {}) {
         // Re-read parent consistently AFTER reading children so a concurrent generation switch,
         // revision bump, or staging transition cannot serve stale parent + empty/mixed children.
         const confirm = await read.state(targetId);
-        if (!confirm || !live(confirm)) return null;
+        if (!confirm || !live(confirm) || confirm.key_retired === true || confirm.out_of_scope === true) return null;
         if (
           confirm.staging !== true &&
           !confirm.replaced_by &&
@@ -112,6 +133,7 @@ export async function snapshot(read, id, now, { retryDelayMs = 20 } = {}) {
           (confirm.revision ?? 0) === revision
         ) {
           return {
+            targetId,
             state: targetId === id ? confirm : { ...confirm, match: id },
             events: events.filter((item) => item.removed !== true && live(item)).sort((a, b) => a.seq - b.seq),
             stats: stats.filter((item) => item.removed !== true && live(item)),
@@ -139,21 +161,121 @@ function isExposed(config = {}) {
   return config.exposure === "public" && Boolean(config.provider);
 }
 
-/** read: { state(id), events(id), stats(id) } over the live tables; clock in ms; config the
- * live settings (liveConfig). */
-export function createLiveHandler(read, { clock = () => Date.now(), config = {}, retryDelayMs = 20 } = {}) {
+/** Compact public score state for GET /live/scores (PL-71; zero provider fields). */
+export function scoreItem(state, matchId = state.match) {
+  const core = new Set(state.core_families || []);
+  return {
+    match: matchId,
+    revision: state.revision ?? 0,
+    generation: state.generation ?? 0,
+    status: state.status,
+    provisional: state.status === "finished" && !core.has("score"),
+    minute: state.minute ?? null,
+    minuteAdded: state.minute_added ?? null,
+    period: state.period ?? null,
+    score: { home: state.home_score ?? null, away: state.away_score ?? null },
+    kickoffAt: state.kickoff_at ?? null,
+    finishedAt: state.finished_at ?? null,
+    updatedAt: state.updated_at ?? null,
+    freshAt: state.last_fresh_at ?? state.updated_at ?? null,
+    families: Object.fromEntries(FAMILIES.map((f) => [f, core.has(f) ? "core" : "live"])),
+    expiresAt: new Date(state.expires_at * 1000).toISOString(),
+  };
+}
+
+/** Batch active live scores from StateTable only (PL-71): excludes meta/staging/retired/out-of-scope/expired rows, resolves replaced_by aliases. */
+export async function liveScores(read, nowSec) {
+  const raw = typeof read.states === "function" ? await read.states() : [];
+  const byId = new Map();
+  for (const item of raw || []) {
+    if (!item || typeof item.match !== "string" || !MATCH_ID.test(item.match)) continue;
+    if (!(item.expires_at > nowSec)) continue;
+    byId.set(item.match, item);
+  }
+  const matches = {};
+  for (const [id, initial] of byId) {
+    let target = initial;
+    const visited = new Set([id]);
+    let hops = 0;
+    while (target && typeof target.replaced_by === "string" && target.replaced_by) {
+      if (!MATCH_ID.test(target.replaced_by) || hops >= MAX_ALIAS_HOPS || visited.has(target.replaced_by)) {
+        target = null;
+        break;
+      }
+      visited.add(target.replaced_by);
+      target = byId.get(target.replaced_by) || null;
+      hops += 1;
+    }
+    if (
+      !target ||
+      target.staging === true ||
+      target.key_retired === true ||
+      target.out_of_scope === true ||
+      !(target.expires_at > nowSec)
+    ) {
+      continue;
+    }
+    matches[id] = scoreItem(target, id);
+  }
+  return { updatedAt: new Date(nowSec * 1000).toISOString(), matches };
+}
+
+/** read: { state(id), events(id), stats(id), states?(), touchDetailView?(id, nowSec, opts?) } over the live tables;
+ * clock in ms; config the live settings (liveConfig). */
+export function createLiveHandler(
+  read,
+  { clock = () => Date.now(), config = {}, retryDelayMs = 20, touchTimeoutMs = DETAIL_TOUCH_TIMEOUT_MS } = {},
+) {
+  const lastTouch = new Map();
+  const maybeTouch = async (targetId, nowMs) => {
+    if (typeof read.touchDetailView !== "function" || !targetId) return;
+    const prev = lastTouch.get(targetId);
+    if (prev != null && nowMs - prev < DETAIL_TOUCH_INTERVAL_MS) return;
+    lastTouch.set(targetId, nowMs);
+    if (lastTouch.size > MAX_TOUCH_ENTRIES) {
+      const oldestKey = lastTouch.keys().next().value;
+      if (oldestKey !== undefined) lastTouch.delete(oldestKey);
+    }
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    let timer = null;
+    try {
+      const writePromise = Promise.resolve().then(() =>
+        read.touchDetailView(targetId, Math.floor(nowMs / 1000), controller ? { signal: controller.signal } : undefined),
+      );
+      if (touchTimeoutMs > 0) {
+        const timeoutPromise = new Promise((resolve) => {
+          timer = setTimeout(() => {
+            controller?.abort();
+            resolve();
+          }, touchTimeoutMs);
+        });
+        writePromise.catch(() => {});
+        await Promise.race([writePromise, timeoutPromise]);
+      } else {
+        await writePromise;
+      }
+    } catch {
+      /* viewer-demand telemetry must never break a live read */
+    } finally {
+      if (timer != null) clearTimeout(timer);
+    }
+  };
   return async (req) => {
     try {
       const url = new URL(req.url);
       const settings = url.pathname === "/live/config";
+      const scores = url.pathname === "/live/scores";
       const found = url.pathname.match(MATCH);
-      if (!found && !settings) reject(404, "Ressource introuvable.");
+      if (!found && !settings && !scores) reject(404, "Ressource introuvable.");
       if (!["GET", "HEAD"].includes(req.method)) reject(405, "Méthode non autorisée.");
       if (url.search) reject(400, "Paramètre invalide.");
       if (settings) return send(req, liveConfig(config), 200, { ttl: 60 });
       if (!isExposed(config)) reject(404, "Pas de direct pour ce match.", undefined, { ttl: 30 });
-      const snap = await snapshot(read, found[1], clock() / 1000, { retryDelayMs });
+      const nowMs = clock();
+      if (scores) return send(req, await liveScores(read, nowMs / 1000), 200, { ttl: 2 });
+      const snap = await snapshot(read, found[1], nowMs / 1000, { retryDelayMs });
       if (!snap) reject(404, "Pas de direct pour ce match.", undefined, { ttl: 30 });
+      if (req.method === "GET") await maybeTouch(snap.targetId || found[1], nowMs);
       return send(req, liveBody(snap.state, snap.events, snap.stats), 200, { ttl: 2 });
     } catch (error) {
       if (error instanceof LiveSnapshotRacingError) {

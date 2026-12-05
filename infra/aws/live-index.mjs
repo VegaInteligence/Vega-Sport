@@ -14,7 +14,14 @@ let sdk;
 async function dynamo() {
   if (!sdk) {
     const [client, util] = await Promise.all([import("@aws-sdk/client-dynamodb"), import("@aws-sdk/util-dynamodb")]);
-    sdk = { client: new client.DynamoDBClient({}), GetItemCommand: client.GetItemCommand, QueryCommand: client.QueryCommand, unmarshall: util.unmarshall };
+    sdk = {
+      client: new client.DynamoDBClient({}),
+      GetItemCommand: client.GetItemCommand,
+      PutItemCommand: client.PutItemCommand,
+      QueryCommand: client.QueryCommand,
+      ScanCommand: client.ScanCommand,
+      unmarshall: util.unmarshall,
+    };
   }
   return sdk;
 }
@@ -32,11 +39,58 @@ async function query(table, match) {
   } while (start);
   return items;
 }
+const SCORE_PROJECTION =
+  "#m, #s, revision, generation, #min, minute_added, #p, home_score, away_score, kickoff_at, finished_at, updated_at, last_fresh_at, core_families, replaced_by, staging, key_retired, out_of_scope, expires_at";
+const SCORE_NAMES = { "#m": "match", "#s": "status", "#min": "minute", "#p": "period" };
+const VIEW_PREFIX = "backup#view#";
+const VIEW_TTL_SECONDS = 120;
+const VIEW_THROTTLE_SECONDS = 30;
+
 const read = {
   async state(match) {
     const { client, GetItemCommand, unmarshall } = await dynamo();
     const out = await client.send(new GetItemCommand({ TableName: TABLES.state, Key: { match: { S: match } }, ConsistentRead: true }));
     return out.Item ? unmarshall(out.Item) : null;
+  },
+  async states() {
+    const { client, ScanCommand, unmarshall } = await dynamo();
+    const items = [];
+    let start;
+    do {
+      const page = await client.send(new ScanCommand({
+        TableName: TABLES.state,
+        ProjectionExpression: SCORE_PROJECTION,
+        ExpressionAttributeNames: SCORE_NAMES,
+        ExclusiveStartKey: start,
+        ConsistentRead: false,
+      }));
+      items.push(...(page.Items || []).map((item) => unmarshall(item)));
+      start = page.LastEvaluatedKey;
+    } while (start);
+    return items;
+  },
+  async touchDetailView(match, nowSec, { signal } = {}) {
+    const { client, PutItemCommand } = await dynamo();
+    const ts = Math.floor(nowSec);
+    try {
+      await client.send(
+        new PutItemCommand({
+          TableName: TABLES.state,
+          Item: {
+            match: { S: `${VIEW_PREFIX}${match}` },
+            target: { S: match },
+            detail_viewed_at: { N: String(ts) },
+            expires_at: { N: String(ts + VIEW_TTL_SECONDS) },
+          },
+          ConditionExpression: "attribute_not_exists(detail_viewed_at) OR detail_viewed_at <= :cutoff",
+          ExpressionAttributeValues: { ":cutoff": { N: String(ts - VIEW_THROTTLE_SECONDS) } },
+        }),
+        signal ? { abortSignal: signal } : undefined,
+      );
+    } catch (error) {
+      if (error?.name === "ConditionalCheckFailedException") return;
+      throw error;
+    }
   },
   events: (match) => query("events", match),
   stats: (match) => query("stats", match),

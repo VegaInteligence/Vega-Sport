@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import { applyLive, forgetLiveConfig, liveConfigured, loadLiveConfig, missing, newer, readLive, subscribeLive } from "../services/live-client.js";
+import { applyLive, forgetLiveConfig, liveConfigured, loadLiveConfig, missing, newer, readLive, readLiveScores, subscribeLive } from "../services/live-client.js";
 
 // The full state is read again every 30 s: a missed broadcast never lasts.
 const REFRESH_MS = 30_000;
@@ -125,7 +125,9 @@ export default function useLiveMatch(id, enabled, { scoreOnly = false } = {}) {
         fn();
       }, delay);
     };
-    const isSettled = (doc) => isTerminalSettled(doc, onlyScore);
+    let handoffScoreRev = 0;
+    let handoffFallback = null;
+    const isSettled = (doc) => isTerminalSettled(doc, onlyScore) && handoffScoreRev === 0;
     const set = (next) => {
       current.current = next;
       setState(next);
@@ -139,11 +141,22 @@ export default function useLiveMatch(id, enabled, { scoreOnly = false } = {}) {
       const target = wantedRev;
       const signal = runController?.signal;
       inFlightCount += 1;
-      return readLive(id, { config, signal })
+      const fetchDoc = async () => {
+        if (onlyScore && typeof readLiveScores === "function") {
+          const batch = await readLiveScores({ config, signal, force: atLeast > 0 });
+          if (batch !== null) return batch.matches?.[id] ?? null;
+        }
+        return readLive(id, { config, signal });
+      };
+      return fetchDoc()
         .then((body) => {
           if (run === activeRun) inFlightCount = Math.max(0, inFlightCount - 1);
           if (!live || run !== activeRun) return;
           if (body === null && seq !== loadSeq) return;
+          if (handoffScoreRev > 0 && body && (body.revision ?? 0) >= handoffScoreRev) {
+            handoffScoreRev = 0;
+            handoffFallback = null;
+          }
           let next = newer(current.current, body) ? body : current.current;
           const replayed = replayPending(next);
           next = replayed.state;
@@ -152,7 +165,7 @@ export default function useLiveMatch(id, enabled, { scoreOnly = false } = {}) {
           if (next !== current.current) set(next);
           if (!live || run !== activeRun || seq !== loadSeq || isSettled(next)) return;
           const rev = next?.revision ?? 0;
-          const needed = Math.max(target, wantedRev);
+          const needed = Math.max(target, wantedRev, handoffScoreRev);
           if (target === 0 && gapRev > rev) {
             load(needed, 1);
             return;
@@ -164,13 +177,21 @@ export default function useLiveMatch(id, enabled, { scoreOnly = false } = {}) {
             } else wantedRev = 0;
             return;
           }
-          if (next && rev >= needed) {
+          if (next && rev >= needed && handoffScoreRev === 0) {
             wantedRev = 0;
             return;
           }
-          if (next && rev < needed) {
-            if (attempt < RETRIES) scheduleRetry(RETRY_MS, "gap", () => load(needed, attempt + 1));
-            else wantedRev = 0;
+          if (next && (rev < needed || handoffScoreRev > 0)) {
+            if (attempt < RETRIES) {
+              const delay = handoffScoreRev > 0 ? Math.max(RETRY_MS, 2_500) : RETRY_MS;
+              scheduleRetry(delay, "gap", () => load(needed, attempt + 1));
+            } else {
+              wantedRev = 0;
+              const fb = handoffFallback;
+              handoffScoreRev = 0;
+              handoffFallback = null;
+              if (fb && newer(current.current, fb)) set(fb);
+            }
           }
         })
         .catch((err) => {
@@ -178,8 +199,14 @@ export default function useLiveMatch(id, enabled, { scoreOnly = false } = {}) {
           if (!live || run !== activeRun || seq !== loadSeq) return;
           if (err?.status === 503 && attempt < RETRIES) {
             scheduleRetry(err.retryAfterMs ?? RETRY_MS, "503", () => load(Math.max(target, wantedRev), attempt + 1));
+          } else if (handoffScoreRev > 0 && attempt < RETRIES) {
+            scheduleRetry(Math.max(RETRY_MS, 2_500), "gap", () => load(Math.max(target, handoffScoreRev), attempt + 1));
           } else {
             wantedRev = 0;
+            const fb = handoffFallback;
+            handoffScoreRev = 0;
+            handoffFallback = null;
+            if (fb && newer(current.current, fb)) set(fb);
           }
         });
     };
@@ -204,6 +231,20 @@ export default function useLiveMatch(id, enabled, { scoreOnly = false } = {}) {
       if (next !== current.current) {
         const replayed = replayPending(next);
         next = replayed.state;
+        // R2-P1-2: on families-only score handoff, fetch the authoritative core score from /live/scores
+        // (retrying past CloudFront's 2 s cache if needed) before settling scoreOnly cards!
+        if (
+          onlyScore &&
+          typeof readLiveScores === "function" &&
+          Array.isArray(message.families) &&
+          message.families.includes("score") &&
+          !message.state
+        ) {
+          handoffScoreRev = Math.max(handoffScoreRev, message.revision ?? 0);
+          handoffFallback = next;
+          load(handoffScoreRev, 1);
+          return;
+        }
         set(next);
         if (!live || isSettled(next)) return;
         if (replayed.gapRev > (next.revision ?? 0)) {

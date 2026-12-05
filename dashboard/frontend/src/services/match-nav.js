@@ -4,6 +4,7 @@
  * (`round_name`, null without one): /api/matchdays, built from the same fixtures, names no round it lacks, and is not
  * asked. A row without the field (the football client's snapshot, an older server's pages) takes its round from
  * /api/matchdays as before (FAILURE_MODES_OPTIMISATIONS.md GH129-e, GH129-n). */
+import { readPages } from "../season_data.js";
 import { completeFixtures } from "./fixture-pages.js";
 import { json } from "./resources.js";
 import { matchdayGroups, roundLabel } from "./competition-matchdays.js";
@@ -64,6 +65,38 @@ export async function loadMatchNav(f, { league, season }, { signal } = {}) {
     });
     for (const [id, round] of Object.entries(published.matches || {}))
       rounds[id] ||= round;
+  }
+  return { matches, rounds };
+}
+
+/**
+ * Unpinned MatchNav recovery after a mid-session 409 PUBLICATION_CHANGED (PL-75):
+ * reads the latest publication from /api/fixtures without pinning a stale manifest generation
+ * and returns `{ matches, rounds }` for local component fallback state (never caching under N).
+ */
+export async function recoverMatchNavUnpinned({ league, season }, { signal } = {}) {
+  const pages = await readPages("/api/fixtures", { league, season, status: "all" }, fetch, { signal });
+  const byId = new Map();
+  for (const page of pages) {
+    for (const row of page?.matches || []) {
+      if (typeof row?.id === "string" && row.id) {
+        const value = !row.league && page.league ? { ...row, league: page.league } : row;
+        byId.set(row.id, value);
+      }
+    }
+  }
+  const rows = [...byId.values()];
+  const matches = rows.map(navMatch);
+  const rounds = Object.fromEntries(matches.filter((m) => m.round).map((m) => [m.id, m.round]));
+  if (rows.some((row) => !rounds[row.id] && !Object.hasOwn(row, "round_name"))) {
+    const published = await json(
+      `/api/matchdays?competition=${encodeURIComponent(league)}&season=${encodeURIComponent(season)}`,
+      { signal },
+    ).catch((error) => {
+      if (error.name === "AbortError") throw error;
+      return { matches: {} };
+    });
+    for (const [id, round] of Object.entries(published.matches || {})) rounds[id] ||= round;
   }
   return { matches, rounds };
 }

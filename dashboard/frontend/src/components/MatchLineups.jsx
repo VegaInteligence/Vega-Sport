@@ -20,6 +20,7 @@ import { useMatchGrades } from "../services/match-grades.js";
 import {
   LINEUPS_WATCH, lineupSides, lineupView, lineupsWatched, playerRows, probableImages, probableView, probableWanted,
 } from "../services/match-tabs.js";
+import { liveEventsToLineupEvents } from "../services/match-live.js";
 import { number } from "../services/format.js";
 import { GRADE_HIGH } from "../services/grades.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
@@ -379,7 +380,7 @@ function SideBench({ side, team, data, before, asOf, onOpen, hrefOf }) {
   );
 }
 
-export default function MatchLineups({ match, before, now }) {
+export default function MatchLineups({ match, before, now, live = null }) {
   const f = useFootball();
   const { td } = useI18n();
   const lineupsSeen = useRef(null);
@@ -392,9 +393,23 @@ export default function MatchLineups({ match, before, now }) {
   // Ours only while a side lacks the provider's eleven; a 404 or a failed read leaves the other states.
   const wanted = probableWanted(before, lineups.data);
   const probable = useMatchSection(match, "lineups/probable", settled.current && wanted);
-  const events = useMatchSection(match, "events", !before);
-  const players = useMatchPlayerStats(match, !before);
-  const grades = useMatchGrades(match.id, !before);
+  // PL-76 / P2-17 / P2-18: while live before core collection, synthesize lineup events from live.events
+  // instead of issuing guaranteed-404 requests to /events, /players, or /api/rankings/match; keep
+  // players/grades gated until core finishes or both events+stats have handed over, and honor an
+  // authoritative empty core events array once it resolves.
+  const readCoreEvents =
+    !before &&
+    (match.status === "finished" ||
+      live?.families?.events === "core" ||
+      (match.status !== "in_play" && (!live || live.status === "scheduled")));
+  const readCorePlayerPost =
+    !before &&
+    (match.status === "finished" ||
+      (live?.families?.events === "core" && live?.families?.stats === "core") ||
+      (match.status !== "in_play" && (!live || live.status === "scheduled")));
+  const events = useMatchSection(match, "events", readCoreEvents);
+  const players = useMatchPlayerStats(match, readCorePlayerPost);
+  const grades = useMatchGrades(match.id, readCorePlayerPost);
   const standing = useStanding();
   const bubble = useHoverBubble({ width: before ? 300 : 280, interactive: before });
   const recent = before ? { matchId: match.id, season: match.season || f.season } : null;
@@ -402,9 +417,13 @@ export default function MatchLineups({ match, before, now }) {
   const rows = useMemo(() => playerRows(players.data), [players.data]);
   const byId = useMemo(() => new Map(rows.map((r) => [r.id, r])), [rows]);
   const images = useMemo(() => probableImages(probable.data), [probable.data]);
+  const effectiveEvents = useMemo(() => {
+    if (Array.isArray(events.data?.events)) return events.data.events;
+    return !before && live ? liveEventsToLineupEvents(live) : null;
+  }, [events.data, before, live]);
   const view = useMemo(
-    () => lineupView(lineups.data, events.data?.events, rows, grades, images),
-    [lineups.data, events.data, rows, grades, images],
+    () => lineupView(lineups.data, effectiveEvents, rows, grades, images),
+    [lineups.data, effectiveEvents, rows, grades, images],
   );
   const sides = useMemo(() => lineupSides(view, probableView(probable.data)), [view, probable.data]);
   if (!settled.current || (wanted && probable.loading && !probable.data))

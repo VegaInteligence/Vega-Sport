@@ -1,7 +1,7 @@
 "use client";
 import React from "react";
 import { Card } from "./UI.jsx";
-import { oddsText, share, useMatchOdds } from "../services/forecasts.js";
+import { isUpcomingForOdds, oddsText, share, useMatchOdds } from "../services/forecasts.js";
 import { Term } from "./Hint.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 
@@ -13,7 +13,7 @@ import { useI18n } from "../i18n/I18nProvider.jsx";
  */
 export default function MatchOdds({ match }) {
   const { td } = useI18n();
-  const odds = useMatchOdds(match?.id);
+  const odds = useMatchOdds(match?.id, isUpcomingForOdds(match));
   if (!odds?.bookmakers?.length) return null;
   const sides = ["home", "draw", "away"];
   const label = { home: "1", draw: td("match.oddsDrawShort"), away: "2" };

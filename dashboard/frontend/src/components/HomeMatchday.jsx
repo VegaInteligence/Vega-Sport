@@ -144,6 +144,7 @@ export function HomeTicker({
                   competitions={competitions}
                   f={f}
                   anchor={m.id === anchor}
+                  now={now}
                 />
               ) : m.national ? (
                 <NationalTick key={m.id} match={m} />
@@ -181,7 +182,7 @@ export function HomeTicker({
  * pre-match forecast when the record has one (home, draw, away: a bar in the matches lists' colours, then the shares),
  * else nothing.
  */
-function ComingTick({ match: m, competitions, f, anchor }) {
+function ComingTick({ match: m, competitions, f, anchor, now }) {
   const { t } = useI18n();
   const { fixture } = m,
     live = m.tick === "live",
@@ -190,6 +191,7 @@ function ComingTick({ match: m, competitions, f, anchor }) {
       isLive: live,
       kickoffText: live || !Number.isFinite(m.time) ? "" : kickoffFormatter.format(m.time),
       t,
+      now,
     }),
     home = fixture.home_team || {},
     away = fixture.away_team || {},

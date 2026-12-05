@@ -73,7 +73,7 @@ const PATTERNS = [
   ...["", "/absences", "/age-profile", "/passing", "/similar", "/squad", "/substitutions"].map((s) => `/api/teams/${ID.t}${s}`),
   `/api/nations/${ID.t}`, "/api/worldcup/matches/wc-2022-final",
 ];
-const LIVE = ["/live/config", `/live/matches/${ID.m}`];
+const LIVE = ["/live/config", "/live/scores", `/live/matches/${ID.m}`];
 
 /** Every exact route of the read API: the paths its route modules compare `path` to. */
 async function exactRoutes() {

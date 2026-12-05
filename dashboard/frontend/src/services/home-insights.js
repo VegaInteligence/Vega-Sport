@@ -28,6 +28,7 @@ export const TOP_FIVE_IDS = [
 ];
 /** The seven domestic leagues of the Top 7 Europe scope, in display order. */
 export const TOP_SEVEN_IDS = [...TOP_FIVE_IDS, "l_4QexZg", "l_4H43wr"];
+const TOP_TICKER_LEAGUES = new Set([...UEFA_IDS, ...TOP_SEVEN_IDS]);
 const PRESTIGE_IDS = new Set([...TOP_FIVE_IDS, ...UEFA_IDS]);
 const SHORT_NAMES = {
   l_4WFCIZ: "PL",
@@ -311,18 +312,37 @@ export function scoreboardTicker(
   }
   if (!byDay.size) return none;
   const heavier = (a, b) => (b.weight ?? 0) - (a.weight ?? 0);
+  const isTopLeague = (m) => TOP_TICKER_LEAGUES.has(leagueOf(m.fixture || m));
+  const isLocalTop = (m) => isLocal(m, leagues) && isTopLeague(m);
+  const isLiveTop = (m) => m.tick === "live" && isTopLeague(m);
+  const isFav = (m) => involvesFavourite(m, favourites);
   const rule = preferenceOrder({
-    favourite: (m) => involvesFavourite(m, favourites),
+    favourite: isFav,
     local: (m) => isLocal(m, leagues),
     weight: heavier,
     priority,
   });
-  const choice = (a, b) => rule(a, b) || a.time - b.time || String(a.id).localeCompare(String(b.id));
+  // PL-78 / P3-4: strict weak ordering (total preorder per day). On a live day under "location" priority:
+  // favourites -> local Top-7/UEFA -> live Top-7/UEFA -> local lower-tier (live or upcoming) -> rest,
+  // so neither live nor upcoming local tier-2 matches (e.g. Ligue 2) displace live Big-5/Top-7/UEFA matches.
+  const liveLocationTier = (m) =>
+    isFav(m) ? 0 : isLocalTop(m) ? 1 : isLiveTop(m) ? 2 : isLocal(m, leagues) ? 3 : 4;
+  const choiceForDay = (list) => {
+    const useLiveLocation = priority === "location" && list.some((m) => m.tick === "live");
+    if (!useLiveLocation) {
+      return (a, b) => rule(a, b) || a.time - b.time || String(a.id).localeCompare(String(b.id));
+    }
+    return (a, b) =>
+      liveLocationTier(a) - liveLocationTier(b) ||
+      heavier(a, b) ||
+      a.time - b.time ||
+      String(a.id).localeCompare(String(b.id));
+  };
   const shown = (a, b) =>
     Number(b.tick === "live") - Number(a.tick === "live") || a.time - b.time || heavier(a, b) || String(a.id).localeCompare(String(b.id));
   const days = new Map(past.map((d) => [d.day, { day: d.day, matches: [...d.matches] }]));
   for (const [day, list] of byDay) {
-    const picked = list.sort(choice).slice(0, 8).sort(shown);
+    const picked = list.sort(choiceForDay(list)).slice(0, 8).sort(shown);
     if (days.has(day)) days.get(day).matches.push(...picked);
     else days.set(day, { day, matches: picked });
   }

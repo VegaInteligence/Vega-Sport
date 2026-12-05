@@ -240,9 +240,31 @@ html[data-theme="light"] .calendar-page {
 :root .calendar-page .calendar-day-head {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
-  gap: 4px 12px;
+  align-items: center;
+  gap: 6px 12px;
   margin: 6px 2px -4px;
+}
+:root .calendar-page .calendar-live-filter {
+  margin-left: auto;
+  height: 28px;
+  padding: 0 11px;
+  font-size: var(--text-xs);
+  color: var(--calendar-live);
+  background: color-mix(in srgb, var(--calendar-live), transparent 88%);
+}
+:root .calendar-page .calendar-live-filter:hover {
+  background: color-mix(in srgb, var(--calendar-live), transparent 80%);
+}
+:root .calendar-page .calendar-live-filter.is-filled {
+  background: var(--calendar-live);
+  color: #fff;
+}
+:root .calendar-page .calendar-live-filter i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: calendar-pulse 1.6s ease-in-out infinite;
 }
 :root .calendar-page .calendar-day-head h2 {
   margin: 0;
@@ -397,13 +419,38 @@ html[data-theme="dark"]
   background: var(--calendar-live);
   animation: calendar-pulse 1.6s ease-in-out infinite;
 }
+:root .calendar-page .calendar-mid[data-state="live"][data-tone="pause"] {
+  background: color-mix(in srgb, var(--gold, #d9b45a), transparent 84%);
+  color: light-dark(var(--warning-ink, #7a5512), var(--gold, #d9b45a));
+}
+:root .calendar-page .calendar-mid[data-state="live"][data-tone="pause"] i {
+  background: var(--gold, #d9b45a);
+  animation: none;
+}
+:root .calendar-page .calendar-mid[data-state="live"][data-tone="stale"] {
+  background: var(--pill-quiet);
+  color: var(--muted);
+}
+:root .calendar-page .calendar-mid[data-state="live"][data-tone="stale"] i {
+  background: var(--muted);
+  animation: none;
+}
+:root .calendar-page .calendar-live-score {
+  font-weight: 700;
+}
+:root .calendar-page .calendar-live-clock {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  opacity: 0.88;
+}
 @keyframes calendar-pulse {
   50% {
     opacity: 0.35;
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  :root .calendar-page .calendar-mid[data-state="live"] i {
+  :root .calendar-page .calendar-mid[data-state="live"] i,
+  :root .calendar-page .calendar-live-filter i {
     animation: none;
   }
 }

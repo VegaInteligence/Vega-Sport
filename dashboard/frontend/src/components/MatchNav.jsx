@@ -14,12 +14,20 @@ import React, {
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useFootball } from "../hooks/FootballContext.jsx";
+import useLiveScores from "../hooks/useLiveScores.js";
 import { useResource } from "../services/resources.js";
+import { isLiveWindow } from "../services/live-client.js";
+import { liveTickState } from "../services/match-live.js";
+import {
+  PUBLICATION_UNAVAILABLE,
+  isExplicitPublication,
+} from "../services/publication-change.js";
 import {
   loadMatchNav,
   navPosition,
   navRounds,
   navSearch,
+  recoverMatchNavUnpinned,
 } from "../services/match-nav.js";
 import { number } from "../services/format.js";
 import { ClubCrest, Modal } from "./UI.jsx";
@@ -37,6 +45,8 @@ const instant = (m) => {
   const value = Date.parse(m.timeUtc || m.date || "");
   return Number.isFinite(value) ? new Date(value) : null;
 };
+const finished = (m) =>
+  ["finished", "abandoned", "awarded", "canceled", "postponed"].includes(m.status);
 const played = (m) =>
   m.status !== "not_started" && m.home.score != null && m.away.score != null;
 /** « 2 – 1 », or the kick-off time of a match to come. */
@@ -103,30 +113,56 @@ const roundTag = (group, t, td, locale) =>
     ? t("common.matchdayShort", { day: group.name })
     : localizeRoundLabel(group.label, td, locale);
 
-function Tile({ match, group, current, href }) {
+function Tile({ match, group, current, href, liveData = null, now = null }) {
   const { t, td, locale } = useI18n();
-  const score = played(match);
+  const isFinished = finished(match);
+  const coreScore = played(match);
+  // P2-15: only badge a tile live when the fixture is in_play or the live feed has moved past "scheduled"
+  // (never show a live dot at T-20m pre-kickoff), while letting live scores override stale in_play 0-0 core scores.
+  const hasFeedLive = Boolean(liveData && liveData.status !== "scheduled");
+  const showLive = !isFinished && (match.status === "in_play" || hasFeedLive);
+  const tick = showLive
+    ? liveTickState(liveData, { isLive: true, kickoffText: "", t, now })
+    : null;
+  const hasLiveScore = Boolean(tick?.scores);
+  const showScore = coreScore || hasLiveScore;
+  const sideScore = (side, idx) => (hasLiveScore ? tick.scores[idx] : coreScore ? side.score : null);
   return (
     <li>
       <Link
         className={s.tile}
         href={href(match)}
         data-match-tile={match.id}
+        data-live-tone={showLive && tick?.tone ? tick.tone : undefined}
         aria-current={current ? "page" : undefined}
         aria-label={describe(match, td, locale)}
         prefetch={false}
       >
         <small className={s.tileHead}>
-          {roundTag(group, t, td, locale)} · {day(match, locale)}
-          {!score && instant(match) && match.timeUtc
-            ? ` · ${result(match, locale)}`
-            : ""}
+          {roundTag(group, t, td, locale)}
+          {showLive && tick?.tone ? (
+            <>
+              {" · "}
+              <span className={s.tileLive} data-tone={tick.tone}>
+                {tick.showDot && <i aria-hidden="true" />}
+                {tick.clock}
+              </span>
+            </>
+          ) : (
+            <>
+              {" · "}
+              {day(match, locale)}
+              {!coreScore && instant(match) && match.timeUtc
+                ? ` · ${result(match, locale)}`
+                : ""}
+            </>
+          )}
         </small>
         {[match.home, match.away].map((side, i) => (
           <span key={i} className={s.tileSide}>
             <ClubCrest club={side} size={16} />
             <span className={s.tileName}>{side.name}</span>
-            {score && <strong className={s.score}>{number(side.score)}</strong>}
+            {showScore && <strong className={s.score}>{number(sideScore(side, i))}</strong>}
           </span>
         ))}
       </Link>
@@ -412,7 +448,40 @@ function windowOf(groups, id, around = 6) {
 function Thread({ groups, position, current, href }) {
   const { td } = useI18n();
   const strip = useRef(null);
+  const [now, setNow] = useState(() => Date.now());
   const tiles = useMemo(() => windowOf(groups, current), [groups, current]);
+  const liveTileIds = useMemo(
+    () =>
+      tiles
+        .filter(({ match }) => !finished(match) && isLiveWindow(match, now))
+        .map(({ match }) => match.id),
+    [tiles, now],
+  );
+  useEffect(() => {
+    if (liveTileIds.length) {
+      const id = window.setInterval(() => setNow(Date.now()), 30_000);
+      return () => window.clearInterval(id);
+    }
+    // P2-15 / R2-P2-13: evaluate against fresh Date.now() so schedule updates never schedule wakeup from a stale clock!
+    const curNow = Math.max(now, Date.now());
+    if (tiles.some(({ match }) => !finished(match) && isLiveWindow(match, curNow))) {
+      setNow(curNow);
+      return undefined;
+    }
+    let nextWake = Infinity;
+    for (const { match } of tiles) {
+      if (finished(match)) continue;
+      const ko = Date.parse(match.timeUtc || "");
+      if (!Number.isFinite(ko)) continue;
+      const openAt = ko - 30 * 60 * 1000;
+      if (openAt > curNow && openAt < nextWake) nextWake = openAt;
+    }
+    if (!Number.isFinite(nextWake)) return undefined;
+    const delay = Math.min(3_600_000, Math.max(1_000, nextWake - curNow));
+    const timer = window.setTimeout(() => setNow(Date.now()), delay);
+    return () => window.clearTimeout(timer);
+  }, [liveTileIds.length, tiles, now]);
+  const liveScores = useLiveScores(liveTileIds, liveTileIds.length > 0);
   // The current tile in the middle of the strip, without moving the page.
   useLayoutEffect(() => {
     const box = strip.current,
@@ -432,6 +501,8 @@ function Thread({ groups, position, current, href }) {
             group={group}
             current={match.id === current}
             href={href}
+            liveData={liveScores[match.id] || null}
+            now={now}
           />
         ))}
       </ol>
@@ -446,12 +517,52 @@ export default function MatchHead({ match, competition, back, logo, actions }) {
   const { t, td, locale } = useI18n();
   const league = match.leagueId || competition?.id || "";
   const season = match.season || "";
+  const pubVersion = f.manifest?.publicationVersion || "";
   const resource = useResource(
-    `match-nav:${league}:${season}:${f.manifest?.publicationVersion || ""}`,
+    `match-nav:${league}:${season}:${pubVersion}`,
     ({ signal }) => loadMatchNav(f, { league, season }, { signal }),
     Boolean(league && season && f.statusKnown),
   );
-  const groups = useMemo(() => navRounds(resource.value), [resource.value]);
+  // PL-75 / P3-1: when a mid-session 409 publication flip stalls loadMatchNav on manifest N,
+  // recover from unpinned /api/fixtures into local fallback state without mutating N caches.
+  // Keep fallback visible across pubVersion changes until the new resource resolves (or explicit pub / scope change).
+  const [fallback, setFallback] = useState(null);
+  useEffect(() => {
+    setFallback(null);
+  }, [league, season]);
+  useEffect(() => {
+    if (resource.value || isExplicitPublication(pubVersion)) setFallback(null);
+  }, [resource.value, pubVersion]);
+  const needsRecovery = Boolean(
+    league &&
+      season &&
+      !resource.value &&
+      resource.error === PUBLICATION_UNAVAILABLE &&
+      !isExplicitPublication(pubVersion),
+  );
+  useEffect(() => {
+    if (!needsRecovery) return;
+    const ac = new AbortController();
+    let retryTimer = null;
+    const attempt = (retriesLeft) => {
+      recoverMatchNavUnpinned({ league, season }, { signal: ac.signal })
+        .then((data) => {
+          if (!ac.signal.aborted && data?.matches?.length) setFallback(data);
+        })
+        .catch(() => {
+          if (!ac.signal.aborted && retriesLeft > 0) {
+            retryTimer = window.setTimeout(() => attempt(retriesLeft - 1), 2_000);
+          }
+        });
+    };
+    attempt(1);
+    return () => {
+      ac.abort();
+      if (retryTimer != null) window.clearTimeout(retryTimer);
+    };
+  }, [needsRecovery, league, season]);
+  const navData = resource.value || fallback;
+  const groups = useMemo(() => navRounds(navData), [navData]);
   const position = useMemo(
     () => navPosition(groups, match.id),
     [groups, match.id],
@@ -477,7 +588,7 @@ export default function MatchHead({ match, competition, back, logo, actions }) {
     </>
   );
   const loading =
-    Boolean(league && season) && resource.loading && !resource.value;
+    Boolean(league && season) && resource.loading && !navData;
   return (
     <div className="match-head">
       <div className={s.top}>

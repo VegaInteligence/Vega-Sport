@@ -105,13 +105,13 @@ function Shootout({ shootout, match }) {
  * carried on with them, and the feed's team statistics. `live`: the state of
  * hooks/useLiveMatch.js (the page reads it once, for its scoreboard too).
  */
-export default function MatchLive({ match, live }) {
+export default function MatchLive({ match, live, now = null, minMinute = null }) {
   const { t, td } = useI18n();
   const names = useLineupNames(match);
   const feed = useMemo(() => liveFeed(live, match, names), [live, match, names]);
   const stats = liveStatRows(live, match);
   const shootout = liveShootout(live, match, names);
-  const status = localizeLiveStatus(liveStatus(live), t, td);
+  const status = localizeLiveStatus(liveStatus(live, now, { minMinute }), t, td);
   if (!status) return null;
   return (
     <div className={s.live} data-live-view="">

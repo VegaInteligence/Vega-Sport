@@ -395,6 +395,7 @@ export function localizeLiveStatus(status, t, td) {
     "Mi-temps": td("match.live.halfTime"),
     "En direct · Tirs au but": td("match.live.liveShootout"),
     "En direct": t("common.live"),
+    "Fil en pause": td("match.live.feedPaused"),
   };
   const clockMap = {
     Terminé: t("common.finished"),
@@ -406,6 +407,8 @@ export function localizeLiveStatus(status, t, td) {
   let label = labelMap[status.label] || status.label;
   if (/^En direct · /.test(status.label) && !labelMap[status.label]) {
     label = td("match.live.liveClock", { clock: status.label.replace(/^En direct · /, "") });
+  } else if (/^Fil en pause · /.test(status.label) && !labelMap[status.label]) {
+    label = td("match.live.feedPausedClock", { clock: status.label.replace(/^Fil en pause · /, "") });
   }
   return {
     ...status,

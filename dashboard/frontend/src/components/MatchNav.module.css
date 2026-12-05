@@ -153,7 +153,41 @@ a.step:focus-visible,
   color: var(--pill-ink);
 }
 .tile[aria-current="page"] .tileHead {
-  opacity: 0.6;
+  opacity: 0.72;
+}
+.tileLive {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.tileLive[data-tone="live"] {
+  color: var(--live, light-dark(#d93025, #ff6b61));
+}
+.tileLive[data-tone="pause"] {
+  color: light-dark(var(--warning-ink, #7a5512), var(--gold, #d9b45a));
+}
+.tileLive[data-tone="stale"] {
+  color: var(--muted);
+}
+.tileLive i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.tileLive[data-tone="live"] i {
+  animation: tileBeat 1.6s ease-in-out infinite;
+}
+.tile[aria-current="page"] .tileLive {
+  color: var(--pill-ink);
+}
+@keyframes tileBeat {
+  50% {
+    opacity: 0.35;
+  }
 }
 .tileSide {
   display: flex;
@@ -568,6 +602,9 @@ button.center:active {
   .roundStep,
   .row {
     transition: none;
+  }
+  .tileLive[data-tone="live"] i {
+    animation: none;
   }
 }
 

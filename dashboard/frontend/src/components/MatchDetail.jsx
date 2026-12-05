@@ -45,7 +45,13 @@ import MatchLineups from "./MatchLineups.jsx";
 import MatchPlayersBoard, { MatchLeaders } from "./MatchPlayersBoard.jsx";
 import MatchAnalyses from "./MatchAnalyses.jsx";
 import MatchLive from "./MatchLive.jsx";
-import { liveRunning, liveShootout, liveStatus } from "../services/match-live.js";
+import {
+  effectiveLiveMinute,
+  liveMatchViews,
+  liveRunning,
+  liveShootout,
+  liveStatus,
+} from "../services/match-live.js";
 import { LINEUPS_WATCH, lineupsBeforeKickoff, teamStatsFlagged } from "../services/match-tabs.js";
 import { periodShort } from "./PlayerMetrics.jsx";
 import { number, isNumber } from "../services/format.js";
@@ -191,39 +197,49 @@ function MatchStatistics({ match }) {
 const liveView = ["live", "match.tab.live", "activity"];
 // Before kick-off, only what exists before a match: its context first, then the (probable) line-ups and the table.
 const upcomingViews = ["context", "lineups", "standings"].map((key) => views.find(([k]) => k === key));
-// While it runs, the Direct view comes first; the Résumé keeps its charts, its shots and its grades.
-const runningViews = [liveView, ...views];
 function MatchViewTabs({ view, onChange, panelId, views }) {
   const { td } = useI18n();
   const refs = useRef([]);
+  const stripRef = useRef(null);
+  const [overflowRight, setOverflowRight] = useState(false);
   useEffect(() => {
-    const active = refs.current[views.findIndex(([key]) => key === view)];
-    const strip = active?.parentElement;
+    const strip = stripRef.current;
     if (!strip) return;
+    const syncOverflow = () => {
+      setOverflowRight(strip.scrollWidth - strip.clientWidth - strip.scrollLeft > 4);
+    };
+    const active = refs.current[views.findIndex(([key]) => key === view)];
     const reveal = () => {
-      const bounds = strip.getBoundingClientRect();
-      const button = active.getBoundingClientRect();
-      const left = bounds.left + strip.clientLeft;
-      const right = left + strip.clientWidth;
-      if (button.left < left) strip.scrollLeft -= left - button.left + 8;
-      else if (button.right > right)
-        strip.scrollLeft += button.right - right + 8;
+      if (active) {
+        const bounds = strip.getBoundingClientRect();
+        const button = active.getBoundingClientRect();
+        const left = bounds.left + strip.clientLeft;
+        const right = left + strip.clientWidth;
+        if (button.left < left) strip.scrollLeft -= left - button.left + 8;
+        else if (button.right > right)
+          strip.scrollLeft += button.right - right + 8;
+      }
+      syncOverflow();
     };
     reveal();
     const observer =
       typeof ResizeObserver === "undefined" ? null : new ResizeObserver(reveal);
     observer?.observe(strip);
+    strip.addEventListener("scroll", syncOverflow, { passive: true });
     window.addEventListener("resize", reveal);
     return () => {
       observer?.disconnect();
+      strip.removeEventListener("scroll", syncOverflow);
       window.removeEventListener("resize", reveal);
     };
   }, [view, views]);
   return (
     <div
+      ref={stripRef}
       className="match-view-tabs"
       role="tablist"
       aria-label={td("match.tabsAria")}
+      data-overflow-right={overflowRight || undefined}
     >
       {views.map(([key, labelKey, icon], i) => (
         <button
@@ -422,25 +438,47 @@ export default function MatchDetail({ match }) {
   const [now, setNow] = useState(() => Date.now());
   const beforeKickoff = lineupsBeforeKickoff(match, now);
   const liveWindow = isLiveWindow(match, now);
-  const watchClock = beforeKickoff || liveWindow || requestedView === "lineups";
+  // Live: the feed's minute and score until PitchAPI has the score, then core's.
+  const live = useLiveMatch(match.id, liveWindow);
+  const running = liveRunning(live);
+  const watchClock = beforeKickoff || liveWindow || running || requestedView === "lineups";
+  const clockEvery = running ? 15_000 : LINEUPS_WATCH.every;
   useEffect(() => {
     if (!watchClock) return;
     const update = () => setNow(Date.now());
     update();
-    const timer = setInterval(update, LINEUPS_WATCH.every);
+    const timer = setInterval(update, clockEvery);
     document.addEventListener("visibilitychange", update);
     return () => {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", update);
     };
-  }, [watchClock]);
-  // Live: the feed's minute and score until PitchAPI has the score, then core's.
-  const live = useLiveMatch(match.id, liveWindow);
-  const running = liveRunning(live);
+  }, [watchClock, clockEvery]);
+  // PL-73: monotonic Anchor+Tick clock floor scoped to (match.id, period) while in_play.
+  const [minFloor, setMinFloor] = useState({ key: "", minute: null });
+  const floorKey = live?.status === "in_play" ? `${match.id}:${live.period || ""}` : "";
+  const activeMinFloor = floorKey && minFloor.key === floorKey ? minFloor.minute : null;
+  const effClock = useMemo(
+    () => effectiveLiveMinute(live, now, { minMinute: activeMinFloor }),
+    [live, now, activeMinFloor],
+  );
+  useEffect(() => {
+    if (!floorKey || !Number.isInteger(effClock.minute)) return;
+    setMinFloor((prev) =>
+      prev.key === floorKey && prev.minute != null && prev.minute >= effClock.minute
+        ? prev
+        : { key: floorKey, minute: effClock.minute },
+    );
+  }, [floorKey, effClock.minute]);
   const liveStarted = live?.status && live.status !== "scheduled";
   const upcoming = beforeKickoff && !liveStarted;
-  const tabs = running ? runningViews : upcoming ? upcomingViews : views;
-  const defaultView = running ? "live" : upcoming ? "context" : "overview";
+  const inPlayNoCore = !running && !upcoming && match.status === "in_play";
+  const liveTabs = useMemo(
+    () => (running || inPlayNoCore ? liveMatchViews(live, match, liveView, views) : null),
+    [running, inPlayNoCore, live, match],
+  );
+  const tabs = running ? liveTabs : inPlayNoCore ? liveTabs.slice(1) : upcoming ? upcomingViews : views;
+  const defaultView = running ? "live" : upcoming ? "context" : inPlayNoCore ? "lineups" : "overview";
   const view = tabs.some(([key]) => key === requestedView) ? requestedView : defaultView;
   const selectView = (value) => {
     const url = new URL(window.location.href);
@@ -448,7 +486,7 @@ export default function MatchDetail({ match }) {
     else url.searchParams.set("view", value);
     window.history.replaceState(null, "", url.pathname + url.search);
   };
-  const grades = useMatchGrades(match.id, view === "overview");
+  const grades = useMatchGrades(match.id, view === "overview" && !running && !inPlayNoCore);
   const players = useMemo(
     () =>
       f.data.appearances
@@ -465,11 +503,23 @@ export default function MatchDetail({ match }) {
   const competition = f.allCompetitions.find((c) => c.id === match.leagueId);
   const homeName = match.home.name ?? td("match.teamUnknown");
   const awayName = match.away.name ?? td("match.teamUnknown");
-  const liveScore = running ? live.score : null;
+  const liveScore = running
+    ? live.score
+    : match.status !== "finished" &&
+        live?.status === "finished" &&
+        live.families?.score === "core" &&
+        live.score?.home != null &&
+        live.score?.away != null
+      ? live.score
+      : null;
   const liveEvents = liveScore ? liveTimeline(live) : [];
   const liveStats =
     live && live.status !== "scheduled" ? liveTeamStats(live, match) : null;
-  const liveState = localizeLiveStatus(liveStatus(live), t, td);
+  const liveState = localizeLiveStatus(
+    liveStatus(live, now, { minMinute: activeMinFloor }),
+    t,
+    td,
+  );
   const shootout = running ? liveShootout(live, match) : null;
   // How a finished match went past the 90th, from the read the chart shares (/api/forecasts/live):
   // the summary does not say it.
@@ -584,14 +634,21 @@ export default function MatchDetail({ match }) {
               <strong>{homeName}</strong>
               <span>
                 {t("filters.venue.home")}
-                {match.home.formation ? ` · ${match.home.formation}` : ""}
+                {match.home.formation ? (
+                  <>
+                    {" · "}
+                    <em className="scoreboard-formation">{match.home.formation}</em>
+                  </>
+                ) : (
+                  ""
+                )}
                 {standing(match.home)}
               </span>
             </div>
           </Link>
           <div className="scoreboard-center">
             <span
-              className={`match-status${match.status === "finished" ? " is-finished" : ""}${liveState?.tone === "live" ? " is-live" : ""}`}
+              className={`match-status${match.status === "finished" ? " is-finished" : ""}${liveState?.tone === "live" ? " is-live" : ""}${liveState?.tone === "pause" ? " is-pause" : ""}${liveState?.tone === "stale" ? " is-stale" : ""}`}
             >
               <span />
               {status}
@@ -637,7 +694,14 @@ export default function MatchDetail({ match }) {
               <strong>{awayName}</strong>
               <span>
                 {t("filters.venue.away")}
-                {match.away.formation ? ` · ${match.away.formation}` : ""}
+                {match.away.formation ? (
+                  <>
+                    {" · "}
+                    <em className="scoreboard-formation">{match.away.formation}</em>
+                  </>
+                ) : (
+                  ""
+                )}
                 {standing(match.away)}
               </span>
             </div>
@@ -662,7 +726,7 @@ export default function MatchDetail({ match }) {
             <Suspense fallback={null}>
               <PreviewStrip match={match} />
             </Suspense>
-          ) : (
+          ) : running || inPlayNoCore ? null : (
             <MatchKpis match={match} />
           )
         )}
@@ -685,7 +749,14 @@ export default function MatchDetail({ match }) {
         role="tabpanel"
         aria-labelledby={`${panelId}-${view}`}
       >
-        {view === "live" && <MatchLive match={match} live={live} />}
+        {view === "live" && (
+          <MatchLive
+            match={match}
+            live={live}
+            now={now}
+            minMinute={activeMinFloor}
+          />
+        )}
         {view === "overview" && (
           <div className="match-overview-grid">
             {/* The finished match's best grade and three leaders open its Résumé (FAILURE_MODES § 63). */}
@@ -746,9 +817,13 @@ export default function MatchDetail({ match }) {
               match={match}
               before={upcoming}
               now={now}
+              live={live}
             />
             {!upcoming && <MatchAbsences match={match} started />}
-            {!upcoming && (
+            {!upcoming &&
+              (!running && !inPlayNoCore ||
+                (live?.families?.events === "core" && live?.families?.stats === "core") ||
+                match.status === "finished") && (
               <MatchPlayersBoard key={`${match.id}:players`} match={match} />
             )}
           </div>

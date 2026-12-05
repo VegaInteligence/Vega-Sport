@@ -10,7 +10,9 @@ import { useSearchParams } from "next/navigation";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import useFavourites from "../hooks/useFavourites.js";
+import useLiveScores from "../hooks/useLiveScores.js";
 import { recordPreselectionChange } from "../hooks/usePreselect.js";
+import { liveTickState } from "../services/match-live.js";
 import { useResource } from "../services/resources.js";
 import { competitionIndex, fixtureCompetition } from "../services/competition-identity.js";
 import { orderedCompetitions } from "../services/competition-selector.js";
@@ -211,19 +213,23 @@ const OFF_KEYS = {
   canceled: "calendar.canceled",
   abandoned: "calendar.abandoned",
 };
-function Row({ entry, now, day, favourite }) {
+function Row({ entry, now, day, favourite, liveData = null }) {
   const f = useFootball(),
     { t } = useI18n(),
     { fixture, kickoff } = entry,
     state = fixtureState(fixture, kickoff, now);
   const home = fixture.home_team || {},
     away = fixture.away_team || {};
-  const sh = fixture.score_home,
-    sa = fixture.score_away,
+  const hour = kickoff === null ? t("calendar.tbd") : kickoffFormatter.format(kickoff);
+  const tick = state === "live" ? liveTickState(liveData, { isLive: true, kickoffText: hour, t, now }) : null;
+  const liveOver = Boolean(tick?.isOver);
+  const liveAbandoned = state === "live" && tick?.tone === "over" && !liveOver;
+  const sh = liveOver && tick.scores ? tick.scores[0] : fixture.score_home,
+    sa = liveOver && tick.scores ? tick.scores[1] : fixture.score_away,
     ph = fixture.score_penalty_home,
     pa = fixture.score_penalty_away;
-  const scored = state === "over" && Number.isFinite(sh) && Number.isFinite(sa);
-  const penalties = scored && sh === sa && Number.isFinite(ph) && Number.isFinite(pa);
+  const scored = (state === "over" || liveOver) && Number.isFinite(sh) && Number.isFinite(sa);
+  const penalties = state === "over" && scored && sh === sa && Number.isFinite(ph) && Number.isFinite(pa);
   const winner = !scored
     ? null
     : sh !== sa
@@ -235,7 +241,6 @@ function Row({ entry, now, day, favourite }) {
           ? "home"
           : "away"
         : null;
-  const hour = kickoff === null ? t("calendar.tbd") : kickoffFormatter.format(kickoff);
   const team = (side, info) => (
     <span
       className={`calendar-team is-${side}${winner === side ? " is-win" : ""}${scored && winner && winner !== side ? " is-lost" : ""}`}
@@ -245,10 +250,12 @@ function Row({ entry, now, day, favourite }) {
     </span>
   );
   const penText = penalties ? t("calendar.penalties", { home: ph, away: pa }) : undefined;
+  const rowState = liveOver ? "over" : liveAbandoned ? "off" : state;
   return (
     <Link
       className={`calendar-row${favourite ? " is-favourite" : ""}`}
-      data-state={state}
+      data-state={rowState}
+      data-live-tone={rowState === "live" ? tick?.tone || undefined : undefined}
       data-fixture-id={fixture.id}
       prefetch={false}
       href={f.href("/matchs/", {
@@ -260,18 +267,25 @@ function Row({ entry, now, day, favourite }) {
       })}
     >
       {team("home", home)}
-      {state === "live" ? (
-        <strong className="calendar-mid" data-state="live">
-          <i aria-hidden="true" />
-          {t("common.live")}
+      {rowState === "live" ? (
+        <strong className="calendar-mid" data-state="live" data-tone={tick?.tone || "live"}>
+          {tick?.showDot && <i aria-hidden="true" />}
+          {tick?.scores ? (
+            <>
+              <span className="calendar-live-score">{`${tick.scores[0]} – ${tick.scores[1]}`}</span>
+              <span className="calendar-live-clock">{tick.clock}</span>
+            </>
+          ) : (
+            tick?.clock || t("common.live")
+          )}
         </strong>
       ) : scored ? (
         <strong className="calendar-mid" data-state="over" title={penText}>
           {`${sh} – ${sa}`}
         </strong>
-      ) : state === "off" ? (
+      ) : rowState === "off" ? (
         <strong className="calendar-mid" data-state="off">
-          {OFF_KEYS[fixture.status] ? t(OFF_KEYS[fixture.status]) : ""}
+          {liveAbandoned ? tick.clock : OFF_KEYS[fixture.status] ? t(OFF_KEYS[fixture.status]) : ""}
         </strong>
       ) : (
         <strong className="calendar-mid" data-state={state}>
@@ -289,7 +303,7 @@ function Row({ entry, now, day, favourite }) {
   );
 }
 
-function DayCard({ entries, now, day }) {
+function DayCard({ entries, now, day, liveScores = null, isEntryLive = null }) {
   const f = useFootball(),
     { lang, t } = useI18n(),
     favouriteClubs = useFavourites().clubs;
@@ -304,9 +318,10 @@ function DayCard({ entries, now, day }) {
       groupByCompetition(entries, {
         followed,
         favourite: (fixture) => involvesFavourite(fixture, favouriteClubs),
+        hasLive: isEntryLive || undefined,
         name: (id) => index.get(id)?.name || id,
       }),
-    [entries, followed, favouriteClubs, index],
+    [entries, followed, favouriteClubs, isEntryLive, index],
   );
   const roundOrdinal = (r) =>
     ["en", "es", "nl"].includes(lang) ? r : formatOrdinal(Number(r), lang);
@@ -339,7 +354,14 @@ function DayCard({ entries, now, day }) {
             </header>
             <div className="calendar-rows">
               {list.map((entry) => (
-                <Row key={entry.fixture.id} entry={entry} now={now} day={day} favourite={favourite(entry.fixture)} />
+                <Row
+                  key={entry.fixture.id}
+                  entry={entry}
+                  now={now}
+                  day={day}
+                  favourite={favourite(entry.fixture)}
+                  liveData={liveScores?.[entry.fixture.id] || null}
+                />
               ))}
             </div>
           </div>
@@ -454,6 +476,26 @@ export default function CalendarPage({ saved = false }) {
     setClockActive(hasLiveWindow);
     setClockWakeAt(nextWakeAt);
   }, [hasLiveWindow, nextWakeAt]);
+  const [liveOnly, setLiveOnly] = useState(false);
+  useEffect(() => {
+    setLiveOnly(false);
+  }, [day]);
+  const liveCandidateIds = useMemo(
+    () =>
+      (entries || [])
+        .filter((e) => fixtureState(e.fixture, e.kickoff, now) === "live" || e.fixture.status === "in_play")
+        .map((e) => e.fixture.id),
+    [entries, now],
+  );
+  const liveScores = useLiveScores(liveCandidateIds, !saved && liveCandidateIds.length > 0);
+  const isEntryLive = useMemo(
+    () => (entry) => {
+      if (fixtureState(entry.fixture, entry.kickoff, now) !== "live") return false;
+      const ld = liveScores[entry.fixture.id];
+      return ld?.status !== "finished" && ld?.status !== "abandoned";
+    },
+    [now, liveScores],
+  );
   const again = () => {
     setAttempt((n) => n + 1);
     void Promise.resolve(f.refreshManifest?.()).catch(() => {});
@@ -526,9 +568,14 @@ export default function CalendarPage({ saved = false }) {
       </Empty>
     );
   } else {
-    const states = entries.map((e) => fixtureState(e.fixture, e.kickoff, now));
-    const live = states.filter((s) => s === "live").length,
-      over = states.filter((s) => s === "over").length;
+    const liveEntries = entries.filter(isEntryLive);
+    const live = liveEntries.length;
+    const over = entries.filter((e) => {
+      const st = fixtureState(e.fixture, e.kickoff, now);
+      return st === "over" || (st === "live" && liveScores[e.fixture.id]?.status === "finished");
+    }).length;
+    const activeLiveOnly = liveOnly && live > 0;
+    const displayedEntries = activeLiveOnly ? liveEntries : entries;
     body = (
       <>
         <div className="calendar-day-head">
@@ -543,6 +590,18 @@ export default function CalendarPage({ saved = false }) {
             {over && over < entries.length ? ` · ${t(pluralKey("calendar.finishedCount", over), { count: over })}` : ""}
             {` · ${t("calendar.parisTime")}`}
           </span>
+          {live > 0 && (
+            <button
+              type="button"
+              className={`calendar-pill calendar-live-filter${activeLiveOnly ? " is-filled" : ""}`}
+              aria-pressed={activeLiveOnly}
+              data-live-filter=""
+              onClick={() => setLiveOnly((v) => !v)}
+            >
+              <i aria-hidden="true" />
+              {`${t("common.live")} (${live})`}
+            </button>
+          )}
         </div>
         {unsettled && (
           <p role="status" className="calendar-notice">
@@ -557,7 +616,15 @@ export default function CalendarPage({ saved = false }) {
             {t("calendar.tooManyMatches")}
           </p>
         )}
-        {entries.length > 0 && <DayCard entries={entries} now={now} day={day} />}
+        {displayedEntries.length > 0 && (
+          <DayCard
+            entries={displayedEntries}
+            now={now}
+            day={day}
+            liveScores={liveScores}
+            isEntryLive={isEntryLive}
+          />
+        )}
       </>
     );
   }

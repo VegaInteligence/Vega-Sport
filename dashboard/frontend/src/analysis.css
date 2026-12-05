@@ -1090,6 +1090,10 @@ select optgroup {
   color: var(--muted);
   font-size: var(--text-sm);
 }
+.scoreboard-formation {
+  font-style: normal;
+  white-space: nowrap;
+}
 .scoreboard-away {
   flex-direction: row-reverse;
 }
@@ -1200,6 +1204,14 @@ select optgroup {
   background: light-dark(#d93025, #ff6b61);
   animation: live-beat 1.6s ease-in-out infinite;
 }
+.match-status.is-pause > span {
+  background: var(--gold);
+  animation: none;
+}
+.match-status.is-stale > span {
+  background: var(--muted);
+  animation: none;
+}
 @keyframes live-beat {
   0%,
   100% {
@@ -1294,6 +1306,9 @@ select optgroup {
 }
 .match-view-tabs::-webkit-scrollbar {
   display: none;
+}
+.match-view-tabs[data-overflow-right] {
+  mask-image: linear-gradient(90deg, #000 calc(100% - 24px), transparent);
 }
 .match-view-tabs button {
   position: relative;
@@ -2241,7 +2256,13 @@ select optgroup {
   .scoreboard-score .scoreboard-upcoming {
     font-size: 24px;
   }
+  .scoreboard-center {
+    max-width: 148px;
+  }
   .match-status {
+    flex-wrap: wrap;
+    justify-content: center;
+    text-align: center;
     font-size: var(--text-2xs);
   }
   .match-kpis {

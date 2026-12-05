@@ -63,6 +63,7 @@ LEASE = timedelta(seconds=60)  # renewed every 20 s on a fresh clock
 LEASE_RENEW_INTERVAL = 20.0
 TRACK_INTERVAL = 60.0
 STATE_REFRESH_INTERVAL = 60.0
+DETAIL_VIEWS_REFRESH_INTERVAL = 15.0
 SCHEDULE_CHECK_INTERVAL = 30.0
 ROLLOVER_GRACE_DEFAULT = 240.0
 ROLLOVER_READY_POLL_SECONDS = 2.0
@@ -76,9 +77,10 @@ PLAYER_NEG_TTL = 120.0  # 2 minutes
 DB_RECONNECT_MAX_SECONDS = 600.0
 
 STATE_FIELDS = ("status", "minute", "minute_added", "period", "home_score", "away_score")
-EVENT_FIELDS = ("event_type", "minute", "minute_added", "period", "team_id", "player_id", "related_player_id", "player_name", "is_cancelled")
-PUBLIC_EVENT_FIELDS = ("seq", "revision", "event_type", "minute", "minute_added", "period", "team_id", "player_id", "related_player_id", "player_name", "is_cancelled")
+EVENT_FIELDS = ("event_type", "minute", "minute_added", "period", "team_id", "player_id", "related_player_id", "player_name", "related_player_name", "is_cancelled")
+PUBLIC_EVENT_FIELDS = ("seq", "revision", "event_type", "minute", "minute_added", "period", "team_id", "player_id", "related_player_id", "player_name", "related_player_name", "is_cancelled")
 PUBLIC_STAT_FIELDS = ("team_id", "revision", *TEAM_STATS)
+_MAJOR_EVENT_TYPES = frozenset(("goal", "own_goal", "penalty_goal", "missed_penalty", "red_card", "var"))
 _WATERMARK_NEWEST_KEYS = ("last_fetched_at", "last_fresh_at", "last_live_contact_at", "last_contact_at", "last_polled_at", "last_stream_open_at")
 _CONTACT_ONLY_WATERMARKS = frozenset(("last_contact_at", "last_live_contact_at"))
 CONTACT_WATERMARK_THROTTLE_SECONDS = 15.0
@@ -93,6 +95,9 @@ _META_CACHE_KEYS = (
     "competition_kind",
     "competition_country",
     "competition_key",
+    "last_major_event_at",
+    "half_time_since",
+    "detail_viewed_at",
 )
 _DEFAULT_PLAYER = player
 
@@ -437,6 +442,8 @@ class Ingestor:
         self._handoff_next_check = {}  # match -> datetime for P2-13 settled-match throttling
         self._last_lease_at = None
         self._last_state_refresh = None
+        self._last_views_refresh = None
+        self._detail_views = {}  # match -> detail_viewed_at epoch seconds from view#* sentinels (PL-64 / PL-71)
         self._last_track_at = None
         self._has_ingestor_lease = False
         self._leased_matches = set()
@@ -462,6 +469,8 @@ class Ingestor:
         self._last_contact_persisted_at.clear()
         self._last_live_contact_persisted_at.clear()
         self._last_state_refresh = None
+        self._last_views_refresh = None
+        self._detail_views.clear()
         self._last_track_at = None
 
     def _evict_match(self, match):
@@ -681,14 +690,46 @@ class Ingestor:
         self._has_ingestor_lease = True
         return True
 
+    def _apply_detail_views_to_cache(self):
+        for m, st in self._states_cache.items():
+            viewed = self._detail_views.get(m)
+            if viewed is not None:
+                cur = st.get("detail_viewed_at")
+                if not isinstance(cur, (int, float)) or isinstance(cur, bool) or float(viewed) > float(cur):
+                    st["detail_viewed_at"] = viewed
+
+    def _refresh_detail_views(self, now):
+        if not self._states_cache:
+            return
+        fn = getattr(self.store, "detail_views", None)
+        if fn is None:
+            return
+        if self._last_views_refresh is not None and (now - self._last_views_refresh).total_seconds() < DETAIL_VIEWS_REFRESH_INTERVAL:
+            self._apply_detail_views_to_cache()
+            return
+        try:
+            self._detail_views = dict(fn(now=now.timestamp()) or {})
+            self._last_views_refresh = now
+            self._apply_detail_views_to_cache()
+        except Exception as err:
+            self.log(f"live provider={self.adapter.name} outcome=detail_views_refresh_error error={type(err).__name__}")
+
     def _get_states(self, now, *, force=False):
         if force or self._last_state_refresh is None or (now - self._last_state_refresh).total_seconds() >= self.state_refresh_interval:
-            loaded = list(self.store.states())
+            both = getattr(self.store, "states_and_views", None)
+            if both is not None:
+                loaded, views = both(now=now.timestamp())
+                loaded = list(loaded)
+                self._detail_views = dict(views or {})
+                self._last_views_refresh = now
+            else:
+                loaded = list(self.store.states())
             prev_cache = self._states_cache
             self._states_cache = {
                 s["match"]: _merge_state_cache(s, prev_cache.get(s["match"]))
                 for s in loaded
             }
+            self._apply_detail_views_to_cache()
             self._last_state_refresh = now
         return list(self._states_cache.values())
 
@@ -1219,6 +1260,9 @@ class Ingestor:
                     candidate["kickoff_at"] = _iso(new_kickoff)
                     new_expiry = int(handoff.expiry(new_kickoff).timestamp())
                     candidate["expires_at"] = new_expiry
+                    clear_503 = getattr(self.adapter, "clear_503_backoff", None)
+                    if clear_503 is not None and candidate.get("provider_match"):
+                        clear_503(candidate["provider_match"])
                     changed = True
 
                 if changed and not candidate.get("staging") and not self._should_stop(now):
@@ -1394,6 +1438,9 @@ class Ingestor:
         if prof_fn is not None:
             prof = prof_fn(active_states, now, needs_polling_fn=self._needs_polling)
             extra = {"n_probes": prof["n_probes"], "reserved_rpm": prof["reserved_rpm"]}
+            for k in ("hot_cadence", "warm_cadence", "cold_cadence"):
+                if k in prof:
+                    extra[k] = prof[k]
             return prof["active_in_play"], prof["probe_overhead"], extra, prof["reserved_rpm"]
         active_in_play = sum(
             1 for s in active_states
@@ -1443,6 +1490,7 @@ class Ingestor:
                 tracked_this_round = True
 
         # Refresh active view from cache (track() may have added, rotated, or deleted items).
+        self._refresh_detail_views(self.clock())
         states = list(self._states_cache.values())
         busy = False
         # PL-44 (P1-8): refresh clock right before _sync_streams so RPM & UTC day are never evaluated on stale step() time.
@@ -1487,9 +1535,11 @@ class Ingestor:
                 if self._needs_polling(state, now):
                     busy = True
                     if self._adapter_poll_due(state, now, active_in_play=active_in_play, probe_overhead=probe_overhead, **workload_extra):
-                        fresh_state = self._prepare_dispatch(state)
-                        if fresh_state is not None:
-                            due_items.append(fresh_state)
+                        has_cap = getattr(self.adapter, "has_rest_capacity", None)
+                        if has_cap is None or has_cap(now, state=state, reserved_rpm=reserved_rpm):
+                            fresh_state = self._prepare_dispatch(state)
+                            if fresh_state is not None:
+                                due_items.append(fresh_state)
                 else:
                     # If span expired naturally without terminal status, mark forced_finish=True before hand_over.
                     if (
@@ -2083,6 +2133,7 @@ class Ingestor:
                 "player_id": resolved_players.get(event.player_key),
                 "related_player_id": resolved_players.get(event.related_player_key),
                 "player_name": event.player_name,
+                "related_player_name": getattr(event, "related_player_name", None),
                 "is_cancelled": event.is_cancelled,
             }
             known = stored.get(event.provider_event_id)
@@ -2160,6 +2211,7 @@ class Ingestor:
                     "player_id": resolved_players.get(ev.player_key),
                     "related_player_id": resolved_players.get(ev.related_player_key),
                     "player_name": ev.player_name,
+                    "related_player_name": getattr(ev, "related_player_name", None),
                     "is_cancelled": False,
                     "unclassified_penalty": bool(getattr(ev, "unclassified_penalty", False)),
                 }
@@ -2379,6 +2431,13 @@ class Ingestor:
             if inc["_idx"] in matched_inc:
                 st = matched_inc[inc["_idx"]]
                 self._absence_frames.pop((match, st["seq"]), None)
+                # Astra P2-16 / R2-P2-14: preserve known player/assist identity & names when a partial replay omits them.
+                if values.get("player_name") is None and st.get("player_name") is not None and values.get("player_id") == st.get("player_id"):
+                    values["player_name"] = st["player_name"]
+                if values.get("related_player_id") is None and values.get("related_player_name") is None and st.get("related_player_id") is not None:
+                    values["related_player_id"] = st["related_player_id"]
+                if values.get("related_player_name") is None and st.get("related_player_name") is not None and values.get("related_player_id") == st.get("related_player_id"):
+                    values["related_player_name"] = st["related_player_name"]
                 if all(st.get(k) == v for k, v in values.items()) and st.get("expires_at") == state["expires_at"] and not st.get("removed"):
                     continue
                 seq = st["seq"]
@@ -2685,6 +2744,40 @@ class Ingestor:
             candidate.pop("finished_at", None)
         elif eff_status == "finished" and not candidate.get("finished_at"):
             candidate["finished_at"] = _iso(now)
+        # PL-65 & PL-66 & R2-P2-9: persist half_time_since across rollovers, resetting on a distinct break (e.g. extra-time HT)!
+        if eff_status == "half_time":
+            prev_min = state.get("minute") or 0
+            new_min = eff_minute or 0
+            distinct_break = (
+                state.get("status") != "half_time"
+                or (snap.period and state.get("period") and snap.period != state.get("period"))
+                or (new_min >= 95 and prev_min < 95)
+            )
+            candidate["half_time_since"] = _iso(now) if distinct_break else (state.get("half_time_since") or _iso(now))
+        else:
+            candidate.pop("half_time_since", None)
+        prev_home = prev_state_copy.get("home_score")
+        prev_away = prev_state_copy.get("away_score")
+        score_changed = (
+            (eff_home is not None and prev_home is not None and eff_home != prev_home)
+            or (eff_away is not None and prev_away is not None and eff_away != prev_away)
+            or (prev_home is None and eff_home is not None and eff_home > 0)
+            or (prev_away is None and eff_away is not None and eff_away > 0)
+        )
+        existing_ev_by_seq = {e["seq"]: e for e in committed_events}
+        major_event_delta = any(
+            not e.get("removed")
+            and e.get("event_type") in _MAJOR_EVENT_TYPES
+            and (
+                e["seq"] not in existing_ev_by_seq
+                or bool(e.get("is_cancelled")) != bool(existing_ev_by_seq[e["seq"]].get("is_cancelled"))
+            )
+            for e in events
+        )
+        if score_changed or major_event_delta:
+            candidate["last_major_event_at"] = _iso(now)
+        # Keep viewer-demand sentinel in memory only (never write detail_viewed_at onto StateTable match rows).
+        in_mem_detail_viewed = candidate.pop("detail_viewed_at", None)
 
         fenced = self._fenced_kwargs(state=candidate, now=now, prev_revision=prev_rev)
         # Astra P2-06: stamp revision onto the logical delta items FIRST so storage & AppSync broadcast agree 100%!
@@ -2763,6 +2856,8 @@ class Ingestor:
             candidate.pop(k, None)
         state.clear()
         state.update(candidate)
+        if in_mem_detail_viewed is not None:
+            state["detail_viewed_at"] = in_mem_detail_viewed
         # Update in-memory caches immediately after commit.
         self._states_cache[match] = dict(state)
         self._last_contact_persisted_at[match] = now
@@ -2783,8 +2878,10 @@ class Ingestor:
         if self._should_stop():
             return committed_at
 
-        # Public WebSocket broadcast using strict explicit allowlist with revision-stamped delta items (Astra P2-06, P2-08).
+        # Public WebSocket broadcast using strict explicit allowlist with revision-stamped delta items (Astra P2-06, P2-08, R2-P2-12).
         message = {"match": match, "revision": revision, "state": {**fresh, "finished_at": state.get("finished_at")}}
+        if state.get("last_fresh_at"):
+            message["fresh_at"] = state["last_fresh_at"]
         broadcast_events = [_public_event(e) for e in delta_events if not e.get("removed") and e.get("expires_at", 0) > now.timestamp()]
         if broadcast_events:
             message["events"] = broadcast_events
@@ -3014,15 +3111,32 @@ class Ingestor:
                         by_day.pop(stale_day, None)
                 pending_funnel = by_day
 
-        if families_changed or should_complete or need_discrepancy_check or core_settled_status or audit_changed or pending_funnel is not None:
+        # Astra P1-2: when core owns score, persist core's authoritative score while preserving live score for discrepancy audit!
+        core_score_corrected = False
+        core_score = view.get("score") if "score" in families else None
+        if core_score is not None and (
+            state.get("home_score") != core_score[0] or state.get("away_score") != core_score[1]
+        ):
+            core_score_corrected = True
+
+        if families_changed or should_complete or need_discrepancy_check or core_settled_status or core_score_corrected or audit_changed or pending_funnel is not None:
             if self._should_stop():
                 return
             prev_state_copy = dict(state)
-            revision = prev_rev + (1 if (families_changed or should_complete or core_settled_status) else 0)
+            revision = prev_rev + (1 if (families_changed or should_complete or core_settled_status or core_score_corrected) else 0)
             candidate = dict(state)
             candidate["lease_owner"] = self.owner
             candidate["lease_until"] = (now + LEASE).timestamp()
             candidate.update(core_families=families, revision=revision, updated_at=_iso(now))
+            if core_score_corrected or ("score" in families and not candidate.get("live_score_captured")):
+                # R2-P2-4: explicitly capture the nullable live score pair on first core handoff so (None, None) never falsely matches core!
+                if not candidate.get("live_score_captured"):
+                    candidate["live_score_captured"] = True
+                    candidate["live_home_score"] = prev_state_copy.get("home_score")
+                    candidate["live_away_score"] = prev_state_copy.get("away_score")
+                if core_score_corrected:
+                    candidate["home_score"] = core_score[0]
+                    candidate["away_score"] = core_score[1]
             if core_settled_status:
                 candidate["status"] = core_settled_status
                 candidate["live_finalized"] = True
@@ -3053,7 +3167,7 @@ class Ingestor:
             if should_complete:
                 self._handoff_next_check[match] = now + timedelta(seconds=HANDOFF_CHECK_INTERVAL)
             self._states_cache[match] = dict(state)
-            if (families_changed or should_complete or core_settled_status) and not self._should_stop():
+            if (families_changed or should_complete or core_settled_status or core_score_corrected) and not self._should_stop():
                 payload = {"match": match, "revision": revision, "families": families}
                 if core_settled_status or (should_complete and state.get("status") == "abandoned"):
                     payload["state"] = {
@@ -3141,20 +3255,34 @@ class Ingestor:
         if self._last_track_at is not None:
             candidates.append(max(1.0, self.track_interval - (now - self._last_track_at).total_seconds()))
         active = [s for s in self._states_cache.values() if s["expires_at"] > now.timestamp() and not s.get("replaced_by")]
-        active_in_play, probe_overhead, workload_extra, _ = self._compute_workload(active, now)
+        active_in_play, probe_overhead, workload_extra, reserved_rpm = self._compute_workload(active, now)
+        token_due_fn = getattr(self.adapter, "next_token_ready_at", None)
+        is_prio_fn = getattr(self.adapter, "_is_priority_state", None)
+        prio_token_ready = token_due_fn(now) if token_due_fn is not None else None
+        nonprio_token_ready = None
+        if token_due_fn is not None:
+            try:
+                nonprio_token_ready = token_due_fn(now, priority=False, reserved_rpm=reserved_rpm)
+            except TypeError:
+                nonprio_token_ready = prio_token_ready
         for s in active:
             if self._needs_polling(s, now):
                 due = self._adapter_next_poll_at(s, now, active_in_play=active_in_play, probe_overhead=probe_overhead, **workload_extra)
                 if due is not None:
-                    candidates.append(max(1.0, (due - now).total_seconds()))
+                    s_prio = True if is_prio_fn is None else is_prio_fn(s, s.get("provider_match"), now)
+                    tok = prio_token_ready if s_prio else nonprio_token_ready
+                    eff_due = max(due, tok) if tok is not None else due
+                    candidates.append(max(0.5 if tok is not None else 1.0, (eff_due - now).total_seconds()))
         stream_due = getattr(self.adapter, "next_stream_deadline", None)
         if stream_due is not None:
             due = stream_due(now)
             if due is not None:
                 candidates.append(max(1.0, (due - now).total_seconds()))
+        if prio_token_ready is not None:
+            candidates.append(max(0.5, (prio_token_ready - now).total_seconds()))
         if self._rollover_detected_at is not None:
             candidates.append(ROLLOVER_READY_POLL_SECONDS)
-        return max(1.0, min(15.0, min(candidates)))
+        return max(0.5, min(15.0, min(candidates)))
 
 
 def _connect_live_db(url, connect_fn=None):
