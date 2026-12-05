@@ -949,9 +949,10 @@ async function matchGrades(read, params) {
       let rank = null;
       if (visible) {
         seen++;
-        if (lastIndex === null || Math.abs(Number(r.match_index) - lastIndex) > 1e-9) {
+        const idx = Number(r.match_index);
+        if (!(Number.isFinite(lastIndex) && Number.isFinite(idx) && Math.abs(idx - lastIndex) <= 1e-9)) {
           lastRank = seen;
-          lastIndex = Number(r.match_index);
+          lastIndex = idx;
         }
         rank = lastRank;
       }

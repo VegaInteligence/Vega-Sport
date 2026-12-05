@@ -7,7 +7,7 @@ Strictly as-of safe: only absences whose `start_date <= return_date` and overlap
 """
 
 from bisect import bisect_left, bisect_right
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import timedelta
 
 MODEL_VERSION = "returns-v3"
@@ -86,15 +86,16 @@ def returns_of(appearances, team_dates, absences=None):
 def _club_match_minutes(appearances, ret, stop_index, team_dates):
     """Sequence of up to MATCHES_BACK club-match minutes starting at `ret['back']`,
     counting 0.0 for club matches in between appearances where the player did not feature (DNP),
-    bounded by the player's last appearance for that club before `stop_index`."""
+    bounded by the player's last appearance for that club before `stop_index`.
+    Same-day club doubleheaders consume one appearance per match slot without double-counting."""
     team = ret["team"]
-    by_date = {}
+    by_date = defaultdict(deque)
     last_date = ret["back"]
     for j in range(ret["index"], stop_index):
         day, t, mins = appearances[j]
         if t != team:
             break
-        by_date[day] = by_date.get(day, 0.0) + float(mins)
+        by_date[day].append(float(mins))
         last_date = day
     dates = team_dates.get(team, ())
     start_pos = bisect_left(dates, ret["back"])
@@ -115,7 +116,8 @@ def _club_match_minutes(appearances, ret, stop_index, team_dates):
         d = dates[pos]
         if d > last_date:
             break
-        out.append(by_date.get(d, 0.0))
+        q = by_date.get(d)
+        out.append(q.popleft() if q else 0.0)
     return out
 
 
