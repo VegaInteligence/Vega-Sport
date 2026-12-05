@@ -2234,20 +2234,34 @@ def _preflight_match_merge_pairs(
     return reports
 
 
+def _require_autocommit_core_conn(conn, mode_label: str) -> None:
+    """Require an idle autocommit core connection before apply mutations so Beat 1+2 commits before Beat 3 agg cleanup."""
+    if hasattr(conn, "autocommit") and not conn.autocommit:
+        raise RuntimeError(
+            f"AUTOCOMMIT_CORE_CONN_REQUIRED ({mode_label}): apply requires an autocommit core connection "
+            "so core changes commit before separate calc_conn aggregate cleanup"
+        )
+    if (
+        hasattr(conn, "info")
+        and conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
+    ):
+        raise RuntimeError(
+            f"IDLE_CORE_CONN_REQUIRED ({mode_label}): core connection must be idle before apply"
+        )
+
+
 def _copy_loser_forecasts_prelock(
     agg_target,
     pairs: list[tuple[int, int, int]],
     *,
     core_conn=None,
-) -> dict[str, int]:
+) -> tuple[dict[str, int], list[tuple[int, int]], list[tuple[int, int]]]:
     """Non-destructively copy retained loser forecast rows onto keepers on `agg_target` BEFORE `conn` acquires
     `FOR UPDATE` on `core.matches` (PN-109 / PN-110).
 
-    Uses `INSERT ... SELECT ... ON CONFLICT (match_id) DO NOTHING` so if Step B ever skips/rolls back a pair,
-    the loser STILL keeps its original forecast intact. Once Step B deletes the loser from `core.matches`,
-    Postgres `ON DELETE CASCADE` drops the loser's duplicate copy automatically.
-    Commits `agg_target` explicitly if it is a separate non-autocommit session so ZERO `FOR KEY SHARE` lock is
-    held when `core_conn` locks `core.matches FOR UPDATE`.
+    Uses `INSERT ... SELECT ... ON CONFLICT (match_id) DO NOTHING` and returns `(stats, copied_flog, copied_lf)`
+    tracking ONLY newly inserted copies so the caller can compensating-delete any copy whose pair was skipped or
+    rolled back without touching pre-existing keeper forecasts.
     """
     stats = {
         "forecast_log_copied": 0,
@@ -2255,8 +2269,10 @@ def _copy_loser_forecasts_prelock(
         "lineup_forecasts_copied": 0,
         "lineup_forecasts_already_on_keeper": 0,
     }
+    copied_flog: list[tuple[int, int]] = []
+    copied_lf: list[tuple[int, int]] = []
     if not pairs or agg_target is None:
-        return stats
+        return stats, copied_flog, copied_lf
     cols_by_table: dict[str, list[str]] = {}
     for tname, cname in agg_target.execute(
         """SELECT table_name, column_name
@@ -2267,13 +2283,13 @@ def _copy_loser_forecasts_prelock(
     ).fetchall():
         cols_by_table.setdefault(str(tname), []).append(str(cname))
     if not cols_by_table:
-        return stats
+        return stats, copied_flog, copied_lf
 
     ordered = sorted({(int(d), int(c), int(s)) for d, c, s in pairs}, key=lambda x: (x[2], x[0]))
     with agg_target.transaction():
-        for tbl, stat_prefix in (
-            ("match_forecast_log", "forecast_log"),
-            ("match_lineup_forecasts", "lineup_forecasts"),
+        for tbl, stat_prefix, copied_list in (
+            ("match_forecast_log", "forecast_log", copied_flog),
+            ("match_lineup_forecasts", "lineup_forecasts", copied_lf),
         ):
             all_cols = cols_by_table.get(tbl)
             if not all_cols or "match_id" not in all_cols:
@@ -2304,6 +2320,7 @@ def _copy_loser_forecasts_prelock(
                 ).rowcount or 0
                 if rc > 0:
                     stats[f"{stat_prefix}_copied"] += rc
+                    copied_list.append((sid, c_mid))
                 else:
                     stats[f"{stat_prefix}_already_on_keeper"] += 1
     if (
@@ -2312,7 +2329,39 @@ def _copy_loser_forecasts_prelock(
         and agg_target.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
     ):
         agg_target.commit()
-    return stats
+    return stats, copied_flog, copied_lf
+
+
+def _rollback_unmerged_copied_forecasts(
+    agg_target,
+    copied_flog: list[tuple[int, int]],
+    copied_lf: list[tuple[int, int]],
+    merged_keepers: set[int],
+    *,
+    core_conn=None,
+) -> None:
+    """Compensating-delete ONLY forecast copies newly inserted by `_copy_loser_forecasts_prelock` for unmerged keepers."""
+    unmerged_flog = [(s, c) for s, c in copied_flog if c not in merged_keepers]
+    unmerged_lf = [(s, c) for s, c in copied_lf if c not in merged_keepers]
+    if not (unmerged_flog or unmerged_lf) or agg_target is None:
+        return
+    with agg_target.transaction():
+        for sid, c_mid in unmerged_flog:
+            agg_target.execute(
+                "DELETE FROM agg.match_forecast_log WHERE match_id = %s AND season_id = %s",
+                (c_mid, sid),
+            )
+        for sid, c_mid in unmerged_lf:
+            agg_target.execute(
+                "DELETE FROM agg.match_lineup_forecasts WHERE match_id = %s AND season_id = %s",
+                (c_mid, sid),
+            )
+    if (
+        agg_target is not core_conn
+        and hasattr(agg_target, "info")
+        and agg_target.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
+    ):
+        agg_target.commit()
 
 
 def _close_identity_reviews(
@@ -2321,14 +2370,19 @@ def _close_identity_reviews(
     entity_type: str,
     reason: str,
     resolved_entity_id: int,
+    provider: str | None = None,
     provider_keys: list[str] | None = None,
-    candidate_ids: list[int] | None = None,
+    exact_candidate_pair: list[int] | None = None,
 ) -> int:
-    """Close pending `ops.identity_review` rows resolved by a deterministic repair (GH #418 / Reep unblock)."""
+    """Close pending `ops.identity_review` rows resolved by a deterministic repair (GH #418 / Reep unblock).
+
+    Matches ONLY provider-qualified keys or exact unordered candidate pairs so unrelated pending reviews
+    sharing one endpoint are NEVER closed by mistake.
+    """
     if not cur.execute("SELECT to_regclass('ops.identity_review') IS NOT NULL").fetchone()[0]:
         return 0
     closed = 0
-    if provider_keys:
+    if provider and provider_keys:
         rc = cur.execute(
             """UPDATE ops.identity_review
                SET status = 'linked',
@@ -2336,13 +2390,15 @@ def _close_identity_reviews(
                    resolved_at = now(),
                    updated_at = now()
                WHERE entity_type = %s
+                 AND provider = %s
                  AND reason = %s
                  AND status = 'pending'
                  AND provider_key = ANY(%s)""",
-            (resolved_entity_id, entity_type, reason, sorted(set(provider_keys))),
+            (resolved_entity_id, entity_type, provider, reason, sorted(set(provider_keys))),
         ).rowcount or 0
         closed += rc
-    if candidate_ids:
+    if exact_candidate_pair:
+        exact_sorted = sorted(set(int(x) for x in exact_candidate_pair))
         rc = cur.execute(
             """UPDATE ops.identity_review
                SET status = 'linked',
@@ -2352,8 +2408,10 @@ def _close_identity_reviews(
                WHERE entity_type = %s
                  AND reason = %s
                  AND status = 'pending'
-                 AND candidate_entity_ids && %s::integer[]""",
-            (resolved_entity_id, entity_type, reason, sorted(set(int(x) for x in candidate_ids))),
+                 AND (
+                   SELECT array_agg(x ORDER BY x) FROM unnest(candidate_entity_ids) AS x
+                 ) = %s::integer[]""",
+            (resolved_entity_id, entity_type, reason, exact_sorted),
         ).rowcount or 0
         closed += rc
     return closed
@@ -2553,6 +2611,7 @@ def repair_match_pairs(
     parsed_pairs = parse_match_pair_specs(pairs)
     got_lock = False
     if not dry_run:
+        _require_autocommit_core_conn(conn, "repair-match-pairs")
         got_lock = bool(
             conn.execute("SELECT pg_try_advisory_lock(hashtextextended('vega_v2_panna_sync', 0))").fetchone()[0]
         )
@@ -2569,6 +2628,19 @@ def repair_match_pairs(
         all_mids = sorted({m for d, c in parsed_pairs for m in (d, c)})
         rows = conn.execute(f"{_MATCH_REC_SELECT} WHERE id = ANY(%s)", (all_mids,)).fetchall()
         by_mid = {int(r[0]): r for r in rows}
+
+        # Support safe retry after a previous incomplete agg drain: accept a missing loser ONLY if
+        # core.match_redirects already maps it directly to the requested surviving keeper!
+        missing_dups = [d for d, _c in parsed_pairs if d not in by_mid]
+        existing_redirects: dict[int, int] = {}
+        if missing_dups and conn.execute("SELECT to_regclass('core.match_redirects') IS NOT NULL").fetchone()[0]:
+            existing_redirects = {
+                int(r[0]): int(r[1])
+                for r in conn.execute(
+                    "SELECT old_match_id, match_id FROM core.match_redirects WHERE old_match_id = ANY(%s)",
+                    (missing_dups,),
+                ).fetchall()
+            }
 
         team_ids = sorted({t for r in rows for t in (r[4], r[5]) if t is not None})
         team_root: dict[int, int] = {}
@@ -2589,11 +2661,15 @@ def repair_match_pairs(
 
         unplayed_statuses = {"not_started", "postponed"}
         merge_pairs: list[tuple[int, int, int, str, tuple, tuple]] = []
+        already_redirected_pairs: list[tuple[int, int]] = []
         for d_mid, c_mid in parsed_pairs:
-            if d_mid not in by_mid:
-                raise ValueError(f"Loser match id={d_mid} not found")
             if c_mid not in by_mid:
                 raise ValueError(f"Canonical match id={c_mid} not found")
+            if d_mid not in by_mid:
+                if not dry_run and existing_redirects.get(d_mid) == c_mid:
+                    already_redirected_pairs.append((d_mid, c_mid))
+                    continue
+                raise ValueError(f"Loser match id={d_mid} not found")
             d_rec, c_rec = by_mid[d_mid], by_mid[c_mid]
             if d_rec[1] != c_rec[1]:
                 raise ValueError(f"Cross-season pair refused: dup {d_mid} (season={d_rec[1]}) vs canon {c_mid} (season={c_rec[1]})")
@@ -2675,12 +2751,15 @@ def repair_match_pairs(
             plan["status"] = "incomplete"
             return plan
 
-        if allow_loser_forecasts:
-            plan["forecasts_reconciled"] = _copy_loser_forecasts_prelock(
+        copied_flog: list[tuple[int, int]] = []
+        copied_lf: list[tuple[int, int]] = []
+        if allow_loser_forecasts and merge_pairs:
+            fc_stats, copied_flog, copied_lf = _copy_loser_forecasts_prelock(
                 agg_target,
                 [(d, c, s) for d, c, s, *_ in merge_pairs],
                 core_conn=conn,
             )
+            plan["forecasts_reconciled"] = fc_stats
         governed_ht_mids = {
             int(r[0])
             for r in conn.execute(
@@ -2691,34 +2770,46 @@ def repair_match_pairs(
         touched_matches: set[int] = set()
         touched_editions: set[int] = set()
         touched_teams: set[int] = set()
-        merged_count = _execute_match_merges(
-            conn,
-            agg_target,
-            merge_pairs,
-            governed_ht_mids,
-            touched_matches,
-            touched_editions,
-            touched_teams,
-            drain_summary,
-            adopt_opta_date=bool(adopt_opta_date and not allow_same_provider),
-            allow_loser_forecasts=allow_loser_forecasts,
-        )
+        try:
+            merged_count = _execute_match_merges(
+                conn,
+                agg_target,
+                merge_pairs,
+                governed_ht_mids,
+                touched_matches,
+                touched_editions,
+                touched_teams,
+                drain_summary,
+                adopt_opta_date=bool(adopt_opta_date and not allow_same_provider),
+                allow_loser_forecasts=allow_loser_forecasts,
+                require_opta_to_pitchapi=not allow_same_provider,
+            )
+        except BaseException:
+            _rollback_unmerged_copied_forecasts(agg_target, copied_flog, copied_lf, set(), core_conn=conn)
+            raise
+        if copied_flog or copied_lf:
+            _rollback_unmerged_copied_forecasts(agg_target, copied_flog, copied_lf, touched_matches, core_conn=conn)
         plan["matches_merged"] = int(merged_count)
+        plan["already_redirected"] = len(already_redirected_pairs)
         plan["agg_rows_deleted"] = int(drain_summary.get("agg_rows_deleted", 0))
         agg_ok = drain_summary.get("status") != "incomplete"
         plan["agg_status"] = "ok" if agg_ok else "incomplete"
-        if merged_count > 0:
+        resolved_pairs = [
+            (d_mid, c_mid)
+            for d_mid, c_mid, _sid, _rule, _dr, _cr in merge_pairs
+            if c_mid in touched_matches
+        ] + already_redirected_pairs
+        if resolved_pairs:
             closed_cnt = 0
             with conn.transaction():
-                for d_mid, c_mid, _sid, _rule, _dr, _cr in merge_pairs:
-                    if c_mid in touched_matches:
-                        closed_cnt += _close_identity_reviews(
-                            conn,
-                            entity_type="match",
-                            reason="CROSS_PROVIDER_DUPLICATE_MATCH",
-                            resolved_entity_id=c_mid,
-                            candidate_ids=[d_mid],
-                        )
+                for d_mid, c_mid in resolved_pairs:
+                    closed_cnt += _close_identity_reviews(
+                        conn,
+                        entity_type="match",
+                        reason="CROSS_PROVIDER_DUPLICATE_MATCH",
+                        resolved_entity_id=c_mid,
+                        exact_candidate_pair=[d_mid, c_mid],
+                    )
             plan["reviews_closed"] = closed_cnt
         if not agg_ok or merged_count != len(merge_pairs):
             plan["status"] = "incomplete"
@@ -2774,6 +2865,7 @@ def rotate_team_key(
         _find_played_fact_mids,
         _rebind_provider_ids,
         _repoint_team_on_matches,
+        filter_safe_rebuild_editions,
     )
     from .reep import rebind_reep_link_key, rebind_reep_links_on_merge
 
@@ -2793,6 +2885,7 @@ def rotate_team_key(
 
     got_lock = False
     if not dry_run:
+        _require_autocommit_core_conn(conn, "rotate-team-key")
         got_lock = bool(
             conn.execute("SELECT pg_try_advisory_lock(hashtextextended('vega_v2_panna_sync', 0))").fetchone()[0]
         )
@@ -2847,15 +2940,17 @@ def rotate_team_key(
                     ).fetchall()
                 ]
                 if agg_ok and ed_rows:
+                    safe_ed_rows = filter_safe_rebuild_editions(agg_target, sorted(ed_rows), agg_conn=agg_target)
                     with conn.transaction():
-                        conn.execute(
-                            """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
-                               SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e
-                               FROM unnest(%s::integer[]) AS e
-                               ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
-                               SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
-                            (sorted(ed_rows),),
-                        )
+                        if safe_ed_rows:
+                            conn.execute(
+                                """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
+                                   SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e
+                                   FROM unnest(%s::integer[]) AS e
+                                   ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
+                                   SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
+                                (sorted(safe_ed_rows),),
+                            )
                         for ed_id in sorted(ed_rows):
                             _bump_resource_version(conn, "competition_season", ed_id)
                         _bump_resource_version(conn, "home", 1)
@@ -2932,10 +3027,10 @@ def rotate_team_key(
         c_slots: dict[tuple[int, str, int], list[tuple]] = defaultdict(list)
         d_slots: dict[tuple[int, str, int], list[tuple]] = defaultdict(list)
         dup_match_rows: list[tuple[int, int, int | None]] = []
-        planned_match_ids: set[int] = set()
+        planned_match_identity: dict[int, tuple] = {}
         all_lock_ed_ids: set[int] = set(ts_eds)
         for r in both_matches:
-            planned_match_ids.add(int(r[0]))
+            planned_match_identity[int(r[0])] = (int(r[1]), r[2], r[4], r[5], r[3])
             ed_id = r[2]
             if ed_id is not None:
                 all_lock_ed_ids.add(int(ed_id))
@@ -3034,12 +3129,15 @@ def rotate_team_key(
             return plan
 
         # Non-destructively copy retained loser forecasts onto keepers BEFORE core locks!
+        copied_flog_rot: list[tuple[int, int]] = []
+        copied_lf_rot: list[tuple[int, int]] = []
         if allow_loser_forecasts and overlap_specs:
-            plan["forecasts_reconciled"] = _copy_loser_forecasts_prelock(
+            fc_stats, copied_flog_rot, copied_lf_rot = _copy_loser_forecasts_prelock(
                 agg_target,
                 [(d, c, s) for d, c, s, *_ in overlap_specs],
                 core_conn=conn,
             )
+            plan["forecasts_reconciled"] = fc_stats
 
         # === SINGLE ATOMIC CORE TRANSACTION (Beat 1 + Beat 2 together!) ===
         # Lock order matches Store.save_matches & _execute_match_merges:
@@ -3052,317 +3150,322 @@ def rotate_team_key(
         merged_ov = 0
         reviews_closed = 0
         sorted_lock_eds = sorted(all_lock_ed_ids)
-        with conn.transaction():
-            conn.execute("SET LOCAL lock_timeout = '10s'")
-            if sorted_lock_eds:
-                conn.execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended('fixture_ed:' || e::text, 0)) FROM unnest(%s::integer[]) AS e",
-                    (sorted_lock_eds,),
-                )
-            # Lock ALL matches touching c_id or d_id in ascending ID order BEFORE locking core.teams!
-            locked_m_rows = conn.execute(
-                """SELECT id, season_id, competition_season_id, home_team_id, away_team_id
-                   FROM core.matches
-                   WHERE home_team_id IN (%s, %s) OR away_team_id IN (%s, %s)
-                   ORDER BY id
-                   FOR UPDATE""",
-                (c_id, d_id, c_id, d_id),
-            ).fetchall()
-            locked_m_ids = {int(r[0]) for r in locked_m_rows}
-            locked_m_eds = {int(r[2]) for r in locked_m_rows if r[2] is not None}
-            if locked_m_ids != planned_match_ids or not locked_m_eds.issubset(all_lock_ed_ids):
-                raise RuntimeError(
-                    "CONCURRENT_FIXTURE_CHANGE_RETRY: affected match set changed before locks were acquired; re-run command"
-                )
-            if any(
-                (r[3] == c_id and r[4] == d_id) or (r[3] == d_id and r[4] == c_id)
-                for r in locked_m_rows
-            ):
-                raise ValueError(f"Concurrent head-to-head match detected between teams {c_id} and {d_id}")
-
-            locked_teams = conn.execute(
-                """SELECT id, merged_into FROM core.teams
-                   WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE""",
-                ([min(c_id, d_id), max(c_id, d_id)],),
-            ).fetchall()
-            if len(locked_teams) != 2 or any(r[1] is not None for r in locked_teams):
-                raise ValueError(f"Concurrent merge detected on teams {c_id}/{d_id}")
-
-            lk_canon_pk = conn.execute(
-                """SELECT provider_key FROM core.provider_ids
-                   WHERE entity_type = 'team' AND provider = %s AND entity_id = %s AND is_current""",
-                (prov, c_id),
-            ).fetchone()
-            lk_dup_pk = conn.execute(
-                """SELECT provider_key FROM core.provider_ids
-                   WHERE entity_type = 'team' AND provider = %s AND entity_id = %s AND is_current""",
-                (prov, d_id),
-            ).fetchone()
-            if (not lk_canon_pk or str(lk_canon_pk[0]) != canon_key) or (not lk_dup_pk or str(lk_dup_pk[0]) != dup_key):
-                raise RuntimeError("CONCURRENT_PROVIDER_KEY_CHANGE_RETRY: team provider keys changed before lock")
-
-            # 1a) Repoint ALL dup_id matches (including overlapping fixtures & historical archive matches) -> canon_id
-            live_dup_match_rows = [
-                (int(r[0]), int(r[1]), int(r[2]) if r[2] is not None else None)
-                for r in locked_m_rows
-                if r[3] == d_id or r[4] == d_id
-            ]
-            if live_dup_match_rows:
-                dup_by_season: dict[int, list[int]] = defaultdict(list)
-                for mid, sid, ed_id in live_dup_match_rows:
-                    dup_by_season[sid].append(mid)
-                    if ed_id and sid >= 2025:
-                        touched_editions.add(ed_id)
-                _repoint_team_on_matches(conn, d_id, c_id, dup_by_season)
-            for _d, _c, sid, _r, _dr, cr in overlap_specs:
-                if cr[2] is not None and sid >= 2025:
-                    touched_editions.add(int(cr[2]))
-
-            # 1b) Collect dup keys before rebinding, then perform two-step provider_ids rotation
-            dup_all_keys = [
-                (str(r[0]), str(r[1]))
-                for r in conn.execute(
-                    """SELECT provider::text, provider_key
-                       FROM core.provider_ids
-                       WHERE entity_type = 'team' AND entity_id = %s
-                       ORDER BY provider, provider_key""",
-                    (d_id,),
+        try:
+            with conn.transaction():
+                conn.execute("SET LOCAL lock_timeout = '10s'")
+                if sorted_lock_eds:
+                    conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended('fixture_ed:' || e::text, 0)) FROM unnest(%s::integer[]) AS e",
+                        (sorted_lock_eds,),
+                    )
+                # Lock ALL matches touching c_id or d_id in ascending ID order BEFORE locking core.teams!
+                locked_m_rows = conn.execute(
+                    """SELECT id, season_id, competition_season_id, home_team_id, away_team_id, match_date
+                       FROM core.matches
+                       WHERE home_team_id IN (%s, %s) OR away_team_id IN (%s, %s)
+                       ORDER BY id
+                       FOR UPDATE""",
+                    (c_id, d_id, c_id, d_id),
                 ).fetchall()
-            ]
-            if promote_dup_key:
-                # Demote canon's old provider key FIRST (keeping it as is_current=false historical alias!)
-                conn.execute(
-                    """UPDATE core.provider_ids
-                       SET is_current = false, updated_at = now()
+                locked_identity = {int(r[0]): (int(r[1]), r[2], r[3], r[4], r[5]) for r in locked_m_rows}
+                locked_m_eds = {int(r[2]) for r in locked_m_rows if r[2] is not None}
+                if locked_identity != planned_match_identity or not locked_m_eds.issubset(all_lock_ed_ids):
+                    raise RuntimeError(
+                        "CONCURRENT_FIXTURE_CHANGE_RETRY: affected match set or fixture identity changed before locks were acquired; re-run command"
+                    )
+                if any(
+                    (r[3] == c_id and r[4] == d_id) or (r[3] == d_id and r[4] == c_id)
+                    for r in locked_m_rows
+                ):
+                    raise ValueError(f"Concurrent head-to-head match detected between teams {c_id} and {d_id}")
+
+                locked_teams = conn.execute(
+                    """SELECT id, merged_into FROM core.teams
+                       WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE""",
+                    ([min(c_id, d_id), max(c_id, d_id)],),
+                ).fetchall()
+                if len(locked_teams) != 2 or any(r[1] is not None for r in locked_teams):
+                    raise ValueError(f"Concurrent merge detected on teams {c_id}/{d_id}")
+
+                lk_canon_pk = conn.execute(
+                    """SELECT provider_key FROM core.provider_ids
                        WHERE entity_type = 'team' AND provider = %s AND entity_id = %s AND is_current""",
                     (prov, c_id),
-                )
-            _rebind_provider_ids(conn, "team", d_id, c_id)
-
-            # 1c) Preserve canon display name (or apply --canon-name) & merge entity_names WITH valid_from/valid_to
-            if clean_canon_name and clean_canon_name != old_canon_name:
-                conn.execute(
-                    "UPDATE core.teams SET name = %s, country_code = coalesce(country_code, %s), updated_at = now() WHERE id = %s",
-                    (clean_canon_name, d_country, c_id),
-                )
-                _upsert_entity_name(conn, "team", c_id, clean_canon_name, "official", source=_OPERATOR_NAME_SOURCE)
-            elif d_country and not c_country:
-                conn.execute(
-                    "UPDATE core.teams SET country_code = %s, updated_at = now() WHERE id = %s",
-                    (d_country, c_id),
-                )
-            if dup_name and dup_name.strip() and dup_name.strip().lower() != (final_canon_name or "").strip().lower():
-                conn.execute(
-                    """INSERT INTO core.entity_names(entity_type, entity_id, name, normalized, kind, source)
-                       VALUES ('team', %s, %s, %s, 'alias', %s)
-                       ON CONFLICT DO NOTHING""",
-                    (c_id, dup_name.strip(), normalize(dup_name.strip()) or dup_name.strip().lower(), _OPERATOR_NAME_SOURCE),
-                )
-            # Move non-colliding entity_names rows intact (preserving valid_from, valid_to, kind, source!)
-            conn.execute(
-                """UPDATE core.entity_names d
-                   SET entity_id = %s, updated_at = now()
-                   WHERE d.entity_type = 'team' AND d.entity_id = %s
-                     AND NOT EXISTS (
-                       SELECT 1 FROM core.entity_names c
-                       WHERE c.entity_type = 'team' AND c.entity_id = %s AND c.normalized = d.normalized
-                     )""",
-                (c_id, d_id, c_id),
-            )
-            # Merge any colliding normalized names while preserving dated intervals & higher-precedence kind/source
-            for nm, norm_val, knd, vf, vt, src in conn.execute(
-                """SELECT name, normalized, kind::text, valid_from, valid_to, source::text
-                   FROM core.entity_names
-                   WHERE entity_type = 'team' AND entity_id = %s""",
-                (d_id,),
-            ).fetchall():
-                ex_c = conn.execute(
-                    """SELECT valid_from, valid_to FROM core.entity_names
-                       WHERE entity_type = 'team' AND entity_id = %s AND normalized = %s""",
-                    (c_id, norm_val),
                 ).fetchone()
-                eff_vf = min(ex_c[0], vf) if (ex_c and ex_c[0] and vf) else (vf or (ex_c[0] if ex_c else None))
-                eff_vt = max(ex_c[1], vt) if (ex_c and ex_c[1] and vt) else (vt or (ex_c[1] if ex_c else None))
-                _upsert_entity_name(conn, "team", c_id, nm, knd, valid_from=eff_vf, valid_to=eff_vt, source=src)
-            conn.execute("DELETE FROM core.entity_names WHERE entity_type = 'team' AND entity_id = %s", (d_id,))
+                lk_dup_pk = conn.execute(
+                    """SELECT provider_key FROM core.provider_ids
+                       WHERE entity_type = 'team' AND provider = %s AND entity_id = %s AND is_current""",
+                    (prov, d_id),
+                ).fetchone()
+                if (not lk_canon_pk or str(lk_canon_pk[0]) != canon_key) or (not lk_dup_pk or str(lk_dup_pk[0]) != dup_key):
+                    raise RuntimeError("CONCURRENT_PROVIDER_KEY_CHANGE_RETRY: team provider keys changed before lock")
 
-            # 1d) Move non-match team tables from dup_id -> canon_id with as_of comparison & payload coalescing
-            conn.execute(
-                """INSERT INTO core.team_seasons(team_id, competition_season_id)
-                   SELECT %s, competition_season_id FROM core.team_seasons WHERE team_id = %s
-                   ON CONFLICT DO NOTHING""",
-                (c_id, d_id),
-            )
-            conn.execute("DELETE FROM core.team_seasons WHERE team_id = %s", (d_id,))
+                # 1a) Repoint ALL dup_id matches (including overlapping fixtures & historical archive matches) -> canon_id
+                live_dup_match_rows = [
+                    (int(r[0]), int(r[1]), int(r[2]) if r[2] is not None else None)
+                    for r in locked_m_rows
+                    if r[3] == d_id or r[4] == d_id
+                ]
+                if live_dup_match_rows:
+                    dup_by_season: dict[int, list[int]] = defaultdict(list)
+                    for mid, sid, ed_id in live_dup_match_rows:
+                        dup_by_season[sid].append(mid)
+                        if ed_id and sid >= 2025:
+                            touched_editions.add(ed_id)
+                    _repoint_team_on_matches(conn, d_id, c_id, dup_by_season)
+                for _d, _c, sid, _r, _dr, cr in overlap_specs:
+                    if cr[2] is not None and sid >= 2025:
+                        touched_editions.add(int(cr[2]))
 
-            # core.standings_official: compare as_of on collisions (keep newer; fail closed on equal as_of conflict!)
-            st_collisions = conn.execute(
-                """SELECT d.id, c.id, d.as_of, c.as_of,
-                          (d.position, d.played, d.won, d.drawn, d.lost, d.goals_for, d.goals_against, d.points),
-                          (c.position, c.played, c.won, c.drawn, c.lost, c.goals_for, c.goals_against, c.points)
-                   FROM core.standings_official d
-                   JOIN core.standings_official c
-                     ON c.competition_season_id = d.competition_season_id
-                    AND c.stage IS NOT DISTINCT FROM d.stage
-                    AND c.group_name IS NOT DISTINCT FROM d.group_name
-                    AND c.source = d.source
-                    AND c.team_id = %s
-                   WHERE d.team_id = %s""",
-                (c_id, d_id),
-            ).fetchall()
-            for d_sid_row, c_sid_row, d_asof, c_asof, d_pay, c_pay in st_collisions:
-                if d_asof is not None and (c_asof is None or d_asof > c_asof):
-                    conn.execute("DELETE FROM core.standings_official WHERE id = %s", (c_sid_row,))
-                elif c_asof is not None and (d_asof is None or c_asof > d_asof):
-                    conn.execute("DELETE FROM core.standings_official WHERE id = %s", (d_sid_row,))
-                elif d_pay != c_pay:
-                    raise ValueError(
-                        f"CONFLICTING_STANDINGS_OFFICIAL_AT_SAME_AS_OF: dup row={d_sid_row} vs canon row={c_sid_row}"
-                    )
-                else:
-                    conn.execute("DELETE FROM core.standings_official WHERE id = %s", (d_sid_row,))
-            conn.execute("UPDATE core.standings_official SET team_id = %s WHERE team_id = %s", (c_id, d_id))
-            conn.execute("UPDATE core.league_player_seasons SET team_id = %s WHERE team_id = %s", (c_id, d_id))
-            conn.execute("UPDATE core.player_market_values SET team_id = %s WHERE team_id = %s", (c_id, d_id))
-            conn.execute("UPDATE core.player_transfers SET from_team_id = %s WHERE from_team_id = %s", (c_id, d_id))
-            conn.execute("UPDATE core.player_transfers SET to_team_id = %s WHERE to_team_id = %s", (c_id, d_id))
-
-            # Coalesce compatible non-NULL columns from dup into canon before deleting duplicate non-match rows
-            for tbl, key_cols, coalesce_cols in (
-                ("player_career_seasons", ("player_id", "season_label", "competition_name"), ("appearances", "goals")),
-                ("player_contracts", ("player_id", "start_date"), ("end_date", "release_clause_eur", "agent")),
-                ("player_national_caps", ("player_id", "as_of"), ("caps", "goals", "debut_date")),
-                ("ranking_rows", ("edition_id",), ("position", "previous_position", "points")),
-                ("team_coach_tenures", ("coach_id", "start_date"), ("end_date",)),
-            ):
-                cond = sql.SQL(" AND ").join(
-                    sql.SQL("c.{col} = d.{col}").format(col=sql.Identifier(col)) for col in key_cols
-                )
-                if coalesce_cols:
-                    set_clauses = sql.SQL(", ").join(
-                        sql.SQL("{col} = coalesce(c.{col}, d.{col})").format(col=sql.Identifier(col))
-                        for col in coalesce_cols
-                    )
+                # 1b) Collect dup keys before rebinding, then perform two-step provider_ids rotation
+                dup_all_keys = [
+                    (str(r[0]), str(r[1]))
+                    for r in conn.execute(
+                        """SELECT provider::text, provider_key
+                           FROM core.provider_ids
+                           WHERE entity_type = 'team' AND entity_id = %s
+                           ORDER BY provider, provider_key""",
+                        (d_id,),
+                    ).fetchall()
+                ]
+                if promote_dup_key:
+                    # Demote canon's old provider key FIRST (keeping it as is_current=false historical alias!)
                     conn.execute(
-                        sql.SQL(
-                            """UPDATE core.{t} c
-                               SET {sets}, updated_at = now()
-                               FROM core.{t} d
-                               WHERE c.team_id = %s AND d.team_id = %s AND {cond}"""
-                        ).format(t=sql.Identifier(tbl), sets=set_clauses, cond=cond),
-                        (c_id, d_id),
+                        """UPDATE core.provider_ids
+                           SET is_current = false, updated_at = now()
+                           WHERE entity_type = 'team' AND provider = %s AND entity_id = %s AND is_current""",
+                        (prov, c_id),
                     )
+                _rebind_provider_ids(conn, "team", d_id, c_id)
+
+                # 1c) Preserve canon display name (or apply --canon-name) & merge entity_names WITH valid_from/valid_to
+                if clean_canon_name and clean_canon_name != old_canon_name:
+                    conn.execute(
+                        "UPDATE core.teams SET name = %s, country_code = coalesce(country_code, %s), updated_at = now() WHERE id = %s",
+                        (clean_canon_name, d_country, c_id),
+                    )
+                    _upsert_entity_name(conn, "team", c_id, clean_canon_name, "official", source=_OPERATOR_NAME_SOURCE)
+                elif d_country and not c_country:
+                    conn.execute(
+                        "UPDATE core.teams SET country_code = %s, updated_at = now() WHERE id = %s",
+                        (d_country, c_id),
+                    )
+                if dup_name and dup_name.strip() and dup_name.strip().lower() != (final_canon_name or "").strip().lower():
+                    conn.execute(
+                        """INSERT INTO core.entity_names(entity_type, entity_id, name, normalized, kind, source)
+                           VALUES ('team', %s, %s, %s, 'alias', %s)
+                           ON CONFLICT DO NOTHING""",
+                        (c_id, dup_name.strip(), normalize(dup_name.strip()) or dup_name.strip().lower(), _OPERATOR_NAME_SOURCE),
+                    )
+                # Move non-colliding entity_names rows intact (preserving valid_from, valid_to, kind, source!)
                 conn.execute(
-                    sql.SQL(
-                        """DELETE FROM core.{t} d
-                           WHERE d.team_id = %s
-                             AND EXISTS (SELECT 1 FROM core.{t} c WHERE c.team_id = %s AND {cond})"""
-                    ).format(t=sql.Identifier(tbl), cond=cond),
-                    (d_id, c_id),
+                    """UPDATE core.entity_names d
+                       SET entity_id = %s, updated_at = now()
+                       WHERE d.entity_type = 'team' AND d.entity_id = %s
+                         AND NOT EXISTS (
+                           SELECT 1 FROM core.entity_names c
+                           WHERE c.entity_type = 'team' AND c.entity_id = %s AND c.normalized = d.normalized
+                         )""",
+                    (c_id, d_id, c_id),
                 )
+                # Merge any colliding normalized names while preserving dated intervals & higher-precedence kind/source
+                for nm, norm_val, knd, vf, vt, src in conn.execute(
+                    """SELECT name, normalized, kind::text, valid_from, valid_to, source::text
+                       FROM core.entity_names
+                       WHERE entity_type = 'team' AND entity_id = %s""",
+                    (d_id,),
+                ).fetchall():
+                    ex_c = conn.execute(
+                        """SELECT valid_from, valid_to FROM core.entity_names
+                           WHERE entity_type = 'team' AND entity_id = %s AND normalized = %s""",
+                        (c_id, norm_val),
+                    ).fetchone()
+                    eff_vf = min(ex_c[0], vf) if (ex_c and ex_c[0] and vf) else (vf or (ex_c[0] if ex_c else None))
+                    eff_vt = max(ex_c[1], vt) if (ex_c and ex_c[1] and vt) else (vt or (ex_c[1] if ex_c else None))
+                    _upsert_entity_name(conn, "team", c_id, nm, knd, valid_from=eff_vf, valid_to=eff_vt, source=src)
+                conn.execute("DELETE FROM core.entity_names WHERE entity_type = 'team' AND entity_id = %s", (d_id,))
+
+                # 1d) Move non-match team tables from dup_id -> canon_id with as_of comparison & payload coalescing
                 conn.execute(
-                    sql.SQL("UPDATE core.{t} SET team_id = %s WHERE team_id = %s").format(t=sql.Identifier(tbl)),
+                    """INSERT INTO core.team_seasons(team_id, competition_season_id)
+                       SELECT %s, competition_season_id FROM core.team_seasons WHERE team_id = %s
+                       ON CONFLICT DO NOTHING""",
                     (c_id, d_id),
                 )
+                conn.execute("DELETE FROM core.team_seasons WHERE team_id = %s", (d_id,))
 
-            # Mark dup merged_into = canon_id (flatten chains, never DELETE core.teams)
-            conn.execute(
-                "UPDATE core.teams SET merged_into = %s, updated_at = now() WHERE id = %s OR merged_into = %s",
-                (c_id, d_id, d_id),
-            )
-
-            # 1e) ALL ops.provider_links locks & updates (incl. extra_dup_pl!) BEFORE ops.reep_links (ascending key order)
-            dup_key_set = set(dup_all_keys)
-            extra_dup_pl = [
-                (str(r[0]), str(r[1]))
-                for r in conn.execute(
-                    """SELECT provider::text, provider_key
-                       FROM ops.provider_links
-                       WHERE entity_type = 'team' AND entity_id = %s AND rule = 'reep_bridge'
-                       ORDER BY provider::text, provider_key""",
-                    (d_id,),
+                # core.standings_official: compare as_of on collisions (keep newer; fail closed on equal as_of conflict!)
+                st_collisions = conn.execute(
+                    """SELECT d.id, c.id, d.as_of, c.as_of,
+                              (d.position, d.played, d.won, d.drawn, d.lost, d.goals_for, d.goals_against, d.points),
+                              (c.position, c.played, c.won, c.drawn, c.lost, c.goals_for, c.goals_against, c.points)
+                       FROM core.standings_official d
+                       JOIN core.standings_official c
+                         ON c.competition_season_id = d.competition_season_id
+                        AND c.stage IS NOT DISTINCT FROM d.stage
+                        AND c.group_name IS NOT DISTINCT FROM d.group_name
+                        AND c.source = d.source
+                        AND c.team_id = %s
+                       WHERE d.team_id = %s""",
+                    (c_id, d_id),
                 ).fetchall()
-            ]
-            pl_keys = sorted(
-                dup_key_set
-                | set(extra_dup_pl)
-                | ({(prov, canon_key)} if promote_dup_key else set())
-            )
-            for p_item, k_item in pl_keys:
-                if (p_item, k_item) in dup_key_set:
-                    conn.execute(
-                        """UPDATE ops.provider_links
-                           SET entity_id = %s
-                           WHERE entity_type = 'team' AND provider = %s AND provider_key = %s
-                             AND rule = 'reep_bridge' AND quarantined_at IS NULL
-                             AND entity_id IS DISTINCT FROM %s""",
-                        (c_id, p_item, k_item, c_id),
-                    )
-                else:
-                    conn.execute(
-                        """SELECT 1 FROM ops.provider_links
-                           WHERE entity_type = 'team' AND provider = %s AND provider_key = %s
-                           FOR UPDATE""",
-                        (p_item, k_item),
-                    )
-            if _has_reep_links_table(conn):
-                if promote_dup_key:
-                    rebind_reep_link_key(
-                        conn, "team", prov, canon_key, c_id, is_current=False, reason="team_key_rotated",
-                    )
-                rebind_reep_links_on_merge(conn, "team", d_id, c_id, reason="team_key_rotated")
+                for d_sid_row, c_sid_row, d_asof, c_asof, d_pay, c_pay in st_collisions:
+                    if d_asof is not None and (c_asof is None or d_asof > c_asof):
+                        conn.execute("DELETE FROM core.standings_official WHERE id = %s", (c_sid_row,))
+                    elif c_asof is not None and (d_asof is None or c_asof > d_asof):
+                        conn.execute("DELETE FROM core.standings_official WHERE id = %s", (d_sid_row,))
+                    elif d_pay != c_pay:
+                        raise ValueError(
+                            f"CONFLICTING_STANDINGS_OFFICIAL_AT_SAME_AS_OF: dup row={d_sid_row} vs canon row={c_sid_row}"
+                        )
+                    else:
+                        conn.execute("DELETE FROM core.standings_official WHERE id = %s", (d_sid_row,))
+                conn.execute("UPDATE core.standings_official SET team_id = %s WHERE team_id = %s", (c_id, d_id))
+                conn.execute("UPDATE core.league_player_seasons SET team_id = %s WHERE team_id = %s", (c_id, d_id))
+                conn.execute("UPDATE core.player_market_values SET team_id = %s WHERE team_id = %s", (c_id, d_id))
+                conn.execute("UPDATE core.player_transfers SET from_team_id = %s WHERE from_team_id = %s", (c_id, d_id))
+                conn.execute("UPDATE core.player_transfers SET to_team_id = %s WHERE to_team_id = %s", (c_id, d_id))
 
-            # Close pending SAME_PROVIDER_TEAM_SPLIT reviews so Reep bridge is unblocked immediately!
-            reviews_closed = _close_identity_reviews(
-                conn,
-                entity_type="team",
-                reason="SAME_PROVIDER_TEAM_SPLIT",
-                resolved_entity_id=c_id,
-                provider_keys=[canon_key, dup_key],
-                candidate_ids=[d_id],
-            )
-            conn.execute("DELETE FROM ops.dirty_scopes WHERE team_id = %s", (d_id,))
-            _bump_resource_version(conn, "team", c_id)
+                # Coalesce compatible non-NULL columns from dup into canon before deleting duplicate non-match rows
+                for tbl, key_cols, coalesce_cols in (
+                    ("player_career_seasons", ("player_id", "season_label", "competition_name"), ("appearances", "goals")),
+                    ("player_contracts", ("player_id", "start_date"), ("end_date", "release_clause_eur", "agent")),
+                    ("player_national_caps", ("player_id", "as_of"), ("caps", "goals", "debut_date")),
+                    ("ranking_rows", ("edition_id",), ("position", "previous_position", "points")),
+                    ("team_coach_tenures", ("coach_id", "start_date"), ("end_date",)),
+                ):
+                    cond = sql.SQL(" AND ").join(
+                        sql.SQL("c.{col} = d.{col}").format(col=sql.Identifier(col)) for col in key_cols
+                    )
+                    if coalesce_cols:
+                        set_clauses = sql.SQL(", ").join(
+                            sql.SQL("{col} = coalesce(c.{col}, d.{col})").format(col=sql.Identifier(col))
+                            for col in coalesce_cols
+                        )
+                        conn.execute(
+                            sql.SQL(
+                                """UPDATE core.{t} c
+                                   SET {sets}, updated_at = now()
+                                   FROM core.{t} d
+                                   WHERE c.team_id = %s AND d.team_id = %s AND {cond}"""
+                            ).format(t=sql.Identifier(tbl), sets=set_clauses, cond=cond),
+                            (c_id, d_id),
+                        )
+                    conn.execute(
+                        sql.SQL(
+                            """DELETE FROM core.{t} d
+                               WHERE d.team_id = %s
+                                 AND EXISTS (SELECT 1 FROM core.{t} c WHERE c.team_id = %s AND {cond})"""
+                        ).format(t=sql.Identifier(tbl), cond=cond),
+                        (d_id, c_id),
+                    )
+                    conn.execute(
+                        sql.SQL("UPDATE core.{t} SET team_id = %s WHERE team_id = %s").format(t=sql.Identifier(tbl)),
+                        (c_id, d_id),
+                    )
 
-            # === BEAT 2 INSIDE THE SAME ATOMIC TRANSACTION: consolidate ALL 1-to-1 overlapping fixtures ===
-            if overlap_specs:
-                ov_mids = sorted({m for d, c, *_ in overlap_specs for m in (d, c)})
-                post_rows = {
-                    int(r[0]): r
-                    for r in conn.execute(f"{_MATCH_REC_SELECT} WHERE id = ANY(%s)", (ov_mids,)).fetchall()
-                }
-                post_merge_pairs = [
-                    (d_mid, c_mid, sid, rule, post_rows[d_mid], post_rows[c_mid])
-                    for d_mid, c_mid, sid, rule, _dr, _cr in overlap_specs
-                    if d_mid in post_rows and c_mid in post_rows
-                ]
-                governed_ht_mids = {
-                    int(r[0])
-                    for r in conn.execute(
-                        "SELECT match_id FROM core.match_score_selections WHERE score_phase = 'half_time' AND match_id = ANY(%s)",
-                        (ov_mids,),
-                    ).fetchall()
-                }
-                touched_matches: set[int] = set()
-                touched_teams: set[int] = set()
-                merged_ov = _execute_match_merges(
-                    conn,
-                    agg_target,
-                    post_merge_pairs,
-                    governed_ht_mids,
-                    touched_matches,
-                    touched_editions,
-                    touched_teams,
-                    drain_summary,
-                    adopt_opta_date=False,
-                    in_existing_tx=True,
-                    allow_loser_forecasts=allow_loser_forecasts,
+                # Mark dup merged_into = canon_id (flatten chains, never DELETE core.teams)
+                conn.execute(
+                    "UPDATE core.teams SET merged_into = %s, updated_at = now() WHERE id = %s OR merged_into = %s",
+                    (c_id, d_id, d_id),
                 )
-                if merged_ov != len(overlap_specs):
-                    raise RuntimeError(
-                        f"ATOMIC_OVERLAP_MERGE_INCOMPLETE: expected {len(overlap_specs)} overlapping fixture merges, "
-                        f"got {merged_ov}; rolling back team rotation atomically"
+
+                # 1e) ALL ops.provider_links locks & updates (incl. extra_dup_pl!) BEFORE ops.reep_links (ascending key order)
+                dup_key_set = set(dup_all_keys)
+                extra_dup_pl = [
+                    (str(r[0]), str(r[1]))
+                    for r in conn.execute(
+                        """SELECT provider::text, provider_key
+                           FROM ops.provider_links
+                           WHERE entity_type = 'team' AND entity_id = %s AND rule = 'reep_bridge'
+                           ORDER BY provider::text, provider_key""",
+                        (d_id,),
+                    ).fetchall()
+                ]
+                pl_keys = sorted(
+                    dup_key_set
+                    | set(extra_dup_pl)
+                    | ({(prov, canon_key)} if promote_dup_key else set())
+                )
+                for p_item, k_item in pl_keys:
+                    if (p_item, k_item) in dup_key_set:
+                        conn.execute(
+                            """UPDATE ops.provider_links
+                               SET entity_id = %s
+                               WHERE entity_type = 'team' AND provider = %s AND provider_key = %s
+                                 AND rule = 'reep_bridge' AND quarantined_at IS NULL
+                                 AND entity_id IS DISTINCT FROM %s""",
+                            (c_id, p_item, k_item, c_id),
+                        )
+                    else:
+                        conn.execute(
+                            """SELECT 1 FROM ops.provider_links
+                               WHERE entity_type = 'team' AND provider = %s AND provider_key = %s
+                               FOR UPDATE""",
+                            (p_item, k_item),
+                        )
+                if _has_reep_links_table(conn):
+                    if promote_dup_key:
+                        rebind_reep_link_key(
+                            conn, "team", prov, canon_key, c_id, is_current=False, reason="team_key_rotated",
+                        )
+                    rebind_reep_links_on_merge(conn, "team", d_id, c_id, reason="team_key_rotated")
+
+                # Close pending SAME_PROVIDER_TEAM_SPLIT reviews strictly for this provider/pair so Reep is unblocked!
+                reviews_closed = _close_identity_reviews(
+                    conn,
+                    entity_type="team",
+                    reason="SAME_PROVIDER_TEAM_SPLIT",
+                    resolved_entity_id=c_id,
+                    provider=prov,
+                    provider_keys=[canon_key, dup_key],
+                    exact_candidate_pair=[c_id, d_id],
+                )
+                conn.execute("DELETE FROM ops.dirty_scopes WHERE team_id = %s", (d_id,))
+                _bump_resource_version(conn, "team", c_id)
+
+                # === BEAT 2 INSIDE THE SAME ATOMIC TRANSACTION: consolidate ALL 1-to-1 overlapping fixtures ===
+                if overlap_specs:
+                    ov_mids = sorted({m for d, c, *_ in overlap_specs for m in (d, c)})
+                    post_rows = {
+                        int(r[0]): r
+                        for r in conn.execute(f"{_MATCH_REC_SELECT} WHERE id = ANY(%s)", (ov_mids,)).fetchall()
+                    }
+                    post_merge_pairs = [
+                        (d_mid, c_mid, sid, rule, post_rows[d_mid], post_rows[c_mid])
+                        for d_mid, c_mid, sid, rule, _dr, _cr in overlap_specs
+                        if d_mid in post_rows and c_mid in post_rows
+                    ]
+                    governed_ht_mids = {
+                        int(r[0])
+                        for r in conn.execute(
+                            "SELECT match_id FROM core.match_score_selections WHERE score_phase = 'half_time' AND match_id = ANY(%s)",
+                            (ov_mids,),
+                        ).fetchall()
+                    }
+                    touched_matches: set[int] = set()
+                    touched_teams: set[int] = set()
+                    merged_ov = _execute_match_merges(
+                        conn,
+                        agg_target,
+                        post_merge_pairs,
+                        governed_ht_mids,
+                        touched_matches,
+                        touched_editions,
+                        touched_teams,
+                        drain_summary,
+                        adopt_opta_date=False,
+                        in_existing_tx=True,
+                        allow_loser_forecasts=allow_loser_forecasts,
                     )
+                    if merged_ov != len(overlap_specs):
+                        raise RuntimeError(
+                            f"ATOMIC_OVERLAP_MERGE_INCOMPLETE: expected {len(overlap_specs)} overlapping fixture merges, "
+                            f"got {merged_ov}; rolling back team rotation atomically"
+                        )
+        except BaseException:
+            _rollback_unmerged_copied_forecasts(agg_target, copied_flog_rot, copied_lf_rot, set(), core_conn=conn)
+            raise
 
         plan["overlapping_fixtures_merged"] = int(merged_ov)
         plan["reviews_closed"] = int(reviews_closed)
@@ -3383,15 +3486,17 @@ def rotate_team_key(
             plan["status"] = "incomplete"
 
         if agg_ok and touched_editions:
+            safe_rebuild_eds = filter_safe_rebuild_editions(agg_target, sorted(touched_editions), agg_conn=agg_target)
             with conn.transaction():
-                conn.execute(
-                    """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
-                       SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e
-                       FROM unnest(%s::integer[]) AS e
-                       ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
-                       SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
-                    (sorted(touched_editions),),
-                )
+                if safe_rebuild_eds:
+                    conn.execute(
+                        """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
+                           SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e
+                           FROM unnest(%s::integer[]) AS e
+                           ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
+                           SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
+                        (sorted(safe_rebuild_eds),),
+                    )
                 for ed_id in sorted(touched_editions):
                     _bump_resource_version(conn, "competition_season", ed_id)
                 _bump_resource_version(conn, "home", 1)

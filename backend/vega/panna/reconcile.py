@@ -7146,6 +7146,7 @@ def _execute_match_merges(
     opta_3c_withdrawn_mids: set[int] | None = None,
     in_existing_tx: bool = False,
     allow_loser_forecasts: bool = False,
+    require_opta_to_pitchapi: bool = False,
 ) -> int:
     """Execute atomic, zero-loss match merge:
     Step B (conn, SINGLE atomic tx): sorted fixture_ed locks -> FOR UPDATE parent matches -> recheck protected/scores/rounds,
@@ -7433,6 +7434,24 @@ def _execute_match_merges(
                 ).fetchall()
             }
             loser_is_opta_only = loser_has_opta_key - loser_has_pitch_key
+            keeper_is_pitch_only: set[int] = set()
+            if require_opta_to_pitchapi:
+                canon_mids_all = sorted({c for _d, c, *_ in match_merge_pairs})
+                keeper_has_pitch = {
+                    r[0]
+                    for r in cur.execute(
+                        "SELECT entity_id FROM core.provider_ids WHERE entity_type='match' AND provider='pitchapi' AND is_current AND entity_id = ANY(%s)",
+                        (canon_mids_all,),
+                    ).fetchall()
+                }
+                keeper_has_opta = {
+                    r[0]
+                    for r in cur.execute(
+                        "SELECT entity_id FROM core.provider_ids WHERE entity_type='match' AND provider='opta' AND is_current AND entity_id = ANY(%s)",
+                        (canon_mids_all,),
+                    ).fetchall()
+                }
+                keeper_is_pitch_only = keeper_has_pitch - keeper_has_opta
             # Re-check played facts under FOR UPDATE lock for ghost, postponed replacement, & 2B rules!
             locked_fact_probe_pairs = sorted({
                 (int(sid), int(m))
@@ -7468,6 +7487,8 @@ def _execute_match_merges(
                 ):
                     if rule == "pitch_rescheduled_ghost" and c_rec[2] is not None:
                         aborted_2a_editions.add(c_rec[2])
+                    continue
+                if require_opta_to_pitchapi and (d_mid not in loser_is_opta_only or c_mid not in keeper_is_pitch_only):
                     continue
                 (
                     d_sid, d_ed, d_day, d_ko, d_st, d_ht, d_at, d_hs, d_as,
@@ -8066,11 +8087,11 @@ def _execute_match_merges(
                         (ht_governed, ht_governed, eff_adopt_opta, c_mid, d_mid),
                     )
                 elif eff_adopt_opta and d_st in unplayed_statuses and c_st in unplayed_statuses:
-                    summary_moved = True
                     # Astra P2 #1: clear obsolete kickoff_at when match_date shifts to a different calendar day!
-                    # Fable P2: preserve c.source on Tier 5 and explicit_match_pair so PitchAPI stays
-                    # schedule/live owner on unplayed fixtures until Opta takes over after full-time!
+                    # Fable P2 + Astra R2: preserve BOTH c.source AND keeper summary provenance on Tier 5 and
+                    # explicit_match_pair so PitchAPI stays schedule/live owner on unplayed fixtures until full-time!
                     keep_src = rule in ("regular_edition_tier5", "explicit_match_pair")
+                    summary_moved = not keep_src
                     cur.execute(
                         """UPDATE core.matches c
                            SET status = d.status,
