@@ -1,3 +1,4 @@
+import "../../../../../../src/research.css";
 import Page from "../../../../../../src/views/PlayerMatchesPage.jsx";
 import { DEFAULT_LANGUAGE, normalizeLanguage } from "../../../../../../src/i18n/config.js";
 

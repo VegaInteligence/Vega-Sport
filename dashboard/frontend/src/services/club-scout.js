@@ -12,6 +12,7 @@
 import { gameStates } from "./club-game-states.js";
 import { useEffect, useMemo, useState } from "react";
 import { useFootball } from "../hooks/FootballContext.jsx";
+import { activeLocale } from "../i18n/engine.js";
 import {
   compactGeneration,
   compactScope,
@@ -2114,7 +2115,7 @@ export function opponentEloStrength(dossier, levels, opponentId) {
 export const formatMetric = (key, value, { total = false } = {}) => {
   const metric = METRICS[key];
   if (value == null || Number.isNaN(value)) return "—";
-  const text = Number(value).toLocaleString("fr-FR", {
+  const text = Number(value).toLocaleString(activeLocale(), {
     minimumFractionDigits: total ? 0 : metric.digits,
     maximumFractionDigits: total ? 0 : metric.digits,
   });

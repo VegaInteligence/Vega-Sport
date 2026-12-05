@@ -141,6 +141,7 @@ export function PlayerOfTheWeek({
             name={p.name}
             url={p.imageUrl}
             className="player-avatar home-avatar-xl"
+            priority
           />
           <span>
             <strong>{p.name}</strong>
@@ -157,6 +158,7 @@ export function PlayerOfTheWeek({
             name={p.name}
             url={p.imageUrl}
             className="player-avatar home-avatar-xl"
+            priority
           />
           <span>
             <strong>{p.name}</strong>

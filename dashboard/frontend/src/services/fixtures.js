@@ -1,4 +1,5 @@
 import { normalizeText } from "../model.js";
+import { activeLocale } from "../i18n/engine.js";
 
 export const FIXTURE_TIME_ZONE = "Europe/Paris";
 const dayFormatter = new Intl.DateTimeFormat("en-CA", {
@@ -38,11 +39,11 @@ export function fixtureWeek(day) {
   return { start, end: shiftDay(start, 6) };
 }
 const dayLabelFormats = new Map();
-export function dayLabel(day, options = {}) {
-  const key = JSON.stringify(options);
+export function dayLabel(day, options = {}, locale = activeLocale()) {
+  const key = `${locale}|${JSON.stringify(options)}`;
   let format = dayLabelFormats.get(key);
   if (!format) {
-    format = new Intl.DateTimeFormat("fr-FR", {
+    format = new Intl.DateTimeFormat(locale, {
       timeZone: "UTC",
       day: "numeric",
       month: "long",

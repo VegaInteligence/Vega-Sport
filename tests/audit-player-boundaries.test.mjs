@@ -71,6 +71,7 @@ const last = (name) => seen.filter((call) => call.name === name).at(-1)?.props;
 
 let currentFootball;
 const details = load("components/PlayerDetails.jsx", {
+  "../player-performance.css": {},
   react: React,
   "next/link": { __esModule: true, default: ({ href, children }) => e("a", { href }, children) },
   "../hooks/FootballContext.jsx": { useFootball: () => currentFootball },

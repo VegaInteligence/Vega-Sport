@@ -8,7 +8,7 @@ import { BookmarkButton, ComparePlayerButton } from "./ResearchUI.jsx";
 import { PercentileBar } from "./PlayerScoutCharts.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { localizeMetricLabel, localizePositionBucket } from "../i18n/domain.js";
-import { formatLocalizedNumber } from "../i18n/details-client.js";
+import { formatLocalizedNumber } from "../i18n/formatters.js";
 import scout from "./PlayerScout.module.css";
 export default function PlayerSimilarity({ profile, cohorts }) {
   const f = useFootball();

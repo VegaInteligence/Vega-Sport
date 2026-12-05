@@ -15,6 +15,7 @@ import {
   cardCacheHeaders,
   requestCardLanguage,
 } from "../../../src/i18n/cards-server.js";
+import { fetchCardImageDataUrl } from "../../../src/server/safe-card-image.js";
 
 export const dynamic = "force-dynamic";
 
@@ -48,25 +49,7 @@ async function loadFonts() {
   return fonts;
 }
 
-const IMAGE_TYPES = /^image\/(?:png|jpeg|webp|gif|svg\+xml)$/;
-async function dataUrl(url) {
-  if (!url || !url.startsWith("https://")) return null;
-  try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(3000) });
-    const type = (response.headers.get("content-type") || "").split(";")[0].trim();
-    if (!response.ok || !IMAGE_TYPES.test(type)) return null;
-    const bytes = Buffer.from(await response.arrayBuffer());
-    if (bytes.length > 2_000_000) return null;
-    const sharp = (await import("sharp")).default;
-    const png = await sharp(bytes)
-      .resize(320, 320, { fit: "inside", withoutEnlargement: true })
-      .png()
-      .toBuffer();
-    return `data:image/png;base64,${png.toString("base64")}`;
-  } catch {
-    return null;
-  }
-}
+const dataUrl = (url) => fetchCardImageDataUrl(url, { maxSide: 320, timeoutMs: 3000 });
 
 /** GET /api/og?kind=player|club|match&id=…[&season=…]: 1200 × 630 landscape Open Graph PNG. */
 export async function GET(request) {

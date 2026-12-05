@@ -11,9 +11,11 @@ export default function ApiImage({
   onLoad,
   onError,
   loading = "lazy",
+  priority = false,
   ...props
 }) {
   const [visibilityRef, visible] = useImageIntent(src, Boolean(src));
+  const ready = priority || visible;
   const imageRef = useRef(null);
   const requestRef = useRef(null);
   const handlersRef = useRef({ onLoad, onError });
@@ -29,7 +31,7 @@ export default function ApiImage({
   }, [onLoad, onError]);
   useEffect(() => {
     const node = imageRef.current;
-    if (!src || !visible || !node) return;
+    if (!src || !ready || !node) return;
     const controller = new AbortController();
     const request = {
       node,
@@ -83,7 +85,7 @@ export default function ApiImage({
       controller.abort();
       request.release?.();
     };
-  }, [src, visible]);
+  }, [src, ready]);
   const settle = (handler, event) => {
     const request = requestRef.current;
     if (
@@ -116,7 +118,8 @@ export default function ApiImage({
       {...props}
       key={src}
       ref={ref}
-      loading={visible ? "eager" : loading}
+      loading={priority || visible ? "eager" : loading}
+      fetchPriority={priority ? "high" : undefined}
       onLoad={(event) => settle("onLoad", event)}
       onError={(event) => settle("onError", event)}
     />

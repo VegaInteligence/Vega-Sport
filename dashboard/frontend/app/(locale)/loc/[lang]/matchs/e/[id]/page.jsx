@@ -1,3 +1,6 @@
+import "../../../../../../../src/match-analysis.css";
+import "../../../../../../../src/research.css";
+import "../../../../../../../src/competition-selector.css";
 import Page from "../../../../../../../src/views/MatchesPage.jsx";
 import {
   buildStaticEntityMetadata,

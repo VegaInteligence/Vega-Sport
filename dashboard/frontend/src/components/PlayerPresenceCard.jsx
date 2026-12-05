@@ -12,7 +12,7 @@ import { number } from "../services/format.js";
 import { HeatmapPitch } from "./PlayerScoutCharts.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { pluralKey } from "../i18n/engine.js";
-import { formatLocalizedNumber } from "../i18n/details-client.js";
+import { formatLocalizedNumber } from "../i18n/formatters.js";
 import s from "./PlayerScout.module.css";
 
 export default function PlayerPresenceCard({ id, rows }) {

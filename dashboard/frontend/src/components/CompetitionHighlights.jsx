@@ -15,17 +15,18 @@ import {
 import { leagueStrength, useLeagueLevels } from "../services/league-levels.js";
 import LeagueStrengthCard from "./LeagueStrengthCard.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
-import { formatClock, formatLocalizedDate } from "../i18n/details-client.js";
+import { formatClock, formatLocalizedDate, useVisitorTimeZone } from "../i18n/formatters.js";
 
 function HighlightMatch({ match, competition, season, upcoming }) {
   const f = useFootball();
   const { td, locale } = useI18n();
+  const timeZone = useVisitorTimeZone();
   const kickoff = highlightKickoff(match);
   const dateValue = kickoff !== null ? new Date(kickoff).toISOString() : validDay(match.date) ? match.date : "";
   const label = dateValue
-    ? formatLocalizedDate(dateValue, locale, { day: "numeric", month: "short", year: "numeric", timeZone: "Europe/Paris" })
+    ? formatLocalizedDate(dateValue, locale, { day: "numeric", month: "short", year: "numeric", timeZone })
     : td("comp.highlights.dateTbd");
-  const hour = upcoming && kickoff !== null ? formatClock(kickoff, locale) : null;
+  const hour = upcoming && kickoff !== null ? formatClock(kickoff, locale, timeZone) : null;
   const home = highlightTeam(match, "home"), away = highlightTeam(match, "away");
   return (
     <Link

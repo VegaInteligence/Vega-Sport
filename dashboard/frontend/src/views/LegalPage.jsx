@@ -20,7 +20,7 @@ import {
   legalSiblingTitle,
 } from "../i18n/legal-server.js";
 
-const SITE = "https://vegasport.vercel.app";
+import { SITE_URL as SITE } from "../brand-config.js";
 
 /** The page's metadata: title, description, canonical (the bare address, the one given to Google). */
 export function legalMetadata(page, lang = DEFAULT_LANGUAGE) {

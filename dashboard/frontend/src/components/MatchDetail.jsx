@@ -924,7 +924,7 @@ export default function MatchDetail({ match: initialMatch }) {
             className="scoreboard-team"
             href={teamHref(f, match, match.home)}
           >
-            <Media name={homeName} url={match.home.imageUrl} />
+            <Media name={homeName} url={match.home.imageUrl} priority />
             <div>
               <strong>{homeName}</strong>
               <span>
@@ -988,7 +988,7 @@ export default function MatchDetail({ match: initialMatch }) {
             className="scoreboard-team scoreboard-away"
             href={teamHref(f, match, match.away)}
           >
-            <Media name={awayName} url={match.away.imageUrl} />
+            <Media name={awayName} url={match.away.imageUrl} priority />
             <div>
               <strong>{awayName}</strong>
               <span>

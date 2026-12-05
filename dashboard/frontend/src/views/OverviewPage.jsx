@@ -31,6 +31,7 @@ import {
   HOME_PRIORITY,
   localLeagues,
   localMatches,
+  priorityOf,
 } from "../services/home-priority.js";
 import { chooseUpcoming } from "../services/home-upcoming.js";
 import { favouriteSets, titleRaceOpening } from "../services/preference-effects.js";
@@ -510,7 +511,7 @@ function CompactOverview() {
         rules: data.rules,
         now,
         local: localPool,
-        priority: HOME_PRIORITY,
+        priority: priorityOf(f.preferences?.homePriority),
       }),
       tickerUpcoming = archived
         ? null
@@ -764,7 +765,7 @@ function OverviewContent({
         competitions={competitions}
         period={matchWeek}
         localLeagues={countryLeagues}
-        priority={HOME_PRIORITY}
+        priority={priorityOf(f.preferences?.homePriority)}
         favourites={favourites.clubs}
         upcoming={tickerUpcoming}
         now={now}

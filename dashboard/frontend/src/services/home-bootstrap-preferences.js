@@ -6,6 +6,7 @@ export const DEFAULT_HOME_STATE = Object.freeze({
     favoriteLeagueIds: Object.freeze([]),
     onboardingComplete: false,
     homeCountry: "",
+    homePriority: "",
   }),
   season: "",
   personalTeams: Object.freeze([]),
@@ -21,6 +22,7 @@ export function normalizeHomeState(input) {
       favoriteLeagueIds: [],
       onboardingComplete: false,
       homeCountry: "",
+      homePriority: "",
     },
     season: "",
     personalTeams: [],
@@ -77,6 +79,10 @@ export function normalizeHomeState(input) {
         typeof p.homeCountry === "string" &&
         /^(?:[A-Z]{3}|none)$/.test(p.homeCountry)
           ? p.homeCountry
+          : "",
+      homePriority:
+        p.homePriority === "location" || p.homePriority === "importance"
+          ? p.homePriority
           : "",
     },
     season: season(input.season),

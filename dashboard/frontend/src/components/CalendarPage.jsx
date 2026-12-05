@@ -18,7 +18,8 @@ import { useResource } from "../services/resources.js";
 import { competitionIndex, fixtureCompetition } from "../services/competition-identity.js";
 import { orderedCompetitions } from "../services/competition-selector.js";
 import { involvesFavourite } from "../services/preference-effects.js";
-import { kickoffFormatter, parisDay, shiftDay } from "../services/fixtures.js";
+import { parisDay, shiftDay } from "../services/fixtures.js";
+import { formatClock, useVisitorTimeZone } from "../i18n/formatters.js";
 import {
   byDay,
   calendarPlace,
@@ -218,12 +219,13 @@ const OFF_KEYS = {
 };
 function Row({ entry, now, day, favourite, liveData = null }) {
   const f = useFootball(),
-    { t } = useI18n(),
+    { t, locale } = useI18n(),
+    timeZone = useVisitorTimeZone(),
     { fixture, kickoff } = entry,
     state = fixtureState(fixture, kickoff, now);
   const home = fixture.home_team || {},
     away = fixture.away_team || {};
-  const hour = kickoff === null ? t("calendar.tbd") : kickoffFormatter.format(kickoff);
+  const hour = kickoff === null ? t("calendar.tbd") : formatClock(kickoff, locale, timeZone);
   // GH #409 (BH-01): past KO + 4.5h (`state === "stale"`), retain finished/abandoned provisional results from /live/scores.
   const provisionalPast =
     state === "stale" &&

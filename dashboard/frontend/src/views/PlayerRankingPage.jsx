@@ -47,12 +47,13 @@ const width = (rank, offset = 0) =>
 function Bar({ w }) {
   return <span className="rank-bar" style={{ width: w }} aria-hidden="true" />;
 }
-function Avatar({ entry, className }) {
+function Avatar({ entry, className, priority = false }) {
   return entry ? (
     <Media
       name={entry.name}
       url={entry.imageUrl}
       className={`player-avatar ${className}`}
+      priority={priority}
     />
   ) : (
     <span className={`${className} rank-avatar-empty`} aria-hidden="true">
@@ -108,10 +109,10 @@ function PodiumPlace({ rank, medal, entry, second }) {
           tabIndex={-1}
           aria-hidden="true"
         >
-          <Avatar entry={entry} className="podium-avatar" />
+          <Avatar entry={entry} className="podium-avatar" priority={rank === 1} />
         </Link>
       ) : (
-        <Avatar entry={entry} className="podium-avatar" />
+        <Avatar entry={entry} className="podium-avatar" priority={rank === 1} />
       )}
       <div className="podium-identity">
         {rank === 1 && <span className="podium-kicker">{t("ballonDor.leadingRace")}</span>}

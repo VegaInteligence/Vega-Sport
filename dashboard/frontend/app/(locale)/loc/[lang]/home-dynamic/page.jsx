@@ -1,3 +1,4 @@
+import "../../../../../src/match-analysis.css";
 import Page from "../../../../../src/views/OverviewPage.jsx";
 import { cookies, headers } from "next/headers";
 import Providers from "../../../../providers.jsx";
@@ -26,8 +27,8 @@ export async function generateMetadata({ params }) {
   }
 }
 
-export default async function HomeDynamicPage({ searchParams }) {
-  const values = await searchParams;
+export default async function HomeDynamicPage({ params, searchParams }) {
+  const [resolved, values] = await Promise.all([params, searchParams]);
   const search = new URLSearchParams(
     Object.entries(values || {}).flatMap(([key, value]) =>
       Array.isArray(value) ? value.map((item) => [key, item]) : [[key, value]],
@@ -56,7 +57,7 @@ export default async function HomeDynamicPage({ searchParams }) {
     <>
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: safeJsonLd(websiteJsonLd()) }}
+        dangerouslySetInnerHTML={{ __html: safeJsonLd(websiteJsonLd(resolved?.lang)) }}
       />
       <Providers home bootstrap={bootstrap}>
         <Page />

@@ -100,6 +100,7 @@ test("calendar and home preview render each Premier League with its own logo and
     "../services/preference-effects.js": await import("../dashboard/frontend/src/services/preference-effects.js"),
     "../i18n/I18nProvider.jsx": defaultI18nStub,
     "../i18n/engine.js": i18nEngine,
+    "../i18n/formatters.js": await import("../dashboard/frontend/src/i18n/formatters.js"),
   };
   const filename = path.join(
     root,

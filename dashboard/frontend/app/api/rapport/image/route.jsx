@@ -7,6 +7,7 @@ import {
   cardCacheHeaders,
   requestCardLanguage,
 } from "../../../../src/i18n/cards-server.js";
+import { fetchCardImageDataUrl } from "../../../../src/server/safe-card-image.js";
 
 export const dynamic = "force-dynamic";
 
@@ -34,25 +35,8 @@ async function loadFonts() {
   return fonts;
 }
 
-const IMAGE_TYPES = /^image\/(?:png|jpeg|webp|gif|svg\+xml)$/;
 /** An image as a data URL, or nothing: a card never fails for a portrait or a crest. */
-async function dataUrl(url) {
-  if (!url || !url.startsWith("https://")) return null;
-  try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
-    const type = (response.headers.get("content-type") || "").split(";")[0].trim();
-    if (!response.ok || !IMAGE_TYPES.test(type)) return null;
-    const bytes = Buffer.from(await response.arrayBuffer());
-    if (bytes.length > 2_000_000) return null;
-    // The renderer reads a WebP's size but does not draw it: every image becomes a PNG of
-    // 480 px at most (sharp, an optional dependency of next), else the initials are drawn.
-    const sharp = (await import("sharp")).default;
-    const png = await sharp(bytes).resize(480, 480, { fit: "inside", withoutEnlargement: true }).png().toBuffer();
-    return `data:image/png;base64,${png.toString("base64")}`;
-  } catch {
-    return null;
-  }
-}
+const dataUrl = (url) => fetchCardImageDataUrl(url, { maxSide: 480, timeoutMs: 5000 });
 
 /** GET /api/rapport/image?id=…&n=1…6[&season=…]: one image of a report, 1080 × 1350 PNG. */
 export async function GET(request) {

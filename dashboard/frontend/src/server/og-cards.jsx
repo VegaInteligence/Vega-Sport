@@ -4,6 +4,7 @@
  */
 import React from "react";
 import { BRAND_IVORY, WORDMARK } from "../brand-mark.js";
+import { BRAND_NAME, BRAND_TAGLINE_EN, SITE_HOST } from "../brand-config.js";
 import { mediaInitials } from "../services/format.js";
 import { cardCopy, cardDate, cardFormat, cardNumber, cardPosition } from "../i18n/cards-server.js";
 import { localizeCountry } from "../i18n/countries.js";
@@ -174,8 +175,8 @@ function Frame({ kicker, children }) {
           color: MUTED,
         }}
       >
-        <div style={{ display: "flex" }}>vegasport.vercel.app</div>
-        <div style={{ display: "flex" }}>Vega Intelligence · Sports Analytics</div>
+        <div style={{ display: "flex" }}>{SITE_HOST}</div>
+        <div style={{ display: "flex" }}>{`${BRAND_NAME} · ${BRAND_TAGLINE_EN}`}</div>
       </div>
     </div>
   );
@@ -352,7 +353,7 @@ export function ogCard(kind, entityReady, images = {}, lang = "fr") {
         <Tile
           label={copy.competition}
           value={formatRound(seo.round, seo.league, copy)}
-          sub={seo.league || "Vega Intelligence"}
+          sub={seo.league || BRAND_NAME}
           color={INK}
         />
         <Tile

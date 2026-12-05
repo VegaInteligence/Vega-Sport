@@ -136,8 +136,9 @@ test("FM-2.2: SettingsPicker locks body overflow on mobile sheet only, HomeSetti
 });
 
 test("FM-2.3: Intl.NumberFormat is cached in details-client/PlayerReplacements, useGlossary avoids mount double-render, engine avoids JSON.stringify keys", async () => {
-  const detailsSrc = read("src/i18n/details-client.js");
-  assert.match(detailsSrc, /numberFormatCache|Intl\.NumberFormat/, "details-client.js must cache Intl.NumberFormat instances");
+  const formattersSrc = read("src/i18n/formatters.js");
+  assert.match(formattersSrc, /numberFormatCache|Intl\.NumberFormat/, "formatters.js must cache Intl.NumberFormat instances");
+  assert.match(read("src/i18n/details-client.js"), /from\s+["']\.\/formatters\.js["']/, "details-client.js must re-export cached formatters");
 
   const replSrc = read("src/components/PlayerReplacements.jsx");
   assert.doesNotMatch(replSrc, /\.toLocaleString\(locale,\s*\{\s*maximumFractionDigits/, "PlayerReplacements Delta must use cached number formatting instead of per-cell toLocaleString");

@@ -5,6 +5,7 @@
 import Link from "next/link";
 import { BadgeEuro, Info, UserRound } from "lucide-react";
 import { LegalField } from "../components/Legal.jsx";
+import { SITE_URL } from "../brand-config.js";
 
 export const terms = {
   path: "/conditions-utilisation",
@@ -49,8 +50,8 @@ export const terms = {
         <>
           <p>
             Ces conditions s'appliquent au site Vega Sport (
-            <a href="https://vegasport.vercel.app">
-              https://vegasport.vercel.app
+            <a href={SITE_URL}>
+              {SITE_URL}
             </a>
             ).
           </p>

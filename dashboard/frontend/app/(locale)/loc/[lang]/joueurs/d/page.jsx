@@ -1,3 +1,4 @@
+import "../../../../../../src/research.css";
 import Page from "../../../../../../src/views/PlayersPage.jsx";
 import {
   buildDynamicEntityMetadata,

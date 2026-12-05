@@ -303,6 +303,7 @@ export default function PlayerScoutRail({
               url={identity.imageUrl}
               fallbackUrl={fallbackUrl}
               className="player-avatar season-player-portrait"
+              priority
             />
             {team?.imageUrl && (
               <span className={s.portraitCrest} title={team.name}>

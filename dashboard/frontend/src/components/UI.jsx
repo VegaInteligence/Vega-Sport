@@ -33,6 +33,7 @@ export function Media({
   size,
   label,
   initials = true,
+  priority = false,
 }) {
   const person =
     kind === "player" ||
@@ -57,6 +58,7 @@ export function Media({
       size={MEDIA_SIZES.includes(size) ? size : undefined}
       label={label === true ? name : label || ""}
       initials={initials}
+      priority={priority}
     />
   );
 }
@@ -138,6 +140,7 @@ function MediaSource({
   size,
   label,
   initials,
+  priority = false,
 }) {
   const [failed, setFailed] = useState(false);
   const [directFailed, setDirectFailed] = useState(false);
@@ -186,6 +189,7 @@ function MediaSource({
       {src ? (
         <MediaImage
           direct={src === direct}
+          priority={priority}
           dimension={
             size ||
             (/season-player-portrait|pc-portrait/.test(className)
@@ -199,7 +203,7 @@ function MediaSource({
           }
           src={src}
           alt=""
-          loading="lazy"
+          loading={priority ? "eager" : "lazy"}
           decoding="async"
           referrerPolicy="no-referrer"
           onLoad={() => setLoaded(src)}
@@ -215,11 +219,11 @@ function MediaSource({
     </span>
   );
 }
-function MediaImage({ direct, dimension, ...props }) {
+function MediaImage({ direct, dimension, priority = false, ...props }) {
   return direct ? (
-    <DirectMediaImage key={props.src} {...props} dimension={dimension} />
+    <DirectMediaImage key={props.src} {...props} dimension={dimension} priority={priority} />
   ) : (
-    <ApiImage {...props} />
+    <ApiImage {...props} priority={priority} />
   );
 }
 /** `fold`: on a phone the card shows closed, its heading alone (PhoneFold). */

@@ -3750,3 +3750,22 @@ html:not([data-route-skeleton]) .route-skeleton {
   color: var(--muted);
   font-size: var(--text-sm);
 }
+
+/* Global toast rendered by ResearchContext (OPT-1B). */
+.research-toast {
+  position: fixed;
+  top: 72px;
+  right: 22px;
+  max-width: min(430px, calc(100vw - 32px));
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 16px;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  z-index: 1000;
+  font-size: var(--text-sm);
+  box-shadow: 0 8px 28px #0002;
+}

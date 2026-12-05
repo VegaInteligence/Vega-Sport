@@ -3,7 +3,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
-const css = await readFile(new URL("../dashboard/frontend/src/analysis.css", import.meta.url), "utf8");
+const css =
+  (await readFile(new URL("../dashboard/frontend/src/analysis.css", import.meta.url), "utf8")) +
+  "\n" +
+  (await readFile(new URL("../dashboard/frontend/src/match-analysis.css", import.meta.url), "utf8"));
 const block = (selector) => {
   const at = css.indexOf("\n" + selector + " {");
   assert.ok(at >= 0, selector);

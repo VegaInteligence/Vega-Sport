@@ -24,6 +24,11 @@ export function getActiveLanguage() {
   return activeLanguage;
 }
 
+export function activeLocale() {
+  return localeOf(activeLanguage);
+}
+globalThis.__vegaActiveLocale = activeLocale;
+
 export function getActiveMessages() {
   return activeMessages;
 }

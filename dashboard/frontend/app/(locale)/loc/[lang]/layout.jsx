@@ -12,13 +12,19 @@ import {
 } from "../../../../src/i18n/config.js";
 import { loadMessages, translate } from "../../../../src/i18n/engine.js";
 import { I18nProvider } from "../../../../src/i18n/I18nProvider.jsx";
+import {
+  BRAND_NAME,
+  BRAND_PRODUCT_NAME,
+  BRAND_SHARE_IMAGE,
+  BRAND_TITLE_TEMPLATE,
+  SITE_URL,
+} from "../../../../src/brand-config.js";
 import "../../../../src/brand-tokens.css";
 import "../../../../src/fonts.css";
 import "../../../../src/theme.css";
 import "../../../../src/styles.css";
 import "../../../../src/analysis.css";
-import "../../../../src/competition-selector.css";
-import "../../../../src/research.css";
+import "../../../../src/national-flags.css";
 import "../../../../src/phone.css";
 import "../../../../src/navigation.css";
 import "../../../../src/filter-bar.css";
@@ -28,13 +34,11 @@ import Consent from "../../../../src/components/Consent.jsx";
 import ThemeRecovery from "../../../../src/components/ThemeRecovery.jsx";
 import "../../../../src/consent.css";
 
-const siteUrl = "https://vegasport.vercel.app";
 // Raised with every new drawing of the icon, so no browser keeps the old one.
 const faviconVersion = 5;
 // The colour the browser gives its own bars: the page's background in each theme (--bg, theme.css).
 const themeColors = { dark: "#0E0F12", light: "#F6F8FB" };
 const themeScript = `var t="dark",s=null,q=null;try{s=localStorage.getItem("statarena.theme")}catch{}try{q=window.matchMedia("(prefers-color-scheme: light)")}catch{}if(s==="light"||s==="dark")t=s;else if(q&&q.matches)t="light";try{document.documentElement.dataset.theme=t}catch{}try{window.__vegaSetFavicon=function(theme){var link=document.getElementById("vega-icon");if(!link){link=document.createElement("link");link.id="vega-icon";link.rel="icon";link.type="image/svg+xml";link.setAttribute("sizes","any");document.head.appendChild(link)}link.href="/branding/vega/icon-"+(theme==="light"?"light":"dark")+".svg?v=${faviconVersion}"};window.__vegaSetFavicon(t)}catch{}try{window.__vegaSetThemeColor=function(theme){var meta=document.getElementById("vega-theme-color")||document.createElement("meta");meta.id="vega-theme-color";meta.name="theme-color";meta.content=theme==="light"?"${themeColors.light}":"${themeColors.dark}";if(!meta.parentNode)document.head.appendChild(meta)};window.__vegaSetThemeColor(t)}catch{}try{q.addEventListener("change",function(){var c=null;try{c=localStorage.getItem("statarena.theme")}catch{}if(c!=="light"&&c!=="dark"&&c!=="system")c=window.__vegaThemeChoice;if(c==="light"||c==="dark")return;var n=q.matches?"light":"dark",r=document.documentElement;if(r.dataset.theme===n)return;r.dataset.theme=n;window.__vegaSetFavicon(n);window.__vegaSetThemeColor(n);window.dispatchEvent(new CustomEvent("vega:theme",{detail:n}))})}catch{}`;
-const shareImage = "/branding/vega/share-1200x630.jpg";
 
 export const dynamicParams = true;
 
@@ -50,9 +54,9 @@ export async function generateMetadata({ params }) {
   const description = translate(messages, "meta.description");
   const ogLocale = LANGUAGE_META[lang].ogLocale;
   return {
-    metadataBase: new URL(siteUrl),
-    applicationName: "Vega Intelligence",
-    title: { default: title, template: "%s — Vega Intelligence" },
+    metadataBase: new URL(SITE_URL),
+    applicationName: BRAND_NAME,
+    title: { default: title, template: BRAND_TITLE_TEMPLATE },
     description,
     manifest: "/site.webmanifest",
     icons: {
@@ -61,16 +65,16 @@ export async function generateMetadata({ params }) {
     openGraph: {
       type: "website",
       locale: ogLocale,
-      siteName: "Vega Intelligence",
+      siteName: BRAND_NAME,
       title,
       description,
-      images: [{ url: shareImage, width: 1200, height: 630, alt: "Vega Sport" }],
+      images: [{ url: BRAND_SHARE_IMAGE, width: 1200, height: 630, alt: BRAND_PRODUCT_NAME }],
     },
     twitter: {
       card: "summary_large_image",
-      title: "Vega Intelligence",
+      title,
       description,
-      images: [shareImage],
+      images: [BRAND_SHARE_IMAGE],
     },
   };
 }

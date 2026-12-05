@@ -1,4 +1,5 @@
 import { json } from './resources.js';
+import { activeLocale } from "../i18n/engine.js";
 
 export const playerMarketValuesKey = (id) => `player-market-values:${id}`;
 
@@ -24,15 +25,33 @@ export async function loadPlayerMarketValues(id, { signal } = {}) {
   return { ...data, history };
 }
 
-const euro = new Intl.NumberFormat('fr-FR', {
-  style: 'currency',
-  currency: 'EUR',
-  maximumFractionDigits: 0,
-});
-const millions = new Intl.NumberFormat('fr-FR', { maximumFractionDigits: 3 });
+const euroFormats = new Map();
+const millionsFormats = new Map();
+function getEuroFormat(locale) {
+  let fmt = euroFormats.get(locale);
+  if (!fmt) {
+    fmt = new Intl.NumberFormat(locale, {
+      style: "currency",
+      currency: "EUR",
+      maximumFractionDigits: 0,
+    });
+    euroFormats.set(locale, fmt);
+  }
+  return fmt;
+}
+function getMillionsFormat(locale) {
+  let fmt = millionsFormats.get(locale);
+  if (!fmt) {
+    fmt = new Intl.NumberFormat(locale, { maximumFractionDigits: 3 });
+    millionsFormats.set(locale, fmt);
+  }
+  return fmt;
+}
 
-export const marketValue = (value) =>
-  value < 1_000_000 ? euro.format(value) : `${millions.format(value / 1_000_000)} M€`;
+export const marketValue = (value, locale = activeLocale()) =>
+  value < 1_000_000
+    ? getEuroFormat(locale).format(value)
+    : `${getMillionsFormat(locale).format(value / 1_000_000)} M€`;
 
 export const marketDate = (value) => {
   const [year, month, day] = value.split('-');

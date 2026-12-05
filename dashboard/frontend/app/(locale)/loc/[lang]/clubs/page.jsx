@@ -1,3 +1,4 @@
+import "../../../../../src/research.css";
 import Page from "../../../../../src/views/ClubsPage.jsx";
 import { buildDirectoryMetadata } from "../../../../../src/server/entity-route.jsx";
 

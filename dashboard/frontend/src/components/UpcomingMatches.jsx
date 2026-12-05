@@ -14,7 +14,6 @@ import {
 import {
   dayLabel,
   fixtureWeek,
-  kickoffFormatter,
   parisDay,
   shiftDay,
   upcomingFixtures,
@@ -22,6 +21,7 @@ import {
 } from "../services/fixtures.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { pluralKey } from "../i18n/engine.js";
+import { formatClock, useVisitorTimeZone } from "../i18n/formatters.js";
 
 const CHAMPIONS_LEAGUE_ID = "l_0bfbkO";
 function useClock() {
@@ -39,7 +39,8 @@ function useClock() {
 }
 function Fixture({ entry, week, compact, competitions }) {
   const f = useFootball(),
-    { t } = useI18n(),
+    { t, locale } = useI18n(),
+    timeZone = useVisitorTimeZone(),
     { fixture, kickoff, day } = entry,
     competition = fixtureCompetition(fixture, competitions);
   return (
@@ -87,7 +88,7 @@ function Fixture({ entry, week, compact, competitions }) {
           <strong>{t("calendar.timeTbd")}</strong>
         ) : (
           <time dateTime={new Date(kickoff).toISOString()}>
-            {kickoffFormatter.format(kickoff)}
+            {formatClock(kickoff, locale, timeZone)}
           </time>
         )}
       </span>

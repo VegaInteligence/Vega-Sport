@@ -1,3 +1,5 @@
+import { activeLocale } from "../i18n/engine.js";
+
 function instant(match) {
   const value = match.time_utc || match.timeUtc || match.date;
   if (!value) return null;
@@ -217,9 +219,15 @@ export function withNextMatchday(groups, now = Date.now()) {
   return [...named, next, ...(rest.length ? [{ ...unknown, matches: rest }] : [])];
 }
 
-const parisDay = new Intl.DateTimeFormat("fr-FR", { timeZone: "Europe/Paris", day: "numeric", month: "short" });
+const parisDayFormats = new Map();
 const parisParts = (time) => {
-  const parts = Object.fromEntries(parisDay.formatToParts(new Date(time)).map((p) => [p.type, p.value]));
+  const loc = activeLocale();
+  let fmt = parisDayFormats.get(loc);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(loc, { timeZone: "Europe/Paris", day: "numeric", month: "short" });
+    parisDayFormats.set(loc, fmt);
+  }
+  const parts = Object.fromEntries(fmt.formatToParts(new Date(time)).map((p) => [p.type, p.value]));
   return { day: parts.day, month: parts.month };
 };
 

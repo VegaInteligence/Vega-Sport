@@ -127,6 +127,7 @@ test("the key stays on the server", async () => {
   }
   assert.deepEqual(importers.sort(), [
     "app/sitemap.js",
+    "src/server/directory-bootstrap.js",
     "src/server/entity-bootstrap.js",
     "src/server/home-bootstrap.js",
     "src/server/report-data.js",

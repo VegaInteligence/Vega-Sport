@@ -1,4 +1,5 @@
 import { playerSearchAliases } from "./services/player-aliases.js";
+import { activeLocale } from "./i18n/engine.js";
 
 /** Pure, null-aware helpers shared by the views and regression tests. */
 export const isNumber = (value) =>
@@ -63,18 +64,19 @@ function cachedSeasonLabel(value) {
   }
   return label;
 }
-// One formatter per precision: constructing Intl formatters is costly and
+// One formatter per locale & precision: constructing Intl formatters is costly and
 // tables and charts format thousands of values per render.
 const numberFormats = new Map();
-export const formatNumber = (value, digits = 0) => {
+export const formatNumber = (value, digits = 0, locale = activeLocale()) => {
   if (!isNumber(value)) return "—";
-  let format = numberFormats.get(digits);
+  const key = `${locale}:${digits}`;
+  let format = numberFormats.get(key);
   if (!format) {
-    format = new Intl.NumberFormat("fr-FR", {
+    format = new Intl.NumberFormat(locale, {
       minimumFractionDigits: digits,
       maximumFractionDigits: digits,
     });
-    numberFormats.set(digits, format);
+    numberFormats.set(key, format);
   }
   return format.format(value);
 };

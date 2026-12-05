@@ -14,10 +14,19 @@ import { seedBootstrapResources } from "../src/services/resources.js";
 import LoadingPage from "../src/components/LoadingPage.jsx";
 
 const ENTITY_BOOTSTRAPPED_PATHS = new Set(["/joueurs", "/clubs", "/matchs"]);
+const DIRECTORY_BOOTSTRAPPED_PATHS = new Set([
+  "/power-ranking",
+  "/classement-joueurs",
+  "/competitions",
+  "/nations",
+  "/archives",
+]);
 
 function routeHasServerBootstrap(rawPathname, params) {
   const normalized = publicPathname(rawPathname);
   if (normalized === "/") return true;
+  if (DIRECTORY_BOOTSTRAPPED_PATHS.has(normalized)) return true;
+  if (normalized === "/matchs") return true;
   if (
     ENTITY_BOOTSTRAPPED_PATHS.has(normalized) &&
     (Boolean(params?.get("id")) || Boolean(routeEntitySegment(rawPathname)?.id))

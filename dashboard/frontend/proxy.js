@@ -47,6 +47,7 @@ function parseDefaultHomeCookie(rawCookie) {
     decoded.personalPlayers.length > 0 ||
     p.favoriteLeagueIds.length > 0 ||
     p.homeCountry !== "" ||
+    (p.homePriority && p.homePriority !== "location") ||
     p.defaultSeason !== "" ||
     p.focus !== "europe" ||
     p.onboardingComplete !== false;

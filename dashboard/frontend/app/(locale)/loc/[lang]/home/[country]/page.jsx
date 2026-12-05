@@ -1,3 +1,4 @@
+import "../../../../../../src/match-analysis.css";
 import Page from "../../../../../../src/views/OverviewPage.jsx";
 import Providers from "../../../../../providers.jsx";
 import { prepareHomeBootstrap } from "../../../../../../src/server/home-bootstrap.js";
@@ -31,7 +32,8 @@ export async function generateMetadata({ params }) {
 }
 
 export default async function HomeStaticPage({ params }) {
-  const segment = decodeURIComponent((await params)?.country || "");
+  const resolved = await params;
+  const segment = decodeURIComponent(resolved?.country || "");
   const [rawCountry = "", rawFocus = "", rawSeason = ""] = segment.split("~");
   const upperCountry = rawCountry.toUpperCase();
   const country =
@@ -57,7 +59,7 @@ export default async function HomeStaticPage({ params }) {
     <>
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: safeJsonLd(websiteJsonLd()) }}
+        dangerouslySetInnerHTML={{ __html: safeJsonLd(websiteJsonLd(resolved?.lang)) }}
       />
       <Providers home bootstrap={bootstrap}>
         <Page />

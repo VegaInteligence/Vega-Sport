@@ -3,7 +3,7 @@ import React, { useState } from "react";
 import { Crest, fmtNum, MatchRowLink, useBoxWidth } from "./ClubScoutUI.jsx";
 import s from "./PointsRace.module.css";
 import { useI18n } from "../i18n/I18nProvider.jsx";
-import { localizeResultLetter } from "../i18n/details-client.js";
+import { localizeResultLetter } from "../i18n/formatters.js";
 
 // The club's points against its expected points (mock-up B, validated by the user on 20 Nov 2026): the two running
 // totals with the gap between them, then each match's points against its xPts. Drawn at the size they are shown.

@@ -83,6 +83,9 @@ import {
   PREFERENCES_KEY,
 } from "../../../shared/competition-scope.js";
 export const FootballContext = createContext(null);
+export const FootballDataContext = createContext(null);
+export const FootballFilterContext = createContext(null);
+export const FootballUIContext = createContext(null);
 const loadedScopes = new Set();
 const PAGE_SEASONS_KEY = "statarena:page-seasons:v1";
 const EMPTY_PREFERENCES = {
@@ -139,6 +142,9 @@ const FILTER_QUERY_KEYS = ["q", "league", "minutes", "basis", "ranking", "league
 const ADVANCED_QUERY_KEYS = ["pos", "role", "venue", "result", "gmin", "from", "to", "stats"];
 const Context = FootballContext;
 export const useFootball = () => useContext(Context);
+export const useFootballData = () => useContext(FootballDataContext) || useContext(Context);
+export const useFootballFilters = () => useContext(FootballFilterContext) || useContext(Context);
+export const useFootballUI = () => useContext(FootballUIContext) || useContext(Context);
 export function FootballProvider({
   children,
   loadData = true,
@@ -644,9 +650,14 @@ export function FootballProvider({
     currentSnapshot.scope,
     manifest.value,
   ]);
+  const instantEmptySeason = Boolean(
+    emptySeason && (!loadData || pagedMatches || (compactMode && !compactActor)),
+  );
   const displayedDataset = displayedSnapshot.retained
     ? { ...dataset, value: displayedSnapshot.data, loading: false, error: null }
-    : dataset;
+    : !dataset.value && !dataset.error && instantEmptySeason
+      ? { ...dataset, value: emptySeason, loading: false, error: null }
+      : dataset;
   const displayedManifest = displayedSnapshot.manifest;
   const refreshing =
     (displayedSnapshot.retained && dataset.loading) || dataset.refreshing;
@@ -1214,6 +1225,132 @@ export function FootballProvider({
       updateQuery({ season: chosen });
     }
   }, [preferencesReady, chosen, urlSeason, defaultSeason, currentPage]);
+  const dataValue = useMemo(
+    () => ({
+      data,
+      entityId: urlId,
+      compactMode,
+      compactKind,
+      actorScope,
+      pagedMatches,
+      focus,
+      changeFocus,
+      competitions,
+      catalog,
+      allCatalog,
+      allCompetitions: seasonCompetitions,
+      searchData,
+      searchDataKey,
+      preferences,
+      preferencesReady,
+      savePreferences,
+      manifest: displayedManifest,
+      season: chosen,
+      changeSeason,
+      get seasonPlayerScope() {
+        return seasonPlayerScope();
+      },
+      partial: progressive && Boolean(data),
+      client,
+      configured: status.value === true,
+      statusKnown: !status.loading,
+      href,
+      navigationHref,
+      performanceData,
+      compactPerformanceAvailable,
+      performanceSummary: compactPerformance ? performanceSummary : null,
+      deferredPerformance: compactPerformance
+        ? performanceSummary
+        : perfIntent
+          ? perf
+          : detailPlayer
+            ? { loading: false }
+            : null,
+      get byAppearance() {
+        return appearanceIndex();
+      },
+      exportRows,
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      data,
+      compactMode,
+      compactKind,
+      actorScope,
+      pagedMatches,
+      focus,
+      competitions,
+      catalog,
+      allCatalog,
+      seasonCompetitions,
+      searchDataKey,
+      preferences,
+      preferencesReady,
+      savePreferences,
+      displayedManifest,
+      chosen,
+      seasonPlayerScope,
+      progressive,
+      client,
+      status.value,
+      status.loading,
+      appearanceIndex,
+      performanceData,
+      compactPerformanceAvailable,
+      compactPerformance,
+      performanceSummary,
+      perfIntent,
+      perf,
+      detailPlayer,
+      pageSeasons,
+      currentPage,
+      urlId,
+    ],
+  );
+  const filterValue = useMemo(
+    () => ({
+      filters,
+      setFilters,
+      rows,
+      get matches() {
+        return matchList();
+      },
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [filters, rows, matchList],
+  );
+  const uiValue = useMemo(
+    () => ({
+      refreshManifest,
+      refreshing: Boolean(refreshing),
+      refreshError,
+      comparison,
+      get comparisonRows() {
+        return selectedPerformances.map(
+          (row) => appearanceIndex().get(row.id) || row,
+        );
+      },
+      setComparison,
+      toggle,
+      player,
+      setPlayer,
+      comparing,
+      setComparing,
+      notice,
+      setNotice,
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      refreshManifest,
+      refreshing,
+      refreshError,
+      selectedPerformances,
+      appearanceIndex,
+      player,
+      comparing,
+      notice,
+    ],
+  );
   const value = useMemo(
     () => ({
       data,
@@ -1285,77 +1422,48 @@ export function FootballProvider({
     }),
     // Memoized on meaningful state slices so local view/tab searchParams do not cascade full-tree renders.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [
-      data,
-      compactMode,
-      compactKind,
-      actorScope,
-      pagedMatches,
-      refreshManifest,
-      refreshing,
-      refreshError,
-      focus,
-      competitions,
-      catalog,
-      allCatalog,
-      seasonCompetitions,
-      searchDataKey,
-      preferences,
-      preferencesReady,
-      savePreferences,
-      displayedManifest,
-      chosen,
-      filters,
-      rows,
-      seasonPlayerScope,
-      matchList,
-      progressive,
-      client,
-      status.value,
-      status.loading,
-      selectedPerformances,
-      appearanceIndex,
-      performanceData,
-      compactPerformanceAvailable,
-      compactPerformance,
-      performanceSummary,
-      perfIntent,
-      perf,
-      detailPlayer,
-      player,
-      comparing,
-      notice,
-      pageSeasons,
-      currentPage,
-      urlId,
-    ],
+    [dataValue, filterValue, uiValue],
   );
   if (passthroughWhileBootstrapping && !manifest.value && !manifest.error) {
-    return <Context.Provider value={value}>{children}</Context.Provider>;
+    return (
+      <FootballDataContext.Provider value={dataValue}>
+        <FootballFilterContext.Provider value={filterValue}>
+          <FootballUIContext.Provider value={uiValue}>
+            <Context.Provider value={value}>{children}</Context.Provider>
+          </FootballUIContext.Provider>
+        </FootballFilterContext.Provider>
+      </FootballDataContext.Provider>
+    );
   }
   return (
-    <Context.Provider value={value}>
-      <AsyncState
-        resource={manifest}
-        loading={<LoadingPage href={navigationHref} />}
-      >
-        {() => (
-          <AsyncState
-            resource={deferSeason ? { value: data } : displayedDataset}
-            loading={<LoadingPage href={navigationHref} />}
-          >
-            {(value) =>
-              value ? (
-                <>
-                  {children}
-                </>
-              ) : (
-                <Skeleton label={translateActive("ui.loadingSeason")} />
-              )
-            }
-          </AsyncState>
-        )}
-      </AsyncState>
-    </Context.Provider>
+    <FootballDataContext.Provider value={dataValue}>
+      <FootballFilterContext.Provider value={filterValue}>
+        <FootballUIContext.Provider value={uiValue}>
+          <Context.Provider value={value}>
+            <AsyncState
+              resource={manifest}
+              loading={<LoadingPage href={navigationHref} />}
+            >
+              {() => (
+                <AsyncState
+                  resource={deferSeason ? { value: data } : displayedDataset}
+                  loading={<LoadingPage href={navigationHref} />}
+                >
+                  {(value) =>
+                    value ? (
+                      <>
+                        {children}
+                      </>
+                    ) : (
+                      <Skeleton label={translateActive("ui.loadingSeason")} />
+                    )
+                  }
+                </AsyncState>
+              )}
+            </AsyncState>
+          </Context.Provider>
+        </FootballUIContext.Provider>
+      </FootballFilterContext.Provider>
+    </FootballDataContext.Provider>
   );
 }

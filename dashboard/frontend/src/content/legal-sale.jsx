@@ -9,6 +9,7 @@
 import Link from "next/link";
 import { CalendarX2, CreditCard, Hourglass, Undo2 } from "lucide-react";
 import { LegalField, LegalTable, legalRefs } from "../components/Legal.jsx";
+import { SITE_URL } from "../brand-config.js";
 
 const Ref = legalRefs(() => sale.sections);
 const Name = () => <LegalField name="publisherName" />;
@@ -67,8 +68,8 @@ export const sale = {
           <p>
             Ces conditions générales de vente (« CGV ») régissent la vente des
             abonnements payants du site Vega Sport (
-            <a href="https://vegasport.vercel.app">
-              https://vegasport.vercel.app
+            <a href={SITE_URL}>
+              {SITE_URL}
             </a>
             ), édité par <Name /> (voir la <Ref to="vendeur" />
             ), à des consommateurs, c'est-à-dire des personnes qui agissent à

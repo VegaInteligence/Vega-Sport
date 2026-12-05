@@ -82,7 +82,7 @@ test("R35 with a previous meeting: both cards, the players' card in its column",
 test("R35 the wide players' card keeps its two teams side by side on a computer", async () => {
   // Above 851 px the overview's cards stack their content in a column (« end together »); the wide players' card must
   // not, or its two teams fall one under the other and the row is half empty.
-  const css = await fs.readFile(path.join(root, "dashboard/frontend/src/analysis.css"), "utf8");
+  const css = await fs.readFile(path.join(root, "dashboard/frontend/src/match-analysis.css"), "utf8");
   const rule = /\.match-overview-grid > \.match-overview-wide > \.card-body > \.context-players \{([^}]*)\}/.exec(css);
   assert.ok(rule, "a rule for the wide players' card");
   assert.match(rule[1], /display:\s*grid/);

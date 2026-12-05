@@ -5,6 +5,7 @@
 // writes « section N » with the number of that section.
 import { CloudCog, Monitor, Trash2, UserRound } from "lucide-react";
 import { LegalField, LegalTable, legalRefs } from "../components/Legal.jsx";
+import { SITE_URL } from "../brand-config.js";
 
 const Ref = legalRefs(() => privacy.sections);
 const Name = () => <LegalField name="publisherName" />;
@@ -20,7 +21,7 @@ export const privacy = {
   intro: (
     <>
       Cette page explique quelles données le site Vega Sport (
-      <a href="https://vegasport.vercel.app">https://vegasport.vercel.app</a>)
+      <a href={SITE_URL}>{SITE_URL}</a>)
       traite, et comment vous pouvez agir.
     </>
   ),

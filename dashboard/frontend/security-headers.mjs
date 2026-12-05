@@ -93,6 +93,7 @@ export function contentSecurityPolicy(env = process.env) {
 }
 
 export function securityHeaders(env = process.env) {
+  const enforceCsp = env?.CSP_ENFORCE === "1" || env?.CSP_ENFORCE === "true";
   return [
     {
       key: "Strict-Transport-Security",
@@ -113,7 +114,9 @@ export function securityHeaders(env = process.env) {
       ].join(", "),
     },
     {
-      key: "Content-Security-Policy-Report-Only",
+      key: enforceCsp
+        ? "Content-Security-Policy"
+        : "Content-Security-Policy-Report-Only",
       value: contentSecurityPolicy(env),
     },
     { key: "Reporting-Endpoints", value: `csp="${CSP_REPORT_PATH}"` },

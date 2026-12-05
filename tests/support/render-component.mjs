@@ -13,6 +13,8 @@ import * as i18nDomain from "../../dashboard/frontend/src/i18n/domain.js";
 import * as i18nCardsServer from "../../dashboard/frontend/src/i18n/cards-server.js";
 import * as i18nLegalServer from "../../dashboard/frontend/src/i18n/legal-server.js";
 import * as i18nDetailsClient from "../../dashboard/frontend/src/i18n/details-client.js";
+import * as i18nFormatters from "../../dashboard/frontend/src/i18n/formatters.js";
+import * as brandConfig from "../../dashboard/frontend/src/brand-config.js";
 import detailsFr from "../../dashboard/frontend/src/i18n/details-fr.js";
 import frMessages from "../../dashboard/frontend/src/i18n/messages/fr.js";
 
@@ -75,6 +77,12 @@ export function resolveI18nStub(name) {
   }
   if (name === "../i18n/details-client.js" || name === "./i18n/details-client.js") {
     return i18nDetailsClient;
+  }
+  if (name === "../i18n/formatters.js" || name === "./i18n/formatters.js") {
+    return i18nFormatters;
+  }
+  if (name === "../brand-config.js" || name === "./brand-config.js") {
+    return brandConfig;
   }
   if (name === "../i18n/details-fr.js" || name === "./i18n/details-fr.js") {
     return { __esModule: true, default: detailsFr };

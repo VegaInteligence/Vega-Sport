@@ -4,6 +4,7 @@
  * file names and the text of the thread on X.
  */
 import { matchGradeForDisplay } from "./grades.js";
+import { SITE_HOST } from "../brand-config.js";
 
 export const REPORT_TITLES = {
   player: ["Le joueur", "La saison en chiffres", "Profil par phase de jeu", "Match par match", "Valeur marchande", "Ses meilleurs matchs"],
@@ -43,5 +44,5 @@ export function reportThread(report) {
       + (report.xg ? ` xG ${fr(report.xg.home, 2)}–${fr(report.xg.away, 2)}.` : "")
       + (best ? ` Joueur du match : ${best.name}, ${fr(matchGradeForDisplay(best))}/100.` : "");
   }
-  return `${text}\nvegasport.vercel.app`;
+  return `${text}\n${SITE_HOST}`;
 }

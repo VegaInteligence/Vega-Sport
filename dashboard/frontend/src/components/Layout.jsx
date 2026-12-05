@@ -2,7 +2,7 @@ import Link from "next/link";
 import Icon from "./Icon.jsx";
 import { pages } from "../../../shared/pages.js";
 import React, { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from "react";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootball, useFootballData, useFootballFilters, useFootballUI } from "../hooks/FootballContext.jsx";
 import { useResearch } from "../hooks/ResearchContext.jsx";
 import { recordPreselectionChange } from "../hooks/usePreselect.js";
 import { AdvancedPanel, AdvancedToggle } from "./AdvancedFilters.jsx";
@@ -38,7 +38,7 @@ export const navigation = pages
  * changes (chip removal, reset, navigation) still replace the text.
  */
 export function QueryField({ label, placeholder, bare = false }) {
-  const f = useFootball(),
+  const f = useFootballFilters(),
     external = f.filters.query;
   const [value, setValue] = useState(external),
     committed = useRef(external),

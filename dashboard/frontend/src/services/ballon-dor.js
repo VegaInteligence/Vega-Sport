@@ -61,7 +61,7 @@ export function usePlayerPower(season, id) {
 }
 
 const points = (value) =>
-  value.toLocaleString("fr-FR", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  value.toLocaleString(globalThis.__vegaActiveLocale?.() || "fr-FR", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 
 /**
  * The two parts of a player's power ranking total, as one sentence for his page: what he
@@ -100,5 +100,5 @@ export function breakoutEntries(body) {
 export function breakoutSignal(breakout) {
   if (!Number.isFinite(breakout?.percentile) || !Number.isFinite(breakout?.minutes)) return null;
   const ahead = Math.min(99, Math.round(breakout.percentile));
-  return `Révélation : en ${breakout.minutes.toLocaleString("fr-FR")} minutes, son rendement par 90 minutes le place devant ${ahead} % des titulaires à son poste.`;
+  return `Révélation : en ${breakout.minutes.toLocaleString(globalThis.__vegaActiveLocale?.() || "fr-FR")} minutes, son rendement par 90 minutes le place devant ${ahead} % des titulaires à son poste.`;
 }

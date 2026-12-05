@@ -1,3 +1,4 @@
+import "../player-performance.css";
 import Link from "next/link";
 import React, { Suspense, lazy, useMemo, useState } from "react";
 import Icon from "./Icon.jsx";

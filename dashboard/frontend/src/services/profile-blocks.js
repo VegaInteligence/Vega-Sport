@@ -7,6 +7,7 @@
  */
 import { useResource, json } from "./resources.js";
 import { number } from "./format.js";
+import { activeLocale } from "../i18n/engine.js";
 
 const missing = (error) => (/\bHTTP 404\b/.test(error?.message || "") ? null : Promise.reject(error));
 const read = (path, season) =>
@@ -32,8 +33,16 @@ export function euros(value) {
   return `${number(value / 1e3, 0)} k€`;
 }
 
-const DAY_MONTH = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
-export const readDay = (iso) => (iso ? DAY_MONTH.format(new Date(`${iso}T00:00:00Z`)) : null);
+const DAY_MONTH_FORMATS = new Map();
+export const readDay = (iso, locale = activeLocale()) => {
+  if (!iso) return null;
+  let fmt = DAY_MONTH_FORMATS.get(locale);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(locale, { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+    DAY_MONTH_FORMATS.set(locale, fmt);
+  }
+  return fmt.format(new Date(`${iso}T00:00:00Z`));
+};
 
 // The age weighted by minutes is shown when the ages known cover 90 % of the minutes played,
 // over five full matches at least (11 players × 90 minutes each).

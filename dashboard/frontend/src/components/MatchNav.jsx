@@ -37,8 +37,9 @@ import { pluralKey } from "../i18n/engine.js";
 import {
   formatClock,
   formatLocalizedDate,
-  localizeRoundLabel,
-} from "../i18n/details-client.js";
+  useVisitorTimeZone,
+} from "../i18n/formatters.js";
+import { localizeRoundLabel } from "../i18n/details-client.js";
 import s from "./MatchNav.module.css";
 
 const instant = (m) => {
@@ -50,26 +51,26 @@ const finished = (m) =>
 const played = (m) =>
   m.status !== "not_started" && m.home.score != null && m.away.score != null;
 /** « 2 – 1 », or the kick-off time of a match to come. */
-const result = (m, locale) =>
+const result = (m, locale, timeZone = "Europe/Paris") =>
   played(m)
     ? `${number(m.home.score)} – ${number(m.away.score)}`
     : instant(m) && m.timeUtc
-      ? formatClock(instant(m), locale)
+      ? formatClock(instant(m), locale, timeZone)
       : "–";
-const day = (m, locale) =>
+const day = (m, locale, timeZone = "Europe/Paris") =>
   instant(m)
     ? formatLocalizedDate(instant(m), locale, {
         day: "numeric",
         month: "short",
-        timeZone: "Europe/Paris",
+        timeZone,
       })
     : "";
 const short = (group, td, locale) =>
   /^\d+$/.test(group.name)
     ? group.name
     : localizeRoundLabel(group.label, td, locale);
-const describe = (m, td, locale) =>
-  `${m.home.name} ${played(m) ? `${m.home.score}–${m.away.score}` : td("match.vsWord")} ${m.away.name}${played(m) ? "" : `, ${day(m, locale)} ${result(m, locale)}`}`;
+const describe = (m, td, locale, timeZone = "Europe/Paris") =>
+  `${m.home.name} ${played(m) ? `${m.home.score}–${m.away.score}` : td("match.vsWord")} ${m.away.name}${played(m) ? "" : `, ${day(m, locale, timeZone)} ${result(m, locale, timeZone)}`}`;
 
 function useMatchHref(league, season) {
   const f = useFootball();
@@ -204,11 +205,12 @@ function Tile({ match, group, current, href, liveData = null, now = null }) {
 }
 
 /** A match's score, its kick-off time, or « à venir » while its time is not set. */
-const middle = (m, td, locale) =>
-  played(m) || (instant(m) && m.timeUtc) ? result(m, locale) : td("match.upcomingLower");
+const middle = (m, td, locale, timeZone = "Europe/Paris") =>
+  played(m) || (instant(m) && m.timeUtc) ? result(m, locale, timeZone) : td("match.upcomingLower");
 
 function Row({ match, current, href, onPick, showDay = false, liveData = null, now = null }) {
   const { t, td, locale } = useI18n();
+  const timeZone = useVisitorTimeZone();
   const isFinished = finished(match);
   const inWindow = now != null ? isLiveWindow(match, now) : true;
   const hasFeedLive = Boolean(liveData && liveData.status !== "scheduled");
@@ -226,13 +228,13 @@ function Row({ match, current, href, onPick, showDay = false, liveData = null, n
   const rowScoreText = hasLiveScore
     ? `${number(tick.scores[0])} – ${number(tick.scores[1])}${rowPenSuffix}`
     : match.status === "suspended" && played(match)
-      ? `${result(match, locale)} · ${offLabel || tick?.clock || t("calendar.suspended")}`
+      ? `${result(match, locale, timeZone)} · ${offLabel || tick?.clock || t("calendar.suspended")}`
       : null;
   const rowAriaLabel = showLive && tick
     ? `${match.home.name} ${hasLiveScore ? `${tick.scores[0]}–${tick.scores[1]}${rowPenSuffix}` : td("match.vsWord")} ${match.away.name}, ${tick.clock}`
     : offLabel
       ? `${match.home.name} ${played(match) ? `${match.home.score}–${match.away.score}` : td("match.vsWord")} ${match.away.name}, ${offLabel}`
-      : describe(match, td, locale);
+      : describe(match, td, locale, timeZone);
   return (
     <li>
       <Link
@@ -244,13 +246,13 @@ function Row({ match, current, href, onPick, showDay = false, liveData = null, n
         onClick={onPick}
         data-day={showDay || undefined}
       >
-        {showDay && <span className={s.rowDay}>{day(match, locale)}</span>}
+        {showDay && <span className={s.rowDay}>{day(match, locale, timeZone)}</span>}
         <span className={`${s.rowTeam} ${s.rowHome}`}>
           <span>{match.home.name}</span>
           <ClubCrest club={match.home} size={20} />
         </span>
         <strong className={played(match) || hasLiveScore ? s.score : s.kickoff}>
-          {rowScoreText || (showLive && tick?.clock ? tick.clock : offLabel || middle(match, td, locale))}
+          {rowScoreText || (showLive && tick?.clock ? tick.clock : offLabel || middle(match, td, locale, timeZone))}
         </strong>
         <span className={s.rowTeam}>
           <ClubCrest club={match.away} size={20} />
@@ -264,6 +266,7 @@ function Row({ match, current, href, onPick, showDay = false, liveData = null, n
 /** A round's matches under the day they are played. */
 function Days({ matches, current, href, onPick, liveByMatch = null, now = null }) {
   const { td, locale } = useI18n();
+  const timeZone = useVisitorTimeZone();
   const days = [];
   for (const m of matches) {
     const name = instant(m)
@@ -271,7 +274,7 @@ function Days({ matches, current, href, onPick, liveByMatch = null, now = null }
           weekday: "long",
           day: "numeric",
           month: "long",
-          timeZone: "Europe/Paris",
+          timeZone,
         })
       : td("match.dateTbd");
     if (days.at(-1)?.name !== name) days.push({ name, matches: [] });

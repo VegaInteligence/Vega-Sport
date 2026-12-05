@@ -5,6 +5,7 @@
  * image that could not be read is drawn as initials).
  */
 import React from "react";
+import { SITE_HOST } from "../brand-config.js";
 import { badgeOverflow, placeBadges } from "../services/curve-badges.js";
 import { REPORT_TITLES } from "../services/reports.js";
 import { matchGradeForDisplay } from "../services/grades.js";
@@ -86,7 +87,7 @@ function Frame({ report, n, children, subtitle, lang = "fr" }) {
       </div>
       <div style={{ display: "flex", flexDirection: "column", flexGrow: 1, marginTop: 40 }}>{children}</div>
       <div style={{ display: "flex", justifyContent: "space-between", borderTop: `2px solid ${LINE}`, paddingTop: 22, fontSize: 22, color: MUTED }}>
-        <div style={{ display: "flex" }}>vegasport.vercel.app</div>
+        <div style={{ display: "flex" }}>{SITE_HOST}</div>
         <div style={{ display: "flex" }}>{cardFormat(copy.dataAsOf, { n, date: day(report.generatedAt, lang) })}</div>
       </div>
     </div>

@@ -6,6 +6,7 @@
  */
 import { json } from "./resources.js";
 import { marketDate, marketValue } from "./player-market-values.js";
+import { activeLocale } from "../i18n/engine.js";
 
 export const playerTransfersKey = (id) => `player-transfers:${id}`;
 
@@ -23,7 +24,18 @@ const time = (date) => Date.parse(`${date}T00:00:00Z`);
 // A move inside a club is kept only as the promotion to its first team (career-moves.js).
 const KINDS = { transfer: "Transfert", free: "Transfert libre", loan: "Prêt", loan_return: "Retour de prêt", internal: "Équipe première", estimate: "Estimation" };
 const NOTES = { free: "Libre", loan: "Prêt", loan_return: "Retour de prêt", internal: "Équipe première" };
-const monthYear = new Intl.DateTimeFormat("fr-FR", { month: "short", year: "numeric", timeZone: "UTC" });
+
+const monthYearFormats = new Map();
+const formatMonthYear = (date) => {
+  const loc = activeLocale();
+  let fmt = monthYearFormats.get(loc);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(loc, { month: "short", year: "numeric", timeZone: "UTC" });
+    monthYearFormats.set(loc, fmt);
+  }
+  return fmt.format(date);
+};
+const monthYear = { format: formatMonthYear };
 
 /** The tip of an item: where he came from and went, the kind of move and its date, its fee. */
 export function moveTip(move) {

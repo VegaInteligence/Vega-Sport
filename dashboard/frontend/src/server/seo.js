@@ -1,8 +1,9 @@
 import { pages } from "../../../shared/pages.js";
-import { DEFAULT_LANGUAGE, LANGUAGE_META, normalizeLanguage } from "../i18n/config.js";
+import { DEFAULT_LANGUAGE, LANGUAGE_META, localeOf, normalizeLanguage } from "../i18n/config.js";
+import { BRAND_NAME, BRAND_SHARE_IMAGE, SITE_URL } from "../brand-config.js";
 
-export const SITE_URL = "https://vegasport.vercel.app";
-const SHARE_IMAGE = "/branding/vega/share-1200x630.jpg";
+export { SITE_URL };
+const SHARE_IMAGE = BRAND_SHARE_IMAGE;
 
 const SEO_COPY = Object.freeze({
   fr: {
@@ -279,15 +280,15 @@ export function entityMetadata(kind, id, entityReady, lang = DEFAULT_LANGUAGE) {
       description: sectionDesc,
       alternates: { canonical },
       openGraph: {
-        title: `${localizedTitle} — Vega Intelligence`,
+        title: `${localizedTitle} — ${BRAND_NAME}`,
         description: sectionDesc,
         locale: ogLocale,
         url: canonical,
-        images: [{ url: SHARE_IMAGE, width: 1200, height: 630, alt: "Vega Intelligence" }],
+        images: [{ url: SHARE_IMAGE, width: 1200, height: 630, alt: BRAND_NAME }],
       },
       twitter: {
         card: "summary_large_image",
-        title: `${localizedTitle} — Vega Intelligence`,
+        title: `${localizedTitle} — ${BRAND_NAME}`,
         description: sectionDesc,
         images: [SHARE_IMAGE],
       },
@@ -315,7 +316,7 @@ export function entityMetadata(kind, id, entityReady, lang = DEFAULT_LANGUAGE) {
     description = matchDescription(seo, copy);
   }
 
-  const fullTitle = `${title} — Vega Intelligence`;
+  const fullTitle = `${title} — ${BRAND_NAME}`;
   return {
     title,
     description,
@@ -323,7 +324,7 @@ export function entityMetadata(kind, id, entityReady, lang = DEFAULT_LANGUAGE) {
     openGraph: {
       type: "website",
       locale: ogLocale,
-      siteName: "Vega Intelligence",
+      siteName: BRAND_NAME,
       title: fullTitle,
       description,
       url: canonical,
@@ -414,13 +415,14 @@ export function entityJsonLd(kind, id, entityReady) {
   };
 }
 
-export function websiteJsonLd() {
+export function websiteJsonLd(lang = DEFAULT_LANGUAGE) {
+  const code = normalizeLanguage(lang) || DEFAULT_LANGUAGE;
   return {
     "@context": "https://schema.org",
     "@type": "WebSite",
-    name: "Vega Intelligence",
+    name: BRAND_NAME,
     url: SITE_URL,
-    inLanguage: "fr-FR",
+    inLanguage: localeOf(code),
     potentialAction: {
       "@type": "SearchAction",
       target: `${SITE_URL}/joueurs?q={search_term_string}`,
@@ -443,6 +445,9 @@ export function buildSitemapEntries({
   baseUrl = SITE_URL,
   clubs = [],
   players = [],
+  competitions = [],
+  nations = [],
+  matches = [],
   now = new Date(),
 } = {}) {
   const origin = String(baseUrl).replace(/\/$/, "");
@@ -463,16 +468,34 @@ export function buildSitemapEntries({
   for (const legal of LEGAL_PATHS) {
     push(legal, 0.3, "monthly");
   }
+  for (const competition of competitions) {
+    const id = competition?.id || competition?.leagueId;
+    if (typeof id === "string" && /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(id)) {
+      push(`/competitions?league=${encodeURIComponent(id)}`, 0.8, "daily");
+    }
+  }
   for (const club of clubs) {
     const id = club?.id || club?.teamId;
     if (typeof id === "string" && /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(id)) {
       push(`/clubs?id=${encodeURIComponent(id)}`, 0.7, "daily");
     }
   }
+  for (const nation of nations) {
+    const id = nation?.id || nation?.teamId;
+    if (typeof id === "string" && /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(id)) {
+      push(`/nations?id=${encodeURIComponent(id)}`, 0.7, "daily");
+    }
+  }
   for (const player of players) {
     const id = player?.id || player?.playerId;
     if (typeof id === "string" && /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(id)) {
       push(`/joueurs?id=${encodeURIComponent(id)}`, 0.7, "daily");
+    }
+  }
+  for (const match of matches) {
+    const id = match?.id || match?.fixture?.id;
+    if (typeof id === "string" && /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(id)) {
+      push(`/matchs?id=${encodeURIComponent(id)}`, 0.6, "daily");
     }
   }
   return entries;

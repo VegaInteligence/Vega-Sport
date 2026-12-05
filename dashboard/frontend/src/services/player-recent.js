@@ -3,6 +3,7 @@
 import { compactGeneration } from "./compact-reads.js";
 import { weightedMeanGrade } from "./grades.js";
 import { shortCompetition } from "./home-insights.js";
+import { activeLocale } from "../i18n/engine.js";
 
 export const RECENT_MATCHES = 5;
 // A few more than five: an appearance on the bench without minutes, and the match itself, are listed too.
@@ -78,7 +79,7 @@ async function readPages(read, params, { matchId, signal }) {
 }
 
 const fr = (value, digits = 0) =>
-  value.toLocaleString("fr-FR", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  value.toLocaleString(activeLocale(), { minimumFractionDigits: digits, maximumFractionDigits: digits });
 const has = (value) => typeof value === "number" && Number.isFinite(value);
 
 /** The sum of a figure over the matches, or null when no match carries it. */
