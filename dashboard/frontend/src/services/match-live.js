@@ -314,7 +314,13 @@ export function liveMatchViews(live, match, liveView, allViews) {
     allowed.add("overview");
     allowed.add("analyses");
   }
-  return [liveView, ...(allViews || []).filter(([key]) => allowed.has(key))];
+  // GH #404: once the match is finished or abandoned in the live feed, never label its primary tab "Direct".
+  const liveOver = live?.status === "finished" || live?.status === "abandoned";
+  const primary =
+    liveOver && Array.isArray(liveView)
+      ? [liveView[0], hasEvents ? "match.liveFeedTitle" : "match.tab.summary", liveView[2]]
+      : liveView;
+  return [primary, ...(allViews || []).filter(([key]) => allowed.has(key))];
 }
 
 /**

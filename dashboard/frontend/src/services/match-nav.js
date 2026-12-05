@@ -102,20 +102,24 @@ export async function recoverMatchNavUnpinned({ league, season }, { signal } = {
 }
 
 const sideKey = (side) => side?.id || side?.name || null;
-const sides = (match) => [sideKey(match.home), sideKey(match.away)];
+const sides = (match) => [
+  sideKey(match.home || match.home_team),
+  sideKey(match.away || match.away_team),
+];
 const kickoff = (match) => {
-  const value = Date.parse(match.timeUtc || match.date || "");
+  const value = Date.parse(match.timeUtc || match.time_utc || match.date || "");
   return Number.isFinite(value) ? value : Infinity;
 };
 const byKickoff = (a, b) => kickoff(a) - kickoff(b);
 
 /**
- * A league's rounds to come, read from the dates (FAILURE_MODES § 73). The provider names the round of played matches
- * only: without this the picker stopped at the last round played (11 of Ligue 1's 34). Only for a league (every named
- * round a number, no play-off), whose named rounds hold `size` matches between `2 × size` clubs. A named round short of
- * matches (under way, or one postponed) takes, round after round, a match to come of two clubs it lacks when that match
- * is the next of both. The matches left, by kick-off, then make rounds of `size`, each with every club once, numbered
- * after the last named one; at the first that does not, the rest stays unnamed (out of the picker, as before).
+ * A league's rounds to come, read from the dates (FAILURE_MODES § 73, GH #404). The provider names the round of played
+ * matches only: without this the picker stopped at the last round played (11 of Ligue 1's 34). Only for a league (every
+ * named round a number, no play-off), whose named rounds hold `size` matches between `2 × size` clubs. Walking round
+ * numbers sequentially `1 .. 2 × (clubs - 1)`, partial rounds at or before the current slot take a match to come of two
+ * clubs they lack when that match is the next of both (future advance rounds like LaLiga J23 wait until their own slot
+ * so they never steal earlier rounds' fixtures). Missing slots take `size` matches by kick-off, each club once; at the
+ * first slot that does not, inference stops and the rest stays unnamed (out of the picker, as before).
  */
 export function inferRounds(groups) {
   const unknown = groups.find((group) => group.key === "unknown");
@@ -129,50 +133,113 @@ export function inferRounds(groups) {
   const size = Math.max(...named.map((group) => group.matches.length));
   const clubs = new Set(named.flatMap((group) => group.matches.flatMap(sides)));
   if (size < 2 || clubs.has(null) || clubs.size !== 2 * size) return groups;
+  const maxRounds = 2 * (clubs.size - 1);
   let rest = [...unknown.matches].sort(byKickoff);
-  const out = named.map((group) => ({ ...group, matches: [...group.matches] }));
-  // The rounds short of matches take the next match of two clubs they lack, as long as one does.
-  const fill = () => {
-    for (const group of out) {
-      if (group.matches.length >= size) continue;
-      const seen = new Set(group.matches.flatMap(sides));
-      for (let added = true; added && group.matches.length < size;) {
-        added = false;
-        const next = new Map();
-        for (const match of rest)
-          for (const club of sides(match))
-            if (!next.has(club)) next.set(club, match);
-        for (const club of clubs) {
-          const match = next.get(club);
-          if (seen.has(club) || !match) continue;
-          const [home, away] = sides(match);
-          if (
-            seen.has(home) ||
-            seen.has(away) ||
-            next.get(home) !== match ||
-            next.get(away) !== match
-          )
-            continue;
-          group.matches.push(match);
-          group.matches.sort(byKickoff);
-          seen.add(home);
-          seen.add(away);
-          rest = rest.filter((m) => m !== match);
-          added = true;
-          break;
+  // Merge equivalent numeric labels ("02" and "2") under their canonical integer key so no named fixture is ever dropped.
+  const byNumber = new Map();
+  for (const group of named) {
+    const num = Number(group.name);
+    const existing = byNumber.get(num);
+    if (existing) {
+      existing.matches.push(...group.matches);
+      existing.matches.sort(byKickoff);
+      existing.firstTime = kickoff(existing.matches[0]);
+      if (group.name === String(num)) {
+        existing.key = group.key;
+        existing.name = group.name;
+        existing.label = group.label;
+      }
+    } else {
+      const sorted = [...group.matches].sort(byKickoff);
+      byNumber.set(num, {
+        ...group,
+        key: `regular:${num}`,
+        name: String(num),
+        label: roundLabel(String(num)),
+        matches: sorted,
+        firstTime: kickoff(sorted[0]),
+      });
+    }
+  }
+  const minNamed = Math.min(...byNumber.keys());
+  const maxNamed = Math.max(...byNumber.keys());
+  const limit = Math.max(maxRounds, maxNamed);
+  // Earliest kick-off of a complete named round strictly after `n` (or of `minNamed` for missing leading slots):
+  // prevents inferring future fixtures into an absent historical leading or middle round.
+  const laterCompleteTime = (n) => {
+    let earliest = n < minNamed ? byNumber.get(minNamed).firstTime : Infinity;
+    for (const [k, g] of byNumber) {
+      if (k > n && g.matches.length >= size && g.firstTime < earliest) {
+        earliest = g.firstTime;
+      }
+    }
+    return earliest;
+  };
+  const fillGroup = (group) => {
+    if (group.matches.length >= size) return false;
+    const seen = new Set(group.matches.flatMap(sides));
+    let any = false;
+    for (let added = true; added && group.matches.length < size;) {
+      added = false;
+      const next = new Map();
+      for (const match of rest)
+        for (const club of sides(match))
+          if (!next.has(club)) next.set(club, match);
+      for (const club of clubs) {
+        const match = next.get(club);
+        if (seen.has(club) || !match) continue;
+        const [home, away] = sides(match);
+        if (
+          !clubs.has(home) ||
+          !clubs.has(away) ||
+          seen.has(home) ||
+          seen.has(away) ||
+          next.get(home) !== match ||
+          next.get(away) !== match
+        )
+          continue;
+        group.matches.push(match);
+        group.matches.sort(byKickoff);
+        seen.add(home);
+        seen.add(away);
+        rest = rest.filter((m) => m !== match);
+        added = true;
+        any = true;
+        break;
+      }
+    }
+    if (any) group.firstTime = kickoff(group.matches[0]);
+    return any;
+  };
+  // Only fill partial rounds at or before `upTo` so future named advance rounds (e.g. LaLiga J23
+  // played early in December) never steal upcoming fixtures from earlier un-inferred rounds (GH #404).
+  const fillUpTo = (upTo) => {
+    for (let progress = true; progress;) {
+      progress = false;
+      for (let k = 1; k <= upTo; k++) {
+        const group = byNumber.get(k);
+        if (group && group.matches.length < size && fillGroup(group)) {
+          progress = true;
         }
       }
     }
   };
-  let number = Math.max(...out.map((group) => Number(group.name)));
-  for (fill(); rest.length >= size && number < 2 * (clubs.size - 1); fill()) {
+  for (let n = 1; n <= limit; n++) {
+    fillUpTo(n);
+    if (byNumber.has(n)) continue;
+    // Never invent speculative new rounds past 2*(clubs-1) (e.g. post-split fixtures in 12-club 33-round leagues),
+    // while still completing in-progress named rounds above maxRounds (e.g. round 25 in Scotland/Switzerland).
+    if (n > maxRounds) break;
+    const blockedByLater = laterCompleteTime(n);
+    if (blockedByLater < Infinity && (!rest.length || kickoff(rest[0]) >= blockedByLater))
+      continue;
+    if (rest.length < size) break;
     const chunk = rest.slice(0, size);
     const seen = new Set(chunk.flatMap(sides));
     if (seen.size !== clubs.size || [...seen].some((club) => !clubs.has(club)))
       break;
-    number += 1;
-    const name = String(number);
-    out.push({
+    const name = String(n);
+    byNumber.set(n, {
       key: `regular:${name}`,
       name,
       playoff: false,
@@ -182,7 +249,11 @@ export function inferRounds(groups) {
       firstTime: kickoff(chunk[0]),
     });
     rest = rest.slice(size);
+    fillUpTo(n);
   }
+  const out = [...byNumber.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, group]) => group);
   return rest.length ? [...out, { ...unknown, matches: rest }] : out;
 }
 

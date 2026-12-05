@@ -74,7 +74,8 @@ export const peekLiveConfig = () => (cached && liveConfigured(cached) ? cached :
 
 const MATCH = /^m_(?:[A-Za-z0-9]{6}|v\d{7,10})$/;
 const AHEAD = 30 * 60 * 1000,
-  SPAN = 4.5 * 60 * 60 * 1000;
+  SPAN = 4.5 * 60 * 60 * 1000,
+  PROVISIONAL_SPAN = 72 * 60 * 60 * 1000;
 const TERMINAL = ["finished", "postponed", "canceled", "abandoned", "awarded"];
 const RETRY_DEFAULT_MS = 1000,
   RETRY_MIN_MS = 250,
@@ -83,6 +84,8 @@ const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15_000];
 
 /** How long after its kick-off a match not over by the feed is still taken as under way (the live window). */
 export const LIVE_SPAN_MS = SPAN;
+/** Maximum DynamoDB retention for an unhanded-over provisional result (matches handoff.py KEEP_AT_MOST = 72 h). */
+export const PROVISIONAL_SPAN_MS = PROVISIONAL_SPAN;
 
 /** A match worth a live read: not over, kick-off within 30 minutes or under way (4.5 h). */
 export function isLiveWindow(match, now = Date.now()) {
@@ -90,6 +93,14 @@ export function isLiveWindow(match, now = Date.now()) {
   if (TERMINAL.includes(match.status)) return false;
   const kickoff = Date.parse(match.timeUtc || "");
   return Number.isFinite(kickoff) && now >= kickoff - AHEAD && now <= kickoff + SPAN;
+}
+
+/** Past the active 4.5 h live window while core is still non-terminal: allows one-shot provisional read on MatchDetail (GH #404). */
+export function isProvisionalFallbackWindow(match, now = Date.now()) {
+  if (!match || !MATCH.test(match.id || "")) return false;
+  if (TERMINAL.includes(match.status)) return false;
+  const kickoff = Date.parse(match.timeUtc || "");
+  return Number.isFinite(kickoff) && now > kickoff + SPAN && now <= kickoff + PROVISIONAL_SPAN;
 }
 
 const HTTP_DATE =
