@@ -6,13 +6,17 @@ import { publicApiFetch } from "./public-api-fetch.js";
 import { createResourceCache } from "./resource-cache.js";
 import { parisDay, shiftDay } from "./fixtures.js";
 
+/** Normalize hyphenated dual-year native seasons (e.g. "2026-2027") to the Read API's slash contract ("2026/2027"). */
+export const normalizeFixtureSeason = (season) =>
+  typeof season === "string" ? season.trim().replace(/^(\d{4})-(\d{4})$/, "$1/$2") : season;
+
 /** Overview cards need a few results and upcoming games, not a season calendar.
  *  Past/archived seasons skip `status=upcoming` (no upcoming matches exist). */
 export async function competitionFixturePreview(
   { league, season, generation, now = Date.now(), archived = false },
   { signal, fetcher = fetch } = {},
 ) {
-  const common = { league, season, limit: "30" };
+  const common = { league, season: normalizeFixtureSeason(season), limit: "30" };
   const read = (held) =>
     archived
       ? Promise.all([
@@ -92,8 +96,8 @@ async function readSeason(league, season, generation, signal) {
     apiUrl("/api/fixtures/season?" + new URLSearchParams({ league, season, generation })),
     { signal },
   );
-  // A season longer than the read takes (413), or an API without it: the pages, never a shorter season.
-  if ([404, 405, 413, 501].includes(response.status)) return SEASON_UNSERVED;
+  // A season longer than the read takes (413), invalid season format (400), or an API without it: fall back cleanly.
+  if ([400, 404, 405, 413, 501].includes(response.status)) return SEASON_UNSERVED;
   if (response.status === 409) throw otherPublication();
   if (!response.ok)
     throw new Error("Données indisponibles (HTTP " + response.status + ").");
@@ -112,9 +116,10 @@ async function readSeason(league, season, generation, signal) {
  * page of another publication fails the read as PUBLICATION_CHANGED; a current visitor's site is told, once, to re-read
  * its manifest, whose N+1 its next reads name. A publication the link asks for (?v=N) is shown or fails: no re-read. */
 export async function completeFixtures(
-  { day, league, season },
+  { day, league, season: rawSeason },
   { signal, manifest, nav = false } = {},
 ) {
+  const season = normalizeFixtureSeason(rawSeason);
   const filters = day
     ? { from: day, to: day, status: "all" }
     : { league, season, status: "all" };

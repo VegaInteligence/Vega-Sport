@@ -9,6 +9,7 @@ export function roundLabel(name, playoff = false) {
   const value = String(name).trim();
   const numeric = /^\d+$/.test(value);
   const known = {
+    qualifying: "Qualifications",
     "1/16": "Seizièmes de finale",
     "1/8": "Huitièmes de finale",
     "1/4": "Quarts de finale",
@@ -29,7 +30,11 @@ export function roundLabel(name, playoff = false) {
 export function matchdayGroups(matches, rounds) {
   const grouped = new Map();
   for (const match of matches || []) {
-    const round = rounds?.[match.id];
+    const round =
+      rounds?.[match.id] ||
+      (match.round_name != null && String(match.round_name).trim()
+        ? { name: String(match.round_name).trim(), playoff: match.has_playoff === true }
+        : null);
     const raw = round?.name != null ? String(round.name).trim() : "";
     // The base names a league phase's round « 3 » or « League Stage - Round 3 »: one round,
     // named by its number, labelled as the league phase when one of its rows says so (§ 64).
@@ -107,6 +112,53 @@ export function defaultMatchday(
         latest = instant(match);
         selected = group.key;
       }
+    }
+  }
+  // GH #409: guard against a sparse future advance round (e.g. LaLiga J23 played early in Dec while rest is in Feb)
+  // hijacking the default schedule away from an actively in-progress earlier matchday (e.g. J15).
+  const DAY_MS = 86_400_000;
+  const pickedGroup = selected ? known.find((g) => g.key === selected) : null;
+  if (pickedGroup && !pickedGroup.playoff && /^\d+$/.test(pickedGroup.name || "")) {
+    const pickedPlayed = pickedGroup.matches.filter(isPlayed).length;
+    const pickedRemaining = pickedGroup.matches.filter((m) => !isPlayed(m));
+    const earliestRemaining = pickedRemaining
+      .map(instant)
+      .filter((t) => t != null)
+      .reduce((min, t) => (t < min ? t : min), Infinity);
+    const sparseAdvance =
+      pickedRemaining.length > 0 &&
+      pickedPlayed * 2 < pickedGroup.matches.length &&
+      earliestRemaining > now + 21 * DAY_MS;
+    if (sparseAdvance) {
+      const isOpenFixture = (m) =>
+        m.status === "not_started" ||
+        m.status === "in_play" ||
+        (m.status == null && m.finished === false);
+      let activeKey = null;
+      let activeLatest = -Infinity;
+      let fallbackKey = null;
+      let fallbackLatest = -Infinity;
+      for (const group of known) {
+        if (group.key === pickedGroup.key || group.playoff || !/^\d+$/.test(group.name || "")) continue;
+        if (Number(group.name) >= Number(pickedGroup.name)) continue;
+        const finTimes = group.matches.filter(isPlayed).map(instant).filter((t) => t != null);
+        if (!finTimes.length) continue;
+        const maxFin = Math.max(...finTimes);
+        if (maxFin > fallbackLatest) {
+          fallbackLatest = maxFin;
+          fallbackKey = group.key;
+        }
+        const nearOpen = group.matches.some((m) => {
+          if (!isOpenFixture(m)) return false;
+          const t = instant(m);
+          return t != null && Math.abs(t - now) <= 14 * DAY_MS;
+        });
+        if (nearOpen && maxFin > activeLatest) {
+          activeLatest = maxFin;
+          activeKey = group.key;
+        }
+      }
+      if (activeKey || fallbackKey) return activeKey || fallbackKey;
     }
   }
   return selected || known[0]?.key || groups[0]?.key || null;

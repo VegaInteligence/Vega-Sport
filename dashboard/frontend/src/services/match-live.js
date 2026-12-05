@@ -223,6 +223,12 @@ export function liveFeed(live, match, names) {
   if (!liveRunning(live)) return [];
   const { list: raw, inExtra } = rawFeedEvents(live);
   const events = liveEvents(live, match, names);
+  // Pre-kickoff abandoned / canceled feed (null score, null minute, zero events): omit synthetic kickoff row.
+  const hasAnyScore = Number.isInteger(live.score?.home) || Number.isInteger(live.score?.away);
+  const hasAnyMinute = Number.isInteger(live.minute) && live.minute >= 0;
+  if (live.status === "abandoned" && !events.length && !hasAnyScore && !hasAnyMinute) {
+    return [{ marker: "abandoned", label: "Match arrêté" }];
+  }
   const rows = [{ marker: "kickoff", label: "Coup d’envoi" }];
   const tally = (list) => {
     const last = list.filter((e) => e.score).at(-1);

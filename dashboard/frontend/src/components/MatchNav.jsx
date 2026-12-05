@@ -16,7 +16,7 @@ import { useSearchParams } from "next/navigation";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import useLiveScores from "../hooks/useLiveScores.js";
 import { useResource } from "../services/resources.js";
-import { isLiveWindow } from "../services/live-client.js";
+import { isLiveWindow, isProvisionalFallbackWindow } from "../services/live-client.js";
 import { liveTickState } from "../services/match-live.js";
 import {
   PUBLICATION_UNAVAILABLE,
@@ -113,14 +113,30 @@ const roundTag = (group, t, td, locale) =>
     ? t("common.matchdayShort", { day: group.name })
     : localizeRoundLabel(group.label, td, locale);
 
+const OFF_STATUS_KEYS = {
+  postponed: "calendar.postponed",
+  canceled: "calendar.canceled",
+  abandoned: "calendar.abandoned",
+};
+const offStatusLabel = (match, t) =>
+  OFF_STATUS_KEYS[match?.status] ? t(OFF_STATUS_KEYS[match.status]) : null;
+
 function Tile({ match, group, current, href, liveData = null, now = null }) {
   const { t, td, locale } = useI18n();
   const isFinished = finished(match);
   const coreScore = played(match);
-  // P2-15: only badge a tile live when the fixture is in_play or the live feed has moved past "scheduled"
-  // (never show a live dot at T-20m pre-kickoff), while letting live scores override stale in_play 0-0 core scores.
+  const inWindow = now != null ? isLiveWindow(match, now) : true;
+  // P2-15 + GH #409 (BH-01/BH-03): only badge live when feed has moved past "scheduled", or core is in_play
+  // INSIDE the live window (never paint a permanent red live dot on stuck core in_play past 4.5 h without feed).
   const hasFeedLive = Boolean(liveData && liveData.status !== "scheduled");
-  const showLive = !isFinished && (match.status === "in_play" || hasFeedLive);
+  const hasProvisionalTerminal = Boolean(
+    liveData && (liveData.status === "finished" || liveData.status === "abandoned"),
+  );
+  // Outside the 4.5 h window, retain terminal provisional entries or the active match's authoritative currentLive,
+  // never letting a stale nonterminal batch entry revive a neighbour tile past cutoff (Astra #3).
+  const showLive =
+    !isFinished && (inWindow ? hasFeedLive || match.status === "in_play" : hasProvisionalTerminal || (current && hasFeedLive));
+  const offLabel = !coreScore && !showLive ? offStatusLabel(match, t) : null;
   const tick = showLive
     ? liveTickState(liveData, { isLive: true, kickoffText: "", t, now })
     : null;
@@ -129,7 +145,9 @@ function Tile({ match, group, current, href, liveData = null, now = null }) {
   const sideScore = (side, idx) => (hasLiveScore ? tick.scores[idx] : coreScore ? side.score : null);
   const tileAriaLabel = showLive && tick
     ? `${match.home.name} ${hasLiveScore ? `${tick.scores[0]}–${tick.scores[1]}` : td("match.vsWord")} ${match.away.name}, ${tick.clock}`
-    : describe(match, td, locale);
+    : offLabel
+      ? `${match.home.name} ${td("match.vsWord")} ${match.away.name}, ${offLabel}`
+      : describe(match, td, locale);
   return (
     <li>
       <Link
@@ -150,6 +168,11 @@ function Tile({ match, group, current, href, liveData = null, now = null }) {
                 {tick.showDot && <i aria-hidden="true" />}
                 {tick.clock}
               </span>
+            </>
+          ) : offLabel ? (
+            <>
+              {" · "}
+              <span>{offLabel}</span>
             </>
           ) : (
             <>
@@ -180,14 +203,24 @@ const middle = (m, td, locale) =>
 function Row({ match, current, href, onPick, showDay = false, liveData = null, now = null }) {
   const { t, td, locale } = useI18n();
   const isFinished = finished(match);
+  const inWindow = now != null ? isLiveWindow(match, now) : true;
   const hasFeedLive = Boolean(liveData && liveData.status !== "scheduled");
-  const showLive = !isFinished && (match.status === "in_play" || hasFeedLive);
+  const hasProvisionalTerminal = Boolean(
+    liveData && (liveData.status === "finished" || liveData.status === "abandoned"),
+  );
+  // Outside the 4.5 h window, retain terminal provisional entries or the active match's authoritative currentLive,
+  // never letting a stale nonterminal batch entry revive a neighbour tile past cutoff (Astra #3).
+  const showLive =
+    !isFinished && (inWindow ? hasFeedLive || match.status === "in_play" : hasProvisionalTerminal || (current && hasFeedLive));
+  const offLabel = !played(match) && !showLive ? offStatusLabel(match, t) : null;
   const tick = showLive ? liveTickState(liveData, { isLive: true, kickoffText: "", t, now }) : null;
   const hasLiveScore = Boolean(tick?.scores);
   const rowScoreText = hasLiveScore ? `${number(tick.scores[0])} – ${number(tick.scores[1])}` : null;
   const rowAriaLabel = showLive && tick
     ? `${match.home.name} ${hasLiveScore ? `${tick.scores[0]}–${tick.scores[1]}` : td("match.vsWord")} ${match.away.name}, ${tick.clock}`
-    : describe(match, td, locale);
+    : offLabel
+      ? `${match.home.name} ${td("match.vsWord")} ${match.away.name}, ${offLabel}`
+      : describe(match, td, locale);
   return (
     <li>
       <Link
@@ -205,7 +238,7 @@ function Row({ match, current, href, onPick, showDay = false, liveData = null, n
           <ClubCrest club={match.home} size={20} />
         </span>
         <strong className={played(match) || hasLiveScore ? s.score : s.kickoff}>
-          {rowScoreText || (showLive && tick?.clock ? tick.clock : middle(match, td, locale))}
+          {rowScoreText || (showLive && tick?.clock ? tick.clock : offLabel || middle(match, td, locale))}
         </strong>
         <span className={s.rowTeam}>
           <ClubCrest club={match.away} size={20} />
@@ -556,13 +589,23 @@ export default function MatchHead({ match, competition, back, logo, actions, cur
       if (!group.matches.some((m) => m.id === match.id)) return group;
       const matches = group.matches.map((m) => {
         if (m.id !== match.id) return m;
-        if (finished(m) && played(m)) return m;
+        const nextStatus = match.status || m.status;
+        // Preserve explicit null score corrections (e.g. canceled match clearing cached 1–1; Astra #2).
+        const nextHomeScore = Object.hasOwn(match.home || {}, "score") ? match.home.score : m.home.score;
+        const nextAwayScore = Object.hasOwn(match.away || {}, "score") ? match.away.score : m.away.score;
+        if (
+          m.status === nextStatus &&
+          m.home.score === nextHomeScore &&
+          m.away.score === nextAwayScore
+        ) {
+          return m;
+        }
         changed = true;
         return {
           ...m,
-          status: match.status || m.status,
-          home: { ...m.home, score: match.home?.score ?? m.home.score },
-          away: { ...m.away, score: match.away?.score ?? m.away.score },
+          status: nextStatus,
+          home: { ...m.home, score: nextHomeScore },
+          away: { ...m.away, score: nextAwayScore },
         };
       });
       return { ...group, matches };
@@ -579,7 +622,11 @@ export default function MatchHead({ match, competition, back, logo, actions, cur
   const liveTileIds = useMemo(
     () =>
       allMatches
-        .filter((m) => !finished(m) && isLiveWindow(m, now))
+        .filter(
+          (m) =>
+            !finished(m) &&
+            (m.status === "in_play" || isLiveWindow(m, now) || isProvisionalFallbackWindow(m, now)),
+        )
         .map((m) => m.id),
     [allMatches, now],
   );

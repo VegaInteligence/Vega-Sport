@@ -73,10 +73,10 @@ export function chooseUpcoming({ editorial = [], billboard, favourites = [], mat
     if (picked.length) return picked;
   }
   const { places, favouritePlaces, bigCardHours } = { ...DEFAULT_RULES, ...(rules || {}) };
-  const ahead = (m) => m && m.time >= now;
-  const ordered = favouriteOrder(favourites, matches.filter(ahead));
+  const isAhead = (m) => Boolean(m && ahead(m, now));
+  const ordered = favouriteOrder(favourites, matches.filter(isAhead));
   const favouriteIds = new Set(ordered.map((m) => m.fixture.id));
-  const big = editorial.filter((m) => ahead(m) && !favouriteIds.has(m.fixture.id)).sort(heaviest);
+  const big = editorial.filter((m) => isAhead(m) && !favouriteIds.has(m.fixture.id)).sort(heaviest);
   // Step 4: three places at most for favourites, the rest to the big matches; a short
   // side is completed by the other.
   let mine = ordered.slice(0, favouritePlaces);
@@ -97,9 +97,10 @@ export function chooseUpcoming({ editorial = [], billboard, favourites = [], mat
   return [first, ...picked.filter((m) => m !== first)];
 }
 
-// The card is the matches to come: a match leaves at kick-off (or once the feed says it started or ended).
+const NOT_UPCOMING = new Set(["finished", "in_play", "postponed", "canceled", "abandoned", "awarded"]);
+// The card is the matches to come: a match leaves at kick-off (or once the feed says it started, ended, or was called off).
 // The home's strip uses the same rule for its matches to come (home-insights.js, scoreboardTicker).
-export const ahead = (m, now) => m.time >= now && m.fixture?.status !== "finished" && m.fixture?.status !== "in_play";
+export const ahead = (m, now) => m.time >= now && !NOT_UPCOMING.has(m.fixture?.status);
 
 /**
  * The five of « À l'affiche », the big card first, each marked `billboard: true`; none when

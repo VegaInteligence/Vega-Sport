@@ -230,6 +230,9 @@ const tabStubs = {
   // The squad tab's absents (lot 2 of « Blessés et suspendus »): not rendered by these tests.
   "./Absences.jsx": { AbsenceBoard: () => null, AbsenceCoverage: () => null, AbsenceMark: () => null },
   "../services/team-absences.js": { absenceView: () => null, useTeamAbsences: () => ({}) },
+  "../hooks/useLiveScores.js": { __esModule: true, default: () => ({}) },
+  "../services/live-client.js": { isLiveWindow: () => false, isProvisionalFallbackWindow: () => false },
+  "../services/match-live.js": { liveTickState: () => ({ tone: null, showDot: false, clock: "", scores: null, isOver: false }) },
 };
 const tabs = await load("ClubScoutTabs.jsx", tabStubs);
 

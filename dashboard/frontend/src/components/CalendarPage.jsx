@@ -29,6 +29,7 @@ import {
   fixtureState,
   groupByCompetition,
   plural,
+  PROVISIONAL_SPAN_MS,
   readWeek,
   seasonBounds,
   sharedRound,
@@ -222,9 +223,19 @@ function Row({ entry, now, day, favourite, liveData = null }) {
   const home = fixture.home_team || {},
     away = fixture.away_team || {};
   const hour = kickoff === null ? t("calendar.tbd") : kickoffFormatter.format(kickoff);
-  const tick = state === "live" ? liveTickState(liveData, { isLive: true, kickoffText: hour, t, now }) : null;
+  // GH #409 (BH-01): past KO + 4.5h (`state === "stale"`), retain finished/abandoned provisional results from /live/scores.
+  const provisionalPast =
+    state === "stale" &&
+    Boolean(liveData && (liveData.status === "finished" || liveData.status === "abandoned"));
+  // GH #409 (Fable #3): never demote a match that core already marks in_play back to upcoming.
+  const liveScheduled =
+    state === "live" && fixture.status !== "in_play" && liveData?.status === "scheduled";
+  const tick =
+    (state === "live" && !liveScheduled) || provisionalPast
+      ? liveTickState(liveData, { isLive: true, kickoffText: hour, t, now })
+      : null;
   const liveOver = Boolean(tick?.isOver);
-  const liveAbandoned = state === "live" && tick?.tone === "over" && !liveOver;
+  const liveAbandoned = (state === "live" || provisionalPast) && tick?.tone === "over" && !liveOver;
   const sh = liveOver && tick.scores ? tick.scores[0] : fixture.score_home,
     sa = liveOver && tick.scores ? tick.scores[1] : fixture.score_away,
     ph = fixture.score_penalty_home,
@@ -251,7 +262,7 @@ function Row({ entry, now, day, favourite, liveData = null }) {
     </span>
   );
   const penText = penalties ? t("calendar.penalties", { home: ph, away: pa }) : undefined;
-  const rowState = liveOver ? "over" : liveAbandoned ? "off" : state;
+  const rowState = liveOver ? "over" : liveAbandoned ? "off" : liveScheduled ? "upcoming" : state;
   const computedLiveForecast =
     rowState === "live"
       ? liveForecast(fixture.forecast, fixture.rates, liveData, f.manifest?.inplayModel, { now })
@@ -302,7 +313,7 @@ function Row({ entry, now, day, favourite, liveData = null }) {
           {liveAbandoned ? tick.clock : OFF_KEYS[fixture.status] ? t(OFF_KEYS[fixture.status]) : ""}
         </strong>
       ) : (
-        <strong className="calendar-mid" data-state={state}>
+        <strong className="calendar-mid" data-state={rowState}>
           {kickoff === null ? hour : <time dateTime={new Date(kickoff).toISOString()}>{hour}</time>}
         </strong>
       )}
@@ -357,10 +368,16 @@ function DayCard({ entries, now, day, liveScores = null, isEntryLive = null }) {
                   <>
                     {competition.country ? " · " : ""}
                     {lang === "fr" ? (
-                      <>
-                        {round}
-                        <sup>e</sup> journée
-                      </>
+                      round === "1" ? (
+                        <>
+                          1<sup>re</sup> journée
+                        </>
+                      ) : (
+                        <>
+                          {round}
+                          <sup>e</sup> journée
+                        </>
+                      )
                     ) : (
                       t("calendar.roundLabel", { ordinal: roundOrdinal(round) })
                     )}
@@ -499,7 +516,11 @@ export default function CalendarPage({ saved = false }) {
   const liveCandidateIds = useMemo(
     () =>
       (entries || [])
-        .filter((e) => fixtureState(e.fixture, e.kickoff, now) === "live" || e.fixture.status === "in_play")
+        .filter((e) => {
+          const st = fixtureState(e.fixture, e.kickoff, now);
+          if (st === "live" || e.fixture.status === "in_play") return true;
+          return st === "stale" && e.kickoff != null && now - e.kickoff <= PROVISIONAL_SPAN_MS;
+        })
         .map((e) => e.fixture.id),
     [entries, now],
   );
@@ -508,7 +529,8 @@ export default function CalendarPage({ saved = false }) {
     () => (entry) => {
       if (fixtureState(entry.fixture, entry.kickoff, now) !== "live") return false;
       const ld = liveScores[entry.fixture.id];
-      return ld?.status !== "finished" && ld?.status !== "abandoned";
+      if (ld?.status === "finished" || ld?.status === "abandoned") return false;
+      return entry.fixture.status === "in_play" || ld?.status !== "scheduled";
     },
     [now, liveScores],
   );
@@ -588,7 +610,10 @@ export default function CalendarPage({ saved = false }) {
     const live = liveEntries.length;
     const over = entries.filter((e) => {
       const st = fixtureState(e.fixture, e.kickoff, now);
-      return st === "over" || (st === "live" && liveScores[e.fixture.id]?.status === "finished");
+      return (
+        st === "over" ||
+        ((st === "live" || st === "stale") && liveScores[e.fixture.id]?.status === "finished")
+      );
     }).length;
     const activeLiveOnly = liveOnly && live > 0;
     const displayedEntries = activeLiveOnly ? liveEntries : entries;
@@ -663,9 +688,16 @@ export default function CalendarPage({ saved = false }) {
           </Link>
           <div className="calendar-days">
             {weekDays.map((d) => {
-              const n = days?.get(d)?.length || 0,
-                known = Boolean(days) && coveredDay(d, read),
-                count = !known ? "" : n ? matchCount(n) : "—";
+              const dayFallbackKnown =
+                d === day && Boolean(dayRead && !dayRead.publicationUnsettled && dayRead.complete && Array.isArray(entries));
+              const known = (Boolean(days) && coveredDay(d, read)) || dayFallbackKnown;
+              const n =
+                Boolean(days) && coveredDay(d, read)
+                  ? days.get(d)?.length || 0
+                  : dayFallbackKnown
+                    ? entries.length
+                    : 0;
+              const count = !known ? "" : n ? matchCount(n) : "—";
               return (
                 <Link prefetch={false}
                   key={d}

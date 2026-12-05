@@ -6,7 +6,8 @@ import { europeFocusIds, EUROPE_FOCUS } from "../../../shared/competition-scope.
 import { readFixtureBody } from "./match-pages.js";
 import { notifyPublicationChanged } from "./publication-change.js";
 import { fixtureWeek, parisDay, shiftDay, validDay } from "./fixtures.js";
-import { LIVE_SPAN_MS } from "./live-client.js";
+import { LIVE_SPAN_MS, PROVISIONAL_SPAN_MS } from "./live-client.js";
+export { PROVISIONAL_SPAN_MS };
 
 /** Pages of a week read before it is taken as cut (8 × 50 = 400 matches). */
 export const WEEK_PAGES = 8;
