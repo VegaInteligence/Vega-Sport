@@ -172,6 +172,8 @@ REFS = {
 # no column of core.matches or agg.power_runs.
 # 202 (GH #394 / VI-207, SP-1) adds matches_revision_idx on core.matches(revision DESC) and grants ops.daily_steps
 # to vega_calc; no new table, no column of core.matches or agg.power_runs.
+# 203 (GH #401 / VI-209, P0-1) adds pure IMMUTABLE function core.opta_position_id() and updates agg.performance_values
+# view to apply agg.match_zeros consistently with api.player_appearances; no new table, no column of core.matches or agg.power_runs.
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
@@ -188,7 +190,8 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "193_player_merges.sql", "194_match_forecast_log.sql", "195_zero_duplicate_redirects.sql",
                     "196_perf_bdd_worker_api.sql", "197_phase2_player_ownership_and_redirects.sql",
                     "198_reep_link_ledger.sql", "199_home_read_performance.sql",
-                    "200_cup_match_details.sql", "201_home_read_ultra.sql", "202_speed_and_worker_fixes.sql")
+                    "200_cup_match_details.sql", "201_home_read_ultra.sql", "202_speed_and_worker_fixes.sql",
+                    "203_p0_provider_contract.sql")
 
 
 class Refusal(RuntimeError):
