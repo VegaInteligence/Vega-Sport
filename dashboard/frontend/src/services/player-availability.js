@@ -53,8 +53,23 @@ export function injuryRows(injuries, today = new Date()) {
  * months' absences has its matches missed unknown. */
 export function availability(rows, today = new Date()) {
   const since = new Date(today.getTime() - 365 * DAY).toISOString().slice(0, 10);
+  const now = today.toISOString().slice(0, 10);
   const recent = rows.filter((r) => r.end >= since);
-  const days = recent.reduce((total, r) => total + Math.round((parse(r.end) - parse(r.start < since ? since : r.start)) / DAY) + 1, 0);
+  // Merge overlapping/adjacent clipped intervals so concurrent absences never double-count days.
+  const intervals = recent
+    .map((r) => ({
+      start: parse(r.start < since ? since : r.start),
+      end: parse(r.end > now ? now : r.end),
+    }))
+    .filter((iv) => Number.isFinite(iv.start) && Number.isFinite(iv.end) && iv.end >= iv.start)
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged = [];
+  for (const iv of intervals) {
+    const prev = merged.at(-1);
+    if (!prev || iv.start > prev.end + DAY) merged.push({ ...iv });
+    else if (iv.end > prev.end) prev.end = iv.end;
+  }
+  const days = merged.reduce((total, iv) => total + Math.round((iv.end - iv.start) / DAY) + 1, 0);
   const running = rows.find((r) => r.ongoing);
   return { count: recent.length, weeks: Math.round(days / 7), current: running ? running.days : null, missed: missedTotal(recent) };
 }

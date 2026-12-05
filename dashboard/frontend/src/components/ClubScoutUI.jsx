@@ -767,8 +767,8 @@ function SpectrumRow({ axis, dossier, club, active, setActive }) {
         ))}
       </div>
       <div className={s.spectrumEnds}>
-        <span>← {localizedAxis.low}</span>
-        <span>{localizedAxis.high} →</span>
+        <span>← {axis.invert ? localizedAxis.high : localizedAxis.low}</span>
+        <span>{axis.invert ? localizedAxis.low : localizedAxis.high} →</span>
       </div>
     </div>
   );

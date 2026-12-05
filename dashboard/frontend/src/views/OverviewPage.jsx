@@ -458,6 +458,14 @@ function CompactOverview() {
     if ((summary.value && !summary.loading) || summary.error)
       delete document.documentElement.dataset.homeBootstrapMismatch;
   }, [f.preferencesReady, research?.ready, f.preferences, f.season, scopeKey, summary.value, summary.loading, summary.error]);
+  const override = params.get("ballondor");
+  const compactRaceOpen =
+    override === "ouvert"
+      ? true
+      : override === "ferme"
+        ? false
+        : Boolean(summary.value?.data?.raceOpen);
+  const compactRanking = useBallonDorRanking(f.season, compactRaceOpen);
   // Keep a single <Layout> mounted across season/filter loading, error, and ready states
   // so header, navigation, and HomeSettings never unmount on scope changes.
   const renderReady = (value) => {
@@ -553,8 +561,8 @@ function CompactOverview() {
           defences: data.defences || [],
           defence: data.defences?.[0],
           progressValue: data.seasonProgress,
-          ranking: null,
-          raceOpen: Boolean(data.raceOpen),
+          ranking: compactRanking,
+          raceOpen: compactRaceOpen,
         }}
       />
     );

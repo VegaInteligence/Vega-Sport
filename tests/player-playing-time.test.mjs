@@ -69,10 +69,13 @@ test("keeps missing durations separate from observed zero minutes", () => {
   );
 });
 
-test("does not show a percentage for ambiguous or longer durations", () => {
+test("supports 120-minute extra time matches and rejects impossible or conflicting durations", () => {
   const matches = { matches: [game("a", "2026-08-23")] };
+  const extraTime = playerPlayingTime(matches, [row("a", 120)], "club");
+  assert.equal(extraTime.totalMinutes, 120);
+  assert.equal(extraTime.percentage, 100);
   assert.equal(
-    playerPlayingTime(matches, [row("a", 120)], "club").percentage,
+    playerPlayingTime(matches, [row("a", 135)], "club").percentage,
     null,
   );
   assert.equal(
