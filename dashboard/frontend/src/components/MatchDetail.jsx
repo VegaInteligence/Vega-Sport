@@ -610,7 +610,12 @@ export default function MatchDetail({ match: initialMatch }) {
   // On a cold load past kick-off while the initial /live/matches/{id} probe is in flight (~200 ms),
   // avoid flashing MatchPreview/empty overview and firing/aborting wasted reads before switching.
   const liveProbePending = Boolean(
-    (!live && liveSettling && liveWindow && beforeKickoff && Number.isFinite(kickoffMs) && now >= kickoffMs) ||
+    (!live &&
+      liveSettling &&
+      liveWindow &&
+      (beforeKickoff || match.status === "in_play") &&
+      Number.isFinite(kickoffMs) &&
+      now >= kickoffMs) ||
       (!live && fallbackSettling),
   );
   // Keep 60 s clock ticking while liveWindow is open (even when liveOver & core in_play) so the tab
@@ -646,14 +651,31 @@ export default function MatchDetail({ match: initialMatch }) {
     );
   }, [floorKey, effClock.minute]);
   const liveStarted = live?.status && live.status !== "scheduled";
+  const isOffUnplayed =
+    !running &&
+    (match.status === "postponed" || match.status === "canceled" || match.status === "abandoned") &&
+    !Number.isFinite(match.home?.score) &&
+    !Number.isFinite(match.away?.score);
   const upcoming = beforeKickoff && !liveStarted;
   const inPlayNoCore = !running && !upcoming && match.status === "in_play";
   const liveTabs = useMemo(
     () => (running || inPlayNoCore ? liveMatchViews(live, match, liveView, views) : null),
     [running, inPlayNoCore, live, match],
   );
-  const tabs = running ? liveTabs : inPlayNoCore ? liveTabs.slice(1) : upcoming ? upcomingViews : views;
-  const defaultView = running ? "live" : upcoming ? "context" : inPlayNoCore ? "lineups" : "overview";
+  const tabs = running
+    ? liveTabs
+    : inPlayNoCore
+      ? liveTabs.slice(1)
+      : upcoming || isOffUnplayed
+        ? upcomingViews
+        : views;
+  const defaultView = running
+    ? "live"
+    : upcoming || isOffUnplayed
+      ? "context"
+      : inPlayNoCore
+        ? "lineups"
+        : "overview";
   const view = tabs.some(([key]) => key === requestedView) ? requestedView : defaultView;
   const selectView = (value) => {
     const url = new URL(window.location.href);
@@ -679,7 +701,9 @@ export default function MatchDetail({ match: initialMatch }) {
   const homeName = match.home.name ?? td("match.teamUnknown");
   const awayName = match.away.name ?? td("match.teamUnknown");
   const liveScore = running
-    ? live.score
+    ? live.status === "abandoned" && live.score?.home == null && live.score?.away == null
+      ? null
+      : live.score
     : match.status !== "finished" &&
         live?.status === "finished" &&
         live.families?.score === "core" &&
@@ -709,19 +733,27 @@ export default function MatchDetail({ match: initialMatch }) {
   const status = liveState
     ? liveState.label
     : match.status === "finished" ||
+        match.status === "awarded" ||
         (live?.status === "finished" && live?.families?.score === "core")
       ? t("common.finished")
-      : match.status === "abandoned" ||
-          (live?.status === "abandoned" && live?.families?.score === "core")
-        ? t("common.abandoned")
-        : liveProbePending
-          ? ""
-          : upcoming
-            ? t("calendar.upcoming")
-            : td("match.scoreCollected");
+      : match.status === "postponed"
+        ? t("calendar.postponed")
+        : match.status === "canceled"
+          ? t("calendar.canceled")
+          : match.status === "abandoned" ||
+              (live?.status === "abandoned" && live?.families?.score === "core")
+            ? t("calendar.abandoned")
+            : liveProbePending
+              ? ""
+              : upcoming
+                ? t("calendar.upcoming")
+                : td("match.scoreCollected");
   const isFinishedStatus =
     match.status === "finished" ||
+    match.status === "awarded" ||
     match.status === "abandoned" ||
+    match.status === "postponed" ||
+    match.status === "canceled" ||
     liveState?.tone === "over" ||
     (liveOver && live?.families?.score === "core");
   const time =
@@ -842,7 +874,7 @@ export default function MatchDetail({ match: initialMatch }) {
               {status}
               {/* The date in the status line (§ 63.6): the scoreboard has no line above the teams. */}
               {(match.timeUtc || match.date) && <> · {formatShortDate(match.timeUtc || match.date, locale)}</>}
-              {time && !upcoming && <> · {time}</>}
+              {time && !upcoming && !isOffUnplayed && <> · {time}</>}
             </span>
             <div
               className="scoreboard-score"
@@ -855,6 +887,8 @@ export default function MatchDetail({ match: initialMatch }) {
                   <strong>{number(liveScore.away)}</strong>
                 </>
               ) : upcoming ? (
+                <span className="scoreboard-upcoming">{time || "—"}</span>
+              ) : isOffUnplayed || (running && live.status === "abandoned" && !liveScore) ? (
                 <span className="scoreboard-upcoming">{time || "—"}</span>
               ) : liveProbePending ? (
                 <span className="scoreboard-upcoming">—</span>
@@ -916,7 +950,7 @@ export default function MatchDetail({ match: initialMatch }) {
             <Suspense fallback={null}>
               <PreviewStrip match={match} />
             </Suspense>
-          ) : running || inPlayNoCore || liveProbePending ? null : (
+          ) : running || inPlayNoCore || liveProbePending || isOffUnplayed ? null : (
             <MatchKpis match={match} />
           )
         )}
@@ -1009,24 +1043,27 @@ export default function MatchDetail({ match: initialMatch }) {
         )}
         {view === "standings" && <MatchTable match={match} />}
         {view === "stats" && <MatchStatistics match={match} />}
-        {view === "lineups" && (
-          <div className="match-lineups-view">
-            <MatchLineups
-              key={`${match.id}:lineups`}
-              match={match}
-              before={upcoming}
-              now={now}
-              live={live}
-            />
-            {!upcoming && <MatchAbsences match={match} started />}
-            {!upcoming &&
-              (!running && !inPlayNoCore ||
-                (live?.families?.events === "core" && live?.families?.stats === "core") ||
-                match.status === "finished") && (
-              <MatchPlayersBoard key={`${match.id}:players`} match={match} />
-            )}
-          </div>
-        )}
+        {view === "lineups" &&
+          (liveProbePending ? (
+            <Skeleton data-page-loading="" label={td("match.loadingContext")} />
+          ) : (
+            <div className="match-lineups-view">
+              <MatchLineups
+                key={`${match.id}:lineups`}
+                match={match}
+                before={upcoming}
+                now={now}
+                live={live}
+              />
+              {!upcoming && <MatchAbsences match={match} started />}
+              {!upcoming &&
+                (!running && !inPlayNoCore ||
+                  (live?.families?.events === "core" && live?.families?.stats === "core") ||
+                  match.status === "finished") && (
+                <MatchPlayersBoard key={`${match.id}:players`} match={match} />
+              )}
+            </div>
+          ))}
         {view === "analyses" && (
           <MatchAnalyses key={`${match.id}:analyses`} match={match} />
         )}

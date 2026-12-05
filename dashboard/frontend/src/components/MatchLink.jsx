@@ -13,12 +13,20 @@ import MatchForecastBar from "./MatchForecastBar.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { formatClock, formatShortDate } from "../i18n/details-client.js";
 import { localizeCountry } from "../i18n/countries.js";
+const OFF_KEYS = {
+  postponed: "calendar.postponed",
+  canceled: "calendar.canceled",
+  abandoned: "calendar.abandoned",
+};
+
 export function MatchLink({
   match,
   week,
   showKickoff = false,
   externalHref,
   nationalTeams = false,
+  liveTick = null,
+  liveOdds = null,
 }) {
   const f = useFootball(),
     { t, td, lang, locale } = useI18n(),
@@ -37,6 +45,14 @@ export function MatchLink({
   const kickoff = Number.isFinite(kickoffTime)
     ? formatClock(kickoffTime, locale)
     : t("calendar.timeTbd");
+  const hasCoreScore =
+    Number.isFinite(m.home?.score) && Number.isFinite(m.away?.score);
+  const activeLive = Boolean(liveTick?.tone && m.status !== "finished");
+  const isLiveOver = Boolean(activeLive && liveTick.isOver);
+  const isLiveAbandoned = Boolean(activeLive && liveTick.tone === "over" && !isLiveOver);
+  const isUpcomingRow = m.status === "not_started" && !activeLive;
+  const offLabel =
+    !activeLive && !hasCoreScore && OFF_KEYS[m.status] ? t(OFF_KEYS[m.status]) : null;
   const linkable = Boolean(
     m.id &&
     !match.fixtureIdentityUncertain &&
@@ -55,9 +71,32 @@ export function MatchLink({
     ) : (
       <Media name={team?.name} url={team?.imageUrl} />
     );
+  const scoreDisplay = isLiveOver
+    ? liveTick.scores
+      ? `${number(liveTick.scores[0])} – ${number(liveTick.scores[1])}`
+      : liveTick.clock
+    : isLiveAbandoned
+      ? liveTick.clock
+      : activeLive
+        ? liveTick.scores
+          ? `${number(liveTick.scores[0])} – ${number(liveTick.scores[1])} · ${liveTick.clock}`
+          : liveTick.clock
+        : offLabel
+          ? offLabel
+          : m.status === "not_started"
+            ? showKickoff
+              ? kickoff
+              : t("calendar.upcoming")
+            : `${number(m.home?.score)} – ${number(m.away?.score)}`;
+  const rowForecast = isUpcomingRow
+    ? match.forecast
+    : activeLive && !isLiveOver && !isLiveAbandoned && liveOdds?.isLive
+      ? liveOdds
+      : null;
   return (
     <Tag
       className="match-row"
+      data-live-tone={activeLive ? liveTick.tone : undefined}
       {...(externalHref
         ? { target: "_blank", rel: "noreferrer" }
         : linkable
@@ -67,13 +106,8 @@ export function MatchLink({
         externalHref ||
         (linkable
           ? f.href("/matchs/", {
-              tab:
-                showKickoff && m.status === "not_started"
-                  ? "upcoming"
-                  : "results",
-              ...(showKickoff && m.status === "not_started"
-                ? { from: "upcoming" }
-                : {}),
+              tab: showKickoff && isUpcomingRow ? "upcoming" : "results",
+              ...(showKickoff && isUpcomingRow ? { from: "upcoming" } : {}),
               ...(week ? { week } : {}),
               id: m.id,
               competition: match.league?.id || m.leagueId || "",
@@ -82,25 +116,21 @@ export function MatchLink({
           : undefined)
       }
     >
-      <span className="match-date">{formatShortDate(m.date, locale)}</span>
+      <span className="match-date">
+        {formatShortDate(Number.isFinite(kickoffTime) ? kickoffValue : m.date, locale)}
+      </span>
       <span className="match-teams">
         <span className="team-name home-team">
           <span>{teamName(m.home)}</span>
           {teamLogo(m.home)}
         </span>
-        <strong className="score">
-          {m.status === "not_started"
-            ? showKickoff
-              ? kickoff
-              : t("calendar.upcoming")
-            : `${number(m.home?.score)} – ${number(m.away?.score)}`}
-        </strong>
+        <strong className="score">{scoreDisplay}</strong>
         <span className="team-name">
           {teamLogo(m.away)}
           <span>{teamName(m.away)}</span>
         </span>
-        {m.status === "not_started" && (
-          <MatchForecastBar home={teamName(m.home)} away={teamName(m.away)} forecast={match.forecast} />
+        {rowForecast && (
+          <MatchForecastBar home={teamName(m.home)} away={teamName(m.away)} forecast={rowForecast} />
         )}
       </span>
       <span className="match-league">

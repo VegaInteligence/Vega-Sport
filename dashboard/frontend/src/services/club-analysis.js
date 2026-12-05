@@ -420,10 +420,11 @@ export function clubCompetitions(data, clubId) {
 }
 export function upcomingClubMatches(club, now = Date.now(), limit = 3) {
   return club.games
-    .filter((m) => m.status === "not_started")
+    .filter((m) => m.status === "not_started" || m.status === "in_play")
     .filter((m) => {
+      if (m.status === "in_play") return true;
       const time = Date.parse(m.timeUtc || m.date || "");
-      return !Number.isFinite(time) || time >= now - 3 * 3600000;
+      return !Number.isFinite(time) || time >= now - 4.5 * 3600000;
     })
     .sort((a, b) =>
       String(a.timeUtc || a.date).localeCompare(String(b.timeUtc || b.date)),

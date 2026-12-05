@@ -73,7 +73,9 @@ export function attachNativeMatches(matches, nativeMatches, sameTeam = (a, b) =>
 export function nativeKnockoutMatches(matches, rounds) {
   const ties = new Map();
   for (const match of matches || []) {
-    const roundName = rounds?.[match.id]?.name;
+    const roundName =
+      rounds?.[match.id]?.name ??
+      (match.round_name != null ? String(match.round_name).trim() : "");
     const stage = knockoutStage(roundName);
     const home = match.home_team || match.home, away = match.away_team || match.away;
     if (!stage || !home?.name || !away?.name) continue;
@@ -95,7 +97,10 @@ export function nativeKnockoutMatches(matches, rounds) {
     });
     const complete = legs.every((leg) => leg.status === "finished" && leg.score) && (tie.stage === "final" ? legs.length === 1 : legs.length === 2);
     const score = complete ? legs.reduce((sum, leg) => [sum[0] + leg.score[0], sum[1] + leg.score[1]], [0, 0]) : null;
-    return [{ key: tie.key, id: tie.stage === "final" && legs.length === 1 ? legs[0].id : null, date: first.match.date || "", home: first.home.name, away: first.away.name, homeImage: first.home.image_url || first.home.imageUrl, awayImage: first.away.image_url || first.away.imageUrl, roundName: tie.roundName, score, penalties: null, status: complete ? "finished" : "scheduled", legs: tie.stage === "final" ? [] : legs }];
+    const decider = games.at(-1);
+    const rawPen = decider ? scorePair(decider.match.score_penalty_home, decider.match.score_penalty_away) : null;
+    const penalties = complete && rawPen ? (decider.a !== firstHome ? [rawPen[1], rawPen[0]] : rawPen) : null;
+    return [{ key: tie.key, id: tie.stage === "final" && legs.length === 1 ? legs[0].id : null, date: first.match.date || "", home: first.home.name, away: first.away.name, homeImage: first.home.image_url || first.home.imageUrl, awayImage: first.away.image_url || first.away.imageUrl, roundName: tie.roundName, score, penalties, status: complete ? "finished" : "scheduled", legs: tie.stage === "final" ? [] : legs }];
   });
 }
 
@@ -153,7 +158,7 @@ export function mergeCupReplays(matches) {
 export function buildKnockoutBracket(matches) {
   const groups = new Map(), thirdPlace = [], unnamed = [];
   for (const match of mergeCupReplays(matches)) {
-    const stage = knockoutStage(match.roundName || match.round);
+    const stage = knockoutStage(match.roundName) || knockoutStage(match.round);
     if (!stage && !match.group && FIRST_ROUND.test(String(match.roundName || "").trim())) unnamed.push(match);
     if (!stage) continue;
     if (stage === "third") { thirdPlace.push(match); continue; }
@@ -223,7 +228,7 @@ export function bracketTeamLabel(name) {
 export function combineCupLegs(matches) {
   const groups = new Map();
   for (const match of matches || []) {
-    const stage = knockoutStage(match.roundName || match.round);
+    const stage = knockoutStage(match.roundName) || knockoutStage(match.round);
     if (!stage || stage === "final" || stage === "third") continue;
     const names = [teamName(match.home), teamName(match.away)];
     if (!names[0] || !names[1] || names[0] === names[1]) continue;
@@ -254,10 +259,24 @@ export function combineCupLegs(matches) {
 /** Preserve individual games when a newly discovered cup has no leg format. */
 export function nativeSingleKnockoutMatches(matches, rounds) {
   return (matches || []).flatMap((match) => {
-    const roundName = rounds?.[match.id]?.name;
+    const roundName =
+      rounds?.[match.id]?.name ??
+      (match.round_name != null ? String(match.round_name).trim() : "");
     const home = match.home_team || match.home, away = match.away_team || match.away;
     if (!knockoutStage(roundName) || !home?.name || !away?.name) return [];
     const finished = match.status === "finished" || match.finished === true;
-    return [{ key: "native:" + match.id, id: match.id, date: match.date || "", home: home.name, away: away.name, homeImage: home.image_url || home.imageUrl, awayImage: away.image_url || away.imageUrl, roundName, score: finished ? scorePair(match.score_home ?? home.score, match.score_away ?? away.score) : null, status: finished ? "finished" : "scheduled" }];
+    return [{
+      key: "native:" + match.id,
+      id: match.id,
+      date: match.date || "",
+      home: home.name,
+      away: away.name,
+      homeImage: home.image_url || home.imageUrl,
+      awayImage: away.image_url || away.imageUrl,
+      roundName,
+      score: finished ? scorePair(match.score_home ?? home.score, match.score_away ?? away.score) : null,
+      penalties: finished ? scorePair(match.score_penalty_home, match.score_penalty_away) : null,
+      status: finished ? "finished" : "scheduled",
+    }];
   });
 }

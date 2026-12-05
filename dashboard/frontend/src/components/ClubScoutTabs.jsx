@@ -3,13 +3,14 @@
 import { CompetitionPicker } from "./CompetitionPicker.jsx";
 /* Club profile tabs: identity rail and the overview, statistics, style,
  * matches and squad tabs (the player profile adapted to a club). */
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { Segments, Skeleton } from "./UI.jsx";
 import { BookmarkButton } from "./ResearchUI.jsx";
 import Icon from "./Icon.jsx";
 import { PhoneFoldToggle, usePhoneFold } from "./PhoneFold.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
+import useLiveScores from "../hooks/useLiveScores.js";
 import { Term } from "./Hint.jsx";
 import { PointsRaceLines, PointsPerMatch } from "./PointsRace.jsx";
 import {
@@ -17,7 +18,9 @@ import {
   weightedAge,
 } from "../services/profile-blocks.js";
 import { json, useResource } from "../services/resources.js";
-import { share, useMatchForecast } from "../services/forecasts.js";
+import { liveForecast, share, useMatchForecast } from "../services/forecasts.js";
+import { isLiveWindow, isProvisionalFallbackWindow } from "../services/live-client.js";
+import { liveTickState } from "../services/match-live.js";
 import { matchForecast } from "../services/cup-matches.js";
 import ClubInformation from "./ClubInformation.jsx";
 import TeamHero from "./TeamHero.jsx";
@@ -74,6 +77,7 @@ import { pluralKey } from "../i18n/engine.js";
 import {
   formatClock,
   formatEuros,
+  formatLocalizedDate,
   localizeClubFamily,
   localizeClubMetricLabel,
   localizeClubMetricShortLabel,
@@ -589,10 +593,11 @@ export function Overview({ dossier, onTab, base = dossier }) {
 }
 
 export function Upcoming({ dossier, limit = 6 }) {
-  const { td, lang, locale } = useI18n();
+  const { t, td, lang, locale } = useI18n();
   const shown = dossier.upcoming.slice(0, limit);
+  const f = useFootball();
   // The summary refreshes on focus even while the detailed dossier stays cached.
-  const summary = useFootball()?.data;
+  const summary = f?.data;
   const sameClubRead =
     summary?.meta?.actor?.kind === "club" &&
     summary.meta.actor.id === dossier.id &&
@@ -605,6 +610,34 @@ export function Upcoming({ dossier, limit = 6 }) {
       currentForecasts.set(fixture.id, fixture.forecast);
     }
   }
+  const [now, setNow] = useState(() => Date.now());
+  const liveCandidateIds = useMemo(
+    () =>
+      shown
+        .filter((m) => isLiveWindow(m, now) || isProvisionalFallbackWindow(m, now) || m.status === "in_play")
+        .map((m) => m.id),
+    [shown, now],
+  );
+  useEffect(() => {
+    if (liveCandidateIds.length) {
+      const id = window.setInterval(() => setNow(Date.now()), 30_000);
+      return () => window.clearInterval(id);
+    }
+    const curNow = Math.max(now, Date.now());
+    let nextWake = Infinity;
+    for (const m of shown) {
+      if (m.status !== "not_started") continue;
+      const ko = Date.parse(m.timeUtc || "");
+      if (!Number.isFinite(ko)) continue;
+      const openAt = ko - 30 * 60_000;
+      if (openAt > curNow && openAt < nextWake) nextWake = openAt;
+    }
+    if (!Number.isFinite(nextWake)) return undefined;
+    const delay = Math.min(3_600_000, Math.max(1_000, nextWake - curNow));
+    const timer = window.setTimeout(() => setNow(Date.now()), delay);
+    return () => window.clearTimeout(timer);
+  }, [liveCandidateIds.length, shown, now]);
+  const liveScores = useLiveScores(liveCandidateIds, liveCandidateIds.length > 0);
   const opponentOf = (match) =>
     match.home.id === dossier.id ? match.away : match.home;
   // An opponent outside the league (Europe, cups) is placed by its club Elo among the
@@ -619,9 +652,43 @@ export function Upcoming({ dossier, limit = 6 }) {
     <div className={c.matchList}>
       {shown.map((match) => {
         const home = match.home.id === dossier.id;
-        const forecast = currentForecasts.has(match.id)
+        const baseForecast = currentForecasts.has(match.id)
           ? currentForecasts.get(match.id)
           : match.forecast;
+        const ld = liveScores[match.id] || null;
+        const inWin = isLiveWindow(match, now);
+        const isTermFeed = Boolean(ld && (ld.status === "finished" || ld.status === "abandoned"));
+        const hasLiveEntry = Boolean(
+          ld && ld.status !== "scheduled" && (inWin || isTermFeed || match.status === "in_play"),
+        );
+        const liveTick = hasLiveEntry
+          ? liveTickState(ld, { isLive: true, kickoffText: "", t, now })
+          : null;
+        const liveOdds =
+          liveTick && liveTick.tone && liveTick.tone !== "over"
+            ? liveForecast(baseForecast, match.rates, ld, f?.manifest?.inplayModel, { now })
+            : null;
+        // Hide static pre-match chances while live or finished provisionally; show live probabilities when isLive.
+        const forecast = liveTick
+          ? liveOdds?.isLive
+            ? liveOdds
+            : null
+          : baseForecast;
+        const parisMatchDate =
+          match.timeUtc && Number.isFinite(Date.parse(match.timeUtc))
+            ? formatLocalizedDate(match.timeUtc, locale, {
+                day: "numeric",
+                month: "short",
+                timeZone: "Europe/Paris",
+              })
+            : dateShort(match.date, locale);
+        const liveScoreLabel = liveTick
+          ? liveTick.isOver && liveTick.scores
+            ? `${liveTick.scores[0]}–${liveTick.scores[1]}`
+            : liveTick.scores
+              ? `${liveTick.scores[0]}–${liveTick.scores[1]} · ${liveTick.clock}`
+              : liveTick.clock
+          : null;
         const opponent = opponentOf(match);
         // A member of the reference keeps its place; a difficulty needs a measured centile
         // (never level 1 by default), and the label says which of the two is missing.
@@ -638,8 +705,16 @@ export function Upcoming({ dossier, limit = 6 }) {
           ? Math.max(1, Math.ceil(strength.centile / 20))
           : 0;
         return (
-          <MatchRowLink className={c.matchRow} key={match.id} match={match}>
-            <span className={c.matchDate}>{dateShort(match.date, locale)}</span>
+          <MatchRowLink
+            className={c.matchRow}
+            key={match.id}
+            match={
+              liveTick
+                ? { ...match, status: liveTick.isOver ? "finished" : "in_play" }
+                : match
+            }
+          >
+            <span className={c.matchDate}>{parisMatchDate}</span>
             <span className={c.muted} style={{ fontSize: 11 }}>
               {td(home ? "club.homeAbbr" : "club.awayAbbr")}
             </span>
@@ -657,7 +732,7 @@ export function Upcoming({ dossier, limit = 6 }) {
               </span>
             </span>
             <span className={c.matchScore}>
-              {match.timeUtc ? formatClock(match.timeUtc, locale) : "—"}
+              {liveScoreLabel || (match.timeUtc ? formatClock(match.timeUtc, locale) : "—")}
             </span>
             <span
               title={

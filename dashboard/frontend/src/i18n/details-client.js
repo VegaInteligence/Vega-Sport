@@ -242,6 +242,8 @@ export function localizePeriodLabel(raw, t, td) {
 }
 
 const EXACT_STAGE_TD_KEYS = Object.freeze({
+  Qualifying: "nation.comp.qualifiers",
+  Qualifications: "nation.comp.qualifiers",
   "Prochaine journée": "comp.round.nextMatchday",
   "Journée non renseignée": "comp.round.unknownMatchday",
   "Tour préliminaire": "comp.round.prelimRound",

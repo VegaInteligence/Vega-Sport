@@ -203,10 +203,20 @@ function ComingTick({ match: m, competitions, f, anchor, now }) {
     ),
     rawForecast = m?.forecast || m?.fixture?.forecast,
     rawRates = m?.rates || m?.fixture?.rates,
+    computedLiveForecast =
+      live && tickLive.tone !== "over"
+        ? liveForecast(rawForecast, rawRates, liveData, f.manifest?.inplayModel, { now })
+        : null,
+    // GH #409 (BH-02 / Fable #6): when the live in-play model is active and a live score is already displayed
+    // (e.g. 3–0), never show stale static pre-match shares underneath it; keep F1 pre-match bar only before scores arrive.
     activeForecast = live
       ? tickLive.tone === "over"
         ? null
-        : liveForecast(rawForecast, rawRates, liveData, f.manifest?.inplayModel, { now })
+        : f.manifest?.inplayModel && tickLive.scores
+          ? computedLiveForecast?.isLive
+            ? computedLiveForecast
+            : null
+          : computedLiveForecast
       : rawForecast,
     odds = activeForecast ? tickForecast({ forecast: activeForecast }) : null,
     isLiveOdds = Boolean(activeForecast?.isLive),

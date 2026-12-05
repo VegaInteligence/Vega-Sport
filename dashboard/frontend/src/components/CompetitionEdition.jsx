@@ -402,6 +402,7 @@ export default function CompetitionEdition({
                         competition={competition}
                         season={season}
                         initialStatus={status}
+                        initialRounds={value.rounds}
                         matches={(value.matches || []).filter(
                           (m) =>
                             f.focus !== "europe" ||

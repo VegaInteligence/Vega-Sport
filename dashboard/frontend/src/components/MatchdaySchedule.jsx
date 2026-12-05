@@ -5,7 +5,11 @@ import SelectPill from "./SelectPill.jsx";
 import { Empty, Pager, Skeleton } from "./UI.jsx";
 import { MatchLink } from "./MatchLink.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
+import useLiveScores from "../hooks/useLiveScores.js";
 import { json, useResource } from "../services/resources.js";
+import { isLiveWindow, isProvisionalFallbackWindow } from "../services/live-client.js";
+import { liveTickState } from "../services/match-live.js";
+import { liveForecast } from "../services/forecasts.js";
 import {
   defaultMatchday,
   matchdayGroups,
@@ -57,9 +61,11 @@ export default function MatchdaySchedule({
   season,
   matches,
   initialStatus = "finished",
+  initialRounds = null,
 }) {
   const f = useFootball();
-  const { td, locale } = useI18n();
+  const { t, td, locale } = useI18n();
+  const [now, setNow] = useState(() => Date.now());
   const [selection, setSelection] = useState(null);
   const [page, setPage] = useState(1);
   const [extra, setExtra] = useState({});
@@ -119,8 +125,8 @@ export default function MatchdaySchedule({
     });
   }, [resource.value, f.client, competition.id, season, matches]);
   const rounds = useMemo(
-    () => ({ ...(resource.value?.rounds || {}), ...extra }),
-    [resource.value, extra],
+    () => ({ ...(initialRounds || {}), ...(resource.value?.rounds || {}), ...extra }),
+    [initialRounds, resource.value, extra],
   );
   const groups = useMemo(
     () => withNextMatchday(inferRounds(matchdayGroups(matches, rounds))),
@@ -140,6 +146,57 @@ export default function MatchdaySchedule({
   const remaining = nearestUntried(matches, tried);
   const pages = Math.max(1, Math.ceil((selected?.matches.length || 0) / 30));
   const current = Math.min(page, pages);
+  const visibleMatches = useMemo(() => {
+    const sel = (selected?.matches || []).slice((current - 1) * 30, current * 30);
+    return [...sel, ...(following?.matches || [])];
+  }, [selected, current, following]);
+  const liveCandidateIds = useMemo(
+    () =>
+      visibleMatches
+        .filter((m) => {
+          if (m.status === "finished" || m.status === "postponed" || m.status === "canceled" || m.status === "abandoned" || m.status === "awarded") {
+            return false;
+          }
+          const shaped = { id: m.id, status: m.status, timeUtc: m.time_utc || m.timeUtc || null };
+          return m.status === "in_play" || isLiveWindow(shaped, now) || isProvisionalFallbackWindow(shaped, now);
+        })
+        .map((m) => m.id),
+    [visibleMatches, now],
+  );
+  useEffect(() => {
+    if (liveCandidateIds.length) {
+      const id = window.setInterval(() => setNow(Date.now()), 30_000);
+      return () => window.clearInterval(id);
+    }
+    const curNow = Math.max(now, Date.now());
+    let nextWake = Infinity;
+    for (const m of visibleMatches) {
+      if (m.status !== "not_started") continue;
+      const ko = Date.parse(m.time_utc || m.timeUtc || "");
+      if (!Number.isFinite(ko)) continue;
+      const openAt = ko - 30 * 60_000;
+      if (openAt > curNow && openAt < nextWake) nextWake = openAt;
+    }
+    if (!Number.isFinite(nextWake)) return undefined;
+    const delay = Math.min(3_600_000, Math.max(1_000, nextWake - curNow));
+    const timer = window.setTimeout(() => setNow(Date.now()), delay);
+    return () => window.clearTimeout(timer);
+  }, [liveCandidateIds.length, visibleMatches, now]);
+  const liveScores = useLiveScores(liveCandidateIds, liveCandidateIds.length > 0);
+  const livePropsFor = (match) => {
+    const ld = liveScores[match.id] || null;
+    if (!ld || ld.status === "scheduled") return {};
+    const shaped = { id: match.id, status: match.status, timeUtc: match.time_utc || match.timeUtc || null };
+    const inWin = isLiveWindow(shaped, now);
+    const isTerm = ld.status === "finished" || ld.status === "abandoned";
+    if (!inWin && !isTerm && match.status !== "in_play") return {};
+    const tick = liveTickState(ld, { isLive: true, kickoffText: "", t, now });
+    const liveOdds =
+      tick.tone && tick.tone !== "over"
+        ? liveForecast(match.forecast, match.rates, ld, f.manifest?.inplayModel, { now })
+        : null;
+    return { liveTick: tick, liveOdds };
+  };
 
   async function loadMore() {
     if (loadingMore || !remaining.length) return;
@@ -167,8 +224,12 @@ export default function MatchdaySchedule({
   if (!selected)
     return <Empty>{td("match.noFixturesSeason")}</Empty>;
   // The matchday names answer after the fixtures. Until they do, the calendar would read as one
-  // unnamed list (« Journée non renseignée »): the view keeps its loading state instead.
-  if (competition.id && season && resource.loading && !resource.value)
+  // unnamed list (« Journée non renseignée »): the view keeps its loading state instead,
+  // unless rounds were already seeded from `initialRounds` or fixture `round_name`.
+  const hasSeededRounds =
+    Boolean(initialRounds && Object.keys(initialRounds).length) ||
+    matches.some((m) => m.round_name != null && String(m.round_name).trim());
+  if (competition.id && season && resource.loading && !resource.value && !hasSeededRounds)
     return (
       <section className="matchday-schedule" aria-label={td("match.matchesByRoundAria")}>
         <Skeleton
@@ -242,7 +303,7 @@ export default function MatchdaySchedule({
         {selected.matches
           .slice((current - 1) * 30, current * 30)
           .map((match) => (
-            <MatchLink key={match.id} match={match} showKickoff />
+            <MatchLink key={match.id} match={match} showKickoff {...livePropsFor(match)} />
           ))}
         <Pager
           page={current}
@@ -262,7 +323,7 @@ export default function MatchdaySchedule({
             </small>
           </div>
           {following.matches.map((match) => (
-            <MatchLink key={match.id} match={match} showKickoff />
+            <MatchLink key={match.id} match={match} showKickoff {...livePropsFor(match)} />
           ))}
         </section>
       )}

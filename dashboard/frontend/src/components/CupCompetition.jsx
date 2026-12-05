@@ -221,7 +221,8 @@ export default function CupCompetition({ competition, initialSeason, name = comp
     const key = mode === "archive" ? archive.key : competition.sourceKey;
     const payload = await cupWorkerSnapshot("open-cups", key, season, "/api/open-cups?competition=" + encodeURIComponent(key) + "&season=" + encodeURIComponent(season), { signal });
     const matches = normalizeOpenCup(payload.matches);
-    return { matches: mode === "archive" && archive.twoLegged && view === "bracket" ? combineCupLegs(matches) : matches, source: payload.source, editionArtwork: payload.editionArtwork };
+    // GH #409 (Fable #2): combine two-legged open-cup ties (e.g. Copa Libertadores) in bracket view too.
+    return { matches: view === "bracket" ? combineCupLegs(matches) : matches, source: payload.source, editionArtwork: payload.editionArtwork };
   });
   // The edition's own emblem when the API attests it, else the competition's logo where it is no edition's (VI-30).
   const artwork = resource.error || resource.refreshError ? null : resource.value?.editionArtwork;
