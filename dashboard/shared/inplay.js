@@ -48,16 +48,25 @@ export function scoreGrid(lh, la, rho = 0, top = 5) {
   return total > 0 ? grid.map((row) => row.map((v) => v / total)) : grid;
 }
 
-/** The expected goals of each side from the two strengths and the forecast's coefficients. */
+/** The expected goals of each side from the two strengths and the forecast's coefficients.
+ * On neutral ground both sides share the symmetric mean intercept and slope. */
 export function rates(model, eloHome, eloAway, neutral = false) {
   const d = (eloHome + (neutral ? 0 : ELO_HOME) - eloAway) / 400;
+  if (neutral) {
+    const base = 0.5 * (model.home_base + model.away_base);
+    const slope = 0.5 * (model.home_slope + model.away_slope);
+    return [Math.exp(base + slope * d), Math.exp(base - slope * d)];
+  }
   return [Math.exp(model.home_base + model.home_slope * d), Math.exp(model.away_base - model.away_slope * d)];
 }
 
 /** The share of a match's goals still to come after `minute` (+ `added` minutes). */
 export function remaining(profile, minute, added = 0) {
   const tail = profile[QUARTERS];
-  if (minute >= 90) return tail * Math.max(0, 1 - Math.min(added || 0, ADDED) / ADDED);
+  if (minute >= 90) {
+    const over = (added || 0) + Math.max(0, minute - 90);
+    return tail * Math.max(0, 1 - Math.min(over, ADDED) / ADDED);
+  }
   const clock = Math.max(0, minute);
   const index = Math.min(QUARTERS - 1, Math.floor(clock / 15));
   let rest = profile[index] * (1 - (clock - 15 * index) / 15) + tail;

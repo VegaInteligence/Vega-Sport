@@ -97,9 +97,14 @@ def tau(i, j, lh, la, rho):
 
 
 def rates(model, elo_home, elo_away, neutral=False):
-    """The expected goals of each side."""
+    """The expected goals of each side. On neutral ground both sides share the symmetric
+    mean intercept and slope so swapping teams swaps expected goals identically."""
     d = delta(elo_home, elo_away, neutral)
-    return exp(model["home"][0] + model["home"][1] * d), exp(model["away"][0] - model["away"][1] * d)
+    (ah, bh), (aa, ba) = model["home"], model["away"]
+    if neutral:
+        a, b = 0.5 * (ah + aa), 0.5 * (bh + ba)
+        return exp(a + b * d), exp(a - b * d)
+    return exp(ah + bh * d), exp(aa - ba * d)
 
 
 def score_grid(lh, la, rho=0.0):
@@ -122,6 +127,30 @@ def likely_score(grid):
     return best[1], best[2]
 
 
+def _rho_log_likelihood(matches, model, rho):
+    """Exact normalized Dixon-Coles log-likelihood increment over all matches, matching score_grid's
+    max(0, tau) clamp and Z(lh, la, rho) renormalization across all four low-score cells."""
+    total = 0.0
+    for eh, ea, n, hs, as_ in matches:
+        lh, la = rates(model, eh, ea, n)
+        if hs <= 1 and as_ <= 1:
+            t = tau(hs, as_, lh, la, rho)
+            if t <= 0.0:
+                return float("-inf")
+            total += log(t)
+        p0h = exp(-lh)
+        p0a = exp(-la)
+        t00 = max(0.0, 1.0 - lh * la * rho)
+        t01 = max(0.0, 1.0 + lh * rho)
+        t10 = max(0.0, 1.0 + la * rho)
+        t11 = max(0.0, 1.0 - rho)
+        z = 1.0 + p0h * p0a * ((t00 - 1.0) + la * (t01 - 1.0) + lh * (t10 - 1.0) + lh * la * (t11 - 1.0))
+        if z <= 0.0:
+            return float("-inf")
+        total -= log(z)
+    return total
+
+
 def fit(matches):
     """The model of `matches`: [(elo_home, elo_away, neutral, home goals, away goals)], or
     None below MIN_FIT. ρ is the grid value that makes the observed scores most likely."""
@@ -130,15 +159,24 @@ def fit(matches):
     home = fit_poisson([(hs, 1.0, delta(eh, ea, n)) for eh, ea, n, hs, _ in matches])
     away = fit_poisson([(as_, 1.0, -delta(eh, ea, n)) for eh, ea, n, _, as_ in matches])
     model = {"home": home, "away": away, "rho": 0.0, "matches": len(matches)}
-    low = [(lh, la, hs, as_) for (eh, ea, n, hs, as_) in matches if hs <= 1 and as_ <= 1 for lh, la in [rates(model, eh, ea, n)]]
+    pre = [(lh, la, exp(-lh) * exp(-la), hs, as_) for eh, ea, n, hs, as_ in matches for lh, la in [rates(model, eh, ea, n)]]
 
     def likelihood(rho):
         total = 0.0
-        for lh, la, hs, as_ in low:
-            t = tau(hs, as_, lh, la, rho)
-            if t <= 0:
+        for lh, la, p00, hs, as_ in pre:
+            if hs <= 1 and as_ <= 1:
+                t = tau(hs, as_, lh, la, rho)
+                if t <= 0.0:
+                    return float("-inf")
+                total += log(t)
+            t00 = max(0.0, 1.0 - lh * la * rho)
+            t01 = max(0.0, 1.0 + lh * rho)
+            t10 = max(0.0, 1.0 + la * rho)
+            t11 = max(0.0, 1.0 - rho)
+            z = 1.0 + p00 * ((t00 - 1.0) + la * (t01 - 1.0) + lh * (t10 - 1.0) + lh * la * (t11 - 1.0))
+            if z <= 0.0:
                 return float("-inf")
-            total += log(t)
+            total -= log(z)
         return total
 
     model["rho"] = max(RHO_GRID, key=likelihood)
@@ -360,11 +398,16 @@ def _draw_scores(u, v, lh, la, rho=0.0):
     return home, away
 
 
+def _unpack_fixture(fixture):
+    return (fixture[0], fixture[1], bool(fixture[2])) if len(fixture) == 3 else (fixture[0], fixture[1], False)
+
+
 def fixture_keys(fixtures):
     """A key of its own for each fixture of a list: [(home, away, later)], `later` the number of fixtures after it
     with the same home and away clubs. The last meeting of two clubs keeps its key once an earlier one is played."""
     later, keys = defaultdict(int), []
-    for home, away in reversed(fixtures):
+    for fixture in reversed(fixtures):
+        home, away, _ = _unpack_fixture(fixture)
         keys.append((home, away, later[(home, away)]))
         later[(home, away)] += 1
     return keys[::-1]
@@ -378,19 +421,20 @@ def _stream(seed, *key):
 
 def _league(table, fixtures, strengths, spread):
     """A league ready to replay: (teams, games, base, reach, elo), the clubs by their place in `teams`. games:
-    [(home, away)]; base: (points, goals for, goals against, played) so far; reach: how far a club's strength may
-    move, `spread` × √(share of its season still to play). A fixture of a club without a strength cannot be
-    replayed: ValueError."""
-    teams = sorted(set(table) | {t for f in fixtures for t in f})
-    missing = sorted({t for f in fixtures for t in f if t not in strengths})
+    [(home, away)] or [(home, away, True)] for neutral matches; base: (points, goals for, goals against, played) so far;
+    reach: how far a club's strength may move, `spread` × √(share of its season still to play). A fixture of a club
+    without a strength cannot be replayed: ValueError."""
+    unpacked = [_unpack_fixture(f) for f in fixtures]
+    teams = sorted(set(table) | {t for h, a, _ in unpacked for t in (h, a)})
+    missing = sorted({t for h, a, _ in unpacked for t in (h, a) if t not in strengths})
     if missing:
         raise ValueError(f"no strength for {missing}: their matches left cannot be replayed")
     index = {team: i for i, team in enumerate(teams)}
-    games = [(index[h], index[a]) for h, a in fixtures]
+    games = [(index[h], index[a], True) if n else (index[h], index[a]) for h, a, n in unpacked]
     left = [0] * len(teams)
-    for h, a in games:
-        left[h] += 1
-        left[a] += 1
+    for g in games:
+        left[g[0]] += 1
+        left[g[1]] += 1
     base = [(tuple(table.get(team, ())) + (0, 0, 0, 0))[:4] for team in teams]
     reach = [spread * (left[i] / (left[i] + base[i][3])) ** 0.5 if left[i] + base[i][3] else 0.0 for i in range(len(teams))]
     return teams, games, base, reach, [strengths.get(team, 0.0) for team in teams]
@@ -401,19 +445,26 @@ def _replays(teams, games, base, reach, elo, model, simulations, seed):
     their final order, their points), the clubs by their place in `teams`. Each club draws its strength shift and
     its tie-break from its own generator, each fixture its score from its own (fixture_keys)."""
     (ah, bh), (aa, ba) = model["home"], model["away"]
+    an, bn = 0.5 * (ah + aa), 0.5 * (bh + ba)
     rho = model["rho"]
     n = len(teams)
     clubs = [_stream(seed, "club", team) for team in teams]
     shift, tie = [club.gauss for club in clubs], [club.random for club in clubs]
-    keys = fixture_keys([(teams[h], teams[a]) for h, a in games])
-    plays = [(h, a, _stream(seed, "match", *key).random) for (h, a), key in zip(games, keys)]
+    unpacked = [_unpack_fixture(g) for g in games]
+    keys = fixture_keys([(teams[h], teams[a]) for h, a, _ in unpacked])
+    plays = [(h, a, neutral, _stream(seed, "match", *key).random) for (h, a, neutral), key in zip(unpacked, keys)]
     start = [[b[k] for b in base] for k in range(3)]
     for _ in range(simulations):
         now = [elo[i] + (shift[i](0.0, reach[i]) if reach[i] else 0.0) for i in range(n)]
         points, scored, conceded = start[0][:], start[1][:], start[2][:]
-        for h, a, draw in plays:
-            d = (now[h] + ELO_HOME - now[a]) / 400
-            hs, as_ = draw_score(draw(), draw(), exp(ah + bh * d), exp(aa - ba * d), rho)
+        for h, a, neutral, draw in plays:
+            if neutral:
+                d = (now[h] - now[a]) / 400
+                lh, la = exp(an + bn * d), exp(an - bn * d)
+            else:
+                d = (now[h] + ELO_HOME - now[a]) / 400
+                lh, la = exp(ah + bh * d), exp(aa - ba * d)
+            hs, as_ = draw_score(draw(), draw(), lh, la, rho)
             scored[h] += hs
             conceded[h] += as_
             scored[a] += as_
@@ -438,6 +489,7 @@ def _league_replays(teams, games, base, reach, elo, model, simulations, seed):
     import numpy as np
 
     (ah, bh), (aa, ba) = model["home"], model["away"]
+    an, bn = 0.5 * (ah + aa), 0.5 * (bh + ba)
     rho = model["rho"]
     n = len(teams)
     shift, split = np.zeros((simulations, n)), np.empty((simulations, n))
@@ -452,11 +504,17 @@ def _league_replays(teams, games, base, reach, elo, model, simulations, seed):
             split[:, i] = np.fromiter(iter(club.random, None), float, simulations)
     now = np.asarray(elo, dtype=float) + shift
     points, scored, conceded = (np.tile(np.array([b[k] for b in base]), (simulations, 1)) for k in range(3))
-    keys = fixture_keys([(teams[h], teams[a]) for h, a in games])
-    for (h, a), key in zip(games, keys):
+    unpacked = [_unpack_fixture(g) for g in games]
+    keys = fixture_keys([(teams[h], teams[a]) for h, a, _ in unpacked])
+    for (h, a, neutral), key in zip(unpacked, keys):
         drawn = np.fromiter(iter(_stream(seed, "match", *key).random, None), float, 2 * simulations)
-        d = (now[:, h] + ELO_HOME - now[:, a]) / 400
-        hs, as_ = _draw_scores(drawn[0::2], drawn[1::2], np.exp(ah + bh * d), np.exp(aa - ba * d), rho)
+        if neutral:
+            d = (now[:, h] - now[:, a]) / 400
+            lh, la = np.exp(an + bn * d), np.exp(an - bn * d)
+        else:
+            d = (now[:, h] + ELO_HOME - now[:, a]) / 400
+            lh, la = np.exp(ah + bh * d), np.exp(aa - ba * d)
+        hs, as_ = _draw_scores(drawn[0::2], drawn[1::2], lh, la, rho)
         scored[:, h] += hs
         conceded[:, h] += as_
         scored[:, a] += as_
@@ -531,13 +589,19 @@ def _knockout_play(rng, model):
     16 November 2026. A whole match is drawn from its forecast's law (draw_score); extra time
     from two independent Poisson laws, the low-score correction being fitted on ninety minutes."""
     (ah, bh), (aa, ba) = model["home"], model["away"]
+    an, bn = 0.5 * (ah + aa), 0.5 * (bh + ba)
     rho = model["rho"]
 
     def match(home, away, now, neutral=False, share=1.0):
-        d = (now[home] + (0.0 if neutral else ELO_HOME) - now[away]) / 400
-        return draw_score(rng.random(), rng.random(), share * exp(ah + bh * d), share * exp(aa - ba * d), rho if share == 1.0 else 0.0)
+        if neutral:
+            d = (now[home] - now[away]) / 400
+            lh, la = share * exp(an + bn * d), share * exp(an - bn * d)
+        else:
+            d = (now[home] + ELO_HOME - now[away]) / 400
+            lh, la = share * exp(ah + bh * d), share * exp(aa - ba * d)
+        return draw_score(rng.random(), rng.random(), lh, la, rho if share == 1.0 else 0.0)
 
-    def tie(a, b, legs, now, seeded=None):
+    def tie(a, b, legs, now, seeded=None, neutral=False):
         """The winner of a two-legged tie between a and b: the legs played count as they
         are; the others are replayed, the seeded side at home second."""
         if not legs:
@@ -548,9 +612,9 @@ def _knockout_play(rng, model):
         last = len(legs) - 1
         for k, (home, away, hs, as_, hp, ap) in enumerate(legs):
             if hs is None or as_ is None:
-                hs, as_ = match(home, away, now)
+                hs, as_ = match(home, away, now, neutral=neutral)
                 if k == last and total[home] + hs == total[away] + as_:
-                    eh, ea = match(home, away, now, share=EXTRA_TIME)
+                    eh, ea = match(home, away, now, neutral=neutral, share=EXTRA_TIME)
                     hs, as_ = hs + eh, as_ + ea
             elif hp is not None and ap is not None:
                 pens = home if hp > ap else away
@@ -562,7 +626,7 @@ def _knockout_play(rng, model):
 
     def final(a, b, legs, now):
         if legs:
-            return tie(a, b, legs[:1], now)
+            return tie(a, b, legs[:1], now, neutral=True)
         ga, gb = match(a, b, now, neutral=True)
         if ga == gb:
             ea, eb = match(a, b, now, neutral=True, share=EXTRA_TIME)
@@ -1257,12 +1321,12 @@ def _league_matches(rows, held, phases):
       a match it wrote again ("superseded"). Where two clubs meet twice on the same ground, a postponed meeting is
       so left out as soon as the other is listed: no rule tells them apart without the edition's format."""
     out, unsettled, listed = [], [], defaultdict(set)
-    for order, (match, edition, home, away, _, status, hs, as_, regular, domestic, *rest) in enumerate(rows):
+    for order, (match, edition, home, away, neutral, status, hs, as_, regular, domestic, *rest) in enumerate(rows):
         if not (regular and (domestic or edition in phases)):
             continue
         result = status in SETTLED and hs is not None and as_ is not None
         how = "canceled" if status == "canceled" else "played" if result and match not in held else "to_play" if result or status == "not_started" else None
-        item = [edition, how, home, away, hs, as_, rest[0] if rest else None, order]
+        item = [edition, how, home, away, hs, as_, rest[0] if rest else None, order, bool(neutral)]
         if how is None:
             unsettled.append(item)
         elif how != "canceled":
@@ -1280,7 +1344,7 @@ def _leagues(rows, held=frozenset(), phases=frozenset()):
     tables, fixtures = defaultdict(lambda: defaultdict(lambda: [0, 0, 0, 0])), defaultdict(list)
     coming = defaultdict(list)
     ledgers = defaultdict(lambda: dict.fromkeys(LEDGER, 0))
-    for edition, how, home, away, hs, as_, kickoff, order in _league_matches(rows, held, phases):
+    for edition, how, home, away, hs, as_, kickoff, order, neutral in _league_matches(rows, held, phases):
         if how == "played":
             for team, gf, ga in ((home, hs, as_), (away, as_, hs)):
                 entry = tables[edition][team]
@@ -1289,7 +1353,7 @@ def _leagues(rows, held=frozenset(), phases=frozenset()):
                 entry[2] += ga
                 entry[3] += 1
         elif how == "to_play":
-            coming[edition].append((kickoff is None, kickoff or 0, order, home, away))
+            coming[edition].append((kickoff is None, kickoff or 0, order, home, away, neutral))
             continue
         ledgers[edition][how] += 1
     phase_caps = phases if isinstance(phases, dict) else {ed: LEAGUE_PHASE_MATCHES for ed in phases}
@@ -1298,14 +1362,14 @@ def _leagues(rows, held=frozenset(), phases=frozenset()):
         # a knockout match listed before its round is set reads as regular, and is not replayed as one of the phase.
         count = {team: entry[3] for team, entry in tables[edition].items()}
         cap = phase_caps.get(edition, LEAGUE_PHASE_MATCHES)
-        for *_, home, away in sorted(games) if edition in phase_caps else games:
+        for *_, home, away, neutral in sorted(games) if edition in phase_caps else games:
             if edition in phase_caps:
                 if max(count.get(home, 0), count.get(away, 0)) >= cap:
                     ledgers[edition]["outside"] += 1
                     continue
                 count[home] = count.get(home, 0) + 1
                 count[away] = count.get(away, 0) + 1
-            fixtures[edition].append((home, away))
+            fixtures[edition].append((home, away, True) if neutral else (home, away))
             ledgers[edition]["to_play"] += 1
             tables[edition][home], tables[edition][away]  # a club that has not played yet is in the table
     # A league phase stays after its last round: its bracket is still to play.
