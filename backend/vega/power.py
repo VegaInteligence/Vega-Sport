@@ -507,7 +507,8 @@ WITH nations AS (
 SELECT m.id, m.season_id, coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC') AS kickoff,
   m.home_team_id, m.away_team_id, m.home_score, m.away_score, coalesce(m.is_neutral, false),
   m.match_date, cs.competition_id, cs.cup_key IS NOT NULL,
-  coalesce(left(c.country_code, 3) = 'INT', false) OR coalesce(th.is_national, false), cs.cup_key
+  coalesce(left(c.country_code, 3) = 'INT', false) OR coalesce(th.is_national, false), cs.cup_key,
+  coalesce(c.kind::text IN ('cup', 'international'), false)
 FROM core.matches m
 JOIN core.competition_seasons cs ON cs.id = m.competition_season_id AND cs.archive_key IS NULL
 JOIN core.competitions c ON c.id = cs.competition_id
@@ -566,14 +567,19 @@ def elo_matches(rows):
     return kept
 
 
+def _is_non_league(m):
+    """Whether an ELO_MATCHES row belongs to a cup or international competition (PC-1, GH #401)."""
+    return len(m) > 13 and bool(m[13])
+
+
 def home_leagues(matches, countries=None):
-    """A club's league: the domestic PitchAPI competition it played most in its first season.
+    """A club's league: the domestic PitchAPI/Opta league competition it played most in its first season.
     A club without one (its league is not in the base: it plays a European competition, and
     its country's league only through a cup source) has its country's (COUNTRY_LEAGUE, code),
     from `countries` ({club: country}, national teams left out)."""
     first = {}
     for m in matches:
-        if m[10] or m[11]:
+        if m[10] or m[11] or _is_non_league(m):
             continue
         for team in (m[3], m[4]):
             season, counts = first.setdefault(team, (m[1], defaultdict(int)))
@@ -714,7 +720,7 @@ def league_seasons(rows, matches):
     for _, team, season, _, _, after, _, _ in rows:
         last[(season, team)] = after
     for m in matches:
-        if not m[10] and not m[11]:
+        if not m[10] and not m[11] and not _is_non_league(m):
             members[(m[9], m[1])].update((m[3], m[4]))
     out = {}
     for (league, season), teams in members.items():
@@ -1313,7 +1319,11 @@ def refresh_elo(conn):
 # false) joins no opponent: it would join both sides, two rows for one player-match, and the
 # publication stopped on 23505 (FAILURE_MODES §38); refresh_players records it ungraded.
 PLAYER_MATCHES = """
-SELECT s.match_id, s.player_id, s.season_id AS edition, s.team_id, s.minutes_played, coalesce(lp.position_id, s.position_id) AS position_id, lp.is_starter,
+SELECT s.match_id, s.player_id, s.season_id AS edition, s.team_id, s.minutes_played,
+  CASE WHEN lp.pitch_x IS NULL AND od.position IS NOT NULL
+       THEN coalesce(core.opta_position_id(od.position, od.position_side, od.sub_position, l.formation), lp.position_id, s.position_id)
+       ELSE coalesce(lp.position_id, s.position_id) END AS position_id,
+  lp.is_starter,
   l.formation, cs.competition_id, m.competition_season_id, s.touches IS NOT NULL AS measured, t.is_national IS TRUE AS national,
   s.team_id IN (m.home_team_id, m.away_team_id) AS in_match,
   own.elo_before AS own_elo, opp.elo_before AS opponent_elo,
@@ -1321,7 +1331,8 @@ SELECT s.match_id, s.player_id, s.season_id AS edition, s.team_id, s.minutes_pla
     WHERE e.season_id = s.season_id AND e.match_id = s.match_id AND e.player_id = s.player_id
       AND e.event_type = 'goal' AND e.is_penalty AND e.is_own_goal IS NOT TRUE) END AS np_goals,
   s.npxg, s.shots_on_target, s.big_chances_missed, s.assists, s.xa, s.chances_created, s.big_chances_created,
-  s.passes_into_final_third, a.progressive_passes, a.progressive_carries, s.dribbles_succeeded, s.dribbles_total,
+  coalesce(s.passes_into_final_third, ox.successful_final_third_entries) AS passes_into_final_third,
+  a.progressive_passes, a.progressive_carries, s.dribbles_succeeded, s.dribbles_total,
   s.tackles, s.interceptions, s.recoveries, s.clearances, s.shot_blocks, s.duels_won, s.duels_lost,
   s.aerials_won, s.aerials_total, s.dribbled_past, s.errors_led_to_goal, s.accurate_passes, s.accurate_passes_total,
   s.dispossessed, s.touches, s.saves, s.goals_prevented, s.high_claims, s.punches, s.sweeper_actions, s.long_balls_accurate, s.long_balls_total
@@ -1331,6 +1342,8 @@ JOIN core.competition_seasons cs ON cs.id = m.competition_season_id AND cs.archi
 JOIN core.teams t ON t.id = s.team_id
 LEFT JOIN core.match_coverage mc ON mc.season_id = s.season_id AND mc.match_id = s.match_id
 LEFT JOIN core.lineup_players lp ON lp.season_id = s.season_id AND lp.match_id = s.match_id AND lp.player_id = s.player_id
+LEFT JOIN core.opta_lineup_details od ON od.season_id = s.season_id AND od.match_id = s.match_id AND od.player_id = s.player_id
+LEFT JOIN core.opta_player_match_extra ox ON ox.season_id = s.season_id AND ox.match_id = s.match_id AND ox.player_id = s.player_id
 LEFT JOIN core.lineups l ON l.season_id = s.season_id AND l.match_id = s.match_id AND l.team_id = s.team_id
 LEFT JOIN core.player_match_advanced a ON a.season_id = s.season_id AND a.match_id = s.match_id AND a.player_id = s.player_id
 LEFT JOIN agg.team_elo own ON own.match_id = s.match_id AND own.team_id = s.team_id
@@ -1340,8 +1353,11 @@ _KEPT = ("match_id", "player_id", "edition", "team_id", "position_id", "is_start
          "in_match")
 # The statistics the source leaves blank at zero. A match of a few dozen players shows the
 # common ones whenever the source publishes them; the rare ones need the edition.
-ZERO_IN_MATCH = ("npxg", "shots_on_target", "xa", "chances_created", "passes_into_final_third", "dribbles_succeeded", "dribbles_total",
-                 "shot_blocks", "duels_won", "duels_lost", "aerials_won", "aerials_total", "dribbled_past", "dispossessed")
+# PC-3 (GH #401): include progressive_carries and progressive_passes so Opta matches that omit 0 carries
+# restore 0.0 when another player in the same match recorded >0, while leaving unsupported matches NULL.
+ZERO_IN_MATCH = ("npxg", "shots_on_target", "xa", "chances_created", "passes_into_final_third", "progressive_passes", "progressive_carries",
+                 "dribbles_succeeded", "dribbles_total", "shot_blocks", "duels_won", "duels_lost", "aerials_won", "aerials_total",
+                 "dribbled_past", "dispossessed")
 ZERO_IN_EDITION = ("np_goals", "assists", "big_chances_missed", "big_chances_created", "errors_led_to_goal")
 # The totals the source does not publish, each the sum of its parts. They are added once the
 # parts have their zeros, never in the query: a sum with a blank part is a blank, and a blank

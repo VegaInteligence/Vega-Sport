@@ -316,17 +316,55 @@ def evaluate(people, honours, cards, spreads=None):
 
 # Reading the year's honours and cards ---------------------------------------------
 
-def _prestige(provider_key, cup_key):
+# PC-1 (GH #401): Prestige multipliers for Opta competition keys (when PitchAPI key / cup_key absent).
+OPTA_PRESTIGE = {
+    "FIFA_World_Cup": 1.30,
+    "UEFA_Euros": 1.22,
+    "Copa_America": 1.20,
+    "AFCON": 1.18,
+    "AFC_Asian_Cup": 1.14,
+    "CONCACAF_Gold_Cup": 1.12,
+    "UEFA_Nations_League": 1.10,
+    "UEFA_Champions_League": 1.15,
+    "Club_World_Cup": 1.12,
+    "Copa_Libertadores": 1.10,
+    "UEFA_Europa_League": 1.08,
+    "UEFA_Conference_League": 1.04,
+    "AFC_Champions_League_Elite": 1.04,
+    "CAF_Champions_League": 1.04,
+    "CONCACAF_Champions_Cup": 1.04,
+}
+_CONTINENTAL_CODES = frozenset({"INT", "EUR", "SAM", "NAM", "AFR", "ASI", "OCE"})
+
+
+def _prestige(provider_key, cup_key, opta_key=None):
     cup = (cup_key or "").split(":")
-    return power.PRESTIGE.get(provider_key, power.CUP_PRESTIGE.get(cup[1], 1.0) if len(cup) == 3 else 1.0)
+    if provider_key in power.PRESTIGE:
+        return power.PRESTIGE[provider_key]
+    if len(cup) == 3 and cup[1] in power.CUP_PRESTIGE:
+        return power.CUP_PRESTIGE[cup[1]]
+    if opta_key in OPTA_PRESTIGE:
+        return OPTA_PRESTIGE[opta_key]
+    return 1.0
+
+
+def _national_cup_country(cup_key, country_code):
+    c = power._cup_country(cup_key)
+    if c:
+        return c
+    if country_code and not str(country_code).startswith("INT") and country_code not in _CONTINENTAL_CODES:
+        return country_code
+    return None
 
 
 # The editions of the award year: those whose last match, played or to play, falls in it.
 EDITIONS = """
-SELECT cs.id, cs.competition_id, c.kind::text, cs.cup_key, cp.provider_key, l.level, coalesce(l.tier, 1) = 1 AND l.universe = 'men'
+SELECT cs.id, cs.competition_id, c.kind::text, cs.cup_key, cp.provider_key, l.level,
+  coalesce(l.tier, 1) = 1 AND l.universe = 'men', op.provider_key, c.country_code
 FROM core.competition_seasons cs
 JOIN core.competitions c ON c.id = cs.competition_id
 LEFT JOIN core.provider_ids cp ON cp.entity_type = 'competition' AND cp.provider = 'pitchapi' AND cp.is_current AND cp.entity_id = cs.competition_id
+LEFT JOIN core.provider_ids op ON op.entity_type = 'competition' AND op.provider = 'opta' AND op.is_current AND op.entity_id = cs.competition_id
 LEFT JOIN agg.league_levels l ON l.competition_id = cs.competition_id
 JOIN LATERAL (SELECT max(m.match_date) AS last FROM core.matches m
               WHERE m.competition_season_id = cs.id AND m.status <> 'canceled') e ON true
@@ -618,16 +656,18 @@ def read_inputs(conn, season):
     seasons = [season, season + 1]
     window = {"seasons": seasons, "start": start, "end": end}
     editions, competitions, held = {}, {}, set()
-    for edition, competition, kind, cup_key, provider_key, league_level, top in conn.execute(EDITIONS, window).fetchall():
+    for edition, competition, kind, cup_key, provider_key, league_level, top, opta_key, country_code in conn.execute(EDITIONS, window).fetchall():
         competitions[edition] = _competition(edition, provider_key, cup_key)
-        prestige = _prestige(provider_key, cup_key)
+        prestige = _prestige(provider_key, cup_key, opta_key=opta_key)
         if prestige > 1.0:
             editions[edition] = (INTERNATIONAL, None, prestige, cup_key)
-        elif league_level is not None and top and cup_key is None:
-            editions[edition] = (LEAGUE, float(league_level), None, cup_key)
         elif kind == "cup" or power._cup_country(cup_key):
-            editions[edition] = (NATIONAL_CUP, None, None, cup_key)
-            held.add(power._cup_country(cup_key))
+            cup_country = _national_cup_country(cup_key, country_code)
+            if cup_country:
+                editions[edition] = (NATIONAL_CUP, None, None, cup_key)
+                held.add(cup_country)
+        elif league_level is not None and top and cup_key is None and kind != "international":
+            editions[edition] = (LEAGUE, float(league_level), None, cup_key)
     cups = national_cups(held)
     if not cups["counted"]:  # not the five countries' cups: none counted that year, to anyone (§60.3)
         editions = {e: x for e, x in editions.items() if x[0] != NATIONAL_CUP}
