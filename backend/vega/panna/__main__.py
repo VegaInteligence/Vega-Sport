@@ -11,7 +11,14 @@ import time
 import psycopg
 
 from ..store import CONNECTION
-from .identity_cli import list_identity_reviews, manage_entity_alias, resolve_identity_review, unhijack_team
+from .identity_cli import (
+    list_identity_reviews,
+    manage_entity_alias,
+    repair_match_pairs,
+    resolve_identity_review,
+    rotate_team_key,
+    unhijack_team,
+)
 from .ingest import repair_opta_events, repair_shot_coords, repair_shot_situations
 from .ownership import (
     merge_reep_zero_fact_stubs,
@@ -144,7 +151,7 @@ def main(argv=None) -> int:
         "--mode",
         choices=(
             "sync", "backfill", "identity", "dry-run", "status", "review", "resolve-reviews",
-            "resolve-item", "entity-alias", "unhijack-team",
+            "resolve-item", "entity-alias", "unhijack-team", "repair-match-pairs", "rotate-team-key",
             "repair-duplicate-players", "repair-player-ownership", "repair-entities",
             "repair-incompatible-merges", "unmerge-false-positives",
             "repair-shot-coords", "repair-shot-situations", "repair-opta-events", "repair-phase3-cleanup",
@@ -200,10 +207,14 @@ def main(argv=None) -> int:
     parser.add_argument("--reset-wikidata", action="store_true", help="Clear team founded_year & wikidata_fetched_at so Wikidata refreshes cleanly")
     parser.add_argument("--quarantine-link", action="append", default=None, help="Quarantine <provider>:<key> in ops.provider_links and ops.reep_links (repeatable)")
     parser.add_argument("--quarantine-reason", default=None, help="Lowercase snake_case reason (^[a-z_]{1,40}$) for --quarantine-link")
-    parser.add_argument("--canon-id", type=int, default=None, help="Canonical hijacked club core.teams.id for --mode unhijack-team")
-    parser.add_argument("--dup-id", type=int, default=None, help="Duplicate Opta club core.teams.id to merge into --canon-id for --mode unhijack-team")
-    parser.add_argument("--canon-name", default=None, help="Optional restored display name for --canon-id in --mode unhijack-team (defaults to dup name)")
+    parser.add_argument("--canon-id", type=int, default=None, help="Canonical club core.teams.id for --mode unhijack-team or --mode rotate-team-key")
+    parser.add_argument("--dup-id", type=int, default=None, help="Duplicate club core.teams.id to merge into --canon-id for --mode unhijack-team or --mode rotate-team-key")
+    parser.add_argument("--canon-name", default=None, help="Optional restored display name for --canon-id in --mode unhijack-team or --mode rotate-team-key")
     parser.add_argument("--detached-name", default=None, help="Optional display name for the isolated amateur team in --mode unhijack-team")
+    parser.add_argument("--pair", action="append", default=None, help="Explicit '<dup_mid>:<canon_mid>' match pair for --mode repair-match-pairs (repeatable)")
+    parser.add_argument("--allow-same-provider", action="store_true", help="Allow merging non-cross-provider pairs in --mode repair-match-pairs")
+    parser.add_argument("--allow-loser-forecasts", action="store_true", help="Transfer/deduplicate retained loser forecast logs before merging in --mode repair-match-pairs or --mode rotate-team-key")
+    parser.add_argument("--keep-canon-key", action="store_true", help="Keep --canon-id's current provider key instead of promoting --dup-id's key in --mode rotate-team-key")
     args = parser.parse_args(argv)
 
     if args.latest and args.mode != "reep-audit":
@@ -342,6 +353,80 @@ def main(argv=None) -> int:
                         dry_run=args.dry_run,
                     )
             except (ValueError, psycopg.Error) as exc:
+                print(str(exc), file=sys.stderr, flush=True)
+                print(json.dumps({"status": "error", "error": str(exc)}, indent=2))
+                return 1
+            print(json.dumps(summary, indent=2, default=str))
+            return 0 if summary.get("status", "ok") == "ok" else 1
+
+        if args.mode == "repair-match-pairs":
+            try:
+                if not args.pair:
+                    raise ValueError("--mode repair-match-pairs requires at least one --pair <dup_mid>:<canon_mid>")
+                calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
+                if calc_url:
+                    if not args.dry_run and not _check_calc_privilege_ephemeral(calc_url):
+                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                    with _LazyCalcConn(calc_url) as calc_conn:
+                        summary = repair_match_pairs(
+                            conn,
+                            pairs=args.pair,
+                            allow_same_provider=args.allow_same_provider,
+                            allow_loser_forecasts=args.allow_loser_forecasts,
+                            calc_conn=calc_conn,
+                            dry_run=args.dry_run,
+                        )
+                else:
+                    if not args.dry_run and not _has_agg_delete_privilege(conn):
+                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=False)
+                    summary = repair_match_pairs(
+                        conn,
+                        pairs=args.pair,
+                        allow_same_provider=args.allow_same_provider,
+                        allow_loser_forecasts=args.allow_loser_forecasts,
+                        dry_run=args.dry_run,
+                    )
+            except (ValueError, RuntimeError, psycopg.Error) as exc:
+                print(str(exc), file=sys.stderr, flush=True)
+                print(json.dumps({"status": "error", "error": str(exc)}, indent=2))
+                return 1
+            print(json.dumps(summary, indent=2, default=str))
+            return 0 if summary.get("status", "ok") == "ok" else 1
+
+        if args.mode == "rotate-team-key":
+            try:
+                if args.canon_id is None or args.dup_id is None:
+                    raise ValueError("--mode rotate-team-key requires --canon-id <id> and --dup-id <id>")
+                calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
+                if calc_url:
+                    if not args.dry_run and not _check_calc_privilege_ephemeral(calc_url):
+                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                    with _LazyCalcConn(calc_url) as calc_conn:
+                        summary = rotate_team_key(
+                            conn,
+                            canon_id=args.canon_id,
+                            dup_id=args.dup_id,
+                            provider=args.provider or "pitchapi",
+                            promote_dup_key=not args.keep_canon_key,
+                            canon_name=args.canon_name,
+                            allow_loser_forecasts=args.allow_loser_forecasts,
+                            calc_conn=calc_conn,
+                            dry_run=args.dry_run,
+                        )
+                else:
+                    if not args.dry_run and not _has_agg_delete_privilege(conn):
+                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=False)
+                    summary = rotate_team_key(
+                        conn,
+                        canon_id=args.canon_id,
+                        dup_id=args.dup_id,
+                        provider=args.provider or "pitchapi",
+                        promote_dup_key=not args.keep_canon_key,
+                        canon_name=args.canon_name,
+                        allow_loser_forecasts=args.allow_loser_forecasts,
+                        dry_run=args.dry_run,
+                    )
+            except (ValueError, RuntimeError, psycopg.Error) as exc:
                 print(str(exc), file=sys.stderr, flush=True)
                 print(json.dumps({"status": "error", "error": str(exc)}, indent=2))
                 return 1

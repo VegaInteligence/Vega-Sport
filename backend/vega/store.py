@@ -310,6 +310,9 @@ class Store:
         self._has_provenance = bool(
             conn.execute("SELECT to_regclass('ops.family_provenance')").fetchone()[0]
         )
+        self._has_identity_review = bool(
+            conn.execute("SELECT to_regclass('ops.identity_review')").fetchone()[0]
+        )
 
     @contextlib.contextmanager
     def _tx_cache(self):
@@ -452,6 +455,201 @@ class Store:
         if not exact_hits and len(core_hits) == 1:
             return next(iter(core_hits))
         return None
+
+    def _flag_cross_provider_match_collision(self, mid, competition_season_id, sid, key, row=None):
+        """Queue deduplicated CROSS_PROVIDER_DUPLICATE_MATCH when a PitchAPI-only match converges onto an Opta-only match (PN-109)."""
+        if not self._has_provenance or not self._has_identity_review:
+            return 0
+        # Verify current provider bindings on the persisted match row (never rely on core.matches.source proxy).
+        cur_provs = {
+            str(r[0])
+            for r in self.conn.execute(
+                """SELECT provider::text FROM core.provider_ids
+                   WHERE entity_type = 'match' AND entity_id = %s AND is_current""",
+                (mid,),
+            ).fetchall()
+        }
+        if "pitchapi" not in cur_provs or "opta" in cur_provs:
+            return 0
+        persisted = self.conn.execute(
+            """SELECT home_team_id, away_team_id, match_date, home_score, away_score
+               FROM core.matches WHERE id = %s""",
+            (mid,),
+        ).fetchone()
+        if not persisted:
+            return 0
+        htid, atid, mday, hs, as_ = persisted
+        if isinstance(mday, datetime):
+            mday = mday.date()
+        elif isinstance(mday, str):
+            try:
+                mday = date.fromisoformat(mday[:10])
+            except ValueError:
+                return 0
+        if not htid or not atid or not isinstance(mday, date):
+            return 0
+        has_team_merge = "merged_into" in self.columns.get("teams", ())
+        if has_team_merge:
+            rows = self.conn.execute(
+                """SELECT m.id, m.home_score, m.away_score
+                   FROM core.matches m
+                   JOIN core.provider_ids op
+                     ON op.entity_type = 'match' AND op.provider = 'opta' AND op.entity_id = m.id AND op.is_current
+                   LEFT JOIN core.teams th ON th.id = m.home_team_id
+                   LEFT JOIN core.teams ta ON ta.id = m.away_team_id
+                   WHERE m.competition_season_id = %s AND m.season_id = %s
+                     AND m.id <> %s
+                     AND coalesce(th.merged_into, m.home_team_id) = %s
+                     AND coalesce(ta.merged_into, m.away_team_id) = %s
+                     AND m.match_date IS NOT NULL
+                     AND abs(m.match_date - %s::date) <= 2
+                     AND NOT EXISTS (
+                       SELECT 1 FROM core.provider_ids pa
+                       WHERE pa.entity_type = 'match' AND pa.provider = 'pitchapi' AND pa.entity_id = m.id AND pa.is_current
+                     )""",
+                (competition_season_id, sid, mid, htid, atid, mday),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """SELECT m.id, m.home_score, m.away_score
+                   FROM core.matches m
+                   JOIN core.provider_ids op
+                     ON op.entity_type = 'match' AND op.provider = 'opta' AND op.entity_id = m.id AND op.is_current
+                   WHERE m.competition_season_id = %s AND m.season_id = %s
+                     AND m.id <> %s
+                     AND m.home_team_id = %s AND m.away_team_id = %s
+                     AND m.match_date IS NOT NULL
+                     AND abs(m.match_date - %s::date) <= 2
+                     AND NOT EXISTS (
+                       SELECT 1 FROM core.provider_ids pa
+                       WHERE pa.entity_type = 'match' AND pa.provider = 'pitchapi' AND pa.entity_id = m.id AND pa.is_current
+                     )""",
+                (competition_season_id, sid, mid, htid, atid, mday),
+            ).fetchall()
+        hits = [
+            int(omid)
+            for omid, em_hs, em_as in rows
+            if (hs is None or em_hs is None or hs == em_hs)
+            and (as_ is None or em_as is None or as_ == em_as)
+        ]
+        if len(hits) != 1:
+            return 0
+        opta_mid = hits[0]
+        self.conn.execute(
+            """INSERT INTO ops.identity_review(
+                 entity_type, provider, provider_key, provider_name, candidate_entity_ids, reason, context, status, updated_at
+               ) VALUES ('match', 'pitchapi', %s, %s, %s, 'CROSS_PROVIDER_DUPLICATE_MATCH', %s, 'pending', now())
+               ON CONFLICT (entity_type, provider, provider_key) DO UPDATE SET
+                 provider_name = EXCLUDED.provider_name,
+                 candidate_entity_ids = EXCLUDED.candidate_entity_ids,
+                 reason = EXCLUDED.reason,
+                 context = EXCLUDED.context,
+                 updated_at = now()
+               WHERE ops.identity_review.status = 'pending'""",
+            (
+                key,
+                f"match:{mid}",
+                sorted({int(mid), int(opta_mid)}),
+                f"edition={competition_season_id};date={mday};pitchapi_mid={mid};opta_mid={opta_mid}",
+            ),
+        )
+        return 1
+
+    def _flag_same_provider_team_split(self, competition_season_id, sid, team_ids):
+        """Queue deduplicated SAME_PROVIDER_TEAM_SPLIT when a PitchAPI team shares >= 2 identical (side, opponent)
+        slots within 3 days (at least one unplayed scoreless ghost per slot) with a single other active PitchAPI team
+        in the same edition without ever playing head-to-head (PN-110)."""
+        if not team_ids or not self._has_provenance or not self._has_identity_review:
+            return 0
+        has_merge = "merged_into" in self.columns.get("teams", ())
+        merge_filter = "AND t2.merged_into IS NULL" if has_merge else ""
+        flagged = 0
+        for tid in sorted(int(t) for t in team_ids if t):
+            p_row = self.conn.execute(
+                """SELECT p.provider_key, t.name
+                   FROM core.provider_ids p
+                   JOIN core.teams t ON t.id = p.entity_id
+                   WHERE p.entity_type = 'team' AND p.provider = 'pitchapi'
+                     AND p.entity_id = %s AND p.is_current""",
+                (tid,),
+            ).fetchone()
+            if not p_row:
+                continue
+            pkey, tname = str(p_row[0]), str(p_row[1] or f"team:{tid}")
+            overlaps = self.conn.execute(
+                f"""WITH slots AS (
+                      SELECT home_team_id AS tid, 'H' AS side, away_team_id AS opp,
+                             match_date,
+                             (status IN ('not_started', 'postponed', 'canceled')
+                              AND home_score IS NULL AND away_score IS NULL
+                              AND home_score_ht IS NULL AND away_score_ht IS NULL
+                              AND home_score_90 IS NULL AND away_score_90 IS NULL
+                              AND home_score_et IS NULL AND away_score_et IS NULL
+                              AND home_penalty_score IS NULL AND away_penalty_score IS NULL) AS is_ghost
+                      FROM core.matches
+                      WHERE competition_season_id = %s AND season_id = %s
+                        AND home_team_id IS NOT NULL AND away_team_id IS NOT NULL
+                        AND match_date IS NOT NULL
+                      UNION ALL
+                      SELECT away_team_id AS tid, 'A' AS side, home_team_id AS opp,
+                             match_date,
+                             (status IN ('not_started', 'postponed', 'canceled')
+                              AND home_score IS NULL AND away_score IS NULL
+                              AND home_score_ht IS NULL AND away_score_ht IS NULL
+                              AND home_score_90 IS NULL AND away_score_90 IS NULL
+                              AND home_score_et IS NULL AND away_score_et IS NULL
+                              AND home_penalty_score IS NULL AND away_penalty_score IS NULL) AS is_ghost
+                      FROM core.matches
+                      WHERE competition_season_id = %s AND season_id = %s
+                        AND home_team_id IS NOT NULL AND away_team_id IS NOT NULL
+                        AND match_date IS NOT NULL
+                    )
+                    SELECT s2.tid, count(DISTINCT (s1.side, s1.opp)) AS shared_slots
+                    FROM slots s1
+                    JOIN slots s2
+                      ON s2.side = s1.side AND s2.opp = s1.opp AND s2.tid <> s1.tid
+                     AND abs(s1.match_date - s2.match_date) <= 3
+                     AND (s1.is_ghost OR s2.is_ghost)
+                    JOIN core.teams t2 ON t2.id = s2.tid
+                    JOIN core.provider_ids p2
+                      ON p2.entity_type = 'team' AND p2.provider = 'pitchapi' AND p2.entity_id = s2.tid AND p2.is_current
+                    WHERE s1.tid = %s {merge_filter}
+                      AND NOT EXISTS (
+                        SELECT 1 FROM core.matches h2h
+                        WHERE h2h.competition_season_id = %s AND h2h.season_id = %s
+                          AND ((h2h.home_team_id = %s AND h2h.away_team_id = s2.tid)
+                               OR (h2h.home_team_id = s2.tid AND h2h.away_team_id = %s))
+                      )
+                    GROUP BY s2.tid
+                    HAVING count(DISTINCT (s1.side, s1.opp)) >= 2
+                    ORDER BY shared_slots DESC, s2.tid ASC""",
+                (competition_season_id, sid, competition_season_id, sid, tid, competition_season_id, sid, tid, tid),
+            ).fetchall()
+            if not overlaps:
+                continue
+            if len(overlaps) > 1 and int(overlaps[0][1]) == int(overlaps[1][1]):
+                continue
+            other_tid, shared_cnt = int(overlaps[0][0]), int(overlaps[0][1])
+            self.conn.execute(
+                """INSERT INTO ops.identity_review(
+                     entity_type, provider, provider_key, provider_name, candidate_entity_ids, reason, context, status, updated_at
+                   ) VALUES ('team', 'pitchapi', %s, %s, %s, 'SAME_PROVIDER_TEAM_SPLIT', %s, 'pending', now())
+                   ON CONFLICT (entity_type, provider, provider_key) DO UPDATE SET
+                     provider_name = EXCLUDED.provider_name,
+                     candidate_entity_ids = EXCLUDED.candidate_entity_ids,
+                     reason = EXCLUDED.reason,
+                     context = EXCLUDED.context,
+                     updated_at = now()
+                   WHERE ops.identity_review.status = 'pending'""",
+                (
+                    pkey,
+                    tname,
+                    sorted({other_tid, tid}),
+                    f"edition={competition_season_id};shared_slots={shared_cnt};existing_tid={other_tid};new_tid={tid}",
+                ),
+            )
+            flagged += 1
+        return flagged
 
     def _match_opta_only_match(self, competition_season_id, sid, row):
         """Attach PitchAPI to an unambiguous Opta-only match in the same edition instead of duplicating (PN-44)."""
@@ -1387,6 +1585,8 @@ class Store:
             # Deterministic same-batch ordering: existing current DB keys first, then smallest new key (order-independent!).
             prepared.sort(key=lambda item: (0 if (item[4] and item[4][1]) else (1 if item[4] else 2), item[1], item[0]))
             ids_out = [None] * len(raw_sources)
+            split_check_teams = set()
+            collision_checks = []
             for orig_idx, key, row, source, _pre_existing in prepared:
                 key_row = self.conn.execute(
                     "SELECT entity_id, is_current FROM core.provider_ids WHERE entity_type='match' AND provider='pitchapi' AND provider_key=%s",
@@ -1670,6 +1870,20 @@ class Store:
                             ),
                             [*row.values(), mid],
                         )
+                    if (
+                        changed
+                        and not linked_opta_match
+                        and (
+                            moved
+                            or live_date != incoming_day
+                            or current[2] != row.get("home_team_id")
+                            or current[3] != row.get("away_team_id")
+                        )
+                    ):
+                        collision_checks.append((mid, key))
+                        for tid in (row.get("home_team_id"), row.get("away_team_id")):
+                            if tid:
+                                split_check_teams.add(int(tid))
                 else:
                     cols = list(row)
                     mid = self.conn.execute(
@@ -1687,6 +1901,9 @@ class Store:
                     )
                     self._cache_set("resolve", ("match", key), mid)
                     self._cache_set("key_current", ("match", key), True)
+                    for tid in (row.get("home_team_id"), row.get("away_team_id")):
+                        if tid:
+                            split_check_teams.add(int(tid))
                 if row.get("status") == "finished":
                     self.conn.execute(
                         "UPDATE core.matches SET first_finished_at=COALESCE(first_finished_at,now()) WHERE id=%s",
@@ -1698,10 +1915,12 @@ class Store:
                 )
                 for tid in (row.get("home_team_id"), row.get("away_team_id")):
                     if tid:
-                        self.conn.execute(
-                            "INSERT INTO core.team_seasons(team_id,competition_season_id) VALUES(%s,%s) ON CONFLICT DO NOTHING",
+                        ins_ts = self.conn.execute(
+                            "INSERT INTO core.team_seasons(team_id,competition_season_id) VALUES(%s,%s) ON CONFLICT DO NOTHING RETURNING team_id",
                             (tid, competition_season_id),
-                        )
+                        ).fetchone()
+                        if ins_ts:
+                            split_check_teams.add(int(tid))
                 if changed:
                     self._dirty(
                         mid,
@@ -1721,6 +1940,10 @@ class Store:
                         (mid, fingerprint),
                     )
                 ids_out[orig_idx] = mid
+            for c_mid, c_key in collision_checks:
+                self._flag_cross_provider_match_collision(c_mid, competition_season_id, sid, c_key)
+            if split_check_teams:
+                self._flag_same_provider_team_split(competition_season_id, sid, split_check_teams)
             self._flush_dirty_scopes()
             self._flush_versions()
             return ids_out
