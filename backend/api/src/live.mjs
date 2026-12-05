@@ -52,17 +52,42 @@ class LiveSnapshotRacingError extends ApiError {
   }
 }
 
+function redCount(value) {
+  return Number.isInteger(value) && value >= 0 ? value : null;
+}
+
+function redsOf(state, events = null) {
+  const sh = redCount(state.home_red_cards);
+  const sa = redCount(state.away_red_cards);
+  if (sh !== null || sa !== null) {
+    return { home: sh ?? 0, away: sa ?? 0 };
+  }
+  if (Array.isArray(events) && (state.home_team || state.away_team)) {
+    let home = 0;
+    let away = 0;
+    for (const e of events) {
+      if (e.event_type !== "red_card" || e.is_cancelled || e.period === "penalties") continue;
+      if (state.home_team && e.team_id === state.home_team) home += 1;
+      else if (state.away_team && e.team_id === state.away_team) away += 1;
+    }
+    return { home, away };
+  }
+  return { home: 0, away: 0 };
+}
+
 export function liveBody(state, events, stats) {
   const core = new Set(state.core_families || []);
   return {
     match: state.match,
     revision: state.revision ?? 0,
+    generation: state.generation ?? 0,
     status: state.status,
     provisional: state.status === "finished" && !core.has("score"),
     minute: state.minute ?? null,
     minuteAdded: state.minute_added ?? null,
     period: state.period ?? null,
     score: { home: state.home_score ?? null, away: state.away_score ?? null },
+    reds: redsOf(state, events),
     kickoffAt: state.kickoff_at,
     homeTeam: state.home_team ?? null,
     awayTeam: state.away_team ?? null,
@@ -174,6 +199,7 @@ export function scoreItem(state, matchId = state.match) {
     minuteAdded: state.minute_added ?? null,
     period: state.period ?? null,
     score: { home: state.home_score ?? null, away: state.away_score ?? null },
+    reds: redsOf(state),
     kickoffAt: state.kickoff_at ?? null,
     finishedAt: state.finished_at ?? null,
     updatedAt: state.updated_at ?? null,

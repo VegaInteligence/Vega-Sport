@@ -74,9 +74,9 @@ const describe = (m, td, locale) =>
 function useMatchHref(league, season) {
   const f = useFootball();
   const view = useSearchParams().get("view");
-  return (m) =>
+  return (m, { isLive = false } = {}) =>
     f.href("/matchs/", {
-      tab: m.status === "not_started" ? "upcoming" : "results",
+      tab: m.status === "not_started" && !isLive ? "upcoming" : "results",
       id: m.id,
       competition: league,
       sourceSeason: season,
@@ -127,15 +127,18 @@ function Tile({ match, group, current, href, liveData = null, now = null }) {
   const hasLiveScore = Boolean(tick?.scores);
   const showScore = coreScore || hasLiveScore;
   const sideScore = (side, idx) => (hasLiveScore ? tick.scores[idx] : coreScore ? side.score : null);
+  const tileAriaLabel = showLive && tick
+    ? `${match.home.name} ${hasLiveScore ? `${tick.scores[0]}–${tick.scores[1]}` : td("match.vsWord")} ${match.away.name}, ${tick.clock}`
+    : describe(match, td, locale);
   return (
     <li>
       <Link
         className={s.tile}
-        href={href(match)}
+        href={href(match, { isLive: showLive })}
         data-match-tile={match.id}
         data-live-tone={showLive && tick?.tone ? tick.tone : undefined}
         aria-current={current ? "page" : undefined}
-        aria-label={describe(match, td, locale)}
+        aria-label={tileAriaLabel}
         prefetch={false}
       >
         <small className={s.tileHead}>
@@ -174,15 +177,24 @@ function Tile({ match, group, current, href, liveData = null, now = null }) {
 const middle = (m, td, locale) =>
   played(m) || (instant(m) && m.timeUtc) ? result(m, locale) : td("match.upcomingLower");
 
-function Row({ match, current, href, onPick, showDay = false }) {
-  const { td, locale } = useI18n();
+function Row({ match, current, href, onPick, showDay = false, liveData = null, now = null }) {
+  const { t, td, locale } = useI18n();
+  const isFinished = finished(match);
+  const hasFeedLive = Boolean(liveData && liveData.status !== "scheduled");
+  const showLive = !isFinished && (match.status === "in_play" || hasFeedLive);
+  const tick = showLive ? liveTickState(liveData, { isLive: true, kickoffText: "", t, now }) : null;
+  const hasLiveScore = Boolean(tick?.scores);
+  const rowScoreText = hasLiveScore ? `${number(tick.scores[0])} – ${number(tick.scores[1])}` : null;
+  const rowAriaLabel = showLive && tick
+    ? `${match.home.name} ${hasLiveScore ? `${tick.scores[0]}–${tick.scores[1]}` : td("match.vsWord")} ${match.away.name}, ${tick.clock}`
+    : describe(match, td, locale);
   return (
     <li>
       <Link
         className={s.row}
-        href={href(match)}
+        href={href(match, { isLive: showLive })}
         aria-current={current ? "page" : undefined}
-        aria-label={describe(match, td, locale)}
+        aria-label={rowAriaLabel}
         prefetch={false}
         onClick={onPick}
         data-day={showDay || undefined}
@@ -192,8 +204,8 @@ function Row({ match, current, href, onPick, showDay = false }) {
           <span>{match.home.name}</span>
           <ClubCrest club={match.home} size={20} />
         </span>
-        <strong className={played(match) ? s.score : s.kickoff}>
-          {middle(match, td, locale)}
+        <strong className={played(match) || hasLiveScore ? s.score : s.kickoff}>
+          {rowScoreText || (showLive && tick?.clock ? tick.clock : middle(match, td, locale))}
         </strong>
         <span className={s.rowTeam}>
           <ClubCrest club={match.away} size={20} />
@@ -205,7 +217,7 @@ function Row({ match, current, href, onPick, showDay = false }) {
 }
 
 /** A round's matches under the day they are played. */
-function Days({ matches, current, href, onPick }) {
+function Days({ matches, current, href, onPick, liveByMatch = null, now = null }) {
   const { td, locale } = useI18n();
   const days = [];
   for (const m of matches) {
@@ -231,6 +243,8 @@ function Days({ matches, current, href, onPick }) {
             current={m.id === current}
             href={href}
             onPick={onPick}
+            liveData={liveByMatch?.[m.id] || null}
+            now={now}
           />
         ))}
       </ul>
@@ -243,7 +257,7 @@ const complete = (g) => g.matches.every(played);
 /** Rounds per row of the numbered grid on a computer: one row up to 19, else rows as even as can be (17 + 17 for 34). */
 const perRow = (n) => Math.ceil(n / Math.ceil(n / 19));
 
-function Picker({ title, logo, groups, current, currentGroup, href, onClose }) {
+function Picker({ title, logo, groups, current, currentGroup, href, onClose, liveByMatch = null, now = null }) {
   const { td, locale } = useI18n();
   const [selected, setSelected] = useState(currentGroup.key);
   const [query, setQuery] = useState("");
@@ -404,6 +418,8 @@ function Picker({ title, logo, groups, current, currentGroup, href, onClose }) {
             current={current}
             href={href}
             onPick={onClose}
+            liveByMatch={liveByMatch}
+            now={now}
           />
         </>
       )}
@@ -424,6 +440,8 @@ function Picker({ title, logo, groups, current, currentGroup, href, onClose }) {
                     href={href}
                     onPick={onClose}
                     showDay
+                    liveData={liveByMatch?.[m.id] || null}
+                    now={now}
                   />
                 ))}
               </ul>
@@ -445,43 +463,9 @@ function windowOf(groups, id, around = 6) {
   return at < 0 ? [] : order.slice(Math.max(0, at - around), at + around + 1);
 }
 
-function Thread({ groups, position, current, href }) {
+function Thread({ tiles, position, current, href, liveByMatch, now }) {
   const { td } = useI18n();
   const strip = useRef(null);
-  const [now, setNow] = useState(() => Date.now());
-  const tiles = useMemo(() => windowOf(groups, current), [groups, current]);
-  const liveTileIds = useMemo(
-    () =>
-      tiles
-        .filter(({ match }) => !finished(match) && isLiveWindow(match, now))
-        .map(({ match }) => match.id),
-    [tiles, now],
-  );
-  useEffect(() => {
-    if (liveTileIds.length) {
-      const id = window.setInterval(() => setNow(Date.now()), 30_000);
-      return () => window.clearInterval(id);
-    }
-    // P2-15 / R2-P2-13: evaluate against fresh Date.now() so schedule updates never schedule wakeup from a stale clock!
-    const curNow = Math.max(now, Date.now());
-    if (tiles.some(({ match }) => !finished(match) && isLiveWindow(match, curNow))) {
-      setNow(curNow);
-      return undefined;
-    }
-    let nextWake = Infinity;
-    for (const { match } of tiles) {
-      if (finished(match)) continue;
-      const ko = Date.parse(match.timeUtc || "");
-      if (!Number.isFinite(ko)) continue;
-      const openAt = ko - 30 * 60 * 1000;
-      if (openAt > curNow && openAt < nextWake) nextWake = openAt;
-    }
-    if (!Number.isFinite(nextWake)) return undefined;
-    const delay = Math.min(3_600_000, Math.max(1_000, nextWake - curNow));
-    const timer = window.setTimeout(() => setNow(Date.now()), delay);
-    return () => window.clearTimeout(timer);
-  }, [liveTileIds.length, tiles, now]);
-  const liveScores = useLiveScores(liveTileIds, liveTileIds.length > 0);
   // The current tile in the middle of the strip, without moving the page.
   useLayoutEffect(() => {
     const box = strip.current,
@@ -501,7 +485,7 @@ function Thread({ groups, position, current, href }) {
             group={group}
             current={match.id === current}
             href={href}
-            liveData={liveScores[match.id] || null}
+            liveData={liveByMatch[match.id] || null}
             now={now}
           />
         ))}
@@ -512,7 +496,7 @@ function Thread({ groups, position, current, href }) {
 }
 
 /** The head of the match page: `back` (the way back), `logo` (the competition's), `actions` (report, bookmark). */
-export default function MatchHead({ match, competition, back, logo, actions }) {
+export default function MatchHead({ match, competition, back, logo, actions, currentLive = null }) {
   const f = useFootball();
   const { t, td, locale } = useI18n();
   const league = match.leagueId || competition?.id || "";
@@ -567,6 +551,55 @@ export default function MatchHead({ match, competition, back, logo, actions }) {
     () => navPosition(groups, match.id),
     [groups, match.id],
   );
+  const [now, setNow] = useState(() => Date.now());
+  const tiles = useMemo(() => windowOf(groups, match.id), [groups, match.id]);
+  const allMatches = useMemo(() => groups.flatMap((g) => g.matches), [groups]);
+  const liveTileIds = useMemo(
+    () =>
+      allMatches
+        .filter((m) => !finished(m) && isLiveWindow(m, now))
+        .map((m) => m.id),
+    [allMatches, now],
+  );
+  useEffect(() => {
+    if (liveTileIds.length) {
+      const id = window.setInterval(() => setNow(Date.now()), 30_000);
+      return () => window.clearInterval(id);
+    }
+    const curNow = Math.max(now, Date.now());
+    if (allMatches.some((m) => !finished(m) && isLiveWindow(m, curNow))) {
+      setNow(curNow);
+      return undefined;
+    }
+    let nextWake = Infinity;
+    for (const m of allMatches) {
+      if (finished(m)) continue;
+      const ko = Date.parse(m.timeUtc || "");
+      if (!Number.isFinite(ko)) continue;
+      const openAt = ko - 30 * 60 * 1000;
+      if (openAt > curNow && openAt < nextWake) nextWake = openAt;
+    }
+    if (!Number.isFinite(nextWake)) return undefined;
+    const delay = Math.min(3_600_000, Math.max(1_000, nextWake - curNow));
+    const timer = window.setTimeout(() => setNow(Date.now()), delay);
+    return () => window.clearTimeout(timer);
+  }, [liveTileIds.length, allMatches, now]);
+  const liveScores = useLiveScores(liveTileIds, liveTileIds.length > 0);
+  // LP-10: merge MatchDetail's authoritative live state for the current match over batch liveScores
+  // so the active tile never lags behind or contradicts the hero scoreboard.
+  const liveByMatch = useMemo(() => {
+    if (!currentLive || currentLive.match !== match.id) return liveScores;
+    const batch = liveScores[match.id];
+    const batchGen = Number.isFinite(batch?.generation) ? batch.generation : null;
+    const curGen = Number.isFinite(currentLive?.generation) ? currentLive.generation : null;
+    const batchNewer = Boolean(
+      batch &&
+        (batchGen !== null && curGen !== null && batchGen !== curGen
+          ? batchGen > curGen
+          : (batch.revision ?? 0) > (currentLive.revision ?? 0)),
+    );
+    return { ...liveScores, [match.id]: batchNewer ? batch : currentLive };
+  }, [liveScores, currentLive, match.id]);
   const href = useMatchHref(league, season);
   const [open, setOpen] = useState(false);
   useEffect(() => setOpen(false), [match.id]);
@@ -616,10 +649,12 @@ export default function MatchHead({ match, competition, back, logo, actions }) {
       )}
       {position && (
         <Thread
-          groups={groups}
+          tiles={tiles}
           position={position}
           current={match.id}
           href={href}
+          liveByMatch={liveByMatch}
+          now={now}
         />
       )}
       {open && position && (
@@ -631,6 +666,8 @@ export default function MatchHead({ match, competition, back, logo, actions }) {
           currentGroup={position.group}
           href={href}
           onClose={() => setOpen(false)}
+          liveByMatch={liveByMatch}
+          now={now}
         />
       )}
     </div>

@@ -184,7 +184,8 @@ export function liveEvents(live, match, names = new Map()) {
       const side = sideOf(e.teamId, match);
       const goal = GOALS.has(e.type);
       if (goal && !e.cancelled && side) score[side]++;
-      const other = e.relatedPlayerName || (e.relatedPlayer ? names.get(e.relatedPlayer) || null : null);
+      const rawOther = e.relatedPlayerName || (e.relatedPlayer ? names.get(e.relatedPlayer) || null : null);
+      const other = typeof rawOther === "string" && e.type === "goal" ? rawOther.replace(/^\s*assist\s+by(?:\s+|$)/i, "").trim() || null : rawOther;
       const name = e.playerName || (e.player ? names.get(e.player) : null) || null;
       return {
         seq: e.seq,

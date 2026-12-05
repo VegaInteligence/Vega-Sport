@@ -39,8 +39,8 @@ async function query(table, match) {
   } while (start);
   return items;
 }
-const SCORE_PROJECTION =
-  "#m, #s, revision, generation, #min, minute_added, #p, home_score, away_score, kickoff_at, finished_at, updated_at, last_fresh_at, core_families, replaced_by, staging, key_retired, out_of_scope, expires_at";
+export const SCORE_PROJECTION =
+  "#m, #s, revision, generation, #min, minute_added, #p, home_score, away_score, home_red_cards, away_red_cards, kickoff_at, finished_at, updated_at, last_fresh_at, core_families, replaced_by, staging, key_retired, out_of_scope, expires_at";
 const SCORE_NAMES = { "#m": "match", "#s": "status", "#min": "minute", "#p": "period" };
 const VIEW_PREFIX = "backup#view#";
 const VIEW_TTL_SECONDS = 120;

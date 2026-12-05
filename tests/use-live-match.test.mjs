@@ -231,12 +231,14 @@ async function mountHook(liveClientStub, fn) {
       rootInstance.unmount();
     });
   };
+  liveClientStub?.clearLiveScoresCache?.();
   try {
     await fn({ render, unmount, getState: () => latest, states, clock, doc, view });
   } finally {
     await React.act(async () => {
       rootInstance.unmount();
     });
+    liveClientStub?.clearLiveScoresCache?.();
     globalThis.window = prev.window;
     globalThis.document = prev.document;
     globalThis.IS_REACT_ACT_ENVIRONMENT = prev.act;

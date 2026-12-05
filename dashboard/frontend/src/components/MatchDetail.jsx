@@ -16,7 +16,7 @@ import React, {
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useFootball } from "../hooks/FootballContext.jsx";
-import useLiveMatch from "../hooks/useLiveMatch.js";
+import { useLiveMatchState } from "../hooks/useLiveMatch.js";
 import { isLiveWindow } from "../services/live-client.js";
 import {
   Card,
@@ -438,9 +438,15 @@ export default function MatchDetail({ match }) {
   const [now, setNow] = useState(() => Date.now());
   const beforeKickoff = lineupsBeforeKickoff(match, now);
   const liveWindow = isLiveWindow(match, now);
-  // Live: the feed's minute and score until PitchAPI has the score, then core's.
-  const live = useLiveMatch(match.id, liveWindow);
+  // Live: the feed's minute and score until PitchAPI has the score, then core's (GH #399, LP-09: warm-seeded).
+  const { data: live, settling: liveSettling } = useLiveMatchState(match.id, liveWindow);
   const running = liveRunning(live);
+  const kickoffMs = Date.parse(match.timeUtc || "");
+  // On a cold load past kick-off while the initial /live/matches/{id} probe is in flight (~200 ms),
+  // avoid flashing MatchPreview and firing/aborting preview API reads before switching to Direct.
+  const liveProbePending = Boolean(
+    !live && liveSettling && liveWindow && beforeKickoff && Number.isFinite(kickoffMs) && now >= kickoffMs,
+  );
   const watchClock = beforeKickoff || liveWindow || running || requestedView === "lineups";
   const clockEvery = running ? 15_000 : LINEUPS_WATCH.every;
   useEffect(() => {
@@ -535,9 +541,11 @@ export default function MatchDetail({ match }) {
     ? liveState.label
     : match.status === "finished"
       ? t("common.finished")
-      : upcoming
-        ? t("calendar.upcoming")
-        : td("match.scoreCollected");
+      : liveProbePending
+        ? ""
+        : upcoming
+          ? t("calendar.upcoming")
+          : td("match.scoreCollected");
   const time =
     match.timeUtc && !Number.isNaN(Date.parse(match.timeUtc))
       ? formatClock(match.timeUtc, locale)
@@ -558,7 +566,8 @@ export default function MatchDetail({ match }) {
   // Each team in its crest's colour, blue and violet without one (hugo, 25 Nov; § 64).
   const teamColours = useCrestColours(match.home, match.away);
   // Before the kick-off, each side's place in the competition and the time left (§ 81.2).
-  const table = useCompetitionTable(match, upcoming);
+  // Deferred while the brief cold live probe is pending so a live match never fires a wasted standings call.
+  const table = useCompetitionTable(match, upcoming && !liveProbePending);
   const standing = (team) => {
     const row = upcoming ? tableRow(table, team.id) : null;
     return row ? ` · ${formatOrdinal(row.position, lang) || place(row.position)} · ${number(row.points)} ${t("common.pts")}` : "";
@@ -569,6 +578,7 @@ export default function MatchDetail({ match }) {
       <MatchNav
         match={match}
         competition={competition}
+        currentLive={live}
         back={
           calendarBack ? (
             <BackLink href={calendarBack} className="match-head-back" prefix={<Icon name="back" />} label={t("nav.calendar")} />
@@ -722,11 +732,11 @@ export default function MatchDetail({ match }) {
             ))}
           </div>
         ) : (
-          upcoming ? (
+          upcoming && !liveProbePending ? (
             <Suspense fallback={null}>
               <PreviewStrip match={match} />
             </Suspense>
-          ) : running || inPlayNoCore ? null : (
+          ) : running || inPlayNoCore || liveProbePending ? null : (
             <MatchKpis match={match} />
           )
         )}
@@ -805,7 +815,13 @@ export default function MatchDetail({ match }) {
             }
           >
             {/* Before the kick-off the preview (§ 81); from it, the absents are in « Compositions » (§ 79.7). */}
-            {upcoming ? <MatchPreview match={match} /> : <MatchContext match={match} />}
+            {liveProbePending ? (
+              <Skeleton data-page-loading="" label={td("match.loadingContext")} />
+            ) : upcoming ? (
+              <MatchPreview match={match} />
+            ) : (
+              <MatchContext match={match} />
+            )}
           </Suspense>
         )}
         {view === "standings" && <MatchTable match={match} />}

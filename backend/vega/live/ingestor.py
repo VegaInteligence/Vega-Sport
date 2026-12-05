@@ -76,7 +76,7 @@ PLAYER_POS_TTL = 900.0  # 15 minutes
 PLAYER_NEG_TTL = 120.0  # 2 minutes
 DB_RECONNECT_MAX_SECONDS = 600.0
 
-STATE_FIELDS = ("status", "minute", "minute_added", "period", "home_score", "away_score")
+STATE_FIELDS = ("status", "minute", "minute_added", "period", "home_score", "away_score", "home_red_cards", "away_red_cards")
 EVENT_FIELDS = ("event_type", "minute", "minute_added", "period", "team_id", "player_id", "related_player_id", "player_name", "related_player_name", "is_cancelled")
 PUBLIC_EVENT_FIELDS = ("seq", "revision", "event_type", "minute", "minute_added", "period", "team_id", "player_id", "related_player_id", "player_name", "related_player_name", "is_cancelled")
 PUBLIC_STAT_FIELDS = ("team_id", "revision", *TEAM_STATS)
@@ -1299,6 +1299,8 @@ class Ingestor:
                                     "period": state.get("period"),
                                     "home_score": state.get("home_score"),
                                     "away_score": state.get("away_score"),
+                                    "home_red_cards": state.get("home_red_cards"),
+                                    "away_red_cards": state.get("away_red_cards"),
                                     "finished_at": state.get("finished_at"),
                                 },
                             }],
@@ -2712,6 +2714,63 @@ class Ingestor:
             if any(existing_vals.get(k) != v for k, v in merged.items()):
                 stats.append({"match": match, "team_id": team, "generation": gen, **merged, "expires_at": state["expires_at"]})
 
+        # LP-01: Track active non-cancelled red cards per side on StateTable + AppSync WS so
+        # score-only consumers (/live/scores) compute exact in-play win probabilities without N+1 detail calls.
+        if eff_status == "scheduled":
+            eff_home_reds = None
+            eff_away_reds = None
+        else:
+            # Keep ALL generation events (including removed/cancelled tombstones from prior frames) so
+            # disappearance reconciliation on PitchAPI (explicit_cancellations=False) knows a side's red
+            # card was retracted even on subsequent frames and never re-inflates from stale stats.red_cards.
+            raw_gen_events = (
+                [e for e in self._get_events(match) if int(e.get("generation", 0) or 0) == gen]
+                if not was_staging
+                else []
+            )
+            all_gen_ev_map = {e["seq"]: e for e in raw_gen_events}
+            for e in committed_events:
+                all_gen_ev_map[e["seq"]] = e
+            for e in events:
+                all_gen_ev_map[e["seq"]] = e
+            eff_st_map = {tid: dict(st) for tid, st in current_stats.items()}
+            for st in stats:
+                eff_st_map[st["team_id"]] = st
+
+            def _side_reds(team_id):
+                if not team_id:
+                    return 0
+                active_reds = 0
+                retracted_reds = 0
+                penalty_reds = 0
+                for e in all_gen_ev_map.values():
+                    if e.get("event_type") != "red_card" or e.get("team_id") != team_id:
+                        continue
+                    removed_or_cancelled = bool(e.get("removed") or e.get("is_cancelled"))
+                    if e.get("period") == "penalties":
+                        if not removed_or_cancelled:
+                            penalty_reds += 1
+                        continue
+                    if removed_or_cancelled:
+                        retracted_reds += 1
+                    else:
+                        active_reds += 1
+                # If any non-penalty red card for this side was explicitly cancelled OR soft-removed
+                # (VAR overturn via disappearance reconciliation), active events are strictly authoritative.
+                if retracted_reds > 0:
+                    return min(11, active_reds)
+                stat_val = eff_st_map.get(team_id, {}).get("red_cards")
+                if isinstance(stat_val, int) and not isinstance(stat_val, bool) and stat_val >= 0:
+                    return min(11, max(active_reds, max(0, stat_val - penalty_reds)))
+                return min(11, active_reds)
+
+            eff_home_reds = _side_reds(teams.get("home"))
+            eff_away_reds = _side_reds(teams.get("away"))
+
+        fresh["home_red_cards"] = eff_home_reds
+        fresh["away_red_cards"] = eff_away_reds
+        state_changed = any(state.get(f) != v for f, v in fresh.items())
+
         # If state was previously interrupted in staging=True, ALWAYS rebuild cleanly in a brand-new generation > staging_generation!
         if not (state_changed or events or stats or finalized_changed or was_staging):
             # Fenced non-revision-bumping watermark write (Fable P1-2, Astra P1-07, PL-51, R1-P1-6)!
@@ -3177,6 +3236,8 @@ class Ingestor:
                         "period": state.get("period"),
                         "home_score": state.get("home_score"),
                         "away_score": state.get("away_score"),
+                        "home_red_cards": state.get("home_red_cards"),
+                        "away_red_cards": state.get("away_red_cards"),
                         "finished_at": state.get("finished_at"),
                     }
                 self._publish_with_aliases(state, [payload])
