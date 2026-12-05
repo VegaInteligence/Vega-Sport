@@ -55,7 +55,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
-from math import isfinite, log
+from math import isfinite, log, sqrt
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -310,7 +310,62 @@ def _row_day(value):
     return None
 
 
-def add_odds(data, files):
+def shin_devig(prices, tol=1e-12, max_iter=100):
+    """Shin (1993) insider-trading devigging for 2-way or 3-way decimal odds.
+    Solves sum_i p_i(z) = 1 for insider share z in [0, 1) via monotone bisection,
+    correcting favourite-longshot bias relative to naive proportional normalization."""
+    if not prices or any(p is None or not isfinite(p) or p <= 1.0 for p in prices):
+        raise ValueError(f"invalid decimal odds: {prices!r}")
+    inv = [1.0 / float(p) for p in prices]
+    overround = sum(inv)
+    if overround <= 1.0 + 1e-12:
+        return [q / overround for q in inv]
+
+    def probs_at(z):
+        out = []
+        for q in inv:
+            disc = max(0.0, z * z + 4.0 * (1.0 - z) * (q * q) / overround)
+            out.append((sqrt(disc) - z) / (2.0 * (1.0 - z)))
+        return out
+
+    lo, hi = 0.0, 1.0 - 1e-9
+    for _ in range(max_iter):
+        mid = 0.5 * (lo + hi)
+        s = sum(probs_at(mid))
+        if abs(s - 1.0) <= tol:
+            lo = hi = mid
+            break
+        if s > 1.0:
+            lo = mid
+        else:
+            hi = mid
+    p = probs_at(0.5 * (lo + hi))
+    total = sum(p)
+    return [x / total for x in p]
+
+
+def weighted_market_probs(bookmaker_quotes, method="shin"):
+    """Inverse-margin weighted consensus probabilities across multiple bookmaker decimal odds."""
+    weighted = None
+    w_sum = 0.0
+    for prices in bookmaker_quotes:
+        if not prices or any(p is None or not isfinite(p) or p <= 1.0 for p in prices):
+            continue
+        overround = sum(1.0 / float(p) for p in prices)
+        margin = max(overround - 1.0, 0.005)
+        w = 1.0 / margin
+        probs = shin_devig(prices) if method == "shin" else [(1.0 / float(p)) / overround for p in prices]
+        if weighted is None:
+            weighted = [0.0] * len(probs)
+        for i, v in enumerate(probs):
+            weighted[i] += w * v
+        w_sum += w
+    if not weighted or w_sum <= 0.0:
+        return None
+    return [v / w_sum for v in weighted]
+
+
+def add_odds(data, files, devig="proportional"):
     """The input with the closing average of the rows that name one of its matches. `files`: [(name, bytes)]."""
     validate(data)
     source, prices = [], {}
@@ -331,17 +386,26 @@ def add_odds(data, files):
     for key, match in links.items():
         trio, over, under = prices[key]
         if all(trio):
-            inverse = [1 / price for price in trio]
-            markets[match] = {"home": inverse[0] / sum(inverse), "draw": inverse[1] / sum(inverse), "away": inverse[2] / sum(inverse)}
+            if devig == "shin":
+                p = shin_devig(trio)
+            else:
+                inverse = [1 / price for price in trio]
+                p = [x / sum(inverse) for x in inverse]
+            markets[match] = {"home": p[0], "draw": p[1], "away": p[2]}
             if over and under:
-                markets[match]["over25"] = (1 / over) / (1 / over + 1 / under)
+                if devig == "shin":
+                    markets[match]["over25"] = shin_devig([over, under])[0]
+                else:
+                    markets[match]["over25"] = (1 / over) / (1 / over + 1 / under)
     # A match these files do not name keeps the price an earlier run gave it.
     matches = [{**m, "market": markets[m["match"]]} if m["match"] in markets else m for m in data["matches"]]
     earlier = data["provenance"].get("odds") or {}
     provenance = {**data["provenance"],
                   "odds": {"rows": earlier.get("rows", 0) + len(source), "linked": earlier.get("linked", 0) + len(links),
-                           "unlinked": earlier.get("unlinked", 0) + len(source) - len(links), "priced": sum(1 for m in matches if "market" in m)},
-                  "odds_columns": "AvgCH, AvgCD, AvgCA (closing average, margin taken out), AvgC>2.5, AvgC<2.5",
+                           "unlinked": earlier.get("unlinked", 0) + len(source) - len(links), "priced": sum(1 for m in matches if "market" in m),
+                           **({"devig": devig} if devig != "proportional" else {})},
+                  "odds_columns": "AvgCH, AvgCD, AvgCA (closing average, margin taken out), AvgC>2.5, AvgC<2.5" if devig == "proportional"
+                                  else f"AvgCH, AvgCD, AvgCA (closing average, {devig} devig), AvgC>2.5, AvgC<2.5",
                   "odds_files": [*(data["provenance"].get("odds_files") or []),
                                  *({"name": Path(name).name, "sha256": hashlib.sha256(body).hexdigest()} for name, body in files)]}
     return {"schema": SCHEMA, "provenance": provenance, "matches": matches}

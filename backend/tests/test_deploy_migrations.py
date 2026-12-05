@@ -126,7 +126,9 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # GH #401 / VI-209 (P0-1): core.opta_position_id() helper and agg.performance_values agg.match_zeros alignment.
          "203_p0_provider_contract.sql",
          # GH #402 / VI-210 (P0-2): Opta clock/second_yellow inplay events, non-negative home_weight_v2, historical club_squad, finished/penalties view guards.
-         "204_p0_match_engine_and_sql.sql"]
+         "204_p0_match_engine_and_sql.sql",
+         # GH #125 / VI-66: Score Vega v10 and Award v2 additive columns, core.competition_prestige, updated api views.
+         "205_score_v10_and_award_v2.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603
@@ -298,7 +300,7 @@ class DeploymentMigrationsTest(unittest.TestCase):
                                      WHERE table_schema = 'api' AND table_name = 'player_levels' ORDER BY ordinal_position""").fetchall()]
         self.assertEqual(served, ["season", "season_id", "player_key", "player_id", "name", "image_url", "team_id", "team", "team_image_url", "position",
                                   "universe", "eligible", "linked", "minutes", "level", "own", "blocks", "starts", "club", "start_share", "club_level",
-                                  "score", "rank", "position_rank", "version", "computed_at", "reference_season", "measured"])
+                                  "score", "rank", "position_rank", "version", "computed_at", "reference_season", "measured", "league_level", "dominance"])
         # A row written as the worker in service writes it during the deployment (no flag): it reads measured.
         player = 9701
         with self.db.transaction(force_rollback=True):
