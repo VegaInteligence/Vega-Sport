@@ -3421,7 +3421,7 @@ class Ingestor:
             self._states_cache[match] = dict(state)
             if (families_changed or should_complete or core_settled_status or core_score_corrected or core_penalty_corrected or core_reason_changed) and not self._should_stop():
                 payload = {"match": match, "revision": revision, "families": families}
-                if core_settled_status or core_score_corrected or core_penalty_corrected or core_reason_changed or (should_complete and state.get("status") == "abandoned"):
+                if core_settled_status or core_penalty_corrected or core_reason_changed or (should_complete and state.get("status") == "abandoned"):
                     payload["state"] = _public_state(state)
                 self._publish_with_aliases(state, [payload])
 

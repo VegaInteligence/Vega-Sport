@@ -29,7 +29,7 @@ import { editionArtworkFields } from "../edition-artwork.mjs";
 import { scorersBy, withScorers } from "../international-goals.mjs";
 
 const LEAGUE = /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/,
-  YEAR = /^(?=.*\d{4})[A-Za-z0-9](?:[A-Za-z0-9/_ '.-]{0,62}[A-Za-z0-9])?$/;
+  YEAR = /^(?:\d{4}(?:[/-]\d{4})?(?: +[A-Za-z][A-Za-z0-9'/ -]{0,60})?|[A-Za-z][A-Za-z0-9_' -]{0,40}\d{4}(?:[/-]\d{4})?)$/;
 const iso = (v) => (v instanceof Date ? v.toISOString() : v ?? null);
 const isoTs = (v) => (v == null ? null : v instanceof Date ? v.toISOString() : new Date(v).toISOString());
 const pair = (a, b) => (a != null && b != null ? [a, b] : null);

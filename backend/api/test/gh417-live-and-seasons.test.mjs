@@ -97,7 +97,7 @@ test("R1: Read API season validators accept native international & hyphenated la
     "2026 Canada-Mexico-United States",
     "Intl_Friendlies_2026",
   ];
-  const badLabels = ["bad", "2026; DROP TABLE", "   ", "2026/2027\nfoo"];
+  const badLabels = ["bad", "2025-26", "2026; DROP TABLE", "   ", "2026/2027\nfoo"];
 
   const noopRead = async (sql) => {
     if (sql.includes("api.editions")) return [{ editions: [], total_matches: 0 }];

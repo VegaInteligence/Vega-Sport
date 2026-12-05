@@ -28,8 +28,8 @@ const MATCH = /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/,
   LEAGUE = /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/,
   TEAM = /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/,
   // Accept canonical seasons (2025, 2025/2026) and bounded native edition labels emitted by the API
-  // (e.g. "2025 Morocco", "2023 Cote d'Ivoire", "Intl_Friendlies_2026", "2026-2027") — GH #417 R1.
-  SEASON = /^(?=.*\d{4})[A-Za-z0-9](?:[A-Za-z0-9/_ '.-]{0,62}[A-Za-z0-9])?$/;
+  // (e.g. "2025 Morocco", "2023 Cote d'Ivoire", "Intl_Friendlies_2026", "2026-2027") while rejecting truncated years like "2025-26" — GH #417 R1.
+  SEASON = /^(?:\d{4}(?:[/-]\d{4})?(?: +[A-Za-z][A-Za-z0-9'/ -]{0,60})?|[A-Za-z][A-Za-z0-9_' -]{0,40}\d{4}(?:[/-]\d{4})?)$/;
 const PAGE_TTL = 120;
 const FINISHED_STABLE_MS = 48 * 3600 * 1000;
 
