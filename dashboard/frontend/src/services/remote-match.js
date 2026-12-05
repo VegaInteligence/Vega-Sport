@@ -11,7 +11,11 @@ export async function loadRemoteMatch(id, client, readArchive, options = {}) {
       "/api/matches/" + encodeURIComponent(id) + "/summary",
       options,
     );
-    if (summary?.data?.match) return summary.data.match;
+    if (summary?.data?.match) {
+      return summary.data.state === "pending"
+        ? { ...summary.data.match, summaryState: "pending" }
+        : summary.data.match;
+    }
   } catch (error) {
     if (!unsupported(error)) throw error;
     // Older services can still resolve the established compatibility routes.

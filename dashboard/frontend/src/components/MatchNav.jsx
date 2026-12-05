@@ -546,7 +546,29 @@ export default function MatchHead({ match, competition, back, logo, actions, cur
     };
   }, [needsRecovery, league, season]);
   const navData = resource.value || fallback;
-  const groups = useMemo(() => navRounds(navData), [navData]);
+  const groups = useMemo(() => {
+    const built = navRounds(navData);
+    // Keep the active match's tile & picker row in sync with MatchDetail's authoritative summary
+    // (e.g. after live-to-core handoff while /api/fixtures/season still holds the cached pre-handoff fixture).
+    if (!match?.id || (!finished(match) && !played(match))) return built;
+    let changed = false;
+    const synced = built.map((group) => {
+      if (!group.matches.some((m) => m.id === match.id)) return group;
+      const matches = group.matches.map((m) => {
+        if (m.id !== match.id) return m;
+        if (finished(m) && played(m)) return m;
+        changed = true;
+        return {
+          ...m,
+          status: match.status || m.status,
+          home: { ...m.home, score: match.home?.score ?? m.home.score },
+          away: { ...m.away, score: match.away?.score ?? m.away.score },
+        };
+      });
+      return { ...group, matches };
+    });
+    return changed ? synced : built;
+  }, [navData, match]);
   const position = useMemo(
     () => navPosition(groups, match.id),
     [groups, match.id],
