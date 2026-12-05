@@ -43,7 +43,7 @@ export async function loadMatchNav(f, { league, season }, { signal } = {}) {
       ? cached.matches
       : await completeFixtures(
           { league, season },
-          { signal, manifest: f.manifest },
+          { signal, manifest: f.manifest, nav: true },
         )
   ).filter((row) => row?.id);
   const matches = rows.map(navMatch);

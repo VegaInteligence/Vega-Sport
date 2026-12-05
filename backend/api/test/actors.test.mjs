@@ -87,7 +87,8 @@ test("a league's season: every match once, as each club's summary read gives it"
   assert.equal(finished.pagination.total, done.length);
   for (const m of finished.data.matches) assert.deepEqual(matches.get(m.id), m);
   assert.equal((await get(`/api/read/league?${league}&played=0`)).response.status, 400);
-  assert.equal((await get("/api/read/club?season=2025/2026&leagues=all&team=t_aaaaa1&played=1")).response.status, 400);
+  assert.equal((await get("/api/read/club?season=2025/2026&leagues=all&team=t_aaaaa1&played=1")).response.status, 200);
+  assert.equal((await get("/api/read/player?season=2025/2026&leagues=all&player=p_aaaab1&played=1")).response.status, 400);
   // One competition, in the summary detail, without player rows.
   for (const query of ["season=2025/2026&detail=summary", "season=2025/2026&league=l_3FJFUl", `${league}&include=shots`, `${league}&leagues=all`, `${league}&team=t_aaaaa1`])
     assert.equal((await get(`/api/read/league?${query}`)).response.status, 400, query);

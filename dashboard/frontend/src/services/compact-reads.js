@@ -91,6 +91,8 @@ export function playerReadParams(
     page = 1,
     limit = 20,
     cohort = false,
+    minTotalMinutes = null,
+    teams = null,
   } = {},
 ) {
   const filters = f.filters,
@@ -101,16 +103,33 @@ export function playerReadParams(
   // no publication: the API validates the answer by what it is made from, and whoever
   // holds it (this browser, the distribution) keeps it until that changes. Named by the
   // publication, it was read again every five minutes: 5 MB that had not changed.
+  const generation = compactGeneration(f.manifest);
   const profiles = cohort && f.manifest?.capabilities?.playerProfiles === true;
+  const versionedDirectory =
+    !cohort &&
+    !isExplicitPublication(generation) &&
+    f.manifest?.capabilities?.versionedReads?.players === true;
+  const supportsCohortFilters =
+    cohort && f.manifest?.capabilities?.playerCohortFilters === true;
+  const cleanTeams =
+    supportsCohortFilters && Array.isArray(teams) && teams.length > 0 && teams.length <= 60
+      ? [...new Set(teams)].sort().join(",")
+      : undefined;
+  const cleanMinTotalMinutes =
+    supportsCohortFilters && Number.isFinite(minTotalMinutes) && minTotalMinutes > 0
+      ? Math.floor(minTotalMinutes)
+      : undefined;
   return {
     season: f.season,
     leagues: compactScope(
       directoryScopeIds(f.manifest, f.season, f.focus, filters),
     ),
-    generation: profiles ? undefined : compactGeneration(f.manifest),
+    generation: profiles || versionedDirectory ? undefined : generation,
     ...(profiles ? { detail: "profile" } : {}),
     q: cohort ? "" : filters.query,
     minutes: cohort ? 0 : filters.minutes,
+    ...(cleanMinTotalMinutes ? { minTotalMinutes: cleanMinTotalMinutes } : {}),
+    ...(cleanTeams ? { teams: cleanTeams } : {}),
     basis: cohort ? "total" : filters.basis,
     match: filters.match !== "all" ? filters.match : "",
     ...advancedQuery(advanced),
@@ -317,8 +336,12 @@ export async function readCompactPages(
     version,
     expectedPages,
     expectedTotal;
+  const isClubPreview =
+    kind === "club" &&
+    params.detail === "preview" &&
+    !/shots/.test(params.include || "");
   const limit =
-    /(?:appearances|shots)/.test(params.include || "") ||
+    (!isClubPreview && /(?:appearances|shots)/.test(params.include || "")) ||
     (kind === "player" && params.detail !== "summary")
       ? 25
       : params.limit || 100;

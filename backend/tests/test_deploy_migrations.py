@@ -120,7 +120,9 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          "200_cup_match_details.sql",
          # GH #374 / VI-197 (GH374-5): covering indexes on agg.* + lean cold-cache home read views
          # (home_match_dates, home_window_matches, home_team_names, home_team_profiles, home_weekly_grades).
-         "201_home_read_ultra.sql"]
+         "201_home_read_ultra.sql",
+         # GH #394 / VI-207 (SP-1): matches_revision_idx on core.matches(revision DESC) and vega_calc grant on ops.daily_steps.
+         "202_speed_and_worker_fixes.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603

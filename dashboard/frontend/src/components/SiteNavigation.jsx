@@ -335,7 +335,6 @@ export function HeaderMenus({ path, href }) {
             className="nav-button"
             aria-current={active === section.key ? "page" : undefined}
             href={href(section.path)}
-            prefetch={section.path === "/" ? false : undefined}
             onPointerEnter={(event) => {
               glideTo(section.key)(event);
               if (event.pointerType !== "mouse") return;

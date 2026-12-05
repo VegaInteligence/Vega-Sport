@@ -54,6 +54,18 @@ export const EDITIONS_SQL = `SELECT (SELECT k.season_id FROM api.season_keys k W
 const EDITIONS_CACHE = new WeakMap();
 const ID_CACHE_TTL_MS = 60_000;
 const ID_CACHE_MAX = 2000;
+export function rememberEditions(read, scope, result, { now = Date.now } = {}) {
+  if (result?.seasonId == null) return;
+  let cache = EDITIONS_CACHE.get(read);
+  if (!cache) {
+    cache = new Map();
+    EDITIONS_CACHE.set(read, cache);
+  }
+  const key = `${scope.season}|${scope.leagueIds === null ? "*" : scope.leagueIds.join(",")}`;
+  if (cache.size >= ID_CACHE_MAX) cache.delete(cache.keys().next().value);
+  cache.set(key, { value: { seasonId: result.seasonId, ids: [...result.ids] }, expires: now() + ID_CACHE_TTL_MS });
+}
+
 export async function resolveEditions(read, scope, { now = Date.now } = {}) {
   let cache = EDITIONS_CACHE.get(read);
   if (!cache) {
@@ -66,10 +78,7 @@ export async function resolveEditions(read, scope, { now = Date.now } = {}) {
   if (hit && hit.expires > ts) return { seasonId: hit.value.seasonId, ids: [...hit.value.ids] };
   const [row] = await read(EDITIONS_SQL, [scope.season, scope.leagueIds]);
   const result = { seasonId: row?.season_id ?? null, ids: (row?.ids || []).map(Number) };
-  if (result.seasonId !== null) {
-    if (cache.size >= ID_CACHE_MAX) cache.delete(cache.keys().next().value);
-    cache.set(key, { value: { seasonId: result.seasonId, ids: [...result.ids] }, expires: ts + ID_CACHE_TTL_MS });
-  }
+  rememberEditions(read, scope, result, { now: () => ts });
   return result;
 }
 

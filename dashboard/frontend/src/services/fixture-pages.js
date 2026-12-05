@@ -68,6 +68,23 @@ const seasons = createResourceCache({ maxEntries: 24 });
 const SEASON_UNSERVED = Symbol("season read unserved");
 const otherPublication = () => Object.assign(new Error(PUBLICATION_UNAVAILABLE), { code: "PUBLICATION_CHANGED" });
 
+// Edition-versioned compact nav season read (GH #394 SP-5): omits generation= so
+// CloudFront & browsers reuse 304s across unrelated global publication bumps.
+async function readSeasonNav(league, season, signal) {
+  const response = await publicApiFetch(
+    apiUrl("/api/fixtures/season?" + new URLSearchParams({ league, season, detail: "nav" })),
+    { signal },
+  );
+  if ([400, 404, 405, 413, 501].includes(response.status)) return SEASON_UNSERVED;
+  if (response.status === 409) throw otherPublication();
+  if (!response.ok)
+    throw new Error("Données indisponibles (HTTP " + response.status + ").");
+  const body = await response.json();
+  if (!Array.isArray(body?.data?.matches))
+    throw new Error("Page de rencontres invalide.");
+  return [body.data];
+}
+
 // Pinned to the manifest's publication (GH129-i): the API refuses another (409), and an answer of another generation
 // (an edge holding an older one) is never kept under the one asked.
 async function readSeason(league, season, generation, signal) {
@@ -96,7 +113,7 @@ async function readSeason(league, season, generation, signal) {
  * its manifest, whose N+1 its next reads name. A publication the link asks for (?v=N) is shown or fails: no re-read. */
 export async function completeFixtures(
   { day, league, season },
-  { signal, manifest } = {},
+  { signal, manifest, nav = false } = {},
 ) {
   const filters = day
     ? { from: day, to: day, status: "all" }
@@ -112,7 +129,30 @@ export async function completeFixtures(
     notifyPublicationChanged();
   };
   let pages = null;
-  if (!day && league && season && held && manifest.capabilities?.seasonFixtures === true) {
+  if (
+    nav &&
+    !day &&
+    league &&
+    season &&
+    !isExplicitPublication(held) &&
+    manifest?.capabilities?.navSeasonFixtures === true
+  ) {
+    const navKey = `season-fixtures-nav:${held || ""}:${league}:${season}`;
+    try {
+      const read = await seasons.read(
+        navKey,
+        ({ signal: shared }) => readSeasonNav(league, season, shared),
+        { signal },
+      );
+      if (read !== SEASON_UNSERVED) pages = read;
+      else seasons.forget(navKey);
+    } catch (error) {
+      if (error?.code !== "PUBLICATION_CHANGED") throw error;
+      seasons.forget(navKey);
+      tell();
+    }
+  }
+  if (!pages && !day && league && season && held && manifest.capabilities?.seasonFixtures === true) {
     const key = `season-fixtures:${held}:${league}:${season}`;
     try {
       const read = await seasons.read(key, ({ signal: shared }) => readSeason(league, season, held, shared), { signal });

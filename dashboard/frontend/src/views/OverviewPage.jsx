@@ -387,7 +387,10 @@ function CompactOverview() {
     summary = useCompactRead(
       "home",
       versionedHome ? { ...common, versioned: 1 } : common,
-      { clock: Math.floor(now / 300_000), refreshManifest: f.refreshManifest },
+      {
+        clock: versionedHome ? parisDay(now) : Math.floor(now / 300_000),
+        refreshManifest: f.refreshManifest,
+      },
     ),
     personal = useCompactRead(
       "home-favourites",
@@ -398,6 +401,16 @@ function CompactOverview() {
         refreshManifest: f.refreshManifest,
       },
     );
+  // Keep SSR hydration key stable on parisDay(now), while letting an open visible tab
+  // revalidate via cheap conditional 304s at intraday kickoff / horizon boundaries.
+  const revalidateHome = summary.revalidate;
+  useEffect(() => {
+    if (!versionedHome || archived || !revalidateHome) return undefined;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "hidden") revalidateHome().catch(() => {});
+    }, 300_000);
+    return () => window.clearInterval(timer);
+  }, [versionedHome, archived, revalidateHome]);
   // The visitor's country: a common read per country (same for every visitor of it), today's window
   // only. Its matches enter the existing cards (home-priority.js); no card of its own.
   const local = useCompactRead(
@@ -411,7 +424,7 @@ function CompactOverview() {
     {
       enabled:
         Boolean(country) && !archived && supportsCompactRead(f.manifest, "home-local"),
-      clock: Math.floor(now / 300_000),
+      clock: versionedLocal ? parisDay(now) : Math.floor(now / 300_000),
       refreshManifest: f.refreshManifest,
     },
   );

@@ -77,6 +77,8 @@ SUITES = {
     "VEGA_V2_PANNA_S1_TEST_DSN": "vega_v2_panna_s1_test",
     # Native PannaData A+B+C+D multi-provider E2E suite (test_pannadata_native_e2e.py, backend/vega/panna/FAILURE_MODES.md).
     "VEGA_V2_PANNADATA_E2E_DSN": "vega_v2_pannadata_e2e",
+    # Global speed pass DB & worker suite (test_gh394_speed_and_worker.py, docs/FAILURE_MODES_GH394_SPEED.md).
+    "VEGA_V2_SPEED_TEST_DSN": "vega_v2_speed_test",
 }
 
 

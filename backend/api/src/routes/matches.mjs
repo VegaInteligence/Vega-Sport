@@ -22,6 +22,7 @@
 import { editionArtworkFields } from "../edition-artwork.mjs";
 import { createHash } from "node:crypto";
 import { matchesEtag, reject, send, validateParams } from "../http.mjs";
+import { editionsVersion, versionGate, versionParam } from "../publication.mjs";
 
 const MATCH = /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/,
   LEAGUE = /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/,
@@ -225,33 +226,93 @@ const changed = () => reject(409, "La publication a changé. Rechargez la saison
 const tooLarge = () => reject(413, `Plus de ${SEASON_FIXTURES_MAX} rencontres : lisez /api/fixtures par pages.`, "SEASON_TOO_LARGE");
 // The refusal send() gives a GET whose answer passes its bytes (http.mjs), word for word.
 const tooHeavy = (req) => send(req, { error: { code: "PAGE_TOO_LARGE", message: "Réduisez la taille de page.", retry: false } }, 413);
+const NAV_FIXTURE_COLUMNS = `f.id,f.season,f.native_season,f.day,f.time_utc,f.status,f.round_name,f.has_playoff,
+ f.home_team_id,f.home_name,f.home_image_url,f.away_team_id,f.away_name,f.away_image_url,
+ f.score_home,f.score_away,f.score_penalty_home,f.score_penalty_away`;
+const NAV_SHAPE = "fixtures-season-nav-1";
+
+function navFixture(row) {
+  return {
+    id: row.id,
+    season: row.native_season ?? row.season,
+    date: row.day,
+    time_utc: row.time_utc,
+    status: row.status,
+    round_name: row.round_name,
+    has_playoff: row.has_playoff,
+    home_team: { id: row.home_team_id, name: row.home_name, image_url: row.home_image_url },
+    away_team: { id: row.away_team_id, name: row.away_name, image_url: row.away_image_url },
+    score_home: row.score_home,
+    score_away: row.score_away,
+    score_penalty_home: row.score_penalty_home,
+    score_penalty_away: row.score_penalty_away,
+  };
+}
+
 // The season's fixtures, as /api/fixtures selects them for one league and season.
 const SEASON_SELECTION = `f.competition_season_id=ANY(ARRAY(SELECT e.competition_season_id FROM api.edition_keys e WHERE e.league_id=$1)) AND f.league_id=$1
  AND (f.season=$2 OR f.native_season=$2)`;
-export async function seasonFixtures(req, p, read) {
-  validateParams(p, ["league", "season", "generation"]);
+export async function seasonFixtures(req, p, read, clock = Date.now) {
+  validateParams(p, ["league", "season", "generation", "detail", "v"]);
   const league = p.get("league"),
     season = p.get("season"),
-    pinned = p.get("generation");
+    pinned = p.get("generation"),
+    detail = p.get("detail") || "full";
   if (!LEAGUE.test(league || "") || !SEASON.test(season || "")) reject(400, "Filtres invalides.");
+  if (!["full", "nav"].includes(detail)) reject(400, "Détail invalide.");
   if (pinned !== null && !/^\d{1,18}$/.test(pinned)) reject(400, "Filtres invalides.");
+  if (detail !== "nav" && p.has("v")) reject(400, "Filtres invalides.");
+  const isNav = detail === "nav";
+  // Edition-versioned 304 fast-path for detail=nav (GH #394 SP-5): matches the exact
+  // season OR native_label editions selected by SEASON_SELECTION in 1 statement.
+  let gate = null;
+  if (isNav && versionParam(p)) {
+    const [vRow] = await read(
+      `SELECT coalesce(json_agg(json_build_array(e.competition_season_id,coalesce(v.version,0),e.retrieved_at,e.match_count,
+          e.finished_count,e.collected_count,e.team_count) ORDER BY e.competition_season_id),'[]'::json) AS editions,
+        coalesce(sum(e.match_count),0)::int AS total_matches
+       FROM api.editions e
+       LEFT JOIN api.versions v ON v.resource_kind='competition_season' AND v.resource_id=e.competition_season_id
+       WHERE e.league_id=$1 AND (e.season=$2 OR e.native_label=$2)`,
+      [league, season],
+    );
+    const version = createHash("sha256")
+      .update(JSON.stringify([NAV_SHAPE, league, season, vRow?.editions ?? [], Math.floor(clock() / 86_400_000)]))
+      .digest("hex")
+      .slice(0, 16);
+    gate = versionGate(req, p, version, { ttl: PAGE_TTL, stale: { revalidate: 300, error: 3600 } });
+    // HEAD never skips the 1,000-fixture / 4 MiB checks (GH129-l/o); conditional GET skips only when <= SEASON_FIXTURES_MAX.
+    if (gate.unchanged && req.method !== "HEAD" && Number(vRow?.total_matches || 0) <= SEASON_FIXTURES_MAX) {
+      return gate.unchanged;
+    }
+  }
   // A HEAD and a conditional GET answer as the GET (GH129-l, GH129-o): its two limits, the fixtures (more than 1 000)
   // and the answer's bytes (more than 4 MiB), are the same 413 no-store for them, never a 200 an edge would keep nor a
   // 304. The bytes are known only from the answer: they read the season, rows included, as the GET does (a
   // revalidation costs the GET's statement).
-  const rows = `SELECT ${FIXTURE_COLUMNS},${FORECAST_COLUMN} FROM api.fixtures f
+  const cols = isNav ? NAV_FIXTURE_COLUMNS : `${FIXTURE_COLUMNS},${FORECAST_COLUMN}`;
+  const rows = `SELECT ${cols} FROM api.fixtures f
  WHERE ${SEASON_SELECTION}
  ORDER BY f.day ASC NULLS LAST,f.id ASC LIMIT ${SEASON_FIXTURES_MAX + 1}`;
   const [r] = await read(`SELECT g.*,(SELECT coalesce(json_agg(r),'[]'::json) FROM (${rows}) r) AS rows FROM (${publication}) g`, [league, season]);
   if (!r) reject(503, "Publication indisponible.");
   if (pinned !== null && r.version !== pinned) changed();
   if (r.rows.length > SEASON_FIXTURES_MAX) tooLarge();
-  const answer = { data: { matches: r.rows.map(fixture) }, meta: { generation: r.version, count: r.rows.length } };
+  const mapper = isNav ? navFixture : fixture;
+  const answer = {
+    data: { matches: r.rows.map(mapper) },
+    meta: { generation: r.version, count: r.rows.length, ...(gate && { version: gate.version }) },
+  };
   // send() answers a HEAD or a validator it matches before it measures a body: measured here for them. A GET is
   // measured by send() itself, once.
   if ((req.method === "HEAD" || req.headers.has("if-none-match")) && Buffer.byteLength(JSON.stringify(answer)) > SEASON_FIXTURES_MAX_BYTES)
     return tooHeavy(req);
-  return send(req, answer, 200, { etag: tag(req, r.version), ttl: PAGE_TTL, maxBytes: SEASON_FIXTURES_MAX_BYTES });
+  return send(req, answer, 200, {
+    etag: gate ? gate.etag : tag(req, r.version),
+    ttl: PAGE_TTL,
+    ...(gate && { stale: { revalidate: 300, error: 3600 } }),
+    maxBytes: SEASON_FIXTURES_MAX_BYTES,
+  });
 }
 
 // The overview statistics of a summary (legacy keys of team_statistics) and their columns.
@@ -416,7 +477,7 @@ export async function summary(req, mid, read, clock = Date.now) {
 export function createMatchRoute(read, { clock = Date.now } = {}) {
   return async (req, path, params) => {
     if (path === "/api/fixtures") return fixturePage(req, params, read);
-    if (path === "/api/fixtures/season") return seasonFixtures(req, params, read);
+    if (path === "/api/fixtures/season") return seasonFixtures(req, params, read, clock);
     const id = path.match(/^\/api\/matches\/(m_[A-Za-z0-9_]{6,9})\/summary$/);
     if (id) {
       if (!MATCH.test(id[1])) reject(404, "Match introuvable.");

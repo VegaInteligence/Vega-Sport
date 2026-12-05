@@ -36,6 +36,7 @@ import { assembleMatch, matchRecordColumns } from "../match-record.mjs";
 import {
   bindValue,
   checkReadGeneration,
+  editionsVersion,
   finiteSql,
   normalizedSql,
   parseReadScope,
@@ -67,6 +68,8 @@ const HIGHLIGHT_ORDER = "editorial_weight DESC,kickoff,id";
 const SHOWN = "('finished','in_play','not_started')";
 // Paris today, from the read's instant.
 const parisToday = (instant) => `((${instant} AT TIME ZONE 'Europe/Paris')::date)`;
+const PARIS_DAY_FMT = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Paris", year: "numeric", month: "2-digit", day: "2-digit" });
+const parisDateKey = (now) => PARIS_DAY_FMT.format(new Date(now));
 // Importance v2 of the matches of `keys` (a statement of match ids), once per read.
 const importanceSql = (season, keys) => `SELECT i.* FROM api.home_importance_v2(${season}::smallint,ARRAY(${keys})) i`;
 // A window's matches with their importance, the most important `cap` of each Paris day: day ↑, importance ↓,
@@ -244,7 +247,7 @@ last_finished AS (
  SELECT coalesce(m.kickoff_at,(m.day+time '12:00') AT TIME ZONE 'UTC') kickoff
  FROM api.home_match_dates m
  WHERE ${inScope("m")}${fence}
- AND coalesce(m.day,(m.kickoff_at AT TIME ZONE 'UTC')::date) BETWEEN ${parisToday(instant)}-2 AND ${parisToday(instant)}+10
+ AND coalesce(m.day,(m.kickoff_at AT TIME ZONE 'UTC')::date) BETWEEN ${parisToday(instant)}-2 AND ${parisToday(instant)}+greatest(10,(SELECT upcoming_days FROM rules)+2)
 ),
 dirty AS MATERIALIZED (
  SELECT d.competition_season_id FROM api.dirty_editions d
@@ -505,7 +508,7 @@ champions_stages AS (
 SELECT publication.*,
  (SELECT min(change_at) FROM (
    SELECT kickoff AS change_at FROM next_change_kickoffs
-   UNION ALL SELECT kickoff - interval '7 days' FROM next_change_kickoffs
+   UNION ALL SELECT kickoff - make_interval(days=>(SELECT upcoming_days FROM rules)) FROM next_change_kickoffs
    UNION ALL SELECT (((${instant} AT TIME ZONE 'Europe/Paris')::date+1)::timestamp AT TIME ZONE 'Europe/Paris')
  ) changes WHERE change_at > ${instant}) AS next_change,
  (SELECT CASE WHEN start_day IS NULL THEN null ELSE jsonb_build_object('start',start_day,'end',end_day,'current',${!filters.archive},'latest',latest,'asOf',${b(now)}::float8,'asOfDay',as_of_day) END FROM period) period,
@@ -631,17 +634,66 @@ export function homeReadRecord(snapshot) {
   };
 }
 
+/**
+ * Semantic validator for GET /api/read/home (GH #394 SP-4): replaces the blind 5-minute
+ * periodKey bucket that caused 0% origin 304s. Invalidates in 1 SQL statement on:
+ * - any scoped edition version or published counts change,
+ * - Paris day rollover (billboard/period bounds),
+ * - any scoped match crossing kickoff or entering the rules.upcoming_days horizon,
+ * - forecast model refreshes, editorial/rules changes, or international results.
+ */
+function homeVersion(read, filters, now) {
+  const instant = "$3::timestamptz";
+  const parisDay = parisToday(instant);
+  const seasonId = "(SELECT k.season_id FROM api.season_keys k WHERE k.season=$1)";
+  const intlSql = filters.archive
+    ? "NULL"
+    : `(SELECT coalesce(json_agg(json_build_array(i.match_id,i.home_score,i.away_score) ORDER BY i.match_date DESC,i.match_id),'[]'::json) FROM api.home_internationals(${parisDay}-14,${parisDay}) AS i)`;
+  const extra = `SELECT json_build_array(
+    ${parisDay},
+    (SELECT json_build_array(
+       count(*) FILTER(WHERE coalesce(m.kickoff_at,(m.day+time '12:00') AT TIME ZONE 'UTC')<=${instant}),
+       count(*) FILTER(WHERE m.status='not_started'
+         AND coalesce(m.kickoff_at,(m.day+time '12:00') AT TIME ZONE 'UTC')>${instant}
+         AND coalesce(m.kickoff_at,(m.day+time '12:00') AT TIME ZONE 'UTC')<=${instant}+make_interval(days=>(SELECT upcoming_days FROM api.home_rules_v1)))
+     )
+     FROM api.home_match_dates m
+     WHERE m.season_id=${seasonId}
+       AND ($2::text[] IS NULL OR m.competition_season_id=ANY(ARRAY(SELECT ek.competition_season_id FROM api.edition_keys ek WHERE ek.season=$1 AND ek.league_id=ANY($2::text[]))))
+       AND coalesce(m.day,(m.kickoff_at AT TIME ZONE 'UTC')::date) BETWEEN ${parisDay}-2 AND ${parisDay}+greatest(10,(SELECT upcoming_days FROM api.home_rules_v1)+2)),
+    (SELECT json_build_array(count(*),max(f.fitted_at)) FROM api.match_forecasts f WHERE f.season_id=${seasonId}),
+    ${intlSql},
+    (SELECT coalesce(json_agg(json_build_array(l.list_kind,l.entity_type,l.entity_key,l.seq) ORDER BY l.list_kind,l.entity_type,l.seq),'[]'::json) FROM api.editorial_lists l),
+    (SELECT max(w.computed_at) FROM api.power_clubs w WHERE w.season_id=${seasonId} AND w.scope='clubs')
+  )`;
+  return editionsVersion(
+    read,
+    [`home-v3:${filters.archive ? 1 : 0}`, filters.scope.season],
+    `SELECT e.competition_season_id AS id FROM api.edition_keys e WHERE e.season=$1 AND ($2::text[] IS NULL OR e.league_id=ANY($2::text[]))`,
+    [filters.scope.season, filters.scope.leagueIds, new Date(now).toISOString()],
+    now,
+    { extra },
+  );
+}
+
 export function createHomeReadRoute(read, clock = Date.now) {
+  // Process-local singleflight coalescing (GH #394 SP-4): coalesces concurrent cold misses
+  // within a long-lived Node handler (SSR/dev/container); on single-concurrency AWS Lambda,
+  // CloudFront origin shielding and stale-while-revalidate protect RDS across sandboxes.
+  const inFlight = new Map();
   return async (req, path, params) => {
     if (path !== "/api/read/home") return null;
     if (!["GET", "HEAD"].includes(req.method)) reject(405, "Méthode non autorisée.");
     const filters = parseHomeRead(params),
-      now = clock(),
-      periodKey = Math.floor(now / 300_000);
+      now = clock();
     const baseTtl = filters.archive ? 3600 : 120;
     const versioned = versionParam(params);
+    // Both versioned and generation-pinned homes use the semantic version so kickoffs and
+    // horizon crossings invalidate conditional ETags immediately without 5-min polling churn.
+    const semVersion = await homeVersion(read, filters, now);
+    const periodKey = versioned ? parisDateKey(now) : semVersion;
     const gate = versioned
-      ? versionGate(req, params, await scopeVersion(read, `home-v2:${filters.archive ? 1 : 0}:${periodKey}`, filters.scope, now), {
+      ? versionGate(req, params, semVersion, {
           ttl: baseTtl,
           stale: HOME_STALE,
         })
@@ -649,12 +701,27 @@ export function createHomeReadRoute(read, clock = Date.now) {
     if (gate?.unchanged) return gate.unchanged;
     const validated = versioned ? null : await readValidator(req, params, filters.scope, read, { periodKey, ttl: baseTtl, stale: HOME_STALE });
     if (validated) return validated;
-    const { sql, values } = homeReadQuery(filters, params, now, await resolveEditions(read, filters.scope));
-    const [snapshot] = await read(sql, values);
+    const flightKey = `${versioned ? gate.version : `${params.get("generation") || ""}:${semVersion}`}|${filters.scope.season}|${filters.scope.leagueIds === null ? "*" : filters.scope.leagueIds.join(",")}|${filters.archive ? 1 : 0}|${periodKey}`;
+    let pending = inFlight.get(flightKey);
+    if (!pending) {
+      pending = (async () => {
+        try {
+          const { sql, values } = homeReadQuery(filters, params, now, await resolveEditions(read, filters.scope));
+          const [snapshot] = await read(sql, values);
+          checkReadGeneration(params, snapshot?.generation);
+          const raw = homeReadRecord(snapshot);
+          if (raw.period) raw.period = { ...raw.period, asOf: now };
+          const data = presentHome(raw);
+          return { snapshot, data };
+        } finally {
+          inFlight.delete(flightKey);
+        }
+      })();
+      inFlight.set(flightKey, pending);
+    }
+    const { snapshot, data: shared } = await pending;
     checkReadGeneration(params, snapshot?.generation);
-    const raw = homeReadRecord(snapshot);
-    if (raw.period) raw.period = { ...raw.period, asOf: now };
-    const data = presentHome(raw);
+    const data = shared?.period && shared.period.asOf !== now ? { ...shared, period: { ...shared.period, asOf: now } } : shared;
     const deltaSec = snapshot?.next_change ? Math.floor((Date.parse(snapshot.next_change) - now) / 1000) : 300;
     const ttl = filters.archive ? 3600 : Math.max(120, Math.min(300, Number.isFinite(deltaSec) ? deltaSec : 300));
     // A slightly old home rather than an error: served stale while computed again.
@@ -944,26 +1011,64 @@ export function homeLocalRecord(snapshot, country, competitions) {
   };
 }
 
+const LOCAL_COMPETITIONS_TTL_MS = 60_000;
+const LOCAL_COMPETITIONS_MAX = 500;
+
 export function createHomeLocalRoute(read, clock = Date.now) {
+  const localCache = new Map();
+  const resolveLocal = async (season, country, ts) => {
+    const key = `${season}|${country}`;
+    const hit = localCache.get(key);
+    if (hit && hit.expires > ts) return hit.rows;
+    const rows = await read(LOCAL_COMPETITIONS_SQL, [season, country]);
+    if (rows.length) {
+      if (localCache.size >= LOCAL_COMPETITIONS_MAX) localCache.delete(localCache.keys().next().value);
+      localCache.set(key, { rows, expires: ts + LOCAL_COMPETITIONS_TTL_MS });
+    }
+    return rows;
+  };
   return async (req, path, params) => {
     if (path !== "/api/read/home-local") return null;
     if (!["GET", "HEAD"].includes(req.method)) reject(405, "Méthode non autorisée.");
     const filters = parseHomeLocal(params),
       now = clock(),
-      periodKey = Math.floor(now / 300_000);
-    const localRows = await read(LOCAL_COMPETITIONS_SQL, [filters.season, filters.country]);
+      periodKey = parisDateKey(now);
+    const localRows = await resolveLocal(filters.season, filters.country, now);
     const { competitions, tableEdition } = localCompetitions(localRows);
     // The scope: the country's competitions (none: an empty scope, still a publication to answer with).
     const scope = { season: filters.season, leagueIds: competitions.map((c) => c.id).sort() };
+    const levelSignature = competitions.map((c) => [c.id, c.level]);
+    const localPeriodKey = `${periodKey}:${tableEdition ?? "none"}:${JSON.stringify(levelSignature)}`;
     const versioned = versionParam(params);
     const gate = versioned
-      ? versionGate(req, params, await scopeVersion(read, `home-local-v1:${filters.country}:${periodKey}`, scope, now), {
-          ttl: 120,
-          stale: HOME_STALE,
-        })
+      ? versionGate(
+          req,
+          params,
+          await editionsVersion(
+            read,
+            [`home-local-v2:${filters.country}:${periodKey}`, filters.season, tableEdition, levelSignature],
+            `SELECT e.competition_season_id AS id FROM api.edition_keys e WHERE e.season=$1 AND ($2::text[] IS NULL OR e.league_id=ANY($2::text[]))`,
+            [filters.season, scope.leagueIds],
+            now,
+            {
+              extra: `SELECT json_build_array(
+                (SELECT json_build_array(count(*),max(f.fitted_at)) FROM api.match_forecasts f WHERE f.season_id=(SELECT k.season_id FROM api.season_keys k WHERE k.season=$1)),
+                ${
+                  tableEdition != null
+                    ? `(SELECT json_build_array(count(*),coalesce(sum(r.points),0),coalesce(max(r.played),0)) FROM api.standing_rows r WHERE r.competition_season_id=${Number(tableEdition)} AND r.stage IS NULL AND r.group_name IS NULL)`
+                    : "NULL"
+                }
+              )`,
+            },
+          ),
+          {
+            ttl: 120,
+            stale: HOME_STALE,
+          },
+        )
       : null;
     if (gate?.unchanged) return gate.unchanged;
-    const validated = versioned ? null : await readValidator(req, params, scope, read, { periodKey, ttl: 120, stale: HOME_STALE });
+    const validated = versioned ? null : await readValidator(req, params, scope, read, { periodKey: localPeriodKey, ttl: 120, stale: HOME_STALE });
     if (validated) return validated;
     const editions =
       localRows.length && localRows[0].season_id != null
@@ -973,7 +1078,7 @@ export function createHomeLocalRoute(read, clock = Date.now) {
     const [snapshot] = await read(sql, values);
     checkReadGeneration(params, snapshot?.generation);
     return readResponse(req, params, snapshot, homeLocalRecord(snapshot, filters.country, competitions), {
-      periodKey,
+      periodKey: localPeriodKey,
       maxBytes: 512 * 1024,
       ttl: 120,
       stale: HOME_STALE,

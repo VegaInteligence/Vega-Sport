@@ -6,8 +6,9 @@
 import { useResource, json } from "./resources.js";
 
 /** A club's neighbours of a season; `league` narrows them to one league (its id). */
-export function useClubNeighbours(season, id, league = null) {
-  const enabled = Boolean(
+export function useClubNeighbours(season, id, league = null, enabled = true) {
+  const active = Boolean(
+    enabled &&
     /^\d{4}\/\d{4}$/.test(season || "") &&
     /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/.test(id || ""),
   );
@@ -24,7 +25,7 @@ export function useClubNeighbours(season, id, league = null) {
             ? []
             : Promise.reject(error),
         ),
-    enabled,
+    active,
   );
 }
 

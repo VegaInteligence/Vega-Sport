@@ -488,7 +488,9 @@ export function Overview({ dossier, onTab, base = dossier }) {
             td("club.kpi.cleanSheets"),
             `${fmtNum(v.cleanSheets, 0, false, locale)}${pctSep}`,
             td("club.kpi.matchesCount", {
-              count: self.rows.filter((row) => row.ga === 0).length,
+              count: self.rows?.length
+                ? self.rows.filter((row) => row.ga === 0).length
+                : (self.cleanSheetsCount ?? 0),
             }),
             undefined,
             "Sans encaisser",

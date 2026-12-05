@@ -316,6 +316,7 @@ export default function PlayerSeasonProfile({
   profiles: allProfiles,
   comparisonsReady = true,
   onNeedComparisons,
+  onCohortHints,
   radarComparison,
 }) {
   const f = useFootball(),
@@ -460,6 +461,29 @@ export default function PlayerSeasonProfile({
         : null,
     [level, europe, team],
   );
+  // GH #394 SP-7: narrow server cohort query to the active minTotalMinutes & levelPeers clubs
+  // on COHORT_VIEWS only (Projection needs every Top 7 club, not just levelPeers).
+  const cohortView = COHORT_VIEWS.has(view);
+  const cohortTeamIds = useMemo(
+    () => (cohortView && level && levelPeers ? [...levelPeers.ids].sort() : null),
+    [cohortView, level, levelPeers],
+  );
+  const reqMinTotalMinutes =
+    view === "projection"
+      ? MIN_SEASON_MINUTES
+      : Math.min(MIN_SEASON_MINUTES, comparisonMinutes);
+  const waitingLevel = Boolean(
+    cohortView && level && team && europe.status === "loading",
+  );
+  const hintsKey = `${id}:${f.season}:${view}`;
+  useEffect(() => {
+    onCohortHints?.({
+      key: hintsKey,
+      minTotalMinutes: reqMinTotalMinutes,
+      teams: cohortTeamIds,
+      waitingLevel,
+    });
+  }, [onCohortHints, hintsKey, reqMinTotalMinutes, cohortTeamIds, waitingLevel]);
   const scopedProfiles = useMemo(
     () =>
       levelPeers

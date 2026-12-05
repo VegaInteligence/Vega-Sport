@@ -61,7 +61,12 @@ export default function LeagueRoundCards({ competition, season, onAllPlayers, en
   const activeCompetition = enabled ? competition : null;
   const rounds = useLeagueRounds(activeCompetition, season);
   const [picked, setPicked] = useState("");
-  const round = useLeagueRound(activeCompetition, season, picked || rounds.value?.latest || "");
+  const targetRound = picked || rounds.value?.latest || "";
+  const round = useLeagueRound(
+    rounds.loading || !targetRound ? null : activeCompetition,
+    season,
+    targetRound,
+  );
   const closed = (rounds.value?.rounds || []).filter((r) => r.status !== "open").reverse();
   // Beside the Team of the Round the race fills its card: its list sits in what the card
   // leaves (it never sets the row's height) and shows the whole rows that fit there.
