@@ -21,3 +21,19 @@ output/playwright/
 prototypes/
 # The brand files gathered for sharing (logo, social pack, charter, the film): too large for the repository.
 graphic pack/
+
+# Ephemeral Claude Code local launch configs & worktrees (MC-07).
+.claude/
+
+# VI-45: never commit data dumps or large verification/evidence artifacts (promoted from .git/info/exclude).
+/data/
+/dashboard/data/
+/dashboard/outputs/
+/docs/verification/
+/parts/
+/handoff/
+/outputs/
+/dashboard/backend/schema-policies/
+/docs/audits/**
+!/docs/audits/**/
+!/docs/audits/**/*.md

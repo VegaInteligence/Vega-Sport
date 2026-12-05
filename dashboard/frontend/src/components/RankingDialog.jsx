@@ -3,7 +3,7 @@
  * every member of the referential, best first, the profile highlighted. */
 import React, { createContext, useContext, useEffect, useRef } from "react";
 import Link from "next/link";
-import { Modal } from "./UI.jsx";
+import { Media, Modal } from "./UI.jsx";
 import { PercentileBar } from "./PlayerScoutCharts.jsx";
 import s from "./RankingDialog.module.css";
 import { useI18n } from "../i18n/I18nProvider.jsx";
@@ -39,7 +39,15 @@ export function RankingTrigger({ target, children, className = "" }) {
  * rows: [{ id, rank, name, imageUrl, meta, value, centile, href }], already
  * sorted. `note` explains the order (lower is better, style indicator…).
  */
-export function RankingDialog({ title, subtitle, note, rows, selfId, onClose }) {
+export function RankingDialog({
+  title,
+  subtitle,
+  note,
+  rows,
+  selfId,
+  kind = "club",
+  onClose,
+}) {
   const { td, lang } = useI18n();
   const list = useRef();
   useEffect(() => {
@@ -60,8 +68,13 @@ export function RankingDialog({ title, subtitle, note, rows, selfId, onClose }) 
           {self && (
             <p className={s.selfLine}>
               <strong>{selfRank}</strong>{" "}
-              {td("shared.rankOfTotal", { rank: "", total: rows.length }).trim()} · {self.value}
-              {self.centile != null && ` · ${td("shared.percentileVal", { value: self.centile })}`}
+              {td("shared.rankOfTotal", {
+                rank: "",
+                total: rows.length,
+              }).trim()}{" "}
+              · {self.value}
+              {self.centile != null &&
+                ` · ${td("shared.percentileVal", { value: self.centile })}`}
             </p>
           )}
         </div>
@@ -80,11 +93,13 @@ export function RankingDialog({ title, subtitle, note, rows, selfId, onClose }) 
           return (
             <li key={row.id} data-self={row.id === selfId}>
               <span className={s.rank}>{row.rank ?? "—"}</span>
-              {row.imageUrl ? (
-                <img className={s.logo} src={row.imageUrl} alt="" />
-              ) : (
-                <span className={s.logo} />
-              )}
+              <Media
+                name={row.name}
+                url={row.imageUrl}
+                kind={row.kind || kind}
+                size={24}
+                className={s.logo}
+              />
               <span className={s.name}>
                 {name}
                 {row.meta && <small>{row.meta}</small>}

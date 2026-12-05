@@ -47,7 +47,6 @@ ROOT = Path(__file__).resolve().parents[2]
 AWS = ROOT / "infra/aws"
 CI = (ROOT / ".github/workflows/ci.yml").read_text()
 DEPLOY = (AWS / "deploy.sh").read_text()
-README = (AWS / "README.md").read_text()
 MIGRATE = (ROOT / "backend/vega/migrate.py").read_text()
 API_INDEX = (AWS / "api-index.mjs").read_text()
 
@@ -487,11 +486,20 @@ sys.exit(254)
         budget = tpl("budget.yaml")
         mb = re.search(r"\n  MonthlyBudget:\n((?:    .*\n)+)", budget).group(1)
         self.assertIn("Default: 150", mb)
-        self.assertNotIn("≈ $76–81", README)
-        self.assertNotIn("the worker task has 2 GB for it", README)
-        self.assertIn("4 GB", README)
-        self.assertIn("Fargate Spot", README)
-        self.assertIn("Database Savings Plans", README)
+        # Enforce actual CloudFormation compute/database sizing directly instead of scraping README prose.
+        worker = tpl("worker.yaml")
+        worker_task = resource_block(worker, "WorkerTask")
+        daily_task = resource_block(worker, "DailyTask")
+        panna_task = resource_block(worker, "PannaSyncTask")
+        self.assertIn("Cpu: '256'", worker_task)
+        self.assertIn("Memory: '1024'", worker_task)
+        self.assertIn("Cpu: '1024'", daily_task)
+        self.assertIn("Memory: '4096'", daily_task)
+        self.assertIn("Cpu: '1024'", panna_task)
+        self.assertIn("Memory: '4096'", panna_task)
+        db = tpl("database.yaml")
+        ic = re.search(r"\n  InstanceClass:\n((?:    .*\n)+)", db).group(1)
+        self.assertIn("Default: db.t4g.medium", ic)
 
     def test_VAGUE3_11_ci_enforces_nextjs_bundle_budgets(self):
         self.assertIn("Next.js bundle size budgets", CI)

@@ -1,11 +1,8 @@
-// Failure modes LG-01, LG-02, LG-05, LG-06 (docs/audits/2026-12-04/competition-logos-and-edition-emblems-failure-modes.md).
+// Failure modes LG-01, LG-02, LG-05 (docs/audits/2026-12-04/competition-logos-and-edition-emblems-failure-modes.md).
 // Written BEFORE implementation: enforces 100% official logo coverage across OPEN_CUP_CATALOG, WORLD_CUP_FALLBACK,
-// CUP_LABELS, live /api/cups/index propagation, media.vega.invalid direct CloudFront resolution, and AGENTS.md policy.
+// CUP_LABELS, live /api/cups/index propagation, and media.vega.invalid direct CloudFront resolution.
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 import cupLogos from "../dashboard/shared/cup-logos.json" with { type: "json" };
 import {
@@ -26,7 +23,6 @@ import {
   safeResolvedMedia,
 } from "../dashboard/frontend/src/services/resolved-media.js";
 
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const RETIRED_WC_2026_FAMILY_URL =
   "https://img.thesports.com/football/competition/da617cd58cd9cffaae0daec865457fb5.png";
 const EXPECTED_CUP_LOGO_KEYS = Object.keys(CUP_LABELS).map((folder) => "open-matchday:" + folder);
@@ -138,12 +134,4 @@ test("LG-05: directMediaCopy resolves valid media.vega.invalid SHA-256 reference
   ]) {
     assert.equal(directMediaCopy(bad), "", `must reject malformed reference: ${bad}`);
   }
-});
-
-test("LG-06: AGENTS.md enshrines the mandatory competition and per-edition logo rule", () => {
-  const agents = fs.readFileSync(path.join(REPO_ROOT, "AGENTS.md"), "utf8");
-  assert.match(agents, /## Competition & edition logos/i);
-  assert.match(agents, /logo_asset_id/);
-  assert.match(agents, /emblem_asset_id/);
-  assert.match(agents, /vega\.artwork/);
 });

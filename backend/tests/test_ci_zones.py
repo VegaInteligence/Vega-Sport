@@ -130,7 +130,7 @@ class ZonesTest(unittest.TestCase):
         cases = {
             "infra/aws/README.md": {"python", "deploy"},           # test_cost_caps.py:159, test_deploy_grants.py:356
             "backend/tests/fixtures/cfn-handlers.json": {"deploy"},  # test_deploy_grants.py:267
-            "dashboard/frontend/AGENTS.md": {"site"},                # tests/media-initials.test.mjs:80
+            "backend/account/src/contract.mjs": {"site"},            # tests/account-contract-parity.test.mjs
             ".github/workflows/pilot.yml": {"python"},               # test_pilot_bounds.py:207
             "backend/vega/planner.py": {"api"},                      # backend/api/test/ops.test.mjs:166
             "backend/tests/fixtures/match_m_08LEIz/players_halves.json": {"api"},  # player-halves-real.test.mjs:36
@@ -416,6 +416,12 @@ class WorkflowTest(unittest.TestCase):
         node_block = re.search(r"- uses: actions/setup-node@v7\n((?:        .*\n)*)", deploy_yml)
         self.assertIsNotNone(node_block)
         self.assertNotIn("if:", node_block.group(0))
+
+    def test_q_ci_yml_lint_and_vi45_hygiene_guards(self):
+        self.assertIn("ruff check --select E9,F63,F7,F82 backend/ infra/aws/*.py", CI)
+        self.assertIn("8398d327ee", CI)
+        self.assertIn("git ls-files data/ dashboard/data/ dashboard/outputs/", CI)
+        self.assertIn("prettier --check", CI)
 
 
 if __name__ == "__main__":

@@ -31,13 +31,19 @@ export function PlayerLevelGroup({ level, onLevel }) {
       icon="compare"
       label={td("player.rank.compareTo")}
       text={td("player.rank.compareToText", {
-        choice: level ? td("player.rank.comparableLevel") : td("player.rank.allClubs"),
+        choice: level
+          ? td("player.rank.comparableLevel")
+          : td("player.rank.allClubs"),
       })}
       value={String(level)}
       bare
     >
       {(close) => (
-        <div className="home-settings-seasons" role="group" aria-label={td("player.rank.levelGroupAria")}>
+        <div
+          className="home-settings-seasons"
+          role="group"
+          aria-label={td("player.rank.levelGroupAria")}
+        >
           {choices.map(([value, label]) => (
             <button
               key={String(value)}
@@ -105,7 +111,9 @@ export function PlayerRankingDialog({ profile, cohorts, metricKey, onClose }) {
     ).length;
     const raw = values.length ? percentile(values, metric.value) : null;
     const formattedVal = definition?.unit
-      ? formatLocalizedNumber(metric.value, 1, locale, { unit: definition.unit })
+      ? formatLocalizedNumber(metric.value, 1, locale, {
+          unit: definition.unit,
+        })
       : `${formatLocalizedNumber(metric.value, 2, locale)} / 90`;
     return {
       id: peer.id,
@@ -123,7 +131,11 @@ export function PlayerRankingDialog({ profile, cohorts, metricKey, onClose }) {
       href: f.href("/joueurs/", { id: peer.id, q: "" }),
     };
   });
-  const metricLabel = localizeMetricLabel(metricKey, t, definition?.label || metricKey);
+  const metricLabel = localizeMetricLabel(
+    metricKey,
+    t,
+    definition?.label || metricKey,
+  );
   return (
     <RankingDialog
       title={`${metricLabel}${definition?.unit ? "" : " / 90"}`}
@@ -132,9 +144,12 @@ export function PlayerRankingDialog({ profile, cohorts, metricKey, onClose }) {
         peers: localizePeerGroup(profile.role, td),
         min: cohorts.minMinutes,
       })}
-      note={inverted ? td("player.rank.lowerBetter") : td("player.rank.bestToWorst")}
+      note={
+        inverted ? td("player.rank.lowerBetter") : td("player.rank.bestToWorst")
+      }
       rows={rows}
       selfId={profile.id}
+      kind="player"
       onClose={onClose}
     />
   );

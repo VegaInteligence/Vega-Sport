@@ -33,7 +33,7 @@
 }
 .list li {
   display: grid;
-  grid-template-columns: 30px 22px minmax(0, 1fr) auto 92px;
+  grid-template-columns: 30px var(--media-24) minmax(0, 1fr) auto 92px;
   align-items: center;
   gap: 10px;
   padding: 7px 8px;
@@ -51,9 +51,7 @@
   font-variant-numeric: tabular-nums;
 }
 .logo {
-  width: var(--media-24);
-  height: var(--media-24);
-  object-fit: contain;
+  flex-shrink: 0;
 }
 .name {
   display: grid;
@@ -104,7 +102,7 @@
 }
 @media (max-width: 520px) {
   .list li {
-    grid-template-columns: 26px 20px minmax(0, 1fr) auto;
+    grid-template-columns: 26px var(--media-24) minmax(0, 1fr) auto;
   }
   .bar {
     display: none;
