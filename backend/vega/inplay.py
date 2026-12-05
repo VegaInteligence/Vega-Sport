@@ -49,6 +49,19 @@ STATE_REFIT = 1.1  # the base holds this many times the matches of the factors' 
 EXTRA_SHARE = 1 / 3  # extra time's share of a match's goals: its 30 minutes at the mean rate (an assumption, not fitted)
 
 
+def normalize_clock(minute, added=0, period=None):
+    """Normalize provider event clock to (regulation minute, added minutes).
+    Opta stores first-half stoppage as (period='first_half', minute=47, added=0)
+    and second-half stoppage as (period='second_half', minute=94, added=0)."""
+    m = int(minute)
+    a = int(added or 0)
+    if period == "first_half" and m > 45:
+        return 45, a + (m - 45)
+    if period == "second_half" and m > 90:
+        return 90, a + (m - 90)
+    return m, a
+
+
 def band(minute, added=0):
     """The band of a goal: 0..5 for the quarter-hours (the first half's added time in the
     third), 6 after the 90th minute."""
@@ -64,7 +77,8 @@ def remaining(profile, minute, added=0):
     the 90th minute. Within a quarter-hour the goals are spread evenly."""
     tail = profile[QUARTERS]
     if minute >= 90:
-        return tail * max(0.0, 1.0 - min(float(added or 0), ADDED) / ADDED)
+        over = float(added or 0) + max(0.0, float(minute) - 90.0)
+        return tail * max(0.0, 1.0 - min(over, ADDED) / ADDED)
     clock = max(0.0, float(minute))
     index = min(QUARTERS - 1, int(clock // 15))
     inside = profile[index] * (1.0 - (clock - 15 * index) / 15)
@@ -200,7 +214,7 @@ def fit(matches, rho=0.0, state=None):
         reds = [0, 0]
         clock = (0, 0)
         for minute, added, kind, side in ordered + [(90, ADDED, "end", "home")]:
-            spent = remaining(profile, *clock) - remaining(profile, minute, added)
+            spent = max(0.0, remaining(profile, *clock) - remaining(profile, minute, added))
             gap = reds[0] - reds[1]
             if abs(gap) <= 1 and max(reds) <= 1:
                 keys = ("level", "level") if gap == 0 else ("down", "up") if gap == 1 else ("up", "down")
@@ -228,27 +242,55 @@ def fit(matches, rho=0.0, state=None):
 
 
 # The finished club matches the forecast is fitted on (forecast.FITTED), with the home club.
+# Uses 90-minute regulation score when available and deterministic ORDER BY m.id for fit_state sampling.
 MATCHES = """
-SELECT m.id, eh.elo_before, ea.elo_before, coalesce(m.is_neutral, false), m.home_score, m.away_score, m.home_team_id
+SELECT m.id, eh.elo_before, ea.elo_before, coalesce(m.is_neutral, false),
+  coalesce(m.home_score_90, m.home_score), coalesce(m.away_score_90, m.away_score), m.home_team_id
 FROM core.matches m
 JOIN agg.team_elo eh ON eh.match_id = m.id AND eh.team_id = m.home_team_id
 JOIN agg.team_elo ea ON ea.match_id = m.id AND ea.team_id = m.away_team_id
 JOIN core.competition_seasons cs ON cs.id = m.competition_season_id AND cs.archive_key IS NULL AND cs.cup_key IS NULL
 JOIN core.teams th ON th.id = m.home_team_id AND th.is_national IS NOT TRUE
-WHERE m.status = 'finished' AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL"""
+WHERE m.status = 'finished' AND coalesce(m.home_score_90, m.home_score) IS NOT NULL AND coalesce(m.away_score_90, m.away_score) IS NOT NULL
+ORDER BY m.id"""
 EVENTS = """
-SELECT e.match_id, e.minute, coalesce(e.minute_added, 0), e.event_type::text, e.team_id
+SELECT e.match_id, e.minute, coalesce(e.minute_added, 0), e.event_type::text, e.team_id, e.player_id, e.period::text
 FROM core.match_events e
-WHERE e.event_type IN ('goal', 'red_card') AND e.minute IS NOT NULL
+WHERE e.event_type IN ('goal', 'red_card', 'second_yellow') AND e.minute IS NOT NULL
+  AND e.period IS DISTINCT FROM 'penalties' AND e.period IS DISTINCT FROM 'extra_time'
 ORDER BY e.match_id, e.seq"""
 
 
 def match_events(rows, home, home_score, away_score):
     """A match's goals and reds as `timeline` reads them, or None when the goal events do
-    not give its score. `rows`: [(minute, added, type, team)]; a goal counts for the team
-    its event is credited to (the running score the source writes on a goal is the score
-    before it in some matches and after it in others, so it is not read)."""
-    out = [(minute, added, "goal" if kind == "goal" else "red", "home" if team == home else "away") for minute, added, kind, team in rows]
+    not give its score. `rows`: [(minute, added, type, team)] or [(minute, added, type, team, player_id, period)];
+    a goal counts for the team its event is credited to; companion second_yellow + red_card dismissals for
+    the same player (or same team+clock when player is NULL) are deduplicated to one dismissal."""
+    out = []
+    dismissed_players = set()
+    dismissed_slots = set()
+    for row in rows:
+        if len(row) >= 6:
+            minute, added, kind, team, player_id, period = row[:6]
+        else:
+            minute, added, kind, team = row[:4]
+            player_id, period = None, None
+        m, a = normalize_clock(minute, added, period)
+        side = "home" if team == home else "away"
+        if kind == "goal":
+            out.append((m, a, "goal", side))
+        elif kind in ("red_card", "second_yellow", "red"):
+            if player_id is not None:
+                key = (team, player_id)
+                if key in dismissed_players:
+                    continue
+                dismissed_players.add(key)
+            else:
+                slot = (team, m, a)
+                if slot in dismissed_slots:
+                    continue
+                dismissed_slots.add(slot)
+            out.append((m, a, "red", side))
     scored = sum(1 for _, _, kind, side in out if kind == "goal" and side == "home")
     conceded = sum(1 for _, _, kind, side in out if kind == "goal" and side == "away")
     return out if (scored, conceded) == (home_score, away_score) else None
@@ -268,8 +310,8 @@ def refresh(conn):
         return 0
     forecast_model = {"home": (coefficients[0], coefficients[1]), "away": (coefficients[2], coefficients[3])}
     by_match = defaultdict(list)
-    for match, minute, added, kind, team in conn.execute(EVENTS).fetchall():
-        by_match[match].append((minute, added, kind, team))
+    for match, minute, added, kind, team, player_id, period in conn.execute(EVENTS).fetchall():
+        by_match[match].append((minute, added, kind, team, player_id, period))
     matches = []
     for match, elo_home, elo_away, neutral, home_score, away_score, home in conn.execute(MATCHES).fetchall():
         events = match_events(by_match.get(match, []), home, home_score, away_score)

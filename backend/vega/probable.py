@@ -182,21 +182,36 @@ def _lines(apps, lines_of, main_role):
     return line
 
 
+def _sheet_keepers(entries, apps, main_role):
+    """Unused bench goalkeepers present on a match sheet (identified via main_role or entry roles),
+    mapped to their most recent match index in `entries`."""
+    out = {}
+    for i, e in enumerate(entries):
+        sheet = e.sheet if hasattr(e, "sheet") else e[3]
+        roles = e[2] if len(e) > 2 else {}
+        for q in sheet:
+            if q not in apps and LINE.get(roles.get(q) or main_role(q), "?") == "G":
+                out[q] = i
+    return out
+
+
 def guess(entries, wts, main_role, gone=frozenset(), score=None, base=None):
     """The guessed eleven of a window (oldest first, weights of the same length): ([(player, line)], [(removed, line,
     replacement or None)]). The study's `guess()` as measured: the split of greatest weight (ties: the most recent);
     in each line the most started (weight), then the most appeared, then the most recent appearance, then the smallest
     id; a player's line is that of his starts. A removed player is replaced by the most used available player of his
-    line, else of another (a keeper by a keeper, an outfield player by an outfield one).
+    line, else of another (a keeper by a keeper, an outfield player by an outfield one); unused bench goalkeepers on
+    the match sheet join the goalkeeper replacement pool so a missing #1 keeper does not yield a 10-man XI.
 
     The study v4's two additions (probable-v2): `score` {player: score} comes first in that order (P11); `base`, an
     eleven [(player, line)], is kept as it is instead of the lines' choice, only its removed players replaced (P1a)."""
     starts, apps, last, lines_of, _, shape = _tally(entries, wts, main_role)
     line = _lines(apps, lines_of, main_role)
+    bench_gks = _sheet_keepers(entries, apps, main_role)
 
     def key(p):
-        k = round(starts[p], 9), round(apps[p], 9), last.get(p, -1), -p
-        return k if score is None else (round(score[p], 9),) + k
+        k = round(starts[p], 9), round(apps[p], 9), last.get(p, bench_gks.get(p, -1)), -p
+        return k if score is None else (round(score.get(p, 0.0), 9),) + k
 
     habitual, taken = list(base or ()), {p for p, _ in base or ()}
     if base is None:
@@ -213,7 +228,9 @@ def guess(entries, wts, main_role, gone=frozenset(), score=None, base=None):
             xi.append((p, ln))
             continue
         pool = [q for q in apps if q not in used and q not in gone and (line[q] == "G") == (ln == "G")]
-        same = [q for q in pool if line[q] == ln]
+        if ln == "G" and not pool:
+            pool = [q for q in bench_gks if q not in used and q not in gone]
+        same = [q for q in pool if line.get(q, "G" if q in bench_gks else "?") == ln]
         pick = max(same or pool, key=key) if pool else None
         if pick is not None:
             used.add(pick)
@@ -223,10 +240,14 @@ def guess(entries, wts, main_role, gone=frozenset(), score=None, base=None):
 
 
 def injury_absence(episodes, last_app, day):
-    """The episode that keeps a player out on `day` (the study's « B connue »): an injury or illness started before
-    the day and on or after his last appearance for his club (None: he never appeared); its end is not read. The
-    latest such episode, or None."""
-    out = [e for e in episodes if e["start"] < day and (last_app is None or last_app <= e["start"])]
+    """The episode that keeps a player out on `day`: an injury or illness started on or before
+    the match day and on or after his last appearance for his club (None: he never appeared),
+    provided he has not already appeared on `day` itself (preventing retrospective lookahead
+    leakage when Transfermarkt dates an in-match injury to the match day). Its end is not read."""
+    out = [
+        e for e in episodes
+        if e["start"] <= day and (last_app is None or (last_app < day and last_app <= e["start"]))
+    ]
     return max(out, key=lambda e: e["start"]) if out else None
 
 
@@ -476,7 +497,12 @@ def _fitted(window, wts, main_role, removed, score, history, shares):
         val = [[worth(p, lb, lam, prefer, k) for p in players] + [0.0] * max(0, len(lab) - len(players)) for k, lb in enumerate(lab)]
         return {players[j]: k for k, j in enumerate(assign(val)) if j is not None and j < len(players)}
 
-    got = best(sorted(p for p in apps if p not in removed), FIT_WEIGHT)
+    pool_players = {p for p in apps if p not in removed}
+    if not any(line.get(p, LINE.get(main_role(p), "?")) == "G" for p in pool_players):
+        for q in _sheet_keepers(window, apps, main_role):
+            if q not in removed:
+                pool_players.add(q)
+    got = best(sorted(pool_players), FIT_WEIGHT)
     if any(worth(p, lab[k], FIT_WEIGHT) <= OUT for p, k in got.items()):
         return None
     eleven = sorted(got)
@@ -616,12 +642,15 @@ WHERE cs.archive_key IS NULL AND cs.cup_key IS NULL AND {_DAY} >= %(start)s AND 
               AND k.entity_id = cs.competition_id AND k.provider_key = ANY(%(leagues)s))"""
 # Per-season SHEETS query (SP-2): binding season_id as a scalar enables partition pruning on both
 # core.lineup_players and core.player_match_stats instead of scanning every season partition.
+# LEFT JOIN core.opta_lineup_details provides tactical position/side for Opta-only lineups.
 SHEETS_BY_SEASON = """
 SELECT lp.match_id, lp.team_id, lp.player_id, coalesce(lp.is_starter, false), lp.position_id, lp.pitch_x, lp.pitch_y, lp.shirt_number,
-  coalesce(s.minutes_played, 0) > 0
+  coalesce(s.minutes_played, 0) > 0, d.position, d.position_side, d.sub_position
 FROM unnest(%s::integer[], %s::integer[]) AS w(match_id, team_id)
 JOIN core.lineup_players lp ON lp.season_id = %s::smallint AND lp.match_id = w.match_id AND lp.team_id = w.team_id
-LEFT JOIN core.player_match_stats s ON s.season_id = %s::smallint AND s.match_id = lp.match_id AND s.player_id = lp.player_id"""
+LEFT JOIN core.player_match_stats s ON s.season_id = %s::smallint AND s.match_id = lp.match_id AND s.player_id = lp.player_id
+LEFT JOIN core.opta_lineup_details d ON d.season_id = lp.season_id AND d.match_id = lp.match_id
+  AND d.team_id = lp.team_id AND d.player_id = lp.player_id"""
 LATEST_CLUBS_CHUNK = 150
 _LAST_REFRESH = {}
 
@@ -786,6 +815,46 @@ WHERE i.entity_type = 'player' AND i.provider = 'transfermarkt' AND i.is_current
                   AND k.provider_key = i.provider_key AND k.quarantined_at IS NOT NULL)"""
 
 
+def _opta_fallback_spot(pos, x, y, opta_pos, opta_side, opta_sub):
+    """Synthesize (position_id, pitch_x, pitch_y) for Opta-only starters whose PitchAPI coordinates are NULL."""
+    p_low = (opta_pos or "").strip().lower()
+    s_low = (opta_side or "").strip().lower()
+    sub_low = (opta_sub or "").strip().lower()
+    if pos is None:
+        if p_low == "goalkeeper":
+            pos = 11
+        elif p_low == "wing back":
+            pos = 51 if "right" in s_low else 59 if "left" in s_low else 51
+        elif p_low == "defender":
+            pos = 32 if "right" in s_low else 38 if "left" in s_low else 35
+        elif p_low == "defensive midfielder":
+            pos = 65
+        elif p_low == "attacking midfielder" or sub_low == "attacking midfielder":
+            pos = 85 if "centre" in s_low or "center" in s_low or not s_low else (83 if "right" in s_low else 87)
+        elif p_low == "midfielder":
+            pos = 73 if "right" in s_low else 77 if "left" in s_low else 75
+        elif p_low == "striker" or p_low == "forward":
+            pos = 103 if "right" in s_low else 107 if "left" in s_low else 105
+    if (x is None or y is None) and pos is not None:
+        if pos == 11:
+            sx, sy = 0.10, 0.50
+        elif pos in (51, 59) or 30 <= pos <= 39:
+            sx = 0.30
+            sy = 0.88 if ("right" in s_low or pos in (32, 51)) else 0.12 if ("left" in s_low or pos in (38, 59)) else 0.50
+        elif 60 <= pos <= 79:
+            sx = 0.55
+            sy = 0.80 if "right" in s_low else 0.20 if "left" in s_low else 0.50
+        elif 80 <= pos <= 99:
+            sx = 0.72
+            sy = 0.82 if "right" in s_low else 0.18 if "left" in s_low else 0.50
+        else:
+            sx = 0.87
+            sy = 0.80 if "right" in s_low else 0.20 if "left" in s_low else 0.50
+        x = sx if x is None else x
+        y = sy if y is None else y
+    return pos, x, y
+
+
 def _windows(conn, teams, now, n=WINDOW, *, meta=None):
     """{team: [Entry]} (oldest first): its last `n` complete confirmed elevens, for the teams with MIN_RECENT or more."""
     args = {"teams": sorted(teams), "now": now, "since": now - LOOKBACK, "first": (now - LOOKBACK).year - 1, "window": n,
@@ -807,12 +876,19 @@ def _windows(conn, teams, now, n=WINDOW, *, meta=None):
     for team, season, match, day, formation, competition, opponent, ctype, opp_elo in rows:
         sheet = sheets[(match, team)]
         starters = tuple(p for p, starter, *_ in sheet if starter)
-        top = max((pos for p, starter, pos, *_ in sheet if starter and pos), default=0)
-        roles = {p: role_of(formation, pos, top) for p, starter, pos, *_ in sheet if starter}
-        came = frozenset(p for p, starter, *_, played in sheet if starter or played)
+        resolved = {}
+        for p, starter, pos, x, y, shirt, played, opta_pos, opta_side, opta_sub in sheet:
+            if starter:
+                resolved[p] = _opta_fallback_spot(pos, x, y, opta_pos, opta_side, opta_sub)
+        top = max((sp[0] or 0 for sp in resolved.values()), default=0)
+        roles = {p: role_of(formation, sp[0], top) for p, sp in resolved.items()}
+        for p, starter, pos, x, y, shirt, played, opta_pos, opta_side, opta_sub in sheet:
+            if not starter and (opta_pos or "").strip().lower() == "goalkeeper":
+                roles.setdefault(p, "goalkeeper")
+        came = frozenset(p for p, starter, _pos, _x, _y, _shirt, played, *_ in sheet if starter or played)
         roles.update({p: None for p in came if p not in roles})
-        spots = {p: (pos, x, y) for p, starter, pos, x, y, *_ in sheet if starter}
-        shirts = {p: shirt for p, _, _, _, _, shirt, _ in sheet if shirt is not None}
+        spots = resolved
+        shirts = {p: shirt for p, _st, _pos, _x, _y, shirt, *_ in sheet if shirt is not None}
         found[team].append(Entry(day, starters, roles, came, match, competition, opponent, formation, spots, shirts,
                                  frozenset(p for p, *_ in sheet), ctype, opp_elo))
     return {team: entries[::-1] for team, entries in found.items() if len(entries) >= MIN_RECENT}
@@ -850,7 +926,7 @@ def compute(conn, now, method=METHOD, *, latest_clubs_chunk=LATEST_CLUBS_CHUNK, 
     targets = [t._replace(five=(t.team_id, year_of(t.day)) in five) for t in targets]
     since = {}
     for entries in windows.values():
-        for p in {p for e in entries for p in e.came}:
+        for p in {p for e in entries for p in e.sheet}:
             since[p] = min(entries[0].day, since.get(p, entries[0].day))
     players = sorted(since)
     if _meta is not None:
@@ -858,7 +934,7 @@ def compute(conn, now, method=METHOD, *, latest_clubs_chunk=LATEST_CLUBS_CHUNK, 
     teams = sorted(windows)
     args = {"players": players, "player_since": [since[p] for p in players], "teams": teams,
             "team_since": [windows[t][0].day for t in teams], "now": now, "first": (now - LOOKBACK).year - 1}
-    # The main roles of the windows' players, and of every starter of the histories (the role shares count them).
+    # The main roles of the windows' players (including unused bench keepers on sheets), and of every starter of the histories.
     roles = dict(conn.execute(MAIN_ROLES, (sorted(set(players) | {p for h in histories.values() for e in h for p in e.starters}),)).fetchall())
     last_app = {(team, p): day for team, p, day in conn.execute(LAST_APPEARANCES, args).fetchall()}
     injuries = defaultdict(list)
@@ -893,15 +969,17 @@ def compute(conn, now, method=METHOD, *, latest_clubs_chunk=LATEST_CLUBS_CHUNK, 
     for t in targets:
         window = windows[t.team_id]
         came = {p for e in window for p in e.came}
+        sheet_gks = {p for e in window for p in e.sheet if p not in came and (e.roles.get(p) == "goalkeeper" or roles.get(p) == "goalkeeper")}
+        tracked = came | sheet_gks
         gone = set()
-        for p in came:
+        for p in tracked:
             if latest_club.get(p, t.team_id) != t.team_id:
                 gone.add(p)
             elif (t.team_id in squads and links[p] and not links[p] & squads[t.team_id]
                   and squad_read[t.team_id] >= last_app.get((t.team_id, p), window[-1].day)):
                 gone.add(p)
         absent = {}
-        for p in came - gone:
+        for p in tracked - gone:
             applies = [s for s in suspensions.get(p, ()) if suspension_applies(s, t.competition_id, t.day, today)]
             if applies:
                 absent[p] = max(applies, key=lambda s: s["start"])
