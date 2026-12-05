@@ -1332,3 +1332,483 @@ def manage_entity_alias(
         return _run_body()
     with conn.transaction():
         return _run_body()
+
+
+def unhijack_team(
+    conn,
+    *,
+    canon_id: int,
+    dup_id: int,
+    canon_name: str | None = None,
+    detached_name: str | None = None,
+    calc_conn=None,
+    dry_run: bool = False,
+) -> dict:
+    """Repair an explicit homonym club hijack (PN-108): isolate amateur Opta matches/keys & merge Opta dup into canon.
+
+    Strict lock order inside Beat 1 (`core`):
+      1. `core.teams` (sorted ascending `id` `FOR NO KEY UPDATE`) + all `core.*` mutations
+      2. `ops.provider_links` (sorted ascending `(provider, provider_key)`)
+      3. `ops.reep_links` (`team_unhijacked` then `team_merged`)
+      4. `ops.dirty_scopes` (`dup_id` cleanup) + `ops.resource_versions`
+    Beat 2 (post-commit on `calc_conn or conn`):
+      - `purge_merged_team_agg` for `[dup_id]` + PK-ordered `agg.team_elo` delete for isolated amateur matches
+      - Post-purge `ops.dirty_scopes` queueing for touched editions (`season_id >= 2025`)
+    """
+    from collections import defaultdict
+    from .ownership import (
+        _chunked as _agg_chunked,
+        _delete_agg_pk_ordered,
+        _load_agg_table_pks,
+        _run_agg_tx_with_retry,
+    )
+    from .reconcile import (
+        _rebind_provider_ids,
+        _repoint_team_on_matches,
+        purge_merged_team_agg,
+    )
+    from .reep import rebind_reep_link_key, rebind_reep_links_on_merge
+
+    c_id = int(canon_id)
+    d_id = int(dup_id)
+    if c_id <= 0 or d_id <= 0:
+        raise ValueError("--canon-id and --dup-id must be positive integers")
+    if c_id == d_id:
+        raise ValueError("--canon-id and --dup-id must be distinct team IDs")
+
+    clean_canon_name = canon_name.strip() if canon_name is not None else None
+    if canon_name is not None and (not clean_canon_name or not normalize(clean_canon_name)):
+        raise ValueError("--canon-name must be a valid non-empty name")
+    clean_detached_name = detached_name.strip() if detached_name is not None else None
+    if detached_name is not None and (not clean_detached_name or not normalize(clean_detached_name)):
+        raise ValueError("--detached-name must be a valid non-empty name")
+
+    def _run_beat1() -> tuple[dict, list[tuple[int, int]], set[int]]:
+        lock_sql = " FOR NO KEY UPDATE" if not dry_run else ""
+        t_rows = conn.execute(
+            f"""SELECT id, name, country_code, coalesce(is_national, false), merged_into
+                FROM core.teams
+                WHERE id = ANY(%s)
+                ORDER BY id{lock_sql}""",
+            ([min(c_id, d_id), max(c_id, d_id)],),
+        ).fetchall()
+        by_id = {int(r[0]): r for r in t_rows}
+        if c_id not in by_id:
+            raise ValueError(f"Canonical team id={c_id} not found")
+        if d_id not in by_id:
+            raise ValueError(f"Duplicate team id={d_id} not found")
+
+        _, old_canon_name, canon_country, canon_is_nat, canon_merged = by_id[c_id]
+        _, dup_name, dup_country, _dup_is_nat, dup_merged = by_id[d_id]
+        if canon_merged is not None:
+            raise ValueError(f"Canonical team id={c_id} is already merged into {canon_merged}; pass the active root")
+        if dup_merged is not None:
+            raise ValueError(f"Duplicate team id={d_id} is already merged into {dup_merged}")
+
+        # Fail closed if dup holds a current pitchapi key (never merge two distinct PitchAPI clubs)
+        dup_pitch = conn.execute(
+            """SELECT provider_key FROM core.provider_ids
+               WHERE entity_type = 'team' AND provider = 'pitchapi' AND entity_id = %s AND is_current""",
+            (d_id,),
+        ).fetchone()
+        if dup_pitch is not None:
+            raise ValueError(
+                f"Refusing unhijack: dup team id={d_id} holds active pitchapi key {dup_pitch[0]!r}"
+            )
+
+        # Fail closed if canon and dup ever played head-to-head
+        h2h = conn.execute(
+            """SELECT id FROM core.matches
+               WHERE (home_team_id = %s AND away_team_id = %s)
+                  OR (home_team_id = %s AND away_team_id = %s)
+               LIMIT 1""",
+            (c_id, d_id, d_id, c_id),
+        ).fetchone()
+        if h2h is not None:
+            raise ValueError(
+                f"Refusing unhijack: teams {c_id} and {d_id} played head-to-head in match id={h2h[0]}"
+            )
+
+        # Both teams MUST hold distinct current opta keys
+        canon_opta = conn.execute(
+            """SELECT provider_key FROM core.provider_ids
+               WHERE entity_type = 'team' AND provider = 'opta' AND entity_id = %s AND is_current""",
+            (c_id,),
+        ).fetchone()
+        dup_opta = conn.execute(
+            """SELECT provider_key FROM core.provider_ids
+               WHERE entity_type = 'team' AND provider = 'opta' AND entity_id = %s AND is_current""",
+            (d_id,),
+        ).fetchone()
+        if canon_opta is None or dup_opta is None:
+            raise ValueError(
+                f"Both canon id={c_id} and dup id={d_id} must hold current opta keys "
+                f"(found canon={canon_opta[0] if canon_opta else None!r}, dup={dup_opta[0] if dup_opta else None!r})"
+            )
+        if canon_opta[0] == dup_opta[0]:
+            raise ValueError(f"Teams {c_id} and {d_id} share identical opta key {canon_opta[0]!r}")
+
+        # Detach opta always; also detach fbref when BOTH teams hold distinct current fbref keys
+        detach_provs: list[str] = ["opta"]
+        canon_fbref = conn.execute(
+            """SELECT provider_key FROM core.provider_ids
+               WHERE entity_type = 'team' AND provider = 'fbref' AND entity_id = %s AND is_current""",
+            (c_id,),
+        ).fetchone()
+        dup_fbref = conn.execute(
+            """SELECT provider_key FROM core.provider_ids
+               WHERE entity_type = 'team' AND provider = 'fbref' AND entity_id = %s AND is_current""",
+            (d_id,),
+        ).fetchone()
+        if canon_fbref is not None and dup_fbref is not None and canon_fbref[0] != dup_fbref[0]:
+            detach_provs.append("fbref")
+
+        # Identify amateur Opta-only matches (>= 2021, source='opta', no pitchapi key) on canon_id
+        amateur_rows = conn.execute(
+            """SELECT m.id, m.season_id, m.competition_season_id
+               FROM core.matches m
+               WHERE m.season_id >= 2021
+                 AND (m.home_team_id = %s OR m.away_team_id = %s)
+                 AND m.source = 'opta'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM core.provider_ids pa
+                   WHERE pa.entity_type = 'match' AND pa.provider = 'pitchapi' AND pa.entity_id = m.id
+                 )
+               ORDER BY m.season_id, m.id""",
+            (c_id, c_id),
+        ).fetchall()
+
+        dup_match_rows = conn.execute(
+            """SELECT id, season_id, competition_season_id
+               FROM core.matches
+               WHERE home_team_id = %s OR away_team_id = %s
+               ORDER BY season_id, id""",
+            (d_id, d_id),
+        ).fetchall()
+
+        restored_name = clean_canon_name or dup_name or old_canon_name
+        am_name = clean_detached_name or old_canon_name or f"Detached {canon_opta[0]}"
+        if not restored_name:
+            raise ValueError("Unable to determine restored canonical team name")
+
+        plan = {
+            "status": "ok",
+            "dry_run": dry_run,
+            "canon_id": c_id,
+            "dup_id": d_id,
+            "previous_canon_name": old_canon_name,
+            "restored_canon_name": restored_name,
+            "detached_amateur_name": am_name,
+            "detached_team_id": None,
+            "detached_providers": sorted(detach_provs),
+            "detached_keys": [f"opta:{canon_opta[0]}"] + ([f"fbref:{canon_fbref[0]}"] if "fbref" in detach_provs else []),
+            "promoted_keys_from_dup": [f"opta:{dup_opta[0]}"] + ([f"fbref:{dup_fbref[0]}"] if "fbref" in detach_provs else []),
+            "amateur_opta_matches_to_isolate": len(amateur_rows),
+            "dup_matches_to_move": len(dup_match_rows),
+            "agg_rows_deleted": 0,
+            "agg_status": "dry_run" if dry_run else "pending",
+        }
+        if dry_run:
+            return plan, [], set()
+
+        # === PHASE 1: ALL core.* mutations FIRST (strict universal lock order) ===
+        touched_editions: set[int] = set()
+        isolated_amateur_mids: list[tuple[int, int]] = []
+
+        # 1a) Create clean detached amateur team row and move detached provider keys + amateur Opta matches
+        amateur_tid = int(
+            conn.execute(
+                "INSERT INTO core.teams(name, country_code, is_national) VALUES (%s, %s, %s) RETURNING id",
+                (am_name, canon_country, canon_is_nat),
+            ).fetchone()[0]
+        )
+        plan["detached_team_id"] = amateur_tid
+
+        moved_detached_keys: list[tuple[str, str]] = []
+        for prov in sorted(detach_provs):
+            rows_mv = conn.execute(
+                """UPDATE core.provider_ids
+                   SET entity_id = %s, updated_at = now()
+                   WHERE entity_type = 'team' AND provider = %s AND entity_id = %s AND is_current
+                   RETURNING provider_key""",
+                (amateur_tid, prov, c_id),
+            ).fetchall()
+            for (k_mv,) in rows_mv:
+                moved_detached_keys.append((prov, str(k_mv)))
+
+        if amateur_rows:
+            am_by_season: dict[int, list[int]] = defaultdict(list)
+            am_editions: set[int] = set()
+            for mid, sid, ed_id in amateur_rows:
+                am_by_season[int(sid)].append(int(mid))
+                isolated_amateur_mids.append((int(sid), int(mid)))
+                if ed_id:
+                    am_editions.add(int(ed_id))
+                    if int(sid) >= 2025:
+                        touched_editions.add(int(ed_id))
+            _repoint_team_on_matches(conn, c_id, amateur_tid, am_by_season)
+            for ed_id in sorted(am_editions):
+                conn.execute(
+                    "INSERT INTO core.team_seasons(team_id, competition_season_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                    (amateur_tid, ed_id),
+                )
+                if not conn.execute(
+                    "SELECT 1 FROM core.matches WHERE competition_season_id = %s AND %s IN (home_team_id, away_team_id) LIMIT 1",
+                    (ed_id, c_id),
+                ).fetchone():
+                    conn.execute(
+                        "DELETE FROM core.team_seasons WHERE team_id = %s AND competition_season_id = %s",
+                        (c_id, ed_id),
+                    )
+
+        # Clean stale hijacker name on canon_id (exact case-insensitive match so shared aliases like 'Amiens' survive!)
+        if old_canon_name and old_canon_name.strip().lower() != restored_name.strip().lower():
+            old_low = old_canon_name.strip().lower()
+            conn.execute(
+                """DELETE FROM core.entity_names
+                   WHERE entity_type = 'team' AND entity_id = %s
+                     AND (lower(trim(name)) = %s OR normalized = %s)""",
+                (c_id, old_low, old_low),
+            )
+        if am_name and am_name.strip():
+            conn.execute(
+                """INSERT INTO core.entity_names(entity_type, entity_id, name, normalized, kind, source)
+                   VALUES ('team', %s, %s, lower(%s), 'official', 'opta')
+                   ON CONFLICT DO NOTHING""",
+                (amateur_tid, am_name, am_name),
+            )
+
+        # 1b) Restore canonical team name/country & collect dup's provider keys before moving
+        dup_all_keys = [
+            (str(r[0]), str(r[1]))
+            for r in conn.execute(
+                """SELECT provider::text, provider_key
+                   FROM core.provider_ids
+                   WHERE entity_type = 'team' AND entity_id = %s
+                   ORDER BY provider, provider_key""",
+                (d_id,),
+            ).fetchall()
+        ]
+        conn.execute(
+            """UPDATE core.teams
+               SET name = %s,
+                   country_code = coalesce(country_code, %s),
+                   updated_at = now()
+               WHERE id = %s""",
+            (restored_name, dup_country, c_id),
+        )
+        if restored_name and restored_name.strip():
+            conn.execute(
+                """INSERT INTO core.entity_names(entity_type, entity_id, name, normalized, kind, source)
+                   VALUES ('team', %s, %s, lower(%s), 'official', 'opta')
+                   ON CONFLICT DO NOTHING""",
+                (c_id, restored_name, restored_name),
+            )
+
+        _rebind_provider_ids(conn, "team", d_id, c_id)
+        conn.execute(
+            """INSERT INTO core.entity_names(entity_type, entity_id, name, normalized, kind, source)
+               SELECT 'team', %s, name, normalized, kind, source
+               FROM core.entity_names WHERE entity_type = 'team' AND entity_id = %s
+               ON CONFLICT DO NOTHING""",
+            (c_id, d_id),
+        )
+        conn.execute(
+            "DELETE FROM core.entity_names WHERE entity_type = 'team' AND entity_id = %s",
+            (d_id,),
+        )
+
+        # 1c) Move dup's matches (all 25 per-match child tables) & non-match team tables to canon_id
+        if dup_match_rows:
+            dup_by_season: dict[int, list[int]] = defaultdict(list)
+            for mid, sid, ed_id in dup_match_rows:
+                dup_by_season[int(sid)].append(int(mid))
+                if ed_id and int(sid) >= 2025:
+                    touched_editions.add(int(ed_id))
+            _repoint_team_on_matches(conn, d_id, c_id, dup_by_season)
+
+        conn.execute(
+            """INSERT INTO core.team_seasons(team_id, competition_season_id)
+               SELECT %s, competition_season_id FROM core.team_seasons WHERE team_id = %s
+               ON CONFLICT DO NOTHING""",
+            (c_id, d_id),
+        )
+        conn.execute("DELETE FROM core.team_seasons WHERE team_id = %s", (d_id,))
+
+        conn.execute(
+            """DELETE FROM core.standings_official d
+               WHERE d.team_id = %s
+                 AND EXISTS (
+                   SELECT 1 FROM core.standings_official c
+                   WHERE c.competition_season_id = d.competition_season_id
+                     AND c.stage IS NOT DISTINCT FROM d.stage
+                     AND c.group_name IS NOT DISTINCT FROM d.group_name
+                     AND c.team_id = %s AND c.source = d.source
+                 )""",
+            (d_id, c_id),
+        )
+        conn.execute("UPDATE core.standings_official SET team_id = %s WHERE team_id = %s", (c_id, d_id))
+
+        conn.execute("UPDATE core.league_player_seasons SET team_id = %s WHERE team_id = %s", (c_id, d_id))
+        conn.execute("UPDATE core.player_market_values SET team_id = %s WHERE team_id = %s", (c_id, d_id))
+        conn.execute("UPDATE core.player_transfers SET from_team_id = %s WHERE from_team_id = %s", (c_id, d_id))
+        conn.execute("UPDATE core.player_transfers SET to_team_id = %s WHERE to_team_id = %s", (c_id, d_id))
+
+        for tbl, key_cols in (
+            ("player_career_seasons", ("player_id", "season_label", "competition_name")),
+            ("player_contracts", ("player_id", "start_date")),
+            ("player_national_caps", ("player_id", "as_of")),
+            ("ranking_rows", ("edition_id",)),
+            ("team_coach_tenures", ("coach_id", "start_date")),
+        ):
+            cond = sql.SQL(" AND ").join(
+                sql.SQL("c.{col} = d.{col}").format(col=sql.Identifier(col))
+                for col in key_cols
+            )
+            conn.execute(
+                sql.SQL(
+                    """DELETE FROM core.{t} d
+                       WHERE d.team_id = %s
+                         AND EXISTS (SELECT 1 FROM core.{t} c WHERE c.team_id = %s AND {cond})"""
+                ).format(t=sql.Identifier(tbl), cond=cond),
+                (d_id, c_id),
+            )
+            conn.execute(
+                sql.SQL("UPDATE core.{t} SET team_id = %s WHERE team_id = %s").format(t=sql.Identifier(tbl)),
+                (c_id, d_id),
+            )
+
+        # Mark dup merged_into = canon (flattening chains, never DELETE core.teams)
+        conn.execute(
+            "UPDATE core.teams SET merged_into = %s, updated_at = now() WHERE id = %s OR merged_into = %s",
+            (c_id, d_id, d_id),
+        )
+
+        # === PHASE 2: ALL ops.provider_links locks & updates BEFORE ops.reep_links (ascending key order) ===
+        pl_updates: dict[tuple[str, str], int] = {}
+        for prov, key in moved_detached_keys:
+            pl_updates[(prov, key)] = amateur_tid
+        for prov, key in dup_all_keys:
+            pl_updates[(prov, key)] = c_id
+        # Pre-lock any remaining reep_bridge ops.provider_links rows on dup_id (incl. quarantined) before Phase 3
+        extra_dup_pl = [
+            (str(r[0]), str(r[1]))
+            for r in conn.execute(
+                """SELECT provider::text, provider_key
+                   FROM ops.provider_links
+                   WHERE entity_type = 'team' AND entity_id = %s AND rule = 'reep_bridge'
+                   ORDER BY provider::text, provider_key""",
+                (d_id,),
+            ).fetchall()
+        ]
+        all_pl_keys = sorted(set(pl_updates) | set(extra_dup_pl))
+        for prov, key in all_pl_keys:
+            if (prov, key) in pl_updates:
+                new_eid = pl_updates[(prov, key)]
+                conn.execute(
+                    """UPDATE ops.provider_links
+                       SET entity_id = %s
+                       WHERE entity_type = 'team' AND provider = %s AND provider_key = %s
+                         AND rule = 'reep_bridge' AND quarantined_at IS NULL
+                         AND entity_id IS DISTINCT FROM %s""",
+                    (new_eid, prov, key, new_eid),
+                )
+            else:
+                conn.execute(
+                    """SELECT 1 FROM ops.provider_links
+                       WHERE entity_type = 'team' AND provider = %s AND provider_key = %s
+                       FOR UPDATE""",
+                    (prov, key),
+                )
+
+        # === PHASE 3: ops.reep_links updates ===
+        if _has_reep_links_table(conn):
+            for prov, key in sorted(moved_detached_keys):
+                rebind_reep_link_key(
+                    conn, "team", prov, key, amateur_tid, is_current=True, reason="team_unhijacked",
+                )
+            rebind_reep_links_on_merge(conn, "team", d_id, c_id, reason="team_merged")
+
+        # === PHASE 4: ops.dirty_scopes (dup cleanup) & ops.resource_versions ===
+        conn.execute("DELETE FROM ops.dirty_scopes WHERE team_id = %s", (d_id,))
+        for tid_v in sorted({c_id, amateur_tid}):
+            _bump_resource_version(conn, "team", tid_v)
+
+        return plan, isolated_amateur_mids, touched_editions
+
+    if dry_run:
+        plan, _, _ = _run_beat1()
+        return plan
+
+    with conn.transaction():
+        plan, isolated_amateur_mids, touched_editions = _run_beat1()
+
+    # === BEAT 2 (agg): self-healing PK-ordered purge of merged dup + isolated amateur team_elo ===
+    agg_target = calc_conn if calc_conn is not None else conn
+    agg_ok = True
+    t_agg_rep = purge_merged_team_agg(
+        conn, agg_target, team_ids=[d_id], dry_run=False, rebuild_historical=False,
+    )
+    plan["agg_rows_deleted"] += int(t_agg_rep.get("rows_deleted", 0))
+    if t_agg_rep.get("status") != "ok":
+        agg_ok = False
+
+    elo_pk = _load_agg_table_pks(agg_target).get("team_elo")
+
+    def _do_del_dup_elo(pk=elo_pk):
+        return _delete_agg_pk_ordered(
+            agg_target,
+            sql.Identifier("agg"),
+            sql.Identifier("team_elo"),
+            "e",
+            pk,
+            sql.SQL("e.team_id = %s"),
+            (d_id,),
+        )
+
+    ok_dup_elo, del_dup_elo = _run_agg_tx_with_retry(agg_target, _do_del_dup_elo, label="unhijack_dup_team_elo")
+    plan["agg_rows_deleted"] += int(del_dup_elo or 0)
+    if not ok_dup_elo:
+        agg_ok = False
+
+    if isolated_amateur_mids:
+        for am_chunk in _agg_chunked(sorted(isolated_amateur_mids), 200):
+            a_sids = [x[0] for x in am_chunk]
+            a_mids = [x[1] for x in am_chunk]
+
+            def _do_del_elo(pk=elo_pk, s_=a_sids, m_=a_mids):
+                return _delete_agg_pk_ordered(
+                    agg_target,
+                    sql.Identifier("agg"),
+                    sql.Identifier("team_elo"),
+                    "e",
+                    pk,
+                    sql.SQL("(e.season_id, e.match_id) IN (SELECT * FROM unnest(%s::smallint[], %s::integer[]))"),
+                    (s_, m_),
+                )
+
+            ok_elo, del_elo = _run_agg_tx_with_retry(agg_target, _do_del_elo, label="unhijack_isolated_amateur_elo")
+            plan["agg_rows_deleted"] += int(del_elo or 0)
+            if not ok_elo:
+                agg_ok = False
+
+    plan["agg_status"] = "ok" if agg_ok else "incomplete"
+    if not agg_ok:
+        plan["status"] = "incomplete"
+
+    # Enqueue dirty_scopes strictly AFTER Beat-2 agg purge succeeds (PN-98)
+    if agg_ok and touched_editions:
+        with conn.transaction():
+            conn.execute(
+                """INSERT INTO ops.dirty_scopes(scope_kind, player_id, team_id, competition_season_id)
+                   SELECT 'competition_season'::ops.scope_kind, NULL::integer, NULL::integer, e
+                   FROM unnest(%s::integer[]) AS e
+                   ON CONFLICT (scope_kind, player_id, team_id, competition_season_id, cohort_id) DO UPDATE
+                   SET revision = ops.dirty_scopes.revision + 1, queued_at = now()""",
+                (sorted(touched_editions),),
+            )
+            for ed_id in sorted(touched_editions):
+                _bump_resource_version(conn, "competition_season", ed_id)
+            _bump_resource_version(conn, "home", 1)
+
+    return plan
