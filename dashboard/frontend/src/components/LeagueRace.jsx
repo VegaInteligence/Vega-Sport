@@ -92,7 +92,7 @@ export default function LeagueRace({ competition, season }) {
                     </th>
                     <td className="league-race-minutes">{number(p.minutes)}</td>
                     <td>
-                      <Grade value={p.grade} title={td("comp.round.seasonGradeTitle")} />
+                      <Grade value={p.grade} scale={10} title={td("comp.round.seasonGradeTitle")} />
                     </td>
                   </tr>
                 ))}

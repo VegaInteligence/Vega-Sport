@@ -276,7 +276,7 @@ export function probableImages(payload) {
 // The board's columns: a figure, its total (« 37 / 49 ») or its share (« 5 (3) »), and its digits.
 export const BOARD_COLUMNS = [
   { key: "minutes", label: "Min" },
-  { key: "grade", label: "Note Vega" },
+  { key: "grade", label: "Note /10" },
   { key: "goals", label: "B" },
   { key: "assists", label: "PD" },
   { key: "xg", label: "xG", digits: 2 },

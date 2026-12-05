@@ -269,6 +269,23 @@
     "zones d'activité": "Zone del campo in cui squadra o giocatore hanno toccato palla.",
     "tacles + interc.": "Contrasti e intercetti combinati.",
     "elo": "Forza del club: sale battendo avversari più forti e scende altrimenti.",
-    "niveau du championnat": "Forza media dei club del campionato su una scala comune."
-  }
+    "niveau du championnat": "Forza media dei club del campionato su una scala comune.",
+    "note /10": "Voto partita su 10: misura la prestazione nella singola gara rispetto al ruolo (5,0 è una partita nella media).",
+    "note / match": "Media dei voti partita del giocatore su 10 nel periodo selezionato.",
+    "note du match": "Voto partita su 10 rispetto al ruolo (5,0 è una partita nella media).",
+    "score vega": "Livello complessivo del giocatore su 100: combina rendimento in campo e livello delle competizioni.",
+    "force club": "Livello complessivo del club su 100 basato sul rating Elo delle gare ufficiali.",
+    "profil tactique": "Profilo descrittivo del club in percentili per fase di gioco rispetto al gruppo di riferimento.",
+    "profil par rôle": "Posizionamento descrittivo del giocatore in percentili sugli assi principali del suo ruolo."
+  },
+  "note vega": "Voto medio su 10 nelle partite della stagione (20 minuti o più): 5,0 corrisponde a una gara nella media.",
+  "note": "Voto della partita su 10: 5,0 corrisponde a una prestazione nella media.",
+  "note vega du match": "Voto della partita su 10: 5,0 corrisponde a una prestazione nella media.",
+  "note /10": "Voto della partita su 10: 5,0 corrisponde a una prestazione nella media.",
+  "note / match": "Voto medio su 10 nelle partite valutate della stagione (20 minuti o più).",
+  "indice vega": "Score Vega su 100: contributo corretto per il livello del campionato; 100 è il migliore.",
+  "niveau actuel": "Score Vega stagionale su 100: contributo corretto per il livello del campionato.",
+  "indice / 100": "Score Vega su 100.",
+  "contribution": "Contributo di questa gara allo Score Vega.",
+  "profil tactique": "Percentili del club per fase di gioco rispetto al suo gruppo di riferimento."
 }

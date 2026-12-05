@@ -138,7 +138,7 @@ export default function PlayerFormTrends({ trend = "up" }) {
                       {minutes ? (
                         `${row.minutes_last}′`
                       ) : (
-                        <Grade value={row.grade_last} />
+                        <Grade value={row.grade_last} scale={10} />
                       )}
                     </td>
                     <td className={s.num}>

@@ -9,7 +9,6 @@ const text = (value, length = 100) =>
 export const DEFAULT_COLUMNS = [
   "matches",
   "minutes",
-  "grade",
   "goals",
   "assists",
   "xg",

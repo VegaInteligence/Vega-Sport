@@ -213,7 +213,7 @@ function RankColumn({ from, to, ranking }) {
         <span>{t("ranking.club")}</span>
         <span>{t("ballonDor.gapToFirst")}</span>
         <span>
-          <Term hint={t("ballonDor.seasonScoreHint")}>{t("home.colScore")}</Term>
+          <Term hint={t("ballonDor.seasonScoreHint")}>{t("ballonDor.colSeasonScore")}</Term>
         </span>
       </div>
       <ol className="rank-list" start={from} role="list">

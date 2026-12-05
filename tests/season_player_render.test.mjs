@@ -76,9 +76,9 @@ test("season overview shows the scout layout without a detailed statistics short
   const bare = html.replace(/<span class="hint"[^>]*>i<\/span>/g, "").replace(/<span class="term-tail">([^<]*)<\/span>/g, "$1");
   assert.match(bare, /<span>Passes décisives<\/span><strong>0<\/strong>/);
   assert.match(bare, /<h3>Profil statistique<\/h3>/);
-  // The role index sits inside the statistical profile, as level bars only (no gauge).
-  assert.doesNotMatch(bare, /<h3>Indice Vega par rôle<\/h3>/);
-  assert.match(bare, /<h4[^>]*>Indice Vega par rôle<\/h4>/);
+  // The role profile sits inside the statistical profile, as level bars only (no gauge).
+  assert.doesNotMatch(bare, /<h3>Profil par rôle<\/h3>/);
+  assert.match(bare, /<h4[^>]*>Profil par rôle<\/h4>/);
   // The skill scores sit in the same card, beside the radar, as on the club's card.
   assert.doesNotMatch(bare, /<h3>Scores par compétence<\/h3>/);
   assert.match(bare, /<h4[^>]*>Scores par compétence<\/h4>/);

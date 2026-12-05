@@ -27,6 +27,7 @@ import { playerCompetitionHref } from "../services/player-competition-navigation
 import { supportsCompactRead } from "../services/compact-reads.js";
 import { UEFA_NATIONS_ID } from "../services/uefa-nations-snapshot.js";
 import { number } from "../services/format.js";
+import { matchGrade10 } from "../services/grades.js";
 import { nationalTeamName } from "../services/national-flags.js";
 import { isNationalTeamCompetition } from "../services/player-team-seasons.js";
 import { AsyncState, Media, Skeleton } from "./UI.jsx";
@@ -106,10 +107,10 @@ function ProfileCells({
       })}
       <td>
         <ObservedValue
-          value={profile.grade}
+          value={matchGrade10(profile.grade)}
           count={profile.gradeCount}
           total={total}
-          decimals={0}
+          decimals={1}
         />
       </td>
       {discipline &&
@@ -168,7 +169,7 @@ function SeasonTable({
     ["goals", t("home.goals")],
     ["assists", t("home.assistsShort")],
     ["xg", "xG"],
-    ["grade", t("common.vegaGrade")],
+    ["grade", td("club.squadTable.vegaGrade")],
   ];
   return (
     <>

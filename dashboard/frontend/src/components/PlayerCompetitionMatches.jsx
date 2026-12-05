@@ -16,6 +16,7 @@ import {
 import { Media, Segments } from "./UI.jsx";
 import NationalFlag from "./NationalFlag.jsx";
 import { playerCompetitionHref } from "../services/player-competition-navigation.js";
+import { matchGrade10 } from "../services/grades.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { localizeCountry } from "../i18n/countries.js";
 import { localizePositionBucket } from "../i18n/domain.js";
@@ -195,7 +196,7 @@ export default function PlayerCompetitionMatches({
                       <>
                         <th scope="col"><Term>xG</Term></th>
                         <th scope="col"><Term>xA</Term></th>
-                        <th scope="col"><Term label="Note Vega">{t("common.vegaGrade")}</Term></th>
+                        <th scope="col"><Term label="Note /10">{t("common.matchGrade")}</Term></th>
                       </>
                     )}
                   </tr>
@@ -241,7 +242,7 @@ export default function PlayerCompetitionMatches({
                           <>
                             <td>{formatLocalizedNumber(row?.xg, 2, locale)}</td>
                             <td>{formatLocalizedNumber(row?.xa, 2, locale)}</td>
-                            <td>{formatLocalizedNumber(row?.grade, 0, locale)}</td>
+                            <td>{formatLocalizedNumber(matchGrade10(row?.grade), 1, locale)}</td>
                           </>
                         )}
                       </tr>

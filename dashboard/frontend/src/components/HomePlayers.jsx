@@ -13,7 +13,7 @@ import { number } from "../services/format.js";
 import { Kicker, lastName, matchHref, relativeDay, shortDay } from "./HomeCommon.jsx";
 import { playerLeaderboardHref } from "../services/player-leaderboard.js";
 import { matchDay, weekPeriodLabel } from "../services/home-insights.js";
-import { GRADE_HIGH } from "../services/grades.js";
+import { GRADE_HIGH, matchGrade10 } from "../services/grades.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { pluralKey } from "../i18n/engine.js";
 
@@ -27,13 +27,14 @@ const capitalized = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 function GradePill({ grade }) {
   const { t } = useI18n();
   const known = Number.isFinite(grade);
+  const shown = known ? number(matchGrade10(grade), 1) : null;
   return (
     <span
       className="home-grade"
       data-high={known && Math.round(grade) >= GRADE_HIGH ? "" : undefined}
-      aria-label={known ? t("home.gradeAria", { grade: number(grade, 0) }) : t("home.noGradeThisWeek")}
+      aria-label={known ? t("home.gradeAria", { grade: shown }) : t("home.noGradeThisWeek")}
     >
-      {known ? number(grade, 0) : "–"}
+      {known ? shown : "–"}
     </span>
   );
 }
@@ -47,7 +48,7 @@ function recentLabel(r, lang, t) {
   return t("home.recentGradeAria", {
     day: shortDay(matchDay(r), lang),
     score,
-    grade: number(r.grade, 0),
+    grade: number(matchGrade10(r.grade), 1),
   });
 }
 
@@ -79,8 +80,8 @@ function RecentMatch({ row: r }) {
         r.team && <p className={tip.bubbleNote}>{r.team}</p>
       )}
       <div className={tip.bubbleLine}>
-        <span>{t("common.vegaGrade")}</span>
-        <b>{number(r.grade, 0)}</b>
+        <span>{t("common.matchGrade")}</span>
+        <b>{number(matchGrade10(r.grade), 1)}</b>
       </div>
       {facts.length > 0 && <p className={tip.bubbleNote}>{facts.join(" · ")}</p>}
     </>
@@ -165,8 +166,8 @@ export function PlayerOfTheWeek({
       )}
       <div className="home-potw-big">
         <div>
-          <b>{number(p.grade, 0)}</b>
-          <span><Term label="Note Vega du match">{t("home.potwMatchGrade")}</Term></span>
+          <b>{number(matchGrade10(p.grade), 1)}</b>
+          <span><Term label="Note du match">{t("home.potwMatchGrade")}</Term></span>
         </div>
         <div>
           <b>{number(p.goals || 0)}</b>

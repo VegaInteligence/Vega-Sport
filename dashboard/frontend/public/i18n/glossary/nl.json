@@ -269,6 +269,19 @@
     "zones d'activité": "Waar het team of een speler de bal raakte tijdens de wedstrijd.",
     "tacles + interc.": "Tackles en onderscheppingen gecombineerd.",
     "elo": "Clubsterkte: stijgt bij winst op sterkere tegenstanders en daalt anders.",
-    "niveau du championnat": "Gemiddelde clubsterkte van de competitie op een gezamenlijke schaal."
-  }
+    "niveau du championnat": "Gemiddelde clubsterkte van de competitie op een gezamenlijke schaal.",
+    "note /10": "Wedstrijdcijfer op 10: beoordeelt een speler in één wedstrijd ten opzichte van zijn rol (5,0 is gemiddeld).",
+    "note / match": "Gemiddeld wedstrijdcijfer van de speler op 10 in de gekozen periode.",
+    "note du match": "Wedstrijdcijfer op 10 ten opzichte van de rol (5,0 is gemiddeld).",
+    "score vega": "Algemeen spelersniveau op 100: combineert prestaties op het veld met de sterkte van de competities.",
+    "force club": "Algemene clubsterkte op 100 op basis van de Elo-rating van officiële wedstrijden.",
+    "profil tactique": "Beschrijvend clubprofiel in percentielen per spelfase vergeleken met de referentiegroep.",
+    "profil par rôle": "Beschrijvende percentielpositie van de speler op de belangrijkste assen van zijn rol."
+  },
+  "note vega": "Gemiddeld cijfer op 10 over de seizoensduels (20 minuten of meer): 5,0 is een gemiddelde wedstrijd.",
+  "note": "Wedstrijdcijfer op 10: 5,0 is een gemiddelde prestatie.",
+  "note vega du match": "Wedstrijdcijfer op 10: 5,0 is een gemiddelde prestatie.",
+  "note /10": "Wedstrijdcijfer op 10: 5,0 is een gemiddelde prestatie.",
+  "note / match": "Gemiddeld cijfer op 10 over de beoordeelde seizoensduels (20 minuten of meer).",
+  "profil tactique": "Percentielen van de club per spelfase vergeleken met de referentiegroep."
 }

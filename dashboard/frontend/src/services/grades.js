@@ -10,6 +10,11 @@ import { isNumber } from "./format.js";
 /** The grade of a normal score z: 100 / (1 + 10^(−z/4)). */
 export const gradeOf = (z) => 100 / (1 + 10 ** (-z / 4));
 
+/** Convert a 0–100 match grade to the user-facing 0–10 match scale; null when non-finite or out of bounds. */
+export function matchGrade10(value) {
+  return isNumber(value) && value >= 0 && value <= 100 ? value / 10 : null;
+}
+
 const GRADE_EPS = 0.05;
 
 /** Exact inverse of `gradeOf(z)`, clamped safely inside (0, 100) to avoid ±Infinity. */

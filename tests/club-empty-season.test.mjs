@@ -58,6 +58,7 @@ async function loadUI() {
     "../services/club-supported.js": supported,
     // The checked image resolver (the real module).
     "../services/format.js": await import("../dashboard/frontend/src/services/format.js"),
+    "../services/grades.js": await import("../dashboard/frontend/src/services/grades.js"),
     // A CSS module: every class reads as its own name.
     "./ClubScout.module.css": { __esModule: true, default: new Proxy({}, { get: (_, name) => String(name) }) },
   };

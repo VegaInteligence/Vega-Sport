@@ -20,6 +20,7 @@ import {
   pairedXg,
   sumKnown,
 } from "../services/club-supported.js";
+import { matchGrade10 } from "../services/grades.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { useGlossary } from "../i18n/glossary-client.js";
 import { formatOrdinal, pluralKey } from "../i18n/engine.js";
@@ -1652,7 +1653,7 @@ export function SquadTable({ dossier, mark = null, limit = 30 }) {
             <th scope="col"><Term label="Buts">{td("club.shots.fig.goals")}</Term></th>
             <th scope="col"><Term label="PD">{td("club.squadTable.assists")}</Term></th>
             <th scope="col"><Term>xG + xA</Term></th>
-            <th scope="col"><Term label="Note Vega">{td("club.squadTable.vegaGrade")}</Term></th>
+            <th scope="col"><Term label="Note /10">{td("club.squadTable.vegaGrade")}</Term></th>
           </tr>
         </thead>
         <tbody>
@@ -1705,7 +1706,7 @@ export function SquadTable({ dossier, mark = null, limit = 30 }) {
                     ? "—"
                     : fmtNum((xg || 0) + (xa || 0), 1, false, locale)}
                 </td>
-                <td>{fmtNum(player.grade, 0, false, locale)}</td>
+                <td>{fmtNum(matchGrade10(player.grade), 1, false, locale)}</td>
               </tr>
             );
           })}

@@ -31,6 +31,7 @@ import {
   nationalTeamName,
 } from "../services/national-flags.js";
 import { PositionsPitch } from "./PlayerScoutCharts.jsx";
+import { matchGrade10 } from "../services/grades.js";
 import { availability, injuryRows, usePlayerInjuries } from "../services/player-availability.js";
 import { Term } from "./Hint.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
@@ -388,7 +389,7 @@ export function PlayerScoutTiles({ data, vega, season, profile, onTab }) {
       </section>
       <section className={s.tile}>
         <p className={s.railTitle}>
-          <i className={s.railName}><Term label="Indice Vega">{td("player.tile.vegaIndex")}</Term></i>{" "}
+          <i className={s.railName}><Term label="Score Vega">{td("player.tile.vegaIndex")}</Term></i>{" "}
           <span>{td("player.tile.outOf100")}</span>
         </p>
         <div className={s.indexRow}>
@@ -517,9 +518,9 @@ export function PlayerScoutStrip({
       value: `${formatLocalizedNumber(goals, 0, locale)} · ${formatLocalizedNumber(assists ?? 0, 0, locale)}`,
     },
     profile?.grade != null && {
-      termLabel: "Note Vega",
-      label: t("common.vegaGrade"),
-      value: formatLocalizedNumber(profile.grade, 0, locale),
+      termLabel: "Note / match",
+      label: td("player.overview.matchGradeAvg"),
+      value: formatLocalizedNumber(matchGrade10(profile.grade), 1, locale),
     },
   ].filter(Boolean);
   if (!mounted) return null;

@@ -18,6 +18,7 @@ import {
   weightedAge,
 } from "../services/profile-blocks.js";
 import { json, useResource } from "../services/resources.js";
+import { useClubRanking } from "../services/power-ranking.js";
 import { liveForecast, share, useMatchForecast } from "../services/forecasts.js";
 import { isLiveWindow, isProvisionalFallbackWindow } from "../services/live-client.js";
 import { liveTickState } from "../services/match-live.js";
@@ -144,6 +145,11 @@ export function ClubHero({ dossier, segments }) {
   const { td, lang, locale } = useI18n();
   const self = dossier.self,
     r = self.record;
+  const clubRanking = useClubRanking(dossier.season);
+  const powerClub = useMemo(
+    () => (clubRanking?.value || []).find((row) => row.teamId === dossier.id) || null,
+    [clubRanking?.value, dossier.id],
+  );
   // Points and xPts of the same matches (club-supported.js).
   const paired = pairedPoints(self);
   const gap = paired.delta;
@@ -192,10 +198,18 @@ export function ClubHero({ dossier, segments }) {
         {
           key: "index",
           label: td("club.hero.vegaIndex"),
-          value: self.vegaIndex ?? "—",
-          note: self.vegaRank
-            ? td("club.hero.rankInLeague", { rank: ordinal(self.vegaRank, lang) })
-            : null,
+          value:
+            powerClub?.score != null
+              ? fmtNum(powerClub.score, 0, false, locale)
+              : (self.vegaIndex ?? "—"),
+          note:
+            powerClub?.elo != null
+              ? `Elo ${fmtNum(Math.round(powerClub.elo), 0, false, locale)}${
+                  powerClub.rank ? ` · ${ordinal(powerClub.rank, lang)}` : ""
+                }`
+              : self.vegaRank
+                ? td("club.hero.rankInLeague", { rank: ordinal(self.vegaRank, lang) })
+                : null,
           lead: true,
         },
         {
@@ -503,7 +517,7 @@ export function Overview({ dossier, onTab, base = dossier }) {
       />
       <Card
         title={td("club.perf.title")}
-        term="Profil de performance"
+        term="Profil tactique"
         text={td("club.perf.text", {
           total,
           league:

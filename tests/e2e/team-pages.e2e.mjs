@@ -8,7 +8,7 @@
 //      (`header.team-hero`) with the crest, the h1 « Paris Saint-Germain » and a line naming the league; its corners 22 px.
 //  H2  At the head's right one track 40 px tall (±1) holding the season (« 2026/2027 ») and « Comparer à »; beside it
 //      « Favoris » (32 px, round) and « Rapport », a link to /rapport/?id=t_41iFW3.
-//  H3  Six figures in the head, in this order: the league (« Ligue 1 »), « Indice Vega », « Bilan », « Buts », « xPts »,
+//  H3  Six figures in the head, in this order: the league (« Ligue 1 »), « Force Club », « Bilan », « Buts », « xPts »,
 //      « Forme »; one row (same top ±2); the rank reads « 1er », « 2e »…; the form holds round marks (999 px).
 //  H4  The tabs: a 999 px track centred on the page (its left and right gaps equal ±2), « Vue d’ensemble » filled (ivory).
 //  H5  « Comparer à » is in the bar on the four referential tabs, gone on « Matchs et tendances »; its panel offers
@@ -136,8 +136,8 @@ await run("club", async () => {
     near(head.barHeight, 40, 1) && head.segments.length === 2 && /^\d{4}\/\d{4}$/.test(head.segments[0]) && head.fav?.text === "Favoris" &&
       near(head.fav.h, 32, 1) && round(head.fav.radius) && /^\/rapport\/?\?/.test(head.report || "") && new URLSearchParams((head.report || "").split("?")[1]).get("id") === CLUB);
   const labels = head.figs.map((f) => f.label);
-  check("H3 figures", "Ligue 1 · Indice Vega · Bilan · Buts · xPts · Forme, one row, a rank, round form marks", { labels, figs: head.figs, form: head.formRound },
-    labels.join("|") === "Ligue 1|Indice Vega|Bilan|Buts|xPts|Forme" && head.figs.every((f) => near(f.top, head.figs[0].top)) &&
+  check("H3 figures", "Ligue 1 · Force Club · Bilan · Buts · xPts · Forme, one row, a rank, round form marks", { labels, figs: head.figs, form: head.formRound },
+    labels.join("|") === "Ligue 1|Force Club|Bilan|Buts|xPts|Forme" && head.figs.every((f) => near(f.top, head.figs[0].top)) &&
       /^\d+(er|e)$/.test(head.figs[0].value || "") && head.formRound.length >= 3 && head.formRound.every(round));
   check("H4 tabs", "a 999 px track, centred (±2), Vue d’ensemble ivory", { track: head.track, selected: head.selected },
     round(head.track?.radius) && near(head.track?.left, head.track?.right) && head.selected?.text === "Vue d’ensemble" && head.selected?.bg === IVORY);

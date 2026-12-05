@@ -65,8 +65,8 @@ export function useMatchGrades(matchId, shouldRead = true) {
   return (enabled && !resource.error && resource.value) || NONE;
 }
 
-/** The grade's label for its tooltip: « Note Vega du match sur 100 · 3e du match ». */
+/** The grade's label for its tooltip: « Note du match sur 10 · 3e du match ». */
 export function gradeTitle(entry) {
   if (!entry) return "";
-  return `Note Vega du match sur 100 · ${entry.rank === 1 ? "1er" : `${entry.rank}e`} du match`;
+  return `Note du match sur 10 · ${entry.rank === 1 ? "1er" : `${entry.rank}e`} du match`;
 }

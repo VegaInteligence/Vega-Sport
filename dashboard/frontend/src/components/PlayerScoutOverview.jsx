@@ -18,7 +18,7 @@ import {
   seasonMetric,
 } from "../services/season-player.js";
 import { number } from "../services/format.js";
-import { gradeTone, seasonGrade } from "../services/grades.js";
+import { gradeTone, matchGrade10, seasonGrade } from "../services/grades.js";
 import { advancedMetric } from "./PlayerAdvancedStats.jsx";
 import {
   fmt,
@@ -291,10 +291,10 @@ function SeasonKpis({ profile, season, scope }) {
         : null,
     ],
     [
-      "Note Vega",
-      t("common.vegaGrade"),
-      subject.grade == null ? "—" : formatLocalizedNumber(subject.grade, 0, locale),
-      subject.grade == null ? null : td("player.tile.outOf100"),
+      "Note / match",
+      td("player.overview.matchGradeAvg"),
+      subject.grade == null ? "—" : formatLocalizedNumber(matchGrade10(subject.grade), 1, locale),
+      subject.grade == null ? null : td("player.tile.outOf10"),
     ],
     [
       "Min. par but ou PD",
@@ -516,7 +516,7 @@ function ScoutReading({ profile, best, traits }) {
         grade:
           profile.grade != null
             ? td("player.overview.readingVegaGrade", {
-                grade: formatLocalizedNumber(profile.grade, 0, locale),
+                grade: formatLocalizedNumber(matchGrade10(profile.grade), 1, locale),
               })
             : "",
       }),
@@ -585,7 +585,7 @@ function RecentForm({ profile, matches, onTab }) {
       term="Forme récente"
       text={td("player.overview.recentSub", {
         count: recent.length,
-        avg: formatLocalizedNumber(average, 0, locale),
+        avg: formatLocalizedNumber(matchGrade10(average), 1, locale),
       })}
       actions={
         onTab && (
@@ -883,7 +883,7 @@ export function PlayerGames({ profile, matches, logRows = profile.rows }) {
                 <th className={s.num}><Term>xG</Term></th>
                 <th className={s.num}><Term>xA</Term></th>
                 <th className={s.num}><Term label="Min / B+PD">{td("player.games.colMinPerGA")}</Term></th>
-                <th className={s.num}><Term label="Note Vega">{t("common.vegaGrade")}</Term></th>
+                <th className={s.num}><Term label="Note /10">{t("common.matchGrade")}</Term></th>
               </tr>
             </thead>
             <tbody>
@@ -902,7 +902,7 @@ export function PlayerGames({ profile, matches, logRows = profile.rows }) {
                       {rate ? `${formatLocalizedNumber(rate.minutes, 0, locale)}′` : "—"}
                     </td>
                     <td className={s.num}>
-                      {split.grade == null ? "—" : formatLocalizedNumber(split.grade, 0, locale)}
+                      {split.grade == null ? "—" : formatLocalizedNumber(matchGrade10(split.grade), 1, locale)}
                     </td>
                   </tr>
                 );
@@ -923,16 +923,16 @@ export function PlayerGames({ profile, matches, logRows = profile.rows }) {
               height={200}
               points={rated.map((row) => ({
                 x: shortDate(row.date, locale),
-                y: row.grade,
+                y: matchGrade10(row.grade),
                 row,
               }))}
-              domain={[0, 100]}
-              ticks={[25, 50, 75, 100]}
+              domain={[0, 10]}
+              ticks={[2, 4, 6, 8, 10]}
               labelEvery={Math.max(1, Math.ceil(rated.length / 15))}
               reference={{
-                y: average,
+                y: matchGrade10(average),
                 label: td("player.games.avgLabel", {
-                  value: formatLocalizedNumber(average, 0, locale),
+                  value: formatLocalizedNumber(matchGrade10(average), 1, locale),
                 }),
               }}
               ariaLabel={td("player.games.gradeByMatch")}
@@ -941,7 +941,7 @@ export function PlayerGames({ profile, matches, logRows = profile.rows }) {
                   title={`${opponent(point.row).name} · ${shortDate(point.row.date, locale)}`}
                   rows={[
                     [td("club.standings.compFallback"), point.row.league || "—"],
-                    [t("common.vegaGrade"), formatLocalizedNumber(point.row.grade, 0, locale)],
+                    [t("common.matchGrade"), formatLocalizedNumber(matchGrade10(point.row.grade), 1, locale)],
                     [td("player.games.goalsAstTip"), goalsAndAssists(point.row)],
                   ]}
                 />
@@ -969,7 +969,7 @@ export function PlayerGames({ profile, matches, logRows = profile.rows }) {
                 <th className={s.num}><Term>xA</Term></th>
                 <th className={s.num}><Term label="Tirs">{t("metrics.shots")}</Term></th>
                 <th className={s.num}><Term label="Dribbles">{td("player.games.colDribbles")}</Term></th>
-                <th className={s.num}><Term label="Note Vega">{t("common.vegaGrade")}</Term></th>
+                <th className={s.num}><Term label="Note /10">{t("common.matchGrade")}</Term></th>
               </tr>
             </thead>
             <tbody>
@@ -1005,9 +1005,9 @@ export function PlayerGames({ profile, matches, logRows = profile.rows }) {
                       {Number.isFinite(row.grade) ? (
                         <PercentileBadge
                           value={gradeShade(row.grade)}
-                          label={formatLocalizedNumber(row.grade, 0, locale)}
+                          label={formatLocalizedNumber(matchGrade10(row.grade), 1, locale)}
                           title={td("player.games.gradeTitle", {
-                            grade: formatLocalizedNumber(row.grade, 0, locale),
+                            grade: formatLocalizedNumber(matchGrade10(row.grade), 1, locale),
                           })}
                         />
                       ) : (

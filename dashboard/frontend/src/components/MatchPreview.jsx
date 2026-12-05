@@ -15,6 +15,7 @@ import { matchForecastReading, projectionRows, share, useMatchForecast, useSeaso
 import { beforeMatch, clubMetric, clubSquad, clubSummary } from "../services/club-analysis.js";
 import { formMatches, formMeans, gridReading, inForm, place, profileCount, SEASON_MINUTES, tableRow, tableSlices, useCompetitionTable } from "../services/match-preview.js";
 import { isNumber, number } from "../services/format.js";
+import { matchGrade10 } from "../services/grades.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { formatOrdinal, pluralKey } from "../i18n/engine.js";
 import {
@@ -167,7 +168,7 @@ function Heroes({ match, reading, clubs, absents }) {
             picture={<PlayerAvatar player={player} size={40} />}
             name={player.name}
             sub={td("match.preview.last5Matches")}
-            figure={number(player.grade, 0)}
+            figure={number(matchGrade10(player.grade), 1)}
             href={player.id}
             season={clubs.value?.season}
           />,
@@ -222,7 +223,7 @@ function greatAbsent(match, clubs, absents, t, td, locale) {
     side: best.side,
     player: { id: absence.player.id, name: absence.player.name, imageUrl: absence.player.imageUrl || profile.imageUrl },
     sub: [assists > 0 && `${assists} ${t("report.assistsShort")}`, back].filter(Boolean).join(" · "),
-    figure: goals > 0 ? t(pluralKey("common.goal", goals), { count: goals }) : number(profile.grade, 0),
+    figure: goals > 0 ? t(pluralKey("common.goal", goals), { count: goals }) : number(matchGrade10(profile.grade), 1),
   };
 }
 
@@ -514,7 +515,7 @@ function NotesCard({ match, rows, absents, season }) {
                 </span>
               </Link>
               <span className={s.minutes}>{number(p.minutes)}′</span>
-              <Grade value={p.grade} />
+              <Grade value={p.grade} scale={10} />
             </li>
           );
         })}

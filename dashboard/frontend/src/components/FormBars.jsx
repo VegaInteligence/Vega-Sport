@@ -3,10 +3,10 @@ import Link from "next/link";
 import React, { useEffect, useRef, useState } from "react";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { Media } from "./UI.jsx";
-import { gradeTone } from "../services/grades.js";
+import { gradeTone, matchGrade10 } from "../services/grades.js";
 import s from "./FormBars.module.css";
 import { useI18n } from "../i18n/I18nProvider.jsx";
-import { formatLocalizedDate, localizeResultWord } from "../i18n/details-client.js";
+import { formatLocalizedDate, formatLocalizedNumber, localizeResultWord } from "../i18n/details-client.js";
 
 /* A player's recent form: one thin bar per rated match on a faint 0–100 rail, a curve over
    the bars' tops, the period's average as a dotted hairline, and under each bar the match
@@ -33,6 +33,8 @@ const day = (value, narrow, locale) => {
 const versus = (item, td) => (item.home ? "vs" : td("chart.form.at"));
 const scoreText = (item) =>
   item.score ? `${item.score.for}–${item.score.against}` : "";
+const formatGrade10 = (grade, locale) =>
+  formatLocalizedNumber(matchGrade10(grade), 1, locale);
 /** What a screen reader hears for a column: who, how it ended, when, the grade. */
 function describe(item, t, td, locale) {
   const parts = [
@@ -43,7 +45,7 @@ function describe(item, t, td, locale) {
   if (item.result && item.score)
     parts.push(`${resultLower(item.result, t)} ${scoreText(item)}`);
   if (item.date) parts.push(day(item.date, false, locale));
-  parts.push(td("chart.form.gradeNum", { grade: Math.round(item.grade) }));
+  parts.push(td("chart.form.gradeNum", { grade: formatGrade10(item.grade, locale) }));
   return parts.join(", ");
 }
 
@@ -111,7 +113,8 @@ export default function FormBars({ items, average, ariaLabel }) {
   const x = (i) => column * (i + 0.5);
   const y = (value) =>
     top + inner - (Math.max(0, Math.min(100, value)) / 100) * inner;
-  const mean = Number.isFinite(average) ? Math.round(average) : null;
+  const mean = Number.isFinite(average) ? average : null;
+  const meanLabel = mean != null ? formatGrade10(mean, locale) : null;
   const tip = active != null && !tapped ? items[active] : null;
   const picked = active != null && tapped ? items[active] : null;
   const href = (item) => f.href("/matchs/", { id: item.matchId });
@@ -148,7 +151,7 @@ export default function FormBars({ items, average, ariaLabel }) {
           y2={y(0) + 0.5}
         />
         {mean != null && (
-          <g data-average={mean}>
+          <g data-average={meanLabel}>
             <line
               className={s.average}
               x1={0}
@@ -162,12 +165,12 @@ export default function FormBars({ items, average, ariaLabel }) {
               y={y(mean) + 4}
               textAnchor="end"
             >
-              {mean}
+              {meanLabel}
             </text>
           </g>
         )}
         {items.map((item, i) => {
-          const shown = Math.round(item.grade);
+          const shown = formatGrade10(item.grade, locale);
           return (
             <g
               key={item.key}
@@ -216,7 +219,7 @@ export default function FormBars({ items, average, ariaLabel }) {
               y={y(item.grade) - 10}
               textAnchor="middle"
             >
-              {Math.round(item.grade)}
+              {formatGrade10(item.grade, locale)}
             </text>
           </g>
         ))}

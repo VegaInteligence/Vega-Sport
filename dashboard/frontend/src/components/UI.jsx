@@ -7,7 +7,7 @@ import mediaStyles from "./Media.module.css";
 import React, { useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { localizeServiceError } from "../i18n/domain.js";
-import { GRADE_HIGH } from "../services/grades.js";
+import { GRADE_HIGH, matchGrade10 } from "../services/grades.js";
 import {
   number,
   safeImageUrl,
@@ -298,14 +298,20 @@ export function AsyncState({ resource, children, loading }) {
     children(resource.value)
   );
 }
-/** Vega's grade of a match or a season, out of 100 (50 an ordinary match of the role). */
-export function Grade({ value, title }) {
+/** Vega's score (/100) or match grade (/10 when scale === 10). */
+export function Grade({ value, title, scale = 100 }) {
   const { t } = useI18n();
+  const shown = scale === 10 ? number(matchGrade10(value), 1) : number(value, 0);
+  const fallbackTitle = scale === 10 ? t("ui.vegaGradeOutOf10") : t("ui.vegaGradeOutOf100");
   return (
-    <span className={`rating-pill${value >= GRADE_HIGH ? " rating-high" : ""}`} title={title ?? t("ui.vegaGradeOutOf100")}>
-      {number(value, 0)}
+    <span className={`rating-pill${value >= GRADE_HIGH ? " rating-high" : ""}`} title={title ?? fallbackTitle}>
+      {shown}
     </span>
   );
+}
+/** Single-match grade displayed on the 0–10 scale (1 decimal). */
+export function MatchGrade({ value, title }) {
+  return <Grade value={value} title={title} scale={10} />;
 }
 export function Segments({ label, value, items, onChange }) {
   return (

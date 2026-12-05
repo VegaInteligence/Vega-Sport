@@ -22,7 +22,7 @@ import {
 } from "../services/match-tabs.js";
 import { liveEventsToLineupEvents } from "../services/match-live.js";
 import { number } from "../services/format.js";
-import { GRADE_HIGH } from "../services/grades.js";
+import { GRADE_HIGH, matchGrade10 } from "../services/grades.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { pluralKey } from "../i18n/engine.js";
 import { formatShortIsoDate } from "../i18n/details-client.js";
@@ -163,7 +163,7 @@ function PlayerLine({ p, row }) {
     <>
       <p className={s.bubbleHead}>
         {p.name}
-        {p.grade != null && <span className={`${s.grade} ${gradeTone(p.grade)}`}>{number(p.grade, 0)}</span>}
+        {p.grade != null && <span className={`${s.grade} ${gradeTone(p.grade)}`}>{number(matchGrade10(p.grade), 1)}</span>}
       </p>
       <p className={s.bubbleNote}>{facts.join(" · ") || td("match.noStat")}</p>
       {p.cards.map((c, i) => (
@@ -210,7 +210,7 @@ function Marker({ p, side, standing, bubble, row, basis, onOpen, recent }) {
       <span className={s.markerPhoto}>
         <Media name={p.name} url={p.imageUrl} className={`player-avatar ${s.markerAvatar} ${side === "home" ? s.homeRing : s.awayRing}`} />
         {p.shirt && <span className={s.markerNumber}>{p.shirt}</span>}
-        {p.grade != null && <span className={`${s.markerGrade} ${gradeTone(p.grade)}`}>{number(p.grade, 0)}</span>}
+        {p.grade != null && <span className={`${s.markerGrade} ${gradeTone(p.grade)}`}>{number(matchGrade10(p.grade), 1)}</span>}
       </span>
       <span className={s.markerName}>
         {shortName(p.name)}
@@ -354,7 +354,7 @@ function SideBench({ side, team, data, before, asOf, onOpen, hrefOf }) {
                 <span className={o.name}>{p.name}</span>
                 <small>{td("match.forPlayer", { name: p.on.for?.name || "—" })}</small>
               </span>
-              {p.grade != null ? <span className={`${s.grade} ${gradeTone(p.grade)}`}>{number(p.grade, 0)}</span> : <span />}
+              {p.grade != null ? <span className={`${s.grade} ${gradeTone(p.grade)}`}>{number(matchGrade10(p.grade), 1)}</span> : <span />}
             </>
           );
           return p.id ? (

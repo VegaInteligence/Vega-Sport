@@ -94,10 +94,10 @@ test("« Ils ont aussi brillé » is a hairline card with kicker, player links, 
   assert.match(html, /<ol class="home-list is-ranked">/);
   assert.equal((html.match(/<a href="\/joueurs\/\?id=p_[^"]*" class="home-list-row"/g) || []).length, 8);
   assert.deepEqual([...html.matchAll(/home-list-rank">(\d+)</g)].map((m) => m[1]), ["1", "2", "3", "4", "5", "6", "7", "8"]);
-  // Green from 70 (the lineups' GRADE_HIGH), judged on the number shown: 69.6 reads 70 and is green; 69 is neutral.
+  // Green from 70 (7.0/10, the lineups' GRADE_HIGH), judged on the raw 0..100 score: 69.6 reads 7,0 and is green; 69 is neutral.
   assert.equal((html.match(/class="home-grade" data-high=""/g) || []).length, 4);
-  assert.match(html, /data-high="" aria-label="Note Vega 70">70</);
-  assert.match(html, /aria-label="Note Vega 69">69</);
+  assert.match(html, /data-high="" aria-label="Note 7,0 sur 10">7,0</);
+  assert.match(html, /aria-label="Note 6,9 sur 10">6,9</);
   // Only the goals and assists there are.
   assert.doesNotMatch(html, /0 but|0 passe/);
   assert.match(html, /1 but/);
@@ -139,7 +139,7 @@ test("« Vos joueurs » is a hairline card listing each followed player with his
   assert.match(html, /Pas de match cette semaine/);
   // No match, no grade: a « – » pill.
   assert.match(html, /aria-label="Pas de note cette semaine">–</);
-  assert.match(html, /data-high="" aria-label="Note Vega 87"/);
+  assert.match(html, /data-high="" aria-label="Note 8,7 sur 10"/);
   // The next match, its day written with a capital.
   assert.match(html, /<b>Dimanche<\/b> · Deportivo A Coruña – Barcelona/);
 });
