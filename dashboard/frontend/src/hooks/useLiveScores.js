@@ -7,6 +7,8 @@ import {
   loadLiveConfig,
   missing,
   newer,
+  peekLiveConfig,
+  peekLiveScores,
   readLiveScores,
   subscribeLive,
 } from "../services/live-client.js";
@@ -37,9 +39,12 @@ export default function useLiveScores(ids, enabled = true) {
   }, [ids]);
   const idList = useMemo(() => (key ? key.split(",") : []), [key]);
   const wanted = Boolean(enabled && idList.length > 0);
-  const [config, setConfig] = useState(null);
-  const [scores, setScores] = useState(() => ({}));
-  const currentRef = useRef({});
+  const initialConfig = wanted && typeof peekLiveConfig === "function" ? peekLiveConfig() : null;
+  const initialScores =
+    initialConfig && typeof peekLiveScores === "function" ? peekLiveScores(idList, { origin: initialConfig.origin }) : {};
+  const [config, setConfig] = useState(initialConfig);
+  const [scores, setScores] = useState(() => initialScores);
+  const currentRef = useRef(initialScores);
   const refusedRef = useRef(null);
   const refreshConfigRef = useRef(null);
 
@@ -118,7 +123,9 @@ export default function useLiveScores(ids, enabled = true) {
         a.updatedAt === b.updatedAt &&
         a.freshAt === b.freshAt &&
         a.score?.home === b.score?.home &&
-        a.score?.away === b.score?.away);
+        a.score?.away === b.score?.away &&
+        a.reds?.home === b.reds?.home &&
+        a.reds?.away === b.reds?.away);
 
     const mergeBatch = (batch) => {
       if (!alive || !batch?.matches) return;

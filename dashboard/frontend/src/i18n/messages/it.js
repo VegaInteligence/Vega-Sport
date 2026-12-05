@@ -153,6 +153,7 @@ export default Object.freeze({
   "home.tickerResults": "Risultati {range}",
   "home.viewMatchAria": "Vedi {home} – {away}",
   "home.preMatchForecastAria": "Pronostico pre-partita: {home} {homePct}%, pareggio {drawPct}%, {away} {awayPct}%",
+  "home.liveForecastAria": "Probabilità in diretta: {home} {homePct}%, pareggio {drawPct}%, {away} {awayPct}%",
 
   "home.motwKicker": "Il big match della settimana",
   "home.scoreAria": "Risultato {home} a {away}, vedi partita",

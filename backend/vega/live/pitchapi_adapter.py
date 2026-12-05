@@ -402,13 +402,21 @@ def _same_actor(a_key, a_name, b_key, b_name):
     return bool(a_norm and b_norm and a_norm == b_norm)
 
 
-def _extract_player_ref(obj):
+_ASSIST_PREFIX_RE = re.compile(r"^\s*assist\s+by(?:\s+|$)", re.IGNORECASE)
+
+
+def _extract_player_ref(obj, *, strip_assist_prefix=False):
+    if strip_assist_prefix and isinstance(obj, str):
+        name = _ASSIST_PREFIX_RE.sub("", obj.strip()).strip()
+        return None, name or None
     if not isinstance(obj, dict):
         return None, None
     key = obj.get("player_id") or obj.get("id")
     key = key.strip() if isinstance(key, str) and key.strip() else None
     name = obj.get("name")
     name = name.strip() if isinstance(name, str) and name.strip() else None
+    if strip_assist_prefix and name:
+        name = _ASSIST_PREFIX_RE.sub("", name).strip() or None
     return key, name
 
 
@@ -626,7 +634,7 @@ def normalize_live_snapshot(data, fixture, *, team_resolver=None, log=None, seen
                 mapped_type = "substitution"
             else:
                 p_key, p_name = _extract_player_ref(item.get("player"))
-                rel_key, rel_name = _extract_player_ref(item.get("assist"))
+                rel_key, rel_name = _extract_player_ref(item.get("assist"), strip_assist_prefix=True)
                 if etype in ("goal", "own_goal", "missed_penalty", "yellow_card", "red_card", "var"):
                     mapped_type = etype
                 elif etype == "second_yellow":

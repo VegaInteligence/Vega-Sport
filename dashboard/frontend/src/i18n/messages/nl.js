@@ -153,6 +153,7 @@ export default Object.freeze({
   "home.tickerResults": "Uitslagen {range}",
   "home.viewMatchAria": "Bekijk {home} – {away}",
   "home.preMatchForecastAria": "Voorbeschouwing: {home} {homePct}%, gelijk {drawPct}%, {away} {awayPct}%",
+  "home.liveForecastAria": "Live kansen: {home} {homePct}%, gelijk {drawPct}%, {away} {awayPct}%",
 
   "home.motwKicker": "Topper van de week",
   "home.scoreAria": "Stand {home} tegen {away}, bekijk wedstrijd",

@@ -49,7 +49,7 @@ import {
   versionGate,
   versionParam,
 } from "../publication.mjs";
-import { fixture, forecastOf } from "./matches.mjs";
+import { FORECAST_COLUMN, fixture, forecastOf, ratesOf } from "./matches.mjs";
 import { appearanceRecord } from "./performance.mjs";
 import { presentHome } from "../home-presentation.mjs";
 
@@ -72,10 +72,40 @@ const PARIS_DAY_FMT = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Paris
 const parisDateKey = (now) => PARIS_DAY_FMT.format(new Date(now));
 // Importance v2 of the matches of `keys` (a statement of match ids), once per read.
 const importanceSql = (season, keys) => `SELECT i.* FROM api.home_importance_v2(${season}::smallint,ARRAY(${keys})) i`;
+// Enriched forecast JSON for active (upcoming/in_play/suspended) home window rows: keeps pre-match shares from
+// api.match_forecasts (existing contract), prefers confirmed lineup expected-goal rates (home_goals/away_goals),
+// and falls back to api.match_forecast_log (then api.match_lineup_forecasts) when forecast.refresh wipes
+// agg.match_forecasts after kick-off (GH #399).
+const liveForecastSql = (alias, fallback) => `coalesce(
+ CASE
+  WHEN ${alias}.status='not_started' THEN (
+   SELECT jsonb_build_object(
+     'home_win',mf.home_win,'draw',mf.draw,'away_win',mf.away_win,
+     'home_goals',coalesce(mlf.home_goals,mf.home_goals),'away_goals',coalesce(mlf.away_goals,mf.away_goals))
+   FROM api.match_forecasts mf LEFT JOIN api.match_lineup_forecasts mlf ON mlf.match_key=mf.match_key
+   WHERE mf.match_key=${alias}.match_id LIMIT 1)
+  WHEN ${alias}.status IN ('in_play','suspended') THEN coalesce(
+   (SELECT jsonb_build_object(
+     'home_win',mf.home_win,'draw',mf.draw,'away_win',mf.away_win,
+     'home_goals',coalesce(mlf.home_goals,mf.home_goals),'away_goals',coalesce(mlf.away_goals,mf.away_goals))
+    FROM api.match_forecasts mf LEFT JOIN api.match_lineup_forecasts mlf ON mlf.match_key=mf.match_key
+    WHERE mf.match_key=${alias}.match_id LIMIT 1),
+   (SELECT jsonb_build_object(
+     'home_win',mfl.home_win,'draw',mfl.draw,'away_win',mfl.away_win,
+     'home_goals',coalesce(mlf.home_goals,mfl.home_goals),'away_goals',coalesce(mlf.away_goals,mfl.away_goals))
+    FROM api.match_forecast_log mfl LEFT JOIN api.match_lineup_forecasts mlf ON mlf.match_key=mfl.match_key
+    WHERE mfl.match_key=${alias}.match_id LIMIT 1),
+   (SELECT jsonb_build_object(
+     'home_win',mlf.home_win,'draw',mlf.draw,'away_win',mlf.away_win,
+     'home_goals',mlf.home_goals,'away_goals',mlf.away_goals)
+    FROM api.match_lineup_forecasts mlf
+    WHERE mlf.match_key=${alias}.match_id LIMIT 1))
+ END,
+ ${fallback})`;
 // A window's matches with their importance, the most important `cap` of each Paris day: day ↑, importance ↓,
 // kick-off ↑, id ↑. `source` exposes the fixtures' columns, kickoff and local_day.
 const rankedWindow = (source) => `SELECT w.*,i.weight importance,extract(epoch FROM w.kickoff)*1000 time_ms,
- CASE WHEN i.home_win IS NOT NULL THEN jsonb_build_object('home_win',i.home_win,'draw',i.draw,'away_win',i.away_win) END forecast,
+ ${liveForecastSql("w", "CASE WHEN i.home_win IS NOT NULL THEN jsonb_build_object('home_win',i.home_win,'draw',i.draw,'away_win',i.away_win) END")} forecast,
  row_number() OVER(PARTITION BY w.local_day ORDER BY i.weight DESC NULLS LAST,w.kickoff,w.id) daily_number
  FROM (${source}) w LEFT JOIN importance i ON i.match_id=w.match_id`;
 const WINDOW_ORDER = "r.local_day,r.importance DESC NULLS LAST,r.kickoff,r.id";
@@ -476,7 +506,7 @@ grade_leaders AS (
  FROM api.fixtures f
  WHERE ${seasonPin("f")} AND f.match_id=ANY(ARRAY(SELECT match_id FROM upcoming_picked UNION SELECT match_id FROM billboard_picked))
 ), billboard AS MATERIALIZED (
- SELECT f.*,b.importance,extract(epoch FROM f.kickoff)*1000 time_ms,b.forecast,b.daily_number
+ SELECT f.*,b.importance,extract(epoch FROM f.kickoff)*1000 time_ms,${liveForecastSql("f", "b.forecast")} forecast,b.daily_number
  FROM billboard_picked b JOIN display_fixtures f ON f.match_id=b.match_id
 ), upcoming AS MATERIALIZED (
  SELECT f.*,u.time_ms,u.upcoming_day,u.editorial_weight,u.europe,i.weight weight2,
@@ -568,14 +598,18 @@ const upcomingRecord = (row) =>
       }
     : null;
 
-// A match of a window (« À l'affiche », home-local): its fixture, kick-off, Paris day, importance v2 and forecast.
-export const windowRecord = (row) => ({
-  fixture: fixture(row),
-  time: Number(row.time_ms),
-  day: row.local_day,
-  weight: round2(row.importance),
-  forecast: forecastOf(row.forecast),
-});
+// A match of a window (« À l'affiche », home-local): its fixture, kick-off, Paris day, importance v2, forecast and scoring rates.
+export const windowRecord = (row) => {
+  const rates = row.status === "not_started" || row.status === "in_play" ? ratesOf(row.forecast) : null;
+  return {
+    fixture: fixture(row),
+    time: Number(row.time_ms),
+    day: row.local_day,
+    weight: round2(row.importance),
+    forecast: forecastOf(row.forecast),
+    ...(rates && { rates }),
+  };
+};
 
 export const homeRules = (row) =>
   row
@@ -662,13 +696,15 @@ function homeVersion(read, filters, now) {
        AND ($2::text[] IS NULL OR m.competition_season_id=ANY(ARRAY(SELECT ek.competition_season_id FROM api.edition_keys ek WHERE ek.season=$1 AND ek.league_id=ANY($2::text[]))))
        AND coalesce(m.day,(m.kickoff_at AT TIME ZONE 'UTC')::date) BETWEEN ${parisDay}-2 AND ${parisDay}+greatest(10,(SELECT upcoming_days FROM api.home_rules_v1)+2)),
     (SELECT json_build_array(count(*),max(f.fitted_at)) FROM api.match_forecasts f WHERE f.season_id=${seasonId}),
+    (SELECT json_build_array(count(*),max(l.computed_at)) FROM api.match_lineup_forecasts l WHERE l.season_id=${seasonId}),
+    (SELECT json_build_array(count(*),max(fl.computed_at)) FROM api.match_forecast_log fl WHERE fl.season_id=${seasonId}),
     ${intlSql},
     (SELECT coalesce(json_agg(json_build_array(l.list_kind,l.entity_type,l.entity_key,l.seq) ORDER BY l.list_kind,l.entity_type,l.seq),'[]'::json) FROM api.editorial_lists l),
     (SELECT max(w.computed_at) FROM api.power_clubs w WHERE w.season_id=${seasonId} AND w.scope='clubs')
   )`;
   return editionsVersion(
     read,
-    [`home-v3:${filters.archive ? 1 : 0}`, filters.scope.season],
+    [`home-v4:${filters.archive ? 1 : 0}`, filters.scope.season],
     `SELECT e.competition_season_id AS id FROM api.edition_keys e WHERE e.season=$1 AND ($2::text[] IS NULL OR e.league_id=ANY($2::text[]))`,
     [filters.scope.season, filters.scope.leagueIds, new Date(now).toISOString()],
     now,
@@ -829,7 +865,7 @@ followed_players AS MATERIALIZED (
  SELECT f.id,min(f.strength) strength,array_agg(DISTINCT f.favourite) favourites FROM favourite_fixtures f
  WHERE f.nth=1 OR f.kickoff_at<=${instant}+make_interval(days=>(SELECT upcoming_days FROM rules)) GROUP BY f.id
 ), upcoming AS (
- SELECT DISTINCT ON(f.id) f.*,c.strength best_strength,c.favourites favourite_keys,extract(epoch FROM f.kickoff_at)*1000 time_ms,
+ SELECT DISTINCT ON(f.id) f.*,${FORECAST_COLUMN},c.strength best_strength,c.favourites favourite_keys,extract(epoch FROM f.kickoff_at)*1000 time_ms,
  (f.kickoff_at AT TIME ZONE 'Europe/Paris')::date upcoming_day,(f.league_id=ANY(${uefa})) europe
  FROM candidates c JOIN favourite_fixtures f ON f.id=c.id ORDER BY f.id
 ), your_apps AS MATERIALIZED (
@@ -1046,13 +1082,15 @@ export function createHomeLocalRoute(read, clock = Date.now) {
           params,
           await editionsVersion(
             read,
-            [`home-local-v2:${filters.country}:${periodKey}`, filters.season, tableEdition, levelSignature],
+            [`home-local-v3:${filters.country}:${periodKey}`, filters.season, tableEdition, levelSignature],
             `SELECT e.competition_season_id AS id FROM api.edition_keys e WHERE e.season=$1 AND ($2::text[] IS NULL OR e.league_id=ANY($2::text[]))`,
             [filters.season, scope.leagueIds],
             now,
             {
               extra: `SELECT json_build_array(
                 (SELECT json_build_array(count(*),max(f.fitted_at)) FROM api.match_forecasts f WHERE f.season_id=(SELECT k.season_id FROM api.season_keys k WHERE k.season=$1)),
+                (SELECT json_build_array(count(*),max(l.computed_at)) FROM api.match_lineup_forecasts l WHERE l.season_id=(SELECT k.season_id FROM api.season_keys k WHERE k.season=$1)),
+                (SELECT json_build_array(count(*),max(fl.computed_at)) FROM api.match_forecast_log fl WHERE fl.season_id=(SELECT k.season_id FROM api.season_keys k WHERE k.season=$1)),
                 ${
                   tableEdition != null
                     ? `(SELECT json_build_array(count(*),coalesce(sum(r.points),0),coalesce(max(r.played),0)) FROM api.standing_rows r WHERE r.competition_season_id=${Number(tableEdition)} AND r.stage IS NULL AND r.group_name IS NULL)`

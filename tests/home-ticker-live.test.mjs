@@ -222,6 +222,7 @@ const matchday = await compile("components/HomeMatchday.jsx", {
     },
   },
   "../services/match-live.js": matchLiveMod,
+  "../services/forecasts.js": await src("services/forecasts.js"),
   "../services/resources.js": { json: async () => null, useResource: () => ({}) },
   "../services/format.js": await src("services/format.js"),
   "../services/fixtures.js": fixtures,

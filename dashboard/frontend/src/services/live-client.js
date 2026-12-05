@@ -8,9 +8,11 @@
  */
 
 const ORIGIN = process.env.NEXT_PUBLIC_API_ORIGIN || "";
-// "Live off" is asked again after this long: a provider switched on reaches an open page.
-const OFF_FOR_MS = 5 * 60 * 1000;
+// "Live off" is asked again after 30 s (absorbed by CloudFront's 60 s /live/config cache):
+// an open page recovers promptly once a deploy maintenance window re-enables live (GH #399, LP-09).
+const OFF_FOR_MS = 30 * 1000;
 
+const LIVE_TIMEOUT_MS = 15_000;
 let cached = null,
   cachedAt = 0,
   pending = null,
@@ -18,11 +20,16 @@ let cached = null,
 /** The live settings: { origin, enabled, http, realtime, key }, or null when they could not
  * be read. Settings that turn live on are kept for the visit (forgetLiveConfig drops them),
  * "live off" for OFF_FOR_MS, a failed read not at all: the next call asks again. */
-export function loadLiveConfig({ origin = ORIGIN, fetcher = fetch, now = Date.now() } = {}) {
+export function loadLiveConfig({ origin = ORIGIN, fetcher = fetch, now = Date.now(), timeoutMs = LIVE_TIMEOUT_MS } = {}) {
   if (cached && (liveConfigured(cached) || now - cachedAt < OFF_FOR_MS)) return Promise.resolve(cached);
   if (!pending) {
     const gen = configGen;
-    const req = fetcher(`${origin}/live/config`, { headers: { Accept: "application/json" } })
+    const ac = typeof AbortController === "function" && timeoutMs > 0 ? new AbortController() : null;
+    const timer = ac ? setTimeout(() => ac.abort(), timeoutMs) : null;
+    const req = fetcher(`${origin}/live/config`, {
+      signal: ac?.signal,
+      headers: { Accept: "application/json" },
+    })
       .then((response) => (response.ok ? response.json() : Promise.reject(new Error(String(response.status)))))
       .then((body) => {
         const settings = { origin, enabled: body?.enabled === true, http: body?.http || "", realtime: body?.realtime || "", key: body?.key || "" };
@@ -34,6 +41,7 @@ export function loadLiveConfig({ origin = ORIGIN, fetcher = fetch, now = Date.no
       })
       .catch(() => null)
       .finally(() => {
+        if (timer != null) clearTimeout(timer);
         if (pending === req) pending = null;
       });
     pending = req;
@@ -61,6 +69,8 @@ export const forgetLiveConfig = (expected = null) => {
 };
 export const liveConfigured = (config) =>
   Boolean(config && config.enabled && config.http && config.realtime && config.key);
+/** Synchronously read already-verified active live config (for instant frame-0 live hydration on SPA navigation). */
+export const peekLiveConfig = () => (cached && liveConfigured(cached) ? cached : null);
 
 const MATCH = /^m_(?:[A-Za-z0-9]{6}|v\d{7,10})$/;
 const AHEAD = 30 * 60 * 1000,
@@ -95,25 +105,71 @@ function parseRetryAfter(header, now) {
   return Number.isFinite(at) ? clampRetry(at - now) : RETRY_DEFAULT_MS;
 }
 
+const MATCH_CACHE_MAX = 32;
+const WARM_PEEK_MS = 60_000;
+const matchCache = new Map();
+
+/** Compare two live snapshots by (generation, revision): > 0 if `a` is strictly newer than `b`,
+ * < 0 if older, 0 if equal. Only compares generation when both carry a finite numeric generation. */
+function compareOrder(a, b) {
+  const ga = Number.isFinite(a?.generation) ? a.generation : null;
+  const gb = Number.isFinite(b?.generation) ? b.generation : null;
+  if (ga !== null && gb !== null && ga !== gb) return ga - gb;
+  return (a?.revision ?? 0) - (b?.revision ?? 0);
+}
+
+/** Remember a full live match snapshot in the bounded in-memory cache without ever rewinding
+ * to an older generation/revision (used by both HTTP reads and WebSocket-applied updates). */
+export function rememberLiveMatch(doc, { origin = ORIGIN, now = Date.now() } = {}) {
+  if (!doc || !doc.match || doc._scoreOnlySeed) return;
+  const key = `${origin}|${doc.match}`;
+  const existing = matchCache.get(key);
+  if (existing && compareOrder(doc, existing.doc) < 0) return;
+  matchCache.delete(key);
+  matchCache.set(key, { doc, at: now });
+  if (matchCache.size > MATCH_CACHE_MAX) {
+    const oldest = matchCache.keys().next().value;
+    if (oldest !== undefined) matchCache.delete(oldest);
+  }
+}
+
 /** The full live state, or null when the match has none (404). */
-export async function readLive(id, { config, fetcher = fetch, signal, now } = {}) {
+export async function readLive(id, { config, fetcher = fetch, signal, now, timeoutMs = LIVE_TIMEOUT_MS } = {}) {
   if (!MATCH.test(id || "")) return null;
-  const response = await fetcher(`${config?.origin ?? ORIGIN}/live/matches/${id}`, { signal, headers: { Accept: "application/json" } });
-  if (response.status === 404) return null;
-  if (response.status === 503) {
-    const error = new Error("Direct indisponible.");
-    const header = typeof response.headers?.get === "function" ? response.headers.get("retry-after") : null;
-    error.status = 503;
-    error.retryable = true;
-    error.retryAfterMs = parseRetryAfter(header, now ?? Date.now());
-    throw error;
+  const origin = config?.origin ?? ORIGIN;
+  const ac = typeof AbortController === "function" && timeoutMs > 0 ? new AbortController() : null;
+  const onParentAbort = () => ac?.abort(signal.reason);
+  if (ac && signal) {
+    if (signal.aborted) ac.abort(signal.reason);
+    else signal.addEventListener("abort", onParentAbort, { once: true });
   }
-  if (!response.ok) {
-    const error = new Error("Direct indisponible.");
-    error.status = response.status;
-    throw error;
+  const timer = ac ? setTimeout(() => ac.abort(), timeoutMs) : null;
+  try {
+    const response = await fetcher(`${origin}/live/matches/${id}`, {
+      signal: ac?.signal ?? signal,
+      headers: { Accept: "application/json" },
+    });
+    if (response.status === 404) return null;
+    if (response.status === 503) {
+      const error = new Error("Direct indisponible.");
+      const header = typeof response.headers?.get === "function" ? response.headers.get("retry-after") : null;
+      error.status = 503;
+      error.retryable = true;
+      error.retryAfterMs = parseRetryAfter(header, now ?? Date.now());
+      throw error;
+    }
+    if (!response.ok) {
+      const error = new Error("Direct indisponible.");
+      error.status = response.status;
+      throw error;
+    }
+    const body = await response.json();
+    rememberLiveMatch(body, { origin, now: now ?? Date.now() });
+    return body;
+  } finally {
+    if (timer != null) clearTimeout(timer);
+    if (ac && signal) signal.removeEventListener("abort", onParentAbort);
   }
-  return response.json();
 }
 
 const SCORES_TTL_MS = 2_000;
@@ -128,7 +184,7 @@ let scoresCached = null,
   scoresForceOrigin = null,
   scoresSeq = 0;
 
-/** Clear the in-memory /live/scores batch cache (used by tests and explicit refreshes). */
+/** Clear the in-memory /live/scores and /live/matches warm caches (used by tests and explicit refreshes). */
 export function clearLiveScoresCache() {
   scoresCached = null;
   scoresCachedAt = 0;
@@ -139,6 +195,40 @@ export function clearLiveScoresCache() {
   scoresForcePending = null;
   scoresForceOrigin = null;
   scoresSeq += 1;
+  matchCache.clear();
+}
+
+/** Synchronously peek a warm score-only entry from the in-memory /live/scores cache (GH #399, LP-09). */
+export function peekLiveScore(id, { origin = ORIGIN, now = Date.now(), maxAgeMs = WARM_PEEK_MS } = {}) {
+  if (!id || !scoresCached || scoresCachedOrigin !== origin) return null;
+  if (now - scoresCachedAt > maxAgeMs) return null;
+  return scoresCached.matches?.[id] ?? null;
+}
+
+/** Synchronously peek warm score-only entries for a list of match IDs (for MatchNav / Calendar frame-0 render). */
+export function peekLiveScores(ids, { origin = ORIGIN, now = Date.now(), maxAgeMs = WARM_PEEK_MS } = {}) {
+  if (!Array.isArray(ids) || !ids.length || !scoresCached || scoresCachedOrigin !== origin) return {};
+  if (now - scoresCachedAt > maxAgeMs) return {};
+  const out = {};
+  for (const id of ids) {
+    const item = scoresCached.matches?.[id];
+    if (item) out[id] = item;
+  }
+  return out;
+}
+
+/** Synchronously peek a warm live match state: compares full detail cache and /live/scores
+ * by (generation, revision) and returns whichever is fresher (prefers full detail on tie). */
+export function peekLiveMatch(id, { origin = ORIGIN, now = Date.now(), maxAgeMs = WARM_PEEK_MS } = {}) {
+  if (!id) return null;
+  const cachedMatch = matchCache.get(`${origin}|${id}`);
+  const full = cachedMatch && now - cachedMatch.at <= maxAgeMs ? cachedMatch.doc : null;
+  const score = peekLiveScore(id, { origin, now, maxAgeMs });
+  if (full && score) {
+    return compareOrder(score, full) > 0 ? { ...score, _scoreOnlySeed: true } : full;
+  }
+  if (full) return full;
+  return score ? { ...score, _scoreOnlySeed: true } : null;
 }
 
 function _abortError(signal) {
@@ -280,9 +370,18 @@ export function applyLive(state, message) {
   if (message.state) {
     const s = message.state;
     const ts = message.updated_at || new Date().toISOString();
+    const reds =
+      Number.isInteger(s.home_red_cards) || Number.isInteger(s.away_red_cards)
+        ? {
+            home: Number.isInteger(s.home_red_cards) && s.home_red_cards >= 0 ? s.home_red_cards : 0,
+            away: Number.isInteger(s.away_red_cards) && s.away_red_cards >= 0 ? s.away_red_cards : 0,
+          }
+        : next.reds;
     next = {
       ...next, status: s.status, minute: s.minute ?? null, minuteAdded: s.minute_added ?? null, period: s.period ?? null,
-      score: { home: s.home_score ?? null, away: s.away_score ?? null }, finishedAt: s.finished_at ?? next.finishedAt ?? null,
+      score: { home: s.home_score ?? null, away: s.away_score ?? null },
+      ...(reds ? { reds } : {}),
+      finishedAt: s.finished_at ?? next.finishedAt ?? null,
       updatedAt: ts, freshAt: message.fresh_at ?? ts,
     };
   } else if (message.fresh_at || message.updated_at) {
@@ -292,6 +391,19 @@ export function applyLive(state, message) {
     const bySeq = new Map((next.events || []).map((e) => [e.seq, e]));
     for (const e of message.events) bySeq.set(e.seq, liveEvent(e));
     next.events = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+    if (
+      !(message.state && (Number.isInteger(message.state.home_red_cards) || Number.isInteger(message.state.away_red_cards))) &&
+      (next.homeTeam || next.awayTeam)
+    ) {
+      let home = 0;
+      let away = 0;
+      for (const e of next.events) {
+        if (e.type !== "red_card" || e.cancelled || e.period === "penalties") continue;
+        if (next.homeTeam && e.teamId === next.homeTeam) home += 1;
+        else if (next.awayTeam && e.teamId === next.awayTeam) away += 1;
+      }
+      next.reds = { home, away };
+    }
   }
   if (message.stats?.length) {
     const byTeam = new Map((next.stats || []).map((s) => [s.teamId, s]));
@@ -306,8 +418,15 @@ export function applyLive(state, message) {
   return next;
 }
 
-/** A full read never replaces a newer state (CloudFront may serve one up to 2 s old). */
-export const newer = (current, body) => !current || !body || (body.revision ?? 0) >= (current.revision ?? 0);
+/** A full read never replaces a newer state (CloudFront may serve one up to 2 s old),
+ * comparing generation first (retrack resets revision to 0 with a higher generation) then revision.
+ * A full detail snapshot upgrades a score-only warm seed at the same or newer (generation, revision);
+ * a score-only seed never overwrites a full detail snapshot (GH #399, LP-09). */
+export const newer = (current, body) => {
+  if (!current || !body) return true;
+  if (!current._scoreOnlySeed && body._scoreOnlySeed) return false;
+  return compareOrder(body, current) >= 0;
+};
 
 const base64url = (text) =>
   btoa(String.fromCharCode(...new TextEncoder().encode(text))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");

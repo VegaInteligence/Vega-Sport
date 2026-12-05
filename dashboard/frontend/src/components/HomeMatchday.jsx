@@ -14,6 +14,7 @@ import { json, useResource } from "../services/resources.js";
 import { number } from "../services/format.js";
 import { kickoffFormatter } from "../services/fixtures.js";
 import { liveRunning, liveTickState } from "../services/match-live.js";
+import { liveForecast } from "../services/forecasts.js";
 import {
   internationalLabel,
   leagueOf,
@@ -200,11 +201,18 @@ function ComingTick({ match: m, competitions, f, anchor, now }) {
       leagueOf(fixture),
       competition?.name || fixture.league?.name,
     ),
-    odds = tickForecast(m),
-    // As the matches lists: the feed's not-started match opens on « À venir », in-play/live on the match view.
+    rawForecast = m?.forecast || m?.fixture?.forecast,
+    rawRates = m?.rates || m?.fixture?.rates,
+    activeForecast = live
+      ? tickLive.tone === "over"
+        ? null
+        : liveForecast(rawForecast, rawRates, liveData, f.manifest?.inplayModel, { now })
+      : rawForecast,
+    odds = activeForecast ? tickForecast({ forecast: activeForecast }) : null,
+    isLiveOdds = Boolean(activeForecast?.isLive),
+    // As the matches lists: upcoming matches open on « À venir », live/in-play ticks open directly on the match view.
     href =
-      fixture.status === "in_play" ||
-      (live && (tickLive.scores !== null || liveRunning(liveData) || tickLive.tone === "over"))
+      live || fixture.status === "in_play"
         ? matchHref(f, {
             id: fixture.id,
             leagueId: fixture.league?.id,
@@ -269,7 +277,7 @@ function ComingTick({ match: m, competitions, f, anchor, now }) {
         prefetch={false}
         aria-label={
           odds
-            ? t("home.preMatchForecastAria", {
+            ? t(isLiveOdds ? "home.liveForecastAria" : "home.preMatchForecastAria", {
                 home: home.name,
                 homePct: odds.home,
                 drawPct: odds.draw,

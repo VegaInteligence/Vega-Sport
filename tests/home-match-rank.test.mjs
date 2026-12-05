@@ -58,6 +58,7 @@ const { MatchOfTheWeek } = await compile("components/HomeMatchday.jsx", {
   "../hooks/useCrestColours.js": { __esModule: true, default: () => ({}) },
   "../hooks/useLiveMatch.js": { __esModule: true, default: () => null },
   "../services/match-live.js": await src("services/match-live.js"),
+  "../services/forecasts.js": await src("services/forecasts.js"),
   "../services/resources.js": {
     json: (url) => url,
     useResource: (key, loader, enabled = true) => {

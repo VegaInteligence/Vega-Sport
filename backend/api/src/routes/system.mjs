@@ -60,6 +60,7 @@ export const CAPABILITIES = {
   navSeasonFixtures: true, // /api/fixtures/season: detail=nav (GH #394)
   europePoolSummary: true, // /api/clubs/europe/summary (GH #394)
   playerCohortFilters: true, // /api/read/players: minTotalMinutes, teams (GH #394)
+  liveForecastRates: true, // manifest.inplayModel + fixture/home rates for client-side live win probabilities (GH #399)
   // Off: the site addresses a provider image's copy itself (resolved-media.js), and
   // with this on it adds media=1 to every compact read, a query each (media.mjs).
   resolvedMedia: false,
@@ -74,21 +75,28 @@ const SCHEMA_VERSION = 5;
  * (five minutes without the new reads on 11 November 2026).
  */
 export const manifestShape = (schemaVersion, capabilities) => digest(JSON.stringify([schemaVersion, capabilities])).slice(0, 12);
-const manifestTag = (req, version) => tag(req, `manifest|${manifestShape(SCHEMA_VERSION, CAPABILITIES)}|${version}`);
+const manifestTag = (req, version, modelVer = "") =>
+  tag(req, `manifest|${manifestShape(SCHEMA_VERSION, CAPABILITIES)}|${version}|${modelVer}`);
 
-const PUBLICATION_SQL = "SELECT generation::text AS version, published_at FROM api.publication";
+const MODEL_VER_SQL = `coalesce((SELECT max(m.id)::text FROM api.inplay_models m), '') || ':' || coalesce((SELECT max(f.id)::text FROM api.forecast_models f), '') AS model_ver`;
+const PUBLICATION_SQL = `SELECT generation::text AS version, published_at, ${MODEL_VER_SQL} FROM api.publication`;
 /** The manifest's publication and its three lists in one statement, so one snapshot: the
  * lists are those of the publication they are served with (GH141). Each edition is the row
  * the editions statement gave, its watermark as its text (parsed by the reader's own
  * timestamp parser below: the typed column's Date) and its dates as their text. */
-const MANIFEST_SQL = `SELECT p.generation::text AS version, p.published_at,
+const MANIFEST_SQL = `SELECT p.generation::text AS version, p.published_at, ${MODEL_VER_SQL},
   (SELECT coalesce(json_agg(json_build_object('season',e.season,'league_id',e.league_id,'start_date',e.start_date::text,
      'end_date',e.end_date::text,'match_count',e.match_count,'finished_count',e.finished_count,'collected_count',e.collected_count,
      'team_count',e.team_count,'retrieved_at',e.retrieved_at::text) ORDER BY e.season DESC,e.league_id),'[]'::json)
    FROM api.editions e) AS editions,
   (SELECT coalesce(json_agg(json_build_object('id',c.id,'name',c.name,'country',c.country,'image_url',c.image_url,'seasons',c.seasons)
      ORDER BY c.name,c.id),'[]'::json) FROM api.competitions c) AS competitions,
-  (SELECT coalesce(json_agg(json_build_array(t.team_id,t.country)),'[]'::json) FROM api.team_countries t) AS countries
+  (SELECT coalesce(json_agg(json_build_array(t.team_id,t.country)),'[]'::json) FROM api.team_countries t) AS countries,
+  (SELECT json_build_object(
+     'profile', json_build_array(m.q1, m.q2, m.q3, m.q4, m.q5, m.q6, m.after_90),
+     'down', m.down, 'up', m.up, 'ahead', coalesce(m.ahead, 1), 'behind', coalesce(m.behind, 1),
+     'rho', coalesce((SELECT f.rho FROM api.forecast_models f ORDER BY f.fitted_at DESC, f.id DESC LIMIT 1), 0)
+   ) FROM api.inplay_models m ORDER BY m.fitted_at DESC, m.id DESC LIMIT 1) AS inplay_model
   FROM api.publication p`;
 
 /** The latest season already started: a calendar published ahead (a league's next
@@ -123,7 +131,7 @@ export function createSystemRoute(read) {
     if (req.method === "HEAD" || req.headers.get("if-none-match")) {
       const [state] = await read(PUBLICATION_SQL);
       if (!state) reject(503, "Publication indisponible.");
-      const etag = manifestTag(req, state.version);
+      const etag = manifestTag(req, state.version, state.model_ver);
       if (req.method === "HEAD" || matchesEtag(req.headers.get("if-none-match"), etag))
         return send(req, null, 200, { etag, ttl: 60 });
     }
@@ -131,7 +139,7 @@ export function createSystemRoute(read) {
     if (!state) reject(503, "Publication indisponible.");
     // The tag of the publication the lists were read with, which may be newer than the
     // one checked above.
-    const etag = manifestTag(req, state.version);
+    const etag = manifestTag(req, state.version, state.model_ver);
     const editions = state.editions.map((p) => ({ ...p, retrieved_at: timestamp(p.retrieved_at) }));
     const catalog = state.competitions.map((c) => ({
       id: c.id,
@@ -171,6 +179,7 @@ export function createSystemRoute(read) {
         seasons: [...seasons.values()],
         competitions: catalog,
         clubCountries: Object.fromEntries(state.countries),
+        inplayModel: state.inplay_model ?? null,
         scouting: { version: 2, sourceDigest: state.version },
       },
       200,

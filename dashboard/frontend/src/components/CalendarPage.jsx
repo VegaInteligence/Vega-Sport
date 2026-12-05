@@ -13,6 +13,7 @@ import useFavourites from "../hooks/useFavourites.js";
 import useLiveScores from "../hooks/useLiveScores.js";
 import { recordPreselectionChange } from "../hooks/usePreselect.js";
 import { liveTickState } from "../services/match-live.js";
+import { liveForecast } from "../services/forecasts.js";
 import { useResource } from "../services/resources.js";
 import { competitionIndex, fixtureCompetition } from "../services/competition-identity.js";
 import { orderedCompetitions } from "../services/competition-selector.js";
@@ -251,6 +252,19 @@ function Row({ entry, now, day, favourite, liveData = null }) {
   );
   const penText = penalties ? t("calendar.penalties", { home: ph, away: pa }) : undefined;
   const rowState = liveOver ? "over" : liveAbandoned ? "off" : state;
+  const computedLiveForecast =
+    rowState === "live"
+      ? liveForecast(fixture.forecast, fixture.rates, liveData, f.manifest?.inplayModel, { now })
+      : null;
+  // On Calendar live rows, render the probability bar ONLY when truly live-updated (never static pre-match shares beside a live score).
+  const rowForecast =
+    rowState === "live"
+      ? computedLiveForecast?.isLive
+        ? computedLiveForecast
+        : null
+      : rowState === "upcoming"
+        ? fixture.forecast
+        : null;
   return (
     <Link
       className={`calendar-row${favourite ? " is-favourite" : ""}`}
@@ -298,7 +312,9 @@ function Row({ entry, now, day, favourite, liveData = null }) {
           {penText}
         </small>
       )}
-      {state === "upcoming" && <MatchForecastBar home={home.name} away={away.name} forecast={fixture.forecast} />}
+      {(rowState === "upcoming" || rowState === "live") && rowForecast && (
+        <MatchForecastBar home={home.name} away={away.name} forecast={rowForecast} />
+      )}
     </Link>
   );
 }

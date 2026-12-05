@@ -44,10 +44,15 @@ const dateOk = (s) => /^\d{4}-\d{2}-\d{2}$/.test(s) && Number.isFinite(Date.pars
 
 export const tag = (req, version) => {
   const url = new URL(req.url);
-  return `W/"core-v3-${digest(url.pathname + url.search + "|v2|" + version)}"`;
+  return `W/"core-v3-${digest(url.pathname + url.search + "|v3|" + version)}"`;
 };
 
 const publication = "SELECT generation::text AS version, published_at FROM api.publication";
+const fixturePublication = `SELECT g.generation::text AS version, g.published_at,
+  coalesce((SELECT max(l.computed_at)::text FROM api.match_lineup_forecasts l), '') || '|' ||
+  coalesce((SELECT max(fl.computed_at)::text FROM api.match_forecast_log fl), '') AS forecast_ver
+ FROM api.publication g`;
+const fixtureEtag = (req, row) => tag(req, `${row.version}|${row.forecast_ver || ""}`);
 
 export function pageArgs(p, defaultLimit, scope) {
   const raw = p.get("limit") ?? String(defaultLimit),
@@ -95,22 +100,64 @@ const FIXTURE_COLUMNS = `f.id,f.season,f.native_season,f.day,f.time_utc,f.status
  f.home_team_id,f.home_name,f.home_image_url,f.away_team_id,f.away_name,f.away_image_url,
  f.league_id,f.league_name,f.league_image_url,f.edition_emblem_url,f.score_home,f.score_away,f.score_penalty_home,f.score_penalty_away`;
 
-/** The forecast column `fixture()` reads, for the api.fixtures row `f`: null unless the match is to come and has one. */
-export const FORECAST_COLUMN = `(SELECT json_build_object('home_win',mf.home_win,'draw',mf.draw,'away_win',mf.away_win) FROM api.match_forecasts mf
- WHERE f.status='not_started' AND mf.match_key=f.match_id) AS forecast`;
+/** The forecast column `fixture()` reads, for the api.fixtures row `f`: null unless upcoming, in play, or suspended.
+ * Keeps `home_win`/`draw`/`away_win` from `api.match_forecasts` (existing contract) while preferring confirmed
+ * `api.match_lineup_forecasts` expected-goal rates (`home_goals`/`away_goals`). Falls back to `api.match_forecast_log`
+ * (then `api.match_lineup_forecasts`) after kick-off if `forecast.refresh` clears `agg.match_forecasts` (GH #399). */
+export const FORECAST_COLUMN = `CASE
+ WHEN f.status='not_started' THEN (
+  SELECT json_build_object(
+    'home_win',mf.home_win,'draw',mf.draw,'away_win',mf.away_win,
+    'home_goals',coalesce(mlf.home_goals,mf.home_goals),'away_goals',coalesce(mlf.away_goals,mf.away_goals))
+  FROM api.match_forecasts mf
+  LEFT JOIN api.match_lineup_forecasts mlf ON mlf.match_key=mf.match_key
+  WHERE mf.match_key=f.match_id LIMIT 1)
+ WHEN f.status IN ('in_play','suspended') THEN coalesce(
+  (SELECT json_build_object(
+    'home_win',mf.home_win,'draw',mf.draw,'away_win',mf.away_win,
+    'home_goals',coalesce(mlf.home_goals,mf.home_goals),'away_goals',coalesce(mlf.away_goals,mf.away_goals))
+   FROM api.match_forecasts mf
+   LEFT JOIN api.match_lineup_forecasts mlf ON mlf.match_key=mf.match_key
+   WHERE mf.match_key=f.match_id LIMIT 1),
+  (SELECT json_build_object(
+    'home_win',mfl.home_win,'draw',mfl.draw,'away_win',mfl.away_win,
+    'home_goals',coalesce(mlf.home_goals,mfl.home_goals),'away_goals',coalesce(mlf.away_goals,mfl.away_goals))
+   FROM api.match_forecast_log mfl
+   LEFT JOIN api.match_lineup_forecasts mlf ON mlf.match_key=mfl.match_key
+   WHERE mfl.match_key=f.match_id LIMIT 1),
+  (SELECT json_build_object(
+    'home_win',mlf.home_win,'draw',mlf.draw,'away_win',mlf.away_win,
+    'home_goals',mlf.home_goals,'away_goals',mlf.away_goals)
+   FROM api.match_lineup_forecasts mlf
+   WHERE mlf.match_key=f.match_id LIMIT 1))
+END AS forecast`;
+
+const round4 = (v) => Math.round(Number(v) * 10000) / 10000;
 
 /** The model's forecast of a match to come (api.match_forecasts' shares), as the site reads it; null without one. */
 export function forecastOf(f) {
-  const r4 = (v) => Math.round(Number(v) * 10000) / 10000;
-  return f ? { home: r4(f.home_win), draw: r4(f.draw), away: r4(f.away_win) } : null;
+  return f ? { home: round4(f.home_win), draw: round4(f.draw), away: round4(f.away_win) } : null;
+}
+
+/** The expected-goal scoring rates (λ_home, λ_away) carried beside a forecast for client-side live win probabilities (GH #399). */
+export function ratesOf(f) {
+  if (!f || f.home_goals == null || f.away_goals == null) return null;
+  const home = Number(f.home_goals);
+  const away = Number(f.away_goals);
+  return Number.isFinite(home) && Number.isFinite(away) && home > 0 && away > 0
+    ? { home: round4(home), away: round4(away) }
+    : null;
 }
 
 export function fixture(row) {
   const team = (side) => ({ id: row[side + "_team_id"], name: row[side + "_name"], image_url: row[side + "_image_url"] });
-  // Every competition's lists show the forecast of each match to come (VI-19).
-  const forecast = row.status === "not_started" ? forecastOf(row.forecast) : null;
+  // Every competition's lists show the forecast of each match to come or in play (VI-19, GH #399).
+  const active = row.status === "not_started" || row.status === "in_play" || row.status === "suspended";
+  const forecast = active ? forecastOf(row.forecast) : null;
+  const rates = active ? ratesOf(row.forecast) : null;
   return {
     ...(forecast && { forecast }),
+    ...(rates && { rates }),
     ...editionArtworkFields(row.edition_emblem_url),
     id: row.id,
     season: row.native_season ?? row.season,
@@ -192,20 +239,21 @@ export async function fixturePage(req, p, read) {
   }
   if (args.cursor) terms.push(keyset("f", bind(args.cursor.day), bind(args.cursor.id), order));
   if (req.method === "HEAD" || req.headers.has("if-none-match")) {
-    const [g] = await read(publication);
+    const [g] = await read(fixturePublication);
     if (!g) reject(503, "Publication indisponible.");
     nextPage([], g, args);
-    if (req.method === "HEAD" || matchesEtag(req.headers.get("if-none-match"), tag(req, g.version)))
-      return send(req, null, 200, { etag: tag(req, g.version), ttl: PAGE_TTL });
+    const etag = fixtureEtag(req, g);
+    if (req.method === "HEAD" || matchesEtag(req.headers.get("if-none-match"), etag))
+      return send(req, null, 200, { etag, ttl: PAGE_TTL });
   }
   const direction = order.toUpperCase();
   const rows = `SELECT ${FIXTURE_COLUMNS},${FORECAST_COLUMN} FROM api.fixtures f ${terms.length ? "WHERE " + terms.join(" AND ") : ""}
  ORDER BY f.day ${direction} NULLS LAST,f.id ${direction} LIMIT ${bind(args.limit + 1)}`;
-  const [r] = await read(`SELECT g.*,(SELECT coalesce(json_agg(r),'[]'::json) FROM (${rows}) r) AS rows FROM (${publication}) g`, binds);
+  const [r] = await read(`SELECT g.*,(SELECT coalesce(json_agg(r),'[]'::json) FROM (${rows}) r) AS rows FROM (${fixturePublication}) g`, binds);
   if (!r) reject(503, "Publication indisponible.");
   const pagination = nextPage(r.rows, r, args);
   return send(req, { data: { matches: r.rows.slice(0, args.limit).map(fixture) }, pagination }, 200, {
-    etag: tag(req, r.version),
+    etag: fixtureEtag(req, r),
     ttl: PAGE_TTL,
     maxBytes: 2 * 1024 * 1024,
   });
@@ -294,7 +342,8 @@ export async function seasonFixtures(req, p, read, clock = Date.now) {
   const rows = `SELECT ${cols} FROM api.fixtures f
  WHERE ${SEASON_SELECTION}
  ORDER BY f.day ASC NULLS LAST,f.id ASC LIMIT ${SEASON_FIXTURES_MAX + 1}`;
-  const [r] = await read(`SELECT g.*,(SELECT coalesce(json_agg(r),'[]'::json) FROM (${rows}) r) AS rows FROM (${publication}) g`, [league, season]);
+  const pubSql = isNav ? publication : fixturePublication;
+  const [r] = await read(`SELECT g.*,(SELECT coalesce(json_agg(r),'[]'::json) FROM (${rows}) r) AS rows FROM (${pubSql}) g`, [league, season]);
   if (!r) reject(503, "Publication indisponible.");
   if (pinned !== null && r.version !== pinned) changed();
   if (r.rows.length > SEASON_FIXTURES_MAX) tooLarge();
@@ -308,7 +357,7 @@ export async function seasonFixtures(req, p, read, clock = Date.now) {
   if ((req.method === "HEAD" || req.headers.has("if-none-match")) && Buffer.byteLength(JSON.stringify(answer)) > SEASON_FIXTURES_MAX_BYTES)
     return tooHeavy(req);
   return send(req, answer, 200, {
-    etag: gate ? gate.etag : tag(req, r.version),
+    etag: gate ? gate.etag : isNav ? tag(req, r.version) : fixtureEtag(req, r),
     ttl: PAGE_TTL,
     ...(gate && { stale: { revalidate: 300, error: 3600 } }),
     maxBytes: SEASON_FIXTURES_MAX_BYTES,

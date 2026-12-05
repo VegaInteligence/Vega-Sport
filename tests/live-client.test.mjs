@@ -57,7 +57,7 @@ test("live only with a provider and the three AppSync settings", () => {
   assert.equal(liveConfigured(null), false);
 });
 
-test("the live settings: kept for the visit when on, five minutes when off, never after a failure", async () => {
+test("the live settings: kept for the visit when on, 30 seconds when off, never after a failure", async () => {
   const calls = [];
   const answer = (body) => async (url) => {
     calls.push(url);
@@ -67,9 +67,9 @@ test("the live settings: kept for the visit when on, five minutes when off, neve
   forgetLiveConfig();
   const off = await loadLiveConfig({ origin, fetcher: answer({ enabled: false }), now: 0 });
   assert.equal(liveConfigured(off), false);
-  await loadLiveConfig({ origin, fetcher: answer(settings), now: 60_000 }); // still "off": not asked
+  await loadLiveConfig({ origin, fetcher: answer(settings), now: 15_000 }); // still "off": not asked
   assert.equal(calls.length, 1);
-  assert.deepEqual(await loadLiveConfig({ origin, fetcher: answer(settings), now: 6 * 60_000 }), CONFIG);
+  assert.deepEqual(await loadLiveConfig({ origin, fetcher: answer(settings), now: 30_000 }), CONFIG);
   await loadLiveConfig({ origin, fetcher: answer({ enabled: false }), now: 60 * 60_000 }); // on: kept
   assert.equal(calls.length, 2);
   forgetLiveConfig();
