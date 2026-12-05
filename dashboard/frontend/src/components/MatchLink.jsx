@@ -13,7 +13,6 @@ import MatchForecastBar from "./MatchForecastBar.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { formatClock, formatShortDate } from "../i18n/details-client.js";
 import { localizeCountry } from "../i18n/countries.js";
-import { preloadMatchDetail } from "../services/match-preload.js";
 export function MatchLink({
   match,
   week,
@@ -62,11 +61,7 @@ export function MatchLink({
       {...(externalHref
         ? { target: "_blank", rel: "noreferrer" }
         : linkable
-          ? {
-              prefetch: false,
-              onPointerEnter: preloadMatchDetail,
-              onFocus: preloadMatchDetail,
-            }
+          ? { prefetch: false }
           : {})}
       href={
         externalHref ||

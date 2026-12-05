@@ -19,7 +19,7 @@ if str(ROOT / "tests") not in sys.path:
     sys.path.insert(0, str(ROOT / "tests"))
 SQL_DIR = ROOT / "sql"
 MIGRATION_202 = SQL_DIR / "202_speed_and_worker_fixes.sql"
-DSN = os.environ.get("VEGA_V2_SPEED_TEST_DSN") or os.environ.get("VEGA_V2_TEST_DSN")
+DSN = os.environ.get("VEGA_V2_SPEED_TEST_DSN")
 
 
 def _skip_no_db():

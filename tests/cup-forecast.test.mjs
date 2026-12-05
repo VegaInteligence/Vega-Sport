@@ -167,7 +167,6 @@ test("the main lists' rows show the same forecast bar before kick-off", async ()
     "../hooks/FootballContext.jsx": { useFootball: () => ({ href: () => "/matchs/", client: { normalizedRemote: (m) => m } }) },
     "../services/format.js": { number: String, date: String },
     "../services/national-flags.js": { nationalFlagCode: () => null, nationalTeamName: (n) => n },
-    "../services/match-preload.js": { preloadMatchDetail: () => {} },
     "./Icon.jsx": { __esModule: true, default: () => null },
     "./NationalFlag.jsx": { __esModule: true, default: () => null },
     "./UI.jsx": { Media: () => null },

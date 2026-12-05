@@ -7,12 +7,12 @@ import Layout from "../components/Layout.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { Card, Empty, Pager, AsyncState } from "../components/UI.jsx";
 import { MatchLink } from "../components/MatchLink.jsx";
-const MatchDetail = lazy(() => import("../components/MatchDetail.jsx"));
+const loadMatchDetail = () => import("../components/MatchDetail.jsx");
+const MatchDetail = lazy(loadMatchDetail);
 import MatchSkeleton from "../components/MatchSkeleton.jsx";
 const UpcomingMatches = lazy(() => import("../components/UpcomingMatches.jsx"));
 import { useResource, primeResource, json } from "../services/resources.js";
 import { loadMatchNav } from "../services/match-nav.js";
-import { preloadMatchDetail } from "../services/match-preload.js";
 import { loadRemoteMatch } from "../services/remote-match.js";
 import {
   matchResourceKey,
@@ -44,7 +44,7 @@ function RemoteDetail({ id }) {
   // GH #394 SP-5: start MatchDetail chunk + MatchNav fetch in parallel with summary when
   // URL already names competition & sourceSeason (eliminates serial waterfall to MatchNav).
   useEffect(() => {
-    preloadMatchDetail();
+    void loadMatchDetail().catch(() => {});
     if (competition && sourceSeason && f.statusKnown && f.manifest) {
       void primeResource(
         `match-nav:${competition}:${sourceSeason}:${pubVersion}`,
