@@ -33,10 +33,11 @@ keeper without goals prevented on half his minutes in goal is flagged, not measu
 
 from collections import defaultdict
 from math import exp, log, sqrt
+from statistics import NormalDist
 
 from . import power
 
-LEVEL_VERSION = "score-vega-v9.1"  # a run of another version is not read, and its year is computed again (stale)
+LEVEL_VERSION = "score-vega-v10"  # a run of another version is not read, and its year is computed again (stale)
 CENTRE_FORWARD, ATTACKING_MIDFIELDER, WINGER, WIDE_MIDFIELDER = "centre_forward", "attacking_midfielder", "winger", "wide_midfielder"
 CENTRAL_MIDFIELDER, DEFENSIVE_MIDFIELDER, FULL_BACK, CENTRE_BACK = "central_midfielder", "defensive_midfielder", "full_back", "centre_back"
 GOALKEEPER = "goalkeeper"
@@ -58,25 +59,33 @@ NB = len(BLOCKS)
 DEFENCE = BLOCKS.index("defence")
 
 # Settings, stored with every run (agg.level_runs.settings).
+R_REF = 1500.0  # fixed inter-season Elo reference (no moving seasonal mean)
+SCORE_ANCHOR = 0.0  # fixed inter-season /100 score anchor (no moving seasonal median)
 E = 9.1  # Elo points for one standard deviation of a position's composition (study: 13.8 ± 1.7 per composition sd)
-E_STARTS = 13.4  # Elo points between starting never and always
+E_STARTS = 13.4  # legacy v9.1 reference constant kept for diagnostics
+START_SHARE_SIGMA = 4.2  # Elo points per probit SD Φ⁻¹(start_share), gated by league strength on positive side
+START_SHARE_CLIP = (0.05, 0.95)
 GOAL = 163.0  # Elo points for one goal prevented per 90 minutes
-# Minutes for which a keeper's goals prevented count for half: the measure of 2025/26 (σ 0.062 goal per 90),
-# read for every year. Measured on each year it was unstable (5 395 minutes for 2024/25, which put 36 keepers
-# in the first 100 players): one keeper per team, and a count that varies much between matches. A convention,
-# the highest of the measures (8 179 on two years together, 10 639 per keeper) and the user's choice (§54).
 KEEPER_LAMBDA = 13291.0
-# A keeper is measured when goals prevented are known for this share of his minutes in goal of the year.
-# Without them his value is 0: the base has them for 1 to 6 % of the keepers' minutes before 2024/25 (§54).
 KEEPER_MEASURED_SHARE = 0.5
-# Elo points added to a position's centred value, per universe. Men judged at two positions are valued
-# 1.05 ± 0.11 higher against the full-backs than against the players of their other positions, every season
-# from 2021/22: the full-backs' mean is that much too low a centre. Not measured among the women (§54).
 POSITION_OFFSETS = {"men": {FULL_BACK: -1.05}}
-PSI = 10.0  # Elo points for 400 points of club Elo (user's choice of 24 Nov 2026; transfers measure 8.6 ± 0.4)
+PSI = 10.0  # nominal mean Elo points per 400 club Elo (position-specific weights in PSI_BY_POSITION)
+DOM_CLUB_WEIGHT = 0.35  # weight of domestic dominance (club_elo - league_elo) relative to league strength
+PSI_BY_POSITION = {
+    CENTRE_FORWARD: 8.0,
+    WINGER: 8.5,
+    ATTACKING_MIDFIELDER: 9.0,
+    WIDE_MIDFIELDER: 9.0,
+    CENTRAL_MIDFIELDER: 11.0,
+    FULL_BACK: 11.5,
+    DEFENSIVE_MIDFIELDER: 13.0,
+    GOALKEEPER: 13.0,
+    CENTRE_BACK: 13.5,
+}
 PREVIOUS_WEIGHT = 0.5  # the season before, against the season
 ACQUIRED_MINUTES = 450  # over the two seasons, for a position other than the main one to be judged
 DEFENCE_BOUND = 2.0  # standard deviations (user's choice of 23 Nov 2026, § 12.3)
+BLOCK_BOUND = 3.5  # general outlier bound on all non-defence blocks (prevents sparse Opta spikes)
 SCALE = 36.0  # Elo points of level for ten to one on the score's curve
 COMPETITION_EVENTS = 50.0  # events for which a competition's own effect counts half
 FULL_MATCH = 60  # minutes of a match that measures the noise and the spread
@@ -87,6 +96,58 @@ DEFAULT_LAMBDA, DEFAULT_SD = 3000.0, 1.0  # a position and block without a measu
 BORROW_LAMBDA, BORROW_SD = 30000.0, 0.5  # the wide midfielder takes the winger's measure above this noise or under this share of its spread
 MIN_PAIRS, MIN_PAIRS_OWN = 20, 40  # players of two positions for a correlation; for the adjacent and the others to have their own
 DEFAULT_RHO, MAX_RHO = 0.5, 0.98
+EXECUTION_ALPHA_XG = 12.0  # prior npxG volume for finishing execution shrinkage (np_goals - npxg)
+
+# Score Vega v10 outfield block specification: (name, kind, direction, denom_or_attempts, weight).
+# Finishing drops -big_chances_missed and separates chance generation (npxg 0.70, shots_on_target 0.10)
+# from finishing execution (np_goals - npxg 0.20, shrunk by npxg exposure).
+V10_OUTFIELD_BLOCKS = {
+    "finishing": [
+        ("npxg", "volume", 1, None, 0.70),
+        ("shots_on_target", "volume", 1, None, 0.10),
+        ("finishing_execution", "execution", 1, "npxg", 0.20),
+    ],
+    "creation": [
+        ("assists", "volume", 1, None, 0.20),
+        ("xa", "volume", 1, None, 0.35),
+        ("chances_created", "volume", 1, None, 0.25),
+        ("big_chances_created", "volume", 1, None, 0.20),
+    ],
+    "progression": [
+        ("passes_into_final_third", "volume", 1, None, 0.25),
+        ("progressive_passes", "volume", 1, None, 0.30),
+        ("progressive_carries", "volume", 1, None, 0.25),
+        ("dribbles_succeeded", "conditional", 1, "dribbles_total", 0.20),
+    ],
+    "defence": [
+        (spec[0], spec[1], spec[2], spec[3] if len(spec) > 3 else None, 1.0 / len(power.OUTFIELD_BLOCKS["defence"]))
+        for spec in power.OUTFIELD_BLOCKS["defence"]
+    ],
+    "retention": [
+        ("accurate_passes", "conditional", 1, "accurate_passes_total", 0.50),
+        ("dispossessed", "volume", -1, None, 0.25),
+        ("touches", "volume", 1, None, 0.25),
+    ],
+}
+
+# Prior horizons (minutes equivalent) per component for conjugate shrinkage.
+COMPONENT_PRIOR_MINUTES = {
+    "npxg": 600.0,
+    "shots_on_target": 600.0,
+    "finishing_execution": 3500.0,
+    "assists": 1800.0,
+    "xa": 700.0,
+    "chances_created": 700.0,
+    "big_chances_created": 1200.0,
+    "passes_into_final_third": 700.0,
+    "progressive_passes": 700.0,
+    "progressive_carries": 900.0,
+    "dribbles_succeeded": 900.0,
+    "accurate_passes": 600.0,
+    "dispossessed": 900.0,
+    "touches": 500.0,
+}
+_NORMAL = NormalDist()
 
 # A player's sums at a position and a club (agg.player_level_cells): the minutes judged, each
 # block's minutes and sum of match values, and for a keeper the minutes with goals prevented
@@ -109,6 +170,65 @@ def adjacent(a, b):
 
 
 # Mathematics -----------------------------------------------------------------
+
+
+def component_value(row, name):
+    """Read a v10 component value from a player-match row (derived `finishing_execution` = np_goals - npxg)."""
+    if name == "finishing_execution":
+        goals, npxg = row.get("np_goals"), row.get("npxg")
+        if goals is None or npxg is None:
+            return None
+        return float(goals) - float(npxg)
+    val = row.get(name)
+    return None if val is None else float(val)
+
+
+def conjugate_volume_score(obs, exp_, var_exp, alpha):
+    """Gamma-Poisson empirical Bayes log-rate multiplier with second-order Jensen bias correction:
+    log((X + α) / (H + α)) + H_var / (2 (H + α)^2). Exposure-dependent shrinkage; None if H <= 0."""
+    if exp_ is None or exp_ <= 0.0 or alpha <= 0.0:
+        return None
+    denom = exp_ + alpha
+    raw = log(max(obs + alpha, 1e-9) / denom)
+    jensen = max(var_exp, 0.0) / (2.0 * denom * denom)
+    return raw + jensen
+
+
+def conjugate_conditional_score(made, expected_made, tried, alpha):
+    """Context-centered Beta-Binomial shrunk excess rate: (M - H_m) / (T + α). None if T <= 0."""
+    if tried is None or tried <= 0.0 or alpha <= 0.0:
+        return None
+    return (made - expected_made) / (tried + alpha)
+
+
+def conjugate_execution_score(diff_sum, npxg_sum, alpha_exec=EXECUTION_ALPHA_XG):
+    """Finishing execution (np_goals - npxg) shrunk by shot-volume exposure (npxg + α_exec)."""
+    if npxg_sum is None or npxg_sum <= 0.0 or alpha_exec <= 0.0:
+        return None
+    return diff_sum / (npxg_sum + alpha_exec)
+
+
+def club_prior(position, league_c, dom_c=0.0):
+    """2-index club context prior in Elo points: ψ_pos · (league_c + DOM_CLUB_WEIGHT · dom_c)."""
+    psi = PSI_BY_POSITION.get(position, PSI)
+    return psi * (league_c + DOM_CLUB_WEIGHT * dom_c)
+
+
+def start_share_prior(share, league_c=0.0):
+    """Revealed-preference start-share prior: σ_w · Φ⁻¹(clip(share)) gated on positive side by league quality
+    so starting 100% in a weak league cannot outscore a rotation player at an elite club, while bench penalties
+    always apply at full weight."""
+    clipped = max(START_SHARE_CLIP[0], min(START_SHARE_CLIP[1], float(share)))
+    z = _NORMAL.inv_cdf(clipped)
+    if z > 0.0:
+        gate = max(0.0, min(1.0, (league_c + 0.75) / 1.5))
+        return START_SHARE_SIGMA * z * gate
+    return START_SHARE_SIGMA * z
+
+
+def score_from_level(level_val, anchor=SCORE_ANCHOR):
+    """Fixed inter-season /100 score curve anchored at `anchor` (SCORE_ANCHOR = 0.0)."""
+    return 100.0 / (1.0 + 10.0 ** (-(level_val - anchor) / SCALE))
 
 
 def shrunk(obs, positions, rho, mu):
@@ -349,7 +469,7 @@ def _rate(cell, position, b, refs):
 
 
 def _talents(mine, base, acquired, refs):
-    """{block index: {position: talent}} of an outfield player, the defence bounded."""
+    """{block index: {position: talent}} of an outfield player, bounded at DEFENCE_BOUND / BLOCK_BOUND."""
     out = []
     for b in range(NB):
         obs = {}
@@ -359,8 +479,8 @@ def _talents(mine, base, acquired, refs):
                 obs[r] = rate
         mu = {r: 0.0 if r == base else refs["delta"].get((adjacent(base, r), b), 0.0) for r in acquired}
         z = shrunk(obs, acquired, lambda x, y, b=b: refs["rho"].get((adjacent(x, y), b), DEFAULT_RHO), mu)
-        if b == DEFENCE:
-            z = {r: max(-DEFENCE_BOUND, min(DEFENCE_BOUND, v)) for r, v in z.items()}
+        bound = DEFENCE_BOUND if b == DEFENCE else BLOCK_BOUND
+        z = {r: max(-bound, min(bound, v)) for r, v in z.items()}
         out.append(z)
     return out
 
@@ -430,27 +550,31 @@ def levels(now, before, refs, people):
             # A position no reference player holds: its players are centred among all.
             wide_mean, wide_start = centres(members)
             mean, start = {**wide_mean, **mean}, {**wide_start, **start}
+        frozen = (refs.get("centres") or {}).get(universe) if isinstance(refs, dict) else None
+        if frozen:
+            mean = {**mean, **{r: float(v) for r, v in frozen.items()}}
         offsets = POSITION_OFFSETS.get(universe, {})
         mean = {r: m - offsets.get(r, 0.0) for r, m in mean.items()}
         for p in members:
             base, positions, left = valued[p]
             person = people[p]
             blocks = sum(x[1] * (x[0] - mean[r]) for r, x in positions.items())
-            starts = E_STARTS * (person.get("share", 0.0) - start[base])
-            club = PSI * person.get("club", 0.0)
+            league_c = float(person.get("league_level", person.get("club", 0.0)))
+            dom_c = float(person.get("dominance", 0.0))
+            starts = start_share_prior(person.get("share", 0.5), league_c)
+            club = club_prior(base, league_c, dom_c)
             by_team = teams[p]
             out[p] = {"position": base, "universe": universe, "team": max(sorted(by_team, key=str), key=lambda t: by_team[t]) if by_team else None,
                       "minutes": sum(x[2] for x in positions.values()) + sum(mixed[p][r][0] for r in left),
                       "positions": {r: {"value": x[0], "share": x[1], "minutes": x[2], "minutes_two_seasons": x[3], "talents": x[4],
                                         "level": x[0] - mean[r] + starts + club} for r, x in positions.items()},
-                      "unjudged": left, "unjudged_minutes": {r: mixed[p][r][0] for r in left}, "blocks": blocks, "starts": starts, "own": blocks + starts, "club": club, "level": blocks + starts + club,
+                      "unjudged": left, "unjudged_minutes": {r: mixed[p][r][0] for r in left}, "blocks": blocks, "starts": starts, "own": blocks + starts,
+                      "club": club, "league_level": league_c, "dominance": dom_c, "level": blocks + starts + club,
                       "measured": base != GOALKEEPER or keeper_measured(*in_goal[p])}
-        ordered = sorted(out[p]["level"] for p in reference)
-        median = ordered[len(ordered) // 2]
         seen = defaultdict(int)
         for rank, p in enumerate(sorted(members, key=lambda p: (-out[p]["level"], p)), 1):
             r = out[p]
-            r["score"] = 100 / (1 + 10 ** (-(r["level"] - median) / SCALE))
+            r["score"] = score_from_level(r["level"], SCORE_ANCHOR)
             r["rank"] = rank
             seen[r["position"]] += 1
             r["position_rank"] = seen[r["position"]]
@@ -512,16 +636,18 @@ def situations(rows, judged, team_passes=None):
         if r["group"] == CENTRE_BACK:
             situation += (1 if three == 3 and centre_back_slot(pos) and pos % 10 == 5 else 0,)
         r["situation"] = shared.setdefault(situation, situation)
+        if "prematch_ctx" not in r:
+            r["prematch_ctx"] = (situation[0], 0.0, 0.0)
 
 
-def _volume(obs, nf):
-    """A volume indicator's expectation in its situation: obs [(x, minutes / 90, situation,
+def _volume(obs, nf, ctx_key="situation"):
+    """A volume indicator's expectation in its situation: obs [(x, minutes / 90, context,
     competition-season)] -> (expect(row), s, stabilised s), or None. Two rounds: the
-    regression on the situations, then each competition-season's own effect, drawn towards
+    regression on the contexts, then each competition-season's own effect, drawn towards
     1 while it has counted few events."""
     if len(obs) < power.MIN_REFERENCE:
         return None
-    own, rate = {}, {}
+    own, rate, theta = {}, {}, None
     for _ in range(2):
         cells = {}
         for x, w, f, cs in obs:
@@ -551,7 +677,13 @@ def _volume(obs, nf):
     s, s_stabilised = sqrt(linear / len(obs)), sqrt(stabilised / len(obs))
     if s <= 1e-9 or s_stabilised <= 1e-9:
         return None
-    return (lambda r, rate=rate, own=own: r["minutes_played"] / 90 * rate[r["situation"]] * own[r.get("competition_season_id")]), s, s_stabilised
+    def _predict(r, rate=rate, own=own, theta=theta, ck=ctx_key):
+        f = r[ck]
+        base = rate.get(f)
+        if base is None:
+            base = exp(theta[0] + sum(a * b for a, b in zip(theta[1:], f)))
+        return r["minutes_played"] / 90 * base * own.get(r.get("competition_season_id"), 1.0)
+    return _predict, s, s_stabilised
 
 
 def _gap(situation):
@@ -559,7 +691,7 @@ def _gap(situation):
     return max(-4, min(4, round(situation[0] / 0.25)))
 
 
-def _conditional(obs, attempts):
+def _conditional(obs, attempts, ctx_key="prematch_ctx"):
     """A success rate's expectation: obs [(made, tried, gap class, competition-season)] ->
     (expect(row), s, None), or None. The rate with the opponent's effect, then the
     competition-season's, both drawn towards 1; never more than the attempts."""
@@ -582,76 +714,158 @@ def _conditional(obs, attempts):
     s = sqrt(sum((m - min(t, t * p * gap[g] * own[cs])) ** 2 for m, t, g, cs in obs) / len(obs))
     if s <= 1e-9:
         return None
-    return (lambda r, p=p, gap=gap, own=own: min(r[attempts], r[attempts] * p * gap[_gap(r["situation"])] * own[r.get("competition_season_id")])), s, None
+    return (
+        lambda r, p=p, gap=gap, own=own, ck=ctx_key: min(
+            r[attempts],
+            r[attempts] * p * gap.get(_gap(r[ck]), 1.0) * own.get(r.get("competition_season_id"), 1.0),
+        )
+    ), s, None
 
 
 _DEFENCE = power.OUTFIELD_BLOCKS["defence"]
 
 
 def expectations(judged):
-    """The defence indicators' expectations in context, per reference group:
-    {(group, indicator's place in the block): (expect(row), s, stabilised s or None)}."""
+    """Pre-match context expectations across all 5 v10 blocks, per reference group:
+    {(group, block, indicator_name): (expect(row), s, stabilised_s_or_None)}.
+    Strictly pre-match features only (no realized possession)."""
     groups = defaultdict(list)
     for r in judged:
         if r["position"] != GOALKEEPER:
             groups[r["group"]].append(r)
     out = {}
     for group, items in groups.items():
-        nf = 4 if group == CENTRE_BACK else 3
-        for i, spec in enumerate(_DEFENCE):
-            name = spec[0]
-            if spec[1] == "volume":
-                fit = _volume([(r[name], r["minutes_played"] / 90, r["situation"], r.get("competition_season_id")) for r in items if r[name] is not None], nf)
-            else:
-                attempts = spec[3]
-                fit = _conditional([(r[name], r[attempts], _gap(r["situation"]), r.get("competition_season_id"))
-                                    for r in items if r[name] is not None and r[attempts] is not None], attempts)
-            if fit:
-                out[(group, i)] = fit
+        nf_def = 4 if group == CENTRE_BACK else 3
+        for block in BLOCKS:
+            for spec in V10_OUTFIELD_BLOCKS[block]:
+                name, kind, _, attempts = spec[:4]
+                if kind == "execution":
+                    continue
+                if kind == "volume":
+                    ctx_key = "situation" if block == "defence" else "prematch_ctx"
+                    nf = nf_def if block == "defence" else 3
+                    fit = _volume(
+                        [(component_value(r, name), r["minutes_played"] / 90, r[ctx_key], r.get("competition_season_id"))
+                         for r in items if component_value(r, name) is not None and component_value(r, name) >= 0.0],
+                        nf,
+                        ctx_key=ctx_key,
+                    )
+                    if fit:
+                        out[(group, block, name)] = fit
+                elif kind == "conditional":
+                    fit = _conditional(
+                        [(component_value(r, name), float(r[attempts]), _gap(r["prematch_ctx"]), r.get("competition_season_id"))
+                         for r in items if component_value(r, name) is not None and r.get(attempts) is not None and float(r[attempts]) > 0],
+                        attempts,
+                        ctx_key="prematch_ctx",
+                    )
+                    if fit:
+                        out[(group, block, name)] = fit
     return out
 
 
-def match_blocks(r, refs, fits):
-    """The five block values of an outfield player-match against its reference group (None:
-    not measured in this match). The defence reads each indicator in its context where one
-    was fitted (expectations), else as the v8 does; the other blocks are the v8's."""
+def match_blocks(r, refs, fits, comp_acc=None):
+    """The five v10 block values of an outfield player-match against its reference group (None:
+    not measured in this match). Uses V10_OUTFIELD_BLOCKS (no -big_chances_missed; finishing
+    separates chance generation from execution) and pre-match context expectations across all
+    5 blocks. When `comp_acc` is provided, accumulates per-component sufficient statistics
+    [obs, exp, var_exp, minutes] for 2-season conjugate pooling."""
     group, out = r["group"], []
+    minutes = r["minutes_played"]
     for block in BLOCKS:
-        total, n = 0.0, 0
-        for i, spec in enumerate(power.OUTFIELD_BLOCKS[block]):
-            ref, x = refs.get((group, spec[0])), r[spec[0]]
-            if ref is None or x is None or (spec[1] == "conditional" and r[spec[3]] is None):
+        weighted_sum, weight_total = 0.0, 0.0
+        for spec in V10_OUTFIELD_BLOCKS[block]:
+            name, kind, direction, denom_col, weight = spec
+            x = component_value(r, name)
+            if x is None:
                 continue
-            fit = fits.get((group, i)) if block == "defence" else None
-            if fit is None:
-                total += spec[2] * (x - ref[0](r)) / ref[1]
+            if kind == "execution":
+                npxg = r.get(denom_col)
+                if npxg is None or float(npxg) <= 0.0:
+                    continue
+                npxg_f = float(npxg)
+                # Normalize execution residual by Bernoulli-like SD sqrt(0.85 * npxg + 0.25)
+                score = direction * x / sqrt(0.85 * npxg_f + 0.25)
+                if comp_acc is not None:
+                    slot = comp_acc.setdefault(name, [0.0, 0.0, 0.0, 0.0])
+                    slot[0] += x
+                    slot[1] += npxg_f
+                    slot[2] += 0.85 * npxg_f
+                    slot[3] += minutes
+                weighted_sum += weight * score
+                weight_total += weight
+                continue
+            if kind == "conditional":
+                tried = r.get(denom_col)
+                if tried is None or float(tried) <= 0.0:
+                    continue
+                fit = fits.get((group, block, name))
+                ref = refs.get((group, name))
+                if fit is not None:
+                    expected = fit[0](r)
+                    score = deviation(x, expected, minutes, direction, fit[1], None)
+                elif ref is not None:
+                    expected = ref[0](r)
+                    score = direction * (x - expected) / ref[1]
+                else:
+                    continue
+                if comp_acc is not None:
+                    slot = comp_acc.setdefault(name, [0.0, 0.0, 0.0, 0.0])
+                    slot[0] += x
+                    slot[1] += expected
+                    slot[2] += float(tried)
+                    slot[3] += minutes
+                weighted_sum += weight * score
+                weight_total += weight
+                continue
+            # Volume component
+            fit = fits.get((group, block, name))
+            ref = refs.get((group, name))
+            if fit is not None:
+                expected = fit[0](r)
+                score = deviation(x, expected, minutes, direction, fit[1], fit[2] if block == "defence" else None)
+            elif ref is not None:
+                expected = max(0.0, ref[0](r))
+                score = direction * (x - expected) / ref[1]
             else:
-                total += deviation(x, fit[0](r), r["minutes_played"], spec[2], fit[1], fit[2])
-            n += 1
-        out.append(total / n if n else None)
+                continue
+            if comp_acc is not None:
+                slot = comp_acc.setdefault(name, [0.0, 0.0, 0.0, 0.0])
+                slot[0] += x
+                slot[1] += expected
+                slot[2] += expected
+                slot[3] += minutes
+            weighted_sum += weight * score
+            weight_total += weight
+        out.append(weighted_sum / weight_total if weight_total > 0.0 else None)
     return out
 
 
 def start_shares(rows):
-    """{player: the share of his club's matches he started}: over the club matches whose
-    line-up lists eleven starters, for a club with five such matches or more; the highest
-    of his clubs."""
+    """{player: minutes-weighted start share across his clubs}: over club matches whose
+    line-up lists eleven starters, for a club with five such matches or more. Uses
+    minutes-weighted average across clubs (never max())."""
     lineups = defaultdict(list)
+    player_club_mins = defaultdict(lambda: defaultdict(float))
     for r in rows:
-        if r.get("is_starter") and not r.get("national"):
-            lineups[(r["match_id"], r["team_id"])].append(r["player_id"])
+        if not r.get("national"):
+            player_club_mins[r["player_id"]][r["team_id"]] += r.get("minutes_played", 0.0)
+            if r.get("is_starter"):
+                lineups[(r["match_id"], r["team_id"])].append(r["player_id"])
     listed, started = defaultdict(int), defaultdict(lambda: defaultdict(int))
     for (_, team), players in lineups.items():
         if len(players) == 11:
             listed[team] += 1
             for p in players:
                 started[team][p] += 1
-    out = {}
+    weighted = defaultdict(lambda: [0.0, 0.0])
     for team, by in started.items():
         if listed[team] >= 5:
             for p, n in by.items():
-                out[p] = max(out.get(p, 0.0), n / listed[team])
-    return out
+                w = max(player_club_mins[p].get(team, 0.0), 1.0)
+                weighted[p][0] += w * (n / listed[team])
+                weighted[p][1] += w
+    return {p: num / den for p, (num, den) in weighted.items() if den > 0.0}
 
 
 def recentre(cells, means=None):
@@ -678,43 +892,68 @@ def recentre(cells, means=None):
     return taken
 
 
-def read(rows, *, centre, faced=frozenset(), team_passes=None, samples=True, stakes=None):
-    """A season's player-matches as the level reads them. rows: the ranking's, with their v8
-    role and their Elo gap `delta` (power.refresh_players); centre: the clubs' mean Elo
-    (power.level_centres); faced: {(match, player)} the keeper of a shot; `samples`: also
-    keep each player's per-90 values in his full matches, for measure().
-    -> {"cells": {(player, position, club): cell} of the club matches, "club": {player: his
-    clubs' Elo above the centre in units of 400, by minutes}, "shares": start_shares,
-    "samples": {(position, block): {player: [values]}}}.
-    The national teams' matches set the references with the others and enter no cell.
-    With `stakes` ({match: I_m}, 1 without one) the reading also holds "award_cells", the
-    Ballon d'Or race's (FAILURE_MODES §60): the same cells, each match's block values (a
-    keeper's goals prevented) times its stakes, its minutes unweighted, and the national
-    teams' matches under their national team; the attack is recentred on the level's means.
-    "cells" and everything else are what they are without it."""
+def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=True, stakes=None, league_elos=None):
+    """A season's player-matches as Score Vega v10 reads them.
+    Separates pre-match `league_level` = (league_elo - R_REF) / 400 and
+    `dominance` = (own_elo - league_elo) / 400, fits pre-match context expectations across
+    all 5 blocks, records per-component sufficient statistics in `components`, and (when
+    `stakes` is passed) records unshrunk match-level inputs for Award v2 cumulative VOR."""
     judged = judge(rows, main_roles(rows), faced)
     situations(rows, judged, team_passes)
+    # Build strictly pre-match 3-feature context (elo_gap, team_dominance, league_c) on every judged row
+    league_elos = league_elos or {}
+    for r in judged:
+        own = r.get("own_elo")
+        comp_elo = league_elos.get(r.get("competition_id"))
+        if comp_elo is None:
+            comp_elo = own if own is not None else R_REF
+        lg_c = (float(comp_elo) - R_REF) / 400.0
+        dom_c = ((float(own) - float(comp_elo)) / 400.0) if own is not None else 0.0
+        r["league_c"] = lg_c
+        r["dom_c"] = dom_c
+        r["env_elo"] = float(comp_elo) if not r.get("national") else (
+            0.5 * (float(own) + float(r["opponent_elo"])) if own is not None and r.get("opponent_elo") is not None else R_REF
+        )
+        r["prematch_ctx"] = (
+            round(max(-3.0, min(3.0, r["delta"])) * 20) / 20,
+            round(max(-2.0, min(2.0, dom_c)) * 20) / 20,
+            round(max(-2.0, min(2.0, lg_c)) * 20) / 20,
+        )
     outfield = [r for r in judged if r["position"] != GOALKEEPER]
     refs = power.group_references(outfield, "group")
     fits = expectations(outfield)
-    cells, club = {}, defaultdict(lambda: [0.0, 0.0])
+    cells, components = {}, {}
+    club = defaultdict(lambda: [0.0, 0.0])
+    league_acc = defaultdict(lambda: [0.0, 0.0])
+    dom_acc = defaultdict(lambda: [0.0, 0.0])
     values = defaultdict(lambda: defaultdict(list))
     for r in rows:
         if not r.get("national") and r["own_elo"] is not None:
+            m = r["minutes_played"]
+            own = float(r["own_elo"])
+            comp_elo = league_elos.get(r.get("competition_id"))
+            lg_val = float(comp_elo) if comp_elo is not None else own
             entry = club[r["player_id"]]
-            entry[0] += r["minutes_played"] * (r["own_elo"] - centre) / 400
-            entry[1] += r["minutes_played"]
-    award = {} if stakes is not None else None
+            entry[0] += m * (own - R_REF) / 400.0
+            entry[1] += m
+            le = league_acc[r["player_id"]]
+            le[0] += m * (lg_val - R_REF) / 400.0
+            le[1] += m
+            de = dom_acc[r["player_id"]]
+            de[0] += m * (own - lg_val) / 400.0
+            de[1] += m
+    award_cells = {} if stakes is not None else None
+    award_matches = [] if stakes is not None else None
     for r in judged:
         national = bool(r.get("national"))
-        if national and award is None:
+        if national and award_cells is None:
             continue
         player, position, minutes = r["player_id"], r["position"], r["minutes_played"]
         key = (player, position, r["team_id"])
-        weight = stakes.get(r["match_id"], 1.0) if award is not None else 1.0
+        weight = stakes.get(r["match_id"], 1.0) if award_cells is not None else 1.0
         if position == GOALKEEPER:
             prevented = r.get("goals_prevented")
-            for target, w in (((cells, 1.0),) if not national else ()) + (((award, weight),) if award is not None else ()):
+            for target, w in (((cells, 1.0),) if not national else ()) + (((award_cells, weight),) if award_cells is not None else ()):
                 c = target.get(key)
                 if c is None:
                     c = target[key] = empty_cell()
@@ -722,8 +961,20 @@ def read(rows, *, centre, faced=frozenset(), team_passes=None, samples=True, sta
                 if prevented is not None:
                     c[KEEPER_MINUTES] += minutes
                     c[KEEPER_GOALS] += prevented if w == 1.0 else w * prevented
+            if award_matches is not None:
+                award_matches.append({
+                    "player_id": player,
+                    "position": GOALKEEPER,
+                    "team_id": r["team_id"],
+                    "minutes": minutes,
+                    "scores": None,
+                    "goals_prevented": prevented,
+                    "env_elo": r["env_elo"],
+                    "stakes": weight,
+                })
             continue
-        scores = match_blocks(r, refs, fits)
+        comp_acc = components.setdefault(key, {}) if not national else None
+        scores = match_blocks(r, refs, fits, comp_acc=comp_acc)
         if all(x is None for x in scores):
             continue
         if not national:
@@ -737,21 +988,49 @@ def read(rows, *, centre, faced=frozenset(), team_passes=None, samples=True, sta
                     c[BLOCK_SUMS + b] += x
                     if samples and minutes >= FULL_MATCH:
                         values[(position, b)][player].append(x * 90 / minutes)
-        if award is not None:
-            c = award.get(key)
+        if award_cells is not None:
+            c = award_cells.get(key)
             if c is None:
-                c = award[key] = empty_cell()
+                c = award_cells[key] = empty_cell()
             c[MINUTES] += minutes
             for b, x in enumerate(scores):
                 if x is not None:
                     c[BLOCK_MINUTES + b] += minutes
                     c[BLOCK_SUMS + b] += x if weight == 1.0 else weight * x
+            award_matches.append({
+                "player_id": player,
+                "position": position,
+                "team_id": r["team_id"],
+                "minutes": minutes,
+                "scores": scores,
+                "goals_prevented": None,
+                "env_elo": r["env_elo"],
+                "stakes": weight,
+            })
     means = recentre(cells)
-    reading = {"cells": cells, "club": {p: total / minutes for p, (total, minutes) in club.items() if minutes > 0}, "shares": start_shares(rows),
-               "samples": values}
-    if award is not None:
-        recentre(award, means)
-        reading["award_cells"] = award
+    reading = {
+        "cells": cells,
+        "components": components,
+        "club": {p: total / mins for p, (total, mins) in club.items() if mins > 0},
+        "league_level": {p: total / mins for p, (total, mins) in league_acc.items() if mins > 0},
+        "dominance": {p: total / mins for p, (total, mins) in dom_acc.items() if mins > 0},
+        "shares": start_shares(rows),
+        "samples": values,
+        "attack_means": means,
+    }
+    if award_cells is not None:
+        # Center each attacking match's block score BEFORE applying stakes (eliminating (w - 1) * mu_r bias)
+        for m_row in award_matches:
+            if m_row["scores"] is not None and m_row["position"] in ATTACK:
+                pos = m_row["position"]
+                mins = m_row["minutes"]
+                m_row["scores"] = [
+                    None if x is None else (x - means.get((pos, b), 0.0) * mins)
+                    for b, x in enumerate(m_row["scores"])
+                ]
+        recentre(award_cells, means)
+        reading["award_cells"] = award_cells
+        reading["award_matches"] = award_matches
     return reading
 
 
@@ -852,9 +1131,13 @@ def unpack(kept):
 
 def people_of(reading, scored):
     """levels()'s players of a reading: those with a club cell, each with his start share,
-    his club, his universe and the v8 ranking's minutes bar and measured league."""
+    his 2-index club context (league_level + dominance), universe and v8 eligibility flags."""
     players = {p for p, _, _ in reading["cells"]}
-    return {p: {"share": reading["shares"].get(p, 0.0), "club": reading["club"].get(p, 0.0), "universe": r["universe"],
+    league_levels = reading.get("league_level") or {}
+    dominances = reading.get("dominance") or {}
+    return {p: {"share": reading["shares"].get(p, 0.5), "club": reading["club"].get(p, 0.0),
+                "league_level": league_levels.get(p, reading["club"].get(p, 0.0)),
+                "dominance": dominances.get(p, 0.0), "universe": r["universe"],
                 "reference": bool(r["eligible"] and r["linked"]), "eligible": bool(r["eligible"]), "linked": bool(r["linked"])}
             for p, r in scored.items() if p in players}
 
@@ -871,29 +1154,52 @@ def season(reading, before, kept, scored):
     for p, r in out.items():
         r["eligible"], r["linked"] = people[p]["eligible"], people[p]["linked"]
         r["start_share"], r["club_level"] = people[p]["share"], people[p]["club"]
+        r["league_level"], r["dominance"] = people[p]["league_level"], people[p]["dominance"]
     return out, refs
 
 
 # Database -------------------------------------------------------------------
 
-SETTINGS = {"psi": PSI, "e": E, "e_starts": E_STARTS, "goal": GOAL, "keeper_lambda": KEEPER_LAMBDA, "keeper_measured_share": KEEPER_MEASURED_SHARE,
-            "position_offsets": {universe: dict(offsets) for universe, offsets in POSITION_OFFSETS.items()},
-            "defence_bound": DEFENCE_BOUND, "scale": SCALE, "previous_weight": PREVIOUS_WEIGHT,
-            "acquired_minutes": ACQUIRED_MINUTES, "competition_events": COMPETITION_EVENTS, "full_match": FULL_MATCH, "min_full_matches": MIN_FULL_MATCHES,
-            "min_players": MIN_PLAYERS, "default_lambda": DEFAULT_LAMBDA, "default_sd": DEFAULT_SD}
+SETTINGS = {
+    "r_ref": R_REF,
+    "score_anchor": SCORE_ANCHOR,
+    "psi": PSI,
+    "psi_by_position": dict(PSI_BY_POSITION),
+    "dom_club_weight": DOM_CLUB_WEIGHT,
+    "e": E,
+    "start_share_sigma": START_SHARE_SIGMA,
+    "goal": GOAL,
+    "keeper_lambda": KEEPER_LAMBDA,
+    "keeper_measured_share": KEEPER_MEASURED_SHARE,
+    "position_offsets": {universe: dict(offsets) for universe, offsets in POSITION_OFFSETS.items()},
+    "defence_bound": DEFENCE_BOUND,
+    "block_bound": BLOCK_BOUND,
+    "execution_alpha_xg": EXECUTION_ALPHA_XG,
+    "scale": SCALE,
+    "previous_weight": PREVIOUS_WEIGHT,
+    "acquired_minutes": ACQUIRED_MINUTES,
+    "competition_events": COMPETITION_EVENTS,
+    "full_match": FULL_MATCH,
+    "min_full_matches": MIN_FULL_MATCHES,
+    "min_players": MIN_PLAYERS,
+    "default_lambda": DEFAULT_LAMBDA,
+    "default_sd": DEFAULT_SD,
+}
 _CELL_COLUMNS = ("minutes", *(b + "_minutes" for b in BLOCKS), *(b + "_sum" for b in BLOCKS), "keeper_minutes", "goals_prevented")
 assert len(_CELL_COLUMNS) == CELL
 
 
 def read_inputs(conn, season_id, reference_season):
     """What the level reads beside the ranking's player-matches, inside the ranking's read:
-    the keeper of each shot, the teams' passes, the season before's cells and, when another
-    finished year is the reference, the references it kept."""
+    the keeper of each shot, the teams' passes, measured league Elos, the season before's
+    cells and, when another finished year is the reference, the references it kept."""
     seasons = [season_id, season_id + 1]
     faced = {(match, keeper) for match, keeper in conn.execute(
         "SELECT DISTINCT match_id, keeper_id FROM core.shots WHERE season_id = ANY(%s) AND keeper_id IS NOT NULL", (seasons,)).fetchall()}
     team_passes = {(match, team): float(passes) for match, team, passes in conn.execute(
         "SELECT match_id, team_id, passes FROM core.team_match_stats WHERE season_id = ANY(%s) AND period = 'all' AND passes IS NOT NULL", (seasons,)).fetchall()}
+    league_elos = {comp: float(elo) for comp, elo in conn.execute(
+        "SELECT competition_id, level FROM agg.league_levels WHERE level IS NOT NULL").fetchall()}
     before = {}
     for player, position, team, *cell in conn.execute(
             f"""SELECT c.player_id, c.position, c.team_id, {', '.join('c.' + name for name in _CELL_COLUMNS)} FROM agg.player_level_cells c
@@ -906,16 +1212,15 @@ def read_inputs(conn, season_id, reference_season):
             """SELECT measured FROM agg.level_runs WHERE season_id = %s AND status = 'published' AND version = %s
                  AND reference_season = season_id AND players > 0""", (reference_season, LEVEL_VERSION)).fetchone()
         kept = unpack(row[0]) if row else None
-    return {"faced": faced, "team_passes": team_passes, "before": before, "kept": kept}
+    return {"faced": faced, "team_passes": team_passes, "league_elos": league_elos, "before": before, "kept": kept}
 
 
-def write(conn, season_id, started, out, cells, refs, reference_season):
-    """Replace the season's levels, inside the ranking's write transaction. out: season()'s
-    levels ({}: a year without a level); refs: the references used (None: none);
-    reference_season: the finished year they were measured on, None for the year's own
-    rows while it is in progress."""
+def write(conn, season_id, started, out, cells, refs, reference_season, components=None):
+    """Replace the season's levels, inside the ranking's write transaction."""
+    import json
     from psycopg.types.json import Jsonb
 
+    components = components or {}
     prev_digest = conn.execute(
         "SELECT agg.level_cells_digest(%s::smallint, %s)", (season_id - 1, LEVEL_VERSION)
     ).fetchone()[0]
@@ -926,17 +1231,18 @@ def write(conn, season_id, started, out, cells, refs, reference_season):
     ).fetchone()[0]
     for table in ("agg.player_level_positions", "agg.player_level", "agg.player_level_cells"):
         conn.execute(f"DELETE FROM {table} WHERE season_id = %s", (season_id,))
-    with conn.cursor().copy(f"COPY agg.player_level_cells(season_id, player_id, position, team_id, {', '.join(_CELL_COLUMNS)}, run_id) FROM STDIN") as copy:
+    with conn.cursor().copy(f"COPY agg.player_level_cells(season_id, player_id, position, team_id, {', '.join(_CELL_COLUMNS)}, run_id, components) FROM STDIN") as copy:
         for (player, position, team), c in cells.items():
-            copy.write_row((season_id, player, position, team, *c, run))
+            comp = components.get((player, position, team))
+            copy.write_row((season_id, player, position, team, *c, run, json.dumps(comp) if comp else None))
     with conn.cursor().copy(
         """COPY agg.player_level(season_id, player_id, position, team_id, universe, eligible, linked, minutes, level, own, blocks, starts, club,
-             start_share, club_level, score, rank, position_rank, run_id, measured) FROM STDIN"""
+             start_share, club_level, score, rank, position_rank, run_id, measured, league_level, dominance) FROM STDIN"""
     ) as copy:
         for player, r in out.items():
             copy.write_row((season_id, player, r["position"], r["team"], r["universe"], r["eligible"], r["linked"], r["minutes"], r["level"], r["own"],
                             r["blocks"], r["starts"], r["club"], r["start_share"], r["club_level"], r["score"], r["rank"], r["position_rank"], run,
-                            r["measured"]))
+                            r["measured"], r.get("league_level", r["club_level"]), r.get("dominance", 0.0)))
     with conn.cursor().copy(
         f"""COPY agg.player_level_positions(season_id, player_id, position, acquired, minutes, minutes_two_seasons, share, value, level,
               {', '.join(BLOCKS)}, run_id) FROM STDIN"""

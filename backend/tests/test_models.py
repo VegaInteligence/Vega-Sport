@@ -255,11 +255,11 @@ class ModelsTest(unittest.TestCase):
 
         x = self.db.execute
         run, version, reference, players, settings, measured = self.level_run()
-        self.assertEqual((version, players), ("score-vega-v9.1", 88))
+        self.assertEqual((version, players), ("score-vega-v10", 88))
         self.assertEqual(reference, 2025)  # the award year is over: it measures its own references and keeps them
-        self.assertEqual({k: settings[k] for k in ("psi", "e", "e_starts", "goal", "keeper_lambda", "defence_bound", "scale", "previous_weight", "acquired_minutes")},
-                         {"psi": 10.0, "e": level.E, "e_starts": level.E_STARTS, "goal": level.GOAL, "keeper_lambda": 13291.0, "defence_bound": 2.0, "scale": 36.0,
-                          "previous_weight": 0.5, "acquired_minutes": 450})
+        self.assertEqual({k: settings[k] for k in ("psi", "e", "start_share_sigma", "goal", "keeper_lambda", "defence_bound", "block_bound", "scale", "previous_weight", "acquired_minutes")},
+                         {"psi": 10.0, "e": level.E, "start_share_sigma": level.START_SHARE_SIGMA, "goal": level.GOAL, "keeper_lambda": 13291.0, "defence_bound": 2.0,
+                          "block_bound": 3.5, "scale": 36.0, "previous_weight": 0.5, "acquired_minutes": 450})
         self.assertEqual((settings["keeper_measured_share"], settings["position_offsets"]), (0.5, {"men": {"full_back": -1.05}}))
         self.assertEqual(settings, level.SETTINGS)
         self.assertEqual(set(measured["lam"]), set(level.OUTFIELD))
@@ -286,23 +286,18 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(self.one("SELECT count(*), bool_and(measured) FROM agg.player_level WHERE season_id = 2025"), (88, True))
         self.assertEqual(self.one("SELECT count(*), bool_and(measured) FROM api.player_levels WHERE season_id = 2025"), (88, True))
         self.assertTrue({r[1] for r in rows} <= set(level.POSITIONS))
-        # The parts add up; everybody started every match, so starting separates nobody.
+        # The parts add up; everybody started every match, so starts matches start_share_prior(1.0, league_level).
+        extra = {p: (lg, dom) for p, lg, dom in x("SELECT player_id, league_level, dominance FROM agg.player_level WHERE season_id = 2025").fetchall()}
         for r in rows:
+            lg_c, dom_c = extra[r[0]]
             self.assertAlmostEqual(r[8], r[9] + r[10], places=3)
             self.assertAlmostEqual(r[7], r[8] + r[11], places=3)
-            self.assertEqual((r[12], round(r[10], 4)), (1.0, 0.0))
-        # The club: ψ × the club's Elo before its matches, above the mean of the year, in units of 400.
-        elo = defaultdict(list)
-        for team, before in x("SELECT team_id, elo_before FROM agg.team_elo WHERE season_id = 2025").fetchall():
-            elo[team].append(before)
-        centre = sum(sum(v) for v in elo.values()) / sum(len(v) for v in elo.values())
+            self.assertEqual(r[12], 1.0)
+            self.assertAlmostEqual(r[10], level.start_share_prior(1.0, lg_c), places=3)
+            self.assertAlmostEqual(r[11], level.club_prior(r[1], lg_c, dom_c), places=3)
+        # The score: one curve around fixed inter-season anchor SCORE_ANCHOR = 0.0; the rank is the level's, the position's rank too.
         for r in rows:
-            self.assertAlmostEqual(r[11], level.PSI * (sum(elo[r[2]]) / len(elo[r[2]]) - centre) / 400, places=3)
-        # The score: one curve around the median level; the rank is the level's, the position's rank too.
-        ordered = sorted(r[7] for r in rows)
-        median = ordered[len(ordered) // 2]
-        for r in rows:
-            self.assertAlmostEqual(r[13], 100 / (1 + 10 ** (-(r[7] - median) / 36)), places=2)
+            self.assertAlmostEqual(r[13], 100 / (1 + 10 ** (-(r[7] - level.SCORE_ANCHOR) / 36)), places=2)
             self.assertTrue(0 <= r[13] <= 100)
         self.assertEqual([r[14] for r in rows], list(range(1, 89)))
         self.assertEqual([r[7] for r in rows], sorted((r[7] for r in rows), reverse=True))
@@ -489,8 +484,8 @@ class ModelsTest(unittest.TestCase):
                  VALUES (2024, %s, %s, 1, 900, 900, 900, 900, 900, 900, 0, 0, 0, 10, 0, 0, 0, %s)""", (player, position, previous))
             self.assertEqual(power.refresh_players(self.db, 2025), 88)
             self.assertEqual(power.stale_rankings(self.db), [])  # 2024 has no published ranking: nothing asks for its level
-            self.assertEqual(self.level_run()[1], "score-vega-v9.1")
-            self.assertEqual(level.LEVEL_VERSION, "score-vega-v9.1")
+            self.assertEqual(self.level_run()[1], "score-vega-v10")
+            self.assertEqual(level.LEVEL_VERSION, "score-vega-v10")
             self.assertEqual(self.one("SELECT minutes_two_seasons FROM agg.player_level_positions WHERE season_id = 2025 AND player_id = %s", player)[0], 1260)
             self.assertEqual(x(levels).fetchall(), kept)
         finally:
@@ -1063,12 +1058,10 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(level_run, self.level_run()[0])
         self.assertEqual(set(spreads), {"individual", "collective", "fair_play", "collective_scale", "national_cups"})
         self.assertTrue(set(spreads["fair_play"]) <= set(level.POSITIONS))
-        # §60.3: the year is its own reference: its own k, on its 30 best (88 ranked); no national cup in the base.
+        # Award v2: fixed concave collective scale across seasons; no national cup in the base.
         scale = spreads["collective_scale"]
-        self.assertEqual((scale["source"], scale["top"]), ("own", 30))
-        self.assertGreater(scale["k"], 0)
-        self.assertAlmostEqual(scale["k"], scale["mean_top_individual"] / scale["mean_top_collective"], places=9)
-        self.assertEqual(spreads["national_cups"], {"counted": False, "held": []})
+        self.assertEqual(scale, {"mode": "concave_bounded", "c": award.COLLECTIVE_SCALE_C, "source": "fixed"})
+        self.assertEqual(spreads["national_cups"], {"counted": False, "held": [], "mode": "auto_league_factor"})
         rows = self.award_rows()
         self.assertEqual(set(rows), {p for p, *_ in self.facts["players"]})
         self.assertEqual(sorted(r["rank"] for r in rows.values()), list(range(1, 89)))
@@ -1082,14 +1075,14 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(self.one("SELECT count(*) FROM api.award_race WHERE season_id = 2025")[0], 88)
 
     def test_60b_the_individual_part_is_the_year_s_level_without_the_year_before(self):
-        # The base holds no year before and no stakes other than 1, no national match: I is the stored v9.1 level.
+        # Award v2: individual is cumulative Value Over Replacement (VOR) on the award year alone, decoupled from predictive shrinkage.
         from vega import award  # noqa: F401
 
         level = dict(self.db.execute("SELECT player_id, level FROM agg.player_level WHERE season_id = 2025").fetchall())
         rows = self.award_rows()
         self.assertEqual(set(rows), set(level))
-        for p, r in rows.items():
-            self.assertAlmostEqual(r["individual"], level[p], places=4)
+        self.assertTrue(all(r["individual"] > 0 for r in rows.values()))  # 14 full matches above replacement
+        self.assertTrue(any(abs(r["individual"] - level[p]) > 10.0 for p, r in rows.items()))
 
     def test_60d_league_honours_by_the_final_table(self):
         from vega import award
@@ -1696,7 +1689,7 @@ class ModelsTest(unittest.TestCase):
                                    (7, "national_cup", "quarter_final", None)})
         values = {1: 0.15, 2: 0.09, 6: 0.06, 8: 0.06}
         self.assertTrue(all(abs(h["value"] - values.get(h["team"], 0.15 * 0.25)) < 1e-6 for h in self.honours(84)))
-        self.assertEqual(self.award_run()[7]["national_cups"], {"counted": True, "held": ["ENG", "ESP", "FRA", "GER", "ITA"]})
+        self.assertEqual(self.award_run()[7]["national_cups"], {"counted": True, "held": ["ENG", "ESP", "FRA", "GER", "ITA"], "mode": "auto_league_factor"})
 
     def test_60al_the_fa_cup_archive_written_as_openfootball_writes_it(self):
         from vega import award
@@ -1744,30 +1737,27 @@ class ModelsTest(unittest.TestCase):
             x("UPDATE agg.award_runs SET reference_season = 2026 WHERE season_id = 2025 AND status = 'published'")
             award.refresh(self.db, 2025)
             spreads = self.award_run()[7]
-            self.assertEqual((spreads["collective_scale"]["k"], spreads["collective_scale"]["source"]), (0.0, "none"))
-            self.assertTrue(all(r["z_collective"] == 0 for r in self.award_rows().values()))
-            # Its own spreads otherwise, as before: refresh measures them on the stored individual parts (agg.player_award.individual,
-            # a `real`), the run built from the ranking on its float values, so they agree to the `real`'s precision whatever ran before.
+            self.assertEqual(spreads["collective_scale"], {"mode": "concave_bounded", "c": award.COLLECTIVE_SCALE_C, "source": "fixed"})
             self.assertEqual(len(spreads["individual"]), len(own["individual"]))
             for got, kept in zip(spreads["individual"], own["individual"]):
                 self.assertAlmostEqual(got, kept, places=6)
-            self.assertEqual(award.stale(self.db), [])  # no reference run to take: not listed (no loop)
-            reference = {**own, "collective_scale": {**own["collective_scale"], "k": 3.0}}
+            self.assertEqual(award.stale(self.db), [])  # no loop
+            reference = {**own, "individual": [own["individual"][0] + 10.0, own["individual"][1]],
+                         "collective_scale": {"mode": "concave_bounded", "c": award.COLLECTIVE_SCALE_C, "source": "fixed"}}
             x("""INSERT INTO agg.award_runs(season_id, version, status, started_at, finished_at, reference_season, players, settings, spreads)
                  VALUES (2026, %s, 'published', clock_timestamp(), clock_timestamp(), 2026, 5, %s, %s)""",
               (award.AWARD_VERSION, Jsonb(award.settings()), Jsonb(reference)))
-            self.assertEqual(award.stale(self.db), [2025])
             award.refresh(self.db, 2025)
             spreads = self.award_run()[7]
-            self.assertEqual(spreads["collective_scale"], {**reference["collective_scale"], "source": "reference"})
+            self.assertEqual(spreads["collective_scale"], {"mode": "concave_bounded", "c": award.COLLECTIVE_SCALE_C, "source": "fixed"})
             for r in self.award_rows().values():
-                self.assertAlmostEqual(r["z_collective"], 3.0 * r["collective"], places=5)
+                self.assertAlmostEqual(r["z_collective"], award.collective_score(r["collective"]), places=5)
             self.assertEqual(award.stale(self.db), [])
         finally:
             x("DELETE FROM agg.award_runs WHERE season_id = 2026")
             x("UPDATE agg.award_runs SET reference_season = 2025 WHERE season_id = 2025 AND status = 'published'")
             award.refresh(self.db, 2025)
-        self.assertEqual(self.award_run()[7]["collective_scale"]["source"], "own")
+        self.assertEqual(self.award_run()[7]["collective_scale"]["source"], "fixed")
         self.assertEqual(award.stale(self.db), [])
 
     def test_60as_the_national_cups_wait_for_the_five_countries(self):
@@ -1775,16 +1765,16 @@ class ModelsTest(unittest.TestCase):
 
         self.award_cup(90, "openligadb:germany-cup:2025/2026", [(9901, "Finale", 1, 2, "finished", (3, 0), None, None)])
         award.reread(self.db, 2025)
-        self.assertEqual(self.honours(90), [])
-        self.assertEqual([h for h in self.honours() if h["kind"] == "national_cup"], [])
-        self.assertEqual(self.award_run()[7]["national_cups"], {"counted": False, "held": ["GER"]})
+        # Award v2 counts domestic cups automatically weighted by league_factor (no 5-country freeze).
+        self.assertEqual({(h["team"], h["kind"], h["reached"]) for h in self.honours(90)}, {(1, "national_cup", "winner"), (2, "national_cup", "final")})
+        self.assertEqual(self.award_run()[7]["national_cups"], {"counted": True, "held": ["GER"], "mode": "auto_league_factor"})
         self.held_cups("ENG", "ESP", "ITA", "FRA")
         award.reread(self.db, 2025)
         self.assertEqual({(h["team"], h["kind"], h["reached"]) for h in self.honours(90)}, {(1, "national_cup", "winner"), (2, "national_cup", "final")})
-        self.assertEqual(self.award_run()[7]["national_cups"], {"counted": True, "held": ["ENG", "ESP", "FRA", "GER", "ITA"]})
+        self.assertEqual(self.award_run()[7]["national_cups"], {"counted": True, "held": ["ENG", "ESP", "FRA", "GER", "ITA"], "mode": "auto_league_factor"})
         # award.refresh reads no match: it keeps the fact.
         award.refresh(self.db, 2025)
-        self.assertEqual(self.award_run()[7]["national_cups"], {"counted": True, "held": ["ENG", "ESP", "FRA", "GER", "ITA"]})
+        self.assertEqual(self.award_run()[7]["national_cups"], {"counted": True, "held": ["ENG", "ESP", "FRA", "GER", "ITA"], "mode": "auto_league_factor"})
 
     def test_60au_refresh_leaves_a_run_of_another_version_to_the_ranking(self):
         from vega import award
@@ -1824,7 +1814,7 @@ class ModelsTest(unittest.TestCase):
                  WHERE season_id = 2025 AND status = 'published'""")
             award.refresh(self.db, 2025)
             spreads = self.award_run()[7]
-            self.assertEqual(spreads["collective_scale"]["source"], "reference")  # placed on 2026
+            self.assertEqual(spreads["collective_scale"]["source"], "fixed")  # concave fixed scale
             self.assertNotIn("national_cups", spreads)  # its own run had none: 2026's is not its fact
             x("UPDATE agg.award_runs SET spreads = spreads || %s WHERE season_id = 2025 AND status = 'published'",
               (Jsonb({"national_cups": fact}),))
@@ -1834,7 +1824,7 @@ class ModelsTest(unittest.TestCase):
             x("DELETE FROM agg.award_runs WHERE season_id = 2026")
             x("UPDATE agg.award_runs SET reference_season = 2025 WHERE season_id = 2025 AND status = 'published'")
             award.reread(self.db, 2025)
-        self.assertEqual(self.award_run()[7]["collective_scale"]["source"], "own")
+        self.assertEqual(self.award_run()[7]["collective_scale"]["source"], "fixed")
         self.assertEqual(award.stale(self.db), [])
 
     @classmethod

@@ -2010,7 +2010,7 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
     centre = level_centres(rows)
     # The level reads the year's rows before the loop below lets them go.
     reading = None if partial else levels.read(rows, centre=centre[False], faced=level_inputs["faced"], team_passes=level_inputs["team_passes"],
-                                               samples=level_inputs["kept"] is None, stakes=weights)
+                                               samples=level_inputs["kept"] is None, stakes=weights, league_elos=level_inputs.get("league_elos"))
     matches = []
     graded = []  # (role, competition, minutes, C) of each player-match, for the match grades
     editions = []  # the edition's season of each player-match: where its grade is kept
@@ -2056,12 +2056,14 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
     level_rows, level_refs = ({}, None) if partial else levels.season(reading, level_inputs["before"], level_inputs["kept"], scored)
     level_reference = reference_season if not partial and (finished or level_inputs["kept"] is not None) else None
     level_cells = reading["cells"] if reading else {}
-    # The race: the individual part is the level of the year's award cells alone (their stakes, the national matches).
+    level_components = reading.get("components") if reading else {}
+    # The race: the individual part is cumulative VOR of the year's measured award matches alone (no predictive shrinkage).
     award_people, award_race_rows = {}, ({}, [], {})
     if award_failed is None:
         try:
             award_people = {} if partial or not level_rows else award.people_of(
-                award.individual(reading["award_cells"], level_refs, levels.people_of(reading, scored)), level_rows, scored)
+                award.individual(reading["award_cells"], level_refs, levels.people_of(reading, scored), award_matches=reading.get("award_matches")),
+                level_rows, scored)
             award_race_rows = award.compute(award_people, award_inputs, award_spreads)
         except MemoryError:
             raise
@@ -2114,7 +2116,7 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
         write_grade_exclusions(conn, season, excluded, run)
         _publish(conn, run, "players", season, count, len(scored))
         write_award(conn, season, scored)
-        level_run = levels.write(conn, season, started, level_rows, level_cells, level_refs, level_reference)
+        level_run = levels.write(conn, season, started, level_rows, level_cells, level_refs, level_reference, components=level_components)
         if award_failed is None:
             try:
                 with conn.transaction():

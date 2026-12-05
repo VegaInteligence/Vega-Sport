@@ -177,6 +177,9 @@ REFS = {
 # 204 (GH #402 / VI-210, P0-2) updates read views/functions (api.match_inplay_events, api.home_weight_v2,
 # api.club_squad, api.keeper_shot_totals, api.player_shot_profile, api.player_pass_share, api.player_pass_partners,
 # api.team_pass_edges, api.team_change_matches); no new table, no column of core.matches or agg.power_runs.
+# 205 (GH #125 / VI-66) adds additive Score Vega v10 / Award v2 columns on agg.player_level*, agg.player_award,
+# canonical core.competition_prestige(competition_id) table (no match_id column), and appends read columns to
+# api.player_levels and api.award_race; no column of core.matches or agg.power_runs.
 # A later migration needs its own review here.
 REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_seasons.sql", "164_league_history_reads.sql",
                     "165_league_history_spellings.sql", "166_match_strengths_extra_time.sql", "167_player_level.sql",
@@ -194,7 +197,8 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "196_perf_bdd_worker_api.sql", "197_phase2_player_ownership_and_redirects.sql",
                     "198_reep_link_ledger.sql", "199_home_read_performance.sql",
                     "200_cup_match_details.sql", "201_home_read_ultra.sql", "202_speed_and_worker_fixes.sql",
-                    "203_p0_provider_contract.sql", "204_p0_match_engine_and_sql.sql")
+                    "203_p0_provider_contract.sql", "204_p0_match_engine_and_sql.sql",
+                    "205_score_v10_and_award_v2.sql")
 
 
 class Refusal(RuntimeError):
