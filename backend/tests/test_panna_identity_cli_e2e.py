@@ -1018,6 +1018,291 @@ class IdentityCliAndDeHardcodeE2ETest(unittest.TestCase):
         ).fetchone()
         self.assertEqual(sen_rev, ("linked", t_sen_existing))
 
+    def test_pn108_unhijack_team_cli_isolates_amateur_merges_dup_and_cleans_agg(self):
+        """PN-108 (tests-first RED->GREEN): --mode unhijack-team mirrors Amiens SC/AC & FC/SV Schaffhausen under vega_collect + calc_conn."""
+        self._reset()
+        from vega.panna.identity_cli import unhijack_team
+
+        self.db.execute("INSERT INTO core.seasons(id, label) VALUES (2021, '2021/2022') ON CONFLICT DO NOTHING")
+        self.db.execute("INSERT INTO core.countries(code) VALUES ('SUI') ON CONFLICT DO NOTHING")
+
+        # Setup faithful Amiens SC (hijacked by Amiens AC) + Amiens SC Opta dup + opponent clubs
+        t_canon = self.db.execute(
+            "INSERT INTO core.teams(name, country_code) VALUES ('Amiens AC', 'FRA') RETURNING id"
+        ).fetchone()[0]
+        t_dup = self.db.execute(
+            "INSERT INTO core.teams(name, country_code) VALUES ('Amiens SC', 'FRA') RETURNING id"
+        ).fetchone()[0]
+        t_opp_l2 = self.db.execute(
+            "INSERT INTO core.teams(name, country_code) VALUES ('SM Caen', 'FRA') RETURNING id"
+        ).fetchone()[0]
+        t_opp_am = self.db.execute(
+            "INSERT INTO core.teams(name, country_code) VALUES ('FC Dutemple', 'FRA') RETURNING id"
+        ).fetchone()[0]
+        t_other_pa = self.db.execute(
+            "INSERT INTO core.teams(name, country_code) VALUES ('Paris FC', 'FRA') RETURNING id"
+        ).fetchone()[0]
+
+        self.db.execute(
+            """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES
+                 ('team', 'pitchapi', 't_1yTLn3', %s, true),
+                 ('team', 'transfermarkt', '1416', %s, true),
+                 ('team', 'opta', 'opta_amiens_ac', %s, true),
+                 ('team', 'fbref', '6917ef41', %s, true),
+                 ('team', 'opta', 'opta_amiens_sc', %s, true),
+                 ('team', 'fbref', '25622401', %s, true),
+                 ('team', 'pitchapi', 't_pfc_pa', %s, true),
+                 ('team', 'opta', 'opta_pfc', %s, true)""",
+            (t_canon, t_canon, t_canon, t_canon, t_dup, t_dup, t_other_pa, t_other_pa),
+        )
+        self.db.execute(
+            """INSERT INTO core.entity_names(entity_type, entity_id, name, normalized, kind, source) VALUES
+                 ('team', %s, 'Amiens AC', 'amiens ac', 'source_spelling', 'vega'),
+                 ('team', %s, 'Amiens SC', 'amiens sc', 'source_spelling', 'openfootball')""",
+            (t_canon, t_canon),
+        )
+        self.db.execute(
+            """INSERT INTO ops.reep_links(
+                 entity_type, target_provider, target_key, entity_id, reep_id,
+                 release_stamp, release_sha256, direction, anchor_tier, anchor_provider, anchor_key, status)
+               VALUES
+                 ('team', 'opta', 'opta_amiens_ac', %s, 'rt_ac', '2026-11-23.1', %s, 'forward', 'tier0a', 'transfermarkt', '99999', 'active'),
+                 ('team', 'opta', 'opta_amiens_sc', %s, 'rt_sc', '2026-11-23.1', %s, 'forward', 'tier0a', 'transfermarkt', '1416', 'active')""",
+            (t_canon, "a" * 64, t_dup, "b" * 64),
+        )
+
+        # Competitions & editions: Ligue 2 (PitchAPI, s2025) + Coupe de France (Opta, s2021 & s2025)
+        c_l2 = self.db.execute(
+            "INSERT INTO core.competitions(name, country_code, kind, tier) VALUES ('Ligue 2', 'FRA', 'league', 2) RETURNING id"
+        ).fetchone()[0]
+        c_cdf = self.db.execute(
+            "INSERT INTO core.competitions(name, country_code, kind) VALUES ('Coupe de France', 'FRA', 'cup') RETURNING id"
+        ).fetchone()[0]
+        cs_l2 = self.db.execute(
+            "INSERT INTO core.competition_seasons(competition_id, season_id) VALUES (%s, 2025) RETURNING id",
+            (c_l2,),
+        ).fetchone()[0]
+        cs_cdf_21 = self.db.execute(
+            "INSERT INTO core.competition_seasons(competition_id, season_id) VALUES (%s, 2021) RETURNING id",
+            (c_cdf,),
+        ).fetchone()[0]
+        cs_cdf_25 = self.db.execute(
+            "INSERT INTO core.competition_seasons(competition_id, season_id) VALUES (%s, 2025) RETURNING id",
+            (c_cdf,),
+        ).fetchone()[0]
+
+        # Match 1: canon PitchAPI Ligue 2 match (MUST STAY on t_canon!)
+        m_l2 = self.db.execute(
+            """INSERT INTO core.matches(competition_season_id, season_id, match_date, home_team_id, away_team_id,
+                                        home_score, away_score, status, source)
+               VALUES (%s, 2025, '2025-09-10', %s, %s, 2, 1, 'finished', 'pitchapi') RETURNING id""",
+            (cs_l2, t_canon, t_opp_l2),
+        ).fetchone()[0]
+        self.db.execute(
+            "INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id) VALUES ('match', 'pitchapi', 'm_l2_1', %s)",
+            (m_l2,),
+        )
+        # Match 2: amateur Opta-only match on t_canon (MUST MOVE to newly isolated Amiens AC team!)
+        m_am = self.db.execute(
+            """INSERT INTO core.matches(competition_season_id, season_id, match_date, home_team_id, away_team_id,
+                                        home_team_name, away_team_name, home_score, away_score, status, source)
+               VALUES (%s, 2021, '2021-11-14', %s, %s, 'FC Dutemple', 'Amiens AC', 1, 2, 'finished', 'opta') RETURNING id""",
+            (cs_cdf_21, t_opp_am, t_canon),
+        ).fetchone()[0]
+        # Match 3: real Amiens SC Opta Coupe de France match on t_dup (MUST MOVE to t_canon!)
+        m_sc = self.db.execute(
+            """INSERT INTO core.matches(competition_season_id, season_id, match_date, home_team_id, away_team_id,
+                                        home_score, away_score, status, source)
+               VALUES (%s, 2025, '2025-11-29', %s, %s, 0, 4, 'finished', 'opta') RETURNING id""",
+            (cs_cdf_25, t_opp_am, t_dup),
+        ).fetchone()[0]
+        self.db.execute(
+            "INSERT INTO core.team_seasons(team_id, competition_season_id) VALUES (%s, %s), (%s, %s), (%s, %s)",
+            (t_canon, cs_l2, t_canon, cs_cdf_21, t_dup, cs_cdf_25),
+        )
+        # Seed agg.team_elo on m_am and m_sc to verify Beat-2 agg cleanup
+        run_id = self.db.execute(
+            """INSERT INTO agg.power_runs(
+                 kind, season_id, method_version, elo_initial, elo_k, elo_home_advantage,
+                 regularisation_minutes, eligibility_minutes, total_weight, rate_weight, min_reference_matches, status)
+               VALUES ('elo', 2025, 'pn108', 1500, 20, 60, 450, 900, 0.5, 0.5, 10, 'published') RETURNING id"""
+        ).fetchone()[0]
+        self.db.execute(
+            """INSERT INTO agg.team_elo(match_id, team_id, season_id, elo_before, elo_after, expected, result, run_id)
+               VALUES (%s, %s, 2021, 1500.0, 1505.0, 0.5, 1.0, %s),
+                      (%s, %s, 2025, 1500.0, 1510.0, 0.5, 1.0, %s)""",
+            (m_am, t_canon, run_id, m_sc, t_dup, run_id),
+        )
+
+        # 1) Fail-closed guards: same ID, dup with PitchAPI key, dry-run zero writes
+        with self.assertRaises(ValueError):
+            unhijack_team(self.db, canon_id=t_canon, dup_id=t_canon)
+        with self.assertRaises(ValueError):
+            unhijack_team(self.db, canon_id=t_canon, dup_id=t_other_pa)
+
+        teams_before = self.db.execute("SELECT count(*) FROM core.teams").fetchone()[0]
+        rc_dr, out_dr, err_dr = self._run_cli([
+            "--mode", "unhijack-team",
+            "--canon-id", str(t_canon), "--dup-id", str(t_dup),
+            "--dry-run",
+        ])
+        self.assertEqual(rc_dr, 0, msg=err_dr)
+        pl_dr = json.loads(out_dr)
+        self.assertTrue(pl_dr["dry_run"])
+        self.assertEqual(pl_dr["canon_id"], t_canon)
+        self.assertEqual(pl_dr["dup_id"], t_dup)
+        self.assertEqual(pl_dr["restored_canon_name"], "Amiens SC")
+        self.assertEqual(pl_dr["detached_amateur_name"], "Amiens AC")
+        self.assertEqual(pl_dr["amateur_opta_matches_to_isolate"], 1)
+        self.assertEqual(pl_dr["dup_matches_to_move"], 1)
+        self.assertEqual(sorted(pl_dr["detached_providers"]), ["fbref", "opta"])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM core.teams").fetchone()[0], teams_before)
+
+        # 2) Live apply via CLI with separate calc connection (just like Fargate vega_collect + vega_calc!)
+        rc_ap, out_ap, err_ap = self._run_cli([
+            "--mode", "unhijack-team",
+            "--canon-id", str(t_canon), "--dup-id", str(t_dup),
+            "--calc-database-url", DSN,
+        ])
+        self.assertEqual(rc_ap, 0, msg=err_ap)
+        pl_ap = json.loads(out_ap)
+        self.assertEqual(pl_ap["status"], "ok")
+        self.assertFalse(pl_ap["dry_run"])
+        amateur_tid = pl_ap["detached_team_id"]
+        self.assertIsNotNone(amateur_tid)
+        self.assertNotIn(amateur_tid, (t_canon, t_dup))
+
+        # Verify core.teams names & merged_into
+        self.assertEqual(
+            self.db.execute("SELECT name, merged_into FROM core.teams WHERE id=%s", (t_canon,)).fetchone(),
+            ("Amiens SC", None),
+        )
+        self.assertEqual(
+            self.db.execute("SELECT name, merged_into FROM core.teams WHERE id=%s", (t_dup,)).fetchone(),
+            ("Amiens SC", t_canon),
+        )
+        self.assertEqual(
+            self.db.execute("SELECT name, country_code, merged_into FROM core.teams WHERE id=%s", (amateur_tid,)).fetchone(),
+            ("Amiens AC", "FRA", None),
+        )
+
+        # Verify provider_ids: canon has PitchAPI + TM 1416 + opta_amiens_sc + fbref 25622401; amateur has opta_amiens_ac + fbref 6917ef41
+        canon_pids = {
+            (r[0], r[1])
+            for r in self.db.execute(
+                "SELECT provider::text, provider_key FROM core.provider_ids WHERE entity_type='team' AND entity_id=%s AND is_current",
+                (t_canon,),
+            ).fetchall()
+        }
+        am_pids = {
+            (r[0], r[1])
+            for r in self.db.execute(
+                "SELECT provider::text, provider_key FROM core.provider_ids WHERE entity_type='team' AND entity_id=%s AND is_current",
+                (amateur_tid,),
+            ).fetchall()
+        }
+        self.assertEqual(
+            canon_pids,
+            {("pitchapi", "t_1yTLn3"), ("transfermarkt", "1416"), ("opta", "opta_amiens_sc"), ("fbref", "25622401")},
+        )
+        self.assertEqual(am_pids, {("opta", "opta_amiens_ac"), ("fbref", "6917ef41")})
+
+        # Verify stale hijacker name removed from canon & matches moved accurately
+        self.assertIsNone(
+            self.db.execute(
+                "SELECT 1 FROM core.entity_names WHERE entity_type='team' AND entity_id=%s AND normalized='amiens ac'",
+                (t_canon,),
+            ).fetchone()
+        )
+        self.assertEqual(self.db.execute("SELECT home_team_id FROM core.matches WHERE id=%s", (m_l2,)).fetchone()[0], t_canon)
+        self.assertEqual(self.db.execute("SELECT away_team_id FROM core.matches WHERE id=%s", (m_am,)).fetchone()[0], amateur_tid)
+        self.assertEqual(self.db.execute("SELECT away_team_id FROM core.matches WHERE id=%s", (m_sc,)).fetchone()[0], t_canon)
+
+        # Verify ops.reep_links rebound cleanly
+        rl_ac = self.db.execute(
+            "SELECT entity_id, status FROM ops.reep_links WHERE entity_type='team' AND target_provider='opta' AND target_key='opta_amiens_ac'"
+        ).fetchone()
+        rl_sc = self.db.execute(
+            "SELECT entity_id, status FROM ops.reep_links WHERE entity_type='team' AND target_provider='opta' AND target_key='opta_amiens_sc'"
+        ).fetchone()
+        self.assertEqual(rl_ac, (amateur_tid, "active"))
+        self.assertEqual(rl_sc, (t_canon, "active"))
+
+        # Verify Beat-2 agg.team_elo cleanup deleted stale dup & isolated amateur rows
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM agg.team_elo WHERE team_id=%s OR match_id=%s", (t_dup, m_am)).fetchone()[0],
+            0,
+        )
+
+        # 3) Second run on already-merged dup_id MUST fail closed!
+        rc_again, _, _ = self._run_cli([
+            "--mode", "unhijack-team",
+            "--canon-id", str(t_canon), "--dup-id", str(t_dup),
+        ])
+        self.assertEqual(rc_again, 1)
+
+        # 4) Verify role-separated prod execution: vega_collect on main conn + vega_calc on calc_conn (Schaffhausen pattern, no FBref)
+        t_sch_c = self.db.execute(
+            "INSERT INTO core.teams(name, country_code) VALUES ('SV Schaffhausen', 'SUI') RETURNING id"
+        ).fetchone()[0]
+        t_sch_d = self.db.execute(
+            "INSERT INTO core.teams(name, country_code) VALUES ('FC Schaffhausen', NULL) RETURNING id"
+        ).fetchone()[0]
+        self.db.execute(
+            """INSERT INTO core.provider_ids(entity_type, provider, provider_key, entity_id, is_current) VALUES
+                 ('team', 'pitchapi', 't_1Rl6fZ', %s, true),
+                 ('team', 'transfermarkt', '1277', %s, true),
+                 ('team', 'opta', 'opta_sv_sch', %s, true),
+                 ('team', 'opta', 'opta_fc_sch', %s, true)""",
+            (t_sch_c, t_sch_c, t_sch_c, t_sch_d),
+        )
+        m_sch_am = self.db.execute(
+            """INSERT INTO core.matches(competition_season_id, season_id, match_date, home_team_id, away_team_id,
+                                        home_score, away_score, status, source)
+               VALUES (%s, 2025, '2025-08-16', %s, %s, 0, 5, 'finished', 'opta') RETURNING id""",
+            (cs_cdf_25, t_sch_c, t_opp_am),
+        ).fetchone()[0]
+        m_sch_fc = self.db.execute(
+            """INSERT INTO core.matches(competition_season_id, season_id, match_date, home_team_id, away_team_id,
+                                        home_score, away_score, status, source)
+               VALUES (%s, 2025, '2025-08-17', %s, %s, 2, 1, 'finished', 'opta') RETURNING id""",
+            (cs_cdf_25, t_sch_d, t_opp_l2),
+        ).fetchone()[0]
+        self.db.execute(
+            """INSERT INTO agg.team_elo(match_id, team_id, season_id, elo_before, elo_after, expected, result, run_id)
+               VALUES (%s, %s, 2025, 1400.0, 1390.0, 0.5, 0.0, %s)""",
+            (m_sch_am, t_sch_c, run_id),
+        )
+        with psycopg.connect(DSN, autocommit=True) as calc_c:
+            calc_c.execute("SET ROLE vega_calc")
+            self.db.execute("SET ROLE vega_collect")
+            try:
+                res_sch = unhijack_team(
+                    self.db, canon_id=t_sch_c, dup_id=t_sch_d, calc_conn=calc_c,
+                )
+            finally:
+                self.db.execute("RESET ROLE")
+                calc_c.execute("RESET ROLE")
+        self.assertEqual(res_sch["status"], "ok")
+        self.assertEqual(res_sch["agg_status"], "ok")
+        self.assertEqual(res_sch["detached_providers"], ["opta"])
+        self.assertEqual(
+            self.db.execute("SELECT name, country_code FROM core.teams WHERE id=%s", (t_sch_c,)).fetchone(),
+            ("FC Schaffhausen", "SUI"),
+        )
+        self.assertEqual(
+            self.db.execute("SELECT home_team_id FROM core.matches WHERE id=%s", (m_sch_am,)).fetchone()[0],
+            res_sch["detached_team_id"],
+        )
+        self.assertEqual(
+            self.db.execute("SELECT home_team_id FROM core.matches WHERE id=%s", (m_sch_fc,)).fetchone()[0],
+            t_sch_c,
+        )
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM agg.team_elo WHERE match_id=%s", (m_sch_am,)).fetchone()[0],
+            0,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

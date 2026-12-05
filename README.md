@@ -62,7 +62,7 @@ PitchAPI + sources complémentaires
 Principes tenus par le code et ses tests :
 
 - **Tables typées seulement** : aucune réponse brute ni colonne JSON n'est stockée ; un champ inconnu de la source est noté (`ops.unknown_fields`), pas gardé.
-- **Une identité par entité réelle** : les équipes et joueurs des différentes sources sont reliés par règles relues (`backend/vega/sources/identity.py`), jamais par leur seul nom.
+- **Une identité par entité réelle** : les équipes et joueurs des différentes sources sont reliés par règles relues (`backend/vega/sources/identity.py`), jamais par leur seul nom ; gestion manuelle des cas limites, anciens noms et `old_id` via [docs/IDENTITY_CLI.md](docs/IDENTITY_CLI.md).
 - **Migrations immuables**, numérotées, vérifiées par somme de contrôle ; une vue lit des tables, jamais une autre vue.
 - **L'API ne connaît que le schéma `api`** et aucune route ne nomme une source ; les identifiants publics sont ceux de Vega.
 - **Absent n'est pas zéro**, sauf là où la base sait que la source publie la mesure pour le match (`agg.match_zeros`).

@@ -250,6 +250,8 @@ node --input-type=module -e "import {createReader} from './src/db.mjs'; import {
 
 Le pilote historique de la PR #53 reste disponible : `python -m vega.pilot --max-matches 1 --report work/pilot.md` (une clé `PITCHAPI_API_KEY` valide est exigée avant toute connexion ; au moins 0,5 s entre deux appels ; au plus 20 tentatives par match plus 20, reprises comprises, sauf `--max-requests`, 6 140 au plus : une saison entière).
 
+**Gestion des identités (tampon `ops.identity_review`, noms historiques, `old_id`, détournements de clubs, audit Reep)** : toutes les commandes `python -m vega.panna --mode review|resolve-item|entity-alias|unhijack-team|reep-audit` (en local et sur AWS Fargate) sont documentées dans [docs/IDENTITY_CLI.md](../docs/IDENTITY_CLI.md). Ne jamais coder de nouveaux alias de clubs en dur dans Python (les graines héritées sont dans `backend/vega/sources/data/team_aliases_seed.json`).
+
 ## Tests
 
 Chaque suite a sa base locale jetable (`vega_v2_*_test`) et refuse toute autre base. Variables : `VEGA_V2_TEST_DSN`, `VEGA_V2_JOBS_TEST_DSN`, `VEGA_V2_STORE_TEST_DSN`, `VEGA_V2_PILOT_TEST_DSN`, `VEGA_V2_PROFILES_TEST_DSN`, `VEGA_V2_CONCURRENCY_TEST_DSN`, `VEGA_V2_UNKNOWN_TEST_DSN`, `VEGA_V2_VALIDATED_TEST_DSN`, `VEGA_V2_AGG_TEST_DSN`, `VEGA_V2_API_TEST_DSN`, `VEGA_V2_WORKER_TEST_DSN`, `VEGA_V2_MODELS_TEST_DSN`, `VEGA_V2_ROLES_TEST_DSN`, `VEGA_V2_SOURCES_TEST_DSN`, `VEGA_V2_MEDIA_TEST_DSN`, `VEGA_V2_ARCHIVES_TEST_DSN`, et `VEGA_V2_API_NODE_TEST_DSN` pour l'API.

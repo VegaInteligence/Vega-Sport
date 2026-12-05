@@ -1,4 +1,4 @@
-"""CLI entry point: python -m vega.panna [--mode sync|backfill|identity|dry-run|status|review|resolve-reviews|reep-audit|reep-bridge]."""
+"""CLI entry point: python -m vega.panna [--mode sync|backfill|identity|dry-run|status|review|resolve-item|entity-alias|unhijack-team|resolve-reviews|reep-audit|reep-bridge]."""
 
 import argparse
 import json
@@ -11,7 +11,7 @@ import time
 import psycopg
 
 from ..store import CONNECTION
-from .identity_cli import list_identity_reviews, manage_entity_alias, resolve_identity_review
+from .identity_cli import list_identity_reviews, manage_entity_alias, resolve_identity_review, unhijack_team
 from .ingest import repair_opta_events, repair_shot_coords, repair_shot_situations
 from .ownership import (
     merge_reep_zero_fact_stubs,
@@ -144,7 +144,7 @@ def main(argv=None) -> int:
         "--mode",
         choices=(
             "sync", "backfill", "identity", "dry-run", "status", "review", "resolve-reviews",
-            "resolve-item", "entity-alias",
+            "resolve-item", "entity-alias", "unhijack-team",
             "repair-duplicate-players", "repair-player-ownership", "repair-entities",
             "repair-incompatible-merges", "unmerge-false-positives",
             "repair-shot-coords", "repair-shot-situations", "repair-opta-events", "repair-phase3-cleanup",
@@ -200,6 +200,10 @@ def main(argv=None) -> int:
     parser.add_argument("--reset-wikidata", action="store_true", help="Clear team founded_year & wikidata_fetched_at so Wikidata refreshes cleanly")
     parser.add_argument("--quarantine-link", action="append", default=None, help="Quarantine <provider>:<key> in ops.provider_links and ops.reep_links (repeatable)")
     parser.add_argument("--quarantine-reason", default=None, help="Lowercase snake_case reason (^[a-z_]{1,40}$) for --quarantine-link")
+    parser.add_argument("--canon-id", type=int, default=None, help="Canonical hijacked club core.teams.id for --mode unhijack-team")
+    parser.add_argument("--dup-id", type=int, default=None, help="Duplicate Opta club core.teams.id to merge into --canon-id for --mode unhijack-team")
+    parser.add_argument("--canon-name", default=None, help="Optional restored display name for --canon-id in --mode unhijack-team (defaults to dup name)")
+    parser.add_argument("--detached-name", default=None, help="Optional display name for the isolated amateur team in --mode unhijack-team")
     args = parser.parse_args(argv)
 
     if args.latest and args.mode != "reep-audit":
@@ -307,6 +311,42 @@ def main(argv=None) -> int:
                 return 1
             print(json.dumps(summary, indent=2, default=str))
             return 0
+
+        if args.mode == "unhijack-team":
+            try:
+                if args.canon_id is None or args.dup_id is None:
+                    raise ValueError("--mode unhijack-team requires --canon-id <id> and --dup-id <id>")
+                calc_url = args.calc_database_url or os.environ.get("V2_CALC_DATABASE_URL")
+                if calc_url:
+                    if not args.dry_run and not _check_calc_privilege_ephemeral(calc_url):
+                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=True)
+                    with _LazyCalcConn(calc_url) as calc_conn:
+                        summary = unhijack_team(
+                            conn,
+                            canon_id=args.canon_id,
+                            dup_id=args.dup_id,
+                            canon_name=args.canon_name,
+                            detached_name=args.detached_name,
+                            calc_conn=calc_conn,
+                            dry_run=args.dry_run,
+                        )
+                else:
+                    if not args.dry_run and not _has_agg_delete_privilege(conn):
+                        return _fail_missing_agg_privilege(args.mode, is_calc_conn=False)
+                    summary = unhijack_team(
+                        conn,
+                        canon_id=args.canon_id,
+                        dup_id=args.dup_id,
+                        canon_name=args.canon_name,
+                        detached_name=args.detached_name,
+                        dry_run=args.dry_run,
+                    )
+            except (ValueError, psycopg.Error) as exc:
+                print(str(exc), file=sys.stderr, flush=True)
+                print(json.dumps({"status": "error", "error": str(exc)}, indent=2))
+                return 1
+            print(json.dumps(summary, indent=2, default=str))
+            return 0 if summary.get("status", "ok") == "ok" else 1
 
         if args.mode == "resolve-reviews":
             summary = resolve_pending_team_reviews(conn)
