@@ -35,9 +35,12 @@ from math import log
 
 from .forecast import poisson, rates, tau
 
-MODEL_VERSION = "inplay-v2"
+MODEL_VERSION = "inplay-v3"
 QUARTERS = 6  # quarter-hours of the regular time
 ADDED = 8.0  # minutes of added time over which the goals scored after the 90th are spread
+STOPPAGE_MIX = ((2, 0.15), (4, 0.35), (6, 0.35), (8, 0.15))  # random stoppage-time distribution
+CTMC_MAX_DIFF = 8  # score-difference state truncation [-8, +8]
+CTMC_SUBSTEPS = 2  # substeps per 1-minute integration step (guarantees exact positivity & unit sum)
 MIN_FIT = 500  # matches with a full goal timeline, below which no model is fitted
 MAX_RED = 2  # dismissals a side's factor counts
 STATE_FROM = 60  # the minute from which the score changes the rates
@@ -135,6 +138,100 @@ def outcome(rate_home, rate_away, share, score_home, score_away, reds_home, reds
                 away += weight
     total = home + draw + away
     return (home / total, draw / total, away / total) if total > 0 else (1 / 3, 1 / 3, 1 / 3)
+
+
+def _minute_share(profile, minute):
+    """Share of match goals scored during 1-minute interval [minute, minute + 1)."""
+    if minute < 90:
+        band_idx = min(QUARTERS - 1, max(0, minute // 15))
+        return profile[band_idx] / 15.0
+    return profile[QUARTERS] / ADDED
+
+
+def _ctmc_propagate(rate_home, rate_away, start_min, end_min, score_diff, reds_home, reds_away, model):
+    """Propagate exact score-difference distribution p[d + D] over d in [-D, +D] from start_min to end_min
+    with state-dependent scoring intensities (ahead/behind apply dynamically whenever d != 0 and m >= STATE_FROM)."""
+    d_max = CTMC_MAX_DIFF
+    size = 2 * d_max + 1
+    p = [0.0] * size
+    clamped = max(-d_max, min(d_max, int(score_diff)))
+    p[clamped + d_max] = 1.0
+    fh, fa = factors(reds_home, reds_away, model["down"], model["up"])
+    ahead = float(model.get("ahead", 1.0))
+    behind = float(model.get("behind", 1.0))
+    profile = model["profile"]
+    for m in range(int(start_min), int(end_min)):
+        ds = _minute_share(profile, m)
+        if ds <= 0.0:
+            continue
+        dt_share = ds / CTMC_SUBSTEPS
+        late = m >= STATE_FROM
+        for _ in range(CTMC_SUBSTEPS):
+            nxt = [0.0] * size
+            for idx, mass in enumerate(p):
+                if mass == 0.0:
+                    continue
+                d = idx - d_max
+                if not late or d == 0:
+                    sh, sa = 1.0, 1.0
+                elif d > 0:
+                    sh, sa = ahead, behind
+                else:
+                    sh, sa = behind, ahead
+                ph = min(0.45, max(0.0, rate_home * fh * sh * dt_share))
+                pa = min(0.45, max(0.0, rate_away * fa * sa * dt_share))
+                stay = max(0.0, 1.0 - ph - pa)
+                nxt[idx] += mass * stay
+                nxt[min(size - 1, idx + 1)] += mass * ph
+                nxt[max(0, idx - 1)] += mass * pa
+            p = nxt
+    win = sum(p[idx] for idx in range(d_max + 1, size))
+    draw = p[d_max]
+    loss = sum(p[idx] for idx in range(0, d_max))
+    total = win + draw + loss
+    return (win / total, draw / total, loss / total) if total > 0.0 else (1 / 3, 1 / 3, 1 / 3)
+
+
+def ctmc_outcome(rate_home, rate_away, minute, score_home, score_away, reds_home, reds_away, model, added=0):
+    """1-minute CTMC win/draw/loss probabilities over (score_diff, red_diff) with state-dependent
+    rates and stochastic stoppage-time mixture STOPPAGE_MIX."""
+    diff = int(score_home) - int(score_away)
+    m_now = max(0, int(minute))
+    add_now = max(0, int(added or 0))
+    if m_now >= 90:
+        # Remaining stoppage time conditioned on match still live at 90 + add_now
+        remaining_mix = [(stop, w) for stop, w in STOPPAGE_MIX if stop > add_now]
+        if not remaining_mix:
+            return (1.0, 0.0, 0.0) if diff > 0 else (0.0, 1.0, 0.0) if diff == 0 else (0.0, 0.0, 1.0)
+        w_tot = sum(w for _, w in remaining_mix)
+        hw = dw = aw = 0.0
+        for stop, w in remaining_mix:
+            h, d, a = _ctmc_propagate(rate_home, rate_away, 90 + add_now, 90 + stop, diff, reds_home, reds_away, model)
+            hw += (w / w_tot) * h
+            dw += (w / w_tot) * d
+            aw += (w / w_tot) * a
+        return hw, dw, aw
+    hw = dw = aw = 0.0
+    for stop, w in STOPPAGE_MIX:
+        h, d, a = _ctmc_propagate(rate_home, rate_away, m_now, 90 + stop, diff, reds_home, reds_away, model)
+        hw += w * h
+        dw += w * d
+        aw += w * a
+    return hw, dw, aw
+
+
+def ctmc_timeline(rate_home, rate_away, events, model, last=90):
+    """Minute-by-minute CTMC win/draw/loss timeline from minute 0 to `last`."""
+    points, state, index = [], [0, 0, 0, 0], 0
+    ordered = sorted(events, key=lambda e: (min(int(e[0]), last), e[1] or 0))
+    for minute in range(0, last + 1):
+        while index < len(ordered) and min(int(ordered[index][0]), last) <= minute:
+            _, _, kind, side = ordered[index]
+            state[(0 if kind == "goal" else 2) + (0 if side == "home" else 1)] += 1
+            index += 1
+        h, d, a = ctmc_outcome(rate_home, rate_away, minute, state[0], state[1], state[2], state[3], model, added=0 if minute < 90 else int(ADDED))
+        points.append((minute, h, d, a, state[0], state[1]))
+    return points
 
 
 def timeline(rate_home, rate_away, events, model, rho=0.0, last=90, extra=False):

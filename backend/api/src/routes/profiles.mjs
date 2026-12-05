@@ -132,21 +132,30 @@ const PHYSICAL = /^\/api\/players\/(p_(?:[A-Za-z0-9]{6}|v\d{7}))\/physical$/;
 const STYLE = /^\/api\/players\/(p_(?:[A-Za-z0-9]{6}|v\d{7}))\/style$/;
 // Shots on target a keeper must have faced in the season to be placed among the others.
 export const FACED_MIN_SHOTS = 30;
+// Empirical Bayes prior shots pulling small-sample keeper GSAA/100 toward 0 (GH #411 / VI-215).
+export const KEEPER_PRIOR_SHOTS = 60;
 
 /**
  * A keeper's shots faced and his place: goals prevented are the expected goals of the
- * shots once struck less the goals they gave; the rank is that of the goals prevented per
- * shot, among the keepers with `min` shots or more. `rows`: [{own, shots, goals, xgot}].
+ * shots once struck less the goals they gave; exposes both raw `per100` and empirical-Bayes
+ * shrunk `shrunkPer100 = 100 * (xgot - goals) / (shots + KEEPER_PRIOR_SHOTS)`.
+ * `rows`: [{own, shots, goals, xgot}].
  */
 export function keeperStanding(rows, min = FACED_MIN_SHOTS) {
   const own = rows.find((r) => r.own);
   if (!own || !(own.shots > 0)) return null;
   const rate = (r) => (r.xgot - r.goals) / r.shots;
+  const shrunk = (r) => (r.xgot - r.goals) / (r.shots + KEEPER_PRIOR_SHOTS);
   const round = (v, d) => Math.round(v * 10 ** d) / 10 ** d;
-  const out = { shots: own.shots, goals: own.goals, xgot: round(own.xgot, 2), prevented: round(own.xgot - own.goals, 2), per100: round(100 * rate(own), 1) };
+  const out = {
+    shots: own.shots, goals: own.goals, xgot: round(own.xgot, 2),
+    prevented: round(own.xgot - own.goals, 2),
+    per100: round(100 * rate(own), 1),
+    shrunkPer100: round(100 * shrunk(own), 1),
+  };
   if (own.shots >= min) {
     const field = rows.filter((r) => r.shots >= min);
-    out.rank = 1 + field.filter((r) => rate(r) > rate(own)).length;
+    out.rank = 1 + field.filter((r) => shrunk(r) > shrunk(own)).length;
     out.keepers = field.length;
   }
   return out;

@@ -130,7 +130,9 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # GH #125 / VI-66: Score Vega v10 and Award v2 additive columns, core.competition_prestige, updated api views.
          "205_score_v10_and_award_v2.sql",
          # GH #410 / VI-214 (Phase 1.2): consumer v10 columns, returns-v3 absence_source/role_group, non-causal substitutions framing.
-         "206_phase1_consumers_v10_and_substitutions.sql"]
+         "206_phase1_consumers_v10_and_substitutions.sql",
+         # GH #411 / VI-215 (Phase 2): xG v3 log_distance, xPts v3, zonal PPDA, Opta xMetrics, embedding subspace, keeper Opta backfill, red_pm.
+         "207_phase2_rds_models.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603

@@ -25,7 +25,7 @@ from math import isfinite, sqrt
 
 from .metric_catalog import PLAYER_METRICS
 
-MODEL_VERSION = "profile-embedding-v2"  # v1 placed every player, the unmeasured statistics imputed
+MODEL_VERSION = "profile-embedding-v3"  # v3: orthonormal PCA axes + GK/outfield and H/F subspace separation
 DIMENSIONS = 10
 MIN_MINUTES = 450  # a season shorter than five matches says too little
 MIN_PLAYERS = 200  # below, no axes are learnt
@@ -118,10 +118,28 @@ def covariance(table):
     return matrix, means
 
 
+def orthonormalise(axes, tol=1e-12):
+    """Modified Gram-Schmidt orthonormalization guaranteeing |v_i · v_j - delta_ij| < 1e-9."""
+    out = []
+    for raw in axes:
+        v = [float(x) for x in raw]
+        for u in out:
+            proj = sum(a * b for a, b in zip(v, u))
+            v = [a - proj * b for a, b in zip(v, u)]
+        norm = sqrt(sum(x * x for x in v))
+        if norm <= tol:
+            continue
+        v = [x / norm for x in v]
+        lead = max(range(len(v)), key=lambda k: abs(v[k]))
+        if v[lead] < 0:
+            v = [-x for x in v]
+        out.append(v)
+    return out
+
+
 def principal_axes(matrix, dimensions):
-    """The `dimensions` leading eigenvectors of a symmetric matrix (cyclic Jacobi), each
-    with its eigenvalue, the largest first. An axis's sign is fixed (its largest term is
-    positive) so that two fits of the same data give the same vectors."""
+    """The `dimensions` leading eigenvectors of a symmetric matrix (cyclic Jacobi +
+    Modified Gram-Schmidt orthonormalization), each with its eigenvalue, the largest first."""
     size = len(matrix)
     a = [row[:] for row in matrix]
     v = [[1.0 if i == j else 0.0 for j in range(size)] for i in range(size)]
@@ -147,14 +165,24 @@ def principal_axes(matrix, dimensions):
                     vkp, vkq = v[k][p], v[k][q]
                     v[k][p], v[k][q] = c * vkp - s * vkq, s * vkp + c * vkq
     order = sorted(range(size), key=lambda i: -a[i][i])[:dimensions]
-    axes = []
-    for i in order:
-        axis = [v[k][i] for k in range(size)]
-        lead = max(range(size), key=lambda k: abs(axis[k]))
-        if axis[lead] < 0:
-            axis = [-x for x in axis]
-        axes.append((a[i][i], axis))
-    return axes
+    raw = [[v[k][i] for k in range(size)] for i in order]
+    ortho = orthonormalise(raw)
+    return [(a[order[idx]][order[idx]], axis) for idx, axis in enumerate(ortho)]
+
+
+def embed_by_subspace(rows, subspaces, dimensions=DIMENSIONS):
+    """Embed players independently within each `(women, is_keeper)` subspace so goalkeepers
+    and men/women cohorts never contaminate each other's principal axes.
+    Returns {subspace: (indices, vectors, variance_kept, kept_columns)}."""
+    buckets = {}
+    for idx, sub in enumerate(subspaces):
+        buckets.setdefault(sub, []).append(idx)
+    out = {}
+    for sub, idxs in buckets.items():
+        res = embed([rows[i] for i in idxs], dimensions=dimensions)
+        if res is not None:
+            out[sub] = (idxs, *res)
+    return out
 
 
 def embed(rows, dimensions=DIMENSIONS):

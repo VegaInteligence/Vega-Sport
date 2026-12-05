@@ -12,7 +12,7 @@ from vega import xg
 # distance_sq and header_distance <= 0, angle >= 0, angle_distance = 0). It had distance_sq
 # +0.15 and angle_distance 1.4, a model whose chance rises again far from goal; such shots are
 # fitted in test_audit_numeric.py.
-TRUE = [-1.4, 1.0, -0.17, -0.02, 0.0, 0.1, -0.2, -0.7, -0.4, 0.5, 0.6, -0.5, -0.4, -1.3]
+TRUE = [-1.4, 1.0, -0.17, -0.02, 0.0, 0.1, -0.2, -0.7, -0.4, 0.5, 0.6, -0.5, -0.4, -1.3, -0.05]
 
 
 def bins(shots_per_bin=40, scale=1.0):
@@ -34,7 +34,7 @@ def bins(shots_per_bin=40, scale=1.0):
 class FitTest(unittest.TestCase):
     def test_the_terms_follow_the_table_columns(self):
         self.assertEqual(len(xg.TERMS), len(xg.features("regular_play", "right_foot", 10.0, 0.5)))
-        self.assertEqual(xg.features("regular_play", "right_foot", 10.0, 0.5), [1.0, 0.5, 10.0, 1.0, 0.5, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        self.assertEqual(xg.features("regular_play", "right_foot", 10.0, 0.5), [1.0, 0.5, 10.0, 1.0, 0.5, 0, 0, 0, 0, 0, 0, 0, 0, 0, log(11.0)])
         header = xg.features("from_corner", "header", 8.0, 0.4)
         self.assertEqual((header[5], header[7], header[13]), (1.0, 1.0, 0.8))
         self.assertEqual(xg.features("throw_in_set_piece", "other", 8.0, 0.4)[6], 1.0)

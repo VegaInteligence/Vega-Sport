@@ -113,6 +113,104 @@ export function outcome(rateHome, rateAway, share, scoreHome, scoreAway, redsHom
  * 120th (a shoot-out, outside the model) and a loss in extra time, the goals still to come
  * all "late" and without the low-score correction.
  */
+export const STOPPAGE_MIX = [[2, 0.15], [4, 0.35], [6, 0.35], [8, 0.15]];
+export const CTMC_MAX_DIFF = 8;
+export const CTMC_SUBSTEPS = 2;
+
+function minuteShare(profile, minute) {
+  if (minute < 90) {
+    const idx = Math.min(QUARTERS - 1, Math.max(0, Math.floor(minute / 15)));
+    return profile[idx] / 15;
+  }
+  return profile[QUARTERS] / ADDED;
+}
+
+function ctmcPropagate(rateHome, rateAway, startMin, endMin, scoreDiff, redsHome, redsAway, model) {
+  const dMax = CTMC_MAX_DIFF;
+  const size = 2 * dMax + 1;
+  let p = new Array(size).fill(0);
+  const clamped = Math.max(-dMax, Math.min(dMax, Math.trunc(scoreDiff)));
+  p[clamped + dMax] = 1;
+  const homeReds = Math.min(redsHome || 0, MAX_RED);
+  const awayReds = Math.min(redsAway || 0, MAX_RED);
+  const fh = model.down ** homeReds * model.up ** awayReds;
+  const fa = model.down ** awayReds * model.up ** homeReds;
+  const ahead = Number(model.ahead ?? 1);
+  const behind = Number(model.behind ?? 1);
+  const { profile } = model;
+  for (let m = Math.trunc(startMin); m < Math.trunc(endMin); m++) {
+    const ds = minuteShare(profile, m);
+    if (ds <= 0) continue;
+    const dtShare = ds / CTMC_SUBSTEPS;
+    const late = m >= STATE_FROM;
+    for (let s = 0; s < CTMC_SUBSTEPS; s++) {
+      const nxt = new Array(size).fill(0);
+      for (let idx = 0; idx < size; idx++) {
+        const mass = p[idx];
+        if (mass === 0) continue;
+        const d = idx - dMax;
+        let sh = 1, sa = 1;
+        if (late && d > 0) { sh = ahead; sa = behind; }
+        else if (late && d < 0) { sh = behind; sa = ahead; }
+        const ph = Math.min(0.45, Math.max(0, rateHome * fh * sh * dtShare));
+        const pa = Math.min(0.45, Math.max(0, rateAway * fa * sa * dtShare));
+        const stay = Math.max(0, 1 - ph - pa);
+        nxt[idx] += mass * stay;
+        nxt[Math.min(size - 1, idx + 1)] += mass * ph;
+        nxt[Math.max(0, idx - 1)] += mass * pa;
+      }
+      p = nxt;
+    }
+  }
+  let win = 0, loss = 0;
+  for (let idx = dMax + 1; idx < size; idx++) win += p[idx];
+  const draw = p[dMax];
+  for (let idx = 0; idx < dMax; idx++) loss += p[idx];
+  const total = win + draw + loss;
+  return total > 0 ? [win / total, draw / total, loss / total] : [1 / 3, 1 / 3, 1 / 3];
+}
+
+/** 1-minute CTMC In-Play v3 probabilities matching backend/vega/inplay.py ctmc_outcome (< 1e-9 parity). */
+export function ctmcOutcome(rateHome, rateAway, minute, scoreHome, scoreAway, redsHome, redsAway, model, added = 0) {
+  const diff = Math.trunc(scoreHome) - Math.trunc(scoreAway);
+  const mNow = Math.max(0, Math.trunc(minute));
+  const addNow = Math.max(0, Math.trunc(added || 0));
+  if (mNow >= 90) {
+    const remainingMix = STOPPAGE_MIX.filter(([stop]) => stop > addNow);
+    if (!remainingMix.length) return diff > 0 ? [1, 0, 0] : diff === 0 ? [0, 1, 0] : [0, 0, 1];
+    const wTot = remainingMix.reduce((s, [, w]) => s + w, 0);
+    let hw = 0, dw = 0, aw = 0;
+    for (const [stop, w] of remainingMix) {
+      const [h, d, a] = ctmcPropagate(rateHome, rateAway, 90 + addNow, 90 + stop, diff, redsHome, redsAway, model);
+      hw += (w / wTot) * h; dw += (w / wTot) * d; aw += (w / wTot) * a;
+    }
+    return [hw, dw, aw];
+  }
+  let hw = 0, dw = 0, aw = 0;
+  for (const [stop, w] of STOPPAGE_MIX) {
+    const [h, d, a] = ctmcPropagate(rateHome, rateAway, mNow, 90 + stop, diff, redsHome, redsAway, model);
+    hw += w * h; dw += w * d; aw += w * a;
+  }
+  return [hw, dw, aw];
+}
+
+/** Minute-by-minute CTMC timeline from minute 0 to `last`. */
+export function ctmcTimeline(rateHome, rateAway, events, model, last = 90) {
+  const ordered = [...events].sort((a, b) => Math.min(a.minute, last) - Math.min(b.minute, last) || (a.added || 0) - (b.added || 0));
+  const state = [0, 0, 0, 0];
+  const points = [];
+  let index = 0;
+  for (let minute = 0; minute <= last; minute++) {
+    while (index < ordered.length && Math.min(ordered[index].minute, last) <= minute) {
+      const e = ordered[index++];
+      state[(e.kind === "goal" ? 0 : 2) + (e.side === "home" ? 0 : 1)]++;
+    }
+    const [home, draw, away] = ctmcOutcome(rateHome, rateAway, minute, state[0], state[1], state[2], state[3], model, minute < 90 ? 0 : ADDED);
+    points.push({ minute, home, draw, away, score: [state[0], state[1]] });
+  }
+  return points;
+}
+
 export function timeline(rateHome, rateAway, events, model, rho = 0, last = 90, extra = false) {
   const ordered = [...events].sort((a, b) => Math.min(a.minute, last) - Math.min(b.minute, last) || (a.added || 0) - (b.added || 0));
   const state = [0, 0, 0, 0];

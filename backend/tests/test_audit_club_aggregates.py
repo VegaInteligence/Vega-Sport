@@ -111,7 +111,8 @@ class ExpectedPointsLawTest(unittest.TestCase):
         xpts, matches = self.db.execute("SELECT xpts, xpts_matches FROM agg.team_season_stats WHERE team_id=102").fetchone()
         self.assertEqual(matches, 1)
         self.assertAlmostEqual(xpts, 1.441786889393, delta=2e-6)
-        self.assertAlmostEqual(self.db.execute("SELECT xpts FROM agg.team_season_stats WHERE team_id=104").fetchone()[0], 1.009851652188, delta=2e-6)
+        # xpts_v3 removes the artificial 0.01 floor on (0, 0) xG so a zero-shot draw yields exactly 1.0 xPts.
+        self.assertAlmostEqual(self.db.execute("SELECT xpts FROM agg.team_season_stats WHERE team_id=104").fetchone()[0], 1.0, delta=2e-6)
 
     def test_6_the_view_calls_the_law_once_per_row(self):
         # FAILURE_MODES §14.6 (stage 5): `(SELECT (agg.xpts_v2(...)).*)` called the law once per

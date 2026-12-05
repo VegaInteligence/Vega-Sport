@@ -244,6 +244,7 @@ def _team_sql():
     assert [i.rsplit(" AS ", 1)[1] for i in paired] == [c for c, _ in paired_columns()]
     cols = [i.rsplit(" AS ", 1)[1] for i in items]
     fixed = ["matches", "won", "drawn", "lost", "goals_for", "goals_against", "points", "clean_sheets", "xpts", "xpts_matches",
+             "xw_total", "xd_total", "xl_total",
              "has_goals_for", "has_goals_against", "has_xg_for", "has_xg_against",
              "keeper_xgot_against", "keeper_goals_against", "keeper_matches", "placement_sum", "placement_matches"]
     statement = f"""
@@ -265,9 +266,12 @@ SELECT side.team_id, %(cs)s, %(sid)s,
   sum(side.gf)::integer, sum(side.ga)::integer,
   (3 * count(*) FILTER (WHERE side.gf > side.ga) + count(*) FILTER (WHERE side.gf = side.ga))::integer,
   count(*) FILTER (WHERE side.ga = 0)::integer,
-  -- Expected points of the matches whose xG law exists (130, agg.xpts_v2: VI-23 B6).
+  -- Expected points & xW/xD/xL (207, agg.xpts_v3: floor-free 0-shot exact law).
   (sum(xl.xpts))::real,
   count(xl.xpts)::integer,
+  (sum(xl.p_win))::real,
+  (sum(xl.p_draw))::real,
+  (sum(xl.p_loss))::real,
   (sum(side.gf) FILTER (WHERE o.xg IS NOT NULL AND p.xg IS NOT NULL))::integer, (sum(side.ga) FILTER (WHERE o.xg IS NOT NULL AND p.xg IS NOT NULL))::integer,
   (sum(o.xg) FILTER (WHERE o.xg IS NOT NULL AND p.xg IS NOT NULL))::real, (sum(p.xg) FILTER (WHERE o.xg IS NOT NULL AND p.xg IS NOT NULL))::real,
   (sum(p.xgot) FILTER (WHERE o.xg IS NOT NULL AND p.xg IS NOT NULL AND p.xgot IS NOT NULL))::real,
@@ -283,7 +287,7 @@ LEFT JOIN core.team_match_stats o ON o.season_id = side.season_id AND o.match_id
 LEFT JOIN core.team_match_stats p ON p.season_id = side.season_id AND p.match_id = side.match_id AND p.team_id = side.opp_id AND p.period = 'all'
 LEFT JOIN core.team_match_advanced oa ON oa.season_id = side.season_id AND oa.match_id = side.match_id AND oa.team_id = side.team_id
 LEFT JOIN core.team_match_advanced pa ON pa.season_id = side.season_id AND pa.match_id = side.match_id AND pa.team_id = side.opp_id
-CROSS JOIN LATERAL (SELECT (agg.xpts_v2(o.xg, p.xg)).xpts) xl
+CROSS JOIN LATERAL agg.xpts_v3(o.xg, p.xg) xl
 -- The match's scoring, one definition with the read API (132, agg.match_scoring: VI-23 stage 8,
 -- FAILURE_MODES §17): own goals from the goal events, penalty attempts from the reconciled shot set.
 LEFT JOIN LATERAL (SELECT ms.* FROM agg.match_scoring ms WHERE ms.season_id = side.season_id AND ms.match_id = side.match_id) sc ON true
