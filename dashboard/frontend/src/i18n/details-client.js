@@ -232,6 +232,8 @@ export function localizePeriodLabel(raw, t, td) {
     case "extra_time":
     case "Prolongation":
       return td ? td("match.extraTime") : raw;
+    case "Interrompu":
+      return t ? t("calendar.suspended") : raw;
     case "Penalties":
     case "penalties":
     case "Tirs au but":
@@ -394,6 +396,11 @@ export function localizeLiveStatus(status, t, td) {
   const labelMap = {
     "Résultat provisoire": td("match.live.provisionalResult"),
     "Match arrêté": td("match.live.matchAbandoned"),
+    "Reporté": t("calendar.postponed"),
+    "Annulé": t("calendar.canceled"),
+    "Forfait": t("calendar.awarded"),
+    "Interrompu": t("calendar.suspended"),
+    "Terminé": t("common.finished"),
     "Mi-temps": td("match.live.halfTime"),
     "En direct · Tirs au but": td("match.live.liveShootout"),
     "En direct": t("common.live"),
@@ -402,6 +409,10 @@ export function localizeLiveStatus(status, t, td) {
   const clockMap = {
     Terminé: t("common.finished"),
     Arrêté: td("match.live.abandoned"),
+    "Reporté": t("calendar.postponed"),
+    "Annulé": t("calendar.canceled"),
+    "Forfait": t("calendar.awarded"),
+    "Interrompu": t("calendar.suspended"),
     "Mi-temps": td("match.live.halfTime"),
     "Tirs au but": td("match.shootoutTitle"),
     "En direct": t("common.live"),
@@ -409,6 +420,8 @@ export function localizeLiveStatus(status, t, td) {
   let label = labelMap[status.label] || status.label;
   if (/^En direct · /.test(status.label) && !labelMap[status.label]) {
     label = td("match.live.liveClock", { clock: status.label.replace(/^En direct · /, "") });
+  } else if (/^Interrompu · /.test(status.label) && !labelMap[status.label]) {
+    label = `${t("calendar.suspended")} · ${status.label.replace(/^Interrompu · /, "")}`;
   } else if (/^Fil en pause · /.test(status.label) && !labelMap[status.label]) {
     label = td("match.live.feedPausedClock", { clock: status.label.replace(/^Fil en pause · /, "") });
   }
@@ -435,6 +448,14 @@ export function localizeLiveLabel(raw, t, td) {
       return td("match.live.fullTime");
     case "Match arrêté":
       return td("match.live.matchAbandoned");
+    case "Reporté":
+      return t("calendar.postponed");
+    case "Annulé":
+      return t("calendar.canceled");
+    case "Forfait":
+      return t("calendar.awarded");
+    case "Interrompu":
+      return t("calendar.suspended");
     case "But":
       return t("common.goal");
     case "But contre son camp":

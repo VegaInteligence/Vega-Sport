@@ -117,6 +117,7 @@ const OFF_STATUS_KEYS = {
   postponed: "calendar.postponed",
   canceled: "calendar.canceled",
   abandoned: "calendar.abandoned",
+  suspended: "calendar.suspended",
 };
 const offStatusLabel = (match, t) =>
   OFF_STATUS_KEYS[match?.status] ? t(OFF_STATUS_KEYS[match.status]) : null;
@@ -136,17 +137,18 @@ function Tile({ match, group, current, href, liveData = null, now = null }) {
   // never letting a stale nonterminal batch entry revive a neighbour tile past cutoff (Astra #3).
   const showLive =
     !isFinished && (inWindow ? hasFeedLive || match.status === "in_play" : hasProvisionalTerminal || (current && hasFeedLive));
-  const offLabel = !coreScore && !showLive ? offStatusLabel(match, t) : null;
+  const offLabel = (!coreScore || match.status === "suspended") && !showLive ? offStatusLabel(match, t) : null;
   const tick = showLive
     ? liveTickState(liveData, { isLive: true, kickoffText: "", t, now })
     : null;
   const hasLiveScore = Boolean(tick?.scores);
   const showScore = coreScore || hasLiveScore;
   const sideScore = (side, idx) => (hasLiveScore ? tick.scores[idx] : coreScore ? side.score : null);
+  const penSuffix = tick?.penalties ? ` (${tick.penalties[0]}–${tick.penalties[1]} ${t("common.penaltiesShort")})` : "";
   const tileAriaLabel = showLive && tick
-    ? `${match.home.name} ${hasLiveScore ? `${tick.scores[0]}–${tick.scores[1]}` : td("match.vsWord")} ${match.away.name}, ${tick.clock}`
+    ? `${match.home.name} ${hasLiveScore ? `${tick.scores[0]}–${tick.scores[1]}${penSuffix}` : td("match.vsWord")} ${match.away.name}, ${tick.clock}`
     : offLabel
-      ? `${match.home.name} ${td("match.vsWord")} ${match.away.name}, ${offLabel}`
+      ? `${match.home.name} ${coreScore ? `${match.home.score}–${match.away.score}` : td("match.vsWord")} ${match.away.name}, ${offLabel}`
       : describe(match, td, locale);
   return (
     <li>
@@ -188,7 +190,12 @@ function Tile({ match, group, current, href, liveData = null, now = null }) {
           <span key={i} className={s.tileSide}>
             <ClubCrest club={side} size={16} />
             <span className={s.tileName}>{side.name}</span>
-            {showScore && <strong className={s.score}>{number(sideScore(side, i))}</strong>}
+            {showScore && (
+              <strong className={s.score}>
+                {number(sideScore(side, i))}
+                {tick?.penalties ? ` (${number(tick.penalties[i])})` : ""}
+              </strong>
+            )}
           </span>
         ))}
       </Link>
@@ -212,14 +219,19 @@ function Row({ match, current, href, onPick, showDay = false, liveData = null, n
   // never letting a stale nonterminal batch entry revive a neighbour tile past cutoff (Astra #3).
   const showLive =
     !isFinished && (inWindow ? hasFeedLive || match.status === "in_play" : hasProvisionalTerminal || (current && hasFeedLive));
-  const offLabel = !played(match) && !showLive ? offStatusLabel(match, t) : null;
+  const offLabel = (!played(match) || match.status === "suspended") && !showLive ? offStatusLabel(match, t) : null;
   const tick = showLive ? liveTickState(liveData, { isLive: true, kickoffText: "", t, now }) : null;
   const hasLiveScore = Boolean(tick?.scores);
-  const rowScoreText = hasLiveScore ? `${number(tick.scores[0])} – ${number(tick.scores[1])}` : null;
+  const rowPenSuffix = tick?.penalties ? ` (${tick.penalties[0]}–${tick.penalties[1]} ${t("common.penaltiesShort")})` : "";
+  const rowScoreText = hasLiveScore
+    ? `${number(tick.scores[0])} – ${number(tick.scores[1])}${rowPenSuffix}`
+    : match.status === "suspended" && played(match)
+      ? `${result(match, locale)} · ${offLabel || tick?.clock || t("calendar.suspended")}`
+      : null;
   const rowAriaLabel = showLive && tick
-    ? `${match.home.name} ${hasLiveScore ? `${tick.scores[0]}–${tick.scores[1]}` : td("match.vsWord")} ${match.away.name}, ${tick.clock}`
+    ? `${match.home.name} ${hasLiveScore ? `${tick.scores[0]}–${tick.scores[1]}${rowPenSuffix}` : td("match.vsWord")} ${match.away.name}, ${tick.clock}`
     : offLabel
-      ? `${match.home.name} ${td("match.vsWord")} ${match.away.name}, ${offLabel}`
+      ? `${match.home.name} ${played(match) ? `${match.home.score}–${match.away.score}` : td("match.vsWord")} ${match.away.name}, ${offLabel}`
       : describe(match, td, locale);
   return (
     <li>

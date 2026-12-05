@@ -110,7 +110,20 @@ STREAM_REQUIRED_KEYS = (
 
 def _same_match_content(first, second):
     """Compare normalized match data independently of freshness timestamps and ledger bookkeeping."""
-    fields = ("status", "minute", "minute_added", "period", "home_score", "away_score", "events", "stats")
+    fields = (
+        "status",
+        "is_suspended",
+        "status_reason",
+        "minute",
+        "minute_added",
+        "period",
+        "home_score",
+        "away_score",
+        "home_penalty_score",
+        "away_penalty_score",
+        "events",
+        "stats",
+    )
     return first is not None and all(getattr(first, name) == getattr(second, name) for name in fields)
 
 
@@ -543,10 +556,12 @@ def normalize_live_snapshot(data, fixture, *, team_resolver=None, log=None, seen
         else ""
     )
 
+    is_suspended = False
+    status_reason = None
     if status_key == "not_started":
         status, period = "scheduled", None
     elif status_key == "suspended":
-        status, period = "in_play", None
+        status, period, is_suspended = "in_play", None, True
     elif status_key in ("started", "in_play"):
         if period_token in _HALF_TIME_MARKERS:
             status = "half_time"
@@ -567,14 +582,25 @@ def normalize_live_snapshot(data, fixture, *, team_resolver=None, log=None, seen
         period = _FINISHED_PERIODS.get(period_token, _IN_PLAY_PERIODS.get(period_token))
     elif status_key in _ABANDONED_STATUSES:
         status, period = "abandoned", None
+        status_reason = "canceled" if status_key == "cancelled" else status_key
     else:
         raise LiveError("INVALID_STATUS")
 
-    # 3. Score (flipped coherently on neutral/Opta reversal).
+    # 3. Score & optional penalty shootout totals (flipped coherently on neutral/Opta reversal; never required in STREAM_REQUIRED_KEYS).
     home_score = _opt_int(data.get("score_home"), 0, 300)
     away_score = _opt_int(data.get("score_away"), 0, 300)
+    raw_pens = data.get("penalties") if isinstance(data.get("penalties"), dict) else {}
+    raw_pen_h = data.get("score_penalty_home")
+    if raw_pen_h is None:
+        raw_pen_h = raw_pens.get("home")
+    raw_pen_a = data.get("score_penalty_away")
+    if raw_pen_a is None:
+        raw_pen_a = raw_pens.get("away")
+    home_penalty_score = _opt_int(raw_pen_h, 0, 300)
+    away_penalty_score = _opt_int(raw_pen_a, 0, 300)
     if flipped:
         home_score, away_score = away_score, home_score
+        home_penalty_score, away_penalty_score = away_penalty_score, home_penalty_score
 
     # 4. Lineup squads (for own_goal Tier 1 beneficiary side guard).
     raw_lineups = data.get("lineups") if isinstance(data.get("lineups"), dict) else None
@@ -792,6 +818,10 @@ def normalize_live_snapshot(data, fixture, *, team_resolver=None, log=None, seen
         period=period,
         home_score=home_score,
         away_score=away_score,
+        home_penalty_score=home_penalty_score,
+        away_penalty_score=away_penalty_score,
+        is_suspended=is_suspended,
+        status_reason=status_reason,
         events=events_tuple,
         stats=tuple(stats_list),
         is_live=is_live,
@@ -3131,8 +3161,8 @@ class PitchApiLiveAdapter(LiveAdapter):
             or state.get("live_finalized")
         ):
             return False
-        if state.get("core_status") == "suspended":
-            return False  # PL-50 (P2-7): suspended matches stay on REST, never squat on 8-stream cap
+        if state.get("core_status") == "suspended" or state.get("suspended") is True:
+            return False  # PL-50 / PL-79 (Astra #6): suspended matches stay on REST, never squat on 8-stream cap
         status = state.get("status")
         if status in ("finished", "abandoned") or key in self._stream_ended:
             return False

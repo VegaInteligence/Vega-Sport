@@ -37,14 +37,14 @@ export function isFeedStale(live, nowMs) {
   return Number.isFinite(fresh) && nowMs - fresh > STALE_FEED_MS;
 }
 
-/** Smooth monotonic "Anchor + Tick" live clock clamped to period boundaries (PL-73). */
+/** Smooth monotonic "Anchor + Tick" live clock clamped to period boundaries (PL-73, CLK-1, PL-79). */
 export function effectiveLiveMinute(live, nowMs, { minMinute = null } = {}) {
-  const stale = isFeedStale(live, nowMs);
+  const stale = !live?.suspended && isFeedStale(live, nowMs);
   if (!live || !Number.isInteger(live.minute) || live.minute < 0) {
     return { minute: null, minuteAdded: null, stale };
   }
   const minuteAdded = Number.isInteger(live.minuteAdded) && live.minuteAdded > 0 ? live.minuteAdded : null;
-  if (live.status !== "in_play" || live.period === "penalties" || minuteAdded != null) {
+  if (live.status !== "in_play" || live.suspended === true || live.period === "penalties" || minuteAdded != null) {
     return { minute: live.minute, minuteAdded, stale };
   }
   const ceiling =
@@ -55,6 +55,10 @@ export function effectiveLiveMinute(live, nowMs, { minMinute = null } = {}) {
         : live.minute <= 105
           ? 105
           : 120;
+  // CLK-1: never extrapolate backwards when reported stoppage minute already meets or exceeds the period ceiling (e.g. 93' in second_half).
+  if (live.minute >= ceiling) {
+    return { minute: live.minute, minuteAdded: null, stale };
+  }
   let minute = live.minute;
   if (Number.isFinite(nowMs)) {
     // R2-P2-12 / PR#392 P2: anchor clock ticking to updatedAt and freeze at the stale boundary (fresh + STALE_FEED_MS - 1)
@@ -76,11 +80,29 @@ export function effectiveLiveMinute(live, nowMs, { minMinute = null } = {}) {
 /** The feed runs the page: it has a state, the match has started, and the base has not taken the score over. */
 export const liveRunning = (live) => Boolean(live && live.status !== "scheduled" && live.families?.score !== "core");
 
+function abandonedStatusInfo(reason) {
+  if (reason === "postponed") return { label: "Reporté", clock: "Reporté", tone: "over", statusReason: "postponed" };
+  if (reason === "canceled") return { label: "Annulé", clock: "Annulé", tone: "over", statusReason: "canceled" };
+  if (reason === "awarded") return { label: "Forfait", clock: "Forfait", tone: "over", statusReason: "awarded" };
+  return { label: "Match arrêté", clock: "Arrêté", tone: "over", statusReason: "abandoned" };
+}
+
 /** The words of the state: { label, clock, tone } with tone "live" (in play), "pause", "stale" or "over". */
 export function liveStatus(live, nowMs, { minMinute = null } = {}) {
   if (!liveRunning(live)) return null;
   if (live.status === "finished") return { label: "Résultat provisoire", clock: "Terminé", tone: "over" };
-  if (live.status === "abandoned") return { label: "Match arrêté", clock: "Arrêté", tone: "over" };
+  if (live.status === "abandoned") return abandonedStatusInfo(live.statusReason);
+  if (live.suspended === true || live.status === "suspended") {
+    const hasMin = Number.isInteger(live.minute) && live.minute >= 0;
+    const clock = hasMin ? liveMinute(live.minute, live.minuteAdded) : "Interrompu";
+    return {
+      label: hasMin ? `Interrompu · ${clock}` : "Interrompu",
+      clock,
+      tone: "pause",
+      suspended: true,
+      ...(hasMin ? { period: "Interrompu" } : {}),
+    };
+  }
   if (live.status === "half_time") return { label: "Mi-temps", clock: "Mi-temps", tone: "pause" };
   if (live.period === "penalties") {
     if (Number.isFinite(nowMs) && isFeedStale(live, nowMs)) {
@@ -106,7 +128,7 @@ export function liveStatus(live, nowMs, { minMinute = null } = {}) {
 
 /**
  * Compact live state for an Overview (« Vue d'ensemble ») ticker card (`ComingTick`) and `/matchs` rows:
- * `{ tone, showDot, clock, scores, isOver }`.
+ * `{ tone, showDot, clock, scores, penalties, isOver, suspended }`.
  */
 export function liveTickState(live, { isLive = false, kickoffText = "", t = (k) => k, now = null, minMinute = null } = {}) {
   if (!isLive) {
@@ -115,38 +137,50 @@ export function liveTickState(live, { isLive = false, kickoffText = "", t = (k) 
   const validScore = (v) => Number.isInteger(v) && v >= 0;
   const hasScores = validScore(live?.score?.home) && validScore(live?.score?.away);
   const scores = hasScores ? [live.score.home, live.score.away] : null;
+  const hasPens = validScore(live?.penalties?.home) && validScore(live?.penalties?.away);
+  const penField = hasPens ? { penalties: [live.penalties.home, live.penalties.away] } : {};
   if (live?.status === "finished") {
-    return { tone: "over", showDot: false, clock: t("common.finished"), scores, isOver: true };
+    return { tone: "over", showDot: false, clock: t("common.finished"), scores, ...penField, isOver: true };
   }
   if (live?.status === "abandoned") {
-    return { tone: "over", showDot: false, clock: t("common.abandoned"), scores, isOver: false };
+    const reason = live.statusReason;
+    const clock =
+      reason === "postponed"
+        ? t("calendar.postponed")
+        : reason === "canceled"
+          ? t("calendar.canceled")
+          : reason === "awarded"
+            ? t("calendar.awarded")
+            : t("common.abandoned");
+    return { tone: "over", showDot: false, clock, scores, ...penField, isOver: reason === "awarded" && Boolean(scores) };
   }
   if (!liveRunning(live)) {
     return { tone: "live", showDot: true, clock: t("common.live"), scores: null, isOver: false };
   }
-  if (live.status === "suspended") {
+  if (live.suspended === true || live.status === "suspended") {
     const hasMin = Number.isInteger(live.minute) && live.minute >= 0;
     return {
       tone: "pause",
       showDot: true,
-      clock: hasMin ? liveMinute(live.minute, live.minuteAdded) : t("common.live"),
+      clock: hasMin ? liveMinute(live.minute, live.minuteAdded) : t("calendar.suspended"),
       scores,
+      ...penField,
       isOver: false,
     };
   }
   if (live.status === "half_time") {
-    return { tone: "pause", showDot: true, clock: t("common.halfTime"), scores, isOver: false };
+    return { tone: "pause", showDot: true, clock: t("common.halfTime"), scores, ...penField, isOver: false };
   }
   if (live.period === "penalties") {
     const stale = Number.isFinite(now) && isFeedStale(live, now);
-    return { tone: stale ? "stale" : "live", showDot: true, clock: t("common.penaltiesShort"), scores, isOver: false };
+    return { tone: stale ? "stale" : "live", showDot: true, clock: t("common.penaltiesShort"), scores, ...penField, isOver: false };
   }
   const eff = Number.isFinite(now)
     ? effectiveLiveMinute(live, now, { minMinute })
     : { minute: live.minute, minuteAdded: live.minuteAdded, stale: false };
   const hasMinute = Number.isInteger(eff.minute) && eff.minute >= 0;
   const clock = hasMinute ? liveMinute(eff.minute, eff.minuteAdded) : t("common.live");
-  return { tone: eff.stale ? "stale" : "live", showDot: true, clock, scores, isOver: false };
+  return { tone: eff.stale ? "stale" : "live", showDot: true, clock, scores, ...penField, isOver: false };
 }
 
 const sideOf = (teamId, match) => (teamId === match?.home?.id ? "home" : teamId === match?.away?.id ? "away" : null);
@@ -210,7 +244,7 @@ export function liveEvents(live, match, names = new Map()) {
                   : null,
         cancelled: Boolean(e.cancelled),
         goal,
-        score: goal && !e.cancelled ? `${score.home}–${score.away}` : null,
+        score: goal && !e.cancelled && side ? `${score.home}–${score.away}` : null,
       };
     });
 }
@@ -224,13 +258,18 @@ export function liveFeed(live, match, names) {
   const { list: raw, inExtra } = rawFeedEvents(live);
   const events = liveEvents(live, match, names);
   // Pre-kickoff abandoned / canceled feed (null score, null minute, zero events): omit synthetic kickoff row.
+  const hasFullScore = Number.isInteger(live.score?.home) && Number.isInteger(live.score?.away);
   const hasAnyScore = Number.isInteger(live.score?.home) || Number.isInteger(live.score?.away);
   const hasAnyMinute = Number.isInteger(live.minute) && live.minute >= 0;
+  const abandonedLabel = abandonedStatusInfo(live.statusReason).label;
   if (live.status === "abandoned" && !events.length && !hasAnyScore && !hasAnyMinute) {
-    return [{ marker: "abandoned", label: "Match arrêté" }];
+    return [{ marker: "abandoned", label: abandonedLabel }];
   }
   const rows = [{ marker: "kickoff", label: "Coup d’envoi" }];
+  const finalEvScore = events.filter((e) => e.score).at(-1)?.score || "0–0";
+  const eventsMatchScore = !hasFullScore ? false : finalEvScore === `${live.score.home}–${live.score.away}`;
   const tally = (list) => {
+    if (!eventsMatchScore) return null;
     const last = list.filter((e) => e.score).at(-1);
     return last ? last.score : "0–0";
   };
@@ -241,14 +280,30 @@ export function liveFeed(live, match, names) {
     live.status === "half_time" || live.status === "finished" || regular.length > 0 || extra.length > 0 ||
     ["second_half", "extra_time", "penalties"].includes(live.period) || (live.period == null && (live.minute ?? 0) > 45);
   rows.push(...first);
-  if (pastFirstHalf) rows.push({ marker: "half_time", label: "Mi-temps", score: tally(first) });
+  if (pastFirstHalf) {
+    // TL-1: at half_time, authoritative live.score wins over empty/incomplete events; never fabricate 0–0.
+    const htScore = live.status === "half_time" && hasFullScore ? `${live.score.home}–${live.score.away}` : tally(first);
+    rows.push(htScore ? { marker: "half_time", label: "Mi-temps", score: htScore } : { marker: "half_time", label: "Mi-temps" });
+  }
   rows.push(...regular);
-  if (inExtra) rows.push({ marker: "extra_time", label: "Prolongation", score: tally([...first, ...regular]) });
+  if (inExtra) {
+    const etScore = tally([...first, ...regular]);
+    rows.push(etScore ? { marker: "extra_time", label: "Prolongation", score: etScore } : { marker: "extra_time", label: "Prolongation" });
+  }
   rows.push(...extra);
-  if (live.period === "penalties" || (live.events || []).some((e) => e.period === "penalties"))
-    rows.push({ marker: "penalties", label: "Tirs au but", score: tally(events) });
-  if (live.status === "finished") rows.push({ marker: "full_time", label: "Fin du match", score: `${live.score?.home ?? 0}–${live.score?.away ?? 0}` });
-  if (live.status === "abandoned") rows.push({ marker: "abandoned", label: "Match arrêté" });
+  if (live.period === "penalties" || live.penalties || (live.events || []).some((e) => e.period === "penalties")) {
+    const penRegScore = hasFullScore ? `${live.score.home}–${live.score.away}` : tally(events);
+    rows.push(penRegScore ? { marker: "penalties", label: "Tirs au but", score: penRegScore } : { marker: "penalties", label: "Tirs au but" });
+  }
+  if (live.status === "finished") {
+    // TL-1: omit final score when unavailable rather than fabricating 0–0.
+    rows.push(
+      hasFullScore
+        ? { marker: "full_time", label: "Fin du match", score: `${live.score.home}–${live.score.away}` }
+        : { marker: "full_time", label: "Fin du match" },
+    );
+  }
+  if (live.status === "abandoned") rows.push({ marker: "abandoned", label: abandonedLabel });
   return rows.reverse();
 }
 
@@ -264,15 +319,18 @@ export function liveScorers(live, match, names) {
 
 /** The shoot-out, kick by kick: { home: [{seq, name, scored}], away: [...], score: "4–3" }, or null without one. */
 export function liveShootout(live, match, names = new Map()) {
+  const validScore = (v) => Number.isInteger(v) && v >= 0;
+  const hasStatePens = validScore(live?.penalties?.home) && validScore(live?.penalties?.away);
   const kicks = (live?.events || []).filter((e) => e.period === "penalties" && ["penalty_goal", "missed_penalty"].includes(e.type) && !e.cancelled).sort((a, b) => a.seq - b.seq);
-  if (!kicks.length) return null;
+  if (!kicks.length && !hasStatePens) return null;
   const out = { home: [], away: [] };
   for (const e of kicks) {
     const side = sideOf(e.teamId, match);
     if (side) out[side].push({ seq: e.seq, name: e.playerName || names.get(e.player) || null, scored: e.type === "penalty_goal" });
   }
   const made = (list) => list.filter((k) => k.scored).length;
-  return { ...out, score: `${made(out.home)}–${made(out.away)}` };
+  const score = hasStatePens ? `${live.penalties.home}–${live.penalties.away}` : `${made(out.home)}–${made(out.away)}`;
+  return { ...out, score };
 }
 
 const STATS = [

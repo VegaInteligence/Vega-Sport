@@ -386,6 +386,8 @@ export default Object.freeze({
   "calendar.postponed": "Перенесён",
   "calendar.canceled": "Отменён",
   "calendar.abandoned": "Прерван",
+  "calendar.suspended": "Приостановлен",
+  "calendar.awarded": "Тех. победа",
   "calendar.tbd": "Уточняется",
   "calendar.timeTbd": "Время уточняется",
   "calendar.teamTbd": "Команда уточняется",

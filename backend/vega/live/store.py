@@ -470,6 +470,20 @@ class MemoryStore:
         del self.tables[STATE][match]
         return True
 
+    def delete_unplayed_abandoned_state(self, match, *, owner=None, revision=None, now=None):
+        """Conditionally remove a finalized, scoreless abandoned row when core returns to active/scheduled (PL-82)."""
+        if owner is not None:
+            self._check_ingestor_lease(owner, 0 if now is None else now)
+        existing = self.tables[STATE].get(match)
+        if existing is None or existing.get("status") != "abandoned":
+            return False
+        if existing.get("home_score") is not None or existing.get("away_score") is not None:
+            return False
+        if revision is not None and existing.get("revision", 0) != revision:
+            return False
+        del self.tables[STATE][match]
+        return True
+
     def touch_watermarks(self, match, fields, *, owner=None, now=None, prev_last_fetched_at=_UNSET, prev_revision=None):
         clean = {k: v for k, v in fields.items() if k in WATERMARK_FIELDS}
         if not clean:
@@ -1220,6 +1234,47 @@ class DynamoStore:
         cond = "#s = :sched"
         names = {"#s": "status"}
         vals = {":sched": {"S": "scheduled"}}
+        if revision is not None:
+            cond += " AND revision = :rev"
+            vals[":rev"] = {"N": str(int(revision))}
+        delete_op = {
+            "Delete": {
+                "TableName": self.names[STATE],
+                "Key": {"match": {"S": match}},
+                "ConditionExpression": cond,
+                "ExpressionAttributeNames": names,
+                "ExpressionAttributeValues": vals,
+            }
+        }
+        try:
+            if owner is not None:
+                tx = [self._ingestor_check(owner, 0 if now is None else now), delete_op]
+                self._transact_write_with_retry(tx)
+            else:
+                self.client.delete_item(
+                    TableName=self.names[STATE],
+                    Key={"match": {"S": match}},
+                    ConditionExpression=cond,
+                    ExpressionAttributeNames=names,
+                    ExpressionAttributeValues=vals,
+                )
+            return True
+        except ClientError as error:
+            code = error.response.get("Error", {}).get("Code")
+            if code == "TransactionCanceledException":
+                if _classify_tx_cancel(error, lease_index=0, cond_index=1) == "condition_failed":
+                    return False
+            if code == "ConditionalCheckFailedException":
+                return False
+            raise
+
+    def delete_unplayed_abandoned_state(self, match, *, owner=None, revision=None, now=None):
+        """Conditionally remove a finalized, scoreless abandoned row when core returns to active/scheduled (PL-82)."""
+        from botocore.exceptions import ClientError
+
+        cond = "#s = :ab AND attribute_not_exists(home_score) AND attribute_not_exists(away_score)"
+        names = {"#s": "status"}
+        vals = {":ab": {"S": "abandoned"}}
         if revision is not None:
             cond += " AND revision = :rev"
             vals[":rev"] = {"N": str(int(revision))}

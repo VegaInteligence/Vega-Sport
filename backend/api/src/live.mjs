@@ -56,6 +56,29 @@ function redCount(value) {
   return Number.isInteger(value) && value >= 0 ? value : null;
 }
 
+function penaltiesOf(state, events = null) {
+  const ph = redCount(state.home_penalty_score);
+  const pa = redCount(state.away_penalty_score);
+  if (ph !== null && pa !== null) return { home: ph, away: pa };
+  if (Array.isArray(events) && (state.home_team || state.away_team)) {
+    let seen = false;
+    let home = 0;
+    let away = 0;
+    for (const e of events) {
+      if (e.period !== "penalties" || e.is_cancelled) continue;
+      if (e.event_type !== "penalty_goal" && e.event_type !== "missed_penalty") continue;
+      seen = true;
+      if (e.event_type === "penalty_goal") {
+        if (state.home_team && e.team_id === state.home_team) home += 1;
+        else if (state.away_team && e.team_id === state.away_team) away += 1;
+        else return null; // Astra #8: never report a fabricated 0-0 when a scored kick cannot be attributed.
+      }
+    }
+    if (seen) return { home, away };
+  }
+  return null;
+}
+
 function redsOf(state, events = null) {
   const sh = redCount(state.home_red_cards);
   const sa = redCount(state.away_red_cards);
@@ -82,11 +105,14 @@ export function liveBody(state, events, stats) {
     revision: state.revision ?? 0,
     generation: state.generation ?? 0,
     status: state.status,
+    suspended: Boolean(state.suspended),
+    statusReason: state.status === "abandoned" ? (state.status_reason ?? null) : null,
     provisional: state.status === "finished" && !core.has("score"),
     minute: state.minute ?? null,
     minuteAdded: state.minute_added ?? null,
     period: state.period ?? null,
     score: { home: state.home_score ?? null, away: state.away_score ?? null },
+    penalties: penaltiesOf(state, events),
     reds: redsOf(state, events),
     kickoffAt: state.kickoff_at,
     homeTeam: state.home_team ?? null,
@@ -194,11 +220,14 @@ export function scoreItem(state, matchId = state.match) {
     revision: state.revision ?? 0,
     generation: state.generation ?? 0,
     status: state.status,
+    suspended: Boolean(state.suspended),
+    statusReason: state.status === "abandoned" ? (state.status_reason ?? null) : null,
     provisional: state.status === "finished" && !core.has("score"),
     minute: state.minute ?? null,
     minuteAdded: state.minute_added ?? null,
     period: state.period ?? null,
     score: { home: state.home_score ?? null, away: state.away_score ?? null },
+    penalties: penaltiesOf(state),
     reds: redsOf(state),
     kickoffAt: state.kickoff_at ?? null,
     finishedAt: state.finished_at ?? null,

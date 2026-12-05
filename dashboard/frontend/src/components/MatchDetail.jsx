@@ -719,7 +719,10 @@ export default function MatchDetail({ match: initialMatch }) {
     t,
     td,
   );
-  const shootout = running ? liveShootout(live, match) : null;
+  const shootout =
+    running || (live?.status === "finished" && live.families?.score === "core" && live.penalties)
+      ? liveShootout(live, match)
+      : null;
   // How a finished match went past the 90th, from the read the chart shares (/api/forecasts/live):
   // the summary does not say it.
   const past = useMatchWinProbability(match.id, match.status === "finished" && !running);
@@ -730,24 +733,38 @@ export default function MatchDetail({ match: initialMatch }) {
       : past?.extraTime
         ? td("match.afterExtraTime")
         : null;
+  const coreLiveAbandonedLabel =
+    live?.status === "abandoned" && live?.families?.score === "core"
+      ? live.statusReason === "postponed"
+        ? t("calendar.postponed")
+        : live.statusReason === "canceled"
+          ? t("calendar.canceled")
+          : live.statusReason === "awarded"
+            ? t("calendar.awarded")
+            : t("calendar.abandoned")
+      : null;
   const status = liveState
     ? liveState.label
     : match.status === "finished" ||
-        match.status === "awarded" ||
         (live?.status === "finished" && live?.families?.score === "core")
       ? t("common.finished")
-      : match.status === "postponed"
-        ? t("calendar.postponed")
-        : match.status === "canceled"
-          ? t("calendar.canceled")
-          : match.status === "abandoned" ||
-              (live?.status === "abandoned" && live?.families?.score === "core")
-            ? t("calendar.abandoned")
-            : liveProbePending
-              ? ""
-              : upcoming
-                ? t("calendar.upcoming")
-                : td("match.scoreCollected");
+      : match.status === "awarded"
+        ? t("calendar.awarded")
+        : match.status === "postponed"
+          ? t("calendar.postponed")
+          : match.status === "canceled"
+            ? t("calendar.canceled")
+            : match.status === "suspended"
+              ? t("calendar.suspended")
+              : match.status === "abandoned"
+                ? t("calendar.abandoned")
+                : coreLiveAbandonedLabel
+                  ? coreLiveAbandonedLabel
+                  : liveProbePending
+                    ? ""
+                    : upcoming
+                      ? t("calendar.upcoming")
+                      : td("match.scoreCollected");
   const isFinishedStatus =
     match.status === "finished" ||
     match.status === "awarded" ||

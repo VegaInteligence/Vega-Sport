@@ -123,6 +123,7 @@ const OVER = new Set(["finished", "postponed", "canceled", "abandoned", "awarded
 export function fixtureState(fixture, kickoff, now) {
   if (fixture.status === "finished") return "over";
   if (OVER.has(fixture.status)) return "off";
+  if (fixture.status === "suspended") return "suspended";
   if (fixture.status === "in_play") return "live";
   if (kickoff !== null && kickoff < now && now <= kickoff + LIVE_SPAN_MS) return "live";
   if (kickoff !== null && kickoff + LIVE_SPAN_MS < now) return "stale";

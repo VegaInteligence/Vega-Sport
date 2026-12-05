@@ -27,7 +27,9 @@ import { editionsVersion, versionGate, versionParam } from "../publication.mjs";
 const MATCH = /^m_(?:[A-Za-z0-9]{6}|v\d{7})$/,
   LEAGUE = /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/,
   TEAM = /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/,
-  SEASON = /^\d{4}(?:\/\d{4})?$/;
+  // Accept canonical seasons (2025, 2025/2026) and bounded native edition labels emitted by the API
+  // (e.g. "2025 Morocco", "2023 Cote d'Ivoire", "Intl_Friendlies_2026", "2026-2027") — GH #417 R1.
+  SEASON = /^(?=.*\d{4})[A-Za-z0-9](?:[A-Za-z0-9/_ '.-]{0,62}[A-Za-z0-9])?$/;
 const PAGE_TTL = 120;
 const FINISHED_STABLE_MS = 48 * 3600 * 1000;
 
@@ -186,6 +188,7 @@ function list(p, key, pattern, max) {
 export async function fixturePage(req, p, read) {
   validateParams(p, ["league", "leagues", "season", "seasons", "teams", "status", "from", "to", "q", "limit", "cursor", "order"]);
   if ((p.has("league") && p.has("leagues")) || (p.has("season") && p.has("seasons"))) reject(400, "Filtres incompatibles.");
+  if ((p.has("season") && !p.get("season")) || (p.has("seasons") && !p.get("seasons"))) reject(400, "Saison invalide.");
   const leagues = list(p, p.has("league") ? "league" : "leagues", LEAGUE, 100),
     seasons = list(p, p.has("season") ? "season" : "seasons", SEASON, 2),
     teams = list(p, "teams", TEAM, 2);
@@ -460,7 +463,7 @@ export function summaryMatch(r) {
     state: "ready",
     match: {
       id: f.id,
-      season: f.season,
+      season: f.native_season ?? f.season,
       leagueId: f.league_id,
       league: f.league_name,
       ...editionArtworkFields(f.edition_emblem_url),
@@ -497,6 +500,9 @@ export function summaryMatch(r) {
   };
 }
 
+// Representation suffix for summary ETag invalidation across schema/label fixes (GH #417 Astra #9).
+const SUMMARY_TAG_VER = "s2";
+
 export async function summary(req, mid, read, clock = Date.now) {
   if (req.method === "HEAD" || req.headers.has("if-none-match")) {
     const [m] = await read(
@@ -507,8 +513,9 @@ export async function summary(req, mid, read, clock = Date.now) {
     );
     if (!m) reject(404, "Match introuvable.");
     const ttl = m.detail_collected ? finishedMatchTtl(m.status, m.kickoff_at, m.day, clock()) : 0;
-    if (req.method === "HEAD" || matchesEtag(req.headers.get("if-none-match"), tag(req, m.version)))
-      return send(req, null, 200, { etag: tag(req, m.version), ttl });
+    const etag = tag(req, `${m.version}:${SUMMARY_TAG_VER}`);
+    if (req.method === "HEAD" || matchesEtag(req.headers.get("if-none-match"), etag))
+      return send(req, null, 200, { etag, ttl });
   }
   const [r] = await read(summarySql, [mid]);
   if (!r) reject(404, "Match introuvable.");
@@ -517,7 +524,7 @@ export async function summary(req, mid, read, clock = Date.now) {
   match.leadingPlayers = (r.leaders || []).map(camelRow);
   const ttl = state === "ready" ? finishedMatchTtl(r.fixture.status, r.fixture.kickoff_at, r.fixture.day, clock()) : 0;
   return send(req, { data: { version: 1, state, match } }, 200, {
-    etag: tag(req, r.version),
+    etag: tag(req, `${r.version}:${SUMMARY_TAG_VER}`),
     maxBytes: 256 * 1024,
     ttl,
   });

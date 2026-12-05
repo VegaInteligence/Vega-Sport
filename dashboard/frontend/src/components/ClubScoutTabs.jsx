@@ -682,13 +682,20 @@ export function Upcoming({ dossier, limit = 6 }) {
                 timeZone: "Europe/Paris",
               })
             : dateShort(match.date, locale);
+        const livePenSuffix = liveTick?.penalties
+          ? ` (${liveTick.penalties[0]}–${liveTick.penalties[1]} ${t("common.penaltiesShort")})`
+          : "";
         const liveScoreLabel = liveTick
           ? liveTick.isOver && liveTick.scores
-            ? `${liveTick.scores[0]}–${liveTick.scores[1]}`
+            ? `${liveTick.scores[0]}–${liveTick.scores[1]}${livePenSuffix}`
             : liveTick.scores
-              ? `${liveTick.scores[0]}–${liveTick.scores[1]} · ${liveTick.clock}`
+              ? `${liveTick.scores[0]}–${liveTick.scores[1]}${livePenSuffix} · ${liveTick.clock}`
               : liveTick.clock
-          : null;
+          : match.status === "suspended"
+            ? Number.isFinite(match.home?.score) && Number.isFinite(match.away?.score)
+              ? `${match.home.score}–${match.away.score} · ${t("calendar.suspended")}`
+              : t("calendar.suspended")
+            : null;
         const opponent = opponentOf(match);
         // A member of the reference keeps its place; a difficulty needs a measured centile
         // (never level 1 by default), and the label says which of the two is missing.

@@ -71,23 +71,30 @@ export function MatchLink({
     ) : (
       <Media name={team?.name} url={team?.imageUrl} />
     );
+  const livePenSuffix = liveTick?.penalties
+    ? ` (${number(liveTick.penalties[0])}–${number(liveTick.penalties[1])} ${t("common.penaltiesShort")})`
+    : "";
   const scoreDisplay = isLiveOver
     ? liveTick.scores
-      ? `${number(liveTick.scores[0])} – ${number(liveTick.scores[1])}`
+      ? `${number(liveTick.scores[0])} – ${number(liveTick.scores[1])}${livePenSuffix}`
       : liveTick.clock
     : isLiveAbandoned
       ? liveTick.clock
       : activeLive
         ? liveTick.scores
-          ? `${number(liveTick.scores[0])} – ${number(liveTick.scores[1])} · ${liveTick.clock}`
+          ? `${number(liveTick.scores[0])} – ${number(liveTick.scores[1])}${livePenSuffix} · ${liveTick.clock}`
           : liveTick.clock
-        : offLabel
-          ? offLabel
-          : m.status === "not_started"
-            ? showKickoff
-              ? kickoff
-              : t("calendar.upcoming")
-            : `${number(m.home?.score)} – ${number(m.away?.score)}`;
+        : m.status === "suspended"
+          ? hasCoreScore
+            ? `${number(m.home?.score)} – ${number(m.away?.score)} · ${t("calendar.suspended")}`
+            : t("calendar.suspended")
+          : offLabel
+            ? offLabel
+            : m.status === "not_started"
+              ? showKickoff
+                ? kickoff
+                : t("calendar.upcoming")
+              : `${number(m.home?.score)} – ${number(m.away?.score)}`;
   const rowForecast = isUpcomingRow
     ? match.forecast
     : activeLive && !isLiveOver && !isLiveAbandoned && liveOdds?.isLive

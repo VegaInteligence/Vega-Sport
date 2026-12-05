@@ -14,7 +14,8 @@ import { createHash } from "node:crypto";
 import { matchesEtag, reject, send, validateParams } from "../http.mjs";
 
 const LEAGUE = /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/,
-  YEAR = /^\d{4}(?:\/\d{4})?$/;
+  // Accept canonical seasons and bounded native edition labels matching api.standing_rows / api.matchday_rounds (GH #417 R1).
+  YEAR = /^(?=.*\d{4})[A-Za-z0-9](?:[A-Za-z0-9/_ '.-]{0,62}[A-Za-z0-9])?$/;
 const SHARE_TTL = 60;
 // Provider names as the legacy bodies spell them.
 const SOURCE_NAMES = { sportscore: "SportScore", vega: "Vega", uefa: "UEFA" };

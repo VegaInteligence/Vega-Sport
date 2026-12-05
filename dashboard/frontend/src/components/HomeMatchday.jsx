@@ -188,12 +188,25 @@ function ComingTick({ match: m, competitions, f, anchor, now }) {
   const { fixture } = m,
     live = m.tick === "live",
     liveData = useLiveMatch(fixture.id, live, { scoreOnly: true }),
-    tickLive = liveTickState(liveData, {
-      isLive: live,
-      kickoffText: live || !Number.isFinite(m.time) ? "" : kickoffFormatter.format(m.time),
-      t,
-      now,
-    }),
+    coreSuspendedFallback =
+      fixture.status === "suspended" && (!liveData || liveData.status === "scheduled"),
+    tickLive = coreSuspendedFallback
+      ? {
+          tone: "pause",
+          showDot: true,
+          clock: t("calendar.suspended"),
+          scores:
+            Number.isFinite(fixture.score_home) && Number.isFinite(fixture.score_away)
+              ? [fixture.score_home, fixture.score_away]
+              : null,
+          isOver: false,
+        }
+      : liveTickState(liveData, {
+          isLive: live,
+          kickoffText: live || !Number.isFinite(m.time) ? "" : kickoffFormatter.format(m.time),
+          t,
+          now,
+        }),
     home = fixture.home_team || {},
     away = fixture.away_team || {},
     competition = competitions.get(leagueOf(fixture)),
@@ -222,7 +235,7 @@ function ComingTick({ match: m, competitions, f, anchor, now }) {
     isLiveOdds = Boolean(activeForecast?.isLive),
     // As the matches lists: upcoming matches open on « À venir », live/in-play ticks open directly on the match view.
     href =
-      live || fixture.status === "in_play"
+      live || fixture.status === "in_play" || fixture.status === "suspended"
         ? matchHref(f, {
             id: fixture.id,
             leagueId: fixture.league?.id,
@@ -263,7 +276,13 @@ function ComingTick({ match: m, competitions, f, anchor, now }) {
       {[home, away].map((team, i) => {
         const score = tickLive.scores ? tickLive.scores[i] : null,
           other = tickLive.scores ? tickLive.scores[1 - i] : null,
-          lost = tickLive.isOver && score !== null && other !== null && score < other;
+          penScore = tickLive.penalties ? tickLive.penalties[i] : null,
+          penOther = tickLive.penalties ? tickLive.penalties[1 - i] : null,
+          lost =
+            tickLive.isOver &&
+            score !== null &&
+            other !== null &&
+            (score < other || (score === other && penScore !== null && penOther !== null && penScore < penOther));
         return (
           <Link
             key={i}
@@ -277,7 +296,7 @@ function ComingTick({ match: m, competitions, f, anchor, now }) {
               className="crest home-crest-xs"
             />
             <span>{team.name}</span>
-            {score !== null && <b>{score}</b>}
+            {score !== null && <b>{penScore !== null ? `${score} (${penScore})` : score}</b>}
           </Link>
         );
       })}
