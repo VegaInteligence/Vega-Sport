@@ -96,20 +96,23 @@ def week_key(kickoff):
 def round_state(matches, now, ranked_at=None):
     """A round's state from its matches [(status, kick-off)]: (status, played, excused,
     last end) with status 'closed' or 'open', or None for a round nothing was played in.
-    `ranked_at`: when the year's player ranking last started (None: unknown, never ready)."""
+    `ranked_at`: when the year's player ranking last started (None: unknown, never ready).
+    Closure readiness is judged on on-time matches, while `played` counts every finished
+    match of the round so a postponed match played later triggers `amended`."""
     kicks = sorted(k for _, k in matches if k is not None)
     if not kicks:
         return None
     median = kicks[(len(kicks) - 1) // 2]
     on_time = [(s, k) for s, k in matches if k is None or k <= median + ON_TIME]
-    played = [k for s, k in on_time if s == "finished" and k is not None]
-    if not played:
+    played_on_time = [k for s, k in on_time if s == "finished" and k is not None]
+    all_played = [k for s, k in matches if s == "finished" and k is not None]
+    if not all_played:
         return None
     excused = sum(1 for s, _ in on_time if s in EXCUSED)
     done = all(s in OVER or s in EXCUSED or (s in ("not_started", "in_play") and k is not None and k < now - STALE) for s, k in on_time)
-    end = max(played) + MATCH_LENGTH
+    end = (max(played_on_time) if played_on_time else max(all_played)) + MATCH_LENGTH
     ready = done and now >= end + GRACE and ranked_at is not None and ranked_at >= end
-    return ("closed" if ready or now >= median + HARD_CAP else "open", len(played), excused, end)
+    return ("closed" if ready or now >= median + HARD_CAP else "open", len(all_played), excused, end)
 
 
 def assign(costs):
@@ -245,10 +248,11 @@ def season_rounds(rows):
 
 
 def ranked_at(conn, season):
-    """When the year's player ranking last started, by award year."""
+    """When the year's player ranking last started, by award year (includes season + 1 for
+    calendar-year leagues whose autumn rounds fall in the next award year)."""
     return {s: t for s, t in conn.execute(
-        "SELECT season_id, max(started_at) FROM agg.power_runs WHERE kind = 'players' AND status = 'published' AND season_id IN (%s, %s) GROUP BY 1",
-        (season - 1, season)).fetchall()}
+        "SELECT season_id, max(started_at) FROM agg.power_runs WHERE kind = 'players' AND status = 'published' AND season_id IN (%s, %s, %s) GROUP BY 1",
+        (season - 1, season, season + 1)).fetchall()}
 
 
 def award_season_of(when):
@@ -257,7 +261,8 @@ def award_season_of(when):
 
 GRADES = """
 SELECT g.match_id, g.player_id, g.team_id, g.role, g.minutes, g.z
-FROM agg.player_match_grades g WHERE g.season_id = %s AND g.match_id = ANY(%s)"""
+FROM agg.player_match_grades g WHERE g.season_id = %s AND g.match_id = ANY(%s)
+ORDER BY g.match_id, g.player_id"""
 
 
 def refresh(conn, season, now=None):
@@ -344,10 +349,11 @@ def refresh(conn, season, now=None):
                     )
 
                     # A late match of a closed round was played: the data takes it, the team stays.
+                    amended_last = max((k for _, s, k in matches if s == "finished" and k is not None), default=last_match_at)
                     conn.execute(
                         """UPDATE agg.league_rounds SET played = %s, status = 'amended', revision = revision + 1, last_match_at = greatest(last_match_at, %s),
                              updated_at = now() WHERE competition_season_id = %s AND round_key = %s""",
-                        (played, last_match_at, edition, key),
+                        (played, amended_last, edition, key),
                     )
     complete_races(conn, season)
     return closed_now
@@ -388,10 +394,15 @@ def publish(conn, season, edition, key, played):
     graded = {g[0] for g in grades}
     if played and len(graded) >= GRADED_SHARE * len(played):
         per_player = {}
+        best_match = {}
         for match, player, team, role, minutes, z in grades:
             entry = per_player.setdefault(player, [player, role, 0, 0.0, team, match])
             entry[3] = (entry[3] * entry[2] + z * minutes) / (entry[2] + minutes) if entry[2] + minutes else 0.0
             entry[2] += minutes
+            rank_key = (minutes, z, -match)
+            if player not in best_match or rank_key > best_match[player]:
+                best_match[player] = rank_key
+                entry[1], entry[4], entry[5] = role, team, match
         best = team_of_round([tuple(e) for e in per_player.values()])
         if best:
             formation, _, slots = best

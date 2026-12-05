@@ -646,7 +646,8 @@ class SeasonReplayTest(unittest.TestCase):
         level = lambda **kwargs: sum(1 for _ in range(n) for hs, as_ in [match(0, 1, now, neutral=True, **kwargs)] if hs == as_) / n
         draw = forecast.forecast(model, 1500.0, 1500.0, neutral=True)["draw"]
         self.assertLessEqual(abs(level() - draw), 4 * sqrt(draw * (1 - draw) / n))
-        third = [forecast.poisson(forecast.EXTRA_TIME * exp(base)) for base in (model["home"][0], model["away"][0])]
+        neutral_base = 0.5 * (model["home"][0] + model["away"][0])
+        third = [forecast.poisson(forecast.EXTRA_TIME * exp(neutral_base))] * 2
         draw = sum(h * a for h, a in zip(*third))
         self.assertLessEqual(abs(level(share=forecast.EXTRA_TIME) - draw), 4 * sqrt(draw * (1 - draw) / n))
 

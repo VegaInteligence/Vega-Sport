@@ -118,7 +118,7 @@ const READS = {
   "/api/forecasts/season": ["api.edition_keys", "api.season_projections", "api.season_projection_places", "api.schedule_forecasts",
     "api.cup_stage_odds", "api.cup_round_opponents", "api.power_clubs", "api.cup_team_groups"],
   "/api/forecasts/live": ["api.match_strengths", "api.forecast_models", "api.inplay_models", "api.match_inplay_events", "api.match_clocks",
-    "api.match_lineup_forecasts", ID],
+    "api.match_lineup_forecasts", "api.match_forecasts", ID],
   "/api/forecasts/swap": ["api.forecast_models", "api.lineup_models", "api.player_own_totals", "api.power_clubs", "api.team_league_matches",
     "api.league_level_seasons", "api.league_levels", SEASON, ID],
   "/api/rankings/index": ["api.ranking_editions", "api.club_links"],
@@ -445,9 +445,9 @@ async function matchOdds(read, params) {
  * them shares with the strengths (`has_…` says one was found); the events, integers and text, in JSON; the events
  * and the clock bound to the row's season.
  */
-export const LIVE_SQL = `SELECT s.*, f.*, m.*, l.*,
+export const LIVE_SQL = `SELECT s.*, f.*, m.*, l.*, mf.*,
     (SELECT c.minute FROM api.match_clocks c WHERE c.season_id=s.season_id AND c.match_key=s.match_key LIMIT 1) AS clock_minute,
-    (SELECT coalesce(json_agg(json_build_object('kind',e.kind,'minute',e.minute,'added',e.minute_added,'side',e.side) ORDER BY e.seq),'[]'::json)
+    (SELECT coalesce(json_agg(json_build_object('kind',e.kind,'minute',e.minute,'added',e.minute_added,'side',e.side,'period',e.period) ORDER BY e.seq),'[]'::json)
        FROM api.match_inplay_events e WHERE e.season_id=s.season_id AND e.match_key=s.match_key AND e.side IS NOT NULL) AS events
   FROM api.match_strengths s
   LEFT JOIN LATERAL (SELECT true AS has_forecast, x.home_base, x.home_slope, x.away_base, x.away_slope, x.rho
@@ -457,8 +457,17 @@ export const LIVE_SQL = `SELECT s.*, f.*, m.*, l.*,
     FROM api.inplay_models x ORDER BY x.fitted_at DESC, x.id DESC LIMIT 1) m ON true
   LEFT JOIN LATERAL (SELECT true AS has_lineups, x.home_shift, x.away_shift, x.home_strength, x.away_strength
     FROM api.match_lineup_forecasts x WHERE x.match_key=s.match_key LIMIT 1) l ON true
+  LEFT JOIN LATERAL (SELECT x.home_form, x.away_form
+    FROM api.match_forecasts x WHERE x.match_key=s.match_key LIMIT 1) mf ON true
   WHERE s.match_key=api.internal_id('match',$1) AND s.home_elo IS NOT NULL AND s.away_elo IS NOT NULL
     AND s.status IN ('finished','in_play','not_started')`;
+
+function normalizeEventClock(e) {
+  const m = e.minute, a = e.added || 0, p = e.period ?? null;
+  if (p === "first_half" && m > 45) return { minute: 45, added: a + (m - 45), kind: e.kind, side: e.side };
+  if (p === "second_half" && m > 90) return { minute: 90, added: a + (m - 90), kind: e.kind, side: e.side };
+  return { minute: m, added: a, kind: e.kind, side: e.side };
+}
 
 /**
  * A match minute by minute: win, draw and loss from the forecast's expected goals, the
@@ -481,22 +490,27 @@ async function liveProbability(read, params) {
   if (!s || s.home_elo === null || s.away_elo === null || !["finished", "in_play", "not_started"].includes(s.status)) reject(404, "Donnée indisponible.");
   // The row is the forecast (home_base, home_slope, away_base, away_slope, rho), the in-play model and the line-up forecast.
   const forecast = s.has_forecast ? s : null, model = s.has_model ? s : null, lineups = s.has_lineups ? s : null;
-  const { events } = s;
+  const rawEvents = s.events || [];
   if (!forecast || !model) reject(404, "Donnée indisponible.");
   const finished = s.status === "finished";
+  const events = rawEvents.map(normalizeEventClock);
   const goals = (side) => events.filter((e) => e.kind === "goal" && e.side === side).length;
   // A finished match whose goal events do not give its score has no timeline to show.
   if (finished && (goals("home") !== s.home_score || goals("away") !== s.away_score)) reject(404, "Donnée indisponible.");
   const seen = Math.max(s.clock_minute ?? 0, ...events.map((e) => e.minute), 0);
-  // `?? null`: a base without migration 166 has neither column. An event past the 90th says extra time
-  // as well: added time is minute 90 with `added`, and the source's matches carry no extra-time score.
-  const extra = finished && ((s.home_score_et ?? null) !== null || (s.home_penalty_score ?? null) !== null || events.some((e) => e.minute > 90));
+  // Opta encodes 2H stoppage time as period='second_half', minute=94: only treat minute > 90 as extra time
+  // when period === 'extra_time' or period is unknown (legacy PitchAPI rows without extra-time scores).
+  const extra = finished && (
+    (s.home_score_et ?? null) !== null
+    || (s.home_penalty_score ?? null) !== null
+    || rawEvents.some((e) => e.period === "extra_time" || (e.period == null && e.minute > 90))
+  );
   const last = extra ? 120 : finished ? 90 : s.status === "not_started" ? 0 : Math.max(0, Math.min(90, Math.floor(seen)));
-  // A match whose two confirmed line-ups were read before it (091) starts from the forecast that read them:
-  // the strengths that forecast had (each club's Elo and its form), moved by what each eleven was worth.
+  // A match whose two confirmed line-ups were read before it (091) starts from the forecast that read them;
+  // otherwise apply the pre-match forecast's form adjustment so minute 0 matches /api/forecasts/match.
   const [rateHome, rateAway] = lineups
     ? inplayRates(forecast, lineups.home_strength + lineups.home_shift, lineups.away_strength + lineups.away_shift, s.neutral)
-    : inplayRates(forecast, s.home_elo, s.away_elo, s.neutral);
+    : inplayRates(forecast, s.home_elo + (s.home_form ?? 0), s.away_elo + (s.away_form ?? 0), s.neutral);
   const inplay = { profile: [model.q1, model.q2, model.q3, model.q4, model.q5, model.q6, model.after_90], down: model.down, up: model.up, ahead: model.ahead ?? 1, behind: model.behind ?? 1 };
   const points = inplayTimeline(rateHome, rateAway, events, inplay, forecast.rho, last, extra);
   if (finished) {
@@ -780,7 +794,7 @@ async function powerHistory(read, params) {
   const id = params.get("player");
   if (!PLAYER.test(id || "")) reject(400, "Paramètre invalide.");
   const rows = await read(
-    `SELECT season, rank, role_rank, role, team, score, index_season, minutes, matches, eligible, linked
+    `SELECT season, rank, role_rank, role, team, score, index_season, minutes, matches, eligible, linked, universe, team_is_national, in_league
      FROM api.power_players WHERE player_key=api.internal_id('player',$1) AND score IS NOT NULL ORDER BY season`,
     [id],
   );
@@ -790,7 +804,7 @@ async function powerHistory(read, params) {
     seasons: rows.map((r) => ({
       season: r.season, score: round(r.score, 1), rank: r.rank ?? null, roleRank: r.role_rank ?? null,
       position: ROLE_LABEL[r.role] ?? r.role ?? null, team: r.team ?? null, minutes: r.minutes ?? null, matches: r.matches ?? null,
-      provisional: r.eligible === false || r.linked === false,
+      provisional: provisionalReason(r) !== null,
     })),
   };
 }

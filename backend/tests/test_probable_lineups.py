@@ -530,8 +530,10 @@ class AbsenceRuleTest(unittest.TestCase):
         p = probable()
         s = date(2026, 9, 1)
         ep = lambda start, end=None: {"start": start, "end": end, "kind": "injury", "label": "Knee injury"}
-        # The study's self-test: on the start day no, after yes, played since no, without an episode no.
-        self.assertIsNone(p.injury_absence([ep(s)], s - timedelta(days=4), s))
+        # GH #402 (ME-4b): same-day injury before kick-off (last_app < day) counts as absent;
+        # already appeared on day (last_app == day) does not leak retrospectively.
+        self.assertEqual(p.injury_absence([ep(s)], s - timedelta(days=4), s)["start"], s)
+        self.assertIsNone(p.injury_absence([ep(s)], s, s))
         self.assertEqual(p.injury_absence([ep(s)], s - timedelta(days=4), s + timedelta(days=30))["start"], s)
         self.assertIsNone(p.injury_absence([ep(s, s + timedelta(days=5))], s + timedelta(days=3), s + timedelta(days=10)))
         self.assertIsNone(p.injury_absence([], s, s + timedelta(days=10)))
@@ -767,9 +769,9 @@ class RefreshTest(RefreshBase):
         injury = """INSERT INTO core.player_injuries(player_id, kind, label, start_date, end_date, source, as_of)
                     VALUES (%s, %s, %s, %s, %s, 'transfermarkt', '2026-11-24')"""
         self.scenario([(injury, (103, "injury", "Thigh injury", date(2026, 11, 23), date(2026, 12, 6))),
-                       # 104 hurt on 20 Nov, played on 22 Nov: not out; 105 from the match day: not out.
+                       # 104 hurt on 20 Nov, played on 22 Nov: not out; 105 from the day after match day: not out.
                        (injury, (104, "injury", "Knock", date(2026, 11, 20), None)),
-                       (injury, (105, "illness", "Flu", date(2026, 11, 28), None))])
+                       (injury, (105, "illness", "Flu", date(2026, 11, 29), None))])
         self.run_step(method="probable-v1")  # 61aa (61w: the same under probable-v2)
         starters = self.starters()
         self.assertNotIn(103, starters)
