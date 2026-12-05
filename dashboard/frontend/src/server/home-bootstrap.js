@@ -13,6 +13,7 @@ import {
   normalizeHomeState,
 } from "../services/home-bootstrap-preferences.js";
 import { resolveHomeCountry } from "../services/home-country.js";
+import { parisDay } from "../services/fixtures.js";
 
 const origin = process.env.NEXT_PUBLIC_API_ORIGIN || API_ORIGIN;
 const BOOTSTRAP_BUDGET_MS = 2000;
@@ -155,9 +156,9 @@ export async function prepareHomeBootstrap(
     fixtures: [],
     metrics: [],
   };
-  resources[
-    `compact:home:${compactQuery(params)}:${Math.floor(now / 300_000)}`
-  ] = summary;
+  const homeClock = versionedHome ? parisDay(now) : Math.floor(now / 300_000);
+  const localClock = versionedLocal ? parisDay(now) : Math.floor(now / 300_000);
+  resources[`compact:home:${compactQuery(params)}:${homeClock}`] = summary;
   const localValid = versionedLocal
     ? Boolean(local?.data && local.meta?.generation != null)
     : Boolean(
@@ -166,9 +167,8 @@ export async function prepareHomeBootstrap(
   if (localValid) {
     if (versionedLocal && generation && local.meta)
       local.meta = { ...local.meta, generation: String(generation) };
-    resources[
-      `compact:home-local:${compactQuery(localParams)}:${Math.floor(now / 300_000)}`
-    ] = local;
+    resources[`compact:home-local:${compactQuery(localParams)}:${localClock}`] =
+      local;
   }
   result.homeReady = true;
   result.media =

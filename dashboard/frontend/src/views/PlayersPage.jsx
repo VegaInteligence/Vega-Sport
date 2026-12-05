@@ -9,6 +9,7 @@ import React, {
   useMemo,
   useDeferredValue,
   useCallback,
+  useEffect,
 } from "react";
 import Layout from "../components/Layout.jsx";
 import { FootballContext, useFootball } from "../hooks/FootballContext.jsx";
@@ -48,6 +49,7 @@ import {
 import { EMPTY_ADVANCED } from "../services/advanced-filters.js";
 import usePreselect from "../hooks/usePreselect.js";
 import { playersLeague } from "../services/preference-effects.js";
+import { PUBLICATION_UNAVAILABLE } from "../services/publication-change.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 
 const OTHER_PROFILE_VIEWS = [
@@ -76,7 +78,32 @@ export default function PlayersPage() {
       direction: "desc",
     }),
     [directoryPage, setDirectoryPage] = useState({ key: "", page: 1 }),
-    [comparisonIntent, setComparisonIntent] = useState("");
+    [directoryFence, setDirectoryFence] = useState({ key: "", version: "" }),
+    [comparisonIntent, setComparisonIntent] = useState(""),
+    [cohortHints, setCohortHints] = useState({
+      key: "",
+      minTotalMinutes: MIN_SEASON_MINUTES,
+      teams: null,
+      waitingLevel: false,
+    });
+  const updateCohortHints = useCallback((next) => {
+    setCohortHints((prev) => {
+      const sameTeams =
+        prev.teams === next.teams ||
+        (Array.isArray(prev.teams) &&
+          Array.isArray(next.teams) &&
+          prev.teams.length === next.teams.length &&
+          prev.teams.every((t, i) => t === next.teams[i]));
+      if (
+        prev.key === next.key &&
+        prev.minTotalMinutes === next.minTotalMinutes &&
+        prev.waitingLevel === next.waitingLevel &&
+        sameTeams
+      )
+        return prev;
+      return next;
+    });
+  }, []);
   const id = params.get("id") || f.entityId || null;
   // Effect 10: the league filter starts on the followed league when exactly one is followed.
   usePreselect("players", {
@@ -130,14 +157,45 @@ export default function PlayersPage() {
       generation: undefined,
     }),
     requestedPage = directoryPage.key === queryKey ? directoryPage.page : 1,
+    activeFence =
+      requestedPage > 1 && directoryFence.key === queryKey
+        ? directoryFence.version
+        : "",
+    baseDirectoryParams = playerReadParams(f, { sort, ranking, page: requestedPage }),
+    directoryParams =
+      !baseDirectoryParams.generation && activeFence
+        ? { ...baseDirectoryParams, v: activeFence }
+        : baseDirectoryParams,
     directory = useCompactRead(
       "players",
-      playerReadParams(f, { sort, ranking, page: requestedPage }),
+      directoryParams,
       {
         enabled: f.compactMode && directoryRead,
         refreshManifest: f.refreshManifest,
+        clock: directoryParams.generation ? "" : compactGeneration(f.manifest),
       },
     );
+  useEffect(() => {
+    const version = directory.value?.meta?.version;
+    if (requestedPage === 1 && !baseDirectoryParams.generation && version) {
+      setDirectoryFence((prev) =>
+        prev.key === queryKey && prev.version === version
+          ? prev
+          : { key: queryKey, version },
+      );
+    }
+  }, [requestedPage, baseDirectoryParams.generation, directory.value?.meta?.version, queryKey]);
+  useEffect(() => {
+    if (
+      requestedPage > 1 &&
+      activeFence &&
+      (directory.error === PUBLICATION_UNAVAILABLE ||
+        directory.refreshError === PUBLICATION_UNAVAILABLE)
+    ) {
+      setDirectoryFence({ key: "", version: "" });
+      setDirectoryPage({ key: queryKey, page: 1 });
+    }
+  }, [requestedPage, activeFence, directory.error, directory.refreshError, queryKey]);
   const matchIndex = useMemo(
     () => new Map(f.data.matches.map((match) => [match.id, match])),
     [f.data.matches],
@@ -188,9 +246,17 @@ export default function PlayersPage() {
   const radarEligible = Boolean(
     Object.keys(radarGroup).length && radarLeagues?.length,
   );
+  const supportsCohortFilters =
+    Boolean(id) && f.manifest?.capabilities?.playerCohortFilters === true;
   const cohortParams = playerReadParams(id ? { ...f, filters } : f, {
     cohort: true,
     limit: 100,
+    ...(supportsCohortFilters
+      ? {
+          minTotalMinutes: cohortHints.minTotalMinutes,
+          teams: cohortHints.teams,
+        }
+      : {}),
   });
   const subjectGroup = subject?.role?.group;
   if (overview) {
@@ -203,13 +269,20 @@ export default function PlayersPage() {
       cohortGroupParams(f.manifest, subjectGroup),
     );
   }
-  const comparisonKey = `${id || "directory"}:${compactQuery(cohortParams)}`;
+  // Key intent on player + scope + group (independent of minTotalMinutes/teams narrowing)
+  // so toggling "niveau comparable" or lowering minMinutes immediately refetches cleanly.
+  const comparisonKey = `${id || "directory"}:${f.season}:${cohortParams.leagues}:${cohortParams.group || cohortParams.pos || ""}`;
   const requestComparisons = useCallback(
     () => setComparisonIntent(comparisonKey),
     [comparisonKey],
   );
+  const expectedHintsKey = `${id || ""}:${f.season}:${overview ? "overview" : profileView}`;
+  const waitingForLevelTeams =
+    supportsCohortFilters &&
+    (cohortHints.key !== expectedHintsKey || cohortHints.waitingLevel);
   const needsCohort =
     f.compactMode &&
+    !waitingForLevelTeams &&
     (id
       ? Boolean(subjectGroup) &&
         ([
@@ -357,6 +430,7 @@ export default function PlayersPage() {
                 Boolean(cohort.value)
               }
               onNeedComparisons={requestComparisons}
+              onCohortHints={updateCohortHints}
               radarComparison={
                 overview && f.compactMode && radarEligible ? cohort : null
               }

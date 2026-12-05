@@ -59,7 +59,10 @@ test("it is fenced by its version, never by the publication", { skip }, async ()
   assert.equal(stale.response.status, 409);
   assert.equal(stale.body.error.code, "PUBLICATION_CHANGED");
   for (const bad of ["&generation=7", "&v=xyz", "&detail=full"]) assert.equal((await get(profiles + bad)).response.status, 400, bad);
-  assert.equal((await get(list + "&v=" + body.meta.version)).response.status, 400);
+  // Directory reads are now also versioned (GH #394 SP-7): a profile version mismatches the directory shape -> 409,
+  // while combining generation= and v= stays 400.
+  assert.equal((await get(list + "&v=" + body.meta.version)).response.status, 409);
+  assert.equal((await get(list + "&generation=7&v=" + body.meta.version)).response.status, 400);
 });
 
 test("the version changes with an edition, with its rows and with the day", { skip }, async () => {

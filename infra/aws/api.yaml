@@ -268,7 +268,7 @@ Resources:
         const KEY = /^[A-Za-z0-9_-]{1,64}$/;
         const FAMILIES = {};
         (
-          'archives.details archives.index assets club-facts club-links clubs.europe clubs.europe.matches ' +
+          'archives.details archives.index assets club-facts club-links clubs.europe clubs.europe.matches clubs.europe.summary ' +
           'coach-portrait competitions cup-index cup-snapshot cup-table cups.edition cups.index ' +
           'dashboard.manifest fixtures fixtures.season forecasts.live forecasts.match forecasts.odds forecasts.season ' +
           'forecasts.swap health league-history matchdays nations ops.status player-form player-honours ' +

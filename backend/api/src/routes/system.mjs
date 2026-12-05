@@ -51,10 +51,15 @@ export const CAPABILITIES = {
   playerProfiles: true, // /api/read/players: detail=profile, v
   marketValues: true, // /api/player-market-values
   // The reads validated by their own version when they name no publication (v).
-  // /api/read/league, /api/read/club, /api/read/player, /api/clubs/europe/matches,
+  // /api/read/league, /api/read/club, /api/read/player, /api/read/players, /api/clubs/europe/matches,
   // /api/read/home, /api/read/home-local, /api/read/clubs
-  versionedReads: { league: true, club: true, player: true, europeMatches: true, home: true, "home-local": true, clubs: true },
+  versionedReads: { league: true, club: true, player: true, players: true, europeMatches: true, home: true, "home-local": true, clubs: true },
   playedLeague: true, // /api/read/league: played=1
+  playedClub: true, // /api/read/club: played=1 (GH #394)
+  clubPreview: true, // /api/read/club: detail=preview (GH #394)
+  navSeasonFixtures: true, // /api/fixtures/season: detail=nav (GH #394)
+  europePoolSummary: true, // /api/clubs/europe/summary (GH #394)
+  playerCohortFilters: true, // /api/read/players: minTotalMinutes, teams (GH #394)
   // Off: the site addresses a provider image's copy itself (resolved-media.js), and
   // with this on it adds media=1 to every compact read, a query each (media.mjs).
   resolvedMedia: false,

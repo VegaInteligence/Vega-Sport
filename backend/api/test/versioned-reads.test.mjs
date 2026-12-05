@@ -37,6 +37,7 @@ test("the same answer as the publication's, with its version and its own validat
     league: true,
     club: true,
     player: true,
+    players: true,
     europeMatches: true,
     home: true,
     "home-local": true,

@@ -2,7 +2,7 @@
 import "../calendar.css";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import React, { lazy, Suspense, useState } from "react";
+import React, { lazy, Suspense, useEffect, useState } from "react";
 import Layout from "../components/Layout.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { Card, Empty, Pager, AsyncState } from "../components/UI.jsx";
@@ -10,7 +10,9 @@ import { MatchLink } from "../components/MatchLink.jsx";
 const MatchDetail = lazy(() => import("../components/MatchDetail.jsx"));
 import MatchSkeleton from "../components/MatchSkeleton.jsx";
 const UpcomingMatches = lazy(() => import("../components/UpcomingMatches.jsx"));
-import { useResource, json } from "../services/resources.js";
+import { useResource, primeResource, json } from "../services/resources.js";
+import { loadMatchNav } from "../services/match-nav.js";
+import { preloadMatchDetail } from "../services/match-preload.js";
 import { loadRemoteMatch } from "../services/remote-match.js";
 import {
   matchResourceKey,
@@ -28,6 +30,10 @@ import CalendarSkeleton from "../components/CalendarSkeleton.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 function RemoteDetail({ id }) {
   const f = useFootball(),
+    search = useSearchParams(),
+    competition = search.get("competition") || "",
+    sourceSeason = search.get("sourceSeason") || "",
+    pubVersion = f.manifest?.publicationVersion || "",
     resource = useResource(
       matchResourceKey(f.manifest || f.client, "summary", id),
       async ({ signal }) => {
@@ -35,6 +41,17 @@ function RemoteDetail({ id }) {
         return loadRemoteMatch(id, f.client, json, { signal });
       },
     );
+  // GH #394 SP-5: start MatchDetail chunk + MatchNav fetch in parallel with summary when
+  // URL already names competition & sourceSeason (eliminates serial waterfall to MatchNav).
+  useEffect(() => {
+    preloadMatchDetail();
+    if (competition && sourceSeason && f.statusKnown && f.manifest) {
+      void primeResource(
+        `match-nav:${competition}:${sourceSeason}:${pubVersion}`,
+        ({ signal }) => loadMatchNav(f, { league: competition, season: sourceSeason }, { signal }),
+      ).catch(() => {});
+    }
+  }, [competition, sourceSeason, pubVersion, f.statusKnown, f.manifest, f]);
   return (
     <AsyncState resource={resource} loading={<MatchSkeleton />}>
       {(match) => (

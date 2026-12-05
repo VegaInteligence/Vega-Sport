@@ -4,15 +4,30 @@ import { aggregateSeason, finishedAppearances } from "./season-player.js";
 export function actorReadParams(
   manifest,
   kind,
-  { id, season, leagues = "all", include = "" },
+  { id, season, leagues = "all", include = "", preview = false },
 ) {
   const summary = manifest?.capabilities?.actorSummary === true && !include;
+  const clubPreview =
+    kind === "club" &&
+    preview &&
+    manifest?.capabilities?.clubPreview === true;
+  const playedClub =
+    kind === "club" &&
+    preview &&
+    manifest?.capabilities?.playedClub === true;
   return {
     season,
     [kind === "player" ? "player" : "team"]: id,
     leagues,
     include,
-    ...(summary ? { detail: "summary", limit: 100 } : {}),
+    ...(clubPreview
+      ? { detail: "preview", limit: 100 }
+      : summary
+        ? { detail: "summary", limit: 100 }
+        : playedClub
+          ? { limit: 100 }
+          : {}),
+    ...(playedClub ? { played: 1 } : {}),
     generation: compactGeneration(manifest),
     // The API validates this read by the version of the actor's own editions: its
     // request then names no publication (readCompact), and whoever holds the answer is

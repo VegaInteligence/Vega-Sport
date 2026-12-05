@@ -21,6 +21,8 @@ import {
 } from "./compact-reads.js";
 import { apiUrl } from "../data-url.js";
 import { EUROPE_FOCUS } from "../../../shared/competition-scope.js";
+import { buildEuropePoolFromSummary } from "../../../shared/europe-pool.js";
+import { isExplicitPublication } from "./publication-change.js";
 import { publicApiFetch } from "./public-api-fetch.js";
 import {
   clubCompetitions,
@@ -320,6 +322,7 @@ const publicationOf = (f) => ({
   played: f?.manifest?.capabilities?.playedLeague === true,
   // The reads the API validates by their own version (no publication in their address).
   versioned: f?.manifest?.capabilities?.versionedReads || {},
+  europePoolSummary: f?.manifest?.capabilities?.europePoolSummary === true,
 });
 const usePublication = () => publicationOf(useFootball());
 
@@ -547,8 +550,11 @@ async function readEurope(path, params) {
     { headers: { Accept: "application/json" } },
   );
   const body = await response.json().catch(() => null);
-  if (!response.ok || !body?.data)
-    throw new Error(body?.error?.message || "Pool européen indisponible.");
+  if (!response.ok || !body?.data) {
+    const err = new Error(body?.error?.message || "Pool européen indisponible.");
+    err.status = response.status;
+    throw err;
+  }
   return body.data;
 }
 
@@ -649,11 +655,22 @@ export function buildEuropePool(data) {
 
 function europeLoad(publication) {
   const key = europeKey(publication);
-  return cachedLoad(key, async () =>
-    buildEuropePool(
-      await readEuropePool(publication),
-    ),
-  );
+  return cachedLoad(key, async () => {
+    if (publication.europePoolSummary) {
+      const explicit = isExplicitPublication(publication.generation);
+      try {
+        const summary = await readEurope("/api/clubs/europe/summary", {
+          season: publication.season,
+          ...(explicit ? { generation: publication.generation } : {}),
+        });
+        return buildEuropePoolFromSummary(summary);
+      } catch (err) {
+        // Rolling-deploy / rollback safety: if summary endpoint is temporarily absent (404), fall back.
+        if (err?.status !== 404) throw err;
+      }
+    }
+    return buildEuropePool(await readEuropePool(publication));
+  });
 }
 
 /** European pool (Top 7 leagues, league + UEFA matches). */
@@ -1751,7 +1768,9 @@ const MIN_MEASURED = 5;
  */
 function measuredSelf(member, fullRows) {
   const ids = new Set(
-    (member.rows || []).map((row) => row.match?.id).filter((v) => v != null),
+    Array.isArray(member.matchIds)
+      ? member.matchIds
+      : (member.rows || []).map((row) => row.match?.id).filter((v) => v != null),
   );
   const rows = fullRows.filter((row) => ids.has(row.match?.id));
   const values = { ...member.values },
@@ -1760,7 +1779,7 @@ function measuredSelf(member, fullRows) {
     values[key] = METRICS[key].get(rows);
     coverage[key] = METRICS[key].count(rows);
   }
-  return { ...member, values, coverage };
+  return { ...member, rows, values, coverage };
 }
 
 function buildCohort({ league, cohortClubs, summaries, scope = null }) {
@@ -1928,6 +1947,8 @@ export function rebase(dossier, cohorts, label, options = {}) {
       country: club.country,
       league: club.league,
       rows: club.rows,
+      ...(Array.isArray(club.matchIds) ? { matchIds: club.matchIds } : {}),
+      ...(club.cleanSheetsCount != null ? { cleanSheetsCount: club.cleanSheetsCount } : {}),
       record: club.record,
       xptsTotal: club.xptsTotal,
       ...Object.fromEntries(PAIRED_KEYS.map((key) => [key, paired(key)])),

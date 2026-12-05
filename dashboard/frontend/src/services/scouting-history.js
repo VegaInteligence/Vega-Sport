@@ -269,11 +269,16 @@ export async function loadClubSeasonDetail(
   manifest,
   id,
   season,
-  { signal, fetcher = fetch } = {},
+  { signal, fetcher = fetch, preview = false } = {},
 ) {
   const result = await readCompactPages(
     "club",
-    actorReadParams(manifest, "club", { id, season, include: "appearances" }),
+    actorReadParams(manifest, "club", {
+      id,
+      season,
+      include: "appearances",
+      preview,
+    }),
     { signal, fetcher, parallelPages: true },
   );
   return mergeActorPages(result, manifest, season);

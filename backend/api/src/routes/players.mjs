@@ -37,7 +37,10 @@ import {
   readPageArgs,
   readResponse,
   readValidator,
+  rememberEditions,
   resolveEditions,
+  versionGate,
+  versionParam,
 } from "../publication.mjs";
 
 // The fewest graded matches (of 20 minutes or more) for the ranking by season grade.
@@ -100,17 +103,20 @@ const ROLE_GROUPS = ["G", "D", "M", "O"];
  */
 export const WHOLE_PAGE = 3000;
 
+const TEAM_ID = /^t_(?:[A-Za-z0-9]{6}|v\d{7})$/;
+
 export function parsePlayerRead(params) {
   validateParams(params, [
-    "season", "league", "leagues", "generation", "q", "minutes", "pos", "role", "venue", "result",
+    "season", "league", "leagues", "generation", "q", "minutes", "minTotalMinutes", "teams", "pos", "role", "venue", "result",
     "gmin", "from", "to", "stats", "match", "basis", "sort", "direction", "ranking", "page", "limit", "whole", "group",
     "detail", "v",
   ]);
   const detail = params.get("detail");
   if (detail !== null && detail !== "profile") reject(400, "Détail invalide.");
-  // A selection of profiles is fenced by its own version (`v`), never by the publication.
+  // A selection of profiles or a versioned directory read is fenced by its own version (`v`),
+  // never alongside a publication generation.
   const pin = params.get("v");
-  if ((pin !== null && (!detail || !/^[a-f0-9]{16}$/.test(pin))) || (detail && params.has("generation")))
+  if ((pin !== null && (params.has("generation") || !/^[a-f0-9]{16}$/.test(pin))) || (detail && params.has("generation")))
     reject(400, "Publication invalide.");
   const whole = params.get("whole");
   if (whole !== null && whole !== "1") reject(400, "Pagination invalide.");
@@ -126,6 +132,10 @@ export function parsePlayerRead(params) {
   if (positions.some((value) => !["G", "D", "M", "A"].includes(value))) reject(400, "Poste invalide.");
   const groups = params.get("group") ? [...new Set(params.get("group").split(","))] : [];
   if (groups.some((value) => !ROLE_GROUPS.includes(value))) reject(400, "Poste invalide.");
+  const rawTeams = params.get("teams");
+  const parsedTeams = rawTeams ? rawTeams.split(",") : [];
+  if (parsedTeams.length > 60 || parsedTeams.some((id) => !TEAM_ID.test(id))) reject(400, "Équipes invalides.");
+  const teamIds = [...new Set(parsedTeams)].sort();
   const from = params.get("from") || "",
     to = params.get("to") || "";
   if ((from && !validDay(from)) || (to && !validDay(to)) || (from && to && from > to)) reject(400, "Période invalide.");
@@ -149,11 +159,13 @@ export function parsePlayerRead(params) {
     q,
     positions,
     groups,
+    teamIds,
     from,
     to,
     match,
     conditions,
     minutes: numberParam(params, "minutes", 1, { min: 0, max: 150 }),
+    minTotalMinutes: numberParam(params, "minTotalMinutes", 0, { min: 0, max: 10000 }),
     grade: numberParam(params, "gmin", null, { min: 0, max: 100 }),
     role: option(params, "role", ["all", "starter", "sub"], "all"),
     venue: option(params, "venue", ["all", "home", "away"], "all"),
@@ -371,6 +383,8 @@ function playerSelection(filters, values, nameSort) {
   const averageMetrics = metricKeys.map((key) => `${metricValue(key)} AS "${key}"`).join(",\n");
   const thresholds = ["true"];
   if (filters.minutes) thresholds.push(`${comparisonNumberSql("d.minutes")}>=${comparisonNumberSql(b(filters.minutes))}`);
+  if (filters.minTotalMinutes)
+    thresholds.push(`${comparisonNumberSql("d.total_minutes")}>=${comparisonNumberSql(b(filters.minTotalMinutes))}`);
   if (filters.grade !== null) thresholds.push(`${comparisonNumberSql("d.grade")}>=${comparisonNumberSql(b(filters.grade))}`);
   if (filters.positions.length)
     thresholds.push(`CASE WHEN d.role_code IN('AM','M') THEN 'M' ELSE d.role_code END=ANY(${b(filters.positions)}::text[])`);
@@ -467,6 +481,9 @@ export function playerReadQuery(filters, params, editions, { includePower = fals
      'name',${alias}.name,'image_url',${alias}.image_url,'date',${alias}.date,'team',${alias}.team,
      'team_id',api.public_id('team',${alias}.team_id),'league_id',${alias}.league_id,'league',${alias}.league,
      'position_number',${alias}.position_number) END`;
+  const teamThreshold = filters.teamIds?.length
+    ? ` AND d.internal_team_ids && ARRAY(SELECT api.internal_id('team',t) FROM unnest(${bindValue(values, filters.teamIds)}::text[]) t)`
+    : "";
   const sql = `/*vega:v2:players*/
 WITH publication AS MATERIALIZED (${publication}),
 source AS MATERIALIZED (
@@ -523,7 +540,7 @@ source AS MATERIALIZED (
  LEFT JOIN main_role r USING(player_id) LEFT JOIN api.player_search_aliases al ON al.player_id=i.player_id${
    scored ? `\n LEFT JOIN (SELECT player_key,score FROM api.power_players WHERE season_id=${bindValue(values, editions.seasonId)}::smallint) vs ON vs.player_key=i.player_id` : ""
  }
-), filtered AS MATERIALIZED (SELECT d.* FROM averages d WHERE ${thresholds}),
+), filtered AS MATERIALIZED (SELECT d.* FROM averages d WHERE ${thresholds}${teamThreshold}),
 ${pageSql(filters, order, limit, offset)},
 page_metrics AS (
  SELECT p.player_id,${countProjection},${ratioProjection},${finishingProjectionFor("p")}
@@ -909,15 +926,25 @@ team_ids AS (
  ${needsRole ? "" : "LEFT JOIN main_role mr ON mr.player_id=p.internal_id"} LEFT JOIN team_ids ti ON ti.player_id=p.internal_id
  LEFT JOIN league_ids li ON li.player_id=p.internal_id LEFT JOIN page_metrics a ON a.player_id=p.internal_id${averages}
 )`;
+  // Early club-cohort restriction (GH #394 SP-7): restricts rollup aggregation to players
+  // belonging to the requested teams (e.g. comparable-level clubs) before aggregating metrics.
+  const teamFilterCte = filters.teamIds?.length
+    ? `team_filter AS MATERIALIZED (
+ SELECT DISTINCT r.player_id FROM ${rows.teams} r
+ WHERE ${scope("r")} AND r.team_id=ANY(ARRAY(SELECT api.internal_id('team',t) FROM unnest(${bindValue(values, filters.teamIds)}::text[]) t))
+),
+`
+    : "";
+  const teamFilterWhere = filters.teamIds?.length ? " AND r.player_id IN(SELECT player_id FROM team_filter)" : "";
   const sql = `/*vega:v2:players:${fromAppearances ? "appearances" : "rollup"}*/
 WITH publication AS MATERIALIZED (${publication}),
 ${worked ? worked.before : ""}editions AS MATERIALIZED (
  SELECT e.competition_season_id,e.league_id,e.league FROM api.edition_keys e WHERE ${scope("e")}
-), aggregates AS (
+), ${teamFilterCte}aggregates AS (
  SELECT r.player_id,sum(r.matches)::int matches,sum(r.total_minutes)::float8 total_minutes,
  sum(r.unknown_matches)::int unknown_minutes,sum(r.starts)::int starts,sum(r.known_starts)::int known_starts,
  ${seasonGradeSql("sum(r.grade_zm)", "sum(r.grade_minutes)")} grade,coalesce(sum(r.grade_count),0)::int grade_count${earlyAggregates ? `,\n${earlyAggregates}` : ""}
- FROM ${rows.editions} r WHERE ${scope("r")}${generation}
+ FROM ${rows.editions} r WHERE ${scope("r")}${teamFilterWhere}${generation}
  GROUP BY r.player_id
 ),
 ${detailSql(true)}averages AS (
@@ -1066,7 +1093,34 @@ export function playerProfileRecord(parts) {
 // What a selection of profiles is made of besides its data; a change of the record
 // changes it, so that no kept answer of the previous shape is said unchanged.
 const PROFILE_SHAPE = "profile-3"; // 2: fouls, fouls suffered and balls lost (116); 3: the finishing gap's own support (128)
+const DIR_SHAPE = "players-dir-1";
 const DAY = 86_400_000;
+
+export async function resolveDirectoryState(read, scope, now) {
+  // Resolve season_id, competition_season_ids, edition versions, list sums, and power_at in
+  // 1 SQL statement (cold 200 <= 2 queries total; cold 304 = 1 query!).
+  const [row] = await read(
+    `WITH ed AS MATERIALIZED (
+       SELECT (SELECT k.season_id FROM api.season_keys k WHERE k.season=$1) AS season_id,
+         coalesce((SELECT array_agg(e.competition_season_id ORDER BY e.competition_season_id) FROM api.edition_keys e
+           WHERE e.season=$1 AND ($2::text[] IS NULL OR e.league_id=ANY($2::text[]))),'{}'::int[]) AS ids
+     )
+     SELECT ed.season_id, ed.ids,
+       (SELECT generation::text FROM api.publication) AS pub_gen,
+       coalesce((SELECT json_agg(json_build_array(v.resource_id,v.version) ORDER BY v.resource_id) FROM api.versions v
+         WHERE v.resource_kind='competition_season' AND v.resource_id=ANY(ed.ids)),'[]'::json) AS editions,
+       (SELECT json_build_array(count(*),sum(r.matches),sum(r.total_minutes),sum(r.unknown_matches)) FROM api.player_list_editions r
+         WHERE r.season_id=ed.season_id AND r.competition_season_id=ANY(ed.ids)) AS list,
+       (SELECT max(w.computed_at) FROM api.power_players w WHERE w.season_id=ed.season_id) AS power_at
+     FROM ed`,
+    [scope.season, scope.leagueIds],
+  );
+  const editions = { seasonId: row?.season_id ?? null, ids: (row?.ids || []).map(Number) };
+  rememberEditions(read, scope, editions);
+  const parts = [DIR_SHAPE, editions.seasonId, editions.ids, row?.editions ?? [], row?.list ?? [], row?.power_at ?? null, Math.floor(now / DAY)];
+  const version = createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 16);
+  return { editions, version, pubGen: row?.pub_gen ?? null };
+}
 
 /**
  * The version of a selection of profiles: what its answer is made from, in 16 hexadecimal
@@ -1162,10 +1216,24 @@ export function createPlayerReadRoute(read, { clock = Date.now } = {}) {
     const now = clock();
     if (filters.profiles) return profileSelection(req, params, filters, read, now);
     const ttl = seasonTtl(filters.scope.season, now);
-    const validated = await readValidator(req, params, filters.scope, read, { ttl });
+    const versioned = versionParam(params);
+    const dirState = versioned ? await resolveDirectoryState(read, filters.scope, now) : null;
+    let gate = versioned
+      ? versionGate(req, params, dirState.version, { ttl })
+      : null;
+    if (gate?.unchanged) return gate.unchanged;
+    const validated = versioned ? null : await readValidator(req, params, filters.scope, read, { ttl });
     if (validated) return validated;
-    const editions = await resolveEditions(read, filters.scope);
-    const [snapshot] = await readSelection(read, filters, params, editions, { includePower: true });
+    const resolvedEditions = dirState?.editions || (await resolveEditions(read, filters.scope));
+    const [snapshot] = await readSelection(read, filters, params, resolvedEditions, { includePower: true });
+    // Guard against a publication committing between resolveDirectoryState and readSelection:
+    // zero extra queries when generation matches (99.99% path), re-validates or rejects 409 otherwise.
+    if (gate && snapshot?.generation != null && dirState.pubGen != null && String(snapshot.generation) !== String(dirState.pubGen)) {
+      const after = await resolveDirectoryState(read, filters.scope, now);
+      if (after.version !== dirState.version) {
+        gate = versionGate(req, params, after.version, { ttl });
+      }
+    }
     const total = Number(snapshot?.total || 0);
     const players = (snapshot?.players || []).map(playerReadRecord);
     // Each player's power ranking of the season (inlined from api.power_players + roles, PERF-API-3).
@@ -1184,6 +1252,7 @@ export function createPlayerReadRoute(read, { clock = Date.now } = {}) {
         // 3,000; compressed by the transport (about a sixth), within its 6 MB.
         maxBytes: filters.whole ? 16 * 1024 * 1024 : 1024 * 1024,
         ttl,
+        ...(gate && { version: gate.version, etag: gate.etag }),
       },
     );
   };

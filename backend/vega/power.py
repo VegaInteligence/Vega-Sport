@@ -1890,11 +1890,25 @@ def partial_year(conn, season):
 
 
 def partial_years(conn):
-    """The partial award years of the base (partial_year), most recent first."""
-    candidates = [s for (s,) in conn.execute(
-        """SELECT y.id - 1 FROM core.seasons y
-           WHERE EXISTS (SELECT 1 FROM core.player_match_stats s WHERE s.season_id = y.id) ORDER BY 1 DESC""").fetchall()]
-    return [s for s in candidates if partial_year(conn, s)]
+    """The partial award years of the base (partial_year), most recent first (SP-3).
+
+    Uses a LATERAL LIMIT 1 probe per season against core.player_match_stats (partition-pruned PK seek)
+    instead of scanning the entire table via SELECT DISTINCT season_id, and only evaluates boundary
+    candidates whose own season lacks stats (`(s - 1) not in present_set`, at most 0-1 season).
+    Always live against PostgreSQL — zero stale-cache drift on stats backfills.
+    """
+    present = [
+        s for (s,) in conn.execute(
+            """SELECT y.id
+               FROM core.seasons y
+               CROSS JOIN LATERAL (
+                 SELECT 1 FROM core.player_match_stats s WHERE s.season_id = y.id LIMIT 1
+               ) has_stats
+               ORDER BY y.id DESC"""
+        ).fetchall()
+    ]
+    present_set = set(present)
+    return [s - 1 for s in present if (s - 1) not in present_set and partial_year(conn, s - 1)]
 
 
 def refresh_players(conn, season, *, eligibility=ELIGIBILITY):

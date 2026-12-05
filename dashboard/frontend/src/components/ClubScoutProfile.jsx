@@ -236,7 +236,7 @@ function Profile({ dossier, backHref }) {
   // The comparison opens on the closest club of the league, as the API ranks it (the same
   // numbers as « Clubs similaires » narrowed to the league) until the visitor picks one.
   const [chosen, setRival] = useState(null);
-  const leagueNeighbours = useLeagueNeighbours(dossier);
+  const leagueNeighbours = useLeagueNeighbours(dossier, tab === "compare");
   const countryFn = useCallback((code) => countryOf(code, lang), [lang]);
   const rival =
     chosen ??
@@ -653,11 +653,12 @@ const COMPARE_KEYS = [
 
 /** Club picker over every competition: league neighbours first, then search. */
 /** The club's closest neighbours in its own league, from the API; none while they load. */
-function useLeagueNeighbours(dossier) {
+function useLeagueNeighbours(dossier, enabled = true) {
   const state = useClubNeighbours(
     dossier.season,
     dossier.id,
     dossier.league?.id || null,
+    enabled,
   );
   return state.value || [];
 }

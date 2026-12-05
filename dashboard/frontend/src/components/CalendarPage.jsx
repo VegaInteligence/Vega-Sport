@@ -46,6 +46,7 @@ import { CalendarBodySkeleton } from "./CalendarSkeleton.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { formatOrdinal, pluralKey } from "../i18n/engine.js";
 import { localizeCountry } from "../i18n/countries.js";
+import { preloadMatchDetail } from "../services/match-preload.js";
 
 const LIVE_LEAD_MS = 30 * 60_000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
@@ -258,6 +259,8 @@ function Row({ entry, now, day, favourite, liveData = null }) {
       data-live-tone={rowState === "live" ? tick?.tone || undefined : undefined}
       data-fixture-id={fixture.id}
       prefetch={false}
+      onPointerEnter={preloadMatchDetail}
+      onFocus={preloadMatchDetail}
       href={f.href("/matchs/", {
         id: fixture.id,
         competition: fixture.league?.id || "",

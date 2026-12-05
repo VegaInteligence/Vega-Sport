@@ -81,8 +81,14 @@ export async function resolveActor(read, kind, scope, actor, { now = Date.now } 
   return result;
 }
 
-/** `played`: a league's finished matches only (the other kinds take no such filter). */
-export function actorQuery(kind, scope, actor, includes, pagination, generation, resolved, { played = false } = {}) {
+// Compact appearance projection for /api/read/club?detail=preview (GH #394 SP-5):
+// keeps every field read by clubSquad, inForm, greatAbsent, MatchPreview & MatchContext
+// while dropping 55+ unused per-match micro-stat columns.
+const PREVIEW_APPEARANCE_COLUMNS = `a.season_id,a.match_id,a.player_id,a.team_id,a.league_id,a.team,a.league,a.season,a.date,
+  a.player_name,a.image_url,a.position_number,a.shirt_number,a.starter,a.minutes,a.grade,a.grade_z,a.goals,a.assists,a.xg,a.xa`;
+
+/** `played`: finished matches only (league and club). `detail`: "full", "summary", or "preview" (club). */
+export function actorQuery(kind, scope, actor, includes, pagination, generation, resolved, { played = false, detail = "full" } = {}) {
   const values = [],
     publication = publicationSql(scope, values);
   const fence = generation === null ? "" : ` AND EXISTS(SELECT 1 FROM publication WHERE generation=${bindValue(values, generation)})`;
@@ -93,6 +99,7 @@ export function actorQuery(kind, scope, actor, includes, pagination, generation,
   const pin = (alias) => `${alias}.season_id=${season}`,
     inScope = (alias) => (editions ? `${pin(alias)} AND ${alias}.competition_season_id=ANY(${editions})` : pin(alias));
   const withAppearances = kind === "player" || includes.has("appearances");
+  const isPreview = kind === "club" && detail === "preview";
   const candidates =
     kind === "league"
       ? `SELECT x.season_id,x.match_id,x.id,x.day FROM api.fixtures x WHERE ${inScope("x")}${played ? " AND x.status='finished'" : ""}${fence}`
@@ -103,28 +110,37 @@ export function actorQuery(kind, scope, actor, includes, pagination, generation,
          WHERE ${pin("x")} AND x.match_id=ANY(ARRAY(SELECT a.match_id FROM api.player_appearances a
            WHERE a.player_id=${actorId} AND ${inScope("a")}))${fence}`
       : `SELECT x.season_id,x.match_id,x.id,x.day FROM api.fixtures x
-         WHERE (x.home_internal_id=${actorId} OR x.away_internal_id=${actorId}) AND ${inScope("x")}${fence}`;
-  // A club's fixtures are read with their forecast; its pinned read's tag takes its matches to come (GH139).
-  const fixtures = kind === "club" ? `(SELECT f.*,${FORECAST_COLUMN} FROM f) f` : "f",
-    forecastKey = kind === "club" && generation !== null ? `(${clubForecasts(season, actorId, editions)}) forecast_key,` : "";
+         WHERE (x.home_internal_id=${actorId} OR x.away_internal_id=${actorId}) AND ${inScope("x")}${played ? " AND x.status='finished'" : ""}${fence}`;
+  // A club's fixtures are read with their forecast (skipped when played=1 since no upcoming fixtures exist).
+  const fixtures = kind === "club" && !played ? `(SELECT f.*,${FORECAST_COLUMN} FROM f) f` : "f",
+    forecastKey = kind === "club" && !played && generation !== null ? `(${clubForecasts(season, actorId, editions)}) forecast_key,` : "";
   const limit = bindValue(values, pagination.limit),
     offset = bindValue(values, pagination.offset);
   // The page's matches as an array: one index read per match, where a join against the
   // page would read the season's matches (and, for the appearances, the season's players).
   const paged = (alias) => `${pin(alias)} AND ${alias}.match_id=ANY(ARRAY(SELECT match_id FROM page))`;
+  // Skip api.match_team_sides in SQL for /api/read/player?detail=summary (SP-5), and skip
+  // per-match player_appearances aggregate when detail is summary/preview (m.players is built in JS).
+  const recordColumns = matchRecordColumns({
+    shots: !isPreview && includes.has("shots"),
+    players: detail === "full",
+    teamStats: !(kind === "player" && detail === "summary"),
+    scoring: !isPreview,
+    season,
+  });
   const sql = `WITH publication AS MATERIALIZED (${publication}),
     actor_matches AS MATERIALIZED (${candidates}),
     page AS MATERIALIZED (SELECT * FROM actor_matches ORDER BY day DESC NULLS LAST,id DESC LIMIT ${limit} OFFSET ${offset}),
     f AS MATERIALIZED (SELECT x.* FROM api.fixtures x WHERE ${paged("x")}),
-    context_teams AS (SELECT home_internal_id AS id FROM f UNION SELECT away_internal_id FROM f)
+    context_teams AS (SELECT home_internal_id AS id FROM f UNION SELECT away_internal_id FROM f${kind === "club" ? ` UNION SELECT ${actorId}` : ""})
     SELECT publication.*,${forecastKey}(SELECT count(*)::int FROM actor_matches) AS total,
       (SELECT coalesce(json_agg(row_to_json(f) ORDER BY f.day DESC NULLS LAST,f.id DESC),'[]'::json) FROM ${fixtures}) fixtures,
       (SELECT coalesce(json_agg(r ORDER BY r.day DESC NULLS LAST,r.id DESC),'[]'::json) FROM (
-         SELECT f.day,f.id,${matchRecordColumns({ shots: includes.has("shots"), scoring: true, season })} FROM f) r) records,
+         SELECT f.day,f.id,${recordColumns} FROM f) r) records,
       ${
         withAppearances
           ? `(SELECT coalesce(json_agg(r ORDER BY r.match_key,r.appearance_id),'[]'::json) FROM (
-         SELECT a.*,f.id AS match_key,f.id||':'||api.public_id('player',a.player_id) AS appearance_id,
+         SELECT ${isPreview ? PREVIEW_APPEARANCE_COLUMNS : "a.*"},f.id AS match_key,f.id||':'||api.public_id('player',a.player_id) AS appearance_id,
            api.public_id('player',a.player_id) AS player_key,api.public_id('team',a.team_id) AS team_key
          FROM f JOIN api.player_appearances a ON a.season_id=f.season_id AND a.match_id=f.match_id
          WHERE a.${kind === "player" ? "player_id" : "team_id"}=${actorId} AND ${paged("a")}) r)`
@@ -155,7 +171,7 @@ const SHAPE = { league: "league-2", club: "club-3", player: "player-2" };
  * matches, the fixtures of a club and the appearances of a player. A club's takes its
  * matches to come's forecasts too, in the same statement.
  */
-function actorVersion(read, kind, scope, actor, resolved, now) {
+function actorVersion(read, kind, scope, actor, resolved, now, { played = false } = {}) {
   if (kind === "league") return scopeVersion(read, SHAPE.league, scope, now);
   const values = [resolved.seasonId, resolved.actorId];
   const editions = scope.leagueIds === null ? null : `${bindValue(values, resolved.ids)}::int[]`;
@@ -163,13 +179,14 @@ function actorVersion(read, kind, scope, actor, resolved, now) {
     kind === "player"
       ? `api.player_appearances x WHERE x.player_id=$2::int`
       : `api.fixtures x WHERE (x.home_internal_id=$2::int OR x.away_internal_id=$2::int)`;
+  const shape = kind === "club" && played ? "club-played-1" : SHAPE[kind];
   return editionsVersion(
     read,
-    [SHAPE[kind], scope.season, actor],
+    [shape, scope.season, actor],
     `SELECT DISTINCT x.competition_season_id AS id FROM ${matches} AND x.season_id=$1::smallint${editions ? ` AND x.competition_season_id=ANY(${editions})` : ""}`,
     values,
     now,
-    kind === "club" ? { extra: clubForecasts("$1::smallint", "$2::int", editions) } : undefined,
+    kind === "club" && !played ? { extra: clubForecasts("$1::smallint", "$2::int", editions) } : undefined,
   );
 }
 
@@ -179,37 +196,47 @@ export function createActorRoute(read, { clock = Date.now } = {}) {
     if (!kind) return null;
     if (!["GET", "HEAD"].includes(req.method)) reject(405, "Méthode non autorisée.");
     const actorKey = kind === "player" ? "player" : "team";
-    validateParams(params, kind === "league" ? ["season", "league", "generation", "page", "limit", "detail", "played", "v"] : ["season", "leagues", "league", "generation", "v", actorKey, "page", "limit", "include", "detail"]);
-    // `played=1`: the finished matches alone. A club profile ranks the league on them; the
-    // matches to come were three of the four pages it read in November.
+    validateParams(
+      params,
+      kind === "league"
+        ? ["season", "league", "generation", "page", "limit", "detail", "played", "v"]
+        : kind === "club"
+          ? ["season", "leagues", "league", "generation", "v", actorKey, "page", "limit", "include", "detail", "played"]
+          : ["season", "leagues", "league", "generation", "v", actorKey, "page", "limit", "include", "detail"],
+    );
+    // `played=1`: finished matches alone (league and club). Avoids paging through upcoming
+    // matches before reaching played form & appearances on upcoming match pages (GH #394 SP-5).
     const played = params.get("played");
     if (played !== null && played !== "1") reject(400, "Filtre invalide.");
     const includes = new Set((params.get("include") || "").split(",").filter(Boolean));
     if ([...includes].some((value) => !["appearances", "shots"].includes(value))) reject(400, "Détail invalide.");
     const detail = params.get("detail") || "full";
-    if (!["full", "summary"].includes(detail)) reject(400, "Détail invalide.");
+    const allowedDetails = kind === "club" ? ["full", "summary", "preview"] : ["full", "summary"];
+    if (!allowedDetails.includes(detail)) reject(400, "Détail invalide.");
+    if (detail === "preview" && includes.has("shots")) reject(400, "Détail invalide.");
     const scope = parseReadScope(params),
       pagination = readPageArgs(params, 25);
     // A league is read whole in the summary detail only: one competition, no player rows.
     if (kind === "league" && (scope.leagueIds?.length !== 1 || detail !== "summary")) reject(400, "Périmètre invalide.");
     const actor = kind === "league" ? scope.leagueIds[0] : params.get(actorKey);
     if (kind !== "league" && !ACTOR[kind].test(actor || "")) reject(400, "Identifiant invalide.");
+    const playedOnly = played === "1";
     // A read that names no publication is validated by the version of what it is made
     // from: whoever holds it keeps it until a match of its editions changes. A club's read
     // named by its publication is validated by its answer, whose forecasts change under the
     // same publication (GH139), as the presence and discipline reads are.
     const versioned = versionParam(params);
-    const cached = versioned || kind === "club" ? null : await readValidator(req, params, scope, read);
+    const cached = versioned || (kind === "club" && !playedOnly) ? null : await readValidator(req, params, scope, read);
     if (cached) return cached;
     // A league's version needs none of its ids: it is asked before anything else.
     let gate = versioned && kind === "league" ? versionGate(req, params, await actorVersion(read, kind, scope, actor, null, clock())) : null;
     if (gate?.unchanged) return gate.unchanged;
     const resolved = await resolveActor(read, kind, scope, actor);
     if (versioned && !gate) {
-      gate = versionGate(req, params, await actorVersion(read, kind, scope, actor, resolved, clock()));
+      gate = versionGate(req, params, await actorVersion(read, kind, scope, actor, resolved, clock(), { played: playedOnly }));
       if (gate.unchanged) return gate.unchanged;
     }
-    const request = actorQuery(kind, scope, actor, includes, pagination, params.get("generation"), resolved, { played: played === "1" });
+    const request = actorQuery(kind, scope, actor, includes, pagination, params.get("generation"), resolved, { played: playedOnly, detail });
     const [snapshot] = await read(request.sql, request.values);
     checkReadGeneration(params, snapshot?.generation);
     const appearances = (snapshot.appearances || []).map((a) => appearanceRecord(a, { omitNulls: true }));
@@ -219,8 +246,8 @@ export function createActorRoute(read, { clock = Date.now } = {}) {
       .map((r) => assembleMatch(r))
       .filter(Boolean)
       .map((m) => {
-        // As on main: a summary keeps a club's team statistics and its reliability flag only.
-        if (detail === "summary") {
+        // As on main: a summary or preview keeps a club's team statistics and its reliability flag only.
+        if (detail === "summary" || detail === "preview") {
           if (kind === "player") m.stats = [];
           m.coverage = kind === "player" ? {} : { teamStatsReliable: m.coverage.teamStatsReliable };
         }
@@ -235,7 +262,7 @@ export function createActorRoute(read, { clock = Date.now } = {}) {
         retrievedAt: snapshot.source_retrieved_at,
         startDate: snapshot.start_date,
         endDate: snapshot.end_date,
-        shotsLoaded: includes.has("shots"),
+        shotsLoaded: detail !== "preview" && includes.has("shots"),
         appearancesLoaded: request.withAppearances,
         actor: { kind, id: actor },
         detail,

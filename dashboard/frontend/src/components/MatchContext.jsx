@@ -40,12 +40,32 @@ import {
 async function contextData(f, match, { signal } = {}) {
   validateMatchPublication(f.manifest || f.client, match);
   const season = seasonLabel(match.season || f.season);
-  const index = await playerRoutes(
+  const canReuseFullSeason =
+    f.data.meta?.currentSeason === season && !f.data.meta?.actor;
+  const compactClubs = supportsCompactRead(f.manifest, "club");
+  // GH #394 SP-5: launch both compact club season reads immediately in parallel with
+  // playerRoutes (using played=1 & detail=preview when advertised) instead of serially
+  // waiting on /api/scouting/routes first.
+  const routesPromise = playerRoutes(
     f.manifest,
     { teams: [match.home.id, match.away.id] },
     fetch,
     { signal },
   );
+  const clubReadsPromise =
+    !canReuseFullSeason && compactClubs
+      ? Promise.all(
+          [match.home.id, match.away.id].map((id) =>
+            loadClubSeasonDetail(f.manifest, id, season, {
+              signal,
+              preview: true,
+            }),
+          ),
+        ).then(mergeSeasonData)
+      : null;
+  // Always attach a rejection handler before awaiting routesPromise so mid-load aborts never emit unhandledRejection.
+  clubReadsPromise?.catch(() => {});
+  const index = await routesPromise;
   const home = index.clubRoutes?.[match.home.id] || {},
     away = index.clubRoutes?.[match.away.id] || {};
   const leagues = new Set(
@@ -60,17 +80,19 @@ async function contextData(f, match, { signal } = {}) {
   // The season already on the page serves as it is. Otherwise each club's own season
   // is read (its matches and players), never the whole season of every league.
   const seasonData = () =>
-    f.data.meta?.currentSeason === season &&
-    !f.data.meta?.actor &&
-    [...leagues].every((id) => loaded.has(id))
+    canReuseFullSeason && [...leagues].every((id) => loaded.has(id))
       ? f.data
-      : supportsCompactRead(f.manifest, "club")
-        ? Promise.all(
-            [match.home.id, match.away.id].map((id) =>
-              loadClubSeasonDetail(f.manifest, id, season, { signal }),
-            ),
-          ).then(mergeSeasonData)
-        : loadSeason(f.manifest, season, fetch, leagues, { signal });
+      : clubReadsPromise ||
+        (compactClubs
+          ? Promise.all(
+              [match.home.id, match.away.id].map((id) =>
+                loadClubSeasonDetail(f.manifest, id, season, {
+                  signal,
+                  preview: true,
+                }),
+              ),
+            ).then(mergeSeasonData)
+          : loadSeason(f.manifest, season, fetch, leagues, { signal }));
   const [data, meetings] = await Promise.all([
     seasonData(),
     headToHeadFixtures(match.home.id, match.away.id, shared, { signal }),
@@ -201,8 +223,10 @@ export function seasonStatRows(home, away) {
 function Content({ match, value }) {
   const f = useFootball();
   const { t, td, locale } = useI18n();
-  const home = clubSummary(value.data, match.home.id, { before: match }),
-    away = clubSummary(value.data, match.away.id, { before: match });
+  const rawHome = clubSummary(value.data, match.home.id, { before: match }),
+    rawAway = clubSummary(value.data, match.away.id, { before: match });
+  const home = rawHome.name === "Club" && match.home?.name ? { ...rawHome, name: match.home.name } : rawHome,
+    away = rawAway.name === "Club" && match.away?.name ? { ...rawAway, name: match.away.name } : rawAway;
   const h2h = value.fixtures
     .filter(
       (m) =>
