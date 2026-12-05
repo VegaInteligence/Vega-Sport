@@ -114,7 +114,7 @@ function PlayersTab({ season, role }) {
         <th scope="col"><Term label="Joueur">{t("home.colPlayer")}</Term></th>
         <th scope="col"><Term label="Poste">{t("home.colPosition")}</Term></th>
         <th scope="col"><Term label="Club">{t("ranking.club")}</Term></th>
-        <th scope="col" className="power-score-head"><Term hint={t("ranking.playerScoreHint")}>{t("home.colScore")}</Term></th>
+        <th scope="col" className="power-score-head"><Term hint={t("ranking.playerScoreHint")}>{t("ranking.colScore")}</Term></th>
       </tr>
     </thead>
   );
@@ -263,7 +263,7 @@ function ClubsTab({ season }) {
               <th scope="col"><Term label="Rang">{t("ranking.rank")}</Term></th>
               <th scope="col"><Term label="Club">{t("ranking.club")}</Term></th>
               <th scope="col"><Term label="Pays">{t("ranking.country")}</Term></th>
-              <th scope="col"><Term hint={t("ranking.clubScoreHint")}>{t("home.colScore")}</Term></th>
+              <th scope="col"><Term hint={t("ranking.clubScoreHint")}>{t("ranking.colClubForce")}</Term></th>
               <th scope="col"><Term label="Elo">Elo</Term></th>
               <th scope="col"><Term label="Variation">{t("ranking.variation")}</Term></th>
               <th scope="col"><Term label="Matchs">{t("ranking.matches")}</Term></th>

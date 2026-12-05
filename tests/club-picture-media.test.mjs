@@ -47,6 +47,7 @@ async function loadUI() {
     "../services/club-scout.js": { METRICS: {}, SITUATION_LABELS: {}, STYLE_AXES: [], formatMetric: String, rolling: () => [] },
     "../services/club-supported.js": {},
     "../services/format.js": format,
+    "../services/grades.js": await import("../dashboard/frontend/src/services/grades.js"),
     "./ClubScout.module.css": { __esModule: true, default: new Proxy({}, { get: (_, name) => String(name) }) },
   };
   const mod = { exports: {} };

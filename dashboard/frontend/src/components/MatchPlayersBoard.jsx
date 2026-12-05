@@ -14,7 +14,7 @@ import { boardRows, leaders, sortRows, BOARD_COLUMNS } from "../services/match-t
 import { explain } from "../services/glossary.js";
 import { normalizeText, number } from "../services/format.js";
 import Icon from "./Icon.jsx";
-import { GRADE_HIGH } from "../services/grades.js";
+import { GRADE_HIGH, matchGrade10 } from "../services/grades.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { useGlossary } from "../i18n/glossary-client.js";
 import { pluralKey } from "../i18n/engine.js";
@@ -50,7 +50,7 @@ function Cell({ row, column, best }) {
     value == null ? (
       <small className={s.muted}>{t("metrics.missing")}</small>
     ) : column.key === "grade" ? (
-      <span className={`${s.grade} ${tone(row.displayGrade)}`}>{number(row.displayGrade, 0)}</span>
+      <span className={`${s.grade} ${tone(row.displayGrade)}`}>{number(matchGrade10(row.displayGrade), 1)}</span>
     ) : (
       <>
         {number(value, column.digits || 0)}
@@ -87,7 +87,7 @@ export function MatchLeaders({ match }) {
               {teamName(motm.teamId)} · {number(motm.minutes)} min
             </small>
             <span className={s.motmLine}>
-              <strong className={`${s.big} ${s.good}`}>{number(motm.displayGrade, 0)}</strong>
+              <strong className={`${s.big} ${s.good}`}>{number(matchGrade10(motm.displayGrade), 1)}</strong>
               <small className={s.muted}>
                 {[
                   motm.goals > 0 && t(pluralKey("common.goal", motm.goals), { count: motm.goals }),

@@ -756,7 +756,7 @@ export default function PlayerReplacements({ fallback }) {
               )}
               {reference.grade != null && (
                 <span>
-                  {td("player.cmp.gradeShort")} <Grade value={reference.grade} />
+                  {td("player.cmp.gradeShort")} <Grade value={reference.grade} scale={10} />
                 </span>
               )}
             </p>
@@ -885,7 +885,7 @@ export default function PlayerReplacements({ fallback }) {
                       {formatMarketAmount(row.value_eur, locale, td)}
                     </span>
                     <span>
-                      {row.grade == null ? "—" : <Grade value={row.grade} />}
+                      {row.grade == null ? "—" : <Grade value={row.grade} scale={10} />}
                     </span>
                   </button>
                   {reference && row.id === selected?.id && (

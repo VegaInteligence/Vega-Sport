@@ -320,6 +320,7 @@ function MatchPlayer({ row, rank, grade }) {
       {displayGrade != null && (
         <Grade
           value={displayGrade}
+          scale={10}
           title={
             grade
               ? grade.rank != null

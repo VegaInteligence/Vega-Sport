@@ -106,7 +106,7 @@ function ClubDepth({ club, result, profile }) {
             <tr>
               <th><Term label="Joueur">{t("home.colPlayer")}</Term></th>
               <th className={s.num}><Term label="Minutes">{t("report.minutes")}</Term></th>
-              <th className={s.num}><Term label="Indice Vega">{td("player.tile.vegaIndex")}</Term></th>
+              <th className={s.num}><Term label="Score Vega">{td("player.tile.vegaIndex")}</Term></th>
               <th className={s.num}><Term label="Écart">{td("player.form.colDelta")}</Term></th>
             </tr>
           </thead>

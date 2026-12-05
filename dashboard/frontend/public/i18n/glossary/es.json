@@ -269,6 +269,23 @@
     "zones d'activité": "Zonas del campo donde el equipo o jugador tocó el balón.",
     "tacles + interc.": "Entradas e intercepciones reunidas.",
     "elo": "Fuerza del club: sube al ganar a rivales más fuertes y baja en caso contrario.",
-    "niveau du championnat": "Fuerza media de los clubes de la liga en una escala común."
-  }
+    "niveau du championnat": "Fuerza media de los clubes de la liga en una escala común.",
+    "note /10": "Nota del partido sobre 10: evalúa el rendimiento en un encuentro respecto a su puesto (5,0 es un partido habitual).",
+    "note / match": "Media de las notas por partido del jugador sobre 10 en el periodo seleccionado.",
+    "note du match": "Nota del partido sobre 10 respecto al puesto (5,0 es un partido habitual).",
+    "score vega": "Nivel global del jugador sobre 100: combina su rendimiento en el campo y el nivel de las competiciones.",
+    "force club": "Nivel global del club sobre 100 derivado de la clasificación Elo de partidos oficiales.",
+    "profil tactique": "Perfil descriptivo del club en percentiles por fase de juego frente al grupo de referencia.",
+    "profil par rôle": "Posicionamiento descriptivo del jugador en percentiles en los ejes clave de su rol."
+  },
+  "note vega": "Nota media sobre 10 en los partidos de la temporada (20 minutos o más): 5,0 es un partido medio.",
+  "note": "Nota del partido sobre 10: 5,0 es una actuación media.",
+  "note vega du match": "Nota del partido sobre 10: 5,0 es una actuación media.",
+  "note /10": "Nota del partido sobre 10: 5,0 es una actuación media.",
+  "note / match": "Nota media sobre 10 en los partidos evaluados de la temporada (20 minutos o más).",
+  "indice vega": "Score Vega sobre 100: aportación ajustada al nivel de la liga; 100 es el mejor de la temporada.",
+  "niveau actuel": "Score Vega sobre 100 de la temporada: aportación ajustada al nivel de la liga.",
+  "indice / 100": "Score Vega sobre 100.",
+  "contribution": "Aporte de este partido a su Score Vega.",
+  "profil tactique": "Percentiles del club por fase de juego frente a su grupo de referencia."
 }

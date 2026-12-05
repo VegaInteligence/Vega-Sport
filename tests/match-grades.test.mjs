@@ -63,8 +63,8 @@ test("a match's grades by player, the ones shown only, with their rank in the ma
     ],
   });
   assert.deepEqual([...grades.keys()], ["p_aaaab1", "p_aaaab4"]);
-  assert.equal(gradeTitle(grades.get("p_aaaab1")), "Note Vega du match sur 100 · 1er du match");
-  assert.equal(gradeTitle(grades.get("p_aaaab4")), "Note Vega du match sur 100 · 2e du match");
+  assert.equal(gradeTitle(grades.get("p_aaaab1")), "Note du match sur 10 · 1er du match");
+  assert.equal(gradeTitle(grades.get("p_aaaab4")), "Note du match sur 10 · 2e du match");
   assert.equal(gradesOf(null).size, 0);
 });
 

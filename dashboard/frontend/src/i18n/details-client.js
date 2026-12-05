@@ -125,6 +125,7 @@ const MATCH_STAT_T_KEYS = Object.freeze({
   Récupérations: "metrics.recoveries",
   Min: "report.minShort",
   "Note Vega": "common.vegaGrade",
+  "Note /10": "common.matchGrade",
   B: "report.goalsShort",
   PD: "report.assistsShort",
   "Tirs (cadrés)": "home.shotsOnTargetPair",

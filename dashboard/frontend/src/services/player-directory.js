@@ -17,7 +17,7 @@ import { playerSearchAliases } from "./player-aliases.js";
 export const DIRECTORY_FIELDS = [
   ["matches", "Matchs"],
   ["minutes", "Min. moy."],
-  ["grade", "Note Vega"],
+  ["grade", "Note /10"],
   ["goals", "Buts"],
   ["assists", "PD"],
   ["xg", "xG"],

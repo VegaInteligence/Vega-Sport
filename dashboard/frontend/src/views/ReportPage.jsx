@@ -6,7 +6,7 @@ import Layout from "../components/Layout.jsx";
 import { Card, Grade, Segments, Skeleton } from "../components/UI.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { number } from "../services/format.js";
-import { matchGradeForDisplay } from "../services/grades.js";
+import { matchGrade10, matchGradeForDisplay } from "../services/grades.js";
 import { useResource } from "../services/resources.js";
 import {
   reportImageUrl,
@@ -268,7 +268,7 @@ function PlayerTechnical({ r }) {
               tr("report.seasonGrade"),
               s.grade == null
                 ? "—"
-                : tr("report.seasonGradeLine", { grade: fmt(s.grade), graded: s.graded }),
+                : tr("report.seasonGradeLine", { grade: fmt(matchGrade10(s.grade), 1), graded: s.graded }),
             ],
           ]}
         />
@@ -346,7 +346,7 @@ function PlayerTechnical({ r }) {
               `${a.home ? "" : "@ "}${a.opponent || "?"}`,
               a.score || "—",
               a.minutes,
-              a.grade == null ? "—" : <Grade value={a.grade} />,
+              a.grade == null ? "—" : <Grade value={a.grade} scale={10} />,
               a.goals,
               a.assists,
               fmt(a.xg, 2),
@@ -460,7 +460,7 @@ function ClubTechnical({ r }) {
             p.name || "—",
             p.matches,
             fmt(p.minutes),
-            p.grade == null ? "—" : <Grade value={p.grade} />,
+            p.grade == null ? "—" : <Grade value={p.grade} scale={10} />,
             p.goals,
             p.assists,
             fmt(p.xg, 2),
@@ -577,7 +577,7 @@ function MatchTechnical({ r }) {
             p.minutes,
             p.goals,
             p.assists,
-            p.grade == null ? "—" : <Grade value={matchGradeForDisplay(p)} />,
+            p.grade == null ? "—" : <Grade value={matchGradeForDisplay(p)} scale={10} />,
           ])}
         />
       </Card>

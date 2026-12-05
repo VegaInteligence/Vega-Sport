@@ -63,6 +63,7 @@ test("FE-1 StyleSpectrum flips left/right endpoint labels on inverted axes (PPDA
     "./PlayerScoutCharts.jsx": { PercentileBar: () => null, toneVar: () => "" },
     "./RankingDialog.jsx": { RankingTrigger: ({ children }) => children },
     "./UI.jsx": { Skeleton: () => null, Media: () => null },
+    "../services/grades.js": await import("../dashboard/frontend/src/services/grades.js"),
     "../hooks/FootballContext.jsx": { useFootball: () => ({ href: (u) => u }) },
     "../services/club-scout.js": {
       METRICS: {

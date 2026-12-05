@@ -126,7 +126,7 @@ export default function LeagueRoundCards({ competition, season, onAllPlayers, en
                     </small>
                   </span>
                 </Link>
-                <Grade value={p.grade} title={td("comp.round.seasonGradeTitle")} />
+                <Grade value={p.grade} scale={10} title={td("comp.round.seasonGradeTitle")} />
               </li>
             ))}
           </ol>
@@ -163,7 +163,7 @@ export default function LeagueRoundCards({ competition, season, onAllPlayers, en
                         </span>
                       )}
                       <Media name={p.name} url={p.imageUrl} className="player-avatar" />
-                      <Grade value={p.grade} title={td("comp.round.matchGradeTitle")} />
+                      <Grade value={p.grade} scale={10} title={td("comp.round.matchGradeTitle")} />
                     </span>
                     <span className="team-pitch-name">{shortName(p.name)}</span>
                   </Link>

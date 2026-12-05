@@ -26,6 +26,7 @@ import { AsyncState, Media } from "./UI.jsx";
 import NationalFlag from "./NationalFlag.jsx";
 import PlayerMarketValueCard from "./PlayerMarketValueCard.jsx";
 import { PlayerInjuries, VegaIndexHistory } from "./PlayerCareerCards.jsx";
+import { matchGrade10 } from "../services/grades.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { localizeCountry } from "../i18n/countries.js";
 import {
@@ -190,7 +191,7 @@ export default function PlayerScoutCareer({
                         <th className={s.num}><Term label="Min">{td("player.games.colMin")}</Term></th>
                         <th className={s.num}><Term label="Buts">{t("home.goals")}</Term></th>
                         <th className={s.num}><Term label="PD">{td("player.games.colAst")}</Term></th>
-                        <th className={s.num}><Term label="Note Vega">{t("common.vegaGrade")}</Term></th>
+                        <th className={s.num}><Term label="Note /10">{t("common.matchGrade")}</Term></th>
                       </tr>
                     </thead>
                     <tbody>
@@ -250,7 +251,7 @@ export default function PlayerScoutCareer({
                             <td className={s.num}>
                               {row.profile.grade == null
                                 ? "—"
-                                : formatLocalizedNumber(row.profile.grade, 0, locale)}
+                                : formatLocalizedNumber(matchGrade10(row.profile.grade), 1, locale)}
                             </td>
                           </tr>
                         );

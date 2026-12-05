@@ -77,6 +77,7 @@ const common = {
   "../services/club-supported.js": supported,
   // The checked image resolver (the real module): Picture goes through it (FAILURE_MODES.md §22).
   "../services/format.js": await import("../dashboard/frontend/src/services/format.js"),
+  "../services/grades.js": await import("../dashboard/frontend/src/services/grades.js"),
 };
 const ui = await load("ClubScoutUI.jsx", {
   ...common,
@@ -215,6 +216,7 @@ const tabStubs = {
   "./PointsRace.jsx": { PointsRaceLines: () => null, PointsPerMatch: () => null },
   "../services/profile-blocks.js": { euros: () => "", readDay: () => "", useClubSquad: () => null, weightedAge: () => null },
   "../services/resources.js": { json: async () => ({}), useResource: () => ({}) },
+  "../services/power-ranking.js": { useClubRanking: () => ({ status: "idle", value: null }) },
   "./ClubInformation.jsx": { __esModule: true, default: () => null },
   "./TeamHero.jsx": { __esModule: true, default: () => null },
   "./PlayerScoutCharts.jsx": { PercentilePizza: () => null },

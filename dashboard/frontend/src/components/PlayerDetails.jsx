@@ -4,7 +4,7 @@ import Icon from "./Icon.jsx";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { isNumber } from "../services/format.js";
 import { Modal, Media, Segments, Skeleton } from "./UI.jsx";
-import { GRADE_HIGH, GRADE_LOW } from "../services/grades.js";
+import { GRADE_HIGH, GRADE_LOW, matchGrade10 } from "../services/grades.js";
 import PlayerData from "./PlayerData.jsx";
 import MessiGoats from "./MessiGoats.jsx";
 import {
@@ -35,7 +35,7 @@ const onMatchPage = (matchId) =>
   new URLSearchParams(window.location.search).get("id") === matchId;
 export const metrics = [
   ["minutes", "Minutes"],
-  ["grade", "Note Vega"],
+  ["grade", "Note /10"],
   ["goals", "Buts"],
   ["assists", "Passes décisives"],
   ["xg", "xG"],
@@ -56,7 +56,7 @@ const PROFILE_LABEL_TO_KEY = Object.fromEntries(
 );
 function localizeProfileMetric(key, fallback, t, td, short = false) {
   if (key === "minutes") return t("report.minutes");
-  if (key === "grade") return t("common.vegaGrade");
+  if (key === "grade") return t("common.matchGrade");
   if (key === "xg") return short ? td("player.metricShort.xg") : td("player.metricShort.xgFull");
   if (key === "xa") return short ? td("player.metricShort.xa") : td("player.metricShort.xaFull");
   if (key === "duelRate") return td("player.metricShort.duelRateFull");
@@ -208,8 +208,8 @@ export function PlayerDialog() {
                 className={`pc-rating${row.grade >= GRADE_HIGH ? " is-high" : row.grade < GRADE_LOW ? " is-low" : ""}`}
                 title={td("player.dialog.gradeTitle")}
               >
-                <strong>{formatLocalizedNumber(row.grade, 0, locale)}</strong>
-                <span>{t("common.vegaGrade")}</span>
+                <strong>{formatLocalizedNumber(matchGrade10(row.grade), 1, locale)}</strong>
+                <span>{t("common.matchGrade")}</span>
                 {rank && rank.total > 1 && (
                   <small>
                     {rank.rank === 1

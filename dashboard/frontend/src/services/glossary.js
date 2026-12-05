@@ -14,9 +14,9 @@ const TERMS = {
   "min. par but ou pd": "Minutes jouées en moyenne pour chaque but ou passe décisive : plus c'est bas, plus il est décisif.",
   "moyenne des centiles": "Moyenne de ses centiles sur les statistiques comparées.",
   "b · pd": "Buts marqués et passes décisives.",
-  "note vega": "Note sur 100 de ses matchs de la saison (ceux de 20 minutes ou plus) : 50 est un match ordinaire.",
-  "note": "Note sur 100 du match : 50 est un match ordinaire.",
-  "note vega du match": "Note sur 100 de son match : 50 est un match ordinaire.",
+  "note vega": "Note moyenne sur 10 sur ses matchs de la saison (20 minutes ou plus) : 5,0 correspond à un match ordinaire.",
+  "note": "Note sur 10 du match : 5,0 correspond à un match ordinaire.",
+  "note vega du match": "Note sur 10 de son match : 5,0 correspond à un match ordinaire.",
   "tirs (cadrés)": "Tirs tentés, et entre parenthèses ceux qui étaient cadrés.",
   "touches": "Ballons touchés.",
   "cadrés": "Tirs qui allaient au but (arrêtés ou marqués).",
@@ -287,6 +287,13 @@ const TERMS = {
   /* --------------------------------------------------------- rankings */
   "elo": "Force du club : elle monte quand il bat plus fort que lui et baisse dans le cas contraire.",
   "niveau du championnat": "Force moyenne des clubs du championnat sur une échelle commune à tous les championnats.",
+  "note /10": "Note sur 10 du match : 5,0 correspond à un match ordinaire.",
+  "note / match": "Note moyenne sur 10 sur ses matchs notés de la saison (20 minutes ou plus).",
+  "note du match": "Note du match sur 10 par rapport au poste (5,0 est un match ordinaire).",
+  "score vega": "Niveau global du joueur sur 100 : combine sa production sur le terrain et le niveau des compétitions disputées.",
+  "force club": "Niveau global du club sur 100 issu du classement Elo des rencontres officielles.",
+  "profil tactique": "Centiles du club par phase de jeu comparés à son référentiel.",
+  "profil par rôle": "Positionnement descriptif du joueur en centiles sur les grands axes de son rôle.",
 };
 
 const SUFFIXES = [

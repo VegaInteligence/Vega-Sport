@@ -6,7 +6,7 @@ import { useResearch } from "../hooks/ResearchContext.jsx";
 import { playerSelection } from "../services/research-storage.js";
 import { SCOUT_METRICS } from "../services/scouting.js";
 import { number } from "../services/format.js";
-import { Card, Empty, Media, Pager, Grade, Segments, Skeleton } from "./UI.jsx";
+import { Card, Empty, Media, Pager, Grade, MatchGrade, Segments, Skeleton } from "./UI.jsx";
 import SelectPill from "./SelectPill.jsx";
 import { FORM_FILTERS, formFilter } from "../services/player-form.js";
 const PlayerFormTrends = lazy(() => import("./PlayerFormTrends.jsx"));
@@ -25,7 +25,7 @@ const LABEL_KEYS = {
   matches: "ranking.matches",
   minutes: "players.colAvgMin",
   score: "players.colVegaScore",
-  grade: "common.vegaGrade",
+  grade: "common.matchGrade",
   finishingDelta: "players.colFinishingDelta",
 };
 function translatedKey(t, prefix, key, fallback) {
@@ -283,7 +283,7 @@ export default function PlayerDirectory({
                             row.grade == null ? (
                               "—"
                             ) : (
-                              <Grade
+                              <MatchGrade
                                 value={row.grade}
                                 title={t("players.gradeTitle")}
                               />
