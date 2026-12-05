@@ -13,51 +13,20 @@ import unicodedata
 import psycopg
 from psycopg import sql
 
-from ..sources import normalize
+from ..sources import alias_seed, normalize
 from ..sources.curated import CLUB_ALIASES
 from ..sources.identity import NATION_SPELLINGS, club_parts
-from .catalog import competition_meta, normalize_country_code, parse_date, resolve_season_id, safe_int, safe_real, safe_smallint, safe_str
+from .catalog import COMPETITIONS, competition_meta, normalize_country_code, parse_date, resolve_season_id, safe_int, safe_real, safe_smallint, safe_str
 
-# Bidirectional normalized alias lookup built from curated.CLUB_ALIASES + identity.NATION_SPELLINGS
+# Bidirectional normalized alias lookup built from the unified legacy seed (`data/team_aliases_seed.json`).
+# At runtime, `core.entity_names` (including `kind='historical'` and `kind='alias'`) is also loaded from DB
+# so newly renamed clubs / aliases work immediately without editing code or JSON.
 _ALIAS_GROUPS: dict[str, set[str]] = defaultdict(set)
-for _src, _dst in (*CLUB_ALIASES.items(), *NATION_SPELLINGS.items()):
+for _src, _dst in (*CLUB_ALIASES.items(), *NATION_SPELLINGS.items(), *alias_seed.pairs("opta_pitchapi_aliases")):
     _a, _b = normalize(_src), normalize(_dst)
     if _a and _b:
         _ALIAS_GROUPS[_a].add(_b)
         _ALIAS_GROUPS[_b].add(_a)
-
-# Extra high-frequency Opta <-> PitchAPI aliases
-for _src, _dst in (
-    ("Paris Saint-Germain", "PSG"),
-    ("Paris Saint Germain", "PSG"),
-    ("AS Roma", "Roma"),
-    ("Inter Milan", "Internazionale"),
-    ("Inter", "Internazionale"),
-    ("AC Milan", "Milan"),
-    ("Bayern Munich", "FC Bayern München"),
-    ("Bayern München", "Bayern Munich"),
-    ("RB Leipzig", "RasenBallsport Leipzig"),
-    ("Atlético Madrid", "Atletico de Madrid"),
-    ("Atletico Madrid", "Atlético de Madrid"),
-    ("Tottenham Hotspur", "Tottenham"),
-    ("Wolverhampton Wanderers", "Wolves"),
-    ("Brighton & Hove Albion", "Brighton"),
-    ("Newcastle United", "Newcastle"),
-    ("West Ham United", "West Ham"),
-    ("Nottingham Forest", "Nottm Forest"),
-    ("Manchester United", "Man Utd"),
-    ("Manchester City", "Man City"),
-    ("Olympique de Marseille", "Marseille"),
-    ("Olympique Lyonnais", "Lyon"),
-    ("AS Monaco", "Monaco"),
-    ("LOSC Lille", "Lille"),
-    ("Stade Rennais", "Rennes"),
-    ("RC Lens", "Lens"),
-    ("OGC Nice", "Nice"),
-):
-    _a, _b = normalize(_src), normalize(_dst)
-    _ALIAS_GROUPS[_a].add(_b)
-    _ALIAS_GROUPS[_b].add(_a)
 
 
 _PRE_TRANSLITERATE = str.maketrans({
@@ -405,70 +374,41 @@ def _record_ignored(
         (entity_type, provider, provider_key, provider_name or provider_key, context, sorted(set(candidates)), reason),
     )
 
-# Curated Opta team keys (PN-34): D1/D2/D3 + UEFA/CONMEBOL/AFC/CAF clubs quarantined due to pre-existing
-# duplicate archive/cup rows in core.teams. Linked to their best unused country-consistent PitchAPI candidate
-# (or created cleanly if no candidate matches the confederation/country).
-CURATED_LINK_TEAM_KEYS = frozenset({
-    "18a3r3xjq2heoy0u127k92ab5",  # Hallescher FC (GER 3. Liga 2021-24 / DFB_Pokal)
-    "19auwjswq9camwpb4u14a6tp5",  # Daegu FC (KOR K League 1 / AFC CL)
-    "1eqgbl6a2ulf74tjbscpo7h6f",  # CD Feirense (POR Liga 2)
-    "1gkmmt6vryzguvjg7tz5bkcto",  # Al Sha'ab Hadhramaut Mukalla (Gulf CL)
-    "1gurvegli2702alzniefj6e0t",  # First Vienna FC 1894 (AUT 2. Liga)
-    "1t7vfr81hfyk415nsq4z2jkiw",  # GVVV (NED Tweede Divisie D3)
-    "21z0usjfz2afquuoxqqdr2gz0",  # Panthrakikos FC (GRE D3 / Greek Cup)
-    "24dycce6ae93jm1a6amot6cv2",  # Xanthi FC (GRE D2/D3 / Greek Cup)
-    "26v2qpjhchmz068uykg9al4f6",  # CA Boston River (URU D1 / Libertadores)
-    "2ac6xqfb366lxbahotwd3e3u6",  # Hércules CF (ESP Primera RFEF D3)
-    "37k9jifjhdcnb31yzzkmo7uhg",  # Libertad Fútbol Club (ECU D1 / Sudamericana)
-    "3fop1w4uj3bxr7foyir3tn3j6",  # SV Spakenburg (NED Tweede Divisie D3)
-    "3huujbewxi3af19b6vv5ijtas",  # FC Lusitânia de Lourosa (POR Liga 2/3)
-    "4dkougngrd8mpvfb1cr9mdb1p",  # Incheon United FC (KOR K League 1 / AFC CL)
-    "4dw8dzn84th60bowseas15qfo",  # Al Hilal FC (CAF Confed)
-    "4k36vwyt7jeumyfrpoalembdt",  # Raith Rovers FC (SCO Championship D2)
-    "4px9dur1rd4l660rv3ro7m6l6",  # NK Maribor (SVN D1 / UEL / UECL)
-    "4qpz7bpkplhwhet7z704mcbxg",  # Panionios FC (GRE Super League 2)
-    "5h4rnp2esggfyybvay8y0g8rg",  # Cove Rangers FC (SCO League One D3)
-    "5xn6qbeq9jbmkgfk2zphzwhzp",  # ASK Voitsberg (AUT 2. Liga)
-    "5z4worzp3ahwy7w7o6q0z3fk",   # spusu SKN St. Pölten (AUT 2. Liga)
-    "60gjrw8umdjqn8tp31d1nfwye",  # AC Perugia Calcio (ITA Serie C D3)
-    "69zo23fch5gs3engsrhq24yme",  # Queen's Park FC (SCO Championship D2)
-    "6co245hvi01aei4mz0f6f5qw5",  # FC Koper (SVN D1 / UECL)
-    "6d8c52xo8y4gbjuc381fda085",  # Al Hilal SC (CAF CL / Confed)
-    "6f0nv19nuoin8pxfbuxif5hci",  # Caernarfon Town FC (WAL D1 / UECL)
-    "7h7fqxh99usu5e961lp7e9ys0",  # CD Magallanes (CHI / Libertadores)
-    "7owtsl6rlpitz290bh725b8th",  # Airdrieonians FC (SCO Championship D2)
-    "7wmoofgmdh15v3hakw2oocw7o",  # NEC FC (UGA D1 / CAF Confed)
-    "8wcbo8lv6tm0yvv7sa0do4ojb",  # CA Peñarol (URU D1 / Libertadores)
-    "9736jslztwc016ke50bzld3n5",  # Van Spor FK (TUR 1./2. Lig)
-    "9b2huwrza7h693itw8cf17hr7",  # Schwarz-Weiß Bregenz (AUT 2. Liga)
-    "9dw8ynebxu38mp1ad0m1pwg52",  # Stenhousemuir FC (SCO League One D3)
-    "9kji8qe24e7yevgp2kpcfp4km",  # Arbroath FC (SCO D2/D3)
-    "a9io8h96ezoam16femvkqsdci",  # SV Austria Salzburg (AUT 2. Liga / D3)
-    "aebm5g2ss8l4r09xu95hpwtwo",  # Fehérvár FC (HUN NB I / UECL)
-    "am4vmfn149i9hk2jku3cesy0j",  # FC Vorskla Poltava (UKR Premier League)
-    "b9je2kl3qavsa5k8fmb4qgb8x",  # Greenock Morton FC (SCO Championship D2)
-    "bj3s1qcluvw7exjx5ha4epj6s",  # AEL Limassol (CYP First Division)
-    "bp2ulamts479kyvoc1ksuxkcw",  # Montrose FC (SCO League One D3)
-    "c9hjusvlmejkki3vgutrja2rh",  # Al Arabi SC (AFC CL / Gulf CL)
-    "caghidiok1z6ksd3iym8feghw",  # Barakaldo CF (ESP Primera RFEF D3)
-    "cetdd6dn1sork72x4l2enu5kv",  # Peterhead FC (SCO League One D3)
-    "cfzisyjd68ij8s4zjgj79z7sx",  # FK Aktobe (KAZ Premier / UEL / UECL)
-    "cud4wllxnak5zcd7oei6xrj25",  # CD Trofense (POR Liga 3)
-    "cxurxrgv6ybpkp39a53e692kb",  # SV Licht-Loidl Lafnitz (AUT 2. Liga)
-    "d2im10yhwv15k8322rvfpqwun",  # Queen of the South FC (SCO League One D3)
-    "d8yo08wsbyak6n04xf75jlxoh",  # Calcio Catania (ITA Serie C D3)
-    "dh7jihvlut8pzjo3x32u0qfut",  # Diables Noirs (CGO D1 / CAF Confed)
-    "dozumun3c1iyou6uruj9e8ei6",  # Penybont FC (WAL D1 / UECL)
-    "dse1tfjrdzsckmtz1qpzlbaxi",  # Varzim SC (POR Liga 3)
-    "dt1p3v926refyx025719o2pc2",  # FK BATE Borisov (BLR D1 / UCL / UEL / UECL)
-    "duykkqn0ga5fcpx7d1bdpdw7a",  # Cliftonville FC (NIR D1 / UECL)
-    "f1h34qp5zbfl489q8vnkhiq9s",  # Esbjerg fB (DEN 1. Division D2)
-})
+_CONTINENTAL_CLUB_EXACT = frozenset({"UCL", "UEL", "Conference_League", "Club_World_Cup"})
+_NAT_COMP_EXACT = _CONTINENTAL_INTL_EXACT - _CONTINENTAL_CLUB_EXACT
+_CONTINENTAL_CLUB_PREFIXES = ("UEFA_", "CAF_", "AFC_", "CONMEBOL_", "CONCACAF_", "Concacaf_", "Gulf_")
+_PRO_WOMENS_LEAGUES = frozenset({"WSL", "NWSL", "Liga_F", "Arkema", "Frauen_Bundesliga", "Serie_A_Femminile"})
+_LOWER_DIV_COMP_RE = re.compile(
+    r"(?:league_?two|regionalliga|oberliga|serie_?d|tercera|segunda_?rfef|national_?league|national_?[23]|division_?[4-9]|non_?league|amateur)",
+    re.IGNORECASE,
+)
+_PRO_LEAGUE_SLUG_RE = re.compile(
+    r"(?:premier|super|liga|ligue|bundesliga|serie_[abc]|division_[123ab]|first_division|second_division|championship|eredivisie|ekstraklasa|pro_league|challenger|1_lig|2_lig|nb_i|primeira|allsvenskan|eliteserien|superliga|a_league|j_?league|k_?league|mls|brasileirao)",
+    re.IGNORECASE,
+)
 
-# Distinct teams that must NEVER merge into a men's namesake candidate.
-CURATED_CREATE_TEAM_KEYS = frozenset({
-    "7kt37xy93vjy6wac8vq6fqz3g",  # Everton FC (Women's Super League)
-})
+
+def _is_pro_or_continental_club_comp(comp: str) -> bool:
+    """Return True if `comp` is a continental club competition, pro women's league, or D1-D3 club league (PN-106, P1-7, P2-5)."""
+    if not comp or _is_domestic_cup_comp(comp) or comp in _NAT_COMP_EXACT:
+        return False
+    if comp in COMPETITIONS:
+        _, _, kind, tier, _, is_nat, _ = COMPETITIONS[comp]
+        if is_nat:
+            return False
+        if kind == "league":
+            return tier is not None and tier <= 3
+        return comp in _CONTINENTAL_CLUB_EXACT or comp.startswith(_CONTINENTAL_CLUB_PREFIXES)
+    if comp in _PRO_WOMENS_LEAGUES or comp in _CONTINENTAL_CLUB_EXACT:
+        return True
+    _, _, kind, _, _, is_nat, _ = competition_meta(comp)
+    if is_nat:
+        return False
+    if comp.startswith(_CONTINENTAL_CLUB_PREFIXES):
+        return True
+    if _LOWER_DIV_COMP_RE.search(comp):
+        return False
+    return kind == "league" and bool(_PRO_LEAGUE_SLUG_RE.search(comp))
 
 
 def _parse_review_context(context: str | None) -> tuple[set[str], str | None]:
@@ -514,6 +454,7 @@ def resolve_pending_team_reviews(conn, *, provider: str = "opta", resolved_by: s
     all_cand_ids = sorted({cid for _rid, _pk, _pn, cands, _ctx in rows for cid in (cands or ())})
     team_meta: dict[int, tuple[str | None, str | None, bool]] = {}
     match_counts: Counter = Counter()
+    tier3_cand_ids: set[int] = set()
     if all_cand_ids:
         for tid, tname, tcountry, tnat in conn.execute(
             "SELECT id, name, country_code, coalesce(is_national, false) FROM core.teams WHERE id = ANY(%s) AND merged_into IS NULL",
@@ -529,6 +470,41 @@ def resolve_pending_team_reviews(conn, *, provider: str = "opta", resolved_by: s
             (all_cand_ids, all_cand_ids),
         ):
             match_counts[tid] = cnt
+        tier3_cand_ids = {
+            r[0]
+            for r in conn.execute(
+                """SELECT DISTINCT tid FROM (
+                     SELECT m.home_team_id AS tid FROM core.matches m
+                     JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
+                     JOIN core.competitions c ON c.id = cs.competition_id
+                     WHERE m.season_id >= 2021 AND m.home_team_id = ANY(%s)
+                       AND (
+                         (coalesce(c.kind::text, 'league') <> 'cup' AND coalesce(c.tier, 99) <= 3)
+                         OR c.country_code IS NULL
+                         OR EXISTS (
+                           SELECT 1 FROM core.provider_ids pc
+                           WHERE pc.entity_type = 'competition' AND pc.provider = 'pitchapi'
+                             AND pc.entity_id = c.id AND pc.is_current
+                         )
+                       )
+                     UNION
+                     SELECT m.away_team_id AS tid FROM core.matches m
+                     JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
+                     JOIN core.competitions c ON c.id = cs.competition_id
+                     WHERE m.season_id >= 2021 AND m.away_team_id = ANY(%s)
+                       AND (
+                         (coalesce(c.kind::text, 'league') <> 'cup' AND coalesce(c.tier, 99) <= 3)
+                         OR c.country_code IS NULL
+                         OR EXISTS (
+                           SELECT 1 FROM core.provider_ids pc
+                           WHERE pc.entity_type = 'competition' AND pc.provider = 'pitchapi'
+                             AND pc.entity_id = c.id AND pc.is_current
+                         )
+                       )
+                   ) t""",
+                (all_cand_ids, all_cand_ids),
+            )
+        }
 
     stats = {"linked": 0, "created": 0, "ignored": 0, "applied": 0, "decisions": []}
     with conn.transaction():
@@ -537,9 +513,113 @@ def resolve_pending_team_reviews(conn, *, provider: str = "opta", resolved_by: s
             is_non_euro_comp = bool(comps) and all(
                 c.startswith(("CAF_", "AFC_", "CONMEBOL_", "Concacaf_", "CONCACAF_", "Gulf_", "NZ_")) for c in comps
             )
-            is_top10_youth = bool(_YOUTH_RESERVE_RE.search(pname or "")) and (country in _TOP10_EURO_COUNTRIES)
+            is_nat_comp = bool(comps) and all((c in _NAT_COMP_EXACT) or competition_meta(c)[5] for c in comps)
+            is_womens = _is_womens_only(comps) or bool(_WOMENS_NAME_RE.search(pname or ""))
+            is_top10_youth = (not is_nat_comp) and bool(_YOUTH_RESERVE_RE.search(pname or "")) and (country in _TOP10_EURO_COUNTRIES)
+            is_pro_or_continental = bool(comps) and (not is_nat_comp) and any(_is_pro_or_continental_club_comp(c) for c in comps)
+            is_domestic_cup = _is_domestic_cup_only(comps)
 
-            if pkey in CURATED_CREATE_TEAM_KEYS or is_top10_youth:
+            def _pick_candidates(*, require_national: bool = False, require_women: bool = False, require_tier3_or_pitch: bool = False) -> list[int]:
+                out_c = []
+                for cid in cands or ():
+                    if cid in used_opta or cid not in team_meta:
+                        continue
+                    _cname, ccountry, cnat = team_meta[cid]
+                    if require_national:
+                        if not cnat:
+                            continue
+                    else:
+                        if cnat:
+                            continue
+                        cand_w = bool(_WOMENS_NAME_RE.search(_cname or ""))
+                        if require_women != cand_w:
+                            continue
+                        if _is_youth_name(_cname):
+                            continue
+                    if country and ccountry and ccountry != country:
+                        continue
+                    if (not require_national) and is_non_euro_comp and ccountry in _EUROPEAN_COUNTRIES:
+                        continue
+                    if require_tier3_or_pitch and (cid not in tier3_cand_ids and cid not in pitch_bound):
+                        continue
+                    out_c.append(cid)
+                out_c.sort(key=lambda cid: (1 if cid in pitch_bound else 0, match_counts[cid], -cid), reverse=True)
+                return out_c
+
+            if is_nat_comp:
+                valid = _pick_candidates(require_national=True)
+                if valid:
+                    chosen = valid[0]
+                    used_opta.add(chosen)
+                    conn.execute(
+                        """UPDATE ops.identity_review
+                           SET status='linked', resolved_entity_id=%s, resolved_by=%s, resolved_at=now(), updated_at=now()
+                           WHERE id=%s""",
+                        (chosen, resolved_by, rid),
+                    )
+                    stats["linked"] += 1
+                    stats["decisions"].append({"id": rid, "name": pname, "action": "linked", "entity_id": chosen})
+                else:
+                    # R2-P2-3: Guard against pre-existing core.provider_ids before creating a new national team row
+                    existing_nat = conn.execute(
+                        "SELECT entity_id FROM core.provider_ids WHERE entity_type='team' AND provider=%s AND provider_key=%s",
+                        (provider, pkey),
+                    ).fetchone()
+                    if existing_nat:
+                        chosen = existing_nat[0]
+                        used_opta.add(chosen)
+                        conn.execute(
+                            """UPDATE ops.identity_review
+                               SET status='linked', resolved_entity_id=%s, resolved_by=%s, resolved_at=now(), updated_at=now()
+                               WHERE id=%s""",
+                            (chosen, resolved_by, rid),
+                        )
+                        stats["linked"] += 1
+                        stats["decisions"].append({"id": rid, "name": pname, "action": "linked", "entity_id": chosen})
+                    else:
+                        # Create national team explicitly with is_national=true so apply_resolved_reviews never spawns an unmarked club
+                        new_nat_id = conn.execute(
+                            "INSERT INTO core.teams(name, is_national) VALUES (%s, true) RETURNING id", (pname,)
+                        ).fetchone()[0]
+                        conn.execute(
+                            """UPDATE ops.identity_review
+                               SET status='created', resolved_entity_id=%s, resolved_by=%s, resolved_at=now(), updated_at=now()
+                               WHERE id=%s""",
+                            (new_nat_id, resolved_by, rid),
+                        )
+                        stats["created"] += 1
+                        stats["decisions"].append({"id": rid, "name": pname, "action": "created", "entity_id": new_nat_id})
+            elif is_womens:
+                valid_w = _pick_candidates(require_women=True)
+                if valid_w:
+                    chosen = valid_w[0]
+                    used_opta.add(chosen)
+                    conn.execute(
+                        """UPDATE ops.identity_review
+                           SET status='linked', resolved_entity_id=%s, resolved_by=%s, resolved_at=now(), updated_at=now()
+                           WHERE id=%s""",
+                        (chosen, resolved_by, rid),
+                    )
+                    stats["linked"] += 1
+                    stats["decisions"].append({"id": rid, "name": pname, "action": "linked", "entity_id": chosen})
+                elif is_pro_or_continental:
+                    conn.execute(
+                        """UPDATE ops.identity_review
+                           SET status='created', resolved_by=%s, resolved_at=now(), updated_at=now()
+                           WHERE id=%s""",
+                        (resolved_by, rid),
+                    )
+                    stats["created"] += 1
+                    stats["decisions"].append({"id": rid, "name": pname, "action": "created", "entity_id": None})
+                else:
+                    conn.execute(
+                        """UPDATE ops.identity_review
+                           SET status='ignored', resolved_by=%s, resolved_at=now(), updated_at=now()
+                           WHERE id=%s""",
+                        (resolved_by, rid),
+                    )
+                    stats["ignored"] += 1
+            elif is_top10_youth:
                 conn.execute(
                     """UPDATE ops.identity_review
                        SET status='created', resolved_by=%s, resolved_at=now(), updated_at=now()
@@ -548,21 +628,9 @@ def resolve_pending_team_reviews(conn, *, provider: str = "opta", resolved_by: s
                 )
                 stats["created"] += 1
                 stats["decisions"].append({"id": rid, "name": pname, "action": "created", "entity_id": None})
-            elif pkey in CURATED_LINK_TEAM_KEYS:
-                valid = []
-                for cid in cands or ():
-                    if cid in used_opta or cid not in team_meta:
-                        continue
-                    _cname, ccountry, cnat = team_meta[cid]
-                    if cnat:
-                        continue
-                    if country and ccountry and ccountry != country:
-                        continue
-                    if is_non_euro_comp and ccountry in _EUROPEAN_COUNTRIES:
-                        continue
-                    valid.append(cid)
+            elif is_pro_or_continental:
+                valid = _pick_candidates()
                 if valid:
-                    valid.sort(key=lambda cid: (1 if cid in pitch_bound else 0, match_counts[cid], -cid), reverse=True)
                     chosen = valid[0]
                     used_opta.add(chosen)
                     conn.execute(
@@ -582,6 +650,29 @@ def resolve_pending_team_reviews(conn, *, provider: str = "opta", resolved_by: s
                     )
                     stats["created"] += 1
                     stats["decisions"].append({"id": rid, "name": pname, "action": "created", "entity_id": None})
+            elif is_domestic_cup:
+                # P1-6: Domestic-cup-only D1-D3 / PitchAPI clubs link to their unused tier<=3/PitchAPI candidate;
+                # amateur D4+ cup clubs without a tier<=3/PitchAPI candidate are permanently ignored (never auto-created).
+                valid_t3 = _pick_candidates(require_tier3_or_pitch=True)
+                if valid_t3:
+                    chosen = valid_t3[0]
+                    used_opta.add(chosen)
+                    conn.execute(
+                        """UPDATE ops.identity_review
+                           SET status='linked', resolved_entity_id=%s, resolved_by=%s, resolved_at=now(), updated_at=now()
+                           WHERE id=%s""",
+                        (chosen, resolved_by, rid),
+                    )
+                    stats["linked"] += 1
+                    stats["decisions"].append({"id": rid, "name": pname, "action": "linked", "entity_id": chosen})
+                else:
+                    conn.execute(
+                        """UPDATE ops.identity_review
+                           SET status='ignored', resolved_by=%s, resolved_at=now(), updated_at=now()
+                           WHERE id=%s""",
+                        (resolved_by, rid),
+                    )
+                    stats["ignored"] += 1
             else:
                 conn.execute(
                     """UPDATE ops.identity_review
@@ -818,23 +909,39 @@ def reconcile_teams(
         apply_resolved_reviews(conn, "opta")
 
     quarantined_reep_tids = load_quarantined_reep_keys(conn, "team", "opta")
-    linked = dict(
-        conn.execute(
-            """SELECT p.provider_key, coalesce(t.merged_into, p.entity_id)
-               FROM core.provider_ids p
-               LEFT JOIN core.teams t ON t.id = p.entity_id
-               WHERE p.entity_type='team' AND p.provider='opta' AND p.is_current"""
-        ).fetchall()
-    )
-    for q_tid in quarantined_reep_tids:
-        linked.pop(q_tid, None)
+    merged_team_map = dict(conn.execute("SELECT id, merged_into FROM core.teams WHERE merged_into IS NOT NULL").fetchall())
+
+    def _active_team_root(tid: int) -> int:
+        seen: set[int] = set()
+        cur = tid
+        while cur in merged_team_map and cur not in seen:
+            seen.add(cur)
+            cur = merged_team_map[cur]
+        return cur
+
+    # Load BOTH current AND non-quarantined retired (is_current=false) Opta team keys (PN-105),
+    # ordered `is_current DESC, updated_at DESC` to match ingest._opta_team_map(), while scoping
+    # `used_vega_ids` to teams holding an active `is_current=true` Opta key.
+    linked: dict[str, int] = {}
+    used_vega_ids: set[int] = set()
+    for pkey, raw_tid, is_cur in conn.execute(
+        """SELECT provider_key, entity_id, is_current
+           FROM core.provider_ids
+           WHERE entity_type='team' AND provider='opta'
+           ORDER BY is_current DESC, updated_at DESC"""
+    ).fetchall():
+        if pkey in quarantined_reep_tids:
+            continue
+        root_tid = _active_team_root(raw_tid)
+        linked.setdefault(pkey, root_tid)
+        if is_cur:
+            used_vega_ids.add(root_tid)
     ignored_keys = {
         r[0]
         for r in conn.execute(
             "SELECT provider_key FROM ops.identity_review WHERE entity_type='team' AND provider='opta' AND status='ignored'"
         )
     }
-    used_vega_ids = set(linked.values())
 
     # Collect metadata & schedule observations per Opta team ID
     team_names: dict[str, Counter] = defaultdict(Counter)

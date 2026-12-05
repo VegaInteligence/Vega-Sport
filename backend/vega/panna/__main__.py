@@ -11,6 +11,7 @@ import time
 import psycopg
 
 from ..store import CONNECTION
+from .identity_cli import list_identity_reviews, manage_entity_alias, resolve_identity_review
 from .ingest import repair_opta_events, repair_shot_coords, repair_shot_situations
 from .ownership import (
     merge_reep_zero_fact_stubs,
@@ -143,6 +144,7 @@ def main(argv=None) -> int:
         "--mode",
         choices=(
             "sync", "backfill", "identity", "dry-run", "status", "review", "resolve-reviews",
+            "resolve-item", "entity-alias",
             "repair-duplicate-players", "repair-player-ownership", "repair-entities",
             "repair-incompatible-merges", "unmerge-false-positives",
             "repair-shot-coords", "repair-shot-situations", "repair-opta-events", "repair-phase3-cleanup",
@@ -172,8 +174,32 @@ def main(argv=None) -> int:
     parser.add_argument("--tm-max-players", type=int, default=2000, help="Daily cap on priority-9 staged reverse TM player profile reads")
     parser.add_argument("--tm-max-clubs", type=int, default=200, help="Daily cap on priority-9 staged reverse TM club reads")
     parser.add_argument("--only", action="append", default=None, help="Restrict to specific release tags, handlers, or asset names")
-    parser.add_argument("--force", action="store_true", help="Reprocess assets even if already marked ok")
-    parser.add_argument("--dry-run", action="store_true", help="Audit without writing (for repair-duplicate-players, reep-bridge, or sync)")
+    parser.add_argument("--force", action="store_true", help="Reprocess assets even if already marked ok (or override already-resolved review)")
+    parser.add_argument("--dry-run", action="store_true", help="Audit without writing (for repair-duplicate-players, reep-bridge, sync, resolve-item, or entity-alias)")
+    # Operator review buffer & entity-alias management flags (PN-104..PN-105)
+    parser.add_argument("--entity-type", choices=("team", "player", "match", "competition"), default=None, help="Entity type filter/target for review, resolve-item, or entity-alias")
+    parser.add_argument("--provider", default=None, help="Provider filter/target for review or resolve-item")
+    parser.add_argument("--provider-key", default=None, help="Provider key for resolve-item natural-key lookup")
+    parser.add_argument("--reason", default=None, help="Reason filter for review (supports trailing '*' prefix)")
+    parser.add_argument("--review-status", choices=("pending", "linked", "created", "ignored", "all"), default="pending", help="Status filter for --mode review")
+    parser.add_argument("--limit", type=int, default=200, help="Max rows returned by --mode review (1..1000)")
+    parser.add_argument("--review-id", type=int, default=None, help="ops.identity_review.id for --mode resolve-item")
+    parser.add_argument("--action", choices=("link", "create", "ignore"), default=None, help="Adjudication action for --mode resolve-item")
+    parser.add_argument("--target-id", type=int, default=None, help="Canonical Vega entity ID for --mode resolve-item or --mode entity-alias")
+    parser.add_argument("--resolved-by", default="manual", help="Operator label recorded in ops.identity_review.resolved_by")
+    parser.add_argument("--retire-old-key", action="store_true", help="Demote target's existing current provider key to is_current=false when linking")
+    parser.add_argument("--record-historical-name", action="store_true", help="Record review provider_name in core.entity_names(kind='historical') when linking")
+    parser.add_argument("--rename-to", default=None, help="New current name for --mode entity-alias (archives previous name as kind='historical')")
+    parser.add_argument("--add-name", action="append", default=None, help="Add an alias/historical/short/official name in core.entity_names (repeatable)")
+    parser.add_argument("--name-kind", action="append", choices=("official", "short", "alias", "historical", "source_spelling"), default=None, help="core.name_kind for --add-name (single value applies to all, or repeat once per --add-name)")
+    parser.add_argument("--valid-from", default=None, help="Optional ISO start date (YYYY-MM-DD) for historical name")
+    parser.add_argument("--valid-to", default=None, help="Optional ISO end date (YYYY-MM-DD) for historical name / rename")
+    parser.add_argument("--add-old-id", action="append", default=None, help="Attach retired provider key <provider>:<key> (is_current=false) (repeatable)")
+    parser.add_argument("--set-provider-id", action="append", default=None, help="Promote verified provider key <provider>:<key> as is_current=true (repeatable)")
+    parser.add_argument("--replace-wrong-key", action="append", default=None, help="Delete verified misassigned <provider>:<key> from target entity (repeatable)")
+    parser.add_argument("--reset-wikidata", action="store_true", help="Clear team founded_year & wikidata_fetched_at so Wikidata refreshes cleanly")
+    parser.add_argument("--quarantine-link", action="append", default=None, help="Quarantine <provider>:<key> in ops.provider_links and ops.reep_links (repeatable)")
+    parser.add_argument("--quarantine-reason", default=None, help="Lowercase snake_case reason (^[a-z_]{1,40}$) for --quarantine-link")
     args = parser.parse_args(argv)
 
     if args.latest and args.mode != "reep-audit":
@@ -211,15 +237,75 @@ def main(argv=None) -> int:
             return 0
 
         if args.mode == "review":
-            rows = conn.execute(
-                """SELECT id, entity_type::text, provider::text, provider_key, provider_name, candidate_entity_ids, reason, context
-                   FROM ops.identity_review WHERE status='pending' ORDER BY id LIMIT 200"""
-            ).fetchall()
-            print(json.dumps([
-                {"id": r[0], "entity_type": r[1], "provider": r[2], "provider_key": r[3],
-                 "provider_name": r[4], "candidates": r[5], "reason": r[6], "context": r[7]}
-                for r in rows
-            ], indent=2, default=str))
+            try:
+                summary = list_identity_reviews(
+                    conn,
+                    entity_type=args.entity_type,
+                    provider=args.provider,
+                    reason=args.reason,
+                    status=args.review_status,
+                    limit=args.limit,
+                )
+            except (ValueError, psycopg.Error) as exc:
+                print(str(exc), file=sys.stderr, flush=True)
+                print(json.dumps({"status": "error", "error": str(exc)}, indent=2))
+                return 1
+            print(json.dumps(summary, indent=2, default=str))
+            return 0
+
+        if args.mode == "resolve-item":
+            try:
+                if not args.action:
+                    raise ValueError("--mode resolve-item requires --action {link,create,ignore}")
+                summary = resolve_identity_review(
+                    conn,
+                    review_id=args.review_id,
+                    entity_type=args.entity_type,
+                    provider=args.provider,
+                    provider_key=args.provider_key,
+                    action=args.action,
+                    target_id=args.target_id,
+                    record_historical_name=args.record_historical_name,
+                    valid_from=args.valid_from,
+                    valid_to=args.valid_to,
+                    retire_old_key=args.retire_old_key,
+                    resolved_by=args.resolved_by,
+                    force=args.force,
+                    dry_run=args.dry_run,
+                )
+            except (ValueError, psycopg.Error) as exc:
+                print(str(exc), file=sys.stderr, flush=True)
+                print(json.dumps({"status": "error", "error": str(exc)}, indent=2))
+                return 1
+            print(json.dumps(summary, indent=2, default=str))
+            return 0
+
+        if args.mode == "entity-alias":
+            try:
+                if not args.entity_type or args.target_id is None:
+                    raise ValueError("--mode entity-alias requires --entity-type {team,player} and --target-id <id>")
+                summary = manage_entity_alias(
+                    conn,
+                    entity_type=args.entity_type,
+                    target_id=args.target_id,
+                    rename_to=args.rename_to,
+                    add_names=args.add_name or (),
+                    name_kinds=args.name_kind,
+                    valid_from=args.valid_from,
+                    valid_to=args.valid_to,
+                    add_old_ids=args.add_old_id or (),
+                    set_provider_ids=args.set_provider_id or (),
+                    replace_wrong_keys=args.replace_wrong_key or (),
+                    reset_wikidata=args.reset_wikidata,
+                    quarantine_links=args.quarantine_link or (),
+                    quarantine_reason=args.quarantine_reason,
+                    dry_run=args.dry_run,
+                )
+            except (ValueError, psycopg.Error) as exc:
+                print(str(exc), file=sys.stderr, flush=True)
+                print(json.dumps({"status": "error", "error": str(exc)}, indent=2))
+                return 1
+            print(json.dumps(summary, indent=2, default=str))
             return 0
 
         if args.mode == "resolve-reviews":
