@@ -27,6 +27,7 @@ class PannaFargateInfraTest(unittest.TestCase):
         self.assertIn("RequiresCompatibilities: [FARGATE]", task)
         self.assertIn("EphemeralStorage:", task)
         self.assertIn("EntryPoint: [python, -m, vega.panna]", task)
+        self.assertIn("Command: [--mode, sync, --with-reep, --scratch, /tmp/panna-scratch]", task)
         self.assertIn("V2_DATABASE_URL", task)
         self.assertIn("CollectUrlParameter", task)
         self.assertNotIn("S3", task)

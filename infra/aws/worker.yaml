@@ -453,7 +453,7 @@ Resources:
           Image: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/vega-v2-worker:${ImageTag}'
           Essential: true
           EntryPoint: [python, -m, vega.panna]
-          Command: [--mode, sync, --scratch, /tmp/panna-scratch]
+          Command: [--mode, sync, --with-reep, --scratch, /tmp/panna-scratch]
           StopTimeout: 60
           Environment:
             - {Name: V2_SECRETS_REVISION, Value: !Ref SecretsRevision}
