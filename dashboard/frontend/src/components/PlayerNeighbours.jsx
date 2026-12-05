@@ -17,7 +17,7 @@ export default function PlayerNeighbours({ id }) {
   const answer = usePlayerNeighbours(f.season, id);
   const rows = neighbourRows(answer);
   if (!rows.length) return null;
-  const rawById = new Map((answer?.neighbours || []).map((p) => [p.id, p]));
+  const rawById = new Map((answer?.similar || []).map((p) => [p.id, p]));
   return (
     <section className={s.card} aria-labelledby={heading}>
       <div className={s.cardHead}>

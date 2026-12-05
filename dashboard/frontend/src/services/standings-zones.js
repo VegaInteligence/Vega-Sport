@@ -42,11 +42,11 @@ export function europeanPlaces(rank, { eps = false } = {}) {
     rank <= 4 ? 4 : rank === 5 ? 3 : rank === 6 ? 2 : rank <= 10 ? 1 : 0;
   const qualifying =
     rank <= 4 ? 0 : rank <= 10 ? 1 : rank <= 15 ? 2 : rank <= 55 ? 1 : 0;
-  // The performance spot goes to the best-placed club not yet qualified.
+  // The performance spot goes to the best-placed club not yet qualified directly for CL,
+  // ahead of any CL qualifying slot (UEFA 2024–2027 access list).
   const places = [
-    ...Array(direct).fill("cl"),
+    ...Array(direct + (eps ? 1 : 0)).fill("cl"),
     ...Array(qualifying).fill("cl-q"),
-    ...(eps ? ["cl"] : []),
   ];
   // Europa League, then Conference League, by league position.
   if (rank <= 5) places.push("el", "ecl");

@@ -7,7 +7,7 @@
  */
 import { useResource, json } from "./resources.js";
 
-export function useBallonDorRanking(season) {
+export function useBallonDorRanking(season, enabled = true) {
   const resource = useResource(
     `power-ranking:players:${season || "none"}`,
     () =>
@@ -15,7 +15,7 @@ export function useBallonDorRanking(season) {
         .then((body) => body.rows || null)
         // A season without a published ranking yet (HTTP 404) has none.
         .catch((error) => (/\bHTTP 404\b/.test(error?.message || "") ? null : Promise.reject(error))),
-    Boolean(season),
+    Boolean(season) && enabled,
   );
   return resource.value ?? null;
 }

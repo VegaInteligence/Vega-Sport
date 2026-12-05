@@ -1,6 +1,7 @@
 /* A player's last matches for the bubble of « Compositions » before the kick-off (FAILURE_MODES § 71): his season
  * read over every club competition, the matches he played, and four figures chosen by his line. */
 import { compactGeneration } from "./compact-reads.js";
+import { weightedMeanGrade } from "./grades.js";
 import { shortCompetition } from "./home-insights.js";
 
 export const RECENT_MATCHES = 5;
@@ -184,12 +185,11 @@ export function recentForm(body, { playerId, matchId, positionId } = {}) {
     grade: has(a.grade) && a.minutes >= GRADE_MINUTES ? a.grade : null,
   }));
   const graded = matches.filter((m) => m.grade != null);
-  const weight = graded.reduce((sum, m) => sum + m.minutes, 0);
   return {
     line,
     matches,
     minutes: matches.reduce((sum, m) => sum + m.minutes, 0),
-    grade: weight ? graded.reduce((sum, m) => sum + m.grade * m.minutes, 0) / weight : null,
+    grade: weightedMeanGrade(graded, { minMinutes: GRADE_MINUTES, weighted: true }),
     tiles: matches.length ? tilesOf(line, matches) : [],
   };
 }

@@ -5,7 +5,7 @@
  * player (goals, cards, the minute he came on or went off, his Vega grade).
  */
 
-import { matchGradeForDisplay } from "./grades.js";
+import { GRADE_SEASON_MINUTES, matchGradeForDisplay } from "./grades.js";
 
 const num = (value) => {
   const n = typeof value === "number" ? value : Number.parseFloat(String(value ?? "").replace(",", "."));
@@ -25,10 +25,25 @@ export function teamStatsByPeriod(payload) {
 
 const CARD = { yellowcard: "yellow", secondyellow: "second", redcard: "red" };
 
-/** The match's cards in order: minute, side, player and kind (yellow, second yellow, red). */
+/** The match's cards in order: minute, side, player and kind (yellow, second yellow, red).
+ * Companion `redcard` rows emitted alongside a `secondyellow` for the same dismissal are deduplicated. */
 export function cardsOf(events, match) {
-  return (events || [])
-    .filter((e) => CARD[e.event_type])
+  const raw = (events || []).filter((e) => CARD[e.event_type]);
+  const secondByPlayer = new Set();
+  const secondBySlot = new Set();
+  for (const e of raw) {
+    if (CARD[e.event_type] !== "second") continue;
+    if (e.player?.id) secondByPlayer.add(e.player.id);
+    secondBySlot.add(`${e.team_id || ""}:${e.minute}:${e.minute_added ?? 0}`);
+  }
+  return raw
+    .filter((e) => {
+      if (CARD[e.event_type] !== "red") return true;
+      if (e.player?.id && secondByPlayer.has(e.player.id)) return false;
+      const slot = `${e.team_id || ""}:${e.minute}:${e.minute_added ?? 0}`;
+      if (!e.player?.id && secondBySlot.has(slot)) return false;
+      return true;
+    })
     .map((e) => ({
       minute: e.minute, added: e.minute_added ?? null, kind: CARD[e.event_type],
       side: e.team_id === match?.home?.id ? "home" : e.team_id === match?.away?.id ? "away" : null,
@@ -318,10 +333,13 @@ export function sortRows(rows, { key, direction }) {
   });
 }
 
-/** The best grade, and the most dangerous, present and solid players of the match. */
+/** The best grade (requiring GRADE_SEASON_MINUTES when available), and the most dangerous, present and solid players of the match. */
 export function leaders(rows) {
   const top = (key) => [...rows].filter((r) => r[key] != null).sort((a, b) => b[key] - a[key])[0] || null;
-  return { grade: top("grade"), threat: top("threat"), passes: top("passes"), duels: top("duelsWon") };
+  const graded = [...rows].filter((r) => r.grade != null);
+  const eligible = graded.filter((r) => r.minutes == null || r.minutes >= GRADE_SEASON_MINUTES);
+  const gradeLeader = (eligible.length ? eligible : graded).sort((a, b) => b.grade - a.grade)[0] || null;
+  return { grade: gradeLeader, threat: top("threat"), passes: top("passes"), duels: top("duelsWon") };
 }
 
 /* --------------------------------------------------------- team style */

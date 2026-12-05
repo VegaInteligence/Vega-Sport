@@ -404,25 +404,35 @@ export function RadarChart({ axes, series, size = 420, showValues = true }) {
             />
           );
         })}
-        {[...series].reverse().map((item) => (
-          <polygon
-            key={item.name}
-            points={axes
-              .map((axis, i) => point(i, item.values[axis.key] ?? 0).join(","))
-              .join(" ")}
-            fill={item.dashed ? "none" : item.color}
-            fillOpacity={item === main ? 0.16 : 0.06}
-            stroke={item.dashed ? "var(--muted)" : item.color}
-            strokeWidth="2"
-            strokeDasharray={item.dashed ? "5 4" : undefined}
-            strokeLinejoin="round"
-          />
-        ))}
+        {[...series].reverse().map((item) => {
+          const pts = axes
+            .map((axis, i) =>
+              Number.isFinite(item.values[axis.key])
+                ? point(i, item.values[axis.key]).join(",")
+                : null,
+            )
+            .filter(Boolean);
+          if (pts.length < 3) return null;
+          return (
+            <polygon
+              key={item.name}
+              points={pts.join(" ")}
+              fill={item.dashed ? "none" : item.color}
+              fillOpacity={item === main ? 0.16 : 0.06}
+              stroke={item.dashed ? "var(--muted)" : item.color}
+              strokeWidth="2"
+              strokeDasharray={item.dashed ? "5 4" : undefined}
+              strokeLinejoin="round"
+            />
+          );
+        })}
         {series
           .filter((item) => !item.dashed)
           .map((item) =>
             axes.map((axis, i) => {
-              const [x, y] = point(i, item.values[axis.key] ?? 0);
+              const v = item.values[axis.key];
+              if (!Number.isFinite(v)) return null;
+              const [x, y] = point(i, v);
               return (
                 <circle
                   key={`${item.name}-${axis.key}`}
@@ -465,7 +475,13 @@ export function RadarChart({ axes, series, size = 420, showValues = true }) {
                 angle={a}
                 lines={wrap(axis.label, 16)}
                 className={s.axisTextStrong}
-                extra={showValues && main ? `P${main.values[axis.key]}` : null}
+                extra={
+                  showValues && main
+                    ? Number.isFinite(main.values[axis.key])
+                      ? `P${main.values[axis.key]}`
+                      : "—"
+                    : null
+                }
               />
             </g>
           );

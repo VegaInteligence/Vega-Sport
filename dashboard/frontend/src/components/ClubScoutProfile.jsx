@@ -29,6 +29,7 @@ import {
   useSeasonCompetitions,
   useSeasonLeagues,
 } from "../services/club-scout.js";
+import { compareGaps } from "../services/club-supported.js";
 import {
   neighbourBrief,
   useClubNeighbours,
@@ -699,13 +700,10 @@ function ClubMenu({ dossier, value, onSelect, label }) {
   );
 }
 
-/** The three axes where each club leads the other by the most centiles. */
+/** The three axes where each club leads the other by the most centiles (measured on both sides). */
 function Gaps({ self, other }) {
   const { td } = useI18n();
-  const diffs = PERFORMANCE_KEYS.map((key) => ({
-    key,
-    diff: (self.centiles[key] ?? 0) - (other.centiles[key] ?? 0),
-  }));
+  const diffs = compareGaps(self, other, PERFORMANCE_KEYS);
   const side = (club, sign) =>
     diffs
       .filter((d) => d.diff * sign > 0)
@@ -799,23 +797,40 @@ function Comparison({ dossier, rival, onRival }) {
               text={td("club.compare.overlayText")}
             >
               <div className={s.radarBox}>
-                <RadarChart
-                  size={440}
-                  axes={PERFORMANCE_KEYS.map((key) => ({
-                    key,
-                    label: localizeClubMetricShortLabel(key, td, METRICS[key].label),
-                  }))}
-                  series={[self, other.self].map((club, i) => ({
-                    name: club.name,
-                    color: i ? "var(--mq-series-2)" : "var(--mq-series-1)",
-                    values: Object.fromEntries(
-                      PERFORMANCE_KEYS.map((key) => [
+                {(() => {
+                  const sharedKeys = PERFORMANCE_KEYS.filter(
+                    (key) =>
+                      Number.isFinite(self.centiles[key]) &&
+                      Number.isFinite(other.self.centiles[key]),
+                  );
+                  const radarKeys =
+                    sharedKeys.length >= 3 ? sharedKeys : PERFORMANCE_KEYS;
+                  return (
+                    <RadarChart
+                      size={440}
+                      axes={radarKeys.map((key) => ({
                         key,
-                        club.centiles[key] ?? 0,
-                      ]),
-                    ),
-                  }))}
-                />
+                        label: localizeClubMetricShortLabel(
+                          key,
+                          td,
+                          METRICS[key].label,
+                        ),
+                      }))}
+                      series={[self, other.self].map((club, i) => ({
+                        name: club.name,
+                        color: i ? "var(--mq-series-2)" : "var(--mq-series-1)",
+                        values: Object.fromEntries(
+                          radarKeys.map((key) => [
+                            key,
+                            Number.isFinite(club.centiles[key])
+                              ? club.centiles[key]
+                              : null,
+                          ]),
+                        ),
+                      }))}
+                    />
+                  );
+                })()}
               </div>
               <Gaps self={self} other={other.self} />
             </Card>

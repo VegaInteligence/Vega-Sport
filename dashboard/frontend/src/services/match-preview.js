@@ -4,7 +4,7 @@
  * Pure functions, and the table's read.
  */
 import { json, useResource } from "./resources.js";
-import { gradeOf } from "./grades.js";
+import { gradeOf, weightedMeanGrade } from "./grades.js";
 import { isNumber } from "./format.js";
 import { plainLeagueTable, resultDerived } from "./competition-standings.js";
 
@@ -109,7 +109,8 @@ export function inForm(data, club) {
   for (const [playerId, rows] of byPlayer) {
     const last = rows.sort((a, b) => String(b.date || "").localeCompare(String(a.date || ""))).slice(0, 5);
     if (last.length < 3) continue;
-    const grade = mean(last.map(rowGrade));
+    const grade = weightedMeanGrade(last, { minMinutes: 30, weighted: true });
+    if (grade === null) continue;
     const minutes = last.reduce((t, r) => t + r.minutes, 0);
     if (!best || grade > best.grade || (grade === best.grade && minutes > best.minutes))
       best = { id: playerId, name: last[0].name || "Joueur", imageUrl: last[0].imageUrl, grade, minutes, matches: last.length };

@@ -59,10 +59,15 @@ export function pairedXg(club) {
   };
 }
 
+const ownGoalsFor = (sideObj) =>
+  Number.isInteger(sideObj?.ownGoalsFor) && sideObj.ownGoalsFor >= 0
+    ? sideObj.ownGoalsFor
+    : 0;
+
 /**
  * Goals beside xG: goals for and xG for on the matches whose xG for is known, conceded and xG
- * against on those whose xG against is known. Read on the rows: the paired xG fields hold no
- * goals.
+ * against on those whose xG against is known. Known own goals are subtracted on both sides so
+ * goals match xG's shot-derived scope (own goals carry 0 xG).
  */
 export function goalsBesideXg(club) {
   const side = (xg, goals) => {
@@ -80,13 +85,30 @@ export function goalsBesideXg(club) {
   return {
     for: side(
       (row) => row.own?.xg,
-      (row) => row.gf,
+      (row) => Math.max(0, row.gf - ownGoalsFor(row.match?.[row.side])),
     ),
     against: side(
       (row) => row.opp?.xg,
-      (row) => row.ga,
+      (row) => {
+        const oppSide =
+          row.side === "home" ? "away" : row.side === "away" ? "home" : null;
+        return Math.max(
+          0,
+          row.ga - ownGoalsFor(oppSide ? row.match?.[oppSide] : row.opponent),
+        );
+      },
     ),
   };
+}
+
+/**
+ * Centile gaps between two clubs: only axes where BOTH clubs have a measured finite centile
+ * are compared (missing centiles are never coerced to 0).
+ */
+export function compareGaps(self, other, keys) {
+  return (keys || [])
+    .filter((key) => finite(self?.centiles?.[key]) && finite(other?.centiles?.[key]))
+    .map((key) => ({ key, diff: self.centiles[key] - other.centiles[key] }));
 }
 
 /**

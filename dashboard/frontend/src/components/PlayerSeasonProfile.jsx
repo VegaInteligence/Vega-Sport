@@ -29,6 +29,7 @@ import {
 } from "../services/season-player.js";
 import {
   buildCohorts,
+  displayMetricPercentile,
   rankMetric,
   roleAssessments,
   SCOUT_METRICS,
@@ -227,7 +228,13 @@ export function PlayerMetricTable({ profile, keys, mode, cohorts }) {
                   {value.count} / {profile.matches}
                 </td>
                 <td>{formatLocalizedNumber(rank.median, 2, locale)}</td>
-                <td>{formatLocalizedNumber(rank.percentile, 0, locale)}</td>
+                <td>
+                  {formatLocalizedNumber(
+                    displayMetricPercentile(key, rank.percentile),
+                    0,
+                    locale,
+                  )}
+                </td>
                 <td>{rank.peers || "—"}</td>
               </tr>
             );

@@ -57,10 +57,15 @@ export function playerPlayingTime(
   }
 
   let minutes = 0;
+  let totalMinutes = 0;
   let covered = 0;
   let recovered = 0;
   const missingMinutes = [];
   for (const game of dated) {
+    const flaggedExtra =
+      game.extraTime === true ||
+      game.scoreEt != null ||
+      game.penaltyScore != null;
     if (byMatch.has(game.id)) {
       let played = byMatch.get(game.id);
       if (played === null && recoverable.has(game.id)) {
@@ -68,7 +73,7 @@ export function playerPlayingTime(
         if (
           Number.isFinite(fromHalves) &&
           fromHalves >= 0 &&
-          fromHalves <= 90
+          fromHalves <= 120
         ) {
           played = fromHalves;
           recovered++;
@@ -76,10 +81,16 @@ export function playerPlayingTime(
           missingMinutes.push(game);
         }
       }
-      // A recorded duration above 90 cannot be compared to a 90-minute game.
-      if (!Number.isFinite(played) || played > 90) continue;
+      const capacity =
+        flaggedExtra || (Number.isFinite(played) && played > 90 && played <= 120)
+          ? 120
+          : 90;
+      totalMinutes += capacity;
+      // Extra-time matches reach up to 120 minutes; durations above 120 remain invalid.
+      if (!Number.isFinite(played) || played > 120) continue;
       minutes += played;
     } else {
+      totalMinutes += flaggedExtra ? 120 : 90;
       const side = game.home?.id === teamId ? game.home : game.away;
       const coverage = game.coverage;
       if (
@@ -94,7 +105,6 @@ export function playerPlayingTime(
   }
 
   const matches = dated.length;
-  const totalMinutes = 90 * matches;
   const incompleteCalendar =
     missingMatch || Boolean((from || to) && games.some((game) => !game.date));
   return {
