@@ -2900,8 +2900,23 @@ class Ingestor:
                     if e.get("event_type") == "penalty_goal"
                 )
                 if shoot_kicks and h_tid and a_tid and all_goals_attributed:
-                    eff_pen_h = sum(1 for e in shoot_kicks if e.get("event_type") == "penalty_goal" and e.get("team_id") == h_tid)
-                    eff_pen_a = sum(1 for e in shoot_kicks if e.get("event_type") == "penalty_goal" and e.get("team_id") == a_tid)
+                    der_h = sum(1 for e in shoot_kicks if e.get("event_type") == "penalty_goal" and e.get("team_id") == h_tid)
+                    der_a = sum(1 for e in shoot_kicks if e.get("event_type") == "penalty_goal" and e.get("team_id") == a_tid)
+                    prev_h = state.get("home_penalty_score")
+                    prev_a = state.get("away_penalty_score")
+                    # Preserve established authoritative shootout totals when a frame omits penalty totals
+                    # and the kick ledger is incomplete (never regress established totals from a partial ledger).
+                    if (
+                        eff_status in ("in_play", "half_time", "finished")
+                        and prev_h is not None
+                        and prev_a is not None
+                        and (der_h < prev_h or der_a < prev_a)
+                    ):
+                        eff_pen_h = prev_h
+                        eff_pen_a = prev_a
+                    else:
+                        eff_pen_h = der_h
+                        eff_pen_a = der_a
                 else:
                     eff_pen_h = None
                     eff_pen_a = None

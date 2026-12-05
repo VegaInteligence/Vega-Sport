@@ -7090,10 +7090,27 @@ def _find_fk_table_conflict(
     *,
     core_table_cols: dict[str, list[str]] | None = None,
     skip_tables: frozenset[str] = frozenset(),
+    team_id_remap: tuple[int, int] | None = None,
 ) -> str | None:
-    """Astra R5 P0-5: Preflight ALL FK-cascading keyed match tables for conflicting non-NULL payloads on PK collisions."""
+    """Astra R5 P0-5: Preflight ALL FK-cascading keyed match tables for conflicting non-NULL payloads on PK collisions.
+
+    When `team_id_remap=(dup_tid, canon_tid)` is supplied (pre-repoint team-key rotation preflight), normalizes
+    `team_id` references before joining and comparing so expected `dup_id -> canon_id` substitutions neither
+    hide collisions nor trigger false `CONFLICTING_*_PAYLOAD` blocks on tables like `pass_network_edges` or
+    `player_physical_match`.
+    """
     if core_table_cols is None:
         core_table_cols = _load_core_match_table_cols(cur)
+
+    def _norm_expr(alias: str, col: str) -> sql.Composable:
+        col_ref = sql.SQL("{a}.{c}").format(a=sql.SQL(alias), c=sql.Identifier(col))
+        if team_id_remap is not None and col == "team_id":
+            dup_tid, canon_tid = int(team_id_remap[0]), int(team_id_remap[1])
+            return sql.SQL("(CASE WHEN {ref} = {d} THEN {c} ELSE {ref} END)").format(
+                ref=col_ref, d=sql.Literal(dup_tid), c=sql.Literal(canon_tid)
+            )
+        return col_ref
+
     for tbl, pk_cols, _fam, preserve_conflicts in _KEYED_MATCH_TABLES:
         if preserve_conflicts or tbl in skip_tables:
             continue
@@ -7105,12 +7122,19 @@ def _find_fk_table_conflict(
         if not compare_cols:
             continue
         pk_join = (
-            sql.SQL(" AND ").join(sql.SQL("c.{k} = d.{k}").format(k=sql.Identifier(k)) for k in pk_cols)
+            sql.SQL(" AND ").join(
+                sql.SQL("{c_expr} = {d_expr}").format(c_expr=_norm_expr("c", k), d_expr=_norm_expr("d", k))
+                for k in pk_cols
+            )
             if pk_cols
             else sql.SQL("TRUE")
         )
         diff_cond = sql.SQL(" OR ").join(
-            sql.SQL("(c.{col} IS NOT NULL AND d.{col} IS NOT NULL AND c.{col} <> d.{col})").format(col=sql.Identifier(col))
+            sql.SQL("(c.{col} IS NOT NULL AND d.{col} IS NOT NULL AND {c_expr} <> {d_expr})").format(
+                col=sql.Identifier(col),
+                c_expr=_norm_expr("c", col),
+                d_expr=_norm_expr("d", col),
+            )
             for col in compare_cols
         )
         has_conflict = cur.execute(
@@ -8036,9 +8060,9 @@ def _execute_match_merges(
                 summary_moved = False
                 is_ghost_rule = rule in ("pitch_rescheduled_ghost", "team_rotation_ghost")
                 is_live_progression = (not is_ghost_rule) and (
-                    (c_st == "postponed" and d_st in ("not_started", "in_play", "finished"))
-                    or (c_st == "not_started" and d_st in ("in_play", "finished"))
-                    or (c_st == "in_play" and d_st == "finished")
+                    (c_st == "postponed" and d_st in ("not_started", "in_play", "finished", "awarded"))
+                    or (c_st == "not_started" and d_st in ("in_play", "finished", "awarded"))
+                    or (c_st == "in_play" and d_st in ("finished", "awarded"))
                 )
                 promote_loser_pitch_key = bool(rule.startswith("pitch_") and not is_ghost_rule and is_live_progression and d_mid in loser_has_pitch_key)
                 eff_adopt_opta = bool(adopt_opta_date and (d_mid in loser_is_opta_only))

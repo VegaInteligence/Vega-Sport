@@ -15,7 +15,8 @@ import {
   liveTickState,
 } from "../dashboard/frontend/src/services/match-live.js";
 import { fixtureState } from "../dashboard/frontend/src/services/calendar-week.js";
-import { withLive } from "../dashboard/frontend/src/services/forecasts.js";
+import { withLive, liveForecast } from "../dashboard/frontend/src/services/forecasts.js";
+import { inferRounds, navMatch, navRounds } from "../dashboard/frontend/src/services/match-nav.js";
 import { upcomingClubMatches } from "../dashboard/frontend/src/services/club-analysis.js";
 import { ahead } from "../dashboard/frontend/src/services/home-upcoming.js";
 import { localizeLiveLabel, localizeLiveStatus } from "../dashboard/frontend/src/i18n/details-client.js";
@@ -213,4 +214,71 @@ test("Round-2 frontend regressions: i18n suspended/awarded/timeline, liveFeed un
   ];
   assert.equal(upcomingClubMatches({ games: clubGames }, T0).length, 1);
   assert.equal(ahead({ time: T0 + 3600_000, fixture: { status: "suspended" } }, T0), false);
+});
+
+test("Codex PR review regressions: ET halftime marker, ET minute-90 odds, and inferRounds gap continuation", () => {
+  // 1) PR #420: extra-time halftime break (105') MUST keep first-half event tally (0–0), not stamp 2–1 on Mi-temps!
+  const match = { home: { id: "t_h" }, away: { id: "t_a" } };
+  const etHtFeed = liveFeed(
+    {
+      status: "half_time",
+      period: "extra_time",
+      minute: 105,
+      score: { home: 2, away: 1 },
+      families: { score: "live", events: "live" },
+      events: [
+        { seq: 1, type: "goal", minute: 60, period: "second_half", teamId: "t_h", cancelled: false },
+        { seq: 2, type: "goal", minute: 75, period: "second_half", teamId: "t_a", cancelled: false },
+        { seq: 3, type: "goal", minute: 98, period: "extra_time", teamId: "t_h", cancelled: false },
+      ],
+    },
+    match,
+  );
+  const htRow = etHtFeed.find((r) => r.marker === "half_time");
+  assert.equal(htRow?.score, "0–0", "ET halftime must preserve first-half 0–0 tally on Mi-temps");
+
+  // 2) PR #400: extra-time kickoff (status=in_play, period=extra_time, minute=90) must match break probability (no 47% -> 85% jump)
+  const baseFc = { home: 0.4, draw: 0.25, away: 0.35 };
+  const rates = { home: 1.5, away: 1.5 };
+  const model = { profile: [0.13, 0.14, 0.18, 0.16, 0.16, 0.16, 0.07], down: 0.6, up: 1.7, ahead: 0.9, behind: 1.1, rho: 0 };
+  const atBreak = liveForecast(baseFc, rates, { status: "half_time", period: "extra_time", minute: 90, score: { home: 1, away: 1 } }, model);
+  const atEt90 = liveForecast(baseFc, rates, { status: "in_play", period: "extra_time", minute: 90, score: { home: 1, away: 1 } }, model);
+  assert.equal(atEt90.isLive, true);
+  assert.ok(Math.abs(atEt90.draw - atBreak.draw) < 0.01, `ET minute 90 draw ${atEt90.draw} should match break ${atBreak.draw}`);
+
+  // 3) PR #407: inferRounds continues past an unfillable historical gap (J2 missing) to complete later named J3,
+  // while still refusing to steal an earlier-round orphan or feed an out-of-order advance round.
+  const mkRow = (id, h, a, round, iso) => ({
+    id,
+    round_name: round,
+    has_playoff: false,
+    time_utc: iso,
+    date: iso.slice(0, 10),
+    status: round ? "finished" : "not_started",
+    home_team: { id: h, name: h },
+    away_team: { id: a, name: a },
+    score_home: round ? 1 : null,
+    score_away: round ? 0 : null,
+  });
+  const toNav = (list) => ({
+    matches: list.map(navMatch),
+    rounds: Object.fromEntries(list.filter((r) => r.round_name).map((r) => [r.id, { name: r.round_name, playoff: false }])),
+  });
+  const gapRounds = navRounds(toNav([
+    mkRow("m1", "c1", "c2", "1", "2026-08-01T15:00:00Z"),
+    mkRow("m2", "c3", "c4", "1", "2026-08-01T17:00:00Z"),
+    mkRow("m3", "c1", "c3", "3", "2026-08-15T15:00:00Z"),
+    mkRow("m4", "c2", "c4", null, "2026-08-15T17:00:00Z"),
+  ]));
+  const r3 = gapRounds.find((g) => g.name === "3");
+  assert.equal(r3?.matches.length, 2, "later named J3 must receive its unnamed counterpart even when J2 is absent");
+
+  // Adversarial guard: an earlier J2 orphan (Aug 8, >5d before partial J3 Aug 15) must NOT be stolen into J3.
+  const orphanRounds = navRounds(toNav([
+    mkRow("m1", "c1", "c2", "1", "2026-08-01T15:00:00Z"),
+    mkRow("m2", "c3", "c4", "1", "2026-08-01T17:00:00Z"),
+    mkRow("m2_orphan", "c2", "c4", null, "2026-08-08T15:00:00Z"),
+    mkRow("m3", "c1", "c3", "3", "2026-08-15T15:00:00Z"),
+  ]));
+  assert.equal(orphanRounds.find((g) => g.name === "3")?.matches.length, 1, "J3 must not steal an earlier J2 fixture");
 });

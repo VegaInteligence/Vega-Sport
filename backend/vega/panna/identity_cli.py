@@ -1986,6 +1986,7 @@ def _preflight_match_merge_pairs(
     merge_pairs: list[tuple[int, int, int, str, tuple, tuple]],
     *,
     allow_loser_forecasts: bool = False,
+    team_id_remap: tuple[int, int] | None = None,
 ) -> list[dict]:
     """Inspect every proposed `(d_mid, c_mid, sid, rule, d_rec, c_rec)` pair for protected matches, archive/cup
     editions, round conflicts, FK payload conflicts, retained forecast logs, and published grade/round_teams
@@ -2093,7 +2094,13 @@ def _preflight_match_merge_pairs(
         else:
             skip_tables = frozenset()
         fk_conflict = _find_fk_table_conflict(
-            conn, sid, d_mid, c_mid, core_table_cols=core_table_cols, skip_tables=skip_tables
+            conn,
+            sid,
+            d_mid,
+            c_mid,
+            core_table_cols=core_table_cols,
+            skip_tables=skip_tables,
+            team_id_remap=team_id_remap,
         )
         loser_flog = d_mid in forecast_mids
         keeper_flog = c_mid in forecast_mids
@@ -3078,7 +3085,11 @@ def rotate_team_key(
 
         agg_reader = _pick_agg_reader(conn, calc_conn) if dry_run else agg_target
         overlap_reports = _preflight_match_merge_pairs(
-            conn, agg_reader, overlap_specs, allow_loser_forecasts=allow_loser_forecasts
+            conn,
+            agg_reader,
+            overlap_specs,
+            allow_loser_forecasts=allow_loser_forecasts,
+            team_id_remap=(d_id, c_id),
         )
         blocked = [r for r in overlap_reports if r["blocked_reason"] is not None]
         final_canon_name = clean_canon_name or old_canon_name or dup_name
@@ -3325,6 +3336,43 @@ def rotate_team_key(
                 conn.execute("UPDATE core.player_market_values SET team_id = %s WHERE team_id = %s", (c_id, d_id))
                 conn.execute("UPDATE core.player_transfers SET from_team_id = %s WHERE from_team_id = %s", (c_id, d_id))
                 conn.execute("UPDATE core.player_transfers SET to_team_id = %s WHERE to_team_id = %s", (c_id, d_id))
+
+                # Transfer compatible ranking child rows (core.ranking_season_points & core.ranking_row_seasons)
+                # onto canon's (edition_id, row_no) BEFORE deleting colliding dup ranking_rows (ON DELETE CASCADE!).
+                if conn.execute("SELECT to_regclass('core.ranking_season_points') IS NOT NULL").fetchone()[0]:
+                    conn.execute(
+                        """INSERT INTO core.ranking_season_points(
+                             edition_id, row_no, season_year, points, association_points, teams_still_playing
+                           )
+                           SELECT c.edition_id, c.row_no, sp.season_year,
+                                  sp.points, sp.association_points, sp.teams_still_playing
+                           FROM core.ranking_rows d
+                           JOIN core.ranking_rows c
+                             ON c.edition_id = d.edition_id AND c.team_id = %s
+                           JOIN core.ranking_season_points sp
+                             ON sp.edition_id = d.edition_id AND sp.row_no = d.row_no
+                           WHERE d.team_id = %s
+                           ON CONFLICT (edition_id, row_no, season_year) DO UPDATE
+                           SET points = coalesce(core.ranking_season_points.points, EXCLUDED.points),
+                               association_points = coalesce(core.ranking_season_points.association_points, EXCLUDED.association_points),
+                               teams_still_playing = coalesce(core.ranking_season_points.teams_still_playing, EXCLUDED.teams_still_playing)""",
+                        (c_id, d_id),
+                    )
+                if conn.execute("SELECT to_regclass('core.ranking_row_seasons') IS NOT NULL").fetchone()[0]:
+                    conn.execute(
+                        """INSERT INTO core.ranking_row_seasons(edition_id, row_no, season_id, points)
+                           SELECT c.edition_id, c.row_no, rs.season_id, rs.points
+                           FROM core.ranking_rows d
+                           JOIN core.ranking_rows c
+                             ON c.edition_id = d.edition_id AND c.team_id = %s
+                           JOIN core.ranking_row_seasons rs
+                             ON rs.edition_id = d.edition_id AND rs.row_no = d.row_no
+                           WHERE d.team_id = %s
+                           ON CONFLICT (edition_id, row_no, season_id) DO UPDATE
+                           SET points = coalesce(core.ranking_row_seasons.points, EXCLUDED.points),
+                               updated_at = now()""",
+                        (c_id, d_id),
+                    )
 
                 # Coalesce compatible non-NULL columns from dup into canon before deleting duplicate non-match rows
                 for tbl, key_cols, coalesce_cols in (

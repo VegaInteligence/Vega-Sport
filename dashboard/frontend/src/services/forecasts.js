@@ -167,7 +167,7 @@ export function liveForecast(preMatch, rates, liveData, inplayModel, { now = nul
     }
     const minute = eff.minute;
     const added = Number.isInteger(eff.minuteAdded) && eff.minuteAdded > 0 ? eff.minuteAdded : 0;
-    if (extra && minute > 90) {
+    if (extra && minute >= 90) {
       shareVal = extraRemaining(minute);
       lateVal = shareVal;
       rhoVal = 0;

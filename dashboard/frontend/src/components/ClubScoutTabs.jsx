@@ -676,16 +676,21 @@ export function Upcoming({ dossier, limit = 6 }) {
         const liveTick = hasLiveEntry
           ? liveTickState(ld, { isLive: true, kickoffText: "", t, now })
           : null;
+        const coreInPlay = !liveTick && match.status === "in_play";
+        const coreSuspended = !liveTick && match.status === "suspended";
         const liveOdds =
           liveTick && liveTick.tone && liveTick.tone !== "over"
             ? liveForecast(baseForecast, match.rates, ld, f?.manifest?.inplayModel, { now })
             : null;
-        // Hide static pre-match chances while live or finished provisionally; show live probabilities when isLive.
+        // Hide static pre-match chances while live (feed or core in_play), suspended, or finished provisionally;
+        // show live probabilities when isLive.
         const forecast = liveTick
           ? liveOdds?.isLive
             ? liveOdds
             : null
-          : baseForecast;
+          : coreInPlay || coreSuspended
+            ? null
+            : baseForecast;
         const parisMatchDate =
           match.timeUtc && Number.isFinite(Date.parse(match.timeUtc))
             ? formatLocalizedDate(match.timeUtc, locale, {
@@ -703,11 +708,15 @@ export function Upcoming({ dossier, limit = 6 }) {
             : liveTick.scores
               ? `${liveTick.scores[0]}–${liveTick.scores[1]}${livePenSuffix} · ${liveTick.clock}`
               : liveTick.clock
-          : match.status === "suspended"
+          : coreInPlay
             ? Number.isFinite(match.home?.score) && Number.isFinite(match.away?.score)
-              ? `${match.home.score}–${match.away.score} · ${t("calendar.suspended")}`
-              : t("calendar.suspended")
-            : null;
+              ? `${match.home.score}–${match.away.score} · ${t("common.live")}`
+              : t("common.live")
+            : coreSuspended
+              ? Number.isFinite(match.home?.score) && Number.isFinite(match.away?.score)
+                ? `${match.home.score}–${match.away.score} · ${t("calendar.suspended")}`
+                : t("calendar.suspended")
+              : null;
         const opponent = opponentOf(match);
         // A member of the reference keeps its place; a difficulty needs a measured centile
         // (never level 1 by default), and the label says which of the two is missing.
