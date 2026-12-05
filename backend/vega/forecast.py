@@ -1172,6 +1172,7 @@ SEASON = """
 SELECT m.id, m.competition_season_id, m.home_team_id, m.away_team_id, coalesce(m.is_neutral, false), m.status::text,
   m.home_score, m.away_score, coalesce(r.stage::text, 'regular') = 'regular',
   CASE WHEN cs.cup_key IS NULL THEN c.country_code IS NOT NULL AND left(c.country_code, 3) <> 'INT'
+         AND c.kind IS DISTINCT FROM 'cup' AND c.kind IS DISTINCT FROM 'international'
        ELSE cs.cup_key LIKE 'open-matchday:%%' AND split_part(cs.cup_key, ':', 2) NOT LIKE '%%\\_CUP\\_%%' END,
   coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC'), cs.cup_key IS NOT NULL
 FROM core.matches m

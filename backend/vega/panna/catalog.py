@@ -317,27 +317,143 @@ OPTA_PLAYER_STATS_HEADER = frozenset({
 })
 
 # Opta position slot -> Vega core.players / lineup_players position_id (starters: slot > 3)
+# PC-2 (GH #401): Default defender is centre_back (35) and wing back is full_back (51, group 'D').
+# Prefer opta_position_id(position, position_side, sub_position, formation) whenever side/formation exist.
 OPTA_POSITION_ID = {
     "goalkeeper": 11,
-    "defender": 32,
-    "wing back": 35,
+    "defender": 35,
+    "wing back": 51,
     "defensive midfielder": 65,
     "midfielder": 75,
     "attacking midfielder": 85,
     "striker": 105,
     "forward": 105,
 }
-# Opta substitute sub_position -> PitchAPI/Vega substitute line codes (0=GK, 1=DEF, 2=MID, 3=FWD; <= 3)
+# Opta substitute sub_position -> PitchAPI/Vega substitute line codes (0=GK, 1=DEF, 2=MID, 3=FWD/ATT; <= 3)
+# PC-2 (GH #401): attacking midfielder maps to 3 ('O'), matching starter 85 ('O') in core.position_group().
 OPTA_SUB_POSITION_ID = {
     "goalkeeper": 0,
     "defender": 1,
     "wing back": 1,
     "defensive midfielder": 2,
     "midfielder": 2,
-    "attacking midfielder": 2,
+    "attacking midfielder": 3,
     "striker": 3,
     "forward": 3,
 }
+
+
+def opta_position_id(
+    position: str | None,
+    position_side: str | None = None,
+    sub_position: str | None = None,
+    formation: str | None = None,
+) -> int | None:
+    """Decode Opta (position, position_side, sub_position, formation) into a canonical Vega position_id.
+
+    Mirrors SQL core.opta_position_id() (Migration 203, GH #401 PC-2) so power.role_of(),
+    level._winger_slot(), level.centre_back_slot() and core.position_group() classify Opta-only
+    lineups identically to PitchAPI tactical slots.
+    """
+    p = (position or "").strip().lower()
+    if not p:
+        return None
+    s = (position_side or "").strip().lower()
+    sp = (sub_position or "").strip().lower()
+    if p == "substitute":
+        return OPTA_SUB_POSITION_ID.get(sp)
+    lines: list[int] = []
+    if formation:
+        parts = formation.strip().split("-")
+        if len(parts) >= 2 and all(part.isdigit() for part in parts):
+            lines = [int(part) for part in parts]
+    back_three = bool(lines) and lines[0] == 3
+    wide_mid = bool(lines) and (lines[1] >= 4 or (len(lines) >= 3 and lines[1] == 1 and lines[2] >= 4))
+    two_front = bool(lines) and lines[-1] == 2
+
+    if p == "goalkeeper":
+        return 11
+    if p == "defender":
+        if back_three:
+            return 34 if s == "left" else 36 if s == "right" else 35
+        if s == "left":
+            return 32
+        if s == "right":
+            return 38
+        if s == "left/centre":
+            return 34
+        if s == "centre/right":
+            return 36
+        return 35
+    if p == "wing back":
+        return 59 if s == "right" else 51
+    if p == "defensive midfielder":
+        return 64 if s == "left" else 66 if s == "right" else 65
+    if p == "midfielder":
+        if wide_mid and s == "left":
+            return 72
+        if wide_mid and s == "right":
+            return 78
+        if s == "left":
+            return 74
+        if s == "right":
+            return 76
+        return 75
+    if p == "attacking midfielder":
+        if s == "left":
+            return 92
+        if s == "right":
+            return 98
+        return 85
+    if p in ("striker", "forward"):
+        if not two_front and s == "left":
+            return 102
+        if not two_front and s == "right":
+            return 108
+        return 105
+    return None
+
+
+def normalize_opta_own_goal_teams(
+    events: list[tuple],
+    home_id: int | None,
+    away_id: int | None,
+    home_score: int | None,
+    away_score: int | None,
+) -> list[tuple]:
+    """Ensure own-goal event rows carry the credited team (Vega 132_match_scoring contract).
+
+    Each event tuple has layout (sort_min, second, vtid, ev_type, minute, period, pid, rel, is_og, is_pen, ev_id).
+    If non-shootout goal counts already match (home_score, away_score), leave untouched.
+    If flipping is_og team_id (home <-> away) makes the counts match (home_score, away_score), flip them.
+    """
+    if home_id is None or away_id is None or home_score is None or away_score is None:
+        return events
+    if not any(e[3] == "goal" and e[8] and e[5] != "penalties" for e in events):
+        return events
+    as_is = [0, 0]
+    flipped = [0, 0]
+    for e in events:
+        if e[3] != "goal" or e[5] == "penalties":
+            continue
+        vtid, is_og = e[2], bool(e[8])
+        if vtid == home_id:
+            as_is[0] += 1
+            flipped[1 if is_og else 0] += 1
+        elif vtid == away_id:
+            as_is[1] += 1
+            flipped[0 if is_og else 1] += 1
+    target = [int(home_score), int(away_score)]
+    if as_is == target or flipped != target:
+        return events
+    out = []
+    for e in events:
+        if e[3] == "goal" and e[8] and e[5] != "penalties" and e[2] in (home_id, away_id):
+            new_tid = away_id if e[2] == home_id else home_id
+            out.append((e[0], e[1], new_tid, *e[3:]))
+        else:
+            out.append(e)
+    return out
 
 # Nationality text/ISO2 -> ISO3 (best-effort normalization for opta_players.nationality)
 COUNTRY_NAME_TO_ISO3 = {
