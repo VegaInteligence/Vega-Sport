@@ -8,11 +8,11 @@
 from datetime import datetime, timedelta, timezone
 import unittest
 
-from backend.vega.live.broadcast import MemoryPublisher
-from backend.vega.live.ingestor import Ingestor
-from backend.vega.live.model import Event, Fixture, LiveAdapter, Snapshot, TeamStats
-from backend.vega.live.pitchapi_adapter import normalize_live_snapshot
-from backend.vega.live.store import MemoryStore
+from vega.live.broadcast import MemoryPublisher
+from vega.live.ingestor import Ingestor
+from vega.live.model import Event, Fixture, LiveAdapter, Snapshot, TeamStats
+from vega.live.pitchapi_adapter import _extract_player_ref, normalize_live_snapshot
+from vega.live.store import MemoryStore
 
 
 KICKOFF = datetime(2026, 12, 5, 12, 30, 0, tzinfo=timezone.utc)
@@ -340,7 +340,6 @@ class TestGH399LiveRedCardsAndAssist(unittest.TestCase):
                 self.assertEqual(st.get("away_red_cards"), 2, "shootout red card must not inflate regulation/ET red count")
 
     def test_lp02_prefix_only_assist_and_non_assist_string_rejected(self):
-        from backend.vega.live.pitchapi_adapter import _extract_player_ref
         self.assertEqual(_extract_player_ref("assist by  ", strip_assist_prefix=True), (None, None))
         self.assertEqual(_extract_player_ref({"id": "p_1", "name": "assist by "}, strip_assist_prefix=True), ("p_1", None))
         self.assertEqual(_extract_player_ref("Pedro Neto", strip_assist_prefix=False), (None, None))
