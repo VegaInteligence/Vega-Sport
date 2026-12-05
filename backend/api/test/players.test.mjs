@@ -288,11 +288,11 @@ test("a player's season by half", { skip }, async () => {
 test("a keeper's shots faced: the goals they should have given, the goals they gave, his place", async () => {
   const { keeperStanding } = await import("../src/routes/profiles.mjs");
   const others = Array.from({ length: 9 }, (_, i) => ({ own: false, shots: 100, goals: 30, xgot: 32 + i }));
-  // 40 shots worth 14.3 goals for 11 conceded: 3.3 prevented, 8.25 per 100 shots; only the keepers at +9 and +10 per 100 do better.
+  // 40 shots worth 14.3 goals for 11 conceded: 3.3 prevented, 8.3 raw per 100, 3.3 EB-shrunk per 100 (prior 60 shots -> rank 6 of 10).
   assert.deepEqual(keeperStanding([{ own: true, shots: 40, goals: 11, xgot: 14.3 }, ...others, { own: false, shots: 12, goals: 0, xgot: 6 }]),
-    { shots: 40, goals: 11, xgot: 14.3, prevented: 3.3, per100: 8.3, rank: 3, keepers: 10 });
+    { shots: 40, goals: 11, xgot: 14.3, prevented: 3.3, per100: 8.3, shrunkPer100: 3.3, rank: 6, keepers: 10 });
   // Too few shots faced: his figures, without a place; a player who faced none has no reading.
-  assert.deepEqual(keeperStanding([{ own: true, shots: 12, goals: 5, xgot: 3.5 }, ...others]), { shots: 12, goals: 5, xgot: 3.5, prevented: -1.5, per100: -12.5 });
+  assert.deepEqual(keeperStanding([{ own: true, shots: 12, goals: 5, xgot: 3.5 }, ...others]), { shots: 12, goals: 5, xgot: 3.5, prevented: -1.5, per100: -12.5, shrunkPer100: -2.1 });
   assert.equal(keeperStanding(others), null);
 });
 

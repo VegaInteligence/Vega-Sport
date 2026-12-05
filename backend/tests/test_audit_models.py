@@ -270,10 +270,11 @@ class XgVersionTest(unittest.TestCase):
 
         self.db.execute("DELETE FROM agg.shot_xg")
         self.db.execute("DELETE FROM agg.xg_models")
+        padded = list(coefficients) + [0.0] * (len(xg.TERMS) - len(coefficients))
         return self.db.execute(
             f"""INSERT INTO agg.xg_models(version, shots, goals, penalty, {', '.join(xg.TERMS)})
                 VALUES (%s, %s, 600, %s, {', '.join(['%s'] * len(xg.TERMS))}) RETURNING id""",
-            (version, self.held, penalty, *coefficients),
+            (version, self.held, penalty, *padded),
         ).fetchone()[0]
 
     def test_1_a_stored_unconstrained_model_is_replaced_and_every_shot_rescored(self):

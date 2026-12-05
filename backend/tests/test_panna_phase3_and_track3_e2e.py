@@ -161,12 +161,15 @@ class PannaPhase3AndTrack3E2ETest(unittest.TestCase):
         return seed
 
     def _seed_xg_model(self) -> int:
+        from vega import xg
+
         return self.db.execute(
             """INSERT INTO agg.xg_models(version, shots, goals, penalty, intercept, angle, distance, distance_sq,
                  angle_distance, header, other_body, from_corner, set_piece, fast_break, free_kick, throw_in,
                  individual_play, header_distance)
-               VALUES ('xg-v2', 25000, 2500, 0.7788, -1.2, 1.1, -0.12, 0.0, 0.0, -0.35, -0.2, 0.0, 0.0, 0.1, -0.2, 0.0, 0.0, 0.0)
-               RETURNING id"""
+               VALUES (%s, 25000, 2500, 0.7788, -1.2, 1.1, -0.12, 0.0, 0.0, -0.35, -0.2, 0.0, 0.0, 0.1, -0.2, 0.0, 0.0, 0.0)
+               RETURNING id""",
+            (xg.MODEL_VERSION,),
         ).fetchone()[0]
 
     def _empty_lu(self) -> dict[str, list]:

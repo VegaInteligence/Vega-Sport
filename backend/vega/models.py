@@ -93,9 +93,11 @@ TEAM_INDICATORS = {
     "corners_pm": ("Corners / match", "set_pieces", 1, 1, None),
     "corners_against_pm": ("Corners concédés / match", "set_pieces", -1, 1, None),
     "yellow_pm": ("Cartons jaunes / match", "discipline", -1, 2, None),
+    "red_pm": ("Cartons rouges / match", "discipline", -1, 2, None),
     "red_total": ("Cartons rouges", "discipline", -1, 0, None),
 }
-assert set(TEAM_INDICATORS) == set(CLUB_INDICATORS) == set(club_indicators.INDICATORS), "club indicators drifted"
+MIN_COVERED_MATCHES = 5  # minimum covered matches for a club indicator percentile to be ranked
+assert set(TEAM_INDICATORS) == set(club_indicators.INDICATORS) and set(CLUB_INDICATORS) <= set(club_indicators.INDICATORS), "club indicators drifted"
 
 TEAM_PHASES = {
     "attack": ("xg_pm", "big_chances_pm", "touches_box_pm", "xg_per_shot"),
@@ -298,29 +300,32 @@ def _cohort(conn, cohort):
 # Percentiles --------------------------------------------------------------
 
 
-def _ranked_insert(table, entity_column, value_column, covered_column, directions, min_n):
+def _ranked_insert(table, entity_column, value_column, covered_column, directions, min_n, min_covered=0):
     """Shared percentile/rank statement over `u(entity, key, value, covered)`.
 
     percentile = round(100 × (#below + ½ #equal) / n), inverted for direction -1;
-    rank = 1 + number strictly better; no percentile below `min_n` known values.
+    rank = 1 + number strictly better; no percentile below `min_n` eligible values
+    or when `covered < min_covered` (keeps value & covered inspectable without polluting ranks).
     """
     dirs = ", ".join(f"('{k}', {d})" for k, d in directions.items())
+    elig = f"u.value IS NOT NULL AND coalesce(u.covered, 0) >= {int(min_covered)}" if min_covered > 0 else "u.value IS NOT NULL"
     return f"""
 , d(key, dir) AS (VALUES {dirs})
 , r AS (
-  SELECT u.*, d.dir, count(u.value) OVER (PARTITION BY u.key) AS n,
-    rank() OVER (PARTITION BY u.key ORDER BY u.value ASC NULLS LAST) AS lo,
-    count(*) OVER (PARTITION BY u.key, u.value) AS ties,
-    rank() OVER (PARTITION BY u.key ORDER BY CASE WHEN d.dir = -1 THEN u.value END ASC NULLS LAST,
-                                              CASE WHEN d.dir <> -1 THEN u.value END DESC NULLS LAST) AS rnk
+  SELECT u.*, d.dir, ({elig}) AS eligible_rank,
+    count(u.value) FILTER (WHERE {elig}) OVER (PARTITION BY u.key) AS n,
+    rank() OVER (PARTITION BY u.key, ({elig}) ORDER BY u.value ASC NULLS LAST) AS lo,
+    count(*) OVER (PARTITION BY u.key, ({elig}), u.value) AS ties,
+    rank() OVER (PARTITION BY u.key, ({elig}) ORDER BY CASE WHEN d.dir = -1 THEN u.value END ASC NULLS LAST,
+                                                        CASE WHEN d.dir <> -1 THEN u.value END DESC NULLS LAST) AS rnk
   FROM u JOIN d USING (key)
 )
 INSERT INTO {table}(cohort_id, {entity_column}, metric_key, {value_column}, {covered_column}, percentile, rank)
 SELECT %(cohort)s, entity, key, value, covered,
-  CASE WHEN n >= {min_n} THEN
+  CASE WHEN eligible_rank AND n >= {min_n} THEN
     CASE WHEN dir = -1 THEN 100 - round(100.0 * ((lo - 1) + 0.5 * ties) / n)
          ELSE round(100.0 * ((lo - 1) + 0.5 * ties) / n) END END,
-  rnk
+  CASE WHEN eligible_rank THEN rnk END
 FROM r WHERE value IS NOT NULL
 """
 
@@ -437,7 +442,7 @@ def refresh_cohort(conn, cohort):
             conn.execute("DELETE FROM agg.team_percentiles WHERE cohort_id=%s", (cohort,))
             directions = {k: v[2] for k, v in TEAM_INDICATORS.items()}
             conn.execute(
-                _team_values_sql(conn) + _ranked_insert("agg.team_percentiles", "team_id", "value", "covered_matches", directions, MIN_TEAMS),
+                _team_values_sql(conn) + _ranked_insert("agg.team_percentiles", "team_id", "value", "covered_matches", directions, MIN_TEAMS, min_covered=MIN_COVERED_MATCHES),
                 params,
             )
             _distributions(conn, cohort, "agg.team_percentiles", "value")
@@ -912,6 +917,7 @@ def definitions_sql():
     team = ",\n  ".join(
         "(" + ", ".join(_literal(v) for v in ("team", key, label, category, "derived", "recompute", direction, decimals, unit, CLUB_INDICATORS[key])) + ")"
         for key, (label, category, direction, decimals, unit) in TEAM_INDICATORS.items()
+        if key in CLUB_INDICATORS
     )
     player = "\n".join(
         "UPDATE agg.metric_definitions SET label_fr = {}, category = {}, direction = {}, decimals = {}, min_minutes = {}, unit = {} "

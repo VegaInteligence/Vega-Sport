@@ -151,6 +151,155 @@ def _rho_log_likelihood(matches, model, rho):
     return total
 
 
+def fit_dixon_coles_rho(pairs, grid=RHO_GRID):
+    """Exact Dixon-Coles correlation rho fitted by MLE over `pairs = [(lh, la, hg, ag)]`,
+    strictly enforcing tau(i, j, lh, la, rho) > 0 for all four low scores (0,0),(0,1),(1,0),(1,1)
+    across EVERY match in `pairs` (not only matches with hg<=1 and ag<=1) so the score grid
+    normalization identity sum_{i,j} p_i p_j tau(i,j) == 1 holds universally."""
+    if not pairs:
+        return 0.0
+    max_prod = max(lh * la for lh, la, _, _ in pairs)
+    max_lam = max(max(lh, la) for lh, la, _, _ in pairs)
+    rho_hi = min(1.0 - 1e-6, (1.0 - 1e-6) / max_prod if max_prod > 0 else 1.0)
+    rho_lo = max(-1.0 + 1e-6, -(1.0 - 1e-6) / max_lam if max_lam > 0 else -1.0)
+    candidates = [r for r in grid if rho_lo < r < rho_hi]
+    if 0.0 not in candidates:
+        candidates.append(0.0)
+    low = [(lh, la, hg, ag) for lh, la, hg, ag in pairs if hg <= 1 and ag <= 1]
+    if not low:
+        return 0.0
+
+    def ll(rho):
+        total = 0.0
+        for lh, la, hg, ag in low:
+            t = tau(hg, ag, lh, la, rho)
+            if t <= 0:
+                return float("-inf")
+            total += log(t)
+        return total
+
+    return max(candidates, key=ll)
+
+
+def fit_attack_defense(matches, *, as_of=None, half_life_days=365.0, ridge=0.05, iterations=40, scope="clubs"):
+    """Time-decayed Poisson Attack/Defense goal model with per-league intercepts, symmetric
+    home/neutral advantage, L2 regularization (sum(attack)=sum(defense)=0), and exact Dixon-Coles rho.
+
+    `matches`: [(league_id, home_id, away_id, is_neutral, home_goals, away_goals, match_date)].
+    Returns dict with keys: version, scope, home_adv, league_mu, attack, defense, rho, matches."""
+    if not matches:
+        return None
+    if as_of is None:
+        as_of = max(m[6] for m in matches)
+    decay_xi = log(2.0) / max(float(half_life_days), 1.0)
+    leagues = sorted({m[0] for m in matches})
+    teams = sorted({t for m in matches for t in (m[1], m[2])})
+    mu = {lg: 0.2 for lg in leagues}
+    att = {t: 0.0 for t in teams}
+    dfn = {t: 0.0 for t in teams}
+    home_adv = 0.25 if scope == "clubs" else 0.15
+    weighted = []
+    for lg, h, a, neutral, hg, ag, day in matches:
+        age = max(0.0, float((as_of - day).days))
+        w = exp(-decay_xi * age)
+        weighted.append((lg, h, a, bool(neutral), float(hg), float(ag), w))
+    # Coordinate Newton-Raphson updates with L2 ridge and zero-sum centering
+    for _ in range(iterations):
+        # Update league intercepts
+        for lg in leagues:
+            num = den = 0.0
+            for m_lg, h, a, neutral, hg, ag, w in weighted:
+                if m_lg != lg:
+                    continue
+                lh = exp(max(-5.0, min(5.0, mu[lg] + att[h] + dfn[a] + (0.0 if neutral else home_adv))))
+                la = exp(max(-5.0, min(5.0, mu[lg] + att[a] + dfn[h])))
+                num += w * ((hg - lh) + (ag - la))
+                den += w * (lh + la)
+            if den > 1e-9:
+                mu[lg] = max(-2.0, min(2.0, mu[lg] + num / (den + ridge)))
+        # Update home advantage (strictly on non-neutral matches)
+        h_num = h_den = 0.0
+        for lg, h, a, neutral, hg, ag, w in weighted:
+            if neutral:
+                continue
+            lh = exp(max(-5.0, min(5.0, mu[lg] + att[h] + dfn[a] + home_adv)))
+            h_num += w * (hg - lh)
+            h_den += w * lh
+        if h_den > 1e-9:
+            home_adv = max(-0.5, min(1.0, home_adv + (h_num - ridge * home_adv) / (h_den + ridge)))
+        # Update team attacks & defenses
+        a_num, a_den = defaultdict(float), defaultdict(float)
+        d_num, d_den = defaultdict(float), defaultdict(float)
+        for lg, h, a, neutral, hg, ag, w in weighted:
+            lh = exp(max(-5.0, min(5.0, mu[lg] + att[h] + dfn[a] + (0.0 if neutral else home_adv))))
+            la = exp(max(-5.0, min(5.0, mu[lg] + att[a] + dfn[h])))
+            a_num[h] += w * (hg - lh)
+            a_den[h] += w * lh
+            d_num[a] += w * (hg - lh)
+            d_den[a] += w * lh
+            a_num[a] += w * (ag - la)
+            a_den[a] += w * la
+            d_num[h] += w * (ag - la)
+            d_den[h] += w * la
+        for t in teams:
+            att[t] = max(-2.5, min(2.5, att[t] + (a_num[t] - ridge * att[t]) / (a_den[t] + ridge)))
+            dfn[t] = max(-2.5, min(2.5, dfn[t] + (d_num[t] - ridge * dfn[t]) / (d_den[t] + ridge)))
+        mean_a = sum(att.values()) / len(teams)
+        mean_d = sum(dfn.values()) / len(teams)
+        for t in teams:
+            att[t] -= mean_a
+            dfn[t] -= mean_d
+        for lg in leagues:
+            mu[lg] += mean_a + mean_d
+    pairs = []
+    for lg, h, a, neutral, hg, ag, _ in weighted:
+        lh = exp(max(-5.0, min(5.0, mu[lg] + att[h] + dfn[a] + (0.0 if neutral else home_adv))))
+        la = exp(max(-5.0, min(5.0, mu[lg] + att[a] + dfn[h])))
+        pairs.append((lh, la, int(hg), int(ag)))
+    rho = fit_dixon_coles_rho(pairs)
+    return {
+        "version": "forecast-ad-v4",
+        "scope": scope,
+        "home_adv": home_adv,
+        "league_mu": mu,
+        "attack": att,
+        "defense": dfn,
+        "rho": rho,
+        "matches": len(matches),
+    }
+
+
+def ad_rates(model, league_id, home_id, away_id, *, neutral=False):
+    """Expected goals (lh, la) from a fitted Attack/Defense model.
+    On neutral ground, home_adv = 0 so swapping (home_id, away_id) swaps (lh, la) exactly."""
+    mu = model["league_mu"].get(league_id)
+    if mu is None:
+        mu = sum(model["league_mu"].values()) / len(model["league_mu"]) if model["league_mu"] else 0.2
+    ah = model["attack"].get(home_id, 0.0)
+    dh = model["defense"].get(home_id, 0.0)
+    aa = model["attack"].get(away_id, 0.0)
+    da = model["defense"].get(away_id, 0.0)
+    h = 0.0 if neutral else model["home_adv"]
+    return exp(mu + ah + da + h), exp(mu + aa + dh)
+
+
+def fit_national_model(matches, *, as_of=None, half_life_days=730.0, ridge=0.08):
+    """Dedicated Attack/Defense model for national-team matches (longer half-life, higher shrinkage)."""
+    return fit_attack_defense(matches, as_of=as_of, half_life_days=half_life_days, ridge=ridge, scope="nations")
+
+
+PROBABLE_LINEUP_SHRINKAGE = 0.65
+
+
+def prematch_lineup_shift(starters, usual_sum, player_rates, elo_per_unit, *, confirmed=False, shrinkage=PROBABLE_LINEUP_SHRINKAGE):
+    """Pre-kickoff Elo shift from probable.py or confirmed lineups relative to club's usual XI.
+    Applies `shrinkage` (0.65) when using probable XI before official team-sheet confirmation,
+    switching cleanly to 1.0 once confirmed."""
+    xi_sum = sum(float(player_rates.get(p, 0.0)) for p in starters)
+    factor = 1.0 if confirmed else float(shrinkage)
+    return factor * float(elo_per_unit) * (xi_sum - float(usual_sum))
+
+
 def fit(matches):
     """The model of `matches`: [(elo_home, elo_away, neutral, home goals, away goals)], or
     None below MIN_FIT. ρ is the grid value that makes the observed scores most likely."""
