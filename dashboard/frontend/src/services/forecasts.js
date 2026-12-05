@@ -47,6 +47,37 @@ export function share(value) {
   return `${Math.round(value * 100)} %`;
 }
 
+/**
+ * Three-way probabilities rounded via largest-remainder so displayed whole percentages always
+ * sum to exactly 100 % (PL-77; prevents 95 % + 5 % + 1 % = 101 % or 33 % × 3 = 99 %).
+ */
+export function shareTriplet(home, draw, away) {
+  const vals = [home, draw, away];
+  if (vals.some((v) => !Number.isFinite(v) || v < 0)) {
+    return { home: share(home), draw: share(draw), away: share(away) };
+  }
+  const total = vals[0] + vals[1] + vals[2];
+  if (total <= 0) return { home: "—", draw: "—", away: "—" };
+  const norm = vals.map((v) => v / total);
+  if (norm.some((p) => (p > 0 && p < 0.005) || (p > 0.995 && p < 1))) {
+    return { home: share(norm[0]), draw: share(norm[1]), away: share(norm[2]) };
+  }
+  const exact = norm.map((p) => p * 100);
+  const whole = exact.map(Math.floor);
+  let left = 100 - (whole[0] + whole[1] + whole[2]);
+  for (const i of [0, 1, 2].sort((a, b) => exact[b] - whole[b] - (exact[a] - whole[a]) || a - b)) {
+    if (left-- > 0) whole[i] += 1;
+  }
+  return { home: `${whole[0]} %`, draw: `${whole[1]} %`, away: `${whole[2]} %` };
+}
+
+/** True only while a match has not kicked off yet: prevents post-kickoff 404s on /api/forecasts/odds (PL-76). */
+export function isUpcomingForOdds(match, now = Date.now()) {
+  if (!match || match.status !== "not_started") return false;
+  const kickoff = Date.parse(match.timeUtc || "");
+  return !Number.isFinite(kickoff) || kickoff > now;
+}
+
 // A side's deviation (the sum of its outfield starters' rates less its club's usual one) below
 // which its eleven reads as its usual one, and from which it reads as clearly apart.
 const ELEVEN_NEAR = 0.15, ELEVEN_FAR = 0.6;

@@ -116,14 +116,148 @@ export async function readLive(id, { config, fetcher = fetch, signal, now } = {}
   return response.json();
 }
 
+const SCORES_TTL_MS = 2_000;
+const SCORES_TIMEOUT_MS = 15_000;
+let scoresCached = null,
+  scoresCachedAt = 0,
+  scoresCachedOrigin = null,
+  scoresCachedSeq = 0,
+  scoresPending = null,
+  scoresPendingOrigin = null,
+  scoresForcePending = null,
+  scoresForceOrigin = null,
+  scoresSeq = 0;
+
+/** Clear the in-memory /live/scores batch cache (used by tests and explicit refreshes). */
+export function clearLiveScoresCache() {
+  scoresCached = null;
+  scoresCachedAt = 0;
+  scoresCachedOrigin = null;
+  scoresCachedSeq = 0;
+  scoresPending = null;
+  scoresPendingOrigin = null;
+  scoresForcePending = null;
+  scoresForceOrigin = null;
+  scoresSeq += 1;
+}
+
+function _abortError(signal) {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const err = new Error("The operation was aborted.");
+  err.name = "AbortError";
+  return err;
+}
+
+function _withAbort(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(_abortError(signal));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(_abortError(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+/** Batch compact live scores for all active matches (GET /live/scores, cached 2 s at CloudFront).
+ * Deduplicates concurrent normal and force requests without coupling one caller's AbortSignal to
+ * other callers (P2-11), fences cache writes with a monotonic sequence, and returns null on 404. */
+export function readLiveScores({ config, fetcher = fetch, signal, now = Date.now(), force = false, timeoutMs = SCORES_TIMEOUT_MS } = {}) {
+  const origin = config?.origin ?? ORIGIN;
+  if (signal?.aborted) return Promise.reject(_abortError(signal));
+  if (!force && scoresCached && scoresCachedOrigin === origin && now - scoresCachedAt < SCORES_TTL_MS) {
+    return _withAbort(Promise.resolve(scoresCached), signal);
+  }
+  if (!force && scoresPending && scoresPendingOrigin === origin) {
+    return _withAbort(scoresPending, signal);
+  }
+  if (force && scoresForcePending && scoresForceOrigin === origin) {
+    return _withAbort(scoresForcePending, signal);
+  }
+  const seq = ++scoresSeq;
+  const transportAc = typeof AbortController === "function" ? new AbortController() : null;
+  let timeoutId = null;
+  if (transportAc && timeoutMs > 0) {
+    timeoutId = setTimeout(() => transportAc.abort(), timeoutMs);
+  }
+  const req = fetcher(`${origin}/live/scores`, {
+    signal: transportAc?.signal,
+    headers: { Accept: "application/json" },
+  })
+    .then((response) => {
+      if (response.status === 404) return null;
+      if (!response.ok) {
+        const error = new Error("Direct indisponible.");
+        error.status = response.status;
+        throw error;
+      }
+      return response.json();
+    })
+    .then((body) => {
+      if (body && typeof body === "object" && body.matches && typeof body.matches === "object") {
+        if (seq >= scoresCachedSeq) {
+          scoresCached = body;
+          scoresCachedAt = now;
+          scoresCachedOrigin = origin;
+          scoresCachedSeq = seq;
+        }
+        return body;
+      }
+      return null;
+    })
+    .finally(() => {
+      if (timeoutId != null) clearTimeout(timeoutId);
+      if (scoresPending === req) {
+        scoresPending = null;
+        scoresPendingOrigin = null;
+      }
+      if (scoresForcePending === req) {
+        scoresForcePending = null;
+        scoresForceOrigin = null;
+      }
+    });
+  scoresPending = req;
+  scoresPendingOrigin = origin;
+  if (force) {
+    scoresForcePending = req;
+    scoresForceOrigin = origin;
+  }
+  return _withAbort(req, signal);
+}
+
 const camel = (key) => key.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
 const FAMILIES = ["score", "events", "stats"];
-const STATS = ["possession_pct", "total_shots", "shots_on_target", "corners", "fouls"];
+const STATS = [
+  "possession_pct",
+  "xg",
+  "total_shots",
+  "shots_on_target",
+  "shots_off_target",
+  "blocked_shots",
+  "shots_inside_box",
+  "big_chances",
+  "keeper_saves",
+  "offsides",
+  "passes",
+  "accurate_passes",
+  "corners",
+  "fouls",
+  "yellow_cards",
+  "red_cards",
+];
 
 const liveEvent = (e) => ({
   seq: e.seq, revision: e.revision, type: e.event_type, minute: e.minute ?? null, minuteAdded: e.minute_added ?? null,
   period: e.period ?? null, teamId: e.team_id ?? null, player: e.player_id ?? null, relatedPlayer: e.related_player_id ?? null,
-  playerName: e.player_name ?? null, cancelled: Boolean(e.is_cancelled),
+  playerName: e.player_name ?? null, relatedPlayerName: e.related_player_name ?? null, cancelled: Boolean(e.is_cancelled),
 });
 const liveStats = (s) => ({
   teamId: s.team_id, revision: s.revision,
@@ -145,10 +279,14 @@ export function applyLive(state, message) {
   let next = { ...state, revision: message.revision };
   if (message.state) {
     const s = message.state;
+    const ts = message.updated_at || new Date().toISOString();
     next = {
       ...next, status: s.status, minute: s.minute ?? null, minuteAdded: s.minute_added ?? null, period: s.period ?? null,
       score: { home: s.home_score ?? null, away: s.away_score ?? null }, finishedAt: s.finished_at ?? next.finishedAt ?? null,
+      updatedAt: ts, freshAt: message.fresh_at ?? ts,
     };
+  } else if (message.fresh_at || message.updated_at) {
+    next.freshAt = message.fresh_at ?? message.updated_at;
   }
   if (message.events?.length) {
     const bySeq = new Map((next.events || []).map((e) => [e.seq, e]));
@@ -312,7 +450,35 @@ function _createSharedConnection({
             if (!sub.closed) sub.onReconnect();
           }
         }
-      } else if (["connection_error", "subscribe_error", "error"].includes(data.type)) {
+      } else if (data.type === "subscribe_error") {
+        const errText = JSON.stringify(data.errors || data.error || "");
+        const isAuthError = /Unauthorized|AccessDenied|NotAuthorized|ExpiredToken|InvalidApiKey/i.test(errText);
+        // P2-12 / R2-P2-11: ignore late non-auth errors for unsubscribed IDs and isolate single-sub errors on shared sockets!
+        if (!isAuthError && data.id) {
+          const sub = subscribers.get(data.id);
+          if (!sub) return;
+          if (subscribers.size > 1) {
+            subscribers.delete(data.id);
+            sub.closed = true;
+            return;
+          }
+        }
+        refused = true;
+        acked = false;
+        evict();
+        clearReconnectTimer();
+        detachOnline();
+        currentSocket = null;
+        closeSocket(sock, false);
+        const activeSubs = [...subscribers.values()];
+        subscribers.clear();
+        for (const s of activeSubs) {
+          if (!s.closed) {
+            s.closed = true;
+            s.onRefused();
+          }
+        }
+      } else if (["connection_error", "error"].includes(data.type)) {
         refused = true;
         acked = false;
         evict();

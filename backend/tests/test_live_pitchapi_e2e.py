@@ -638,7 +638,7 @@ class PitchApiLivePureContractTest(unittest.TestCase):
 
         # PL-21: 429 RATE_LIMIT_EXCEEDED embargo + restart-safe 10s per-match floor + 4-worker pool.
         now["t"] = datetime(2026, 12, 5, 19, 20, 0, tzinfo=timezone.utc)
-        st_recent = {"match": "m_000001", "provider_match": "m_000001", "status": "in_play", "kickoff_at": _iso(kick), "last_polled_at": _iso(now["t"] - timedelta(seconds=5))}
+        st_recent = {"match": "m_000001", "provider_match": "m_000001", "status": "in_play", "kickoff_at": _iso(kick), "last_polled_at": _iso(now["t"] - timedelta(seconds=5)), "detail_viewed_at": now["t"].timestamp()}
         a_floor = PitchApiLiveAdapter(
             client=PitchClient("pk_test_123456", interval=0, retries=0, transport=ok_no_headers),
             store=MemoryStore(),
@@ -697,9 +697,14 @@ class PitchApiLivePureContractTest(unittest.TestCase):
         )
         a_pool._resolve_team = lambda k: {"t_lyon01": 1, "t_psg001": 2}.get(k)
         forty = [({"match": f"m_{i:06d}", "provider_match": f"m_{i:06d}"}, make_fix(i)) for i in range(1, 41)]
+        # PL-68: smooth token-bucket pacer caps instant burst at max(8, ceil(max_rpm/6)) = 8 at t=0,
+        # then refills the remaining 4 tokens over 20 s to reach the exact 12/min ceiling (never > 12 in 60 s).
         batch_out = a_pool.poll_batch(forty, now["t"])
+        self.assertEqual(len(batch_out), 8, "PL-68 smooth token bucket must cap instant burst at burst_cap=8")
+        now["t"] += timedelta(seconds=20)
+        batch_out2 = a_pool.poll_batch(forty[8:], now["t"])
         a_pool.close()
-        self.assertEqual(len(batch_out), 12, "rolling 60s RPM bucket must cap 40 matches at max_rpm=12")
+        self.assertEqual(len(batch_out) + len(batch_out2), 12, "rolling 60s RPM bucket must cap 40 matches at max_rpm=12")
         self.assertEqual(len(concurrent_calls), 12)
         self.assertGreaterEqual(inflight["max"], 2, "4-worker pool must dispatch concurrently")
         self.assertLessEqual(inflight["max"], 4, "4-worker pool must never exceed max_workers=4")
@@ -3160,7 +3165,7 @@ console.log(JSON.stringify({ restStatus: res.status, restMatch: body.match, rest
         ad_sat = PitchApiLiveAdapter(client=PitchClient("pk_test_123456", interval=0, retries=0, transport=lambda *_: (200, {}, b"{}")), max_rpm=50, daily_budget=0, poll_interval=15, log=lambda _: None)
         ad_sat._match_503_backoff["m_sat503"] = 15.0
         sat_states = [
-            {"match": f"m_sat{i:03d}", "provider_match": f"m_sat{i:03d}", "kickoff_at": _iso(KICKOFF), "status": "in_play", "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp())}
+            {"match": f"m_sat{i:03d}", "provider_match": f"m_sat{i:03d}", "kickoff_at": _iso(KICKOFF), "status": "in_play", "detail_viewed_at": (KICKOFF + timedelta(minutes=10)).timestamp(), "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp())}
             for i in range(20)
         ] + [
             {"match": "m_sat503", "provider_match": "m_sat503", "kickoff_at": _iso(KICKOFF), "status": "scheduled", "core_status": "in_play", "expires_at": int((KICKOFF + timedelta(hours=72)).timestamp())}

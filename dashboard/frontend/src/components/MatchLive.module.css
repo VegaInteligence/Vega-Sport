@@ -45,6 +45,13 @@
 .state.pause i {
   background: var(--gold);
 }
+.state.stale {
+  color: var(--muted);
+}
+.state.stale i {
+  background: var(--muted);
+  animation: none;
+}
 @keyframes beat {
   0%,
   100% {

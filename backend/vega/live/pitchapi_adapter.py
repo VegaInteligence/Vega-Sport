@@ -20,6 +20,7 @@ Implements:
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as wait_futures
 from datetime import datetime, timedelta, timezone
+import hashlib
 import inspect
 import math
 import os
@@ -57,6 +58,16 @@ PLAN_HEALTHY_SUPPRESS_WINDOW = timedelta(seconds=60)
 ERROR_BREAKER_TTL = timedelta(seconds=60)
 PROVISIONAL_FINISH_WAIT = timedelta(minutes=3)
 MAX_STAGING_POLL_SPAN = timedelta(hours=10, minutes=30)
+DETAIL_HOT_TTL_SECONDS = 90.0
+SCORE_WARM_CADENCE = 35.0
+SCORE_COLD_CADENCE = 75.0
+SCORE_WARM_STRETCH_CAP = 90.0
+SCORE_COLD_STRETCH_CAP = 180.0
+EVENT_BURST_SECONDS = 180.0
+EVENT_BURST_CADENCE = 15.0
+HT_DEADZONE_SECONDS = 720.0
+HT_RECLAIM_WINDOW_END = 1080.0
+OVERLOAD_TARGET_RATIO = 0.92
 
 # Push stream (FAILURE_MODES.md PL-31..PL-46).
 STREAM_MODES = ("auto", "off")
@@ -242,12 +253,29 @@ _STAT_ALLOWLIST = {
     "BallPossesion": "possession_pct",
     "BallPossession": "possession_pct",
     "possession_pct": "possession_pct",
+    "expected_goals": "xg",
+    "xg": "xg",
     "total_shots": "total_shots",
     "ShotsOnTarget": "shots_on_target",
     "shots_on_target": "shots_on_target",
+    "ShotsOffTarget": "shots_off_target",
+    "shots_off_target": "shots_off_target",
+    "blocked_shots": "blocked_shots",
+    "shots_inside_box": "shots_inside_box",
+    "big_chance": "big_chances",
+    "big_chances": "big_chances",
+    "keeper_saves": "keeper_saves",
+    "saves": "keeper_saves",
+    "Offsides": "offsides",
+    "offsides": "offsides",
+    "passes": "passes",
+    "accurate_passes": "accurate_passes",
     "corners": "corners",
     "fouls": "fouls",
+    "yellow_cards": "yellow_cards",
+    "red_cards": "red_cards",
 }
+_PASS_COUNT_STATS = frozenset(("passes", "accurate_passes"))
 _MISS_PENALTY_RE = re.compile(r"\b(missed|saved|penalty_missed|blocked)\b", re.IGNORECASE)
 _SHOOTOUT_DETAIL_RE = re.compile(r"\b(shootout|shoot-out|penalty_shootout|penalties)\b", re.IGNORECASE)
 
@@ -418,7 +446,12 @@ def _parse_stat_value(target, raw, fmt):
         if not 0.0 <= num <= 100.0:
             raise ValueError("possession out of bounds")
         return int(num) if num.is_integer() else round(num, 2)
-    if not num.is_integer() or not 0 <= int(num) <= 500:
+    if target == "xg":
+        if not 0.0 <= num <= 20.0:
+            raise ValueError("xg out of bounds")
+        return round(num, 2)
+    hi = 2000 if target in _PASS_COUNT_STATS else 500
+    if not num.is_integer() or not 0 <= int(num) <= hi:
         raise ValueError("count stat out of bounds")
     return int(num)
 
@@ -589,11 +622,11 @@ def normalize_live_snapshot(data, fixture, *, team_resolver=None, log=None, seen
 
             if etype == "substitution":
                 p_key, p_name = _extract_player_ref(item.get("player_in"))
-                rel_key, _ = _extract_player_ref(item.get("player_out"))
+                rel_key, rel_name = _extract_player_ref(item.get("player_out"))
                 mapped_type = "substitution"
             else:
                 p_key, p_name = _extract_player_ref(item.get("player"))
-                rel_key, _ = _extract_player_ref(item.get("assist"))
+                rel_key, rel_name = _extract_player_ref(item.get("assist"))
                 if etype in ("goal", "own_goal", "missed_penalty", "yellow_card", "red_card", "var"):
                     mapped_type = etype
                 elif etype == "second_yellow":
@@ -638,6 +671,7 @@ def normalize_live_snapshot(data, fixture, *, team_resolver=None, log=None, seen
                 "player_key": p_key,
                 "related_player_key": rel_key,
                 "player_name": p_name,
+                "related_player_name": rel_name,
                 "unclassified_penalty": unclassified_penalty,
             }
             if mapped_type == "own_goal" and not og_resolved:
@@ -690,6 +724,7 @@ def normalize_live_snapshot(data, fixture, *, team_resolver=None, log=None, seen
             player_key=r["player_key"],
             related_player_key=r["related_player_key"],
             player_name=r["player_name"],
+            related_player_name=r["related_player_name"],
             is_cancelled=False,
             unclassified_penalty=r["unclassified_penalty"],
         )
@@ -805,6 +840,9 @@ class PitchApiLiveAdapter(LiveAdapter):
         # Scheduler, rate-limit, quota & circuit breaker state (main thread owned).
         self._dispatch_times = deque()
         self._non_priority_dispatch_times = deque()
+        self._rest_tokens = float(self._burst_cap())
+        self._rest_tokens_at = None
+        self._match_half_time_since = {}
         self._embargo_until = None
         self._adaptive_mult = 1.0
         self._last_429_at = None
@@ -816,6 +854,7 @@ class PitchApiLiveAdapter(LiveAdapter):
         self._consecutive_global_errors = 0
         self._match_next_poll = {}
         self._match_503_next_poll = {}
+        self._match_503_kickoff = {}
         self._match_last_poll = {}
         self._match_first_due = {}
         self._match_503_backoff = {}
@@ -1282,12 +1321,148 @@ class PitchApiLiveAdapter(LiveAdapter):
             }
         return out
 
+    def _burst_cap(self):
+        return max(8, min(self.max_rpm, math.ceil(self.max_rpm / 6.0)))
+
+    def _refill_rest_tokens(self, now):
+        cap = float(self._burst_cap())
+        ts = now.timestamp()
+        if self._rest_tokens_at is None:
+            self._rest_tokens_at = ts
+            self._rest_tokens = min(cap, self._rest_tokens)
+            return
+        if ts < self._rest_tokens_at:
+            self._rest_tokens_at = ts
+            return
+        elapsed = ts - self._rest_tokens_at
+        if elapsed > 0.0:
+            self._rest_tokens = min(cap, self._rest_tokens + elapsed * (float(self.max_rpm) / 60.0))
+            self._rest_tokens_at = ts
+
+    def has_rest_capacity(self, now, *, state=None, reserved_rpm=0):
+        priority = True
+        if state is not None:
+            priority = self._is_priority_state(state, state.get("provider_match"), now)
+        if not self._can_admit_call(now, check_durable=False, for_stream=False, priority=priority):
+            return False
+        if not priority and reserved_rpm > 0:
+            non_priority_cap = max(0, self.max_rpm - int(reserved_rpm))
+            if len(self._non_priority_dispatch_times) >= non_priority_cap:
+                return False
+        return True
+
+    def clear_503_backoff(self, key):
+        if not key:
+            return
+        self._match_503_backoff.pop(key, None)
+        self._match_503_next_poll.pop(key, None)
+        self._match_503_kickoff.pop(key, None)
+
+    def next_token_ready_at(self, now, *, priority=True, reserved_rpm=0):
+        self._prune_dispatch_window(now)
+        ready = None
+        min_tokens = 1.0
+        if not priority and self._streams:
+            min_tokens += min(max(1.0, float(self._burst_cap() // 3)), float(len(self._streams)))
+        if self._rest_tokens < min_tokens:
+            need = min_tokens - self._rest_tokens
+            rate = max(1e-6, float(self.max_rpm) / 60.0)
+            ready = now + timedelta(seconds=need / rate)
+        if len(self._dispatch_times) >= self.max_rpm:
+            rpm_ready = datetime.fromtimestamp(self._dispatch_times[0] + 60.0, tz=timezone.utc)
+            if ready is None or rpm_ready > ready:
+                ready = rpm_ready
+        if not priority and reserved_rpm > 0:
+            non_priority_cap = max(0, self.max_rpm - int(reserved_rpm))
+            if len(self._non_priority_dispatch_times) >= non_priority_cap and self._non_priority_dispatch_times:
+                np_ready = datetime.fromtimestamp(self._non_priority_dispatch_times[0] + 60.0, tz=timezone.utc)
+                if ready is None or np_ready > ready:
+                    ready = np_ready
+        return ready
+
+    def _is_detail_hot(self, state, now):
+        raw = state.get("detail_viewed_at")
+        if raw is None or isinstance(raw, bool):
+            return False
+        if isinstance(raw, (int, float)):
+            age = now.timestamp() - float(raw)
+            return -60.0 <= age <= DETAIL_HOT_TTL_SECONDS
+        dt = _when(raw)
+        if dt is None:
+            return False
+        age = (now - dt).total_seconds()
+        return -60.0 <= age <= DETAIL_HOT_TTL_SECONDS
+
+    def _in_play_lane(self, state, now):
+        if self._is_detail_hot(state, now):
+            return "hot"
+        tier = self._stream_comp_tier(state)
+        return "warm" if tier in (0, 1, 2) else "cold"
+
+    def _is_event_burst(self, state, now):
+        ts = _when(state.get("last_major_event_at"))
+        if ts is None:
+            return False
+        age = (now - ts).total_seconds()
+        return 0.0 <= age <= EVENT_BURST_SECONDS
+
+    @staticmethod
+    def _is_stoppage_window(state):
+        minute = state.get("minute")
+        if not isinstance(minute, int) or isinstance(minute, bool):
+            return False
+        added = state.get("minute_added")
+        if isinstance(added, int) and not isinstance(added, bool) and added > 0:
+            return True
+        period = state.get("period")
+        if period in (None, "first_half") and 44 <= minute <= 45:
+            return True
+        if period in (None, "second_half") and 88 <= minute <= 90:
+            return True
+        if period == "extra_time" and (104 <= minute <= 105 or 118 <= minute <= 120):
+            return True
+        return False
+
+    def _half_time_since(self, state, now):
+        key = state.get("provider_match") or state.get("match")
+        persisted = _when(state.get("half_time_since"))
+        slot = self._streams.get(key) if key else None
+        slot_ht = slot.half_time_since if slot is not None else None
+        cached = self._match_half_time_since.get(key) if key else None
+        anchor = persisted or slot_ht or cached
+        if state.get("status") == "half_time":
+            if anchor is None:
+                anchor = now
+            if key:
+                self._match_half_time_since[key] = anchor
+            return anchor
+        if key:
+            self._match_half_time_since.pop(key, None)
+        return None
+
+    def _kickoff_stagger_seconds(self, state, key, now):
+        if not key:
+            return 0.0
+        if (
+            self._is_detail_hot(state, now)
+            or self._stream_comp_tier(state) == 0
+            or key in self._match_503_backoff
+            or state.get("core_status") in ("in_play", "suspended")
+        ):
+            return 0.0
+        digest = hashlib.sha256(key.encode("utf-8")).digest()[0]
+        tier = self._stream_comp_tier(state)
+        if tier in (1, 2):
+            return float(10 + (digest % 15))  # [10..24 s]
+        return float(10 + (digest % 30))  # [10..39 s]
+
     def _prune_dispatch_window(self, now):
         cutoff = now.timestamp() - 60.0
         while self._dispatch_times and self._dispatch_times[0] <= cutoff:
             self._dispatch_times.popleft()
         while self._non_priority_dispatch_times and self._non_priority_dispatch_times[0] <= cutoff:
             self._non_priority_dispatch_times.popleft()
+        self._refill_rest_tokens(now)
         if self._last_429_at is not None and (now - self._last_429_at) >= RECOVER_AFTER_429:
             self._adaptive_mult = 1.0
             self._last_429_at = None
@@ -1316,15 +1491,42 @@ class PitchApiLiveAdapter(LiveAdapter):
                 global_wait = until if (global_wait is None or until > global_wait) else global_wait
         return global_wait
 
-    def workload_profile(self, states, now, *, needs_polling_fn=None):
-        """Compute true calls-per-minute overhead, Tier <= 1 reserved RPM, and 503 probe count (Claude R4 P1-1).
+    def _lane_rpm(self, n_norm, n_stop, n_burst, base_lane, cad):
+        if (n_norm + n_stop + n_burst) == 0:
+            return 0.0
+        scale = max(1.0, float(cad) / float(base_lane))
+        burst_base = min(base_lane, max(EVENT_BURST_CADENCE, self.base_poll_interval * self._adaptive_mult))
+        stop_base = max(EVENT_BURST_CADENCE, round(base_lane / 2.0, 1))
+        c_norm = max(MIN_POLL_FLOOR_SECONDS, float(cad))
+        c_stop = min(c_norm, max(MIN_POLL_FLOOR_SECONDS, round(stop_base * scale, 1)))
+        c_burst = min(c_norm, max(MIN_POLL_FLOOR_SECONDS, round(burst_base * scale, 1)))
+        return n_norm * (60.0 / c_norm) + n_stop * (60.0 / c_stop) + n_burst * (60.0 / c_burst)
 
-        Excludes upcoming fixtures whose next poll is > 60 s ahead and excludes 503 probes from
-        `probe_overhead` so healthy in-play matches never slow down under matchday probe load.
-        """
+    def _stretch_lane_cadence(self, n_norm, n_stop, n_burst, base_lane, cur_cad, rem_rpm, *, cap=None):
+        max_bound = float(cap) if cap is not None else max(float(cur_cad), 600.0)
+        cur_rpm = self._lane_rpm(n_norm, n_stop, n_burst, base_lane, cur_cad)
+        if cur_rpm <= rem_rpm or (n_norm + n_stop + n_burst) == 0:
+            return cur_cad, cur_rpm
+        # R2-P1-1: guard IEEE-754 tiny positive remainders (e.g. 3.55e-15) and ALWAYS bound cadence <= max_bound!
+        if rem_rpm <= 1e-6:
+            return max_bound, self._lane_rpm(n_norm, n_stop, n_burst, base_lane, max_bound)
+        ratio = cur_rpm / rem_rpm
+        if not math.isfinite(ratio) or cur_cad * ratio >= max_bound:
+            return max_bound, self._lane_rpm(n_norm, n_stop, n_burst, base_lane, max_bound)
+        est = min(max_bound, max(cur_cad, float(math.ceil(cur_cad * ratio))))
+        est_rpm = self._lane_rpm(n_norm, n_stop, n_burst, base_lane, est)
+        while est_rpm > rem_rpm and est < max_bound:
+            est = min(max_bound, est + 1.0)
+            est_rpm = self._lane_rpm(n_norm, n_stop, n_burst, base_lane, est)
+        return est, est_rpm
+
+    def workload_profile(self, states, now, *, needs_polling_fn=None):
+        """Compute two-lane REST demand (including burst/stoppage modifiers), elastic overload stretch, Tier <= 1 reserved RPM, and 503 probe count (PL-64, PL-68, P1-3)."""
         now_ts = now.timestamp()
         horizon = now + timedelta(seconds=60)
-        active_in_play = 0
+        hot_in_play = 0
+        warm_norm = warm_stop = warm_burst = 0
+        cold_norm = cold_stop = cold_burst = 0
         core_in_play_pending = 0
         active_streams = 0
         probe_overhead_rpm = 0.0
@@ -1391,13 +1593,28 @@ class PitchApiLiveAdapter(LiveAdapter):
                 probe_overhead_rpm += rate
                 tier1_non_inplay_rpm += rate
             elif status == "in_play":
-                active_in_play += 1
-            elif status == "scheduled" and core_in_play and (kickoff is None or now >= kickoff):
-                core_in_play_pending += 1
+                lane = self._in_play_lane(s, now)
+                if lane == "hot":
+                    hot_in_play += 1
+                elif lane == "warm":
+                    if self._is_event_burst(s, now):
+                        warm_burst += 1
+                    elif self._is_stoppage_window(s):
+                        warm_stop += 1
+                    else:
+                        warm_norm += 1
+                else:
+                    if self._is_event_burst(s, now):
+                        cold_burst += 1
+                    elif self._is_stoppage_window(s):
+                        cold_stop += 1
+                    else:
+                        cold_norm += 1
             else:
                 cad = self._cadence_seconds(s, now, active_in_play=1, probe_overhead=0)
                 if cad is None:
-                    due = (kickoff - timedelta(minutes=5)) if kickoff is not None else None
+                    stagger = self._kickoff_stagger_seconds(s, key, now)
+                    due = (kickoff + timedelta(seconds=stagger)) if kickoff is not None else None
                     if due is None or due > horizon:
                         continue
                     eff_cad = 60.0
@@ -1415,12 +1632,59 @@ class PitchApiLiveAdapter(LiveAdapter):
                     tier1_non_inplay_rpm += rate
                 else:
                     has_tier2_due = True
-        eff_in_play = active_in_play + core_in_play_pending
+        warm_in_play = warm_norm + warm_stop + warm_burst
+        cold_in_play = cold_norm + cold_stop + cold_burst
+        hot_eff = hot_in_play + core_in_play_pending
+        eff_in_play = hot_eff + warm_in_play + cold_in_play
         if n_probes > 0 and self.max_rpm > 1:
             probe_overhead_rpm = max(probe_overhead_rpm, 1.0)
+        hot_cad = max(MIN_POLL_FLOOR_SECONDS, self.base_poll_interval * self._adaptive_mult)
+        warm_base = max(MIN_POLL_FLOOR_SECONDS, SCORE_WARM_CADENCE * self._adaptive_mult)
+        cold_base = max(MIN_POLL_FLOOR_SECONDS, SCORE_COLD_CADENCE * self._adaptive_mult)
+        warm_cad = warm_base
+        cold_cad = cold_base
+        bounded_overhead = min(float(max(0.0, probe_overhead_rpm)), self.max_rpm * 0.5)
+        target_rpm = max(1.0, float(self.max_rpm) * OVERLOAD_TARGET_RATIO - bounded_overhead)
         if eff_in_play > 0:
-            in_play_cad = self._cadence_seconds({"status": "in_play"}, now, active_in_play=eff_in_play, probe_overhead=probe_overhead_rpm)
-            in_play_rpm = eff_in_play * (60.0 / in_play_cad)
+            hot_rpm = hot_eff * (60.0 / hot_cad)
+            warm_rpm = self._lane_rpm(warm_norm, warm_stop, warm_burst, warm_base, warm_cad)
+            cold_rpm = self._lane_rpm(cold_norm, cold_stop, cold_burst, cold_base, cold_cad)
+            if hot_rpm + warm_rpm + cold_rpm > target_rpm:
+                # PL-68 / P1-3: elastic overload cascade within target_rpm (92% of max_rpm):
+                # 1. Soft-stretch COLD up to SCORE_COLD_STRETCH_CAP
+                if cold_in_play > 0:
+                    cold_cad, cold_rpm = self._stretch_lane_cadence(
+                        cold_norm, cold_stop, cold_burst, cold_base, cold_cad,
+                        max(0.0, target_rpm - hot_rpm - warm_rpm), cap=SCORE_COLD_STRETCH_CAP,
+                    )
+                # 2. Soft-stretch WARM up to SCORE_WARM_STRETCH_CAP
+                if hot_rpm + warm_rpm + cold_rpm > target_rpm and warm_in_play > 0:
+                    warm_cad, warm_rpm = self._stretch_lane_cadence(
+                        warm_norm, warm_stop, warm_burst, warm_base, warm_cad,
+                        max(0.0, target_rpm - hot_rpm - cold_rpm), cap=SCORE_WARM_STRETCH_CAP,
+                    )
+                # 3. Stretch HOT: pure-HOT keeps max_rpm headroom (R5 P1-1A), mixed slates stay within target_rpm (R2-P2-1)
+                if hot_rpm + warm_rpm + cold_rpm > target_rpm and hot_eff > 0:
+                    hot_ceiling = (
+                        float(self.max_rpm) - bounded_overhead
+                        if (warm_in_play == 0 and cold_in_play == 0)
+                        else target_rpm
+                    )
+                    rem_for_hot = max(1.0, hot_ceiling - warm_rpm - cold_rpm)
+                    hot_cad = min(600.0, max(hot_cad, float(math.ceil(hot_eff * 60.0 / rem_for_hot))))
+                    hot_rpm = hot_eff * (60.0 / hot_cad)
+                # 4. Hard-stretch COLD then WARM (capped at 600s, never OverflowError) if STILL above target_rpm
+                if hot_rpm + warm_rpm + cold_rpm > target_rpm and cold_in_play > 0:
+                    cold_cad, cold_rpm = self._stretch_lane_cadence(
+                        cold_norm, cold_stop, cold_burst, cold_base, cold_cad,
+                        max(0.0, target_rpm - hot_rpm - warm_rpm), cap=None,
+                    )
+                if hot_rpm + warm_rpm + cold_rpm > target_rpm and warm_in_play > 0:
+                    warm_cad, warm_rpm = self._stretch_lane_cadence(
+                        warm_norm, warm_stop, warm_burst, warm_base, warm_cad,
+                        max(0.0, target_rpm - hot_rpm - cold_rpm), cap=None,
+                    )
+            in_play_rpm = hot_rpm + warm_rpm + cold_rpm
         else:
             in_play_rpm = 0.0
         # PL-42 (P1-6) / R4-P2-4: reserve Tier-1 SSE headroom whenever active streams exist, while keeping
@@ -1441,12 +1705,29 @@ class PitchApiLiveAdapter(LiveAdapter):
         reserved_rpm = min(reserved_cap, math.ceil(in_play_rpm + tier1_non_inplay_rpm + stream_headroom_rpm))
         return {
             "active_in_play": eff_in_play,
+            "hot_in_play": hot_in_play,
+            "warm_in_play": warm_in_play,
+            "cold_in_play": cold_in_play,
+            "hot_cadence": hot_cad,
+            "warm_cadence": warm_cad,
+            "cold_cadence": cold_cad,
+            "projected_rpm": round(in_play_rpm + probe_overhead_rpm, 2),
             "probe_overhead": probe_overhead_rpm,
             "reserved_rpm": reserved_rpm,
             "n_probes": n_probes,
         }
 
-    def _cadence_seconds(self, state, now, active_in_play=1, probe_overhead=0):
+    def _cadence_seconds(
+        self,
+        state,
+        now,
+        active_in_play=1,
+        probe_overhead=0,
+        *,
+        hot_cadence=None,
+        warm_cadence=None,
+        cold_cadence=None,
+    ):
         status = state.get("status")
         kickoff = _when(state.get("kickoff_at"))
         if state.get("staging") is True:
@@ -1454,25 +1735,52 @@ class PitchApiLiveAdapter(LiveAdapter):
         if status in ("finished", "abandoned"):
             return 30.0
         if status == "half_time":
-            return 30.0
+            ht_since = self._half_time_since(state, now)
+            elapsed = max(0.0, (now - ht_since).total_seconds()) if ht_since is not None else 0.0
+            if elapsed < HT_DEADZONE_SECONDS:
+                return 90.0 if self._is_detail_hot(state, now) else 120.0
+            if elapsed <= HT_RECLAIM_WINDOW_END:
+                return 20.0
+            return 60.0
         if status == "scheduled":
             if kickoff is None:
                 return 60.0
             delta = (now - kickoff).total_seconds()
-            if delta < -300:
-                return None  # 0 calls before kickoff - 5m
+            if delta < 0:
+                return None  # PL-67: 0 automatic REST calls before kickoff
             if 0 <= delta <= 180:
-                return 15.0  # PL-47 (Upgrade #2): fast kickoff detection window [T+0..T+3m]
+                if self._is_detail_hot(state, now) or self._stream_comp_tier(state) <= 1:
+                    return 15.0  # PL-47 / PL-67: fast kickoff detection for HOT / Big-5 / UCL
+                return 30.0
             if delta <= 900:
                 return 60.0
             if delta <= 2700:
                 return 120.0
             return 180.0
-        # in_play: adaptive RPM-safe interval respecting 10s floor and true calls/min probe overhead (Claude R4 P1-1).
-        bounded_overhead = min(float(max(0.0, probe_overhead)), self.max_rpm * 0.5)
-        avail_rpm = max(1.0, float(self.max_rpm) - bounded_overhead)
-        rpm_interval = math.ceil(max(1, active_in_play) * 60.0 / avail_rpm)
-        return max(MIN_POLL_FLOOR_SECONDS, self.base_poll_interval * self._adaptive_mult, float(rpm_interval))
+        # in_play: two-lane cadence (DETAIL-HOT / SCORE-WARM / SCORE-COLD) + football-physics modifiers (PL-64, PL-66, PL-68).
+        lane = self._in_play_lane(state, now)
+        if lane == "hot":
+            if hot_cadence is not None:
+                return max(MIN_POLL_FLOOR_SECONDS, float(hot_cadence))
+            bounded_overhead = min(float(max(0.0, probe_overhead)), self.max_rpm * 0.5)
+            avail_rpm = max(1.0, float(self.max_rpm) - bounded_overhead)
+            rpm_interval = math.ceil(max(1, active_in_play) * 60.0 / avail_rpm)
+            return max(MIN_POLL_FLOOR_SECONDS, self.base_poll_interval * self._adaptive_mult, float(rpm_interval))
+        if lane == "warm":
+            base_lane = max(MIN_POLL_FLOOR_SECONDS, SCORE_WARM_CADENCE * self._adaptive_mult)
+            cad = float(warm_cadence) if warm_cadence is not None else base_lane
+        else:
+            base_lane = max(MIN_POLL_FLOOR_SECONDS, SCORE_COLD_CADENCE * self._adaptive_mult)
+            cad = float(cold_cadence) if cold_cadence is not None else base_lane
+        scale = max(1.0, cad / base_lane)
+        c_norm = max(MIN_POLL_FLOOR_SECONDS, cad)
+        if self._is_event_burst(state, now):
+            burst_base = min(base_lane, max(EVENT_BURST_CADENCE, self.base_poll_interval * self._adaptive_mult))
+            return min(c_norm, max(MIN_POLL_FLOOR_SECONDS, round(burst_base * scale, 1)))
+        if self._is_stoppage_window(state):
+            stop_base = max(EVENT_BURST_CADENCE, round(base_lane / 2.0, 1))
+            return min(c_norm, max(MIN_POLL_FLOOR_SECONDS, round(stop_base * scale, 1)))
+        return c_norm
 
     def _seed_last_poll(self, state):
         key = state.get("provider_match")
@@ -1496,7 +1804,19 @@ class PitchApiLiveAdapter(LiveAdapter):
         anchor = max(last_poll, stream_anchor) if last_poll is not None else stream_anchor
         return anchor + STREAM_QUIET_CONFIRMATION
 
-    def next_poll_at(self, state, now, *, active_in_play=1, probe_overhead=0, n_probes=0, reserved_rpm=0):
+    def next_poll_at(
+        self,
+        state,
+        now,
+        *,
+        active_in_play=1,
+        probe_overhead=0,
+        n_probes=0,
+        reserved_rpm=0,
+        hot_cadence=None,
+        warm_cadence=None,
+        cold_cadence=None,
+    ):
         key = state.get("provider_match")
         status = state.get("status")
         kickoff = _when(state.get("kickoff_at"))
@@ -1535,19 +1855,45 @@ class PitchApiLiveAdapter(LiveAdapter):
         if skip_until is not None and skip_until > now:
             return max(skip_until, global_wait) if global_wait else skip_until
 
-        last_poll = self._seed_last_poll(state)
-        cadence = self._cadence_seconds(state, now, active_in_play=active_in_play, probe_overhead=probe_overhead)
-        if cadence is None:
-            # Scheduled before T-5m: next due is kickoff - 5m.
-            return kickoff - timedelta(minutes=5) if kickoff is not None else None
+        # R2-P2-8: discard any 503 backoff recorded against a prior kickoff timestamp once the fixture rescheduled!
+        if key in self._match_503_kickoff and kickoff is not None and self._match_503_kickoff[key] != kickoff:
+            self.clear_503_backoff(key)
 
-        # Immediate probe at kickoff if last poll (or 503 backoff) was before kickoff!
+        last_poll = self._seed_last_poll(state)
+        cadence = self._cadence_seconds(
+            state,
+            now,
+            active_in_play=active_in_play,
+            probe_overhead=probe_overhead,
+            hot_cadence=hot_cadence,
+            warm_cadence=warm_cadence,
+            cold_cadence=cold_cadence,
+        )
+        if cadence is None:
+            # Explicit pre-kickoff 503 poll within <= 5 min of kickoff (P2-06) still honors its scheduled retry;
+            # if kickoff moved > 5 min into the future (rescheduled, P2-6), clear stale 503 backoff and wait until kickoff!
+            if key in self._match_503_next_poll:
+                if kickoff is not None and (kickoff - now).total_seconds() > 300.0:
+                    self.clear_503_backoff(key)
+                else:
+                    due = self._match_503_next_poll[key]
+                    if last_poll is not None:
+                        floor_at = last_poll + timedelta(seconds=MIN_POLL_FLOOR_SECONDS)
+                        if due < floor_at:
+                            due = floor_at
+                    return max(due, global_wait) if global_wait else due
+            stagger = self._kickoff_stagger_seconds(state, key, now)
+            return (kickoff + timedelta(seconds=stagger)) if kickoff is not None else None
+
+        # Immediate (or deterministically staggered) probe at kickoff if last poll (or 503 backoff) was before kickoff!
         if status == "scheduled" and kickoff is not None and now >= kickoff and (last_poll is None or last_poll < kickoff):
+            stagger = self._kickoff_stagger_seconds(state, key, now)
             self._match_503_backoff.pop(key, None)
             self._match_503_next_poll.pop(key, None)
             if self._match_next_poll.get(key) is not None and self._match_next_poll[key] > now:
                 self._match_next_poll.pop(key, None)
-            due = self._match_first_due.setdefault(key, now)
+            ko_due = kickoff + timedelta(seconds=stagger)
+            due = self._match_first_due.setdefault(key, now) if now >= ko_due else ko_due
         elif key in self._match_503_next_poll:
             # Claude R4 P1-1: pace combined 503 probes within leftover RPM `(max_rpm - reserved_rpm)` while keeping PL-20 15..30s floor!
             due = self._match_503_next_poll[key]
@@ -1562,7 +1908,7 @@ class PitchApiLiveAdapter(LiveAdapter):
             # Astra P1-09: preserve persistent first-due timestamp across rounds so newly discovered matches age fairly!
             due = self._match_first_due.setdefault(key, now)
         else:
-            due = last_poll + timedelta(seconds=cadence)
+            due = last_poll + timedelta(seconds=min(float(cadence), 600.0))
 
         # Restart-safe 10s floor ALWAYS applies.
         if last_poll is not None:
@@ -1579,7 +1925,19 @@ class PitchApiLiveAdapter(LiveAdapter):
             due = global_wait
         return due
 
-    def poll_due(self, state, now, *, active_in_play=1, probe_overhead=0, n_probes=0, reserved_rpm=0):
+    def poll_due(
+        self,
+        state,
+        now,
+        *,
+        active_in_play=1,
+        probe_overhead=0,
+        n_probes=0,
+        reserved_rpm=0,
+        hot_cadence=None,
+        warm_cadence=None,
+        cold_cadence=None,
+    ):
         due = self.next_poll_at(
             state,
             now,
@@ -1587,10 +1945,25 @@ class PitchApiLiveAdapter(LiveAdapter):
             probe_overhead=probe_overhead,
             n_probes=n_probes,
             reserved_rpm=reserved_rpm,
+            hot_cadence=hot_cadence,
+            warm_cadence=warm_cadence,
+            cold_cadence=cold_cadence,
         )
         return due is not None and now >= due
 
-    def poll_priority(self, state, now, *, active_in_play=1, probe_overhead=0, n_probes=0, reserved_rpm=0):
+    def poll_priority(
+        self,
+        state,
+        now,
+        *,
+        active_in_play=1,
+        probe_overhead=0,
+        n_probes=0,
+        reserved_rpm=0,
+        hot_cadence=None,
+        warm_cadence=None,
+        cold_cadence=None,
+    ):
         """Fair tiered priority key preventing unavailable 503 probes from starving healthy/core-in-play matches (Astra P1-09)."""
         key = state.get("provider_match")
         is_503 = key in self._match_503_backoff
@@ -1612,6 +1985,9 @@ class PitchApiLiveAdapter(LiveAdapter):
             probe_overhead=probe_overhead,
             n_probes=n_probes,
             reserved_rpm=reserved_rpm,
+            hot_cadence=hot_cadence,
+            warm_cadence=warm_cadence,
+            cold_cadence=cold_cadence,
         ) or now
         first_due = self._match_first_due.get(key) or kickoff or due
         if state.get("staging") is True or (
@@ -1660,8 +2036,8 @@ class PitchApiLiveAdapter(LiveAdapter):
         active_connecting = {s.sid for s in self._streams.values() if s.state == "connecting"}
         return len(self._inflight) + len(set(self._unacked_stream_opens) | active_connecting)
 
-    def _can_admit_call(self, now, *, check_durable=False):
-        """Read-only pre-admission check (zero quota/RPM side effects) run BEFORE on_dispatch (Astra P1-04 / Claude R4 P2-6 / PL-46)."""
+    def _can_admit_call(self, now, *, check_durable=False, for_stream=False, priority=True):
+        """Read-only pre-admission check (zero quota/RPM side effects) run BEFORE on_dispatch (Astra P1-04 / PL-46 / PL-68)."""
         if self._closing:
             return False
         if self._pending_embargo is not None:
@@ -1672,6 +2048,14 @@ class PitchApiLiveAdapter(LiveAdapter):
             return False
         if len(self._dispatch_times) >= self.max_rpm:
             return False
+        if not for_stream:
+            # PL-68: smooth REST token bucket (never blocks free SSE opens via for_stream=True);
+            # keep small priority/SSE reserve when active streams exist so non-priority REST bursts never starve reopens!
+            min_tokens = 1.0
+            if not priority and self._streams:
+                min_tokens += min(max(1.0, float(self._burst_cap() // 3)), float(len(self._streams)))
+            if self._rest_tokens < min_tokens:
+                return False
         if check_durable and self.store is not None and hasattr(self.store, "can_consume_daily_quota"):
             utc_day = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
             inflight = self._inflight_unacked_calls()
@@ -1729,9 +2113,9 @@ class PitchApiLiveAdapter(LiveAdapter):
     def _admit_call(self, key, now, *, skip_reads=False, priority=True, poll=True):
         """Main-thread admission debit: global breakers, RPM bucket, durable DynamoDB quota & account embargo.
 
-        poll=False (a stream open, PL-33/PL-44) debits the same RPM slot and durable call but leaves the REST cadence
-        anchor alone, so a failed open never delays the REST poll it replaced."""
-        if not self._can_admit_call(now, check_durable=False):
+        poll=False (a stream open, PL-33/PL-44/PL-68) debits the same RPM slot and durable call but bypasses REST token
+        pacing and leaves the REST cadence anchor alone, so a failed open never delays the REST poll it replaced."""
+        if not self._can_admit_call(now, check_durable=False, for_stream=not poll, priority=priority):
             return False
         if self.store is not None and hasattr(self.store, "consume_daily_quota"):
             utc_day = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
@@ -1758,6 +2142,7 @@ class PitchApiLiveAdapter(LiveAdapter):
         if not priority:
             self._non_priority_dispatch_times.append(ts)
         if poll:
+            self._rest_tokens = max(0.0, self._rest_tokens - 1.0)
             self._match_last_poll[key] = now
             self._match_first_due.pop(key, None)
         return True
@@ -2345,11 +2730,18 @@ class PitchApiLiveAdapter(LiveAdapter):
             return None
 
         if code == "LIVE_UNAVAILABLE":
-            # NEVER increments global error breaker; per-match backoff capped at 30s and resets at kickoff!
-            prev = self._match_503_backoff.get(key, 10.0)
-            delay = min(30.0, prev * 1.5 if key in self._match_503_backoff else 15.0)
+            # NEVER increments global error breaker; fast 15..30s before KO+10m (PL-20), then exponential 30->60->120->240->300s (PL-67)!
+            ko = fixture.kickoff_at if fixture is not None else None
+            if ko is not None and now >= ko + timedelta(minutes=10):
+                prev = self._match_503_backoff.get(key)
+                delay = 30.0 if (prev is None or prev < 30.0) else min(300.0, prev * 2.0)
+            else:
+                prev = self._match_503_backoff.get(key, 10.0)
+                delay = min(30.0, prev * 1.5 if key in self._match_503_backoff else 15.0)
             self._match_503_backoff[key] = delay
             self._match_503_next_poll[key] = now + timedelta(seconds=delay)
+            if ko is not None:
+                self._match_503_kickoff[key] = ko
             self.log(f"live provider=pitchapi fixture={key} outcome=live_unavailable backoff_s={int(round(delay))}")
             return None
 
@@ -2397,6 +2789,7 @@ class PitchApiLiveAdapter(LiveAdapter):
         self._consecutive_global_errors = 0
         self._match_503_backoff.pop(fixture.key, None)
         self._match_503_next_poll.pop(fixture.key, None)
+        self._match_503_kickoff.pop(fixture.key, None)
         self._match_err_backoff.pop(fixture.key, None)
         self._match_next_poll.pop(fixture.key, None)
         stable_id = fixture.match_id if fixture.match_id is not None else fixture.key
@@ -2645,9 +3038,12 @@ class PitchApiLiveAdapter(LiveAdapter):
                             if not is_priority and reserved_rpm > 0 and len(self._non_priority_dispatch_times) >= non_priority_cap:
                                 pending.popleft()
                                 continue
-                            if not self._can_admit_call(wave_now, check_durable=True):
-                                pending.clear()
-                                break
+                            if not self._can_admit_call(wave_now, check_durable=True, for_stream=False, priority=is_priority):
+                                if is_priority:
+                                    pending.clear()
+                                    break
+                                pending.popleft()
+                                continue
                             pending.popleft()
                             # Astra P1-04 / Claude P2-3 / R4 P2-6: durable quota already pre-checked; verify match dispatch fence BEFORE debiting RPM / durable quota!
                             if on_dispatch is not None:
@@ -2802,14 +3198,23 @@ class PitchApiLiveAdapter(LiveAdapter):
             return 2
         return 3
 
+    def _is_ht_reclaim_ready(self, state, now):
+        if state.get("status") != "half_time":
+            return False
+        ht_since = self._half_time_since(state, now)
+        return ht_since is not None and (now - ht_since).total_seconds() >= HT_DEADZONE_SECONDS
+
     def _stream_rank(self, state, now):
         act = self._stream_activity_bucket(state, now)
+        if act == 3 and self._is_ht_reclaim_ready(state, now):
+            act = 1  # PL-65: HT+12m match enters 2H-reclaim priority ahead of pre-warms & fresh HT
         comp_tier = self._stream_comp_tier(state)
+        hot_rank = 0 if self._is_detail_hot(state, now) else 1
         hs, as_ = state.get("home_score"), state.get("away_score")
         close_score = 0 if (hs is not None and as_ is not None and abs(int(hs) - int(as_)) <= 1) else 1
         minute = state.get("minute")
         minute_urgency = -int(minute) if (act == 0 and isinstance(minute, int)) else 0
-        return (act, comp_tier, close_score, minute_urgency, _when(state.get("kickoff_at")) or now, state.get("match") or "")
+        return (act, comp_tier, hot_rank, close_score, minute_urgency, _when(state.get("kickoff_at")) or now, state.get("match") or "")
 
     def _stream_capable(self):
         if self.stream_mode != "auto" or self.max_streams <= 0 or self._closing:
@@ -2827,15 +3232,17 @@ class PitchApiLiveAdapter(LiveAdapter):
         return last is None or now >= last + timedelta(seconds=MIN_POLL_FLOOR_SECONDS)
 
     def _select_preemption_victim(self, cand_state, wanted, now):
-        """Return (StreamSlot, victim_activity_bucket) eligible for eviction (PL-50, R1-P1-5)."""
+        """Return (StreamSlot, victim_activity_bucket) eligible for eviction (PL-50, PL-65, R1-P1-5)."""
         cand_act = self._stream_activity_bucket(cand_state, now)
-        if cand_act not in (0, 1):
-            return None, None  # pre-warm & half_time never preempt active streams
+        ht_reclaim = cand_act == 3 and self._is_ht_reclaim_ready(cand_state, now)
+        if cand_act not in (0, 1) and not ht_reclaim:
+            return None, None  # pre-warm & dead-zone half_time never preempt active streams
         cooldown_active = (
             self._last_stream_preempt_at is not None
             and (now - self._last_stream_preempt_at).total_seconds() < STREAM_PREEMPT_COOLDOWN_SECONDS
         )
         cand_tier = self._stream_comp_tier(cand_state)
+        cand_hot = self._is_detail_hot(cand_state, now)
         best = None
         best_vact = None
         best_key = None
@@ -2848,26 +3255,39 @@ class PitchApiLiveAdapter(LiveAdapter):
             vstate = vpair[0]
             vact = self._stream_activity_bucket(vstate, now)
             vtier = self._stream_comp_tier(vstate)
+            vhot = self._is_detail_hot(vstate, now)
             if vact == 2:
                 # R1-P1-5: active in_play / core_in_play may preempt scheduled pre-warms immediately (0 s hold, no cooldown block).
+                if ht_reclaim and cooldown_active:
+                    continue
                 held_s = max(0.0, (now - vslot.opened_at).total_seconds())
             else:
                 if cooldown_active:
                     continue
                 if vact == 3:
-                    ht_anchor = vslot.half_time_since or vslot.opened_at
+                    if self._is_ht_reclaim_ready(vstate, now) and not (vtier > cand_tier):
+                        continue
+                    ht_anchor = self._half_time_since(vstate, now) or vslot.opened_at
                     if (now - ht_anchor).total_seconds() < STREAM_PREEMPT_HOLD_SECONDS:
                         continue
                     held_s = (now - ht_anchor).total_seconds()
                 else:
-                    if not (vact > cand_act or (vact == cand_act and vtier > cand_tier)):
-                        continue
+                    if ht_reclaim:
+                        # PL-65: HT+12m higher-tier match reclaims a slot from lower-tier active stream held >= 120 s.
+                        if not (vtier > cand_tier):
+                            continue
+                    else:
+                        better_activity = vact > cand_act
+                        better_tier = vact == cand_act and vtier > cand_tier
+                        hot_over_unwatched = vact == cand_act and cand_hot and not vhot and vtier >= cand_tier and vtier > 0
+                        if not (better_activity or better_tier or hot_over_unwatched):
+                            continue
                     held_s = (now - vslot.opened_at).total_seconds()
                     if held_s < STREAM_PREEMPT_HOLD_SECONDS:
                         continue
             # Prefer evicting pre-warms / half_time first, then lowest competition tier, then longest held.
             evict_prio = 4 if vact == 2 else vact
-            score = (evict_prio, vtier, held_s, vkey)
+            score = (evict_prio, vtier, 1 if not vhot else 0, held_s, vkey)
             if best is None or score > best_key:
                 best = vslot
                 best_vact = vact
@@ -2937,9 +3357,10 @@ class PitchApiLiveAdapter(LiveAdapter):
                 slot.fixture = pair[1]
                 if pair[0].get("status") == "half_time":
                     if slot.half_time_since is None:
-                        slot.half_time_since = cur_now
+                        slot.half_time_since = self._half_time_since(pair[0], cur_now) or cur_now
                 else:
                     slot.half_time_since = None
+                    self._match_half_time_since.pop(key, None)
         # PL-47 (P2-3): briefly join freshly aborted not_eligible threads so freed slots hand off in the SAME round.
         if just_ended:
             join_deadline = time.monotonic() + 0.2
@@ -2997,7 +3418,7 @@ class PitchApiLiveAdapter(LiveAdapter):
                 victim, victim_bucket = self._select_preemption_victim(state, wanted, open_now)
                 if victim is None:
                     continue
-            if not self._can_admit_call(open_now, check_durable=True):
+            if not self._can_admit_call(open_now, check_durable=True, for_stream=True):
                 break
             # R1-P2-4 / R2-P1-1: arbitrate victim mailbox (never discard queued live goal!), then abort & join BEFORE prepare/admit!
             if victim is not None:
@@ -3021,13 +3442,13 @@ class PitchApiLiveAdapter(LiveAdapter):
             if (fresh is None or fresh.get("provider_match") != key or not self.stream_eligible(fresh, pre_dispatch_now)
                     or not self._stream_floor_ok(key, fresh, pre_dispatch_now)):
                 continue
-            if not self._can_admit_call(pre_dispatch_now, check_durable=True):
+            if not self._can_admit_call(pre_dispatch_now, check_durable=True, for_stream=True):
                 break
             if on_dispatch is not None and on_dispatch(fresh, pre_dispatch_now) is False:
                 continue
             admit_now = self.clock()
             crossed_day = admit_now.astimezone(timezone.utc).strftime("%Y-%m-%d") != pre_dispatch_now.astimezone(timezone.utc).strftime("%Y-%m-%d")
-            if crossed_day and not self._can_admit_call(admit_now, check_durable=True):
+            if crossed_day and not self._can_admit_call(admit_now, check_durable=True, for_stream=True):
                 break
             is_prewarm = self._stream_activity_bucket(fresh, admit_now) == 2
             if is_prewarm and reserved_rpm > 0:
@@ -3045,7 +3466,7 @@ class PitchApiLiveAdapter(LiveAdapter):
         self._stream_sid += 1
         slot = StreamSlot(self._stream_sid, key, state["match"], fixture, now, generation=state.get("generation"))
         if state.get("status") == "half_time":
-            slot.half_time_since = now
+            slot.half_time_since = self._half_time_since(state, now) or now
         self._streams[key] = slot
         self._stream_last_open[key] = now
         if key in self._stream_ever_opened:
@@ -3140,9 +3561,10 @@ class PitchApiLiveAdapter(LiveAdapter):
                         slot.last_lease_check_at = now
                     if snap.status == "half_time":
                         if slot.half_time_since is None:
-                            slot.half_time_since = now
+                            slot.half_time_since = self._match_half_time_since.setdefault(slot.key, now)
                     else:
                         slot.half_time_since = None
+                        self._match_half_time_since.pop(slot.key, None)
                 continue
             if verdict is False:
                 return changed

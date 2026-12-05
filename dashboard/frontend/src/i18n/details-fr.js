@@ -85,6 +85,8 @@ const detailsFr = {
   "match.live.halfTime": "Mi-temps",
   "match.live.liveShootout": "En direct · Tirs au but",
   "match.live.liveClock": "En direct · {clock}",
+  "match.live.feedPaused": "Fil en pause",
+  "match.live.feedPausedClock": "Fil en pause · {clock}",
   "match.live.kickoff": "Coup d’envoi",
   "match.live.fullTime": "Fin du match",
   "match.live.ownGoal": "But contre son camp",

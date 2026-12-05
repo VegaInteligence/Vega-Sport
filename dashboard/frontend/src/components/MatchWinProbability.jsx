@@ -1,7 +1,7 @@
 "use client";
 import React, { useState } from "react";
 import { Card } from "./UI.jsx";
-import { probabilityLines, share, useMatchWinProbability, withLive } from "../services/forecasts.js";
+import { probabilityLines, shareTriplet, useMatchWinProbability, withLive } from "../services/forecasts.js";
 import useBoxWidth from "../hooks/useBoxWidth.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import s from "./MatchTabs.module.css";
@@ -62,14 +62,16 @@ export default function MatchWinProbability({ match, live: feed = null, bare = f
   const { lines, series, goals, reds, span, start, end, live, extra, penalties } = chart;
   const home = match.home?.name || t("filters.venue.home"),
     away = match.away?.name || t("filters.venue.away");
-  const shares = (point) =>
-    td("match.winProbShares", {
+  const shares = (point) => {
+    const { home: homePct, draw: drawPct, away: awayPct } = shareTriplet(point.home, point.draw, point.away);
+    return td("match.winProbShares", {
       home,
-      homePct: share(point.home),
-      drawPct: share(point.draw),
+      homePct,
+      drawPct,
       away,
-      awayPct: share(point.away),
+      awayPct,
     });
+  };
   const phone = width < 520;
   const height = phone ? 210 : 250;
   const m = { t: 30, r: 12, b: 26, l: 48 };
@@ -189,18 +191,21 @@ export default function MatchWinProbability({ match, live: feed = null, bare = f
           <div className={s.winReadout} data-readout aria-live="polite">
             <p className={s.winReadoutHead}>{head}</p>
             <dl>
-            {[
-              [home, shown.home, HOME],
-              // After the 90th of a match in extra time, level means a shoot-out.
-              [extra && shown.minute > 90 ? td("match.shootoutTitle") : t("filters.result.draw"), shown.draw, DRAW],
-              [away, shown.away, AWAY],
-            ].map(([name, value, color]) => (
+            {(() => {
+              const { home: homeText, draw: drawText, away: awayText } = shareTriplet(shown.home, shown.draw, shown.away);
+              return [
+                [home, shown.home, homeText, HOME],
+                // After the 90th of a match in extra time, level means a shoot-out.
+                [extra && shown.minute > 90 ? td("match.shootoutTitle") : t("filters.result.draw"), shown.draw, drawText, DRAW],
+                [away, shown.away, awayText, AWAY],
+              ];
+            })().map(([name, value, pctText, color]) => (
               <div key={name}>
                 <dt>
                   <i style={{ background: color }} />
                   {name}
                 </dt>
-                <dd>{value === 0 ? "0 %" : share(value)}</dd>
+                <dd>{value === 0 ? "0 %" : pctText}</dd>
               </div>
             ))}
             </dl>

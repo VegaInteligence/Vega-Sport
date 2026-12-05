@@ -158,10 +158,14 @@ const ORDER = [
   ...EUROPE_FOCUS.filter((c) => c.country !== "UEFA").map((c) => c.id),
 ];
 /**
- * A day's matches by competition: [{ id, entries }], followed competitions (`followed`, a Set) first; within one, a
- * favourite club's match first (`favourite(fixture)`), then by kick-off.
+ * A day's matches by competition: [{ id, entries }], live competitions first when `hasLive` is supplied (PL-74),
+ * then followed competitions (`followed`, a Set), UEFA/Top-7 order, and alphabetical; within one, a favourite club's
+ * match first (`favourite(fixture)`), then by kick-off.
  */
-export function groupByCompetition(entries, { followed = new Set(), favourite = () => false, name = (id) => id } = {}) {
+export function groupByCompetition(
+  entries,
+  { followed = new Set(), favourite = () => false, hasLive = () => false, name = (id) => id } = {},
+) {
   const groups = new Map();
   for (const entry of entries) {
     const id = entry.fixture.league?.id || entry.fixture.leagueId || "";
@@ -173,13 +177,15 @@ export function groupByCompetition(entries, { followed = new Set(), favourite = 
     return i < 0 ? ORDER.length : i;
   };
   return [...groups]
+    .map(([id, list]) => ({ id, list, live: list.some((entry) => Boolean(hasLive(entry))) }))
     .sort(
-      ([a], [b]) =>
-        Number(followed.has(b)) - Number(followed.has(a)) ||
-        rank(a) - rank(b) ||
-        String(name(a)).localeCompare(String(name(b)), "fr"),
+      (a, b) =>
+        Number(b.live) - Number(a.live) ||
+        Number(followed.has(b.id)) - Number(followed.has(a.id)) ||
+        rank(a.id) - rank(b.id) ||
+        String(name(a.id)).localeCompare(String(name(b.id)), "fr"),
     )
-    .map(([id, list]) => ({
+    .map(({ id, list }) => ({
       id,
       entries: list
         .map((entry, i) => ({ entry, i, lead: favourite(entry.fixture) }))

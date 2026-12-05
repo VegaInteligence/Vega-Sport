@@ -277,3 +277,193 @@ test("rotated key alias (replaced_by) resolves up to 3 hops, preserves requested
   aliasTables.state.m_bad001 = { match: "m_bad001", revision: 1, status: "in_play", replaced_by: "quota#account", expires_at: later };
   assert.equal((await aliasHandler(new Request("https://api.test/live/matches/m_bad001"))).status, 404, "non-match replaced_by meta key must never be served");
 });
+
+test("PL-69 & PL-70: liveBody emits relatedPlayerName and expanded live team stats without ratings", async () => {
+  const richTables = {
+    state: {
+      m_rich01: {
+        match: "m_rich01", revision: 3, provider: "pitchapi", status: "in_play", minute: 68, period: "second_half",
+        home_score: 2, away_score: 1, kickoff_at: "2025-09-20T19:00:00Z", home_team: "t_lyon01", away_team: "t_psg001",
+        updated_at: "2025-09-20T20:20:00Z", core_families: [], expires_at: later,
+      },
+    },
+    events: {
+      m_rich01: [
+        {
+          match: "m_rich01", seq: 1, revision: 2, event_type: "goal", minute: 22, period: "first_half",
+          team_id: "t_lyon01", player_id: "p_aaaaa1", player_name: "H. Kane",
+          related_player_id: "p_bbbbb2", related_player_name: "M. Olise", is_cancelled: false, expires_at: later,
+        },
+      ],
+    },
+    stats: {
+      m_rich01: [
+        {
+          match: "m_rich01", team_id: "t_lyon01", revision: 3,
+          possession_pct: 58, xg: 1.85, total_shots: 14, shots_on_target: 7, shots_off_target: 4,
+          blocked_shots: 3, shots_inside_box: 10, big_chances: 3, keeper_saves: 2, offsides: 1,
+          passes: 512, accurate_passes: 465, corners: 6, fouls: 8, yellow_cards: 1, red_cards: 0,
+          rating: 7.9, expires_at: later,
+        },
+      ],
+    },
+  };
+  const h = createLiveHandler(
+    {
+      state: async (id) => richTables.state[id] ?? null,
+      events: async (id) => richTables.events[id] ?? [],
+      stats: async (id) => richTables.stats[id] ?? [],
+    },
+    { clock: () => NOW, config: PUBLIC_CONFIG },
+  );
+  const res = await h(new Request("https://api.test/live/matches/m_rich01"));
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.events[0].relatedPlayerName, "M. Olise");
+  assert.deepEqual(body.stats[0], {
+    teamId: "t_lyon01",
+    revision: 3,
+    possessionPct: 58,
+    xg: 1.85,
+    totalShots: 14,
+    shotsOnTarget: 7,
+    shotsOffTarget: 4,
+    blockedShots: 3,
+    shotsInsideBox: 10,
+    bigChances: 3,
+    keeperSaves: 2,
+    offsides: 1,
+    passes: 512,
+    accuratePasses: 465,
+    corners: 6,
+    fouls: 8,
+    yellowCards: 1,
+    redCards: 0,
+  });
+  assert.equal("rating" in body.stats[0], false);
+});
+
+test("PL-71: GET /live/scores batches active scores without touching detail views; GET /live/matches/{id} throttles touchDetailView", async () => {
+  let nowMs = NOW;
+  const touched = [];
+  let touchShouldFail = false;
+  const scoreRows = [
+    { match: "lease#ingestor", lease_owner: "o1", expires_at: later },
+    { match: "quota#account", provider_paused_until: later, expires_at: later },
+    { match: "view#m_live02", detail_viewed_at: Math.floor(NOW / 1000), expires_at: later },
+    {
+      match: "m_live02", revision: 4, provider: "pitchapi", status: "in_play", minute: 53, minute_added: null,
+      period: "second_half", home_score: 1, away_score: 2, kickoff_at: "2025-09-20T19:00:00Z",
+      updated_at: "2025-09-20T20:10:00Z", core_families: [], expires_at: later,
+    },
+    {
+      match: "m_old009", revision: 2, status: "in_play", replaced_by: "m_live02", expires_at: later,
+    },
+    {
+      match: "m_stg009", revision: 1, status: "in_play", staging: true, expires_at: later,
+    },
+    {
+      match: "m_exp009", revision: 1, status: "in_play", expires_at: Math.floor(NOW / 1000) - 10,
+    },
+  ];
+  const byId = Object.fromEntries(scoreRows.map((r) => [r.match, r]));
+  const batchRead = {
+    state: async (id) => byId[id] ?? null,
+    events: async () => [],
+    stats: async () => [],
+    states: async () => scoreRows,
+    touchDetailView: async (id, ts) => {
+      touched.push([id, ts]);
+      if (touchShouldFail) throw new Error("ddb throttle");
+    },
+  };
+  const h = createLiveHandler(batchRead, { clock: () => nowMs, config: PUBLIC_CONFIG });
+
+  // 1. GET /live/scores returns compact active scores (incl. resolved alias), excludes meta/staging/expired, NEVER stamps detail view!
+  const scRes = await h(new Request("https://api.test/live/scores"));
+  assert.equal(scRes.status, 200);
+  assert.match(scRes.headers.get("cache-control"), /s-maxage=2\b/);
+  const scBody = await scRes.json();
+  assert.deepEqual(Object.keys(scBody.matches).sort(), ["m_live02", "m_old009"]);
+  assert.deepEqual(scBody.matches.m_live02.score, { home: 1, away: 2 });
+  assert.equal(scBody.matches.m_live02.minute, 53);
+  assert.equal(scBody.matches.m_live02.status, "in_play");
+  assert.equal("provider" in scBody.matches.m_live02, false);
+  assert.equal(scBody.matches.m_old009.match, "m_old009");
+  assert.deepEqual(scBody.matches.m_old009.score, { home: 1, away: 2 });
+  assert.equal(touched.length, 0, "GET /live/scores must NEVER stamp detail_viewed_at");
+  assert.equal((await h(new Request("https://api.test/live/scores?x=1"))).status, 400);
+  assert.equal((await h(new Request("https://api.test/live/scores", { method: "POST" }))).status, 405);
+  const shadowH = createLiveHandler(batchRead, { clock: () => nowMs, config: { provider: "pitchapi", exposure: "off" } });
+  assert.equal((await shadowH(new Request("https://api.test/live/scores"))).status, 404);
+
+  // 2. GET /live/matches/{id} stamps touchDetailView(targetId) at most once per 30 s per match (and swallows errors)!
+  const r1 = await h(new Request("https://api.test/live/matches/m_old009"));
+  assert.equal(r1.status, 200);
+  assert.equal(touched.length, 1);
+  assert.equal(touched[0][0], "m_live02", "alias read must stamp canonical targetId");
+  // Within 30 s: throttled (no second write).
+  nowMs += 10_000;
+  assert.equal((await h(new Request("https://api.test/live/matches/m_live02"))).status, 200);
+  assert.equal(touched.length, 1);
+  // After 30 s: stamps again; even if touchDetailView throws, GET still returns 200 OK!
+  nowMs += 25_000;
+  touchShouldFail = true;
+  assert.equal((await h(new Request("https://api.test/live/matches/m_live02"))).status, 200);
+  assert.equal(touched.length, 2);
+
+  // Astra P2-2 & P2-13: key_retired / out_of_scope FINAL targets excluded from /live/scores;
+  // retired alias resolving to active canonical target still resolves; freshAt exposed from last_fresh_at!
+  const retRows = [
+    { match: "m_ok0001", revision: 2, status: "in_play", minute: 40, home_score: 1, away_score: 0, expires_at: later, last_fresh_at: "2025-09-20T20:10:55Z", updated_at: "2025-09-20T20:10:00Z" },
+    { match: "m_ret001", revision: 2, status: "in_play", minute: 40, home_score: 2, away_score: 0, key_retired: true, expires_at: later },
+    { match: "m_oos001", revision: 2, status: "in_play", minute: 40, home_score: 3, away_score: 0, out_of_scope: true, expires_at: later },
+    { match: "m_ali001", revision: 1, status: "in_play", key_retired: true, replaced_by: "m_ok0001", expires_at: later },
+  ];
+  const retById = Object.fromEntries(retRows.map((r) => [r.match, r]));
+  const retRead = {
+    state: async (id) => retById[id] ?? null,
+    events: async () => [],
+    stats: async () => [],
+    states: async () => retRows,
+  };
+  const retRes = await createLiveHandler(retRead, { clock: () => nowMs, config: PUBLIC_CONFIG })(
+    new Request("https://api.test/live/scores"),
+  );
+  const retBody = await retRes.json();
+  assert.equal(retBody.matches.m_ret001, undefined, "key_retired final target must be excluded");
+  assert.equal(retBody.matches.m_oos001, undefined, "out_of_scope final target must be excluded");
+  assert.equal(retBody.matches.m_ali001?.score?.home, 1, "retired alias to active target must resolve");
+  assert.equal(retBody.matches.m_ok0001?.freshAt, "2025-09-20T20:10:55Z", "freshAt must come from last_fresh_at");
+
+  // Astra P2-4: slow/hanging touchDetailView must be bounded by touchTimeoutMs and never stall GET /live/matches/{id}!
+  let slowCalled = false;
+  const slowRead = { ...retRead, touchDetailView: () => { slowCalled = true; return new Promise(() => {}); } };
+  const t0 = Date.now();
+  const fastRes = await createLiveHandler(slowRead, { clock: () => nowMs, config: PUBLIC_CONFIG, touchTimeoutMs: 40 })(
+    new Request("https://api.test/live/matches/m_ok0001"),
+  );
+  assert.equal(fastRes.status, 200);
+  assert.ok(slowCalled);
+  assert.ok(Date.now() - t0 < 400, `hung touchDetailView stalled response for ${Date.now() - t0}ms`);
+
+  // R2-P2-5 & R2-P2-6: scoreItem exposes numeric generation; GET /live/matches/{alias} to excluded final target returns 404 & never stamps!
+  assert.equal(typeof retBody.matches.m_ok0001?.generation, "number", "scoreItem must expose numeric generation");
+  const exclTouches = [];
+  const exclRows = {
+    m_alx01: { match: "m_alx01", revision: 1, generation: 1, status: "in_play", key_retired: true, replaced_by: "m_oos01", expires_at: later },
+    m_oos01: { match: "m_oos01", revision: 2, generation: 2, status: "in_play", out_of_scope: true, home_score: 2, away_score: 1, kickoff_at: "2025-09-20T19:00:00Z", expires_at: later },
+  };
+  const exclHandler = createLiveHandler(
+    {
+      state: async (id) => exclRows[id] ?? null,
+      states: async () => Object.values(exclRows),
+      events: async () => [],
+      stats: async () => [],
+      touchDetailView: async (id) => exclTouches.push(id),
+    },
+    { clock: () => nowMs, config: PUBLIC_CONFIG },
+  );
+  assert.equal((await exclHandler(new Request("https://api.test/live/matches/m_alx01"))).status, 404);
+  assert.deepEqual(exclTouches, [], "excluded final target must never be stamped as detail-viewed");
+});

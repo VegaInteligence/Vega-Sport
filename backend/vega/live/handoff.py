@@ -208,13 +208,19 @@ def evaluate_comparison(state, events, view, public=None, *, log=None):
             "mismatched_fields": [],
         }
 
+    if state.get("live_score_captured"):
+        live_h = state.get("live_home_score")
+        live_a = state.get("live_away_score")
+    else:
+        live_h = state.get("live_home_score") if state.get("live_home_score") is not None else state.get("home_score")
+        live_a = state.get("live_away_score") if state.get("live_away_score") is not None else state.get("away_score")
     if view["score"] is None:
         _skip("score_unavailable")
-    elif state.get("home_score") is None or state.get("away_score") is None:
+    elif live_h is None or live_a is None:
         _skip("missing_live_score")
     else:
         compared_families.append("score")
-        live = f"{state['home_score']}-{state['away_score']}"
+        live = f"{live_h}-{live_a}"
         final = f"{view['score'][0]}-{view['score'][1]}"
         if live != final:
             out.append(("score", live, final))
