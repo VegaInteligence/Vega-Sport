@@ -58,7 +58,8 @@ test("a match minute by minute", () => {
 test("the expected goals of each side from the two strengths", () => {
   const model = { home_base: 0.26, home_slope: 0.93, away_base: 0.32, away_slope: 0.91 };
   close(rates(model, 1600, 1500), [Math.exp(0.26 + 0.93 * 0.4), Math.exp(0.32 - 0.91 * 0.4)]);
-  close(rates(model, 1600, 1500, true), [Math.exp(0.26 + 0.93 * 0.25), Math.exp(0.32 - 0.91 * 0.25)]);
+  close(rates(model, 1600, 1500, true), [Math.exp(0.29 + 0.92 * 0.25), Math.exp(0.29 - 0.92 * 0.25)]);
+  close(rates(model, 1600, 1600, true), [Math.exp(0.29), Math.exp(0.29)]);
   assert.ok(Math.abs(poisson(1.3).reduce((a, b) => a + b, 0) - 1) < 1e-12);
 });
 

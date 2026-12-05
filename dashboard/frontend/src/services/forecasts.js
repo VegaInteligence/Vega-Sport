@@ -301,9 +301,30 @@ export function withLive(answer, live, match) {
   const side = (teamId) => (teamId === match?.home?.id ? "home" : teamId === match?.away?.id ? "away" : null);
   const all = live.events || [];
   const kicks = all.filter((e) => e.period === "penalties" && !e.cancelled);
-  const events = all
-    .filter((e) => e.period !== "penalties" && !e.cancelled && e.minute != null && (LIVE_GOALS.has(e.type) || e.type === "red_card"))
-    .map((e) => ({ minute: e.minute, added: e.minuteAdded || 0, kind: e.type === "red_card" ? "red" : "goal", side: side(e.teamId) }));
+  const dismissedPlayers = new Set();
+  const dismissedSlots = new Set();
+  const events = [];
+  for (const e of all) {
+    if (e.period === "penalties" || e.cancelled || e.minute == null) continue;
+    const isGoal = LIVE_GOALS.has(e.type);
+    const isRed = e.type === "red_card" || e.type === "second_yellow";
+    if (!isGoal && !isRed) continue;
+    let minute = e.minute, added = e.minuteAdded || 0;
+    if (e.period === "first_half" && minute > 45) { added += minute - 45; minute = 45; }
+    else if (e.period === "second_half" && minute > 90) { added += minute - 90; minute = 90; }
+    if (isRed) {
+      if (e.playerId) {
+        const key = `${e.teamId}:${e.playerId}`;
+        if (dismissedPlayers.has(key)) continue;
+        dismissedPlayers.add(key);
+      } else {
+        const slot = `${e.teamId}:${minute}:${added}`;
+        if (dismissedSlots.has(slot)) continue;
+        dismissedSlots.add(slot);
+      }
+    }
+    events.push({ minute, added, kind: isRed ? "red" : "goal", side: side(e.teamId) });
+  }
   if (events.some((e) => !e.side)) return answer;
   const goals = (name) => events.filter((e) => e.kind === "goal" && e.side === name).length;
   if (goals("home") !== live.score?.home || goals("away") !== live.score?.away) return answer;

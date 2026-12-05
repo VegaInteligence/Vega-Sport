@@ -49,10 +49,14 @@ def _distinct_guard(alias, cols, chunk=40):
     return " OR ".join(parts)
 
 
+def _finite_real(expr):
+    return f"({expr} IS NOT NULL AND {expr} <> 'NaN'::real AND {expr} <> 'Infinity'::real AND {expr} <> '-Infinity'::real)"
+
+
 def _metric_aggregates(metric, alias, minutes, *, prefix=""):
     """SELECT items aggregating one metric over rows of `alias`."""
     col = f"{alias}.{metric.column}"
-    filled = f"{col} IS NOT NULL"
+    filled = _finite_real(col) if metric.real else f"{col} IS NOT NULL"
     names = [name for name, _ in metric_columns(metric, prefix=prefix, minutes=minutes is not None)]
     kinds = dict(metric_columns(metric, prefix=prefix, minutes=minutes is not None))
     items = []
@@ -74,10 +78,10 @@ def _metric_aggregates(metric, alias, minutes, *, prefix=""):
                 f"sum({weight}) FILTER (WHERE {both})",
             ]
         elif metric.rule == "max":
-            items.append(f"max({col})")
+            items.append(f"max({col}) FILTER (WHERE {filled})" if metric.real else f"max({col})")
         else:  # sum and match_mean keep the plain sum; a mean divides it by _n.
-            items.append(f"sum({col})")
-        items.append(f"count({col})")
+            items.append(f"sum({col}) FILTER (WHERE {filled})" if metric.real else f"sum({col})")
+        items.append(f"count(*) FILTER (WHERE {filled})" if metric.real else f"count({col})")
         if minutes is not None:
             items.append(f"sum({minutes}) FILTER (WHERE {filled})")
     return [f"({expr}){_cast(kinds[name])} AS {name}" for expr, name in zip(items, names)]
@@ -131,12 +135,20 @@ def _player_sql():
     # starting goalkeeper's own statistics, in his rows alone (070).
     nothing_faced = " AND coalesce(r.saves, 0) = 0 AND coalesce(r.goals_conceded, 0) = 0"
 
+    # Starting goalkeeper (position_id = 11) OR substitute goalkeeper (not starter, identified
+    # via stats position_id = 11 or presence of a goalkeeper-only stat, never catching bench outfielders).
+    is_keeper = (
+        "(lp.position_id = 11 OR (lp.is_starter IS NOT TRUE AND ("
+        "r.position_id = 11 OR r.saves IS NOT NULL OR r.goals_conceded IS NOT NULL "
+        "OR r.punches IS NOT NULL OR r.high_claims IS NOT NULL)))"
+    )
+
     def given(c):
         if c in ZERO_STATS:
             return f"coalesce(r.{c}, CASE WHEN r.touches IS NOT NULL AND z.{c} THEN 0 END) AS {c}"
         if c in KEEPER_ZERO_STATS:
             faced = nothing_faced if c in NO_SHOT_FACED else ""
-            return f"coalesce(r.{c}, CASE WHEN r.touches IS NOT NULL AND lp.position_id = 11{faced} AND z.{c} THEN 0 END) AS {c}"
+            return f"coalesce(r.{c}, CASE WHEN r.touches IS NOT NULL AND {is_keeper}{faced} AND z.{c} THEN 0 END) AS {c}"
         return f"r.{c}"
 
     read = ", ".join(given(c) for c in PLAYER_STATS_COLUMNS)
@@ -304,7 +316,7 @@ WITH played AS (
   LEFT JOIN core.rounds r ON r.id = m.round_id
   CROSS JOIN LATERAL (VALUES (m.home_team_id, m.home_score, m.away_score),
                              (m.away_team_id, m.away_score, m.home_score)) AS x(team_id, gf, ga)
-  WHERE m.competition_season_id = %(cs)s AND m.status = 'finished'
+  WHERE m.competition_season_id = %(cs)s AND m.status IN ('finished', 'awarded')
     AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL AND x.team_id IS NOT NULL
     AND coalesce(r.stage, 'regular') IN ('regular', 'group')
 ), totals AS (
@@ -336,7 +348,7 @@ WHERE s.competition_season_id = %(cs)s
     SELECT 1
     FROM core.matches m
     LEFT JOIN core.rounds r ON r.id = m.round_id
-    WHERE m.competition_season_id = %(cs)s AND m.status = 'finished'
+    WHERE m.competition_season_id = %(cs)s AND m.status IN ('finished', 'awarded')
       AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL
       AND coalesce(r.stage, 'regular') IN ('regular', 'group')
       AND (CASE WHEN r.stage = 'group' THEN 'group' END) IS NOT DISTINCT FROM s.stage
@@ -347,7 +359,8 @@ WHERE s.competition_season_id = %(cs)s
 
 GAME_STATE_GOALS_SQL = """
 SELECT m.id, m.home_team_id, m.away_team_id, m.home_score, m.away_score,
-  e.minute, e.minute_added, e.score_home, e.score_away
+  (m.home_score_et IS NOT NULL OR m.home_penalty_score IS NOT NULL) AS has_et,
+  e.minute, e.minute_added, e.team_id, e.period::text
 FROM core.matches m
 JOIN core.match_coverage c ON c.season_id = m.season_id AND c.match_id = m.id AND c.events = 'ok'
 LEFT JOIN core.match_events e ON e.season_id = m.season_id AND e.match_id = m.id AND e.event_type = 'goal'
@@ -355,7 +368,9 @@ LEFT JOIN core.match_events e ON e.season_id = m.season_id AND e.match_id = m.id
 WHERE m.competition_season_id = %(cs)s AND m.season_id = %(sid)s AND m.status = 'finished'
   AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL
   AND (%(all)s OR m.home_team_id = ANY(%(teams)s::integer[]) OR m.away_team_id = ANY(%(teams)s::integer[]))
-ORDER BY m.id, e.period, e.minute, e.minute_added NULLS FIRST, e.seq
+ORDER BY m.id,
+  CASE e.period::text WHEN 'first_half' THEN 1 WHEN 'second_half' THEN 2 WHEN 'extra_time' THEN 3 ELSE 4 END,
+  e.minute, e.minute_added NULLS FIRST, e.seq
 """
 
 STATE_COLUMNS = (
@@ -366,31 +381,69 @@ STATE_COLUMNS = (
 )
 
 
-def _match_states(home, away, final, goals):
-    """Per-team game states of one match, or None when the timeline does not reach the score."""
-    if goals and (goals[-1][2], goals[-1][3]) != final:
-        return None
+def _goal_clock(minute, added, period, extra_time):
+    """Map a goal's (minute, added, period) to a monotonic match timeline minute.
+    First-half stoppage is clamped to 45.0 so second-half starts cleanly at 45.0;
+    second-half stoppage uses real added minutes (90 + added) unless extra time followed."""
+    m = float(minute)
+    a = float(added or 0)
+    if period == "first_half":
+        return min(45.0, m)
+    if period == "second_half":
+        if extra_time:
+            return min(90.0, m)
+        return 90.0 + a + max(0.0, m - 90.0) if m >= 90.0 else m
+    if period == "extra_time":
+        return m + a
+    # Legacy rows without period: clamp 45+x at 45, treat 90+x as real added minutes.
+    if m == 45.0 and a > 0:
+        return 45.0
+    return m + a
+
+
+def _match_states(home, away, final, goals, *, extra_time=False):
+    """Per-team game states of one match, or None when the goal events do not reach `final`.
+    `goals`: [(minute, added, team_id, period)] reconstructed cumulatively from team_id so both
+    Opta (NULL score_home/score_away) and PitchAPI matches are handled identically."""
     if not goals and final != (0, 0):
         return None
     if len(goals) != final[0] + final[1]:
         return None
+    went_et = bool(extra_time) or any(
+        period == "extra_time" or (period is None and minute > 90)
+        for minute, _, _, period in goals
+    )
+    timeline = []
+    sh = sa = 0
+    for minute, added, team_id, period in goals:
+        if team_id == home:
+            sh += 1
+        elif team_id == away:
+            sa += 1
+        else:
+            return None
+        timeline.append((_goal_clock(minute, added, period, went_et), sh, sa))
+    if (sh, sa) != final:
+        return None
+    base_end = 120.0 if went_et else 93.0
+    end = max([base_end] + [t + 1.0 for t, _, _ in timeline if t >= base_end] + ([timeline[-1][0]] if timeline else []))
     out = {}
     for team, sign in ((home, 1), (away, -1)):
         diff, last, led, trailed = 0, 0.0, False, False
         spans = {"lead": 0.0, "level": 0.0, "behind": 0.0}
-        end = max([93.0] + [g[0] + 1 for g in goals])
-        for minute, _, score_home, score_away in goals:
-            spans["lead" if diff > 0 else "behind" if diff < 0 else "level"] += minute - last
-            last = minute
+        for clock, score_home, score_away in timeline:
+            step = max(0.0, clock - last)
+            spans["lead" if diff > 0 else "behind" if diff < 0 else "level"] += step
+            last = max(last, clock)
             diff = sign * (score_home - score_away)
             led |= diff > 0
             trailed |= diff < 0
-        spans["lead" if diff > 0 else "behind" if diff < 0 else "level"] += end - last
+        spans["lead" if diff > 0 else "behind" if diff < 0 else "level"] += max(0.0, end - last)
         gf, ga = (final[0], final[1]) if sign == 1 else (final[1], final[0])
         outcome = "win" if gf > ga else "draw" if gf == ga else "loss"
         first = None
-        if goals:
-            first = "for" if sign * (goals[0][2] - goals[0][3]) > 0 else "against"
+        if timeline:
+            first = "for" if sign * (timeline[0][1] - timeline[0][2]) > 0 else "against"
         out[team] = dict(outcome=outcome, first=first, led=led, trailed=trailed, spans=spans)
     return out
 
@@ -400,13 +453,13 @@ def refresh_game_states(conn, cs, sid, teams=None):
         GAME_STATE_GOALS_SQL, {"cs": cs, "sid": sid, "all": teams is None, "teams": list(teams or [])}
     ).fetchall()
     matches = {}
-    for mid, home, away, hs, as_, minute, added, sh, sa in rows:
-        entry = matches.setdefault(mid, {"home": home, "away": away, "final": (hs, as_), "goals": []})
+    for mid, home, away, hs, as_, has_et, minute, added, team_id, period in rows:
+        entry = matches.setdefault(mid, {"home": home, "away": away, "final": (hs, as_), "has_et": bool(has_et), "goals": []})
         if minute is not None:
-            entry["goals"].append((minute + (added or 0) / 100, None, sh, sa))
+            entry["goals"].append((minute, added or 0, team_id, period))
     totals = {}
     for entry in matches.values():
-        states = _match_states(entry["home"], entry["away"], entry["final"], entry["goals"])
+        states = _match_states(entry["home"], entry["away"], entry["final"], entry["goals"], extra_time=entry["has_et"])
         if states is None:
             continue
         for team, s in states.items():

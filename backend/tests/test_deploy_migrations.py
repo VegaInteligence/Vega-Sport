@@ -124,7 +124,9 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # GH #394 / VI-207 (SP-1): matches_revision_idx on core.matches(revision DESC) and vega_calc grant on ops.daily_steps.
          "202_speed_and_worker_fixes.sql",
          # GH #401 / VI-209 (P0-1): core.opta_position_id() helper and agg.performance_values agg.match_zeros alignment.
-         "203_p0_provider_contract.sql"]
+         "203_p0_provider_contract.sql",
+         # GH #402 / VI-210 (P0-2): Opta clock/second_yellow inplay events, non-negative home_weight_v2, historical club_squad, finished/penalties view guards.
+         "204_p0_match_engine_and_sql.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603

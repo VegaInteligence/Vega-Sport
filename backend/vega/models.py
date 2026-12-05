@@ -718,7 +718,7 @@ def refresh_squad_profiles(conn, season):
             """WITH a AS (
                  SELECT s.team_id, s.player_id, m.match_date, s.minutes_played AS minutes, core.age_on(p.birth_date, m.match_date) AS age
                  FROM core.player_match_stats s
-                 JOIN core.matches m ON m.id = s.match_id AND m.season_id = s.season_id
+                 JOIN core.matches m ON m.id = s.match_id AND m.season_id = s.season_id AND m.status = 'finished'
                  JOIN core.players p ON p.id = s.player_id
                  WHERE s.season_id = %(season)s AND s.minutes_played > 0 AND s.team_id IS NOT NULL),
                v AS (

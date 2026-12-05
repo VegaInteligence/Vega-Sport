@@ -46,6 +46,7 @@ CONSTRAINTS = {
 _SHOTS = """
 FROM core.shots s
 WHERE s.is_own_goal IS NOT TRUE AND s.outcome IS NOT NULL
+  AND s.period IS DISTINCT FROM 'penalties'
   AND s.x BETWEEN 0 AND {length} AND s.y BETWEEN 0 AND {width}
   AND NOT (s.x = 0 AND s.y = 0)
 """.format(length=PITCH_LENGTH, width=PITCH_WIDTH)
