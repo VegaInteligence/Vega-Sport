@@ -386,6 +386,8 @@ export default Object.freeze({
   "calendar.postponed": "Rinviata",
   "calendar.canceled": "Annullata",
   "calendar.abandoned": "Sospesa",
+  "calendar.suspended": "Sospesa",
+  "calendar.awarded": "A tavolino",
   "calendar.tbd": "Da confermare",
   "calendar.timeTbd": "Orario da confermare",
   "calendar.teamTbd": "Squadra da confermare",

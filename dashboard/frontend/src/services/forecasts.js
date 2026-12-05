@@ -329,7 +329,9 @@ export function withLive(answer, live, match) {
   const goals = (name) => events.filter((e) => e.kind === "goal" && e.side === name).length;
   if (goals("home") !== live.score?.home || goals("away") !== live.score?.away) return answer;
   const finished = live.status === "finished";
-  const shootout = live.period === "penalties" || kicks.length > 0;
+  const hasLivePenalties =
+    Number.isInteger(live.penalties?.home) && Number.isInteger(live.penalties?.away);
+  const shootout = live.period === "penalties" || kicks.length > 0 || hasLivePenalties;
   const extra = shootout || LIVE_EXTRA.has(live.period) || all.some((e) => LIVE_EXTRA.has(e.period));
   const top = extra ? 120 : 90;
   // The break of extra time is at the 105th; a shoot-out comes after the 120th.
@@ -345,9 +347,14 @@ export function withLive(answer, live, match) {
     Object.assign(end, { home: h > a ? 1 : 0, draw: h === a ? 1 : 0, away: h < a ? 1 : 0 });
   }
   const scored = (name) => kicks.filter((e) => e.type === "penalty_goal" && side(e.teamId) === name).length;
+  const penalties = hasLivePenalties
+    ? [live.penalties.home, live.penalties.away]
+    : kicks.length
+      ? [scored("home"), scored("away")]
+      : null;
   return {
     ...answer, status: finished ? "finished" : "in_play", points, events, live: true,
-    ...(extra ? { extraTime: true, penalties: kicks.length ? [scored("home"), scored("away")] : null } : {}),
+    ...(extra ? { extraTime: true, penalties } : {}),
   };
 }
 

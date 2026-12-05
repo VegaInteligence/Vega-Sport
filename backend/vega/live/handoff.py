@@ -89,7 +89,7 @@ def _read_core_snapshot(conn, match_id):
     penalty_score = (home_pen, away_pen) if (home_pen is not None or away_pen is not None) else None
     return {
         "status": status,
-        "score": (home_score, away_score) if status == "finished" and home_score is not None and away_score is not None else None,
+        "score": (home_score, away_score) if status in ("finished", "awarded") and home_score is not None and away_score is not None else None,
         "events": events == "ok",
         "stats": stats == "ok",
         "events_status": events,
@@ -122,10 +122,11 @@ def core_view(conn, match_id):
 
 
 def families(view):
-    """The families the site reads from core now (in FAMILIES order; strictly 'ok' only)."""
+    """The families the site reads from core now (in FAMILIES order; strictly 'ok' only, plus settled non-played statuses for score — PL-81)."""
     if view is None:
         return []
-    return [f for f, ok in (("score", view["score"] is not None), ("events", view["events"]), ("stats", view["stats"])) if ok]
+    score_core = view["score"] is not None or view.get("status") in SETTLED_STATUSES
+    return [f for f, ok in (("score", score_core), ("events", view["events"]), ("stats", view["stats"])) if ok]
 
 
 def is_settled(view, state_status=None):

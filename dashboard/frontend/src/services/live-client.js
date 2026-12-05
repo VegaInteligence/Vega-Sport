@@ -388,9 +388,31 @@ export function applyLive(state, message) {
             away: Number.isInteger(s.away_red_cards) && s.away_red_cards >= 0 ? s.away_red_cards : 0,
           }
         : next.reds;
+    const hasPenKeys = Object.hasOwn(s, "home_penalty_score") || Object.hasOwn(s, "away_penalty_score");
+    const validPen = (v) => Number.isInteger(v) && v >= 0;
+    const penalties = hasPenKeys
+      ? validPen(s.home_penalty_score) && validPen(s.away_penalty_score)
+        ? { home: s.home_penalty_score, away: s.away_penalty_score }
+        : null
+      : s.status === "scheduled"
+        ? null
+        : (next.penalties ?? null);
+    const suspended = Object.hasOwn(s, "suspended")
+      ? Boolean(s.suspended)
+      : s.status === "finished" || s.status === "abandoned" || s.status === "scheduled"
+        ? false
+        : Boolean(next.suspended);
+    const statusReason =
+      s.status !== "abandoned"
+        ? null
+        : Object.hasOwn(s, "status_reason")
+          ? (s.status_reason ?? null)
+          : (next.statusReason ?? null);
     next = {
-      ...next, status: s.status, minute: s.minute ?? null, minuteAdded: s.minute_added ?? null, period: s.period ?? null,
+      ...next, status: s.status, suspended, statusReason,
+      minute: s.minute ?? null, minuteAdded: s.minute_added ?? null, period: s.period ?? null,
       score: { home: s.home_score ?? null, away: s.away_score ?? null },
+      penalties,
       ...(reds ? { reds } : {}),
       finishedAt: s.finished_at ?? next.finishedAt ?? null,
       updatedAt: ts, freshAt: message.fresh_at ?? ts,

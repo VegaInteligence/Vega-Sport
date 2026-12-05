@@ -207,6 +207,25 @@ def _supported_kwargs(fn, candidates):
     return {k: v for k, v in candidates.items() if k in params}
 
 
+def _public_state(state):
+    """Strict explicit allowlist for AppSync state broadcast payloads (PL-79/PL-80/PL-81; zero provider fields)."""
+    return {
+        "status": state.get("status"),
+        "suspended": bool(state.get("suspended", False)),
+        "status_reason": state.get("status_reason") if state.get("status") == "abandoned" else None,
+        "minute": state.get("minute"),
+        "minute_added": state.get("minute_added"),
+        "period": state.get("period"),
+        "home_score": state.get("home_score"),
+        "away_score": state.get("away_score"),
+        "home_penalty_score": state.get("home_penalty_score"),
+        "away_penalty_score": state.get("away_penalty_score"),
+        "home_red_cards": state.get("home_red_cards"),
+        "away_red_cards": state.get("away_red_cards"),
+        "finished_at": state.get("finished_at"),
+    }
+
+
 def _public_event(item):
     out = {k: item[k] for k in PUBLIC_EVENT_FIELDS if k in item and item[k] is not None}
     out["is_cancelled"] = bool(item.get("is_cancelled", False))
@@ -1204,6 +1223,43 @@ class Ingestor:
                         self.log(f"live provider={self.adapter.name} match={match} outcome=untracked_rescheduled")
                     continue
 
+                # 1b. PL-82 (L2): Rescheduled fixture previously finalized as unplayed abandoned -> un-stick ONLY with
+                # concrete evidence that core moved (kickoff changed, core left SETTLED_STATUSES, or core became in_play/suspended)
+                # and zero unexpired events exist in the parent's committed generation (Fable #1, Astra #1, #4).
+                rescheduled_evidence = (
+                    state.get("core_status") in handoff.SETTLED_STATUSES
+                    or core_status in ("in_play", "suspended")
+                    or (new_kickoff is not None and new_kickoff != _when(state["kickoff_at"]))
+                )
+                state_gen = int(state.get("generation", 0) or 0)
+                has_active_gen_events = any(
+                    int(e.get("generation", 0) or 0) == state_gen
+                    and not e.get("removed")
+                    and e.get("expires_at", 0) > now.timestamp()
+                    for e in self._get_events(match)
+                )
+                if (
+                    state["status"] == "abandoned"
+                    and state.get("live_finalized")
+                    and state.get("home_score") is None
+                    and state.get("away_score") is None
+                    and core_status in ("not_started", "in_play", "suspended")
+                    and rescheduled_evidence
+                    and not state.get("staging")
+                    and not has_active_gen_events
+                ):
+                    delete_abandoned = getattr(self.store, "delete_unplayed_abandoned_state", None)
+                    if delete_abandoned is not None and delete_abandoned(
+                        match,
+                        revision=state.get("revision", 0),
+                        **self._fenced_kwargs(state=state, now=now),
+                    ):
+                        self._evict_match(match)
+                        if state in states:
+                            states.remove(state)
+                        self.log(f"live provider={self.adapter.name} match={match} outcome=untracked_rescheduled_abandoned")
+                    continue
+
                 # 2. Mid-game key rotation onto a new public id (m_old -> m_new): migrate live partition
                 #    EVEN IF the source row was interrupted in staging=True (Astra P1-02)!
                 if new_key is not None and new_key != match:
@@ -1244,14 +1300,41 @@ class Ingestor:
                 # 5. Core terminal transition (suspended is resumable and NOT in SETTLED_STATUSES — Astra P1-14 / Fable P2-1!).
                 if core_status == "finished" or core_status in handoff.SETTLED_STATUSES:
                     target_status = "finished" if core_status == "finished" else "abandoned"
-                    if candidate["status"] != target_status or not candidate.get("live_finalized"):
+                    target_reason = core_status if target_status == "abandoned" else None
+                    if (
+                        candidate["status"] != target_status
+                        or not candidate.get("live_finalized")
+                        or (target_status == "abandoned" and candidate.get("status_reason") != target_reason)
+                        or candidate.get("suspended")
+                    ):
                         if candidate["status"] not in ("finished", "abandoned") and target_status == "finished":
                             candidate["forced_finish"] = True
                         candidate["status"] = target_status
                         candidate["live_finalized"] = True
+                        candidate.pop("suspended", None)
+                        if target_reason is not None:
+                            candidate["status_reason"] = target_reason
+                        else:
+                            candidate.pop("status_reason", None)
                         if target_status == "finished" and not candidate.get("finished_at"):
                             candidate["finished_at"] = _iso(now)
                         changed = True
+                elif candidate["status"] in ("in_play", "half_time") and core_status is not None:
+                    # PL-79 (Fable #2, Astra #5): Fresh feed wins; when feed is silent (> 180 s or never fresh),
+                    # set suspended when core reports suspended, and clear ONLY when core itself leaves suspended
+                    # (never erasing a provider-reported suspension because core still says in_play!).
+                    last_fresh = _when(candidate.get("last_fresh_at"))
+                    if last_fresh is None or (now - last_fresh).total_seconds() > 180:
+                        if core_status == "suspended" and not candidate.get("suspended"):
+                            candidate["suspended"] = True
+                            changed = True
+                        elif (
+                            core_status != "suspended"
+                            and prev_state_copy.get("core_status") == "suspended"
+                            and candidate.get("suspended")
+                        ):
+                            candidate.pop("suspended", None)
+                            changed = True
 
                 # 6. Rescheduled within <= AHEAD -> update kickoff_at and propagate expiry.
                 old_kickoff = _when(candidate["kickoff_at"])
@@ -1268,7 +1351,11 @@ class Ingestor:
                 if changed and not candidate.get("staging") and not self._should_stop(now):
                     if not self._lease_match(match, now):
                         continue
-                    status_changed = candidate.get("status") != prev_state_copy.get("status")
+                    public_changed = (
+                        candidate.get("status") != prev_state_copy.get("status")
+                        or bool(candidate.get("suspended", False)) != bool(prev_state_copy.get("suspended", False))
+                        or candidate.get("status_reason") != prev_state_copy.get("status_reason")
+                    )
                     prev_rev = candidate.get("revision", 0)
                     candidate["lease_owner"] = self.owner
                     candidate["lease_until"] = (now + LEASE).timestamp()
@@ -1286,25 +1373,16 @@ class Ingestor:
                     self._states_cache[match] = dict(state)
                     for msg in logs_to_emit:
                         self.log(msg)
-                    if status_changed and not self._should_stop(now):
-                        self._publish_with_aliases(
-                            state,
-                            [{
-                                "match": match,
-                                "revision": state["revision"],
-                                "state": {
-                                    "status": state.get("status"),
-                                    "minute": state.get("minute"),
-                                    "minute_added": state.get("minute_added"),
-                                    "period": state.get("period"),
-                                    "home_score": state.get("home_score"),
-                                    "away_score": state.get("away_score"),
-                                    "home_red_cards": state.get("home_red_cards"),
-                                    "away_red_cards": state.get("away_red_cards"),
-                                    "finished_at": state.get("finished_at"),
-                                },
-                            }],
-                        )
+                    if public_changed and not self._should_stop(now):
+                        refresh_msg = {
+                            "match": match,
+                            "revision": state["revision"],
+                            "state": _public_state(state),
+                            "updated_at": state.get("updated_at"),
+                        }
+                        if state.get("last_fresh_at"):
+                            refresh_msg["fresh_at"] = state["last_fresh_at"]
+                        self._publish_with_aliases(state, [refresh_msg])
                     if new_expiry is not None and new_expiry != state.get("children_expires_at"):
                         self._propagate_expiry(state, new_expiry, now)
                 else:
@@ -1975,6 +2053,7 @@ class Ingestor:
             revision=prev_rev + 1,
             updated_at=_iso(now),
         )
+        candidate.pop("suspended", None)
         try:
             self.store.write_round(
                 candidate,
@@ -2623,10 +2702,38 @@ class Ingestor:
             # Astra P1-08: guard BOTH finished AND abandoned from stale/undated terminal transitions!
             if eff_status in ("finished", "abandoned") and state.get("status") not in ("finished", "abandoned"):
                 eff_status = state.get("status") if prev_rev > 0 else ("in_play" if eff_status == "finished" else state.get("status", "scheduled"))
+            elif eff_status == "scheduled" and state.get("status") in ("in_play", "half_time"):
+                eff_status = state["status"]
+                if eff_minute is None:
+                    eff_minute = state.get("minute")
+                if eff_added is None:
+                    eff_added = state.get("minute_added")
+                if eff_period is None:
+                    eff_period = state.get("period")
             if state.get("home_score") is not None and (eff_home is None or eff_home < state["home_score"]):
                 eff_home = state["home_score"]
             if state.get("away_score") is not None and (eff_away is None or eff_away < state["away_score"]):
                 eff_away = state["away_score"]
+
+        if eff_status in ("finished", "abandoned"):
+            eff_suspended = False
+        elif snap.is_stale or undated_guarded:
+            # Astra #5: never let a stale/undated scheduled frame clear an established suspension.
+            eff_suspended = bool(state.get("suspended", False))
+            if eff_suspended:
+                eff_period = state.get("period")
+        elif eff_status == "scheduled":
+            eff_suspended = False
+        else:
+            eff_suspended = bool(snap.is_suspended)
+
+        if eff_status == "abandoned":
+            if snap.is_stale or undated_guarded:
+                eff_status_reason = state.get("status_reason") or snap.status_reason or "abandoned"
+            else:
+                eff_status_reason = snap.status_reason or state.get("status_reason") or "abandoned"
+        else:
+            eff_status_reason = None
 
         fresh = {
             "status": eff_status,
@@ -2767,9 +2874,57 @@ class Ingestor:
             eff_home_reds = _side_reds(teams.get("home"))
             eff_away_reds = _side_reds(teams.get("away"))
 
+        # PL-80: Track oriented live shootout totals on StateTable + AppSync WS (explicit frame totals, else active shootout kicks).
+        if eff_status == "scheduled":
+            eff_pen_h = None
+            eff_pen_a = None
+        else:
+            if snap.home_penalty_score is not None and snap.away_penalty_score is not None:
+                eff_pen_h = snap.home_penalty_score
+                eff_pen_a = snap.away_penalty_score
+            else:
+                shoot_kicks = [
+                    e
+                    for e in all_gen_ev_map.values()
+                    if e.get("period") == "penalties"
+                    and e.get("event_type") in ("penalty_goal", "missed_penalty")
+                    and not e.get("removed")
+                    and not e.get("is_cancelled")
+                ]
+                h_tid, a_tid = teams.get("home"), teams.get("away")
+                # Astra #2 & #8: only derive from shoot_kicks when at least one kick exists AND every scored
+                # kick is attributable to home/away; never zero-fill an omitted shootout pair when no kicks arrived!
+                all_goals_attributed = all(
+                    e.get("team_id") in (h_tid, a_tid)
+                    for e in shoot_kicks
+                    if e.get("event_type") == "penalty_goal"
+                )
+                if shoot_kicks and h_tid and a_tid and all_goals_attributed:
+                    eff_pen_h = sum(1 for e in shoot_kicks if e.get("event_type") == "penalty_goal" and e.get("team_id") == h_tid)
+                    eff_pen_a = sum(1 for e in shoot_kicks if e.get("event_type") == "penalty_goal" and e.get("team_id") == a_tid)
+                else:
+                    eff_pen_h = None
+                    eff_pen_a = None
+            if eff_status in ("in_play", "half_time", "finished"):
+                if eff_pen_h is None and state.get("home_penalty_score") is not None:
+                    eff_pen_h = state["home_penalty_score"]
+                if eff_pen_a is None and state.get("away_penalty_score") is not None:
+                    eff_pen_a = state["away_penalty_score"]
+            if snap.is_stale or undated_guarded:
+                if state.get("home_penalty_score") is not None and (eff_pen_h is None or eff_pen_h < state["home_penalty_score"]):
+                    eff_pen_h = state["home_penalty_score"]
+                if state.get("away_penalty_score") is not None and (eff_pen_a is None or eff_pen_a < state["away_penalty_score"]):
+                    eff_pen_a = state["away_penalty_score"]
+
         fresh["home_red_cards"] = eff_home_reds
         fresh["away_red_cards"] = eff_away_reds
-        state_changed = any(state.get(f) != v for f, v in fresh.items())
+        fresh["home_penalty_score"] = eff_pen_h
+        fresh["away_penalty_score"] = eff_pen_a
+        state_changed = (
+            any(state.get(f) != v for f, v in fresh.items())
+            or bool(state.get("suspended", False)) != eff_suspended
+            or (state.get("status_reason") if state.get("status") == "abandoned" else None) != eff_status_reason
+        )
 
         # If state was previously interrupted in staging=True, ALWAYS rebuild cleanly in a brand-new generation > staging_generation!
         if not (state_changed or events or stats or finalized_changed or was_staging):
@@ -2790,6 +2945,17 @@ class Ingestor:
             live_finalized=live_finalized,
             next_seq=max(int(state.get("next_seq", 1) or 1), int(next_seq)),
         )
+        if eff_suspended:
+            candidate["suspended"] = True
+        else:
+            candidate.pop("suspended", None)
+        if eff_status_reason is not None:
+            candidate["status_reason"] = eff_status_reason
+        else:
+            candidate.pop("status_reason", None)
+        for pk in ("home_penalty_score", "away_penalty_score"):
+            if candidate.get(pk) is None:
+                candidate.pop(pk, None)
         for k, v in wm_updates.items():
             if v is None:
                 candidate.pop(k, None)
@@ -2817,11 +2983,15 @@ class Ingestor:
             candidate.pop("half_time_since", None)
         prev_home = prev_state_copy.get("home_score")
         prev_away = prev_state_copy.get("away_score")
+        prev_pen_h = prev_state_copy.get("home_penalty_score")
+        prev_pen_a = prev_state_copy.get("away_penalty_score")
         score_changed = (
             (eff_home is not None and prev_home is not None and eff_home != prev_home)
             or (eff_away is not None and prev_away is not None and eff_away != prev_away)
             or (prev_home is None and eff_home is not None and eff_home > 0)
             or (prev_away is None and eff_away is not None and eff_away > 0)
+            or (eff_pen_h is not None and eff_pen_h != prev_pen_h)
+            or (eff_pen_a is not None and eff_pen_a != prev_pen_a)
         )
         existing_ev_by_seq = {e["seq"]: e for e in committed_events}
         major_event_delta = any(
@@ -2937,8 +3107,8 @@ class Ingestor:
         if self._should_stop():
             return committed_at
 
-        # Public WebSocket broadcast using strict explicit allowlist with revision-stamped delta items (Astra P2-06, P2-08, R2-P2-12).
-        message = {"match": match, "revision": revision, "state": {**fresh, "finished_at": state.get("finished_at")}}
+        # Public WebSocket broadcast using strict explicit allowlist with revision-stamped delta items (Astra P2-06, P2-08, R2-P2-12, PL-79..81).
+        message = {"match": match, "revision": revision, "state": _public_state(state)}
         if state.get("last_fresh_at"):
             message["fresh_at"] = state["last_fresh_at"]
         broadcast_events = [_public_event(e) for e in delta_events if not e.get("removed") and e.get("expires_at", 0) > now.timestamp()]
@@ -3178,11 +3348,25 @@ class Ingestor:
         ):
             core_score_corrected = True
 
-        if families_changed or should_complete or need_discrepancy_check or core_settled_status or core_score_corrected or audit_changed or pending_funnel is not None:
+        # PL-80: propagate core's authoritative shootout pair when core owns score (without altering discrepancy check).
+        core_penalty_corrected = False
+        core_pen = view.get("penalty_score") if ("score" in families and view is not None) else None
+        if (
+            core_pen is not None
+            and core_pen[0] is not None
+            and core_pen[1] is not None
+            and (state.get("home_penalty_score") != core_pen[0] or state.get("away_penalty_score") != core_pen[1])
+        ):
+            core_penalty_corrected = True
+
+        core_reason = view.get("status") if (view is not None and view.get("status") in handoff.SETTLED_STATUSES) else None
+        core_reason_changed = bool(core_reason and state.get("status_reason") != core_reason)
+
+        if families_changed or should_complete or need_discrepancy_check or core_settled_status or core_score_corrected or core_penalty_corrected or core_reason_changed or audit_changed or pending_funnel is not None:
             if self._should_stop():
                 return
             prev_state_copy = dict(state)
-            revision = prev_rev + (1 if (families_changed or should_complete or core_settled_status or core_score_corrected) else 0)
+            revision = prev_rev + (1 if (families_changed or should_complete or core_settled_status or core_score_corrected or core_penalty_corrected or core_reason_changed) else 0)
             candidate = dict(state)
             candidate["lease_owner"] = self.owner
             candidate["lease_until"] = (now + LEASE).timestamp()
@@ -3196,11 +3380,20 @@ class Ingestor:
                 if core_score_corrected:
                     candidate["home_score"] = core_score[0]
                     candidate["away_score"] = core_score[1]
+            if core_penalty_corrected:
+                candidate["home_penalty_score"] = core_pen[0]
+                candidate["away_penalty_score"] = core_pen[1]
             if core_settled_status:
                 candidate["status"] = core_settled_status
                 candidate["live_finalized"] = True
+                candidate.pop("suspended", None)
                 if core_settled_status == "finished" and not candidate.get("finished_at"):
                     candidate["finished_at"] = _iso(now)
+            if core_reason:
+                candidate["status_reason"] = core_reason
+                candidate.pop("suspended", None)
+            elif candidate.get("status") != "abandoned":
+                candidate.pop("status_reason", None)
             if should_complete:
                 candidate["core_complete_at"] = _iso(now)
             if check_key is not None and not candidate.get("forced_finish"):
@@ -3226,20 +3419,10 @@ class Ingestor:
             if should_complete:
                 self._handoff_next_check[match] = now + timedelta(seconds=HANDOFF_CHECK_INTERVAL)
             self._states_cache[match] = dict(state)
-            if (families_changed or should_complete or core_settled_status or core_score_corrected) and not self._should_stop():
+            if (families_changed or should_complete or core_settled_status or core_score_corrected or core_penalty_corrected or core_reason_changed) and not self._should_stop():
                 payload = {"match": match, "revision": revision, "families": families}
-                if core_settled_status or (should_complete and state.get("status") == "abandoned"):
-                    payload["state"] = {
-                        "status": state.get("status"),
-                        "minute": state.get("minute"),
-                        "minute_added": state.get("minute_added"),
-                        "period": state.get("period"),
-                        "home_score": state.get("home_score"),
-                        "away_score": state.get("away_score"),
-                        "home_red_cards": state.get("home_red_cards"),
-                        "away_red_cards": state.get("away_red_cards"),
-                        "finished_at": state.get("finished_at"),
-                    }
+                if core_settled_status or core_penalty_corrected or core_reason_changed or (should_complete and state.get("status") == "abandoned"):
+                    payload["state"] = _public_state(state)
                 self._publish_with_aliases(state, [payload])
 
         # Persist idempotent daily discovery->comparison funnel aggregate per UTC day (Track A P1-4 / F10, PL-54 retry).

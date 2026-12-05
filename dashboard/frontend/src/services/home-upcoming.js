@@ -97,7 +97,7 @@ export function chooseUpcoming({ editorial = [], billboard, favourites = [], mat
   return [first, ...picked.filter((m) => m !== first)];
 }
 
-const NOT_UPCOMING = new Set(["finished", "in_play", "postponed", "canceled", "abandoned", "awarded"]);
+const NOT_UPCOMING = new Set(["finished", "in_play", "suspended", "postponed", "canceled", "abandoned", "awarded"]);
 // The card is the matches to come: a match leaves at kick-off (or once the feed says it started, ended, or was called off).
 // The home's strip uses the same rule for its matches to come (home-insights.js, scoreboardTicker).
 export const ahead = (m, now) => m.time >= now && !NOT_UPCOMING.has(m.fixture?.status);

@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 STATUSES = ("scheduled", "in_play", "half_time", "finished", "abandoned")
+ABANDONED_REASONS = ("postponed", "canceled", "awarded", "abandoned")
 EVENT_TYPES = ("goal", "own_goal", "penalty_goal", "missed_penalty", "yellow_card", "red_card", "substitution", "var")
 GOAL_TYPES = ("goal", "own_goal", "penalty_goal")
 PERIODS = ("first_half", "second_half", "extra_time", "penalties")
@@ -131,12 +132,25 @@ class Snapshot:
     is_stale: bool = False
     fetched_at: datetime | None = None
     age_seconds: int | None = None
+    home_penalty_score: int | None = None
+    away_penalty_score: int | None = None
+    is_suspended: bool = False
+    status_reason: str | None = None
 
     def __post_init__(self):
         _check(self.status in STATUSES, "status")
         _check(self.period is None or self.period in PERIODS, "period")
-        for value in (self.minute, self.minute_added, self.home_score, self.away_score):
+        for value in (
+            self.minute,
+            self.minute_added,
+            self.home_score,
+            self.away_score,
+            self.home_penalty_score,
+            self.away_penalty_score,
+        ):
             _check(_number(value), "state number")
+        _check(isinstance(self.is_suspended, bool), "snapshot is_suspended")
+        _check(self.status_reason is None or self.status_reason in ABANDONED_REASONS, "snapshot status_reason")
         _check(isinstance(self.is_live, bool), "snapshot is_live")
         _check(isinstance(self.is_stale, bool), "snapshot is_stale")
         _check(

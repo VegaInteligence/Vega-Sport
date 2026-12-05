@@ -386,6 +386,8 @@ export default Object.freeze({
   "calendar.postponed": "Uitgesteld",
   "calendar.canceled": "Afgelast",
   "calendar.abandoned": "Gestaakt",
+  "calendar.suspended": "Gestaakt",
+  "calendar.awarded": "Toegekend",
   "calendar.tbd": "Nog onbekend",
   "calendar.timeTbd": "Aanvang nog onbekend",
   "calendar.teamTbd": "Team nog onbekend",

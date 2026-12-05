@@ -90,12 +90,15 @@ function Shootout({ shootout, match }) {
       </ol>
     </div>
   );
+  const hasKicks = shootout.home.length > 0 || shootout.away.length > 0;
   return (
     <Card title={td("match.shootoutTitle")} action={<b className={s.shootScore}>{shootout.score}</b>}>
-      <div className={s.shootout}>
-        {side("home")}
-        {side("away")}
-      </div>
+      {hasKicks && (
+        <div className={s.shootout}>
+          {side("home")}
+          {side("away")}
+        </div>
+      )}
     </Card>
   );
 }
@@ -122,7 +125,7 @@ export default function MatchLive({ match, live, now = null, minMinute = null })
           <span className={`${s.state} ${s[status.tone]}`}>
             {status.tone !== "over" && <i aria-hidden="true" />}
             {status.clock}
-            {status.period && <em>{status.period}</em>}
+            {status.period && status.period !== status.clock && <em>{status.period}</em>}
           </span>
         }
       >

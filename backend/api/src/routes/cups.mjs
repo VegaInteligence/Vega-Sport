@@ -29,7 +29,7 @@ import { editionArtworkFields } from "../edition-artwork.mjs";
 import { scorersBy, withScorers } from "../international-goals.mjs";
 
 const LEAGUE = /^l_(?:[A-Za-z0-9]{6}|v\d{7})$/,
-  YEAR = /^\d{4}(?:\/\d{4})?$/;
+  YEAR = /^(?:\d{4}(?:[/-]\d{4})?(?: +[A-Za-z][A-Za-z0-9'/ -]{0,60})?|[A-Za-z][A-Za-z0-9_' -]{0,40}\d{4}(?:[/-]\d{4})?)$/;
 const iso = (v) => (v instanceof Date ? v.toISOString() : v ?? null);
 const isoTs = (v) => (v == null ? null : v instanceof Date ? v.toISOString() : new Date(v).toISOString());
 const pair = (a, b) => (a != null && b != null ? [a, b] : null);
@@ -250,6 +250,9 @@ async function nativeSnapshot(read, competition, season) {
       id: f.id, season: f.season, date: f.date, time_utc: f.time_utc, status: f.status,
       home_team: f.home_team, away_team: f.away_team, league: { ...f.league, season: f.season },
       score_home: f.score_home, score_away: f.score_away,
+      ...(f.score_penalty_home != null && f.score_penalty_away != null
+        ? { score_penalty_home: f.score_penalty_home, score_penalty_away: f.score_penalty_away }
+        : {}),
       ...editionArtworkFields(row.edition_emblem_url),
     };
   });
