@@ -12,6 +12,7 @@ import {
   WORLD_CUP_FALLBACK,
   WORLD_CUP_ID,
   mergeCupCatalog,
+  normalizeCompetitionQuery,
 } from "../dashboard/frontend/src/services/cup-catalog.js";
 import {
   editionArtworkUrl,
@@ -133,5 +134,79 @@ test("LG-05: directMediaCopy resolves valid media.vega.invalid SHA-256 reference
     undefined,
   ]) {
     assert.equal(directMediaCopy(bad), "", `must reject malformed reference: ${bad}`);
+  }
+});
+
+test("cup-catalog.js French labels use typographic apostrophes consistently and match cup-logos.json 1:1", () => {
+  const labeledEntries = [
+    [WORLD_CUP_FALLBACK.id, [WORLD_CUP_FALLBACK.name]],
+    ...OPEN_CUP_CATALOG.map((item) => [
+      item.id,
+      [item.name, ...(item.aliases || []), ...(item.coverage ? [item.coverage] : [])],
+    ]),
+    ...Object.entries(CUP_LABELS).map(([folder, labels]) => [`open-matchday:${folder}`, labels]),
+  ];
+
+  const badApostrophes = [];
+  let typographicCount = 0;
+  for (const [id, labels] of labeledEntries) {
+    assert.ok(labels.length > 0, `${id} must declare at least one label`);
+    for (const label of labels) {
+      assert.equal(typeof label, "string", `${id} label must be a string`);
+      assert.ok(label.trim().length > 0, `${id} label must be non-empty`);
+      if (/['\u2018]/.test(label)) {
+        badApostrophes.push(`${id}: ${label}`);
+      }
+      if (label.includes("\u2019")) {
+        typographicCount += 1;
+        assert.equal(
+          normalizeCompetitionQuery(label),
+          normalizeCompetitionQuery(label.replaceAll("\u2019", "'")),
+          `${id} typographic apostrophe must normalize identically to ASCII query`,
+        );
+      }
+    }
+  }
+  assert.ok(typographicCount > 0, "expected French labels with typographic apostrophes");
+  assert.deepEqual(
+    badApostrophes,
+    [],
+    `Cup catalog labels must use typographic apostrophe (’ / U+2019), not straight/left quotes: ${badApostrophes.join("; ")}`,
+  );
+
+  // Bidirectional 1:1 parity and metadata hygiene between cup-catalog.js and cup-logos.json.
+  const catalogIds = [
+    WORLD_CUP_ID,
+    ...OPEN_CUP_CATALOG.map((item) => item.id),
+    ...EXPECTED_CUP_LOGO_KEYS,
+  ];
+  assert.equal(
+    new Set(catalogIds).size,
+    catalogIds.length,
+    "cup-catalog.js must not contain duplicate competition IDs",
+  );
+  const logos = cupLogos.logos || {};
+  assert.deepEqual(
+    Object.keys(logos).sort(),
+    [...catalogIds].sort(),
+    "cup-logos.json keys must match cup-catalog.js entries 1:1 (no missing or orphaned keys)",
+  );
+  for (const [id, entry] of Object.entries(logos)) {
+    for (const field of ["source", "slug", "name"]) {
+      assert.ok(
+        typeof entry?.[field] === "string" && entry[field].trim().length > 0,
+        `cup-logos.json[${id}].${field} must be a non-empty string`,
+      );
+    }
+    assert.doesNotMatch(
+      entry.source,
+      /placeholder/i,
+      `cup-logos.json[${id}].source must name a real artwork source, not a placeholder`,
+    );
+    assert.doesNotMatch(
+      entry.name,
+      /['\u2018]/,
+      `cup-logos.json[${id}].name must use typographic apostrophe if an apostrophe is present`,
+    );
   }
 });
