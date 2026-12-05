@@ -194,12 +194,17 @@ const SUBSTITUTES_SHOWN = 3;
 const pointsOf = (scored, conceded) => (scored > conceded ? 3 : scored === conceded ? 1 : 0);
 
 /**
- * What followed a club's first change of each match: the points the score at that moment
- * would have given, the points taken, and the same split by the state of the score then.
+ * Strictly descriptive post-first-substitution score evolution (non-causal, GH #410 / VI-214):
+ * records the points implied by the score at the club's first change vs the final score,
+ * split by match state at the first change. Does NOT claim a causal effect of substitutions.
  */
 export function changeImpact(rows) {
   const state = () => ({ matches: 0, pointsThen: 0, points: 0 });
-  const out = { matches: 0, pointsThen: 0, points: 0, gained: 0, minute: null, leading: state(), level: state(), behind: state() };
+  const out = {
+    framing: "descriptive_non_causal",
+    matches: 0, pointsThen: 0, points: 0, gained: 0, minute: null,
+    leading: state(), level: state(), behind: state(),
+  };
   let minutes = 0, timed = 0;
   for (const r of rows) {
     if (!r.complete) continue;
@@ -300,7 +305,7 @@ function clubStyles(rows) {
   return best;
 }
 const styleVector = (style) => Object.keys(STYLE_AXES).map((k) => style?.centiles[k]);
-function compatibility(similarityValue, ref, cand, refStyle, candStyle) {
+export function compatibility(similarityValue, ref, cand, refStyle, candStyle) {
   const parts = {
     profile: similarityValue,
     role: ref && cand ? gapOf(SHARE_KEYS.map(([k]) => ref[`role_${k}`]), SHARE_KEYS.map(([k]) => cand[`role_${k}`]), FIT_MIN_SHARES) : null,
@@ -309,14 +314,32 @@ function compatibility(similarityValue, ref, cand, refStyle, candStyle) {
     effort: notBelow(ref?.effort, cand?.effort),
     discipline: notBelow(ref?.discipline, cand?.discipline),
   };
-  let weight = 0, total = 0;
-  for (const [k, w] of Object.entries(FIT_WEIGHTS)) if (parts[k] !== null) { weight += w; total += w * parts[k]; }
+  // Positive similarity core (profile, role, style) is renormalized across its available axes;
+  // one-sided `notBelow` checks (defense, effort, discipline) apply pure deficit penalties
+  // `(w / 100) * (100 - part)` so missing optional tracking (`effort` outside Premier League)
+  // never inflates or deflates the score by +2..+5 points.
+  const coreKeys = ["profile", "role", "style"];
+  const guardKeys = ["defense", "effort", "discipline"];
+  let coreWeight = 0, coreTotal = 0;
+  for (const k of coreKeys) {
+    if (parts[k] !== null) {
+      coreWeight += FIT_WEIGHTS[k];
+      coreTotal += FIT_WEIGHTS[k] * parts[k];
+    }
+  }
+  const coreScore = coreWeight > 0 ? coreTotal / coreWeight : 0;
+  const totalBudget = Object.values(FIT_WEIGHTS).reduce((s, w) => s + w, 0);
+  let deficitPenalty = 0;
+  for (const k of guardKeys) {
+    if (parts[k] !== null) deficitPenalty += (FIT_WEIGHTS[k] / totalBudget) * (100 - parts[k]);
+  }
   const gap = known(refStyle?.level) && known(candStyle?.level) ? Math.round(refStyle.level - candStyle.level) : null;
-  const penalty = gap !== null ? Math.max(0, gap - LEAGUE_GAP_FREE) * LEAGUE_GAP_COST : 0;
-  const fit = { score: Math.round(total / weight - penalty) };
+  const leaguePenalty = gap !== null ? Math.max(0, gap - LEAGUE_GAP_FREE) * LEAGUE_GAP_COST : 0;
+  const exact = Math.max(0, coreScore - deficitPenalty - leaguePenalty);
+  const fit = { score: Math.max(0, Math.round(exact)) };
   for (const k of Object.keys(FIT_WEIGHTS)) fit[k] = parts[k] === null ? null : Math.round(parts[k]);
   // The gap is returned only when it costs points (a weaker league beyond LEAGUE_GAP_FREE).
-  return { fit, exact: total / weight - penalty, levelGap: gap !== null && gap > LEAGUE_GAP_FREE ? gap : null };
+  return { fit, exact, levelGap: gap !== null && gap > LEAGUE_GAP_FREE ? gap : null };
 }
 const round = (v, d) => (known(v) ? Math.round(Number(v) * 10 ** d) / 10 ** d : null);
 /** What the comparison panel shows of a player in his team. */

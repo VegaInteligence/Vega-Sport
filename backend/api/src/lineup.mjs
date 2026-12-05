@@ -1,7 +1,8 @@
 /**
  * What a club's expected points become when one player plays in another's place: the same
- * calculation as backend/vega/lineup.py (rate, points, replace), which fits the model and
- * documents it; the two are held together by the values both test suites check.
+ * calculation as backend/vega/lineup.py (rate, points, points_against_league, replace),
+ * supporting both exact N-1 league opponent Elo arrays (eliminating Jensen's inequality)
+ * and scalar opponent Elo for backward compatibility.
  */
 import { outcome, rates } from "../../../dashboard/shared/inplay.js";
 
@@ -24,9 +25,24 @@ export function points(model, elo, opponents, shift = 0) {
   return 0.5 * (3 * win + drawAtHome) + 0.5 * (3 * winAway + drawAway);
 }
 
+/**
+ * Exact expected points per league match averaged across all N-1 actual league opponents
+ * (eliminating Jensen's inequality from evaluating at a single mean opponent Elo).
+ */
+export function pointsAgainstLeague(model, elo, opponentElos, shift = 0) {
+  if (!Array.isArray(opponentElos)) return points(model, elo, opponentElos, shift);
+  if (!opponentElos.length) return 0;
+  let total = 0;
+  for (const opp of opponentElos) total += points(model, elo, Number(opp), shift);
+  return total / opponentElos.length;
+}
+
 /** The Elo points and the expected points per league match a club gains when a player of
  *  own rate `rateIn` plays in the place of one of rate `rateOut`. */
 export function replace(model, eloPerUnit, elo, opponents, rateIn, rateOut) {
   const shift = eloPerUnit * (rateIn - rateOut);
-  return { shift, points: points(model, elo, opponents, shift) - points(model, elo, opponents) };
+  return {
+    shift,
+    points: pointsAgainstLeague(model, elo, opponents, shift) - pointsAgainstLeague(model, elo, opponents),
+  };
 }
