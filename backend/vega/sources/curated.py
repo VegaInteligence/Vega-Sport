@@ -10,7 +10,7 @@ import json
 import os
 from pathlib import Path
 
-from . import market_value_snapshot, player_fact_snapshot
+from . import alias_seed, market_value_snapshot, player_fact_snapshot
 
 # main's dashboard/shared (copied into the worker image), read as they are.
 SHARED = Path(os.environ.get("VEGA_SHARED_DIR", Path(__file__).resolve().parents[3] / "dashboard/shared"))
@@ -38,108 +38,10 @@ PLAYER_FACTS = {
         "contract_url": "https://www.intermiamicf.com/news/inter-miami-cf-signs-leo-messi-to-contract-extension",
     },
 }
-# Reviewed UEFA spellings of clubs (club_links() of the previous pipeline's collect_rankings.py
-# on main): a club named as the key is also known by the value. A drift test compares them.
-CLUB_ALIASES = {
-    "Newcastle United": "Newcastle United FC", "Nottingham Forest": "Nottingham Forest FC",
-    "Slovan Bratislava": "ŠK Slovan Bratislava", "PSG": "Paris Saint-Germain", "Inter": "Internazionale Milano",
-    "Inter Milan": "Internazionale Milano", "Manchester City": "Manchester City FC", "Manchester United": "Manchester United FC",
-    "Tottenham": "Tottenham Hotspur", "Bayern München": "Bayern München", "Bayern Munich": "Bayern München",
-    "Barcelona": "FC Barcelona", "Atletico Madrid": "Atlético de Madrid", "Atlético Madrid": "Atlético de Madrid",
-    "Sporting CP": "Sporting Clube de Portugal", "FC Porto": "FC Porto", "FC København": "FC København", "FCSB": "FCSB",
-    "Bodø/Glimt": "Bodø/Glimt",
-    # The domestic cups' sources (open-matchday, OpenLigaDB) write PitchAPI's clubs their own way:
-    # each spelling below was reviewed against PitchAPI's club of the same country (VI-21, 17 Nov
-    # 2026). Near names of other clubs are left out on purpose: « A. Salzburg » (SV Austria
-    # Salzburg), « C.F. Benfica » (Clube Futebol Benfica), « Excelsior '31 », « RKAV Volendam »,
-    # « FC Lustenau », « FC United » (of Manchester), the U21 teams, « Deportivo » and « Estrela ».
-    # Germany.
-    "1. FC Union Berlin": "Union Berlin", "1. FC Magdeburg": "Magdeburg", "Bayer 04 Leverkusen": "Bayer Leverkusen",
-    "SV Werder Bremen": "Werder Bremen", "VfL Bochum": "Bochum", "VfL Wolfsburg": "Wolfsburg", "FC St. Pauli": "St. Pauli",
-    "TSG Hoffenheim": "Hoffenheim", "1. FC Heidenheim 1846": "FC Heidenheim", "SC Freiburg": "Freiburg",
-    # open-matchday's Coppa Italia and German cup (the cups' check, 17 Nov 2026).
-    "Internazionale": "Inter", "FC Cologne": "1. FC Köln",
-    "SV Darmstadt 98": "Darmstadt", "SC Paderborn 07": "Paderborn", "1. FC Kaiserslautern": "Kaiserslautern",
-    "SpVgg Greuther Fürth": "Greuther Fürth", "FC Schalke 04": "Schalke 04", "SV 07 Elversberg": "Elversberg",
-    "SV Elversberg": "Elversberg", "FC Augsburg": "Augsburg", "1. FSV Mainz 05": "Mainz 05", "Mainz": "Mainz 05",
-    "SV Wehen Wiesbaden": "Wehen Wiesbaden", "FC Bayern München": "Bayern München", "SV Waldhof Mannheim": "Waldhof Mannheim",
-    "1. FC Saarbrücken": "Saarbrücken", "SC Verl": "Verl", "SC Verl 1924": "Verl", "FC Erzgebirge Aue": "Erzgebirge Aue",
-    "SG Sonnenhof Großaspach": "Sonnenhof Großaspach", "SG Sonnenhof Großaspch": "Sonnenhof Großaspach",
-    "Grossaspach": "Sonnenhof Großaspach", "Preußen Münster": "Preussen Münster", "TSV Eintracht Braunschweig": "Eintracht Braunschweig",
-    "DSC Arminia Bielefeld": "Arminia Bielefeld", "Hamburg SV": "Hamburger SV", "TSV 1860 München": "1860 München",
-    "Hertha Berlin": "Hertha BSC",
-    # England.
-    "Cambridge Utd": "Cambridge United", "Oxford Utd": "Oxford United", "Huddersfield": "Huddersfield Town",
-    "Sheffield Wed": "Sheffield Wednesday", "Northampton": "Northampton Town", "Cheltenham": "Cheltenham Town",
-    "Shrewsbury": "Shrewsbury Town", "Harrogate": "Harrogate Town", "Leicester": "Leicester City", "Fleetwood": "Fleetwood Town",
-    "Mansfield": "Mansfield Town", "Forest Green": "Forest Green Rovers", "Peterborough": "Peterborough United",
-    "Hartlepool": "Hartlepool United", "Salford": "Salford City", "Colchester": "Colchester United", "Swindon": "Swindon Town",
-    "Grimsby": "Grimsby Town", "Crawley": "Crawley Town", "Rotherham": "Rotherham United", "Doncaster": "Doncaster Rovers",
-    "Accrington": "Accrington Stanley", "Exeter": "Exeter City", "Carlisle": "Carlisle United", "Tranmere": "Tranmere Rovers",
-    "Plymouth": "Plymouth Argyle", "Luton": "Luton Town", "Newport": "Newport County", "Oldham": "Oldham Athletic",
-    "Burton": "Burton Albion", "Sutton": "Sutton United", "Crewe": "Crewe Alexandra", "Wigan": "Wigan Athletic",
-    "Wycombe": "Wycombe Wanderers",
-    # Scotland, Spain, Italy.
-    "Dundee Utd": "Dundee United", "Mirandés": "CD Mirandes", "Huesca": "SD Huesca", "Burgos": "Burgos CF", "CD Sabadell": "Sabadell",
-    "Dep. A Coruna": "Deportivo A Coruña", "Ceuta": "AD Ceuta FC", "Alavés": "Deportivo Alavés", "US Avellino": "Avellino",
-    "AS Roma": "Roma", "AC Milan": "Milan", "Vicenza": "LR Vicenza",
-    # Netherlands, Portugal, Austria, Switzerland, Poland.
-    "FC Eindhoven": "Eindhoven", "SC Cambuur": "Cambuur", "FC Den Bosch": "Den Bosch", "Almere City": "Almere City FC",
-    "FC Dordrecht": "Dordrecht", "Heerenveen": "SC Heerenveen", "G.A. Eagles": "Go Ahead Eagles", "Zwolle": "PEC Zwolle",
-    "Heracles Almelo": "Heracles", "Feyenoord Rotterdam": "Feyenoord", "Roda JC Kerkrade": "Roda JC", "Oss": "TOP Oss",
-    "Ajax Amsterdam": "Ajax", "SC Farense": "Farense", "Casa Pia": "Casa Pia AC", "Vitoria Guimaraes": "Vitória de Guimarães",
-    "Pacos Ferreira": "Pacos de Ferreira", "Austria Vienna": "Austria Wien", "A. Klagenfurt": "SK Austria Klagenfurt",
-    "A. Lustenau": "Austria Lustenau", "SK Rapid": "Rapid Wien", "Tirol": "WSG Tirol", "Admira": "Admira Moedling",
-    "Zurich": "FC Zürich", "Grasshoppers": "Grasshopper", "Termalica B-B.": "Termalica Nieciecza",
-    # OpenFootball's national cup archives (2024/25), reviewed the same way (VI-21, 17 Nov 2026). Left out on
-    # purpose: « CF Benfica » (Lisbon's other club), « ASK Klagenfurt », « Austria Salzburg », « AC Paris 15 »,
-    # « TA Rennes », « Excelsior '31 », « Excelsior Maassluis », « RKAV Volendam », « AFC Ajax Zaterdag ».
-    "RB Salzburg": "Salzburg", "SCR Altach": "Altach", "SV Ried": "Ried", "TSV Hartberg": "Hartberg", "FC Blau Weiß Linz": "BW Linz",
-    "FC Admira Wacker": "Admira Moedling",
-    "CA Osasuna": "Osasuna", "CD Alavés": "Deportivo Alavés", "CD Castellón": "Castellón", "CD Eldense": "Eldense", "CD Leganés": "Leganés",
-    "CD Tenerife": "Tenerife", "Cádiz CF": "Cádiz", "Córdoba CF": "Córdoba", "Deportivo La Coruña": "Deportivo A Coruña", "Elche CF": "Elche",
-    "Espanyol Barcelona": "Espanyol", "Getafe CF": "Getafe", "Girona FC": "Girona", "Granada CF": "Granada", "Levante UD": "Levante",
-    "Málaga CF": "Málaga", "RC Celta": "Celta Vigo", "RCD Mallorca": "Mallorca", "SD Eibar": "Eibar", "Sevilla FC": "Sevilla",
-    "UD Almería": "Almería", "UD Las Palmas": "Las Palmas", "Valencia CF": "Valencia", "Villarreal CF": "Villarreal",
-    "AC Monza": "Monza", "AC Reggiana 1919": "Reggiana", "ACF Fiorentina": "Fiorentina", "Bologna FC": "Bologna", "Cagliari Calcio": "Cagliari",
-    "Calcio Padova": "Padova", "Carrarese Calcio": "Carrarese", "Cesena FC": "Cesena", "Como 1907": "Como", "Empoli FC": "Empoli",
-    "FC Südtirol": "Südtirol", "Frosinone Calcio": "Frosinone", "Genoa CFC": "Genoa", "Lazio Roma": "Lazio", "Mantova 1911 SSD": "Mantova",
-    "Modena FC": "Modena", "Palermo FC": "Palermo", "Parma Calcio 1913": "Parma", "Pisa SC": "Pisa", "SSC Bari": "Bari", "SSC Napoli": "Napoli",
-    "Sassuolo Calcio": "Sassuolo", "Spezia Calcio": "Spezia", "Torino FC": "Torino", "US Catanzaro": "Catanzaro", "US Cremonese": "Cremonese",
-    "US Lecce": "Lecce", "US Salernitana 1919": "Salernitana", "Udinese Calcio": "Udinese", "Venezia FC": "Venezia",
-    "Arsenal FC": "Arsenal", "Barnsley FC": "Barnsley", "Barrow AFC": "Barrow", "Blackpool FC": "Blackpool", "Brentford FC": "Brentford",
-    "Bromley FC": "Bromley", "Burnley FC": "Burnley", "Chelsea FC": "Chelsea", "Chesterfield FC": "Chesterfield", "Everton FC": "Everton",
-    "Fulham FC": "Fulham", "Gillingham FC": "Gillingham", "Liverpool FC": "Liverpool", "Middlesbrough FC": "Middlesbrough", "Millwall FC": "Millwall",
-    "Morecambe FC": "Morecambe", "Port Vale FC": "Port Vale", "Portsmouth FC": "Portsmouth", "Reading FC": "Reading", "Southampton FC": "Southampton",
-    "Stevenage FC": "Stevenage", "Sunderland AFC": "Sunderland", "Walsall FC": "Walsall", "Watford FC": "Watford", "Wrexham AFC": "Wrexham",
-    "Barnet FC": "Barnet", "Rochdale AFC": "Rochdale",
-    "AJ Auxerre": "Auxerre", "AS Monaco": "Monaco", "AS Nancy Lorraine": "Nancy", "AS Saint-Étienne": "Saint-Étienne", "Amiens SC": "Amiens",
-    "Angers SCO": "Angers", "Clermont Foot 63": "Clermont Foot", "Dijon FCO": "Dijon", "EA Guingamp": "Guingamp", "ESTAC Troyes": "Troyes",
-    "FC Annecy": "Annecy FC", "FC Lorient": "Lorient", "FC Metz": "Metz", "FC Nantes": "Nantes", "FC Sochaux": "Sochaux",
-    "Girondins Bordeaux": "Bordeaux", "Grenoble Foot 38": "Grenoble", "Havre AC": "Le Havre", "Le Mans FC": "Le Mans", "Lille OSC": "Lille",
-    "Montpellier HSC": "Montpellier", "OGC Nice": "Nice", "Olympique Marseille": "Marseille", "Olympique Lyonnais": "Lyon", "Pau FC": "Pau",
-    "RC Lens": "Lens", "RC Strasbourg": "Strasbourg", "Red Star FC": "Red Star", "Rodez AF": "Rodez", "Stade Brestois 29": "Brest",
-    "Stade Lavallois": "Laval", "Stade Rennais": "Rennes", "Stade de Reims": "Reims", "Toulouse FC": "Toulouse", "US Boulogne": "Boulogne",
-    "USL Dunkerque": "Dunkerque",
-    # The five big leagues' archived seasons 2010/11-2020/21 (openfootball, engsoccerdata), reviewed against the site's
-    # club of the same country on 23 Nov 2026. « Parma FC » (folded in 2015) is left out on purpose.
-    "Athletic Bilbao": "Athletic Club", "RC Celta de Vigo": "Celta Vigo", "Real Betis Balompié": "Real Betis",
-    "Real Sociedad de Fútbol": "Real Sociedad", "TSG 1899 Hoffenheim": "Hoffenheim",
-    "Atalanta BC": "Atalanta", "Bologna FC 1909": "Bologna", "SS Lazio": "Lazio", "UC Sampdoria": "Sampdoria",
-    "Olympique Lyon": "Lyon", "Stade Brest": "Brest", "Stade Reims": "Reims", "Stade Rennes": "Rennes",
-    "1899 Hoffenheim": "Hoffenheim", "Bor. Mönchengladbach": "Borussia Mönchengladbach", "FC Ingolstadt 04": "FC Ingolstadt", "SSV Ulm 1846": "Ulm",
-    "SV Meppen": "Meppen", "SV Sandhausen": "Sandhausen",
-    "AFC Ajax": "Ajax", "SBV Excelsior": "Excelsior", "VVV-Venlo": "VVV",
-    "Académico de Viseu": "Académico Viseu", "CD Nacional": "Nacional", "CD Santa Clara": "Santa Clara", "CD Tondela": "Tondela",
-    "CS Marítimo": "Marítimo", "Estrela Amadora": "Estrela da Amadora", "FC Alverca": "Alverca", "FC Arouca": "Arouca", "FC Famalicão": "Famalicão",
-    "FC Vizela": "Vizela", "GD Chaves": "Chaves", "GD Estoril": "Estoril", "Moreirense FC": "Moreirense", "Portimonense SC": "Portimonense",
-    "Rio Ave FC": "Rio Ave", "SL Benfica": "Benfica", "Sporting Braga": "Braga", "Vitória Guimarães": "Vitória de Guimarães", "União Torreense": "Torreense",
-    "AC Bellinzona": "Bellinzona", "BSC Young Boys": "Young Boys", "Etoile Carouge FC": "Etoile Carouge", "FC Aarau": "Aarau", "FC Basel 1893": "Basel",
-    "FC Lugano": "Lugano", "FC Luzern": "Luzern", "FC Rapperswil-Jona": "Rapperswil-Jona", "FC Schaffhausen": "Schaffhausen", "FC Sion": "Sion",
-    "FC St. Gallen": "St. Gallen", "FC Stade Nyonnais": "Stade Nyonnais", "FC Thun Berner Oberland": "Thun", "FC Wil 1900": "Wil",
-    "FC Winterthur": "Winterthur", "Grasshopper Club Zürich": "Grasshopper", "Neuchâtel Xamax FCS": "Xamax", "SC Kriens": "Kriens",
-    "Servette FC": "Servette", "Yverdon Sport FC": "Yverdon", "FC Lausanne-Sport": "Lausanne",
-}
+# Reviewed club spellings loaded from the unified legacy seed (`data/team_aliases_seed.json`, GH #393 / VI-206).
+# At runtime `core.entity_names` (including `kind='historical'` and `kind='alias'`) is authoritative:
+# do NOT hardcode new club names here — record them in PostgreSQL via `python3 -m vega.panna --mode entity-alias`.
+CLUB_ALIASES = alias_seed.mapping("club_aliases")
 
 
 # The home's editorial lists (doc "Accueil": core.editorial_lists), as main's
@@ -465,7 +367,7 @@ def stadium_plans(conn):
 # The country a spelling of CLUB_ALIASES was reviewed for, when several clubs bear its name: « Barcelona » is the
 # Spanish club, never Ecuador's Barcelona SC (VI-21, 19 Nov 2026; FAILURE_MODES.md §39). A name several clubs bear
 # without an entry here gives its spelling to none of them.
-CLUB_ALIAS_COUNTRIES = {"Barcelona": "ESP"}
+CLUB_ALIAS_COUNTRIES = alias_seed.mapping("club_alias_countries")
 
 
 def club_aliases(conn):
