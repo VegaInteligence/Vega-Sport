@@ -1,6 +1,7 @@
 """Deterministic, zero-duplicate multi-provider reconciliation for competitions, teams, matches, and players."""
 
 from collections import Counter, defaultdict
+import contextlib
 from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -1785,19 +1786,35 @@ def _lineup_players_match_aet(
     return side_counts[0] >= 5 and side_counts[1] >= 5
 
 
-def _find_played_fact_mids(conn, sid_mid_pairs: list[tuple[int, int]]) -> set[int]:
-    """Partition-pruned (season_id, match_id) EXISTS check across ALL played-fact tables (never scans 119M match_actions!)."""
+def _find_played_fact_mids(
+    conn,
+    sid_mid_pairs: list[tuple[int, int]],
+    *,
+    ignore_pre_match: bool = False,
+) -> set[int]:
+    """Partition-pruned (season_id, match_id) EXISTS check across ALL played-fact tables (never scans 119M match_actions!).
+
+    When `ignore_pre_match=True` (PN-110 team-key rotation ghost detection), excludes `core.lineup_players` and
+    `core.match_h2h` because the planner pre-fetches h2h (7d before kickoff) and forecast lineups (48h before kickoff)
+    on unplayed ghosts.
+    """
     if not sid_mid_pairs:
         return set()
     sids = [int(s) for s, _m in sid_mid_pairs]
     mids = [int(m) for _s, m in sid_mid_pairs]
+    pre_match_clauses = (
+        ""
+        if ignore_pre_match
+        else """EXISTS (SELECT 1 FROM core.lineup_players x WHERE x.season_id = c.sid AND x.match_id = c.mid)
+                  OR EXISTS (SELECT 1 FROM core.match_h2h x WHERE x.season_id = c.sid AND x.match_id = c.mid)
+                  OR """
+    )
     return {
         r[0]
         for r in conn.execute(
-            """SELECT c.mid
+            f"""SELECT c.mid
                FROM unnest(%s::smallint[], %s::integer[]) AS c(sid, mid)
-               WHERE EXISTS (SELECT 1 FROM core.lineup_players x WHERE x.season_id = c.sid AND x.match_id = c.mid)
-                  OR EXISTS (SELECT 1 FROM core.team_match_stats x WHERE x.season_id = c.sid AND x.match_id = c.mid)
+               WHERE {pre_match_clauses}EXISTS (SELECT 1 FROM core.team_match_stats x WHERE x.season_id = c.sid AND x.match_id = c.mid)
                   OR EXISTS (SELECT 1 FROM core.team_match_advanced x WHERE x.season_id = c.sid AND x.match_id = c.mid)
                   OR EXISTS (SELECT 1 FROM core.team_heatmaps x WHERE x.season_id = c.sid AND x.match_id = c.mid)
                   OR EXISTS (SELECT 1 FROM core.pass_network_teams x WHERE x.season_id = c.sid AND x.match_id = c.mid)
@@ -1812,7 +1829,6 @@ def _find_played_fact_mids(conn, sid_mid_pairs: list[tuple[int, int]]) -> set[in
                   OR EXISTS (SELECT 1 FROM core.shots x WHERE x.season_id = c.sid AND x.match_id = c.mid)
                   OR EXISTS (SELECT 1 FROM core.match_actions x WHERE x.season_id = c.sid AND x.match_id = c.mid)
                   OR EXISTS (SELECT 1 FROM core.match_momentum x WHERE x.season_id = c.sid AND x.match_id = c.mid)
-                  OR EXISTS (SELECT 1 FROM core.match_h2h x WHERE x.season_id = c.sid AND x.match_id = c.mid)
                   OR EXISTS (SELECT 1 FROM core.opta_lineup_details x WHERE x.season_id = c.sid AND x.match_id = c.mid)
                   OR EXISTS (SELECT 1 FROM core.opta_player_match_extra x WHERE x.season_id = c.sid AND x.match_id = c.mid)
                   OR EXISTS (SELECT 1 FROM core.opta_player_xmetrics x WHERE x.season_id = c.sid AND x.match_id = c.mid)
@@ -2193,6 +2209,7 @@ def reconcile_matches(
     updates: list[tuple] = []
     inserts: list[tuple] = []
     insert_opta_keys: list[tuple[str, int, int, int, int, date | None, int | None, int | None, str]] = []
+    bound_opta_collision_cands: list[tuple[str, int, int, int, int, date, int | None, int | None, str]] = []
     coverage_pairs: set[tuple[int, int]] = set()
     prov_mids: set[int] = set()
     team_seasons_pairs: set[tuple[int, int]] = set()
@@ -2699,6 +2716,25 @@ def reconcile_matches(
                 prov_mids.add(vega_mid)
             team_seasons_pairs.add((cur[12] or htid, cur[10]))
             team_seasons_pairs.add((cur[13] or atid, cur[10]))
+            # PN-109 prevention: detect already-bound Opta-only match that converged onto a PitchAPI-only fixture
+            if vega_mid not in pitch_mids and cur[10] is not None and new_day is not None:
+                c_ht = cur[12] or htid
+                c_at = cur[13] or atid
+                if c_ht and c_at and any(
+                    em_mid != vega_mid
+                    and em_mid in pitch_mids
+                    and em_mid not in opta_linked_mids
+                    and em_ed == cur[10]
+                    and em_day is not None
+                    and abs((new_day - em_day).days) <= 2
+                    and _scores_ok(final_hs, final_as, em_hs, em_as)
+                    for em_mid, _em_sid, em_ed, em_day, em_hs, em_as, _em_st in by_teams.get((c_ht, c_at), ())
+                ):
+                    fx_i = item["fx"]
+                    bound_opta_collision_cands.append((
+                        opta_mid, vega_mid, int(cur[10]), int(c_ht), int(c_at),
+                        new_day, final_hs, final_as, f"{fx_i['home_team']} vs {fx_i['away_team']}",
+                    ))
         else:
             ins_round_id = _qualifying_round_id(ed_id) if _is_uefa_summer_qualifying(ed_id, sid, mday) else None
             inserts.append((ed_id, sid, ins_round_id, mday, status, htid, atid, hs, as_, hs_ht, as_ht, vid, rid, att, status))
@@ -2902,6 +2938,10 @@ def reconcile_matches(
                 "INSERT INTO core.team_seasons(team_id, competition_season_id) SELECT * FROM unnest(%s::integer[], %s::integer[]) ON CONFLICT DO NOTHING",
                 ([p[0] for p in team_seasons_pairs], [p[1] for p in team_seasons_pairs]),
             )
+        if bound_opta_collision_cands:
+            stats["bound_match_collisions_flagged"] = _flag_bound_opta_match_collisions(
+                conn, bound_opta_collision_cands
+            )
         if dirty_matches or dirty_editions:
             # Astra R5 P1-2: Universal lock order — ops.dirty_scopes (sorted by edition) BEFORE ops.resource_versions!
             scope_rows = sorted(
@@ -2939,6 +2979,62 @@ def reconcile_matches(
             )
 
     return linked, stats
+
+
+def _flag_bound_opta_match_collisions(
+    conn,
+    candidates: list[tuple[str, int, int, int, int, date, int | None, int | None, str]],
+) -> int:
+    """Queue deduplicated ops.identity_review rows when an already-bound Opta-only match collides
+    unambiguously (same edition, canonical home/away, ±2d, compatible scores) with a PitchAPI-only match (PN-109).
+    """
+    if not candidates:
+        return 0
+    flagged = 0
+    seen_keys: set[str] = set()
+    for opta_mid, opta_vega_mid, ed_id, htid, atid, mday, hs, as_, label in candidates:
+        if opta_mid in seen_keys or not mday or not ed_id or not htid or not atid:
+            continue
+        seen_keys.add(opta_mid)
+        rows = conn.execute(
+            """SELECT m.id, m.match_date, m.home_score, m.away_score
+               FROM core.matches m
+               JOIN core.provider_ids pa
+                 ON pa.entity_type = 'match' AND pa.provider = 'pitchapi' AND pa.entity_id = m.id AND pa.is_current
+               LEFT JOIN core.teams th ON th.id = m.home_team_id
+               LEFT JOIN core.teams ta ON ta.id = m.away_team_id
+               WHERE m.competition_season_id = %s
+                 AND m.id <> %s
+                 AND coalesce(th.merged_into, m.home_team_id) = %s
+                 AND coalesce(ta.merged_into, m.away_team_id) = %s
+                 AND m.match_date IS NOT NULL
+                 AND abs(m.match_date - %s::date) <= 2
+                 AND NOT EXISTS (
+                   SELECT 1 FROM core.provider_ids op
+                   WHERE op.entity_type = 'match' AND op.provider = 'opta' AND op.entity_id = m.id AND op.is_current
+                 )""",
+            (ed_id, opta_vega_mid, htid, atid, mday),
+        ).fetchall()
+        hits = [
+            int(mid)
+            for mid, _em_day, em_hs, em_as in rows
+            if (hs is None or em_hs is None or hs == em_hs)
+            and (as_ is None or em_as is None or as_ == em_as)
+        ]
+        if len(hits) == 1:
+            p_mid = hits[0]
+            record_review(
+                conn,
+                "match",
+                "opta",
+                opta_mid,
+                label,
+                [p_mid, int(opta_vega_mid)],
+                "CROSS_PROVIDER_DUPLICATE_MATCH",
+                context=f"edition={ed_id};date={mday};pitchapi_mid={p_mid};opta_mid={opta_vega_mid}",
+            )
+            flagged += 1
+    return flagged
 
 
 def _mark_match_dirty(conn, match_id: int, edition_id: int, home_team_id: int | None, away_team_id: int | None):
@@ -6474,7 +6570,7 @@ def _repoint_team_on_matches(cur, from_tid: int, to_tid: int, matches_by_season:
         )
 
 
-def _can_delete_agg(target_conn) -> bool:
+def _can_delete_agg(target_conn, *, require_grade_write: bool = False) -> bool:
     has_agg = target_conn.execute(
         "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'agg' AND has_schema_privilege(oid, 'USAGE'))"
     ).fetchone()[0]
@@ -6485,6 +6581,13 @@ def _can_delete_agg(target_conn) -> bool:
             continue
         if not target_conn.execute("SELECT has_table_privilege(current_user, %s, 'DELETE')", (tbl,)).fetchone()[0]:
             return False
+    if require_grade_write:
+        for tbl in ("agg.player_match_grades", "agg.round_teams"):
+            if not target_conn.execute("SELECT to_regclass(%s) IS NOT NULL", (tbl,)).fetchone()[0]:
+                continue
+            for priv in ("UPDATE", "DELETE"):
+                if not target_conn.execute("SELECT has_table_privilege(current_user, %s, %s)", (tbl, priv)).fetchone()[0]:
+                    return False
     return True
 
 
@@ -6929,6 +7032,105 @@ def _drain_fixture_agg_pending(conn, agg_target, summary: dict) -> int:
     return len(asset_names)
 
 
+# Module-scope match table definitions & FK conflict helper shared by _execute_match_merges and
+# identity_cli._preflight_match_merge_pairs (GH #418 / PN-109 / PN-110).
+_KEYED_MATCH_TABLES: tuple[tuple[str, tuple[str, ...], str | None, bool], ...] = (
+    # (table, pk_cols_beyond_season_match, coverage_family, preserve_conflicts_no_fk)
+    ("lineups", ("team_id",), "lineups", False),
+    ("lineup_players", ("player_id",), "lineups", False),
+    ("team_match_stats", ("team_id", "period"), "team_stats", False),
+    ("team_match_advanced", ("team_id",), "advanced", False),
+    ("team_heatmaps", ("team_id",), "heatmaps", False),
+    ("pass_network_teams", ("team_id",), "network", False),
+    ("player_match_stats", ("player_id",), "player_stats", False),
+    ("player_match_advanced", ("player_id",), "advanced_players", False),
+    ("player_match_half_stats", ("player_id", "period"), "player_halves", False),
+    ("player_physical_match", ("player_id",), None, False),
+    ("player_heatmaps", ("player_id",), "heatmaps", False),
+    ("pass_network_nodes", ("player_id",), "network", False),
+    ("pass_network_edges", ("from_player_id", "to_player_id"), "network", False),
+    ("match_momentum", ("minute",), "momentum", False),
+    ("match_h2h", (), "h2h", False),
+    ("match_odds", ("bookmaker",), None, False),
+    ("opta_lineup_details", ("player_id",), None, True),
+    ("opta_player_match_extra", ("player_id",), None, True),
+    ("opta_player_xmetrics", ("player_id",), None, True),
+    ("opta_shot_aggregates", ("player_id",), None, True),
+    ("fbref_player_match_stats", ("player_id",), None, True),
+    ("understat_player_match_stats", ("player_id",), None, True),
+    ("understat_match_stats", (), None, True),
+)
+
+# Astra R5 P1-5: Keep fbref_match_key / understat_match_key inside factual payload comparisons
+# so distinct external source keys are NEVER silently discarded on equal stats!
+_NON_FACTUAL_META_COLS = frozenset({"updated_at", "fetched_at", "as_of", "source"})
+
+# Pre-match planner tables discarded on retired `team_rotation_ghost` losers before keyed merge (PN-110).
+_PRE_MATCH_GHOST_TABLES = frozenset({"lineups", "lineup_players", "match_h2h"})
+
+
+def _load_core_match_table_cols(conn) -> dict[str, list[str]]:
+    cols: dict[str, list[str]] = defaultdict(list)
+    for tname, cname in conn.execute(
+        """SELECT table_name, column_name
+           FROM information_schema.columns
+           WHERE table_schema = 'core' AND table_name = ANY(%s)
+           ORDER BY table_name, ordinal_position""",
+        ([t for t, _pk, _fam, _pc in _KEYED_MATCH_TABLES],),
+    ).fetchall():
+        cols[tname].append(cname)
+    return cols
+
+
+def _find_fk_table_conflict(
+    cur,
+    sid: int,
+    d_mid: int,
+    c_mid: int,
+    *,
+    core_table_cols: dict[str, list[str]] | None = None,
+    skip_tables: frozenset[str] = frozenset(),
+) -> str | None:
+    """Astra R5 P0-5: Preflight ALL FK-cascading keyed match tables for conflicting non-NULL payloads on PK collisions."""
+    if core_table_cols is None:
+        core_table_cols = _load_core_match_table_cols(cur)
+    for tbl, pk_cols, _fam, preserve_conflicts in _KEYED_MATCH_TABLES:
+        if preserve_conflicts or tbl in skip_tables:
+            continue
+        all_cols = core_table_cols.get(tbl)
+        if not all_cols:
+            continue
+        pk_set = {"season_id", "match_id", *pk_cols}
+        compare_cols = [col for col in all_cols if col not in pk_set and col not in _NON_FACTUAL_META_COLS]
+        if not compare_cols:
+            continue
+        pk_join = (
+            sql.SQL(" AND ").join(sql.SQL("c.{k} = d.{k}").format(k=sql.Identifier(k)) for k in pk_cols)
+            if pk_cols
+            else sql.SQL("TRUE")
+        )
+        diff_cond = sql.SQL(" OR ").join(
+            sql.SQL("(c.{col} IS NOT NULL AND d.{col} IS NOT NULL AND c.{col} <> d.{col})").format(col=sql.Identifier(col))
+            for col in compare_cols
+        )
+        has_conflict = cur.execute(
+            sql.SQL(
+                """SELECT EXISTS (
+                     SELECT 1
+                     FROM core.{t} d
+                     JOIN core.{t} c
+                       ON c.season_id = d.season_id AND c.match_id = %s AND {pk_join}
+                     WHERE d.season_id = %s AND d.match_id = %s
+                       AND ({diff_cond})
+                   )"""
+            ).format(t=sql.Identifier(tbl), pk_join=pk_join, diff_cond=diff_cond),
+            (c_mid, sid, d_mid),
+        ).fetchone()[0]
+        if has_conflict:
+            return tbl
+    return None
+
+
 def _execute_match_merges(
     conn,
     agg_target,
@@ -6942,6 +7144,9 @@ def _execute_match_merges(
     adopt_opta_date: bool = False,
     opta_3c_fx_keys_by_ed: dict[int, set[str]] | None = None,
     opta_3c_withdrawn_mids: set[int] | None = None,
+    in_existing_tx: bool = False,
+    allow_loser_forecasts: bool = False,
+    require_opta_to_pitchapi: bool = False,
 ) -> int:
     """Execute atomic, zero-loss match merge:
     Step B (conn, SINGLE atomic tx): sorted fixture_ed locks -> FOR UPDATE parent matches -> recheck protected/scores/rounds,
@@ -6951,6 +7156,7 @@ def _execute_match_merges(
       rebind provider_ids -> core.match_redirects (mandatory 195) -> DELETE losers -> bump resource_versions & dirty_scopes!
     Step C (agg_target): transfer frozen published history (agg.player_match_grades first_z, agg.round_teams,
       agg.league_round_matches) onto keepers and purge genuinely rebuildable agg rows for losing fixtures.
+    When `in_existing_tx=True`, participates in caller's active `conn` transaction and skips Step C drain (caller drains post-commit).
     """
     if not match_merge_pairs:
         return 0
@@ -6971,93 +7177,8 @@ def _execute_match_merges(
     dup_sid_mid_all = [(sid, d) for d, _c, sid, _r, _dr, _cr in match_merge_pairs]
     canon_recent_mids = sorted({(sid, c) for _d, c, sid, _r, _dr, _cr in match_merge_pairs if sid >= 2025})
 
-    # Astra R4 P0-7 & P0-8: Merge EVERY per-player, per-period, per-edge, and keyed match table row-by-row by its
-    # actual primary key (never whole-match suppression!). Non-FK external/Opta tables compare full factual payloads
-    # on collision and retain conflicting observations + record_review instead of dropping them.
-    keyed_match_tables: tuple[tuple[str, tuple[str, ...], str | None, bool], ...] = (
-        # (table, pk_cols_beyond_season_match, coverage_family, preserve_conflicts_no_fk)
-        ("lineups", ("team_id",), "lineups", False),
-        ("lineup_players", ("player_id",), "lineups", False),
-        ("team_match_stats", ("team_id", "period"), "team_stats", False),
-        ("team_match_advanced", ("team_id",), "advanced", False),
-        ("team_heatmaps", ("team_id",), "heatmaps", False),
-        ("pass_network_teams", ("team_id",), "network", False),
-        ("player_match_stats", ("player_id",), "player_stats", False),
-        ("player_match_advanced", ("player_id",), "advanced_players", False),
-        ("player_match_half_stats", ("player_id", "period"), "player_halves", False),
-        ("player_physical_match", ("player_id",), None, False),
-        ("player_heatmaps", ("player_id",), "heatmaps", False),
-        ("pass_network_nodes", ("player_id",), "network", False),
-        ("pass_network_edges", ("from_player_id", "to_player_id"), "network", False),
-        ("match_momentum", ("minute",), "momentum", False),
-        ("match_h2h", (), "h2h", False),
-        ("match_odds", ("bookmaker",), None, False),
-        ("opta_lineup_details", ("player_id",), None, True),
-        ("opta_player_match_extra", ("player_id",), None, True),
-        ("opta_player_xmetrics", ("player_id",), None, True),
-        ("opta_shot_aggregates", ("player_id",), None, True),
-        ("fbref_player_match_stats", ("player_id",), None, True),
-        ("understat_player_match_stats", ("player_id",), None, True),
-        ("understat_match_stats", (), None, True),
-    )
-    core_table_cols: dict[str, list[str]] = defaultdict(list)
-    for tname, cname in conn.execute(
-        """SELECT table_name, column_name
-           FROM information_schema.columns
-           WHERE table_schema = 'core' AND table_name = ANY(%s)
-           ORDER BY table_name, ordinal_position""",
-        ([t for t, _pk, _fam, _pc in keyed_match_tables],),
-    ).fetchall():
-        core_table_cols[tname].append(cname)
-
-    # Astra R5 P1-5: Keep fbref_match_key / understat_match_key inside factual payload comparisons
-    # so distinct external source keys are NEVER silently discarded on equal stats!
-    _NON_FACTUAL_META_COLS = frozenset({"updated_at", "fetched_at", "as_of", "source"})
-
-    def _find_fk_table_conflict(
-        cur,
-        sid: int,
-        d_mid: int,
-        c_mid: int,
-        *,
-        skip_tables: frozenset[str] = frozenset(),
-    ) -> str | None:
-        """Astra R5 P0-5: Preflight ALL FK-cascading keyed match tables for conflicting non-NULL payloads on PK collisions."""
-        for tbl, pk_cols, _fam, preserve_conflicts in keyed_match_tables:
-            if preserve_conflicts or tbl in skip_tables:
-                continue
-            all_cols = core_table_cols.get(tbl)
-            if not all_cols:
-                continue
-            pk_set = {"season_id", "match_id", *pk_cols}
-            compare_cols = [col for col in all_cols if col not in pk_set and col not in _NON_FACTUAL_META_COLS]
-            if not compare_cols:
-                continue
-            pk_join = (
-                sql.SQL(" AND ").join(sql.SQL("c.{k} = d.{k}").format(k=sql.Identifier(k)) for k in pk_cols)
-                if pk_cols
-                else sql.SQL("TRUE")
-            )
-            diff_cond = sql.SQL(" OR ").join(
-                sql.SQL("(c.{col} IS NOT NULL AND d.{col} IS NOT NULL AND c.{col} <> d.{col})").format(col=sql.Identifier(col))
-                for col in compare_cols
-            )
-            has_conflict = cur.execute(
-                sql.SQL(
-                    """SELECT EXISTS (
-                         SELECT 1
-                         FROM core.{t} d
-                         JOIN core.{t} c
-                           ON c.season_id = d.season_id AND c.match_id = %s AND {pk_join}
-                         WHERE d.season_id = %s AND d.match_id = %s
-                           AND ({diff_cond})
-                       )"""
-                ).format(t=sql.Identifier(tbl), pk_join=pk_join, diff_cond=diff_cond),
-                (c_mid, sid, d_mid),
-            ).fetchone()[0]
-            if has_conflict:
-                return tbl
-        return None
+    keyed_match_tables = _KEYED_MATCH_TABLES
+    core_table_cols = _load_core_match_table_cols(conn)
 
     def _merge_match_keyed_table(
         cur,
@@ -7232,7 +7353,8 @@ def _execute_match_merges(
     merged_count = 0
     from ..open_matchday_restore import IDS as _OMD_PROTECTED_IDS
 
-    with conn.transaction():
+    tx_ctx = contextlib.nullcontext() if in_existing_tx else conn.transaction()
+    with tx_ctx:
         with conn.cursor() as cur:
             cur.execute("SET LOCAL lock_timeout = '10s'")
             # 1. Acquire sorted edition-level locks FIRST (identical lock & order to Store.save_matches & reconcile_matches!)
@@ -7304,6 +7426,32 @@ def _execute_match_merges(
                     (dup_mids_all,),
                 ).fetchall()
             }
+            loser_has_opta_key = {
+                r[0]
+                for r in cur.execute(
+                    "SELECT entity_id FROM core.provider_ids WHERE entity_type='match' AND provider='opta' AND is_current AND entity_id = ANY(%s)",
+                    (dup_mids_all,),
+                ).fetchall()
+            }
+            loser_is_opta_only = loser_has_opta_key - loser_has_pitch_key
+            keeper_is_pitch_only: set[int] = set()
+            if require_opta_to_pitchapi:
+                canon_mids_all = sorted({c for _d, c, *_ in match_merge_pairs})
+                keeper_has_pitch = {
+                    r[0]
+                    for r in cur.execute(
+                        "SELECT entity_id FROM core.provider_ids WHERE entity_type='match' AND provider='pitchapi' AND is_current AND entity_id = ANY(%s)",
+                        (canon_mids_all,),
+                    ).fetchall()
+                }
+                keeper_has_opta = {
+                    r[0]
+                    for r in cur.execute(
+                        "SELECT entity_id FROM core.provider_ids WHERE entity_type='match' AND provider='opta' AND is_current AND entity_id = ANY(%s)",
+                        (canon_mids_all,),
+                    ).fetchall()
+                }
+                keeper_is_pitch_only = keeper_has_pitch - keeper_has_opta
             # Re-check played facts under FOR UPDATE lock for ghost, postponed replacement, & 2B rules!
             locked_fact_probe_pairs = sorted({
                 (int(sid), int(m))
@@ -7312,6 +7460,16 @@ def _execute_match_merges(
                 if rule in ("pitch_rescheduled_ghost", "opta_vs_opta_superseded_ghost", "pitch_postponed_replacement", "pitch_same_day_result")
             })
             locked_played_facts = _find_played_fact_mids(cur, locked_fact_probe_pairs) if locked_fact_probe_pairs else set()
+            rot_ghost_probe_pairs = sorted({
+                (int(sid), int(d_mid))
+                for d_mid, _c_mid, sid, rule, _dr, _cr in match_merge_pairs
+                if rule == "team_rotation_ghost"
+            })
+            locked_played_facts_no_prematch = (
+                _find_played_fact_mids(cur, rot_ghost_probe_pairs, ignore_pre_match=True)
+                if rot_ghost_probe_pairs
+                else set()
+            )
 
             # Verify ALL pairs under lock BEFORE checking agg.match_forecast_log / agg.match_lineup_forecasts!
             verified_pairs: list[tuple[int, int, int, str, tuple, tuple]] = []
@@ -7329,6 +7487,8 @@ def _execute_match_merges(
                 ):
                     if rule == "pitch_rescheduled_ghost" and c_rec[2] is not None:
                         aborted_2a_editions.add(c_rec[2])
+                    continue
+                if require_opta_to_pitchapi and (d_mid not in loser_is_opta_only or c_mid not in keeper_is_pitch_only):
                     continue
                 (
                     d_sid, d_ed, d_day, d_ko, d_st, d_ht, d_at, d_hs, d_as,
@@ -7372,7 +7532,7 @@ def _execute_match_merges(
                 ]
                 if rule != "knockout_aet_same_day":
                     score_leg_pairs.extend([(d_hs, c_hs), (d_as, c_as)])
-                if rule not in ("pitch_same_day_result", "pitch_rescheduled_ghost", "opta_vs_opta_superseded_ghost", "knockout_aet_same_day"):
+                if rule not in ("pitch_same_day_result", "pitch_rescheduled_ghost", "team_rotation_ghost", "opta_vs_opta_superseded_ghost", "knockout_aet_same_day"):
                     score_leg_pairs.append((d_rid, c_rid))
                 if any(a is not None and b is not None and a != b for a, b in score_leg_pairs):
                     if rule == "pitch_rescheduled_ghost" and c_ed is not None:
@@ -7439,11 +7599,18 @@ def _execute_match_merges(
                     )
                     if not _lineup_players_match_aet(lu_d_lk, lu_c_lk, c_ht, c_at, ht_parity=ht_par_lk):
                         continue
-                if rule in ("pitch_rescheduled_ghost", "opta_vs_opta_superseded_ghost"):
+                if rule in ("pitch_rescheduled_ghost", "team_rotation_ghost", "opta_vs_opta_superseded_ghost"):
+                    ghost_allowed_statuses = unplayed_statuses | ({"canceled"} if rule == "team_rotation_ghost" else set())
+                    ghost_facts_set = locked_played_facts_no_prematch if rule == "team_rotation_ghost" else locked_played_facts
+                    has_any_ghost_score = any(
+                        v is not None
+                        for v in (d_hs, d_as, d_hht, d_aht, d_h90, d_a90, d_het, d_aet, d_hpen, d_apen)
+                    )
                     if (
-                        d_st not in unplayed_statuses
-                        or d_hs is not None or d_as is not None or d_fin is not None
-                        or d_mid in locked_played_facts
+                        d_st not in ghost_allowed_statuses
+                        or has_any_ghost_score
+                        or d_fin is not None
+                        or d_mid in ghost_facts_set
                     ):
                         if rule == "pitch_rescheduled_ghost" and c_ed is not None:
                             aborted_2a_editions.add(c_ed)
@@ -7564,7 +7731,7 @@ def _execute_match_merges(
                     }
                 for item in verified_pairs:
                     d_mid, c_mid, sid, rule, _dr, c_rec = item
-                    if d_mid in forecast_mids:
+                    if d_mid in forecast_mids and not (allow_loser_forecasts and c_mid in forecast_mids):
                         reason = "DUAL_PUBLISHED_FORECAST_LOG" if c_mid in forecast_mids else "LOSER_RETAINED_FORECAST_LOG"
                         record_review(
                             conn, "match", "pitchapi", f"loser_forecast:{d_mid}", f"match {d_mid} -> {c_mid}",
@@ -7573,7 +7740,7 @@ def _execute_match_merges(
                         if rule == "pitch_rescheduled_ghost" and c_rec[2] is not None:
                             aborted_2a_editions.add(c_rec[2])
                         continue
-                    if (sid, d_mid) in lineup_forecast_mids:
+                    if (sid, d_mid) in lineup_forecast_mids and not (allow_loser_forecasts and (sid, c_mid) in lineup_forecast_mids):
                         reason = "DUAL_LINEUP_FORECAST" if (sid, c_mid) in lineup_forecast_mids else "LOSER_RETAINED_LINEUP_FORECAST"
                         record_review(
                             conn, "match", "pitchapi", f"loser_lineup_forecast:{d_mid}", f"match {d_mid} -> {c_mid}",
@@ -7640,6 +7807,8 @@ def _execute_match_merges(
                         pair_skip_tables = _AET_SHARED_CROSS_PROVIDER_TABLES
                     elif rule == "pitch_same_day_result":
                         pair_skip_tables = _PITCH_DUP_COALESCIBLE_TABLES
+                    elif rule == "team_rotation_ghost":
+                        pair_skip_tables = _PRE_MATCH_GHOST_TABLES
                     else:
                         pair_skip_tables = frozenset()
                     conflict_tbl = _find_fk_table_conflict(
@@ -7647,6 +7816,7 @@ def _execute_match_merges(
                         sid,
                         d_mid,
                         c_mid,
+                        core_table_cols=core_table_cols,
                         skip_tables=pair_skip_tables,
                     )
                     if conflict_tbl is not None:
@@ -7681,7 +7851,7 @@ def _execute_match_merges(
                         d_a = grp[idx_a][0]
                         for idx_b in range(idx_a + 1, len(grp)):
                             d_b = grp[idx_b][0]
-                            sib_tbl = _find_fk_table_conflict(cur, sid_g, d_a, d_b)
+                            sib_tbl = _find_fk_table_conflict(cur, sid_g, d_a, d_b, core_table_cols=core_table_cols)
                             if sib_tbl is not None:
                                 record_review(
                                     conn,
@@ -7860,18 +8030,29 @@ def _execute_match_merges(
                 local_touched_teams.add(c_rec[4])
                 local_touched_teams.add(c_rec[5])
 
-                # 4. Enrich canonical core.matches row (for 2A pitch_rescheduled_ghost: SKIP UPDATE core.matches
-                #    completely so obsolete ghost note/venue/referee/attendance/round/status/date/kickoff NEVER touch keeper! PN-56i)
+                # 4. Enrich canonical core.matches row (for 2A pitch_rescheduled_ghost & team_rotation_ghost:
+                #    SKIP UPDATE core.matches completely so obsolete ghost fields NEVER touch keeper! PN-56i / PN-110)
                 ht_governed = c_mid in locked_governed_ht
                 summary_moved = False
-                is_live_progression = (rule != "pitch_rescheduled_ghost") and (
+                is_ghost_rule = rule in ("pitch_rescheduled_ghost", "team_rotation_ghost")
+                is_live_progression = (not is_ghost_rule) and (
                     (c_st == "postponed" and d_st in ("not_started", "in_play", "finished"))
                     or (c_st == "not_started" and d_st in ("in_play", "finished"))
                     or (c_st == "in_play" and d_st == "finished")
                 )
-                promote_loser_pitch_key = bool(rule.startswith("pitch_") and rule != "pitch_rescheduled_ghost" and is_live_progression and d_mid in loser_has_pitch_key)
-                if rule == "pitch_rescheduled_ghost":
-                    pass
+                promote_loser_pitch_key = bool(rule.startswith("pitch_") and not is_ghost_rule and is_live_progression and d_mid in loser_has_pitch_key)
+                eff_adopt_opta = bool(adopt_opta_date and (d_mid in loser_is_opta_only))
+                if is_ghost_rule:
+                    if rule == "team_rotation_ghost":
+                        # Discard obsolete pre-match forecast lineups & h2h on the retired ghost loser
+                        # so they never overwrite or collide with the live keeper (PN-110).
+                        for pre_tbl in ("lineup_players", "lineups", "match_h2h_meetings", "match_h2h"):
+                            cur.execute(
+                                sql.SQL("DELETE FROM core.{t} WHERE season_id = %s AND match_id = %s").format(
+                                    t=sql.Identifier(pre_tbl)
+                                ),
+                                (sid, d_mid),
+                            )
                 elif is_live_progression:
                     summary_moved = True
                     cur.execute(
@@ -7903,13 +8084,14 @@ def _execute_match_merges(
                                updated_at = now()
                            FROM core.matches d
                            WHERE c.id = %s AND d.id = %s""",
-                        (ht_governed, ht_governed, adopt_opta_date, c_mid, d_mid),
+                        (ht_governed, ht_governed, eff_adopt_opta, c_mid, d_mid),
                     )
-                elif adopt_opta_date and d_st in unplayed_statuses and c_st in unplayed_statuses:
-                    summary_moved = True
+                elif eff_adopt_opta and d_st in unplayed_statuses and c_st in unplayed_statuses:
                     # Astra P2 #1: clear obsolete kickoff_at when match_date shifts to a different calendar day!
-                    # Fable P2: preserve c.source on Tier 5 so PitchAPI can still deliver kickoff_at once rescheduled!
-                    keep_src = (rule == "regular_edition_tier5")
+                    # Fable P2 + Astra R2: preserve BOTH c.source AND keeper summary provenance on Tier 5 and
+                    # explicit_match_pair so PitchAPI stays schedule/live owner on unplayed fixtures until full-time!
+                    keep_src = rule in ("regular_edition_tier5", "explicit_match_pair")
+                    summary_moved = not keep_src
                     cur.execute(
                         """UPDATE core.matches c
                            SET status = d.status,
@@ -9539,7 +9721,8 @@ def _execute_match_merges(
     # Step C (agg_target): idempotently drain durable _fixture_agg_pending journals (moving first_z grades,
     # round_teams, and non-duplicating league_round_matches onto surviving fixtures, purging rebuildable agg rows,
     # and clearing the journal once committed). Safe on retry after any crash between Step B and Step C!
-    _drain_fixture_agg_pending(conn, agg_target, summary)
+    if not in_existing_tx:
+        _drain_fixture_agg_pending(conn, agg_target, summary)
     return merged_count
 
 

@@ -18,6 +18,8 @@ Toutes les commandes de mutation :
 | `--mode resolve-item` | Arbitrer manuellement une ligne tampon (`link`, `create`, `ignore`) | Oui (`--dry-run` dispo) |
 | `--mode entity-alias` | Renommer un club/joueur, ajouter des noms historiques/alias datés, attacher un `old_id`, remplacer une ancre erronée (Wikidata/TM/Opta), réinitialiser Wikidata ou mettre un lien en quarantaine | Oui (`--dry-run` dispo) |
 | `--mode unhijack-team` | Réparer un club pro détourné par un club amateur homonyme (détache les matchs amateurs + clés Opta/FBref, restaure le nom et fusionne le doublon Opta + purge `agg.*`) | Oui (`--dry-run` dispo) |
+| `--mode repair-match-pairs` | Fusionner chirurgicalement une liste explicite de doublons de matchs audités `--pair <dup_mid>:<canon_mid>` (préserve mi-temps, alias `is_current=false`, redirections et prévisions) | Oui (`--dry-run` dispo) |
+| `--mode rotate-team-key` | Réparer une rotation d'identifiant club en cours de saison chez le même fournisseur (fusionne le doublon club, consolide les matchs 1-à-1 en doublon, promeut la clé active tout en gardant l'ancienne en alias + purge `agg.*`) | Oui (`--dry-run` dispo) |
 | `--mode reep-audit` | Auditer en lecture seule la précision Reep v1 (4 seuils `>= 99,5 %`) et la RAM ARM64 | Non (lecture seule) |
 | `--mode sync --with-reep` | Lancer une synchronisation complète PannaData + pont Reep v1 (commande par défaut quotidienne sur Fargate) | Oui (`--dry-run` dispo) |
 
@@ -203,5 +205,9 @@ AWS_PROFILE=statarena aws logs get-log-events \
   `["--mode","entity-alias","--entity-type","team","--target-id","739","--rename-to","Nouveau Nom","--valid-to","2026-06-30","--dry-run"]`
 - **Réparation de club détourné (`--dry-run` d'abord, puis retirer `"--dry-run"`)** :
   `["--mode","unhijack-team","--canon-id","5412","--dup-id","15387","--dry-run"]`
+- **Fusion chirurgicale de paires de matchs doublons (`--dry-run` d'abord ; ajouter `"--allow-loser-forecasts"` seulement après inspection si un doublon porte une prévision archivée)** :
+  `["--mode","repair-match-pairs","--pair","806003:804730","--pair","804754:38846","--dry-run"]`
+- **Rotation de clé club en cours de saison (`--dry-run` d'abord, ex. Serie B Italia `LR Vicenza` 813 / `Vicenza` 13539)** :
+  `["--mode","rotate-team-key","--canon-id","813","--dup-id","13539","--provider","pitchapi","--dry-run"]`
 - **Synchronisation PannaData + Reep complète (commande par défaut, aucun `--overrides` nécessaire)** :
   omettre `--overrides` sur `aws ecs run-task`.
