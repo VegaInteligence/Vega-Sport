@@ -1206,4 +1206,45 @@ test("L8e: default useLiveMatch preserves MatchDetail family-by-family handoff; 
     assert.equal(msgUnsub, 1);
     assert.equal(msgReads, readsBeforeSettle, "onMessage terminal quiescence MUST NOT fire a post-stop readLive() for buffered gap");
   });
+
+  // 5) PR #392 Codex P2: full-detail MatchDetail subscriber refreshes authoritative corrected score on families-only handoff before settling!
+  let corrReads = 0;
+  let corrUnsub = 0;
+  let corrOnMsg = null;
+  const mockCorr = {
+    ...mockDetail,
+    readLive: async () => {
+      corrReads += 1;
+      if (corrReads === 1) {
+        return {
+          ...snapshot("m_corr01", 4, { minute: 90, home: 2, away: 1 }),
+          status: "finished",
+          families: { score: "live", events: "live", stats: "live" },
+        };
+      }
+      return {
+        ...snapshot("m_corr01", 5, { minute: 90, home: 1, away: 1 }),
+        status: "finished",
+        families: { score: "core", events: "core", stats: "core" },
+      };
+    },
+    subscribeLive: (_id, onMessage) => {
+      corrOnMsg = onMessage;
+      return () => {
+        corrUnsub += 1;
+      };
+    },
+  };
+  await mountHook(mockCorr, async ({ render, getState }) => {
+    await render("m_corr01", true);
+    await flush();
+    assert.deepEqual(getState()?.score, { home: 2, away: 1 });
+    await React.act(async () => {
+      corrOnMsg({ match: "m_corr01", revision: 5, families: ["score", "events", "stats"] });
+    });
+    await flush();
+    assert.equal(corrReads, 2, "full-detail subscriber must refresh authoritative corrected score before settling");
+    assert.deepEqual(getState()?.score, { home: 1, away: 1 });
+    assert.equal(corrUnsub, 1, "settles cleanly once corrected rev 5 arrives");
+  });
 });

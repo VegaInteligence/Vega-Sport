@@ -102,7 +102,10 @@ test("PL-73: effectiveLiveMinute monotonic Anchor+Tick clamping & stale-feed (>1
   // Half-time never ticks!
   const ht = { ...live1H, status: "half_time", minute: 45 };
   assert.equal(matchLive.effectiveLiveMinute(ht, t0 + 120_000).minute, 45);
-  // Stale feed (> 180 s while in_play): switches to non-pulsing tone "stale" and stops ticking!
+  // Stale feed (> 180 s while in_play): switches to non-pulsing tone "stale" and freezes at last live minute (never rewinds!).
+  const live30 = { status: "in_play", period: "first_half", minute: 30, minuteAdded: null, updatedAt, score: { home: 1, away: 0 }, families: { score: "live" } };
+  assert.equal(matchLive.effectiveLiveMinute(live30, t0 + 179_000).minute, 32);
+  assert.equal(matchLive.effectiveLiveMinute(live30, t0 + 181_000).minute, 32, "crossing 180s stale threshold must freeze at 32', never rewind to 30'");
   const staleStatus = matchLive.liveStatus(live1H, t0 + 185_000);
   assert.equal(staleStatus.tone, "stale");
   const staleTick = matchLive.liveTickState(live1H, { isLive: true, now: t0 + 185_000, t: makeT(fr) });

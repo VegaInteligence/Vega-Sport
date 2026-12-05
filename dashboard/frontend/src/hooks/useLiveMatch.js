@@ -231,11 +231,13 @@ export default function useLiveMatch(id, enabled, { scoreOnly = false } = {}) {
       if (next !== current.current) {
         const replayed = replayPending(next);
         next = replayed.state;
-        // R2-P1-2: on families-only score handoff, fetch the authoritative core score from /live/scores
-        // (retrying past CloudFront's 2 s cache if needed) before settling scoreOnly cards!
+        // R2-P1-2 / PR#392 P2: when score hands over from live -> core via a families-only WS frame,
+        // refresh the authoritative core score from HTTP (retrying past CloudFront's 2 s cache if needed)
+        // before settling BOTH scoreOnly cards (via /live/scores) and full-detail MatchDetail subscribers!
         if (
-          onlyScore &&
-          typeof readLiveScores === "function" &&
+          next.status === "finished" &&
+          current.current?.families?.score !== "core" &&
+          (!onlyScore || typeof readLiveScores === "function") &&
           Array.isArray(message.families) &&
           message.families.includes("score") &&
           !message.state

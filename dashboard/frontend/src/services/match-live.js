@@ -56,11 +56,14 @@ export function effectiveLiveMinute(live, nowMs, { minMinute = null } = {}) {
           ? 105
           : 120;
   let minute = live.minute;
-  if (!stale && Number.isFinite(nowMs)) {
-    // R2-P2-12: anchor clock ticking to updatedAt (when minute/state last changed), while isFeedStale uses freshAt!
+  if (Number.isFinite(nowMs)) {
+    // R2-P2-12 / PR#392 P2: anchor clock ticking to updatedAt and freeze at the stale boundary (fresh + STALE_FEED_MS - 1)
+    // so crossing 180 s never rewinds a displayed minute (e.g. 32' -> 30') on list/nav/home cards.
     const anchor = Date.parse(live.updatedAt || "");
-    if (Number.isFinite(anchor) && nowMs > anchor) {
-      const elapsedMin = Math.floor((nowMs - anchor) / 60_000);
+    const fresh = Date.parse(live.freshAt || live.updatedAt || "");
+    const effNow = stale && Number.isFinite(fresh) ? Math.min(nowMs, fresh + STALE_FEED_MS - 1) : nowMs;
+    if (Number.isFinite(anchor) && effNow > anchor) {
+      const elapsedMin = Math.floor((effNow - anchor) / 60_000);
       if (elapsedMin > 0) minute = Math.min(ceiling, live.minute + elapsedMin);
     }
   }
