@@ -7,9 +7,11 @@ import React from "react";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import { compactScope, directoryScopeIds } from "../services/compact-reads.js";
 import { usePlayerForm } from "../services/player-form.js";
+import { matchGrade10 } from "../services/grades.js";
 import { Empty, Grade, Media, Skeleton } from "./UI.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { localizePositionBucket } from "../i18n/domain.js";
+import { formatLocalizedNumber } from "../i18n/details-client.js";
 import r from "./PlayerReplacements.module.css";
 import s from "./PlayerFormTrends.module.css";
 
@@ -42,8 +44,8 @@ function Curve({ values, low, high, falling }) {
   );
 }
 
-const gap = (value, unit = "", locale = "fr-FR") =>
-  `${value > 0 ? "+" : value < 0 ? "−" : "±"}${Math.abs(value).toLocaleString(locale, { maximumFractionDigits: 1 }).replace(/[\u00a0\u2009\u202f]/g, " ")}${unit}`;
+const gap = (value, unit = "", locale = "fr-FR", minDigits = 0) =>
+  `${value > 0 ? "+" : value < 0 ? "−" : "±"}${Math.abs(value).toLocaleString(locale, { minimumFractionDigits: minDigits, maximumFractionDigits: 1 }).replace(/[\u00a0\u2009\u202f]/g, " ")}${unit}`;
 
 /** The list of one trend; Performances' « Forme » filter chooses it (PlayerDirectory). */
 export default function PlayerFormTrends({ trend = "up" }) {
@@ -132,7 +134,7 @@ export default function PlayerFormTrends({ trend = "up" }) {
                     <td className={s.num}>
                       {minutes
                         ? `${row.minutes_before}′`
-                        : Math.round(row.grade_before)}
+                        : formatLocalizedNumber(matchGrade10(row.grade_before), 1, locale)}
                     </td>
                     <td className={s.num}>
                       {minutes ? (
@@ -145,7 +147,12 @@ export default function PlayerFormTrends({ trend = "up" }) {
                       <span
                         className={`${r.delta} ${delta > 0 ? r.good : r.bad}`}
                       >
-                        {gap(delta, minutes ? "′" : "", locale)}
+                        {gap(
+                          minutes ? delta : Number.isFinite(delta) ? delta / 10 : delta,
+                          minutes ? "′" : "",
+                          locale,
+                          minutes ? 0 : 1,
+                        )}
                       </span>
                     </td>
                   </tr>

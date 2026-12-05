@@ -58,14 +58,12 @@ export function gameStates(rows, clubId) {
                 : rawMinute <= 45
                   ? "first_half"
                   : "second_half";
-        const periodRank = half ? PERIOD_RANK[half] : 2.5;
         return {
           rawMinute,
           added,
           period: s.period || null,
           mine: s.isOwnGoal ? s.teamId !== clubId : s.teamId === clubId,
           half,
-          periodRank,
         };
       });
     const wentEt =
@@ -73,6 +71,11 @@ export function gameStates(rows, clubId) {
       rawGoals.some((g) => g.period === "extra_time");
     const goals = rawGoals
       .map((g) => {
+        const periodRank = g.half
+          ? PERIOD_RANK[g.half]
+          : wentEt && g.rawMinute != null && g.rawMinute > 90
+            ? PERIOD_RANK.other
+            : 2.5;
         let clock = null;
         if (g.rawMinute != null) {
           if (g.half === "first_half") {
@@ -89,7 +92,7 @@ export function gameStates(rows, clubId) {
             clock = g.rawMinute + g.added;
           }
         }
-        return { ...g, minute: clock };
+        return { ...g, periodRank, minute: clock };
       })
       .sort(
         (a, b) =>

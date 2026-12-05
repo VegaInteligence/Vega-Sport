@@ -201,15 +201,13 @@ export function ClubHero({ dossier, segments }) {
           value:
             powerClub?.score != null
               ? fmtNum(powerClub.score, 0, false, locale)
-              : (self.vegaIndex ?? "—"),
+              : "—",
           note:
             powerClub?.elo != null
               ? `Elo ${fmtNum(Math.round(powerClub.elo), 0, false, locale)}${
                   powerClub.rank ? ` · ${ordinal(powerClub.rank, lang)}` : ""
                 }`
-              : self.vegaRank
-                ? td("club.hero.rankInLeague", { rank: ordinal(self.vegaRank, lang) })
-                : null,
+              : null,
           lead: true,
         },
         {

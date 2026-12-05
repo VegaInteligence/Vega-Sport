@@ -450,10 +450,12 @@ export function Comparison() {
                     {rows.map((r) => (
                       <td key={r.id}>
                         {formatLocalizedNumber(
-                          r[key],
-                          ["xg", "xa", "goalsPrevented"].includes(key)
-                            ? 2
-                            : 0,
+                          key === "grade" ? matchGrade10(r[key]) : r[key],
+                          key === "grade"
+                            ? 1
+                            : ["xg", "xa", "goalsPrevented"].includes(key)
+                              ? 2
+                              : 0,
                           locale,
                         )}
                       </td>

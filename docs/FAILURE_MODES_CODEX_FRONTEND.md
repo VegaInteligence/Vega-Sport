@@ -1,0 +1,10 @@
+# Failure Modes — Codex Review Frontend Fixes (PRs #408 & #419)
+
+| ID | Review Thread | Failure Mode | Expected Behavior |
+|---|---|---|---|
+| **CF-1** | `PR#408-T1` (`match-tabs.js`) | A `secondyellow` + identified companion `redcard` + separate unidentified straight `redcard` at the same `(team_id, minute, minute_added)` drops both red cards. | Companion `redcard`s are matched 1-to-1 against `secondyellow` events (by `player.id` first, consuming that `secondyellow`'s slot budget), so an unrelated straight `redcard` is preserved. |
+| **CF-2** | `PR#408-T2` (`club-game-states.js`) | In an extra-time match, an unclassified goal at `110'` (`period: null`) receives `periodRank = 2.5` and sorts before an `extra_time` goal at `100'` (`periodRank = 3`). | When `wentEt` is true, unclassified goals with `rawMinute > 90` sort in extra-time order (`periodRank = 3`) by `(rawMinute, added)`, preserving true chronology. |
+| **CF-3** | `PR#419-T1` (`PlayerFormTrends.jsx`) | Grade trend table renders `grade_before` on `/100` (`60`), `grade_last` on `/10` (`8,0`), and `delta` on `/100` (`+20`). | Both `grade_before` and `grade_last` render on `/10` (1 decimal) and grade `delta` renders on `/10` (`+2,0`); minutes trend stays in raw minutes (`′`). |
+| **CF-4** | `PR#419-T2` (`PlayerDetails.jsx`) | `Comparison` modal labels the grade row `Note /10` but renders raw `/100` integer values (`81`). | `Comparison` converts `grade` cells via `matchGrade10` and renders 1 decimal (`8,1`). |
+| **CF-5** | `PR#419-T3` (`ClubScoutTabs.jsx`) | `ClubHero` falls back to `self.vegaIndex` (tactical phase percentile) under the `Force Club` label when `useClubRanking` is loading or omits the club. | `ClubHero` displays `Force Club` strictly from the Elo ranking (`powerClub?.score`), rendering `—` (never `self.vegaIndex`) when unavailable. |
+| **CF-6** | `PR#419-T4` (`PlayerProjection.jsx`) | `ClubDepth` labels its client-side role-percentile column `Score Vega` (`td("player.tile.vegaIndex")`). | `ClubDepth` labels the column `Profil par rôle` (`td("player.overview.vegaByRole")`, `Term label="Profil par rôle"`). |

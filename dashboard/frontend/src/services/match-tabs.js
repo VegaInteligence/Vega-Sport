@@ -29,21 +29,43 @@ const CARD = { yellowcard: "yellow", secondyellow: "second", redcard: "red" };
  * Companion `redcard` rows emitted alongside a `secondyellow` for the same dismissal are deduplicated. */
 export function cardsOf(events, match) {
   const raw = (events || []).filter((e) => CARD[e.event_type]);
-  const secondByPlayer = new Set();
-  const secondBySlot = new Set();
+  const slotOf = (e) => `${e.team_id || ""}:${e.minute}:${e.minute_added ?? 0}`;
+  // Track each secondyellow dismissal individually so it consumes at most one companion redcard.
+  const unmatchedByPlayer = new Map();
+  const unmatchedBySlot = new Map();
   for (const e of raw) {
     if (CARD[e.event_type] !== "second") continue;
-    if (e.player?.id) secondByPlayer.add(e.player.id);
-    secondBySlot.add(`${e.team_id || ""}:${e.minute}:${e.minute_added ?? 0}`);
+    const slot = slotOf(e);
+    unmatchedBySlot.set(slot, (unmatchedBySlot.get(slot) || 0) + 1);
+    if (e.player?.id) {
+      const list = unmatchedByPlayer.get(e.player.id) || [];
+      list.push(slot);
+      unmatchedByPlayer.set(e.player.id, list);
+    }
   }
+  // Pass 1: match identified companion redcards 1-to-1 by player.id and consume their slot budget.
+  const dropIndex = new Set();
+  raw.forEach((e, idx) => {
+    if (CARD[e.event_type] !== "red" || !e.player?.id) return;
+    const slots = unmatchedByPlayer.get(e.player.id);
+    if (!slots?.length) return;
+    const matchedSlot = slots.shift();
+    dropIndex.add(idx);
+    const rem = unmatchedBySlot.get(matchedSlot) || 0;
+    if (rem > 0) unmatchedBySlot.set(matchedSlot, rem - 1);
+  });
+  // Pass 2: match unidentified companion redcards 1-to-1 against remaining unmatched secondyellows at the same slot.
+  raw.forEach((e, idx) => {
+    if (dropIndex.has(idx) || CARD[e.event_type] !== "red" || e.player?.id) return;
+    const slot = slotOf(e);
+    const rem = unmatchedBySlot.get(slot) || 0;
+    if (rem > 0) {
+      dropIndex.add(idx);
+      unmatchedBySlot.set(slot, rem - 1);
+    }
+  });
   return raw
-    .filter((e) => {
-      if (CARD[e.event_type] !== "red") return true;
-      if (e.player?.id && secondByPlayer.has(e.player.id)) return false;
-      const slot = `${e.team_id || ""}:${e.minute}:${e.minute_added ?? 0}`;
-      if (!e.player?.id && secondBySlot.has(slot)) return false;
-      return true;
-    })
+    .filter((_, idx) => !dropIndex.has(idx))
     .map((e) => ({
       minute: e.minute, added: e.minute_added ?? null, kind: CARD[e.event_type],
       side: e.team_id === match?.home?.id ? "home" : e.team_id === match?.away?.id ? "away" : null,
