@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { context, counting, get, skip } from "./context.mjs";
-import { comingMatches, cupFormat, cupStages, groupsByTeam, levelReason, levelsByTeam, LIVE_SQL, powerRow, provisionalReason, roundOpponents, roundRace, RACE_CARD } from "../src/routes/rankings.mjs";
+import { comingMatches, consensusOdds, cupFormat, cupStages, groupsByTeam, levelReason, levelsByTeam, LIVE_SQL, powerRow, provisionalReason, roundOpponents, roundRace, RACE_CARD } from "../src/routes/rankings.mjs";
 
 test("club links and a club's UEFA ranking history", { skip }, async () => {
   const links = (await get("/api/club-links?club=t_aaaaa1")).body;
@@ -269,9 +269,8 @@ test("power rankings of players and clubs for a season", { skip }, async () => {
   // A coming match's odds: each bookmaker (its opening line, its margin), the market's consensus, the best prices, Vega's forecast and fair odds.
   const odds = (await get("/api/forecasts/odds?match=m_aaaaa6")).body;
   assert.deepEqual(odds.bookmakers.map((b) => [b.name, b.home, b.draw, b.away, b.opening.home]), [["Betclic", 2, 3.4, 3.5, 2.1], ["Winamax", 1.95, 3.35, 3.6, 1.95]]);
-  const chances = (h, d, a) => [1 / h, 1 / d, 1 / a].map((x, _, all) => x / all.reduce((s, y) => s + y, 0));
-  const [bh] = chances(2, 3.4, 3.5), [wh] = chances(1.95, 3.35, 3.6);
-  assert.ok(Math.abs(odds.market.home - (bh + wh) / 2) < 1e-4);
+  const expectedConsensus = consensusOdds([{ home: 2, draw: 3.4, away: 3.5 }, { home: 1.95, draw: 3.35, away: 3.6 }]);
+  assert.deepEqual(odds.market, expectedConsensus);
   assert.deepEqual(odds.best, { home: 2, draw: 3.4, away: 3.6 });
   assert.ok(Math.abs(odds.bookmakers[0].margin - (1 / 2 + 1 / 3.4 + 1 / 3.5 - 1)) < 1e-4);
   assert.deepEqual([odds.vega.home, odds.vega.fair.home], [0.5123, 1.95]);
@@ -310,8 +309,8 @@ test("the forecast of a match still to play and a league replayed to its end", {
   // forecast gives them; a club with no match ahead has none.
   const coming = season.teams.map((t) => t.next).filter(Boolean);
   const sides = [
-    { matches: 1, home: 1, opponentLevel: 1490, expectedPoints: 1.8, rank: null },
-    { matches: 1, home: 0, opponentLevel: 1540, expectedPoints: 1, rank: null },
+    { matches: 1, home: 1, opponentLevel: 1490, difficultyLevel: 1425, expectedPoints: 1.8, rank: null },
+    { matches: 1, home: 0, opponentLevel: 1540, difficultyLevel: 1605, expectedPoints: 1, rank: null },
   ];
   assert.ok(coming.length >= 1 && coming.every((next) => sides.some((side) => JSON.stringify(side) === JSON.stringify(next))), JSON.stringify(coming));
   assert.ok(season.teams.every((t) => "next" in t));
@@ -354,12 +353,12 @@ test("a club's coming matches: five at most, ranked by the opponents' strength",
   const fixture = ([home, away]) => ({ home_key: home, away_key: away, home_elo: elo[home], away_elo: elo[away], home_win: 0.5, draw: 0.25, away_win: 0.25 });
   const round = ["AB", "CA", "BC", "BA", "AC", "CB"];
   const next = comingMatches([...round, ...round].map(fixture));
-  // The weakest club meets the two strongest: the hardest run. Home matches are worth 1.75 points here, away ones 1.
-  assert.deepEqual(next.get("C"), { matches: 5, home: 3, opponentLevel: 1660, expectedPoints: 7.3, rank: 1 });
-  assert.deepEqual(next.get("B"), { matches: 5, home: 2, opponentLevel: 1620, expectedPoints: 6.5, rank: 2 });
-  assert.deepEqual(next.get("A"), { matches: 5, home: 3, opponentLevel: 1560, expectedPoints: 7.3, rank: 3 });
+  // The weakest club meets the two strongest: the hardest run (venue-adjusted difficulty: C 3H/2A => 1647, B 2H/3A => 1633, A 3H/2A => 1547).
+  assert.deepEqual(next.get("C"), { matches: 5, home: 3, opponentLevel: 1660, difficultyLevel: 1647, expectedPoints: 7.3, rank: 1 });
+  assert.deepEqual(next.get("B"), { matches: 5, home: 2, opponentLevel: 1620, difficultyLevel: 1633, expectedPoints: 6.5, rank: 2 });
+  assert.deepEqual(next.get("A"), { matches: 5, home: 3, opponentLevel: 1560, difficultyLevel: 1547, expectedPoints: 7.3, rank: 3 });
   // A club with fewer matches ahead than the others is not ranked against them.
-  assert.deepEqual(comingMatches(["AB", "CA", "BC"].map(fixture)).get("A"), { matches: 2, home: 1, opponentLevel: 1550, expectedPoints: 2.8, rank: null });
+  assert.deepEqual(comingMatches(["AB", "CA", "BC"].map(fixture)).get("A"), { matches: 2, home: 1, opponentLevel: 1550, difficultyLevel: 1550, expectedPoints: 2.8, rank: null });
   assert.equal(comingMatches([]).size, 0);
 });
 

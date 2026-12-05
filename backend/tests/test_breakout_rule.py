@@ -17,7 +17,7 @@ class RuleTest(unittest.TestCase):
 
     def test_a_known_age_under_the_limit_is_required(self):
         self.assertEqual(breakout.MAX_AGE, 23)
-        self.assertIn("pl.birth_date > make_date(%(season)s - %(age)s, 8, 1)", breakout.FLAG)
+        self.assertIn("coalesce(pl.birth_date, linked.birth_date) > make_date(%(season)s - %(age)s, 8, 1)", breakout.FLAG)
         self.assertNotIn("birth_date IS NULL", breakout.FLAG)
 
 

@@ -39,23 +39,19 @@ class LineupTest(unittest.TestCase):
         kept, totals, usual = lineup.deviations(matches, appearances, starters, previous)
         # Match 1: no earlier line-up to compare with. Match 3: a side without its starters.
         self.assertEqual([(row[0], row[2], row[3]) for row in kept], [(0.1, 1, 1), (0.1, 3, 0)])
-        # Match 2. A: its winger alone counts (the goalkeeper is left out), last year's 4.5 over 450 minutes
-        # then 0.9 more in match 1: 90 × 5.4 / 990, against 0.45 at match 1. B: −0.45 in 90 minutes, against 0.
-        winger, other = 90 * 5.4 / 990, 90 * -0.45 / 540
-        self.assertAlmostEqual(kept[0][1], (other - 0.0) - (winger - 0.45))
-        # Match 4: each club against the mean of its earlier line-ups. A's incomplete one of match 3 is not
-        # one of them; B's of match 3 is, though the match itself was not kept.
-        now_a, now_b = 90 * 5.4 / 1080, 90 * -0.45 / 630
-        self.assertAlmostEqual(kept[1][1], (now_b - (0.0 + other + now_b) / 3) - (now_a - (0.45 + winger) / 2))
+        # Match 2 & Match 4 (lineup-v2): unchanged XIs evaluated with current pre-match rates have zero deviation.
+        self.assertAlmostEqual(kept[0][1], 0.0, places=9)
+        self.assertAlmostEqual(kept[1][1], 0.0, places=9)
         # The year's totals, for the year after: nothing of the year before is carried twice.
         self.assertEqual(totals[1], (0.9, 180.0, "winger"))
         self.assertEqual(totals[9], (5.0, 90.0, "goalkeeper"))
         self.assertEqual(totals[2][2], "winger")
-        # Each club's line-ups of the year: A's three complete ones, B's four.
+        # Each club's line-ups of the year: A's three complete ones, B's four (stored as count * current EWMA usual).
+        now_a, now_b = 90 * 5.4 / 1080, 90 * -0.45 / 630
         self.assertEqual(usual["A"][0], 3)
-        self.assertAlmostEqual(usual["A"][1], 0.45 + winger + now_a)
+        self.assertAlmostEqual(usual["A"][1], 3 * now_a, places=9)
         self.assertEqual(usual["B"][0], 4)
-        self.assertAlmostEqual(usual["B"][1], 0.0 + other + now_b + now_b)
+        self.assertAlmostEqual(usual["B"][1], 4 * now_b, places=9)
 
     def test_a_date_belongs_to_the_award_year_that_starts_in_august(self):
         from datetime import date

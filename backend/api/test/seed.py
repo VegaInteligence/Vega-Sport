@@ -326,7 +326,7 @@ def build_seed(db):
          FROM agg.player_match_grades g JOIN core.matches m ON m.id=g.match_id AND m.season_id=g.season_id
          WHERE g.minutes>=20 GROUP BY 1,2,3""")
     # A breakout (088): the keeper below the ranking's minutes, ahead of 91.3 % of his role's regulars.
-    x("INSERT INTO agg.breakout_runs(season_id, version, computed_at, candidates, flagged) VALUES (2025, 'breakout-v2', '2025-09-06T03:12:00Z', 12, 1)")
+    x("INSERT INTO agg.breakout_runs(season_id, version, computed_at, candidates, flagged) VALUES (2025, 'breakout-v3', '2025-09-06T03:12:00Z', 12, 1)")
     x("INSERT INTO agg.player_breakouts(season_id, player_id, role, team_id, minutes, rate, percentile, regulars, rank) VALUES (2025, 103, 'goalkeeper', 4, 180, 0.042, 91.3, 40, 1)")
     # Action values (089): the forward's league season, third of the 24 of his role by VAEP; a team-mate too alone in his role to be placed.
     x("INSERT INTO agg.action_value_runs(season_id, version, computed_at, players, placed) VALUES (2025, 'actions-v2', '2025-09-06T03:13:00Z', 2, 1)")

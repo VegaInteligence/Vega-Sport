@@ -111,13 +111,16 @@ class ReturnsClubStreamTest(unittest.TestCase):
             returns.MIN_RETURNS = minimum
 
     def test_1_the_players_coming_back(self):
+        # returns-v3 indexes post-return matches on the club's finished-match calendar
+        # (including 0-minute DNP club matches such as match 5400 on WEEK[14] or match 5016 on WEEK[16]),
+        # consuming same-day doubleheaders slot-by-slot without double-counting minutes.
         rows = self.db.execute(
             """SELECT player_id, team_id, absent_from, returned_on, days, matches_missed, matches_back, bucket, usual_minutes, minutes_back
                FROM agg.player_returns ORDER BY player_id"""
         ).fetchall()
         self.assertEqual(rows, [
-            (7001, 501, WEEK[7], WEEK[14], 49, 6, 3, "30_59", 90.0, 60.0),
-            (7003, 501, WEEK[7], WEEK[14], 49, 6, 2, "30_59", 90.0, 45.0),
+            (7001, 501, WEEK[7], WEEK[14], 49, 6, 5, "30_59", 90.0, 36.0),
+            (7003, 501, WEEK[7], WEEK[14], 49, 6, 3, "30_59", 90.0, 30.0),
             (7004, 501, WEEK[7], WEEK[14], 49, 6, 3, "30_59", 90.0, 60.0),
         ])
 
@@ -125,7 +128,13 @@ class ReturnsClubStreamTest(unittest.TestCase):
         rows = self.db.execute(
             "SELECT bucket, match_no, returns, minutes, usual_minutes FROM agg.return_curves ORDER BY bucket, match_no"
         ).fetchall()
-        self.assertEqual(rows, [("30_59", 1, 3, 45.0, 90.0), ("30_59", 2, 3, 45.0, 90.0), ("30_59", 3, 2, 90.0, 90.0)])
+        self.assertEqual(rows, [
+            ("30_59", 1, 3, 45.0, 90.0),
+            ("30_59", 2, 3, 10.0, 90.0),
+            ("30_59", 3, 3, 65.0, 90.0),
+            ("30_59", 4, 1, 0.0, 90.0),
+            ("30_59", 5, 1, 90.0, 90.0),
+        ])
 
     def test_3_the_club_stream_is_a_new_definition(self):
         versions = {v for (v,) in self.db.execute("SELECT DISTINCT version FROM agg.return_curves")}

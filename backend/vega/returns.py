@@ -1,32 +1,21 @@
-"""Coming back from an absence: how a player's playing time returns, match after match.
+"""Coming back from an absence (returns-v3): Transfermarkt injury/suspension anchoring,
+club-match-indexed recovery curves (including 0-minute DNPs between appearances), and
+separate outfield vs goalkeeper curves.
 
-An absence is read from the line-ups: two appearances of a player for the same club at
-least MIN_DAYS apart while the club played MIN_MISSED matches or more in between (a
-summer or winter break without matches is no absence, a transfer neither). For each
-return, the player's usual minutes are those of his last appearances before the absence;
-the curve is, by length of absence, the average minutes played in the first, second, …
-match back, beside those usual minutes.
-
-What the base shows (docs/calculs/05-joueurs/09-retour-d-absence.md): after an absence a
-player's output per 90 minutes does not fall; his playing time does, and comes back over
-about five matches. The curve is therefore one of minutes, not of level.
-
-The appearances read are the finished matches of clubs (VI-23 B4, returns-v2): a national
-team's game is no club change that would end an absence or a return, and a canceled or
-unfinished match is no appearance, as the clubs' calendars (TEAM_DATES) already read only
-finished matches. A real change of club still stops a return.
+Strictly as-of safe: only absences whose `start_date <= return_date` and overlapping
+`[left, back]` anchor a return; future injuries never leak into historical returns.
 """
 
 from bisect import bisect_left, bisect_right
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import timedelta
 
-MODEL_VERSION = "returns-v2"  # v2: finished club matches only (national teams and unfinished matches out)
+MODEL_VERSION = "returns-v3"
 MIN_DAYS = 30
 MIN_MISSED = 4  # club matches between the two appearances
 BEFORE = 8  # appearances before the absence that give the usual minutes
 MIN_BEFORE = 4
-MATCHES_BACK = 8  # the curve's length
+MATCHES_BACK = 8  # the curve's length in club matches
 MIN_RETURNS = 30  # returns below which a point of the curve is not kept
 WINDOW = timedelta(days=800)  # appearances read
 RECENT = timedelta(days=90)  # a return older than this is no longer shown on a player
@@ -40,11 +29,34 @@ def bucket(days):
     return None
 
 
-def returns_of(appearances, team_dates):
+def role_group_of(role):
+    return "goalkeeper" if role == "goalkeeper" else "outfield"
+
+
+def _absence_source(left, back, absences):
+    """Classify the absence over [left, back] using strictly as-of verified absences
+    [(kind, start_date, end_date_or_None)] where start_date <= back and the absence
+    overlaps [left, back]. Injury takes priority over suspension, else lineup_gap."""
+    if not absences:
+        return "lineup_gap"
+    found = None
+    for kind, start, end in absences:
+        if start is None or start > back:
+            continue
+        if end is not None and end < left:
+            continue
+        if kind == "injury":
+            return "injury"
+        if kind == "suspension":
+            found = "suspension"
+    return found or "lineup_gap"
+
+
+def returns_of(appearances, team_dates, absences=None):
     """A player's returns from absence. `appearances`: [(date, team, minutes)] in order;
-    `team_dates`: {team: sorted dates of its matches}. Each return:
-    {"index", "days", "missed", "team", "left", "back", "usual"} with `index` the
-    appearance he came back in and `usual` his mean minutes before the absence."""
+    `team_dates`: {team: sorted dates of its matches}; `absences`: optional verified
+    [(kind, start_date, end_date)] from Transfermarkt injuries/suspensions. Each return:
+    {"index", "days", "missed", "team", "left", "back", "usual", "absence_source"}."""
     out = []
     for i in range(1, len(appearances)):
         (left, team, _), (back, team_back, _) = appearances[i - 1], appearances[i]
@@ -58,43 +70,113 @@ def returns_of(appearances, team_dates):
         before = [minutes for _, t, minutes in appearances[max(0, i - BEFORE):i] if t == team]
         if len(before) < MIN_BEFORE:
             continue
-        out.append({"index": i, "days": days, "missed": missed, "team": team, "left": left, "back": back, "usual": sum(before) / len(before)})
+        out.append({
+            "index": i,
+            "days": days,
+            "missed": missed,
+            "team": team,
+            "left": left,
+            "back": back,
+            "usual": sum(before) / len(before),
+            "absence_source": _absence_source(left, back, absences),
+        })
     return out
 
 
-def curve(players, team_dates):
-    """The curve by length of absence: {(bucket, match_no): (returns, minutes, usual)}, the
-    mean minutes of the match_no-th match back and the mean usual minutes of the same
-    players. `players`: {player: appearances}. A point of fewer than MIN_RETURNS is left out."""
+def _club_match_minutes(appearances, ret, stop_index, team_dates):
+    """Sequence of up to MATCHES_BACK club-match minutes starting at `ret['back']`,
+    counting 0.0 for club matches in between appearances where the player did not feature (DNP),
+    bounded by the player's last appearance for that club before `stop_index`.
+    Same-day club doubleheaders consume one appearance per match slot without double-counting."""
+    team = ret["team"]
+    by_date = defaultdict(deque)
+    last_date = ret["back"]
+    for j in range(ret["index"], stop_index):
+        day, t, mins = appearances[j]
+        if t != team:
+            break
+        by_date[day].append(float(mins))
+        last_date = day
+    dates = team_dates.get(team, ())
+    start_pos = bisect_left(dates, ret["back"])
+    if start_pos >= len(dates) or dates[start_pos] != ret["back"]:
+        # Fallback when team_dates omits exact dates
+        out = []
+        for k in range(MATCHES_BACK):
+            j = ret["index"] + k
+            if j >= stop_index or appearances[j][1] != team:
+                break
+            out.append(float(appearances[j][2]))
+        return out
+    out = []
+    for k in range(MATCHES_BACK):
+        pos = start_pos + k
+        if pos >= len(dates):
+            break
+        d = dates[pos]
+        if d > last_date:
+            break
+        q = by_date.get(d)
+        out.append(q.popleft() if q else 0.0)
+    return out
+
+
+def curve(players, team_dates, *, roles=None, absences=None, split_by_role=False):
+    """Club-match-indexed recovery curve.
+    When `split_by_role=False` (default): `{(bucket, match_no): (returns, minutes, usual)}`.
+    When `split_by_role=True`: `{(bucket, match_no, role_group): (returns, minutes, usual)}`."""
+    roles = roles or {}
+    absences = absences or {}
     sums = defaultdict(lambda: [0, 0.0, 0.0])
-    for appearances in players.values():
-        found = returns_of(appearances, team_dates)
+    for player, appearances in players.items():
+        group = role_group_of(roles.get(player))
+        found = returns_of(appearances, team_dates, absences=absences.get(player))
         for n, ret in enumerate(found):
             name = bucket(ret["days"])
-            # The matches back stop at the next absence, or at a change of club.
             stop = found[n + 1]["index"] if n + 1 < len(found) else len(appearances)
-            for k in range(MATCHES_BACK):
-                j = ret["index"] + k
-                if j >= stop or appearances[j][1] != ret["team"]:
-                    break
-                entry = sums[(name, k + 1)]
+            seq = _club_match_minutes(appearances, ret, stop, team_dates)
+            for k, mins in enumerate(seq):
+                key = (name, k + 1, group) if split_by_role else (name, k + 1)
+                entry = sums[key]
                 entry[0] += 1
-                entry[1] += appearances[j][2]
+                entry[1] += mins
                 entry[2] += ret["usual"]
     return {key: (count, minutes / count, usual / count) for key, (count, minutes, usual) in sums.items() if count >= MIN_RETURNS}
 
 
-def current(appearances, team_dates, today):
+def curve_by_role(players, team_dates, *, roles=None, absences=None):
+    """Club-match-indexed recovery curves split by role_group ('outfield' vs 'goalkeeper'):
+    {(bucket, match_no, role_group): (returns, mean_minutes, mean_usual)}."""
+    return curve(players, team_dates, roles=roles, absences=absences, split_by_role=True)
+
+
+def current(appearances, team_dates, today, *, absences=None, role=None):
     """The return a player is in the middle of, or None: his last absence, when he came back
-    less than RECENT ago and has played MATCHES_BACK matches or fewer since."""
-    found = returns_of(appearances, team_dates)
+    less than RECENT ago and has played MATCHES_BACK club matches or fewer since."""
+    found = returns_of(appearances, team_dates, absences=absences)
     if not found:
         return None
     last = found[-1]
     since = appearances[last["index"]:]
-    if len(since) > MATCHES_BACK or today - last["back"] > RECENT or any(team != last["team"] for _, team, _ in since):
+    if any(team != last["team"] for _, team, _ in since) or today - last["back"] > RECENT:
         return None
-    return {**last, "bucket": bucket(last["days"]), "matches_back": len(since), "minutes_back": sum(m for _, _, m in since) / len(since)}
+    dates = team_dates.get(last["team"], ())
+    start_pos = bisect_left(dates, last["back"])
+    end_pos = bisect_right(dates, min(today, since[-1][0]))
+    if start_pos < len(dates) and dates[start_pos] == last["back"]:
+        club_matches_since = max(len(since), end_pos - start_pos)
+    else:
+        club_matches_since = len(since)
+    if club_matches_since > MATCHES_BACK:
+        return None
+    seq = _club_match_minutes(appearances, last, len(appearances), team_dates)
+    return {
+        **last,
+        "bucket": bucket(last["days"]),
+        "matches_back": len(seq),
+        "minutes_back": sum(seq) / len(seq) if seq else 0.0,
+        "role_group": role_group_of(role),
+    }
 
 
 APPEARANCES = """
@@ -111,12 +193,23 @@ SELECT t.team, t.day FROM (
   SELECT away_team_id, coalesce(kickoff_at::date, match_date) FROM core.matches WHERE status = 'finished') t
 WHERE t.team IS NOT NULL AND t.day >= %(since)s
 ORDER BY t.team, t.day"""
+ABSENCES = """
+SELECT player_id, 'injury' AS kind, coalesce(start_date, absent_since) AS start_d, end_date AS end_d
+FROM core.player_injuries
+WHERE coalesce(start_date, absent_since) IS NOT NULL AND coalesce(end_date, current_date) >= %(since)s
+UNION ALL
+SELECT player_id, 'suspension' AS kind, start_date AS start_d, end_date AS end_d
+FROM core.player_suspensions
+WHERE start_date IS NOT NULL AND coalesce(end_date, current_date) >= %(since)s"""
+ROLES = """
+SELECT DISTINCT ON (player_id) player_id, role
+FROM agg.player_power
+ORDER BY player_id, season_id DESC"""
 
 
 def refresh(conn, today):
-    """Learn the curve from the appearances of the last WINDOW and note the players coming
-    back now; returns (points of the curve, players coming back). Read, compute, write:
-    no transaction is open while the appearances are gone through."""
+    """Learn the role-split curves from the last WINDOW with verified Transfermarkt absences
+    and note the players coming back now; returns (points of the curve, players coming back)."""
     since = today - WINDOW
     players = defaultdict(list)
     for player, day, team, minutes in conn.execute(APPEARANCES, {"since": since}).fetchall():
@@ -124,21 +217,33 @@ def refresh(conn, today):
     team_dates = defaultdict(list)
     for team, day in conn.execute(TEAM_DATES, {"since": since}).fetchall():
         team_dates[team].append(day)
-    points = curve(players, team_dates)
-    coming_back = [(player, state) for player, appearances in players.items() for state in [current(appearances, team_dates, today)] if state]
+    absences = defaultdict(list)
+    for player, kind, start_d, end_d in conn.execute(ABSENCES, {"since": since}).fetchall():
+        absences[player].append((kind, start_d, end_d))
+    roles = dict(conn.execute(ROLES).fetchall())
+    points = curve(players, team_dates, roles=roles, absences=absences, split_by_role=True)
+    coming_back = [
+        (player, state)
+        for player, appearances in players.items()
+        for state in [current(appearances, team_dates, today, absences=absences.get(player), role=roles.get(player))]
+        if state
+    ]
     with conn.transaction():
         conn.execute("DELETE FROM agg.player_returns")
         conn.execute("DELETE FROM agg.return_curves")
-        for (name, match_no), (count, minutes, usual) in sorted(points.items()):
+        for (name, match_no, group), (count, minutes, usual) in sorted(points.items()):
             conn.execute(
-                "INSERT INTO agg.return_curves(bucket, match_no, returns, minutes, usual_minutes, version) VALUES (%s, %s, %s, %s, %s, %s)",
-                (name, match_no, count, minutes, usual, MODEL_VERSION),
+                """INSERT INTO agg.return_curves(bucket, match_no, returns, minutes, usual_minutes, version, role_group)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+                (name, match_no, count, minutes, usual, MODEL_VERSION, group),
             )
         with conn.cursor().copy(
             """COPY agg.player_returns(player_id, team_id, absent_from, returned_on, days, matches_missed, matches_back, bucket,
-                                       usual_minutes, minutes_back) FROM STDIN"""
+                                       usual_minutes, minutes_back, absence_source, role_group) FROM STDIN"""
         ) as copy:
             for player, state in coming_back:
-                copy.write_row((player, state["team"], state["left"], state["back"], state["days"], state["missed"], state["matches_back"],
-                                state["bucket"], state["usual"], state["minutes_back"]))
+                copy.write_row((
+                    player, state["team"], state["left"], state["back"], state["days"], state["missed"], state["matches_back"],
+                    state["bucket"], state["usual"], state["minutes_back"], state["absence_source"], state["role_group"],
+                ))
     return len(points), len(coming_back)

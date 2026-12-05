@@ -278,14 +278,14 @@ export function provisionalReason(r) {
  * divisions (every men's league while none is measured). The Elo's own form: 50 at the
  * reference, 76 at 200 points above it, 91 at 400.
  */
-export const outOf100 = (elo, reference) => (elo == null || reference == null ? null : round(100 / (1 + 10 ** (-(elo - reference) / 400)), 1));
-export const REFERENCE_LEVEL_SQL = `SELECT coalesce(
-    (SELECT avg(level) FROM api.league_levels WHERE universe = 'men' AND linked AND coalesce(tier, 1) = 1),
-    (SELECT avg(level) FROM api.league_levels WHERE universe = 'men'))::float8 AS level`;
+export const FIXED_ELO_ANCHOR = 1500;
+export const outOf100 = (elo, reference = FIXED_ELO_ANCHOR) =>
+  (elo == null || reference == null ? null : round(100 / (1 + 10 ** (-(elo - reference) / 400)), 1));
+export const REFERENCE_LEVEL_SQL = `SELECT ${FIXED_ELO_ANCHOR}.0::float8 AS level`;
 const REFERENCE_LEVEL = REFERENCE_LEVEL_SQL;
-const referenceLevel = async (read) => (await read(REFERENCE_LEVEL))[0]?.level ?? null;
+const referenceLevel = async () => FIXED_ELO_ANCHOR;
 
-export const formatClubPower = (r, reference) => ({
+export const formatClubPower = (r, reference = FIXED_ELO_ANCHOR) => ({
   rank: r.rank, score: outOf100(r.elo, reference), elo: round(r.elo, 1), eloChange: round(r.elo_change, 1), matches: r.matches, ...clubSeason(r),
 });
 
@@ -406,6 +406,57 @@ async function matchForecast(read, params) {
  * chances with its margin taken out, averaged), the best price of each outcome, and Vega's own
  * forecast beside them with its fair odds (1 / chance).
  */
+/**
+ * Exact Shin (1993) devigging for 3-way decimal odds (home, draw, away).
+ * Solves sum_i p_i(z) = 1 where p_i(z) = (sqrt(z^2 + 4*(1-z)*q_i^2 / S) - z) / (2*(1-z))
+ * with q_i = 1 / odd_i and S = sum_i q_i. Eliminates favourite-longshot distortion.
+ */
+export function shinDevig(homeOdd, drawOdd, awayOdd) {
+  const odds = [Number(homeOdd), Number(drawOdd), Number(awayOdd)];
+  if (odds.some((o) => !Number.isFinite(o) || o <= 1)) return null;
+  const q = odds.map((o) => 1 / o);
+  const S = q[0] + q[1] + q[2];
+  if (S <= 1 + 1e-12) return { home: q[0] / S, draw: q[1] / S, away: q[2] / S };
+  const probsOf = (z) => {
+    const denom = 2 * (1 - z);
+    return q.map((qi) => (Math.sqrt(z * z + (4 * (1 - z) * qi * qi) / S) - z) / denom);
+  };
+  let lo = 0, hi = 1 - 1e-9;
+  for (let iter = 0; iter < 60; iter++) {
+    const mid = 0.5 * (lo + hi);
+    const s = probsOf(mid).reduce((a, b) => a + b, 0);
+    if (s > 1) lo = mid;
+    else hi = mid;
+  }
+  const p = probsOf(0.5 * (lo + hi));
+  const total = p[0] + p[1] + p[2];
+  return { home: p[0] / total, draw: p[1] / total, away: p[2] / total };
+}
+
+/**
+ * Inverse-margin-weighted Shin consensus across bookmaker rows [{home, draw, away, overround?}].
+ */
+export function consensusOdds(rows) {
+  let wSum = 0, hSum = 0, dSum = 0, aSum = 0;
+  for (const r of rows) {
+    const shin = shinDevig(r.home, r.draw, r.away);
+    if (!shin) continue;
+    const overround = Number.isFinite(Number(r.overround)) && Number(r.overround) > 0
+      ? Number(r.overround)
+      : (1 / r.home + 1 / r.draw + 1 / r.away);
+    const margin = Math.max(0, overround - 1);
+    const w = 1 / (margin + 0.01);
+    wSum += w;
+    hSum += w * shin.home;
+    dSum += w * shin.draw;
+    aSum += w * shin.away;
+  }
+  if (wSum <= 0) return { home: null, draw: null, away: null };
+  const h = hSum / wSum, d = dSum / wSum, a = aSum / wSum;
+  const total = h + d + a;
+  return { home: round(h / total, 4), draw: round(d / total, 4), away: round(a / total, 4) };
+}
+
 async function matchOdds(read, params) {
   validateParams(params, ["match"]);
   const id = params.get("match");
@@ -419,7 +470,6 @@ async function matchOdds(read, params) {
     [id],
   );
   if (!rows.length) reject(404, "Donnée indisponible.");
-  const mean = (key) => round(rows.reduce((sum, r) => sum + r[key], 0) / rows.length, 4);
   const best = (key) => round(Math.max(...rows.map((r) => r[key])), 2);
   const fair = (chance) => (chance > 0 ? round(1 / chance, 2) : null);
   return {
@@ -429,7 +479,7 @@ async function matchOdds(read, params) {
       opening: { home: round(r.first_home, 2), draw: round(r.first_draw, 2), away: round(r.first_away, 2) },
       margin: round(r.overround - 1, 4), updatedAt: isoTs(r.updated_at), readAt: isoTs(r.fetched_at),
     })),
-    market: { home: mean("home_chance"), draw: mean("draw_chance"), away: mean("away_chance") },
+    market: consensusOdds(rows),
     best: { home: best("home"), draw: best("draw"), away: best("away") },
     vega: f
       ? { home: round(f.home_win, 4), draw: round(f.draw, 4), away: round(f.away_win, 4), fair: { home: fair(f.home_win), draw: fair(f.draw), away: fair(f.away_win) } }
@@ -533,9 +583,13 @@ async function liveProbability(read, params) {
 // A player needs this many minutes over the two award years his rate is read on.
 export const SWAP_MIN_MINUTES = 450;
 
-/** Why no estimate is given for two players ({role, minutes} each), or null when one is. */
+/** Why no estimate is given for two players ({role, minutes, measured?} each), or null when one is.
+ *  Measured goalkeepers (both `measured === true`) are supported; unmeasured goalkeepers return "goalkeeper". */
 export const swapReason = (leaving, coming) =>
-  leaving.role === "goalkeeper" || coming.role === "goalkeeper" ? "goalkeeper"
+  (leaving.role === "goalkeeper" || coming.role === "goalkeeper")
+    ? (leaving.role === "goalkeeper" && coming.role === "goalkeeper" && leaving.measured === true && coming.measured === true
+      ? (Math.min(leaving.minutes, coming.minutes) < SWAP_MIN_MINUTES ? "minutes" : null)
+      : "goalkeeper")
     : leaving.role !== coming.role ? "role"
     : Math.min(leaving.minutes, coming.minutes) < SWAP_MIN_MINUTES ? "minutes" : null;
 
@@ -562,10 +616,11 @@ async function swap(read, params) {
     [season, out, into],
   );
   const player = (id) => {
-    const own = rows.filter((r) => r.player_id === id && r.own_total !== null), now = own.find((r) => r.present);
+    const own = rows.filter((r) => r.player_id === id && (r.own_total !== null || r.v10_own !== null)), now = own.find((r) => r.present);
     if (!now) return null;
-    const total = own.reduce((sum, r) => sum + r.own_total, 0), minutes = own.reduce((sum, r) => sum + r.minutes, 0);
-    return { ...now, minutes, rate: ownRate(total, minutes) };
+    const total = own.reduce((sum, r) => sum + (r.own_total ?? 0), 0), minutes = own.reduce((sum, r) => sum + r.minutes, 0);
+    const useV10 = model?.version === "lineup-v2" && now.v10_own != null;
+    return { ...now, minutes, measured: now.v10_measured ?? false, rate: useV10 ? Number(now.v10_own) : ownRate(total, minutes) };
   };
   const leaving = player(out), coming = player(into);
   if (!forecast || !model || !leaving || !coming || leaving.team_key === null) reject(404, "Donnée indisponible.");
@@ -594,16 +649,22 @@ async function swap(read, params) {
          JOIN api.league_levels l ON l.competition_key=s.competition_key
          WHERE s.competition_key=(SELECT competition_key FROM lg) AND s.season_id=$1
          LIMIT 1
-       ) lv) AS level`,
+       ) lv) AS level,
+       coalesce((SELECT json_agg(pc.elo) FROM api.power_clubs pc
+         WHERE pc.season_id=$1 AND pc.scope='clubs' AND pc.team_key <> $2
+           AND pc.team_key IN (SELECT DISTINCT m.team_key FROM api.team_league_matches m
+                               WHERE m.season_id=$1 AND m.competition_key=(SELECT competition_key FROM lg))), '[]'::json) AS opponent_elos`,
     [leaving.season_id, leaving.team_key],
   );
   const clubElo = clubInfo?.club_elo ?? null;
   const leagueMatches = clubInfo?.league_matches ?? null;
   const level = clubInfo?.level ?? null;
   if (clubElo === null || !level || !(level.teams > 1)) reject(404, "Donnée indisponible.");
-  // The league's other clubs: its mean level without the club itself.
+  // Exact N-1 opponent Elos when available (eliminating Jensen's inequality), else league mean fallback.
+  const oppList = Array.isArray(clubInfo?.opponent_elos) ? clubInfo.opponent_elos.filter((x) => Number.isFinite(Number(x))) : [];
   const opponents = (level.level * level.teams - clubElo) / (level.teams - 1);
-  const gain = replacePlayer(forecast, model.elo_per_unit, clubElo, opponents, coming.rate, leaving.rate);
+  const oppTarget = oppList.length >= 2 ? oppList : opponents;
+  const gain = replacePlayer(forecast, model.elo_per_unit, clubElo, oppTarget, coming.rate, leaving.rate);
   return {
     ...answer,
     club: { ...answer.club, elo: round(clubElo, 0), league: { id: level.competition_id, name: level.name, matches: leagueMatches, opponentsElo: round(opponents, 0) } },
@@ -739,31 +800,36 @@ const COMING = 5;
  * of the opponents (their Elo before the match), the points the forecasts give it, and
  * `rank`, 1 for the hardest run of opponents among the clubs with as many matches ahead.
  */
+const COMING_HOME_ADVANTAGE = 65;
+
 export function comingMatches(fixtures, count = COMING) {
   const runs = new Map();
   const add = (team, home, opponent, win, draw) => {
-    const run = runs.get(team) ?? runs.set(team, { matches: 0, home: 0, level: 0, points: 0 }).get(team);
+    const run = runs.get(team) ?? runs.set(team, { matches: 0, home: 0, level: 0, difficulty: 0, points: 0 }).get(team);
     if (run.matches >= count) return;
     run.matches++;
     run.home += home ? 1 : 0;
     run.level += opponent;
+    run.difficulty += opponent + (home ? -COMING_HOME_ADVANTAGE : COMING_HOME_ADVANTAGE);
     run.points += 3 * win + draw;
   };
   for (const f of fixtures) {
     add(f.home_key, true, f.away_elo, f.home_win, f.draw);
     add(f.away_key, false, f.home_elo, f.away_win, f.draw);
   }
-  const full = [...runs.values()].filter((run) => run.matches === count).map((run) => run.level).sort((a, b) => b - a);
+  const full = [...runs.values()].filter((run) => run.matches === count).map((run) => run.difficulty).sort((a, b) => b - a);
   return new Map([...runs].map(([team, run]) => [team, {
-    matches: run.matches, home: run.home, opponentLevel: Math.round(run.level / run.matches), expectedPoints: round(run.points, 1),
-    rank: run.matches === count ? full.indexOf(run.level) + 1 : null,
+    matches: run.matches, home: run.home, opponentLevel: Math.round(run.level / run.matches),
+    difficultyLevel: Math.round(run.difficulty / run.matches),
+    expectedPoints: round(run.points, 1),
+    rank: run.matches === count ? full.indexOf(run.difficulty) + 1 : null,
   }]));
 }
 
 const BREAKOUTS_SHOWN = 30;
 // breakout.MODEL_VERSION (vega/breakout.py): a list computed under an earlier rule is not
 // served as the present one's; it comes back when the season is computed again.
-export const BREAKOUT_RULE = "breakout-v2";
+export const BREAKOUT_RULE = "breakout-v3";
 const breakoutOf = (r) => ({ rank: r.rank, minutes: r.minutes, percentile: round(r.percentile, 1), regulars: r.regulars, role: r.role, position: ROLE_LABEL[r.role] ?? r.role });
 
 /**
@@ -873,12 +939,23 @@ async function matchGrades(read, params) {
   // The grades shown first, best first; the others after them, by minutes.
   const shown = (r) => r.minutes >= GRADE_MINUTES || Math.abs(r.match_index) >= 1;
   const ordered = [...rows.filter(shown), ...rows.filter((r) => !shown(r)).sort((a, b) => b.minutes - a.minutes)];
-  let rank = 0;
+  // Standard competition tie-ranking (1, 1, 3) on equal match_index for visible grades.
+  let seen = 0, lastRank = 0, lastIndex = null;
   return {
     match: id,
     grades: ordered.map((r) => {
       const visible = shown(r);
       const gradeExact = visible && Number.isFinite(r.grade) && r.grade >= 0 && r.grade <= 100 ? r.grade : null;
+      let rank = null;
+      if (visible) {
+        seen++;
+        const idx = Number(r.match_index);
+        if (!(Number.isFinite(lastIndex) && Number.isFinite(idx) && Math.abs(idx - lastIndex) <= 1e-9)) {
+          lastRank = seen;
+          lastIndex = idx;
+        }
+        rank = lastRank;
+      }
       const isHomeMerged = r.team_id != null && r.team_id === r.home_raw_team_id && r.home_team_id != null;
       const isAwayMerged = r.team_id != null && r.team_id === r.away_raw_team_id && r.away_team_id != null;
       const teamId = isHomeMerged ? r.home_team_id : isAwayMerged ? r.away_team_id : (r.team_id ?? null);
@@ -886,7 +963,7 @@ async function matchGrades(read, params) {
       return {
         playerId: r.player_id, teamId, name: r.name ?? null, imageUrl: r.image_url ?? null, team: teamName,
         role: r.role, position: ROLE_LABEL[r.role] ?? r.role, minutes: r.minutes, goals: r.goals ?? null, assists: r.assists ?? null,
-        grade: visible ? round(r.grade, 1) : null, rank: visible ? ++rank : null, gradeExact,
+        grade: visible ? round(r.grade, 1) : null, rank, gradeExact,
       };
     }),
   };
