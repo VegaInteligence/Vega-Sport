@@ -23,7 +23,9 @@ from .catalog import (
     camel_to_snake,
     infer_opta_shot_period,
     normalize_country_code,
+    normalize_opta_own_goal_teams,
     normalize_opta_shot_coords,
+    opta_position_id,
     parse_date,
     resolve_season_id,
     safe_bigint,
@@ -796,11 +798,7 @@ def load_lineups(conn, path: Path, bio_map: dict[str, dict], country_cache: set[
                 if key not in lineups_rows:
                     coach_id = _resolve_coach(conn, r["team_official_json"], attempt_coaches)
                     lineups_rows[key] = (r["season_id"], r["vega_match_id"], r["vega_team_id"], r["side"], True, coach_id)
-                pos_raw = (r["position"] or "").lower()
-                sub_pos_raw = (r["sub_position"] or "").lower()
-                pos_id = OPTA_POSITION_ID.get(pos_raw)
-                if pos_id is None and pos_raw == "substitute" and sub_pos_raw:
-                    pos_id = OPTA_SUB_POSITION_ID.get(sub_pos_raw)
+                pos_id = opta_position_id(r["position"], r["position_side"], r["sub_position"], formation=None)
                 lp_rows.append((
                     r["season_id"], r["vega_match_id"], r["vega_team_id"], vpid,
                     r["is_starter"], r["shirt_number"], pos_id, r["captain"], r["formation_place"],
@@ -1236,8 +1234,13 @@ def load_events(conn, path: Path, *, allow_retired_replay: bool = False) -> tupl
         touched = set()
         with conn.transaction():
             chunk_mids = sorted({vmid for _s, vmid, _o, _r, _evs in chunk})
+            match_scores: dict[int, tuple[int | None, int | None, int | None, int | None]] = {}
             if chunk_mids:
-                conn.execute("SELECT id FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE", (chunk_mids,))
+                for mid_r, h_id, a_id, h_sc, a_sc in conn.execute(
+                    "SELECT id, home_team_id, away_team_id, home_score, away_score FROM core.matches WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE",
+                    (chunk_mids,),
+                ).fetchall():
+                    match_scores[int(mid_r)] = (h_id, a_id, h_sc, a_sc)
 
             cur_entries = [(s, m, o) for s, m, o, is_ret, _evs in chunk if not is_ret]
             live_cur_pairs: set[tuple[str, int]] = set()
@@ -1336,6 +1339,9 @@ def load_events(conn, path: Path, *, allow_retired_replay: bool = False) -> tupl
                         )
                         continue
                 touched.add((vmid, sid))
+                ms = match_scores.get(vmid)
+                if ms is not None:
+                    evs = normalize_opta_own_goal_teams(evs, *ms)
                 for seq, (_, _, vtid, ev_type, minute, period, pid, rel, is_og, is_pen, _ev_id) in enumerate(evs, start=1):
                     if seq > 32767:
                         break
@@ -2637,6 +2643,7 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
     pms_target_cols = [
         "season_id", "match_id", "team_id", "player_id", "position_id",
         *OPTA_TO_PLAYER_STATS.values(),
+        "passes_into_final_third",
         "accurate_crosses_total", "aerials_total", "ground_duels_won", "ground_duels_total", "defensive_actions",
     ]
     adv_target_cols = [
@@ -2712,17 +2719,28 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
             batch_team_agg_omids: dict[tuple[int, int, int], set[str]] = defaultdict(set)
             batch_team_formations: dict[tuple[int, int, int], str] = {}
 
+            # PC-3 (GH #401): Track per-match support for progressiveCarries and successfulFinalThirdEntries
+            # in this batch so measured Opta appearances with 0 store 0 rather than NULL (while unsupported
+            # matches stay NULL, preserving PN-38!).
+            match_has_prog_carries: set[int] = set()
+            match_has_f3_entries: set[int] = set()
+            for i_chk, _om_chk, vm_chk, _s_chk, _t_chk, _p_chk in elig:
+                if "progressiveCarries" in cols_ and (safe_smallint(cols_["progressiveCarries"][i_chk]) or 0) > 0:
+                    match_has_prog_carries.add(vm_chk)
+                if "successfulFinalThirdEntries" in cols_ and (safe_smallint(cols_["successfulFinalThirdEntries"][i_chk]) or 0) > 0:
+                    match_has_f3_entries.add(vm_chk)
+
             for i, omid, vmid, sid, vtid, opid in elig:
                 if (omid, vmid) not in live_pairs:
                     continue
                 vpid = pmap.get(opid)
                 if not vpid:
                     continue
-                pos_raw = (safe_str(cols_["position"][i]) or "").lower() if "position" in cols_ else ""
-                sub_pos_raw = (safe_str(cols_["sub_position"][i]) or "").lower() if "sub_position" in cols_ else ""
-                pos_id = OPTA_POSITION_ID.get(pos_raw)
-                if pos_id is None and pos_raw == "substitute" and sub_pos_raw:
-                    pos_id = OPTA_SUB_POSITION_ID.get(sub_pos_raw)
+                pos_raw = safe_str(cols_["position"][i]) if "position" in cols_ else None
+                pos_side_raw = safe_str(cols_["position_side"][i]) if "position_side" in cols_ else None
+                sub_pos_raw = safe_str(cols_["sub_position"][i]) if "sub_position" in cols_ else None
+                fm_raw = safe_str(cols_["team_formation"][i]) if "team_formation" in cols_ else None
+                pos_id = opta_position_id(pos_raw, pos_side_raw, sub_pos_raw, formation=fm_raw)
                 g = lambda name: safe_smallint(cols_[name][i]) if name in cols_ else None
 
                 mins_played = g("minsPlayed")
@@ -2788,7 +2806,11 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
                 else:
                     def_act = (tkl or 0) + (intr or 0) + (clr or 0) + (blk or 0) if any(x is not None for x in (tkl, intr, clr, blk)) else None
 
-                pms_rows.append((sid, vmid, vtid, vpid, pos_id, *mapped, total_cross, aer_tot, gduel_w, gduel_tot, def_act))
+                f3_entries = g("successfulFinalThirdEntries")
+                if f3_entries is None and is_measured and vmid in match_has_f3_entries:
+                    f3_entries = 0
+
+                pms_rows.append((sid, vmid, vtid, vpid, pos_id, *mapped, f3_entries, total_cross, aer_tot, gduel_w, gduel_tot, def_act))
                 if mins_played is not None and mins_played > 0:
                     prev_m_pos = pms_pos_mins.get((sid, vmid, vpid), 0)
                     if mins_played > prev_m_pos:
@@ -2797,11 +2819,19 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
                 if extra_pairs:
                     extra_rows.append((sid, vmid, vtid, vpid, *(g(sc) for sc, _ in extra_pairs)))
 
-                # PN-81 / OP-04: Only write core.player_match_advanced & stamp advanced_players='ok'
-                # when >= 1 raw Opta advanced metric is genuinely non-NULL (never on empty rows!).
+                # PN-81 / OP-04 + PC-3 (GH #401): Only write core.player_match_advanced & stamp advanced_players='ok'
+                # when >= 1 raw Opta advanced metric is genuinely non-NULL; restore progressive_carries=0 when
+                # measured and carries are tracked (either player has carries != NULL or match has progressiveCarries > 0).
+                raw_carries = g("carries")
+                raw_prog_carries = g("progressiveCarries")
+                prog_carries = (
+                    0
+                    if (raw_prog_carries is None and is_measured and (raw_carries is not None or vmid in match_has_prog_carries))
+                    else raw_prog_carries
+                )
                 raw_adv_vals = (
                     g("totalPass"), g("penAreaEntries"), g("totalAttAssist"), g("goalAssist"),
-                    g("totalThroughBall"), g("totalCross"), g("carries"), g("progressiveCarries"),
+                    g("totalThroughBall"), g("totalCross"), raw_carries, raw_prog_carries,
                     g("totalContest"), g("wonContest"), g("dispossessed"), g("secondGoalAssist"),
                     tkl, intr, blk, clr, duel_w, aer_w, aer_l,
                     g("totalHighClaim"), g("goodHighClaim"), g("totalKeeperSweeper"), g("totalLaunches"),
@@ -2810,7 +2840,7 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
                     adv_rows.append((
                         sid, vmid, vtid, vpid, mins_played,
                         g("totalPass"), g("penAreaEntries"), g("totalAttAssist"), g("goalAssist"),
-                        g("totalThroughBall"), total_cross, g("carries"), g("progressiveCarries"),
+                        g("totalThroughBall"), total_cross, raw_carries, prog_carries,
                         g("totalContest"), g("wonContest"), g("dispossessed"), g("secondGoalAssist"),
                         tkl, intr, blk, clr, duel_w, aer_tot, aer_w,
                         g("totalHighClaim"), g("goodHighClaim"), g("totalKeeperSweeper"), g("totalLaunches"),
@@ -2868,12 +2898,12 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
 
             if not pms_rows:
                 return 0, batch_team_agg, batch_team_agg_omids, batch_team_formations
-            # PN-38: Preserve PitchAPI fine-grained tactical position_id on existing rows
+            # PN-38 + PC-3 (GH #401): Preserve PitchAPI fine-grained tactical position_id and calibrated passes_into_final_third
             _copy_upsert(
                 conn, "player_match_stats", pms_target_cols, pms_rows,
                 ["season_id", "match_id", "player_id"],
                 coalesce_update=True,
-                preserve_cols={"position_id"},
+                preserve_cols={"position_id", "passes_into_final_third"},
             )
             # GH #379: Self-heal any pre-existing polluted GK columns on Opta-owned non-GK rows during re-runs.
             if non_gk_keys:
