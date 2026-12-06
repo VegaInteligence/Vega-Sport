@@ -11,8 +11,8 @@ Production audit of all 56 `SPORTSCORE_LEAGUES` and 133 active competitions iden
 - **Trigger**: `core.competition_seasons` contains historical Opta-created editions with `is_current IS NULL` alongside a live PitchAPI edition with `is_current = TRUE` (observed in prod on `l_0S1uaf` Süper Lig `2021/2022`, `l_214sqK` Ekstraklasa `2024-2025`, `l_3xwVF2` Super League 1 `2023-2024`, `l_4MU9Yh` 1. liga `2023-2024`).
 - **Failure**: PostgreSQL `ORDER BY s.is_current DESC` defaults to `NULLS FIRST`, so `NULL` sorts ahead of `TRUE`. `/api/standings?competition=<id>` (without `&season=`) and `/api/home` country standings pick the old `is_current IS NULL` Vega archive instead of the live 2026/2027 SportScore table, and `CompetitionStandings.jsx` omits `&season=` on the current season.
 - **Expected outcome**:
-  - `reference.mjs` and `home.mjs` order by `is_current DESC NULLS LAST`, fixing `/api/standings?competition=<id>` (shared CDN cache key preserved per `tests/match-standings-served.test.mjs`) and `/api/read/home-local` for all leagues.
-  - Edge case: if an edition has no `is_current = TRUE` row (all `FALSE` or `NULL`), `season DESC` still selects the newest season.
+  - `reference.mjs` and `home.mjs` order by `coalesce(is_current, false) DESC`, fixing `/api/standings?competition=<id>` (shared CDN cache key preserved per `tests/match-standings-served.test.mjs`) and `/api/read/home-local` for all leagues.
+  - Edge case: if an edition has no `is_current = TRUE` row (all `FALSE` or `NULL`), `season DESC` still selects the newest season (even when the newer edition has `is_current IS NULL` and an older one has `is_current = FALSE`).
 
 ### GH432-2 — Non-decomposing Latin characters stripped by NFKD `normalize()` / `_ascii()`
 - **Trigger**: Team names containing `ø`/`Ø`, `æ`/`Æ`, `œ`/`Œ`, `ß`, `đ`/`Đ`, `ł`/`Ł`, `ð`/`Ð`, `þ`/`Þ`, `ı` (e.g. `Brøndby IF` vs `Brondby IF`, `Sønderjyske` vs `Sonderjyske` on `l_49Zmno` Superligaen).
@@ -46,9 +46,9 @@ Production audit of all 56 `SPORTSCORE_LEAGUES` and 133 active competitions iden
 - **Expected outcome**:
   - Migration `211_standings_playoff_authority.sql` keeps SportScore qualified when:
     - `officials` has `group_name IS NOT NULL` while `agg.standings` has no `group_name IS NOT NULL` rows; OR
-    - `officials` is a uniform completed regular-season table (`min(played) = max(played) > 0`, every club in `counted >= o.played`, no missing club) AND post-season evidence exists: (a) a finished `knockout`/`playoff`/`final` match exists in the edition, OR (b) the edition has named regular rounds AND `counted` only exceeds `o.played` via unlabelled (`round_id IS NULL`) matches, OR (c) `count(*) >= 6` clubs all have `o.played >= 2 * (N - 1)`.
+    - `officials` is a uniform completed regular-season table (`min(played) = max(played) > 0`, every club in `counted >= o.played`, at least one club `> o.played`, no missing club) AND independently verified post-season evidence exists: (a) a finished `knockout`/`playoff`/`final` match kicked off strictly after the latest finished `regular`/`group` match with no `regular`/`group`-stage count advancing past `o.played`, OR (b) a completed full named regular season (`>= 4` clubs, `o.played >= 2*(N-1)`, every club's named regular count `= o.played`) followed strictly by unlabelled (`round_id IS NULL`) playoffs with `<= N/2` clubs having upcoming fixtures, OR (c) `count(*) >= 14` clubs all have `o.played >= 2 * (N - 1)`.
   - Preserves ALL 54 existing `test_sportscore_standings.py` cases (`S1..S54`) and `test_classements_plans.py` (`43t`) index pushdown.
-  - Plain single-table leagues added to `SIMPLE_LEAGUES` in `competition-standings.js`; split/conference/playoff leagues stay excluded from `SIMPLE_LEAGUES`.
+  - Pure single-table leagues (zero intra-league playoffs) added to `SIMPLE_LEAGUES` in `competition-standings.js`; split/conference/playoff leagues (including A-League `l_4MPd7x`, Brasileirão B `l_3qUkB8`, Challenger Pro League `l_1pQOHK`) stay excluded from `SIMPLE_LEAGUES`.
 
 ### GH432-6 — 78 round-less competitions display « Journée non renseignée » instead of weekly matchweeks
 - **Trigger**: Competitions where 0 fixtures carry a `round_name` (MLS 542/542, Allsvenskan 240/240, Women's Super League 182/182, FA Cup 633/633, Coupe de France 160/160, Copa Libertadores, Ukrainian Premier League, etc.).

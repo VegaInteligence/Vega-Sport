@@ -94,7 +94,7 @@ test("GH432-6: navRounds provides weekly navigation ribbon for round-less compet
   assert.equal(pos.next.id, "m3");
 });
 
-test("GH432-6: withWeeklyMatchdays places Tuesday date-only and unset-midnight matches in Tuesday's week", () => {
+test("GH432-6: withWeeklyMatchdays places Tuesday date-only and shared unset-midnight matches in the exact same week as navRounds", () => {
   const dateOnly = withWeeklyMatchdays(
     matchdayGroups(
       [
@@ -106,14 +106,29 @@ test("GH432-6: withWeeklyMatchdays places Tuesday date-only and unset-midnight m
   );
   assert.deepEqual(dateOnly.map((g) => g.key), ["week:2026-02-24"]);
   assert.deepEqual(dateOnly[0].matches.map((m) => m.id), ["d1", "d2"]);
+
+  // 5+ fixtures sharing Tuesday midnight UTC (PitchAPI unset-time placeholder) must land in week:2026-02-24 on BOTH Competition & Match pages
+  const sharedMidnight = Array.from({ length: 5 }, (_, i) => ({
+    id: `um${i + 1}`,
+    date: "2026-02-24",
+    time_utc: "2026-02-24T00:00:00Z",
+    status: "not_started",
+    round_name: null,
+    home_team: { id: `th${i}`, name: `Home ${i}` },
+    away_team: { id: `ta${i}`, name: `Away ${i}` },
+  }));
+  const compWeeks = withWeeklyMatchdays(matchdayGroups(sharedMidnight, {}));
+  const navWeeks = navRounds({ matches: sharedMidnight.map(navMatch), rounds: {} });
+  assert.deepEqual(compWeeks.map((g) => g.key), ["week:2026-02-24"]);
+  assert.deepEqual(navWeeks.map((g) => g.key), ["week:2026-02-24"]);
 });
 
-test("GH432-5: SIMPLE_LEAGUES covers verified plain single-table leagues while excluding conference/split/playoff leagues", () => {
-  for (const id of ["l_4MPd7x", "l_3wr44B", "l_0Lpz1f", "l_0aEfof", "l_1D8Xrl", "l_3qUkB8", "l_0uqFK8", "l_1XsMdH", "l_1eJSA7", "l_214sqK", "l_2Mh0jT", "l_2tFk9k", "l_4auCPk", "l_1pQOHK"]) {
-    assert.ok(SIMPLE_LEAGUES.has(id), `plain single-table league ${id} should be in SIMPLE_LEAGUES`);
+test("GH432-5: SIMPLE_LEAGUES covers verified pure single-table leagues while excluding conference/split/playoff leagues", () => {
+  for (const id of ["l_3wr44B", "l_0Lpz1f", "l_0aEfof", "l_1D8Xrl", "l_0uqFK8", "l_1XsMdH", "l_1eJSA7", "l_214sqK", "l_2Mh0jT", "l_2tFk9k", "l_4auCPk"]) {
+    assert.ok(SIMPLE_LEAGUES.has(id), `pure single-table league ${id} should be in SIMPLE_LEAGUES`);
   }
-  // Conference / split / playoff leagues MUST stay excluded from SIMPLE_LEAGUES
-  for (const id of ["l_0eg6C9", "l_3yVUAO", "l_3v84VE", "l_1dmt9H", "l_1xXulJ", "l_3Ci5Cg", "l_45VZuL"]) {
-    assert.ok(!SIMPLE_LEAGUES.has(id), `multi-conference/playoff league ${id} must NOT be in SIMPLE_LEAGUES`);
+  // Conference / split / intra-league playoff leagues MUST stay excluded from SIMPLE_LEAGUES
+  for (const id of ["l_0eg6C9", "l_3yVUAO", "l_3v84VE", "l_1dmt9H", "l_1xXulJ", "l_3Ci5Cg", "l_45VZuL", "l_4MPd7x", "l_3qUkB8", "l_1pQOHK"]) {
+    assert.ok(!SIMPLE_LEAGUES.has(id), `conference/split/playoff league ${id} must NOT be in SIMPLE_LEAGUES`);
   }
 });

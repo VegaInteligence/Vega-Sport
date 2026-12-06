@@ -220,19 +220,29 @@ export function withNextMatchday(groups, now = Date.now()) {
 }
 
 const WEEK_DAY_MS = 86_400_000;
+const MIDNIGHT_UTC_RE = /T00:00(:00(\.0+)?)?Z$/;
 
-function weekStartInfo(match) {
-  const explicit = match.time_utc || match.timeUtc;
-  let ms;
-  if (explicit) {
-    ms = Date.parse(explicit);
-  } else if (match.date) {
-    const raw = String(match.date).trim();
-    ms = /^\d{4}-\d{2}-\d{2}$/.test(raw)
-      ? Date.parse(`${raw}T12:00:00Z`)
-      : Date.parse(raw);
-  } else {
-    return null;
+function weekStartInfo(match, unsetMidnightTimes = null) {
+  const rawExplicit = match.time_utc || match.timeUtc;
+  const isUnsetMidnight =
+    Boolean(rawExplicit) &&
+    unsetMidnightTimes != null &&
+    unsetMidnightTimes.has(rawExplicit);
+  let ms = NaN;
+  if (rawExplicit && !isUnsetMidnight) {
+    ms = Date.parse(rawExplicit);
+  }
+  if (!Number.isFinite(ms)) {
+    const rawDate =
+      match.date != null && String(match.date).trim()
+        ? String(match.date).trim()
+        : isUnsetMidnight
+          ? String(rawExplicit).slice(0, 10)
+          : "";
+    if (!rawDate) return null;
+    ms = /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+      ? Date.parse(`${rawDate}T12:00:00Z`)
+      : Date.parse(rawDate);
   }
   if (!Number.isFinite(ms)) return null;
   const d = new Date(ms);
@@ -260,10 +270,24 @@ export function withWeeklyMatchdays(groups) {
     return groups;
   }
   const unknown = groups[0];
+  const matches = unknown.matches || [];
+  // Mirror match-nav.js:withoutUnsetTimes() so Competition and Match pages place
+  // unset-time fixtures (5+ fixtures sharing midnight UTC) into the exact same week.
+  const midnightCounts = new Map();
+  for (const match of matches) {
+    const raw = match.time_utc || match.timeUtc;
+    if (raw && MIDNIGHT_UTC_RE.test(raw)) {
+      midnightCounts.set(raw, (midnightCounts.get(raw) || 0) + 1);
+    }
+  }
+  const unsetMidnightTimes = new Set();
+  for (const [ts, count] of midnightCounts) {
+    if (count >= 5) unsetMidnightTimes.add(ts);
+  }
   const byWeek = new Map();
   const undated = [];
-  for (const match of unknown.matches || []) {
-    const week = weekStartInfo(match);
+  for (const match of matches) {
+    const week = weekStartInfo(match, unsetMidnightTimes);
     if (!week) {
       undated.push(match);
       continue;

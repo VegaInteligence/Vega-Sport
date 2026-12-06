@@ -37,6 +37,7 @@ class GH432SportScoreUnitTests(unittest.TestCase):
         self.assertEqual(sources.normalize("ŁKS Łódź"), sources.normalize("LKS Lodz"))
         self.assertEqual(sources.normalize("1. FC Nürnberg"), sources.normalize("1. FC Nurnberg"))
         self.assertEqual(sources.normalize("Preußen Münster"), sources.normalize("Preussen Munster"))
+        self.assertEqual(sources.normalize("PREUẞEN"), "preussen")
         self.assertEqual(sportscore._ascii("Brøndby IF"), "brondby if")
         self.assertEqual(sportscore._ascii("SønderjyskE"), "sonderjyske")
 
@@ -45,15 +46,34 @@ class GH432SportScoreUnitTests(unittest.TestCase):
         self.assertTrue(sportscore._is_bracket_placeholder("Winner QF 4"))
         self.assertTrue(sportscore._is_bracket_placeholder("Loser SF 2"))
         self.assertTrue(sportscore._is_bracket_placeholder("TBD"))
+        self.assertTrue(sportscore._is_bracket_placeholder("LAFC/TBD"))
         self.assertTrue(sportscore._is_bracket_placeholder("Seattle Sounders FC/Real Salt Lake"))
         self.assertTrue(sportscore._is_bracket_placeholder("Orlando City/FC Cincinnati"))
         self.assertTrue(sportscore._is_bracket_placeholder("New England Revolution/Philadelphia Union"))
-        # Real clubs must NEVER be classified as bracket placeholders
-        self.assertFalse(sportscore._is_bracket_placeholder("Seattle Sounders FC"))
-        self.assertFalse(sportscore._is_bracket_placeholder("Real Salt Lake"))
-        self.assertFalse(sportscore._is_bracket_placeholder("Aalborg BK"))
-        self.assertFalse(sportscore._is_bracket_placeholder("AC Horsens"))
-        self.assertFalse(sportscore._is_bracket_placeholder("B/93"))
+        self.assertTrue(
+            sportscore._is_bracket_placeholder(
+                "Italy/Northern Ireland/Wales/Bosnia",
+                peer_names={"italy", "wales", "france"},
+            )
+        )
+        # Real clubs (including real slash-named clubs like FK Bodø/Glimt and FC Biel/Bienne) must NEVER be placeholders
+        for club in (
+            "Seattle Sounders FC",
+            "Real Salt Lake",
+            "Aalborg BK",
+            "AC Horsens",
+            "B/93",
+            "FK Bodø/Glimt",
+            "FK Bodo/Glimt",
+            "Bodo/Glimt",
+            "Bodø/Glimt",
+            "FC Biel/Bienne",
+        ):
+            self.assertFalse(sportscore._is_bracket_placeholder(club), club)
+            self.assertFalse(
+                sportscore._is_bracket_placeholder(club, peer_names={"rosenborgbk", "moldefk", "vikingfk"}),
+                f"{club} with peers",
+            )
 
     def test_gh432_4_conference_leagues_and_reviewed_spellings(self):
         self.assertEqual(sportscore.CONFERENCE_LEAGUES.get("l_0eg6C9"), 2)
@@ -237,50 +257,114 @@ class GH432StandingsDatabaseTests(unittest.TestCase):
         sources_served = [r[0] for r in self.db.execute("SELECT DISTINCT source FROM api.standings WHERE competition_season_id = 8602").fetchall()]
         self.assertEqual(sources_served, ["sportscore"])
 
-    def test_gh432_5_regular_round_advance_still_falls_back_to_vega(self):
-        # Ensure Protection (b) does NOT freeze SportScore when a new named regular-stage match finishes
+    def test_gh432_5_regular_round_advance_and_midseason_null_round_fall_back_to_vega(self):
+        # Codex P2: mid-season league after Round 1 (played=1 < 2*(N-1)) with a transient round_id IS NULL match
+        # MUST NOT freeze stale SportScore standings.
         teams = [(830 + i, f"t_reg{i:03d}", f"Regular Club {i}") for i in range(4)]
         self._seed_league(8603, 8603, "l_3UiOcj", "Canadian Premier League", "CAN", teams)
         self.db.execute("INSERT INTO core.rounds(id, competition_season_id, name, stage) VALUES (86031, 8603, '1', 'regular'), (86032, 8603, '2', 'regular')")
         self.db.execute(
             """INSERT INTO core.matches(id, season_id, competition_season_id, round_id, home_team_id, away_team_id,
                  status, home_score, away_score, kickoff_at, match_date, source)
-               VALUES (900300, 2026, 8603, 86031, 830, 831, 'finished', 1, 0, '2026-10-01T20:00Z', '2026-10-01', 'pitchapi'),
-                      (900301, 2026, 8603, 86031, 832, 833, 'finished', 2, 0, '2026-10-01T20:00Z', '2026-10-01', 'pitchapi')"""
+               VALUES (900300, 2026, 8603, 86031, 830, 831, 'finished', 1, 0, '2026-04-01T20:00Z', '2026-04-01', 'pitchapi'),
+                      (900301, 2026, 8603, 86031, 832, 833, 'finished', 2, 0, '2026-04-01T20:00Z', '2026-04-01', 'pitchapi')"""
         )
         self.db.execute(
             """INSERT INTO core.standings_official(competition_season_id, source, stage, group_name, team_id, position, played, won, drawn, lost, goals_for, goals_against, points, basis, as_of)
                SELECT 8603, 'sportscore', NULL, NULL, team_id, row_number() OVER (ORDER BY results[2]*3 DESC, team_id),
-                      results[1], results[2], results[3], results[4], results[5], results[6], results[2]*3, results, '2026-10-02T00:00Z'
+                      results[1], results[2], results[3], results[4], results[5], results[6], results[2]*3, results, '2026-04-02T00:00Z'
                FROM core.table_results(8603)"""
         )
-        # Unlabelled playoff match keeps SportScore authoritative
+        # Transient round_id IS NULL match in Round 2 (calendar-before-summary): must fall back to Vega!
         self.db.execute(
             """INSERT INTO core.matches(id, season_id, competition_season_id, round_id, home_team_id, away_team_id,
                  status, home_score, away_score, kickoff_at, match_date, first_finished_at, source)
-               VALUES (900302, 2026, 8603, NULL, 830, 832, 'finished', 1, 0, '2026-11-01T20:00Z', '2026-11-01', '2026-11-01T22:00Z', 'pitchapi')"""
+               VALUES (900302, 2026, 8603, NULL, 830, 832, 'finished', 1, 0, '2026-04-08T20:00Z', '2026-04-08', '2026-04-08T22:00Z', 'pitchapi')"""
         )
         self.db.execute(
             """INSERT INTO agg.standings(competition_season_id, stage, group_name, team_id, position, played, won, drawn, lost, goals_for, goals_against, points, updated_at)
                SELECT 8603, NULL, NULL, team_id, row_number() OVER (ORDER BY results[2]*3 DESC, team_id),
-                      results[1], results[2], results[3], results[4], results[5], results[6], results[2]*3, '2026-11-02T00:00Z'
-               FROM core.table_results(8603)"""
-        )
-        self.assertEqual([r[0] for r in self.db.execute("SELECT DISTINCT source FROM api.standings WHERE competition_season_id = 8603").fetchall()], ["sportscore"])
-        # Now a NEW named regular-stage match (round 2) finishes -> must fall back to Vega!
-        self.db.execute(
-            """INSERT INTO core.matches(id, season_id, competition_season_id, round_id, home_team_id, away_team_id,
-                 status, home_score, away_score, kickoff_at, match_date, first_finished_at, source)
-               VALUES (900303, 2026, 8603, 86032, 830, 833, 'finished', 2, 1, '2026-11-05T20:00Z', '2026-11-05', '2026-11-05T22:00Z', 'pitchapi')"""
-        )
-        self.db.execute("DELETE FROM agg.standings WHERE competition_season_id = 8603")
-        self.db.execute(
-            """INSERT INTO agg.standings(competition_season_id, stage, group_name, team_id, position, played, won, drawn, lost, goals_for, goals_against, points, updated_at)
-               SELECT 8603, NULL, NULL, team_id, row_number() OVER (ORDER BY results[2]*3 DESC, team_id),
-                      results[1], results[2], results[3], results[4], results[5], results[6], results[2]*3, '2026-11-06T00:00Z'
+                      results[1], results[2], results[3], results[4], results[5], results[6], results[2]*3, '2026-04-09T00:00Z'
                FROM core.table_results(8603)"""
         )
         self.assertEqual([r[0] for r in self.db.execute("SELECT DISTINCT source FROM api.standings WHERE competition_season_id = 8603").fetchall()], ["vega"])
+
+        # Now test a COMPLETED full named double round-robin (4 clubs, 6J = 2*(4-1)) followed by an unlabelled playoff:
+        teams_cpl = [(870 + i, f"t_cpl{i:03d}", f"CPL Club {i}") for i in range(4)]
+        self._seed_league(8607, 8607, "l_cpl807", "Canadian Premier League", "CAN", teams_cpl)
+        self.db.execute("INSERT INTO core.rounds(id, competition_season_id, name, stage) VALUES (86071, 8607, '1', 'regular')")
+        mid = 900700
+        day = 1
+        for i in range(4):
+            for j in range(4):
+                if i == j:
+                    continue
+                self.db.execute(
+                    """INSERT INTO core.matches(id, season_id, competition_season_id, round_id, home_team_id, away_team_id,
+                         status, home_score, away_score, kickoff_at, match_date, source)
+                       VALUES (%s, 2026, 8607, 86071, %s, %s, 'finished', 1, 0, %s, %s, 'pitchapi')""",
+                    (mid, 870 + i, 870 + j, f"2026-10-{day:02d}T18:00Z", f"2026-10-{day:02d}"),
+                )
+                mid += 1
+                day += 1
+        self.db.execute(
+            """INSERT INTO core.standings_official(competition_season_id, source, stage, group_name, team_id, position, played, won, drawn, lost, goals_for, goals_against, points, basis, as_of)
+               SELECT 8607, 'sportscore', NULL, NULL, team_id, row_number() OVER (ORDER BY results[2]*3 DESC, team_id),
+                      results[1], results[2], results[3], results[4], results[5], results[6], results[2]*3, results, '2026-10-20T00:00Z'
+               FROM core.table_results(8607)"""
+        )
+        # Unlabelled playoff strictly after last regular match (0 upcoming regular fixtures): keeps SportScore!
+        self.db.execute(
+            """INSERT INTO core.matches(id, season_id, competition_season_id, round_id, home_team_id, away_team_id,
+                 status, home_score, away_score, kickoff_at, match_date, first_finished_at, source)
+               VALUES (%s, 2026, 8607, NULL, 870, 871, 'finished', 2, 1, '2026-11-01T20:00Z', '2026-11-01', '2026-11-01T22:00Z', 'pitchapi')""",
+            (mid,),
+        )
+        self.db.execute(
+            """INSERT INTO agg.standings(competition_season_id, stage, group_name, team_id, position, played, won, drawn, lost, goals_for, goals_against, points, updated_at)
+               SELECT 8607, NULL, NULL, team_id, row_number() OVER (ORDER BY results[2]*3 DESC, team_id),
+                      results[1], results[2], results[3], results[4], results[5], results[6], results[2]*3, '2026-11-02T00:00Z'
+               FROM core.table_results(8607)"""
+        )
+        self.assertEqual([r[0] for r in self.db.execute("SELECT DISTINCT source FROM api.standings WHERE competition_season_id = 8607").fetchall()], ["sportscore"])
+
+    def test_gh432_5_august_qualifying_playoff_does_not_freeze_uefa_league_phase(self):
+        # Adversarial #2b: August qualifying play-off (r.stage='playoff') must NOT freeze League Phase (r.stage='group')
+        teams = [(880 + i, f"t_ucl{i:03d}", f"UCL Club {i}") for i in range(4)]
+        self._seed_league(8608, 8608, "l_0bfbkO", "Champions League", "INT-2", teams)
+        self.db.execute(
+            """INSERT INTO core.rounds(id, competition_season_id, name, stage)
+               VALUES (86080, 8608, 'Play-offs', 'playoff'),
+                      (86081, 8608, 'League Stage - Round 1', 'group'),
+                      (86082, 8608, 'League Stage - Round 2', 'group')"""
+        )
+        # August qualifying play-off + September League Phase Round 1
+        self.db.execute(
+            """INSERT INTO core.matches(id, season_id, competition_season_id, round_id, home_team_id, away_team_id,
+                 status, home_score, away_score, kickoff_at, match_date, source)
+               VALUES (900800, 2026, 8608, 86080, 880, 881, 'finished', 1, 0, '2026-08-20T19:00Z', '2026-08-20', 'pitchapi'),
+                      (900801, 2026, 8608, 86081, 880, 881, 'finished', 2, 0, '2026-09-16T19:00Z', '2026-09-16', 'pitchapi'),
+                      (900802, 2026, 8608, 86081, 882, 883, 'finished', 1, 1, '2026-09-16T19:00Z', '2026-09-16', 'pitchapi')"""
+        )
+        self.db.execute(
+            """INSERT INTO core.standings_official(competition_season_id, source, stage, group_name, team_id, position, played, won, drawn, lost, goals_for, goals_against, points, basis, as_of)
+               SELECT 8608, 'sportscore', NULL, NULL, team_id, row_number() OVER (ORDER BY results[2]*3+results[3] DESC, team_id),
+                      results[1], results[2], results[3], results[4], results[5], results[6], results[2]*3+results[3], results, '2026-09-17T00:00Z'
+               FROM core.table_results(8608)"""
+        )
+        # October League Phase Round 2 finishes -> MUST fall back to fresh Vega (not frozen by August qualifying play-off!)
+        self.db.execute(
+            """INSERT INTO core.matches(id, season_id, competition_season_id, round_id, home_team_id, away_team_id,
+                 status, home_score, away_score, kickoff_at, match_date, first_finished_at, source)
+               VALUES (900803, 2026, 8608, 86082, 880, 882, 'finished', 3, 1, '2026-10-01T19:00Z', '2026-10-01', '2026-10-01T21:00Z', 'pitchapi')"""
+        )
+        self.db.execute(
+            """INSERT INTO agg.standings(competition_season_id, stage, group_name, team_id, position, played, won, drawn, lost, goals_for, goals_against, points, updated_at)
+               SELECT 8608, NULL, NULL, team_id, row_number() OVER (ORDER BY results[2]*3+results[3] DESC, team_id),
+                      results[1], results[2], results[3], results[4], results[5], results[6], results[2]*3+results[3], '2026-10-02T00:00Z'
+               FROM core.table_results(8608)"""
+        )
+        self.assertEqual([r[0] for r in self.db.execute("SELECT DISTINCT source FROM api.standings WHERE competition_season_id = 8608").fetchall()], ["vega"])
 
     def test_gh432_1_nulls_last_beats_historical_opta_edition(self):
         # Historical Opta edition (is_current IS NULL) must NOT beat live is_current = TRUE edition
@@ -315,6 +399,12 @@ class GH432StandingsDatabaseTests(unittest.TestCase):
         self.assertEqual(len(by_col), 2)
         self.assertEqual({r["season"] for r in by_col}, {"2026/2027"})
         self.assertEqual({r["source"] for r in by_col}, {"sportscore"})
+        # Adversarial #6: when no edition is is_current=TRUE, newer NULL edition (2026/2027) must beat older FALSE edition (2021/2022)
+        self.db.execute("UPDATE core.competition_seasons SET is_current = NULL WHERE id = 8604")
+        self.db.execute("UPDATE core.competition_seasons SET is_current = false WHERE id = 8605")
+        cur2 = self.db.execute(sql, ("l_0S1uaf", None))
+        by_col2 = [dict(zip([d.name for d in cur2.description], r)) for r in cur2.fetchall()]
+        self.assertEqual({r["season"] for r in by_col2}, {"2026/2027"})
 
     def test_gh432_2_superligaen_nordic_transliteration_e2e(self):
         from datetime import datetime, timezone

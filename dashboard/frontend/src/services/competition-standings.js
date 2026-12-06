@@ -24,10 +24,10 @@ export const SIMPLE_LEAGUES = new Set([
   "l_1W6idJ", "l_1Isor4", "l_3hvsne", "l_47077Y", "l_0ErfuF",
   "l_3kyHLd", "l_0ALvwF", "l_0jy5yE", "l_4QexZg", "l_4H43wr",
   "l_49KZaB", "l_0S1uaf", "l_1BFfna",
-  // Verified plain single-table leagues (GH #432 / VI-223): safe for result-derived fallback during SportScore lag.
-  "l_4MPd7x", "l_3wr44B", "l_0Lpz1f", "l_0aEfof", "l_1D8Xrl",
-  "l_3qUkB8", "l_0uqFK8", "l_1XsMdH", "l_1eJSA7", "l_214sqK",
-  "l_2Mh0jT", "l_2tFk9k", "l_4auCPk", "l_1pQOHK",
+  // Verified pure single-table leagues without intra-league playoffs (GH #432 / VI-223).
+  "l_3wr44B", "l_0Lpz1f", "l_0aEfof", "l_1D8Xrl", "l_0uqFK8",
+  "l_1XsMdH", "l_1eJSA7", "l_214sqK", "l_2Mh0jT", "l_2tFk9k",
+  "l_4auCPk",
 ]);
 
 export function localeCountry(languages = []) {

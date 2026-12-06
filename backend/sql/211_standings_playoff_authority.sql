@@ -2,13 +2,28 @@
 --   1. The official table is grouped by conference/group (e.g. MLS East/West, USL Group 1/2)
 --      while agg.standings has only a flat ungrouped table (group_name IS NULL).
 --   2. The official table is a completed uniform single-table regular season (every club at
---      the same played count > 0, no club missing or lowered in counted results) and post-season
---      matches (knockout/playoff/final rounds, unlabelled playoffs after named regular rounds, or
---      post-double-round-robin phases in >= 14-club leagues) pushed core.table_results higher
---      (e.g. Liga MX 17J + Liguilla, Canadian Premier League 28J + playoffs, LigaPro Serie A 30J
---      + hexagonal, Brasileirão Serie B 38J + playoffs).
+--      the same played count > 0, no club missing or lowered in counted results, at least one
+--      club strictly above official played count) AND independently verified post-season
+--      evidence holds:
+--        a) a finished knockout/playoff/final match kicked off AFTER the latest finished
+--           regular/group match (so August UEFA qualifying play-offs cannot trigger during
+--           the League Phase), with no regular/group-stage count advancing past o.played; OR
+--        b) a completed full named regular season (>= 4 clubs, o.played >= 2*(N-1), every
+--           club's named regular-stage count = o.played) followed strictly by finished
+--           unlabelled (round_id IS NULL) post-season matches where <= N/2 clubs still have
+--           upcoming not_started/in_play fixtures (rules out transient calendar-before-summary
+--           unlabelled matches and ongoing multi-round-robin leagues); OR
+--        c) a completed full double round-robin in a >= 14-club league (min(o.played) >= 2*(N-1),
+--           covering LigaPro Serie A 30J + hexagonal and Brasileirão Serie B 38J + playoffs).
 -- Preserves 159's rank-conflict withholding, J1 exclusion, S1..S54 contracts, and 43t index pushdown.
 SET LOCAL lock_timeout = '3s';
+
+-- Snapshot editions currently served as 'vega' before replacing api.standings so only editions
+-- whose served table actually switches back to 'sportscore' have their resource version bumped.
+CREATE TEMP TABLE _gh432_vega_before ON COMMIT DROP AS
+SELECT DISTINCT competition_season_id
+FROM api.standings
+WHERE source = 'vega';
 
 CREATE OR REPLACE VIEW api.standings AS
 WITH excluded AS MATERIALIZED (
@@ -73,8 +88,7 @@ WITH excluded AS MATERIALIZED (
             AND a.group_name IS NOT NULL
         )
       )
-      -- Keep a completed uniform regular-season official table once post-season matches begin
-      -- without any regular-stage match advancing past the official played count.
+      -- Keep a completed uniform regular-season official table once verified post-season matches begin.
       AND NOT (
         NOT EXISTS (SELECT 1 FROM officials o WHERE o.group_name IS NOT NULL)
         AND (SELECT count(*) >= 2 AND min(o.played) = max(o.played) AND min(o.played) > 0 FROM officials o)
@@ -87,35 +101,51 @@ WITH excluded AS MATERIALIZED (
           WHERE c.results[1] > o.played
         )
         AND (
+          -- (a) Explicit post-regular knockout/playoff/final match strictly after latest regular/group match,
+          --     with no regular/group-stage count advancing past o.played (Liga MX Liguilla, UEFA KO).
           (
-            (
-              EXISTS (
-                SELECT 1 FROM core.matches m
-                JOIN core.rounds r ON r.id = m.round_id
-                WHERE m.competition_season_id = e.competition_season_id
-                  AND m.status = 'finished'
-                  AND r.stage IN ('knockout', 'playoff', 'final')
-              )
-              OR (
-                EXISTS (
-                  SELECT 1 FROM core.matches m
-                  JOIN core.rounds r ON r.id = m.round_id
-                  WHERE m.competition_season_id = e.competition_season_id
-                    AND m.status = 'finished'
-                    AND r.stage = 'regular'
+            EXISTS (
+              SELECT 1 FROM core.matches m
+              JOIN core.rounds r ON r.id = m.round_id
+              WHERE m.competition_season_id = e.competition_season_id
+                AND m.status = 'finished'
+                AND r.stage IN ('knockout', 'playoff', 'final')
+                AND coalesce(m.kickoff_at, m.match_date::timestamptz) > (
+                  SELECT max(coalesce(mr.kickoff_at, mr.match_date::timestamptz))
+                  FROM core.matches mr
+                  JOIN core.rounds rr ON rr.id = mr.round_id
+                  WHERE mr.competition_season_id = e.competition_season_id
+                    AND mr.status = 'finished'
+                    AND mr.home_score IS NOT NULL AND mr.away_score IS NOT NULL
+                    AND rr.stage IN ('regular', 'group')
                 )
-                AND EXISTS (
-                  SELECT 1 FROM core.matches m
-                  WHERE m.competition_season_id = e.competition_season_id
-                    AND m.status = 'finished'
-                    AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL
-                    AND m.round_id IS NULL
-                )
-              )
             )
             AND NOT EXISTS (
               SELECT 1
               FROM (
+                SELECT x.team_id, count(*) AS stage_played
+                FROM core.matches m
+                JOIN core.rounds r ON r.id = m.round_id
+                CROSS JOIN LATERAL (VALUES (m.home_team_id), (m.away_team_id)) AS x(team_id)
+                WHERE m.competition_season_id = e.competition_season_id
+                  AND m.status = 'finished'
+                  AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL
+                  AND r.stage IN ('regular', 'group')
+                GROUP BY x.team_id
+              ) reg
+              JOIN officials o ON o.team_id = reg.team_id
+              WHERE reg.stage_played > o.played
+            )
+          )
+          -- (b) Completed full named regular season (>= 4 clubs, >= 2*(N-1), 100% covered by named
+          --     regular rounds) followed strictly by unlabelled (round_id IS NULL) playoff matches,
+          --     with <= N/2 clubs having upcoming fixtures (e.g. Canadian Premier League 28J + playoffs).
+          OR (
+            (SELECT count(*) >= 4 AND min(o.played) >= 2 * (count(*) - 1) FROM officials o)
+            AND NOT EXISTS (
+              SELECT 1
+              FROM officials o
+              LEFT JOIN (
                 SELECT x.team_id, count(*) AS regular_played
                 FROM core.matches m
                 JOIN core.rounds r ON r.id = m.round_id
@@ -125,11 +155,43 @@ WITH excluded AS MATERIALIZED (
                   AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL
                   AND r.stage = 'regular'
                 GROUP BY x.team_id
-              ) reg
-              JOIN officials o ON o.team_id = reg.team_id
-              WHERE reg.regular_played > o.played
+              ) reg ON reg.team_id = o.team_id
+              WHERE coalesce(reg.regular_played, 0) <> o.played
             )
+            AND EXISTS (
+              SELECT 1 FROM core.matches m
+              WHERE m.competition_season_id = e.competition_season_id
+                AND m.status = 'finished'
+                AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL
+                AND m.round_id IS NULL
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM core.matches m
+              WHERE m.competition_season_id = e.competition_season_id
+                AND m.status = 'finished'
+                AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL
+                AND m.round_id IS NULL
+                AND coalesce(m.kickoff_at, m.match_date::timestamptz) <= (
+                  SELECT max(coalesce(mr.kickoff_at, mr.match_date::timestamptz))
+                  FROM core.matches mr
+                  JOIN core.rounds rr ON rr.id = mr.round_id
+                  WHERE mr.competition_season_id = e.competition_season_id
+                    AND mr.status = 'finished'
+                    AND mr.home_score IS NOT NULL AND mr.away_score IS NOT NULL
+                    AND rr.stage = 'regular'
+                )
+            )
+            AND (
+              SELECT count(DISTINCT x.team_id)
+              FROM core.matches m
+              CROSS JOIN LATERAL (VALUES (m.home_team_id), (m.away_team_id)) AS x(team_id)
+              WHERE m.competition_season_id = e.competition_season_id
+                AND m.status IN ('not_started', 'in_play')
+                AND x.team_id IS NOT NULL
+            ) <= (SELECT count(*) / 2 FROM officials)
           )
+          -- (c) Completed full double round-robin in a >= 14-club league (e.g. LigaPro Serie A 30J + hexagonal,
+          --     Brasileirão Serie B 38J + playoffs).
           OR (
             SELECT count(*) >= 14 AND min(o.played) >= 2 * (count(*) - 1)
             FROM officials o
@@ -178,16 +240,11 @@ LEFT JOIN core.assets cr ON cr.id = t.crest_asset_id
 LEFT JOIN core.competition_zones z ON z.competition_season_id = merged.competition_season_id
   AND merged.position BETWEEN z.position_from AND z.position_to AND merged.group_name IS NULL;
 
--- Bump edition versions whose served table switches back from agg.standings (vega) to official SportScore.
+-- Bump edition versions only where api.standings switched from 'vega' to 'sportscore'.
 INSERT INTO ops.resource_versions(resource_kind, resource_id)
-SELECT DISTINCT s.competition_season_id
+SELECT DISTINCT 'competition_season', s.competition_season_id
 FROM api.standings s
+JOIN _gh432_vega_before b ON b.competition_season_id = s.competition_season_id
 WHERE s.source = 'sportscore'
-  AND EXISTS (
-    SELECT 1 FROM agg.standings a
-    WHERE a.competition_season_id = s.competition_season_id
-      AND a.team_id = s.team_id
-      AND (a.played <> s.played OR a.group_name IS DISTINCT FROM s.group_name)
-  )
 ON CONFLICT (resource_kind, resource_id) DO UPDATE
 SET version = ops.resource_versions.version + 1, updated_at = now();

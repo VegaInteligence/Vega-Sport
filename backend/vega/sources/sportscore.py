@@ -291,29 +291,47 @@ AMBIGUOUS_WFC = re.compile(r"\bw\.?f\.?c\b", re.IGNORECASE)
 
 
 _PLACEHOLDER_PREFIX = re.compile(r"^(?:winner|loser|tbd|tbc|bye)\b", re.IGNORECASE)
-_PLACEHOLDER_SLASH = re.compile(r"^\s*([^/]+?)\s*/\s*([^/]+?)\s*$")
 
 
-def _is_bracket_placeholder(name):
+def _is_bracket_placeholder(name, peer_names=None):
     """Knockout bracket placeholders inserted into core.team_seasons by PitchAPI
-    (e.g. 'Winner QF 1', 'Seattle Sounders FC/Real Salt Lake'), never real clubs like 'B/93'."""
+    (e.g. 'Winner QF 1', 'Seattle Sounders FC/Real Salt Lake', 'LAFC/TBD',
+    'Italy/Northern Ireland/Wales/Bosnia'), never real clubs like 'FK Bodø/Glimt',
+    'FC Biel/Bienne', or 'B/93'.
+
+    When `peer_names` (normalized names of other non-slash teams in the same edition)
+    is supplied, a slash-separated name is classified as a placeholder only if any part
+    starts with a placeholder token or matches a real club in the same edition.
+    """
     text = (name or "").strip()
     if not text:
         return False
     if _PLACEHOLDER_PREFIX.match(text):
         return True
-    match = _PLACEHOLDER_SLASH.match(text)
-    if match:
-        left = re.sub(r"[^a-zA-Z]", "", match.group(1))
-        right = re.sub(r"[^a-zA-Z]", "", match.group(2))
-        if len(left) >= 4 and len(right) >= 4:
-            return True
-    return False
+    if "/" not in text:
+        return False
+    parts = [part.strip() for part in text.split("/")]
+    if len(parts) < 2 or any(not part for part in parts):
+        return False
+    if any(_PLACEHOLDER_PREFIX.match(part) for part in parts):
+        return True
+    norm_parts = [normalize(part) for part in parts]
+    if any(len(part) < 2 for part in norm_parts):
+        return False
+    if peer_names is not None:
+        return any(
+            part in peer_names
+            or (len(part) >= 5 and any(peer.startswith(part) or part.startswith(peer) for peer in peer_names))
+            for part in norm_parts
+        )
+    # Without edition peer context, require every slash-separated side to be a multi-word club name
+    # (excludes single-word city/club slashes like 'FK Bodø/Glimt', 'Bodo/Glimt', 'FC Biel/Bienne', 'B/93').
+    return all(len(re.findall(r"[a-zA-Z0-9]+", _ascii(part))) >= 2 for part in parts)
 
 
 def _placeholder_teams(conn, edition):
     """Team ids of bracket placeholders in `edition` that have zero finished matches."""
-    rows = conn.execute(
+    all_rows = conn.execute(
         """WITH candidates AS (
              SELECT ts.team_id FROM core.team_seasons ts WHERE ts.competition_season_id = %s
              UNION
@@ -321,17 +339,27 @@ def _placeholder_teams(conn, edition):
              CROSS JOIN LATERAL (VALUES (m.home_team_id), (m.away_team_id)) AS x(team_id)
              WHERE m.competition_season_id = %s AND x.team_id IS NOT NULL
            )
-           SELECT t.id, t.name
+           SELECT t.id, t.name,
+             EXISTS (
+               SELECT 1 FROM core.matches m
+               WHERE m.competition_season_id = %s AND m.status = 'finished'
+                 AND (m.home_team_id = t.id OR m.away_team_id = t.id)
+             ) AS has_finished
            FROM candidates c
-           JOIN core.teams t ON t.id = c.team_id
-           WHERE NOT EXISTS (
-             SELECT 1 FROM core.matches m
-             WHERE m.competition_season_id = %s AND m.status = 'finished'
-               AND (m.home_team_id = t.id OR m.away_team_id = t.id)
-           )""",
+           JOIN core.teams t ON t.id = c.team_id""",
         (edition, edition, edition),
     ).fetchall()
-    return {team_id for team_id, team_name in rows if _is_bracket_placeholder(team_name)}
+    peer_names = {
+        normalize(team_name)
+        for _, team_name, _ in all_rows
+        if team_name and "/" not in team_name and not _PLACEHOLDER_PREFIX.match(team_name.strip())
+    }
+    peer_names.discard("")
+    return {
+        team_id
+        for team_id, team_name, has_finished in all_rows
+        if not has_finished and _is_bracket_placeholder(team_name, peer_names=peer_names)
+    }
 
 
 def _ascii(name):
