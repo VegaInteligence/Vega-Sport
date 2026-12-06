@@ -301,12 +301,14 @@ export default function CompetitionEdition({
     [hasKnockout, archived, overviewFixtures?.matches, overviewFixtures?.rounds, effectiveStandings, competition?.id],
   );
   const hasBracket = hasKnockout || domesticPlayoffs;
+  const overviewFixturesLoading = needsFullCalendar
+    ? resource.loading
+    : preview.loading;
   const noBracket =
     view === "bracket" &&
     (archived ||
       (!hasBracket &&
-        !resource.loading &&
-        !preview.loading &&
+        !overviewFixturesLoading &&
         !bracketStandingsLoading &&
         Boolean(overviewFixtures)));
   useEffect(() => {
