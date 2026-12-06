@@ -234,6 +234,53 @@ class AwardV22TrophyWeightingTest(unittest.TestCase):
         )
         self.assertEqual(list(deduped_shell.keys()), [(102, 50)])
 
+        # Verify _reached_finished distinguishes a finished SF + scheduled final from a completed final/winner
+        eds = {
+            301: (award.INTERNATIONAL, None, 1.225, None, "euro", None),
+            302: (award.INTERNATIONAL, None, 1.225, "open-cups:euro:2024", "euro", None),
+        }
+        ko_rows = [
+            (301, date(2024, 7, 10), 50, 52, True, 2, 1, None, None, None, None, "knockout", "Semi-finals"),
+            (301, date(2024, 7, 14), 50, 51, False, None, None, None, None, None, None, "knockout", "Final"),
+            (302, date(2024, 7, 14), 50, 51, True, 2, 1, None, None, None, None, None, "Final"),
+        ]
+        hon = award._reached(eds, ko_rows)
+        fin = award._reached_finished(eds, ko_rows, hon)
+        self.assertEqual(hon[(301, 50)], ("final", None))
+        self.assertEqual(fin[(301, 50)], award.ROUNDS.index("semi_final"))
+        self.assertEqual(hon[(302, 50)], ("winner", None))
+        self.assertEqual(fin[(302, 50)], award.ROUNDS.index("winner"))
+
+        # Codex P2: higher-priority provider played earlier rounds (6 matches through SF) with a STALE scheduled final
+        # must yield to a lower-priority provider that holds the finished final / winner (and NOT suppress the champion)
+        stale_final_teams = {
+            (301, 50): {"played": 6, "matches": 7, "national": True},
+            (302, 50): {"played": 7, "matches": 7, "national": True},
+        }
+        deduped_stale_final = award.one_per_competition(
+            stale_final_teams,
+            {301: comp_opta, 302: comp_open},
+            honoured={(301, 50): ("final", None), (302, 50): ("winner", None)},
+            minutes={(301, 50): {1: 540.0}},
+            finished_rounds={(301, 50): award.ROUNDS.index("semi_final"), (302, 50): award.ROUNDS.index("winner")},
+        )
+        self.assertEqual(list(deduped_stale_final.keys()), [(302, 50)])
+
+        # Conversely, during an in-progress tournament where NEITHER source has played the final yet,
+        # Opta (finished SF + scheduled final) must NOT be overridden by an open-cups copy that only knows SF
+        in_progress_teams = {
+            (301, 50): {"played": 6, "matches": 7, "national": True},
+            (302, 50): {"played": 6, "matches": 6, "national": True},
+        }
+        deduped_in_progress = award.one_per_competition(
+            in_progress_teams,
+            {301: comp_opta, 302: comp_open},
+            honoured={(301, 50): ("final", None), (302, 50): ("semi_final", None)},
+            minutes={(301, 50): {1: 540.0}},
+            finished_rounds={(301, 50): award.ROUNDS.index("semi_final"), (302, 50): award.ROUNDS.index("semi_final")},
+        )
+        self.assertEqual(list(deduped_in_progress.keys()), [(301, 50)])
+
         # Finished authoritative higher-priority edition is NOT overridden by a contradicting lower-priority copy
         comp_pitch = award._international_key("world_cup", provider_key="l_1XLtP0")
         comp_wc_open = award._international_key("world_cup", cup_key="open-cups:world-cup-history:2026")
@@ -246,6 +293,7 @@ class AwardV22TrophyWeightingTest(unittest.TestCase):
             {201: comp_pitch, 202: comp_wc_open},
             honoured={(201, 50): ("final", "no_winner"), (202, 50): ("winner", None)},
             minutes={(201, 50): {1: 630.0}},
+            finished_rounds={(201, 50): award.ROUNDS.index("final"), (202, 50): award.ROUNDS.index("winner")},
         )
         self.assertEqual(list(deduped_auth.keys()), [(201, 50)])
 

@@ -1128,36 +1128,58 @@ def _competition(edition, provider_key, cup_key):
     return same or family, SOURCE_ORDER.get(parts[0], 3)
 
 
-def _edition_rank(edition, team, facts, order, honoured, minutes):
+def _edition_rank(edition, team, facts, order, honoured, minutes, fin_idx, max_fin):
     """Priority tuple (smaller is better) to choose strictly one edition per (competition_key, team):
-    1. Coverage state: finished knockout outcome (0) < scheduled knockout round (1)
-       < finished non-knockout matches (2) < unplayed fixture-only shell (3).
+    1. Completed/active coverage beats empty fixture-only shells (played == 0 and no reached round)
+       AND beats stale pending rounds (an unplayed scheduled round when another copy already holds a
+       finished knockout outcome at or beyond that round).
     2. Source priority order (PitchAPI 0 < Opta 1 < OpenLigaDB 2 < OpenFootball 3 < other 4):
-       an authoritative source with finished results is never overridden by a lower-priority copy.
+       an authoritative source with a genuinely finished outcome is never overridden by a contradicting
+       lower-priority copy.
     3. Tie-breakers within the same source tier: furthest resolved round, direct minutes, matches played, edition id."""
     played = int((facts or {}).get("played") or 0)
     reached, reason = (honoured or {}).get((edition, team), (None, None))
     reached_idx = ROUNDS.index(reached) if reached in ROUNDS else -1
     resolved = 0 if (reached is not None and reason is None) else 1
     has_minutes = 0 if bool((minutes or {}).get((edition, team))) else 1
-    if played > 0 and reached is not None:
-        state = 0
-    elif reached is not None:
-        state = 1
-    elif played > 0:
-        state = 2
-    else:
-        state = 3
-    return (state, order, -reached_idx, resolved, has_minutes, -played, edition)
+    is_round_finished = reached_idx >= 0 and fin_idx >= reached_idx
+    stale_pending = reached_idx >= 0 and not is_round_finished and max_fin >= reached_idx
+    empty_shell = played == 0 and reached_idx < 0
+    return (1 if (empty_shell or stale_pending) else 0, order, -reached_idx, resolved, has_minutes, -played, edition)
 
 
-def one_per_competition(teams, competitions, *, honoured=None, minutes=None):
+def one_per_competition(teams, competitions, *, honoured=None, minutes=None, finished_rounds=None):
     """`teams` ({(edition, team): facts}) reduced to strictly ONE edition per `(competition_key, team)`,
-    preferring completed/further-reached copies with direct minutes and higher-priority sources."""
+    preferring genuinely completed copies over empty fixture shells or stale scheduled knockout rounds,
+    while preserving higher-priority authoritative sources when outcomes are finished."""
+    fin_by_pair = {}
+    max_fin_by_group = {}
+    for (edition, team), facts in teams.items():
+        key, _order = competitions[edition]
+        if finished_rounds is not None:
+            fin_idx = int(finished_rounds.get((edition, team), -1))
+        else:
+            played = int((facts or {}).get("played") or 0)
+            reached, _ = (honoured or {}).get((edition, team), (None, None))
+            fin_idx = ROUNDS.index(reached) if (played > 0 and reached in ROUNDS) else -1
+        fin_by_pair[(edition, team)] = fin_idx
+        prev_max = max_fin_by_group.get((key, team), -1)
+        if fin_idx > prev_max:
+            max_fin_by_group[(key, team)] = fin_idx
+
     chosen = {}
     for (edition, team), facts in teams.items():
         key, order = competitions[edition]
-        rank = _edition_rank(edition, team, facts, order, honoured, minutes)
+        rank = _edition_rank(
+            edition,
+            team,
+            facts,
+            order,
+            honoured,
+            minutes,
+            fin_by_pair[(edition, team)],
+            max_fin_by_group.get((key, team), -1),
+        )
         prev = chosen.get((key, team))
         if prev is None or rank < prev[0]:
             chosen[(key, team)] = (rank, edition)
@@ -1211,11 +1233,12 @@ def read_inputs(conn, season):
         teams[(edition, team)] = {"played": finished, "matches": total, "first": first, "last": last, "national": bool(national)}
     knockouts = with_shootouts(conn, editions, competitions, conn.execute(KNOCKOUTS, {"editions": [e for e in ids if editions[e][0] != LEAGUE]}).fetchall())
     honoured = _reached(editions, knockouts)
+    finished_rounds = _reached_finished(editions, knockouts, honoured)
     minutes = defaultdict(dict)
     for edition, team, player, total in conn.execute(EDITION_MINUTES, {"seasons": seasons, "editions": ids}).fetchall():
         minutes[(edition, team)][player] = total
     all_teams = dict(teams)
-    teams = one_per_competition(teams, dedup_competitions, honoured=honoured, minutes=minutes)
+    teams = one_per_competition(teams, dedup_competitions, honoured=honoured, minutes=minutes, finished_rounds=finished_rounds)
     # If a completed lower-priority copy won over an incomplete higher-priority copy that had player minutes,
     # carry over the team's direct tournament minutes so verified minutes are not lost.
     by_key_team = defaultdict(list)
@@ -1343,6 +1366,27 @@ def _reached(editions, knockouts):
             best[(edition, home)] = best[(edition, away)] = ("final", "no_winner")
         else:
             best[(edition, home if winner == "home" else away)] = ("winner", None)
+    return best
+
+
+def _reached_finished(editions, knockouts, honoured):
+    """{(edition, team): highest ROUNDS index backed by a genuinely finished knockout outcome (-1 if none)}.
+    Distinguishes finished finals/winners from stale scheduled fixtures during cross-provider deduplication."""
+    best = {}
+    for edition, _day, home, away, finished, _hs, _as, _he, _ae, _hp, _ap, stage, name in knockouts:
+        if not finished:
+            continue
+        reached = reached_round(None if editions[edition][3] else stage, name)
+        if reached is None:
+            continue
+        idx = ROUNDS.index(reached)
+        for team in (home, away):
+            if team is not None and idx > best.get((edition, team), -1):
+                best[(edition, team)] = idx
+    winner_idx = ROUNDS.index("winner")
+    for key, (reached, _reason) in honoured.items():
+        if reached == "winner":
+            best[key] = winner_idx
     return best
 
 
