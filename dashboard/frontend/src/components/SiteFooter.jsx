@@ -31,12 +31,13 @@ export default function SiteFooter({ href = plainHref, path }) {
       ],
     },
     {
-      // The legal pages (src/views/LegalPage.jsx), static and public: one address each, never the
-      // season or focus the football pages carry in their links.
+      // Static public pages (Wiki + LegalPage): one address each, never carrying
+      // the season or focus parameters that football pages keep in their links.
       key: "info",
       title: t("footer.info"),
       plain: true,
       links: [
+        [t("footer.wiki"), "/wiki/"],
         [t("footer.privacy"), "/confidentialite/"],
         [t("footer.terms"), "/conditions-utilisation/"],
         [t("footer.sales"), "/conditions-generales-de-vente/"],

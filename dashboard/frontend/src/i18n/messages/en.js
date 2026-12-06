@@ -36,6 +36,7 @@ export default Object.freeze({
   "footer.players": "Players",
   "footer.performance": "Performance",
   "footer.info": "Information",
+  "footer.wiki": "Wiki",
   "footer.privacy": "Privacy",
   "footer.terms": "Terms of use",
   "footer.sales": "Terms of sale",

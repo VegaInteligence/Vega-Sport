@@ -1,0 +1,802 @@
+/* Wiki page (/wiki; src/views/WikiPage.jsx + src/components/WikiExplorer.jsx).
+   Built on Vercel monochrome restraint (crisp typography, shared alignment, hairlines over nested boxes)
+   harmonised with Vega Sport's rounded veil surfaces (22px) and pill controls (999px). */
+
+.wiki-page {
+  --wiki-anchor-offset: calc(var(--header-h) + 132px);
+  display: grid;
+  gap: 18px;
+  padding: 12px 0 36px;
+}
+
+/* ----------------------------------------------------------- Calm opening */
+.wiki-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px 24px;
+  padding-bottom: 4px;
+}
+.wiki-head-copy {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  max-width: 60ch;
+}
+.wiki-title {
+  margin: 0;
+  color: var(--ink-strong);
+  font-family: var(--font-display);
+  font-size: 36px;
+  font-weight: 600;
+  letter-spacing: -0.04em;
+  line-height: 1.08;
+}
+.wiki-lede {
+  margin: 0;
+  color: var(--muted);
+  font-size: 15.5px;
+  font-weight: 400;
+  line-height: 1.55;
+  text-wrap: pretty;
+}
+.wiki-head-meta {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 450;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ---------------------------------------------- Sticky pill search & tabs */
+.wiki-explorer {
+  display: grid;
+  gap: 20px;
+}
+.wiki-controls {
+  position: sticky;
+  top: var(--header-h);
+  z-index: 20;
+  display: grid;
+  gap: 12px;
+  margin: 0 calc(var(--page-gutter) * -1);
+  padding: 12px var(--page-gutter) 14px;
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  -webkit-backdrop-filter: blur(16px) saturate(1.3);
+  backdrop-filter: blur(16px) saturate(1.3);
+}
+.wiki-search-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+.wiki-search-pill {
+  position: relative;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  height: 46px;
+  border-radius: 999px;
+  background: var(--veil);
+  box-shadow: inset 0 0 0 1px var(--veil-line);
+  transition:
+    background-color 0.16s ease,
+    box-shadow 0.16s ease;
+}
+.wiki-search-pill:hover {
+  background: color-mix(in srgb, var(--veil), var(--ink-strong) 2.5%);
+  box-shadow: inset 0 0 0 1px var(--pill-quiet-hover);
+}
+.wiki-search-pill:focus-within {
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1.5px var(--border-strong);
+}
+.wiki-search-icon {
+  position: absolute;
+  left: 17px;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+/* Outweighs global input:not([type="checkbox"]):not([type="radio"]) rules in styles.css across all states. */
+.wiki-page .wiki-search-pill input[type="search"].wiki-search-input,
+.wiki-page
+  .wiki-search-pill
+  input[type="search"].wiki-search-input:is(:hover, :focus, :focus-visible) {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  padding: 0 48px 0 46px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--ink-strong);
+  font: inherit;
+  font-size: 14.5px;
+  font-weight: 400;
+  outline: none;
+}
+.wiki-page .wiki-search-pill input[type="search"].wiki-search-input::placeholder {
+  color: var(--muted);
+}
+.wiki-page
+  .wiki-search-pill
+  input[type="search"].wiki-search-input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+}
+.wiki-search-clear {
+  position: absolute;
+  right: 8px;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--pill-quiet);
+  color: var(--ink);
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease,
+    transform 0.12s ease;
+}
+.wiki-search-clear:hover {
+  background: var(--pill-quiet-hover);
+  color: var(--ink-strong);
+}
+.wiki-search-clear:active {
+  transform: scale(0.95);
+}
+.wiki-search-kbd {
+  position: absolute;
+  right: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--pill-quiet);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  pointer-events: none;
+  transition: opacity 0.15s ease;
+}
+.wiki-search-pill:focus-within .wiki-search-kbd {
+  opacity: 0;
+}
+.wiki-count {
+  flex: none;
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 450;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Segmented category pill track (matching navigation.css & players-pills.css) */
+.wiki-pills {
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.wiki-pills::-webkit-scrollbar {
+  display: none;
+}
+.wiki-pills-track {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--pill-track);
+  box-shadow: inset 0 0 0 1px var(--pill-quiet);
+}
+.wiki-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  min-height: 0;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease,
+    opacity 0.15s ease,
+    transform 0.12s ease;
+}
+.wiki-pill:hover:not(:disabled):not([aria-pressed="true"]) {
+  background: var(--pill-quiet);
+  color: var(--ink-strong);
+}
+.wiki-pill:active:not(:disabled) {
+  transform: scale(0.97);
+}
+.wiki-pill[aria-pressed="true"] {
+  background: var(--pill-fill);
+  color: var(--pill-ink);
+  font-weight: 560;
+}
+.wiki-pill:disabled {
+  opacity: 0.34;
+  cursor: default;
+}
+.wiki-pill-count {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.68;
+}
+.wiki-pill[aria-pressed="true"] .wiki-pill-count {
+  opacity: 0.78;
+}
+
+/* Quick-jump suggestions (calm sentence-case label + soft round pills) */
+.wiki-quick {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.wiki-quick-label {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 450;
+}
+.wiki-quick-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.wiki-quick-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--pill-quiet);
+  color: var(--pill-quiet-ink);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 480;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease,
+    transform 0.12s ease;
+}
+.wiki-quick-pill:hover {
+  background: var(--pill-quiet-hover);
+  color: var(--ink-strong);
+}
+.wiki-quick-pill:active {
+  transform: scale(0.97);
+}
+
+/* Language fallback notice */
+.wiki-notice {
+  margin: 0;
+  padding: 12px 18px;
+  border-radius: 16px;
+  background: var(--veil);
+  box-shadow: inset 0 0 0 1px var(--veil-line);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+/* ---------------------------------------------------- Two-column wiki body */
+.wiki-layout {
+  display: grid;
+  grid-template-columns: 236px minmax(0, 1fr);
+  gap: 36px;
+  align-items: start;
+  margin-top: 4px;
+}
+.wiki-layout.is-searching {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* Quiet borderless sticky navigation rail */
+.wiki-rail {
+  position: sticky;
+  top: calc(var(--header-h) + 126px);
+  max-height: calc(100vh - var(--header-h) - 148px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.wiki-rail-list {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.wiki-rail-btn {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 14px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 450;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease;
+}
+.wiki-rail-btn:hover {
+  background: var(--pill-quiet);
+  color: var(--ink-strong);
+}
+.wiki-rail-btn[aria-current="true"] {
+  background: var(--pill-quiet);
+  color: var(--ink-strong);
+  font-weight: 560;
+}
+.wiki-rail-name {
+  min-width: 0;
+}
+.wiki-rail-count {
+  flex: none;
+  color: var(--muted-light);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.wiki-rail-btn[aria-current="true"] .wiki-rail-count {
+  color: var(--muted);
+}
+
+/* ------------------------------------------- Veil sections & ruled entries */
+.wiki-content {
+  min-width: 0;
+}
+.wiki-sections {
+  display: grid;
+  gap: 44px;
+}
+.wiki-section {
+  scroll-margin-top: var(--wiki-anchor-offset);
+  display: grid;
+  gap: 14px;
+}
+.wiki-section-head {
+  display: grid;
+  gap: 4px;
+  padding: 0 4px;
+}
+.wiki-section-head h2 {
+  margin: 0;
+  color: var(--ink-strong);
+  font-size: 20px;
+  font-weight: 580;
+  letter-spacing: -0.024em;
+  line-height: 1.3;
+}
+.wiki-section-lead {
+  margin: 0;
+  max-width: 64ch;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+/* One smooth 22px veil surface per category (matching players-pills.css & home-pills.css) */
+.wiki-panel {
+  border-radius: 22px;
+  background: var(--veil);
+  box-shadow: inset 0 0 0 1px var(--veil-line);
+  overflow: hidden;
+}
+.wiki-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  padding: 18px 26px;
+  border-bottom: 1px solid var(--veil-line);
+}
+.wiki-panel-head h2 {
+  margin: 0;
+  color: var(--ink-strong);
+  font-size: 17px;
+  font-weight: 560;
+  letter-spacing: -0.018em;
+}
+.wiki-clear-pill {
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--pill-quiet);
+  color: var(--pill-quiet-ink);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+.wiki-clear-pill:hover {
+  background: var(--pill-quiet-hover);
+}
+
+/* Hairline-divided editorial rows — zero nested boxes */
+.wiki-list {
+  display: grid;
+}
+.wiki-entry {
+  scroll-margin-top: var(--wiki-anchor-offset);
+  display: grid;
+  grid-template-columns: minmax(196px, 248px) minmax(0, 1fr);
+  gap: 10px 28px;
+  align-items: start;
+  padding: 22px 26px;
+  border-top: 1px solid var(--veil-line);
+  transition: background-color 0.2s ease;
+}
+.wiki-entry:first-child {
+  border-top: 0;
+}
+.wiki-entry:hover {
+  background: color-mix(in srgb, var(--ink-strong) 2%, transparent);
+}
+.wiki-entry.is-target {
+  background: color-mix(in srgb, var(--pill-quiet), transparent 15%);
+  box-shadow: inset 3px 0 0 var(--pill-fill);
+}
+
+/* Left lane: term name, quiet copy-anchor button, monochrome notation pill */
+.wiki-entry-term {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.wiki-entry-title-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+.wiki-entry-title {
+  margin: 0;
+  color: var(--ink-strong);
+  font-size: 15px;
+  font-weight: 560;
+  letter-spacing: -0.015em;
+  line-height: 1.38;
+}
+.wiki-anchor-btn {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin-top: -1px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted-light);
+  opacity: 0;
+  cursor: pointer;
+  transition:
+    opacity 0.15s ease,
+    background-color 0.15s ease,
+    color 0.15s ease;
+}
+.wiki-entry:hover .wiki-anchor-btn,
+.wiki-entry:focus-within .wiki-anchor-btn,
+.wiki-anchor-btn.is-copied {
+  opacity: 1;
+}
+.wiki-anchor-btn:hover {
+  background: var(--pill-quiet);
+  color: var(--ink-strong);
+}
+.wiki-anchor-btn.is-copied {
+  background: var(--pill-quiet);
+  color: var(--account-ok);
+}
+
+.wiki-entry-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+.wiki-notation {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: var(--pill-quiet);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+.wiki-entry-cat {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 450;
+}
+
+/* Right lane: comfortable 60-68ch prose measure + quiet metadata */
+.wiki-entry-content {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  max-width: 68ch;
+}
+.wiki-entry-summary {
+  margin: 0;
+  color: var(--ink);
+  font-size: 14.5px;
+  font-weight: 400;
+  line-height: 1.62;
+  text-wrap: pretty;
+}
+.wiki-entry-guide {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13.5px;
+  font-weight: 400;
+  line-height: 1.58;
+  text-wrap: pretty;
+}
+.wiki-entry-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding-top: 2px;
+}
+.wiki-entry-where {
+  color: var(--muted-light);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.wiki-related-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.wiki-related-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--pill-quiet);
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 480;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease,
+    transform 0.12s ease;
+}
+.wiki-related-pill:hover {
+  background: var(--pill-quiet-hover);
+  color: var(--ink-strong);
+}
+.wiki-related-pill:active {
+  transform: scale(0.97);
+}
+
+/* Monochrome rounded search highlight */
+.wiki-mark {
+  padding: 1px 4px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--ink-strong) 14%, transparent);
+  color: var(--ink-strong);
+  font-weight: 580;
+}
+
+/* Calm empty search state */
+.wiki-empty {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  padding: 56px 24px;
+  border-radius: 22px;
+  background: var(--veil);
+  box-shadow: inset 0 0 0 1px var(--veil-line);
+  text-align: center;
+}
+.wiki-empty-title {
+  margin: 0;
+  color: var(--ink-strong);
+  font-size: 17px;
+  font-weight: 560;
+  letter-spacing: -0.015em;
+}
+.wiki-empty-hint {
+  margin: 0;
+  max-width: 46ch;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.55;
+}
+.wiki-reset-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  margin-top: 4px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--pill-fill);
+  color: var(--pill-ink);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 560;
+  cursor: pointer;
+  transition:
+    opacity 0.15s ease,
+    transform 0.12s ease;
+}
+.wiki-reset-pill:hover {
+  opacity: 0.88;
+}
+.wiki-reset-pill:active {
+  transform: scale(0.97);
+}
+.wiki-empty-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+/* Focus rings */
+.wiki-page button:focus-visible,
+.wiki-page a:focus-visible {
+  outline: 2px solid var(--pill-focus);
+  outline-offset: 2px;
+}
+
+/* --------------------------------------------------------------- Responsive */
+@media (max-width: 1080px) {
+  .wiki-layout {
+    grid-template-columns: 204px minmax(0, 1fr);
+    gap: 24px;
+  }
+  .wiki-entry {
+    grid-template-columns: minmax(176px, 212px) minmax(0, 1fr);
+    gap: 10px 22px;
+    padding: 20px 22px;
+  }
+}
+
+@media (max-width: 860px) {
+  .wiki-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
+  }
+  .wiki-rail {
+    display: none;
+  }
+  .wiki-entry {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    padding: 18px 20px;
+  }
+  .wiki-anchor-btn {
+    opacity: 0.72;
+  }
+}
+
+@media (max-width: 640px) {
+  .wiki-page {
+    --wiki-anchor-offset: calc(var(--header-h) + 124px);
+    gap: 16px;
+    padding: 10px 0 18px;
+  }
+  :root main.workspace .wiki-page .wiki-title {
+    font-size: 28px;
+    line-height: 1.1;
+    letter-spacing: -0.03em;
+  }
+  .wiki-lede {
+    font-size: 14px;
+  }
+  .wiki-head-meta {
+    font-size: 12.5px;
+  }
+  .wiki-controls {
+    gap: 10px;
+    padding: 8px var(--page-gutter) 10px;
+  }
+  .wiki-search-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+  .wiki-search-pill {
+    height: 42px;
+  }
+  .wiki-page .wiki-search-pill input[type="search"].wiki-search-input,
+  .wiki-page
+    .wiki-search-pill
+    input[type="search"].wiki-search-input:is(:hover, :focus, :focus-visible) {
+    font-size: 14px;
+    padding: 0 42px 0 42px;
+  }
+  .wiki-search-icon {
+    left: 15px;
+  }
+  .wiki-search-kbd {
+    display: none;
+  }
+  .wiki-count {
+    font-size: 12px;
+    padding-left: 4px;
+  }
+  .wiki-sections {
+    gap: 30px;
+  }
+  .wiki-section-head h2 {
+    font-size: 18px;
+  }
+  .wiki-panel {
+    border-radius: 18px;
+  }
+  .wiki-panel-head {
+    padding: 14px 16px;
+  }
+  .wiki-entry {
+    padding: 16px;
+    gap: 8px;
+  }
+  .wiki-entry-summary {
+    font-size: 14px;
+  }
+  .wiki-entry-guide {
+    font-size: 13px;
+  }
+  .wiki-empty {
+    border-radius: 18px;
+    padding: 40px 18px;
+  }
+}

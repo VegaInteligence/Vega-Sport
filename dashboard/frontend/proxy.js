@@ -30,6 +30,7 @@ const PUBLIC_ROUTES = new Set([
   "/nations",
   "/power-ranking",
   "/rapport",
+  "/wiki",
 ]);
 const ENTITY_ID_PATTERNS = {
   "/joueurs": /^p_(?:[A-Za-z0-9]{6}|v\d{7})$/,

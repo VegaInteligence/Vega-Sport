@@ -36,6 +36,7 @@ export default Object.freeze({
   "footer.players": "Игроки",
   "footer.performance": "Статистика",
   "footer.info": "Информация",
+  "footer.wiki": "Вики",
   "footer.privacy": "Конфиденциальность",
   "footer.terms": "Условия использования",
   "footer.sales": "Условия продажи",

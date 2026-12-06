@@ -56,13 +56,15 @@ export function routeExists(pathname) {
 }
 const ACCOUNT_ROUTES = new Set(["/connexion", "/compte"]);
 /**
- * Static pages: the legal texts (src/views/LegalPage.jsx). They render outside the data providers,
- * so the server's HTML carries the whole page and nothing waits for the API or the account switch.
+ * Static pages: the legal texts (src/views/LegalPage.jsx) and the Wiki (src/views/WikiPage.jsx).
+ * They render outside the data providers, so the server's HTML carries the whole page and nothing
+ * waits for the API or the account switch.
  */
 export const STATIC_PAGES = new Set([
   "/confidentialite",
   "/conditions-utilisation",
   "/conditions-generales-de-vente",
+  "/wiki",
 ]);
 
 /** Pages with their own readers must not download a season before mounting. */
