@@ -442,7 +442,7 @@ class AlertsTest(unittest.TestCase):
                             },
                         )
         rate = alarm_named(self.edge, "vega-v2-api-edge-5xx")
-        self.assertRegex(rate, r"Expression: 'IF\(requests >= 100, rate, 0\)'")
+        self.assertRegex(rate, r"Expression: 'IF\(requests >= 200, rate, 0\)'")
         for name in ("vega-v2-api-errors", "vega-v2-api-throttles", "vega-v2-api-5xx", "vega-v2-api-db-refused"):
             self.assertGreaterEqual(float(prop(alarm_named(self.alerts, name), "Threshold")), 5, name)
 
@@ -481,9 +481,10 @@ class AlarmsOfGH204Test(unittest.TestCase):
     def test_GH204_a_the_p95_alarm(self):
         alarm = alarm_named(self.alerts, "vega-v2-api-p95")
         self.assertIn("{Name: FunctionName, Value: vega-v2-api}", alarm)
+        # GH450 / VI-232: single 30-minute rolling p95 window (1/1 x 1800s) eliminates modulo-5 flapping.
         self.assertEqual((prop(alarm, "MetricName"), prop(alarm, "ExtendedStatistic"), prop(alarm, "Period"), prop(alarm, "EvaluationPeriods"),
                           prop(alarm, "DatapointsToAlarm"), prop(alarm, "Threshold"), prop(alarm, "TreatMissingData")),
-                         ("Duration", "p95", "300", "6", "6", "3000", "notBreaching"))
+                         ("Duration", "p95", "1800", "1", "1", "3000", "notBreaching"))
 
     def test_GH204_a_the_route_alarm_reads_the_rule(self):
         rule = [(name, b) for name, (kind, b) in resources(self.alerts).items() if kind == "AWS::CloudWatch::InsightRule"]
@@ -492,9 +493,10 @@ class AlarmsOfGH204Test(unittest.TestCase):
         self.assertIn("RuleState: ENABLED", rule[0][1])
         alarm = alarm_named(self.alerts, "vega-v2-api-route-5xx")
         self.assertIn("Expression: \"INSIGHT_RULE_METRIC('vega-v2-api-route-5xx', 'MaxContributorValue')\"", alarm)
+        # GH450 / VI-232: single 15-minute rolling window (>= 10 errors on one route) eliminates modulo-5 flapping.
         self.assertEqual((prop(alarm, "EvaluationPeriods"), prop(alarm, "DatapointsToAlarm"), prop(alarm, "Threshold"), prop(alarm, "TreatMissingData")),
-                         ("3", "3", "2", "notBreaching"))
-        self.assertRegex(alarm, r"Period: 300")
+                         ("1", "1", "10", "notBreaching"))
+        self.assertRegex(alarm, r"Period: 900")
 
     def test_GH204_a_abnormal_stops_counted_per_service_while_it_is_meant_to_run(self):
         for service, condition in (("worker", "Worker"), ("backfill", "Backfill")):
@@ -648,7 +650,12 @@ class AlarmsOfGH204Test(unittest.TestCase):
             self.assertEqual(prop(alarm, "Condition"), "Live", name)
             self.assertEqual(prop(alarm, "TreatMissingData"), "notBreaching", name)
         stale = alarm_named(self.alerts, "vega-v2-live-stale-feed")
-        self.assertEqual((prop(stale, "Namespace"), prop(stale, "MetricName"), prop(stale, "Threshold")), ("Vega/Live", "MaxFreshnessAgeSeconds", "180"))
+        # GH450 / VI-232: 5 consecutive minutes > 300 s eliminates weekend matchday polling waves while catching real stalls.
+        self.assertEqual(
+            (prop(stale, "Namespace"), prop(stale, "MetricName"), prop(stale, "Period"),
+             prop(stale, "EvaluationPeriods"), prop(stale, "DatapointsToAlarm"), prop(stale, "Threshold")),
+            ("Vega/Live", "MaxFreshnessAgeSeconds", "60", "5", "5", "300"),
+        )
         sched = alarm_named(self.alerts, "vega-v2-live-scheduler-errors")
         self.assertEqual((prop(sched, "Namespace"), prop(sched, "MetricName"), prop(sched, "Threshold")), ("AWS/Scheduler", "TargetErrorCount", "2"))
         self.assertNotIn("InvocationDroppedCount", sched, "avoid double-counting single failed scheduler launch")
@@ -705,19 +712,46 @@ CALM_120M = [CALM_MIB * MIB] * 120
 PEAK = 1264 * MIB
 
 
-def alarm_transitions_1m(alarm, minute_values):
+def _percentile(xs, pct):
+    ordered = sorted(xs)
+    idx = min(len(ordered) - 1, max(0, math.ceil((pct / 100.0) * len(ordered)) - 1))
+    return ordered[idx]
+
+
+def alarm_periods(block):
+    direct = prop(block, "Period")
+    if direct is not None:
+        return [int(direct)]
+    return [int(p) for p in re.findall(r"\bPeriod:\s*(\d+)", block)]
+
+
+def alarm_transitions_1m(alarm, minute_values, threshold_override=None):
     """Exact 1-minute CloudWatch sliding-window evaluator for standard-resolution alarms (Period >= 60,
     Period * EvaluationPeriods <= 86400). At every minute t, CloudWatch buckets the trailing EvaluationPeriods
-    disjoint windows of width Period seconds and enters ALARM when at least DatapointsToAlarm breach Threshold."""
-    period_s = int(prop(alarm, "Period"))
+    disjoint windows of width Period seconds and enters ALARM when at least DatapointsToAlarm breach Threshold.
+    Supports Statistic (Average/Minimum/Maximum/Sum), ExtendedStatistic (pNN), and INSIGHT_RULE_METRIC Sum."""
+    periods = alarm_periods(alarm)
+    assert len(set(periods)) == 1, f"expected uniform Period, got {periods}"
+    period_s = periods[0]
     assert period_s >= 60 and period_s % 60 == 0, f"expected whole-minute Period >= 60, got {period_s}"
     period_m = period_s // 60
     n = int(prop(alarm, "EvaluationPeriods"))
     m = int(prop(alarm, "DatapointsToAlarm") or n)
     assert period_s * n <= 86400, f"evaluation span {period_s * n}s exceeds 24h (switches CloudWatch off 1-min cadence)"
     cmp_fn = COMPARE[prop(alarm, "ComparisonOperator")]
-    agg_fn = STAT_AGG[prop(alarm, "Statistic")]
-    threshold = float(prop(alarm, "Threshold"))
+    stat = prop(alarm, "Statistic")
+    ext_stat = prop(alarm, "ExtendedStatistic")
+    if stat:
+        agg_fn = STAT_AGG[stat]
+    elif ext_stat and re.fullmatch(r"p\d+(?:\.\d+)?", ext_stat):
+        pct = float(ext_stat[1:])
+        agg_fn = lambda xs, _p=pct: _percentile(xs, _p)
+    elif "INSIGHT_RULE_METRIC(" in alarm:
+        # For a single failing route (dominant contributor), MaxContributorValue over Period sums per-minute counts.
+        agg_fn = sum
+    else:
+        raise AssertionError(f"unsupported statistic in alarm: {prop(alarm, 'AlarmName')}")
+    threshold = float(threshold_override if threshold_override is not None else prop(alarm, "Threshold"))
 
     span = period_m * n
     assert len(minute_values) >= span, "series shorter than evaluation span"
@@ -741,8 +775,8 @@ def alarm_transitions_1m(alarm, minute_values):
     return transitions
 
 
-def alarm_emails(alarm, minute_values):
-    return [state for _, state in alarm_transitions_1m(alarm, minute_values)]
+def alarm_emails(alarm, minute_values, threshold_override=None):
+    return [state for _, state in alarm_transitions_1m(alarm, minute_values, threshold_override=threshold_override)]
 
 
 class HighSwapEmailsTest(unittest.TestCase):
@@ -827,14 +861,159 @@ class HighSwapEmailsTest(unittest.TestCase):
         self.check(("4h noisy ramp 100->700->100 MiB", ramp, ["ALARM", "OK"]))
 
     def test_GH364_i_the_low_memory_alarm_keeps_its_own_settings(self):
-        # FM-9: DatabaseLowMemoryAlarm stays completely unchanged.
+        # FM-9 (GH364) + GH450 / VI-232: DatabaseLowMemoryAlarm keeps its 300 MiB threshold and SNS actions,
+        # upgraded to a single 15-minute rolling Average (1/1 x 900s) to eliminate modulo-5 flapping.
         memory = alarm_named(self.alerts, "vega-v2-db-low-memory")
         self.assertEqual(
             (prop(memory, "MetricName"), prop(memory, "Statistic"), prop(memory, "Period"), prop(memory, "EvaluationPeriods"),
              prop(memory, "DatapointsToAlarm"), prop(memory, "Threshold"), prop(memory, "ComparisonOperator"),
              prop(memory, "TreatMissingData"), prop(memory, "AlarmActions"), prop(memory, "OKActions")),
-            ("FreeableMemory", "Minimum", "300", "3", None, "314572800", "LessThanThreshold", "notBreaching",
+            ("FreeableMemory", "Average", "900", "1", "1", "314572800", "LessThanThreshold", "notBreaching",
              "[!Ref Topic]", "[!Ref Topic]"))
+
+
+class AntiFlapAndLiveFreshnessTest(unittest.TestCase):
+    """GH450 / VI-232: 1-minute CloudWatch sliding-window verification and systemic anti-flap contract.
+    Failure modes FM-1..FM-10 and expected transitions were documented first in
+    docs/audits/2026-12-06/preuves/gh450-alerts-anti-flap/EVIDENCE.md."""
+
+    def setUp(self):
+        self.alerts = text(ALERTS)
+        self.edge = text(EDGE)
+
+    def test_GH450_a_live_stale_feed_ignores_matchday_freshness_waves(self):
+        # FM-1: Sat Dec 5 matchday pattern — repeated 4-10m waves in 190-295s plus a 3-min peak up to 383s.
+        stale = alarm_named(self.alerts, "vega-v2-live-stale-feed")
+        matchday = (
+            [90] * 15
+            + [195, 220, 245, 270, 250, 230, 210, 190, 185, 195]  # 10m wave > 180s
+            + [120] * 10
+            + [260, 290, 315, 383, 330, 280, 240]  # 3m peak > 300s (max 383s)
+            + [130] * 10
+            + [200, 240, 275, 295, 260, 210]  # 6m wave > 180s
+            + [100] * 15
+        )
+        self.assertEqual(alarm_emails(stale, matchday), [])
+
+    def test_GH450_b_live_stale_feed_catches_real_stall_within_six_minutes(self):
+        # FM-2: Dec 4 real live stall (monotonically climbing past 300s to 900s, then recovering).
+        stale = alarm_named(self.alerts, "vega-v2-live-stale-feed")
+        calm = [80] * 15
+        ramp = [120, 180, 240, 291]  # last minute <= 300s
+        stalled = [351, 411, 471, 531, 591, 651, 711, 771, 831, 891]
+        transitions = alarm_transitions_1m(stale, calm + ramp + stalled + [60] * 15)
+        self.assertEqual([state for _, state in transitions], ["ALARM", "OK"])
+        detect_after_300 = transitions[0][0] - (len(calm) + len(ramp))
+        self.assertLessEqual(detect_after_300, 6, f"expected ALARM within 6m of >300s, got {detect_after_300}m")
+
+    def test_GH450_c_api_p95_does_not_flap_modulo_five_during_sustained_overload(self):
+        # FM-3 & FM-4: Dec 6 sustained overload with two 5-min dips to 2900 ms (previously 34 emails in 90m),
+        # plus brief 3-min spike to 6000 ms amid calm traffic.
+        p95 = alarm_named(self.alerts, "vega-v2-api-p95")
+        calm = [400] * 60
+        overload = (
+            [5200] * 25
+            + [2900] * 5  # single 5-min dip below 3000 ms (Dec 6 12:18 bucket)
+            + [6800] * 15
+            + [2980] * 5  # second 5-min dip below 3000 ms (Dec 6 12:20 bucket)
+            + [5800] * 20
+        )
+        self.assertEqual(alarm_emails(p95, calm + overload + calm), ["ALARM", "OK"])
+        # Brief 1-min spike amid calm traffic stays silent (1/30 = 3.3% < 5% stays below 30m p95).
+        self.assertEqual(alarm_emails(p95, calm + [6000] + calm), [])
+        # Same anti-flap property for vega-v2-api-slow (1/1 x 900s p90 >= 20000 ms).
+        slow = alarm_named(self.alerts, "vega-v2-api-slow")
+        self.assertEqual(alarm_emails(slow, calm + [22000] + calm), [])
+        self.assertEqual(alarm_emails(slow, calm + [22000] * 15 + [18000] * 5 + [22000] * 15 + calm), ["ALARM", "OK"])
+
+    def test_GH450_d_api_route_5xx_ignores_stray_errors_and_alerts_once_on_sustained_route_failure(self):
+        # FM-5: Stray 2 errors / 5m background noise stays silent; Dec 6 sustained route failure alerts once.
+        route = alarm_named(self.alerts, "vega-v2-api-route-5xx")
+        calm = [0] * 30
+        stray_noise = [1, 0, 1, 0, 0] * 6  # 2 per 5m = 6 per 15m (flapped under >=2 x 3/3, silent under >=10 x 1/1)
+        self.assertEqual(alarm_emails(route, calm + stray_noise + calm), [])
+        sustained = [2, 1, 2, 1, 1, 0, 0, 1, 0, 0, 2, 2, 2, 1, 2, 2, 1, 2, 1, 1]
+        self.assertEqual(alarm_emails(route, calm + sustained + calm), ["ALARM", "OK"])
+
+    def test_GH450_e_api_5xx_ignores_minor_blip_and_alerts_once_despite_brief_lull(self):
+        # FM-6: Minor 12-error blip stays silent; sustained Dec 6 burst with brief 4-min lull alerts once.
+        api_5xx = alarm_named(self.alerts, "vega-v2-api-5xx")
+        calm = [0] * 30
+        minor_blip = [4, 4, 4] + [0] * 30
+        self.assertEqual(alarm_emails(api_5xx, calm + minor_blip), [])
+        burst_with_lull = [3] * 8 + [0] * 4 + [3] * 10
+        self.assertEqual(alarm_emails(api_5xx, calm + burst_with_lull + calm), ["ALARM", "OK"])
+
+    def test_GH450_f_error_and_throttle_sum_alarms_do_not_echo_or_flap_modulo_five(self):
+        # FM-7: Sum alarms alert once on sustained bursts with brief lulls (zero 2/3 x 5m ghost echoes).
+        calm = [0] * 30
+        for name, burst in (
+            ("vega-v2-api-errors", [3, 3] + [0] * 4 + [3, 3]),
+            ("vega-v2-live-read-errors", [3, 3] + [0] * 4 + [3, 3]),
+            ("vega-v2-api-throttles", [12, 12] + [0] * 3 + [12, 12]),
+        ):
+            with self.subTest(alarm=name):
+                alarm = alarm_named(self.alerts, name)
+                self.assertEqual(alarm_emails(alarm, calm + burst + calm), ["ALARM", "OK"])
+
+    def test_GH450_g_average_alarms_ignore_brief_bursts_and_alert_once_on_sustained_breach(self):
+        # FM-8: Average alarms never trip on a 2-minute spike and alert exactly once on a sustained breach with a dip.
+        cases = (
+            ("vega-v2-db-high-cpu", 25.0, [99.0] * 2, [96.0] * 25 + [70.0] * 3 + [96.0] * 15, None),
+            ("vega-v2-db-cpu-credits", 200.0, [20.0] * 2, [25.0] * 15 + [42.0] * 5 + [25.0] * 15, None),
+            ("vega-v2-db-low-memory", 1500 * MIB, [200 * MIB] * 2, [220 * MIB] * 15 + [350 * MIB] * 5 + [220 * MIB] * 15, None),
+            ("vega-v2-db-connections", 15.0, [130.0] * 2, [130.0] * 15 + [90.0] * 5 + [130.0] * 15, 114.0),
+            ("vega-v2-api-copies", 4.0, [32.0] * 2, [32.0] * 15 + [25.0] * 5 + [32.0] * 15, None),
+        )
+        for name, base, spike, sustained, thr in cases:
+            with self.subTest(alarm=name):
+                alarm = alarm_named(self.alerts, name)
+                calm = [base] * 60
+                self.assertEqual(alarm_emails(alarm, calm + spike + calm, threshold_override=thr), [])
+                self.assertEqual(alarm_emails(alarm, calm + sustained + calm, threshold_override=thr), ["ALARM", "OK"])
+
+    def test_GH450_h_worker_score_lag_does_not_modulo_five_echo_on_two_minute_spike(self):
+        # FM-9: Nov 29/30 pattern — 2-minute spike straddling a 5-min boundary previously fired 4 emails (2 echoes).
+        lag = alarm_named(self.alerts, "vega-v2-worker-score-lag")
+        calm = [10.0] * 30
+        two_min_spike = [360.0, 375.0]
+        emails = alarm_emails(lag, calm + two_min_spike + calm)
+        self.assertLessEqual(len(emails), 2, f"modulo-5 ghost echo detected: {emails}")
+
+    def test_GH450_i_systemic_anti_flap_invariant_across_all_alert_templates(self):
+        # FM-10: Systemic contract across alerts.yaml and alerts-edge.yaml preventing future modulo-5 regressions.
+        heartbeats = {
+            "vega-v2-api-unreachable",
+            "vega-v2-worker-down",
+            "vega-v2-backfill-down",
+            "vega-v2-daily-missing-success",
+            "vega-v2-panna-sync-missing-success",
+        }
+        for body in (self.alerts, self.edge):
+            for logical_id, block in alarms(body).items():
+                name = prop(block, "AlarmName")
+                periods = alarm_periods(block)
+                self.assertTrue(periods, f"{logical_id} ({name}) has no Period")
+                max_period = max(periods)
+                eval_periods = int(prop(block, "EvaluationPeriods"))
+                dta = int(prop(block, "DatapointsToAlarm") or eval_periods)
+                missing = prop(block, "TreatMissingData")
+                with self.subTest(alarm=name):
+                    if missing == "breaching":
+                        self.assertIn(name, heartbeats)
+                    else:
+                        if max_period > 60:
+                            self.assertEqual(
+                                (eval_periods, dta),
+                                (1, 1),
+                                f"{name} has Period={max_period}s with {dta}/{eval_periods} evaluation (modulo-P flap hazard)",
+                            )
+                        if eval_periods == 1 and max_period >= 600:
+                            stats = set(re.findall(r"\b(?:Statistic|Stat):\s*(\S+)", block))
+                            self.assertFalse(
+                                stats & {"Maximum", "Minimum"},
+                                f"{name} uses extreme stat {stats} over single {max_period}s window (1-min burst hazard)",
+                            )
 
 
 if __name__ == "__main__":

@@ -105,7 +105,11 @@ class Vague3InfraOptimisationsTest(unittest.TestCase):
         balance = resource_block(alerts, "DatabaseCpuCreditBalanceAlarm")
         self.assertIn("AlarmName: vega-v2-db-cpu-credits", balance)
         self.assertIn("MetricName: CPUCreditBalance", balance)
-        self.assertIn("Statistic: Minimum", balance)
+        # GH450 / VI-232: single 15-minute rolling Average (1/1 x 900s) eliminates modulo-5 sliding flaps.
+        self.assertIn("Statistic: Average", balance)
+        self.assertIn("Period: 900", balance)
+        self.assertIn("EvaluationPeriods: 1", balance)
+        self.assertIn("DatapointsToAlarm: 1", balance)
         self.assertIn("Threshold: 40", balance)
         self.assertIn("ComparisonOperator: LessThanThreshold", balance)
         self.assertIn("TreatMissingData: notBreaching", balance)

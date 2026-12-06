@@ -1,3 +1,13 @@
+## CloudWatch anti-flap & live freshness tuning | 6 décembre 2026 | branche `fix/gh450-alerts-anti-flap`
+
+- **Objectif & issues** : GitHub `VegaInteligence/Vega-Sport#450` · Linear `VI-232` (statut `In Progress`, lié à `VI-195`).
+  - Stopper les ~115 e-mails d'alerte AWS SNS reçus les 5–6 déc. (`vega-v2-live-stale-feed` 46, `vega-v2-api-p95` 34, `vega-v2-api-route-5xx` 28, `vega-v2-api-5xx` 4 + échos `vega-v2-worker-score-lag` 8) tout en préservant la détection des vrais incidents.
+- **Décisions clés** :
+  - `vega-v2-live-stale-feed` : `Period: 60`, `5/5`, `Maximum > 300 s` (replay 7 j live : `46 -> 2` ; 0 faux positif samedi/dimanche, stall réel du 4 déc. détecté en 5 min).
+  - Élimination systémique du flapping modulo-5 sur les 14 alarmes multi-périodes `Period: 300` non-heartbeat (`alerts.yaml` + `alerts-edge.yaml`) en fenêtres glissantes uniques `1/1` (`600/900/1800 s`) avec statistiques résistantes aux pics d'une minute (`Sum`, `Average`, `p90`/`p95`, `INSIGHT_RULE_METRIC` — jamais `Maximum`/`Minimum` sur `Period >= 600`).
+  - Preuve & tests-first : [EVIDENCE.md](docs/audits/2026-12-06/preuves/gh450-alerts-anti-flap/EVIDENCE.md) (`FM-1`..`FM-10`, RED `28 failures` avant édition YAML).
+- **Prochaine action** : valider tests GREEN + `cfn-lint`, ouvrir PR (`Fixes #450`), résoudre les retours Codex/CI, merger, déployer `components=alerts` (`us-east-2` & `us-east-1`) et vérifier live dans CloudWatch.
+
 ## Power Ranking (navbar + onglet Nations) & refonte `/nations/` | 6 décembre 2026 | branche `feat/gh445-power-ranking-nations-nav`
 
 - **Objectif & issues** : GitHub `VegaInteligence/Vega-Sport#445` · Linear `VI-229` (statut `In Progress`).

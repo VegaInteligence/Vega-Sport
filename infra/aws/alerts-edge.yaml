@@ -90,15 +90,16 @@ Resources:
       TreatMissingData: breaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
-  # The share of the distribution's answers that are 5xx, counted only in five-minute
-  # periods of at least 100 requests: one error among three requests at night is 33 %, not
-  # an incident. It sees what viewers get: an error the distribution replaced by its copy
+  # The share of the distribution's answers that are 5xx, counted only in a trailing ten-minute
+  # window of at least 200 requests (20 req/min floor): one error among three requests at night is
+  # 33 %, not an incident, and a single 600 s window (GH450 / VI-232) avoids modulo-5 flapping.
+  # It sees what viewers get: an error the distribution replaced by its copy
   # (stale-if-error, transport.mjs) is not one of them; vega-v2-api-5xx (alerts.yaml) is.
   Edge5xxAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-api-edge-5xx
-      AlarmDescription: 5 % or more of the read API distribution's answers were 5xx in 2 five-minute periods in a row of at least 100 requests
+      AlarmDescription: 5 % or more of the read API distribution's answers were 5xx over a trailing 10-minute window of at least 200 requests
       Metrics:
         - Id: requests
           ReturnData: false
@@ -107,7 +108,7 @@ Resources:
               Namespace: AWS/CloudFront
               MetricName: Requests
               Dimensions: [{Name: DistributionId, Value: !Ref DistributionId}, {Name: Region, Value: Global}]
-            Period: 300
+            Period: 600
             Stat: Sum
         - Id: rate
           ReturnData: false
@@ -116,14 +117,14 @@ Resources:
               Namespace: AWS/CloudFront
               MetricName: 5xxErrorRate
               Dimensions: [{Name: DistributionId, Value: !Ref DistributionId}, {Name: Region, Value: Global}]
-            Period: 300
+            Period: 600
             Stat: Average
         - Id: guarded
-          Label: 5xx rate (%) of periods with 100 requests or more
+          Label: 5xx rate (%) of 10-minute windows with 200 requests or more
           ReturnData: true
-          Expression: 'IF(requests >= 100, rate, 0)'
-      EvaluationPeriods: 2
-      DatapointsToAlarm: 2
+          Expression: 'IF(requests >= 200, rate, 0)'
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
       Threshold: 5
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching

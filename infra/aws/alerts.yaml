@@ -91,75 +91,77 @@ Resources:
   # --- The read API's function (api.yaml: vega-v2-api, 32 copies, 25 s) ---------------
   # Errors are what the handler did not catch: a crash, a timeout, memory. A database
   # error is not one (the handler answers 503): the log filters below count those.
+  # GH450 / VI-232: single 15-minute rolling window (1/1 x 900s) avoids modulo-5 sliding echoes.
   ApiErrorsAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-api-errors
-      AlarmDescription: vega-v2-api failed 5 times or more in each of 2 of the last 3 five-minute periods (crash, timeout or memory, not a 503)
+      AlarmDescription: vega-v2-api failed 10 times or more over a trailing 15-minute window (crash, timeout or memory, not a 503)
       Namespace: AWS/Lambda
       MetricName: Errors
       Dimensions: [{Name: FunctionName, Value: vega-v2-api}]
       Statistic: Sum
-      Period: 300
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 2
-      Threshold: 5
+      Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 10
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
   # Requests Lambda refused because the 32 copies were all busy (429; the site asks again).
-  # A burst of a page's reads gives a few; 20 in each of two periods is a lasting shortage.
+  # A burst of a page's reads gives a few; 40 over a trailing 10-minute window is a lasting shortage.
   ApiThrottlesAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-api-throttles
-      AlarmDescription: vega-v2-api refused 20 requests or more (all its copies busy) in each of 2 five-minute periods
+      AlarmDescription: vega-v2-api refused 40 requests or more (all its copies busy) over a trailing 10-minute window
       Namespace: AWS/Lambda
       MetricName: Throttles
       Dimensions: [{Name: FunctionName, Value: vega-v2-api}]
       Statistic: Sum
-      Period: 300
-      EvaluationPeriods: 2
-      DatapointsToAlarm: 2
-      Threshold: 20
+      Period: 600
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 40
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
-  # Before the refusals: 90 % of the copies (ceil(0.9 x 32) = 29) in use for 15 minutes.
+  # Before the refusals: 90 % of the copies (ceil(0.9 x 32) = 29) on average over 15 minutes
+  # (Average over a single 900 s window avoids 1-min burst false positives and modulo-5 flapping).
   ApiCopiesAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-api-copies
-      AlarmDescription: 29 of the 32 copies of vega-v2-api or more ran at once in each of 3 five-minute periods (README, The read API's connections)
+      AlarmDescription: 29 of the 32 copies of vega-v2-api or more ran on average over a trailing 15-minute window (README, The read API's connections)
       Namespace: AWS/Lambda
       MetricName: ConcurrentExecutions
       Dimensions: [{Name: FunctionName, Value: vega-v2-api}]
-      Statistic: Maximum
-      Period: 300
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 3
+      Statistic: Average
+      Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
       Threshold: 29
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
   # 80 % of the function's 25 s. A statement stops at 8 s (db.mjs), so answers that long
-  # wait on something else: connections, the base's processors, compression. p90, not
-  # the maximum: one slow read at night is not an alarm.
+  # wait on something else: connections, the base's processors, compression. p90 over a single
+  # 15-minute rolling window: one slow read at night is not an alarm and modulo-5 dips do not flap.
   ApiSlowAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-api-slow
-      AlarmDescription: The slowest tenth of vega-v2-api's answers took 20 s or more (its limit is 25 s) for 15 minutes
+      AlarmDescription: The slowest tenth of vega-v2-api's answers took 20 s or more (its limit is 25 s) over a trailing 15-minute window
       Namespace: AWS/Lambda
       MetricName: Duration
       Dimensions: [{Name: FunctionName, Value: vega-v2-api}]
       ExtendedStatistic: p90
-      Period: 300
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 3
+      Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
       Threshold: 20000
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
@@ -205,46 +207,46 @@ Resources:
       FilterPattern: '%\x22status\x22:5[0-9][0-9],%'
       MetricTransformations:
         - {MetricNamespace: Vega/Api, MetricName: Responses5xx, MetricValue: '1', DefaultValue: 0, Unit: Count}
+  # GH450 / VI-232: single 15-minute rolling sum (>= 25) eliminates modulo-5 flapping on brief lulls.
   Responses5xxAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-api-5xx
-      AlarmDescription: vega-v2-api answered 10 errors (5xx) or more in each of 2 five-minute periods
+      AlarmDescription: vega-v2-api answered 25 errors (5xx) or more over a trailing 15-minute window
       Namespace: Vega/Api
       MetricName: Responses5xx
       Statistic: Sum
-      Period: 300
-      EvaluationPeriods: 2
-      DatapointsToAlarm: 2
-      Threshold: 10
+      Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 25
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
 
-  # GH204 (FAILURE_MODES_OPTIMISATIONS.md): a slowing long before the 20 s of vega-v2-api-slow, for the whole function
-  # (a percentile: it holds whatever the traffic).
+  # GH204 (FAILURE_MODES_OPTIMISATIONS.md) + GH450 / VI-232: a slowing long before the 20 s of vega-v2-api-slow,
+  # evaluated over a single 30-minute rolling p95 window (1/1 x 1800 s) so brief dips never flap modulo 5.
   ApiP95Alarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-api-p95
-      AlarmDescription: The slowest twentieth of vega-v2-api's answers took 3 s or more for 30 minutes (6 five-minute periods)
+      AlarmDescription: The slowest twentieth of vega-v2-api's answers took 3 s or more over a trailing 30-minute window
       Namespace: AWS/Lambda
       MetricName: Duration
       Dimensions: [{Name: FunctionName, Value: vega-v2-api}]
       ExtendedStatistic: p95
-      Period: 300
-      EvaluationPeriods: 6
-      DatapointsToAlarm: 6
+      Period: 1800
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
       Threshold: 3000
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
-  # GH204: one route failing for its visitors (GH #220: 133 of 168 calls of /api/read/home-favourites in 503 while the
-  # function's total stayed under vega-v2-api-5xx's 10). The request lines are JSON lines of their own
-  # (infra/aws/api-index.mjs) naming their route (src/route-family.mjs, identifiers written id): one rule counts the 5xx
-  # answers by route, whatever the routes; the alarm reads the route with the most in each period.
+  # GH204 + GH450 / VI-232: one route failing for its visitors (GH #220: 133 of 168 calls of /api/read/home-favourites
+  # in 503 while the function's total stayed under vega-v2-api-5xx). Single 15-minute rolling window (>= 10 errors on one
+  # route) eliminates stray-error chatter and modulo-5 boundary flapping while catching sustained route failures.
   RouteErrorsRule:
     Type: AWS::CloudWatch::InsightRule
     Properties:
@@ -257,16 +259,16 @@ Resources:
     DependsOn: RouteErrorsRule
     Properties:
       AlarmName: vega-v2-api-route-5xx
-      AlarmDescription: One route of vega-v2-api answered 2 errors (5xx) or more in each of 3 five-minute periods (Contributor Insights rule vega-v2-api-route-5xx names it)
+      AlarmDescription: One route of vega-v2-api answered 10 errors (5xx) or more over a trailing 15-minute window (Contributor Insights rule vega-v2-api-route-5xx names it)
       Metrics:
         - Id: route
           Label: 5xx of the route with the most
           ReturnData: true
           Expression: "INSIGHT_RULE_METRIC('vega-v2-api-route-5xx', 'MaxContributorValue')"
-          Period: 300
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 3
-      Threshold: 2
+          Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 10
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
@@ -274,17 +276,19 @@ Resources:
 
   # --- The database (database.yaml: vega-football-db-postgres) -------------------------
   # The first three were in database.yaml until 23 November 2026, with no action.
+  # GH450 / VI-232: single 15-minute rolling Average eliminates modulo-5 flapping while ignoring 1-min spikes.
   DatabaseLowMemoryAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-db-low-memory
-      AlarmDescription: Under 300 MB freeable on vega-football-db-postgres for 15 minutes
+      AlarmDescription: Under 300 MB 15-minute average freeable memory on vega-football-db-postgres
       Namespace: AWS/RDS
       MetricName: FreeableMemory
       Dimensions: [{Name: DBInstanceIdentifier, Value: vega-football-db-postgres}]
-      Statistic: Minimum
-      Period: 300
-      EvaluationPeriods: 3
+      Statistic: Average
+      Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
       Threshold: 314572800
       ComparisonOperator: LessThanThreshold
       TreatMissingData: notBreaching
@@ -325,17 +329,19 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
+  # GH450 / VI-232: single 30-minute rolling Average eliminates modulo-5 flapping on brief dips.
   DatabaseHighCpuAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-db-high-cpu
-      AlarmDescription: Over 90 % CPU on vega-football-db-postgres for 30 minutes
+      AlarmDescription: Over 90 % 30-minute average CPU on vega-football-db-postgres
       Namespace: AWS/RDS
       MetricName: CPUUtilization
       Dimensions: [{Name: DBInstanceIdentifier, Value: vega-football-db-postgres}]
       Statistic: Average
-      Period: 300
-      EvaluationPeriods: 6
+      Period: 1800
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
       Threshold: 90
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
@@ -344,43 +350,44 @@ Resources:
   # The three logins together hold at most 82 connections (vega/migrate.py: collect 10,
   # calc 4, read 68), 100 with the account's (18) once the account is on, 4 more with PannaData's
   # once it is on (86 or 104); owner's margin: 10 (migrations, a psql session, RDS's own).
-  # Above 92 (110 with the account, 96 with PannaData, 114 with both) for 15 minutes, something
-  # holds connections no login limit bounds (the owner's),
+  # Above 92 (110 with the account, 96 with PannaData, 114 with both) on average over 15 minutes,
+  # something holds connections no login limit bounds (the owner's),
   # long before the instance's ~400 run out. The read login's own limit shows as
   # vega-v2-api-db-refused (53300), not here: the metric counts all logins together.
   DatabaseConnectionsAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-db-connections
-      AlarmDescription: !If [Account, !If [Panna, "More than the logins' 104 connections plus 10 on vega-football-db-postgres for 15 minutes",
-                                                 "More than the logins' 100 connections plus 10 on vega-football-db-postgres for 15 minutes"],
-                                      !If [Panna, "More than the logins' 86 connections plus 10 on vega-football-db-postgres for 15 minutes",
-                                                 "More than the logins' 82 connections plus 10 on vega-football-db-postgres for 15 minutes"]]
+      AlarmDescription: !If [Account, !If [Panna, "More than the logins' 104 connections plus 10 on average over 15 minutes on vega-football-db-postgres",
+                                                 "More than the logins' 100 connections plus 10 on average over 15 minutes on vega-football-db-postgres"],
+                                      !If [Panna, "More than the logins' 86 connections plus 10 on average over 15 minutes on vega-football-db-postgres",
+                                                 "More than the logins' 82 connections plus 10 on average over 15 minutes on vega-football-db-postgres"]]
       Namespace: AWS/RDS
       MetricName: DatabaseConnections
       Dimensions: [{Name: DBInstanceIdentifier, Value: vega-football-db-postgres}]
-      Statistic: Maximum
-      Period: 300
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 3
+      Statistic: Average
+      Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
       Threshold: !If [Account, !If [Panna, 114, 110], !If [Panna, 96, 92]]
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
-  # GH #188 (C4): burstable db.t4g credit balance & surplus charge alarms (notBreaching so non-burstable classes stay OK).
+  # GH #188 (C4) + GH450 / VI-232: burstable db.t4g credit balance & surplus charge alarms (notBreaching so non-burstable classes stay OK).
+  # Single 15-minute rolling Average smooths 5-min RDS credit samples without modulo-5 flapping.
   DatabaseCpuCreditBalanceAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: vega-v2-db-cpu-credits
-      AlarmDescription: Under 40 CPU credits remaining on vega-football-db-postgres for 15 minutes (risk of surplus billing or throttling)
+      AlarmDescription: Under 40 CPU credits 15-minute average remaining on vega-football-db-postgres (risk of surplus billing or throttling)
       Namespace: AWS/RDS
       MetricName: CPUCreditBalance
       Dimensions: [{Name: DBInstanceIdentifier, Value: vega-football-db-postgres}]
-      Statistic: Minimum
-      Period: 300
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 3
+      Statistic: Average
+      Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
       Threshold: 40
       ComparisonOperator: LessThanThreshold
       TreatMissingData: notBreaching
@@ -456,20 +463,21 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
-  # GH168 (W12): p95 queue lag of score-lane jobs (now - run_after at claim), emitted via CloudWatch EMF.
+  # GH168 (W12) + GH450 / VI-232: p95 queue lag of score-lane jobs (now - run_after at claim), emitted via CloudWatch EMF.
+  # Single 15-minute rolling window eliminates 2/3 x 5m modulo-5 ghost echoes on brief spikes.
   ScoreLagAlarm:
     Type: AWS::CloudWatch::Alarm
     Condition: Worker
     Properties:
       AlarmName: vega-v2-worker-score-lag
-      AlarmDescription: Worker score-lane job lag p95 reached 300 s or more in 2 of the last 3 five-minute periods
+      AlarmDescription: Worker score-lane job lag p95 reached 300 s or more over a trailing 15-minute window
       Namespace: Vega/Worker
       MetricName: JobLagSeconds
       Dimensions: [{Name: Lane, Value: score}]
       ExtendedStatistic: p95
-      Period: 300
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 2
+      Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
       Threshold: 300
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
@@ -737,20 +745,21 @@ Resources:
       OKActions: [!Ref Topic]
 
   # --- Live (live.yaml), only once a provider is chosen --------------------------------
+  # GH450 / VI-232: single 15-minute rolling sum (>= 10) eliminates 2/3 x 5m modulo-5 ghost echoes.
   LiveReadErrorsAlarm:
     Type: AWS::CloudWatch::Alarm
     Condition: Live
     Properties:
       AlarmName: vega-v2-live-read-errors
-      AlarmDescription: vega-v2-live-read failed 5 times or more in each of 2 of the last 3 five-minute periods
+      AlarmDescription: vega-v2-live-read failed 10 times or more over a trailing 15-minute window
       Namespace: AWS/Lambda
       MetricName: Errors
       Dimensions: [{Name: FunctionName, Value: vega-v2-live-read}]
       Statistic: Sum
-      Period: 300
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 2
-      Threshold: 5
+      Period: 900
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 10
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
@@ -887,19 +896,21 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
       OKActions: [!Ref Topic]
+  # GH450 / VI-232: 5 consecutive 1-minute periods > 300 s filters weekend matchday polling waves
+  # (p95=302 s, max=383 s for <= 3 min) with zero modulo-P aliasing while catching real stalls in 5 min.
   LiveStaleFeedAlarm:
     Type: AWS::CloudWatch::Alarm
     Condition: Live
     Properties:
       AlarmName: vega-v2-live-stale-feed
-      AlarmDescription: Active in-play match freshness exceeded 180 s for 3 consecutive minutes (Vega/Live MaxFreshnessAgeSeconds)
+      AlarmDescription: Active in-play match freshness exceeded 300 s for 5 consecutive minutes (Vega/Live MaxFreshnessAgeSeconds)
       Namespace: Vega/Live
       MetricName: MaxFreshnessAgeSeconds
       Statistic: Maximum
       Period: 60
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 3
-      Threshold: 180
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 5
+      Threshold: 300
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref Topic]
