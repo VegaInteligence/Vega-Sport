@@ -25,7 +25,7 @@
  */
 import { createHash } from "node:crypto";
 import { matchesEtag, reject, send, validateParams } from "../http.mjs";
-import { formatPlayerPower } from "./rankings.mjs";
+import { formatPlayerPower, levelReason, POSITION_LABEL } from "./rankings.mjs";
 import {
   bindValue,
   finiteSql,
@@ -449,16 +449,41 @@ function playerSelection(filters, values, nameSort) {
   };
 }
 
+const round1 = (value) => (Number.isFinite(Number(value)) ? Math.round(Number(value) * 10) / 10 : null);
+
+const formatPlayerLevelPower = (lv) => ({
+  rank: lv.rank,
+  score: round1(lv.score),
+  role: lv.position,
+  position: POSITION_LABEL[lv.position] ?? lv.position,
+  positionKey: lv.position,
+  roleRank: lv.position_rank,
+  positionRank: lv.position_rank,
+  ownContribution: round1(lv.own),
+  clubLevel: round1(lv.club),
+  linked: lv.linked !== false,
+  eligible: lv.eligible !== false,
+  measured: lv.measured !== false,
+  provisional: levelReason(lv) !== null,
+  universe: lv.universe ?? "men",
+  provisionalReason: levelReason(lv),
+});
+
+const vegaScoreJoinSql = (sidBind, idExpr) =>
+  `\n LEFT JOIN (SELECT coalesce(lv.player_key,pp.player_key) player_key,coalesce(lv.score,pp.score) score FROM (SELECT player_key,score FROM api.player_levels WHERE season_id=${sidBind}::smallint) lv FULL OUTER JOIN (SELECT player_key,score FROM api.power_players WHERE season_id=${sidBind}::smallint) pp USING(player_key)) vs ON vs.player_key=${idExpr}`;
+
 const inlinePlayerPowerSql = (sidBind) => `,
- coalesce((SELECT jsonb_agg(jsonb_build_object('row',to_jsonb(pp),'roles',coalesce(pr.roles,'[]'::jsonb)))
-   FROM api.power_players pp
+ coalesce((SELECT jsonb_agg(jsonb_build_object('level',to_jsonb(lv),'row',to_jsonb(pp),'roles',coalesce(pr.roles,'[]'::jsonb)))
+   FROM (SELECT internal_id FROM page) pg
+   LEFT JOIN api.player_levels lv ON lv.season_id=${sidBind}::smallint AND lv.player_key=pg.internal_id
+   LEFT JOIN api.power_players pp ON pp.season_id=${sidBind}::smallint AND pp.player_key=pg.internal_id
    LEFT JOIN (
      SELECT r.player_key,jsonb_agg(to_jsonb(r) ORDER BY r.minutes DESC,r.role) roles
      FROM api.power_player_roles r
      WHERE r.season_id=${sidBind}::smallint AND r.player_key=ANY(ARRAY(SELECT internal_id FROM page))
      GROUP BY r.player_key
-   ) pr ON pr.player_key=pp.player_key
-   WHERE pp.season_id=${sidBind}::smallint AND pp.player_key=ANY(ARRAY(SELECT internal_id FROM page))),'[]'::jsonb) power`;
+   ) pr ON pr.player_key=pg.internal_id AND lv.player_key IS NULL
+   WHERE lv.player_key IS NOT NULL OR pp.player_key IS NOT NULL),'[]'::jsonb) power`;
 
 /** The read on the appearances: any filter. editions is the scope resolved to ids. */
 export function playerReadQuery(filters, params, editions, { includePower = false } = {}) {
@@ -538,7 +563,7 @@ source AS MATERIALIZED (
  FROM identities i LEFT JOIN aggregates a USING(player_id) LEFT JOIN latest l USING(player_id)
  LEFT JOIN unknown u USING(player_id) LEFT JOIN teams t USING(player_id) LEFT JOIN leagues le USING(player_id)
  LEFT JOIN main_role r USING(player_id) LEFT JOIN api.player_search_aliases al ON al.player_id=i.player_id${
-   scored ? `\n LEFT JOIN (SELECT player_key,score FROM api.power_players WHERE season_id=${bindValue(values, editions.seasonId)}::smallint) vs ON vs.player_key=i.player_id` : ""
+   scored ? vegaScoreJoinSql(bindValue(values, editions.seasonId), "i.player_id") : ""
  }
 ), filtered AS MATERIALIZED (SELECT d.* FROM averages d WHERE ${thresholds}${teamThreshold}),
 ${pageSql(filters, order, limit, offset)},
@@ -960,7 +985,7 @@ ${detailSql(true)}averages AS (
    needsText ? `,\n ${teamsSql} teams,${leaguesSql} leagues,al.search_aliases` : ""
  }${earlyProfile ? `,\n${earlyProfile}` : ""}
  FROM aggregates a JOIN api.player_keys k ON k.player_id=a.player_id${
-   scored ? `\n LEFT JOIN (SELECT player_key,score FROM api.power_players WHERE season_id=${bindValue(values, editions.seasonId)}::smallint) vs ON vs.player_key=a.player_id` : ""
+   scored ? vegaScoreJoinSql(bindValue(values, editions.seasonId), "a.player_id") : ""
  }${
    earlyIdentity ? "\n LEFT JOIN identities i ON i.player_id=a.player_id" : ""
  }${needsRole ? "\n LEFT JOIN main_role mr ON mr.player_id=a.player_id" : ""}${
@@ -1093,7 +1118,7 @@ export function playerProfileRecord(parts) {
 // What a selection of profiles is made of besides its data; a change of the record
 // changes it, so that no kept answer of the previous shape is said unchanged.
 const PROFILE_SHAPE = "profile-3"; // 2: fouls, fouls suffered and balls lost (116); 3: the finishing gap's own support (128)
-const DIR_SHAPE = "players-dir-1";
+const DIR_SHAPE = "players-dir-2";
 const DAY = 86_400_000;
 
 export async function resolveDirectoryState(read, scope, now) {
@@ -1111,7 +1136,10 @@ export async function resolveDirectoryState(read, scope, now) {
          WHERE v.resource_kind='competition_season' AND v.resource_id=ANY(ed.ids)),'[]'::json) AS editions,
        (SELECT json_build_array(count(*),sum(r.matches),sum(r.total_minutes),sum(r.unknown_matches)) FROM api.player_list_editions r
          WHERE r.season_id=ed.season_id AND r.competition_season_id=ANY(ed.ids)) AS list,
-       (SELECT max(w.computed_at) FROM api.power_players w WHERE w.season_id=ed.season_id) AS power_at
+       greatest(
+         (SELECT max(w.computed_at) FROM api.power_players w WHERE w.season_id=ed.season_id),
+         (SELECT max(l.computed_at) FROM api.player_levels l WHERE l.season_id=ed.season_id)
+       ) AS power_at
      FROM ed`,
     [scope.season, scope.leagueIds],
   );
@@ -1236,9 +1264,13 @@ export function createPlayerReadRoute(read, { clock = Date.now } = {}) {
     }
     const total = Number(snapshot?.total || 0);
     const players = (snapshot?.players || []).map(playerReadRecord);
-    // Each player's power ranking of the season (inlined from api.power_players + roles, PERF-API-3).
+    // Each player's Score Vega of the season (api.player_levels first, fallback to api.power_players, PERF-API-3).
     const power = new Map(
-      (snapshot?.power || []).map(({ row, roles }) => [row.player_id, formatPlayerPower(row, roles || [])]),
+      (snapshot?.power || []).map(({ level, row, roles }) =>
+        level
+          ? [level.player_id, formatPlayerLevelPower(level)]
+          : [row.player_id, formatPlayerPower(row, roles || [])],
+      ),
     );
     for (const p of players) p.power = power.get(p.id) ?? null;
     return readResponse(

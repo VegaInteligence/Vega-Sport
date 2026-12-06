@@ -345,7 +345,7 @@ export async function prepareEntityBootstrap(
             ),
             quiet(
               fetchJson(
-                `/api/rankings/power/player?${compactQuery({ season: optimisticSeason, player: id })}`,
+                `/api/rankings/level/player?${compactQuery({ season: optimisticSeason, player: id })}`,
                 { revalidate: 300, signal: budget },
               ),
             ),
@@ -437,7 +437,7 @@ export async function prepareEntityBootstrap(
           ? optimisticPower
           : await quiet(
               fetchJson(
-                `/api/rankings/power/player?${compactQuery({ season, player: id })}`,
+                `/api/rankings/level/player?${compactQuery({ season, player: id })}`,
                 { revalidate: 300, signal: budget },
               ),
             );

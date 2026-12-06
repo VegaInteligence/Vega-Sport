@@ -107,7 +107,7 @@ export default function AccountOnboardingDialog() {
       .then((body) => alive && setSuggestedNations(normalizeSuggestedNations(body)))
       .catch(() => {})
       .finally(() => alive && setSuggestionsReady((s) => ({ ...s, nations: true })));
-    json(`/api/rankings/power?${qs({ kind: "players", season, limit: "24" })}`)
+    json(`/api/rankings/level?${qs({ season, universe: "men", limit: "24" })}`)
       .then((body) => alive && setSuggestedPlayers(normalizeSuggestedPlayers(body)))
       .catch(() => {})
       .finally(() => alive && setSuggestionsReady((s) => ({ ...s, players: true })));

@@ -1499,8 +1499,8 @@ export function localizeTransferNote(move, td, locale = "fr-FR") {
 }
 
 export function localizeVegaParts(power, td, locale = "fr-FR") {
-  const own = power?.ownContribution;
-  const club = power?.clubLevel;
+  const own = power?.own ?? power?.ownContribution;
+  const club = power?.club ?? power?.clubLevel;
   if (!Number.isFinite(own) || !Number.isFinite(club) || !td) return null;
   return td("player.vega.parts", {
     own: formatLocalizedNumber(own, 1, locale),

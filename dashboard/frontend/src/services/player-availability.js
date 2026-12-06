@@ -25,7 +25,16 @@ export function usePlayerInjuries(id) {
 export function usePowerHistory(id) {
   return useResource(
     `power-history:${id || "none"}`,
-    () => json("/api/rankings/power/history?" + new URLSearchParams({ player: id })).then((body) => body?.seasons || null).catch(missing),
+    () =>
+      json("/api/rankings/level/history?" + new URLSearchParams({ player: id }))
+        .then((body) => body?.seasons || null)
+        .catch((error) =>
+          error?.status === 404 || /\bHTTP 404\b/.test(error?.message || "")
+            ? json("/api/rankings/power/history?" + new URLSearchParams({ player: id }))
+                .then((body) => body?.seasons || null)
+                .catch(missing)
+            : Promise.reject(error),
+        ),
     Boolean(id),
   );
 }

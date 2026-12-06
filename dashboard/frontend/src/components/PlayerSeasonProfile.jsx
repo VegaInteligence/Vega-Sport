@@ -31,7 +31,6 @@ import {
   buildCohorts,
   displayMetricPercentile,
   rankMetric,
-  roleAssessments,
   SCOUT_METRICS,
 } from "../services/scouting.js";
 import { number } from "../services/format.js";
@@ -144,6 +143,7 @@ const PROVISIONAL_KEYS = {
   league: "player.provisional.league",
   no_league: "player.provisional.no_league",
   national: "player.provisional.national",
+  keeper_data: "player.provisional.keeper_data",
 };
 const STAT_MODE_KEYS = [
   ["total", "player.mode.total"],
@@ -522,18 +522,19 @@ export default function PlayerSeasonProfile({
     window.history.replaceState(null, "", url.pathname + url.search);
   };
   const cohort = cohorts.groups.get(profile.role?.group);
-  // Rail « Indice Vega »: the player's score in Vega's power ranking of the season and
-  // his rank among the ranked players of his position; for a season or a player without
-  // one, his best role index and its rank among the cohort.
+  // Rail « Score Vega »: the player's official Score Vega of the season and
+  // his rank among the ranked players of his position; never synthesized client-side when absent.
   const power = usePlayerPower(f.season, id);
   const vega = useMemo(() => {
     if (power === undefined) return null;
-    if (power?.score != null)
+    if (power?.score != null) {
+      const rank = power.roleRank ?? power.positionRank ?? null;
+      const of = rank ? (power.roleCount ?? power.positionCount ?? null) : null;
       return {
         value: Math.round(power.score),
         label: power.position,
-        rank: power.roleRank ?? null,
-        of: power.roleRank ? power.roleCount : null,
+        rank,
+        of,
         parts: localizeVegaParts(power, td, locale),
         women: power.universe === "women",
         // A provisional rank, and why (the API's provisionalReason).
@@ -542,29 +543,11 @@ export default function PlayerSeasonProfile({
           : null,
         signal: localizeBreakoutSignal(power.breakout, td, locale),
       };
-    // Below the ranking's minutes: no score of his own, but he may be flagged as a breakout.
+    }
+    // Below the ranking's minutes: no official Score Vega, but he may be flagged as a breakout.
     const signal = localizeBreakoutSignal(power?.breakout, td, locale);
-    if (!comparisonsReady || !profile.matches) return signal ? { signal } : null;
-    const best = roleAssessments(profile, cohorts).find(
-      (role) => role.value != null,
-    );
-    if (!best) return signal ? { signal } : null;
-    const scores = (cohorts.groups.get(profile.role?.group)?.profiles || [])
-      .filter((peer) => peer.id !== profile.id)
-      .map(
-        (peer) =>
-          roleAssessments(peer, cohorts).find((role) => role.id === best.id)
-            ?.value,
-      )
-      .filter((value) => value != null);
-    return {
-      value: Math.round(best.value),
-      label: best.label,
-      rank: scores.filter((value) => value > best.value).length + 1,
-      of: scores.length + 1,
-      signal,
-    };
-  }, [power, comparisonsReady, profile, cohorts, td, locale]);
+    return signal ? { signal } : null;
+  }, [power, td, locale]);
   const performanceSeason = params?.get("performanceSeason");
   const showCurrentShots =
     view === "stats" &&

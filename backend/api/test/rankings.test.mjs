@@ -86,9 +86,9 @@ test("the players' level of a season (Score Vega v9.1), read beside the power ra
   const own = (await get("/api/rankings/level/player?season=2025/2026&player=p_aaaab1")).body;
   assert.deepEqual([own.season, own.method.version], ["2025/2026", "score-vega-v9.1"]);
   assert.deepEqual(own.player, {
-    id: "p_aaaab1", rank: 1, positionRank: 1, position: "Avant-centre", positionKey: "centre_forward", score: 79.7, level: 21.4, own: 14.2, blocks: 11,
+    id: "p_aaaab1", rank: 1, positionRank: 1, positionCount: 1, position: "Avant-centre", positionKey: "centre_forward", score: 79.7, level: 21.4, own: 14.2, blocks: 11,
     starts: 3.2, club: 7.2, startShare: 0.9, minutes: 260, universe: "men", eligible: true, linked: true, measured: true, provisional: false,
-    provisionalReason: null,
+    provisionalReason: null, breakout: null,
     positions: [
       { position: "Avant-centre", positionKey: "centre_forward", judged: true, minutes: 200, minutesTwoSeasons: 2600, share: 1, value: 13.5, level: 21.4,
         talents: { finishing: 1.25, creation: 0.4, progression: 0.1, defence: -0.3, retention: 0.2 } },

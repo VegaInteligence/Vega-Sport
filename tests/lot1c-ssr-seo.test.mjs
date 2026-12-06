@@ -99,7 +99,7 @@ test("LOT1C-1: prepareEntityBootstrap handles player/club/match, Vega-native IDs
     if (url.startsWith("/api/players/p_v0000123")) {
       return { data: { name: "Kylian Test", image_url: "https://cdn.test/p.png", country_code: "FRA" } };
     }
-    if (url.startsWith("/api/rankings/power/player")) {
+    if (url.startsWith("/api/rankings/level/player")) {
       return { player: { score: 86.2, rank: 2, position: "Attaquant" } };
     }
     return null;
@@ -514,7 +514,7 @@ test("LOT1C-10: player season grade stays separate from power ranking score", as
         },
       };
     }
-    if (url.startsWith("/api/rankings/power/player")) {
+    if (url.startsWith("/api/rankings/level/player")) {
       return { player: { score: 90, rank: 1, position: "Ailier" } };
     }
     return null;

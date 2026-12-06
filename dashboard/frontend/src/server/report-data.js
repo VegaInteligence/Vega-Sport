@@ -92,8 +92,16 @@ export function buildPlayerReport({ id, season, read, power, profile, values, tr
       team: last ? { id: last.teamId, name: last.team, league: last.league } : null,
       position: p?.position || null,
     },
-    power: p ? { score: num(p.score), rank: p.rank ?? null, roleRank: p.roleRank ?? null, roleCount: p.roleCount ?? null, provisional: Boolean(p.provisional),
-      blocks: Object.entries(p.blocks || {}).filter(([key]) => BLOCKS[key]).map(([key, b]) => ({ key, label: BLOCKS[key], percentile: num(b.percentile), contribution: num(b.contribution) })) } : null,
+    power: p ? {
+      score: num(p.score),
+      rank: p.rank ?? null,
+      roleRank: p.roleRank ?? p.positionRank ?? null,
+      roleCount: p.roleCount ?? p.positionCount ?? null,
+      provisional: Boolean(p.provisional),
+      blocks: p.blocks && typeof p.blocks === "object"
+        ? Object.entries(p.blocks).filter(([key]) => BLOCKS[key]).map(([key, b]) => ({ key, label: BLOCKS[key], percentile: num(b.percentile), contribution: num(b.contribution) }))
+        : [],
+    } : null,
     seasonStats: { matches: apps.length, minutes, starts: apps.filter((a) => a.minutes >= 60).length, ...seasonGrade(apps), totals,
       per90: Object.fromEntries(Object.entries(totals).map(([key, value]) => [key, per90(value, minutes)])) },
     appearances: apps.map(appearance),
@@ -246,7 +254,7 @@ export async function loadReport(id, { season, get = apiGet, today = new Date() 
   if (kind === "player") {
     const [read, power, profile, values, transfers] = await Promise.all([
       get("/api/read/player", { season: s, player: id, leagues: "all", detail: "summary", limit: "100" }),
-      quiet(get("/api/rankings/power/player", { season: s, player: id })),
+      quiet(get("/api/rankings/level/player", { season: s, player: id })),
       quiet(get(`/api/players/${id}`)),
       quiet(get("/api/player-market-values", { id })),
       quiet(get(`/api/players/${id}/transfers`)),

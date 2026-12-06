@@ -1,12 +1,12 @@
 /**
- * The Power Ranking page's reads (/api/rankings/power): every ranked player of a season, a
- * page at a time (`scope=all`, by universe and role), and the clubs' ranking by Elo.
+ * The Power Ranking page's reads (/api/rankings/level for players, /api/rankings/power for clubs):
+ * every ranked player of a season, a page at a time (by universe and position), and the clubs' ranking by Elo.
  */
 import { useResource, json } from "./resources.js";
 
 export const PLAYERS_PER_PAGE = 50;
 
-/** The roles of the ranking, as the API names and labels them. */
+/** The nine positions of the ranking, as the API names and labels them. */
 export const RANKING_ROLES = [
   ["", "Tous les postes"],
   ["goalkeeper", "Gardiens"],
@@ -14,18 +14,22 @@ export const RANKING_ROLES = [
   ["full_back", "Latéraux"],
   ["defensive_midfielder", "Milieux défensifs"],
   ["central_midfielder", "Milieux centraux"],
+  ["wide_midfielder", "Milieux excentrés"],
+  ["attacking_midfielder", "Milieux offensifs"],
   ["winger", "Ailiers"],
   ["centre_forward", "Avant-centres"],
 ];
 
-/** One player's role (agg.player_power.role), as the ranking's table names it (rankings.mjs ROLE_LABEL). */
+/** One player's position (api.player_levels.position), as the ranking's table names it (rankings.mjs POSITION_LABEL). */
 export const ROLE_LABEL = {
   goalkeeper: "Gardien",
   centre_back: "Défenseur central",
   full_back: "Latéral / piston",
   defensive_midfielder: "Milieu défensif",
   central_midfielder: "Milieu central",
-  winger: "Ailier / milieu offensif",
+  wide_midfielder: "Milieu excentré",
+  attacking_midfielder: "Milieu offensif",
+  winger: "Ailier",
   centre_forward: "Avant-centre",
 };
 
@@ -35,16 +39,33 @@ export const PROVISIONAL_SHORT = {
   league: "Championnat mesuré à peu près",
   no_league: "Club sans championnat suivi",
   national: "Connu en sélection seulement",
+  keeper_data: "Données gardien partielles",
 };
 
 const missing = (error) => (/\bHTTP 404\b/.test(error?.message || "") ? null : Promise.reject(error));
 
+const normalizeLevelBody = (body) =>
+  body
+    ? {
+        ...body,
+        role: body.position ?? body.role ?? null,
+        rows: (body.rows || []).map((r) => ({
+          ...r,
+          role: r.positionKey ?? r.role ?? null,
+          roleRank: r.positionRank ?? r.roleRank ?? null,
+        })),
+      }
+    : null;
+
 /** { total, rows: [{ rank, roleRank, playerId, name, team, position, score, provisionalReason… }] }, null without a ranking. */
 export function useWholeRanking(season, { page = 1, role = "", universe = "men" } = {}) {
-  const query = { kind: "players", season, scope: "all", limit: String(PLAYERS_PER_PAGE), page: String(page), universe, ...(role ? { role } : {}) };
+  const query = { season, universe, limit: String(PLAYERS_PER_PAGE), page: String(page), ...(role ? { position: role } : {}) };
   return useResource(
     `power-ranking:all:${season || "none"}:${universe}:${role || "all"}:${page}`,
-    () => json("/api/rankings/power?" + new URLSearchParams(query)).catch(missing),
+    () =>
+      json("/api/rankings/level?" + new URLSearchParams(query))
+        .then(normalizeLevelBody)
+        .catch(missing),
     Boolean(season),
   );
 }

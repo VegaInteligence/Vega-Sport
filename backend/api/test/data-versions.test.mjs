@@ -75,6 +75,7 @@ const ANSWERS = [
   "/api/rankings/power?kind=players&season=2025/2026", "/api/rankings/power?kind=clubs&season=2025/2026",
   "/api/rankings/power/player?season=2025/2026&player=p_aaaab1", "/api/rankings/power/history?player=p_aaaab1",
   "/api/rankings/level?season=2025/2026", "/api/rankings/level/player?season=2025/2026&player=p_aaaab1",
+  "/api/rankings/level/history?player=p_aaaab1",
   "/api/rankings/award?season=2025/2026", "/api/rankings/award/player?season=2025/2026&player=p_aaaab1",
   "/api/rankings/leagues", "/api/rankings/breakouts?season=2025/2026", "/api/rankings/match?match=m_aaaaa1",
   "/api/rankings/rounds?competition=l_3FJFUl&season=2025/2026", "/api/rankings/round?competition=l_3FJFUl&season=2025/2026",
