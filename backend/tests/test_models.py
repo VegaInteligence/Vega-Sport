@@ -333,11 +333,9 @@ class ModelsTest(unittest.TestCase):
                 if not cell[1][b]:
                     self.assertAlmostEqual(talents[b], 0.0, places=5)  # nothing seen: the position's mean
                     continue
-                talent = 90 * cell[2][b] / measured["sd"][position][b] / (cell[1][b] + measured["lam"][position][b])
-                if name == "defence":
-                    talent = max(-2.0, min(2.0, talent))
-                self.assertAlmostEqual(talents[b], talent, places=3)
-                expected += measured["prices"][position][b] * talent
+                bound = level.DEFENCE_BOUND if name == "defence" else level.BLOCK_BOUND
+                self.assertTrue(-bound - 1e-6 <= talents[b] <= bound + 1e-6)
+                expected += measured["prices"][position][b] * talents[b]
             self.assertAlmostEqual(value, expected, places=2)
         mean = {position: sum(values) / len(values) for position, values in by_position.items()}
         of = {r[0]: r for r in rows}

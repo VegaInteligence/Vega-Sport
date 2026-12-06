@@ -143,13 +143,20 @@ WHERE e.season_id = %(season)s AND e.player_id IS NOT NULL
   AND (c.match_id IS NULL OR c.events = 'ok')
 GROUP BY e.match_id, e.player_id
 """
+_COVERED_MATCHES = """
+SELECT m.id
+FROM core.matches m
+LEFT JOIN core.match_coverage c ON c.season_id = m.season_id AND c.match_id = m.id
+WHERE m.season_id = %(season)s AND m.status = 'finished'
+  AND (c.match_id IS NULL OR c.events = 'ok')
+"""
 _ROLES = "SELECT player_id, role, coalesce(universe, 'men') FROM agg.player_power WHERE season_id = %(season)s"
 
 
-def players_of(stats, possession, points, roles):
+def players_of(stats, possession, points, roles, *, covered_matches=None):
     """Each player's sums at his main club from the plain reads.
-    Tracks separate minute denominators for distance, running, and sprints so missing
-    running/sprints are never silently imputed as 0.0."""
+    Tracks separate minute denominators for distance, running, sprints, and event-covered
+    card matches so missing coverage is never silently imputed as 0.0."""
     possession = {(t, m): p for t, m, p in possession}
     points = {(m, p): n for m, p, n in points}
     role_map, universe_map = {}, {}
@@ -166,8 +173,11 @@ def players_of(stats, possession, points, roles):
         player, team, match, minutes = row[:4]
         values = row[4:4 + n]
         fouls = row[4 + n + 3]
-        t = teams.setdefault((team, match), {"minutes": 0, "rows": 0, "known": [0] * n, "known_minutes": [0] * n, "sums": [0.0] * n, "fouls": 0, "fouls_known": 0, "points": 0})
+        ev_covered = covered_matches is None or match in covered_matches
+        t = teams.setdefault((team, match), {"minutes": 0, "card_minutes": 0, "rows": 0, "known": [0] * n, "known_minutes": [0] * n, "sums": [0.0] * n, "fouls": 0, "fouls_known": 0, "points": 0})
         t["minutes"] += minutes
+        if ev_covered:
+            t["card_minutes"] += minutes
         t["rows"] += 1
         for i, v in enumerate(values):
             if known(v):
@@ -177,7 +187,8 @@ def players_of(stats, possession, points, roles):
         if known(fouls):
             t["fouls_known"] += 1
             t["fouls"] += fouls
-        t["points"] += points.get((match, player), 0)
+        if ev_covered:
+            t["points"] += points.get((match, player), 0)
     minutes_at = {}
     for row in stats:
         minutes_at[(row[0], row[1])] = minutes_at.get((row[0], row[1]), 0) + row[3]
@@ -187,8 +198,9 @@ def players_of(stats, possession, points, roles):
             main[player] = (team, minutes)
     team_season = {}
     for (team, _), t in teams.items():
-        r = team_season.setdefault(team, {"minutes": 0, "fouls": 0, "foul_minutes": 0, "points": 0})
+        r = team_season.setdefault(team, {"minutes": 0, "card_minutes": 0, "fouls": 0, "foul_minutes": 0, "points": 0})
         r["minutes"] += t["minutes"]
+        r["card_minutes"] += t["card_minutes"]
         r["points"] += t["points"]
         if t["fouls_known"] == t["rows"]:
             r["fouls"] += t["fouls"]
@@ -201,13 +213,14 @@ def players_of(stats, possession, points, roles):
         values = row[4:4 + n]
         tackles, interceptions, recoveries, fouls, distance, running, sprints = row[4 + n:]
         t = teams[(team, match)]
+        ev_covered = covered_matches is None or match in covered_matches
         a = acc.setdefault(player, {
             "own": [0.0] * n, "expected": [0.0] * n, "measured": [0] * n,
             "actions": [], "possession": [], "mins": [],
             "distance": 0.0, "dist_mins": 0,
             "running": 0.0, "run_mins": 0,
             "sprints": 0.0, "sprint_mins": 0,
-            "fouls": 0.0, "foul_minutes": 0, "points": 0,
+            "fouls": 0.0, "foul_minutes": 0, "points": 0, "card_minutes": 0,
         })
         for i, v in enumerate(values):
             if known(v) and t["known_minutes"][i] >= TEAM_COVERAGE * t["minutes"]:
@@ -229,14 +242,16 @@ def players_of(stats, possession, points, roles):
         if known(fouls):
             a["fouls"] += fouls
             a["foul_minutes"] += minutes
-        a["points"] += points.get((match, player), 0)
+        if ev_covered:
+            a["points"] += points.get((match, player), 0)
+            a["card_minutes"] += minutes
     out = []
     for player in sorted(acc):
         team, minutes = main[player]
         a, r = acc[player], team_season[team]
         shares = [x for i in range(n) for x in (a["own"][i], a["expected"][i], a["measured"][i])]
         team_fouls = 90 * r["fouls"] / r["foul_minutes"] if r["foul_minutes"] else None
-        team_points = 90 * r["points"] / r["minutes"] if r["minutes"] else None
+        team_points = 90 * r["points"] / r["card_minutes"] if r["card_minutes"] else None
         out.append((
             player, team, minutes, role_map.get(player), *shares, a["actions"], a["possession"], a["mins"],
             a["distance"] if a["dist_mins"] else None,
@@ -249,6 +264,7 @@ def players_of(stats, possession, points, roles):
             universe_map.get(player, "men"),
             a["run_mins"] or None,
             a["sprint_mins"] or None,
+            a["card_minutes"],
         ))
     return out
 
@@ -275,6 +291,7 @@ def rows_of(raw):
         universe = rest[12] if len(rest) > 12 else "men"
         run_minutes = rest[13] if len(rest) > 13 else phys_minutes
         sprint_minutes = rest[14] if len(rest) > 14 else phys_minutes
+        card_minutes = rest[15] if len(rest) > 15 else minutes
         defence = defensive_rate(list(zip(actions or [], possession or [], mins or [])))
         physical = phys_minutes if known(phys_minutes) and phys_minutes >= MIN_MINUTES else None
         dist_p90 = 90 * distance / physical if physical and known(distance) else None
@@ -282,21 +299,23 @@ def rows_of(raw):
         sprint_p90 = 90 * sprints / sprint_minutes if physical and known(sprints) and known(sprint_minutes) and sprint_minutes > 0 else None
         fouls_p90 = 90 * fouls / foul_minutes if known(fouls) and known(foul_minutes) and foul_minutes > 0 else None
         players.append({
-            "player": player, "team": team, "minutes": minutes, "role": role, "universe": universe, "shares": shares,
+            "player": player, "team": team, "minutes": minutes, "card_minutes": card_minutes, "role": role, "universe": universe, "shares": shares,
             "defence": defence, "distance": dist_p90, "running": run_p90, "sprints": sprint_p90, "physical": physical,
-            "fouls_p90": fouls_p90, "points": float(points or 0), "team_fouls": team_fouls, "team_points": team_points,
+            "fouls_p90": fouls_p90, "foul_minutes": foul_minutes or 0, "points": float(points or 0), "team_fouls": team_fouls, "team_points": team_points,
         })
     role_points = {}
     for p in players:
-        if p["role"]:
+        if p["role"] and p["card_minutes"] > 0:
             key = (p["universe"], p["role"])
-            total, minutes = role_points.get(key, (0.0, 0))
-            role_points[key] = (total + p["points"], minutes + p["minutes"])
+            total, mins_c = role_points.get(key, (0.0, 0))
+            role_points[key] = (total + p["points"], mins_c + p["card_minutes"])
     for p in players:
-        total, minutes = role_points.get((p["universe"], p["role"]), (0.0, 0))
-        mean = 90 * total / minutes if minutes else 0.0
-        p["cards_p90"] = shrunk_rate(p["points"], p["minutes"], mean)
-        index = discipline_index(ratio(p["fouls_p90"], p["team_fouls"]), ratio(p["cards_p90"], p["team_points"]))
+        total, mins_c = role_points.get((p["universe"], p["role"]), (0.0, 0))
+        mean = 90 * total / mins_c if mins_c else 0.0
+        p["cards_p90"] = shrunk_rate(p["points"], p["card_minutes"], mean) if p["card_minutes"] > 0 else None
+        f_ratio = ratio(p["fouls_p90"], p["team_fouls"]) if p["foul_minutes"] >= DISCIPLINE_MINUTES else None
+        c_ratio = ratio(p["cards_p90"], p["team_points"]) if p["card_minutes"] >= DISCIPLINE_MINUTES else None
+        index = discipline_index(f_ratio, c_ratio)
         p["index"] = index if p["minutes"] >= DISCIPLINE_MINUTES else None
     place = lambda key: cohort_centiles([(p["universe"], p["role"], key(p)) for p in players])
     shares_c = [place(lambda p, i=i: p["shares"][i]) for i in range(len(SHARES))]
@@ -321,8 +340,10 @@ def rows_of(raw):
 def refresh(conn, season):
     """Write the season's rows; returns how many."""
     params = {"season": season}
+    covered = {m for (m,) in conn.execute(_COVERED_MATCHES, params).fetchall()}
     raw = players_of(conn.execute(_STATS, params).fetchall(), conn.execute(_POSSESSION, params).fetchall(),
-                     conn.execute(_POINTS, params).fetchall(), conn.execute(_ROLES, params).fetchall())
+                     conn.execute(_POINTS, params).fetchall(), conn.execute(_ROLES, params).fetchall(),
+                     covered_matches=covered)
     rows = rows_of(raw)
     with conn.transaction():
         conn.execute("DELETE FROM agg.player_team_fit WHERE season_id = %s", (season,))

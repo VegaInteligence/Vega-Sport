@@ -2053,7 +2053,10 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
     scored, (blocks, roles) = ({}, ({}, {})) if partial else (scored, season_details(detailed, scored))
     # The level: its references are a finished year's, kept by that year's run (the year itself once
     # it is over); a year in progress with no finished year before it measures its own, kept nowhere.
-    level_rows, level_refs = ({}, None) if partial else levels.season(reading, level_inputs["before"], level_inputs["kept"], scored)
+    level_rows, level_refs = ({}, None) if partial else levels.season(
+        reading, level_inputs["before"], level_inputs["kept"], scored,
+        before_components=level_inputs.get("before_components"),
+    )
     level_reference = reference_season if not partial and (finished or level_inputs["kept"] is not None) else None
     level_cells = reading["cells"] if reading else {}
     level_components = reading.get("components") if reading else {}

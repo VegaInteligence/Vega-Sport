@@ -1608,7 +1608,7 @@ def refresh(conn, season):
             if cup_over(brackets.get(edition, {})) or any(team not in strengths for team in table):
                 continue
             leagues[edition] = (table, simulate_cup(table, games, model, strengths, brackets.get(edition, {}), seed=edition))
-        elif all(team in strengths for game in games for team in game):
+        elif all(home in strengths and away in strengths for home, away, *_ in games):
             # A league one of whose clubs still to play has no strength has no projection either: its
             # matches cannot be replayed, and a season short of them is no projection.
             leagues[edition] = (table, simulate(table, games, model, strengths, seed=edition))

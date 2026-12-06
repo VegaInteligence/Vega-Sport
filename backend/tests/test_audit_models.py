@@ -111,17 +111,16 @@ class ReturnsClubStreamTest(unittest.TestCase):
             returns.MIN_RETURNS = minimum
 
     def test_1_the_players_coming_back(self):
-        # returns-v3 indexes post-return matches on the club's finished-match calendar
-        # (including 0-minute DNP club matches such as match 5400 on WEEK[14] or match 5016 on WEEK[16]),
-        # consuming same-day doubleheaders slot-by-slot without double-counting minutes.
+        # returns-v3 indexes post-return matches on the club's finished-match calendar through `today` (WEEK[18]),
+        # counting trailing 0-minute DNP club matches (6 club matches from WEEK[14] doubleheader through WEEK[18]).
         rows = self.db.execute(
             """SELECT player_id, team_id, absent_from, returned_on, days, matches_missed, matches_back, bucket, usual_minutes, minutes_back
                FROM agg.player_returns ORDER BY player_id"""
         ).fetchall()
         self.assertEqual(rows, [
-            (7001, 501, WEEK[7], WEEK[14], 49, 6, 5, "30_59", 90.0, 36.0),
-            (7003, 501, WEEK[7], WEEK[14], 49, 6, 3, "30_59", 90.0, 30.0),
-            (7004, 501, WEEK[7], WEEK[14], 49, 6, 3, "30_59", 90.0, 60.0),
+            (7001, 501, WEEK[7], WEEK[14], 49, 6, 6, "30_59", 90.0, 30.0),
+            (7003, 501, WEEK[7], WEEK[14], 49, 6, 6, "30_59", 90.0, 15.0),
+            (7004, 501, WEEK[7], WEEK[14], 49, 6, 6, "30_59", 90.0, 30.0),
         ])
 
     def test_2_the_curve_of_the_matches_back(self):

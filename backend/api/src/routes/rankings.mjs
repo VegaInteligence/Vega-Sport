@@ -616,11 +616,11 @@ async function swap(read, params) {
     [season, out, into],
   );
   const player = (id) => {
-    const own = rows.filter((r) => r.player_id === id && (r.own_total !== null || r.v10_own !== null)), now = own.find((r) => r.present);
+    const own = rows.filter((r) => r.player_id === id && r.own_total !== null), now = own.find((r) => r.present);
     if (!now) return null;
-    const total = own.reduce((sum, r) => sum + (r.own_total ?? 0), 0), minutes = own.reduce((sum, r) => sum + r.minutes, 0);
-    const useV10 = model?.version === "lineup-v2" && now.v10_own != null;
-    return { ...now, minutes, measured: now.v10_measured ?? false, rate: useV10 ? Number(now.v10_own) : ownRate(total, minutes) };
+    const total = own.reduce((sum, r) => sum + r.own_total, 0), minutes = own.reduce((sum, r) => sum + r.minutes, 0);
+    // Keep swap on the exact ownRate scale that lineup.py fits elo_per_unit against (never mix v10_own Elo scale).
+    return { ...now, minutes, measured: now.v10_measured ?? false, rate: ownRate(total, minutes) };
   };
   const leaving = player(out), coming = player(into);
   if (!forecast || !model || !leaving || !coming || leaving.team_key === null) reject(404, "Donnée indisponible.");
@@ -664,7 +664,9 @@ async function swap(read, params) {
   const oppList = Array.isArray(clubInfo?.opponent_elos) ? clubInfo.opponent_elos.filter((x) => Number.isFinite(Number(x))) : [];
   const opponents = (level.level * level.teams - clubElo) / (level.teams - 1);
   const oppTarget = oppList.length >= 2 ? oppList : opponents;
-  const gain = replacePlayer(forecast, model.elo_per_unit, clubElo, oppTarget, coming.rate, leaving.rate);
+  // Measured goalkeepers contribute at GK_WEIGHT = 0.5 matching lineup.py's side_sums() / deviations().
+  const gkScale = leaving.role === "goalkeeper" ? 0.5 : 1.0;
+  const gain = replacePlayer(forecast, model.elo_per_unit, clubElo, oppTarget, coming.rate * gkScale, leaving.rate * gkScale);
   return {
     ...answer,
     club: { ...answer.club, elo: round(clubElo, 0), league: { id: level.competition_id, name: level.name, matches: leagueMatches, opponentsElo: round(opponents, 0) } },

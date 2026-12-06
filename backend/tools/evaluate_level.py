@@ -124,6 +124,7 @@ def synthetic(seed=42, n_players=360):
         # Target realized global level in season 2 (with mild league scale interaction)
         target2 = true_talent + 0.15 * lg2_c * true_talent + rng.gauss(0.0, 3.0)
         rows.append({
+            "season_id": 2022 + (pid % 3),
             "player_id": pid,
             "position": pos,
             "team_id": f"{lg1_name}_{pid % 12}",
@@ -144,6 +145,7 @@ def synthetic(seed=42, n_players=360):
                 "target_level": round(target2, 4),
             },
         })
+    rows.sort(key=lambda item: (item["season_id"], item["player_id"]))
     return {
         "schema": SCHEMA,
         "provenance": {
@@ -166,7 +168,7 @@ WITH base AS (
   JOIN agg.level_runs r ON r.id = l.run_id AND r.status = 'published'
   WHERE l.universe = 'men' AND l.eligible AND l.linked AND l.minutes >= %(min_minutes)s
 )
-SELECT a.player_id, a.position, a.team_id, (a.team_id <> b.team_id) AS moved,
+SELECT a.season_id, a.player_id, a.position, a.team_id, (a.team_id <> b.team_id) AS moved,
        a.own, a.league_elo, a.club_elo, a.start_share, a.minutes,
        b.own, b.league_elo, b.club_elo, b.start_share, b.minutes, b.target_level
 FROM base a
@@ -179,12 +181,13 @@ def from_db(conn, min_minutes=450):
     rows = []
     for r in conn.execute(DB_PANEL_SQL, {"min_minutes": min_minutes}).fetchall():
         rows.append({
-            "player_id": int(r[0]),
-            "position": r[1],
-            "team_id": str(r[2]),
-            "moved": bool(r[3]),
-            "s1": {"own": float(r[4]), "league_elo": float(r[5]), "club_elo": float(r[6]), "start_share": float(r[7]), "minutes": float(r[8])},
-            "s2": {"own": float(r[9]), "league_elo": float(r[10]), "club_elo": float(r[11]), "start_share": float(r[12]), "minutes": float(r[13]), "target_level": float(r[14])},
+            "season_id": int(r[0]),
+            "player_id": int(r[1]),
+            "position": r[2],
+            "team_id": str(r[3]),
+            "moved": bool(r[4]),
+            "s1": {"own": float(r[5]), "league_elo": float(r[6]), "club_elo": float(r[7]), "start_share": float(r[8]), "minutes": float(r[9])},
+            "s2": {"own": float(r[10]), "league_elo": float(r[11]), "club_elo": float(r[12]), "start_share": float(r[13]), "minutes": float(r[14]), "target_level": float(r[15])},
         })
     return {
         "schema": SCHEMA,
@@ -194,34 +197,56 @@ def from_db(conn, min_minutes=450):
 
 
 def _score_models(players):
-    """Evaluate v9.1, v10 additive, and v10 scale-interaction challenger on s1 -> s2 target."""
+    """Evaluate v9.1, v10 additive, and v10 scale-interaction challenger strictly walk-forward by season_id.
+    When only one season is present in the panel, beta_scale is kept at 0.0 (no same-season leakage)."""
     v9_preds, v10_preds, v10_scale_preds, targets = [], [], [], []
-    # Fit a single scalar scale-interaction parameter beta_scale on first half of panel (walk-forward split)
-    split = max(1, len(players) // 2)
-    train, test = players[:split], players[split:]
-    base_res, inter_x = [], []
-    for p in train:
-        s1 = p["s1"]
-        lg_c = (s1["league_elo"] - level.R_REF) / 400.0
-        dom_c = (s1["club_elo"] - s1["league_elo"]) / 400.0
-        pred10 = s1["own"] + level.club_prior(p["position"], lg_c, dom_c) + level.start_share_prior(s1["start_share"], lg_c)
-        base_res.append(p["s2"]["target_level"] - pred10)
-        inter_x.append(lg_c * s1["own"])
-    _, beta_scale, _ = _ols_simple(inter_x, base_res)
-    beta_scale = max(-0.5, min(0.5, beta_scale))
+    by_season = {}
+    for p in players:
+        sid = int(p.get("season_id", 0))
+        by_season.setdefault(sid, []).append(p)
+    seasons = sorted(by_season)
+    fitted_betas = []
 
-    for p in test:
-        s1 = p["s1"]
-        lg_c = (s1["league_elo"] - level.R_REF) / 400.0
-        club_c = (s1["club_elo"] - level.R_REF) / 400.0
-        dom_c = (s1["club_elo"] - s1["league_elo"]) / 400.0
-        p9 = s1["own"] + level.PSI * club_c + level.E_STARTS * (s1["start_share"] - 0.5)
-        p10 = s1["own"] + level.club_prior(p["position"], lg_c, dom_c) + level.start_share_prior(s1["start_share"], lg_c)
-        p10_scale = p10 + beta_scale * lg_c * s1["own"]
-        v9_preds.append(p9)
-        v10_preds.append(p10)
-        v10_scale_preds.append(p10_scale)
-        targets.append(p["s2"]["target_level"])
+    if len(seasons) < 2:
+        folds = [(seasons[0], [], players)] if seasons else []
+    else:
+        folds = []
+        prior = []
+        for sid in seasons:
+            if prior:
+                folds.append((sid, list(prior), by_season[sid]))
+            prior.extend(by_season[sid])
+
+    for _, train, test in folds:
+        if train:
+            base_res, inter_x = [], []
+            for p in train:
+                s1 = p["s1"]
+                lg_c = (s1["league_elo"] - level.R_REF) / 400.0
+                dom_c = (s1["club_elo"] - s1["league_elo"]) / 400.0
+                pred10 = s1["own"] + level.club_prior(p["position"], lg_c, dom_c) + level.start_share_prior(s1["start_share"], lg_c)
+                base_res.append(p["s2"]["target_level"] - pred10)
+                inter_x.append(lg_c * s1["own"])
+            _, beta_scale, _ = _ols_simple(inter_x, base_res)
+            beta_scale = max(-0.5, min(0.5, beta_scale))
+        else:
+            beta_scale = 0.0
+        fitted_betas.append(beta_scale)
+
+        for p in test:
+            s1 = p["s1"]
+            lg_c = (s1["league_elo"] - level.R_REF) / 400.0
+            club_c = (s1["club_elo"] - level.R_REF) / 400.0
+            dom_c = (s1["club_elo"] - s1["league_elo"]) / 400.0
+            p9 = s1["own"] + level.PSI * club_c + level.E_STARTS * (s1["start_share"] - 0.5)
+            p10 = s1["own"] + level.club_prior(p["position"], lg_c, dom_c) + level.start_share_prior(s1["start_share"], lg_c)
+            p10_scale = p10 + beta_scale * lg_c * s1["own"]
+            v9_preds.append(p9)
+            v10_preds.append(p10)
+            v10_scale_preds.append(p10_scale)
+            targets.append(p["s2"]["target_level"])
+
+    reported_beta = sum(fitted_betas) / len(fitted_betas) if fitted_betas else 0.0
 
     def metrics(preds):
         return {
@@ -233,7 +258,7 @@ def _score_models(players):
     return {
         "v9_1": metrics(v9_preds),
         "v10": metrics(v10_preds),
-        "v10_scale_challenger": {**metrics(v10_scale_preds), "beta_scale": round(beta_scale, 6)},
+        "v10_scale_challenger": {**metrics(v10_scale_preds), "beta_scale": round(reported_beta, 6)},
     }
 
 

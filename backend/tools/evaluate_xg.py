@@ -120,7 +120,7 @@ def synthetic(seed):
 
 # Real DB snapshot query: excludes penalty shoot-outs and invalid (0, 0) coordinates.
 DB_SHOTS_SQL = """
-SELECT s.match_id::text, s.id::text, m.match_date::text, s.x::float8, s.y::float8,
+SELECT s.match_id::text, s.shot_no::text, m.match_date::text, s.x::float8, s.y::float8,
        coalesce(s.body_part::text, 'other'), coalesce(s.situation::text, 'regular_play'),
        s.outcome::text, coalesce(s.is_own_goal, false)
 FROM core.shots s
@@ -130,7 +130,7 @@ WHERE s.period IS DISTINCT FROM 'penalties'
   AND NOT (s.x = 0 AND s.y = 0)
   AND s.x >= 0 AND s.x <= 105 AND s.y >= 0 AND s.y <= 68
   AND s.outcome::text IN ('goal', 'saved', 'miss', 'post')
-ORDER BY m.match_date, s.match_id, s.id
+ORDER BY m.match_date, s.match_id, s.shot_no
 """
 
 

@@ -836,7 +836,9 @@ WHERE i.entity_type = 'player' AND i.provider = 'transfermarkt' AND i.is_current
 
 
 def _opta_fallback_spot(pos, x, y, opta_pos, opta_side, opta_sub):
-    """Synthesize (position_id, pitch_x, pitch_y) for Opta-only starters whose PitchAPI coordinates are NULL."""
+    """Synthesize (position_id, pitch_x, pitch_y) for Opta-only starters whose PitchAPI coordinates are NULL.
+    Canonical position IDs align with panna/catalog.py (32=LB, 35=CB, 38=RB, 51=LWB, 59=RWB).
+    Explicit `opta_side` always takes precedence over coarse Opta position_id defaults."""
     p_low = (opta_pos or "").strip().lower()
     s_low = (opta_side or "").strip().lower()
     sub_low = (opta_sub or "").strip().lower()
@@ -844,9 +846,9 @@ def _opta_fallback_spot(pos, x, y, opta_pos, opta_side, opta_sub):
         if p_low == "goalkeeper":
             pos = 11
         elif p_low == "wing back":
-            pos = 51 if "right" in s_low else 59 if "left" in s_low else 51
+            pos = 59 if "right" in s_low else 51 if "left" in s_low else 51
         elif p_low == "defender":
-            pos = 32 if "right" in s_low else 38 if "left" in s_low else 35
+            pos = 38 if "right" in s_low else 32 if "left" in s_low else 35
         elif p_low == "defensive midfielder":
             pos = 65
         elif p_low == "attacking midfielder" or sub_low == "attacking midfielder":
@@ -860,7 +862,18 @@ def _opta_fallback_spot(pos, x, y, opta_pos, opta_side, opta_sub):
             sx, sy = 0.10, 0.50
         elif pos in (51, 59) or 30 <= pos <= 39:
             sx = 0.30
-            sy = 0.88 if ("right" in s_low or pos in (32, 51)) else 0.12 if ("left" in s_low or pos in (38, 59)) else 0.50
+            if "right" in s_low:
+                sy = 0.88
+            elif "left" in s_low:
+                sy = 0.12
+            elif "centre" in s_low or "center" in s_low:
+                sy = 0.50
+            elif pos in (38, 59):
+                sy = 0.88
+            elif pos in (32, 51):
+                sy = 0.12
+            else:
+                sy = 0.50
         elif 60 <= pos <= 79:
             sx = 0.55
             sy = 0.80 if "right" in s_low else 0.20 if "left" in s_low else 0.50
