@@ -5,7 +5,7 @@
 import React from "react";
 import Link from "next/link";
 import { Card as MatchCard, ClubCrest, PlayerAvatar, Skeleton } from "./UI.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import {
   absenceCompetition,
   absenceKind,
@@ -185,7 +185,7 @@ function BoardPlaceholder() {
 
 /** The squad tab's board: one row per absence, every return on the same time scale. */
 export function AbsenceBoard({ view, loading = false }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, lang, locale } = useI18n();
   if (loading) return <BoardPlaceholder />;
   if (!view?.rows.length) return null;
@@ -249,7 +249,7 @@ export function AbsenceBoard({ view, loading = false }) {
 
 /** A side's absent players in a list: portrait, name, reason, return (a match's sides; a probable XI's absents). */
 export function AbsentRows({ rows, asOf, past = false }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { td, lang } = useI18n();
   return (
     <ul className={`${s.sideRows} ${chartTokens}`}>
@@ -360,7 +360,7 @@ export function useUpcomingAbsences(match) {
  * list over two columns of equal length, each row with its club's crest; each club's count in the header.
  */
 export function PreviewAbsences({ absents }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { td, lang } = useI18n();
   const sides = [absents.home, absents.away];
   if (!absents.loading && sides.every((x) => !x.state.value)) return null;

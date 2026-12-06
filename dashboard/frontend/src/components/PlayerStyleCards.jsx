@@ -4,7 +4,7 @@
  * page reads it in its league (the same cohort, the same centiles and tags). */
 import React, { useMemo } from "react";
 import { Skeleton } from "./UI.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import useVisibleIntent from "../hooks/useVisibleIntent.js";
 import { FoldCard } from "./PlayerCareerCards.jsx";
 import { clubStyles as c, StyleSpectrum, styleTags } from "./ClubScoutUI.jsx";
@@ -55,7 +55,7 @@ export function PlayStyleCard({ id, season }) {
 }
 
 export function TeamContextCard({ id, season, team }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, locale } = useI18n();
   const [ref, visible] = useVisibleIntent(`team-context:${id}:${team?.id}:${season}`, Boolean(team?.id && season));
   const league = useMemo(

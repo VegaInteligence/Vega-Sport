@@ -1,7 +1,7 @@
 "use client";
 import { currentPlayerSeason } from "../services/actor-reads.js";
 import React, { useMemo } from "react";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { useResource } from "../services/resources.js";
 import { hasBoundedSearch } from "../services/global-search-client.js";
 import {
@@ -66,7 +66,7 @@ export default function PlayerScoutCareer({
   season,
   children,
 }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, lang, locale } = useI18n();
   const show = (value, decimals = 0) =>
     value == null ? "—" : formatLocalizedNumber(value, decimals, locale);

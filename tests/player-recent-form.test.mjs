@@ -55,7 +55,7 @@ function load(file, stubs) {
 const FormBars = load("components/FormBars.jsx", {
   react: React,
   "next/link": { __esModule: true, default: ({ href, children, prefetch, ...rest }) => e("a", { href, ...rest }, children) },
-  "../hooks/FootballContext.jsx": { useFootball: () => ({ href: (page, { id }) => `${page}?id=${id}` }) },
+  "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: () => ({ href: (page, { id }) => `${page}?id=${id}` }) },
   "./UI.jsx": { Media: ({ name }) => e("img", { alt: "", "data-crest": name }) },
   "../services/grades.js": grades,
 }).default;

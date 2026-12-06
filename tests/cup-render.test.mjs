@@ -32,7 +32,7 @@ test("cup view identifies the edition and preserves penalty shootouts", async ()
     "./NationalFlag.jsx": { __esModule: true, default: () => null },
     "./EditionHeader.jsx": editionHeaderStub(React),
     "next/link": { __esModule: true, default: ({ children, href, prefetch, ...rest }) => React.createElement("a", { href, ...rest }, children) },
-    "../hooks/FootballContext.jsx": { useFootball: () => ({ href: (page, params = {}) => page + "?" + new URLSearchParams(params) }) },
+    "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: () => ({ href: (page, params = {}) => page + "?" + new URLSearchParams(params) }) },
     "../services/worldcup-matches.js": { useWorldCupIndex: () => ({}), withWorldCupKeys: (matches) => matches },
     "../services/national-flags.js": nationalFlags,
     "../services/trophy-art.js": trophies,

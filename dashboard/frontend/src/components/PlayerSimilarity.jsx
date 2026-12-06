@@ -1,7 +1,7 @@
 "use client";
 import React, { useMemo } from "react";
 import Link from "next/link";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { similarPlayers, SCOUT_METRICS } from "../services/scouting.js";
 import { Empty, Media } from "./UI.jsx";
 import { BookmarkButton, ComparePlayerButton } from "./ResearchUI.jsx";
@@ -11,7 +11,7 @@ import { localizeMetricLabel, localizePositionBucket } from "../i18n/domain.js";
 import { formatLocalizedNumber } from "../i18n/formatters.js";
 import scout from "./PlayerScout.module.css";
 export default function PlayerSimilarity({ profile, cohorts }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, locale } = useI18n();
   const similar = useMemo(
     () => similarPlayers(profile, cohorts),

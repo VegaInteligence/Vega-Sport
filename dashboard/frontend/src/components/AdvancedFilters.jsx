@@ -2,7 +2,7 @@ import React, { useEffect, useId, useState } from "react";
 import Icon from "./Icon.jsx";
 import { Segments } from "./UI.jsx";
 import SelectPill from "./SelectPill.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballFilters } from "../hooks/FootballContext.jsx";
 import {
   CONDITION_METRICS,
   MAX_CONDITIONS,
@@ -46,7 +46,7 @@ function NumberField({ value, onChange, ...props }) {
 }
 
 export function AdvancedToggle({ open, onToggle, controls, className = "competition-scope-button advanced-toggle" }) {
-  const f = useFootball(),
+  const f = useFootballFilters(),
     { t } = useI18n(),
     count = countAdvanced(f.filters.advanced);
   return (
@@ -66,7 +66,7 @@ export function AdvancedToggle({ open, onToggle, controls, className = "competit
 }
 
 export function AdvancedPanel({ id }) {
-  const f = useFootball(),
+  const f = useFootballFilters(),
     { t } = useI18n(),
     advanced = f.filters.advanced,
     base = useId();

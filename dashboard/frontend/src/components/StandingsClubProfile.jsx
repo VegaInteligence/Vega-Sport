@@ -4,7 +4,7 @@ import "../season-profile.css";
 import "../player-profile-redesign.css";
 import React from "react";
 import BackLink from "./BackLink.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { cupWorkerSnapshot } from "../services/cup-worker-client.js";
 import { json, useResource } from "../services/resources.js";
 import { AsyncState, Card, Empty, Media } from "./UI.jsx";
@@ -18,7 +18,7 @@ export default function StandingsClubProfile({
   name,
   cup,
 }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { td, formatNumber } = useI18n();
   const result = useResource(
     `club-standing:${leagueId}:${season}:${cup}`,

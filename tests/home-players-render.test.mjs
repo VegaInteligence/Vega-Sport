@@ -34,7 +34,7 @@ async function load() {
     "../services/resources.js": { json: async () => ({}), useResource: () => ({ value: [] }) },
     "./MatchTabs.module.css": {},
     "./Hint.jsx": { Term: ({ children }) => children },
-    "../hooks/FootballContext.jsx": {
+    "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; },
       useFootball: () => ({ href: (url, params = {}) => url + "?" + new URLSearchParams(params), setPlayer: () => {} }),
     },
     "../services/format.js": await src("services/format.js"),

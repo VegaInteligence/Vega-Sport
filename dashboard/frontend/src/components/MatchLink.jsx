@@ -1,6 +1,6 @@
 import Link from "next/link";
 import React from "react";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { number } from "../services/format.js";
 import {
   nationalFlagCode,
@@ -11,7 +11,7 @@ import NationalFlag from "./NationalFlag.jsx";
 import { Media } from "./UI.jsx";
 import MatchForecastBar from "./MatchForecastBar.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
-import { formatClock, formatShortDate } from "../i18n/details-client.js";
+import { formatClock, formatShortDate } from "../i18n/formatters.js";
 import { localizeCountry } from "../i18n/countries.js";
 const OFF_KEYS = {
   postponed: "calendar.postponed",
@@ -28,7 +28,7 @@ export function MatchLink({
   liveTick = null,
   liveOdds = null,
 }) {
-  const f = useFootball(),
+  const f = useFootballData(),
     { t, td, lang, locale } = useI18n(),
     m = match.home
       ? {

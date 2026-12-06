@@ -109,7 +109,21 @@ export async function compile(file, stubs) {
     (name) => {
       if (name === "react") return "react" in stubs ? stubs.react : React;
       if (name.endsWith(".css")) return {};
-      if (name in stubs) return stubs[name];
+      if (name in stubs) {
+        const value = stubs[name];
+        if (name.endsWith("FootballContext.jsx") && value && typeof value.useFootball === "function") {
+          return {
+            FootballDataContext: value.FootballContext,
+            FootballFilterContext: value.FootballContext,
+            FootballUIContext: value.FootballContext,
+            useFootballData: value.useFootball,
+            useFootballFilters: value.useFootball,
+            useFootballUI: value.useFootball,
+            ...value,
+          };
+        }
+        return value;
+      }
       const i18n = resolveI18nStub(name);
       if (i18n) return i18n;
       throw Error("Unexpected import " + name);

@@ -64,7 +64,7 @@ test("FE-1 StyleSpectrum flips left/right endpoint labels on inverted axes (PPDA
     "./RankingDialog.jsx": { RankingTrigger: ({ children }) => children },
     "./UI.jsx": { Skeleton: () => null, Media: () => null },
     "../services/grades.js": await import("../dashboard/frontend/src/services/grades.js"),
-    "../hooks/FootballContext.jsx": { useFootball: () => ({ href: (u) => u }) },
+    "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: () => ({ href: (u) => u }) },
     "../services/club-scout.js": {
       METRICS: {
         ppda: { label: "PPDA", decimals: 1 },
@@ -146,7 +146,7 @@ test("FE-2 CompactOverview wires Ballon d'Or ranking only when raceOpen or overr
       "next/link": { __esModule: true, default: ({ href, children, ...p }) => h("a", { href, ...p }, children) },
       "next/navigation": { useSearchParams: () => new URLSearchParams(params) },
       "../components/Layout.jsx": { __esModule: true, default: ({ children }) => h("main", null, children) },
-      "../hooks/FootballContext.jsx": {
+      "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; },
         useFootball: () => ({
           compactMode: true,
           filters: { league: "all", query: "" },
@@ -250,7 +250,7 @@ test("FE-4 PlayerNeighbours reads raw metadata from answer.similar (not dead ans
   const mod = await loadComponent("components/PlayerNeighbours.jsx", {
     react: React,
     "next/link": { __esModule: true, default: ({ href, children, ...p }) => h("a", { href, ...p }, children) },
-    "../hooks/FootballContext.jsx": { useFootball: () => ({ season: "2026/2027", href: (u) => u }) },
+    "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: () => ({ season: "2026/2027", href: (u) => u }) },
     "../services/player-neighbours.js": {
       ...playerNeighbours,
       usePlayerNeighbours: () => ({

@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import Link from "next/link";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { AsyncState, Empty, Media } from "./UI.jsx";
 import { Term } from "./Hint.jsx";
 import SelectPill from "./SelectPill.jsx";
@@ -14,7 +14,7 @@ import { formatShortDate, localizeRoundLabel } from "../i18n/details-client.js";
 
 /** A club of an archived season: a link to its page when the site holds it, its name otherwise. */
 function Club({ club, className, crestAfter = false }) {
-  const f = useFootball();
+  const f = useFootballData();
   const crest = <Media name={club.name} url={club.imageUrl} />;
   const body = crestAfter ? <><span>{club.name}</span>{crest}</> : <>{crest} <span>{club.name}</span></>;
   return club.id ? (

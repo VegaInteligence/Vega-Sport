@@ -4,7 +4,7 @@ import BackLink from "../components/BackLink.jsx";
 import { useSearchParams } from "next/navigation";
 import Layout from "../components/Layout.jsx";
 import { Card, Grade, Segments, Skeleton } from "../components/UI.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { number } from "../services/format.js";
 import { matchGrade10, matchGradeForDisplay } from "../services/grades.js";
 import { useResource } from "../services/resources.js";
@@ -23,7 +23,7 @@ import { localizeReportSlideTitle, localizeReportThread } from "../i18n/details-
 export default function ReportPage() {
   const { lang, t } = useI18n();
   const params = useSearchParams();
-  const f = useFootball();
+  const f = useFootballData();
   const id = params.get("id") || "",
     season = params.get("season") || "";
   const [view, setView] = useState("thread");

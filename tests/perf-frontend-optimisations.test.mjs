@@ -337,6 +337,7 @@ test("FM-5.1: ClubsPage has no dangling pageSize reference and renders cleanly i
     "../services/preference-effects.js": { clubsCountry: (c) => (c === "FR" ? "FRA" : null) },
     "../services/club-fixtures.js": { fixtureClub: () => null },
     "../services/resources.js": { useResource: () => ({ value: null, loading: false, error: null }) },
+    "../services/resource-bootstrap.js": { useResourceBootstrap: () => null },
     "../hooks/useCompactRead.js": esm(() => ({
       value: {
         data: {
@@ -351,6 +352,7 @@ test("FM-5.1: ClubsPage has no dangling pageSize reference and renders cleanly i
     "../hooks/useDebouncedValue.js": esm((v) => v),
     "../services/compact-reads.js": {
       compactGeneration: () => "1",
+      compactQuery: () => "",
       compactScope: () => "all",
       directoryScopeIds: () => null,
     },

@@ -5,7 +5,7 @@ import Icon from "./Icon.jsx";
 import ClubSkeleton from "./ClubSkeleton.jsx";
 import { Media, Skeleton } from "./UI.jsx";
 import { useCardFold } from "./PhoneFold.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { PercentileBar, toneVar } from "./PlayerScoutCharts.jsx";
 import { RankingTrigger } from "./RankingDialog.jsx";
 import { Hint, Term } from "./Hint.jsx";
@@ -1546,7 +1546,7 @@ export function SituationTable({ profile }) {
  * match has no page.
  */
 export function MatchRowLink({ match, className, children }) {
-  const f = useFootball();
+  const f = useFootballData();
   const upcoming = match.status === "not_started";
   if (!match.id || String(match.id).startsWith("uefa:"))
     return <div className={className}>{children}</div>;
@@ -1632,7 +1632,7 @@ export function MatchRows({ rows, limit = 99, competitionName = true }) {
 
 /** `mark(playerId)`: what stands beside a player's name (the squad tab: his absence's mark), or nothing. */
 export function SquadTable({ dossier, mark = null, limit = 30 }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, lang, locale } = useI18n();
   const possible = dossier.allRecord.matches * 90 || 1;
   const rows = dossier.squad.profiles
@@ -1720,7 +1720,7 @@ export function SquadTable({ dossier, mark = null, limit = 30 }) {
 
 /** A table's club: a link to its page, except the club the page is about. */
 function ClubCell({ club, self, children }) {
-  const f = useFootball();
+  const f = useFootballData();
   if (self || !club.id) return <span className={s.clubCell}>{children}</span>;
   return (
     <Link prefetch={false}

@@ -2,7 +2,7 @@
 // The one place where the stores meet the account sync (#69, user-preferences.js). Renders nothing. Without an
 // adapter (setPreferencesSync, VI-38) every call here is a no-op: no read, no timer, no request.
 import { useEffect, useRef } from "react";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { useResearch } from "../hooks/ResearchContext.jsx";
 import {
   connectPreferences,
@@ -20,7 +20,7 @@ import {
 } from "../services/local-preferences.js";
 
 export default function PreferencesSync() {
-  const f = useFootball();
+  const f = useFootballData();
   const research = useResearch();
   const ready = Boolean(f?.preferencesReady && research?.ready);
   const latest = useRef(null);

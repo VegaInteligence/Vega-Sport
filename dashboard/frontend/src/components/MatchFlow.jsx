@@ -9,7 +9,7 @@ import { XgTimeline } from "./Charts.jsx";
 import MatchWinProbability from "./MatchWinProbability.jsx";
 import MatchMomentum from "./MatchMomentum.jsx";
 import useMatchSection from "../hooks/useMatchSection.js";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { probabilityLines, useMatchWinProbability, withLive } from "../services/forecasts.js";
 import { momentumPanels } from "../services/match-momentum.js";
 import { isNumber } from "../services/format.js";
@@ -34,7 +34,7 @@ export const hasXgLine = (match) =>
 
 /** `live`: the feed's state while it runs the match (drawn by the probability view). */
 export default function MatchFlow({ match, live = null, extraTime = false }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { td } = useI18n();
   const answer = useMatchWinProbability(match.id);
   const momentum = useMatchSection(match, "momentum");

@@ -8,7 +8,7 @@ import {
   Segments,
   Media,
 } from "./UI.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { useResource } from "../services/resources.js";
 import {
   matchReadSource,
@@ -49,7 +49,7 @@ const MATCH_ANALYSES = MATCH_SECTIONS.filter(([key]) =>
   ].includes(key),
 );
 export function Lineups({ payload }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { td } = useI18n();
   return (
     <>
@@ -686,7 +686,7 @@ export function MatchSections({
   showNavigation = true,
   initialSection = "lineups",
 }) {
-  const f = useFootball(),
+  const f = useFootballData(),
     { td } = useI18n(),
     [section, setSection] = useState(initialSection),
     [version, setVersion] = useState(0);

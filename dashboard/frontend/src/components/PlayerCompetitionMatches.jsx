@@ -2,7 +2,7 @@
 import React, { useMemo, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { positionOf } from "../services/player-profile.js";
 import { isNationalTeamCompetition } from "../services/player-team-seasons.js";
 import {
@@ -108,7 +108,7 @@ export default function PlayerCompetitionMatches({
   disciplineByMatch,
   sections: suppliedSections,
 }) {
-  const f = useFootball(),
+  const f = useFootballData(),
     { t, td, lang, locale } = useI18n(),
     params = useSearchParams(),
     [view, setView] = useState("compact");

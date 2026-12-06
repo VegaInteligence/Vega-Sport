@@ -5,7 +5,7 @@ import Icon from "./Icon.jsx";
 import { PhoneFoldToggle, usePhoneFold } from "./PhoneFold.jsx";
 import BallonDorIcon from "./BallonDorIcon.jsx";
 import { AvatarGroup, Media } from "./UI.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { number } from "../services/format.js";
 import { kickoffFormatter } from "../services/fixtures.js";
 import {
@@ -184,7 +184,7 @@ function RaceChart({ table, focus, onFocus }) {
 
 /** Points after every game for the top six of each followed league. */
 export function TitleRace({ tables, competitions, initial }) {
-  const f = useFootball(),
+  const f = useFootballData(),
     { t } = useI18n(),
     [league, setLeague] = useState(initial),
     [focus, setFocus] = useState(null);
@@ -300,7 +300,7 @@ export function TitleRace({ tables, competitions, initial }) {
  * matches to come (home-upcoming.js: chooseBillboard from the API's billboard, else today's choice).
  */
 export function NextMatches({ highlights, ranks, competitions, now }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { lang, t } = useI18n();
   if (!highlights.length) return null;
   const [main] = highlights,
@@ -406,7 +406,7 @@ export function NextMatches({ highlights, ranks, competitions, now }) {
 }
 
 export function WinStreak({ streak, competitions, next, now }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { lang, t } = useI18n();
   if (!streak) return null;
   const c = competitions.get(streak.leagueId);
@@ -480,7 +480,7 @@ export function WinStreak({ streak, competitions, next, now }) {
 
 /** The meanest defence of the followed leagues. */
 export function BestDefence({ defence, contenders = [], competitions }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { lang, t } = useI18n();
   // On a phone the card opens on the figure and the two rivals.
   const detail = usePhoneFold();
@@ -574,7 +574,7 @@ export function BestDefence({ defence, contenders = [], competitions }) {
  * holds: while the ranking is empty, its places stay empty here too.
  */
 export function BallonDorTeaser({ progress, ranking, raceOpen }) {
-  const f = useFootball(),
+  const f = useFootballData(),
     { t } = useI18n(),
     share = Math.round(progress * 100),
     R = 26,
@@ -633,7 +633,7 @@ export function BallonDorTeaser({ progress, ranking, raceOpen }) {
 
 /** From the end of the Champions League quarter-finals, once the ranking exists: podium and top ten. */
 export function BallonDorRace({ ranking }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t } = useI18n();
   if (!ranking || ranking.length < 3) return null;
   const at = (rank) => ranking.find((e) => e.rank === rank);

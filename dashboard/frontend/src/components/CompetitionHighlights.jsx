@@ -2,7 +2,7 @@
 import Link from "next/link";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Card, Media } from "./UI.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { validDay } from "../services/fixtures.js";
 import {
   competitionHighlights,
@@ -18,7 +18,7 @@ import { useI18n } from "../i18n/I18nProvider.jsx";
 import { formatClock, formatLocalizedDate, useVisitorTimeZone } from "../i18n/formatters.js";
 
 function HighlightMatch({ match, competition, season, upcoming }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { td, locale } = useI18n();
   const timeZone = useVisitorTimeZone();
   const kickoff = highlightKickoff(match);

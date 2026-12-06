@@ -2,7 +2,7 @@
 
 import Icon from "./Icon.jsx";
 import { useMemo, useState } from "react";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData, useFootballFilters } from "../hooks/FootballContext.jsx";
 import { Media } from "./UI.jsx";
 import SettingsPicker from "./SettingsPicker.jsx";
 import {
@@ -32,7 +32,7 @@ export function CompetitionsPane({
   allLabel,
   europePreset = "selection",
 }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { lang, t } = useI18n();
   const resolvedAllLabel = allLabel === undefined ? t("ui.all") : allLabel;
   const detailedCompetitions = useMemo(() => {
@@ -202,7 +202,15 @@ export function CompetitionPicker({
 
 export function FollowedCompetitionsPicker({ f, trigger }) {
   const { t } = useI18n();
-  const { competitions, ids, label } = useHomeCompetitions(f);
+  const flt = useFootballFilters();
+  const ctx = useMemo(
+    () =>
+      f?.filters
+        ? f
+        : { ...f, filters: flt?.filters, setFilters: flt?.setFilters },
+    [f, flt?.filters, flt?.setFilters],
+  );
+  const { competitions, ids, label } = useHomeCompetitions(ctx);
   return (
     <SettingsPicker
       pane="competitions"
@@ -216,7 +224,7 @@ export function FollowedCompetitionsPicker({ f, trigger }) {
           competitions={competitions}
           ids={ids}
           close={close}
-          onApply={(draft) => applyCompetitionDraft(f, draft)}
+          onApply={(draft) => applyCompetitionDraft(ctx, draft)}
         />
       )}
     </SettingsPicker>

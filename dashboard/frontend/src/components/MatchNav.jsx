@@ -13,7 +13,7 @@ import React, {
 } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import useLiveScores from "../hooks/useLiveScores.js";
 import { useResource } from "../services/resources.js";
 import { isLiveWindow, isProvisionalFallbackWindow } from "../services/live-client.js";
@@ -73,7 +73,7 @@ const describe = (m, td, locale, timeZone = "Europe/Paris") =>
   `${m.home.name} ${played(m) ? `${m.home.score}–${m.away.score}` : td("match.vsWord")} ${m.away.name}${played(m) ? "" : `, ${day(m, locale, timeZone)} ${result(m, locale, timeZone)}`}`;
 
 function useMatchHref(league, season) {
-  const f = useFootball();
+  const f = useFootballData();
   const view = useSearchParams().get("view");
   return (m, { isLive = false } = {}) =>
     f.href("/matchs/", {
@@ -545,7 +545,7 @@ function Thread({ tiles, position, current, href, liveByMatch, now }) {
 
 /** The head of the match page: `back` (the way back), `logo` (the competition's), `actions` (report, bookmark). */
 export default function MatchHead({ match, competition, back, logo, actions, currentLive = null }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, locale } = useI18n();
   const league = match.leagueId || competition?.id || "";
   const season = match.season || "";

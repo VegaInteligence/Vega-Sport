@@ -8,7 +8,7 @@ import { useHoverBubble } from "./HoverCard.jsx";
 import { json, useResource } from "../services/resources.js";
 import tip from "./MatchTabs.module.css";
 import { Term } from "./Hint.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { number } from "../services/format.js";
 import { Kicker, lastName, matchHref, relativeDay, shortDay } from "./HomeCommon.jsx";
 import { playerLeaderboardHref } from "../services/player-leaderboard.js";
@@ -96,7 +96,7 @@ export function PlayerOfTheWeek({
   recent = [],
   period,
 }) {
-  const f = useFootball(),
+  const f = useFootballData(),
     { lang, t } = useI18n(),
     p = performance;
   // On a phone the card opens on the three figures; the rest unfolds on demand.
@@ -304,7 +304,7 @@ export function PlayerOfTheWeek({
  * the home bento matching « Buteurs de la saison » and « Devant le but »; 2-column ranked list
  * linking directly to each player's page, 5 rows on a phone with a fold pill. */
 export function AlsoShone({ performances, matches, period }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { lang, t } = useI18n();
   const more = usePhoneFold();
   if (!performances.length) return null;
@@ -396,7 +396,7 @@ export function AlsoShone({ performances, matches, period }) {
 
 /** Goals scored against expected goals: who finishes above or below their chances. */
 export function Finishing({ leaders, scopeIds, favourites = null }) {
-  const f = useFootball(),
+  const f = useFootballData(),
     { t } = useI18n(),
     [mode, setMode] = useState("clinical");
   const list = leaders[mode];
@@ -488,7 +488,7 @@ export function Finishing({ leaders, scopeIds, favourites = null }) {
 /** Season scorers and assist providers, switched like the finishing card. A row opens
  * the player's page, not his last match. */
 export function SeasonScorers({ leaders, scopeIds, favourites = null }) {
-  const f = useFootball(),
+  const f = useFootballData(),
     { t } = useI18n(),
     [mode, setMode] = useState("goals");
   const list = leaders[mode] || [];
@@ -552,7 +552,7 @@ export function SeasonScorers({ leaders, scopeIds, favourites = null }) {
 /** « Vos joueurs cette semaine » (FAILURE_MODES § 90.3, Variant A): editorial hairline card
  * inside the home bento listing each followed player's week and next club match. */
 export function YourPlayers({ players, period, now }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { lang, t } = useI18n();
   if (!players?.length) return null;
   return (

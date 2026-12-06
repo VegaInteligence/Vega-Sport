@@ -7,7 +7,7 @@ import React from "react";
 import BackLink from "./BackLink.jsx";
 import { Empty, Skeleton } from "./UI.jsx";
 import NationalFlag from "./NationalFlag.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { nationalTeamLabel } from "../services/national-flags.js";
 import { WORLD_CUP_ARCHIVE_ID, WORLD_CUP_ID } from "../services/cup-catalog.js";
 import {
@@ -180,7 +180,7 @@ function Lineup({ match, side }) {
 }
 
 export default function WorldCupArchiveMatch({ matchKey }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, lang, locale } = useI18n();
   const resource = useWorldCupMatch(matchKey);
   const match = resource.value;

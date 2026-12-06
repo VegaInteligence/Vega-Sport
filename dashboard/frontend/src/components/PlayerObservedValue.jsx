@@ -1,6 +1,6 @@
 import React from "react";
 import { useI18n } from "../i18n/I18nProvider.jsx";
-import { formatLocalizedNumber } from "../i18n/details-client.js";
+import { formatLocalizedNumber } from "../i18n/formatters.js";
 
 export default function PlayerObservedValue({
   value,

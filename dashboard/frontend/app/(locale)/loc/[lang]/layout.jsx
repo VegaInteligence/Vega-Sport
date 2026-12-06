@@ -58,7 +58,7 @@ export async function generateMetadata({ params }) {
     applicationName: BRAND_NAME,
     title: { default: title, template: BRAND_TITLE_TEMPLATE },
     description,
-    manifest: "/site.webmanifest",
+    manifest: "/manifest.webmanifest",
     icons: {
       apple: [{ url: "/api/vega-image?kind=icon&size=180", sizes: "180x180" }],
     },

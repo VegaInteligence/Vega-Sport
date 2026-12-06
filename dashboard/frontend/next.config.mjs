@@ -15,6 +15,7 @@ const config = {
     return [
       { source: "/methode", destination: "/", permanent: false },
       { source: "/calendrier", destination: "/matchs", permanent: false },
+      { source: "/site.webmanifest", destination: "/manifest.webmanifest", permanent: true },
     ];
   },
   // Every response, pages, routes and static files alike (security-headers.mjs),

@@ -25,7 +25,7 @@ test("club facts and ranking do not consume requests before their section approa
   const context = { season: "2026/2027", href: (path) => path },
     stubs = {
       react: React,
-      "../hooks/FootballContext.jsx": { useFootball: () => context },
+      "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: () => context },
       "../hooks/useVisibleIntent.js": {
         __esModule: true,
         default: () => [null, visible],

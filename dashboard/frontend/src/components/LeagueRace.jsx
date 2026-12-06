@@ -3,7 +3,7 @@ import React, { useState } from "react";
 import Link from "next/link";
 import { Empty, Grade, Media, Pager } from "./UI.jsx";
 import { RoundSelect } from "./LeagueRoundCards.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { number } from "../services/format.js";
 import { racePage, roundLabel, useLeagueRace, useLeagueRounds } from "../services/league-rounds.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
@@ -15,7 +15,7 @@ import { localizeRoundLabel } from "../i18n/details-client.js";
  * round, by the card's rule and with its grade, 20 a page.
  */
 export default function LeagueRace({ competition, season }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, locale } = useI18n();
   const rounds = useLeagueRounds(competition, season);
   const [picked, setPicked] = useState("");

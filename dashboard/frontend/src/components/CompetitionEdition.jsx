@@ -1,6 +1,6 @@
 "use client";
 import React, { useState, useEffect, useCallback } from "react";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { Card, Pager, AsyncState, Segments, Empty, Skeleton } from "./UI.jsx";
 import { MatchLink } from "./MatchLink.jsx";
 import MatchdaySchedule from "./MatchdaySchedule.jsx";
@@ -66,7 +66,7 @@ export default function CompetitionEdition({
   highlightTeams,
 }) {
   const titled = useEditionPage();
-  const f = useFootball();
+  const f = useFootballData();
   const { t } = useI18n();
   // The five big leagues also offer their archived seasons, 2010/11–2020/21 (services/league-history.js).
   const seasons = withHistorySeasons(competition);

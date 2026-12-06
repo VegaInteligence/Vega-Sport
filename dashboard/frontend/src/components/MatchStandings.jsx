@@ -1,5 +1,5 @@
 import React, { useCallback, useMemo, useState } from "react";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { useResource } from "../services/resources.js";
 import {
   matchReadSource,
@@ -36,7 +36,7 @@ async function matchFixtures(f, competition, season, { signal } = {}) {
 }
 
 export default function MatchStandings({ match }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td } = useI18n();
   const competition = useMemo(() => {
     const catalog = f.catalog.find((c) => c.id === match.leagueId);

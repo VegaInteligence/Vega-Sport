@@ -3,7 +3,7 @@
  * competition, and four figures chosen by his line, then a link to his page (FAILURE_MODES § 71). */
 import React from "react";
 import Link from "next/link";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { useResource } from "../services/resources.js";
 import { readCompact } from "../services/compact-reads.js";
 import { LINE_LABEL, readRecent, recentForm, recentKey, recentParams } from "../services/player-recent.js";
@@ -21,7 +21,7 @@ import s from "./MatchTabs.module.css";
 const tone = (grade) => (grade == null ? "" : grade >= GRADE_HIGH ? s.gradeHigh : grade < 45 ? s.gradeLow : "");
 
 export default function PlayerRecent({ playerId, name, matchId, positionId, season, replaces = null }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, locale } = useI18n();
   const whole = (value) => formatLocalizedNumber(Math.round(value), 0, locale);
   const params = recentParams(f.manifest, playerId, season);

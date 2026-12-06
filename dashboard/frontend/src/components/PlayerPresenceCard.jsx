@@ -1,7 +1,7 @@
 "use client";
 import { Skeleton } from "./UI.jsx";
 import React, { useId, useMemo } from "react";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import useCompactRead from "../hooks/useCompactRead.js";
 import useVisibleIntent from "../hooks/useVisibleIntent.js";
 import {
@@ -16,7 +16,7 @@ import { formatLocalizedNumber } from "../i18n/formatters.js";
 import s from "./PlayerScout.module.css";
 
 export default function PlayerPresenceCard({ id, rows }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, locale } = useI18n();
   const heading = useId();
   const matches = useMemo(

@@ -2,7 +2,7 @@
 
 import React, { useMemo, useState } from "react";
 import Link from "next/link";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { isNumber } from "../services/format.js";
 import { shotOutcome, shotPosition, strikeQuality } from "../services/season-shots.js";
 import Icon from "./Icon.jsx";
@@ -204,7 +204,7 @@ function ShotMap({
 }
 
 function ShotDetail({ selected }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { td, locale } = useI18n();
   const shot = selected?.shot;
   const match =

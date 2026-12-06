@@ -27,7 +27,7 @@ test("SportScore standings render without the update-timing message", async () =
     "../services/glossary.js": { explain: () => null },
     "react": React,
     "next/link": { __esModule: true, default: Link },
-    "../hooks/FootballContext.jsx": { useFootball: () => ({ href: (url) => url }) },
+    "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: () => ({ href: (url) => url }) },
     "./UI.jsx": { Empty: ({ children }) => elem("div", null, children), Media: () => null },
     "./NationalFlag.jsx": { __esModule: true, default: () => null },
     "./PhoneFold.jsx": { usePhoneFold: () => ({ fold: {}, toggle: {} }), PhoneFoldToggle: () => null },

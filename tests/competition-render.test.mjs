@@ -72,7 +72,7 @@ test("competition page renders a result-derived league table and its limits", as
     "../services/league-history.js": { ...(await import("../dashboard/frontend/src/services/league-history.js")), useLeagueHistory: () => ({ loading: false, value: null }) },
     "../components/LeagueHistory.jsx": { LeagueHistoryView: () => elem("div", null, "Saison archivée"), LeagueHistoryRail: () => null },
     "../components/Layout.jsx": { __esModule: true, default: ({ children, title, actions }) => elem("main", null, elem("h1", null, title), actions, children) },
-    "../hooks/FootballContext.jsx": { useFootball: () => context }, "../components/UI.jsx": UI,
+    "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: () => context }, "../components/UI.jsx": UI,
     "../components/MatchLink.jsx": { MatchLink: ({ match }) => elem("p", { "data-match": match.id }, match.id) },
     "../components/MatchdaySchedule.jsx": { __esModule: true, default: ({ matches, initialStatus }) => elem("section", { "data-matchday-status": initialStatus }, matches.map((match) => elem("p", { key: match.id, "data-match": match.id }, match.id))) },
     "../services/format.js": { normalizeText: String, seasonLabel: String, number: String, date: String },

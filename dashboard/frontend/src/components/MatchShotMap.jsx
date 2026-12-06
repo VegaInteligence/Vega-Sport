@@ -6,7 +6,7 @@ import React, { useState } from "react";
 import { Card, Empty, Segments } from "./UI.jsx";
 import { useHoverBubble } from "./HoverCard.jsx";
 import { ShotCard, eventId, shotText } from "./Charts.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { isNumber } from "../services/format.js";
 import { onPitch } from "../services/home-insights.js";
 import { SHOOTOUT, shotGoal, shotPeriods, shotsOf } from "../services/match-shots.js";
@@ -182,7 +182,7 @@ function GoalMouth({ match, kicks, onPlayer }) {
 }
 
 export default function MatchShotMap({ match }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td } = useI18n();
   const [period, setPeriod] = useState("all");
   const [team, setTeam] = useState("all");

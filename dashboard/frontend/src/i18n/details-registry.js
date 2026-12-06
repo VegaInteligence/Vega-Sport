@@ -65,19 +65,7 @@ export function seedDetails(lang, data, { silent = false } = {}) {
 export async function loadDetails(lang) {
   const code = normalizeLanguage(lang) || DEFAULT_LANGUAGE;
   detailsActive = true;
-  if (code === DEFAULT_LANGUAGE) {
-    if (fallbackDetails) return fallbackDetails;
-    if (inflight.has(code)) return inflight.get(code);
-    const promise = import("./details-fr.js")
-      .then((mod) => {
-        registerFallbackDetails(mod.default);
-        return mod.default;
-      })
-      .catch(() => fallbackDetails || {})
-      .finally(() => inflight.delete(code));
-    inflight.set(code, promise);
-    return promise;
-  }
+  if (code === DEFAULT_LANGUAGE && fallbackDetails) return fallbackDetails;
   if (cache.has(code)) return cache.get(code);
   if (typeof fetch !== "function" || typeof window === "undefined") {
     return fallbackDetails || {};
@@ -87,8 +75,11 @@ export async function loadDetails(lang) {
     .then((res) => (res.ok ? res.json() : null))
     .then((data) => {
       if (data && typeof data === "object") {
-        cache.set(code, data);
-        notify();
+        if (code === DEFAULT_LANGUAGE) registerFallbackDetails(data);
+        else {
+          cache.set(code, data);
+          notify();
+        }
         return data;
       }
       return fallbackDetails || {};

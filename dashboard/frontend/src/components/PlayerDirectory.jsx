@@ -1,7 +1,7 @@
 import Link from "next/link";
-import React, { lazy, Suspense, useState } from "react";
+import React, { lazy, Suspense, useMemo, useState } from "react";
 import { useSearchParams } from "next/navigation";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData, useFootballFilters } from "../hooks/FootballContext.jsx";
 import { useResearch } from "../hooks/ResearchContext.jsx";
 import { playerSelection } from "../services/research-storage.js";
 import { SCOUT_METRICS } from "../services/scouting.js";
@@ -44,7 +44,12 @@ export default function PlayerDirectory({
   pagination,
   onPage,
 }) {
-  const f = useFootball(),
+  const f = useFootballData(),
+    flt = useFootballFilters(),
+    selectionCtx = useMemo(
+      () => ({ season: f.season, focus: f.focus, filters: flt.filters }),
+      [f.season, f.focus, flt.filters],
+    ),
     r = useResearch(),
     { t } = useI18n(),
     params = useSearchParams();
@@ -206,7 +211,7 @@ export default function PlayerDirectory({
             </thead>
             <tbody>
               {visible.map((row) => {
-                const entry = playerSelection(row.profile, f);
+                const entry = playerSelection(row.profile, selectionCtx);
                 return (
                   <tr key={row.playerId} data-player-id={row.playerId}>
                     <td>

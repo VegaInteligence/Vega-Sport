@@ -9,7 +9,7 @@ import { normalizeShots } from "./MatchSections.jsx";
 import { ZonePitch } from "./MatchAnalyses.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { pluralKey } from "../i18n/engine.js";
-import { formatLocalizedNumber } from "../i18n/details-client.js";
+import { formatLocalizedNumber } from "../i18n/formatters.js";
 import s from "./PlayerMatch.module.css";
 
 const CARDS = { yellowcard: "yellow", yellow_card: "yellow", secondyellow: "red", second_yellow: "red", redcard: "red", red_card: "red" };

@@ -191,6 +191,6 @@ export function proxy(request) {
 
 export const config = {
   matcher: [
-    "/((?!api|data|_next/static|_next/image|fonts|i18n|branding|trophies|favicon\\.ico|apple-touch-icon\\.png|site\\.webmanifest|robots\\.txt|sitemap\\.xml).*)",
+    "/((?!api|data|_next/static|_next/image|fonts|i18n|branding|trophies|favicon\\.ico|apple-touch-icon\\.png|site\\.webmanifest|manifest\\.webmanifest|robots\\.txt|sitemap\\.xml).*)",
   ],
 };

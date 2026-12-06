@@ -11,6 +11,20 @@ import {
 } from "../services/calendar-week.js";
 import { parisDay } from "../services/fixtures.js";
 import { archiveSeasons } from "../../../shared/archive.js";
+import {
+  compactGeneration,
+  compactQuery,
+  compactScope,
+  directoryScopeIds,
+  playerReadParams,
+  supportsCompactRead,
+} from "../services/compact-reads.js";
+import { isExplicitPublication } from "../services/publication-change.js";
+import { EMPTY_ADVANCED } from "../services/advanced-filters.js";
+import {
+  PLAYER_RANKINGS,
+  playerDirectoryRanking,
+} from "../services/player-leaderboard.js";
 
 const servesCupWorkerIndex = (manifest) =>
   manifest?.capabilities?.cupWorkerIndex === true;
@@ -28,6 +42,8 @@ const ROUTE_PATH = Object.freeze({
   nations: "/nations",
   matchs: "/matchs",
   archives: "/archives",
+  clubs: "/clubs",
+  joueurs: "/joueurs",
 });
 
 async function serverJson(path, { revalidate = 300, signal } = {}) {
@@ -183,6 +199,72 @@ export async function prepareDirectoryBootstrap(
       ]);
       if (resultsIndex || goalsIndex) {
         resources[`archive:indexes:${generation}`] = archiveSeasons(resultsIndex, goalsIndex);
+      }
+    } else if (kind === "clubs") {
+      if (supportsCompactRead(manifest, "clubs")) {
+        const compactGen = compactGeneration(manifest);
+        const versionedClubs =
+          !isExplicitPublication(compactGen) &&
+          manifest?.capabilities?.versionedReads?.clubs === true;
+        const params = {
+          season,
+          leagues: compactScope(directoryScopeIds(manifest, season, "europe")),
+          generation: compactGen,
+          ...(versionedClubs ? { versioned: 1 } : {}),
+          q: "",
+          country: undefined,
+          competition: undefined,
+          page: 1,
+          limit: 24,
+        };
+        const { versioned: _v, ...named } = params;
+        const httpQuery = compactQuery({
+          ...named,
+          ...(versionedClubs ? { generation: undefined } : {}),
+          ...(manifest.capabilities?.resolvedMedia ? { media: 1 } : {}),
+        });
+        const body = await quiet(
+          fetchJson(`/api/read/clubs?${httpQuery}`, { revalidate: 300, signal }),
+        );
+        if (body?.data) {
+          if (versionedClubs && compactGen && body.meta) {
+            body.meta = { ...body.meta, generation: String(compactGen) };
+          }
+          resources[`compact:clubs:${compactQuery(params)}:`] = body;
+          if (body.media) return { resources, state: { page, season }, media: body.media, createdAt: now };
+        }
+      }
+    } else if (kind === "joueurs") {
+      if (supportsCompactRead(manifest, "players")) {
+        const compactGen = compactGeneration(manifest);
+        const filters = {
+          query: "",
+          league: "all",
+          leagues: [],
+          minutes: 1,
+          basis: "perMatch",
+          ranking: "",
+          match: "all",
+          advanced: EMPTY_ADVANCED,
+        };
+        const ranking = playerDirectoryRanking(filters, true, true);
+        const sort = PLAYER_RANKINGS[ranking]?.sort || { key: "grade", direction: "desc" };
+        const params = playerReadParams(
+          { manifest, season, focus: "europe", filters },
+          { sort, ranking, page: 1 },
+        );
+        const clock = params.generation ? "" : compactGen;
+        const httpQuery = compactQuery({
+          ...params,
+          ...(manifest.capabilities?.resolvedMedia ? { media: 1 } : {}),
+        });
+        const body = await quiet(
+          fetchJson(`/api/read/players?${httpQuery}`, { revalidate: 300, signal }),
+        );
+        if (body?.data) {
+          resources[`compact:players:${compactQuery(params)}:${clock}`] = body;
+          if (body.media) return { resources, state: { page, season }, media: body.media, createdAt: now };
+        }
       }
     }
 

@@ -6,7 +6,7 @@
 import React, { useMemo, useState } from "react";
 import { Empty, Media, Segments, Skeleton } from "./UI.jsx";
 import { Hint } from "./Hint.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import useMatchSection from "../hooks/useMatchSection.js";
 import useMatchPlayerStats from "../hooks/useMatchPlayerStats.js";
 import { useMatchGrades } from "../services/match-grades.js";
@@ -63,7 +63,7 @@ function Cell({ row, column, best }) {
 
 /** The finished match's strip (FAILURE_MODES § 63, on the Résumé): its best grade and three leaders. */
 export function MatchLeaders({ match }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td } = useI18n();
   const players = useMatchPlayerStats(match);
   const events = useMatchSection(match, "events");
@@ -132,7 +132,7 @@ export function MatchLeaders({ match }) {
 }
 
 export default function MatchPlayersBoard({ match }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, lang } = useI18n();
   const glossary = useGlossary(lang);
   const players = useMatchPlayerStats(match);

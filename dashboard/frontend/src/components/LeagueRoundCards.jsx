@@ -4,7 +4,7 @@ import Link from "next/link";
 import Icon from "./Icon.jsx";
 import SelectPill from "./SelectPill.jsx";
 import { Card, Grade, Media } from "./UI.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { number } from "../services/format.js";
 import { raceRowsThatFit, roundLabel, roundStar, teamLines, useLeagueRound, useLeagueRounds } from "../services/league-rounds.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
@@ -56,7 +56,7 @@ export function RoundSelect({ closed, value, onChange }) {
  * Team of the Round's best grade wears the Player of the Round's crown.
  */
 export default function LeagueRoundCards({ competition, season, onAllPlayers, enabled = true }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, locale } = useI18n();
   const activeCompetition = enabled ? competition : null;
   const rounds = useLeagueRounds(activeCompetition, season);

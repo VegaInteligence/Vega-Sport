@@ -31,7 +31,7 @@ import { AbsenceMark } from "./Absences.jsx";
 import { absenceView, useTeamAbsences } from "../services/team-absences.js";
 import { Term } from "./Hint.jsx";
 import { useTabParam } from "../hooks/useTabParam.js";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { normalizeText, number } from "../services/format.js";
 import {
   competitionLabel,
@@ -116,7 +116,7 @@ function Record({ wins, draws, losses }) {
 /* ---------------------------------------------------------------- index */
 
 export function NationIndex() {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, lang, locale, formatDate, formatNumber } = useI18n();
   const nations = useNations(f.season);
   const research = useResearch();
@@ -318,7 +318,7 @@ function MatchDate({ date }) {
 }
 
 function MatchRow({ match, id, withScorers = false, ...rest }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { td, lang, locale } = useI18n();
   const side = sideOf(match, id);
   // International Results' scorers, only when the list is complete (§57).
@@ -427,7 +427,7 @@ function EloChart({ points, height, wide = false }) {
 }
 
 function PlayersTable({ nationId, players, limit }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { td, locale, formatNumber } = useI18n();
   // Injured or ill today (the side's own read): most likely not available. A club's suspension does not count here.
   const absences = absenceView(useTeamAbsences(nationId).value, { suspensions: false });
@@ -511,7 +511,7 @@ function medalWords(tone, count, td) {
 /* The nation's runs (mock-up validated 18 Nov 2026, proposal A): a row per competition with its own medals, a tile per
  * edition with a gauge when its stage is known. A tile opens the edition's available view, with the nation followed. */
 function Tournaments({ runs, nation }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { td, lang } = useI18n();
   return (
     <div className={s.tournaments}>
@@ -617,7 +617,7 @@ function Tournaments({ runs, nation }) {
 /** One match of the carousel: round and day, each side with its flag and goals, the winner in bold, the result
  * from the nation's side; the match's page when the base holds it. */
 function MatchTile({ match, id }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { td, lang, locale } = useI18n();
   const side = sideOf(match, id);
   const pens = match.homePenalties != null && match.awayPenalties != null;
@@ -802,7 +802,7 @@ function MatchCarousel({ nation }) {
 
 /** A nation's season, chosen in the head's bar: the page reads the nation in it (as a club's, § 86). */
 function NationSeasonSelect({ season }) {
-  const f = useFootball();
+  const f = useFootballData();
   const seasons = (f?.manifest?.seasons || []).map((item) => item.id);
   if (!seasons.length || !f.changeSeason) return null;
   return <SeasonSelect value={season || f.season} seasons={seasons} onChange={f.changeSeason} bare />;
@@ -1090,7 +1090,7 @@ function Matches({ nation }) {
 }
 
 export function NationProfile({ id }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { td } = useI18n();
   const nation = useNation(id, f.season);
   const [tab, setTab] = useTabParam("nationView", TAB_KEYS);

@@ -1,6 +1,6 @@
 "use client";
 import React from "react";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import useVisibleIntent from "../hooks/useVisibleIntent.js";
 import { ClubFacts } from "./ClubProfile.jsx";
 import ClubRanking from "./ClubRanking.jsx";
@@ -13,7 +13,7 @@ import { useI18n } from "../i18n/I18nProvider.jsx";
  * the competitions played (`competitions`, a node) above the UEFA ranking.
  */
 export default function ClubInformation({ dossier, squad = [], competitions = null }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { td } = useI18n();
   const [ref, visible] = useVisibleIntent(`${dossier.id}:${f.season}`);
   const matches = dossier.allRows.map((row) => row.match);

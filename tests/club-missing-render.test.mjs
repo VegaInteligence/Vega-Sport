@@ -72,7 +72,7 @@ const common = {
   "./BackLink.jsx": { __esModule: true, default: ({ href, label, prefix = "← ", onFallback, ...props }) => e("a", { href, ...props }, prefix, label) },
   "./Icon.jsx": { __esModule: true, default: () => null },
   "./CompetitionPicker.jsx": { CompetitionPicker: () => null },
-  "../hooks/FootballContext.jsx": { useFootball: () => ({ href: (url, params) => `${url}?${new URLSearchParams(params)}` }) },
+  "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: () => ({ href: (url, params) => `${url}?${new URLSearchParams(params)}` }) },
   "./Hint.jsx": { Hint: () => null, Term: ({ children }) => children },
   "../services/club-supported.js": supported,
   // The checked image resolver (the real module): Picture goes through it (FAILURE_MODES.md §22).
@@ -269,7 +269,7 @@ test("GH139-f/g: the next matches' chances from the club read, a match's own rea
   let summary;
   const read = await load("ClubScoutTabs.jsx", {
     ...tabStubs,
-    "../hooks/FootballContext.jsx": {
+    "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; },
       useFootball: () => ({ ...tabStubs["../hooks/FootballContext.jsx"].useFootball(), data: summary }),
     },
     "../services/forecasts.js": {

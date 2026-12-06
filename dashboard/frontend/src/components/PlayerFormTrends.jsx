@@ -11,7 +11,7 @@ import { matchGrade10 } from "../services/grades.js";
 import { Empty, Grade, Media, Skeleton } from "./UI.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { localizePositionBucket } from "../i18n/domain.js";
-import { formatLocalizedNumber } from "../i18n/details-client.js";
+import { formatLocalizedNumber } from "../i18n/formatters.js";
 import r from "./PlayerReplacements.module.css";
 import s from "./PlayerFormTrends.module.css";
 

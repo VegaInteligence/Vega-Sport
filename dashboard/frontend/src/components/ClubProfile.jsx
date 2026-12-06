@@ -9,7 +9,7 @@ import { normalizeText } from "../services/format.js";
 import StadiumDialog from "./StadiumDialog.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { localizePositionBucket } from "../i18n/domain.js";
-import { formatShortDate } from "../i18n/details-client.js";
+import { formatShortDate } from "../i18n/formatters.js";
 
 export function ClubFacts({ club, matches, more = [] }) {
   const { td, locale } = useI18n();

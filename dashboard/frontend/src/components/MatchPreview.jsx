@@ -5,7 +5,7 @@
  * pairs of the same height or alone on the row; a card without its data goes. */
 import React, { useMemo, useState } from "react";
 import Link from "next/link";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { Card, ClubCrest, Grade, PlayerAvatar, Segments, Skeleton } from "./UI.jsx";
 import { useMatchContext, seasonStatRows } from "./MatchContext.jsx";
 import { StatRows } from "./StatRows.jsx";
@@ -107,7 +107,7 @@ export function PreviewStrip({ match }) {
 }
 
 function Hero({ eyebrow, colour, picture, name, sub, figure, href, season, first = false }) {
-  const f = useFootball();
+  const f = useFootballData();
   const body = (
     <>
       <small className={s.eyebrow}>{eyebrow}</small>
@@ -487,7 +487,7 @@ function bestNotes(clubs) {
 }
 
 function NotesCard({ match, rows, absents, season }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td } = useI18n();
   const out = new Set(["home", "away"].flatMap((side) => (absents[side].view?.rows || []).map((a) => a.player.id)));
   return (
@@ -624,7 +624,7 @@ function StakesCard({ match, table }) {
 
 /** « Confrontations précédentes » (§ 81.8). */
 function MeetingsCard({ match, fixtures }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, locale } = useI18n();
   const ids = [match.home.id, match.away.id];
   const meetings = fixtures

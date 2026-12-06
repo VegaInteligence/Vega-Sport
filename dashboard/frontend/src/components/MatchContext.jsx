@@ -1,7 +1,7 @@
 "use client";
 import React from "react";
 import Link from "next/link";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { useResource } from "../services/resources.js";
 import {
   matchResourceKey,
@@ -117,7 +117,7 @@ function restDays(club, match) {
     : null;
 }
 function TeamForm({ club, match, side }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, lang, locale } = useI18n();
   const rest = restDays(club, match);
   return (
@@ -221,7 +221,7 @@ export function seasonStatRows(home, away) {
   ];
 }
 function Content({ match, value }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, locale } = useI18n();
   const rawHome = clubSummary(value.data, match.home.id, { before: match }),
     rawAway = clubSummary(value.data, match.away.id, { before: match });
@@ -335,7 +335,7 @@ function Content({ match, value }) {
 }
 /** The two clubs' season before the kick-off and their meetings: one read, shared by the preview's blocks (§ 81). */
 export function useMatchContext(match) {
-  const f = useFootball();
+  const f = useFootballData();
   return useResource(
     matchResourceKey(
       f.manifest || f.client,

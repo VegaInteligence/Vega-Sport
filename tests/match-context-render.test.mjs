@@ -23,7 +23,7 @@ const club = (id, name) => ({ id, name, matches: 0, wins: 0, draws: 0, losses: 0
 const stubs = {
   react: React,
   "next/link": { __esModule: true, default: ({ href, children, ...props }) => h("a", { href, ...props }, children) },
-  "../hooks/FootballContext.jsx": { useFootball: () => ({ manifest: {}, href: (p) => p }) },
+  "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: () => ({ manifest: {}, href: (p) => p }) },
   "../services/resources.js": { useResource: () => ({ value }) },
   "../services/match-resources.js": { matchResourceKey: () => "k", validateMatchPublication: () => {} },
   "../season_data.js": { loadSeason: async () => null },

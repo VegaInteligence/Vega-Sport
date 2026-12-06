@@ -11,7 +11,7 @@ import {
   archiveSeason,
   supportsBoundedArchive,
 } from "../services/catalog-client.js";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import useDebouncedValue from "../hooks/useDebouncedValue.js";
 import {
   archiveRows,
@@ -457,7 +457,7 @@ function SeasonList({
 }
 
 export default function Archive() {
-  const f = useFootball();
+  const f = useFootballData();
   const { t } = useI18n();
   const pathname = publicPathname(usePathname());
   const params = useSearchParams();

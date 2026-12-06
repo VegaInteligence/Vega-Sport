@@ -1,3 +1,4 @@
+import "../../../../../src/reports.css";
 import Page from "../../../../../src/views/ReportPage.jsx";
 import { localizedPageMetadata } from "../../../../../src/i18n/server.js";
 

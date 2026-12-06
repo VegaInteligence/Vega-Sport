@@ -1,6 +1,6 @@
 "use client";
 import React, { useId } from "react";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { usePlayerFaced } from "../services/player-faced.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { localizeFacedSummary } from "../i18n/details-client.js";
@@ -8,7 +8,7 @@ import s from "./PlayerScout.module.css";
 
 /** A goalkeeper's shots on target faced in the season, and the goals he kept out of them. */
 export default function PlayerFaced({ id, enabled = true }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { td, lang, locale } = useI18n();
   const heading = useId();
   const summary = localizeFacedSummary(

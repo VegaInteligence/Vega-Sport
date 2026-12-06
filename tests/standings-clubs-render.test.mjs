@@ -28,7 +28,7 @@ test("each standings team links to its matching profile or a source-backed fallb
     "../services/glossary.js": { explain: () => null },
     react: React,
     "next/link": { __esModule: true, default: Link },
-    "../hooks/FootballContext.jsx": {
+    "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; },
       useFootball: () => ({
         season: "2026/2027",
         manifest: { seasons: [{ id: "2026/2027" }] },

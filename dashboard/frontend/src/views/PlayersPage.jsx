@@ -12,7 +12,14 @@ import React, {
   useEffect,
 } from "react";
 import Layout from "../components/Layout.jsx";
-import { FootballContext, useFootball } from "../hooks/FootballContext.jsx";
+import {
+  FootballContext,
+  FootballDataContext,
+  FootballFilterContext,
+  useFootball,
+  useFootballData,
+  useFootballFilters,
+} from "../hooks/FootballContext.jsx";
 const PlayerSeasonProfile = lazy(
   () => import("../components/PlayerSeasonProfile.jsx"),
 );
@@ -73,6 +80,8 @@ export default function PlayersPage() {
   const profileView = params.get("playerView") || "overview";
   const directoryView = playerDirectoryView(params.get("playersView"));
   const f = useFootball(),
+    fData = useFootballData(),
+    fFilters = useFootballFilters(),
     [manualSort, setManualSort] = useState({
       key: "grade",
       direction: "desc",
@@ -361,24 +370,40 @@ export default function PlayersPage() {
     if (!id) return [];
     return contextRows.filter((row) => row.playerId === id);
   }, [id, contextRows]);
-  const displayContext = useMemo(() => {
-    const profileFilters = id ? { filters } : {};
-    if (!f.compactMode)
-      return id ? Object.assign(Object.create(f), profileFilters) : f;
-    const teams = [
+  const mergedTeams = useMemo(() => {
+    if (!f.compactMode) return null;
+    return [
       ...new Map(
         [
-          ...(f.data.teams || []),
+          ...(fData.data.teams || []),
           ...(directory.value?.data.teams || []),
           ...(cohort.value?.data.teams || []),
         ].map((team) => [team.id, team]),
       ).values(),
     ];
+  }, [f.compactMode, fData.data.teams, directory.value, cohort.value]);
+  const displayDataContext = useMemo(
+    () =>
+      mergedTeams
+        ? Object.assign(Object.create(fData), {
+            data: { ...fData.data, teams: mergedTeams },
+          })
+        : fData,
+    [fData, mergedTeams],
+  );
+  const displayFilterContext = useMemo(
+    () => (id ? Object.assign(Object.create(fFilters), { filters }) : fFilters),
+    [fFilters, id, filters],
+  );
+  const displayContext = useMemo(() => {
+    const profileFilters = id ? { filters } : {};
+    if (!mergedTeams)
+      return id ? Object.assign(Object.create(f), profileFilters) : f;
     return Object.assign(Object.create(f), {
       ...profileFilters,
-      data: { ...f.data, teams },
+      data: { ...f.data, teams: mergedTeams },
     });
-  }, [f, id, filters, directory.value, cohort.value]);
+  }, [f, id, filters, mergedTeams]);
   // Preserve old profile links while the dedicated route owns new match lists.
   if (id && profileView === "matches")
     return (
@@ -387,7 +412,9 @@ export default function PlayersPage() {
       </Suspense>
     );
   return (
-    <FootballContext.Provider value={displayContext}>
+    <FootballDataContext.Provider value={displayDataContext}>
+      <FootballFilterContext.Provider value={displayFilterContext}>
+        <FootballContext.Provider value={displayContext}>
       <Layout
         path="/joueurs/"
         title={t("nav.players")}
@@ -471,6 +498,8 @@ export default function PlayersPage() {
         )}
         <ResearchComparisonTray performanceComparison={Boolean(id)} />
       </Layout>
-    </FootballContext.Provider>
+        </FootballContext.Provider>
+      </FootballFilterContext.Provider>
+    </FootballDataContext.Provider>
   );
 }

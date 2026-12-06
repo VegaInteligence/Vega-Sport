@@ -13,7 +13,7 @@ import { ClubCrest, Empty, Media, Skeleton } from "./UI.jsx";
 import { useHoverBubble } from "./HoverCard.jsx";
 import PlayerRecent from "./PlayerRecent.jsx";
 import { AbsenceGlyph, AbsentRows } from "./Absences.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import useMatchPlayerStats from "../hooks/useMatchPlayerStats.js";
 import useMatchSection from "../hooks/useMatchSection.js";
 import { useMatchGrades } from "../services/match-grades.js";
@@ -25,7 +25,7 @@ import { number } from "../services/format.js";
 import { GRADE_HIGH, matchGrade10 } from "../services/grades.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { pluralKey } from "../i18n/engine.js";
-import { formatShortIsoDate } from "../i18n/details-client.js";
+import { formatShortIsoDate } from "../i18n/formatters.js";
 import s from "./MatchTabs.module.css";
 import o from "./MatchPlayerOpen.module.css";
 
@@ -381,7 +381,7 @@ function SideBench({ side, team, data, before, asOf, onOpen, hrefOf }) {
 }
 
 export default function MatchLineups({ match, before, now, live = null }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { td } = useI18n();
   const lineupsSeen = useRef(null);
   // Watched until both sides are official, from 90 min before the kick-off to 30 min after it.

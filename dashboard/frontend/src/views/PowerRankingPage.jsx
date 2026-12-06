@@ -8,7 +8,7 @@ import { Card, Media, Pager, Segments } from "../components/UI.jsx";
 import SeasonSelect from "../components/SeasonSelect.jsx";
 import SettingsPicker from "../components/SettingsPicker.jsx";
 import RankingSkeleton from "../components/RankingSkeleton.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { number } from "../services/format.js";
 import {
   PLAYERS_PER_PAGE,
@@ -97,7 +97,7 @@ function TopThree({ rows, label, children }) {
 }
 
 function PlayersTab({ season, role }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t } = useI18n();
   const [page, setPage] = useState(1);
   useEffect(() => setPage(1), [role]);
@@ -220,7 +220,7 @@ function PlayersTab({ season, role }) {
 }
 
 function ClubsTab({ season }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t } = useI18n();
   const resource = useClubRanking(season);
   // Effect 12: the table opens at the visitor's country's first club (scrolled to it, nothing added); never
@@ -303,7 +303,7 @@ function ClubsTab({ season }) {
 }
 
 export default function PowerRankingPage() {
-  const f = useFootball(),
+  const f = useFootballData(),
     { t } = useI18n(),
     seasons = f.manifest?.seasons || [];
   const [tab, setTab] = useUrlState("tab", "players", ["players", "clubs"]);

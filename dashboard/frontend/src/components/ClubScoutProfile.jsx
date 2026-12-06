@@ -8,7 +8,7 @@ import SeasonSelect from "./SeasonSelect.jsx";
 import { CompetitionPicker } from "./CompetitionPicker.jsx";
 import Link from "next/link";
 import Icon from "./Icon.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { Media, Segments, Skeleton } from "./UI.jsx";
 import { ResearchTabs } from "./ResearchUI.jsx";
 import { chartTokens, RadarChart } from "./PlayerScoutCharts.jsx";
@@ -167,7 +167,7 @@ export default function ClubScoutProfile({ clubId, backHref, club }) {
  * league's cohort. Without that read (another club's, or none), the whole skeleton.
  */
 function ClubEarly({ clubId, state, backHref }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { td } = useI18n();
   const club = useMemo(
     () => clubEarly(f.data, clubId, f.season),
@@ -195,7 +195,7 @@ function ClubEarly({ clubId, state, backHref }) {
 
 /** The club's season, chosen where the club is shown: the page reads the club in it. */
 function ClubSeasonSelect({ season, bare = false }) {
-  const f = useFootball();
+  const f = useFootballData();
   const seasons = (f?.manifest?.seasons || []).map((item) => item.id);
   if (!seasons.length || !f.changeSeason) return null;
   return (
@@ -498,7 +498,7 @@ function ComparisonPane({ leagueName, options, scope, level, current, onEurope, 
 
 /** Every club of the referential behind one indicator or phase index. */
 function ClubRankingDialog({ dossier, target, onClose }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, locale } = useI18n();
   const ref = dossier.referential;
   const mixed = Boolean(ref?.multi || ref?.inserted);
@@ -924,7 +924,7 @@ const neighbourMeta = (club, lang) =>
     .join(" · ");
 
 function Similar({ dossier, onCompare }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { td, lang } = useI18n();
   const leagues = useSeasonLeagues();
   const [league, setLeague] = useState(ALL_LEAGUES);

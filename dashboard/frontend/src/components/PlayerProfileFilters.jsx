@@ -4,7 +4,7 @@ import { useFootball } from "../hooks/FootballContext.jsx";
 import SeasonSelect from "./SeasonSelect.jsx";
 import Icon from "./Icon.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
-import { formatShortIsoDate } from "../i18n/details-client.js";
+import { formatShortIsoDate } from "../i18n/formatters.js";
 import styles from "./PlayerProfileFilters.module.css";
 
 /** The player's one bar of choices: season, period (a button that opens the two

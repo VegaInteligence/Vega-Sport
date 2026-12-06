@@ -6,7 +6,7 @@ import { useRouter } from "next/navigation";
 import HomeCountryMenu from "./HomeCountryMenu.jsx";
 import { FollowedCompetitionsPicker } from "./CompetitionPicker.jsx";
 import { useAccount } from "../hooks/useAccount.js";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData, useFootballFilters } from "../hooks/FootballContext.jsx";
 import { accountSyncOn } from "../services/account-switch.js";
 import { authClient } from "../services/auth-client.js";
 import { eraseAccount, exportAccount, signOut } from "../services/account-state.js";
@@ -103,7 +103,7 @@ export function useAccountPage() {
   const { t } = useI18n();
   const account = useAccount();
   const router = useRouter();
-  const f = useFootball();
+  const f = useFootballData();
   const sync = accountSyncOn();
   const [leaving, setLeaving] = useState(false);
   const [unsaved, setUnsaved] = useState(false);
@@ -249,9 +249,17 @@ export function CountryChoice({ page }) {
 /** The home page's competitions' picker, opened from a plain word. */
 export function CompetitionsChoice({ page, children }) {
   const { t } = useI18n();
+  const flt = useFootballFilters();
+  const f = useMemo(
+    () =>
+      page.f?.filters
+        ? page.f
+        : { ...page.f, filters: flt?.filters, setFilters: flt?.setFilters },
+    [page.f, flt?.filters, flt?.setFilters],
+  );
   return (
     <FollowedCompetitionsPicker
-      f={page.f}
+      f={f}
       trigger={{
         className: "account-link",
         text: children ?? t("account.edit"),

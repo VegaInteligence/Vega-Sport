@@ -4,7 +4,7 @@ import Icon from "./Icon.jsx";
 import SelectPill from "./SelectPill.jsx";
 import { Empty, Pager, Skeleton } from "./UI.jsx";
 import { MatchLink } from "./MatchLink.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import useLiveScores from "../hooks/useLiveScores.js";
 import { json, useResource } from "../services/resources.js";
 import { isLiveWindow, isProvisionalFallbackWindow } from "../services/live-client.js";
@@ -63,7 +63,7 @@ export default function MatchdaySchedule({
   initialStatus = "finished",
   initialRounds = null,
 }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, locale } = useI18n();
   const [now, setNow] = useState(() => Date.now());
   const [selection, setSelection] = useState(null);

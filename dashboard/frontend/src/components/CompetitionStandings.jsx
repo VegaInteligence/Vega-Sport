@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo } from "react";
 import Link from "next/link";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { Empty, Media, Skeleton } from "./UI.jsx";
 import { PhoneFoldToggle, usePhoneFold } from "./PhoneFold.jsx";
 import NationalFlag from "./NationalFlag.jsx";
@@ -73,7 +73,7 @@ function useFollowedClubs() {
  * performance spots of the season itself.
  */
 export function useEuropeanPlaces(competition, season) {
-  const f = useFootball();
+  const f = useFootballData();
   const year = seasonStartYear(season),
     country = competitionCountry(competition),
     top = isTopFlight(competition, f.allCatalog || f.catalog || []),
@@ -172,7 +172,7 @@ function ResultStandings({
   competition,
   season,
 }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, formatDate } = useI18n();
   const table = useMemo(() => standingsFromFixtures(matches), [matches]);
   const followed = useFollowedClubs();
@@ -302,7 +302,7 @@ function SportscoreTable({
   cup,
   derived = false,
 }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t } = useI18n();
   const followed = useFollowedClubs();
   // European places only apply to a single league table.
@@ -464,7 +464,7 @@ export default function CompetitionStandings({
   // else the one the base computes from the results), before any fixture is loaded.
   served = false,
 }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t } = useI18n();
   const latest = competition?.seasons?.[0];
   const current = Boolean(latest) && String(latest) === String(season);

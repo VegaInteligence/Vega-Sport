@@ -9,7 +9,7 @@ import { Media } from "../components/UI.jsx";
 import { Term } from "../components/Hint.jsx";
 import SeasonSelect from "../components/SeasonSelect.jsx";
 import RankingSkeleton from "../components/RankingSkeleton.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import useFavourites from "../hooks/useFavourites.js";
 import { number } from "../services/format.js";
 import { useBallonDorRanking, useBreakouts } from "../services/ballon-dor.js";
@@ -64,7 +64,7 @@ function Avatar({ entry, className, priority = false }) {
 
 // The ranking's players and clubs open their own pages, on the ranking's season.
 function useEntryLinks(entry) {
-  const f = useFootball();
+  const f = useFootballData();
   return {
     player: entry?.playerId && f.href("/joueurs/", { id: entry.playerId }),
     club: entry?.teamId && f.href("/clubs/", { id: entry.teamId }),
@@ -273,7 +273,7 @@ function Breakouts({ season }) {
 }
 
 export default function PlayerRankingPage() {
-  const f = useFootball(),
+  const f = useFootballData(),
     { t } = useI18n(),
     seasons = f.manifest?.seasons || [],
     ranking = useBallonDorRanking(f.season);

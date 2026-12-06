@@ -8,7 +8,7 @@ import { Card, Empty, Media, Segments, Skeleton } from "./UI.jsx";
 import { Term } from "./Hint.jsx";
 import SelectPill from "./SelectPill.jsx";
 import { useHoverBubble } from "./HoverCard.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import useMatchSection from "../hooks/useMatchSection.js";
 import { playerRows, styleGroups } from "../services/match-tabs.js";
 import { number } from "../services/format.js";
@@ -447,7 +447,7 @@ function Zones({ match, heat }) {
 /* -------------------------------------------------------------- page */
 
 export default function MatchAnalyses({ match }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { td } = useI18n();
   const advanced = useMatchSection(match, "advanced");
   const advancedPlayers = useMatchSection(match, "advanced/players");

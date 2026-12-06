@@ -9,7 +9,7 @@ import Layout from "../components/Layout.jsx";
 import { useCompetitionOptionGroups } from "../components/CompetitionOptions.jsx";
 import SelectPill from "../components/SelectPill.jsx";
 import CompetitionSkeleton from "../components/CompetitionSkeleton.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { Card, Segments, Empty } from "../components/UI.jsx";
 import { useResource } from "../services/resources.js";
 import {
@@ -158,7 +158,7 @@ function availableView(id, edition, view) {
 }
 
 export default function CompetitionsPage() {
-  const f = useFootball();
+  const f = useFootballData();
   const { t } = useI18n();
   const research = useResearch(),
     favourites = useFavourites();

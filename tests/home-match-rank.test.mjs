@@ -54,7 +54,7 @@ const { MatchOfTheWeek } = await compile("components/HomeMatchday.jsx", {
   "./NationalFlag.jsx": { __esModule: true, default: () => null },
   "../services/national-flags.js": { nationalTeamLabel: (name) => name },
   "./Hint.jsx": { Term: ({ children }) => children },
-  "../hooks/FootballContext.jsx": { useFootball: () => ({ href: (p, q = {}) => p + "?" + new URLSearchParams(q) }) },
+  "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: () => ({ href: (p, q = {}) => p + "?" + new URLSearchParams(q) }) },
   "../hooks/useCrestColours.js": { __esModule: true, default: () => ({}) },
   "../hooks/useLiveMatch.js": { __esModule: true, default: () => null },
   "../services/match-live.js": await src("services/match-live.js"),

@@ -5,7 +5,7 @@
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import React, { useEffect, useId, useMemo, useState } from "react";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData, useFootballFilters } from "../hooks/FootballContext.jsx";
 import { searchIdentities } from "../services/global-search-client.js";
 import {
   AGE_FILTERS,
@@ -520,12 +520,14 @@ function ProfileRadar({ reference, candidate }) {
  *  comparison and it opens; pressed again, the candidate leaves it (the reference stays). */
 function CompareWithReference({ reference, candidate, season }) {
   const research = useResearch(),
-    f = useFootball(),
+    f = useFootballData(),
+    flt = useFootballFilters(),
     { t, td } = useI18n();
+  const selectionCtx = { season: f.season, focus: f.focus, filters: flt.filters };
   const entry = (p) =>
     playerSelection(
       { id: p.id, name: p.name, imageUrl: p.image_url },
-      f,
+      selectionCtx,
       season,
     );
   const ref = entry(reference),
@@ -570,7 +572,7 @@ function CompareWithReference({ reference, candidate, season }) {
 }
 
 function Comparison({ reference, candidate, season, inline = false }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { td, locale } = useI18n();
   const [part, setPart] = useState("role");
   const fit = candidate.fit || {
@@ -691,7 +693,7 @@ function Comparison({ reference, candidate, season, inline = false }) {
 }
 
 export default function PlayerReplacements({ fallback }) {
-  const f = useFootball(),
+  const f = useFootballData(),
     { t, td, locale } = useI18n(),
     params = useSearchParams();
   const referenceId =

@@ -20,7 +20,7 @@ import { useCupProjectionState } from "../services/cup-projection.js";
 import MatchForecastBar from "./MatchForecastBar.jsx";
 import { Term } from "./Hint.jsx";
 import EditionHeader, { FollowedTeam, useEditionPage } from "./EditionHeader.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { useWorldCupIndex, withWorldCupKeys } from "../services/worldcup-matches.js";
 import { nationalTeamLabel, sameNationalTeam } from "../services/national-flags.js";
 import { trophyArt } from "../services/trophy-art.js";
@@ -229,7 +229,7 @@ export default function CupCompetition({ competition, initialSeason, name = comp
   const imageUrl = editionArtworkUrl(competition.id, competition.imageUrl, artwork);
   // An archived World Cup's matches open their page (the Fjelstul World Cup Database): the edition's index gives each
   // its key; without it (a failed read, an edition it does not hold) the matches stay as they are.
-  const f = useFootball();
+  const f = useFootballData();
   const archivedWorldCup = competition.sourceKey === "world-cup-history";
   const pages = useWorldCupIndex(String(season), archivedWorldCup);
   const hrefForMatch = (key) => cupMatchHref(f?.href, key, { archivedWorldCup });

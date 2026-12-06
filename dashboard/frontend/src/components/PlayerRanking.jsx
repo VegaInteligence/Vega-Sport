@@ -2,7 +2,7 @@
 /* Player side of the comparison: the club-level filter of the position
  * cohort and the full ranking behind one indicator. */
 import React from "react";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { seasonMetric } from "../services/season-player.js";
 import { SCOUT_METRICS } from "../services/scouting.js";
 import { percentile } from "../services/player-profile.js";
@@ -80,7 +80,7 @@ export function PlayerLevelStatus({ level, state, peers, team }) {
 
 /** Every eligible peer behind one indicator, per 90 minutes. */
 export function PlayerRankingDialog({ profile, cohorts, metricKey, onClose }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, locale } = useI18n();
   const definition = SCOUT_METRICS[metricKey];
   const cohort = cohorts.groups.get(profile.role?.group);

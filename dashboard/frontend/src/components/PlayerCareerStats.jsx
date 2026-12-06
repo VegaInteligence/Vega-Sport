@@ -4,7 +4,7 @@ import React, { useMemo } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { playerCompetitionHref } from "../services/player-competition-navigation.js";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import useVisibleIntent from "../hooks/useVisibleIntent.js";
 import { currentPlayerSeason } from "../services/actor-reads.js";
 import {
@@ -190,7 +190,7 @@ export default function PlayerCareerStats({
   season,
   overview = false,
 }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { td } = useI18n();
   const params = useSearchParams();
   const [sectionRef, visible] = useVisibleIntent(

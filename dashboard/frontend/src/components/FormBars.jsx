@@ -1,7 +1,7 @@
 "use client";
 import Link from "next/link";
 import React, { useEffect, useRef, useState } from "react";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { Media } from "./UI.jsx";
 import { gradeTone, matchGrade10 } from "../services/grades.js";
 import s from "./FormBars.module.css";
@@ -95,7 +95,7 @@ function curve(points) {
 }
 
 export default function FormBars({ items, average, ariaLabel }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, locale } = useI18n();
   const [ref, width] = useWidth(1000);
   const [active, setActive] = useState(null);

@@ -1,4 +1,5 @@
 import "../../../../../../../src/research.css";
+import "../../../../../../../src/club-profile.css";
 import Page from "../../../../../../../src/views/ClubsPage.jsx";
 import {
   buildStaticEntityMetadata,

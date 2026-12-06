@@ -2,7 +2,7 @@
 import React, { useMemo } from "react";
 import { AsyncState } from "./UI.jsx";
 import KnockoutBracket from "./KnockoutBracket.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { json, useResource } from "../services/resources.js";
 import { cupWorkerSnapshot } from "../services/cup-worker-client.js";
 import { WORLD_CUP_ID } from "../services/cup-catalog.js";
@@ -12,7 +12,7 @@ import { FEATURED_EUROPE_IDS } from "../services/competition-selector.js";
 import { sameNationalTeam } from "../services/national-flags.js";
 
 export default function NativeKnockoutBracket({ competition, season, matches, rounds, highlight = "", trophy = null }) {
-  const f = useFootball();
+  const f = useFootballData();
   const worldCup = competition.id === WORLD_CUP_ID;
   const resource = useResource("knockout:" + competition.id + ":" + season, async () => {
     if (worldCup) {

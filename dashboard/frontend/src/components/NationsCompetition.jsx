@@ -6,7 +6,7 @@ import EditionHeader, { useEditionPage } from "./EditionHeader.jsx";
 import { CupMatchList } from "./CupCompetition.jsx";
 import KnockoutBracket from "./KnockoutBracket.jsx";
 import { useResource } from "../services/resources.js";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { cupMatchHref } from "../services/cup-matches.js";
 import { cupWorkerSnapshot } from "../services/cup-worker-client.js";
 import { nationsStandings } from "../services/nations-standings.js";
@@ -82,7 +82,7 @@ function Projection({ projection, league }) {
   </>;
 }
 export default function NationsCompetition({ competition }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td } = useI18n();
   const hrefForMatch = (key) => cupMatchHref(f?.href, key);
   const titled = useEditionPage();

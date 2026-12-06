@@ -48,44 +48,44 @@ export default function PlayerWorkspace({
         role="tabpanel"
         aria-label={items.find(([key]) => key === view)[1]}
       >
-        <Suspense
-          fallback={
-            <Skeleton data-page-loading="" label={t("players.loadingAnalysis")} />
-          }
-        >
-          {resource?.loading ? (
-            <Skeleton
-              data-page-loading=""
-              kind={view === "table" ? "table" : "block"}
-              lines={view === "table" ? 10 : 4}
-              label={view === "table" ? t("players.loadingPlayers") : t("players.loadingCohort")}
-            />
-          ) : resource?.error ? (
-            <div role="alert">
-              {resource.error}{" "}
-              <button onClick={resource.retry}>{t("errors.retry")}</button>
-            </div>
-          ) : (
-            <>
-              {resource?.refreshing && (
-                <p className="notice" role="status">
-                  {t("players.refreshingPlayers")}
-                </p>
-              )}
-              {resource?.refreshError && (
-                <p className="notice notice-warning" role="status">
-                  {t("ui.lastPublicationShown")}{" "}
-                  <button onClick={resource.retry}>{t("errors.retry")}</button>
-                </p>
-              )}
-              {view === "table" && <PlayerDirectory {...props} />}
-              {view === "replace" && (
+        {resource?.loading ? (
+          <Skeleton
+            data-page-loading=""
+            kind={view === "table" ? "table" : "block"}
+            lines={view === "table" ? 10 : 4}
+            label={view === "table" ? t("players.loadingPlayers") : t("players.loadingCohort")}
+          />
+        ) : resource?.error ? (
+          <div role="alert">
+            {resource.error}{" "}
+            <button onClick={resource.retry}>{t("errors.retry")}</button>
+          </div>
+        ) : (
+          <>
+            {resource?.refreshing && (
+              <p className="notice" role="status">
+                {t("players.refreshingPlayers")}
+              </p>
+            )}
+            {resource?.refreshError && (
+              <p className="notice notice-warning" role="status">
+                {t("ui.lastPublicationShown")}{" "}
+                <button onClick={resource.retry}>{t("errors.retry")}</button>
+              </p>
+            )}
+            {view === "table" && <PlayerDirectory {...props} />}
+            {view === "replace" && (
+              <Suspense
+                fallback={
+                  <Skeleton data-page-loading="" label={t("players.loadingAnalysis")} />
+                }
+              >
                 <PlayerReplacements fallback={props.rows?.[0]} />
-              )}
-              {view === "lists" && <ResearchLists kind="players" />}
-            </>
-          )}
-        </Suspense>
+              </Suspense>
+            )}
+            {view === "lists" && <ResearchLists kind="players" />}
+          </>
+        )}
       </div>
     </>
   );

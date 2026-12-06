@@ -1,17 +1,17 @@
 "use client";
 import React, { useId } from "react";
 import Link from "next/link";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { neighbourRows, usePlayerNeighbours } from "../services/player-neighbours.js";
 import { Media } from "./UI.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { localizePositionBucket } from "../i18n/domain.js";
-import { formatLocalizedNumber } from "../i18n/details-client.js";
+import { formatLocalizedNumber } from "../i18n/formatters.js";
 import s from "./PlayerScout.module.css";
 
 /** The players whose season reads the most like this one's, on every statistic at once. */
 export default function PlayerNeighbours({ id }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, locale } = useI18n();
   const heading = useId();
   const answer = usePlayerNeighbours(f.season, id);

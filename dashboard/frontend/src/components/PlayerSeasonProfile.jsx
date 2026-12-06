@@ -15,7 +15,7 @@ import React, {
 } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import useActorRead from "../hooks/useActorRead.js";
 import useVisibleIntent from "../hooks/useVisibleIntent.js";
 import { actorReadParams } from "../services/actor-reads.js";
@@ -326,7 +326,7 @@ export default function PlayerSeasonProfile({
   onCohortHints,
   radarComparison,
 }) {
-  const f = useFootball(),
+  const f = useFootballData(),
     { t, td, locale } = useI18n(),
     params = useSearchParams();
   const tabs = useMemo(

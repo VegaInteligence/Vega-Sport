@@ -1,6 +1,6 @@
 "use client";
 import React, { useId } from "react";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import { number } from "../services/format.js";
 import { ACTION_MIN_MINUTES, actionRows, usePlayerActions } from "../services/player-actions.js";
 import { PercentileBadge, PercentileBar } from "./PlayerScoutCharts.jsx";
@@ -8,12 +8,12 @@ import { Hint } from "./Hint.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { formatOrdinal, pluralKey } from "../i18n/engine.js";
 import { localizePositionBucket } from "../i18n/domain.js";
-import { formatLocalizedNumber } from "../i18n/details-client.js";
+import { formatLocalizedNumber } from "../i18n/formatters.js";
 import s from "./PlayerScout.module.css";
 
 /** The source's action values of the player's league season, among the players of his role there. */
 export default function PlayerActionValues({ id }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, lang, locale } = useI18n();
   const heading = useId();
   const table = actionRows(usePlayerActions(f.season, id));

@@ -6,7 +6,7 @@ import { CompetitionPicker } from "./CompetitionPicker.jsx";
  * chosen club. Clubs and players come from the published compact reads. */
 import React, { useMemo, useState } from "react";
 import Link from "next/link";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import useCompactRead from "../hooks/useCompactRead.js";
 import { compactGeneration } from "../services/compact-reads.js";
 import { isExplicitPublication } from "../services/publication-change.js";
@@ -59,7 +59,7 @@ function Crests({ clubs, selected, onSelect, describe, dashed }) {
 }
 
 function ClubDepth({ club, result, profile }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, lang, locale } = useI18n();
   const value = result.own.value;
   const rows = [
@@ -153,7 +153,7 @@ function ClubDepth({ club, result, profile }) {
 }
 
 export default function PlayerProjection({ profile, profiles, team, ready }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t, td, locale } = useI18n();
   const leagues = useMemo(
     () => projectionLeagues(f.manifest, f.season),

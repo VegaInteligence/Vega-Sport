@@ -35,7 +35,7 @@ test("competition overview renders linked fixtures, results, scores and empty st
     "react": React,
     "next/link": { __esModule: true, default: Link },
     "./UI.jsx": { Card, Media: () => null },
-    "../hooks/FootballContext.jsx": { useFootball: () => ({ href: (url, params) => url + "?" + new URLSearchParams(params) }) },
+    "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: () => ({ href: (url, params) => url + "?" + new URLSearchParams(params) }) },
     "../services/format.js": { date: (value) => value.slice(0, 10) },
     "../services/fixtures.js": fixtures,
     "../services/competition-highlights.js": highlights,

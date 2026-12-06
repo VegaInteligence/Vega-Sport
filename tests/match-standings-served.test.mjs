@@ -61,7 +61,7 @@ async function standings(table, reads, source = "SportScore") {
     "../services/glossary.js": { explain: () => null },
     react: React,
     "next/link": { __esModule: true, default: ({ href, children, ...props }) => e("a", { href, ...props }, children) },
-    "../hooks/FootballContext.jsx": { useFootball: football },
+    "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: football },
     "./UI.jsx": { Empty: ({ children }) => e("div", { "data-empty": "" }, children), Media: () => null, Skeleton: ({ label }) => e("div", { role: "status" }, label) },
     "./NationalFlag.jsx": { __esModule: true, default: () => null },
     "./PhoneFold.jsx": { usePhoneFold: () => ({ fold: {}, toggle: {} }), PhoneFoldToggle: () => null },
@@ -168,7 +168,7 @@ test("a match page asks for the served table and does not load the season's fixt
   const MatchStandings = (
     await load("dashboard/frontend/src/components/MatchStandings.jsx", {
       react: React,
-      "../hooks/FootballContext.jsx": { useFootball: football },
+      "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; }, useFootball: football },
       "../services/resources.js": {
         useResource: (key, loader, enabled = true) => {
           resources.push({ key, enabled });

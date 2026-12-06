@@ -283,7 +283,7 @@ async function archiveFixture({
         },
       }),
     },
-    "../hooks/FootballContext.jsx": {
+    "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; },
       useFootball: () => ({
         manifest: {
           publicationVersion: "42",

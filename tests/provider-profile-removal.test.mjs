@@ -73,7 +73,7 @@ test("lineups open the site's player profile and do not offer a provider profile
         e("a", { href, ...props }, children),
     },
     "./UI.jsx": UI,
-    "../hooks/FootballContext.jsx": {
+    "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; },
       useFootball: () => ({
         href: (url, params) => url + "?season=2026%2F2027&id=" + params.id,
       }),
@@ -187,7 +187,7 @@ test("match data keeps its analyses and omits the raw provider match profile", a
       default: ({ children }) => e("a", null, children),
     },
     "./UI.jsx": UI,
-    "../hooks/FootballContext.jsx": {
+    "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; },
       useFootball: () => ({
         configured: false,
         statusKnown: true,

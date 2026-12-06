@@ -17,7 +17,12 @@ import ClubSkeleton from "../components/ClubSkeleton.jsx";
 import { CompetitionPicker } from "../components/CompetitionPicker.jsx";
 import SeasonSelect from "../components/SeasonSelect.jsx";
 import SelectPill from "../components/SelectPill.jsx";
-import { FootballContext, useFootball } from "../hooks/FootballContext.jsx";
+import {
+  FootballContext,
+  FootballDataContext,
+  useFootball,
+  useFootballData,
+} from "../hooks/FootballContext.jsx";
 import { Media, Pager, Empty, Skeleton } from "../components/UI.jsx";
 const ClubScoutProfile = lazy(
   () => import("../components/ClubScoutProfile.jsx"),
@@ -28,10 +33,12 @@ import usePreselect, { isPreselectCleared } from "../hooks/usePreselect.js";
 import { clubsCountry } from "../services/preference-effects.js";
 import { fixtureClub } from "../services/club-fixtures.js";
 import { useResource } from "../services/resources.js";
+import { useResourceBootstrap } from "../services/resource-bootstrap.js";
 import useCompactRead from "../hooks/useCompactRead.js";
 import useDebouncedValue from "../hooks/useDebouncedValue.js";
 import {
   compactGeneration,
+  compactQuery,
   compactScope,
   directoryScopeIds,
 } from "../services/compact-reads.js";
@@ -72,8 +79,34 @@ function ClubsViewSwitch({ saved = false, savedFirst = false, href }) {
   );
 }
 
+function ClubProfileScope({ profileData, children }) {
+  const dataCtx = useFootballData();
+  const fullCtx = useFootball();
+  const nextData = useMemo(
+    () =>
+      profileData === dataCtx.data
+        ? dataCtx
+        : Object.assign(Object.create(dataCtx), { data: profileData }),
+    [dataCtx, profileData],
+  );
+  const nextFull = useMemo(
+    () =>
+      profileData === fullCtx.data
+        ? fullCtx
+        : Object.assign(Object.create(fullCtx), { data: profileData }),
+    [fullCtx, profileData],
+  );
+  return (
+    <FootballDataContext.Provider value={nextData}>
+      <FootballContext.Provider value={nextFull}>
+        {children}
+      </FootballContext.Provider>
+    </FootballDataContext.Provider>
+  );
+}
+
 export default function ClubsPage() {
-  const f = useFootball(),
+  const f = useFootballData(),
     { lang, locale, t } = useI18n(),
     [query, setQuery] = useState(""),
     [competitionId, setCompetitionId] = useState("all"),
@@ -129,21 +162,27 @@ export default function ClubsPage() {
       !isExplicitPublication(generation) &&
       f.manifest?.capabilities?.versionedReads?.clubs === true,
     preselectionReady = f.preferencesReady !== false,
+    bootstrap = useResourceBootstrap(),
+    clubsParams = {
+      season: f.season,
+      leagues: compactScope(directoryScopeIds(f.manifest, f.season, f.focus)),
+      generation,
+      ...(versionedClubs ? { versioned: 1 } : {}),
+      q: remoteQuery,
+      country: country === "all" ? undefined : country,
+      competition: competitionId === "all" ? undefined : competitionId,
+      page: paging.key === remoteKey ? paging.page : 1,
+      limit: DIRECTORY_PAGE_SIZE,
+    },
+    hasBootstrappedDirectory = Boolean(
+      bootstrap?.resources &&
+        Object.hasOwn(bootstrap.resources, `compact:clubs:${compactQuery(clubsParams)}:`),
+    ),
     directory = useCompactRead(
       "clubs",
+      clubsParams,
       {
-        season: f.season,
-        leagues: compactScope(directoryScopeIds(f.manifest, f.season, f.focus)),
-        generation,
-        ...(versionedClubs ? { versioned: 1 } : {}),
-        q: remoteQuery,
-        country: country === "all" ? undefined : country,
-        competition: competitionId === "all" ? undefined : competitionId,
-        page: paging.key === remoteKey ? paging.page : 1,
-        limit: DIRECTORY_PAGE_SIZE,
-      },
-      {
-        enabled: f.compactMode && directoryView && preselectionReady,
+        enabled: f.compactMode && directoryView && (preselectionReady || hasBootstrappedDirectory),
         refreshManifest: f.refreshManifest,
       },
     );
@@ -299,13 +338,6 @@ export default function ClubsPage() {
         : f.data,
     [f.data, extraFixtures],
   );
-  const profileContext = useMemo(
-    () =>
-      profileData === f.data
-        ? f
-        : Object.assign(Object.create(f), { data: profileData }),
-    [f, profileData],
-  );
   const visible = useMemo(
       () =>
         remoteDirectory
@@ -355,7 +387,7 @@ export default function ClubsPage() {
     >
       {selected ? (
         <>
-          <FootballContext.Provider value={profileContext}>
+          <ClubProfileScope profileData={profileData}>
             <Suspense
               fallback={<ClubSkeleton label={t("clubs.loadingProfile")} />}
             >
@@ -366,7 +398,7 @@ export default function ClubsPage() {
                 backHref={f.href("/clubs/", { clubView: "", clubScope: "", vs: "" })}
               />
             </Suspense>
-          </FootballContext.Provider>
+          </ClubProfileScope>
         </>
       ) : fromStandings ? (
         loadFixtures && additional.loading ? (

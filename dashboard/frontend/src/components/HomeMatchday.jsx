@@ -7,7 +7,7 @@ import { Media } from "./UI.jsx";
 import NationalFlag from "./NationalFlag.jsx";
 import { nationalTeamLabel } from "../services/national-flags.js";
 import { Term } from "./Hint.jsx";
-import { useFootball } from "../hooks/FootballContext.jsx";
+import { useFootballData } from "../hooks/FootballContext.jsx";
 import useCrestColours from "../hooks/useCrestColours.js";
 import useLiveMatch from "../hooks/useLiveMatch.js";
 import { json, useResource } from "../services/resources.js";
@@ -99,7 +99,7 @@ export function HomeTicker({
   upcoming = null,
   now,
 }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { lang, t } = useI18n();
   const ref = useRef(null);
   const { days, anchor, ahead } = scoreboardTicker(
@@ -341,7 +341,7 @@ function ComingTick({ match: m, competitions, f, anchor, now }) {
 
 /** A national teams' result: the flags, the French names, the tournament; no expected goals. */
 function NationalTick({ match: m }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t } = useI18n();
   return (
     <div className="home-tick">
@@ -660,7 +660,7 @@ function XgRace({ match, timeline, active, onActive }) {
 
 /** Every shot on one pitch; hover for the shooter and the chance, click for his match card. */
 function ShotMap({ match, active, onActive }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t } = useI18n();
   const points = shotMapPoints(match);
   const shown = points.find((s) => s.id && s.id === active);
@@ -807,7 +807,7 @@ export function MatchOfTheWeek({
   bestPlayer,
   period,
 }) {
-  const f = useFootball(),
+  const f = useFootballData(),
     { lang, t } = useI18n(),
     h = match.home,
     a = match.away;
@@ -1041,7 +1041,7 @@ export function MatchOfTheWeek({
 }
 
 export function NumberOfTheWeek({ win, competition, period }) {
-  const f = useFootball();
+  const f = useFootballData();
   const { t } = useI18n();
   if (!win) return null;
   const m = win.match;

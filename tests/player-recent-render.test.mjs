@@ -25,7 +25,7 @@ let state = { loading: true }, asked = null;
 const stubs = {
   react: React,
   "next/link": { __esModule: true, default: ({ href, children, ...props }) => h("a", { href, ...props }, children) },
-  "../hooks/FootballContext.jsx": {
+  "../hooks/FootballContext.jsx": { get useFootballData() { return this.useFootball; }, get useFootballFilters() { return this.useFootball; },
     useFootball: () => ({ manifest: { publicationVersion: "g1" }, href: (page, q) => `${page}?${new URLSearchParams(q)}` }),
   },
   "../services/resources.js": { useResource: (key, loader, enabled) => ((asked = { key, enabled }), state) },
