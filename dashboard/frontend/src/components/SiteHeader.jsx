@@ -11,15 +11,18 @@ import { SECTIONS } from "./navigation.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { usePhoneTab } from "../hooks/usePhoneTab.js";
 import { TAB_ROOTS } from "../services/tab-memory.js";
-import { goBack, previousPage } from "../services/back-navigation.js";
+import { goBack, pageIdentity, previousPage } from "../services/back-navigation.js";
 
 const PHONE = "(max-width: 640px)";
-/* The pages of the site this document has shown, in order (for browsers without the Navigation API). */
+/* The distinct pages of the site this document has shown, in order (for browsers without the Navigation API).
+ * Keyed by pageIdentity (path + item params id/m/cdm), so history.replaceState tab/filter updates on the same
+ * page never fabricate a back-history entry (PR #435 Codex P2). */
 const trail = [];
 function stepTrail(url) {
-  if (trail[trail.length - 1] === url) return;
-  if (trail[trail.length - 2] === url) trail.pop();
-  else trail.push(url);
+  const page = pageIdentity(url);
+  if (trail[trail.length - 1] === page) return;
+  if (trail[trail.length - 2] === page) trail.pop();
+  else trail.push(page);
 }
 /* Page names as back-navigation.js keeps them (the French titles of shared/pages.json). */
 const TITLE_KEYS = {

@@ -19,15 +19,25 @@
 //  M6  Minimise: scrolled down past 140 px, the bar shrinks to its current tab (only one tab shown,
 //      the bar 90 px wide at most); scrolled back up, the five tabs again. A tap on the shrunken bar
 //      expands it without leaving the page.
+//  M6b Keyboard access when minimised (PR #435 Codex P2): hidden inactive tabs are removed from the tab
+//      order (tabIndex = -1) while minimised; focusing the active tab expands the bar (all 5 tabs visible
+//      and tabbable) so keyboard users never encounter invisible links or swallowed Enter presses.
 //  M7  Memory: on /joueurs/ open a player (URL with ?id=p_…); tap Accueil (/), then Joueurs: the same
 //      player page opens again; a tap on Joueurs, the current tab, then opens /joueurs/ itself. A detail
 //      page opened from a tab stays in that tab: a match opened from the home page keeps Accueil current.
+//  M7b External deep link ownership (PR #435 Codex P2): after visiting Home (/), opening a player deep link
+//      directly in the same browser tab (fresh document navigation, empty referrer) assigns that player to
+//      Joueurs (not Accueil) and keeps Home's remembered URL at /.
 //  M8  The top bar on a tab's root (home): the logo shown, no back button; a search button named
 //      « Rechercher un joueur, un club ou une compétition » (44 px at least) opens the search dialog with
 //      its field focused; Escape closes it; no calendar button in the top bar.
 //  M9  The top bar on a detail page (a player): a back button (44 px at least, named « Retour … »), no
 //      logo; scrolled until the page's h1 is under the bar, the bar shows that h1's text as its title;
 //      the back button returns to the page before.
+//  M9c Back button without Navigation API after replaceState (PR #435 Codex P2): with window.navigation
+//      absent, opening a player detail directly and switching its analysis tab (history.replaceState) does
+//      not create a fake back entry; tapping TopBarBack opens the fallback (/joueurs/) instead of leaving
+//      the site or doing nothing.
 //  M10 Segments: /clubs/ shows the section's pages Clubs · Nations as segments, Clubs current, each label
 //      whole and at the phone's pill height (30 px, the density validated on 6 Dec 2026, mobile-density.e2e.mjs
 //      D3); a tap on Nations opens /nations/ (Nations current) and Équipes stays the current tab.
@@ -334,6 +344,42 @@ try {
       !tapped.mini && pathOf(phone) === beforeTap,
   );
 
+  // M6b: keyboard access while minimised (PR #435 Codex P2).
+  await scrollTo(phone, 0);
+  await scrollTo(phone, Math.min(700, tall));
+  const kbMini = await phone.evaluate(() => {
+    const nav = document.querySelector("nav.tabbar");
+    const items = [...(nav?.querySelectorAll("a.tabbar-item") || [])];
+    return {
+      mini: Boolean(nav?.classList.contains("is-mini")),
+      inactiveTabIndexes: items
+        .filter((a) => a.getAttribute("aria-current") !== "page")
+        .map((a) => a.tabIndex),
+      activeTabIndex: items.find((a) => a.getAttribute("aria-current") === "page")?.tabIndex ?? null,
+    };
+  });
+  await phone.evaluate(() => {
+    document.querySelector("nav.tabbar a.tabbar-item[aria-current='page']")?.focus();
+  });
+  await settle(phone, 650);
+  const kbAfterFocus = await readBar(phone);
+  const kbTabIndexesAfter = await phone.evaluate(() =>
+    [...document.querySelectorAll("nav.tabbar a.tabbar-item")].map((a) => a.tabIndex),
+  );
+  check(
+    "M6b",
+    "minimised tabbar hides inactive links from tab order (tabIndex=-1) and expands on keyboard focus",
+    { kbMini, expandedMini: kbAfterFocus?.mini, expandedShown: kbAfterFocus?.items.filter((i) => i.shown).length, kbTabIndexesAfter },
+    kbMini.mini &&
+      kbMini.inactiveTabIndexes.length === 4 &&
+      kbMini.inactiveTabIndexes.every((i) => i === -1) &&
+      kbMini.activeTabIndex === 0 &&
+      kbAfterFocus &&
+      !kbAfterFocus.mini &&
+      kbAfterFocus.items.filter((i) => i.shown).length === 5 &&
+      kbTabIndexesAfter.every((i) => i === 0),
+  );
+
   // ---------- M7 + M9: memory and the detail page's top bar ----------
   await open(phone, "/joueurs/");
   const playerLink = phone.locator("#main a[href*='id=p_']").first();
@@ -424,6 +470,54 @@ try {
   await phone.waitForURL((u) => !new URL(u).searchParams.get("id"), { timeout: 20000 }).catch(() => {});
   await settle(phone, 500);
   check("M9b", "the back button returns to /joueurs/", pathOf(phone), /^\/joueurs\/?(\?|$)/.test(pathOf(phone)) && !/[?&]id=/.test(pathOf(phone)));
+
+  // M7b: external deep link ownership after visiting Home (PR #435 Codex P2).
+  await open(phone, "/");
+  await open(phone, playerUrl);
+  const extBar = await readBar(phone);
+  const extCurrent = extBar?.items.filter((i) => i.current === "page").map((i) => i.name) || [];
+  // Switch to Compétitions then back to Accueil to verify Home's remembered URL stayed at / (not overwritten).
+  await tab(phone, "Compétitions").tap();
+  await phone.waitForURL(/\/competitions\/?(\?|$)/, { timeout: 20000 }).catch(() => {});
+  await settle(phone, 500);
+  await tab(phone, "Accueil").tap();
+  await phone.waitForURL((u) => new URL(u).pathname === "/" && !new URL(u).searchParams.get("id"), { timeout: 20000 }).catch(() => {});
+  await settle(phone, 700);
+  const extHomeUrl = pathOf(phone);
+  check(
+    "M7b",
+    "external deep link to a player after visiting Home selects Joueurs and leaves Home's remembered URL at /",
+    { playerUrl, extCurrent, extHomeUrl },
+    extCurrent.join() === "Joueurs" && extHomeUrl.split("?")[0] === "/" && !/[?&]id=/.test(extHomeUrl),
+  );
+
+  // M9c: TopBarBack without Navigation API after replaceState tab switch (PR #435 Codex P2).
+  {
+    const noNav = await phonePage("no-nav-api");
+    await noNav.addInitScript(() => {
+      try {
+        Object.defineProperty(window, "navigation", { value: undefined, configurable: true });
+      } catch {
+        delete window.navigation;
+      }
+    });
+    await open(noNav, playerUrl);
+    await noNav.locator("#main .research-tabs button").nth(1).click();
+    await settle(noNav, 500);
+    const afterTabUrl = pathOf(noNav);
+    await noNav.locator("header.topbar .topbar-back").tap();
+    await noNav.waitForURL((u) => /^\/joueurs\/?$/.test(new URL(u).pathname) && !new URL(u).searchParams.get("id"), { timeout: 15000 }).catch(() => {});
+    await settle(noNav, 500);
+    const afterBackHref = noNav.url();
+    const afterBackPath = /^https?:/.test(afterBackHref) ? pathOf(noNav) : afterBackHref;
+    check(
+      "M9c",
+      "without Navigation API: direct player open + replaceState tab switch -> TopBarBack opens /joueurs/ fallback",
+      { playerUrl, afterTabUrl, afterBackPath },
+      afterTabUrl !== playerUrl && /^\/joueurs\/?(\?|$)/.test(afterBackPath) && !/[?&]id=/.test(afterBackPath),
+    );
+    await noNav.context().close();
+  }
 
   // ---------- M10: segments ----------
   await open(phone, "/clubs/");

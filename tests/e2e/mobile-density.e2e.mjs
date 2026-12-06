@@ -34,6 +34,9 @@
 //      verdict (« X a dominé les occasions… ») and its « Détail du match » button sit inside the card's
 //      gutters like the rest of the card (12 px at least from each side), the verdict with rounded corners
 //      (10 px at least), 8 px at least between the verdict and the button, the button 38 px tall at most.
+//  D14 Media size scale (PR #435 Codex P1, dashboard/frontend/AGENTS.md): compact crests on phone
+//      (.home-crest-lg on Home and .scoreboard-team > .crest on Match) stay on the enumerated media scale
+//      (16 · 20 · 24 · 28 · 32 · 40 · 48 · 64 · 96 px — specifically 40 px via --media-40, never 36 px).
 //  X1  No page error and no console error.
 //
 // Run against a local front (NEXT_PUBLIC_API_ORIGIN = the public API) or a preview:
@@ -179,6 +182,8 @@ const readTopActions = (page) =>
     };
   });
 
+const MEDIA_SCALE = new Set([16, 20, 24, 28, 32, 40, 48, 64, 96]);
+let homeCrests = [];
 try {
   // ---------------------------------------------------------------- D1 (phone and desktop)
   {
@@ -257,6 +262,11 @@ try {
       motw,
       !!motw.verdict && motw.verdict.inLeft >= 12 && motw.verdict.inRight >= 12 && motw.verdict.radius >= 10 &&
         motw.fold.inLeft >= 12 && motw.fold.inRight >= 12 && motw.fold.h <= 38 && motw.gap >= 8,
+    );
+    homeCrests = await page.evaluate(() =>
+      [...document.querySelectorAll(".home-crest-lg")]
+        .filter((e) => window.__shown(e))
+        .map((e) => ({ w: Math.round(e.getBoundingClientRect().width), h: Math.round(e.getBoundingClientRect().height) })),
     );
     await page.context().close();
   }
@@ -403,8 +413,19 @@ try {
         const line = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.3;
         return { text: s.textContent.trim(), px: parseFloat(cs.fontSize), lines: Math.round(s.getBoundingClientRect().height / line) };
       }),
+      crests: [...document.querySelectorAll(".scoreboard-team > .crest")]
+        .filter((e) => window.__shown(e))
+        .map((e) => ({ w: Math.round(e.getBoundingClientRect().width), h: Math.round(e.getBoundingClientRect().height) })),
     }));
     check("D8-match", "match: no « ← Calendrier » link in the page", { back: m.back }, m.back === false);
+    check(
+      "D14",
+      "compact crests (.home-crest-lg, .scoreboard-team > .crest) stay on the AGENTS.md media scale (16·20·24·28·32·40·48·64·96 px)",
+      { homeCrests, matchCrests: m.crests },
+      homeCrests.length > 0 &&
+        m.crests.length === 2 &&
+        [...homeCrests, ...m.crests].every((c) => c.w === c.h && MEDIA_SCALE.has(c.w)),
+    );
     check(
       "D10",
       "match: each team's name 13 px at most, two lines at most",

@@ -69,16 +69,18 @@ function write(state) {
 
 /**
  * Records the page now shown and returns the tab it belongs to.
- * `url` is the address as the browser shows it (path and query), `section` the section its path
+ * `url` is the address as the browser shows it (path and query), `section` the phone tab its path
  * belongs to (or ""), `root` whether it is a list page, `traversed` whether the browser's back or
- * forward buttons brought it.
+ * forward buttons brought it, `external` whether a fresh document was opened directly from outside
+ * the app (address bar, bookmark, external link — never inherits a stale `state.active`).
  */
-export function visit({ lang, url, section, root, traversed }) {
+export function visit({ lang, url, section, root, traversed, external = false }) {
   const state = read(lang);
   const owned = state.owners.find((entry) => entry[0] === url)?.[1];
   let active;
   if (root && section) active = section;
   else if (traversed && owned) active = owned;
+  else if (external) active = section || "overview";
   else if (state.active) active = state.active;
   else active = section || "overview";
   state.active = active;

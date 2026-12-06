@@ -2,7 +2,7 @@
 
 - **Date** : 2026-12-06
 - **Issue** : `VegaInteligence/Vega-Sport#422` / Linear `VI-219`
-- **Branche** : `feat/gh422-mobile-app-shell`, écrite sur `main@36761f55` puis rebasée sur `origin/main@ca710a7b`. Les résultats ci-dessous (sections 2, 2 bis, tests unitaires et budgets) viennent de la build rebasée.
+- **Branche** : `feat/gh422-mobile-app-shell`, écrite sur `main@36761f55`, rebasée sur `origin/main@ca710a7b` puis sur `origin/main@235ebcef` (incluant PR #448 / Power Ranking navbar). Les résultats ci-dessous incluent les 4 correctifs de revue Codex sur PR #435 et la compatibilité Power Ranking bureau/téléphone.
 - **Design approuvé** : prototype [`docs/maquettes/mobile-app-a-b.html`](../../../../maquettes/mobile-app-a-b.html) (« A + idées de B »), barre en verre liquide validée par l'utilisateur le 2026-12-06 (« Oui, le verre »). Densité téléphone : maquette [`docs/maquettes/mobile-densite-avant-apres.png`](../../../../maquettes/mobile-densite-avant-apres.png) validée le 2026-12-06 (« Valide, applique »).
 - **Périmètre** : ≤ 640 px seulement ; bureau inchangé. Phases 2 (onglet Matchs par jour) et 3 (fiches à grand en-tête) hors périmètre.
 
@@ -105,6 +105,25 @@ La revue visuelle du premier passage vert (23/23) a trouvé, dans la liste des j
 ### Retour du propriétaire sur la build verte : le choc de la semaine (D13)
 
 Capture du propriétaire (« wtf is this ») : sur l'accueil, le verdict « FC Barcelona a dominé les occasions… » formait un pavé gris à angles droits, d'un bord à l'autre de la carte, et le bouton « Détail du match », lui aussi d'un bord à l'autre, commençait juste en dessous, collé au pavé. Le reste de la carte est en retrait de 14 px. D13 a été ajouté, puis a échoué ([`density/d13-red/evidence.json`](density/d13-red/evidence.json), capture `density/d13-red/home-motw-375.png`) : marges 0 / 0, rayon 0, écart 0, bouton 40 px. Correction : le verdict et le bouton ont la même marge de 14 px que le reste de la carte, le verdict a un rayon de 12 px, 10 px séparent les deux et le bouton fait 36 px. Les autres boutons « Détail » de l'accueil (joueur de la semaine, le mur, la liste de la semaine) sont dans des cartes sans retrait : ils restent alignés sur leur contenu.
+
+### Revue Codex sur PR #435 (4 constats : 1 P1 + 3 P2) et rebase `origin/main@235ebcef`
+
+Les 4 constats Codex ont été vérifiés indépendamment puis couverts en E2E **rouge d'abord** (`codex-red/density/evidence.json` 24/25, `codex-red/shell/evidence.json` 15/19), corrigés, et revalidés **vert** sur la build rebasée :
+
+| Id | Constat Codex | Avant (rouge) | Après (vert) |
+| --- | --- | --- | --- |
+| D14 | P1 (`phone-density.css`) : blasons 36 px hors échelle `dashboard/frontend/AGENTS.md` | `homeCrests` 36×36, `matchCrests` 36×48 | `var(--media-40)` : 40×40 partout |
+| M6b | P2 (`TabBar.jsx` / `app-shell.css`) : onglets masqués de la barre réduite restaient tabulables | `inactiveTabIndexes: [0,0,0,0]` | `tabIndex=-1` / `aria-hidden="true"` réduits ; `onFocus` rouvre la barre (5 onglets visibles et tabulables) |
+| M7b | P2 (`tab-memory.js` / `usePhoneTab.js`) : entrée externe sur une fiche héritait `state.active` (ex. Accueil) et écrasait la mémoire d'Accueil | `extCurrent: ["Accueil"]` | `external` détecté sur chargement initial (`pageIdentity`) → `extCurrent: ["Joueurs"]`, mémoire d'Accueil intacte (`/`) |
+| M9c | P2 (`SiteHeader.jsx`) : sans Navigation API, `replaceState` (onglet joueur) créait une entrée dans `trail` → `history.back()` quittait le site | `afterBackPath: "about:blank"` | `stepTrail` indexé par `pageIdentity(url)` → retour ouvre le repli `/joueurs` |
+
+Suites relancées après rebase `origin/main@235ebcef` (incluant PR #448 Power Ranking navbar) :
+- `mobile-density.e2e.mjs` : **25/25 PASS** (`density/run/evidence.json`)
+- `mobile-app-shell.e2e.mjs` : **19/19 PASS** (`run/evidence.json`)
+- `power-ranking-nations-nav.e2e.mjs` : **8/8 PASS** (`regressions/power-ranking/evidence.json`, `P7` aligné sur la barre en verre à 5 onglets + segment Power Ranking sous Joueurs)
+- `navbar.e2e.mjs` : **19/19 PASS** sur la build rebasée (`regressions/navbar/`)
+- Tests unitaires `node --test tests/*.test.mjs` : **1399/1401 PASS** (2 échecs préexistants liés à l'espace dans le chemin macOS `Coding Project`)
+- Budgets bundle (build rebasée `origin/main@235ebcef`) : CSS gz `136 457 / 163 840 o`, CSS max `21 815 / 32 768 o`, chunk JS max `101 274 / 112 640 o`, total JS gz `1 281 665 / 1 310 720 o`.
 
 ### Choix assumés
 

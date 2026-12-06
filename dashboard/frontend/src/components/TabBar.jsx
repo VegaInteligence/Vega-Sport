@@ -304,6 +304,10 @@ export default function TabBar({ href }) {
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerCancel}
+      onFocus={() => {
+        // Keyboard users tabbing into the minimised bar expand it immediately (PR #435 Codex P2).
+        if (mini && !press.current) setMini(false);
+      }}
       onClickCapture={(event) => {
         // After a drag, or on the shrunken bar (which only opens), the tab's own click does nothing.
         if (!swallow.current && !mini) return;
@@ -324,6 +328,8 @@ export default function TabBar({ href }) {
             className="tabbar-item"
             data-tab={item.key}
             aria-current={current ? "page" : undefined}
+            aria-hidden={mini && !current ? "true" : undefined}
+            tabIndex={mini && !current ? -1 : undefined}
             href={target(item.key)}
             // A finger or a mouse dragged across the bar moves the lens, never the link itself.
             draggable={false}

@@ -131,8 +131,8 @@
     font-size: 22px;
   }
   :root main.home-page .home-crest-lg {
-    width: 36px;
-    height: 36px;
+    width: var(--media-40);
+    height: var(--media-40);
   }
   :root main.home-page .home-match-side strong {
     font-size: 13px;
@@ -183,9 +183,9 @@
     min-height: 44px;
   }
   :root main.workspace .player-directory-table .player-avatar {
-    flex: 0 0 32px;
-    width: 32px;
-    height: 32px;
+    flex: 0 0 var(--media-32);
+    width: var(--media-32);
+    height: var(--media-32);
   }
   :root main.workspace .player-directory-table .player-copy {
     min-width: 0;
@@ -229,8 +229,9 @@
     -webkit-line-clamp: 2;
   }
   :root main.workspace .scoreboard-team > .crest {
-    width: 36px;
-    height: 36px;
+    flex: 0 0 var(--media-40);
+    width: var(--media-40);
+    height: var(--media-40);
   }
   :root main.workspace .scoreboard-team span:not(.crest):not(.image-fallback) {
     font-size: 11px;

@@ -395,6 +395,24 @@ const SEGMENT_LABEL_KEYS = {
   "player-ranking": "nav.segmentBallonDor",
 };
 
+/* Phone segments (GH #422): the 5-tab mobile bar keeps Power Ranking reachable under Joueurs
+ * (while desktop ≥ 641px gives Power Ranking its own top-level menu in SECTIONS, GH #445). */
+const PHONE_SEGMENTS = {
+  competitions: [
+    { key: "competitions", path: "/competitions/", label: "Toutes les compétitions" },
+    { key: "archives", path: "/archives/", label: "Archives" },
+  ],
+  teams: [
+    { key: "clubs", path: "/clubs/", label: "Clubs" },
+    { key: "nations", path: "/nations/", label: "Nations" },
+  ],
+  players: [
+    { key: "players", path: "/joueurs/", label: "Tous les joueurs" },
+    { key: "power-ranking", path: "/power-ranking/", label: "Power Ranking" },
+    { key: "player-ranking", path: "/classement-joueurs/", label: "Classement Ballon d’Or" },
+  ],
+};
+
 /**
  * Phones (GH #422): on a section's list page, the section's pages as segments under the title
  * (Toutes · Archives, Clubs · Nations, Tous · Power Ranking · Ballon d'Or), where the tab bar's
@@ -402,31 +420,14 @@ const SEGMENT_LABEL_KEYS = {
  */
 export function SectionSegments({ path, href }) {
   const { t } = useI18n();
-<<<<<<< HEAD
-  if (!section) return null;
-  const searchParams = liveSearchParams();
-  return (
-    <div
-      className="nav-sheet-layer"
-      onPointerDown={(event) => event.target === event.currentTarget && onClose()}
-    >
-      <div className="nav-sheet" role="dialog" aria-modal="true" aria-label={translateNavSection(section, t)}>
-        {section.key === "competitions" && <LeagueTiles href={href} onPick={onClose} />}
-        <div className={`nav-menu-list${section.key === "competitions" ? " nav-sheet-pages" : ""}`}>
-          {(section.items || []).map((item) => (
-            <MenuLink key={item.key} {...{ item, path, href, searchParams }} onPick={onClose} />
-          ))}
-        </div>
-      </div>
-    </div>
-=======
-  const { root, watcher } = usePhoneTab();
-  const section = SECTIONS.find((item) => item.key === currentSection(path));
-  if (!section?.items || !root) return watcher;
+  const { root, section: phoneSection, watcher } = usePhoneTab();
+  const items = PHONE_SEGMENTS[phoneSection];
+  const section = SECTIONS.find((item) => item.key === phoneSection);
+  if (!items || !section || !root) return watcher;
   return (
     <nav className="section-segments" aria-label={translateNavSection(section, t)}>
       {watcher}
-      {section.items.map((item) => (
+      {items.map((item) => (
         <Link
           key={item.key}
           prefetch={false}
@@ -437,6 +438,5 @@ export function SectionSegments({ path, href }) {
         </Link>
       ))}
     </nav>
->>>>>>> c9e9147c (feat(frontend): phone app shell and phone density (GH #422))
   );
 }
