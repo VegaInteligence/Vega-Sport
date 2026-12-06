@@ -64,9 +64,8 @@ export const SHOTS_MIN = 10;
 export const FOOT_SHARE = 70;
 
 const THIRDS = ["son tiers défensif", "le milieu de terrain", "le dernier tiers"];
-// The thirds span 5, 6 and 5 of the map's 16 cells: each share is taken per cell before the
-// rule, or the middle third would lead by its size alone.
-const THIRD_CELLS = [5, 6, 5];
+// api.player_zones now splits both PitchAPI 16x12 heatmaps and Opta coordinates into exact equal thirds (33.3% / 33.3% / 33.3%).
+const THIRD_CELLS = [1, 1, 1];
 const SIDES = ["côté droit", "dans l’axe", "côté gauche"];
 
 const shares = (values) => {

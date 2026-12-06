@@ -34,7 +34,9 @@ CROSS JOIN LATERAL (SELECT extract(year FROM m.match_date - interval '7 months')
 JOIN runs r ON r.award_season = y.award_season
 JOIN core.player_match_stats s ON s.season_id = m.season_id AND s.match_id = m.id
 LEFT JOIN agg.match_grade_arrivals a ON a.season_id = m.season_id AND a.match_id = m.id
-WHERE m.status = 'finished' AND m.kickoff_at > %(now)s - %(window)s AND m.kickoff_at <= %(now)s
+WHERE m.status = 'finished'
+  AND coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC') > %(now)s - %(window)s
+  AND coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC') <= %(now)s
   AND m.season_id IN (y.award_season, y.award_season + 1)
   AND EXISTS (SELECT 1 FROM agg.player_contribution_refs k WHERE k.award_season = y.award_season AND k.run_id = r.run_id)
 GROUP BY m.season_id, m.id, y.award_season, r.run_id, r.started_at, r.finished_at, a.match_id, a.stats_at, a.graded_at
@@ -73,12 +75,12 @@ WHERE q.player_id = ANY(%(players)s)"""
 # before it changed.
 LAST_ELO = """
 SELECT DISTINCT ON (e.team_id) e.team_id, e.elo_after FROM agg.team_elo e
-WHERE e.team_id = ANY(%s) AND e.kickoff_at < %s ORDER BY e.team_id, e.kickoff_at DESC"""
+WHERE e.team_id = ANY(%s) AND e.kickoff_at < %s ORDER BY e.team_id, e.kickoff_at DESC, e.match_id DESC"""
 
 
 def _references(conn, award, run, started):
-    """The run's contribution references and the grade references it graded against, with their year; None when the
-    year is not graded this way (a partial year, a year graded against its own rows, references not kept)."""
+    """The run's contribution references, block covariances, and the grade references it graded against, with their year;
+    None when the year is not graded this way (a partial year, a year graded against its own rows, references not kept)."""
     if power.partial_year(conn, award):
         return None
     ref_season = power.grade_reference_year(award, started.date())
@@ -86,7 +88,8 @@ def _references(conn, award, run, started):
     contribution = power.read_contribution_refs(conn, award, run)
     if grade_refs is None or not contribution:
         return None
-    return contribution, grade_refs, ref_season
+    block_cov = power.read_block_covariances(conn, award, run)
+    return contribution, grade_refs, ref_season, block_cov
 
 
 def _rows(conn, award, match):
@@ -97,13 +100,30 @@ def _rows(conn, award, match):
 
 
 def _elo(conn, match, rows):
-    """The match's ratings when the Elo has not read it yet (no agg.team_elo row): each team's last."""
+    """The match's ratings when the Elo has not read it yet (no agg.team_elo row): each team's last,
+    seeding debut clubs from their competition's league level (fallback ELO_INITIAL) to match power.py."""
     if any(r["own_elo"] is not None or r["opponent_elo"] is not None for r in rows):
         return
-    home, away, kickoff = conn.execute("SELECT home_team_id, away_team_id, kickoff_at FROM core.matches WHERE id = %s", (match,)).fetchone()
+    rec = conn.execute(
+        """SELECT m.home_team_id, m.away_team_id,
+                  coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC'),
+                  ll.level::numeric::float8
+           FROM core.matches m
+           LEFT JOIN core.competition_seasons cs ON cs.id = m.competition_season_id
+           LEFT JOIN agg.league_levels ll ON ll.competition_id = cs.competition_id
+           WHERE m.id = %s""",
+        (match,),
+    ).fetchone()
+    if rec is None:
+        return
+    home, away, kickoff, league_seed = rec
     if kickoff is None:
         return
     last = {team: float(elo) for team, elo in conn.execute(LAST_ELO, ([home, away], kickoff)).fetchall()}
+    seed = float(league_seed) if league_seed is not None else float(power.ELO_INITIAL)
+    for team in (home, away):
+        if team not in last:
+            last[team] = seed
     for r in rows:
         other = away if r["team_id"] == home else home
         r["own_elo"], r["opponent_elo"] = last.get(r["team_id"]), last.get(other)
@@ -135,7 +155,8 @@ def _year_minutes(conn, award, rows):
 
 def grade_match(conn, award, match, references, cache=None):
     """The match's grades with the run's references: [(edition, match, player, team, role, minutes, z)]."""
-    contribution, grade_refs, _ = references
+    contribution, grade_refs, _ = references[:3]
+    block_cov = references[3] if len(references) > 3 else None
     rows = [r for r in _rows(conn, award, match) if r["in_match"]]
     _elo(conn, match, rows)
     for r in rows:
@@ -144,7 +165,7 @@ def grade_match(conn, award, match, references, cache=None):
     rows = power.assign_roles(rows, _year_minutes(conn, award, rows))
     grades = []
     for r in rows:
-        _, c = power.match_contribution(r, contribution)
+        _, c = power.match_contribution(r, contribution, block_cov=block_cov)
         z = power.match_index(r["role"], r.get("competition_id"), c, grade_refs)
         if z is not None:
             grades.append((r["edition"], r["match_id"], r["player_id"], r["team_id"], r["role"], int(r["minutes_played"]), z))
@@ -156,11 +177,12 @@ def refresh(conn, now, *, window=WINDOW, limit=LIMIT):
     with conn.transaction():
         conn.execute(f"SET LOCAL lock_timeout = '{LOCK_WAIT}'")
         conn.execute("""DELETE FROM agg.match_grade_arrivals a USING core.matches m
-                        WHERE m.id = a.match_id AND m.season_id = a.season_id AND m.kickoff_at < %s""", (now - KEEP,))
+                        WHERE m.id = a.match_id AND m.season_id = a.season_id
+                          AND coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC') < %s""", (now - KEEP,))
         due = conn.execute(DUE, {"now": now, "window": window, "limit": limit}).fetchall()
         if not due:
             return {"matches": 0, "players": 0}
-        years, cache, grades, arrivals, matches = {}, {}, [], [], 0
+        years, cache, grades, arrivals, matches, graded_matches = {}, {}, [], [], 0, []
         for season, match, award, run, started, stats_at in due:
             if (award, run) not in years:
                 years[(award, run)] = _references(conn, award, run, started)
@@ -168,35 +190,56 @@ def refresh(conn, now, *, window=WINDOW, limit=LIMIT):
             graded = [] if references is None else grade_match(conn, award, match, references, cache)
             if references is not None:
                 matches += 1
+                graded_matches.append((season, match))
                 grades += [(*g, award, references[2], run) for g in graded]
             arrivals.append((season, match, stats_at, run, len(graded)))
         moved = set()
-        if grades:
+        if graded_matches:
             conn.execute("""CREATE TEMP TABLE arrival_grades_now (season_id smallint, match_id integer, player_id integer, team_id integer,
                               role text, minutes smallint, z real, award_season smallint, ref_season smallint, run_id integer) ON COMMIT DROP""")
-            with conn.cursor().copy("""COPY arrival_grades_now(season_id, match_id, player_id, team_id, role, minutes, z, award_season, ref_season, run_id)
-                                       FROM STDIN""") as copy:
-                for row in grades:
-                    copy.write_row(row)
-            moved = {(s, m) for s, m in conn.execute(
-                """INSERT INTO agg.player_match_grades AS g (season_id, match_id, player_id, award_season, team_id, role, minutes, z, first_z, ref_season, run_id)
-                   SELECT n.season_id, n.match_id, n.player_id, n.award_season, n.team_id, n.role, n.minutes, n.z, n.z, n.ref_season, n.run_id
-                   FROM arrival_grades_now n
-                   """ + power.GRADE_UPSERT + " RETURNING g.season_id, g.match_id").fetchall()}
-            # The season sums of the match's players in its edition, by the run's formula (write_match_grades).
-            keys = conn.execute("""SELECT DISTINCT n.season_id, m.competition_season_id, n.player_id FROM arrival_grades_now n
-                                   JOIN core.matches m ON m.id = n.match_id AND m.season_id = n.season_id""").fetchall()
-            conn.execute("""DELETE FROM agg.player_grade_editions e USING (SELECT DISTINCT n.season_id, m.competition_season_id, n.player_id
-                              FROM arrival_grades_now n JOIN core.matches m ON m.id = n.match_id AND m.season_id = n.season_id) k
-                            WHERE e.season_id = k.season_id AND e.competition_season_id = k.competition_season_id AND e.player_id = k.player_id""")
-            conn.execute(
-                """INSERT INTO agg.player_grade_editions(season_id, competition_season_id, player_id, grade_count, grade_minutes, zm_sum)
-                   SELECT g.season_id, m.competition_season_id, g.player_id, count(*), sum(g.minutes), sum(g.minutes * g.z::float8)
-                   FROM agg.player_match_grades g JOIN core.matches m ON m.id = g.match_id AND m.season_id = g.season_id
-                   WHERE (g.season_id, m.competition_season_id, g.player_id) IN (SELECT * FROM unnest(%s::smallint[], %s::integer[], %s::integer[]))
-                     AND g.minutes >= %s
-                   GROUP BY g.season_id, m.competition_season_id, g.player_id""",
-                ([k[0] for k in keys], [k[1] for k in keys], [k[2] for k in keys], power.GRADE_SEASON_MINUTES))
+            if grades:
+                with conn.cursor().copy("""COPY arrival_grades_now(season_id, match_id, player_id, team_id, role, minutes, z, award_season, ref_season, run_id)
+                                           FROM STDIN""") as copy:
+                    for row in grades:
+                        copy.write_row(row)
+                moved |= {(s, m) for s, m in conn.execute(
+                    """INSERT INTO agg.player_match_grades AS g (season_id, match_id, player_id, award_season, team_id, role, minutes, z, first_z, ref_season, run_id)
+                       SELECT n.season_id, n.match_id, n.player_id, n.award_season, n.team_id, n.role, n.minutes, n.z, n.z, n.ref_season, n.run_id
+                       FROM arrival_grades_now n
+                       """ + power.GRADE_UPSERT + " RETURNING g.season_id, g.match_id").fetchall()}
+            # Remove stale grades for players dropped from re-graded matches and refresh their edition sums too.
+            removed = conn.execute(
+                """DELETE FROM agg.player_match_grades g
+                   USING core.matches m
+                   WHERE m.season_id = g.season_id AND m.id = g.match_id
+                     AND (g.season_id, g.match_id) IN (SELECT * FROM unnest(%s::smallint[], %s::integer[]))
+                     AND NOT EXISTS (
+                       SELECT 1 FROM arrival_grades_now n
+                       WHERE n.season_id = g.season_id AND n.match_id = g.match_id AND n.player_id = g.player_id
+                     )
+                   RETURNING g.season_id, m.competition_season_id, g.player_id, g.match_id""",
+                ([s for s, _ in graded_matches], [m for _, m in graded_matches]),
+            ).fetchall()
+            moved |= {(s, m) for s, _, _, m in removed}
+            # The season sums of every affected player (added, updated, or removed) in its edition.
+            keys = sorted({
+                *conn.execute("""SELECT DISTINCT n.season_id, m.competition_season_id, n.player_id FROM arrival_grades_now n
+                                 JOIN core.matches m ON m.id = n.match_id AND m.season_id = n.season_id""").fetchall(),
+                *((s, cs_id, pid) for s, cs_id, pid, _ in removed),
+            })
+            if keys:
+                conn.execute("""DELETE FROM agg.player_grade_editions e
+                                WHERE (e.season_id, e.competition_season_id, e.player_id)
+                                  IN (SELECT * FROM unnest(%s::smallint[], %s::integer[], %s::integer[]))""",
+                             ([k[0] for k in keys], [k[1] for k in keys], [k[2] for k in keys]))
+                conn.execute(
+                    """INSERT INTO agg.player_grade_editions(season_id, competition_season_id, player_id, grade_count, grade_minutes, zm_sum)
+                       SELECT g.season_id, m.competition_season_id, g.player_id, count(*), sum(g.minutes), sum(g.minutes * g.z::float8)
+                       FROM agg.player_match_grades g JOIN core.matches m ON m.id = g.match_id AND m.season_id = g.season_id
+                       WHERE (g.season_id, m.competition_season_id, g.player_id) IN (SELECT * FROM unnest(%s::smallint[], %s::integer[], %s::integer[]))
+                         AND g.minutes >= %s
+                       GROUP BY g.season_id, m.competition_season_id, g.player_id""",
+                    ([k[0] for k in keys], [k[1] for k in keys], [k[2] for k in keys], power.GRADE_SEASON_MINUTES))
         conn.cursor().executemany(
             """INSERT INTO agg.match_grade_arrivals(season_id, match_id, stats_at, graded_at, run_id, players) VALUES (%s, %s, %s, now(), %s, %s)
                ON CONFLICT (season_id, match_id) DO UPDATE SET stats_at = EXCLUDED.stats_at, graded_at = now(), run_id = EXCLUDED.run_id,

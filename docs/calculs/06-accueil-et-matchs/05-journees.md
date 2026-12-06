@@ -48,7 +48,7 @@ Tous ces réglages sont **choisis** ; aucun n'est ajusté sur les données.
 
 ## L'équipe de la journée
 
-Les candidats sont les joueurs qui ont joué **au moins 60 minutes** dans la journée. Si aucun système ne peut être rempli ainsi, le seuil passe à 45 minutes. Dans une semaine où un joueur a joué deux matchs, on prend son z moyen pondéré par les minutes.
+Les candidats sont les joueurs qui ont joué **au moins 60 minutes dans un même match** de la journée (`max(minutes_match) >= 60`, afin que deux entrées de 30 minutes en double journée ne se cumulent pas). Si aucun système ne peut être rempli ainsi, le seuil passe à 45 minutes. Dans une semaine où un joueur a joué deux matchs, on prend son z moyen pondéré par les minutes.
 
 **Systèmes essayés** : 4-3-3, 4-2-3-1, 4-4-2, 3-4-3 et 3-5-2. Le 4-1-4-1 et le 5-3-2 demandent les mêmes postes que le 4-3-3 et le 3-5-2.
 
@@ -59,8 +59,8 @@ Les candidats sont les joueurs qui ont joué **au moins 60 minutes** dans la jou
 | Gardien | gardien |
 | Défenseur central | défenseur central |
 | Latéral | latéral |
-| Piston | latéral, ailier |
-| Milieu défensif | milieu défensif, milieu central |
+| Piston | latéral |
+| Milieu défensif | milieu défensif |
 | Milieu central | milieu central, milieu défensif |
 | Meneur (le 10 du 4-2-3-1) | milieu central, ailier |
 | Ailier | ailier |

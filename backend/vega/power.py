@@ -1335,7 +1335,14 @@ SELECT s.match_id, s.player_id, s.season_id AS edition, s.team_id, s.minutes_pla
   a.progressive_passes, a.progressive_carries, s.dribbles_succeeded, s.dribbles_total,
   s.tackles, s.interceptions, s.recoveries, s.clearances, s.shot_blocks, s.duels_won, s.duels_lost,
   s.aerials_won, s.aerials_total, s.dribbled_past, s.errors_led_to_goal, s.accurate_passes, s.accurate_passes_total,
-  s.dispossessed, s.touches, s.saves, s.goals_prevented, s.high_claims, s.punches, s.sweeper_actions, s.long_balls_accurate, s.long_balls_total
+  s.dispossessed, s.touches, s.saves, s.goals_conceded, s.goals_prevented, s.high_claims, s.punches, s.sweeper_actions, s.long_balls_accurate, s.long_balls_total,
+  s.own_goals, s.penalties_conceded,
+  coalesce(ox.red_card, CASE WHEN mc.events = 'ok' THEN (SELECT count(*) FROM core.match_events e
+    WHERE e.season_id = s.season_id AND e.match_id = s.match_id AND e.player_id = s.player_id
+      AND e.event_type = 'red_card' AND e.period IS DISTINCT FROM 'penalties')::smallint END) AS red_card,
+  coalesce(ox.second_yellow, CASE WHEN mc.events = 'ok' THEN (SELECT count(*) FROM core.match_events e
+    WHERE e.season_id = s.season_id AND e.match_id = s.match_id AND e.player_id = s.player_id
+      AND e.event_type = 'second_yellow' AND e.period IS DISTINCT FROM 'penalties')::smallint END) AS second_yellow
 FROM core.player_match_stats s
 JOIN core.matches m ON m.id = s.match_id AND m.season_id = s.season_id AND m.status = 'finished'
 JOIN core.competition_seasons cs ON cs.id = m.competition_season_id AND cs.archive_key IS NULL AND cs.cup_key IS NULL
@@ -1631,8 +1638,18 @@ def read_contribution_refs(conn, season, run):
                    WHERE award_season = %s AND run_id = %s""", (season, run)).fetchall()}
 
 
-def match_contribution(r, refs):
-    """Block scores and C of one player-match; None when no block can be measured."""
+# Calibrated discipline & major-error penalties in match contribution SD units (§4.3 audit).
+MATCH_PENALTIES = {
+    "red_card": -0.75,
+    "second_yellow": -0.55,
+    "own_goals": -0.60,
+    "penalties_conceded": -0.45,
+}
+
+
+def _block_scores(r, refs):
+    """Per-block standardized indicator means for one player-match (including neutral 0.0 shot_stopping
+    for a goalkeeper who faced 0 shots on target: saves == 0 and goals_conceded == 0)."""
     role = r["role"]
     scores = {}
     for block, indicators in blocks_of(role).items():
@@ -1640,16 +1657,117 @@ def match_contribution(r, refs):
         for spec in indicators:
             name, direction = spec[0], spec[2]
             ref = refs.get((role, name))
-            if ref is None or r[name] is None or (spec[1] == "conditional" and r[spec[3]] is None):
+            if ref is None or r.get(name) is None or (spec[1] == "conditional" and r.get(spec[3]) is None):
                 continue
             expect, s = ref
             cs.append(direction * (r[name] - expect(r)) / s)
         if cs:
             scores[block] = sum(cs) / len(cs)
-    weights = {b: w for b, w in WEIGHTS[role].items() if b in scores}
+    if role == "goalkeeper" and "shot_stopping" not in scores:
+        sot_faced = r.get("shots_on_target_faced")
+        if sot_faced == 0 or (sot_faced is None and r.get("saves") == 0 and r.get("goals_conceded") == 0):
+            scores["shot_stopping"] = 0.0
+    return scores
+
+
+def block_covariances(rows, refs, *, min_minutes=60, min_pairs=MIN_REFERENCE):
+    """Empirical within-role block covariance matrices Σ_r from full matches (>= min_minutes)
+    for correlation-aware variance normalization (w^T Σ w) on partial-block rows."""
+    by_role = defaultdict(list)
+    for r in rows:
+        if r is None or (r.get("minutes_played") or 0) < min_minutes:
+            continue
+        role = r.get("role")
+        if role not in WEIGHTS:
+            continue
+        scores = _block_scores(r, refs)
+        if scores:
+            by_role[role].append(scores)
+    out = {}
+    for role, samples in by_role.items():
+        blocks = list(WEIGHTS[role].keys())
+        means = {}
+        for b in blocks:
+            vals = [s[b] for s in samples if b in s]
+            if len(vals) >= min_pairs:
+                means[b] = sum(vals) / len(vals)
+        cov = {}
+        for a in blocks:
+            for b in blocks:
+                if a not in means or b not in means:
+                    continue
+                pairs = [(s[a] - means[a]) * (s[b] - means[b]) for s in samples if a in s and b in s]
+                if len(pairs) >= min_pairs:
+                    cov[(a, b)] = sum(pairs) / len(pairs)
+        if cov:
+            out[role] = cov
+    return out
+
+
+def write_block_covariances(conn, season, block_cov, run):
+    """Persist per-role block covariance entries for arrival_grades parity."""
+    conn.execute("DELETE FROM agg.player_block_cov WHERE award_season = %s", (season,))
+    if not block_cov:
+        return
+    with conn.cursor().copy(
+            "COPY agg.player_block_cov(award_season, role, block_a, block_b, cov, run_id) FROM STDIN") as copy:
+        for role, entries in sorted(block_cov.items()):
+            for (a, b), val in sorted(entries.items()):
+                copy.write_row((season, role, a, b, float(val), run))
+
+
+def read_block_covariances(conn, season, run):
+    """Read persisted per-role block covariances for an award year & run."""
+    out = defaultdict(dict)
+    for role, a, b, val in conn.execute(
+        "SELECT role, block_a, block_b, cov FROM agg.player_block_cov WHERE award_season = %s AND run_id = %s",
+        (season, run),
+    ).fetchall():
+        out[role][(a, b)] = float(val)
+    return dict(out)
+
+
+def _discipline_penalty(r):
+    """Explicit match-grade penalty for straight red, second yellow, own goals, and penalties conceded."""
+    penalty = 0.0
+    red = r.get("red_card") or 0
+    sy = r.get("second_yellow") or 0
+    # Do not double-count a second yellow that also incremented red_card.
+    if sy > 0:
+        penalty += MATCH_PENALTIES["second_yellow"]
+    elif red > 0:
+        penalty += MATCH_PENALTIES["red_card"]
+    og = r.get("own_goals") or 0
+    if og > 0:
+        penalty += MATCH_PENALTIES["own_goals"] * og
+    pen = r.get("penalties_conceded") or 0
+    if pen > 0:
+        penalty += MATCH_PENALTIES["penalties_conceded"] * pen
+    return penalty
+
+
+def match_contribution(r, refs, *, block_cov=None):
+    """Block scores and C of one player-match; None when no block can be measured.
+    When `block_cov` supplies role covariance Σ_r and only a subset M of blocks is observed,
+    normalizes variance by sqrt((w^T Σ w) / (w_M^T Σ_MM w_M)) instead of naive 1 / sum(w_M)."""
+    role = r["role"]
+    scores = _block_scores(r, refs)
+    full_w = WEIGHTS[role]
+    weights = {b: w for b, w in full_w.items() if b in scores}
     if not weights:
         return scores, None
-    return scores, sum(w * scores[b] for b, w in weights.items()) / sum(weights.values())
+    raw = sum(w * scores[b] for b, w in weights.items())
+    scale = None
+    cov = block_cov.get(role) if block_cov else None
+    if cov and len(weights) < len(full_w):
+        if all((a, b) in cov for a in full_w for b in full_w):
+            v_full = sum(wa * wb * cov[(a, b)] for a, wa in full_w.items() for b, wb in full_w.items())
+            v_obs = sum(wa * wb * cov[(a, b)] for a, wa in weights.items() for b, wb in weights.items())
+            if v_full > 1e-12 and v_obs > 1e-12:
+                scale = sqrt(v_full / v_obs)
+    if scale is None:
+        scale = 1.0 / sum(weights.values())
+    return scores, raw * scale + _discipline_penalty(r)
 
 
 def block_shares(role, scores):
@@ -2005,6 +2123,7 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
     excluded += [(r["edition"], r["match_id"], r["player_id"], "role_undetermined") for r in read if not r["role"]]
     del read
     refs = references(rows)  # kept with the ranking (step 3) for the grades of the matches that arrive after it (§69)
+    block_cov = block_covariances(rows, refs)
     count = len(rows)
     linked, top, women, clubs = team_leagues(rows, leagues)
     centre = level_centres(rows)
@@ -2016,7 +2135,7 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
     editions = []  # the edition's season of each player-match: where its grade is kept
     detailed = defaultdict(list)
     for i, r in enumerate(rows):
-        scores, c = match_contribution(r, refs)
+        scores, c = match_contribution(r, refs, block_cov=block_cov)
         level = None if r["own_elo"] is None else r["minutes_played"] / 90 * (r["own_elo"] - centre[bool(r.get("national"))]) / 400
         weight = weights.get(r["match_id"], 1.0)
         graded.append((r["role"], r.get("competition_id"), r["minutes_played"], c))
@@ -2110,6 +2229,7 @@ def refresh_players(conn, season, *, eligibility=ELIGIBILITY):
         if write_refs:
             write_grade_references(conn, *write_refs)
         write_contribution_refs(conn, season, refs, run)
+        write_block_covariances(conn, season, block_cov, run)
         if partial:
             # No year is graded against a partial year's own references (an earlier rule's run kept them).
             for table in ("agg.match_grade_roles", "agg.match_grade_spreads", "agg.match_grade_quantiles"):

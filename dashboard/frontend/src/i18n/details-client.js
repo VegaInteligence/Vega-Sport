@@ -1519,7 +1519,7 @@ export function localizeBreakoutSignal(breakout, td, locale = "fr-FR") {
   });
 }
 
-const THIRD_CELLS_SHARE = [5, 6, 5];
+const THIRD_CELLS_SHARE = [1, 1, 1];
 const shareList = (values) => {
   const sum = values.reduce((acc, v) => acc + v, 0);
   return sum ? values.map((v) => (100 * v) / sum) : values.map(() => null);

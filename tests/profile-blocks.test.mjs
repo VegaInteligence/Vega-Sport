@@ -30,8 +30,8 @@ test("a zone is named only when it clearly leads", () => {
   assert.match(plain(winger.text), /^60 % de ses actions dans le dernier tiers, 70 % côté droit, 10 % côté gauche$/);
   // 47 % against 40 %: under ten points ahead, so spread.
   assert.equal(zoneReading({ matches: 12, actions: 100, thirds: [13, 47, 40], sides: [34, 33, 33] }).title, "Présence répartie");
-  // A centre-forward: more actions in the middle third, but it is a larger third.
-  assert.equal(zoneReading({ matches: 13, actions: 329, thirds: [26, 168, 135], sides: [46, 226, 57] }).title, "Surtout dans l’axe");
+  // Equal thirds (33.3% each): 48 % middle vs 43 % final (under 10-point lead) stays spread by length, so only side leads.
+  assert.equal(zoneReading({ matches: 13, actions: 329, thirds: [30, 158, 141], sides: [46, 226, 57] }).title, "Surtout dans l’axe");
   assert.equal(zoneReading({ matches: 4, actions: 100, thirds: [0, 0, 100], sides: [100, 0, 0] }), null);
   assert.equal(zoneReading(null), null);
 });

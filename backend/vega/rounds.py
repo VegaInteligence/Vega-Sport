@@ -57,8 +57,8 @@ SLOT_ROLES = {
     "GK": ("goalkeeper",),
     "CB": ("centre_back",),
     "FB": ("full_back",),
-    "WB": ("full_back", "winger"),
-    "DM": ("defensive_midfielder", "central_midfielder"),
+    "WB": ("full_back",),
+    "DM": ("defensive_midfielder",),
     "CM": ("central_midfielder", "defensive_midfielder"),
     "AM": ("central_midfielder", "winger"),
     "W": ("winger",),
@@ -154,13 +154,32 @@ def assign(costs):
     return out
 
 
+def round_candidates(grades):
+    """Aggregate round match grades [(match, player, team, role, minutes, z)] into one candidate per player:
+    (player, role, total_minutes, weighted_z, team, best_match, max_single_match_minutes).
+    Tracks max_single_match_minutes separately so two 30-min double-gameweek cameos never pass >= 60 min."""
+    per_player = {}
+    best_match = {}
+    for match, player, team, role, minutes, z in grades:
+        entry = per_player.setdefault(player, [player, role, 0, 0.0, team, match, 0])
+        entry[3] = (entry[3] * entry[2] + z * minutes) / (entry[2] + minutes) if entry[2] + minutes else 0.0
+        entry[2] += minutes
+        if minutes > entry[6]:
+            entry[6] = minutes
+        rank_key = (minutes, z, -match)
+        if player not in best_match or rank_key > best_match[player]:
+            best_match[player] = rank_key
+            entry[1], entry[4], entry[5] = role, team, match
+    return [tuple(e) for e in per_player.values()]
+
+
 def team_of_round(candidates, minutes=TEAM_MINUTES):
     """The best eleven of a round: candidates [(player, role, minutes, z, …)] (one per
-    player). For each formation, the exact assignment maximising Σ z over its slots, a slot
-    taking only the roles it accepts; the formation with the best total (the order of
-    FORMATIONS breaks ties). (formation, total, [(slot index, line, slot, candidate)]), or
-    None when no formation can be filled."""
-    pool = [c for c in candidates if c[2] >= minutes]
+    player; optional 7th element `max_single_match_minutes`). For each formation, the exact assignment
+    maximising Σ z over its slots, a slot taking only the roles it accepts; the formation with the
+    best total (the order of FORMATIONS breaks ties). (formation, total, [(slot index, line, slot, candidate)]),
+    or None when no formation can be filled."""
+    pool = [c for c in candidates if (c[6] if len(c) > 6 else c[2]) >= minutes]
     # Only a role's best eleven can be picked: the search stays small.
     by_role = defaultdict(list)
     for c in pool:
@@ -393,23 +412,13 @@ def publish(conn, season, edition, key, played):
     grades = conn.execute(GRADES, (season, played)).fetchall()
     graded = {g[0] for g in grades}
     if played and len(graded) >= GRADED_SHARE * len(played):
-        per_player = {}
-        best_match = {}
-        for match, player, team, role, minutes, z in grades:
-            entry = per_player.setdefault(player, [player, role, 0, 0.0, team, match])
-            entry[3] = (entry[3] * entry[2] + z * minutes) / (entry[2] + minutes) if entry[2] + minutes else 0.0
-            entry[2] += minutes
-            rank_key = (minutes, z, -match)
-            if player not in best_match or rank_key > best_match[player]:
-                best_match[player] = rank_key
-                entry[1], entry[4], entry[5] = role, team, match
-        best = team_of_round([tuple(e) for e in per_player.values()])
+        best = team_of_round(round_candidates(grades))
         if best:
             formation, _, slots = best
             with conn.cursor().copy(
                 "COPY agg.round_teams(competition_season_id, round_key, slot, line, slot_role, formation, player_id, team_id, match_id, season_id, role, minutes, z) FROM STDIN"
             ) as copy:
-                for index, line, slot, (player, role, minutes, z, team, match) in slots:
+                for index, line, slot, (player, role, minutes, z, team, match, *_) in slots:
                     copy.write_row((edition, key, index, line, slot, formation, player, team, match, season, role, minutes, z))
     race = race_after(conn, edition, key, season)
     with conn.cursor().copy(

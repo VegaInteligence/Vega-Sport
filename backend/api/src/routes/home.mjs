@@ -115,8 +115,8 @@ const windowJson = (relation) => `(SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER B
 const BOARDS = [
   ["goals", "goals>0", "goals DESC,coalesce(xg,0) DESC,player_id", 10],
   ["assists", "assists>0", "assists DESC,coalesce(xa,0) DESC,player_id", 10],
-  ["clinical", "goals>=4 AND xg IS NOT NULL", "goals-xg DESC,player_id", 8],
-  ["wasteful", "xg>=3", "goals-xg,player_id", 8],
+  ["clinical", "finishing_goals>=4 AND finishing_xg IS NOT NULL AND finishing_count>0", "finishing_goals-finishing_xg DESC,player_id", 8],
+  ["wasteful", "finishing_xg>=3 AND finishing_goals IS NOT NULL AND finishing_count>0", "finishing_goals-finishing_xg,player_id", 8],
   ["grade", "grade IS NOT NULL AND grade_minutes>=(SELECT graded_min FROM grade_minimum)", "grade DESC,player_id", 10],
 ];
 
@@ -202,14 +202,15 @@ export function homeReadQuery(filters, params, now, editions) {
     'played',${alias}.played,'points',${alias}.points,'goalsFor',${alias}.goals_for,'goalsAgainst',${alias}.goals_against,
     'cleanSheets',${alias}.clean_sheets,'results',${alias}.results,'cumulative',${alias}.cumulative,
     'difference',${alias}.difference,'form',${alias}.form,'streak',${alias}.streak,'rank',${alias}.rank)`;
-  const seasonRow = (alias) => `jsonb_build_object('playerId',api.public_id('player',${alias}.player_id),'name',${alias}.name,'imageUrl',${alias}.image_url,
+  const seasonRow = (alias, { paired = false } = {}) => `jsonb_build_object('playerId',api.public_id('player',${alias}.player_id),'name',${alias}.name,'imageUrl',${alias}.image_url,
     'team',${alias}.team,'teamId',api.public_id('team',${alias}.team_id),'date',${alias}.date,
     'lastId',api.public_id('match',${alias}.last_match_id)||':'||api.public_id('player',${alias}.player_id),'apps',${alias}.apps,
-    'minutes',${alias}.minutes,'goals',${alias}.goals,'assists',${alias}.assists,'xg',${alias}.xg,'xa',${alias}.xa,
-    'xgMatches',${alias}.xg_matches,'xaMatches',${alias}.xa_matches,'gradeMinutes',${alias}.grade_minutes,'gradeCount',${alias}.grade_count,'grade',${alias}.grade)`;
+    'minutes',${alias}.minutes,'goals',${paired ? `coalesce(${alias}.finishing_goals,${alias}.goals)` : `${alias}.goals`},'assists',${alias}.assists,'xg',${paired ? `coalesce(${alias}.finishing_xg,${alias}.xg)` : `${alias}.xg`},'xa',${alias}.xa,
+    'xgMatches',${paired ? `coalesce(${alias}.finishing_count,${alias}.xg_matches)` : `${alias}.xg_matches`},'xaMatches',${alias}.xa_matches,'gradeMinutes',${alias}.grade_minutes,'gradeCount',${alias}.grade_count,'grade',${alias}.grade)`;
   const leaders = (key) => {
     const [, predicate, order, limit] = BOARDS.find(([name]) => name === key);
-    return `(SELECT coalesce(jsonb_agg(${seasonRow("p")} ORDER BY ${order}),'[]'::jsonb)
+    const paired = key === "clinical" || key === "wasteful";
+    return `(SELECT coalesce(jsonb_agg(${seasonRow("p", { paired })} ORDER BY ${order}),'[]'::jsonb)
     FROM (SELECT * FROM season_rows WHERE ${predicate} ORDER BY ${order} LIMIT ${limit}) p)`;
   };
   const sql = `/*vega:v2:home*/
@@ -334,10 +335,13 @@ dirty AS MATERIALIZED (
 ), streak AS MATERIALIZED (
  SELECT * FROM ranked WHERE streak>=3 AND ${notCup()} ORDER BY streak DESC,rank,league_id LIMIT 1
 ), table_totals AS MATERIALIZED (
- -- A league's season: two games against every other side. A cup's league phase: the
- -- games its sides have on the calendar so far (UEFA publishes its rounds as they come).
+ -- Real schedule length when non-double-round-robin leagues (e.g. Scotland 38, MLS 34) publish their full
+ -- calendar; otherwise (team_count - 1) * 2 for leagues and max(scheduled) for UEFA league phases.
  SELECT league_id,count(*)::int team_count,max(played) played,
- (CASE WHEN ${notCup()} THEN greatest(0,(count(*)-1)*2) ELSE max(scheduled) END)::int games FROM ranked GROUP BY league_id
+ (CASE WHEN ${notCup()} THEN
+   CASE WHEN max(scheduled)>greatest(0,(count(*)-1)*2) OR max(scheduled)>=24 THEN max(scheduled)
+        ELSE greatest(0,(count(*)-1)*2) END
+  ELSE max(scheduled) END)::int games FROM ranked GROUP BY league_id
 ), displayed_tables AS (
  SELECT t.* FROM table_totals t LEFT JOIN api.competitions c ON c.id=t.league_id
  WHERE t.played>0 AND t.team_count>=4 ORDER BY ${tableOrder("t")} LIMIT 10
@@ -370,14 +374,25 @@ dirty AS MATERIALIZED (
   rank() OVER(ORDER BY abs(home_score-away_score) DESC,home_score+away_score DESC,kickoff DESC) rk
   FROM weekly w WHERE abs(home_score-away_score)>=3
  ) b WHERE b.rk=1 ORDER BY api.public_id('match',b.match_id) LIMIT 1
+), finishing_stats AS MATERIALIZED (
+ -- Paired goals & xG support (128): only finished matches where both goals and xG are known.
+ SELECT e.player_id,sum(e.finishing_goals)::float8 finishing_goals,sum(e.finishing_xg)::float8 finishing_xg,
+ sum(e.finishing_count)::int finishing_count
+ FROM api.player_list_editions e
+ WHERE ${seasonPin("e")} AND e.competition_season_id=ANY(${ids}::int[]) AND e.finishing_count>0
+ GROUP BY e.player_id
 ), season_stats AS MATERIALIZED (
  -- The season's totals from agg.player_season_stats (api.home_season_players, 046), summed
  -- over the scope's editions without upfront player_grade_editions Hash Left Join (GH374-5).
  SELECT s.player_id,sum(s.appearances)::int apps,sum(s.minutes) minutes,sum(s.goals) goals,sum(s.assists) assists,
  CASE WHEN sum(s.xg_matches)=sum(s.appearances) THEN sum(s.xg) END xg,
  CASE WHEN sum(s.xa_matches)=sum(s.appearances) THEN sum(s.xa) END xa,
- sum(s.xg_matches)::int xg_matches,sum(s.xa_matches)::int xa_matches
+ sum(s.xg_matches)::int xg_matches,sum(s.xa_matches)::int xa_matches,
+ coalesce(max(fs.finishing_goals),CASE WHEN sum(s.xg_matches)=sum(s.appearances) THEN sum(s.goals)::float8 END) finishing_goals,
+ coalesce(max(fs.finishing_xg),CASE WHEN sum(s.xg_matches)=sum(s.appearances) THEN sum(s.xg)::float8 END) finishing_xg,
+ coalesce(max(fs.finishing_count),CASE WHEN sum(s.xg_matches)=sum(s.appearances) THEN sum(s.xg_matches)::int ELSE 0 END)::int finishing_count
  FROM api.home_season_players s
+ LEFT JOIN finishing_stats fs ON fs.player_id=s.player_id
  WHERE ${seasonPin("s")} AND s.competition_season_id=ANY(${ids}::int[]) AND s.appearances>0
  GROUP BY s.player_id
 ), grade_minimum AS (SELECT greatest(450,round(coalesce(max(minutes),0)*0.4)) graded_min FROM season_stats),
@@ -991,7 +1006,9 @@ export function localCompetitions(rows) {
   const competitions = [];
   for (const r of rows)
     if (!competitions.some((c) => c.id === r.id)) competitions.push({ id: r.id, name: r.name, country: r.country, level: r.level == null ? null : Number(r.level) });
-  const top = rows.find((r) => r.kind === "league" && r.level != null);
+  const top =
+    rows.find((r) => r.kind === "league" && r.level != null)
+    || rows.find((r) => r.kind == null && r.level != null);
   return { competitions, tableEdition: top ? Number(top.competition_season_id) : null };
 }
 
