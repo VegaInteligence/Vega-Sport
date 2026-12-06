@@ -1234,7 +1234,13 @@ export function awardCriteriaScores(r = {}) {
     return Number.isFinite(n) && n >= 0 && n <= 1 ? round(100 * n, 1) : null;
   };
 
-  let individualScore = persistedUnit(r.individual_score);
+  const persistedIndividual = persistedUnit(r.individual_score);
+  const persistedCollective = persistedUnit(r.collective_score);
+  const persistedFairPlay = persistedUnit(r.fair_play_score);
+  const hasPersisted =
+    persistedIndividual !== null || persistedCollective !== null || persistedFairPlay !== null;
+
+  let individualScore = persistedIndividual;
   if (individualScore === null) {
     const zI = r.z_individual == null ? null : Number(r.z_individual);
     if (zI != null && Number.isFinite(zI)) {
@@ -1242,7 +1248,7 @@ export function awardCriteriaScores(r = {}) {
     }
   }
 
-  let collectiveScore = persistedUnit(r.collective_score);
+  let collectiveScore = persistedCollective;
   if (collectiveScore === null) {
     const zC = r.z_collective == null ? null : Number(r.z_collective);
     const rawC = r.collective == null ? null : Number(r.collective);
@@ -1254,14 +1260,17 @@ export function awardCriteriaScores(r = {}) {
   }
 
   const fpMin = r.fair_play_minutes == null ? null : Number(r.fair_play_minutes);
+  // Migration 205 backfilled fair_play_covered with DEFAULT false on pre-v2 legacy rows where
+  // persisted sub-scores remain null; only treat fair_play_covered=false as authoritative when
+  // persisted sub-scores are present.
   const fairPlayCovered =
-    typeof r.fair_play_covered === "boolean"
+    hasPersisted && typeof r.fair_play_covered === "boolean"
       ? r.fair_play_covered
-      : fpMin != null && Number.isFinite(fpMin) && fpMin > 0;
-  let fairPlayScore = persistedUnit(r.fair_play_score);
+      : r.fair_play_covered === true || (fpMin != null && Number.isFinite(fpMin) && fpMin > 0);
+  let fairPlayScore = persistedFairPlay;
   if (fairPlayScore === null) {
     const zF = r.z_fair_play == null ? null : Number(r.z_fair_play);
-    if ((typeof r.fair_play_covered === "boolean" && !fairPlayCovered) || (fpMin != null && Number.isFinite(fpMin) && !fairPlayCovered)) {
+    if ((hasPersisted && r.fair_play_covered === false) || (fpMin != null && Number.isFinite(fpMin) && !fairPlayCovered)) {
       fairPlayScore = 50;
     } else if (zF != null && Number.isFinite(zF)) {
       fairPlayScore = round(100 / (1 + Math.exp(-clamp(zF / AWARD_FAIR_PLAY_SCALE_Z, -30, 30))), 1);

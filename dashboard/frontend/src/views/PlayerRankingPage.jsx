@@ -16,6 +16,7 @@ import { number } from "../services/format.js";
 import {
   awardCriteria,
   isAwardSeasonSettled,
+  isPublishedAwardRanking,
   useBallonDorRanking,
   useBreakouts,
 } from "../services/ballon-dor.js";
@@ -156,7 +157,7 @@ function AwardCriteriaCard({ entry, criteria }) {
   );
 }
 
-function PodiumPlace({ rank, medal, entry, second, season, settled, hover }) {
+function PodiumPlace({ rank, medal, entry, second, season, settled, publishedAward, hover }) {
   const { t } = useI18n();
   const scoreRef = useRef(null);
   const links = useEntryLinks(entry),
@@ -203,7 +204,7 @@ function PodiumPlace({ rank, medal, entry, second, season, settled, hover }) {
         <Avatar entry={entry} className="podium-avatar" priority={rank === 1} />
       )}
       <div className="podium-identity">
-        {rank === 1 && (
+        {rank === 1 && (!settled || publishedAward) && (
           <span className={`podium-kicker${settled ? " is-settled" : ""}`}>
             {settled
               ? t("ballonDor.seasonWinner", { season })
@@ -415,6 +416,7 @@ export default function PlayerRankingPage() {
     seasons = f.manifest?.seasons || [],
     settled = isAwardSeasonSettled(f.season, seasons, f.manifest?.defaultSeason),
     ranking = useBallonDorRanking(f.season),
+    publishedAward = isPublishedAwardRanking(ranking),
     hover = useHoverBubble({ width: 310, interactive: true });
   return (
     <Layout
@@ -444,6 +446,7 @@ export default function PlayerRankingPage() {
             second={place.rank === 1 ? ranking?.find((e) => e.rank === 2) : undefined}
             season={f.season}
             settled={settled}
+            publishedAward={publishedAward}
             hover={hover}
           />
         ))}

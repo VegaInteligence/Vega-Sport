@@ -41,6 +41,7 @@ test("R6 the Ballon d'Or marks the favourite players' places", async () => {
         useBreakouts: () => [],
         awardCriteria: () => null,
         isAwardSeasonSettled: () => false,
+        isPublishedAwardRanking: () => false,
       },
       "../services/power-ranking.js": { ROLE_LABEL: {} },
     });

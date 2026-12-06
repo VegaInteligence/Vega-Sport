@@ -41,6 +41,22 @@ export function isAwardSeasonSettled(season, seasons = [], defaultSeason = null,
   return archiveSeason(season, latest, now);
 }
 
+/** True only when the loaded ranking rows come from a published /api/rankings/award race (not /api/rankings/level fallback). */
+export function isPublishedAwardRanking(rows) {
+  if (!Array.isArray(rows) || !rows.length) return false;
+  const first = rows[0];
+  if (first?.rankingSource === "level") return false;
+  if (first?.rankingSource === "award") return true;
+  return (
+    first?.individual !== undefined ||
+    first?.collective !== undefined ||
+    first?.individualScore !== undefined
+  );
+}
+
+const tagRankingRows = (rows, rankingSource) =>
+  Array.isArray(rows) ? rows.map((row) => ({ ...row, rankingSource })) : null;
+
 const isNotFound = (error) => error?.status === 404 || /\bHTTP 404\b/.test(error?.message || "");
 
 const normalizePlayerLevel = (p) =>
@@ -60,12 +76,12 @@ export function useBallonDorRanking(season, enabled = true) {
     `power-ranking:players:${season || "none"}`,
     () =>
       json("/api/rankings/award?" + new URLSearchParams({ season, limit: "30" }))
-        .then((body) => body.rows || null)
+        .then((body) => tagRankingRows(body.rows, "award"))
         // Before the season's award race is published (HTTP 404), fall back to the top-30 level ranking.
         .catch((error) => {
           if (!isNotFound(error)) return Promise.reject(error);
           return json("/api/rankings/level?" + new URLSearchParams({ season, universe: "men", limit: "30" }))
-            .then((body) => body.rows || null)
+            .then((body) => tagRankingRows(body.rows, "level"))
             .catch((fallbackErr) => (isNotFound(fallbackErr) ? null : Promise.reject(fallbackErr)));
         }),
     Boolean(season) && enabled,

@@ -71,6 +71,15 @@ test("BD-3: isAwardSeasonSettled distinguishes finished seasons from the active 
   // Even without explicit defaultSeason, falls back to seasons[0].id
   assert.equal(mod.isAwardSeasonSettled("2024/2025", seasons, undefined, now), true);
   assert.equal(mod.isAwardSeasonSettled("2026/2027", seasons, undefined, now), false);
+
+  // Winner label must only activate for a published award ranking, never a /api/rankings/level fallback
+  assert.equal(typeof mod.isPublishedAwardRanking, "function", "isPublishedAwardRanking must be exported");
+  assert.equal(mod.isPublishedAwardRanking([{ rank: 1, rankingSource: "award", score: 79.1 }]), true);
+  assert.equal(mod.isPublishedAwardRanking([{ rank: 1, rankingSource: "level", score: 80.2, own: 12.1 }]), false);
+  assert.equal(mod.isPublishedAwardRanking([{ rank: 1, individual: 21.4, collective: 0.5, score: 79.1 }]), true);
+  assert.equal(mod.isPublishedAwardRanking([{ rank: 1, own: 12.1, club: 7.2, score: 80.2 }]), false);
+  assert.equal(mod.isPublishedAwardRanking(null), false);
+  assert.equal(mod.isPublishedAwardRanking([]), false);
 });
 
 test("BD-4: PlayerRankingPage wires hover/tap 3-criteria bubble and settled winner label across all 8 locales", async () => {

@@ -78,6 +78,22 @@ test("BD-1a: awardCriteriaScores matches award.py bounded [0..100] sub-scores an
     fairPlayScore: 72.5,
     fairPlayCovered: true,
   });
+
+  // Unbackfilled legacy row upgraded by migration 205: fair_play_covered defaults to false
+  // while persisted sub-scores are null -> must use fair_play_minutes > 0 & z_fair_play
+  const legacyDefaultCoverage = awardCriteriaScores({
+    individual_score: null,
+    collective_score: null,
+    fair_play_score: null,
+    fair_play_covered: false,
+    z_individual: 6.82,
+    collective: 0.67,
+    z_collective: 0.5454,
+    z_fair_play: 0.54,
+    fair_play_minutes: 4023,
+  });
+  assert.equal(legacyDefaultCoverage.fairPlayCovered, true);
+  assert.equal(legacyDefaultCoverage.fairPlayScore, 57.4);
 });
 
 test("BD-1b: /api/rankings/award and /api/rankings/award/player expose 3-criteria sub-scores", async () => {
