@@ -195,7 +195,10 @@
   color: var(--muted);
   font-size: var(--text-sm);
 }
-.scoreboard-formation {
+.scoreboard-formation,
+.scoreboard-venue,
+.scoreboard-venue-sep,
+.scoreboard-sep {
   font-style: normal;
   white-space: nowrap;
 }
@@ -592,7 +595,10 @@
     flex: 1 1 auto;
     flex-direction: column;
   }
-  .match-overview-grid > .card > .card-body > :is(.comparison-stats, .match-goals, .club-match-list, .context-players),
+  .match-overview-grid
+    > .card
+    > .card-body
+    > :is(.comparison-stats, .match-goals, .club-match-list, .context-players),
   .match-overview-grid > .card > .card-body > .comparison-stats > .stat-rows {
     display: flex;
     flex: 1 1 auto;
@@ -612,12 +618,18 @@
     justify-content: flex-start;
   }
   /* The best grades end with the shot map beside them (hugo, 25 Nov): the rows share the card's height. */
-  .match-overview-grid > .match-leaders-card > .card-body > .match-leaders-list {
+  .match-overview-grid
+    > .match-leaders-card
+    > .card-body
+    > .match-leaders-list {
     display: flex;
     flex: 1 1 auto;
     flex-direction: column;
   }
-  .match-overview-grid > .match-leaders-card .match-leaders-list > .match-player-row {
+  .match-overview-grid
+    > .match-leaders-card
+    .match-leaders-list
+    > .match-player-row {
     flex: 1 1 auto;
   }
   /* The goals keep their separators touching: each row grows, its content centred. */
@@ -1296,4 +1308,3 @@
     font-size: 16px;
   }
 }
-

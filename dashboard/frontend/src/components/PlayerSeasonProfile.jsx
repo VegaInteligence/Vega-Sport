@@ -316,35 +316,37 @@ function ProfileLayout({
           actions={stripActions}
         />
       )}
-      <div className="player-top">
-        {backHref && (
-          <BackLink
-            className="player-back"
-            href={backHref}
-            label={t("nav.players")}
+      <div className="player-page-stack">
+        <div className="player-top">
+          {backHref && (
+            <BackLink
+              className="player-back"
+              href={backHref}
+              label={t("nav.players")}
+            />
+          )}
+          {bar}
+        </div>
+        <div className="player-rail-wrap" ref={railRef}>
+          <PlayerScoutRail
+            id={id}
+            data={data}
+            identity={identity}
+            fallbackUrl={fallbackUrl}
+            showIdentity={showIdentity}
+            profile={profile}
+            record={record}
+            season={season}
+            team={team}
+            playingTime={playingTime}
+            vega={vega}
+            actions={actions}
           />
-        )}
-        {bar}
+        </div>
+        <PlayerScoutExtras value={extras}>
+          <div className="player-main">{children}</div>
+        </PlayerScoutExtras>
       </div>
-      <div ref={railRef}>
-        <PlayerScoutRail
-          id={id}
-          data={data}
-          identity={identity}
-          fallbackUrl={fallbackUrl}
-          showIdentity={showIdentity}
-          profile={profile}
-          record={record}
-          season={season}
-          team={team}
-          playingTime={playingTime}
-          vega={vega}
-          actions={actions}
-        />
-      </div>
-      <PlayerScoutExtras value={extras}>
-        <div className="player-main">{children}</div>
-      </PlayerScoutExtras>
     </>
   );
 }

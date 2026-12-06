@@ -211,9 +211,12 @@ function useCondensed(header, path) {
         return;
       }
       const heading = document.querySelector("#main h1");
+      const anchorSelector = heading?.dataset.phoneAnchor;
+      const anchor =
+        (anchorSelector && document.querySelector(anchorSelector)) || heading;
       const bottom = header.current?.getBoundingClientRect().bottom || 0;
       const under =
-        Boolean(heading) && heading.getBoundingClientRect().bottom <= bottom;
+        Boolean(anchor) && anchor.getBoundingClientRect().bottom <= bottom;
       // A page may name itself differently on a phone (data-phone-title: the calendar is « Matchs » there).
       const title = under
         ? (heading.dataset.phoneTitle || heading.textContent)
@@ -230,15 +233,38 @@ function useCondensed(header, path) {
     const schedule = () => {
       if (!frame) frame = requestAnimationFrame(measure);
     };
+    const main = document.getElementById("main");
+    let watch = null;
+    const syncObserver = () => {
+      if (phone.matches && main && typeof MutationObserver !== "undefined") {
+        if (!watch) {
+          watch = new MutationObserver(schedule);
+          watch.observe(main, {
+            subtree: true,
+            attributes: true,
+            attributeFilter: ["data-phone-title", "data-phone-anchor"],
+          });
+        }
+      } else if (watch) {
+        watch.disconnect();
+        watch = null;
+      }
+    };
+    const onPhoneChange = () => {
+      syncObserver();
+      schedule();
+    };
     measure();
+    syncObserver();
     window.addEventListener("scroll", schedule, { passive: true });
     window.addEventListener("resize", schedule);
-    phone.addEventListener("change", schedule);
+    phone.addEventListener("change", onPhoneChange);
     return () => {
       cancelAnimationFrame(frame);
+      watch?.disconnect();
       window.removeEventListener("scroll", schedule);
       window.removeEventListener("resize", schedule);
-      phone.removeEventListener("change", schedule);
+      phone.removeEventListener("change", onPhoneChange);
     };
   }, [header, path]);
   return state;

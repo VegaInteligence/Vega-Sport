@@ -282,6 +282,19 @@ html[data-theme="light"] {
   .topbar.is-scrolled::before {
     opacity: 1;
   }
+  /* Detail pages: seal solidly down to the sticky tab strip at var(--header-h) so scrolled borders never peek. */
+  .topbar.is-detail::before {
+    inset: 0 0 -10px;
+    background: linear-gradient(
+      var(--bg) calc(var(--header-h) + 1px),
+      transparent
+    );
+    -webkit-mask: linear-gradient(
+      #000 calc(var(--header-h) + 1px),
+      transparent
+    );
+    mask: linear-gradient(#000 calc(var(--header-h) + 1px), transparent);
+  }
   /* Away from a tab's root, the back button takes the logo's place. */
   .topbar.is-detail .brand {
     display: none;
@@ -333,6 +346,22 @@ html[data-theme="light"] {
   }
   .topbar:has(.topbar-page-actions > :nth-child(3)) .topbar-title {
     max-width: calc(100% - 2 * (var(--page-gutter) + 132px));
+  }
+  /* Detail pages: asymmetric bounds (44 px back button on the left vs 2–3 actions on the right) so names and scores fit. */
+  .topbar.is-detail .topbar-title {
+    left: calc(var(--page-gutter) + 46px);
+    right: calc(var(--page-gutter) + 92px);
+    max-width: none;
+    text-align: center;
+    transform: translateY(calc(-50% + 4px));
+  }
+  .topbar.is-detail.is-condensed .topbar-title {
+    transform: translateY(-50%);
+  }
+  .topbar.is-detail:has(.topbar-page-actions > :nth-child(3)) .topbar-title {
+    right: calc(var(--page-gutter) + 132px);
+    max-width: none;
+    text-align: left;
   }
   /* The search and the account: one capsule of glass at the right. */
   .topbar .topbar-actions {

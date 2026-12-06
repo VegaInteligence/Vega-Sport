@@ -120,7 +120,10 @@ a.step:focus-visible,
   box-sizing: border-box;
   padding: 10px 16px 11px;
   border: 0;
-  border-radius: var(--match-radius, 22px); /* § 75: the match page's rounding (match-pills.css). */
+  border-radius: var(
+    --match-radius,
+    22px
+  ); /* § 75: the match page's rounding (match-pills.css). */
   background: var(--pill-quiet);
   color: var(--ink);
   text-decoration: none;
@@ -608,19 +611,36 @@ button.center:active {
   }
 }
 
+/* Dark-ink leagues (Ligue 1, Premier League, Champions League) invert on dark backgrounds. */
+:global(html[data-theme="dark"])
+  .center:is(
+    [data-league="l_3FJFUl"],
+    [data-league="l_4WFCIZ"],
+    [data-league="l_0bfbkO"]
+  )
+  :global(.crest)
+  img {
+  filter: brightness(0) invert(0.92);
+}
+
 /* ------------------------------------------------------------------------ phone */
 @media (max-width: 640px) {
+  .top {
+    justify-content: center;
+    gap: 0;
+    margin-bottom: 4px;
+  }
   .crumbs {
+    justify-content: center;
+    width: 100%;
     gap: 6px;
   }
   .centerSeason {
     display: none;
   }
-  .thread {
-    grid-template-columns: minmax(0, 1fr);
-    margin: 12px 0 14px;
-  }
-  .thread > .step {
+  /* Phase 3 (GH #457): keep the round picker dialog trigger, hide the 12-card matchday carousel on phones. */
+  .thread,
+  .threadLoading {
     display: none;
   }
   .tile {

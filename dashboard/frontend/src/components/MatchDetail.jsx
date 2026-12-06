@@ -962,9 +962,34 @@ export default function MatchDetail({ match: initialMatch }) {
   const standing = (team) => {
     const row = upcoming ? tableRow(table, team.id) : null;
     return row
-      ? ` · ${formatOrdinal(row.position, lang) || place(row.position)} · ${number(row.points)} ${t("common.pts")}`
+      ? `${formatOrdinal(row.position, lang) || place(row.position)} · ${number(row.points)} ${t("common.pts")}`
       : "";
   };
+  const homeStanding = standing(match.home);
+  const awayStanding = standing(match.away);
+  // Concise club label for the phone's condensed topbar so long names never push the score off-screen.
+  const phoneShort = (name) => {
+    const stripped = String(name || "")
+      .replace(
+        /^(?:FC|RC|CF|CD|UD|SD|CA|AS|AC|SC|SV|SS|SSC|OGC|RSC|RCD|Real Club|Club Deportivo|Olympique de|Olympique)\s+/i,
+        "",
+      )
+      .replace(/\s+(?:FC|CF|SC|AC|BC|SV|1907|1899)$/i, "")
+      .replace(/\s+de\s+A\s+Coruña$/i, "")
+      .trim();
+    const label = stripped || String(name || "").trim();
+    return label.length > 13 ? `${label.slice(0, 12).trimEnd()}…` : label;
+  };
+  const phoneScore = liveScore
+    ? `${number(liveScore.home)}–${number(liveScore.away)}`
+    : !upcoming &&
+        !isOffUnplayed &&
+        !liveProbePending &&
+        match.home?.score != null &&
+        match.away?.score != null
+      ? `${number(match.home.score)}–${number(match.away.score)}`
+      : "–";
+  const phoneTitle = `${phoneShort(homeName)} ${phoneScore} ${phoneShort(awayName)}`;
   const left = upcoming
     ? (localizeCountdown(match.timeUtc, now, td) ??
       countdown(match.timeUtc, now))
@@ -1056,7 +1081,11 @@ export default function MatchDetail({ match: initialMatch }) {
         className="match-scoreboard"
         aria-label={td("match.scoreboardAria")}
       >
-        <h1 className="sr-only">
+        <h1
+          className="sr-only"
+          data-phone-title={phoneTitle}
+          data-phone-anchor=".scoreboard-main"
+        >
           {homeName} — {awayName}
         </h1>
         <div className="scoreboard-main">
@@ -1069,10 +1098,10 @@ export default function MatchDetail({ match: initialMatch }) {
             <div>
               <strong>{homeName}</strong>
               <span>
-                {t("filters.venue.home")}
+                <em className="scoreboard-venue">{t("filters.venue.home")}</em>
                 {match.home.formation ? (
                   <>
-                    {" · "}
+                    <em className="scoreboard-venue-sep">{" · "}</em>
                     <em className="scoreboard-formation">
                       {match.home.formation}
                     </em>
@@ -1080,7 +1109,22 @@ export default function MatchDetail({ match: initialMatch }) {
                 ) : (
                   ""
                 )}
-                {standing(match.home)}
+                {homeStanding ? (
+                  <>
+                    <em
+                      className={
+                        match.home.formation
+                          ? "scoreboard-sep"
+                          : "scoreboard-venue-sep"
+                      }
+                    >
+                      {" · "}
+                    </em>
+                    {homeStanding}
+                  </>
+                ) : (
+                  ""
+                )}
               </span>
             </div>
           </Link>
@@ -1139,10 +1183,10 @@ export default function MatchDetail({ match: initialMatch }) {
             <div>
               <strong>{awayName}</strong>
               <span>
-                {t("filters.venue.away")}
+                <em className="scoreboard-venue">{t("filters.venue.away")}</em>
                 {match.away.formation ? (
                   <>
-                    {" · "}
+                    <em className="scoreboard-venue-sep">{" · "}</em>
                     <em className="scoreboard-formation">
                       {match.away.formation}
                     </em>
@@ -1150,7 +1194,22 @@ export default function MatchDetail({ match: initialMatch }) {
                 ) : (
                   ""
                 )}
-                {standing(match.away)}
+                {awayStanding ? (
+                  <>
+                    <em
+                      className={
+                        match.away.formation
+                          ? "scoreboard-sep"
+                          : "scoreboard-venue-sep"
+                      }
+                    >
+                      {" · "}
+                    </em>
+                    {awayStanding}
+                  </>
+                ) : (
+                  ""
+                )}
               </span>
             </div>
           </Link>
