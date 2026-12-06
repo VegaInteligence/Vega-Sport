@@ -1674,8 +1674,11 @@ html[data-theme="light"] {
   max-width: 100%;
 }
 @media (max-width: 640px) {
+  /* One column, one line: wrapped, the column's line took its widest card's whole text width and ran
+     past the screen, widening the page under a phone's fixed bars (GH #422). */
   .home-stack {
     flex-direction: column;
+    flex-wrap: nowrap;
   }
   .home-number-value {
     font-size: 64px;
@@ -2075,23 +2078,17 @@ html[data-theme="light"] {
   white-space: nowrap;
 }
 @media (max-width: 640px) {
-  /* The results strip: a team's row is 44px, the match links above and
-     below it 32px. */
+  /* The results strip: compact rows, its sizes in phone-density.css (GH #422). */
   .home-tick {
     gap: 0;
   }
   .home-tick-top {
     align-items: center;
-    min-height: 32px;
-  }
-  .home-tick-team {
-    min-height: 44px;
   }
   .home-tick-foot {
     display: flex;
     flex-direction: column;
     justify-content: center;
-    min-height: 32px;
   }
   .home-tabs button {
     min-height: 44px;

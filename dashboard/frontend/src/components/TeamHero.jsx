@@ -28,7 +28,7 @@ export default function TeamHero({ mark, name, sub = [], segments, actions, figu
         </div>
         <div className="team-hero-bar">
           {segments && <div className="home-settings team-hero-track">{segments}</div>}
-          {actions}
+          {actions && <div className="team-hero-actions">{actions}</div>}
         </div>
       </div>
       {figures.length > 0 && (

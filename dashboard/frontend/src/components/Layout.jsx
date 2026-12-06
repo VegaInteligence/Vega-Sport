@@ -14,6 +14,7 @@ import { advancedChips, countAdvanced } from "../services/advanced-filters.js";
 import SiteHeader from "./SiteHeader.jsx";
 import SiteFooter from "./SiteFooter.jsx";
 import TabBar from "./TabBar.jsx";
+import { SectionSegments } from "./SiteNavigation.jsx";
 import PageWorkspace from "./PageWorkspace.jsx";
 import NavigationPrefetch from "./NavigationPrefetch.jsx";
 import PlayerSearchResults from "./PlayerSearchResults.jsx";
@@ -474,6 +475,8 @@ export default function Layout({
               {headingActions && <div className="heading-actions">{headingActions}</div>}
             </div>
           )}
+          {/* Phones: the section's pages as segments (GH #422). */}
+          <SectionSegments path={path} href={f.navigationHref || f.href} />
           {subnav}
           {filters &&
             (playersBar ? (
@@ -491,7 +494,7 @@ export default function Layout({
           {children}
         </PageWorkspace>
         <SiteFooter href={f.navigationHref || f.href} path={path} />
-        <TabBar path={path} href={f.navigationHref || f.href} />
+        <TabBar href={f.navigationHref || f.href} />
       </div>
       {f.player && (
         <Suspense fallback={null}>

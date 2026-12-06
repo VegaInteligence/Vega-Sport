@@ -1030,6 +1030,14 @@
   .kpis {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+  /* The phone's key figures: 20px (GH #422). */
+  .kpi {
+    gap: 2px;
+    padding: 10px 12px;
+  }
+  .kpi strong {
+    font-size: 20px;
+  }
   .grid4 {
     grid-template-columns: minmax(0, 1fr);
   }

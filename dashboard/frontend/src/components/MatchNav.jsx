@@ -738,7 +738,7 @@ export default function MatchHead({ match, competition, back, logo, actions, cur
             <span className={`${s.center} ${s.centerStatic}`}>{label}</span>
           )}
         </div>
-        <div className={s.actions}>{actions}</div>
+        <div className={`${s.actions} match-head-actions`}>{actions}</div>
       </div>
       {loading && (
         <div className={s.threadLoading} data-loading aria-hidden="true" />

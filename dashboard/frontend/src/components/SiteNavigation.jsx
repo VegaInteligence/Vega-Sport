@@ -1,9 +1,11 @@
 "use client";
 /* The site's navigation (VI-41): the header groups the pages under menus by
- * use, opened on hover; on phones the tab bar opens each section in a sheet. */
+ * use, opened on hover; on phones the tab bar holds the sections and a section's
+ * pages show as segments (GH #422). */
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Media } from "./UI.jsx";
 import Link from "next/link";
+import { usePhoneTab } from "../hooks/usePhoneTab.js";
 import {
   Archive,
   CalendarDays,
@@ -386,9 +388,21 @@ export function HeaderMenus({ path, href }) {
   );
 }
 
-/** Phones: a tab opens its section's pages in a sheet above the tab bar. */
-export function PhoneSheet({ section, path, href, onClose }) {
+/* A section's pages as segments: short names where the bar is narrow. */
+const SEGMENT_LABEL_KEYS = {
+  competitions: "nav.segmentAllCompetitions",
+  players: "nav.segmentAllPlayers",
+  "player-ranking": "nav.segmentBallonDor",
+};
+
+/**
+ * Phones (GH #422): on a section's list page, the section's pages as segments under the title
+ * (Toutes · Archives, Clubs · Nations, Tous · Power Ranking · Ballon d'Or), where the tab bar's
+ * sheet used to list them. Hidden from 641px, where the header's menus hold them.
+ */
+export function SectionSegments({ path, href }) {
   const { t } = useI18n();
+<<<<<<< HEAD
   if (!section) return null;
   const searchParams = liveSearchParams();
   return (
@@ -405,5 +419,24 @@ export function PhoneSheet({ section, path, href, onClose }) {
         </div>
       </div>
     </div>
+=======
+  const { root, watcher } = usePhoneTab();
+  const section = SECTIONS.find((item) => item.key === currentSection(path));
+  if (!section?.items || !root) return watcher;
+  return (
+    <nav className="section-segments" aria-label={translateNavSection(section, t)}>
+      {watcher}
+      {section.items.map((item) => (
+        <Link
+          key={item.key}
+          prefetch={false}
+          href={href(item.path)}
+          aria-current={isCurrent(path, item) ? "page" : undefined}
+        >
+          {SEGMENT_LABEL_KEYS[item.key] ? t(SEGMENT_LABEL_KEYS[item.key]) : translateNavItem(item, t)}
+        </Link>
+      ))}
+    </nav>
+>>>>>>> c9e9147c (feat(frontend): phone app shell and phone density (GH #422))
   );
 }

@@ -25,6 +25,7 @@ import { liveTickState } from "../services/match-live.js";
 import { matchForecast } from "../services/cup-matches.js";
 import ClubInformation from "./ClubInformation.jsx";
 import TeamHero from "./TeamHero.jsx";
+import TopBarDetailActions from "./TopBarDetailActions.jsx";
 import { PercentilePizza } from "./PlayerScoutCharts.jsx";
 import {
   FAMILIES,
@@ -159,6 +160,17 @@ export function ClubHero({ dossier, segments }) {
       ? td(pluralKey("club.hero.onMatches", paired.matches), { count: paired.matches })
       : "";
   return (
+    <>
+    <TopBarDetailActions
+      bookmark={{
+        kind: "clubs",
+        id: dossier.id,
+        name: dossier.name,
+        imageUrl: dossier.imageUrl,
+        season: dossier.season,
+      }}
+      report={{ href: f.href("/rapport/", { id: dossier.id }), label: td("club.hero.report") }}
+    />
     <TeamHero
       label={td("club.hero.aria")}
       tintOf={dossier}
@@ -242,6 +254,7 @@ export function ClubHero({ dossier, segments }) {
         },
       ]}
     />
+    </>
   );
 }
 

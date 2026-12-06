@@ -1,0 +1,103 @@
+/**
+ * The phone's tabs as an app's (GH #422): each tab keeps the page it was left on, and a page
+ * opened from a tab stays in that tab.
+ *
+ * A page is a tab's root when it is one of the sections' list pages with no item open (no `id`):
+ * the root lights its own tab. Any other page (a match, a club, a player, a competition, a
+ * nation, the account…) belongs to the tab it was opened from; reached by the browser's back or
+ * forward buttons, to the tab it was first shown in; opened from outside, to its own section.
+ *
+ * Kept for the browser tab's session (sessionStorage), per language.
+ */
+const STORE = "vega:tabs";
+const OWNERS_KEPT = 60;
+
+/** Each tab's root, by section key (navigation.js). */
+export const TAB_ROOTS = {
+  overview: "/",
+  calendar: "/matchs/",
+  competitions: "/competitions/",
+  teams: "/clubs/",
+  players: "/joueurs/",
+};
+
+/** The list pages: a tab's root, or one of its other pages shown as a segment. */
+const ROOT_PATHS = new Set([
+  "/",
+  "/matchs",
+  "/calendrier",
+  "/competitions",
+  "/archives",
+  "/clubs",
+  "/nations",
+  "/joueurs",
+  "/power-ranking",
+  "/classement-joueurs",
+]);
+
+const bare = (value = "") => value.replace(/\/+$/, "") || "/";
+
+/** Whether the page shown is a section's list page (its tab's root, or a segment of it). */
+export function isRootPage(publicPath, search) {
+  const params = new URLSearchParams(search || "");
+  return (
+    ROOT_PATHS.has(bare(publicPath)) &&
+    !params.get("id") &&
+    !params.get("m") &&
+    !params.get("cdm")
+  );
+}
+
+function read(lang) {
+  try {
+    const value = JSON.parse(window.sessionStorage.getItem(STORE) || "null");
+    if (value && value.lang === lang && value.last && value.owners)
+      return value;
+  } catch {
+    // Blocked storage: every tab opens its root.
+  }
+  return { lang, active: "", last: {}, owners: [] };
+}
+
+function write(state) {
+  try {
+    window.sessionStorage.setItem(STORE, JSON.stringify(state));
+  } catch {
+    // Private windows: the memory lasts as long as the page.
+  }
+}
+
+/**
+ * Records the page now shown and returns the tab it belongs to.
+ * `url` is the address as the browser shows it (path and query), `section` the section its path
+ * belongs to (or ""), `root` whether it is a list page, `traversed` whether the browser's back or
+ * forward buttons brought it.
+ */
+export function visit({ lang, url, section, root, traversed }) {
+  const state = read(lang);
+  const owned = state.owners.find((entry) => entry[0] === url)?.[1];
+  let active;
+  if (root && section) active = section;
+  else if (traversed && owned) active = owned;
+  else if (state.active) active = state.active;
+  else active = section || "overview";
+  state.active = active;
+  state.last[active] = url;
+  state.owners = state.owners.filter((entry) => entry[0] !== url);
+  state.owners.push([url, active]);
+  state.owners = state.owners.slice(-OWNERS_KEPT);
+  write(state);
+  return active;
+}
+
+/** A tab chosen in the bar: the page it opens belongs to it, whatever that page is. */
+export function chooseTab(lang, section) {
+  const state = read(lang);
+  state.active = section;
+  write(state);
+}
+
+/** The page a tab reopens: the one it was left on, if any. */
+export function lastPage(lang, section) {
+  return read(lang).last[section] || "";
+}

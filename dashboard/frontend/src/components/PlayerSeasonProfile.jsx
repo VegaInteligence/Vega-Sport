@@ -2,6 +2,7 @@
 import "../season-profile.css";
 import "../player-profile-redesign.css";
 
+import TopBarDetailActions from "./TopBarDetailActions.jsx";
 import { CompetitionPicker } from "./CompetitionPicker.jsx";
 import { playerRecordResource } from "../services/player-prefetch.js";
 import React, {
@@ -737,7 +738,7 @@ export default function PlayerSeasonProfile({
     />
   );
   const playerActions = (
-    <div className="research-toolbar">
+    <div className="research-toolbar player-actions">
       <BookmarkButton
         kind="players"
         id={id}
@@ -796,6 +797,17 @@ export default function PlayerSeasonProfile({
       className={`research-player-profile player-profile-flat ${chartTokens}`}
     >
       <MessiGoats id={id} />
+      <TopBarDetailActions
+        bookmark={{
+          kind: "players",
+          id,
+          name: actionProfile.name,
+          imageUrl: actionProfile.imageUrl,
+          season: f.season,
+        }}
+        compare={{ profile: actionProfile, season: f.season }}
+        report={{ href: f.href("/rapport/", { id }), label: t("research.report") }}
+      />
       <ProfileLayout
         id={id}
         backHref={backHref}
@@ -811,7 +823,7 @@ export default function PlayerSeasonProfile({
         bar={profileBar}
         actions={playerActions}
         stripActions={
-          <div className="research-toolbar">
+          <div className="research-toolbar player-actions">
             <ComparePlayerButton profile={actionProfile} season={f.season} />
           </div>
         }

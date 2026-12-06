@@ -3,6 +3,7 @@ import "../competitions-pills.css";
 import { nationalFlagCode } from "../services/national-flags.js";
 import BackLink from "./BackLink.jsx";
 import MatchNav from "./MatchNav.jsx";
+import TopBarDetailActions from "./TopBarDetailActions.jsx";
 import { editionArtworkUrl } from "../services/competition-artwork.js";
 import React, {
   lazy,
@@ -855,6 +856,15 @@ export default function MatchDetail({ match: initialMatch }) {
   const left = upcoming ? localizeCountdown(match.timeUtc, now, td) ?? countdown(match.timeUtc, now) : null;
   return (
     <div className="match-detail" style={teamColours}>
+      <TopBarDetailActions
+        bookmark={{
+          kind: "matches",
+          id: match.id,
+          name: `${homeName} – ${awayName}`,
+          season: seasonLabel(match.season || f.season),
+        }}
+        report={{ href: f.href("/rapport/", { id: match.id }), label: td("match.reportLink") }}
+      />
       <MatchNav
         match={match}
         competition={competition}

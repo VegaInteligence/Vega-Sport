@@ -25,6 +25,7 @@ import { useResearch } from "../hooks/ResearchContext.jsx";
 import { nationsOpeningScope } from "../services/preference-effects.js";
 import { Card, dateShort, fmtNum } from "./ClubScoutUI.jsx";
 import TeamHero from "./TeamHero.jsx";
+import TopBarDetailActions from "./TopBarDetailActions.jsx";
 import SeasonSelect from "./SeasonSelect.jsx";
 import { LineChart, TipBody } from "./PlayerScoutCharts.jsx";
 import FillChart from "./FillChart.jsx";
@@ -758,6 +759,16 @@ function NationHero({ nation, last }) {
     : null;
   const localizedName = displayNation(nation.name, lang);
   return (
+    <>
+    <TopBarDetailActions
+      bookmark={{
+        kind: "nations",
+        id: nation.id,
+        name: localizedName,
+        imageUrl: nation.imageUrl,
+        season: nation.season,
+      }}
+    />
     <TeamHero
       label={td("nation.hero.aria")}
       mark={<NationMark nation={nation} className={`team-hero-crest ${s.bigMark}`} />}
@@ -851,6 +862,7 @@ function NationHero({ nation, last }) {
         },
       ]}
     />
+    </>
   );
 }
 

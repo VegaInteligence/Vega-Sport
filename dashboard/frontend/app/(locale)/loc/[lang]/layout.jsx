@@ -27,6 +27,8 @@ import "../../../../src/analysis.css";
 import "../../../../src/national-flags.css";
 import "../../../../src/phone.css";
 import "../../../../src/navigation.css";
+import "../../../../src/app-shell.css";
+import "../../../../src/phone-density.css";
 import "../../../../src/filter-bar.css";
 import "../../../../src/skeletons.css";
 // Consent: the Vercel measurement waits for « Accepter » in Europe (src/services/consent.js).
