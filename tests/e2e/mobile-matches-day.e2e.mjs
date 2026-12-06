@@ -576,16 +576,24 @@ try {
     // unselected day's kick-off turns on that day's live dot without reloading or switching tabs.
     const sameWeek = (inputs.week || []).includes(inputs.upcomingDay) && (inputs.week || []).includes(PAST_DAY);
     if (sameWeek) {
-      // Find the earliest upcoming kick-off on upcomingDay (all later ones haven't started at kickoff - 20s).
+      // Find the earliest upcoming kick-off and match IDs on upcomingDay.
       const probe = await newPage("earliest-probe", { clock: Date.parse(`${inputs.upcomingDay}T00:05:00Z`), liveOff: true });
       await open(probe, `/matchs/?day=${inputs.upcomingDay}`);
-      const earliest = await probe.evaluate(() => {
-        const times = [...document.querySelectorAll('.calendar-row[data-state="upcoming"] time[datetime]')]
-          .map((t) => Date.parse(t.getAttribute("datetime")))
+      const probeData = await probe.evaluate(() => {
+        const rows = [...document.querySelectorAll('.calendar-row[data-state="upcoming"]')];
+        const times = rows
+          .map((r) => Date.parse(r.querySelector("time[datetime]")?.getAttribute("datetime")))
           .filter(Number.isFinite);
-        return times.length ? Math.min(...times) : null;
+        const ids = rows
+          .map((r) => {
+            const href = r.getAttribute("href") || r.querySelector("a[href]")?.getAttribute("href") || "";
+            try { return new URL(href, location.origin).searchParams.get("id"); } catch { return null; }
+          })
+          .filter(Boolean);
+        return { earliest: times.length ? Math.min(...times) : null, ids };
       });
       await probe.context().close();
+      const earliest = probeData.earliest;
       if (earliest) {
         const beforeMs = earliest - 20_000;
         const p = await newPage("live-unselected-375", { installClock: beforeMs, liveOff: true });
@@ -603,6 +611,50 @@ try {
           dotBefore === null && Boolean(dotAfter && dotAfter.w >= 4 && dotAfter.w <= 8),
         );
         await p.context().close();
+
+        // M11c (Codex P2 on PR #453 rev 2): on a results-only day, if the live feed reports every active match on an
+        // unselected day as finished, live-score subscription includes that day so its live dot turns off.
+        const pf = await newPage("live-unselected-finished-375", { clock: earliest + 20 * 60_000, liveOff: false });
+        let scoresReads = 0;
+        await pf.context().routeWebSocket("**/event/realtime*", (ws) => {
+          ws.onMessage(() => {});
+        });
+        await pf.context().route("**/live/config", (route) =>
+          route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            headers: { "access-control-allow-origin": "*" },
+            body: JSON.stringify({
+              enabled: true,
+              http: "https://live.example.invalid/event",
+              realtime: "wss://live.example.invalid/event/realtime",
+              key: "test-key",
+            }),
+          }),
+        );
+        await pf.context().route("**/live/scores*", (route) => {
+          scoresReads += 1;
+          const matches = Object.fromEntries(
+            probeData.ids.map((id) => [id, { matchId: id, status: "finished", homeScore: 1, awayScore: 0, revision: 1 }]),
+          );
+          return route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            headers: { "access-control-allow-origin": "*" },
+            body: JSON.stringify({ matches }),
+          });
+        });
+        await open(pf, `/matchs/?day=${PAST_DAY}`);
+        await pf.waitForTimeout(900);
+        const stripFin = await readStripDays(pf);
+        const dotWhenFinished = stripFin.find((d) => d.day === inputs.upcomingDay)?.liveDot || null;
+        check(
+          "M11c",
+          "phone: on a results-only day, live-score subscription covers unselected week days so finished matches clear the live dot",
+          { selectedDay: PAST_DAY, targetDay: inputs.upcomingDay, ids: probeData.ids.length, scoresReads, dotWhenFinished },
+          probeData.ids.length > 0 && scoresReads > 0 && dotWhenFinished === null,
+        );
+        await pf.context().close();
       } else {
         check("M11b", "an unplayed match on upcomingDay to verify unselected live-dot transition", { upcomingDay: inputs.upcomingDay }, false);
       }

@@ -55,12 +55,13 @@ PLAYWRIGHT_CORE=<chemin vers playwright-core> node tests/e2e/mobile-matches-day.
 
 **M10, écrit à la demande du propriétaire sur la build verte, avant le changement** : « enlève ces nombres du calendrier », capture du bandeau à l'appui. [`m10-red/evidence.json`](m10-red/evidence.json) : **12/13**, seul M10 échoue (nombres affichés, jours de 56 px). Après le changement (nombre masqué sur téléphone, jours de 44 px) : vert.
 
-**M11, M11b et M12 (revue finale & 2 constats Codex sur PR #453)** :
+**M11, M11b, M11c et M12 (revue finale & constats Codex rev 1 + rev 2 sur PR #453)** :
 - [`m11-m12-red/evidence.json`](m11-m12-red/evidence.json) **13/15** (M11 FAIL : `liveDayDot: null` ; M12 FAIL : `.calendar-crest` `22×22 px`).
-- [`codex-red/evidence.json`](codex-red/evidence.json) **14/16** avant les 2 correctifs Codex PR #453 : M12 FAIL (`.calendar-group-logo` `22×22 px`, P1) et M11b FAIL (`dotBefore: null, dotAfter: null` sur jour résultats seuls lors du coup d'envoi d'un autre jour de la semaine, P2).
-- Après passage de `.calendar-group-logo` à `var(--media-24)` (`24×24 px`) et planification de `useClock` sur `clockEntries` (toute la semaine visible) : **16/16 PASS**.
+- [`codex-red/evidence.json`](codex-red/evidence.json) **14/16** avant les 2 correctifs Codex rev 1 PR #453 : M12 FAIL (`.calendar-group-logo` `22×22 px`, P1) et M11b FAIL (`dotBefore: null, dotAfter: null` sur jour résultats seuls lors du coup d'envoi d'un autre jour de la semaine, P2).
+- [`m11c-red/evidence.json`](m11c-red/evidence.json) **16/17** avant le correctif Codex rev 2 PR #453 (`4817201170`, P2) : `liveCandidateIds` ne couvrait que `entries` (jour sélectionné), laissant le point rouge actif sur un jour non sélectionné quand `/live/scores` rapporte ses matchs `finished` (`scoresReads: 0, dotWhenFinished: {w:4, h:4}`).
+- Après calcul de `weekEntries` sur toute la semaine visible pour alimenter à la fois `liveCandidateIds` et `useClock` : **17/17 PASS** (`scoresReads: 1, dotWhenFinished: null`).
 
-### Résultat final — [`run/evidence.json`](run/evidence.json) : **16/16 PASS**
+### Résultat final — [`evidence.json`](evidence.json) : **17/17 PASS**
 
 | Id | Attendu | Observé |
 | --- | --- | --- |
@@ -77,6 +78,7 @@ PLAYWRIGHT_CORE=<chemin vers playwright-core> node tests/e2e/mobile-matches-day.
 | M10 | Téléphone : aucun nombre de matchs sous les jours du bandeau, jours ≤ 44 px, nombre gardé dans le nom accessible | 7/7 jours sans nombre, 44 px ; « Samedi 5 décembre, 34 matchs » |
 | M11 | Téléphone : point rouge visible (4–8 px) sur un jour avec du direct, absent d'un jour résultats uniquement (`2026-12-05`) et masqué sur bureau | `liveDayDot: 4×4`, `2026-12-05` sans point, label « …, En direct » |
 | M11b | Téléphone (Codex P2) : sur un jour résultats seuls, le point rouge d'un autre jour de la semaine apparaît dès son coup d'envoi sans rechargement | `dotBefore: null` → `dotAfter: 4×4` après `+65 s` d'horloge |
+| M11c | Téléphone (Codex rev 2 P2) : sur un jour résultats seuls, l'abonnement `/live/scores` couvre tous les jours de la semaine visible afin d'éteindre le point rouge quand leurs matchs passent `finished` | `ids: 23`, `scoresReads: 1`, `dotWhenFinished: null` |
 | M12 | Téléphone (Codex P1) : `.calendar-crest` et `.calendar-group-logo` sur l'échelle média `AGENTS.md` (`16·20·24·28·32·40·48·64·96 px`) | `24×24 px` (`var(--media-24)`) sur les deux |
 | X1 | Aucune erreur de page ni de console, hors React #418 listé à part | `errors: []` ; #418 sur les adresses `?day=` d'un autre jour (§ 5) |
 | X2 | Sur le jour rendu par le serveur, aucune erreur d'hydratation | jour 2026-12-06, `errors: []`, titre, 2 filtres, 8 replis |

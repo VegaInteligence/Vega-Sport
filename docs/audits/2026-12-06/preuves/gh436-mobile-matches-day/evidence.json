@@ -1,0 +1,639 @@
+{
+ "test": "tests/e2e/mobile-matches-day.e2e.mjs",
+ "issue": "GH #436 / VI-224",
+ "ranAt": "2026-12-06T14:41:09.078Z",
+ "setup": {
+  "base": "http://127.0.0.1:3102",
+  "viewport": "375×812 (isMobile, touch, fr-FR, dark) and 1280×900",
+  "consent": "vega.consent.v1 stored (measurement off)",
+  "live": "M4 only: the clock fixed 20 min after the first kick-off to come, GET /live/config answered { enabled: false }"
+ },
+ "inputs": {
+  "pastDay": "2026-12-05",
+  "today": "2026-12-06",
+  "week": [
+   "2026-11-30",
+   "2026-12-01",
+   "2026-12-02",
+   "2026-12-03",
+   "2026-12-04",
+   "2026-12-05",
+   "2026-12-06"
+  ],
+  "upcomingDay": "2026-12-06",
+  "firstKickoff": "2026-12-06T16:30:00.000Z",
+  "todayWidth": 375,
+  "pastLiveDots": [
+   "2026-12-06"
+  ],
+  "pastWidth": 375,
+  "wideFolded": {
+   "expanded": "false",
+   "rowsShown": 7,
+   "rows": 7
+  },
+  "darkContrast": [
+   {
+    "home": 8.99,
+    "draw": 6.9,
+    "away": 7.4
+   },
+   {
+    "home": 8.99,
+    "draw": 6.9,
+    "away": 7.4
+   },
+   {
+    "home": 8.99,
+    "draw": 6.9,
+    "away": 7.4
+   },
+   {
+    "home": 8.99,
+    "draw": 6.9,
+    "away": 7.4
+   },
+   {
+    "home": 8.99,
+    "draw": 6.9,
+    "away": 7.4
+   },
+   {
+    "home": 8.99,
+    "draw": 6.9,
+    "away": 7.4
+   }
+  ],
+  "liveClock": "2026-12-06T16:50:00.000Z"
+ },
+ "rerun": "PLAYWRIGHT_CORE=<playwright-core> node tests/e2e/mobile-matches-day.e2e.mjs http://127.0.0.1:3102 /Users/lemonnierhugo/Developer/Coding Project/Vega-Sport-gh436/docs/audits/2026-12-06/preuves/gh436-mobile-matches-day",
+ "summary": "17/17 checks passed",
+ "results": [
+  {
+   "id": "M1",
+   "expected": "phone: the h1 reads « Matchs », and the top bar's title too once scrolled",
+   "actual": {
+    "title": {
+     "drawn": "Matchs",
+     "named": true
+    },
+    "barTitle": "Matchs"
+   },
+   "pass": true
+  },
+  {
+   "id": "M2",
+   "expected": "after 1 500 px the strip sits at the top bar's bottom (−2 … +16 px) and the filters are on screen",
+   "actual": {
+    "scrollY": 1500,
+    "bar": {
+     "top": 0,
+     "bottom": 52,
+     "left": 0,
+     "right": 375,
+     "height": 52
+    },
+    "barTitle": "Matchs",
+    "strip": {
+     "top": 58,
+     "bottom": 108,
+     "left": 14,
+     "right": 361,
+     "height": 50
+    },
+    "filters": {
+     "top": 118,
+     "bottom": 148,
+     "left": 14,
+     "right": 361,
+     "height": 30
+    }
+   },
+   "pass": true
+  },
+  {
+   "id": "M3",
+   "expected": "a day of results: « Tous » pressed, « En direct » disabled, « Mes matchs » a link to the saved list; no day-head live pill",
+   "actual": {
+    "shown": true,
+    "role": "group",
+    "controls": [
+     {
+      "text": "Tous",
+      "tag": "button",
+      "pressed": "true",
+      "disabled": false,
+      "href": null
+     },
+     {
+      "text": "En direct",
+      "tag": "button",
+      "pressed": "false",
+      "disabled": true,
+      "href": null
+     },
+     {
+      "text": "Mes matchs",
+      "tag": "a",
+      "pressed": null,
+      "disabled": null,
+      "href": "/matchs?season=2026%2F2027&focus=europe&tab=saved&day=2026-12-05"
+     }
+    ],
+    "dayHeadPill": false
+   },
+   "pass": true
+  },
+  {
+   "id": "M10",
+   "expected": "phone: no number of matches under the strip's days, a day pill ≤ 44 px, the count kept in its accessible name",
+   "actual": {
+    "days": [
+     {
+      "day": "2026-11-30",
+      "current": false,
+      "empty": false,
+      "countShown": false,
+      "liveDot": null,
+      "label": "Lundi 30 novembre, 5 matchs",
+      "height": 44
+     },
+     {
+      "day": "2026-12-01",
+      "current": false,
+      "empty": false,
+      "countShown": false,
+      "liveDot": null,
+      "label": "Mardi 1 décembre, 1 match",
+      "height": 44
+     },
+     {
+      "day": "2026-12-02",
+      "current": false,
+      "empty": false,
+      "countShown": false,
+      "liveDot": null,
+      "label": "Mercredi 2 décembre, 10 matchs",
+      "height": 44
+     },
+     {
+      "day": "2026-12-03",
+      "current": false,
+      "empty": false,
+      "countShown": false,
+      "liveDot": null,
+      "label": "Jeudi 3 décembre, 1 match",
+      "height": 44
+     },
+     {
+      "day": "2026-12-04",
+      "current": false,
+      "empty": false,
+      "countShown": false,
+      "liveDot": null,
+      "label": "Vendredi 4 décembre, 7 matchs",
+      "height": 44
+     },
+     {
+      "day": "2026-12-05",
+      "current": true,
+      "empty": false,
+      "countShown": false,
+      "liveDot": null,
+      "label": "Samedi 5 décembre, 34 matchs",
+      "height": 44
+     },
+     {
+      "day": "2026-12-06",
+      "current": false,
+      "empty": false,
+      "countShown": false,
+      "liveDot": {
+       "w": 4,
+       "h": 4
+      },
+      "label": "Aujourd’hui 6 décembre, 25 matchs, En direct",
+      "height": 44
+     }
+    ]
+   },
+   "pass": true
+  },
+  {
+   "id": "M12",
+   "expected": "phone: .calendar-crest and .calendar-group-logo stay on the AGENTS.md media scale (16·20·24·28·32·40·48·64·96 px)",
+   "actual": {
+    "crests": [
+     {
+      "w": 24,
+      "h": 24
+     },
+     {
+      "w": 24,
+      "h": 24
+     },
+     {
+      "w": 24,
+      "h": 24
+     },
+     {
+      "w": 24,
+      "h": 24
+     },
+     {
+      "w": 24,
+      "h": 24
+     },
+     {
+      "w": 24,
+      "h": 24
+     }
+    ],
+    "groupLogos": [
+     {
+      "w": 24,
+      "h": 24
+     },
+     {
+      "w": 24,
+      "h": 24
+     },
+     {
+      "w": 24,
+      "h": 24
+     },
+     {
+      "w": 24,
+      "h": 24
+     },
+     {
+      "w": 24,
+      "h": 24
+     },
+     {
+      "w": 24,
+      "h": 24
+     }
+    ]
+   },
+   "pass": true
+  },
+  {
+   "id": "M5a",
+   "expected": "each group's head gives its number of matches; a tap folds the first (aria-expanded false, rows hidden, ≤ 64 px), a reload keeps it folded, a second tap unfolds it",
+   "actual": {
+    "counts": [
+     {
+      "name": "Premier League",
+      "count": "7",
+      "rows": 7
+     },
+     {
+      "name": "LaLiga",
+      "count": "4",
+      "rows": 4
+     },
+     {
+      "name": "Bundesliga",
+      "count": "6",
+      "rows": 6
+     },
+     {
+      "name": "Serie A",
+      "count": "3",
+      "rows": 3
+     },
+     {
+      "name": "Ligue 1",
+      "count": "5",
+      "rows": 5
+     },
+     {
+      "name": "Liga Portugal",
+      "count": "3",
+      "rows": 3
+     },
+     {
+      "name": "Eredivisie",
+      "count": "4",
+      "rows": 4
+     },
+     {
+      "name": "FA Cup",
+      "count": "2",
+      "rows": 2
+     }
+    ],
+    "before": {
+     "expanded": "true",
+     "rowsShown": 7,
+     "height": 617
+    },
+    "folded": {
+     "expanded": "false",
+     "rowsShown": 0,
+     "height": 50
+    },
+    "reloaded": {
+     "expanded": "false",
+     "rowsShown": 0
+    },
+    "unfolded": {
+     "expanded": "true",
+     "rowsShown": 7
+    }
+   },
+   "pass": true
+  },
+  {
+   "id": "M5b",
+   "expected": "the head's chevron is a link to the competition and opens it",
+   "actual": {
+    "league": "l_0ErfuF",
+    "href": "/competitions?season=2026%2F2027&focus=europe&id=l_0ErfuF",
+    "landed": "/competitions?season=2026%2F2027&focus=europe&id=l_0ErfuF"
+   },
+   "pass": true
+  },
+  {
+   "id": "M6",
+   "expected": "rows to come: 90–140 px, names 13–15 px, inside their group, a bar of 3 and 3 shares, home/away shares in their bar's colour",
+   "actual": {
+    "day": "2026-12-06",
+    "checked": 12,
+    "sample": [
+     {
+      "id": "m_48334Y",
+      "height": 121,
+      "fits": true,
+      "nameSize": 14,
+      "segments": 3,
+      "shares": 3,
+      "bar": {
+       "home": "rgb(114, 190, 255)",
+       "away": "rgb(224, 151, 58)"
+      },
+      "text": {
+       "home": "rgb(114, 190, 255)",
+       "draw": "rgb(154, 161, 173)",
+       "away": "rgb(224, 151, 58)"
+      }
+     },
+     {
+      "id": "m_01uOvF",
+      "height": 121,
+      "fits": true,
+      "nameSize": 14,
+      "segments": 3,
+      "shares": 3,
+      "bar": {
+       "home": "rgb(114, 190, 255)",
+       "away": "rgb(224, 151, 58)"
+      },
+      "text": {
+       "home": "rgb(114, 190, 255)",
+       "draw": "rgb(154, 161, 173)",
+       "away": "rgb(224, 151, 58)"
+      }
+     }
+    ],
+    "bad": []
+   },
+   "pass": true
+  },
+  {
+   "id": "M8",
+   "expected": "nothing to scroll sideways at 375 px",
+   "actual": {
+    "today": 375,
+    "past": 375,
+    "upcoming": 375
+   },
+   "pass": true
+  },
+  {
+   "id": "M9",
+   "expected": "the home and away shares contrast 4.5:1 at least with their row, in the dark and the light theme",
+   "actual": {
+    "theme": "light",
+    "dark": [
+     {
+      "home": 8.99,
+      "draw": 6.9,
+      "away": 7.4
+     },
+     {
+      "home": 8.99,
+      "draw": 6.9,
+      "away": 7.4
+     },
+     {
+      "home": 8.99,
+      "draw": 6.9,
+      "away": 7.4
+     }
+    ],
+    "light": [
+     {
+      "home": 6.49,
+      "draw": 5.81,
+      "away": 5
+     },
+     {
+      "home": 6.49,
+      "draw": 5.81,
+      "away": 5
+     },
+     {
+      "home": 6.49,
+      "draw": 5.81,
+      "away": 5
+     }
+    ]
+   },
+   "pass": true
+  },
+  {
+   "id": "M4",
+   "expected": "matches in play: « En direct (n) » enabled (n ≥ 1); pressed, only the n live rows; « Tous » brings every row back",
+   "actual": {
+    "clock": "2026-12-06T16:50:00.000Z",
+    "start": {
+     "live": {
+      "text": "En direct (15)",
+      "tag": "button",
+      "pressed": "false",
+      "disabled": false,
+      "href": null
+     },
+     "rows": 25
+    },
+    "pressed": {
+     "live": "true",
+     "all": "false",
+     "rows": [
+      "live",
+      "live",
+      "live",
+      "live",
+      "live",
+      "live",
+      "live",
+      "live",
+      "live",
+      "live",
+      "live",
+      "live",
+      "live",
+      "live",
+      "live"
+     ]
+    },
+    "back": {
+     "all": "true",
+     "rows": 25
+    }
+   },
+   "pass": true
+  },
+  {
+   "id": "M11",
+   "expected": "phone: live day pill shows a visible red dot (.calendar-day-live, 4–8 px); results-only day (PAST_DAY) has none",
+   "actual": {
+    "liveDay": "2026-12-06",
+    "liveDayDot": {
+     "w": 4,
+     "h": 4
+    },
+    "pastLiveDots": [
+     "2026-12-06"
+    ]
+   },
+   "pass": true
+  },
+  {
+   "id": "M11b",
+   "expected": "phone: on a results-only day, an unselected day's live dot appears when its kick-off passes without reload",
+   "actual": {
+    "selectedDay": "2026-12-05",
+    "targetDay": "2026-12-06",
+    "earliest": "2026-12-06T13:00:00.000Z",
+    "dotBefore": null,
+    "dotAfter": {
+     "w": 4,
+     "h": 4
+    }
+   },
+   "pass": true
+  },
+  {
+   "id": "M11c",
+   "expected": "phone: on a results-only day, live-score subscription covers unselected week days so finished matches clear the live dot",
+   "actual": {
+    "selectedDay": "2026-12-05",
+    "targetDay": "2026-12-06",
+    "ids": 23,
+    "scoresReads": 1,
+    "dotWhenFinished": null
+   },
+   "pass": true
+  },
+  {
+   "id": "X2",
+   "expected": "on the day the server's page shows, the phone's page hydrates with no error at all",
+   "actual": {
+    "day": "2026-12-06",
+    "attempt": 0,
+    "drawn": {
+     "filters": 2,
+     "folds": 8,
+     "title": "Matchs"
+    },
+    "errors": []
+   },
+   "pass": true
+  },
+  {
+   "id": "M7",
+   "expected": "1280 px: h1 « Calendrier », no filters group, no count/fold/chevron in a head, the round shown, the strip scrolls away, the days keep their counts; a group folded on a phone shows its rows",
+   "actual": {
+    "filters": false,
+    "week": true,
+    "title": "Calendrier",
+    "dayCounts": 7,
+    "liveDots": 0,
+    "heads": [
+     {
+      "name": "Premier League",
+      "count": null,
+      "fold": false,
+      "open": false,
+      "meta": true
+     },
+     {
+      "name": "LaLiga",
+      "count": null,
+      "fold": false,
+      "open": false,
+      "meta": true
+     },
+     {
+      "name": "Bundesliga",
+      "count": null,
+      "fold": false,
+      "open": false,
+      "meta": true
+     }
+    ],
+    "stripAfterScroll": {
+     "top": -1358,
+     "bottom": -1302,
+     "left": 24,
+     "right": 997,
+     "height": 56
+    },
+    "foldedOnPhoneAt1280": {
+     "expanded": "false",
+     "rowsShown": 7,
+     "rows": 7
+    }
+   },
+   "pass": true
+  },
+  {
+   "id": "X1",
+   "expected": "no page error and no console error (React #418 listed apart: older than this change)",
+   "actual": {
+    "errors": [],
+    "knownHydration": [
+     "past-375 pageerror Error: Minified React error #418; visit https://react.dev/errors/418?args[]=text&args[]= for the full message or use the non-minified dev environment for full errors and additional helpful warnings.",
+     "past-375 pageerror Error: Minified React error #418; visit https://react.dev/errors/418?args[]=text&args[]= for the full message or use the non-minified dev environment for full errors and additional helpful warnings.",
+     "live-375 pageerror Error: Minified React error #418; visit https://react.dev/errors/418?args[]=text&args[]= for the full message or use the non-minified dev environment for full errors and additional helpful warnings.",
+     "earliest-probe pageerror Error: Minified React error #418; visit https://react.dev/errors/418?args[]=text&args[]= for the full message or use the non-minified dev environment for full errors and additional helpful warnings.",
+     "live-unselected-375 pageerror Error: Minified React error #418; visit https://react.dev/errors/418?args[]=text&args[]= for the full message or use the non-minified dev environment for full errors and additional helpful warnings.",
+     "live-unselected-finished-375 pageerror Error: Minified React error #418; visit https://react.dev/errors/418?args[]=text&args[]= for the full message or use the non-minified dev environment for full errors and additional helpful warnings.",
+     "past-1280 pageerror Error: Minified React error #418; visit https://react.dev/errors/418?args[]=text&args[]= for the full message or use the non-minified dev environment for full errors and additional helpful warnings."
+    ]
+   },
+   "pass": true
+  }
+ ],
+ "console": [
+  "past-375 pageerror Error: Minified React error #418; visit https://react.dev/errors/418?args[]=text&args[]= for the full message or use the non-minified dev environment for full errors and additional helpful warnings.",
+  "past-375 pageerror Error: Minified React error #418; visit https://react.dev/errors/418?args[]=text&args[]= for the full message or use the non-minified dev environment for full errors and additional helpful warnings.",
+  "live-375 pageerror Error: Minified React error #418; visit https://react.dev/errors/418?args[]=text&args[]= for the full message or use the non-minified dev environment for full errors and additional helpful warnings.",
+  "earliest-probe pageerror Error: Minified React error #418; visit https://react.dev/errors/418?args[]=text&args[]= for the full message or use the non-minified dev environment for full errors and additional helpful warnings.",
+  "live-unselected-375 pageerror Error: Minified React error #418; visit https://react.dev/errors/418?args[]=text&args[]= for the full message or use the non-minified dev environment for full errors and additional helpful warnings.",
+  "live-unselected-finished-375 pageerror Error: Minified React error #418; visit https://react.dev/errors/418?args[]=text&args[]= for the full message or use the non-minified dev environment for full errors and additional helpful warnings.",
+  "past-1280 pageerror Error: Minified React error #418; visit https://react.dev/errors/418?args[]=text&args[]= for the full message or use the non-minified dev environment for full errors and additional helpful warnings."
+ ],
+ "knownHydration": [
+  "past-375 pageerror Error: Minified React error #418; visit https://react.dev/errors/418?args[]=text&args[]= for the full message or use the non-minified dev environment for full errors and additional helpful warnings.",
+  "past-375 pageerror Error: Minified React error #418; visit https://react.dev/errors/418?args[]=text&args[]= for the full message or use the non-minified dev environment for full errors and additional helpful warnings.",
+  "live-375 pageerror Error: Minified React error #418; visit https://react.dev/errors/418?args[]=text&args[]= for the full message or use the non-minified dev environment for full errors and additional helpful warnings.",
+  "earliest-probe pageerror Error: Minified React error #418; visit https://react.dev/errors/418?args[]=text&args[]= for the full message or use the non-minified dev environment for full errors and additional helpful warnings.",
+  "live-unselected-375 pageerror Error: Minified React error #418; visit https://react.dev/errors/418?args[]=text&args[]= for the full message or use the non-minified dev environment for full errors and additional helpful warnings.",
+  "live-unselected-finished-375 pageerror Error: Minified React error #418; visit https://react.dev/errors/418?args[]=text&args[]= for the full message or use the non-minified dev environment for full errors and additional helpful warnings.",
+  "past-1280 pageerror Error: Minified React error #418; visit https://react.dev/errors/418?args[]=text&args[]= for the full message or use the non-minified dev environment for full errors and additional helpful warnings."
+ ]
+}

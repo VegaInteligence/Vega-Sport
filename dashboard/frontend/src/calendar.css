@@ -118,7 +118,14 @@ html[data-theme="light"] .calendar-page {
   width: 15px;
   height: 15px;
 }
-:root .calendar-page :is(.calendar-pill, .calendar-arrow, .calendar-day, .calendar-row):focus-visible {
+:root
+  .calendar-page
+  :is(
+    .calendar-pill,
+    .calendar-arrow,
+    .calendar-day,
+    .calendar-row
+  ):focus-visible {
   outline: 2px solid var(--pill-focus);
   outline-offset: 2px;
 }
@@ -220,7 +227,10 @@ html[data-theme="light"] .calendar-page {
   background: var(--pill-fill);
   color: var(--pill-ink);
 }
-:root .calendar-page .calendar-day[aria-current="date"] :is(.calendar-day-name, .calendar-day-count) {
+:root
+  .calendar-page
+  .calendar-day[aria-current="date"]
+  :is(.calendar-day-name, .calendar-day-count) {
   color: inherit;
   opacity: 0.72;
 }
@@ -237,7 +247,15 @@ html[data-theme="light"] .calendar-page {
 }
 /* The phone's own parts (GH #436): the filters Tous · En direct, the day's live dot, a group's count, fold and chevron.
    Wider screens keep the calendar as it was: the filters' group draws no box, its other pills stay. */
-:root .calendar-page :is(.calendar-filter, .calendar-day-live, .calendar-group-count, .calendar-group-fold, .calendar-group-open) {
+:root
+  .calendar-page
+  :is(
+    .calendar-filter,
+    .calendar-day-live,
+    .calendar-group-count,
+    .calendar-group-fold,
+    .calendar-group-open
+  ) {
   display: none;
 }
 :root .calendar-page .calendar-filters {
@@ -333,7 +351,11 @@ html[data-theme="light"] .calendar-page {
 /* Ligue 1, the Premier League and the Champions League are drawn in black: light on the dark page. */
 html[data-theme="dark"]
   .calendar-page
-  .calendar-group:is([data-league="l_3FJFUl"], [data-league="l_4WFCIZ"], [data-league="l_0bfbkO"])
+  .calendar-group:is(
+    [data-league="l_3FJFUl"],
+    [data-league="l_4WFCIZ"],
+    [data-league="l_0bfbkO"]
+  )
   .calendar-group-logo
   img {
   filter: brightness(0) invert(0.92);
@@ -409,7 +431,9 @@ html[data-theme="dark"]
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-:root .calendar-page .calendar-mid:is([data-state="off"], [data-state="stale"]) {
+:root
+  .calendar-page
+  .calendar-mid:is([data-state="off"], [data-state="stale"]) {
   color: var(--muted);
   font-weight: 500;
 }
@@ -630,10 +654,17 @@ html[data-theme="dark"]
     width: 0;
   }
   /* The search open: the two others show their symbol only. */
-  :root .calendar-page .calendar-bar:has(.calendar-search.is-open) > .settings-picker {
+  :root
+    .calendar-page
+    .calendar-bar:has(.calendar-search.is-open)
+    > .settings-picker {
     flex: none;
   }
-  :root .calendar-page .calendar-bar:has(.calendar-search.is-open) > .settings-picker .home-settings-segment {
+  :root
+    .calendar-page
+    .calendar-bar:has(.calendar-search.is-open)
+    > .settings-picker
+    .home-settings-segment {
     width: 40px;
     padding: 0;
   }
@@ -897,7 +928,9 @@ html[data-theme="dark"]
   :root .calendar-page .calendar-group-fold:focus-visible {
     outline: 0;
   }
-  :root .calendar-page .calendar-group-head:has(> .calendar-group-fold:focus-visible) {
+  :root
+    .calendar-page
+    .calendar-group-head:has(> .calendar-group-fold:focus-visible) {
     outline: 2px solid var(--pill-focus);
     outline-offset: -2px;
   }
@@ -970,7 +1003,10 @@ html[data-theme="dark"]
     font-weight: 700;
   }
   /* On the light theme's white the bar's orange reads 2.4:1: its text a darker orange (5:1). */
-  html[data-theme="light"] .calendar-page .list-forecast-shares b[data-side="away"] {
+  html[data-theme="light"]
+    .calendar-page
+    .list-forecast-shares
+    b[data-side="away"] {
     color: #a35f0c;
   }
   .calendar-skeleton-head {
