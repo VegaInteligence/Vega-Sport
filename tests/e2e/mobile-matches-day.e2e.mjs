@@ -83,7 +83,7 @@ const check = (id, expected, actual, pass) => {
 const { chromium } = playwright();
 const browser = await chromium.launch();
 
-async function newPage(name, { width = 375, height = 812, clock = null, liveOff = false } = {}) {
+async function newPage(name, { width = 375, height = 812, clock = null, installClock = null, liveOff = false } = {}) {
   const phone = width <= 640;
   const context = await browser.newContext({
     viewport: { width, height },
@@ -103,7 +103,8 @@ async function newPage(name, { width = 375, height = 812, clock = null, liveOff 
       }),
     );
   const page = await context.newPage();
-  if (clock) await page.clock.setFixedTime(new Date(clock));
+  if (installClock) await page.clock.install({ time: new Date(installClock) });
+  else if (clock) await page.clock.setFixedTime(new Date(clock));
   await page.addInitScript(() =>
     localStorage.setItem("vega.consent.v1", JSON.stringify({ measurement: false, at: "2026-11-25T12:00:00Z" })),
   );
@@ -384,17 +385,22 @@ try {
         /\b34\b/.test(current.label),
     );
     const MEDIA_SCALE = new Set([16, 20, 24, 28, 32, 40, 48, 64, 96]);
-    const crests = await page.evaluate(() =>
-      [...document.querySelectorAll(".calendar-crest")]
+    const media = await page.evaluate(() => ({
+      crests: [...document.querySelectorAll(".calendar-crest")]
         .filter((el) => window.__shown(el))
         .slice(0, 6)
         .map((el) => ({ w: Math.round(el.getBoundingClientRect().width), h: Math.round(el.getBoundingClientRect().height) })),
-    );
+      groupLogos: [...document.querySelectorAll(".calendar-group-logo")]
+        .filter((el) => window.__shown(el))
+        .slice(0, 6)
+        .map((el) => ({ w: Math.round(el.getBoundingClientRect().width), h: Math.round(el.getBoundingClientRect().height) })),
+    }));
+    const onScale = (list) => list.length > 0 && list.every((c) => c.w === c.h && MEDIA_SCALE.has(c.w));
     check(
       "M12",
-      "phone: .calendar-crest stays on the AGENTS.md media scale (16·20·24·28·32·40·48·64·96 px)",
-      crests,
-      crests.length > 0 && crests.every((c) => c.w === c.h && MEDIA_SCALE.has(c.w)),
+      "phone: .calendar-crest and .calendar-group-logo stay on the AGENTS.md media scale (16·20·24·28·32·40·48·64·96 px)",
+      media,
+      onScale(media.crests) && onScale(media.groupLogos),
     );
     const pastWidth = await overflow(page);
 
@@ -565,6 +571,42 @@ try {
         !(inputs.pastLiveDots || []).includes(PAST_DAY),
     );
     await page.context().close();
+
+    // M11b (Codex P2 on PR #453): while viewing a results-only day in the same week, advancing the clock across an
+    // unselected day's kick-off turns on that day's live dot without reloading or switching tabs.
+    const sameWeek = (inputs.week || []).includes(inputs.upcomingDay) && (inputs.week || []).includes(PAST_DAY);
+    if (sameWeek) {
+      // Find the earliest upcoming kick-off on upcomingDay (all later ones haven't started at kickoff - 20s).
+      const probe = await newPage("earliest-probe", { clock: Date.parse(`${inputs.upcomingDay}T00:05:00Z`), liveOff: true });
+      await open(probe, `/matchs/?day=${inputs.upcomingDay}`);
+      const earliest = await probe.evaluate(() => {
+        const times = [...document.querySelectorAll('.calendar-row[data-state="upcoming"] time[datetime]')]
+          .map((t) => Date.parse(t.getAttribute("datetime")))
+          .filter(Number.isFinite);
+        return times.length ? Math.min(...times) : null;
+      });
+      await probe.context().close();
+      if (earliest) {
+        const beforeMs = earliest - 20_000;
+        const p = await newPage("live-unselected-375", { installClock: beforeMs, liveOff: true });
+        await open(p, `/matchs/?day=${PAST_DAY}`);
+        const stripBefore = await readStripDays(p);
+        const dotBefore = stripBefore.find((d) => d.day === inputs.upcomingDay)?.liveDot || null;
+        await p.clock.fastForward(65_000);
+        await p.waitForTimeout(300);
+        const stripAfter = await readStripDays(p);
+        const dotAfter = stripAfter.find((d) => d.day === inputs.upcomingDay)?.liveDot || null;
+        check(
+          "M11b",
+          "phone: on a results-only day, an unselected day's live dot appears when its kick-off passes without reload",
+          { selectedDay: PAST_DAY, targetDay: inputs.upcomingDay, earliest: new Date(earliest).toISOString(), dotBefore, dotAfter },
+          dotBefore === null && Boolean(dotAfter && dotAfter.w >= 4 && dotAfter.w <= 8),
+        );
+        await p.context().close();
+      } else {
+        check("M11b", "an unplayed match on upcomingDay to verify unselected live-dot transition", { upcomingDay: inputs.upcomingDay }, false);
+      }
+    }
   } else {
     check("M4", "a kick-off to come within 9 days, to set the clock after it", inputs, false);
     check("M11", "a kick-off to come within 9 days, to check live-day red dot", inputs, false);

@@ -853,8 +853,8 @@ html[data-theme="dark"]
     border-bottom: 1px solid var(--border);
   }
   :root .calendar-page .calendar-group-logo {
-    width: 22px;
-    height: 22px;
+    width: var(--media-24);
+    height: var(--media-24);
   }
   :root .calendar-page .calendar-group-name {
     min-width: 0;

@@ -599,10 +599,24 @@ export default function CalendarPage({ saved = false }) {
   // started for nothing when the address asks for another one (GH #439).
   const staticHydration = useStaticHydration();
   const liveScores = useLiveScores(liveCandidateIds, !staticHydration && !saved && liveCandidateIds.length > 0);
+  // Schedule the clock against the whole visible week so unselected day live dots transition on kick-off/finish without reload.
+  const clockEntries = useMemo(() => {
+    if (!days) return entries || [];
+    const list = [];
+    for (const d of weekDays) {
+      if (coveredDay(d, read)) {
+        const dayRows = days.get(d);
+        if (dayRows?.length) list.push(...dayRows);
+      } else if (d === day && entries?.length) {
+        list.push(...entries);
+      }
+    }
+    return list;
+  }, [days, weekDays, read, day, entries]);
   const { hasLiveWindow, nextWakeAt } = useMemo(() => {
     let earliestWake = nextParisMidnightMs(now);
-    if (!entries?.length) return { hasLiveWindow: false, nextWakeAt: earliestWake };
-    for (const entry of entries) {
+    if (!clockEntries.length) return { hasLiveWindow: false, nextWakeAt: earliestWake };
+    for (const entry of clockEntries) {
       const state = fixtureState(entry.fixture, entry.kickoff, now);
       if (state === "live") return { hasLiveWindow: true, nextWakeAt: null };
       if (state === "suspended") {
@@ -620,7 +634,7 @@ export default function CalendarPage({ saved = false }) {
       }
     }
     return { hasLiveWindow: false, nextWakeAt: earliestWake };
-  }, [entries, now, liveScores]);
+  }, [clockEntries, now, liveScores]);
   useEffect(() => {
     setClockActive(hasLiveWindow);
     setClockWakeAt(nextWakeAt);
