@@ -31,6 +31,7 @@ export default function NativeKnockoutBracket({
   season,
   matches,
   rounds,
+  standings = null,
   highlight = "",
   trophy = null,
   domesticPlayoff = false,
@@ -63,7 +64,9 @@ export default function NativeKnockoutBracket({
           rounds && Object.keys(rounds).length
             ? Promise.resolve({ matches: rounds })
             : json("/api/matchdays?competition=" + encodeURIComponent(competition.id) + "&season=" + encodeURIComponent(season)).catch(() => ({ matches: {} })),
-          json("/api/standings?competition=" + encodeURIComponent(competition.id) + "&season=" + encodeURIComponent(season)).catch(() => null),
+          standings
+            ? Promise.resolve(standings)
+            : json("/api/standings?competition=" + encodeURIComponent(competition.id) + "&season=" + encodeURIComponent(season)).catch(() => null),
         ]);
         return { rounds: md?.matches || {}, standings: st };
       }
