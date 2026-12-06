@@ -294,14 +294,19 @@ export function inferRounds(groups) {
     if (rest.length < size) {
       if (!rest.length) break;
       // Allow skipping an absent historical round `n` only when too few unnamed fixtures remain to build
-      // round `n` AND a later partial named round `k > n` is chronologically in order (not an advance round
-      // like LaLiga J23 played before J15) with `rest[0]` no earlier than its matchday window.
-      let maxPrevTime = -Infinity;
+      // round `n` AND a later partial named round `k > n` is chronologically plausible (at least 2 days / 48 h per
+      // round step after the preceding named round, supporting compressed schedules while ruling out out-of-order
+      // advance fixtures like round 5 on Aug 5 after round 1 on Aug 1) AND `rest[0]` is no earlier than round
+      // `k`'s matchday window (preserving postponed counterparts played after round `k`).
+      let prevNum = null;
+      let prevTime = -Infinity;
       for (const [k, g] of byNumber) {
-        if (k < n && Number.isFinite(g.firstTime) && g.firstTime > maxPrevTime) {
-          maxPrevTime = g.firstTime;
+        if (k < n && Number.isFinite(g.firstTime) && (prevNum == null || k > prevNum)) {
+          prevNum = k;
+          prevTime = g.firstTime;
         }
       }
+      const MIN_ROUND_GAP_MS = 2 * 86_400_000;
       const headTime = kickoff(rest[0]);
       let canSkipToLaterPartial = false;
       for (const [k, g] of byNumber) {
@@ -309,7 +314,7 @@ export function inferRounds(groups) {
           k > n &&
           g.matches.length < size &&
           Number.isFinite(g.firstTime) &&
-          g.firstTime >= maxPrevTime &&
+          (prevNum == null || g.firstTime - prevTime >= (k - prevNum) * MIN_ROUND_GAP_MS) &&
           headTime >= g.firstTime - MAX_ROUND_SPAN_MS
         ) {
           canSkipToLaterPartial = true;

@@ -428,3 +428,34 @@ export function liveEventsToLineupEvents(live) {
   }
   return out;
 }
+
+function compareLiveDocOrder(prev, next) {
+  const pGen = Number.isFinite(prev.generation) ? prev.generation : 0;
+  const nGen = Number.isFinite(next.generation) ? next.generation : 0;
+  if (nGen !== pGen) return nGen - pGen;
+  const pRev = Number.isFinite(prev.revision) ? prev.revision : 0;
+  const nRev = Number.isFinite(next.revision) ? next.revision : 0;
+  return nRev - pRev;
+}
+
+/**
+ * Resolve one-shot provisional fallback updates against a retained terminal live snapshot.
+ * - Missing (`null`) or older documents never overwrite a retained terminal result.
+ * - Newer or equal terminal (`finished` / `abandoned`) documents replace the retained result.
+ * - Strictly newer non-terminal documents (e.g. play resumed via ingestor `clear_provisional`)
+ *   clear the withdrawn provisional finish so the page stops showing a stale final score.
+ */
+export function resolveProvisionalFallbackDoc(retained, incoming) {
+  if (!incoming) return { data: retained ?? null, cleared: false };
+  const isTerminal =
+    incoming.status === "finished" || incoming.status === "abandoned";
+  if (!retained) return { data: isTerminal ? incoming : null, cleared: false };
+  const order = compareLiveDocOrder(retained, incoming);
+  if (isTerminal) {
+    return { data: order >= 0 ? incoming : retained, cleared: false };
+  }
+  if (order > 0) {
+    return { data: null, cleared: true };
+  }
+  return { data: retained, cleared: false };
+}

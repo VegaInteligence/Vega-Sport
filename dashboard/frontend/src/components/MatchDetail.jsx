@@ -58,6 +58,7 @@ import {
   effectiveLiveMinute,
   liveMatchViews,
   liveRunning,
+  resolveProvisionalFallbackDoc,
   liveShootout,
   liveStatus,
 } from "../services/match-live.js";
@@ -446,17 +447,6 @@ const CORE_TERMINAL_STATUSES = new Set([
   "awarded",
 ]);
 
-const isNewerOrEqualLiveDoc = (prev, next) => {
-  if (!next) return false;
-  if (!prev) return true;
-  const pGen = Number.isFinite(prev.generation) ? prev.generation : 0;
-  const nGen = Number.isFinite(next.generation) ? next.generation : 0;
-  if (nGen !== pGen) return nGen > pGen;
-  const pRev = Number.isFinite(prev.revision) ? prev.revision : 0;
-  const nRev = Number.isFinite(next.revision) ? next.revision : 0;
-  return nRev >= pRev;
-};
-
 export default function MatchDetail({ match: initialMatch }) {
   const f = useFootball(),
     { t, td, lang, locale } = useI18n(),
@@ -550,12 +540,17 @@ export default function MatchDetail({ match: initialMatch }) {
         }
         const doc = await readLive(matchId, { config, signal: ac.signal });
         if (!active || ac.signal.aborted) return;
-        const terminal =
-          doc && (doc.status === "finished" || doc.status === "abandoned") ? doc : null;
+        const retainedRef =
+          lastTerminalLiveRef.current.id === matchId
+            ? lastTerminalLiveRef.current.data
+            : warmDoc;
+        if (resolveProvisionalFallbackDoc(retainedRef, doc).cleared) {
+          lastTerminalLiveRef.current = { id: "", data: null };
+        }
         setFallbackState((prev) => {
           const retained = prev.id === matchId ? prev.data : warmDoc;
-          const chosen = terminal && isNewerOrEqualLiveDoc(retained, terminal) ? terminal : retained;
-          return { id: matchId, data: chosen, done: true };
+          const { data } = resolveProvisionalFallbackDoc(retained, doc);
+          return { id: matchId, data, done: true };
         });
       } catch (err) {
         if (!active || ac.signal.aborted) return;
