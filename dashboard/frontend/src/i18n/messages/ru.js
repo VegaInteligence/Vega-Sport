@@ -422,6 +422,9 @@ export default Object.freeze({
 
   "calendar.matchesViewAria": "Раздел матчей",
   "calendar.myMatches": "Мои матчи",
+  "calendar.allMatches": "Все",
+  "calendar.filtersAria": "Фильтр матчей",
+  "calendar.openCompetition": "Открыть {name}",
   "calendar.upcoming": "Предстоящие",
   "calendar.results": "Результаты",
   "calendar.noSearchMatches": "По этому запросу матчей нет.",

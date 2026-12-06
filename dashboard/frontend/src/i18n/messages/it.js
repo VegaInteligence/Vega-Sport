@@ -428,6 +428,9 @@ export default Object.freeze({
 
   "calendar.matchesViewAria": "Vista partite",
   "calendar.myMatches": "Le mie partite",
+  "calendar.allMatches": "Tutte",
+  "calendar.filtersAria": "Filtra le partite",
+  "calendar.openCompetition": "Apri {name}",
   "calendar.upcoming": "In programma",
   "calendar.results": "Risultati",
   "calendar.noSearchMatches": "Nessuna partita per questa ricerca.",

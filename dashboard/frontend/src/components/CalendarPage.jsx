@@ -8,7 +8,7 @@ import "../calendar.css";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useStaticHydration, useStaticQuery, useStaticRender } from "../hooks/useStaticRender.js";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useFootball } from "../hooks/FootballContext.jsx";
 import useFavourites from "../hooks/useFavourites.js";
 import useLiveScores from "../hooks/useLiveScores.js";
@@ -355,10 +355,47 @@ function Row({ entry, now, day, favourite, liveData = null }) {
   );
 }
 
+/* The competitions folded on a phone (GH #436, mock-up docs/maquettes/mobile-matchs-avant-apres.png, variant A,
+ * validated 6 Dec 2026): a tap on a group's head folds it, and it stays folded for the tab's session, from day to
+ * day. Wider screens ignore it (calendar.css). */
+const FOLDED_KEY = "vega:calendar-folded";
+const NONE_FOLDED = new Set();
+const foldListeners = new Set();
+let folded = null;
+function readFolded() {
+  if (folded) return folded;
+  let ids = [];
+  try {
+    ids = JSON.parse(window.sessionStorage.getItem(FOLDED_KEY) || "[]");
+  } catch {
+    ids = [];
+  }
+  folded = new Set(Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : []);
+  return folded;
+}
+function subscribeFolded(listener) {
+  foldListeners.add(listener);
+  return () => foldListeners.delete(listener);
+}
+function toggleFolded(id) {
+  const next = new Set(readFolded());
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  folded = next;
+  try {
+    window.sessionStorage.setItem(FOLDED_KEY, JSON.stringify([...next]));
+  } catch {
+    // Private mode: folded for this page only.
+  }
+  foldListeners.forEach((listener) => listener());
+}
+
 function DayCard({ entries, now, day, liveScores = null, isEntryLive = null }) {
   const f = useFootball(),
     { lang, t } = useI18n(),
     favouriteClubs = useFavourites().clubs;
+  const foldedIds = useSyncExternalStore(subscribeFolded, readFolded, () => NONE_FOLDED);
+  const uid = useId();
   const index = useMemo(
     () => competitionIndex(f.competitions, f.data?.competitions, f.catalog),
     [f.competitions, f.data?.competitions, f.catalog],
@@ -379,14 +416,25 @@ function DayCard({ entries, now, day, liveScores = null, isEntryLive = null }) {
     ["en", "es", "nl"].includes(lang) ? r : formatOrdinal(Number(r), lang);
   return (
     <section className="calendar-card" aria-label={t("calendar.matchesOfDayAria", { day: dayInSentence(day, lang) })}>
-      {groups.map(({ id, entries: list }) => {
+      {groups.map(({ id, entries: list }, position) => {
         const competition = fixtureCompetition(list[0].fixture, index),
-          round = sharedRound(list);
+          round = sharedRound(list),
+          isFolded = foldedIds.has(id),
+          rowsId = `${uid}-rows-${position}`;
         return (
-          <div className="calendar-group" key={id} data-league={id} aria-label={competition.name}>
+          <div
+            className="calendar-group"
+            key={id}
+            data-league={id}
+            data-folded={isFolded ? "" : undefined}
+            aria-label={competition.name}
+          >
             <header className="calendar-group-head">
               <Media name={competition.name} url={competition.imageUrl} className="crest calendar-group-logo" />
               <span className="calendar-group-name">{competition.name}</span>
+              <span className="calendar-group-count" aria-hidden="true">
+                {list.length}
+              </span>
               <span className="calendar-group-meta">
                 {localizeCountry(competition.country, lang)}
                 {round && (
@@ -409,8 +457,29 @@ function DayCard({ entries, now, day, liveScores = null, isEntryLive = null }) {
                   </>
                 )}
               </span>
+              {/* Phone only: the head folds the group, its chevron opens the competition. */}
+              <button
+                type="button"
+                className="calendar-group-fold"
+                aria-expanded={!isFolded}
+                aria-controls={rowsId}
+                aria-label={`${competition.name}, ${t(pluralKey("common.match", list.length), { count: list.length })}`}
+                onClick={() => toggleFolded(id)}
+              >
+                <Icon name="chevron" />
+              </button>
+              {competition.id && (
+                <Link
+                  prefetch={false}
+                  className="calendar-group-open"
+                  href={f.href("/competitions/", { id: competition.id })}
+                  aria-label={t("calendar.openCompetition", { name: competition.name })}
+                >
+                  <Icon name="right" />
+                </Link>
+              )}
             </header>
-            <div className="calendar-rows">
+            <div className="calendar-rows" id={rowsId}>
               {list.map((entry) => (
                 <Row
                   key={entry.fixture.id}
@@ -573,6 +642,10 @@ export default function CalendarPage({ saved = false }) {
     },
     [now, liveScores],
   );
+  // The day's matches in play: the day head's pill (wide screens) and the filters (phone) read them.
+  const liveEntries = useMemo(() => (entries || []).filter(isEntryLive), [entries, isEntryLive]);
+  const live = liveEntries.length;
+  const activeLiveOnly = liveOnly && live > 0;
   const again = () => {
     setAttempt((n) => n + 1);
     void Promise.resolve(f.refreshManifest?.()).catch(() => {});
@@ -645,8 +718,6 @@ export default function CalendarPage({ saved = false }) {
       </Empty>
     );
   } else {
-    const liveEntries = entries.filter(isEntryLive);
-    const live = liveEntries.length;
     const over = entries.filter((e) => {
       const st = fixtureState(e.fixture, e.kickoff, now);
       return (
@@ -654,7 +725,6 @@ export default function CalendarPage({ saved = false }) {
         ((st === "live" || st === "stale" || st === "suspended") && liveScores[e.fixture.id]?.status === "finished")
       );
     }).length;
-    const activeLiveOnly = liveOnly && live > 0;
     const displayedEntries = activeLiveOnly ? liveEntries : entries;
     body = (
       <>
@@ -712,7 +782,11 @@ export default function CalendarPage({ saved = false }) {
   return (
     <div className="calendar" aria-busy={resource.loading || undefined}>
       <header className="calendar-head">
-        <h1 className="page-title">{t("nav.calendar")}</h1>
+        {/* On a phone the page is the Matchs tab: its title is the tab's name, drawn by calendar.css from
+            data-phone-title (the page's text stays « Calendrier ») and read by the top bar. */}
+        <h1 className="page-title" data-phone-title={t("nav.matches")}>
+          <span className="calendar-title">{t("nav.calendar")}</span>
+        </h1>
         <CalendarBar />
       </header>
       <div className="calendar-nav">
@@ -730,24 +804,27 @@ export default function CalendarPage({ saved = false }) {
               const dayFallbackKnown =
                 d === day && Boolean(dayRead && !dayRead.publicationUnsettled && dayRead.complete && Array.isArray(entries));
               const known = (Boolean(days) && coveredDay(d, read)) || dayFallbackKnown;
-              const n =
+              const dayList =
                 Boolean(days) && coveredDay(d, read)
-                  ? days.get(d)?.length || 0
+                  ? days.get(d) || []
                   : dayFallbackKnown
-                    ? entries.length
-                    : 0;
+                    ? entries
+                    : [];
+              const n = dayList.length;
+              const hasLive = d === day ? live > 0 : dayList.some(isEntryLive);
               const count = !known ? "" : n ? matchCount(n) : "—";
               return (
                 <Link prefetch={false}
                   key={d}
-                  className={`calendar-day${d === today ? " is-today" : ""}${known && !n ? " is-empty" : ""}`}
+                  className={`calendar-day${d === today ? " is-today" : ""}${known && !n ? " is-empty" : ""}${hasLive ? " has-live" : ""}`}
                   aria-current={!saved && d === day ? "date" : undefined}
-                  aria-label={`${dayTitle(d, today, lang, todayLabel)}${count && count !== "—" ? `, ${count}` : ""}`}
+                  aria-label={`${dayTitle(d, today, lang, todayLabel)}${count && count !== "—" ? `, ${count}` : ""}${hasLive ? `, ${t("common.live")}` : ""}`}
                   href={dayHref(d)}
                   scroll={false}
                 >
                   <span className="calendar-day-name">{d === today ? todayLabel : shortWeekday(d, lang)}</span>
                   <span className="calendar-day-number">{dayNumber(d)}</span>
+                  {hasLive && <span className="calendar-day-live" aria-hidden="true" />}
                   <span className="calendar-day-count" data-short={known ? (n ? String(n) : "—") : ""}>
                     {count ||
                       (days ? "" : <span className="skeleton-line calendar-day-count-skeleton" aria-hidden="true" />)}
@@ -767,19 +844,47 @@ export default function CalendarPage({ saved = false }) {
         </div>
         <div className="calendar-side">
           <span className="calendar-week">{weekTitle(week, lang)}</span>
-          {currentWeek === false && (
-            <Link prefetch={false} className="calendar-pill" href={href({})} scroll={false}>
-              {todayLabel}
+          {/* Tous · En direct are the phone's (the day head keeps its live pill on wider screens); the group
+              draws no box of its own there (calendar.css). */}
+          <div className="calendar-filters" role="group" aria-label={t("calendar.filtersAria")}>
+            {saved ? (
+              <Link prefetch={false} className="calendar-pill calendar-filter" href={dayHref(day || week.start)} scroll={false}>
+                {t("calendar.allMatches")}
+              </Link>
+            ) : (
+              <button
+                type="button"
+                className={`calendar-pill calendar-filter${activeLiveOnly ? "" : " is-filled"}`}
+                aria-pressed={!activeLiveOnly}
+                onClick={() => setLiveOnly(false)}
+              >
+                {t("calendar.allMatches")}
+              </button>
+            )}
+            <button
+              type="button"
+              className={`calendar-pill calendar-filter calendar-live-chip${activeLiveOnly ? " is-filled" : ""}`}
+              aria-pressed={activeLiveOnly}
+              disabled={saved || !live}
+              onClick={() => setLiveOnly((v) => !v)}
+            >
+              <i aria-hidden="true" />
+              {live ? `${t("common.live")} (${live})` : t("common.live")}
+            </button>
+            {currentWeek === false && (
+              <Link prefetch={false} className="calendar-pill" href={href({})} scroll={false}>
+                {todayLabel}
+              </Link>
+            )}
+            <Link prefetch={false}
+              className={`calendar-pill calendar-saved${saved ? " is-filled" : ""}`}
+              aria-current={saved ? "page" : undefined}
+              href={saved ? dayHref(day || week.start) : href({ tab: "saved", day: day || "" })}
+              scroll={false}
+            >
+              {t("calendar.myMatches")}
             </Link>
-          )}
-          <Link prefetch={false}
-            className={`calendar-pill calendar-saved${saved ? " is-filled" : ""}`}
-            aria-current={saved ? "page" : undefined}
-            href={saved ? dayHref(day || week.start) : href({ tab: "saved", day: day || "" })}
-            scroll={false}
-          >
-            {t("calendar.myMatches")}
-          </Link>
+          </div>
         </div>
       </div>
       {body}

@@ -1,3 +1,35 @@
+# WORKLOG — GH #436 / VI-224 : onglet Matchs par jour (phase 2/3)
+
+- **Goal**: sur téléphone (≤ 640 px), l'onglet Matchs (`/matchs/`, `CalendarPage.jsx`) devient la liste du jour d'une app. Bureau inchangé.
+  - titre « Matchs » ;
+  - bandeau des jours et filtres Tous · En direct · Mes matchs collés sous la barre du haut ;
+  - groupes par compétition repliables (nombre de matchs, chevron vers la compétition) ;
+  - lignes aérées comme avant, avec la barre colorée victoire / nul / défaite et ses % (retour du 2026-12-06).
+- **Issue**: `GH #436` / `VI-224` (In Progress, bloquée par VI-219). Branche `feat/gh436-mobile-matches-day`, partie de `feat/gh422-mobile-app-shell` (#435), worktree `Vega-Sport-gh436`.
+- **Coordination**: Linear revérifié le 2026-12-06 avant l'implémentation : aucune autre issue active ne touche `CalendarPage.jsx` (VI-223 / #432 : `MatchdaySchedule.jsx`, `match-nav.js`).
+- **Maquette v1** (2026-12-06) : lignes compactes de 64 px, sans barre de chances. Retour du propriétaire : « je trouve ça trop compact ta version et aussi j'aimais bien avant avec les couleurs des % de victoire défaite et nul ». Abandonnée.
+- **Maquette v2 validée le 2026-12-06 : variante A** (« Variant A »), `docs/maquettes/mobile-matchs-avant-apres.png`. La ligne garde sa mise en page (équipes l'une sous l'autre, heure ou score en pastille à droite, ~116 px) et sa barre ; les % prennent la couleur de la barre. Variante B (heure à gauche) écartée. GH #436 et VI-224 mis à jour (critères « 64 px » et « −35 % » retirés).
+- **Key decisions**:
+  - Titre : `h1[data-phone-title="Matchs"]` dessiné par `::before` sur téléphone, « Calendrier » reste le texte de la page (bureau, tests, robots) ; la barre du haut lit `data-phone-title` (`SiteHeader.jsx`).
+  - Filtres : groupe `.calendar-filters` dans `.calendar-side` ; sur bureau `display: contents` et Tous/En direct masqués, donc la rangée d'avant (semaine, Aujourd'hui, Mes matchs) ne change pas ; sur téléphone la pastille « En direct » de l'en-tête du jour est masquée.
+  - Replis : `useSyncExternalStore` sur `sessionStorage` `vega:calendar-folded` (instantané serveur vide, donc hydratation propre) ; bouton `aria-expanded` dont le `::before` couvre l'en-tête, chevron-lien au-dessus. Sur bureau les replis sont ignorés.
+  - Bandeau collant `top: var(--header-h)`.
+  - **Jours du bandeau sans nombres sur téléphone** (propriétaire, 2026-12-06, sur la build verte : « enlève ces nombres du calendrier ») : jours de 44 px ; le nombre reste dans le nom accessible ; le bureau garde ses nombres. GH #436 et VI-224 mis à jour.
+  - **Point rouge direct (M11) & écussons (M12)** : point rouge `4×4 px` (`.calendar-day-live`) affiché sous la date sur téléphone pour tout jour avec du direct (masqué sur bureau, `, En direct` dans `aria-label`) ; `.calendar-crest` passé à `var(--media-24)` (`24×24 px`, échelle `AGENTS.md`).
+- **Défaut existant relevé (hors périmètre)** : React #418 (hydratation) sur `/matchs/?day=…` traité dans `GH #439` / `VI-225`. L'E2E le liste à part (X1) et vérifie que le jour rendu par le serveur s'hydrate sans erreur (X2).
+- **Progress**: rebasée sur `feat/gh422-mobile-app-shell@4cf33890`, implémentée et validée.
+  - **E2E** `tests/e2e/mobile-matches-day.e2e.mjs` : rouge 3/10 → vert 12/12 → M10 (rouge 12/13 → vert 13/13) → M11+M12 (rouge 13/15 → vert **15/15 PASS**).
+  - **M9** (contraste des %) : corrigé par `#a35f0c` en thème clair (5:1).
+  - **Bureau** : 0 pixel de différence à 1280 px (`liveDots: 0`, nombres conservés).
+  - **Suites existantes** : coque **19/19**, densité **25/25**, `navbar` **19/19**.
+  - **Unitaires** : **1 399/1 401** (les 2 échecs viennent de l'espace dans le chemin local `Coding Project`, comme sur `main`).
+  - **Budgets** : **4/4 PASS** (CSS `137 232 / 163 840 o`, max CSS `21 815 / 32 768 o`, max JS `101 289 / 112 640 o`, JS total `1 282 393 / 1 310 720 o`).
+  - **WebKit** : OK.
+  - **Preuves** : `docs/audits/2026-12-06/preuves/gh436-mobile-matches-day/EVIDENCE.md`.
+- **Next action**: commit, push et ouverture de la PR empilée sur `feat/gh422-mobile-app-shell` (`Fixes #436`), puis suivi CI et revue Codex.
+
+---
+
 # WORKLOG — GH #422 / VI-219 : coque « app » téléphone (phase 1)
 
 - **Goal**: sur téléphone (≤ 640 px), faire du site une application web : barre d'onglets en verre liquide (Accueil · Matchs · Compétitions · Équipes · Joueurs), barre du haut avec retour, titre compact et actions, mémoire par onglet, segments pour les sections à plusieurs pages. Bureau inchangé.
