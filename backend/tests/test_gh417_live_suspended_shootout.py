@@ -285,6 +285,40 @@ class GH417LiveSuspendedShootoutTests(unittest.TestCase):
         ing.step()
         self.assertEqual((store.get_state("m_gh417a")["home_penalty_score"], store.get_state("m_gh417a")["away_penalty_score"]), (3, 2))
 
+    def test_codex_ledger_derived_shootout_allows_kick_cancellation_decrease(self):
+        clock = _FakeClock(_dt(120))
+        polls = [
+            # Frame 1: ledger-derived 1-1 shootout (explicit totals omitted)
+            Snapshot(
+                status="in_play", period="penalties", minute=120, home_score=1, away_score=1,
+                home_penalty_score=None, away_penalty_score=None, is_live=True,
+                events=(
+                    Event("pk1", "penalty_goal", 120, "home", period="penalties"),
+                    Event("pk2", "penalty_goal", 120, "away", period="penalties"),
+                ),
+                fetched_at=_dt(120),
+            ),
+            # Frame 2: fresh frame cancels the home kick (pk1) without supplying explicit totals -> must decrease 1-1 -> 0-1
+            Snapshot(
+                status="in_play", period="penalties", minute=120, home_score=1, away_score=1,
+                home_penalty_score=None, away_penalty_score=None, is_live=True,
+                events=(
+                    Event("pk1", "penalty_goal", 120, "home", period="penalties", is_cancelled=True),
+                    Event("pk2", "penalty_goal", 120, "away", period="penalties"),
+                ),
+                fetched_at=_dt(121),
+            ),
+        ]
+        adapter = _ScriptedAdapter(polls)
+        adapter.explicit_cancellations = True
+        ing, store, _pub = self._make_ingestor(adapter, clock)
+        ing.step()
+        self.assertEqual((store.get_state("m_gh417a")["home_penalty_score"], store.get_state("m_gh417a")["away_penalty_score"]), (1, 1))
+        self.assertFalse(store.get_state("m_gh417a").get("penalty_score_authoritative"))
+        clock.current = _dt(121)
+        ing.step()
+        self.assertEqual((store.get_state("m_gh417a")["home_penalty_score"], store.get_state("m_gh417a")["away_penalty_score"]), (0, 1))
+
     # --- PL-81: L1 status_reason + L4 core-settled score family ---
     def test_pl81_status_reason_and_settled_score_family(self):
         fx = self._fixture()
