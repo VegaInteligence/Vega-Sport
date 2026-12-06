@@ -1671,6 +1671,7 @@ html[data-theme="light"] {
 }
 .home-stack > * {
   min-width: 0;
+  max-width: 100%;
 }
 @media (max-width: 640px) {
   .home-stack {
@@ -1955,6 +1956,20 @@ html[data-theme="light"] {
 .home-stack > .home-streak,
 .home-stack > .home-defence {
   flex: 1 0 auto;
+}
+/* Under 1180 px, .home-stack becomes a wrapping row (641–1180 px): override the
+   column-mode flex rules (higher specificity) so cards shrink and wrap cleanly
+   inside the viewport without horizontal overflow at 641–660 px. Keep .home-number
+   full-width on its own compact row rather than stretching beside tall .home-potw. */
+@media (min-width: 641px) and (max-width: 1180px) {
+  .home-stack > .home-potw,
+  .home-stack > .home-streak,
+  .home-stack > .home-defence {
+    flex: 1 1 320px;
+  }
+  .home-stack > .home-number {
+    flex: 1 1 100%;
+  }
 }
 
 /* Ballon d'Or teaser link */
