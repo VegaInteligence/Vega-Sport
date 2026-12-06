@@ -1,5 +1,5 @@
 // Zero-bloat country & confederation localization (#111 / VI-62).
-// Uses Intl.DisplayNames (via formatRegionName) for ISO-3166-1 countries and a compact 8-language
+// Uses the site's region-name table (via formatRegionName, GH #443) for ISO-3166-1 countries and a compact 8-language
 // override map for FIFA home nations and continental confederations. Never imported by backend/Dockerfile.
 import { DEFAULT_LANGUAGE, normalizeLanguage } from "./config.js";
 import { formatRegionName } from "./engine.js";

@@ -1,3 +1,15 @@
+# WORKLOG — GH #443 / VI-228 : hydratation de `/competitions`, `/nations` et `/power-ranking` (React #418)
+
+- **Goal** : éliminer les erreurs d'hydratation React #418 sur les routes statiques `/competitions`, `/nations` et `/power-ranking` dans Chromium, WebKit et toutes les langues.
+- **Issue** : `GH #443` / `VI-228` (In Progress). Branche `fix/directory-hydration-418`, empilée sur `fix/matchs-hydration-418` (PR #454 / `GH #439`), worktree `Vega-Sport-matchs418`.
+- **Key decisions** :
+  - Table statique `src/i18n/region-names.js` générée par `dashboard/scripts/region-names.mjs` (280 régions × 8 langues, noms courts pour HK/MO/PS), utilisée par `formatRegionName` (`engine.js`) et `national-flags.js` au lieu d'`Intl.DisplayNames`.
+  - `CompetitionsPage.jsx`, `NationsPage.jsx` et `PowerRankingPage.jsx` (`useUrlState`) lisent la query via `useStaticQuery(useSearchParams())`.
+  - `PowerRankingUI.jsx` et `PowerRankingPage.jsx` passent `locale` issu de `useI18n()` à `number(value, digits, locale)` pour éviter tout écart SSR/client en `en`/`de`/`it`/`pt`/`ru` (`N3`, `P5`).
+- **Progress** : validé (`directory-hydration.e2e.mjs` **13/13 PASS**, `matchs-hydration.e2e.mjs` **10/10 PASS**, `power-ranking-nations-nav.e2e.mjs` **8/8 PASS** avec `preExistingVi228Count: 0`, unitaires **1 399/1 401**, budgets **4/4 PASS** : CSS `134 729 / 163 840 o`, max CSS `21 687 / 32 768 o`, max JS `97 321 / 112 640 o`, JS total `1 288 630 / 1 310 720 o`). Preuves : `docs/audits/2026-12-06/preuves/gh443-directory-hydration/EVIDENCE.md`.
+
+---
+
 # WORKLOG — GH #439 / VI-225 : hydratation de `/matchs` (React #418)
 
 - **Goal** : `/matchs` s'hydrate sans erreur, quelles que soient la query de l'adresse et l'horloge du visiteur. ISR conservé.
