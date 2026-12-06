@@ -112,6 +112,7 @@ test("competition page renders a result-derived league table and its limits", as
   stubs["./NationalFlag.jsx"] = { __esModule: true, default: () => null };
   stubs["./PhoneFold.jsx"] = { usePhoneFold: () => ({ fold: {}, toggle: {} }), PhoneFoldToggle: () => null };
   stubs["../services/national-flags.js"] = { nationalFlagCode: () => null, nationalTeamLabel: String, sameNationalTeam: () => false };
+  stubs["../services/knockout-bracket.js"] = { hasDomesticPlayoffs: () => false, domesticPlayoffBrackets: () => [] };
   // § 82: on the competition page the head carries the page's bar; written out here before the edition.
   stubs["../components/EditionHeader.jsx"] = { ...editionHeaderStub(React), EditionPageProvider: ({ bar, children }) => elem(React.Fragment, null, bar, children) };
   // § 82: the bar's choice of competition, its lists written out (the panel's own behaviour is in the E2E).

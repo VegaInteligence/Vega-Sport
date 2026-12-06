@@ -142,7 +142,9 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # GH #432 / VI-223: keep grouped/conference and completed regular-season SportScore tables authoritative during playoffs.
          "211_standings_playoff_authority.sql",
          # GH #431 / VI-222: normalize compact formations, repair legacy Opta position_id=32 centre-backs via ops.position_repair_212.
-         "212_ranking_calibration_and_opta_positions.sql"]
+         "212_ranking_calibration_and_opta_positions.sql",
+         # GH #440 / VI-226: multi-phase & split league official standings stages in api.standings & rank-conflict checks.
+         "213_standings_phases.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603

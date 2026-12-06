@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useFootballData } from "../hooks/FootballContext.jsx";
 import { Empty, Media, Skeleton } from "./UI.jsx";
@@ -34,9 +34,12 @@ import {
 } from "../services/standings-zones.js";
 import {
   SIMPLE_LEAGUES,
+  localizeStandingsGroup,
+  localizeStandingsStage,
   plainLeagueTable,
   resultDerived,
   standingsFromFixtures,
+  standingsPhaseGroups,
   hasCompleteHomeAwaySchedule,
 } from "../services/competition-standings.js";
 import { matchStandingsClubs } from "../services/standings-clubs.js";
@@ -330,18 +333,19 @@ function SportscoreTable({
     );
   }, [table.rows, matches]);
   const display = (value) => (value == null ? "—" : number(value));
+  const tableTitle = table.name ? localizeStandingsGroup(table.name, t) : "";
   return (
     <section className="standings-group">
       {/* The base names its own single table after the league: the card already does. */}
-      {(multiple || (table.name && !derived)) && (
-        <h3>{table.name || t("competitions.tableIndex", { index: index + 1 })}</h3>
+      {(multiple || (tableTitle && !derived)) && (
+        <h3>{tableTitle || t("competitions.tableIndex", { index: index + 1 })}</h3>
       )}
       <div
         className="table-scroll standings-scroll"
         role="region"
         aria-label={
-          table.name
-            ? t("competitions.standingsNamedAria", { name: table.name })
+          tableTitle
+            ? t("competitions.standingsNamedAria", { name: tableTitle })
             : t("competitions.standingsRegionAria")
         }
         tabIndex={0}
@@ -350,8 +354,8 @@ function SportscoreTable({
           <caption className="sr-only">
             {derived
               ? t("competitions.standingsDerivedCaption")
-              : table.name
-                ? t("competitions.standingsNamedCaption", { name: table.name })
+              : tableTitle
+                ? t("competitions.standingsNamedCaption", { name: tableTitle })
                 : t("competitions.standingsTab")}
           </caption>
           <thead>
@@ -459,6 +463,7 @@ export default function CompetitionStandings({
   fixturesError,
   onRetry,
   onNeedFixtures,
+  onStandings,
   highlightTeams = [],
   // Read the table the API serves for this season, whichever it is (the official one,
   // else the one the base computes from the results), before any fixture is loaded.
@@ -502,6 +507,14 @@ export default function CompetitionStandings({
     },
     enabled,
   );
+  const [selectedStage, setSelectedStage] = useState(null);
+  useEffect(() => {
+    setSelectedStage(null);
+  }, [competition.id, season]);
+  const phaseLayout = useMemo(
+    () => standingsPhaseGroups(external.value?.tables),
+    [external.value?.tables],
+  );
   const derived = resultDerived(external.value);
   const readable =
     Boolean(external.value?.tables?.length) &&
@@ -509,12 +522,19 @@ export default function CompetitionStandings({
   useEffect(() => {
     if (!enabled || (!external.loading && !readable)) onNeedFixtures?.();
   }, [enabled, external.loading, readable, onNeedFixtures]);
+  useEffect(() => {
+    if (external.value) onStandings?.(external.value);
+  }, [external.value, onStandings]);
   if (enabled && external.loading)
     return (
       <Skeleton data-page-loading="" label={t("competitions.loadingStandings")} kind="table" lines={8} />
     );
   if (enabled && readable) {
-    const tables = external.value.tables;
+    const activePhase =
+      (phaseLayout.hasPhases &&
+        phaseLayout.phases.find((phase) => phase.stage === selectedStage)) ||
+      phaseLayout.phases[0];
+    const tables = activePhase?.tables || [];
     const counted =
       tables.reduce(
         (sum, table) =>
@@ -523,6 +543,24 @@ export default function CompetitionStandings({
       ) / 2;
     return (
       <div className="competition-standings">
+        {phaseLayout.hasPhases && (
+          <div
+            className="segmented-control standings-phases"
+            role="group"
+            aria-label={t("competitions.phaseAria")}
+          >
+            {phaseLayout.phases.map((phase) => (
+              <button
+                key={phase.stage}
+                type="button"
+                aria-pressed={phase.stage === activePhase.stage}
+                onClick={() => setSelectedStage(phase.stage)}
+              >
+                {localizeStandingsStage(phase.stage, t)}
+              </button>
+            ))}
+          </div>
+        )}
         {derived && (
           <div className="standings-meta">
             <span>{t("competitions.matchesCounted", { count: number(counted) })}</span>
@@ -530,7 +568,7 @@ export default function CompetitionStandings({
         )}
         {tables.map((table, index) => (
           <SportscoreTable
-            key={index}
+            key={(activePhase?.stage || "single") + ":" + (table.name || index)}
             table={table}
             index={index}
             multiple={tables.length > 1}
@@ -544,7 +582,7 @@ export default function CompetitionStandings({
             derived={derived}
           />
         ))}
-        {tables.length > 1 && tables.some((table) => !table.name) && (
+        {!phaseLayout.hasPhases && tables.length > 1 && tables.some((table) => !table.name) && (
           <p className="standings-note">
             {t("competitions.unnamedPhases")}
           </p>

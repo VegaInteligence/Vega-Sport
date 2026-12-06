@@ -6,7 +6,7 @@
 import { json, useResource } from "./resources.js";
 import { gradeOf, weightedMeanGrade } from "./grades.js";
 import { isNumber } from "./format.js";
-import { plainLeagueTable, resultDerived } from "./competition-standings.js";
+import { plainLeagueTable, preferredOverallTables, resultDerived } from "./competition-standings.js";
 
 /**
  * The competition's table as the API serves it, if the page may show it: the season in play, and a table computed from
@@ -32,7 +32,7 @@ export function useCompetitionTable(match, enabled = true) {
 
 /** A club's row of the table (its place, points…), or null. */
 export function tableRow(table, clubId) {
-  for (const t of table?.tables || []) {
+  for (const t of preferredOverallTables(table?.tables)) {
     const row = t.rows?.find((r) => r.id === clubId);
     if (row && Number.isFinite(row.position)) return { ...row, table: t };
   }

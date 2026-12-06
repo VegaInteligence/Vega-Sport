@@ -151,7 +151,12 @@ class VeikkausliigaPhases(unittest.TestCase):
 
         def get(url):
             calls.append(url)
-            return json.loads(json.dumps(WIDGET))
+            # Strip promo_name to test an unnamed multi-table answer with no provable phase metadata (GH #440 / §43.1).
+            body = json.loads(json.dumps(WIDGET))
+            for table in body["tables"]:
+                for row in table["rows"]:
+                    row.pop("promo_name", None)
+            return body
 
         with connect_local(DSN) as collect:
             collect.execute("SET ROLE vega_collect")

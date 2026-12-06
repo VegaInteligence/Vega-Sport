@@ -36,13 +36,13 @@ function MatchCard({ match, view }) {
   ];
   const label = (name) => bracketTeamLabel(nationalTeams ? localizeCountry(nationalTeamLabel(name), lang) : name);
   const canceled = match.status === "canceled";
-  const tag = canceled ? t("calendar.canceled") : match.penalties ? td("match.pensAbbr") : match.notes?.includes("après prolongation") ? td("match.aetAbbr") : null;
+  const tag = canceled ? t("calendar.canceled") : match.penalties ? td("match.pensAbbr") : match.notes?.includes("après prolongation") ? td("match.aetAbbr") : match.seriesFormat === "bo3" ? "Bo3" : null;
   const followed = teams.some((team) => follows(team.name));
   const dimmed = hover && !teams.some((team) => teamKey(team.name) === hover);
   return (
     <Tag
       className={"knockout-match" + (href ? " knockout-match-link" : "") + (followed ? " knockout-followed" : "") + (dimmed ? " knockout-dimmed" : "")}
-      title={[match.date ? formatShortDate(match.date, locale) : "", canceled ? t("calendar.canceled") : match.penalties ? td("cup.noteShootout") : tag ? td("cup.noteExtraTime") : "", ...(match.notes?.includes("match rejoué") ? [td("cup.noteReplay")] : [])].filter(Boolean).join(" · ") || undefined}
+      title={[match.date ? formatShortDate(match.date, locale) : "", canceled ? t("calendar.canceled") : match.penalties ? td("cup.noteShootout") : match.notes?.includes("après prolongation") ? td("cup.noteExtraTime") : "", ...(match.notes?.includes("match rejoué") ? [td("cup.noteReplay")] : [])].filter(Boolean).join(" · ") || undefined}
       {...(href ? { href, prefetch: false } : {})}
     >
       {tag && <span className="knockout-tag">{tag}</span>}
@@ -76,7 +76,11 @@ function MatchCard({ match, view }) {
       {match.legs?.length > 0 && (
         <div className="knockout-legs" aria-label={td("cup.legsAria")}>
           {match.legs.map((leg, index) => {
-            const text = (index === 0 ? td("cup.firstLeg") : td("cup.secondLeg")) + (leg.score ? " " + leg.score.join("–") : " " + td("match.upcomingLower"));
+            const legLabel = match.seriesFormat === "bo3"
+              ? t("competitions.seriesGame", { num: index + 1 })
+              : index === 0 ? td("cup.firstLeg") : td("cup.secondLeg");
+            const penText = leg.penalties ? " (" + leg.penalties.join("–") + ")" : "";
+            const text = legLabel + (leg.score ? " " + leg.score.join("–") + penText : " " + td("match.upcomingLower"));
             const legHref = leg.id && hrefForMatch ? hrefForMatch(leg.id, leg.status) : null;
             return legHref ? <Link key={leg.id} href={legHref} prefetch={false}>{text}</Link> : <span key={index}>{text}</span>;
           })}

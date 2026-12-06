@@ -62,7 +62,17 @@ export async function standingsBody(read, competition, season) {
        WHERE k.league_id=$1 AND ($2::text IS NULL OR s.season=$2 OR s.native_label=$2)
        ORDER BY coalesce(s.is_current,false) DESC,s.season DESC LIMIT 1)
      SELECT r.* FROM api.standing_rows r WHERE r.competition_season_id=(SELECT competition_season_id FROM edition)
-     ORDER BY r.stage NULLS FIRST,r.group_name NULLS FIRST,r.position,r.name`,
+     ORDER BY CASE r.stage WHEN 'playoffs' THEN 0 WHEN 'clausura' THEN 1 WHEN 'regular' THEN 2 WHEN 'apertura' THEN 3 ELSE 4 END,
+       r.stage NULLS FIRST,
+       CASE WHEN r.stage = 'playoffs' THEN
+         CASE
+           WHEN r.group_name ~* '(?:title|championship|champions)' THEN 0
+           WHEN r.group_name ~* '(?:europe|conference|uefa|qualification)' THEN 1
+           WHEN r.group_name ~* '(?:relegation|play-?out)' THEN 2
+           ELSE 3
+         END
+       ELSE 0 END,
+       r.group_name NULLS FIRST,r.position,r.name`,
     [competition, season ?? null],
   );
   if (!rows.length) missing();
@@ -70,7 +80,12 @@ export async function standingsBody(read, competition, season) {
   for (const r of rows) {
     const key = `${r.stage ?? ""}\u0000${r.group_name ?? ""}`;
     // An official table is named by its group, "" without one (legacy); Vega's own by the league.
-    if (!tables.has(key)) tables.set(key, { name: r.group_name ?? (r.source === "vega" ? r.league_name : ""), rows: [] });
+    // Include `stage` only on multi-phase rows so single-phase responses keep their exact legacy shape.
+    if (!tables.has(key)) {
+      const table = { name: r.group_name ?? (r.source === "vega" ? r.league_name : ""), rows: [] };
+      if (r.stage != null) table.stage = r.stage;
+      tables.set(key, table);
+    }
     tables.get(key).rows.push({
       id: r.id, uefaId: r.uefa_id, imageUrl: r.image_url, name: r.name, wins: r.wins, draws: r.draws,
       losses: r.losses, played: r.played, points: r.points, goalsFor: r.goals_for, goalsAgainst: r.goals_against,

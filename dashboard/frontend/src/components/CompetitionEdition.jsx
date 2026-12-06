@@ -1,5 +1,5 @@
 "use client";
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { useFootballData } from "../hooks/FootballContext.jsx";
 import { Card, Pager, AsyncState, Segments, Empty, Skeleton } from "./UI.jsx";
 import { MatchLink } from "./MatchLink.jsx";
@@ -15,8 +15,9 @@ import {
   orderCompetitionMatches,
 } from "../services/competition-matches.js";
 import { editionArtworkUrl } from "../services/competition-artwork.js";
+import { hasDomesticPlayoffs } from "../services/knockout-bracket.js";
 import { seasonLabel } from "../services/format.js";
-import { useResource } from "../services/resources.js";
+import { json, useResource } from "../services/resources.js";
 import { competitionFixturePreview } from "../services/fixture-pages.js";
 import { compactGeneration } from "../services/compact-reads.js";
 import { parisDay } from "../services/fixtures.js";
@@ -109,7 +110,7 @@ export default function CompetitionEdition({
       ? "matches"
       : asked === "standings" ||
           asked === "matches" ||
-          (asked === "bracket" && hasKnockout) ||
+          (asked === "bracket" && !archived) ||
           (asked === "players" && !hasKnockout) ||
           asked === "projection"
         ? asked
@@ -253,6 +254,66 @@ export default function CompetitionEdition({
   useEffect(() => {
     if (noRace) setViewState("standings");
   }, [noRace]);
+  const [standingsSnapshot, setStandingsSnapshot] = useState(null);
+  const handleStandings = useCallback(
+    (value) => setStandingsSnapshot({ scope: fixtureScope, value }),
+    [fixtureScope],
+  );
+  const scopedStandings =
+    standingsSnapshot?.scope === fixtureScope ? standingsSnapshot.value : null;
+  const overviewFixtures = resource.value || preview.value;
+  const isCurrentSeason =
+    Boolean(competition?.seasons?.[0]) &&
+    String(competition.seasons[0]) === String(season);
+  const unlabelledFixtures =
+    Boolean(overviewFixtures?.matches?.length) &&
+    !overviewFixtures.matches.some((m) => m?.round_name) &&
+    !Object.keys(overviewFixtures.rounds || {}).length;
+  // On a direct ?view=bracket deep link (or ?view=matches for an entirely unlabelled league like MLS),
+  // CompetitionStandings is unmounted, so fetch /api/standings here before deciding whether a bracket exists.
+  const needBracketStandings =
+    supported &&
+    !hasKnockout &&
+    !archived &&
+    !scopedStandings &&
+    Boolean(competition?.id) &&
+    (view === "bracket" || (view !== "standings" && unlabelledFixtures));
+  const bracketStandings = useResource(
+    `bracket-standings:${competition?.id}:${season}:${f.manifest?.publicationVersion || f.manifest?.scouting?.sourceDigest || ""}`,
+    () =>
+      json(
+        "/api/standings?competition=" +
+          encodeURIComponent(competition.id) +
+          (isCurrentSeason ? "" : "&season=" + encodeURIComponent(season)),
+      ).catch(() => null),
+    needBracketStandings,
+  );
+  const effectiveStandings = scopedStandings || bracketStandings.value || null;
+  const bracketStandingsLoading = needBracketStandings && bracketStandings.loading;
+  const domesticPlayoffs = useMemo(
+    () =>
+      !hasKnockout &&
+      !archived &&
+      hasDomesticPlayoffs(overviewFixtures?.matches, overviewFixtures?.rounds, {
+        standings: effectiveStandings,
+        competitionId: competition?.id,
+      }),
+    [hasKnockout, archived, overviewFixtures?.matches, overviewFixtures?.rounds, effectiveStandings, competition?.id],
+  );
+  const hasBracket = hasKnockout || domesticPlayoffs;
+  const overviewFixturesLoading = needsFullCalendar
+    ? resource.loading
+    : preview.loading;
+  const noBracket =
+    view === "bracket" &&
+    (archived ||
+      (!hasBracket &&
+        !overviewFixturesLoading &&
+        !bracketStandingsLoading &&
+        Boolean(overviewFixtures)));
+  useEffect(() => {
+    if (noBracket) setView("standings");
+  }, [noBracket]);
   const views = archived
     ? [
         ["standings", t("competitions.standingsTab")],
@@ -268,13 +329,12 @@ export default function CompetitionEdition({
       : [
           ["standings", t("competitions.standingsTab")],
           ["matches", t("ranking.matches")],
-          ...(hasKnockout ? [["bracket", t("competitions.bracketTab")]] : []),
+          ...(hasBracket ? [["bracket", t("competitions.bracketTab")]] : []),
           ...(projection ? [["projection", t("competitions.projectionTab")]] : []),
           ...(hasRace ? [["players", t("nav.players")]] : []),
         ];
   // Every competition, league or cup, has the edition's head on one row (#61).
   const editionHead = !day;
-  const overviewFixtures = resource.value || preview.value;
   const artwork =
     resource.error || resource.refreshError
       ? null
@@ -348,6 +408,7 @@ export default function CompetitionEdition({
               fixturesError={resource.error}
               onRetry={resource.retry}
               onNeedFixtures={needFixtures}
+              onStandings={handleStandings}
               highlightTeams={highlightTeams}
               served
             />
@@ -384,13 +445,17 @@ export default function CompetitionEdition({
                   current = Math.min(page, pages);
                 return (
                   <>
-                    {supported && view === "bracket" && hasKnockout ? (
+                    {supported && view === "bracket" && !hasBracket && bracketStandingsLoading ? (
+                      <Skeleton label={t("competitions.loadingStandings")} lines={6} />
+                    ) : supported && view === "bracket" && hasBracket ? (
                       <NativeKnockoutBracket
                         competition={competition}
                         season={season}
                         matches={value.matches || []}
                         rounds={value.rounds}
+                        standings={effectiveStandings}
                         highlight={highlight}
+                        domesticPlayoff={!hasKnockout && domesticPlayoffs}
                         trophy={trophyArt({
                           title: competition.name,
                           trophyYear: Number(String(season).slice(0, 4)),

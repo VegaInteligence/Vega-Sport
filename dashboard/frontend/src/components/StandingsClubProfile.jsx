@@ -6,6 +6,7 @@ import React from "react";
 import BackLink from "./BackLink.jsx";
 import { useFootballData } from "../hooks/FootballContext.jsx";
 import { cupWorkerSnapshot } from "../services/cup-worker-client.js";
+import { preferredOverallTables } from "../services/competition-standings.js";
 import { json, useResource } from "../services/resources.js";
 import { AsyncState, Card, Empty, Media } from "./UI.jsx";
 import { Term } from "./Hint.jsx";
@@ -39,8 +40,8 @@ export default function StandingsClubProfile({
       />
       <AsyncState resource={result}>
         {(standing) => {
-          const row = standing?.tables
-            ?.flatMap((table) => table.rows || [])
+          const row = preferredOverallTables(standing?.tables)
+            .flatMap((table) => table.rows || [])
             .find((item) => item.name === name);
           return (
             <Card className="player-season-card research-player-profile club-workspace">
