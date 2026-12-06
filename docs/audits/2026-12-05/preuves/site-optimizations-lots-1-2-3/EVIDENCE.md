@@ -104,7 +104,47 @@ All **17 HTTP/SSR checks** and **7 Chromium browser checks** passed with **0 pag
 
 ---
 
-## 5. Artifacts & Logs
+## 5. Lot 4 Verification (`OPT-4A`..`OPT-4F`) — 2026-12-06
+
+- **Failure Modes Document**: `docs/audits/2026-12-05/site-optimizations-lot4-failure-modes.md` (`OPT-4A`..`OPT-4F`)
+- **Tests**: `tests/site-optimizations-lot4.test.mjs` (6 red-before-code tests → 6/6 PASS)
+
+### 5.1 Automated Tests & Production Bundle Budgets (After Lots 1–4)
+| Check / Metric | After Lots 1–3 | After Lots 1–4 | CI Budget / Expected | Status |
+|---|---|---|---|---|
+| Full non-bun Node test suite (`tests/*.test.mjs` excl. `react-runtime`) | 1,301 / 1,301 | **1,307 / 1,307** (0 fail, 0 skipped, 13.5 s) | All pass | PASS |
+| 8 `react-runtime.mjs` tests (`bun`) | NOT EXECUTED | **NOT EXECUTED** (no Linux `bun` binary in sandbox) | CI verification | UNVERIFIED LOCALLY |
+| Static pages generated | 166 / 166 | **167 / 167** (incl. dynamic `/manifest.webmanifest`) | All green | PASS |
+| Total CSS gz | 127.0 KB | **127.9 KB** | <= 160.0 KB | PASS |
+| **Max single CSS chunk gz** (`styles.css` split, `OPT-4E`) | 23.4 KB | **21.1 KB (-2.3 KB gz / -16.0 KB raw in `styles.css`)** | <= 32.0 KB | PASS |
+| Max single JS chunk gz | 73.0 KB | **73.1 KB** | <= 110.0 KB | PASS |
+| Total JS gz | 1,215.1 KB | **1,215.0 KB** | <= 1,280.0 KB | PASS |
+
+**Per-route CSS (gzipped) after `OPT-4E`**:
+- `/power-ranking`, `/classement-joueurs`: **30.4 KB gz** (down from 32.7 KB gz).
+- `/archives`: **31.8 KB gz**; `/rapport`: **27.8 KB gz** (`src/reports.css` scoped to `/rapport`).
+- `/joueurs`: **38.0 KB gz**; `/clubs`: **41.6 KB gz** (`src/club-profile.css` scoped to `/clubs*`).
+- `/matchs`: **64.6 KB gz** (`/* Lineups and events */` moved to `src/match-analysis.css`).
+
+**`details-fr.js` bundle isolation (`OPT-4A`)**:
+- `public/i18n/details/fr.json` generated with 100% parity (**2,329 keys**, 136,554 B) and fetched by `details-registry.js` for all languages including `fr`.
+- Remaining 12 pure-formatter components migrated from `details-client.js` → `formatters.js`.
+- Verified in `.next/server/app/loc/fr/*.html`: `/power-ranking`, `/classement-joueurs`, `/matchs`, `/archives`, `/clubs`, and `/joueurs` load **0 B** of the `details-fr.js` chunk (`3s6b98z4sxb8k.js`, 166.8 KB raw / 47.8 KB gz) on initial render.
+
+### 5.2 Extended E2E Verification (`run-e2e.mjs --build`)
+All **22 HTTP/SSR checks** and **9 Chromium browser checks** passed (30 local stand-in API hits, **0 page errors, 0 React hydration errors, 0 console errors, 0 failed same-origin network responses**):
+- `OPT-4C` SSR+ISR verified (`status=200`, `readyMain=true`, `bailout=false`) on all **8/8** directory routes, including newly added `/clubs` (contains `"Paris Saint-Germain"`) and `/joueurs` (contains `"Kylian Mbappé"`).
+- `OPT-4A` `GET /i18n/details/fr.json` → HTTP 200, 2,329 keys.
+- `OPT-4D` `GET /manifest.webmanifest` → HTTP 200, `name="Vega Intelligence"`, `short_name="Vega"` (driven by `src/brand-config.js`); `GET /site.webmanifest` → HTTP `308` → `/manifest.webmanifest` (static `public/site.webmanifest` removed).
+- Headless Chromium visually inspected on `clubs-desktop.png` (`1440x900`, `h1="Clubs"`, 9 CSS links, 0 errors) and `joueurs-desktop.png` (`1440x900`, `h1="Joueurs"`, 7 CSS links, 0 errors).
+
+### 5.3 Bugs Caught & Fixed During Lot 4 E2E Verification
+- **Split-context helper & subtree propagation (`OPT-4B`)**: Real prerendering of `/loc/fr/joueurs` caught `PlayerDirectory.jsx` passing `useFootballData()` to `playerSelection()` (which reads `f.filters`). A full audit of all 64 migrated files caught and fixed 4 more spots: `PlayerReplacements.jsx` (`playerSelection`), `AccountParts.jsx` + `CompetitionPicker.jsx` (`FollowedCompetitionsPicker`), plus propagating `FootballDataContext.Provider` and `FootballFilterContext.Provider` alongside `FootballContext.Provider` inside `ClubsPage.jsx` (`ClubProfileScope`) and `PlayersPage.jsx`.
+- **SSR bootstrap gate on `/clubs` & Suspense shell on `/joueurs` (`OPT-4C`)**: E2E caught `ClubsPage.jsx` gating `useCompactRead` on `preferencesReady` (false on SSR) even when the exact `compact:clubs` resource was already seeded in `ResourceBootstrap` (fixed via `hasBootstrappedDirectory` while preserving preselection behavior on client navigation), and narrowed `PlayerWorkspace.jsx`'s `<Suspense>` around lazy `<PlayerReplacements>` so `<PlayerDirectory>` paints directly inside `<main data-page-ready="true">`.
+
+---
+
+## 6. Artifacts & Logs
 - Harness script: `/home/romai/.gemini/antigravity/brain/5fcd7b0e-c53c-41f3-baa4-3885a67ca7b0/scratch/evidence/run-e2e.mjs`
 - Raw E2E log: `/home/romai/.gemini/antigravity/brain/5fcd7b0e-c53c-41f3-baa4-3885a67ca7b0/scratch/evidence/e2e-run.log`
 - Structured JSON results: `/home/romai/.gemini/antigravity/brain/5fcd7b0e-c53c-41f3-baa4-3885a67ca7b0/scratch/evidence/e2e-results.json`
@@ -116,3 +156,5 @@ All **17 HTTP/SSR checks** and **7 Chromium browser checks** passed with **0 pag
   - `nations-desktop.png` (`1440x900`)
   - `matchs-mobile.png` (`390x844`)
   - `archives-desktop.png` (`1440x900`)
+  - `clubs-desktop.png` (`1440x900`)
+  - `joueurs-desktop.png` (`1440x900`)
