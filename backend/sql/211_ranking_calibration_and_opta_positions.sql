@@ -174,7 +174,8 @@ CREATE TABLE IF NOT EXISTS ops.position_repair_211 (
   new_position_id smallint NOT NULL,
   method text NOT NULL,
   repaired_at timestamptz NOT NULL DEFAULT now(),
-  PRIMARY KEY (season_id, match_id, player_id)
+  PRIMARY KEY (season_id, match_id, player_id),
+  FOREIGN KEY (season_id, match_id) REFERENCES core.matches(season_id, id) ON DELETE CASCADE
 );
 
 -- Keep audit writes owner-controlled so collector cannot alter retry/audit state.

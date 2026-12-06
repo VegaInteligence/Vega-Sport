@@ -47,7 +47,8 @@ ADDED_DEPENDENCIES = {"core.archive_match_attestations", "ops.archive_removals",
                       "core.opta_player_match_extra", "core.opta_player_xmetrics", "core.opta_shot_aggregates",
                       "core.opta_lineup_details", "core.fbref_player_match_stats", "core.fbref_shots",
                       "core.understat_match_stats", "core.understat_player_match_stats", "core.understat_shots",
-                      "agg.match_forecast_log", "core.match_redirects", "ops.reep_links"}
+                      "agg.match_forecast_log", "core.match_redirects", "ops.reep_links",
+                      "ops.position_repair_211"}
 # The Fjelstul World Cup Database's own match keys (137_worldcup_database.sql): text keys of core.worldcup_matches, never
 # an id of core.matches.
 FJELSTUL_MATCH_KEYS = frozenset({"core.worldcup_matches", "core.worldcup_appearances", "core.worldcup_goals",
