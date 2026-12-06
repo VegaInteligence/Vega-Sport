@@ -8,7 +8,7 @@
 //  C2  No row of ten competition tiles any more (piste B, § 82): the title is a logo and a name.
 //  C3  The bar (Saison · Compétition · Archives) and the views are pills (999 px); on a computer the bar is at the
 //      right of the title.
-//  C4  The table on a 22 px card of the veil (≥ 18 rows), three 22 px cards beside it (computer) or below (phone).
+//  C4  The table on a 22 px card of the veil (≥ 18 rows), two 22 px cards beside it (computer) or below (phone).
 //  M1  Match (?id=…): a skeleton of the match page, never the logo.
 //  M2  Its top line: the way back, the competition and the two actions as pills.
 //  M3  The matchday strip: tiles on 22 px cards (≥ 5 on a computer) between two round buttons.
@@ -156,9 +156,9 @@ for (const kind of ["desktop", "phone"]) {
     const rows = r.parts.row?.length || 0;
     const beside = table && cards[0] && cards[0].x >= table.right - 1;
     const below = table && cards[0] && cards[0].y >= table.bottom - 1;
-    check(`C4 table and three cards of 22 px on the veil (${kind})`, kind === "desktop" ? "≥ 18 rows, 3 cards beside" : "≥ 18 rows, 3 cards below",
+    check(`C4 table and two cards of 22 px on the veil (${kind})`, kind === "desktop" ? "≥ 18 rows, 2 cards beside" : "≥ 18 rows, 2 cards below",
       { table, rows, cards: cards.map((c) => c.radius) },
-      table && card(table.radius) && table.bg !== "rgba(0, 0, 0, 0)" && rows >= 18 && cards.length === 3 && cards.every((c) => card(c.radius)) && (kind === "desktop" ? beside : below));
+      table && card(table.radius) && table.bg !== "rgba(0, 0, 0, 0)" && rows >= 18 && cards.length === 2 && cards.every((c) => card(c.radius)) && (kind === "desktop" ? beside : below));
     if (kind === "phone") check("P1 no sideways scroll (competition)", "≤ 0", r.overflow, r.overflow <= 0);
     await ctx.close();
   });

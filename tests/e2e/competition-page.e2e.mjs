@@ -8,7 +8,7 @@
 //     competition's card follows the row directly, the same for both (desktop and phone).
 //  S1 While the page loads (every API response delayed), the competition skeleton is shown and the
 //     Vega logo loader never is (desktop and phone).
-//  S2 Its shape: desktop, a table of at least 18 rows with three cards to its right; phone (≤ 1050 px),
+//  S2 Its shape: desktop, a table of at least 18 rows with two cards to its right; phone (≤ 1050 px),
 //     one column (the cards under the table) and no sideways scroll.
 //  F1 No saved choice, browser in French, the visitor-country answer held back 6 s: the page is ready
 //     with Ligue 1 less than 2 s after that request started (it no longer waits for it).
@@ -165,8 +165,8 @@ for (const kind of ["desktop", "phone"]) {
   const seen = await page.evaluate(() => window.__seen);
   check(`S1 skeleton, never the logo (${kind})`, { logo: 0, skeleton: "> 0" }, seen, seen.logo === 0 && seen.skeleton > 0);
   const shape = seen.shape || {};
-  check(`S2 skeleton shape (${kind})`, kind === "desktop" ? "≥ 18 rows, 3 cards beside" : "≥ 18 rows, 3 cards below, no overflow", shape,
-    shape.rows >= 18 && shape.cards === 3 && (kind === "desktop" ? shape.cardsBeside : shape.cardsBelow && shape.overflow <= 0));
+  check(`S2 skeleton shape (${kind})`, kind === "desktop" ? "≥ 18 rows, 2 cards beside" : "≥ 18 rows, 2 cards below, no overflow", shape,
+    shape.rows >= 18 && shape.cards === 2 && (kind === "desktop" ? shape.cardsBeside : shape.cardsBelow && shape.overflow <= 0));
   await ctx.close();
 }
 

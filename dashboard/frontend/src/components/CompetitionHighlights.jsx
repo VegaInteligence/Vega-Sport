@@ -12,8 +12,6 @@ import {
   upcomingLimitFor,
   recentResultCapacity,
 } from "../services/competition-highlights.js";
-import { leagueStrength, useLeagueLevels } from "../services/league-levels.js";
-import LeagueStrengthCard from "./LeagueStrengthCard.jsx";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 import { formatClock, formatLocalizedDate, useVisitorTimeZone } from "../i18n/formatters.js";
 
@@ -94,13 +92,10 @@ export default function CompetitionHighlights({ matches, competition, season, on
   const upcoming = allUpcoming.slice(0, upcomingLimit);
   const upcomingCount = allUpcoming.length;
   const recent = allRecent.slice(0, recentLimit);
-  const levels = useLeagueLevels();
-  const strength = useMemo(() => leagueStrength(levels, competition.id), [levels, competition.id]);
   useEffect(() => {
     const aside = highlightsRef.current;
     const standings = aside?.closest(".competition-detail-layout--overview")?.querySelector(".competition-detail");
     const nextCard = aside?.querySelector(".competition-highlights-upcoming");
-    const levelCard = aside?.querySelector(".competition-level");
     const resultsCard = aside?.querySelector(".competition-highlights-results");
     const header = resultsCard?.querySelector(".card-header");
     if (!aside || !standings || !nextCard || !resultsCard || !header) return;
@@ -115,8 +110,7 @@ export default function CompetitionHighlights({ matches, competition, season, on
       const gap = Number.parseFloat(window.getComputedStyle(aside).rowGap) || 0;
       const sizes = {
         standingsHeight: tableHeight(standings),
-        // The league's level card stands above the two others: its height and its gap are theirs to give.
-        upcomingHeight: nextCard.getBoundingClientRect().height + (levelCard ? levelCard.getBoundingClientRect().height + gap : 0),
+        upcomingHeight: nextCard.getBoundingClientRect().height,
         headerHeight: header.getBoundingClientRect().height,
         rowHeight: rowHeight(row),
         gap,
@@ -136,15 +130,13 @@ export default function CompetitionHighlights({ matches, competition, season, on
     const table = standings.querySelector(".competition-standings")?.firstElementChild;
     if (table) observer?.observe(table);
     observer?.observe(nextCard);
-    if (levelCard) observer?.observe(levelCard);
     observer?.observe(header);
     window.addEventListener("resize", update);
     update();
     return () => { observer?.disconnect(); window.removeEventListener("resize", update); };
-  }, [competition.id, season, matches, upcoming.length, upcomingCount, upcomingLimit, Boolean(strength)]);
+  }, [competition.id, season, matches, upcoming.length, upcomingCount, upcomingLimit]);
   return (
-    <aside ref={highlightsRef} className={"competition-highlights" + (strength ? " competition-highlights--level" : "")} aria-label={td("match.competitionMatchesAria")}>
-      <LeagueStrengthCard strength={strength} />
+    <aside ref={highlightsRef} className="competition-highlights" aria-label={td("match.competitionMatchesAria")}>
       <Card title={t("report.nextMatches")} className="competition-highlights-card competition-highlights-upcoming" action={
         <button type="button" className="competition-highlights-more" onClick={() => onShowMatches("not_started")}>{td("comp.highlights.seeAll")}</button>
       }>

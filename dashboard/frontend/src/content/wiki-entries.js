@@ -299,7 +299,7 @@ export const WIKI_ENTRIES = Object.freeze([
         "Force moyenne des clubs d’un championnat placée sur une échelle commune à toutes les compétitions, calibrée par les rencontres internationales et les joueurs ayant changé de ligue.",
       howToRead:
         "Sert à ajuster le Score Vega et les comparaisons inter-championnats : une même production statistique pèse davantage dans une ligue plus relevée.",
-      where: "Compétitions · Power Ranking · Fiche joueur",
+      where: "Power Ranking · Fiche joueur",
     },
     en: {
       title: "League Strength",
@@ -307,7 +307,7 @@ export const WIKI_ENTRIES = Object.freeze([
         "Average strength of a league’s clubs placed on a single cross-league scale, anchored by international fixtures and players transferring between leagues.",
       howToRead:
         "Adjusts Vega Scores and cross-league scouting: identical raw output carries more weight in a stronger division.",
-      where: "Competitions · Power Ranking · Player profile",
+      where: "Power Ranking · Player profile",
     },
   },
   {

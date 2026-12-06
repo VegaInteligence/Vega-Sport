@@ -33,7 +33,7 @@ Lire [AGENTS.md](AGENTS.md) avant de commencer : coordination dans Linear, véri
 | --- | --- |
 | Accueil (`/`) | matchs de la semaine, joueur de la semaine, meneurs de la saison, course au Ballon d'Or |
 | Matchs (`/matchs`, `/calendrier`) | résultats et calendrier ; fiche de match : statistiques, chronologie des xG, carte des tirs, compositions, réseau de passes, zones de chaleur, momentum, face-à-face, suivi en direct ; avant un match, ses probabilités (victoire, nul, défaite, score le plus probable) |
-| Compétitions (`/competitions`) | classement, journées et tableaux des championnats et des coupes d'Europe, coupes nationales et tournois des sources complémentaires, niveau du championnat sur l'échelle commune, projection de fin de saison (points, titre, places) |
+| Compétitions (`/competitions`) | classement, journées et tableaux des championnats et des coupes d'Europe, coupes nationales et tournois des sources complémentaires, projection de fin de saison (points, titre, places) |
 | Clubs (`/clubs`) | fiche club : résultats, style, effectif, niveau européen |
 | Joueurs (`/joueurs`) | annuaire filtrable (Explorer, Indices), fiche joueur : statistiques par 90 minutes, centiles et rangs dans sa cohorte, rôles, Indice Vega (son score au classement de puissance), valeur des actions, comparaison (avec l'estimation « et s'il jouait à sa place ? »), profils similaires, matchs |
 | Classement des joueurs (`/classement-joueurs`) | la course au Ballon d'Or de chaque saison, les révélations de la saison et la méthode |

@@ -20,18 +20,7 @@ test("competition overview renders linked fixtures, results, scores and empty st
   const fixtures = await import("../dashboard/frontend/src/services/fixtures.js");
   const Link = ({ href, children, prefetch, ...props }) => elem("a", { href, ...props }, children);
   const Card = ({ title, children, action }) => elem("section", null, elem("h2", null, title), action, children);
-  const levelService = await import("../dashboard/frontend/src/services/league-levels.js").catch(() => null) || {};
-  let levels = null;
-  const compile = async (file, known) => {
-    const source = path.join(root, file);
-    const code = babel.transformSync(await fs.readFile(source, "utf8"), { presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename: source }).code;
-    const out = { exports: {} };
-    vm.runInThisContext("(function(require,module,exports){" + code + "\n})", { filename: source })((name) => { if (name in known) return known[name]; const i18n = resolveI18nStub(name); if (i18n) return i18n; throw Error("Unexpected import " + name); }, out, out.exports);
-    return out.exports.default;
-  };
   const stubs = {
-    // The « i » beside a value (Hint.jsx) renders its name alone here.
-    "./Hint.jsx": { Hint: () => null, Term: ({ children }) => children },
     "react": React,
     "next/link": { __esModule: true, default: Link },
     "./UI.jsx": { Card, Media: () => null },
@@ -39,13 +28,6 @@ test("competition overview renders linked fixtures, results, scores and empty st
     "../services/format.js": { date: (value) => value.slice(0, 10) },
     "../services/fixtures.js": fixtures,
     "../services/competition-highlights.js": highlights,
-    // The league's level card: the service's own reading of a fixed answer, the card's markup.
-    "../services/league-levels.js": { leagueStrength: levelService.leagueStrength, useLeagueLevels: () => levels },
-    "./LeagueStrengthCard.jsx": { __esModule: true, default: await compile("dashboard/frontend/src/components/LeagueStrengthCard.jsx", {
-      "react": React, "./UI.jsx": { Card }, "../services/format.js": { number: (value) => String(value) },
-      "./Hint.jsx": { Hint: () => null, Term: ({ children }) => children },
-      "../services/competition-selector.js": { COUNTRY_NAMES: { ENG: "Angleterre" } },
-    }) },
   };
   const filename = path.join(root, "dashboard/frontend/src/components/CompetitionHighlights.jsx");
   const compiled = babel.transformSync(await fs.readFile(filename, "utf8"), { presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename }).code;
@@ -74,28 +56,17 @@ test("competition overview renders linked fixtures, results, scores and empty st
   assert.equal((five.match(/class="competition-highlight-match"/g) || []).length, 5);
   assert.match(five, /m_done_5/);
   assert.doesNotMatch(five, /m_done_0/);
-  // No level known for the competition: no card. A league on the scale: its level, rank, seasons and neighbours.
+  // League strength is kept in DB/API only and never rendered in the competition overview rail.
   assert.doesNotMatch(html, /Niveau du championnat/);
-  levels = { onScale: 52, ranked: 71, leagues: [
-    { id: "l_top", name: "Premier League", country: "ENG", level: 1777.2, rank: 1, onScale: true, provisional: false, margin: 10, universe: "men", seasons: [] },
-    { id: "l_123", name: "Ligue 1", level: 1636.4, rank: 2, onScale: true, provisional: false, margin: 16, universe: "men", seasons: [{ season: "2025/2026", level: 1630 }, { season: "2026/2027", level: 1636.4 }] },
-    { id: "l_off", name: "A-League", level: 1518, rank: 3, onScale: false, provisional: true, margin: 85, universe: "men", seasons: [] },
-    { id: "l_w", name: "Women's Premier League", level: 1500, rank: null, onScale: false, provisional: false, margin: null, universe: "women", seasons: [] },
-  ] };
-  const level = renderToStaticMarkup(elem(mod.exports.default, props));
-  assert.match(level, /Niveau du championnat/);
-  assert.match(level, /<strong>1636<\/strong><span>2e sur 71 championnats<\/span>/);
-  assert.match(level, /2026\/2027<\/span><span>1636<small>\+6<\/small>/);
-  assert.match(level, /Devant : Premier League \(Angleterre\)/);
-  assert.match(level, /Derrière : A-League/);
-  assert.doesNotMatch(level, /provisoire/);
-  assert.match(level, /competition-highlights--level/);
-  // A provisional league: its level, its rank and its margin.
-  const provisional = renderToStaticMarkup(elem(mod.exports.default, { ...props, competition: { id: "l_off" } }));
-  assert.match(provisional, /<strong>1518<\/strong><span>3e sur 71 championnats<\/span>/);
-  assert.match(provisional, /Niveau provisoire, à ± 85 points près/);
-  // A women's league: a universe of its own.
-  const women = renderToStaticMarkup(elem(mod.exports.default, { ...props, competition: { id: "l_w" } }));
-  assert.match(women, /Championnat féminin/);
+  assert.doesNotMatch(html, /competition-highlights--level/);
+  assert.doesNotMatch(html, /competition-level/);
+});
 
+test("competition skeleton renders two side cards matching Prochains matchs and Derniers résultats", async () => {
+  const filename = path.join(root, "dashboard/frontend/src/components/CompetitionSkeleton.jsx");
+  const compiled = babel.transformSync(await fs.readFile(filename, "utf8"), { presets: [[preset, { runtime: "classic" }]], plugins: [commonjs], babelrc: false, configFile: false, filename }).code;
+  const mod = { exports: {} };
+  vm.runInThisContext("(function(require,module,exports){" + compiled + "\n})", { filename })((name) => { if (name === "react") return React; const i18n = resolveI18nStub(name); if (i18n) return i18n; throw Error("Unexpected import " + name); }, mod, mod.exports);
+  const html = renderToStaticMarkup(elem(mod.exports.default));
+  assert.equal((html.match(/class="competition-skeleton-card"/g) || []).length, 2);
 });
