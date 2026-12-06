@@ -44,7 +44,12 @@ PLACED = ("vaep", "pv", "xt")  # the totals: a part is read beside its total, no
 
 _SUMS = ", ".join(f"sum(s.{column}_sum)::float8 AS {name}_sum, sum(s.{column}_min)::float8 AS {name}_min" for name, column in VALUES.items())
 _MEASURED = " AND ".join(f"sum(s.adv_{name}_total_min) >= %(minutes)s" for name in PLACED)
-_RATES = ", ".join(f"90 * m.{name}_sum / nullif(m.{name}_min, 0) AS {name}" for name in VALUES)
+_RATES = ", ".join(
+    f"90.0 * (m.{name}_sum + coalesce(90.0 * sum(m.{name}_sum) OVER (PARTITION BY m.competition_id, m.role) "
+    f"/ nullif(sum(m.{name}_min) OVER (PARTITION BY m.competition_id, m.role), 0), 0.0) * (%(prior_minutes)s::float8 / 90.0)) "
+    f"/ nullif(m.{name}_min + %(prior_minutes)s::float8, 0) AS {name}"
+    for name in VALUES
+)
 # Rank 1 is the highest value; the percentile is the mean rank (below + half the equals) / peers.
 _PLACES = ", ".join(
     f"""CASE WHEN r.peers >= %(peers)s THEN rank() OVER (w ORDER BY r.{name} DESC) END AS {name}_rank,
@@ -83,13 +88,12 @@ WINDOW w AS (PARTITION BY r.competition_id, r.role)
 
 
 def parameters(season):
-    return {"season": season, "minutes": MIN_MINUTES, "peers": MIN_PEERS, "excluded": list(EXCLUDED_ROLES)}
+    return {"season": season, "minutes": MIN_MINUTES, "peers": MIN_PEERS, "excluded": list(EXCLUDED_ROLES), "prior_minutes": EB_PRIOR_MINUTES}
 
 
 def refresh(conn, season):
-    """Read the season's action values (after its ranking, which gives each player's role);
-    returns (players read, players placed among their role). The run is recorded even when
-    the season has no value, so that it is not looked at again for it."""
+    """Read the season's action values (after its ranking, which gives each player's role)
+    and refresh native Opta xMetrics (agg.player_opta_xmetrics); returns (players read, players placed)."""
     with conn.transaction():
         conn.execute("DELETE FROM agg.player_action_values WHERE season_id = %s", (season,))
         players = conn.execute(f"INSERT INTO agg.player_action_values({', '.join(COLUMNS)}) {SELECT}", parameters(season)).rowcount
@@ -102,6 +106,7 @@ def refresh(conn, season):
                  players = EXCLUDED.players, placed = EXCLUDED.placed""",
             (season, MODEL_VERSION, players, placed),
         )
+    refresh_opta_xmetrics(conn, season)
     return players, placed
 
 

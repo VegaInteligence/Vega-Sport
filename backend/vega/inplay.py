@@ -39,6 +39,7 @@ MODEL_VERSION = "inplay-v3"
 QUARTERS = 6  # quarter-hours of the regular time
 ADDED = 8.0  # minutes of added time over which the goals scored after the 90th are spread
 STOPPAGE_MIX = ((2, 0.15), (4, 0.35), (6, 0.35), (8, 0.15))  # random stoppage-time distribution
+EXPECTED_STOPPAGE = sum(m * w for m, w in STOPPAGE_MIX)  # 5.0 min: preserves total stoppage goal mass profile[6]
 CTMC_MAX_DIFF = 8  # score-difference state truncation [-8, +8]
 CTMC_SUBSTEPS = 2  # substeps per 1-minute integration step (guarantees exact positivity & unit sum)
 MIN_FIT = 500  # matches with a full goal timeline, below which no model is fitted
@@ -141,11 +142,12 @@ def outcome(rate_home, rate_away, share, score_home, score_away, reds_home, reds
 
 
 def _minute_share(profile, minute):
-    """Share of match goals scored during 1-minute interval [minute, minute + 1)."""
+    """Share of match goals scored during 1-minute interval [minute, minute + 1).
+    Dividing stoppage share by EXPECTED_STOPPAGE preserves exact expected stoppage goal mass."""
     if minute < 90:
         band_idx = min(QUARTERS - 1, max(0, minute // 15))
         return profile[band_idx] / 15.0
-    return profile[QUARTERS] / ADDED
+    return profile[QUARTERS] / EXPECTED_STOPPAGE
 
 
 def _ctmc_propagate(rate_home, rate_away, start_min, end_min, score_diff, reds_home, reds_away, model):
@@ -237,11 +239,11 @@ def ctmc_timeline(rate_home, rate_away, events, model, last=90):
 def timeline(rate_home, rate_away, events, model, rho=0.0, last=90, extra=False):
     """The three probabilities at each minute from 0 to `last`. `events`: goals and reds in
     order, each (minute, added, kind, side) with kind "goal" or "red" and side "home" or
-    "away". An event of minute m counts from minute m on (an event past `last` at `last`).
-    `extra`: the match went to extra time, `last` then up to 120 (see the module's note).
-    Returns [(minute, home, draw, away, score_home, score_away)]."""
+    "away". Routes regulation time through CTMC (`ctmc_outcome`) when `model["version"] == MODEL_VERSION`,
+    preserving legacy Poisson `outcome()` for v2 and extra-time segments."""
     points, state, index = [], [0, 0, 0, 0], 0  # score home, score away, reds home, reds away
     ordered = sorted(events, key=lambda e: (min(int(e[0]), last), e[1] or 0))
+    use_ctmc = isinstance(model, dict) and model.get("version") == MODEL_VERSION
     for minute in range(0, last + 1):
         while index < len(ordered) and min(int(ordered[index][0]), last) <= minute:
             _, _, kind, side = ordered[index]
@@ -249,17 +251,22 @@ def timeline(rate_home, rate_away, events, model, rho=0.0, last=90, extra=False)
             index += 1
         if extra and minute > 90:
             share = late = extra_remaining(minute)
-            correction = 0.0
+            probs = outcome(rate_home, rate_away, share, state[0], state[1], state[2], state[3], model, 0.0, late)
+        elif use_ctmc:
+            probs = ctmc_outcome(rate_home, rate_away, minute, state[0], state[1], state[2], state[3], model, added=0 if minute < 90 else int(ADDED))
         else:
-            share, late, correction = remaining(model["profile"], minute, 0), late_share(model["profile"], minute, 0), rho
-        points.append((minute, *outcome(rate_home, rate_away, share, state[0], state[1], state[2], state[3], model, correction, late), state[0], state[1]))
+            share, late = remaining(model["profile"], minute, 0), late_share(model["profile"], minute, 0)
+            probs = outcome(rate_home, rate_away, share, state[0], state[1], state[2], state[3], model, rho, late)
+        points.append((minute, *probs, state[0], state[1]))
     return points
 
 
 def fit_state(matches, model, rho=0.0):
     """(AHEAD, BEHIND) = (1 − t, 1 + t) for the tilt t of STATE_TILTS that makes the results
     of `matches` the most likely, read at STATE_MINUTES with the score and the dismissals
-    of that minute; (1, 1) when fewer than STATE_MIN_CASES match-minutes have a side ahead."""
+    of that minute; (1, 1) when fewer than STATE_MIN_CASES match-minutes have a side ahead.
+    Uses `ctmc_outcome` when `model["version"] == MODEL_VERSION` (with state memoization)."""
+    use_ctmc = isinstance(model, dict) and model.get("version") == MODEL_VERSION
     cases = []
     for rate_home, rate_away, events in matches[::max(1, len(matches) // STATE_SAMPLE)]:
         final = [sum(1 for _, _, kind, side in events if kind == "goal" and side == name) for name in ("home", "away")]
@@ -270,13 +277,24 @@ def fit_state(matches, model, rho=0.0):
                 if min(int(at), 90) <= minute:
                     state[(0 if kind == "goal" else 2) + (0 if side == "home" else 1)] += 1
             if state[0] != state[1]:
-                cases.append((rate_home, rate_away, remaining(model["profile"], minute, 0), *state, result))
+                cases.append((rate_home, rate_away, minute, remaining(model["profile"], minute, 0), *state, result))
     if len(cases) < STATE_MIN_CASES:
         return 1.0, 1.0
 
     def loss(ahead, behind):
-        trial = {"down": model["down"], "up": model["up"], "ahead": ahead, "behind": behind}
-        return -sum(log(max(outcome(rh, ra, share, a, b, c, d, trial, rho)[result], 1e-9)) for rh, ra, share, a, b, c, d, result in cases)
+        trial = {"profile": model["profile"], "down": model["down"], "up": model["up"], "ahead": ahead, "behind": behind}
+        if use_ctmc:
+            cache = {}
+            total = 0.0
+            for rh, ra, minute, _, a, b, c, d, result in cases:
+                key = (round(rh, 2), round(ra, 2), minute, a - b, c, d)
+                probs = cache.get(key)
+                if probs is None:
+                    probs = ctmc_outcome(key[0], key[1], minute, a, b, c, d, trial)
+                    cache[key] = probs
+                total -= log(max(probs[result], 1e-9))
+            return total
+        return -sum(log(max(outcome(rh, ra, share, a, b, c, d, trial, rho)[result], 1e-9)) for rh, ra, _, share, a, b, c, d, result in cases)
 
     tilt = min(STATE_TILTS, key=lambda t: (loss(1 - t, 1 + t), t))
     return round(1 - tilt, 4), round(1 + tilt, 4)
@@ -329,7 +347,7 @@ def fit(matches, rho=0.0, state=None):
         # Too few goals after a red card to measure anything: no effect assumed.
         return (scored / expected) / base if expected > 0 and scored >= 30 and base > 0 else 1.0
 
-    model = {"profile": profile, "down": ratio("down"), "up": ratio("up"), "matches": len(matches), "goals": goals, "red_matches": red_matches}
+    model = {"version": MODEL_VERSION, "profile": profile, "down": ratio("down"), "up": ratio("up"), "matches": len(matches), "goals": goals, "red_matches": red_matches}
     if state is None:
         model["ahead"], model["behind"] = fit_state(matches, model, rho)
         model["state_matches"] = len(matches)

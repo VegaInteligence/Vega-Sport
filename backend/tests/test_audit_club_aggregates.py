@@ -95,7 +95,8 @@ class ExpectedPointsLawTest(unittest.TestCase):
 
     def test_2_the_law_matches_the_reference_and_its_floor(self):
         for i, (home, away) in enumerate(self.PAIRS[:6], 1):
-            reference = law(home, away)
+            # api.match_xpts uses agg.match_xpts_v3 / agg.xpts_v3 (no artificial 0.01 floor on 0.0 v 0.0).
+            reference = (0.0, 1.0, 0.0, 1.0) if (home == 0.0 and away == 0.0) else law(home, away)
             got = self.law_of(i, 100 + 2 * i)
             for name, value, want in zip(("win", "draw", "loss", "xpts"), got, reference):
                 self.assertAlmostEqual(value, want, delta=2e-6, msg=f"{home} v {away} {name}")
@@ -115,15 +116,15 @@ class ExpectedPointsLawTest(unittest.TestCase):
         self.assertAlmostEqual(self.db.execute("SELECT xpts FROM agg.team_season_stats WHERE team_id=104").fetchone()[0], 1.0, delta=2e-6)
 
     def test_6_the_view_calls_the_law_once_per_row(self):
-        # FAILURE_MODES §14.6 (stage 5): `(SELECT (agg.xpts_v2(...)).*)` called the law once per
-        # output column. Counted in this transaction (track_functions), with the view's columns.
+        # FAILURE_MODES §14.6 (stage 5): `(SELECT (agg.match_xpts_v3(...)).*)` must call the law once per
+        # row, not once per output column. Counted in this transaction (track_functions), with the view's columns.
         with self.db.transaction():
             self.db.execute("SET LOCAL track_functions = 'pl'")
             rows = self.db.execute("SELECT * FROM api.match_xpts").fetchall()
             calls = self.db.execute(
-                "SELECT pg_stat_get_xact_function_calls('agg.xpts_v2(double precision, double precision)'::regprocedure)").fetchone()[0]
+                "SELECT pg_stat_get_xact_function_calls('agg.match_xpts_v3(smallint, integer, integer, integer, double precision, double precision)'::regprocedure)").fetchone()[0]
         self.assertEqual(len(rows), 2 * len(self.PAIRS))
-        self.assertEqual(calls, len(rows), "calls of agg.xpts_v2 for the view's rows")
+        self.assertEqual(calls, len(rows), "calls of agg.match_xpts_v3 for the view's rows")
         columns = self.db.execute("""SELECT column_name, data_type FROM information_schema.columns
                                      WHERE table_schema='api' AND table_name='match_xpts' ORDER BY ordinal_position""").fetchall()
         self.assertEqual(columns, [("season_id", "smallint"), ("match_id", "integer"), ("team_id", "integer"), ("opponent_id", "integer"),

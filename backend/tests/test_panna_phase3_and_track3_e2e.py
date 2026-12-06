@@ -187,10 +187,10 @@ class PannaPhase3AndTrack3E2ETest(unittest.TestCase):
         from vega import xg
         from vega.panna import catalog, ingest
 
-        # Unit checks on normalize_opta_shot_coords
-        self.assertEqual(catalog.normalize_opta_shot_coords(88.5, 50.0, 45.2, 0.6), (92.925, 34.0, 30.34, 0.0379))
-        self.assertEqual(catalog.normalize_opta_shot_coords(90.0, 50.0, 54.8, 38.0), (94.5, 34.0, 37.66, 2.4021))
-        self.assertEqual(catalog.normalize_opta_shot_coords(90.0, 50.0, 50.0, 38.6), (94.5, 34.0, 34.0, 2.44))
+        # Unit checks on normalize_opta_shot_coords (xg.opta_to_meters piecewise box-landmark calibration: 88.5 -> 94.0m)
+        self.assertEqual(catalog.normalize_opta_shot_coords(88.5, 50.0, 45.2, 0.6), (94.0, 34.0, 30.34, 0.0379))
+        self.assertEqual(catalog.normalize_opta_shot_coords(90.0, 50.0, 54.8, 38.0), (95.4474, 34.0, 37.66, 2.4021))
+        self.assertEqual(catalog.normalize_opta_shot_coords(90.0, 50.0, 50.0, 38.6), (95.4474, 34.0, 34.0, 2.44))
         self.assertEqual(catalog.normalize_opta_shot_coords(0.0, 0.0, 0.0, 0.0, thin_feed=True), (None, None, None, None))
 
         # Bind Opta keys to two matches (m_reg regular, m_et extra-time) + one PitchAPI-only match m_pa
@@ -251,8 +251,8 @@ class PannaPhase3AndTrack3E2ETest(unittest.TestCase):
                     (m_reg, m_et),
                 ).fetchall()
             }
-            # Exact scaled coords (single-precision real tolerance 1e-3)
-            self.assertAlmostEqual(by_key["1001"][0], 92.925, places=3)
+            # Exact piecewise-calibrated coords (single-precision real tolerance 1e-3)
+            self.assertAlmostEqual(by_key["1001"][0], 94.0, places=3)
             self.assertAlmostEqual(by_key["1001"][1], 34.0, places=3)
             self.assertAlmostEqual(by_key["1001"][2], 30.34, places=3)
             self.assertAlmostEqual(by_key["1001"][3], 0.0379, places=3)
@@ -263,7 +263,7 @@ class PannaPhase3AndTrack3E2ETest(unittest.TestCase):
             self.assertAlmostEqual(by_key["1002"][3], 2.4021, places=3)
 
             # 2H stoppage time minute 94 on regular match stays second_half; crossbar gz=38.6 -> 2.44
-            self.assertAlmostEqual(by_key["1003"][1], 51.0, places=3)  # 75 * 0.68 = 51.0 (<= 68!)
+            self.assertAlmostEqual(by_key["1003"][1], 51.4275, places=3)  # opta_to_meters(86.0, 75.0)[1] (<= 68!)
             self.assertAlmostEqual(by_key["1003"][3], 2.44, places=3)
             self.assertEqual(by_key["1003"][4], "post")
             self.assertEqual(by_key["1003"][5], "second_half")
@@ -1582,7 +1582,7 @@ class PannaPhase3AndTrack3E2ETest(unittest.TestCase):
             })
             rep_rc = ingest.repair_shot_coords(self.db, p_ret_col, calc_conn=self.db)
             self.assertEqual(rep_rc["rows_updated"], 1)
-            self.assertAlmostEqual(self.db.execute("SELECT x FROM core.shots WHERE match_id=%s AND provider_shot_key='1001'", (m_cur,)).fetchone()[0], 92.925, places=3)
+            self.assertAlmostEqual(self.db.execute("SELECT x FROM core.shots WHERE match_id=%s AND provider_shot_key='1001'", (m_cur,)).fetchone()[0], 94.0, places=3)
 
             # P2-4: goalmouth (0,0) fallback sweep + dry_run does not double-count in-file (0,0)
             self.db.execute("UPDATE core.shots SET goal_crossed_y = 0.0, goal_crossed_z = 0.0 WHERE match_id=%s AND provider_shot_key='1002'", (m_cur,))

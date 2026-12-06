@@ -117,12 +117,14 @@ export const STOPPAGE_MIX = [[2, 0.15], [4, 0.35], [6, 0.35], [8, 0.15]];
 export const CTMC_MAX_DIFF = 8;
 export const CTMC_SUBSTEPS = 2;
 
+const EXPECTED_STOPPAGE = STOPPAGE_MIX.reduce((s, [m, w]) => s + m * w, 0);
+
 function minuteShare(profile, minute) {
   if (minute < 90) {
     const idx = Math.min(QUARTERS - 1, Math.max(0, Math.floor(minute / 15)));
     return profile[idx] / 15;
   }
-  return profile[QUARTERS] / ADDED;
+  return profile[QUARTERS] / EXPECTED_STOPPAGE;
 }
 
 function ctmcPropagate(rateHome, rateAway, startMin, endMin, scoreDiff, redsHome, redsAway, model) {
@@ -215,6 +217,7 @@ export function timeline(rateHome, rateAway, events, model, rho = 0, last = 90, 
   const ordered = [...events].sort((a, b) => Math.min(a.minute, last) - Math.min(b.minute, last) || (a.added || 0) - (b.added || 0));
   const state = [0, 0, 0, 0];
   const points = [];
+  const useCtmc = model?.version === "inplay-v3";
   let index = 0;
   for (let minute = 0; minute <= last; minute++) {
     while (index < ordered.length && Math.min(ordered[index].minute, last) <= minute) {
@@ -224,7 +227,9 @@ export function timeline(rateHome, rateAway, events, model, rho = 0, last = 90, 
     const extraShare = extra && minute > 90 ? extraRemaining(minute) : null;
     const [home, draw, away] = extraShare !== null
       ? outcome(rateHome, rateAway, extraShare, state[0], state[1], state[2], state[3], model, 0, extraShare)
-      : outcome(rateHome, rateAway, remaining(model.profile, minute, 0), state[0], state[1], state[2], state[3], model, rho, lateShare(model.profile, minute, 0));
+      : useCtmc
+        ? ctmcOutcome(rateHome, rateAway, minute, state[0], state[1], state[2], state[3], model, minute < 90 ? 0 : ADDED)
+        : outcome(rateHome, rateAway, remaining(model.profile, minute, 0), state[0], state[1], state[2], state[3], model, rho, lateShare(model.profile, minute, 0));
     points.push({ minute, home, draw, away, score: [state[0], state[1]] });
   }
   return points;

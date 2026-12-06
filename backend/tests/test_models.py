@@ -2914,13 +2914,25 @@ class ModelsTest(unittest.TestCase):
                 """SELECT competition_id, role, minutes, vaep, vaep_offensive, vaep_defensive, pv, xt, peers, vaep_rank, vaep_percentile,
                           pv_rank, pv_percentile, xt_rank, xt_percentile FROM agg.player_action_values WHERE season_id=2025 AND player_id=%s""", player)
             near = lambda found, expected: [self.assertAlmostEqual(a, b, places=4) if isinstance(b, float) else self.assertEqual(a, b) for a, b in zip(found, expected, strict=True)]
+            # actions-v3 applies Empirical Bayes shrinkage (EB_PRIOR_MINUTES=900) toward the (league, role) prior mean.
+            mu9500_vaep, mu9500_pv, mu9500_xt = 1.05, 1.05, 0.2
             # The best VAEP of the twenty: rank 1, and 19 below him plus half of himself; the worst PV.
-            near(read(7820), (9500, "test_role", 900, 2.0, 3.0, -1.0, 0.1, 0.2, 20, 1, 97.5, 20, 2.5, 1, 50.0))
+            near(read(7820), (9500, "test_role", 900, actions.eb_shrink(20, 900, mu9500_vaep),
+                              actions.eb_shrink(30, 900, 1.5 * mu9500_vaep), actions.eb_shrink(-10, 900, -0.5 * mu9500_vaep),
+                              actions.eb_shrink(1, 900, mu9500_pv), actions.eb_shrink(2, 900, mu9500_xt),
+                              20, 1, 97.5, 20, 2.5, 1, 50.0))
             # Two clubs, one league: 1 over 900 minutes; the lowest VAEP, the highest PV.
-            near(read(7801), (9500, "test_role", 900, 0.1, 0.15, -0.05, 2.0, 0.2, 20, 20, 2.5, 1, 97.5, 1, 50.0))
-            # Too few players of his role in his league: his values, no place among them.
-            near(read(7834), (9502, "test_role", 900, 0.3, 0.45, -0.15, 0.3, 0.2, 2, None, None, None, None, None, None))
-            near(read(7835)[:4], (9502, "test_role", 1000, 0.45))
+            near(read(7801), (9500, "test_role", 900, actions.eb_shrink(1, 900, mu9500_vaep),
+                              actions.eb_shrink(1.5, 900, 1.5 * mu9500_vaep), actions.eb_shrink(-0.5, 900, -0.5 * mu9500_vaep),
+                              actions.eb_shrink(20, 900, mu9500_pv), actions.eb_shrink(2, 900, mu9500_xt),
+                              20, 20, 2.5, 1, 97.5, 1, 50.0))
+            # Too few players of his role in his league: shrunk values, no place among them.
+            mu9502_vaep, mu9502_xt = 90.0 * 8.0 / 1900.0, 90.0 * 4.0 / 1900.0
+            near(read(7834), (9502, "test_role", 900, actions.eb_shrink(3, 900, mu9502_vaep),
+                              actions.eb_shrink(4.5, 900, 1.5 * mu9502_vaep), actions.eb_shrink(-1.5, 900, -0.5 * mu9502_vaep),
+                              actions.eb_shrink(3, 900, mu9502_vaep), actions.eb_shrink(2, 900, mu9502_xt),
+                              2, None, None, None, None, None, None))
+            near(read(7835)[:4], (9502, "test_role", 1000, actions.eb_shrink(5, 1000, mu9502_vaep)))
             # No goalkeeper, nobody under the minutes, in a cup only, without a role or without a measure.
             self.assertEqual(x("SELECT player_id FROM agg.player_action_values WHERE player_id IN (7831, 7832, 7833, 7836, 7837)").fetchall(), [])
             self.assertEqual(self.one("SELECT version, players, placed FROM agg.action_value_runs WHERE season_id=2025"), (actions.MODEL_VERSION, 22, 20))

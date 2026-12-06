@@ -1365,7 +1365,8 @@ def evaluate(model, matches):
 FITTED = """
 SELECT eh.elo_before, ea.elo_before, coalesce(m.is_neutral, false),
   coalesce(m.home_score_90, m.home_score), coalesce(m.away_score_90, m.away_score),
-  m.home_team_id, m.away_team_id, sh.xg::float8, sa.xg::float8
+  m.home_team_id, m.away_team_id, sh.xg::float8, sa.xg::float8,
+  cs.competition_id, m.match_date
 FROM core.matches m
 JOIN agg.team_elo eh ON eh.match_id = m.id AND eh.team_id = m.home_team_id
 JOIN agg.team_elo ea ON ea.match_id = m.id AND ea.team_id = m.away_team_id
@@ -1375,22 +1376,26 @@ LEFT JOIN core.team_match_stats sh ON sh.season_id = m.season_id AND sh.match_id
 LEFT JOIN core.team_match_stats sa ON sa.season_id = m.season_id AND sa.match_id = m.id AND sa.team_id = m.away_team_id AND sa.period = 'all'
 WHERE m.status = 'finished' AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL
 ORDER BY coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC') NULLS FIRST, m.id"""
-# The season's matches of the PitchAPI editions: (match, edition, home, away, neutral,
-# status, home score, away score, regular round?, domestic league?, kick-off).
-# Every competition's matches of a season (the user, 17 November 2026: « chaque compétition doit avoir ses
-# prédictions »): each match still to play between two rated teams is forecast, whatever its source. A league,
-# replayed to its end, is a PitchAPI domestic competition or one of open-matchday's leagues (a folder that is no
-# cup); the cups' rounds are projected apart (knockout_projections, nations_projections), never as a league.
+FITTED_NATIONS = """
+SELECT cs.competition_id, m.home_team_id, m.away_team_id, coalesce(m.is_neutral, false),
+  coalesce(m.home_score_90, m.home_score), coalesce(m.away_score_90, m.away_score), m.match_date
+FROM core.matches m
+JOIN core.competition_seasons cs ON cs.id = m.competition_season_id AND cs.archive_key IS NULL
+JOIN core.teams th ON th.id = m.home_team_id AND th.is_national IS TRUE
+WHERE m.status = 'finished' AND m.home_score IS NOT NULL AND m.away_score IS NOT NULL AND m.match_date IS NOT NULL
+ORDER BY coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC') NULLS FIRST, m.id"""
 SEASON = """
 SELECT m.id, m.competition_season_id, m.home_team_id, m.away_team_id, coalesce(m.is_neutral, false), m.status::text,
   m.home_score, m.away_score, coalesce(r.stage::text, 'regular') = 'regular',
   CASE WHEN cs.cup_key IS NULL THEN c.country_code IS NOT NULL AND left(c.country_code, 3) <> 'INT'
          AND c.kind IS DISTINCT FROM 'cup' AND c.kind IS DISTINCT FROM 'international'
        ELSE cs.cup_key LIKE 'open-matchday:%%' AND split_part(cs.cup_key, ':', 2) NOT LIKE '%%\\_CUP\\_%%' END,
-  coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC'), cs.cup_key IS NOT NULL
+  coalesce(m.kickoff_at, m.match_date::timestamp AT TIME ZONE 'UTC'), cs.cup_key IS NOT NULL,
+  cs.competition_id, coalesce(th.is_national, false)
 FROM core.matches m
 JOIN core.competition_seasons cs ON cs.id = m.competition_season_id AND cs.archive_key IS NULL
 JOIN core.competitions c ON c.id = cs.competition_id
+LEFT JOIN core.teams th ON th.id = m.home_team_id
 LEFT JOIN core.rounds r ON r.id = m.round_id
 WHERE m.season_id = %s AND m.home_team_id IS NOT NULL AND m.away_team_id IS NOT NULL"""
 # A cup source's match still « to play » this long after its day: the source stopped updating (OpenFootball's
@@ -1565,14 +1570,64 @@ def refresh(conn, season):
     keeps none."""
     with conn.transaction():
         observed = conn.execute(FITTED).fetchall()
+        nat_observed = conn.execute(FITTED_NATIONS).fetchall()
         rows = conn.execute(SEASON, (season,)).fetchall()
         strengths = dict(conn.execute("SELECT DISTINCT ON (team_id) team_id, elo FROM agg.team_power ORDER BY team_id, season_id DESC").fetchall())
         now = conn.execute("SELECT now()").fetchone()[0]
+        # Probable-lineup inputs for pre-kickoff shrunk lineup shifts (when no confirmed line-ups exist yet).
+        lu_model = conn.execute("SELECT elo_per_unit FROM agg.lineup_models ORDER BY fitted_at DESC, id DESC LIMIT 1").fetchone()
+        elo_per_unit = float(lu_model[0]) if lu_model and lu_model[0] is not None else None
+        usual_sums = {
+            t: float(tot) / int(n)
+            for t, n, tot in conn.execute("SELECT team_id, lineups, total FROM agg.lineup_usuals WHERE season_id = %s AND lineups > 0", (season,)).fetchall()
+        } if elo_per_unit is not None else {}
+        prob_starters = defaultdict(list)
+        if elo_per_unit is not None and usual_sums:
+            for mid, tid, pid in conn.execute(
+                """SELECT p.match_id, p.team_id, p.player_id
+                   FROM agg.match_probable_lineup_players p
+                   JOIN agg.match_probable_lineups l ON l.match_id = p.match_id AND l.team_id = p.team_id
+                   WHERE l.season_id = %s AND p.role = 'starter'""",
+                (season,),
+            ).fetchall():
+                prob_starters[(mid, tid)].append(pid)
+        prob_rates = {}
+        if prob_starters:
+            from . import lineup as _lu
+            need_pids = sorted({pid for pids in prob_starters.values() for pid in pids})
+            acc_p = defaultdict(lambda: [0.0, 0.0, None])
+            for pid, role, own, mins in conn.execute(
+                """SELECT player_id, role, own_total, minutes
+                   FROM agg.player_power
+                   WHERE season_id IN (%s, %s) AND player_id = ANY(%s) AND own_total IS NOT NULL""",
+                (season, season - 1, need_pids),
+            ).fetchall():
+                acc_p[pid][0] += float(own)
+                acc_p[pid][1] += float(mins)
+                if acc_p[pid][2] is None:
+                    acc_p[pid][2] = role
+            for pid, (own, mins, role) in acc_p.items():
+                if role != "goalkeeper" and mins > 0:
+                    prob_rates[pid] = _lu.own_rate(own, mins)
     # A cup source's copy of a club plays at its club's strength before the identity pass merges it.
     from .sources import identity
 
     strengths = with_merges(strengths, {team: club for team, club, *_ in identity.pairs(conn)[0]})
     model = fit([row[:5] for row in observed])
+    ad_club, ad_club_counts = None, defaultdict(int)
+    if model and len(observed) >= MIN_FIT:
+        ad_rows = [(row[9], row[5], row[6], row[2], row[3], row[4], row[10]) for row in observed if row[10] is not None]
+        for _, h, a, *_ in ad_rows:
+            ad_club_counts[h] += 1
+            ad_club_counts[a] += 1
+        if len(ad_rows) >= MIN_FIT:
+            ad_club = fit_attack_defense(ad_rows, as_of=now.date(), scope="clubs")
+    ad_nations, ad_nation_counts = None, defaultdict(int)
+    if model and len(nat_observed) >= 50:
+        for _, h, a, *_ in nat_observed:
+            ad_nation_counts[h] += 1
+            ad_nation_counts[a] += 1
+        ad_nations = fit_national_model(nat_observed, as_of=now.date())
     weights, cases, present = (0.0, 0.0), [], {}
     if model:
         # Each club's form before each match, then what the gap between two forms adds to the forecast.
@@ -1584,10 +1639,29 @@ def refresh(conn, season):
                 and not (r[11] and r[10] is not None and r[10] < now - STALE_AFTER)]
     forecasts = []
     for r in upcoming if model else []:
-        # The form counts for the matches about to be played; further ahead, the strengths alone.
+        # The form and shrunk probable-lineup shifts count for matches within FORM_HORIZON.
         near = r[10] is not None and r[10] <= now + FORM_HORIZON
         shifts = [form_shift(weights, present.get(team)) if near else 0.0 for team in (r[2], r[3])]
-        forecasts.append((r[0], forecast(model, strengths[r[2]] + shifts[0], strengths[r[3]] + shifts[1], r[4]), strengths[r[2]], strengths[r[3]], shifts))
+        if near and elo_per_unit is not None:
+            for idx, team in enumerate((r[2], r[3])):
+                starters = prob_starters.get((r[0], team))
+                usual_sum = usual_sums.get(team)
+                if starters and len(starters) == 11 and usual_sum is not None:
+                    shifts[idx] += prematch_lineup_shift(starters, usual_sum, prob_rates, elo_per_unit, confirmed=False)
+        comp_id, is_nat = r[12], bool(r[13])
+        ad_src = ad_nations if is_nat else ad_club
+        ad_cnt = ad_nation_counts if is_nat else ad_club_counts
+        if ad_src is not None and ad_cnt[r[2]] >= 5 and ad_cnt[r[3]] >= 5:
+            lh, la = ad_rates(ad_src, comp_id, r[2], r[3], neutral=bool(r[4]))
+            shift_delta = (shifts[0] - shifts[1]) / 400.0
+            lh = max(0.05, min(6.0, lh * exp(model["home"][1] * shift_delta)))
+            la = max(0.05, min(6.0, la * exp(-model["away"][1] * shift_delta)))
+            grid = score_grid(lh, la, ad_src["rho"])
+            h_p, d_p, a_p = outcome(grid)
+            pred = {"home": h_p, "draw": d_p, "away": a_p, "home_goals": lh, "away_goals": la, "score": likely_score(grid)}
+        else:
+            pred = forecast(model, strengths[r[2]] + shifts[0], strengths[r[3]] + shifts[1], r[4])
+        forecasts.append((r[0], pred, strengths[r[2]], strengths[r[3]], shifts))
     # A league's matches of a round still open wait for the round's close (rounds.py).
     from .rounds import open_league_matches
 

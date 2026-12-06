@@ -93,6 +93,7 @@ const MANIFEST_SQL = `SELECT p.generation::text AS version, p.published_at, ${MO
      ORDER BY c.name,c.id),'[]'::json) FROM api.competitions c) AS competitions,
   (SELECT coalesce(json_agg(json_build_array(t.team_id,t.country)),'[]'::json) FROM api.team_countries t) AS countries,
   (SELECT json_build_object(
+     'version', m.version,
      'profile', json_build_array(m.q1, m.q2, m.q3, m.q4, m.q5, m.q6, m.after_90),
      'down', m.down, 'up', m.up, 'ahead', coalesce(m.ahead, 1), 'behind', coalesce(m.behind, 1),
      'rho', coalesce((SELECT f.rho FROM api.forecast_models f ORDER BY f.fitted_at DESC, f.id DESC LIMIT 1), 0)
