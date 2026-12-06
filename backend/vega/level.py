@@ -639,6 +639,14 @@ def levels(now, before, refs, people, *, now_components=None, before_components=
     `COMPONENT_PRIOR_MINUTES` / `EXECUTION_ALPHA_XG`). Each universe is centred and ranked apart."""
     mixed = _mixed(now, before, people)
     mixed_comp = _mixed_components(now_components, before_components, people)
+    # If a player has previous-season cell minutes at a position without stored component stats
+    # (e.g., transitioning from a legacy pre-v10 cell), fall back to two-season cell-level shrinkage
+    # for that position so previous-season minutes are never silently dropped.
+    if mixed_comp and before:
+        before_comp_keys = {(p, pos) for (p, pos, _) in (before_components or {})}
+        for (p, pos, _), c in before.items():
+            if c[MINUTES] > 0 and (p, pos) not in before_comp_keys and p in mixed_comp:
+                mixed_comp[p].pop(pos, None)
     comp_scales = _component_scales(mixed_comp) if mixed_comp else {}
     teams = defaultdict(lambda: defaultdict(float))
     in_goal = defaultdict(lambda: [0.0, 0.0])  # the season's minutes in goal, and those with goals prevented
