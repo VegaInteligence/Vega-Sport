@@ -48,7 +48,7 @@ DSN = os.environ.get("VEGA_V2_MODELS_TEST_DSN")
 
 class AwardV22TrophyWeightingTest(unittest.TestCase):
     def test_aw22_1_locked_competition_value_hierarchy_and_power_decoupling(self):
-        self.assertEqual(award.AWARD_VERSION, "vega-award-v2.2")
+        self.assertEqual(award.AWARD_VERSION, "vega-award-v3")
         self.assertEqual(award.COLLECTIVE_SCALE_C, 1.00)
         self.assertEqual(award.LEAGUE_VALUE, 0.50)
         self.assertEqual(award.CUP_VALUE, 0.10)
@@ -403,8 +403,11 @@ class AwardV22TrophyWeightingTest(unittest.TestCase):
         self.assertEqual(s["competition_value"]["europa_league"], 0.42)
 
     def test_aw22_7_compatible_v21_upgrade_versions_and_migration_214(self):
-        self.assertIn("vega-award-v2.1", award.COMPATIBLE_INDIVIDUAL_VERSIONS)
-        self.assertIn("vega-award-v2.2", award.COMPATIBLE_INDIVIDUAL_VERSIONS)
+        # Award v3 changed individual VOR (replacement_rate=0, league_translation, award_match_stakes):
+        # only v3 itself is fast-reread compatible; all earlier versions require a full recompute.
+        self.assertEqual(award.COMPATIBLE_INDIVIDUAL_VERSIONS, frozenset({"vega-award-v3"}))
+        self.assertNotIn("vega-award-v2.2", award.COMPATIBLE_INDIVIDUAL_VERSIONS)
+        self.assertNotIn("vega-award-v2.1", award.COMPATIBLE_INDIVIDUAL_VERSIONS)
         self.assertNotIn("vega-award-v2", award.COMPATIBLE_INDIVIDUAL_VERSIONS)
         self.assertNotIn("vega-award-v1", award.COMPATIBLE_INDIVIDUAL_VERSIONS)
 
@@ -528,21 +531,21 @@ class AwardV22PostgresTest(unittest.TestCase):
         x("INSERT INTO agg.power_runs(season_id, kind, status, method_version, players) VALUES (2024, 'players', 'published', %s, 1)", (power.METHOD_VERSION,))
         ar = x(
             "INSERT INTO agg.award_runs(season_id, version, status, level_run_id, reference_season, players, settings, spreads) "
-            "VALUES (2024, 'vega-award-v2.1', 'published', %s, 2024, 1, %s, %s) RETURNING id",
-            (lr, Jsonb(v21_settings), Jsonb(v21_spreads)),
+            "VALUES (2024, %s, 'published', %s, 2024, 1, %s, %s) RETURNING id",
+            (award.AWARD_VERSION, lr, Jsonb(v21_settings), Jsonb(v21_spreads)),
         ).fetchone()[0]
         x("""INSERT INTO agg.player_award(season_id, player_id, team_id, position, universe, eligible, linked, top_division, measured,
                individual, collective, card_points, fair_play_minutes, fair_play, z_individual, z_collective, z_fair_play, level, score, rank, run_id)
              VALUES (2024, %s, %s, 'winger', 'men', true, true, true, true, 15.0, 0.0, 0, 90.0, 0.0, 1.5, 0.0, 0.0, 15.0, 50.0, 1, %s)""",
           (p1, t_fr1, ar))
 
-        # 3a. Mixed-version dependent season 2025 (referencing 2024 while 2024 is still v2.1)
+        # 3a. Mixed-settings dependent season 2025 (referencing 2024 while 2024 still holds older collective settings)
         lr25 = x("INSERT INTO agg.level_runs(season_id, version, status, players, settings) VALUES (2025, %s, 'published', 1, '{}'::jsonb) RETURNING id", (level.LEVEL_VERSION,)).fetchone()[0]
         x("INSERT INTO agg.power_runs(season_id, kind, status, method_version, players) VALUES (2025, 'players', 'published', %s, 1)", (power.METHOD_VERSION,))
         ar25 = x(
             "INSERT INTO agg.award_runs(season_id, version, status, level_run_id, reference_season, players, settings, spreads) "
-            "VALUES (2025, 'vega-award-v2.1', 'published', %s, 2024, 1, %s, %s) RETURNING id",
-            (lr25, Jsonb(v21_settings), Jsonb(v21_spreads)),
+            "VALUES (2025, %s, 'published', %s, 2024, 1, %s, %s) RETURNING id",
+            (award.AWARD_VERSION, lr25, Jsonb(v21_settings), Jsonb(v21_spreads)),
         ).fetchone()[0]
         x("""INSERT INTO agg.player_award(season_id, player_id, team_id, position, universe, eligible, linked, top_division, measured,
                individual, collective, card_points, fair_play_minutes, fair_play, z_individual, z_collective, z_fair_play, level, score, rank, run_id)
@@ -578,8 +581,8 @@ class AwardV22PostgresTest(unittest.TestCase):
         sp_missing = x("SELECT spreads FROM agg.award_runs WHERE season_id=2025 AND status='published'").fetchone()[0]
         self.assertIs(sp_missing.get("reference_used"), False)
         self.assertEqual(award.stale(self.db), [2024])  # 2025 does NOT loop while 2024 is unpublished
-        # Restore 2024's v2.2 run -> 2025 immediately becomes stale & upgradeable!
-        x("UPDATE agg.award_runs SET status = 'published' WHERE season_id = 2024 AND version = %s", (award.AWARD_VERSION,))
+        # Restore 2024's upgraded run -> 2025 immediately becomes stale & upgradeable!
+        x("UPDATE agg.award_runs SET status = 'published' WHERE id = (SELECT max(id) FROM agg.award_runs WHERE season_id = 2024 AND version = %s)", (award.AWARD_VERSION,))
         self.assertEqual(award.stale(self.db), [2025])
         self.assertEqual(award.upgradeable(self.db), [2025])
         self.assertEqual(award.reread(self.db, 2025), 1)

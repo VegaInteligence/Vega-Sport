@@ -385,7 +385,7 @@ export default Object.freeze({
   "ballonDor.leadingRace": "Лидер гонки",
   "ballonDor.seasonWinner": "Победитель · {season}",
   "ballonDor.criterionIndividual": "Индивидуальная игра",
-  "ballonDor.criterionCollective": "Командные трофеи",
+  "ballonDor.criterionCollective": "Команда и трофеи",
   "ballonDor.criterionFairPlay": "Класс и фэйр-плей",
   "ballonDor.fairPlayNeutral": "Не измерено (нейтрально)",
   "ballonDor.criteriaAria": "Разбор трёх критериев Золотого мяча для {name}",

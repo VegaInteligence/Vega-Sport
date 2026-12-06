@@ -387,7 +387,7 @@ export default Object.freeze({
   "ballonDor.leadingRace": "Aan kop in de race",
   "ballonDor.seasonWinner": "Winnaar · {season}",
   "ballonDor.criterionIndividual": "Individuele prestaties",
-  "ballonDor.criterionCollective": "Teamprijzen",
+  "ballonDor.criterionCollective": "Collectief & prijzen",
   "ballonDor.criterionFairPlay": "Klasse & fair play",
   "ballonDor.fairPlayNeutral": "Niet gemeten (neutraal)",
   "ballonDor.criteriaAria":

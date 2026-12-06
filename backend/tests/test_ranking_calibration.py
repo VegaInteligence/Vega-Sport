@@ -97,7 +97,7 @@ class RankingCalibrationUnitTest(unittest.TestCase):
         )
         # With replacement_rate = -6.0 and K_gk ~ 35, 35*0.5 + 6 = 23.5 (nowhere near 93.5!)
         self.assertLess(gk_val, 35.0)
-        self.assertEqual(award.REPLACEMENT_RATE, -6.0)
+        self.assertEqual(award.REPLACEMENT_RATE, 0.0)
         # Shot-volume dampening: facing 8 shots/90 (2x q0=4) with same residual dampens by sqrt(q0/q)
         v_norm = award.match_vor_value(
             position=level.GOALKEEPER, minutes=90.0, block_elo=None,
@@ -194,8 +194,8 @@ class RankingCalibrationUnitTest(unittest.TestCase):
         self.assertGreater(cf_def, -0.5, f"Average CF defence dragged down by ATTACK_GROUP: {cf_def}")
         self.assertLess(cf_def, 0.5, f"Average CF defence skewed positive: {cf_def}")
         # Check version bumps (RC-6)
-        self.assertEqual(level.LEVEL_VERSION, "score-vega-v10.1")
-        self.assertEqual(award.AWARD_VERSION, "vega-award-v2.2")
+        self.assertEqual(level.LEVEL_VERSION, "score-vega-v11")
+        self.assertEqual(award.AWARD_VERSION, "vega-award-v3")
 
     def test_review_edge_cases_universe_isolation_unmeasured_gk_and_zero_sd_role(self):
         # 1. Unmeasured keeper receives strictly neutral blocks = 0.0 even when measured keeper has negative value.
