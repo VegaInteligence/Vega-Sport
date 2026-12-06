@@ -11,6 +11,13 @@
  */
 const STORE = "vega:tabs";
 const OWNERS_KEPT = 60;
+const tabListeners = new Set();
+
+/** Subscribes to explicit tab selections (including same-URL tab switches where no navigation occurs). */
+export function subscribeTab(listener) {
+  tabListeners.add(listener);
+  return () => tabListeners.delete(listener);
+}
 
 /** Each tab's root, by section key (navigation.js). */
 export const TAB_ROOTS = {
@@ -120,10 +127,16 @@ export function visit({
 }
 
 /** A tab chosen in the bar: the page it opens belongs to it, whatever that page is. */
-export function chooseTab(lang, section) {
+export function chooseTab(lang, section, entryKey = "") {
   const state = read(lang);
   state.active = section;
+  if (entryKey) {
+    state.owners = state.owners.filter((entry) => entry[0] !== entryKey);
+    state.owners.push([entryKey, section]);
+    state.owners = state.owners.slice(-OWNERS_KEPT);
+  }
   write(state);
+  for (const listener of tabListeners) listener(lang, section);
 }
 
 /** The page a tab reopens: the one it was left on, if any. */

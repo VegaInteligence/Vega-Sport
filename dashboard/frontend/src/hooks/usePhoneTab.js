@@ -3,7 +3,7 @@ import { usePathname, useSearchParams } from "next/navigation";
 import React, { Suspense, useEffect, useState } from "react";
 import { publicPathname, routeEntitySegment } from "../services/route-data.js";
 import { pageIdentity } from "../services/back-navigation.js";
-import { isRootPage, visit } from "../services/tab-memory.js";
+import { isRootPage, subscribeTab, visit } from "../services/tab-memory.js";
 import { currentSection } from "../components/navigation.js";
 import { useI18n } from "../i18n/I18nProvider.jsx";
 
@@ -99,7 +99,19 @@ export function usePhoneTab() {
   const section = toPhoneSection(currentSection(path));
   const root = !entity && isRootPage(path, search || "");
   const [active, setActive] = useState(section || "overview");
-  const [visits, setVisits] = useState(0);
+  const [visitInfo, setVisitInfo] = useState({
+    count: 0,
+    url: "",
+    entryKey: "",
+    traversed: false,
+  });
+  useEffect(
+    () =>
+      subscribeTab((targetLang, nextSection) => {
+        if (targetLang === lang && nextSection) setActive(nextSection);
+      }),
+    [lang],
+  );
   useEffect(() => {
     if (search === null) return;
     const url = `${window.location.pathname}${window.location.search}`;
@@ -121,12 +133,27 @@ export function usePhoneTab() {
     setActive(
       visit({ lang, url, section, root, traversed: back, external, entryKey }),
     );
-    setVisits((count) => count + 1);
+    setVisitInfo((prev) => ({
+      count: prev.count + 1,
+      url,
+      entryKey,
+      traversed: back,
+    }));
   }, [lang, internal, search, section, root]);
   const watcher = (
     <Suspense fallback={null}>
       <SearchWatcher onChange={setSearch} />
     </Suspense>
   );
-  return { active, root, section, path, visits, watcher };
+  return {
+    active,
+    root,
+    section,
+    path,
+    visits: visitInfo.count,
+    visitUrl: visitInfo.url,
+    entryKey: visitInfo.entryKey,
+    traversed: visitInfo.traversed,
+    watcher,
+  };
 }

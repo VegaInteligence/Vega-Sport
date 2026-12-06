@@ -552,6 +552,52 @@ try {
         backTwiceTab.join() === "Accueil" &&
         fwdTwiceTab.join() === "Joueurs",
     );
+    // M7d (PR #435 Codex rev 4 P2): when two tabs remember the same detail URL, tapping the inactive tab
+    // updates active highlight, lens, and TopBarBack fallback even when no URL navigation occurs.
+    const beforeM7d = await histPage.evaluate(() => ({
+      url: location.pathname + location.search,
+      store: sessionStorage.getItem("vega:tabs"),
+      homeHref: document.querySelector("nav.tabbar [data-tab='overview']")?.getAttribute("href"),
+      playersHref: document.querySelector("nav.tabbar [data-tab='players']")?.getAttribute("href"),
+    }));
+    await tab(histPage, "Accueil").tap();
+    await settle(histPage, 500);
+    const sameUrlHomeBar = await readBar(histPage);
+    const sameUrlHomeBack = await histPage.evaluate(() => document.querySelector("header.topbar .topbar-back")?.getAttribute("href") || null);
+    const afterHomeTapUrl = pathOf(histPage);
+    await tab(histPage, "Joueurs").tap();
+    await settle(histPage, 500);
+    const sameUrlPlayersBar = await readBar(histPage);
+    const sameUrlPlayersBack = await histPage.evaluate(() => document.querySelector("header.topbar .topbar-back")?.getAttribute("href") || null);
+    const afterPlayersTapUrl = pathOf(histPage);
+    await tab(histPage, "Joueurs").tap();
+    await histPage.waitForURL((u) => /^\/joueurs\/?$/.test(new URL(u).pathname) && !new URL(u).searchParams.get("id"), { timeout: 15000 }).catch(() => {});
+    await settle(histPage, 500);
+    const afterSecondPlayersTap = pathOf(histPage);
+    check(
+      "M7d",
+      "switching between two tabs remembering the same detail URL updates active tab, lens, header fallback, and active-tab root tap",
+      {
+        beforeM7d,
+        afterHomeTapUrl,
+        homeCurrent: sameUrlHomeBar?.items.filter((i) => i.current === "page").map((i) => i.name),
+        homeLens: sameUrlHomeBar ? lensUnder(sameUrlHomeBar, "Accueil") : false,
+        homeBackHref: sameUrlHomeBack,
+        afterPlayersTapUrl,
+        playersCurrent: sameUrlPlayersBar?.items.filter((i) => i.current === "page").map((i) => i.name),
+        playersLens: sameUrlPlayersBar ? lensUnder(sameUrlPlayersBar, "Joueurs") : false,
+        playersBackHref: sameUrlPlayersBack,
+        afterSecondPlayersTap,
+      },
+      sameUrlHomeBar?.items.find((i) => i.name === "Accueil")?.current === "page" &&
+        lensUnder(sameUrlHomeBar, "Accueil") &&
+        /^\/(\?|$)/.test(sameUrlHomeBack || "") &&
+        sameUrlPlayersBar?.items.find((i) => i.name === "Joueurs")?.current === "page" &&
+        lensUnder(sameUrlPlayersBar, "Joueurs") &&
+        /^\/joueurs\/?(\?|$)/.test(sameUrlPlayersBack || "") &&
+        /^\/joueurs\/?(\?|$)/.test(afterSecondPlayersTap) &&
+        !/[?&]id=/.test(afterSecondPlayersTap),
+    );
     await histPage.context().close();
   }
 
@@ -581,6 +627,55 @@ try {
       afterTabUrl !== playerUrl && /^\/joueurs\/?(\?|$)/.test(afterBackPath) && !/[?&]id=/.test(afterBackPath),
     );
     await noNav.context().close();
+  }
+
+  // M9e (PR #435 Codex rev 4 P2): without Navigation API, direct open Player A -> Club -> Player A pushes a new
+  // entry (A -> Club -> A) rather than popping Club from the fallback trail; TopBarBack returns to Club.
+  {
+    const loopPage = await phonePage("no-nav-loop");
+    await loopPage.addInitScript(() => {
+      try {
+        Object.defineProperty(window, "navigation", { value: undefined, configurable: true });
+      } catch {
+        delete window.navigation;
+      }
+    });
+    const playerId = new URL(playerUrl, base).searchParams.get("id");
+    await open(loopPage, playerUrl);
+    const clubLink = loopPage.locator("#main a[href*='/clubs'][href*='id=t_']").first();
+    await clubLink.waitFor({ timeout: 20000 });
+    await clubLink.click();
+    await loopPage.waitForURL((u) => /^\/clubs\/?$/.test(new URL(u).pathname) && Boolean(new URL(u).searchParams.get("id")), { timeout: 20000 });
+    await settle(loopPage, 900);
+    const clubUrl = pathOf(loopPage);
+    let backToPlayer = loopPage.locator(`#main a[href*='id=${playerId}']:visible`).first();
+    if (!(await backToPlayer.count())) {
+      const squadTab = loopPage.locator("#main .research-tabs button").filter({ hasText: /Effectif/i }).first();
+      await squadTab.scrollIntoViewIfNeeded();
+      await squadTab.click();
+      await settle(loopPage, 900);
+      backToPlayer = loopPage.locator(`#main a[href*='id=${playerId}']:visible`).first();
+    }
+    await backToPlayer.waitFor({ timeout: 20000 });
+    await backToPlayer.scrollIntoViewIfNeeded();
+    await backToPlayer.click();
+    await loopPage.waitForURL(new RegExp(`[?&]id=${playerId}\\b`), { timeout: 20000 });
+    await settle(loopPage, 800);
+    const revisitUrl = pathOf(loopPage);
+    await loopPage.locator("header.topbar .topbar-back").tap();
+    await loopPage.waitForURL((u) => /^\/(clubs|joueurs)\/?$/.test(new URL(u).pathname), { timeout: 15000 }).catch(() => {});
+    await settle(loopPage, 800);
+    const afterLoopBack = pathOf(loopPage);
+    check(
+      "M9e",
+      "without Navigation API: Player A -> Club -> Player A keeps Club in fallback trail so TopBarBack returns to Club",
+      { playerUrl, clubUrl, revisitUrl, afterLoopBack },
+      /^\/clubs\/?(\?|$)/.test(clubUrl) &&
+        revisitUrl.includes(`id=${playerId}`) &&
+        /^\/clubs\/?(\?|$)/.test(afterLoopBack) &&
+        /[?&]id=t_/.test(afterLoopBack),
+    );
+    await loopPage.context().close();
   }
 
   // M9d: standings-only club profile (/clubs/?clubLeague=...&clubSeason=...&clubTeam=...) is a detail page (PR #435 Codex rev 3 P2).

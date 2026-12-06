@@ -22,11 +22,39 @@ const PHONE = "(max-width: 640px)";
  * Keyed by pageIdentity (path + item params id/m/cdm), so history.replaceState tab/filter updates on the same
  * page never fabricate a back-history entry (PR #435 Codex P2). */
 const trail = [];
-function stepTrail(url) {
+let trailIndex = -1;
+function stepTrail({ url, entryKey, traversed }) {
+  if (!url) return;
   const page = pageIdentity(url);
-  if (trail[trail.length - 1] === page) return;
-  if (trail[trail.length - 2] === page) trail.pop();
-  else trail.push(page);
+  if (traversed) {
+    if (entryKey) {
+      const idx = trail.findIndex((entry) => entry.key === entryKey);
+      if (idx >= 0) {
+        trailIndex = idx;
+        return;
+      }
+    }
+    if (trailIndex > 0 && trail[trailIndex - 1].page === page) {
+      trailIndex -= 1;
+      return;
+    }
+    if (trailIndex + 1 < trail.length && trail[trailIndex + 1].page === page) {
+      trailIndex += 1;
+      return;
+    }
+  }
+  const current = trail[trailIndex];
+  if (
+    current &&
+    current.page === page &&
+    (!entryKey || !current.key || current.key === entryKey)
+  ) {
+    if (entryKey && !current.key) current.key = entryKey;
+    return;
+  }
+  trail.length = trailIndex + 1;
+  trail.push({ key: entryKey || "", page });
+  trailIndex = trail.length - 1;
 }
 /* Page names as back-navigation.js keeps them (the French titles of shared/pages.json). */
 const TITLE_KEYS = {
@@ -89,7 +117,7 @@ function TopBarBack({ fallback, fallbackLabel, path }) {
         if (previous) {
           event.preventDefault();
           goBack(previous.steps);
-        } else if (!window.navigation && trail.length > 1) {
+        } else if (!window.navigation && trailIndex > 0) {
           event.preventDefault();
           window.history.back();
         }
@@ -313,10 +341,13 @@ export default function SiteHeader({ path, href }) {
   const room = useSearchRoom(header);
   const phone = usePhoneTab();
   const condensed = useCondensed(header, `${phone.path}|${phone.visits}`);
-  useEffect(
-    () => stepTrail(`${window.location.pathname}${window.location.search}`),
-    [phone.path, phone.visits],
-  );
+  useEffect(() => {
+    stepTrail({
+      url: phone.visitUrl,
+      entryKey: phone.entryKey,
+      traversed: phone.traversed,
+    });
+  }, [phone.visits, phone.visitUrl, phone.entryKey, phone.traversed]);
   const tabSection = SECTIONS.find((section) => section.key === phone.active);
   const className = [
     room.className,

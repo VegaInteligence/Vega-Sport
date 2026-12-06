@@ -85,7 +85,7 @@ function refractionMap(width, height) {
 export default function TabBar({ href }) {
   const { t, lang } = useI18n();
   const router = useRouter();
-  const { active, root, path, visits, watcher } = usePhoneTab();
+  const { active, root, path, visits, entryKey, watcher } = usePhoneTab();
   const bar = useRef(null);
   const lens = useRef(null);
   const map = useRef(null);
@@ -100,6 +100,19 @@ export default function TabBar({ href }) {
   const target = (key) => {
     const home = href(TAB_ROOTS[key]);
     return key === active ? home : memory[key] || home;
+  };
+  const isCurrentLocation = (destination) => {
+    if (typeof window === "undefined" || !destination) return false;
+    try {
+      const next = new URL(destination, window.location.href);
+      return (
+        next.origin === window.location.origin &&
+        bare(next.pathname) === bare(window.location.pathname) &&
+        next.search === window.location.search
+      );
+    } catch {
+      return false;
+    }
   };
   const toTop = () =>
     window.scrollTo({ top: 0, behavior: reducedMotion() ? "auto" : "smooth" });
@@ -311,8 +324,14 @@ export default function TabBar({ href }) {
       toTop();
       return;
     }
+    const destination = target(key);
+    if (isCurrentLocation(destination)) {
+      chooseTab(lang, key, entryKey);
+      placeLens(true);
+      return;
+    }
     chooseTab(lang, key);
-    router.push(target(key));
+    router.push(destination);
     placeLens(false);
   };
   const onPointerCancel = () => {
@@ -360,10 +379,25 @@ export default function TabBar({ href }) {
             // A finger or a mouse dragged across the bar moves the lens, never the link itself.
             draggable={false}
             onClick={(event) => {
+              if (
+                event.defaultPrevented ||
+                event.button !== 0 ||
+                event.metaKey ||
+                event.ctrlKey ||
+                event.shiftKey ||
+                event.altKey
+              )
+                return;
               // The current tab, already at its root: back to the top of the page.
               if (current && atRoot(item.key)) {
                 event.preventDefault();
                 toTop();
+                return;
+              }
+              const destination = target(item.key);
+              if (isCurrentLocation(destination)) {
+                event.preventDefault();
+                chooseTab(lang, item.key, entryKey);
                 return;
               }
               chooseTab(lang, item.key);
