@@ -113,8 +113,10 @@ class Vague3InfraOptimisationsTest(unittest.TestCase):
         self.assertIn("Threshold: 40", balance)
         self.assertIn("ComparisonOperator: LessThanThreshold", balance)
         self.assertIn("TreatMissingData: notBreaching", balance)
-        self.assertIn("AlarmActions: [!Ref Topic]", balance)
-        self.assertIn("OKActions: [!Ref Topic]", balance)
+        # GH #459: burstable RDS CPU credit & surplus alarms are warning-tier (CloudWatch dashboard only; zero email).
+        self.assertIn("dashboard only", balance.lower())
+        self.assertNotIn("AlarmActions:", balance)
+        self.assertNotIn("OKActions:", balance)
 
         surplus = resource_block(alerts, "DatabaseCpuSurplusCreditsAlarm")
         self.assertIn("AlarmName: vega-v2-db-cpu-surplus", surplus)
@@ -123,8 +125,9 @@ class Vague3InfraOptimisationsTest(unittest.TestCase):
         self.assertIn("Threshold: 0", surplus)
         self.assertIn("ComparisonOperator: GreaterThanThreshold", surplus)
         self.assertIn("TreatMissingData: notBreaching", surplus)
-        self.assertIn("AlarmActions: [!Ref Topic]", surplus)
-        self.assertIn("OKActions: [!Ref Topic]", surplus)
+        self.assertIn("dashboard only", surplus.lower())
+        self.assertNotIn("AlarmActions:", surplus)
+        self.assertNotIn("OKActions:", surplus)
 
         dash = resource_block(alerts, "Dashboard")
         self.assertIn("CPUCreditBalance", dash)
