@@ -31,6 +31,10 @@ on:
         type: choice
         options: ['keep', 'ENABLED', 'DISABLED']
         default: 'keep'
+      commit_sha:
+        description: Commit on main to deploy (empty = newest CI-green commit on main, 'head' = require HEAD strictly)
+        type: string
+        default: ''
 permissions:
   contents: read
   id-token: write
@@ -52,14 +56,16 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
-          fetch-depth: ${{ (inputs.components == 'auto' || inputs.components == 'all') && '0' || '1' }}
+          fetch-depth: 0
       # The commit goes on only once ci.yml's newest run for it on main (a push or a manual run) completed green;
       # anything else stops the job here, before any AWS credential or Buildx setup (GH #196 / VI-136).
-      # Exports ci_run_id to GITHUB_OUTPUT so D10 (#203) reuses the same green CI run without a second runs query.
+      # When HEAD's CI is still running, resolves the newest CI-green first-parent ancestor on main (or verifies
+      # inputs.commit_sha strictly) and exports ci_run_id + deploy_sha so downstream steps deploy that exact commit.
       - name: Full CI green for this commit (infra/aws/ci/check_deploy_ci.py)
         id: ci_gate
         env:
           GH_TOKEN: ${{ github.token }}
+          DEPLOY_COMMIT_SHA: ${{ inputs.commit_sha }}
         run: python3 infra/aws/ci/check_deploy_ci.py
       # Node 24 stays unconditional: needed by offline artifact verification and Steps 11b/11c/12 smokes (D10-6).
       - uses: actions/setup-node@v7
@@ -72,6 +78,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CI_RUN_ID: ${{ steps.ci_gate.outputs.ci_run_id }}
+          DEPLOY_SHA: ${{ steps.ci_gate.outputs.deploy_sha }}
         run: |
           python3 - <<'PY'
           import json, os, subprocess, sys
@@ -83,7 +90,7 @@ jobs:
                       f.write(f"run_id={run_id}\n")
 
           repo = os.environ.get("GITHUB_REPOSITORY", "")
-          sha = os.environ.get("GITHUB_SHA", "")
+          sha = os.environ.get("DEPLOY_SHA") or os.environ.get("GITHUB_SHA", "")
           explicit = os.environ.get("CI_RUN_ID", "").strip()
 
           def has_artifact(run_id):
@@ -168,7 +175,7 @@ jobs:
         if: inputs.components != 'worker' && inputs.components != 'alerts'
         run: |
           if [ -n "${{ steps.ci_packages.outputs.run_id }}" ] && \
-             python3 infra/aws/package_api.py verify "$RUNNER_TEMP/prebuilt-packages" --commit "${{ github.sha }}" --offline; then
+             python3 infra/aws/package_api.py verify "$RUNNER_TEMP/prebuilt-packages" --commit "${{ steps.ci_gate.outputs.deploy_sha }}" --offline; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
             echo "dir=$RUNNER_TEMP/prebuilt-packages" >> "$GITHUB_OUTPUT"
           else
@@ -195,7 +202,7 @@ jobs:
       - name: Deploy (infra/aws/deploy.sh)
         env:
           CFN_ROLE: ${{ env.CFN_ROLE }}
-          IMAGE_TAG: ${{ github.sha }}
+          IMAGE_TAG: ${{ steps.ci_gate.outputs.deploy_sha }}
           DEPLOY_COMPONENTS: ${{ inputs.components }}
           DEPLOY_BUILDX_CACHE: type=gha,scope=worker
           PREBUILT_PACKAGES_DIR: ${{ steps.prebuilt.outputs.dir }}

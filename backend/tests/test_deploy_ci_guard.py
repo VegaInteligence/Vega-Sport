@@ -27,8 +27,15 @@ with open(os.environ["FAKE_LOG"], "a") as log:
     log.write(json.dumps([name, *sys.argv[1:]]) + "\\n")
 if name != "gh":
     sys.exit(1)
-with open(os.environ["FAKE_GH_ANSWER"]) as answer:
-    answer = json.load(answer)
+with open(os.environ["FAKE_GH_ANSWER"]) as fp:
+    answer = json.load(fp)
+if isinstance(answer, list):
+    idx_file = os.environ["FAKE_GH_ANSWER"] + ".idx"
+    idx = int(open(idx_file).read()) if os.path.exists(idx_file) else 0
+    item = answer[min(idx, len(answer) - 1)]
+    with open(idx_file, "w") as fp:
+        fp.write(str(idx + 1))
+    answer = item
 sys.stdout.write(answer["stdout"])
 sys.stderr.write(answer["stderr"])
 sys.exit(answer["code"])
@@ -201,13 +208,140 @@ class GateTest(unittest.TestCase):
             out_ok.touch()
             done, _ = self.gate(json.dumps([page(self.ci_run(6))]), GITHUB_OUTPUT=str(out_ok))
             self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertEqual(out_ok.read_text().splitlines(), ["ci_run_id=46147100006"])
+            self.assertEqual(out_ok.read_text().splitlines(), ["ci_run_id=46147100006", f"deploy_sha={self.sha}"])
 
             out_fail = Path(scratch, "github_output_fail")
             out_fail.touch()
             refused, _ = self.gate(json.dumps([page(self.ci_run(6, conclusion="failure"))]), GITHUB_OUTPUT=str(out_fail))
             self.assertNotEqual(refused.returncode, 0)
             self.assertEqual(out_fail.read_text(), "", "refused gate must never emit ci_run_id")
+
+
+class LatestGreenAncestorTest(unittest.TestCase):
+    """Multi-commit main tests for automatic fallback to the newest CI-green first-parent ancestor."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.work = tempfile.TemporaryDirectory()
+        cls.checkout, cls.bin = Path(cls.work.name, "checkout"), Path(cls.work.name, "bin")
+        cls.checkout.mkdir()
+        cls.bin.mkdir()
+        git = ["git", "-c", "init.defaultBranch=main", "-c", "user.name=Gate test", "-c", "user.email=gate@example.invalid",
+               "-c", "commit.gpgsign=false"]
+        subprocess.run([*git, "init", "-q"], cwd=cls.checkout, check=True)
+        cls.shas = []
+        for msg in ("commit A (oldest green)", "commit B (flaky rerun)", "commit C (HEAD in_progress)"):
+            subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", msg], cwd=cls.checkout, check=True)
+            cls.shas.append(
+                subprocess.run(["git", "rev-parse", "HEAD"], cwd=cls.checkout, check=True, capture_output=True, text=True).stdout.strip()
+            )
+        cls.sha_a, cls.sha_b, cls.sha_head = cls.shas
+        # Create an unrelated branch commit (NOT an ancestor of main HEAD) to test explicit-SHA refusal.
+        subprocess.run([*git, "checkout", "-q", "-b", "other-branch", cls.sha_a], cwd=cls.checkout, check=True)
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "unmerged branch commit"], cwd=cls.checkout, check=True)
+        cls.sha_unmerged = subprocess.run(["git", "rev-parse", "HEAD"], cwd=cls.checkout, check=True, capture_output=True, text=True).stdout.strip()
+        subprocess.run([*git, "checkout", "-q", "main"], cwd=cls.checkout, check=True)
+        for name in ("gh", "aws"):
+            fake = cls.bin / name
+            fake.write_text(f"#!{sys.executable}\n{FAKE}")
+            fake.chmod(0o755)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.work.cleanup()
+
+    def ci_run(self, number, sha, **changes):
+        found = {"id": 47000000000 + number, "run_number": number, "run_attempt": 1, "event": "push",
+                 "status": "completed", "conclusion": "success", "head_sha": sha, "head_branch": "main",
+                 "path": ".github/workflows/ci.yml", "repository": {"id": REPO_ID, "full_name": REPO},
+                 "head_repository": {"id": REPO_ID, "full_name": REPO}}
+        return {**found, **changes}
+
+    def run_gate(self, answers, **env):
+        with tempfile.TemporaryDirectory() as scratch:
+            log, answer_file, out_file = Path(scratch, "calls"), Path(scratch, "answer.json"), Path(scratch, "out")
+            log.touch()
+            out_file.touch()
+            answer_file.write_text(json.dumps(answers))
+            variables = {
+                **os.environ,
+                "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+                "FAKE_LOG": str(log),
+                "FAKE_GH_ANSWER": str(answer_file),
+                "GITHUB_REPOSITORY": REPO,
+                "GITHUB_REPOSITORY_ID": str(REPO_ID),
+                "GITHUB_SHA": self.sha_head,
+                "GITHUB_REF": "refs/heads/main",
+                "GITHUB_SERVER_URL": "https://github.com",
+                "GITHUB_OUTPUT": str(out_file),
+            }
+            for k, v in env.items():
+                if v is None:
+                    variables.pop(k, None)
+                else:
+                    variables[k] = v
+            done = subprocess.run([sys.executable, str(GATE)], cwd=self.checkout, env=variables, capture_output=True, text=True, timeout=120)
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            outputs = out_file.read_text().splitlines()
+        self.assertNotIn("Traceback", done.stderr)
+        return done, calls, outputs
+
+    def test_FM_DG_2_head_in_progress_falls_back_to_newest_verified_green_ancestor(self):
+        # Query 1 (HEAD): in_progress
+        # Query 2 (recent main runs): lists HEAD (in_progress), B (green #11), A (green #10)
+        # Query 3 (paginated verify for B): green #11 -> selects B!
+        q1 = {"stdout": json.dumps([page(self.ci_run(12, self.sha_head, status="in_progress", conclusion=None))]), "stderr": "", "code": 0}
+        q2 = {"stdout": json.dumps(page(
+            self.ci_run(12, self.sha_head, status="in_progress", conclusion=None),
+            self.ci_run(11, self.sha_b),
+            self.ci_run(10, self.sha_a),
+        )), "stderr": "", "code": 0}
+        q3 = {"stdout": json.dumps([page(self.ci_run(11, self.sha_b))]), "stderr": "", "code": 0}
+        done, calls, outputs = self.run_gate([q1, q2, q3])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(outputs, ["ci_run_id=47000000011", f"deploy_sha={self.sha_b}"])
+        self.assertIn(self.sha_b, done.stdout)
+        self.assertEqual(len(calls), 3)
+
+    def test_FM_DG_3_newer_failed_rerun_on_ancestor_B_skips_to_verified_green_A(self):
+        # Query 1 (HEAD): no runs yet (brand new merge!)
+        # Query 2 (recent main runs): shows B green #11 and A green #10
+        # Query 3 (paginated verify for B): reveals newer attempt 2 failed -> MUST skip B!
+        # Query 4 (paginated verify for A): green #10 -> selects A!
+        q1 = {"stdout": json.dumps([page()]), "stderr": "", "code": 0}
+        q2 = {"stdout": json.dumps(page(self.ci_run(11, self.sha_b), self.ci_run(10, self.sha_a))), "stderr": "", "code": 0}
+        q3 = {"stdout": json.dumps([page(self.ci_run(11, self.sha_b), self.ci_run(11, self.sha_b, run_attempt=2, conclusion="failure"))]), "stderr": "", "code": 0}
+        q4 = {"stdout": json.dumps([page(self.ci_run(10, self.sha_a))]), "stderr": "", "code": 0}
+        done, calls, outputs = self.run_gate([q1, q2, q3, q4])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(outputs, ["ci_run_id=47000000010", f"deploy_sha={self.sha_a}"])
+        self.assertEqual(len(calls), 4)
+
+    def test_FM_DG_4_explicit_commit_sha_enforces_ancestor_and_no_fallback(self):
+        # Unmerged branch SHA refused BEFORE any gh query!
+        done_unmerged, calls_unmerged, out_unmerged = self.run_gate([], DEPLOY_COMMIT_SHA=self.sha_unmerged)
+        self.assertNotEqual(done_unmerged.returncode, 0)
+        self.assertEqual(calls_unmerged, [])
+        self.assertEqual(out_unmerged, [])
+
+        # Malformed SHA refused BEFORE any gh query!
+        done_bad, calls_bad, _ = self.run_gate([], DEPLOY_COMMIT_SHA="not-a-sha")
+        self.assertNotEqual(done_bad.returncode, 0)
+        self.assertEqual(calls_bad, [])
+
+        # Explicit green ancestor SHA succeeds in 1 single query!
+        q_ok = {"stdout": json.dumps([page(self.ci_run(10, self.sha_a))]), "stderr": "", "code": 0}
+        done_ok, calls_ok, out_ok = self.run_gate([q_ok], DEPLOY_COMMIT_SHA=self.sha_a)
+        self.assertEqual(done_ok.returncode, 0, done_ok.stderr)
+        self.assertEqual(out_ok, ["ci_run_id=47000000010", f"deploy_sha={self.sha_a}"])
+        self.assertEqual(len(calls_ok), 1)
+
+        # Explicit 'head' refuses when HEAD is in_progress (no fallback!)
+        q_prog = {"stdout": json.dumps([page(self.ci_run(12, self.sha_head, status="in_progress", conclusion=None))]), "stderr": "", "code": 0}
+        done_head, calls_head, out_head = self.run_gate([q_prog], DEPLOY_COMMIT_SHA="head")
+        self.assertNotEqual(done_head.returncode, 0)
+        self.assertEqual(len(calls_head), 1)
+        self.assertEqual(out_head, [])
 
 
 class WorkflowTest(unittest.TestCase):
@@ -233,7 +367,9 @@ class WorkflowTest(unittest.TestCase):
         self.assertTrue(buildx and min(buildx) > 1, "buildx setup after the gate")
         deploy = [step for step in steps if any("bash infra/aws/deploy.sh" in line for line in step)]
         self.assertEqual(len(deploy), 1)
-        self.assertIn("          IMAGE_TAG: ${{ github.sha }}", deploy[0], "the image of the commit the gate checked")
+        self.assertIn("          IMAGE_TAG: ${{ steps.ci_gate.outputs.deploy_sha }}", deploy[0], "the image of the commit the gate verified")
+        self.assertIn("          DEPLOY_COMMIT_SHA: ${{ inputs.commit_sha }}", gate)
+        self.assertIn("          fetch-depth: 0", checkout)
         triggers = re.search(r"^on:\n((?:[ \t].*\n|\n)*)", text, re.M)[1]
         self.assertEqual(re.findall(r"^  ([\w-]+):", triggers, re.M), ["workflow_dispatch"])
         self.assertRegex(text, r"\npermissions:\n(?:  .*\n)*  actions: read\n")
