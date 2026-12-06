@@ -354,7 +354,8 @@ export function withLive(answer, live, match) {
       ? extra ? Math.max(90, Math.min(105, live.minute ?? 105)) : 45
       : Math.max(live.minute ?? 0, ...events.map((e) => e.minute));
   const last = finished ? top : Math.max(extra ? 90 : 0, Math.min(top, Math.floor(clock)));
-  const points = timeline(answer.rates.home, answer.rates.away, events, answer.inplay, answer.rho ?? 0, last, extra);
+  const model = answer.inplay.version ? answer.inplay : { ...answer.inplay, version: answer.model?.version };
+  const points = timeline(answer.rates.home, answer.rates.away, events, model, answer.rho ?? 0, last, extra);
   if (finished) {
     const end = points.at(-1), [h, a] = end.score;
     Object.assign(end, { home: h > a ? 1 : 0, draw: h === a ? 1 : 0, away: h < a ? 1 : 0 });

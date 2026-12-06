@@ -561,8 +561,8 @@ async function liveProbability(read, params) {
   const [rateHome, rateAway] = lineups
     ? inplayRates(forecast, lineups.home_strength + lineups.home_shift, lineups.away_strength + lineups.away_shift, s.neutral)
     : inplayRates(forecast, s.home_elo + (s.home_form ?? 0), s.away_elo + (s.away_form ?? 0), s.neutral);
-  const inplay = { version: model.version, profile: [model.q1, model.q2, model.q3, model.q4, model.q5, model.q6, model.after_90], down: model.down, up: model.up, ahead: model.ahead ?? 1, behind: model.behind ?? 1 };
-  const points = inplayTimeline(rateHome, rateAway, events, inplay, forecast.rho, last, extra);
+  const inplay = { profile: [model.q1, model.q2, model.q3, model.q4, model.q5, model.q6, model.after_90], down: model.down, up: model.up, ahead: model.ahead ?? 1, behind: model.behind ?? 1 };
+  const points = inplayTimeline(rateHome, rateAway, events, { ...inplay, version: model.version }, forecast.rho, last, extra);
   if (finished) {
     const end = points.at(-1), [h, a] = end.score;
     Object.assign(end, { home: h > a ? 1 : 0, draw: h === a ? 1 : 0, away: h < a ? 1 : 0 });

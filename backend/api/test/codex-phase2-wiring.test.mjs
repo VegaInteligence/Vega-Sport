@@ -19,7 +19,7 @@ test("CC-415-5: shared/inplay.js timeline and /api/forecasts/live route inplay-v
     assert.ok(Math.abs(got[i].away - expected[i].away) < 1e-9, `minute ${i} away mismatch`);
   }
 
-  // /api/forecasts/live must include inplay.version === "inplay-v3" and compute CTMC points
+  // /api/forecasts/live must expose model.version === "inplay-v3" and compute CTMC points without breaking inplay key shape
   const read = async () => [{
     status: "in_play", clock_minute: 70, home_elo: 1650, away_elo: 1550, neutral: false,
     home_form: 0, away_form: 0, home_score: 1, away_score: 0,
@@ -32,8 +32,9 @@ test("CC-415-5: shared/inplay.js timeline and /api/forecasts/live route inplay-v
   }];
   const route = createRankingRoute(read, { versioned: passthrough(read) });
   const body = (await route({}, "/api/forecasts/live", new URLSearchParams({ match: "m_test01" }))).body;
-  assert.equal(body.inplay.version, "inplay-v3");
-  const [eh, ed, ea] = ctmcOutcome(body.rates.home, body.rates.away, 70, 1, 0, 0, 0, body.inplay, 0);
+  assert.equal(body.model.version, "inplay-v3");
+  assert.deepEqual(Object.keys(body.inplay), ["profile", "down", "up", "ahead", "behind"]);
+  const [eh, ed, ea] = ctmcOutcome(body.rates.home, body.rates.away, 70, 1, 0, 0, 0, { ...body.inplay, version: body.model.version }, 0);
   const lastPt = body.points.at(-1);
   assert.ok(Math.abs(lastPt.home - eh) < 1e-3, `live API minute 70 home (${lastPt.home}) should match CTMC (${eh})`);
   assert.ok(Math.abs(lastPt.draw - ed) < 1e-3);
