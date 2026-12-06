@@ -65,10 +65,18 @@ const day = (m, locale, timeZone = "Europe/Paris") =>
         timeZone,
       })
     : "";
+const shortWeek = (group, locale) =>
+  formatLocalizedDate(`${group.name}T12:00:00Z`, locale, {
+    day: "numeric",
+    month: "short",
+    timeZone: "UTC",
+  });
 const short = (group, td, locale) =>
   /^\d+$/.test(group.name)
     ? group.name
-    : localizeRoundLabel(group.label, td, locale);
+    : group.weekly
+      ? shortWeek(group, locale)
+      : localizeRoundLabel(group.label, td, locale);
 const describe = (m, td, locale, timeZone = "Europe/Paris") =>
   `${m.home.name} ${played(m) ? `${m.home.score}–${m.away.score}` : td("match.vsWord")} ${m.away.name}${played(m) ? "" : `, ${day(m, locale, timeZone)} ${result(m, locale, timeZone)}`}`;
 
@@ -108,11 +116,13 @@ function Step({ match, href, direction }) {
   );
 }
 
-/** A round's short name on a tile: « J14 » for a numbered round, else its label. */
+/** A round's short name on a tile: « J14 » for a numbered round, omitted for weekly groups (the tile already shows the match date), else its label. */
 const roundTag = (group, t, td, locale) =>
   /^\d+$/.test(group.name)
     ? t("common.matchdayShort", { day: group.name })
-    : localizeRoundLabel(group.label, td, locale);
+    : group.weekly
+      ? ""
+      : localizeRoundLabel(group.label, td, locale);
 
 const OFF_STATUS_KEYS = {
   postponed: "calendar.postponed",
@@ -151,6 +161,8 @@ function Tile({ match, group, current, href, liveData = null, now = null }) {
     : offLabel
       ? `${match.home.name} ${coreScore ? `${match.home.score}–${match.away.score}` : td("match.vsWord")} ${match.away.name}, ${offLabel}`
       : describe(match, td, locale);
+  const tag = roundTag(group, t, td, locale);
+  const sep = tag ? " · " : "";
   return (
     <li>
       <Link
@@ -163,10 +175,10 @@ function Tile({ match, group, current, href, liveData = null, now = null }) {
         prefetch={false}
       >
         <small className={s.tileHead}>
-          {roundTag(group, t, td, locale)}
+          {tag}
           {showLive && tick?.tone ? (
             <>
-              {" · "}
+              {sep}
               <span className={s.tileLive} data-tone={tick.tone}>
                 {tick.showDot && <i aria-hidden="true" />}
                 {tick.clock}
@@ -174,12 +186,12 @@ function Tile({ match, group, current, href, liveData = null, now = null }) {
             </>
           ) : offLabel ? (
             <>
-              {" · "}
+              {sep}
               <span>{offLabel}</span>
             </>
           ) : (
             <>
-              {" · "}
+              {sep}
               {day(match, locale)}
               {!coreScore && instant(match) && match.timeUtc
                 ? ` · ${result(match, locale)}`

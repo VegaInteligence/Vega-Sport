@@ -60,7 +60,7 @@ export async function standingsBody(read, competition, season) {
          SELECT x.season,x.native_label,x.is_current FROM api.standings_withheld(k.competition_season_id) x
          LIMIT 1) s
        WHERE k.league_id=$1 AND ($2::text IS NULL OR s.season=$2 OR s.native_label=$2)
-       ORDER BY s.is_current DESC,s.season DESC LIMIT 1)
+       ORDER BY coalesce(s.is_current,false) DESC,s.season DESC LIMIT 1)
      SELECT r.* FROM api.standing_rows r WHERE r.competition_season_id=(SELECT competition_season_id FROM edition)
      ORDER BY r.stage NULLS FIRST,r.group_name NULLS FIRST,r.position,r.name`,
     [competition, season ?? null],

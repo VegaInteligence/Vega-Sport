@@ -200,7 +200,8 @@ REVIEWED_SCHEMAS = ("153_transfer_history_served.sql", "163_league_player_season
                     "203_p0_provider_contract.sql", "204_p0_match_engine_and_sql.sql",
                     "205_score_v10_and_award_v2.sql", "206_phase1_consumers_v10_and_substitutions.sql",
                     "207_phase2_rds_models.sql", "208_codex_p0_phase1_fixes.sql",
-                    "209_codex_phase2_wiring.sql", "210_audit_secondary_refinements.sql")
+                    "209_codex_phase2_wiring.sql", "210_audit_secondary_refinements.sql",
+                    "211_standings_playoff_authority.sql")
 
 
 class Refusal(RuntimeError):
