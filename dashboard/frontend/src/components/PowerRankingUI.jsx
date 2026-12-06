@@ -56,13 +56,14 @@ export function RankingSkeletonRows({ count = 12, columns = 5 }) {
 
 /** A primary ranking metric pill (Score /100 or Elo), filled from highThreshold. */
 export function RankingScore({ value, digits = 1, highThreshold = 90, title }) {
+  const { locale } = useI18n();
   if (value == null || !Number.isFinite(Number(value))) return "—";
   return (
     <span
       className={`power-score${Number(value) >= highThreshold ? " is-high" : ""}`}
       title={title}
     >
-      {number(value, digits)}
+      {number(value, digits, locale)}
     </span>
   );
 }
@@ -281,7 +282,7 @@ export function NationsRankingView({
                     <tr key={n.id} data-team-id={n.id}>
                       {ranked && (
                         <td className="power-rank is-num">
-                          {number(r?.rank)}
+                          {number(r?.rank, 0, locale)}
                         </td>
                       )}
                       <th scope="row">

@@ -4,6 +4,7 @@ import "../team-pages.css";
 /** /nations/: national teams ranked in the Power Ranking Club design; /nations/?id=: one nation's page. */
 import React, { useState } from "react";
 import { useSearchParams } from "next/navigation";
+import { useStaticQuery } from "../hooks/useStaticRender.js";
 import Layout from "../components/Layout.jsx";
 import Icon from "../components/Icon.jsx";
 import SeasonSelect from "../components/SeasonSelect.jsx";
@@ -16,7 +17,8 @@ import { useI18n } from "../i18n/I18nProvider.jsx";
 export default function NationsPage() {
   const f = useFootballData();
   const { t } = useI18n();
-  const params = useSearchParams();
+  // The static page is made without its query: draw the index until it has hydrated, then the nation (GH #443).
+  const params = useStaticQuery(useSearchParams());
   const id = params?.get("id") || "";
   const [query, setQuery] = useState("");
   const seasons = f.manifest?.seasons || [];

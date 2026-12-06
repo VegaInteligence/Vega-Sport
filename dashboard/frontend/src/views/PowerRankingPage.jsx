@@ -17,6 +17,7 @@ import {
   signedNumber,
 } from "../components/PowerRankingUI.jsx";
 import { useFootballData } from "../hooks/FootballContext.jsx";
+import { useStaticQuery } from "../hooks/useStaticRender.js";
 import { number } from "../services/format.js";
 import {
   PLAYERS_PER_PAGE,
@@ -59,7 +60,7 @@ function provisionalLabelFor(reason, t) {
  * and on every client-side navigation (e.g. clicking navbar hover tiles).
  */
 function useUrlState(key, fallback, allowed, fallbackFromParams) {
-  const params = useSearchParams();
+  const params = useStaticQuery(useSearchParams());
   const raw = params.get(key);
   const derived = allowed.includes(raw)
     ? raw
@@ -85,7 +86,7 @@ function useUrlState(key, fallback, allowed, fallbackFromParams) {
 
 function PlayersTab({ season, role }) {
   const f = useFootballData();
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [page, setPage] = useState(1);
   useEffect(() => setPage(1), [role]);
   const resource = useWholeRanking(season, { page, role });
@@ -118,10 +119,10 @@ function PlayersTab({ season, role }) {
       </tr>
     </thead>
   );
-  const rank = (r) => number(role ? r.roleRank : r.rank);
+  const rank = (r) => number(role ? r.roleRank : r.rank, 0, locale);
   const countLabel = body
     ? t("ranking.playersCount", {
-        count: number(body.total),
+        count: number(body.total, 0, locale),
         roleSuffix: role ? t("ranking.atThisPosition") : "",
       })
     : null;
@@ -266,7 +267,7 @@ function ClubsTab({ season }) {
   }, [f.preferencesReady, f.preferences?.homeCountry, resource.value]);
   const top = resource.value?.length > 3 ? resource.value.slice(0, 3) : null;
   const countLabel = resource.value?.length
-    ? t("ranking.clubsCount", { count: number(resource.value.length) })
+    ? t("ranking.clubsCount", { count: number(resource.value.length, 0, locale) })
     : null;
   return (
     <>
@@ -290,7 +291,7 @@ function ClubsTab({ season }) {
                   <small>
                     <span className="power-top3-sub">
                       <span className="power-mono">{r.country || "—"}</span> · Elo{" "}
-                      {number(r.elo, 0)}
+                      {number(r.elo, 0, locale)}
                     </span>
                   </small>
                 </span>
@@ -346,7 +347,7 @@ function ClubsTab({ season }) {
               ) : (
                 (top ? resource.value.slice(3) : resource.value).map((r) => (
                   <tr key={r.teamId} data-team-id={r.teamId}>
-                    <td className="power-rank is-num">{number(r.rank)}</td>
+                    <td className="power-rank is-num">{number(r.rank, 0, locale)}</td>
                     <td>
                       <Link
                         className="power-ranking-name"
@@ -368,11 +369,11 @@ function ClubsTab({ season }) {
                         title={t("ranking.clubScoreTitle")}
                       />
                     </td>
-                    <td className="is-num">{number(r.elo, 0)}</td>
+                    <td className="is-num">{number(r.elo, 0, locale)}</td>
                     <td className={`is-num ${deltaClass(r.eloChange)}`}>
                       {signedNumber(r.eloChange, 0, locale)}
                     </td>
-                    <td className="is-num power-muted">{number(r.matches)}</td>
+                    <td className="is-num power-muted">{number(r.matches, 0, locale)}</td>
                   </tr>
                 ))
               )}
@@ -385,7 +386,7 @@ function ClubsTab({ season }) {
 }
 
 function NationsTab({ season }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const nations = useNations(season);
   const data = nations.value;
   const rankedRows = useMemo(
@@ -393,7 +394,7 @@ function NationsTab({ season }) {
     [data],
   );
   const countLabel = rankedRows.length
-    ? t("ranking.nationsCount", { count: number(rankedRows.length) })
+    ? t("ranking.nationsCount", { count: number(rankedRows.length, 0, locale) })
     : null;
   return (
     <NationsRankingView

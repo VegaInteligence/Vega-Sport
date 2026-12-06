@@ -3,6 +3,7 @@
 // Non-French catalogs are loaded on demand via dynamic import() to keep the base JS bundle lean.
 import { DEFAULT_LANGUAGE, LANGUAGE_META, localeOf, normalizeLanguage } from "./config.js";
 import frMessages from "./messages/fr.js";
+import { regionName } from "./region-names.js";
 
 const LOADERS = {
   fr: () => Promise.resolve(frMessages),
@@ -124,20 +125,11 @@ export function formatLocaleDate(
   return fmt.format(new Date(typeof value === "string" && !value.includes("T") ? `${value}T12:00:00Z` : value));
 }
 
-const regionFormatters = new Map();
+/** A country's name from the site's own table, not the runtime's Intl data, which differs between the server and the
+ * browsers (GH #443). */
 export function formatRegionName(iso2, lang = activeLanguage) {
   if (typeof iso2 !== "string" || !/^[A-Za-z]{2}$/.test(iso2.trim())) return "";
-  const locale = localeOf(lang);
-  let fmt = regionFormatters.get(locale);
-  if (!fmt && typeof Intl.DisplayNames === "function") {
-    fmt = new Intl.DisplayNames([locale], { type: "region" });
-    regionFormatters.set(locale, fmt);
-  }
-  try {
-    return fmt?.of(iso2.trim().toUpperCase()) || iso2.toUpperCase();
-  } catch {
-    return iso2.toUpperCase();
-  }
+  return regionName(iso2, lang) || iso2.trim().toUpperCase();
 }
 
 export function languageMeta(lang = activeLanguage) {
