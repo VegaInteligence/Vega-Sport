@@ -86,7 +86,7 @@ async function form(read, params) {
               e AS MATERIALIZED (
                 SELECT w.*, (z_last - z_before) AS z_delta,
                   100 / (1 + power(10, -z_last / 4)) - 100 / (1 + power(10, -z_before / 4)) AS delta,
-                  EXISTS (SELECT 1 FROM api.player_returns pr WHERE pr.player_key = w.player_key) AS injury_return
+                  EXISTS (SELECT 1 FROM api.player_returns pr WHERE pr.player_key = w.player_key AND pr.absence_source = 'injury') AS injury_return
                 FROM w, a
                 WHERE c = 10 AND clubs_count = 1
                   AND m_last >= ${bind(FORM_WINDOW_MINUTES)} AND m_before >= ${bind(FORM_WINDOW_MINUTES)}

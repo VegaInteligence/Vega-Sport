@@ -887,7 +887,10 @@ async function profileAnswer(read, path, params, now = Date.now) {
       validateParams(params, []);
       const [r] = await read("SELECT * FROM api.player_returns WHERE player_key=api.internal_id('player',$1)", [back[1]]);
       if (!r) reject(404, "Donnée indisponible.");
-      const curve = await read("SELECT match_no, returns, minutes, usual_minutes FROM api.return_curves WHERE bucket=$1 ORDER BY match_no", [r.bucket]);
+      const curve = await read(
+        "SELECT match_no, returns, minutes, usual_minutes FROM api.return_curves WHERE bucket=$1 AND role_group=coalesce($2, 'outfield') ORDER BY match_no",
+        [r.bucket, r.role_group ?? "outfield"],
+      );
       return ({
         id: back[1],
         team: { id: r.team_id, name: r.team },

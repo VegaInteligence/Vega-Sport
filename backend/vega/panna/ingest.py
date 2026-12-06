@@ -2905,6 +2905,40 @@ def load_player_stats(conn, path: Path, bio_map: dict[str, dict], country_cache:
                 coalesce_update=True,
                 preserve_cols={"position_id", "passes_into_final_third"},
             )
+            # Codex PR#405-T2: Allow Opta re-ingestion to refresh passes_into_final_third on Opta-only matches
+            # (where no current PitchAPI match link exists) so inferred zeros are not frozen forever.
+            if "passes_into_final_third" in pms_target_cols:
+                f3_idx = pms_target_cols.index("passes_into_final_third")
+                sid_idx = pms_target_cols.index("season_id")
+                mid_idx = pms_target_cols.index("match_id")
+                pid_idx = pms_target_cols.index("player_id")
+                f3_updates = [
+                    (row[sid_idx], row[mid_idx], row[pid_idx], row[f3_idx])
+                    for row in pms_rows
+                    if row[f3_idx] is not None
+                ]
+                if f3_updates:
+                    conn.execute(
+                        """UPDATE core.player_match_stats s
+                           SET passes_into_final_third = u.val,
+                               updated_at = now()
+                           FROM unnest(%s::smallint[], %s::integer[], %s::integer[], %s::smallint[]) AS u(sid, mid, pid, val)
+                           WHERE s.season_id = u.sid
+                             AND s.match_id = u.mid
+                             AND s.player_id = u.pid
+                             AND s.passes_into_final_third IS DISTINCT FROM u.val
+                             AND NOT EXISTS (
+                               SELECT 1 FROM core.provider_ids pa
+                               WHERE pa.entity_type = 'match' AND pa.provider = 'pitchapi'
+                                 AND pa.is_current AND pa.entity_id = s.match_id
+                             )""",
+                        (
+                            [u[0] for u in f3_updates],
+                            [u[1] for u in f3_updates],
+                            [u[2] for u in f3_updates],
+                            [u[3] for u in f3_updates],
+                        ),
+                    )
             # GH #379: Self-heal any pre-existing polluted GK columns on Opta-owned non-GK rows during re-runs.
             if non_gk_keys:
                 sorted_ngk = sorted(non_gk_keys)

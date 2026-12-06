@@ -363,7 +363,7 @@ WHERE s.competition_season_id = %(cs)s
 
 GAME_STATE_GOALS_SQL = """
 SELECT m.id, m.home_team_id, m.away_team_id, m.home_score, m.away_score,
-  (m.home_score_et IS NOT NULL OR m.home_penalty_score IS NOT NULL) AS has_et,
+  (m.home_score_et IS NOT NULL OR m.away_score_et IS NOT NULL) AS has_et,
   e.minute, e.minute_added, e.team_id, e.period::text
 FROM core.matches m
 JOIN core.match_coverage c ON c.season_id = m.season_id AND c.match_id = m.id AND c.events = 'ok'

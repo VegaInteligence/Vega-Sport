@@ -66,6 +66,7 @@ OPTA_PRESTIGE = {
     "CONMEBOL_Libertadores": 1.15,
     "Copa_Libertadores": 1.15,
     "AFC_Champions_League_Elite": 1.15,
+    "CAF_CL": 1.15,
     "CAF_Champions_League": 1.15,
     "Concacaf_Champions_Cup": 1.15,
     "CONCACAF_Champions_Cup": 1.15,

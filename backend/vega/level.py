@@ -468,13 +468,134 @@ def _rate(cell, position, b, refs):
             refs["lam"].get((position, b), DEFAULT_LAMBDA) / minutes)
 
 
-def _talents(mine, base, acquired, refs):
+def _mixed_components(now_components, before_components, players=None):
+    """Pool two-season per-component sufficient statistics [s0, s1, s2, minutes] with
+    the previous season weighted at PREVIOUS_WEIGHT."""
+    if not now_components and not before_components:
+        return {}
+    out = {}
+    for (player, position, _), comp_map in (now_components or {}).items():
+        if players is not None and player not in players:
+            continue
+        if not comp_map:
+            continue
+        by_pos = out.setdefault(player, {}).setdefault(position, {})
+        for name, vals in comp_map.items():
+            if not vals or len(vals) < 4:
+                continue
+            slot = by_pos.setdefault(name, [0.0, 0.0, 0.0, 0.0])
+            for i in range(4):
+                slot[i] += float(vals[i])
+    for (player, position, _), comp_map in (before_components or {}).items():
+        if player not in out or not comp_map:
+            continue
+        by_pos = out[player].setdefault(position, {})
+        for name, vals in comp_map.items():
+            if not vals or len(vals) < 4:
+                continue
+            slot = by_pos.setdefault(name, [0.0, 0.0, 0.0, 0.0])
+            for i in range(4):
+                slot[i] += PREVIOUS_WEIGHT * float(vals[i])
+    return out
+
+
+_CONJUGATE_DEFAULT_SD = {"volume": 0.35, "conditional": 0.05, "execution": 0.15}
+
+
+def _conjugate_component_raw(spec, slot):
+    """Compute one component's exposure-shrunk conjugate score and its prior horizon in minutes."""
+    name, kind, direction, _, _ = spec
+    s0, s1, s2, mins = slot
+    if mins <= 0.0:
+        return None, None
+    prior_m = COMPONENT_PRIOR_MINUTES.get(name, 900.0)
+    if kind == "execution":
+        raw = conjugate_execution_score(s0, s1, EXECUTION_ALPHA_XG)
+        return (None if raw is None else direction * raw), prior_m
+    if kind == "conditional":
+        if s2 <= 0.0:
+            return None, None
+        alpha = max((s2 / mins) * prior_m, 1.0)
+        raw = conjugate_conditional_score(s0, s1, s2, alpha)
+        return (None if raw is None else direction * raw), prior_m
+    if s1 <= 0.0:
+        return None, None
+    alpha = max((s1 / mins) * prior_m, 0.25)
+    raw = conjugate_volume_score(s0, s1, s2, alpha)
+    return (None if raw is None else direction * raw), prior_m
+
+
+def _component_scales(mixed_comp):
+    """Empirical SD per (group_key, block_idx, component_name) across players with >= 90 min,
+    so standardized conjugate component scores live on the dimensionless talent-SD scale."""
+    buckets = defaultdict(list)
+    for by_pos in mixed_comp.values():
+        for pos, comp_map in by_pos.items():
+            if pos == GOALKEEPER:
+                continue
+            gkey = ATTACK_GROUP if pos in ATTACK else pos
+            for b, block in enumerate(BLOCKS):
+                for spec in V10_OUTFIELD_BLOCKS[block]:
+                    slot = comp_map.get(spec[0])
+                    if not slot or slot[3] < 90.0:
+                        continue
+                    raw, _ = _conjugate_component_raw(spec, slot)
+                    if raw is not None:
+                        buckets[(gkey, b, spec[0])].append(raw)
+    scales = {}
+    for key, vals in buckets.items():
+        if len(vals) >= 3:
+            mean = sum(vals) / len(vals)
+            var = sum((v - mean) ** 2 for v in vals) / (len(vals) - 1)
+            sd = sqrt(var)
+            if sd > 1e-6:
+                scales[key] = sd
+    return scales
+
+
+def _conjugate_block_obs(comp_map, position, b, scales):
+    """Return equivalent (y, d) for `shrunk()` from per-component conjugate scores so a single
+    position preserves exact per-component shrinkage (no double-shrinkage) while multi-position
+    players borrow cross-position strength through rho."""
+    if not comp_map:
+        return None
+    gkey = ATTACK_GROUP if position in ATTACK else position
+    block = BLOCKS[b]
+    w_sum = w_tot = prior_num = mins_num = 0.0
+    for spec in V10_OUTFIELD_BLOCKS[block]:
+        name, kind, _, _, weight = spec
+        slot = comp_map.get(name)
+        if not slot or slot[3] <= 0.0:
+            continue
+        raw, prior_m = _conjugate_component_raw(spec, slot)
+        if raw is None:
+            continue
+        sd = scales.get((gkey, b, name), _CONJUGATE_DEFAULT_SD.get(kind, 0.35))
+        z_c = raw / sd
+        w_sum += weight * z_c
+        w_tot += weight
+        prior_num += weight * prior_m
+        mins_num += weight * slot[3]
+    if w_tot <= 0.0 or mins_num <= 0.0:
+        return None
+    m_r = w_sum / w_tot
+    eff_prior = prior_num / w_tot
+    eff_mins = mins_num / w_tot
+    w_r = eff_mins / (eff_mins + eff_prior)
+    return m_r / w_r, eff_prior / eff_mins
+
+
+def _talents(mine, base, acquired, refs, comp_mine=None, comp_scales=None):
     """{block index: {position: talent}} of an outfield player, bounded at DEFENCE_BOUND / BLOCK_BOUND."""
     out = []
     for b in range(NB):
         obs = {}
         for r in acquired:
-            rate = _rate(mine[r][2], r, b, refs)
+            rate = None
+            if comp_mine is not None and r in comp_mine:
+                rate = _conjugate_block_obs(comp_mine[r], r, b, comp_scales or {})
+            if rate is None:
+                rate = _rate(mine[r][2], r, b, refs)
             if rate:
                 obs[r] = rate
         mu = {r: 0.0 if r == base else refs["delta"].get((adjacent(base, r), b), 0.0) for r in acquired}
@@ -485,7 +606,7 @@ def _talents(mine, base, acquired, refs):
     return out
 
 
-def _value(mine, refs):
+def _value(mine, refs, comp_mine=None, comp_scales=None):
     """(main position, {position: [value, share, minutes, minutes of two seasons, talents]},
     {position not judged: minutes of two seasons})."""
     base, acquired = _acquired(mine)
@@ -494,7 +615,7 @@ def _value(mine, refs):
         c = mine[base][2]
         value = GOAL * 90 * c[KEEPER_GOALS] / (c[KEEPER_MINUTES] + KEEPER_LAMBDA)
         return base, {base: [value, 1.0, mine[base][0], mine[base][1], [None] * NB]}, left
-    z = _talents(mine, base, acquired, refs)
+    z = _talents(mine, base, acquired, refs, comp_mine=comp_mine, comp_scales=comp_scales)
     i = 0 if sum(mine[r][0] for r in acquired) > 0 else 1  # no minute of the season at a judged position: the two seasons'
     total = sum(mine[r][i] for r in acquired)
     return base, {r: [sum(refs["prices"][r][b] * z[b][r] for b in range(NB)), mine[r][i] / total, mine[r][0], mine[r][1], [z[b][r] for b in range(NB)]]
@@ -507,19 +628,18 @@ def keeper_measured(minutes, covered):
     return covered > 0 and covered >= KEEPER_MEASURED_SHARE * minutes
 
 
-def levels(now, before, refs, people):
+def levels(now, before, refs, people, *, now_components=None, before_components=None):
     """The level of every player of `people` who has a cell this season.
 
     now, before: {(player, position, team): cell} of the season and of the season before;
     refs: the measured references (measure); people: {player: {"share": his start share,
     "club": his club's Elo above the mean in units of 400, "universe", "reference",
-    "eligible"}}. Each universe is centred and ranked apart: the positions' means, the mean
-    start share of a main position and the median level are those of its reference players
-    (else of its eligible players, else of all), whom the others are placed against. A
-    position's centre is that mean less the universe's offset for it (POSITION_OFFSETS).
-    `measured`: false for a keeper without goals prevented on enough of the season's minutes
-    in goal (keeper_measured); his numbers are computed like the others'."""
+    "eligible"}}. When `now_components` / `before_components` are provided, outfield block
+    talents use two-season per-component conjugate shrinkage (`conjugate_*` helpers and
+    `COMPONENT_PRIOR_MINUTES` / `EXECUTION_ALPHA_XG`). Each universe is centred and ranked apart."""
     mixed = _mixed(now, before, people)
+    mixed_comp = _mixed_components(now_components, before_components, people)
+    comp_scales = _component_scales(mixed_comp) if mixed_comp else {}
     teams = defaultdict(lambda: defaultdict(float))
     in_goal = defaultdict(lambda: [0.0, 0.0])  # the season's minutes in goal, and those with goals prevented
     for (player, position, team), c in now.items():
@@ -528,7 +648,7 @@ def levels(now, before, refs, people):
             if position == GOALKEEPER:
                 in_goal[player][0] += c[MINUTES]
                 in_goal[player][1] += c[KEEPER_MINUTES]
-    valued = {p: _value(mine, refs) for p, mine in mixed.items()}
+    valued = {p: _value(mine, refs, comp_mine=mixed_comp.get(p), comp_scales=comp_scales) for p, mine in mixed.items()}
     out = {}
     for universe in sorted({people[p].get("universe", "men") for p in valued}):
         members = [p for p in valued if people[p].get("universe", "men") == universe]
@@ -859,12 +979,21 @@ def start_shares(rows):
             for p in players:
                 started[team][p] += 1
     weighted = defaultdict(lambda: [0.0, 0.0])
+    seen_pairs = set()
+    for p, by_team in player_club_mins.items():
+        for team, mins in by_team.items():
+            if listed[team] >= 5 and mins > 0.0:
+                n = started[team].get(p, 0)
+                weighted[p][0] += mins * (n / listed[team])
+                weighted[p][1] += mins
+                seen_pairs.add((p, team))
     for team, by in started.items():
         if listed[team] >= 5:
             for p, n in by.items():
-                w = max(player_club_mins[p].get(team, 0.0), 1.0)
-                weighted[p][0] += w * (n / listed[team])
-                weighted[p][1] += w
+                if (p, team) not in seen_pairs:
+                    w = max(player_club_mins[p].get(team, 0.0), 1.0)
+                    weighted[p][0] += w * (n / listed[team])
+                    weighted[p][1] += w
     return {p: num / den for p, (num, den) in weighted.items() if den > 0.0}
 
 
@@ -900,11 +1029,26 @@ def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=Tru
     `stakes` is passed) records unshrunk match-level inputs for Award v2 cumulative VOR."""
     judged = judge(rows, main_roles(rows), faced)
     situations(rows, judged, team_passes)
-    # Build strictly pre-match 3-feature context (elo_gap, team_dominance, league_c) on every judged row
+    # Build strictly pre-match 3-feature context (elo_gap, team_dominance, league_c) on every judged row.
+    # For club cup matches (whose competition_id is absent from league_elos), inherit the club's domestic
+    # league Elo so cup appearances preserve true domestic dominance instead of collapsing dominance to 0.
     league_elos = league_elos or {}
+    team_dom_acc = defaultdict(lambda: [0.0, 0.0])
+    for r in rows:
+        if not r.get("national"):
+            ce = league_elos.get(r.get("competition_id"))
+            if ce is not None:
+                m = float(r.get("minutes_played") or 0.0)
+                if m > 0.0:
+                    acc = team_dom_acc[r["team_id"]]
+                    acc[0] += m * float(ce)
+                    acc[1] += m
+    team_dom_league = {t: num / den for t, (num, den) in team_dom_acc.items() if den > 0.0}
     for r in judged:
         own = r.get("own_elo")
         comp_elo = league_elos.get(r.get("competition_id"))
+        if comp_elo is None and not r.get("national"):
+            comp_elo = team_dom_league.get(r.get("team_id"))
         if comp_elo is None:
             comp_elo = own if own is not None else R_REF
         lg_c = (float(comp_elo) - R_REF) / 400.0
@@ -932,6 +1076,8 @@ def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=Tru
             m = r["minutes_played"]
             own = float(r["own_elo"])
             comp_elo = league_elos.get(r.get("competition_id"))
+            if comp_elo is None:
+                comp_elo = team_dom_league.get(r.get("team_id"))
             lg_val = float(comp_elo) if comp_elo is not None else own
             entry = club[r["player_id"]]
             entry[0] += m * (own - R_REF) / 400.0
@@ -1142,15 +1288,22 @@ def people_of(reading, scored):
             for p, r in scored.items() if p in players}
 
 
-def season(reading, before, kept, scored):
-    """A season's levels from its reading, the season before's cells, the references kept by
-    a finished year (None: measure them on this one) and the v8 ranking's rows (their
-    universe, and who is above the minutes bar in a measured league).
-    -> ({player: level}, references)."""
+def season(reading, before, kept, scored, *, before_components=None):
+    """A season's levels from its reading, the season before's cells (and per-component
+    sufficient statistics when available), the references kept by a finished year (None:
+    measure them on this one) and the v8 ranking's rows. -> ({player: level}, references)."""
     people = people_of(reading, scored)
     before = {key: c for key, c in before.items() if key[0] in people}
+    before_comp = {key: c for key, c in (before_components or {}).items() if key[0] in people}
     refs = kept or measure(reading, before, people)
-    out = levels(reading["cells"], before, refs, people)
+    out = levels(
+        reading["cells"],
+        before,
+        refs,
+        people,
+        now_components=reading.get("components"),
+        before_components=before_comp or None,
+    )
     for p, r in out.items():
         r["eligible"], r["linked"] = people[p]["eligible"], people[p]["linked"]
         r["start_share"], r["club_level"] = people[p]["share"], people[p]["club"]
@@ -1200,19 +1353,22 @@ def read_inputs(conn, season_id, reference_season):
         "SELECT match_id, team_id, passes FROM core.team_match_stats WHERE season_id = ANY(%s) AND period = 'all' AND passes IS NOT NULL", (seasons,)).fetchall()}
     league_elos = {comp: float(elo) for comp, elo in conn.execute(
         "SELECT competition_id, level FROM agg.league_levels WHERE level IS NOT NULL").fetchall()}
-    before = {}
-    for player, position, team, *cell in conn.execute(
-            f"""SELECT c.player_id, c.position, c.team_id, {', '.join('c.' + name for name in _CELL_COLUMNS)} FROM agg.player_level_cells c
+    before, before_components = {}, {}
+    for player, position, team, *rest in conn.execute(
+            f"""SELECT c.player_id, c.position, c.team_id, {', '.join('c.' + name for name in _CELL_COLUMNS)}, c.components FROM agg.player_level_cells c
                 JOIN agg.level_runs r ON r.id = c.run_id AND r.status = 'published' AND r.version = %s WHERE c.season_id = %s""",
             (LEVEL_VERSION, season_id - 1)).fetchall():
+        cell, comp = rest[:-1], rest[-1]
         before[(player, position, team)] = [float(v) for v in cell]
+        if isinstance(comp, dict) and comp:
+            before_components[(player, position, team)] = comp
     kept = None
     if reference_season is not None and reference_season != season_id:
         row = conn.execute(
             """SELECT measured FROM agg.level_runs WHERE season_id = %s AND status = 'published' AND version = %s
                  AND reference_season = season_id AND players > 0""", (reference_season, LEVEL_VERSION)).fetchone()
         kept = unpack(row[0]) if row else None
-    return {"faced": faced, "team_passes": team_passes, "league_elos": league_elos, "before": before, "kept": kept}
+    return {"faced": faced, "team_passes": team_passes, "league_elos": league_elos, "before": before, "before_components": before_components, "kept": kept}
 
 
 def write(conn, season_id, started, out, cells, refs, reference_season, components=None):

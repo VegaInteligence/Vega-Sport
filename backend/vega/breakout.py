@@ -54,6 +54,11 @@ pool AS (
       SELECT 1 FROM v10_roles vr
       WHERE vr.universe = coalesce(p.universe, 'men') AND vr.role = p.role
     )
+    AND NOT EXISTS (
+      SELECT 1 FROM agg.player_level lv2
+      JOIN v10_roles vr2 ON vr2.universe = lv2.universe AND vr2.role = lv2.position
+      WHERE lv2.season_id = %(season)s AND lv2.player_id = p.player_id AND lv2.own IS NOT NULL
+    )
 ),
 linked_dob AS (
   SELECT DISTINCT ON (i.entity_id) i.entity_id AS player_id, pp.birth_date

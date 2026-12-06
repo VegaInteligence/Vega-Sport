@@ -83,10 +83,10 @@ def returns_of(appearances, team_dates, absences=None):
     return out
 
 
-def _club_match_minutes(appearances, ret, stop_index, team_dates):
+def _club_match_minutes(appearances, ret, stop_index, team_dates, *, end_day=None):
     """Sequence of up to MATCHES_BACK club-match minutes starting at `ret['back']`,
-    counting 0.0 for club matches in between appearances where the player did not feature (DNP),
-    bounded by the player's last appearance for that club before `stop_index`.
+    counting 0.0 for club matches in between appearances (or trailing through `end_day`
+    for active returns) where the player did not feature (DNP).
     Same-day club doubleheaders consume one appearance per match slot without double-counting."""
     team = ret["team"]
     by_date = defaultdict(deque)
@@ -97,6 +97,7 @@ def _club_match_minutes(appearances, ret, stop_index, team_dates):
             break
         by_date[day].append(float(mins))
         last_date = day
+    limit_date = max(last_date, end_day) if end_day is not None else last_date
     dates = team_dates.get(team, ())
     start_pos = bisect_left(dates, ret["back"])
     if start_pos >= len(dates) or dates[start_pos] != ret["back"]:
@@ -114,7 +115,7 @@ def _club_match_minutes(appearances, ret, stop_index, team_dates):
         if pos >= len(dates):
             break
         d = dates[pos]
-        if d > last_date:
+        if d > limit_date:
             break
         q = by_date.get(d)
         out.append(q.popleft() if q else 0.0)
@@ -162,14 +163,14 @@ def current(appearances, team_dates, today, *, absences=None, role=None):
         return None
     dates = team_dates.get(last["team"], ())
     start_pos = bisect_left(dates, last["back"])
-    end_pos = bisect_right(dates, min(today, since[-1][0]))
+    end_pos = bisect_right(dates, today)
     if start_pos < len(dates) and dates[start_pos] == last["back"]:
         club_matches_since = max(len(since), end_pos - start_pos)
     else:
         club_matches_since = len(since)
     if club_matches_since > MATCHES_BACK:
         return None
-    seq = _club_match_minutes(appearances, last, len(appearances), team_dates)
+    seq = _club_match_minutes(appearances, last, len(appearances), team_dates, end_day=today)
     return {
         **last,
         "bucket": bucket(last["days"]),
@@ -194,9 +195,9 @@ SELECT t.team, t.day FROM (
 WHERE t.team IS NOT NULL AND t.day >= %(since)s
 ORDER BY t.team, t.day"""
 ABSENCES = """
-SELECT player_id, 'injury' AS kind, coalesce(start_date, absent_since) AS start_d, end_date AS end_d
+SELECT player_id, 'injury' AS kind, start_date AS start_d, end_date AS end_d
 FROM core.player_injuries
-WHERE coalesce(start_date, absent_since) IS NOT NULL AND coalesce(end_date, current_date) >= %(since)s
+WHERE start_date IS NOT NULL AND coalesce(end_date, current_date) >= %(since)s
 UNION ALL
 SELECT player_id, 'suspension' AS kind, start_date AS start_d, end_date AS end_d
 FROM core.player_suspensions

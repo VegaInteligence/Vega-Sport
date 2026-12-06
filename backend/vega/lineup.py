@@ -234,7 +234,13 @@ def read(conn, year, previous):
     starters = defaultdict(list)
     for match, team, player in conn.execute(STARTING, args).fetchall():
         starters[(match, team)].append(player)
-    return deviations(matches, appearances, starters, previous)
+    measured_gks = {
+        player
+        for (player,) in conn.execute(
+            "SELECT player_id FROM agg.player_level WHERE season_id = %s AND measured IS TRUE", (year,)
+        ).fetchall()
+    }
+    return deviations(matches, appearances, starters, previous, measured_gks=measured_gks)
 
 
 def refresh(conn):
