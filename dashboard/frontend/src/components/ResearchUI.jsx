@@ -616,6 +616,7 @@ export function ResearchLists({ kind = "players" }) {
                     league: "all",
                     q: "",
                     gmin: "",
+                    smin: "",
                     stats: "",
                   })}
                   prefetch={false}

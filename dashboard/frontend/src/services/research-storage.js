@@ -225,6 +225,7 @@ export function cleanResearch(value) {
         "venue",
         "result",
         "gmin",
+        "smin",
         "from",
         "to",
         "stats",

@@ -116,6 +116,7 @@ export function playerLeaderboardHref(f, ranking, scopeIds) {
     venue: "",
     result: "",
     gmin: "",
+    smin: "",
     from: "",
     to: "",
     stats: "",

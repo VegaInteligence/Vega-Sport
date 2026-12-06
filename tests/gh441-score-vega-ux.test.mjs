@@ -142,6 +142,23 @@ test("FM-4: Advanced filters use Score Vega minimal (smin 0..100) and filterPlay
   assert.match(advUi, /filters\.minScore/, "AdvancedFilters.jsx must label Score Vega minimal");
   assert.match(advUi, /minScore/, "AdvancedFilters.jsx must wire advanced.minScore");
   assert.doesNotMatch(advUi, /filters\.minGrade/, "AdvancedFilters.jsx must not keep filters.minGrade");
+
+  // Saved searches preserve smin through cleanResearch(), and preset/profile jumps clear smin alongside gmin
+  const storage = await import(path.join(FE, "services/research-storage.js"));
+  const cleanedResearch = storage.cleanResearch({
+    version: 1,
+    lists: [],
+    views: [{ id: "v1", name: "Top 80+", query: "minutes=60&smin=80&unknown=drop" }],
+  });
+  assert.equal(cleanedResearch.views[0].query, "minutes=60&smin=80");
+  const leaderboard = await import(path.join(FE, "services/player-leaderboard.js"));
+  let capturedPatch = null;
+  leaderboard.playerLeaderboardHref(
+    { season: "2025/2026", href: (_path, patch) => { capturedPatch = patch; return "/joueurs/"; } },
+    "goals",
+    [],
+  );
+  assert.equal(capturedPatch.smin, "", "playerLeaderboardHref must clear smin when jumping to a leaderboard preset");
 });
 
 test("FM-5..FM-7: Player Profile KPI strip, FloatingBar, Comparison & SeasonStats use Score Vega without competing season Note /10", () => {
