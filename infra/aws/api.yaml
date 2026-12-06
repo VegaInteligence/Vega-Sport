@@ -274,7 +274,7 @@ Resources:
           'forecasts.swap health league-history matchdays nations ops.status player-form player-honours ' +
           'player-market-values players.facts-coverage rankings.associations rankings.award ' +
           'rankings.award.player rankings.breakouts rankings.club rankings.edition rankings.fates ' +
-          'rankings.index rankings.leagues rankings.level rankings.level.player rankings.match ' +
+          'rankings.index rankings.leagues rankings.level rankings.level.history rankings.level.player rankings.match ' +
           'rankings.power rankings.power.history rankings.power.player rankings.round rankings.rounds ' +
           'read.archive read.club read.clubs read.discipline read.home read.home-favourites read.home-local ' +
           'read.league read.performance read.player read.players read.presence scouting.routes search ' +
