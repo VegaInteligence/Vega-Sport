@@ -425,6 +425,9 @@ export default Object.freeze({
 
   "calendar.matchesViewAria": "Wedstrijdweergave",
   "calendar.myMatches": "Mijn wedstrijden",
+  "calendar.allMatches": "Alle",
+  "calendar.filtersAria": "Wedstrijden filteren",
+  "calendar.openCompetition": "{name} openen",
   "calendar.upcoming": "Aankomend",
   "calendar.results": "Uitslagen",
   "calendar.noSearchMatches": "Geen wedstrijden voor deze zoekopdracht.",

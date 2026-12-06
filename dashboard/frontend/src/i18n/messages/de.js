@@ -426,6 +426,9 @@ export default Object.freeze({
 
   "calendar.matchesViewAria": "Spielansicht",
   "calendar.myMatches": "Meine Spiele",
+  "calendar.allMatches": "Alle",
+  "calendar.filtersAria": "Spiele filtern",
+  "calendar.openCompetition": "{name} öffnen",
   "calendar.upcoming": "Anstehend",
   "calendar.results": "Ergebnisse",
   "calendar.noSearchMatches": "Keine Spiele für diese Suche.",

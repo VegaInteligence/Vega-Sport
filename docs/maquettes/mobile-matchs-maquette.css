@@ -1,0 +1,94 @@
+/* MAQUETTE v2 — onglet Matchs par jour (GH #436 / VI-224), injectée par-dessus la build de la phase 1 (#435)
+   à 375 px. Retour du propriétaire sur la v1 (2026-12-06) : « trop compact » et « j'aimais bien avant avec les
+   couleurs des % de victoire, défaite et nul ». Deux variantes, les deux avec la barre colorée et ses trois % :
+   .mk-a garde la ligne d'avant (heure en pastille à droite), .mk-b met l'heure à gauche (piste B du prototype). */
+@media (max-width: 640px) {
+  :root main.mk .calendar { grid-template-columns: minmax(0, 1fr) !important; }
+
+  /* Bandeau des jours + filtres : collés sous la barre du haut */
+  :root main.mk .calendar-nav {
+    position: sticky !important; top: 52px; z-index: 20; display: block !important;
+    margin: 0 -14px 4px !important; padding: 6px 14px 10px !important;
+    background: var(--bg, #0b0d0f); box-shadow: 0 1px 0 var(--border);
+  }
+  :root main.mk .calendar-strip { height: auto !important; padding: 3px !important; border-radius: 16px !important; }
+  :root main.mk .calendar-day { height: 50px !important; min-height: 0 !important; padding: 3px 0 !important; }
+  :root main.mk .calendar-side { display: none !important; }
+  :root main.mk .mk-chips { display: flex; gap: 8px; margin-top: 10px; }
+  :root main.mk .mk-chip {
+    display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 14px;
+    border: 0; border-radius: 999px; background: var(--surface-subtle); color: var(--ink);
+    font-family: inherit; font-size: 13px; font-weight: 600; text-decoration: none;
+  }
+  :root main.mk .mk-chip[aria-pressed="true"] { background: var(--ink-strong); color: var(--bg, #0b0d0f); }
+  :root main.mk .mk-chip:disabled { opacity: 0.45; }
+  :root main.mk .mk-chip.mk-saved { margin-left: auto; }
+  :root main.mk .mk-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--danger); }
+
+  /* En-tête du jour */
+  :root main.mk .calendar-day-head { flex-direction: column; align-items: flex-start !important; gap: 2px !important; margin: 14px 2px 10px !important; padding: 0 !important; }
+  :root main.mk .calendar-day-head h2 { font-size: 17px !important; }
+  :root main.mk .calendar-day-summary { font-size: 12px !important; }
+
+  /* Groupes par compétition, repliables */
+  :root main.mk .calendar-card { display: flex !important; flex-direction: column; gap: 12px; padding: 0 !important; background: none !important; border: 0 !important; box-shadow: none !important; }
+  :root main.mk .calendar-group { margin: 0 !important; padding: 0 !important; overflow: hidden; border: 0 !important; border-radius: 16px !important; background: var(--surface) !important; }
+  :root main.mk .calendar-group-head {
+    display: flex !important; align-items: center; gap: 10px; height: 50px; margin: 0 !important;
+    padding: 0 0 0 14px !important; border-bottom: 1px solid var(--border);
+  }
+  :root main.mk .calendar-group-logo { flex: none; width: 22px !important; height: 22px !important; }
+  :root main.mk .calendar-group-name { overflow: hidden; font-size: 15px !important; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+  :root main.mk .calendar-group-meta { display: none !important; }
+  :root main.mk .mk-count { color: var(--muted); font-size: 13px; font-weight: 600; }
+  :root main.mk .mk-fold { display: grid; place-items: center; margin-left: auto; color: var(--muted); }
+  :root main.mk .mk-fold svg { transition: transform 0.18s; }
+  :root main.mk .mk-open { display: grid; place-items: center; width: 44px; height: 50px; color: var(--muted); }
+  :root main.mk .calendar-group.mk-collapsed .calendar-rows { display: none !important; }
+  :root main.mk .calendar-group.mk-collapsed .calendar-group-head { border-bottom-color: transparent; }
+  :root main.mk .calendar-group.mk-collapsed .mk-fold svg { transform: rotate(-90deg); }
+  :root main.mk .calendar-rows { display: block !important; padding: 0 !important; }
+  :root main.mk .calendar-row {
+    margin: 0 !important; border-radius: 0 !important; background: none !important;
+    border-top: 1px solid var(--border) !important;
+  }
+  :root main.mk .calendar-rows > .calendar-row:first-child { border-top: 0 !important; }
+
+  /* La barre colorée et ses trois % (domicile bleu, nul gris, extérieur orange) */
+  :root main.mk .list-forecast-bar { height: 6px !important; gap: 3px !important; }
+  :root main.mk .list-forecast-shares { font-size: 12px !important; }
+  :root main.mk .list-forecast-shares b[data-side="home"] { color: var(--accent); font-weight: 700; }
+  :root main.mk .list-forecast-shares b[data-side="draw"] { color: var(--muted); font-weight: 600; }
+  :root main.mk .list-forecast-shares b[data-side="away"] { color: #e0973a; font-weight: 700; }
+
+  /* Variante A : la ligne d'avant, dans les groupes */
+  :root main.mk-a .calendar-row { padding: 12px 14px !important; gap: 8px 12px !important; }
+  :root main.mk-a .calendar-team { font-size: 14px !important; gap: 10px !important; }
+  :root main.mk-a .calendar-crest { width: 22px !important; height: 22px !important; }
+  :root main.mk-a .calendar-row .list-forecast { width: 100% !important; margin-top: 4px !important; }
+
+  /* Variante B : heure à gauche, équipes, score à droite ; la barre sous les équipes */
+  :root main.mk-b .calendar-row.mk-row {
+    display: grid !important; grid-template-columns: 46px minmax(0, 1fr) auto; align-items: center;
+    gap: 10px 10px; padding: 12px 14px !important;
+  }
+  :root main.mk-b .mk-clock {
+    grid-column: 1; grid-row: 1; display: flex; align-items: center; gap: 5px;
+    color: var(--muted); font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums;
+  }
+  :root main.mk-b .mk-clock.is-over { font-size: 11px; }
+  :root main.mk-b .mk-clock.is-live { color: var(--danger); }
+  :root main.mk-b .mk-teams { grid-column: 2; grid-row: 1; display: flex; flex-direction: column; gap: 9px; min-width: 0; }
+  :root main.mk-b .mk-team { display: flex; align-items: center; gap: 10px; min-width: 0; color: var(--ink); font-size: 15px; font-weight: 500; }
+  :root main.mk-b .mk-team .crest { flex: none; width: 22px !important; height: 22px !important; margin: 0 !important; }
+  :root main.mk-b .mk-team .calendar-team-name { overflow: hidden; font-size: 15px !important; text-overflow: ellipsis; white-space: nowrap; }
+  :root main.mk-b .mk-team.is-win { color: var(--ink-strong); font-weight: 700; }
+  :root main.mk-b .mk-team.is-lost { color: var(--muted); }
+  :root main.mk-b .mk-right {
+    grid-column: 3; grid-row: 1; display: flex; flex-direction: column; align-items: flex-end; gap: 9px;
+    color: var(--ink-strong); font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 22px;
+  }
+  :root main.mk-b .mk-right .is-lost { color: var(--muted); }
+  :root main.mk-b .calendar-row.mk-row .list-forecast { grid-column: 2 / 4; grid-row: 2; width: 100% !important; margin: 0 !important; }
+  :root main.mk-b .calendar-row.mk-row .calendar-note { grid-column: 2 / 4; grid-row: 2; justify-self: start; }
+}

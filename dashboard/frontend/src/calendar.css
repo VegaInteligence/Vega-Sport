@@ -118,7 +118,14 @@ html[data-theme="light"] .calendar-page {
   width: 15px;
   height: 15px;
 }
-:root .calendar-page :is(.calendar-pill, .calendar-arrow, .calendar-day, .calendar-row):focus-visible {
+:root
+  .calendar-page
+  :is(
+    .calendar-pill,
+    .calendar-arrow,
+    .calendar-day,
+    .calendar-row
+  ):focus-visible {
   outline: 2px solid var(--pill-focus);
   outline-offset: 2px;
 }
@@ -220,7 +227,10 @@ html[data-theme="light"] .calendar-page {
   background: var(--pill-fill);
   color: var(--pill-ink);
 }
-:root .calendar-page .calendar-day[aria-current="date"] :is(.calendar-day-name, .calendar-day-count) {
+:root
+  .calendar-page
+  .calendar-day[aria-current="date"]
+  :is(.calendar-day-name, .calendar-day-count) {
   color: inherit;
   opacity: 0.72;
 }
@@ -234,6 +244,22 @@ html[data-theme="light"] .calendar-page {
   color: var(--muted);
   font-size: var(--text-sm);
   white-space: nowrap;
+}
+/* The phone's own parts (GH #436): the filters Tous · En direct, the day's live dot, a group's count, fold and chevron.
+   Wider screens keep the calendar as it was: the filters' group draws no box, its other pills stay. */
+:root
+  .calendar-page
+  :is(
+    .calendar-filter,
+    .calendar-day-live,
+    .calendar-group-count,
+    .calendar-group-fold,
+    .calendar-group-open
+  ) {
+  display: none;
+}
+:root .calendar-page .calendar-filters {
+  display: contents;
 }
 
 /* ----------------------------------------------------------------- the chosen day */
@@ -325,7 +351,11 @@ html[data-theme="light"] .calendar-page {
 /* Ligue 1, the Premier League and the Champions League are drawn in black: light on the dark page. */
 html[data-theme="dark"]
   .calendar-page
-  .calendar-group:is([data-league="l_3FJFUl"], [data-league="l_4WFCIZ"], [data-league="l_0bfbkO"])
+  .calendar-group:is(
+    [data-league="l_3FJFUl"],
+    [data-league="l_4WFCIZ"],
+    [data-league="l_0bfbkO"]
+  )
   .calendar-group-logo
   img {
   filter: brightness(0) invert(0.92);
@@ -401,7 +431,9 @@ html[data-theme="dark"]
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-:root .calendar-page .calendar-mid:is([data-state="off"], [data-state="stale"]) {
+:root
+  .calendar-page
+  .calendar-mid:is([data-state="off"], [data-state="stale"]) {
   color: var(--muted);
   font-weight: 500;
 }
@@ -450,7 +482,8 @@ html[data-theme="dark"]
 }
 @media (prefers-reduced-motion: reduce) {
   :root .calendar-page .calendar-mid[data-state="live"] i,
-  :root .calendar-page .calendar-live-filter i {
+  :root .calendar-page .calendar-live-filter i,
+  :root .calendar-page .calendar-live-chip i {
     animation: none;
   }
 }
@@ -621,10 +654,17 @@ html[data-theme="dark"]
     width: 0;
   }
   /* The search open: the two others show their symbol only. */
-  :root .calendar-page .calendar-bar:has(.calendar-search.is-open) > .settings-picker {
+  :root
+    .calendar-page
+    .calendar-bar:has(.calendar-search.is-open)
+    > .settings-picker {
     flex: none;
   }
-  :root .calendar-page .calendar-bar:has(.calendar-search.is-open) > .settings-picker .home-settings-segment {
+  :root
+    .calendar-page
+    .calendar-bar:has(.calendar-search.is-open)
+    > .settings-picker
+    .home-settings-segment {
     width: 40px;
     padding: 0;
   }
@@ -719,6 +759,255 @@ html[data-theme="dark"]
     grid-row: 3;
     justify-self: stretch;
     width: auto;
+  }
+  /* ---------- GH #436: the Matchs tab as the phone's list of the day ----------
+     Mock-up docs/maquettes/mobile-matchs-avant-apres.png, variant A, validated on 6 Dec 2026 after the owner
+     found v1 « trop compact » and wanted the colours of the win, draw and loss shares back: the rows keep their
+     layout and their bar; the title, the strip, the filters and the groups change. */
+  /* The title is the tab's name (« Matchs »); « Calendrier » stays the page's text, out of the way. */
+  :root .calendar-page .calendar-head .page-title::before {
+    content: attr(data-phone-title);
+  }
+  :root .calendar-page .calendar-title {
+    display: none;
+  }
+  /* The strip of days and the filters stay under the top bar. */
+  :root .calendar-page .calendar-nav {
+    position: sticky;
+    top: var(--header-h);
+    z-index: 20;
+    margin: 0 calc(-1 * var(--page-gutter));
+    padding: 6px var(--page-gutter) 10px;
+    background: var(--bg);
+    box-shadow: 0 1px 0 var(--border);
+  }
+  /* The days give their weekday and date only (owner, 6 Dec 2026: « enlève ces nombres du calendrier »); the
+     count stays in each day's accessible name, and an empty day stays greyed. */
+  :root .calendar-page .calendar-day-count {
+    display: none;
+  }
+  :root .calendar-page .calendar-day {
+    position: relative;
+    height: 44px;
+    padding: 0 0 5px;
+  }
+  /* A crisp red dot marks any day in the strip with matches in play (GH #436). */
+  :root .calendar-page .calendar-day-live {
+    display: block;
+    position: absolute;
+    bottom: 2px;
+    left: 50%;
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: var(--calendar-live);
+    transform: translateX(-50%);
+    pointer-events: none;
+  }
+  :root .calendar-page .calendar-week {
+    display: none;
+  }
+  :root .calendar-page .calendar-filters {
+    display: flex;
+    flex: 1 1 auto;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  :root .calendar-page .calendar-filters::-webkit-scrollbar {
+    display: none;
+  }
+  :root .calendar-page .calendar-filters > .calendar-pill {
+    flex: none;
+  }
+  :root .calendar-page .calendar-filter {
+    display: inline-flex;
+  }
+  :root .calendar-page .calendar-saved {
+    margin-left: auto;
+  }
+  :root .calendar-page .calendar-live-chip i {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--calendar-live);
+  }
+  :root .calendar-page .calendar-live-chip:not(:disabled) i {
+    animation: calendar-pulse 1.6s ease-in-out infinite;
+  }
+  :root .calendar-page .calendar-live-chip:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  :root .calendar-page .calendar-live-chip:disabled:hover {
+    background: var(--pill-quiet);
+  }
+  /* The day's head: its name, then its count; the filters above replace its live pill. */
+  :root .calendar-page .calendar-day-head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    margin: 14px 2px 10px;
+  }
+  :root .calendar-page .calendar-day-head h2 {
+    font-size: 17px;
+  }
+  :root .calendar-page .calendar-day-head .calendar-live-filter {
+    display: none;
+  }
+  /* A card per competition: its head folds it, its chevron opens the competition. */
+  :root .calendar-page .calendar-card {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 0;
+    border-radius: 0;
+    background: none;
+  }
+  :root .calendar-page .calendar-group {
+    overflow: hidden;
+    border-radius: 16px;
+    background: var(--surface);
+  }
+  :root .calendar-page .calendar-group + .calendar-group {
+    margin-top: 0;
+    border-top: 0;
+  }
+  :root .calendar-page .calendar-group-head {
+    position: relative;
+    gap: 10px;
+    height: 50px;
+    min-height: 0;
+    padding: 0 0 0 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  :root .calendar-page .calendar-group-logo {
+    width: var(--media-24);
+    height: var(--media-24);
+  }
+  :root .calendar-page .calendar-group-name {
+    min-width: 0;
+    overflow: hidden;
+    font-size: 15px;
+    font-weight: 700;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  :root .calendar-page .calendar-group-meta {
+    display: none;
+  }
+  :root .calendar-page .calendar-group-count {
+    display: inline;
+    flex: none;
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 600;
+  }
+  :root .calendar-page .calendar-group-fold {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 32px;
+    height: 50px;
+    margin-left: auto;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--muted);
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+  /* The whole head is the fold's target; the chevron to the competition sits above it. */
+  :root .calendar-page .calendar-group-fold::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+  }
+  :root .calendar-page .calendar-group-fold:focus-visible {
+    outline: 0;
+  }
+  :root
+    .calendar-page
+    .calendar-group-head:has(> .calendar-group-fold:focus-visible) {
+    outline: 2px solid var(--pill-focus);
+    outline-offset: -2px;
+  }
+  :root .calendar-page :is(.calendar-group-fold, .calendar-group-open) .icon {
+    width: 18px;
+    height: 18px;
+  }
+  :root .calendar-page .calendar-group-fold .icon {
+    transition: transform 0.18s ease;
+  }
+  :root .calendar-page .calendar-group[data-folded] .calendar-group-fold .icon {
+    transform: rotate(-90deg);
+  }
+  :root .calendar-page .calendar-group-open {
+    position: relative;
+    z-index: 1;
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 44px;
+    height: 50px;
+    color: var(--muted);
+  }
+  :root .calendar-page .calendar-group-open:focus-visible {
+    outline: 2px solid var(--pill-focus);
+    outline-offset: -4px;
+    border-radius: 12px;
+  }
+  :root .calendar-page .calendar-group[data-folded] .calendar-group-head {
+    border-bottom-color: transparent;
+  }
+  :root .calendar-page .calendar-group[data-folded] .calendar-rows {
+    display: none;
+  }
+  /* The rows as before (variant A), on the card's 14px gutters. */
+  :root .calendar-page .calendar-row {
+    gap: 8px 12px;
+    padding: 12px 14px;
+    border-top-color: var(--border);
+    border-radius: 0;
+  }
+  :root .calendar-page .calendar-row:focus-visible {
+    outline-offset: -2px;
+  }
+  :root .calendar-page .calendar-team {
+    gap: 10px;
+    font-size: 14px;
+  }
+  :root .calendar-page .calendar-crest {
+    width: var(--media-24);
+    height: var(--media-24);
+  }
+  :root .calendar-page .calendar-row .list-forecast {
+    margin-top: 4px;
+  }
+  /* The shares in their bar's colours: home blue, draw grey, away orange. */
+  :root .calendar-page .list-forecast-shares {
+    font-size: 12px;
+  }
+  :root .calendar-page .list-forecast-shares b[data-side="home"] {
+    color: var(--accent);
+    font-weight: 700;
+  }
+  :root .calendar-page .list-forecast-shares b[data-side="draw"] {
+    color: var(--muted);
+    font-weight: 600;
+  }
+  :root .calendar-page .list-forecast-shares b[data-side="away"] {
+    color: #e0973a;
+    font-weight: 700;
+  }
+  /* On the light theme's white the bar's orange reads 2.4:1: its text a darker orange (5:1). */
+  html[data-theme="light"]
+    .calendar-page
+    .list-forecast-shares
+    b[data-side="away"] {
+    color: #a35f0c;
   }
   .calendar-skeleton-head {
     align-items: stretch;
