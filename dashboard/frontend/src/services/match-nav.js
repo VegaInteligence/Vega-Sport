@@ -7,7 +7,7 @@
 import { readPages } from "../season_data.js";
 import { completeFixtures, normalizeFixtureSeason } from "./fixture-pages.js";
 import { json } from "./resources.js";
-import { matchdayGroups, roundLabel } from "./competition-matchdays.js";
+import { matchdayGroups, roundLabel, withWeeklyMatchdays } from "./competition-matchdays.js";
 
 const side = (team, score) => ({
   id: team?.id,
@@ -359,11 +359,13 @@ export function withoutUnsetTimes(matches) {
 }
 
 /** Rounds in order, each with its matches by kick-off (times not set yet left out); a league's rounds to come read from
- * the dates (inferRounds); unnamed rounds left out. */
+ * the dates (inferRounds); round-less competitions partitioned into weekly matchweeks; undated matches left out. */
 export function navRounds(value) {
   if (!value?.matches?.length) return [];
-  return inferRounds(
-    matchdayGroups(withoutUnsetTimes(value.matches), value.rounds),
+  return withWeeklyMatchdays(
+    inferRounds(
+      matchdayGroups(withoutUnsetTimes(value.matches), value.rounds),
+    ),
   ).filter((group) => group.key !== "unknown");
 }
 

@@ -17,9 +17,22 @@ import psycopg
 from ..store import StoreError
 
 
+_TRANSLITERATE = str.maketrans({
+    "ø": "o", "Ø": "O",
+    "æ": "ae", "Æ": "AE",
+    "œ": "oe", "Œ": "OE",
+    "ß": "ss",
+    "đ": "d", "Đ": "D",
+    "ł": "l", "Ł": "L",
+    "ð": "d", "Ð": "D",
+    "þ": "th", "Þ": "TH",
+    "ı": "i",
+})
+
+
 def normalize(name):
     """Comparison form of a name: ASCII, lower case, letters and digits only."""
-    folded = unicodedata.normalize("NFKD", name or "").encode("ascii", "ignore").decode().lower()
+    folded = unicodedata.normalize("NFKD", (name or "").translate(_TRANSLITERATE)).encode("ascii", "ignore").decode().lower()
     return re.sub(r"[^a-z0-9]", "", folded)
 
 

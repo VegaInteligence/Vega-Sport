@@ -219,6 +219,87 @@ export function withNextMatchday(groups, now = Date.now()) {
   return [...named, next, ...(rest.length ? [{ ...unknown, matches: rest }] : [])];
 }
 
+const WEEK_DAY_MS = 86_400_000;
+
+function weekStartInfo(match) {
+  const explicit = match.time_utc || match.timeUtc;
+  let ms;
+  if (explicit) {
+    ms = Date.parse(explicit);
+  } else if (match.date) {
+    const raw = String(match.date).trim();
+    ms = /^\d{4}-\d{2}-\d{2}$/.test(raw)
+      ? Date.parse(`${raw}T12:00:00Z`)
+      : Date.parse(raw);
+  } else {
+    return null;
+  }
+  if (!Number.isFinite(ms)) return null;
+  const d = new Date(ms);
+  // Competition weeks run Tuesday 12:00 UTC -> next Tuesday 12:00 UTC (matching backend/vega/rounds.py:week_key).
+  let start = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 12, 0, 0);
+  const daysSinceTuesday = (d.getUTCDay() - 2 + 7) % 7;
+  start -= daysSinceTuesday * WEEK_DAY_MS;
+  if (start > ms) start -= 7 * WEEK_DAY_MS;
+  const s = new Date(start);
+  const y = String(s.getUTCFullYear()).padStart(4, "0");
+  const m = String(s.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(s.getUTCDate()).padStart(2, "0");
+  return { iso: `${y}-${m}-${day}`, label: `Semaine du ${day}/${m}/${y}` };
+}
+
+/**
+ * Competitions whose provider publishes no round names at all (MLS, Allsvenskan,
+ * Women's Super League, domestic cups, etc.) would otherwise land in a single
+ * « Journée non renseignée » bucket. Partition their dated matches into weekly
+ * matchweeks (Tuesday 12:00 UTC cut) while preserving mixed-round competitions
+ * and undated matches verbatim.
+ */
+export function withWeeklyMatchdays(groups) {
+  if (!Array.isArray(groups) || groups.length !== 1 || groups[0].key !== "unknown") {
+    return groups;
+  }
+  const unknown = groups[0];
+  const byWeek = new Map();
+  const undated = [];
+  for (const match of unknown.matches || []) {
+    const week = weekStartInfo(match);
+    if (!week) {
+      undated.push(match);
+      continue;
+    }
+    const key = `week:${week.iso}`;
+    if (!byWeek.has(key)) {
+      byWeek.set(key, {
+        key,
+        name: week.iso,
+        playoff: false,
+        weekly: true,
+        label: week.label,
+        matches: [],
+      });
+    }
+    byWeek.get(key).matches.push(match);
+  }
+  if (!byWeek.size) return groups;
+  const out = [...byWeek.values()].sort((a, b) => a.name.localeCompare(b.name));
+  for (const group of out) {
+    group.matches.sort(
+      (a, b) => (instant(a) ?? Infinity) - (instant(b) ?? Infinity),
+    );
+    group.firstTime =
+      group.matches.map(instant).find((time) => time != null) ?? Infinity;
+  }
+  if (undated.length) {
+    out.push({
+      ...unknown,
+      matches: undated,
+      firstTime: Infinity,
+    });
+  }
+  return out;
+}
+
 const parisDayFormats = new Map();
 const parisParts = (time) => {
   const loc = activeLocale();
