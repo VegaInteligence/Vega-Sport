@@ -395,7 +395,7 @@ class WorkflowTest(unittest.TestCase):
         # Deploy workflow keeps fetch-depth & setup-node, downloads & verifies lambda-packages with graceful fallback,
         # skips setup-bun on hit, and skips buildx/github-runtime on api/alerts deploys (DEP-W2-2).
         deploy_yml = (ROOT / ".github/workflows/deploy.yml").read_text()
-        self.assertIn("fetch-depth: ${{ (inputs.components == 'auto' || inputs.components == 'all') && '0' || '1' }}", deploy_yml)
+        self.assertIn("fetch-depth: 0", deploy_yml)
         self.assertIn("ref: ${{ github.sha }}", deploy_yml)
         self.assertIn("actions/setup-node@v7", deploy_yml)
         self.assertIn("name: lambda-packages", deploy_yml)

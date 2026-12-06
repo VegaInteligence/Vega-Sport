@@ -1504,8 +1504,8 @@ class DeployFlowTest(unittest.TestCase):
         self.assertRegex(workflow, r"\nconcurrency:\n  group: vega-v2-deploy\n  cancel-in-progress: false\n")
         self.assertIn("\n    environment: v2-production\n", workflow)
         self.assertIn("WORKER_DESIRED_COUNT: ${{ inputs.worker_desired_count }}", workflow)
-        # Codex P2 on PR #300: GitHub Actions treats numeric 0 as falsy, so fetch-depth must use string '0'.
-        self.assertIn("fetch-depth: ${{ (inputs.components == 'auto' || inputs.components == 'all') && '0' || '1' }}", workflow)
+        # Full history fetched unconditionally so latest-green main ancestor resolution and git archive work in every component mode.
+        self.assertIn("fetch-depth: 0", workflow)
         # BuildKit GHA layer cache wired into deploy workflow.
         self.assertIn("docker/setup-buildx-action@v3", workflow)
         self.assertIn("DEPLOY_BUILDX_CACHE: type=gha,scope=worker", workflow)
