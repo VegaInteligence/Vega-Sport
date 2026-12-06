@@ -220,23 +220,47 @@ WHERE p.player_id = d.player_id AND p.team_id = d.team_id AND p.competition_seas
     return statement, stale
 
 
+_ENRICHED_COLS = frozenset({"possession_pct", "big_chances", "xg_open_play", "xg_set_play"})
+
+
 def _paired_aggregates():
     """The club indicators' paired supports (club_indicators.PAIRED, VI-23 B10): each part summed
-    over the matches that know every input of the indicator, and the count of those matches."""
+    over the matches that know every input of the indicator, and the count of those matches.
+    Uses agg.team_match_stats_enriched for enriched Opta columns and prefers agg.match_zonal_ppda
+    for PPDA when Opta action coverage exists."""
+    def _remap(expr):
+        out = expr
+        for col in _ENRICHED_COLS:
+            out = out.replace(f"o.{col}", f"oe.{col}").replace(f"p.{col}", f"pe.{col}")
+        return out
+
     items = []
     for name, (parts, inputs) in PAIRED.items():
-        known = " AND ".join(f"{c} IS NOT NULL" for c in inputs)
+        if name == "ppda":
+            known = (
+                "((zp.def_actions_att60 > 0 AND zp.opp_passes_def60 IS NOT NULL) "
+                "OR (p.own_half_passes IS NOT NULL AND o.tackles IS NOT NULL AND o.interceptions IS NOT NULL AND o.fouls IS NOT NULL))"
+            )
+            num_expr = "CASE WHEN zp.def_actions_att60 > 0 AND zp.opp_passes_def60 IS NOT NULL THEN zp.opp_passes_def60 ELSE p.own_half_passes END"
+            den_expr = "CASE WHEN zp.def_actions_att60 > 0 AND zp.opp_passes_def60 IS NOT NULL THEN zp.def_actions_att60 ELSE o.tackles + o.interceptions + o.fouls END"
+            items.append(f"(sum(({num_expr})::double precision) FILTER (WHERE {known})) AS pair_ppda_num")
+            items.append(f"(sum(({den_expr})::double precision) FILTER (WHERE {known})) AS pair_ppda_den")
+            items.append(f"(count(*) FILTER (WHERE {known}))::integer AS pair_ppda_n")
+            continue
+        remapped_inputs = [_remap(c) for c in inputs]
+        known = " AND ".join(f"{c} IS NOT NULL" for c in remapped_inputs)
         for part, expr in parts:
-            items.append(f"(sum(({expr})::double precision) FILTER (WHERE {known})) AS pair_{name}_{part}")
+            items.append(f"(sum(({_remap(expr)})::double precision) FILTER (WHERE {known})) AS pair_{name}_{part}")
         items.append(f"(count(*) FILTER (WHERE {known}))::integer AS pair_{name}_n")
     return items
 
 
 def _team_sql():
     items = []
-    for side, alias, adv_alias in (("for_", "o", "oa"), ("against_", "p", "pa")):
+    for side, alias, enriched_alias, adv_alias in (("for_", "o", "oe", "oa"), ("against_", "p", "pe", "pa")):
         for m in TEAM_METRICS:
-            items += _metric_aggregates(m, alias if m.table == TEAM_BASE else adv_alias, None, prefix=side)
+            src_alias = (enriched_alias if m.column in _ENRICHED_COLS else alias) if m.table == TEAM_BASE else adv_alias
+            items += _metric_aggregates(m, src_alias, None, prefix=side)
         for r in TEAM_RATIOS:
             items += _ratio_aggregates(r, alias if r.table == TEAM_BASE else adv_alias, prefix=side)
     paired = _paired_aggregates()
@@ -266,7 +290,7 @@ SELECT side.team_id, %(cs)s, %(sid)s,
   sum(side.gf)::integer, sum(side.ga)::integer,
   (3 * count(*) FILTER (WHERE side.gf > side.ga) + count(*) FILTER (WHERE side.gf = side.ga))::integer,
   count(*) FILTER (WHERE side.ga = 0)::integer,
-  -- Expected points & xW/xD/xL (207, agg.xpts_v3: floor-free 0-shot exact law).
+  -- Expected points & xW/xD/xL (209, agg.match_xpts_v3: shot-by-shot Poisson-Binomial with rebound collapse + agg.xpts_v3 fallback).
   (sum(xl.xpts))::real,
   count(xl.xpts)::integer,
   (sum(xl.p_win))::real,
@@ -285,9 +309,12 @@ SELECT side.team_id, %(cs)s, %(sid)s,
 FROM side
 LEFT JOIN core.team_match_stats o ON o.season_id = side.season_id AND o.match_id = side.match_id AND o.team_id = side.team_id AND o.period = 'all'
 LEFT JOIN core.team_match_stats p ON p.season_id = side.season_id AND p.match_id = side.match_id AND p.team_id = side.opp_id AND p.period = 'all'
+LEFT JOIN agg.team_match_stats_enriched oe ON oe.season_id = side.season_id AND oe.match_id = side.match_id AND oe.team_id = side.team_id
+LEFT JOIN agg.team_match_stats_enriched pe ON pe.season_id = side.season_id AND pe.match_id = side.match_id AND pe.team_id = side.opp_id
+LEFT JOIN agg.match_zonal_ppda zp ON zp.season_id = side.season_id AND zp.match_id = side.match_id AND zp.team_id = side.team_id
 LEFT JOIN core.team_match_advanced oa ON oa.season_id = side.season_id AND oa.match_id = side.match_id AND oa.team_id = side.team_id
 LEFT JOIN core.team_match_advanced pa ON pa.season_id = side.season_id AND pa.match_id = side.match_id AND pa.team_id = side.opp_id
-CROSS JOIN LATERAL agg.xpts_v3(o.xg, p.xg) xl
+CROSS JOIN LATERAL agg.match_xpts_v3(side.season_id, side.match_id, side.team_id, side.opp_id, o.xg, p.xg) xl
 -- The match's scoring, one definition with the read API (132, agg.match_scoring: VI-23 stage 8,
 -- FAILURE_MODES §17): own goals from the goal events, penalty attempts from the reconciled shot set.
 LEFT JOIN LATERAL (SELECT ms.* FROM agg.match_scoring ms WHERE ms.season_id = side.season_id AND ms.match_id = side.match_id) sc ON true

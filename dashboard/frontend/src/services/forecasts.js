@@ -3,7 +3,7 @@
  * clubs' strengths gives for a match still to play, and a league replayed to its end.
  */
 import { useResource, json } from "./resources.js";
-import { extraRemaining, lateShare, outcome, remaining, timeline } from "../../../shared/inplay.js";
+import { ctmcOutcome, extraRemaining, lateShare, outcome, remaining, timeline } from "../../../shared/inplay.js";
 import { effectiveLiveMinute, liveRunning } from "./match-live.js";
 
 const none = (error) =>
@@ -147,12 +147,19 @@ export function liveForecast(preMatch, rates, liveData, inplayModel, { now = nul
   const [redsHome, redsAway] = liveRedCounts(liveData);
   const extra = liveData.period === "extra_time";
   let shareVal, lateVal, rhoVal;
+  let useCtmc = false;
+  let ctmcMinute = 0;
+  let ctmcAdded = 0;
   if (liveData.status === "half_time") {
     if (extra) {
       const pauseMinute = Math.max(90, Math.min(105, liveData.minute ?? 105));
       shareVal = extraRemaining(pauseMinute);
       lateVal = shareVal;
       rhoVal = 0;
+    } else if (inplayModel.version === "inplay-v3") {
+      useCtmc = true;
+      ctmcMinute = 45;
+      ctmcAdded = 0;
     } else {
       shareVal = remaining(profile, 45, 0);
       lateVal = lateShare(profile, 45, 0);
@@ -171,6 +178,10 @@ export function liveForecast(preMatch, rates, liveData, inplayModel, { now = nul
       shareVal = extraRemaining(minute);
       lateVal = shareVal;
       rhoVal = 0;
+    } else if (inplayModel.version === "inplay-v3") {
+      useCtmc = true;
+      ctmcMinute = Math.min(90, minute);
+      ctmcAdded = added;
     } else {
       const clampedMin = Math.min(90, minute);
       shareVal = remaining(profile, clampedMin, added);
@@ -178,7 +189,9 @@ export function liveForecast(preMatch, rates, liveData, inplayModel, { now = nul
       rhoVal = inplayModel.rho ?? 0;
     }
   }
-  const [home, draw, away] = outcome(rh, ra, shareVal, sh, sa, redsHome, redsAway, inplayModel, rhoVal, lateVal);
+  const [home, draw, away] = useCtmc
+    ? ctmcOutcome(rh, ra, ctmcMinute, sh, sa, redsHome, redsAway, inplayModel, ctmcAdded)
+    : outcome(rh, ra, shareVal, sh, sa, redsHome, redsAway, inplayModel, rhoVal, lateVal);
   return { home, draw, away, isLive: true };
 }
 

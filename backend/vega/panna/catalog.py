@@ -86,8 +86,11 @@ def normalize_opta_shot_coords(
         and 0.0 <= x <= 100.0
         and 0.0 <= y <= 100.0
     ):
-        out_x = round(x * OPTA_PITCH_X_SCALE, 4)
-        out_y = round(y * OPTA_PITCH_Y_SCALE, 4)
+        # Piecewise box-landmark calibration (xg.opta_to_meters): maps Opta penalty spot x=88.5 -> exact 94.0m (11m).
+        from ..xg import opta_to_meters
+        mx, my = opta_to_meters(x, y)
+        out_x = round(mx, 4)
+        out_y = round(my, 4)
     out_gy = out_gz = None
     if gy is not None and gz is not None and not (gy == 0.0 and gz == 0.0):
         if 0.0 <= gy <= 100.0:

@@ -221,37 +221,67 @@ def statistics():
 
 def refresh(conn, season):
     """Place the season's eligible players (MIN_MINUTES or more, all competitions together,
-    measured on MIN_KNOWN of the statistics kept) on the axes learnt from them; returns the
-    number of players placed. A season with too few eligible players keeps no vector, and a
-    player who is no longer eligible loses his.
+    measured on MIN_KNOWN of the statistics kept) on subspace-separated principal axes
+    (outfield vs goalkeeper, and men vs women whenever each gender cohort reaches MIN_PLAYERS);
+    returns the number of players placed.
 
-    Read, compute, write: no transaction is open while the axes are computed. The base ends
-    a session that stays idle inside a transaction (60 s), and the computation of a full
-    season takes longer than that on the worker."""
+    Read, compute, write: no transaction is open while the axes are computed."""
     keys = statistics()
     columns = ", ".join(f"sum(s.{key}_sum), sum(s.{key}_min)" for key in keys)
     rows = conn.execute(
-        f"""SELECT s.player_id, sum(s.minutes)::integer, bool_and(c.name ~* %(women)s), {columns}
+        f"""SELECT s.player_id, sum(s.minutes)::integer, bool_and(c.name ~* %(women)s),
+              coalesce(bool_or(p.role = 'goalkeeper'), false) AS is_gk, {columns}
             FROM agg.player_season_stats s
             JOIN core.competition_seasons cs ON cs.id = s.competition_season_id
             JOIN core.competitions c ON c.id = cs.competition_id
+            LEFT JOIN agg.player_power p ON p.season_id = s.season_id AND p.player_id = s.player_id
             WHERE s.season_id = %(season)s GROUP BY s.player_id HAVING sum(s.minutes) >= %(minutes)s ORDER BY s.player_id""",
         {"season": season, "minutes": MIN_MINUTES, "women": WOMEN},
     ).fetchall()
-    result = embed([[per90(row[3 + 2 * i], row[4 + 2 * i]) for i in range(len(keys))] for row in rows])
+    matrix = [[per90(row[4 + 2 * i], row[5 + 2 * i]) for i in range(len(keys))] for row in rows]
+    raw_sub = [(bool(row[2]), "goalkeeper" if row[3] else "outfield") for row in rows]
+    counts = {}
+    for key in raw_sub:
+        counts[key] = counts.get(key, 0) + 1
+    # Split (women, subspace) only when both gender cohorts in that subspace reach MIN_PLAYERS;
+    # always keep goalkeeper strictly separate from outfield.
+    sub_split_gender = {}
+    for sub_name in ("outfield", "goalkeeper"):
+        men_n = counts.get((False, sub_name), 0)
+        women_n = counts.get((True, sub_name), 0)
+        sub_split_gender[sub_name] = (men_n >= MIN_PLAYERS and women_n >= MIN_PLAYERS)
+    subspace_keys = [
+        k if sub_split_gender[k[1]] else (None, k[1])
+        for k in raw_sub
+    ]
+    fitted = embed_by_subspace(matrix, subspace_keys)
+    placed = []
+    total_weight = 0
+    weighted_share = 0.0
+    max_kept = 0
+    for (_, sub_name), (idxs, vectors, kept_share, kept) in fitted.items():
+        n_placed = 0
+        for local_i, global_i in enumerate(idxs):
+            vec = vectors[local_i]
+            if vec is not None:
+                row = rows[global_i]
+                placed.append((row[0], row[1], bool(row[2]), sub_name, vec))
+                n_placed += 1
+        if n_placed > 0:
+            total_weight += n_placed
+            weighted_share += n_placed * kept_share
+            max_kept = max(max_kept, len(kept))
     with conn.transaction():
         conn.execute("DELETE FROM agg.player_embeddings WHERE season_id = %s", (season,))
         conn.execute("DELETE FROM agg.embedding_models WHERE season_id = %s", (season,))
-        if result is None:
+        if not placed:
             return 0
-        vectors, kept_share, kept = result
-        placed = [(row, vector) for row, vector in zip(rows, vectors) if vector is not None]
         conn.execute(
             "INSERT INTO agg.embedding_models(season_id, version, players, statistics, variance_kept) VALUES (%s, %s, %s, %s, %s)",
-            (season, MODEL_VERSION, len(placed), len(kept), kept_share),
+            (season, MODEL_VERSION, len(placed), max_kept, weighted_share / total_weight),
         )
         names = ", ".join(f"e{i + 1}" for i in range(DIMENSIONS))
-        with conn.cursor().copy(f"COPY agg.player_embeddings(season_id, player_id, minutes, women, {names}) FROM STDIN") as copy:
-            for (player, minutes, women, *_), vector in placed:
-                copy.write_row((season, player, minutes, bool(women), *vector))
+        with conn.cursor().copy(f"COPY agg.player_embeddings(season_id, player_id, minutes, women, subspace, {names}) FROM STDIN") as copy:
+            for player, minutes, women, sub_name, vector in placed:
+                copy.write_row((season, player, minutes, women, sub_name, *vector))
     return len(placed)

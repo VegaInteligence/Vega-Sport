@@ -134,7 +134,9 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # GH #411 / VI-215 (Phase 2): xG v3 log_distance, xPts v3, zonal PPDA, Opta xMetrics, embedding subspace, keeper Opta backfill, red_pm.
          "207_phase2_rds_models.sql",
          # Codex review fixes (Lot B): Opta CAF_CL prestige, api.club_squad quarantine filter, agg.performance_distribution rebuild.
-         "208_codex_p0_phase1_fixes.sql"]
+         "208_codex_p0_phase1_fixes.sql",
+         # Codex review fixes (Lot C, PR #415): keeper_shot_totals saves+goals_conceded, match_xpts_v3 shot-by-shot, pushdown-safe zonal PPDA & enriched team stats.
+         "209_codex_phase2_wiring.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603

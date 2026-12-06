@@ -395,7 +395,7 @@ async function replacements(read, id, params) {
      ),
      d AS (
        SELECT o.season_id, o.player_key, sqrt(${SQUARES}) AS distance FROM api.player_embedding_vectors o
-       JOIN me ON o.season_id=me.season_id AND o.women=me.women AND o.player_key<>me.player_key
+       JOIN me ON o.season_id=me.season_id AND o.women=me.women AND o.subspace=me.subspace AND o.player_key<>me.player_key
      ),
      m AS MATERIALIZED (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY distance) AS median, count(*)::int AS players FROM d),
      c AS MATERIALIZED (
@@ -1125,7 +1125,7 @@ async function profileAnswer(read, path, params, now = Date.now) {
         `WITH me AS (SELECT * FROM api.player_embedding_vectors
                      WHERE season_id=(SELECT k.season_id FROM api.season_keys k WHERE k.season=$2) AND player_key=api.internal_id('player',$1)),
               d AS (SELECT o.season_id, o.player_key, sqrt(${SQUARES}) AS distance FROM api.player_embedding_vectors o
-                    JOIN me ON o.season_id=me.season_id AND o.women=me.women AND o.player_key<>me.player_key),
+                    JOIN me ON o.season_id=me.season_id AND o.women=me.women AND o.subspace=me.subspace AND o.player_key<>me.player_key),
               m AS (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY distance) AS median, count(*)::int AS players FROM d),
               n AS (SELECT * FROM d ORDER BY distance, player_key LIMIT ${SIMILAR_COUNT})
          SELECT p.player_id, p.name, p.image_url, p.minutes, p.role, p.team_id, p.team, p.score, n.distance, m.median, m.players
