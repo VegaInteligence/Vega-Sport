@@ -169,18 +169,22 @@ class Lot2StaticContractTest(unittest.TestCase):
         )
 
         ci_yml = (REPO / ".github" / "workflows" / "ci.yml").read_text()
-        m = re.search(r"grep -qE '(\^\(test_panna[^']+)'", ci_yml)
-        self.assertIsNotNone(m, "PN-97: ci.yml must contain pyarrow test_panna grep regex")
-        rx = re.compile(m.group(1))
+        self.assertRegex(
+            ci_yml,
+            r"name:\s*PannaData dependencies\s+if:\s*startsWith\(matrix\.part,\s*'panna-'\)\s+run:\s*pip install -r backend/panna/requirements\.txt",
+            "PN-97 / GH #461: ci.yml must install backend/panna/requirements.txt on every panna-* shard",
+        )
+        sys.path.insert(0, str(REPO / "backend/ci"))
+        import changed_suites as _cs
         for mod in (
-            "test_panna_hotfix_pn84_pn85_e2e.Foo",
-            "test_panna_residuals_pn86_pn88_e2e.Foo",
-            "test_panna_tricky_closure_pn89_e2e.Foo",
-            "test_panna_audit_lot2_e2e.Foo",
-            "test_panna_phase4_future.Foo",
-            "test_reep_bridge_e2e.Foo",
+            "test_panna_hotfix_pn84_pn85_e2e",
+            "test_panna_residuals_pn86_pn88_e2e",
+            "test_panna_tricky_closure_pn89_e2e",
+            "test_panna_audit_lot2_e2e",
+            "test_panna_phase4_future",
+            "test_reep_bridge_e2e",
         ):
-            self.assertRegex(mod, rx, f"PN-97: ci.yml pyarrow regex {m.group(1)!r} misses {mod}")
+            self.assertTrue(_cs.is_panna_module(mod), f"PN-97: is_panna_module() misses {mod}")
 
     def test_pn96_r1_ecs_daily_dispatcher_transient_53300_does_not_crash_worker(self):
         """PN-96 R1 P1: transient OperationalError on _scoped_calc_conn() (e.g. 53300) while worker.conn is healthy must back off, not kill WorkerTask."""

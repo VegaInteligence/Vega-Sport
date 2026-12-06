@@ -1,8 +1,10 @@
 name: CI
-# The suites of the backend, the infrastructure templates, the worker image, the read API package and the site's tests
-# and build. A pull request or a branch push runs only the jobs its files can break (job « Changed zones »,
-# backend/ci/changed_suites.py: a site-only change runs no Python, Deploy or API suite; a path no rule knows runs
-# everything); a push to main and a manual run run everything. No secret and no AWS access: deployment is deploy.yml; real-data runs are pilot.yml.
+# The suites of the backend, PannaData/REEP, the infrastructure templates, the worker image, the read API package and
+# the site's tests and build. Pull requests, branch pushes, and non-forced pushes to main run only the jobs their
+# changed files can break (job « Changed zones », backend/ci/changed_suites.py + backend/ci/main_base.py: a site-only
+# change runs no Python, Panna, Deploy or API suite; a path no rule knows runs everything; main pushes diff against
+# the newest verified-green first-parent main ancestor so dropped/failed runs can never be skipped); workflow_dispatch
+# and forced pushes run everything. No secret and no AWS access: deployment is deploy.yml; real-data runs are pilot.yml.
 on:
   # No paths filter: every change is classified by « Changed zones » (a docs/ file a test reads must run it).
   push:
@@ -11,6 +13,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 # A pull request's newer run replaces the older one (its diff is cumulative). Main's runs queue instead: its run in
 # progress always finishes and only the latest merge waits behind it (GitHub drops an older pending run), since merges
 # came faster than a full run and cancelled all eleven of main's runs on 26 Nov 2026. A branch push or a manual run
@@ -31,22 +34,28 @@ jobs:
       image: ${{ steps.zones.outputs.image }}
       package: ${{ steps.zones.outputs.package }}
     steps:
-      # A pull request's tested commit is its merge commit: its first parent is the base it was merged onto.
+      # A pull request's tested commit is its merge commit (first parent = base); a push to main walks up to 50
+      # first-parent commits to diff against the newest verified-green main ancestor (backend/ci/main_base.py).
       - uses: actions/checkout@v7
-        with: {fetch-depth: 2}
-      # The changed files from git (both sides of a rename); a new branch, a forced push, a base git cannot fetch or
-      # an empty list runs everything; a missing or malformed output fails the job.
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 50 || 2 }}
+      # The changed files from git (both sides of a rename); manual runs, forced pushes, a missing verified green
+      # base on main, an unfetchable branch base, or an empty diff run everything; malformed output fails the job.
       - id: zones
         env:
-          FULL: ${{ github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.event.forced == true }}
+          FULL: ${{ github.event_name == 'workflow_dispatch' || github.event.forced == true }}
           EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
           BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           files="$RUNNER_TEMP/changed"
           if [ "$FULL" = true ]; then
             base=
           elif [ "$EVENT" = pull_request ]; then
             base=$(git rev-parse HEAD^1)
+          elif [ "$EVENT" = push ] && [ "$REF" = refs/heads/main ]; then
+            base=$(python3 backend/ci/main_base.py)
           elif [ -n "$BEFORE" ] && [ -n "${BEFORE//0/}" ] && git fetch --no-tags --depth=1 origin "$BEFORE"; then
             base=$BEFORE
           else
@@ -56,18 +65,17 @@ jobs:
             echo "changed files since $base:"; tr '\0' '\n' < "$files" | sed -n '1,100p'
             zones=$(python3 backend/ci/changed_suites.py -z < "$files")
           else
-            echo "every zone (main, manual run, forced or new branch, or no comparable base)"
+            echo "every zone (manual run, forced push, or no verified comparable base)"
             zones=$(python3 backend/ci/changed_suites.py --full)
           fi
           echo "$zones"
-          grep -qE '^suites=\[("(python|deploy|api)",?)*\]$' <<< "$zones"
-          grep -qE '^parts=\[("(python-[0-9]+|deploy-[0-9]+|api-[0-9]+|api)",?)*\]$' <<< "$zones"
+          grep -qE '^suites=\[("(python|panna|deploy|api)",?)*\]$' <<< "$zones"
+          grep -qE '^parts=\[("(python-[0-9]+|panna-[0-9]+|deploy-[0-9]+|api-[0-9]+|api)",?)*\]$' <<< "$zones"
           for flag in site infra image package; do grep -qE "^$flag=(true|false)$" <<< "$zones"; done
           echo "$zones" >> "$GITHUB_OUTPUT"
-  # One entry per part of the suites, side by side (changed_suites.PARTS): python-N (backend/tests but the Deploy's),
-  # deploy-N (the Deploy's end-to-end runs, test_deploy_flow.py: the real deploy.sh, BuildKit, the real migrations,
-  # eighteen minutes in one entry), each balanced by measured time (python_suites.py, durations.json); api (the read
-  # API's and the account API's Node suites).
+  # One entry per part of the suites, side by side (changed_suites.PARTS): python-N (non-Panna, non-Deploy Python
+  # suites), panna-N (PannaData/REEP suites), deploy-N (Deploy end-to-end runs), each balanced by measured time
+  # (python_suites.py, durations.json); api-N (Read API and Account API Node suites).
   suites:
     name: Suites (${{ matrix.part }})
     needs: changes
@@ -115,6 +123,7 @@ jobs:
             backend/requirements.txt
             backend/panna/requirements.txt
       - uses: actions/setup-node@v7
+        if: ${{ !startsWith(matrix.part, 'panna-') }}
         with:
           node-version: '24'
           cache: 'npm'
@@ -122,26 +131,21 @@ jobs:
             backend/api/package-lock.json
             backend/account/package-lock.json
       - run: pip install -r backend/requirements.txt
-      # PannaData's loader (backend/panna) runs outside AWS with pyarrow; only install on python-* shards running panna tests.
+      # PannaData's loader (backend/panna) runs outside AWS with pyarrow; only install on panna-* shards.
       - name: PannaData dependencies
-        if: startsWith(matrix.part, 'python-')
-        run: |
-          if ! python backend/ci/python_suites.py "${{ matrix.part }}" --list | grep -qE '^(test_panna(_s1|data_native_e2e|_phase.*|.*_e2e)?|test_reep.*)\.'; then
-            echo "no panna tests in ${{ matrix.part }}; skipping backend/panna/requirements.txt"
-            exit 0
-          fi
-          pip install -r backend/panna/requirements.txt
+        if: startsWith(matrix.part, 'panna-')
+        run: pip install -r backend/panna/requirements.txt
       - name: Disposable test databases
         run: |
           suite="${{ matrix.part }}"
           suite="${suite%%-*}"
           python backend/ci/test_databases.py --suite "$suite" --part "${{ matrix.part }}" postgresql://postgres:v2-ci-only@127.0.0.1:5432 >> "$GITHUB_ENV"
-      # Before the Python and API suites: Python E2E tests read through read_http.mjs (pg). Deploy suites fake npm.
+      # Before the Python and API suites: Python E2E tests read through read_http.mjs (pg). Deploy and Panna skip npm.
       - name: Read API dependencies
         if: startsWith(matrix.part, 'api') || startsWith(matrix.part, 'python-')
         run: npm ci --prefix backend/api
       - name: Python suites
-        if: startsWith(matrix.part, 'python-') || startsWith(matrix.part, 'deploy-')
+        if: startsWith(matrix.part, 'python-') || startsWith(matrix.part, 'panna-') || startsWith(matrix.part, 'deploy-')
         env:
           # GH171-l reads the server's own log (docker logs) of the service container (FAILURE_MODES_OPTIMISATIONS.md).
           VEGA_V2_PG_CONTAINER: ${{ job.services.postgres.id }}

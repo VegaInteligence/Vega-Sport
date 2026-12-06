@@ -1,3 +1,18 @@
+## CI : isolation frontend/backend, push `main` par zone, suite `panna` et rééquilibrage des shards | 6 décembre 2026 | branche `perf/gh461-ci-zone-isolation`
+
+- **Objectif & issues** : GitHub `VegaInteligence/Vega-Sport#461` · Linear `VI-235` (statut `In Progress`, worktree `Vega-Sport-gh461`, base `origin/main@23291970`).
+  - Éliminer les 12–23 min (14–15 jobs, 55–65 runner-min) sur les PR/merges purement frontend, empêcher les PR backend de lancer `Site tests and build`, et ramener les runs backend de 17–20 min à ~4–5,5 min.
+- **Direction validée par l'utilisateur (2026-12-06)** :
+  1. Isolation bidirectionnelle frontend ↔ backend dans `backend/ci/changed_suites.py` (suppression de la liste blanche `SITE_ONLY` au profit du graphe exact des dépendances `Dockerfile.dockerignore` + imports JS/JSON, `TESTS["site"]` borné à `tests/*.test.mjs` + `tests/support/*.mjs`, garde sur noms nus dans `named_by()`, découplage `MatchNav.jsx` dans `test_image_identity.py` / `test_deploy_flow.py`, exclusion de `durations.json` de `EVERYTHING`).
+  2. `push` sur `main` par zone via `backend/ci/main_base.py` (diff depuis le dernier ancêtre premier-parent `main` vérifié vert GH196-c, repli fail-closed `--full` sur erreur/force-push/`workflow_dispatch`), avec `deploy.yml`/`check_deploy_ci.py` fail-closed.
+  3. Découpage de la suite `panna` (`panna-1..4`, ~67 % du temps Python) hors de `python` (`python-1..3`), ajout des 5 gros modules Panna E2E à `UNIT_BY_METHOD`, et rafraîchissement complet de `durations.json`.
+- **Modes de défaillance** : [ci-zone-isolation-failure-modes.md](docs/audits/2026-12-06/ci-zone-isolation-failure-modes.md) (`FM-CI-1`..`FM-CI-7`).
+- **Validation** ([EVIDENCE.md](docs/audits/2026-12-06/preuves/gh461-ci-zone-isolation/EVIDENCE.md)) : RED baseline (`65 failures`) → GREEN (`157/157` + `27/27` suites CI/deploy/infra/panna-static PASS), 4/4 scénarios E2E du vrai script bash `ci.yml` (`main_base.py` + `changed_suites.py`) PASS, replay CLI des 10 derniers PRs/pushs vérifié, équilibrage 477/477 unités (`python-1..3` 183s, `panna-1..4` 280s, `deploy-1..4` 227s, `api-1..2` 116s, `max/mean = 1.000`).
+- **Prochaine action** : commiter, pousser `perf/gh461-ci-zone-isolation`, ouvrir la PR (`Fixes #461`) et vérifier l'exécution complète de la CI GitHub (17 jobs).
+
+
+---
+
 # WORKLOG — GH #443 / VI-228 : hydratation de `/competitions`, `/nations` et `/power-ranking` (React #418)
 
 - **Goal** : éliminer les erreurs d'hydratation React #418 sur les routes statiques `/competitions`, `/nations` et `/power-ranking` dans Chromium, WebKit et toutes les langues.

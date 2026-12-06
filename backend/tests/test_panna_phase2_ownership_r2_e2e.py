@@ -3297,13 +3297,17 @@ class PannaPhase2OwnershipR2E2ETest(unittest.TestCase):
         finally:
             self.db.execute("DROP TABLE IF EXISTS core.r4_hist_null CASCADE")
 
-        # --- Fable P2: CI pyarrow install regex covers Phase 2 test modules ---
+        # --- Fable P2 / GH #461: dedicated panna-* CI shards install pyarrow for all Phase 2 & PannaData modules ---
         ci_text = (ROOT.parent / ".github" / "workflows" / "ci.yml").read_text()
-        m_re = re.search(r"python_suites\.py[^\n]*grep -qE '([^']+)'", ci_text)
-        self.assertIsNotNone(m_re, "CI pyarrow install grep regex must exist")
-        pat = re.compile(m_re.group(1))
-        for suite in ("test_panna_phase2_ownership_r2_e2e.py", "test_panna_phase2_reconcile_r2_e2e.py", "test_pannadata_native_e2e.py", "test_panna_s1.py"):
-            self.assertIsNotNone(pat.search(suite), f"Fable P2: CI pyarrow regex {m_re.group(1)!r} MUST match {suite}")
+        self.assertRegex(
+            ci_text,
+            r"name:\s*PannaData dependencies\s+if:\s*startsWith\(matrix\.part,\s*'panna-'\)\s+run:\s*pip install -r backend/panna/requirements\.txt",
+            "CI must install backend/panna/requirements.txt on every panna-* shard",
+        )
+        sys.path.insert(0, str(ROOT / "ci"))
+        import changed_suites as _cs
+        for suite in ("test_panna_phase2_ownership_r2_e2e", "test_panna_phase2_reconcile_r2_e2e", "test_pannadata_native_e2e", "test_panna_s1"):
+            self.assertTrue(_cs.is_panna_module(suite), f"Fable P2: {suite} MUST route to panna-* shards with pyarrow")
 
     # ==================================================================
     # ROUND 5 ADVERSARIAL E2E REGRESSIONS (Written FIRST per AGENTS.md)

@@ -34,6 +34,9 @@ class ImageIdentityTest(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = Path(tempfile.mkdtemp(prefix="vega-identity-"))
         cls.base = copy_tree(cls.tmp / "base")
+        probe = cls.base / "dashboard/frontend/src/components/_ci_ignored_probe.jsx"
+        probe.parent.mkdir(parents=True, exist_ok=True)
+        probe.write_text("export default null;\n")
         cls.reference = cls.identity(cls.base)
 
     @classmethod
@@ -58,6 +61,9 @@ class ImageIdentityTest(unittest.TestCase):
         # Another export of the same files: other paths, other modification times.
         time.sleep(1.1)
         again = copy_tree(self.tmp / "again")
+        again_probe = again / "dashboard/frontend/src/components/_ci_ignored_probe.jsx"
+        again_probe.parent.mkdir(parents=True, exist_ok=True)
+        again_probe.write_text("export default null;\n")
         for path in again.rglob("*"):
             if path.is_file():
                 os.utime(path, (1_000_000_000, 1_000_000_000))
@@ -70,7 +76,7 @@ class ImageIdentityTest(unittest.TestCase):
         self.assertIn("backend/vega/migrate.py", paths)
         self.assertIn("dashboard/frontend/src/services/format.js", paths)
         self.assertIn("backend/account/sql/001_accounts.sql", paths)
-        self.assertNotIn("dashboard/frontend/src/components/MatchNav.jsx", paths)
+        self.assertNotIn("dashboard/frontend/src/components/_ci_ignored_probe.jsx", paths)
         # GH137R-w: the read API is the Lambda's, nothing of it is the worker's.
         self.assertFalse([p for p in paths if p.startswith(("backend/api/", "backend/tests/", "infra/"))], "only what the image copies")
         self.assertNotIn("dashboard/shared/player-profile.js", paths)
@@ -78,7 +84,7 @@ class ImageIdentityTest(unittest.TestCase):
     def test_GH158_a_a_file_the_image_does_not_copy_changes_nothing(self):
         # GH137R-w: a change to the read API alone (its handler, its lock file, a shared module only it imports)
         # leaves the worker and the backfill running.
-        for rel in ("dashboard/frontend/src/components/MatchNav.jsx", "backend/api/src/handler.mjs", "backend/api/package-lock.json",
+        for rel in ("dashboard/frontend/src/components/_ci_ignored_probe.jsx", "backend/api/src/handler.mjs", "backend/api/package-lock.json",
                     "backend/api/test/context.mjs", "dashboard/shared/player-profile.js", "infra/aws/api.yaml",
                     "backend/tests/test_roles.py"):
             with self.subTest(rel=rel):

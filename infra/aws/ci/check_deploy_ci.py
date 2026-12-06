@@ -19,7 +19,8 @@ import subprocess
 import sys
 
 WORKFLOW = ".github/workflows/ci.yml"
-# On main both run every suite (ci.yml); a pull request's run runs its zones only and never counts.
+# On main, push runs every zone changed since the newest verified-green main ancestor (backend/ci/main_base.py)
+# and workflow_dispatch runs --full; a pull request's run only checks its PR diff and never counts.
 EVENTS = ("push", "workflow_dispatch")
 MAIN = "refs/heads/main"
 SHA = re.compile(r"[0-9a-f]{40}")

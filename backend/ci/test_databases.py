@@ -88,8 +88,8 @@ DEPLOY_KEYS = frozenset({"VEGA_V2_DEPLOY_FLOW_TEST_DSN"})
 PYTHON_KEYS = frozenset(SUITES) - API_KEYS - DEPLOY_KEYS
 
 
-def _python_part_keys(part):
-    """Return the subset of PYTHON_KEYS referenced by the test modules assigned to `part` (python-N)."""
+def _part_keys(part):
+    """Return the subset of PYTHON_KEYS referenced by the test modules assigned to `part` (python-N, panna-N, or whole group)."""
     for path in (TESTS, HERE.parents[0], HERE):
         if str(path) not in sys.path:
             sys.path.insert(0, str(path))
@@ -98,6 +98,8 @@ def _python_part_keys(part):
     modules = {t.id().split(".", 1)[0] for t in python_suites.tests(python_suites.part(part))}
     found = set()
     for mod in modules:
+        if mod == "test_ci_zones":
+            continue
         path = TESTS / f"{mod}.py"
         if not path.is_file():
             # Fail safe: create every Python test DB if a discovered module cannot be inspected.
@@ -107,7 +109,7 @@ def _python_part_keys(part):
 
 
 def selected(suite="all", part=None):
-    """The subset of SUITES needed by `suite` (`all`, `python`, `deploy`, `api`) and optional matrix `part`."""
+    """The subset of SUITES needed by `suite` (`all`, `python`, `panna`, `deploy`, `api`) and optional matrix `part`."""
     if part:
         if part == "api-1" or part == "api":
             return {k: v for k, v in SUITES.items() if k in API_KEYS}
@@ -115,14 +117,17 @@ def selected(suite="all", part=None):
             return {"VEGA_V2_API_NODE_TEST_DSN": SUITES["VEGA_V2_API_NODE_TEST_DSN"]}
         if part.startswith("deploy-"):
             return {k: v for k, v in SUITES.items() if k in DEPLOY_KEYS}
-        if part.startswith("python-"):
-            keys = _python_part_keys(part)
+        if part.startswith(("python-", "panna-")):
+            keys = _part_keys(part)
             return {k: v for k, v in SUITES.items() if k in keys}
     if suite == "all":
         return dict(SUITES)
+    if suite == "panna":
+        keys = _part_keys("panna")
+        return {k: v for k, v in SUITES.items() if k in keys}
     keys = {"api": API_KEYS, "deploy": DEPLOY_KEYS, "python": PYTHON_KEYS}.get(suite)
     if keys is None:
-        raise SystemExit(f"unknown suite {suite!r}; expected all, python, deploy or api")
+        raise SystemExit(f"unknown suite {suite!r}; expected all, python, panna, deploy or api")
     return {k: v for k, v in SUITES.items() if k in keys}
 
 
@@ -155,5 +160,5 @@ if __name__ == "__main__":
             pos.append(args[i])
             i += 1
     if len(pos) != 1:
-        raise SystemExit("usage: test_databases.py [--suite all|python|deploy|api] [--part <part>] <postgres-base-url>")
+        raise SystemExit("usage: test_databases.py [--suite all|python|panna|deploy|api] [--part <part>] <postgres-base-url>")
     main(pos[0], suite, part=part)
