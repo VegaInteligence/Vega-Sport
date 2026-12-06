@@ -136,7 +136,9 @@ ADDED = ["155_player_grade_status.sql", "156_team_side_corrections.sql", "157_pa
          # Codex review fixes (Lot B): Opta CAF_CL prestige, api.club_squad quarantine filter, agg.performance_distribution rebuild.
          "208_codex_p0_phase1_fixes.sql",
          # Codex review fixes (Lot C, PR #415): keeper_shot_totals saves+goals_conceded, match_xpts_v3 shot-by-shot, pushdown-safe zonal PPDA & enriched team stats.
-         "209_codex_phase2_wiring.sql"]
+         "209_codex_phase2_wiring.sql",
+         # GH #429 / VI-221: audit secondary refinements (agg.player_block_cov, Opta home_importance_v2 prestige, exact 33.3/66.7 thirds + Opta profile fallbacks).
+         "210_audit_secondary_refinements.sql"]
 # SportScore editions: A, a rank shared at different points (a version already kept); B, rank 5 in a table of two (no
 # version yet); C, a table that holds (its version kept).
 A, B, C = 9601, 9602, 9603

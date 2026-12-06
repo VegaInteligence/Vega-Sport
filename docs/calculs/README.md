@@ -2,7 +2,7 @@
 
 Ce dossier explique, formule par formule, comment le site calcule ce qu'il affiche : xG, xA, xGOT, points attendus (xPts), probabilités de victoire, centiles, indices Vega, similarités, classements, sélections éditoriales de l'accueil.
 
-Il décrit le code tel qu'il est au 9 novembre 2026, et les corrections de l'audit des calculs du 16 novembre 2026 faites le 17 novembre (section 9). Chaque page renvoie aux fichiers et aux fonctions concernés ; si le code change, le code fait foi.
+Il décrit le code tel qu'il est mis à jour après l'audit complet des calculs de décembre 2026 (bascule Score Vega v10 / Trophée Saison v2, modèles Phase 2 RDS : xG calibré, xPts tir par tir avec repli rebonds, attaque/défense bivariée, CTMC temps réel, embeddings par sous-espace gardien/champ, PPDA zonal et repli Opta `core.match_actions` pour zones/passes/mi-temps). Chaque page renvoie aux fichiers et aux fonctions concernés ; si le code change, le code fait foi.
 
 ## Ce que Vega calcule, et ce qu'il ne calcule pas
 
