@@ -32,12 +32,20 @@ html[data-theme="light"] {
   padding: 22px 24px 18px;
   border-radius: 22px;
   background:
-    radial-gradient(90% 140% at 0% 0%, color-mix(in srgb, var(--team-tint) 30%, transparent), transparent 62%),
+    radial-gradient(
+      90% 140% at 0% 0%,
+      color-mix(in srgb, var(--team-tint) 30%, transparent),
+      transparent 62%
+    ),
     var(--veil);
 }
 :root[data-theme="light"] .team-page .team-hero {
   background:
-    radial-gradient(90% 140% at 0% 0%, color-mix(in srgb, var(--team-tint) 16%, transparent), transparent 62%),
+    radial-gradient(
+      90% 140% at 0% 0%,
+      color-mix(in srgb, var(--team-tint) 16%, transparent),
+      transparent 62%
+    ),
     var(--veil);
 }
 /* The name never gives way to the bar: when both do not fit on one line (a long name, a laptop's width), the bar
@@ -116,12 +124,26 @@ html[data-theme="light"] {
   justify-content: flex-end;
   gap: 8px;
 }
+/* The actions' wrapper (TeamHero.jsx) adds no box: its buttons sit in the bar as before. On a phone they move
+   to the top bar (TopBarActions.jsx). */
+:root .team-page .team-hero-actions {
+  display: contents;
+}
 :root .team-page .team-hero-track > .settings-picker {
   width: auto;
   min-width: 0;
 }
-:root .team-page .team-hero-track .home-settings-segment + .home-settings-segment,
-:root .team-page .team-hero-track > .settings-picker + .settings-picker .home-settings-segment {
+:root
+  .team-page
+  .team-hero-track
+  .home-settings-segment
+  + .home-settings-segment,
+:root
+  .team-page
+  .team-hero-track
+  > .settings-picker
+  + .settings-picker
+  .home-settings-segment {
   box-shadow: -1px 0 0 var(--pill-quiet);
 }
 :root .team-page .team-hero-bar .research-bookmark,

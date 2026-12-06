@@ -196,6 +196,8 @@ test("CF-5: ClubHero never substitutes tactical self.vegaIndex under Force Club 
       __esModule: true,
       default: ({ figures }) => h("dl", null, figures.map((f) => h("div", { key: f.key, "data-fig": f.key }, h("dt", null, f.label), h("dd", null, f.value), f.note && h("small", null, f.note)))),
     },
+    // The page's actions drawn in the phone's top bar (GH #422): nothing on the server.
+    "./TopBarDetailActions.jsx": { __esModule: true, default: () => null },
     "./PlayerScoutCharts.jsx": { PercentilePizza: () => null },
     "../services/club-scout.js": { FAMILIES: {}, METRICS: {}, PERFORMANCE_KEYS: [], PHASES: [], opponentEloStrength: () => null, opponentStrength: () => null, useEuropeLevels: () => ({}), usePreviousSeasonRows: () => ({}) },
     "./ClubScoutUI.jsx": { Card: () => null, Crest: () => null, FormStrip: () => null, GameState: () => null, GoalPeriods: () => null, Info: () => null, Kpis: () => null, LeaguePlot: () => null, LeagueTable: () => null, mixedReferential: () => false, MatchRowLink: () => null, MatchRows: () => null, MetricTable: () => null, PhaseBars: () => null, ShotPair: () => null, SituationTable: () => null, SquadTable: () => null, StyleSpectrum: () => null, XgTrend: () => null, clubStyles: {}, dateShort: () => "", fmtNum: (v) => String(v), ordinal: (n) => `${n}e`, styleTags: () => [] },

@@ -219,6 +219,8 @@ const tabStubs = {
   "../services/power-ranking.js": { useClubRanking: () => ({ status: "idle", value: null }) },
   "./ClubInformation.jsx": { __esModule: true, default: () => null },
   "./TeamHero.jsx": { __esModule: true, default: () => null },
+  // The page's actions drawn in the phone's top bar (GH #422): nothing on the server.
+  "./TopBarDetailActions.jsx": { __esModule: true, default: () => null },
   "./PlayerScoutCharts.jsx": { PercentilePizza: () => null },
   // Today's service: an opponent of the reference without a measured centile still comes back.
   "../services/club-scout.js": { FAMILIES: {}, METRICS: {}, PERFORMANCE_KEYS: [], PHASES: [], formatMetric: () => "",

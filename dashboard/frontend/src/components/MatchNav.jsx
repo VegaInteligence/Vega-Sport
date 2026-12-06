@@ -16,7 +16,10 @@ import { useSearchParams } from "next/navigation";
 import { useFootballData } from "../hooks/FootballContext.jsx";
 import useLiveScores from "../hooks/useLiveScores.js";
 import { useResource } from "../services/resources.js";
-import { isLiveWindow, isProvisionalFallbackWindow } from "../services/live-client.js";
+import {
+  isLiveWindow,
+  isProvisionalFallbackWindow,
+} from "../services/live-client.js";
 import { liveTickState } from "../services/match-live.js";
 import {
   PUBLICATION_UNAVAILABLE,
@@ -47,7 +50,9 @@ const instant = (m) => {
   return Number.isFinite(value) ? new Date(value) : null;
 };
 const finished = (m) =>
-  ["finished", "abandoned", "awarded", "canceled", "postponed"].includes(m.status);
+  ["finished", "abandoned", "awarded", "canceled", "postponed"].includes(
+    m.status,
+  );
 const played = (m) =>
   m.status !== "not_started" && m.home.score != null && m.away.score != null;
 /** « 2 – 1 », or the kick-off time of a match to come. */
@@ -142,25 +147,36 @@ function Tile({ match, group, current, href, liveData = null, now = null }) {
   // INSIDE the live window (never paint a permanent red live dot on stuck core in_play past 4.5 h without feed).
   const hasFeedLive = Boolean(liveData && liveData.status !== "scheduled");
   const hasProvisionalTerminal = Boolean(
-    liveData && (liveData.status === "finished" || liveData.status === "abandoned"),
+    liveData &&
+    (liveData.status === "finished" || liveData.status === "abandoned"),
   );
   // Outside the 4.5 h window, retain terminal provisional entries or the active match's authoritative currentLive,
   // never letting a stale nonterminal batch entry revive a neighbour tile past cutoff (Astra #3).
   const showLive =
-    !isFinished && (inWindow ? hasFeedLive || match.status === "in_play" : hasProvisionalTerminal || (current && hasFeedLive));
-  const offLabel = (!coreScore || match.status === "suspended") && !showLive ? offStatusLabel(match, t) : null;
+    !isFinished &&
+    (inWindow
+      ? hasFeedLive || match.status === "in_play"
+      : hasProvisionalTerminal || (current && hasFeedLive));
+  const offLabel =
+    (!coreScore || match.status === "suspended") && !showLive
+      ? offStatusLabel(match, t)
+      : null;
   const tick = showLive
     ? liveTickState(liveData, { isLive: true, kickoffText: "", t, now })
     : null;
   const hasLiveScore = Boolean(tick?.scores);
   const showScore = coreScore || hasLiveScore;
-  const sideScore = (side, idx) => (hasLiveScore ? tick.scores[idx] : coreScore ? side.score : null);
-  const penSuffix = tick?.penalties ? ` (${tick.penalties[0]}–${tick.penalties[1]} ${t("common.penaltiesShort")})` : "";
-  const tileAriaLabel = showLive && tick
-    ? `${match.home.name} ${hasLiveScore ? `${tick.scores[0]}–${tick.scores[1]}${penSuffix}` : td("match.vsWord")} ${match.away.name}, ${tick.clock}`
-    : offLabel
-      ? `${match.home.name} ${coreScore ? `${match.home.score}–${match.away.score}` : td("match.vsWord")} ${match.away.name}, ${offLabel}`
-      : describe(match, td, locale);
+  const sideScore = (side, idx) =>
+    hasLiveScore ? tick.scores[idx] : coreScore ? side.score : null;
+  const penSuffix = tick?.penalties
+    ? ` (${tick.penalties[0]}–${tick.penalties[1]} ${t("common.penaltiesShort")})`
+    : "";
+  const tileAriaLabel =
+    showLive && tick
+      ? `${match.home.name} ${hasLiveScore ? `${tick.scores[0]}–${tick.scores[1]}${penSuffix}` : td("match.vsWord")} ${match.away.name}, ${tick.clock}`
+      : offLabel
+        ? `${match.home.name} ${coreScore ? `${match.home.score}–${match.away.score}` : td("match.vsWord")} ${match.away.name}, ${offLabel}`
+        : describe(match, td, locale);
   const tag = roundTag(group, t, td, locale);
   const sep = tag ? " · " : "";
   return (
@@ -218,35 +234,57 @@ function Tile({ match, group, current, href, liveData = null, now = null }) {
 
 /** A match's score, its kick-off time, or « à venir » while its time is not set. */
 const middle = (m, td, locale, timeZone = "Europe/Paris") =>
-  played(m) || (instant(m) && m.timeUtc) ? result(m, locale, timeZone) : td("match.upcomingLower");
+  played(m) || (instant(m) && m.timeUtc)
+    ? result(m, locale, timeZone)
+    : td("match.upcomingLower");
 
-function Row({ match, current, href, onPick, showDay = false, liveData = null, now = null }) {
+function Row({
+  match,
+  current,
+  href,
+  onPick,
+  showDay = false,
+  liveData = null,
+  now = null,
+}) {
   const { t, td, locale } = useI18n();
   const timeZone = useVisitorTimeZone();
   const isFinished = finished(match);
   const inWindow = now != null ? isLiveWindow(match, now) : true;
   const hasFeedLive = Boolean(liveData && liveData.status !== "scheduled");
   const hasProvisionalTerminal = Boolean(
-    liveData && (liveData.status === "finished" || liveData.status === "abandoned"),
+    liveData &&
+    (liveData.status === "finished" || liveData.status === "abandoned"),
   );
   // Outside the 4.5 h window, retain terminal provisional entries or the active match's authoritative currentLive,
   // never letting a stale nonterminal batch entry revive a neighbour tile past cutoff (Astra #3).
   const showLive =
-    !isFinished && (inWindow ? hasFeedLive || match.status === "in_play" : hasProvisionalTerminal || (current && hasFeedLive));
-  const offLabel = (!played(match) || match.status === "suspended") && !showLive ? offStatusLabel(match, t) : null;
-  const tick = showLive ? liveTickState(liveData, { isLive: true, kickoffText: "", t, now }) : null;
+    !isFinished &&
+    (inWindow
+      ? hasFeedLive || match.status === "in_play"
+      : hasProvisionalTerminal || (current && hasFeedLive));
+  const offLabel =
+    (!played(match) || match.status === "suspended") && !showLive
+      ? offStatusLabel(match, t)
+      : null;
+  const tick = showLive
+    ? liveTickState(liveData, { isLive: true, kickoffText: "", t, now })
+    : null;
   const hasLiveScore = Boolean(tick?.scores);
-  const rowPenSuffix = tick?.penalties ? ` (${tick.penalties[0]}–${tick.penalties[1]} ${t("common.penaltiesShort")})` : "";
+  const rowPenSuffix = tick?.penalties
+    ? ` (${tick.penalties[0]}–${tick.penalties[1]} ${t("common.penaltiesShort")})`
+    : "";
   const rowScoreText = hasLiveScore
     ? `${number(tick.scores[0])} – ${number(tick.scores[1])}${rowPenSuffix}`
     : match.status === "suspended" && played(match)
       ? `${result(match, locale, timeZone)} · ${offLabel || tick?.clock || t("calendar.suspended")}`
       : null;
-  const rowAriaLabel = showLive && tick
-    ? `${match.home.name} ${hasLiveScore ? `${tick.scores[0]}–${tick.scores[1]}${rowPenSuffix}` : td("match.vsWord")} ${match.away.name}, ${tick.clock}`
-    : offLabel
-      ? `${match.home.name} ${played(match) ? `${match.home.score}–${match.away.score}` : td("match.vsWord")} ${match.away.name}, ${offLabel}`
-      : describe(match, td, locale, timeZone);
+  const rowAriaLabel =
+    showLive && tick
+      ? `${match.home.name} ${hasLiveScore ? `${tick.scores[0]}–${tick.scores[1]}${rowPenSuffix}` : td("match.vsWord")} ${match.away.name}, ${tick.clock}`
+      : offLabel
+        ? `${match.home.name} ${played(match) ? `${match.home.score}–${match.away.score}` : td("match.vsWord")} ${match.away.name}, ${offLabel}`
+        : describe(match, td, locale, timeZone);
   return (
     <li>
       <Link
@@ -258,13 +296,18 @@ function Row({ match, current, href, onPick, showDay = false, liveData = null, n
         onClick={onPick}
         data-day={showDay || undefined}
       >
-        {showDay && <span className={s.rowDay}>{day(match, locale, timeZone)}</span>}
+        {showDay && (
+          <span className={s.rowDay}>{day(match, locale, timeZone)}</span>
+        )}
         <span className={`${s.rowTeam} ${s.rowHome}`}>
           <span>{match.home.name}</span>
           <ClubCrest club={match.home} size={20} />
         </span>
         <strong className={played(match) || hasLiveScore ? s.score : s.kickoff}>
-          {rowScoreText || (showLive && tick?.clock ? tick.clock : offLabel || middle(match, td, locale, timeZone))}
+          {rowScoreText ||
+            (showLive && tick?.clock
+              ? tick.clock
+              : offLabel || middle(match, td, locale, timeZone))}
         </strong>
         <span className={s.rowTeam}>
           <ClubCrest club={match.away} size={20} />
@@ -276,7 +319,14 @@ function Row({ match, current, href, onPick, showDay = false, liveData = null, n
 }
 
 /** A round's matches under the day they are played. */
-function Days({ matches, current, href, onPick, liveByMatch = null, now = null }) {
+function Days({
+  matches,
+  current,
+  href,
+  onPick,
+  liveByMatch = null,
+  now = null,
+}) {
   const { td, locale } = useI18n();
   const timeZone = useVisitorTimeZone();
   const days = [];
@@ -317,7 +367,17 @@ const complete = (g) => g.matches.every(played);
 /** Rounds per row of the numbered grid on a computer: one row up to 19, else rows as even as can be (17 + 17 for 34). */
 const perRow = (n) => Math.ceil(n / Math.ceil(n / 19));
 
-function Picker({ title, logo, groups, current, currentGroup, href, onClose, liveByMatch = null, now = null }) {
+function Picker({
+  title,
+  logo,
+  groups,
+  current,
+  currentGroup,
+  href,
+  onClose,
+  liveByMatch = null,
+  now = null,
+}) {
   const { td, locale } = useI18n();
   const [selected, setSelected] = useState(currentGroup.key);
   const [query, setQuery] = useState("");
@@ -556,7 +616,14 @@ function Thread({ tiles, position, current, href, liveByMatch, now }) {
 }
 
 /** The head of the match page: `back` (the way back), `logo` (the competition's), `actions` (report, bookmark). */
-export default function MatchHead({ match, competition, back, logo, actions, currentLive = null }) {
+export default function MatchHead({
+  match,
+  competition,
+  back,
+  logo,
+  actions,
+  currentLive = null,
+}) {
   const f = useFootballData();
   const { t, td, locale } = useI18n();
   const league = match.leagueId || competition?.id || "";
@@ -579,10 +646,10 @@ export default function MatchHead({ match, competition, back, logo, actions, cur
   }, [resource.value, pubVersion]);
   const needsRecovery = Boolean(
     league &&
-      season &&
-      !resource.value &&
-      resource.error === PUBLICATION_UNAVAILABLE &&
-      !isExplicitPublication(pubVersion),
+    season &&
+    !resource.value &&
+    resource.error === PUBLICATION_UNAVAILABLE &&
+    !isExplicitPublication(pubVersion),
   );
   useEffect(() => {
     if (!needsRecovery) return;
@@ -595,7 +662,10 @@ export default function MatchHead({ match, competition, back, logo, actions, cur
         })
         .catch(() => {
           if (!ac.signal.aborted && retriesLeft > 0) {
-            retryTimer = window.setTimeout(() => attempt(retriesLeft - 1), 2_000);
+            retryTimer = window.setTimeout(
+              () => attempt(retriesLeft - 1),
+              2_000,
+            );
           }
         });
     };
@@ -618,8 +688,12 @@ export default function MatchHead({ match, competition, back, logo, actions, cur
         if (m.id !== match.id) return m;
         const nextStatus = match.status || m.status;
         // Preserve explicit null score corrections (e.g. canceled match clearing cached 1–1; Astra #2).
-        const nextHomeScore = Object.hasOwn(match.home || {}, "score") ? match.home.score : m.home.score;
-        const nextAwayScore = Object.hasOwn(match.away || {}, "score") ? match.away.score : m.away.score;
+        const nextHomeScore = Object.hasOwn(match.home || {}, "score")
+          ? match.home.score
+          : m.home.score;
+        const nextAwayScore = Object.hasOwn(match.away || {}, "score")
+          ? match.away.score
+          : m.away.score;
         if (
           m.status === nextStatus &&
           m.home.score === nextHomeScore &&
@@ -652,7 +726,9 @@ export default function MatchHead({ match, competition, back, logo, actions, cur
         .filter(
           (m) =>
             !finished(m) &&
-            (m.status === "in_play" || isLiveWindow(m, now) || isProvisionalFallbackWindow(m, now)),
+            (m.status === "in_play" ||
+              isLiveWindow(m, now) ||
+              isProvisionalFallbackWindow(m, now)),
         )
         .map((m) => m.id),
     [allMatches, now],
@@ -686,13 +762,17 @@ export default function MatchHead({ match, competition, back, logo, actions, cur
   const liveByMatch = useMemo(() => {
     if (!currentLive || currentLive.match !== match.id) return liveScores;
     const batch = liveScores[match.id];
-    const batchGen = Number.isFinite(batch?.generation) ? batch.generation : null;
-    const curGen = Number.isFinite(currentLive?.generation) ? currentLive.generation : null;
+    const batchGen = Number.isFinite(batch?.generation)
+      ? batch.generation
+      : null;
+    const curGen = Number.isFinite(currentLive?.generation)
+      ? currentLive.generation
+      : null;
     const batchNewer = Boolean(
       batch &&
-        (batchGen !== null && curGen !== null && batchGen !== curGen
-          ? batchGen > curGen
-          : (batch.revision ?? 0) > (currentLive.revision ?? 0)),
+      (batchGen !== null && curGen !== null && batchGen !== curGen
+        ? batchGen > curGen
+        : (batch.revision ?? 0) > (currentLive.revision ?? 0)),
     );
     return { ...liveScores, [match.id]: batchNewer ? batch : currentLive };
   }, [liveScores, currentLive, match.id]);
@@ -716,8 +796,7 @@ export default function MatchHead({ match, competition, back, logo, actions, cur
       )}
     </>
   );
-  const loading =
-    Boolean(league && season) && resource.loading && !navData;
+  const loading = Boolean(league && season) && resource.loading && !navData;
   return (
     <div className="match-head">
       <div className={s.top}>
@@ -738,7 +817,7 @@ export default function MatchHead({ match, competition, back, logo, actions, cur
             <span className={`${s.center} ${s.centerStatic}`}>{label}</span>
           )}
         </div>
-        <div className={s.actions}>{actions}</div>
+        <div className={`${s.actions} match-head-actions`}>{actions}</div>
       </div>
       {loading && (
         <div className={s.threadLoading} data-loading aria-hidden="true" />

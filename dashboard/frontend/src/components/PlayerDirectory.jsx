@@ -1,12 +1,24 @@
 import Link from "next/link";
 import React, { lazy, Suspense, useMemo, useState } from "react";
 import { useSearchParams } from "next/navigation";
-import { useFootballData, useFootballFilters } from "../hooks/FootballContext.jsx";
+import {
+  useFootballData,
+  useFootballFilters,
+} from "../hooks/FootballContext.jsx";
 import { useResearch } from "../hooks/ResearchContext.jsx";
 import { playerSelection } from "../services/research-storage.js";
 import { SCOUT_METRICS } from "../services/scouting.js";
 import { number } from "../services/format.js";
-import { Card, Empty, Media, Pager, Grade, MatchGrade, Segments, Skeleton } from "./UI.jsx";
+import {
+  Card,
+  Empty,
+  Media,
+  Pager,
+  Grade,
+  MatchGrade,
+  Segments,
+  Skeleton,
+} from "./UI.jsx";
 import SelectPill from "./SelectPill.jsx";
 import { FORM_FILTERS, formFilter } from "../services/player-form.js";
 const PlayerFormTrends = lazy(() => import("./PlayerFormTrends.jsx"));
@@ -63,15 +75,25 @@ export default function PlayerDirectory({
       url.searchParams.delete("playersView");
     window.history.replaceState(null, "", url.pathname + url.search);
   };
+  const activeSortMetric =
+    sort?.key &&
+    sort.key !== "name" &&
+    (LABEL_KEYS[sort.key] || SCOUT_METRICS[sort.key])
+      ? sort.key
+      : "";
   const columns = [
     ...new Set([
       ...(PLAYER_RANKINGS[ranking]?.columns || []),
       ...r.data.settings.columns,
+      ...(activeSortMetric ? [activeSortMetric] : []),
     ]),
   ];
+  const phoneMetric = activeSortMetric || columns[0] || "";
   const fields = columns.map((key) => [
     key,
-    LABEL_KEYS[key] ? t(LABEL_KEYS[key]) : localizeMetricLabel(key, t, SCOUT_METRICS[key]?.label),
+    LABEL_KEYS[key]
+      ? t(LABEL_KEYS[key])
+      : localizeMetricLabel(key, t, SCOUT_METRICS[key]?.label),
   ]);
   const total = pagination?.total ?? rows.length,
     pages = pagination?.pages ?? Math.max(1, Math.ceil(rows.length / 20)),
@@ -102,7 +124,12 @@ export default function PlayerDirectory({
                   { value: "", label: t("nav.allPlayers") },
                   ...Object.entries(PLAYER_RANKINGS).map(([key, value]) => ({
                     value: key,
-                    label: translatedKey(t, "players.ranking", key, value.label),
+                    label: translatedKey(
+                      t,
+                      "players.ranking",
+                      key,
+                      value.label,
+                    ),
                   })),
                 ]}
                 onChange={onRanking}
@@ -119,7 +146,11 @@ export default function PlayerDirectory({
               ["per90", t("players.basisPer90")],
             ]}
           />
-          <div role="group" aria-label={t("common.form")} className="player-form-filter">
+          <div
+            role="group"
+            aria-label={t("common.form")}
+            className="player-form-filter"
+          >
             <span className="player-form-filter-label" aria-hidden="true">
               {t("common.form")}
             </span>
@@ -162,45 +193,54 @@ export default function PlayerDirectory({
                 <th scope="col">
                   <span className="sr-only">{t("players.compareAndSave")}</span>
                 </th>
-                {[["name", t("home.colPlayer")], ...fields].map(([key, label]) => (
-                  <th
-                    key={key}
-                    scope="col"
-                    aria-sort={
-                      sort.key === key
-                        ? sort.direction === "asc"
-                          ? "ascending"
-                          : "descending"
-                        : "none"
-                    }
-                  >
-                    <button
-                      onClick={() =>
-                        onSort({
-                          key,
-                          direction:
-                            sort.key === key
-                              ? sort.direction === "desc"
-                                ? "asc"
-                                : "desc"
-                              : key === "name"
-                                ? "asc"
-                                : "desc",
-                        })
+                {[["name", t("home.colPlayer")], ...fields].map(
+                  ([key, label]) => (
+                    <th
+                      key={key}
+                      scope="col"
+                      data-phone-col={
+                        key === "name"
+                          ? "player"
+                          : key === phoneMetric
+                            ? "metric"
+                            : undefined
+                      }
+                      aria-sort={
+                        sort.key === key
+                          ? sort.direction === "asc"
+                            ? "ascending"
+                            : "descending"
+                          : "none"
                       }
                     >
-                      {label}
-                      <span className="sort-indicator" aria-hidden="true">
-                        {sort.key === key
-                          ? sort.direction === "asc"
-                            ? "↑"
-                            : "↓"
-                          : "↕"}
-                      </span>
-                    </button>
-                    {SCOUT_METRICS[key] && <MetricInfo metric={key} />}
-                  </th>
-                ))}
+                      <button
+                        onClick={() =>
+                          onSort({
+                            key,
+                            direction:
+                              sort.key === key
+                                ? sort.direction === "desc"
+                                  ? "asc"
+                                  : "desc"
+                                : key === "name"
+                                  ? "asc"
+                                  : "desc",
+                          })
+                        }
+                      >
+                        {label}
+                        <span className="sort-indicator" aria-hidden="true">
+                          {sort.key === key
+                            ? sort.direction === "asc"
+                              ? "↑"
+                              : "↓"
+                            : "↕"}
+                        </span>
+                      </button>
+                      {SCOUT_METRICS[key] && <MetricInfo metric={key} />}
+                    </th>
+                  ),
+                )}
               </tr>
             </thead>
             <tbody>
@@ -213,7 +253,9 @@ export default function PlayerDirectory({
                         <label className="research-check">
                           <input
                             type="checkbox"
-                            aria-label={t("players.compareAria", { name: row.name })}
+                            aria-label={t("players.compareAria", {
+                              name: row.name,
+                            })}
                             checked={r.isComparing(entry)}
                             onChange={() => r.toggleComparison(entry)}
                           />
@@ -228,8 +270,9 @@ export default function PlayerDirectory({
                         />
                       </span>
                     </td>
-                    <td>
-                      <Link prefetch={false}
+                    <td data-phone-col="player">
+                      <Link
+                        prefetch={false}
                         className="table-player"
                         href={f.href("/joueurs/", { id: row.playerId, q: "" })}
                       >
@@ -263,9 +306,15 @@ export default function PlayerDirectory({
                       return (
                         <td
                           key={key}
+                          data-phone-col={
+                            key === phoneMetric ? "metric" : undefined
+                          }
                           title={
                             observed != null
-                              ? t("players.matchesRecorded", { observed, total: row.matches })
+                              ? t("players.matchesRecorded", {
+                                  observed,
+                                  total: row.matches,
+                                })
                               : undefined
                           }
                         >

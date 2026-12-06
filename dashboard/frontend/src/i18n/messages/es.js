@@ -1,6 +1,7 @@
 export default Object.freeze({
   "meta.title": "Vega Intelligence — Analítica Deportiva",
-  "meta.description": "Vega Intelligence: estadísticas de fútbol, análisis de partidos, jugadores y competiciones.",
+  "meta.description":
+    "Vega Intelligence: estadísticas de fútbol, análisis de partidos, jugadores y competiciones.",
 
   "nav.home": "Resumen",
   "nav.homeShort": "Inicio",
@@ -16,6 +17,11 @@ export default Object.freeze({
   "nav.powerRankingShort": "Ranking",
   "nav.playerRanking": "Carrera al Balón de Oro",
   "nav.calendar": "Calendario",
+  "nav.matches": "Partidos",
+  "nav.backTo": "Volver: {label}",
+  "nav.segmentAllCompetitions": "Todas",
+  "nav.segmentAllPlayers": "Todos",
+  "nav.segmentBallonDor": "Balón de Oro",
   "nav.search": "Buscar",
   "nav.searchAria": "Buscar jugador, club o competición",
   "nav.searchPlaceholder": "Buscar jugador, club, competición…",
@@ -37,7 +43,8 @@ export default Object.freeze({
   "footer.language": "Idioma",
 
   "consent.title": "Medición de audiencia",
-  "consent.body": "Vega Sport mide la audiencia y la velocidad de las páginas con Vercel.",
+  "consent.body":
+    "Vega Sport mide la audiencia y la velocidad de las páginas con Vercel.",
   "consent.privacy": "Privacidad",
   "consent.accept": "Aceptar",
   "consent.refuse": "Rechazar",
@@ -134,10 +141,12 @@ export default Object.freeze({
   "home.latestWeek": "Última semana jugada",
   "home.currentWeek": "Semana en curso",
   "home.emptyArchived": "No hay partidos terminados para esta selección.",
-  "home.emptyCurrent": "No hay partidos terminados esta semana para esta selección.",
+  "home.emptyCurrent":
+    "No hay partidos terminados esta semana para esta selección.",
   "home.viewCurrentSeason": "Ver la temporada actual",
   "home.noMatchesWeek": "No hay partidos terminados disponibles esta semana.",
-  "home.noEligibleGrade": "No hay notas elegibles en este periodo (60 min mínimo).",
+  "home.noEligibleGrade":
+    "No hay notas elegibles en este periodo (60 min mínimo).",
   "home.settingsAria": "Ajustes de la página",
   "home.seasonLabel": "Temporada",
   "home.seasonAria": "Temporada: {season}",
@@ -153,8 +162,10 @@ export default Object.freeze({
   "home.tickerResultsAndUpcoming": "Resultados y próximos partidos {range}",
   "home.tickerResults": "Resultados {range}",
   "home.viewMatchAria": "Ver {home} – {away}",
-  "home.preMatchForecastAria": "Pronóstico previo: {home} {homePct} %, empate {drawPct} %, {away} {awayPct} %",
-  "home.liveForecastAria": "Probabilidades en directo: {home} {homePct} %, empate {drawPct} %, {away} {awayPct} %",
+  "home.preMatchForecastAria":
+    "Pronóstico previo: {home} {homePct} %, empate {drawPct} %, {away} {awayPct} %",
+  "home.liveForecastAria":
+    "Probabilidades en directo: {home} {homePct} %, empate {drawPct} %, {away} {awayPct} %",
 
   "home.motwKicker": "El partido de la semana",
   "home.scoreAria": "Marcador {home} a {away}, ver el partido",
@@ -176,10 +187,14 @@ export default Object.freeze({
   "home.statSaves": "Paradas",
   "home.bestMatchGrade": "Mejor nota del partido",
   "home.fullMatchAnalysis": "Análisis completo del partido",
-  "home.verdictUpsetDraw": "{leader} generó {leaderXg} xG frente a {otherXg}, pero se llevó un empate.",
-  "home.verdictUpsetLoss": "{leader} generó {leaderXg} xG frente a {otherXg}, pero perdió.",
-  "home.verdictDominated": "{leader} dominó las ocasiones: {leaderXg} xG frente a {otherXg}.",
-  "home.verdictBalanced": "Partido igualado en ocasiones: {homeXg} xG frente a {awayXg}.",
+  "home.verdictUpsetDraw":
+    "{leader} generó {leaderXg} xG frente a {otherXg}, pero se llevó un empate.",
+  "home.verdictUpsetLoss":
+    "{leader} generó {leaderXg} xG frente a {otherXg}, pero perdió.",
+  "home.verdictDominated":
+    "{leader} dominó las ocasiones: {leaderXg} xG frente a {otherXg}.",
+  "home.verdictBalanced":
+    "Partido igualado en ocasiones: {homeXg} xG frente a {awayXg}.",
 
   "home.numberKicker": "La cifra de la semana",
   "home.numberGoalMargin": "goles de diferencia:",
@@ -218,7 +233,8 @@ export default Object.freeze({
   "home.finishingWasteful": "Desacertados",
   "home.finishingClinicalTitle": "Marcan más de lo esperado",
   "home.finishingWastefulTitle": "Deberían llevar más goles",
-  "home.finishingLead": "Goles marcados (●) frente a goles esperados (○ xG) en la temporada.",
+  "home.finishingLead":
+    "Goles marcados (●) frente a goles esperados (○ xG) en la temporada.",
 
   "home.seasonScorersTitle": "Goleadores de la temporada",
   "home.seasonAssistersTitle": "Asistentes de la temporada",
@@ -231,7 +247,8 @@ export default Object.freeze({
 
   "home.titleRaceKicker": "Carrera por el título",
   "home.titleRaceHeading": "¿Quién se escapa en cabeza?",
-  "home.titleRaceAria": "Puntos acumulados del top {count} tras {played} jornadas",
+  "home.titleRaceAria":
+    "Puntos acumulados del top {count} tras {played} jornadas",
   "home.fullStandings": "Clasificación completa",
   "home.leagueLabel": "Liga",
   "home.levelOnPoints": "Empatados a puntos",
@@ -265,14 +282,18 @@ export default Object.freeze({
   "home.bdoChipClosed": "Balón de Oro Vega · tras los cuartos de final",
   "home.bdoTitleOpen": "La clasificación Vega de la temporada",
   "home.bdoTitleClosed": "La clasificación aún no se ha publicado",
-  "home.bdoDescBase": "Cada jugador se compara con lo esperado en su posición, partido a partido.",
-  "home.bdoDescOpen": "Los cuartos de final de la Champions han terminado: la carrera aparece aquí en cuanto se calcula el ranking.",
-  "home.bdoDescClosed": "La carrera se abre aquí justo al terminar la vuelta de los cuartos de la Champions.",
+  "home.bdoDescBase":
+    "Cada jugador se compara con lo esperado en su posición, partido a partido.",
+  "home.bdoDescOpen":
+    "Los cuartos de final de la Champions han terminado: la carrera aparece aquí en cuanto se calcula el ranking.",
+  "home.bdoDescClosed":
+    "La carrera se abre aquí justo al terminar la vuelta de los cuartos de la Champions.",
   "home.bdoLeading": "En cabeza:",
   "home.bdoPodiumPending": "Podio por desvelar",
   "home.bdoRaceChip": "La carrera está abierta",
   "home.bdoRaceTitle": "La carrera por el Balón de Oro",
-  "home.bdoRaceDesc": "Terminados los cuartos de la Champions, llega la recta final. Esta es la clasificación Vega de la temporada.",
+  "home.bdoRaceDesc":
+    "Terminados los cuartos de la Champions, llega la recta final. Esta es la clasificación Vega de la temporada.",
   "home.colPlayer": "Jugador",
   "home.colPosition": "Posición",
   "home.colScore": "Puntuación",
@@ -321,16 +342,22 @@ export default Object.freeze({
   "ranking.clubsCount": "{count} clubes",
   "ranking.playersCount": "{count} jugadores{roleSuffix}",
   "ranking.nationsCount": "{count} selecciones",
-  "ranking.playersRankedCount": "{count} jugadores clasificados{roleSuffix} · las posiciones provisionales indican su motivo",
+  "ranking.playersRankedCount":
+    "{count} jugadores clasificados{roleSuffix} · las posiciones provisionales indican su motivo",
   "ranking.atThisPosition": " en esta posición",
-  "ranking.playersFallbackNote": "Todos los jugadores que han jugado esta temporada, ordenados por su puntuación Vega",
-  "ranking.clubsNote": "Fuerza de cada club medida por su Elo en todos sus partidos; la variación corresponde a la temporada. La puntuación sobre 100 refleja su probabilidad de vencer a un club medio de primera división en campo neutral, contando el empate como mitad.",
-  "ranking.playerScoreHint": "Puntuación Vega sobre 100: aportación ajustada al nivel competitivo. Al inicio de la temporada, la campaña anterior aún influye ligeramente.",
+  "ranking.playersFallbackNote":
+    "Todos los jugadores que han jugado esta temporada, ordenados por su puntuación Vega",
+  "ranking.clubsNote":
+    "Fuerza de cada club medida por su Elo en todos sus partidos; la variación corresponde a la temporada. La puntuación sobre 100 refleja su probabilidad de vencer a un club medio de primera división en campo neutral, contando el empate como mitad.",
+  "ranking.playerScoreHint":
+    "Puntuación Vega sobre 100: aportación ajustada al nivel competitivo. Al inicio de la temporada, la campaña anterior aún influye ligeramente.",
   "ranking.clubScoreHint": "Fuerza del club (Elo) escalada sobre 100.",
   "ranking.clubScoreTitle": "Puntuación del club sobre 100",
   "ranking.provisionalRank": "Posición provisional",
-  "ranking.noSelectionRanking": "No hay clasificación publicada para esta selección.",
-  "ranking.noSeasonRanking": "No hay clasificación publicada para esta temporada.",
+  "ranking.noSelectionRanking":
+    "No hay clasificación publicada para esta selección.",
+  "ranking.noSeasonRanking":
+    "No hay clasificación publicada para esta temporada.",
   "ranking.pagesAria": "Páginas de la clasificación",
   "ranking.allPositions": "Todas las posiciones",
   "ranking.role.goalkeeper": "Porteros",
@@ -365,11 +392,13 @@ export default Object.freeze({
   "ballonDor.criterionCollective": "Palmarés colectivo",
   "ballonDor.criterionFairPlay": "Clase y juego limpio",
   "ballonDor.fairPlayNeutral": "Sin medición (neutro)",
-  "ballonDor.criteriaAria": "Desglose de los tres criterios del Balón de Oro para {name}",
+  "ballonDor.criteriaAria":
+    "Desglose de los tres criterios del Balón de Oro para {name}",
   "ballonDor.toBeRevealed": "Por revelar",
   "ballonDor.clubPositionPlaceholder": "Club · posición",
   "ballonDor.seasonScore": "Puntuación de la temporada",
-  "ballonDor.seasonScoreHint": "Balance de esta temporada: rendimiento individual, logros colectivos y grandes partidos.",
+  "ballonDor.seasonScoreHint":
+    "Balance de esta temporada: rendimiento individual, logros colectivos y grandes partidos.",
   "ballonDor.leadOver": "de ventaja sobre {name}",
   "ballonDor.rankEntryAria": "Posición {rank}: {name}, {team}",
   "ballonDor.rankRevealAria": "Posición {rank}, por revelar",
@@ -378,17 +407,23 @@ export default Object.freeze({
   "ballonDor.gapToFirst": "Distancia al líder",
   "ballonDor.breakoutsTitle": "Revelaciones",
   "ballonDor.breakoutsCol": "Por delante",
-  "ballonDor.breakoutsColTitle": "Porcentaje de titulares en su puesto superados en rendimiento por 90 minutos",
-  "ballonDor.breakoutsNote": "Jugadores menores de 23 años que aún no acumulan minutos suficientes para entrar en la clasificación, nunca titulares una temporada entera antes, y cuyo rendimiento por 90 minutos ya supera al de la mayoría de titulares en su posición. «Por delante»: porcentaje de esos titulares que superan. Solo figuran jugadores con fecha de nacimiento conocida.",
+  "ballonDor.breakoutsColTitle":
+    "Porcentaje de titulares en su puesto superados en rendimiento por 90 minutos",
+  "ballonDor.breakoutsNote":
+    "Jugadores menores de 23 años que aún no acumulan minutos suficientes para entrar en la clasificación, nunca titulares una temporada entera antes, y cuyo rendimiento por 90 minutos ya supera al de la mayoría de titulares en su posición. «Por delante»: porcentaje de esos titulares que superan. Solo figuran jugadores con fecha de nacimiento conocida.",
   "ballonDor.methodTitle": "Cómo se construye la clasificación",
   "ballonDor.step1Title": "Cada partido",
-  "ballonDor.step1Text": "El rendimiento del jugador se compara con lo esperado en su posición en ese encuentro. Los partidos decisivos pesan más: Champions League, eliminatorias y Mundial.",
+  "ballonDor.step1Text":
+    "El rendimiento del jugador se compara con lo esperado en su posición en ese encuentro. Los partidos decisivos pesan más: Champions League, eliminatorias y Mundial.",
   "ballonDor.step2Title": "Por bloques",
-  "ballonDor.step2Text": "Definición, creación, progresión, defensa y conservación, ponderados según el puesto.",
+  "ballonDor.step2Text":
+    "Definición, creación, progresión, defensa y conservación, ponderados según el puesto.",
   "ballonDor.step3Title": "En la temporada",
-  "ballonDor.step3Text": "Del 1 de agosto al 31 de julio: impacto acumulado y nivel por 90 minutos, más el nivel del club medido en una escala común entre ligas.",
+  "ballonDor.step3Text":
+    "Del 1 de agosto al 31 de julio: impacto acumulado y nivel por 90 minutos, más el nivel del club medido en una escala común entre ligas.",
   "ballonDor.step4Title": "Entre posiciones",
-  "ballonDor.step4Text": "Cada jugador se sitúa frente a la media de su puesto; se reúnen los 30 mejores de clubes de primera división.",
+  "ballonDor.step4Text":
+    "Cada jugador se sitúa frente a la media de su puesto; se reúnen los 30 mejores de clubes de primera división.",
 
   "calendar.matchesViewAria": "Vista de partidos",
   "calendar.myMatches": "Mis partidos",
@@ -427,15 +462,19 @@ export default Object.freeze({
   "calendar.finishedCount_other": "{count} finalizados",
   "calendar.parisTime": "hora de París",
   "calendar.parisTimeCap": "Hora de París",
-  "calendar.tooManyMatches": "Este día tiene demasiados partidos para mostrarlos todos: elige una competición o busca un club.",
+  "calendar.tooManyMatches":
+    "Este día tiene demasiados partidos para mostrarlos todos: elige una competición o busca un club.",
   "calendar.upcomingThisWeek": "Próximos esta semana",
   "calendar.upcomingMatches": "Próximos partidos",
   "calendar.onThisPage": " en esta página",
   "calendar.allUpcoming": "Todos los próximos partidos",
   "calendar.emptyPage": "No hay próximos partidos en esta página.",
-  "calendar.emptySeasonWeek": "No hay próximos partidos en esta temporada para esta semana.",
-  "calendar.emptyScopedWeek": "No hay próximos partidos esta semana para tus competiciones y filtros.",
-  "calendar.emptyFilteredWeek": "No hay próximos partidos esta semana para estos filtros.",
+  "calendar.emptySeasonWeek":
+    "No hay próximos partidos en esta temporada para esta semana.",
+  "calendar.emptyScopedWeek":
+    "No hay próximos partidos esta semana para tus competiciones y filtros.",
+  "calendar.emptyFilteredWeek":
+    "No hay próximos partidos esta semana para estos filtros.",
   "calendar.moreOnNextPage": "Puede haber más partidos en la página siguiente.",
   "calendar.currentSeason": "Temporada actual",
 
@@ -446,8 +485,10 @@ export default Object.freeze({
   "competitions.supplementalNote": "Temporada 2026/2027 o año 2026.",
   "competitions.supplementalAria": "Datos complementarios",
   "competitions.noData": "Sin datos.",
-  "competitions.domesticCupsUnavailable": "Las copas nacionales no están disponibles.",
-  "competitions.unknownOrUnavailable": "Competición desconocida o no disponible.",
+  "competitions.domesticCupsUnavailable":
+    "Las copas nacionales no están disponibles.",
+  "competitions.unknownOrUnavailable":
+    "Competición desconocida o no disponible.",
   "competitions.standingsTab": "Clasificación",
   "competitions.bracketTab": "Cuadro",
   "competitions.groupsTab": "Grupos",
@@ -460,11 +501,14 @@ export default Object.freeze({
   "competitions.orderRecentFirst": "Resultados más recientes primero",
   "competitions.orderUpcomingFirst": "Próximos partidos primero",
   "competitions.orderMixed": "Resultados recientes y luego próximos partidos",
-  "competitions.noFinishedSeason": "No hay partidos finalizados disponibles para esta temporada.",
+  "competitions.noFinishedSeason":
+    "No hay partidos finalizados disponibles para esta temporada.",
   "competitions.noMatchesCollected": "Ningún partido recopilado.",
   "competitions.legendToggle": "Leyenda de la clasificación",
-  "competitions.legendObserved": "Colores: la competición que disputó cada club la temporada siguiente.",
-  "competitions.legendUefa": "Plazas europeas según el ranking UEFA por países ({rank}{perf}{prov}), sin contar campeones de copa.",
+  "competitions.legendObserved":
+    "Colores: la competición que disputó cada club la temporada siguiente.",
+  "competitions.legendUefa":
+    "Plazas europeas según el ranking UEFA por países ({rank}{perf}{prov}), sin contar campeones de copa.",
   "competitions.legendPerfSpot": ", plaza europea por rendimiento",
   "competitions.legendProvisional": ", provisional",
   "competitions.zone.cl": "Liga de Campeones",
@@ -478,13 +522,16 @@ export default Object.freeze({
   "competitions.zone.relegation": "Descenso",
   "competitions.zone.ko": "Octavos directos",
   "competitions.zone.ko-po": "Eliminatoria previa",
-  "competitions.complexFormat": "Este formato de competición no permite calcular una clasificación solo con los marcadores.",
-  "competitions.noResultsForStandings": "No hay resultados finalizados para calcular la clasificación.",
+  "competitions.complexFormat":
+    "Este formato de competición no permite calcular una clasificación solo con los marcadores.",
+  "competitions.noResultsForStandings":
+    "No hay resultados finalizados para calcular la clasificación.",
   "competitions.matchesCounted": "{count} partidos contabilizados",
   "competitions.lastMatchOn": " · último partido el {date}",
   "competitions.standingsRegionAria": "Clasificación de la competición",
   "competitions.standingsNamedAria": "Clasificación {name}",
-  "competitions.standingsDerivedCaption": "Clasificación calculada a partir de los resultados disponibles",
+  "competitions.standingsDerivedCaption":
+    "Clasificación calculada a partir de los resultados disponibles",
   "competitions.standingsNamedCaption": "Clasificación: {name}",
   "competitions.tableIndex": "Tabla {index}",
   "competitions.colPts": "Pts",
@@ -495,10 +542,13 @@ export default Object.freeze({
   "competitions.colGF": "GF",
   "competitions.colGA": "GC",
   "competitions.colGD": "DG",
-  "competitions.derivedDisclaimer": "Clasificación calculada a partir de los resultados disponibles. No incluye sanciones ni algunos criterios de desempate.",
-  "competitions.excludedMatches": " Se excluyeron {count} partido(s) finalizado(s) sin marcador utilizable.",
+  "competitions.derivedDisclaimer":
+    "Clasificación calculada a partir de los resultados disponibles. No incluye sanciones ni algunos criterios de desempate.",
+  "competitions.excludedMatches":
+    " Se excluyeron {count} partido(s) finalizado(s) sin marcador utilizable.",
   "competitions.loadingStandings": "Cargando clasificación…",
-  "competitions.unnamedPhases": "El nombre de algunas fases no está especificado.",
+  "competitions.unnamedPhases":
+    "El nombre de algunas fases no está especificado.",
   "competitions.phaseAria": "Fase de la clasificación",
   "competitions.bracketSeriesAria": "Cuadro de playoffs",
   "competitions.seriesGame": "P{num}",
@@ -511,9 +561,12 @@ export default Object.freeze({
   "competitions.splitGroup.relegationPlayoffs": "Grupo Descenso",
   "competitions.splitGroup.europePlayoffs": "Grupo Europa",
   "competitions.splitGroup.group": "Grupo {name}",
-  "competitions.standingsTempUnavailable": "La clasificación no está disponible temporalmente.",
-  "competitions.noSeasonStandings": "No hay clasificación disponible para esta temporada.",
-  "competitions.standingsUnavailableNow": "Clasificación no disponible por el momento para esta competición.",
+  "competitions.standingsTempUnavailable":
+    "La clasificación no está disponible temporalmente.",
+  "competitions.noSeasonStandings":
+    "No hay clasificación disponible para esta temporada.",
+  "competitions.standingsUnavailableNow":
+    "Clasificación no disponible por el momento para esta competición.",
 
   "clubs.explore": "Explorar",
   "clubs.myClubs": "Favoritos",
@@ -572,7 +625,8 @@ export default Object.freeze({
   "players.compareAndSave": "Comparar y guardar",
   "players.compareAria": "Comparar a {name}",
   "players.matchesRecorded": "{observed} / {total} partidos registrados",
-  "players.scoreTitle": "Puntuación Vega de la temporada sobre 100: temporada completa, volumen, calidad por partido y nivel del club",
+  "players.scoreTitle":
+    "Puntuación Vega de la temporada sobre 100: temporada completa, volumen, calidad por partido y nivel del club",
   "players.gradeTitle": "Nota media por partido sobre 10",
   "players.emptyFiltered": "Ningún jugador coincide con estos filtros.",
   "players.paginationAria": "Paginación de jugadores",
@@ -591,19 +645,22 @@ export default Object.freeze({
   "nations.colTeam": "Selección",
   "nations.colElo": "Elo Vega",
   "nations.colEvolution": "Evolución",
-  "nations.colEvolutionHint": "Variación del Elo desde el inicio de la temporada.",
+  "nations.colEvolutionHint":
+    "Variación del Elo desde el inicio de la temporada.",
   "nations.colRecord": "Balance G · E · P",
   "nations.colResultsMinusExpected": "Resultados − esperados",
   "nations.worldRankingTitle": "Clasificación mundial",
   "nations.recordShort": "Balance",
   "nations.resultsMinusExpectedShort": "Res. − esp.",
-  "nations.colResultsMinusExpectedHint": "Puntos de resultado (1 por victoria, ½ por empate) menos lo que el Elo esperaba antes de cada partido.",
+  "nations.colResultsMinusExpectedHint":
+    "Puntos de resultado (1 por victoria, ½ por empate) menos lo que el Elo esperaba antes de cada partido.",
   "nations.colLastMatch": "Último partido",
   "nations.emptySaved": "Ninguna selección guardada.",
   "nations.emptyFiltered": "Ninguna selección coincide.",
 
   "archives.coverageLimits": "Límites de cobertura",
-  "archives.coverageText": "La cobertura varía según las competiciones y puede ser parcial; estos archivos no contienen xG. Los goles se vinculan a los resultados por nombres, fechas y marcadores, por lo que alguna coincidencia puede ser inexacta. El tipo de gol (autogol o penalti) no está garantizado.",
+  "archives.coverageText":
+    "La cobertura varía según las competiciones y puede ser parcial; estos archivos no contienen xG. Los goles se vinculan a los resultados por nombres, fechas y marcadores, por lo que alguna coincidencia puede ser inexacta. El tipo de gol (autogol o penalti) no está garantizado.",
   "archives.emptySelection": "No hay partidos para esta selección.",
   "archives.unverifiedDate": "Fecha no verificada",
   "archives.goalsAria": "Goles de {home} – {away}",
@@ -731,7 +788,8 @@ export default Object.freeze({
   "filters.removeMinutesAria": "Quitar filtro de tiempo de juego",
   "filters.removeFilterAria": "Quitar filtro {label}",
   "filters.removeMatchFilter": "Quitar filtro de partido",
-  "filters.partialLoading": "Top 7 + UEFA mostrados, cargando otras competiciones…",
+  "filters.partialLoading":
+    "Top 7 + UEFA mostrados, cargando otras competiciones…",
   "filters.advanced": "Filtros avanzados",
   "filters.position": "Posición",
   "filters.status": "Estado",
@@ -788,8 +846,10 @@ export default Object.freeze({
   "research.coverage": "Cobertura",
   "research.coverageMatches": "{observed} / {total} partidos",
   "research.percentiles": "Percentiles",
-  "research.percentilesRankable": "Misma posición, mínimo de minutos y estadística disponible en todos los partidos jugados. Los empates comparten el rango mediano.",
-  "research.percentilesUnrankable": "No calculados: los valores ausentes impiden una distribución fiable.",
+  "research.percentilesRankable":
+    "Misma posición, mínimo de minutos y estadística disponible en todos los partidos jugados. Los empates comparten el rango mediano.",
+  "research.percentilesUnrankable":
+    "No calculados: los valores ausentes impiden una distribución fiable.",
   "research.indicators": "Indicadores",
   "research.avgMinutes": "Minutos medios",
   "research.removeFavoriteAria": "Quitar a {name} de favoritos",
@@ -801,7 +861,8 @@ export default Object.freeze({
   "research.inComparison": "En comparación",
   "research.compare": "Comparar",
   "research.compareTrayAria": "Comparación de jugadores",
-  "research.removeFromComparisonAria": "Quitar a {name} {season} de la comparación",
+  "research.removeFromComparisonAria":
+    "Quitar a {name} {season} de la comparación",
   "research.clear": "Vaciar",
   "research.searches": "Búsquedas",
   "research.savedSearches": "Búsquedas guardadas",
@@ -822,11 +883,14 @@ export default Object.freeze({
   "research.report": "Informe",
 
   "onboarding.pillar1Title": "Partidos y probabilidades",
-  "onboarding.pillar1Text": "xG tiro a tiro, alineaciones, redes de pases y pronósticos en más de 77 competiciones.",
+  "onboarding.pillar1Text":
+    "xG tiro a tiro, alineaciones, redes de pases y pronósticos en más de 77 competiciones.",
   "onboarding.pillar2Title": "Jugadores y Score Vega",
-  "onboarding.pillar2Text": "Percentiles por rol, carrera por el Balón de Oro, comparaciones y perfiles similares.",
+  "onboarding.pillar2Text":
+    "Percentiles por rol, carrera por el Balón de Oro, comparaciones y perfiles similares.",
   "onboarding.pillar3Title": "Un sitio adaptado a tus favoritos",
-  "onboarding.pillar3Text": "Tus clubes, jugadores y ligas destacan automáticamente en todo el sitio, sincronizados con tu cuenta.",
+  "onboarding.pillar3Text":
+    "Tus clubes, jugadores y ligas destacan automáticamente en todo el sitio, sincronizados con tu cuenta.",
   "onboarding.saveError": "No se pudo guardar. Inténtalo de nuevo.",
   "onboarding.stepOf": "Paso {step} de {total}",
   "onboarding.stepNum": "Paso {step}",
@@ -856,7 +920,8 @@ export default Object.freeze({
   "report.titleNamed": "Informe · {title}",
   "report.notFound": "Este informe no existe.",
   "report.tempUnavailable": "El informe no está disponible temporalmente.",
-  "report.openFromProfile": "Abre un informe desde la ficha de un jugador, un club o un partido.",
+  "report.openFromProfile":
+    "Abre un informe desde la ficha de un jugador, un club o un partido.",
   "report.loading": "Cargando informe…",
   "report.unavailable": "Informe no disponible.",
   "report.backToProfile": "Volver a la ficha",
@@ -864,14 +929,16 @@ export default Object.freeze({
   "report.threadTab": "Para X · 6 imágenes",
   "report.technicalTab": "Versión técnica",
   "report.threadCard": "El hilo",
-  "report.threadNote": "Seis imágenes de 1080 × 1350 en el orden del hilo. El texto que las acompaña aparece abajo.",
+  "report.threadNote":
+    "Seis imágenes de 1080 × 1350 en el orden del hilo. El texto que las acompaña aparece abajo.",
   "report.copied": "Texto copiado",
   "report.copyText": "Copiar texto",
   "report.downloadAll": "Descargar todo",
   "report.imageAlt": "{title}, imagen {index} de 6",
   "report.download": "Descargar",
   "report.printPdf": "Imprimir o guardar en PDF",
-  "report.generatedFooter": "Informe generado el {date}. Notas y puntuaciones: metodología descrita en «Datos y método».",
+  "report.generatedFooter":
+    "Informe generado el {date}. Notas y puntuaciones: metodología descrita en «Datos y método».",
   "report.foot.right": "derecho",
   "report.foot.left": "izquierdo",
   "report.foot.both": "ambidiestro",
@@ -882,7 +949,8 @@ export default Object.freeze({
   "report.strongFoot": "Pie hábil",
   "report.contract": "Contrato",
   "report.vegaScore": "Score Vega",
-  "report.vegaScoreLine": "{score} / 100 · {rank} · {roleRank} en su puesto de {roleCount}{provisional}",
+  "report.vegaScoreLine":
+    "{score} / 100 · {rank} · {roleRank} en su puesto de {roleCount}{provisional}",
   "report.provisionalSuffix": " (provisional)",
   "report.seasonGrade": "Nota / partido",
   "report.seasonGradeLine": "{grade} / 10 en {graded} partidos evaluados",
@@ -913,10 +981,12 @@ export default Object.freeze({
   "report.valueCol": "Valor",
   "report.theClub": "El club",
   "report.leagueCol": "Liga",
-  "report.clubPowerLine": "{score} / 100 · {rank} de {of} · Elo {elo} ({change})",
+  "report.clubPowerLine":
+    "{score} / 100 · {rank} de {of} · Elo {elo} ({change})",
   "report.outsideTop200": "Fuera del top 200",
   "report.recordCol": "Balance",
-  "report.clubRecordLine": "{matches} partidos · {wins} V, {draws} E, {losses} D · {points} pts",
+  "report.clubRecordLine":
+    "{matches} partidos · {wins} V, {draws} E, {losses} D · {points} pts",
   "report.clubGoalsLine": "{forGoals} a favor, {againstGoals} en contra",
   "report.clubXgLine": "{xgFor} a favor, {xgAgainst} en contra",
   "report.resultCol": "Resultado",
@@ -925,7 +995,8 @@ export default Object.freeze({
   "report.thePlayers": "La plantilla",
   "report.seasonGradeCol": "Nota de temporada",
   "report.endOfSeasonProjection": "Proyección de fin de temporada",
-  "report.projectionNote": "Tras {played} partidos: {points} puntos, {position}. Puntos proyectados: {projected}.",
+  "report.projectionNote":
+    "Tras {played} partidos: {points} puntos, {position}. Puntos proyectados: {projected}.",
   "report.placeOddsCaption": "Probabilidades por puesto",
   "report.placeCol": "Puesto",
   "report.chanceCol": "Probabilidad",
@@ -949,7 +1020,8 @@ export default Object.freeze({
 
   "notFound.sparkLogoAria": "Hacer brillar el logotipo de Vega",
   "notFound.title": "Tanda de penaltis",
-  "notFound.lead": "Esta página está en fuera de juego. Tienes {shots} tiros para batir al portero.",
+  "notFound.lead":
+    "Esta página está en fuera de juego. Tienes {shots} tiros para batir al portero.",
   "notFound.goalAria": "Portería de la tanda de penaltis",
   "notFound.call.goal": "¡Gol!",
   "notFound.call.saved": "¡Parada!",
@@ -968,7 +1040,8 @@ export default Object.freeze({
   "notFound.shotProgress": "Tiro {current} de {shots}",
   "notFound.yourTurn": "Tu turno de tirar.",
   "notFound.replay": "Volver a jugar",
-  "notFound.help": "Haz clic o toca la portería para tirar. Teclado: flechas para apuntar, Intro para disparar.",
+  "notFound.help":
+    "Haz clic o toca la portería para tirar. Teclado: flechas para apuntar, Intro para disparar.",
 
   "csv.exportUnavailable": "Exportación no disponible: {message}",
   "csv.playersFilename": "vega-jugadores.csv",
@@ -977,7 +1050,8 @@ export default Object.freeze({
   "account.plan.pro": "Pro",
   "account.plan.plus": "Plus",
   "account.plan.free": "Gratis",
-  "account.unsavedWarning": "No se pudieron guardar tus últimos cambios en la cuenta.",
+  "account.unsavedWarning":
+    "No se pudieron guardar tus últimos cambios en la cuenta.",
   "account.cancel": "Cancelar",
   "account.signOutAnyway": "Cerrar sesión de todos modos",
   "account.passwordUpdatedBadge": "Actualizada",
@@ -985,7 +1059,8 @@ export default Object.freeze({
   "account.newPassword": "Nueva contraseña",
   "account.save": "Guardar",
   "account.exportFailed": "La exportación falló. Inténtalo de nuevo.",
-  "account.deleteConfirmPrompt": "Escribe {word} para eliminar la cuenta y sus preferencias",
+  "account.deleteConfirmPrompt":
+    "Escribe {word} para eliminar la cuenta y sus preferencias",
   "account.deletePermanent": "Eliminar definitivamente",
   "account.showMore_one": "Mostrar 1 más",
   "account.showMore_other": "Mostrar los otros {count}",
@@ -995,27 +1070,42 @@ export default Object.freeze({
   "account.sync.retryNext": "Se volverá a intentar con el próximo cambio.",
   "auth.err.invalidCredentials": "Correo electrónico o contraseña incorrectos.",
   "auth.err.userExists": "Ya existe una cuenta con este correo. Inicia sesión.",
-  "auth.err.passwordTooShort": "La contraseña debe tener al menos 8 caracteres.",
+  "auth.err.passwordTooShort":
+    "La contraseña debe tener al menos 8 caracteres.",
   "auth.err.passwordTooLong": "Esta contraseña es demasiado larga.",
   "auth.err.invalidEmail": "Esta dirección de correo no es válida.",
-  "auth.err.emailNotVerified": "Primero debes confirmar tu dirección de correo.",
+  "auth.err.emailNotVerified":
+    "Primero debes confirmar tu dirección de correo.",
   "auth.err.invalidOtp": "Código incorrecto.",
   "auth.err.otpExpired": "Este código ha caducado. Solicita uno nuevo.",
   "auth.err.tooManyAttempts": "Demasiados intentos. Solicita un nuevo código.",
-  "auth.err.emailRateLimit": "Demasiados códigos solicitados. Espera un minuto antes de reintentar.",
-  "auth.err.googleUnavailable": "El inicio de sesión con Google no está disponible en este momento.",
-  "auth.err.rateLimit": "Demasiados intentos. Espera un minuto antes de reintentar.",
-  "auth.err.unreachable": "El servicio de acceso no responde. Inténtalo en un momento.",
-  "auth.err.tempUnavailable": "El acceso no está disponible temporalmente. Inténtalo en un momento.",
-  "auth.return.accountNotLinked": "Este correo ya tiene una cuenta con contraseña sin confirmar: inicia sesión con esa contraseña y confirma primero el correo.",
-  "auth.return.accessDenied": "El inicio de sesión con Google fue cancelado o rechazado.",
-  "auth.return.generic": "No se pudo completar el inicio de sesión con Google. Inténtalo de nuevo.",
-  "account.del.unavailable": "La eliminación de la cuenta aún no está disponible desde el sitio. No se borró nada.",
-  "account.del.subscriptionActive": "Hay una suscripción activa: cancélala antes de eliminar la cuenta. No se borró nada.",
-  "account.del.identityFailed": "Tus datos de Vega se borraron, pero no se pudo eliminar tu acceso. Inténtalo de nuevo.",
+  "auth.err.emailRateLimit":
+    "Demasiados códigos solicitados. Espera un minuto antes de reintentar.",
+  "auth.err.googleUnavailable":
+    "El inicio de sesión con Google no está disponible en este momento.",
+  "auth.err.rateLimit":
+    "Demasiados intentos. Espera un minuto antes de reintentar.",
+  "auth.err.unreachable":
+    "El servicio de acceso no responde. Inténtalo en un momento.",
+  "auth.err.tempUnavailable":
+    "El acceso no está disponible temporalmente. Inténtalo en un momento.",
+  "auth.return.accountNotLinked":
+    "Este correo ya tiene una cuenta con contraseña sin confirmar: inicia sesión con esa contraseña y confirma primero el correo.",
+  "auth.return.accessDenied":
+    "El inicio de sesión con Google fue cancelado o rechazado.",
+  "auth.return.generic":
+    "No se pudo completar el inicio de sesión con Google. Inténtalo de nuevo.",
+  "account.del.unavailable":
+    "La eliminación de la cuenta aún no está disponible desde el sitio. No se borró nada.",
+  "account.del.subscriptionActive":
+    "Hay una suscripción activa: cancélala antes de eliminar la cuenta. No se borró nada.",
+  "account.del.identityFailed":
+    "Tus datos de Vega se borraron, pero no se pudo eliminar tu acceso. Inténtalo de nuevo.",
   "account.del.alreadyErased": "Esta cuenta ya fue eliminada.",
-  "account.del.unreachable": "El servidor de cuentas no responde. No se borró nada; inténtalo de nuevo.",
-  "account.del.failed": "La eliminación falló. No se borró nada; inténtalo de nuevo.",
+  "account.del.unreachable":
+    "El servidor de cuentas no responde. No se borró nada; inténtalo de nuevo.",
+  "account.del.failed":
+    "La eliminación falló. No se borró nada; inténtalo de nuevo.",
   "signin.emailConfirmed": "Correo confirmado. Inicia sesión.",
   "signin.passwordUpdated": "Contraseña actualizada. Inicia sesión.",
   "signin.codeResent": "Nuevo código enviado.",
@@ -1030,20 +1120,26 @@ export default Object.freeze({
   "signin.resendCodeWait": "Reenviar código ({seconds} s)",
   "signin.back": "Volver",
   "research.defaultList": "Mi selección",
-  "research.storageUnavailable": "El almacenamiento local no está disponible. Tus búsquedas siguen disponibles en esta pestaña.",
-  "research.compareMax4": "La comparación ya contiene cuatro jugadores o temporadas.",
+  "research.storageUnavailable":
+    "El almacenamiento local no está disponible. Tus búsquedas siguen disponibles en esta pestaña.",
+  "research.compareMax4":
+    "La comparación ya contiene cuatro jugadores o temporadas.",
   "research.closeAlert": "Cerrar aviso",
   "research.loadingComparison": "Cargando comparación…",
-  "errors.perfCompUnavailable": "Los rendimientos de esta competición no están disponibles para esta temporada.",
+  "errors.perfCompUnavailable":
+    "Los rendimientos de esta competición no están disponibles para esta temporada.",
   "errors.compareMax3": "La comparación está limitada a 3 actuaciones.",
   "errors.dataUnavailableHttp": "Datos no disponibles (HTTP {status})",
   "errors.dataTempUnavailable": "Datos temporalmente no disponibles.",
-  "errors.tooManyRequests": "Demasiadas solicitudes pendientes. Inténtalo en un momento.",
+  "errors.tooManyRequests":
+    "Demasiadas solicitudes pendientes. Inténtalo en un momento.",
   "errors.euroPoolUnavailable": "Grupo europeo no disponible.",
   "errors.accountServerUnreachable": "El servidor de cuentas no responde.",
   "ui.loadingSeason": "Cargando temporada…",
-  "research.metricDesc.passAccuracy": "100 × pases precisos / pases intentados sobre las mismas observaciones.",
-  "research.metricDesc.duelRate": "100 × duelos ganados / (duelos ganados + perdidos) sobre las mismas observaciones.",
+  "research.metricDesc.passAccuracy":
+    "100 × pases precisos / pases intentados sobre las mismas observaciones.",
+  "research.metricDesc.duelRate":
+    "100 × duelos ganados / (duelos ganados + perdidos) sobre las mismas observaciones.",
   "skeleton.matches": "Cargando partidos…",
   "skeleton.calendar": "Cargando calendario…",
   "skeleton.club": "Cargando club…",

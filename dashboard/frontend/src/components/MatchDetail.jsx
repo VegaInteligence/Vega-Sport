@@ -3,6 +3,7 @@ import "../competitions-pills.css";
 import { nationalFlagCode } from "../services/national-flags.js";
 import BackLink from "./BackLink.jsx";
 import MatchNav from "./MatchNav.jsx";
+import TopBarDetailActions from "./TopBarDetailActions.jsx";
 import { editionArtworkUrl } from "../services/competition-artwork.js";
 import React, {
   lazy,
@@ -44,11 +45,18 @@ import { StatRow } from "./StatRows.jsx";
 const MatchContext = lazy(() => import("./MatchContext.jsx"));
 // Before the kick-off (FAILURE_MODES § 81): the scoreboard's strip and the « Avant-match » tab.
 const MatchPreview = lazy(() => import("./MatchPreview.jsx"));
-const PreviewStrip = lazy(() => import("./MatchPreview.jsx").then((m) => ({ default: m.PreviewStrip })));
+const PreviewStrip = lazy(() =>
+  import("./MatchPreview.jsx").then((m) => ({ default: m.PreviewStrip })),
+);
 import MatchFlow from "./MatchFlow.jsx";
 import { MatchAbsences } from "./Absences.jsx";
 import { useMatchWinProbability } from "../services/forecasts.js";
-import { countdown, place, tableRow, useCompetitionTable } from "../services/match-preview.js";
+import {
+  countdown,
+  place,
+  tableRow,
+  useCompetitionTable,
+} from "../services/match-preview.js";
 import MatchKpis from "./MatchKpis.jsx";
 import MatchLineups from "./MatchLineups.jsx";
 import MatchPlayersBoard, { MatchLeaders } from "./MatchPlayersBoard.jsx";
@@ -62,13 +70,14 @@ import {
   liveShootout,
   liveStatus,
 } from "../services/match-live.js";
-import { LINEUPS_WATCH, lineupsBeforeKickoff, teamStatsFlagged } from "../services/match-tabs.js";
+import {
+  LINEUPS_WATCH,
+  lineupsBeforeKickoff,
+  teamStatsFlagged,
+} from "../services/match-tabs.js";
 import { periodShort } from "./PlayerMetrics.jsx";
 import { number, isNumber } from "../services/format.js";
-import {
-  groupedStats,
-  periodStats,
-} from "../services/match-data.js";
+import { groupedStats, periodStats } from "../services/match-data.js";
 import { json, updateResource, useResource } from "../services/resources.js";
 import { matchGradeForDisplay } from "../services/grades.js";
 import {
@@ -206,7 +215,9 @@ function MatchStatistics({ match }) {
 // While the feed runs the match, its view comes first and opens the page.
 const liveView = ["live", "match.tab.live", "activity"];
 // Before kick-off, only what exists before a match: its context first, then the (probable) line-ups and the table.
-const upcomingViews = ["context", "lineups", "standings"].map((key) => views.find(([k]) => k === key));
+const upcomingViews = ["context", "lineups", "standings"].map((key) =>
+  views.find(([k]) => k === key),
+);
 function MatchViewTabs({ view, onChange, panelId, views }) {
   const { td } = useI18n();
   const refs = useRef([]);
@@ -216,7 +227,9 @@ function MatchViewTabs({ view, onChange, panelId, views }) {
     const strip = stripRef.current;
     if (!strip) return;
     const syncOverflow = () => {
-      setOverflowRight(strip.scrollWidth - strip.clientWidth - strip.scrollLeft > 4);
+      setOverflowRight(
+        strip.scrollWidth - strip.clientWidth - strip.scrollLeft > 4,
+      );
     };
     const active = refs.current[views.findIndex(([key]) => key === view)];
     const reveal = () => {
@@ -325,7 +338,9 @@ function MatchPlayer({ row, rank, grade }) {
           title={
             grade
               ? grade.rank != null
-                ? td("match.gradeRankTitle", { rank: formatOrdinal(grade.rank, lang) })
+                ? td("match.gradeRankTitle", {
+                    rank: formatOrdinal(grade.rank, lang),
+                  })
                 : gradeTitle(grade)
               : undefined
           }
@@ -403,17 +418,26 @@ export function liveTeamStats(live, match) {
 function LiveTimeline({ events, match }) {
   const { t, td } = useI18n();
   // The scoreboard keeps the goals that stand and the dismissals; the Direct view has the rest.
-  const shown = events.filter((e) => !e.cancelled && e.type !== "yellow_card" && e.period !== "penalties");
+  const shown = events.filter(
+    (e) => !e.cancelled && e.type !== "yellow_card" && e.period !== "penalties",
+  );
   if (!shown.length) return null;
   return (
-    <ol className="scoreboard-live-events" aria-label={td("match.liveEventsAria")}>
+    <ol
+      className="scoreboard-live-events"
+      aria-label={td("match.liveEventsAria")}
+    >
       {shown.map((e) => (
         <li
           key={e.seq}
           className={e.teamId === match.away.id ? "is-away" : "is-home"}
         >
-          {e.type === "red_card" ? <i className="live-red" aria-hidden="true" /> : null}
-          <strong>{e.playerName || localizeLiveLabel(LIVE_EVENTS[e.type], t, td)}</strong>
+          {e.type === "red_card" ? (
+            <i className="live-red" aria-hidden="true" />
+          ) : null}
+          <strong>
+            {e.playerName || localizeLiveLabel(LIVE_EVENTS[e.type], t, td)}
+          </strong>
           <span>
             {e.minute != null
               ? `${e.minute}${e.minuteAdded ? `+${e.minuteAdded}` : ""}’`
@@ -426,7 +450,9 @@ function LiveTimeline({ events, match }) {
                   ? ` ${td("match.missedPenAbbr")}`
                   : ""}
           </span>
-          {e.type === "red_card" && <span className="sr-only">{td("match.redCard")}</span>}
+          {e.type === "red_card" && (
+            <span className="sr-only">{td("match.redCard")}</span>
+          )}
         </li>
       ))}
     </ol>
@@ -452,11 +478,18 @@ export default function MatchDetail({ match: initialMatch }) {
     { t, td, lang, locale } = useI18n(),
     search = useSearchParams(),
     panelId = useId();
-  const [refreshedState, setRefreshedState] = useState({ id: "", match: null, familiesKey: "" });
+  const [refreshedState, setRefreshedState] = useState({
+    id: "",
+    match: null,
+    familiesKey: "",
+  });
   const initialReadyTerminal =
-    CORE_TERMINAL_STATUSES.has(initialMatch.status) && initialMatch.summaryState !== "pending";
+    CORE_TERMINAL_STATUSES.has(initialMatch.status) &&
+    initialMatch.summaryState !== "pending";
   const match =
-    !initialReadyTerminal && refreshedState.id === initialMatch.id && refreshedState.match
+    !initialReadyTerminal &&
+    refreshedState.id === initialMatch.id &&
+    refreshedState.match
       ? refreshedState.match
       : initialMatch;
   const detailPending = match.summaryState === "pending";
@@ -470,9 +503,10 @@ export default function MatchDetail({ match: initialMatch }) {
       : null;
   const liveDetailsPending = Boolean(
     prevTermLive &&
-      prevTermLive.status === "finished" &&
-      prevTermLive.families &&
-      (prevTermLive.families.events === "live" || prevTermLive.families.stats === "live"),
+    prevTermLive.status === "finished" &&
+    prevTermLive.families &&
+    (prevTermLive.families.events === "live" ||
+      prevTermLive.families.stats === "live"),
   );
   const askedView = search.get("view");
   const requestedView = FORMER_VIEWS[askedView] || askedView;
@@ -480,18 +514,33 @@ export default function MatchDetail({ match: initialMatch }) {
   const beforeKickoff = lineupsBeforeKickoff(match, now);
   // Keep live window open while core /summary is pending OR live detail families (events/stats) are still settling
   // so useLiveMatchState stays subscribed until events/stats settle into core (GH #404 / Astra P1).
-  const liveWindowMatch = detailPending || liveDetailsPending ? { ...match, status: "in_play" } : match;
+  const liveWindowMatch =
+    detailPending || liveDetailsPending
+      ? { ...match, status: "in_play" }
+      : match;
   const liveWindow = isLiveWindow(liveWindowMatch, now);
-  const provisionalFallbackWindow = !liveWindow && isProvisionalFallbackWindow(liveWindowMatch, now);
+  const provisionalFallbackWindow =
+    !liveWindow && isProvisionalFallbackWindow(liveWindowMatch, now);
   // Live: the feed's minute and score until PitchAPI has the score, then core's (GH #399, LP-09: warm-seeded).
-  const { data: liveStream, settling: liveSettling } = useLiveMatchState(match.id, liveWindow);
-  if (liveStream && liveStream.match === match.id && (liveStream.status === "finished" || liveStream.status === "abandoned")) {
+  const { data: liveStream, settling: liveSettling } = useLiveMatchState(
+    match.id,
+    liveWindow,
+  );
+  if (
+    liveStream &&
+    liveStream.match === match.id &&
+    (liveStream.status === "finished" || liveStream.status === "abandoned")
+  ) {
     lastTerminalLiveRef.current = { id: match.id, data: liveStream };
   }
   // GH #404: past the 4.5 h live window while core is still non-terminal (or detailPending), perform a
   // single-shot read of /live/matches/{id} (no WebSocket, no 30 s polling) so a provisional finished result
   // retained in DynamoDB (up to 72 h) stays visible AND still observes post-4.5h corrections or core handoff.
-  const [fallbackState, setFallbackState] = useState({ id: "", data: null, done: false });
+  const [fallbackState, setFallbackState] = useState({
+    id: "",
+    data: null,
+    done: false,
+  });
   const warmTerminal =
     provisionalFallbackWindow && lastTerminalLiveRef.current.id === match.id
       ? lastTerminalLiveRef.current.data
@@ -506,7 +555,9 @@ export default function MatchDetail({ match: initialMatch }) {
     const cfg = peekLiveConfig();
     const warm = cfg ? peekLiveMatch(matchId, { origin: cfg.origin }) : null;
     const warmDoc =
-      warm && !warm._scoreOnlySeed && (warm.status === "finished" || warm.status === "abandoned")
+      warm &&
+      !warm._scoreOnlySeed &&
+      (warm.status === "finished" || warm.status === "abandoned")
         ? warm
         : null;
     // Seed immediately from warm cache (zero flicker on navigation/4.5 h crossing), but still revalidate
@@ -527,7 +578,9 @@ export default function MatchDetail({ match: initialMatch }) {
     const capTimer = setTimeout(() => {
       if (active) {
         setFallbackState((prev) =>
-          prev.id === matchId && prev.done ? prev : { id: matchId, data: warmDoc, done: true },
+          prev.id === matchId && prev.done
+            ? prev
+            : { id: matchId, data: warmDoc, done: true },
         );
       }
     }, 1_800);
@@ -535,7 +588,12 @@ export default function MatchDetail({ match: initialMatch }) {
       try {
         const config = await loadLiveConfig();
         if (!active || ac.signal.aborted || !liveConfigured(config)) {
-          if (active) setFallbackState((prev) => ({ id: matchId, data: prev.id === matchId ? prev.data : warmDoc, done: true }));
+          if (active)
+            setFallbackState((prev) => ({
+              id: matchId,
+              data: prev.id === matchId ? prev.data : warmDoc,
+              done: true,
+            }));
           return;
         }
         const doc = await readLive(matchId, { config, signal: ac.signal });
@@ -555,11 +613,18 @@ export default function MatchDetail({ match: initialMatch }) {
       } catch (err) {
         if (!active || ac.signal.aborted) return;
         if (err?.retryable && retriesLeft > 0) {
-          const wait = Math.min(3_000, Math.max(250, err.retryAfterMs || 1_000));
+          const wait = Math.min(
+            3_000,
+            Math.max(250, err.retryAfterMs || 1_000),
+          );
           retryTimer = window.setTimeout(() => runRead(retriesLeft - 1), wait);
           return;
         }
-        setFallbackState((prev) => ({ id: matchId, data: prev.id === matchId ? prev.data : warmDoc, done: true }));
+        setFallbackState((prev) => ({
+          id: matchId,
+          data: prev.id === matchId ? prev.data : warmDoc,
+          done: true,
+        }));
       } finally {
         clearTimeout(capTimer);
       }
@@ -587,8 +652,8 @@ export default function MatchDetail({ match: initialMatch }) {
   // and retry across CloudFront's 15 s + 30 s SWR window ([16 s, 32 s]).
   const liveFamiliesStillSettling = Boolean(
     live?.status === "finished" &&
-      live?.families &&
-      (live.families.events === "live" || live.families.stats === "live"),
+    live?.families &&
+    (live.families.events === "live" || live.families.stats === "live"),
   );
   if (liveFamiliesStillSettling) {
     sawLiveDetailsRef.current = match.id;
@@ -598,11 +663,14 @@ export default function MatchDetail({ match: initialMatch }) {
     : "";
   const needsFinalFamiliesRefresh = Boolean(
     !initialReadyTerminal &&
-      liveOver &&
-      live?.families?.score === "core" &&
-      sawLiveDetailsRef.current === match.id &&
-      liveFamiliesKey &&
-      !(refreshedState.id === match.id && refreshedState.familiesKey === liveFamiliesKey),
+    liveOver &&
+    live?.families?.score === "core" &&
+    sawLiveDetailsRef.current === match.id &&
+    liveFamiliesKey &&
+    !(
+      refreshedState.id === match.id &&
+      refreshedState.familiesKey === liveFamiliesKey
+    ),
   );
   const coreReadyTerminal =
     CORE_TERMINAL_STATUSES.has(match.status) &&
@@ -610,9 +678,7 @@ export default function MatchDetail({ match: initialMatch }) {
     !liveFamiliesStillSettling &&
     !needsFinalFamiliesRefresh;
   const coreScoreReady = Boolean(
-    !coreReadyTerminal &&
-      liveOver &&
-      live?.families?.score === "core",
+    !coreReadyTerminal && liveOver && live?.families?.score === "core",
   );
   const coreRefreshKey = coreScoreReady
     ? `${match.id}:${live.status}:${liveFamiliesKey}`
@@ -620,7 +686,11 @@ export default function MatchDetail({ match: initialMatch }) {
   useEffect(() => {
     if (!coreRefreshKey) return undefined;
     const matchId = match.id;
-    const summaryKey = matchResourceKey(f.manifest || f.client, "summary", matchId);
+    const summaryKey = matchResourceKey(
+      f.manifest || f.client,
+      "summary",
+      matchId,
+    );
     const ac = new AbortController();
     let retryTimer = null;
     const retryDelays = [16_000, 32_000];
@@ -636,7 +706,11 @@ export default function MatchDetail({ match: initialMatch }) {
           const isTerminal = CORE_TERMINAL_STATUSES.has(fresh.status);
           const isPending = fresh.summaryState === "pending";
           if (isTerminal) {
-            setRefreshedState({ id: matchId, match: fresh, familiesKey: targetFamiliesKey });
+            setRefreshedState({
+              id: matchId,
+              match: fresh,
+              familiesKey: targetFamiliesKey,
+            });
             updateResource(summaryKey, fresh);
             // If score landed in core while events/stats are still settling in live, wait for the next WS
             // family update to re-trigger this effect; once all families are in core and summary is ready, stop.
@@ -644,12 +718,18 @@ export default function MatchDetail({ match: initialMatch }) {
             if (!isPending) return;
           }
           if (idx < retryDelays.length) {
-            retryTimer = window.setTimeout(() => attempt(idx + 1), retryDelays[idx]);
+            retryTimer = window.setTimeout(
+              () => attempt(idx + 1),
+              retryDelays[idx],
+            );
           }
         })
         .catch(() => {
           if (!ac.signal.aborted && idx < retryDelays.length) {
-            retryTimer = window.setTimeout(() => attempt(idx + 1), retryDelays[idx]);
+            retryTimer = window.setTimeout(
+              () => attempt(idx + 1),
+              retryDelays[idx],
+            );
           }
         });
     };
@@ -658,7 +738,16 @@ export default function MatchDetail({ match: initialMatch }) {
       ac.abort();
       if (retryTimer != null) window.clearTimeout(retryTimer);
     };
-  }, [coreRefreshKey, match.id, f.client, f.manifest, liveFamiliesKey, live?.families?.score, live?.families?.events, live?.families?.stats]);
+  }, [
+    coreRefreshKey,
+    match.id,
+    f.client,
+    f.manifest,
+    liveFamiliesKey,
+    live?.families?.score,
+    live?.families?.events,
+    live?.families?.stats,
+  ]);
   const kickoffMs = Date.parse(match.timeUtc || "");
   // On a cold load past kick-off while the initial /live/matches/{id} probe is in flight (~200 ms),
   // avoid flashing MatchPreview/empty overview and firing/aborting wasted reads before switching.
@@ -669,7 +758,7 @@ export default function MatchDetail({ match: initialMatch }) {
       (beforeKickoff || match.status === "in_play") &&
       Number.isFinite(kickoffMs) &&
       now >= kickoffMs) ||
-      (!live && fallbackSettling),
+    (!live && fallbackSettling),
   );
   // Keep 60 s clock ticking while liveWindow is open (even when liveOver & core in_play) so the tab
   // always crosses the 4.5 h boundary cleanly instead of polling past cutoff indefinitely (Astra #3 / Fable #8).
@@ -689,8 +778,10 @@ export default function MatchDetail({ match: initialMatch }) {
   }, [watchClock, clockEvery]);
   // PL-73: monotonic Anchor+Tick clock floor scoped to (match.id, period) while in_play.
   const [minFloor, setMinFloor] = useState({ key: "", minute: null });
-  const floorKey = live?.status === "in_play" ? `${match.id}:${live.period || ""}` : "";
-  const activeMinFloor = floorKey && minFloor.key === floorKey ? minFloor.minute : null;
+  const floorKey =
+    live?.status === "in_play" ? `${match.id}:${live.period || ""}` : "";
+  const activeMinFloor =
+    floorKey && minFloor.key === floorKey ? minFloor.minute : null;
   const effClock = useMemo(
     () => effectiveLiveMinute(live, now, { minMinute: activeMinFloor }),
     [live, now, activeMinFloor],
@@ -698,7 +789,9 @@ export default function MatchDetail({ match: initialMatch }) {
   useEffect(() => {
     if (!floorKey || !Number.isInteger(effClock.minute)) return;
     setMinFloor((prev) =>
-      prev.key === floorKey && prev.minute != null && prev.minute >= effClock.minute
+      prev.key === floorKey &&
+      prev.minute != null &&
+      prev.minute >= effClock.minute
         ? prev
         : { key: floorKey, minute: effClock.minute },
     );
@@ -706,13 +799,18 @@ export default function MatchDetail({ match: initialMatch }) {
   const liveStarted = live?.status && live.status !== "scheduled";
   const isOffUnplayed =
     !running &&
-    (match.status === "postponed" || match.status === "canceled" || match.status === "abandoned") &&
+    (match.status === "postponed" ||
+      match.status === "canceled" ||
+      match.status === "abandoned") &&
     !Number.isFinite(match.home?.score) &&
     !Number.isFinite(match.away?.score);
   const upcoming = beforeKickoff && !liveStarted;
   const inPlayNoCore = !running && !upcoming && match.status === "in_play";
   const liveTabs = useMemo(
-    () => (running || inPlayNoCore ? liveMatchViews(live, match, liveView, views) : null),
+    () =>
+      running || inPlayNoCore
+        ? liveMatchViews(live, match, liveView, views)
+        : null,
     [running, inPlayNoCore, live, match],
   );
   const tabs = running
@@ -729,14 +827,19 @@ export default function MatchDetail({ match: initialMatch }) {
       : inPlayNoCore
         ? "lineups"
         : "overview";
-  const view = tabs.some(([key]) => key === requestedView) ? requestedView : defaultView;
+  const view = tabs.some(([key]) => key === requestedView)
+    ? requestedView
+    : defaultView;
   const selectView = (value) => {
     const url = new URL(window.location.href);
     if (value === defaultView) url.searchParams.delete("view");
     else url.searchParams.set("view", value);
     window.history.replaceState(null, "", url.pathname + url.search);
   };
-  const grades = useMatchGrades(match.id, view === "overview" && !running && !inPlayNoCore && !liveProbePending);
+  const grades = useMatchGrades(
+    match.id,
+    view === "overview" && !running && !inPlayNoCore && !liveProbePending,
+  );
   const players = useMemo(
     () =>
       f.data.appearances
@@ -754,7 +857,9 @@ export default function MatchDetail({ match: initialMatch }) {
   const homeName = match.home.name ?? td("match.teamUnknown");
   const awayName = match.away.name ?? td("match.teamUnknown");
   const liveScore = running
-    ? live.status === "abandoned" && live.score?.home == null && live.score?.away == null
+    ? live.status === "abandoned" &&
+      live.score?.home == null &&
+      live.score?.away == null
       ? null
       : live.score
     : match.status !== "finished" &&
@@ -773,12 +878,18 @@ export default function MatchDetail({ match: initialMatch }) {
     td,
   );
   const shootout =
-    running || (live?.status === "finished" && live.families?.score === "core" && live.penalties)
+    running ||
+    (live?.status === "finished" &&
+      live.families?.score === "core" &&
+      live.penalties)
       ? liveShootout(live, match)
       : null;
   // How a finished match went past the 90th, from the read the chart shares (/api/forecasts/live):
   // the summary does not say it.
-  const past = useMatchWinProbability(match.id, match.status === "finished" && !running);
+  const past = useMatchWinProbability(
+    match.id,
+    match.status === "finished" && !running,
+  );
   const afterNote = shootout
     ? `${td("match.shootoutTitle")} ${shootout.score}`
     : past?.penalties
@@ -850,34 +961,64 @@ export default function MatchDetail({ match: initialMatch }) {
   const table = useCompetitionTable(match, upcoming && !liveProbePending);
   const standing = (team) => {
     const row = upcoming ? tableRow(table, team.id) : null;
-    return row ? ` · ${formatOrdinal(row.position, lang) || place(row.position)} · ${number(row.points)} ${t("common.pts")}` : "";
+    return row
+      ? ` · ${formatOrdinal(row.position, lang) || place(row.position)} · ${number(row.points)} ${t("common.pts")}`
+      : "";
   };
-  const left = upcoming ? localizeCountdown(match.timeUtc, now, td) ?? countdown(match.timeUtc, now) : null;
+  const left = upcoming
+    ? (localizeCountdown(match.timeUtc, now, td) ??
+      countdown(match.timeUtc, now))
+    : null;
   return (
     <div className="match-detail" style={teamColours}>
+      <TopBarDetailActions
+        bookmark={{
+          kind: "matches",
+          id: match.id,
+          name: `${homeName} – ${awayName}`,
+          season: seasonLabel(match.season || f.season),
+        }}
+        report={{
+          href: f.href("/rapport/", { id: match.id }),
+          label: td("match.reportLink"),
+        }}
+      />
       <MatchNav
         match={match}
         competition={competition}
         currentLive={live}
         back={
           calendarBack ? (
-            <BackLink href={calendarBack} className="match-head-back" prefix={<Icon name="back" />} label={t("nav.calendar")} />
+            <BackLink
+              href={calendarBack}
+              className="match-head-back"
+              prefix={<Icon name="back" />}
+              label={t("nav.calendar")}
+            />
           ) : (
             <BackLink
               href={
                 fromUpcoming
                   ? f.href("/matchs/", {
                       tab: "upcoming",
-                      ...(search.get("week") ? { week: search.get("week") } : {}),
+                      ...(search.get("week")
+                        ? { week: search.get("week") }
+                        : {}),
                     })
                   : f.href("/matchs/", {
                       tab: "results",
-                      ...(search.get("week") ? { week: search.get("week") } : {}),
+                      ...(search.get("week")
+                        ? { week: search.get("week") }
+                        : {}),
                     })
               }
               className="match-head-back"
               prefix={<Icon name="back" />}
-              label={fromUpcoming ? t("calendar.upcomingMatches") : t("calendar.results")}
+              label={
+                fromUpcoming
+                  ? t("calendar.upcomingMatches")
+                  : t("calendar.results")
+              }
             />
           )
         }
@@ -895,7 +1036,8 @@ export default function MatchDetail({ match: initialMatch }) {
         }
         actions={
           <>
-            <Link prefetch={false}
+            <Link
+              prefetch={false}
               className="button button-secondary match-report-link"
               href={f.href("/rapport/", { id: match.id })}
             >
@@ -910,12 +1052,16 @@ export default function MatchDetail({ match: initialMatch }) {
           </>
         }
       />
-      <section className="match-scoreboard" aria-label={td("match.scoreboardAria")}>
+      <section
+        className="match-scoreboard"
+        aria-label={td("match.scoreboardAria")}
+      >
         <h1 className="sr-only">
           {homeName} — {awayName}
         </h1>
         <div className="scoreboard-main">
-          <Link prefetch={false}
+          <Link
+            prefetch={false}
             className="scoreboard-team"
             href={teamHref(f, match, match.home)}
           >
@@ -927,7 +1073,9 @@ export default function MatchDetail({ match: initialMatch }) {
                 {match.home.formation ? (
                   <>
                     {" · "}
-                    <em className="scoreboard-formation">{match.home.formation}</em>
+                    <em className="scoreboard-formation">
+                      {match.home.formation}
+                    </em>
                   </>
                 ) : (
                   ""
@@ -943,7 +1091,9 @@ export default function MatchDetail({ match: initialMatch }) {
               <span />
               {status}
               {/* The date in the status line (§ 63.6): the scoreboard has no line above the teams. */}
-              {(match.timeUtc || match.date) && <> · {formatShortDate(match.timeUtc || match.date, locale)}</>}
+              {(match.timeUtc || match.date) && (
+                <> · {formatShortDate(match.timeUtc || match.date, locale)}</>
+              )}
               {time && !upcoming && !isOffUnplayed && <> · {time}</>}
             </span>
             <div
@@ -958,7 +1108,8 @@ export default function MatchDetail({ match: initialMatch }) {
                 </>
               ) : upcoming ? (
                 <span className="scoreboard-upcoming">{time || "—"}</span>
-              ) : isOffUnplayed || (running && live.status === "abandoned" && !liveScore) ? (
+              ) : isOffUnplayed ||
+                (running && live.status === "abandoned" && !liveScore) ? (
                 <span className="scoreboard-upcoming">{time || "—"}</span>
               ) : liveProbePending ? (
                 <span className="scoreboard-upcoming">—</span>
@@ -979,7 +1130,8 @@ export default function MatchDetail({ match: initialMatch }) {
               <span className="scoreboard-shootout">{afterNote}</span>
             )}
           </div>
-          <Link prefetch={false}
+          <Link
+            prefetch={false}
             className="scoreboard-team scoreboard-away"
             href={teamHref(f, match, match.away)}
           >
@@ -991,7 +1143,9 @@ export default function MatchDetail({ match: initialMatch }) {
                 {match.away.formation ? (
                   <>
                     {" · "}
-                    <em className="scoreboard-formation">{match.away.formation}</em>
+                    <em className="scoreboard-formation">
+                      {match.away.formation}
+                    </em>
                   </>
                 ) : (
                   ""
@@ -1015,14 +1169,15 @@ export default function MatchDetail({ match: initialMatch }) {
               </div>
             ))}
           </div>
-        ) : (
-          upcoming && !liveProbePending ? (
-            <Suspense fallback={null}>
-              <PreviewStrip match={match} />
-            </Suspense>
-          ) : running || inPlayNoCore || liveProbePending || isOffUnplayed ? null : (
-            <MatchKpis match={match} />
-          )
+        ) : upcoming && !liveProbePending ? (
+          <Suspense fallback={null}>
+            <PreviewStrip match={match} />
+          </Suspense>
+        ) : running ||
+          inPlayNoCore ||
+          liveProbePending ||
+          isOffUnplayed ? null : (
+          <MatchKpis match={match} />
         )}
       </section>
       {teamStatsFlagged(match) && (
@@ -1057,7 +1212,9 @@ export default function MatchDetail({ match: initialMatch }) {
           ) : (
             <div className="match-overview-grid">
               {/* The finished match's best grade and three leaders open its Résumé (FAILURE_MODES § 63). */}
-              {match.status === "finished" && !running && <MatchLeaders match={match} />}
+              {match.status === "finished" && !running && (
+                <MatchLeaders match={match} />
+              )}
               <MatchFlow
                 match={match}
                 live={liveScore ? live : null}
@@ -1091,19 +1248,27 @@ export default function MatchDetail({ match: initialMatch }) {
                     />
                   ))}
                 </div>
-                {!leading.length && <Empty>{td("match.noGradesCollected")}</Empty>}
+                {!leading.length && (
+                  <Empty>{td("match.noGradesCollected")}</Empty>
+                )}
               </Card>
             </div>
           ))}
         {view === "context" && (
           <Suspense
             fallback={
-              <Skeleton data-page-loading="" label={td("match.loadingContext")} />
+              <Skeleton
+                data-page-loading=""
+                label={td("match.loadingContext")}
+              />
             }
           >
             {/* Before the kick-off the preview (§ 81); from it, the absents are in « Compositions » (§ 79.7). */}
             {liveProbePending ? (
-              <Skeleton data-page-loading="" label={td("match.loadingContext")} />
+              <Skeleton
+                data-page-loading=""
+                label={td("match.loadingContext")}
+              />
             ) : upcoming ? (
               <MatchPreview match={match} />
             ) : (
@@ -1127,11 +1292,15 @@ export default function MatchDetail({ match: initialMatch }) {
               />
               {!upcoming && <MatchAbsences match={match} started />}
               {!upcoming &&
-                (!running && !inPlayNoCore ||
-                  (live?.families?.events === "core" && live?.families?.stats === "core") ||
+                ((!running && !inPlayNoCore) ||
+                  (live?.families?.events === "core" &&
+                    live?.families?.stats === "core") ||
                   match.status === "finished") && (
-                <MatchPlayersBoard key={`${match.id}:players`} match={match} />
-              )}
+                  <MatchPlayersBoard
+                    key={`${match.id}:players`}
+                    match={match}
+                  />
+                )}
             </div>
           ))}
         {view === "analyses" && (

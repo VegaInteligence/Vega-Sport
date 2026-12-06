@@ -1,6 +1,7 @@
 "use client";
 import "../team-pages.css";
 import { useSearchParams } from "next/navigation";
+import { useStaticQuery } from "../hooks/useStaticRender.js";
 import Link from "next/link";
 import React, {
   useDeferredValue,
@@ -67,7 +68,8 @@ function ClubsViewSwitch({ saved = false, savedFirst = false, href }) {
   return (
     <nav className="matches-view-switch" aria-label={t("clubs.viewAria")}>
       {tabs.map(([view, label, current]) => (
-        <Link prefetch={false}
+        <Link
+          prefetch={false}
           key={view}
           href={href("/clubs/", { clubsView: view })}
           aria-current={current ? "page" : undefined}
@@ -111,7 +113,7 @@ export default function ClubsPage() {
     [query, setQuery] = useState(""),
     [competitionId, setCompetitionId] = useState("all"),
     [paging, setPaging] = useState({ key: "", page: 1 });
-  const params = useSearchParams(),
+  const params = useStaticQuery(useSearchParams()),
     id = params.get("id") || f.entityId || null,
     hasSavedClubs = useHasSaved("clubs");
   const manifestCountries = useMemo(() => {
@@ -176,16 +178,18 @@ export default function ClubsPage() {
     },
     hasBootstrappedDirectory = Boolean(
       bootstrap?.resources &&
-        Object.hasOwn(bootstrap.resources, `compact:clubs:${compactQuery(clubsParams)}:`),
+      Object.hasOwn(
+        bootstrap.resources,
+        `compact:clubs:${compactQuery(clubsParams)}:`,
+      ),
     ),
-    directory = useCompactRead(
-      "clubs",
-      clubsParams,
-      {
-        enabled: f.compactMode && directoryView && (preselectionReady || hasBootstrappedDirectory),
-        refreshManifest: f.refreshManifest,
-      },
-    );
+    directory = useCompactRead("clubs", clubsParams, {
+      enabled:
+        f.compactMode &&
+        directoryView &&
+        (preselectionReady || hasBootstrappedDirectory),
+      refreshManifest: f.refreshManifest,
+    });
   const localClubs = useMemo(() => {
     const map = new Map();
     const competitions = new Map(f.data.competitions.map((c) => [c.id, c]));
@@ -231,7 +235,10 @@ export default function ClubsPage() {
           ? 1
           : b === "unknown"
             ? -1
-            : localizeCountry(countryLabel(a), lang).localeCompare(localizeCountry(countryLabel(b), lang), locale),
+            : localizeCountry(countryLabel(a), lang).localeCompare(
+                localizeCountry(countryLabel(b), lang),
+                locale,
+              ),
       ),
     [clubs, remoteDirectory, directory.value, lang, locale],
   );
@@ -242,7 +249,9 @@ export default function ClubsPage() {
     [countries, manifestCountries],
   );
   usePreselect("clubs", {
-    ready: Boolean(f.preferencesReady && directoryView && preselectOptions.size),
+    ready: Boolean(
+      f.preferencesReady && directoryView && preselectOptions.size,
+    ),
     candidate: clubsCountry(f.preferences?.homeCountry),
     inUrl: false,
     options: preselectOptions,
@@ -395,7 +404,11 @@ export default function ClubsPage() {
                 key={selected.id}
                 clubId={selected.id}
                 club={selected}
-                backHref={f.href("/clubs/", { clubView: "", clubScope: "", vs: "" })}
+                backHref={f.href("/clubs/", {
+                  clubView: "",
+                  clubScope: "",
+                  vs: "",
+                })}
               />
             </Suspense>
           </ClubProfileScope>
@@ -501,7 +514,12 @@ export default function ClubsPage() {
             )}
           </div>
           {remoteDirectory && directory.loading && (
-            <Skeleton data-page-loading="" label={t("clubs.loadingClubs")} kind="table" lines={8} />
+            <Skeleton
+              data-page-loading=""
+              label={t("clubs.loadingClubs")}
+              kind="table"
+              lines={8}
+            />
           )}
           {remoteDirectory && directory.error && (
             <p role="alert">
@@ -530,7 +548,8 @@ export default function ClubsPage() {
                 ? c.competitionCounts[activeCompetitionId]
                 : c.count;
               return (
-                <Link prefetch={false}
+                <Link
+                  prefetch={false}
                   className="competition-card"
                   key={c.id}
                   href={f.href("/clubs/", { id: c.id })}

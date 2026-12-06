@@ -1,0 +1,515 @@
+/* The phone's app shell (GH #422, phase 1; validated on docs/maquettes/mobile-app-a-b.html, 5–6 Dec 2026):
+   a tab bar of liquid glass with its lens, a top bar whose back button and actions are glass too, and a
+   section's pages as segments. Under 640px only: wider screens keep the header and its menus. */
+
+:root,
+html[data-theme="dark"] {
+  --glass: rgb(34 37 43 / 0.4);
+  --glass-hi: rgb(255 255 255 / 0.36);
+  --glass-lo: rgb(255 255 255 / 0.07);
+  --glass-sel: rgb(255 255 255 / 0.11);
+  --glass-lift: rgb(255 255 255 / 0.07);
+  --glass-shadow: 0 14px 34px rgb(0 0 0 / 0.5), 0 2px 8px rgb(0 0 0 / 0.3);
+  --glass-lift-shadow: 0 8px 22px rgb(0 0 0 / 0.28);
+}
+html[data-theme="light"] {
+  --glass: rgb(255 255 255 / 0.5);
+  --glass-hi: rgb(255 255 255 / 0.95);
+  --glass-lo: rgb(255 255 255 / 0.4);
+  --glass-sel: rgb(13 33 52 / 0.07);
+  --glass-lift: rgb(255 255 255 / 0.5);
+  --glass-shadow:
+    0 12px 30px rgb(13 33 52 / 0.16), 0 1px 4px rgb(13 33 52 / 0.1);
+  --glass-lift-shadow: 0 8px 22px rgb(13 33 52 / 0.14);
+}
+
+/* The phone's own parts of the top bar, and the segments: none on a wide screen. */
+.topbar-back,
+.topbar-title,
+.topbar-search,
+.topbar-page-actions,
+.section-segments {
+  display: none;
+}
+
+@media (max-width: 640px) {
+  /* ---------- Glass: a tinted, blurred fill, a light rim, a soft shadow ---------- */
+  .tabbar {
+    isolation: isolate;
+    background: var(--glass);
+    -webkit-backdrop-filter: blur(12px) saturate(1.9);
+    backdrop-filter: blur(12px) saturate(1.9);
+    box-shadow:
+      inset 0 1px 0 var(--glass-hi),
+      inset 0 -1px 0 var(--glass-lo),
+      inset 0 0 14px -6px var(--glass-hi),
+      var(--glass-shadow);
+  }
+  /* The top bar's glass is drawn by a layer behind the control: a filter on the control itself would
+     become the frame of the fixed panels it opens (the account's menu). */
+  .topbar-back,
+  .topbar .topbar-actions {
+    position: relative;
+    isolation: isolate;
+  }
+  .topbar-back::before,
+  .topbar .topbar-actions::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -2;
+    border-radius: inherit;
+    pointer-events: none;
+    background: var(--glass);
+    -webkit-backdrop-filter: blur(12px) saturate(1.9);
+    backdrop-filter: blur(12px) saturate(1.9);
+    box-shadow:
+      inset 0 1px 0 var(--glass-hi),
+      inset 0 -1px 0 var(--glass-lo),
+      inset 0 0 14px -6px var(--glass-hi),
+      var(--glass-shadow);
+  }
+  .tabbar::before,
+  .topbar-back::after,
+  .topbar .topbar-actions::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    padding: 1px;
+    border-radius: inherit;
+    pointer-events: none;
+    background: linear-gradient(
+      150deg,
+      var(--glass-hi),
+      transparent 30%,
+      transparent 70%,
+      var(--glass-lo)
+    );
+    -webkit-mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(#000 0 0) content-box exclude,
+      linear-gradient(#000 0 0);
+  }
+  /* Chromium: the bar's edges bend what lies under them (TabBar's displacement map). */
+  .tabbar.is-refracting:not(.is-mini) {
+    -webkit-backdrop-filter: blur(12px) saturate(1.9);
+    backdrop-filter: url(#tabbar-refract) blur(2.5px) saturate(1.9)
+      brightness(1.04);
+  }
+
+  /* ---------- The tab bar ---------- */
+  .tabbar {
+    position: fixed;
+    left: calc(12px + env(safe-area-inset-left, 0px));
+    right: calc(12px + env(safe-area-inset-right, 0px));
+    bottom: max(env(safe-area-inset-bottom, 0px), 14px);
+    z-index: 45;
+    display: flex;
+    align-items: stretch;
+    height: 62px;
+    padding: 4px;
+    border: 0;
+    border-radius: 31px;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    transition:
+      right 0.46s cubic-bezier(0.3, 1.25, 0.5, 1),
+      height 0.3s,
+      border-radius 0.3s;
+  }
+  /* Shrunk to its current tab while the page scrolls down. */
+  .tabbar.is-mini {
+    right: calc(100% - 80px - env(safe-area-inset-left, 0px));
+    height: 56px;
+    border-radius: 28px;
+  }
+  /* Each tab as wide as its name asks, the room left shared: « Compétitions » stays whole at 320px. */
+  .tabbar-item {
+    position: relative;
+    z-index: 1;
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    padding: 0 3px;
+    border-radius: 27px;
+    color: var(--ink);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.2;
+    letter-spacing: -0.02em;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-touch-callout: none;
+    -webkit-user-drag: none;
+    transition:
+      flex-grow 0.46s cubic-bezier(0.3, 1.25, 0.5, 1),
+      opacity 0.2s,
+      color 0.2s;
+  }
+  .tabbar-item[aria-current="page"] {
+    color: var(--accent-dark);
+  }
+  .tabbar-item:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .tabbar-item .nav-icon {
+    flex: none;
+    width: 22px;
+    height: 22px;
+    transition: transform 0.22s cubic-bezier(0.3, 1.4, 0.5, 1);
+  }
+  /* The tab under a finger dragged across the bar swells under the lens. */
+  .tabbar-item.is-under .nav-icon {
+    transform: scale(1.2);
+  }
+  .tabbar-label {
+    max-width: 100%;
+    max-height: 14px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    transition:
+      max-height 0.3s,
+      opacity 0.2s;
+  }
+  .tabbar.is-mini .tabbar-item:not([aria-current="page"]) {
+    flex: 0.0001 1 0;
+    padding: 0;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .tabbar.is-mini .tabbar-label {
+    max-height: 0;
+    opacity: 0;
+  }
+  /* The lens: a drop of glass under the current tab. */
+  .tabbar-lens {
+    position: absolute;
+    top: 4px;
+    bottom: 4px;
+    left: 0;
+    width: 0;
+    border-radius: 27px;
+    background: var(--glass-sel);
+    box-shadow: inset 0 1px 0 var(--glass-lo);
+    pointer-events: none;
+    transition:
+      transform 0.5s cubic-bezier(0.3, 1.3, 0.45, 1),
+      width 0.5s cubic-bezier(0.3, 1.3, 0.45, 1),
+      scale 0.24s cubic-bezier(0.3, 1.4, 0.5, 1),
+      opacity 0.2s,
+      background-color 0.2s,
+      box-shadow 0.2s;
+  }
+  .tabbar-lens.is-dragging {
+    transition:
+      scale 0.24s cubic-bezier(0.3, 1.4, 0.5, 1),
+      background-color 0.2s,
+      box-shadow 0.2s;
+  }
+  .tabbar-lens.is-lifted {
+    scale: 1.12 1.24;
+    background: var(--glass-lift);
+    box-shadow:
+      inset 0 1px 0 var(--glass-hi),
+      inset 0 -1px 0 var(--glass-lo),
+      inset 0 0 0 1px var(--glass-lo),
+      var(--glass-lift-shadow);
+  }
+  .tabbar-lens.is-squishing {
+    animation: tabbar-squish 0.5s cubic-bezier(0.3, 1.2, 0.5, 1);
+  }
+  .tabbar.is-mini .tabbar-lens,
+  .tabbar.is-expanding .tabbar-lens {
+    opacity: 0;
+  }
+  .tabbar-filters {
+    position: absolute;
+    width: 0;
+    height: 0;
+    overflow: hidden;
+    pointer-events: none;
+  }
+  /* The page fades a little under the floating bar. */
+  .app-shell::after {
+    content: "";
+    position: fixed;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 44;
+    height: 96px;
+    pointer-events: none;
+    background: linear-gradient(
+      transparent,
+      color-mix(in srgb, var(--bg) 55%, transparent)
+    );
+  }
+
+  /* ---------- The top bar ---------- */
+  /* No band: the page shows under it, and a blurred fade at its edge once the page has scrolled. */
+  .topbar {
+    gap: 8px;
+    border-bottom: 0;
+    background: transparent;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .topbar::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 -26px;
+    z-index: -1;
+    pointer-events: none;
+    opacity: 0;
+    background: linear-gradient(var(--bg) 30%, transparent);
+    -webkit-backdrop-filter: blur(6px);
+    backdrop-filter: blur(6px);
+    -webkit-mask: linear-gradient(#000 50%, transparent);
+    mask: linear-gradient(#000 50%, transparent);
+    transition: opacity 0.2s;
+  }
+  .topbar.is-scrolled::before {
+    opacity: 1;
+  }
+  /* Away from a tab's root, the back button takes the logo's place. */
+  .topbar.is-detail .brand {
+    display: none;
+  }
+  .topbar-back {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 44px;
+    height: 44px;
+    margin-left: -4px;
+    border-radius: 22px;
+    color: var(--ink-strong);
+    -webkit-tap-highlight-color: transparent;
+  }
+  .topbar-back .icon {
+    width: 26px;
+    height: 26px;
+    margin-left: -2px;
+  }
+  .topbar-back:focus-visible,
+  .topbar-search:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  /* The page's title, once its heading has slid under the bar. */
+  .topbar-title {
+    display: block;
+    position: absolute;
+    top: calc(env(safe-area-inset-top, 0px) + 26px);
+    left: 50%;
+    max-width: calc(100% - 2 * (var(--page-gutter) + 104px));
+    overflow: hidden;
+    color: var(--ink-strong);
+    font-size: 16px;
+    font-weight: 700;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    opacity: 0;
+    pointer-events: none;
+    transform: translate(-50%, calc(-50% + 4px));
+    transition:
+      opacity 0.2s,
+      transform 0.2s;
+  }
+  .topbar.is-condensed .topbar-title {
+    opacity: 1;
+    transform: translate(-50%, -50%);
+  }
+  .topbar:has(.topbar-page-actions > :nth-child(3)) .topbar-title {
+    max-width: calc(100% - 2 * (var(--page-gutter) + 132px));
+  }
+  /* The search and the account: one capsule of glass at the right. */
+  .topbar .topbar-actions {
+    flex: none;
+    gap: 0;
+    height: 44px;
+    margin-left: auto;
+    border-radius: 22px;
+  }
+  .topbar .topbar-actions .account-entry {
+    border-color: transparent;
+    border-radius: 22px;
+    background: transparent;
+  }
+  .topbar-search {
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border: 0;
+    border-radius: 22px;
+    background: transparent;
+    color: var(--ink);
+    -webkit-tap-highlight-color: transparent;
+  }
+  .topbar-search .icon {
+    width: 20px;
+    height: 20px;
+  }
+  .topbar-search:active,
+  .topbar .topbar-actions .account-entry:active {
+    background: var(--glass-sel);
+  }
+
+  /* A detail page's actions (bookmark, compare, report: TopBarActions.jsx) take the capsule, as in the
+     prototype; search and the account wait on the tab's root. */
+  .topbar.is-detail .topbar-page-actions:not(:empty) {
+    display: flex;
+    padding: 0 2px;
+  }
+  .topbar.is-detail:has(.topbar-page-actions:not(:empty))
+    :is(.topbar-search, .account-entry) {
+    display: none;
+  }
+  .topbar .topbar-page-actions > :is(a, button) {
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 44px;
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 22px;
+    background: transparent;
+    box-shadow: none;
+    color: var(--ink);
+    -webkit-tap-highlight-color: transparent;
+  }
+  .topbar .topbar-page-actions .icon {
+    width: 20px;
+    height: 20px;
+  }
+  .topbar .topbar-page-actions > :is(a, button):active {
+    background: var(--glass-sel);
+  }
+  .topbar .topbar-page-actions > :is(a, button):focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .topbar .topbar-page-actions > [aria-pressed="true"] {
+    color: var(--accent-dark);
+  }
+  .topbar .topbar-page-actions > .research-bookmark.is-saved .icon {
+    fill: currentColor;
+  }
+  .topbar .topbar-page-actions > :disabled {
+    opacity: 0.45;
+  }
+  /* The page's own copies of those actions. */
+  :root
+    main.workspace
+    :is(.team-hero-actions, .match-head-actions, .player-actions) {
+    display: none;
+  }
+
+  /* The « ← » links of a match's, a club's, a nation's and a player's page: the top bar's back button
+     replaces them. Weighed above the pages' own rules (:root .players-page .player-back). */
+  :root main.workspace :is(.match-head-back, .competition-back, .player-back) {
+    display: none;
+  }
+
+  /* ---------- A section's pages, as segments ---------- */
+  .section-segments {
+    display: flex;
+    gap: 2px;
+    margin: 0 0 12px;
+    padding: 2px;
+    border-radius: 10px;
+    background: var(--surface-subtle);
+  }
+  .section-segments a {
+    flex: 1 1 auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 0;
+    min-height: 30px;
+    padding: 0 10px;
+    border-radius: 8px;
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    -webkit-tap-highlight-color: transparent;
+    transition:
+      background-color 0.15s,
+      color 0.15s;
+  }
+  .section-segments a[aria-current="page"] {
+    background: var(--segment-on);
+    color: var(--ink-strong);
+    box-shadow: 0 1px 3px rgb(0 0 0 / 0.18);
+  }
+  .section-segments a:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+}
+
+@keyframes tabbar-squish {
+  35% {
+    scale: 1.16 0.9;
+  }
+}
+
+@media (max-width: 640px) and (prefers-reduced-motion: reduce) {
+  .tabbar,
+  .tabbar-item,
+  .tabbar-item .nav-icon,
+  .tabbar-label,
+  .tabbar-lens,
+  .tabbar-lens.is-dragging,
+  .topbar::before,
+  .topbar-title,
+  .section-segments a {
+    transition: none;
+  }
+  .tabbar-lens.is-squishing {
+    animation: none;
+  }
+}
+/* Without transparency (asked for, or not drawn by the browser): plain surfaces. */
+@media (max-width: 640px) and (prefers-reduced-transparency: reduce) {
+  .tabbar,
+  .tabbar.is-refracting:not(.is-mini),
+  .topbar-back::before,
+  .topbar .topbar-actions::before {
+    background: var(--surface-raised);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .topbar::before {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+@supports not (
+  (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))
+) {
+  @media (max-width: 640px) {
+    .tabbar,
+    .topbar-back::before,
+    .topbar .topbar-actions::before {
+      background: var(--surface-raised);
+    }
+  }
+}

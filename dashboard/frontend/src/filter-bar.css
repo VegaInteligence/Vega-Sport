@@ -29,12 +29,13 @@ html[data-theme="light"] {
   --veil-line: rgb(11 13 15 / 0.07);
 }
 @media (max-width: 640px) {
+  /* The phone's pills: 30px, 13px text (GH #422, phone-density.css). */
   html {
-    --pill-h: 36px;
-    --pill-h-sm: 36px;
-    --pill-pad: 14px;
-    --pill-text: 14px;
-    --pill-text-sm: 14px;
+    --pill-h: 30px;
+    --pill-h-sm: 30px;
+    --pill-pad: 12px;
+    --pill-text: 13px;
+    --pill-text-sm: 13px;
   }
 }
 
@@ -358,7 +359,8 @@ html[data-theme="light"] {
   height: 15px;
 }
 .home-settings-search input[type="search"],
-.home-settings-search.home-settings-search input[type="search"]:is(:hover, :focus, :focus-visible) {
+.home-settings-search.home-settings-search
+  input[type="search"]:is(:hover, :focus, :focus-visible) {
   flex: 1;
   min-width: 0;
   height: 100%;
@@ -518,7 +520,6 @@ html[data-theme="light"]
   }
 }
 
-
 /* ----------------------------------------------------------------- the account's country menu (§ 77, regression of § 76)
    HomeCountryMenu draws the bar's old `.nav-menu-panel`, whose box went with f2d62a6: a floating menu again. */
 .home-country-menu.nav-menu-panel {
@@ -555,12 +556,12 @@ html[data-theme="light"]
   .home-settings {
     display: flex;
     width: 100%;
-    height: 42px;
+    height: calc(var(--pill-h) + 6px);
   }
   .home-settings-segment {
     flex: 1 1 0;
     justify-content: center;
-    height: 36px;
+    height: var(--pill-h);
     padding: 0 10px;
   }
   .home-settings-segment > span {

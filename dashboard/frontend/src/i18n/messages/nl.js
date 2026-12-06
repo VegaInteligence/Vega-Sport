@@ -1,6 +1,7 @@
 export default Object.freeze({
   "meta.title": "Vega Intelligence — Voetbalanalyse",
-  "meta.description": "Vega Intelligence: voetbalstatistieken, wedstrijdanalyses, spelers en competities.",
+  "meta.description":
+    "Vega Intelligence: voetbalstatistieken, wedstrijdanalyses, spelers en competities.",
 
   "nav.home": "Overzicht",
   "nav.homeShort": "Start",
@@ -16,6 +17,11 @@ export default Object.freeze({
   "nav.powerRankingShort": "Ranking",
   "nav.playerRanking": "Ballon d’Or-race",
   "nav.calendar": "Programma",
+  "nav.matches": "Wedstrijden",
+  "nav.backTo": "Terug: {label}",
+  "nav.segmentAllCompetitions": "Alle",
+  "nav.segmentAllPlayers": "Alle",
+  "nav.segmentBallonDor": "Ballon d’Or",
   "nav.search": "Zoeken",
   "nav.searchAria": "Zoek een speler, club of competitie",
   "nav.searchPlaceholder": "Zoek speler, club, competitie…",
@@ -134,10 +140,12 @@ export default Object.freeze({
   "home.latestWeek": "Laatste speelweek",
   "home.currentWeek": "Huidige week",
   "home.emptyArchived": "Geen afgelopen wedstrijden voor deze selectie.",
-  "home.emptyCurrent": "Deze week geen afgelopen wedstrijden voor deze selectie.",
+  "home.emptyCurrent":
+    "Deze week geen afgelopen wedstrijden voor deze selectie.",
   "home.viewCurrentSeason": "Huidig seizoen bekijken",
   "home.noMatchesWeek": "Geen afgelopen wedstrijden beschikbaar deze week.",
-  "home.noEligibleGrade": "Geen geldige cijfers voor deze periode (min. 60 min).",
+  "home.noEligibleGrade":
+    "Geen geldige cijfers voor deze periode (min. 60 min).",
   "home.settingsAria": "Pagina-instellingen",
   "home.seasonLabel": "Seizoen",
   "home.seasonAria": "Seizoen: {season}",
@@ -153,8 +161,10 @@ export default Object.freeze({
   "home.tickerResultsAndUpcoming": "Uitslagen en komende wedstrijden {range}",
   "home.tickerResults": "Uitslagen {range}",
   "home.viewMatchAria": "Bekijk {home} – {away}",
-  "home.preMatchForecastAria": "Voorbeschouwing: {home} {homePct}%, gelijk {drawPct}%, {away} {awayPct}%",
-  "home.liveForecastAria": "Live kansen: {home} {homePct}%, gelijk {drawPct}%, {away} {awayPct}%",
+  "home.preMatchForecastAria":
+    "Voorbeschouwing: {home} {homePct}%, gelijk {drawPct}%, {away} {awayPct}%",
+  "home.liveForecastAria":
+    "Live kansen: {home} {homePct}%, gelijk {drawPct}%, {away} {awayPct}%",
 
   "home.motwKicker": "Topper van de week",
   "home.scoreAria": "Stand {home} tegen {away}, bekijk wedstrijd",
@@ -176,10 +186,14 @@ export default Object.freeze({
   "home.statSaves": "Reddingen",
   "home.bestMatchGrade": "Hoogste wedstrijdcijfer",
   "home.fullMatchAnalysis": "Volledige wedstrijdanalyse",
-  "home.verdictUpsetDraw": "{leader} creëerde {leaderXg} xG tegen {otherXg}, maar bleef steken op gelijkspel.",
-  "home.verdictUpsetLoss": "{leader} creëerde {leaderXg} xG tegen {otherXg}, maar verloor.",
-  "home.verdictDominated": "{leader} domineerde de kansen: {leaderXg} xG tegen {otherXg}.",
-  "home.verdictBalanced": "Evenwichtige kansenverhouding: {homeXg} xG tegen {awayXg}.",
+  "home.verdictUpsetDraw":
+    "{leader} creëerde {leaderXg} xG tegen {otherXg}, maar bleef steken op gelijkspel.",
+  "home.verdictUpsetLoss":
+    "{leader} creëerde {leaderXg} xG tegen {otherXg}, maar verloor.",
+  "home.verdictDominated":
+    "{leader} domineerde de kansen: {leaderXg} xG tegen {otherXg}.",
+  "home.verdictBalanced":
+    "Evenwichtige kansenverhouding: {homeXg} xG tegen {awayXg}.",
 
   "home.numberKicker": "Cijfer van de week",
   "home.numberGoalMargin": "doelpunten verschil:",
@@ -218,7 +232,8 @@ export default Object.freeze({
   "home.finishingWasteful": "Slordig",
   "home.finishingClinicalTitle": "Ze scoren meer dan verwacht",
   "home.finishingWastefulTitle": "Ze hadden meer goals moeten hebben",
-  "home.finishingLead": "Gemaakte doelpunten (●) vergeleken met verwachte doelpunten (○ xG) dit seizoen.",
+  "home.finishingLead":
+    "Gemaakte doelpunten (●) vergeleken met verwachte doelpunten (○ xG) dit seizoen.",
 
   "home.seasonScorersTitle": "Topscorers van het seizoen",
   "home.seasonAssistersTitle": "Meeste assists dit seizoen",
@@ -231,7 +246,8 @@ export default Object.freeze({
 
   "home.titleRaceKicker": "Titelstrijd",
   "home.titleRaceHeading": "Wie loopt uit aan kop?",
-  "home.titleRaceAria": "Cumulatieve punten van de top {count} na {played} speelrondes",
+  "home.titleRaceAria":
+    "Cumulatieve punten van de top {count} na {played} speelrondes",
   "home.fullStandings": "Volledige stand",
   "home.leagueLabel": "Competitie",
   "home.levelOnPoints": "Gelijk in punten",
@@ -265,14 +281,18 @@ export default Object.freeze({
   "home.bdoChipClosed": "Vega Ballon d’Or · na de kwartfinales",
   "home.bdoTitleOpen": "De Vega-seizoensranglijst",
   "home.bdoTitleClosed": "De ranglijst is nog niet gepubliceerd",
-  "home.bdoDescBase": "Elke speler wordt wedstrijd per wedstrijd afgezet tegen de verwachtingen voor zijn positie.",
-  "home.bdoDescOpen": "De kwartfinales van de Champions League zijn gespeeld: de race verschijnt hier zodra de stand is berekend.",
-  "home.bdoDescClosed": "De race verschijnt hier direct na de returns van de kwartfinales van de Champions League.",
+  "home.bdoDescBase":
+    "Elke speler wordt wedstrijd per wedstrijd afgezet tegen de verwachtingen voor zijn positie.",
+  "home.bdoDescOpen":
+    "De kwartfinales van de Champions League zijn gespeeld: de race verschijnt hier zodra de stand is berekend.",
+  "home.bdoDescClosed":
+    "De race verschijnt hier direct na de returns van de kwartfinales van de Champions League.",
   "home.bdoLeading": "Aan kop:",
   "home.bdoPodiumPending": "Podium volgt",
   "home.bdoRaceChip": "De race is begonnen",
   "home.bdoRaceTitle": "De Ballon d’Or-race",
-  "home.bdoRaceDesc": "De kwartfinales van de Champions League zijn voorbij: tijd voor de eindsprint. Dit is de Vega-seizoensranglijst.",
+  "home.bdoRaceDesc":
+    "De kwartfinales van de Champions League zijn voorbij: tijd voor de eindsprint. Dit is de Vega-seizoensranglijst.",
   "home.colPlayer": "Speler",
   "home.colPosition": "Positie",
   "home.colScore": "Score",
@@ -321,15 +341,20 @@ export default Object.freeze({
   "ranking.clubsCount": "{count} clubs",
   "ranking.playersCount": "{count} spelers{roleSuffix}",
   "ranking.nationsCount": "{count} teams",
-  "ranking.playersRankedCount": "{count} gerangschikte spelers{roleSuffix} · voorlopige posities tonen de reden",
+  "ranking.playersRankedCount":
+    "{count} gerangschikte spelers{roleSuffix} · voorlopige posities tonen de reden",
   "ranking.atThisPosition": " op deze positie",
-  "ranking.playersFallbackNote": "Alle spelers die dit seizoen speelden, gerangschikt op hun Vega-score",
-  "ranking.clubsNote": "Sterkte van elke club gemeten aan de hand van Elo over alle wedstrijden; de verandering geldt voor het seizoen. De score op 100 is de kans om een gemiddelde eersteklasser op neutraal terrein te verslaan (gelijkspel telt half mee).",
-  "ranking.playerScoreHint": "Vega-score op 100: bijdrage gecorrigeerd voor het competitieniveau. Aan het begin van het seizoen telt het vorige seizoen nog licht mee.",
+  "ranking.playersFallbackNote":
+    "Alle spelers die dit seizoen speelden, gerangschikt op hun Vega-score",
+  "ranking.clubsNote":
+    "Sterkte van elke club gemeten aan de hand van Elo over alle wedstrijden; de verandering geldt voor het seizoen. De score op 100 is de kans om een gemiddelde eersteklasser op neutraal terrein te verslaan (gelijkspel telt half mee).",
+  "ranking.playerScoreHint":
+    "Vega-score op 100: bijdrage gecorrigeerd voor het competitieniveau. Aan het begin van het seizoen telt het vorige seizoen nog licht mee.",
   "ranking.clubScoreHint": "Clubsterkte (Elo) geschaald naar 100.",
   "ranking.clubScoreTitle": "Clubscore op 100",
   "ranking.provisionalRank": "Voorlopige positie",
-  "ranking.noSelectionRanking": "Geen ranglijst gepubliceerd voor deze selectie.",
+  "ranking.noSelectionRanking":
+    "Geen ranglijst gepubliceerd voor deze selectie.",
   "ranking.noSeasonRanking": "Geen ranglijst gepubliceerd voor dit seizoen.",
   "ranking.pagesAria": "Ranglijstpagina’s",
   "ranking.allPositions": "Alle posities",
@@ -365,11 +390,13 @@ export default Object.freeze({
   "ballonDor.criterionCollective": "Teamprijzen",
   "ballonDor.criterionFairPlay": "Klasse & fair play",
   "ballonDor.fairPlayNeutral": "Niet gemeten (neutraal)",
-  "ballonDor.criteriaAria": "Uitsplitsing van de drie Ballon d’Or-criteria voor {name}",
+  "ballonDor.criteriaAria":
+    "Uitsplitsing van de drie Ballon d’Or-criteria voor {name}",
   "ballonDor.toBeRevealed": "Nog te onthullen",
   "ballonDor.clubPositionPlaceholder": "Club · positie",
   "ballonDor.seasonScore": "Seizoensscore",
-  "ballonDor.seasonScoreHint": "Alleen dit seizoen: individuele prestaties, teamprestaties en topwedstrijden.",
+  "ballonDor.seasonScoreHint":
+    "Alleen dit seizoen: individuele prestaties, teamprestaties en topwedstrijden.",
   "ballonDor.leadOver": "voor op {name}",
   "ballonDor.rankEntryAria": "Positie {rank}: {name}, {team}",
   "ballonDor.rankRevealAria": "Positie {rank}, nog te onthullen",
@@ -378,17 +405,23 @@ export default Object.freeze({
   "ballonDor.gapToFirst": "Achterstand op nr. 1",
   "ballonDor.breakoutsTitle": "Doorbraken",
   "ballonDor.breakoutsCol": "Voor",
-  "ballonDor.breakoutsColTitle": "Aandeel basisspelers op deze positie dat per 90 minuten wordt overtroffen",
-  "ballonDor.breakoutsNote": "Spelers onder de 23 die nog te weinig speelden voor de hoofdranglijst, niet eerder een heel seizoen basisspeler waren, maar per 90 minuten al beter presteren dan de meeste basisspelers op hun positie. ‘Voor’: percentage van die basisspelers dat zij overtreffen. Alleen spelers met bekende geboortedatum zijn opgenomen.",
+  "ballonDor.breakoutsColTitle":
+    "Aandeel basisspelers op deze positie dat per 90 minuten wordt overtroffen",
+  "ballonDor.breakoutsNote":
+    "Spelers onder de 23 die nog te weinig speelden voor de hoofdranglijst, niet eerder een heel seizoen basisspeler waren, maar per 90 minuten al beter presteren dan de meeste basisspelers op hun positie. ‘Voor’: percentage van die basisspelers dat zij overtreffen. Alleen spelers met bekende geboortedatum zijn opgenomen.",
   "ballonDor.methodTitle": "Hoe de ranglijst wordt opgebouwd",
   "ballonDor.step1Title": "Elke wedstrijd",
-  "ballonDor.step1Text": "De prestatie wordt vergeleken met wat op die positie in die wedstrijd wordt verwacht. Grote affiches wegen zwaarder: Champions League, knock-outfases, WK.",
+  "ballonDor.step1Text":
+    "De prestatie wordt vergeleken met wat op die positie in die wedstrijd wordt verwacht. Grote affiches wegen zwaarder: Champions League, knock-outfases, WK.",
   "ballonDor.step2Title": "Per onderdeel",
-  "ballonDor.step2Text": "Afwerking, creatie, opbouw, verdediging en balbezit, gewogen per positie.",
+  "ballonDor.step2Text":
+    "Afwerking, creatie, opbouw, verdediging en balbezit, gewogen per positie.",
   "ballonDor.step3Title": "Over het seizoen",
-  "ballonDor.step3Text": "Van 1 augustus tot 31 juli: cumulatieve bijdrage en niveau per 90 minuten, plus clubsterkte op een gezamenlijke schaal over competities heen.",
+  "ballonDor.step3Text":
+    "Van 1 augustus tot 31 juli: cumulatieve bijdrage en niveau per 90 minuten, plus clubsterkte op een gezamenlijke schaal over competities heen.",
   "ballonDor.step4Title": "Tussen posities",
-  "ballonDor.step4Text": "Elke speler wordt afgezet tegen het gemiddelde van zijn positie; de beste 30 uit eersteklasseclubs worden samengebracht.",
+  "ballonDor.step4Text":
+    "Elke speler wordt afgezet tegen het gemiddelde van zijn positie; de beste 30 uit eersteklasseclubs worden samengebracht.",
 
   "calendar.matchesViewAria": "Wedstrijdweergave",
   "calendar.myMatches": "Mijn wedstrijden",
@@ -427,16 +460,21 @@ export default Object.freeze({
   "calendar.finishedCount_other": "{count} afgelopen",
   "calendar.parisTime": "Parijse tijd",
   "calendar.parisTimeCap": "Parijse tijd",
-  "calendar.tooManyMatches": "Te veel wedstrijden op deze dag om ze allemaal te tonen: kies een competitie of zoek een club.",
+  "calendar.tooManyMatches":
+    "Te veel wedstrijden op deze dag om ze allemaal te tonen: kies een competitie of zoek een club.",
   "calendar.upcomingThisWeek": "Aankomend deze week",
   "calendar.upcomingMatches": "Aankomende wedstrijden",
   "calendar.onThisPage": " op deze pagina",
   "calendar.allUpcoming": "Alle aankomende wedstrijden",
   "calendar.emptyPage": "Geen aankomende wedstrijden op deze pagina.",
-  "calendar.emptySeasonWeek": "Geen aankomende wedstrijden in dit seizoen voor deze week.",
-  "calendar.emptyScopedWeek": "Geen aankomende wedstrijden deze week voor je competities en filters.",
-  "calendar.emptyFilteredWeek": "Geen aankomende wedstrijden deze week voor deze filters.",
-  "calendar.moreOnNextPage": "Op de volgende pagina kunnen meer wedstrijden staan.",
+  "calendar.emptySeasonWeek":
+    "Geen aankomende wedstrijden in dit seizoen voor deze week.",
+  "calendar.emptyScopedWeek":
+    "Geen aankomende wedstrijden deze week voor je competities en filters.",
+  "calendar.emptyFilteredWeek":
+    "Geen aankomende wedstrijden deze week voor deze filters.",
+  "calendar.moreOnNextPage":
+    "Op de volgende pagina kunnen meer wedstrijden staan.",
   "calendar.currentSeason": "Huidig seizoen",
 
   "competitions.myCompetitions": "Mijn competities",
@@ -446,8 +484,10 @@ export default Object.freeze({
   "competitions.supplementalNote": "Seizoen 2026/2027 of jaar 2026.",
   "competitions.supplementalAria": "Aanvullende gegevens",
   "competitions.noData": "Geen gegevens.",
-  "competitions.domesticCupsUnavailable": "Nationale bekers zijn niet beschikbaar.",
-  "competitions.unknownOrUnavailable": "Onbekende of niet-beschikbare competitie.",
+  "competitions.domesticCupsUnavailable":
+    "Nationale bekers zijn niet beschikbaar.",
+  "competitions.unknownOrUnavailable":
+    "Onbekende of niet-beschikbare competitie.",
   "competitions.standingsTab": "Stand",
   "competitions.bracketTab": "Schema",
   "competitions.groupsTab": "Groepen",
@@ -460,11 +500,14 @@ export default Object.freeze({
   "competitions.orderRecentFirst": "Meest recente uitslagen eerst",
   "competitions.orderUpcomingFirst": "Eerstvolgende wedstrijden eerst",
   "competitions.orderMixed": "Recente uitslagen, daarna aankomende wedstrijden",
-  "competitions.noFinishedSeason": "Geen gespeelde wedstrijden beschikbaar voor dit seizoen.",
+  "competitions.noFinishedSeason":
+    "Geen gespeelde wedstrijden beschikbaar voor dit seizoen.",
   "competitions.noMatchesCollected": "Geen wedstrijden verzameld.",
   "competitions.legendToggle": "Legenda van de stand",
-  "competitions.legendObserved": "Kleuren: de competitie waarin elke club het volgende seizoen speelde.",
-  "competitions.legendUefa": "Europese tickets volgens de UEFA-landenranglijst ({rank}{perf}{prov}), exclusief bekerwinnaars.",
+  "competitions.legendObserved":
+    "Kleuren: de competitie waarin elke club het volgende seizoen speelde.",
+  "competitions.legendUefa":
+    "Europese tickets volgens de UEFA-landenranglijst ({rank}{perf}{prov}), exclusief bekerwinnaars.",
   "competitions.legendPerfSpot": ", extra Europees prestatieticket",
   "competitions.legendProvisional": ", voorlopig",
   "competitions.zone.cl": "Champions League",
@@ -478,13 +521,16 @@ export default Object.freeze({
   "competitions.zone.relegation": "Degradatie",
   "competitions.zone.ko": "Direct naar achtste finales",
   "competitions.zone.ko-po": "Tussenronde",
-  "competitions.complexFormat": "Met deze competitieopzet kan geen stand worden berekend uit alleen uitslagen.",
-  "competitions.noResultsForStandings": "Geen gespeelde uitslagen om een stand te berekenen.",
+  "competitions.complexFormat":
+    "Met deze competitieopzet kan geen stand worden berekend uit alleen uitslagen.",
+  "competitions.noResultsForStandings":
+    "Geen gespeelde uitslagen om een stand te berekenen.",
   "competitions.matchesCounted": "{count} wedstrijden meegeteld",
   "competitions.lastMatchOn": " · laatste wedstrijd op {date}",
   "competitions.standingsRegionAria": "Competitiestand",
   "competitions.standingsNamedAria": "Stand {name}",
-  "competitions.standingsDerivedCaption": "Stand berekend op basis van beschikbare uitslagen",
+  "competitions.standingsDerivedCaption":
+    "Stand berekend op basis van beschikbare uitslagen",
   "competitions.standingsNamedCaption": "Stand: {name}",
   "competitions.tableIndex": "Stand {index}",
   "competitions.colPts": "Pnt",
@@ -495,8 +541,10 @@ export default Object.freeze({
   "competitions.colGF": "DV",
   "competitions.colGA": "DT",
   "competitions.colGD": "DS",
-  "competitions.derivedDisclaimer": "Stand berekend op basis van beschikbare uitslagen. Puntenaftrek en bepaalde tie-breakers zijn niet meegenomen.",
-  "competitions.excludedMatches": " {count} gespeelde wedstrijd(en) zonder bruikbare uitslag uitgesloten.",
+  "competitions.derivedDisclaimer":
+    "Stand berekend op basis van beschikbare uitslagen. Puntenaftrek en bepaalde tie-breakers zijn niet meegenomen.",
+  "competitions.excludedMatches":
+    " {count} gespeelde wedstrijd(en) zonder bruikbare uitslag uitgesloten.",
   "competitions.loadingStandings": "Stand laden…",
   "competitions.unnamedPhases": "De naam van sommige fases is niet vermeld.",
   "competitions.phaseAria": "Fase van de stand",
@@ -511,9 +559,12 @@ export default Object.freeze({
   "competitions.splitGroup.relegationPlayoffs": "Degradatiegroep",
   "competitions.splitGroup.europePlayoffs": "Europagroep",
   "competitions.splitGroup.group": "Groep {name}",
-  "competitions.standingsTempUnavailable": "De stand is tijdelijk niet beschikbaar.",
-  "competitions.noSeasonStandings": "Voor dit seizoen is geen stand beschikbaar.",
-  "competitions.standingsUnavailableNow": "De stand is momenteel niet beschikbaar voor deze competitie.",
+  "competitions.standingsTempUnavailable":
+    "De stand is tijdelijk niet beschikbaar.",
+  "competitions.noSeasonStandings":
+    "Voor dit seizoen is geen stand beschikbaar.",
+  "competitions.standingsUnavailableNow":
+    "De stand is momenteel niet beschikbaar voor deze competitie.",
 
   "clubs.explore": "Ontdekken",
   "clubs.myClubs": "Favorieten",
@@ -572,7 +623,8 @@ export default Object.freeze({
   "players.compareAndSave": "Vergelijken en opslaan",
   "players.compareAria": "{name} vergelijken",
   "players.matchesRecorded": "{observed} / {total} wedstrijden geregistreerd",
-  "players.scoreTitle": "Vega-seizoensscore op 100: heel het seizoen, volume, wedstrijdkwaliteit en clubniveau",
+  "players.scoreTitle":
+    "Vega-seizoensscore op 100: heel het seizoen, volume, wedstrijdkwaliteit en clubniveau",
   "players.gradeTitle": "Gemiddeld wedstrijdcijfer op 10",
   "players.emptyFiltered": "Geen spelers voor deze filters.",
   "players.paginationAria": "Spelerspaginering",
@@ -591,19 +643,22 @@ export default Object.freeze({
   "nations.colTeam": "Landenteam",
   "nations.colElo": "Vega-Elo",
   "nations.colEvolution": "Verloop",
-  "nations.colEvolutionHint": "Elo-verandering sinds het begin van het seizoen.",
+  "nations.colEvolutionHint":
+    "Elo-verandering sinds het begin van het seizoen.",
   "nations.colRecord": "Balans W · G · V",
   "nations.colResultsMinusExpected": "Resultaten − verwacht",
   "nations.worldRankingTitle": "Wereldranglijst",
   "nations.recordShort": "Balans",
   "nations.resultsMinusExpectedShort": "Res. − verw.",
-  "nations.colResultsMinusExpectedHint": "Behaalde punten (1 voor winst, ½ voor gelijkspel) minus de vooraf verwachte Elo-punten.",
+  "nations.colResultsMinusExpectedHint":
+    "Behaalde punten (1 voor winst, ½ voor gelijkspel) minus de vooraf verwachte Elo-punten.",
   "nations.colLastMatch": "Laatste wedstrijd",
   "nations.emptySaved": "Geen opgeslagen landenteams.",
   "nations.emptyFiltered": "Geen overeenkomend landenteam.",
 
   "archives.coverageLimits": "Dekking en beperkingen",
-  "archives.coverageText": "De dekking verschilt per competitie en kan onvolledig zijn; deze archieven bevatten geen xG. Doelpunten zijn gekoppeld op basis van namen, data en uitslagen en kunnen incidenteel afwijken. Doelpunttypes zoals eigen doelpunten of strafschoppen zijn niet gegarandeerd.",
+  "archives.coverageText":
+    "De dekking verschilt per competitie en kan onvolledig zijn; deze archieven bevatten geen xG. Doelpunten zijn gekoppeld op basis van namen, data en uitslagen en kunnen incidenteel afwijken. Doelpunttypes zoals eigen doelpunten of strafschoppen zijn niet gegarandeerd.",
   "archives.emptySelection": "Geen wedstrijden voor deze selectie.",
   "archives.unverifiedDate": "Datum niet geverifieerd",
   "archives.goalsAria": "Doelpunten van {home} – {away}",
@@ -612,7 +667,8 @@ export default Object.freeze({
   "archives.updatedTitle": "Archieven bijgewerkt",
   "archives.updatedText": "Vind deze wedstrijd terug in de archieflijst.",
   "archives.matchNotFound": "Wedstrijd niet gevonden",
-  "archives.noArchivedGoals": "Geen gearchiveerde doelpunten voor deze wedstrijd.",
+  "archives.noArchivedGoals":
+    "Geen gearchiveerde doelpunten voor deze wedstrijd.",
   "archives.seasonAria": "Archiefseizoen",
   "archives.competitionAria": "Archiefcompetitie",
   "archives.searchAria": "Zoek een team of doelpuntenmaker in het archief",
@@ -731,7 +787,8 @@ export default Object.freeze({
   "filters.removeMinutesAria": "Speeltijdfilter verwijderen",
   "filters.removeFilterAria": "Filter {label} verwijderen",
   "filters.removeMatchFilter": "Wedstrijdfilter verwijderen",
-  "filters.partialLoading": "Top 7 + UEFA weergegeven, overige competities worden geladen…",
+  "filters.partialLoading":
+    "Top 7 + UEFA weergegeven, overige competities worden geladen…",
   "filters.advanced": "Geavanceerde filters",
   "filters.position": "Positie",
   "filters.status": "Status",
@@ -784,12 +841,15 @@ export default Object.freeze({
   "research.definitionAria": "Definitie van {label}",
   "research.calculation": "Berekening",
   "research.calcRatio": "Verhouding van waargenomen totalen",
-  "research.calcAggregate": "Totaal, gemiddelde of waarde per 90 waargenomen minuten",
+  "research.calcAggregate":
+    "Totaal, gemiddelde of waarde per 90 waargenomen minuten",
   "research.coverage": "Dekking",
   "research.coverageMatches": "{observed} / {total} wedstrijden",
   "research.percentiles": "Percentielen",
-  "research.percentilesRankable": "Zelfde positie, minimum aantal minuten en statistiek beschikbaar voor alle gespeelde wedstrijden. Gelijke standen delen de mediane rang.",
-  "research.percentilesUnrankable": "Niet berekend: ontbrekende waarden voorkomen een betrouwbare verdeling.",
+  "research.percentilesRankable":
+    "Zelfde positie, minimum aantal minuten en statistiek beschikbaar voor alle gespeelde wedstrijden. Gelijke standen delen de mediane rang.",
+  "research.percentilesUnrankable":
+    "Niet berekend: ontbrekende waarden voorkomen een betrouwbare verdeling.",
   "research.indicators": "Statistieken",
   "research.avgMinutes": "Gemiddelde minuten",
   "research.removeFavoriteAria": "{name} uit favorieten verwijderen",
@@ -801,7 +861,8 @@ export default Object.freeze({
   "research.inComparison": "In vergelijking",
   "research.compare": "Vergelijken",
   "research.compareTrayAria": "Spelersvergelijking",
-  "research.removeFromComparisonAria": "{name} {season} uit vergelijking verwijderen",
+  "research.removeFromComparisonAria":
+    "{name} {season} uit vergelijking verwijderen",
   "research.clear": "Wissen",
   "research.searches": "Weergaven",
   "research.savedSearches": "Opgeslagen zoekopdrachten",
@@ -822,11 +883,14 @@ export default Object.freeze({
   "research.report": "Rapport",
 
   "onboarding.pillar1Title": "Wedstrijden & kansen",
-  "onboarding.pillar1Text": "xG per schot, opstellingen, passnetwerken en prognoses voor 77+ competities.",
+  "onboarding.pillar1Text":
+    "xG per schot, opstellingen, passnetwerken en prognoses voor 77+ competities.",
   "onboarding.pillar2Title": "Spelers & Vega Score",
-  "onboarding.pillar2Text": "Percentielen per rol, Ballon d’Or-race, vergelijkingen en vergelijkbare profielen.",
+  "onboarding.pillar2Text":
+    "Percentielen per rol, Ballon d’Or-race, vergelijkingen en vergelijkbare profielen.",
   "onboarding.pillar3Title": "Afgestemd op jouw favorieten",
-  "onboarding.pillar3Text": "Jouw clubs, spelers en competities verschijnen overal automatisch bovenaan, gesynchroniseerd met je account.",
+  "onboarding.pillar3Text":
+    "Jouw clubs, spelers en competities verschijnen overal automatisch bovenaan, gesynchroniseerd met je account.",
   "onboarding.saveError": "Opslaan mislukt. Probeer het opnieuw.",
   "onboarding.stepOf": "Stap {step} van {total}",
   "onboarding.stepNum": "Stap {step}",
@@ -856,7 +920,8 @@ export default Object.freeze({
   "report.titleNamed": "Rapport · {title}",
   "report.notFound": "Dit rapport bestaat niet.",
   "report.tempUnavailable": "Het rapport is tijdelijk niet beschikbaar.",
-  "report.openFromProfile": "Open een rapport vanaf een spelers-, club- of wedstrijdpagina.",
+  "report.openFromProfile":
+    "Open een rapport vanaf een spelers-, club- of wedstrijdpagina.",
   "report.loading": "Rapport laden…",
   "report.unavailable": "Rapport niet beschikbaar.",
   "report.backToProfile": "Terug naar pagina",
@@ -864,14 +929,16 @@ export default Object.freeze({
   "report.threadTab": "Voor X · 6 afbeeldingen",
   "report.technicalTab": "Technische versie",
   "report.threadCard": "De thread",
-  "report.threadNote": "Zes afbeeldingen (1080 × 1350) in volgorde van de thread. De begeleidende tekst staat hieronder.",
+  "report.threadNote":
+    "Zes afbeeldingen (1080 × 1350) in volgorde van de thread. De begeleidende tekst staat hieronder.",
   "report.copied": "Tekst gekopieerd",
   "report.copyText": "Tekst kopiëren",
   "report.downloadAll": "Alles downloaden",
   "report.imageAlt": "{title}, afbeelding {index} van 6",
   "report.download": "Downloaden",
   "report.printPdf": "Afdrukken of opslaan als PDF",
-  "report.generatedFooter": "Rapport opgesteld op {date}. Cijfers en scores: methode beschreven in “Gegevens & methode”.",
+  "report.generatedFooter":
+    "Rapport opgesteld op {date}. Cijfers en scores: methode beschreven in “Gegevens & methode”.",
   "report.foot.right": "rechts",
   "report.foot.left": "links",
   "report.foot.both": "tweebenig",
@@ -882,10 +949,12 @@ export default Object.freeze({
   "report.strongFoot": "Voorkeursbeen",
   "report.contract": "Contract",
   "report.vegaScore": "Vega-score",
-  "report.vegaScoreLine": "{score} / 100 · {rank} · {roleRank} op positie van {roleCount}{provisional}",
+  "report.vegaScoreLine":
+    "{score} / 100 · {rank} · {roleRank} op positie van {roleCount}{provisional}",
   "report.provisionalSuffix": " (voorlopig)",
   "report.seasonGrade": "Cijfer / duel",
-  "report.seasonGradeLine": "{grade} / 10 over {graded} beoordeelde wedstrijden",
+  "report.seasonGradeLine":
+    "{grade} / 10 over {graded} beoordeelde wedstrijden",
   "report.seasonAllComps": "Seizoen {season} · alle competities",
   "report.seasonStatsCaption": "Seizoensstatistieken",
   "report.statCol": "Statistiek",
@@ -913,10 +982,12 @@ export default Object.freeze({
   "report.valueCol": "Waarde",
   "report.theClub": "De club",
   "report.leagueCol": "Competitie",
-  "report.clubPowerLine": "{score} / 100 · {rank} van {of} · Elo {elo} ({change})",
+  "report.clubPowerLine":
+    "{score} / 100 · {rank} van {of} · Elo {elo} ({change})",
   "report.outsideTop200": "Buiten de top 200",
   "report.recordCol": "Balans",
-  "report.clubRecordLine": "{matches} wedstrijden · {wins} W, {draws} G, {losses} V · {points} pnt",
+  "report.clubRecordLine":
+    "{matches} wedstrijden · {wins} W, {draws} G, {losses} V · {points} pnt",
   "report.clubGoalsLine": "{forGoals} voor, {againstGoals} tegen",
   "report.clubXgLine": "{xgFor} voor, {xgAgainst} tegen",
   "report.resultCol": "Resultaat",
@@ -925,7 +996,8 @@ export default Object.freeze({
   "report.thePlayers": "De selectie",
   "report.seasonGradeCol": "Seizoenscijfer",
   "report.endOfSeasonProjection": "Eindstandprognose",
-  "report.projectionNote": "Na {played} wedstrijden: {points} punten, {position}. Verwachte punten: {projected}.",
+  "report.projectionNote":
+    "Na {played} wedstrijden: {points} punten, {position}. Verwachte punten: {projected}.",
   "report.placeOddsCaption": "Kansen per positie",
   "report.placeCol": "Plaats",
   "report.chanceCol": "Kans",
@@ -949,7 +1021,8 @@ export default Object.freeze({
 
   "notFound.sparkLogoAria": "Laat het Vega-logo sprankelen",
   "notFound.title": "Strafschoppen",
-  "notFound.lead": "Deze pagina staat buitenspel. Je hebt {shots} schoten om de doelman te passeren.",
+  "notFound.lead":
+    "Deze pagina staat buitenspel. Je hebt {shots} schoten om de doelman te passeren.",
   "notFound.goalAria": "Strafschoppendoel",
   "notFound.call.goal": "Doelpunt!",
   "notFound.call.saved": "Gepakt!",
@@ -968,7 +1041,8 @@ export default Object.freeze({
   "notFound.shotProgress": "Schot {current} van {shots}",
   "notFound.yourTurn": "Jij bent aan de beurt.",
   "notFound.replay": "Opnieuw spelen",
-  "notFound.help": "Klik of tik op het doel om te schieten. Toetsenbord: pijltjes om te richten, Enter om te schieten.",
+  "notFound.help":
+    "Klik of tik op het doel om te schieten. Toetsenbord: pijltjes om te richten, Enter om te schieten.",
 
   "csv.exportUnavailable": "Exporteren niet beschikbaar: {message}",
   "csv.playersFilename": "vega-spelers.csv",
@@ -977,7 +1051,8 @@ export default Object.freeze({
   "account.plan.pro": "Pro",
   "account.plan.plus": "Plus",
   "account.plan.free": "Gratis",
-  "account.unsavedWarning": "Je laatste wijzigingen konden niet worden opgeslagen op je account.",
+  "account.unsavedWarning":
+    "Je laatste wijzigingen konden niet worden opgeslagen op je account.",
   "account.cancel": "Annuleren",
   "account.signOutAnyway": "Toch uitloggen",
   "account.passwordUpdatedBadge": "Gewijzigd",
@@ -985,7 +1060,8 @@ export default Object.freeze({
   "account.newPassword": "Nieuw wachtwoord",
   "account.save": "Opslaan",
   "account.exportFailed": "Exporteren mislukt. Probeer het opnieuw.",
-  "account.deleteConfirmPrompt": "Typ {word} om het account en de voorkeuren te verwijderen",
+  "account.deleteConfirmPrompt":
+    "Typ {word} om het account en de voorkeuren te verwijderen",
   "account.deletePermanent": "Definitief verwijderen",
   "account.showMore_one": "Toon nog 1",
   "account.showMore_other": "Toon {count} meer",
@@ -994,28 +1070,43 @@ export default Object.freeze({
   "account.sync.unavailable": "Synchronisatie niet beschikbaar",
   "account.sync.retryNext": "Nieuwe poging bij de volgende wijziging.",
   "auth.err.invalidCredentials": "E-mailadres of wachtwoord onjuist.",
-  "auth.err.userExists": "Er bestaat al een account met dit e-mailadres. Log in.",
-  "auth.err.passwordTooShort": "Het wachtwoord moet minstens 8 tekens bevatten.",
+  "auth.err.userExists":
+    "Er bestaat al een account met dit e-mailadres. Log in.",
+  "auth.err.passwordTooShort":
+    "Het wachtwoord moet minstens 8 tekens bevatten.",
   "auth.err.passwordTooLong": "Dit wachtwoord is te lang.",
   "auth.err.invalidEmail": "Dit e-mailadres is ongeldig.",
   "auth.err.emailNotVerified": "Bevestig eerst je e-mailadres.",
   "auth.err.invalidOtp": "Onjuiste code.",
   "auth.err.otpExpired": "Deze code is verlopen. Vraag een nieuwe aan.",
   "auth.err.tooManyAttempts": "Te veel pogingen. Vraag een nieuwe code aan.",
-  "auth.err.emailRateLimit": "Te veel codes aangevraagd. Wacht een minuut en probeer opnieuw.",
-  "auth.err.googleUnavailable": "Inloggen met Google is momenteel niet beschikbaar.",
-  "auth.err.rateLimit": "Te veel pogingen. Wacht een minuut en probeer opnieuw.",
-  "auth.err.unreachable": "De inlogservice is niet bereikbaar. Probeer het zo opnieuw.",
-  "auth.err.tempUnavailable": "Inloggen is tijdelijk niet beschikbaar. Probeer het zo opnieuw.",
-  "auth.return.accountNotLinked": "Dit e-mailadres heeft al een onbevestigd account met wachtwoord: log in met dat wachtwoord en bevestig eerst je e-mailadres.",
-  "auth.return.accessDenied": "Inloggen met Google is geannuleerd of geweigerd.",
-  "auth.return.generic": "Inloggen met Google is niet gelukt. Probeer het opnieuw.",
-  "account.del.unavailable": "Account verwijderen is nog niet mogelijk via de site. Er is niets verwijderd.",
-  "account.del.subscriptionActive": "Er is een actief abonnement: zeg dit op voordat je het account verwijdert. Er is niets verwijderd.",
-  "account.del.identityFailed": "Je Vega-gegevens zijn verwijderd, maar de inlogidentiteit kon niet worden gewist. Probeer opnieuw.",
+  "auth.err.emailRateLimit":
+    "Te veel codes aangevraagd. Wacht een minuut en probeer opnieuw.",
+  "auth.err.googleUnavailable":
+    "Inloggen met Google is momenteel niet beschikbaar.",
+  "auth.err.rateLimit":
+    "Te veel pogingen. Wacht een minuut en probeer opnieuw.",
+  "auth.err.unreachable":
+    "De inlogservice is niet bereikbaar. Probeer het zo opnieuw.",
+  "auth.err.tempUnavailable":
+    "Inloggen is tijdelijk niet beschikbaar. Probeer het zo opnieuw.",
+  "auth.return.accountNotLinked":
+    "Dit e-mailadres heeft al een onbevestigd account met wachtwoord: log in met dat wachtwoord en bevestig eerst je e-mailadres.",
+  "auth.return.accessDenied":
+    "Inloggen met Google is geannuleerd of geweigerd.",
+  "auth.return.generic":
+    "Inloggen met Google is niet gelukt. Probeer het opnieuw.",
+  "account.del.unavailable":
+    "Account verwijderen is nog niet mogelijk via de site. Er is niets verwijderd.",
+  "account.del.subscriptionActive":
+    "Er is een actief abonnement: zeg dit op voordat je het account verwijdert. Er is niets verwijderd.",
+  "account.del.identityFailed":
+    "Je Vega-gegevens zijn verwijderd, maar de inlogidentiteit kon niet worden gewist. Probeer opnieuw.",
   "account.del.alreadyErased": "Dit account is al verwijderd.",
-  "account.del.unreachable": "De accountserver reageert niet. Er is niets verwijderd; probeer het opnieuw.",
-  "account.del.failed": "Verwijderen mislukt. Er is niets verwijderd; probeer het opnieuw.",
+  "account.del.unreachable":
+    "De accountserver reageert niet. Er is niets verwijderd; probeer het opnieuw.",
+  "account.del.failed":
+    "Verwijderen mislukt. Er is niets verwijderd; probeer het opnieuw.",
   "signin.emailConfirmed": "E-mailadres bevestigd. Log in.",
   "signin.passwordUpdated": "Wachtwoord gewijzigd. Log in.",
   "signin.codeResent": "Nieuwe code verzonden.",
@@ -1030,20 +1121,25 @@ export default Object.freeze({
   "signin.resendCodeWait": "Code opnieuw verzenden ({seconds} s)",
   "signin.back": "Terug",
   "research.defaultList": "Mijn selectie",
-  "research.storageUnavailable": "Lokale opslag niet beschikbaar. Je zoekopdrachten blijven bruikbaar in dit tabblad.",
+  "research.storageUnavailable":
+    "Lokale opslag niet beschikbaar. Je zoekopdrachten blijven bruikbaar in dit tabblad.",
   "research.compareMax4": "De vergelijking bevat al vier spelers of seizoenen.",
   "research.closeAlert": "Melding sluiten",
   "research.loadingComparison": "Vergelijking laden…",
-  "errors.perfCompUnavailable": "Prestaties voor deze competitie zijn niet beschikbaar voor dit seizoen.",
+  "errors.perfCompUnavailable":
+    "Prestaties voor deze competitie zijn niet beschikbaar voor dit seizoen.",
   "errors.compareMax3": "De vergelijking is beperkt tot 3 prestaties.",
   "errors.dataUnavailableHttp": "Gegevens niet beschikbaar (HTTP {status})",
   "errors.dataTempUnavailable": "Gegevens tijdelijk niet beschikbaar.",
-  "errors.tooManyRequests": "Te veel openstaande verzoeken. Probeer het zo opnieuw.",
+  "errors.tooManyRequests":
+    "Te veel openstaande verzoeken. Probeer het zo opnieuw.",
   "errors.euroPoolUnavailable": "Europese groep niet beschikbaar.",
   "errors.accountServerUnreachable": "De accountserver reageert niet.",
   "ui.loadingSeason": "Seizoen laden…",
-  "research.metricDesc.passAccuracy": "100 × nauwkeurige passes / verstuurde passes over dezelfde waarnemingen.",
-  "research.metricDesc.duelRate": "100 × gewonnen duels / (gewonnen + verloren duels) over dezelfde waarnemingen.",
+  "research.metricDesc.passAccuracy":
+    "100 × nauwkeurige passes / verstuurde passes over dezelfde waarnemingen.",
+  "research.metricDesc.duelRate":
+    "100 × gewonnen duels / (gewonnen + verloren duels) over dezelfde waarnemingen.",
   "skeleton.matches": "Wedstrijden laden…",
   "skeleton.calendar": "Kalender laden…",
   "skeleton.club": "Club laden…",

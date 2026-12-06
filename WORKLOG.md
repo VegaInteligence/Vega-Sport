@@ -1,3 +1,20 @@
+# WORKLOG — GH #422 / VI-219 : coque « app » téléphone (phase 1)
+
+- **Goal**: sur téléphone (≤ 640 px), faire du site une application web : barre d'onglets en verre liquide (Accueil · Matchs · Compétitions · Équipes · Joueurs), barre du haut avec retour, titre compact et actions, mémoire par onglet, segments pour les sections à plusieurs pages. Bureau inchangé.
+- **Issue**: `GH #422` / `VI-219` (In Progress), branche `feat/gh422-mobile-app-shell` (worktree `Vega-Sport-gh422`).
+- **Design approuvé**: prototype `docs/maquettes/mobile-app-a-b.html` (« A + idées de B »), verre liquide validé le 2026-12-06 (« Oui, le verre »). Phases 2 (onglet Matchs par jour) et 3 (fiches à grand en-tête) hors périmètre.
+- **Key decisions**:
+  - Onglet actif : une page racine allume son onglet ; une fiche reste dans l'onglet d'où on l'a ouverte ; retour/avant du navigateur → l'onglet où elle a été montrée ; entrée directe externe sur une fiche → sa propre section sans écraser la mémoire de l'onglet précédent (`services/tab-memory.js`, `sessionStorage` `vega:tabs`).
+  - Compatibilité Power Ranking bureau (PR #448 / VI-229) : le bureau garde les 6 menus de `navigation.js` (`Power Ranking` dédié), et le téléphone mappe `/power-ranking/` sur l'onglet `Joueurs` avec les 3 segments `Tous · Power Ranking · Ballon d'Or`.
+  - Détection des fiches par `routeEntitySegment(usePathname())` + query lue dans un `SearchWatcher` sous `Suspense` (sinon le prérendu statique échoue).
+  - Verre de la barre du haut sur `::before` (un `backdrop-filter` sur l'élément casserait les enfants `fixed`) ; feuille de recherche en portail sur `body`.
+  - Réfraction des bords seulement sur Chromium (≥ 4 Go) ; Safari/iPhone : flou + reflets. Mouvement réduit et transparence réduite respectés.
+  - Bouton calendrier du haut retiré ; recherche en pastille en haut. Liens « retour » internes des fiches match/club/nation/joueur masqués sur téléphone (le bouton retour du haut les remplace).
+  - Débordement horizontal préexistant de l'accueil à 375 px (`.home-stack` en colonne qui revient à la ligne → 404 px) corrigé : `flex-wrap: nowrap` sur téléphone.
+- **Progress**: phase 1 + densité + tous les correctifs revue Codex PR #435 (rev 1–3 : `--media-40`, `pageIdentity` trail, external deep-link ownership, keyboard focus minimized bar, `M7c` per-history-slot ownership, `D6b` explicit active sort column, `M9d` standings-only club detail classification + `ClubsPage` `useStaticQuery`).
+
+---
+
 ## CI : isolation frontend/backend, push `main` par zone, suite `panna` et rééquilibrage des shards | 6 décembre 2026 | branche `perf/gh461-ci-zone-isolation`
 
 - **Objectif & issues** : GitHub `VegaInteligence/Vega-Sport#461` · Linear `VI-235` (statut `In Progress`, worktree `Vega-Sport-gh461`, base `origin/main@23291970`).
@@ -9,7 +26,6 @@
 - **Modes de défaillance** : [ci-zone-isolation-failure-modes.md](docs/audits/2026-12-06/ci-zone-isolation-failure-modes.md) (`FM-CI-1`..`FM-CI-7`).
 - **Validation** ([EVIDENCE.md](docs/audits/2026-12-06/preuves/gh461-ci-zone-isolation/EVIDENCE.md)) : RED baseline (`65 failures`) → GREEN (`157/157` + `27/27` suites CI/deploy/infra/panna-static PASS), 4/4 scénarios E2E du vrai script bash `ci.yml` (`main_base.py` + `changed_suites.py`) PASS, replay CLI des 10 derniers PRs/pushs vérifié, équilibrage 477/477 unités (`python-1..3` 183s, `panna-1..4` 280s, `deploy-1..4` 227s, `api-1..2` 116s, `max/mean = 1.000`).
 - **Prochaine action** : commiter, pousser `perf/gh461-ci-zone-isolation`, ouvrir la PR (`Fixes #461`) et vérifier l'exécution complète de la CI GitHub (17 jobs).
-
 
 ---
 

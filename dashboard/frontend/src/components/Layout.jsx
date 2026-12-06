@@ -1,8 +1,21 @@
 import Link from "next/link";
 import Icon from "./Icon.jsx";
 import { pages } from "../../../shared/pages.js";
-import React, { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from "react";
-import { useFootball, useFootballData, useFootballFilters, useFootballUI } from "../hooks/FootballContext.jsx";
+import React, {
+  lazy,
+  Suspense,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  useFootball,
+  useFootballData,
+  useFootballFilters,
+  useFootballUI,
+} from "../hooks/FootballContext.jsx";
 import { useResearch } from "../hooks/ResearchContext.jsx";
 import { recordPreselectionChange } from "../hooks/usePreselect.js";
 import { AdvancedPanel, AdvancedToggle } from "./AdvancedFilters.jsx";
@@ -14,10 +27,15 @@ import { advancedChips, countAdvanced } from "../services/advanced-filters.js";
 import SiteHeader from "./SiteHeader.jsx";
 import SiteFooter from "./SiteFooter.jsx";
 import TabBar from "./TabBar.jsx";
+import { SectionSegments } from "./SiteNavigation.jsx";
 import PageWorkspace from "./PageWorkspace.jsx";
 import NavigationPrefetch from "./NavigationPrefetch.jsx";
 import PlayerSearchResults from "./PlayerSearchResults.jsx";
-import { CompetitionPicker, EUROPE_SCOPE, FollowedCompetitionsPicker } from "./CompetitionPicker.jsx";
+import {
+  CompetitionPicker,
+  EUROPE_SCOPE,
+  FollowedCompetitionsPicker,
+} from "./CompetitionPicker.jsx";
 import SeasonFilter from "./SeasonFilter.jsx";
 import SettingsPicker from "./SettingsPicker.jsx";
 import SelectPill from "./SelectPill.jsx";
@@ -89,7 +107,12 @@ export function QueryField({ label, placeholder, bare = false }) {
  * time, advanced filters), "body" what opens under the title (the advanced filters' panel, the chips of what is
  * applied); the two share `advanced` ([open, setOpen]) and `panelId`. Other pages keep the whole panel ("all").
  */
-export function Filters({ kind = "performances", part = "all", advanced, panelId: sharedPanelId }) {
+export function Filters({
+  kind = "performances",
+  part = "all",
+  advanced,
+  panelId: sharedPanelId,
+}) {
   const f = useFootball(),
     { lang, t, formatDate } = useI18n(),
     fixtures = kind === "fixtures",
@@ -147,16 +170,25 @@ export function Filters({ kind = "performances", part = "all", advanced, panelId
         .map((p) => localizePositionBucket(p, t))
         .join(", ");
     }
-    if (chip.key === "role") return t(`filters.role.${f.filters.advanced.role}`);
-    if (chip.key === "venue") return t(`filters.venue.${f.filters.advanced.venue}`);
-    if (chip.key === "result") return t(`filters.result.${f.filters.advanced.result}`);
-    if (chip.key === "smin") return `${t("players.colVegaScore")} ≥ ${f.filters.advanced.minScore}`;
-    if (chip.key === "gmin") return `${t("common.matchGrade")} ≥ ${f.filters.advanced.grade}`;
+    if (chip.key === "role")
+      return t(`filters.role.${f.filters.advanced.role}`);
+    if (chip.key === "venue")
+      return t(`filters.venue.${f.filters.advanced.venue}`);
+    if (chip.key === "result")
+      return t(`filters.result.${f.filters.advanced.result}`);
+    if (chip.key === "smin")
+      return `${t("players.colVegaScore")} ≥ ${f.filters.advanced.minScore}`;
+    if (chip.key === "gmin")
+      return `${t("common.matchGrade")} ≥ ${f.filters.advanced.grade}`;
     if (chip.key === "dates") {
-      const from = f.filters.advanced.from ? formatDate(f.filters.advanced.from) : "";
+      const from = f.filters.advanced.from
+        ? formatDate(f.filters.advanced.from)
+        : "";
       const to = f.filters.advanced.to ? formatDate(f.filters.advanced.to) : "";
       if (from && to) return t("filters.chipFromTo", { from, to });
-      return from ? t("filters.chipFrom", { from }) : t("filters.chipTo", { to });
+      return from
+        ? t("filters.chipFrom", { from })
+        : t("filters.chipTo", { to });
     }
     if (chip.key.startsWith("stat-")) {
       const idx = Number(chip.key.slice(5));
@@ -177,8 +209,16 @@ export function Filters({ kind = "performances", part = "all", advanced, panelId
       controlId="league-filter"
       competitions={competitions}
       selectedIds={f.filters.leagues}
-      value={f.filters.league === "all" && f.focus === "europe" ? EUROPE_SCOPE : f.filters.league}
-      summary={f.filters.leagues?.length > 1 ? t("filters.competitionsCount", { count: f.filters.leagues.length }) : undefined}
+      value={
+        f.filters.league === "all" && f.focus === "europe"
+          ? EUROPE_SCOPE
+          : f.filters.league
+      }
+      summary={
+        f.filters.leagues?.length > 1
+          ? t("filters.competitionsCount", { count: f.filters.leagues.length })
+          : undefined
+      }
       topEurope
       onChange={(value) => {
         const preset = value === "all" || value === EUROPE_SCOPE;
@@ -186,7 +226,11 @@ export function Filters({ kind = "performances", part = "all", advanced, panelId
         const league = preset ? "all" : value;
         // A scope change can remount the view before its preselection effect observes the clear.
         recordPreselectionChange(players ? "players" : "matches", league);
-        if (preset ? f.focus !== focus : !f.competitions.some((competition) => competition.id === value))
+        if (
+          preset
+            ? f.focus !== focus
+            : !f.competitions.some((competition) => competition.id === value)
+        )
           f.changeFocus(focus);
         f.setFilters((v) => ({ ...v, league, leagues: [], match: "all" }));
       }}
@@ -194,20 +238,31 @@ export function Filters({ kind = "performances", part = "all", advanced, panelId
   );
   if (players && part === "bar")
     return (
-      <div className="home-settings players-bar" role="group" aria-label={t("filters.playersBarAria")}>
+      <div
+        className="home-settings players-bar"
+        role="group"
+        aria-label={t("filters.playersBarAria")}
+      >
         <SeasonFilter f={f} bare />
         {competitionPicker(true)}
         <SettingsPicker
           pane="minutes"
           icon="timer"
           label={t("filters.avgPlayTime")}
-          text={minutes.find(([value]) => value === f.filters.minutes)?.[1] || minutes[0][1]}
+          text={
+            minutes.find(([value]) => value === f.filters.minutes)?.[1] ||
+            minutes[0][1]
+          }
           controlId="minutes-filter"
           value={f.filters.minutes}
           bare
         >
           {(close) => (
-            <div className="home-settings-seasons" role="group" aria-label={t("filters.avgPlayTime")}>
+            <div
+              className="home-settings-seasons"
+              role="group"
+              aria-label={t("filters.avgPlayTime")}
+            >
               {minutes.map(([value, label]) => (
                 <button
                   key={value}
@@ -236,72 +291,73 @@ export function Filters({ kind = "performances", part = "all", advanced, panelId
   const body = players && part === "body";
   if (body && !advancedOpen && !active) return null;
   return (
-    <section className={`filter-panel${body ? " players-filter-body" : ""}`} aria-label={t("filters.dataFiltersAria")}>
+    <section
+      className={`filter-panel${body ? " players-filter-body" : ""}`}
+      aria-label={t("filters.dataFiltersAria")}
+    >
       {!body && (
-      <div
-        className={`filter-fields${fixtures ? " fixture-filter-fields" : ""}`}
-      >
-        {!home && (
-          <div className="filter-field filter-search">
-            <label htmlFor="player-search">{t("filters.searchLabel")}</label>
-            <QueryField
-              label={
-                fixtures
-                  ? t("filters.filterClubCompAria")
-                  : players
-                    ? t("players.filterAria")
-                    : t("filters.filterPlayerClubAria")
-              }
-              placeholder={
-                fixtures
-                  ? t("calendar.searchPlaceholder")
-                  : players
-                    ? t("players.filterPlaceholder")
-                    : t("filters.playerClubPlaceholder")
-              }
-            />
-          </div>
-        )}
-        {/* One row of pills on a phone; transparent on a wide screen. */}
-        <div className="filter-rail">
-          {home ? (
-            <FollowedCompetitionsPicker f={f} />
-          ) : (
-            competitionPicker()
-          )}
-          {!home && <SeasonFilter f={f} />}
-          {players && (
-            <div className="filter-field">
-              <label htmlFor="minutes-filter">{t("filters.avgPlayTime")}</label>
-              <SelectPill
-                controlId="minutes-filter"
-                icon="timer"
-                label={t("filters.avgPlayTime")}
-                value={f.filters.minutes}
-                options={minutes.map(([value, label]) => ({ value, label }))}
-                onChange={(val) =>
-                  f.setFilters((v) => ({
-                    ...v,
-                    minutes: Number(val),
-                  }))
+        <div
+          className={`filter-fields${fixtures ? " fixture-filter-fields" : ""}`}
+        >
+          {!home && (
+            <div className="filter-field filter-search">
+              <label htmlFor="player-search">{t("filters.searchLabel")}</label>
+              <QueryField
+                label={
+                  fixtures
+                    ? t("filters.filterClubCompAria")
+                    : players
+                      ? t("players.filterAria")
+                      : t("filters.filterPlayerClubAria")
+                }
+                placeholder={
+                  fixtures
+                    ? t("calendar.searchPlaceholder")
+                    : players
+                      ? t("players.filterPlaceholder")
+                      : t("filters.playerClubPlaceholder")
                 }
               />
             </div>
           )}
-          {players && (
-            <AdvancedToggle
-              open={advancedOpen}
-              controls={panelId}
-              onToggle={() => setAdvancedOpen((open) => !open)}
-            />
-          )}
-          {home && active && (
-            <button className="filter-reset-button" onClick={reset}>
-              <Icon name="reset" /> {t("ui.reset")}
-            </button>
-          )}
+          {/* One row of pills on a phone; transparent on a wide screen. */}
+          <div className="filter-rail">
+            {home ? <FollowedCompetitionsPicker f={f} /> : competitionPicker()}
+            {!home && <SeasonFilter f={f} />}
+            {players && (
+              <div className="filter-field">
+                <label htmlFor="minutes-filter">
+                  {t("filters.avgPlayTime")}
+                </label>
+                <SelectPill
+                  controlId="minutes-filter"
+                  icon="timer"
+                  label={t("filters.avgPlayTime")}
+                  value={f.filters.minutes}
+                  options={minutes.map(([value, label]) => ({ value, label }))}
+                  onChange={(val) =>
+                    f.setFilters((v) => ({
+                      ...v,
+                      minutes: Number(val),
+                    }))
+                  }
+                />
+              </div>
+            )}
+            {players && (
+              <AdvancedToggle
+                open={advancedOpen}
+                controls={panelId}
+                onToggle={() => setAdvancedOpen((open) => !open)}
+              />
+            )}
+            {home && active && (
+              <button className="filter-reset-button" onClick={reset}>
+                <Icon name="reset" /> {t("ui.reset")}
+              </button>
+            )}
+          </div>
         </div>
-      </div>
       )}
       {players && advancedOpen && <AdvancedPanel id={panelId} />}
       {active && !home && (
@@ -310,7 +366,9 @@ export function Filters({ kind = "performances", part = "all", advanced, panelId
             {players && activeRanking && (
               <button
                 className="filter-chip"
-                aria-label={t("filters.removeRankingAria", { label: activeRankingLabel })}
+                aria-label={t("filters.removeRankingAria", {
+                  label: activeRankingLabel,
+                })}
                 onClick={() => f.setFilters((v) => ({ ...v, ranking: "all" }))}
               >
                 {activeRankingLabel}
@@ -323,14 +381,18 @@ export function Filters({ kind = "performances", part = "all", advanced, panelId
                 aria-label={t("filters.removeHomeCompsAria")}
                 onClick={() => f.setFilters((v) => ({ ...v, leagues: [] }))}
               >
-                {t("filters.competitionsCount", { count: f.filters.leagues.length })}
+                {t("filters.competitionsCount", {
+                  count: f.filters.leagues.length,
+                })}
                 <Icon name="close" />
               </button>
             )}
             {selected && !home && (
               <button
                 className="filter-chip"
-                aria-label={t("filters.removeCompAria", { name: selected.name })}
+                aria-label={t("filters.removeCompAria", {
+                  name: selected.name,
+                })}
                 onClick={() =>
                   f.setFilters((v) => ({ ...v, league: "all", match: "all" }))
                 }
@@ -425,7 +487,12 @@ export default function Layout({
   const headingActions = playersBar ? (
     <>
       {actions}
-      <Filters kind="players" part="bar" advanced={advanced} panelId={advancedPanelId} />
+      <Filters
+        kind="players"
+        part="bar"
+        advanced={advanced}
+        panelId={advancedPanelId}
+      />
     </>
   ) : (
     actions
@@ -471,13 +538,22 @@ export default function Layout({
                   </p>
                 )}
               </div>
-              {headingActions && <div className="heading-actions">{headingActions}</div>}
+              {headingActions && (
+                <div className="heading-actions">{headingActions}</div>
+              )}
             </div>
           )}
+          {/* Phones: the section's pages as segments (GH #422). */}
+          <SectionSegments path={path} href={f.navigationHref || f.href} />
           {subnav}
           {filters &&
             (playersBar ? (
-              <Filters kind="players" part="body" advanced={advanced} panelId={advancedPanelId} />
+              <Filters
+                kind="players"
+                part="body"
+                advanced={advanced}
+                panelId={advancedPanelId}
+              />
             ) : (
               <Filters kind={filterKind} />
             ))}
@@ -491,7 +567,7 @@ export default function Layout({
           {children}
         </PageWorkspace>
         <SiteFooter href={f.navigationHref || f.href} path={path} />
-        <TabBar path={path} href={f.navigationHref || f.href} />
+        <TabBar href={f.navigationHref || f.href} />
       </div>
       {f.player && (
         <Suspense fallback={null}>

@@ -1,0 +1,369 @@
+/* MAQUETTE — densité téléphone (≤ 640 px), injectée par-dessus la build pour l'avant/après. */
+@media (max-width: 640px) {
+  /* ---------- Échelle : le texte ne grossit plus sur téléphone ---------- */
+  :root {
+    --text-2xs: 11px !important;
+    --text-xs: 12px !important;
+    --text-sm: 13px !important;
+    --text-md: 14px !important;
+    --text-lg: 16px !important;
+    --text-xl: 18px !important;
+    --text-2xl: 22px !important;
+    --control-h: 34px !important;
+    --page-gutter: 16px !important;
+    --section-gap: 16px !important;
+  }
+  * {
+    --pill-h: 30px !important;
+    --pill-h-sm: 28px !important;
+    --pill-text: 13px !important;
+    --pill-text-sm: 12.5px !important;
+    --pill-pad: 12px !important;
+  }
+  main.workspace {
+    padding-top: 6px !important;
+  }
+
+  /* ---------- Titres ---------- */
+  main.workspace :is(h1.page-title, h1) {
+    font-size: 22px !important;
+    line-height: 1.15 !important;
+    letter-spacing: -0.01em;
+  }
+  main.workspace :is(h2, .card-title) {
+    font-size: 16px !important;
+  }
+
+  /* ---------- Contrôles : 30 px, une seule rangée qui défile ---------- */
+  main.workspace :is(.home-settings, .players-bar, .research-tabs, .section-segments) {
+    flex-wrap: nowrap !important;
+    overflow-x: auto;
+    scrollbar-width: none;
+    max-width: 100%;
+  }
+  main.workspace :is(.home-settings, .research-tabs, .section-segments) {
+    height: auto !important;
+    min-height: 0 !important;
+    padding: 2px !important;
+  }
+  main.workspace :is(.home-settings-segment, .research-tabs button, .section-segments a, .button, .inline-link, .filter-input-wrap, .home-settings-search, .competition-scope-button) {
+    height: 30px !important;
+    min-height: 30px !important;
+    font-size: 13px !important;
+    padding-inline: 11px !important;
+  }
+  main.workspace .home-settings-segment {
+    flex: none !important;
+    width: auto !important;
+  }
+  main.workspace .advanced-toggle {
+    width: auto !important;
+  }
+  main.workspace .section-segments {
+    margin-bottom: 10px !important;
+    border-radius: 10px !important;
+  }
+  main.workspace .section-segments a {
+    border-radius: 8px !important;
+  }
+  main.workspace :is(input, select) {
+    font-size: 14px !important;
+  }
+
+  /* ---------- Cartes : rayon 14, marges 12 ---------- */
+  main.workspace :is(.card, .team-hero, section.card, .home-card) {
+    border-radius: 14px !important;
+  }
+  main.workspace .card-body {
+    padding: 12px !important;
+  }
+
+  /* ---------- Accueil ---------- */
+  :root .home-page .home-ticker-day {
+    padding: 6px 2px !important;
+    font-size: 10px !important;
+    min-width: 0 !important;
+    width: 18px !important;
+  }
+  :root .home-page .home-tick {
+    flex: 0 0 148px !important;
+    width: 148px !important;
+    min-width: 148px !important;
+    padding: 8px 10px 7px !important;
+    border-radius: 14px !important;
+  }
+  :root .home-page :is(.home-tick-top, .home-tick-foot) {
+    min-height: 0 !important;
+    height: auto !important;
+    padding: 0 !important;
+    font-size: 11px !important;
+  }
+  :root .home-page .home-tick-top {
+    margin-bottom: 4px !important;
+  }
+  :root .home-page .home-tick-foot {
+    margin-top: 5px !important;
+  }
+  :root .home-page .home-tick-team {
+    min-height: 0 !important;
+    height: 22px !important;
+    font-size: 13px !important;
+  }
+  :root .home-page .home-tick-team b {
+    font-size: 13px !important;
+  }
+  :root .home-page .home-tick-cap {
+    font-size: 11px !important;
+  }
+  :root .home-page .home-score-value {
+    font-size: 36px !important;
+  }
+  :root .home-page .home-crest-lg {
+    width: 36px !important;
+    height: 36px !important;
+  }
+  :root .home-page .home-match-side strong {
+    font-size: 13px !important;
+  }
+  :root .home-page .home-number-value {
+    font-size: 40px !important;
+  }
+  :root .home-page .home-section-head h2 {
+    font-size: 17px !important;
+  }
+
+  /* ---------- Fiches : plus de « ← » dans la page, actions en icônes ---------- */
+  :root main.workspace :is(.match-head-back, .competition-back, .player-back) {
+    display: none !important;
+  }
+  :root .team-hero {
+    padding: 14px !important;
+  }
+  :root .team-hero .team-fig :is(dd, strong, b, .team-fig-value) {
+    font-size: 20px !important;
+  }
+  :root .team-hero-figs {
+    row-gap: 10px !important;
+    padding-top: 10px !important;
+  }
+
+  /* ---------- Listes : le tableau devient une liste ---------- */
+  :root .player-directory-table :is(th, td) {
+    padding-block: 6px !important;
+  }
+
+  /* Liste des joueurs : nom + score, plus de colonnes de bureau */
+  :root .player-directory-table {
+    width: 100% !important;
+    min-width: 0 !important;
+  }
+  :root .player-directory-table :is(th, td):first-child,
+  :root .player-directory-table :is(th, td):nth-child(n + 4) {
+    display: none !important;
+  }
+  :root .player-directory-table td {
+    padding: 7px 4px !important;
+    height: auto !important;
+  }
+  :root .player-directory-table td :is(strong, b, a) {
+    font-size: 14px !important;
+  }
+  :root .player-directory-table td :is(small, span) {
+    font-size: 12px !important;
+  }
+  :root .player-directory-table th {
+    height: 28px !important;
+    padding: 4px !important;
+    font-size: 11px !important;
+  }
+  :root .player-directory-card {
+    border-radius: 14px !important;
+  }
+  :root .player-directory-toolbar {
+    padding: 0 !important;
+  }
+
+  /* Onglets de page : soulignés, comme le prototype */
+  main.workspace .research-tabs {
+    gap: 2px !important;
+    padding: 0 !important;
+    border-radius: 0 !important;
+    background: none !important;
+    box-shadow: inset 0 -1px 0 var(--border) !important;
+  }
+  main.workspace .research-tabs button {
+    height: 36px !important;
+    min-height: 36px !important;
+    padding: 0 10px !important;
+    border-radius: 0 !important;
+    background: none !important;
+    color: var(--muted) !important;
+    font-size: 14px !important;
+    font-weight: 600 !important;
+    box-shadow: none !important;
+  }
+  main.workspace .research-tabs button[aria-selected="true"] {
+    color: var(--ink-strong) !important;
+    box-shadow: inset 0 -2px 0 var(--accent-dark) !important;
+  }
+  main.workspace .research-tabs [class*="indicator"], main.workspace .research-tabs::before, main.workspace .research-tabs::after {
+    display: none !important;
+  }
+
+  /* Actions des fiches : dans la barre du haut (prototype : étoile, partager) */
+  :root main.workspace :is(.research-bookmark, .team-hero-report, .match-report-link, .mock-hide) {
+    display: none !important;
+  }
+  .topbar .mock-action {
+    display: inline-grid;
+    place-items: center;
+    width: 40px;
+    height: 44px;
+    color: var(--ink-strong);
+    background: none;
+    border: 0;
+  }
+  .topbar .mock-action svg {
+    width: 21px;
+    height: 21px;
+  }
+
+  /* Choc de la semaine : une ligne d'en-tête, score 36 */
+  :root .home-page .home-motw-top {
+    font-size: 11px !important;
+  }
+  :root .home-page .home-score {
+    padding: 8px 12px 2px !important;
+  }
+  :root .home-page .home-scorers {
+    font-size: 12px !important;
+  }
+  :root .home-page details > summary,
+  :root .home-page [aria-expanded] {
+    min-height: 0 !important;
+  }
+
+  /* Ligne joueur : nom, puis poste · club sur une ligne */
+  :root .player-directory-table .table-player {
+    align-items: center !important;
+    gap: 10px !important;
+  }
+  :root .player-directory-table .player-avatar {
+    width: 32px !important;
+    height: 32px !important;
+    flex: 0 0 32px !important;
+  }
+  :root .player-directory-table .performance-context {
+    display: flex !important;
+    flex-wrap: nowrap !important;
+    gap: 4px !important;
+    white-space: nowrap !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
+    max-width: 210px;
+  }
+  :root .player-directory-table .performance-context > * + *::before {
+    content: "· ";
+  }
+  :root .player-directory-table .performance-context-item {
+    display: inline !important;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  :root .player-directory-table .performance-context-item :is(.crest, img) {
+    display: none !important;
+  }
+
+  /* Chiffres clés : 20 px */
+  main.workspace [class*="_kpi"] strong,
+  main.workspace .team-fig dd strong {
+    font-size: 20px !important;
+    line-height: 1.15 !important;
+  }
+  main.workspace [class*="_kpi"] {
+    padding: 10px 12px !important;
+    min-height: 0 !important;
+  }
+
+  /* Onglets du match : soulignés aussi */
+  main.workspace .match-view-tabs {
+    gap: 2px !important;
+    padding: 0 !important;
+    background: none !important;
+    border-radius: 0 !important;
+    box-shadow: inset 0 -1px 0 var(--border) !important;
+    flex-wrap: nowrap !important;
+    overflow-x: auto;
+  }
+  main.workspace .match-view-tabs button {
+    height: 36px !important;
+    padding: 0 10px !important;
+    border-radius: 0 !important;
+    background: none !important;
+    box-shadow: none !important;
+    color: var(--muted) !important;
+    font-size: 14px !important;
+    font-weight: 600 !important;
+  }
+  main.workspace .match-view-tabs button[aria-selected="true"] {
+    color: var(--ink-strong) !important;
+    box-shadow: inset 0 -2px 0 var(--accent-dark) !important;
+  }
+  main.workspace .match-view-tabs button svg {
+    display: none !important;
+  }
+
+  /* Accueil : en-tête du choc sur une ligne */
+  :root .home-page .home-motw-top {
+    flex-wrap: nowrap !important;
+    align-items: center !important;
+    gap: 8px !important;
+    padding: 10px 12px 0 !important;
+  }
+  :root .home-page .home-kicker {
+    font-size: 11px !important;
+    white-space: nowrap !important;
+  }
+  :root .home-page .home-motw-top .home-meta {
+    font-size: 12px !important;
+    white-space: nowrap !important;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Fiche club : chiffres 20 px */
+  :root .team-hero .team-fig dd {
+    font-size: 20px !important;
+    line-height: 1.2 !important;
+  }
+  :root .team-hero .team-fig {
+    min-height: 0 !important;
+  }
+  /* Match : noms sur deux lignes au plus, écusson 32 */
+  :root .scoreboard-team strong {
+    font-size: 13px !important;
+    line-height: 1.25 !important;
+    display: -webkit-box !important;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  :root .scoreboard-team .crest {
+    width: 32px !important;
+    height: 32px !important;
+  }
+  :root .scoreboard-team .crest img {
+    width: 28px !important;
+    height: 28px !important;
+  }
+  :root .scoreboard-team span:not(.crest) {
+    font-size: 11px !important;
+  }
+  /* Liste joueurs : la ligne de contexte prend la place libre */
+  :root .player-directory-table .performance-context {
+    max-width: 200px;
+  }
+  :root .player-directory-table .player-copy {
+    min-width: 0 !important;
+  }
+}

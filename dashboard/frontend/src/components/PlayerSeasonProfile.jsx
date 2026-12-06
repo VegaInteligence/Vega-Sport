@@ -2,6 +2,7 @@
 import "../season-profile.css";
 import "../player-profile-redesign.css";
 
+import TopBarDetailActions from "./TopBarDetailActions.jsx";
 import { CompetitionPicker } from "./CompetitionPicker.jsx";
 import { playerRecordResource } from "../services/player-prefetch.js";
 import React, {
@@ -177,12 +178,12 @@ export function PlayerMetricTable({ profile, keys, mode, cohorts }) {
   return (
     <div className="table-scroll">
       <table className="data-table research-player-metrics">
-        <caption className="sr-only">
-          {td("player.stats.tableCaption")}
-        </caption>
+        <caption className="sr-only">{td("player.stats.tableCaption")}</caption>
         <thead>
           <tr>
-            <th><Term label="Indicateur">{td("player.stats.colIndicator")}</Term></th>
+            <th>
+              <Term label="Indicateur">{td("player.stats.colIndicator")}</Term>
+            </th>
             <th>
               {mode === "total"
                 ? td("player.mode.totalCol")
@@ -190,12 +191,24 @@ export function PlayerMetricTable({ profile, keys, mode, cohorts }) {
                   ? td("player.mode.per90Col")
                   : td("player.mode.perMatchCol")}
             </th>
-            <th><Term label="Matchs renseignés">{td("player.stats.colRecorded")}</Term></th>
-            <th><Term label="Médiane / 90 ou %">{td("player.stats.colMedian90Pct")}</Term></th>
             <th>
-              <Term label="Centile au poste">{td("player.stats.colPosPct")}</Term>
+              <Term label="Matchs renseignés">
+                {td("player.stats.colRecorded")}
+              </Term>
             </th>
-            <th><Term label="Pairs">{td("player.stats.colPeers")}</Term></th>
+            <th>
+              <Term label="Médiane / 90 ou %">
+                {td("player.stats.colMedian90Pct")}
+              </Term>
+            </th>
+            <th>
+              <Term label="Centile au poste">
+                {td("player.stats.colPosPct")}
+              </Term>
+            </th>
+            <th>
+              <Term label="Pairs">{td("player.stats.colPeers")}</Term>
+            </th>
           </tr>
         </thead>
         <tbody>
@@ -267,9 +280,24 @@ function ProfileLayout({
   const railRef = useRef(null);
   const fallbackUrl = id === MESSI_ID ? MESSI_PORTRAIT : undefined;
   const showIdentity = Boolean(identity.name);
-  const data = usePlayerScoutData({ id, profile, record, season, team, playingTime });
+  const data = usePlayerScoutData({
+    id,
+    profile,
+    record,
+    season,
+    team,
+    playingTime,
+  });
   const extras = {
-    tiles: <PlayerScoutTiles data={data} vega={vega} season={season} profile={profile} onTab={onTab} />,
+    tiles: (
+      <PlayerScoutTiles
+        data={data}
+        vega={vega}
+        season={season}
+        profile={profile}
+        onTab={onTab}
+      />
+    ),
     honours: honours ? (
       <section className="player-honours-band">
         <PlayerHonours name={identity.name || undefined} result={honours} />
@@ -289,7 +317,13 @@ function ProfileLayout({
         />
       )}
       <div className="player-top">
-        {backHref && <BackLink className="player-back" href={backHref} label={t("nav.players")} />}
+        {backHref && (
+          <BackLink
+            className="player-back"
+            href={backHref}
+            label={t("nav.players")}
+          />
+        )}
         {bar}
       </div>
       <div ref={railRef}>
@@ -473,7 +507,8 @@ export default function PlayerSeasonProfile({
   // on COHORT_VIEWS only (Projection needs every Top 7 club, not just levelPeers).
   const cohortView = COHORT_VIEWS.has(view);
   const cohortTeamIds = useMemo(
-    () => (cohortView && level && levelPeers ? [...levelPeers.ids].sort() : null),
+    () =>
+      cohortView && level && levelPeers ? [...levelPeers.ids].sort() : null,
     [cohortView, level, levelPeers],
   );
   const reqMinTotalMinutes =
@@ -491,7 +526,13 @@ export default function PlayerSeasonProfile({
       teams: cohortTeamIds,
       waitingLevel,
     });
-  }, [onCohortHints, hintsKey, reqMinTotalMinutes, cohortTeamIds, waitingLevel]);
+  }, [
+    onCohortHints,
+    hintsKey,
+    reqMinTotalMinutes,
+    cohortTeamIds,
+    waitingLevel,
+  ]);
   const scopedProfiles = useMemo(
     () =>
       levelPeers
@@ -737,7 +778,7 @@ export default function PlayerSeasonProfile({
     />
   );
   const playerActions = (
-    <div className="research-toolbar">
+    <div className="research-toolbar player-actions">
       <BookmarkButton
         kind="players"
         id={id}
@@ -746,7 +787,11 @@ export default function PlayerSeasonProfile({
         season={f.season}
       />
       <ComparePlayerButton profile={actionProfile} season={f.season} />
-      <Link prefetch={false} className="button button-secondary" href={f.href("/rapport/", { id })}>
+      <Link
+        prefetch={false}
+        className="button button-secondary"
+        href={f.href("/rapport/", { id })}
+      >
         <Icon name="eye" />
         {t("research.report")}
       </Link>
@@ -768,7 +813,9 @@ export default function PlayerSeasonProfile({
                   onChange={(value) =>
                     setOverviewScope({ key: scopeKey, competition: value })
                   }
-                  competitions={competitions.slice(0, 4).map((name) => ({ id: name, name }))}
+                  competitions={competitions
+                    .slice(0, 4)
+                    .map((name) => ({ id: name, name }))}
                 />
               </FilterGroup>
             )}
@@ -792,182 +839,210 @@ export default function PlayerSeasonProfile({
   );
   return (
     <RankingProvider value={comparisonsReady ? openRanking : null}>
-    <article
-      className={`research-player-profile player-profile-flat ${chartTokens}`}
-    >
-      <MessiGoats id={id} />
-      <ProfileLayout
-        id={id}
-        backHref={backHref}
-        identity={identity}
-        profile={profile}
-        record={record}
-        season={f.season}
-        team={team}
-        playingTime={playingTime}
-        vega={vega}
-        honours={honours}
-        onTab={change}
-        bar={profileBar}
-        actions={playerActions}
-        stripActions={
-          <div className="research-toolbar">
-            <ComparePlayerButton profile={actionProfile} season={f.season} />
-          </div>
-        }
+      <article
+        className={`research-player-profile player-profile-flat ${chartTokens}`}
       >
-        <ResearchTabs
-          animated
-          label={td("player.analysisAria")}
-          value={view}
-          items={tabs}
-          onChange={change}
-          panelId="player-profile-panel"
+        <MessiGoats id={id} />
+        <TopBarDetailActions
+          bookmark={{
+            kind: "players",
+            id,
+            name: actionProfile.name,
+            imageUrl: actionProfile.imageUrl,
+            season: f.season,
+          }}
+          compare={{ profile: actionProfile, season: f.season }}
+          report={{
+            href: f.href("/rapport/", { id }),
+            label: t("research.report"),
+          }}
         />
-        <div
-          id="player-profile-panel"
-          role="tabpanel"
-          aria-label={tabs.find(([key]) => key === view)[1]}
+        <ProfileLayout
+          id={id}
+          backHref={backHref}
+          identity={identity}
+          profile={profile}
+          record={record}
+          season={f.season}
+          team={team}
+          playingTime={playingTime}
+          vega={vega}
+          honours={honours}
+          onTab={change}
+          bar={profileBar}
+          actions={playerActions}
+          stripActions={
+            <div className="research-toolbar player-actions">
+              <ComparePlayerButton profile={actionProfile} season={f.season} />
+            </div>
+          }
         >
-          {view === "similar" && cohortControls}
-          <Suspense
-            fallback={
-              <Skeleton data-page-loading="" label={td("player.loadingAnalysis")} />
-            }
+          <ResearchTabs
+            animated
+            label={td("player.analysisAria")}
+            value={view}
+            items={tabs}
+            onChange={change}
+            panelId="player-profile-panel"
+          />
+          <div
+            id="player-profile-panel"
+            role="tabpanel"
+            aria-label={tabs.find(([key]) => key === view)[1]}
           >
-            {view === "overview" && overview}
-            {view === "advanced" && (
-              <>
-                <PlayerAdvancedStats
-                  profile={profile}
-                  cohorts={cohorts}
-                  minMinutes={minMinutes}
-                  onMinMinutes={setMinMinutes}
-                  ready={comparisonsReady}
+            {view === "similar" && cohortControls}
+            <Suspense
+              fallback={
+                <Skeleton
+                  data-page-loading=""
+                  label={td("player.loadingAnalysis")}
                 />
-                <PlayerActionValues id={id} />
-                <TeamContextCard id={id} season={f.season} team={team} />
-              </>
-            )}
-            {view === "stats" && (
-              <>
-                <div className={scout.overview} ref={comparisonRef}>
-                  <div className={scout.sectionHead}>
-                    <div>
-                      <h2>{td("player.stats.heading")}</h2>
-                      <p>
-                        {td("player.stats.lead", {
-                          peers: localizePeerGroup(profile.role, td),
-                          season: f.season,
-                        })}
-                      </p>
-                    </div>
-                    <div className="research-toolbar">
-                      <Segments
-                        label={td("player.stats.modeAria")}
-                        value={mode}
-                        onChange={setMode}
-                        items={statModes}
-                      />
+              }
+            >
+              {view === "overview" && overview}
+              {view === "advanced" && (
+                <>
+                  <PlayerAdvancedStats
+                    profile={profile}
+                    cohorts={cohorts}
+                    minMinutes={minMinutes}
+                    onMinMinutes={setMinMinutes}
+                    ready={comparisonsReady}
+                  />
+                  <PlayerActionValues id={id} />
+                  <TeamContextCard id={id} season={f.season} team={team} />
+                </>
+              )}
+              {view === "stats" && (
+                <>
+                  <div className={scout.overview} ref={comparisonRef}>
+                    <div className={scout.sectionHead}>
+                      <div>
+                        <h2>{td("player.stats.heading")}</h2>
+                        <p>
+                          {td("player.stats.lead", {
+                            peers: localizePeerGroup(profile.role, td),
+                            season: f.season,
+                          })}
+                        </p>
+                      </div>
+                      <div className="research-toolbar">
+                        <Segments
+                          label={td("player.stats.modeAria")}
+                          value={mode}
+                          onChange={setMode}
+                          items={statModes}
+                        />
+                      </div>
                     </div>
                   </div>
+                  {cohortControls}
+                  <PlayerScoutStats
+                    profile={profile}
+                    cohorts={cohorts}
+                    mode={mode}
+                    ready={comparisonsReady}
+                  />
+                  <div className={`${scout.block} ${scout.grid2}`}>
+                    <section className={scout.card} ref={shotsRef}>
+                      {deferredShots && !shotDetails.value ? (
+                        shotDetails.error ? (
+                          <p role="alert">
+                            {shotDetails.error}{" "}
+                            <button onClick={shotDetails.retry}>
+                              {t("errors.retry")}
+                            </button>
+                          </p>
+                        ) : (
+                          <Skeleton
+                            data-page-loading=""
+                            label={td("player.loadingShots")}
+                            lines={2}
+                          />
+                        )
+                      ) : (
+                        <Suspense fallback={historyLoading}>
+                          <SeasonShots
+                            key={id}
+                            title={td("player.stats.shotMapTitle")}
+                            shots={shots}
+                            legacyPitchApi={
+                              f.manifest?.storage === "aws-relational"
+                            }
+                          />
+                        </Suspense>
+                      )}
+                    </section>
+                    <PlayerPresenceCard id={id} rows={rows} />
+                  </div>
+                  <div className={scout.block}>
+                    <PlayerReturn id={id} />
+                  </div>
+                  <div className={scout.block}>
+                    <PlayerFaced
+                      id={id}
+                      enabled={profile.role?.group === "G"}
+                    />
+                  </div>
+                  <div className={scout.block}>
+                    <PlayerPassPartners id={id} />
+                  </div>
+                  <div className={scout.block}>
+                    <PlayerHalves id={id} />
+                  </div>
+                </>
+              )}
+              {view === "similar" && (
+                <div className={scout.block}>
+                  <PlayerNeighbours id={id} />
                 </div>
-                {cohortControls}
-                <PlayerScoutStats
+              )}
+              {view === "similar" &&
+                (comparisonsReady ? (
+                  <Similarity profile={profile} cohorts={cohorts} />
+                ) : (
+                  <Skeleton label={td("player.loadingPeers")} lines={2} />
+                ))}
+              {view === "evolution" && (
+                <PlayerScoutCareer
+                  key={id}
+                  id={id}
+                  record={record}
+                  team={team}
+                  season={f.season}
+                />
+              )}
+              {view === "physical" && (
+                <PlayerPhysical id={id} season={f.season} rows={profile.rows} />
+              )}
+              {view === "projection" && (
+                <Projection
                   profile={profile}
-                  cohorts={cohorts}
-                  mode={mode}
+                  profiles={profiles}
+                  team={team}
                   ready={comparisonsReady}
                 />
-                <div className={`${scout.block} ${scout.grid2}`}>
-                  <section className={scout.card} ref={shotsRef}>
-                    {deferredShots && !shotDetails.value ? (
-                      shotDetails.error ? (
-                        <p role="alert">
-                          {shotDetails.error}{" "}
-                          <button onClick={shotDetails.retry}>{t("errors.retry")}</button>
-                        </p>
-                      ) : (
-                        <Skeleton data-page-loading="" label={td("player.loadingShots")} lines={2} />
-                      )
-                    ) : (
-                      <Suspense fallback={historyLoading}>
-                        <SeasonShots
-                          key={id}
-                          title={td("player.stats.shotMapTitle")}
-                          shots={shots}
-                          legacyPitchApi={
-                            f.manifest?.storage === "aws-relational"
-                          }
-                        />
-                      </Suspense>
-                    )}
-                  </section>
-                  <PlayerPresenceCard id={id} rows={rows} />
-                </div>
-                <div className={scout.block}>
-                  <PlayerReturn id={id} />
-                </div>
-                <div className={scout.block}>
-                  <PlayerFaced id={id} enabled={profile.role?.group === "G"} />
-                </div>
-                <div className={scout.block}>
-                  <PlayerPassPartners id={id} />
-                </div>
-                <div className={scout.block}>
-                  <PlayerHalves id={id} />
-                </div>
-              </>
-            )}
-            {view === "similar" && (
-              <div className={scout.block}>
-                <PlayerNeighbours id={id} />
-              </div>
-            )}
-            {view === "similar" &&
-              (comparisonsReady ? (
-                <Similarity profile={profile} cohorts={cohorts} />
-              ) : (
-                <Skeleton label={td("player.loadingPeers")} lines={2} />
-              ))}
-            {view === "evolution" && (
-              <PlayerScoutCareer
-                key={id}
-                id={id}
-                record={record}
-                team={team}
-                season={f.season}
-              />
-            )}
-            {view === "physical" && <PlayerPhysical id={id} season={f.season} rows={profile.rows} />}
-            {view === "projection" && (
-              <Projection
-                profile={profile}
-                profiles={profiles}
-                team={team}
-                ready={comparisonsReady}
-              />
-            )}
-            {view === "games" && games}
-            {view === "compare" && (
-              <PlayerScoutCompare
-                profile={profile}
-                cohorts={cohorts}
-                ready={comparisonsReady}
-              />
-            )}
-          </Suspense>
-        </div>
-      </ProfileLayout>
-      {rankingKey && (
-        <PlayerRankingDialog
-          profile={profile}
-          cohorts={cohorts}
-          metricKey={rankingKey}
-          onClose={() => setRankingKey(null)}
-        />
-      )}
-    </article>
+              )}
+              {view === "games" && games}
+              {view === "compare" && (
+                <PlayerScoutCompare
+                  profile={profile}
+                  cohorts={cohorts}
+                  ready={comparisonsReady}
+                />
+              )}
+            </Suspense>
+          </div>
+        </ProfileLayout>
+        {rankingKey && (
+          <PlayerRankingDialog
+            profile={profile}
+            cohorts={cohorts}
+            metricKey={rankingKey}
+            onClose={() => setRankingKey(null)}
+          />
+        )}
+      </article>
     </RankingProvider>
   );
 }

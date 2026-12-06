@@ -31,6 +31,7 @@ import {
   House,
   Crown,
   Archive,
+  FileText,
 } from "lucide-react";
 const icons = {
   search: Search,
@@ -65,6 +66,7 @@ const icons = {
   home: House,
   crown: Crown,
   archive: Archive,
+  report: FileText,
 };
 export default function Icon({ name, className = "" }) {
   const Component = icons[name] || CircleDot;

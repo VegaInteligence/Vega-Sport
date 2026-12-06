@@ -1030,6 +1030,14 @@
   .kpis {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+  /* The phone's key figures: 20px (GH #422). */
+  .kpi {
+    gap: 2px;
+    padding: 10px 12px;
+  }
+  .kpi strong {
+    font-size: 20px;
+  }
   .grid4 {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1650,7 +1658,11 @@ p.similarIntro {
   height: 4px;
   margin-left: 8px;
   vertical-align: middle;
-  background: linear-gradient(90deg, var(--tone) var(--w), var(--border) var(--w));
+  background: linear-gradient(
+    90deg,
+    var(--tone) var(--w),
+    var(--border) var(--w)
+  );
 }
 
 /* ------------------------------------------------ the head and the tiles (§ 87, piste B: no identity column) */

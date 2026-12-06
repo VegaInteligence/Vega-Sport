@@ -25,6 +25,7 @@ import { useResearch } from "../hooks/ResearchContext.jsx";
 import { nationsOpeningScope } from "../services/preference-effects.js";
 import { Card, dateShort, fmtNum } from "./ClubScoutUI.jsx";
 import TeamHero from "./TeamHero.jsx";
+import TopBarDetailActions from "./TopBarDetailActions.jsx";
 import SeasonSelect from "./SeasonSelect.jsx";
 import { LineChart, TipBody } from "./PlayerScoutCharts.jsx";
 import FillChart from "./FillChart.jsx";
@@ -161,7 +162,8 @@ export function NationIndex({ query: externalQuery, onQueryChange } = {}) {
   if (nations.error) {
     return (
       <p role="alert" className="notice notice-warning">
-        {t("nations.unavailable")} {String(nations.error.message || nations.error)}
+        {t("nations.unavailable")}{" "}
+        {String(nations.error.message || nations.error)}
       </p>
     );
   }
@@ -256,7 +258,8 @@ function MatchRow({ match, id, withScorers = false, ...rest }) {
       <MatchDate date={match.date} />
       <span className={s.teams}>
         <b>
-          {displayNation(match.home.name, lang)} – {displayNation(match.away.name, lang)}
+          {displayNation(match.home.name, lang)} –{" "}
+          {displayNation(match.away.name, lang)}
         </b>
         <small>
           {[compText, roundText].filter(Boolean).join(" · ")}
@@ -350,7 +353,9 @@ function PlayersTable({ nationId, players, limit }) {
   const f = useFootballData();
   const { td, locale, formatNumber } = useI18n();
   // Injured or ill today (the side's own read): most likely not available. A club's suspension does not count here.
-  const absences = absenceView(useTeamAbsences(nationId).value, { suspensions: false });
+  const absences = absenceView(useTeamAbsences(nationId).value, {
+    suspensions: false,
+  });
   const rows = limit ? players.rows.slice(0, limit) : players.rows;
   return (
     <div className="table-scroll">
@@ -360,7 +365,9 @@ function PlayersTable({ nationId, players, limit }) {
             <th scope="col">{td("club.squadTable.player")}</th>
             <th scope="col">{td("club.leagueTable.club")}</th>
             <th scope="col">
-              <Term hint={td("nation.players.colMpHint")}>{td("club.squadTable.mp")}</Term>
+              <Term hint={td("nation.players.colMpHint")}>
+                {td("club.squadTable.mp")}
+              </Term>
             </th>
             <th scope="col">{td("nation.players.colMin")}</th>
             <th scope="col">{td("club.shots.fig.goals")}</th>
@@ -423,7 +430,8 @@ function PlayersTable({ nationId, players, limit }) {
 const MEDAL_TONES = ["gold", "silver", "bronze"];
 
 function medalWords(tone, count, td) {
-  if (tone === "gold") return td(pluralKey("nation.medal.gold", count), { count });
+  if (tone === "gold")
+    return td(pluralKey("nation.medal.gold", count), { count });
   if (tone === "silver") return td("nation.medal.silver", { count });
   return td("nation.medal.bronze", { count });
 }
@@ -681,7 +689,9 @@ function MatchCarousel({ nation }) {
           competitions={groups.map((group, index) => ({
             id: String(index),
             name: localizeNationCompetition(group.label, td),
-            detail: group.stage ? localizeRunStage(group.stage, td, lang) : null,
+            detail: group.stage
+              ? localizeRunStage(group.stage, td, lang)
+              : null,
           }))}
           allLabel={null}
           onChange={(id) => jump(Number(id))}
@@ -725,7 +735,14 @@ function NationSeasonSelect({ season }) {
   const f = useFootballData();
   const seasons = (f?.manifest?.seasons || []).map((item) => item.id);
   if (!seasons.length || !f.changeSeason) return null;
-  return <SeasonSelect value={season || f.season} seasons={seasons} onChange={f.changeSeason} bare />;
+  return (
+    <SeasonSelect
+      value={season || f.season}
+      seasons={seasons}
+      onChange={f.changeSeason}
+      bare
+    />
+  );
 }
 
 /**
@@ -758,99 +775,122 @@ function NationHero({ nation, last }) {
     : null;
   const localizedName = displayNation(nation.name, lang);
   return (
-    <TeamHero
-      label={td("nation.hero.aria")}
-      mark={<NationMark nation={nation} className={`team-hero-crest ${s.bigMark}`} />}
-      name={localizedName}
-      sub={[
-        td("nation.hero.subtitle"),
-        current &&
-          [
-            localizeNationCompetition(competitionLabel(current), td),
-            localizeRoundLabel(roundLabel(current.round), td, locale),
-          ]
-            .filter(Boolean)
-            .join(" · "),
-      ]}
-      segments={<NationSeasonSelect season={nation.season} />}
-      actions={
-        <BookmarkButton
-          kind="nations"
-          id={nation.id}
-          name={localizedName}
-          imageUrl={nation.imageUrl}
-          season={nation.season}
-        />
-      }
-      figures={[
-        {
-          key: "rank",
-          label: td("nation.hero.vegaRank"),
-          value: r ? ordinal(r.rank, lang) : "—",
-          note: r
-            ? td("nation.hero.ofNations", { count: nation.ranked })
-            : td("nation.hero.unrankedSeason"),
-          lead: true,
-        },
-        {
-          key: "elo",
-          label: td("nation.hero.vegaElo"),
-          value: fmtNum(r ? r.elo : nation.elo, 0, false, locale),
-          note:
-            r?.eloChange != null
-              ? td("nation.hero.thisSeason", { delta: signed(r.eloChange, 1, locale) })
+    <>
+      <TopBarDetailActions
+        bookmark={{
+          kind: "nations",
+          id: nation.id,
+          name: localizedName,
+          imageUrl: nation.imageUrl,
+          season: nation.season,
+        }}
+      />
+      <TeamHero
+        label={td("nation.hero.aria")}
+        mark={
+          <NationMark
+            nation={nation}
+            className={`team-hero-crest ${s.bigMark}`}
+          />
+        }
+        name={localizedName}
+        sub={[
+          td("nation.hero.subtitle"),
+          current &&
+            [
+              localizeNationCompetition(competitionLabel(current), td),
+              localizeRoundLabel(roundLabel(current.round), td, locale),
+            ]
+              .filter(Boolean)
+              .join(" · "),
+        ]}
+        segments={<NationSeasonSelect season={nation.season} />}
+        actions={
+          <BookmarkButton
+            kind="nations"
+            id={nation.id}
+            name={localizedName}
+            imageUrl={nation.imageUrl}
+            season={nation.season}
+          />
+        }
+        figures={[
+          {
+            key: "rank",
+            label: td("nation.hero.vegaRank"),
+            value: r ? ordinal(r.rank, lang) : "—",
+            note: r
+              ? td("nation.hero.ofNations", { count: nation.ranked })
+              : td("nation.hero.unrankedSeason"),
+            lead: true,
+          },
+          {
+            key: "elo",
+            label: td("nation.hero.vegaElo"),
+            value: fmtNum(r ? r.elo : nation.elo, 0, false, locale),
+            note:
+              r?.eloChange != null
+                ? td("nation.hero.thisSeason", {
+                    delta: signed(r.eloChange, 1, locale),
+                  })
+                : null,
+            tone:
+              r?.eloChange > 0 ? "up" : r?.eloChange < 0 ? "down" : undefined,
+            lead: true,
+          },
+          {
+            key: "record",
+            label: td("club.hero.record"),
+            value: rec.played ? `${rec.wins}-${rec.draws}-${rec.losses}` : "—",
+            note: rec.played
+              ? td(pluralKey("nation.hero.matchesWdl", rec.played), {
+                  count: rec.played,
+                  wdl: td("club.hero.wdlLegend"),
+                })
+              : td("nation.hero.noMatchSeason"),
+          },
+          {
+            key: "goals",
+            label: td("club.shots.fig.goals"),
+            value: rec.played ? `${rec.goalsFor}–${rec.goalsAgainst}` : "—",
+            note: rec.played ? td("club.hero.forAgainst") : null,
+          },
+          {
+            key: "form",
+            label: td("club.hero.form"),
+            value: form.length ? (
+              <span className={s.form} aria-label={td("nation.hero.formAria")}>
+                {form.map((side, i) => (
+                  <b key={i} data-r={side.result || undefined}>
+                    {side.result
+                      ? localizeResultLetter(side.result, lang)
+                      : "?"}
+                  </b>
+                ))}
+              </span>
+            ) : (
+              "—"
+            ),
+            note: form.length
+              ? td(pluralKey("club.hero.lastMatches", form.length), {
+                  count: form.length,
+                })
               : null,
-          tone: r?.eloChange > 0 ? "up" : r?.eloChange < 0 ? "down" : undefined,
-          lead: true,
-        },
-        {
-          key: "record",
-          label: td("club.hero.record"),
-          value: rec.played ? `${rec.wins}-${rec.draws}-${rec.losses}` : "—",
-          note: rec.played
-            ? td(pluralKey("nation.hero.matchesWdl", rec.played), {
-                count: rec.played,
-                wdl: td("club.hero.wdlLegend"),
-              })
-            : td("nation.hero.noMatchSeason"),
-        },
-        {
-          key: "goals",
-          label: td("club.shots.fig.goals"),
-          value: rec.played ? `${rec.goalsFor}–${rec.goalsAgainst}` : "—",
-          note: rec.played ? td("club.hero.forAgainst") : null,
-        },
-        {
-          key: "form",
-          label: td("club.hero.form"),
-          value: form.length ? (
-            <span className={s.form} aria-label={td("nation.hero.formAria")}>
-              {form.map((side, i) => (
-                <b key={i} data-r={side.result || undefined}>
-                  {side.result ? localizeResultLetter(side.result, lang) : "?"}
-                </b>
-              ))}
-            </span>
-          ) : (
-            "—"
-          ),
-          note: form.length
-            ? td(pluralKey("club.hero.lastMatches", form.length), { count: form.length })
-            : null,
-          form: true,
-        },
-        {
-          key: "tournament",
-          label: last
-            ? localizeNationCompetition(last.label, td)
-            : td("nation.hero.majorTournament"),
-          value: last ? localizeRunStage(last.stage, td, lang) : "—",
-          note: last
-            ? `${td(pluralKey("absence.matchesCount", last.matches), { count: last.matches })} · ${lastGoals[0]}–${lastGoals[1]}`
-            : null,
-        },
-      ]}
-    />
+            form: true,
+          },
+          {
+            key: "tournament",
+            label: last
+              ? localizeNationCompetition(last.label, td)
+              : td("nation.hero.majorTournament"),
+            value: last ? localizeRunStage(last.stage, td, lang) : "—",
+            note: last
+              ? `${td(pluralKey("absence.matchesCount", last.matches), { count: last.matches })} · ${lastGoals[0]}–${lastGoals[1]}`
+              : null,
+          },
+        ]}
+      />
+    </>
   );
 }
 
@@ -874,7 +914,12 @@ function EloCard({ nation, wide }) {
             onChange={setPeriod}
             items={[
               ["recent", td("nation.elo.recent")],
-              ["all", first ? td("nation.elo.sinceYear", { year: first }) : td("club.stats.all")],
+              [
+                "all",
+                first
+                  ? td("nation.elo.sinceYear", { year: first })
+                  : td("club.stats.all"),
+              ],
             ]}
           />
         )
@@ -926,7 +971,9 @@ function Overview({ nation, last, onTab }) {
             {results.length > 0 && (
               <>
                 {upcoming.length > 0 && (
-                  <h4 className={s.subhead}>{td("comp.highlights.recentResults")}</h4>
+                  <h4 className={s.subhead}>
+                    {td("comp.highlights.recentResults")}
+                  </h4>
                 )}
                 <div className={s.matches}>
                   {results.map((m, i) => (
@@ -949,7 +996,10 @@ function Overview({ nation, last, onTab }) {
       {nation.players && (
         <Card
           title={td("nation.overview.playersTitle", {
-            competition: localizeNationCompetition(nation.players.competition, td),
+            competition: localizeNationCompetition(
+              nation.players.competition,
+              td,
+            ),
           })}
           text={td("nation.overview.playersText")}
           action={
@@ -958,15 +1008,24 @@ function Overview({ nation, last, onTab }) {
               className={s.link}
               onClick={() => onTab("players")}
             >
-              {td("comp.hist.allNPlayers", { count: nation.players.rows.length })}
+              {td("comp.hist.allNPlayers", {
+                count: nation.players.rows.length,
+              })}
             </button>
           }
         >
-          <PlayersTable nationId={nation.id} players={nation.players} limit={5} />
+          <PlayersTable
+            nationId={nation.id}
+            players={nation.players}
+            limit={5}
+          />
         </Card>
       )}
       {nation.tournaments.length > 0 && (
-        <Card title={td("nation.overview.majorTournaments")} term="Grands tournois">
+        <Card
+          title={td("nation.overview.majorTournaments")}
+          term="Grands tournois"
+        >
           <Tournaments runs={nation.tournaments} nation={nation} />
         </Card>
       )}
@@ -1002,7 +1061,12 @@ function Matches({ nation }) {
       )}
       <div className={s.matches}>
         {rows.map((m, i) => (
-          <MatchRow key={m.id || `${m.date}:${i}`} match={m} id={nation.id} withScorers />
+          <MatchRow
+            key={m.id || `${m.date}:${i}`}
+            match={m}
+            id={nation.id}
+            withScorers
+          />
         ))}
       </div>
     </Card>
@@ -1028,14 +1092,14 @@ export function NationProfile({ id }) {
       label={td("nation.backAll")}
     />
   );
-  if (nation.loading && !value)
-    return <NationSkeleton />;
+  if (nation.loading && !value) return <NationSkeleton />;
   if (nation.error)
     return (
       <>
         {back}
         <p role="alert" className="notice notice-warning">
-          {td("nation.unavailable")} {String(nation.error.message || nation.error)}
+          {td("nation.unavailable")}{" "}
+          {String(nation.error.message || nation.error)}
         </p>
       </>
     );
@@ -1074,7 +1138,10 @@ export function NationProfile({ id }) {
               (value.players ? (
                 <Card
                   title={td("nation.overview.playersTitle", {
-                    competition: localizeNationCompetition(value.players.competition, td),
+                    competition: localizeNationCompetition(
+                      value.players.competition,
+                      td,
+                    ),
                   })}
                   text={td("nation.overview.playersText")}
                 >

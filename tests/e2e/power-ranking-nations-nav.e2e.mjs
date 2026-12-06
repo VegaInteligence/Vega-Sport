@@ -437,12 +437,14 @@ try {
       const bar = document.querySelector(".tabbar").getBoundingClientRect();
       const items = [...document.querySelectorAll(".tabbar .tabbar-item")].map((el) => {
         const r = el.getBoundingClientRect();
-        return { left: Math.round(r.left), right: Math.round(r.right), width: Math.round(r.width), current: el.getAttribute("aria-current") };
+        return { left: Math.round(r.left), right: Math.round(r.right), width: Math.round(r.width), current: el.getAttribute("aria-current"), text: el.textContent.trim() };
       });
+      const prSeg = [...document.querySelectorAll("nav.section-segments a")].find((a) => /Power Ranking/i.test(a.textContent || ""));
       return {
         barLeft: Math.round(bar.left),
         barRight: Math.round(bar.right),
         count: items.length,
+        prSegmentCurrent: prSeg?.getAttribute("aria-current") || null,
         allInsideBar: items.every((i) => i.left >= Math.floor(bar.left) - 1 && i.right <= Math.ceil(bar.right) + 1 && i.right <= 320),
         sideways: document.documentElement.scrollWidth - window.innerWidth,
         items,
@@ -453,13 +455,14 @@ try {
 
     check(
       "P7",
-      "Mobile 390 px & 320 px: Top 3 stacked in 1 column, all 6 tabbar items fit within 320 px viewport with Ranking active, zero page-level horizontal overflow",
+      "Mobile 390 px & 320 px: Top 3 stacked in 1 column, all 5 liquid-glass tabbar items fit within 320 px with Power Ranking segment active, zero page-level horizontal overflow",
       { mn, mp, narrow },
       mn.stacked &&
         mn.sideways <= 0 &&
         mp.stacked &&
         mp.sideways <= 0 &&
-        narrow.count === 6 &&
+        narrow.count === 5 &&
+        narrow.prSegmentCurrent === "page" &&
         narrow.barLeft >= 0 &&
         narrow.barRight <= 320 &&
         narrow.allInsideBar &&
