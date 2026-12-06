@@ -56,19 +56,27 @@ WHERE q.in_match GROUP BY 1"""
 # a player without a slot his most played slot role. The same rows as the run's read (PLAYER_MATCHES' filters).
 YEAR_SLOTS = """
 SELECT q.match_id, q.player_id, q.team_id, q.minutes_played, q.position_id, q.formation, q.top FROM (
-  SELECT s.match_id, s.player_id, s.team_id, s.minutes_played::float8 AS minutes_played, coalesce(lp.position_id, s.position_id) AS position_id,
-    l.formation, max(coalesce(lp.position_id, s.position_id)) FILTER (WHERE coalesce(lp.position_id, s.position_id) <> 0)
-      OVER (PARTITION BY s.season_id, s.match_id, s.team_id) AS top
-  FROM core.player_match_stats s
-  JOIN core.matches m ON m.id = s.match_id AND m.season_id = s.season_id AND m.status = 'finished'
-  JOIN core.competition_seasons cs ON cs.id = m.competition_season_id AND cs.archive_key IS NULL AND cs.cup_key IS NULL
-  JOIN core.teams t ON t.id = s.team_id
-  LEFT JOIN core.lineup_players lp ON lp.season_id = s.season_id AND lp.match_id = s.match_id AND lp.player_id = s.player_id
-  LEFT JOIN core.lineups l ON l.season_id = s.season_id AND l.match_id = s.match_id AND l.team_id = s.team_id
-  WHERE s.season_id = ANY(%(seasons)s) AND s.minutes_played > 0 AND m.match_date >= %(start)s AND m.match_date < %(end)s
-    AND s.team_id IN (m.home_team_id, m.away_team_id)
-    AND (s.season_id, s.match_id) IN (SELECT x.season_id, x.match_id FROM core.player_match_stats x
-                                      WHERE x.season_id = ANY(%(seasons)s) AND x.player_id = ANY(%(players)s))) q
+  SELECT base.match_id, base.player_id, base.team_id, base.minutes_played, base.position_id, base.formation,
+    max(base.position_id) FILTER (WHERE base.position_id <> 0)
+      OVER (PARTITION BY base.season_id, base.match_id, base.team_id) AS top
+  FROM (
+    SELECT s.season_id, s.match_id, s.player_id, s.team_id, s.minutes_played::float8 AS minutes_played,
+      CASE WHEN (lp.pitch_x IS NULL OR (lp.pitch_x = 0 AND lp.pitch_y = 0)) AND od.position IS NOT NULL
+           THEN coalesce(core.opta_position_id(od.position, od.position_side, od.sub_position, l.formation), lp.position_id, s.position_id)
+           ELSE coalesce(lp.position_id, s.position_id) END AS position_id,
+      l.formation
+    FROM core.player_match_stats s
+    JOIN core.matches m ON m.id = s.match_id AND m.season_id = s.season_id AND m.status = 'finished'
+    JOIN core.competition_seasons cs ON cs.id = m.competition_season_id AND cs.archive_key IS NULL AND cs.cup_key IS NULL
+    JOIN core.teams t ON t.id = s.team_id
+    LEFT JOIN core.lineup_players lp ON lp.season_id = s.season_id AND lp.match_id = s.match_id AND lp.player_id = s.player_id
+    LEFT JOIN core.opta_lineup_details od ON od.season_id = s.season_id AND od.match_id = s.match_id AND od.player_id = s.player_id
+    LEFT JOIN core.lineups l ON l.season_id = s.season_id AND l.match_id = s.match_id AND l.team_id = s.team_id
+    WHERE s.season_id = ANY(%(seasons)s) AND s.minutes_played > 0 AND m.match_date >= %(start)s AND m.match_date < %(end)s
+      AND s.team_id IN (m.home_team_id, m.away_team_id)
+      AND (s.season_id, s.match_id) IN (SELECT x.season_id, x.match_id FROM core.player_match_stats x
+                                        WHERE x.season_id = ANY(%(seasons)s) AND x.player_id = ANY(%(players)s))
+  ) base) q
 WHERE q.player_id = ANY(%(players)s)"""
 
 # Each team's rating after its last match before the kick-off: the next Elo pass's elo_before of the match when nothing

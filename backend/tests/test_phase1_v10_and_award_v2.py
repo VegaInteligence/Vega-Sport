@@ -19,7 +19,7 @@ from vega import award, level, open_matchday_restore, power  # noqa: E402
 
 class ScoreVegaV10Test(unittest.TestCase):
     def test_v10_1_finishing_drops_big_chances_missed_and_separates_execution(self):
-        self.assertEqual(level.LEVEL_VERSION, "score-vega-v10")
+        self.assertEqual(level.LEVEL_VERSION, "score-vega-v10.1")
         fin = level.V10_OUTFIELD_BLOCKS["finishing"]
         names = [spec[0] for spec in fin]
         self.assertNotIn("big_chances_missed", names)
@@ -51,10 +51,10 @@ class ScoreVegaV10Test(unittest.TestCase):
         self.assertAlmostEqual(c_pos, (15.0 - 10.0) / (20.0 + 20.0), places=9)
 
     def test_v10_3_two_index_prior_and_viking_vs_real_madrid_start_share(self):
-        # Position-specific PSI: off-ball positions (CB, DM, GK) > attacking positions (CF, WG).
-        self.assertGreater(level.PSI_BY_POSITION[level.CENTRE_BACK], level.PSI_BY_POSITION[level.CENTRE_FORWARD])
-        self.assertGreater(level.PSI_BY_POSITION[level.DEFENSIVE_MIDFIELDER], level.PSI_BY_POSITION[level.WINGER])
-        self.assertGreater(level.PSI_BY_POSITION[level.GOALKEEPER], level.PSI_BY_POSITION[level.CENTRE_FORWARD])
+        # Uniform PSI across all 9 positions in v10.1 (no defensive additive bias over attackers).
+        self.assertEqual(level.PSI_BY_POSITION[level.CENTRE_BACK], level.PSI_BY_POSITION[level.CENTRE_FORWARD])
+        self.assertEqual(level.PSI_BY_POSITION[level.DEFENSIVE_MIDFIELDER], level.PSI_BY_POSITION[level.WINGER])
+        self.assertEqual(level.PSI_BY_POSITION[level.GOALKEEPER], level.PSI_BY_POSITION[level.CENTRE_FORWARD])
 
         # Weak-league dominance cannot earn full elite-league Elo credit.
         # Red Star (league=1200, club=1650 -> league_c=-0.75, dom_c=+1.125) vs mid-table PL (league=1750, club=1650 -> league_c=+0.625, dom_c=-0.25)
@@ -133,10 +133,10 @@ class ScoreVegaV10Test(unittest.TestCase):
 
 class AwardV2Test(unittest.TestCase):
     def test_aw2_1_retrospective_vor_no_predictive_shrinkage_and_centered_stakes(self):
-        self.assertEqual(award.AWARD_VERSION, "vega-award-v2")
+        self.assertEqual(award.AWARD_VERSION, "vega-award-v2.1")
         self.assertLess(award.REPLACEMENT_RATE, 0.0)
-        # Goalkeeper with +8.0 goals prevented over 2700 min in a top league (env_elo = 1750)
-        # MUST keep full realized GOAL * 8.0 (NOT shrunk by 2700/(2700+13291) = 17%!).
+        # Goalkeeper with +0.4 bias-centered goals prevented in a top league (env_elo = 1750)
+        # uses the variance-matched GK_VOR_SCALE_DEFAULT (no predictive shrinkage, no 163.0 variance explosion).
         gk_val = award.match_vor_value(
             position=level.GOALKEEPER,
             minutes=90.0,
@@ -145,8 +145,8 @@ class AwardV2Test(unittest.TestCase):
             env_elo=1750.0,
             stakes=1.0,
         )
-        # Realized GK value = GOAL * 0.4 + psi_GK * (1750-1500)/400 - REPLACEMENT_RATE
-        expected_gk = level.GOAL * 0.4 + level.PSI_BY_POSITION[level.GOALKEEPER] * (250.0 / 400.0) - award.REPLACEMENT_RATE
+        # Realized GK value = K_gk * 0.4 + psi_GK * (1750-1500)/400 - REPLACEMENT_RATE
+        expected_gk = award.GK_VOR_SCALE_DEFAULT * 0.4 + level.PSI_BY_POSITION[level.GOALKEEPER] * (250.0 / 400.0) - award.REPLACEMENT_RATE
         self.assertAlmostEqual(gk_val, expected_gk, places=6)
 
         # Unmeasured keeper match (goals_prevented is None) MUST return 0.0 (never free -REPLACEMENT_RATE credit!)

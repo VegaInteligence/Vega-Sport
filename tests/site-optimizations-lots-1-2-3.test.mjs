@@ -271,35 +271,60 @@ test("OPT-3A: directory-bootstrap & directory-route provide SSR+ISR hydration fo
     seasons: [{ id: "2026/2027", chunks: [] }],
   };
 
-  // Power Ranking bootstrap seeds exact useWholeRanking + useClubRanking keys
+  // Power Ranking bootstrap seeds exact useWholeRanking (/api/rankings/level, normalized) + useClubRanking keys
   const prBoot = await prepareDirectoryBootstrap(
     "power-ranking",
     async (url) => {
       if (url.startsWith("/api/dashboard/manifest")) return manifest;
-      if (url.includes("kind=players")) return { total: 100, rows: [{ rank: 1, playerId: "p_111111", name: "Test" }] };
-      if (url.includes("kind=clubs")) return { rows: [{ rank: 1, teamId: "t_111111", name: "PSG" }] };
-      return null;
+      if (url.startsWith("/api/rankings/level?")) {
+        return {
+          total: 100,
+          position: null,
+          rows: [{ rank: 1, positionRank: 1, positionKey: "winger", playerId: "p_111111", name: "Test" }],
+        };
+      }
+      if (url.startsWith("/api/rankings/power?") && url.includes("kind=clubs")) {
+        return { rows: [{ rank: 1, teamId: "t_111111", name: "PSG" }] };
+      }
+      assert.fail(`Unexpected power-ranking bootstrap URL: ${url}`);
     },
     1700000000000,
   );
   assert.ok(prBoot?.resources?.manifest);
   assert.ok(prBoot.resources["power-ranking:all:2026/2027:men:all:1"]);
+  assert.equal(prBoot.resources["power-ranking:all:2026/2027:men:all:1"].rows[0].role, "winger");
+  assert.equal(prBoot.resources["power-ranking:all:2026/2027:men:all:1"].rows[0].roleRank, 1);
   assert.ok(prBoot.resources["power-ranking:clubs:2026/2027"]);
 
-  // Ballon d'Or bootstrap seeds exact useBallonDorRanking + useBreakouts keys
+  // Ballon d'Or bootstrap seeds exact useBallonDorRanking (/api/rankings/award, falling back to /api/rankings/level) + useBreakouts keys
   const bdBoot = await prepareDirectoryBootstrap(
     "classement-joueurs",
     async (url) => {
       if (url.startsWith("/api/dashboard/manifest")) return manifest;
-      if (url.includes("/api/rankings/power")) return { rows: [{ rank: 1, playerId: "p_111111" }] };
-      if (url.includes("/api/rankings/breakouts")) return { rows: [{ rank: 1, playerId: "p_222222", percentile: 92 }] };
-      return null;
+      if (url.startsWith("/api/rankings/award?")) return { rows: [{ rank: 1, playerId: "p_111111", score: 82.4 }] };
+      if (url.startsWith("/api/rankings/breakouts?")) return { rows: [{ rank: 1, playerId: "p_222222", percentile: 92 }] };
+      assert.fail(`Unexpected classement-joueurs bootstrap URL: ${url}`);
     },
     1700000000000,
   );
   assert.ok(bdBoot.resources["power-ranking:players:2026/2027"]);
+  assert.equal(bdBoot.resources["power-ranking:players:2026/2027"][0].score, 82.4);
   assert.ok(bdBoot.resources["power-ranking:breakouts:2026/2027"]);
   assert.equal(bdBoot.resources["power-ranking:breakouts:2026/2027"][0].score, 92);
+
+  // Ballon d'Or bootstrap falls back cleanly to /api/rankings/level when /api/rankings/award returns 404 (null)
+  const bdFallback = await prepareDirectoryBootstrap(
+    "classement-joueurs",
+    async (url) => {
+      if (url.startsWith("/api/dashboard/manifest")) return manifest;
+      if (url.startsWith("/api/rankings/award?")) return null;
+      if (url.startsWith("/api/rankings/level?")) return { rows: [{ rank: 1, playerId: "p_fallback", score: 77.1 }] };
+      if (url.startsWith("/api/rankings/breakouts?")) return null;
+      assert.fail(`Unexpected fallback URL: ${url}`);
+    },
+    1700000000000,
+  );
+  assert.equal(bdFallback.resources["power-ranking:players:2026/2027"][0].playerId, "p_fallback");
 
   // Nations bootstrap seeds exact nations:<season> key
   const natBoot = await prepareDirectoryBootstrap(
