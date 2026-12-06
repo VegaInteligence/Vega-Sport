@@ -171,7 +171,7 @@ export function useLiveMatchState(id, enabled, { scoreOnly = false } = {}) {
     const isSettled = (doc) => Boolean(doc && !doc._scoreOnlySeed && isTerminalSettled(doc, onlyScore) && handoffScoreRev === 0);
     const set = (next) => {
       current.current = next;
-      if (next && !next._scoreOnlySeed && typeof rememberLiveMatch === "function") {
+      if (!onlyScore && next && !next._scoreOnlySeed && typeof rememberLiveMatch === "function") {
         rememberLiveMatch(next, { origin: config?.origin });
       }
       setState(next);

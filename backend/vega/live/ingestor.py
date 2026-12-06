@@ -2875,13 +2875,18 @@ class Ingestor:
             eff_away_reds = _side_reds(teams.get("away"))
 
         # PL-80: Track oriented live shootout totals on StateTable + AppSync WS (explicit frame totals, else active shootout kicks).
+        eff_pen_auth = False
         if eff_status == "scheduled":
             eff_pen_h = None
             eff_pen_a = None
         else:
+            prev_h = state.get("home_penalty_score")
+            prev_a = state.get("away_penalty_score")
+            prev_pen_auth = bool(state.get("penalty_score_authoritative"))
             if snap.home_penalty_score is not None and snap.away_penalty_score is not None:
                 eff_pen_h = snap.home_penalty_score
                 eff_pen_a = snap.away_penalty_score
+                eff_pen_auth = True
             else:
                 shoot_kicks = [
                     e
@@ -2900,21 +2905,47 @@ class Ingestor:
                     if e.get("event_type") == "penalty_goal"
                 )
                 if shoot_kicks and h_tid and a_tid and all_goals_attributed:
-                    eff_pen_h = sum(1 for e in shoot_kicks if e.get("event_type") == "penalty_goal" and e.get("team_id") == h_tid)
-                    eff_pen_a = sum(1 for e in shoot_kicks if e.get("event_type") == "penalty_goal" and e.get("team_id") == a_tid)
+                    der_h = sum(1 for e in shoot_kicks if e.get("event_type") == "penalty_goal" and e.get("team_id") == h_tid)
+                    der_a = sum(1 for e in shoot_kicks if e.get("event_type") == "penalty_goal" and e.get("team_id") == a_tid)
+                    # Preserve established authoritative (explicit-provider) shootout totals when a frame omits
+                    # penalty totals and the kick ledger is incomplete, while still allowing ledger-derived totals
+                    # to decrease after confirmed kick cancellations/corrections.
+                    if (
+                        prev_pen_auth
+                        and eff_status in ("in_play", "half_time", "finished")
+                        and prev_h is not None
+                        and prev_a is not None
+                        and (der_h < prev_h or der_a < prev_a)
+                    ):
+                        eff_pen_h = prev_h
+                        eff_pen_a = prev_a
+                        eff_pen_auth = True
+                    else:
+                        eff_pen_h = der_h
+                        eff_pen_a = der_a
                 else:
                     eff_pen_h = None
                     eff_pen_a = None
             if eff_status in ("in_play", "half_time", "finished"):
-                if eff_pen_h is None and state.get("home_penalty_score") is not None:
-                    eff_pen_h = state["home_penalty_score"]
-                if eff_pen_a is None and state.get("away_penalty_score") is not None:
-                    eff_pen_a = state["away_penalty_score"]
+                carried = False
+                if eff_pen_h is None and prev_h is not None:
+                    eff_pen_h = prev_h
+                    carried = True
+                if eff_pen_a is None and prev_a is not None:
+                    eff_pen_a = prev_a
+                    carried = True
+                if carried and prev_pen_auth:
+                    eff_pen_auth = True
             if snap.is_stale or undated_guarded:
-                if state.get("home_penalty_score") is not None and (eff_pen_h is None or eff_pen_h < state["home_penalty_score"]):
-                    eff_pen_h = state["home_penalty_score"]
-                if state.get("away_penalty_score") is not None and (eff_pen_a is None or eff_pen_a < state["away_penalty_score"]):
-                    eff_pen_a = state["away_penalty_score"]
+                clamped = False
+                if prev_h is not None and (eff_pen_h is None or eff_pen_h < prev_h):
+                    eff_pen_h = prev_h
+                    clamped = True
+                if prev_a is not None and (eff_pen_a is None or eff_pen_a < prev_a):
+                    eff_pen_a = prev_a
+                    clamped = True
+                if clamped and prev_pen_auth:
+                    eff_pen_auth = True
 
         fresh["home_red_cards"] = eff_home_reds
         fresh["away_red_cards"] = eff_away_reds
@@ -2923,6 +2954,7 @@ class Ingestor:
         state_changed = (
             any(state.get(f) != v for f, v in fresh.items())
             or bool(state.get("suspended", False)) != eff_suspended
+            or bool(state.get("penalty_score_authoritative", False)) != eff_pen_auth
             or (state.get("status_reason") if state.get("status") == "abandoned" else None) != eff_status_reason
         )
 
@@ -2953,6 +2985,10 @@ class Ingestor:
             candidate["status_reason"] = eff_status_reason
         else:
             candidate.pop("status_reason", None)
+        if eff_pen_auth:
+            candidate["penalty_score_authoritative"] = True
+        else:
+            candidate.pop("penalty_score_authoritative", None)
         for pk in ("home_penalty_score", "away_penalty_score"):
             if candidate.get(pk) is None:
                 candidate.pop(pk, None)

@@ -660,12 +660,75 @@ def reset_refresh_cache():
     _LAST_REFRESH.clear()
 
 
-def _refresh_fingerprint(conn, now, method, *, history_pairs=(), tracked_players=()):
+def _refresh_watermarks(conn, first):
+    """Global table watermarks across every input read by compute(), including candidate confirmed-sheet starter counts."""
+    return tuple(
+        str(x)
+        for x in conn.execute(
+            """SELECT
+                 (SELECT json_build_array(count(*), max(updated_at), max(revision),
+                    coalesce(bit_xor(hashtext(id::text || ':' || revision::text || ':' || status::text || ':'
+                      || coalesce(kickoff_at::text, '') || ':' || coalesce(match_date::text, '') || ':'
+                      || coalesce(home_team_id::text, '') || ':' || coalesce(away_team_id::text, ''))), 0))
+                  FROM core.matches WHERE season_id >= %(first)s),
+                 (SELECT json_build_array(count(*), max(updated_at),
+                    coalesce(bit_xor(hashtext(season_id::text || ':' || match_id::text || ':' || team_id::text || ':'
+                      || coalesce(formation, '') || ':' || coalesce(confirmed::text, ''))), 0))
+                  FROM core.lineups WHERE season_id >= %(first)s),
+                 (SELECT json_build_array(count(*),
+                    coalesce(bit_xor(hashtext(season_id::text || ':' || match_id::text || ':' || team_id::text || ':'
+                      || starter_cnt::text)), 0))
+                  FROM (
+                    SELECT lp.season_id, lp.match_id, lp.team_id,
+                           count(*) FILTER (WHERE lp.is_starter) AS starter_cnt
+                    FROM core.lineup_players lp
+                    JOIN core.lineups l
+                      ON l.season_id = lp.season_id AND l.match_id = lp.match_id AND l.team_id = lp.team_id
+                    WHERE lp.season_id >= %(first)s AND l.confirmed IS TRUE
+                    GROUP BY lp.season_id, lp.match_id, lp.team_id
+                  ) cs),
+                 (SELECT json_build_array(count(*), max(updated_at),
+                    coalesce(bit_xor(hashtext(id::text || ':' || player_id::text || ':' || coalesce(kind::text, '') || ':'
+                      || coalesce(label, '') || ':' || coalesce(start_date::text, '') || ':' || coalesce(end_date::text, ''))), 0))
+                  FROM core.player_injuries WHERE source = 'transfermarkt' AND absent_since IS NULL),
+                 (SELECT json_build_array(count(*), max(updated_at),
+                    coalesce(bit_xor(hashtext(id::text || ':' || player_id::text || ':' || coalesce(label, '') || ':'
+                      || coalesce(start_date::text, '') || ':' || coalesce(end_date::text, '') || ':'
+                      || coalesce(competition_id::text, '') || ':' || coalesce(matches_possible::text, '') || ':'
+                      || coalesce(matches_missed::text, ''))), 0))
+                  FROM core.player_suspensions WHERE source = 'transfermarkt' AND absent_since IS NULL),
+                 (SELECT json_build_array(count(*),
+                    coalesce(bit_xor(hashtext(provider_key || ':' || read_at::text)), 0))
+                  FROM ops.transfermarkt_reads WHERE kind = 'suspensions' AND read_at IS NOT NULL),
+                 (SELECT json_build_array(count(*),
+                    coalesce(bit_xor(hashtext(club_key || ':' || season_year::text || ':' || player_key || ':'
+                      || coalesce(read_on::text, ''))), 0))
+                  FROM core.provider_squads WHERE provider = 'transfermarkt' AND absent_since IS NULL),
+                 (SELECT json_build_array(count(*), max(updated_at),
+                    coalesce(bit_xor(hashtext(entity_type::text || ':' || provider::text || ':' || entity_id::text || ':' || provider_key)), 0))
+                  FROM core.provider_ids WHERE provider IN ('transfermarkt', 'pitchapi') AND is_current),
+                 (SELECT json_build_array(count(*), max(quarantined_at),
+                    coalesce(bit_xor(hashtext(entity_type::text || ':' || provider_key)), 0))
+                  FROM ops.provider_links WHERE provider = 'transfermarkt' AND quarantined_at IS NOT NULL),
+                 (SELECT max(id) FROM agg.power_runs),
+                 (SELECT json_build_array(count(*),
+                    coalesce(bit_xor(hashtext(player_id::text || ':' || season_id::text || ':' || coalesce(role, ''))), 0))
+                  FROM agg.player_power WHERE role IS NOT NULL),
+                 (SELECT json_build_array(count(*), max(match_id),
+                    coalesce(bit_xor(hashtext(match_id::text || ':' || team_id::text || ':'
+                      || coalesce(elo_before::text, '') || ':' || coalesce(elo_after::text, ''))), 0))
+                  FROM agg.team_elo)""",
+            {"first": first},
+        ).fetchone()
+    )
+
+
+def _refresh_fingerprint(conn, now, method, *, history_pairs=(), tracked_players=(), precomputed_watermarks=None):
     """Content-exact input fingerprint across every table & column read by compute() (SP-2).
 
     Uses per-row content hashes (bit_xor(hashtext(...))) and max(updated_at) so in-place edits
     (shirt numbers, injury labels, return dates, non-max match revisions, squad swaps, Elo updates,
-    or player_match_stats minutes) always invalidate.
+    candidate sheet starter completion 10->11, or player_match_stats minutes) always invalidate.
     """
     until = now + HORIZON
     first = (now - LOOKBACK).year - 1
@@ -681,50 +744,7 @@ def _refresh_fingerprint(conn, now, method, *, history_pairs=(), tracked_players
             {"now": now, "until": until},
         ).fetchall()
     )
-    watermarks = conn.execute(
-        """SELECT
-             (SELECT json_build_array(count(*), max(updated_at), max(revision),
-                coalesce(bit_xor(hashtext(id::text || ':' || revision::text || ':' || status::text || ':'
-                  || coalesce(kickoff_at::text, '') || ':' || coalesce(match_date::text, '') || ':'
-                  || coalesce(home_team_id::text, '') || ':' || coalesce(away_team_id::text, ''))), 0))
-              FROM core.matches WHERE season_id >= %(first)s),
-             (SELECT json_build_array(count(*), max(updated_at),
-                coalesce(bit_xor(hashtext(season_id::text || ':' || match_id::text || ':' || team_id::text || ':'
-                  || coalesce(formation, '') || ':' || coalesce(confirmed::text, ''))), 0))
-              FROM core.lineups WHERE season_id >= %(first)s),
-             (SELECT json_build_array(count(*), max(updated_at),
-                coalesce(bit_xor(hashtext(id::text || ':' || player_id::text || ':' || coalesce(kind::text, '') || ':'
-                  || coalesce(label, '') || ':' || coalesce(start_date::text, '') || ':' || coalesce(end_date::text, ''))), 0))
-              FROM core.player_injuries WHERE source = 'transfermarkt' AND absent_since IS NULL),
-             (SELECT json_build_array(count(*), max(updated_at),
-                coalesce(bit_xor(hashtext(id::text || ':' || player_id::text || ':' || coalesce(label, '') || ':'
-                  || coalesce(start_date::text, '') || ':' || coalesce(end_date::text, '') || ':'
-                  || coalesce(competition_id::text, '') || ':' || coalesce(matches_possible::text, '') || ':'
-                  || coalesce(matches_missed::text, ''))), 0))
-              FROM core.player_suspensions WHERE source = 'transfermarkt' AND absent_since IS NULL),
-             (SELECT json_build_array(count(*),
-                coalesce(bit_xor(hashtext(provider_key || ':' || read_at::text)), 0))
-              FROM ops.transfermarkt_reads WHERE kind = 'suspensions' AND read_at IS NOT NULL),
-             (SELECT json_build_array(count(*),
-                coalesce(bit_xor(hashtext(club_key || ':' || season_year::text || ':' || player_key || ':'
-                  || coalesce(read_on::text, ''))), 0))
-              FROM core.provider_squads WHERE provider = 'transfermarkt' AND absent_since IS NULL),
-             (SELECT json_build_array(count(*), max(updated_at),
-                coalesce(bit_xor(hashtext(entity_type::text || ':' || provider::text || ':' || entity_id::text || ':' || provider_key)), 0))
-              FROM core.provider_ids WHERE provider IN ('transfermarkt', 'pitchapi') AND is_current),
-             (SELECT json_build_array(count(*), max(quarantined_at),
-                coalesce(bit_xor(hashtext(entity_type::text || ':' || provider_key)), 0))
-              FROM ops.provider_links WHERE provider = 'transfermarkt' AND quarantined_at IS NOT NULL),
-             (SELECT max(id) FROM agg.power_runs),
-             (SELECT json_build_array(count(*),
-                coalesce(bit_xor(hashtext(player_id::text || ':' || season_id::text || ':' || coalesce(role, ''))), 0))
-              FROM agg.player_power WHERE role IS NOT NULL),
-             (SELECT json_build_array(count(*), max(match_id),
-                coalesce(bit_xor(hashtext(match_id::text || ':' || team_id::text || ':'
-                  || coalesce(elo_before::text, '') || ':' || coalesce(elo_after::text, ''))), 0))
-              FROM agg.team_elo)""",
-        {"first": first},
-    ).fetchone()
+    watermarks = precomputed_watermarks if precomputed_watermarks is not None else _refresh_watermarks(conn, first)
     sheet_sigs = []
     if history_pairs:
         by_season = defaultdict(list)
@@ -760,7 +780,7 @@ def _refresh_fingerprint(conn, now, method, *, history_pairs=(), tracked_players
                WHERE player_id = ANY(%s::integer[]) AND season_id >= %s::smallint""",
             (list(tracked_players), first),
         ).fetchone()
-    return (method, now.date(), targets, tuple(str(x) for x in watermarks), tuple((s, tuple(str(v) for v in sig)) for s, sig in sheet_sigs), player_club_sig)
+    return (method, now.date(), targets, watermarks, tuple((s, tuple(str(v) for v in sig)) for s, sig in sheet_sigs), player_club_sig)
 MAIN_ROLES = """
 SELECT DISTINCT ON (player_id) player_id, role FROM agg.player_power
 WHERE player_id = ANY(%s) AND role IS NOT NULL ORDER BY player_id, season_id DESC"""
@@ -1031,6 +1051,8 @@ def refresh(conn, now, method=METHOD):
                     with conn.transaction():
                         conn.execute("UPDATE agg.match_probable_lineups SET computed_at = %s", (now,))
                 return {"matches": cached["matches"], "sides": cached["sides"], "deleted": 0, "skipped": True}
+    first = (now - LOOKBACK).year - 1
+    pre_wm = _refresh_watermarks(conn, first)
     meta = {}
     sides = compute(conn, now, method, _meta=meta)
     history_pairs = meta.get("history_pairs", ())
@@ -1070,17 +1092,29 @@ def refresh(conn, now, method=METHOD):
                         copy.write_row(row)
         written_with_method, player_sig = _output_integrity(conn)
     result = {"matches": len({r[0] for r in side_rows}), "sides": len(side_rows), "deleted": len(held - written), "skipped": False}
-    fingerprint = _refresh_fingerprint(conn, now, method, history_pairs=history_pairs, tracked_players=tracked_players)
-    # Publish process-local cache only after the transaction has committed cleanly.
-    _LAST_REFRESH[db_key] = {
-        "method": method,
-        "fingerprint": fingerprint,
-        "history_pairs": history_pairs,
-        "players": tracked_players,
-        "earliest_at": earliest_at,
-        "written_with_method": written_with_method,
-        "player_sig": player_sig,
-        "matches": result["matches"],
-        "sides": result["sides"],
-    }
+    post_wm = _refresh_watermarks(conn, first)
+    # Only cache the process-local fingerprint when inputs remained stable across compute() (prevents
+    # caching a newer post-compute injury/suspension fingerprint against a pre-injury computed eleven).
+    if post_wm == pre_wm:
+        fingerprint = _refresh_fingerprint(
+            conn,
+            now,
+            method,
+            history_pairs=history_pairs,
+            tracked_players=tracked_players,
+            precomputed_watermarks=post_wm,
+        )
+        _LAST_REFRESH[db_key] = {
+            "method": method,
+            "fingerprint": fingerprint,
+            "history_pairs": history_pairs,
+            "players": tracked_players,
+            "earliest_at": earliest_at,
+            "written_with_method": written_with_method,
+            "player_sig": player_sig,
+            "matches": result["matches"],
+            "sides": result["sides"],
+        }
+    else:
+        _LAST_REFRESH.pop(db_key, None)
     return result

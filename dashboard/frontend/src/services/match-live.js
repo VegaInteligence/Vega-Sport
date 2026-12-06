@@ -281,8 +281,14 @@ export function liveFeed(live, match, names) {
     ["second_half", "extra_time", "penalties"].includes(live.period) || (live.period == null && (live.minute ?? 0) > 45);
   rows.push(...first);
   if (pastFirstHalf) {
-    // TL-1: at half_time, authoritative live.score wins over empty/incomplete events; never fabricate 0–0.
-    const htScore = live.status === "half_time" && hasFullScore ? `${live.score.home}–${live.score.away}` : tally(first);
+    // TL-1: at regulation first-half break, authoritative live.score wins over empty/incomplete events;
+    // at extra-time halftime (period === "extra_time" or minute > 60), keep first-half event tally.
+    const isRegHalfTime =
+      live.status === "half_time" &&
+      live.period !== "extra_time" &&
+      live.period !== "penalties" &&
+      !(Number.isInteger(live.minute) && live.minute > 60);
+    const htScore = isRegHalfTime && hasFullScore ? `${live.score.home}–${live.score.away}` : tally(first);
     rows.push(htScore ? { marker: "half_time", label: "Mi-temps", score: htScore } : { marker: "half_time", label: "Mi-temps" });
   }
   rows.push(...regular);

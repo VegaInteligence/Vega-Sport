@@ -200,6 +200,7 @@ export function inferRounds(groups) {
     return earliest;
   };
   const pairOf = (h, a) => (h < a ? `${h}|${a}` : `${a}|${h}`);
+  const MAX_ROUND_SPAN_MS = 5 * 86_400_000;
   const fillGroup = (group, groupNum) => {
     if (group.matches.length >= size) return false;
     const seen = new Set(group.matches.flatMap(sides));
@@ -221,7 +222,6 @@ export function inferRounds(groups) {
       // Detect when the head of `rest` forms an intact disjoint full round within a 5-day matchday window
       // (e.g. J4 scheduled before a postponed J1 leg), while avoiding false positives when `rest[0]` is an
       // isolated postponed leg right before a strictly tighter full round at `rest[1..size]` (Astra #1, Fable #7).
-      const MAX_ROUND_SPAN_MS = 5 * 86_400_000;
       const fullRoundSpan = (slice) => {
         if (slice.length !== size) return Infinity;
         const s = new Set(slice.flatMap(sides));
@@ -291,7 +291,34 @@ export function inferRounds(groups) {
     const blockedByLater = laterCompleteTime(n);
     if (blockedByLater < Infinity && (!rest.length || kickoff(rest[0]) >= blockedByLater))
       continue;
-    if (rest.length < size) break;
+    if (rest.length < size) {
+      if (!rest.length) break;
+      // Allow skipping an absent historical round `n` only when too few unnamed fixtures remain to build
+      // round `n` AND a later partial named round `k > n` is chronologically in order (not an advance round
+      // like LaLiga J23 played before J15) with `rest[0]` no earlier than its matchday window.
+      let maxPrevTime = -Infinity;
+      for (const [k, g] of byNumber) {
+        if (k < n && Number.isFinite(g.firstTime) && g.firstTime > maxPrevTime) {
+          maxPrevTime = g.firstTime;
+        }
+      }
+      const headTime = kickoff(rest[0]);
+      let canSkipToLaterPartial = false;
+      for (const [k, g] of byNumber) {
+        if (
+          k > n &&
+          g.matches.length < size &&
+          Number.isFinite(g.firstTime) &&
+          g.firstTime >= maxPrevTime &&
+          headTime >= g.firstTime - MAX_ROUND_SPAN_MS
+        ) {
+          canSkipToLaterPartial = true;
+          break;
+        }
+      }
+      if (canSkipToLaterPartial) continue;
+      break;
+    }
     const chunk = rest.slice(0, size);
     const seen = new Set(chunk.flatMap(sides));
     if (seen.size !== clubs.size || [...seen].some((club) => !clubs.has(club)))

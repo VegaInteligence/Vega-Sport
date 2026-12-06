@@ -446,31 +446,55 @@ const CORE_TERMINAL_STATUSES = new Set([
   "awarded",
 ]);
 
+const isNewerOrEqualLiveDoc = (prev, next) => {
+  if (!next) return false;
+  if (!prev) return true;
+  const pGen = Number.isFinite(prev.generation) ? prev.generation : 0;
+  const nGen = Number.isFinite(next.generation) ? next.generation : 0;
+  if (nGen !== pGen) return nGen > pGen;
+  const pRev = Number.isFinite(prev.revision) ? prev.revision : 0;
+  const nRev = Number.isFinite(next.revision) ? next.revision : 0;
+  return nRev >= pRev;
+};
+
 export default function MatchDetail({ match: initialMatch }) {
   const f = useFootball(),
     { t, td, lang, locale } = useI18n(),
     search = useSearchParams(),
     panelId = useId();
-  const [refreshedMatch, setRefreshedMatch] = useState(null);
+  const [refreshedState, setRefreshedState] = useState({ id: "", match: null, familiesKey: "" });
   const initialReadyTerminal =
     CORE_TERMINAL_STATUSES.has(initialMatch.status) && initialMatch.summaryState !== "pending";
   const match =
-    !initialReadyTerminal && refreshedMatch?.id === initialMatch.id
-      ? refreshedMatch
+    !initialReadyTerminal && refreshedState.id === initialMatch.id && refreshedState.match
+      ? refreshedState.match
       : initialMatch;
   const detailPending = match.summaryState === "pending";
+  const lastTerminalLiveRef = useRef({ id: "", data: null });
+  const sawLiveDetailsRef = useRef("");
+  // Keep handoff armed while live reports finished with score in core but events/stats still settling in live
+  // (avoids unsubscribing early when pre-match lineups alone make /summary return state: "ready").
+  const prevTermLive =
+    !initialReadyTerminal && lastTerminalLiveRef.current.id === match.id
+      ? lastTerminalLiveRef.current.data
+      : null;
+  const liveDetailsPending = Boolean(
+    prevTermLive &&
+      prevTermLive.status === "finished" &&
+      prevTermLive.families &&
+      (prevTermLive.families.events === "live" || prevTermLive.families.stats === "live"),
+  );
   const askedView = search.get("view");
   const requestedView = FORMER_VIEWS[askedView] || askedView;
   const [now, setNow] = useState(() => Date.now());
   const beforeKickoff = lineupsBeforeKickoff(match, now);
-  // Keep live window open while core /summary is still `state: "pending"` (score arrived before detail families)
+  // Keep live window open while core /summary is pending OR live detail families (events/stats) are still settling
   // so useLiveMatchState stays subscribed until events/stats settle into core (GH #404 / Astra P1).
-  const liveWindowMatch = detailPending ? { ...match, status: "in_play" } : match;
+  const liveWindowMatch = detailPending || liveDetailsPending ? { ...match, status: "in_play" } : match;
   const liveWindow = isLiveWindow(liveWindowMatch, now);
   const provisionalFallbackWindow = !liveWindow && isProvisionalFallbackWindow(liveWindowMatch, now);
   // Live: the feed's minute and score until PitchAPI has the score, then core's (GH #399, LP-09: warm-seeded).
   const { data: liveStream, settling: liveSettling } = useLiveMatchState(match.id, liveWindow);
-  const lastTerminalLiveRef = useRef({ id: "", data: null });
   if (liveStream && liveStream.match === match.id && (liveStream.status === "finished" || liveStream.status === "abandoned")) {
     lastTerminalLiveRef.current = { id: match.id, data: liveStream };
   }
@@ -499,7 +523,13 @@ export default function MatchDetail({ match: initialMatch }) {
     // once when score family is still "live" so corrections/handoffs are never suppressed (Astra P2 #8).
     if (warmDoc) {
       setFallbackState({ id: matchId, data: warmDoc, done: true });
-      if (warmDoc.families?.score === "core") return undefined;
+      if (
+        warmDoc.families?.score === "core" &&
+        warmDoc.families?.events !== "live" &&
+        warmDoc.families?.stats !== "live"
+      ) {
+        return undefined;
+      }
     }
     const ac = new AbortController();
     let active = true;
@@ -522,7 +552,11 @@ export default function MatchDetail({ match: initialMatch }) {
         if (!active || ac.signal.aborted) return;
         const terminal =
           doc && (doc.status === "finished" || doc.status === "abandoned") ? doc : null;
-        setFallbackState({ id: matchId, data: terminal, done: true });
+        setFallbackState((prev) => {
+          const retained = prev.id === matchId ? prev.data : warmDoc;
+          const chosen = terminal && isNewerOrEqualLiveDoc(retained, terminal) ? terminal : retained;
+          return { id: matchId, data: chosen, done: true };
+        });
       } catch (err) {
         if (!active || ac.signal.aborted) return;
         if (err?.retryable && retriesLeft > 0) {
@@ -556,15 +590,37 @@ export default function MatchDetail({ match: initialMatch }) {
   // GH #404: once live reports core has taken over the score (finished or abandoned), refresh /summary
   // in-place and update the shared resource cache; keep armed across partial pending -> ready handoff
   // and retry across CloudFront's 15 s + 30 s SWR window ([16 s, 32 s]).
+  const liveFamiliesStillSettling = Boolean(
+    live?.status === "finished" &&
+      live?.families &&
+      (live.families.events === "live" || live.families.stats === "live"),
+  );
+  if (liveFamiliesStillSettling) {
+    sawLiveDetailsRef.current = match.id;
+  }
+  const liveFamiliesKey = live?.families
+    ? `${live.families.score || ""}:${live.families.events || ""}:${live.families.stats || ""}`
+    : "";
+  const needsFinalFamiliesRefresh = Boolean(
+    !initialReadyTerminal &&
+      liveOver &&
+      live?.families?.score === "core" &&
+      sawLiveDetailsRef.current === match.id &&
+      liveFamiliesKey &&
+      !(refreshedState.id === match.id && refreshedState.familiesKey === liveFamiliesKey),
+  );
   const coreReadyTerminal =
-    CORE_TERMINAL_STATUSES.has(match.status) && !detailPending;
+    CORE_TERMINAL_STATUSES.has(match.status) &&
+    !detailPending &&
+    !liveFamiliesStillSettling &&
+    !needsFinalFamiliesRefresh;
   const coreScoreReady = Boolean(
     !coreReadyTerminal &&
       liveOver &&
       live?.families?.score === "core",
   );
   const coreRefreshKey = coreScoreReady
-    ? `${match.id}:${live.status}:${live.families?.events || ""}:${live.families?.stats || ""}`
+    ? `${match.id}:${live.status}:${liveFamiliesKey}`
     : "";
   useEffect(() => {
     if (!coreRefreshKey) return undefined;
@@ -573,6 +629,7 @@ export default function MatchDetail({ match: initialMatch }) {
     const ac = new AbortController();
     let retryTimer = null;
     const retryDelays = [16_000, 32_000];
+    const targetFamiliesKey = liveFamiliesKey;
     const allLiveFamiliesCore =
       live?.families?.score === "core" &&
       live?.families?.events === "core" &&
@@ -584,12 +641,12 @@ export default function MatchDetail({ match: initialMatch }) {
           const isTerminal = CORE_TERMINAL_STATUSES.has(fresh.status);
           const isPending = fresh.summaryState === "pending";
           if (isTerminal) {
-            setRefreshedMatch(fresh);
+            setRefreshedState({ id: matchId, match: fresh, familiesKey: targetFamiliesKey });
             updateResource(summaryKey, fresh);
-            if (!isPending) return;
-            // Score landed in core while details are still pending: only schedule a cache retry if live
-            // already reports all families in core (otherwise the next WS family update re-triggers this effect).
+            // If score landed in core while events/stats are still settling in live, wait for the next WS
+            // family update to re-trigger this effect; once all families are in core and summary is ready, stop.
             if (!allLiveFamiliesCore) return;
+            if (!isPending) return;
           }
           if (idx < retryDelays.length) {
             retryTimer = window.setTimeout(() => attempt(idx + 1), retryDelays[idx]);
@@ -606,7 +663,7 @@ export default function MatchDetail({ match: initialMatch }) {
       ac.abort();
       if (retryTimer != null) window.clearTimeout(retryTimer);
     };
-  }, [coreRefreshKey, match.id, f.client, f.manifest, live?.families?.score, live?.families?.events, live?.families?.stats]);
+  }, [coreRefreshKey, match.id, f.client, f.manifest, liveFamiliesKey, live?.families?.score, live?.families?.events, live?.families?.stats]);
   const kickoffMs = Date.parse(match.timeUtc || "");
   // On a cold load past kick-off while the initial /live/matches/{id} probe is in flight (~200 ms),
   // avoid flashing MatchPreview/empty overview and firing/aborting wasted reads before switching.
