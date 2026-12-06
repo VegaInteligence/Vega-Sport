@@ -2,7 +2,7 @@ import React, { useEffect, useId, useState } from "react";
 import Icon from "./Icon.jsx";
 import { Segments } from "./UI.jsx";
 import SelectPill from "./SelectPill.jsx";
-import { useFootballFilters } from "../hooks/FootballContext.jsx";
+import { useFootballData, useFootballFilters } from "../hooks/FootballContext.jsx";
 import {
   CONDITION_METRICS,
   MAX_CONDITIONS,
@@ -67,9 +67,13 @@ export function AdvancedToggle({ open, onToggle, controls, className = "competit
 
 export function AdvancedPanel({ id }) {
   const f = useFootballFilters(),
+    data = useFootballData(),
     { t } = useI18n(),
     advanced = f.filters.advanced,
-    base = useId();
+    base = useId(),
+    scoreFilterReady = Boolean(
+      data?.compactMode && data?.manifest?.capabilities?.playerScoreMin === true,
+    );
   const roleItems = ROLES.map(([key]) => [key, t(`filters.role.${key}`)]);
   const venueItems = VENUES.map(([key]) => [key, key === "all" ? t("filters.role.all") : t(`filters.venue.${key}`)]);
   const resultItems = RESULTS.map(([key]) => [key, key === "all" ? t("filters.role.all") : t(`filters.result.${key}`)]);
@@ -145,29 +149,31 @@ export function AdvancedPanel({ id }) {
           onChange={(result) => update(() => ({ result }))}
         />
       </div>
-      <div className="advanced-field">
-        <label className="advanced-label" htmlFor={`${base}-score`}>
-          {t("filters.minScore")}
-        </label>
-        <NumberField
-          id={`${base}-score`}
-          className="advanced-input"
-          min="0"
-          max="100"
-          step="1"
-          placeholder={t("filters.minScorePlaceholder")}
-          value={advanced.minScore}
-          onChange={(minScore) =>
-            update(() => ({
-              minScore:
-                minScore != null && minScore >= 0 && minScore <= 100
-                  ? minScore
-                  : null,
-              grade: null,
-            }))
-          }
-        />
-      </div>
+      {scoreFilterReady && (
+        <div className="advanced-field">
+          <label className="advanced-label" htmlFor={`${base}-score`}>
+            {t("filters.minScore")}
+          </label>
+          <NumberField
+            id={`${base}-score`}
+            className="advanced-input"
+            min="0"
+            max="100"
+            step="1"
+            placeholder={t("filters.minScorePlaceholder")}
+            value={advanced.minScore}
+            onChange={(minScore) =>
+              update(() => ({
+                minScore:
+                  minScore != null && minScore >= 0 && minScore <= 100
+                    ? minScore
+                    : null,
+                grade: null,
+              }))
+            }
+          />
+        </div>
+      )}
       <div className="advanced-field">
         <span className="advanced-label">{t("filters.period")}</span>
         <div className="advanced-dates">

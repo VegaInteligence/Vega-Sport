@@ -74,12 +74,12 @@ test("FM-2 & FM-3: PLAYER_RANKINGS excludes grade; playerDirectoryRanking keeps 
   assert.equal(playerDirectoryRanking({ ...base, ranking: "all" }, true, true), "");
   assert.equal(playerDirectoryRanking({ ...base, ranking: "goals" }, true, true), "goals");
 
-  // PlayersPage defaults manualSort to Score Vega (not grade)
+  // PlayersPage defaults sort to Score Vega in compact mode (with safe non-compact fallback)
   const playersPage = fs.readFileSync(path.join(FE, "views/PlayersPage.jsx"), "utf8");
   assert.match(
     playersPage,
-    /useState\(\{\s*key:\s*"score",\s*direction:\s*"desc",?\s*\}\)/,
-    "PlayersPage manualSort must default to Score Vega",
+    /key:\s*f\.compactMode\s*\?\s*"score"\s*:\s*"grade"/,
+    "PlayersPage defaultSort must use Score Vega in compact mode with safe non-compact fallback",
   );
 });
 

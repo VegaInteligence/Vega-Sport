@@ -227,7 +227,7 @@ function playerDescription(seo, copy) {
   const parts = [];
   if (seo.position) parts.push(seo.position);
   if (seo.club) parts.push(seo.club);
-  if (seo.grade != null) parts.push(copy.vegaGrade(Math.round(seo.grade)));
+  if (seo.powerScore != null) parts.push(copy.vegaGrade(Math.round(seo.powerScore)));
   if (seo.matches != null) {
     const statParts = [copy.matches(seo.matches)];
     if (seo.goals != null) statParts.push(copy.goals(seo.goals));
