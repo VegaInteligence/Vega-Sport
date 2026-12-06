@@ -38,7 +38,7 @@ export function formatLocalizedNumber(value, decimals = 0, locale = "fr-FR", { s
 }
 
 const dateFormatCache = new Map();
-function getDateFormatter(locale, options) {
+export function getDateFormatter(locale, options) {
   const key = `${locale}|${options?.year ?? ""}|${options?.month ?? ""}|${options?.day ?? ""}|${options?.weekday ?? ""}|${options?.hour ?? ""}|${options?.minute ?? ""}|${options?.timeZone ?? ""}`;
   let fmt = dateFormatCache.get(key);
   if (!fmt) {

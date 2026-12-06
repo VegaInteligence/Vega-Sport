@@ -14,6 +14,7 @@ import {
 } from "./details-registry.js";
 import {
   normalizeSpaces,
+  getDateFormatter,
   formatNumberCached,
   formatLocalizedNumber,
   formatClock,

@@ -12,7 +12,7 @@ import {
 } from "../dashboard/frontend/src/services/competition-matchdays.js";
 import { navMatch, navPosition, navRounds } from "../dashboard/frontend/src/services/match-nav.js";
 import { SIMPLE_LEAGUES } from "../dashboard/frontend/src/services/competition-standings.js";
-import { localizeRoundLabel } from "../dashboard/frontend/src/i18n/details-client.js";
+import { localizeMatchdaySummary, localizeRoundLabel } from "../dashboard/frontend/src/i18n/details-client.js";
 import frDetails from "../dashboard/frontend/src/i18n/details-fr.js";
 
 const makeTd = (dict) => (key, vars = {}) => {
@@ -45,9 +45,17 @@ test("GH432-6: withWeeklyMatchdays partitions round-less MLS fixtures by Tuesday
   assert.deepEqual(weekly[1].matches.map((m) => m.id), ["m4", "m5"]);
   assert.equal(weekly.some((g) => g.key === "unknown"), false);
 
-  // Verify existing i18n localizes weekly labels cleanly in both FR and EN
+  // Verify existing i18n localizes weekly labels & matchday summary cleanly in both FR and EN (no getDateFormatter ReferenceError!)
   assert.match(localizeRoundLabel(weekly[0].label, makeTd(frDetails), "fr-FR"), /^Semaine du 17/);
   assert.match(localizeRoundLabel(weekly[0].label, makeTd({ "comp.round.weekOf": "Week of {date}" }), "en-US"), /^Week of Feb 17, 2026/);
+  const summaryFr = localizeMatchdaySummary(weekly[0], makeTd(frDetails), "fr-FR");
+  assert.match(summaryFr, /21.*24.*3/);
+  const summaryEn = localizeMatchdaySummary(
+    weekly[0],
+    makeTd({ "match.matchesPlayed_other": "{count} matches played" }),
+    "en-US",
+  );
+  assert.match(summaryEn, /Feb 21.*Feb 24.*3 matches played/);
 
   // Verify defaultMatchday picks the latest finished week cleanly
   assert.equal(defaultMatchday(weekly, "finished"), "week:2026-02-24");
