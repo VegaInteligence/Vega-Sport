@@ -37,7 +37,7 @@ from statistics import NormalDist
 
 from . import power
 
-LEVEL_VERSION = "score-vega-v10.1"  # a run of another version is not read, and its year is computed again (stale)
+LEVEL_VERSION = "score-vega-v11"  # a run of another version is not read, and its year is computed again (stale)
 CENTRE_FORWARD, ATTACKING_MIDFIELDER, WINGER, WIDE_MIDFIELDER = "centre_forward", "attacking_midfielder", "winger", "wide_midfielder"
 CENTRAL_MIDFIELDER, DEFENSIVE_MIDFIELDER, FULL_BACK, CENTRE_BACK = "central_midfielder", "defensive_midfielder", "full_back", "centre_back"
 GOALKEEPER = "goalkeeper"
@@ -72,14 +72,30 @@ KEEPER_MEASURED_SHARE = 0.5
 KEEPER_BIAS_PRIOR_SHOTS = 75.0  # empirical-Bayes prior shots (sigma^2/tau^2) for per-competition-season xGOT bias centering
 KEEPER_DEFAULT_Q0 = 3.5  # default average on-target shots faced per 90 when saves/goals_conceded absent
 KEEPER_SCALE_BOUNDS = (0.35, 1.5)  # bounds on reference spread-matching multiplier σ_out / σ_gk
+KEEPER_BLOCKS = ("shot_stopping", "distribution", "aerial", "depth")
+KEEPER_WEIGHTS = {
+    "shot_stopping": 0.60,
+    "distribution": 0.20,
+    "aerial": 0.10,
+    "depth": 0.10,
+}
+KEEPER_BLOCK_BOUND = 3.0  # outlier cap in SD on each secondary GK block
 POSITION_OFFSETS = {"men": {FULL_BACK: -1.05}}
 PSI = 10.0  # uniform Elo points per 400 Elo context across all 9 positions (no defensive additive bias)
-DOM_CLUB_WEIGHT = 0.85  # weight of domestic dominance (club_elo - league_elo) relative to league strength
+DOM_CLUB_WEIGHT = 0.85  # ceiling weight of domestic dominance (club_elo - league_elo) in Top-5 leagues
+DOM_WEIGHT_MIN = 0.25  # floor weight of positive domestic dominance in weak leagues (Elo <= 1400)
+DOM_WEIGHT_MAX = DOM_CLUB_WEIGHT  # ceiling weight in elite leagues (Elo >= 1700) and for negative dominance
+DOM_LEAGUE_LOW = -0.25  # (1400 - 1500) / 400
+DOM_LEAGUE_HIGH = 0.50  # (1700 - 1500) / 400
 PSI_BY_POSITION = {pos: PSI for pos in POSITIONS}
+TRANSLATION_MIN = 0.55  # weak-league translation floor τ(league_c) for positive blocks (Elo <= 1300)
+TRANSLATION_LEAGUE_LOW = -0.50  # (1300 - 1500) / 400
+TRANSLATION_LEAGUE_HIGH = 0.60  # (1740 - 1500) / 400
 PREVIOUS_WEIGHT = 0.5  # the season before, against the season
 ACQUIRED_MINUTES = 450  # over the two seasons, for a position other than the main one to be judged
 DEFENCE_BOUND = 2.0  # standard deviations (user's choice of 23 Nov 2026, § 12.3)
-BLOCK_BOUND = 3.5  # general outlier bound on all non-defence blocks (prevents sparse Opta spikes)
+BLOCK_BOUND = 3.0  # general outlier bound on all non-defence blocks (tightened from 3.5 in v11)
+COMPONENT_Z_BOUND = 4.0  # per-component z-score guardrail prior to block aggregation
 SCALE = 36.0  # Elo points of level for ten to one on the score's curve
 COMPETITION_EVENTS = 50.0  # events for which a competition's own effect counts half
 FULL_MATCH = 60  # minutes of a match that measures the noise and the spread
@@ -124,6 +140,21 @@ V10_OUTFIELD_BLOCKS = {
     ],
 }
 
+# Score Vega v11 secondary goalkeeper blocks (combined with v10.1 xGOT-bias-centered shot_stopping).
+V11_KEEPER_BLOCKS = {
+    "distribution": [
+        ("accurate_passes", "conditional", 1, "accurate_passes_total", 0.55),
+        ("long_balls_accurate", "conditional", 1, "long_balls_total", 0.45),
+    ],
+    "aerial": [
+        ("high_claims", "volume", 1, None, 0.70),
+        ("punches", "volume", 1, None, 0.30),
+    ],
+    "depth": [
+        ("sweeper_actions", "volume", 1, None, 1.0),
+    ],
+}
+
 # Prior horizons (minutes equivalent) per component for conjugate shrinkage.
 COMPONENT_PRIOR_MINUTES = {
     "npxg": 600.0,
@@ -138,8 +169,12 @@ COMPONENT_PRIOR_MINUTES = {
     "progressive_carries": 900.0,
     "dribbles_succeeded": 900.0,
     "accurate_passes": 600.0,
+    "long_balls_accurate": 700.0,
     "dispossessed": 900.0,
     "touches": 500.0,
+    "high_claims": 900.0,
+    "punches": 1200.0,
+    "sweeper_actions": 900.0,
 }
 _NORMAL = NormalDist()
 
@@ -202,10 +237,29 @@ def conjugate_execution_score(diff_sum, npxg_sum, alpha_exec=EXECUTION_ALPHA_XG)
     return diff_sum / (npxg_sum + alpha_exec)
 
 
+def dom_club_weight(league_c):
+    """League-quality-gated weight for positive domestic dominance (club_elo - league_elo):
+    DOM_WEIGHT_MIN = 0.25 in weak domestic leagues (Elo <= 1400) rising linearly to
+    DOM_WEIGHT_MAX = 0.85 in Top-5 leagues (Elo >= 1700), preventing weak-league giants
+    from earning full Top-5 domestic dominance credit."""
+    t = max(0.0, min(1.0, (float(league_c) - DOM_LEAGUE_LOW) / (DOM_LEAGUE_HIGH - DOM_LEAGUE_LOW)))
+    return DOM_WEIGHT_MIN + (DOM_WEIGHT_MAX - DOM_WEIGHT_MIN) * t
+
+
+def league_translation(league_c):
+    """Asymmetric translation factor τ(league_c) in [TRANSLATION_MIN, 1.0] mapping within-league
+    positive outperformance (`blocks > 0`) onto the global elite Elo scale."""
+    t = max(0.0, min(1.0, (float(league_c) - TRANSLATION_LEAGUE_LOW) / (TRANSLATION_LEAGUE_HIGH - TRANSLATION_LEAGUE_LOW)))
+    return TRANSLATION_MIN + (1.0 - TRANSLATION_MIN) * t
+
+
 def club_prior(position, league_c, dom_c=0.0):
-    """2-index club context prior in Elo points: ψ_pos · (league_c + DOM_CLUB_WEIGHT · dom_c)."""
+    """2-index club context prior in Elo points with uniform PSI and league-gated domestic dominance:
+    ψ_pos · (league_c + w_dom(league_c, dom_c) · dom_c). Negative dominance always uses DOM_WEIGHT_MAX."""
     psi = PSI_BY_POSITION.get(position, PSI)
-    return psi * (league_c + DOM_CLUB_WEIGHT * dom_c)
+    lg_c, d_c = float(league_c), float(dom_c)
+    w_dom = dom_club_weight(lg_c) if d_c >= 0.0 else DOM_WEIGHT_MAX
+    return psi * (lg_c + w_dom * d_c)
 
 
 def _start_z(share):
@@ -506,7 +560,7 @@ _CONJUGATE_DEFAULT_SD = {"volume": 0.35, "conditional": 0.05, "execution": 0.15}
 
 
 def _conjugate_component_raw(spec, slot):
-    """Compute one component's exposure-shrunk conjugate score and its prior horizon in minutes."""
+    """Compute one component's exposure-shrunk conjugate score and its exact shrinkage factor k_c in (0, 1)."""
     name, kind, direction, _, _ = spec
     s0, s1, s2, mins = slot
     if mins <= 0.0:
@@ -514,25 +568,35 @@ def _conjugate_component_raw(spec, slot):
     prior_m = COMPONENT_PRIOR_MINUTES.get(name, 900.0)
     if kind == "execution":
         raw = conjugate_execution_score(s0, s1, EXECUTION_ALPHA_XG)
-        return (None if raw is None else direction * raw), prior_m
+        if raw is None:
+            return None, None
+        k_c = s1 / (s1 + EXECUTION_ALPHA_XG)
+        return direction * raw, k_c
     if kind == "conditional":
         if s2 <= 0.0:
             return None, None
         alpha = max((s2 / mins) * prior_m, 1.0)
         raw = conjugate_conditional_score(s0, s1, s2, alpha)
-        return (None if raw is None else direction * raw), prior_m
+        if raw is None:
+            return None, None
+        k_c = s2 / (s2 + alpha)
+        return direction * raw, k_c
     if s1 <= 0.0:
         return None, None
     alpha = max((s1 / mins) * prior_m, 0.25)
     raw = conjugate_volume_score(s0, s1, s2, alpha)
-    return (None if raw is None else direction * raw), prior_m
+    if raw is None:
+        return None, None
+    k_c = s1 / (s1 + alpha)
+    return direction * raw, k_c
 
 
 def _component_scales(mixed_comp):
-    """Per-position (mean, sd) for each (position, block_idx, component_name) over regular players
-    (>= 450 weighted minutes, broadening to >= 90 min / ATTACK_GROUP only when sparse < 15), so
-    attacking positions (CF vs W vs AM vs WM) are centered against their own role peers BEFORE
-    shrinkage and ±DEFENCE_BOUND / ±BLOCK_BOUND clipping."""
+    """Per-position (mean, Empirical Bayes de-attenuated talent SD τ) for each
+    (position, block_idx, component_name) over regular players (>= 450 weighted minutes,
+    broadening to >= 90 min / ATTACK_GROUP only when sparse < 15). Also calibrates secondary
+    goalkeeper blocks under (GOALKEEPER, kblock, component_name). Preserves exact-role mean
+    whenever >= 3 peers exist and falls back to group SD if exact-role SD is degenerate."""
     reg_by_pos = defaultdict(list)
     all_by_pos = defaultdict(list)
     reg_by_grp = defaultdict(list)
@@ -540,6 +604,18 @@ def _component_scales(mixed_comp):
     for by_pos in mixed_comp.values():
         for pos, comp_map in by_pos.items():
             if pos == GOALKEEPER:
+                for kblock, specs in V11_KEEPER_BLOCKS.items():
+                    for spec in specs:
+                        slot = comp_map.get(spec[0])
+                        if not slot or slot[3] < 90.0:
+                            continue
+                        raw, k_c = _conjugate_component_raw(spec, slot)
+                        if raw is None or k_c is None:
+                            continue
+                        pk = (GOALKEEPER, kblock, spec[0])
+                        all_by_pos[pk].append((raw, k_c))
+                        if slot[3] >= ACQUIRED_MINUTES:
+                            reg_by_pos[pk].append((raw, k_c))
                 continue
             gkey = ATTACK_GROUP if pos in ATTACK else pos
             for b, block in enumerate(BLOCKS):
@@ -547,27 +623,30 @@ def _component_scales(mixed_comp):
                     slot = comp_map.get(spec[0])
                     if not slot or slot[3] < 90.0:
                         continue
-                    raw, _ = _conjugate_component_raw(spec, slot)
-                    if raw is None:
+                    raw, k_c = _conjugate_component_raw(spec, slot)
+                    if raw is None or k_c is None:
                         continue
                     pk = (pos, b, spec[0])
                     gk = (gkey, b, spec[0])
-                    all_by_pos[pk].append(raw)
-                    all_by_grp[gk].append(raw)
+                    all_by_pos[pk].append((raw, k_c))
+                    all_by_grp[gk].append((raw, k_c))
                     if slot[3] >= ACQUIRED_MINUTES:
-                        reg_by_pos[pk].append(raw)
-                        reg_by_grp[gk].append(raw)
+                        reg_by_pos[pk].append((raw, k_c))
+                        reg_by_grp[gk].append((raw, k_c))
 
-    def _mean(vals):
-        return sum(vals) / len(vals)
+    def _mean(pairs):
+        return sum(r for r, _ in pairs) / len(pairs)
 
-    def _sd(vals):
-        if len(vals) < 2:
+    def _deattenuated_sd(pairs):
+        if len(pairs) < 2:
             return None
-        m = _mean(vals)
-        var = sum((v - m) ** 2 for v in vals) / (len(vals) - 1)
-        sd = sqrt(var)
-        return sd if sd > 1e-6 else None
+        m = _mean(pairs)
+        var = sum((r - m) ** 2 for r, _ in pairs) / (len(pairs) - 1)
+        if var <= 1e-12:
+            return None
+        mean_k = max(sum(k for _, k in pairs) / len(pairs), 0.05)
+        tau = sqrt(var / mean_k)
+        return tau if tau > 1e-6 else None
 
     stats = {}
     for pos in OUTFIELD:
@@ -576,8 +655,6 @@ def _component_scales(mixed_comp):
             for spec in V10_OUTFIELD_BLOCKS[block]:
                 pk = (pos, b, spec[0])
                 gk = (gkey, b, spec[0])
-                # Preserve exact-role mean whenever >= 3 role peers exist; only borrow dispersion
-                # (SD) from the broader group when the exact role's SD is degenerate (<= 1e-6).
                 mean_c = None
                 for candidate, min_n in ((reg_by_pos.get(pk), 15), (all_by_pos.get(pk), 3), (reg_by_grp.get(gk), 15), (all_by_grp.get(gk), 3)):
                     if candidate and len(candidate) >= min_n:
@@ -588,30 +665,48 @@ def _component_scales(mixed_comp):
                 sd_c = None
                 for candidate, min_n in ((reg_by_pos.get(pk), 15), (all_by_pos.get(pk), 15), (reg_by_grp.get(gk), 15), (all_by_grp.get(gk), 15), (all_by_pos.get(pk), 3), (all_by_grp.get(gk), 3)):
                     if candidate and len(candidate) >= min_n:
-                        sd_c = _sd(candidate)
+                        sd_c = _deattenuated_sd(candidate)
                         if sd_c is not None:
                             break
                 if sd_c is None:
                     sd_c = _CONJUGATE_DEFAULT_SD.get(spec[1], 0.35)
                 stats[pk] = (mean_c, sd_c)
+    for kblock, specs in V11_KEEPER_BLOCKS.items():
+        for spec in specs:
+            pk = (GOALKEEPER, kblock, spec[0])
+            mean_c = None
+            for candidate, min_n in ((reg_by_pos.get(pk), 15), (all_by_pos.get(pk), 3)):
+                if candidate and len(candidate) >= min_n:
+                    mean_c = _mean(candidate)
+                    break
+            if mean_c is None:
+                continue
+            sd_c = None
+            for candidate, min_n in ((reg_by_pos.get(pk), 15), (all_by_pos.get(pk), 15), (all_by_pos.get(pk), 3)):
+                if candidate and len(candidate) >= min_n:
+                    sd_c = _deattenuated_sd(candidate)
+                    if sd_c is not None:
+                        break
+            if sd_c is None:
+                sd_c = _CONJUGATE_DEFAULT_SD.get(spec[1], 0.35)
+            stats[pk] = (mean_c, sd_c)
     return stats
 
 
 def _conjugate_block_obs(comp_map, position, b, scales):
-    """Return equivalent (y, d) for `shrunk()` from per-position centered conjugate component scores
-    so a single position preserves exact per-component shrinkage (no double-shrinkage) while
-    multi-position players borrow cross-position strength through rho."""
+    """Return equivalent (y, d) for `shrunk()` from per-position centered, de-attenuated conjugate
+    component scores using exact per-component shrinkage weights k_c."""
     if not comp_map:
         return None
     block = BLOCKS[b]
-    w_sum = w_tot = prior_num = mins_num = 0.0
+    w_sum = w_tot = k_sum = 0.0
     for spec in V10_OUTFIELD_BLOCKS[block]:
         name, kind, _, _, weight = spec
         slot = comp_map.get(name)
         if not slot or slot[3] <= 0.0:
             continue
-        raw, prior_m = _conjugate_component_raw(spec, slot)
-        if raw is None:
+        raw, k_c = _conjugate_component_raw(spec, slot)
+        if raw is None or k_c is None:
             continue
         stat = scales.get((position, b, name))
         if stat is not None:
@@ -620,17 +715,15 @@ def _conjugate_block_obs(comp_map, position, b, scales):
         else:
             sd_c = _CONJUGATE_DEFAULT_SD.get(kind, 0.35)
             z_c = raw / sd_c
+        z_c = max(-COMPONENT_Z_BOUND, min(COMPONENT_Z_BOUND, z_c))
         w_sum += weight * z_c
         w_tot += weight
-        prior_num += weight * prior_m
-        mins_num += weight * slot[3]
-    if w_tot <= 0.0 or mins_num <= 0.0:
+        k_sum += weight * k_c
+    if w_tot <= 0.0:
         return None
     m_r = w_sum / w_tot
-    eff_prior = prior_num / w_tot
-    eff_mins = mins_num / w_tot
-    w_r = eff_mins / (eff_mins + eff_prior)
-    return m_r / w_r, eff_prior / eff_mins
+    w_r = max(1e-3, min(1.0 - 1e-6, k_sum / w_tot))
+    return m_r / w_r, (1.0 - w_r) / w_r
 
 
 def _talents(mine, base, acquired, refs, comp_mine=None, comp_scales=None):
@@ -654,6 +747,41 @@ def _talents(mine, base, acquired, refs, comp_mine=None, comp_scales=None):
     return out
 
 
+def _keeper_secondary_elo(comp_gk, comp_scales):
+    """Secondary goalkeeper Elo contribution (distribution 20%, aerial 10%, depth 10%) on the
+    common E = 9.1 Elo/SD scale. Returns (has_secondary, elo_sum) so fixtures without secondary
+    GK stats preserve the exact v10.1 shot-stopping exposure equation."""
+    if not comp_gk:
+        return False, 0.0
+    scales = comp_scales or {}
+    seen_any = False
+    total_z = 0.0
+    for kblock, specs in V11_KEEPER_BLOCKS.items():
+        w_sum = w_tot = 0.0
+        for spec in specs:
+            name, kind, _, _, weight = spec
+            slot = comp_gk.get(name)
+            if not slot or slot[3] <= 0.0:
+                continue
+            raw, _ = _conjugate_component_raw(spec, slot)
+            if raw is None:
+                continue
+            stat = scales.get((GOALKEEPER, kblock, name))
+            if stat is not None:
+                mean_c, sd_c = stat
+                z_c = (raw - mean_c) / sd_c
+            else:
+                z_c = raw / _CONJUGATE_DEFAULT_SD.get(kind, 0.35)
+            z_c = max(-COMPONENT_Z_BOUND, min(COMPONENT_Z_BOUND, z_c))
+            w_sum += weight * z_c
+            w_tot += weight
+        if w_tot > 0.0:
+            seen_any = True
+            z_b = max(-KEEPER_BLOCK_BOUND, min(KEEPER_BLOCK_BOUND, w_sum / w_tot))
+            total_z += KEEPER_WEIGHTS[kblock] * z_b
+    return seen_any, E * total_z
+
+
 def _value(mine, refs, comp_mine=None, comp_scales=None):
     """(main position, {position: [value, share, minutes, minutes of two seasons, talents]},
     {position not judged: minutes of two seasons})."""
@@ -661,15 +789,18 @@ def _value(mine, refs, comp_mine=None, comp_scales=None):
     left = {r: x[1] for r, x in mine.items() if r not in acquired}
     if base == GOALKEEPER:
         c = mine[base][2]
-        kexp = comp_mine.get(base, {}).get("keeper_exposure") if comp_mine else None
+        comp_gk = comp_mine.get(base) if comp_mine else None
+        kexp = comp_gk.get("keeper_exposure") if comp_gk else None
         if kexp and len(kexp) >= 4 and kexp[3] > 0.0:
             r_gp_sum, q_sum, q_ref_sum, k_mins = kexp[:4]
             q0 = (q_ref_sum / (k_mins / 90.0)) if q_ref_sum > 0.0 else KEEPER_DEFAULT_Q0
             prior_q = q0 * (KEEPER_LAMBDA / 90.0)
             theta = q0 * r_gp_sum / (q_sum + prior_q) if (q_sum + prior_q) > 0.0 else 0.0
-            value = GOAL * theta
+            shot_value = GOAL * theta
         else:
-            value = GOAL * 90 * c[KEEPER_GOALS] / (c[KEEPER_MINUTES] + KEEPER_LAMBDA)
+            shot_value = GOAL * 90 * c[KEEPER_GOALS] / (c[KEEPER_MINUTES] + KEEPER_LAMBDA)
+        has_sec, sec_elo = _keeper_secondary_elo(comp_gk, comp_scales)
+        value = (KEEPER_WEIGHTS["shot_stopping"] * shot_value + sec_elo) if has_sec else shot_value
         return base, {base: [value, 1.0, mine[base][0], mine[base][1], [None] * NB]}, left
     z = _talents(mine, base, acquired, refs, comp_mine=comp_mine, comp_scales=comp_scales)
     i = 0 if sum(mine[r][0] for r in acquired) > 0 else 1  # no minute of the season at a judged position: the two seasons'
@@ -799,13 +930,18 @@ def levels(now, before, refs, people, *, now_components=None, before_components=
             base, positions, left = valued[p]
             person = people[p]
             is_measured = base != GOALKEEPER or keeper_measured(*in_goal[p])
-            raw_blocks = sum(x[1] * (x[0] - mean[r]) for r, x in positions.items())
-            if base == GOALKEEPER and not is_measured:
-                blocks = 0.0
-            else:
-                blocks = raw_blocks * keeper_scale if base == GOALKEEPER else raw_blocks
             league_c = float(person.get("league_level", person.get("club", 0.0)))
             dom_c = float(person.get("dominance", 0.0))
+            tau = league_translation(league_c)
+
+            def _pos_blocks(r, x, _is_m=is_measured, _ks=keeper_scale, _tau=tau):
+                if r == GOALKEEPER and not _is_m:
+                    return 0.0
+                val = (x[0] - mean[r]) * (_ks if r == GOALKEEPER else 1.0)
+                return val * _tau if val > 0.0 else val
+
+            per_pos_blocks = {r: _pos_blocks(r, x) for r, x in positions.items()}
+            blocks = 0.0 if (base == GOALKEEPER and not is_measured) else sum(x[1] * per_pos_blocks[r] for r, x in positions.items())
             share_val = person.get("share") if person.get("share_known", True) else None
             starts = start_share_prior(share_val, league_c, pos_mean_z=start_z.get(base))
             club = club_prior(base, league_c, dom_c)
@@ -813,7 +949,7 @@ def levels(now, before, refs, people, *, now_components=None, before_components=
             out[p] = {"position": base, "universe": universe, "team": max(sorted(by_team, key=str), key=lambda t: by_team[t]) if by_team else None,
                       "minutes": sum(x[2] for x in positions.values()) + sum(mixed[p][r][0] for r in left),
                       "positions": {r: {"value": x[0], "share": x[1], "minutes": x[2], "minutes_two_seasons": x[3], "talents": x[4],
-                                        "level": (0.0 if (r == GOALKEEPER and not is_measured) else (x[0] - mean[r]) * (keeper_scale if r == GOALKEEPER else 1.0)) + starts + club}
+                                        "level": per_pos_blocks[r] + starts + club}
                                     for r, x in positions.items()},
                       "unjudged": left, "unjudged_minutes": {r: mixed[p][r][0] for r in left}, "blocks": blocks, "starts": starts, "own": blocks + starts,
                       "club": club, "league_level": league_c, "dominance": dom_c, "level": blocks + starts + club,
@@ -973,15 +1109,37 @@ _DEFENCE = power.OUTFIELD_BLOCKS["defence"]
 
 
 def expectations(judged):
-    """Pre-match context expectations across all 5 v10 blocks, per reference group:
-    {(group, block, indicator_name): (expect(row), s, stabilised_s_or_None)}.
+    """Pre-match context expectations across all outfield and secondary goalkeeper blocks,
+    per reference group: {(group, block, indicator_name): (expect(row), s, stabilised_s_or_None)}.
     Strictly pre-match features only (no realized possession)."""
     groups = defaultdict(list)
     for r in judged:
-        if r["position"] != GOALKEEPER:
-            groups[r["group"]].append(r)
+        groups[r["group"]].append(r)
     out = {}
     for group, items in groups.items():
+        if group == GOALKEEPER:
+            for kblock, specs in V11_KEEPER_BLOCKS.items():
+                for spec in specs:
+                    name, kind, _, attempts = spec[:4]
+                    if kind == "volume":
+                        fit = _volume(
+                            [(component_value(r, name), r["minutes_played"] / 90, r["prematch_ctx"], r.get("competition_season_id"))
+                             for r in items if component_value(r, name) is not None and component_value(r, name) >= 0.0],
+                            2,
+                            ctx_key="prematch_ctx",
+                        )
+                        if fit:
+                            out[(group, kblock, name)] = fit
+                    elif kind == "conditional":
+                        fit = _conditional(
+                            [(component_value(r, name), float(r[attempts]), _gap(r["prematch_ctx"]), r.get("competition_season_id"))
+                             for r in items if component_value(r, name) is not None and r.get(attempts) is not None and float(r[attempts]) > 0],
+                            attempts,
+                            ctx_key="prematch_ctx",
+                        )
+                        if fit:
+                            out[(group, kblock, name)] = fit
+            continue
         nf_def = 4 if group == CENTRE_BACK else 3
         for block in BLOCKS:
             for spec in V10_OUTFIELD_BLOCKS[block]:
@@ -1009,6 +1167,51 @@ def expectations(judged):
                     if fit:
                         out[(group, block, name)] = fit
     return out
+
+
+def keeper_components(r, refs, fits, comp_acc):
+    """Accumulate secondary goalkeeper per-component sufficient statistics (distribution, aerial,
+    depth) into `comp_acc` alongside v10.1's `keeper_exposure`."""
+    minutes = float(r["minutes_played"])
+    if minutes <= 0.0:
+        return
+    for kblock, specs in V11_KEEPER_BLOCKS.items():
+        for spec in specs:
+            name, kind, _, denom_col, _ = spec
+            x = component_value(r, name)
+            if x is None:
+                continue
+            fit = fits.get((GOALKEEPER, kblock, name))
+            ref = refs.get((GOALKEEPER, name))
+            if kind == "conditional":
+                tried = r.get(denom_col)
+                if tried is None or float(tried) <= 0.0:
+                    continue
+                if fit is not None:
+                    expected = fit[0](r)
+                elif ref is not None:
+                    expected = ref[0](r)
+                else:
+                    continue
+                slot = comp_acc.setdefault(name, [0.0, 0.0, 0.0, 0.0])
+                slot[0] += x
+                slot[1] += expected
+                slot[2] += float(tried)
+                slot[3] += minutes
+            elif kind == "volume":
+                if x < 0.0:
+                    continue
+                if fit is not None:
+                    expected = fit[0](r)
+                elif ref is not None:
+                    expected = max(0.0, ref[0](r))
+                else:
+                    continue
+                slot = comp_acc.setdefault(name, [0.0, 0.0, 0.0, 0.0])
+                slot[0] += x
+                slot[1] += expected
+                slot[2] += expected
+                slot[3] += minutes
 
 
 def match_blocks(r, refs, fits, comp_acc=None):
@@ -1184,9 +1387,11 @@ def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=Tru
         dom_c = ((float(own) - float(comp_elo)) / 400.0) if own is not None else 0.0
         r["league_c"] = lg_c
         r["dom_c"] = dom_c
-        r["env_elo"] = float(comp_elo) if not r.get("national") else (
+        w_dom = dom_club_weight(lg_c) if dom_c >= 0.0 else DOM_WEIGHT_MAX
+        r["env_elo"] = (R_REF + 400.0 * (lg_c + w_dom * dom_c)) if not r.get("national") else (
             0.5 * (float(own) + float(r["opponent_elo"])) if own is not None and r.get("opponent_elo") is not None else R_REF
         )
+        r["award_league_c"] = lg_c if not r.get("national") else (r["env_elo"] - R_REF) / 400.0
         r["prematch_ctx"] = (
             round(max(-3.0, min(3.0, r["delta"])) * 20) / 20,
             round(max(-2.0, min(2.0, lg_c)) * 20) / 20,
@@ -1229,7 +1434,7 @@ def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=Tru
     }
     outfield = [r for r in judged if r["position"] != GOALKEEPER]
     refs = power.group_references(outfield, "group")
-    fits = expectations(outfield)
+    fits = expectations(judged)
     cells, components = {}, {}
     club = defaultdict(lambda: [0.0, 0.0])
     league_acc = defaultdict(lambda: [0.0, 0.0])
@@ -1276,6 +1481,11 @@ def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=Tru
                     kslot[1] += q_val
                     kslot[2] += q0 * (float(minutes) / 90.0)
                     kslot[3] += float(minutes)
+            if not national:
+                gk_acc = components.setdefault(key, {})
+                keeper_components(r, refs, fits, gk_acc)
+                if not gk_acc:
+                    components.pop(key, None)
             for target, w in (((cells, 1.0),) if not national else ()) + (((award_cells, weight),) if award_cells is not None else ()):
                 c = target.get(key)
                 if c is None:
@@ -1295,6 +1505,7 @@ def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=Tru
                     "shots_faced": q,
                     "q0": q0,
                     "env_elo": r["env_elo"],
+                    "league_c": r["award_league_c"],
                     "stakes": weight,
                 })
             continue
@@ -1330,6 +1541,7 @@ def read(rows, *, centre=R_REF, faced=frozenset(), team_passes=None, samples=Tru
                 "scores": scores,
                 "goals_prevented": None,
                 "env_elo": r["env_elo"],
+                "league_c": r["award_league_c"],
                 "stakes": weight,
             })
     means = recentre(cells)
@@ -1515,6 +1727,9 @@ SETTINGS = {
     "psi": PSI,
     "psi_by_position": dict(PSI_BY_POSITION),
     "dom_club_weight": DOM_CLUB_WEIGHT,
+    "dom_weight_min": DOM_WEIGHT_MIN,
+    "dom_weight_max": DOM_WEIGHT_MAX,
+    "translation_min": TRANSLATION_MIN,
     "e": E,
     "start_share_sigma": START_SHARE_SIGMA,
     "start_share_cap": START_SHARE_CAP,
@@ -1524,9 +1739,12 @@ SETTINGS = {
     "keeper_bias_prior_shots": KEEPER_BIAS_PRIOR_SHOTS,
     "keeper_default_q0": KEEPER_DEFAULT_Q0,
     "keeper_scale_bounds": list(KEEPER_SCALE_BOUNDS),
+    "keeper_weights": dict(KEEPER_WEIGHTS),
+    "keeper_block_bound": KEEPER_BLOCK_BOUND,
     "position_offsets": {universe: dict(offsets) for universe, offsets in POSITION_OFFSETS.items()},
     "defence_bound": DEFENCE_BOUND,
     "block_bound": BLOCK_BOUND,
+    "component_z_bound": COMPONENT_Z_BOUND,
     "execution_alpha_xg": EXECUTION_ALPHA_XG,
     "scale": SCALE,
     "previous_weight": PREVIOUS_WEIGHT,

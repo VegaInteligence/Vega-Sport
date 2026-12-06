@@ -48,7 +48,7 @@ DSN = os.environ.get("VEGA_V2_MODELS_TEST_DSN")
 
 class AwardV22TrophyWeightingTest(unittest.TestCase):
     def test_aw22_1_locked_competition_value_hierarchy_and_power_decoupling(self):
-        self.assertEqual(award.AWARD_VERSION, "vega-award-v2.2")
+        self.assertEqual(award.AWARD_VERSION, "vega-award-v3")
         self.assertEqual(award.COLLECTIVE_SCALE_C, 1.00)
         self.assertEqual(award.LEAGUE_VALUE, 0.50)
         self.assertEqual(award.CUP_VALUE, 0.10)
@@ -403,10 +403,9 @@ class AwardV22TrophyWeightingTest(unittest.TestCase):
         self.assertEqual(s["competition_value"]["europa_league"], 0.42)
 
     def test_aw22_7_compatible_v21_upgrade_versions_and_migration_214(self):
-        self.assertIn("vega-award-v2.1", award.COMPATIBLE_INDIVIDUAL_VERSIONS)
-        self.assertIn("vega-award-v2.2", award.COMPATIBLE_INDIVIDUAL_VERSIONS)
-        self.assertNotIn("vega-award-v2", award.COMPATIBLE_INDIVIDUAL_VERSIONS)
-        self.assertNotIn("vega-award-v1", award.COMPATIBLE_INDIVIDUAL_VERSIONS)
+        self.assertIn(award.AWARD_VERSION, award.COMPATIBLE_INDIVIDUAL_VERSIONS)
+        for old in ("vega-award-v1", "vega-award-v2", "vega-award-v2.1", "vega-award-v2.2"):
+            self.assertNotIn(old, award.COMPATIBLE_INDIVIDUAL_VERSIONS)
 
         self.assertIn("214_award_v22_trophy_families.sql", open_matchday_restore.REVIEWED_SCHEMAS)
         sql = (ROOT / "sql" / "214_award_v22_trophy_families.sql").read_text(encoding="utf-8")
